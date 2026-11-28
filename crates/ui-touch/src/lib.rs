@@ -12,9 +12,8 @@
 //! point, line or polygon placed by the cross on the map, with a form for its layer's attributes
 //! that follows the layer's data design: value lists, ranges and feature templates) and the More
 //! sheet (full extent, undo, the project, the device's position, the desktop interface) and the
-//! Assistant's sheet (see [`assistant`]). A sheet
-//! is lowered by its ×, a swipe down on its heading, a tap on the map above it, or the system's
-//! Back. Where a shell reports the device's position (`RustGisApp::position`), it is drawn on the
+//! Assistant's sheet (see [`assistant`]). A sheet is lowered by its ×, a swipe down on its heading,
+//! a tap on the map above it, or the system's Back. Where a shell reports the device's position (`RustGisApp::position`), it is drawn on the
 //! map and the capture cross can be put on it.
 //! The form marks the fields the layer's constraint rules require, narrows a field to the values
 //! its contingent value sets leave it, has a calendar for dates, and keeps the field being typed
@@ -253,7 +252,7 @@ pub fn chrome(app: &mut RustGisApp, ui: &mut Ui) {
         // while ModelBuilder, with its own buttons there, is in the map's place.
         // Not on a strip of map too short for it (a full sheet): it comes back as the sheet lowers.
         let room = above.height() >= TARGET + 16.0;
-        if LAYERS_ON_THE_MAP && map && room && layers_button(ui, &t, above, shown == Sheet::Layers) {
+        if map && room && layers_button(ui, &t, above, shown == Sheet::Layers) {
             set_sheet(ui.ctx(), if shown == Sheet::Layers { Sheet::None } else { Sheet::Layers });
         }
         // While capturing, a cross marks the middle of the map: the point goes there, so the
@@ -418,16 +417,11 @@ fn cross(painter: &egui::Painter, at: egui::Pos2, t: &Tokens) {
     }
 }
 
-/// Whether Layers is a button at the map's top-right corner, leaving the bar's room to the
-/// Assistant. `false` puts it back on the bar, first: five buttons with the Assistant.
-const LAYERS_ON_THE_MAP: bool = true;
-
 /// The bar's buttons, in order: Add Data, Capture, the Assistant once it is set up, and More,
-/// with Layers first when it isn't on the map ([`LAYERS_ON_THE_MAP`]) or ModelBuilder is in the
-/// map's place.
+/// with Layers first while ModelBuilder is in the place of the map, which has its button.
 fn bar_buttons(app: &RustGisApp) -> Vec<Sheet> {
     let mut buttons = Vec::with_capacity(5);
-    if !LAYERS_ON_THE_MAP || app.mb.shown() {
+    if app.mb.shown() {
         buttons.push(Sheet::Layers);
     }
     // Add Data has no sheet of its own.
