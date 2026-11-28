@@ -709,7 +709,7 @@ Layouts open as tabs next to the maps; while one is open, its groups lead the Pu
   it, and its file can be read again: select it and use **Choose File…** in the **Format** pane,
   which shows the file's name under **File** (the whole path when you hold the pointer over it).
   Choosing a file again also brings a picture up to date when its file has changed. Only the file's
-  name is drawn on the page or named in a notice about the picture, never its folders. A picture
+  name is drawn or said (on the page, in a notice, in a refusal), never its folders. A picture
   on the page that has no image or one that can't be drawn is drawn as a grey box, and the layout
   view and every export (PNG, PDF, SVG, reports, and the Assistant's view of the layout) say so,
   naming it. A picture is never read from its file by itself: not when a project or layout opens,

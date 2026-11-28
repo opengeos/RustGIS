@@ -244,11 +244,11 @@ fn pictures_save_and_say_as_before() {
         ("an empty image", picture("image", json!("")), "the picture isn't a PNG or JPEG image"),
         ("an image over 16 MiB", picture("image", json!("A".repeat((16 << 20) / 3 * 4 + 8))), "the picture is too large"),
         ("an image that is a number", picture("image", json!(5)), "image is a PNG or JPEG image in base64"),
-        ("a path to a missing file", picture("path", json!(at("missing.png"))), "<dir>/missing.png: <the system's error>"),
+        ("a path to a missing file", picture("path", json!(at("missing.png"))), "missing.png: <the system's error>"),
         ("an empty path", picture("path", json!("")), "path is the path of a PNG or JPEG file"),
         // Never tried as a file, and not repeated.
         ("a path that is an address", picture("path", json!(address)), "a picture is read from a file on this computer, not a web address"),
-        ("a path to a folder", picture("path", json!(at("folder.png"))), "<dir>/folder.png: not a regular file"),
+        ("a path to a folder", picture("path", json!(at("folder.png"))), "folder.png: not a regular file"),
         ("a path to a text file", picture("path", json!(note)), "the picture isn't a PNG or JPEG image"),
         ("a path to a file of 16 MiB and a byte", picture("path", json!(over)), "the picture is too large"),
         ("a path that is a number", picture("path", json!(5)), "path is the path of a PNG or JPEG file"),
@@ -298,7 +298,7 @@ fn pictures_save_and_say_as_before() {
             "a path to a missing file",
             "path",
             json!(at("missing.png")),
-            "refused \"<dir>/missing.png: <the system's error>\"; a picture of the JPEG after; 0 Undo step(s)",
+            "refused \"missing.png: <the system's error>\"; a picture of the JPEG after; 0 Undo step(s)",
         ),
     ] {
         let depth = s.undo_depth();
@@ -433,7 +433,7 @@ fn a_bad_file_is_refused_and_the_picture_left_as_it_was() {
     let undrawn = "the picture can't be drawn: its image is damaged, or too large (over 20000 pixels a side, or over 512 MB once decoded)";
     let not_a_path = "path is the path of a PNG or JPEG file";
     for (path, said) in [
-        // `read_picture_file`'s own "{path}: …".
+        // Named by the file's name: "gone.png: …".
         (json!(at("gone.png")), "gone.png"),
         (json!(at("note.png")), "the picture isn't a PNG or JPEG image"),
         (json!(huge), undrawn),
@@ -507,6 +507,57 @@ fn a_bad_file_is_refused_and_the_picture_left_as_it_was() {
         assert_eq!(s.run("layout.addElement", &p).unwrap_err(), said, "{p}");
         assert_eq!((count(&s), s.undo_depth(), s.dirty()), (n, depth, dirty), "{p}");
     }
+}
+
+/// A file the layout picture commands can't read is named by its name, never by the path given:
+/// not its folders, and not a login-shaped path that isn't an address. Each other refusal says
+/// what it said. Map graphics still name the path given.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn a_refused_picture_file_is_named_by_its_name_never_the_path_given() {
+    let (dir, mut s) = picture_world("a-refused-picture-file-is-named-by-its-name");
+    let (first, _) = png_file(&dir, "first.png", (40, 20), [0x1F, 0x5C, 0x84]);
+    let id = s.run("layout.addElement", &json!({"kind": "picture", "path": first})).unwrap()["element"].clone();
+    std::fs::create_dir_all(dir.0.join("logos").join("folder.png")).unwrap();
+    std::fs::write(dir.0.join("logos").join("note.png"), b"not a picture").unwrap();
+    std::fs::write(dir.0.join("logos").join("big.png"), vec![0u8; (16 << 20) + 1]).unwrap();
+    let (huge, _) = png_file(&dir, "huge.png", (30_000, 1), [0x1F, 0x5C, 0x84]);
+    let at = |name: &str| dir.0.join("logos").join(name).display().to_string();
+    let temp = dir.0.display().to_string();
+    // What the system says of a path it can't open.
+    let system = |path: &str| std::fs::metadata(path).unwrap_err().to_string();
+    let undrawn = "the picture can't be drawn: its image is damaged, or too large (over 20000 pixels a side, or over 512 MB once decoded)";
+    let no_name = format!("{temp}{}", std::path::MAIN_SEPARATOR);
+    let cases: Vec<(String, String, Vec<&str>)> = vec![
+        (at("missing.png"), format!("missing.png: {}", system(&at("missing.png"))), vec!["logos", &temp]),
+        (at("folder.png"), "folder.png: not a regular file".into(), vec!["logos", &temp]),
+        (at("note.png"), "the picture isn't a PNG or JPEG image".into(), vec!["logos", &temp]),
+        (at("big.png"), "the picture is too large".into(), vec!["logos", &temp]),
+        (huge.clone(), undrawn.into(), vec![&temp]),
+        (no_name.clone(), "the picture's file: not a regular file".into(), vec![&temp]),
+        (
+            "user:secret@example.invalid/x.png".into(),
+            format!("x.png: {}", system("user:secret@example.invalid/x.png")),
+            vec!["secret", "user", "example"],
+        ),
+        ("https:user:pw@host/x.png".into(), format!("x.png: {}", system("https:user:pw@host/x.png")), vec!["pw@", "user", "host/"]),
+    ];
+    let state = |s: &Session| (serde_json::to_value(&s.project).unwrap(), s.undo_depth(), s.dirty());
+    let before = state(&s);
+    for (path, said, never) in &cases {
+        for (command, p) in
+            [("layout.update", json!({"element": id, "path": path})), ("layout.addElement", json!({"kind": "picture", "path": path}))]
+        {
+            let e = s.run(command, &p).unwrap_err();
+            assert_eq!(&e, said, "{command} {path}");
+            assert!(never.iter().all(|w| !e.contains(w)), "{command}: {e}");
+            assert!(state(&s) == before, "{command} {path} changed the layout");
+        }
+    }
+    // Map graphics name the path given, as they always have.
+    let missing = at("missing.png");
+    let e = s.run("graphics.add", &json!({"shape": "picture", "points": [[0, 0], [1, 1]], "path": missing})).unwrap_err();
+    assert_eq!(e, format!("{missing}: {}", system(&missing)));
 }
 
 /// A path the rule doesn't keep: the picture is read, its file not remembered, and that is said.

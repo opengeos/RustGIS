@@ -15,6 +15,8 @@ pub(in crate::cmd::layout) const PICTURE_ADDRESS: &str = "a picture is read from
 /// A `path` given in the browser.
 pub(in crate::cmd::layout) const PICTURE_PATH_IN_BROWSER: &str =
     "a picture's path can't be read in the browser, which has no file paths: give its image";
+/// What a refusal calls a file that can't be read when its path has no file name.
+pub(in crate::cmd::layout) const PICTURE_FILE_UNNAMED: &str = "the picture's file";
 /// Both `image` and `path` given.
 pub(in crate::cmd::layout) const PICTURE_BOTH: &str = "give a picture an image or a path, not both";
 
@@ -87,7 +89,9 @@ pub(crate) fn gives_picture(p: &Value) -> bool {
 
 /// The picture a command's `image` or `path` gives, none when it gives neither; refused when both
 /// are given, either is of the wrong kind, the file can't be read or isn't a PNG or JPEG of at most
-/// 16 MiB, or the image can't be drawn.
+/// 16 MiB, or the image can't be drawn. A file that can't be read is named in the refusal by its
+/// name ([`rustgis_map::layout::picture_file_name`]), never by the path given, which could hold
+/// folders or a login; a path without a name says [`PICTURE_FILE_UNNAMED`].
 ///
 /// Runs on the command's thread (the UI thread in the app): bounded work, not work that grows with
 /// a layer. The file is read whole, as `layout.addElement` always read it, at most 16 MiB
@@ -113,7 +117,8 @@ pub(in crate::cmd::layout) fn picture_given(p: &Value) -> Result<Option<GivenPic
         },
         (Some(_), _) => return Err(PICTURE_IMAGE.into()),
         (None, Some(path)) => {
-            let image = crate::cmd::graphics::picture_file(path)?;
+            let named = rustgis_map::layout::picture_file_name(path).unwrap_or(PICTURE_FILE_UNNAMED);
+            let image = crate::cmd::graphics::picture_file(path, named)?;
             let kept = rustgis_map::layout::picture_source_kept(path);
             GivenPicture { image, source: kept.then(|| path.to_string()), unremembered: !kept, given_image: false }
         }
