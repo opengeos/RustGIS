@@ -770,8 +770,9 @@ Turn labels on per layer (Labeling › Labels › **Label**), then:
   Where another label takes that place, it goes where it goes without this setting, and
   is left out if that is taken too (Labeling pane › Position › **Try other places inside the
   polygon**, for polygon layers). With that point out of view, the label stays where it goes
-  without this. Not for Curved labels or labels along a guide, where the box is hidden,
-  turning the setting on is refused and one already on does nothing. Off by default, as round points; the class's position and offset apply from
+  without this. Curved labels and labels
+  along a guide don't use it: the box is hidden for them, the command refuses to turn it on, and a
+  setting already on has no effect. Off by default, as round points; the class's position and offset apply from
   each of the two places (Above sets the name above that point), and Lock keeps the place each label
   took
   (`labels.placement={"layer": "Lakes", "otherPositions": true}`).

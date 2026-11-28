@@ -551,6 +551,10 @@ fn signed_area(r: &[(f32, f32)]) -> f32 {
     s / 2.0
 }
 
+/// The most cells [`pole_of_inaccessibility`] starts with along a side. The short side takes one,
+/// so this is the most it starts with in all.
+const MAX_POLE_CELLS: usize = 4096;
+
 /// The point inside a polygon (outer ring, then holes) farthest from its edges, to within
 /// `precision` (after Mapbox's polylabel, ISC; see `INCLUDED` in `xtask/src/notices.rs`): where a
 /// label sits best in an area. `None` for a polygon with no area.
@@ -564,7 +568,9 @@ pub fn pole_of_inaccessibility(poly: &[Vec<(f32, f32)>], precision: f32) -> Opti
     if !(w.is_finite() && h.is_finite()) || w <= 0.0 || h <= 0.0 {
         return None;
     }
-    let cell = w.min(h);
+    // Squares as wide as the short side, no more than 4096 along the long one, so the whole of a
+    // very long shape is searched.
+    let cell = w.min(h).max(w.max(h) / MAX_POLE_CELLS as f32);
     // A label needs its point to about a pixel, or a two-hundredth of the polygon when that is
     // coarser: a large polygon isn't searched to a fraction of a pixel.
     let precision = precision.max(w.max(h) / 200.0).max(1e-3);
@@ -574,7 +580,7 @@ pub fn pole_of_inaccessibility(poly: &[Vec<(f32, f32)>], precision: f32) -> Opti
     };
     let mut queue: std::collections::BinaryHeap<Cell> = std::collections::BinaryHeap::new();
     let h0 = cell / 2.0;
-    let (nx, ny) = (((w / cell).ceil() as usize).min(64), ((h / cell).ceil() as usize).min(64));
+    let (nx, ny) = (((w / cell).ceil() as usize).min(MAX_POLE_CELLS), ((h / cell).ceil() as usize).min(MAX_POLE_CELLS));
     for i in 0..nx {
         for j in 0..ny {
             queue.push(make((x0 + h0 + i as f32 * cell, y0 + h0 + j as f32 * cell), h0));
@@ -896,6 +902,16 @@ mod tests {
         keep_highest(&mut kept, 3, |p| *p);
         kept.sort_by(f64::total_cmp);
         assert_eq!(kept, vec![7.0, 8.0, 9.0], "the last layers' labels, placed first, are kept");
+    }
+
+    /// The search covers the whole of a very long shape: here its one wide part is far past 64
+    /// times its width along it.
+    #[test]
+    fn the_pole_of_a_very_long_polygon_is_found_anywhere_along_it() {
+        let ring =
+            vec![(0.0, 0.0), (0.5, 0.0), (0.5, 9000.0), (5.0, 9000.0), (5.0, 9200.0), (0.5, 9200.0), (0.5, 10_000.0), (0.0, 10_000.0)];
+        let (x, y) = pole_of_inaccessibility(&[ring], 1.0).expect("an inside place");
+        assert!(x > 1.0 && (9000.0..9200.0).contains(&y), "{x}, {y}");
     }
 
     #[test]

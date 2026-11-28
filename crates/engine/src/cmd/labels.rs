@@ -793,7 +793,9 @@ fn same_places(l: &Layer, b: &Labeling) -> bool {
         let side = |c: &LabelClass| {
             if lines && c.placement.along_line() { i8::from(c.line_offset > 0.0) - i8::from(c.line_offset < 0.0) } else { 0 }
         };
-        labels.classes.iter().chain([&labels.default]).map(|c| (c.placement, tries(c), c.repeat.is_some(), side(c))).collect::<Vec<_>>()
+        // A repeat counts only along a line, where it places labels.
+        let repeats = |c: &LabelClass| lines && c.placement.along_line() && c.repeat.is_some();
+        labels.classes.iter().chain([&labels.default]).map(|c| (c.placement, tries(c), repeats(c), side(c))).collect::<Vec<_>>()
     };
     classes(&l.labels).into_iter().zip(classes(b)).all(|(x, y)| x == y || !(x.1 || y.1))
 }

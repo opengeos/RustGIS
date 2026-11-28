@@ -133,10 +133,12 @@ fn on_it_goes_to_the_point_farthest_from_the_edges() {
 fn a_wide_name_stays_inside_its_polygon() {
     let l = vec![ring(&[(-0.25, -0.2), (0.25, -0.2), (0.25, -0.1), (-0.1, -0.1), (-0.1, 0.2), (-0.25, 0.2)])];
     let name = "Horseshoe Lake";
-    // Zoomed out: the arms and base are about as wide as half the name.
-    let mut v = view();
-    v.camera.res = 200.0;
-    for rings in [u(), l] {
+    // Zoomed out: the arms and base are about as wide as half the name. Turned and tilted too:
+    // the shape is fitted where the text is read, upright on the screen.
+    for (rings, bearing, pitch) in [u(), l].into_iter().flat_map(|r| [(0.0, 0.0), (90.0, 0.0), (0.0, 30.0)].map(|(b, p)| (r.clone(), b, p)))
+    {
+        let mut v = view();
+        (v.camera.res, v.camera.bearing, v.camera.pitch) = (200.0, bearing, pitch);
         let (mut m, _) = named(Geometry::Polygon(vec![rings.clone()]), true, name);
         let placed = render(&mut m, &v).unwrap().labels;
         let p = placed.iter().find(|l| l.text == name).unwrap();
@@ -144,7 +146,7 @@ fn a_wide_name_stays_inside_its_polygon() {
         let (hw, hh) = (text::spaced_block_width(name, p.size, face, 0.0) / 2.0, text::block_height(name, p.size) / 2.0);
         for (dx, dy) in [(-hw, -hh), (hw, -hh), (-hw, hh), (hw, hh)] {
             let corner = at(&v, (p.x + dx, p.y + dy));
-            assert!(depth(&rings, corner) > 0.0, "{corner:?} of the box at {:?}", (p.x, p.y));
+            assert!(depth(&rings, corner) > 0.0, "turned {bearing}, tilted {pitch}: {corner:?} of the box at {:?}", (p.x, p.y));
         }
     }
 }
@@ -286,4 +288,18 @@ fn a_lock_on_the_label_point_holds_without_a_pole() {
         place.place = 1;
     }
     assert!(near(one(&mut m, &v), at_lock));
+}
+
+/// A lock taken where no place inside can be found (here a polygon with no area; on the globe,
+/// one reaching behind it) names the label point by its own number, so the label doesn't move
+/// when a place inside appears.
+#[test]
+fn a_lock_taken_without_a_pole_names_the_label_point() {
+    let g = Geometry::Polygon(vec![vec![ring(&[(-0.2, 0.0), (0.0, 0.0), (0.2, 0.0)])]]);
+    let (mut m, _) = map(g.clone(), true);
+    let v = view();
+    m.label_display.locked = true;
+    assert!(near(one(&mut m, &v), today(&v, &g)));
+    assert!(m.label_lock.as_ref().unwrap().iter().all(|(_, p)| p.place == 1), "{:?}", m.label_lock);
+    assert!(near(one(&mut m, &v), today(&v, &g)));
 }

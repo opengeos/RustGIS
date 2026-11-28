@@ -9645,6 +9645,11 @@ fn labels_take_other_positions_in_polygons() {
     assert!(on(&Session::new(serde_json::from_str(&text).unwrap())));
     s.run("labels.enable", &json!({"layer": id, "on": true})).unwrap();
     let v = View { width: 800.0, height: 600.0, pixels_per_point: 1.0, camera: s.map().camera, sky: false };
+    // A repeat does nothing on a polygon, so it keeps the lock.
+    s.run("labels.lock", &json!({"on": true})).unwrap();
+    crate::render::render(s.map_mut(), &v).unwrap();
+    s.run("labels.placement", &json!({"layer": id, "repeat": 144})).unwrap();
+    assert!(s.map().label_lock.is_some(), "a repeat moves no polygon label");
     for turn in [false, true] {
         s.run("labels.lock", &json!({"on": true})).unwrap();
         crate::render::render(s.map_mut(), &v).unwrap();
