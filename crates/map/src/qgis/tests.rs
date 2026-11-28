@@ -1857,6 +1857,39 @@ fn raster_image_markers_read_a_file_address_as_the_file_it_names() {
     }
 }
 
+/// A raster image marker follows a picture annotation's rules: a project on a share reads the images
+/// in its own folder, not the rest of the share, and a `.qgz` attachment is one in either case.
+#[test]
+fn raster_image_markers_on_a_share_stay_in_the_project_folder() {
+    let asked = std::cell::RefCell::new(Vec::new());
+    let mut read = |source: &str, _: Option<&SvgColours>| {
+        asked.borrow_mut().push(source.to_string());
+        Ok(("QUJD".to_string(), 1.0, false))
+    };
+    let dir = r"\\nas\gis\proj";
+    for (file, refusal) in [
+        (r"..\..\x.png", Some("leaves the project's folder")),
+        (r"\\nas\gis\proj\..\other\x.png", Some("leaves the project's folder")),
+        (r"\\other\share\x.png", Some("network share")),
+        ("ATTACHMENT:x.png", Some(".qgz project")),
+        ("sub/x.png", None),
+        (r"\\NAS\gis\proj\x.png", None),
+    ] {
+        asked.borrow_mut().clear();
+        let mut report = Report::default();
+        let s = super::read_style(&marker_qml("1", &raster_marker(file, "")), "Pins", dir, &mut read, &mut report).unwrap();
+        let Some(Renderer::Single(sym)) = &s.renderer else { panic!("{file}") };
+        match refusal {
+            Some(why) => {
+                assert_eq!(sym.marker, Marker::Circle, "{file}");
+                assert!(asked.borrow().is_empty(), "{file}: {:?}", asked.borrow());
+                assert!(report.notes.iter().any(|n| n.text.contains(why)), "{file}: {:?}", report.notes);
+            }
+            None => assert_eq!(asked.borrow().len(), 1, "{file}: {:?}", report.notes),
+        }
+    }
+}
+
 /// A raster image marker whose image a field or an expression gives has no image of its own to
 /// read; the note says that, not that it has none.
 #[test]

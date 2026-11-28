@@ -1098,6 +1098,19 @@ fn is_under_project_dir(file: &str, dir: &str) -> bool {
 const LEAVES_SHARED_FOLDER: &str =
     "whose image file leaves the project's folder on a network share, which RustGIS doesn't open outside that folder";
 
+/// Why an image at `path` (already joined to `dir` when relative) on a network share isn't read,
+/// or `None` when it isn't on one or is inside the project's folder `dir`: the rule a raster image
+/// or SVG marker's file and a picture annotation share.
+pub(super) fn share_refusal(path: &str, dir: &str) -> Option<&'static str> {
+    if !is_unc_path(path) || is_under_project_dir(path, dir) {
+        None
+    } else if strip_project_dir(path, dir).is_some() {
+        Some(LEAVES_SHARED_FOLDER)
+    } else {
+        Some("whose image is on a network share, which RustGIS doesn't open")
+    }
+}
+
 /// Shared validation for [`local_image_source`] (`resolve = true`, for raw XML paths) and
 /// [`check_resolved_image_source`] (`resolve = false`, for paths already resolved against `dir`).
 fn check_image_source(file: &str, dir: &str, resolve: bool) -> Result<ImageSource, &'static str> {
@@ -1132,8 +1145,10 @@ fn check_image_source(file: &str, dir: &str, resolve: bool) -> Result<ImageSourc
     }
 }
 
-/// Checks a QGIS image path (`imageFile` or picture annotation `path`) against `dir` (empty when
-/// the import has no project folder). Rejects `.qgz` attachments, web addresses, network shares
+/// Checks a QGIS picture annotation's `path` against `dir` (empty when the import has no project
+/// folder). A raster image or SVG marker's file goes through `symbol::read_images`, which also
+/// reads `file:` addresses but refuses shares through the same [`share_refusal`] and attachments
+/// in either case, as here. Rejects `.qgz` attachments, web addresses, network shares
 /// (`\\host\share`, `//host/share`, `/\host\share`, `\/host/share`) outside the user-opened
 /// project folder `dir`, drive-relative paths (`C:foo.png`), and relative paths without a folder.
 pub fn local_image_source(file: &str, dir: &str) -> Result<ImageSource, &'static str> {
