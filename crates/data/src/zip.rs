@@ -1,6 +1,8 @@
 //! Zip archives (Deflate or stored): packages bundle a project or map with its data files.
 
-use crate::capped::Limit;
+use std::io::{Seek, SeekFrom, Write};
+
+use crate::capped::{Limit, PIECE, write_pieces};
 
 /// Most entries read from an archive (plain zip holds at most 65,535; ZIP64 isn't read).
 const MAX_ENTRIES: usize = 65_535;
@@ -38,24 +40,26 @@ fn crc32(data: &[u8]) -> u32 {
 /// holds at most 65,535 entries and 4 GiB, and names of up to 65,535 bytes; beyond that it's an
 /// error rather than a damaged archive.
 pub fn write(entries: &[(String, Vec<u8>)]) -> Result<Vec<u8>, String> {
-    let mut out = Vec::new();
+    let mut out = std::io::Cursor::new(Vec::new());
     write_to(entries, &mut out)?;
-    Ok(out)
+    Ok(out.into_inner())
 }
 
 /// [`write`]'s archive of `entries` within `limit`: the entries, held already, stay counted
 /// against it while the archive is made, and the archive is written within what they leave, so
-/// the two together never pass it (besides one entry's compressed bytes at a time).
+/// the two together never pass it.
 pub fn write_within(entries: &[(String, Vec<u8>)], limit: &Limit) -> crate::Result<Vec<u8>> {
     let parts: usize = entries.iter().map(|(_, bytes)| bytes.capacity()).sum();
     let _parts = limit.hold(parts)?;
-    limit.file(|out| write_to(entries, out).map_err(crate::DataError::Format))
+    let mut out = limit.buffer();
+    let made = write_to(entries, &mut out).map_err(crate::DataError::Format);
+    limit.whole(made.map(|()| out.into_inner()))
 }
 
-/// [`write`]'s archive, written to `out` as it is made (a buffer held to a limit stops it there),
-/// the central directory too. Besides `out`, it holds a few numbers for each entry, and one
-/// entry's compressed bytes at a time.
-fn write_to(entries: &[(String, Vec<u8>)], out: &mut (impl std::io::Write + ?Sized)) -> Result<(), String> {
+/// [`write`]'s archive, written to `out`, empty as it starts, as it is made (a buffer held to a
+/// limit stops it there), the central directory too. Each entry is deflated into `out` a piece at
+/// a time, so besides `out` it holds a few numbers for each entry, a piece and the compressor.
+pub(crate) fn write_to(entries: &[(String, Vec<u8>)], out: &mut (impl Write + Seek)) -> Result<(), String> {
     let too_big = || "the archive is too large for a zip file".to_string();
     let failed = |e: std::io::Error| e.to_string();
     let count = u16::try_from(entries.len()).map_err(|_| too_big())?;
@@ -68,15 +72,29 @@ fn write_to(entries: &[(String, Vec<u8>)], out: &mut (impl std::io::Write + ?Siz
         let name_len = u16::try_from(n.len()).map_err(|_| too_big())?;
         let data_len = u32::try_from(data.len()).map_err(|_| too_big())?;
         let crc = crc32(data);
-        let z = miniz_oxide::deflate::compress_to_vec(data, 6);
-        let (method, body): (u16, &[u8]) = if z.len() < data.len() { (8, &z) } else { (0, data) };
         let offset = u32::try_from(written).map_err(|_| too_big())?;
-        let body_len = u32::try_from(body.len()).map_err(|_| too_big())?;
-        let record = Record { method, crc, body_len, data_len, name_len, offset };
+        // The header goes before the body, whose method and length are known only after it: its
+        // place is taken, then it is written again.
+        let mut record = Record { method: 0, crc, body_len: 0, data_len, name_len, offset };
         let local = record.header(n, false);
         out.write_all(&local).map_err(failed)?;
-        out.write_all(body).map_err(failed)?;
-        written = written.saturating_add(local.len()).saturating_add(body.len());
+        let body_at = written.saturating_add(local.len()) as u64;
+        let (method, body_len) = match deflate_to(data, out).map_err(failed)? {
+            Some(len) => (8, len),
+            None => {
+                // Over what was deflated, which is shorter.
+                out.seek(SeekFrom::Start(body_at)).map_err(failed)?;
+                write_pieces(out, data).map_err(failed)?;
+                (0, data.len())
+            }
+        };
+        record.method = method;
+        record.body_len = u32::try_from(body_len).map_err(|_| too_big())?;
+        let end = body_at.saturating_add(body_len as u64);
+        out.seek(SeekFrom::Start(written as u64)).map_err(failed)?;
+        out.write_all(&record.header(n, false)).map_err(failed)?;
+        out.seek(SeekFrom::Start(end)).map_err(failed)?;
+        written = written.saturating_add(local.len()).saturating_add(body_len);
         records.push(record);
     }
     let cd_offset = u32::try_from(written).map_err(|_| too_big())?;
@@ -136,6 +154,28 @@ impl Record {
         }
         h.extend_from_slice(n);
         h
+    }
+}
+
+/// `data` deflated into `out` at level 6, the bytes `compress_to_vec` makes: its length when that
+/// is less than `data`'s, else `None` once it would come to as much, with less than that written.
+fn deflate_to(data: &[u8], out: &mut impl Write) -> std::io::Result<Option<usize>> {
+    use miniz_oxide::deflate::core::{CompressorOxide, TDEFLFlush, TDEFLStatus, compress, create_comp_flags_from_zip_params};
+    let mut compressor = CompressorOxide::new(create_comp_flags_from_zip_params(6, 0, 0));
+    let mut piece = [0; PIECE];
+    let (mut input, mut len) = (data, 0usize);
+    loop {
+        let (status, taken, made) = compress(&mut compressor, input, &mut piece, TDEFLFlush::Finish);
+        len = len.saturating_add(made);
+        if len >= data.len() {
+            return Ok(None);
+        }
+        out.write_all(piece.get(..made).unwrap_or_default())?;
+        match status {
+            TDEFLStatus::Done => return Ok(Some(len)),
+            TDEFLStatus::Okay if taken > 0 || made > 0 => input = input.get(taken..).unwrap_or_default(),
+            _ => return Err(std::io::Error::other("the entry couldn't be compressed")),
+        }
     }
 }
 
@@ -391,19 +431,24 @@ mod tests {
     /// An archive that notes the largest piece offered to it.
     #[derive(Default)]
     struct Pieces {
-        archive: Vec<u8>,
+        archive: std::io::Cursor<Vec<u8>>,
         largest: usize,
     }
 
-    impl std::io::Write for Pieces {
+    impl Write for Pieces {
         fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
             self.largest = self.largest.max(bytes.len());
-            self.archive.extend_from_slice(bytes);
-            Ok(bytes.len())
+            self.archive.write(bytes)
         }
 
         fn flush(&mut self) -> std::io::Result<()> {
             Ok(())
+        }
+    }
+
+    impl Seek for Pieces {
+        fn seek(&mut self, to: SeekFrom) -> std::io::Result<u64> {
+            self.archive.seek(to)
         }
     }
 
@@ -416,11 +461,41 @@ mod tests {
         write_to(&entries, &mut out).unwrap();
         // A central record is 46 bytes and the 10 of its name; the directory is 28,000.
         assert_eq!(out.largest, 56);
-        assert_eq!(read(&out.archive).unwrap(), entries);
+        let archive = out.archive.into_inner();
+        assert_eq!(read(&archive).unwrap(), entries);
         // Room for every entry and all but the last of the directory is refused.
         let held: usize = entries.iter().map(|(_, bytes)| bytes.capacity()).sum();
-        let limit = Limit::new(held + out.archive.len() - 1);
+        let limit = Limit::new(held + archive.len() - 1);
         assert!(write_within(&entries, &limit).is_err() && limit.passed());
+    }
+
+    /// An entry's body is what deflating it in one call at level 6 gives when that is smaller,
+    /// else the entry as it is, with the next record straight after: for entries shorter and
+    /// longer than a piece, that deflate or not.
+    #[test]
+    fn entries_are_deflated_as_in_one_call_or_stored() {
+        let mut state = 7u32;
+        let noise: Vec<u8> = std::iter::repeat_with(|| {
+            state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            (state >> 24) as u8
+        })
+        .take(200_000)
+        .collect();
+        let halves: Vec<u8> = noise.iter().map(|b| b & 0x0f).collect();
+        let text: Vec<u8> = b"the same words again. ".repeat(9_000);
+        let whole = [Vec::new(), vec![7], b"abc".repeat(3), vec![0; 100_000], text, noise, halves];
+        for data in &whole {
+            let archive = write(&[("e".into(), data.clone())]).unwrap();
+            let deflated = miniz_oxide::deflate::compress_to_vec(data, 6);
+            let (method, body) = if deflated.len() < data.len() { (8, &deflated) } else { (0, data) };
+            let end = 31 + body.len();
+            assert_eq!(u16_at(&archive, 8), Some(method), "{} bytes", data.len());
+            assert_eq!(u32_at(&archive, 18), Some(body.len()));
+            assert_eq!(archive.get(31..end), Some(body.as_slice()));
+            assert_eq!(u32_at(&archive, end), Some(0x0201_4B50));
+        }
+        let entries: Vec<(String, Vec<u8>)> = whole.into_iter().enumerate().map(|(i, d)| (i.to_string(), d)).collect();
+        assert_eq!(read(&write(&entries).unwrap()).unwrap(), entries);
     }
 
     #[test]

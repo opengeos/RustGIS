@@ -1244,6 +1244,7 @@
           "terrain-block-water",
           "terrain-block-water-bed",
           "terrain-block-walls-layer",
+          "terrain-block-walls-top",
           "shaded-relief-effects",
           "normalized-legend-urls",
           "field-origin",
@@ -1294,7 +1295,8 @@
           "layout-text-statistics",
           "layout-publication-parts",
           "layout-publication-legend",
-          "shaded-relief-shadow-softness"
+          "shaded-relief-shadow-softness",
+          "shaded-relief-aerial"
         ],
         "type": "string"
       },
@@ -1367,6 +1369,7 @@
     "terrain-block-water",
     "terrain-block-water-bed",
     "terrain-block-walls-layer",
+    "terrain-block-walls-top",
     "shaded-relief-effects",
     "normalized-legend-urls",
     "field-origin",
@@ -1417,7 +1420,8 @@
     "layout-text-statistics",
     "layout-publication-parts",
     "layout-publication-legend",
-    "shaded-relief-shadow-softness"
+    "shaded-relief-shadow-softness",
+    "shaded-relief-aerial"
   ],
   "x-rustgis-reads-format": 2,
   "x-rustgis-writes-format": 2
