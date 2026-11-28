@@ -443,9 +443,8 @@ Layouts open as tabs next to the maps; while one is open, its groups lead the Pu
     A legend says when its box loses rows or closes its columns up when it is given `"columns"`,
     `"textSize"` (`null` included), `"showNoData"`, `"labels"`, `"classLabels"`, `"fit"`, `"showLayerNames"` or `"showCounts"`, and,
     in columns, at a text size of its own or with a fit, when its box, the order of its layers or
-    what it lists changes. A
-    legend in one column at the default size and with no fit is told so only when given one of
-    those. A manual legend is checked when it is added or changed, as it always has been, not again
+    what it lists changes. A legend in one column at the default size and with no fit is told so
+    only when given one of those. A manual legend is checked when it is added or changed, as it always has been, not again
     when the map's layers change later. A legend with a fit is checked then too, and again by every
     export, which says, in the same words, when its fit no longer makes it fit (a layer added to the
     map, the frame's scale changed); the drawing itself fits again on every draw, as below.
