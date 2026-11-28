@@ -1609,7 +1609,10 @@ fn geo_union_all<'a>(polys: impl IntoIterator<Item = &'a geo::Polygon<f64>>) -> 
     geo::unary_union(oriented.iter())
 }
 
-/// Union a Dissolve group using consistently oriented rings and OGC extraction. A group uses
+/// Union a Dissolve group using consistently oriented rings and OGC extraction. A ring whose
+/// winding can't be read at its least vertex, as with a spike there, is oriented by its signed
+/// area; at exactly zero (a collapsed ring, or lobes that cancel out) it keeps the direction it
+/// has, and the positive fill keeps only what it goes around counterclockwise. A group uses
 /// Geo's union if any coordinate is outside the finite range ±2^500 (about ±3.27e150).
 /// The i_overlay 9 stopgap uses its serial build on desktop and in the browser. Its optional
 /// parallel build would require integrating the sort and split workers with RustGIS's thread
@@ -1619,6 +1622,7 @@ where
     P: IntoIterator<Item = &'a geo::Polygon<f64>>,
     P::IntoIter: Clone,
 {
+    use geo::{Area, Winding};
     use i_overlay9::core::{fill_rule::FillRule, overlay_rule::OverlayRule};
     use i_overlay9::float::overlay::{FloatOverlay, OverlayOptions};
     use i_overlay9::i_float::float::compatible::FloatPointCompatible;
@@ -1630,7 +1634,15 @@ where
     let mut subject = Vec::new();
     for poly in polys.clone() {
         let (exterior, interiors) = poly.orient(Direction::Default).into_inner();
-        for ring in std::iter::once(exterior).chain(interiors) {
+        for (hole, mut ring) in std::iter::once((false, exterior)).chain(interiors.into_iter().map(|r| (true, r))) {
+            if ring.winding_order().is_none() {
+                // Taken from the ring's first vertex, so large coordinates don't cancel out.
+                let area = geo::Polygon::new(ring.clone(), vec![]).signed_area();
+                let backwards = if hole { area > 0.0 } else { area < 0.0 };
+                if backwards {
+                    ring.0.reverse();
+                }
+            }
             // Overlay closes paths implicitly. Polygon::new closes them again on output.
             if let Some((_, open)) = ring.0.split_last() {
                 subject.push(
@@ -1650,8 +1662,9 @@ where
         drop(subject);
         return geo_union_all(polys);
     }
-    // The exteriors are counterclockwise and the holes clockwise. A collapsed exterior can
-    // leave a hole as the first wound ring, but the group still needs positive fill.
+    // Exteriors run counterclockwise and holes clockwise, except rings of zero area and ones that
+    // touch or cross themselves so that their least vertex turns against most of their area. The
+    // fill is positive whichever ring comes first: after a collapsed exterior, that is a hole.
     let shapes = FloatOverlay::with_subj_custom(&subject, OverlayOptions::<f64, i32>::ogc(), Default::default())
         .overlay(OverlayRule::Subject, FillRule::Positive);
     MultiPolygon::new(
@@ -3449,6 +3462,8 @@ fn dissolve(inp: &dyn Inputs, p: &Json) -> Result<ToolResult, String> {
     fields.extend(added);
     let mut out = Dataset::new(out_name(p, format!("{}_Dissolve", ds.name)), GeometryType::Polygon, fields);
     let mut rounded = Rounded::new(requests.len());
+    // Groups written without a geometry, as their union is empty.
+    let mut no_shape = 0usize;
     // The unions are the work: counted, and Cancel looked at, group by group.
     crate::control::begin(groups.len());
     for (done, (key, parts, mut records)) in groups.into_iter().enumerate() {
@@ -3463,7 +3478,9 @@ fn dissolve(inp: &dyn Inputs, p: &Json) -> Result<ToolResult, String> {
             rounded.count_texts(ds, &records, &requests, false)?;
             attrs.extend(statistic_values(ds, &records, &requests, false, separator, &mut rounded)?);
         }
-        out.push(from_multipolygon(&u), attrs);
+        let shape = from_multipolygon(&u);
+        no_shape += usize::from(shape.is_none());
+        out.push(shape, attrs);
     }
     let n = out.features.len();
     // Features read, none with a polygon: an unusable result, so an error saying why.
@@ -3477,6 +3494,11 @@ fn dissolve(inp: &dyn Inputs, p: &Json) -> Result<ToolResult, String> {
     if not_polygons > 0 {
         losses.push(rustgis_data::loss::LossMessage { code: rustgis_data::loss::LossCode::DroppedFeature, text: format!(
             "Dissolve: {not_polygons} feature(s) left out, with their values: no geometry, an empty polygon, or a point or line rather than a polygon"
+        ) });
+    }
+    if no_shape > 0 {
+        losses.push(rustgis_data::loss::LossMessage { code: rustgis_data::loss::LossCode::DroppedGeometry, text: format!(
+            "Dissolve: {no_shape} feature(s) written without geometry: merging their polygons left no area (none to begin with, too small or thin beside the group's extent, or coordinates too large to merge)"
         ) });
     }
     let (said, rounded) = rounded_notice(&rounded, out.fields.get(first_added..).unwrap_or_default());
@@ -9904,6 +9926,48 @@ mod tests {
         assert!((geo::Area::unsigned_area(&union) - 2.0).abs() < 1e-9);
     }
 
+    /// A ring with a spike at its lexicographically least vertex has no winding there, and keeps
+    /// its area whichever way it goes around: alone, beside other polygons, as a hole, with a
+    /// hole, and millimetres across at projected coordinates, where products of them would
+    /// swallow its area.
+    #[test]
+    fn dissolve_union_keeps_rings_with_a_spike_at_their_least_vertex() {
+        use geo::{Area, MapCoords, Winding};
+        type Ring = geo::LineString<f64>;
+
+        let clockwise: Ring =
+            vec![(0.0, 0.0), (10.0, 0.0), (10.0, 10.0), (30.0, 10.0), (30.0, -10.0), (10.0, -10.0), (10.0, 0.0), (0.0, 0.0)].into();
+        let reversed = |r: &Ring| Ring::new(r.0.iter().rev().copied().collect());
+        let rect = |x, y, w, h| geo::Rect::new((x, y), (x + w, y + h)).to_polygon();
+        let solid = |r: &Ring| geo::Polygon::new(r.clone(), vec![]);
+        let square = rect(50.0, 0.0, 1.0, 1.0);
+        let window = rect(15.0, -5.0, 5.0, 10.0).exterior().clone();
+        for ring in [clockwise.clone(), reversed(&clockwise)] {
+            assert_eq!(ring.winding_order(), None);
+            let spiked = solid(&ring);
+            let away = Ring::new(clockwise.0.iter().map(|c| geo::Coord { x: c.x + 100.0, y: c.y }).collect());
+            let mut groups = vec![
+                (vec![spiked.clone()], 400.0),
+                (vec![spiked.clone(), square.clone()], 401.0),
+                (vec![square.clone(), spiked.clone()], 401.0),
+                (vec![spiked.clone(), solid(&away)], 800.0),
+                (vec![spiked.clone(), solid(&reversed(&away))], 800.0),
+                (vec![geo::Polygon::new(rect(-5.0, -20.0, 45.0, 40.0).exterior().clone(), vec![ring.clone()])], 1400.0),
+            ];
+            for hole in [window.clone(), reversed(&window)] {
+                groups.push((vec![geo::Polygon::new(ring.clone(), vec![hole])], 350.0));
+            }
+            for (polys, expected) in groups {
+                for (scale, x, y) in [(1.0, 0.0, 0.0), (0.001, 500_000.0, 5_000_000.0)] {
+                    let placed: Vec<_> =
+                        polys.iter().map(|p| p.map_coords(|c| geo::Coord { x: x + c.x * scale, y: y + c.y * scale })).collect();
+                    let area = dissolve_union(&placed).unsigned_area() / (scale * scale);
+                    assert!((area - expected).abs() < 0.01, "area {area}, expected {expected}: {placed:?}");
+                }
+            }
+        }
+    }
+
     #[test]
     fn dissolve_union_falls_back_for_out_of_range_exteriors_and_holes() {
         let wide = geo::LineString::from(vec![(0.0, 0.0), (1e160, 1.0), (1.0, 1.0), (0.0, 1.0)]);
@@ -10114,6 +10178,50 @@ mod tests {
             run("clip", "clip", both, None).err().unwrap_or_default(),
             format!("Clip: none of the 2 feature(s) of 'masks' covers anything: 1 with no polygon ({NO_POLYGON}), 1 with no area")
         );
+    }
+
+    /// Dissolve counts the groups whose polygons merge to nothing, and still writes their feature
+    /// with its count and statistics: coordinates out of range, every vertex in one place, and a
+    /// unit square that the overlay's grid has no room for beside a triangle 1e12° wide. A layer
+    /// whose groups all have an area says nothing.
+    #[test]
+    fn dissolve_counts_groups_left_without_geometry() {
+        let triangle = |far: f64| {
+            let at = |x, y| Coord::new(x, y);
+            Geometry::Polygon(vec![vec![vec![at(0.0, 0.0), at(far, 1.0), at(1.0, 1.0), at(0.0, 1.0), at(0.0, 0.0)]]])
+        };
+        let empty = [vec![triangle(1e160)], vec![sq(3.0, 3.0, 0.0)], vec![sq(2.0, 0.0, 1.0), triangle(1e12)]];
+        let run = |groups: &[Vec<Geometry>]| {
+            let fields = vec![Field::new("k", FieldType::Integer), Field::new("v", FieldType::Double)];
+            let mut polys = Dataset::new("polys", GeometryType::Polygon, fields);
+            for (k, group) in groups.iter().enumerate() {
+                for g in group {
+                    polys.push(Some(g.clone()), vec![Value::Int(k as i64), Value::Float(2.0)]);
+                }
+            }
+            let m = Map(HashMap::from([("polys".to_string(), polys)]));
+            let params = serde_json::json!({"input": "polys", "field": "k", "statistics": [{"field": "v", "statistic": "SUM"}]});
+            let res = crate::run("dissolve", &m, &params).unwrap();
+            let note = said(&res).into_iter().find(|m| m.contains("without geometry"));
+            let out = layer(res);
+            let rows: Vec<_> = (0..out.features.len())
+                .map(|r| (out.features.row(r).unwrap().geometry().is_some(), out.value(r, 1).as_f64(), out.value(r, 2).as_f64()))
+                .collect();
+            (rows, note)
+        };
+        let notice = |n: usize| {
+            format!(
+                "DroppedGeometry: Dissolve: {n} feature(s) written without geometry: merging their polygons left no area (none to begin with, too small or thin beside the group's extent, or coordinates too large to merge)"
+            )
+        };
+        let clean = vec![sq(0.0, 0.0, 1.0), sq(1.0, 0.0, 1.0)];
+        let row = |geometry: bool, group: &[Geometry]| (geometry, Some(group.len() as f64), Some(2.0 * group.len() as f64));
+        for group in &empty {
+            assert_eq!(run(&[clean.clone(), group.clone()]), (vec![row(true, &clean), row(false, group)], Some(notice(1))));
+        }
+        let rows = empty.iter().map(|g| row(false, g)).collect();
+        assert_eq!(run(&empty), (rows, Some(notice(3))));
+        assert_eq!(run(std::slice::from_ref(&clean)), (vec![row(true, &clean)], None));
     }
 
     /// Dissolve's groups, found by their keys' hash: in the order first met, −0 with 0, each NaN
