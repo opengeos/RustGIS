@@ -930,11 +930,10 @@ pub(in crate::cmd::layout) fn publication(s: &mut Session, p: &Value) -> CmdResu
                 let mut judged = cut;
                 for _ in 0..=s.map().layers.len() {
                     let least = {
-                        // The legend as a frame `judged` tall lists it: the width sets the scale, cut or not.
-                        let inner = ((fw - 2.0 * room_side).max(fw / 2.0), (lh - 2.0 * room_end).max(lh / 2.0));
-                        let fitted = fit_scale(s.map(), &extent, inner.0, inner.1).filter(|_| !whole_globe);
+                        // The legend as a frame `judged` tall lists it, at the scale such a frame takes.
+                        let inner = ((fw - 2.0 * room_side).max(fw / 2.0), (judged - 2.0 * room_end).max(judged / 2.0));
+                        let fitted = fit_frame(s.map(), &extent, whole_globe, inner);
                         let legend_h = fitted.map_or(0.0, |(center, scale)| {
-                            let scale = round_scale(scale);
                             let at = crate::render::layout::frame_render_scale(s.map(), center, scale);
                             if let Some(copy) = &mut copy {
                                 sync_to_frame(copy, center, scale, (fw, judged), at);
@@ -1000,25 +999,15 @@ pub(in crate::cmd::layout) fn publication(s: &mut Session, p: &Value) -> CmdResu
         warnings.push("the frame is too small to keep its grid's labels off the map's edges: they may cover them".into());
     }
     let (inner_w, inner_h) = ((fw - strip_w).max(fw / 2.0), (fh - strip_h).max(fh / 2.0));
-    let (center, scale) = if whole_globe {
-        // The globe seen whole fills the frame, centred where the view looks (#2337): fitting the
-        // whole Earth's flat footprint instead drew it a fraction of the frame, around 0°, 0°.
-        // Its size at a scale is the same at any latitude, so it is worked out on the equator,
-        // where the probe stays within the camera's resolutions.
-        let view = s.map().center_lonlat();
-        let scale = round_scale(globe_scale(s.map(), Coord::new(view.x, 0.0), inner_w.min(inner_h) * WHOLE_GLOBE_FILL));
-        let center = drawable_globe_center(s.map(), view, scale);
-        if center != view {
-            warnings.push(format!(
-                "the globe is centred at {:.1}° rather than the view's {:.1}° of latitude: nearer the pole, the frame can't draw it small enough to fit",
-                center.y, view.y
-            ));
-        }
-        (center, scale)
-    } else {
-        fit_scale(s.map(), &extent, inner_w, inner_h).ok_or("the extent can't be drawn on the map's projection")?
-    };
-    let scale = round_scale(scale);
+    let (center, scale) =
+        fit_frame(s.map(), &extent, whole_globe, (inner_w, inner_h)).ok_or("the extent can't be drawn on the map's projection")?;
+    if whole_globe && center != s.map().center_lonlat() {
+        warnings.push(format!(
+            "the globe is centred at {:.1}° rather than the view's {:.1}° of latitude: nearer the pole, the frame can't draw it small enough to fit",
+            center.y,
+            s.map().center_lonlat().y
+        ));
+    }
     // A name given past the limit is refused, as layout.new refuses it, not cut (#2639).
     let given = crate::cmd::within("name", "a layout's name", ps(p, "name").unwrap_or("Publication").trim(), crate::cmd::MAX_NAME)?;
     let (name, name_cut) = unique_name(s, "New Publication Layout", "the name given", &given);
@@ -2191,6 +2180,21 @@ pub(in crate::cmd::layout) fn publication(s: &mut Session, p: &Value) -> CmdResu
     Ok(
         json!({"layout": i, "name": name, "profile": profile.id, "page": [w, h], "scale": scale, "grid": step, "locator": locator, "style": style.code(), "arrangement": arrangement_used, "legendColumns": legend.as_ref().map(|_| legend_cols), "mapShift": [map_shift.0, map_shift.1], "veiled": veiled.is_some(), "legendBox": legend_rect.is_some() && !legend_bare, "elements": elements, "moved": moved, "coverage": coverage_written, "warnings": warnings}),
     )
+}
+
+/// The centre and scale of a frame of `map` with `inner` mm (width, height) inside its grid's label
+/// strips: `extent` fitted in it, or the whole globe filling it, centred where the view looks.
+fn fit_frame(map: &rustgis_map::Map, extent: &Extent, whole_globe: bool, (w, h): (f64, f64)) -> Option<(Coord, f64)> {
+    if !whole_globe {
+        return fit_scale(map, extent, w, h).map(|(center, scale)| (center, round_scale(scale)));
+    }
+    // The globe seen whole fills the frame, centred where the view looks (#2337): fitting the
+    // whole Earth's flat footprint instead drew it a fraction of the frame, around 0°, 0°.
+    // Its size at a scale is the same at any latitude, so it is worked out on the equator,
+    // where the probe stays within the camera's resolutions.
+    let view = map.center_lonlat();
+    let scale = round_scale(globe_scale(map, Coord::new(view.x, 0.0), w.min(h) * WHOLE_GLOBE_FILL));
+    Some((drawable_globe_center(map, view, scale), scale))
 }
 
 /// Reads `map`'s streamed layers as a frame `size` (mm) at 1:`scale` around `center` draws them,

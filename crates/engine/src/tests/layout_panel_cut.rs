@@ -2,7 +2,7 @@
 //! far as the panel allows, rather than not at all.
 
 use super::*;
-use rustgis_map::layout::{Element, Layout};
+use rustgis_map::layout::{Element, ElementKind, Layout};
 
 /// West, east and north of the areas; each test picks the south.
 fn area(south: f64) -> Value {
@@ -197,12 +197,50 @@ fn the_cut_counts_a_streamed_layers_classes() {
         .collect();
     let path = std::env::temp_dir().join(format!("rustgis-3266-{}-streamed.geojson", std::process::id()));
     std::fs::write(&path, json!({"type": "FeatureCollection", "features": features}).to_string()).unwrap();
-    for south in [-20.0, -16.0, -3.0] {
+    let streamed = || {
         let mut s = world();
         s.run("layer.addData", &json!({"path": path.display().to_string(), "stream": true, "name": "Streamed"})).unwrap();
-        s.run("layer.symbology", &json!({"layer": "Streamed", "type": "unique", "field": "k"})).unwrap();
-        let (_, warnings) = panel_of(s, json!({"extent": area(south)})).unwrap();
+        s
+    };
+    // The classes are taken from the rows, so from a map that has read them; the sheets under
+    // test get them on a layer not read yet.
+    let mut read = streamed();
+    read.map_mut().sync_sources(&rustgis_data::Extent::new(-60.0, -20.0, -30.0, -2.0), 1e7, true);
+    read.run("layer.symbology", &json!({"layer": "Streamed", "type": "unique", "field": "k"})).unwrap();
+    let renderer = read.map().layers.iter().find(|l| l.name == "Streamed").unwrap().renderer.clone();
+    assert!(matches!(&renderer, rustgis_map::Renderer::Unique { classes, .. } if classes.len() == 6), "{renderer:?}");
+    for south in [-20.0, -16.0, -3.0] {
+        let mut s = streamed();
+        s.map_mut().layers.iter_mut().find(|l| l.name == "Streamed").unwrap().renderer = renderer.clone();
+        let (l, warnings) = panel_of(s, json!({"extent": area(south)})).unwrap();
         assert!(!warnings.contains(LEGEND_CUT), "south {south}: {warnings}");
+        let legend = l.elements.iter().find_map(|e| match &e.kind {
+            ElementKind::Legend { exclude, .. } => Some((e.h, exclude)),
+            _ => None,
+        });
+        let (h, exclude) = legend.unwrap_or_else(|| panic!("south {south}: no legend"));
+        assert!(!exclude.iter().any(|n| n == "Streamed"), "south {south}: {exclude:?}");
+        // Six classes under the layer's name take more than the sample's layers alone.
+        let sample = panel(json!({"extent": area(south)})).unwrap();
+        let alone = named(&sample, "Legend").h;
+        assert!(h > alone + 15.0, "south {south}: {h} mm of rows, {alone} without the layer");
     }
     let _ = std::fs::remove_file(path);
+}
+
+#[test]
+fn a_cut_panel_of_the_whole_globe_keeps_a_long_legend_whole() {
+    for copies in [2, 4, 6] {
+        let mut s = world();
+        s.run("map.projection", &json!({"type": "globe"})).unwrap();
+        s.run("layer.symbology", &json!({"layer": "Countries", "type": "unique", "field": "continent"})).unwrap();
+        let cities = s.map().layers.iter().find(|l| l.name == "Cities").unwrap().clone();
+        for i in 0..copies {
+            let mut copy = cities.clone();
+            (copy.id, copy.name) = (1000 + i, format!("Cities {i}"));
+            s.map_mut().layers.push(copy);
+        }
+        let (_, warnings) = panel_of(s, json!({"extent": null})).unwrap();
+        assert!(!warnings.contains(LEGEND_CUT), "{copies} copies: {warnings}");
+    }
 }
