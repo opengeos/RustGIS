@@ -460,7 +460,7 @@ mod tests {
         let mut out = Pieces::default();
         write_to(&entries, &mut out).unwrap();
         // A central record is 46 bytes and the 10 of its name; the directory is 28,000.
-        assert_eq!(out.largest, 56);
+        assert_eq!(out.largest, 46 + entries[0].0.len());
         let archive = out.archive.into_inner();
         assert_eq!(read(&archive).unwrap(), entries);
         // Room for every entry and all but the last of the directory is refused.

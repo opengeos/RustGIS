@@ -220,10 +220,17 @@ impl<'a> Output<'a> {
 fn made_within(limit: &Limit, write: impl FnOnce(&mut dyn Write) -> Result<(), String>) -> Result<Vec<u8>, String> {
     let mut failed = None;
     let made = limit.file(|out| {
-        write(out).map_err(|why| {
-            failed = Some(why);
-            DataError::Format(String::new())
-        })
+        // A serializer writes a token at a time, each a call into `out` and a look at the limit.
+        let mut pieces = std::io::BufWriter::with_capacity(16 << 10, out);
+        match write(&mut pieces) {
+            Ok(()) => Ok(pieces.flush()?),
+            Err(why) => {
+                // What is left unwritten goes with the file, rather than be written as it is dropped.
+                let _ = pieces.into_parts();
+                failed = Some(why);
+                Err(DataError::Format(String::new()))
+            }
+        }
     });
     made.map_err(|e| failed.unwrap_or_else(|| e.to_string()))
 }
