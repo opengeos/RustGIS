@@ -94,12 +94,15 @@ jobs:
           if [ "$ACTION" = synchronize ]; then
             gh pr edit "$PR" --remove-label automerge || failed=1
           elif [ "$ACTION" = unlabeled ]; then
-            owner=$(gh api user --jq .login)
-            ids=$(gh api --paginate "repos/$GITHUB_REPOSITORY/pulls/$NUMBER/reviews?per_page=100" \
-              | jq -r --arg owner "$owner" '.[] | select((.user.login // "") == $owner and .state == "APPROVED" and (.body // "") == "Approved via automerge.") | .id')
-            for review_id in $ids; do
-              gh api -X PUT "repos/$GITHUB_REPOSITORY/pulls/$NUMBER/reviews/$review_id/dismissals" \
-                -f message="Automerge label removed" --silent || failed=1
-            done
+            # Reads in an if condition, where set -e doesn't stop the step; a failed read counts.
+            if owner=$(gh api user --jq .login) && ids=$(gh api --paginate "repos/$GITHUB_REPOSITORY/pulls/$NUMBER/reviews?per_page=100" \
+                | jq -r --arg owner "$owner" '.[] | select((.user.login // "") == $owner and .state == "APPROVED" and (.body // "") == "Approved via automerge.") | .id'); then
+              for review_id in $ids; do
+                gh api -X PUT "repos/$GITHUB_REPOSITORY/pulls/$NUMBER/reviews/$review_id/dismissals" \
+                  -f message="Automerge label removed" --silent || failed=1
+              done
+            else
+              failed=1
+            fi
           fi
           exit "$failed"
