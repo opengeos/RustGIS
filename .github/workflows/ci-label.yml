@@ -16,9 +16,6 @@ concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}-${{ github.event.label.name }}
   cancel-in-progress: true
 
-permissions:
-  contents: read
-
 jobs:
   cancel:
     name: Cancel label CI
