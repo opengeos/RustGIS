@@ -3679,19 +3679,26 @@ pub(crate) fn arcgis_error_text(v: &serde_json::Value) -> Option<String> {
     Some(format!("service error: {code}: {message}"))
 }
 
-/// An optional detail for a page notice. URL paths can hold keys, so only known status
-/// codes and fixed address-policy reasons are repeated from an error that contains a URL.
+/// An optional detail for a page notice. URL paths can hold keys. When an error contains
+/// an address, repeat only a parsed status or a fixed reason from the fetcher.
 fn page_error_detail(error: &str) -> String {
+    use crate::diagnostics::fetch_reason::*;
     if error.contains("://") {
         if let Some(status) = page_error_status(error) {
             return format!(" (HTTP {status})");
         }
-        // These are the fixed reasons from the fetcher's reach check. Use the literal, never
-        // any part of the surrounding error returned by a fetch.
-        return ["that address is never fetched", "a document on the web can't point into the local network"]
-            .into_iter()
-            .find(|&reason| error.strip_suffix(reason).is_some_and(|prefix| prefix.ends_with(": ")))
-            .map_or_else(String::new, |reason| format!(" ({reason})"));
+        let reasons = [PAGES_TIMED_OUT, ADDRESS_HAS_SPACES, HTTP_ONLY, DOWNGRADE_REDIRECT, FORBIDDEN_ADDRESS, PUBLIC_TO_LOCAL];
+        // The transport can prefix a URL and append details such as a size or browser error.
+        // Only emit a literal from the allowlist, even if the surrounding text is hostile.
+        let reason =
+            std::iter::once(error).chain(error.match_indices(": ").filter_map(|(at, sep)| error.get(at + sep.len()..))).find_map(|tail| {
+                reasons.into_iter().find(|&reason| tail == reason).or_else(|| {
+                    [(BROWSER_UNREACHABLE, " ("), (STALLED, " "), (LARGER_THAN, " ")]
+                        .into_iter()
+                        .find_map(|(reason, separator)| tail.strip_prefix(reason)?.starts_with(separator).then_some(reason))
+                })
+            });
+        return reason.map_or_else(String::new, |reason| format!(" ({reason})"));
     }
     let mut error = crate::diagnostics::redact(error);
     crate::diagnostics::cut_with_ellipsis(&mut error, MAX_REASON);
@@ -3718,7 +3725,7 @@ fn smaller_page_may_help(error: &str) -> bool {
         return status == 408 || (500..600).contains(&status);
     }
     let error = error.to_ascii_lowercase();
-    error != "the pages timed out"
+    error != crate::diagnostics::fetch_reason::PAGES_TIMED_OUT
         && !error.contains("cancelled")
         && ["timeout", "timed out", "connection reset", "connection aborted", "unexpected eof"].iter().any(|s| error.contains(s))
 }
@@ -3833,14 +3840,9 @@ fn wfs_type_name(url: &str) -> Option<String> {
 
 /// A DescribeFeatureType can expose a candidate without declaring a unique constraint.
 /// Use the sole required scalar property, and check its values at page boundaries.
-fn wfs_schema_order(url: &str, bytes: &[u8]) -> Option<String> {
+fn wfs_schema_order(url: &str, root: Node<'_, '_>) -> Option<String> {
     const XSD: &str = "http://www.w3.org/2001/XMLSchema";
     let name = wfs_type_name(url)?;
-    // Only one type's schema is needed. A dense 4 MiB document could allocate far more as a
-    // parsed tree, while the first feature page is still in memory.
-    let doc =
-        crate::xml::parse(std::str::from_utf8(bytes).ok()?, ParsingOptions { nodes_limit: 4096, ..ParsingOptions::default() }).ok()?;
-    let root = doc.root_element();
     if !root.has_tag_name((XSD, "schema")) {
         return None;
     }
@@ -3876,6 +3878,27 @@ enum WfsSortValue {
 }
 
 impl WfsSortValue {
+    /// Restrict text to ASCII letters and digits. Collations can ignore accents, width,
+    /// punctuation and spaces, and may equate digit runs that differ only in leading zeroes.
+    /// Folding case and digit runs covers those ties. A server can still define its own collation.
+    fn text(value: &str) -> Option<Self> {
+        let value = serde_json::from_str::<String>(value).ok()?;
+        if value.is_empty() || !value.bytes().all(|b| b.is_ascii_alphanumeric()) {
+            return None;
+        }
+        let mut normalized = String::with_capacity(value.len());
+        for run in value.as_bytes().chunk_by(|a, b| a.is_ascii_digit() == b.is_ascii_digit()) {
+            let run = std::str::from_utf8(run).ok()?;
+            let trimmed = run.trim_start_matches('0');
+            if trimmed.is_empty() {
+                normalized.push('0');
+            } else {
+                normalized.extend(trimmed.chars().map(|c| c.to_ascii_lowercase()));
+            }
+        }
+        Some(Self::Text(normalized))
+    }
+
     /// Normalizes a raw JSON number to significant digits times a power of ten without rounding.
     fn number(value: &str) -> Option<Self> {
         let (mantissa, exponent) = match value.split_once(['e', 'E']) {
@@ -3909,14 +3932,15 @@ fn wfs_page_last_key(features: &[Box<RawValue>], key: &str, last: Option<&WfsSor
         let properties = serde_json::from_str::<Properties<'_>>(feature.get()).ok()?.properties;
         let value = properties.get(key)?.get();
         match value.as_bytes().first()? {
-            // Some stores ignore case or trailing whitespace when sorting text.
-            b'"' => serde_json::from_str::<String>(value).ok().map(|text| WfsSortValue::Text(text.trim_end().to_ascii_lowercase())),
+            b'"' => WfsSortValue::text(value),
             b'-' | b'0'..=b'9' => WfsSortValue::number(value),
             _ => None,
         }
     };
     let first = sort_value(features.first()?)?;
-    if last == Some(&first) {
+    // The schema names one scalar type. A number and a string may sort as the same
+    // value after server-side coercion, so stop when the types change at a boundary.
+    if last.is_some_and(|last| last == &first || std::mem::discriminant(last) != std::mem::discriminant(&first)) {
         return None;
     }
     sort_value(features.last()?)
@@ -4083,14 +4107,15 @@ enum Phase {
 }
 
 /// WFS offsets normally use the service's default order. On a rejection, try one schema
-/// and restart in its order while retaining the original first page until the new one lands.
+/// and restart in its order while retaining the original rows until a usable replacement lands.
 #[derive(Debug)]
 enum WfsOrder {
+    FirstOffset,
     Original,
     Describe {
         refusal: String,
     },
-    /// No last value until the first sorted page replaces the original.
+    /// No last value until the first sorted page replaces the original rows.
     Sorted {
         key: String,
         last: Option<WfsSortValue>,
@@ -4298,7 +4323,7 @@ fn read_first(url: &str, first: Vec<u8>, max: usize, paging: Option<ArcgisPaging
 }
 
 /// Longest a reader of [`Pages`] waits for a layer's description ([`Pages::describing`]).
-/// On timeout, WFS stops and keeps its first page. Other services proceed without the schema.
+/// On timeout, WFS stops and keeps the rows already read. Other services proceed without the schema.
 pub const DESCRIPTION_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
 
 /// Most bytes a reader of [`Pages`] takes for a layer's description. This metadata has a separate
@@ -4424,11 +4449,11 @@ impl Pages {
                 unidentified: self.features.iter().filter_map(|f| unidentified_hash(f)).collect(),
                 overlap: false,
                 duplicates,
-                order: WfsOrder::Original,
+                order: WfsOrder::FirstOffset,
             };
             return self.advance();
         }
-        if let Phase::WfsOffsets { size, offset, order, .. } = &mut self.phase {
+        if let Phase::WfsOffsets { size, order, .. } = &mut self.phase {
             if let WfsOrder::Describe { refusal } = order {
                 let bytes = match answer {
                     Ok(bytes) => bytes,
@@ -4437,7 +4462,14 @@ impl Pages {
                         return self.stop(format!("the feature description couldn't be read{why}; the rest aren't read"));
                     }
                 };
-                let Some(key) = wfs_schema_order(&self.url, &bytes) else {
+                // Bound the XML tree while the original feature rows are still held.
+                let Some(schema) = std::str::from_utf8(&bytes)
+                    .ok()
+                    .and_then(|text| crate::xml::parse(text, ParsingOptions { nodes_limit: 4096, ..ParsingOptions::default() }).ok())
+                else {
+                    return self.stop("the feature description couldn't be parsed or is too large; the rest aren't read".into());
+                };
+                let Some(key) = wfs_schema_order(&self.url, schema.root_element()) else {
                     return self.stop("the feature description gave no usable sort key; the rest aren't read".into());
                 };
                 // A server can send more than requested. Keep the sorted requests within our
@@ -4448,18 +4480,19 @@ impl Pages {
                 self.from = std::mem::replace(&mut self.next, next);
                 return self.advance();
             }
-            // The first offset can be refused by a server without a natural order. User-provided
-            // sorting is never replaced, and later failures don't restart a partially read layer.
-            if matches!(order, WfsOrder::Original)
-                && *offset == *size
-                && query_value(&self.url, "SORTBY").is_none()
-                && let Err(error) = &answer
-                && page_error_status(error) == Some(400)
-                && let Some(next) = wfs_schema_url(&self.url)
-            {
-                *order = WfsOrder::Describe { refusal: page_error_detail(error) };
-                self.from = std::mem::replace(&mut self.next, next);
-                return self.advance();
+            // A rejected first offset can mean there is no natural order. Explicit sorting
+            // and every offset after the first are handled without a restart.
+            if matches!(order, WfsOrder::FirstOffset) {
+                *order = WfsOrder::Original;
+                if query_value(&self.url, "SORTBY").is_none()
+                    && let Err(error) = &answer
+                    && page_error_status(error) == Some(400)
+                    && let Some(next) = wfs_schema_url(&self.url)
+                {
+                    *order = WfsOrder::Describe { refusal: page_error_detail(error) };
+                    self.from = std::mem::replace(&mut self.next, next);
+                    return self.advance();
+                }
             }
         }
         if let Phase::Describe { pbf } = self.phase {
@@ -4559,34 +4592,47 @@ impl Pages {
                 if returned == 0 {
                     return self.stop("the WFS sent an empty page before its reported total; the rest aren't read".into());
                 }
-                let key = match order {
-                    WfsOrder::Sorted { key, last, .. } => {
-                        let Some(end) = wfs_page_last_key(&more, key, last.as_ref()) else {
-                            let why = if restart {
-                                "the first sorted page had a missing or unusable sort value"
-                            } else {
-                                "a sorted page boundary had a missing, unusable or repeated sort value"
-                            };
-                            return self.stop(format!("{why}; the rest aren't read"));
+                let sorted = if let WfsOrder::Sorted { key, last, .. } = order {
+                    let Some(end) = wfs_page_last_key(&more, key, last.as_ref()) else {
+                        let why = if restart {
+                            "the first sorted page had a missing or unusable sort value"
+                        } else {
+                            "a sorted page boundary had a missing, unusable or repeated sort value"
                         };
-                        if last.replace(end).is_none() {
-                            // Offsets must count one order from the start. Drop the old first
-                            // page only after a usable replacement has landed.
-                            self.features.clear();
-                            self.doc = std::mem::take(&mut page);
-                            ids.clear();
-                            unidentified.clear();
-                            *offset = 0;
-                            *duplicates = 0;
-                        }
-                        Some(key.as_str())
-                    }
-                    _ => None,
+                        return self.stop(format!("{why}; the rest aren't read"));
+                    };
+                    Some((key.as_str(), last, end))
+                } else {
+                    None
                 };
+                if restart {
+                    // Offsets count one order from the start. A replacement must preserve the
+                    // number of rows already kept, even if every later sorted request fails.
+                    // Count ids within the sorted page independently of the unsorted prefix.
+                    let mut replacement_ids = std::collections::HashSet::new();
+                    more.retain(|f| feature_id(f).is_none_or(|id| replacement_ids.insert(id)));
+                    if more.len() < read {
+                        let distinct = more.len();
+                        return self.stop(format!(
+                            "the first sorted page returned only {distinct} distinct feature(s); the original rows are kept"
+                        ));
+                    }
+                    self.features.clear();
+                    self.doc = std::mem::take(&mut page);
+                    *ids = replacement_ids;
+                    unidentified.clear();
+                    *offset = 0;
+                    *duplicates = 0;
+                } else {
+                    more.retain(|f| feature_id(f).is_none_or(|id| ids.insert(id)));
+                }
+                let key = sorted.map(|(key, last, end)| {
+                    *last = Some(end);
+                    key
+                });
                 let hashes: Vec<_> = more.iter().filter_map(|f| unidentified_hash(f)).collect();
                 *overlap |= hashes.iter().any(|h| unidentified.contains(h));
                 unidentified.extend(hashes);
-                more.retain(|f| feature_id(f).is_none_or(|id| ids.insert(id)));
                 *duplicates = duplicates.saturating_add(returned.saturating_sub(more.len()));
                 if more.is_empty() {
                     return self.stop("the WFS repeated an earlier page instead of advancing; the rest aren't read".into());
@@ -6813,13 +6859,31 @@ mod tests {
     fn wfs_restarts_rejected_offset_pages_in_schema_order() {
         let url = "https://wfs.example.org/wfs?SERVICE=WFS&VERSION=2.0.0&REQUEST=GetFeature&TYPENAMES=roads&COUNT=50000";
         let first = br#"{"features":[{"id":"roads.tmp-9","properties":{"record_number":"9"}},{"id":"roads.tmp-2","properties":{"record_number":"2"}}]}"#;
-        for (end, next_key, tie) in [
-            ("2", "3", false),
-            ("2", "2.0", true),
-            ("2", r#""2""#, false),
-            (r#""a""#, r#""A ""#, true),
-            ("9007199254740992", "9007199254740993.0", false),
-            ("9007199254740993", "9.007199254740993E15", true),
+        enum Outcome {
+            Complete,
+            StopAtBoundary,
+            KeepOriginal,
+        }
+        use Outcome::*;
+        for (end, next_key, outcome) in [
+            ("2", "3", Complete),
+            ("2", "2.0", StopAtBoundary),
+            ("2", r#""2""#, StopAtBoundary),
+            (r#""2""#, "2.0", StopAtBoundary),
+            (r#""É""#, r#""é""#, KeepOriginal),
+            (r#""e""#, r#""é""#, StopAtBoundary),
+            (r#""é""#, r#""e\u0301""#, KeepOriginal),
+            (r#""ss""#, r#""ß""#, StopAtBoundary),
+            (r#""i""#, r#""İ""#, StopAtBoundary),
+            (r#""a""#, r#""ａ""#, StopAtBoundary),
+            (r#""a""#, r#""a\u0000""#, StopAtBoundary),
+            (r#""a""#, r#"" a""#, StopAtBoundary),
+            (r#""ab""#, r#""a-b""#, StopAtBoundary),
+            (r#""a010b""#, r#""A10B""#, StopAtBoundary),
+            (r#""a00b""#, r#""a0b""#, StopAtBoundary),
+            (r#""a""#, r#""A ""#, StopAtBoundary),
+            ("9007199254740992", "9007199254740993.0", Complete),
+            ("9007199254740993", "9.007199254740993E15", StopAtBoundary),
         ] {
             let (bytes, note) = join_pages(url, first.to_vec(), 100, |next| {
                 let offset = query_value(next, "STARTINDEX");
@@ -6839,13 +6903,25 @@ mod tests {
             });
             let doc: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
             let ids: Vec<_> = doc["features"].as_array().unwrap().iter().map(|f| f["id"].as_str().unwrap()).collect();
-            if tie {
-                assert_eq!(ids, ["roads.tmp-1", "roads.tmp-2"], "{end} / {next_key}");
-                let note = note.unwrap();
-                assert!(note.contains("2 of 3 WFS features read") && note.contains("repeated sort value"), "{note}");
-            } else {
-                assert_eq!(ids, ["roads.tmp-1", "roads.tmp-2", "roads.tmp-9"], "{end} / {next_key}");
-                assert_eq!(note, None);
+            match outcome {
+                Complete => {
+                    assert_eq!(ids, ["roads.tmp-1", "roads.tmp-2", "roads.tmp-9"], "{end} / {next_key}");
+                    assert_eq!(note, None);
+                }
+                StopAtBoundary => {
+                    assert_eq!(ids, ["roads.tmp-1", "roads.tmp-2"], "{end} / {next_key}");
+                    let note = note.unwrap();
+                    assert!(note.contains("2 of 3 WFS features read") && note.contains("repeated sort value"), "{note}");
+                }
+                KeepOriginal => {
+                    assert_eq!(ids, ["roads.tmp-9", "roads.tmp-2"], "{end} / {next_key}");
+                    let note = note.unwrap();
+                    assert!(
+                        note.contains("2 of 3 WFS features read")
+                            && note.contains("first sorted page had a missing or unusable sort value"),
+                        "{note}"
+                    );
+                }
             }
         }
     }
@@ -6860,6 +6936,13 @@ mod tests {
             (None, Err("http status: 500"), "the first sorted page couldn't be read (http status: 500)"),
             (None, Ok("[]"), "the first sorted page isn't a feature collection"),
             (None, Ok(r#"{"features":[{"id":"roads.1","properties":{}}]}"#), "the first sorted page had a missing or unusable sort value"),
+            (
+                None,
+                Ok(
+                    r#"{"features":[{"id":"roads.1","properties":{"record_number":"a"}},{"id":"roads.2","properties":{"record_number":"É"}}]}"#,
+                ),
+                "the first sorted page had a missing or unusable sort value",
+            ),
             (None, Err("cannot read https://wfs.example.org/private-path"), "the first sorted page couldn't be read;"),
         ] {
             let (bytes, note) = join_pages(url, first.to_vec(), 100, |next| {
@@ -6883,6 +6966,141 @@ mod tests {
             assert!(note.contains(why), "{note}");
             assert!(note.contains("the page after feature 2 couldn't be read (http status: 400: no natural order)"), "{note}");
             assert!(!note.contains("private-path"), "{note}");
+        }
+    }
+
+    /// A sorted restart cannot trade an accumulated prefix for a shorter partial read.
+    #[test]
+    fn wfs_sorted_restart_preserves_the_original_row_count() {
+        const URL: &str = "https://wfs.example.org/wfs?SERVICE=WFS&VERSION=2.0.0&REQUEST=GetFeature&TYPENAMES=roads&COUNT=50000";
+        for (pages, count, sorted_count, later_error) in [
+            (8, 1_000, 1_000, None),
+            (8, 1_000, 1_000, Some("HTTP 400")),
+            (1, 60_000, 50_000, None),
+            (1, 1_000, 10, Some("HTTP 500")),
+            (1, 1_000, 1_000, Some("cancelled while it was read")),
+        ] {
+            let original = pages * count;
+            let mut asked = Vec::new();
+            let (bytes, note) = super::join_pages(URL, 100_000, |url| {
+                let param = |key| query_value(url, key);
+                if param("REQUEST") == Some("DescribeFeatureType") {
+                    return Ok(WFS_SORT_SCHEMA.to_vec());
+                }
+                if param("RESULTTYPE") == Some("hits") {
+                    return Ok(br#"<FeatureCollection numberMatched="90000"/>"#.to_vec());
+                }
+                let (start, size, source) = if let Some(offset) = param("STARTINDEX") {
+                    if param("SORTBY").is_none() {
+                        assert_eq!(offset.parse::<usize>().unwrap(), original);
+                        return Err("HTTP 400".into());
+                    }
+                    asked.push((offset.parse::<usize>().unwrap(), param("COUNT").unwrap().parse::<usize>().unwrap()));
+                    if offset != "0"
+                        && let Some(error) = later_error
+                    {
+                        return Err(error.into());
+                    }
+                    (offset.parse::<usize>().unwrap(), sorted_count, "sorted")
+                } else {
+                    (param("cursor").map_or(0, |v| v.parse().unwrap()), count, "original")
+                };
+                let features: Vec<_> = (start..start + size)
+                    .map(|id| serde_json::json!({"id": format!("{source}.{id}"), "properties":{"record_number":"same"}}))
+                    .collect();
+                let mut body = serde_json::json!({"features":features});
+                if source == "original" && start + size < original {
+                    body["links"] = serde_json::json!([{"rel":"next","href":format!("{URL}&cursor={}",start + size)}]);
+                }
+                Ok(body.to_string().into_bytes())
+            })
+            .unwrap();
+            let replaced = sorted_count == original;
+            let doc: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+            let features = doc["features"].as_array().unwrap();
+            assert_eq!(features.len(), original, "{pages} x {count}, sorted {sorted_count}, {later_error:?}");
+            assert_eq!(features[0]["id"], if replaced { "sorted.0" } else { "original.0" });
+            assert_eq!(asked[0], (0, original.min(50_000)));
+            let note = note.unwrap();
+            assert!(note.contains(&format!("{original} of 90000 WFS features read")), "{note}");
+            if replaced {
+                assert_eq!(asked.len(), 2);
+                assert!(note.contains("cancelled while it was read"), "{note}");
+            } else {
+                assert_eq!(asked.len(), 1);
+                assert!(note.contains("the first sorted page returned only"), "{note}");
+            }
+        }
+    }
+
+    /// Compare the rows after deduplication on both sides of the replacement.
+    #[test]
+    fn wfs_sorted_restart_counts_distinct_service_ids() {
+        let url = "https://wfs.example.org/wfs?SERVICE=WFS&VERSION=2.0.0&REQUEST=GetFeature&TYPENAMES=roads";
+        let first = br#"{"features":[{"id":"old.1"},{"id":"old.1"}]}"#.to_vec();
+        for new in [["new.1", "new.1"], ["new.1", "new.2"]] {
+            let (bytes, note) = super::join_pages(url, 4, |next| {
+                match (query_value(next, "REQUEST"), query_value(next, "STARTINDEX"), query_value(next, "cursor")) {
+                    (Some("DescribeFeatureType"), None, _) => Ok(WFS_SORT_SCHEMA.to_vec()),
+                    (_, None, Some("2")) => Ok(br#"{"features":[{"id":"old.2"}]}"#.to_vec()),
+                    (_, None, _) if query_value(next, "RESULTTYPE") == Some("hits") => {
+                        Ok(br#"<FeatureCollection numberMatched="5"/>"#.to_vec())
+                    }
+                    (_, None, _) => {
+                        let mut body: serde_json::Value = serde_json::from_slice(&first).unwrap();
+                        body["links"] = serde_json::json!([{"rel":"next","href":format!("{url}&cursor=2")}]);
+                        Ok(body.to_string().into_bytes())
+                    }
+                    (_, Some("3"), _) => Err("HTTP 400".into()),
+                    (_, Some("0"), _) => Ok(serde_json::json!({"features":[
+                        {"id":new[0],"properties":{"record_number":"a"}},
+                        {"id":new[1],"properties":{"record_number":"b"}}
+                    ]})
+                    .to_string()
+                    .into_bytes()),
+                    (_, Some("2"), _) if new[0] != new[1] => Ok(br#"{"features":[
+                    {"id":"new.2","properties":{"record_number":"c"}},
+                    {"id":"new.3","properties":{"record_number":"d"}}
+                ]}"#
+                    .to_vec()),
+                    (_, Some("2"), _) => Err("HTTP 400".into()),
+                    _ => panic!("unexpected request: {next}"),
+                }
+            })
+            .unwrap();
+            let doc: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+            let ids: Vec<_> = doc["features"].as_array().unwrap().iter().map(|f| f["id"].as_str().unwrap()).collect();
+            let note = note.unwrap();
+            if new[0] == new[1] {
+                assert_eq!(ids, ["old.1", "old.2"]);
+                assert!(note.contains("the first sorted page returned only 1 distinct feature"), "{note}");
+            } else {
+                assert_eq!(ids, ["new.1", "new.2", "new.3"]);
+                assert!(note.contains("paging row limit"), "{note}");
+            }
+            assert!(note.contains("1 repeated service-id rows ignored"), "{note}");
+        }
+    }
+
+    #[test]
+    fn wfs_unreadable_schema_has_its_own_notice() {
+        let url = "https://wfs.example.org/wfs?SERVICE=WFS&VERSION=2.0.0&REQUEST=GetFeature&TYPENAMES=roads";
+        let first = br#"{"features":[{"id":"roads.1"}]}"#;
+        let too_many_nodes = format!("<schema>{}</schema>", "<element/>".repeat(4096));
+        for schema in ["<schema", &too_many_nodes] {
+            let (bytes, note) =
+                join_pages(url, first.to_vec(), 100, |next| match (query_value(next, "REQUEST"), query_value(next, "STARTINDEX")) {
+                    (Some("DescribeFeatureType"), None) => Ok(schema.as_bytes().to_vec()),
+                    (_, None) => Ok(br#"<FeatureCollection numberMatched="2"/>"#.to_vec()),
+                    (_, Some("1")) => Err("HTTP 400".into()),
+                    _ => panic!("unexpected request: {next}"),
+                });
+            assert_eq!(serde_json::from_slice::<serde_json::Value>(&bytes).unwrap()["features"], serde_json::json!([{"id":"roads.1"}]));
+            let note = note.unwrap();
+            assert!(
+                note.contains("1 of 2 WFS features read") && note.contains("the feature description couldn't be parsed or is too large"),
+                "{note}"
+            );
         }
     }
 
@@ -6913,6 +7131,29 @@ mod tests {
             let note = note.unwrap();
             assert!(note.contains(&format!("1 of 2 WFS features read: the page after feature 1 couldn't be read{why};")), "{note}");
         }
+    }
+
+    #[test]
+    fn wfs_address_bearing_page_errors_keep_only_fixed_reasons() {
+        for (text, reason) in [
+            (
+                "the browser couldn't reach it (offline, blocked by a browser extension or the network, or the server doesn't accept requests from web pages): the authenticated request failed",
+                "the browser couldn't reach it",
+            ),
+            ("nothing came in 15 seconds", "nothing came in"),
+            ("larger than 6000 bytes", "larger than"),
+            ("the pages timed out", "the pages timed out"),
+            ("the address has spaces in it", "the address has spaces in it"),
+            ("only http:// and https:// addresses are fetched", "only http:// and https:// addresses are fetched"),
+            ("a redirect from https to http", "a redirect from https to http"),
+            ("that address is never fetched", "that address is never fetched"),
+            ("a document on the web can't point into the local network", "a document on the web can't point into the local network"),
+        ] {
+            let error = crate::diagnostics::message_with_address("https://example.invalid/private-path?token=synthetic", text);
+            assert_eq!(page_error_detail(&error), format!(" ({reason})"), "{text}");
+            assert_eq!(page_error_detail(&format!("untrusted prefix {error}")), format!(" ({reason})"));
+        }
+        assert_eq!(page_error_detail("https://example.invalid/private-path: other text"), "");
     }
 
     /// The caller's sort stays in the feature requests, and hits never add an inferred sort.
