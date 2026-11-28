@@ -6538,23 +6538,47 @@ fn render_frame(
                                 Labels::Turned(to) | Labels::Tilted(to, _) => Some(*to),
                                 Labels::Own | Labels::Shared => None,
                             };
-                            let pole = tries
-                                .then(|| area_labels::pole(ctx, g, bw / bh, shown))
-                                .flatten()
-                                // Out of view it isn't tried, so View Unplaced shows the label here.
-                                // Locked, it is: the lock names a place by its number, the pole's
-                                // first, and an unseen place is passed over as the lock is taken.
-                                .filter(|&(_, (px, py))| {
-                                    let (w, h) = shown.map_or((vw, vh), |to| (to.width, to.height));
-                                    display.locked || ((0.0..=w).contains(&f64::from(px)) && (0.0..=h).contains(&f64::from(py)))
-                                });
+                            // Locked at the pole: where it was then, not where a search finds it
+                            // now, as along a flat stretch many places are as good.
+                            let key = (lid, label_id(row), ci, 0);
+                            let at_pole = lock.as_ref().and_then(|k| k.get(&key)).is_some_and(|won| won.place == 0);
+                            let held = map.label_lock_line_anchors.get(&key).copied().filter(|_| tries && at_pole);
+                            let pole = match held {
+                                Some(anchor) => match &globe {
+                                    Some(globe) => globe.forward(anchor),
+                                    None => flat.forward(anchor).map(|p| view.to_screen(p)),
+                                }
+                                .map(|(x, y)| (x as f32, y as f32)),
+                                None => tries
+                                    .then(|| area_labels::pole(ctx, g, bw / bh, shown))
+                                    .flatten()
+                                    // Out of view it isn't tried, so View Unplaced shows the label
+                                    // here. Locked, it is: the lock names a place by its number,
+                                    // the pole's first, and an unseen place is passed over as the
+                                    // lock is taken.
+                                    .filter(|&(_, (px, py))| {
+                                        let (w, h) = shown.map_or((vw, vh), |to| (to.width, to.height));
+                                        display.locked || ((0.0..=w).contains(&f64::from(px)) && (0.0..=h).contains(&f64::from(py)))
+                                    })
+                                    .map(|(here, _)| here),
+                            };
+                            // Each place's own on the map, while the lock is taken (never from a
+                            // tilted view), for it to keep.
+                            if tries && display.locked && lock.is_none() && !matches!(labels_to, Labels::Tilted(..)) {
+                                let on_map = |(x, y): (f32, f32)| match &globe {
+                                    Some(globe) => globe.inverse(f64::from(x), f64::from(y)),
+                                    None => flat.inverse(view.camera.to_map(f64::from(x), f64::from(y), view.width, view.height)),
+                                };
+                                let anchors = vec![pole.and_then(on_map), on_map((x as f32, y as f32))];
+                                line_places = Some(LinePlaces { anchors, ..Default::default() });
+                            }
                             // Here again as the place after the pole's, with a pole this frame or
                             // without, so a lock that took it second still finds it.
                             if tries {
                                 line_alternatives.push(LabelPlace { x: lx, y: ly, angle: turned, glyphs: Vec::new() });
                             }
                             let (px, py) = match pole {
-                                Some((pole, _)) => place_at(pole, class.placement),
+                                Some(pole) => place_at(pole, class.placement),
                                 // Locked without one, the pole's number keeps a place no view
                                 // shows, so a lock taken now names the label point by its own.
                                 None if tries && display.locked => (NO_PLACE, NO_PLACE),

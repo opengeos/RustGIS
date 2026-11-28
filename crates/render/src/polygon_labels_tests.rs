@@ -322,3 +322,26 @@ fn a_crowded_label_locked_without_a_pole_is_unplaced() {
         assert_eq!(r.unplaced.iter().filter(|l| l.text == "Lake").count(), 1, "turned {bearing}");
     }
 }
+
+/// A lock keeps the map place a polygon label's pole was at, not the search: along a flat stretch
+/// many places are as good, and which one a search finds changes with the view.
+#[test]
+fn a_locked_polygon_label_stays_at_the_place_it_was_locked() {
+    for bearing in [0.0, 90.0] {
+        let (mut m, _) = map(Geometry::Polygon(vec![u()]), true);
+        let mut v = view();
+        v.camera.bearing = bearing;
+        m.label_display.locked = true;
+        let placed = at(&v, one(&mut m, &v));
+        let kept: Vec<Coord> = m.label_lock_line_anchors.values().copied().collect();
+        assert_eq!(kept.len(), 1, "turned {bearing}");
+        assert!((kept[0].x - placed.x).abs() < 2e-3 && (kept[0].y - placed.y).abs() < 2e-3, "{kept:?} {placed:?}");
+        // Another place along the base, as another search might find.
+        let other = c(placed.x + 0.05, placed.y);
+        m.label_lock_line_anchors.values_mut().for_each(|a| *a = other);
+        let mut moved = view_at(0.03, 0.02);
+        moved.camera.bearing = bearing;
+        let after = at(&moved, one(&mut m, &moved));
+        assert!((after.x - other.x).abs() < 2e-3 && (after.y - other.y).abs() < 2e-3, "turned {bearing}: {after:?} {other:?}");
+    }
+}
