@@ -93,6 +93,7 @@ pub(in crate::cmd::layout) fn element_inputs(input: &crate::cmd::InputContext<'_
     let frame = frame_of(layout, p)?;
     if kind == "legend"
         && legend_exclude(input, layout, frame, p)?.is_none()
+        && legend_layer_order(input, layout, frame, p)?.is_none()
         && legend_labels(input, layout, frame, p)?.is_none()
         && legend_class_labels(input, layout, frame, p)?.is_none()
     {

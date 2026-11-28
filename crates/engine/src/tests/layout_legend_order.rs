@@ -124,6 +124,22 @@ fn an_order_requires_its_capability_wherever_it_is_saved() {
     }
 }
 
+/// The layers an order names are the command's inputs, as those a legend leaves out are: what an
+/// approval binds. Added or updated.
+#[test]
+fn the_layers_an_order_names_are_the_commands_inputs() {
+    let (s, legend) = laid_out();
+    let named = |s: &Session, n: &str| (s.map().instance_id(), s.map().layer_by_name(n).unwrap().id);
+    for (id, p) in [
+        ("layout.addElement", json!({"kind": "legend", "layerOrder": ["Rivers"]})),
+        ("layout.update", json!({"element": legend, "layerOrder": ["Rivers"]})),
+    ] {
+        let spec = crate::cmd::all().into_iter().find(|c| c.id == id).unwrap();
+        let inputs = spec.inputs.unwrap()(&crate::cmd::InputSource::input_context(&s), &p).unwrap();
+        assert!(inputs.layers.contains(&named(&s, "Rivers")), "{id}: {:?}", inputs.layers);
+    }
+}
+
 #[test]
 fn an_order_that_overflows_a_fitted_legend_is_checked_again() {
     let (mut s, legend) = laid_out();
