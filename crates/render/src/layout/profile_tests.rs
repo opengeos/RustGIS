@@ -133,6 +133,64 @@ fn the_page_line_is_not_a_straight_line_of_longitude_and_latitude() {
     assert!(s.values.iter().flatten().all(|v| (v - along).abs() < 0.05));
 }
 
+/// The middle of the pixels `at` (a run along the profile, its curve flat at its top), at their
+/// centres.
+fn middle(at: impl Iterator<Item = u32>) -> f64 {
+    let at: Vec<u32> = at.collect();
+    at.iter().map(|v| f64::from(*v) + 0.5).sum::<f64>() / at.len().max(1) as f64
+}
+
+/// A profile's highest point is drawn straight under the place it comes from, and straight beside it
+/// for a vertical section line, whichever way the frame is turned.
+#[test]
+fn a_profiles_peak_is_drawn_straight_across_from_its_place() {
+    let crs = Crs::from_epsg(31983).unwrap();
+    let peak_at = crs.transformer().unwrap().from_lonlat(AGULHAS_NEGRAS).unwrap();
+    let peak =
+        move |e: f64, n: f64| 1000.0 + 1500.0 * (-((e - peak_at.x).powi(2) + (n - peak_at.y).powi(2)) / (2.0 * 900.0f64.powi(2))).exp();
+    for (line, side, bearing) in [
+        (SectionLine::Horizontal(AGULHAS_NEGRAS), ProfileSide::Bottom, 0.0),
+        (SectionLine::Horizontal(AGULHAS_NEGRAS), ProfileSide::Top, 25.0),
+        (SectionLine::Vertical(AGULHAS_NEGRAS), ProfileSide::Right, 0.0),
+        (SectionLine::Vertical(AGULHAS_NEGRAS), ProfileSide::Left, -15.0),
+    ] {
+        let mut maps = vec![utm_map(dem(peak))];
+        let (mut l, id) = page(line, side, (bearing, 0.0));
+        if let Some(ElementKind::Profile(p)) = l.element_mut(id).map(|e| &mut e.kind) {
+            (p.guides, p.fill) = (false, None);
+        }
+        // Where the frame shows the peak, in the page's pixels at 2 a point.
+        let map = maps.first().unwrap();
+        let (fw, fh) = (FRAME_MM.2 * PT_PER_MM, FRAME_MM.3 * PT_PER_MM);
+        let cam = frame_camera(map, CENTER, 200_000.0, bearing, 0.0);
+        let (px, py) = cam.try_to_screen(map.to_map(AGULHAS_NEGRAS).unwrap(), fw, fh).unwrap();
+        let dpi = 192.0;
+        let pm = render(&l, &mut maps, dpi, &PageInfo::default()).unwrap();
+        let (_, _, k) = page_geometry(&l, dpi);
+        let ppp = k / PT_PER_MM;
+        let e = l.element(id).unwrap();
+        let (x0, y0, x1, y1) = ((e.x * k) as u32, (e.y * k) as u32, ((e.x + e.w) * k) as u32, ((e.y + e.h) * k) as u32);
+        let dark = |x: u32, y: u32| pm.pixel(x, y).is_some_and(|p| p.red() < 90 && p.green() < 90 && p.blue() < 90 && p.alpha() > 200);
+        // The curve's point farthest from its base, in the middle of the profile (its numbers and
+        // names are at its ends).
+        let found = if side.is_horizontal() {
+            let (lo, hi) = (x0 + (x1 - x0) / 5, x1 - (x1 - x0) / 5);
+            let top = |x: u32| (y0..y1).find(|y| dark(x, *y)).unwrap_or(y1);
+            let highest = (lo..hi).map(top).min().unwrap();
+            middle((lo..hi).filter(|x| top(*x) == highest)) - FRAME_MM.0 * k - px * ppp
+        } else {
+            let (lo, hi) = (y0 + (y1 - y0) / 5, y1 - (y1 - y0) / 5);
+            let reach = |y: u32| match side {
+                ProfileSide::Right => (x0..x1).rev().find(|x| dark(*x, y)).map_or(0, |x| x - x0),
+                _ => (x0..x1).find(|x| dark(*x, y)).map_or(0, |x| x1 - x),
+            };
+            let farthest = (lo..hi).map(reach).max().unwrap();
+            middle((lo..hi).filter(|y| reach(*y) == farthest)) - FRAME_MM.1 * k - py * ppp
+        };
+        assert!(found.abs() <= 3.0, "{side:?} turned {bearing}: {found} pixels off");
+    }
+}
+
 /// What keeps a profile from being drawn is said, one notice with each profile and why: a tilted
 /// frame, a section line running the other way, a band the raster hasn't, a raster read in place, a
 /// section line that isn't there, and no data along the line. A drawable one says nothing.
@@ -170,6 +228,21 @@ fn a_profile_not_drawn_says_why() {
     // Drawn, it draws its placeholder otherwise.
     let mut maps = maps;
     assert!(render(&tilted, &mut maps, 96.0, &PageInfo::default()).is_ok());
+}
+
+/// A value axis given keeps to it: the samples' own ends otherwise, out to round numbers.
+#[test]
+fn a_profiles_value_axis_is_round_or_given() {
+    let base = Profile::new(1, "A".into(), "DEM".into(), ProfileSide::Bottom);
+    assert_eq!(value_axis(&base, (412.0, 2_791.0)), (0.0, 3_000.0, 1_000.0));
+    let (lo, hi, step) = value_axis(&base, (12.3, 12.9));
+    assert!((lo - 12.2).abs() < 1e-9 && (hi - 13.0).abs() < 1e-9 && (step - 0.2).abs() < 1e-12, "{lo} {hi} {step}");
+    let given = Profile { min: Some(400.0), max: Some(2_900.0), ..base.clone() };
+    assert_eq!(value_axis(&given, (412.0, 2_791.0)).0, 400.0);
+    assert_eq!(value_axis(&given, (412.0, 2_791.0)).1, 2_900.0);
+    // Flat, it still has a span.
+    let (lo, hi, _) = value_axis(&base, (5.0, 5.0));
+    assert!(lo < 5.0 && hi > 5.0);
 }
 
 /// A gap of no data along the line leaves a gap in the samples, which breaks the curve: two runs,

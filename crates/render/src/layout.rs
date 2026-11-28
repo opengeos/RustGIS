@@ -696,8 +696,10 @@ fn draw_page(
                     None => placeholder(&mut pm, r, "Chart", ppp),
                 }
             }
-            // Its curve comes in its own step (#2863 part 2d); what it reads is said meanwhile.
-            ElementKind::Profile(_) => placeholder(&mut pm, r, "Profile", ppp),
+            ElementKind::Profile(p) => match profile_samples(layout, maps, p) {
+                Ok((samples, section)) => draw_profile(&mut pm, r, p, (&samples, &section), layout.decimal_comma, ppp),
+                Err(_) => placeholder(&mut pm, r, "Profile", ppp),
+            },
             ElementKind::Rectangle { fill, outline, width, radius, dash } => {
                 // Square corners filled as before, so an existing layout draws to the same pixels.
                 let rounded = rounded_rect(r, (*radius * PT_PER_MM * ppp) as f32);
