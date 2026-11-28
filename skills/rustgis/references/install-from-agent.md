@@ -33,7 +33,7 @@ Get-Command rustgis-cli, winget -ErrorAction SilentlyContinue
 The documented Windows release assets are x64 (`windows-x86_64`) and, where a
 release has them, ARM64 (`windows-aarch64`). On ARM64, use the ARM64 asset when
 the release has one (winget installs x64 only). If an existing CLI works, keep
-it; also check that the desktop app is installed. Prefer a package manager
+it unless the user wants a newer version (section 2); also check that the desktop app is installed. Prefer a package manager
 already present. Do not install a package manager just to avoid a release
 download, and do not silently elevate privileges.
 
@@ -59,10 +59,14 @@ winget's default is the per-user installer; use
 If elevation needs the user's password, leave that interaction to the user;
 the portable route below does not require system-wide installation.
 
-A package manager can lag behind the releases. After installing, compare
-`rustgis --version` (or the version the package manager reports) with the
+A package manager can lag behind the releases. **Before** installing, compare
+the version it offers (`winget show`, `brew info`, …) with the
 [latest release](https://github.com/opengeos/RustGIS/releases/latest); if it is
-older, use the checked download below.
+older, use a checked download below instead, so that two versions aren't
+installed side by side. If an older one is already installed and the user wants
+the new one, ask whether to remove the old one first. If it stays, open the new
+app and register its CLI by their full paths: the Start menu entry, shortcuts
+and PATH can still lead to the old one.
 
 Package managers handle their package integrity checks. For direct downloads,
 verify each downloaded asset against that same release's `SHA256SUMS` before
