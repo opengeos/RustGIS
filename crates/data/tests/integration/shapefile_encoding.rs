@@ -75,10 +75,10 @@ fn named_parts(field: &[u8], text: &[u8], ldid: u8, cpg: Option<&[u8]>, rows: us
 }
 
 /// Why text was read as UTF-8, as the notes of text that isn't UTF-8 end.
-const NO_OTHER_ENCODING: &str = "no .cpg file names another encoding RustGIS reads (a .cpg file containing 950 names Big5)";
+const NO_OTHER_ENCODING: &str = "no .cpg or .cst file names another encoding RustGIS reads (a .cpg or .cst file containing 950 names Big5)";
 
-/// The end of a notice of text that isn't valid in `encoding`: UTF-8 is read when no `.cpg` names
-/// another, so it says that; another encoding was declared, so it names it.
+/// The end of a notice of text that isn't valid in `encoding`: for UTF-8 it explains why no
+/// `.cpg` or `.cst` selected another encoding. For another encoding it names what was declared.
 fn cause(encoding: &str) -> String {
     match encoding {
         "UTF-8" => NO_OTHER_ENCODING.to_string(),

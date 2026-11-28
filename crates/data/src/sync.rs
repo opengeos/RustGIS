@@ -207,12 +207,21 @@ mod native {
     }
 
     /// The SHA-256 of the file's bytes, read a block at a time, each counted as progress
-    /// ([`crate::progress`]) and stopping once the run is cancelled.
+    /// ([`crate::progress`]) and stopping once the run is cancelled. An oversized .cst
+    /// leaves the source without a sync record, so it can't be published.
     fn sha256(path: &Path) -> Result<String> {
         use sha2::Digest;
         use std::io::Read;
-        let mut file = crate::provenance::open(path)?;
+        let file = crate::provenance::open(path)?;
         let metadata = file.metadata().ok();
+        let cst = path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("cst"));
+        let limit = crate::dbf::MAX_CODE_PAGE_BYTES as u64;
+        let too_large = || DataError::Format(format!("{} is too large to record for Publish to Source", path.display()));
+        if cst && metadata.as_ref().is_some_and(|m| m.len() > limit) {
+            return Err(too_large());
+        }
+        // Bound the hash even if the declaration grows after the metadata check.
+        let mut file = file.take(if cst { limit + 1 } else { u64::MAX });
         let mut hasher = sha2::Sha256::new();
         let mut buf = vec![0u8; 1 << 16];
         loop {
@@ -222,6 +231,9 @@ mod native {
             }
             hasher.update(buf.get(..n).unwrap_or_default());
             crate::progress::step(n)?;
+        }
+        if cst && file.limit() == 0 {
+            return Err(too_large());
         }
         let hash: String = hasher.finalize().iter().map(|b| format!("{b:02x}")).collect();
         crate::provenance::hashed(path, metadata.as_ref(), hash.clone());
@@ -386,6 +398,24 @@ mod tests {
         let names: Vec<(&str, bool)> = sync.files.iter().map(|(n, s)| (n.as_str(), s.is_some())).collect();
         assert_eq!(names, [("a.shp", true), ("a.shx", true), ("a.dbf", true), ("a.prj", false), ("a.cpg", true)]);
         assert!(sync.changed(&path).unwrap().is_empty());
+    }
+
+    /// Reading still runs with an oversized declaration, but there is no publish baseline.
+    #[test]
+    fn an_oversized_cst_prevents_recording_a_publish_baseline() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a.shp");
+        let cst = path.with_extension("CsT");
+        std::fs::write(&path, "shp").unwrap();
+        std::fs::write(&cst, vec![b' '; crate::dbf::MAX_CODE_PAGE_BYTES]).unwrap();
+        let record = FileSync::read(&path).unwrap();
+        std::fs::File::options().write(true).open(&cst).unwrap().set_len(crate::dbf::MAX_CODE_PAGE_BYTES as u64 + 1).unwrap();
+        let (read, sync) = FileSync::around(&path, || std::fs::read_to_string(&path)).unwrap();
+        assert_eq!(read.unwrap(), "shp");
+        assert!(sync.is_none());
+        let changed = record.changed(&path).unwrap();
+        assert_eq!(changed.len(), 1);
+        assert!(changed[0].eq_ignore_ascii_case("a.cst"), "{changed:?}");
     }
 
     #[test]

@@ -3,7 +3,7 @@
 use encoding_rs as rs;
 use shapefile::dbase::{CodePageMark, UnicodeLossy, encoding::DynEncoding};
 
-const MAX_CODE_PAGE_BYTES: usize = 1024;
+pub(crate) const MAX_CODE_PAGE_BYTES: usize = 1024;
 
 /// Keep the selection thread-safe; dbase's dynamic decoder is created per read because it
 /// is `Send` but not `Sync`, whereas feature sources can be shared between readers.
@@ -151,13 +151,21 @@ pub(crate) fn encoding(cpg: Option<&[u8]>, cst: Option<&[u8]>, ldid: u8, notes: 
         if cpg.is_some() {
             notes.push("Shapefile: unsupported or empty .cpg");
         }
+        // A .cst is a convention and can name the wrong encoding. A single-byte code page
+        // can decode any byte, so the note is the only sign of which declaration was used.
         notes.push(format!("Shapefile: code page taken from the .cst ({})", encoding.name()));
         return (encoding, true);
     }
     let page = ldid_code_page(ldid);
     let resolved = page.and_then(DbfEncoding::from_number);
-    for ext in [cpg.map(|_| "cpg"), cst.map(|_| "cst")].into_iter().flatten() {
-        let text = format!("Shapefile: unsupported or empty .{ext}; using the .dbf code page, or UTF-8 if unavailable");
+    let unusable = match (cpg, cst) {
+        (Some(_), Some(_)) => Some(".cpg and .cst"),
+        (Some(_), None) => Some(".cpg"),
+        (None, Some(_)) => Some(".cst"),
+        (None, None) => None,
+    };
+    if let Some(sidecars) = unusable {
+        let text = format!("Shapefile: unsupported or empty {sidecars}; using the .dbf code page, or UTF-8 if unavailable");
         notes.push(if ldid == 0 {
             crate::loss::Note::loss(crate::loss::LossCode::AssumedEncoding, text)
         } else {
@@ -166,11 +174,11 @@ pub(crate) fn encoding(cpg: Option<&[u8]>, cst: Option<&[u8]>, ldid: u8, notes: 
     }
     // No language driver: UTF-8, as it always was, without a note.
     if ldid == 0 {
-        return (DbfEncoding::Utf8, cpg.is_none() && cst.is_none());
+        return (DbfEncoding::Utf8, unusable.is_none());
     }
     if let Some(encoding) = resolved {
-        // Preserve the publish refusal for an unusable .cpg when there is no usable .cst.
-        return (encoding, cpg.is_none());
+        // Publish keeps the sidecars, so edited text must agree with their declaration.
+        return (encoding, unusable.is_none());
     }
     let named = page.map_or_else(String::new, |p| match page_name(p) {
         Some(name) => format!(" (code page {p}, {name})"),
@@ -205,10 +213,10 @@ fn page_name(page: u16) -> Option<&'static str> {
 }
 
 /// The end of each note of text that isn't UTF-8: why a `.dbf`'s text was read as UTF-8, and what
-/// names another encoding. A `.cpg` comes before the code page, so text is read as UTF-8 only when
-/// no `.cpg` names another encoding RustGIS reads: the file names none, names UTF-8, or names a
-/// code page RustGIS can't decode.
-pub(crate) const NO_OTHER_ENCODING: &str = "no .cpg file names another encoding RustGIS reads (a .cpg file containing 950 names Big5)";
+/// names another encoding. A usable `.cpg` or `.cst` comes before the DBF language driver, so
+/// at this point no `.cpg` or `.cst` file names another encoding RustGIS reads.
+pub(crate) const NO_OTHER_ENCODING: &str =
+    "no .cpg or .cst file names another encoding RustGIS reads (a .cpg or .cst file containing 950 names Big5)";
 
 /// The end of each note of text that isn't valid in `encoding`: for UTF-8, why the text was read as
 /// it ([`NO_OTHER_ENCODING`]); for another, that the file declares it.
@@ -459,8 +467,9 @@ fn read_code_page(path: &std::path::Path, spellings: [&str; 8], notes: &mut crat
 
 /// Every ASCII case of the extension, the conventional spellings first: tried in turn,
 /// without scanning a potentially large directory, and the first there wins.
-pub(crate) const CPG_SPELLINGS: [&str; 8] = ["cpg", "CPG", "Cpg", "cPg", "cpG", "CPg", "CpG", "cPG"];
-pub(crate) const CST_SPELLINGS: [&str; 8] = ["cst", "CST", "Cst", "cSt", "csT", "CSt", "CsT", "cST"];
+pub const CPG_SPELLINGS: [&str; 8] = ["cpg", "CPG", "Cpg", "cPg", "cpG", "CPg", "CpG", "cPG"];
+/// Every ASCII case of the `.cst` extension, in the order tried by the DBF reader.
+pub const CST_SPELLINGS: [&str; 8] = ["cst", "CST", "Cst", "cSt", "csT", "CSt", "CsT", "cST"];
 
 /// Reads at most one byte more than a label can hold, so oversized declarations stay unusable.
 pub(crate) fn try_read_code_page(path: &std::path::Path, spellings: [&str; 8]) -> std::io::Result<Option<Vec<u8>>> {

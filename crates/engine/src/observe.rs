@@ -23,6 +23,8 @@ enum Presence {
     Required,
     /// Missing is `None`; an empty file is a revision (a monitored source, a Shapefile component).
     Optional,
+    /// Only regular files count as encoding declarations.
+    OptionalFile,
     /// A SQLite `-wal`/`-journal`: missing or empty is `None`, since SQLite creates an empty
     /// `-wal` even for a read-only open of a clean WAL-mode file and cannot remove it again.
     Sidecar,
@@ -42,6 +44,9 @@ impl FileRevision {
             return Ok(None);
         }
         if !metadata.is_file() {
+            if presence == Presence::OptionalFile {
+                return Ok(None);
+            }
             let article = if noun == "archive" { "an" } else { "a" };
             return Err(format!("{shown}: expected {article} {noun} file; restore the file and retry"));
         }
@@ -121,11 +126,11 @@ impl Observation {
         let primary = FileRevision::read(path, Presence::Optional, "source")?;
         let mut companions = Vec::new();
         if has_extension(path, &["shp"]) {
-            for ext in [
-                "dbf", "shx", "prj", "cpg", "CPG", "Cpg", "cPg", "cpG", "CPg", "CpG", "cPG", "cst", "CST", "Cst", "cSt", "csT", "CSt",
-                "CsT", "cST",
-            ] {
+            for ext in ["dbf", "shx", "prj"].into_iter().chain(rustgis_data::io::CPG_SPELLINGS) {
                 companions.push(FileRevision::read(&path.with_extension(ext), Presence::Optional, "source")?);
+            }
+            for ext in rustgis_data::io::CST_SPELLINGS {
+                companions.push(FileRevision::read(&path.with_extension(ext), Presence::OptionalFile, "source")?);
             }
         } else if has_extension(path, &["mif"]) {
             // Its attributes: the spellings `rustgis_data::io` reads.
@@ -226,6 +231,12 @@ mod tests {
             let path = main.display().to_string();
             let mut observed = Observation::source(&path).unwrap();
             assert!(!observed.missing());
+            if main.extension().is_some_and(|ext| ext == "shp") {
+                let cst = main.with_extension("cst");
+                std::fs::create_dir(&cst).unwrap();
+                assert_eq!(Observation::source(&path).unwrap(), observed);
+                std::fs::remove_dir(&cst).unwrap();
+            }
             // Created and rewritten: every component the reader opens counts.
             for ext in exts {
                 let component = main.with_extension(ext);

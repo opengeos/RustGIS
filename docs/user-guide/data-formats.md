@@ -61,10 +61,13 @@ picking or dropping loose files in the web app. A notice identifies a code page 
 UTF-8 (including `65001`), DOS code pages such as CP437 and CP850 (numeric, `CP` or `IBM`
 labels), Windows code pages such as `1252`, `CP1252` and `Windows-1252`, ISO-8859 encodings
 and common East Asian encodings are supported. The Esri `0x57` DBF marker
-is read as Windows-1252. An unreadable, empty, invalid, oversized or unsupported declaration gives
-a notice before RustGIS tries the next source. UTF-8 is the final fallback. Bytes that are invalid
-in the selected encoding become replacement characters, and a notice counts those values and
-names their fields and encoding. The same rules apply to ZIPs and large files read in place.
+is read as Windows-1252. An unreadable, empty, invalid, oversized or unsupported `.cpg` or `.cst`
+gives a notice before RustGIS tries the next source. An unsupported DBF code page gives a notice
+and falls back to UTF-8. Files without encoding metadata keep the UTF-8 default. Unsupported
+characters become replacement characters, and when text isn't valid in the encoding it is read
+in (Big5 text without a usable `.cpg` or `.cst` read as UTF-8, or a byte that isn't valid in the
+Shift_JIS, GBK, EUC-KR or Big5 a file declares, say) a notice counts those values, names their
+fields, and names that encoding. This applies to zipped files and large files read in place too.
 See the [DBF language-driver support inventory](shapefile-encoding.md) for every recognized
 marker and the legacy code pages that still use the UTF-8 fallback.
 

@@ -2164,10 +2164,11 @@ fn a_streamed_shapefile_says_text_that_isnt_utf8_once_and_in_its_exports() {
     let dir = Dir(std::env::temp_dir().join(format!("rustgis-streamed-not-utf8-{}-{nanos}", std::process::id())));
     std::fs::create_dir_all(&dir.0).unwrap();
     // What the notice must carry: the count, the field and the replacement, not its wording.
-    // `encoding` is what the text was read in, and the end of the note says why: no `.cpg` named
-    // another encoding for UTF-8, or that the file declares the code page.
+    // `encoding` is what the text was read in, and the end of the note says why: no `.cpg` or `.cst`
+    // named another encoding for UTF-8, or that the file declares the code page.
     let says = |t: &str, encoding: &str| {
-        let why = if encoding == "UTF-8" { "no .cpg file names another encoding".to_string() } else { format!("declares {encoding}") };
+        let why =
+            if encoding == "UTF-8" { "no .cpg or .cst file names another encoding".to_string() } else { format!("declares {encoding}") };
         ["1 text value", "'NAME'", "U+FFFD", ".cpg", &format!("isn't valid {encoding}"), &why].iter().all(|k| t.contains(k))
     };
     // 臺北101 in Big5, and as many bytes of ASCII. The last value is named Big5 by its language
@@ -26205,7 +26206,7 @@ fn shapefile_by_its_shp_address() {
     let mark = s.notice_mark();
     s.run("layer.addUrl", &json!({"url": format!("{base}/cst/rios.shp"), "name": "Com cst"})).unwrap();
     let said = s.notices_since(mark);
-    assert!(said.iter().any(|n| n.text.contains("code page taken from the .cst")), "{said:?}");
+    assert_eq!(said.iter().filter(|n| n.text.contains("code page taken from the .cst")).count(), 1, "{said:?}");
     assert!(!said.iter().any(|n| n.text.contains("optional files")), "{said:?}");
     // Without a .prj or .cpg (404), it is read as a local Shapefile without them.
     let r = s.run("layer.addUrl", &json!({"url": format!("{base}/plain/rios.shp"), "name": "Sem prj"})).unwrap();
@@ -26337,7 +26338,7 @@ fn shapefile_by_its_shp_address() {
     let mark = s.notice_mark();
     s.run("layer.addDownload", &json!({"id": id, "url": cst, "name": "Com cst pela janela"})).unwrap();
     let said = s.notices_since(mark);
-    assert!(said.iter().any(|n| n.text.contains("code page taken from the .cst")), "{said:?}");
+    assert_eq!(said.iter().filter(|n| n.text.contains("code page taken from the .cst")).count(), 1, "{said:?}");
     assert!(!said.iter().any(|n| n.text.contains("optional files")), "{said:?}");
     // Through the app too, what was left out is said.
     let plain = format!("{base}/plain/rios.shp");

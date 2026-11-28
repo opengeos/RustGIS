@@ -1472,7 +1472,11 @@ mod tests {
         let (loose, report) = crate::io::read_path(&path).unwrap();
         let clean_read = |ds: &Dataset, messages: &[crate::loss::Note]| {
             assert_eq!(ds.features[0].attrs[0], Value::Text("Muñoz".into()));
-            assert!(messages.iter().any(|m| m.loss.is_none() && m.contains("code page taken from the .cst")), "{messages:?}");
+            assert_eq!(
+                messages.iter().filter(|m| m.loss.is_none() && m.contains("code page taken from the .cst")).count(),
+                1,
+                "{messages:?}"
+            );
             assert!(!messages.iter().any(|m| m.loss == Some(crate::loss::LossCode::ChangedEncoding)), "{messages:?}");
         };
         clean_read(&loose, &report.messages);
@@ -1514,6 +1518,25 @@ mod tests {
             report.messages
         );
         assert!(invalid_text(&report.messages), "{:?}", report.messages);
+
+        std::fs::write(&cpg, "not-a-code-page").unwrap();
+        let (_, report) = crate::io::read_path(&path).unwrap();
+        let mut assumptions = report.messages.iter().filter(|m| m.loss == Some(crate::loss::LossCode::AssumedEncoding));
+        let assumed = assumptions.next().expect("the fallback is reported");
+        assert!(assumed.contains(".cpg and .cst"), "{assumed:?}");
+        assert!(assumptions.next().is_none(), "{:?}", report.messages);
+        std::fs::remove_file(&cpg).unwrap();
+
+        // Read can fall back to Windows-1252, but publish would keep the unusable .cst.
+        dbf[29] = 0x57;
+        std::fs::write(&dbf_path, &dbf).unwrap();
+        let (mut fallback, sync) = read(&path);
+        assert_eq!(fallback.features[0].attrs[0], Value::Text("Café".into()));
+        fallback.features.set_value(0, 0, Value::Text("Cafés".into())).unwrap();
+        let e = shapefile(&fallback, &path, &sync).err().expect("publish must refuse the unusable .cst").to_string();
+        assert!(e.contains("unsupported or empty .cst") && e.contains("nothing was written"), "{e}");
+        assert_eq!(std::fs::read(&dbf_path).unwrap(), dbf);
+        assert_eq!(std::fs::read(&cst).unwrap(), b"not-a-code-page");
 
         dbf[29] = 0xF0; // UTF-8 in the header must lose to a usable .cst.
         std::fs::write(&dbf_path, &dbf).unwrap();

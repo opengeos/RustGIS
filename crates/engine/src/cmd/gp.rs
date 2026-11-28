@@ -4052,7 +4052,7 @@ fn names_file(source: &str, destination: &std::path::Path) -> bool {
     }
     let shapefile = source.extension().is_some_and(|e| e.eq_ignore_ascii_case("shp"));
     let companion = |ext: &str| source.with_extension(ext).canonicalize().is_ok_and(|p| p.as_path() == destination);
-    shapefile && ["dbf", "shx", "prj", "cpg", "cst"].iter().any(|&ext| companion(ext) || companion(ext.to_ascii_uppercase().as_str()))
+    shapefile && ["dbf", "DBF", "shx", "SHX", "prj", "PRJ", "cpg", "CPG"].into_iter().chain(rustgis_data::io::CST_SPELLINGS).any(companion)
 }
 
 /// Adds a tool's table to the project under its name: in place of a table of that name, or, for
@@ -5134,9 +5134,12 @@ mod file_tests {
         std::fs::write(&archive, b"zip").unwrap();
         std::fs::write(&companion, b"dbf").unwrap();
         let archive_file = archive.canonicalize().unwrap();
-        let companion_file = companion.canonicalize().unwrap();
+        let cst = root.join("roads.CsT");
+        std::fs::write(&cst, b"ISO-8859-1").unwrap();
+        let source = root.join("roads.shp").display().to_string();
         assert!(names_file(&archive.join("roads.shp").display().to_string(), &archive_file));
-        assert!(names_file(&root.join("roads.shp").display().to_string(), &companion_file));
+        assert!(names_file(&source, &companion.canonicalize().unwrap()));
+        assert!(names_file(&source, &cst.canonicalize().unwrap()));
         assert!(!names_file(&root.join("roads.dbf").display().to_string(), &archive_file));
         std::fs::remove_dir_all(root).unwrap();
     }
