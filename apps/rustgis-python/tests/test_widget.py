@@ -236,3 +236,7 @@ def test_app_src_preserves_fragments_and_existing_query():
     assert _app_src("https://web.rustgis.app/?webgl#view", "de") == "https://web.rustgis.app/?webgl&embed&lang=de#view"
     assert _app_src("https://web.rustgis.app/?webgl&theme=dark", None) == "https://web.rustgis.app/?webgl&theme=dark&embed"
     assert _app_src("https://web.rustgis.app/?#frag", None) == "https://web.rustgis.app/?embed#frag"
+    # An explicit language replaces one already in the address; without one, the address's stays.
+    assert _app_src("https://web.rustgis.app/?lang=fr#view", "de") == "https://web.rustgis.app/?embed&lang=de#view"
+    assert _app_src("https://web.rustgis.app/?webgl&lang=fr&lang=es", "de") == "https://web.rustgis.app/?webgl&embed&lang=de"
+    assert _app_src("https://web.rustgis.app/?lang=fr#view", None) == "https://web.rustgis.app/?lang=fr&embed#view"

@@ -1382,6 +1382,8 @@ fn services(inbox: Inbox, font_inbox: Inbox, notes: Notes, ctx: egui::Context, e
             } else if let Some(exts) = crate::picker::filter_extensions(purpose) {
                 let label = if purpose == "project" {
                     rustgis_ui_egui::tl!("Projects and JSON data (RustGIS, QGIS, GeoLibre)")
+                } else if purpose == "geolibre" {
+                    rustgis_ui_egui::tl!("GeoLibre project")
                 } else {
                     "RustGIS items"
                 };

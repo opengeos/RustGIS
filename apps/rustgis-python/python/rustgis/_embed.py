@@ -292,8 +292,12 @@ def _app_src(url: Optional[str], lang: Optional[str]) -> str:
     """
     base = url or os.environ.get("RUSTGIS_WEB_URL") or DEFAULT_URL
     parts = urlsplit(base)
+    kept = [q for q in parts.query.split("&") if q]
+    if lang:
+        # The app reads the first `lang`: an explicit one replaces any the address holds.
+        kept = [q for q in kept if q.split("=", 1)[0] != "lang"]
     extra = "embed" + (f"&lang={quote(lang)}" if lang else "")
-    query = f"{parts.query}&{extra}" if parts.query else extra
+    query = "&".join(kept + [extra])
     return urlunsplit((parts.scheme, parts.netloc, parts.path, query, parts.fragment))
 
 
