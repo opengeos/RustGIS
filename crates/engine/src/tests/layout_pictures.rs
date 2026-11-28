@@ -620,7 +620,7 @@ fn a_project_with_a_damaged_picture_file_opens_and_says_so() {
         })
         .collect();
     let document = serde_json::json!({
-        "format": 2,
+        "format": crate::project::FORMAT,
         "name": "Damaged pictures",
         "active_map": 0,
         "maps": [{"name": "Map", "layers": [], "basemap": "Paper", "camera": {"center": {"x": 0, "y": 0}, "res": 30000}}],
