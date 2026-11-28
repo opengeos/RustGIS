@@ -920,58 +920,47 @@ pub(in crate::cmd::layout) fn publication(s: &mut Session, p: &Value) -> CmdResu
             // down to the locator and the 30·k the panel's check asks for, or the 40·k the map's
             // frame needs, plus what moves under the map, which that pass has yet to give back. Or it
             // cuts the legend: those texts, then the locator and the whole legend.
-            let least = area.zip(panel_head).map_or(0.0, |((cut, fw), (head, tw, moved))| {
-                // A streamed layer is measured on a copy of the map read as the frame would read it:
+            let least = area.zip(panel_head).map_or(0.0, |((_, fw), (head, tw, moved))| {
+                // The legend is measured once, as the uncut frame lists it: every cut takes that
+                // frame's scale (the width sets it) and lists no more, as a shorter frame leaves
+                // out as many context layers or more.
+                let inner = ((fw - 2.0 * room_side).max(fw / 2.0), (lh - 2.0 * room_end).max(lh / 2.0));
+                // A streamed layer is measured on a copy of the map read as that frame reads it:
                 // the session's is only changed after the last refusal.
                 let mut copy = s.map().layers.iter().any(|l| l.is_streamed()).then(|| s.map().clone());
-                // A frame the legend makes taller can take context layers whole, and its legend
-                // lists them: measured again at that height, until it asks for no taller one. Each
-                // taller frame takes another layer in, so the layers bound the rounds.
-                let mut judged = cut;
-                for _ in 0..=s.map().layers.len() {
-                    let least = {
-                        // The legend as a frame `judged` tall lists it, at the scale such a frame takes.
-                        let inner = ((fw - 2.0 * room_side).max(fw / 2.0), (judged - 2.0 * room_end).max(judged / 2.0));
-                        let fitted = fit_frame(s.map(), &extent, whole_globe, inner);
-                        let legend_h = fitted.map_or(0.0, |(center, scale)| {
-                            let at = crate::render::layout::frame_render_scale(s.map(), center, scale);
-                            if let Some(copy) = &mut copy {
-                                sync_to_frame(copy, center, scale, (fw, judged), at);
-                            }
-                            let map = match &mut copy {
-                                Some(copy) => copy,
-                                None => s.map_mut(),
-                            };
-                            let context = context_at(map, center, scale, (fw, judged));
-                            // A legend whose size isn't known yet (a layer or picture still loading) counts as no
-                            // rows here; the placement later gives it a fixed size and warns if that doesn't fit.
-                            let rows = legend_sizes(map, at, &context).map_or(0.0, |sizes| sizes[0].1);
-                            let bar = colorbar
-                                .then(|| rustgis_map::layout::colorbar_layer(map, None))
-                                .flatten()
-                                .filter(|l| l.raster.as_ref().is_some_and(|r| rustgis_map::layout::color_scale(r).is_some()))
-                                .map_or(0.0, |l| colorbar_mm(&l.name, tw - 2.0 * legend_pad) + if rows > 0.0 { 2.0 } else { 0.0 });
-                            rows + bar
-                        });
-                        // The locator shrinks to 0.45 of the column before the legend under it does.
-                        let column = match legend_h {
-                            h if h <= 0.0 => 0.0,
-                            h if locators.is_empty() => h + 2.0 * legend_pad,
-                            h => {
-                                let (n, gap) = (locators.len() as f64, 3.0 * k);
-                                let side = ((tw - (n - 1.0) * gap) / n).min(52.0 * k);
-                                let under = 3.0 * k + h + 2.0 * legend_pad;
-                                (under / 0.55).min(side + under)
-                            }
-                        };
-                        ((head + 31.0 * k).max(41.0 * k) + moved).max(head + column + 1.0 * k)
-                    };
-                    if least <= judged {
-                        break;
+                let fitted = fit_frame(s.map(), &extent, whole_globe, inner);
+                let legend_h = fitted.map_or(0.0, |(center, scale)| {
+                    let at = crate::render::layout::frame_render_scale(s.map(), center, scale);
+                    if let Some(copy) = &mut copy {
+                        sync_to_frame(copy, center, scale, (fw, lh), at);
                     }
-                    judged = least;
-                }
-                judged
+                    let map = match &mut copy {
+                        Some(copy) => copy,
+                        None => s.map_mut(),
+                    };
+                    let context = context_at(map, center, scale, (fw, lh));
+                    // A legend whose size isn't known yet (a layer or picture still loading) counts as no
+                    // rows here; the placement later gives it a fixed size and warns if that doesn't fit.
+                    let rows = legend_sizes(map, at, &context).map_or(0.0, |sizes| sizes[0].1);
+                    let bar = colorbar
+                        .then(|| rustgis_map::layout::colorbar_layer(map, None))
+                        .flatten()
+                        .filter(|l| l.raster.as_ref().is_some_and(|r| rustgis_map::layout::color_scale(r).is_some()))
+                        .map_or(0.0, |l| colorbar_mm(&l.name, tw - 2.0 * legend_pad) + if rows > 0.0 { 2.0 } else { 0.0 });
+                    rows + bar
+                });
+                // The locator shrinks to 0.45 of the column before the legend under it does.
+                let column = match legend_h {
+                    h if h <= 0.0 => 0.0,
+                    h if locators.is_empty() => h + 2.0 * legend_pad,
+                    h => {
+                        let (n, gap) = (locators.len() as f64, 3.0 * k);
+                        let side = ((tw - (n - 1.0) * gap) / n).min(52.0 * k);
+                        let under = 3.0 * k + h + 2.0 * legend_pad;
+                        (under / 0.55).min(side + under)
+                    }
+                };
+                ((head + 31.0 * k).max(41.0 * k) + moved).max(head + column + 1.0 * k)
             });
             // Only a frame clearly too tall is cut.
             target = area.map(|(cut, _)| cut.max(least)).filter(|n| *n < 0.97 * lh);

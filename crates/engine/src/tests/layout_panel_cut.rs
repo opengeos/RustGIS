@@ -14,18 +14,18 @@ const TALL: [f64; 4] = [-46.8, -30.0, -38.5, -2.2];
 
 /// A panel sheet with a title, a subtitle and sources, `extra`'s parameters over these.
 fn panel(extra: Value) -> Result<Layout, String> {
-    panel_of(world(), extra).map(|(l, _)| l)
+    panel_of(&mut world(), extra).map(|(l, _)| l)
 }
 
 /// The same over `s`'s map, with the command's warnings.
-fn panel_of(mut s: Session, extra: Value) -> Result<(Layout, String), String> {
+fn panel_of(s: &mut Session, extra: Value) -> Result<(Layout, String), String> {
     let mut p = json!({"profile": "a4-portrait", "style": "panel", "extent": area(-3.0), "title": "Piauí",
         "subtitle": "Vegetation trend, 2001–2025", "sources": ["Boundaries: IBGE 2022"]});
     for (k, v) in extra.as_object().unwrap() {
         p[k] = v.clone();
     }
     let r = s.run("layout.publication", &p)?;
-    Ok((s.project.layouts.pop().unwrap(), r["warnings"].to_string()))
+    Ok((s.project.layouts.last().unwrap().clone(), r["warnings"].to_string()))
 }
 
 /// What a legend with more rows than its box takes is warned with.
@@ -33,7 +33,7 @@ const LEGEND_CUT: &str = "the legend lists more than fits its box";
 
 /// A cut sheet whose legend is whole.
 fn assert_cut_whole(extra: Value, uncut: f64, what: &str) -> Layout {
-    let (l, warnings) = panel_of(world(), extra).unwrap_or_else(|e| panic!("{what}: {e}"));
+    let (l, warnings) = panel_of(&mut world(), extra).unwrap_or_else(|e| panic!("{what}: {e}"));
     assert_cut(&l, uncut, what);
     assert!(!warnings.contains(LEGEND_CUT), "{what}: {warnings}");
     l
@@ -143,7 +143,7 @@ fn the_cut_leaves_room_for_the_legend_asked_for() {
     let all = frame(&assert_cut_whole(json!({}), uncut, "every layer"));
     let fewer = assert_cut_whole(json!({"legend": {"exclude": ["Countries"]}}), uncut, "a layer left out");
     assert!(frame(&fewer) < all, "{} and {all}", frame(&fewer));
-    let (none, _) = panel_of(world(), json!({"legend": "none"})).unwrap();
+    let (none, _) = panel_of(&mut world(), json!({"legend": "none"})).unwrap();
     assert!(frame(&none) < frame(&fewer), "{} and {}", frame(&none), frame(&fewer));
     assert_cut_whole(json!({"legend": {"columns": 2}}), uncut, "two columns");
     assert_cut_whole(json!({"locator": ["inset", "globe"]}), uncut, "two locators");
@@ -155,7 +155,7 @@ fn a_legend_no_cut_sheet_could_hold_leaves_the_sheet_whole() {
     let mut s = world();
     s.run("layer.symbology", &json!({"layer": "Countries", "type": "unique", "field": "name"})).unwrap();
     let uncut = frame(&panel(json!({"extent": TALL})).unwrap());
-    let (l, warnings) = panel_of(s, json!({})).unwrap();
+    let (l, warnings) = panel_of(&mut s, json!({})).unwrap();
     assert!(frame(&l) >= 0.97 * uncut, "{} from {uncut}", frame(&l));
     assert!(warnings.contains(LEGEND_CUT), "{warnings}");
 }
@@ -182,7 +182,7 @@ fn the_cut_counts_the_layers_the_final_frame_lists() {
             s.run("layer.addData", &json!({"path": path.display().to_string(), "name": format!("Block {i}")})).unwrap();
         }
         let _ = std::fs::remove_file(path);
-        let (_, warnings) = panel_of(s, json!({"extent": area(-16.0)})).unwrap();
+        let (_, warnings) = panel_of(&mut s, json!({"extent": area(-16.0)})).unwrap();
         assert!(!warnings.contains(LEGEND_CUT), "half {half}: {warnings}");
     }
 }
@@ -212,35 +212,40 @@ fn the_cut_counts_a_streamed_layers_classes() {
     for south in [-20.0, -16.0, -3.0] {
         let mut s = streamed();
         s.map_mut().layers.iter_mut().find(|l| l.name == "Streamed").unwrap().renderer = renderer.clone();
-        let (l, warnings) = panel_of(s, json!({"extent": area(south)})).unwrap();
+        let (l, warnings) = panel_of(&mut s, json!({"extent": area(south)})).unwrap();
         assert!(!warnings.contains(LEGEND_CUT), "south {south}: {warnings}");
+        // The rows as drawn: a row left out for room isn't written.
+        let svg = path.with_extension("svg");
+        s.run("layout.export", &json!({"path": svg.display().to_string()})).unwrap();
+        let drawn = std::fs::read_to_string(&svg).unwrap();
+        let _ = std::fs::remove_file(svg);
+        for i in 0..6 {
+            assert!(drawn.contains(&format!("aria-label=\"class {i}\"")), "south {south}: no row for class {i}");
+        }
         let legend = l.elements.iter().find_map(|e| match &e.kind {
-            ElementKind::Legend { exclude, .. } => Some((e.h, exclude)),
+            ElementKind::Legend { exclude, .. } => Some(exclude),
             _ => None,
         });
-        let (h, exclude) = legend.unwrap_or_else(|| panic!("south {south}: no legend"));
+        let exclude = legend.unwrap_or_else(|| panic!("south {south}: no legend"));
         assert!(!exclude.iter().any(|n| n == "Streamed"), "south {south}: {exclude:?}");
-        // Six classes under the layer's name take more than the sample's layers alone.
-        let sample = panel(json!({"extent": area(south)})).unwrap();
-        let alone = named(&sample, "Legend").h;
-        assert!(h > alone + 15.0, "south {south}: {h} mm of rows, {alone} without the layer");
     }
     let _ = std::fs::remove_file(path);
 }
 
 #[test]
 fn a_cut_panel_of_the_whole_globe_keeps_a_long_legend_whole() {
-    for copies in [2, 4, 6] {
+    // More rows from layers with short labels: a long one doesn't fit the column's width in every
+    // font, which the same warning says.
+    for copies in [4, 6, 8] {
         let mut s = world();
         s.run("map.projection", &json!({"type": "globe"})).unwrap();
-        s.run("layer.symbology", &json!({"layer": "Countries", "type": "unique", "field": "continent"})).unwrap();
         let cities = s.map().layers.iter().find(|l| l.name == "Cities").unwrap().clone();
         for i in 0..copies {
             let mut copy = cities.clone();
             (copy.id, copy.name) = (1000 + i, format!("Cities {i}"));
             s.map_mut().layers.push(copy);
         }
-        let (_, warnings) = panel_of(s, json!({"extent": null})).unwrap();
+        let (_, warnings) = panel_of(&mut s, json!({"extent": null})).unwrap();
         assert!(!warnings.contains(LEGEND_CUT), "{copies} copies: {warnings}");
     }
 }
