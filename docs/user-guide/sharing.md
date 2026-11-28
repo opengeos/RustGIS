@@ -23,10 +23,16 @@ said. An export holds
 at most 8000 points a side, PNG or GeoTIFF: with no `width` or `height`, a larger view is cut to
 its middle; a `width` or `height` past 8000 is drawn at 8000, holding less ground than asked (the whole
 view still fits). Either way the
-export says so. Every export, a PNG, a GeoTIFF, a map PDF or a layout, warns about a layer it couldn't draw in
-full, such as a tile layer whose server has none of the tiles in view. In a GeoTIFF,
-tiles still on their way when the export stops waiting and streamed layers still reading the view
-leave gaps that would pass for data too, so its export warns about them. The web app's Export Map downloads a PNG. A projection
+export says so.
+
+Every export (a PNG, a GeoTIFF, a map PDF or a layout) warns about a layer it couldn't draw in full,
+such as a raster tile layer whose server has none of the tiles in view. Vector tiles, elevation
+(hillshade, color relief and 3D terrain) and WMTS layers warped to Web Mercator don't say yet that
+their server has none.
+
+In a GeoTIFF, tiles still on their way when the export stops waiting and streamed layers still
+reading the view leave gaps that would pass for data too, so its export warns about them. The web
+app's Export Map downloads a PNG. A projection
 whose parameters GeoTIFF's keys can't hold (Mollweide, for example) is refused too:
 switch the map to an EPSG projection first.
 
