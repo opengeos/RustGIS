@@ -303,3 +303,22 @@ fn a_lock_taken_without_a_pole_names_the_label_point() {
     assert!(m.label_lock.as_ref().unwrap().iter().all(|(_, p)| p.place == 1), "{:?}", m.label_lock);
     assert!(near(one(&mut m, &v), today(&v, &g)));
 }
+
+/// Locked with no place inside, a crowded label still shows as unplaced.
+#[test]
+fn a_crowded_label_locked_without_a_pole_is_unplaced() {
+    let g = Geometry::Polygon(vec![vec![ring(&[(-0.2, 0.0), (0.0, 0.0), (0.2, 0.0)])]]);
+    let v = view();
+    for bearing in [0.0, 90.0] {
+        let mut v = v;
+        v.camera.bearing = bearing;
+        let (mut m, _) = map(g.clone(), true);
+        let at_label = one(&mut m, &v);
+        block(&mut m, &v, &[at_label]);
+        m.label_display.show_unplaced = true;
+        m.label_display.locked = true;
+        let r = render(&mut m, &v).unwrap();
+        assert!(r.labels.iter().all(|l| l.text != "Lake"), "turned {bearing}");
+        assert_eq!(r.unplaced.iter().filter(|l| l.text == "Lake").count(), 1, "turned {bearing}");
+    }
+}

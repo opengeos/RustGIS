@@ -8459,6 +8459,10 @@ fn place_labels_with_previews(
                     at = Some((0, original.clone(), text, icon, false, false));
                 }
             }
+            // A place kept only for its number is never seen: the next one seen stands for the
+            // label where none holds all of it. (Known by how far off it is: a turned view
+            // turns it too.)
+            let reserved = original.x.abs().max(original.y.abs()) >= NO_PLACE.abs() / 2.0;
             let mut ready = std::iter::once(original).chain(alternatives);
             for i in 0..count {
                 let place = match &curves {
@@ -8499,7 +8503,7 @@ fn place_labels_with_previews(
                 }
                 let (show_text, show_icon) = shows(&l, &text, &icon, &grid, locked);
                 let whole = show_text == has_text && show_icon == has_icon;
-                if i == 0 || whole {
+                if i == 0 || whole || (reserved && at.is_none()) {
                     at = Some((i, LabelPlace::take(&mut l), text, icon, show_text, show_icon));
                 }
                 if whole {

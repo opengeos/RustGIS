@@ -551,8 +551,9 @@ fn signed_area(r: &[(f32, f32)]) -> f32 {
     s / 2.0
 }
 
-/// The most cells [`pole_of_inaccessibility`] starts with along a side. The short side takes one,
-/// so this is the most it starts with in all.
+/// The most cells [`pole_of_inaccessibility`] starts with along a side: a shape up to this many
+/// times longer than wide is searched along all of it. The short side takes one, so this is the
+/// most it starts with in all.
 const MAX_POLE_CELLS: usize = 4096;
 
 /// The point inside a polygon (outer ring, then holes) farthest from its edges, to within
@@ -568,9 +569,8 @@ pub fn pole_of_inaccessibility(poly: &[Vec<(f32, f32)>], precision: f32) -> Opti
     if !(w.is_finite() && h.is_finite()) || w <= 0.0 || h <= 0.0 {
         return None;
     }
-    // Squares as wide as the short side, no more than 4096 along the long one, so the whole of a
-    // very long shape is searched.
-    let cell = w.min(h).max(w.max(h) / MAX_POLE_CELLS as f32);
+    // Squares as wide as the short side, so they start across the shape's width.
+    let cell = w.min(h);
     // A label needs its point to about a pixel, or a two-hundredth of the polygon when that is
     // coarser: a large polygon isn't searched to a fraction of a pixel.
     let precision = precision.max(w.max(h) / 200.0).max(1e-3);
@@ -912,6 +912,15 @@ mod tests {
             vec![(0.0, 0.0), (0.5, 0.0), (0.5, 9000.0), (5.0, 9000.0), (5.0, 9200.0), (0.5, 9200.0), (0.5, 10_000.0), (0.0, 10_000.0)];
         let (x, y) = pole_of_inaccessibility(&[ring], 1.0).expect("an inside place");
         assert!(x > 1.0 && (9000.0..9200.0).contains(&y), "{x}, {y}");
+    }
+
+    /// Longer than the cells reach, a shape is still searched across its width.
+    #[test]
+    fn the_pole_search_starts_inside_a_thin_polygons_width() {
+        let ring =
+            vec![(0.0, 0.0), (1.0, 0.0), (1.0, 1000.0), (0.1, 1000.0), (0.1, 9000.0), (1.0, 9000.0), (1.0, 10_000.0), (0.0, 10_000.0)];
+        let (x, y) = pole_of_inaccessibility(&[ring], 1.0).expect("an inside place");
+        assert!((0.0..1.0).contains(&x) && (0.0..10_000.0).contains(&y), "{x}, {y}");
     }
 
     #[test]
