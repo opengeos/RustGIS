@@ -6,9 +6,10 @@ pub(in crate::cmd::layout) const ONLY_LEGEND_COLUMNS: &str = "only legends have 
 /// A legend's layer names given to another element.
 pub(in crate::cmd::layout) const ONLY_LEGEND_NAMES: &str = "only legends take showLayerNames";
 pub(in crate::cmd::layout) const ONLY_LEGEND_COUNTS: &str = "only legends take showCounts";
+/// A legend's order of layers given to another element.
+pub(in crate::cmd::layout) const ONLY_LEGEND_ORDER: &str = "only legends take layerOrder";
 /// A fit given to an element that is neither a legend nor a scale bar, each of which reads `fit`
 /// as its own.
-pub(in crate::cmd::layout) const ONLY_LEGEND_ORDER: &str = "only legends take layerOrder";
 pub(in crate::cmd::layout) const ONLY_FIT: &str = "only legends and scale bars take fit";
 /// Refuse the optional no-data key on an element that cannot display it.
 pub(in crate::cmd::layout) const ONLY_LEGEND_NO_DATA: &str = "only legends take showNoData";

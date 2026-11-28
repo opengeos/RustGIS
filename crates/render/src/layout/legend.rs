@@ -1014,7 +1014,7 @@ pub(super) fn legend_rows_missing<'a>(
     // In the order the map draws them and the Layers pane lists them, top first; those the legend
     // orders (#3279) come before the others, in its order. The sort is stable, so layers sharing a
     // name keep the map's.
-    let mut stack: Vec<_> = map.stack().into_iter().collect();
+    let mut stack = map.stack();
     if !opts.layer_order.is_empty() {
         stack.sort_by_cached_key(|item| {
             let name = match *item {
