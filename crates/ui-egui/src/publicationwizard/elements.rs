@@ -540,7 +540,7 @@ fn legend_title_row(ui: &mut egui::Ui, s: &Session, d: &mut Draft) {
         let edit = egui::TextEdit::singleline(&mut d.elements.legend_title).char_limit(MAX_LEGEND_TITLE).desired_width(field_width(ui));
         ui.add_enabled(usable, edit).labelled_by(caption.id).on_disabled_hover_text(why);
     });
-    // A legend off says so by its own box.
+    // With the legend on and no layer for it to list, the reason is said here.
     if d.elements.legend && !usable {
         ui.label(egui::RichText::new(why).small().weak());
     }
@@ -654,6 +654,13 @@ mod tests {
         h.run_steps(4);
         advanced(h).click();
         h.run_steps(8);
+    }
+
+    /// The elements step prepared by `prepare`, its Advanced section open.
+    fn opened_step(prepare: impl FnOnce(&mut RustGisApp)) -> Wizard {
+        let mut h = step_of(prepare);
+        open_advanced(&mut h);
+        h
     }
 
     fn click_box(h: &mut Wizard, label: &str) {
@@ -929,22 +936,17 @@ mod tests {
     fn a_look_with_no_element_is_off() {
         let off_combo = |h: &Wizard, caption: &str, nth| combo(h, caption, nth).accesskit_node().is_disabled();
         let title_off = |h: &Wizard| h.get_by_role_and_label(Role::TextInput, "Title").accesskit_node().is_disabled();
-        let opened = |prepare: fn(&mut RustGisApp)| {
-            let mut h = step_of(prepare);
-            open_advanced(&mut h);
-            h
-        };
-        let h = opened(|_| {});
+        let h = opened_step(|_| {});
         assert!(!off_combo(&h, "Style", 0) && !off_combo(&h, "Style", 1) && !off_combo(&h, "Units", 0));
         assert!(!off_combo(&h, "Columns", 0) && !title_off(&h));
-        let h = opened(|app| {
+        let h = opened_step(|app| {
             let e = &mut app.dialogs.publication.as_mut().unwrap().elements;
             *e = Elements { north: NorthChoice::None, legend: false, scale_bar: false, ..looks() };
         });
         assert!(off_combo(&h, "Style", 0) && off_combo(&h, "Style", 1) && off_combo(&h, "Units", 0));
         assert!(off_combo(&h, "Columns", 0) && title_off(&h));
         assert_eq!(draft(&h).elements.legend_title, "  Key  ", "kept");
-        let h = opened(|app| {
+        let h = opened_step(|app| {
             for l in &mut app.session.map_mut().layers {
                 l.visible = false;
             }
@@ -1279,7 +1281,8 @@ mod tests {
         open_advanced(&mut h);
         let top = h.get_by_label("Leave out of the legend").rect().top();
         let below = ticked_box(&h, "Veil the map outside the extent if the legend needs room").rect().top();
-        assert!(below - top < 220.0, "{}", below - top);
+        // The list, with its caption and the spacing around them.
+        assert!(below - top < EXCLUDE_HEIGHT + 60.0, "{}", below - top);
         click_box(&mut h, "Layer 99");
         assert_eq!(added(&h.state().session, draft(&h)), json!({"legend": {"exclude": ["Layer 99"]}}));
     }
@@ -1330,22 +1333,17 @@ mod tests {
     /// What the sheet can't use is off, and says why.
     #[test]
     fn what_the_sheet_cant_use_is_off() {
-        let opened = |prepare: fn(&mut RustGisApp)| {
-            let mut h = step_of(prepare);
-            open_advanced(&mut h);
-            h
-        };
-        let h = opened(|_| {});
+        let h = opened_step(|_| {});
         for label in ["Always on a box", "List the context layers", "Scale bar", "Veil the map outside the extent if the legend needs room"]
         {
             assert!(!off(&h, label), "classic: {label}");
         }
-        let h = opened(|app| app.dialogs.publication.as_mut().unwrap().style = "panel".into());
+        let h = opened_step(|app| app.dialogs.publication.as_mut().unwrap().style = "panel".into());
         assert!(off(&h, "Always on a box") && off(&h, "Veil the map outside the extent if the legend needs room"));
         assert!(h.query_by_label_contains("a box of its own").is_some(), "said");
-        let h = opened(|app| app.dialogs.publication.as_mut().unwrap().elements.legend = false);
+        let h = opened_step(|app| app.dialogs.publication.as_mut().unwrap().elements.legend = false);
         assert!(off(&h, "List the context layers") && off(&h, "Always on a box"));
-        let h = opened(globe);
+        let h = opened_step(globe);
         assert!(off(&h, "Scale bar"));
         assert!(h.query_by_label_contains("whole globe draws no scale bar").is_some(), "said");
     }
