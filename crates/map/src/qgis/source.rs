@@ -595,13 +595,24 @@ fn file_url_path(url: &str) -> Option<&str> {
     Some(if drive { path.get(1..).unwrap_or(path) } else { path })
 }
 
+/// A `file:` address's path (see [`file_url_path`]) decoded as any address's parts are; `None` for any
+/// other address and for one with a host.
+pub(super) fn file_address_path(url: &str) -> Option<String> {
+    // Trimmed: what `absolute` trims after the checks must not decide them (`%20%2F%2Fhost` is `//host`).
+    let path = rustgis_data::address::percent_decode(file_url_path(url)?).trim().to_string();
+    // A drive's colon may be encoded (`/C%3A/x`): the drive form is recognized once decoded.
+    let b = path.as_bytes();
+    let drive = b.first() == Some(&b'/') && b.get(1).is_some_and(u8::is_ascii_alphabetic) && b.get(2) == Some(&b':');
+    Some(if drive { path.get(1..).unwrap_or_default().to_string() } else { path })
+}
+
 /// A tile archive's path: a `file://` address (`file:../x` when relative) as its path, a relative
 /// one from the project's folder; a web address as it is.
 fn archive_path(url: &str, dir: &str) -> String {
     let url = url.trim();
-    match file_url_path(url) {
+    match file_address_path(url) {
         // (Its parts are encoded as in any address.)
-        Some(path) => absolute(&rustgis_data::address::percent_decode(path), dir),
+        Some(path) => absolute(&path, dir),
         None if url.contains("://") => url.to_string(),
         None => absolute(url, dir),
     }
@@ -887,16 +898,11 @@ fn select_all(query: &str) -> Option<(String, Option<String>)> {
 fn csv(datasource: &str, dir: &str) -> Source {
     let (path, q) = datasource.split_once('?').unwrap_or((datasource, ""));
     // file:///absolute/path, or a relative one as file:./path.
-    let path = file_url_path(path).unwrap_or(path);
+    // A `file:` address is its path decoded, a drive's colon encoded or not; anything else is decoded as it is.
+    let path = file_address_path(path).unwrap_or_else(|| rustgis_data::address::percent_decode(path));
     let q = query(q);
     let get = |k: &str| q.iter().find(|(n, _)| n == k).map(|(_, v)| v.clone()).filter(|v| !v.is_empty());
-    Source::Csv {
-        path: absolute(&rustgis_data::address::percent_decode(path), dir),
-        x: get("xField"),
-        y: get("yField"),
-        wkt: get("wktField"),
-        crs: get("crs"),
-    }
+    Source::Csv { path: absolute(&path, dir), x: get("xField"), y: get("yField"), wkt: get("wktField"), crs: get("crs") }
 }
 
 /// The most `&`-joined parts of a web source, or of an address's query, read; the rest are
@@ -1035,7 +1041,8 @@ fn is_unc_path(path: &str) -> bool {
 
 /// Strips the user-opened project folder `dir` and its following separator from `file`, returning
 /// the remainder. For UNC project folders, `/` and `\` are treated as equivalent in the prefix so
-/// Qt's forward-slash UNC spelling matches a Windows backslash folder.
+/// Qt's forward-slash UNC spelling matches a Windows backslash folder, and letters match in either
+/// case, as Windows matches server, share and folder names.
 fn strip_project_dir<'a>(file: &'a str, dir: &str) -> Option<&'a str> {
     let base = dir.trim_end_matches(['/', '\\']);
     if base.is_empty() {
@@ -1049,7 +1056,7 @@ fn strip_project_dir<'a>(file: &'a str, dir: &str) -> Option<&'a str> {
         for bc in base.chars() {
             let (_, fc) = f.next()?;
             let both_sep = matches!(bc, '/' | '\\') && matches!(fc, '/' | '\\');
-            if fc != bc && !both_sep {
+            if !fc.eq_ignore_ascii_case(&bc) && !both_sep {
                 return None;
             }
         }
@@ -1086,6 +1093,11 @@ fn is_under_project_dir(file: &str, dir: &str) -> bool {
     depth > 0
 }
 
+/// Why an image path that starts in a project folder on a network share but leaves it (`..`, an
+/// empty segment) isn't read: only the folder the user opened is, not the rest of the share.
+const LEAVES_SHARED_FOLDER: &str =
+    "whose image file leaves the project's folder on a network share, which RustGIS doesn't open outside that folder";
+
 /// Shared validation for [`local_image_source`] (`resolve = true`, for raw XML paths) and
 /// [`check_resolved_image_source`] (`resolve = false`, for paths already resolved against `dir`).
 fn check_image_source(file: &str, dir: &str, resolve: bool) -> Result<ImageSource, &'static str> {
@@ -1098,6 +1110,8 @@ fn check_image_source(file: &str, dir: &str, resolve: bool) -> Result<ImageSourc
         Err("whose image is at a web address, which RustGIS doesn't fetch")
     } else if !is_relative(file) && is_under_project_dir(file, dir) {
         Ok(ImageSource::File(file.to_string()))
+    } else if is_unc_path(file) && strip_project_dir(file, dir).is_some() {
+        Err(LEAVES_SHARED_FOLDER)
     } else if is_unc_path(file) {
         // Looking a share up can sign in to the host the file names, which a style or
         // project chose (as an archive on one isn't opened either).
@@ -1109,7 +1123,7 @@ fn check_image_source(file: &str, dir: &str, resolve: bool) -> Result<ImageSourc
     } else if resolve {
         let resolved = absolute(file, dir);
         if is_unc_path(&resolved) && !is_under_project_dir(&resolved, dir) {
-            Err("whose image is on a network share, which RustGIS doesn't open")
+            Err(LEAVES_SHARED_FOLDER)
         } else {
             Ok(ImageSource::File(resolved))
         }
@@ -1498,6 +1512,9 @@ mod tests {
             Source::Archive { path: "C:/maps/t.mbtiles".into(), kind: "mbtiles", vector: true, zoom: (None, None) }
         );
         let Source::Csv { path, .. } = read("delimitedtext", "file:///C:/maps/p.csv?xField=x", dir) else { panic!() };
+        assert_eq!(path, "C:/maps/p.csv");
+        // A drive's colon may be encoded, as an image's and an archive's is.
+        let Source::Csv { path, .. } = read("delimitedtext", "file:///C%3A/maps/p.csv?xField=x", dir) else { panic!() };
         assert_eq!(path, "C:/maps/p.csv");
         // An encoded file address is decoded once (QGIS encodes the address again as a parameter).
         assert_eq!(
@@ -1929,5 +1946,18 @@ mod tests {
         );
         assert_eq!(filtered("").as_deref(), Some(r#""kind" = 'a'"#));
         assert!(matches!(unnamed("pts"), Some(VirtualFrom::Missing(_))));
+    }
+
+    /// A tile archive at a `file:` address whose drive's colon is encoded is on that drive, as a
+    /// picture marker's image is (`file:///C%3A/…` is `C:/…`, not `/C:/…`).
+    #[test]
+    fn a_tile_archive_with_an_encoded_drive_colon_is_on_that_drive() {
+        for (url, path) in [
+            ("file:///C%3A/maps/t.mbtiles", "C:/maps/t.mbtiles"),
+            ("file:///C:/maps/t.mbtiles", "C:/maps/t.mbtiles"),
+            ("file:///maps/t.mbtiles", "/maps/t.mbtiles"),
+        ] {
+            assert_eq!(archive_path(url, "/p"), path, "{url}");
+        }
     }
 }
