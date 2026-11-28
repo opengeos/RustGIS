@@ -59,6 +59,11 @@ winget's default is the per-user installer; use
 If elevation needs the user's password, leave that interaction to the user;
 the portable route below does not require system-wide installation.
 
+A package manager can lag behind the releases. After installing, compare
+`rustgis --version` (or the version the package manager reports) with the
+[latest release](https://github.com/opengeos/RustGIS/releases/latest); if it is
+older, use the checked download below.
+
 Package managers handle their package integrity checks. For direct downloads,
 verify each downloaded asset against that same release's `SHA256SUMS` before
 running or extracting it. A checksum verifies the asset against the published
@@ -175,7 +180,8 @@ retrying if Apple cannot verify an old release; do not routinely strip quarantin
 
 ### Checked release downloads: Windows x64 and ARM64
 
-On x64, prefer winget when present. On ARM64, winget installs the x64 build (run
+On x64, prefer winget when it offers the latest release
+(`winget show OpenGeos.RustGIS`). On ARM64, winget installs the x64 build (run
 under emulation), so prefer the ARM64 zip below when the release has one. The
 portable zip needs no administrator rights and includes both the app and CLI.
 On ARM64 Windows the script takes the ARM64 zip when the release has one, else
@@ -271,8 +277,8 @@ app alone is not enough, especially on macOS. Restart terminals after installer
 PATH changes; use the resolved full executable path if the agent still cannot
 find it.
 
-MCP uses **stdio**, not an HTTP endpoint. The client launches the following
-command; do not run a second detached server process:
+MCP over **stdio** works for both private and attached sessions. The client
+launches one of the following commands; do not run a detached server process:
 
 ```sh
 rustgis-cli mcp --sample              # a private World Atlas project
@@ -332,15 +338,32 @@ append `--yes` to the registration command. For a private sample, replace
 `"--attach"` with `"--sample"` rather than adding both. Reload the client's
 MCP configuration or start a new session, as that client requires.
 
+### MCP over HTTP, for the open app only
+
+While **Let your Agents Control RustGIS** is ticked, the app also serves MCP at
+`http://127.0.0.1:8768/mcp`; a relay started with the **MCP Relay** command
+alone does not. For Claude Code:
+
+```sh
+rustgis-cli mcp-register --client claude   # registers it as rustgis-live
+```
+
+Without `--client`, `rustgis-cli mcp-register` prints a configuration for other
+clients. **That output contains a bearer token that lasts across launches**: do
+not run it where the output reaches a transcript or a shared log. Have the user
+run it, or use stdio.
+
 ## 4. Manage the already-open desktop app
 
 1. Launch the installed RustGIS desktop app in the user's graphical session,
    or keep the existing window and project. On Linux use `rustgis`; on macOS
    open RustGIS.app; on Windows use its Start menu entry or `rustgis.exe`.
 2. In RustGIS, open **Command Search (Ctrl+K)** and run **MCP Relay**
-   (`ui.mcpRelay`). If the agent cannot operate the UI, ask the user to perform
-   this one action; an unattached MCP server cannot start the app's listener.
-   Confirm the status bar says `MCP relay listening on 127.0.0.1:8767`.
+   (`ui.mcpRelay`), or tick **Let your Agents Control RustGIS** in the AI
+   Assistant's settings, which also allows file and network access. If the
+   agent cannot operate the UI, ask the user to perform this one action; an
+   unattached MCP server cannot start the app's listener. Confirm the status
+   bar says `MCP relay · n attached`.
 3. Have the MCP client launch the attached command:
 
    ```sh
@@ -348,9 +371,9 @@ MCP configuration or start a new session, as that client requires.
    rustgis-cli mcp --attach --yes           # also allow file and network access
    ```
 
-   The listener binds `127.0.0.1` only, on port **8767**, and remains active
-   until the desktop app closes. This is local external-agent management,
-   not an internet-facing service or an HTTP bridge. The agent must run on
+   The listener binds `127.0.0.1` only, on port **8767**, and runs until the
+   user stops it (a click on that status bar text) or the app closes. This is local external-agent
+   management, not an internet-facing service. The agent must run on
    the desktop machine. To use another port, start the app command with
    `ui.mcpRelay {"port": 9000}` and connect with
    `rustgis-cli mcp --attach 9000 --yes`.
@@ -359,11 +382,9 @@ MCP configuration or start a new session, as that client requires.
    `search_tools`/`describe_tool`; execute with `run_command`/`run_tool`.
    Inspect `layersAdded`, `notices` and the resulting map before claiming
    success. Each run is one undo step on the actual open project.
-5. Save/export only to the user's intended destination. Opening, replacing,
-   undoing and saving now act on **the user's open project**, not a private
-   agent project. File and network commands **still require `--yes`**;
-   attaching does not bypass the MCP access policy. Plugin management,
-   scripts, tasks, models and the GeoLibre runner remain unavailable.
+5. Save/export only to the user's intended destination: these act on **the
+   user's open project**, not a private agent project. What an attached agent
+   may do is in [SKILL.md](../SKILL.md#access-and-project-boundaries).
 
 If connection fails, check the window is open, the status bar confirms the
 relay, the port matches, and both installed executables support this feature.
