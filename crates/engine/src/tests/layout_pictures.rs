@@ -247,7 +247,7 @@ fn pictures_save_and_say_as_before() {
         ("a path to a missing file", picture("path", json!(at("missing.png"))), "missing.png: <the system's error>"),
         ("an empty path", picture("path", json!("")), "path is the path of a PNG or JPEG file"),
         // Never tried as a file, and not repeated.
-        ("a path that is an address", picture("path", json!(address)), "a picture is read from a file on this computer, not a web address"),
+        ("a path that is an address", picture("path", json!(address)), "a picture is read from a file on this computer, not an address"),
         ("a path to a folder", picture("path", json!(at("folder.png"))), "folder.png: not a regular file"),
         ("a path to a text file", picture("path", json!(note)), "the picture isn't a PNG or JPEG image"),
         ("a path to a file of 16 MiB and a byte", picture("path", json!(over)), "the picture is too large"),
@@ -439,7 +439,7 @@ fn a_bad_file_is_refused_and_the_picture_left_as_it_was() {
         (json!(huge), undrawn),
         (json!(at("big.png")), "the picture is too large"),
         (json!(at("sub")), "not a regular file"),
-        (json!("https://user:secret@example.invalid/logo.png"), "a picture is read from a file on this computer, not a web address"),
+        (json!("https://user:secret@example.invalid/logo.png"), "a picture is read from a file on this computer, not an address"),
         (json!(5), not_a_path),
         (json!(""), not_a_path),
         (json!("  "), not_a_path),
@@ -466,7 +466,7 @@ fn a_bad_file_is_refused_and_the_picture_left_as_it_was() {
             [("layout.update", json!({"element": id, "path": path})), ("layout.addElement", json!({"kind": "picture", "path": path}))]
         {
             let e = s.run(command, &p).unwrap_err();
-            assert_eq!(e, "a picture is read from a file on this computer, not a web address", "{command} {path}");
+            assert_eq!(e, "a picture is read from a file on this computer, not an address", "{command} {path}");
             assert!(["pw", "host", "secret", "example"].iter().all(|w| !e.contains(w)), "{command}: {e}");
             assert!(state(&s) == before, "{command} {path} changed the layout");
         }
@@ -499,7 +499,7 @@ fn a_bad_file_is_refused_and_the_picture_left_as_it_was() {
         (json!({"kind": "picture", "image": first_b64, "path": first}), "give a picture an image or a path, not both"),
         (
             json!({"kind": "picture", "path": "https://user:secret@example.invalid/logo.png"}),
-            "a picture is read from a file on this computer, not a web address",
+            "a picture is read from a file on this computer, not an address",
         ),
         (json!({"kind": "picture"}), "a picture needs an image or a path"),
         (json!({"kind": "picture", "path": null, "image": null}), "a picture needs an image or a path"),

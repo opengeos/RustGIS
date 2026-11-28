@@ -11,7 +11,7 @@ pub(in crate::cmd::layout) const PICTURE_PATH: &str = "path is the path of a PNG
 pub(in crate::cmd::layout) const PICTURE_IMAGE: &str = "image is a PNG or JPEG image in base64";
 /// A `path` that is an address, which is never tried as a file nor fetched, and never repeated
 /// (it could carry a login).
-pub(in crate::cmd::layout) const PICTURE_ADDRESS: &str = "a picture is read from a file on this computer, not a web address";
+pub(in crate::cmd::layout) const PICTURE_ADDRESS: &str = "a picture is read from a file on this computer, not an address";
 /// A `path` given in the browser.
 pub(in crate::cmd::layout) const PICTURE_PATH_IN_BROWSER: &str =
     "a picture's path can't be read in the browser, which has no file paths: give its image";
