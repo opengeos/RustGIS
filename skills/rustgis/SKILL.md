@@ -94,8 +94,9 @@ port, start the app command with `ui.mcpRelay {"port": 9000}` and use
   path, which leaves it where it is. Inspect first and preserve their work.
 - **Full access** is a separate box under **Let your Agents Control RustGIS**
   that the user ticks for that session. It lifts every refusal above for
-  `--attach` and HTTP agents. Do not ask for it unless the task needs a
-  reserved command.
+  `--attach` and HTTP agents, so it is more than a refused undo or project
+  change needs: ask the user to do that step in the app instead. Ask for Full
+  access only when the task needs a reserved command.
 - In private mode the project belongs to the agent, which may replace and undo
   in it, and it stays in memory until saved.
 - `view_map` can fetch tiles for web tile layers already in the project.

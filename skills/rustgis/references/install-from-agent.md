@@ -277,6 +277,9 @@ Get-Command rustgis-cli
 rustgis-cli commands
 ```
 
+If an older CLI stays on PATH, run the new one by its full path here instead of
+`rustgis-cli`, and register that path: the bare name would test the old one.
+
 Require successful command discovery and a successful command listing. A GUI
 app alone is not enough, especially on macOS. Restart terminals after installer
 PATH changes; use the resolved full executable path if the agent still cannot
