@@ -85,11 +85,13 @@ jobs:
             gh pr edit "$PR" --remove-label automerge
           elif [ "$ACTION" = unlabeled ]; then
             owner=$(gh api user --jq .login)
-            gh api --paginate "repos/$GITHUB_REPOSITORY/pulls/$NUMBER/reviews?per_page=100" \
-              | jq -r --arg owner "$owner" '.[] | select((.user.login // "") == $owner and .state == "APPROVED" and (.body // "") == "Approved via automerge.") | .id' \
-              | while read -r review_id; do
-                  [ -n "$review_id" ] || continue
-                  gh api -X PUT "repos/$GITHUB_REPOSITORY/pulls/$NUMBER/reviews/$review_id/dismissals" \
-                    -f message="Automerge label removed" --silent
-                done
+            ids=$(gh api --paginate "repos/$GITHUB_REPOSITORY/pulls/$NUMBER/reviews?per_page=100" \
+              | jq -r --arg owner "$owner" '.[] | select((.user.login // "") == $owner and .state == "APPROVED" and (.body // "") == "Approved via automerge.") | .id')
+            # Try every dismissal even if one fails, then fail the step if any did.
+            failed=0
+            for review_id in $ids; do
+              gh api -X PUT "repos/$GITHUB_REPOSITORY/pulls/$NUMBER/reviews/$review_id/dismissals" \
+                -f message="Automerge label removed" --silent || failed=1
+            done
+            exit "$failed"
           fi
