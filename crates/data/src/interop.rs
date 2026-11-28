@@ -636,13 +636,6 @@ pub fn to_wkt_csv(ds: &Dataset) -> crate::Result<String> {
     text(out)
 }
 
-/// As [`to_wkt_csv`], also returning how many field names were prefixed with an apostrophe to
-/// guard against spreadsheet formula evaluation.
-pub fn to_wkt_csv_reporting(ds: &Dataset) -> crate::Result<(String, usize)> {
-    let guarded_headers = ds.fields.iter().filter(|f| crate::io::csv_needs_guard(&f.name)).count();
-    Ok((to_wkt_csv(ds)?, guarded_headers))
-}
-
 /// [`to_wkt_csv`]'s text, written to `out` as it is made. Field names and text cells that start
 /// like a spreadsheet formula take an apostrophe, as in plain CSV.
 pub(crate) fn write_wkt_csv(ds: &Dataset, out: &mut impl Write) -> crate::Result<()> {
@@ -758,8 +751,7 @@ mod tests {
             Some(Geometry::Point(Coord::new(1.0, 2.0))),
             vec![Value::Text("\t=1".into()), Value::Text("ok".into()), Value::Text("+0123".into()), Value::Int(-1_234_567_890_123_456)],
         );
-        let (csv, guarded_headers) = to_wkt_csv_reporting(&ds).unwrap();
-        assert_eq!(guarded_headers, 3);
+        let csv = to_wkt_csv(&ds).unwrap();
         let header_line = csv.lines().next().unwrap_or("");
         assert_eq!(header_line, "wkt,'=1+1,\"'=HYPERLINK(\"\"https://example.com\"\",\"\"x\"\")\",'+0123,big_id");
         assert!(csv.contains("'\t=1,ok,'+0123,-1234567890123456\n"), "text guarded, integer unguarded: {csv}");
@@ -788,7 +780,7 @@ mod tests {
         // Clean dataset produces zero guard notices.
         let mut clean = Dataset::new("clean", GeometryType::Point, vec![Field::new("name", FieldType::Text)]);
         clean.push(Some(Geometry::Point(Coord::new(1.0, 2.0))), vec![Value::Text("Paris".into())]);
-        assert_eq!(to_wkt_csv_reporting(&clean).unwrap().1, 0);
+        assert!(!to_wkt_csv(&clean).unwrap().contains('\''));
         assert!(crate::io::export_losses_notes(&clean, "wkt", None, "clean.csv").unwrap().is_empty());
         assert!(crate::io::export_losses_notes(&clean, "csv", None, "clean.csv").unwrap().is_empty());
 

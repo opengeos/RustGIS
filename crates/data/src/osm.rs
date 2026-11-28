@@ -978,7 +978,7 @@ fn read_with_text_limit(file_name: &str, bytes: &[u8], text_limit: usize) -> Res
             parts.push(format!("{n} {} (omitted from multipolygons)", if n == 1 { "relation" } else { "relations" }));
         }
         format!(
-            "OSM tag/role text reached the {}-byte limit: {} ({} bytes of text left out)",
+            "OSM tag/role text reached the {}-byte limit: {} ({} bytes of text and per-entry overhead left out)",
             osm.text_limit,
             parts.join(", "),
             osm.text_capped_bytes,
@@ -1739,7 +1739,7 @@ pub(crate) mod tests {
         assert_eq!(
             note.as_str(),
             format!(
-                "OSM tag/role text reached the 1800-byte limit: 9 tagged nodes (left out of points), 1 tagged way (omitted from lines/multipolygons), 1 relation (omitted from multipolygons) ({expected_bytes} bytes of text left out)"
+                "OSM tag/role text reached the 1800-byte limit: 9 tagged nodes (left out of points), 1 tagged way (omitted from lines/multipolygons), 1 relation (omitted from multipolygons) ({expected_bytes} bytes of text and per-entry overhead left out)"
             )
         );
 
@@ -1821,7 +1821,7 @@ pub(crate) mod tests {
         assert_eq!(
             note.as_str(),
             format!(
-                "OSM tag/role text reached the 3000-byte limit: 1 tagged way (omitted from lines/multipolygons) ({expected} bytes of text left out)"
+                "OSM tag/role text reached the 3000-byte limit: 1 tagged way (omitted from lines/multipolygons) ({expected} bytes of text and per-entry overhead left out)"
             )
         );
     }

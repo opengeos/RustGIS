@@ -2386,8 +2386,15 @@ impl<'a> Eval<'a> {
                     let better = match &best {
                         None => true,
                         Some((b, bv)) => {
+                            // Whole numbers, as integers or as text, compare exactly: through
+                            // f64, neighbours above 2^53 would be equal.
+                            let whole = |v: &Value| match v {
+                                Value::Int(i) => Some(*i),
+                                Value::Text(t) => t.trim().parse::<i64>().ok(),
+                                _ => None,
+                            };
                             let ord = match (&*v, &**bv) {
-                                (Value::Int(i), Value::Int(j)) => i.cmp(j),
+                                _ if whole(&v).is_some() && whole(bv).is_some() => whole(&v).cmp(&whole(bv)),
                                 (Value::Int(_), _) | (_, Value::Int(_)) => {
                                     v.partial_cmp(bv).unwrap_or_else(|| x.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal))
                                 }

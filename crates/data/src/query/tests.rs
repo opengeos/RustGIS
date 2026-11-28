@@ -977,6 +977,9 @@ fn min_and_max_report_non_number_faults_and_keep_i64_precision() {
     assert_eq!(run("max(a, b)"), (Value::Int(9_007_199_254_740_993), None));
     assert_eq!(run("min(b, a)"), (Value::Int(9_007_199_254_740_992), None));
     assert_eq!(run("min('2', '10')"), (Value::Text("2".into()), None));
+    // Whole-number text above 2^53 compares exactly too.
+    assert_eq!(run("min('9007199254740993', '9007199254740992')"), (Value::Text("9007199254740992".into()), None));
+    assert_eq!(run("max('9007199254740992', '9007199254740993')"), (Value::Text("9007199254740993".into()), None));
 }
 
 #[test]
