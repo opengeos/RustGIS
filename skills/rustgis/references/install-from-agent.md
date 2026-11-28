@@ -348,8 +348,12 @@ alone does not. For Claude Code:
 rustgis-cli mcp-register --client claude   # registers it as rustgis-live
 ```
 
+This passes the app's bearer token to `claude mcp add` as an argument, which
+other users of the computer can see while it runs; on a shared computer, use
+stdio instead.
+
 Without `--client`, `rustgis-cli mcp-register` prints a configuration for other
-clients. **That output contains a bearer token that lasts across launches**: do
+clients. **That output contains the token, which lasts across launches**: do
 not run it where the output reaches a transcript or a shared log. Have the user
 run it, or use stdio.
 
@@ -363,7 +367,7 @@ run it, or use stdio.
    Assistant's settings, which also allows file and network access. If the
    agent cannot operate the UI, ask the user to perform this one action; an
    unattached MCP server cannot start the app's listener. Confirm the status
-   bar says `MCP relay · n attached`.
+   bar says `MCP relay · n attached` (or `MCP relay · full access · n attached`).
 3. Have the MCP client launch the attached command:
 
    ```sh

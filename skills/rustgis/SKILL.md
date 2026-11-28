@@ -31,7 +31,8 @@ private project if the relay is unavailable. Do not combine `--attach` with
    Control RustGIS** in the AI Assistant's settings (it also lets attached
    agents use files and the network), or open Command Search (Ctrl+K) and run
    **MCP Relay** (`ui.mcpRelay`). Confirm the status bar says
-   `MCP relay · n attached` (0 until an agent connects). The listener is off
+   `MCP relay · n attached` (0 until an agent connects; with Full access on,
+   `MCP relay · full access · n attached`). The listener is off
    until started, and runs until the user clicks that status bar text or the
    app closes.
    Ticking the box is remembered: the relay then starts with the app.
