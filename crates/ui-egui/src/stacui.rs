@@ -2365,9 +2365,38 @@ fn add_item_index(app: &mut RustGisApp, _item: &Item, _index: &str) {
 /// character boundary). Not JSON is an error: it is not shown as the item.
 fn raw_text(bytes: &[u8]) -> Result<(String, usize, serde_json::Value), String> {
     let value: serde_json::Value = serde_json::from_slice(bytes).map_err(|e| i18n::fmt("not JSON: {e}", &[("e", &e.to_string())]))?;
-    let text = serde_json::to_string_pretty(&value).map_err(|e| e.to_string())?;
+    let text = pretty_within(&value, PRETTY_BYTES)?;
     let drawn = shown_bytes(&text);
     Ok((text, drawn, value))
+}
+
+/// The most bytes the pretty-printed document may take. Indentation can multiply a small document
+/// (deeply nested arrays of numbers), so the printing stops here instead of at the end.
+const PRETTY_BYTES: usize = 16 << 20;
+
+/// `value` pretty-printed, or an error once the text passes `limit` bytes.
+fn pretty_within(value: &serde_json::Value, limit: usize) -> Result<String, String> {
+    struct Limited {
+        out: Vec<u8>,
+        limit: usize,
+    }
+    impl std::io::Write for Limited {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            if self.out.len().saturating_add(buf.len()) > self.limit {
+                return Err(std::io::Error::other("over the limit"));
+            }
+            self.out.extend_from_slice(buf);
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let mut w = Limited { out: Vec::new(), limit };
+    let mut ser = serde_json::Serializer::with_formatter(&mut w, serde_json::ser::PrettyFormatter::new());
+    serde::Serialize::serialize(value, &mut ser)
+        .map_err(|_| i18n::fmt("the document is more than {n} MB once laid out", &[("n", &(limit >> 20).to_string())]))?;
+    String::from_utf8(w.out).map_err(|e| e.to_string())
 }
 
 /// What the pane keeps of an item when it can't show the catalog's own document: its properties
@@ -2631,11 +2660,11 @@ fn formatted(
                 if !detail.is_empty() {
                     ui.add(egui::Label::new(egui::RichText::new(detail).small().weak()).wrap());
                 }
-                if let Some(h) = &href {
-                    ui.add(
-                        egui::Label::new(egui::RichText::new(short_value(&serde_json::Value::String(h.clone()))).small().weak()).truncate(),
-                    )
-                    .on_hover_text(h);
+                // Hovers show the cut form too: laying out an address as long as the read cap each
+                // frame would cost more than the row is worth. Copy link takes the whole address.
+                let cut = href.as_ref().map(|h| short_value(&serde_json::Value::String(h.clone())));
+                if let Some(c) = &cut {
+                    ui.add(egui::Label::new(egui::RichText::new(c).small().weak()).truncate()).on_hover_text(c);
                 }
                 ui.horizontal(|ui| {
                     // The address added is the one shown in this row; a row with none has nothing to add.
@@ -2646,10 +2675,10 @@ fn formatted(
                         add = Some((key.clone(), h.clone()));
                     }
                     if let Some(h) = &web {
-                        ui.hyperlink_to(egui::RichText::new(tl!("Download")).small(), h).on_hover_text(h);
+                        ui.hyperlink_to(egui::RichText::new(tl!("Download")).small(), h).on_hover_text(cut.as_deref().unwrap_or_default());
                     }
                     if let Some(h) = &href
-                        && ui.add(egui::Button::new(tl!("Copy link")).small()).on_hover_text(h).clicked()
+                        && ui.add(egui::Button::new(tl!("Copy link")).small()).on_hover_text(cut.as_deref().unwrap_or_default()).clicked()
                     {
                         ui.ctx().copy_text(h.clone());
                     }
@@ -4111,6 +4140,25 @@ mod tests {
         poll_json(&mut app, &ctx);
         let Some(JsonView { raw: Raw::Shown { note, source, .. }, .. }) = &app.ui.stac.json else { panic!("landed") };
         assert!(note.as_deref().unwrap_or("").contains("larger than 4 MB") && source.is_none(), "{note:?}");
+    }
+
+    #[test]
+    fn a_document_that_grows_when_laid_out_is_refused_instead_of_printed() {
+        // Nested arrays of zeros are small as written and huge once each element has its own line.
+        let depth = 60;
+        let leaf = format!("[{}]", ["0"; 200].join(","));
+        let mut text = leaf;
+        for _ in 0..depth {
+            text = format!("[{}]", [text.as_str(); 2].join(","));
+            if text.len() > 1 << 20 {
+                break;
+            }
+        }
+        let value: serde_json::Value = serde_json::from_str(&text).unwrap();
+        let err = pretty_within(&value, 1 << 20).unwrap_err();
+        assert!(err.contains("more than 1 MB"), "{err}");
+        let small = serde_json::json!({"id": "a", "n": [1, 2]});
+        assert!(pretty_within(&small, 1 << 20).unwrap().contains("\"id\": \"a\""));
     }
 
     #[test]

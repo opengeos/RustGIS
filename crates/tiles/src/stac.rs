@@ -905,12 +905,20 @@ pub fn resolve(base: &str, href: &str) -> Option<String> {
     Some(crate::logins::inherit(base, &resolved))
 }
 
+/// Whether `href` begins with a URI scheme (`data:`, `mailto:`): a letter, then letters, digits,
+/// `+`, `-` or `.`, then a colon. Such an address is not relative to anything.
+fn has_scheme(href: &str) -> bool {
+    let mut chars = href.chars();
+    chars.next().is_some_and(|c| c.is_ascii_alphabetic())
+        && chars.find(|c| !(c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'))) == Some(':')
+}
+
 fn resolve_plain(base: &str, href: &str) -> Option<String> {
     let href = href.trim();
     if href.is_empty() || href.len() > MAX_TEXT || href.chars().any(char::is_control) {
         return None;
     }
-    if href.contains("://") {
+    if href.contains("://") || has_scheme(href) {
         return Some(href.to_string());
     }
     let (scheme, rest) = base.split_once("://")?;
@@ -1670,6 +1678,10 @@ mod tests {
         assert_eq!(resolve("https://x.org/a", "//y.org/d.tif").as_deref(), Some("https://y.org/d.tif"));
         assert_eq!(resolve("https://x.org/a", "s3://b/k").as_deref(), Some("s3://b/k"));
         assert_eq!(resolve("https://x.org/a", ""), None);
+        // An address with a scheme of its own is not relative to anything.
+        assert_eq!(resolve("https://x.org/a/b.json", "data:text/plain,hi").as_deref(), Some("data:text/plain,hi"));
+        assert_eq!(resolve("https://x.org/a/b.json", "mailto:me@x.org").as_deref(), Some("mailto:me@x.org"));
+        assert_eq!(resolve("https://x.org/a/b.json", "d.tif").as_deref(), Some("https://x.org/a/d.tif"));
     }
 
     /// JAXA Earth's codes for a failed retrieval: read whole, or the asset says they weren't.
