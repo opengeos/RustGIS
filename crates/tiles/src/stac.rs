@@ -898,10 +898,23 @@ fn footprint_size(g: &Value) -> usize {
 /// An address relative to another, as a browser would resolve it (`s3://` and others are kept
 /// as they are, so they can be refused by name).
 pub fn resolve(base: &str, href: &str) -> Option<String> {
+    resolve_up_to(base, href, MAX_TEXT)
+}
+
+/// [`resolve`] for an address from an item's own document, which is not cut to the parsed item's
+/// text limit: up to [`MAX_DOCUMENT_HREF`] bytes, so a long relative address still resolves.
+pub fn resolve_document_href(base: &str, href: &str) -> Option<String> {
+    resolve_up_to(base, href, MAX_DOCUMENT_HREF)
+}
+
+/// The most bytes of an address taken from an item's own document.
+pub const MAX_DOCUMENT_HREF: usize = 1 << 20;
+
+fn resolve_up_to(base: &str, href: &str, limit: usize) -> Option<String> {
     // A login binding rides along only to an address on the base's own origin (`inherit`).
     let plain_base = rustgis_data::login_address::parse(base).ok()?.map_or(base, |b| b.url);
     rustgis_data::login_address::parse(href).ok()?;
-    let resolved = resolve_plain(plain_base, crate::logins::inner(href))?;
+    let resolved = resolve_plain(plain_base, crate::logins::inner(href), limit)?;
     Some(crate::logins::inherit(base, &resolved))
 }
 
@@ -913,9 +926,9 @@ fn has_scheme(href: &str) -> bool {
         && chars.find(|c| !(c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'))) == Some(':')
 }
 
-fn resolve_plain(base: &str, href: &str) -> Option<String> {
+fn resolve_plain(base: &str, href: &str, limit: usize) -> Option<String> {
     let href = href.trim();
-    if href.is_empty() || href.len() > MAX_TEXT || href.chars().any(char::is_control) {
+    if href.is_empty() || href.len() > limit || href.chars().any(char::is_control) {
         return None;
     }
     if href.contains("://") || has_scheme(href) {
@@ -1682,6 +1695,10 @@ mod tests {
         assert_eq!(resolve("https://x.org/a/b.json", "data:text/plain,hi").as_deref(), Some("data:text/plain,hi"));
         assert_eq!(resolve("https://x.org/a/b.json", "mailto:me@x.org").as_deref(), Some("mailto:me@x.org"));
         assert_eq!(resolve("https://x.org/a/b.json", "d.tif").as_deref(), Some("https://x.org/a/d.tif"));
+        // A document's own address may be longer than a parsed item's text limit.
+        let long = "d".repeat(MAX_TEXT + 500);
+        assert_eq!(resolve("https://x.org/a/b.json", &long), None);
+        assert_eq!(resolve_document_href("https://x.org/a/b.json", &long), Some(format!("https://x.org/a/{long}")));
     }
 
     /// JAXA Earth's codes for a failed retrieval: read whole, or the asset says they weren't.

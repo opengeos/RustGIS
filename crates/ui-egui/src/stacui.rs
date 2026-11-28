@@ -362,7 +362,8 @@ fn land_document(f: cache::Fetched, id: &str) -> Result<Landed, String> {
         let found = found.map(|f| f.chars().take(100).collect::<String>()).unwrap_or_default();
         return Err(i18n::fmt("the address answered with a document that is not this item ({found})", &[("found", &found)]));
     }
-    Ok(Landed { text, drawn, doc, source: (f.origin.url().to_string(), f.origin.reach()) })
+    let rounded = rounded_numbers(&f.bytes);
+    Ok(Landed { text, drawn, doc, rounded, source: (f.origin.url().to_string(), f.origin.reach()) })
 }
 
 /// How many bytes of `text` the pane draws: up to [`JSON_SHOWN_BYTES`], cut where a character ends.
@@ -395,6 +396,8 @@ struct Landed {
     text: String,
     drawn: usize,
     doc: serde_json::Value,
+    /// How many whole numbers were too large for a 64-bit integer and are shown rounded.
+    rounded: usize,
     /// The address it was read from and the reach it was read under.
     source: (String, Reach),
 }
@@ -2370,6 +2373,40 @@ fn raw_text(bytes: &[u8]) -> Result<(String, usize, serde_json::Value), String> 
     Ok((text, drawn, value))
 }
 
+/// How many whole numbers in a document are outside what a 64-bit integer holds. Reading takes
+/// each as a floating-point number, so the text shown has a rounded value for it (`1.2e22`).
+/// A number is counted where it is an integer written with no fraction or exponent.
+fn rounded_numbers(bytes: &[u8]) -> usize {
+    let (mut count, mut i, mut in_string) = (0, 0, false);
+    while let Some(&b) = bytes.get(i) {
+        if in_string {
+            match b {
+                b'\\' => i += 1,
+                b'"' => in_string = false,
+                _ => {}
+            }
+            i += 1;
+        } else if b == b'"' {
+            in_string = true;
+            i += 1;
+        } else if b == b'-' || b.is_ascii_digit() {
+            let start = i;
+            i += 1;
+            while bytes.get(i).is_some_and(u8::is_ascii_digit) {
+                i += 1;
+            }
+            let whole = !matches!(bytes.get(i), Some(b'.' | b'e' | b'E'));
+            let text = bytes.get(start..i).and_then(|t| std::str::from_utf8(t).ok()).unwrap_or("");
+            if whole && text.parse::<i64>().is_err() && text.parse::<u64>().is_err() && text.trim_start_matches('-').len() > 1 {
+                count += 1;
+            }
+        } else {
+            i += 1;
+        }
+    }
+    count
+}
+
 /// The most bytes the pretty-printed document may take. Indentation can multiply a small document
 /// (deeply nested arrays of numbers), so the printing stops here instead of at the end.
 const PRETTY_BYTES: usize = 16 << 20;
@@ -2466,8 +2503,11 @@ fn poll_json(app: &mut RustGisApp, ctx: &egui::Context) {
         return;
     };
     let raw = match r {
-        Ok(Landed { text, drawn, doc, source }) => {
-            let note = raw_note(&text, drawn, None);
+        Ok(Landed { text, drawn, doc, rounded, source }) => {
+            let why = (rounded > 0).then(|| {
+                i18n::fmt("{n} whole numbers are too large for a 64-bit integer and are shown rounded.", &[("n", &rounded.to_string())])
+            });
+            let note = raw_note(&text, drawn, why);
             Raw::Shown { text, drawn, note, doc, source: Some(source) }
         }
         Err(e) => {
@@ -2647,8 +2687,10 @@ fn formatted(
             // The document's own address for the asset, a relative one resolved against the address
             // the document was read from (as written when it can't be). The full address, not the
             // shortened label, is what Copy link takes.
-            let href =
-                a.get("href").and_then(|h| h.as_str()).map(|h| base.and_then(|b| stac::resolve(b, h)).unwrap_or_else(|| h.to_string()));
+            let href = a
+                .get("href")
+                .and_then(|h| h.as_str())
+                .map(|h| base.and_then(|b| stac::resolve_document_href(b, h)).unwrap_or_else(|| h.to_string()));
             // Offered to the browser only where the item may read it from and it needs no signing.
             let web = href
                 .clone()
@@ -2656,7 +2698,9 @@ fn formatted(
                 .filter(|h| address::is_https(h) || h.get(..7).is_some_and(|s| s.eq_ignore_ascii_case("http://")))
                 .filter(|h| !stac::needs_signing(h));
             ui.push_id(("stac_asset", id, key), |ui| {
-                ui.label(egui::RichText::new(key).small().strong());
+                // A key can be as long as the document; the whole one stays the row's identity.
+                let shown = short_value(&serde_json::Value::String(key.chars().take(SHORT_VALUE_CHARS + 1).collect()));
+                ui.label(egui::RichText::new(shown).small().strong());
                 if !detail.is_empty() {
                     ui.add(egui::Label::new(egui::RichText::new(detail).small().weak()).wrap());
                 }
@@ -4140,6 +4184,14 @@ mod tests {
         poll_json(&mut app, &ctx);
         let Some(JsonView { raw: Raw::Shown { note, source, .. }, .. }) = &app.ui.stac.json else { panic!("landed") };
         assert!(note.as_deref().unwrap_or("").contains("larger than 4 MB") && source.is_none(), "{note:?}");
+    }
+
+    #[test]
+    fn whole_numbers_too_large_for_an_integer_are_counted() {
+        let doc = br#"{"a": 12345678901234567890123, "b": [9223372036854775807, -9223372036854775808, 18446744073709551615],
+            "c": 1.5e300, "d": "99999999999999999999999", "e": -123456789012345678901234, "f": 0}"#;
+        assert_eq!(rounded_numbers(doc), 2, "only whole numbers outside i64 and u64 count");
+        assert_eq!(rounded_numbers(br#"{"a": 1, "b": "text \" 99999999999999999999999"}"#), 0);
     }
 
     #[test]
