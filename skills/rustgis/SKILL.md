@@ -87,8 +87,8 @@ port, start the app command with `ui.mcpRelay {"port": 9000}` and use
   unlock them.
 - In attached mode the project is the user's. Creating, opening or otherwise
   replacing it is refused, and `edit.undo` and `edit.redo` work only on this
-  agent's own steps (agents attached with `--attach` or over HTTP share a token
-  and count as one). Saving, with file access, saves the user's project, and
+  agent's own steps (agents attached with `--attach` or over HTTP count as one
+  agent). Saving, with file access, saves the user's project, and
   saving to a path (`project.saveAs`, or `project.save` with one) makes that
   file their open project. For a copy, use `project.package` with a `.rgispkg`
   path, which leaves it where it is. Inspect first and preserve their work.

@@ -33,9 +33,10 @@ Get-Command rustgis-cli, winget -ErrorAction SilentlyContinue
 The documented Windows release assets are x64 (`windows-x86_64`) and, where a
 release has them, ARM64 (`windows-aarch64`). On ARM64, use the ARM64 asset when
 the release has one (winget installs x64 only). If an existing CLI works, keep
-it unless the user wants a newer version (section 2); also check that the desktop app is installed. Prefer a package manager
-already present. Do not install a package manager just to avoid a release
-download, and do not silently elevate privileges.
+it unless the user wants a newer version (section 2); also check that the
+desktop app is installed. Prefer a package manager already present. Do not
+install a package manager just to avoid a release download, and do not silently
+elevate privileges.
 
 ## 2. Install the desktop app and CLI
 
