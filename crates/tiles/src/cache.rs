@@ -6961,8 +6961,8 @@ Connection: close
             wait(std::time::Duration::from_secs(2));
             let (image, drawn) = draw_cached_raster(&url, from.clone());
             let missing = crate::draw::none_on_the_server(404);
-            assert_eq!(drawn.error.is_some(), case != "public", "{case}: {:?}", drawn.error);
-            assert_eq!(drawn.error.as_deref() == Some(missing.as_str()), case == "missing", "{case}: {:?}", drawn.error);
+            assert_eq!(drawn.error.is_some(), case == "local", "{case}: {:?}", drawn.error);
+            assert_eq!(drawn.absent, (case == "missing").then_some(missing), "{case}");
             assert_eq!(image.pixel(32, 32).unwrap().alpha() > 0, case == "public");
         }
     }

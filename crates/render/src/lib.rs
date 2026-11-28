@@ -46,9 +46,11 @@ mod text;
 pub use text::CALLOUT_WIDTH;
 mod frame_cache;
 mod layer_meshes;
+mod tile_errors;
 pub mod tile_mesh;
 mod tiles;
 pub mod vector;
+pub use tile_errors::{tile_error_kind, tile_error_notices};
 pub use tiles::{Live, live as live_tiles};
 
 pub use rustgis_tiles;
@@ -7144,7 +7146,7 @@ fn render_frame(
     }
     let attribution = tile_out.attribution;
     let tiles_pending = tile_out.pending;
-    let tile_errors = tile_out.errors;
+    let tile_errors: Vec<String> = tile_out.errors.into_iter().chain(tile_out.absent).collect();
     let partial = tile_out.partial;
     let pending_in_place = tile_out.pending_in_place;
     match backend {
@@ -8800,13 +8802,22 @@ fn take_said() -> ShadowsSaid {
     let mut notices = take_shadow_notices();
     let mut keys = notices.clone();
     for (kind, e) in approximations::take_keyed(&[]) {
-        let key = format!("approximated\0{kind}");
+        let key = notice_key(&kind);
         if !keys.contains(&key) {
             keys.push(key);
             notices.push(e);
         }
     }
     ShadowsSaid { notices, keys, to_come: SHADOWS_TO_COME.with(|c| c.replace(false)) }
+}
+
+/// Starts the kind of what an export or page says of a layer drawn from less than it needs; what
+/// follows is the key the map view says that layer's error under ([`tile_error_notices`]).
+const UNDRAWN: &str = "\0undrawn\0";
+
+/// The key a notice of `kind` is said once under, by the map view and the pages alike.
+pub fn notice_key(kind: &str) -> String {
+    kind.strip_prefix(UNDRAWN).map_or_else(|| format!("approximated\0{kind}"), str::to_string)
 }
 
 /// What frames drawn on this thread approximated since the last call, and what map view frames
@@ -8909,20 +8920,14 @@ fn complete(map: &mut Map, view: &View, record: bool, failed_source: &mut Option
     let r = complete_passes(map, view, record, failed_source, env);
     SHADOWS_TO_COME.with(|c| c.set(before.0 || c.get()));
     let drawn = take_shadow_notices();
-    // A tile layer that couldn't be drawn leaves its part empty, which in a finished picture
-    // passes for the map: said by whoever this draws for (see `shadows_said`), as the frames the
-    // map view shows say theirs. Once a layer, as its error's counts change from one drawing of a
-    // page to the next. Cast shadows left out are said as such, and a raster read in place drawn
-    // from less than it needs (`partial`) is an export's to refuse (`render_exported`).
-    let in_place: Vec<String> = r
-        .iter()
-        .flat_map(|r| &r.partial)
-        .filter_map(|id| map.layers.iter().find(|l| l.id == *id))
-        .map(|l| format!("{}: ", l.name))
-        .collect();
-    for e in r.iter().flat_map(|r| &r.tile_errors).filter(|e| !drawn.contains(e) && !in_place.iter().any(|p| e.starts_with(p.as_str()))) {
-        let layer = e.split_once(": ").map_or(e.as_str(), |(l, _)| l);
-        approximations::note(format!("\0undrawn\0{layer}"), format!("a tile layer couldn't be drawn, so its part is empty: {e}"));
+    // A layer drawn from less than it needs (a tile layer whose tiles failed, a raster read in
+    // place drawn from a coarser level) leaves its part empty or coarse, which in a finished
+    // picture passes for the map: whoever this draws for says it (see `shadows_said`), each layer
+    // and kind once. Cast shadows left out are said as such.
+    for e in r.iter().flat_map(|r| &r.tile_errors).filter(|e| !drawn.contains(e)) {
+        for (key, notice) in tile_error_notices(map, e) {
+            approximations::note(format!("{UNDRAWN}{key}"), format!("a layer couldn't be drawn in full: {notice}"));
+        }
     }
     let mut notices = before.1;
     for e in drawn {
