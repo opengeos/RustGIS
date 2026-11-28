@@ -2,13 +2,13 @@
 //! reports and changes nothing: filling or smoothing is the user's choice.
 //!
 //! A step is measured against the ground on either side of it, on the same line: a drop between
-//! two neighbours far larger than the drops just before and just after it is a break the slope
-//! doesn't explain (a seam, a void filled at another level, a reservoir's edge in a surface
-//! model), where a cliff, whose face goes on dropping, is not. On a 1-second SRTM tile of the
-//! Quadrilátero Ferrífero (S21W044), 82% of its 1,740 steps lie within a cell of where SRTM and
-//! the Copernicus 30 m model differ by more than 10 m (12% of all cells do); the ANADEM terrain
-//! model of the Serra do Brigadeiro has 16 a million cells, on rock walls, where comparing with
-//! the eight neighbours' median drop instead flagged 438.
+//! two neighbours far larger than both the drop just before it and the one just after it is a
+//! break the slope doesn't explain (a seam, a void filled at another level, a reservoir's edge in
+//! a surface model), where a cliff, whose face goes on dropping, is not. On a 1-second SRTM tile
+//! of the Quadrilátero Ferrífero (S21W044), 82% of its 1,740 steps lie within a cell of where SRTM
+//! and the Copernicus 30 m model differ by more than 10 m (12% of all cells do); the ANADEM
+//! terrain model of the Serra do Brigadeiro has 16 per million cells, on rock walls, where
+//! comparing with the eight neighbours' median drop instead flagged 438.
 use super::*;
 use rustgis_data::loss::{LossCode, LossMessage};
 use std::ops::Range;
@@ -48,8 +48,9 @@ impl Dem<'_> {
 
     /// The largest drop from a cell, at `v`, to a neighbour that is a step: more than the step
     /// height and more than `ratio` times the drops beside it on the same line (from the cell
-    /// behind to this one, and from the neighbour to the one beyond it). With it, whether every
-    /// line could be followed: `false` at the edge and next to no-data.
+    /// behind to this one, and from the neighbour to the one beyond it, the larger of the two).
+    /// With it, `false` when a line lacks one of those cells (at the edge and next to no-data), so
+    /// the rule skipped that line.
     fn step(&self, col: i64, row: i64, v: f64) -> (Option<f64>, bool) {
         let (mut largest, mut whole): (Option<f64>, bool) = (None, true);
         for (dc, dr) in AROUND {
@@ -122,10 +123,11 @@ fn threshold(p: &Json, key: &str, default: f64) -> Result<f64, String> {
 /// [`run`] on `threads` threads (the shared count when `None`): the same layer and summary on any.
 ///
 /// The rows are scanned in blocks of about [`BLOCK_CELLS`] cells on the threads, looking at
-/// Cancel along each row, the findings counted and kept as they come while fewer than
-/// [`MAX_POINTS`] are. Past that many, which ones were kept depends on the threads, so a second
-/// pass takes the first [`MAX_POINTS`] again, block by block from the top. Beyond the raster as it
-/// is held, memory is the counts of each block and at most [`MAX_POINTS`] findings and points.
+/// Cancel between blocks (and along a row of millions of cells), the findings counted and kept as
+/// they come while fewer than [`MAX_POINTS`] are. Past that many, which ones were kept depends on
+/// the threads, so a second pass takes the first [`MAX_POINTS`] again, block by block from the
+/// top. Beyond the raster as it is held, memory is the counts of each block and at most
+/// [`MAX_POINTS`] findings and points.
 pub(super) fn run_on(inp: &dyn Inputs, p: &Json, threads: Option<usize>) -> Result<ToolResult, String> {
     let name = s(p, "input");
     let r = inp.raster(name).ok_or("choose an elevation raster")?.raster;
@@ -185,7 +187,11 @@ pub(super) fn run_on(inp: &dyn Inputs, p: &Json, threads: Option<usize>) -> Resu
             || (),
             |_, _, (rows, take)| {
                 let mut kept = Vec::with_capacity(*take);
-                scan(&dem, rows.clone(), &mut |f| kept.extend((kept.len() < *take).then_some(f)))?;
+                scan(&dem, rows.clone(), &mut |f| {
+                    if kept.len() < *take {
+                        kept.push(f);
+                    }
+                })?;
                 Ok::<_, String>(kept)
             },
         )?;
@@ -233,10 +239,12 @@ pub(super) fn run_on(inp: &dyn Inputs, p: &Json, threads: Option<usize>) -> Resu
     let mut losses = Vec::new();
     let found = total.steps();
     if found > findings.len() {
+        // Those that couldn't be placed are left out of the first ones too, and said apart.
+        let (kept, written) = (findings.len(), out.features.len());
+        let holds = if written == kept { format!("the first {kept}") } else { format!("{written} of the first {kept}") };
         let text = format!(
-            "{} of the {found} findings are counted but not written as points: the layer holds the first {}, from the top row down. Raise the thresholds, or check part of the model, to see the rest",
-            found - findings.len(),
-            findings.len()
+            "{} of the {found} findings are counted but not written as points: the layer holds {holds}, from the top row down. Raise the thresholds, or check part of the model, to see the rest",
+            found - kept
         );
         losses.push(LossMessage { code: LossCode::DroppedOverLimit, text });
     }
@@ -327,6 +335,22 @@ mod tests {
         assert_eq!(rows.len(), MAX_POINTS);
         assert!(said.iter().any(|s| s.starts_with("24500 of the 124500 findings")), "{said:?}");
         assert_eq!(check(&r, serde_json::json!({}), 7).0, rows);
+    }
+
+    #[test]
+    fn past_the_point_limit_the_notice_counts_only_the_points_written() {
+        // The same terraces in SIRGAS 2000 degrees, the top 100 rows past the pole: their 24,900
+        // steps are found but can't be placed, so the layer holds fewer than the first 100,000.
+        let values = (0..500u32).flat_map(|_| (0..500u32).map(|c| if (c / 2) % 2 == 0 { 100.0 } else { 0.0 })).collect();
+        let transform = GeoTransform { origin_x: -45.0, origin_y: 90.1, pixel_width: 0.001, pixel_height: -0.001 };
+        let r = Raster::new("dem", 500, 500, vec![values], transform, Crs::Epsg(4674), Some(-9999.), ColorHint::Gray, "Float32").unwrap();
+        let result = run_on(&One(&r), &serde_json::json!({"input": "dem"}), Some(1)).unwrap();
+        let Output::Layer(out) = &result.output else { panic!("a point layer") };
+        assert_eq!(out.features.len(), MAX_POINTS - 24_900);
+        let said: Vec<&str> = result.losses.iter().map(|l| l.text.as_str()).collect();
+        assert!(said[0].starts_with("24500 of the 124500 findings"), "{said:?}");
+        assert!(said[0].contains(&format!("the layer holds {} of the first {MAX_POINTS}", MAX_POINTS - 24_900)), "{said:?}");
+        assert!(said[1].starts_with("24900 finding(s) whose cell couldn't be placed"), "{said:?}");
     }
 
     #[test]

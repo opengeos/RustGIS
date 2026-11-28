@@ -2486,13 +2486,14 @@ there, and a summary of the count and the share of the model affected. It report
 nothing.
 
 A **step** is a drop to a neighbour of more than `stepHeight` (default 20) and more than
-`stepRatio` (default 5) times the drops just before and after it on the same line. A cliff, whose
-face goes on dropping, is not one. Heights are in the model's elevation unit. Cells at the edge or
+`stepRatio` (default 5) times the larger of the drops just before and after it on the same line. A
+cliff whose face goes on dropping, cell after cell, is not one; a face one cell high between
+flatter ground is. Heights are in the model's elevation unit. Cells at the edge or
 next to no-data can't follow every line, and the summary says how many. The layer holds the first
 100,000 steps, from the top row down; the rest are counted. On a 1-second SRTM tile of the
 Quadrilátero Ferrífero, 82% of the steps lie within a cell of where SRTM and the Copernicus 30 m
-model differ by more than 10 m; the clean ANADEM terrain model of the Serra do Brigadeiro has 16 a
-million cells. On the desktop it runs in the background with progress and Cancel.
+model differ by more than 10 m; the clean ANADEM terrain model of the Serra do Brigadeiro has 16
+per million cells. On the desktop it runs in the background with progress and Cancel.
 
 ## Zonal statistics and polygon clipping
 
