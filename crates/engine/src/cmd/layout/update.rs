@@ -831,6 +831,10 @@ pub(in crate::cmd::layout) fn update(s: &mut Session, p: &Value) -> CmdResult {
     if let Some((_, Some(name))) = &new_sections {
         say_section_not_drawn(s, li, id, name);
     }
+    // A frame moved or resized takes its profiles with it (#2863).
+    if let Some(l) = s.project.layouts.get_mut(li) {
+        l.fit_profiles();
+    }
     say_held(s, "Element Properties", held);
     if let Some(w) = font_told {
         return Ok(json!({"warning": w}));

@@ -18,6 +18,8 @@ pub(in crate::cmd::layout) fn duplicate_element(s: &mut Session, p: &Value) -> C
         c.visible = e.visible;
         c.background = e.background;
     }
+    // A profile's copy keeps beside the same frame: its box is the frame's side.
+    l.fit_profiles();
     crate::cmd::say_name_cut(s, "Duplicate Element", "the copy's name", &e.name, &name);
     // Its offset can take a text's ink past the page's edge, as a move does (#2703); the lines it
     // loses are the original's, said when it was set.
