@@ -1618,6 +1618,26 @@ pub(crate) mod tests {
         }
     }
 
+    /// A message waits for text a phone's own field sent until the touch interface takes it, and
+    /// only where that is drawn: not behind the backstage, nor in the desktop interface.
+    #[test]
+    fn a_message_waits_for_the_fields_text_only_where_it_is_taken() {
+        use rustgis_engine::platform::Typed;
+        for (touch, backstage, waits) in [(true, false, true), (true, true, false), (false, false, false)] {
+            let mut app = RustGisApp::with_sample();
+            app.assistant.agent = Some(Agent::new(Config::from_env("custom"), &app.session));
+            app.assistant.loaded = true;
+            app.services.http = Some(Box::new(|_, _| {}));
+            app.chrome = if touch { Some(|_, _| {}) } else { None };
+            app.ui.backstage = backstage;
+            app.typed.push(Typed::Text { id: "assistant:message:0".into(), text: "more".into() });
+            app.assistant.asked.push("Zoom to Tokyo".into());
+            poll(&mut app, &egui::Context::default());
+            assert_eq!(app.assistant.waiting_to_send(), waits, "touch {touch}, backstage {backstage}");
+            assert_eq!(app.assistant.agent.as_ref().unwrap().busy(), !waits, "touch {touch}, backstage {backstage}");
+        }
+    }
+
     /// Signing out sends nothing still waiting: the message stays in the box, and one a command
     /// asked for goes into it, above what was being written.
     #[cfg(not(target_arch = "wasm32"))]

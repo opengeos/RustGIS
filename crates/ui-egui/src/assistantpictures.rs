@@ -47,6 +47,11 @@ impl Pictures {
         std::mem::take(&mut self.ready)
     }
 
+    /// Puts back pictures [`Pictures::take`] took, for the message they are of.
+    pub(crate) fn put_back(&mut self, pictures: Vec<Picture>) {
+        self.ready.splice(0..0, pictures);
+    }
+
     /// How many the message has or is reading.
     fn count(&self) -> usize {
         #[cfg(not(target_arch = "wasm32"))]
@@ -400,6 +405,42 @@ mod tests {
             panic!("sent")
         };
         assert_eq!(sent.len(), 1);
+    }
+
+    /// The pictures of the message being written stay with it when another message is sent: one a
+    /// command asked for, whatever the box holds, or a suggestion while something else is written.
+    #[test]
+    fn another_message_leaves_the_pictures_of_the_one_being_written() {
+        for (draft, command) in [("look at this", true), ("", true), ("look at this", false)] {
+            let mut app = RustGisApp::with_sample();
+            let mut cfg = rustgis_assistant::Config::from_env("custom");
+            cfg.model = "test".into();
+            app.assistant.agent = Some(rustgis_assistant::Agent::new(cfg, &app.session));
+            app.assistant.loaded = true;
+            app.services.http = Some(Box::new(|_, _| {}));
+            received(&mut app, "map.png", png());
+            let mut spins = 0;
+            while !app.assistant.pictures.any() {
+                assert!(spins < 10_000_000, "the picture was never read");
+                spins += 1;
+                take_read(&mut app);
+                std::thread::yield_now();
+            }
+            app.assistant.input = draft.into();
+            let ctx = egui::Context::default();
+            if command {
+                app.run("ui.pane.assistant", serde_json::json!({"ask": "Zoom to Tokyo"})).unwrap();
+                crate::assistant::poll(&mut app, &ctx);
+            } else {
+                crate::assistant::send(&mut app, "Zoom to Tokyo".into(), &ctx);
+            }
+            let Some(rustgis_assistant::provider::Turn::User(_, sent)) = app.assistant.agent.as_ref().unwrap().turns().last() else {
+                panic!("sent")
+            };
+            assert!(sent.is_empty(), "draft {draft:?}, command {command}");
+            assert!(app.assistant.pictures.any(), "draft {draft:?}, command {command}");
+            assert_eq!(app.assistant.input, draft);
+        }
     }
 
     /// While a picture is being read, the message waiting is the one in the box: a suggestion

@@ -53,8 +53,10 @@ pub(crate) struct Chat {
     /// The system's text field open for one of the sheet's fields: its id, the field, and the
     /// provider it was opened for (a provider's settings never take what was typed for another's).
     entering: Option<(String, Field, String)>,
-    /// What the system's text field open for the message last held.
+    /// What the system's text field open for the message last held, and how many messages had gone
+    /// then ([`assistant::AssistantState::sent`]).
     entered: String,
+    entered_sent: u64,
     /// How many times the system's text field was opened: each opening's id is its own.
     entries: u64,
     /// The system's text field that was open as the extension was turned off: what it still sends
@@ -151,16 +153,11 @@ pub(crate) fn strip_shown(app: &RustGisApp, ctx: &egui::Context) -> bool {
 
 /// The message `input` with the system's text field's part of it, `was`, now `text`. The field
 /// sends all it holds and knows nothing of what was put in the box above it since (a message that
-/// couldn't be sent), which is kept. `None` when its part is no longer there: the message was sent.
-fn with_entered(input: &str, was: &str, text: &str) -> Option<String> {
-    let above = if was.trim().is_empty() {
-        // A draft of nothing but spaces is replaced by what is put in the box, not kept under it.
-        input.strip_suffix(was).unwrap_or(input)
-    } else {
-        input.strip_suffix(was).filter(|above| above.is_empty() || above.ends_with('\n'))?
-    };
+/// couldn't be sent), which is kept.
+fn with_entered(input: &str, was: &str, text: &str) -> String {
+    let above = input.strip_suffix(was).filter(|above| above.is_empty() || above.ends_with('\n')).unwrap_or(input);
     let line = if above.is_empty() || above.ends_with('\n') { "" } else { "\n" };
-    Some(format!("{above}{line}{text}"))
+    format!("{above}{line}{text}")
 }
 
 /// Takes what the system's text field sent back for the sheet's fields, and gives back the rest.
@@ -188,18 +185,16 @@ pub(crate) fn take_typed(app: &mut RustGisApp, ctx: &egui::Context, typed: Vec<T
         match typed {
             Typed::Text { id, text } if id == open => {
                 if field == Field::Message {
-                    match with_entered(&app.assistant.input, &state.entered, &text) {
-                        Some(message) => {
-                            app.assistant.input = message;
-                            state.entered = text;
-                        }
-                        // What the field sends again as it was isn't new.
-                        None if text == state.entered => {}
-                        None => {
+                    // What it held was sent. The same again isn't new; a blank field held none of it.
+                    if state.entered_sent != app.assistant.sent() && !state.entered.trim().is_empty() {
+                        if text != state.entered {
                             state.entering = None;
                             app.session.notify(tl!("What was typed wasn't kept: the message was sent while it was typed."), true);
                         }
+                        continue;
                     }
+                    app.assistant.input = with_entered(&app.assistant.input, &state.entered, &text);
+                    (state.entered, state.entered_sent) = (text, app.assistant.sent());
                     continue;
                 }
                 let Some(mut cfg) = app.assistant.config().cloned().filter(|c| c.provider == provider) else {
@@ -550,7 +545,7 @@ fn typing(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens, state: &mut Chat) {
                 match enter(&entry) {
                     Ok(()) => {
                         state.entering = Some((entry_id, Field::Message, String::new()));
-                        state.entered = app.assistant.input.clone();
+                        (state.entered, state.entered_sent) = (app.assistant.input.clone(), app.assistant.sent());
                         // Typing wants room: the conversation above, the keyboard below.
                         state.height = Height::Full;
                     }
@@ -582,8 +577,8 @@ fn typing(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens, state: &mut Chat) {
         }
     });
     if send && !busy {
-        // What the system's field still sends is of the message sent, not of the next: `with_entered`
-        // finds it gone from the box.
+        // What the system's field still sends is of the message sent, not of the next:
+        // `take_typed` tells by how many have gone.
         let text = app.assistant.input.clone();
         assistant::send(app, text, &ctx);
     }
@@ -965,7 +960,7 @@ mod tests {
     /// field sends next, which is said once and replaces nothing put in the box since.
     #[test]
     fn a_message_sent_while_the_systems_text_field_is_open_does_not_come_back() {
-        for later in ["", "show data", "keep Zoom in"] {
+        for later in ["", "show data", "keep Zoom in", "notes\nZoom in", "Zoom in"] {
             let mut held = Held::new();
             provider(&mut held, "custom", "test");
             held.app.services.http = Some(Box::new(|_, _| {}));
@@ -994,6 +989,33 @@ mod tests {
             let notices = said(&held, mark);
             assert_eq!(notices.iter().filter(|n| n.contains("wasn't kept")).count(), 1, "{notices:?}");
         }
+    }
+
+    /// Text the system's field sent before the key was read goes with the message that waited for
+    /// it: the sheet takes it before the message is sent.
+    #[test]
+    fn a_message_waiting_goes_with_the_text_the_systems_field_had_sent() {
+        let mut held = Held::new();
+        provider(&mut held, "custom", "test");
+        held.app.chrome = Some(crate::chrome);
+        held.app.services.http = Some(Box::new(|_, _| {}));
+        let asked = native(&mut held);
+        raise(&held.ctx, Height::Half);
+        held.frame(Vec::new());
+        let bar = held.find("Ask, or say what to do…").unwrap().center();
+        held.touch(&[bar]);
+        let id = asked.borrow().last().cloned().expect("the system's text field").id;
+        held.app.typed.push(Typed::Text { id: id.clone(), text: "Zoom".into() });
+        held.frame(Vec::new());
+        let mark = held.app.session.notice_mark();
+        // As one a command asks for, the same as is being written, is due once the key is read.
+        crate::run(&mut held.app, "ui.pane.assistant", json!({"ask": "Zoom"}));
+        held.app.typed.push(Typed::Text { id, text: "Zoom in".into() });
+        held.frame(Vec::new());
+        held.frame(Vec::new());
+        assert_eq!(held.app.assistant.input, "Zoom in", "typed before the message went: kept");
+        assert!(said(&held, mark).is_empty(), "{:?}", said(&held, mark));
+        assert!(held.app.assistant.messages().iter().any(|e| matches!(e, Entry::User(t) if t == "Zoom")));
     }
 
     /// The Layers button isn't on a strip of map too short for it, and is back as the sheet lowers.

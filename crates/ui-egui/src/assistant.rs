@@ -43,6 +43,8 @@ pub struct AssistantState {
     /// it waits for are read: what the box shows while it waits is what goes, and what a send
     /// clears.
     pub(crate) send_when_ready: bool,
+    /// How many times the message being written has gone ([`AssistantState::sent`]).
+    sent: u64,
     /// Messages a command asked to send (`ui.pane.assistant {"ask": …}`), oldest first: each is sent
     /// by itself, as a suggestion would be, on the next frame once the key and pictures are read.
     /// They never go into the message being written unless they can't be sent, as while the
@@ -164,6 +166,12 @@ impl AssistantState {
     /// The message being written waits to be sent until the key or a picture is read.
     pub fn sending_when_ready(&self) -> bool {
         self.send_when_ready
+    }
+
+    /// How many times the message being written has gone: a front end typing it in a field of its
+    /// own tells by it that what the field holds was sent.
+    pub fn sent(&self) -> u64 {
+        self.sent
     }
 
     /// A message waits to be sent until the key or a picture is read: the one being written, or
@@ -819,11 +827,21 @@ pub(crate) fn poll(app: &mut RustGisApp, ctx: &egui::Context) {
     if !app.assistant.asked.is_empty() {
         ensure_loaded(app, ctx);
     }
-    let ready = !key_loading(app) && !app.assistant.pictures.reading();
+    // Text a phone's own field sent, which its touch interface takes as it draws, goes first. In
+    // the backstage it isn't drawn, so nothing waits for it.
+    let typed = app.chrome.is_some() && !app.ui.backstage && !app.typed.is_empty();
+    if typed && app.assistant.waiting_to_send() {
+        ctx.request_repaint();
+    }
+    let ready = !key_loading(app) && !app.assistant.pictures.reading() && !typed;
     if ready {
         while !app.assistant.busy() && !app.assistant.asked.is_empty() {
             let text = app.assistant.asked.remove(0);
+            // The pictures are the message being written's, unless that is what was asked for.
+            let own = app.assistant.input.trim() == text.trim();
+            let pictures = if own { Vec::new() } else { app.assistant.pictures.take() };
             send_from(app, text, false, ctx);
+            app.assistant.pictures.put_back(pictures);
         }
         // While it is busy the rest aren't sent, as no message is: they go into the box in order.
         if !app.assistant.asked.is_empty() {
@@ -1014,9 +1032,14 @@ fn send_from(app: &mut RustGisApp, text: String, from_box: bool, ctx: &egui::Con
         }
         return;
     };
-    let step = agent.ask_with(&text, app.assistant.pictures.take(), session);
-    if from_box || app.assistant.input.trim() == text {
+    // Another message (a suggestion) goes without the pictures of the one being written.
+    let draft = app.assistant.input.trim();
+    let own = from_box || draft == text;
+    let pictures = if own || draft.is_empty() { app.assistant.pictures.take() } else { Vec::new() };
+    let step = agent.ask_with(&text, pictures, session);
+    if own {
         app.assistant.input.clear();
+        app.assistant.sent = app.assistant.sent.wrapping_add(1);
     }
     follow(app, step, ctx);
 }
