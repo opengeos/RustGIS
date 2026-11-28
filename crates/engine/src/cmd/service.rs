@@ -769,8 +769,8 @@ fn download_layer_with(
         let allowed = previous.as_ref().map_or_else(|| address::check(pages.next_url(), None), |origin| origin.check(pages.next_url()));
         let answer = allowed.and_then(|()| {
             let wait = until.saturating_duration_since(std::time::Instant::now());
-            // A layer's description is small: one that hangs is given up on, and its features
-            // asked for as they are.
+            // A description gets a short wait. On timeout WFS keeps its first page and stops;
+            // other services proceed without the schema.
             let wait =
                 if describing { wait.min(DESCRIPTION_TIMEOUT) } else { pages.page_timeout().map_or(wait, |timeout| wait.min(timeout)) };
             // Said as a timeout, so its error says how to add the layer instead.
