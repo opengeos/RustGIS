@@ -11482,9 +11482,10 @@ mod tests {
             if !spec.params.iter().any(|p| p.name.eq_ignore_ascii_case("output") && matches!(p.kind, K::Text)) {
                 continue;
             }
-            // `inputs()` holds no raster, so a tool that reads one stops before it makes anything:
-            // it is still run, to write nothing, but isn't counted among those expected to run.
-            tested += usize::from(!spec.params.iter().any(|p| p.required && matches!(p.kind, K::RasterLayer)));
+            // Check DEM reads only a raster, which `inputs()` doesn't hold, so it stops before it
+            // makes anything: it is still run, to write nothing, but isn't counted among those
+            // expected to run (with it, fewer than half of them would).
+            tested += usize::from(spec.id != "checkDem");
             let mut p = serde_json::Map::new();
             for param in spec.params {
                 let value = match serde_json::from_str::<serde_json::Value>(param.default) {
