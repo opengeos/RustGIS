@@ -24,9 +24,12 @@
 //! # Adding a language
 //! Add `xx.tsv` (copy the keys of another catalog) and one row to [`LANGUAGES`].
 
+use std::borrow::Cow;
 use std::cell::Cell;
 use std::collections::HashMap;
 use std::sync::OnceLock;
+
+use rustgis_engine::data::display_marks::logical;
 
 mod rtl;
 
@@ -535,6 +538,57 @@ pub(crate) fn display(logical: &str) -> String {
     rtl::visual(logical)
 }
 
+/// `s` as it leaves the screen: what a display form in it rewrote is put back in logical
+/// order, and its marks are gone.
+pub(crate) fn outgoing(s: &str) -> Cow<'_, str> {
+    logical(s).map_or(Cow::Borrowed(s), Cow::Owned)
+}
+
+/// [`outgoing`] for every string of a command's parameters.
+pub(crate) fn outgoing_params(value: &mut serde_json::Value) {
+    use serde_json::Value;
+    match value {
+        Value::String(s) => {
+            if let Some(text) = logical(s) {
+                *s = text;
+            }
+        }
+        Value::Array(items) => items.iter_mut().for_each(outgoing_params),
+        Value::Object(fields) => fields.values_mut().for_each(outgoing_params),
+        _ => {}
+    }
+}
+
+/// Puts what egui itself sends out of the window (the clipboard, the window title) in logical
+/// order.
+#[derive(Default)]
+pub(crate) struct LogicalOutput;
+
+impl egui::Plugin for LogicalOutput {
+    fn debug_name(&self) -> &'static str {
+        "rustgis_logical_output"
+    }
+
+    fn output_hook(&mut self, _ctx: &egui::Context, output: &mut egui::FullOutput) {
+        use egui::{OutputCommand, ViewportCommand};
+        let restore = |s: &mut String| {
+            if let Some(text) = logical(s) {
+                *s = text;
+            }
+        };
+        for command in &mut output.platform_output.commands {
+            if let OutputCommand::CopyText(s) | OutputCommand::TextSelectionSettled(s) = command {
+                restore(s);
+            }
+        }
+        for command in output.viewport_output.values_mut().flat_map(|v| &mut v.commands) {
+            if let ViewportCommand::Title(s) = command {
+                restore(s);
+            }
+        }
+    }
+}
+
 /// [`fmt`] in logical order, without the display form: for a message shown with
 /// [`paragraph`], which fits a right-to-left message to its rows and puts each row in
 /// display form itself.
@@ -677,5 +731,7 @@ macro_rules! tl_raw {
     };
 }
 
+#[cfg(test)]
+mod boundary_tests;
 #[cfg(test)]
 mod tests;
