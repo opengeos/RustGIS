@@ -212,4 +212,4 @@ The file does not name its text encoding, or names one RustGIS does not read, so
 
 **Where you see it:** reading a Shapefile or dBASE file without a usable `.cpg` or `.cst`, or a DXF drawing without a known code page.
 
-**What to do:** Give the file's encoding in a form RustGIS reads: a `.cpg` or `.cst` beside a Shapefile or dBASE file naming UTF-8 or its Windows code page, or a DXF saved as UTF-8.
+**What to do:** Give the file's encoding in a form RustGIS reads: a .cpg or .cst beside a Shapefile or dBASE file naming UTF-8 or its Windows code page, or a DXF saved as UTF-8.

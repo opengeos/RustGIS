@@ -195,7 +195,7 @@ loss_codes! {
         "assumed.encoding",
         Assumed,
         "The file does not name its text encoding, or names one RustGIS does not read, so RustGIS assumed one (UTF-8, or Latin-1 for a DXF).",
-        "Give the file's encoding in a form RustGIS reads: a .cpg beside a Shapefile or dBASE file naming UTF-8 or its Windows code page, or a DXF saved as UTF-8."
+        "Give the file's encoding in a form RustGIS reads: a .cpg or .cst beside a Shapefile or dBASE file naming UTF-8 or its Windows code page, or a DXF saved as UTF-8."
     ),
 }
 
