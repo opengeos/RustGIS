@@ -80,7 +80,21 @@ jobs:
           ACTION: ${{ github.event.action }}
         run: |
           set -euo pipefail
-          gh pr merge "$PR" --disable-auto || echo "Auto-merge was off."
+          # A quick remove and re-add can run this after the new enable run: leave that one alone.
+          if [ "$ACTION" = unlabeled ]; then
+            has_label=$(gh api "repos/$GITHUB_REPOSITORY/pulls/$NUMBER" --jq 'any(.labels[]; .name == "automerge")')
+            if [ "$has_label" = true ]; then
+              echo "automerge label is present again; skipping revoke."
+              exit 0
+            fi
+          fi
+          # Disable only when armed, so a real failure (token, API, network) fails the step.
+          armed=$(gh pr view "$PR" --json autoMergeRequest --jq '.autoMergeRequest != null')
+          if [ "$armed" = true ]; then
+            gh pr merge "$PR" --disable-auto
+          else
+            echo "Auto-merge was off."
+          fi
           if [ "$ACTION" = synchronize ]; then
             gh pr edit "$PR" --remove-label automerge
           elif [ "$ACTION" = unlabeled ]; then
