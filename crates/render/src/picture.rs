@@ -152,7 +152,7 @@ refusal_phrases! {
 }
 
 /// Decoded pictures (with the base64 they came from, compared on every hit so pictures whose
-/// cheap keys collide never swap), and their keys oldest first (for eviction).
+/// cheap keys collide never swap), and their keys drawn longest ago first (for eviction).
 #[derive(Default)]
 struct Cache {
     /// Shared, so a frame drawn in bands keeps the picture, not a copy ([`Canvas::draw_shared`]).
@@ -497,10 +497,10 @@ pub fn draw(pm: &mut Canvas, ds: &Dataset, row: usize, (x0, y0, x1, y1): (f32, f
 /// Base64 PNG or JPEG bytes decoded ([`decode`]), from this thread's cache of decoded pictures:
 /// decoded on the first look, and again only after the cache let it go. The cache keeps each
 /// picture's base64 with its pixels, or with none for one that doesn't decode (so that one isn't
-/// tried again either), at most [`CACHE`] of them, oldest let go first. It holds at most
-/// [`CACHE_BYTES`] ([`held`]: the base64 kept counts with the pixels), or the newest picture alone
-/// where that one holds more, so a picture past the budget isn't decoded on every draw. Graphics
-/// pictures and layout pictures share it.
+/// tried again either), at most [`CACHE`] of them, the one drawn longest ago let go first. It
+/// holds at most [`CACHE_BYTES`] ([`held`]: the base64 kept counts with the pixels), or the newest
+/// picture alone where that one holds more, so a picture past the budget isn't decoded on every
+/// draw. Graphics pictures and layout pictures share it.
 pub(crate) fn decoded(b64: &str) -> Option<Arc<Pixmap>> {
     decoded_within(b64, CACHE_BYTES)
 }
@@ -510,26 +510,35 @@ fn decoded_within(b64: &str, budget: usize) -> Option<Arc<Pixmap>> {
     let key = key(b64);
     DECODED.with(|cache| {
         let mut cache = cache.borrow_mut();
-        if cache.images.get(&key).is_none_or(|(src, _)| src.as_str() != b64) {
-            // The oldest pictures let go (not all of them) to make room within the count, and a
-            // picture held alone past the budget before this one is decoded.
+        let hit = cache.images.get(&key).is_some_and(|(src, _)| src.as_str() == b64);
+        if !hit {
+            // The pictures drawn longest ago let go (not all of them) to make room within the
+            // count, and a picture held alone past the budget before this one is decoded.
             while cache.images.len() >= CACHE || (!cache.images.is_empty() && held(&cache) > budget) {
                 let Some(old) = cache.order.pop_front() else { break };
                 cache.images.remove(&old);
             }
             #[cfg(test)]
             DECODES.with(|n| n.set(n.get() + 1));
-            // A picture under a key already kept (whose base64 differs) keeps that key's place.
-            if cache.images.insert(key, (b64.to_string(), decode(b64).map(Arc::new))).is_none() {
-                cache.order.push_back(key);
+            cache.images.insert(key, (b64.to_string(), decode(b64).map(Arc::new)));
+        }
+        // The picture drawn now is the last to be let go, also where it replaced another picture
+        // under its key.
+        if cache.order.back() != Some(&key) {
+            if let Some(i) = cache.order.iter().position(|k| *k == key) {
+                cache.order.remove(i);
             }
+            cache.order.push_back(key);
+        }
+        if !hit {
             fit(&mut cache, key, budget);
         }
         cache.images.get(&key).and_then(|(_, img)| img.clone())
     })
 }
 
-/// Lets the oldest pictures but `newest` go while `cache` holds more than `budget` bytes.
+/// Lets the pictures drawn longest ago, but `newest`, go while `cache` holds more than `budget`
+/// bytes.
 fn fit(cache: &mut Cache, newest: u64, budget: usize) {
     while held(cache) > budget {
         let Some(i) = cache.order.iter().position(|k| *k != newest) else { break };
@@ -1150,6 +1159,28 @@ mod tests {
             assert_eq!(decodes(), n + 1, "the large one drawn again isn't decoded again");
             assert!(decoded_within(&a, budget).is_some());
             assert_eq!((held_here(), decodes()), (size(&a), n + 2), "the large one let go for the next");
+        })
+        .join()
+        .unwrap();
+    }
+
+    /// A picture drawn between each of more pictures than the cache holds is decoded once: the
+    /// one drawn longest ago is let go, not the one decoded first. On a thread of its own.
+    #[test]
+    fn a_picture_drawn_again_is_the_last_to_be_let_go() {
+        std::thread::spawn(|| {
+            let (kept, untouched) = (png(3, 3), png(4, 4));
+            let others: Vec<String> = (1..=CACHE as u32 + 1).map(|w| png(w, 1)).collect();
+            let n = decodes();
+            assert!(decoded(&untouched).is_some());
+            assert!(decoded(&kept).is_some());
+            for other in &others {
+                assert!(decoded(other).is_some());
+                assert!(decoded(&kept).is_some());
+            }
+            assert_eq!(decodes(), n + 2 + others.len(), "the picture drawn again decoded once");
+            assert!(decoded(&untouched).is_some());
+            assert_eq!(decodes(), n + 3 + others.len(), "the picture not drawn again let go");
         })
         .join()
         .unwrap();
