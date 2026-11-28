@@ -734,8 +734,8 @@ pub fn news_texts(news: &[News]) -> Vec<(String, bool)> {
 /// Download sizes in decimal units; rounding small amounts up keeps received bytes visible.
 /// Accepts the batch counters directly without narrowing them through `usize`.
 pub fn size_text(bytes: u64) -> String {
-    let mb = bytes as f64 / 1_000_000.0;
-    if mb >= 1.0 { format!("{mb:.1} MB") } else { format!("{} KB", bytes.div_ceil(1000)) }
+    let kb = bytes.div_ceil(1000);
+    if kb < 1000 { format!("{kb} KB") } else { format!("{:.1} MB", bytes as f64 / 1_000_000.0) }
 }
 
 #[cfg(test)]
@@ -906,6 +906,8 @@ mod tests {
         assert_eq!(said[0].0.matches("at most 16").count(), 1, "{said:?}");
         assert_eq!(size_text(12_345_678), "12.3 MB");
         assert_eq!(size_text(13_442), "14 KB");
+        assert_eq!(size_text(999_000), "999 KB");
+        assert_eq!(size_text(999_999), "1.0 MB");
         assert_eq!(size_text(1), "1 KB");
         assert_eq!(size_text(0), "0 KB");
         assert_eq!(size_text(5_000_000_000), "5000.0 MB");

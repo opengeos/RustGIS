@@ -83,7 +83,9 @@ pub fn install(progress: &dyn Fn(u64, Option<u64>)) -> Result<PathBuf, String> {
 }
 
 /// Installs as [`install`], checking Cancel between download chunks and before publication.
-/// A blocked HTTP read finishes or times out before Cancel can be observed.
+/// A blocked HTTP read finishes or times out before Cancel can be observed. Checksum verification,
+/// archive extraction, runner lookup and the version probe each run as a single step without
+/// internal Cancel checks; cancellation is observed after those steps finish.
 pub fn install_cancellable(progress: &dyn Fn(u64, Option<u64>), cancel: &AtomicBool) -> Result<PathBuf, String> {
     check_cancel(cancel)?;
     let target = target().ok_or("there is no GeoLibre runner for this platform")?;
