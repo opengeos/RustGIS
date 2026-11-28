@@ -146,7 +146,7 @@ pub(super) fn run_on(inp: &dyn Inputs, p: &Json, threads: Option<usize>) -> Resu
     let blocks: Vec<Range<u32>> = (0..r.height).step_by(per as usize).map(|top| top..top.saturating_add(per).min(r.height)).collect();
     let cells = (r.width as usize).saturating_mul(r.height as usize);
     let threads = threads.unwrap_or_else(|| crate::parallel::threads_for_rows(blocks.len(), cells, 0));
-    crate::control::begin(blocks.len().saturating_mul(2));
+    crate::control::begin(blocks.len());
     let taken = AtomicUsize::new(0);
     let scanned = crate::parallel::try_map_on(
         &blocks,
@@ -181,6 +181,8 @@ pub(super) fn run_on(inp: &dyn Inputs, p: &Json, threads: Option<usize>) -> Resu
             }
         }
         drop(scanned);
+        // A step of its own: the progress starts again for it.
+        crate::control::begin(plan.len());
         let parts = crate::parallel::try_map_on(
             &plan,
             threads,
@@ -351,6 +353,17 @@ mod tests {
         assert!(said[0].starts_with("24500 of the 124500 findings"), "{said:?}");
         assert!(said[0].contains(&format!("the layer holds {} of the first {MAX_POINTS}", MAX_POINTS - 24_900)), "{said:?}");
         assert!(said[1].starts_with("24900 finding(s) whose cell couldn't be placed"), "{said:?}");
+    }
+
+    #[test]
+    fn the_progress_counts_the_scan_as_the_whole_step_when_no_second_pass_runs() {
+        // Four blocks of 256 rows, on one thread: stopped at its look before the last block, three
+        // of the four are done.
+        let r = dem(256, 1024, rough);
+        let run = crate::control::Control::cancelled_at_look(4);
+        let _installed = crate::control::install(Some(run.clone()));
+        assert!(run_on(&One(&r), &serde_json::json!({"input": "dem"}), Some(1)).is_err());
+        assert_eq!(run.progress(), Some((3, 4)));
     }
 
     #[test]

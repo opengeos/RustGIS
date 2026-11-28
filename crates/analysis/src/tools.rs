@@ -11483,11 +11483,8 @@ mod tests {
                 continue;
             }
             // `inputs()` holds no raster, so a tool that reads one stops before it makes anything:
-            // it isn't counted among those expected to run here.
-            if spec.params.iter().any(|p| p.required && matches!(p.kind, K::RasterLayer)) {
-                continue;
-            }
-            tested += 1;
+            // it is still run, to write nothing, but isn't counted among those expected to run.
+            tested += usize::from(!spec.params.iter().any(|p| p.required && matches!(p.kind, K::RasterLayer)));
             let mut p = serde_json::Map::new();
             for param in spec.params {
                 let value = match serde_json::from_str::<serde_json::Value>(param.default) {
