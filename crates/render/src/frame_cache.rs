@@ -912,8 +912,8 @@ mod tests {
         assert_eq!(opacities(&scene), vec![100], "the raster, the squares and the points in one picture");
     }
 
-    /// A tile layer whose server has none of its tiles in view is drawn whole, so a frame with one
-    /// is kept: restyling a layer over it draws that layer, and the layer is still said.
+    /// Drawing again gives no more of a tile layer whose server has none of its tiles in view, so a
+    /// frame with one is kept: restyling a layer over it draws that layer, and the layer is still said.
     #[test]
     fn a_frame_with_a_tile_layer_without_a_tile_in_view_is_kept() {
         let (mut map, view, _, above) = map();

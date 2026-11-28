@@ -2952,6 +2952,28 @@ fn a_page_says_why_a_frame_drew_no_cast_shadows() {
     assert!(said.notices.is_empty(), "{said:?}");
 }
 
+/// An export refused for a raster read in place says that raster's own reason, not that of a layer
+/// whose name goes on from its name with a colon.
+#[test]
+fn a_refused_export_says_the_refused_layers_own_reason() {
+    crate::tiles::tests::serve();
+    let mut map = ramp_map(rustgis_map::raster::RasterRenderer::Rgb { red: 0, green: 0, blue: 0 }, rustgis_map::raster::Stretch::MinMax);
+    let rl = map.layers.iter_mut().find_map(|l| l.raster.as_mut()).unwrap();
+    rl.in_place = true;
+    let mut r = (**rl.data.as_ref().unwrap()).clone();
+    r.overview = Some((1000, 10));
+    rl.data = Some(std::sync::Arc::new(r));
+    // Fails, and is drawn (and so said) before the raster.
+    let failing = "https://tiles.test/unknown-refused/{z}/{x}/{y}.png";
+    map.tiles = vec![rustgis_map::TileLayer::new("dem: tiles", rustgis_map::TileKind::Raster, failing)];
+    let camera = rustgis_map::Camera { center: rustgis_geom::lonlat_to_merc(Coord::new(0.5, 0.995)), res: 100.0, bearing: 0.0, pitch: 0.0 };
+    let view = crate::View { width: 64.0, height: 64.0, pixels_per_point: 1.0, camera, sky: false };
+    let drawn = crate::render_complete(&mut map, &view).unwrap();
+    assert!(drawn.tile_errors.first().is_some_and(|e| e.starts_with("dem: tiles: ")), "{:?}", drawn.tile_errors);
+    let refused = crate::render_png(&mut map, &view).unwrap_err();
+    assert!(refused.starts_with("dem: dem.tif: ") && refused.ends_with("so the image isn't written"), "{refused}");
+}
+
 /// A map PDF says a raster read in place that is drawn from less than it needs: unlike a PNG or a
 /// GeoTIFF, it doesn't refuse one.
 #[test]

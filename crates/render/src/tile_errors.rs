@@ -19,7 +19,7 @@ pub fn tile_error_notices(map: &Map, e: &str) -> Vec<(String, String)> {
 /// and why. The layer is the longest name of `map`'s tile or data layers the error starts with,
 /// so a layer named "Imagery: 2020" isn't taken for one named "Imagery". An error naming none of
 /// them is split at its first ": "; one without any is all why.
-fn error_layer<'a>(map: &Map, e: &'a str) -> (&'a str, &'a str) {
+pub(crate) fn error_layer<'a>(map: &Map, e: &'a str) -> (&'a str, &'a str) {
     let named = map
         .tiles
         .iter()

@@ -51,7 +51,7 @@ pub struct Drawn {
     pub pending: bool,
     pub error: Option<String>,
     /// That its server has none of its tiles in view ([`none_on_the_server`]): said as an error is,
-    /// but what drew is whole and drawing it again gives no more.
+    /// but drawing again gives no more.
     pub absent: Option<String>,
 }
 
@@ -381,7 +381,7 @@ pub struct PlacedTiles {
     pub pending: bool,
     pub error: Option<String>,
     /// That its server has none of its tiles in view ([`none_on_the_server`]): said as an error is,
-    /// but what drew is whole and drawing it again gives no more.
+    /// but drawing again gives no more.
     pub absent: Option<String>,
 }
 

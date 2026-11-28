@@ -27,8 +27,8 @@ pub(crate) struct TileOutput {
     pub attribution: Vec<String>,
     pub pending: bool,
     pub errors: Vec<String>,
-    /// Layers whose server has none of their tiles in view: said with the errors, though what
-    /// they drew is whole, so a frame with one is kept as any other (see `frame_cache`).
+    /// Layers whose server has none of their tiles in view: said with the errors, but drawing
+    /// again gives no more, so a frame with one is kept as any other (see `frame_cache`).
     pub absent: Vec<String>,
     /// Raster layers read in place drawn from less than the view needs (a coarser level, tiles
     /// they couldn't read), by id: shown, with the error among `errors`; an export refuses them.

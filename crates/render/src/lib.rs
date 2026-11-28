@@ -560,7 +560,7 @@ pub struct Rendered {
     pub tiles_pending: bool,
     /// Streamed layers are still reading the view: drawing again later shows them.
     pub data_pending: bool,
-    /// Tile layers that couldn't be drawn, and why.
+    /// Layers that couldn't be drawn in full, or whose server has none of their tiles in view, and why.
     pub tile_errors: Vec<String>,
     /// Raster layers read in place drawn from less than the view needs (a coarser level, tiles
     /// they couldn't read), by id, their errors among `tile_errors`: an export refuses them.
@@ -9126,7 +9126,7 @@ fn render_exported(map: &mut Map, view: &View) -> Result<Rendered, String> {
     }
     if let Some(l) = r.partial.first().and_then(|id| map.layers.iter().find(|l| l.id == *id)) {
         // Its own error, named by the layer, says why; else the general one.
-        let why = r.tile_errors.iter().find(|e| e.starts_with(&format!("{}: ", l.name))).cloned();
+        let why = r.tile_errors.iter().find(|e| tile_errors::error_layer(map, e).0 == l.name).cloned();
         let why = why.unwrap_or_else(|| {
             format!("{}: drawn from less than the view needs (a coarser level, or tiles that couldn't be read)", l.name)
         });
