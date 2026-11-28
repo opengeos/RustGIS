@@ -1625,7 +1625,9 @@ pub(crate) mod tests {
         use rustgis_engine::platform::Typed;
         for (touch, backstage, waits) in [(true, false, true), (true, true, false), (false, false, false)] {
             let mut app = RustGisApp::with_sample();
-            app.assistant.agent = Some(Agent::new(Config::from_env("custom"), &app.session));
+            let mut cfg = Config::from_env("custom");
+            cfg.model = "test".into();
+            app.assistant.agent = Some(Agent::new(cfg, &app.session));
             app.assistant.loaded = true;
             app.services.http = Some(Box::new(|_, _| {}));
             app.chrome = if touch { Some(|_, _| {}) } else { None };
