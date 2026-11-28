@@ -113,7 +113,7 @@ pub(in crate::cmd::layout) fn element_inputs(input: &crate::cmd::InputContext<'_
     } else {
         let (names, labels) = (legend_exclude(input, layout, frame, p)?, legend_labels(input, layout, frame, p)?);
         let order = legend_layer_order(input, layout, frame, p)?;
-        legend_inputs(&mut inputs, map, (names, order), labels, legend_class_labels(input, layout, frame, p)?);
+        legend_inputs(&mut inputs, map, names, order, labels, legend_class_labels(input, layout, frame, p)?);
     }
     inputs.maps.push(map.instance_id());
     inputs.state = json!({"layout":index(input,p)?,"frame":frame,"selectors":inputs.state});
@@ -229,7 +229,7 @@ pub(in crate::cmd::layout) fn update_inputs(input: &crate::cmd::InputContext<'_>
             let classes = legend_class_labels(input, l, *frame, p)?;
             let order = legend_layer_order(input, l, *frame, p)?;
             if names.is_some() || order.is_some() || labels.is_some() || classes.is_some() {
-                legend_inputs(&mut inputs, frame_map(input, l, *frame)?, (names, order), labels, classes);
+                legend_inputs(&mut inputs, frame_map(input, l, *frame)?, names, order, labels, classes);
             }
         }
         _ => {}
@@ -243,7 +243,8 @@ pub(in crate::cmd::layout) fn update_inputs(input: &crate::cmd::InputContext<'_>
 pub(in crate::cmd::layout) fn legend_inputs(
     inputs: &mut crate::cmd::Inputs,
     map: &Map,
-    (names, order): (Option<Vec<String>>, Option<Vec<String>>),
+    names: Option<Vec<String>>,
+    order: Option<Vec<String>>,
     labels: Option<Vec<(String, Option<String>)>>,
     classes: Option<GivenClassLabels>,
 ) {

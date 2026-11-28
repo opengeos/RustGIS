@@ -543,8 +543,8 @@ Layouts open as tabs next to the maps; while one is open, its groups lead the Pu
   - **Layer order** (`"layerOrder"`, commands and scripts only): a legend lists its layers as the
     map draws them, top first, unless it is given its own order:
     `layout.update {"element": 3, "layerOrder": ["Rivers", "Roads"]}` lists those layers first, in
-    that order, and the others after them as the map draws them, so a layer added to the map later
-    goes to the end. The map is not changed. `[]` returns to the map's order. A renamed layer keeps
+    that order, and the others after them as the map draws them, a layer added to the map later
+    among those. The map is not changed. `[]` returns to the map's order. A renamed layer keeps
     its place.
   - **Labels**: a legend can show a layer under a label instead of its name, so a layer named for
     a plugin or a script (`BrasilData: Setores censitários 2022 (MG)`, `setores_mg_2022_clip`)

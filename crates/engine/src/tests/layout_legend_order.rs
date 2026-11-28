@@ -124,8 +124,8 @@ fn an_order_requires_its_capability_wherever_it_is_saved() {
     }
 }
 
-/// The layers an order names are the command's inputs, as those a legend leaves out are: what an
-/// approval binds. Added or updated.
+/// The layers an order names are inputs of the command that gives it, adding a legend or updating
+/// one, as those a legend leaves out are: what an approval binds.
 #[test]
 fn the_layers_an_order_names_are_the_commands_inputs() {
     let (s, legend) = laid_out();

@@ -8425,7 +8425,7 @@ fn a_legend_lists_its_layers_in_its_own_order() {
     assert!(tile_legends_pending(&map, 1e6, &[]), "the picture is asked for");
     fetch.recv_timeout(std::time::Duration::from_secs(5)).unwrap()(Ok(red_picture()));
     wait_for_tile_legends(&map, 1e6, &[], web_time::Instant::now() + LEGEND_WAIT).unwrap();
-    let listed = |order: &[&str], exclude: &[&str]| -> Vec<String> {
+    let listed_in = |map: &Map, order: &[&str], exclude: &[&str]| -> Vec<String> {
         let order: Vec<String> = order.iter().map(|n| n.to_string()).collect();
         let exclude: Vec<String> = exclude.iter().map(|n| n.to_string()).collect();
         let opts = LegendOptions {
@@ -8441,7 +8441,7 @@ fn a_legend_lists_its_layers_in_its_own_order() {
             size: 1.0,
             text_size: 9.0,
         };
-        legend_rows(&map, None, &opts)
+        legend_rows(map, None, &opts)
             .iter()
             .map(|r| match r {
                 LegendRow::Plain(l, _) => l.name.clone(),
@@ -8450,6 +8450,7 @@ fn a_legend_lists_its_layers_in_its_own_order() {
             })
             .collect()
     };
+    let listed = |order: &[&str], exclude: &[&str]| listed_in(&map, order, exclude);
     // Top first, as the map draws them.
     let drawn = listed(&[], &[]);
     assert_eq!(drawn.len(), 5, "{drawn:?}");
@@ -8467,6 +8468,12 @@ fn a_legend_lists_its_layers_in_its_own_order() {
     assert_eq!(listed(&["gone", "A", "walls"], &[]), expect(&["A", "picture"], &["A", "picture"]));
     // Left out wins over ordered.
     assert_eq!(listed(&["C", "A"], &["c"]), expect(&["A"], &["A", "C"]));
+    // A layer added later is one the order doesn't name: after the named, on top of the others, as
+    // the map draws it, not at the end.
+    map.add_dataset(Dataset::new("D", GeometryType::Point, Vec::new()));
+    let with_new = listed_in(&map, &["C", "A"], &[]);
+    assert_eq!(with_new[..3], ["C", "A", "D"], "{with_new:?}");
+    assert_eq!(with_new.len(), drawn.len() + 1);
 }
 
 /// A legend that counts features (#3237) ends each class row, and a one-symbol layer's row, in the
