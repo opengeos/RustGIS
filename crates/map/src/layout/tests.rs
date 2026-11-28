@@ -1968,8 +1968,8 @@ fn scale_bars_without_details_save_as_before() {
     assert_eq!(ScaleBarFit::from_name("manual"), None);
 }
 
-/// A legend's class labels (#3187) save only when set; a hand-edited file's are brought into
-/// range and counted, and never fail the read.
+/// A legend's own layer order (#3279) saves only when set; a hand-edited file's keeps one entry a
+/// name and stays in range, what is cut being counted.
 #[test]
 fn a_legends_layer_order_saves_only_when_set_and_loads_into_range() {
     use serde_json::json;
@@ -1998,6 +1998,8 @@ fn a_legends_layer_order_saves_only_when_set_and_loads_into_range() {
     assert_eq!((saved.as_array().unwrap().len(), cut), (MAX_LEGEND_EXCLUDED, 1));
 }
 
+/// A legend's class labels (#3187) save only when set; a hand-edited file's are brought into
+/// range and counted, and never fail the read.
 #[test]
 fn legend_class_labels_save_only_when_set_and_load_into_range() {
     use serde_json::json;
