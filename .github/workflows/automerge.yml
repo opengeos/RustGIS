@@ -80,32 +80,26 @@ jobs:
           ACTION: ${{ github.event.action }}
         run: |
           set -euo pipefail
-          # A quick remove and re-add can run this after the new enable run: leave that one alone.
-          if [ "$ACTION" = unlabeled ]; then
-            has_label=$(gh api "repos/$GITHUB_REPOSITORY/pulls/$NUMBER" --jq 'any(.labels[]; .name == "automerge")')
-            if [ "$has_label" = true ]; then
-              echo "automerge label is present again; skipping revoke."
-              exit 0
-            fi
-          fi
-          # Disable only when armed, so a real failure (token, API, network) fails the step.
-          armed=$(gh pr view "$PR" --json autoMergeRequest --jq '.autoMergeRequest != null')
-          if [ "$armed" = true ]; then
-            gh pr merge "$PR" --disable-auto
+          # An unlabeled event always revokes: an authorized re-add's enable run waits behind this
+          # one in the label queue and arms again. Each step is attempted even if an earlier one
+          # fails, and the step fails at the end if any did.
+          failed=0
+          # Disable only when armed (or when that can't be read), so a real failure is reported.
+          armed=$(gh pr view "$PR" --json autoMergeRequest --jq '.autoMergeRequest != null') || armed=unknown
+          if [ "$armed" != false ]; then
+            gh pr merge "$PR" --disable-auto || failed=1
           else
             echo "Auto-merge was off."
           fi
           if [ "$ACTION" = synchronize ]; then
-            gh pr edit "$PR" --remove-label automerge
+            gh pr edit "$PR" --remove-label automerge || failed=1
           elif [ "$ACTION" = unlabeled ]; then
             owner=$(gh api user --jq .login)
             ids=$(gh api --paginate "repos/$GITHUB_REPOSITORY/pulls/$NUMBER/reviews?per_page=100" \
               | jq -r --arg owner "$owner" '.[] | select((.user.login // "") == $owner and .state == "APPROVED" and (.body // "") == "Approved via automerge.") | .id')
-            # Try every dismissal even if one fails, then fail the step if any did.
-            failed=0
             for review_id in $ids; do
               gh api -X PUT "repos/$GITHUB_REPOSITORY/pulls/$NUMBER/reviews/$review_id/dismissals" \
                 -f message="Automerge label removed" --silent || failed=1
             done
-            exit "$failed"
           fi
+          exit "$failed"
