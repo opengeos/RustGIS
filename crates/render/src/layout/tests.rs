@@ -2939,7 +2939,7 @@ fn a_page_says_why_a_frame_drew_no_cast_shadows() {
     rl.data = Some(std::sync::Arc::new(r));
     let (_, said) = crate::shadows_said(|| colorbar_page(&map, Orientation::Horizontal, false, ""));
     // And that its picture is less than the page needs: its file can't be read here.
-    let undrawn = "a layer couldn't be drawn in full: dem: dem.tif: ";
+    let undrawn = "a layer couldn't be drawn in full, so parts of it may be empty or coarse: dem: dem.tif: ";
     let said = said.notices;
     assert_eq!(said.len(), 2, "{said:?}");
     assert!(said[0].starts_with("dem: ") && said[0].contains("read in place"), "{said:?}");
@@ -2966,7 +2966,7 @@ fn a_map_pdf_says_a_raster_read_in_place_drawn_from_less() {
     let view = crate::View { width: 64.0, height: 64.0, pixels_per_point: 1.0, camera, sky: false };
     let (pdf, said) = crate::shadows_said(|| crate::render_drawing(&mut map, &view));
     assert!(pdf.is_ok());
-    let undrawn = "a layer couldn't be drawn in full: dem: dem.tif: ";
+    let undrawn = "a layer couldn't be drawn in full, so parts of it may be empty or coarse: dem: dem.tif: ";
     assert_eq!(said.notices.iter().filter(|n| n.starts_with(undrawn)).count(), 1, "{:?}", said.notices);
 }
 

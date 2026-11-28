@@ -8926,7 +8926,10 @@ fn complete(map: &mut Map, view: &View, record: bool, failed_source: &mut Option
     // and kind once. Cast shadows left out are said as such.
     for e in r.iter().flat_map(|r| &r.tile_errors).filter(|e| !drawn.contains(e)) {
         for (key, notice) in tile_error_notices(map, e) {
-            approximations::note(format!("{UNDRAWN}{key}"), format!("a layer couldn't be drawn in full: {notice}"));
+            approximations::note(
+                format!("{UNDRAWN}{key}"),
+                format!("a layer couldn't be drawn in full, so parts of it may be empty or coarse: {notice}"),
+            );
         }
     }
     let mut notices = before.1;

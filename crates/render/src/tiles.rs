@@ -1775,12 +1775,16 @@ pub(crate) mod tests {
         assert!(error.starts_with("Retired: none of the tiles in view are on the server (HTTP 404): "), "{error}");
         let (png, said) = crate::shadows_said(|| crate::render_png(&mut map, &view));
         assert!(png.is_ok());
-        assert_eq!(said.notices, [format!("a layer couldn't be drawn in full: {error}")]);
+        assert_eq!(said.notices, [format!("a layer couldn't be drawn in full, so parts of it may be empty or coarse: {error}")]);
         // Under the key the map view says it under: between them, they say it once.
         let keys: Vec<String> = crate::tile_error_notices(&map, error).into_iter().map(|(key, _)| key).collect();
         assert_eq!(said.keys, keys);
         let (placed, _) = crate::shadows_said(|| crate::render_placed(&mut map, &view));
-        assert_eq!(placed.unwrap().gaps, [format!("a layer couldn't be drawn in full: {error}")], "said once");
+        assert_eq!(
+            placed.unwrap().gaps,
+            [format!("a layer couldn't be drawn in full, so parts of it may be empty or coarse: {error}")],
+            "said once"
+        );
 
         map.tiles = vec![TileLayer::new("Edge", TileKind::Raster, "https://tiles.test/edge/{z}/{x}/{y}.png")];
         let r = crate::render_complete(&mut map, &view).unwrap();
