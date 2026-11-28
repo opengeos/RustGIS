@@ -133,7 +133,7 @@ fn a_download_is_offered_under_its_logical_name() {
 
 #[test]
 fn the_clipboard_and_the_window_title_get_logical_order() {
-    let mut app = persian();
+    let app = persian();
     set_current(fa());
     let (shown, text) = message();
     // No Persian font is needed to read what leaves the window.
