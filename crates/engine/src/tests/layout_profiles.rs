@@ -27,3 +27,22 @@ fn a_profiles_copy_keeps_beside_its_frame_and_says_so() {
     let said: Vec<String> = s.notices_since(mark).iter().map(|n| n.text.clone()).collect();
     assert!(said.iter().any(|t| t.contains("beside its frame") && t.contains("offset")), "{said:?}");
 }
+
+/// A box given to a profile is its frame's side again, and said; the frame's own move is not.
+#[test]
+fn a_box_given_to_a_profile_is_said_not_kept() {
+    let mut s = Session::new(sample::world_project());
+    s.run("layout.new", &json!({"page": "a4", "template": "map"})).unwrap();
+    let frame = s.project.layouts[0].first_frame().unwrap();
+    let id = put_profile(&mut s, frame, ProfileSide::Bottom);
+    let box_of = |s: &Session| s.project.layouts[0].element(id).map(|e| (e.x, e.y, e.w, e.h));
+    let at = box_of(&s);
+    let mark = s.notice_mark();
+    s.run("layout.update", &json!({"element": id, "x": 5, "h": 50})).unwrap();
+    assert_eq!(box_of(&s), at);
+    let said: Vec<String> = s.notices_since(mark).iter().map(|n| n.text.clone()).collect();
+    assert!(said.iter().any(|t| t.contains("Profile") && t.contains("beside its frame")), "{said:?}");
+    let mark = s.notice_mark();
+    s.run("layout.update", &json!({"element": frame, "x": 20})).unwrap();
+    assert!(s.notices_since(mark).is_empty(), "the frame takes its profile along");
+}
