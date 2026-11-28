@@ -151,12 +151,16 @@ pub(crate) fn strip_shown(app: &RustGisApp, ctx: &egui::Context) -> bool {
 
 /// The message `input` with the system's text field's part of it, `was`, now `text`. The field
 /// sends all it holds and knows nothing of what was put in the box above it since (a message that
-/// couldn't be sent), which is kept.
-fn with_entered(input: &str, was: &str, text: &str) -> String {
-    // A draft of nothing but spaces is replaced by what is put in the box, not kept under it.
-    let above = input.strip_suffix(was).unwrap_or(if was.trim().is_empty() { input } else { "" });
+/// couldn't be sent), which is kept. `None` when its part is no longer there: the message was sent.
+fn with_entered(input: &str, was: &str, text: &str) -> Option<String> {
+    let above = if was.trim().is_empty() {
+        // A draft of nothing but spaces is replaced by what is put in the box, not kept under it.
+        input.strip_suffix(was).unwrap_or(input)
+    } else {
+        input.strip_suffix(was).filter(|above| above.is_empty() || above.ends_with('\n'))?
+    };
     let line = if above.is_empty() || above.ends_with('\n') { "" } else { "\n" };
-    format!("{above}{line}{text}")
+    Some(format!("{above}{line}{text}"))
 }
 
 /// Takes what the system's text field sent back for the sheet's fields, and gives back the rest.
@@ -184,8 +188,18 @@ pub(crate) fn take_typed(app: &mut RustGisApp, ctx: &egui::Context, typed: Vec<T
         match typed {
             Typed::Text { id, text } if id == open => {
                 if field == Field::Message {
-                    app.assistant.input = with_entered(&app.assistant.input, &state.entered, &text);
-                    state.entered = text;
+                    match with_entered(&app.assistant.input, &state.entered, &text) {
+                        Some(message) => {
+                            app.assistant.input = message;
+                            state.entered = text;
+                        }
+                        // What the field sends again as it was isn't new.
+                        None if text == state.entered => {}
+                        None => {
+                            state.entering = None;
+                            app.session.notify(tl!("What was typed wasn't kept: the message was sent while it was typed."), true);
+                        }
+                    }
                     continue;
                 }
                 let Some(mut cfg) = app.assistant.config().cloned().filter(|c| c.provider == provider) else {
@@ -568,10 +582,8 @@ fn typing(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens, state: &mut Chat) {
         }
     });
     if send && !busy {
-        // What the system's field sends from now on is of the message sent, not of the next.
-        if state.entering.as_ref().is_some_and(|(_, f, _)| *f == Field::Message) {
-            state.entering = None;
-        }
+        // What the system's field still sends is of the message sent, not of the next: `with_entered`
+        // finds it gone from the box.
         let text = app.assistant.input.clone();
         assistant::send(app, text, &ctx);
     }
@@ -869,8 +881,19 @@ mod tests {
         assert_eq!(*sent.lock().unwrap(), 1);
         assert!(held.app.assistant.messages().iter().any(|e| matches!(e, Entry::User(t) if t == "Zoom to Tokyo")));
         assert!(held.find("Tokyo is in view.").is_some(), "the reply is drawn");
-        // What the field still sends after the message went is the message's, not the next one's.
+        // What the field still sends after the message went is the message's, not the next one's:
+        // the same again is nothing new, and more typed is said, once, not to be kept.
+        let mark = held.app.session.notice_mark();
         held.app.typed.push(Typed::Text { id: entry.id.clone(), text: "Zoom to Tokyo".into() });
+        held.frame(Vec::new());
+        assert!(said(&held, mark).is_empty(), "{:?}", said(&held, mark));
+        for text in ["Zoom to Tokyo, then", "Zoom to Tokyo, then Osaka"] {
+            held.app.typed.push(Typed::Text { id: entry.id.clone(), text: text.into() });
+            held.frame(Vec::new());
+            assert_eq!(held.app.assistant.input, "");
+        }
+        let notices = said(&held, mark);
+        assert_eq!(notices.iter().filter(|n| n.contains("wasn't kept")).count(), 1, "{notices:?}");
         held.app.typed.push(Typed::Closed { id: entry.id, failed: None });
         held.frame(Vec::new());
         assert_eq!(held.app.assistant.input, "");
@@ -935,6 +958,41 @@ mod tests {
                 held.frame(Vec::new());
                 assert_eq!(held.app.assistant.input, format!("second\n{text}"), "after the draft {draft:?}");
             }
+        }
+    }
+
+    /// A message sent while the system's text field is open on it doesn't come back with what the
+    /// field sends next, which is said once and replaces nothing put in the box since.
+    #[test]
+    fn a_message_sent_while_the_systems_text_field_is_open_does_not_come_back() {
+        for later in ["", "show data", "keep Zoom in"] {
+            let mut held = Held::new();
+            provider(&mut held, "custom", "test");
+            held.app.services.http = Some(Box::new(|_, _| {}));
+            let asked = native(&mut held);
+            raise(&held.ctx, Height::Half);
+            held.frame(Vec::new());
+            let bar = held.find("Ask, or say what to do…").unwrap().center();
+            held.touch(&[bar]);
+            let id = asked.borrow().last().cloned().expect("the system's text field").id;
+            held.app.typed.push(Typed::Text { id: id.clone(), text: "Zoom in".into() });
+            held.frame(Vec::new());
+            // As a message waiting for the key goes once it is read, not by the sheet's Send.
+            let ctx = held.ctx.clone();
+            assistant::send(&mut held.app, "Zoom in".into(), &ctx);
+            assert_eq!(held.app.assistant.input, "");
+            if !later.is_empty() {
+                crate::run(&mut held.app, "ui.pane.assistant", json!({"ask": later}));
+                held.frame(Vec::new());
+            }
+            let mark = held.app.session.notice_mark();
+            for text in ["Zoom in", "Zoom in!", "Zoom in!!"] {
+                held.app.typed.push(Typed::Text { id: id.clone(), text: text.into() });
+                held.frame(Vec::new());
+                assert_eq!(held.app.assistant.input, later, "after {text:?}");
+            }
+            let notices = said(&held, mark);
+            assert_eq!(notices.iter().filter(|n| n.contains("wasn't kept")).count(), 1, "{notices:?}");
         }
     }
 
