@@ -557,10 +557,13 @@ impl Layout {
                 seen.insert(next);
                 next = next.saturating_add(1);
             }
-            e.w = finite_or(e.w, 20.0).clamp(MIN_ELEMENT_MM, 5000.0);
-            e.h = finite_or(e.h, 20.0).clamp(MIN_ELEMENT_MM, 5000.0);
-            e.x = finite_or(e.x, 0.0).clamp(-5000.0, 5000.0);
-            e.y = finite_or(e.y, 0.0).clamp(-5000.0, 5000.0);
+            // A profile's box is its frame's side, laid below: beside a frame at the limit, past it.
+            if !e.kind.is_profile() {
+                e.w = finite_or(e.w, 20.0).clamp(MIN_ELEMENT_MM, 5000.0);
+                e.h = finite_or(e.h, 20.0).clamp(MIN_ELEMENT_MM, 5000.0);
+                e.x = finite_or(e.x, 0.0).clamp(-5000.0, 5000.0);
+                e.y = finite_or(e.y, 0.0).clamp(-5000.0, 5000.0);
+            }
             let mut cut = e.name.chars().nth(200).is_some();
             e.name = e.name.chars().take(200).collect();
             match &mut e.kind {

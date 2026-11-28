@@ -2091,6 +2091,12 @@ fn a_profile_keeps_to_its_frames_side() {
     assert_eq!(l.clamp().elements_adjusted, 1);
     let ElementKind::Profile(p) = &l.element(id).unwrap().kind else { panic!("a profile") };
     assert_eq!((p.min, p.max), (None, None));
+    // Beside a frame at the page's limit it lies past it, and that is no repair, however often read.
+    if let Some(e) = l.element_mut(f) {
+        (e.y, e.h) = (5000.0, 100.0);
+    }
+    assert_eq!(l.fit_profiles(), 1);
+    assert!(l.clamp().is_empty() && l.element(id).is_some_and(|e| e.y == 5103.0));
     // Its frame removed, it goes with it.
     assert!(l.remove(f) && l.element(id).is_none());
 }
