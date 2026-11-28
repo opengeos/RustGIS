@@ -85,7 +85,7 @@ pub struct Profile {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fill: Option<Rgba>,
     /// The value axis' ends; none, the samples' own, out to round numbers. Two profiles given the
-    /// same share a scale. Read only when below the other end.
+    /// same share a scale. A pair whose ends cross is dropped when read, counted as a repair.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub min: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -190,6 +190,10 @@ impl Profile {
         self.band = self.band.clamp(1, MAX_PROFILE_BAND);
         self.min = self.min.filter(|v| v.is_finite());
         self.max = self.max.filter(|v| v.is_finite());
+        // Ends that cross can't be an axis: the samples' own range, counted as a repair.
+        if matches!((self.min, self.max), (Some(lo), Some(hi)) if lo >= hi) {
+            (self.min, self.max) = (None, None);
+        }
         let mut cut = false;
         for (text, most) in [(&mut self.title, MAX_PROFILE_TEXT), (&mut self.unit, MAX_PROFILE_TEXT), (&mut self.section, MAX_SECTION_NAME)]
         {

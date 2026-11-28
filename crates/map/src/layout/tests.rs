@@ -2085,6 +2085,12 @@ fn a_profile_keeps_to_its_frames_side() {
     assert_eq!((p.title.as_str(), p.unit.chars().count()), ("x y", MAX_PROFILE_TEXT));
     assert_eq!((e.x, e.y), (10.0, 132.0), "beside its frame again");
     assert!(l.clamp().is_empty(), "a repaired profile needs nothing more");
+    // A value axis whose ends cross is the samples' own again, counted.
+    let crossed = text.replace("\"line_width\":1.0", "\"line_width\":1.0,\"min\":900.0,\"max\":900.0");
+    let mut l: Layout = serde_json::from_str(&crossed).unwrap_or_else(|e| panic!("{e}: {crossed}"));
+    assert_eq!(l.clamp().elements_adjusted, 1);
+    let ElementKind::Profile(p) = &l.element(id).unwrap().kind else { panic!("a profile") };
+    assert_eq!((p.min, p.max), (None, None));
     // Its frame removed, it goes with it.
     assert!(l.remove(f) && l.element(id).is_none());
 }
