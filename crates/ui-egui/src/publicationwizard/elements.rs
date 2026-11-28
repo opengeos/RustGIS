@@ -576,8 +576,10 @@ fn legend_exclude_rows(ui: &mut egui::Ui, s: &Session, d: &mut Draft) {
         return;
     }
     ui.label(tl!("Leave out of the legend"));
+    // The step scrolls around the list: without a floor of its own the list takes what the window
+    // has left, a couple of rows.
     let list = egui::ScrollArea::vertical().id_salt("publication_wizard_exclude").max_height(EXCLUDE_HEIGHT);
-    list.auto_shrink([false, true]).show(ui, |ui| {
+    list.min_scrolled_height(EXCLUDE_HEIGHT).auto_shrink([false, true]).show(ui, |ui| {
         for l in listed {
             let mut out = l.left_out(&d.elements);
             let why = tl!("There is no legend to leave it out of.");
@@ -1282,7 +1284,8 @@ mod tests {
         let top = h.get_by_label("Leave out of the legend").rect().top();
         let below = ticked_box(&h, "Veil the map outside the extent if the legend needs room").rect().top();
         // The list, with its caption and the spacing around them.
-        assert!(below - top < EXCLUDE_HEIGHT + 60.0, "{}", below - top);
+        let gap = below - top;
+        assert!(gap > EXCLUDE_HEIGHT && gap < EXCLUDE_HEIGHT + 60.0, "{gap}");
         click_box(&mut h, "Layer 99");
         assert_eq!(added(&h.state().session, draft(&h)), json!({"legend": {"exclude": ["Layer 99"]}}));
     }
