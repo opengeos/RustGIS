@@ -1391,7 +1391,8 @@ fn placed_extent(ds: &Dataset, to: &rustgis_data::raster::Reprojection) -> Resul
 /// Why a 3D export past its own limits is refused.
 const TOO_LARGE_3D: &str = "the 3D file would be too large; export fewer features";
 
-/// A feature layer as a mesh, for the file `out`: a downloaded OBJ stops at twice its room.
+/// A feature layer as a mesh, for the file `out`: one for a download stops once it is estimated
+/// past what a file that fits can be.
 fn layer_mesh(s: &Session, p: &Value, keep_lines: bool, out: Output<'_>) -> Result<Mesh, String> {
     let id = s.layer_id(p)?;
     let l = s.map().layer(id).ok_or("no such layer")?;
@@ -1418,15 +1419,21 @@ fn layer_mesh(s: &Session, p: &Value, keep_lines: bool, out: Output<'_>) -> Resu
         let m = rustgis_geom::lonlat_to_merc(c);
         ((m.x - origin.x) * k, (m.y - origin.y) * k)
     };
-    // The mesh is held to twice the file's room, and at least 16 MiB, so a download far
-    // past it is refused before much is built; the writer then holds the file to the room itself.
-    // Both estimates run over: STL's counts triangles its writer leaves out as zero-area, so a
-    // file that fits can be estimated at any multiple of its size; the floor keeps such a small
-    // one from being refused.
+    // A download's mesh is held to the most it can be estimated at when its file fits the room,
+    // and at least 16 MiB, so one far past the room is refused before much is built; the writer
+    // holds the file to the room itself. OBJ's estimate runs up to 3 times over (36 bytes for a
+    // vertex of 14, 24 for a face of 8). STL's counts the zero-area sides of a flat solid, which
+    // its writer leaves out: up to 4 times over, a triangle's 8 for the 2 kept. A layer of shapes
+    // with no area at all can be estimated further over still, so the refusal speaks of the model
+    // and not of the file.
     const FLOOR: usize = 16 << 20;
     let own = if keep_lines { MAX_MESH } else { MAX_OBJ };
-    let room = out.most().saturating_mul(2).max(FLOOR);
-    let most = if room < own { (room, out.refusal()) } else { (own, TOO_LARGE_3D.to_string()) };
+    let room = out.most().saturating_mul(if keep_lines { 3 } else { 4 }).max(FLOOR);
+    let most = if room < own {
+        (room, format!("{}: the 3D model is too large to build for a download; {}", out.path, super::exports::SMALLER))
+    } else {
+        (own, TOO_LARGE_3D.to_string())
+    };
     let mut mesh = Mesh { keep_lines, most, layer: l.name.clone(), ..Mesh::default() };
     let rows = l.visible_rows();
     for (row, ft) in l.dataset.features.iter().enumerate() {

@@ -784,9 +784,16 @@ fn a_browser_file_command_over_the_limit_is_stopped_as_it_is_made() {
 fn a_browser_stl_is_held_to_its_room_by_the_triangles_it_keeps() {
     let files = Files::new();
     let mut s = session(&files, true);
+    // Enough points that their mesh is past what any download's may hold, whatever its room.
+    let mut many = Dataset::new("Many", GeometryType::Point, vec![]);
+    for k in 0..30_000 {
+        many.push(Some(Geometry::Point(rustgis_data::Coord::new(f64::from(k % 300) * 0.1, f64::from(k / 300) * 0.1))), vec![]);
+    }
+    s.map_mut().add_dataset(many);
     let flat = json!({"layer": "Places", "height": 1e-12, "path": "flat.stl"});
     let cube = json!({"layer": "Places", "path": "cube.stl"});
-    for (params, bytes) in [(&flat, 284), (&cube, 684)] {
+    let flat_many = json!({"layer": "Many", "height": 1e-12, "path": "many.stl"});
+    for (params, bytes) in [(&flat, 284), (&cube, 684), (&flat_many, 84 + 30_000 * 200)] {
         s.download_cap = Some(bytes - 1);
         let e = s.run("share.export3d", params).unwrap_err();
         assert!(e.contains(".stl: stopped once the file passed"), "{e}");
