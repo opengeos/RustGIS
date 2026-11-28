@@ -246,6 +246,10 @@ pub const MARKER_EXTENSIONS: &[&str] = &["png", "jpg", "jpeg", "svg"];
 /// (`purpose == "project"`).
 pub const PROJECT_EXTS: &[&str] = &["rgis", "rgisx", "rgispkg", "rgisfield", "qgs", "qgz", "geolibre", "json"];
 
+/// Extensions offered by the GeoLibre project import, on the desktop (`ui.openItem`) and in the
+/// browser (`purpose == "geolibre"`).
+pub const GEOLIBRE_EXTS: &[&str] = &["geolibre", "json"];
+
 /// Extensions offered when opening a project item in the browser (`purpose == "item"`), kept in
 /// sync with [`OPEN_ITEMS`], `ui.reportLayoutFile`, and ModelBuilder's import picker.
 pub const ITEM_EXTS: &[&str] = &[
@@ -286,7 +290,7 @@ const OPEN_ITEMS: &[(&str, &str, &[&str], &str, &str)] = &[
     ("styles", "style.add", &["rgisstyle"], "RustGIS styles", "item"),
     ("ramps", "ramp.add", &["rgisramp", "xml", "qml", "txt", "clr", "cpt"], "Colour ramps (RustGIS, QGIS, GDAL, GMT)", "ramp"),
     ("importStyles", "style.import", &["rgislyr", "rgismap", "rgis", "rgisx"], "RustGIS layers, maps and projects", "item"),
-    ("geolibreProject", "project.importGeolibre", &["geolibre", "json"], "GeoLibre project", "geolibre"),
+    ("geolibreProject", "project.importGeolibre", GEOLIBRE_EXTS, "GeoLibre project", "geolibre"),
     ("qgisProject", "project.importQgis", &["qgs", "qgz"], "QGIS project", "qgisProject"),
     ("qgisStyle", "style.importQgis", &["qml"], "QGIS layer style", "item"),
     ("template", "project.fromTemplate", &["rgistemplate"], "RustGIS project template", "item"),
@@ -2840,6 +2844,14 @@ impl RustGisApp {
     /// ZIP parsing.
     fn open_bytes_with(&mut self, name: &str, bytes: &[u8], opts: Option<Value>) -> Result<Value, String> {
         let lower = name.to_ascii_lowercase();
+        // A project import picked in an embedded session is refused whatever the file is called:
+        // a GeoLibre or QGIS project named `map.json` would otherwise pass the name gate below.
+        if self.embedded && matches!(self.ui.pending_open, Some("project.importGeolibre" | "project.importQgis")) {
+            self.ui.pending_open = None;
+            let error = tl!("Embedded sessions open peer project JSON only").to_string();
+            self.session.notify(error.clone(), true);
+            return Err(error);
+        }
         // An embedded session takes a project file only as peer project JSON, however it was picked
         // or dropped: the same gate as a downloaded project ([`Self::open_project_bytes`]).
         if self.embedded
@@ -10918,6 +10930,7 @@ mod peer_output_tests {
                         assert!(ITEM_EXTS.contains(ext), "ITEM_EXTS is missing .{ext} for {kind}");
                     }
                 }
+                "geolibre" => assert_eq!(exts, GEOLIBRE_EXTS, "the GeoLibre picker must offer what {kind} opens"),
                 _ => {}
             }
         }
@@ -11406,6 +11419,14 @@ mod look_tests {
         assert!(app.ui.pending_open.is_none());
         assert_eq!(app.session.notices.len(), before + 1);
         assert!(app.open_picked("map.geolibre.json", b"{}").is_err());
+        // A GeoLibre or QGIS import picked under another name is refused by its command.
+        for cmd in ["project.importGeolibre", "project.importQgis"] {
+            let maps = app.session.project.maps.len();
+            app.ui.pending_open = Some(cmd);
+            assert!(app.open_picked("map.json", b"{}").is_err(), "{cmd}");
+            assert!(app.ui.pending_open.is_none(), "{cmd}");
+            assert_eq!(app.session.project.maps.len(), maps, "{cmd}");
+        }
         // QGIS projects too: an embedding page can't import one through a pick or a drop.
         let qgs = br#"<qgis projectname="Embedded QGIS"><projectlayers/></qgis>"#;
         let maps = app.session.project.maps.len();

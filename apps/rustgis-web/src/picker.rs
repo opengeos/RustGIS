@@ -1,10 +1,7 @@
 //! Browser file-picker extension filters, shared with `ui-egui` so desktop and browser filters
 //! cannot drift.
 
-use rustgis_ui_egui::{ITEM_EXTS, PROJECT_EXTS};
-
-/// What the GeoLibre project import offers, as the desktop's `ui.openItem` kind does.
-const GEOLIBRE_EXTS: &[&str] = &["geolibre", "json"];
+use rustgis_ui_egui::{GEOLIBRE_EXTS, ITEM_EXTS, PROJECT_EXTS};
 
 /// Returns the static extension filter list for a named picker `purpose`, when it uses one.
 pub(crate) fn filter_extensions(purpose: &str) -> Option<&'static [&'static str]> {
@@ -26,7 +23,7 @@ mod tests {
     fn browser_picker_extensions_match_ui_egui_lists() {
         assert_eq!(filter_extensions("project"), Some(rustgis_ui_egui::PROJECT_EXTS));
         assert_eq!(filter_extensions("item"), Some(rustgis_ui_egui::ITEM_EXTS));
-        assert_eq!(filter_extensions("geolibre"), Some(&["geolibre", "json"][..]));
+        assert_eq!(filter_extensions("geolibre"), Some(rustgis_ui_egui::GEOLIBRE_EXTS));
         assert_eq!(filter_extensions("unknown"), None);
     }
 }
