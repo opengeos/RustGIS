@@ -1816,8 +1816,9 @@ light on 30 m data. Both are saved with the project only when set.
 **Aerial perspective**, on a Shaded Relief layer (`raster.symbology` `"aerial"`, 0 to 1), draws
 low ground with less contrast and hazed toward a light grey, as if seen through more air, so the
 high ground stands out from the hills, as relief artists draw it. The haze lightens dark colours
-and softens very light ones (above `#ECECEC`) slightly toward it. What is low follows the layer's stretch, as the
-colour ramp does: with `t` a cell's height on the stretch (0 at its low end, 1 at its high end) and
+and softens very light ones (above `#ECECEC`) slightly toward it. What is low follows the layer's
+stretch, as the colour ramp does: with `t` a cell's height on the stretch (0 at its low end, 1 at
+its high end) and
 `k = aerial × (1 − t)^1.5`, the cell's light is pulled `0.7 k` of the way toward flat ground's,
 and its colour, the fill light included, is mixed `0.45 k` of the way toward a light haze
 (`#ECECEC`). So the plains get most of it, the middle heights keep most of their relief and the
