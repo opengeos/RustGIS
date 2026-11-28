@@ -810,7 +810,7 @@ pub(crate) fn tiles_in(
 /// which changes with every pan: the map view says each kind of a layer's error once. Vector and
 /// elevation sources aren't said: their servers often answer 404 for every tile with nothing in
 /// it, as over the sea.
-pub(crate) fn none_on_the_server(status: u16) -> String {
+pub fn none_on_the_server(status: u16) -> String {
     format!(
         "none of the tiles in view are on the server (HTTP {status}): the service may have moved or been retired, or have nothing here at this scale"
     )

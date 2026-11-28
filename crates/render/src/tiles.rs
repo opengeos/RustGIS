@@ -526,9 +526,9 @@ pub(crate) fn draw(
         };
         mosaic(pm, &run, view, place, &mut out);
         run.clear();
-        let (pending, error) = crate::native_tiles::draw(pm, &n, t, view, flat);
+        let crate::native_tiles::Found { pending, error, absent } = crate::native_tiles::draw(pm, &n, t, view, flat);
         let attribution = if t.attribution.trim().is_empty() { Vec::new() } else { vec![t.attribution.clone()] };
-        collect(rustgis_tiles::Drawn { labels: Vec::new(), attribution, pending, error, absent: None }, t, &mut out);
+        collect(rustgis_tiles::Drawn { labels: Vec::new(), attribution, pending, error, absent }, t, &mut out);
     }
     mosaic(pm, &run, view, place, &mut out);
     out
@@ -1016,8 +1016,12 @@ pub(crate) mod tests {
             }
             // Under `gone/`, a retired service: no tile at all. Under `edge/`, one with the
             // tiles of even columns only, as at its coverage's edge.
-            let column = url.strip_prefix("https://tiles.test/edge/").and_then(|p| p.split('/').nth(1)?.parse::<u32>().ok());
-            if url.starts_with("https://tiles.test/gone/") || column.is_some_and(|x| x % 2 == 1) {
+            let column = ["https://tiles.test/edge/", "https://wmts.test/edge/"]
+                .iter()
+                .find_map(|p| url.strip_prefix(p))
+                .and_then(|p| p.split('/').nth(1)?.parse::<u32>().ok());
+            let gone = ["https://tiles.test/gone/", "https://wmts.test/gone/"].iter().any(|p| url.starts_with(p));
+            if gone || column.is_some_and(|x| x % 2 == 1) {
                 done(Err("http status: 404".into()));
             } else if url.starts_with("https://tiles.test/red/") || url.starts_with("https://tiles.test/split/11/") || column.is_some() {
                 done(Ok(color(220, 20, 20)));
@@ -1794,6 +1798,42 @@ pub(crate) mod tests {
         // Some of it drew: red where an even column's tile is, clear where an odd one's isn't.
         let reds = (0..200).filter(|x| r.pixmap.pixel(*x, 50).is_some_and(|p| p.red() > 200 && p.green() < 60)).count();
         assert!(reds > 0 && reds < 200, "{reds}");
+    }
+
+    /// A WMTS layer drawn in the map's own system says when its server has none of its tiles in
+    /// view; one missing only some doesn't.
+    #[test]
+    fn a_wmts_layer_in_its_own_system_without_a_tile_in_view_says_so() {
+        use rustgis_data::ogc::warp::{Grid, Matrix, Warp};
+        serve();
+        let matrix =
+            Matrix { id: "m0".into(), left: 2_420_000.0, top: 1_350_000.0, cell: 5.0, tile_w: 256, tile_h: 256, cols: 5000, rows: 5000 };
+        let says = |kind: &str| {
+            let url = Warp { epsg: 2056, grid: Grid::Tiles(vec![matrix.clone()]), area: None, systems: Vec::new() }
+                .address(&format!("https://wmts.test/{kind}/{{nm}}/{{ncol}}/{{nrow}}.png"));
+            let mut map = Map::new("Map");
+            map.basemap = rustgis_map::Basemap::Blank;
+            map.graticule = false;
+            map.tiles.push(TileLayer::new("WMTS", TileKind::Raster, url));
+            map.set_projection(Projection::Custom("EPSG:2056".into()));
+            let center = map.to_map(Coord::new(7.4474, 46.948)).unwrap();
+            let view = View {
+                width: 800.0,
+                height: 100.0,
+                pixels_per_point: 1.0,
+                camera: Camera { center, res: 5.0, bearing: 0.0, pitch: 0.0 },
+                sky: false,
+            };
+            let r = crate::render_complete(&mut map, &view).unwrap();
+            let reds = (0..800).filter(|x| r.pixmap.pixel(*x, 50).is_some_and(|p| p.red() > 200 && p.green() < 60)).count();
+            (r.tile_errors, reds)
+        };
+        let (said, reds) = says("gone");
+        assert!(matches!(&said[..], [e] if e.starts_with("WMTS: none of the tiles in view are on the server (HTTP 404)")), "{said:?}");
+        assert_eq!(reds, 0);
+        let (said, reds) = says("edge");
+        assert!(said.is_empty(), "{said:?}");
+        assert!(reds > 0 && reds < 800, "some of its tiles are there: {reds}");
     }
 
     /// What a PNG export of `tiles` (name, address) says.
