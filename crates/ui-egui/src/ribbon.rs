@@ -7143,6 +7143,7 @@ mod tests {
         let wizard = h.get_by_label("Layout Wizard…").rect();
         let report = h.get_by_label("New Report").rect();
         assert!(wizard.max.x <= report.min.x, "the wizard at {wizard:?}, New Report at {report:?}");
+        assert!(wizard.max.x <= 1366.0, "the wizard at {wizard:?}, past a 1366 px window");
         h.get_by_label("Layout Wizard…").click();
         h.run();
         assert_eq!(h.state().dialogs.open, Some("publicationWizard"));

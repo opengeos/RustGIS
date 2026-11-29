@@ -36,7 +36,7 @@ sample again. **Settings › Start-up › Start With** chooses what opens next t
    Right-drag (or ++ctrl++-drag) turns and tilts the map; click the north arrow to reset it.
 6. **Share.** **Publish › Export Map** saves a PNG with labels and a scale bar. **Home › New
    Layout** offers page sizes and **Publication Layout** presets for sheets (in one of seven styles) and figures;
-   its **Layout Wizard…**, also on **Publish › New**, asks for one step by step.
+   its **Layout Wizard…**, also on **Publish › New**, builds one step by step.
    Choose a page size for a page with a map frame, legend, north arrow and scale bar.
    **Project › Save As** writes a `.rgis` project.
 
