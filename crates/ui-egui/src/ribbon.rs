@@ -2800,14 +2800,32 @@ fn extension_groups(app: &mut RustGisApp, ui: &mut Ui, id: &str) {
     }
 }
 
-/// The Publish tab: the open layout's groups first, then reports, presentations, export and
-/// sharing.
+/// The Publish tab: the open layout's groups first, then the Layout Wizard, reports,
+/// presentations, export and sharing.
 fn publish_tab(app: &mut RustGisApp, ui: &mut Ui) {
     layout_groups(app, ui);
+    new_publication_group(app, ui);
     report_group(app, ui);
     presentation_group(app, ui);
     share_groups(app, ui);
     thumbnail_group(app, ui);
+}
+
+/// The Layout Wizard, ahead of the reports so it is in reach without scrolling (#3115).
+fn new_publication_group(app: &mut RustGisApp, ui: &mut Ui) {
+    group(ui, "New", |ui| {
+        big(
+            ui,
+            app,
+            "new_layout",
+            "Layout\nWizard…",
+            "Make a publication sheet or figure of the map view, asked step by step.",
+            "ui.dialog",
+            json!({"name": "publicationWizard"}),
+            false,
+            false,
+        );
+    });
 }
 
 /// The layer selected in Layers.
@@ -3317,17 +3335,6 @@ fn share_groups(app: &mut RustGisApp, ui: &mut Ui) {
         });
     });
     group(ui, "Layout", |ui| {
-        big(
-            ui,
-            app,
-            "new_layout",
-            "Layout\nWizard…",
-            "Make a publication sheet or figure of the map view, asked step by step.",
-            "ui.dialog",
-            json!({"name": "publicationWizard"}),
-            false,
-            false,
-        );
         big(ui, app, "export", "Export\nLayout", "Export the open layout as PDF or PNG.", "ui.exportLayout", Value::Null, false, false);
         big(
             ui,
@@ -7127,11 +7134,15 @@ mod tests {
         assert!(h.query_by_label("Layout Wizard…").is_none(), "the menu closed");
     }
 
-    /// Publish › Layout › Layout Wizard… opens the wizard, with nothing made yet (#3115).
+    /// Publish › New › Layout Wizard… comes before the reports, so it needs no scrolling with no
+    /// layout open, and opens the wizard, with nothing made yet (#3115).
     #[test]
     fn the_publish_tab_opens_the_wizard() {
-        let mut h = tab_harness(cities(), share_groups);
+        let mut h = tab_harness(cities(), publish_tab);
         let before = h.state().session.project.layouts.len();
+        let wizard = h.get_by_label("Layout Wizard…").rect();
+        let report = h.get_by_label("New Report").rect();
+        assert!(wizard.max.x <= report.min.x, "the wizard at {wizard:?}, New Report at {report:?}");
         h.get_by_label("Layout Wizard…").click();
         h.run();
         assert_eq!(h.state().dialogs.open, Some("publicationWizard"));
