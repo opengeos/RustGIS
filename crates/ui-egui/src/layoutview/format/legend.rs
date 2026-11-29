@@ -170,86 +170,91 @@ pub(super) fn legend_layers(app: &mut RustGisApp, ui: &mut Ui, layout: &Layout, 
                 }
                 // The places a row swaps with the one shown above or below it.
                 let mut swap = None;
-                egui::ScrollArea::vertical()
-                    .id_salt(("legend_layers_scroll", id))
-                    .max_height(LAYERS_HEIGHT)
-                    .auto_shrink([false, true])
-                    .show(ui, |ui| {
-                        for (k, (i, n)) in shown.iter().filter_map(|&i| names.get(i).map(|n| (i, n))).enumerate() {
-                            let above = k.checked_sub(1).and_then(|k| shown.get(k)).copied();
-                            let below = shown.get(k + 1).copied();
-                            // The map's layers of this name: a web layer has no classes.
-                            let layers = || map.into_iter().flat_map(|m| &m.layers).filter(|l| l.name.eq_ignore_ascii_case(n));
-                            let classed = layers().any(has_class_rows);
-                            // Ids from the layer, not the row's place (`push_id` would mix it in), so
-                            // the keyboard's focus and the row's expansion move with its layer.
-                            let row_id = ui.make_persistent_id(n.to_ascii_lowercase());
-                            ui.scope_builder(egui::UiBuilder::new().scope_id(row_id), |ui| {
-                                let mut classes = egui::collapsing_header::CollapsingState::load_with_default_open(
-                                    ui.ctx(),
-                                    row_id.with("classes"),
-                                    false,
-                                );
-                                // The arrows on the right, the name in what they leave.
-                                let row = vec2(ui.available_width(), ui.spacing().interact_size.y);
-                                ui.allocate_ui_with_layout(row, egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                    // Named for its layer, so each row's arrows tell apart to a screen reader.
-                                    let arrow = |ui: &mut Ui, glyph: &str, on: bool, hover: &str, label: String| {
-                                        let r = ui.add_enabled(on, egui::Button::new(glyph).small());
-                                        r.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, on, &label));
-                                        r.on_hover_text(hover).clicked()
-                                    };
-                                    let args = [("name", n.as_str())];
-                                    if arrow(ui, "▼", below.is_some(), tl!("Move down"), crate::i18n::fmt("Move {name} down", &args)) {
-                                        swap = below.map(|j| (i, j));
-                                    }
-                                    if arrow(ui, "▲", above.is_some(), tl!("Move up"), crate::i18n::fmt("Move {name} up", &args)) {
-                                        swap = above.map(|j| (j, i));
-                                    }
-                                    ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
-                                        ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Truncate);
-                                        let open = classes.is_open();
-                                        let (glyph, hover, label) = if open {
-                                            ("▾", tl!("Hide classes"), crate::i18n::fmt("Hide the classes of {name}", &args))
-                                        } else {
-                                            ("▸", tl!("Show classes"), crate::i18n::fmt("Show the classes of {name}", &args))
+                // A bar beside the rows, not floating over their arrows.
+                ui.scope(|ui| {
+                    ui.spacing_mut().scroll = egui::style::ScrollStyle::solid();
+                    egui::ScrollArea::vertical()
+                        .id_salt(("legend_layers_scroll", id))
+                        .max_height(LAYERS_HEIGHT)
+                        .auto_shrink([false, true])
+                        .show(ui, |ui| {
+                            for (k, (i, n)) in shown.iter().filter_map(|&i| names.get(i).map(|n| (i, n))).enumerate() {
+                                let above = k.checked_sub(1).and_then(|k| shown.get(k)).copied();
+                                let below = shown.get(k + 1).copied();
+                                // The map's layers of this name: a web layer has no classes.
+                                let layers = || map.into_iter().flat_map(|m| &m.layers).filter(|l| l.name.eq_ignore_ascii_case(n));
+                                let classed = layers().any(has_class_rows);
+                                // Ids from the layer, not the row's place (`push_id` would mix it in), so
+                                // the keyboard's focus and the row's expansion move with its layer.
+                                let row_id = ui.make_persistent_id(n.to_ascii_lowercase());
+                                ui.scope_builder(egui::UiBuilder::new().scope_id(row_id), |ui| {
+                                    let mut classes = egui::collapsing_header::CollapsingState::load_with_default_open(
+                                        ui.ctx(),
+                                        row_id.with("classes"),
+                                        false,
+                                    );
+                                    // The arrows on the right, the name in what they leave.
+                                    let row = vec2(ui.available_width(), ui.spacing().interact_size.y);
+                                    ui.allocate_ui_with_layout(row, egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                        // Named for its layer, so each row's arrows tell apart to a screen reader.
+                                        let arrow = |ui: &mut Ui, glyph: &str, on: bool, hover: &str, label: String| {
+                                            let r = ui.add_enabled(on, egui::Button::new(glyph).small());
+                                            r.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, on, &label));
+                                            r.on_hover_text(hover).clicked()
                                         };
-                                        // Drawn unseen without classes, so the checkboxes line up.
-                                        let toggle = ui.add_visible(classed, egui::Button::new(glyph).small().frame(false));
-                                        if classed {
-                                            toggle.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, &label));
-                                            if toggle.on_hover_text(hover).clicked() {
-                                                classes.toggle(ui);
-                                            }
-                                        }
-                                        let mut listed = !left_out(n);
-                                        if ui
-                                            .checkbox(&mut listed, n.as_str())
-                                            .on_hover_text(tl!("List this layer in the legend"))
-                                            .changed()
+                                        let args = [("name", n.as_str())];
+                                        if arrow(ui, "▼", below.is_some(), tl!("Move down"), crate::i18n::fmt("Move {name} down", &args))
                                         {
-                                            let mut next: Vec<&String> = kept.iter().filter(|x| !x.eq_ignore_ascii_case(n)).collect();
-                                            if !listed {
-                                                next.push(n);
+                                            swap = below.map(|j| (i, j));
+                                        }
+                                        if arrow(ui, "▲", above.is_some(), tl!("Move up"), crate::i18n::fmt("Move {name} up", &args)) {
+                                            swap = above.map(|j| (j, i));
+                                        }
+                                        ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                                            ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Truncate);
+                                            let open = classes.is_open();
+                                            let (glyph, hover, label) = if open {
+                                                ("▾", tl!("Hide classes"), crate::i18n::fmt("Hide the classes of {name}", &args))
+                                            } else {
+                                                ("▸", tl!("Show classes"), crate::i18n::fmt("Show the classes of {name}", &args))
+                                            };
+                                            // Drawn unseen without classes, so the checkboxes line up.
+                                            let toggle = ui.add_visible(classed, egui::Button::new(glyph).small().frame(false));
+                                            if classed {
+                                                toggle.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, &label));
+                                                if toggle.on_hover_text(hover).clicked() {
+                                                    classes.toggle(ui);
+                                                }
                                             }
-                                            change = Some(json!({"exclude": next}));
-                                        }
+                                            let mut listed = !left_out(n);
+                                            if ui
+                                                .checkbox(&mut listed, n.as_str())
+                                                .on_hover_text(tl!("List this layer in the legend"))
+                                                .changed()
+                                            {
+                                                let mut next: Vec<&String> = kept.iter().filter(|x| !x.eq_ignore_ascii_case(n)).collect();
+                                                if !listed {
+                                                    next.push(n);
+                                                }
+                                                change = Some(json!({"exclude": next}));
+                                            }
+                                        });
                                     });
+                                    if classed && classes.is_open() {
+                                        // As the legend labels them: its own text for a class, else the layer's.
+                                        let own = class_labels.of(n);
+                                        ui.indent("classes", |ui| {
+                                            ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Truncate);
+                                            for label in layers().flat_map(class_row_labels) {
+                                                ui.label(own.and_then(|o| o.get(&label)).unwrap_or(&label));
+                                            }
+                                        });
+                                    }
+                                    classes.store(ui.ctx());
                                 });
-                                if classed && classes.is_open() {
-                                    // As the legend labels them: its own text for a class, else the layer's.
-                                    let own = class_labels.of(n);
-                                    ui.indent("classes", |ui| {
-                                        ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Truncate);
-                                        for label in layers().flat_map(class_row_labels) {
-                                            ui.label(own.and_then(|o| o.get(&label)).unwrap_or(&label));
-                                        }
-                                    });
-                                }
-                                classes.store(ui.ctx());
-                            });
-                        }
-                    });
+                            }
+                        });
+                });
                 if let Some((a, b)) = swap {
                     let mut next: Vec<&String> = names.iter().collect();
                     next.swap(a, b);
