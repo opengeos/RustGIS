@@ -5479,8 +5479,8 @@ mod tests {
         let err = group(&mut r, &["c", "d", "zz"], None).unwrap_err();
         assert!(err.contains("'zz'"), "{err}");
         assert_eq!(r, before);
-        let mut graduated = graduated(&[5.0, 10.0], &[s(0), s(1)], Ramp::Ember);
-        assert!(group(&mut graduated, &["c", "d"], None).unwrap_err().contains("Unique Values"));
+        let mut ranges = graduated(&[5.0, 10.0], &[s(0), s(1)], Ramp::Ember);
+        assert!(group(&mut ranges, &["c", "d"], None).unwrap_err().contains("Unique Values"));
         assert!(group(&mut Renderer::Single(s(0)), &["c", "d"], None).unwrap_err().contains("Unique Values"));
     }
 

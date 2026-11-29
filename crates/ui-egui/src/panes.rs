@@ -5559,7 +5559,10 @@ fn legend_list(app: &mut RustGisApp, ui: &mut Ui, l: &Layer, t: &Tokens) {
                 ui.horizontal(|ui| {
                     if let ClassRef::Value(v) = class_ref {
                         let mut on = ticks.contains(v);
-                        ui.checkbox(&mut on, "").on_hover_text(tl!("Tick two or more classes to group them"));
+                        let tick = ui.checkbox(&mut on, "");
+                        // Named for screen readers by the class it ticks.
+                        tick.widget_info(|| egui::WidgetInfo::selected(egui::Role::CheckBox, true, on, &e.label));
+                        tick.on_hover_text(tl!("Tick two or more classes to group them"));
                         if on {
                             ticked.push(v.clone());
                         }
@@ -5646,6 +5649,10 @@ fn legend_list(app: &mut RustGisApp, ui: &mut Ui, l: &Layer, t: &Tokens) {
                 ui.label(egui::RichText::new(note).size(11.5).color(t.text_dim));
             }
             let label_key = ticks_key.with("label");
+            // A label typed for other ticks doesn't name these.
+            if ticked != ticks {
+                ui.data_mut(|d| d.remove::<String>(label_key));
+            }
             if ticked.len() > 1 {
                 // The label typed, or the values joined while none is.
                 let typed: Option<String> = ui.data(|d| d.get_temp(label_key));
@@ -5671,8 +5678,6 @@ fn legend_list(app: &mut RustGisApp, ui: &mut Ui, l: &Layer, t: &Tokens) {
                         }
                     });
                 });
-            } else {
-                ui.data_mut(|d| d.remove::<String>(label_key));
             }
             ui.data_mut(|d| d.insert_temp(ticks_key, ticked));
         },
@@ -10095,7 +10100,7 @@ pub(crate) mod tests {
     #[test]
     fn the_class_list_groups_the_classes_ticked() {
         use egui::accesskit::Role;
-        use egui_kittest::kittest::Queryable;
+        use egui_kittest::kittest::{NodeT, Queryable};
 
         let mut app = RustGisApp::with_sample();
         app.run("layer.symbology", json!({"layer": "Countries", "type": "unique", "field": "continent"})).unwrap();
@@ -10116,7 +10121,22 @@ pub(crate) mod tests {
         h.query_all_by_role(Role::CheckBox).nth(1).unwrap().click();
         h.run_steps(2);
         assert!(h.query_by_label("Group").is_none(), "one class is no group");
-        h.query_all_by_role(Role::CheckBox).next().unwrap().click();
+        h.get_by_role_and_label(Role::CheckBox, &listed[0].label).click();
+        h.run_steps(2);
+        // A label typed for these two doesn't stay for another set.
+        let group_label = |h: &egui_kittest::Harness<'_, RustGisApp>| {
+            h.query_all_by_role(Role::TextInput).last().unwrap().accesskit_node().value().unwrap_or_default()
+        };
+        h.query_all_by_role(Role::TextInput).last().unwrap().focus();
+        h.run_steps(2);
+        h.query_all_by_role(Role::TextInput).last().unwrap().type_text("x");
+        h.run_steps(2);
+        assert!(group_label(&h).contains('x'), "{}", group_label(&h));
+        h.get_by_role_and_label(Role::CheckBox, &listed[2].label).click();
+        h.run_steps(2);
+        let three = format!("{}, {}, {}", listed[0].label, listed[1].label, listed[2].label);
+        assert_eq!(group_label(&h), three);
+        h.get_by_role_and_label(Role::CheckBox, &listed[2].label).click();
         h.run_steps(2);
         let depth = h.state().session.undo_depth();
         h.get_by_label("Group").click();
