@@ -2,6 +2,7 @@
 //! common base, each led to its value.
 
 use super::*;
+use std::borrow::Cow;
 
 /// The width in points of the line that edges a bare marker, which keeps it as the marker keeps
 /// its size, and of the leaders at the default size, which follow the legend's.
@@ -26,16 +27,40 @@ impl Ink {
     }
 }
 
-/// The symbol a block draws for `s` with its stacked `strokes` at the reference factor `k`: one
-/// drawn by its symbol alone, with no outline that shows, gets one in `ink`. A marker sized zero
-/// stays without ink.
-fn edged(s: &rustgis_map::Symbol, strokes: &[rustgis_map::LineStroke], k: f32, ink: Rgba) -> rustgis_map::Symbol {
-    let mut symbol = *s;
-    let bare = point_marks::plain(strokes, 0.0) && (s.stroke.a() == 0 || s.stroke_width <= 0.0);
-    if bare && s.size > 0.0 && k > 0.0 {
-        (symbol.stroke, symbol.stroke_width) = (ink, EDGE / k);
+/// The symbol and stacked strokes a block draws for `s` with `strokes` at the reference factor
+/// `k`. A marker with no outline that shows gets one in `ink`: its symbol's, or each mark of a
+/// stack none of whose marks has one (a stack that outlines any is drawn as it is). A marker sized
+/// zero stays without ink.
+fn edged<'a>(
+    s: &rustgis_map::Symbol,
+    strokes: &'a [rustgis_map::LineStroke],
+    k: f32,
+    ink: Rgba,
+) -> (rustgis_map::Symbol, Cow<'a, [rustgis_map::LineStroke]>) {
+    let (mut symbol, mut stack) = (*s, Cow::Borrowed(strokes));
+    if k <= 0.0 {
+        return (symbol, stack);
     }
-    symbol
+    if point_marks::plain(strokes, 0.0) {
+        if (s.stroke.a() == 0 || s.stroke_width <= 0.0) && s.size > 0.0 {
+            (symbol.stroke, symbol.stroke_width) = (ink, EDGE / k);
+        }
+        return (symbol, stack);
+    }
+    let outlined = strokes
+        .iter()
+        .any(|st| st.markers.is_some_and(|m| m.outline.is_some_and(|c| c.a() > 0)) && st.width.unwrap_or(s.stroke_width) > 0.0);
+    if !outlined {
+        for st in stack.to_mut() {
+            if let Some(m) = &mut st.markers
+                && matches!(m.mark, rustgis_map::LineMark::Marker(_))
+                && m.size > 0.0
+            {
+                (m.outline, st.width) = (Some(ink), Some(EDGE / k));
+            }
+        }
+    }
+    (symbol, stack)
 }
 
 /// The [`Ink`] of the layer `l`'s marker `s` with its stacked `strokes` at 1:`scale`, as a block
@@ -48,7 +73,8 @@ fn ink_of(l: &rustgis_map::Layer, s: &rustgis_map::Symbol, strokes: &[rustgis_ma
     }
     let k = l.size_factor(scale);
     // Its colour changes nothing here.
-    let Some((up, down)) = point_marks::ink_reach(&edged(s, strokes, k, INK), strokes) else {
+    let (symbol, stack) = edged(s, strokes, k, INK);
+    let Some((up, down)) = point_marks::ink_reach(&symbol, &stack) else {
         return Ink { up: 0.0, down: 0.0, side: 0.0 };
     };
     let (up, down) = (up * k, down * k);
@@ -120,13 +146,12 @@ pub(super) fn draw(
             if ink_box.side <= 0.0 {
                 continue;
             }
-            let strokes = row_strokes(l, en);
-            let symbol = edged(&en.symbol, strokes, k, ink);
+            let (symbol, strokes) = edged(&en.symbol, row_strokes(l, en), k, ink);
             let across = ink_box.side * ppp + 2.0 * room;
             // Its point as far above the base as its ink reaches below it.
             let cy = base - ink_box.down * ppp;
             let cell = (cx - across / 2.0 - left, cy - across / 2.0 - top, across, across);
-            point_swatch(c, cell, (&symbol, strokes), 1.0, ppp * k);
+            point_swatch(c, cell, (&symbol, &strokes), 1.0, ppp * k);
         }
     };
     if opacity >= 0.999 {

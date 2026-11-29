@@ -178,14 +178,14 @@ fn stacked_markers_are_measured_by_their_ink() {
     use rustgis_map::{LineMark, LineMarkers, LineStroke, Marker};
     let map = circles(10.0, 40.0, 0.0);
     let l = &map.layers[0];
-    // A 20 point circle shifted 3 points down.
+    // A 20 point circle shifted 3 points down, edged by half a point as it has no outline.
     let mark = LineMarkers { mark: LineMark::Marker(Marker::Circle), size: 20.0, ..LineMarkers::default() };
     let stroke = LineStroke { color: Some(RED), width: Some(0.0), offset: 3.0, markers: Some(mark), ..LineStroke::default() };
     let mut entry = l.renderer.legend().remove(0);
     entry.strokes = vec![stroke];
     let LegendRow::Sizes(_, block) = block(l, vec![entry], 1e6) else { panic!() };
     let ink = block[0].1;
-    assert!((ink.height() - 20.0).abs() < 0.1 && (ink.down - 13.0).abs() < 0.1, "{} {}", ink.height(), ink.down);
+    assert!((ink.height() - 20.5).abs() < 0.1 && (ink.down - 13.25).abs() < 0.1, "{} {}", ink.height(), ink.down);
 }
 
 #[test]
@@ -233,4 +233,27 @@ fn a_stacked_mark_sized_zero_takes_no_height() {
     (entry.symbol.size, entry.strokes) = (0.0, vec![stroke]);
     let LegendRow::Sizes(_, block) = block(l, vec![entry], 1e6) else { panic!() };
     assert_eq!((block[0].1.height(), block[0].1.side), (0.0, 0.0));
+}
+
+#[test]
+fn a_stack_with_no_outline_gets_one_in_the_legends_ink_and_an_outlined_one_stays() {
+    use rustgis_map::{LineMark, LineMarkers, LineStroke, Marker};
+    let ink = Rgba::rgb(1, 2, 3);
+    let mark = |size, outline| LineStroke {
+        color: Some(RED),
+        width: Some(2.0),
+        markers: Some(LineMarkers { mark: LineMark::Marker(Marker::Circle), size, outline, ..LineMarkers::default() }),
+        ..LineStroke::default()
+    };
+    let symbol = circles(10.0, 40.0, 0.0).layers[0].renderer.base_symbol();
+    // Fills alone: each mark is edged, as wide as a bare marker's edge at any reference factor.
+    let bare = [mark(20.0, None), mark(0.0, None)];
+    let (_, edged_marks) = edged(&symbol, &bare, 2.0, ink);
+    assert_eq!(edged_marks[0].markers.unwrap().outline, Some(ink));
+    assert_eq!(edged_marks[0].width, Some(EDGE / 2.0));
+    // One sized zero stays without ink.
+    assert_eq!(edged_marks[1].markers.unwrap().outline, None);
+    // A stack that outlines any of its marks is drawn as it is.
+    let designed = [mark(20.0, Some(RED)), mark(10.0, None)];
+    assert_eq!(edged(&symbol, &designed, 1.0, ink).1.as_ref(), &designed);
 }
