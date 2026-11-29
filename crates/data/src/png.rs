@@ -14,7 +14,8 @@ const PIXEL: usize = 4;
 
 /// Writes an 8-bit RGBA picture of `width` × `height` pixels to `out` as a PNG. `row` is asked
 /// for each row in turn from the top, and fills it with its pixels' red, green, blue and alpha,
-/// the colours not multiplied by the alpha. It stops at the first write `out` refuses.
+/// the colours not multiplied by the alpha. It stops at the first write `out` refuses, and
+/// between rows on Cancel.
 pub fn write_rgba<W: Write + ?Sized>(out: &mut W, width: u32, height: u32, mut row: impl FnMut(&mut [u8])) -> std::io::Result<()> {
     let bytes = usize::try_from(width)
         .ok()
@@ -35,6 +36,7 @@ pub fn write_rgba<W: Write + ?Sized>(out: &mut W, width: u32, height: u32, mut r
     let (mut line, mut above) = (vec![0; bytes], vec![0; bytes]);
     let (mut best, mut tried) = (vec![0; bytes + 1], vec![0; bytes + 1]);
     for _ in 0..height {
+        crate::progress::check().map_err(|e| Error::other(e.to_string()))?;
         row(&mut line);
         filter(&line, &above, &mut best, &mut tried);
         data.write_all(&best)?;

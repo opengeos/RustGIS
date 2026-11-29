@@ -916,6 +916,9 @@ fn a_browsers_printed_map_is_held_to_its_room() {
     let whole = crate::cmd::share::map_pdf(&mut s, 96.0).unwrap();
     s.download_cap = Some(whole.len() - 1);
     assert!(crate::cmd::share::map_pdf(&mut s, 96.0).is_err());
+    // By the file's own size, not the drawing's, which is compressed as it is written.
+    s.download_cap = Some(whole.len());
+    assert_eq!(crate::cmd::share::map_pdf(&mut s, 96.0).unwrap(), whole);
     // Written, nothing holds it, and it is the same file.
     s.queue_gp_files = false;
     assert_eq!(crate::cmd::share::map_pdf(&mut s, 96.0).unwrap(), whole);

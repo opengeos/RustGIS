@@ -385,7 +385,6 @@ fn map_pdf_inner(s: &mut Session, dpi: f64, out: super::exports::Output<'_>) -> 
     } else {
         rustgis_render::pdf::Page::drawing(drawing, w, h)
     };
-    out.check(page.len())?;
     out.held_to(|limit| rustgis_render::pdf::write_within(&[page], &s.map().name, limit))
 }
 

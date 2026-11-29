@@ -435,6 +435,10 @@ impl Writer<'_, '_> {
     /// Writes what `f` writes inside `g`'s clip, moved by its transform; nothing when the
     /// transform folds it flat.
     fn clipped(&mut self, out: &mut Vec<u8>, st: &mut State, g: &Group, f: impl FnOnce(&mut Self, &mut Vec<u8>, &mut State)) {
+        // Nothing more is written once a write was refused, the clip (one for each layer) included.
+        if self.doc.refused() {
+            return;
+        }
         let saved = st.clone();
         out.extend_from_slice(b"q\n");
         if let Some(clip) = &g.clip {
