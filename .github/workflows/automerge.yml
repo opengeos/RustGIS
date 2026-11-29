@@ -40,10 +40,19 @@ jobs:
           AUTHOR: ${{ github.event.pull_request.user.login }}
         run: |
           set -euo pipefail
-          # A refused label is taken off: the unlabel run that follows finds it gone and revokes
-          # whatever an earlier, authorized label armed, whichever order the runs go in.
+          # A refused label revokes whatever an earlier, authorized label armed, here rather than
+          # through the unlabel run, so it holds even if taking the label off fails. The step fails
+          # anyway, so each call is attempted and its own failure ignored.
           refuse() {
             echo "::error::$1"
+            gh pr merge "$PR" --disable-auto || true
+            if me=$(gh api user --jq .login) && ids=$(gh api --paginate "repos/$GITHUB_REPOSITORY/pulls/$NUMBER/reviews?per_page=100" \
+                | jq -r --arg owner "$me" '.[] | select((.user.login // "") == $owner and .state == "APPROVED" and (.body // "") == "Approved via automerge.") | .id'); then
+              for review_id in $ids; do
+                gh api -X PUT "repos/$GITHUB_REPOSITORY/pulls/$NUMBER/reviews/$review_id/dismissals" \
+                  -f message="automerge label refused" --silent || true
+              done
+            fi
             gh pr edit "$PR" --remove-label automerge || true
             exit 1
           }
@@ -88,7 +97,7 @@ jobs:
         run: |
           set -euo pipefail
           # The label is back: a re-add's enable run may already have armed it, and a refused
-          # re-add's run takes the label off again, which starts another revoke. Each step below is
+          # re-add's run revokes by itself. Each step below is
           # attempted even if an earlier one fails, and the step fails at the end if any did.
           if [ "$ACTION" = unlabeled ]; then
             has_label=$(gh api "repos/$GITHUB_REPOSITORY/pulls/$NUMBER" --jq 'any(.labels[]; .name == "automerge")') \
