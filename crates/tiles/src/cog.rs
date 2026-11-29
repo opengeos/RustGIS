@@ -2001,8 +2001,14 @@ fn read_strips(
                 }
                 None => break,
             };
+            if stop.load(std::sync::atomic::Ordering::Relaxed) {
+                return Err(message_with_address(url, STOPPED));
+            }
             crate::cache::check_still(&crate::cache::current_still())?;
             crate::logins::check(url).map_err(str::to_string)?;
+            if ceiling > crate::cache::ceiling_for(url) {
+                return Err(REACH_CHANGED.into());
+            }
             let (run, at, until) = span(k);
             // Bytes at offset 0 would be the file's header: a broken index, said.
             if at == 0 {
@@ -2018,6 +2024,10 @@ fn read_strips(
         let left = end.saturating_duration_since(Instant::now());
         let (k, r) = wait_until(&rx, left, stop).map_err(|stopped| stopped_or(stopped, url, &late))?;
         in_flight -= 1;
+        // The address may reach less than when its strips were asked for: not used (#2592).
+        if ceiling > crate::cache::ceiling_for(url) {
+            return Err(REACH_CHANGED.into());
+        }
         let bytes = match r {
             // Dropped by the fetch queue (other reads filled it): asked for again, a delay, until
             // the drops pass `drops_allowed`.
@@ -2034,6 +2044,9 @@ fn read_strips(
         };
         let (run, start, _) = span(k);
         for &c in run {
+            if stop.load(std::sync::atomic::Ordering::Relaxed) {
+                return Err(message_with_address(url, STOPPED));
+            }
             let (at, len) = place(c);
             let at = (at - start) as usize;
             let own = bytes.get(at..at.saturating_add(len as usize)).ok_or_else(|| format!("strip {c} of level {level} cut short"))?;
@@ -2135,6 +2148,54 @@ mod tests {
         (l.offsets, l.counts) = (vec![100, 104, 0, 200, 300, 306, 312], vec![4, 4, 0, 6, 6, 6, 6]);
         assert_eq!(super::strip_runs(&l, &[0, 1, 2, 3, 4, 5, 6], 12), vec![0..2, 3..4, 4..6, 6..7]);
         assert_eq!(super::strip_runs(&l, &[3], 2), vec![0..1], "a strip larger than a run is read alone");
+    }
+
+    /// A read of strips stopped before it starts asks for none, and one whose address may reach
+    /// less once its strips are under way fails with [`super::REACH_CHANGED`], as a tile does.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_read_of_strips_stops_and_keeps_to_its_reach() {
+        let _turn = crate::cache::turn();
+        let file = Arc::new(cog::example_strips(300, 200, 2));
+        let held = Arc::new(Mutex::new(Vec::<(String, Done)>::new()));
+        let (hold, (asked, came)) = (held.clone(), std::sync::mpsc::channel());
+        crate::cache::set_fetcher(move |url, done| {
+            hold.lock().unwrap().push((url, done));
+            asked.send(()).unwrap_or_default();
+        });
+        let drain = || {
+            let pending = std::mem::take(&mut *held.lock().unwrap());
+            for (url, done) in pending {
+                let (a, b) = crate::cache::split_range(&url).1.unwrap();
+                done(Ok(file[a as usize..((b + 1) as usize).min(file.len())].to_vec()));
+            }
+        };
+        let url = "https://strips-reach.example/scene.tif";
+        let (tx, rx) = std::sync::mpsc::channel();
+        with_any_info(url, Box::new(move |r| tx.send(r).unwrap()));
+        let info = loop {
+            drain();
+            if let Ok(r) = rx.try_recv() {
+                break r.unwrap();
+            }
+        };
+        let stop = std::sync::atomic::AtomicBool::new(true);
+        let e = super::read_values_counted_blocking(&info, url, 0, 0, (0, 300), (0, 200), &stop).unwrap_err();
+        assert!(e.contains(STOPPED), "{e}");
+        assert!(held.lock().unwrap().is_empty(), "no strip asked for");
+        while came.try_recv().is_ok() {}
+        let reader = std::thread::Builder::new().spawn({
+            let info = info.clone();
+            move || super::read_values_blocking(&info, url, 0, 0, (0, 300), (0, 200))
+        });
+        let reader = reader.unwrap();
+        // The strips asked for, the address is restricted before they land.
+        came.recv().unwrap();
+        crate::cache::restrict_to_public(url);
+        drain();
+        assert_eq!(reader.join().unwrap().err().as_deref(), Some(super::REACH_CHANGED));
+        crate::cache::clear_fetcher();
+        forget_file(url);
     }
 
     /// Two callers share cached bytes, but a joining callback never borrows the loader's
