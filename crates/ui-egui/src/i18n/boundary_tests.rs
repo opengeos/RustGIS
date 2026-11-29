@@ -313,7 +313,8 @@ fn a_message_around_a_display_form_is_shaped_as_one() {
     assert_eq!(kept, raw);
 }
 
-/// A line of many brackets, as data may hold, is read in one walk.
+/// A long line of brackets, as data may hold, comes back whole. A smoke test for a quadratic
+/// walk, which would take minutes here: it has no time bound.
 #[test]
 fn a_long_line_of_brackets_is_read_in_one_walk() {
     let text = format!("سلام {}{}{}", "(".repeat(100_000), "]".repeat(100_000), "a)".repeat(100_000));
