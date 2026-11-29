@@ -90,7 +90,11 @@ Layouts open as tabs next to the maps; while one is open, its groups lead the Pu
   - **The map**: the `extent` given (or the view) fitted north-up, without tilt, at a round scale,
     two significant figures, rounded up so it still fits within the strips the graticule's labels
     take inside the frame. A graticule's step follows the extent (2° for a state, 15′ for a city),
-    with labels on every edge of a sheet.
+    with labels on every edge of a sheet. With `crs`, the map's own coordinate system
+    (`"crs": "EPSG:32633"` on a map in it), `extent` is a rectangle in that system's units, and the
+    frame fits the rectangle itself rather than the box in degrees around it, which is larger where
+    the projection curves. Any other system is refused, as are the globe, world projections, local
+    views and another body's map.
     The north arrow, the legend (sized to what it lists), the scale bar with the numeric scale
     under it (in a box the size of the bar) and the locator sit in the frame's corners, clear of
     the graticule's labels. The **arrangement** says which corner is each one's. `classic` (the default favourite) puts the

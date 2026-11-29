@@ -2,6 +2,8 @@
 
 use super::*;
 
+mod area;
+use area::*;
 mod arrangement;
 pub use arrangement::*;
 mod coverage;
@@ -87,7 +89,14 @@ pub(in crate::cmd::layout) fn publication(s: &mut Session, p: &Value) -> CmdResu
     let (auto, profile) = publication_profile(p)?;
     let (sheet, page_w, page_h) = (profile.sheet, profile.width, profile.height);
     let whole_globe = shows_whole_globe(s.map(), p);
+    // An extent in the map's own system (#3322): `plane` is that rectangle, framed as it is, and
+    // `extent` only says how large it is in degrees.
+    let given = match crate::cmd::imagery::crs_param(s, p, "crs")? {
+        Some(crs) => Some(in_map_system(s, p.get("extent"), crs)?),
+        None => None,
+    };
     let extent = match p.get("extent").filter(|v| !v.is_null()) {
+        _ if given.is_some() => given.map_or(Extent::EMPTY, |(size, _)| size),
         // The view; on a globe the whole Earth, as geoprocessing takes it (the globe camera's flat
         // extent means nothing there).
         None if whole_globe => Extent::new(-180.0, -90.0, 180.0, 90.0),
@@ -109,6 +118,9 @@ pub(in crate::cmd::layout) fn publication(s: &mut Session, p: &Value) -> CmdResu
     if !(extent.width() > 0.0 && extent.height() > 0.0) {
         return Err("the map's extent isn't known; give extent".into());
     }
+    let rectangle = given.map(|(_, plane)| plane);
+    // Where the area lies on the map's projection.
+    let plane = rectangle.unwrap_or_else(|| projected_extent(s, &extent));
     let one = |k: &str| texts_of(p, k).map(|t| t.map(|t| t.join(" ")).filter(|t| !t.trim().is_empty()));
     let (title, subtitle, note) = (one("title")?, one("subtitle")?, one("note")?);
     let sources = texts_of(p, "sources")?.unwrap_or_default();
@@ -171,7 +183,7 @@ pub(in crate::cmd::layout) fn publication(s: &mut Session, p: &Value) -> CmdResu
     // No orientation asked: the one the area's map comes out larger on, from its extents east to
     // west and north to south on the map's projection and the room the style leaves the map.
     let profile = match &auto {
-        Some(size) if aspect(s, &extent).is_some_and(|a| landscape_suits(a, page_w.min(page_h), page_w.max(page_h), style)) => {
+        Some(size) if aspect(&plane).is_some_and(|a| landscape_suits(a, page_w.min(page_h), page_w.max(page_h), style)) => {
             let id = format!("{size}-landscape");
             PUBLICATION_PROFILES.iter().find(|pr| pr.id == id).unwrap_or(profile)
         }
@@ -948,7 +960,7 @@ pub(in crate::cmd::layout) fn publication(s: &mut Session, p: &Value) -> CmdResu
                 let fh = if page_h > 0.0 {
                     page_h - note_h
                 } else {
-                    let shape = aspect(s, &extent).unwrap_or_else(|| {
+                    let shape = aspect(&plane).unwrap_or_else(|| {
                         warnings.push("the extent's shape on the map's projection isn't known: the figure is 4 wide by 3 tall".into());
                         0.75
                     });
@@ -980,7 +992,7 @@ pub(in crate::cmd::layout) fn publication(s: &mut Session, p: &Value) -> CmdResu
         if passes == 0 {
             // The frame's height for the area at its width, with a seventh more of its surroundings.
             let area = (sheet && matches!(style, Style::Panel | Style::Editorial))
-                .then(|| aspect(s, &extent))
+                .then(|| aspect(&plane))
                 .flatten()
                 .map(|a| (((lw - 2.0 * room_side).max(1.0) * a + 2.0 * room_end) * 1.15).max(40.0 * k));
             // The least a panel is cut to, with 1·k to spare (a pass may land 0.5 mm short): its
@@ -1006,7 +1018,7 @@ pub(in crate::cmd::layout) fn publication(s: &mut Session, p: &Value) -> CmdResu
                 // The height the frame must grow to for its legend: none when the column holds it.
                 let short = laid.3.filter(|_| legend.is_some() || colorbar).and_then(|c| {
                     let inner = inner_frame((lw, lh), (room_side, room_end));
-                    let (center, scale) = fit_frame(s.map(), &extent, whole_globe, inner)?;
+                    let (center, scale) = fit_frame(s.map(), &extent, rectangle.as_ref(), whole_globe, inner)?;
                     // Read on a copy: the session's map is only changed after the last refusal.
                     let mut map = s.map().clone();
                     let at = crate::render::layout::frame_render_scale(&map, center, scale);
@@ -1056,8 +1068,8 @@ pub(in crate::cmd::layout) fn publication(s: &mut Session, p: &Value) -> CmdResu
         warnings.push("the frame is too small to keep its grid's labels off the map's edges: they may cover them".into());
     }
     let (inner_w, inner_h) = inner_frame((fw, fh), (room_side, room_end));
-    let (center, scale) =
-        fit_frame(s.map(), &extent, whole_globe, (inner_w, inner_h)).ok_or("the extent can't be drawn on the map's projection")?;
+    let (center, scale) = fit_frame(s.map(), &extent, rectangle.as_ref(), whole_globe, (inner_w, inner_h))
+        .ok_or("the extent can't be drawn on the map's projection")?;
     if whole_globe && center != s.map().center_lonlat() {
         warnings.push(format!(
             "the globe is centred at {:.1}° rather than the view's {:.1}° of latitude: nearer the pole, the frame can't draw it small enough to fit",
@@ -1449,7 +1461,7 @@ pub(in crate::cmd::layout) fn publication(s: &mut Session, p: &Value) -> CmdResu
     if let Some(known) = sizes.filter(|_| column.is_none() && content_h > 0.0) {
         let need = |room: (f64, f64)| known.iter().position(|size| whole(*size).0 <= room.0 && whole(*size).1 <= room.1);
         let flat = s.map().flat();
-        let asked = projected_extent(s, &extent);
+        let asked = plane;
         let at = flat.forward_checked(center).filter(|_| !asked.is_empty());
         if let Some(at) = at.filter(|_| coverage.as_ref().is_some_and(|c| need(free_room(c)).is_none())) {
             let (centred, asked_scale) = (center, scale);
@@ -2249,10 +2261,21 @@ fn has_color_scale(l: &rustgis_map::Layer) -> bool {
 }
 
 /// The centre and scale of a frame of `map` with `inner` mm (width, height) inside its grid's label
-/// strips: `extent` fitted in it, or the whole globe filling it, centred where the view looks.
-fn fit_frame(map: &rustgis_map::Map, extent: &Extent, whole_globe: bool, (w, h): (f64, f64)) -> Option<(Coord, f64)> {
+/// strips: `rectangle` (in the map's coordinates) or else `extent` fitted in it, or the whole globe
+/// filling it, centred where the view looks.
+fn fit_frame(
+    map: &rustgis_map::Map,
+    extent: &Extent,
+    rectangle: Option<&Extent>,
+    whole_globe: bool,
+    (w, h): (f64, f64),
+) -> Option<(Coord, f64)> {
     if !whole_globe {
-        return fit_scale(map, extent, w, h).map(|(center, scale)| (center, round_scale(scale)));
+        let fitted = match rectangle {
+            Some(plane) => rustgis_map::layout::fit_scale_plane(map, plane, w, h),
+            None => fit_scale(map, extent, w, h),
+        };
+        return fitted.map(|(center, scale)| (center, round_scale(scale)));
     }
     // The globe seen whole fills the frame, centred where the view looks (#2337): fitting the
     // whole Earth's flat footprint instead drew it a fraction of the frame, around 0°, 0°.
