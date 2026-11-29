@@ -1,10 +1,11 @@
 //! A layer's mask from a raster's values (#3147): the raster is drawn as the map draws it (its
-//! place, resampling and rotation), in grey from black a feather past an end of the range to white
-//! at it, once for each end, and those greys become the share of each pixel the layer shows.
+//! place, resampling, rotation and the values its style hides), in grey from black a feather past
+//! an end of the range to white at it, once for each end, and those greys become the share of each
+//! pixel the layer shows.
 
 use rustgis_map::color::{CustomRamp, RampKind};
 use rustgis_map::effects::ValueMask;
-use rustgis_map::raster::{RasterLayer, RasterMask, RasterRenderer, RasterStyle, Stretch};
+use rustgis_map::raster::{RasterLayer, RasterRenderer, RasterStyle, Stretch};
 use rustgis_map::{Ramp, Rgba};
 use tiny_skia::Pixmap;
 
@@ -44,21 +45,23 @@ pub(crate) fn shares(rl: &RasterLayer, mask: &ValueMask, view: &View, place: Pla
             contrast: 0.0,
             gamma: 1.0,
             rotation: rl.style.rotation,
-            mask: RasterMask::default(),
+            // Values its own style hides are no data, as the map draws them.
+            mask: rl.style.mask.clone(),
         };
         let mut pm = Pixmap::new(w, h)?;
         raster::draw(&mut pm, data, &style, None, view, 1.0, full_res, place, Lights::default());
         Some(pm)
     };
-    let feather = mask.feather > 0.0;
     // Black a feather below the low end, white at it; white at the high end, black a feather above.
-    let low = match mask.min {
-        Some(lo) => Some(grey(if feather { lo - mask.feather } else { next_value(lo, false) }, lo, false)?),
-        None => None,
+    // A feather too small to move the end fades no wider than a cut, and an end no raster value
+    // lies past (its fade reaches past the largest `f32`) leaves nothing out, as an open one.
+    let low = match mask.min.map(|lo| ((lo - mask.feather).min(next_value(lo, false)), lo)) {
+        Some((from, lo)) if from.is_finite() => Some(grey(from, lo, false)?),
+        _ => None,
     };
-    let high = match mask.max {
-        Some(hi) => Some(grey(hi, if feather { hi + mask.feather } else { next_value(hi, true) }, true)?),
-        None => None,
+    let high = match mask.max.map(|hi| (hi, (hi + mask.feather).max(next_value(hi, true)))) {
+        Some((hi, to)) if to.is_finite() => Some(grey(hi, to, true)?),
+        _ => None,
     };
     // With neither end, wherever the raster has a value.
     let any = if low.is_none() && high.is_none() { Some(grey(0.0, 1.0, false)?) } else { None };
@@ -86,6 +89,7 @@ mod tests {
     use rustgis_geom::{Coord, lonlat_to_merc};
     use rustgis_map::Camera;
     use rustgis_map::projection::Flat;
+    use rustgis_map::raster::RasterMask;
 
     /// Over a raster of one value, every pixel shows the share [`ValueMask::share`] gives it.
     #[test]
@@ -103,6 +107,9 @@ mod tests {
                 (None, None, false, 0.0),
                 // A cut with no feather, past which no value shows, however near.
                 (Some(0.0), Some(0.0), true, 0.0),
+                // A feather too small to move the end, and ends no raster value lies past.
+                (Some(20.0), None, true, 1e-20),
+                (Some(-f64::from(f32::MAX)), Some(f64::from(f32::MAX)), true, 0.0),
             ] {
                 let mask = ValueMask { raster: "v".into(), min, max, inside, feather };
                 let got = shares(&rl, &mask, &view, Place::Flat(&Flat::Mercator, "mercator"), 4, 4, true).unwrap();
@@ -110,5 +117,19 @@ mod tests {
                 assert!(got.iter().all(|s| (f64::from(*s) - want).abs() <= 2.0), "{v} in {mask:?}: {got:?}, not {want}");
             }
         }
+    }
+
+    /// A value the mask raster's own style hides is drawn as no data, so it is no value here either.
+    #[test]
+    fn a_value_the_mask_rasters_style_hides_has_no_share() {
+        let camera = Camera { center: lonlat_to_merc(Coord::new(5.0, 5.0)), res: 1000.0, bearing: 0.0, pitch: 0.0 };
+        let view = View { width: 4.0, height: 4.0, pixels_per_point: 1.0, camera, sky: false };
+        let gt = GeoTransform { origin_x: 0.0, origin_y: 10.0, pixel_width: 1.0, pixel_height: -1.0 };
+        let r = Raster::new("v", 10, 10, vec![vec![-9999.0; 100]], gt, Crs::LonLat, None, ColorHint::Gray, "Float32").unwrap();
+        let mut rl = RasterLayer::from_path(r, "v.tif");
+        rl.style.mask = RasterMask { values: vec![-9999.0], ..RasterMask::default() };
+        let mask = ValueMask { raster: "v".into(), min: None, max: Some(1000.0), inside: true, feather: 0.0 };
+        let got = shares(&rl, &mask, &view, Place::Flat(&Flat::Mercator, "mercator"), 4, 4, true).unwrap();
+        assert_eq!(got, vec![0; 16]);
     }
 }
