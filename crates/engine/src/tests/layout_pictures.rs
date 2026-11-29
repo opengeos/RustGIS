@@ -151,7 +151,10 @@ fn pictures_save_and_say_as_before() {
     let requires = serde_json::to_value(&s.project).unwrap()["requires"].to_string();
     let saves = [
         ("layouts".to_string(), super::fnv_bytes(serde_json::to_string(&s.project.layouts).unwrap().as_bytes())),
-        ("layout file".to_string(), super::fnv_bytes(&crate::project::layout_file_bytes(&s.project.layouts[li]).unwrap())),
+        (
+            "layout file".to_string(),
+            super::fnv_bytes(&crate::project::layout_file_within(&s.project.layouts[li], crate::cmd::exports::Output::UNLIMITED).unwrap()),
+        ),
         (format!("project requires {requires}"), super::fnv_bytes(requires.as_bytes())),
     ];
     s.run("report.new", &json!({"layer": "Countries", "name": "R", "fields": ["name"], "where": "name LIKE 'F%'"})).unwrap();

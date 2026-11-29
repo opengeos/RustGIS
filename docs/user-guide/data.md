@@ -1733,6 +1733,19 @@ stretch, and an opaque black cell still counts. The alpha band's own statistics 
 alpha with a value, see-through ones included.
 **Change Detection** gives no-data where either image is see-through.
 
+When **Shaded Relief** is applied, or moved to another band, it posts a notice if the band's lowest
+or highest value lies outside −500 to 9,000. The notice gives those two extremes, not each such
+value. They come from the band's statistics, which leave out a no-data the file declares, so only
+the values it doesn't declare are named. On a layer held as an overview of its file, such as a
+large cloud-optimised GeoTIFF, they are the overview's unless the file stores its own, so a lone
+cell of such a value may not show in them; Check DEM runs on the same cells and says when they are
+an overview's. The values named may be real depths, as in a bathymetry such as GEBCO, which are
+drawn as they are, or a no-data the file doesn't declare, such as −32768, which the relief draws as
+cliffs. Check DEM (`checkDem`, see [Checking an elevation
+model](analysis.md#checking-an-elevation-model)) finds where they are, and `raster.mask` hides
+those that aren't terrain. A change of the relief's light, such as its azimuth or shadow, posts no
+notice again.
+
 **Cast shadows**, on a Shaded Relief layer (`raster.symbology` `"shadow"`, 0 to 1), darkens the
 slopes the terrain hides from the sun as well as those facing away from it: a valley behind a ridge
 is in shadow, with a soft edge. Only the direct light is darkened: a slope in full shadow keeps the
@@ -1827,6 +1840,20 @@ the plains out. Set the stretch to the map's own heights, or the low end may be 
 pit. A layout's colour bar shows the haze but not the lowered contrast, which is the shading's. A
 value outside 0 to 1 is refused; `"aerial": null` or 0 removes it. It is saved with the project
 only when set.
+
+**Terrain type**, on a Shaded Relief layer (`raster.symbology` `"terrain"`, -1 to 1), changes how
+the sun lights gentle and steep slopes, so one setting suits a plain or a mountain range. Above 0,
+gentle slopes are lit as if steeper and slopes steeper than 30° as if gentler: low hills and
+shallow valleys show, while the mountains keep their tones. Below 0, steep ground is stressed and
+gentle ground calmed. Slopes of 30° are lit the same at any setting, and the direction a slope
+faces never changes. With `g` a cell's gradient (the tangent of its own slope, before the Z
+factor) and `g₀ = tan 30°`, the sun lights it as if its gradient were `g₀ × (g / g₀)^p`, with
+`p = 1 − 0.5 × terrain`; a slope is made at most 8 times steeper. Only the sun's light uses it:
+cast shadows, sky visibility, the fill light and the rock tint keep the ground's own slope, and a
+layout's colour bar, which shows flat ground, is the same at any setting. 0, the default, draws
+the relief as before; about 0.6 is a good start for a plateau or a plain with low hills. A value
+outside -1 to 1 is refused; `"terrain": null` or 0 removes it. It is saved with the project only
+when set.
 
 With **Resampling** set to bilinear, a Shaded Relief layer's light (its hillshade, cast shadows,
 sky visibility and fill light) and its rock tint are blended between the cells' centres, as its

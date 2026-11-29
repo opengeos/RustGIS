@@ -465,8 +465,9 @@ pub fn show(app: &mut RustGisApp, ui: &mut Ui) {
                 say_pictures_not_drawn(app, &layout);
                 app.layout.pictures_checked = Some((li, key.0));
             }
-            let notes = rustgis_engine::render::layout::profiles_not_drawn(&layout, &app.session.project.maps);
-            let said = rustgis_engine::render::layout::profiles_notice(&notes.into_iter().map(|n| (n, 1)).collect(), 1);
+            // From what the drawing read, not read again.
+            let notes = pending.profiles.into_iter().map(|n| (n, 1)).collect();
+            let said = rustgis_engine::render::layout::profiles_notice(&notes, 1);
             if said != app.layout.profile_warning {
                 // (An export of this page may have just said the same; it isn't said twice.)
                 for note in said.iter().filter(|n| !app.layout.profile_warning.contains(n)) {
