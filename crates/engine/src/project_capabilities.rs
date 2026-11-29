@@ -306,14 +306,14 @@ fn command_masks_by_raster(id: &str, params: &Value) -> bool {
     }
 }
 
-/// A saved `style.add`, `style.import` or `layer.addLayerFile` whose inline style, layer, map or
-/// project (`text` or `data`) keeps Unique Values classes in their order (#3319): an older reader
-/// would take the renderer with the classes sorted. One read from a `"path"` is a file, whose
-/// header requires what it uses. Read only when the text names `keep_order` (or escapes, which
-/// could hide it).
+/// A saved `style.add`, `style.import`, `layer.addLayerFile`, `map.import` or `project.openText`
+/// whose inline style, layer, map or project (`text` or `data`) keeps Unique Values classes in
+/// their order (#3319): an older reader would take the renderer with the classes sorted. One read
+/// from a `"path"` is a file, whose header requires what it uses. Read only when the text names
+/// `keep_order` (or escapes, which could hide it).
 fn command_adds_kept_class_order(id: &str, params: &Value) -> bool {
     match id {
-        "style.add" | "style.import" | "layer.addLayerFile" => crate::cmd::items::inline_text(params)
+        "style.add" | "style.import" | "layer.addLayerFile" | "map.import" | "project.openText" => crate::cmd::items::inline_text(params)
             .ok()
             .flatten()
             .filter(|t| t.contains("keep_order") || t.contains('\\'))
@@ -2055,9 +2055,9 @@ mod tests {
         assert!(needs(json!({"text": sorted})).is_empty());
     }
 
-    /// So does a saved `style.import` or `layer.addLayerFile` whose inline layer, map or project
-    /// keeps one, a layer file without its header included: an older reader would take the
-    /// renderer with the classes sorted (#3367 review).
+    /// So does a saved `style.import`, `layer.addLayerFile`, `map.import` or `project.openText`
+    /// whose inline layer, map or project keeps one, a file without its header included: an older
+    /// reader would take the renderer with the classes sorted (#3367 and #3385 reviews).
     #[test]
     fn a_saved_import_of_a_kept_class_order_requires_it() {
         let text = include_str!("../../../schema/fixtures/unique_keep_order.rgis");
@@ -2065,7 +2065,16 @@ mod tests {
         let layer = project["maps"][0]["layers"][0].to_string();
         let map = project["maps"][0].to_string();
         let needs = |tool: &str, text: &str| model_capabilities(&[ModelStep { tool: tool.into(), params: json!({"text": text}) }], None);
-        for (tool, text) in [("style.import", text), ("style.import", &map), ("style.import", &layer), ("layer.addLayerFile", &layer)] {
+        let imports = [
+            ("style.import", text),
+            ("style.import", &map),
+            ("style.import", &layer),
+            ("layer.addLayerFile", &layer),
+            ("map.import", &map),
+            ("map.import", text),
+            ("project.openText", text),
+        ];
+        for (tool, text) in imports {
             assert_eq!(needs(tool, text), ["unique-keep-order"], "{tool} {}", &text[..40]);
             assert!(needs(tool, &text.replace("\"keep_order\":true", "\"keep_order\":false")).is_empty(), "{tool}");
         }
