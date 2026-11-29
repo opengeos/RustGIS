@@ -113,7 +113,7 @@ fn a_files_subtitle_past_the_limit_is_cut_and_counted() {
     assert_eq!(read.clamp().elements_adjusted, 1);
     let e = read.element(legend as u32).unwrap();
     let kept = serde_json::to_value(&e.kind).unwrap()["Legend"]["subtitle"].as_str().unwrap().len();
-    assert!(kept > 0 && kept < 100_000, "{kept}");
+    assert_eq!(kept, rustgis_map::layout::MAX_LEGEND_SUBTITLE_CHARS);
 }
 
 #[test]
