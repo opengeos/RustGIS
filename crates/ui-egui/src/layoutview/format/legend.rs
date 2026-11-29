@@ -147,11 +147,17 @@ pub(super) fn legend_layers(app: &mut RustGisApp, ui: &mut Ui, layout: &Layout, 
                     // The arrows on the right, the name in what they leave.
                     let row = vec2(ui.available_width(), ui.spacing().interact_size.y);
                     ui.allocate_ui_with_layout(row, egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        let down = egui::Button::new("▼").small();
-                        if ui.add_enabled(i + 1 < names.len(), down).on_hover_text(tl!("Move down")).clicked() {
+                        // Named for its layer, so each row's arrows tell apart to a screen reader.
+                        let arrow = |ui: &mut Ui, glyph: &str, on: bool, hover: &str, label: String| {
+                            let r = ui.add_enabled(on, egui::Button::new(glyph).small());
+                            r.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, on, &label));
+                            r.on_hover_text(hover).clicked()
+                        };
+                        let args = [("name", n.as_str())];
+                        if arrow(ui, "▼", i + 1 < names.len(), tl!("Move down"), crate::i18n::fmt("Move {name} down", &args)) {
                             swap = Some((i, i + 1));
                         }
-                        if ui.add_enabled(i > 0, egui::Button::new("▲").small()).on_hover_text(tl!("Move up")).clicked() {
+                        if arrow(ui, "▲", i > 0, tl!("Move up"), crate::i18n::fmt("Move {name} up", &args)) {
                             swap = Some((i - 1, i));
                         }
                         ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
@@ -174,8 +180,7 @@ pub(super) fn legend_layers(app: &mut RustGisApp, ui: &mut Ui, layout: &Layout, 
                     next.extend(&unlisted);
                     update(app, json!({"layerOrder": next}));
                 }
-                if !layer_order.is_empty()
-                    && ui.button(tl!("Map order")).on_hover_text(tl!("List the layers as the map draws them")).clicked()
+                if !layer_order.is_empty() && ui.button(tl!("Map order")).on_hover_text(tl!("List the layers in the map's order")).clicked()
                 {
                     update(app, json!({"layerOrder": []}));
                 }

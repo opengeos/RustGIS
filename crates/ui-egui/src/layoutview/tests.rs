@@ -2215,21 +2215,23 @@ fn a_legends_layers_are_moved_in_the_format_pane() {
         rows.sort_by(|a, b| a.0.total_cmp(&b.0));
         rows.into_iter().map(|(_, n)| n).collect::<Vec<_>>()
     };
-    let disabled = |h: &egui_kittest::Harness<'_, RustGisApp>, arrow: &str| {
-        h.query_all_by_label(arrow).map(|n| n.accesskit_node().is_disabled()).collect::<Vec<_>>()
+    // Each row's arrows are named for its layer.
+    let disabled = |h: &egui_kittest::Harness<'_, RustGisApp>, way: &str| {
+        listed(h).iter().map(|n| h.get_by_label(&format!("Move {n} {way}")).accesskit_node().is_disabled()).collect::<Vec<_>>()
     };
-    let press = |h: &mut egui_kittest::Harness<'_, RustGisApp>, arrow: &str, row: usize| {
-        h.query_all_by_label(arrow).nth(row).unwrap().click();
+    let press = |h: &mut egui_kittest::Harness<'_, RustGisApp>, way: &str, row: usize| {
+        let name = listed(h)[row].clone();
+        h.get_by_label(&format!("Move {name} {way}")).click();
         h.run_steps(3);
     };
     assert_eq!(listed(&h), drawn);
     assert!(h.query_by_label("Map order").is_none(), "no order of its own");
     let ends = |end: usize| (0..=last).map(|i| i == end).collect::<Vec<_>>();
-    assert_eq!(disabled(&h, "▲"), ends(0));
-    assert_eq!(disabled(&h, "▼"), ends(last));
+    assert_eq!(disabled(&h, "up"), ends(0));
+    assert_eq!(disabled(&h, "down"), ends(last));
     // Down from the first row: the whole list written, the first two swapped.
     let depth = h.state().session.undo_depth();
-    press(&mut h, "▼", 0);
+    press(&mut h, "down", 0);
     let mut down = drawn.clone();
     down.swap(0, 1);
     assert_eq!(order(&h), down);
@@ -2240,14 +2242,14 @@ fn a_legends_layers_are_moved_in_the_format_pane() {
     assert!(order(&h).is_empty());
     assert_eq!(listed(&h), drawn);
     // Up from the last row.
-    press(&mut h, "▲", last);
+    press(&mut h, "up", last);
     let mut up = drawn.clone();
     up.swap(last - 1, last);
     assert_eq!(order(&h), up);
     // A layer left out moves as any other and stays left out.
     h.get_by_role_and_label(Role::CheckBox, &up[0]).click();
     h.run_steps(3);
-    press(&mut h, "▼", 0);
+    press(&mut h, "down", 0);
     let mut moved = up.clone();
     moved.swap(0, 1);
     assert_eq!(order(&h), moved);
@@ -2263,7 +2265,7 @@ fn a_legends_layers_are_moved_in_the_format_pane() {
 }
 
 /// An order made before opens the section in it; a layer it doesn't name follows those it
-/// does, and a move keeps the place of an ordered layer the section doesn't list.
+/// does, and a move puts an ordered layer the section doesn't list after those it lists.
 #[test]
 fn a_legends_layers_section_opens_in_the_legends_order() {
     use egui::accesskit::Role;
@@ -2294,7 +2296,7 @@ fn a_legends_layers_section_opens_in_the_legends_order() {
     let rivers = h.get_by_role_and_label(Role::CheckBox, "Rivers").rect().min.y;
     let countries = h.get_by_role_and_label(Role::CheckBox, "Countries").rect().min.y;
     assert!(rivers < countries, "ordered first, though the map draws it elsewhere");
-    h.query_all_by_label("▼").next().unwrap().click();
+    h.get_by_label("Move Rivers down").click();
     h.run_steps(3);
     let ordered = match &h.state().session.project.layouts[li].element(legend).unwrap().kind {
         ElementKind::Legend { layer_order, .. } => layer_order.clone(),
