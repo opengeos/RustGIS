@@ -157,11 +157,17 @@ mod layout_legend_order;
 #[path = "tests/layout_legend_subtitle.rs"]
 mod layout_legend_subtitle;
 
+#[path = "tests/layout_legend_sizes.rs"]
+mod layout_legend_sizes;
+
 #[path = "tests/layout_report_text.rs"]
 mod layout_report_text;
 
 #[path = "tests/layout_publication_locators.rs"]
 mod layout_publication_locators;
+
+#[path = "tests/layout_publication_crs.rs"]
+mod layout_publication_crs;
 
 #[path = "tests/sde_connections.rs"]
 mod sde_connections;
@@ -8777,6 +8783,7 @@ fn hostile_junk() -> Vec<Value> {
         json!({"kind": "legend", "element": 1, "classLabels": [{"Countries": [null]}]}),
         json!({"kind": "legend", "element": 1, "classLabels": {"Countries": {"Africa": f64::MAX}}}),
         json!({"kind": "legend", "element": 1, "showCounts": [{"x": f64::MAX}]}),
+        json!({"kind": "legend", "element": 1, "sizes": [{"x": f64::MAX}]}),
         json!({"kind": "legend", "element": 1, "layerOrder": vec!["x".repeat(64); 1001]}),
         json!({"kind": "legend", "element": 1, "layerOrder": [{"Countries": [null]}, f64::MAX]}),
         json!({"kind": "legend", "element": 1, "layerOrder": f64::MAX}),
@@ -13793,6 +13800,7 @@ fn a_manual_legend_that_overflows_still_warns_and_a_fitted_one_does_not() {
         labels: &labels,
         class_labels: &NO_CLASS_LABELS,
         show_counts: false,
+        sizes: Default::default(),
     };
     // A box as wide as its rows at 9 points, and half-way between their heights at 9 and at 4.
     let (big, small) = (legend_sizes(&mut s, frame, &at(9.0))[0], legend_sizes(&mut s, frame, &at(4.0))[0]);
@@ -13846,6 +13854,7 @@ fn a_fit_that_cannot_make_a_legend_fit_says_so() {
         labels: &labels,
         class_labels: &NO_CLASS_LABELS,
         show_counts: false,
+        sizes: Default::default(),
     };
     let (big, small) = (legend_sizes(&mut s, frame, &at(9.0)), legend_sizes(&mut s, frame, &at(4.0)));
     // A box less than half as tall as its rows in six columns at 4 points: no fit makes them fit.
@@ -13926,6 +13935,7 @@ fn a_report_says_the_fitted_legends_on_its_layouts_that_no_longer_fit() {
         labels: &labels,
         class_labels: &NO_CLASS_LABELS,
         show_counts: false,
+        sizes: Default::default(),
     };
     let point = r#"{"type":"FeatureCollection","features":[{"type":"Feature","properties":{},"geometry":{"type":"Point","coordinates":[2.35,48.85]}}]}"#;
     let added = json!({"fileName": "extra.geojson", "text": point, "name": "Extra"});
@@ -13992,6 +14002,7 @@ fn a_fitted_legend_that_no_longer_fits_says_so_at_export() {
         labels: &labels,
         class_labels: &NO_CLASS_LABELS,
         show_counts: false,
+        sizes: Default::default(),
     };
     let point = r#"{"type":"FeatureCollection","features":[{"type":"Feature","properties":{},"geometry":{"type":"Point","coordinates":[2.35,48.85]}}]}"#;
     let added = json!({"fileName": "extra.geojson", "text": point, "name": "Extra"});
@@ -53989,6 +54000,35 @@ fn a_window_of_a_geotiff_in_strips_comes_in_as_a_raster() {
     s.run("layer.addUrl", &json!({"url": url, "name": "Whole"})).unwrap();
     let whole = s.map().layer_by_name("Whole").and_then(|l| l.raster.as_ref()?.data.clone()).unwrap();
     assert_eq!((whole.width, whole.height), (300, 200));
+}
+
+/// A file in strips has no overviews: a cellSize coarser than its cells takes one strip and column
+/// in so many (#2592), each value the middle cell of its block, the raster's cells that much
+/// larger, and says so.
+#[test]
+fn a_cell_size_steps_over_the_strips_of_a_file_in_strips() {
+    // 300 × 200 cells of 0.01° (1,113.2 m) from 10° E, 46° N, a row a strip; cell (x, y) is
+    // 7 x − 3 y.
+    let (base, _) = serve_ranges(rustgis_data::raster::cog::example_strips(300, 200, 1));
+    let mut s = world();
+    let url = format!("{base}/cbers.tif");
+    let mark = s.notice_mark();
+    let r =
+        s.run("layer.addUrl", &json!({"url": url, "bbox": [10.505, 45.005, 11.005, 45.505], "cellSize": 4000, "name": "Coarse"})).unwrap();
+    let at = |k: &str, i: usize| u32::try_from(r["window"][k][i].as_u64().unwrap()).unwrap();
+    let (c0, c1, r0, r1) = (at("columns", 0), at("columns", 1), at("rows", 0), at("rows", 1));
+    let w = s.map().layer_by_name("Coarse").and_then(|l| l.raster.as_ref()?.data.clone()).unwrap();
+    assert_eq!((w.width, w.height), ((c1 - c0).div_ceil(3), (r1 - r0).div_ceil(3)), "one cell in 3: {r}");
+    assert!((w.transform.pixel_width - 0.03).abs() < 1e-9 && (w.transform.pixel_height + 0.03).abs() < 1e-9);
+    assert!((w.transform.origin_x - (10.0 + 0.01 * f64::from(c0))).abs() < 1e-9);
+    assert!((w.transform.origin_y - (46.0 - 0.01 * f64::from(r0))).abs() < 1e-9);
+    for (x, y) in [(0, 0), (4, 7), (w.width - 2, w.height - 2)] {
+        let (cx, cy) = (i64::from(c0 + 3 * x + 1), i64::from(r0 + 3 * y + 1));
+        assert_eq!(w.value(0, x.into(), y.into()), Some((7 * cx - 3 * cy) as f32), "value ({x}, {y})");
+    }
+    assert!((r["window"]["cellSize"].as_f64().unwrap() - 3339.6).abs() < 0.1, "{r}");
+    let said: Vec<String> = s.notices_since(mark).iter().map(|n| n.text.clone()).collect();
+    assert!(said.iter().any(|n| n.contains("17 × 17 window of the full image (one strip and column in 3)")), "{said:?}");
 }
 
 /// A window read for a raster made from it (AlphaEarth's similarity and change, #1720) says what

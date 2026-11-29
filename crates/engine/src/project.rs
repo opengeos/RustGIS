@@ -95,6 +95,7 @@ pub const CAPABILITIES: &[&str] = &[
     "layout-element-background",
     SIZE_BY_CAPABILITY,
     "picture-markers",
+    crate::cmd::group_file::LAYER_GROUP,
     "graticule-mgrs",
     "graticule-on-top",
     "graticule-color",
@@ -123,6 +124,7 @@ pub const CAPABILITIES: &[&str] = &[
     "layout-legend-class-labels",
     "layout-legend-counts",
     "layout-legend-subtitle",
+    "layout-legend-nested-sizes",
     "layout-legend-order",
     "layout-scale-bar-details",
     "label-guide",
@@ -142,6 +144,7 @@ pub const CAPABILITIES: &[&str] = &[
     "shaded-relief-aerial",
     "shaded-relief-terrain-type",
     "shaded-relief-flats",
+    "layout-publication-crs",
 ];
 /// An offline area keeping the versions that lost a sync or a Bring Back
 /// (`OfflineArea::conflicts`, #2468): an older reader would save it again without them.

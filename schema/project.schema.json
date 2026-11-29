@@ -1256,6 +1256,7 @@
           "layout-element-background",
           "classified-point-size",
           "picture-markers",
+          "layer-group",
           "graticule-mgrs",
           "graticule-on-top",
           "graticule-color",
@@ -1284,6 +1285,7 @@
           "layout-legend-class-labels",
           "layout-legend-counts",
           "layout-legend-subtitle",
+          "layout-legend-nested-sizes",
           "layout-legend-order",
           "layout-scale-bar-details",
           "label-guide",
@@ -1302,7 +1304,8 @@
           "shaded-relief-shadow-softness",
           "shaded-relief-aerial",
           "shaded-relief-terrain-type",
-          "shaded-relief-flats"
+          "shaded-relief-flats",
+          "layout-publication-crs"
         ],
         "type": "string"
       },
@@ -1387,6 +1390,7 @@
     "layout-element-background",
     "classified-point-size",
     "picture-markers",
+    "layer-group",
     "graticule-mgrs",
     "graticule-on-top",
     "graticule-color",
@@ -1415,6 +1419,7 @@
     "layout-legend-class-labels",
     "layout-legend-counts",
     "layout-legend-subtitle",
+    "layout-legend-nested-sizes",
     "layout-legend-order",
     "layout-scale-bar-details",
     "label-guide",
@@ -1433,7 +1438,8 @@
     "shaded-relief-shadow-softness",
     "shaded-relief-aerial",
     "shaded-relief-terrain-type",
-    "shaded-relief-flats"
+    "shaded-relief-flats",
+    "layout-publication-crs"
   ],
   "x-rustgis-reads-format": 2,
   "x-rustgis-writes-format": 2
