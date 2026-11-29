@@ -123,7 +123,8 @@ pub fn profile_samples(layout: &Layout, maps: &[Map], p: &Profile) -> Result<(Pr
 }
 
 /// A profile its layout doesn't draw, or draws from fewer samples than its raster's cells along
-/// its section line, or with gaps where the line has no data or runs off its raster ([`profile_samples`]).
+/// its section line, with gaps where the line has no data or runs off its raster, or cut at its
+/// axis' given ends ([`profile_samples`]).
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct ProfileNote {
     /// The layout it is in, named where several are said together (a report's); empty otherwise.
@@ -136,10 +137,13 @@ pub struct ProfileNote {
     pub cells: usize,
     /// Drawn, its samples without a value (off its raster or over no data), and all of them.
     pub blank: (usize, usize),
+    /// Drawn, its samples past the ends given to its value axis, drawn flat at its edge.
+    pub cut: usize,
 }
 
 /// What `layout`'s visible profiles say as the page is now: those not drawn, and why, those read
-/// at fewer samples than their raster's cells along the line, and those drawn with gaps.
+/// at fewer samples than their raster's cells along the line, those drawn with gaps, and those cut
+/// at their axis' given ends.
 pub fn profiles_not_drawn(layout: &Layout, maps: &[Map]) -> Vec<ProfileNote> {
     let profiles = layout.elements.iter().filter(|e| e.visible).filter_map(|e| match &e.kind {
         ElementKind::Profile(p) => Some((e, p)),
@@ -150,22 +154,28 @@ pub fn profiles_not_drawn(layout: &Layout, maps: &[Map]) -> Vec<ProfileNote> {
 
 /// What profile `e` says of what it read ([`profiles_not_drawn`]), if anything.
 pub(super) fn profile_note(e: &rustgis_map::layout::Element, read: &Result<(ProfileSamples, Section), String>) -> Option<ProfileNote> {
-    let (why, cells, blank) = match read {
-        Err(why) => (Some(why.clone()), 0, (0, 0)),
+    let (min, max) = match &e.kind {
+        ElementKind::Profile(p) => p.given_range(),
+        _ => (None, None),
+    };
+    let (why, cells, blank, cut) = match read {
+        Err(why) => (Some(why.clone()), 0, (0, 0), 0),
         Ok((s, _)) => {
             let blank = (s.values.iter().filter(|v| v.is_none()).count(), s.values.len());
-            if s.cells.is_none() && blank.0 == 0 {
+            let cut = s.values.iter().flatten().filter(|v| min.is_some_and(|m| **v < m) || max.is_some_and(|m| **v > m)).count();
+            if s.cells.is_none() && blank.0 == 0 && cut == 0 {
                 return None;
             }
-            (None, s.cells.unwrap_or(0), blank)
+            (None, s.cells.unwrap_or(0), blank, cut)
         }
     };
-    Some(ProfileNote { layout: String::new(), element: e.id, name: e.name.clone(), why, cells, blank })
+    Some(ProfileNote { layout: String::new(), element: e.id, name: e.name.clone(), why, cells, blank, cut })
 }
 
 /// What an export of `pages` pages says of its profiles ([`profiles_not_drawn`]), each with the
 /// pages it is on: one notice for those not drawn, each named with its reason, one for those read
-/// at fewer samples than cells, and one for those drawn with gaps, each with the pages it is on
+/// at fewer samples than cells, one for those drawn with gaps, and one for those cut at their
+/// axis' given ends, each with the pages it is on
 /// over several; the profiles counted, the first ten named.
 pub fn profiles_notice(notes: &BTreeMap<ProfileNote, usize>, pages: usize) -> Vec<String> {
     let on = |n: usize| if pages > 1 { format!(" on {n} of {pages} pages") } else { String::new() };
@@ -182,6 +192,7 @@ pub fn profiles_notice(notes: &BTreeMap<ProfileNote, usize>, pages: usize) -> Ve
     // The most a page says of each, and the pages saying it.
     let mut thinned: BTreeMap<(&str, u32, &str), (usize, usize)> = BTreeMap::new();
     let mut gaps: BTreeMap<(&str, u32, &str), ((usize, usize), usize)> = BTreeMap::new();
+    let mut cut: BTreeMap<(&str, u32, &str), ((usize, usize), usize)> = BTreeMap::new();
     for (n, count) in notes {
         let key = (n.layout.as_str(), n.element, n.name.as_str());
         match &n.why {
@@ -194,6 +205,10 @@ pub fn profiles_notice(notes: &BTreeMap<ProfileNote, usize>, pages: usize) -> Ve
                 if n.blank.0 > 0 {
                     let (most, on) = gaps.entry(key).or_default();
                     (*most, *on) = ((*most).max(n.blank), *on + count);
+                }
+                if n.cut > 0 {
+                    let (most, on) = cut.entry(key).or_default();
+                    (*most, *on) = ((*most).max((n.cut, n.blank.1)), *on + count);
                 }
             }
         }
@@ -220,6 +235,12 @@ pub fn profiles_notice(notes: &BTreeMap<ProfileNote, usize>, pages: usize) -> Ve
         let items = gaps.into_iter().map(|(key, ((blank, all), n))| format!("{}, {blank} of {all} samples{}", named(key), on(n))).collect();
         out.push(format!("{count} profile(s) drawn with gaps, where the line has no data or runs off its raster: {}", list(items)));
     }
+    if !cut.is_empty() {
+        let count = cut.len();
+        let items =
+            cut.into_iter().map(|(key, ((past, all), n))| format!("{}, {past} of {all} samples past them{}", named(key), on(n))).collect();
+        out.push(format!("{count} profile(s) drawn cut at their axis' given ends: {}", list(items)));
+    }
     out
 }
 
@@ -240,7 +261,7 @@ fn round_step(span: f64, parts: f64) -> f64 {
 
 /// `v` written with the decimals a step of `step` needs, with a decimal comma when `comma`.
 fn number(v: f64, step: f64, comma: bool) -> String {
-    let decimals = if step >= 1.0 || step <= 0.0 { 0 } else { (-step.log10().floor()).clamp(0.0, 6.0) as usize };
+    let decimals = if step >= 1.0 || step <= 0.0 { 0 } else { (-step.log10().floor()).clamp(0.0, 15.0) as usize };
     let k = 10f64.powi(decimals as i32);
     decimal(format!("{:.*}", decimals, (v * k).round() / k + 0.0), comma)
 }
@@ -249,7 +270,13 @@ fn number(v: f64, step: f64, comma: bool) -> String {
 /// given taking their place: each end not given out to a round number past the samples.
 pub(super) fn value_axis(p: &Profile, (lo, hi): (f64, f64)) -> (f64, f64, f64) {
     let (min, max) = p.given_range();
-    let (lo, hi) = (min.unwrap_or(lo), max.unwrap_or(hi));
+    // One end given past the samples' other end: that end a span away from it, on its own side.
+    let span = if hi > lo { hi - lo } else { (hi.abs() * 0.1).max(1.0) };
+    let (lo, hi) = match (min, max) {
+        (Some(m), None) if hi <= m => (m, m + span),
+        (None, Some(m)) if lo >= m => (m - span, m),
+        _ => (min.unwrap_or(lo), max.unwrap_or(hi)),
+    };
     let (lo, hi) = if hi > lo { (lo, hi) } else { (lo - (lo.abs() * 0.1).max(1.0), hi + (hi.abs() * 0.1).max(1.0)) };
     let step = round_step(hi - lo, 4.0);
     let lo = min.unwrap_or_else(|| (lo / step).floor() * step);

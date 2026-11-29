@@ -336,7 +336,7 @@ fn a_profile_with_gaps_says_how_many_samples_have_no_value() {
 /// drawn does; on one page it says nothing of pages (#2863).
 #[test]
 fn a_thinned_or_gapped_profile_says_on_how_many_pages() {
-    let note = |cells, blank| ProfileNote { layout: String::new(), element: 2, name: "Profile".into(), why: None, cells, blank };
+    let note = |cells, blank| ProfileNote { layout: String::new(), element: 2, name: "Profile".into(), why: None, cells, blank, cut: 0 };
     let notes: BTreeMap<ProfileNote, usize> = [(note(12_000, (0, 10_000)), 2), (note(0, (133, 1242)), 1)].into_iter().collect();
     assert_eq!(
         profiles_notice(&notes, 3),
@@ -367,4 +367,45 @@ fn a_drawn_page_says_what_its_profiles_read() {
         let read = profiles_not_drawn(&l, &maps);
         assert!(read.len() == 1 && pending.profiles == read, "{:?} drawn, {read:?} read", pending.profiles);
     }
+}
+
+/// A profile whose given value ends cut its samples says how many fall past them, drawn flat at the
+/// axis' edge: a clipped curve is not left unexplained (#2863).
+#[test]
+fn a_profile_cut_by_its_given_ends_says_how_many_samples_are_past_them() {
+    let mid = Crs::from_epsg(31983).unwrap().transformer().unwrap().from_lonlat(CENTER).unwrap().x;
+    let maps = vec![utm_map(dem(move |e, _| e - mid))];
+    let (mut l, id) = page(SectionLine::Horizontal(CENTER), ProfileSide::Bottom, (0.0, 0.0));
+    let said = |l: &Layout| profiles_notice(&profiles_not_drawn(l, &maps).into_iter().map(|n| (n, 1)).collect(), 1);
+    assert!(said(&l).is_empty(), "{:?}", said(&l));
+    if let Some(ElementKind::Profile(p)) = l.element_mut(id).map(|e| &mut e.kind) {
+        p.max = Some(0.0);
+    }
+    let (s, _) = profile_samples(&l, &maps, profile_of(&l, id)).unwrap();
+    let past = s.values.iter().flatten().filter(|v| **v > 0.0).count();
+    assert!(past > 0 && past < s.values.len(), "{past} of {}", s.values.len());
+    let want =
+        format!("1 profile(s) drawn cut at their axis' given ends: 'Profile' ({id}), {past} of {} samples past them", s.values.len());
+    assert_eq!(said(&l), [want]);
+}
+
+/// One end given past the samples' other end keeps its place, the other a span away on its own side:
+/// no axis taken over by the end worked out (#2863).
+#[test]
+fn an_end_given_past_the_samples_keeps_its_place() {
+    let base = Profile::new(1, "A".into(), "DEM".into(), ProfileSide::Bottom);
+    let (lo, hi, _) = value_axis(&Profile { max: Some(0.0), ..base.clone() }, (100.0, 200.0));
+    assert!(hi == 0.0 && lo < 0.0, "{lo} to {hi}");
+    let (lo, hi, _) = value_axis(&Profile { min: Some(300.0), ..base }, (100.0, 200.0));
+    assert!(lo == 300.0 && hi > 300.0 + 1e-3, "{lo} to {hi}");
+}
+
+/// A tiny step's numbers keep their decimals: the ticks of an axis from 0 to 0.0000004 read apart.
+#[test]
+fn a_tiny_steps_numbers_read_apart() {
+    let given = Profile { min: Some(0.0), max: Some(4e-7), ..Profile::new(1, "A".into(), "DEM".into(), ProfileSide::Bottom) };
+    let (lo, hi, step) = value_axis(&given, (0.0, 4e-7));
+    let ticks: Vec<String> =
+        (0..).map(|i| lo + f64::from(i) * step).take_while(|v| *v <= hi + step * 1e-9).map(|v| number(v, step, false)).collect();
+    assert!(ticks.len() > 2 && ticks.windows(2).all(|w| w[0] != w[1]), "{ticks:?}");
 }
