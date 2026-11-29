@@ -18,6 +18,9 @@ use crate::rasterops::{NODATA, max_pixels, new_band};
 
 /// The cells mirrored out on each side of the model before the FFT.
 pub const PAD: usize = 64;
+/// About how many cells one item of a pass holds: enough to share out on threads, few enough
+/// items that a small model is shaded in a few looks at Cancel.
+const BLOCK_CELLS: usize = 1 << 16;
 
 /// The fractional Laplacian of band `b` of `r` with exponent `alpha`: positive on ridges, negative
 /// in valleys, in the band's unit per metre^α, [`NODATA`] where the band has none. Cells are
@@ -31,7 +34,7 @@ pub fn texture(r: &Raster, b: usize, alpha: f64) -> Result<Vec<f32>, String> {
 
 /// [`texture`] on `threads` threads (none: as many as pay off): the same cells on any.
 ///
-/// Three passes, each by rows on the threads: the padded model is read and its rows transformed;
+/// Three passes, each by blocks of rows on the threads: the padded model is read and its rows transformed;
 /// each column is transformed, filtered and transformed back; then each row of the model is
 /// transformed back. Beyond the model and the output, it holds two padded grids of complex
 /// 32-bit numbers (16 bytes a padded cell), the first only until the columns are taken from it.
@@ -78,51 +81,65 @@ pub(crate) fn texture_on(threads: Option<usize>, r: &Raster, b: usize, alpha: f6
     let zero = Complex::new(0.0f32, 0.0);
     let scratch = || vec![zero; scratch_len];
 
+    // Each item of a pass is a block of lines of about BLOCK_CELLS cells: `lines(len)` of them.
+    let lines = |len: usize| (BLOCK_CELLS / len.max(1)).max(1);
+
     // The padded model, less its mean, a row after another, each transformed along x.
     let mut rows = new_band(pw, ph, zero)?;
-    crate::control::begin(ph);
-    crate::parallel::for_each_row(rows.chunks_mut(pw), on(ph), scratch, |s, y, line: &mut [Complex<f32>]| {
-        let from = mirror(y as i64 - PAD as i64, h) * w;
-        for (x, cell) in line.iter_mut().enumerate() {
-            let v = data.get(from + mirror(x as i64 - PAD as i64, w)).copied().filter(|v| valid(*v));
-            *cell = Complex::new(v.map_or(0.0, |v| (f64::from(v) - mean) as f32), 0.0);
+    let k = lines(pw);
+    crate::control::begin(ph.div_ceil(k));
+    crate::parallel::for_each_row(rows.chunks_mut(pw * k), on(ph.div_ceil(k)), scratch, |s, i, block: &mut [Complex<f32>]| {
+        for (j, line) in block.chunks_mut(pw).enumerate() {
+            let from = mirror((i * k + j) as i64 - PAD as i64, h) * w;
+            for (x, cell) in line.iter_mut().enumerate() {
+                let v = data.get(from + mirror(x as i64 - PAD as i64, w)).copied().filter(|v| valid(*v));
+                *cell = Complex::new(v.map_or(0.0, |v| (f64::from(v) - mean) as f32), 0.0);
+            }
+            row_fwd.process_with_scratch(line, s);
         }
-        row_fwd.process_with_scratch(line, s);
     })?;
 
     // Each column, transformed along y, filtered and transformed back.
     let mut cols = new_band(ph, pw, zero)?;
     let (kx_unit, ky_unit) = (std::f64::consts::TAU / (pw as f64 * cx), std::f64::consts::TAU / (ph as f64 * cy));
-    crate::control::begin(pw);
-    crate::parallel::for_each_row(cols.chunks_mut(ph), on(pw), scratch, |s, x, line: &mut [Complex<f32>]| {
-        for (y, cell) in line.iter_mut().enumerate() {
-            *cell = rows.get(y * pw + x).copied().unwrap_or(zero);
+    let k = lines(ph);
+    crate::control::begin(pw.div_ceil(k));
+    crate::parallel::for_each_row(cols.chunks_mut(ph * k), on(pw.div_ceil(k)), scratch, |s, i, block: &mut [Complex<f32>]| {
+        for (j, line) in block.chunks_mut(ph).enumerate() {
+            let x = i * k + j;
+            for (y, cell) in line.iter_mut().enumerate() {
+                *cell = rows.get(y * pw + x).copied().unwrap_or(zero);
+            }
+            col_fwd.process_with_scratch(line, s);
+            let kx = signed(x, pw) * kx_unit;
+            for (y, cell) in line.iter_mut().enumerate() {
+                *cell *= kx.hypot(signed(y, ph) * ky_unit).powf(alpha) as f32;
+            }
+            col_inv.process_with_scratch(line, s);
         }
-        col_fwd.process_with_scratch(line, s);
-        let kx = signed(x, pw) * kx_unit;
-        for (y, cell) in line.iter_mut().enumerate() {
-            *cell *= kx.hypot(signed(y, ph) * ky_unit).powf(alpha) as f32;
-        }
-        col_inv.process_with_scratch(line, s);
     })?;
     drop(rows);
 
     // Each of the model's rows transformed back, and its cells taken out of the margins.
     let mut out = new_band(w, h, NODATA)?;
     let scale = 1.0 / (pw as f64 * ph as f64);
-    crate::control::begin(h);
+    let k = lines(pw);
+    crate::control::begin(h.div_ceil(k));
     crate::parallel::for_each_row(
-        out.chunks_mut(w),
-        on(h),
+        out.chunks_mut(w * k),
+        on(h.div_ceil(k)),
         || (vec![zero; pw], scratch()),
-        |(row, s), y, line: &mut [f32]| {
-            for (x, cell) in row.iter_mut().enumerate() {
-                *cell = cols.get(x * ph + y + PAD).copied().unwrap_or(zero);
-            }
-            row_inv.process_with_scratch(row, s);
-            for (x, (cell, padded)) in line.iter_mut().zip(row.iter().skip(PAD)).enumerate() {
-                if data.get(y * w + x).copied().is_some_and(valid) {
-                    *cell = (f64::from(padded.re) * scale) as f32;
+        |(row, s), i, block: &mut [f32]| {
+            for (j, line) in block.chunks_mut(w).enumerate() {
+                let y = i * k + j;
+                for (x, cell) in row.iter_mut().enumerate() {
+                    *cell = cols.get(x * ph + y + PAD).copied().unwrap_or(zero);
+                }
+                row_inv.process_with_scratch(row, s);
+                for (x, (cell, padded)) in line.iter_mut().zip(row.iter().skip(PAD)).enumerate() {
+                    if data.get(y * w + x).copied().is_some_and(valid) {
+                        *cell = (f64::from(padded.re) * scale) as f32;
+                    }
                 }
             }
         },
@@ -226,9 +243,24 @@ mod tests {
         assert_eq!(texture(&r, 1, 0.5), Err("dem has no band 2".into()));
     }
 
+    /// Rows go in blocks of about [`BLOCK_CELLS`] cells, so a small model looks at Cancel a few
+    /// times, not once a row of each pass, and stops at the look it is cancelled at.
+    #[test]
+    fn a_small_model_looks_at_cancel_a_few_times() {
+        use crate::control::Control;
+        let r = dem(100, 80, |c, rr| 700.0 + 80.0 * (c / 9.0).sin() * (rr / 6.0).cos());
+        let counting = Control::cancelled_at_look(u64::MAX);
+        crate::run_under("Texture", &counting, || texture(&r, 0, 0.5)).unwrap();
+        assert!((3..=8).contains(&counting.looked()), "looked {} times", counting.looked());
+        let cancel = Control::cancelled_at_look(2);
+        let err = crate::run_under("Texture", &cancel, || texture(&r, 0, 0.5)).unwrap_err();
+        assert!(err.contains("cancelled") && cancel.looked() == 2, "{err}, looked {}", cancel.looked());
+    }
+
+    /// 540 × 432 padded cells: each pass is three or four blocks.
     #[test]
     fn the_same_on_one_thread_and_several() {
-        let r = dem(150, 90, |c, rr| 700.0 + 80.0 * (c / 9.0).sin() * (rr / 6.0).cos() + c * 3.0);
+        let r = dem(400, 300, |c, rr| 700.0 + 80.0 * (c / 9.0).sin() * (rr / 6.0).cos() + c * 3.0);
         let one = texture_on(Some(1), &r, 0, 0.5).unwrap();
         let many = texture_on(Some(4), &r, 0, 0.5).unwrap();
         assert_eq!(one.iter().map(|v| v.to_bits()).collect::<Vec<_>>(), many.iter().map(|v| v.to_bits()).collect::<Vec<_>>());
