@@ -411,7 +411,7 @@ mod tests {
     /// command asked for, whatever the box holds, or a suggestion while something else is written.
     #[test]
     fn another_message_leaves_the_pictures_of_the_one_being_written() {
-        for (draft, command) in [("look at this", true), ("", true), ("look at this", false)] {
+        for (draft, command) in [("look at this", true), ("", true), ("Zoom to Tokyo", true), ("look at this", false)] {
             let mut app = RustGisApp::with_sample();
             let mut cfg = rustgis_assistant::Config::from_env("custom");
             cfg.model = "test".into();

@@ -1639,7 +1639,9 @@ pub(crate) mod tests {
     #[test]
     fn a_message_waits_for_the_fields_text_only_where_it_is_taken() {
         use rustgis_engine::platform::Typed;
-        for (touch, backstage, waits) in [(true, false, true), (true, true, false), (false, false, false)] {
+        let places = [(true, false, true), (true, true, false), (false, false, false)];
+        // The one being written, and one a command asked for.
+        for (command, (touch, backstage, waits)) in places.map(|p| (false, p)).into_iter().chain(places.map(|p| (true, p))) {
             let mut app = RustGisApp::with_sample();
             let mut cfg = Config::from_env("custom");
             cfg.model = "test".into();
@@ -1649,10 +1651,16 @@ pub(crate) mod tests {
             app.chrome = if touch { Some(|_, _| {}) } else { None };
             app.ui.backstage = backstage;
             app.typed.push(Typed::Text { id: "assistant:message:0".into(), text: "more".into() });
-            app.assistant.asked.push("Zoom to Tokyo".into());
+            if command {
+                app.assistant.asked.push("Zoom to Tokyo".into());
+            } else {
+                app.assistant.input = "Zoom to Tokyo".into();
+                app.assistant.send_when_ready = true;
+            }
             poll(&mut app, &egui::Context::default());
-            assert_eq!(app.assistant.waiting_to_send(), waits, "touch {touch}, backstage {backstage}");
-            assert_eq!(app.assistant.agent.as_ref().unwrap().busy(), !waits, "touch {touch}, backstage {backstage}");
+            let at = format!("command {command}, touch {touch}, backstage {backstage}");
+            assert_eq!(app.assistant.waiting_to_send(), waits, "{at}");
+            assert_eq!(app.assistant.agent.as_ref().unwrap().busy(), !waits, "{at}");
         }
     }
 

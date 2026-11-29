@@ -855,9 +855,9 @@ pub(crate) fn poll(app: &mut RustGisApp, ctx: &egui::Context) {
     if ready {
         while !app.assistant.busy() && !app.assistant.asked.is_empty() {
             let text = app.assistant.asked.remove(0);
-            // The pictures are the message being written's, unless that is what was asked for.
-            let own = app.assistant.input.trim() == text.trim();
-            let pictures = if own { Vec::new() } else { app.assistant.pictures.take() };
+            // The pictures are the message being written's, even where that says the same: it is
+            // the user's to send.
+            let pictures = app.assistant.pictures.take();
             send_from(app, text, false, ctx);
             app.assistant.pictures.put_back(pictures);
         }
@@ -1051,11 +1051,9 @@ fn send_from(app: &mut RustGisApp, text: String, from_box: bool, ctx: &egui::Con
         return;
     };
     // Another message (a suggestion) goes without the pictures of the one being written.
-    let draft = app.assistant.input.trim();
-    let own = from_box || draft == text;
-    let pictures = if own || draft.is_empty() { app.assistant.pictures.take() } else { Vec::new() };
+    let pictures = if from_box || app.assistant.input.trim().is_empty() { app.assistant.pictures.take() } else { Vec::new() };
     let step = agent.ask_with(&text, pictures, session);
-    if own {
+    if from_box {
         app.assistant.input.clear();
         app.assistant.sent = app.assistant.sent.wrapping_add(1);
     }

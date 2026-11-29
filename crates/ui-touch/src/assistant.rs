@@ -1024,33 +1024,6 @@ mod tests {
         assert!(said(&held, mark).is_empty(), "{:?}", said(&held, mark));
     }
 
-    /// Text the system's field sent before the key was read goes with the message that waited for
-    /// it: the sheet takes it before the message is sent.
-    #[test]
-    fn a_message_waiting_goes_with_the_text_the_systems_field_had_sent() {
-        let mut held = Held::new();
-        provider(&mut held, "custom", "test");
-        held.app.chrome = Some(crate::chrome);
-        held.app.services.http = Some(Box::new(|_, _| {}));
-        let asked = native(&mut held);
-        raise(&held.ctx, Height::Half);
-        held.frame(Vec::new());
-        let bar = held.find("Ask, or say what to do…").unwrap().center();
-        held.touch(&[bar]);
-        let id = asked.borrow().last().cloned().expect("the system's text field").id;
-        held.app.typed.push(Typed::Text { id: id.clone(), text: "Zoom".into() });
-        held.frame(Vec::new());
-        let mark = held.app.session.notice_mark();
-        // As one a command asks for, the same as is being written, is due once the key is read.
-        crate::run(&mut held.app, "ui.pane.assistant", json!({"ask": "Zoom"}));
-        held.app.typed.push(Typed::Text { id, text: "Zoom in".into() });
-        held.frame(Vec::new());
-        held.frame(Vec::new());
-        assert_eq!(held.app.assistant.input, "Zoom in", "typed before the message went: kept");
-        assert!(said(&held, mark).is_empty(), "{:?}", said(&held, mark));
-        assert!(held.app.assistant.messages().iter().any(|e| matches!(e, Entry::User(t) if t == "Zoom")));
-    }
-
     /// The Layers button isn't on a strip of map too short for it, and is back as the sheet lowers.
     #[test]
     fn layers_is_not_on_a_strip_of_map_too_short_for_it() {
