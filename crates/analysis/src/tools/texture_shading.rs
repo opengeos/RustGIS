@@ -35,18 +35,24 @@ pub(super) fn run_on(inp: &dyn Inputs, p: &Json, threads: Option<usize>) -> Resu
     let mut values: Vec<f32> = cells.iter().copied().filter(|v| *v != crate::rasterops::NODATA).collect();
     let Some(last) = values.len().checked_sub(1) else { return Err(format!("band {} of '{name}' has no values", band + 1)) };
     let holes = cells.len() - values.len();
+    let flat = values.iter().all(|v| *v == values[0]);
     let at = |share: f64, values: &mut Vec<f32>| {
         let i = ((share / 100.0) * last as f64).round() as usize;
         *values.select_nth_unstable_by(i.min(last), f32::total_cmp).1
     };
     let (lo, hi) = (at(low, &mut values), at(high, &mut values));
     drop(values);
+    if !flat && hi <= lo {
+        return Err(format!(
+            "the texture of '{name}' is {lo:.3e} at both {low}% and {high}% of its cells: widen lowPercent and highPercent (0 and 100 take its whole range)"
+        ));
+    }
     for v in cells.iter_mut().filter(|v| **v != crate::rasterops::NODATA) {
-        *v = if hi > lo { ((*v - lo) / (hi - lo)).clamp(0.0, 1.0) } else { 0.5 };
+        *v = if flat { 0.5 } else { ((*v - lo) / (hi - lo)).clamp(0.0, 1.0) };
     }
     let out = crate::rasterops::derive(r, &out_name(p, format!("{name}_texture")), vec![cells])?;
     let bytes = rustgis_data::raster::geotiff::write(&out, 0).map_err(|e| e.to_string())?;
-    let mut messages = vec![if hi > lo {
+    let mut messages = vec![if !flat {
         format!(
             "Texture Shading: band {} of '{name}', alpha {alpha}, stretched to 0–1 from {lo:.3e} at {low}% to {hi:.3e} at {high}% of the cells; {} × {} cells",
             band + 1,
@@ -141,6 +147,19 @@ mod tests {
         assert!(said.iter().any(|s| s.starts_with("3 cell(s) with no value")), "{said:?}");
         let (flat, said) = shade(&dem(20, 20, |_, _| 812.0), serde_json::json!({}));
         assert!(flat.bands[0].data.iter().all(|v| *v == 0.5) && said[0].contains("is flat"), "{said:?}");
+    }
+
+    /// Percentiles that both fall on one value of a texture with relief are refused, saying how
+    /// to widen them, not taken for a flat model.
+    #[test]
+    fn percentiles_on_one_value_are_refused_not_said_flat() {
+        let r = dem(80, 30, ridges);
+        let e = run(&One(&r), &serde_json::json!({"input": "dem", "lowPercent": 50, "highPercent": 50.001})).err().unwrap_or_default();
+        assert!(
+            e.starts_with("the texture of 'dem' is ")
+                && e.ends_with(" at both 50% and 50.001% of its cells: widen lowPercent and highPercent (0 and 100 take its whole range)"),
+            "{e}"
+        );
     }
 
     /// A model in degrees is measured at its middle latitude, and the message says so.

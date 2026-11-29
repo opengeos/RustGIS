@@ -2535,9 +2535,11 @@ so one edge doesn't bleed onto the other. Cells are measured in metres, a geogra
 middle's latitude, as the hillshade does, and the tool says so. A cell with no value stays without
 one; the texture around it takes it as level ground at the model's mean, and the tool says how many
 there are. A no-data value near Float32's limit that the model doesn't declare overflows the
-texture and is refused: set it as the file's no-data value first. It holds two working grids of
-16 bytes for each cell of the model and its margins. On the desktop it runs in the background with
-progress and Cancel.
+texture and is refused: set it as the file's no-data value first. Percentiles that both fall on
+one value of a texture that isn't flat are refused too: widen them. At its peak it holds two
+working grids of 16 bytes for each cell of the model and its margins, about 8 times a Float32 model
+and more by its margins; the stretch after them holds 8 bytes a cell. On the desktop it runs in the
+background with progress and Cancel.
 
 ## Zonal statistics and polygon clipping
 
