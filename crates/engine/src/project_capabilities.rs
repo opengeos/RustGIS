@@ -6,6 +6,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use super::{FORMAT, ModelGraph, ModelNodeKind, ModelStep, Project};
+use crate::cmd::exports::Output;
 
 impl Serialize for Project {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
@@ -169,6 +170,7 @@ const COMMAND_CAPABILITIES: &[(&str, CommandCheck)] = &[
     ("blank-paper", command_uses_blank_paper),
     ("layout-frame-border", command_uses_frame_border),
     ("layout-section", command_uses_section),
+    ("layout-profile", command_uses_profile),
     ("layout-text-size", command_uses_text_size),
     ("layout-legend-fit", command_uses_legend_fit),
     ("layout-legend-class-labels", command_uses_legend_class_labels),
@@ -518,6 +520,17 @@ fn command_uses_section(id: &str, params: &Value) -> bool {
         // A layout file, read as `layout.import` reads it, which `report.existingTemplate` also does.
         "layout.import" | "report.existingTemplate" => imported_layout_uses(params, &["\"sections\""], |e| e.kind.has_sections()),
         "script.run" => params.get("script").and_then(Value::as_str).is_some_and(|s| script_uses(s, command_uses_section)),
+        _ => false,
+    }
+}
+
+/// A layout command that brings in a profile beside a map frame (#2863 part 2): an older reader
+/// refuses the kind `Profile` of a layout file.
+fn command_uses_profile(id: &str, params: &Value) -> bool {
+    match id {
+        // A layout file, read as `layout.import` reads it, which `report.existingTemplate` also does.
+        "layout.import" | "report.existingTemplate" => imported_layout_uses(params, &["\"Profile\""], |e| e.kind.is_profile()),
+        "script.run" => params.get("script").and_then(Value::as_str).is_some_and(|s| script_uses(s, command_uses_profile)),
         _ => false,
     }
 }
@@ -1289,20 +1302,31 @@ struct Item<'a, T> {
 }
 
 /// A map file has its own header, independent of the project it came from.
+#[cfg(test)]
 pub(crate) fn map_file_bytes(map: &Map) -> Result<Vec<u8>, String> {
+    map_file_within(map, Output::UNLIMITED)
+}
+
+/// The map file of `map`, with its own header, for the file `out` describes.
+pub(crate) fn map_file_within(map: &Map, out: Output<'_>) -> Result<Vec<u8>, String> {
     let mut requires = map_capabilities([map]);
     if map.needs_wkt() {
         requires.push("crs-wkt");
     }
-    serde_json::to_vec(&Item { format: FORMAT, requires, value: map }).map_err(|e| e.to_string())
+    out.json(&Item { format: FORMAT, requires, value: map })
 }
 
 /// A layout file has its own header, as a map file has: what its elements use, as the project
 /// holding it requires for them (#2277). Indented, as layout files have always been written. No
 /// `crs-wkt`: a layout holds no coordinate system, only a measured grid's as text.
 pub fn layout_file_bytes(layout: &rustgis_map::layout::Layout) -> Result<Vec<u8>, String> {
+    layout_file_within(layout, Output::UNLIMITED)
+}
+
+/// [`layout_file_bytes`] for the file `out` describes.
+pub(crate) fn layout_file_within(layout: &rustgis_map::layout::Layout, out: Output<'_>) -> Result<Vec<u8>, String> {
     let requires = layout_capabilities(std::slice::from_ref(layout));
-    serde_json::to_vec_pretty(&Item { format: FORMAT, requires, value: layout }).map_err(|e| e.to_string())
+    out.json_pretty(&Item { format: FORMAT, requires, value: layout })
 }
 
 /// What the elements of `layouts` use that an older reader would draw without and save again
@@ -1322,6 +1346,7 @@ fn layout_capabilities(layouts: &[rustgis_map::layout::Layout]) -> Vec<&'static 
         (elements().any(charts_outlined), "layout-chart-outline"),
         (elements().any(|e| e.kind.has_custom_border()), "layout-frame-border"),
         (elements().any(|e| e.kind.has_sections()), "layout-section"),
+        (elements().any(|e| e.kind.is_profile()), "layout-profile"),
         (elements().any(|e| e.kind.has_custom_text_size()), "layout-text-size"),
         (elements().any(legends_fitting), "layout-legend-fit"),
         (elements().any(legend_labels_classes), "layout-legend-class-labels"),
@@ -1336,12 +1361,19 @@ fn layout_capabilities(layouts: &[rustgis_map::layout::Layout]) -> Vec<&'static 
 }
 
 /// A layer file keeps the same renderer capabilities as the layer saved inside a project.
+#[cfg(test)]
 pub(crate) fn layer_file_bytes(layer: &Layer) -> Result<Vec<u8>, String> {
+    layer_file_within(layer, Output::UNLIMITED)
+}
+
+/// The layer file of `layer`, with the same renderer capabilities as the layer saved inside a
+/// project, for the file `out` describes.
+pub(crate) fn layer_file_within(layer: &Layer, out: Output<'_>) -> Result<Vec<u8>, String> {
     let mut requires = layer_capabilities(layer);
     if layer.needs_wkt() {
         requires.push("crs-wkt");
     }
-    serde_json::to_vec(&Item { format: FORMAT, requires, value: layer }).map_err(|e| e.to_string())
+    out.json(&Item { format: FORMAT, requires, value: layer })
 }
 
 /// Only executable export options require the capability, not fields in unrelated data.
@@ -1634,6 +1666,13 @@ mod tests {
             use base64::Engine;
             base64::engine::general_purpose::STANDARD.encode(r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 8 4"/>"#)
         };
+        // A profile beside a frame with no section line of its own, so it needs only its own.
+        let profile_layout = {
+            let fixture = Project::from_json(include_str!("../../../schema/fixtures/layout_profile.rgis")).unwrap();
+            let mut layout = serde_json::to_value(&fixture).unwrap()["layouts"][0].clone();
+            layout["elements"][0]["kind"]["MapFrame"]["sections"] = json!([]);
+            layout.to_string()
+        };
         let chart = json!({"kind": "chart"});
         let samples: Vec<(&[&str], &str, Value)> = vec![
             (&["slope-percent"], "raster.function", json!({"function": "slope", "units": "percent"})),
@@ -1658,6 +1697,7 @@ mod tests {
             (&["blank-paper"], "map.basemap", json!({"name": "blank", "color": "#112233"})),
             (&["layout-frame-border"], "layout.update", json!({"element": 1, "border": {}})),
             (&["layout-section"], "layout.update", json!({"element": 1, "section": {"name": "A", "y": 0}})),
+            (&["layout-profile"], "layout.import", json!({"text": profile_layout})),
             (&["layout-text-size"], "layout.update", json!({"element": 1, "textSize": 12})),
             (&["layout-legend-fit"], "layout.update", json!({"element": 1, "fit": "adjustSize"})),
             (&["layout-legend-class-labels"], "layout.update", json!({"element": 1, "classLabels": {"a": {"x": "X"}}})),
