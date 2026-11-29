@@ -14,10 +14,11 @@ use crate::render::rustgis_tiles::address::Reach;
 mod capabilities;
 #[path = "project_label_losses.rs"]
 pub(crate) mod label_losses;
-pub use capabilities::layout_file_bytes;
+pub(crate) use capabilities::{
+    group_file_within, layer_file_within, layout_file_within, map_file_within, model_capabilities, task_capabilities,
+};
 #[cfg(test)]
 pub(crate) use capabilities::{layer_file_bytes, map_file_bytes};
-pub(crate) use capabilities::{layer_file_within, layout_file_within, map_file_within, model_capabilities, task_capabilities};
 
 /// A map export cannot keep runtime-only download reservations, even in a larger project.
 pub(crate) fn ensure_map_imports_complete(map: &Map) -> Result<(), String> {
@@ -96,6 +97,7 @@ pub const CAPABILITIES: &[&str] = &[
     "layout-element-background",
     SIZE_BY_CAPABILITY,
     "picture-markers",
+    crate::cmd::group_file::LAYER_GROUP,
     "graticule-mgrs",
     "graticule-on-top",
     "graticule-color",
@@ -123,6 +125,8 @@ pub const CAPABILITIES: &[&str] = &[
     "layout-legend-fit",
     "layout-legend-class-labels",
     "layout-legend-counts",
+    "layout-legend-subtitle",
+    "layout-legend-nested-sizes",
     "layout-legend-order",
     "layout-scale-bar-details",
     "label-guide",
@@ -132,6 +136,8 @@ pub const CAPABILITIES: &[&str] = &[
     "label-clearance",
     "svg-markers",
     "label-duplicates",
+    "layer-raster-mask",
+    "unique-keep-order",
     "tile-resampling",
     "layout-page-color",
     "layout-text-statistics",
@@ -139,6 +145,9 @@ pub const CAPABILITIES: &[&str] = &[
     "layout-publication-legend",
     "shaded-relief-shadow-softness",
     "shaded-relief-aerial",
+    "shaded-relief-terrain-type",
+    "shaded-relief-flats",
+    "layout-publication-crs",
 ];
 /// An offline area keeping the versions that lost a sync or a Bring Back
 /// (`OfflineArea::conflicts`, #2468): an older reader would save it again without them.

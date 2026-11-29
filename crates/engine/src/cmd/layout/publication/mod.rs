@@ -2,6 +2,8 @@
 
 use super::*;
 
+mod area;
+use area::*;
 mod arrangement;
 pub use arrangement::*;
 mod coverage;
@@ -87,28 +89,35 @@ pub(in crate::cmd::layout) fn publication(s: &mut Session, p: &Value) -> CmdResu
     let (auto, profile) = publication_profile(p)?;
     let (sheet, page_w, page_h) = (profile.sheet, profile.width, profile.height);
     let whole_globe = shows_whole_globe(s.map(), p);
-    let extent = match p.get("extent").filter(|v| !v.is_null()) {
+    // An extent in the map's own system (#3322): `plane` is that rectangle, framed as it is, and
+    // `extent` only says how large it is in degrees.
+    let in_own = match crate::cmd::imagery::crs_param(s, p, "crs")? {
+        Some(crs) => Some(in_map_system(s, p.get("extent"), crs)?),
+        None => None,
+    };
+    let extent = match (in_own, p.get("extent").filter(|v| !v.is_null())) {
+        (Some((size, _)), _) => size,
         // The view; on a globe the whole Earth, as geoprocessing takes it (the globe camera's flat
         // extent means nothing there).
-        None if whole_globe => Extent::new(-180.0, -90.0, 180.0, 90.0),
-        None => {
+        (None, None) if whole_globe => Extent::new(-180.0, -90.0, 180.0, 90.0),
+        (None, None) => {
             let e = crate::cmd::workspace::view_extent(s);
-            Extent::new(e.min_x.max(-180.0), e.min_y.max(-90.0), e.max_x.min(180.0), e.max_y.min(90.0))
-        }
-        Some(v) => {
-            let b: Option<Vec<f64>> =
-                v.as_array().filter(|a| a.len() == 4).and_then(|a| a.iter().map(|x| x.as_f64().filter(|x| x.is_finite())).collect());
-            match b.as_deref() {
-                Some([w, so, e, n]) if w < e && so < n && *w >= -180.0 && *e <= 180.0 && *so >= -90.0 && *n <= 90.0 => {
-                    Extent::new(*w, *so, *e, *n)
-                }
-                _ => return Err("extent is [west, south, east, north] in degrees".into()),
+            let e = Extent::new(e.min_x.max(-180.0), e.min_y.max(-90.0), e.max_x.min(180.0), e.max_y.min(90.0));
+            if !(e.width() > 0.0 && e.height() > 0.0) {
+                return Err("the map's extent isn't known; give extent".into());
             }
+            e
         }
+        (None, Some(v)) => match four_sides(v) {
+            Some([w, so, e, n]) if w < e && so < n && w >= -180.0 && e <= 180.0 && so >= -90.0 && n <= 90.0 => Extent::new(w, so, e, n),
+            _ => return Err("extent is [west, south, east, north] in degrees".into()),
+        },
     };
-    if !(extent.width() > 0.0 && extent.height() > 0.0) {
-        return Err("the map's extent isn't known; give extent".into());
-    }
+    let rectangle = in_own.map(|(_, plane)| plane);
+    // Where the area lies on the map's projection, which shapes the page and the veil: the rectangle
+    // given, or the box around `extent` there. The frame is fitted to `rectangle` where there is
+    // one, else to `extent`; the graticule and the north arrow always go by `extent`.
+    let plane = rectangle.unwrap_or_else(|| projected_extent(s, &extent));
     let one = |k: &str| texts_of(p, k).map(|t| t.map(|t| t.join(" ")).filter(|t| !t.trim().is_empty()));
     let (title, subtitle, note) = (one("title")?, one("subtitle")?, one("note")?);
     let sources = texts_of(p, "sources")?.unwrap_or_default();
@@ -171,7 +180,7 @@ pub(in crate::cmd::layout) fn publication(s: &mut Session, p: &Value) -> CmdResu
     // No orientation asked: the one the area's map comes out larger on, from its extents east to
     // west and north to south on the map's projection and the room the style leaves the map.
     let profile = match &auto {
-        Some(size) if aspect(s, &extent).is_some_and(|a| landscape_suits(a, page_w.min(page_h), page_w.max(page_h), style)) => {
+        Some(size) if aspect(&plane).is_some_and(|a| landscape_suits(a, page_w.min(page_h), page_w.max(page_h), style)) => {
             let id = format!("{size}-landscape");
             PUBLICATION_PROFILES.iter().find(|pr| pr.id == id).unwrap_or(profile)
         }
@@ -313,9 +322,94 @@ pub(in crate::cmd::layout) fn publication(s: &mut Session, p: &Value) -> CmdResu
     // A later pass failing where an earlier one held (its shorter page leaving the texts too
     // little room) settles on the last that held: only the first pass's failure is the request's.
     let (mut held, mut settled) = (0.0f64, false);
-    // The least a panel with headline figures is cut to: a shorter one fails the next pass, and the
-    // sheet would be left uncut.
-    let mut panel_needs = 0.0f64;
+    // A panel's or an editorial column's height from the frame's top down to its locator, and what
+    // a panel's sources and reference take from the map once under it.
+    let mut panel_head = None;
+    // Context around the data (neighbouring borders, the states around in one colour), which the
+    // placement already sets aside, is left out of the legend too, unless "contextInLegend" (#1379).
+    // It is judged again at each other scale the search below draws the map at, as the placement
+    // judges it there, and the legend takes the one at the scale settled on.
+    // Those "legend" already asks to leave out aren't among them, so the warning doesn't offer to
+    // list them; without a legend there are none.
+    let context_at = |map: &rustgis_map::Map, center: Coord, scale: f64, frame: (f64, f64)| {
+        let Some(legend) = legend.as_ref().filter(|_| !context_in_legend) else { return Vec::new() };
+        let mut context = legend_context(map, center, scale, frame);
+        context.retain(|c| !legend.exclude.iter().any(|n| n.eq_ignore_ascii_case(c)));
+        context
+    };
+    // The legend's sizes at a render scale: nothing without one.
+    let legend_sizes = |map: &mut rustgis_map::Map, scale: f64, context: &[String]| match &legend {
+        None => Some([(0.0, 0.0); PUBLICATION_LEGEND_COLUMNS]),
+        Some(legend) => legend.sizes(map, scale, context, legend_pt),
+    };
+    // The room inside the legend's box, round its rows and colorbar.
+    let legend_pad = 2.0;
+    // What the legend of a frame `fw` × `fh` mm shows and the room it asks for, in `column` or over
+    // the map, `map` read for that frame (`reading`: a read still running). The one measure of it:
+    // the placement's, and the check of a sheet's cut.
+    let legend_content =
+        |map: &mut rustgis_map::Map, center: Coord, scale: f64, (fw, fh): (f64, f64), column: Option<Column>, reading: bool| {
+            let mut said = Vec::new();
+            let render_scale = crate::render::layout::frame_render_scale(map, center, scale);
+            let context = context_at(map, center, scale, (fw, fh));
+            let mut sizes = legend_sizes(map, render_scale, &context);
+            let (mut cw, mut ch) = match sizes {
+                Some(sizes) => sizes[0],
+                None => {
+                    // A complete source that can't be read: the export says why; the legend is sized by hand.
+                    said.push("a layer's source couldn't be read through, so the legend has a fixed size; exporting says why".to_string());
+                    (fw * 0.3, fh * 0.25)
+                }
+            };
+            // Of the layers the legend lists, or may list once read (a raster still without its style):
+            // whether one is still reading, and whether a raster's read failed, leaving it no classes to
+            // measure. Those it leaves out, asked or as context, count for neither.
+            let (listed_reading, listed_failed) = legend.as_ref().map_or((false, false), |legend| {
+                let out = legend.left_out(&context);
+                map.layers.iter().filter(|l| map.draws_at(l, render_scale) && !out.iter().any(|n| n.eq_ignore_ascii_case(&l.name))).fold(
+                    (false, false),
+                    |(reading, failed), l| {
+                        let lists = crate::render::layout::legend_lists(l);
+                        let raster = l.raster.as_ref();
+                        (
+                            reading
+                                || raster.is_some_and(|r| r.is_reading() && (lists || r.awaits_style()))
+                                || (lists && l.source.as_ref().is_some_and(|src| src.is_pending())),
+                            failed || (lists && raster.is_some_and(|r| r.error.is_some() && r.data.is_none() && !r.is_reading())),
+                        )
+                    },
+                )
+            });
+            let unread = if reading && listed_reading {
+                Some("the legend's classes aren't known yet (a layer still reading): it has a fixed size to fit by hand")
+            } else if listed_failed {
+                Some("a layer the legend lists couldn't be read, so the legend has a fixed size to fit by hand")
+            } else {
+                None
+            };
+            if let Some(why) = unread {
+                (cw, ch) = (cw.max(fw * 0.3), ch.max(fh * 0.25));
+                sizes = None;
+                said.push(why.into());
+            } else if legend.as_ref().is_some_and(|l| crate::render::layout::tile_legends_pending(map, render_scale, &l.exclude)) {
+                // Not waited for: a slow legend server would hold the command up.
+                (cw, ch) = (cw.max(fw * 0.3), ch.max(fh * 0.25));
+                sizes = None;
+                said.push("a WMS or WMTS layer's legend picture is still loading: the legend has a fixed size to fit by hand".into());
+            }
+            let bar = colorbar_top(map, colorbar).filter(|l| has_color_scale(l)).map(|l| l.name.clone());
+            // The colorbar's title is the raster's name, over the bar. The box is as wide as the title, up
+            // to the legend's cap (in a side column, the column's width, a card's on a page of cards); a
+            // longer title wraps there, each line past the first making the colorbar taller (#2493).
+            let title_room = match column {
+                Some(c) => c.w + if style == Style::Modular { 5.0 * k } else { 0.0 } - 2.0 * legend_pad,
+                None => fw * 0.45 - 2.0 * legend_pad,
+            };
+            let base_w = if sheet { 50.0 * k } else { 40.0 };
+            let bar_w = base_w.max(bar.as_deref().map_or(0.0, crate::render::layout::colorbar_title_width_mm).min(title_room));
+            let bar_measured = bar.as_deref().map_or(COLORBAR_MM, |title| colorbar_mm(title, bar_w.min(title_room)));
+            LegendContent { context, sizes, rows: (cw, ch), bar, base_w, bar_w, bar_measured, said }
+        };
     let warned = warnings.len();
     let (w, h, (fx, fy, fw, fh), column) = loop {
         around.clear();
@@ -605,7 +699,8 @@ pub(in crate::cmd::layout) fn publication(s: &mut Session, p: &Value) -> CmdResu
                                 Broken::from(crate::render::report::wrap_with(&t, iw, width))
                             };
                             let kh = lines.lines.len() as f64 * pitch(pt) + 1.0 * k;
-                            let mut kind = pub_text(lines, pt, accent, true, TextAlign::Left);
+                            let colour = accent_ink(accent, page_colour.unwrap_or(Rgba::rgb(0xFF, 0xFF, 0xFF)), ink);
+                            let mut kind = pub_text(lines, pt, colour, true, TextAlign::Left);
                             // The stored text is in capitals but for its tokens, which the case
                             // covers (#3126). With nothing left to raise, no case: a saved project
                             // asks for none.
@@ -730,12 +825,9 @@ pub(in crate::cmd::layout) fn publication(s: &mut Session, p: &Value) -> CmdResu
                             }
                             y += if i + 1 < headlines.len() { 2.0 * k } else { 3.0 * k };
                         }
-                        if !under && !headlines.is_empty() {
-                            // The height down to here, the 30·k the check below asks for the locator and
-                            // the legend with 1·k to spare (a pass may land 0.5 mm short), and what the
-                            // sources and reference take from the map once under it.
+                        if !under {
                             let moved = foot - footer(&mut Vec::new(), &plain, true, true);
-                            panel_needs = y - top + ip + 31.0 * k + moved;
+                            panel_head = Some((y - top + ip, moved));
                         }
                         // The sources and the reference, stacked up from the panel's foot.
                         let mut yb = panel_bottom - ip;
@@ -829,6 +921,9 @@ pub(in crate::cmd::layout) fn publication(s: &mut Session, p: &Value) -> CmdResu
                                 .push("the column's note leaves the locator and the legend little room under it: shorten the note".into());
                         }
                         let ft = y + 4.0 * k;
+                        // The column over the locator, from the frame's top: none of it moves
+                        // under a cut frame.
+                        panel_head = Some((cy - ft, 0.0));
                         (page_w, page_h, (x0, ft, mw, room(ft, fb)?), Some(Column { x: cx, y: cy, w: cw, h: (fb - cy).max(0.0) }))
                     }
                 }
@@ -865,7 +960,7 @@ pub(in crate::cmd::layout) fn publication(s: &mut Session, p: &Value) -> CmdResu
                 let fh = if page_h > 0.0 {
                     page_h - note_h
                 } else {
-                    let shape = aspect(s, &extent).unwrap_or_else(|| {
+                    let shape = aspect(&plane).unwrap_or_else(|| {
                         warnings.push("the extent's shape on the map's projection isn't known: the figure is 4 wide by 3 tall".into());
                         0.75
                     });
@@ -892,20 +987,68 @@ pub(in crate::cmd::layout) fn publication(s: &mut Session, p: &Value) -> CmdResu
             }
         };
         let (_, _, (_, _, lw, lh), _) = laid;
-        // The frame's height for the area at its width, with a seventh more of its surroundings;
-        // worked out on the first pass (the width doesn't change), aimed at on the others, whose
+        // Worked out on the first pass (the width doesn't change), aimed at on the others, whose
         // footer can grow (a panel's sources move under the map) and so need a pass or two more.
         if passes == 0 {
-            target = (sheet && matches!(style, Style::Panel | Style::Editorial))
-                .then(|| aspect(s, &extent))
+            // The frame's height for the area at its width, with a seventh more of its surroundings.
+            let area = (sheet && matches!(style, Style::Panel | Style::Editorial))
+                .then(|| aspect(&plane))
                 .flatten()
-                .map(|a| (((lw - 2.0 * room_side).max(1.0) * a + 2.0 * room_end) * 1.15).max(40.0 * k).max(panel_needs))
-                // Only a frame clearly too tall is cut.
-                .filter(|n| *n < 0.97 * lh);
+                .map(|a| (((lw - 2.0 * room_side).max(1.0) * a + 2.0 * room_end) * 1.15).max(40.0 * k));
+            // The least a sheet is cut to, with 1·k to spare (a pass may land 0.5 mm short): its
+            // column's texts down to the locator and 30·k for it and the legend (which the panel's
+            // check asks for), or the 40·k the map's frame needs. A shorter frame fails the next
+            // pass and leaves the sheet uncut.
+            let least = panel_head.map_or(0.0, |(head, _)| (head + 31.0 * k).max(41.0 * k));
+            // Only a frame clearly too tall is cut, and one the page can give up with what moves
+            // under the map.
+            target = area.map(|cut| cut.max(least)).filter(|n| *n < 0.97 * lh && *n + moved_under(panel_head) < lh);
         }
         passes += 1;
+        let reached = target.is_none_or(|n| (lh - n).abs() <= 0.5);
         match target {
-            Some(n) if !settled && (lh - n).abs() > 0.5 && passes < 5 => (held, freed) = (freed, (freed + lh - n).max(0.0)),
+            Some(n) if !settled && !reached && passes < 5 => {
+                // The first cut's frame also loses what moves under the map; the later ones have
+                // given it back already.
+                let moving = if freed > 0.0 { 0.0 } else { moved_under(panel_head) };
+                (held, freed) = (freed, (freed + lh - n - moving).max(0.0));
+            }
+            // A cut is taken only with the legend whole in the column the frame leaves: else the
+            // sheet is cut less, or, with no pass or no cut left for that, not at all.
+            _ if freed > 0.0 => {
+                // The height the frame must grow to for its legend: none when the column holds it.
+                let short = laid.3.filter(|_| legend.is_some() || colorbar).and_then(|c| {
+                    let inner = inner_frame((lw, lh), (room_side, room_end));
+                    let (center, scale) = fit_frame(s.map(), &extent, rectangle.as_ref(), whole_globe, inner)?;
+                    // Read on a copy: the session's map is only changed after the last refusal.
+                    let mut map = s.map().clone();
+                    let at = crate::render::layout::frame_render_scale(&map, center, scale);
+                    let reading = sync_to_frame(&mut map, center, scale, (lw, lh), at);
+                    let content = legend_content(&mut map, center, scale, (lw, lh), Some(c), reading);
+                    // A legend of unknown size gets a fixed one, which no cut is raised for: said.
+                    if !content.said.is_empty() {
+                        return None;
+                    }
+                    let count = locators.len() as f64;
+                    let under = if locators.is_empty() { 0.0 } else { column_side(c, count, k) + 3.0 * k };
+                    if column_holds(&content, c.w, c.h - under, legend_pad) {
+                        return None;
+                    }
+                    let need = (content.column_height() + 2.0 * legend_pad).max(MIN_LEGEND_MM);
+                    // The locator shrinks to 0.45 of the column before the legend under it does.
+                    let full = column_side(Column { h: f64::INFINITY, ..c }, count.max(1.0), k);
+                    let tall = if locators.is_empty() { need } else { ((3.0 * k + need) / 0.55).min(full + 3.0 * k + need) };
+                    Some(lh - c.h + tall + 1.0 * k)
+                });
+                let uncut = lh + freed + moved_under(panel_head);
+                match short {
+                    None => break laid,
+                    Some(n) if !settled && passes < 5 && n < 0.97 * uncut && freed + lh > n => {
+                        (target, held, freed) = (Some(n), freed, freed + lh - n);
+                    }
+                    Some(_) => (freed, settled) = (0.0, true),
+                }
+            }
             _ => break laid,
         }
     };
@@ -925,26 +1068,16 @@ pub(in crate::cmd::layout) fn publication(s: &mut Session, p: &Value) -> CmdResu
     if fw - strip_w < fw / 2.0 || fh - strip_h < fh / 2.0 {
         warnings.push("the frame is too small to keep its grid's labels off the map's edges: they may cover them".into());
     }
-    let (inner_w, inner_h) = ((fw - strip_w).max(fw / 2.0), (fh - strip_h).max(fh / 2.0));
-    let (center, scale) = if whole_globe {
-        // The globe seen whole fills the frame, centred where the view looks (#2337): fitting the
-        // whole Earth's flat footprint instead drew it a fraction of the frame, around 0°, 0°.
-        // Its size at a scale is the same at any latitude, so it is worked out on the equator,
-        // where the probe stays within the camera's resolutions.
-        let view = s.map().center_lonlat();
-        let scale = round_scale(globe_scale(s.map(), Coord::new(view.x, 0.0), inner_w.min(inner_h) * WHOLE_GLOBE_FILL));
-        let center = drawable_globe_center(s.map(), view, scale);
-        if center != view {
-            warnings.push(format!(
-                "the globe is centred at {:.1}° rather than the view's {:.1}° of latitude: nearer the pole, the frame can't draw it small enough to fit",
-                center.y, view.y
-            ));
-        }
-        (center, scale)
-    } else {
-        fit_scale(s.map(), &extent, inner_w, inner_h).ok_or("the extent can't be drawn on the map's projection")?
-    };
-    let scale = round_scale(scale);
+    let (inner_w, inner_h) = inner_frame((fw, fh), (room_side, room_end));
+    let (center, scale) = fit_frame(s.map(), &extent, rectangle.as_ref(), whole_globe, (inner_w, inner_h))
+        .ok_or("the extent can't be drawn on the map's projection")?;
+    if whole_globe && center != s.map().center_lonlat() {
+        warnings.push(format!(
+            "the globe is centred at {:.1}° rather than the view's {:.1}° of latitude: nearer the pole, the frame can't draw it small enough to fit",
+            center.y,
+            s.map().center_lonlat().y
+        ));
+    }
     // A name given past the limit is refused, as layout.new refuses it, not cut (#2639).
     let given = crate::cmd::within("name", "a layout's name", ps(p, "name").unwrap_or("Publication").trim(), crate::cmd::MAX_NAME)?;
     let (name, name_cut) = unique_name(s, "New Publication Layout", "the name given", &given);
@@ -1003,10 +1136,7 @@ pub(in crate::cmd::layout) fn publication(s: &mut Session, p: &Value) -> CmdResu
     // Two locators sit side by side, each `side` square.
     let (locator_count, locator_gap) = (locators.len().max(1) as f64, 3.0 * k);
     let side = match column {
-        // In a column, its width (shared by two) up to an A4 portrait column's (a landscape
-        // sheet's wider column doesn't make it larger), leaving the legend most of the height
-        // under it.
-        Some(c) => ((c.w - (locator_count - 1.0) * locator_gap) / locator_count).min(52.0 * k).min(0.45 * c.h).max(0.0),
+        Some(c) => column_side(c, locator_count, k),
         None if sheet => (0.24 * fw.min(fh)).clamp(25.0 * k, 70.0 * k),
         None => (0.3 * fw.min(fh)).clamp(18.0, 45.0),
     };
@@ -1162,82 +1292,13 @@ pub(in crate::cmd::layout) fn publication(s: &mut Session, p: &Value) -> CmdResu
     // classes can't be known: the legend gets a fixed size, to fit by hand. Nothing drawn in the
     // frame, no legend.
     let render_scale = crate::render::layout::frame_render_scale(s.map(), center, scale);
-    let view = crate::render::View {
-        width: fw * rustgis_map::layout::PT_PER_MM,
-        height: fh * rustgis_map::layout::PT_PER_MM,
-        pixels_per_point: 1.0,
-        camera: rustgis_map::layout::frame_camera(s.map(), center, scale, 0.0, 0.0),
-        sky: false,
-    };
-    let lonlat = crate::render::view_lonlat(s.map(), &view);
-    let own = crate::render::view_own(s.map(), &view);
-    let reading = s.map_mut().sync_sources_in(&lonlat, own.as_ref(), render_scale, true, &rustgis_data::query::Env::default());
-    // Context around the data (neighbouring borders, the states around in one colour), which the
-    // placement already sets aside, is left out of the legend too, unless "contextInLegend" (#1379).
-    // It is judged again at each other scale the search below draws the map at, as the placement
-    // judges it there, and the legend takes the one at the scale settled on.
-    // Those "legend" already asks to leave out aren't among them, so the warning doesn't offer to
-    // list them; without a legend there are none.
-    let context_at = |s: &Session, center: Coord, scale: f64| {
-        let Some(legend) = legend.as_ref().filter(|_| !context_in_legend) else { return Vec::new() };
-        let mut context = legend_context(s.map(), center, scale, (fw, fh));
-        context.retain(|c| !legend.exclude.iter().any(|n| n.eq_ignore_ascii_case(c)));
-        context
-    };
-    // The legend's sizes at a render scale: nothing without one.
-    let legend_sizes = |s: &mut Session, scale: f64, context: &[String]| match &legend {
-        None => Some([(0.0, 0.0); PUBLICATION_LEGEND_COLUMNS]),
-        Some(legend) => legend.sizes(s.map_mut(), scale, context, legend_pt),
-    };
+    let reading = sync_to_frame(s.map_mut(), center, scale, (fw, fh), render_scale);
     // Whether a legend picture still loading keeps its size at a render scale unknown.
     let pictures_pending =
         |s: &Session, scale: f64| legend.as_ref().is_some_and(|l| crate::render::layout::tile_legends_pending(s.map(), scale, &l.exclude));
-    let mut context = context_at(s, center, scale);
-    let mut sizes = legend_sizes(s, render_scale, &context);
-    let (mut cw, mut ch) = match sizes {
-        Some(sizes) => sizes[0],
-        None => {
-            // A complete source that can't be read: the export says why; the legend is sized by hand.
-            warnings.push("a layer's source couldn't be read through, so the legend has a fixed size; exporting says why".into());
-            (fw * 0.3, fh * 0.25)
-        }
-    };
-    // Of the layers the legend lists, or may list once read (a raster still without its style):
-    // whether one is still reading, and whether a raster's read failed, leaving it no classes to
-    // measure. Those it leaves out, asked or as context, count for neither.
-    let (listed_reading, listed_failed) = legend.as_ref().map_or((false, false), |legend| {
-        let out = legend.left_out(&context);
-        s.map().layers.iter().filter(|l| s.map().draws_at(l, render_scale) && !out.iter().any(|n| n.eq_ignore_ascii_case(&l.name))).fold(
-            (false, false),
-            |(reading, failed), l| {
-                let lists = crate::render::layout::legend_lists(l);
-                let raster = l.raster.as_ref();
-                (
-                    reading
-                        || raster.is_some_and(|r| r.is_reading() && (lists || r.awaits_style()))
-                        || (lists && l.source.as_ref().is_some_and(|src| src.is_pending())),
-                    failed || (lists && raster.is_some_and(|r| r.error.is_some() && r.data.is_none() && !r.is_reading())),
-                )
-            },
-        )
-    });
-    let unread = if reading && listed_reading {
-        Some("the legend's classes aren't known yet (a layer still reading): it has a fixed size to fit by hand")
-    } else if listed_failed {
-        Some("a layer the legend lists couldn't be read, so the legend has a fixed size to fit by hand")
-    } else {
-        None
-    };
-    if let Some(why) = unread {
-        (cw, ch) = (cw.max(fw * 0.3), ch.max(fh * 0.25));
-        sizes = None;
-        warnings.push(why.into());
-    } else if pictures_pending(s, render_scale) {
-        // Not waited for: a slow legend server would hold the command up.
-        (cw, ch) = (cw.max(fw * 0.3), ch.max(fh * 0.25));
-        sizes = None;
-        warnings.push("a WMS or WMTS layer's legend picture is still loading: the legend has a fixed size to fit by hand".into());
-    }
+    let LegendContent { mut context, mut sizes, rows: (mut cw, mut ch), bar, base_w, bar_w, bar_measured, said } =
+        legend_content(s.map_mut(), center, scale, (fw, fh), column, reading);
+    warnings.extend(said);
     // A scale bar given a larger text than the sheet's gets the height for it.
     let text_growth = match &scale_kind {
         Some(ElementKind::ScaleBar { text_size, .. }) => (text_size / bar_pt).max(1.0),
@@ -1262,7 +1323,7 @@ pub(in crate::cmd::layout) fn publication(s: &mut Session, p: &Value) -> CmdResu
     let ground_per_pt = |s: &Session, center: Coord, scale: f64| {
         s.map().ground_res_at(&rustgis_map::layout::frame_camera(s.map(), center, scale, 0.0, 0.0))
     };
-    let pad = 2.0;
+    let pad = legend_pad;
     // The surrounds to place: what each is and its size (the arrangement gives its corner).
     let mut surrounds: Vec<(Surround, f64, f64)> = Vec::new();
     if !locator_maps.is_empty() && column.is_none() {
@@ -1286,10 +1347,8 @@ pub(in crate::cmd::layout) fn publication(s: &mut Session, p: &Value) -> CmdResu
     // "none"` leaves it out, and its room in the box with it (#1680).
     // One on top whose pixels aren't read yet has no scale to show: no colorbar, rather than the
     // scale of a raster under it under its name.
-    let top_raster = colorbar.then(|| rustgis_map::layout::colorbar_layer(s.map(), None)).flatten();
-    let scaled = |l: &&rustgis_map::Layer| l.raster.as_ref().is_some_and(|r| rustgis_map::layout::color_scale(r).is_some());
-    let bar = top_raster.filter(scaled).map(|l| l.name.clone());
-    if let Some(l) = top_raster.filter(|l| !scaled(l)) {
+    let top_raster = colorbar_top(s.map(), colorbar);
+    if let Some(l) = top_raster.filter(|l| !has_color_scale(l)) {
         let why = if l.raster.as_ref().is_some_and(|r| r.error.is_some()) { "couldn't be read" } else { "is still reading" };
         warnings.push(format!(
             "{} {why}, so its colour scale isn't known and the layout has no colorbar for it; add one with layout.addElement once it has read",
@@ -1306,16 +1365,6 @@ pub(in crate::cmd::layout) fn publication(s: &mut Session, p: &Value) -> CmdResu
     // under it one as wide.
     let card = style == Style::Modular && column.is_some();
     let (card_r, card_pad) = (3.0 * k, 2.5 * k);
-    // The colorbar's title is the raster's name, over the bar. The box is as wide as the title, up
-    // to the legend's cap (in a side column, the column's width); a longer title wraps there, each
-    // line past the first making the colorbar taller (#2493).
-    let title_room = match column {
-        Some(c) => c.w + if card { 2.0 * card_pad } else { 0.0 } - 2.0 * pad,
-        None => fw * 0.45 - 2.0 * pad,
-    };
-    let base_w = if sheet { 50.0 * k } else { 40.0 };
-    let bar_w = base_w.max(bar.as_deref().map_or(0.0, crate::render::layout::colorbar_title_width_mm).min(title_room));
-    let bar_measured = bar.as_deref().map_or(COLORBAR_MM, |title| colorbar_mm(title, bar_w.min(title_room)));
     let bar_gap = if ch > 0.0 { 2.0 } else { 0.0 };
     // Over the map the box is never placed taller than 60% of the frame, so the title's lines
     // count only up to that, less the rows of the legend beside them (a colorbar's own height, as
@@ -1413,13 +1462,12 @@ pub(in crate::cmd::layout) fn publication(s: &mut Session, p: &Value) -> CmdResu
     if let Some(known) = sizes.filter(|_| column.is_none() && content_h > 0.0) {
         let need = |room: (f64, f64)| known.iter().position(|size| whole(*size).0 <= room.0 && whole(*size).1 <= room.1);
         let flat = s.map().flat();
-        let asked = projected_extent(s, &extent);
-        let at = flat.forward_checked(center).filter(|_| !asked.is_empty());
+        let at = flat.forward_checked(center).filter(|_| !plane.is_empty());
         if let Some(at) = at.filter(|_| coverage.as_ref().is_some_and(|c| need(free_room(c)).is_none())) {
             let (centred, asked_scale) = (center, scale);
             let continuous = coverage.as_ref().is_some_and(|(gw, gh, cells)| {
-                let mm = 1000.0 * flat.ground_per_unit(asked.center()) * s.map().body().ratio() / asked_scale;
-                let (half_w, half_h) = (asked.width() * mm / 2.0, asked.height() * mm / 2.0);
+                let mm = 1000.0 * flat.ground_per_unit(plane.center()) * s.map().body().ratio() / asked_scale;
+                let (half_w, half_h) = (plane.width() * mm / 2.0, plane.height() * mm / 2.0);
                 let (gw, gh) = (*gw as usize, *gh as usize);
                 let (mut inside, mut inside_drawn, mut outside, mut outside_drawn) = (0usize, 0usize, 0usize, 0usize);
                 for (i, drawn) in cells.iter().enumerate() {
@@ -1457,10 +1505,10 @@ pub(in crate::cmd::layout) fn publication(s: &mut Session, p: &Value) -> CmdResu
             // A figure keeps its scale: its size is fixed, and a smaller scale costs it the most.
             for (factor, veil) in passes.into_iter().filter(|(factor, veil)| (!*veil || continuous) && (*factor == 1.0 || sheet)) {
                 let tried = if factor == 1.0 { asked_scale } else { round_scale(asked_scale * factor) };
-                let mm = 1000.0 * flat.ground_per_unit(asked.center()) * s.map().body().ratio() / tried;
+                let mm = 1000.0 * flat.ground_per_unit(plane.center()) * s.map().body().ratio() / tried;
                 // How far the extent, centred, can go each way and stay inside that side's margin
                 // (a figure labels only its left and bottom edges, so they differ).
-                let (half_w, half_h) = (asked.width() * mm / 2.0, asked.height() * mm / 2.0);
+                let (half_w, half_h) = (plane.width() * mm / 2.0, plane.height() * mm / 2.0);
                 let to = |margin: f64, half_frame: f64, half_extent: f64| (half_frame - margin - half_extent).max(0.0);
                 let (to_left, to_right) = (to(left, fw / 2.0, half_w), to(right, fw / 2.0, half_w));
                 let (to_top, to_bottom) = (to(top, fh / 2.0, half_h), to(bottom, fh / 2.0, half_h));
@@ -1486,7 +1534,7 @@ pub(in crate::cmd::layout) fn publication(s: &mut Session, p: &Value) -> CmdResu
                     let own = crate::render::view_own(s.map(), &view);
                     let reading =
                         s.map_mut().sync_sources_in(&lonlat, own.as_ref(), render_scale, true, &rustgis_data::query::Env::default());
-                    let here_context = if tried == asked_scale { context.clone() } else { context_at(s, centred, tried) };
+                    let here_context = if tried == asked_scale { context.clone() } else { context_at(s.map(), centred, tried, (fw, fh)) };
                     let here = if reading || (tried != asked_scale && pictures_pending(s, render_scale)) {
                         unknown_at.get_or_insert(tried);
                         None
@@ -1495,7 +1543,7 @@ pub(in crate::cmd::layout) fn publication(s: &mut Session, p: &Value) -> CmdResu
                     } else {
                         // A legend that can't be measured there (a source that can't be read
                         // through) leaves that scale untried too, which is said.
-                        let measured = legend_sizes(s, render_scale, &here_context);
+                        let measured = legend_sizes(s.map_mut(), render_scale, &here_context);
                         if measured.is_none() {
                             unknown_at.get_or_insert(tried);
                         }
@@ -1555,12 +1603,12 @@ pub(in crate::cmd::layout) fn publication(s: &mut Session, p: &Value) -> CmdResu
                     // its middle while that scale moves a corner of it one cell of the coverage grid
                     // at most, which the cut is exact to anyway; past that, it is drawn on its own
                     // (what is context then judged on itself, for the legend too), once.
-                    let here_mm = mm * flat.ground_per_unit(Coord::new(cx, cy)) / flat.ground_per_unit(asked.center());
+                    let here_mm = mm * flat.ground_per_unit(Coord::new(cx, cy)) / flat.ground_per_unit(plane.center());
                     let clip = (
-                        fx + fw / 2.0 + (asked.min_x - cx) * here_mm,
-                        fy + fh / 2.0 - (asked.max_y - cy) * here_mm,
-                        asked.width() * here_mm,
-                        asked.height() * here_mm,
+                        fx + fw / 2.0 + (plane.min_x - cx) * here_mm,
+                        fy + fh / 2.0 - (plane.max_y - cy) * here_mm,
+                        plane.width() * here_mm,
+                        plane.height() * here_mm,
                     );
                     let kept_whole = clip.0 >= fx + left - 0.5
                         && clip.1 >= fy + top - 0.5
@@ -1576,12 +1624,12 @@ pub(in crate::cmd::layout) fn publication(s: &mut Session, p: &Value) -> CmdResu
                         (own.clone(), *own_sizes, own_context.clone())
                     } else {
                         let Some(own) = crate::render::layout::frame_coverage(s.map_mut(), there, tried, fw, fh, 384) else { continue };
-                        let own_context = context_at(s, there, tried);
+                        let own_context = context_at(s.map(), there, tried, (fw, fh));
                         let own_sizes = if own_context == *here_context {
                             *here
                         } else {
                             let at_there = crate::render::layout::frame_render_scale(s.map(), there, tried);
-                            let measured = legend_sizes(s, at_there, &own_context);
+                            let measured = legend_sizes(s.map_mut(), at_there, &own_context);
                             // A legend that can't be measured there leaves that move untried, which is
                             // said, as at a scale.
                             let Some(measured) = measured else {
@@ -2039,6 +2087,8 @@ pub(in crate::cmd::layout) fn publication(s: &mut Session, p: &Value) -> CmdResu
                     show_layer_names: LayerNames::Shown,
                     class_labels: Default::default(),
                     show_counts: Default::default(),
+                    subtitle: Default::default(),
+                    sizes: Default::default(),
                 },
             );
         }
@@ -2144,6 +2194,113 @@ pub(in crate::cmd::layout) fn publication(s: &mut Session, p: &Value) -> CmdResu
     Ok(
         json!({"layout": i, "name": name, "profile": profile.id, "page": [w, h], "scale": scale, "grid": step, "locator": locator, "style": style.code(), "arrangement": arrangement_used, "legendColumns": legend.as_ref().map(|_| legend_cols), "mapShift": [map_shift.0, map_shift.1], "veiled": veiled.is_some(), "legendBox": legend_rect.is_some() && !legend_bare, "elements": elements, "moved": moved, "coverage": coverage_written, "warnings": warnings}),
     )
+}
+
+/// What a publication's legend shows on a frame, and the room it asks for.
+struct LegendContent {
+    context: Vec<String>,
+    /// Its rows' sizes in one to the most columns; none where it takes a fixed size.
+    sizes: Option<[(f64, f64); PUBLICATION_LEGEND_COLUMNS]>,
+    rows: (f64, f64),
+    /// The raster the colorbar under the rows is of.
+    bar: Option<String>,
+    base_w: f64,
+    bar_w: f64,
+    bar_measured: f64,
+    /// Why its size is a fixed one rather than its rows'.
+    said: Vec<String>,
+}
+
+impl LegendContent {
+    /// The height of its rows and colorbar in a side column, which takes the colorbar's whole.
+    fn column_height(&self) -> f64 {
+        let gap = if self.rows.1 > 0.0 { 2.0 } else { 0.0 };
+        self.rows.1 + if self.bar.is_some() { self.bar_measured + gap } else { 0.0 }
+    }
+}
+
+/// The room of a frame `w` × `h` mm inside its grid's label strips, `side` and `end` mm along each
+/// of its sides and ends, half the frame at the least.
+fn inner_frame((w, h): (f64, f64), (side, end): (f64, f64)) -> (f64, f64) {
+    ((w - 2.0 * side).max(w / 2.0), (h - 2.0 * end).max(h / 2.0))
+}
+
+/// What a panel's frame loses to the sources and reference once they move under the map.
+fn moved_under(panel_head: Option<(f64, f64)>) -> f64 {
+    panel_head.map_or(0.0, |(_, moved)| moved)
+}
+
+/// A side column's locator, `count` of them sharing its width up to an A4 portrait column's (a
+/// landscape sheet's wider column doesn't make it larger), leaving the legend most of the height
+/// under it.
+fn column_side(c: Column, count: f64, k: f64) -> f64 {
+    ((c.w - (count - 1.0) * 3.0 * k) / count).min(52.0 * k).min(0.45 * c.h).max(0.0)
+}
+
+/// Whether the legend's box in a side column `w` wide, `room` mm tall at most, holds `content`'s
+/// rows and colorbar: what the placement then draws whole there.
+fn column_holds(content: &LegendContent, w: f64, room: f64, pad: f64) -> bool {
+    let height = content.column_height();
+    if height <= 0.0 {
+        return true;
+    }
+    let (cw, ch) = content.rows;
+    let gap = if ch > 0.0 { 2.0 } else { 0.0 };
+    let (iw, ih) = (w - 2.0 * pad, (height + 2.0 * pad).min(room) - 2.0 * pad);
+    let need = content.bar.as_deref().map_or(0.0, |title| colorbar_mm(title, iw));
+    let fit = colorbar_fit(need, ih, ch + gap, false);
+    let rows = (ih - fit - if content.bar.is_some() { gap } else { 0.0 }).max(0.0);
+    room >= MIN_LEGEND_MM && !overflows((cw, ch), (iw, rows)).1 && need <= fit + LEGEND_FIT_MM
+}
+
+/// The topmost visible raster a colorbar may be of, none where none is asked for.
+fn colorbar_top(map: &rustgis_map::Map, colorbar: bool) -> Option<&rustgis_map::Layer> {
+    colorbar.then(|| rustgis_map::layout::colorbar_layer(map, None)).flatten()
+}
+
+fn has_color_scale(l: &rustgis_map::Layer) -> bool {
+    l.raster.as_ref().is_some_and(|r| rustgis_map::layout::color_scale(r).is_some())
+}
+
+/// The centre and scale of a frame of `map` with `inner` mm (width, height) inside its grid's label
+/// strips: `rectangle` (in the map's coordinates) or else `extent` fitted in it, or the whole globe
+/// filling it, centred where the view looks.
+fn fit_frame(
+    map: &rustgis_map::Map,
+    extent: &Extent,
+    rectangle: Option<&Extent>,
+    whole_globe: bool,
+    (w, h): (f64, f64),
+) -> Option<(Coord, f64)> {
+    if !whole_globe {
+        let fitted = match rectangle {
+            Some(plane) => rustgis_map::layout::fit_scale_plane(map, plane, w, h),
+            None => fit_scale(map, extent, w, h),
+        };
+        return fitted.map(|(center, scale)| (center, round_scale(scale)));
+    }
+    // The globe seen whole fills the frame, centred where the view looks (#2337): fitting the
+    // whole Earth's flat footprint instead drew it a fraction of the frame, around 0°, 0°.
+    // Its size at a scale is the same at any latitude, so it is worked out on the equator,
+    // where the probe stays within the camera's resolutions.
+    let view = map.center_lonlat();
+    let scale = round_scale(globe_scale(map, Coord::new(view.x, 0.0), w.min(h) * WHOLE_GLOBE_FILL));
+    Some((drawable_globe_center(map, view, scale), scale))
+}
+
+/// Reads `map`'s streamed layers as a frame `size` (mm) at 1:`scale` around `center` draws them,
+/// waiting for them as an export does; whether a read is still running.
+fn sync_to_frame(map: &mut rustgis_map::Map, center: Coord, scale: f64, (w, h): (f64, f64), render_scale: f64) -> bool {
+    let view = crate::render::View {
+        width: w * rustgis_map::layout::PT_PER_MM,
+        height: h * rustgis_map::layout::PT_PER_MM,
+        pixels_per_point: 1.0,
+        camera: rustgis_map::layout::frame_camera(map, center, scale, 0.0, 0.0),
+        sky: false,
+    };
+    let lonlat = crate::render::view_lonlat(map, &view);
+    let own = crate::render::view_own(map, &view);
+    map.sync_sources_in(&lonlat, own.as_ref(), render_scale, true, &rustgis_data::query::Env::default())
 }
 
 /// Whether the publication gives the top shown raster with a colour scale a colorbar: `"auto"` (the

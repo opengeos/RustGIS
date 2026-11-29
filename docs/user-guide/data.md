@@ -1733,6 +1733,19 @@ stretch, and an opaque black cell still counts. The alpha band's own statistics 
 alpha with a value, see-through ones included.
 **Change Detection** gives no-data where either image is see-through.
 
+When **Shaded Relief** is applied, or moved to another band, it posts a notice if the band's lowest
+or highest value lies outside −500 to 9,000. The notice gives those two extremes, not each such
+value. They come from the band's statistics, which leave out a no-data the file declares, so only
+the values it doesn't declare are named. On a layer held as an overview of its file, such as a
+large cloud-optimised GeoTIFF, they are the overview's unless the file stores its own, so a lone
+cell of such a value may not show in them; Check DEM runs on the same cells and says when they are
+an overview's. The values named may be real depths, as in a bathymetry such as GEBCO, which are
+drawn as they are, or a no-data the file doesn't declare, such as −32768, which the relief draws as
+cliffs. Check DEM (`checkDem`, see [Checking an elevation
+model](analysis.md#checking-an-elevation-model)) finds where they are, and `raster.mask` hides
+those that aren't terrain. A change of the relief's light, such as its azimuth or shadow, posts no
+notice again.
+
 **Cast shadows**, on a Shaded Relief layer (`raster.symbology` `"shadow"`, 0 to 1), darkens the
 slopes the terrain hides from the sun as well as those facing away from it: a valley behind a ridge
 is in shadow, with a soft edge. Only the direct light is darkened: a slope in full shadow keeps the
@@ -1827,6 +1840,34 @@ the plains out. Set the stretch to the map's own heights, or the low end may be 
 pit. A layout's colour bar shows the haze but not the lowered contrast, which is the shading's. A
 value outside 0 to 1 is refused; `"aerial": null` or 0 removes it. It is saved with the project
 only when set.
+
+**Terrain type**, on a Shaded Relief layer (`raster.symbology` `"terrain"`, -1 to 1), changes how
+the sun lights gentle and steep slopes, so one setting suits a plain or a mountain range. Above 0,
+gentle slopes are lit as if steeper and slopes steeper than 30° as if gentler: low hills and
+shallow valleys show, while the mountains keep their tones. Below 0, steep ground is stressed and
+gentle ground calmed. Slopes of 30° are lit the same at any setting, and the direction a slope
+faces never changes. With `g` a cell's gradient (the tangent of its own slope, before the Z
+factor) and `g₀ = tan 30°`, the sun lights it as if its gradient were `g₀ × (g / g₀)^p`, with
+`p = 1 − 0.5 × terrain`; a slope is made at most 8 times steeper. Only the sun's light uses it:
+cast shadows, sky visibility, the fill light and the rock tint keep the ground's own slope, and a
+layout's colour bar, which shows flat ground, is the same at any setting. 0, the default, draws
+the relief as before; about 0.6 is a good start for a plateau or a plain with low hills. A value
+outside -1 to 1 is refused; `"terrain": null` or 0 removes it. It is saved with the project only
+when set.
+
+**Flat-area detail**, on a Shaded Relief layer (`raster.symbology` `"flats"`, an amount from 0 to
+1), brings out the landforms of flat ground, which the light draws as one even tone: levees,
+terraces, abandoned channels and shallow valleys on a plain or a plateau. Each cell is compared
+with the mean height of the cells within **Flat-area size** cells around it (6 by default, 1 to
+32): a cell standing above it is lit brighter, one sunk below it darker, by 40 levels of 255 for
+each unit of height (a metre in a DEM in metres), at most 80, times the amount. Only ground
+flatter than 4° changes, fading out as its own slope nears 4°, so hills and mountains keep their
+light. A wider size picks out wider landforms: about 3 for small ones, 6 for a 90 m DEM's
+plateau. It is best on a terrain model: on a surface model (Copernicus, SRTM), forest edges,
+fields, roads and embankments are heights too and show up as relief. In a script, `"flats":
+{"amount": 0.8, "size": 6}` sets it, an object's missing keys keep the current values (or 1
+and 6), and `false`, `null` or an amount of 0 removes it; an amount outside 0 to 1 or a size that
+isn't a whole number from 1 to 32 is refused. It is saved with the project only when set.
 
 With **Resampling** set to bilinear, a Shaded Relief layer's light (its hillshade, cast shadows,
 sky visibility and fill light) and its rock tint are blended between the cells' centres, as its
@@ -2001,6 +2042,7 @@ RustGIS saves pieces of a project as files you can share and reuse:
 | --- | --- | --- | --- |
 | Map file (a map with its data) | `.rgismap` | Publish › Save As › Map File | Command Search (`map.import`), or drop it on the window |
 | Layer file (a layer with its symbology) | `.rgislyr` | Publish › Save As › Layer File | Add Data |
+| Layer file of a group (the group, its subgroups and their layers) | `.rgislyr` | Save Group File… in the group's menu in the Layers pane | Add Data, Add Layer File, or drop it on the window |
 | Styles (saved symbology) | `.rgisstyle` | Style › Styles › New Style, then Publish › Save As › Style Items | Style › Styles › Add Style File |
 | [Color ramps](cartography.md#custom-color-ramps) | `.rgisramp` (also reads QGIS `.xml`/`.qml`, GDAL color `.txt` and GMT `.cpt`) | Publish › Save As › Color Ramps, or by hand | Style › Styles › Add Color Ramp File |
 | Project template (the setup without features) | `.rgistemplate` | Publish › Save As, or Command Search (`project.saveTemplate`) | Command Search (`project.fromTemplate`) |
@@ -2022,6 +2064,15 @@ layer file, map file or project. Data › Layer Templates adds empty layers with
 (places, routes, areas, observations…) to draw into. Add Folder connects a folder to the Browser,
 which also lists the project's layouts, styles and tasks. A task's steps each run a command; New Task
 From History turns the geoprocessing history into a task you can replay.
+
+A layer file of a group is for a base shared by many maps (towns, roads, rivers, boundaries):
+the layers are saved as a layer file saves one, features inside and local rasters embedded within
+one budget for the whole file (a package's), and the layers left linked to files outside it are
+named. Added, the groups come in nested as saved, with their visibility, transparency,
+visibility ranges and folding, at the top of the map in one undo step; a name the map has gets
+" copy", as when pasting. They are copies: later changes to the file don't reach the project.
+Scripts use `layer.save` with `"group"` and `layer.addLayerFile` (`"group"` or `"to"` place it
+elsewhere).
 
 Saved projects, templates, map and layer files, and packages remove recognized credentials from
 supported addresses and recognized executable parameters. The open project keeps its credentials. Removal

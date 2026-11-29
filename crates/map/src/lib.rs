@@ -230,6 +230,10 @@ pub struct Layer {
     /// A polygon layer (by name) outside whose shapes this layer is hidden.
     #[serde(default)]
     pub mask: Option<String>,
+    /// A raster whose values say where this layer shows (#3147); `layer.mask` sets this or
+    /// `mask`, never both.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub raster_mask: Option<effects::ValueMask>,
     /// Scale-dependent feature filters.
     #[serde(default)]
     pub display_filters: Vec<effects::DisplayFilter>,
@@ -432,6 +436,7 @@ impl Layer {
             graphics: _,
             blend: _,
             mask: _,
+            raster_mask: _,
             display_filters: _,
             aggregation: _,
             extrusion: _,
@@ -685,6 +690,7 @@ impl Layer {
             graphics: false,
             blend: effects::Blend::Normal,
             mask: None,
+            raster_mask: None,
             display_filters: Vec::new(),
             aggregation: None,
             extrusion: None,
@@ -4085,6 +4091,7 @@ impl Layer {
             graphics: _,
             blend: _,
             mask: _,
+            raster_mask: _,
             display_filters: _,
             aggregation: _,
             extrusion: _,
@@ -4918,6 +4925,7 @@ mod tests {
             class_fills: Default::default(),
             other_fills: Vec::new(),
             expression: None,
+            keep_order: false,
         };
         let back: Layer = serde_json::from_str(&serde_json::to_string(&l).unwrap()).unwrap();
         let Renderer::Unique { class_strokes, other_strokes, .. } = &back.renderer else { panic!("unique renderer expected") };
@@ -5937,6 +5945,7 @@ mod tests {
             class_fills: Default::default(),
             other_fills: Vec::new(),
             expression: None,
+            keep_order: false,
         };
         let labels = |l: &Layer, scale| l.shown_legend(scale).map(|v| v.into_iter().map(|e| e.label).collect::<Vec<_>>());
         assert_eq!(labels(l, 1e6), Some(vec!["1".to_string(), "2".to_string()]), "no 9, no <all other values>");
