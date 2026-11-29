@@ -934,10 +934,18 @@ fn resolve_plain(base: &str, href: &str, limit: usize, schemes: bool) -> Option<
     if href.is_empty() || href.len() > limit || href.chars().any(char::is_control) {
         return None;
     }
-    if href.contains("://") || (schemes && has_scheme(href)) {
+    // A document's address is absolute only by its own leading scheme: another address inside its
+    // query (`download?url=https://…`) does not make it one. An item's link keeps the older test.
+    let absolute = if schemes { has_scheme(href) } else { href.contains("://") };
+    if absolute {
         return Some(href.to_string());
     }
     let (scheme, rest) = base.split_once("://")?;
+    // A reference of only a query or a fragment keeps the base's own path (RFC 3986 §5.2.2).
+    if href.starts_with('?') || href.starts_with('#') {
+        let cut: &[char] = if href.starts_with('?') { &['?', '#'] } else { &['#'] };
+        return Some(format!("{}{href}", base.split(cut).next().unwrap_or(base)));
+    }
     let host_end = rest.find('/').unwrap_or(rest.len());
     let origin = format!("{scheme}://{}", rest.get(..host_end)?);
     if let Some(abs) = href.strip_prefix("//") {
@@ -1704,6 +1712,15 @@ mod tests {
         assert_eq!(resolve("https://x.org/a/b.json", "d.tif").as_deref(), Some("https://x.org/a/d.tif"));
         // Only an address from a document keeps a scheme as written; an item's own link is joined as before.
         assert_eq!(resolve("https://x.org/a/b.json", "mailto:me@x.org").as_deref(), Some("https://x.org/a/mailto:me@x.org"));
+        // A query or a fragment alone keeps the base's path; an address inside a query is not absolute.
+        let base = "https://x.org/items/scene.json?v=1#top";
+        assert_eq!(resolve_document_href(base, "?asset=b04").as_deref(), Some("https://x.org/items/scene.json?asset=b04"));
+        assert_eq!(resolve(base, "?asset=b04").as_deref(), Some("https://x.org/items/scene.json?asset=b04"));
+        assert_eq!(resolve_document_href(base, "#b04").as_deref(), Some("https://x.org/items/scene.json?v=1#b04"));
+        assert_eq!(
+            resolve_document_href(base, "download?url=https://store.example/b04.tif").as_deref(),
+            Some("https://x.org/items/download?url=https://store.example/b04.tif")
+        );
         assert_eq!(resolve_document_href("https://x.org/a/b.json", "c:/a.tif").as_deref(), Some("https://x.org/a/c:/a.tif"));
         // A document's own address may be longer than a parsed item's text limit.
         let long = "d".repeat(MAX_TEXT + 500);

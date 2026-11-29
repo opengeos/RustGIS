@@ -947,8 +947,7 @@ fn document_source(app: &RustGisApp) -> Option<(String, Reach)> {
 
 /// Adds the asset `key` at `href`, the address its document shows, under the item's name, after
 /// the checks [`Item::asset_href`] makes, held to the document's own reach.
-fn add_document_asset(app: &mut RustGisApp, item: &Item, key: &str, href: &str) {
-    let source = document_source(app);
+fn add_document_asset(app: &mut RustGisApp, item: &Item, key: &str, href: &str, source: Option<(String, Reach)>) {
     let allowed = document_asset_allowed(item, key, href, source.as_ref().map(|(b, r)| (b.as_str(), *r)));
     let (from, public) = match source {
         Some((base, reach)) => (base, reach == Reach::Public),
@@ -2254,6 +2253,9 @@ fn results(app: &mut RustGisApp, ui: &mut egui::Ui) {
             });
         }
     });
+    // The document an asset came from is kept before Details can close it in this same frame, so
+    // the asset is still held to that document's reach.
+    let from_document = asset.as_ref().and_then(|_| document_source(app));
     if let Some(i) = details {
         let open = app.ui.stac.details != Some(i);
         app.ui.stac.details = open.then_some(i);
@@ -2270,7 +2272,7 @@ fn results(app: &mut RustGisApp, ui: &mut egui::Ui) {
     if let Some((i, key, href)) = asset
         && let Some(item) = app.ui.stac.items.get(i).cloned()
     {
-        add_document_asset(app, &item, &key, &href);
+        add_document_asset(app, &item, &key, &href, from_document);
     }
     if cancel {
         // Drops the read (a download can't be stopped once started: it runs to its end, at most
@@ -4285,6 +4287,16 @@ mod tests {
         }
     }
 
+    #[test]
+    fn an_asset_added_as_details_closes_keeps_the_documents_reach() {
+        let item = json_test_item(true);
+        let mut app = RustGisApp::with_sample();
+        // The document was public; the view that held it is gone (Details closed this frame).
+        assert!(document_source(&app).is_none());
+        let public = Some(("https://stac.example/api/items/scene-1".to_string(), Reach::Public));
+        add_document_asset(&mut app, &item, "k", "http://127.0.0.1:8080/a.tif", public);
+        assert!(app.ui.stac.error.is_some(), "a loopback address from a public document is refused");
+    }
     #[test]
     fn an_assets_row_acts_on_the_address_the_documents_row_shows_even_when_the_search_item_has_none() {
         let _turn = crate::fetching::turn();
