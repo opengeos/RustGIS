@@ -864,7 +864,7 @@ fn add_signed(app: &mut RustGisApp, href: &str, name: &str, from: &str, public: 
             None => {
                 // One request is waited for at a time: signing must not drop a search under way.
                 if app.ui.stac.waiting.is_some() {
-                    app.ui.stac.error = Some(tl!("Wait for the search to finish, then add the asset").to_string());
+                    app.ui.stac.error = Some(tl!("Wait for the request under way to finish, then add the asset").to_string());
                     return;
                 }
                 if let Err(e) = address::check_reach(&token_url, ceiling) {
