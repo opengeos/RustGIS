@@ -176,6 +176,7 @@ const COMMAND_CAPABILITIES: &[(&str, CommandCheck)] = &[
     ("layout-legend-class-labels", command_uses_legend_class_labels),
     ("layout-legend-counts", command_uses_legend_counts),
     ("layout-legend-subtitle", command_uses_legend_subtitle),
+    ("layout-legend-nested-sizes", command_uses_legend_nested_sizes),
     ("layout-legend-order", command_uses_legend_order),
     ("layout-picture-source", command_uses_picture_source),
     ("layout-scale-bar-details", command_uses_scale_bar_details),
@@ -193,6 +194,7 @@ const COMMAND_CAPABILITIES: &[(&str, CommandCheck)] = &[
     ("shaded-relief-aerial", command_sets_aerial),
     ("shaded-relief-terrain-type", command_sets_terrain_type),
     ("shaded-relief-flats", command_sets_flats),
+    ("layout-publication-crs", command_gives_publication_crs),
 ];
 
 /// A saved `raster.symbology` that sets a Shaded Relief's detail on flat ground (#3143): an older
@@ -237,6 +239,16 @@ fn command_sets_publication_legend(id: &str, params: &Value) -> bool {
             params.get("legend").is_some_and(|v| !v.is_null() && v.as_object().is_none_or(|o| !o.values().all(nothing)))
         }
         "script.run" => params.get("script").and_then(Value::as_str).is_some_and(|s| script_uses(s, command_sets_publication_legend)),
+        _ => false,
+    }
+}
+
+/// A saved `layout.publication` that gives its extent in the map's system (`crs`, #3322): an older
+/// reader ignores `crs` and reads the extent as degrees.
+fn command_gives_publication_crs(id: &str, params: &Value) -> bool {
+    match id {
+        "layout.publication" => params.get("crs").is_some_and(|v| !v.is_null()),
+        "script.run" => params.get("script").and_then(Value::as_str).is_some_and(|s| script_uses(s, command_gives_publication_crs)),
         _ => false,
     }
 }
@@ -575,6 +587,24 @@ fn command_uses_legend_subtitle(id: &str, params: &Value) -> bool {
         "script.run" => params.get("script").and_then(Value::as_str).is_some_and(|s| script_uses(s, command_uses_legend_subtitle)),
         _ => false,
     }
+}
+
+/// A layout command that nests a legend's sizes (#3347): an older reader ignores `sizes`, and a
+/// legend saved with it, drawing rows. `"rows"` and `null` ask for what it draws.
+fn command_uses_legend_nested_sizes(id: &str, params: &Value) -> bool {
+    match id {
+        "layout.addElement" | "layout.update" => {
+            crate::cmd::layout::legend_sizes_param(params) == Ok(Some(rustgis_map::layout::LegendSizes::Nested))
+        }
+        "layout.import" | "report.existingTemplate" => imported_layout_uses(params, &["\"sizes\""], legend_nested_sizes_features),
+        "script.run" => params.get("script").and_then(Value::as_str).is_some_and(|s| script_uses(s, command_uses_legend_nested_sizes)),
+        _ => false,
+    }
+}
+
+/// Whether a layout element is a legend that draws sizes nested.
+fn legend_nested_sizes_features(e: &rustgis_map::layout::Element) -> bool {
+    e.kind.legend_nested_sizes_features()
 }
 
 /// Whether a layout element is a legend with a subtitle.
@@ -1492,6 +1522,7 @@ fn layout_capabilities(layouts: &[rustgis_map::layout::Layout]) -> Vec<&'static 
         (elements().any(legend_labels_classes), "layout-legend-class-labels"),
         (elements().any(legend_counts_features), "layout-legend-counts"),
         (elements().any(legend_subtitle_features), "layout-legend-subtitle"),
+        (elements().any(legend_nested_sizes_features), "layout-legend-nested-sizes"),
         (elements().any(legend_orders_layers), "layout-legend-order"),
         (elements().any(pictures_with_files), "layout-picture-source"),
         (elements().any(bar_details), "layout-scale-bar-details"),
@@ -1847,6 +1878,7 @@ mod tests {
             (&["layout-legend-fit"], "layout.update", json!({"element": 1, "fit": "adjustSize"})),
             (&["layout-legend-class-labels"], "layout.update", json!({"element": 1, "classLabels": {"a": {"x": "X"}}})),
             (&["layout-legend-counts"], "layout.update", json!({"element": 1, "showCounts": true})),
+            (&["layout-legend-nested-sizes"], "layout.update", json!({"element": 1, "sizes": "nested"})),
             (&["layout-legend-subtitle"], "layout.update", json!({"element": 1, "subtitle": "a"})),
             (&["layout-legend-order"], "layout.update", json!({"element": 1, "layerOrder": ["a"]})),
             (&["layout-picture-source"], "layout.update", json!({"element": 1, "path": "logo.png"})),
@@ -1860,6 +1892,7 @@ mod tests {
             (&["layout-text-statistics"], "layout.addElement", json!({"kind": "text", "text": "{count:Cities}"})),
             (&["layout-publication-parts"], "layout.publication", json!({"grid": "none"})),
             (&["layout-publication-legend"], "layout.publication", json!({"legend": "none"})),
+            (&["layout-publication-crs"], "layout.publication", json!({"crs": "EPSG:3857"})),
             (&["shaded-relief-shadow-softness"], "raster.symbology", json!({"type": "shadedRelief", "shadowSoftness": 1.5})),
             // `null` is the default an older reader draws.
             (&[], "raster.symbology", json!({"type": "shadedRelief", "shadowSoftness": null})),

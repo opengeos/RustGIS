@@ -90,7 +90,12 @@ Layouts open as tabs next to the maps; while one is open, its groups lead the Pu
   - **The map**: the `extent` given (or the view) fitted north-up, without tilt, at a round scale,
     two significant figures, rounded up so it still fits within the strips the graticule's labels
     take inside the frame. A graticule's step follows the extent (2° for a state, 15′ for a city),
-    with labels on every edge of a sheet.
+    with labels on every edge of a sheet. With `crs`, the map's own coordinate system
+    (`"crs": "EPSG:32633"` on a map in it), `extent` is a rectangle in that system's units, and the
+    frame fits the rectangle itself rather than the box in degrees around it, which is larger where
+    the projection curves. Any other system is refused, as are the globe, world projections other
+    than Web Mercator, local views, another body's map and a rectangle more than twice the Earth's
+    circumference across.
     The north arrow, the legend (sized to what it lists), the scale bar with the numeric scale
     under it (in a box the size of the bar) and the locator sit in the frame's corners, clear of
     the graticule's labels. The **arrangement** says which corner is each one's. `classic` (the default favourite) puts the
@@ -481,7 +486,7 @@ Layouts open as tabs next to the maps; while one is open, its groups lead the Pu
     short fills each column in turn and leaves out the last rows (a **Fit**, below, can change
     that).
     A legend says when its box loses rows or closes its columns up when it is given `"columns"`,
-    `"textSize"` (`null` included), `"showNoData"`, `"labels"`, `"classLabels"`, `"fit"`, `"showLayerNames"`, `"showCounts"` or `"subtitle"`, and,
+    `"textSize"` (`null` included), `"showNoData"`, `"labels"`, `"classLabels"`, `"fit"`, `"showLayerNames"`, `"showCounts"`, `"subtitle"` or `"sizes"`, and,
     in columns, at a text size of its own or with a fit, when its box, the order of its layers or
     what it lists changes. A legend in one column at the default size and with no fit is told so
     only when given one of those. A manual legend is checked when it is added or changed, as it always has been, not again
@@ -508,6 +513,14 @@ Layouts open as tabs next to the maps; while one is open, its groups lead the Pu
     line. The rows start under it, so a box holds one row less, which the fit and its warnings
     count; a fit shrinks the rows, not the subtitle. Like the title, a line wider than the box
     runs past it. `""` takes it away.
+  - **Sizes** (`"sizes"`, set with a command): how the legend draws the rows that show a point
+    layer's marker sizes, those of Proportional Symbols and those a layer sized by a field lists
+    after its classes. `"rows"`, the default, gives each its own row. `"nested"` draws a layer's
+    as one block: the markers one inside another, the largest first, on a common base, each with a
+    thin line from its top to its value. A marker with no outline (a stack of
+    markers, when none of them has one) gets a thin one in the legend's ink. The markers keep the
+    size the map draws them at, and the block is never split between columns. Class rows stay as
+    rows.
   - **Layer names** (`"showLayerNames"`, on by default): off, the name over each layer's classes,
     and over a web layer's legend picture, is left off. A layer drawn in one symbol keeps its name
     beside its swatch, since that is what labels it; classes that carry no label of their own
@@ -580,15 +593,17 @@ Layouts open as tabs next to the maps; while one is open, its groups lead the Pu
     picture lands afterwards, rather than leave the file silently incomplete. The browser cannot wait:
     export again once the pictures have arrived.
   - **Its Layers section**: a checkbox for each layer of the frame's map (and each WMS or WMTS
-    layer with a legend): untick one to leave it out of the legend while the map still draws it
-    (a mask, a highlight, a basemap-like layer). Scripts give the same with
-    `"exclude": ["Graticule"]` on `layout.addElement` or `layout.update` (`[]` lists every layer
-    again); a renamed layer stays left out. The section lists the layers in the order the legend
-    draws them; ▲ and ▼ move one a place, each move one undo step, and **Map order** returns to
-    the map's order. The rows scroll in a box of their own, and over eight layers **Filter
-    layers** keeps those whose name contains the text, in any case; ▲ and ▼ then swap a layer
-    with the nearest one shown. The arrow beside a layer drawn by classes shows its classes as
-    the legend labels them, every one it can list, to read only.
+    layer with a legend): untick one to leave it out of the legend while the map still draws it (a
+    mask, a highlight, a basemap-like layer). Scripts give the same with `"exclude": ["Graticule"]`
+    on `layout.addElement` or `layout.update` (`[]` lists every layer again); a renamed layer stays
+    left out. The section lists the layers in the order the legend draws them; ▲ and ▼ move one a
+    place, each move one undo step. **Select All** and **Select None** tick or untick every layer
+    shown, and **Reset** lists every layer again in the map's order, keeping the legend's own
+    texts; each is one undo step. The rows scroll in a box of their own, and over eight layers
+    **Filter layers** keeps those whose name contains the text, in any case; **Select All** and
+    **Select None** then act on those alone, and ▲ and ▼ swap a layer with the nearest one shown.
+    The arrow beside a layer drawn by classes shows its classes as the legend labels them, every
+    one it can list, to read only.
   - **Layer order** (`"layerOrder"`, or ▲ and ▼ in the Layers section): a legend lists its layers as the
     map draws them, top first, unless it is given its own order:
     `layout.update {"element": 3, "layerOrder": ["Rivers", "Roads"]}` lists those layers first, in

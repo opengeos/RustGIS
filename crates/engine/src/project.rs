@@ -124,6 +124,7 @@ pub const CAPABILITIES: &[&str] = &[
     "layout-legend-class-labels",
     "layout-legend-counts",
     "layout-legend-subtitle",
+    "layout-legend-nested-sizes",
     "layout-legend-order",
     "layout-picture-source",
     "layout-scale-bar-details",
@@ -144,6 +145,7 @@ pub const CAPABILITIES: &[&str] = &[
     "shaded-relief-aerial",
     "shaded-relief-terrain-type",
     "shaded-relief-flats",
+    "layout-publication-crs",
 ];
 /// An offline area keeping the versions that lost a sync or a Bring Back
 /// (`OfflineArea::conflicts`, #2468): an older reader would save it again without them.
