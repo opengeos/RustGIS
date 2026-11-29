@@ -6,10 +6,11 @@
 //!
 //! What it holds is sent as it changes ([`Typed::Text`]), and once more as it closes where that
 //! is new (closing ends a word still being composed, and takes a correction UIKit was offering).
-//! Done, a tap beside the bar, Return on a single line, the keyboard being put away and the phone
-//! being turned close it.
+//! Done, a tap beside the bar, Return on a single line, the keyboard's own key that puts it away
+//! and the phone being turned close it.
 
 use super::{Shared, safe_area, wake};
+use crate::typed::{changed, hidden, replaced, several_lines};
 use objc2::rc::Retained;
 use objc2::runtime::{Bool, NSObject, NSObjectProtocol, ProtocolObject, Sel};
 use objc2::{DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send, sel};
@@ -17,7 +18,8 @@ use objc2_foundation::{NSObject as Object, NSPoint, NSRange, NSRect, NSSize, NSS
 use objc2_ui_kit::{
     NSObjectUIAccessibility, UIButton, UIButtonType, UIColor, UIControl, UIControlEvents, UIControlState, UIFont, UIKeyboardType, UILabel,
     UIScrollViewDelegate, UITextAutocapitalizationType, UITextAutocorrectionType, UITextBorderStyle, UITextContentTypePassword,
-    UITextField, UITextFieldDelegate, UITextInput, UITextView, UITextViewDelegate, UIView, UIWindow,
+    UITextField, UITextFieldDelegate, UITextInput, UITextSmartDashesType, UITextSmartInsertDeleteType, UITextSmartQuotesType,
+    UITextSpellCheckingType, UITextView, UITextViewDelegate, UIView, UIWindow,
 };
 use rustgis_engine::platform::{Event, TextEntry, TextKind, Typed};
 use rustgis_ui_egui::i18n;
@@ -101,16 +103,18 @@ define_class!(
         }
 
         /// A secret's change is made here, not by UIKit, which empties a hidden field on the first
-        /// one after it opens: a key changed by a character would be replaced by it.
+        /// one after it opens: a key changed by a character would be replaced by it. The value is
+        /// the one kept here, as its field shows another for it ([`hidden`]).
         #[unsafe(method(textField:shouldChangeCharactersInRange:replacementString:))]
         fn change_line(&self, field: &UITextField, range: NSRange, with: &NSString) -> bool {
             if self.ivars().secret {
-                let held = field.text().unwrap_or_default();
-                // UIKit raises on a range past the end, which a hidden field it has emptied may give.
-                let (start, end) = (range.location.min(held.length()), range.location.saturating_add(range.length).min(held.length()));
-                let range = NSRange::new(start, end - start);
-                field.setText(Some(&held.stringByReplacingCharactersInRange_withString(range, with)));
-                self.report();
+                let (value, caret) = replaced(&self.ivars().sent.borrow(), range.location, range.length, &with.to_string());
+                field.setText(Some(&NSString::from_str(&hidden(&value))));
+                // Setting the text puts the caret at its end.
+                if let Some(at) = field.positionFromPosition_offset(&field.beginningOfDocument(), caret as isize) {
+                    field.setSelectedTextRange(field.textRangeFromPosition_toPosition(&at, &at).as_deref());
+                }
+                self.tell(value);
             }
             !self.ivars().secret
         }
@@ -270,7 +274,15 @@ impl Entry {
             return;
         }
         let text = parts.input.text();
-        if *parts.sent.borrow() == text {
+        if changed(parts.secret, &parts.sent.borrow(), &text) {
+            self.tell(text);
+        }
+    }
+
+    /// Tells the front end it holds `text`, where that is new.
+    fn tell(&self, text: String) {
+        let parts = self.ivars();
+        if parts.closed.get() || *parts.sent.borrow() == text {
             return;
         }
         parts.sent.replace(text.clone());
@@ -321,19 +333,16 @@ fn wide(window: &UIWindow) -> bool {
 /// (a value read from a file) is typed in several, as a `UITextField` would lose them. `None` for
 /// a secret that can't be hidden.
 fn input(mtm: MainThreadMarker, entry: &TextEntry) -> Option<Input> {
-    let value = NSString::from_str(&entry.value);
     let font = UIFont::systemFontOfSize(17.0);
-    let lines = match entry.kind {
-        TextKind::Lines => true,
-        TextKind::Plain => entry.value.contains(['\n', '\r']),
-        TextKind::Secret | TextKind::Number => false,
-    };
-    if lines {
+    if several_lines(entry.kind, &entry.value) {
         let view = UITextView::new(mtm);
         view.setFont(Some(&font));
-        view.setText(Some(&value));
+        view.setText(Some(&NSString::from_str(&entry.value)));
         // Nothing else shows where the box is.
         view.setBackgroundColor(Some(&UIColor::secondarySystemBackgroundColor()));
+        if entry.kind == TextKind::Verbatim {
+            keep_as_typed(&view);
+        }
         return Some(Input::Lines(view));
     }
     let field = UITextField::new(mtm);
@@ -355,9 +364,11 @@ fn input(mtm: MainThreadMarker, entry: &TextEntry) -> Option<Input> {
             set_choice(&field, sel!(setKeyboardType:), UIKeyboardType::NumbersAndPunctuation.0);
             set_choice(&field, sel!(setAutocorrectionType:), UITextAutocorrectionType::No.0);
         }
+        TextKind::Verbatim => keep_as_typed(&field),
         TextKind::Plain | TextKind::Lines => {}
     }
-    field.setText(Some(&value));
+    let shown = if entry.kind == TextKind::Secret { hidden(&entry.value) } else { entry.value.clone() };
+    field.setText(Some(&NSString::from_str(&shown)));
     Some(Input::Line(field))
 }
 
@@ -367,25 +378,21 @@ fn input(mtm: MainThreadMarker, entry: &TextEntry) -> Option<Input> {
 // answers it.
 
 /// `objc_msgSend` for a setter taking one `T`.
-fn setter<T>() -> unsafe extern "C-unwind" fn(&UITextField, Sel, T) {
+fn setter<T>() -> unsafe extern "C-unwind" fn(&UIView, Sel, T) {
     // SAFETY: objc_msgSend is called as the method it finds is declared; the callers below give
     // the type of that method's argument, an integer, a BOOL or an object pointer.
-    unsafe {
-        std::mem::transmute::<unsafe extern "C-unwind" fn(), unsafe extern "C-unwind" fn(&UITextField, Sel, T)>(objc2::ffi::objc_msgSend)
-    }
+    unsafe { std::mem::transmute::<unsafe extern "C-unwind" fn(), unsafe extern "C-unwind" fn(&UIView, Sel, T)>(objc2::ffi::objc_msgSend) }
 }
 
 /// Hides what is typed into `field`. Whether it does now.
-fn set_secure(field: &UITextField) -> bool {
+fn set_secure(field: &UIView) -> bool {
     let (set, get) = (sel!(setSecureTextEntry:), sel!(isSecureTextEntry));
     if !field.respondsToSelector(set) || !field.respondsToSelector(get) {
         return false;
     }
     // SAFETY: objc_msgSend, for a method that takes nothing and gives a BOOL.
     let ask = unsafe {
-        std::mem::transmute::<unsafe extern "C-unwind" fn(), unsafe extern "C-unwind" fn(&UITextField, Sel) -> Bool>(
-            objc2::ffi::objc_msgSend,
-        )
+        std::mem::transmute::<unsafe extern "C-unwind" fn(), unsafe extern "C-unwind" fn(&UIView, Sel) -> Bool>(objc2::ffi::objc_msgSend)
     };
     // SAFETY: the field answers both, the first taking a BOOL and the second giving one.
     unsafe {
@@ -394,8 +401,19 @@ fn set_secure(field: &UITextField) -> bool {
     }
 }
 
+/// Has nothing typed into `field` put in another's place: no capital at the start, correction,
+/// curly quote or long dash.
+fn keep_as_typed(field: &UIView) {
+    set_choice(field, sel!(setAutocorrectionType:), UITextAutocorrectionType::No.0);
+    set_choice(field, sel!(setAutocapitalizationType:), UITextAutocapitalizationType::None.0);
+    set_choice(field, sel!(setSpellCheckingType:), UITextSpellCheckingType::No.0);
+    set_choice(field, sel!(setSmartQuotesType:), UITextSmartQuotesType::No.0);
+    set_choice(field, sel!(setSmartDashesType:), UITextSmartDashesType::No.0);
+    set_choice(field, sel!(setSmartInsertDeleteType:), UITextSmartInsertDeleteType::No.0);
+}
+
 /// Sets a choice (an `NSInteger`) of how `field` is typed into.
-fn set_choice(field: &UITextField, set: Sel, choice: isize) {
+fn set_choice(field: &UIView, set: Sel, choice: isize) {
     if field.respondsToSelector(set) {
         // SAFETY: the field answers it, and the setters this is given take an NSInteger.
         unsafe { setter::<isize>()(field, set, choice) };
@@ -403,7 +421,7 @@ fn set_choice(field: &UITextField, set: Sel, choice: isize) {
 }
 
 /// Sets an object of how `field` is typed into.
-fn set_object(field: &UITextField, set: Sel, object: &NSString) {
+fn set_object(field: &UIView, set: Sel, object: &NSString) {
     if field.respondsToSelector(set) {
         // SAFETY: the field answers it, and the setter this is given takes an NSString.
         unsafe { setter::<&NSString>()(field, set, object) };
