@@ -45,11 +45,7 @@ const MAX_TEXT_BYTES: usize = 4 << 30;
 /// so there the ceiling is [`MAX_TEXT_BYTES`] itself, with [`MAX_NODES`] already smaller there.
 /// What is past the budget is left out and said, with a smaller extract as the way out.
 fn text_limit_for(len: usize) -> usize {
-    let ceiling = if cfg!(target_arch = "wasm32") {
-        MAX_TEXT_BYTES
-    } else {
-        crate::memory::planned(MIN_TEXT_BYTES, MAX_TEXT_BYTES, 1)
-    };
+    let ceiling = if cfg!(target_arch = "wasm32") { MAX_TEXT_BYTES } else { crate::memory::planned(MIN_TEXT_BYTES, MAX_TEXT_BYTES, 1) };
     text_limit_within(len, ceiling)
 }
 
