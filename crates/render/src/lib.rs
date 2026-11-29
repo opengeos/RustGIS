@@ -3531,6 +3531,7 @@ fn gpu_turned(
         // A long band is drawn at a lower pixel density (`band_view`): its strokes and markers,
         // sized in its pixels, are brought to the view's as they are drawn (`CmdClip::px`).
         let px = (view.pixels_per_point / v.pixels_per_point.max(1e-9)) as f32;
+        let px = if px.is_finite() && px > 0.0 { px } else { 1.0 };
         for a in scene.attribution {
             if !attribution.contains(&a) {
                 attribution.push(a);

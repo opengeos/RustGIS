@@ -401,7 +401,8 @@ impl Camera {
             let camera = Camera { center: Coord::new(self.center.x + mid.x, self.center.y + mid.y), res, bearing: 0.0, pitch: 0.0 };
             let (width, height) = ((e.width() / res).ceil().max(1.0), (e.height() / res).ceil().max(1.0));
             let depth = (z_of(v0) / t.d, z_of(v1) / t.d);
-            let depth_per_unit = Some(t.s / (t.d * self.res)).filter(|d| d.is_finite() && *d > 0.0).unwrap_or(0.0);
+            let per_unit = t.s / (t.d * self.res);
+            let depth_per_unit = if per_unit.is_finite() && per_unit > 0.0 { per_unit } else { 0.0 };
             bands.push(Band { camera, width, height, depth, depth_per_unit, ground });
             z0 = z1;
         }
@@ -518,7 +519,7 @@ pub struct Band {
     pub depth: (f64, f64),
     /// How much farther (as `depth` counts) the ground is a map unit past the band's far edge,
     /// away from the camera: the depth grows evenly with the distance there. 0 in a flat view's
-    /// away from the camera: the depth grows evenly with the distance there. 0 in a flat view's
+    /// band, and where the tilt gives no finite growth.
     pub depth_per_unit: f64,
     /// The ground it holds, map units: a convex quadrilateral (far edge first), within the
     /// camera's extent, which is its bounding box.

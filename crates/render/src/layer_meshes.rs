@@ -38,8 +38,9 @@ use crate::mesh_tiles::MadeTile;
 /// scene's budget ([`crate::mesh::scene_vertices`], 240 MB and up), so a scene's layers can all be
 /// kept: a pan or a tilted view's pan then makes only the tiles it brings in. Below that, and on a
 /// phone, a big scene keeps what fits (the near bands first, as a tilted view draws them) and a pan
-/// makes the rest again, as before. 32 MB in the browser. The meshes kept are shared with the scene on screen, so what
-/// this holds beside it is mostly the tiles of the last scene no longer in view. Past it, the
+/// makes the rest again, as before. 32 MB in the browser. The meshes kept are shared with the
+/// scene on screen, so what this holds beside it is mostly the tiles of the last scene no longer
+/// in view. Past it, the
 /// meshes used longest ago go first, but never one a scene being drawn has used ([`Scene`]): when
 /// the newest doesn't fit beside those, it isn't kept. Read once (`memory::physical`).
 pub(crate) fn max_bytes() -> usize {
