@@ -8409,6 +8409,23 @@ fn a_legend_labels_a_layers_classes_itself() {
     for l in &map.layers {
         assert_eq!(has_class_rows(l), !class_row_labels(l).is_empty(), "{}", l.name);
     }
+    // Graduated Colors with no class, as an imported style can bring: its "No data" row is one.
+    let mut empty = rows_map(1);
+    let l = &mut empty.layers[0];
+    l.renderer = rustgis_map::Renderer::Graduated {
+        field: "g".into(),
+        breaks: Vec::new(),
+        symbols: Vec::new(),
+        ramp: rustgis_map::Ramp::Ember,
+        method: rustgis_map::ClassMethod::NaturalBreaks,
+        min: 0.0,
+        classes: 0,
+        class_labels: Default::default(),
+        class_strokes: Default::default(),
+        class_fills: Default::default(),
+    };
+    assert_eq!(class_row_labels(l), ["No data"]);
+    assert!(has_class_rows(l));
     let mut own = ClassLabels::default();
     own.by_layer.insert(
         "PTS".into(),

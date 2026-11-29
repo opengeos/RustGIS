@@ -154,7 +154,8 @@ pub(super) fn legend_layers(app: &mut RustGisApp, ui: &mut Ui, layout: &Layout, 
                 // its box shows, so a list grown short again hides nothing.
                 let mut needle = String::new();
                 if names.len() > FILTER_OVER {
-                    let key = egui::Id::unique(("legend_layers_filter", id));
+                    // By layout too: element ids repeat from one to another.
+                    let key = egui::Id::unique(("legend_layers_filter", &layout.name, id));
                     let mut text = ui.data(|d| d.get_temp::<String>(key)).unwrap_or_default();
                     let r = ui.add(egui::TextEdit::singleline(&mut text).hint_text(tl!("Filter layers")).desired_width(f32::INFINITY));
                     // Named once typed in too, when its hint is gone.
