@@ -81,13 +81,12 @@ fn coordinate_fields(ui: &mut egui::Ui, coords: &mut [f64; 4]) {
         for (text, at, most) in [(tl!("West"), 0, 180.0), (tl!("East"), 2, 180.0), (tl!("South"), 1, 90.0), (tl!("North"), 3, 90.0)] {
             let label = ui.label(text);
             if let Some(v) = coords.get_mut(at) {
-                // A decimal comma too, which egui's own parser reads as no number.
-                let field = egui::DragValue::new(v)
-                    .range(-most..=most)
-                    .speed(0.01)
-                    .max_decimals(5)
-                    .suffix("°")
-                    .custom_parser(|t| t.trim().replace(',', ".").replace('\u{2212}', "-").parse().ok());
+                // A decimal comma too, which egui's own parser reads as no number, and a degree sign
+                // pasted with the value.
+                let field =
+                    egui::DragValue::new(v).range(-most..=most).speed(0.01).max_decimals(5).custom_parser(|t| {
+                        t.trim().trim_end_matches('°').trim_end().replace(',', ".").replace('\u{2212}', "-").parse().ok()
+                    });
                 ui.add(field).labelled_by(label.id);
             }
             ui.end_row();
@@ -156,7 +155,7 @@ pub(super) fn map_step(ui: &mut egui::Ui, s: &Session, d: &mut Draft) {
         let coordinates = egui::RadioButton::new(d.area == Area::Coordinates, tl!("Coordinates"));
         if ui
             .add_enabled(!map.projection.is_globe(), coordinates)
-            .on_hover_text(tl!("An area typed in decimal degrees."))
+            .on_hover_text(tl!("An area typed as longitude and latitude (WGS 84), in decimal degrees."))
             .on_disabled_hover_text(on_globe())
             .clicked()
         {
@@ -201,7 +200,7 @@ pub(super) fn area_label(s: &Session, area: &Area, coords: Option<[f64; 4]>) -> 
         Ok(Held::Coordinates([w, so, e, n])) => {
             let [w, so, e, n] = [w, so, e, n].map(|v| v.to_string());
             i18n::fmt(
-                "West {west}°, South {south}°, East {east}°, North {north}°",
+                "West {west}, South {south}, East {east}, North {north}",
                 &[("west", &w), ("south", &so), ("east", &e), ("north", &n)],
             )
         }
@@ -577,7 +576,7 @@ mod tests {
     #[test]
     fn a_typed_value_holds_without_enter_and_is_cut_to_the_earth() {
         for (field, at, text, want) in
-            [("West", 0, "-40,5", -40.5), ("East", 2, "200", 180.0), ("South", 1, "-95", -90.0), ("North", 3, "12.25", 12.25)]
+            [("West", 0, "-40,5°", -40.5), ("East", 2, "200", 180.0), ("South", 1, "-95", -90.0), ("North", 3, "12.25", 12.25)]
         {
             let mut h = step_harness();
             pick(&mut h, "Coordinates");
@@ -664,7 +663,7 @@ mod tests {
             app.run(command, params).unwrap();
             assert_eq!(area_extent(&app.session, &Area::Coordinates, coords), Ok(coords), "{command}");
         }
-        assert_eq!(area_label(&app.session, &Area::Coordinates, coords), "West -10.5°, South -20°, East 30°, North 40.25°");
+        assert_eq!(area_label(&app.session, &Area::Coordinates, coords), "West -10.5, South -20, East 30, North 40.25");
     }
 
     /// On the globe the choice is off; one picked before no longer holds, and is said.

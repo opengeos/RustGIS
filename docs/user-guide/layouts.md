@@ -59,7 +59,8 @@ Layouts open as tabs next to the maps; while one is open, its groups lead the Pu
     with nothing to frame, one gone by Create, or one picked before the map or the project was
     switched or the map renamed, is said and nothing is made); without a name the layout is
     `Publication`; the review says when a layout has that name, so the new one is numbered. It can
-    also be **Coordinates**: West, East, South and North in decimal degrees, filled from the view
+    also be **Coordinates**: West, East, South and North as longitude and latitude (WGS 84)
+    in decimal degrees, whatever the map's projection, filled from the view
     when first picked, West less than East and South less than North. They are asked as the sheet
     is made (the frame's properties don't take them afterwards, and what the sheet derives from
     the area stays as made); an area crossing ±180° isn't taken (a view that crosses it is cut
