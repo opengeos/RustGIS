@@ -95,16 +95,16 @@ pub(in crate::cmd::layout) fn publication(s: &mut Session, p: &Value) -> CmdResu
         Some(crs) => Some(in_map_system(s, p.get("extent"), crs)?),
         None => None,
     };
-    let extent = match p.get("extent").filter(|v| !v.is_null()) {
-        _ if given.is_some() => given.map_or(Extent::EMPTY, |(size, _)| size),
+    let extent = match (given, p.get("extent").filter(|v| !v.is_null())) {
+        (Some((size, _)), _) => size,
         // The view; on a globe the whole Earth, as geoprocessing takes it (the globe camera's flat
         // extent means nothing there).
-        None if whole_globe => Extent::new(-180.0, -90.0, 180.0, 90.0),
-        None => {
+        (None, None) if whole_globe => Extent::new(-180.0, -90.0, 180.0, 90.0),
+        (None, None) => {
             let e = crate::cmd::workspace::view_extent(s);
             Extent::new(e.min_x.max(-180.0), e.min_y.max(-90.0), e.max_x.min(180.0), e.max_y.min(90.0))
         }
-        Some(v) => {
+        (None, Some(v)) => {
             let b: Option<Vec<f64>> =
                 v.as_array().filter(|a| a.len() == 4).and_then(|a| a.iter().map(|x| x.as_f64().filter(|x| x.is_finite())).collect());
             match b.as_deref() {
