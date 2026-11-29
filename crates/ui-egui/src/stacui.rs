@@ -961,7 +961,7 @@ fn add_document_asset(app: &mut RustGisApp, item: &Item, key: &str, href: &str, 
         None => (item_document_origin(app, item), item.origin_reach == Reach::Public),
     };
     match allowed {
-        Ok(()) => add_signed(app, href, &format!("{} {key}", item.id), &from, public),
+        Ok(()) => add_signed(app, href, &format!("{} {}", item.id, key.chars().take(200).collect::<String>()), &from, public),
         Err(e) => app.ui.stac.error = Some(e),
     }
 }
@@ -2727,12 +2727,14 @@ fn formatted(
             let part = |k: &str| a.get(k).filter(|v| !v.is_null()).map(short_value);
             let detail = [part("title"), part("type"), part("roles")].into_iter().flatten().collect::<Vec<_>>().join(" · ");
             // The document's own address for the asset, a relative one resolved against the address
-            // the document was read from (as written when it can't be). The full address, not the
+            // the document was read from (as written when the document has no address). The full address, not the
             // shortened label, is what Copy link takes.
-            let href = a
-                .get("href")
-                .and_then(|h| h.as_str())
-                .map(|h| base.and_then(|b| stac::resolve_document_href(b, h)).unwrap_or_else(|| h.to_string()));
+            let href = a.get("href").and_then(|h| h.as_str()).and_then(|h| match base {
+                // A document read from an address names its assets by it: one that can't be resolved
+                // (too long, or not an address) has none, so no action is offered for it.
+                Some(b) => stac::resolve_document_href(b, h),
+                None => Some(h.to_string()),
+            });
             // Offered to the browser only where the item may read it from and it needs no signing.
             let web = href
                 .clone()
