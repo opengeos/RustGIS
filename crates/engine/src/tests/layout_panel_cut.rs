@@ -297,7 +297,7 @@ fn no_cut_sheet_clips_its_legend() {
                 let whole = named(&l, "Panel Box").y <= 15.0 * l.width.min(l.height) / 210.0 + 0.5;
                 if !whole {
                     cut += 1;
-                    for lost in [LEGEND_CUT, "leaves the legend no room", "colorbar is cut"] {
+                    for lost in [LEGEND_CUT, "leaves the legend no room", "colorbar of"] {
                         assert!(!warnings.contains(lost), "{what}: {warnings}");
                     }
                 }
