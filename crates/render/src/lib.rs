@@ -6541,15 +6541,16 @@ fn render_frame(
                             // Locked at the pole: where it was then, not where a search finds it
                             // now, as along a flat stretch many places are as good.
                             let key = (lid, label_id(row), ci, 0);
-                            let at_pole = lock.as_ref().and_then(|k| k.get(&key)).is_some_and(|won| won.place == 0);
-                            let held = map.label_lock_line_anchors.get(&key).copied().filter(|_| tries && at_pole);
+                            // Locked at its label point (place 1), no pole is looked for.
+                            let locked_at = lock.as_ref().and_then(|k| k.get(&key)).map(|won| won.place);
+                            let held = map.label_lock_line_anchors.get(&key).copied().filter(|_| tries && locked_at == Some(0));
                             let pole = match held {
                                 Some(anchor) => match &globe {
                                     Some(globe) => globe.forward(anchor),
                                     None => flat.forward(anchor).map(|p| view.to_screen(p)),
                                 }
                                 .map(|(x, y)| (x as f32, y as f32)),
-                                None => tries
+                                None => (tries && locked_at.is_none_or(|place| place == 0))
                                     .then(|| area_labels::pole(ctx, g, bw / bh, shown))
                                     .flatten()
                                     // Out of view it isn't tried, so View Unplaced shows the label

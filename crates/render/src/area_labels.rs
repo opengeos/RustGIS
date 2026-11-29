@@ -354,6 +354,8 @@ pub(super) fn pole(
     aspect: f32,
     shown: Option<&super::View>,
 ) -> Option<((f32, f32), (f32, f32))> {
+    #[cfg(test)]
+    SEARCHES.with(|n| n.set(n.get() + 1));
     let mut rings = screen_rings(ctx, std::slice::from_ref(g.label_part()?))?;
     let here = ctx.view;
     if let Some(to) = shown {
@@ -372,6 +374,12 @@ pub(super) fn pole(
     let m = to.camera.try_to_map(f64::from(there.0), f64::from(there.1), to.width, to.height)?;
     let (x, y) = here.to_screen(m);
     Some(((x as f32, y as f32), there))
+}
+
+#[cfg(test)]
+thread_local! {
+    /// The [`pole`] searches made on this thread.
+    pub(super) static SEARCHES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// [`glyphs`]' characters `advances` wide and `height` tall, as [`Line::curved`] takes them.

@@ -345,3 +345,19 @@ fn a_locked_polygon_label_stays_at_the_place_it_was_locked() {
         assert!((after.x - other.x).abs() < 2e-3 && (after.y - other.y).abs() < 2e-3, "turned {bearing}: {after:?} {other:?}");
     }
 }
+
+/// Locked at its label point, a label's pole isn't searched for again.
+#[test]
+fn a_lock_at_the_label_point_searches_for_no_pole() {
+    let g = Geometry::Polygon(vec![u()]);
+    let (mut m, _) = map(g.clone(), true);
+    let v = view();
+    let pole = one(&mut m, &v);
+    block(&mut m, &v, &[pole]);
+    m.label_display.locked = true;
+    assert!(near(one(&mut m, &v), today(&v, &g)));
+    area_labels::SEARCHES.with(|n| n.set(0));
+    let moved = view_at(0.03, 0.02);
+    assert!(near(one(&mut m, &moved), today(&moved, &g)));
+    area_labels::SEARCHES.with(|n| assert_eq!(n.get(), 0));
+}
