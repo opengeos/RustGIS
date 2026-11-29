@@ -105,6 +105,13 @@ const FILTER_OVER: usize = 8;
 /// The height its rows scroll in, in points.
 const LAYERS_HEIGHT: f32 = 320.0;
 
+/// `text` as the Layers filter compares it: lower case a character at a time, as
+/// `str::to_lowercase` turns a capital sigma into one letter or another by its place, and the final
+/// sigma as the other.
+fn folded(text: &str) -> String {
+    text.chars().flat_map(char::to_lowercase).map(|c| if c == 'ς' { 'σ' } else { c }).collect()
+}
+
 /// The layers a legend lists, below the grid.
 pub(super) fn legend_layers(app: &mut RustGisApp, ui: &mut Ui, layout: &Layout, e: &Element, update: &dyn Fn(&mut RustGisApp, Value)) {
     let id = e.id;
@@ -162,12 +169,11 @@ pub(super) fn legend_layers(app: &mut RustGisApp, ui: &mut Ui, layout: &Layout, 
                     let r = ui.add(egui::TextEdit::singleline(&mut text).hint_text(tl!("Filter layers")).desired_width(f32::INFINITY));
                     // Named once typed in too, when its hint is gone.
                     r.widget_info(|| egui::WidgetInfo::labeled(egui::Role::TextInput, true, tl!("Filter layers")));
-                    needle = text.trim().to_lowercase();
+                    needle = folded(text.trim());
                     ui.data_mut(|d| d.insert_temp(key, text));
                 }
                 // The places in `names` of the rows shown.
-                let shown: Vec<usize> =
-                    names.iter().enumerate().filter(|(_, n)| n.to_lowercase().contains(&needle)).map(|(i, _)| i).collect();
+                let shown: Vec<usize> = names.iter().enumerate().filter(|(_, n)| folded(n).contains(&needle)).map(|(i, _)| i).collect();
                 if !needle.is_empty() && shown.is_empty() {
                     ui.label(tl!("No layers match your search."));
                 }

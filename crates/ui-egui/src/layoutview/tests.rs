@@ -2541,6 +2541,27 @@ fn a_legends_layer_filter_is_its_layouts_own() {
     assert!(h.query_by_label("Show the classes of Countries").is_some(), "and its classes closed");
 }
 
+/// The filter finds a name in any case, a Greek sigma too, whose lower case depends on its place
+/// (#3306).
+#[test]
+fn a_legends_layer_filter_folds_a_final_sigma() {
+    use egui::accesskit::Role;
+    use egui_kittest::kittest::Queryable;
+    let (mut h, ..) = legend_tree(8, json!({"layerOrder": ["Rivers"]}));
+    h.state_mut().run("layer.rename", json!({"layer": "Lakes", "name": "ΟΔΟΣ"})).unwrap();
+    for typed in ["Σ", "οδος", "οδοσ"] {
+        layer_filter(&h).unwrap().focus();
+        h.run_steps(2);
+        h.key_press_modifiers(Modifiers::COMMAND, Key::A);
+        h.key_press(Key::Backspace);
+        h.run_steps(2);
+        layer_filter(&h).unwrap().type_text(typed);
+        h.run_steps(3);
+        assert!(h.query_by_role_and_label(Role::CheckBox, "ΟΔΟΣ").is_some(), "{typed}");
+        assert!(h.query_by_role_and_label(Role::CheckBox, "Rivers").is_none(), "{typed}");
+    }
+}
+
 /// A legend's Fit and Layer names in the Format pane: shown at their defaults on opening and
 /// sending nothing then, each change one undo step, picking the current fit none, and a column
 /// count past six set at six.
