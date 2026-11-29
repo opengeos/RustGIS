@@ -64,7 +64,7 @@ cloud cover line, and **Zoom** (to the item), the asset to add, **Add** and **De
 reads the item's own document from its address and shows it in two tabs: **Formatted** (what it is,
 its properties, its assets and its links, up to 200 rows a section with
 the rest counted; each asset has **Add to map**, **Download** (a link to its web address, offered only for an
-http or https address the item may read from and that needs no signing (Planetary Computer's assets need it, so they get no Download link); an asset can still be added or copied without it) and **Copy link** and **JSON** (the document, pretty-printed with its keys sorted (a repeated key keeps its last value), with **Copy JSON**; the first
+http or https address the item may read from and that needs no signing; Planetary Computer's assets need signing, so they get no link, but an asset can still be added or copied without one) and **Copy link**, and **JSON** (the document, pretty-printed with its keys sorted, a repeated key keeping its last value, with **Copy JSON**; the first
 200,000 bytes are drawn and Copy takes all of it). When the document can't be shown (the item has no address of its own, the
 network reach it was found with doesn't allow reading, the read fails, the answer isn't JSON or isn't
 this item, or it is over 4 MB, or over 16 MB once laid out), the pane shows what RustGIS read of the item instead (the first 100

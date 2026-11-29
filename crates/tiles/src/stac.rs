@@ -697,12 +697,18 @@ pub fn item_from_json(v: &Value, from: Option<&str>) -> Option<Item> {
 
 /// A link's address by its relation, resolved against `from`.
 fn link(v: &Value, rel: &str, from: &str) -> Option<String> {
+    link_up_to(v, rel, from, MAX_TEXT)
+}
+
+/// [`link`] with its own address limit: an item's self link is kept up to [`MAX_DOCUMENT_HREF`], so
+/// the inspector can read a document whose address is long.
+fn link_up_to(v: &Value, rel: &str, from: &str, limit: usize) -> Option<String> {
     let l = v.get("links")?.as_array()?.iter().take(100).find(|l| l.get("rel").and_then(Value::as_str) == Some(rel))?;
     // A POST link needs its body: only a plain GET is followed.
     if l.get("method").and_then(Value::as_str).is_some_and(|m| !m.eq_ignore_ascii_case("GET")) {
         return None;
     }
-    resolve(from, l.get("href")?.as_str()?)
+    resolve_up_to(from, l.get("href")?.as_str()?, limit, false)
 }
 
 fn item(f: &Value, from: Option<&str>) -> Option<Item> {
@@ -719,8 +725,8 @@ pub(crate) fn item_with_reach(f: &Value, from: Option<&str>, reach: Option<crate
     }
     // Without a fetch address, only a self link that is a whole web address counts.
     let url = match from {
-        Some(from) => link(f, "self", from),
-        None => link(f, "self", "").filter(|u| is_web(u)),
+        Some(from) => link_up_to(f, "self", from, MAX_DOCUMENT_HREF),
+        None => link_up_to(f, "self", "", MAX_DOCUMENT_HREF).filter(|u| is_web(u)),
     };
     let base = url.clone().or_else(|| from.map(str::to_string));
     let props = f.get("properties");
@@ -1710,6 +1716,10 @@ mod tests {
         let i = item_from_json(&f("item.json", "https://data.example.org/x.tif"), None).unwrap();
         assert!(i.asset_href(None).is_ok());
         assert!(item_from_json(&f("item.json", "x.tif"), None).unwrap().assets.is_empty());
+        // A self address past the 2,000-byte text limit is still the item's address (up to 64 KB).
+        let long = format!("https://stac.example.org/items/{}", "a".repeat(3000));
+        let i = item_from_json(&f(&long, "https://data.example.org/x.tif"), None).unwrap();
+        assert_eq!(i.url.as_deref(), Some(long.as_str()));
         // Dates: each side a date, a date and time, or open.
         for good in ["2024-06-01", "2024-06-01/2024-06-30", "2024-06-01/..", "../2024-06-30", "2024-06-01T10:00:00Z/.."] {
             assert!(datetime(good).is_ok(), "{good}");
