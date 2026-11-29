@@ -443,7 +443,7 @@ fn a_polygon_out_of_view_is_not_searched() {
 }
 
 #[test]
-fn a_sliver_in_view_is_labelled_only_inside_it_and_no_area_not_at_all() {
+fn a_sliver_is_labelled_in_its_visible_part_and_no_area_is_not() {
     // Three points of the polygon's east side in view.
     let mut v = view();
     v.camera.center.x = lonlat_to_merc(c(1.0, 0.0)).x + 397.0 * v.camera.res;
@@ -559,4 +559,17 @@ fn a_polygon_behind_the_globe_is_not_searched() {
     area_labels::SEARCHES.with(|n| n.set(0));
     assert!(places(&mut m, &view()).is_empty());
     area_labels::SEARCHES.with(|n| assert_eq!(n.get(), 0));
+}
+
+/// A polygon far larger than a tilted view reaches behind the camera: the part in view is still
+/// found.
+#[test]
+fn a_tilted_view_labels_a_polygon_reaching_behind_the_camera() {
+    let huge = vec![square(0.0, 0.0, 20.0)];
+    for pitch in [30.0, 60.0] {
+        let mut v = view_at(19.9, 0.0);
+        v.camera.pitch = pitch;
+        let (mut m, _) = map(Geometry::Polygon(vec![huge.clone()]), true);
+        box_in_view_and_polygon(&mut m, &v, &huge);
+    }
 }

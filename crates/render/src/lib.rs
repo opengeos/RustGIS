@@ -6180,7 +6180,7 @@ fn render_frame(
                 let (vw, vh) = (ctx.view.width, ctx.view.height);
                 // Whether a class's polygon labels go to a place inside (#3268): in view too
                 // when their label point isn't (#3276).
-                let inside = |class: &rustgis_map::LabelClass, g: &Geometry| {
+                let goes_inside = |class: &rustgis_map::LabelClass, g: &Geometry| {
                     class.other_positions && class.places_inside_polygons() && matches!(g, Geometry::Polygon(_))
                 };
                 let any_inside =
@@ -6255,7 +6255,7 @@ fn render_frame(
                         }
                         // Moved by hand: one label, upright, where it was put.
                         let moved = if any_moved { moved_to(class, fid) } else { None };
-                        if point.is_none() && moved.is_none() && !along_line(class.placement, g) && !inside(class, g) {
+                        if point.is_none() && moved.is_none() && !along_line(class.placement, g) && !goes_inside(class, g) {
                             continue;
                         }
                         // Its feature's place, for a callout's line back to it: off the screen too
@@ -6666,7 +6666,7 @@ fn render_frame(
                             // A polygon's label trying other places (#3268) goes first where its
                             // shape fits best inside (a pole of inaccessibility), then here. A curved
                             // or guided one has its own course, which this is only what's left of.
-                            let tries = moved.is_none() && inside(class, g);
+                            let tries = moved.is_none() && goes_inside(class, g);
                             // The view the frame is shown in, where that isn't its own.
                             let shown = match &labels_to {
                                 Labels::Turned(to) | Labels::Tilted(to, _) => Some(*to),
