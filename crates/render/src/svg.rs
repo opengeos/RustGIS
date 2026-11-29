@@ -488,6 +488,7 @@ mod tests {
                 hide_other: false,
                 show_no_data: false,
                 exclude: vec![],
+                layer_order: Default::default(),
                 columns: 1,
                 labels: Default::default(),
                 color: None,
@@ -495,6 +496,7 @@ mod tests {
                 fit: rustgis_map::layout::LegendFit::Manual,
                 show_layer_names: rustgis_map::layout::LayerNames::Shown,
                 class_labels: Default::default(),
+                show_counts: Default::default(),
             },
         );
         assert_eq!(picture_dpi(&layout, 600.0, |e| !written_as_svg(e)), 600.0);
@@ -533,6 +535,7 @@ mod tests {
                 hide_other: false,
                 show_no_data: false,
                 exclude: vec![],
+                layer_order: Default::default(),
                 columns: 1,
                 labels: Default::default(),
                 color: None,
@@ -540,6 +543,7 @@ mod tests {
                 fit: rustgis_map::layout::LegendFit::Manual,
                 show_layer_names: rustgis_map::layout::LayerNames::Shown,
                 class_labels: Default::default(),
+                show_counts: Default::default(),
             },
         );
         let info = PageInfo::default();

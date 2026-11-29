@@ -4,13 +4,18 @@
 
 **Home › Select** picks features by clicking or dragging a box. Open **Select options** to choose
 **Select by Polygon** (click vertices; click the first vertex or double-click to finish), **Select by
-Lasso** (drag a freehand outline), or **Select by Radius** (drag from the centre to set a distance). Shift adds to the
-selection; Ctrl/Cmd removes; Esc cancels an unfinished outline. Area tools use even-odd fill, so a
-self-crossing outline selects its alternating filled regions. Radius uses the Neighborhood Explorer's
-local Mercator distance and retained geographic prefilter; its outline and readout are approximate
-and some features near the outline may be excluded. A feature reaching beyond 85.05°, where Web
-Mercator stops, is measured on the ground instead, so it may be selected outside the outline, which
-stops at 85.05°, or left out inside it. The main Select button remains click/rectangle selection.
+Lasso** (drag a freehand outline), or **Select by Radius**. For a radius, enter a distance and click
+its centre, or drag from the centre to an edge. A drag replaces the box's value; click another
+centre to reuse that distance or edit the box to correct it. Bare numbers use metres or feet,
+following the measurement setting; `m`, `km`, `ft` and `mi` suffixes select units explicitly.
+Use a decimal point and no thousands separators. Shift adds to the selection; Ctrl/Cmd removes;
+Esc cancels an unfinished outline. Area tools use even-odd fill, so a self-crossing outline
+selects its alternating filled regions. Radius uses the Neighborhood Explorer's local Mercator
+distance and retained geographic prefilter; its outline and readout are approximate and some
+features near the outline may be excluded. The radius outline must stay between 85.05°S and
+85.05°N; a radius crossing that limit is refused. A feature reaching beyond 85.05°, where Web
+Mercator stops, is measured on the ground instead, so it may be selected outside the outline or
+left out inside it. The main Select button remains click/rectangle selection.
 All selection tools take only features that are drawn, in selectable layers: a definition query or
 a display filter hiding a feature keeps it out, and a click picks the feature drawn on top among the
 selectable layers. **Select By Attributes** takes a SQL clause and checks it as you type and shows how many rows
@@ -469,6 +474,7 @@ Use these ids in `gp.run`'s `tool` parameter (`gp.tools` lists the available too
 | Ordinary Kriging | `kriging` | Analysis › Interpolation |
 | Zonal Statistics | `zonalStats` | Analysis › Raster |
 | Tabulate Area | `tabulateArea` | Analysis › Raster |
+| Check DEM | `checkDem` | Analysis › Terrain |
 | Kernel Density | `kernelDensity` | Analysis › Density |
 
 **Raster to PMTiles** (`rasterToPmtiles`) writes Web Mercator PNG tiles using the raster's current
@@ -2475,6 +2481,24 @@ refuses more than 1,000 class columns or 10 million output values. On the deskto
 the background with progress and Cancel; independent zones use several threads within the
 mask memory budget. Each zone's mask is filled as one step before its cells are scanned, so
 Cancel can wait for that mask fill to finish.
+
+## Checking an elevation model
+
+**Check DEM** (`checkDem`) finds the steps a relief shading shows glaring and a stretched grey
+raster hides: seams between tiles, voids filled at another level, cliffs at a reservoir's edge in a
+surface model. It writes a point per step, with `kind`, `size` (the drop) and the `elevation`
+there, and a summary of the count and the share of the model affected. It reports and changes
+nothing.
+
+A **step** is a drop to a neighbour of more than `stepHeight` (default 20) and more than
+`stepRatio` (default 5) times the larger of the drops just before and after it on the same line. A
+cliff whose face goes on dropping, cell after cell, is not one; a face one cell high between
+flatter ground is. Heights are in the model's elevation unit. Cells at the edge or
+next to no-data can't follow every line, and the summary says how many. The layer holds the first
+100,000 steps, from the top row down; the rest are counted. On a 1-second SRTM tile of the
+Quadrilátero Ferrífero, 82% of the steps lie within a cell of where SRTM and the Copernicus 30 m
+model differ by more than 10 m; the clean ANADEM terrain model of the Serra do Brigadeiro has 16
+per million cells. On the desktop it runs in the background with progress and Cancel.
 
 ## Zonal statistics and polygon clipping
 

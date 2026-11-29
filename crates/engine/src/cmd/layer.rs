@@ -7359,7 +7359,15 @@ fn add_sample(s: &mut Session, p: &Value) -> CmdResult {
     Ok(json!({"layer": id}))
 }
 
-/// Legends that leave out or label layer `old` of the active map, in the frames that show it,
+/// Gives `old` its new name `new` in a legend's list of layer names, each once, should the new
+/// name have been listed already.
+fn rename_listed(names: &mut Vec<String>, old: &str, new: &str) {
+    names.iter_mut().filter(|x| x.eq_ignore_ascii_case(old)).for_each(|x| *x = new.to_string());
+    let mut seen = std::collections::HashSet::new();
+    names.retain(|x| seen.insert(x.to_ascii_lowercase()));
+}
+
+/// Legends that leave out, order or label layer `old` of the active map, in the frames that show it,
 /// follow it: to its new name, or (`None`, the layer deleted) by dropping it, so a later layer of
 /// that name isn't left out or labelled unasked. Called once the layer is renamed or gone: while
 /// another layer still bears `old` (names may repeat), the legends keep it for that one. Renamed
@@ -7385,7 +7393,7 @@ pub(crate) fn legends_follow_layer(s: &mut Session, old: &str, new: Option<&str>
             .map(|e| e.id)
             .collect();
         for e in &mut layout.elements {
-            if let rustgis_map::layout::ElementKind::Legend { frame, exclude, labels, class_labels, .. } = &mut e.kind
+            if let rustgis_map::layout::ElementKind::Legend { frame, exclude, layer_order, labels, class_labels, .. } = &mut e.kind
                 && frames.contains(frame)
             {
                 // Its label (#1654), taken off the old name; onto the new one unless another layer
@@ -7417,19 +7425,14 @@ pub(crate) fn legends_follow_layer(s: &mut Session, old: &str, new: Option<&str>
                     Some(n) if shared && !exclude.iter().any(|x| x.eq_ignore_ascii_case(n)) => {
                         exclude.retain(|x| !x.eq_ignore_ascii_case(old));
                     }
-                    Some(n) => {
-                        exclude.iter_mut().filter(|x| x.eq_ignore_ascii_case(old)).for_each(|x| *x = n.to_string());
-                        // Once each, should the new name have been left out already.
-                        let mut seen: Vec<String> = Vec::new();
-                        exclude.retain(|x| {
-                            let first = !seen.iter().any(|y| y.eq_ignore_ascii_case(x));
-                            if first {
-                                seen.push(x.clone());
-                            }
-                            first
-                        });
-                    }
+                    Some(n) => rename_listed(exclude, old, n),
                     None => exclude.retain(|x| !x.eq_ignore_ascii_case(old)),
+                }
+                // Its place in the legend's order (#3279) goes with it; onto a name already
+                // there, the layers sharing it go together at the first of the two.
+                match new {
+                    Some(n) => rename_listed(layer_order, old, n),
+                    None => layer_order.retain(|x| !x.eq_ignore_ascii_case(old)),
                 }
             }
         }
@@ -7529,6 +7532,10 @@ fn references_follow_layer(s: &mut Session, old: &str, new: &str) {
     // And its block's walls layer (#1914).
     if let Some(walls) = s.map_mut().view.terrain.as_mut().and_then(|t| t.block.as_mut()).and_then(|b| b.walls_layer.as_mut()) {
         replace(walls);
+    }
+    // And the layer of its walls' top band (#2607).
+    if let Some(top) = s.map_mut().view.terrain.as_mut().and_then(|t| t.block.as_mut()).and_then(|b| b.walls_top.as_mut()) {
+        replace(&mut top.layer);
     }
     // And the raster its water's bed is read from (#2434).
     if let Some(bed) =
@@ -7888,6 +7895,12 @@ fn square_labels_follow_removal(s: &mut Session, names: &[String]) {
     }
 }
 
+/// What brings back a block's walls layer or top band after its layer is gone: a layer
+/// `rustgis_render::terrain::walls_layer` takes.
+fn back_as_walls_layer() -> &'static str {
+    "a polygon layer of that name comes back, the only layer so named and not one read a view at a time"
+}
+
 /// After layers called `names` are removed: a terrain drawn from one of them would lose its
 /// relief, or take another layer's heights by that name, so it is turned off, and said. Its water
 /// layer removed (#1915), the water keeps the name, so a layer of that name brings it back, and
@@ -7903,12 +7916,24 @@ fn terrain_follows_removal(s: &mut Session, names: &[String]) {
     }
     let dem = terrain_dem(s).filter(|d| names.iter().any(|n| n.eq_ignore_ascii_case(d)));
     // So does the block's walls layer (#1914): its walls are their own colour meanwhile. Not when
-    // the DEM goes too: the terrain, its block with it, is turned off below.
+    // the DEM goes too: the terrain, its block with it, is turned off below. Said whenever no layer
+    // of that name is left that the walls can be drawn from (`walls_layer`): none, or only one that
+    // isn't of polygons, or several sharing the name.
+    let drawable = |s: &Session, name: &str| rustgis_render::terrain::walls_layer(s.map(), name).is_some();
     let walls = s.map().view.terrain.as_ref().and_then(|t| t.block.as_ref()).and_then(|b| b.walls_layer.clone());
-    if let Some(w) = walls.filter(|w| dem.is_none() && names.iter().any(|n| n.eq_ignore_ascii_case(w)) && named_layers(s, w) == 0) {
+    if let Some(w) = walls.filter(|w| dem.is_none() && names.iter().any(|n| n.eq_ignore_ascii_case(w)) && !drawable(s, w)) {
+        s.notify(
+            format!("Terrain: the block's walls layer '{w}' was removed, so the walls are one colour until {}", back_as_walls_layer()),
+            false,
+        );
+    }
+    // And its walls' top band's (#2607): no band meanwhile.
+    let top = s.map().view.terrain.as_ref().and_then(|t| t.block.as_ref()).and_then(|b| b.walls_top.as_ref()).map(|t| t.layer.clone());
+    if let Some(l) = top.filter(|l| dem.is_none() && names.iter().any(|n| n.eq_ignore_ascii_case(l)) && !drawable(s, l)) {
         s.notify(
             format!(
-                "Terrain: the block's walls layer '{w}' was removed, so the walls are one colour until a layer of that name comes back"
+                "Terrain: the block's walls' top layer '{l}' was removed, so the walls have no top band until {}",
+                back_as_walls_layer()
             ),
             false,
         );
@@ -8352,7 +8377,7 @@ fn symbology(s: &mut Session, p: &Value) -> CmdResult {
     };
     let order = if rest.by_number { "by number" } else { "in text order" };
     // A view that holds the whole source says nothing.
-    let part = l.source.as_ref().is_some_and(|src| src.exact_count() != Some(l.dataset.features.len() as u64));
+    let part = l.source.as_ref().is_some_and(|src| !src.holds_only(l.dataset.features.len() as u64));
     let from_view = from_view.filter(|_| part).map(|then| (l.dataset.kept_features(&l.visible_rows()).count(), then));
     let mut dropped = None;
     let out = with(s, p, |l| {

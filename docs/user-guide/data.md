@@ -1750,6 +1750,16 @@ whole image is held: either way the layer is drawn without them, and a notice sa
 outside the raster casts nothing on it, and a grid spanning 0 to 360° casts nothing across its
 seam.
 
+**Shadow softness**, on a Shaded Relief layer (`raster.symbology` `"shadowSoftness"`, 0.5 to 15
+degrees), is how soft the edges of its cast shadows are: half the apparent size of the sun they are
+traced with. A shadow's edge is the share of the sun's disc the terrain hides, so a wider disc
+keeps a shadow sharp near what casts it and fades it farther away, as real shadows do; it isn't a
+blur. 5, the default, draws the shadows as before; a small value gives a crisp shadow line, for a
+large-scale map of a cliff, and a large one fades the shadows of a mountain range at a small scale.
+Changing it works the shadows out again, as moving the sun does, and going back to a softness used
+before draws at once. A value outside 0.5 to 15 is refused; `"shadowSoftness": null` goes back to
+the default. It changes nothing while Cast shadows is 0.
+
 **Sky visibility**, on a Shaded Relief layer (`raster.symbology` `"sky"`, 0 to 1), dims the
 relief's ambient light where the terrain around a cell hides part of the sky: valley floors, pits
 and the foot of a cliff get less of it than a plain or a ridge, whatever the sun. Each cell's sky is
@@ -1802,6 +1812,21 @@ hides part of the sky, the ground is drawn darker than the bar. Left unset, `amb
 0.25, as the relief was always drawn, or 0.5 with the balanced light, which keeps about the same
 contrast; `"ambient": null` goes back to that default. A Z factor of 1.5 to 2 suits the balanced
 light on 30 m data. Both are saved with the project only when set.
+
+**Aerial perspective**, on a Shaded Relief layer (`raster.symbology` `"aerial"`, 0 to 1), draws
+low ground with less contrast and hazed toward a light grey, as if seen through more air, so the
+high ground stands out from the hills, as relief artists draw it. The haze lightens dark colours
+and softens very light ones (above `#ECECEC`) slightly toward it. What is low follows the layer's
+stretch, as the colour ramp does: with `t` a cell's height on the stretch (0 at its low end, 1 at
+its high end) and
+`k = aerial × (1 − t)^1.5`, the cell's light is pulled `0.7 k` of the way toward flat ground's,
+and its colour, the fill light included, is mixed `0.45 k` of the way toward a light haze
+(`#ECECEC`). So the plains get most of it, the middle heights keep most of their relief and the
+summits none. 0, the default, draws the relief as before; 0.5 to 0.7 is a good start, and 1 washes
+the plains out. Set the stretch to the map's own heights, or the low end may be a sea floor or a
+pit. A layout's colour bar shows the haze but not the lowered contrast, which is the shading's. A
+value outside 0 to 1 is refused; `"aerial": null` or 0 removes it. It is saved with the project
+only when set.
 
 With **Resampling** set to bilinear, a Shaded Relief layer's light (its hillshade, cast shadows,
 sky visibility and fill light) and its rock tint are blended between the cells' centres, as its
