@@ -131,7 +131,7 @@ pub(super) fn collections(s: &mut Session, p: &Value) -> CmdResult {
         };
         let fetch_url = crate::service_logins::fetch_url(s.web_logins.is_anonymous() || b(p, "anonymous") == Some(true), &url);
         let fetched = crate::render::rustgis_tiles::cache::download_blocking_with_origin(&fetch_url)?;
-        collections_json_from_origin(s, &api, &fetched.bytes, &fetched.origin)
+        collections_json_from_origin(s, &api, &fetched.bytes, &fetched.origin.without_anonymous())
     }
 }
 
@@ -228,7 +228,8 @@ fn search(s: &mut Session, p: &Value) -> CmdResult {
             (crate::render::rustgis_tiles::cache::download_blocking_with_origin(&url)?, false)
         };
         let bytes = fetched.bytes;
-        let origin = fetched.origin;
+        // Read anonymously, its links resolve against the plain address.
+        let origin = fetched.origin.without_anonymous();
         let (items, next) = stac::parse_items_from_origin(&bytes, &origin)?;
         // A POST's next link is a request with a body, which is not an address to give back.
         let next = if posted {
@@ -374,7 +375,8 @@ fn item(p: &Value, anonymous: bool) -> Result<Item, String> {
 /// Revalidates the item at its fresh transport-observed origin, including any redirects.
 #[cfg(not(target_arch = "wasm32"))]
 fn item_downloaded(fetched: crate::render::rustgis_tiles::cache::Fetched, requested: &str) -> Result<Item, String> {
-    let mut item = stac::parse_item_from_origin(&fetched.bytes, &fetched.origin)?;
+    // Read anonymously, its assets resolve against the plain address.
+    let mut item = stac::parse_item_from_origin(&fetched.bytes, &fetched.origin.clone().without_anonymous())?;
     item.url.get_or_insert_with(|| requested.to_string());
     Ok(item)
 }
@@ -2129,6 +2131,23 @@ mod deferred_asset_tests {
         let public = Origin::connected("https://redirected.example/item.json", "93.184.216.34".parse().unwrap()).unwrap();
         let item = item_downloaded(Fetched { bytes, origin: public }, requested).unwrap();
         assert!(item.asset_href(Some("data")).is_err());
+    }
+
+    /// An item read anonymously comes back from an address wrapped for it: its relative assets
+    /// still resolve, against the plain address.
+    #[test]
+    fn an_anonymous_item_resolves_relative_assets() {
+        use crate::render::rustgis_tiles::{address::Origin, cache::Fetched, s3};
+        let requested = "https://catalog.example/a/item.json";
+        let bytes = json!({"type":"Feature","id":"scene","geometry":null,"properties":{},
+            "assets":{"data":{"href":"./scene.tif","roles":["data"]}},"links":[]})
+        .to_string()
+        .into_bytes();
+        let origin =
+            Origin::connected(requested, "93.184.216.34".parse().unwrap()).unwrap().retain_binding(&s3::anonymous(requested)).unwrap();
+        assert!(s3::split_anonymous(origin.url()).1, "the origin is wrapped as the transport gives it");
+        let item = item_downloaded(Fetched { bytes, origin }, requested).unwrap();
+        assert_eq!(item.asset_href(Some("data")).unwrap().1, "https://catalog.example/a/scene.tif");
     }
 
     #[test]

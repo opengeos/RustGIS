@@ -1384,6 +1384,22 @@ fn project_repair_reloads_an_anonymous_raster_anonymously() {
     assert_eq!(urls, [format!("rustgis-anonymous:{address}")], "the reload was not anonymous");
 }
 
+/// An S3 capability wrapper that a long parameter is cut through before it is scrubbed leaks
+/// nothing: cut in its header, the rest is redacted; cut in its address, what is kept is the plain
+/// address's start, whose named query secrets are taken out after.
+#[test]
+fn project_log_scrubs_an_s3_wrapper_cut_before_scrubbing() {
+    let secret = fixture_marker("cut_wrapper_token");
+    let address = format!("https://s3.example.org/b/k.tif?token={secret}&pad={}", "x".repeat(5000));
+    let wrapped = rustgis_data::s3_address::bind("0123456789abcdef", "https://s3.example.org", &address).unwrap();
+    for lead in [0, 4300] {
+        let note = format!("{}{wrapped}", "word ".repeat(lead / 5));
+        let logged = crate::log_params(&json!({ "note": note })).into_log_value().to_string();
+        assert!(!logged.contains(&secret), "a cut S3 wrapper's token reached the log: {logged}");
+        assert!(!logged.contains("rustgis-s3:"), "a cut S3 wrapper reached the log: {logged}");
+    }
+}
+
 /// A login far longer than the fixed margin a parameter is cut to before it is scrubbed (a
 /// bearer token or API key has no length cap) is still taken out whole where it crosses the bound
 /// the log keeps, in a text and in a field name.
