@@ -146,6 +146,9 @@ mod layout_legend_class_labels;
 #[path = "tests/layout_legend_counts.rs"]
 mod layout_legend_counts;
 
+#[path = "tests/layout_legend_order.rs"]
+mod layout_legend_order;
+
 #[path = "tests/layout_report_text.rs"]
 mod layout_report_text;
 
@@ -8620,6 +8623,9 @@ fn hostile_junk() -> Vec<Value> {
         json!({"kind": "legend", "element": 1, "classLabels": [{"Countries": [null]}]}),
         json!({"kind": "legend", "element": 1, "classLabels": {"Countries": {"Africa": f64::MAX}}}),
         json!({"kind": "legend", "element": 1, "showCounts": [{"x": f64::MAX}]}),
+        json!({"kind": "legend", "element": 1, "layerOrder": vec!["x".repeat(64); 1001]}),
+        json!({"kind": "legend", "element": 1, "layerOrder": [{"Countries": [null]}, f64::MAX]}),
+        json!({"kind": "legend", "element": 1, "layerOrder": f64::MAX}),
         // A QGIS project and style whose web layer and scale range are junk.
         json!({"text": "<qgis><projectlayers><maplayer type=\"raster\" hasScaleBasedVisibilityFlag=\"1\" minScale=\"NaN\" maxScale=\"-1e308\"><datasource>type=xyz&amp;url=&amp;zmax=999</datasource><layername></layername><provider>wms</provider><pipe><rasterrenderer opacity=\"inf\"/></pipe></maplayer></projectlayers></qgis>"}),
         // A label class placed along lines, with junk the placement and style read after it.
@@ -13316,6 +13322,7 @@ fn a_manual_legend_that_overflows_still_warns_and_a_fitted_one_does_not() {
         layer_names: true,
         text_size: pt,
         exclude: &[],
+        layer_order: &[],
         labels: &labels,
         class_labels: &NO_CLASS_LABELS,
         show_counts: false,
@@ -13368,6 +13375,7 @@ fn a_fit_that_cannot_make_a_legend_fit_says_so() {
         layer_names: true,
         text_size: pt,
         exclude: &[],
+        layer_order: &[],
         labels: &labels,
         class_labels: &NO_CLASS_LABELS,
         show_counts: false,
@@ -13447,6 +13455,7 @@ fn a_report_says_the_fitted_legends_on_its_layouts_that_no_longer_fit() {
         layer_names: true,
         text_size: pt,
         exclude: &[],
+        layer_order: &[],
         labels: &labels,
         class_labels: &NO_CLASS_LABELS,
         show_counts: false,
@@ -13512,6 +13521,7 @@ fn a_fitted_legend_that_no_longer_fits_says_so_at_export() {
         layer_names: true,
         text_size: pt,
         exclude: &[],
+        layer_order: &[],
         labels: &labels,
         class_labels: &NO_CLASS_LABELS,
         show_counts: false,
@@ -65074,6 +65084,57 @@ fn an_unread_delimited_file_is_named_once() {
 fn a_transparency_reads_back_without_float_noise() {
     assert_eq!(crate::cmd::project::percent(33.3), json!(33.3));
     assert_eq!(crate::cmd::project::percent(0.0), json!(0.0));
+}
+
+/// Every saved-item reader refuses files saved by a newer format version or requiring an unknown
+/// capability before deserializing, and Jupyter notebook import refuses any `nbformat` other than
+/// integer 4.
+#[test]
+fn saved_item_readers_refuse_future_format_requires_and_non_v4_nbformat() {
+    use base64::Engine;
+    let mut s = world();
+    let cases: &[(&str, Value)] = &[
+        ("presentation.import", json!({"name": "Deck", "pages": []})),
+        ("report.open", json!({"name": "Rep", "layer": "Cities"})),
+        ("notebook.open", json!({"name": "Notes", "cells": []})),
+        ("bookmark.import", json!({"type": "rustgisBookmarks", "bookmarks": []})),
+    ];
+    for (cmd, base) in cases {
+        let mut future = base.clone();
+        future["format"] = json!(999);
+        let err = s.run(cmd, &json!({"text": future.to_string()})).unwrap_err();
+        assert!(err.contains("newer RustGIS"), "{cmd} future format: {err}");
+
+        let mut req = base.clone();
+        req["requires"] = json!(["future-feature-x"]);
+        let err = s.run(cmd, &json!({"text": req.to_string()})).unwrap_err();
+        assert!(err.contains("future-feature-x"), "{cmd} unknown requires: {err}");
+    }
+
+    // Deep learning package (`dl.import`) checks `model.json` inside the ZIP archive.
+    let make_dlpk = |model_json: &Value| -> String {
+        let buf = rustgis_data::zip::write(&[("model.json".into(), model_json.to_string().into_bytes())]).unwrap();
+        base64::engine::general_purpose::STANDARD.encode(buf)
+    };
+    let future_dl = make_dlpk(&json!({"format": 999, "name": "M"}));
+    let err = s.run("dl.import", &json!({"data": future_dl})).unwrap_err();
+    assert!(err.contains("newer RustGIS"), "dl.import future format: {err}");
+    let req_dl = make_dlpk(&json!({"requires": ["future-dl-op"], "name": "M"}));
+    let err = s.run("dl.import", &json!({"data": req_dl})).unwrap_err();
+    assert!(err.contains("future-dl-op"), "dl.import unknown requires: {err}");
+
+    // Jupyter notebooks must declare integer `nbformat: 4`.
+    for (bad, needle) in [
+        (json!({"nbformat": 5, "cells": []}), "nbformat 5"),
+        (json!({"nbformat": 3, "cells": []}), "nbformat 3"),
+        (json!({"nbformat": "4", "cells": []}), "nbformat"),
+        (json!({"nbformat": null, "cells": []}), "nbformat"),
+    ] {
+        let err = s.run("notebook.open", &json!({"text": bad.to_string()})).unwrap_err();
+        assert!(err.contains(needle), "expected {needle} for {bad}, got: {err}");
+    }
+    let ok_v4 = json!({"nbformat": 4, "cells": [{"cell_type": "markdown", "source": "ok"}]});
+    s.run("notebook.open", &json!({"text": ok_v4.to_string()})).unwrap();
 }
 
 /// Headless sessions emit the CJK font-folder scan notice once through `Session::run` when a

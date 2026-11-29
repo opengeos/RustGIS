@@ -175,6 +175,7 @@ const COMMAND_CAPABILITIES: &[(&str, CommandCheck)] = &[
     ("layout-legend-fit", command_uses_legend_fit),
     ("layout-legend-class-labels", command_uses_legend_class_labels),
     ("layout-legend-counts", command_uses_legend_counts),
+    ("layout-legend-order", command_uses_legend_order),
     ("layout-scale-bar-details", command_uses_scale_bar_details),
     ("dggs-system", command_uses_dggs_system),
     ("label-weight", command_weighs_labels),
@@ -221,10 +222,14 @@ fn command_sets_publication_legend(id: &str, params: &Value) -> bool {
 
 /// A saved `raster.symbology` that sets a Shaded Relief's shadow softness (#3144): an older reader
 /// runs it without the key, saying nothing, so the shadows would be traced at the default disc.
-/// `null` asks for that default.
+/// Read as the command reads it (its type, and a numeric string is its number): `null` and the
+/// default, which the command keeps as none, ask for that disc; another renderer reads no softness.
 fn command_sets_shadow_softness(id: &str, params: &Value) -> bool {
     match id {
-        "raster.symbology" => params.get("shadowSoftness").is_some_and(|v| !v.is_null()),
+        "raster.symbology" => {
+            crate::cmd::raster::symbology_is_relief(params)
+                && crate::cmd::f(params, "shadowSoftness").is_some_and(|v| v != rustgis_map::shadow::SOFT_EDGE)
+        }
         "script.run" => params.get("script").and_then(Value::as_str).is_some_and(|s| script_uses(s, command_sets_shadow_softness)),
         _ => false,
     }
@@ -232,11 +237,11 @@ fn command_sets_shadow_softness(id: &str, params: &Value) -> bool {
 
 /// A saved `raster.symbology` that sets a Shaded Relief's aerial perspective (#3141): an older reader
 /// runs it without the key, saying nothing, so the low ground would be drawn without its haze.
-/// Read as the command reads it (a numeric string is its number): `null` and 0 ask for none,
-/// which an older reader draws.
+/// Read as the command reads it (its type, and a numeric string is its number): `null` and 0 ask
+/// for none, which an older reader draws; another renderer reads no aerial perspective.
 fn command_sets_aerial(id: &str, params: &Value) -> bool {
     match id {
-        "raster.symbology" => crate::cmd::f(params, "aerial").is_some_and(|v| v != 0.0),
+        "raster.symbology" => crate::cmd::raster::symbology_is_relief(params) && crate::cmd::f(params, "aerial").is_some_and(|v| v != 0.0),
         "script.run" => params.get("script").and_then(Value::as_str).is_some_and(|s| script_uses(s, command_sets_aerial)),
         _ => false,
     }
@@ -480,6 +485,23 @@ fn command_uses_legend_class_labels(id: &str, params: &Value) -> bool {
 /// Whether a layout element is a legend with its own text for a class.
 fn legend_labels_classes(e: &rustgis_map::layout::Element) -> bool {
     e.kind.legend_labels_classes()
+}
+
+/// A layout command that gives a legend its own order of layers (#3279): an older reader ignores
+/// `layerOrder`, and a legend saved with it, listing them as the map draws them. `null` and an
+/// empty list only give the map's order back.
+fn command_uses_legend_order(id: &str, params: &Value) -> bool {
+    match id {
+        "layout.addElement" | "layout.update" => params.get("layerOrder").and_then(Value::as_array).is_some_and(|names| !names.is_empty()),
+        "layout.import" | "report.existingTemplate" => imported_layout_uses(params, &["\"layer_order\""], legend_orders_layers),
+        "script.run" => params.get("script").and_then(Value::as_str).is_some_and(|s| script_uses(s, command_uses_legend_order)),
+        _ => false,
+    }
+}
+
+/// Whether a layout element is a legend with its own order of layers.
+fn legend_orders_layers(e: &rustgis_map::layout::Element) -> bool {
+    matches!(&e.kind, rustgis_map::layout::ElementKind::Legend { layer_order, .. } if !layer_order.is_empty())
 }
 
 /// A layout command that makes a legend show feature counts (#3237): an older reader ignores
@@ -1351,6 +1373,7 @@ fn layout_capabilities(layouts: &[rustgis_map::layout::Layout]) -> Vec<&'static 
         (elements().any(legends_fitting), "layout-legend-fit"),
         (elements().any(legend_labels_classes), "layout-legend-class-labels"),
         (elements().any(legend_counts_features), "layout-legend-counts"),
+        (elements().any(legend_orders_layers), "layout-legend-order"),
         (elements().any(bar_details), "layout-scale-bar-details"),
         (layouts.iter().any(|l| l.paper.is_some()), "layout-page-color"),
         (elements().any(text_statistics), "layout-text-statistics"),
@@ -1702,6 +1725,7 @@ mod tests {
             (&["layout-legend-fit"], "layout.update", json!({"element": 1, "fit": "adjustSize"})),
             (&["layout-legend-class-labels"], "layout.update", json!({"element": 1, "classLabels": {"a": {"x": "X"}}})),
             (&["layout-legend-counts"], "layout.update", json!({"element": 1, "showCounts": true})),
+            (&["layout-legend-order"], "layout.update", json!({"element": 1, "layerOrder": ["a"]})),
             (&["dggs-system"], "a5Grid", json!({"system": "H3"})),
             (&["dggs-system"], "a5Aggregate", json!({"system": "S2"})),
             (&["label-weight"], "labels.placement", json!({"weight": 9})),
@@ -1722,6 +1746,17 @@ mod tests {
             // Read as the command reads it: a numeric string is its number, so "0" is none too.
             (&[], "raster.symbology", json!({"type": "shadedRelief", "aerial": "0"})),
             (&["shaded-relief-aerial"], "raster.symbology", json!({"type": "shadedRelief", "aerial": "0.5"})),
+            // Only a Shaded Relief draws them, its type read as the command reads it: left out, the
+            // command draws a stretch, which an older reader draws the same.
+            (&[], "raster.symbology", json!({"type": "stretch", "aerial": 0.6, "shadowSoftness": 1.5})),
+            (&[], "raster.symbology", json!({"aerial": 0.6, "shadowSoftness": 1.5})),
+            (&["shaded-relief-aerial"], "raster.symbology", json!({"type": "hillshade", "aerial": 0.6})),
+            (&["shaded-relief-shadow-softness"], "raster.symbology", json!({"type": "Shaded Relief", "shadowSoftness": 1.5})),
+            // The default softness, 5, is kept as none, which an older reader draws; a numeric
+            // string is its number.
+            (&[], "raster.symbology", json!({"type": "shadedRelief", "shadowSoftness": 5})),
+            (&[], "raster.symbology", json!({"type": "shadedRelief", "shadowSoftness": "5"})),
+            (&["shaded-relief-shadow-softness"], "raster.symbology", json!({"type": "shadedRelief", "shadowSoftness": "1.5"})),
             // An SVG image is a picture marker as well, in a node as in a saved command.
             (&["picture-markers", "svg-markers"], "layer.marker", json!({"image": svg})),
             (&[], "buffer", json!({"input": "Cities", "distance": 1})),
@@ -1742,9 +1777,14 @@ mod tests {
         let missing: Vec<&str> = COMMAND_CAPABILITIES.iter().map(|&(name, _)| name).filter(|name| !covered.contains(name)).collect();
         assert!(missing.is_empty(), "add a sample for each command capability, missing: {missing:?}");
         // A saved script's step is read as the command reads it too.
-        for (aerial, needs) in [("0", false), ("0.5", true)] {
-            let script = format!(r#"raster.symbology {{"type": "shadedRelief", "aerial": "{aerial}"}}"#);
-            assert_eq!(command_sets_aerial("script.run", &json!({ "script": script })), needs, "{aerial}");
+        for (key, value, needs) in
+            [("aerial", "0", false), ("aerial", "0.5", true), ("shadowSoftness", "5", false), ("shadowSoftness", "1.5", true)]
+        {
+            for kind in ["shadedRelief", "stretch"] {
+                let script = format!(r#"raster.symbology {{"type": "{kind}", "{key}": "{value}"}}"#);
+                let uses = if key == "aerial" { command_sets_aerial } else { command_sets_shadow_softness };
+                assert_eq!(uses("script.run", &json!({ "script": script })), needs && kind == "shadedRelief", "{kind} {key} {value}");
+            }
         }
     }
 
