@@ -43,6 +43,8 @@ const MAX_ROUNDS: usize = 12;
 const MAX_AT: u64 = u64::MAX >> 1;
 /// The most COG tiles one map tile may need (past that, a coarser overview is read).
 const MAX_PER_TILE: usize = 16;
+/// The most strips of a GeoTIFF in strips one map tile takes (#2592): two a row of its pixels.
+const MAX_STRIPS_PER_TILE: usize = 2 * SIZE as usize;
 /// The most tiles of the coarsest overview read for the stretch.
 const MAX_STATS_TILES: usize = 16;
 /// Decoded tiles kept, in samples.
@@ -373,14 +375,14 @@ fn forget_file_in(t: &mut Tiles, url: &str) {
 pub fn info(url: &str) -> Result<Option<Arc<Info>>, String> {
     crate::cache::check_still(&crate::cache::current_still())?;
     crate::logins::check(url).map_err(str::to_string)?;
-    let url = split(url).0;
+    let (url, look) = split(url);
     // A local file written again since its header was read is read again (as with `with_info`).
     #[cfg(not(target_arch = "wasm32"))]
     forget_if_rewritten(url);
     {
         let i = infos().lock().unwrap_or_else(|e| e.into_inner());
         match i.get(url) {
-            Some(State::Ready(info, reach)) if *reach <= crate::cache::ceiling_for(url) => return drawn(info.clone()).map(Some),
+            Some(State::Ready(info, reach)) if *reach <= crate::cache::ceiling_for(url) => return drawn(info.clone(), look.cube).map(Some),
             Some(State::Loading(..)) => return Ok(None),
             Some(State::Failed(e, at, reach)) if *reach == crate::cache::ceiling_for(url) => {
                 // Not read again until its wait is over: the map draws again then.
@@ -403,9 +405,9 @@ pub fn info(url: &str) -> Result<Option<Arc<Info>>, String> {
 pub fn info_landed(url: &str) -> Option<Arc<Info>> {
     crate::cache::check_still(&crate::cache::current_still()).ok()?;
     crate::logins::check(url).ok()?;
-    let url = split(url).0;
+    let (url, look) = split(url);
     match infos().lock().unwrap_or_else(|e| e.into_inner()).get(url) {
-        Some(State::Ready(info, reach)) if *reach <= crate::cache::ceiling_for(url) => drawn(info.clone()).ok(),
+        Some(State::Ready(info, reach)) if *reach <= crate::cache::ceiling_for(url) => drawn(info.clone(), look.cube).ok(),
         _ => None,
     }
 }
@@ -446,7 +448,12 @@ fn forget_if_rewritten(url: &str) {
 /// Shares parsed headers and loading waiters, retaining retry delays only for resource failures.
 /// A file in strips is refused, as one the map draws from it read whole ([`drawn`]).
 fn with_info(url: &str, then: Box<dyn FnOnce(Result<Arc<Info>, String>) + Send>) {
-    with_any_info(url, Box::new(move |r| then(r.and_then(drawn))));
+    with_drawn_info(url, false, then);
+}
+
+/// [`with_info`], a file in strips too when it is a data cube's (`cube`, [`drawn`]).
+fn with_drawn_info(url: &str, cube: bool, then: Box<dyn FnOnce(Result<Arc<Info>, String>) + Send>) {
+    with_any_info(url, Box::new(move |r| then(r.and_then(|info| drawn(info, cube)))));
 }
 
 /// [`with_info`], a file in strips too: for a window read from its strips ([`window_info_until`]).
@@ -454,11 +461,12 @@ fn with_any_info(url: &str, then: Box<dyn FnOnce(Result<Arc<Info>, String>) + Se
     with_info_at(url, crate::cache::ceiling_for(url), then);
 }
 
-/// A file's header, for the map to draw it in place: a file in strips (#2592), whose strips are
-/// read for a window only (it has no overviews to draw from), is refused as before, so the map
-/// draws it from the file read whole.
-fn drawn(info: Arc<Info>) -> Result<Arc<Info>, String> {
-    if info.layout.strips { Err(format!("{NOT_COG}: a GeoTIFF in strips is read whole")) } else { Ok(info) }
+/// A file's header, for the map to draw it in place. A file in strips (#2592) is drawn in place
+/// when it is a data cube's (`cube`: a scene a date, too large to download for each, such as the
+/// Brazil Data Cube's), a map tile from the strips of its rows; any other is refused as before, so
+/// the map draws it from the file read whole.
+fn drawn(info: Arc<Info>, cube: bool) -> Result<Arc<Info>, String> {
+    if info.layout.strips && !cube { Err(format!("{NOT_COG}: a GeoTIFF in strips is read whole")) } else { Ok(info) }
 }
 
 /// Retains a waiter's original ceiling when another reader's in-flight load must finish first.
@@ -912,8 +920,15 @@ fn with_stretch(info: Arc<Info>, file: String, look: Look, then: StretchThen) {
     let colour = info.colour(&look);
     let coarsest = stats_level(&info.layout.levels);
     let n = info.layout.levels.get(coarsest).map(|l| l.tiles() as usize).unwrap_or(0);
+    // A file in strips (a data cube's, #2592): strips spread down the image, as many as a
+    // stretch reads tiles, each the image's width.
+    let tiles: Vec<u32> = if info.layout.strips {
+        (0..n.min(MAX_STATS_TILES)).map(|k| (k * n / n.clamp(1, MAX_STATS_TILES)) as u32).collect()
+    } else {
+        (0..n.min(MAX_STATS_TILES) as u32).collect()
+    };
     // Too many tiles to read for it: the values' full range for the type.
-    if n == 0 || n > MAX_STATS_TILES {
+    if n == 0 || (n > MAX_STATS_TILES && !info.layout.strips) {
         let s = vec![type_range(&info.layout, look.aef); colour.len()];
         keep_stretch(&info, (colour, look.aef), s.clone());
         then(Ok(s));
@@ -934,7 +949,6 @@ fn with_stretch(info: Arc<Info>, file: String, look: Look, then: StretchThen) {
         }
         reading.insert(key.clone(), vec![then]);
     }
-    let tiles: Vec<u32> = (0..n as u32).collect();
     let i = info.clone();
     let shown_bands = colour.len();
     let key_aef = look.aef;
@@ -1376,8 +1390,9 @@ pub(crate) fn fetch(url: &str, done: Done) {
     let (file, look) = split(&archive);
     let file = file.to_string();
     let f = file.clone();
-    with_info(
+    with_drawn_info(
         &file,
+        look.cube,
         Box::new(move |info| match info {
             Ok(info) => {
                 let i = info.clone();
@@ -1472,12 +1487,15 @@ fn draw(info: Arc<Info>, url: String, look: &Look, stretch: &[(f32, f32)], z: u8
         .find(|(_, l)| info.layout.transform_of(l).pixel_width.abs() <= target * 1.25)
         .map(|(i, _)| i)
         .unwrap_or(0);
+    // A file in strips (a data cube's, #2592): about a strip a row of the map tile's pixels,
+    // whatever its scale, as a strip is the image's width.
+    let (most, cap) = if info.layout.strips { (MAX_STRIPS_PER_TILE, MAX_STRIPS_PER_TILE) } else { (MAX_PER_TILE, MAX_PER_TILE * 4) };
     let (spots, wanted) = loop {
         let spots = locate(&info, level, &native);
         let mut wanted: Vec<u32> = spots.iter().flatten().map(|(t, _)| *t).collect();
         wanted.sort_unstable();
         wanted.dedup();
-        if wanted.len() <= MAX_PER_TILE || level + 1 >= levels.len() {
+        if wanted.len() <= most || level + 1 >= levels.len() {
             break (spots, wanted);
         }
         level += 1;
@@ -1486,8 +1504,14 @@ fn draw(info: Arc<Info>, url: String, look: &Look, stretch: &[(f32, f32)], z: u8
         done(Ok(Vec::new()));
         return;
     }
-    if wanted.len() > MAX_PER_TILE * 4 {
+    if wanted.len() > cap {
         done(Err("too many GeoTIFF tiles for one map tile".into()));
+        return;
+    }
+    // The strips kept for one map tile within half the tiles' budget, so the next one's fit too.
+    let per = levels.get(level).map_or(0, |l| l.tile_width as usize * l.tile_height as usize * info.layout.chunk_bands());
+    if info.layout.strips && wanted.len().saturating_mul(per) > BUDGET / 2 {
+        done(Err(format!("{} strips of {per} values for one map tile: too wide to draw in place", wanted.len())));
         return;
     }
     let colour = info.colour(look);
@@ -1660,10 +1684,10 @@ pub fn forget_dropped(url: &str) {
 /// line): `Ok(false)` for any other file, read whole instead.
 #[cfg(not(target_arch = "wasm32"))]
 pub fn probe_blocking(url: &str) -> Result<bool, String> {
-    let url = split(url).0;
+    let (url, look) = split(url);
     ask_again_if_dropped(url);
     let (tx, rx) = std::sync::mpsc::channel();
-    with_info(url, Box::new(move |r| tx.send(r.map(|_| ())).unwrap_or_default()));
+    with_drawn_info(url, look.cube, Box::new(move |r| tx.send(r.map(|_| ())).unwrap_or_default()));
     match rx.recv_timeout(std::time::Duration::from_secs(60)) {
         Ok(Ok(())) => Ok(true),
         Ok(Err(e)) if read_whole(&e) => Ok(false),
@@ -1675,10 +1699,11 @@ pub fn probe_blocking(url: &str) -> Result<bool, String> {
 /// Whether the file at `url` is a cloud-optimised GeoTIFF, off the frame (the app): `then` gets
 /// `Ok(false)` for any other file, read whole instead.
 pub fn probe(url: &str, then: Box<dyn FnOnce(Result<bool, String>) + Send>) {
-    let url = split(url).0;
+    let (url, look) = split(url);
     ask_again_if_dropped(url);
-    with_info(
+    with_drawn_info(
         url,
+        look.cube,
         Box::new(move |r| {
             then(match r {
                 Ok(_) => Ok(true),
@@ -1720,15 +1745,12 @@ pub fn window_info_until(url: &str, stop: &std::sync::atomic::AtomicBool) -> Res
 /// [`info_until`], a file in strips too when `strips`.
 #[cfg(not(target_arch = "wasm32"))]
 fn info_until_then(url: &str, stop: &std::sync::atomic::AtomicBool, strips: bool) -> Result<Arc<Info>, String> {
-    let url = split(url).0;
+    let (url, look) = split(url);
     ask_again_if_dropped(url);
     let (tx, rx) = std::sync::mpsc::channel();
     let then: Box<dyn FnOnce(Result<Arc<Info>, String>) + Send> = Box::new(move |r| tx.send(r).unwrap_or_default());
-    if strips {
-        with_any_info(url, then)
-    } else {
-        with_info(url, then)
-    }
+    // A data cube's file in strips is drawn in place too ([`drawn`]).
+    with_drawn_info(url, strips || look.cube, then);
     wait_until(&rx, Duration::from_secs(120), stop).map_err(|stopped| stopped_or(stopped, url, "no answer in two minutes"))?
 }
 
@@ -2248,6 +2270,41 @@ mod tests {
             let (x, y) = ((2 + 5 * (k % 60)).min(296), (2 + 5 * (k / 60)).min(244));
             assert_eq!(v.to_bits(), full[y * 297 + x].to_bits(), "value {k}");
         }
+        crate::cache::clear_fetcher();
+        super::forget_file(url);
+    }
+
+    /// A data cube's GeoTIFF in strips (#2592) is drawn in place: a map tile from the strips of
+    /// its rows, read by range and kept, its stretch from strips spread down the image. Any other
+    /// address of it is refused, as a file the map reads whole.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_data_cubes_geotiff_in_strips_is_drawn_from_its_strips() {
+        let _turn = crate::cache::turn();
+        let file = Arc::new(cog::example_strips(300, 200, 1));
+        let (bytes, _) = serve_strips(file.clone(), Arc::new(AtomicU64::new(u64::MAX)), 0);
+        let url = "https://strips-cog.invalid/cube.tif";
+        let cube = format!("{url}#cube=1");
+        assert_eq!(super::probe_blocking(url), Ok(false), "a single file is read whole");
+        assert_eq!(super::probe_blocking(&cube), Ok(true), "a cube's is drawn in place");
+        // Map tile 6/33/23 (5.6° to 11.3° E, 41° to 45.1° N) over the file's south-west.
+        let tile = |address: &str| {
+            let (tx, rx) = std::sync::mpsc::channel();
+            super::fetch(&format!("cog:6/33/23@{address}"), Box::new(move |r| tx.send(r).unwrap_or_default()));
+            rx.recv_timeout(Duration::from_secs(20)).unwrap()
+        };
+        assert!(tile(url).is_err_and(|e| e.contains(NOT_COG)), "not drawn as a single file");
+        let before = bytes.load(Ordering::SeqCst);
+        assert!(!tile(&cube).unwrap().is_empty(), "drawn");
+        let read = bytes.load(Ordering::SeqCst) - before;
+        assert!(read > 0 && read < file.len() as u64 * 2 / 3, "{read} bytes of {}", file.len());
+        let kept = bytes.load(Ordering::SeqCst);
+        assert!(!tile(&cube).unwrap().is_empty());
+        assert_eq!(bytes.load(Ordering::SeqCst), kept, "drawn again from the strips kept");
+        // The values run from −597 to 2093: not the type's full range.
+        let info = super::info(&cube).unwrap().unwrap();
+        let stretch = info.stretch.lock().unwrap().values().next().cloned().unwrap();
+        assert!(stretch[0].0 > -1000.0 && stretch[0].1 < 2200.0, "{stretch:?}");
         crate::cache::clear_fetcher();
         super::forget_file(url);
     }
