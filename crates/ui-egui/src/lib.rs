@@ -10333,7 +10333,7 @@ mod download_service_tests {
             for most in [Some(usize::MAX), None] {
                 app.offer_most = most;
                 app.run(id, params.clone()).unwrap_or_else(|e| panic!("{id}: {e}"));
-                assert_eq!(std::mem::take(&mut *taken.lock().unwrap()), [file.clone()], "{id}");
+                assert_eq!(std::mem::take(&mut *taken.lock().unwrap()), [file.as_str()], "{id}");
                 assert!(app.session.notices_since(mark).iter().any(|n| n.text.starts_with(&format!("Download offered: {file}"))), "{id}");
                 assert!(!app.session.notices_since(mark).iter().any(|n| n.text.starts_with("Exported ")), "{id}");
             }
