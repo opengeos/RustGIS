@@ -149,7 +149,8 @@ fn figures_row(row: &mut impl FnMut(&str, String), d: &Draft) {
         None if typed.is_empty() => tl!("(none)").to_string(),
         None => typed,
         Some(_) if typed.is_empty() => return,
-        Some(why) => not_used(why, &typed),
+        // Each line says it: said once, it would read as the last figure's alone.
+        Some(why) => typed.lines().map(|line| not_used(why, line)).collect::<Vec<_>>().join("\n"),
     };
     row(tl!("Figures"), value);
 }
@@ -250,7 +251,7 @@ mod tests {
         h.run_steps(4);
         for text in [
             "Census (not used: not an edge sheet)",
-            "12 · towns\nlost\n40 (not used: not an edge or panel sheet)",
+            "12 · towns (not used: not an edge or panel sheet)\nlost (not used: not an edge or panel sheet)\n40 (not used: not an edge or panel sheet)",
             "#1B2430 (not used: not an edge sheet)",
         ] {
             assert!(h.query_by_label(text).is_some(), "{text}");
