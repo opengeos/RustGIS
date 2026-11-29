@@ -15,6 +15,7 @@ pub mod date_format;
 mod dbf;
 pub mod diagnostics;
 pub mod dirs;
+pub mod display_marks;
 pub mod dxf;
 pub mod esripbf;
 pub mod export;
@@ -40,6 +41,7 @@ pub mod memory;
 pub mod ogc;
 pub mod osm;
 pub mod photo;
+pub mod png;
 pub mod progress;
 pub mod provenance;
 #[cfg(not(target_arch = "wasm32"))]
