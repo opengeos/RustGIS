@@ -3918,7 +3918,7 @@ Sepia	ສີນ້ຳຕານເຊເປຍ
 Sequential	ຕາມລຳດັບ
 Serif	ມີຫາງ (Serif)
 Server	ເຊີບເວີ
-Server or server\\instance	ເຊີບເວີ ຫຼື ເຊີບເວີ\\instance
+Server or server\\instance	ເຊີບເວີ ຫຼື ເຊີບເວີ\\ອິນສະແຕນ
 Server reachable, but no tile at {z}/0/0. Check the address and the layer's zoom range.	ເຊີບເວີເຂົ້າເຖິງໄດ້, ແຕ່ບໍ່ມີແຜ່ນທີ່ {z}/0/0. ກວດທີ່ຢູ່ ແລະ ຂອບເຂດການຊູມຂອງຊັ້ນຂໍ້ມູນ.
 Service	ການບໍລິການ
 Service Area	ເຂດໃຫ້ບໍລິການ
