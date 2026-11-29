@@ -34,15 +34,17 @@ use crate::mesh_tiles::MadeTile;
 
 /// The most bytes of meshes kept, with what each was made from ([`ENTRY_BYTES`] and its rows): a
 /// sixteenth of the computer's memory, from 128 MB (about 3.3 million vertices; a phone, a
-/// computer whose memory isn't known) to 640 MB. From about 4 GB of memory up it is at least the
-/// scene's budget ([`crate::mesh::scene_vertices`], 240 MB and up), so a scene's layers can all be
-/// kept: a pan or a tilted view's pan then makes only the tiles it brings in. Below that, and on a
-/// phone, a big scene keeps what fits (the near bands first, as a tilted view draws them) and a pan
-/// makes the rest again, as before. 32 MB in the browser. The meshes kept are shared with the
-/// scene on screen, so what this holds beside it is mostly the tiles of the last scene no longer
-/// in view. Past it, the
-/// meshes used longest ago go first, but never one a scene being drawn has used ([`Scene`]): when
-/// the newest doesn't fit beside those, it isn't kept. Read once (`memory::physical`).
+/// computer whose memory isn't known) to 640 MB. The scene's budget
+/// ([`crate::mesh::scene_vertices`]) is a sixteenth of the memory too, from 240 MB, but counts
+/// vertices only, where this counts their indices and tiles as well: from about 4 GB of memory up
+/// most of a scene's layers are kept, all of them when the scene is well within its budget, and a
+/// pan or a tilted view's pan makes only the tiles it brings in. Below that, and on a phone, a big
+/// scene keeps what fits (the near bands first, as a tilted view draws them) and a pan makes the
+/// rest again, as before. 32 MB in the browser. The meshes kept are shared with the scene on
+/// screen, so what this holds beside it is mostly the tiles of the last scene no longer in view.
+/// Past it, the meshes used longest ago go first, but never one a scene being drawn has used
+/// ([`Scene`]): when the newest doesn't fit beside those, it isn't kept. Read once
+/// (`memory::physical`).
 pub(crate) fn max_bytes() -> usize {
     if cfg!(target_arch = "wasm32") {
         return 32 << 20;
@@ -598,8 +600,8 @@ mod tests {
         ] {
             assert_eq!(super::max_bytes_for(memory, phone), want, "{memory:?} bytes, phone {phone}");
         }
-        // From about 4 GB up a scene's least budget (6 million vertices at 40 bytes,
-        // `mesh::scene_vertices`) can all be kept; both are a sixteenth of the memory past it.
+        // From about 4 GB up this holds a scene's least budget of vertices (6 million at 40
+        // bytes, `mesh::scene_vertices`); both are a sixteenth of the memory past it.
         assert!(super::max_bytes_for(Some(4 * GB), false) >= 6_000_000 * 40);
         assert!(super::max_bytes_for(Some(2 * GB), false) < 6_000_000 * 40);
     }
@@ -646,6 +648,53 @@ mod tests {
         assert_eq!(super::taken().len(), bands, "one whole mesh a band");
         let shared = meshes(&afresh).into_iter().map(|m| m.0).collect::<Vec<_>>();
         assert_eq!(meshes(&again).into_iter().map(|m| m.0).collect::<Vec<_>>(), shared);
+    }
+
+    /// A tilted view's bands keep the layer's meshes one a band, sharing one copy of the rows
+    /// they drew; each band keeps its last two views ([`VIEWS`]), not its first.
+    #[test]
+    fn a_tilted_views_bands_share_their_rows_and_keep_two_views_each() {
+        super::clear();
+        let mut m = Map::new("Map");
+        m.basemap = rustgis_map::Basemap::Blank;
+        m.graticule = false;
+        let mut d = Dataset::new("lines", GeometryType::Polyline, vec![]);
+        for n in 0u32..20 {
+            let k = f64::from(n);
+            d.push(Some(Geometry::Line(vec![vec![Coord::new(-14.0 + k, -9.0), Coord::new(12.0 - k, 11.0)]])), vec![]);
+        }
+        m.add_dataset(d);
+        let at = |x: f64| View {
+            width: 1600.0,
+            height: 1000.0,
+            pixels_per_point: 1.0,
+            camera: Camera { center: rustgis_geom::lonlat_to_merc(Coord::new(x, -2.0)), res: 400.0, bearing: 0.0, pitch: 60.0 },
+            sky: false,
+        };
+        let bands = at(0.0).camera.tilt_bands(1600.0, 1000.0).len();
+        assert!(bands >= 2, "bands");
+        // (band slot, the ground's first corner, rows) of each kept mesh.
+        let kept = || {
+            super::with_meshes(|m| {
+                m.kept
+                    .iter()
+                    .filter_map(|k| k.made.band.map(|b| (b.slot, b.ground[0].x.to_bits(), Arc::clone(&k.rows))))
+                    .collect::<Vec<_>>()
+            })
+        };
+        scene(&mut m, &at(0.0));
+        let first = kept();
+        assert_eq!(first.len(), bands, "one mesh a band");
+        assert!(first.iter().all(|(_, _, r)| Arc::ptr_eq(r, &first[0].2)), "one copy of the rows");
+        scene(&mut m, &at(1.0));
+        scene(&mut m, &at(2.0));
+        let views = |x: f64| at(x).camera.tilt_bands(1600.0, 1000.0).iter().map(|b| b.ground[0].x.to_bits()).collect::<Vec<_>>();
+        let (oldest, last) = (views(0.0), [views(1.0), views(2.0)].concat());
+        let now = kept();
+        for slot in 0..bands {
+            assert_eq!(now.iter().filter(|(s, _, _)| *s == slot).count(), 2, "band {slot} keeps two views");
+        }
+        assert!(now.iter().all(|(_, g, _)| !oldest.contains(g) && last.contains(g)), "the last two views");
     }
 
     /// A long band, drawn at a lower pixel density, brings its strokes to the view's as they are

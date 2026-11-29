@@ -407,17 +407,25 @@ impl Camera {
             z0 = z1;
         }
         // A view too small to have any depth to it (or whose near and far ends meet) is one band
-        // over its ground, as a flat view is.
+        // over its ground, as a flat view is: its extent ([`Camera::extent`]), worked out from the
+        // centre as the other bands are, so a pan keeps its scale and size to the bit.
         if bands.is_empty() {
-            let e = self.extent(w, h);
-            let camera = Camera { center: e.center(), res: self.res, bearing: 0.0, pitch: 0.0 };
+            let mut e = Extent::EMPTY;
+            for (sx, sy) in [(0.0, 0.0), (w, 0.0), (0.0, h), (w, h)] {
+                let (u, v) = self.unproject(sx, sy, w, h).unwrap_or_else(|| self.far_point(sx, w, h));
+                let (ux, uy) = self.unrotate(u, v);
+                e.expand(Coord::new(ux * self.res, -uy * self.res));
+            }
+            let mid = e.center();
+            let camera =
+                Camera { center: Coord::new(self.center.x + mid.x, self.center.y + mid.y), res: self.res, bearing: 0.0, pitch: 0.0 };
             bands.push(Band {
                 camera,
                 width: (e.width() / self.res).ceil().max(1.0),
                 height: (e.height() / self.res).ceil().max(1.0),
                 depth: (1.0, 1.0),
                 depth_per_unit: 0.0,
-                ground: corners(&e),
+                ground: corners(&e).map(|o| Coord::new(self.center.x + o.x, self.center.y + o.y)),
             });
         }
         bands
@@ -836,10 +844,20 @@ mod tests {
         }
         // Degenerate views still give a band (the last always reaching the far end).
         c.set_pitch(70.0);
+        let mut one_band = 0;
         for (w, h) in [(1.0, 1.0), (0.0, 0.0), (3.0, 1e-9), (800.0, 2.0)] {
             let bands = c.tilt_bands(w, h);
             assert!(!bands.is_empty() && bands.len() <= MAX_TILT_BANDS, "{w}x{h}");
+            // A pan keeps them to the bit too, the one band over a view with no depth among them.
+            let mut panned = c;
+            panned.center = Coord::new(c.center.x + 12_345.678, c.center.y - 9_876.543);
+            for (a, b) in bands.iter().zip(panned.tilt_bands(w, h)) {
+                assert_eq!(a.camera.res.to_bits(), b.camera.res.to_bits(), "{w}x{h}");
+                assert_eq!((a.width, a.height, a.depth, a.depth_per_unit), (b.width, b.height, b.depth, b.depth_per_unit), "{w}x{h}");
+            }
+            one_band += usize::from(bands.len() == 1 && bands[0].depth == (1.0, 1.0));
         }
+        assert!(one_band > 0, "a view with no depth to it");
         // A flat view is one band: itself.
         c.set_pitch(0.0);
         let e = c.extent(w, h);
