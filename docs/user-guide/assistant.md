@@ -116,7 +116,7 @@ Click the model name or the gear to open the settings. The assistant works with:
 | TrustedRouter | A US gateway to models from many services, run on servers whose software can be checked independently. The gateway doesn't keep request content; each service behind it follows its own policy and may keep or train on requests. | `trustedrouter/auto` | [trustedrouter.com](https://trustedrouter.com), or `TRUSTEDROUTER_API_KEY` |
 | Opper | A Swedish gateway to hundreds of models, built for keeping data in the EU. It doesn't store request content by default, but a model name without a route prefix may run outside the EU. | `claude-sonnet-5-5` | [platform.opper.ai](https://platform.opper.ai), or `OPPER_API_KEY` |
 | Mistral | Mistral AI's own API, from France. Paid API requests aren't used for training by default; on a free account, turn training off under Privacy in the admin panel. Labs and Preview models may train regardless of that setting. | `mistral-small-2603` | [console.mistral.ai](https://console.mistral.ai/api-keys), or `MISTRAL_API_KEY`; for [EU inference](https://docs.mistral.ai/inference/regional-inference), set **Address** to `https://api.eu.mistral.ai/v1` (supported models only; 10% surcharge) |
-| Ollama Cloud | Open models that Ollama runs in its cloud, in the United States. Ollama says it doesn't store or log prompts and responses and doesn't train on them; it keeps usage metadata. | `gpt-oss:120b` | [ollama.com](https://ollama.com/settings/keys), or `OLLAMA_API_KEY`; model names are the cloud catalog's, without `-cloud` |
+| Ollama Cloud | Open models that Ollama runs in its cloud, mainly in the United States and at times in Europe. Ollama says it doesn't store or log prompts and responses and doesn't train on them; it keeps usage metadata. | `gpt-oss:120b` | [ollama.com](https://ollama.com/settings/keys), or `OLLAMA_API_KEY`; model names are the cloud catalog's, without `-cloud` |
 
 Last checked: November 2026. These descriptions apply to the presets' default addresses.
 If **Address** is changed, the chosen service's policy applies. These summaries aren't guarantees
@@ -129,7 +129,7 @@ as OpenAI documents for Codex. See the providers' own policies: [Anthropic](http
 [Requesty privacy](https://www.requesty.ai/privacy) and [training terms](https://www.requesty.ai/terms), [TrustedRouter](https://trustedrouter.com/privacy),
 [Opper](https://opper.ai/security-overview),
 [Mistral](https://legal.mistral.ai/terms/commercial-terms-of-service/), and
-[Ollama](https://ollama.com/privacy).
+[Ollama privacy](https://ollama.com/privacy) and [hosting](https://ollama.com/pricing).
 
 The ↻ button lists the provider's models. The provider and model you last chose in the settings
 are used at start. Until you choose one, `RUSTGIS_ASSISTANT_PROVIDER` and

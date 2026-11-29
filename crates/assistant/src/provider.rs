@@ -195,7 +195,7 @@ pub const PRESETS: &[Preset] = &[
     },
     Preset {
         id: "ollama-cloud",
-        description: "Open models that Ollama runs in its cloud, in the United States. Ollama says it doesn't store or log prompts and responses and doesn't train on them; it keeps usage metadata.",
+        description: "Open models that Ollama runs in its cloud, mainly in the United States and at times in Europe. Ollama says it doesn't store or log prompts and responses and doesn't train on them; it keeps usage metadata.",
         label: "Ollama Cloud",
         api: Api::OpenAi,
         base_url: "https://ollama.com/v1",

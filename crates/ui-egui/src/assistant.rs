@@ -16,7 +16,7 @@
 //! Requests go out off the frame: on a thread on the desktop, through `Services::http` (the
 //! browser's fetch) on the web. Their replies are taken in by [`RustGisApp::logic`] each frame.
 
-use rustgis_assistant::{Agent, Config, Entry, HttpRequest, HttpResponse, PRESETS, Step, chatgpt, provider};
+use rustgis_assistant::{Agent, Config, Entry, HttpRequest, HttpResponse, Step, chatgpt, provider};
 
 use crate::{RustGisApp, Slot};
 
@@ -369,7 +369,7 @@ fn migrate_keys(app: &mut RustGisApp, ctx: &egui::Context) {
     if !provider::remembers_keys(pref(app, provider::REMEMBER_KEY_PREF).as_deref()) {
         return;
     }
-    for p in PRESETS.iter().filter(|p| !p.login) {
+    for p in rustgis_assistant::PRESETS.iter().filter(|p| !p.login) {
         if let Some(legacy) = pref(app, &format!("assistant_key_{}", p.id)) {
             app.assistant.keys.load(p.id, "", Some(legacy), true, app.services.secrets.clone(), ctx);
         }
