@@ -531,6 +531,7 @@ fn a_refused_picture_file_is_named_by_its_name_never_the_path_given() {
     let system = |path: &str| std::fs::metadata(path).unwrap_err().to_string();
     let undrawn = "the picture can't be drawn: its image is damaged, or too large (over 20000 pixels a side, or over 512 MB once decoded)";
     let no_name = format!("{temp}{}", std::path::MAIN_SEPARATOR);
+    let address = "a picture is read from a file on this computer, not an address";
     let cases: Vec<(String, String, Vec<&str>)> = vec![
         (at("missing.png"), format!("missing.png: {}", system(&at("missing.png"))), vec!["logos", &temp]),
         (at("folder.png"), "folder.png: not a regular file".into(), vec!["logos", &temp]),
@@ -538,12 +539,10 @@ fn a_refused_picture_file_is_named_by_its_name_never_the_path_given() {
         (at("big.png"), "the picture is too large".into(), vec!["logos", &temp]),
         (huge.clone(), undrawn.into(), vec![&temp]),
         (no_name.clone(), "the picture's file: not a regular file".into(), vec![&temp]),
-        (
-            "user:secret@example.invalid/x.png".into(),
-            format!("x.png: {}", system("user:secret@example.invalid/x.png")),
-            vec!["secret", "user", "example"],
-        ),
-        ("https:user:pw@host/x.png".into(), format!("x.png: {}", system("https:user:pw@host/x.png")), vec!["pw@", "user", "host/"]),
+        // A login and a host in the first part read as an address, with or without a file after.
+        ("user:secret@example.invalid/x.png".into(), address.into(), vec!["secret", "user", "example"]),
+        ("user:secret@example.invalid".into(), address.into(), vec!["secret", "user", "example"]),
+        ("https:user:pw@host/x.png".into(), address.into(), vec!["pw@", "user", "host/"]),
         // A name that would break a line or reorder the refusal isn't said either.
         (at("a\u{202E}gnp.png"), format!("the picture's file: {}", system(&at("a\u{202E}gnp.png"))), vec!["logos", "gnp", &temp]),
         (at("a\u{2028}b.png"), format!("the picture's file: {}", system(&at("a\u{2028}b.png"))), vec!["logos", "b.png", &temp]),

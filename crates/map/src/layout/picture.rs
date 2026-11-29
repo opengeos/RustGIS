@@ -24,23 +24,27 @@ pub fn picture_source_kept(path: &str) -> bool {
 /// Whether `path` reads as an address, not a file. It does when it holds `://` anywhere, or when,
 /// after leading blanks, it begins with a scheme of two or more characters (a letter, then letters,
 /// digits, `+`, `-` or `.`), a colon and a `/` or `\` (`s3:/bucket/a.png`), or its first part
-/// (all before the first `/` or `\`) holds an `@` and, after that `@`, a colon: a login before a
-/// host (`user:pw@host:/a.png`, `git@host:logos/a.png`), which could carry a password.
+/// (all before the first `/` or `\`, a drive's letter and colon set aside) holds both an `@` and
+/// a colon: a login and a host (`user:pw@host`, `user:pw@host:/a.png`, `git@host:logos/a.png`,
+/// `mailto:a@b`), which could carry a password.
 ///
-/// These stay files: a drive (`C:\a.png`; one letter is never a scheme), a share
+/// These stay files: a drive (`C:\a.png`, `C:me@corp.png`; one letter is never a scheme), a share
 /// (`\\server\share\a.png`), a name with a colon and no separator after it (`a:b.png`), and a
-/// name with an `@` and no colon after it in the first part (`logo@2x.png`, `me@corp/a.png`).
-/// `mailto:a@b` and `data:image/png;base64,…` are left as paths: no rule tells them from a file
-/// name holding a colon, and none opens as a file unless it is one. The cost: a relative path whose
-/// first folder ends in a colon, or whose first part holds an `@` followed by a colon, reads as an
-/// address; give it as `./…` (`./folder:/a.png`, `./me@host:/a.png`).
+/// name with an `@` and no colon in the first part (`logo@2x.png`, `me@corp/a.png`).
+/// `data:image/png;base64,…` is left as a path: no rule tells it from a file name holding a colon,
+/// and it doesn't open as a file unless it is one. The cost: a relative path whose first folder
+/// ends in a colon, or whose first part holds both an `@` and a colon, reads as an address; give
+/// it as `./…` (`./folder:/a.png`, `./ab:c@2x.png`).
 pub fn picture_path_is_address(path: &str) -> bool {
     if path.contains("://") {
         return true;
     }
     let path = path.trim_start();
     let first = path.split(['/', '\\']).next().unwrap_or_default();
-    if first.split_once('@').is_some_and(|(_, host)| host.contains(':')) {
+    // A drive's letter and colon aren't a login's.
+    let drive = first.as_bytes().first().is_some_and(u8::is_ascii_alphabetic) && first.as_bytes().get(1) == Some(&b':');
+    let login = if drive { first.get(2..).unwrap_or_default() } else { first };
+    if login.contains('@') && login.contains(':') {
         return true;
     }
     let Some((scheme, rest)) = path.split_once(':') else { return false };
@@ -174,7 +178,7 @@ mod tests {
     }
 
     /// Paths that read as an address.
-    const ADDRESSES: [&str; 16] = [
+    const ADDRESSES: [&str; 20] = [
         "https://user:pw@host/a.png",
         "file:///data/x.png",
         "/vsicurl/https://host/a.png",
@@ -191,11 +195,16 @@ mod tests {
         "git@example.invalid:logos/a.png",
         " user:pw@host:/a.png",
         r"user:pw@host:\a.png",
+        "user:pw@host",
+        "user:pw@host/x.png",
+        "mailto:a@b",
+        "ab:c@2x.png",
     ];
 
     /// An address is `://` anywhere, a scheme of two or more characters, a colon and a separator,
-    /// or a login before a host and a colon in the first part; a drive, a share, a name with a
-    /// colon or an `@`, and the forms no rule can tell from a file name, are paths.
+    /// or an `@` and a colon together in the first part (a login and a host); a drive, a share,
+    /// a name with a colon or an `@` alone, and the form no rule can tell from a file name, are
+    /// paths.
     #[test]
     fn an_address_is_told_from_a_path() {
         for path in ADDRESSES {
@@ -214,7 +223,6 @@ mod tests {
             "ab:c.png",
             "logo@2x.png",
             "./folder:/a.png",
-            "mailto:a@b",
             "data:image/png;base64,AAAA",
             "logos/me@host:/a.png",
             "/data/user@host:/a.png",
@@ -223,7 +231,9 @@ mod tests {
             r"\\server\share\me@corp:x\a.png",
             "./user@host:/a.png",
             "me@corp/a.png",
+            "C:me@corp.png",
             "a:b@2x.png",
+            "./ab:c@2x.png",
             "",
         ] {
             assert!(!picture_path_is_address(path), "{path:?}");
