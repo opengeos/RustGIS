@@ -630,6 +630,13 @@ pub fn picture_drawn_size(b64: &str) -> Option<(u32, u32)> {
     picture::decoded(b64).map(|pm| (pm.width(), pm.height()))
 }
 
+/// Lets go the decoded pictures the calling thread keeps for layouts and map graphics, up to
+/// the cache's budget: for when the project they were drawn for is gone. One drawn again is
+/// decoded again, once.
+pub fn forget_decoded_pictures() {
+    picture::forget_decoded();
+}
+
 pub use picture::{MARKER_PIXELS, MARKER_PIXELS_SIDE, MarkerRefusal, RUN_MARKER_BYTES, RUN_MARKER_PIXELS, SVG_DEPTH, SVG_XML_NODES};
 
 /// Base64 `b64` as a picture marker's image (one kept already, or one before it is set): its

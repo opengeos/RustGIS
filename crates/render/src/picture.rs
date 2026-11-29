@@ -560,6 +560,12 @@ pub(crate) fn decodes() -> usize {
     DECODES.with(std::cell::Cell::get)
 }
 
+/// Lets go every decoded picture this thread keeps ([`decoded`]): a picture drawn again is
+/// decoded again, once.
+pub(crate) fn forget_decoded() {
+    DECODED.with(|cache| *cache.borrow_mut() = Cache::default());
+}
+
 /// The bytes this thread's cache of decoded pictures holds ([`held`]).
 #[cfg(test)]
 fn held_here() -> usize {
@@ -1146,7 +1152,8 @@ mod tests {
 
     /// The decoded pictures' cache holds at most its budget, or the newest picture alone where that
     /// one holds more: under the budget none is let go early; a picture past it is kept alone, and
-    /// let go when the next is decoded. Told with a small budget, on a thread of its own.
+    /// let go when the next is decoded; forgetting them lets all go. Told with a small budget, on a
+    /// thread of its own.
     #[test]
     fn decoded_pictures_are_kept_within_the_budget_or_the_newest_alone() {
         std::thread::spawn(|| {
@@ -1169,6 +1176,12 @@ mod tests {
             assert_eq!(decodes(), n + 1, "the large one drawn again isn't decoded again");
             assert!(decoded_within(&a, budget).is_some());
             assert_eq!((held_here(), decodes()), (size(&a), n + 2), "the large one let go for the next");
+            // Forgotten, as when their project is gone: nothing is held, and one drawn again is
+            // decoded again.
+            forget_decoded();
+            assert_eq!(held_here(), 0);
+            assert!(decoded_within(&a, budget).is_some());
+            assert_eq!((held_here(), decodes()), (size(&a), n + 3));
         })
         .join()
         .unwrap();

@@ -242,6 +242,8 @@ pub(crate) fn follow_project(app: &mut RustGisApp) {
         app.layout.profile_warning.clear();
         app.layout.text_losses = None;
         app.layout.views.clear();
+        // The pictures decoded for the project that is gone aren't kept for this one.
+        rustgis_engine::render::forget_decoded_pictures();
     }
     app.layout.project = Some(opened);
     // A page view stays with its layout: one removed or renamed leaves none for a new layout
