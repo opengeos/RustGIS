@@ -59644,6 +59644,32 @@ fn interpolation_says_the_features_it_leaves_out() {
     assert!(e.contains("(2 features with no geometry or no usable point, 1 whose value isn't a number left out)"), "{e}");
 }
 
+/// `analysis.interpolate` says the cells its surface leaves without a value because they come out
+/// past the range of 32-bit floats, once, with a count (the layer's notes, said as it is added);
+/// a surface that fits says nothing of it.
+#[test]
+fn interpolation_says_the_cells_past_the_range_of_32_bit_floats() {
+    use rustgis_data::{Dataset, Field, FieldType, Geometry, GeometryType, Value as V};
+    use rustgis_geom::Coord;
+    let mut s = world();
+    for (name, depth) in [("huge wells", 1e40), ("wells", 10.0)] {
+        let mut wells = Dataset::new(name, GeometryType::Point, vec![Field::new("depth", FieldType::Double)]);
+        for i in 0..3 {
+            wells.push(Some(Geometry::Point(Coord::new(i as f64, i as f64))), vec![V::Float(depth)]);
+        }
+        crate::cmd::layer::add_dataset(&mut s, wells);
+        let mark = s.notice_mark();
+        s.run("analysis.interpolate", &json!({"layer": name, "field": "depth", "cellSize": 0.5, "name": "surface"})).unwrap();
+        let past: Vec<_> = s.notices_since(mark).iter().filter(|n| n.text.contains("32-bit floats")).map(|n| n.text.clone()).collect();
+        if depth > 1e38 {
+            assert_eq!(past.len(), 1, "{past:?}");
+            assert!(past[0].starts_with("surface: ") && past[0].contains("cells past the range"), "{past:?}");
+        } else {
+            assert!(past.is_empty(), "{past:?}");
+        }
+    }
+}
+
 /// The Geostatistical Wizard makes its surface in a projected system (#1743): the one given as
 /// `crs`, else the environment's (`gp.env` `crs`, with a cell size in its units), else the projected
 /// one the layer was read in, and says so; `EPSG:4326` asks for degrees. The environment keeps its

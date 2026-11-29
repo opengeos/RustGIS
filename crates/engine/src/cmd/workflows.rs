@@ -487,15 +487,23 @@ impl Remaps {
     fn then(self) -> Then {
         let mut notes: Vec<String> = rasterops::empty_ranges_note(&self.empty).into_iter().collect();
         notes.extend(self.emptied.map(|name| format!("{name}: the remap left no cells with values")));
-        notes.extend(self.past_f32.into_iter().filter_map(|(name, n, at_most)| {
-            rasterops::past_f32_note(n).map(|note| {
-                if at_most {
-                    format!("{name}: at most {note}; counts include repeated intermediate tile margins")
-                } else {
-                    format!("{name}: {note}")
-                }
-            })
-        }));
+        // One notice for the kind, over every step that lost cells.
+        let mut past = (Vec::<String>::new(), 0usize, false);
+        for (name, n, at_most) in self.past_f32.into_iter().filter(|(_, n, _)| *n > 0) {
+            if !past.0.contains(&name) {
+                past.0.push(name);
+            }
+            past.1 = past.1.saturating_add(n);
+            past.2 |= at_most;
+        }
+        if let Some(note) = rasterops::past_f32_note(past.1) {
+            let names = past.0.join(", ");
+            notes.push(if past.2 {
+                format!("{names}: at most {note}; counts include repeated intermediate tile margins")
+            } else {
+                format!("{names}: {note}")
+            });
+        }
         for (stage, (name, edges)) in self.terrain.into_iter().enumerate() {
             if edges.clamped > 0 || edges.filled > 0 {
                 let limit = if edges.at_most { "at most " } else { "" };
@@ -1641,9 +1649,10 @@ fn apply_function(
     let band = band_of(p, r)?;
     let zf = f(p, "zFactor").unwrap_or(1.0).clamp(0.0001, 100_000.0);
     let function = ps(p, "function").ok_or("function is required")?;
-    // Whether this block's cells include margins the next block makes again: counts are then
-    // at most so many.
-    let at_most = core.is_some_and(|(_, at_most)| at_most);
+    // Whether this input holds cells outside its block's own (margins its neighbours read too,
+    // for this step or a later one): a count over all of it is then at most so many.
+    let whole = [0, 0, r.width as usize, r.height as usize];
+    let at_most = core.is_some_and(|(kept, later)| later || kept != whole);
     let terrain = match function {
         "slope" => Some(match p.get("units") {
             None => rasterops::TerrainFunction::Slope,
