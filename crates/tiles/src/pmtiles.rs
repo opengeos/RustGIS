@@ -434,6 +434,10 @@ impl<'a> Builder<'a> {
             e.run_length += 1;
             return Ok(());
         }
+        // Each entry takes four bytes of a directory at least, so many of one tile's bytes can't pass
+        // the limit in what is held before the directories are made.
+        let least = (self.entries.len() + 1).saturating_mul(4).saturating_add(127);
+        self.limit.fits(self.data.written().len().saturating_add(least)).map_err(|e| e.to_string())?;
         self.entries.push(Entry { tile_id: id, offset, length, run_length: 1 });
         Ok(())
     }

@@ -150,10 +150,10 @@ impl Buffer<'_> {
 
     /// Puts `head` before everything written, within the limit and without a second copy of the
     /// file: for a format whose index is known last and read first. The next write goes to the
-    /// end.
+    /// end; one refused leaves the file and the place to write as they were.
     pub fn prepend(&mut self, head: &[u8]) -> std::io::Result<()> {
-        self.at = self.file.len() as u64;
-        self.write_all(head)?;
+        let at = std::mem::replace(&mut self.at, self.file.len() as u64);
+        self.write_all(head).inspect_err(|_| self.at = at)?;
         let by = head.len().min(self.file.len());
         self.file.rotate_right(by);
         Ok(())

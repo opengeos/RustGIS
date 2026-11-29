@@ -1150,18 +1150,22 @@ fn copy_fits(ds: &Dataset, crs: Crs, limit: &Limit) -> Result<()> {
     if needs <= room {
         return Ok(());
     }
-    // In MiB, or in bytes where the MiB don't tell them apart.
-    let (mib, room_mib) = (needs.div_ceil(1 << 20), room.div_ceil(1 << 20));
-    let (needs, room) = if mib > room_mib {
-        (format!("{mib} MiB"), format!("{room_mib} MiB"))
-    } else {
-        (format!("{needs} bytes"), format!("{room} bytes"))
-    };
+    let (needs, room) = sizes_apart(needs, room);
     Err(DataError::Format(format!(
         "{}: writing it in {} takes a converted copy of its features, {needs}, more than the {room} this download has room for; select the features you need, use Make Layer From Selected Features and export that layer, export a clipped layer, or use the desktop app",
         ds.name,
         crs.label(),
     )))
+}
+
+/// How two sizes, `more` larger than `less`, are said: in MiB, or in bytes where the MiB don't tell
+/// them apart.
+pub fn sizes_apart(more: usize, less: usize) -> (String, String) {
+    let (more_mib, less_mib) = (more.div_ceil(1 << 20), less.div_ceil(1 << 20));
+    if more_mib > less_mib {
+        return (format!("{more_mib} MiB"), format!("{less_mib} MiB"));
+    }
+    (format!("{more} bytes"), format!("{less} bytes"))
 }
 
 /// Whether a file of extension `ext` is written from one feature after another, so each can be
@@ -1312,12 +1316,18 @@ impl<'a> Walk<'a> {
     }
 }
 
+/// A `data.convert` format as [`write_text`] takes it: what isn't one of the four is WKT in a CSV,
+/// a file's other extensions for them included.
+fn text_format(format: &str) -> &str {
+    if matches!(format, "geojson" | "csv" | "kml" | "gpx") { format } else { "wkt" }
+}
+
 /// The text `data.convert` makes of a dataset in longitude/latitude, in `format` (`geojson`,
 /// `csv`, `kml`, `gpx`, else WKT in a CSV), within `limit`. KML and GPX name placemarks by the
 /// field `name_field`.
 pub fn text_bytes_within(ds: &Dataset, format: &str, name_field: Option<usize>, limit: &Limit) -> Result<Vec<u8>> {
     let mut out = limit.buffer();
-    let made = write_text(ds, format, Walk::held(ds), &Cell::default(), name_field, Crs::LonLat, &mut out);
+    let made = write_text(ds, text_format(format), Walk::held(ds), &Cell::default(), name_field, Crs::LonLat, &mut out);
     limit.whole(made.map(|()| out.into_inner()))
 }
 
@@ -1341,7 +1351,7 @@ pub fn text_bytes_in_lonlat_within(ds: &Dataset, format: &str, name_field: Optio
     crate::progress::check()?;
     let tally = Cell::default();
     let mut out = limit.buffer();
-    let made = write_text(ds, format, Walk::in_lonlat(ds, &to), &tally, name_field, Crs::LonLat, &mut out);
+    let made = write_text(ds, text_format(format), Walk::in_lonlat(ds, &to), &tally, name_field, Crs::LonLat, &mut out);
     let Tally { unplaced, without_geometry, gpx_left_out, .. } = tally.get();
     limit.whole(made.map(|()| LonLatText { bytes: out.into_inner(), unplaced, without_geometry, gpx_left_out }))
 }
@@ -6380,7 +6390,10 @@ fn text_losses_written(ds: &Dataset, ext: &str, name_field: Option<usize>) -> Re
     };
     let mut losses = TextLosses::default();
     // Converted a run at a time, on several threads where that pays; only their geometry is.
-    for run in runs_of(&ds.features, 8192, 1 << 16) {
+    let mut rest: &[crate::Feature] = &ds.features;
+    while !rest.is_empty() {
+        let (run, after) = rest.split_at(run_of(rest, 8192, 1 << 16)?);
+        rest = after;
         let mut placed: Vec<crate::Feature> =
             run.iter().map(|f| crate::Feature { id: f.id, geometry: f.geometry.clone(), attrs: Vec::new() }).collect();
         project_each_leaving_out(&mut placed, &to, false)?;
@@ -6390,27 +6403,21 @@ fn text_losses_written(ds: &Dataset, ext: &str, name_field: Option<usize>) -> Re
     Ok(losses)
 }
 
-/// `features` in runs of at most `most`, each ended once it holds `vertices` vertices or more.
-fn runs_of(features: &[crate::Feature], most: usize, vertices: usize) -> Vec<&[crate::Feature]> {
-    let (mut runs, mut rest) = (Vec::new(), features);
-    while !rest.is_empty() {
-        let mut held = 0usize;
-        let n = rest
-            .iter()
-            .take(most)
-            .take_while(|f| {
-                let room = held < vertices;
-                if let Some(g) = &f.geometry {
-                    g.for_each_coord(|_| held += 1);
-                }
-                room
-            })
-            .count();
-        let (run, after) = rest.split_at(n.max(1));
-        runs.push(run);
-        rest = after;
+/// How many of `features` to take next: at most `most` and at least one, ended once they hold
+/// `vertices` vertices or more.
+fn run_of(features: &[crate::Feature], most: usize, vertices: usize) -> Result<usize> {
+    let (mut n, mut held) = (0usize, 0usize);
+    for f in features.iter().take(most) {
+        crate::progress::check()?;
+        if n > 0 && held >= vertices {
+            break;
+        }
+        if let Some(g) = &f.geometry {
+            g.for_each_coord(|_| held += 1);
+        }
+        n += 1;
     }
-    runs
+    Ok(n)
 }
 
 /// KML fields whose name is blank once trimmed, with values in the placemarks written: each is

@@ -996,11 +996,10 @@ fn simplified_copies_fit(m: &Map, most: usize) -> Result<(), String> {
         needs = needs.saturating_add(l.dataset.features.held_bytes());
         if needs > most {
             let with = if before == 0 { "simplifying it takes" } else { "with the layers before it, simplifying it takes" };
+            let (needs, room) = rustgis_data::io::sizes_apart(needs, most);
             return Err(format!(
-                "{}: {with} a copy of {} MiB of features, more than the {} MiB this download has room for; hide the layers you don't need, select the features you need and use Make Layer From Selected Features, give \"tolerance\": 0 to package without simplifying, or use the desktop app",
-                l.name,
-                super::exports::mib(needs),
-                super::exports::mib(most)
+                "{}: {with} a copy of {needs} of features, more than the {room} this download has room for; hide the layers you don't need, select the features you need and use Make Layer From Selected Features, give \"tolerance\": 0 to package without simplifying, or use the desktop app",
+                l.name
             ));
         }
     }
