@@ -999,10 +999,9 @@ pub(in crate::cmd::layout) fn publication(s: &mut Session, p: &Value) -> CmdResu
             // A panel's cut is taken only with its legend whole in the column the frame leaves: else
             // it is cut less, or, with no pass or no cut left for that, not at all.
             _ if freed > 0.0 && style == Style::Panel => {
-                let (_, _, (_, _, _, _), column) = laid;
                 // The height the frame must grow to for its legend: none when the column holds it.
-                let short = column.filter(|_| legend.is_some() || colorbar).and_then(|c| {
-                    let inner = ((lw - 2.0 * room_side).max(lw / 2.0), (lh - 2.0 * room_end).max(lh / 2.0));
+                let short = laid.3.filter(|_| legend.is_some() || colorbar).and_then(|c| {
+                    let inner = inner_frame((lw, lh), (room_side, room_end));
                     let (center, scale) = fit_frame(s.map(), &extent, whole_globe, inner)?;
                     // Read on a copy: the session's map is only changed after the last refusal.
                     let mut map = s.map().clone();
@@ -1052,7 +1051,7 @@ pub(in crate::cmd::layout) fn publication(s: &mut Session, p: &Value) -> CmdResu
     if fw - strip_w < fw / 2.0 || fh - strip_h < fh / 2.0 {
         warnings.push("the frame is too small to keep its grid's labels off the map's edges: they may cover them".into());
     }
-    let (inner_w, inner_h) = ((fw - strip_w).max(fw / 2.0), (fh - strip_h).max(fh / 2.0));
+    let (inner_w, inner_h) = inner_frame((fw, fh), (room_side, room_end));
     let (center, scale) =
         fit_frame(s.map(), &extent, whole_globe, (inner_w, inner_h)).ok_or("the extent can't be drawn on the map's projection")?;
     if whole_globe && center != s.map().center_lonlat() {
@@ -2199,6 +2198,12 @@ impl LegendContent {
         let gap = if self.rows.1 > 0.0 { 2.0 } else { 0.0 };
         self.rows.1 + if self.bar.is_some() { self.bar_measured + gap } else { 0.0 }
     }
+}
+
+/// The room of a frame `w` × `h` mm inside its grid's label strips, `side` and `end` mm along each
+/// of its sides and ends, half the frame at the least.
+fn inner_frame((w, h): (f64, f64), (side, end): (f64, f64)) -> (f64, f64) {
+    ((w - 2.0 * side).max(w / 2.0), (h - 2.0 * end).max(h / 2.0))
 }
 
 /// What a panel's frame loses to the sources and reference once they move under the map.

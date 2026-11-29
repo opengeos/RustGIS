@@ -103,7 +103,8 @@ fn a_panels_tall_sources_never_fail_a_wide_area() {
         // Sources an uncut sheet has no room for are the request's own failure.
         let mut tall = texts.clone();
         tall["extent"] = json!(TALL);
-        if panel(tall).is_err() {
+        if let Err(e) = panel(tall) {
+            assert!(e.contains("no room"), "{n} sources: {e}");
             continue;
         }
         let l = panel(texts).unwrap_or_else(|e| panic!("{n} sources: {e}"));
@@ -250,6 +251,10 @@ fn a_cut_panel_of_the_whole_globe_keeps_a_long_legend_whole() {
     }
 }
 
+fn matrix_raster() -> std::path::PathBuf {
+    std::env::temp_dir().join(format!("rustgis-3266-{}-matrix.tif", std::process::id()))
+}
+
 #[test]
 fn no_cut_sheet_clips_its_legend() {
     type Setup = fn(&mut Session);
@@ -264,11 +269,10 @@ fn no_cut_sheet_clips_its_legend() {
             l.min_scale = Some([4e8, 2e8, 1e8, 6e7][i % 4]);
         }
     };
+    // The raster is read from its file by each sheet: kept until the last.
     let raster: Setup = |s| {
-        let tif = std::env::temp_dir().join(format!("rustgis-3266-{}-{:?}.tif", std::process::id(), std::thread::current().id()));
-        std::fs::write(&tif, rustgis_data::raster::cog::example(256, 128)).unwrap();
-        s.run("layer.addData", &json!({"path": tif.display().to_string()})).unwrap();
-        let _ = std::fs::remove_file(tif);
+        std::fs::write(matrix_raster(), rustgis_data::raster::cog::example(256, 128)).unwrap();
+        s.run("layer.addData", &json!({"path": matrix_raster().display().to_string()})).unwrap();
     };
     let cases: [(&str, Setup, Value); 9] = [
         ("plain", plain, json!({})),
@@ -297,6 +301,9 @@ fn no_cut_sheet_clips_its_legend() {
                 let whole = named(&l, "Panel Box").y <= 15.0 * l.width.min(l.height) / 210.0 + 0.5;
                 if !whole {
                     cut += 1;
+                    if *name == "raster colorbar" {
+                        assert!(l.elements.iter().any(|e| e.kind.code() == "colorbar"), "{what}: no colorbar");
+                    }
                     for lost in [LEGEND_CUT, "leaves the legend no room", "colorbar of"] {
                         assert!(!warnings.contains(lost), "{what}: {warnings}");
                     }
@@ -304,6 +311,7 @@ fn no_cut_sheet_clips_its_legend() {
             }
         }
     }
+    let _ = std::fs::remove_file(matrix_raster());
     assert!(cut > 100, "{cut} cut sheets");
 }
 
