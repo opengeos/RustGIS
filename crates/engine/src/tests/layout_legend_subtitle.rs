@@ -131,7 +131,8 @@ fn a_subtitle_takes_the_rows_room_and_the_fit_says_so() {
         assert!(h < 200.0, "never fits");
     }
     assert!(said(&mut s, json!({"element": legend, "subtitle": "2024"})), "{h}: the line takes a row's room");
-    assert!(!said(&mut s, json!({"element": legend, "h": h + 8.0})), "{h}: and no more than that");
+    let row = crate::render::layout::legend_head_mm("", "2024", 10.0);
+    assert!(!said(&mut s, json!({"element": legend, "h": h + row})), "{h}: and no more than that");
 }
 
 #[test]
