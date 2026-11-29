@@ -2237,7 +2237,7 @@ fn notice_text(notice: &rustgis_engine::Notice) -> String {
         .translated(crate::i18n::fmt_raw)
         .map(|message| crate::i18n::fmt("{message}", &[("message", &message)]))
         .or_else(|| crate::i18n::file_size_error(&notice.text, crate::i18n::fmt))
-        .unwrap_or_else(|| crate::i18n::display(&notice.text))
+        .unwrap_or_else(|| crate::i18n::shaped(&notice.text))
 }
 
 /// A deferred message stays in logical order until the complete tooltip is shaped, including

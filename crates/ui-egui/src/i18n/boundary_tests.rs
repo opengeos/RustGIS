@@ -88,13 +88,15 @@ fn english_text_takes_no_marks() {
 }
 
 #[test]
-fn a_layer_buffered_from_the_map_menu_is_named_in_logical_order() {
+fn a_layer_buffered_from_the_map_menu_is_named_without_marks() {
     let mut app = persian();
     let args = &[("distance", "500 m")];
-    let (shown, text) = (fmt("Buffer {distance}", args), fmt_raw("Buffer {distance}", args));
-    assert_ne!(shown, text);
+    let shown = fmt("Buffer {distance}", args);
+    assert!(marked(&shown), "{shown:?}");
     app.run("gp.bufferPoint", json!({"lon": 8.5, "lat": 47.4, "distance": 500.0, "units": "Meters", "name": shown})).unwrap();
-    assert!(app.session.map().layers.iter().any(|l| l.name == text), "no layer named {text:?}");
+    // As painted, so that every pane shows it as before.
+    let kept = shown.replace(MARKS, "");
+    assert!(app.session.map().layers.iter().any(|l| l.name == kept), "no layer named {kept:?}");
     let saved = serde_json::to_string(&app.session.project).unwrap();
     set_current(Lang::EN);
     assert!(!marked(&saved), "the saved project holds a display mark");
@@ -126,10 +128,11 @@ fn a_download_is_offered_under_its_logical_name() {
     });
     let (shown, text) = message();
     assert!(app.download_bytes(&format!("{shown}.csv"), Vec::new()));
+    let shown_name = shown.replace(MARKS, "");
     app.save_download(&shown).unwrap();
     set_current(Lang::EN);
     assert_eq!(*offered.borrow(), [format!("{text}.csv"), format!("{text}.rgis")]);
-    assert_eq!(app.session.project.name, text);
+    assert_eq!(app.session.project.name, shown_name);
 }
 
 #[test]
@@ -187,47 +190,6 @@ fn the_marks_do_not_change_what_is_painted() {
     h.step();
 }
 
-/// The strings of the text shapes the last frame paints.
-fn painted_texts<S>(h: &egui_kittest::Harness<'_, S>) -> Vec<String> {
-    fn collect(shape: &egui::Shape, into: &mut Vec<String>) {
-        match shape {
-            egui::Shape::Text(text) => into.push(text.galley.job.text.clone()),
-            egui::Shape::Vec(shapes) => shapes.iter().for_each(|s| collect(s, into)),
-            _ => {}
-        }
-    }
-    let mut texts = Vec::new();
-    h.output().shapes.iter().for_each(|s| collect(&s.shape, &mut texts));
-    texts
-}
-
-/// Data is kept in logical order and painted like interface text, wherever it is painted; a
-/// display form is painted as it is.
-#[test]
-fn data_in_logical_order_is_painted_in_display_form() {
-    set_current(fa());
-    let (shown, _) = message();
-    set_current(Lang::EN);
-    let data = "رود GeoPackage 42";
-    let expected = rtl::visual(data).replace(MARKS, "");
-    assert_ne!(expected, data, "the fixture must need rewriting to paint");
-    let marked_label = shown.clone();
-    let mut h = egui_kittest::Harness::builder().allow_missing_glyphs().build_ui(move |ui| {
-        if ui.ctx().plugin_opt::<LogicalOutput>().is_none() {
-            ui.ctx().add_plugin(LogicalOutput);
-        }
-        ui.label(data);
-        ui.label(&marked_label);
-        ui.label("Cities");
-        egui::Area::new(egui::Id::unique("over")).show(ui.ctx(), |ui| ui.label(data));
-    });
-    h.step();
-    let texts = painted_texts(&h);
-    assert_eq!(texts.iter().filter(|t| **t == expected).count(), 2, "{texts:?}");
-    assert!(!texts.iter().any(|t| t == data), "{texts:?}");
-    assert!(texts.contains(&shown) && texts.iter().any(|t| t == "Cities"), "{texts:?}");
-}
-
 /// A mark with no partner, as data may hold, is neither removed nor reorders anything.
 #[test]
 fn a_mark_with_no_partner_is_left_where_it_is() {
@@ -242,58 +204,32 @@ fn a_mark_with_no_partner_is_left_where_it_is() {
     assert_eq!(logical(&shown[..end]), None);
 }
 
+/// Text the session keeps in logical order is shaped for painting in a right-to-left interface
+/// only; in another one data already reads in order.
 #[test]
-fn a_layer_named_in_logical_order_is_painted_in_display_form_in_the_app() {
+fn kept_text_is_shaped_only_in_a_right_to_left_interface() {
+    let data = "رود GeoPackage 42";
+    set_current(Lang::EN);
+    assert_eq!(shaped(data), data);
+    set_current(fa());
+    let (shown, text) = message();
+    let (from_data, from_text, from_shown) = (shaped(data), shaped(&text), shaped(&shown));
+    set_current(Lang::EN);
+    assert_ne!(from_data, data);
+    assert_eq!(from_text, shown);
+    assert_eq!(from_shown, shown, "a display form is not shaped twice");
+}
+
+/// An error a dialog shows is redacted, which keeps it in logical order, and painted as before.
+#[test]
+fn a_dialog_error_is_painted_in_display_form() {
     let mut app = persian();
     set_current(fa());
-    let data = "رود GeoPackage 42";
-    let expected = rtl::visual(data).replace(MARKS, "");
-    app.run("layer.rename", json!({"layer": "Cities", "name": data})).unwrap();
-    let mut h = egui_kittest::Harness::builder().with_size(egui::vec2(1400.0, 900.0)).allow_missing_glyphs().build_ui_state(
-        |ui, app: &mut RustGisApp| {
-            let ctx = ui.ctx().clone();
-            app.logic(&ctx);
-            app.ui(ui);
-        },
-        app,
-    );
-    h.step();
-    let texts = painted_texts(&h);
+    let (shown, _) = message();
+    app.dialogs.info = Some(crate::serviceui::downloading("x"));
+    app.landed_in_dialog(&json!({"name": "x"}), Err(&shown));
+    let (service, plugin) = (app.dialogs.error.clone(), crate::plugindialog::error_shown(&shown));
     set_current(Lang::EN);
-    assert!(texts.contains(&expected), "{texts:?}");
-    assert!(!texts.iter().any(|t| t == data), "{texts:?}");
-}
-
-/// A text field places its caret and clicks by what it laid out, so that is what it paints.
-#[test]
-fn a_text_field_paints_what_it_edits() {
-    let mut value = String::from("رود GeoPackage 42");
-    let data = value.clone();
-    let mut h = egui_kittest::Harness::builder().allow_missing_glyphs().with_accessibility_check(false).build_ui(move |ui| {
-        if ui.ctx().plugin_opt::<LogicalOutput>().is_none() {
-            ui.ctx().add_plugin(LogicalOutput);
-        }
-        ui.text_edit_singleline(&mut value);
-        ui.text_edit_multiline(&mut value);
-    });
-    h.step();
-    let texts = painted_texts(&h);
-    assert_eq!(texts.iter().filter(|t| **t == data).count(), 2, "{texts:?}");
-}
-
-/// The Script box lays its own text out, and paints it as it edits it too.
-#[test]
-fn the_script_box_paints_what_it_edits() {
-    let data = "# رود GeoPackage 42";
-    let mut h = egui_kittest::Harness::builder().allow_missing_glyphs().with_accessibility_check(false).build_ui(move |ui| {
-        if ui.ctx().plugin_opt::<LogicalOutput>().is_none() {
-            ui.ctx().add_plugin(LogicalOutput);
-        }
-        let palette = crate::scriptcolor::Palette::of(&crate::theme::Tokens::light());
-        let galley = crate::scriptcolor::layout(ui, data, &[], palette, 600.0);
-        ui.painter().galley(egui::pos2(8.0, 8.0), galley, egui::Color32::WHITE);
-    });
-    h.step();
-    let texts = painted_texts(&h);
-    assert!(texts.iter().any(|t| t == data), "{texts:?}");
+    assert_eq!(service.as_deref(), Some(shown.as_str()));
+    assert_eq!(plugin, shown);
 }

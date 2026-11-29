@@ -1,7 +1,8 @@
 //! The marks right-to-left display text carries. An interface that lays a line out back to
 //! front rewrites it for painting (`ui-egui`'s `i18n::rtl`) and marks what it rewrote, so that
-//! text leaving the screen (a command's parameters, a notice, a file name) can be put back in
-//! logical order.
+//! text leaving the screen (a notice, a file name, the clipboard) can be put back in logical
+//! order ([`logical`]), and text kept to be painted as it is (a command's parameters) can lose
+//! the marks alone ([`unmarked`]).
 
 // Invisible, of no width and no direction. A start and an end differ, so that a mark with no
 // partner, cut from its pair or part of the data, is told apart and left where it is.
@@ -40,15 +41,27 @@ pub fn mirror(c: char) -> char {
 /// the two is reordered; text around it, and a mark with no partner, stay as they are.
 #[must_use]
 pub fn logical(shown: &str) -> Option<String> {
+    unmark(shown, true)
+}
+
+/// `shown` without the marks [`logical`] would read, its characters left where they are: a
+/// display form kept as data that is painted as it is. `None` when no line holds a pair.
+#[must_use]
+pub fn unmarked(shown: &str) -> Option<String> {
+    unmark(shown, false)
+}
+
+/// [`logical`] when `reorder`, else [`unmarked`].
+fn unmark(shown: &str, reorder: bool) -> Option<String> {
     if !shown.contains(MARKS) {
         return None;
     }
-    let text = shown.split('\n').map(logical_line).collect::<Vec<_>>().join("\n");
+    let text = shown.split('\n').map(|line| unmark_line(line, reorder)).collect::<Vec<_>>().join("\n");
     (text != shown).then_some(text)
 }
 
-/// One line of [`logical`].
-fn logical_line(line: &str) -> String {
+/// One line of [`unmark`].
+fn unmark_line(line: &str, reorder: bool) -> String {
     let chars: Vec<char> = line.chars().collect();
     let lines = Pairs::of(&chars, LINE_START, LINE_END);
     let runs = Pairs::of(&chars, RUN_START, RUN_END);
@@ -56,13 +69,13 @@ fn logical_line(line: &str) -> String {
     let mut run: Vec<char> = Vec::new();
     let marks = lines.mark.into_iter().zip(runs.mark).map(|(a, b)| a || b);
     for (((c, mark), in_line), in_run) in chars.into_iter().zip(marks).zip(lines.inside).zip(runs.inside) {
-        if in_run && !mark {
+        if reorder && in_run && !mark {
             run.push(mirror(c));
             continue;
         }
         out.extend(run.drain(..).rev());
         if !mark {
-            out.push(if in_line { mirror(c) } else { c });
+            out.push(if reorder && in_line { mirror(c) } else { c });
         }
     }
     out.extend(run.drain(..).rev());

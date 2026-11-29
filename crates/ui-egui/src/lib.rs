@@ -3009,7 +3009,6 @@ impl RustGisApp {
     /// unsaved, and a rename makes a clean project unsaved: the browser doesn't say whether
     /// it wrote the file (the save prompt can be cancelled, the download blocked).
     pub(crate) fn save_download(&mut self, file: &str) -> Result<(), String> {
-        let file = i18n::outgoing(file);
         let file = file.trim();
         let stem = if file.to_ascii_lowercase().ends_with(".rgis") { file.get(..file.len() - 5).unwrap_or(file) } else { file }.trim();
         if stem.is_empty() || stem.contains(['/', '\\']) {
@@ -3018,6 +3017,9 @@ impl RustGisApp {
         if self.services.download.is_none() {
             return Err(tl!("this build saves projects with Save As").into());
         }
+        // The file is offered in logical order; the project keeps its name as it is painted.
+        let offered = i18n::outgoing(stem).chars().take(200).collect::<String>();
+        let stem = rustgis_engine::data::display_marks::unmarked(stem).unwrap_or_else(|| stem.to_owned());
         let stem: String = stem.chars().take(200).collect();
         // Not an undoable edit: saving names the project, as `project.saveAs` does. The name
         // stays set while the download is offered, and goes back if the download fails.
@@ -3031,7 +3033,8 @@ impl RustGisApp {
             }
         };
         let file = format!("{stem}.rgis");
-        if let Err(e) = self.services.download.as_ref().ok_or(tl!("no download service"))?(&file, Arc::new(text.into_bytes())) {
+        let offered = format!("{offered}.rgis");
+        if let Err(e) = self.services.download.as_ref().ok_or(tl!("no download service"))?(&offered, Arc::new(text.into_bytes())) {
             self.session.project.name = old;
             return Err(e);
         }
@@ -3656,7 +3659,7 @@ impl RustGisApp {
     /// Runs a command by id: `ui.*` here, everything else in the engine.
     pub fn run(&mut self, id: &str, mut params: Value) -> Result<Value, String> {
         // Names and values made from interface text are data from here on.
-        i18n::outgoing_params(&mut params);
+        i18n::unmark_params(&mut params);
         #[cfg(not(target_arch = "wasm32"))]
         self.session.statistics_need_read_ahead(self.reads_off_frame);
         #[cfg(not(target_arch = "wasm32"))]
@@ -7152,7 +7155,7 @@ impl RustGisApp {
             }
             Err(e) => {
                 self.dialogs.info = None;
-                self.dialogs.error = Some(connectionui::translated(rustgis_engine::Session::redacted(e).as_str()));
+                self.dialogs.error = Some(i18n::shaped(&connectionui::translated(rustgis_engine::Session::redacted(e).as_str())));
             }
         }
     }

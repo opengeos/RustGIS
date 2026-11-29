@@ -387,9 +387,6 @@ pub fn layout(ui: &egui::Ui, script: &str, unknown: &[String], palette: Palette,
     let font = egui::TextStyle::Monospace.resolve(ui.style());
     let mut job = ui.memory_mut(|m| m.caches.cache::<Cache>().get((script, unknown, palette, &font)).clone());
     job.wrap.max_width = wrap;
-    // As egui's own fields: it keeps what is typed in view, and says this galley is a field's,
-    // which the paint pass leaves as it was laid out.
-    job.keep_trailing_whitespace = true;
     ui.fonts_mut(|f| f.layout_job(job))
 }
 

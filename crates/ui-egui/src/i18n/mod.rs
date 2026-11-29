@@ -29,7 +29,7 @@ use std::cell::Cell;
 use std::collections::HashMap;
 use std::sync::OnceLock;
 
-use rustgis_engine::data::display_marks::{MARKS, logical};
+use rustgis_engine::data::display_marks::{logical, unmarked};
 
 mod rtl;
 
@@ -538,126 +538,47 @@ pub fn display(message: &str) -> String {
     rtl::visual(message)
 }
 
+/// Text the session keeps in logical order (a notice, a redacted error), as it is painted.
+/// Only a right-to-left interface lays such a line out back to front with one face, and a
+/// display form already there (a translated message around the kept text) is left as it is.
+pub(crate) fn shaped(text: &str) -> String {
+    if current().script() != Script::Arabic || logical(text).is_some() {
+        return text.to_owned();
+    }
+    display(text)
+}
+
 /// `s` as it leaves the screen: what a display form in it rewrote is put back in logical
 /// order, and its marks are gone.
 pub(crate) fn outgoing(s: &str) -> Cow<'_, str> {
     logical(s).map_or(Cow::Borrowed(s), Cow::Owned)
 }
 
-/// [`outgoing`] for every string of a command's parameters.
-pub(crate) fn outgoing_params(value: &mut serde_json::Value) {
+/// Takes the display marks out of every string of a command's parameters. What a command keeps
+/// (a layer's name) is painted as data, which nothing shapes again, so it stays as it was
+/// painted.
+pub(crate) fn unmark_params(value: &mut serde_json::Value) {
     use serde_json::Value;
     match value {
         Value::String(s) => {
-            if let Some(text) = logical(s) {
+            if let Some(text) = unmarked(s) {
                 *s = text;
             }
         }
-        Value::Array(items) => items.iter_mut().for_each(outgoing_params),
-        Value::Object(fields) => fields.values_mut().for_each(outgoing_params),
+        Value::Array(items) => items.iter_mut().for_each(unmark_params),
+        Value::Object(fields) => fields.values_mut().for_each(unmark_params),
         _ => {}
     }
 }
 
-/// The display form of data painted as it is kept, in logical order: each right-to-left line
-/// that is no display form already, rewritten. `None` when `text` paints as it should. For
-/// painting only, so no mark is kept: they take no room.
-fn painted(text: &str) -> Option<String> {
-    if !rtl::has_rtl(text) {
-        return None;
-    }
-    // A line with a pair of marks is a display form already.
-    let lines: Vec<String> =
-        text.split('\n').map(|line| if logical(line).is_some() { line.to_owned() } else { rtl::visual(line).replace(MARKS, "") }).collect();
-    Some(lines.join("\n")).filter(|painted| painted != text)
-}
-
-/// Calls `f` on each text shape in `shape`.
-fn for_each_text(shape: &mut egui::Shape, f: &mut impl FnMut(&mut egui::epaint::TextShape)) {
-    match shape {
-        egui::Shape::Text(text) => f(text),
-        egui::Shape::Vec(shapes) => shapes.iter_mut().for_each(|shape| for_each_text(shape, f)),
-        _ => {}
-    }
-}
-
-/// The text to lay `galley` out again with, when it shows data kept in logical order. None for
-/// a text field's (the only galleys egui keeps trailing whitespace in), whose caret and clicks
-/// follow what it laid out, nor for text of several formats, whose ranges a reordering would not
-/// keep.
-fn repaint_text(galley: &egui::Galley) -> Option<String> {
-    if galley.job.keep_trailing_whitespace || galley.job.sections.len() != 1 {
-        return None;
-    }
-    painted(&galley.job.text)
-}
-
-/// Whether any text in `shape` is to be laid out again, told without copying it.
-fn needs_repaint(shape: &egui::Shape) -> bool {
-    match shape {
-        egui::Shape::Text(text) => repaint_text(&text.galley).is_some(),
-        egui::Shape::Vec(shapes) => shapes.iter().any(needs_repaint),
-        _ => false,
-    }
-}
-
-/// `galley` laid out again in display form ([`repaint_text`]). One whose mesh something else
-/// changed (a selection painted into it) is left as it is.
-fn repainted(ctx: &egui::Context, galley: &egui::Galley) -> Option<std::sync::Arc<egui::Galley>> {
-    let text = repaint_text(galley)?;
-    let mut job = (*galley.job).clone();
-    if ctx.fonts_mut(|fonts| fonts.layout_job(job.clone())).num_vertices != galley.num_vertices {
-        return None;
-    }
-    job.text = text;
-    Some(ctx.fonts_mut(|fonts| fonts.layout_job(job)))
-}
-
-/// Where the interface's text meets what is outside its logical order: data is painted in
-/// display form, and what egui sends out of the window (the clipboard, the window title) is put
-/// back in logical order.
+/// Puts what egui itself sends out of the window (the clipboard, the window title) in logical
+/// order.
 #[derive(Default)]
 pub(crate) struct LogicalOutput;
 
 impl egui::Plugin for LogicalOutput {
     fn debug_name(&self) -> &'static str {
         "rustgis_logical_output"
-    }
-
-    /// Painted here, inside the pass, so that glyphs this lays out reach the texture with it.
-    /// It reaches the background and every area; a layer only a painter draws on is not listed.
-    fn on_end_pass(&mut self, ui: &mut egui::Ui) {
-        let ctx = ui.ctx();
-        let mut layers: Vec<egui::LayerId> = ctx.memory(|memory| memory.layer_ids().collect());
-        if !layers.contains(&egui::LayerId::background()) {
-            layers.push(egui::LayerId::background());
-        }
-        for layer in layers {
-            let mut shapes: Vec<(usize, egui::Shape)> = ctx.graphics(|graphics| {
-                let entries = graphics.get(layer).into_iter().flat_map(|list| list.all_entries().enumerate());
-                entries.filter(|(_, entry)| needs_repaint(&entry.shape)).map(|(i, entry)| (i, entry.shape.clone())).collect()
-            });
-            // Laid out outside the lock `graphics` holds.
-            shapes.retain_mut(|(_, shape)| {
-                let mut changed = false;
-                for_each_text(shape, &mut |text| {
-                    if let Some(galley) = repainted(ctx, &text.galley) {
-                        text.galley = galley;
-                        changed = true;
-                    }
-                });
-                changed
-            });
-            if shapes.is_empty() {
-                continue;
-            }
-            ctx.graphics_mut(|graphics| {
-                let list = graphics.entry(layer);
-                for (i, shape) in shapes {
-                    list.mutate_shape(egui::layers::ShapeIdx(i), |entry| entry.shape = shape);
-                }
-            });
-        }
     }
 
     fn output_hook(&mut self, _ctx: &egui::Context, output: &mut egui::FullOutput) {
