@@ -148,7 +148,9 @@ pub(super) fn legend_layers(app: &mut RustGisApp, ui: &mut Ui, layout: &Layout, 
         if !names.is_empty() || !layer_order.is_empty() {
             ui.add_space(4.0);
             let open = !exclude.is_empty() || !layer_order.is_empty();
-            egui::CollapsingHeader::new(tl!("Layers")).id_salt(("legend_layers", id)).default_open(open).show(ui, |ui| {
+            // By layout too, as element ids repeat: the section's rows, scroll and open classes
+            // take their ids from it.
+            egui::CollapsingHeader::new(tl!("Layers")).id_salt(("legend_layers", &layout.name, id)).default_open(open).show(ui, |ui| {
                 let left_out = |n: &str| exclude.iter().any(|x| x.eq_ignore_ascii_case(n));
                 // The filter is the view's, not the project's: kept by egui, and read only while
                 // its box shows, so a list grown short again hides nothing.

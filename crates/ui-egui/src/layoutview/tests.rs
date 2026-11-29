@@ -2517,12 +2517,14 @@ fn a_hundred_layers_scroll_in_the_legends_section() {
     assert!(h.query_by_role_and_label(Role::CheckBox, "Rivers").is_some());
 }
 
-/// A filter typed for one layout's legend leaves another layout's alone (#3306).
+/// A filter typed and classes opened in one layout's legend leave another layout's alone (#3306).
 #[test]
 fn a_legends_layer_filter_is_its_layouts_own() {
     use egui::accesskit::Role;
     use egui_kittest::kittest::Queryable;
-    let (mut h, _, legend) = legend_tree(8, json!({"layerOrder": ["Rivers"]}));
+    let (mut h, _, legend) = legend_tree(8, json!({"layerOrder": ["Rivers", "Countries"]}));
+    h.get_by_label("Show the classes of Countries").click();
+    h.run_steps(3);
     layer_filter(&h).unwrap().focus();
     h.run_steps(2);
     layer_filter(&h).unwrap().type_text("riv");
@@ -2532,10 +2534,11 @@ fn a_legends_layer_filter_is_its_layouts_own() {
     let li = h.state().session.active_layout.unwrap();
     let other = h.state().session.project.layouts[li].elements.iter().find(|e| matches!(e.kind, ElementKind::Legend { .. })).unwrap().id;
     assert_eq!(other, legend, "the same element id in both");
-    h.state_mut().run("layout.update", json!({"element": other, "layerOrder": ["Rivers"]})).unwrap();
+    h.state_mut().run("layout.update", json!({"element": other, "layerOrder": ["Rivers", "Countries"]})).unwrap();
     h.state_mut().layout.selected = Some(other);
     h.run_steps(10);
     assert!(h.query_by_role_and_label(Role::CheckBox, "Lakes").is_some());
+    assert!(h.query_by_label("Show the classes of Countries").is_some(), "and its classes closed");
 }
 
 /// A legend's Fit and Layer names in the Format pane: shown at their defaults on opening and
