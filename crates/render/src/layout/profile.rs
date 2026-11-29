@@ -373,6 +373,13 @@ pub(super) fn draw_profile(pm: &mut Canvas, r: Rect, p: &Profile, (samples, sect
                 pm.fill_path(&area, &paint(fill, 1.0), FillRule::Winding, Transform::identity(), None);
             }
         }
+        // A sample alone between gaps has no line to draw: a dot, as wide as the line.
+        if let [(u, v)] = run.as_slice() {
+            let (x, y) = page(*u, *v);
+            if let Some(dot) = PathBuilder::from_circle(x, y, (p.line_width as f32 * k).max(k)) {
+                pm.fill_path(&dot, &paint(p.line_color, 1.0), FillRule::Winding, Transform::identity(), None);
+            }
+        }
         if run.len() > 1
             && let Some(path) = line(run)
         {

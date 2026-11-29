@@ -409,3 +409,44 @@ fn a_tiny_steps_numbers_read_apart() {
         (0..).map(|i| lo + f64::from(i) * step).take_while(|v| *v <= hi + step * 1e-9).map(|v| number(v, step, false)).collect();
     assert!(ticks.len() > 2 && ticks.windows(2).all(|w| w[0] != w[1]), "{ticks:?}");
 }
+
+/// A sample with a value between two gaps leaves its mark: a dot where a run of one point has no
+/// line to draw (#2863).
+#[test]
+fn a_lone_sample_between_gaps_is_drawn() {
+    let red = Rgba::rgb(0xFF, 0, 0);
+    let p = Profile {
+        guides: false,
+        fill: None,
+        line_color: red,
+        line_width: 1.0,
+        ..Profile::new(1, "A".into(), "DEM".into(), ProfileSide::Bottom)
+    };
+    let n = 41;
+    // Values at both ends make the axis; the one in the middle stands alone between gaps.
+    let values = (0..n).map(|i| match i {
+        0 | 1 => Some(0.0),
+        20 => Some(50.0),
+        39 | 40 => Some(100.0),
+        _ => None,
+    });
+    let samples = ProfileSamples {
+        along: (0..n).map(|i| f64::from(i) * 10.0).collect(),
+        metres: (0..n).map(|i| f64::from(i) * 100.0).collect(),
+        values: values.collect(),
+        cells: None,
+    };
+    let section = Section::new("A".into(), SectionLine::Horizontal(CENTER));
+    let ppp = 2.0;
+    let (w, h) = ((400.0 * ppp) as u32, (120.0 * ppp) as u32);
+    let mut pm = Canvas::new(w, h).unwrap();
+    draw_profile(&mut pm, Rect::from_xywh(0.0, 0.0, w as f32, h as f32).unwrap(), &p, (&samples, &section), false, ppp);
+    let pm = pm.into_pixmap();
+    // Around the lone sample's place, 200 points along.
+    let x = (200.0 * ppp) as u32;
+    let reddish = (x - 6..x + 6)
+        .flat_map(|x| (0..h).map(move |y| (x, y)))
+        .filter(|(x, y)| pm.pixel(*x, *y).is_some_and(|c| c.red() > 150 && c.green() < 80))
+        .count();
+    assert!(reddish > 0, "no mark where the lone sample is");
+}
