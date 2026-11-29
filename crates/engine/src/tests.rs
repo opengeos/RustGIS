@@ -12647,6 +12647,31 @@ fn layer_group_classes_says_what_labels_it_replaced() {
     assert!(said[0].starts_with("3 class(es)") && said[0].contains("'All'"), "{said:?}");
 }
 
+/// Grouping says how many classes had a symbol, or an opacity No Fill hid, other than the one
+/// they took, and nothing when none did.
+#[test]
+fn layer_group_classes_says_what_symbols_it_replaced() {
+    let mut s = world();
+    s.run("layer.symbology", &json!({"layer": "Countries", "type": "unique", "field": "continent"})).unwrap();
+    let group = |s: &mut Session| {
+        s.notices.clear();
+        s.run("layer.groupClasses", &json!({"layer": "Countries", "values": ["Africa", "Asia", "Europe"]})).unwrap();
+        s.notices.iter().map(|n| n.text.clone()).filter(|t| t.contains("took the colour")).collect::<Vec<_>>()
+    };
+    let said = group(&mut s);
+    assert_eq!(said.len(), 1, "{said:?}");
+    assert!(said[0].starts_with("2 class(es)") && said[0].contains("'Africa'"), "{said:?}");
+    assert!(group(&mut s).is_empty(), "they look alike already");
+    // Only the opacity No Fill hid differs.
+    s.run("layer.classStyle", &json!({"layer": "Countries", "value": "Asia", "color": "#3B7DD820"})).unwrap();
+    s.run("layer.classStyle", &json!({"layer": "Countries", "value": "Africa", "color": "#3B7DD880"})).unwrap();
+    s.run("layer.classStyle", &json!({"layer": "Countries", "value": "Europe", "color": "#3B7DD880"})).unwrap();
+    s.run("layer.noFill", &json!({"layer": "Countries"})).unwrap();
+    let said = group(&mut s);
+    assert_eq!(said.len(), 1, "{said:?}");
+    assert!(said[0].starts_with("1 class(es)"), "{said:?}");
+}
+
 /// A group made while No Fill hides the fills comes back from Restore Fill with one opacity.
 #[test]
 fn layer_group_classes_under_no_fill_restores_one_opacity() {

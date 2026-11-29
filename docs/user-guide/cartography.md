@@ -268,8 +268,8 @@ layer.classStyle={"layer":"Countries","other":true,"label":"No data"}
 To list several Unique Values classes as one legend entry, tick two or more of them in the list,
 type the entry's label (their values joined, to start with) and press **Group**. They take the
 colour, outline, strokes and fills of the first of the ticked classes in the list's order, and the
-group's label in place of their own. A notice says how many had a legend label, or strokes or
-fills, of their own that were replaced. Each value stays
+group's label in place of their own. Notices say how many had another symbol, a legend label,
+or strokes or fills of their own that were replaced. Each value stays
 its own class, so changing one's colour or label afterwards lists it apart again; to rename a
 group, tick its classes and group them with the new label. By command:
 

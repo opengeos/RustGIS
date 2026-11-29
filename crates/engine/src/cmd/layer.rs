@@ -8475,6 +8475,9 @@ fn group_classes(s: &mut Session, p: &Value) -> CmdResult {
             for ((k, _), alpha) in classes.iter().zip(&mut hidden.alphas) {
                 // Every entry of a repeated value, the first one's too.
                 if others.contains(k.as_str()) || *k == group.first {
+                    if *alpha != a && *k != group.first {
+                        group.restyled.insert(k.clone());
+                    }
                     *alpha = a;
                 }
             }
@@ -8485,6 +8488,16 @@ fn group_classes(s: &mut Session, p: &Value) -> CmdResult {
             format!(
                 "{} class(es) lost the strokes or fills they had of their own, to match '{}'; Undo brings them back",
                 group.replaced.len(),
+                group.first
+            ),
+            false,
+        );
+    }
+    if !group.restyled.is_empty() {
+        s.notify(
+            format!(
+                "{} class(es) took the colour, outline, size and marker of '{}'; Undo brings theirs back",
+                group.restyled.len(),
                 group.first
             ),
             false,

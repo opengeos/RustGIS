@@ -1138,6 +1138,8 @@ pub struct ClassGroup {
     pub replaced: std::collections::HashSet<String>,
     /// How many of them had a legend label of their own, other than the group's, now replaced.
     pub relabelled: usize,
+    /// The values, other than the first, whose symbol differed from the one they took.
+    pub restyled: std::collections::HashSet<String>,
 }
 
 /// What [`Renderer::set_class_style`] changes in a class; `None` leaves that part as it is.
@@ -2284,7 +2286,11 @@ impl Renderer {
         };
         let label = label.map(normalize_label).filter(|t| !t.is_empty()).unwrap_or_else(|| normalize_label(&list.join(", ")));
         // Every entry of a repeated value, so that none of them is listed apart.
-        for (_, s) in classes.iter_mut().filter(|(k, _)| named.contains(k.as_str())) {
+        let mut restyled = std::collections::HashSet::new();
+        for (k, s) in classes.iter_mut().filter(|(k, _)| named.contains(k.as_str())) {
+            if *s != symbol && *k != first {
+                restyled.insert(k.clone());
+            }
             *s = symbol;
         }
         let strokes = class_strokes.get(&first).cloned();
@@ -2308,7 +2314,7 @@ impl Renderer {
                 None => class_fills.remove(v),
             };
         }
-        Ok(ClassGroup { label, values: list, first, replaced, relabelled })
+        Ok(ClassGroup { label, values: list, first, replaced, relabelled, restyled })
     }
 
     /// Carries hand-made class edits over from `old` when the symbology is applied again (#314).
