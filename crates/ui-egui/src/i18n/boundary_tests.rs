@@ -1,7 +1,7 @@
 //! Right-to-left display text paints rewritten, and leaves the screen in logical order.
 
 use egui::OutputCommand;
-use rustgis_engine::data::display_marks::{LINE, RUN, logical};
+use rustgis_engine::data::display_marks::{MARKS, RUN_END, logical};
 use serde_json::json;
 
 use super::*;
@@ -31,7 +31,7 @@ fn message() -> (String, String) {
 }
 
 fn marked(s: &str) -> bool {
-    s.contains([LINE, RUN])
+    s.contains(MARKS)
 }
 
 #[test]
@@ -174,7 +174,7 @@ fn the_marks_do_not_change_what_is_painted() {
     set_current(fa());
     let (shown, _) = message();
     set_current(Lang::EN);
-    let plain = shown.replace([LINE, RUN], "");
+    let plain = shown.replace(MARKS, "");
     assert_ne!(plain, shown, "the display form carries marks");
     let mut h = egui_kittest::Harness::builder().allow_missing_glyphs().build_ui(move |ui| {
         let width = |s: &str| {
@@ -184,4 +184,81 @@ fn the_marks_do_not_change_what_is_painted() {
         assert_eq!(width(&shown), width(&plain));
     });
     h.step();
+}
+
+/// The strings of the text shapes the last frame paints.
+fn painted_texts<S>(h: &egui_kittest::Harness<'_, S>) -> Vec<String> {
+    fn collect(shape: &egui::Shape, into: &mut Vec<String>) {
+        match shape {
+            egui::Shape::Text(text) => into.push(text.galley.job.text.clone()),
+            egui::Shape::Vec(shapes) => shapes.iter().for_each(|s| collect(s, into)),
+            _ => {}
+        }
+    }
+    let mut texts = Vec::new();
+    h.output().shapes.iter().for_each(|s| collect(&s.shape, &mut texts));
+    texts
+}
+
+/// Data is kept in logical order and painted like interface text, wherever it is painted; a
+/// display form is painted as it is.
+#[test]
+fn data_in_logical_order_is_painted_in_display_form() {
+    set_current(fa());
+    let (shown, _) = message();
+    set_current(Lang::EN);
+    let data = "رود GeoPackage 42";
+    let expected = rtl::visual(data).replace(MARKS, "");
+    assert_ne!(expected, data, "the fixture must need rewriting to paint");
+    let marked_label = shown.clone();
+    let mut h = egui_kittest::Harness::builder().allow_missing_glyphs().build_ui(move |ui| {
+        if ui.ctx().plugin_opt::<LogicalOutput>().is_none() {
+            ui.ctx().add_plugin(LogicalOutput);
+        }
+        ui.label(data);
+        ui.label(&marked_label);
+        ui.label("Cities");
+        egui::Area::new(egui::Id::unique("over")).show(ui.ctx(), |ui| ui.label(data));
+    });
+    h.step();
+    let texts = painted_texts(&h);
+    assert_eq!(texts.iter().filter(|t| **t == expected).count(), 2, "{texts:?}");
+    assert!(!texts.iter().any(|t| t == data), "{texts:?}");
+    assert!(texts.contains(&shown) && texts.iter().any(|t| t == "Cities"), "{texts:?}");
+}
+
+#[test]
+fn a_mark_with_no_partner_reorders_nothing() {
+    set_current(fa());
+    let (shown, _) = message();
+    set_current(Lang::EN);
+    for mark in MARKS {
+        let cut = format!("abc (d){mark} def");
+        assert_eq!(logical(&cut).as_deref(), Some("abc (d) def"), "{mark:?}");
+    }
+    // A run whose end was cut off stays as it is painted.
+    let end = shown.rfind(RUN_END).unwrap();
+    assert_eq!(logical(&shown[..end]), Some(shown[..end].replace(MARKS, "")));
+}
+
+#[test]
+fn a_layer_named_in_logical_order_is_painted_in_display_form_in_the_app() {
+    let mut app = persian();
+    set_current(fa());
+    let data = "رود GeoPackage 42";
+    let expected = rtl::visual(data).replace(MARKS, "");
+    app.run("layer.rename", json!({"layer": "Cities", "name": data})).unwrap();
+    let mut h = egui_kittest::Harness::builder().with_size(egui::vec2(1400.0, 900.0)).allow_missing_glyphs().build_ui_state(
+        |ui, app: &mut RustGisApp| {
+            let ctx = ui.ctx().clone();
+            app.logic(&ctx);
+            app.ui(ui);
+        },
+        app,
+    );
+    h.step();
+    let texts = painted_texts(&h);
+    set_current(Lang::EN);
+    assert!(texts.contains(&expected), "{texts:?}");
+    assert!(!texts.iter().any(|t| t == data), "{texts:?}");
 }

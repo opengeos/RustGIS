@@ -36,7 +36,7 @@ mod desktop {
             Self(self.0.set_title(&*outgoing(&title.into())))
         }
 
-        #[cfg_attr(test, expect(dead_code, reason = "unit tests answer the pickers that use it"))]
+        #[cfg_attr(test, expect(dead_code, reason = "unit tests stand in for `dialogs::pick_save` and the picture picker"))]
         pub fn set_file_name(self, name: impl Into<String>) -> Self {
             Self(self.0.set_file_name(&*outgoing(&name.into())))
         }
@@ -45,7 +45,7 @@ mod desktop {
             self.0.pick_file()
         }
 
-        #[cfg_attr(test, expect(dead_code, reason = "unit tests answer the pickers that use it"))]
+        #[cfg_attr(test, expect(dead_code, reason = "unit tests stand in for `dialogs::pick_save` and the picture picker"))]
         pub fn pick_files(self) -> Option<Vec<PathBuf>> {
             self.0.pick_files()
         }
@@ -54,7 +54,7 @@ mod desktop {
             self.0.pick_folder()
         }
 
-        #[cfg_attr(test, expect(dead_code, reason = "unit tests answer the pickers that use it"))]
+        #[cfg_attr(test, expect(dead_code, reason = "unit tests stand in for `dialogs::pick_save` and the picture picker"))]
         pub fn save_file(self) -> Option<PathBuf> {
             self.0.save_file()
         }

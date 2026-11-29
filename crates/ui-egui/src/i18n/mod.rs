@@ -29,7 +29,7 @@ use std::cell::Cell;
 use std::collections::HashMap;
 use std::sync::OnceLock;
 
-use rustgis_engine::data::display_marks::logical;
+use rustgis_engine::data::display_marks::{MARKS, logical};
 
 mod rtl;
 
@@ -559,14 +559,91 @@ pub(crate) fn outgoing_params(value: &mut serde_json::Value) {
     }
 }
 
-/// Puts what egui itself sends out of the window (the clipboard, the window title) in logical
-/// order.
+/// The display form of data painted as it is kept, in logical order: each right-to-left line
+/// that carries no mark, rewritten. `None` when `text` paints as it should already. Without the
+/// marks, so it takes the room and the byte count of `text`.
+fn painted(text: &str) -> Option<String> {
+    if !rtl::has_rtl(text) {
+        return None;
+    }
+    let lines: Vec<String> =
+        text.split('\n').map(|line| if line.contains(MARKS) { line.to_owned() } else { rtl::visual(line).replace(MARKS, "") }).collect();
+    Some(lines.join("\n")).filter(|painted| painted != text)
+}
+
+/// Calls `f` on each text shape in `shape`.
+fn for_each_text(shape: &mut egui::Shape, f: &mut impl FnMut(&mut egui::epaint::TextShape)) {
+    match shape {
+        egui::Shape::Text(text) => f(text),
+        egui::Shape::Vec(shapes) => shapes.iter_mut().for_each(|shape| for_each_text(shape, f)),
+        _ => {}
+    }
+}
+
+/// `galley` laid out again in display form, when it shows data kept in logical order. One whose
+/// mesh something else changed (a selection painted into it) is left as it is, as is text of
+/// several formats, whose ranges a reordering would not keep.
+fn repainted(ctx: &egui::Context, galley: &egui::Galley) -> Option<std::sync::Arc<egui::Galley>> {
+    if galley.job.sections.len() != 1 {
+        return None;
+    }
+    let text = painted(&galley.job.text)?;
+    let mut job = (*galley.job).clone();
+    if ctx.fonts_mut(|fonts| fonts.layout_job(job.clone())).num_vertices != galley.num_vertices {
+        return None;
+    }
+    job.text = text;
+    Some(ctx.fonts_mut(|fonts| fonts.layout_job(job)))
+}
+
+/// Where the interface's text meets what is outside its logical order: data is painted in
+/// display form, and what egui sends out of the window (the clipboard, the window title) is put
+/// back in logical order.
 #[derive(Default)]
 pub(crate) struct LogicalOutput;
 
 impl egui::Plugin for LogicalOutput {
     fn debug_name(&self) -> &'static str {
         "rustgis_logical_output"
+    }
+
+    /// Painted here, inside the pass, so that glyphs this lays out reach the texture with it.
+    /// It reaches the background and every area; a layer only a painter draws on is not listed.
+    fn on_end_pass(&mut self, ui: &mut egui::Ui) {
+        let ctx = ui.ctx();
+        let mut layers: Vec<egui::LayerId> = ctx.memory(|memory| memory.layer_ids().collect());
+        if !layers.contains(&egui::LayerId::background()) {
+            layers.push(egui::LayerId::background());
+        }
+        for layer in layers {
+            let mut shapes: Vec<(usize, egui::Shape)> = ctx.graphics(|graphics| {
+                let entries = graphics.get(layer).into_iter().flat_map(|list| list.all_entries().enumerate());
+                entries
+                    .filter(|(_, entry)| matches!(entry.shape, egui::Shape::Text(_) | egui::Shape::Vec(_)))
+                    .map(|(i, entry)| (i, entry.shape.clone()))
+                    .collect()
+            });
+            // Laid out outside the lock `graphics` holds.
+            shapes.retain_mut(|(_, shape)| {
+                let mut changed = false;
+                for_each_text(shape, &mut |text| {
+                    if let Some(galley) = repainted(ctx, &text.galley) {
+                        text.galley = galley;
+                        changed = true;
+                    }
+                });
+                changed
+            });
+            if shapes.is_empty() {
+                continue;
+            }
+            ctx.graphics_mut(|graphics| {
+                let list = graphics.entry(layer);
+                for (i, shape) in shapes {
+                    list.mutate_shape(egui::layers::ShapeIdx(i), |entry| entry.shape = shape);
+                }
+            });
+        }
     }
 
     fn output_hook(&mut self, _ctx: &egui::Context, output: &mut egui::FullOutput) {

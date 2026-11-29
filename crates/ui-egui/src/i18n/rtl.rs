@@ -34,7 +34,7 @@
 //! What is rewritten is marked ([`rustgis_engine::data::display_marks`]), so text that leaves
 //! the screen can be put back in logical order.
 
-use rustgis_engine::data::display_marks::{LINE, RUN, mirror};
+use rustgis_engine::data::display_marks::{LINE_END, LINE_START, RUN_END, RUN_START, mirror};
 
 /// A character of a script written right to left (Arabic, Persian, Hebrew). Digits
 /// read left to right, and the comma, semicolon and question mark take the line's
@@ -220,9 +220,9 @@ fn visual_line(line: &str) -> String {
     // A run of one character reads the same either way: it takes no marks.
     let flush = |out: &mut String, run: &mut Vec<char>| {
         let marked = run.len() > 1;
-        out.extend(marked.then_some(RUN));
+        out.extend(marked.then_some(RUN_START));
         out.extend(run.drain(..).rev().map(mirror));
-        out.extend(marked.then_some(RUN));
+        out.extend(marked.then_some(RUN_END));
     };
     for (i, c) in chars.iter().enumerate() {
         if in_run(i) {
@@ -236,7 +236,7 @@ fn visual_line(line: &str) -> String {
     if out == line {
         return out;
     }
-    format!("{LINE}{out}{LINE}")
+    format!("{LINE_START}{out}{LINE_END}")
 }
 
 /// `s` broken into lines whose display form is no wider than `max_width`, so the
@@ -246,7 +246,7 @@ fn visual_line(line: &str) -> String {
 /// is laid out front to back, and the right-to-left words in it would read
 /// backwards, so it ends before the first word with right-to-left text; a row with
 /// no right-to-left text at all reads correctly front to back on its own. `width`
-/// measures a line's display form. Strings with no right-to-left text come back
+/// measures a line's display form, marks included (they have no width). Strings with no right-to-left text come back
 /// unchanged.
 #[must_use]
 pub fn fit(s: &str, max_width: f32, width: &dyn Fn(&str) -> f32) -> String {
@@ -291,11 +291,11 @@ fn fit_line(line: &str, max_width: f32, width: &dyn Fn(&str) -> f32, rows: &mut 
 #[cfg(test)]
 mod tests {
     use crate::i18n::{Lang, set_current};
-    use rustgis_engine::data::display_marks::{LINE, RUN};
+    use rustgis_engine::data::display_marks::MARKS;
 
     /// What is painted: the display form without its marks.
     fn painted(s: &str) -> String {
-        s.replace([LINE, RUN], "")
+        s.replace(MARKS, "")
     }
 
     fn visual(s: &str) -> String {
