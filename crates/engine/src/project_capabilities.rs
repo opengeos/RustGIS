@@ -306,18 +306,19 @@ fn command_masks_by_raster(id: &str, params: &Value) -> bool {
     }
 }
 
-/// A saved `style.add` whose style keeps its Unique Values classes in their order (#3319), from
-/// `text` or `data` (a style read from a `"path"` is a file, whose header requires what it uses):
-/// an older reader would add the style with the classes sorted. Read only when the text names
-/// `keep_order` (or escapes, which could hide it).
+/// A saved `style.add`, `style.import` or `layer.addLayerFile` whose inline style, layer, map or
+/// project (`text` or `data`) keeps Unique Values classes in their order (#3319): an older reader
+/// would take the renderer with the classes sorted. One read from a `"path"` is a file, whose
+/// header requires what it uses. Read only when the text names `keep_order` (or escapes, which
+/// could hide it).
 fn command_adds_kept_class_order(id: &str, params: &Value) -> bool {
     match id {
-        "style.add" => crate::cmd::items::inline_text(params)
+        "style.add" | "style.import" | "layer.addLayerFile" => crate::cmd::items::inline_text(params)
             .ok()
             .flatten()
             .filter(|t| t.contains("keep_order") || t.contains('\\'))
-            .and_then(|t| serde_json::from_str::<Vec<crate::project::StyleItem>>(&t).ok())
-            .is_some_and(|items| items.iter().any(|i| keeps_class_order(&i.renderer))),
+            .and_then(|t| serde_json::from_str::<Value>(&t).ok())
+            .is_some_and(|v| holds_kept_class_order(&v)),
         "script.run" => params.get("script").and_then(Value::as_str).is_some_and(|s| script_uses(s, command_adds_kept_class_order)),
         _ => false,
     }
@@ -1257,6 +1258,19 @@ fn removes_duplicate_labels(layer: &Layer) -> bool {
 /// A Unique Values class order kept as listed (#3319).
 const UNIQUE_KEEP_ORDER: &str = "unique-keep-order";
 
+/// Whether saved JSON holds a Unique Values renderer that keeps its class order, wherever it is
+/// (a style's, a layer's, a map's or a project's).
+fn holds_kept_class_order(v: &Value) -> bool {
+    match v {
+        Value::Object(o) => {
+            o.get("Unique").and_then(|u| u.get("keep_order")).and_then(Value::as_bool).unwrap_or(false)
+                || o.values().any(holds_kept_class_order)
+        }
+        Value::Array(a) => a.iter().any(holds_kept_class_order),
+        _ => false,
+    }
+}
+
 /// Whether Unique Values classes keep the order they are listed in (#3319): an older reader would
 /// list them sorted, and save them so.
 fn keeps_class_order(renderer: &rustgis_map::Renderer) -> bool {
@@ -2039,6 +2053,22 @@ mod tests {
         let sorted = style.replace("\"keep_order\":true", "\"keep_order\":false");
         assert_ne!(sorted, style);
         assert!(needs(json!({"text": sorted})).is_empty());
+    }
+
+    /// So does a saved `style.import` or `layer.addLayerFile` whose inline layer, map or project
+    /// keeps one, a layer file without its header included: an older reader would take the
+    /// renderer with the classes sorted (#3367 review).
+    #[test]
+    fn a_saved_import_of_a_kept_class_order_requires_it() {
+        let text = include_str!("../../../schema/fixtures/unique_keep_order.rgis");
+        let project: Value = serde_json::from_str(text).unwrap();
+        let layer = project["maps"][0]["layers"][0].to_string();
+        let map = project["maps"][0].to_string();
+        let needs = |tool: &str, text: &str| model_capabilities(&[ModelStep { tool: tool.into(), params: json!({"text": text}) }], None);
+        for (tool, text) in [("style.import", text), ("style.import", &map), ("style.import", &layer), ("layer.addLayerFile", &layer)] {
+            assert_eq!(needs(tool, text), ["unique-keep-order"], "{tool} {}", &text[..40]);
+            assert!(needs(tool, &text.replace("\"keep_order\":true", "\"keep_order\":false")).is_empty(), "{tool}");
+        }
     }
 
     /// `report.existingTemplate` imports a layout file as `layout.import` does, so a step of it
