@@ -86,7 +86,7 @@ fn nested_sizes_make_one_row_largest_first() {
     let [LegendRow::Sizes(_, block)] = nested.as_slice() else { panic!("{} rows", nested.len()) };
     let labels: Vec<&str> = block.iter().map(|(e, _)| e.label.as_str()).collect();
     assert_eq!(labels, ["9", "5", "1"]);
-    assert!(block[0].1 > block[1].1 && block[1].1 > block[2].1);
+    assert!(block[0].1.height() > block[1].1.height() && block[1].1.height() > block[2].1.height());
 }
 
 #[test]
@@ -111,6 +111,22 @@ fn nested_circles_stand_on_one_base() {
     // meets there.
     let axis: Vec<u32> = (0..200).filter(|&x| is_red(&nested, x, bottom - 2)).collect();
     assert!(!axis.is_empty());
+}
+
+#[test]
+fn the_markers_ink_meets_at_the_base_and_each_leader_starts_on_it() {
+    let mut map = circles(10.0, 40.0, 1.0);
+    // Rings: beside the axis, each marker's top shows, and one bottom for all of them.
+    let Renderer::Proportional { base, .. } = &mut map.layers[0].renderer else { panic!() };
+    base.fill = Rgba::new(0, 0, 0, 0);
+    let pm = drawn_at(&map, LegendSizes::Nested, 4);
+    let (top, bottom) = red_rows(&pm);
+    // As tall as the largest ring and its outline: 41 points.
+    assert!((161..=167).contains(&(bottom - top)), "{top} {bottom}");
+    let red: Vec<u32> = (0..pm.width()).filter(|&x| (0..pm.height()).any(|y| is_red(&pm, x, y))).collect();
+    let x = (red[0] + red[red.len() - 1]) / 2 - 3;
+    let runs = (top.saturating_sub(2)..=bottom).filter(|&y| is_red(&pm, x, y) && !is_red(&pm, x, y - 1)).count();
+    assert_eq!(runs, 4);
 }
 
 #[test]

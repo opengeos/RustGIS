@@ -10,25 +10,67 @@ const EDGE: f32 = 0.5;
 /// their text, closer than rows are.
 pub(super) const LINE: f32 = 12.0;
 
-/// The row of the sizes `entries` of the point layer `l` at 1:`scale`: the largest marker first,
-/// each with its side.
+/// What a marker of a block takes at the frame's scale, in points: how far its ink reaches above
+/// and below its point, and the square its row would give it ([`point_side`]), which can be larger.
+#[derive(Clone, Copy)]
+pub(in crate::layout) struct Ink {
+    up: f32,
+    down: f32,
+    pub(super) side: f32,
+}
+
+impl Ink {
+    /// From the marker's top to its bottom, which stands on the block's base.
+    pub(super) fn height(self) -> f32 {
+        self.up + self.down
+    }
+}
+
+/// Whether a block gives a marker an edge of its own: one drawn by its symbol alone, with no
+/// outline that shows.
+fn bare(s: &rustgis_map::Symbol, strokes: &[rustgis_map::LineStroke]) -> bool {
+    point_marks::plain(strokes, 0.0) && (s.stroke.a() == 0 || s.stroke_width <= 0.0)
+}
+
+/// The [`Ink`] of the layer `l`'s marker `s` with its stacked `strokes` at 1:`scale`. A shape's is
+/// its path's, as the map draws it, and half its outline; a picture's or a stack's, its square's.
+fn ink_of(l: &rustgis_map::Layer, s: &rustgis_map::Symbol, strokes: &[rustgis_map::LineStroke], scale: f64) -> Ink {
+    let side = point_side(l, s, strokes, scale);
+    let square = Ink { up: side / 2.0, down: side / 2.0, side };
+    if side <= 0.0 || !point_marks::plain(strokes, 0.0) || matches!(s.marker, rustgis_map::Marker::Picture(_)) {
+        return square;
+    }
+    let k = l.size_factor(scale);
+    let Some(path) = crate::marker_path_report(0.0, 0.0, s.size.max(1.0) * k / 2.0, s.marker).0 else { return square };
+    let half = if bare(s, strokes) { EDGE } else { s.stroke_width * k } / 2.0;
+    let (up, down) = (half - path.bounds().top(), path.bounds().bottom() + half);
+    // One past the largest a legend draws is cut to its square.
+    if up + down > MAX_LEGEND_SIDE as f32 { square } else { Ink { up, down, side } }
+}
+
+/// The row of the sizes `entries` of the point layer `l` at 1:`scale`: the tallest marker first.
 pub(super) fn block<'a>(l: &'a rustgis_map::Layer, entries: Vec<LegendEntry>, scale: f64) -> LegendRow<'a> {
-    let mut block: Vec<(LegendEntry, f32)> = entries
+    let mut block: Vec<(LegendEntry, Ink)> = entries
         .into_iter()
         .map(|en| {
-            let side = point_side(l, &en.symbol, row_strokes(l, &en), scale);
-            (en, side)
+            let ink = ink_of(l, &en.symbol, row_strokes(l, &en), scale);
+            (en, ink)
         })
         .collect();
     // The entries list the smallest value first. The sort is stable, so reversed before it, markers
     // of one size are labelled from the largest value down, as the others are.
     block.reverse();
-    block.sort_by(|a, b| b.1.total_cmp(&a.1));
+    block.sort_by(|a, b| b.1.height().total_cmp(&a.1.height()));
     LegendRow::Sizes(l, block)
 }
 
+/// The heights of a block's markers, in its order.
+pub(super) fn heights(block: &[(LegendEntry, Ink)]) -> Vec<f32> {
+    block.iter().map(|(_, ink)| ink.height()).collect()
+}
+
 /// Where a block's parts go, in points from its top, its labels' lines `line` high, its
-/// markers `sides` across, the largest first: the base they stand on, each label's middle, and the
+/// markers `sides` high, the tallest first: the base they stand on, each label's middle, and the
 /// block's height. A label is level with the top of its marker, or a line under the label above
 /// where the tops are closer than that.
 pub(super) fn places(sides: &[f32], line: f32) -> (f32, Vec<f32>, f32) {
@@ -53,31 +95,32 @@ pub(super) fn places(sides: &[f32], line: f32) -> (f32, Vec<f32>, f32) {
 pub(super) fn draw(
     pm: &mut Canvas,
     (x, y, column): (f32, f32, f32),
-    (l, block): (&rustgis_map::Layer, &[(LegendEntry, f32)]),
+    (l, block): (&rustgis_map::Layer, &[(LegendEntry, Ink)]),
     (opacity, scale): (f32, f64),
     (size, ppp): (f32, f32),
     (text_x, ink): (f32, Rgba),
 ) {
-    let sides: Vec<f32> = block.iter().map(|(_, side)| *side).collect();
-    let (base, middles, height) = places(&sides, LINE * size);
+    let (base, middles, height) = places(&heights(block), LINE * size);
     let (cx, base) = (x + column / 2.0, y + base * ppp);
     let k = l.size_factor(scale);
     // Room round each marker's box for an edge it didn't have.
     let room = EDGE * ppp;
-    let widest = sides.first().map_or(0.0, |side| side * ppp) + 2.0 * room;
+    let widest = block.iter().map(|(_, ink)| ink.side * ppp).fold(0.0, f32::max) + 2.0 * room;
     let markers = |c: &mut Canvas, (left, top): (f32, f32)| {
-        for (en, side) in block {
+        for (en, ink_box) in block {
             // A marker sized zero has no ink to edge or to draw.
-            if *side <= 0.0 {
+            if ink_box.side <= 0.0 {
                 continue;
             }
             let strokes = row_strokes(l, en);
             let mut symbol = en.symbol;
-            if point_marks::plain(strokes, 0.0) && (symbol.stroke.a() == 0 || symbol.stroke_width <= 0.0) && k > 0.0 {
+            if bare(&symbol, strokes) && k > 0.0 {
                 (symbol.stroke, symbol.stroke_width) = (ink, EDGE / k);
             }
-            let across = side * ppp + 2.0 * room;
-            let cell = (cx - across / 2.0 - left, base - side * ppp - room - top, across, across);
+            let across = ink_box.side * ppp + 2.0 * room;
+            // Its point as far above the base as its ink reaches below it.
+            let cy = base - ink_box.down * ppp;
+            let cell = (cx - across / 2.0 - left, cy - across / 2.0 - top, across, across);
             point_swatch(c, cell, (&symbol, strokes), 1.0, ppp * k);
         }
     };
@@ -87,8 +130,8 @@ pub(super) fn draw(
         composited(pm, (cx - widest / 2.0, y, widest, height * ppp), opacity, markers);
     }
     let stroke = Stroke { width: EDGE * size * ppp, ..Stroke::default() };
-    for ((en, side), middle) in block.iter().zip(middles) {
-        let (top, middle) = (base - side * ppp, y + middle * ppp);
+    for ((en, ink_box), middle) in block.iter().zip(middles) {
+        let (top, middle) = (base - ink_box.height() * ppp, y + middle * ppp);
         let mut leader = PathBuilder::new();
         leader.move_to(cx, top);
         // Level to the column's edge, then to a label pushed down.

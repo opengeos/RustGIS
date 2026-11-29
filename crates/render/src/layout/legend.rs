@@ -241,9 +241,9 @@ pub(super) enum LegendRow<'a> {
     Plain(&'a rustgis_map::Layer, std::borrow::Cow<'a, str>),
     Head(std::borrow::Cow<'a, str>),
     Class(&'a rustgis_map::Layer, LegendEntry),
-    /// A point layer's sizes drawn nested (#3347): the largest first, each with the side of its
-    /// marker in points.
-    Sizes(&'a rustgis_map::Layer, Vec<(LegendEntry, f32)>),
+    /// A point layer's sizes drawn nested (#3347): the tallest first, each with what its marker
+    /// takes.
+    Sizes(&'a rustgis_map::Layer, Vec<(LegendEntry, nested::Ink)>),
     Picture(std::sync::Arc<rustgis_tiles::cache::Payload>),
 }
 
@@ -254,7 +254,7 @@ impl LegendRow<'_> {
         #[cfg(test)]
         tests::SYMBOL_SIDES.with(|n| n.set(n.get() + 1));
         if let LegendRow::Sizes(_, block) = self {
-            return block.first().map_or(0.0, |(_, side)| *side);
+            return block.iter().map(|(_, ink)| ink.side).fold(0.0, f32::max);
         }
         let (LegendRow::Plain(l, _) | LegendRow::Class(l, _)) = self else { return 0.0 };
         if l.geometry_type() != GeometryType::Point {
@@ -282,10 +282,7 @@ impl LegendRow<'_> {
     fn height_beside(&self, side: f32, size: f32) -> f32 {
         match self {
             LegendRow::Picture(p) => picture_size(p).1 * size,
-            LegendRow::Sizes(_, block) => {
-                let sides: Vec<f32> = block.iter().map(|(_, side)| *side).collect();
-                nested::places(&sides, nested::LINE * size).2
-            }
+            LegendRow::Sizes(_, block) => nested::places(&nested::heights(block), nested::LINE * size).2,
             _ => (LEGEND_ROW * size).max(side),
         }
     }
