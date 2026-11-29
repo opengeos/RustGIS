@@ -2952,6 +2952,7 @@ fn a_page_says_why_a_frame_drew_no_cast_shadows() {
         ambient: None,
         balanced: false,
         shadow_softness: None,
+        aerial: 0.0,
     };
     for shadow in [0.0, 1.0] {
         let map = ramp_map(relief(shadow), rustgis_map::raster::Stretch::MinMax);
@@ -3005,6 +3006,7 @@ fn page_settles_with_suns(suns: &[f64]) {
             ambient: None,
             balanced: false,
             shadow_softness: None,
+            aerial: 0.0,
         };
         let mut m = Map::new(name.clone());
         assert_eq!(m.add_raster("dem", copy), 1);
@@ -3077,6 +3079,7 @@ fn a_reliefs_shadow_softness_changes_its_page_only_off_the_default() {
             ambient: None,
             balanced: false,
             shadow_softness: softness,
+            aerial: 0.0,
         };
         let mut m = Map::new("m");
         assert_eq!(m.add_raster("dem", rl), 1);
@@ -3111,6 +3114,33 @@ fn a_reliefs_shadow_softness_changes_its_page_only_off_the_default() {
     let (crisp, wide, widest) = (change(&page(Some(1.0))), change(&page(Some(10.0))), change(&page(Some(15.0))));
     assert!(crisp > 0.0 && wide > 0.0, "crisp {crisp}, wide {wide}");
     assert!(widest > wide, "wide {wide}, widest {widest}");
+}
+
+/// A page whose frame and colour bar draw a relief rising eastward with aerial perspective (#3141)
+/// is lighter the stronger the setting, its low ground hazed; the default draws it as before.
+#[test]
+fn a_reliefs_aerial_perspective_lightens_its_page() {
+    let page = |aerial| {
+        let relief = rustgis_map::raster::RasterRenderer::ShadedRelief {
+            band: 0,
+            ramp: Some(rustgis_map::Ramp::Terrain),
+            azimuth: 315.0,
+            altitude: 30.0,
+            z_factor: 1.0,
+            shadow: 0.0,
+            sky: 0.0,
+            fill: 0.0,
+            rock: None,
+            ambient: None,
+            balanced: false,
+            shadow_softness: None,
+            aerial,
+        };
+        let map = ramp_map(relief, rustgis_map::raster::Stretch::MinMax);
+        colorbar_page(&map, Orientation::Horizontal, false, "").data().iter().map(|c| u64::from(*c)).sum::<u64>()
+    };
+    let (none, some, full) = (page(0.0), page(0.6), page(1.0));
+    assert!(none < some && some < full, "{none} {some} {full}");
 }
 
 /// A map with one 100 × 1 raster valued 0–99 by column, styled by `renderer`.
@@ -8483,7 +8513,7 @@ fn a_legend_counts_the_features_of_each_row() {
             exclude: &[],
             labels: &NO_LABELS,
             class_labels: own,
-            counts: counted.then_some(&env),
+            counts: counted.then_some(Counts { env: &env, streamed: &[] }),
             scale: 1e6,
             size: 1.0,
             text_size: 9.0,

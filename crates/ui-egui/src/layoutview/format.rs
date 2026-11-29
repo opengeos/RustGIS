@@ -243,6 +243,7 @@ pub(super) fn properties(app: &mut RustGisApp, ui: &mut Ui, layout: &Layout, li:
                     ElementKind::Table { .. } => table_rows(app, ui, li, &e, &update),
                     ElementKind::Rectangle { .. } | ElementKind::Ellipse { .. } => shape_rows(app, ui, li, &e, &update),
                     ElementKind::Line { .. } => line_rows(app, ui, li, &e, &update),
+                    _ => {}
                 }
                 // A legend's, colorbar's, table's or chart's ink (#2257), on and off as a background
                 // is: off is the default dark grey, which isn't the same as a dark grey ink (a table

@@ -115,10 +115,13 @@ diagram cut to a circle or to polygons), `terrain-block-polygon` (one cut to pol
 `terrain-block-water` (water in a block diagram's walls),
 `terrain-block-water-bed` (that water's floor read from a bed raster),
 `terrain-block-walls-layer` (the layer a block diagram's walls are coloured by),
+`terrain-block-walls-top` (the band along the top of its walls from a second layer),
 `shaded-relief-effects` (cast shadows, sky visibility, fill light or rock colour),
 `shaded-relief-light` (a Shaded Relief's ambient or balanced light),
 `shaded-relief-shadow-softness` (a softness stored for a Shaded Relief's cast shadows, or set by a saved step;
 `raster.symbology` stores the default as none),
+`shaded-relief-aerial` (a Shaded Relief's aerial perspective, stored or set by a saved step; 0 and
+`null` are none),
 `blank-paper` (a blank basemap's paper colour) and
 `normalized-legend-urls` for normalized legend addresses. Project
 requirements include offline map snapshots. `table-export-order` protects saved task commands,
@@ -291,6 +294,10 @@ reader refuses them instead of drawing the frame without them and saving it agai
 saved `layout.addElement` of a section requires it too, and so does a `layout.update` with a
 `section` object, which an older reader warns that it ignores. A saved `layout.import` whose `text`
 has such a frame requires it as well.
+
+Projects with a profile beside a map frame (an element of kind `Profile`) require `layout-profile`,
+so an older reader refuses them instead of dropping the element (#2863 part 2). A saved
+`layout.import` whose `text` has one requires it as well.
 
 Projects with a legend, a scale bar or a grid whose text isn't its default size (`text_size` on
 a legend, 9 points by default, or on a scale bar, 8; `label_size` on a frame's grid, 8) require

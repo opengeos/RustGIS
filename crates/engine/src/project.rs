@@ -82,6 +82,7 @@ pub const CAPABILITIES: &[&str] = &[
     "terrain-block-water",
     "terrain-block-water-bed",
     "terrain-block-walls-layer",
+    "terrain-block-walls-top",
     "shaded-relief-effects",
     "normalized-legend-urls",
     "field-origin",
@@ -114,6 +115,7 @@ pub const CAPABILITIES: &[&str] = &[
     "blank-paper",
     "layout-frame-border",
     "layout-section",
+    "layout-profile",
     NATIVE_COORDINATES,
     "layout-text-size",
     "layout-legend-fit",
@@ -134,6 +136,7 @@ pub const CAPABILITIES: &[&str] = &[
     "layout-publication-parts",
     "layout-publication-legend",
     "shaded-relief-shadow-softness",
+    "shaded-relief-aerial",
 ];
 /// An offline area keeping the versions that lost a sync or a Bring Back
 /// (`OfflineArea::conflicts`, #2468): an older reader would save it again without them.
@@ -2341,7 +2344,7 @@ pub(crate) fn picture_notices_by<'a>(
     for (names, what) in [
         (
             too_much_to_read,
-            "Image markers in {names} are SVGs whose style sheets, element attributes or entities holding tags take more to read than RustGIS allows and are drawn as circles",
+            "Image markers in {names} are SVGs whose style sheets, element attributes, namespaces or entities take more to read than RustGIS allows and are drawn as circles",
         ),
         (
             too_nested,
