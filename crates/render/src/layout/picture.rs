@@ -108,11 +108,11 @@ fn notice_cut(s: &str) -> String {
 }
 
 /// How a notice says to give a picture its image again: in the browser, which has no file paths,
-/// by its image; elsewhere, from its file.
+/// by its image; elsewhere, from its file, by the command and, for the app's user, by its button.
 const WAY_BACK: &str = if cfg!(target_arch = "wasm32") {
     "give one its image again with layout.update and \"image\""
 } else {
-    "read one from its file again with layout.update and \"path\" (Choose File… in the Format pane)"
+    "read one from its file again with layout.update and \"path\" (in the app, Choose File… in the Format pane)"
 };
 
 /// What is said of `gaps`: one notice for each [`PictureLoss`] among them, in its order, with the
