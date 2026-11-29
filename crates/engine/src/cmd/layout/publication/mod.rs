@@ -119,7 +119,9 @@ pub(in crate::cmd::layout) fn publication(s: &mut Session, p: &Value) -> CmdResu
         return Err("the map's extent isn't known; give extent".into());
     }
     let rectangle = in_own.map(|(_, plane)| plane);
-    // Where the area lies on the map's projection.
+    // Where the area lies on the map's projection, which shapes the page and the veil: the rectangle
+    // given, or the box around `extent` there. The frame is fitted to `rectangle` where there is
+    // one, else to `extent`; the graticule and the north arrow always go by `extent`.
     let plane = rectangle.unwrap_or_else(|| projected_extent(s, &extent));
     let one = |k: &str| texts_of(p, k).map(|t| t.map(|t| t.join(" ")).filter(|t| !t.trim().is_empty()));
     let (title, subtitle, note) = (one("title")?, one("subtitle")?, one("note")?);

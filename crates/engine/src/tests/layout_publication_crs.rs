@@ -158,6 +158,9 @@ fn the_graticule_and_the_north_arrow_follow_the_rectangles_size() {
     let (boxed, _) = publish(&mut s, around, json!({})).unwrap();
     assert_eq!(exact["grid"], boxed["grid"]);
     assert!(has_arrow(&l));
+    // 100 km is about 1.3°, ten times that about 13°: the step is each one's own.
+    let (wide, _) = in_map(&mut s, [0.0, 4_500_000.0, 1_000_000.0, 5_500_000.0], "EPSG:32633").unwrap();
+    assert_eq!((exact["grid"].as_f64(), wide["grid"].as_f64()), (Some(0.5), Some(5.0)));
 }
 
 /// A rectangle over ±180° is as wide as it looks, not the whole world round.
