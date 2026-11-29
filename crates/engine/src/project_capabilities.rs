@@ -1102,12 +1102,10 @@ fn sets_terrain_type(layer: &Layer) -> bool {
 }
 
 /// Whether a layer sets its Shaded Relief's detail on flat ground (#3143): an older reader would
-/// draw flat ground even and save the layer again without the setting. An amount of 0 draws none.
+/// draw flat ground even and save the layer again without the setting (even at an amount of 0,
+/// which draws none but is saved, with its size).
 fn sets_flats(layer: &Layer) -> bool {
-    layer
-        .raster
-        .as_ref()
-        .is_some_and(|r| matches!(&r.style.renderer, RasterRenderer::ShadedRelief { flats: Some(f), .. } if f.amount > 0.0))
+    layer.raster.as_ref().is_some_and(|r| matches!(&r.style.renderer, RasterRenderer::ShadedRelief { flats: Some(_), .. }))
 }
 
 /// Whether a layer is a window of a Zarr variable following the time slider (#1720): an older
@@ -3523,7 +3521,7 @@ mod tests {
             let mut value = serde_json::to_value(&clean).unwrap();
             value["raster"]["style"]["renderer"]["ShadedRelief"][field] = match field {
                 "rock" => serde_json::to_value(rustgis_map::raster::Rock::DEFAULT).unwrap(),
-                "flats" => serde_json::to_value(rustgis_map::raster::Flats::DEFAULT).unwrap(),
+                "flats" => json!({"amount": 0.0, "size": 6}),
                 "balanced" => json!(true),
                 _ => json!(0.4),
             };

@@ -751,8 +751,8 @@ impl<'a> WaterCells<'a> {
 }
 
 /// The most cells a Shaded Relief's table of sums for its detail on flat ground covers (48 MiB
-/// with their counts): past that a cell is much smaller than a pixel, and each mean is summed as
-/// it comes.
+/// with their counts), about 2000 × 2000 cells in view: past that each mean is summed as it comes,
+/// which is slower.
 const MAX_FLAT_CELLS: usize = 1 << 22;
 
 /// The mean heights a Shaded Relief's detail on flat ground (#3143) reads, for one draw: a table
