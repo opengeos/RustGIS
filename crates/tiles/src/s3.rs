@@ -751,41 +751,37 @@ struct AwsHost<'a> {
 }
 
 /// Parses a lower-case AWS S3 hostname from the right after stripping `.amazonaws.com`.
-/// Accepts only valid S3 endpoint forms: `s3`, `s3.<region>`, `s3-<region>`, and
-/// `s3.dualstack.<region>`, each optionally preceded by `<bucket>.` passing [`valid_bucket`].
+/// Accepts only S3 endpoint forms: `s3`, `s3.<region>`, `s3-<region>`, `s3.dualstack.<region>`,
+/// `s3-fips.<region>`, `s3-fips.dualstack.<region>`, `s3-accelerate`, `s3-accelerate.dualstack`
+/// and the legacy `s3-external-1` (us-east-1), each optionally preceded by `<bucket>.` passing
+/// [`valid_bucket`]. Any other `*.amazonaws.com` host is not S3.
 fn parse_aws_host(host: &str) -> Option<AwsHost<'_>> {
     let prefix = host.strip_suffix(".amazonaws.com")?;
-    if prefix.is_empty() {
-        return None;
-    }
-    if prefix == "s3" {
-        return Some(AwsHost { bucket: None, region: None });
-    }
-    if let Some(bucket) = prefix.strip_suffix(".s3") {
-        return valid_bucket(bucket).then_some(AwsHost { bucket: Some(bucket), region: None });
-    }
-    let (rest, last) = match prefix.rsplit_once('.') {
-        Some((r, l)) => (Some(r), l),
-        None => (None, prefix),
+    let labels: Vec<&str> = prefix.split('.').collect();
+    // The label `back` places from the right (1 is the last).
+    let at = |back: usize| labels.len().checked_sub(back).and_then(|i| labels.get(i)).copied();
+    let last = at(1)?;
+    // How many labels the endpoint takes, and the region it names.
+    let (taken, region) = match last {
+        "s3" | "s3-accelerate" => (1, None),
+        "s3-external-1" => (1, Some("us-east-1")),
+        "dualstack" if at(2) == Some("s3-accelerate") => (2, None),
+        _ => match last.strip_prefix("s3-") {
+            Some(region) if valid_aws_region(region) => (1, Some(region)),
+            Some(_) => return None,
+            None if !valid_aws_region(last) => return None,
+            None => match (at(3), at(2)) {
+                (_, Some("s3" | "s3-fips")) => (2, Some(last)),
+                (Some("s3" | "s3-fips"), Some("dualstack")) => (3, Some(last)),
+                _ => return None,
+            },
+        },
     };
-    if let Some(region) = last.strip_prefix("s3-") {
-        if !valid_aws_region(region) {
-            return None;
-        }
-        return match rest {
-            None => Some(AwsHost { bucket: None, region: Some(region) }),
-            Some(bucket) => valid_bucket(bucket).then_some(AwsHost { bucket: Some(bucket), region: Some(region) }),
-        };
+    if taken == labels.len() {
+        return Some(AwsHost { bucket: None, region });
     }
-    if !valid_aws_region(last) {
-        return None;
-    }
-    let before = rest?;
-    if before == "s3" || before == "s3.dualstack" {
-        return Some(AwsHost { bucket: None, region: Some(last) });
-    }
-    let bucket = before.strip_suffix(".s3.dualstack").or_else(|| before.strip_suffix(".s3"))?;
-    valid_bucket(bucket).then_some(AwsHost { bucket: Some(bucket), region: Some(last) })
+    let bucket = prefix.rsplitn(taken + 1, '.').nth(taken)?;
+    valid_bucket(bucket).then_some(AwsHost { bucket: Some(bucket), region })
 }
 
 /// Whether an address (its scheme, its origin and its host, all lower-case) is at AWS S3.
@@ -1281,6 +1277,23 @@ mod tests {
         assert_eq!(aws_region("https://mine.s3.dualstack.ap-southeast-2.amazonaws.com/k", "us-east-1"), "ap-southeast-2");
         assert_eq!(aws_region("https://s3.dualstack.ap-southeast-2.amazonaws.com/mine/k", "us-east-1"), "ap-southeast-2");
         assert_eq!(aws_region("https://mine.s3-eu-west-1.amazonaws.com/k", "us-east-1"), "eu-west-1");
+        // FIPS, Transfer Acceleration and the legacy us-east-1 endpoint are S3 too.
+        for (host, bucket, region) in [
+            ("mine.s3-fips.us-gov-west-1.amazonaws.com", Some("mine"), "us-gov-west-1"),
+            ("mine.s3-fips.dualstack.us-east-1.amazonaws.com", Some("mine"), "us-east-1"),
+            ("mine.s3-accelerate.amazonaws.com", Some("mine"), "eu-west-1"),
+            ("mine.s3-accelerate.dualstack.amazonaws.com", Some("mine"), "eu-west-1"),
+            ("s3-external-1.amazonaws.com", None, "us-east-1"),
+            ("mine.s3-external-1.amazonaws.com", Some("mine"), "us-east-1"),
+        ] {
+            assert!(aws_host("https", &format!("https://{host}"), host), "{host}");
+            let rest = format!("{host}/mine/k");
+            assert_eq!(aws_bucket(host, &rest).as_deref(), Some("mine"), "{host}");
+            assert_eq!(parse_aws_host(host).and_then(|p| p.bucket), bucket, "{host}");
+            assert_eq!(aws_region(&format!("https://{host}/k"), "eu-west-1"), region, "{host}");
+        }
+        assert!(parse_aws_host("dualstack.amazonaws.com").is_none());
+        assert!(parse_aws_host("mine.s3-fips.amazonaws.com").is_none());
     }
 
     fn example() -> Credentials {
