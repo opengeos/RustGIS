@@ -189,7 +189,8 @@ rustgis-cli ask --sample --provider chatgpt "Zoom to Tokyo"
 ```
 
 The provider is `--provider` (`anthropic`, `openai`, `chatgpt`, `gemini`, `openrouter`, `ollama`, `custom`, `requesty`, `trustedrouter`, `opper`, `mistral`, `ollama-cloud`),
-else `RUSTGIS_ASSISTANT_PROVIDER`, else the first with a key in the environment, else the app's
+else `RUSTGIS_ASSISTANT_PROVIDER`, else the first with a key in the environment (not Ollama Cloud,
+which `OLLAMA_API_KEY` alone never selects), else the app's
 saved provider when `--use-saved-secrets` is set, else Ollama. ChatGPT sign-in is used only when
 that provider is selected. Account management and `--models` do not read saved API keys:
 model listing uses environment API keys (or the selected ChatGPT sign-in), whereas a prompt

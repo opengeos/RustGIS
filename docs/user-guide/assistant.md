@@ -134,7 +134,7 @@ as OpenAI documents for Codex. See the providers' own policies: [Anthropic](http
 The ↻ button lists the provider's models. The provider and model you last chose in the settings
 are used at start. Until you choose one, `RUSTGIS_ASSISTANT_PROVIDER` and
 `RUSTGIS_ASSISTANT_MODEL` pick them, and otherwise the desktop uses the first provider with a key
-in the environment, falling back to Anthropic when none has a key. ChatGPT sign-in is used
+in the environment (`OLLAMA_API_KEY` alone never selects Ollama Cloud), falling back to Anthropic when none has a key. ChatGPT sign-in is used
 only when you choose that provider. Saved settings win over the environment. The **Address**
 field changes the endpoint for providers other than ChatGPT; use the OpenAI-compatible API
 path (usually `/v1`) for local servers. Models that call tools well give the best results;

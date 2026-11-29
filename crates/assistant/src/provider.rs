@@ -349,9 +349,11 @@ pub fn saved_provider(prefs: &Map<String, Value>) -> Option<&'static str> {
 }
 
 /// The first key-using provider whose API key `config` finds (the environment's, for
-/// `Config::from_env`). A sign-in is chosen, not assumed.
+/// `Config::from_env`). A sign-in is chosen, not assumed, and so is Ollama Cloud: its
+/// `OLLAMA_API_KEY` is often set where only a local Ollama server runs, and alone it must not send
+/// requests to ollama.com instead.
 pub fn first_keyed(config: impl Fn(&str) -> Config) -> Option<&'static str> {
-    PRESETS.iter().find(|p| !p.login && !config(p.id).key.is_empty()).map(|p| p.id)
+    PRESETS.iter().find(|p| !p.login && p.id != "ollama-cloud" && !config(p.id).key.is_empty()).map(|p| p.id)
 }
 
 /// The provider a command-line run uses: the explicit choice, then the environment's choice, then

@@ -5587,7 +5587,7 @@ fn mistral_lists_models_with_a_bearer_key() {
 }
 
 #[test]
-fn ollama_cloud_needs_a_key_from_ollama_api_key_and_comes_after_the_other_keys() {
+fn ollama_cloud_needs_a_key_from_ollama_api_key_and_is_never_chosen_by_it_alone() {
     let p = preset("ollama-cloud").expect("the Ollama Cloud preset");
     assert_eq!((p.api, p.base_url, p.key_env, p.url_env), (Api::OpenAi, "https://ollama.com/v1", &["OLLAMA_API_KEY"][..], ""));
     assert!(!p.keyless && !p.login && p.key_url.starts_with("https://ollama.com/"));
@@ -5600,7 +5600,11 @@ fn ollama_cloud_needs_a_key_from_ollama_api_key_and_comes_after_the_other_keys()
         move |id: &str| Config { key: if ids.contains(&id) { "k".into() } else { String::new() }, ..cfg(id) }
     };
     assert_eq!(first_keyed(keyed(&["ollama-cloud", "mistral"])), Some("mistral"));
-    assert_eq!(first_keyed(keyed(&["ollama-cloud"])), Some("ollama-cloud"));
+    // `OLLAMA_API_KEY` is often set where only a local server runs: on its own it must not move
+    // requests to ollama.com, so the command line keeps the local default.
+    assert_eq!(first_keyed(keyed(&["ollama-cloud"])), None);
+    assert_eq!(choose(None, None, first_keyed(keyed(&["ollama-cloud"])), None), "ollama");
+    assert_eq!(choose(Some("ollama-cloud"), None, None, None), "ollama-cloud");
 }
 
 #[test]
