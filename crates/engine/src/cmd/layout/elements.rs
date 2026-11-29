@@ -267,6 +267,10 @@ pub(crate) fn color(p: &Value, k: &str, d: Rgba) -> Result<Rgba, String> {
 
 pub(in crate::cmd::layout) fn add_element(s: &mut Session, p: &Value) -> CmdResult {
     let kind = ps(p, "kind").ok_or("kind is required")?;
+    // A profile reads its own keys (#2863 part 2), several of them other kinds' too.
+    if kind == "profile" {
+        return add_profile(s, p);
+    }
     if kind != "legend" && kind != "scaleBar" && p.get("textSize").is_some_and(|v| !v.is_null()) {
         return Err(ONLY_LAYOUT_TEXT_SIZE.into());
     }
@@ -288,6 +292,9 @@ pub(in crate::cmd::layout) fn add_element(s: &mut Session, p: &Value) -> CmdResu
     // A value that isn't true or false is refused on any kind first, as the legend's arm would.
     if legend_counts_param(p)?.is_some() && kind != "legend" {
         return Err(ONLY_LEGEND_COUNTS.into());
+    }
+    if kind != "legend" && gives(p, "subtitle") {
+        return Err(ONLY_LEGEND_SUBTITLE.into());
     }
     if legend_names_param(p)?.is_some() && kind != "legend" {
         return Err(ONLY_LEGEND_NAMES.into());
@@ -417,6 +424,7 @@ pub(in crate::cmd::layout) fn add_element(s: &mut Session, p: &Value) -> CmdResu
             let fit = legend_fit_param(p)?.unwrap_or_default();
             let show_layer_names = legend_names_param(p)?.map_or(LayerNames::Shown, LayerNames::from_shown);
             let show_counts = legend_counts_param(p)?.map_or(FeatureCounts::Hidden, FeatureCounts::from_shown);
+            let subtitle = legend_subtitle_param(p)?.unwrap_or_default();
             (
                 "Legend",
                 place(p, l, (pw - 70.0, 45.0, 60.0, 80.0))?,
@@ -436,6 +444,7 @@ pub(in crate::cmd::layout) fn add_element(s: &mut Session, p: &Value) -> CmdResu
                     show_layer_names,
                     class_labels,
                     show_counts,
+                    subtitle,
                 },
             )
         }
@@ -993,6 +1002,7 @@ const ADD_LEGEND_KEYS: &[&str] = &[
     "h",
     "background",
     "title",
+    "subtitle",
     "allClasses",
     "hideOther",
     "showNoData",

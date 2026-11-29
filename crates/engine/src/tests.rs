@@ -14,6 +14,8 @@ mod held_databases;
 mod own_grid_edits;
 #[path = "tests/own_segments.rs"]
 mod own_segments;
+#[path = "tests/raster_mask.rs"]
+mod raster_mask;
 #[cfg(not(target_arch = "wasm32"))]
 #[path = "tests/scene_losses.rs"]
 mod scene_losses;
@@ -131,6 +133,9 @@ mod layout_edge;
 #[path = "tests/layout_panel_figures.rs"]
 mod layout_panel_figures;
 
+#[path = "tests/layout_panel_cut.rs"]
+mod layout_panel_cut;
+
 #[path = "tests/layout_chart_notices.rs"]
 mod layout_chart_notices;
 
@@ -148,6 +153,9 @@ mod layout_legend_counts;
 
 #[path = "tests/layout_legend_order.rs"]
 mod layout_legend_order;
+
+#[path = "tests/layout_legend_subtitle.rs"]
+mod layout_legend_subtitle;
 
 #[path = "tests/layout_report_text.rs"]
 mod layout_report_text;
@@ -7737,6 +7745,54 @@ fn custom_projections_switch_keep_scale_query_and_render() {
     }
 }
 
+/// A Shaded Relief drawn from a band holding values outside the range of a land elevation (an
+/// undeclared no-data of -32768, a height of 65535, a depth of a bathymetry) says so and names
+/// them, without calling a depth a no-data, once: not again at a change of its light. A clean band,
+/// or one whose no-data is declared, says nothing (#3151).
+#[test]
+fn shaded_relief_names_values_outside_a_land_elevation() {
+    let dir = std::env::temp_dir().join(format!("rustgis-engine-relief-values-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut s = Session::new(Project::default());
+    for (name, head, corner, said) in [
+        ("hole.asc", "", "-32768", Some("as low as -32768")),
+        ("high.asc", "", "65535", Some("as high as 65535")),
+        ("deep.asc", "", "-10900", Some("as low as -10900")),
+        ("clean.asc", "", "818", None),
+        ("declared.asc", "NODATA_value -32768\n", "-32768", None),
+    ] {
+        let path = dir.join(name);
+        let grid =
+            format!("ncols 3\nnrows 3\nxllcorner 10\nyllcorner 40\ncellsize 0.001\n{head}812 815 {corner}\n809 811 814\n806 808 810\n");
+        std::fs::write(&path, grid).unwrap();
+        let id = s.run("layer.addData", &json!({"path": path})).unwrap()["layer"].as_u64().unwrap();
+        let mark = s.notice_mark();
+        s.run("raster.symbology", &json!({"layer": id, "type": "shadedRelief"})).unwrap();
+        let notice = s.notices_since(mark).iter().find(|n| n.text.contains("holds values outside")).map(|n| n.text.clone());
+        match said {
+            Some(values) => {
+                let notice = notice.unwrap_or_else(|| panic!("{name}: {:?}", s.notices_since(mark)));
+                assert!(notice.contains(values) && notice.contains("Check DEM (checkDem)"), "{notice}");
+                // A depth is real: the notice names it as one, and the undeclared no-data apart from it.
+                assert!(
+                    notice.contains("Depths, as in a bathymetry, are real") && notice.contains("a no-data the file doesn't declare"),
+                    "{notice}"
+                );
+            }
+            None => assert_eq!(notice, None, "{name}"),
+        }
+        // A change of the relief's light says nothing again.
+        let mark = s.notice_mark();
+        s.run("raster.symbology", &json!({"layer": id, "type": "shadedRelief", "azimuth": 270})).unwrap();
+        assert!(!s.notices_since(mark).iter().any(|n| n.text.contains("holds values outside")), "{name}");
+        // Another symbology says nothing of it.
+        let mark = s.notice_mark();
+        s.run("raster.symbology", &json!({"layer": id, "type": "stretch"})).unwrap();
+        assert!(!s.notices_since(mark).iter().any(|n| n.text.contains("holds values outside")), "{name}");
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
 /// Shaded Relief's cast shadows: set, kept when left out, clamped, a new one without; saved with
 /// the project only when there are some, and drawn in an export (waited for).
 #[test]
@@ -7960,6 +8016,104 @@ fn shaded_relief_keeps_its_aerial_perspective() {
     let fixture = Project::from_json(include_str!("../../../schema/fixtures/shaded_relief_aerial.rgis")).unwrap();
     assert_eq!(aerial(&Session::new(fixture.clone())), 0.6);
     assert_eq!(serde_json::to_value(&fixture).unwrap()["requires"], json!(["shaded-relief-aerial"]));
+}
+
+/// Shaded Relief's terrain type (#3142) is set, kept when left out, refused by name outside −1 to 1
+/// (never brought into it), saved only when set, and back when the project is opened again; null
+/// or 0 lights as before again, which saves nothing new.
+#[test]
+fn shaded_relief_keeps_its_terrain_type() {
+    let mut s = with_raster();
+    let terrain = |s: &Session| match s.map().layers.iter().find_map(|l| l.raster.as_ref()).map(|r| &r.style.renderer) {
+        Some(rustgis_map::RasterRenderer::ShadedRelief { terrain_type, .. }) => *terrain_type,
+        other => panic!("{other:?}"),
+    };
+    let saved = |s: &mut Session| s.project.saved_text(None).unwrap().0;
+    s.run("raster.symbology", &json!({"type": "shadedRelief", "shadow": 0.8})).unwrap();
+    assert_eq!(terrain(&s), 0.0);
+    assert!(!saved(&mut s).contains("\"terrain_type\":"), "none saves nothing new");
+    s.run("raster.symbology", &json!({"type": "shadedRelief", "terrain": -0.6})).unwrap();
+    s.run("raster.symbology", &json!({"type": "shadedRelief", "azimuth": 200})).unwrap();
+    assert_eq!(terrain(&s), -0.6, "left out, kept");
+    for refused in [json!(-1.5), json!(1.01), json!("hills"), json!(true)] {
+        let e = s.run("raster.symbology", &json!({"type": "shadedRelief", "terrain": refused})).unwrap_err();
+        assert!(e.contains("\"terrain\"") && e.contains("-1 to 1"), "{refused}: {e}");
+        assert_eq!(terrain(&s), -0.6, "{refused}: refused, nothing changed");
+    }
+    s.run("raster.symbology", &json!({"type": "shadedRelief", "terrain": "1"})).unwrap();
+    assert_eq!(terrain(&s), 1.0, "a numeric string is its number");
+    let text = saved(&mut s);
+    assert!(text.contains("\"terrain_type\":1.0") && text.contains("shaded-relief-terrain-type"), "saved, and required by name");
+    let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos());
+    let dir = std::env::temp_dir().join(format!("rustgis-terrain-type-{}-{nanos}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("terrain.rgis");
+    s.run("project.saveAs", &json!({"path": path.display().to_string()})).unwrap();
+    let mut t = Session::new(Project::default());
+    t.run("project.open", &json!({"path": path.display().to_string()})).unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+    assert_eq!(terrain(&t), 1.0, "back when opened");
+    for none in [json!(null), json!(0)] {
+        s.run("raster.symbology", &json!({"type": "shadedRelief", "terrain": 0.3})).unwrap();
+        s.run("raster.symbology", &json!({"type": "shadedRelief", "terrain": none})).unwrap();
+        assert_eq!(terrain(&s), 0.0, "{none}: none");
+    }
+    s.run("raster.symbology", &json!({"type": "shadedRelief", "terrain": 0.3})).unwrap();
+    s.run("edit.undo", &json!({})).unwrap();
+    assert_eq!(terrain(&s), 0.0, "undone");
+    assert!(!saved(&mut s).contains("\"terrain_type\":"), "none saves nothing new");
+    // The fixture reads back as saved, requiring what it sets by name.
+    let fixture = Project::from_json(include_str!("../../../schema/fixtures/shaded_relief_terrain_type.rgis")).unwrap();
+    assert_eq!(terrain(&Session::new(fixture.clone())), 0.6);
+    assert_eq!(serde_json::to_value(&fixture).unwrap()["requires"], json!(["shaded-relief-terrain-type"]));
+}
+
+/// Shaded Relief's detail on flat ground (#3143) is set, an object's missing keys from the current
+/// one or the defaults (1 and 6), kept when left out, refused by name outside its ranges (nothing
+/// changed), saved only when set, and back when the project is opened again; an amount of 0,
+/// false or null is none again, which saves nothing new.
+#[test]
+fn shaded_relief_keeps_its_flat_ground_detail() {
+    use rustgis_map::raster::Flats;
+    let mut s = with_raster();
+    let flats = |s: &Session| match s.map().layers.iter().find_map(|l| l.raster.as_ref()).map(|r| &r.style.renderer) {
+        Some(rustgis_map::RasterRenderer::ShadedRelief { flats, .. }) => *flats,
+        other => panic!("{other:?}"),
+    };
+    let saved = |s: &mut Session| s.project.saved_text(None).unwrap().0;
+    let relief = |s: &mut Session, flats: Value| s.run("raster.symbology", &json!({"type": "shadedRelief", "flats": flats}));
+    s.run("raster.symbology", &json!({"type": "shadedRelief", "shadow": 0.8})).unwrap();
+    assert_eq!(flats(&s), None);
+    assert!(!saved(&mut s).contains("\"flats\":"), "none saves nothing new");
+    relief(&mut s, json!({})).unwrap();
+    assert_eq!(flats(&s), Some(Flats::DEFAULT), "the defaults");
+    relief(&mut s, json!({"size": "9"})).unwrap();
+    relief(&mut s, json!({"amount": 0.4})).unwrap();
+    s.run("raster.symbology", &json!({"type": "shadedRelief", "azimuth": 200})).unwrap();
+    assert_eq!(flats(&s), Some(Flats { amount: 0.4, size: 9 }), "missing keys and left out, kept");
+    let refused = [json!({"amount": -0.1}), json!({"amount": "flat"}), json!({"size": 0}), json!({"size": 33}), json!({"size": 2.5})];
+    for refused in refused.into_iter().chain([json!({"amount": 1.5}), json!(0.5), json!(true)]) {
+        let e = relief(&mut s, refused.clone()).unwrap_err();
+        assert!(e.contains("\"flats\"") && e.contains("0 to 1") && e.contains("1 to 32"), "{refused}: {e}");
+        assert_eq!(flats(&s), Some(Flats { amount: 0.4, size: 9 }), "{refused}: refused, nothing changed");
+    }
+    let text = saved(&mut s);
+    assert!(text.contains(r#""flats":{"amount":0.4,"size":9}"#) && text.contains("shaded-relief-flats"), "saved, and required by name");
+    let reopened = Project::from_json(&text).unwrap();
+    assert_eq!(flats(&Session::new(reopened)), Some(Flats { amount: 0.4, size: 9 }), "back when opened");
+    for none in [json!({"amount": 0}), json!(false), json!(null)] {
+        relief(&mut s, json!({"amount": 0.3})).unwrap();
+        relief(&mut s, none.clone()).unwrap();
+        assert_eq!(flats(&s), None, "{none}: none");
+    }
+    relief(&mut s, json!({"amount": 0.3})).unwrap();
+    s.run("edit.undo", &json!({})).unwrap();
+    assert_eq!(flats(&s), None, "undone");
+    assert!(!saved(&mut s).contains("\"flats\":"), "none saves nothing new");
+    // The fixture reads back as saved, requiring what it sets by name.
+    let fixture = Project::from_json(include_str!("../../../schema/fixtures/shaded_relief_flats.rgis")).unwrap();
+    assert_eq!(flats(&Session::new(fixture.clone())), Some(Flats::DEFAULT));
+    assert_eq!(serde_json::to_value(&fixture).unwrap()["requires"], json!(["shaded-relief-flats"]));
 }
 
 /// Shaded Relief's rock on steep slopes (#1913): an object turns it on, its missing keys from the
@@ -12552,6 +12706,217 @@ fn layer_class_style_edits_one_class() {
     s.run("layer.classStyle", &json!({"layer": "Countries", "index": 2, "label": "Most populous"})).unwrap();
     assert_eq!(renderer(&s).legend().get(2).map(|e| e.label.clone()).as_deref(), Some("Most populous"));
     assert!(s.run("layer.classStyle", &json!({"layer": "Countries", "index": 3, "label": "x"})).is_err());
+}
+
+/// `layer.groupClasses`: several Unique Values classes become one legend entry (#3308).
+#[test]
+fn layer_group_classes_makes_one_legend_entry() {
+    let mut s = world();
+    s.run("layer.symbology", &json!({"layer": "Countries", "type": "unique", "field": "continent"})).unwrap();
+    let renderer = |s: &Session| s.map().layer_by_name("Countries").unwrap().renderer.clone();
+    let before = renderer(&s);
+    let rows = before.legend().len();
+    let r = s.run("layer.groupClasses", &json!({"layer": "Countries", "values": ["Asia", "Africa"]})).unwrap();
+    assert_eq!(r, json!({"label": "Asia, Africa", "values": ["Asia", "Africa"]}));
+    assert_eq!(renderer(&s).legend().len(), rows - 1);
+    s.run("edit.undo", &Value::Null).unwrap();
+    assert_eq!(renderer(&s), before);
+    s.run("edit.redo", &Value::Null).unwrap();
+    assert_eq!(renderer(&s).legend().len(), rows - 1);
+    // The group is the classes' own looks and labels: a saved project keeps it.
+    let saved = serde_json::to_string(s.map()).unwrap();
+    let opened: rustgis_map::Map = serde_json::from_str(&saved).unwrap();
+    assert_eq!(opened.layer_by_name("Countries").unwrap().renderer, renderer(&s));
+    // Refused, with nothing changed.
+    let grouped = renderer(&s);
+    for bad in [
+        json!({"layer": "Countries"}),
+        json!({"layer": "Countries", "values": "Asia"}),
+        json!({"layer": "Countries", "values": []}),
+        json!({"layer": "Countries", "values": ["Europe"]}),
+        json!({"layer": "Countries", "values": ["Europe", "Atlantis"]}),
+        json!({"layer": "Countries", "values": ["Europe", true]}),
+        json!({"layer": "Countries", "values": ["Europe", "Oceania"], "label": 5}),
+    ] {
+        assert!(s.run("layer.groupClasses", &bad).is_err(), "{bad}");
+    }
+    assert_eq!(renderer(&s), grouped);
+    // Numbers name their classes as the data prints them.
+    s.run("layer.symbology", &json!({"layer": "Countries", "type": "unique", "field": "pop_est"})).unwrap();
+    let rustgis_map::Renderer::Unique { classes, .. } = renderer(&s) else { panic!("unique renderer expected") };
+    let whole: Vec<i64> = classes.iter().filter_map(|(k, _)| k.parse().ok()).take(2).collect();
+    let r = s.run("layer.groupClasses", &json!({"layer": "Countries", "values": [whole[0], whole[1] as f64], "label": "Few"})).unwrap();
+    assert_eq!(r["values"], json!([whole[0].to_string(), whole[1].to_string()]));
+    // Only Unique Values has classes to group.
+    s.run("layer.symbology", &json!({"layer": "Countries", "type": "graduated", "field": "pop_est", "classes": 3})).unwrap();
+    assert!(s.run("layer.groupClasses", &json!({"layer": "Countries", "values": ["a", "b"]})).is_err());
+}
+
+/// Grouping says how many classes lost strokes or fills of their own, shown or hidden by No Fill,
+/// and nothing when none did.
+#[test]
+fn layer_group_classes_says_what_stacks_it_replaced() {
+    for hidden in [false, true] {
+        let mut s = world();
+        s.run("layer.symbology", &json!({"layer": "Countries", "type": "unique", "field": "continent"})).unwrap();
+        let group = |s: &mut Session, values: Value| {
+            s.notices.clear();
+            s.run("layer.groupClasses", &json!({"layer": "Countries", "values": values})).unwrap();
+            s.notices.iter().map(|n| n.text.clone()).filter(|t| t.contains("strokes or fills")).collect::<Vec<_>>()
+        };
+        assert!(group(&mut s, json!(["Africa", "Asia"])).is_empty(), "colours are what a group changes");
+        let red = json!([{"color": "#FF0000"}]);
+        for value in ["Europe", "Oceania"] {
+            s.run("layer.fillLayers", &json!({"layer": "Countries", "value": value, "fills": red})).unwrap();
+        }
+        if hidden {
+            s.run("layer.noFill", &json!({"layer": "Countries"})).unwrap();
+        }
+        // The same fills on both: nothing is lost.
+        assert!(group(&mut s, json!(["Europe", "Oceania"])).is_empty());
+        let said = group(&mut s, json!(["Africa", "Europe", "Oceania"]));
+        assert_eq!(said.len(), 1, "{said:?}");
+        assert!(said[0].starts_with("2 class(es)"), "{said:?}");
+    }
+}
+
+/// Grouping says how many classes had a legend label of their own that the group's replaced, and
+/// nothing when none did.
+#[test]
+fn layer_group_classes_says_what_labels_it_replaced() {
+    let mut s = world();
+    s.run("layer.symbology", &json!({"layer": "Countries", "type": "unique", "field": "continent"})).unwrap();
+    let group = |s: &mut Session, values: Value, label: &str| {
+        s.notices.clear();
+        s.run("layer.groupClasses", &json!({"layer": "Countries", "values": values, "label": label})).unwrap();
+        s.notices.iter().map(|n| n.text.clone()).filter(|t| t.contains("legend label")).collect::<Vec<_>>()
+    };
+    assert!(group(&mut s, json!(["Africa", "Asia"]), "AA").is_empty(), "no class had a label of its own");
+    // The same label again replaces nothing.
+    assert!(group(&mut s, json!(["Africa", "Asia"]), "AA").is_empty());
+    s.run("layer.classStyle", &json!({"layer": "Countries", "value": "Europe", "label": "Old world"})).unwrap();
+    // Two of the group above and the one typed by hand; Oceania had none.
+    let said = group(&mut s, json!(["Africa", "Asia", "Europe", "Oceania"]), "All");
+    assert_eq!(said.len(), 1, "{said:?}");
+    assert!(said[0].starts_with("3 class(es)") && said[0].contains("'All'"), "{said:?}");
+}
+
+/// Grouping says how many classes had a symbol, or an opacity No Fill hid, other than the one
+/// they took, and nothing when none did.
+#[test]
+fn layer_group_classes_says_what_symbols_it_replaced() {
+    let mut s = world();
+    s.run("layer.symbology", &json!({"layer": "Countries", "type": "unique", "field": "continent"})).unwrap();
+    let group = |s: &mut Session| {
+        s.notices.clear();
+        s.run("layer.groupClasses", &json!({"layer": "Countries", "values": ["Africa", "Asia", "Europe"]})).unwrap();
+        s.notices.iter().map(|n| n.text.clone()).filter(|t| t.contains("took the symbol")).collect::<Vec<_>>()
+    };
+    let said = group(&mut s);
+    assert_eq!(said.len(), 1, "{said:?}");
+    assert!(said[0].starts_with("2 class(es)") && said[0].contains("'Africa'"), "{said:?}");
+    assert!(group(&mut s).is_empty(), "they look alike already");
+    // Only the opacity No Fill hid differs.
+    s.run("layer.classStyle", &json!({"layer": "Countries", "value": "Asia", "color": "#3B7DD820"})).unwrap();
+    s.run("layer.classStyle", &json!({"layer": "Countries", "value": "Africa", "color": "#3B7DD880"})).unwrap();
+    s.run("layer.classStyle", &json!({"layer": "Countries", "value": "Europe", "color": "#3B7DD880"})).unwrap();
+    s.run("layer.noFill", &json!({"layer": "Countries"})).unwrap();
+    let said = group(&mut s);
+    assert_eq!(said.len(), 1, "{said:?}");
+    assert!(said[0].starts_with("1 class(es)"), "{said:?}");
+}
+
+/// A group's label past the longest a legend keeps says how much of it was cut, whether it was
+/// given or made from the values.
+#[test]
+fn layer_group_classes_says_when_it_cuts_the_label() {
+    let mut s = world();
+    let (a, b) = ("a".repeat(150), "b".repeat(150));
+    let text = format!("x,y,v\n1,2,{a}\n2,3,{b}\n");
+    s.run("layer.addDataText", &json!({"fileName": "long.csv", "text": text, "x": "x", "y": "y"})).unwrap();
+    s.run("layer.symbology", &json!({"layer": "long", "type": "unique", "field": "v"})).unwrap();
+    let group = |s: &mut Session, label: Option<String>| {
+        s.notices.clear();
+        let mut p = json!({"layer": "long", "values": [a, b]});
+        if let Some(label) = label {
+            p["label"] = json!(label);
+        }
+        s.run("layer.groupClasses", &p).unwrap();
+        s.notices.iter().map(|n| n.text.clone()).filter(|t| t.contains("was cut")).collect::<Vec<_>>()
+    };
+    // 150 + ", " + 150.
+    let said = group(&mut s, None);
+    assert_eq!(said.len(), 1, "{said:?}");
+    assert!(said[0].contains("102 were left out"), "{said:?}");
+    let said = group(&mut s, Some("y".repeat(250)));
+    assert_eq!(said.len(), 1, "{said:?}");
+    assert!(said[0].contains("50 were left out"), "{said:?}");
+    assert!(group(&mut s, Some(" short ".into())).is_empty());
+    // Control characters at the ends are spaces, trimmed before anything is cut.
+    assert!(group(&mut s, Some(format!("{}A", "\0".repeat(201)))).is_empty());
+    // A space left at the cut goes too: the label is shorter than the most, and the count says so.
+    let said = group(&mut s, Some(format!("{} z", "y".repeat(199))));
+    assert_eq!(said.len(), 1, "{said:?}");
+    assert!(said[0].contains("at most 200") && said[0].contains("2 were left out"), "{said:?}");
+}
+
+/// A group made while No Fill hides the fills comes back from Restore Fill with one opacity.
+#[test]
+fn layer_group_classes_under_no_fill_restores_one_opacity() {
+    let mut s = world();
+    s.run("layer.symbology", &json!({"layer": "Countries", "type": "unique", "field": "continent"})).unwrap();
+    let id = s.map().layer_by_name("Countries").unwrap().id;
+    let first = |s: &Session| {
+        let r = &s.map().layer(id).unwrap().renderer;
+        r.class_entries().into_iter().find(|e| e.label == "AA").unwrap().symbol.fill
+    };
+    s.run("layer.classStyle", &json!({"layer": id, "value": "Africa", "color": "#12345640"})).unwrap();
+    // Fills of their own, hidden by No Fill: the group takes the first one's (none for Africa).
+    s.run("layer.fillLayers", &json!({"layer": id, "value": "Asia", "fills": [{"color": "#FF0000"}]})).unwrap();
+    s.run("layer.noFill", &json!({"layer": id})).unwrap();
+    s.run("layer.groupClasses", &json!({"layer": id, "values": ["Africa", "Asia"], "label": "AA"})).unwrap();
+    s.run("layer.restoreFill", &json!({"layer": id})).unwrap();
+    assert_eq!(first(&s).a(), 0x40);
+    let rows = |s: &Session, label: &str| {
+        let legend = s.map().layer(id).unwrap().renderer.legend();
+        legend.into_iter().filter(|e| e.label == label).collect::<Vec<_>>()
+    };
+    assert_eq!(rows(&s, "AA").len(), 1);
+    assert!(rows(&s, "AA")[0].fills.is_empty());
+    // And a first class with fills gives them to the rest.
+    s.run("layer.fillLayers", &json!({"layer": id, "value": "Africa", "fills": [{"color": "#00FF00"}]})).unwrap();
+    s.run("layer.noFill", &json!({"layer": id})).unwrap();
+    s.run("layer.groupClasses", &json!({"layer": id, "values": ["Africa", "Europe"], "label": "AE"})).unwrap();
+    s.run("layer.restoreFill", &json!({"layer": id})).unwrap();
+    assert_eq!(rows(&s, "AE").len(), 1);
+    assert_eq!(rows(&s, "AE")[0].fills.len(), 1);
+}
+
+/// Every entry of a repeated value, the first class's too, comes back from Restore Fill with the
+/// group's one opacity.
+#[test]
+fn layer_group_classes_under_no_fill_covers_a_repeated_first_value() {
+    let mut s = world();
+    s.run("layer.symbology", &json!({"layer": "Countries", "type": "unique", "field": "continent"})).unwrap();
+    let id = s.map().layer_by_name("Countries").unwrap().id;
+    // A value listed twice, as an imported style can bring it, each at an opacity of its own.
+    let rustgis_map::Renderer::Unique { classes, .. } = &mut s.map_mut().layer_mut(id).unwrap().renderer else {
+        panic!("unique renderer expected")
+    };
+    let mut twin = classes.iter().find(|(k, _)| k == "Africa").unwrap().clone();
+    twin.1.fill = twin.1.fill.with_alpha(0x20);
+    classes.push(twin);
+    s.run("layer.noFill", &json!({"layer": id})).unwrap();
+    s.run("layer.groupClasses", &json!({"layer": id, "values": ["Africa", "Asia"], "label": "AA"})).unwrap();
+    // The twin counts with Asia: it lost an opacity of its own, whatever its value.
+    assert!(
+        s.notices.iter().any(|n| n.text.starts_with("2 class(es) took the symbol of 'Africa'")),
+        "{:?}",
+        s.notices.iter().map(|n| &n.text).collect::<Vec<_>>()
+    );
+    s.run("layer.restoreFill", &json!({"layer": id})).unwrap();
+    let legend = s.map().layer(id).unwrap().renderer.legend();
+    assert_eq!(legend.iter().filter(|e| e.label == "AA").count(), 1, "{legend:?}");
 }
 
 /// Read classes by their command identity, not their sorted legend position.
@@ -34876,6 +35241,34 @@ fn cog_windows_stand_in_the_level_kept_until_their_tiles_arrive() {
     assert_eq!(v(&part, 1001, 901), ((1001 + 901) % 256) as f32);
 }
 
+/// A Shaded Relief's detail on flat ground (#3143) drawn from a GeoTIFF read in place, zoomed in
+/// past its overview, is the same at the view's edges as further in: the part in view is read
+/// with the neighbourhood around it, so a small view is the middle of a larger one.
+#[test]
+fn flat_ground_detail_read_in_place_has_no_step_at_the_views_edges() {
+    let (base, _) = serve_ranges(rustgis_data::raster::cog::example(2048, 256));
+    let mut s = Session::new(Project::default());
+    s.run("layer.addUrl", &json!({"url": format!("{base}/scene.tif")})).unwrap();
+    s.map_mut().camera.center = rustgis_geom::lonlat_to_merc(rustgis_geom::Coord::new(10.5, 45.5));
+    s.map_mut().camera.res = 25.0;
+    // A GeoTIFF of the view: its layers alone, without the scale bar and credits.
+    let tif = std::env::temp_dir().join(format!("rustgis-flats-in-place-{}.tif", std::process::id()));
+    let drawn = |s: &mut Session, side: u32| {
+        s.view_size = (f64::from(side), f64::from(side));
+        s.run("share.exportMap", &json!({"path": tif.to_string_lossy(), "width": side, "height": side})).unwrap();
+        rustgis_data::raster::geotiff::read(std::io::Cursor::new(std::fs::read(&tif).unwrap()), "view").unwrap()
+    };
+    for flats in [json!(false), json!({"amount": 1, "size": 6})] {
+        s.run("raster.symbology", &json!({"type": "shadedRelief", "flats": flats})).unwrap();
+        let (small, large) = (drawn(&mut s, 64), drawn(&mut s, 128));
+        let at = |b: usize, x: usize, y: usize, r: &rustgis_data::raster::Raster| r.bands[b].data[y * r.width as usize + x];
+        let differ =
+            (0..3 * 64 * 64).filter(|i| at(i / 4096, i % 64, i / 64 % 64, &small) != at(i / 4096, i % 64 + 32, i / 64 % 64 + 32, &large));
+        assert_eq!(differ.count(), 0, "{flats}: pixels of the small view drawn otherwise");
+    }
+    let _ = std::fs::remove_file(&tif);
+}
+
 /// A tile a sparse file leaves out (GDAL's: no bytes) is empty, not waited for: a window over it
 /// is whole at once and asks for nothing more, and an export of the view over it is written rather
 /// than refused after waiting for the tile.
@@ -53488,6 +53881,30 @@ fn a_bottom_up_cog_window_comes_in_north_up() {
     let c = s.map().layer_by_name("Corner").and_then(|l| l.raster.as_ref()?.data.clone()).unwrap();
     assert_eq!((c.value(0, 0, i64::from(c.height) - 1), c.value(0, 1, i64::from(c.height) - 1)), (None, Some(-49.0)));
     assert_eq!(c.transform.origin_y, 45.0 + f64::from(c.height) / 1024.0);
+}
+
+/// `layer.addUrl` with `"bbox"` on a GeoTIFF in strips (#2592), as the Brazil Data Cube serves its
+/// CBERS scenes: the window comes in, read by range, its values where they lie. Without a box the
+/// file is downloaded whole, as before.
+#[test]
+fn a_window_of_a_geotiff_in_strips_comes_in_as_a_raster() {
+    // 300 × 200 cells of 0.01° from 10° E, 46° N, a row a strip; cell (x, y) is 7 x − 3 y.
+    let file = rustgis_data::raster::cog::example_strips(300, 200, 1);
+    let (base, _) = serve_ranges(file.clone());
+    let mut s = world();
+    let url = format!("{base}/cbers.tif");
+    let r = s.run("layer.addUrl", &json!({"url": url, "bbox": [10.505, 45.005, 11.005, 45.505], "name": "Strips"})).unwrap();
+    let (c0, r0) = (r["window"]["columns"][0].as_i64().unwrap(), r["window"]["rows"][0].as_i64().unwrap());
+    assert!((49..=51).contains(&c0) && (49..=51).contains(&r0), "{r}");
+    let w = s.map().layer_by_name("Strips").and_then(|l| l.raster.as_ref()?.data.clone()).unwrap();
+    assert!((50..=52).contains(&w.width) && (50..=52).contains(&w.height), "{} × {}", w.width, w.height);
+    assert_eq!(w.data_type, "Int16");
+    for (x, y) in [(0, 0), (10, 5), (i64::from(w.width) - 1, i64::from(w.height) - 1)] {
+        assert_eq!(w.value(0, x, y), Some((7 * (c0 + x) - 3 * (r0 + y)) as f32), "cell ({x}, {y})");
+    }
+    s.run("layer.addUrl", &json!({"url": url, "name": "Whole"})).unwrap();
+    let whole = s.map().layer_by_name("Whole").and_then(|l| l.raster.as_ref()?.data.clone()).unwrap();
+    assert_eq!((whole.width, whole.height), (300, 200));
 }
 
 /// A window read for a raster made from it (AlphaEarth's similarity and change, #1720) says what

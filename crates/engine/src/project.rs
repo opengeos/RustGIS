@@ -14,7 +14,6 @@ use crate::render::rustgis_tiles::address::Reach;
 mod capabilities;
 #[path = "project_label_losses.rs"]
 pub(crate) mod label_losses;
-pub use capabilities::layout_file_bytes;
 #[cfg(test)]
 pub(crate) use capabilities::{layer_file_bytes, map_file_bytes};
 pub(crate) use capabilities::{layer_file_within, layout_file_within, map_file_within, model_capabilities, task_capabilities};
@@ -123,6 +122,7 @@ pub const CAPABILITIES: &[&str] = &[
     "layout-legend-fit",
     "layout-legend-class-labels",
     "layout-legend-counts",
+    "layout-legend-subtitle",
     "layout-legend-order",
     "layout-scale-bar-details",
     "label-guide",
@@ -132,6 +132,7 @@ pub const CAPABILITIES: &[&str] = &[
     "label-clearance",
     "svg-markers",
     "label-duplicates",
+    "layer-raster-mask",
     "tile-resampling",
     "layout-page-color",
     "layout-text-statistics",
@@ -139,6 +140,8 @@ pub const CAPABILITIES: &[&str] = &[
     "layout-publication-legend",
     "shaded-relief-shadow-softness",
     "shaded-relief-aerial",
+    "shaded-relief-terrain-type",
+    "shaded-relief-flats",
 ];
 /// An offline area keeping the versions that lost a sync or a Bring Back
 /// (`OfflineArea::conflicts`, #2468): an older reader would save it again without them.

@@ -116,12 +116,18 @@ diagram cut to a circle or to polygons), `terrain-block-polygon` (one cut to pol
 `terrain-block-water-bed` (that water's floor read from a bed raster),
 `terrain-block-walls-layer` (the layer a block diagram's walls are coloured by),
 `terrain-block-walls-top` (the band along the top of its walls from a second layer),
+`layer-raster-mask` (a layer masked by a raster's values, stored as `raster_mask` or set by a saved
+`layer.mask` step whose `"mask"` is an object),
 `shaded-relief-effects` (cast shadows, sky visibility, fill light or rock colour),
 `shaded-relief-light` (a Shaded Relief's ambient or balanced light),
 `shaded-relief-shadow-softness` (a softness stored for a Shaded Relief's cast shadows, or set by a saved step;
 `raster.symbology` stores the default as none),
 `shaded-relief-aerial` (a Shaded Relief's aerial perspective, stored or set by a saved step; 0 and
 `null` are none),
+`shaded-relief-terrain-type` (a Shaded Relief's terrain type, stored as `terrain_type`, left out at
+0, or set by a saved step's `"terrain"` on a Shaded Relief, where 0 and `null` light as before),
+`shaded-relief-flats` (a Shaded Relief's detail on flat ground, stored at any amount, or set by a
+saved step, where `false`, `null` and an amount of 0 are none),
 `blank-paper` (a blank basemap's paper colour) and
 `normalized-legend-urls` for normalized legend addresses. Project
 requirements include offline map snapshots. `table-export-order` protects saved task commands,
@@ -297,7 +303,8 @@ has such a frame requires it as well.
 
 Projects with a profile beside a map frame (an element of kind `Profile`) require `layout-profile`,
 so an older reader refuses them instead of dropping the element (#2863 part 2). A saved
-`layout.import` whose `text` has one requires it as well.
+`layout.addElement` of a profile requires it too. A saved `layout.import` whose `text` has one
+requires it as well.
 
 Projects with a legend, a scale bar or a grid whose text isn't its default size (`text_size` on
 a legend, 9 points by default, or on a scale bar, 8; `label_size` on a frame's grid, 8) require
@@ -324,6 +331,13 @@ layer's labels and saving the legend again without its own (#3187). Saved `layou
 `layout.update` commands whose `classLabels` give a text require it too; `null`, a blank text and
 an empty object need nothing. A saved `layout.import` whose `text` has such a legend requires it as
 well, and a layout file (`.rgislayout`) with one lists it in its header.
+
+Projects with a legend that has a subtitle (`subtitle` on a legend element) require
+`layout-legend-subtitle`, so an older reader refuses them instead of drawing no subtitle and
+saving the legend again without it (#3324). Saved `layout.addElement` and `layout.update` commands
+whose `subtitle` is text require it too; `""` and `null` need nothing. A saved `layout.import` or
+`report.existingTemplate` carrying such a legend requires it as well, and a layout file
+(`.rgislayout`) with one lists it in its header.
 
 Projects with a legend that shows feature counts (`show_counts` on a legend element) require
 `layout-legend-counts`, so an older reader refuses them instead of drawing no numbers and saving

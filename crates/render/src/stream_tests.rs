@@ -589,6 +589,7 @@ fn layout_export_keeps_all_drawn_legend_classes() {
             show_layer_names: rustgis_map::layout::LayerNames::Shown,
             class_labels: Default::default(),
             show_counts: Default::default(),
+            subtitle: Default::default(),
         },
     );
     let expected = layout::render(&page, &mut [base.clone()], 96.0, &layout::PageInfo::default()).unwrap();
@@ -1117,13 +1118,13 @@ fn masks_skip_undrawn_targets_and_reuse_one_complete_source_with_distinct_swipes
     };
     let flat = base.flat();
     let scale = base.ground_res_at(&view.camera) / rustgis_geom::PIXEL_M;
-    let expected = layer_masks(&mut base.clone(), &ctx, 120, 90, &flat, "test", scale, &mut None).unwrap();
+    let expected = layer_masks(&mut base.clone(), &ctx, 120, 90, &flat, "test", scale, false, &mut None).unwrap();
     let info = streamed(base.layer(mask).unwrap(), 1).source.unwrap().info().unwrap().clone();
     let calls = Arc::new(AtomicUsize::new(0));
     let mut actual = base.clone();
     actual.layer_mut(mask).unwrap().source =
         Some(SourceLayer::from_path("mask.shp", None, Box::new(Counted { chunks: Chunks { info, ds, size: 1 }, calls: calls.clone() })));
-    let got = layer_masks(&mut actual, &ctx, 120, 90, &flat, "test", scale, &mut None).unwrap();
+    let got = layer_masks(&mut actual, &ctx, 120, 90, &flat, "test", scale, false, &mut None).unwrap();
     assert_eq!(calls.load(Ordering::Relaxed), 1);
     assert_eq!(got.len(), 2);
     for ((id, got), (expected_id, expected)) in got.iter().zip(&expected) {
@@ -1152,7 +1153,7 @@ fn masks_skip_undrawn_targets_and_reuse_one_complete_source_with_distinct_swipes
                 _ => {}
             }
         }
-        let got = layer_masks(&mut map, &ctx, 120, 90, &flat, "test", scale, &mut None);
+        let got = layer_masks(&mut map, &ctx, 120, 90, &flat, "test", scale, false, &mut None);
         if mode == 4 {
             assert!(got.is_none(), "a failed required mask must still fail the frame");
         } else {
@@ -2321,5 +2322,47 @@ fn a_shapefile_on_another_map_reads_the_view_by_its_boxes_as_drawn() {
             panic!("{what}: a zoomed whole frame");
         };
         assert!(got.pixmap.data() == whole_zoomed.pixmap.data(), "{what}: the zoomed pixels changed");
+    }
+}
+
+/// `@row_number` keeps each feature's position in the layer across chunks (#3271): a definition
+/// query or display filter like `@row_number <= 3` draws the same features as the whole layer.
+#[test]
+fn streamed_row_number_keeps_layer_position_across_chunks() {
+    let mut ds = Dataset::new("pts", GeometryType::Point, vec![Field::new("n", FieldType::Integer)]);
+    for i in 0..8 {
+        ds.push(Some(Geometry::Point(Coord::new(-3.5 + i as f64, 0.0))), vec![Value::Int(i)]);
+    }
+    let view = View {
+        width: 240.0,
+        height: 120.0,
+        pixels_per_point: 1.0,
+        camera: Camera::new(rustgis_geom::lonlat_to_merc(Coord::new(0.0, 0.0)), 6_000.0),
+        sky: false,
+    };
+    let cases: [(&str, fn(&mut Layer)); 2] = [
+        ("definition query", |l| l.definition_query = Some("@row_number <= 3".into())),
+        ("display filter", |l| {
+            l.display_filters = vec![rustgis_map::effects::DisplayFilter {
+                name: "first three".into(),
+                min_scale: None,
+                max_scale: None,
+                where_: "@row_number <= 3".into(),
+            }];
+        }),
+    ];
+    for (name, configure) in cases {
+        let mut whole = Map::new("whole");
+        whole.basemap = rustgis_map::Basemap::Blank;
+        whole.add_dataset(ds.clone());
+        configure(&mut whole.layers[0]);
+        let expected = render(&mut whole.clone(), &view).unwrap();
+
+        let mut chunked = whole.clone();
+        chunked.layers[0] = streamed(&whole.layers[0], 2);
+        let Some(RenderOutput::Cpu(got)) = render_with_backend(&mut chunked, &view, true, Backend::Cpu) else {
+            panic!("{name}: expected complete streamed frame");
+        };
+        assert!(got.pixmap.data() == expected.pixmap.data(), "{name}: streamed pixels differed from whole layer");
     }
 }
