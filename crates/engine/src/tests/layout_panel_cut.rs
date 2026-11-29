@@ -306,3 +306,15 @@ fn no_cut_sheet_clips_its_legend() {
     }
     assert!(cut > 100, "{cut} cut sheets");
 }
+
+#[test]
+fn a_very_wide_area_is_cut_down_to_what_the_panel_needs() {
+    // No legend: under the locator's top, the 30 mm the panel asks for, its 1 mm spare and the
+    // panel's 3 mm padding; the room the sources take under the map is given once.
+    for sources in [1, 4] {
+        let texts = vec!["Boundaries: IBGE 2022"; sources];
+        let l = panel(json!({"legend": "none", "sources": texts})).unwrap();
+        let room = column(&l);
+        assert!((33.0..=35.0).contains(&room), "{sources} sources: {room} mm under the locator's top");
+    }
+}

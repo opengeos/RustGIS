@@ -981,16 +981,21 @@ pub(in crate::cmd::layout) fn publication(s: &mut Session, p: &Value) -> CmdResu
                 .map(|a| (((lw - 2.0 * room_side).max(1.0) * a + 2.0 * room_end) * 1.15).max(40.0 * k));
             // The least a panel is cut to, with 1·k to spare (a pass may land 0.5 mm short): its
             // texts down to the locator and the 30·k the panel's check asks for, or the 40·k the
-            // map's frame needs, plus what moves under the map, which that pass has yet to give
-            // back. A shorter one fails the next pass and leaves the sheet uncut.
-            let least = panel_head.map_or(0.0, |(head, moved)| (head + 31.0 * k).max(41.0 * k) + moved);
-            // Only a frame clearly too tall is cut.
-            target = area.map(|cut| cut.max(least)).filter(|n| *n < 0.97 * lh);
+            // map's frame needs. A shorter one fails the next pass and leaves the sheet uncut.
+            let least = panel_head.map_or(0.0, |(head, _)| (head + 31.0 * k).max(41.0 * k));
+            // Only a frame clearly too tall is cut, and one the page can give up with what moves
+            // under the map.
+            target = area.map(|cut| cut.max(least)).filter(|n| *n < 0.97 * lh && *n + moved_under(panel_head) < lh);
         }
         passes += 1;
         let reached = target.is_none_or(|n| (lh - n).abs() <= 0.5);
         match target {
-            Some(n) if !settled && !reached && passes < 5 => (held, freed) = (freed, (freed + lh - n).max(0.0)),
+            Some(n) if !settled && !reached && passes < 5 => {
+                // The first cut's frame also loses what moves under the map; the later ones have
+                // given it back already.
+                let moving = if freed > 0.0 { 0.0 } else { moved_under(panel_head) };
+                (held, freed) = (freed, (freed + lh - n - moving).max(0.0));
+            }
             // A panel's cut is taken only with its legend whole in the column the frame leaves: else
             // it is cut less, or, with no pass or no cut left for that, not at all.
             _ if freed > 0.0 && style == Style::Panel => {
@@ -1019,7 +1024,7 @@ pub(in crate::cmd::layout) fn publication(s: &mut Session, p: &Value) -> CmdResu
                     let tall = if locators.is_empty() { need } else { ((3.0 * k + need) / 0.55).min(full + 3.0 * k + need) };
                     Some(lh - c.h + tall + 1.0 * k)
                 });
-                let uncut = lh + freed + panel_head.map_or(0.0, |(_, moved)| moved);
+                let uncut = lh + freed + moved_under(panel_head);
                 match short {
                     None => break laid,
                     Some(n) if !settled && passes < 5 && n < 0.97 * uncut && freed + lh > n => {
@@ -2194,6 +2199,11 @@ impl LegendContent {
         let gap = if self.rows.1 > 0.0 { 2.0 } else { 0.0 };
         self.rows.1 + if self.bar.is_some() { self.bar_measured + gap } else { 0.0 }
     }
+}
+
+/// What a panel's frame loses to the sources and reference once they move under the map.
+fn moved_under(panel_head: Option<(f64, f64)>) -> f64 {
+    panel_head.map_or(0.0, |(_, moved)| moved)
 }
 
 /// A side column's locator, `count` of them sharing its width up to an A4 portrait column's (a
