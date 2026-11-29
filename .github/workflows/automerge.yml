@@ -18,9 +18,9 @@ on:
 
 permissions: {}
 
-# Serialize `automerge` label/unlabel events in one FIFO queue so adding, removing, and re-adding
-# the label cannot race or replace a pending revoke run; keep `synchronize` and unrelated labels in
-# separate groups.
+# `automerge` label and unlabel runs share a queue, so a pending revoke run isn't replaced; GitHub
+# doesn't guarantee their order, so each run checks the label as it is now rather than relying on
+# it. `synchronize` and unrelated labels get their own groups.
 concurrency:
   group: ${{ github.workflow }}-${{ github.event.pull_request.number }}-${{ github.event.action == 'synchronize' && 'synchronize' || (github.event.label.name == 'automerge' && 'label' || 'other') }}
   queue: max
@@ -40,16 +40,23 @@ jobs:
           AUTHOR: ${{ github.event.pull_request.user.login }}
         run: |
           set -euo pipefail
+          # A refused label is taken off: the unlabel run that follows finds it gone and revokes
+          # whatever an earlier, authorized label armed, whichever order the runs go in.
+          refuse() {
+            echo "::error::$1"
+            gh pr edit "$PR" --remove-label automerge || true
+            exit 1
+          }
           # Triage can label too: only someone who could merge it themselves may use the label.
           perm=$(gh api "repos/$GITHUB_REPOSITORY/collaborators/$SENDER/permission" --jq .permission)
           case "$perm" in
             admin|maintain|write) ;;
-            *) echo "::error::$SENDER ($perm) can't use automerge."; exit 1 ;;
+            *) refuse "$SENDER ($perm) can't use automerge." ;;
           esac
           owner=$(gh api user --jq .login)
           # The approval stands in for someone else's review, so it isn't for the labeller's own work.
           if [ "$SENDER" = "$AUTHOR" ] && [ "$AUTHOR" != "$owner" ]; then
-            echo "::error::$SENDER can't use automerge on their own pull request."; exit 1
+            refuse "$SENDER can't use automerge on their own pull request."
           fi
           # Re-verify the label is still present in case it was removed before this run started.
           has_label=$(gh api "repos/$GITHUB_REPOSITORY/pulls/$NUMBER" --jq 'any(.labels[]; .name == "automerge")')
@@ -80,9 +87,17 @@ jobs:
           ACTION: ${{ github.event.action }}
         run: |
           set -euo pipefail
-          # An unlabeled event always revokes: an authorized re-add's enable run waits behind this
-          # one in the label queue and arms again. Each step is attempted even if an earlier one
-          # fails, and the step fails at the end if any did.
+          # The label is back: a re-add's enable run may already have armed it, and a refused
+          # re-add's run takes the label off again, which starts another revoke. Each step below is
+          # attempted even if an earlier one fails, and the step fails at the end if any did.
+          if [ "$ACTION" = unlabeled ]; then
+            has_label=$(gh api "repos/$GITHUB_REPOSITORY/pulls/$NUMBER" --jq 'any(.labels[]; .name == "automerge")') \
+              || has_label=unknown
+            if [ "$has_label" = true ]; then
+              echo "automerge label is present again; skipping revoke."
+              exit 0
+            fi
+          fi
           failed=0
           # Disable only when armed (or when that can't be read), so a real failure is reported.
           armed=$(gh pr view "$PR" --json autoMergeRequest --jq '.autoMergeRequest != null') || armed=unknown
