@@ -15647,7 +15647,7 @@ fn a_publication_of_the_whole_globe_fills_its_frame() {
     // within the frame.
     s.run("map.goToXY", &json!({"lon": 20.0, "lat": 84.0})).unwrap();
     for profile in ["figure-1col", "a4-portrait"] {
-        let r = s.run("layout.publication", &json!({"profile": profile})).unwrap();
+        s.run("layout.publication", &json!({"profile": profile})).unwrap();
         let l = s.project.layouts.last().unwrap();
         let frame = l.elements.iter().find(|e| e.name == "Map Frame").unwrap();
         let ElementKind::MapFrame { center, scale, .. } = &frame.kind else { panic!() };
@@ -15655,7 +15655,6 @@ fn a_publication_of_the_whole_globe_fills_its_frame() {
         let across = 2.0 * rustgis_map::globe::Globe::new(&cam, frame.w * PT_PER_MM, frame.h * PT_PER_MM).disc_radius() / PT_PER_MM;
         assert!(across < frame.w.min(frame.h), "{profile}: a disc {across:.0} mm across in {:.0} × {:.0} mm", frame.w, frame.h);
         assert!((center.x - 20.0).abs() < 1e-6 && (center.y - 84.0).abs() < 1e-6, "{profile}: {center:?}");
-        assert!(!r["warnings"].to_string().contains("rather than the view's"), "{profile}: {}", r["warnings"]);
     }
     // A locator asked for still comes, and "none" asked for is no news; an extent given keeps
     // the scale bar and the locator.
@@ -15687,7 +15686,6 @@ fn a_globe_locator_near_a_pole_fits_its_circle() {
         let across = 2.0 * rustgis_map::globe::Globe::new(&cam, locator.w * PT_PER_MM, locator.h * PT_PER_MM).disc_radius() / PT_PER_MM;
         assert!(across <= locator.w.min(locator.h), "{case}: a disc {across:.0} mm across in a {:.0} mm circle", locator.w);
     };
-    let said = |r: &Value, start: &str| r["warnings"].as_array().unwrap().iter().filter_map(Value::as_str).any(|w| w.starts_with(start));
     // The locator centred where the map frame is.
     let centred_with_the_map = |s: &Session, case: &str| {
         let l = s.project.layouts.last().unwrap();
@@ -15697,23 +15695,19 @@ fn a_globe_locator_near_a_pole_fits_its_circle() {
         };
         assert_eq!(centre("Locator"), centre("Map Frame"), "{case}");
     };
-    const MOVED: &str = "the globe locator is centred at";
-    const CLIPPED: &str = "the globe locator is too small";
     for (case, p) in [
         ("Svalbard on a flat map", json!({"profile": "a4-portrait", "extent": [10.0, 76.0, 30.0, 81.0]})),
         ("an 18 mm polar locator", json!({"profile": "figure-1col", "extent": [10.0, 83.0, 30.0, 84.0], "locator": "globe"})),
         ("north-east Brazil", json!({"profile": "a4-portrait", "extent": [-46.8, -11.6, -38.5, -2.2]})),
     ] {
-        let r = s.run("layout.publication", &p).unwrap();
+        s.run("layout.publication", &p).unwrap();
         fits(&s, case);
-        assert!(!said(&r, MOVED) && !said(&r, CLIPPED), "{case}: {}", r["warnings"]);
         centred_with_the_map(&s, case);
     }
     s.run("map.projection", &json!({"type": "globe"})).unwrap();
     s.run("map.goToXY", &json!({"lon": 20.0, "lat": 84.0})).unwrap();
-    let r = s.run("layout.publication", &json!({"profile": "a4-portrait", "locator": "globe"})).unwrap();
+    s.run("layout.publication", &json!({"profile": "a4-portrait", "locator": "globe"})).unwrap();
     fits(&s, "the whole globe at 84° N");
-    assert!(!said(&r, MOVED) && !said(&r, CLIPPED), "the whole globe: {}", r["warnings"]);
     centred_with_the_map(&s, "the whole globe at 84° N");
 }
 

@@ -1163,9 +1163,6 @@ pub(in crate::cmd::layout) fn publication(s: &mut Session, p: &Value) -> CmdResu
             m.body = src.body.clone();
             m.set_projection(rustgis_map::Projection::Globe);
             let globe = globe_scale(&m, Coord::new(center.x, 0.0), side * 0.92);
-            if !globe_fits(&m, center, globe, side) {
-                warnings.push("the globe locator is too small to show the whole globe: its circle clips it".into());
-            }
             // Each polygon simplified to a tenth of a millimetre on the disc (its scale in metres),
             // so the project keeps a sketch of the layers for it, not a second full copy of them.
             let tolerance_m = globe * 1e-4;
@@ -2404,14 +2401,6 @@ fn inset_scale(map: &Map, center: Coord, scale: f64, times: f64) -> f64 {
     let wide = round_scale(scale * times * 4.0);
     let res = rustgis_map::layout::frame_camera(map, center, wide, 0.0, 0.0).res;
     wide.min(wide * rustgis_map::camera::MAX_RES / res).max(scale)
-}
-
-/// Whether the globe a frame of `map` at 1:`scale` draws, centred on `center`, fits whole in a
-/// circle `side_mm` across.
-fn globe_fits(map: &Map, center: Coord, scale: f64, side_mm: f64) -> bool {
-    let side = side_mm * rustgis_map::layout::PT_PER_MM;
-    let camera = rustgis_map::layout::frame_camera(map, center, scale, 0.0, 0.0);
-    2.0 * rustgis_map::globe::Globe::new(&camera, side, side).disc_radius() <= side
 }
 
 /// Parses the publication's locator choice, a name or a list of "inset" and "globe", with its
