@@ -770,7 +770,7 @@ async fn fetch_reached(
                 if let Some((a, b)) = range
                     && cache::range_len(a, b).is_none()
                 {
-                    return Err("byte range length overflows".into());
+                    return Err("byte range is inverted or its length overflows".into());
                 }
                 // Share native GET routing: explicit service logins outrank implicit S3 endpoint signing.
                 let bound = url;

@@ -3730,7 +3730,7 @@ mod native {
             if let Some((a, b)) = range
                 && super::range_len(a, b).is_none()
             {
-                return Err("byte range length overflows".into());
+                return Err("byte range is inverted or its length overflows".into());
             }
             // The last bytes asked for, while the file's length is asked for instead (see below).
             let mut measuring: Option<u64> = None;
@@ -3935,7 +3935,7 @@ mod native {
                 return Err(format!("larger than {max} bytes").into());
             }
             if let Some((a, b)) = range.filter(|_| whole) {
-                let len = super::range_len(a, b).ok_or("byte range length overflows")?;
+                let len = super::range_len(a, b).ok_or("byte range is inverted or its length overflows")?;
                 if buf.len() as u64 > len {
                     return Err(rustgis_data::diagnostics::message_with_address(url, super::NO_RANGES).into());
                 }
