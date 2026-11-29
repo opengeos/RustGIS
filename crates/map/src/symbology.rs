@@ -1038,12 +1038,14 @@ impl LegendEntry {
 /// tells them apart. `<all other values>` keeps its own row.
 fn merge_alike(entries: Vec<LegendEntry>) -> Vec<LegendEntry> {
     let mut merged: Vec<LegendEntry> = Vec::with_capacity(entries.len());
-    // The rows kept so far under each label and colours: an imported style can bring thousands of
-    // classes, and only rows that share these are compared.
-    let mut by_look: HashMap<(String, Rgba, Rgba), Vec<usize>> = HashMap::new();
+    // The rows kept so far under each label and symbol: an imported style can bring thousands of
+    // classes, and only rows that share these are compared (their stacked strokes and fills then).
+    let mut by_look = HashMap::<_, Vec<usize>>::new();
     for e in entries {
         if !e.fallback {
-            let kept = by_look.entry((e.label.clone(), e.symbol.fill, e.symbol.stroke)).or_default();
+            let s = e.symbol;
+            let look = (e.label.clone(), s.fill, s.stroke, s.stroke_width.to_bits(), s.size.to_bits(), s.marker);
+            let kept = by_look.entry(look).or_default();
             let alike = kept
                 .iter()
                 .copied()
