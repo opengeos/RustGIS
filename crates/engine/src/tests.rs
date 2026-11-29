@@ -8070,29 +8070,52 @@ fn shaded_relief_keeps_its_terrain_type() {
     assert_eq!(serde_json::to_value(&fixture).unwrap()["requires"], json!(["shaded-relief-terrain-type"]));
 }
 
-/// Shaded Relief's detail on flat ground (#3143) reads back from a project, required by name; a
-/// new relief has none, and one set is kept when the relief is styled again, and saved.
+/// Shaded Relief's detail on flat ground (#3143) is set, an object's missing keys from the current
+/// one or the defaults (1 and 6), kept when left out, refused by name outside its ranges (nothing
+/// changed), saved only when set, and back when the project is opened again; an amount of 0,
+/// false or null is none again, which saves nothing new.
 #[test]
 fn shaded_relief_keeps_its_flat_ground_detail() {
-    let fixture = Project::from_json(include_str!("../../../schema/fixtures/shaded_relief_flats.rgis")).unwrap();
-    assert_eq!(serde_json::to_value(&fixture).unwrap()["requires"], json!(["shaded-relief-flats"]));
+    use rustgis_map::raster::Flats;
+    let mut s = with_raster();
     let flats = |s: &Session| match s.map().layers.iter().find_map(|l| l.raster.as_ref()).map(|r| &r.style.renderer) {
         Some(rustgis_map::RasterRenderer::ShadedRelief { flats, .. }) => *flats,
         other => panic!("{other:?}"),
     };
-    assert_eq!(flats(&Session::new(fixture)), Some(rustgis_map::raster::Flats::DEFAULT));
-    let mut s = with_raster();
-    s.run("raster.symbology", &json!({"type": "shadedRelief"})).unwrap();
-    assert_eq!(flats(&s), None, "none by default");
-    if let Some(rustgis_map::RasterRenderer::ShadedRelief { flats, .. }) =
-        s.map_mut().layers.iter_mut().find_map(|l| l.raster.as_mut()).map(|r| &mut r.style.renderer)
-    {
-        *flats = Some(rustgis_map::raster::Flats::DEFAULT);
+    let saved = |s: &mut Session| s.project.saved_text(None).unwrap().0;
+    let relief = |s: &mut Session, flats: Value| s.run("raster.symbology", &json!({"type": "shadedRelief", "flats": flats}));
+    s.run("raster.symbology", &json!({"type": "shadedRelief", "shadow": 0.8})).unwrap();
+    assert_eq!(flats(&s), None);
+    assert!(!saved(&mut s).contains("\"flats\":"), "none saves nothing new");
+    relief(&mut s, json!({})).unwrap();
+    assert_eq!(flats(&s), Some(Flats::DEFAULT), "the defaults");
+    relief(&mut s, json!({"size": "9"})).unwrap();
+    relief(&mut s, json!({"amount": 0.4})).unwrap();
+    s.run("raster.symbology", &json!({"type": "shadedRelief", "azimuth": 200})).unwrap();
+    assert_eq!(flats(&s), Some(Flats { amount: 0.4, size: 9 }), "missing keys and left out, kept");
+    let refused = [json!({"amount": -0.1}), json!({"amount": "flat"}), json!({"size": 0}), json!({"size": 33}), json!({"size": 2.5})];
+    for refused in refused.into_iter().chain([json!({"amount": 1.5}), json!(0.5), json!(true)]) {
+        let e = relief(&mut s, refused.clone()).unwrap_err();
+        assert!(e.contains("\"flats\"") && e.contains("0 to 1") && e.contains("1 to 32"), "{refused}: {e}");
+        assert_eq!(flats(&s), Some(Flats { amount: 0.4, size: 9 }), "{refused}: refused, nothing changed");
     }
-    s.run("raster.symbology", &json!({"type": "shadedRelief", "azimuth": 200, "shadow": 0.5})).unwrap();
-    assert_eq!(flats(&s), Some(rustgis_map::raster::Flats::DEFAULT), "kept");
-    let text = s.project.saved_text(None).unwrap().0;
-    assert!(text.contains(r#""flats":{"amount":1.0,"size":6}"#) && text.contains("shaded-relief-flats"), "{text}");
+    let text = saved(&mut s);
+    assert!(text.contains(r#""flats":{"amount":0.4,"size":9}"#) && text.contains("shaded-relief-flats"), "saved, and required by name");
+    let reopened = Project::from_json(&text).unwrap();
+    assert_eq!(flats(&Session::new(reopened)), Some(Flats { amount: 0.4, size: 9 }), "back when opened");
+    for none in [json!({"amount": 0}), json!(false), json!(null)] {
+        relief(&mut s, json!({"amount": 0.3})).unwrap();
+        relief(&mut s, none.clone()).unwrap();
+        assert_eq!(flats(&s), None, "{none}: none");
+    }
+    relief(&mut s, json!({"amount": 0.3})).unwrap();
+    s.run("edit.undo", &json!({})).unwrap();
+    assert_eq!(flats(&s), None, "undone");
+    assert!(!saved(&mut s).contains("\"flats\":"), "none saves nothing new");
+    // The fixture reads back as saved, requiring what it sets by name.
+    let fixture = Project::from_json(include_str!("../../../schema/fixtures/shaded_relief_flats.rgis")).unwrap();
+    assert_eq!(flats(&Session::new(fixture.clone())), Some(Flats::DEFAULT));
+    assert_eq!(serde_json::to_value(&fixture).unwrap()["requires"], json!(["shaded-relief-flats"]));
 }
 
 /// Shaded Relief's rock on steep slopes (#1913): an object turns it on, its missing keys from the
@@ -33206,6 +33229,30 @@ fn a_system_without_an_epsg_code_is_exported_in_its_own_system() {
 }
 
 #[test]
+fn application_gml_members_leave_other_zip_layers_available() {
+    use base64::Engine;
+    use std::fmt::Write;
+    let mut gml = r#"<a:Set xmlns:a="urn:test" xmlns:gml="http://www.opengis.net/gml/3.2">"#.to_string();
+    for i in 0..40 {
+        write!(gml, "<a:kMember><a:K{i}><a:shape><gml:Point><gml:pos>1 2</gml:pos></gml:Point></a:shape></a:K{i}></a:kMember>").unwrap();
+    }
+    gml.push_str("</a:Set>");
+    let geojson = br#"{"type":"Feature","properties":{},"geometry":{"type":"Point","coordinates":[5,52]}}"#;
+    let zip = rustgis_data::zip::write(&[("a.gml".into(), gml.into_bytes()), ("z.geojson".into(), geojson.to_vec())]).unwrap();
+    let data = base64::engine::general_purpose::STANDARD.encode(zip);
+    for pick in [false, true] {
+        let mut s = Session::new(Project::default());
+        let mut params = json!({"fileName": "mixed.zip", "data": data});
+        if pick {
+            params["layer"] = json!("z");
+        }
+        s.run("layer.addDataBytes", &params).unwrap();
+        assert_eq!(s.map().layers.len(), 1);
+        assert_eq!(s.map().layers[0].name, "z");
+    }
+}
+
+#[test]
 fn zipped_shapefiles_add_as_layers() {
     use base64::Engine;
     // The sample's countries and cities as Shapefiles in one zip, under a folder.
@@ -35218,6 +35265,34 @@ fn cog_windows_stand_in_the_level_kept_until_their_tiles_arrive() {
     }
     let part = done.expect("its tiles never came");
     assert_eq!(v(&part, 1001, 901), ((1001 + 901) % 256) as f32);
+}
+
+/// A Shaded Relief's detail on flat ground (#3143) drawn from a GeoTIFF read in place, zoomed in
+/// past its overview, is the same at the view's edges as further in: the part in view is read
+/// with the neighbourhood around it, so a small view is the middle of a larger one.
+#[test]
+fn flat_ground_detail_read_in_place_has_no_step_at_the_views_edges() {
+    let (base, _) = serve_ranges(rustgis_data::raster::cog::example(2048, 256));
+    let mut s = Session::new(Project::default());
+    s.run("layer.addUrl", &json!({"url": format!("{base}/scene.tif")})).unwrap();
+    s.map_mut().camera.center = rustgis_geom::lonlat_to_merc(rustgis_geom::Coord::new(10.5, 45.5));
+    s.map_mut().camera.res = 25.0;
+    // A GeoTIFF of the view: its layers alone, without the scale bar and credits.
+    let tif = std::env::temp_dir().join(format!("rustgis-flats-in-place-{}.tif", std::process::id()));
+    let drawn = |s: &mut Session, side: u32| {
+        s.view_size = (f64::from(side), f64::from(side));
+        s.run("share.exportMap", &json!({"path": tif.to_string_lossy(), "width": side, "height": side})).unwrap();
+        rustgis_data::raster::geotiff::read(std::io::Cursor::new(std::fs::read(&tif).unwrap()), "view").unwrap()
+    };
+    for flats in [json!(false), json!({"amount": 1, "size": 6})] {
+        s.run("raster.symbology", &json!({"type": "shadedRelief", "flats": flats})).unwrap();
+        let (small, large) = (drawn(&mut s, 64), drawn(&mut s, 128));
+        let at = |b: usize, x: usize, y: usize, r: &rustgis_data::raster::Raster| r.bands[b].data[y * r.width as usize + x];
+        let differ =
+            (0..3 * 64 * 64).filter(|i| at(i / 4096, i % 64, i / 64 % 64, &small) != at(i / 4096, i % 64 + 32, i / 64 % 64 + 32, &large));
+        assert_eq!(differ.count(), 0, "{flats}: pixels of the small view drawn otherwise");
+    }
+    let _ = std::fs::remove_file(&tif);
 }
 
 /// A tile a sparse file leaves out (GDAL's: no bytes) is empty, not waited for: a window over it
@@ -53856,6 +53931,35 @@ fn a_window_of_a_geotiff_in_strips_comes_in_as_a_raster() {
     s.run("layer.addUrl", &json!({"url": url, "name": "Whole"})).unwrap();
     let whole = s.map().layer_by_name("Whole").and_then(|l| l.raster.as_ref()?.data.clone()).unwrap();
     assert_eq!((whole.width, whole.height), (300, 200));
+}
+
+/// A file in strips has no overviews: a cellSize coarser than its cells takes one strip and column
+/// in so many (#2592), each value the middle cell of its block, the raster's cells that much
+/// larger, and says so.
+#[test]
+fn a_cell_size_steps_over_the_strips_of_a_file_in_strips() {
+    // 300 × 200 cells of 0.01° (1,113.2 m) from 10° E, 46° N, a row a strip; cell (x, y) is
+    // 7 x − 3 y.
+    let (base, _) = serve_ranges(rustgis_data::raster::cog::example_strips(300, 200, 1));
+    let mut s = world();
+    let url = format!("{base}/cbers.tif");
+    let mark = s.notice_mark();
+    let r =
+        s.run("layer.addUrl", &json!({"url": url, "bbox": [10.505, 45.005, 11.005, 45.505], "cellSize": 4000, "name": "Coarse"})).unwrap();
+    let at = |k: &str, i: usize| u32::try_from(r["window"][k][i].as_u64().unwrap()).unwrap();
+    let (c0, c1, r0, r1) = (at("columns", 0), at("columns", 1), at("rows", 0), at("rows", 1));
+    let w = s.map().layer_by_name("Coarse").and_then(|l| l.raster.as_ref()?.data.clone()).unwrap();
+    assert_eq!((w.width, w.height), ((c1 - c0).div_ceil(3), (r1 - r0).div_ceil(3)), "one cell in 3: {r}");
+    assert!((w.transform.pixel_width - 0.03).abs() < 1e-9 && (w.transform.pixel_height + 0.03).abs() < 1e-9);
+    assert!((w.transform.origin_x - (10.0 + 0.01 * f64::from(c0))).abs() < 1e-9);
+    assert!((w.transform.origin_y - (46.0 - 0.01 * f64::from(r0))).abs() < 1e-9);
+    for (x, y) in [(0, 0), (4, 7), (w.width - 2, w.height - 2)] {
+        let (cx, cy) = (i64::from(c0 + 3 * x + 1), i64::from(r0 + 3 * y + 1));
+        assert_eq!(w.value(0, x.into(), y.into()), Some((7 * cx - 3 * cy) as f32), "value ({x}, {y})");
+    }
+    assert!((r["window"]["cellSize"].as_f64().unwrap() - 3339.6).abs() < 0.1, "{r}");
+    let said: Vec<String> = s.notices_since(mark).iter().map(|n| n.text.clone()).collect();
+    assert!(said.iter().any(|n| n.contains("17 × 17 window of the full image (one strip and column in 3)")), "{said:?}");
 }
 
 /// A window read for a raster made from it (AlphaEarth's similarity and change, #1720) says what

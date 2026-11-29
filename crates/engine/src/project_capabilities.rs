@@ -192,7 +192,24 @@ const COMMAND_CAPABILITIES: &[(&str, CommandCheck)] = &[
     ("shaded-relief-shadow-softness", command_sets_shadow_softness),
     ("shaded-relief-aerial", command_sets_aerial),
     ("shaded-relief-terrain-type", command_sets_terrain_type),
+    ("shaded-relief-flats", command_sets_flats),
 ];
+
+/// A saved `raster.symbology` that sets a Shaded Relief's detail on flat ground (#3143): an older
+/// reader runs it without the key, saying nothing, so flat ground would be drawn even. Read as the
+/// command reads it, with its parser (an object's missing amount is the default's, 1): `false`,
+/// `null` and an amount of 0 ask for none, and another renderer reads no flats. The current
+/// setting isn't known here, so an object is read against none.
+fn command_sets_flats(id: &str, params: &Value) -> bool {
+    match id {
+        "raster.symbology" => {
+            crate::cmd::raster::symbology_is_relief(params)
+                && params.get("flats").is_some_and(|v| matches!(crate::cmd::raster::relief_flats(v, None), Ok(Some(_))))
+        }
+        "script.run" => params.get("script").and_then(Value::as_str).is_some_and(|s| script_uses(s, command_sets_flats)),
+        _ => false,
+    }
+}
 
 /// A saved `layout.publication` that leaves out or sets up its grid, scale bar or north arrow
 /// (#3094): an older reader ignores `grid` and `scaleBar`, making the default sheet, and refuses
@@ -615,12 +632,20 @@ fn command_uses_section(id: &str, params: &Value) -> bool {
     }
 }
 
-/// A layout command that adds a profile beside a map frame or brings one in (#2863 part 2): an
-/// older reader refuses the kind `profile` of `layout.addElement` and the kind `Profile` of a
-/// layout file.
+/// The keys of `layout.update` only a profile reads (#2863 part 2), besides a `section` given as a
+/// name, which a map frame takes as an object.
+const PROFILE_ONLY_KEYS: &[&str] = &["band", "side", "gap", "thickness", "unit", "lineColor", "lineWidth", "guides", "min"];
+
+/// A layout command that adds, changes or brings in a profile beside a map frame (#2863 part 2): an
+/// older reader refuses the kind `profile` of `layout.addElement`, the keys of `layout.update` only
+/// a profile reads, and the kind `Profile` of a layout file.
 fn command_uses_profile(id: &str, params: &Value) -> bool {
     match id {
         "layout.addElement" => params.get("kind").and_then(Value::as_str).is_some_and(|k| k.trim().eq_ignore_ascii_case("profile")),
+        "layout.update" => {
+            PROFILE_ONLY_KEYS.iter().any(|k| params.get(*k).is_some_and(|v| !v.is_null()))
+                || params.get("section").is_some_and(Value::is_string)
+        }
         // A layout file, read as `layout.import` reads it, which `report.existingTemplate` also does.
         "layout.import" | "report.existingTemplate" => imported_layout_uses(params, &["\"Profile\""], |e| e.kind.is_profile()),
         "script.run" => params.get("script").and_then(Value::as_str).is_some_and(|s| script_uses(s, command_uses_profile)),
@@ -1817,6 +1842,7 @@ mod tests {
             (&["layout-section"], "layout.update", json!({"element": 1, "section": {"name": "A", "y": 0}})),
             (&["layout-profile"], "layout.import", json!({"text": profile_layout})),
             (&["layout-profile"], "layout.addElement", json!({"kind": "profile"})),
+            (&["layout-profile"], "layout.update", json!({"element": 2, "thickness": 20})),
             (&["layout-text-size"], "layout.update", json!({"element": 1, "textSize": 12})),
             (&["layout-legend-fit"], "layout.update", json!({"element": 1, "fit": "adjustSize"})),
             (&["layout-legend-class-labels"], "layout.update", json!({"element": 1, "classLabels": {"a": {"x": "X"}}})),
@@ -1844,6 +1870,18 @@ mod tests {
             // Read as the command reads it: a numeric string is its number, so "0" is none too.
             (&[], "raster.symbology", json!({"type": "shadedRelief", "aerial": "0"})),
             (&["shaded-relief-aerial"], "raster.symbology", json!({"type": "shadedRelief", "aerial": "0.5"})),
+            // Flat ground's detail, read with the command's parser: an object's missing amount is
+            // the default's; false, null and an amount of 0 are the none an older reader draws, and
+            // a refused one is never saved.
+            (&["shaded-relief-flats"], "raster.symbology", json!({"type": "shadedRelief", "flats": {"amount": 0.5, "size": 4}})),
+            (&["shaded-relief-flats"], "raster.symbology", json!({"type": "shadedRelief", "flats": {}})),
+            (&["shaded-relief-flats"], "raster.symbology", json!({"type": "hillshade", "flats": {"amount": "0.5"}})),
+            (&[], "raster.symbology", json!({"type": "shadedRelief", "flats": {"amount": 0}})),
+            (&[], "raster.symbology", json!({"type": "shadedRelief", "flats": {"amount": "0"}})),
+            (&[], "raster.symbology", json!({"type": "shadedRelief", "flats": false})),
+            (&[], "raster.symbology", json!({"type": "shadedRelief", "flats": null})),
+            (&[], "raster.symbology", json!({"type": "shadedRelief", "flats": {"amount": 2}})),
+            (&[], "raster.symbology", json!({"type": "stretch", "flats": {"amount": 0.5}})),
             // Only a Shaded Relief draws them, its type read as the command reads it: left out, the
             // command draws a stretch, which an older reader draws the same.
             (&[], "raster.symbology", json!({"type": "stretch", "aerial": 0.6, "shadowSoftness": 1.5})),
@@ -1898,6 +1936,13 @@ mod tests {
         for (kind, terrain, needs) in [("shadedRelief", "0", false), ("shadedRelief", "0.6", true), ("stretch", "0.6", false)] {
             let script = format!(r#"raster.symbology {{"type": "{kind}", "terrain": "{terrain}"}}"#);
             assert_eq!(command_sets_terrain_type("script.run", &json!({ "script": script })), needs, "{kind} {terrain}");
+        }
+        for (value, needs) in [(r#"{"amount": "0"}"#, false), (r#"{"amount": "0.5"}"#, true)] {
+            for kind in ["shadedRelief", "stretch"] {
+                let (key, uses) = ("flats", command_sets_flats);
+                let script = format!(r#"raster.symbology {{"type": "{kind}", "{key}": {value}}}"#);
+                assert_eq!(uses("script.run", &json!({ "script": script })), needs && kind == "shadedRelief", "{kind} {key} {value}");
+            }
         }
     }
 
