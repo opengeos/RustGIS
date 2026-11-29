@@ -168,9 +168,11 @@ impl PublicationLegend {
                     layer_names: true,
                     text_size: text_pt,
                     exclude: &exclude,
+                    layer_order: &[],
                     labels: &labels,
                     class_labels: &rustgis_map::layout::ClassLabels::NONE,
                     show_counts: false,
+                    sizes: Default::default(),
                 };
                 [legend_size_asked_mm(map, scale, &asked, columns)?; PUBLICATION_LEGEND_COLUMNS]
             }

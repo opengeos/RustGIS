@@ -116,6 +116,7 @@ fn unique(classes: Vec<String>, symbol: Symbol, expression: Option<String>) -> R
         class_fills: Default::default(),
         other_fills: Vec::new(),
         expression,
+        keep_order: false,
     }
 }
 
@@ -133,9 +134,11 @@ fn asked(all_classes: bool, show_no_data: bool, show_counts: bool) -> LegendAske
         layer_names: true,
         text_size: 9.0,
         exclude: &[],
+        layer_order: &[],
         labels: &LABELS,
         class_labels: &NO_CLASS_LABELS,
         show_counts,
+        sizes: Default::default(),
     }
 }
 
@@ -148,6 +151,7 @@ fn texts(map: &mut Map, asked: &LegendAsked) -> Option<Vec<String>> {
                 LegendRow::Plain(_, n) => n.to_string(),
                 LegendRow::Class(_, e) => e.label.clone(),
                 LegendRow::Picture(_) => "picture".into(),
+                LegendRow::Sizes(..) => "sizes".into(),
             })
             .collect()
     })
@@ -164,6 +168,23 @@ fn a_streamed_layers_classes_count_the_whole_source() {
         in_place(&mut map.layers[0], Reads { streams, ..FILE });
         assert_eq!(counted(&mut map, false, false), ["pts", "a (3)", "b (2)", "<all other values> (1)"], "streams {streams}");
         assert_eq!(counted(&mut map, true, false), ["pts", "a (3)", "b (2)", "c (0)", "<all other values> (1)"], "streams {streams}");
+    }
+}
+
+/// Classes that look alike and share a label are one row, counting the features of all of them
+/// (#3298), on a layer held whole or read in place.
+#[test]
+fn classes_listed_as_one_count_all_their_features() {
+    for streamed in [false, true] {
+        let mut map = classed(&VALUES);
+        if let Renderer::Unique { class_labels, .. } = &mut map.layers[0].renderer {
+            class_labels.extend([("a".to_string(), "ab".to_string()), ("b".to_string(), "ab".to_string())]);
+        }
+        if streamed {
+            in_place(&mut map.layers[0], FILE);
+        }
+        assert_eq!(counted(&mut map, false, false), ["pts", "ab (5)", "<all other values> (1)"], "streamed {streamed}");
+        assert_eq!(counted(&mut map, true, false), ["pts", "ab (5)", "c (0)", "<all other values> (1)"], "streamed {streamed}");
     }
 }
 
@@ -364,6 +385,7 @@ fn counts_page(all_classes: bool) -> rustgis_map::layout::Layout {
             hide_other: false,
             show_no_data: false,
             exclude: Vec::new(),
+            layer_order: Default::default(),
             columns: 1,
             labels: BTreeMap::new(),
             color: None,
@@ -372,6 +394,8 @@ fn counts_page(all_classes: bool) -> rustgis_map::layout::Layout {
             show_layer_names: rustgis_map::layout::LayerNames::Shown,
             class_labels: Default::default(),
             show_counts: rustgis_map::layout::FeatureCounts::from_shown(true),
+            subtitle: Default::default(),
+            sizes: Default::default(),
         },
     );
     page
@@ -417,5 +441,53 @@ fn every_legend_of_a_frame_counts_a_streamed_layer() {
         let mut map = classed(&VALUES);
         in_place(&mut map.layers[0], FILE);
         assert!(draw(map) == draw(classed(&VALUES)), "all classes {kinds:?}");
+    }
+}
+
+/// `@row_number` keeps each feature's position in the layer across chunks in legends (#3271),
+/// both when counting features and when listing shown classes.
+#[test]
+fn streamed_legends_keep_row_number_across_chunks() {
+    let values = ["a", "a", "a", "b", "b", "b"];
+    let cases: [(&str, fn(&mut Layer)); 2] = [
+        ("definition query", |l| l.definition_query = Some("@row_number <= 3".into())),
+        ("display filter", |l| {
+            l.display_filters = vec![rustgis_map::effects::DisplayFilter {
+                name: "first three".into(),
+                min_scale: None,
+                max_scale: None,
+                where_: "@row_number <= 3".into(),
+            }];
+        }),
+    ];
+    for (name, configure) in cases {
+        let mut loaded = classed(&values);
+        configure(&mut loaded.layers[0]);
+        let mut streamed_map = loaded.clone();
+        in_place(&mut streamed_map.layers[0], Reads { streams: true, ..FILE });
+
+        let (expected_entries, expected_total) = loaded.layers[0].counted_legend(1e6, &Env::default(), false, false);
+        assert_eq!(expected_total, 3, "{name}");
+
+        let mut failed = None;
+        let counted = complete_counted_legends(&mut streamed_map.clone(), 1e6, (false, false), &[], &mut failed, &Env::default()).unwrap();
+        assert_eq!(failed, None, "{name}");
+        let (_, got_counted) = counted.into_iter().next().unwrap();
+        let (got_entries, got_total) = got_counted.unwrap();
+        assert_eq!(got_total, expected_total, "{name}: counted total");
+        assert_eq!(
+            got_entries.iter().map(|e| (&e.label, e.count)).collect::<Vec<_>>(),
+            expected_entries.iter().map(|e| (&e.label, e.count)).collect::<Vec<_>>(),
+            "{name}: counted classes",
+        );
+
+        let expected_shown = shown_legends(&loaded, 1e6, false, &Env::default());
+        let got_shown = complete_shown_legends(&mut streamed_map, 1e6, false, &[], &mut failed, &Env::default()).unwrap();
+        assert_eq!(failed, None, "{name}");
+        assert_eq!(
+            got_shown.iter().map(|(id, es)| (*id, es.iter().map(|e| &e.label).collect::<Vec<_>>())).collect::<Vec<_>>(),
+            expected_shown.iter().map(|(id, es)| (*id, es.iter().map(|e| &e.label).collect::<Vec<_>>())).collect::<Vec<_>>(),
+            "{name}: shown classes",
+        );
     }
 }

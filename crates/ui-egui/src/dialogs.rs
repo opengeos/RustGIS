@@ -59,7 +59,7 @@ pub struct Dialogs {
     /// Map-local layer IDs require the dialog to retain its original project and map as well.
     pub projection_map: Option<MapOwner>,
     pub geometry: Option<crate::geometrycalc::Form>,
-    /// Publication Layout Wizard: what it has asked so far (#2850).
+    /// Layout Wizard: what it has asked so far (#2850).
     pub publication: Option<crate::publicationwizard::Draft>,
     pub repair: Option<crate::repairsource::Form>,
     pub conflicts: Option<crate::conflictsui::Form>,
@@ -71,13 +71,13 @@ pub struct Dialogs {
     /// project it is in ([`Session::opened`]) and its id, which another project may give again;
     /// None for the active layer.
     pub table: Option<(u64, u32)>,
-    /// GeoPackage save/discard targets use IDs because display names can repeat.
-    pub gpkg_layer: Option<u32>,
+    /// PostGIS and GeoPackage save/discard targets use IDs because display names can repeat.
+    pub source_layer: Option<u32>,
     /// The live instance captured with the map-local ID; Undo can make that ID reusable.
-    pub gpkg_instance: Option<u64>,
+    pub source_instance: Option<u64>,
     /// Layer IDs are map-local; source writes must stay in the captured project and map.
-    pub gpkg_map: Option<MapOwner>,
-    /// The source-backed layer last counted: its name for PostGIS, numeric ID for GeoPackage.
+    pub source_map: Option<MapOwner>,
+    /// The source-backed layer last counted, by numeric ID.
     pub counted: String,
     /// Revision after the last count command, which itself advances the session revision.
     pub counted_revision: Option<u64>,
@@ -327,14 +327,17 @@ impl Dialogs {
             // The active layer when it is from PostGIS, else the first that is.
             "pgSave" | "pgDiscard" => {
                 let pg = |l: &&rustgis_engine::map::Layer| l.postgis.is_some();
-                self.layer = active.filter(pg).or_else(|| s.map().layers.iter().find(pg)).map(|l| l.name.clone()).unwrap_or_default();
+                let layer = active.filter(pg).or_else(|| s.map().layers.iter().find(pg));
+                self.source_layer = layer.map(|l| l.id);
+                self.source_instance = layer.map(|l| l.instance_id());
+                self.source_map = Some(MapOwner::of(s));
             }
             "gpkgSave" | "gpkgDiscard" => {
                 let gpkg = |l: &&rustgis_engine::map::Layer| l.gpkg.is_some();
                 let layer = active.filter(gpkg).or_else(|| s.map().layers.iter().find(gpkg));
-                self.gpkg_layer = layer.map(|l| l.id);
-                self.gpkg_instance = layer.map(|l| l.instance_id());
-                self.gpkg_map = Some(MapOwner::of(s));
+                self.source_layer = layer.map(|l| l.id);
+                self.source_instance = layer.map(|l| l.instance_id());
+                self.source_map = Some(MapOwner::of(s));
             }
             // A table of addresses is what's usually geocoded: picked by its id (`flag` says the
             // choice is a table), since names can repeat.
@@ -348,30 +351,49 @@ impl Dialogs {
         Ok(())
     }
 
-    fn gpkg_owner(&self, s: &Session) -> Result<(), String> {
-        if !self.gpkg_map.as_ref().is_some_and(|owner| owner.holds(s)) {
-            return Err(tl!("The active project or map changed; reopen the GeoPackage dialog for the intended layer.").into());
+    fn source_owner(&self, s: &Session, prefix: &str) -> Result<(), String> {
+        if !self.source_map.as_ref().is_some_and(|owner| owner.holds(s)) {
+            let msg = if prefix == "pg" {
+                tl!("The active project or map changed; reopen the PostGIS dialog for the intended layer.")
+            } else {
+                tl!("The active project or map changed; reopen the GeoPackage dialog for the intended layer.")
+            };
+            return Err(msg.into());
         }
         Ok(())
     }
 
-    fn gpkg_target(&self, s: &Session) -> Result<u32, String> {
-        self.gpkg_owner(s)?;
-        let id = self.gpkg_layer.ok_or_else(|| tl!("Choose a GeoPackage layer").to_string())?;
-        if !s.map().layer(id).is_some_and(|l| l.gpkg.is_some() && Some(l.instance_id()) == self.gpkg_instance) {
-            return Err(tl!("The selected GeoPackage layer is no longer available; choose a layer").to_string());
+    fn source_target(&self, s: &Session, prefix: &str) -> Result<u32, String> {
+        self.source_owner(s, prefix)?;
+        let id = self.source_layer.ok_or_else(|| {
+            if prefix == "pg" { tl!("Choose a PostGIS layer").to_string() } else { tl!("Choose a GeoPackage layer").to_string() }
+        })?;
+        let matches = |l: &rustgis_engine::map::Layer| {
+            let backed = if prefix == "pg" { l.postgis.is_some() } else { l.gpkg.is_some() };
+            backed && Some(l.instance_id()) == self.source_instance
+        };
+        if !s.map().layer(id).is_some_and(matches) {
+            let msg = if prefix == "pg" {
+                tl!("The selected PostGIS layer is no longer available; choose a layer")
+            } else {
+                tl!("The selected GeoPackage layer is no longer available; choose a layer")
+            };
+            return Err(msg.to_string());
         }
         Ok(id)
     }
 }
 
-/// Whether `error` is a target refusal from [`Dialogs::gpkg_target`], which a later valid
+/// Whether `error` is a target refusal from [`Dialogs::source_target`], which a later valid
 /// target (Redo restoring the layer) makes stale. Save failures and other errors aren't.
-fn is_gpkg_target_error(error: &str) -> bool {
+fn is_source_target_error(error: &str) -> bool {
     [
         tl!("The active project or map changed; reopen the GeoPackage dialog for the intended layer."),
         tl!("Choose a GeoPackage layer"),
         tl!("The selected GeoPackage layer is no longer available; choose a layer"),
+        tl!("The active project or map changed; reopen the PostGIS dialog for the intended layer."),
+        tl!("Choose a PostGIS layer"),
+        tl!("The selected PostGIS layer is no longer available; choose a layer"),
     ]
     .contains(&error)
 }
@@ -1066,6 +1088,12 @@ pub fn show(app: &mut RustGisApp, ctx: &egui::Context) {
         app.dialogs.values = Default::default();
         // And so is a count still on its way (dropping it stops the worker).
         app.dialogs.matching = Default::default();
+        if which == "addDatabase" {
+            app.dialogs.b.clear();
+        }
+        if which == "addCsv" {
+            app.dialogs.csv = None;
+        }
         if which == "addDxf" {
             app.dialogs.dxf = None;
         }
@@ -2387,7 +2415,7 @@ fn add_database(app: &mut RustGisApp, ui: &mut egui::Ui) -> bool {
         )
         .labelled_by(input_label.id);
         ui.end_row();
-        ui.label(tl!("Table"));
+        let table_label = ui.label(tl!("Table"));
         ui.horizontal(|ui| {
             let shown = if app.dialogs.c.is_empty() { tl!("All tables with geometry").to_string() } else { app.dialogs.c.clone() };
             egui::ComboBox::from_id_salt("db_table")
@@ -2400,6 +2428,7 @@ fn add_database(app: &mut RustGisApp, ui: &mut egui::Ui) -> bool {
                     }
                 })
                 .response
+                .labelled_by(table_label.id)
                 .on_hover_text(tl!("Table"));
             list = ui.button(tl!("List Tables")).clicked();
         });
@@ -2647,9 +2676,7 @@ fn gpkg_add_layer(app: &mut RustGisApp, ui: &mut egui::Ui) -> bool {
 /// A source-backed layer to save or discard the edits of, and what changed in it: its table
 /// and how many rows are new, changed and deleted (cached until the selection or session changes).
 fn source_layer_edits(app: &mut RustGisApp, ui: &mut egui::Ui, prefix: &'static str) {
-    if prefix == "gpkg"
-        && let Err(error) = app.dialogs.gpkg_owner(&app.session)
-    {
+    if let Err(error) = app.dialogs.source_owner(&app.session, prefix) {
         app.dialogs.list.clear();
         app.dialogs.counted.clear();
         app.dialogs.error = Some(error);
@@ -2664,52 +2691,47 @@ fn source_layer_edits(app: &mut RustGisApp, ui: &mut egui::Ui, prefix: &'static 
         .map(|l| (l.id, l.instance_id(), l.name.clone()))
         .collect();
     egui::Grid::new(("source_edits", prefix)).num_columns(2).spacing(vec2(10.0, 8.0)).show(ui, |ui| {
-        ui.label(tl!("Layer"));
-        let selected = if prefix == "gpkg" {
-            layers
-                .iter()
-                .find(|(id, instance, _)| Some(*id) == app.dialogs.gpkg_layer && Some(*instance) == app.dialogs.gpkg_instance)
-                .map(|(id, _, name)| format!("{name} (#{id})"))
-                .unwrap_or_else(|| tl!("Choose a layer").to_string())
-        } else {
-            app.dialogs.layer.clone()
-        };
-        let previous = app.dialogs.gpkg_layer.zip(app.dialogs.gpkg_instance);
+        let layer_label = ui.label(tl!("Layer"));
+        let selected = layers
+            .iter()
+            .find(|(id, instance, _)| Some(*id) == app.dialogs.source_layer && Some(*instance) == app.dialogs.source_instance)
+            .map(|(id, _, name)| format!("{name} (#{id})"))
+            .unwrap_or_else(|| tl!("Choose a layer").to_string());
+        let previous = app.dialogs.source_layer.zip(app.dialogs.source_instance);
         let mut selected_instance = previous;
-        egui::ComboBox::from_id_salt(("source_edit_layer", prefix)).selected_text(selected).width(260.0).show_ui(ui, |ui| {
-            for (id, instance, name) in &layers {
-                if prefix == "gpkg" {
+        egui::ComboBox::from_id_salt(("source_edit_layer", prefix))
+            .selected_text(selected)
+            .width(260.0)
+            .show_ui(ui, |ui| {
+                for (id, instance, name) in &layers {
                     ui.selectable_value(&mut selected_instance, Some((*id, *instance)), format!("{name} (#{id})"));
-                } else {
-                    ui.selectable_value(&mut app.dialogs.layer, name.clone(), name);
                 }
-            }
-        });
-        if prefix == "gpkg" && selected_instance != previous {
-            app.dialogs.gpkg_layer = selected_instance.map(|(id, _)| id);
-            app.dialogs.gpkg_instance = selected_instance.map(|(_, instance)| instance);
+            })
+            .response
+            .labelled_by(layer_label.id);
+        if selected_instance != previous {
+            app.dialogs.source_layer = selected_instance.map(|(id, _)| id);
+            app.dialogs.source_instance = selected_instance.map(|(_, instance)| instance);
             app.dialogs.error = None;
         }
         ui.end_row();
-        let counted =
-            if prefix == "gpkg" { app.dialogs.gpkg_layer.map(|id| id.to_string()).unwrap_or_default() } else { app.dialogs.layer.clone() };
-        let invalid = if prefix == "gpkg" { app.dialogs.gpkg_target(&app.session).err() } else { None };
+        let counted = app.dialogs.source_layer.map(|id| id.to_string()).unwrap_or_default();
+        let invalid = app.dialogs.source_target(&app.session, prefix).err();
         if invalid.is_some()
             || app.dialogs.counted != counted
-            || (prefix == "gpkg" && app.dialogs.counted_revision != Some(app.session.revision))
-            || (prefix == "gpkg" && app.dialogs.counted_instance != app.dialogs.gpkg_instance)
+            || app.dialogs.counted_revision != Some(app.session.revision)
+            || app.dialogs.counted_instance != app.dialogs.source_instance
         {
             app.dialogs.counted = counted;
-            app.dialogs.counted_instance = app.dialogs.gpkg_instance;
+            app.dialogs.counted_instance = app.dialogs.source_instance;
             let result = if let Some(error) = invalid {
                 Err(error)
             } else {
-                let target = if prefix == "gpkg" { json!(app.dialogs.gpkg_layer) } else { json!(app.dialogs.layer) };
-                app.run(&format!("{prefix}.pendingEdits"), json!({"layer": target}))
+                app.run(&format!("{prefix}.pendingEdits"), json!({"layer": app.dialogs.source_layer}))
             };
             app.dialogs.list = match result {
                 Ok(v) => {
-                    if prefix == "gpkg" && app.dialogs.error.as_deref().is_some_and(is_gpkg_target_error) {
+                    if app.dialogs.error.as_deref().is_some_and(is_source_target_error) {
                         app.dialogs.error = None;
                     }
                     vec![
@@ -2752,7 +2774,8 @@ fn pg_save(app: &mut RustGisApp, ui: &mut egui::Ui) -> bool {
     ui.label(egui::RichText::new(tl!("Saves the layer's edits to its table in one transaction. When a row you changed or deleted was changed or deleted in the database since it was loaded, or a new row's key is taken, nothing is saved and the rows are listed.")).weak());
     source_layer_edits(app, ui, "pg");
     buttons(app, ui, "Save", |app| {
-        let r = app.run("pg.saveEdits", json!({"layer": app.dialogs.layer})).map(|_| ());
+        let id = app.dialogs.source_target(&app.session, "pg")?;
+        let r = app.run("pg.saveEdits", json!({"layer": id})).map(|_| ());
         // Counted again, whatever happened.
         app.dialogs.counted.clear();
         r
@@ -2763,7 +2786,10 @@ fn pg_save(app: &mut RustGisApp, ui: &mut egui::Ui) -> bool {
 fn pg_discard(app: &mut RustGisApp, ui: &mut egui::Ui) -> bool {
     ui.label(egui::RichText::new(tl!("Loads the layer's rows again as they are in the database now. Its edits that weren't saved are dropped (Undo brings them back).")).weak());
     source_layer_edits(app, ui, "pg");
-    buttons(app, ui, "Discard", |app| app.run("pg.discardEdits", json!({"layer": app.dialogs.layer})).map(|_| ()))
+    buttons(app, ui, "Discard", |app| {
+        let id = app.dialogs.source_target(&app.session, "pg")?;
+        app.run("pg.discardEdits", json!({"layer": id})).map(|_| ())
+    })
 }
 
 /// Save a GeoPackage layer's edits to its table in one transaction.
@@ -2771,7 +2797,7 @@ fn gpkg_save(app: &mut RustGisApp, ui: &mut egui::Ui) -> bool {
     ui.label(egui::RichText::new(tl!("Saves the layer's edits to its table in the GeoPackage file in one transaction. When a row you changed or deleted was changed or deleted in the file since it was loaded, nothing is saved and the rows are listed. Saving the project keeps edits in the project only; exporting writes a new file.")).weak());
     source_layer_edits(app, ui, "gpkg");
     buttons(app, ui, "Save", |app| {
-        let id = app.dialogs.gpkg_target(&app.session)?;
+        let id = app.dialogs.source_target(&app.session, "gpkg")?;
         let r = app.run("gpkg.saveEdits", json!({"layer": id})).map(|_| ());
         app.dialogs.counted.clear();
         r
@@ -2788,7 +2814,7 @@ fn gpkg_discard(app: &mut RustGisApp, ui: &mut egui::Ui) -> bool {
     );
     source_layer_edits(app, ui, "gpkg");
     buttons(app, ui, "Discard", |app| {
-        let id = app.dialogs.gpkg_target(&app.session)?;
+        let id = app.dialogs.source_target(&app.session, "gpkg")?;
         app.run("gpkg.discardEdits", json!({"layer": id})).map(|_| ())
     })
 }
@@ -3660,14 +3686,14 @@ mod tests {
     fn the_gpkg_prompt_follows_its_map_when_the_map_moves() {
         let mut app = RustGisApp::with_sample();
         let first = app.session.map().name.clone();
-        let dialogs = Dialogs { gpkg_map: Some(MapOwner::of(&app.session)), ..Dialogs::default() };
-        assert!(dialogs.gpkg_owner(&app.session).is_ok());
+        let dialogs = Dialogs { source_map: Some(MapOwner::of(&app.session)), ..Dialogs::default() };
+        assert!(dialogs.source_owner(&app.session, "gpkg").is_ok());
         app.run("map.new", json!({"name": "Second"})).unwrap();
-        assert!(dialogs.gpkg_owner(&app.session).is_err(), "another map is in view");
+        assert!(dialogs.source_owner(&app.session, "gpkg").is_err(), "another map is in view");
         app.run("map.activate", json!({"name": first})).unwrap();
         app.run("map.move", json!({"name": first, "to": 1})).unwrap();
         assert_eq!(app.session.project.active_map, 1, "the map in view moved to the end");
-        assert!(dialogs.gpkg_owner(&app.session).is_ok(), "the same map, moved");
+        assert!(dialogs.source_owner(&app.session, "gpkg").is_ok(), "the same map, moved");
     }
 
     #[test]
@@ -4041,7 +4067,7 @@ mod tests {
         let stop = h.state().dialogs.matching.stop_flag();
         assert!(!stop.load(std::sync::atomic::Ordering::Relaxed), "counting for the open dialog");
         h.get_by_role_and_label(Role::Button, "Cancel").click();
-        h.run();
+        h.step();
         assert_eq!(h.state().dialogs.open, None, "Cancel closed it");
         assert!(stop.load(std::sync::atomic::Ordering::Relaxed), "and the count was told to stop");
     }
@@ -4053,9 +4079,9 @@ mod tests {
         use egui_kittest::kittest::Queryable;
         let mut h = sba_ready();
         h.get_by_role_and_label(Role::Button, "Cancel").focus();
-        h.run();
+        h.step();
         h.key_press(egui::Key::Enter);
-        h.run();
+        h.step();
         assert_eq!(h.state().dialogs.open, None, "Cancel closed it");
         assert_eq!(selected(h.state()), 0, "and nothing was selected");
     }
@@ -4067,11 +4093,11 @@ mod tests {
         use egui_kittest::kittest::Queryable;
         let mut h = sba_ready();
         h.state_mut().dialogs.text = "pop_est > 1 AND".into();
-        h.run();
+        h.step();
         h.get_by_role_and_label(Role::Button, "continent").focus();
-        h.run();
+        h.step();
         h.key_press(egui::Key::Enter);
-        h.run();
+        h.step();
         assert_eq!(h.state().dialogs.text, "pop_est > 1 AND continent ", "the field added");
         assert_eq!(h.state().dialogs.open, Some("selectByAttributes"), "the dialog is still open");
         assert_eq!(h.state().dialogs.error, None, "and didn't run");
@@ -4086,24 +4112,24 @@ mod tests {
         use egui_kittest::kittest::Queryable;
         let mut h = sba_ready();
         h.ctx.memory_mut(|m| m.request_focus(egui::Id::unique("sba_where")));
-        h.run();
+        h.step();
         h.key_press(egui::Key::Enter);
-        h.run();
+        h.step();
         assert_eq!(h.state().dialogs.open, None, "the box's Enter applied");
         let n = selected(h.state());
         assert!(n > 0, "and selected");
         let mut h = sba_ready();
         h.get_by_role_and_label(Role::Button, "Apply").focus();
-        h.run();
+        h.step();
         h.key_press(egui::Key::Enter);
-        h.run();
+        h.step();
         assert_eq!(h.state().dialogs.open, None, "Apply's Enter applied");
         assert_eq!(h.state().dialogs.error, None);
         assert_eq!(selected(h.state()), n);
         let mut h = sba_ready();
         assert_eq!(h.ctx.memory(|m| m.focused()), None, "nothing focused");
         h.key_press(egui::Key::Enter);
-        h.run();
+        h.step();
         assert_eq!(h.state().dialogs.open, None, "Enter with nothing focused applied");
         assert_eq!(selected(h.state()), n);
     }
@@ -4234,9 +4260,9 @@ mod tests {
         use egui_kittest::kittest::Queryable;
         let mut h = sba_ready();
         h.get_by_role_and_label(Role::ComboBox, "Selection Type").focus();
-        h.run();
+        h.step();
         h.key_press(egui::Key::Enter);
-        h.run();
+        h.run_steps(2);
         assert!(h.query_by_label("Add To Current Selection").is_some(), "the drop-down opened");
         assert_eq!(h.state().dialogs.open, Some("selectByAttributes"), "the dialog is still open");
         assert_eq!(selected(h.state()), 0, "and didn't run");
@@ -4690,21 +4716,22 @@ mod tests {
         let shown = |h: &egui_kittest::Harness<'static, RustGisApp>, name: &str| h.query_all_by_role_and_label(Role::Button, name).count();
         let (pop, continent) = (shown(&h, "pop_est"), shown(&h, "continent"));
         h.ctx.memory_mut(|m| m.request_focus(egui::Id::unique("sba_where")));
-        h.run();
+        h.step();
+        // Suggestions need a layout frame after processing text input.
         h.event(egui::Event::Text("pop_e".into()));
-        h.run();
+        h.run_steps(2);
         assert_eq!(shown(&h, "pop_est"), pop + 1, "the field offered");
         assert!(h.query_by_label_contains("Invalid:").is_none(), "no error while it is offered");
         h.key_press(egui::Key::Enter);
-        h.run();
+        h.step();
         assert_eq!(h.state().dialogs.text, "pop_est");
         assert_eq!(h.state().dialogs.open, Some("selectByAttributes"), "Enter took the field, not Apply");
         assert_eq!(h.state().dialogs.error, None, "and didn't run");
         h.event(egui::Event::Text(" > 1 AND cont".into()));
-        h.run();
+        h.run_steps(2);
         assert_eq!(shown(&h, "continent"), continent + 1, "offered on");
         h.key_press(egui::Key::Escape);
-        h.run();
+        h.step();
         assert_eq!(shown(&h, "continent"), continent, "the list closed");
         assert_eq!(h.state().dialogs.open, Some("selectByAttributes"), "Escape took the list, not the dialog");
         assert!(h.query_by_label_contains("Invalid:").is_some(), "the error once the list is closed");
@@ -4723,20 +4750,22 @@ mod tests {
         app.dialogs.layer = "Countries".into();
         let mut h = app_harness(app);
         h.run_steps(3);
+        // A Values click opens the popup and the next frame places it using its measured size.
+        // The background match count can still be running while we check the list.
         let values = |h: &mut egui_kittest::Harness<'static, RustGisApp>| {
             h.get_by_role_and_label(Role::Button, "Values ▾").click();
-            h.run();
+            h.run_steps(2);
         };
         let pick = |h: &mut egui_kittest::Harness<'static, RustGisApp>, value: &str| {
             h.get_by_role_and_label(Role::Button, value).click();
-            h.run();
+            h.step();
         };
         // No field chosen yet: it says what to do, as the list has nothing to show.
         values(&mut h);
         assert!(h.query_by_label("Click a field, or put the cursor in one, to list its values").is_some());
         // A field clicked: its values are listed, read once however long the list stays open.
         h.get_by_role_and_label(Role::Button, "continent").click();
-        h.run();
+        h.step();
         assert!(h.query_by_label("Click a field, or put the cursor in one, to list its values").is_none(), "said no more");
         // The button wrote the field into the box, and the box is not cleared: the value adds the
         // comparison to it, not the field again.
@@ -4761,14 +4790,14 @@ mod tests {
         assert_eq!(h.state().dialogs.text, "name IN ('Asia') ", "a list of one, closed so the clause reads");
         // Another field reads its own values.
         h.get_by_role_and_label(Role::Button, "name").click();
-        h.run();
+        h.step();
         h.state_mut().dialogs.text.clear();
         values(&mut h);
         assert_eq!(h.state().dialogs.values.reads, 2);
         assert!(h.query_by_role_and_label(Role::Button, "'Asia'").is_none(), "not the last field's values");
         // Another layer has no field chosen: the list is dropped with the layer.
         h.key_press(egui::Key::Escape);
-        h.run();
+        h.step();
         h.state_mut().dialogs.layer = "Cities".into();
         h.run_steps(2);
         values(&mut h);
@@ -4777,13 +4806,13 @@ mod tests {
         h.state_mut().dialogs.layer = "Countries".into();
         h.run_steps(2);
         h.get_by_role_and_label(Role::Button, "continent").click();
-        h.run();
+        h.step();
         values(&mut h);
         assert_eq!(h.state().dialogs.values.reads, 3);
         h.key_press(egui::Key::Escape);
-        h.run();
+        h.step();
         h.get_by_role_and_label(Role::Button, "Cancel").click();
-        h.run();
+        h.step();
         assert_eq!((h.state().dialogs.open, h.state().dialogs.values.reads), (None, 0));
     }
 
@@ -4801,15 +4830,15 @@ mod tests {
         let id = egui::Id::unique("sba_where");
         h.state_mut().dialogs.text = "continent =  AND pop_est > 1".into();
         h.ctx.memory_mut(|m| m.request_focus(id));
-        h.run();
+        h.step();
         let mut state = egui::widgets::text_edit::TextEditState::load(&h.ctx, id).unwrap_or_default();
         state.cursor.set_char_range(Some(CCursorRange::one(CCursor::new(12))));
         state.store(&h.ctx, id);
-        h.run();
+        h.step();
         h.get_by_role_and_label(Role::Button, "Values ▾").click();
-        h.run();
+        h.run_steps(2);
         h.get_by_role_and_label(Role::Button, "'Asia'").click();
-        h.run();
+        h.step();
         assert_eq!(h.state().dialogs.text, "continent = 'Asia' AND pop_est > 1", "the gap filled, the rest kept");
     }
 
@@ -4826,17 +4855,17 @@ mod tests {
         let mut h = app_harness(app);
         h.run_steps(3);
         h.get_by_role_and_label(Role::Button, "continent").click();
-        h.run();
+        h.step();
         let id = egui::Id::unique("sba_where");
         h.state_mut().dialogs.text = "upper(name) = ".into();
         h.ctx.memory_mut(|m| m.request_focus(id));
-        h.run();
+        h.step();
         let mut state = egui::widgets::text_edit::TextEditState::load(&h.ctx, id).unwrap_or_default();
         state.cursor.set_char_range(Some(CCursorRange::one(CCursor::new(14))));
         state.store(&h.ctx, id);
-        h.run();
+        h.step();
         h.get_by_role_and_label(Role::Button, "Values ▾").click();
-        h.run();
+        h.run_steps(2);
         assert!(h.query_by_label("Click a field, or put the cursor in one, to list its values").is_some(), "no field chosen");
         assert!(h.query_by_role_and_label(Role::Button, "'Asia'").is_none(), "continent isn't listed");
     }
@@ -4861,10 +4890,10 @@ mod tests {
         let first =
             rustgis_engine::data::query::field_values(&ds, field, rustgis_engine::data::query::VALUES_READ).values[0].written.clone();
         h.get_by_role_and_label(Role::Button, "continent").click();
-        h.run();
+        h.step();
         h.state_mut().dialogs.text.clear();
         h.get_by_role_and_label(Role::Button, "Values ▾").click();
-        h.run();
+        h.run_steps(2);
         assert_eq!(h.state().dialogs.values.reads, 1);
         // A new value that sorts before the rest arrives while the list is open.
         let mut attrs = vec![Value::Null; ds.fields.len()];
@@ -4874,12 +4903,12 @@ mod tests {
         assert!(h.query_by_role_and_label(Role::Button, "'Aaa'").is_none(), "the list is as it was opened");
         assert_eq!(h.state().dialogs.values.reads, 1, "not read again while open");
         h.key_press(egui::Key::Enter);
-        h.run();
+        h.step();
         assert_eq!(h.state().dialogs.text, format!("continent = {first} "), "Enter takes the value that was highlighted");
         // Opened again: the rows now.
         h.state_mut().dialogs.text.clear();
         h.get_by_role_and_label(Role::Button, "Values ▾").click();
-        h.run();
+        h.run_steps(2);
         assert_eq!(h.state().dialogs.values.reads, 2);
         assert!(h.query_by_role_and_label(Role::Button, "'Aaa'").is_some(), "read again on the next opening");
     }
@@ -4971,15 +5000,15 @@ mod tests {
             let mut h = app_harness(app);
             h.run_steps(3);
             h.get_by_role_and_label(Role::Button, "name").click();
-            h.run();
+            h.step();
             h.state_mut().dialogs.text.clear();
             h.get_by_role_and_label(Role::Button, "Values ▾").click();
-            h.run();
+            h.run_steps(2);
             h
         };
         let mut h = open(points(vec!["O'Brien".into(), "Paul".into()]));
         h.get_by_role_and_label(Role::Button, "'O''Brien'").click();
-        h.run();
+        h.step();
         let text = h.state().dialogs.text.clone();
         assert_eq!(text, "name = 'O''Brien' ");
         let layer = h.state().session.map().layer_by_name(&h.state().dialogs.layer).map(|l| l.dataset.clone());
@@ -4993,9 +5022,9 @@ mod tests {
         h.state_mut().session.map_mut().layer_mut(id).unwrap().dataset.windowed = true;
         // The list stays as it was read while it is open; opened again, it says so.
         h.get_by_role_and_label(Role::Button, "Values ▾").click();
-        h.run();
+        h.run_steps(2);
         h.get_by_role_and_label(Role::Button, "Values ▾").click();
-        h.run();
+        h.run_steps(2);
         assert!(h.query_by_label("Values of the 3 features read for the view").is_some());
 
         // More features than are read: a sample, and how much of it.
@@ -5807,5 +5836,126 @@ mod tests {
         h.key_press(egui::Key::Escape);
         h.run_steps(4);
         assert_eq!(h.state().dialogs.open, None);
+    }
+
+    /// Helper to attach an editable PostGIS layer with a known table name and baseline versions.
+    fn add_postgis_layer(app: &mut RustGisApp, name: &str, table: &str) -> u32 {
+        use rustgis_engine::data::{Coord, Dataset, Field, FieldType, Geometry, GeometryType, Value};
+        use rustgis_engine::map::source::{PostgisEdit, PostgisOrigin, versions_of};
+        let mut ds = Dataset::new(name, GeometryType::Point, vec![Field::new("name", FieldType::Text)]);
+        for (i, x) in [0.0, 1.0, 2.0].into_iter().enumerate() {
+            ds.push(Some(Geometry::Point(Coord::new(x, 20.0))), vec![Value::Text("original".into())]);
+            if let Some(f) = ds.features.get_mut(i) {
+                f.id = (i + 1) as u64;
+            }
+        }
+        let baseline = versions_of(&ds.features, &Default::default(), &[(1, 1), (2, 1), (3, 1)].into_iter().collect());
+        let id = app.session.map_mut().add_dataset(ds);
+        app.session.map_mut().layer_mut(id).unwrap().postgis = Some(PostgisEdit {
+            origin: PostgisOrigin { database: "postgres:host=127.0.0.1 dbname=test".into(), table: table.into(), family: None, crs: None },
+            key: "id".into(),
+            srid: 4326,
+            writable: true,
+            condition: None,
+            limit: 1000,
+            versions: baseline,
+        });
+        app.session.revision += 1;
+        id
+    }
+
+    /// PostGIS Save/Discard dialogs distinguish duplicate layer names by numeric ID, refresh
+    /// pending-edit counts as session revisions advance, and refuse stale targets when the map,
+    /// project, or layer instance changes.
+    #[test]
+    fn postgis_edit_dialogs_track_layer_identity_and_refresh_counts() {
+        use egui::accesskit::Role;
+        use egui_kittest::kittest::Queryable;
+        let mut app = RustGisApp::with_sample();
+        app.run("project.new", json!({})).unwrap();
+        app.run("edit.enable", json!({"on": true})).unwrap();
+        let upper = add_postgis_layer(&mut app, "Roads", "public.roads_upper");
+        let lower = add_postgis_layer(&mut app, "Roads", "public.roads_lower");
+        app.run("edit.setValue", json!({"layer": upper, "row": 0, "field": "name", "value": "u0"})).unwrap();
+        app.run("edit.setValue", json!({"layer": lower, "row": 0, "field": "name", "value": "l0"})).unwrap();
+        app.run("edit.setValue", json!({"layer": lower, "row": 1, "field": "name", "value": "l1"})).unwrap();
+        app.run("layer.select", json!({"layer": lower})).unwrap();
+        app.run("ui.dialog", json!({"name": "pgSave"})).unwrap();
+
+        let mut h = app_harness(app);
+        h.run_steps(3);
+        assert_eq!(h.state().dialogs.list.first().map(String::as_str), Some("public.roads_lower"), "must target active duplicate by ID");
+        assert_eq!(h.state().dialogs.list.get(2).map(String::as_str), Some("2"));
+
+        // Further edits while the dialog stays open refresh the pending counts.
+        h.state_mut().run("edit.setValue", json!({"layer": lower, "row": 2, "field": "name", "value": "l2"})).unwrap();
+        h.run_steps(3);
+        assert_eq!(h.state().dialogs.list.get(2).map(String::as_str), Some("3"), "open pgSave must refresh counts on revision change");
+
+        h.state_mut().run("edit.undo", json!({})).unwrap();
+        h.run_steps(3);
+        assert_eq!(h.state().dialogs.list.get(2).map(String::as_str), Some("2"));
+
+        // Switching the active map invalidates the captured PostGIS dialog target.
+        h.state_mut().run("map.new", json!({"name": "Other"})).unwrap();
+        h.run_steps(3);
+        assert!(h.state().dialogs.list.is_empty());
+        assert!(h.state().dialogs.error.as_deref().is_some_and(|e| e.contains("project or map changed")), "{:?}", h.state().dialogs.error);
+        h.get_by_role_and_label(Role::Button, "Save").click();
+        h.run_steps(3);
+        assert_eq!(h.state().dialogs.open, Some("pgSave"));
+
+        // Reopen on the original map, then replace the target layer at the same map-local ID.
+        h.state_mut().run("map.activate", json!({"name": "Map"})).unwrap();
+        h.state_mut().run("layer.select", json!({"layer": lower})).unwrap();
+        h.state_mut().run("ui.dialog", json!({"name": "pgDiscard"})).unwrap();
+        h.run_steps(3);
+        assert_eq!(h.state().dialogs.list.first().map(String::as_str), Some("public.roads_lower"));
+        assert_eq!(h.state().dialogs.list.get(2).map(String::as_str), Some("2"));
+        // Remove the layer and add a new PostGIS layer reusing its ID (different instance).
+        let old_instance = h.state().session.map().layer(lower).unwrap().instance_id();
+        let pos = h.state().session.map().layers.iter().position(|l| l.id == lower).unwrap();
+        let mut replacement = h.state().session.map().layers[pos].clone();
+        replacement.postgis.as_mut().unwrap().origin.table = "public.roads_other".into();
+        let fresh = rustgis_engine::map::Layer::new(lower, replacement.dataset);
+        assert_ne!(fresh.instance_id(), old_instance);
+        let mut fresh = fresh;
+        fresh.postgis = replacement.postgis;
+        h.state_mut().session.map_mut().layers[pos] = fresh;
+        h.state_mut().session.revision += 1;
+        h.run_steps(3);
+        assert!(h.state().dialogs.list.is_empty());
+        assert!(h.state().dialogs.error.as_deref().is_some_and(|e| e.contains("no longer available")), "{:?}", h.state().dialogs.error);
+        h.get_by_role_and_label(Role::Button, "Discard").click();
+        h.run_steps(3);
+        assert_eq!(h.state().dialogs.open, Some("pgDiscard"));
+    }
+
+    /// Closing Add From Database clears any typed password (`b`), and closing Add Delimited Text
+    /// drops the held file (`csv`).
+    #[test]
+    fn closing_database_and_csv_dialogs_clears_transient_state() {
+        use egui::accesskit::Role;
+        use egui_kittest::kittest::Queryable;
+
+        let mut app = RustGisApp::with_sample();
+        app.run("ui.dialog", json!({"name": "addDatabase"})).unwrap();
+        app.dialogs.b = "ephemeral-secret".into();
+        let mut h = app_harness(app);
+        h.run_steps(3);
+        h.get_by_role_and_label(Role::Button, "Cancel").click();
+        h.run_steps(3);
+        assert_eq!(h.state().dialogs.open, None);
+        assert!(h.state().dialogs.b.is_empty(), "closing addDatabase must clear the password buffer");
+
+        let mut app = RustGisApp::with_sample();
+        open_csv(&mut app, "points.csv", CsvSource::Bytes(b"lon,lat\n10,50\n".to_vec())).unwrap();
+        assert!(app.dialogs.csv.is_some());
+        let mut h = app_harness(app);
+        h.run_steps(3);
+        h.get_by_role_and_label(Role::Button, "Cancel").click();
+        h.run_steps(3);
+        assert_eq!(h.state().dialogs.open, None);
+        assert!(h.state().dialogs.csv.is_none(), "closing addCsv must release the buffered file");
     }
 }
