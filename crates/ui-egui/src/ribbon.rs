@@ -4,6 +4,7 @@
 use egui::{Align2, CornerRadius, Rect, Sense, Stroke, Ui, pos2, vec2};
 use rustgis_engine::Tool;
 use rustgis_engine::data::GeometryType;
+use rustgis_engine::map::effects::ValueMask;
 use rustgis_engine::map::planets::EARTH_BASEMAP;
 use rustgis_engine::map::view::Weather;
 use rustgis_engine::map::{Basemap, RasterRenderer, Renderer, Resampling, Stretch};
@@ -1319,6 +1320,12 @@ fn project_group(app: &mut RustGisApp, ui: &mut Ui) {
     group(ui, "Project", |ui| {
         big(ui, app, "new_map", "New\nMap", "Add a new map to the project.", "map.new", Value::Null, false, false);
         big_menu(ui, app, "new_layout", "New\nLayout", "Add a page layout for printing and exporting the map.", |ui, app| {
+            // A publication layout asked step by step: its size, style and texts too (#2850).
+            if ui.button(tl!("Layout Wizard…")).clicked() {
+                let _ = app.run("ui.dialog", json!({"name": "publicationWizard"}));
+                ui.close();
+            }
+            ui.separator();
             for (id, label, w, h) in rustgis_engine::map::layout::PAGES {
                 if ui.button(page_label(label, *w, *h)).clicked() {
                     let _ = app.run("layout.new", json!({"page": id}));
@@ -1349,12 +1356,6 @@ fn project_group(app: &mut RustGisApp, ui: &mut Ui) {
                         publication_layout(app, profile, None);
                         ui.close();
                     }
-                }
-                // The same layout asked step by step: its texts and accent too (#2850).
-                ui.separator();
-                if ui.button(tl!("Publication Layout Wizard…")).clicked() {
-                    let _ = app.run("ui.dialog", json!({"name": "publicationWizard"}));
-                    ui.close();
                 }
             });
             ui.separator();
@@ -2800,14 +2801,32 @@ fn extension_groups(app: &mut RustGisApp, ui: &mut Ui, id: &str) {
     }
 }
 
-/// The Publish tab: the open layout's groups first, then reports, presentations, export and
-/// sharing.
+/// The Publish tab: the open layout's groups first, then the Layout Wizard, reports,
+/// presentations, export and sharing.
 fn publish_tab(app: &mut RustGisApp, ui: &mut Ui) {
     layout_groups(app, ui);
+    new_publication_group(app, ui);
     report_group(app, ui);
     presentation_group(app, ui);
     share_groups(app, ui);
     thumbnail_group(app, ui);
+}
+
+/// The Layout Wizard, ahead of the reports so it is in reach without scrolling (#3115).
+fn new_publication_group(app: &mut RustGisApp, ui: &mut Ui) {
+    group(ui, "New", |ui| {
+        big(
+            ui,
+            app,
+            "new_layout",
+            "Layout\nWizard…",
+            "Make a publication sheet or figure of the map view, asked step by step.",
+            "ui.dialog",
+            json!({"name": "publicationWizard"}),
+            false,
+            false,
+        );
+    });
 }
 
 /// The layer selected in Layers.
@@ -3607,6 +3626,12 @@ fn layout_groups(app: &mut RustGisApp, ui: &mut Ui) {
                     ui.close();
                 }
             });
+        });
+        col(ui, |ui| {
+            let desc = "Add a raster's profile beside the map frame, along one of its section lines.";
+            if small(ui, app, "layout_profile", "Profile", desc, "ui.menu", Value::Null, false).clicked() {
+                add(app, json!({"kind": "profile"}));
+            }
         });
     });
     group(ui, "Shapes", |ui| {
@@ -4500,12 +4525,14 @@ pub(crate) fn mask_choices(app: &RustGisApp, layer: &rustgis_engine::map::Layer)
         .collect()
 }
 
-/// The polygon layers that could mask `layer`.
+/// The polygon layers that could mask `layer`, and a raster's values (#3147).
 fn mask_menu(ui: &mut Ui, app: &mut RustGisApp, layer: &rustgis_engine::map::Layer) {
     let polys = mask_choices(app, layer);
     let cur = layer.mask.clone();
-    small_menu(ui, app, "polygon_layer", "Masking", "Show the layer only inside another layer's polygons.", move |ui, app| {
-        if ui.radio(cur.is_none(), tl!("No mask")).clicked() {
+    let unmasked = cur.is_none() && layer.raster_mask.is_none();
+    let desc = "Show the layer only inside another layer's polygons, or where a raster's values are in a range.";
+    small_form_menu(ui, app, "polygon_layer", "Masking", desc, |ui, app| {
+        if ui.radio(unmasked, tl!("No mask")).clicked() {
             let _ = app.run("layer.mask", json!({"mask": null}));
             ui.close();
         }
@@ -4515,7 +4542,101 @@ fn mask_menu(ui: &mut Ui, app: &mut RustGisApp, layer: &rustgis_engine::map::Lay
                 ui.close();
             }
         }
+        ui.separator();
+        raster_mask_form(ui, app, layer);
     });
+}
+
+/// The raster mask being set in [`raster_mask_form`]: the raster, the ends (blank for an open
+/// one) and the feather as typed, and whether the layer shows outside the range.
+#[derive(Clone, Default)]
+struct RasterMaskForm {
+    raster: String,
+    min: String,
+    max: String,
+    feather: String,
+    outside: bool,
+}
+
+impl RasterMaskForm {
+    /// The form for a layer's raster mask `mask`, or for a new one on `raster`.
+    fn of(mask: Option<&ValueMask>, raster: &str) -> RasterMaskForm {
+        match mask {
+            Some(m) => RasterMaskForm {
+                raster: m.raster.clone(),
+                min: m.min.map(|v| v.to_string()).unwrap_or_default(),
+                max: m.max.map(|v| v.to_string()).unwrap_or_default(),
+                feather: m.feather.to_string(),
+                outside: !m.inside,
+            },
+            None => RasterMaskForm { raster: raster.to_string(), feather: "0".into(), ..RasterMaskForm::default() },
+        }
+    }
+}
+
+/// Where [`raster_mask_form`] keeps the draft of layer `layer` on map `map` (its
+/// `instance_id`): a layer's id is its map's own, so another map's layer of that id has its own.
+fn raster_mask_form_id(map: u64, layer: u32) -> egui::Id {
+    egui::Id::unique(("raster_mask_form", map, layer))
+}
+
+/// The form [`raster_mask_form`] shows, with the layer's mask it started from: the one `kept`
+/// from the last frame while the layer's raster mask `mask` is still that one, else one from
+/// `mask` (or a new one on `raster`), so an undo or another command shows in it.
+fn raster_mask_draft(
+    kept: Option<(RasterMaskForm, Option<ValueMask>)>,
+    mask: Option<&ValueMask>,
+    raster: &str,
+) -> (RasterMaskForm, Option<ValueMask>) {
+    match kept {
+        Some((form, started)) if started.as_ref() == mask => (form, started),
+        _ => (RasterMaskForm::of(mask, raster), mask.cloned()),
+    }
+}
+
+/// Masks `layer` by a raster's values (`layer.mask` with a range, #3147): the raster, the range
+/// (either end left blank), the feather in the raster's units and whether it shows outside. It
+/// starts from the layer's raster mask; the command says what it refuses. The ribbon's Masking
+/// menu and the Layer Properties pane show the same form.
+pub(crate) fn raster_mask_form(ui: &mut Ui, app: &mut RustGisApp, layer: &rustgis_engine::map::Layer) {
+    let rasters: Vec<String> =
+        app.session.map().layers.iter().filter(|l| l.id != layer.id && l.is_raster()).map(|l| l.name.clone()).collect();
+    if rasters.is_empty() {
+        ui.label(egui::RichText::new(tl!("Add a raster to mask by its values.")).small().weak());
+        return;
+    }
+    let id = raster_mask_form_id(app.session.map().instance_id(), layer.id);
+    let kept = ui.data(|d| d.get_temp::<(RasterMaskForm, Option<ValueMask>)>(id));
+    let (mut f, started) = raster_mask_draft(kept, layer.raster_mask.as_ref(), &rasters[0]);
+    ui.label(egui::RichText::new(tl!("Where a raster's values are in a range:")).small().weak());
+    egui::Grid::new(("raster_mask_grid", layer.id)).num_columns(2).show(ui, |ui| {
+        let label = ui.label(tl!("Raster"));
+        egui::ComboBox::from_id_salt(("raster_mask_raster", layer.id))
+            .selected_text(f.raster.as_str())
+            .show_ui(ui, |ui| {
+                for r in &rasters {
+                    ui.selectable_value(&mut f.raster, r.clone(), r.as_str());
+                }
+            })
+            .response
+            .labelled_by(label.id);
+        ui.end_row();
+        for (name, text, hint) in [("Min", &mut f.min, "open"), ("Max", &mut f.max, "open"), ("Feather", &mut f.feather, "0")] {
+            let label = ui.label(tl!(name));
+            ui.add(egui::TextEdit::singleline(text).hint_text(tl!(hint)).desired_width(80.0)).labelled_by(label.id);
+            ui.end_row();
+        }
+    });
+    ui.checkbox(&mut f.outside, tl!("Show it outside the range"))
+        .on_hover_text(tl!("Past an end, the layer fades in or out over the feather, in the raster's units."));
+    if ui.button(tl!("Mask by Values")).clicked() {
+        let end = |t: &str| if t.trim().is_empty() { Value::Null } else { json!(t.trim()) };
+        let range = json!({"raster": f.raster, "min": end(&f.min), "max": end(&f.max), "inside": !f.outside, "feather": end(&f.feather)});
+        if app.run("layer.mask", json!({"layer": layer.id, "mask": range})).is_ok() {
+            ui.close();
+        }
+    }
+    ui.data_mut(|d| d.insert_temp(id, (f, started)));
 }
 
 /// Masking, display filters, aggregation and extrusion for feature layers.
@@ -5860,6 +5981,23 @@ fn language_menu(app: &mut RustGisApp, ui: &mut Ui) {
 
 #[cfg(test)]
 mod tests {
+    /// The raster mask form keeps what is typed while the layer's mask stays as it was, and starts
+    /// again from the mask when an undo or another command changes it (#3147).
+    #[test]
+    fn the_raster_mask_form_starts_again_when_the_layers_mask_changes() {
+        // Layer ids are a map's own: the same id on two maps keeps two drafts.
+        assert_ne!(super::raster_mask_form_id(1, 7), super::raster_mask_form_id(2, 7));
+        assert_ne!(super::raster_mask_form_id(1, 7), super::raster_mask_form_id(1, 8));
+        let m = |min| ValueMask { raster: "Slope".into(), min: Some(min), max: None, inside: true, feather: 5.0 };
+        let (mut typed, started) = raster_mask_draft(None, Some(&m(25.0)), "Slope");
+        assert_eq!((typed.min.as_str(), typed.feather.as_str()), ("25", "5"));
+        typed.min = "40".into();
+        let kept = Some((typed, started));
+        assert_eq!(raster_mask_draft(kept.clone(), Some(&m(25.0)), "Slope").0.min, "40");
+        assert_eq!(raster_mask_draft(kept.clone(), Some(&m(30.0)), "Slope").0.min, "30");
+        assert_eq!(raster_mask_draft(kept, None, "Slope").0.min, "");
+    }
+
     use super::*;
     use egui_kittest::kittest::Queryable;
 
@@ -7080,10 +7218,11 @@ mod tests {
         assert!(l.elements.iter().all(|e| e.name != "Panel Box" && e.name != "Title"), "a figure, its title left to the caption");
     }
 
-    /// New Layout › Publication Layout › Publication Layout Wizard… opens the wizard and closes
-    /// the menu, with nothing made yet (#2850).
+    /// New Layout › Layout Wizard…, the menu's first row (#3115) and no longer in the
+    /// Publication Layout submenu, opens the wizard and closes the menu, with nothing made yet
+    /// (#2850).
     #[test]
-    fn the_publication_menu_opens_the_wizard() {
+    fn the_new_layout_menu_opens_the_wizard() {
         let mut fonts = false;
         let mut h = egui_kittest::Harness::builder().with_size(vec2(1600.0, 1000.0)).build_ui_state(
             move |ui, app: &mut RustGisApp| {
@@ -7102,12 +7241,34 @@ mod tests {
         h.run();
         h.get_by_label("Publication Layout").hover();
         h.run();
-        h.get_by_label("Publication Layout Wizard…").click();
+        // One row, the submenu open or not, above the first page size.
+        let wizard = h.get_by_label("Layout Wizard…").rect();
+        let (_, first, w, height) = rustgis_engine::map::layout::PAGES[0];
+        let page = h.query_all_by_label(&page_label(first, w, height)).next().expect("the page sizes").rect();
+        assert!(wizard.max.y <= page.min.y, "the wizard at {wizard:?}, the first page size at {page:?}");
+        h.get_by_label("Layout Wizard…").click();
         h.run();
         assert_eq!(h.state().dialogs.open, Some("publicationWizard"));
         assert!(h.state().dialogs.publication.is_some());
         assert_eq!(h.state().session.project.layouts.len(), before, "nothing made yet");
-        assert!(h.query_by_label("Publication Layout Wizard…").is_none(), "the menu closed");
+        assert!(h.query_by_label("Layout Wizard…").is_none(), "the menu closed");
+    }
+
+    /// Publish › New › Layout Wizard… comes before the reports, so it needs no scrolling with no
+    /// layout open, and opens the wizard, with nothing made yet (#3115).
+    #[test]
+    fn the_publish_tab_opens_the_wizard() {
+        let mut h = tab_harness(cities(), publish_tab);
+        let before = h.state().session.project.layouts.len();
+        let wizard = h.get_by_label("Layout Wizard…").rect();
+        let report = h.get_by_label("New Report").rect();
+        assert!(wizard.max.x <= report.min.x, "the wizard at {wizard:?}, New Report at {report:?}");
+        assert!(wizard.max.x <= 1366.0, "the wizard at {wizard:?}, past a 1366 px window");
+        h.get_by_label("Layout Wizard…").click();
+        h.run();
+        assert_eq!(h.state().dialogs.open, Some("publicationWizard"));
+        assert!(h.state().dialogs.publication.is_some());
+        assert_eq!(h.state().session.project.layouts.len(), before, "nothing made yet");
     }
 
     /// A submenu of short rows (a sheet's styles) opens at least SUBMENU_MIN_W wide, not as a

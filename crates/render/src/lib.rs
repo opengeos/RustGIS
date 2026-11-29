@@ -32,6 +32,7 @@ mod native_tiles;
 mod pattern_fill;
 pub mod pdf;
 mod picture;
+pub mod png;
 mod point_marks;
 pub mod post;
 mod raster;
@@ -42,13 +43,19 @@ mod square_labels;
 mod stroke_paths;
 pub mod svg;
 pub mod terrain;
+/// Test rasters, for this crate's tests and, with the `testing` feature, those over it.
+#[cfg(any(test, feature = "testing"))]
+pub mod testing;
 mod text;
+mod value_mask;
 pub use text::CALLOUT_WIDTH;
 mod frame_cache;
 mod layer_meshes;
+mod tile_errors;
 pub mod tile_mesh;
 mod tiles;
 pub mod vector;
+pub use tile_errors::{tile_error_kind, tile_error_notices};
 pub use tiles::{Live, live as live_tiles};
 
 pub use rustgis_tiles;
@@ -394,6 +401,7 @@ use std::sync::OnceLock;
 
 pub use block::{FlatWalls, flat_walls};
 pub(crate) use canvas::Canvas;
+use rustgis_data::capped::Limit;
 use rustgis_data::query::Env;
 use rustgis_data::{Dataset, Geometry, GeometryType};
 use rustgis_geom::{Coord, Extent, extent_to_merc, lonlat_to_merc};
@@ -558,11 +566,14 @@ pub struct Rendered {
     pub tiles_pending: bool,
     /// Streamed layers are still reading the view: drawing again later shows them.
     pub data_pending: bool,
-    /// Tile layers that couldn't be drawn, and why.
+    /// Layers that couldn't be drawn in full, or whose server has none of their tiles in view, and why.
     pub tile_errors: Vec<String>,
+    /// Those of `tile_errors` that say a layer's server has none of its tiles in view: a view drawn
+    /// in parts says one only when every part does.
+    pub absent: Vec<String>,
     /// Raster layers read in place drawn from less than the view needs (a coarser level, tiles
-    /// they couldn't read), by id, their errors among `tile_errors`: an export refuses them.
-    pub partial: Vec<u32>,
+    /// they couldn't read), by id, each with its error (also in `tile_errors`): an export refuses them.
+    pub partial: Vec<(u32, String)>,
     /// Raster layers read in place whose tiles are still on their way, by id: drawn again as
     /// they land; an export that can't wait refuses them.
     pub pending_in_place: Vec<u32>,
@@ -2093,6 +2104,11 @@ pub(crate) fn picture_marker(
     !image || picture::draw_marker(pm, p, width, t, opacity)
 }
 
+/// Picture marker `p`'s height for its width; `None` where it is drawn as a circle.
+pub(crate) fn picture_marker_height(p: rustgis_map::Picture) -> Option<f32> {
+    picture::marker_aspect(p)
+}
+
 /// How far a `marker` reaches from its centre, in its sizes: a shape (a star's points) 0.6, a
 /// character as far as its outline does.
 pub(crate) fn marker_reach(marker: Marker) -> f32 {
@@ -2903,7 +2919,8 @@ fn render_tilted(
     let mut kept: Vec<(View, (f64, f64), Pixmap)> = Vec::new();
     let last = bands_of.len().saturating_sub(1);
     let (mut attribution, mut tiles_pending, mut tile_errors) = (Vec::<String>::new(), false, Vec::<String>::new());
-    let (mut partial, mut pending_in_place) = (Vec::<u32>::new(), Vec::<u32>::new());
+    let (mut partial, mut pending_in_place) = (Vec::<(u32, String)>::new(), Vec::<u32>::new());
+    let mut absences = tile_errors::Bands::default();
     for (i, b) in bands_of.into_iter().enumerate() {
         // A stopped frame (see `cancel`) draws no further band, nor its drape or warp.
         if cancel::requested() {
@@ -2932,6 +2949,7 @@ fn render_tilted(
                 return None;
             }
             // Preserve the upstream best-effort band path for ordinary providers.
+            absences.unknown();
             continue;
         };
         for a in r.attribution {
@@ -2939,14 +2957,15 @@ fn render_tilted(
                 attribution.push(a);
             }
         }
-        for e in r.tile_errors {
+        absences.band(&r.absent);
+        for e in r.tile_errors.into_iter().filter(|e| !r.absent.contains(e)) {
             if !tile_errors.contains(&e) {
                 tile_errors.push(e);
             }
         }
-        for id in r.partial {
-            if !partial.contains(&id) {
-                partial.push(id);
+        for (id, why) in r.partial {
+            if !partial.iter().any(|(had, _)| *had == id) {
+                partial.push((id, why));
             }
         }
         for id in r.pending_in_place {
@@ -2989,6 +3008,8 @@ fn render_tilted(
         }
     }
     let unplaced = if map.label_display.show_unplaced { placed.unplaced } else { Vec::new() };
+    let absent = absences.finish();
+    tile_errors.extend(absent.iter().cloned());
     Some(Rendered {
         pixmap: pm.into_pixmap(),
         labels: placed.labels,
@@ -2997,6 +3018,7 @@ fn render_tilted(
         tiles_pending,
         data_pending,
         tile_errors,
+        absent,
         partial,
         pending_in_place,
         recorded: None,
@@ -3477,9 +3499,19 @@ fn gpu_turned(
     let mut candidates = Vec::new();
     let (mut cmds, mut clips) = (Vec::new(), Vec::new());
     let (mut attribution, mut tiles_pending, mut tile_errors, mut clear) = (Vec::<String>::new(), false, Vec::<String>::new(), [0.0; 4]);
-    let (mut partial, mut pending_in_place) = (Vec::<u32>::new(), Vec::<u32>::new());
+    let (mut partial, mut pending_in_place) = (Vec::<(u32, String)>::new(), Vec::<u32>::new());
+    // No band says a layer has no tile in view: a map with tile layers isn't drawn here
+    // (`gpu_may_turn`).
+    let absent = Vec::new();
     let mut plain = true;
     let last = bands.len().saturating_sub(1);
+    // Each band's frame cuts its layers into tiles of its own ground, the bands sharing the
+    // scene's budget (`GpuBand`).
+    let _held = GpuBandHeld::hold();
+    // The bands are one scene: what each takes of the kept meshes stays kept while the later
+    // ones keep theirs (`layer_meshes`).
+    let _mesh_scene = layer_meshes::Scene::begin();
+    let mut meshed = 0usize;
     for (i, b) in bands.iter().enumerate() {
         // A stopped frame (see `cancel`) draws no further band, nor falls back to the CPU.
         if cancel::requested() {
@@ -3487,9 +3519,14 @@ fn gpu_turned(
             return None;
         }
         let v = band_view(view, b);
-        let Some(RenderOutput::Gpu(scene)) =
-            render_frame(map, &v, full_res_rasters, Backend::Gpu, Labels::Tilted(view, &mut candidates), false, failed_source, env)
-        else {
+        let scale = view.camera.res / b.camera.res;
+        let grow = (scale * b.depth.1).max(1.0);
+        let spread = scale * b.depth_per_unit;
+        let (grow, spread) = if grow.is_finite() && spread.is_finite() { (grow, spread) } else { (f64::MAX, f64::MAX) };
+        GPU_BAND.with(|g| g.set(Some(GpuBand { band: *b, slot: i, grow, spread, meshed })));
+        let frame = render_frame(map, &v, full_res_rasters, Backend::Gpu, Labels::Tilted(view, &mut candidates), false, failed_source, env);
+        meshed = GPU_BAND.with(|g| g.take()).map_or(meshed, |g| g.meshed);
+        let Some(RenderOutput::Gpu(scene)) = frame else {
             if cancel::requested() {
                 map.label_lock = lock;
                 return None;
@@ -3503,22 +3540,9 @@ fn gpu_turned(
         }
         clear = scene.clear;
         // A long band is drawn at a lower pixel density (`band_view`): its strokes and markers,
-        // sized in its pixels, are brought to the view's.
-        let k = (view.pixels_per_point / v.pixels_per_point.max(1e-9)) as f32;
-        let mut scene = scene;
-        if (k - 1.0).abs() > 1e-6 {
-            for c in &mut scene.cmds {
-                match c {
-                    DrawCmd::Mesh { vertices, .. } => std::sync::Arc::make_mut(vertices).iter_mut().for_each(|v| v.stroke_px *= k),
-                    DrawCmd::Points { instances, .. } => std::sync::Arc::make_mut(instances).iter_mut().for_each(|p| p.radius_px *= k),
-                    DrawCmd::Image { .. }
-                    | DrawCmd::Extrusion { .. }
-                    | DrawCmd::Tiles { .. }
-                    | DrawCmd::LiveTiles { .. }
-                    | DrawCmd::TileMeshes { .. } => {}
-                }
-            }
-        }
+        // sized in its pixels, are brought to the view's as they are drawn (`CmdClip::px`).
+        let px = (view.pixels_per_point / v.pixels_per_point.max(1e-9)) as f32;
+        let px = if px.is_finite() && px > 0.0 { px } else { 1.0 };
         for a in scene.attribution {
             if !attribution.contains(&a) {
                 attribution.push(a);
@@ -3529,9 +3553,9 @@ fn gpu_turned(
                 tile_errors.push(e);
             }
         }
-        for id in scene.partial {
-            if !partial.contains(&id) {
-                partial.push(id);
+        for (id, why) in scene.partial {
+            if !partial.iter().any(|(had, _)| *had == id) {
+                partial.push((id, why));
             }
         }
         for id in scene.pending_in_place {
@@ -3544,11 +3568,13 @@ fn gpu_turned(
         // falls between them.
         let near = if i == 0 { 0.0 } else { b.depth.0 as f32 };
         let far = if i == last { f32::MAX } else { b.depth.1 as f32 };
-        let clip = CmdClip { depth: [near, far], upright: false };
+        let clip = CmdClip { depth: [near, far], px, ..CmdClip::ALL };
         clips.extend(std::iter::repeat_n(clip, scene.cmds.len()));
         cmds.extend(scene.cmds);
     }
     map.label_lock = lock;
+    #[cfg(test)]
+    TILTED_MESHED.set(Some(meshed));
     // A frame stopped during its last band goes no further (see `cancel`).
     if cancel::requested() {
         return None;
@@ -3586,6 +3612,7 @@ fn gpu_turned(
         tiles_pending,
         data_pending,
         tile_errors,
+        absent,
         partial,
         pending_in_place,
         tilt,
@@ -3663,6 +3690,7 @@ pub fn gpu_may_turn(map: &Map, view: &View) -> bool {
             && l.opacity() >= 0.999
             && !faded.contains_key(&l.id)
             && l.mask.is_none()
+            && l.raster_mask.is_none()
             && l.blend == rustgis_map::effects::Blend::Normal
             && map.swipe.is_none_or(|(id, _)| id != l.id)
             && l.aggregation.is_none()
@@ -3984,6 +4012,7 @@ fn stands_up(map: &Map, layer: &rustgis_map::Layer) -> bool {
         && layer.aggregation.is_none()
         && !layer.graphics
         && layer.mask.is_none()
+        && layer.raster_mask.is_none()
         && layer.blend == rustgis_map::effects::Blend::Normal
         && map.swipe.is_none_or(|(id, _)| id != layer.id)
         // Marks and turned markers stay on the ground, drawn as the flat map draws them.
@@ -4541,6 +4570,52 @@ thread_local! {
     static BAND_WATER: std::cell::RefCell<Option<Option<std::sync::Arc<terrain::Water>>>> = const { std::cell::RefCell::new(None) };
 }
 
+/// The band of a tilted view a GPU frame is drawn for ([`gpu_turned`]), so the frame cuts its
+/// layers into tiles of that band's ground ([`mesh_tiles::Tiling::band`]).
+#[derive(Clone, Copy)]
+struct GpuBand {
+    band: rustgis_map::camera::Band,
+    /// Which of the view's bands it is, nearest first: its layers' meshes are kept for the next
+    /// frame's band in the same place ([`layer_meshes::BandMade`]).
+    slot: usize,
+    /// How many times as wide as tessellated the shader draws a stroke at the band's far edge:
+    /// it widens strokes by their depth (`vs_mesh`), from the tilted view's scale, while the band
+    /// tessellates them at its own (that of its near edge, or coarser).
+    grow: f64,
+    /// And how much more past the far edge, per map unit there and per map unit a stroke reaches
+    /// as tessellated ([`mesh_tiles::Tiling::spread`]).
+    spread: f64,
+    /// The mesh vertices the bands before it took of the scene's budget ([`mesh::layer_room`]):
+    /// the bands are one scene. The frame adds its own.
+    meshed: usize,
+}
+
+thread_local! {
+    /// The band a GPU frame of a tilted view is being drawn for ([`GpuBand`]); `None` for any
+    /// other frame.
+    static GPU_BAND: std::cell::Cell<Option<GpuBand>> = const { std::cell::Cell::new(None) };
+    /// The mesh vertices the last tilted GPU scene's bands took together.
+    #[cfg(test)]
+    static TILTED_MESHED: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+}
+
+/// Holds [`GPU_BAND`] while a tilted view's bands are drawn on the GPU, and puts back what was
+/// there when dropped (also when a band panics).
+struct GpuBandHeld(Option<GpuBand>);
+
+impl GpuBandHeld {
+    fn hold() -> GpuBandHeld {
+        GpuBandHeld(GPU_BAND.with(|b| b.take()))
+    }
+}
+
+impl Drop for GpuBandHeld {
+    fn drop(&mut self) {
+        let kept = self.0.take();
+        GPU_BAND.with(|b| b.set(kept));
+    }
+}
+
 /// Holds [`BAND_WATER`] while a tilted view's bands are drawn, and puts back what was there when
 /// dropped (also when a band panics).
 struct BandWater(Option<Option<std::sync::Arc<terrain::Water>>>);
@@ -4688,7 +4763,10 @@ fn keeps_pictures(map: &Map, view: &View) -> bool {
         && !map.projection.is_globe()
         && map.swipe.is_none()
         && map.view.terrain.as_ref().is_none_or(|t| t.water.is_none())
-        && map.layers.iter().all(|l| l.mask.is_none() && l.labels.in_order().all(|c| c.square_to.is_none() && c.guide.is_none()))
+        && map
+            .layers
+            .iter()
+            .all(|l| l.mask.is_none() && l.raster_mask.is_none() && l.labels.in_order().all(|c| c.square_to.is_none() && c.guide.is_none()))
 }
 
 /// Draws one north-up frame. `labels_to` says where its labels go: a turned or tilted view the
@@ -4770,20 +4848,25 @@ fn render_frame(
     };
     // GPU meshes reach further (`GPU_CULL_MARGIN`), so the camera fast path can move them.
     let mesh_cull = cull_extent(view, GPU_CULL_MARGIN);
-    // A tilted view widens a far stroke past a tile's reach (the shader scales it by depth), so
-    // it keeps one mesh a layer; a flat one cuts its layers into tiles of the cull. A tilted
-    // view's bands are drawn as flat views (their cameras look straight down) for the shader to
-    // tilt, so they're told apart by what their labels are for.
-    let tilted = view.camera.pitch != 0.0 || matches!(labels_to, Labels::Tilted(..) | Labels::Shared);
+    // A flat view cuts its layers into tiles of the cull. A tilted view's bands are drawn as flat
+    // views (their cameras look straight down) for the shader to tilt, so they're told apart by
+    // what their labels are for. A GPU band (`gpu_turned`) is cut into tiles of its own ground,
+    // its strokes' reach grown by their depth, which the shader widens them by (`GpuBand`); a
+    // view drawn tilted whole, or a drape's band, keeps one mesh a layer.
+    let band = if gpu && matches!(labels_to, Labels::Tilted(..)) { GPU_BAND.with(std::cell::Cell::get) } else { None };
+    let tilted =
+        view.camera.pitch != 0.0 || matches!(labels_to, Labels::Shared) || (matches!(labels_to, Labels::Tilted(..)) && band.is_none());
     let mesh_tiled = (!tilted).then_some(&mesh_cull);
     let mesh_visible = |e: &Extent| match &globe {
         Some(g) => g.may_see(e),
         None => e.intersects(&mesh_cull),
     };
-    // A screen scene keeps each layer's mesh for the next of the same view, and takes those still
-    // standing (see `layer_meshes`): the map's projection, which the meshes are in, when it does.
+    // A screen scene, or a tilted view's band, keeps each layer's mesh for the next of the same
+    // view, and takes those still standing (see `layer_meshes`): the map's projection, which the
+    // meshes are in, when it does.
     layer_meshes::let_go();
-    let mesh_projection = (gpu && !full_res_rasters && matches!(labels_to, Labels::Own)).then(|| map.projection.clone());
+    let mesh_projection =
+        (gpu && !full_res_rasters && (matches!(labels_to, Labels::Own) || band.is_some())).then(|| map.projection.clone());
     // The meshes this scene takes and keeps stay kept while it is drawn.
     let _mesh_scene = mesh_projection.is_some().then(layer_meshes::Scene::begin);
     // Bottom first; a higher depth priority draws later (on top) whatever the order.
@@ -4867,7 +4950,8 @@ fn render_frame(
     // The GPU scene's mesh vertices so far, against its budget: a layer may take more than its
     // own limit only from what is left (`mesh::layer_room`).
     let scene_budget = if backend.is_gpu() { mesh::scene_vertices() } else { 0 };
-    let mut scene_meshed = 0usize;
+    // A tilted view's band adds to what the bands before took: they are one scene.
+    let mut scene_meshed = band.map_or(0, |b| b.meshed);
     // The pictures flushed so far, as the CPU fallback counts them (see `Runs`).
     let mut runs = Runs::default();
     // The see-through layers drawn as pictures of their own so far (see `GPU_ALONE`); none unless
@@ -5137,8 +5221,9 @@ fn render_frame(
     }
     let tokens = rustgis_map::graphics::TokenValues::of(map, scale);
     let n_layers = map.layers.len();
-    // Masks: layers shown only inside another layer's polygons, or left of the swipe divider.
-    let masks = layer_masks(map, &ctx, w, h, &flat, &key, scale, failed_source)?;
+    // Masks: layers shown only inside another layer's polygons or where a raster's values say,
+    // or left of the swipe divider.
+    let masks = layer_masks(map, &ctx, w, h, &flat, &key, scale, full_res_rasters, failed_source)?;
     // The lines point labels are turned square to (#2263), on the screen.
     // Of those held in another system, the ids, noted read once a label is squared to them.
     let mut square_held = std::collections::HashMap::new();
@@ -5356,10 +5441,10 @@ fn render_frame(
                         Err(e) => {
                             let e = format!("{}: {e}", layer.name);
                             if !tile_out.errors.contains(&e) {
-                                tile_out.errors.push(e);
+                                tile_out.errors.push(e.clone());
                             }
-                            if !tile_out.partial.contains(&layer.id) {
-                                tile_out.partial.push(layer.id);
+                            if !tile_out.partial.iter().any(|(id, _)| *id == layer.id) {
+                                tile_out.partial.push((layer.id, e));
                             }
                         }
                     },
@@ -5510,14 +5595,17 @@ fn render_frame(
         let dirty_before = cpu_dirty;
         // Whether the layer drew anything (`gpu_own`: a picture of its own only then).
         let mut layer_drew = false;
-        let mut draw_chunk = |layer: &mut rustgis_map::Layer| -> rustgis_data::Result<()> {
+        let mut draw_chunk = |layer: &mut rustgis_map::Layer, row_offset: usize| -> rustgis_data::Result<()> {
             // A stopped frame draws no more of a layer or a streamed chunk (see `cancel`).
             if cancel::requested() {
                 return Ok(());
             }
+            let chunk_env = env.at_row_offset(row_offset);
+            let chunk_style_env = style_env.at_row_offset(row_offset);
+            let chunk_label_env = label_env.at_row_offset(row_offset);
             // The definition query and the display filters that apply at this scale (a feature draws
             // only if it matches all of them).
-            let mut rows = layer.drawn_rows_with(scale, env);
+            let mut rows = layer.drawn_rows_with(scale, &chunk_env);
             // View clipping: features entirely beyond the distance from the view's centre are left
             // out; one reaching into it (its box's nearest point within the distance) still draws.
             if let Some((centre, d)) = clip {
@@ -5558,7 +5646,7 @@ fn render_frame(
             // Everything below only reads the layer: borrow rather than copy its data each frame.
             let layer: &rustgis_map::Layer = layer;
             // Its symbol by expression, compiled once for the drawing (none: the layer's own).
-            let styler = layer.styler_with(style_env.clone());
+            let styler = layer.styler_with(chunk_style_env);
             // A label is named by its feature's id, not its row: a lock holds through edits that
             // move rows (#1046).
             let label_id = |row: usize| layer.dataset.features.get(row).map_or(row as u64, |f| f.id);
@@ -5657,6 +5745,7 @@ fn render_frame(
                         map_per_px,
                         ppp: ctx.ppp,
                         wireframe: ctx.wireframe,
+                        band: band.map(|b| layer_meshes::BandMade { slot: b.slot, grow: b.grow, spread: b.spread, ground: b.band.ground }),
                     };
                     Some((rustgis_map::look::LayerLook::of(layer)?, made))
                 });
@@ -5673,7 +5762,14 @@ fn render_frame(
                             _ => std::sync::Arc::from(Vec::new()),
                         };
                         let mut made_tiles = Vec::new();
-                        let tiling = mesh_tiled.map(|area| mesh_tiles::Tiling { area, kept: &kept_tiles, made: &mut made_tiles });
+                        let tiling = mesh_tiled.map(|area| mesh_tiles::Tiling {
+                            area,
+                            kept: &kept_tiles,
+                            made: &mut made_tiles,
+                            band: band.as_ref().map(|b| &b.band),
+                            grow: band.map_or(1.0, |b| b.grow),
+                            spread: band.map_or(0.0, |b| b.spread),
+                        });
                         let collected = mesh::collect_layer(
                             &mut cmds,
                             layer,
@@ -5698,6 +5794,9 @@ fn render_frame(
                 // room); one lyon refused leaves the room to the batches after it.
                 if let Ok(used) = collected {
                     scene_meshed = scene_meshed.saturating_add(used);
+                    if let Some(b) = band {
+                        GPU_BAND.with(|g| g.set(Some(GpuBand { meshed: scene_meshed, ..b })));
+                    }
                 }
                 mesh_room = match collected {
                     Ok(used) => mesh_room.saturating_sub(used),
@@ -6039,7 +6138,7 @@ fn render_frame(
             // shown, in range and on a field the layer has (#618) or by a text expression. Its
             // expressions are compiled once for the drawing.
             let label_exprs: Vec<Option<rustgis_map::label_by::LabelExprs>> = if labels.enabled && !display.paused {
-                labels.in_order().map(|c| rustgis_map::label_by::LabelExprs::with_env(&c.by, ds_ptr, label_env.clone())).collect()
+                labels.in_order().map(|c| rustgis_map::label_by::LabelExprs::with_env(&c.by, ds_ptr, chunk_label_env.clone())).collect()
             } else {
                 Vec::new()
             };
@@ -6067,7 +6166,7 @@ fn render_frame(
                 // `render_frame`'s contract) waits for the font index; a frame on screen doesn't.
                 let find = if full_res_rasters { families::find } else { families::find_ready };
                 let class_fonts: Vec<Option<u16>> = labels.in_order().map(|c| c.font.as_deref().and_then(find)).collect();
-                let classes = rustgis_map::LabelMatcher::with_env(labels, ds_ptr, label_env.clone());
+                let classes = rustgis_map::LabelMatcher::with_env(labels, ds_ptr, chunk_label_env);
                 // Whether a class labels lines along them: those take the stretch of a line in
                 // view, wherever its label point is.
                 let along_line = |placement: LabelPlacement, g: &Geometry| placement.along_line() && matches!(g, Geometry::Line(_));
@@ -6092,6 +6191,13 @@ fn render_frame(
                     .fold(0.0, f32::max);
                 let offset_reach = f64::from(offset_reach.max(locked_reach));
                 let (vw, vh) = (ctx.view.width, ctx.view.height);
+                // Whether a class's polygon labels go to a place inside (#3268): in view too
+                // when their label point isn't (#3276).
+                let goes_inside = |class: &rustgis_map::LabelClass, g: &Geometry| {
+                    class.other_positions && class.places_inside_polygons() && matches!(g, Geometry::Polygon(_))
+                };
+                let any_inside =
+                    labels.in_order().zip(&label_fields).any(|(c, f)| f.is_some() && c.other_positions && c.places_inside_polygons());
                 // Labels moved by hand (the Move Label tool): any class's, its feature known by
                 // its id. Where one was put is in view or not whatever its feature's place.
                 let any_moved = labels.in_order().zip(&label_fields).any(|(c, f)| f.is_some() && !c.moved.is_empty());
@@ -6120,7 +6226,8 @@ fn render_frame(
                     } else {
                         None
                     };
-                    let line_in_view = || globe.is_some() || ctx.cull.intersects(&extents.get(row).copied().unwrap_or_else(|| g.extent()));
+                    let extent_in_view =
+                        || globe.is_some() || ctx.cull.intersects(&extents.get(row).copied().unwrap_or_else(|| g.extent()));
                     let fid = layer.dataset.features.get(row).map(|f| f.id);
                     // (Its class's clause read only for a feature with a label moved.)
                     let moved_here = || {
@@ -6128,7 +6235,13 @@ fn render_frame(
                             && fid.is_some_and(|id| labels.in_order().any(|c| c.moved_to(id).is_some()))
                             && classes.classes_of(ds_ptr, row).any(|(_, c)| moved_to(c, fid).is_some())
                     };
-                    if point.is_none() && !(any_along && matches!(g, Geometry::Line(_)) && line_in_view()) && !moved_here() {
+                    // (A polygon with its label point behind the globe is behind it too.)
+                    let reaches_view = || {
+                        ((any_along && matches!(g, Geometry::Line(_)))
+                            || (any_inside && globe.is_none() && matches!(g, Geometry::Polygon(_))))
+                            && extent_in_view()
+                    };
+                    if point.is_none() && !reaches_view() && !moved_here() {
                         continue;
                     }
                     let is_point = g.kind() == GeometryType::Point;
@@ -6155,12 +6268,12 @@ fn render_frame(
                         }
                         // Moved by hand: one label, upright, where it was put.
                         let moved = if any_moved { moved_to(class, fid) } else { None };
-                        if point.is_none() && moved.is_none() && !along_line(class.placement, g) {
+                        if point.is_none() && moved.is_none() && !along_line(class.placement, g) && !goes_inside(class, g) {
                             continue;
                         }
                         // Its feature's place, for a callout's line back to it: off the screen too
                         // when the label was moved into view.
-                        let anchor = point.or_else(|| moved.and_then(|_| ctx.screen(c)));
+                        let mut anchor = point.or_else(|| moved.and_then(|_| ctx.screen(c)));
                         // (Along a line, the label is put on its stretch in view below.)
                         let (x, y) = point.unwrap_or_default();
                         let Some(fi) = label_fields.get(ci).copied().flatten() else { continue };
@@ -6213,15 +6326,17 @@ fn render_frame(
                         let (bw, bh) = (text::spaced_block_width(&text, csize, face, class.spacing), text::block_height(&text, csize));
                         // Where a placement puts it, moved as its class says (points, as the
                         // text's size), unless along a line.
-                        let place = |p: LabelPlacement| {
+                        let place_at = |(x, y): (f32, f32), p: LabelPlacement| {
                             let (dx, dy) = p.offset(bw, bh, marker, is_point);
                             let (dx, dy) = ((dx + class.offset[0] * 1.33) * label_factor, (dy + class.offset[1] * 1.33) * label_factor);
-                            (x as f32 + dx, y as f32 + dy)
+                            (x + dx, y + dy)
                         };
+                        let place = |p: LabelPlacement| place_at((x as f32, y as f32), p);
                         // Where it goes, each with its repeat's index: by its feature (0), or along
                         // a line at its middle and, repeated, every so far either side.
                         let mut places: Vec<(usize, f32, f32, Option<f32>, Vec<LabelGlyph>)> = Vec::new();
                         let mut curves = None;
+                        // (A polygon's too: its label point, after its pole.)
                         let mut line_alternatives = Vec::new();
                         let mut line_places = None;
                         // Turned square to a line: no other places round its point.
@@ -6561,7 +6676,86 @@ fn render_frame(
                                 .filter(|a| *a != 0.0)
                                 .map(|a| rustgis_tiles::symbols::upright(a.to_radians()))
                                 .filter(|a| *a != 0.0);
-                            places.push((0, lx, ly, turned, Vec::new()));
+                            // A polygon's label trying other places (#3268) goes first where its
+                            // shape fits best inside (a pole of inaccessibility), then here. A curved
+                            // or guided one has its own course, which this is only what's left of.
+                            let tries = moved.is_none() && goes_inside(class, g);
+                            // The view the frame is shown in, where that isn't its own.
+                            let shown = match &labels_to {
+                                Labels::Turned(to) | Labels::Tilted(to, _) => Some(*to),
+                                Labels::Own | Labels::Shared => None,
+                            };
+                            let key = (lid, label_id(row), ci, 0);
+                            let locked_at = lock.as_ref().and_then(|k| k.get(&key)).map(|won| won.place);
+                            // Whether a place in the frame's points is in the view shown.
+                            let (shown_w, shown_h) = shown.map_or((vw, vh), |to| (to.width, to.height));
+                            let on_shown = |(x, y): (f64, f64)| (0.0..=shown_w).contains(&x) && (0.0..=shown_h).contains(&y);
+                            let in_view = |(x, y): (f32, f32)| {
+                                let (x, y) = (f64::from(x), f64::from(y));
+                                let there = match shown {
+                                    Some(to) => to.camera.try_to_screen(ctx.view.camera.to_map(x, y, vw, vh), shown_w, shown_h),
+                                    None => Some((x, y)),
+                                };
+                                there.is_some_and(on_shown)
+                            };
+                            // Where it goes first, when that isn't its label point: locked there,
+                            // the map place it was locked at (not what a search finds now, as along
+                            // a flat stretch many places are as good); not locked, the pole, when a
+                            // search finds one in view, or with its label point out of view too, the
+                            // pole of its part in view (#3276). Locked at the place after, neither.
+                            let first = match locked_at {
+                                _ if !tries => None,
+                                Some(0) => {
+                                    let target = map.label_lock_line_anchors.get(&key).copied().and_then(|anchor| match &globe {
+                                        Some(globe) => globe.forward(anchor),
+                                        None => flat.forward(anchor).map(|p| view.to_screen(p)),
+                                    });
+                                    let Some((x, y)) = target else { continue };
+                                    Some((x as f32, y as f32)).filter(|&at| point.is_some() || in_view(at))
+                                }
+                                Some(_) => None,
+                                None => area_labels::pole(ctx, g, bw / bh, shown, false)
+                                    .filter(|&(_, (px, py))| on_shown((f64::from(px), f64::from(py))))
+                                    .or_else(|| {
+                                        let own_seen = point.is_some() && in_view((x as f32, y as f32));
+                                        if own_seen { None } else { area_labels::pole(ctx, g, bw / bh, shown, true) }
+                                    })
+                                    .map(|(here, _)| here),
+                            };
+                            // Its label point, where that is a place for it: not one out of view
+                            // when it has a place in view.
+                            let own = point.is_some() && (first.is_none() || locked_at.is_some() || in_view((x as f32, y as f32)));
+                            if tries && !own && first.is_none() {
+                                continue;
+                            }
+                            // A callout's line goes back to the place inside when the label point
+                            // isn't in view.
+                            if let Some((fx, fy)) = first
+                                && !(point.is_some() && in_view((x as f32, y as f32)))
+                            {
+                                anchor = Some((f64::from(fx), f64::from(fy)));
+                            }
+                            // The first place and the label point on the map, while the lock is
+                            // taken (never from a tilted view), for it to keep.
+                            if tries && display.locked && lock.is_none() && !matches!(labels_to, Labels::Tilted(..)) {
+                                let on_map = |(x, y): (f32, f32)| match &globe {
+                                    Some(globe) => globe.inverse(f64::from(x), f64::from(y)),
+                                    None => flat.inverse(view.camera.to_map(f64::from(x), f64::from(y), view.width, view.height)),
+                                };
+                                let label_point = (x as f32, y as f32);
+                                let mut anchors = vec![on_map(first.unwrap_or(label_point))];
+                                if own {
+                                    anchors.push(on_map(label_point));
+                                }
+                                line_places = Some(LinePlaces { anchors, ..Default::default() });
+                            }
+                            // The label point is the place after the first, so a lock that took it
+                            // there finds it.
+                            if tries && own {
+                                line_alternatives.push(LabelPlace { x: lx, y: ly, angle: turned, glyphs: Vec::new() });
+                            }
+                            let (px, py) = first.map_or((lx, ly), |first| place_at(first, class.placement));
+                            places.push((0, px, py, turned, Vec::new()));
                         }
                         // Heavier classes first (#2803; labels moved by hand before all of them,
                         // so the others keep off them), then, among equals, layers above, the
@@ -6827,7 +7021,7 @@ fn render_frame(
             let mut skipped = 0usize;
             // The view's own read isn't needed when a wider one is read to keep: its ids let go.
             let near_read = near_read.filter(|_| keep.is_none());
-            let mut draw_rows = |chunk: &mut rustgis_map::Layer| -> rustgis_data::Result<()> {
+            let mut draw_rows = |chunk: &mut rustgis_map::Layer, row_offset: usize| -> rustgis_data::Result<()> {
                 chunk.selection = chunk
                     .dataset
                     .features
@@ -6835,7 +7029,7 @@ fn render_frame(
                     .enumerate()
                     .filter_map(|(r, row)| selected_order.contains_key(&row.id()).then_some(r))
                     .collect();
-                draw_chunk(chunk)?;
+                draw_chunk(chunk, row_offset)?;
                 if let Some((chunks, bytes)) = &mut keeping {
                     *bytes = bytes.saturating_add(chunk.view_cache_bytes());
                     if *bytes <= room {
@@ -6878,7 +7072,7 @@ fn render_frame(
                         return Err(rustgis_data::DataError::Cancelled);
                     }
                     chunk.draw_rows_of(rows);
-                    draw_rows(&mut chunk)
+                    draw_rows(&mut chunk, 0)
                 }),
                 None => {
                     // A read of every feature on a map in the file's own system takes those
@@ -6891,15 +7085,18 @@ fn render_frame(
                         })
                     });
                     let read = keep.as_ref().map(|(_, r)| r).or(near_read.as_ref()).or(whole.as_ref());
+                    let mut row_offset = 0usize;
                     visit_within(source.as_ref(), read, &mut |features| {
                         // A frame no longer wanted reads no further (see `cancel`).
                         if cancel::requested() {
                             return Err(rustgis_data::DataError::Cancelled);
                         }
+                        let offset = row_offset;
+                        row_offset = row_offset.saturating_add(features.len());
                         chunk.clear_cache();
                         chunk.dataset.features = features.into();
                         chunk.touch_geometry();
-                        draw_rows(&mut chunk)
+                        draw_rows(&mut chunk, offset)
                     })
                     .map(|batch| skipped = batch.skipped)
                 }
@@ -6951,7 +7148,7 @@ fn render_frame(
             if let Some(source) = &mut layer.source {
                 source.clear_error();
             }
-        } else if let Err(e) = draw_chunk(layer) {
+        } else if let Err(e) = draw_chunk(layer, 0) {
             if !declined {
                 log::warn!("cannot render layer '{}': {e}", layer.name);
             }
@@ -7184,7 +7381,8 @@ fn render_frame(
     }
     let attribution = tile_out.attribution;
     let tiles_pending = tile_out.pending;
-    let tile_errors = tile_out.errors;
+    let absent = tile_out.absent;
+    let tile_errors: Vec<String> = tile_out.errors.into_iter().chain(absent.iter().cloned()).collect();
     let partial = tile_out.partial;
     let pending_in_place = tile_out.pending_in_place;
     match backend {
@@ -7201,6 +7399,7 @@ fn render_frame(
                 tiles_pending,
                 data_pending,
                 tile_errors,
+                absent,
                 partial,
                 pending_in_place,
                 recorded,
@@ -7230,6 +7429,7 @@ fn render_frame(
                 tiles_pending,
                 data_pending,
                 tile_errors,
+                absent,
                 partial,
                 pending_in_place,
                 tilt: None,
@@ -7273,9 +7473,10 @@ pub(crate) fn blend_mode(b: rustgis_map::effects::Blend) -> tiny_skia::BlendMode
     }
 }
 
-/// The mask of every masked or swiped layer: inside its mask layer's polygons and left of the
-/// swipe divider.
-/// A failed mask read returns its source layer's identity through `failed_source`.
+/// The mask of every masked or swiped layer: inside its mask layer's polygons, where its mask
+/// raster's values show it (#3147, `full_res` as rasters are drawn) and left of the swipe divider.
+/// `None` when a mask can't be allocated or its read failed; a failed read returns its source
+/// layer's identity through `failed_source`.
 fn layer_masks(
     map: &mut Map,
     ctx: &Ctx,
@@ -7284,21 +7485,24 @@ fn layer_masks(
     flat: &rustgis_map::projection::Flat,
     key: &str,
     scale: f64,
+    full_res: bool,
     failed_source: &mut Option<u64>,
 ) -> Option<Vec<(u32, tiny_skia::Mask)>> {
-    let wanted: Vec<(u32, Option<String>, Option<f64>)> = map
+    type Wanted = (u32, Option<String>, Option<rustgis_map::effects::ValueMask>, Option<f64>);
+    let wanted: Vec<Wanted> = map
         .layers
         .iter()
         .filter(|l| map.draws_at(l, scale))
         .filter_map(|l| {
             let swipe = map.swipe.filter(|(id, _)| *id == l.id).map(|(_, x)| x.clamp(0.0, 1.0));
-            (l.mask.is_some() || swipe.is_some()).then(|| (l.id, l.mask.clone(), swipe))
+            (l.mask.is_some() || l.raster_mask.is_some() || swipe.is_some()).then(|| (l.id, l.mask.clone(), l.raster_mask.clone(), swipe))
         })
         .collect();
     let mut out = Vec::new();
     let mut paths = std::collections::HashMap::new();
-    for (id, by, swipe) in wanted {
-        let Some(mut m) = tiny_skia::Mask::new(w, h) else { continue };
+    for (id, by, values, swipe) in wanted {
+        // A mask that can't be allocated fails the frame: drawn unmasked, its layer would be whole.
+        let mut m = tiny_skia::Mask::new(w, h)?;
         match by
             .as_deref()
             .and_then(|n| map.layers.iter().position(|l| l.name.eq_ignore_ascii_case(n) && l.geometry_type() == GeometryType::Polygon))
@@ -7392,6 +7596,22 @@ fn layer_masks(
             && let Some(r) = tiny_skia::Rect::from_xywh(0.0, 0.0, (w as f64 * x) as f32, h as f32)
         {
             m.intersect_path(&PathBuilder::from_rect(r), FillRule::Winding, false, Transform::identity());
+        }
+        if let Some(values) = values {
+            // No raster of that name: as with no mask layer, everything shows. One with no pixels
+            // has no value anywhere, so none of the layer shows (`value_mask::shares`).
+            let place = match &ctx.globe {
+                Some(g) => raster::Place::Globe(g),
+                None => raster::Place::Flat(flat, key),
+            };
+            // A raster of that name, past any other layer named so, as a polygon mask finds polygons.
+            let raster = map.layers.iter().find(|l| l.id != id && l.is_raster() && l.name.eq_ignore_ascii_case(&values.raster));
+            if let Some(rl) = raster.and_then(|l| l.raster.as_ref()) {
+                let shares = value_mask::shares(rl, &values, ctx.view, place, w, h, full_res)?;
+                for (a, s) in m.data_mut().iter_mut().zip(shares) {
+                    *a = ((u16::from(*a) * u16::from(s) + 127) / 255) as u8;
+                }
+            }
         }
         out.push((id, m));
     }
@@ -7770,7 +7990,17 @@ fn render_tilt_drape_drawn(map: &mut Map, view: &View, margin: f64, max_side: u3
         let v = View { width: w, height: h, pixels_per_point: ppp, camera, sky: false };
         // The bands share the read above.
         if let Some(RenderOutput::Cpu(r)) = render_frame(map, &v, false, Backend::Cpu, Labels::Shared, false, &mut None, &Env::default()) {
-            out.push(TiltPatch { pixmap: r.pixmap, band: rustgis_map::camera::Band { camera, width: w, height: h, depth: b.depth } });
+            out.push(TiltPatch {
+                pixmap: r.pixmap,
+                band: rustgis_map::camera::Band {
+                    camera,
+                    width: w,
+                    height: h,
+                    depth: b.depth,
+                    depth_per_unit: b.depth_per_unit,
+                    ground: b.ground,
+                },
+            });
         }
     }
     map.label_display = display;
@@ -8199,7 +8429,7 @@ pub fn turned_band(view: &View) -> Option<rustgis_map::camera::Band> {
     let cam = view.camera;
     (cam.pitch == 0.0 && cam.bearing != 0.0).then(|| {
         let side = view.width.hypot(view.height) + 2.0;
-        rustgis_map::camera::Band { camera: Camera { bearing: 0.0, ..cam }, width: side, height: side, depth: (1.0, 1.0) }
+        rustgis_map::camera::Band::flat(Camera { bearing: 0.0, ..cam }, side, side)
     })
 }
 
@@ -8840,13 +9070,22 @@ fn take_said() -> ShadowsSaid {
     let mut notices = take_shadow_notices();
     let mut keys = notices.clone();
     for (kind, e) in approximations::take_keyed(&[]) {
-        let key = format!("approximated\0{kind}");
+        let key = notice_key(&kind);
         if !keys.contains(&key) {
             keys.push(key);
             notices.push(e);
         }
     }
     ShadowsSaid { notices, keys, to_come: SHADOWS_TO_COME.with(|c| c.replace(false)) }
+}
+
+/// Starts the kind of what an export or page says of a layer drawn from less than it needs; what
+/// follows is the key the map view says that layer's error under ([`tile_error_notices`]).
+const UNDRAWN: &str = "\0undrawn\0";
+
+/// The key a notice of `kind` is said once under, by the map view and the pages alike.
+pub fn notice_key(kind: &str) -> String {
+    kind.strip_prefix(UNDRAWN).map_or_else(|| format!("approximated\0{kind}"), str::to_string)
 }
 
 /// What frames drawn on this thread approximated since the last call, and what map view frames
@@ -8948,8 +9187,21 @@ fn complete(map: &mut Map, view: &View, record: bool, failed_source: &mut Option
     let before = (SHADOWS_TO_COME.with(|c| c.replace(false)), take_shadow_notices());
     let r = complete_passes(map, view, record, failed_source, env);
     SHADOWS_TO_COME.with(|c| c.set(before.0 || c.get()));
+    let drawn = take_shadow_notices();
+    // A layer drawn from less than it needs (a tile layer whose tiles failed, a raster read in
+    // place drawn from a coarser level) leaves its part empty or coarse, which in a finished
+    // picture passes for the map: whoever this draws for says it (see `shadows_said`), each layer
+    // and kind once. Cast shadows left out are said as such.
+    for e in r.iter().flat_map(|r| &r.tile_errors).filter(|e| !drawn.contains(e)) {
+        for (key, notice) in tile_error_notices(map, e) {
+            approximations::note(
+                format!("{UNDRAWN}{key}"),
+                format!("a layer couldn't be drawn in full, so parts of it may be empty or coarse: {notice}"),
+            );
+        }
+    }
     let mut notices = before.1;
-    for e in take_shadow_notices() {
+    for e in drawn {
         if !notices.contains(&e) {
             notices.push(e);
         }
@@ -9055,7 +9307,27 @@ pub(crate) fn draw_labels(pm: &mut Canvas, (unplaced, labels, layers): (&[Placed
 /// Renders a map with its labels, a scale bar and a north arrow to PNG bytes.
 /// Refuses an archive changed during rendering or encoding; a caller must not write a destination on error.
 pub fn render_png(map: &mut Map, view: &View) -> Result<Vec<u8>, String> {
+    render_png_within(map, view, &Limit::none())
+}
+
+/// [`render_png`] for a file held to `limit`, such as a download: the PNG is stopped as it passes
+/// that, which the limit then says ([`Limit::passed`]).
+pub fn render_png_within(map: &mut Map, view: &View, limit: &Limit) -> Result<Vec<u8>, String> {
     let revisions = archive_revisions([&*map]);
+    let png = png::within(&exported_pixmap(map, view)?, limit)?;
+    revisions.finish(map, None, Some(png), "could not encode the image")
+}
+
+/// The picture [`render_png`] encodes, for a caller that puts its pixels elsewhere. Refuses an
+/// archive changed during rendering.
+pub fn render_pixmap(map: &mut Map, view: &View) -> Result<Pixmap, String> {
+    let revisions = archive_revisions([&*map]);
+    let pixmap = exported_pixmap(map, view)?;
+    revisions.finish(map, None, Some(pixmap), "could not draw the image")
+}
+
+/// The map drawn for an export, with its labels, a scale bar, a north arrow and its credits.
+fn exported_pixmap(map: &mut Map, view: &View) -> Result<Pixmap, String> {
     let r = render_exported(map, view)?;
     let mut pm = Canvas::from_pixmap(r.pixmap);
     for l in r.unplaced.iter().chain(&r.labels) {
@@ -9063,8 +9335,7 @@ pub fn render_png(map: &mut Map, view: &View) -> Result<Vec<u8>, String> {
     }
     text::scale_bar(&mut pm, view, map.ground_res_at(&view.camera));
     draw_attribution(&mut pm, &r.attribution, view.pixels_per_point as f32, (0.0, 0.0));
-    let png = pm.into_pixmap().encode_png().map_err(|e| e.to_string())?;
-    revisions.finish(map, None, Some(png), "could not encode the image")
+    Ok(pm.into_pixmap())
 }
 
 /// A map drawn as data ([`render_placed`]), with what it holds besides its pixels.
@@ -9105,7 +9376,7 @@ pub fn render_placed(map: &mut Map, view: &View) -> Result<Placed, String> {
     let approximated = approximations::take();
     approximations::restore(approximated_before);
     let r = r?;
-    let tile_errors: Vec<&String> = r.tile_errors.iter().filter(|e| !shadows.contains(e)).collect();
+    // Tile layers that couldn't be drawn are among what it approximated (see `complete`).
     let mut gaps = shadows;
     gaps.extend(approximated);
     if to_come {
@@ -9122,14 +9393,6 @@ pub fn render_placed(map: &mut Map, view: &View) -> Result<Placed, String> {
             "streamed layers were still reading the view, so some features are missing: export again once the map has drawn them"
                 .to_string(),
         );
-    }
-    if let Some(first) = tile_errors.first() {
-        let n = tile_errors.len();
-        gaps.push(if n == 1 {
-            format!("a tile layer couldn't be drawn, so its part is empty: {first}")
-        } else {
-            format!("{n} tile layers couldn't be drawn, so their parts are empty; the first: {first}")
-        });
     }
     revisions.finish(map, None, Some(Placed { pixmap: r.pixmap, credits: r.attribution, gaps }), "could not draw the map")
 }
@@ -9148,12 +9411,7 @@ fn render_exported(map: &mut Map, view: &View) -> Result<Rendered, String> {
     if let Some(l) = r.pending_in_place.first().and_then(|id| map.layers.iter().find(|l| l.id == *id)) {
         return Err(format!("{}: its tiles are still on their way: export again once the map has drawn it", l.name));
     }
-    if let Some(l) = r.partial.first().and_then(|id| map.layers.iter().find(|l| l.id == *id)) {
-        // Its own error, named by the layer, says why; else the general one.
-        let why = r.tile_errors.iter().find(|e| e.starts_with(&format!("{}: ", l.name))).cloned();
-        let why = why.unwrap_or_else(|| {
-            format!("{}: drawn from less than the view needs (a coarser level, or tiles that couldn't be read)", l.name)
-        });
+    if let Some((_, why)) = r.partial.first() {
         return Err(format!("{why}, so the image isn't written"));
     }
     Ok(r)
@@ -11559,6 +11817,94 @@ mod tests {
         assert!(meshes.iter().all(|v| *v <= mesh::MAX_TILE_VERTICES), "each tile within its own: {meshes:?}");
     }
 
+    /// A tilted view of a layer too dense for one mesh a band is a GPU scene still: each band cuts
+    /// it into tiles of its own ground, each tile touching that ground, the bands sharing the
+    /// scene's budget.
+    #[test]
+    fn a_tilted_view_cuts_each_bands_layers_into_tiles_of_its_ground() {
+        // 160,000 stroked triangles a few pixels across.
+        let mut m = Map::new("Map");
+        m.basemap = rustgis_map::Basemap::Blank;
+        let mut d = Dataset::new("spread", GeometryType::Polygon, vec![]);
+        for i in 0..400 {
+            for j in 0..400 {
+                let (x, y) = (f64::from(i) * 0.03, f64::from(j) * 0.03);
+                let ring = vec![Coord::new(x, y), Coord::new(x + 0.02, y), Coord::new(x, y + 0.02)];
+                d.push(Some(Geometry::Polygon(vec![vec![ring]])), vec![]);
+            }
+        }
+        m.add_dataset(d);
+        let camera = Camera { center: lonlat_to_merc(Coord::new(6.0, 11.0)), res: 700.0, bearing: 10.0, pitch: 60.0 };
+        let view = View { width: 1600.0, height: 1000.0, pixels_per_point: 1.0, camera, sky: false };
+        let bands = view.camera.tilt_bands(view.width, view.height);
+        TILTED_MESHED.set(None);
+        let Some(RenderOutput::Gpu(scene)) = render_backend(&mut m, &view, Backend::Gpu) else { panic!("a GPU scene") };
+        assert!(!cmd_kinds(&scene).contains(&"image"), "no CPU picture: {:?}", cmd_kinds(&scene));
+        // Each band's meshes, told apart by the depth they are clipped to at their far edge.
+        let mut per_band = vec![0usize; bands.len()];
+        let mut tiles = 0;
+        for (c, clip) in scene.cmds.iter().zip(&scene.clips) {
+            let gpu_scene::DrawCmd::Mesh { origin, vertices, square, .. } = c else { continue };
+            let i = if clip.depth[1] == f32::MAX {
+                bands.len() - 1
+            } else {
+                bands.iter().position(|b| b.depth.1 as f32 == clip.depth[1]).expect("a band's clip")
+            };
+            per_band[i] += vertices.len();
+            let Some([x0, y0, x1, y1]) = square else { continue };
+            tiles += 1;
+            let e =
+                Extent::new(origin[0] + f64::from(*x0), origin[1] + f64::from(*y0), origin[0] + f64::from(*x1), origin[1] + f64::from(*y1));
+            assert!(bands[i].ground_touches(&e), "band {i}'s tile {e:?} on its ground");
+        }
+        assert!(per_band.iter().any(|v| *v > mesh::MAX_LAYER_VERTICES), "a band past one mesh's limit: {per_band:?}");
+        assert!(tiles > bands.len(), "in tiles: {tiles}");
+        // The bands' meshes are counted together, against the scene's budget.
+        assert_eq!(TILTED_MESHED.get(), Some(per_band.iter().sum::<usize>()));
+    }
+
+    /// A stroke reaching less than a tile past its line is cut into tiles, but in a tilted view's
+    /// band, where the shader widens it by its depth past a tile's side, its layer is one mesh:
+    /// the band grows the stroke's reach by the depth of its far edge.
+    #[test]
+    fn a_tilted_bands_wide_stroke_reaches_as_far_as_the_shader_widens_it() {
+        let line = Geometry::Line(vec![vec![Coord::new(-5.0, 0.0), Coord::new(5.0, 1.0)]]);
+        let mut m = Map::new("Map");
+        m.basemap = rustgis_map::Basemap::Blank;
+        m.graticule = false;
+        let mut d = Dataset::new("wide", GeometryType::Polyline, vec![]);
+        d.push(Some(line.clone()), vec![]);
+        let id = m.add_dataset(d);
+        let camera = Camera { center: lonlat_to_merc(Coord::new(0.0, 0.5)), res: 2000.0, bearing: 0.0, pitch: 50.0 };
+        let view = View { width: 1200.0, height: 900.0, pixels_per_point: 1.0, camera, sky: false };
+        let bands = view.camera.tilt_bands(view.width, view.height);
+        let near = band_view(&view, &bands[0]);
+        let mpp = near.camera.res / near.pixels_per_point;
+        let side = mesh_tiles::tile_side(mpp).expect("tiles");
+        let grow = view.camera.res * bands[0].depth.1 / bands[0].camera.res;
+        assert!(grow > 1.5, "{grow}");
+        // A width reaching less than a side as tessellated, and past it widened.
+        let symbol = |w: f32| Symbol { stroke_width: w, ..m.layers[0].symbol(0) };
+        let reach = |w: f32| mesh::stroke_reach(&line, &symbol(w), false, near.pixels_per_point as f32, mpp);
+        let w = (1..4000).map(|w| w as f32 * 0.5).find(|w| reach(*w) < side && reach(*w) * grow >= side * 1.05).expect("a width");
+        let wide = symbol(w);
+        if let Some(l) = m.layer_mut(id) {
+            l.renderer = rustgis_map::Renderer::Single(wide);
+        }
+        let tiled = |m: &mut Map, view: &View| {
+            let Some(RenderOutput::Gpu(scene)) = render_backend(m, view, Backend::Gpu) else { panic!("a GPU scene") };
+            let first = scene.cmds.iter().find_map(|c| match c {
+                gpu_scene::DrawCmd::Mesh { square, .. } => Some(square.is_some()),
+                _ => None,
+            });
+            first.expect("meshed")
+        };
+        // Flat at the near band's scale: in tiles.
+        assert!(tiled(&mut m, &View { camera: Camera { pitch: 0.0, bearing: 0.0, ..near.camera }, ..near }), "flat: in tiles");
+        // In the near band, widened: one mesh.
+        assert!(!tiled(&mut m, &view), "tilted: one mesh");
+    }
+
     /// A turned or tilted view with a layer too dense to mesh is drawn on the CPU, as the CPU
     /// backend draws it, and the GPU frame tried first stops at that layer: the one above it is
     /// never meshed (#2540). Without it, the view stays a GPU scene.
@@ -11780,12 +12126,12 @@ mod tests {
         let reach = gpu_scene::reach(&scene.cmds);
         assert!(reach >= side && reach < side * 1.01, "reach {reach} vs a tile's side {side}");
 
-        // Tilted, its bands (each drawn as a flat view for the shader to tilt) keep one mesh a
-        // layer: a far stroke widens past a tile's reach.
+        // Tilted, its bands (each drawn as a flat view for the shader to tilt) cut it into tiles
+        // too, each band of its own ground.
         let view = View { camera: Camera { pitch: 45.0, ..camera }, ..view };
         let Some(RenderOutput::Gpu(scene)) = render_backend(&mut m, &view, Backend::Gpu) else { panic!("gpu scene") };
         assert!(scene.tilt.is_some() && cmd_kinds(&scene).contains(&"mesh"), "a tilted scene: {:?}", cmd_kinds(&scene));
-        assert!(scene.cmds.iter().all(|c| !matches!(c, gpu_scene::DrawCmd::Mesh { square: Some(_), .. })), "no tiles in a tilted view");
+        assert!(scene.cmds.iter().any(|c| matches!(c, gpu_scene::DrawCmd::Mesh { square: Some(_), .. })), "tiles in a tilted view");
     }
 
     #[test]
@@ -12390,6 +12736,8 @@ mod tests {
                 balanced: false,
                 shadow_softness: None,
                 aerial: 0.0,
+                terrain_type: 0.0,
+                flats: None,
             };
         };
         let camera = Camera { center: lonlat_to_merc(Coord::new(0.0, 0.0)), res: 1200.0, bearing: 0.0, pitch: 0.0 };
@@ -12429,6 +12777,8 @@ mod tests {
             balanced: false,
             shadow_softness: None,
             aerial: 0.0,
+            terrain_type: 0.0,
+            flats: None,
         };
         // Drawn only zoomed out past a scale between the centre's and the far band's.
         l.max_scale = Some((centre + farthest) / 2.0);
@@ -12479,6 +12829,8 @@ mod tests {
                 balanced: false,
                 shadow_softness: None,
                 aerial: 0.0,
+                terrain_type: 0.0,
+                flats: None,
             };
             // Drawn only zoomed in past 1:1: or in a group drawn only there.
             if grouped {
@@ -15820,6 +16172,7 @@ mod tests {
             class_fills: Default::default(),
             other_fills: Vec::new(),
             expression: None,
+            keep_order: false,
         };
         l.line_strokes = vec![stroke(green, 3.0)];
         // 0.3° is about 22 px from the centre at this resolution.
@@ -16950,3 +17303,6 @@ mod lod_tests;
 
 #[cfg(test)]
 mod line_positions_tests;
+
+#[cfg(test)]
+mod polygon_labels_tests;

@@ -1220,7 +1220,8 @@ fn report_pages_bytes(
             say_report_charts(s, &charts);
             say_report_clipped(s, &clipped);
             say_sections_not_drawn(s, pages, 1);
-            return Ok((img.encode_png().map_err(|e| e.to_string())?, pages.len()));
+            let png = super::exports::held_to(download, |limit| rustgis_render::png::within(&img, limit))?;
+            return Ok((png, pages.len()));
         }
         let (drawn, listed, shown) =
             listing(|| rustgis_render::report::pdf_page(doc, pages, k, dpi, &s.project.layouts, &mut s.project.maps));
@@ -1256,7 +1257,8 @@ fn report_pages_bytes(
     say_report_clipped(s, &clipped);
     super::layout::pictured_notices(s, &frames_pictured, &pages_pictured);
     say_sections_not_drawn(s, pages, n);
-    Ok((rustgis_render::pdf::write(&out, &doc.title), pages.len()))
+    let pdf = super::exports::held_to(download, |limit| rustgis_render::pdf::write_within(&out, &doc.title, limit))?;
+    Ok((pdf, pages.len()))
 }
 
 /// Says the section lines (#2863) the layouts of the first `n` of `pages` don't draw, as the
@@ -1278,6 +1280,30 @@ fn say_sections_not_drawn(s: &mut Session, pages: &[rustgis_render::report::Page
         }
     }
     if let Some(note) = rustgis_render::layout::sections_notice(&gaps, 1) {
+        s.warn(format!("The report: {note}"));
+    }
+    say_profiles_not_drawn(s, pages, n);
+}
+
+/// Says what the profiles (#2863 part 2) of the layouts of the first `n` of `pages` say, as
+/// [`say_sections_not_drawn`] says their section lines: one notice of a kind, each profile named
+/// with its layout.
+fn say_profiles_not_drawn(s: &mut Session, pages: &[rustgis_render::report::Page], n: usize) {
+    let mut seen = Vec::new();
+    let mut notes = std::collections::BTreeMap::new();
+    for page in pages.iter().take(n) {
+        let rustgis_render::report::Page::Layout(li) = page else { continue };
+        if seen.contains(li) {
+            continue;
+        }
+        seen.push(*li);
+        let Some(layout) = s.project.layouts.get(*li) else { continue };
+        for mut note in rustgis_render::layout::profiles_not_drawn(layout, &s.project.maps) {
+            note.layout.clone_from(&layout.name);
+            notes.insert(note, 1);
+        }
+    }
+    for note in rustgis_render::layout::profiles_notice(&notes, 1) {
         s.warn(format!("The report: {note}"));
     }
 }

@@ -23,10 +23,17 @@ said. An export holds
 at most 8000 points a side, PNG or GeoTIFF: with no `width` or `height`, a larger view is cut to
 its middle; a `width` or `height` past 8000 is drawn at 8000, holding less ground than asked (the whole
 view still fits). Either way the
-export says so. In a GeoTIFF,
-tiles still on their way when the export stops waiting, streamed layers still reading the view,
-and tile layers that can't be drawn leave gaps that would pass for data, so its export warns
-about them. The web app's Export Map downloads a PNG. A projection
+export says so.
+
+Every export (a PNG, a GeoTIFF, a map PDF or a layout) warns about a layer it couldn't draw in full,
+such as a raster tile layer whose server has none of the tiles in view. Vector tiles, elevation
+(hillshade, color relief and 3D terrain) and WMTS layers warped to Web Mercator don't say yet that
+their server has none. A PNG, a GeoTIFF, and a map PDF too large to be kept as vectors aren't
+written at all with a raster read in place that couldn't be drawn in full.
+
+In a GeoTIFF, tiles still on their way when the export stops waiting and streamed layers still
+reading the view leave gaps that would pass for data too, so its export warns about them. The web
+app's Export Map downloads a PNG. A projection
 whose parameters GeoTIFF's keys can't hold (Mollweide, for example) is refused too:
 switch the map to an EPSG projection first.
 
@@ -106,7 +113,9 @@ they are offered, are dropped with a notice. A tool output dropped this way leav
 the geoprocessing history. A command is refused once its file passes what is left of the 256 MiB,
 as it is made where the format allows, and for a zipped format (a package, a zipped Shapefile, a
 KMZ) counting its files before they are zipped: choose fewer features or layers, a smaller size or
-fewer pages, or use the desktop app.
+fewer pages, or use the desktop app. The web app's buttons that save, share and export hold
+what they download to the same 256 MiB, except Export Model, the session log, the history script and
+keyboard shortcuts.
 
 `share.exportLayer`, `data.convert`, `share.webMap`, `share.webLayer`, `share.geodataService`
 and `share.webScene` read a layer read in place whole for such a download, up to 256 MiB of

@@ -143,9 +143,22 @@ impl Room {
     }
 }
 
+/// What `make` makes of a file held to the limit it is given. Where the file is downloaded
+/// (`download`: the room it has, and its name) that is the room, and a file stopped as it passed
+/// it is refused as such; where it is written, there is no limit but memory.
+pub(crate) fn held_to<T, E: std::fmt::Display>(
+    download: Option<(Room, &str)>,
+    make: impl FnOnce(&Limit) -> Result<T, E>,
+) -> Result<T, String> {
+    let limit = download.map_or_else(Limit::none, |(room, _)| Limit::new(room.bytes));
+    make(&limit).map_err(|why| match download {
+        Some((room, path)) if limit.passed() => room.refusal(path),
+        _ => why.to_string(),
+    })
+}
+
 /// What to do about a file too large to download.
-pub(crate) const SMALLER: &str =
-    "make a smaller file (fewer features or layers, a smaller size or fewer pages), use the ribbon's buttons, or use the desktop app";
+pub(crate) const SMALLER: &str = "make a smaller file (fewer features or layers, a smaller size or fewer pages), or use the desktop app";
 
 /// The file a command makes at once ([`file_command`]): the path it is for, and, where it is
 /// downloaded, the room it has. A file that is written has no limit here but memory.
@@ -159,9 +172,26 @@ impl<'a> Output<'a> {
     /// A file that is written, or kept in the session: nothing limits it here.
     pub(crate) const UNLIMITED: Output<'static> = Output { path: "", room: None };
 
+    /// A file the front end gets from the session itself, held to the room a download has where
+    /// files are downloaded. Its name isn't known until it is made, so a refusal calls it `path`,
+    /// what kind of file it is.
+    pub(crate) fn here(s: &Session, path: &'a str) -> Result<Output<'a>, String> {
+        Ok(Output { path, room: s.download_room()? })
+    }
+
+    /// Whether it is held to a limit: downloaded, to a front end that has one.
+    pub(crate) fn limited(self) -> bool {
+        self.most() != NO_DOWNLOAD_LIMIT
+    }
+
     /// Whether it is made to be downloaded.
     pub(crate) fn downloads(self) -> bool {
         self.room.is_some()
+    }
+
+    /// [`held_to`] for this file.
+    pub(crate) fn held_to<T, E: std::fmt::Display>(self, make: impl FnOnce(&Limit) -> Result<T, E>) -> Result<T, String> {
+        held_to(self.room.map(|room| (room, self.path)), make)
     }
 
     /// The most bytes it may come to.
@@ -282,13 +312,17 @@ pub(crate) fn mib(bytes: usize) -> usize {
 /// most the files waiting for download may hold. The features and the file are held at once, in
 /// the browser's memory. A fixed figure: the browser can't say what memory it has free, so
 /// `rustgis_data::memory::planned` would give its floor there.
-pub(crate) const MAX_DOWNLOAD_BYTES: usize = 256 << 20;
+pub const MAX_DOWNLOAD_BYTES: usize = 256 << 20;
+
+/// What [`Session::offer_files`] is given for files that nothing limits but memory.
+pub const NO_DOWNLOAD_LIMIT: usize = usize::MAX;
 
 /// Every feature of layer `l`, read in place, for a file made in memory to be downloaded: refused
 /// past [`MAX_DOWNLOAD_BYTES`] of features, before any is read when the source's count alone says
-/// so. A definition query is applied after the read, so it doesn't make the read smaller.
-pub(super) fn read_for_download(l: &rustgis_map::Layer) -> Result<(Dataset, rustgis_map::Unreadable), String> {
-    read_for_download_after(l, 0)
+/// so. A definition query is applied after the read, so it doesn't make the read smaller. Where
+/// the file has no limit, neither has the read.
+pub(super) fn read_for_download(l: &rustgis_map::Layer, room: Room) -> Result<(Dataset, rustgis_map::Unreadable), String> {
+    if room.bytes == NO_DOWNLOAD_LIMIT { l.load_all_counted() } else { read_for_download_after(l, 0) }
 }
 
 /// [`read_for_download`] for a file made of several layers, `held` bytes of whose features were
@@ -514,12 +548,15 @@ pub(crate) fn download_command(
     // Said if the queue refuses the file, as when it isn't made.
     let unsent = held.clone();
     let Made { bytes, answer, done, taken, .. } = made;
-    let done = done.unwrap_or_else(|| format!("Download offered: {name}"));
+    // A front end that offers the file says so itself.
+    let done = (!s.offers_files()).then(|| done.unwrap_or_else(|| format!("Download offered: {name}")));
     let then: Then = Box::new(move |s: &mut Session, _: &mut Value| {
         if let Some(taken) = taken {
             taken(s);
         }
-        s.notify_written(done);
+        if let Some(done) = done {
+            s.notify_written(done);
+        }
         let mark = s.notice_mark();
         for notice in held {
             s.relay_notice(notice);
@@ -732,7 +769,10 @@ pub(crate) fn drawn(
         // already reported above retain their screen markers, so this cannot duplicate them.
         s.notice_landed_pixels();
         written?;
-        s.notify_written(format!("Exported {path}"));
+        // A front end that offers the file says so itself.
+        if !s.offers_files() {
+            s.notify_written(format!("Exported {path}"));
+        }
         Ok(())
     });
     Ok(Wrote {
