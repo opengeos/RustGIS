@@ -1066,7 +1066,7 @@ impl Item {
         };
         let cut = href.chars().count() > 200;
         let shown: String = href.chars().take(200).chain(cut.then_some('…')).collect();
-        Err(format!("{}: asset '{key}' is at {shown} ({what}); RustGIS adds assets by their web or s3:// address", self.id))
+        Err(format!("{}: asset '{}' is at {shown} ({what}); RustGIS adds assets by their web or s3:// address", self.id, key.chars().take(200).collect::<String>()))
     }
 }
 
