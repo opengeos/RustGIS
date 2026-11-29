@@ -39,7 +39,8 @@ Layouts open as tabs next to the maps; while one is open, its groups lead the Pu
     thesis (160 × 225 or 160 × 110 mm): the map edge to edge with a line of its projection and
     datum under it, at 7 pt. A figure's title and sources belong in its caption, so they are
     left out, and the result says so.
-  - **Step by step**: **Publication Layout Wizard…**, at the end of the same menu, asks for the size
+  - **Step by step**: **Layout Wizard…**, first in Home › New Layout and on Publish › New,
+    asks for the size
     (a sheet turned Auto, Portrait or Landscape, or a figure), the map extent and the layout's name,
     the style (each beside an outline of where its title, map and footer go, and its column or panel
     if it has one, with the accent colour picked, or else its own, where the sheet takes it, which
@@ -541,8 +542,10 @@ Layouts open as tabs next to the maps; while one is open, its groups lead the Pu
     layer with a legend): untick one to leave it out of the legend while the map still draws it
     (a mask, a highlight, a basemap-like layer). Scripts give the same with
     `"exclude": ["Graticule"]` on `layout.addElement` or `layout.update` (`[]` lists every layer
-    again); a renamed layer stays left out.
-  - **Layer order** (`"layerOrder"`, commands and scripts only): a legend lists its layers as the
+    again); a renamed layer stays left out. The section lists the layers in the order the legend
+    draws them; ▲ and ▼ move one a place, each move one undo step, and **Map order** returns to
+    the map's order.
+  - **Layer order** (`"layerOrder"`, or ▲ and ▼ in the Layers section): a legend lists its layers as the
     map draws them, top first, unless it is given its own order:
     `layout.update {"element": 3, "layerOrder": ["Rivers", "Roads"]}` lists those layers first, in
     that order, and the others after them as the map draws them, a layer added to the map later

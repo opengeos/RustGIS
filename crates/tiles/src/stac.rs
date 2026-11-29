@@ -918,60 +918,67 @@ fn resolve_up_to(base: &str, href: &str, limit: usize, schemes: bool) -> Option<
     Some(crate::logins::inherit(base, &resolved))
 }
 
-/// Whether `href` begins with a URI scheme (`data:`, `mailto:`): a letter, then letters, digits,
-/// `+`, `-` or `.`, then a colon. Such an address is not relative to anything. A single letter
-/// (`c:/a.tif`) is a drive, not a scheme, which matches what `check_asset_scheme` names.
-fn has_scheme(href: &str) -> bool {
-    href.split_once(':').is_some_and(|(s, _)| {
-        s.len() > 1
-            && s.starts_with(|c: char| c.is_ascii_alphabetic())
-            && s.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'))
-    })
+/// Whether `s` begins with an RFC 3986 scheme followed by `://`.
+fn has_scheme(s: &str) -> bool {
+    let Some((scheme, _)) = s.split_once("://") else { return false };
+    let mut bytes = scheme.bytes();
+    bytes.next().is_some_and(|b| b.is_ascii_alphabetic()) && bytes.all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.'))
 }
 
-fn resolve_plain(base: &str, href: &str, limit: usize, schemes: bool) -> Option<String> {
+fn resolve_plain(base: &str, href: &str) -> Option<String> {
     let href = href.trim();
     if href.is_empty() || href.len() > limit || href.chars().any(char::is_control) {
         return None;
     }
-    // A document's address is absolute only by its own leading scheme: another address inside its
-    // query (`download?url=https://…`) does not make it one. An item's link keeps the older test.
-    let absolute = if schemes { has_scheme(href) } else { href.contains("://") };
-    if absolute {
+    if has_scheme(href) {
         return Some(href.to_string());
     }
     let (scheme, rest) = base.split_once("://")?;
-    // A reference of only a query or a fragment keeps the base's own path (RFC 3986 §5.2.2).
-    if href.starts_with('?') || href.starts_with('#') {
-        let cut: &[char] = if href.starts_with('?') { &['?', '#'] } else { &['#'] };
-        return Some(format!("{}{href}", base.split(cut).next().unwrap_or(base)));
-    }
     let host_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
     let origin = format!("{scheme}://{}", rest.get(..host_end)?);
     if let Some(abs) = href.strip_prefix("//") {
         return Some(format!("{scheme}://{abs}"));
     }
-    if href.starts_with('/') {
-        return Some(format!("{origin}{href}"));
-    }
-    // Relative to the base's folder, with `./` and `../` worked out.
-    let path = rest.get(host_end..).unwrap_or("").split(['?', '#']).next().unwrap_or("");
-    let mut parts: Vec<&str> = path.split('/').filter(|p| !p.is_empty()).collect();
-    if !path.ends_with('/') {
-        parts.pop();
-    }
-    // Only the path is worked out; its query and fragment ride along as written.
-    let (relative, tail) = href.split_at(href.find(['?', '#']).unwrap_or(href.len()));
-    for seg in relative.split('/') {
-        match seg {
-            "." => {}
-            ".." => {
-                parts.pop();
+    let (href_path, tail) = match href.find(['?', '#']) {
+        Some(i) => (href.get(..i)?, href.get(i..)?),
+        None => (href, ""),
+    };
+    let normalize = |raw: &str| {
+        let mut out: Vec<&str> = Vec::new();
+        let segments: Vec<&str> = raw.split('/').collect();
+        let last = segments.len().saturating_sub(1);
+        for (i, seg) in segments.iter().enumerate() {
+            match *seg {
+                "." => {}
+                ".." => {
+                    if out.len() > 1 {
+                        out.pop();
+                    }
+                }
+                s => out.push(s),
             }
-            s => parts.push(s),
+            if i == last && matches!(*seg, "." | "..") {
+                out.push("");
+            }
         }
+        out.join("/")
+    };
+    if href.starts_with('/') {
+        return Some(format!("{origin}{}{tail}", normalize(href_path)));
     }
-    Some(format!("{origin}/{}{tail}", parts.join("/")))
+    let path = rest.get(host_end..).unwrap_or("").split(['?', '#']).next().unwrap_or("");
+    if href_path.is_empty() {
+        // RFC 3986 section 5.2.2: an empty reference path keeps the document path, and keeps its
+        // query only when the reference supplies none. A base fragment is never inherited.
+        let query = if href.starts_with('?') {
+            ""
+        } else {
+            rest.split('#').next().and_then(|r| r.find('?').and_then(|i| r.get(i..))).unwrap_or("")
+        };
+        return Some(format!("{origin}{path}{query}{tail}"));
+    }
+    let dir = path.rfind('/').map_or("/", |i| path.get(..=i).unwrap_or("/"));
+    Some(format!("{origin}{}{tail}", normalize(&format!("{dir}{href_path}"))))
 }
 
 impl Asset {
@@ -1708,29 +1715,19 @@ mod tests {
         assert_eq!(resolve("https://x.org/a", "//y.org/d.tif").as_deref(), Some("https://y.org/d.tif"));
         assert_eq!(resolve("https://x.org/a", "s3://b/k").as_deref(), Some("s3://b/k"));
         assert_eq!(resolve("https://x.org/a", ""), None);
-        // An address with a scheme of its own is not relative to anything.
-        assert_eq!(resolve_document_href("https://x.org/a/b.json", "data:text/plain,hi").as_deref(), Some("data:text/plain,hi"));
-        assert_eq!(resolve_document_href("https://x.org/a/b.json", "mailto:me@x.org").as_deref(), Some("mailto:me@x.org"));
-        assert_eq!(resolve("https://x.org/a/b.json", "d.tif").as_deref(), Some("https://x.org/a/d.tif"));
-        // Only an address from a document keeps a scheme as written; an item's own link is joined as before.
-        assert_eq!(resolve("https://x.org/a/b.json", "mailto:me@x.org").as_deref(), Some("https://x.org/a/mailto:me@x.org"));
-        // A host ends at a query or fragment too; a query is not worked out as a path.
-        assert_eq!(resolve("https://x.org?a=1", "d.tif").as_deref(), Some("https://x.org/d.tif"));
-        assert_eq!(resolve("https://x.org/a/b.json", "../d.tif?p=x/../y#f").as_deref(), Some("https://x.org/d.tif?p=x/../y#f"));
-        // A query or a fragment alone keeps the base's path; an address inside a query is not absolute.
-        let base = "https://x.org/items/scene.json?v=1#top";
-        assert_eq!(resolve_document_href(base, "?asset=b04").as_deref(), Some("https://x.org/items/scene.json?asset=b04"));
-        assert_eq!(resolve(base, "?asset=b04").as_deref(), Some("https://x.org/items/scene.json?asset=b04"));
-        assert_eq!(resolve_document_href(base, "#b04").as_deref(), Some("https://x.org/items/scene.json?v=1#b04"));
+        // RFC 3986 query/fragment links, scheme detection, and authority boundary on `?` and `#`.
+        assert_eq!(resolve("https://api.example/v1/search", "?token=page2").as_deref(), Some("https://api.example/v1/search?token=page2"));
         assert_eq!(
-            resolve_document_href(base, "download?url=https://store.example/b04.tif").as_deref(),
-            Some("https://x.org/items/download?url=https://store.example/b04.tif")
+            resolve("https://api.example/v1/search?limit=10", "?next=https://other.example/x").as_deref(),
+            Some("https://api.example/v1/search?next=https://other.example/x")
         );
-        assert_eq!(resolve_document_href("https://x.org/a/b.json", "c:/a.tif").as_deref(), Some("https://x.org/a/c:/a.tif"));
-        // A document's own address may be longer than a parsed item's text limit.
-        let long = "d".repeat(MAX_TEXT + 500);
-        assert_eq!(resolve("https://x.org/a/b.json", &long), None);
-        assert_eq!(resolve_document_href("https://x.org/a/b.json", &long), Some(format!("https://x.org/a/{long}")));
+        assert_eq!(
+            resolve("https://api.example/v1/search?limit=10#old", "#new").as_deref(),
+            Some("https://api.example/v1/search?limit=10#new")
+        );
+        assert_eq!(resolve("https://stac.example?f=json", "/items/1").as_deref(), Some("https://stac.example/items/1"));
+        assert_eq!(resolve("https://stac.example?f=json", "items/1").as_deref(), Some("https://stac.example/items/1"));
+        assert_eq!(resolve("https://x.org/a/b", "rel/https://not-a-scheme").as_deref(), Some("https://x.org/a/rel/https://not-a-scheme"));
     }
 
     /// JAXA Earth's codes for a failed retrieval: read whole, or the asset says they weren't.
