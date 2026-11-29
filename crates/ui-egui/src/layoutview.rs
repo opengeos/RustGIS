@@ -141,6 +141,9 @@ pub struct LayoutView {
     /// ([`say_pictures_not_drawn`]): the check can decode pictures, so it runs once per layout and
     /// revision, not on every redraw of the page for a zoom or a resize.
     pictures_checked: Option<(usize, u64)>,
+    /// The last notices of the profiles the page doesn't draw, or draws from fewer samples than
+    /// cells or with gaps (#2863).
+    profile_warning: Vec<String>,
     /// The texts of the layout drawn (by its index) cut off on its page, with their lines left
     /// out of their box, as the Format pane tells them (#2346).
     text_losses: Option<(usize, Vec<rustgis_engine::render::layout::TextLoss>)>,
@@ -236,6 +239,7 @@ pub(crate) fn follow_project(app: &mut RustGisApp) {
         app.layout.section_warning = None;
         app.layout.picture_warning = None;
         app.layout.pictures_checked = None;
+        app.layout.profile_warning.clear();
         app.layout.text_losses = None;
         app.layout.views.clear();
     }
@@ -315,6 +319,7 @@ impl LayoutView {
         self.section_warning = None;
         self.picture_warning = None;
         self.pictures_checked = None;
+        self.profile_warning.clear();
         self.text_losses = None;
         if let Some(old) = self.viewed.replace(name.to_string()) {
             self.views.insert(old, (self.zoom, self.pan));
@@ -459,6 +464,17 @@ pub fn show(app: &mut RustGisApp, ui: &mut Ui) {
             if app.layout.pictures_checked != Some((li, key.0)) {
                 say_pictures_not_drawn(app, &layout);
                 app.layout.pictures_checked = Some((li, key.0));
+            }
+            let notes = rustgis_engine::render::layout::profiles_not_drawn(&layout, &app.session.project.maps);
+            let said = rustgis_engine::render::layout::profiles_notice(&notes.into_iter().map(|n| (n, 1)).collect(), 1);
+            if said != app.layout.profile_warning {
+                // (An export of this page may have just said the same; it isn't said twice.)
+                for note in said.iter().filter(|n| !app.layout.profile_warning.contains(n)) {
+                    if app.session.notices.last().is_none_or(|last| last.text != *note) {
+                        app.session.warn(note.clone());
+                    }
+                }
+                app.layout.profile_warning = said;
             }
             // The Format pane is drawn before the page: a count that changed shows on the next
             // frame, without waiting for an input event.
