@@ -34,8 +34,11 @@ pub(super) fn in_map_system(s: &Session, extent: Option<&Value>, crs: Crs) -> Re
     if places.is_empty() {
         return Err("the extent names no place on the map".into());
     }
-    // The frame keeps its centre in longitude and latitude.
-    let center = map.to_lonlat(plane.center()).ok_or("the extent's centre has no place on the map")?;
+    // The frame keeps its centre in longitude and latitude, and one it can't be drawn at is moved.
+    let center = map
+        .to_lonlat(plane.center())
+        .filter(|c| rustgis_map::layout::frame_center_placed(map, *c))
+        .ok_or("the extent's centre has no place on the map")?;
     Ok((size_in_degrees(map, plane, center, &places), plane))
 }
 
@@ -46,7 +49,11 @@ pub(super) fn in_map_system(s: &Session, extent: Option<&Value>, crs: Crs) -> Re
 fn size_in_degrees(map: &rustgis_map::Map, plane: Extent, center: Coord, places: &[Coord]) -> Extent {
     let flat = map.flat();
     let holds = |c: Coord| c.x >= plane.min_x && c.x <= plane.max_x && c.y >= plane.min_y && c.y <= plane.max_y;
-    let pole = [90.0, -90.0].into_iter().find(|lat| flat.forward_checked(Coord::new(center.x, *lat)).is_some_and(holds));
+    // Only a pole the projection places: Web Mercator puts its own at 85°.
+    let pole = [90.0, -90.0].into_iter().find(|lat| {
+        let at = Coord::new(center.x, *lat);
+        rustgis_map::layout::frame_center_placed(map, at) && flat.forward_checked(at).is_some_and(holds)
+    });
     if let Some(pole) = pole {
         let far = places.iter().map(|c| (c.y - pole).abs()).fold(0.0, f64::max);
         return Extent::new(-far, -far, far, far);

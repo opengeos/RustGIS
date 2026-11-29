@@ -177,6 +177,23 @@ fn a_rectangle_over_the_antimeridian_keeps_its_size() {
     centred_on(&s, &l, rect);
 }
 
+/// Web Mercator draws its poles at 85°, so a rectangle there is around none.
+#[test]
+fn a_web_mercator_rectangle_is_around_no_pole() {
+    let mut s = world();
+    let (r, _) = in_map(&mut s, [-5_000_000.0, 19_000_000.0, 5_000_000.0, 20_100_000.0], "EPSG:3857").unwrap();
+    assert_eq!(r["grid"].as_f64(), Some(30.0));
+}
+
+/// A frame centred past 85° on Web Mercator would be drawn at 85°, away from the rectangle.
+#[test]
+fn a_rectangle_a_frame_cant_be_centred_on_is_refused() {
+    let mut s = world();
+    let err = in_map(&mut s, [-5_000.0, 21_000_000.0, 5_000.0, 21_010_000.0], "EPSG:3857").unwrap_err();
+    assert_eq!(err, "the extent's centre has no place on the map");
+    assert!(s.project.layouts.is_empty());
+}
+
 /// Around a pole the width in longitude says nothing: the size is twice the way to the pole.
 #[test]
 fn a_rectangle_around_the_pole_takes_its_size_from_the_latitude() {
