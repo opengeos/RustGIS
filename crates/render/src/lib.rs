@@ -3529,22 +3529,8 @@ fn gpu_turned(
         }
         clear = scene.clear;
         // A long band is drawn at a lower pixel density (`band_view`): its strokes and markers,
-        // sized in its pixels, are brought to the view's.
-        let k = (view.pixels_per_point / v.pixels_per_point.max(1e-9)) as f32;
-        let mut scene = scene;
-        if (k - 1.0).abs() > 1e-6 {
-            for c in &mut scene.cmds {
-                match c {
-                    DrawCmd::Mesh { vertices, .. } => std::sync::Arc::make_mut(vertices).iter_mut().for_each(|v| v.stroke_px *= k),
-                    DrawCmd::Points { instances, .. } => std::sync::Arc::make_mut(instances).iter_mut().for_each(|p| p.radius_px *= k),
-                    DrawCmd::Image { .. }
-                    | DrawCmd::Extrusion { .. }
-                    | DrawCmd::Tiles { .. }
-                    | DrawCmd::LiveTiles { .. }
-                    | DrawCmd::TileMeshes { .. } => {}
-                }
-            }
-        }
+        // sized in its pixels, are brought to the view's as they are drawn (`CmdClip::px`).
+        let px = (view.pixels_per_point / v.pixels_per_point.max(1e-9)) as f32;
         for a in scene.attribution {
             if !attribution.contains(&a) {
                 attribution.push(a);
@@ -3570,7 +3556,7 @@ fn gpu_turned(
         // falls between them.
         let near = if i == 0 { 0.0 } else { b.depth.0 as f32 };
         let far = if i == last { f32::MAX } else { b.depth.1 as f32 };
-        let clip = CmdClip { depth: [near, far], upright: false };
+        let clip = CmdClip { depth: [near, far], px, ..CmdClip::ALL };
         clips.extend(std::iter::repeat_n(clip, scene.cmds.len()));
         cmds.extend(scene.cmds);
     }

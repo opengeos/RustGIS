@@ -34,22 +34,29 @@ use crate::mesh_tiles::MadeTile;
 
 /// The most bytes of meshes kept, with what each was made from ([`ENTRY_BYTES`] and its rows): a
 /// sixteenth of the computer's memory, from 128 MB (about 3.3 million vertices; a phone, a
-/// computer whose memory isn't known) to 640 MB, as the scene's budget ([`crate::mesh::scene_vertices`]),
-/// so a scene's layers can all be kept: a pan or a tilted view's pan then makes only the tiles it
-/// brings in. 32 MB in the browser. The meshes kept are shared with the scene on screen, so what
+/// computer whose memory isn't known) to 640 MB. From about 4 GB of memory up it is at least the
+/// scene's budget ([`crate::mesh::scene_vertices`], 240 MB and up), so a scene's layers can all be
+/// kept: a pan or a tilted view's pan then makes only the tiles it brings in. Below that, and on a
+/// phone, a big scene keeps what fits (the near bands first, as a tilted view draws them) and a pan
+/// makes the rest again, as before. 32 MB in the browser. The meshes kept are shared with the scene on screen, so what
 /// this holds beside it is mostly the tiles of the last scene no longer in view. Past it, the
 /// meshes used longest ago go first, but never one a scene being drawn has used ([`Scene`]): when
 /// the newest doesn't fit beside those, it isn't kept. Read once (`memory::physical`).
 pub(crate) fn max_bytes() -> usize {
-    const FLOOR: usize = 128 << 20;
-    const CEILING: usize = 640 << 20;
     if cfg!(target_arch = "wasm32") {
         return 32 << 20;
     }
-    if rustgis_data::memory::on_phone() {
+    max_bytes_for(rustgis_data::memory::physical(), rustgis_data::memory::on_phone())
+}
+
+/// [`max_bytes`] on a computer with `memory` bytes (`None`: not known), or on a phone.
+fn max_bytes_for(memory: Option<u64>, phone: bool) -> usize {
+    const FLOOR: usize = 128 << 20;
+    const CEILING: usize = 640 << 20;
+    if phone {
         return FLOOR;
     }
-    rustgis_data::memory::scaled(rustgis_data::memory::physical().map(|m| m / 4), FLOOR, CEILING, 1)
+    rustgis_data::memory::scaled(memory.map(|m| m / 4), FLOOR, CEILING, 1)
 }
 
 /// What a kept mesh is counted as holding beside its data and rows: its layer's look (the
@@ -159,8 +166,10 @@ struct Kept {
     look: Arc<LayerLook>,
     made: Made,
     /// The rows drawn: the definition query, the display filters at the view's scale and the
-    /// time shown, as they applied.
-    rows: Vec<bool>,
+    /// time shown, as they applied. Shared by the layer's views that drew the same rows (a
+    /// tilted view's bands, a pan), so a layer holds one copy of them, not one a view; each
+    /// view's bytes still count them.
+    rows: Arc<[bool]>,
     /// The layer's Mesh and Points commands, sharing their data with the scenes that drew them.
     cmds: Vec<DrawCmd>,
     /// Its tiles, in grid order, sharing their meshes with `cmds`; none when it isn't tiled or
@@ -295,7 +304,7 @@ pub(crate) fn take(cmds: &mut Vec<DrawCmd>, look: &LayerLook, made: &Made, rows:
         m.clock += 1;
         let clock = m.clock;
         let k = m.kept.iter_mut().find(|k| {
-            k.look.id() == look.id() && k.made.same(made) && k.look.change(look) == Change::Same && k.rows == rows && k.vertices <= room
+            k.look.id() == look.id() && k.made.same(made) && k.look.change(look) == Change::Same && *k.rows == *rows && k.vertices <= room
         })?;
         k.used = clock;
         cmds.extend(k.cmds.iter().filter_map(share));
@@ -319,7 +328,7 @@ pub(crate) fn tiles(look: &LayerLook, made: &Made, rows: &[bool]) -> Arc<[MadeTi
                     && k.look.id() == look.id()
                     && k.made.same_tiles(made)
                     && k.look.change(look) == Change::Same
-                    && k.rows == rows
+                    && *k.rows == *rows
             })
             .max_by_key(|k| k.used)
             .map_or_else(|| Arc::from(Vec::new()), |k| Arc::clone(&k.tiles))
@@ -380,10 +389,14 @@ fn keep_within(
         let mut out: Vec<usize> = Vec::new();
         let mut views: Vec<(u64, usize)> = Vec::new();
         let mut shared: Option<Arc<LayerLook>> = None;
+        let mut same_rows: Option<Arc<[bool]>> = None;
         for (i, k) in m.kept.iter().enumerate().filter(|(_, k)| k.layer == layer) {
             let same_look = k.look.change(&look) == Change::Same;
             if same_look && shared.is_none() {
                 shared = Some(Arc::clone(&k.look));
+            }
+            if same_rows.is_none() && *k.rows == *rows {
+                same_rows = Some(Arc::clone(&k.rows));
             }
             if !same_look || k.made.same(&made) {
                 if m.in_use(k) {
@@ -429,7 +442,8 @@ fn keep_within(
         m.clock += 1;
         let used = m.clock;
         let look = shared.unwrap_or_else(|| Arc::new(look));
-        m.kept.push(Kept { layer, look, made, rows: rows.to_vec(), cmds, tiles: Arc::from(tiles), vertices, bytes, used });
+        let rows = same_rows.unwrap_or_else(|| Arc::from(rows));
+        m.kept.push(Kept { layer, look, made, rows, cmds, tiles: Arc::from(tiles), vertices, bytes, used });
     });
 }
 
@@ -571,10 +585,22 @@ mod tests {
     /// memory's own).
     #[test]
     fn the_meshes_kept_scale_with_the_memory() {
-        let m = max_bytes();
-        assert!((128 << 20..=640 << 20).contains(&m), "{m}");
-        let sixteenth = rustgis_data::memory::physical().map(|p| usize::try_from(p / 16).unwrap_or(usize::MAX));
-        assert_eq!(m, sixteenth.map_or(128 << 20, |s| s.clamp(128 << 20, 640 << 20)));
+        const MB: usize = 1 << 20;
+        const GB: u64 = 1 << 30;
+        for (memory, phone, want) in [
+            (None, false, 128 * MB),
+            (Some(GB), false, 128 * MB),
+            (Some(4 * GB), false, 256 * MB),
+            (Some(8 * GB), false, 512 * MB),
+            (Some(64 * GB), false, 640 * MB),
+            (Some(8 * GB), true, 128 * MB),
+        ] {
+            assert_eq!(super::max_bytes_for(memory, phone), want, "{memory:?} bytes, phone {phone}");
+        }
+        // From about 4 GB up a scene's least budget (6 million vertices at 40 bytes,
+        // `mesh::scene_vertices`) can all be kept; both are a sixteenth of the memory past it.
+        assert!(super::max_bytes_for(Some(4 * GB), false) >= 6_000_000 * 40);
+        assert!(super::max_bytes_for(Some(2 * GB), false) < 6_000_000 * 40);
     }
 
     /// A tilted view's pan keeps its bands' scales: each band takes the meshes of its tiles still
@@ -619,6 +645,36 @@ mod tests {
         assert_eq!(super::taken().len(), bands, "one whole mesh a band");
         let shared = meshes(&afresh).into_iter().map(|m| m.0).collect::<Vec<_>>();
         assert_eq!(meshes(&again).into_iter().map(|m| m.0).collect::<Vec<_>>(), shared);
+    }
+
+    /// A long band, drawn at a lower pixel density, brings its strokes to the view's as they are
+    /// drawn (`CmdClip::px`), not by writing its meshes: the same view again shares the meshes
+    /// the last scene kept, not copies of them.
+    #[test]
+    fn a_long_bands_kept_meshes_are_shared_not_copied() {
+        super::clear();
+        let mut m = Map::new("Map");
+        m.basemap = rustgis_map::Basemap::Blank;
+        m.graticule = false;
+        let mut d = Dataset::new("lines", GeometryType::Polyline, vec![]);
+        for n in 0u32..20 {
+            let k = f64::from(n);
+            d.push(Some(Geometry::Line(vec![vec![Coord::new(-14.0 + k, -9.0), Coord::new(12.0 - k, 11.0)]])), vec![]);
+        }
+        m.add_dataset(d);
+        let view = View {
+            width: 1600.0,
+            height: 1000.0,
+            pixels_per_point: 4.0,
+            camera: Camera { center: rustgis_geom::lonlat_to_merc(Coord::new(0.0, -2.0)), res: 400.0, bearing: 0.0, pitch: 60.0 },
+            sky: false,
+        };
+        let first = scene(&mut m, &view);
+        assert!(first.clips.iter().any(|c| c.px > 1.0), "a band at a lower density: {:?}", first.clips);
+        let again = scene(&mut m, &view);
+        let shared = |s: &GpuScene| meshes(s).into_iter().map(|m| m.0).collect::<Vec<_>>();
+        assert!(!shared(&first).is_empty());
+        assert_eq!(shared(&again), shared(&first), "the kept meshes, not copies");
     }
 
     /// A scene stopped by a memory warning may still be drawing: what it makes after the release
