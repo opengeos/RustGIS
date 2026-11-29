@@ -220,9 +220,13 @@ impl AssistantState {
     /// and what a command asked to send goes into the box with it.
     pub(crate) fn hold(&mut self) {
         self.send_when_ready = false;
-        // Each goes above what the box holds, so the newest goes first and the oldest ends on top.
-        for text in std::mem::take(&mut self.asked).into_iter().rev() {
-            to_box(self, &text);
+        // Above what the box holds, oldest first. Each was asked for by itself, so one said twice
+        // stays twice.
+        let asked = std::mem::take(&mut self.asked);
+        if !asked.is_empty() {
+            let lines: Vec<&str> =
+                asked.iter().map(String::as_str).chain((!self.input.trim().is_empty()).then_some(self.input.as_str())).collect();
+            self.input = lines.join("\n");
         }
     }
 }

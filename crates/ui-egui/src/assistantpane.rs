@@ -1701,10 +1701,17 @@ pub(crate) mod tests {
         app.assistant.send_when_ready = true;
         app.assistant.asked.push("asked".into());
         app.assistant.asked.push("asked next".into());
+        app.assistant.asked.push("asked next".into());
         assistant::forget_sign_in(&mut app, &mut cfg);
         assert!(!app.assistant.sending_when_ready() && app.assistant.asked.is_empty());
-        // In the order they were asked for, above what was being written.
-        assert_eq!(app.assistant.input, "asked\nasked next\nwaited");
+        // In the order they were asked for, above what was being written, one asked for twice
+        // kept twice.
+        assert_eq!(app.assistant.input, "asked\nasked next\nasked next\nwaited");
+        // The same with nothing being written.
+        app.assistant.input.clear();
+        app.assistant.asked = vec!["again".into(), "again".into()];
+        app.assistant.hold();
+        assert_eq!(app.assistant.input, "again\nagain");
     }
 
     /// A new conversation, or a peer's project replacing this one, sends nothing still waiting
