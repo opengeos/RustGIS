@@ -181,6 +181,7 @@ const COMMAND_CAPABILITIES: &[(&str, CommandCheck)] = &[
     ("label-weight", command_weighs_labels),
     ("label-clearance", command_clears_labels),
     ("label-duplicates", command_removes_duplicate_labels),
+    ("layer-raster-mask", command_masks_by_raster),
     ("tile-resampling", command_resamples_tiles),
     ("layout-page-color", command_colours_the_page),
     ("layout-text-statistics", command_uses_text_statistics),
@@ -256,6 +257,16 @@ fn command_sets_terrain_type(id: &str, params: &Value) -> bool {
     match id {
         "raster.symbology" => crate::cmd::raster::symbology_is_relief(params) && crate::cmd::f(params, "terrain").is_some_and(|v| v != 0.0),
         "script.run" => params.get("script").and_then(Value::as_str).is_some_and(|s| script_uses(s, command_sets_terrain_type)),
+        _ => false,
+    }
+}
+
+/// A saved `layer.mask` that masks by a raster's values (#3147): an older reader refuses the
+/// object, so the step fails where it would mask.
+fn command_masks_by_raster(id: &str, params: &Value) -> bool {
+    match id {
+        "layer.mask" => params.get("mask").is_some_and(Value::is_object),
+        "script.run" => params.get("script").and_then(Value::as_str).is_some_and(|s| script_uses(s, command_masks_by_raster)),
         _ => false,
     }
 }
@@ -1150,6 +1161,8 @@ fn layer_capabilities(layer: &Layer) -> Vec<&'static str> {
         (layer.has_picture_markers(), "picture-markers"),
         (layer.any_picture(svg_picture), "svg-markers"),
         (zarr_window(layer), "zarr-window"),
+        // Masked by a raster's values (#3147): an older reader would draw it whole and save it so.
+        (layer.raster_mask.is_some(), "layer-raster-mask"),
         (label_guide(layer), "label-guide"),
         (label_weight(layer), "label-weight"),
         (label_clearance(layer), "label-clearance"),
@@ -1179,7 +1192,7 @@ fn map_capabilities<'a>(maps: impl IntoIterator<Item = &'a Map>) -> Vec<&'static
         mut on_top,
         mut grid_color,
     ) = (false, false, false, false, false, false, false, false, false, false, false, false, false, false, false);
-    let (mut polygon, mut svg) = (false, false);
+    let (mut polygon, mut svg, mut raster_mask) = (false, false, false);
     let (mut offline_area_id, mut paper, mut native, mut guided, mut weighed, mut cleared, mut deduped) =
         (false, false, false, false, false, false, false);
     let (mut crisp, mut bed, mut walls_top, mut soft, mut aerial, mut terrain_type) = (false, false, false, false, false, false);
@@ -1227,6 +1240,7 @@ fn map_capabilities<'a>(maps: impl IntoIterator<Item = &'a Map>) -> Vec<&'static
         svg |= map.layers.iter().any(|layer| layer.any_picture(svg_picture));
         zarr |= map.layers.iter().any(zarr_window);
         native |= map.layers.iter().any(|layer| held_natively(&layer.dataset));
+        raster_mask |= map.layers.iter().any(|layer| layer.raster_mask.is_some());
         legends |= map.tiles.iter().any(|tile| {
             tile.legends.iter().any(|legend| rustgis_data::login_address::inner(&legend.url).len() > rustgis_map::tiles::MAX_LEGEND_URL)
         });
@@ -1251,6 +1265,7 @@ fn map_capabilities<'a>(maps: impl IntoIterator<Item = &'a Map>) -> Vec<&'static
         (pictures, "picture-markers"),
         (svg, "svg-markers"),
         (zarr, "zarr-window"),
+        (raster_mask, "layer-raster-mask"),
         (guided, "label-guide"),
         (weighed, "label-weight"),
         (cleared, "label-clearance"),
@@ -1785,6 +1800,9 @@ mod tests {
             (&[], "raster.symbology", json!({"type": "hillshade", "terrain": "0"})),
             (&[], "raster.symbology", json!({"type": "stretch", "terrain": 0.6})),
             (&[], "raster.symbology", json!({"terrain": 0.6})),
+            (&["layer-raster-mask"], "layer.mask", json!({"mask": {"raster": "Slope", "min": 25}})),
+            (&[], "layer.mask", json!({"mask": "Countries"})),
+            (&[], "layer.mask", json!({"mask": null})),
             // An SVG image is a picture marker as well, in a node as in a saved command.
             (&["picture-markers", "svg-markers"], "layer.marker", json!({"image": svg})),
             (&[], "buffer", json!({"input": "Cities", "distance": 1})),
