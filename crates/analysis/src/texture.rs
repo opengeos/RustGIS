@@ -4,7 +4,11 @@
 //! In frequency the filter multiplies the elevations by `|k|^α` (`k` in radians per metre), the
 //! symbol of `(−Δ)^(α/2)`: α 2 would be the Laplacian itself, and below 1 it keeps the large
 //! valleys as well as the small ones. A whole-model filter in frequency is a kernel as large as
-//! the model in space, so it is worked out with FFTs. Written from the published method.
+//! the model in space, so it is worked out with FFTs.
+//!
+//! The method is Leland Brown's, "Texture Shading: A New Technique for Depicting Terrain Relief",
+//! a paper at the 9th ICA Mountain Cartography Workshop, Banff, Canada, 22–26 April 2014. This
+//! code was written from that publication; no other code was followed.
 //!
 //! The model's mean is removed and its edges are mirrored [`PAD`] cells out on each side, so that
 //! the FFT, which wraps the grid around, doesn't set one edge against the other. Each padded side
