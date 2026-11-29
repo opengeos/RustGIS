@@ -66,14 +66,15 @@ fn only_the_marked_part_of_a_composed_string_is_put_back() {
 }
 
 #[test]
-fn a_display_form_cut_anywhere_leaves_no_mark() {
+fn a_display_form_cut_anywhere_keeps_its_text() {
     set_current(fa());
     let (shown, _) = message();
     set_current(Lang::EN);
+    let letters = |s: &str| s.chars().filter(|c| !MARKS.contains(c)).count();
     for (at, _) in shown.char_indices() {
         for piece in [&shown[..at], &shown[at..]] {
             let back = logical(piece).unwrap_or_else(|| piece.to_owned());
-            assert!(!marked(&back), "{piece:?} gave {back:?}");
+            assert_eq!(letters(&back), letters(piece), "{piece:?} gave {back:?}");
         }
     }
 }
@@ -227,18 +228,18 @@ fn data_in_logical_order_is_painted_in_display_form() {
     assert!(texts.contains(&shown) && texts.iter().any(|t| t == "Cities"), "{texts:?}");
 }
 
+/// A mark with no partner, as data may hold, is neither removed nor reorders anything.
 #[test]
-fn a_mark_with_no_partner_reorders_nothing() {
+fn a_mark_with_no_partner_is_left_where_it_is() {
     set_current(fa());
     let (shown, _) = message();
     set_current(Lang::EN);
     for mark in MARKS {
-        let cut = format!("abc (d){mark} def");
-        assert_eq!(logical(&cut).as_deref(), Some("abc (d) def"), "{mark:?}");
+        assert_eq!(logical(&format!("abc (d){mark} def")), None, "{mark:?}");
     }
-    // A run whose end was cut off stays as it is painted.
+    // A run and a line whose ends were cut off stay as they are painted.
     let end = shown.rfind(RUN_END).unwrap();
-    assert_eq!(logical(&shown[..end]), Some(shown[..end].replace(MARKS, "")));
+    assert_eq!(logical(&shown[..end]), None);
 }
 
 #[test]
@@ -261,4 +262,38 @@ fn a_layer_named_in_logical_order_is_painted_in_display_form_in_the_app() {
     set_current(Lang::EN);
     assert!(texts.contains(&expected), "{texts:?}");
     assert!(!texts.iter().any(|t| t == data), "{texts:?}");
+}
+
+/// A text field places its caret and clicks by what it laid out, so that is what it paints.
+#[test]
+fn a_text_field_paints_what_it_edits() {
+    let mut value = String::from("رود GeoPackage 42");
+    let data = value.clone();
+    let mut h = egui_kittest::Harness::builder().allow_missing_glyphs().with_accessibility_check(false).build_ui(move |ui| {
+        if ui.ctx().plugin_opt::<LogicalOutput>().is_none() {
+            ui.ctx().add_plugin(LogicalOutput);
+        }
+        ui.text_edit_singleline(&mut value);
+        ui.text_edit_multiline(&mut value);
+    });
+    h.step();
+    let texts = painted_texts(&h);
+    assert_eq!(texts.iter().filter(|t| **t == data).count(), 2, "{texts:?}");
+}
+
+/// The Script box lays its own text out, and paints it as it edits it too.
+#[test]
+fn the_script_box_paints_what_it_edits() {
+    let data = "# رود GeoPackage 42";
+    let mut h = egui_kittest::Harness::builder().allow_missing_glyphs().with_accessibility_check(false).build_ui(move |ui| {
+        if ui.ctx().plugin_opt::<LogicalOutput>().is_none() {
+            ui.ctx().add_plugin(LogicalOutput);
+        }
+        let palette = crate::scriptcolor::Palette::of(&crate::theme::Tokens::light());
+        let galley = crate::scriptcolor::layout(ui, data, &[], palette, 600.0);
+        ui.painter().galley(egui::pos2(8.0, 8.0), galley, egui::Color32::WHITE);
+    });
+    h.step();
+    let texts = painted_texts(&h);
+    assert!(texts.iter().any(|t| t == data), "{texts:?}");
 }

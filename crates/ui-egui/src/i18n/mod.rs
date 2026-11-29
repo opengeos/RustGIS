@@ -560,14 +560,15 @@ pub(crate) fn outgoing_params(value: &mut serde_json::Value) {
 }
 
 /// The display form of data painted as it is kept, in logical order: each right-to-left line
-/// that carries no mark, rewritten. `None` when `text` paints as it should already. Without the
-/// marks, so it takes the room and the byte count of `text`.
+/// that is no display form already, rewritten. `None` when `text` paints as it should. For
+/// painting only, so no mark is kept: they take no room.
 fn painted(text: &str) -> Option<String> {
     if !rtl::has_rtl(text) {
         return None;
     }
+    // A line with a pair of marks is a display form already.
     let lines: Vec<String> =
-        text.split('\n').map(|line| if line.contains(MARKS) { line.to_owned() } else { rtl::visual(line).replace(MARKS, "") }).collect();
+        text.split('\n').map(|line| if logical(line).is_some() { line.to_owned() } else { rtl::visual(line).replace(MARKS, "") }).collect();
     Some(lines.join("\n")).filter(|painted| painted != text)
 }
 
@@ -580,14 +581,30 @@ fn for_each_text(shape: &mut egui::Shape, f: &mut impl FnMut(&mut egui::epaint::
     }
 }
 
-/// `galley` laid out again in display form, when it shows data kept in logical order. One whose
-/// mesh something else changed (a selection painted into it) is left as it is, as is text of
-/// several formats, whose ranges a reordering would not keep.
-fn repainted(ctx: &egui::Context, galley: &egui::Galley) -> Option<std::sync::Arc<egui::Galley>> {
-    if galley.job.sections.len() != 1 {
+/// The text to lay `galley` out again with, when it shows data kept in logical order. None for
+/// a text field's (the only galleys egui keeps trailing whitespace in), whose caret and clicks
+/// follow what it laid out, nor for text of several formats, whose ranges a reordering would not
+/// keep.
+fn repaint_text(galley: &egui::Galley) -> Option<String> {
+    if galley.job.keep_trailing_whitespace || galley.job.sections.len() != 1 {
         return None;
     }
-    let text = painted(&galley.job.text)?;
+    painted(&galley.job.text)
+}
+
+/// Whether any text in `shape` is to be laid out again, told without copying it.
+fn needs_repaint(shape: &egui::Shape) -> bool {
+    match shape {
+        egui::Shape::Text(text) => repaint_text(&text.galley).is_some(),
+        egui::Shape::Vec(shapes) => shapes.iter().any(needs_repaint),
+        _ => false,
+    }
+}
+
+/// `galley` laid out again in display form ([`repaint_text`]). One whose mesh something else
+/// changed (a selection painted into it) is left as it is.
+fn repainted(ctx: &egui::Context, galley: &egui::Galley) -> Option<std::sync::Arc<egui::Galley>> {
+    let text = repaint_text(galley)?;
     let mut job = (*galley.job).clone();
     if ctx.fonts_mut(|fonts| fonts.layout_job(job.clone())).num_vertices != galley.num_vertices {
         return None;
@@ -618,10 +635,7 @@ impl egui::Plugin for LogicalOutput {
         for layer in layers {
             let mut shapes: Vec<(usize, egui::Shape)> = ctx.graphics(|graphics| {
                 let entries = graphics.get(layer).into_iter().flat_map(|list| list.all_entries().enumerate());
-                entries
-                    .filter(|(_, entry)| matches!(entry.shape, egui::Shape::Text(_) | egui::Shape::Vec(_)))
-                    .map(|(i, entry)| (i, entry.shape.clone()))
-                    .collect()
+                entries.filter(|(_, entry)| needs_repaint(&entry.shape)).map(|(i, entry)| (i, entry.shape.clone())).collect()
             });
             // Laid out outside the lock `graphics` holds.
             shapes.retain_mut(|(_, shape)| {
