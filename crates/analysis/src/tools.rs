@@ -1652,27 +1652,28 @@ where
                 }
             }
             // Overlay closes paths implicitly. Polygon::new closes them again on output.
-            if let Some((_, open)) = ring.0.split_last() {
-                let path: Vec<_> = open
-                    .iter()
-                    .map(|c| {
-                        let point = [c.x, c.y];
-                        supported &= point.is_in_safe_range();
-                        point
-                    })
-                    .collect();
-                // The holes of an exterior that encloses nothing would cut its neighbors.
-                let nothing = !hole
-                    && unsure
-                    && supported
-                    && !poly.interiors().is_empty()
-                    && FloatOverlay::with_subj_custom(&path, OverlayOptions::<f64, i32>::ogc(), Default::default())
-                        .overlay(OverlayRule::Subject, FillRule::NonZero)
-                        .is_empty();
-                subject.push(path);
-                if nothing {
-                    break;
-                }
+            let path: Vec<_> = ring
+                .0
+                .split_last()
+                .map_or(&[][..], |(_, open)| open)
+                .iter()
+                .map(|c| {
+                    let point = [c.x, c.y];
+                    supported &= point.is_in_safe_range();
+                    point
+                })
+                .collect();
+            // The holes of an exterior that encloses nothing would cut its neighbors.
+            let nothing = !hole
+                && unsure
+                && supported
+                && !poly.interiors().is_empty()
+                && FloatOverlay::with_subj_custom(&path, OverlayOptions::<f64, i32>::ogc(), Default::default())
+                    .overlay(OverlayRule::Subject, FillRule::NonZero)
+                    .is_empty();
+            subject.push(path);
+            if nothing {
+                break;
             }
         }
     }
@@ -9898,14 +9899,14 @@ mod tests {
     }
 
     /// What `union` returns, failing the test after 15 s: a contour loop would hang CI.
-    #[cfg(not(target_arch = "wasm32"))]
     fn finishes<T: Send + 'static>(union: impl FnOnce() -> T + Send + 'static) -> T {
         let (send, received) = std::sync::mpsc::channel();
         let worker = std::thread::Builder::new().spawn(move || send.send(union()).unwrap()).unwrap();
         // test-wait: bound the wait so a contour loop fails the test instead of hanging CI.
-        let result = received.recv_timeout(std::time::Duration::from_secs(15)).expect("polygon union did not finish");
-        worker.join().unwrap();
-        result
+        let result = received.recv_timeout(std::time::Duration::from_secs(15));
+        assert_ne!(result.as_ref().err(), Some(&std::sync::mpsc::RecvTimeoutError::Timeout), "polygon union did not finish");
+        worker.join().unwrap_or_else(|panic| std::panic::resume_unwind(panic));
+        result.unwrap()
     }
 
     #[cfg(not(target_arch = "wasm32"))]
@@ -9942,31 +9943,35 @@ mod tests {
 
     #[test]
     fn dissolve_union_keeps_shells_after_a_collapsed_exterior() {
-        let hole = geo::Rect::new((0.0, 0.0), (2.0, 2.0)).to_polygon();
-        let collapsed = geo::Polygon::new(vec![(0.0, 0.0), (1.0, 0.0), (2.0, 0.0)].into(), vec![hole.exterior().clone()]);
-        let a = geo::Rect::new((3.0, 0.0), (4.0, 1.0)).to_polygon();
-        let b = geo::Rect::new((5.0, 0.0), (6.0, 1.0)).to_polygon();
+        finishes(|| {
+            let hole = geo::Rect::new((0.0, 0.0), (2.0, 2.0)).to_polygon();
+            let collapsed = geo::Polygon::new(vec![(0.0, 0.0), (1.0, 0.0), (2.0, 0.0)].into(), vec![hole.exterior().clone()]);
+            let a = geo::Rect::new((3.0, 0.0), (4.0, 1.0)).to_polygon();
+            let b = geo::Rect::new((5.0, 0.0), (6.0, 1.0)).to_polygon();
 
-        let union = dissolve_union([&collapsed, &a, &b]);
-        assert_eq!(union.0.len(), 2);
-        assert!((geo::Area::unsigned_area(&union) - 2.0).abs() < 1e-9);
+            let union = dissolve_union([&collapsed, &a, &b]);
+            assert_eq!(union.0.len(), 2);
+            assert!((geo::Area::unsigned_area(&union) - 2.0).abs() < 1e-9);
+        });
     }
 
-    /// An exterior that encloses nothing doesn't cut the polygons its hole covers, whether its
-    /// vertices lie on one line or it goes out and back along two, and whichever comes first.
+    /// An exterior that encloses nothing doesn't cut the polygons its hole covers: it has no
+    /// vertices, they lie on one line, or it goes out and back along two, whichever comes first.
     #[test]
     fn dissolve_union_leaves_a_collapsed_exteriors_holes_out() {
-        let hole = geo::Rect::new((0.0, 0.0), (2.0, 2.0)).to_polygon().exterior().clone();
-        let square = geo::Rect::new((0.5, 0.5), (1.5, 1.5)).to_polygon();
-        // The second one's area rounds to -1.1e-16, not zero.
-        let there_and_back = vec![(0.1, 0.1), (0.5, 0.7), (2.2, 1.4), (2.8, 0.8), (2.2, 1.4), (0.5, 0.7)];
-        for flat in [vec![(0.0, 0.0), (1.0, 0.0), (2.0, 0.0)], there_and_back] {
-            let collapsed = geo::Polygon::new(flat.into(), vec![hole.clone()]);
-            for group in [[&collapsed, &square], [&square, &collapsed]] {
-                let union = dissolve_union(group);
-                assert!((geo::Area::unsigned_area(&union) - 1.0).abs() < 1e-9, "{union:?}");
+        finishes(|| {
+            let hole = geo::Rect::new((0.0, 0.0), (2.0, 2.0)).to_polygon().exterior().clone();
+            let square = geo::Rect::new((0.5, 0.5), (1.5, 1.5)).to_polygon();
+            // Its area rounds to -1.1e-16, not zero.
+            let there_and_back = vec![(0.1, 0.1), (0.5, 0.7), (2.2, 1.4), (2.8, 0.8), (2.2, 1.4), (0.5, 0.7)];
+            for flat in [vec![], vec![(0.0, 0.0), (1.0, 0.0), (2.0, 0.0)], there_and_back] {
+                let collapsed = geo::Polygon::new(flat.into(), vec![hole.clone()]);
+                for group in [[&collapsed, &square], [&square, &collapsed]] {
+                    let union = dissolve_union(group);
+                    assert!((geo::Area::unsigned_area(&union) - 1.0).abs() < 1e-9, "{union:?}");
+                }
             }
-        }
+        });
     }
 
     /// A ring with a spike at its lexicographically least vertex has no winding there, and one
@@ -9975,55 +9980,63 @@ mod tests {
     /// across at projected coordinates, where products of them would swallow their area.
     #[test]
     fn dissolve_union_keeps_rings_with_a_spike_at_their_least_vertex() {
-        use geo::{Area, MapCoords, Winding};
-        type Ring = geo::LineString<f64>;
+        finishes(|| {
+            use geo::{Area, MapCoords, Winding};
+            type Ring = geo::LineString<f64>;
 
-        let clockwise: Ring =
-            vec![(0.0, 0.0), (10.0, 0.0), (10.0, 10.0), (30.0, 10.0), (30.0, -10.0), (10.0, -10.0), (10.0, 0.0), (0.0, 0.0)].into();
-        let reversed = |r: &Ring| Ring::new(r.0.iter().rev().copied().collect());
-        let rect = |x, y, w, h| geo::Rect::new((x, y), (x + w, y + h)).to_polygon();
-        let solid = |r: &Ring| geo::Polygon::new(r.clone(), vec![]);
-        let square = rect(50.0, 0.0, 1.0, 1.0);
-        let window = rect(15.0, -5.0, 5.0, 10.0).exterior().clone();
-        assert_eq!(clockwise.winding_order(), None);
-        // Closed through a point on either side, so it passes its least vertex twice.
-        let through = |y| Ring::new([(2.0, y).into()].into_iter().chain(clockwise.0.iter().copied()).chain([(2.0, y).into()]).collect());
-        let rings = [clockwise.clone(), through(-3.0), through(3.0)];
-        for ring in rings.iter().flat_map(|r| [r.clone(), reversed(r)]) {
-            let spiked = solid(&ring);
-            let away = Ring::new(clockwise.0.iter().map(|c| geo::Coord { x: c.x + 100.0, y: c.y }).collect());
-            let mut groups = vec![
-                (vec![spiked.clone()], 400.0),
-                (vec![spiked.clone(), square.clone()], 401.0),
-                (vec![square.clone(), spiked.clone()], 401.0),
-                (vec![spiked.clone(), solid(&away)], 800.0),
-                (vec![spiked.clone(), solid(&reversed(&away))], 800.0),
-                (vec![geo::Polygon::new(rect(-5.0, -20.0, 45.0, 40.0).exterior().clone(), vec![ring.clone()])], 1400.0),
-            ];
-            for hole in [window.clone(), reversed(&window)] {
-                groups.push((vec![geo::Polygon::new(ring.clone(), vec![hole])], 350.0));
-            }
-            for (polys, expected) in groups {
-                for (scale, x, y) in [(1.0, 0.0, 0.0), (0.001, 500_000.0, 5_000_000.0)] {
-                    let placed: Vec<_> =
-                        polys.iter().map(|p| p.map_coords(|c| geo::Coord { x: x + c.x * scale, y: y + c.y * scale })).collect();
-                    let area = dissolve_union(&placed).unsigned_area() / (scale * scale);
-                    assert!((area - expected).abs() < 0.01, "area {area}, expected {expected}: {placed:?}");
+            let clockwise: Ring =
+                vec![(0.0, 0.0), (10.0, 0.0), (10.0, 10.0), (30.0, 10.0), (30.0, -10.0), (10.0, -10.0), (10.0, 0.0), (0.0, 0.0)].into();
+            let reversed = |r: &Ring| Ring::new(r.0.iter().rev().copied().collect());
+            let rect = |x, y, w, h| geo::Rect::new((x, y), (x + w, y + h)).to_polygon();
+            let solid = |r: &Ring| geo::Polygon::new(r.clone(), vec![]);
+            let square = rect(50.0, 0.0, 1.0, 1.0);
+            let window = rect(15.0, -5.0, 5.0, 10.0).exterior().clone();
+            assert_eq!(clockwise.winding_order(), None);
+            // Closed through a point on either side, so it passes its least vertex twice.
+            let through =
+                |y| Ring::new([(2.0, y).into()].into_iter().chain(clockwise.0.iter().copied()).chain([(2.0, y).into()]).collect());
+            let rings = [clockwise.clone(), through(-3.0), through(3.0)];
+            for ring in rings.iter().flat_map(|r| [r.clone(), reversed(r)]) {
+                let spiked = solid(&ring);
+                let away = Ring::new(clockwise.0.iter().map(|c| geo::Coord { x: c.x + 100.0, y: c.y }).collect());
+                let mut groups = vec![
+                    (vec![spiked.clone()], 400.0),
+                    (vec![spiked.clone(), square.clone()], 401.0),
+                    (vec![square.clone(), spiked.clone()], 401.0),
+                    (vec![spiked.clone(), solid(&away)], 800.0),
+                    (vec![spiked.clone(), solid(&reversed(&away))], 800.0),
+                    (vec![geo::Polygon::new(rect(-5.0, -20.0, 45.0, 40.0).exterior().clone(), vec![ring.clone()])], 1400.0),
+                ];
+                for hole in [window.clone(), reversed(&window)] {
+                    groups.push((vec![geo::Polygon::new(ring.clone(), vec![hole])], 350.0));
+                }
+                for (polys, expected) in groups {
+                    for (scale, x, y) in [(1.0, 0.0, 0.0), (0.001, 500_000.0, 5_000_000.0)] {
+                        let placed: Vec<_> =
+                            polys.iter().map(|p| p.map_coords(|c| geo::Coord { x: x + c.x * scale, y: y + c.y * scale })).collect();
+                        let area = dissolve_union(&placed).unsigned_area() / (scale * scale);
+                        assert!((area - expected).abs() < 0.01, "area {area}, expected {expected}: {placed:?}");
+                    }
                 }
             }
-        }
+        });
     }
 
-    #[cfg(not(target_arch = "wasm32"))]
     #[test]
     fn dissolve_union_falls_back_for_out_of_range_exteriors_and_holes() {
-        let wide = geo::LineString::from(vec![(0.0, 0.0), (1e160, 1.0), (1.0, 1.0), (0.0, 1.0)]);
-        let shell = geo::Rect::new((-1.0, -1.0), (2.0, 2.0)).to_polygon();
-        let wide_shell = geo::Polygon::new(wide.clone(), vec![]);
-        let wide_hole = geo::Polygon::new(shell.exterior().clone(), vec![wide]);
-        finishes(move || {
-            for poly in [&wide_shell, &wide_hole] {
-                assert_eq!(dissolve_union([poly]), geo_union_all([poly]));
+        finishes(|| {
+            let shell = geo::Rect::new((-1.0, -1.0), (2.0, 2.0)).to_polygon();
+            let window = geo::Rect::new((15.0, -5.0), (20.0, 5.0)).to_polygon();
+            for x in [1e160, f64::INFINITY] {
+                let wide = geo::LineString::from(vec![(0.0, 0.0), (x, 1.0), (1.0, 1.0), (0.0, 1.0)]);
+                let wide_shell = geo::Polygon::new(wide.clone(), vec![]);
+                let wide_hole = geo::Polygon::new(shell.exterior().clone(), vec![wide]);
+                let spiked = vec![(0.0, 0.0), (10.0, 0.0), (10.0, 10.0), (x, 10.0), (30.0, -10.0), (10.0, -10.0), (10.0, 0.0)];
+                let unsure = geo::Polygon::new(spiked.into(), vec![window.exterior().clone()]);
+                assert!(winding_unsure(unsure.exterior()));
+                for poly in [&wide_shell, &wide_hole, &unsure] {
+                    assert_eq!(dissolve_union([poly]), geo_union_all([poly]));
+                }
             }
         });
     }
@@ -10048,7 +10061,7 @@ mod tests {
             }
             let m = Map(HashMap::from([("polys".to_string(), polys)]));
             let params = serde_json::json!({"input": "polys", "field": "k", "statistics": [{"field": "v", "statistic": "SUM"}]});
-            let res = crate::run("dissolve", &m, &params).unwrap();
+            let res = finishes(move || crate::run("dissolve", &m, &params).unwrap());
             let note = said(&res).into_iter().find(|m| m.contains("left out"));
             let out = layer(res);
             (out.features.len(), out.value(0, 1).as_f64(), out.value(0, 2).as_f64(), note)
@@ -10235,42 +10248,44 @@ mod tests {
     /// whose groups all have an area says nothing.
     #[test]
     fn dissolve_counts_groups_left_without_geometry() {
-        let triangle = |far: f64| {
-            let at = |x, y| Coord::new(x, y);
-            Geometry::Polygon(vec![vec![vec![at(0.0, 0.0), at(far, 1.0), at(1.0, 1.0), at(0.0, 1.0), at(0.0, 0.0)]]])
-        };
-        let empty = [vec![triangle(1e160)], vec![sq(3.0, 3.0, 0.0)], vec![sq(2.0, 0.0, 1.0), triangle(1e12)]];
-        let run = |groups: &[Vec<Geometry>]| {
-            let fields = vec![Field::new("k", FieldType::Integer), Field::new("v", FieldType::Double)];
-            let mut polys = Dataset::new("polys", GeometryType::Polygon, fields);
-            for (k, group) in groups.iter().enumerate() {
-                for g in group {
-                    polys.push(Some(g.clone()), vec![Value::Int(k as i64), Value::Float(2.0)]);
+        finishes(|| {
+            let triangle = |far: f64| {
+                let at = |x, y| Coord::new(x, y);
+                Geometry::Polygon(vec![vec![vec![at(0.0, 0.0), at(far, 1.0), at(1.0, 1.0), at(0.0, 1.0), at(0.0, 0.0)]]])
+            };
+            let empty = [vec![triangle(1e160)], vec![sq(3.0, 3.0, 0.0)], vec![sq(2.0, 0.0, 1.0), triangle(1e12)]];
+            let run = |groups: &[Vec<Geometry>]| {
+                let fields = vec![Field::new("k", FieldType::Integer), Field::new("v", FieldType::Double)];
+                let mut polys = Dataset::new("polys", GeometryType::Polygon, fields);
+                for (k, group) in groups.iter().enumerate() {
+                    for g in group {
+                        polys.push(Some(g.clone()), vec![Value::Int(k as i64), Value::Float(2.0)]);
+                    }
                 }
+                let m = Map(HashMap::from([("polys".to_string(), polys)]));
+                let params = serde_json::json!({"input": "polys", "field": "k", "statistics": [{"field": "v", "statistic": "SUM"}]});
+                let res = crate::run("dissolve", &m, &params).unwrap();
+                let note = said(&res).into_iter().find(|m| m.contains("without geometry"));
+                let out = layer(res);
+                let rows: Vec<_> = (0..out.features.len())
+                    .map(|r| (out.features.row(r).unwrap().geometry().is_some(), out.value(r, 1).as_f64(), out.value(r, 2).as_f64()))
+                    .collect();
+                (rows, note)
+            };
+            let notice = |n: usize| {
+                format!(
+                    "DroppedGeometry: Dissolve: {n} feature(s) written without geometry: merging their polygons left no area (none to begin with, too small or thin beside the group's extent, or coordinates too large to merge)"
+                )
+            };
+            let clean = vec![sq(0.0, 0.0, 1.0), sq(1.0, 0.0, 1.0)];
+            let row = |geometry: bool, group: &[Geometry]| (geometry, Some(group.len() as f64), Some(2.0 * group.len() as f64));
+            for group in &empty {
+                assert_eq!(run(&[clean.clone(), group.clone()]), (vec![row(true, &clean), row(false, group)], Some(notice(1))));
             }
-            let m = Map(HashMap::from([("polys".to_string(), polys)]));
-            let params = serde_json::json!({"input": "polys", "field": "k", "statistics": [{"field": "v", "statistic": "SUM"}]});
-            let res = crate::run("dissolve", &m, &params).unwrap();
-            let note = said(&res).into_iter().find(|m| m.contains("without geometry"));
-            let out = layer(res);
-            let rows: Vec<_> = (0..out.features.len())
-                .map(|r| (out.features.row(r).unwrap().geometry().is_some(), out.value(r, 1).as_f64(), out.value(r, 2).as_f64()))
-                .collect();
-            (rows, note)
-        };
-        let notice = |n: usize| {
-            format!(
-                "DroppedGeometry: Dissolve: {n} feature(s) written without geometry: merging their polygons left no area (none to begin with, too small or thin beside the group's extent, or coordinates too large to merge)"
-            )
-        };
-        let clean = vec![sq(0.0, 0.0, 1.0), sq(1.0, 0.0, 1.0)];
-        let row = |geometry: bool, group: &[Geometry]| (geometry, Some(group.len() as f64), Some(2.0 * group.len() as f64));
-        for group in &empty {
-            assert_eq!(run(&[clean.clone(), group.clone()]), (vec![row(true, &clean), row(false, group)], Some(notice(1))));
-        }
-        let rows = empty.iter().map(|g| row(false, g)).collect();
-        assert_eq!(run(&empty), (rows, Some(notice(3))));
-        assert_eq!(run(std::slice::from_ref(&clean)), (vec![row(true, &clean)], None));
+            let rows = empty.iter().map(|g| row(false, g)).collect();
+            assert_eq!(run(&empty), (rows, Some(notice(3))));
+            assert_eq!(run(std::slice::from_ref(&clean)), (vec![row(true, &clean)], None));
+        });
     }
 
     /// Dissolve's groups, found by their keys' hash: in the order first met, −0 with 0, each NaN
@@ -10296,7 +10311,7 @@ mod tests {
             polys.push(Some(sq(i as f64 * 3.0, 0.0, 1.0)), vec![k]);
         }
         let m = Map(HashMap::from([("polys".to_string(), polys)]));
-        let d = layer(crate::run("dissolve", &m, &serde_json::json!({"input": "polys", "field": "k"})).unwrap());
+        let d = layer(finishes(move || crate::run("dissolve", &m, &serde_json::json!({"input": "polys", "field": "k"})).unwrap()));
         let got: Vec<String> = (0..d.features.len()).map(|r| format!("{:?}×{:?}", d.value(r, 0), d.value(r, 1))).collect();
         assert_eq!(
             got,
