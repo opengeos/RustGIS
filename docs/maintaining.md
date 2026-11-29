@@ -144,6 +144,10 @@ an older reader must refuse them rather than fail on the marker or lose it. Wher
 is an SVG, they also require `svg-markers`: a reader of PNG and JPEG markers only would draw it
 as a circle and refuse the command that sets it.
 
+A layer file holding a group (#2870) lists `groups` and `layers` in place of the one layer and
+requires `layer-group`, so a reader of one layer refuses it by that name rather than as damaged.
+Add Layer File, Add Data and a drop place it as Paste Layers places a copied group.
+
 Projects, model files and web tools that save a percent-slope function require `slope-percent`:
 an older reader must refuse them rather than run the saved function in degrees. Project
 requirements also cover executable task steps, replayable history and notebook command cells.
@@ -303,8 +307,10 @@ has such a frame requires it as well.
 
 Projects with a profile beside a map frame (an element of kind `Profile`) require `layout-profile`,
 so an older reader refuses them instead of dropping the element (#2863 part 2). A saved
-`layout.addElement` of a profile requires it too. A saved `layout.import` whose `text` has one
-requires it as well.
+`layout.addElement` of a profile requires it too, and so does a `layout.update` with a key only a
+profile reads (`band`, `side`, `gap`, `thickness`, `unit`, `lineColor`, `lineWidth`, `guides`,
+`min`, or a `section` given as a name). A saved `layout.import` whose `text` has one requires it as
+well.
 
 Projects with a legend, a scale bar or a grid whose text isn't its default size (`text_size` on
 a legend, 9 points by default, or on a scale bar, 8; `label_size` on a frame's grid, 8) require
