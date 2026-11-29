@@ -617,8 +617,9 @@ pub fn elevation_at(r: &Raster, b: usize, ll: Coord) -> Option<f64> {
 }
 
 /// An elevation profile along a path: (distance from the start in metres, point, elevation).
-/// Each leg runs the short way round the globe, so one crossing the antimeridian stays near it,
-/// and the sample longitudes are given in -180..180 whatever range the path is given in.
+/// Each leg runs the short way round the globe, so one crossing the antimeridian stays near it.
+/// A leg whose ends are under 180° apart keeps the path's own longitudes (a path given in
+/// 0..360 is sampled there); a longer one, which goes round the other way, is given in -180..180.
 pub fn profile(r: &Raster, b: usize, path: &[Coord], samples: usize) -> Vec<(f64, Coord, Option<f64>)> {
     let samples = samples.clamp(2, 10_000);
     if path.iter().any(|p| !p.is_finite()) {
@@ -648,8 +649,14 @@ pub fn profile(r: &Raster, b: usize, path: &[Coord], samples: usize) -> Vec<(f64
         let t = if len > 0.0 { ((d - acc) / len).clamp(0.0, 1.0) } else { 0.0 };
         let at = match (path.get(li), path.get(li + 1)) {
             (Some(a), Some(c)) => {
-                // The short way round, however many turns apart the two longitudes are given.
-                let x = rustgis_geom::fold_lon(a.x + rustgis_geom::fold_lon(c.x - a.x) * t);
+                // A leg already running the short way keeps the path's own longitudes (a sight
+                // line from 190° to 195° stays there); a longer one goes the short way round,
+                // however many turns apart its ends are given, in -180..180.
+                let x = if (c.x - a.x).abs() <= 180.0 {
+                    a.x + (c.x - a.x) * t
+                } else {
+                    rustgis_geom::fold_lon(a.x + rustgis_geom::fold_lon(c.x - a.x) * t)
+                };
                 Coord::new(x, a.y + (c.y - a.y) * t)
             }
             _ => path.last().copied().unwrap_or_default(),
@@ -4055,6 +4062,17 @@ mod tests {
         }
         let mid = prof_turns.get(5).map(|s| s.1.x);
         assert!(mid.is_some_and(|x| x.abs() < 1e-9), "{mid:?}");
+
+        // A leg already the short way keeps the path's own longitudes: 190..195 stays there (not
+        // -170..-165) and still reads the raster, which runs -180..180, at its wrapped columns.
+        let prof_east = profile(&r, 0, &[Coord::new(178.5, 0.0), Coord::new(181.5, 0.0)], 6);
+        assert_eq!(prof_east.len(), 6);
+        for &(_, c, z) in &prof_east {
+            assert!((178.5..=181.5).contains(&c.x), "sample left the path's frame: {c:?}");
+            assert_eq!(z, Some(100.0), "{c:?}");
+        }
+        let prof_frame = profile(&r, 0, &[Coord::new(190.0, 0.0), Coord::new(195.0, 0.0)], 6);
+        assert!(prof_frame.iter().all(|s| (190.0..=195.0).contains(&s.1.x) && s.2 == Some(0.0)), "{prof_frame:?}");
     }
 
     /// A DEM in feet sees as far as the same ground in metres: its radius is metres, not feet
