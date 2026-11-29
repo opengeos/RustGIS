@@ -541,6 +541,9 @@ fn a_refused_picture_file_is_named_by_its_name_never_the_path_given() {
             vec!["secret", "user", "example"],
         ),
         ("https:user:pw@host/x.png".into(), format!("x.png: {}", system("https:user:pw@host/x.png")), vec!["pw@", "user", "host/"]),
+        // A name that would break a line or reorder the refusal isn't said either.
+        (at("a\u{202E}gnp.png"), format!("the picture's file: {}", system(&at("a\u{202E}gnp.png"))), vec!["logos", "gnp", &temp]),
+        (at("a\u{2028}b.png"), format!("the picture's file: {}", system(&at("a\u{2028}b.png"))), vec!["logos", "b.png", &temp]),
     ];
     let state = |s: &Session| (serde_json::to_value(&s.project).unwrap(), s.undo_depth(), s.dirty());
     let before = state(&s);
