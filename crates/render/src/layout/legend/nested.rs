@@ -42,7 +42,7 @@ fn ink_of(l: &rustgis_map::Layer, s: &rustgis_map::Symbol, strokes: &[rustgis_ma
     }
     let k = l.size_factor(scale);
     let Some(path) = crate::marker_path_report(0.0, 0.0, s.size.max(1.0) * k / 2.0, s.marker).0 else { return square };
-    let half = if bare(s, strokes) { EDGE } else { s.stroke_width * k } / 2.0;
+    let half = (if bare(s, strokes) { EDGE } else { s.stroke_width * k }) / 2.0;
     let (up, down) = (half - path.bounds().top(), path.bounds().bottom() + half);
     // One past the largest a legend draws is cut to its square.
     if up + down > MAX_LEGEND_SIDE as f32 { square } else { Ink { up, down, side } }

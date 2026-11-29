@@ -121,5 +121,6 @@ fn nested_sizes_fit_a_box_their_rows_do_not() {
         h += 1.0;
         assert!(h < 200.0, "never fits");
     }
+    assert!(h > 10.0, "nothing said at any height, so the fit was never checked");
     assert!(!said(&mut s, json!({"element": legend, "sizes": "nested", "h": h - 3.0})), "{h}: the block is shorter than the rows");
 }
