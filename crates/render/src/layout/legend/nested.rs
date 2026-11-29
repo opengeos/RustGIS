@@ -20,7 +20,8 @@ pub(super) fn block<'a>(l: &'a rustgis_map::Layer, entries: Vec<LegendEntry>, sc
             (en, side)
         })
         .collect();
-    // Listed smallest value first: reversed, markers of one size keep the largest value on top.
+    // The entries list the smallest value first. The sort is stable, so reversed before it, markers
+    // of one size are labelled from the largest value down, as the others are.
     block.reverse();
     block.sort_by(|a, b| b.1.total_cmp(&a.1));
     LegendRow::Sizes(l, block)

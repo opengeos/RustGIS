@@ -90,6 +90,16 @@ fn nested_sizes_make_one_row_largest_first() {
 }
 
 #[test]
+fn markers_of_one_size_are_labelled_from_the_largest_value_down() {
+    let map = circles(20.0, 20.0, 1.0);
+    // The middle one's size is worked out from the ends, so all three are alike.
+    let rows = legend_rows(&map, None, &options(LegendSizes::Nested));
+    let [LegendRow::Sizes(_, block)] = rows.as_slice() else { panic!("{} rows", rows.len()) };
+    let labels: Vec<&str> = block.iter().map(|(e, _)| e.label.as_str()).collect();
+    assert_eq!(labels, ["9", "5", "1"]);
+}
+
+#[test]
 fn nested_circles_stand_on_one_base() {
     let map = circles(10.0, 40.0, 1.0);
     let (rows, nested) = (drawn(&map, LegendSizes::Rows), drawn(&map, LegendSizes::Nested));
