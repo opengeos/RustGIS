@@ -273,6 +273,8 @@ pub struct Item {
     pub assets: Vec<Asset>,
     /// Its own address (its `self` link), which relative asset addresses are resolved against.
     pub url: Option<String>,
+    /// It has a `self` link, but one longer than [`MAX_TEXT`], which is not kept (so `url` is `None`).
+    pub url_too_long: bool,
     /// The address it was fetched from, which its asset addresses are judged by (never its own
     /// `self` link, which it could point anywhere); `None` for an item given whole, whose assets
     /// may then only be public web addresses.
@@ -724,10 +726,13 @@ pub(crate) fn item_with_reach(f: &Value, from: Option<&str>, reach: Option<crate
         return None;
     }
     // Without a fetch address, only a self link that is a whole web address counts.
-    let url = match from {
+    let own = match from {
         Some(from) => link_up_to(f, "self", from, MAX_DOCUMENT_HREF),
         None => link_up_to(f, "self", "", MAX_DOCUMENT_HREF).filter(|u| is_web(u)),
     };
+    // Kept on every item of a search, so only up to the text limit; a longer one is said to be so.
+    let url_too_long = own.as_ref().is_some_and(|u| u.len() > MAX_TEXT);
+    let url = own.filter(|u| u.len() <= MAX_TEXT);
     let base = url.clone().or_else(|| from.map(str::to_string));
     let props = f.get("properties");
     let bbox = f.get("bbox").and_then(Value::as_array).and_then(|b| {
@@ -832,6 +837,7 @@ pub(crate) fn item_with_reach(f: &Value, from: Option<&str>, reach: Option<crate
         cloud,
         assets,
         url,
+        url_too_long,
         origin: from.map(str::to_string),
         origin_reach,
         properties,
@@ -1093,8 +1099,9 @@ impl Item {
         // The scheme is the letters before the first colon (`data:` and `mailto:` have no `//`).
         let scheme = lower
             .split_once(':')
+            .filter(|(s, rest)| s.len() > 1 || !rest.starts_with(['/', '\\']))
             .map(|(s, _)| s)
-            .filter(|s| s.len() > 1 && s.starts_with(|c: char| c.is_ascii_alphabetic()))
+            .filter(|s| s.starts_with(|c: char| c.is_ascii_alphabetic()))
             .filter(|s| s.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.')));
         let slashes = lower.split_once(':').is_some_and(|(_, rest)| rest.starts_with("//"));
         let what = match (scheme, slashes) {
@@ -1716,10 +1723,11 @@ mod tests {
         let i = item_from_json(&f("item.json", "https://data.example.org/x.tif"), None).unwrap();
         assert!(i.asset_href(None).is_ok());
         assert!(item_from_json(&f("item.json", "x.tif"), None).unwrap().assets.is_empty());
-        // A self address past the 2,000-byte text limit is still the item's address (up to 64 KB).
+        // A self address past the 2,000-byte text limit is not kept, and the item says so.
         let long = format!("https://stac.example.org/items/{}", "a".repeat(3000));
         let i = item_from_json(&f(&long, "https://data.example.org/x.tif"), None).unwrap();
-        assert_eq!(i.url.as_deref(), Some(long.as_str()));
+        assert!(i.url.is_none() && i.url_too_long);
+        assert!(!item_from_json(&f("item.json", "https://data.example.org/x.tif"), None).unwrap().url_too_long);
         // Dates: each side a date, a date and time, or open.
         for good in ["2024-06-01", "2024-06-01/2024-06-30", "2024-06-01/..", "../2024-06-30", "2024-06-01T10:00:00Z/.."] {
             assert!(datetime(good).is_ok(), "{good}");

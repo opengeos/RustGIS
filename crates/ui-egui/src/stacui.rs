@@ -2526,9 +2526,15 @@ fn start_json(app: &mut RustGisApp, i: usize) {
         Raw::Shown { text, drawn, note, doc, source: None }
     };
     let Some(url) = item.url.clone() else {
-        let why = tl!(
-            "This item has no address of its own to read, so this is what RustGIS read of it: the first 100 plain properties, long text cut."
-        );
+        let why = if item.url_too_long {
+            tl!(
+                "This item's own address is too long to read (over 2,000 characters), so this is what RustGIS read of it: the first 100 plain properties, long text cut."
+            )
+        } else {
+            tl!(
+                "This item has no address of its own to read, so this is what RustGIS read of it: the first 100 plain properties, long text cut."
+            )
+        };
         app.ui.stac.json = Some(JsonView { item: i, text_tab: false, raw: trimmed(why.to_string()) });
         return;
     };
@@ -4112,6 +4118,14 @@ mod tests {
         assert!(text.contains("scene-1"));
         assert!(note.as_deref().unwrap_or("").contains("no address of its own"), "{note:?}");
         assert_eq!(asked.load(std::sync::atomic::Ordering::SeqCst), 0);
+        // An address too long to keep is said to be too long, not missing.
+        app.ui.stac.items[0].url_too_long = true;
+        start_json(&mut app, 0);
+        let Some(JsonView { raw: Raw::Shown { note, .. }, .. }) = &app.ui.stac.json else { panic!("shown at once") };
+        assert!(
+            note.as_deref().unwrap_or("").contains("too long to read") && !note.as_deref().unwrap_or("").contains("no address"),
+            "{note:?}"
+        );
     }
 
     #[test]
