@@ -1609,21 +1609,15 @@ fn geo_union_all<'a>(polys: impl IntoIterator<Item = &'a geo::Polygon<f64>>) -> 
     geo::unary_union(oriented.iter())
 }
 
-/// Whether `ring`'s winding can't be read from the turn at its least vertex, as geo reads it: it
-/// has no turn there (a spike), or several, as the ring comes back through it.
-fn winding_unsure(ring: &geo::LineString<f64>) -> bool {
-    let least = ring.0.iter().copied().reduce(|a, b| if (b.x, b.y) < (a.x, a.y) { b } else { a });
-    geo::Winding::winding_order(ring).is_none() || ring.0.iter().skip(1).filter(|c| Some(**c) == least).count() > 1
-}
-
-/// Union a Dissolve group using consistently oriented rings and OGC extraction. A ring whose
-/// winding is unsure ([`winding_unsure`]) is oriented by its signed area; at exactly zero (a
-/// collapsed ring, or lobes that cancel out) it keeps the direction it has, and the positive fill
-/// keeps only what it goes around counterclockwise. Such an exterior that encloses nothing is
-/// taken without its holes. A group uses Geo's union if any coordinate is outside the finite range
-/// ±2^500 (about ±3.27e150). The i_overlay 9 stopgap uses its serial build on desktop and in the
-/// browser. Its optional parallel build would require integrating the sort and split workers with
-/// RustGIS's thread setting. The union is one step with no Cancel check inside it.
+/// Union a Dissolve group using consistently oriented rings and OGC extraction. Each ring is
+/// oriented by its signed area: geo reads the turn at its least vertex, which a spike there leaves
+/// missing and nearly coincident vertices there can leave wrong. At exactly zero (a collapsed
+/// ring, or lobes that cancel out) it keeps geo's direction, and the positive fill keeps only what
+/// it goes around counterclockwise. An exterior that encloses nothing is taken without its holes.
+/// A group uses Geo's union if any coordinate is outside the finite range ±2^500 (about
+/// ±3.27e150). The i_overlay 9 stopgap uses its serial build on desktop and in the browser. Its
+/// optional parallel build would require integrating the sort and split workers with RustGIS's
+/// thread setting. The union is one step with no Cancel check inside it.
 fn dissolve_union<'a, P>(polys: P) -> MultiPolygon<f64>
 where
     P: IntoIterator<Item = &'a geo::Polygon<f64>>,
@@ -1634,22 +1628,20 @@ where
     use i_overlay9::float::overlay::{FloatOverlay, OverlayOptions};
     use i_overlay9::i_float::float::compatible::FloatPointCompatible;
 
-    // i_overlay 4.5 can loop forever during contour extraction. Restore geo::unary_union
-    // and remove the direct dependency once geo ships with i_overlay 9.
+    // i_overlay 4.5 can loop forever during contour extraction. Once geo ships with i_overlay 9,
+    // drop the direct dependency, but keep the orientation and the positive fill: geo's own main
+    // still picks the fill from the first ring with a winding, which loses other polygons.
     let polys = polys.into_iter();
     let mut supported = true;
     let mut subject = Vec::new();
     for poly in polys.clone() {
         let (exterior, interiors) = poly.orient(Direction::Default).into_inner();
         for (hole, mut ring) in std::iter::once((false, exterior)).chain(interiors.into_iter().map(|r| (true, r))) {
-            let unsure = winding_unsure(&ring);
-            if unsure {
-                // Taken from the ring's first vertex, so large coordinates don't cancel out.
-                let area = geo::Polygon::new(ring.clone(), vec![]).signed_area();
-                let backwards = if hole { area > 0.0 } else { area < 0.0 };
-                if backwards {
-                    ring.0.reverse();
-                }
+            // Taken from the ring's first vertex, so large coordinates don't cancel out.
+            let area = geo::Polygon::new(ring.clone(), vec![]).signed_area();
+            let backwards = if hole { area > 0.0 } else { area < 0.0 };
+            if backwards {
+                ring.0.reverse();
             }
             // Overlay closes paths implicitly. Polygon::new closes them again on output.
             let path: Vec<_> = ring
@@ -1665,7 +1657,6 @@ where
                 .collect();
             // The holes of an exterior that encloses nothing would cut its neighbors.
             let nothing = !hole
-                && unsure
                 && supported
                 && !poly.interiors().is_empty()
                 && FloatOverlay::with_subj_custom(&path, OverlayOptions::<f64, i32>::ogc(), Default::default())
@@ -1682,9 +1673,8 @@ where
         drop(subject);
         return geo_union_all(polys);
     }
-    // Exteriors run counterclockwise and holes clockwise, except rings of zero area and ones that
-    // cross themselves so that their least vertex turns against most of their area. The fill is
-    // positive whichever ring comes first.
+    // Exteriors run counterclockwise and holes clockwise, by area, except rings of zero area. The
+    // fill is positive whichever ring comes first.
     let shapes = FloatOverlay::with_subj_custom(&subject, OverlayOptions::<f64, i32>::ogc(), Default::default())
         .overlay(OverlayRule::Subject, FillRule::Positive);
     MultiPolygon::new(
@@ -9909,7 +9899,6 @@ mod tests {
         result.unwrap()
     }
 
-    #[cfg(not(target_arch = "wasm32"))]
     #[test]
     fn dissolve_union_finishes_extracting_contours() {
         use geo::Validation;
@@ -10022,6 +10011,21 @@ mod tests {
         });
     }
 
+    /// A 100 m parcel whose westmost corner has three vertices within four micrometres, where
+    /// its edges cross: the turn at its least vertex says the wrong way around.
+    #[test]
+    fn dissolve_union_keeps_a_ring_that_crosses_itself_at_near_duplicate_vertices() {
+        finishes(|| {
+            let (e, n) = (500_000.0, 5_000_000.0);
+            let mut ring = vec![(e + 100.0, n), (e + 100.0, n + 100.0), (e, n + 50.0 - 2e-6), (e - 1e-6, n + 50.0), (e, n + 50.0 + 2e-6)];
+            for _ in 0..2 {
+                let area = geo::Area::unsigned_area(&dissolve_union([&geo::Polygon::new(ring.clone().into(), vec![])]));
+                assert!((area - 5000.0).abs() < 0.01, "area {area}");
+                ring.reverse();
+            }
+        });
+    }
+
     #[test]
     fn dissolve_union_falls_back_for_out_of_range_exteriors_and_holes() {
         finishes(|| {
@@ -10032,9 +10036,8 @@ mod tests {
                 let wide_shell = geo::Polygon::new(wide.clone(), vec![]);
                 let wide_hole = geo::Polygon::new(shell.exterior().clone(), vec![wide]);
                 let spiked = vec![(0.0, 0.0), (10.0, 0.0), (10.0, 10.0), (x, 10.0), (30.0, -10.0), (10.0, -10.0), (10.0, 0.0)];
-                let unsure = geo::Polygon::new(spiked.into(), vec![window.exterior().clone()]);
-                assert!(winding_unsure(unsure.exterior()));
-                for poly in [&wide_shell, &wide_hole, &unsure] {
+                let spiked = geo::Polygon::new(spiked.into(), vec![window.exterior().clone()]);
+                for poly in [&wide_shell, &wide_hole, &spiked] {
                     assert_eq!(dissolve_union([poly]), geo_union_all([poly]));
                 }
             }
