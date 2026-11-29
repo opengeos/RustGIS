@@ -5403,7 +5403,8 @@ mod tests {
             }
         }
         assert_eq!(lod::DISPLAY_BUILDS.get(), before + 3);
-        assert_eq!(l.display_rejected.len(), lod::LEVELS_KEPT);
+        // Each of the three kept (fewer than `LEVELS_KEPT`).
+        assert_eq!(l.display_rejected.len(), 3);
         l.touch_geometry();
         assert!(!l.prepare_display(&flat, 0.001, false));
         assert_eq!(lod::DISPLAY_BUILDS.get(), before + 4);
