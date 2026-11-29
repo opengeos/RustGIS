@@ -71,8 +71,9 @@ const KEPT: usize = 2;
 
 /// The most bytes of meshes the kept GPU checkpoints hold together ([`GpuPart`]), as
 /// [`crate::layer_meshes`] counts them: they share them with the scenes on screen and the meshes
-/// that module keeps, so what they hold beside those is at most this, the same budget again.
-const MAX_MESH_BYTES: usize = crate::layer_meshes::MAX_BYTES;
+/// that module keeps, so what they hold beside those is at most this: 128 MB (32 MB in the
+/// browser), that module's least budget ([`crate::layer_meshes::max_bytes`]).
+const MAX_MESH_BYTES: usize = if cfg!(target_arch = "wasm32") { 32 << 20 } else { 128 << 20 };
 
 /// What a frame is drawn from besides its layers.
 #[derive(Clone, Debug)]
@@ -913,6 +914,34 @@ mod tests {
         }
         let (_, scene) = draw_gpu(&mut map, &view);
         assert_eq!(opacities(&scene), vec![100], "the raster, the squares and the points in one picture");
+    }
+
+    /// Drawing again gives no more of a tile layer whose server has none of its tiles in view, so a
+    /// frame with one is kept: restyling a layer over it draws that layer, and the layer is still said.
+    #[test]
+    fn a_frame_with_a_tile_layer_without_a_tile_in_view_is_kept() {
+        let (mut map, view, _, above) = map();
+        crate::tiles::tests::serve();
+        map.tiles.push(rustgis_map::TileLayer::new("Gone", rustgis_map::TileKind::Raster, "https://tiles.test/gone/kept/{z}/{x}/{y}.png"));
+        crate::render_complete(&mut map, &view).expect("drawn");
+        // Another test's tiles landing meanwhile rightly draw the frame whole: a drag they fell
+        // in is done again.
+        let mut started = None;
+        for drag in 0..50u8 {
+            let before = rustgis_tiles::cache::generation();
+            for step in 0..4u8 {
+                if let Some(l) = map.layer_mut(above) {
+                    l.renderer = Renderer::Single(rustgis_map::Symbol { fill: Rgba::rgb(drag, 200, 30 + step), ..l.symbol(0) });
+                }
+                started = draw(&mut map, &view);
+            }
+            if rustgis_tiles::cache::generation() == before {
+                break;
+            }
+        }
+        assert_eq!(started, Some(1), "a drag draws from the picture under the layer");
+        let r = render(&mut map, &view).expect("drawn");
+        assert!(r.tile_errors.iter().any(|e| e.starts_with("Gone: none of the tiles in view")), "{:?}", r.tile_errors);
     }
 
     #[test]

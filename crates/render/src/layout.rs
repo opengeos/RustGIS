@@ -28,6 +28,7 @@ mod grid;
 mod legend;
 mod losses;
 mod north;
+mod profile;
 mod scale_bar;
 mod section;
 mod swatch;
@@ -43,6 +44,7 @@ pub use grid::*;
 pub use legend::*;
 pub use losses::*;
 use north::*;
+pub use profile::*;
 pub use scale_bar::*;
 pub use section::*;
 use swatch::*;
@@ -168,12 +170,15 @@ pub fn meets(e: &rustgis_map::layout::Element, [x, y, w, h]: [f64; 4], margin: f
 }
 
 /// What a page actually drew without, kept separately so legend-only waits redraw only on completion.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct PagePending {
     /// A frame drew without tiles, streamed data or cast shadows still on their way.
     pub frames: bool,
     /// A legend drew while one of its own pictures was still on its way.
     pub legends: bool,
+    /// What its profiles said of what they read as they were drawn ([`profiles_not_drawn`]), so
+    /// the Layout view needn't read them again to say it.
+    pub profiles: Vec<ProfileNote>,
 }
 
 /// [`render`], and whether a frame or legend was drawn while content was still on its way.
@@ -542,6 +547,8 @@ fn draw_page(
                 show_layer_names,
                 class_labels,
                 show_counts,
+                subtitle,
+                sizes,
             } => {
                 if let Some(&(_, mi, cam, ..)) = frame(*f)
                     && let Some(map) = maps.get(mi)
@@ -579,11 +586,12 @@ fn draw_page(
                         scale,
                         size,
                         text_size: *text_size,
+                        sizes: *sizes,
                     };
                     // Whether a picture was still on its way when the rows were made: the very lookup
                     // that drew the legend, not an earlier one a retry or an eviction could outdate.
                     let ink = color.unwrap_or(INK);
-                    let (missing, fitted) = legend_missing(&mut pm, r, map, (title, *columns, *fit), drawn, opts, ink, ppp);
+                    let (missing, fitted) = legend_missing(&mut pm, r, map, ((title, subtitle), *columns, *fit), drawn, opts, ink, ppp);
                     let missing = missing && on_canvas;
                     pending.legends |= missing;
                     // A fit still leaving rows out, for an export to say ([`unfitted_legends`]).
@@ -694,8 +702,14 @@ fn draw_page(
                     None => placeholder(&mut pm, r, "Chart", ppp),
                 }
             }
-            // What it reads and draws comes in its own steps (#2863 parts 2b to 2d).
-            ElementKind::Profile(_) => placeholder(&mut pm, r, "Profile", ppp),
+            ElementKind::Profile(p) => {
+                let read = profile_samples(layout, maps, p);
+                pending.profiles.extend(profile_note(e, &read));
+                match read {
+                    Ok((samples, section)) => draw_profile(&mut pm, r, p, (&samples, &section), layout.decimal_comma, ppp),
+                    Err(_) => placeholder(&mut pm, r, "Profile", ppp),
+                }
+            }
             ElementKind::Rectangle { fill, outline, width, radius, dash } => {
                 // Square corners filled as before, so an existing layout draws to the same pixels.
                 let rounded = rounded_rect(r, (*radius * PT_PER_MM * ppp) as f32);
@@ -945,6 +959,7 @@ fn legend_pin_map() -> Map {
         class_fills: Default::default(),
         other_fills: Vec::new(),
         expression: None,
+        keep_order: false,
     };
     let kind = || vec![Field::new("kind", FieldType::Text)];
     let mut map = Map::new("Pins");
@@ -1039,6 +1054,8 @@ pub(crate) fn legend_pin_pages() -> Vec<(Layout, Vec<Map>)> {
             show_layer_names: rustgis_map::layout::LayerNames::Shown,
             class_labels: Default::default(),
             show_counts: Default::default(),
+            subtitle: Default::default(),
+            sizes: Default::default(),
         };
         f(&mut kind);
         l.add("Legend", at, kind);

@@ -7,7 +7,7 @@ use std::sync::Arc;
 use rustgis_data::raster::{self, Raster};
 use rustgis_geom::Extent;
 use rustgis_map::raster::{
-    Normalizer, RasterLayer, RasterMask, RasterRenderer, RasterStyle, Resampling, Rock, Stretch, classify_masked, unique_values,
+    Flats, Normalizer, RasterLayer, RasterMask, RasterRenderer, RasterStyle, Resampling, Rock, Stretch, classify_masked, unique_values,
 };
 use rustgis_map::{ClassMethod, Ramp, RasterDefaults};
 use serde_json::{Value, json};
@@ -39,7 +39,7 @@ pub fn commands() -> Vec<C> {
         C::new("layer.addDataBytes", "Add Data (from file contents)", "Home › Add", add_bytes::<MAX_UPLOAD_BYTES>).roles(&[]).effects(crate::policy::Effects::NONE)
             .params(r#"{"fileName": "name.tif|.tiff|.asc|.grb|.grib|.grb2|.grib2 (GRIB)|.hgt|.dt0|.dt1|.dt2|.geojson|.csv|.zip|.kml|.kmz|.gpx|.parquet|.fgb|.gpkg|.mbtiles|.jp2|.j2k|.dxf|.pdf (JPEG 2000: desktop, through GDAL; PDF: desktop, command line and Python)", "data": base64, "zoom"?: bool, "layer"?: "one layer of a zip, KML or GPX by name, or a PDF's page number (the first when left out or blank)", "name"?: text, "x"?, "y"?, "wkt"?, "crs"?, "delimiter"?, "paperSpace"?, "blocks"?, "stream"?, "as"? (as layer.addData)}"#),
         C::new("raster.symbology", "Symbology", "Style › Rendering", symbology).when(need_raster).roles(&[]).effects(crate::policy::Effects::NONE).params(
-            r#"{"layer"?, "type": "stretch"|"rgb"|"classify"|"unique"|"colormap"|"shadedRelief", "band"?: 1.., "ramp"?, "invert"?: bool, "classes"?: 1..32, "method"?, "azimuth"?, "altitude"?, "zFactor"?, "shadow"?: 0..1 (shadedRelief: how dark the shadows the terrain casts are; left out, kept; 0 casts none), "sky"?: 0..1 (shadedRelief: how much the share of the sky each cell sees dims its ambient light; left out, kept; 0 leaves it whole), "fill"?: 0..1 (shadedRelief: a fill light from the side opposite the sun that lightens the slopes turned toward it; left out, kept; 0 has none), "ambient"?: 0..1|null (shadedRelief: the share of the colour a slope turned fully from the sun keeps; left out, kept; null, the default: 0.25, or 0.5 balanced), "balanced"?: bool (shadedRelief: flat ground keeps the ramp's colour and slopes facing the sun brighten, up to 1.3; left out, kept; false, the default, lights as before), "shadowSoftness"?: 0.5..15|null (shadedRelief: how soft the edges of its cast shadows are, as half the sun's apparent size in degrees; left out, kept; outside 0.5 to 15, refused; null, the default: 5), "aerial"?: 0..1|null (shadedRelief: aerial perspective, low ground on the layer's stretch lit with less contrast and hazed toward #ECECEC, the more the lower; left out, kept; outside 0 to 1, refused; null or 0, the default: none), "rock"?: {"from"?: 0..90, "to"?: 0..90, "color"?: #RRGGBB} | false (shadedRelief: steep slopes tinted toward a rock colour before the light, from the ground's own slope in degrees, without the Z factor: the ramp below from, the colour above to, blended between; left out, kept; an object's missing keys keep the current rock's, or 25, 40 and #B2ACA4; false or null removes it), "grey"?: bool (shadedRelief without its colour ramp)}"#,
+            r#"{"layer"?, "type": "stretch"|"rgb"|"classify"|"unique"|"colormap"|"shadedRelief", "band"?: 1.., "ramp"?, "invert"?: bool, "classes"?: 1..32, "method"?, "azimuth"?, "altitude"?, "zFactor"?, "shadow"?: 0..1 (shadedRelief: how dark the shadows the terrain casts are; left out, kept; 0 casts none), "sky"?: 0..1 (shadedRelief: how much the share of the sky each cell sees dims its ambient light; left out, kept; 0 leaves it whole), "fill"?: 0..1 (shadedRelief: a fill light from the side opposite the sun that lightens the slopes turned toward it; left out, kept; 0 has none), "ambient"?: 0..1|null (shadedRelief: the share of the colour a slope turned fully from the sun keeps; left out, kept; null, the default: 0.25, or 0.5 balanced), "balanced"?: bool (shadedRelief: flat ground keeps the ramp's colour and slopes facing the sun brighten, up to 1.3; left out, kept; false, the default, lights as before), "shadowSoftness"?: 0.5..15|null (shadedRelief: how soft the edges of its cast shadows are, as half the sun's apparent size in degrees; left out, kept; outside 0.5 to 15, refused; null, the default: 5), "aerial"?: 0..1|null (shadedRelief: aerial perspective, low ground on the layer's stretch lit with less contrast and hazed toward #ECECEC, the more the lower; left out, kept; outside 0 to 1, refused; null or 0, the default: none), "terrain"?: -1..1|null (shadedRelief: terrain type, each cell's gradient g reshaped for the sun's light only as tan 30° × (g / tan 30°)^(1 − 0.5 × terrain), steepened at most 8 times: above 0 gentle relief shows, below 0 steep ground stands out; cast shadows, sky, fill light and rock keep the ground's slope; left out, kept; outside -1 to 1, refused; null or 0, the default: lit as before), "flats"?: {"amount"?: 0..1, "size"?: 1..32} | false (shadedRelief: flat ground's detail, each cell's direct light moved by its height above the mean within size cells around it, 40 per unit of height (a metre on most DEMs) within 80, times amount, fading out by 4° of slope; best on a terrain model, as a surface model's trees and roads show too; left out, kept; an object's missing keys keep the current one's, or 1 and 6; amount 0, false or null: none, the default; outside, refused), "rock"?: {"from"?: 0..90, "to"?: 0..90, "color"?: #RRGGBB} | false (shadedRelief: steep slopes tinted toward a rock colour before the light, from the ground's own slope in degrees, without the Z factor: the ramp below from, the colour above to, blended between; left out, kept; an object's missing keys keep the current rock's, or 25, 40 and #B2ACA4; false or null removes it), "grey"?: bool (shadedRelief without its colour ramp)}"#,
         ),
         C::new("raster.stretch", "Stretch Type", "Style › Rendering", stretch).inputs(stretch_inputs).roles(&[]).effects(crate::policy::Effects::NONE)
         .when(need_raster)
@@ -990,6 +990,7 @@ fn symbology(s: &mut Session, p: &Value) -> CmdResult {
         })
         .transpose()?;
     let bnd = band(p, "band", &r)?;
+    let was = relief_band(s, id);
     with(s, p, |rl, r| {
         let cur_band = rl.style.renderer.bands().first().copied().unwrap_or(0);
         let bi = bnd.unwrap_or(cur_band).min(r.band_count().saturating_sub(1));
@@ -1044,6 +1045,11 @@ fn symbology(s: &mut Session, p: &Value) -> CmdResult {
                     }
                     _ => (0.0, 0.0, 0.0, None, None, false, None, 0.0),
                 };
+                // And its terrain type and flat ground's detail, likewise.
+                let (cur_terrain, cur_flats) = match rl.style.renderer {
+                    RasterRenderer::ShadedRelief { terrain_type, flats, .. } => (terrain_type, flats),
+                    _ => (0.0, None),
+                };
                 RasterRenderer::ShadedRelief {
                     band: bi,
                     ramp: ramp.or(Some(Ramp::Terrain)).filter(|_| !b(p, "grey").unwrap_or(false)),
@@ -1074,6 +1080,15 @@ fn symbology(s: &mut Session, p: &Value) -> CmdResult {
                         Some(Value::Null) => 0.0,
                         Some(_) => relief_aerial(f(p, "aerial"))?,
                     },
+                    terrain_type: match p.get("terrain") {
+                        None => cur_terrain,
+                        Some(Value::Null) => 0.0,
+                        Some(_) => relief_terrain_type(f(p, "terrain"))?,
+                    },
+                    flats: match p.get("flats") {
+                        None => cur_flats,
+                        Some(v) => relief_flats(v, cur_flats)?,
+                    },
                 }
             }
             other => return Err(format!("unknown raster symbology '{other}'")),
@@ -1084,7 +1099,48 @@ fn symbology(s: &mut Session, p: &Value) -> CmdResult {
             rl.style.stretch = Stretch::default();
         }
         Ok(())
-    })
+    })?;
+    if relief_band(s, id) != was {
+        relief_notice(s, id, &r);
+    }
+    Ok(Value::Null)
+}
+
+/// The band a layer's Shaded Relief is drawn from, if it is drawn as one.
+fn relief_band(s: &Session, id: u32) -> Option<usize> {
+    match s.map().layer(id)?.raster.as_ref()?.style.renderer {
+        RasterRenderer::ShadedRelief { band, .. } => Some(band),
+        _ => None,
+    }
+}
+
+/// Says when a Shaded Relief is drawn from a band holding values outside
+/// [`rustgis_analysis::PLAUSIBLE_ELEVATION`] (#3151). They may be real depths, as in a bathymetry
+/// such as GEBCO, or a no-data the file doesn't declare, such as -32768, which the relief draws as
+/// cliffs: the notice names both and leaves the choice to the user. A look at the band's
+/// statistics, when the relief is applied or moves to another band, not at each change of its
+/// light; Check DEM says where the values are.
+fn relief_notice(s: &mut Session, id: u32, r: &Raster) {
+    let (lowest, highest) = rustgis_analysis::PLAUSIBLE_ELEVATION;
+    let Some(l) = s.map().layer(id) else { return };
+    let Some(RasterRenderer::ShadedRelief { band, .. }) = l.raster.as_ref().map(|rl| &rl.style.renderer) else { return };
+    let Some(stats) = r.bands.get(*band).map(|b| &b.stats).filter(|st| st.count > 0) else { return };
+    let mut odd = Vec::new();
+    if stats.min < lowest {
+        odd.push(format!("as low as {}", stats.min));
+    }
+    if stats.max > highest {
+        odd.push(format!("as high as {}", stats.max));
+    }
+    if odd.is_empty() {
+        return;
+    }
+    let text = format!(
+        "'{}' holds values outside {lowest} to {highest} ({}). Depths, as in a bathymetry, are real and drawn as they are; a no-data the file doesn't declare, such as -32768, is drawn as cliffs. Check DEM (checkDem) finds where the values are, and raster.mask hides those that aren't terrain",
+        l.name,
+        odd.join(" and ")
+    );
+    s.notify(text, false);
 }
 
 /// `raster.symbology`'s `"type"` as the command matches it: lower case, without spaces, `_` or `-`;
@@ -1118,6 +1174,39 @@ fn relief_aerial(v: Option<f64>) -> Result<f64, String> {
         Some(v) if (0.0..=1.0).contains(&v) => Ok(v),
         _ => Err("\"aerial\" must be a number from 0 to 1, or null for none".into()),
     }
+}
+
+/// A Shaded Relief's `"terrain"` (see `raster.symbology`), `v` being the number given, if it is
+/// one: refused by name outside −1 to 1, never brought into it.
+fn relief_terrain_type(v: Option<f64>) -> Result<f64, String> {
+    match v {
+        Some(v) if (-1.0..=1.0).contains(&v) => Ok(v),
+        _ => Err("\"terrain\" must be a number from -1 to 1, or null for 0".into()),
+    }
+}
+
+/// The detail on flat ground of a Shaded Relief's `"flats"` (see `raster.symbology`): `false` or
+/// null for none, or an object whose missing keys keep `cur`'s, or else [`Flats::DEFAULT`]'s,
+/// read as other keys are (a numeric string is its number). An amount of 0 is none; an amount
+/// outside 0 to 1, or a size that isn't a whole number of cells from 1 to [`Flats::MAX_SIZE`], is
+/// refused by name.
+pub(crate) fn relief_flats(v: &Value, cur: Option<Flats>) -> Result<Option<Flats>, String> {
+    if v.is_null() || *v == Value::Bool(false) {
+        return Ok(None);
+    }
+    let max = Flats::MAX_SIZE;
+    let refused = || format!("\"flats\" must be {{\"amount\": 0 to 1, \"size\": 1 to {max} cells}}, or false for none");
+    if !v.is_object() {
+        return Err(refused());
+    }
+    let was = cur.unwrap_or(Flats::DEFAULT);
+    let given = |k: &str| v.get(k).filter(|x| !x.is_null()).map(|_| f(v, k).ok_or_else(refused)).transpose();
+    let amount = given("amount")?.unwrap_or(was.amount);
+    let size = given("size")?.unwrap_or(f64::from(was.size));
+    if !(0.0..=1.0).contains(&amount) || size.fract() != 0.0 || !(1.0..=f64::from(max)).contains(&size) {
+        return Err(refused());
+    }
+    Ok((amount > 0.0).then_some(Flats { amount, size: size as u32 }))
 }
 
 /// The rock of a Shaded Relief's `"rock"` (see `raster.symbology`): `false` or null for none, or

@@ -3,7 +3,7 @@
 use std::path::Path;
 
 use rustgis_data::{Dataset, GeometryType, photo};
-use rustgis_map::symbology::{ClassRef, ClassStyle, LABEL_SIZE, MAX_STROKES};
+use rustgis_map::symbology::{ClassRef, ClassStyle, LABEL_SIZE, MAX_LABEL, MAX_STROKES};
 use rustgis_map::{
     ClassMethod, Glyph, HiddenFills, LineCap, LineJoin, LineMark, LineMarkers, LineStroke, Marker, NoFill, Picture, Placements, Ramp,
     Renderer, Rgba,
@@ -51,7 +51,7 @@ pub fn commands() -> Vec<C> {
             .params(r#"{"layer"?: name|id, "crs": "EPSG:… or WKT; reinterpret native coordinates, without rewriting the source file"}"#),
         C::new("layer.loadAll", "Load All Features", "Layers", load_all).roles(&[]).effects(crate::policy::Effects::NONE).when(need_streamed).params(r#"{"layer"?: name|id}"#),
         C::new("layer.addUrl", "Add Data From URL", "Home › Add › Add Data", add_url).roles(&[]).effects(crate::policy::Effects::NONE.with(crate::policy::Effect::Network)).params(
-            r#"{"url": "https://…/data.geojson|.csv|.parquet|.fgb|.gpkg|.zip|.shp (its .dbf fetched beside it, and its .shx, .prj and .cpg when there)|.kml|.kmz|.gpx|.tif|.grb|.grib|.grb2|.grib2 (GRIB)|.jp2 (JPEG 2000: desktop, through GDAL) (the format from the address, else the contents) | a .pmtiles archive", "bytes"?: "[first, last]: only these octets of a GRIB file (counted from 0, both included, as HTTP's Range and curl -r write them; at most 64 MB), read as the file (desktop and command line): a record found in its wgrib inventory; with bbox (desktop and command line), only the rows of the box are downloaded from a record of simple packing without a bitmap, and any other record is downloaded whole and cut to the box, with a notice", "format"?: "grib: with bytes, the address is a GRIB file whatever its name says", "name"?: text, "layer"?: "one layer of a zip, KML or GPX", "zoom"?: "bool: true frames everything added; false keeps the view, even on an empty map; omitted, the first content on an empty map is framed (a GeoParquet, FlatGeobuf or cloud-optimised GeoTIFF read in place likewise; a PMTiles or MBTiles archive ignores zoom and is framed on its bounds unless it covers the whole world)", "x"?, "y"?, "wkt"?, "crs"?, "delimiter"?, "paperSpace"?, "blocks"?, "stream"?, "as"? (as layer.addData), "whole"?: "bool: download a cloud-optimised GeoTIFF whole (as a raster layer) instead of reading it in place (an address without a file name is read in place when its first bytes are a cloud-optimised GeoTIFF)", "cog"?: "bool: the address is a cloud-optimised GeoTIFF whatever its name says (the app's probe found it so)", "bbox"?: "[west, south, east, north] in degrees | "view": a cloud-optimised GeoTIFF's window as a raster layer (desktop and command line), read by range at full resolution, in the file's coordinate system, with its colour table and class names; at most 64 million values (all bands); with bytes, the cells of a GRIB record the box touches", "cellSize"?: "with bbox: the coarsest overview whose cells are at most this size is read (the file's units; metres for longitude/latitude, a degree taken as 111.32 km)", "cube"?: "bool: a data cube's file: a tile layer that follows the time slider (stac.addCube adds them), kept one when the project opens again", "start"?, "end"?, "unit"?, "interval"?, "dates"?: "a GeoTIFF address with date placeholders ({date:YYYY}, {YYYY}{MM}{DD}), one file per date: the dates it spans and steps through (as time.set), turning the time slider on", "connection"?: "the id of the saved web-service connection it comes from (as service.add)", "service"?: "bool: a web service's features (an ArcGIS query, OGC API Features items): read in pages as service.add reads them, known by the address as its layers are, and an ArcGIS layer drawn as its description says", "bounds"?: "with service: [west, south, east, north], the layer's longitude/latitude bounds its axes are checked against", "from"?: "the web document address that named url (internal: enforces public-address reach)", "fromDocument"?: bool, "anonymous"?: bool (internal: a plugin-origin download must never adopt a saved login), "coverage"?: bool (a WCS coverage's GetCoverage address, service.coverage's: a GeoTIFF, else the service's error; one that doesn't say its system is read in the one the address asks for), "coverageCrs"?: "EPSG:<code> (with coverage: the system it was asked in, service.coverage's coverageCrs, when the address doesn't say it)", "request"?: "number (internal: the download a plugin command left to the app, #1202)"}"#,
+            r#"{"url": "https://…/data.geojson|.csv|.parquet|.fgb|.gpkg|.zip|.shp (its .dbf fetched beside it, and its .shx, .prj and .cpg when there)|.kml|.kmz|.gpx|.tif|.grb|.grib|.grb2|.grib2 (GRIB)|.jp2 (JPEG 2000: desktop, through GDAL) (the format from the address, else the contents) | a .pmtiles archive", "bytes"?: "[first, last]: only these octets of a GRIB file (counted from 0, both included, as HTTP's Range and curl -r write them; at most 64 MB), read as the file (desktop and command line): a record found in its wgrib inventory; with bbox (desktop and command line), only the rows of the box are downloaded from a record of simple packing without a bitmap, and any other record is downloaded whole and cut to the box, with a notice", "format"?: "grib: with bytes, the address is a GRIB file whatever its name says", "name"?: text, "layer"?: "one layer of a zip, KML or GPX", "zoom"?: "bool: true frames everything added; false keeps the view, even on an empty map; omitted, the first content on an empty map is framed (a GeoParquet, FlatGeobuf or cloud-optimised GeoTIFF read in place likewise; a PMTiles or MBTiles archive ignores zoom and is framed on its bounds unless it covers the whole world)", "x"?, "y"?, "wkt"?, "crs"?, "delimiter"?, "paperSpace"?, "blocks"?, "stream"?, "as"? (as layer.addData), "whole"?: "bool: download a cloud-optimised GeoTIFF whole (as a raster layer) instead of reading it in place (an address without a file name is read in place when its first bytes are a cloud-optimised GeoTIFF)", "cog"?: "bool: the address is a cloud-optimised GeoTIFF whatever its name says (the app's probe found it so)", "bbox"?: "[west, south, east, north] in degrees | "view": a cloud-optimised GeoTIFF's window as a raster layer (desktop and command line), read by range at full resolution, in the file's coordinate system, with its colour table and class names; at most 64 million values (all bands); with bytes, the cells of a GRIB record the box touches", "cellSize"?: "with bbox: the coarsest overview whose cells are at most this size is read (the file's units; metres for longitude/latitude, a degree taken as 111.32 km); a GeoTIFF in strips, its overviews in strips too when it has some, then takes one strip and column in as many as that size holds on that level", "cube"?: "bool: a data cube's file: a tile layer that follows the time slider (stac.addCube adds them), kept one when the project opens again", "start"?, "end"?, "unit"?, "interval"?, "dates"?: "a GeoTIFF address with date placeholders ({date:YYYY}, {YYYY}{MM}{DD}), one file per date: the dates it spans and steps through (as time.set), turning the time slider on", "connection"?: "the id of the saved web-service connection it comes from (as service.add)", "service"?: "bool: a web service's features (an ArcGIS query, OGC API Features items): read in pages as service.add reads them, known by the address as its layers are, and an ArcGIS layer drawn as its description says", "bounds"?: "with service: [west, south, east, north], the layer's longitude/latitude bounds its axes are checked against", "from"?: "the web document address that named url (internal: enforces public-address reach)", "fromDocument"?: bool, "anonymous"?: bool (internal: a plugin-origin download must never adopt a saved login), "coverage"?: bool (a WCS coverage's GetCoverage address, service.coverage's: a GeoTIFF, else the service's error; one that doesn't say its system is read in the one the address asks for), "coverageCrs"?: "EPSG:<code> (with coverage: the system it was asked in, service.coverage's coverageCrs, when the address doesn't say it)", "request"?: "number (internal: the download a plugin command left to the app, #1202)"}"#,
         ),
         C::new("layer.addDownload", "Add Downloaded Data", "Home › Add", add_download).roles(&[]).effects(crate::policy::Effects::NONE.with(crate::policy::Effect::Reserved).with(crate::policy::Effect::Files))
             .params(r#"{"id": a download the app finished (Home › Add › Add Data › From URL), "url": its address, "name"?: text, "layer"?: text, "zoom"?: bool, "x"?, "y"?, "wkt"?, "crs"?, "delimiter"?, "paperSpace"?, "blocks"?, "stream"?, "as"? (as layer.addData), "service"?: bool (a service's features: their axes (when they came as GeoJSON) and paging are checked, and the address is kept as the layer's source), "bounds"?: [west, south, east, north] (with service: the layer's longitude/latitude bounds from its capabilities, which its axes are checked against; without bounds they are left as they come; ignored without service), "coverage"?: bool (a WCS coverage: a GeoTIFF, else the service's error, and its request kept as the layer's source), "coverageCrs"?: "EPSG:<code>" (internal, with coverage: the system service.coverage's request asks it in (its coverageCrs), for an answer that doesn't say its own, when the address doesn't say it), "drawingInfo"?: object (internal, with service: an ArcGIS layer's drawingInfo from its description, which the layer is drawn with), "geolibreProject"?: bool (internal: downloaded project JSON), "geolibreLayer"?: {"token", "record"} (internal: reserved imported layer and its saved style), "geolibreZarr"?: bool (internal: an imported Zarr slice as GeoTIFF), "connection"?: "as layer.addUrl", "anonymous"?: bool (internal: preserves a plugin-origin download's anonymous reads), "request"?: number (internal: the download a plugin command left to the app, #1202), "window"?: {"bbox", "cellSize"?, "cog"?} (internal: what a cloud-optimised GeoTIFF's window the app read off the frame asked for, for a task to read it again, #1330)}"#),
@@ -228,6 +228,16 @@ pub fn commands() -> Vec<C> {
             .when(need_feature_layer)
             .params(
                 r##"{"layer"?, "value"?: text|number (a Unique Values class), "index"?: number (a Graduated Colors class, 0 = the lowest), "other"?: true (Unique Values' <all other values>), "color"?: "#RRGGBB" (preserves polygon translucency, minimum alpha 150)|"#RRGGBBAA" (sets alpha exactly), "outline"?: "#RRGGBB"|"#RRGGBBAA", "label"?: text (the legend label; "" goes back to the value or range)}"##,
+            ),
+        C::new("layer.groupClasses", "Group Classes", "Style › Drawing", group_classes).roles(&[]).effects(crate::policy::Effects::NONE)
+            .when(need_feature_layer)
+            .params(
+                r##"{"layer"?, "values": [text|number, …] (two or more Unique Values classes; they take the symbol, strokes and fills of the first of them in the class list's order, and one label, so a legend lists them as one entry), "label"?: text (default, or when empty: the values joined with ", "; cut to 200 characters)}"##,
+            ),
+        C::new("layer.orderClasses", "Order Classes", "Style › Drawing", order_classes).roles(&[]).effects(crate::policy::Effects::NONE)
+            .when(need_feature_layer)
+            .params(
+                r##"{"layer"?, "values"?: [text|number, …] (Unique Values classes, listed first in this order and kept so; the others follow in their order), "by"?: "name" (back to the sort by name, or by number when the values are numbers)}"##,
             ),
         C::new("layer.color", "Symbol Color", "Style › Drawing", |s, p| {
             let hex = s_req(p, "color")?;
@@ -3166,6 +3176,7 @@ fn apply_styles(s: &mut Session, id: u32, styles: &[(String, rustgis_data::kml::
         class_fills: Default::default(),
         other_fills: Vec::new(),
         expression: None,
+        keep_order: false,
     };
 }
 
@@ -4740,6 +4751,9 @@ pub(crate) fn add_layer_text(s: &mut Session, text: &str) -> CmdResult {
 /// ([`Session::file_reach`]).
 pub(crate) fn add_layer_text_within(s: &mut Session, text: &str, reach: crate::render::rustgis_tiles::address::Reach) -> CmdResult {
     crate::project::check_format(text, "layer file")?;
+    if super::group_file::holds_group(text) {
+        return super::group_file::add_within(s, text, reach, &Value::Null);
+    }
     let mut layer: rustgis_map::Layer = serde_json::from_str(text).map_err(|e| format!("not a RustGIS layer file: {e}"))?;
     if layer.dataset.source.as_deref().is_some_and(|source| source.starts_with("geolibre-pending:")) {
         return Err("a layer file cannot contain runtime GeoLibre download reservations".into());
@@ -4764,6 +4778,14 @@ pub(crate) fn add_layer_text_within(s: &mut Session, text: &str, reach: crate::r
         layer.name = format!("{base} ({i})");
     }
     let id = s.map_mut().add_layer(layer);
+    settle_added(s, &[id]);
+    s.active_layer = Some(id);
+    Ok(json!({"layer": id}))
+}
+
+/// Settles layers `ids` just added to the map in view from a layer file: the project repaired
+/// around them, the databases they read resolved, and what reading their rasters left out said.
+pub(crate) fn settle_added(s: &mut Session, ids: &[u32]) {
     super::connections::clear_active();
     for notice in s.project.normalize_text() {
         s.notify_text(notice, false);
@@ -4771,24 +4793,24 @@ pub(crate) fn add_layer_text_within(s: &mut Session, text: &str, reach: crate::r
     super::connections::restore_active(s);
     s.wait_in_place_reads();
     super::project::say_conversion_fallbacks(s);
-    // Only the database the added layer reads can change here.
-    let keys: Vec<_> = s.map().layer(id).and_then(|l| l.source.as_ref()).map(super::connections::layer_keys).unwrap_or_default();
+    // Only the databases the added layers read can change here.
+    let m = s.map();
+    let keys: Vec<_> = ids.iter().filter_map(|id| m.layer(*id)?.source.as_ref()).flat_map(super::connections::layer_keys).collect();
     super::connections::resolve_keys(s, &keys);
     crate::s3_connections::resolve_project_s3(s);
     super::connections::note_waiting(s);
-    s.active_layer = Some(id);
-    // What reading its raster left out is said, as for a raster added (one still read in the
+    // What reading their rasters left out is said, as for a raster added (one still read in the
     // background isn't here yet).
-    let lost: Vec<rustgis_data::loss::Note> = s
-        .map()
-        .layer(id)
-        .and_then(|l| Some((&l.name, l.raster.as_ref()?.data.as_ref()?)))
-        .map(|(name, d)| d.lost.iter().map(|l| l.clone().prefixed(name)).collect())
-        .unwrap_or_default();
+    let m = s.map();
+    let lost: Vec<rustgis_data::loss::Note> = ids
+        .iter()
+        .filter_map(|id| m.layer(*id))
+        .filter_map(|l| Some((&l.name, l.raster.as_ref()?.data.as_ref()?)))
+        .flat_map(|(name, d)| d.lost.iter().map(|l| l.clone().prefixed(name)))
+        .collect();
     for l in lost {
         s.say(l);
     }
-    Ok(json!({"layer": id}))
 }
 
 /// The most polylines added at once.
@@ -6609,7 +6631,8 @@ pub(crate) fn read_window_raster(asked: &WindowAsked, stop: &std::sync::atomic::
     let cell = asked.cell;
     // The five minutes count from the header's read.
     let started = std::time::Instant::now();
-    let info = cog::info_until(url, stop).map_err(named)?;
+    // A file in strips too (#2592): a strip is a tile as wide as the image.
+    let info = cog::window_info_until(url, stop).map_err(named)?;
     let layout = &info.layout;
     let (pw, ph) = (layout.transform.pixel_width, layout.transform.pixel_height);
     if !(pw.is_finite() && ph.is_finite() && pw != 0.0 && ph != 0.0) {
@@ -6712,9 +6735,10 @@ pub(crate) fn read_window_raster(asked: &WindowAsked, stop: &std::sync::atomic::
         );
         (c0, c1, r0, r1)
     };
-    let values = |l: &Level| {
+    // A level's window's values, taking every `step`-th column and row.
+    let values = |l: &Level, step: u32| {
         let (c0, c1, r0, r1) = window(l);
-        u64::from(c1 - c0).saturating_mul(u64::from(r1 - r0)).saturating_mul(layout.bands.max(1) as u64)
+        u64::from((c1 - c0).div_ceil(step)).saturating_mul(u64::from((r1 - r0).div_ceil(step))).saturating_mul(layout.bands.max(1) as u64)
     };
     // The full image, or the coarsest overview whose cells are no larger than the size asked. A
     // size finer than the full image's cells reads the full image, and says so.
@@ -6727,6 +6751,13 @@ pub(crate) fn read_window_raster(asked: &WindowAsked, stop: &std::sync::atomic::
     if c1 <= c0 || r1 <= r0 {
         return Err(named("the box is outside the file".into()));
     }
+    // A file in strips takes a cellSize coarser than the level read's cells by stepping over its
+    // strips and columns on that level, as GDAL does (its overviews, when it has some, are chosen
+    // as a tiled file's are; #2592).
+    let step = match cell {
+        Some(c) if layout.strips => (c * (1.0 + 1e-9) / size_of(lv)).floor().clamp(1.0, f64::from(u32::MAX)) as u32,
+        _ => 1,
+    };
     // The sides of the box past the file's edges, which the window is cut at (snapping outwards
     // onto the pixels isn't a cut).
     let cut: Vec<&str> = {
@@ -6744,10 +6775,17 @@ pub(crate) fn read_window_raster(asked: &WindowAsked, stop: &std::sync::atomic::
         .collect()
     };
     let unit = if geographic { " m" } else { " (the file's units)" };
-    if values(lv) > MAX_WINDOW_VALUES {
-        // The finest overview the window fits in, offered, never read unasked.
-        let take = match layout.levels.iter().skip(level).find(|l| values(l) <= MAX_WINDOW_VALUES) {
-            Some(l) => format!("take \"cellSize\": {} or more, or a smaller box", size_of(l).ceil()),
+    if values(lv, step) > MAX_WINDOW_VALUES {
+        // The finest overview the window fits in, offered, never read unasked; for a file in
+        // strips, the finest step.
+        let fitting = if layout.strips {
+            let least = (values(lv, 1) as f64 / MAX_WINDOW_VALUES as f64).sqrt() as u32;
+            (least.max(step + 1)..=c1.max(r1)).find(|s| values(lv, *s) <= MAX_WINDOW_VALUES).map(|s| size_of(lv) * f64::from(s))
+        } else {
+            layout.levels.iter().skip(level).find(|l| values(l, 1) <= MAX_WINDOW_VALUES).map(size_of)
+        };
+        let take = match fitting {
+            Some(size) => format!("take \"cellSize\": {} or more, or a smaller box", size.ceil()),
             None => "take a smaller box".into(),
         };
         return Err(named(format!(
@@ -6779,7 +6817,7 @@ pub(crate) fn read_window_raster(asked: &WindowAsked, stop: &std::sync::atomic::
         band_in_time(batch.first().copied().unwrap_or(0), count, started.elapsed(), WINDOW_WAIT).map_err(named)?;
         let wait = batch_wait(batch.len(), started.elapsed());
         for (values, changed, past) in
-            cog::read_bands_counted_blocking(&info, url, level, batch, (c0, c1), (r0, r1), wait, stop).map_err(named)?
+            cog::read_bands_stepped_blocking(&info, url, level, batch, (c0, c1), (r0, r1), step, wait, stop).map_err(named)?
         {
             bands.push(values);
             rounded.push(changed);
@@ -6787,19 +6825,21 @@ pub(crate) fn read_window_raster(asked: &WindowAsked, stop: &std::sync::atomic::
         }
     }
     let lt = layout.transform_of(lv);
+    // Each value a block of `step × step` cells, the last ones cut by the window's edge.
+    let (width, height) = ((c1 - c0).div_ceil(step), (r1 - r0).div_ceil(step));
     let mut transform = rustgis_data::raster::GeoTransform {
         origin_x: lt.origin_x + f64::from(c0) * lt.pixel_width,
         origin_y: lt.origin_y + f64::from(r0) * lt.pixel_height,
-        ..lt
+        pixel_width: lt.pixel_width * f64::from(step),
+        pixel_height: lt.pixel_height * f64::from(step),
     };
     if bottom_up {
-        let width = (c1 - c0) as usize;
         for band in &mut bands {
-            let rows: Vec<f32> = band.chunks(width.max(1)).rev().flatten().copied().collect();
+            let rows: Vec<f32> = band.chunks((width as usize).max(1)).rev().flatten().copied().collect();
             *band = rows;
         }
-        transform.origin_y = lt.origin_y + f64::from(r1) * lt.pixel_height;
-        transform.pixel_height = -lt.pixel_height;
+        transform.origin_y = lt.origin_y + (f64::from(r0) + f64::from(height) * f64::from(step)) * lt.pixel_height;
+        transform.pixel_height = -transform.pixel_height;
     }
     let color = match &layout.palette {
         Some(table) if bands.len() == 1 => rustgis_data::raster::ColorHint::Palette(table.clone()),
@@ -6810,7 +6850,7 @@ pub(crate) fn read_window_raster(asked: &WindowAsked, stop: &std::sync::atomic::
         .then(|| format!("its colour table is left out: the window has {} bands, a palette has one", bands.len()));
     let name = asked.name.clone().unwrap_or_else(|| cog_name(url));
     let mut r =
-        rustgis_data::raster::Raster::new(&name, c1 - c0, r1 - r0, bands, transform, layout.crs, layout.nodata, color, layout.data_type)
+        rustgis_data::raster::Raster::new(&name, width, height, bands, transform, layout.crs, layout.nodata, color, layout.data_type)
             .map_err(|e| named(e.to_string()))?;
     if rounded.iter().any(|n| *n > 0) {
         r.rounded = rounded;
@@ -6827,9 +6867,10 @@ pub(crate) fn read_window_raster(asked: &WindowAsked, stop: &std::sync::atomic::
     if let Some(described) = &layout.described {
         r.apply_pam(described, rustgis_data::raster::pam::GDAL_METADATA);
     }
-    let size = size_of(lv);
+    let size = size_of(lv) * f64::from(step);
     let of = if level == 0 { "the full image".to_string() } else { format!("overview {level} of {}", layout.levels.len() - 1) };
-    let read = format!("a {} × {} window of {of}, cells of {size:.1}{unit}, read by range from its address", r.width, r.height);
+    let every = if step > 1 { format!(" (one strip and column in {step})") } else { String::new() };
+    let read = format!("a {} × {} window of {of}{every}, cells of {size:.1}{unit}, read by range from its address", r.width, r.height);
     let finer = finer.map(|c| format!("cellSize {c} is finer than the file's finest cells ({size:.1}{unit}): the full image is read"));
     let mut edges = Vec::new();
     if !cut.is_empty() {
@@ -7477,6 +7518,9 @@ fn references_follow_layer(s: &mut Session, old: &str, new: &str) {
         if let Some(mask) = &mut layer.mask {
             replace(mask);
         }
+        if let Some(values) = &mut layer.raster_mask {
+            replace(&mut values.raster);
+        }
     }
     // The terrain's water layer (#1915), kept by name as a mask is.
     if let Some(water) = s.map_mut().view.terrain.as_mut().and_then(|t| t.water.as_mut()) {
@@ -7567,6 +7611,7 @@ fn references_follow_layer(s: &mut Session, old: &str, new: &str) {
                     replace(layer)
                 }
                 ElementKind::Colorbar { frame, layer: Some(layer), .. } if frames.contains(frame) => replace(layer),
+                ElementKind::Profile(p) if frames.contains(&p.frame) => replace(&mut p.layer),
                 ElementKind::Text { text, .. } if texts_read_this_map => {
                     match renamed_statistics(text, rustgis_map::layout::MAX_TEXT_CHARS, braces, &mut replace) {
                         Renamed::To(renamed) => *text = renamed,
@@ -7728,10 +7773,10 @@ fn removed_notice(keys: [&'static str; 2], count: usize, named: &[&str]) -> Opti
     Some(crate::notice_text::NoticeText::format(key, [("count", count.to_string().into()), ("names", names.into())]))
 }
 
-/// After layers called `names` are removed: a table's, chart's or colorbar's layer, and a text's
-/// layer statistics (#2853), keep the name, so a layer of that name brings them back, and are drawn
-/// without it meanwhile: how many elements, said once. Which elements read the active map is as for
-/// a rename (`references_follow_layer`).
+/// After layers called `names` are removed: a table's, chart's, colorbar's or profile's layer, and a
+/// text's layer statistics (#2853), keep the name, so a layer of that name brings them back, and are
+/// drawn without it meanwhile: how many elements, said once. Which elements read the active map is
+/// as for a rename (`references_follow_layer`).
 fn layouts_follow_removal(s: &mut Session, names: &[String]) {
     use rustgis_map::layout::ElementKind;
 
@@ -7749,6 +7794,7 @@ fn layouts_follow_removal(s: &mut Session, names: &[String]) {
                     vec![layer]
                 }
                 ElementKind::Colorbar { frame, layer: Some(layer), .. } if frames.contains(frame) => vec![layer],
+                ElementKind::Profile(p) if frames.contains(&p.frame) => vec![&p.layer],
                 ElementKind::Text { text, .. } if texts_read_this_map => {
                     rustgis_map::layout::stat_tokens(text).iter().map(|t| t.layer).collect()
                 }
@@ -8368,6 +8414,20 @@ fn symbology(s: &mut Session, p: &Value) -> CmdResult {
     Ok(out)
 }
 
+/// A Unique Values class's key, as a command's parameter names it.
+fn class_value(v: &Value) -> Result<String, String> {
+    Ok(match v {
+        Value::String(t) => t.clone(),
+        // As the data prints it (the classes' own keys): `1000.0` is the class "1000".
+        Value::Number(n) => match (n.as_i64(), n.as_f64()) {
+            (Some(i), _) => rustgis_data::Value::Int(i).to_string(),
+            (None, Some(x)) => rustgis_data::Value::Float(x).to_string(),
+            _ => n.to_string(),
+        },
+        _ => return Err("value must be a text or a number".into()),
+    })
+}
+
 /// The class `value`, `index` or `other: true` name in a command's parameters, or `None` when
 /// none does.
 fn class_ref(p: &Value) -> Result<Option<ClassRef>, String> {
@@ -8378,16 +8438,7 @@ fn class_ref(p: &Value) -> Result<Option<ClassRef>, String> {
     };
     Ok(Some(match (p.get("value"), index, other) {
         (None, None, false) => return Ok(None),
-        (Some(v), None, false) => ClassRef::Value(match v {
-            Value::String(t) => t.clone(),
-            // As the data prints it (the classes' own keys): `1000.0` is the class "1000".
-            Value::Number(n) => match (n.as_i64(), n.as_f64()) {
-                (Some(i), _) => rustgis_data::Value::Int(i).to_string(),
-                (None, Some(x)) => rustgis_data::Value::Float(x).to_string(),
-                _ => n.to_string(),
-            },
-            _ => return Err("value must be a text or a number".into()),
-        }),
+        (Some(v), None, false) => ClassRef::Value(class_value(v)?),
         (None, Some(i), false) => ClassRef::Index(usize::try_from(i).map_err(|_| "index is too large")?),
         (None, None, true) => ClassRef::Other,
         _ => return Err("name one class: value (Unique Values), index (Graduated Colors) or other: true".into()),
@@ -8426,6 +8477,118 @@ fn class_style(s: &mut Session, p: &Value) -> CmdResult {
         *a = e.symbol.fill.a();
     }
     Ok(json!({"label": e.label, "color": e.symbol.fill.hex(), "outline": e.symbol.stroke.hex()}))
+}
+
+/// `layer.groupClasses`: several Unique Values classes listed as one legend entry (#3308).
+fn group_classes(s: &mut Session, p: &Value) -> CmdResult {
+    let values = p.get("values").and_then(Value::as_array).ok_or("values is a list of two or more Unique Values classes")?;
+    let values = values.iter().map(class_value).collect::<Result<Vec<_>, _>>()?;
+    let label = match p.get("label") {
+        None => None,
+        Some(Value::String(t)) => Some(t.as_str()),
+        Some(_) => return Err("label must be a text (an empty one joins the values)".into()),
+    };
+    let id = s.layer_id(p)?;
+    let l = s.map_mut().layer_mut(id).ok_or("no such layer")?;
+    let mut group = l.renderer.group_classes(&values, label)?;
+    // What No Fill hid follows the group too, or Restore Fill would set the classes apart.
+    let first = ClassRef::Value(group.first.clone());
+    let at = symbol_position(&l.renderer, &first);
+    let mut now = 0;
+    l.renderer.map_symbols(|_| now += 1);
+    if let Some(hidden) = &mut l.hidden_fills {
+        let others: std::collections::HashSet<&str> = group.values.iter().filter(|v| **v != group.first).map(String::as_str).collect();
+        let fills = hidden.class_fills.iter().find(|(c, _)| *c == first).map(|(_, f)| f.clone());
+        for (c, own) in &hidden.class_fills {
+            if let ClassRef::Value(v) = c
+                && others.contains(v.as_str())
+                && Some(own) != fills.as_ref()
+            {
+                group.replaced.insert(v.clone());
+            }
+        }
+        hidden.class_fills.retain(|(c, _)| !matches!(c, ClassRef::Value(v) if others.contains(v.as_str())));
+        if let Some(fills) = fills {
+            let copies = group.values.iter().filter(|v| others.contains(v.as_str()));
+            hidden.class_fills.extend(copies.map(|v| (ClassRef::Value(v.clone()), fills.clone())));
+        }
+        // The saved opacities are by symbol, while they still match them, as Restore Fill needs.
+        if let (Renderer::Unique { classes, .. }, true) = (&l.renderer, hidden.alphas.len() == now)
+            && let Some(a) = at.and_then(|i| hidden.alphas.get(i).copied())
+        {
+            for ((k, _), alpha) in classes.iter().zip(&mut hidden.alphas) {
+                // Every entry of a repeated value, the first one's too.
+                if others.contains(k.as_str()) || *k == group.first {
+                    if *alpha != a {
+                        group.restyled.insert(k.clone());
+                    }
+                    *alpha = a;
+                }
+            }
+        }
+    }
+    if !group.replaced.is_empty() {
+        s.notify(
+            format!(
+                "{} class(es) lost the strokes or fills they had of their own, to match '{}'; Undo brings them back",
+                group.replaced.len(),
+                group.first
+            ),
+            false,
+        );
+    }
+    if !group.restyled.is_empty() {
+        s.notify(
+            format!(
+                "{} class(es) took the symbol of '{}' (colour, outline, size, marker or the opacity No Fill hid); Undo brings theirs back",
+                group.restyled.len(),
+                group.first
+            ),
+            false,
+        );
+    }
+    if group.cut > 0 {
+        s.notify(format!("The group's label was cut to at most {MAX_LABEL} characters; {} were left out", group.cut), false);
+    }
+    if group.relabelled > 0 {
+        s.notify(
+            format!("{} class(es) had a legend label of their own, replaced by '{}'; Undo brings them back", group.relabelled, group.label),
+            false,
+        );
+    }
+    Ok(json!({"label": group.label, "values": group.values}))
+}
+
+/// `layer.orderClasses`: Unique Values classes kept in the order given (#3319), or sorted again.
+fn order_classes(s: &mut Session, p: &Value) -> CmdResult {
+    let values = match (p.get("values"), p.get("by")) {
+        (Some(_), Some(_)) => return Err("give values or by, not both".into()),
+        (None, Some(by)) if by.as_str() == Some("name") => None,
+        (Some(Value::Array(v)), None) if !v.is_empty() => Some(v.iter().map(class_value).collect::<Result<Vec<_>, _>>()?),
+        _ => return Err("values is a list of Unique Values classes, or by is \"name\"".into()),
+    };
+    let id = s.layer_id(p)?;
+    let l = s.map_mut().layer_mut(id).ok_or("no such layer")?;
+    let (missing, moved) = l.renderer.order_classes(values.as_deref())?;
+    // The opacities No Fill saved are by symbol, while they still match them: they move too.
+    if let Some(h) = l.hidden_fills.as_mut().filter(|h| h.alphas.len() == moved.len() + 1) {
+        let mut alphas: Vec<u8> = moved.iter().filter_map(|&i| h.alphas.get(i).copied()).collect();
+        alphas.extend(h.alphas.last().copied());
+        h.alphas = alphas;
+    }
+    let listed = match &l.renderer {
+        Renderer::Unique { classes, .. } => {
+            l.renderer.class_order().into_iter().filter_map(|i| classes.get(i).map(|c| c.0.clone())).collect()
+        }
+        _ => Vec::new(),
+    };
+    if !missing.is_empty() {
+        s.notify(
+            format!("No class with the value(s) {}; skipped", missing.iter().map(|v| format!("'{v}'")).collect::<Vec<_>>().join(", ")),
+            false,
+        );
+    }
+    Ok(json!({"classes": listed, "skipped": missing}))
 }
 
 /// These loaders interpret `layer` inside an external file/database, never as a map layer.

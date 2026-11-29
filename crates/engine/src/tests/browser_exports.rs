@@ -5,6 +5,7 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
+use base64::Engine;
 use rustgis_data::source::{Batch, FeatureSource, Request, SourceInfo};
 use rustgis_data::{Dataset, Feature, Field, FieldType, Geometry, GeometryType, Value as Cell};
 use serde_json::{Value, json};
@@ -58,6 +59,25 @@ fn deliver(s: &mut Session, pending: &Value, error: Option<&str>) -> (String, Ve
     (name, bytes.to_vec(), answer)
 }
 
+/// What a picture, or a slideshow of pictures, shows: its text without the pictures' data, and
+/// their pixels. A downloaded PNG is compressed otherwise than a written one, so the two are
+/// compared by what they decode to.
+fn shown(file: &[u8]) -> (String, Vec<crate::render::Pixmap>) {
+    let picture = |png: &[u8]| crate::render::Pixmap::decode_png(png).unwrap();
+    if file.starts_with(b"\x89PNG") {
+        return (String::new(), vec![picture(file)]);
+    }
+    let mut parts = std::str::from_utf8(file).unwrap().split("data:image/png;base64,");
+    let mut text = parts.next().unwrap().to_string();
+    let mut pictures = Vec::new();
+    for part in parts {
+        let (data, after) = part.split_once('"').unwrap();
+        pictures.push(picture(&base64::engine::general_purpose::STANDARD.decode(data).unwrap()));
+        text.push_str(after);
+    }
+    (text, pictures)
+}
+
 /// Each export command the browser can run downloads the file the desktop writes, under the
 /// path's name, and says of it what the desktop says, once the download is taken.
 #[test]
@@ -77,7 +97,7 @@ fn a_browser_export_by_path_downloads_the_desktops_file_and_says_the_same() {
         ("data.convert", json!({"layer": "Places", "format": "csv"}), "z.csv", true),
         ("share.exportRaster", json!({"layer": "Dem"}), "dem.tif", true),
         ("share.exportRaster", json!({"layer": "Dem", "cog": true}), "cog.tif", true),
-        ("share.exportMap", json!({"width": 64, "height": 64}), "map.png", true),
+        ("share.exportMap", json!({"width": 64, "height": 64}), "map.png", false),
         ("share.exportMap", json!({"width": 64, "height": 64}), "map.tif", true),
         ("share.exportMap", json!({"width": 64, "height": 64, "cog": true}), "mapcog.tif", true),
         ("layout.export", json!({"layout": "Page", "dpi": 72}), "page.pdf", false),
@@ -119,6 +139,9 @@ fn a_browser_export_by_path_downloads_the_desktops_file_and_says_the_same() {
             assert!(bytes == written, "{command} {file}: {} bytes downloaded, {} written", bytes.len(), written.len());
         } else {
             assert_eq!(bytes.get(..4), written.get(..4), "{command} {file}");
+            if file.ends_with(".png") {
+                assert!(shown(&bytes) == shown(&written), "{command} {file}: other pixels");
+            }
         }
         assert_eq!(said(&browser, mark), desktop_said, "{command} {file}");
         let answer = answer.unwrap();
@@ -430,10 +453,10 @@ fn a_browser_export_over_the_limit_is_stopped_as_it_is_made() {
         ("share.exportMap", json!({"width": 64, "height": 64, "cog": true}), "mapcog.tif", STOPPED),
         ("layout.export", json!({"layout": "Page", "dpi": 72}), "page.pdf", STOPPED),
         ("report.export", json!({"report": "List", "dpi": 72}), "list.pdf", STOPPED),
-        ("share.exportMap", json!({"width": 64, "height": 64}), "map.png", MADE),
-        ("layout.export", json!({"layout": "Page", "dpi": 72}), "page.png", MADE),
-        ("layout.export", json!({"layout": "Page", "dpi": 72}), "page.svg", MADE),
-        ("report.export", json!({"report": "List", "dpi": 72}), "list.png", MADE),
+        ("share.exportMap", json!({"width": 64, "height": 64}), "map.png", STOPPED),
+        ("layout.export", json!({"layout": "Page", "dpi": 72}), "page.png", STOPPED),
+        ("layout.export", json!({"layout": "Page", "dpi": 72}), "page.svg", STOPPED),
+        ("report.export", json!({"report": "List", "dpi": 72}), "list.png", STOPPED),
         ("share.exportRaster", json!({"layer": "Made"}), "made.tif", MADE),
     ];
     for (command, ..) in crate::cmd::exports::IN_BACKGROUND {
@@ -455,6 +478,49 @@ fn a_browser_export_over_the_limit_is_stopped_as_it_is_made() {
         assert!(!bytes.is_empty() && bytes.len() <= 1 << 20, "{command} {file}: {}", bytes.len());
         answer.unwrap();
     }
+}
+
+/// A picture or a document is held to the room as it is made, not compared with it once made: a
+/// room a little under its size is refused as every export stopped there is. A picture's size
+/// is room enough for it.
+#[test]
+fn a_browser_picture_or_document_past_its_room_is_stopped_as_it_is_made() {
+    let files = Files::new();
+    let mut s = items(&files, true);
+    // Command, other parameters, file name, and how far under its size the room is set: two
+    // writes of a PDF may differ by a few bytes.
+    let cases = [
+        ("share.exportMap", json!({"width": 64, "height": 64}), "map.png", 1),
+        ("layout.export", json!({"layout": "Page", "dpi": 72}), "page.png", 1),
+        ("layout.export", json!({"layout": "Page", "dpi": 72}), "page.svg", 1),
+        ("layout.export", json!({"layout": "Page", "dpi": 72}), "page.pdf", 64),
+        ("report.export", json!({"report": "List", "dpi": 72}), "list.png", 1),
+        ("report.export", json!({"report": "List", "dpi": 72}), "list.pdf", 64),
+        ("presentation.export", json!({"dpi": 48}), "s.png", 1),
+        ("presentation.export", json!({"dpi": 48}), "s.html", 1),
+        ("presentation.export", json!({"dpi": 48}), "s.pdf", 64),
+    ];
+    let mut failed = Vec::new();
+    for (command, params, file, under) in cases {
+        let export = |s: &mut Session, cap: Option<usize>| {
+            s.download_cap = cap;
+            s.run(command, &to(&params, file))
+        };
+        let pending = export(&mut s, None).unwrap_or_else(|e| panic!("{command} {file}: {e}"));
+        let (_, whole, answer) = deliver(&mut s, &pending, None);
+        answer.unwrap();
+        let e = export(&mut s, Some(whole.len() - under)).unwrap_err();
+        if !(e.contains(file) && e.contains("stopped once the file passed")) {
+            failed.push(e);
+        }
+        assert!(s.take_gp_files().is_empty(), "{command} {file}");
+        // A PDF is also held to what its pages take before they are written, which may be more.
+        if under == 1 {
+            let pending = export(&mut s, Some(whole.len())).unwrap_or_else(|e| panic!("{command} {file}: {e}"));
+            deliver(&mut s, &pending, None).2.unwrap();
+        }
+    }
+    assert!(failed.is_empty(), "{failed:#?}");
 }
 
 /// The limit is what the downloads waiting leave of it: an export that would fit by itself is
@@ -638,9 +704,9 @@ fn file_cases() -> Vec<(&'static str, Value, &'static str, bool)> {
         ("report.save", json!({"report": "List"}), "r.rgisreport", true),
         ("report.saveTemplate", json!({"report": "List"}), "r.rgisrpttemplate", true),
         ("presentation.save", json!({}), "s.rgispres", true),
-        ("presentation.export", json!({}), "s.html", true),
+        ("presentation.export", json!({}), "s.html", false),
         ("presentation.export", json!({"dpi": 48}), "s.pdf", false),
-        ("presentation.export", json!({"dpi": 48}), "s.png", true),
+        ("presentation.export", json!({"dpi": 48}), "s.png", false),
         ("notebook.save", json!({}), "n.rgisnb", true),
         ("notebook.save", json!({}), "n.ipynb", true),
         ("model.export", json!({"name": "Ring"}), "ring.model.json", true),
@@ -729,6 +795,8 @@ fn a_browser_file_command_downloads_the_desktops_file_and_says_the_same() {
         assert_eq!(name, file);
         if same_bytes {
             assert!(bytes == written, "{command} {file}: {} bytes downloaded, {} written", bytes.len(), written.len());
+        } else if file.ends_with(".png") || file == "s.html" {
+            assert!(shown(&bytes) == shown(&written), "{command} {file}: other pictures or text");
         } else {
             assert_same_shape(&bytes, &written, &format!("{command} {file}"));
         }
@@ -749,12 +817,11 @@ fn a_browser_file_command_downloads_the_desktops_file_and_says_the_same() {
 
 /// Every command that saves, packages or shares a file, over the limit (a stand-in of ten
 /// bytes), is stopped as the file is made: nothing waits to be downloaded, and the refusal says
-/// what to do. A bookmarks file, of a bounded size, is refused once made.
-/// Under the limit, each downloads.
+/// what to do. A mobile package is refused before the copies it simplifies are made. Under the
+/// limit, each downloads.
 #[test]
 fn a_browser_file_command_over_the_limit_is_stopped_as_it_is_made() {
     const STOPPED: &str = "stopped once the file passed";
-    const MADE: &str = "more than the 1 MiB a command can download";
     let files = Files::new();
     let mut s = items(&files, true);
     let mut cases = file_cases();
@@ -764,10 +831,13 @@ fn a_browser_file_command_over_the_limit_is_stopped_as_it_is_made() {
         ("project.exportLog", json!({}), "log.csv", false),
     ]);
     for (command, params, file, _) in cases {
-        let refusal = if command == "bookmark.save" { MADE } else { STOPPED };
         s.download_cap = Some(10);
         let e = s.run(command, &to(&params, file)).unwrap_err();
-        assert!(e.contains(file) && e.contains(refusal) && e.contains("make a smaller file"), "{command} {file}: {e}");
+        if file == "mobile.rgismpk" {
+            assert!(e.contains("simplifying it takes a copy") && e.contains("desktop app"), "{command} {file}: {e}");
+        } else {
+            assert!(e.contains(file) && e.contains(STOPPED) && e.contains("make a smaller file"), "{command} {file}: {e}");
+        }
         assert!(s.take_gp_files().is_empty(), "{command} {file}");
         s.download_cap = Some(8 << 20);
         let pending = s.run(command, &to(&params, file)).unwrap_or_else(|e| panic!("{command} {file}: {e}"));
@@ -775,6 +845,83 @@ fn a_browser_file_command_over_the_limit_is_stopped_as_it_is_made() {
         assert!(!bytes.is_empty() && bytes.len() <= 8 << 20, "{command} {file}: {}", bytes.len());
         answer.unwrap();
     }
+}
+
+/// An item the interface downloads itself (the ribbon's save buttons) is held to the same room as
+/// the command that saves it, and takes none of the queue's places.
+#[test]
+fn a_browser_item_over_the_limit_is_stopped_as_it_is_made() {
+    let files = Files::new();
+    let mut s = items(&files, true);
+    for (kind, params) in [
+        ("map", json!({})),
+        ("layer", json!({"layer": "Places"})),
+        ("styles", json!({})),
+        ("ramps", json!({})),
+        ("template", json!({})),
+        ("projectPackage", json!({})),
+        ("mapPackage", json!({})),
+        ("mobilePackage", json!({})),
+        ("gpPackage", json!({})),
+        ("bookmarks", json!({})),
+        ("task", json!({"task": "Steps"})),
+        ("report", json!({"report": "List"})),
+        ("presentation", json!({})),
+        ("notebook", json!({})),
+        ("obj", json!({"layer": "Places"})),
+        ("stl", json!({"layer": "training"})),
+        ("webMap", json!({})),
+        ("webLayer", json!({"layer": "Places"})),
+        ("fieldPackage", json!({})),
+    ] {
+        s.download_cap = Some(10);
+        let e = crate::cmd::items::item_output(&mut s, kind, &params).unwrap_err();
+        // Refused before the copies it simplifies are made.
+        let said = if kind == "mobilePackage" { "simplifying it takes a copy" } else { "stopped once the file passed" };
+        assert!(e.contains(said) && e.contains("desktop app"), "{kind}: {e}");
+        s.download_cap = None;
+        let (_, bytes, _) = crate::cmd::items::item_output(&mut s, kind, &params).unwrap_or_else(|e| panic!("{kind}: {e}"));
+        assert!(!bytes.is_empty() && s.take_gp_files().is_empty(), "{kind}");
+    }
+}
+
+/// Where the file has no limit, neither has the read of a layer read in place, for an export or a
+/// share.
+#[test]
+fn a_read_for_a_download_without_a_limit_has_none() {
+    let files = Files::new();
+    let mut s = session(&files, false);
+    streamed(&mut s, "Many", Some(10_000_000), 0, true);
+    for (command, file) in [("share.exportLayer", "z.geojson"), ("share.webLayer", "z.zip")] {
+        let params = json!({"layer": "Many", "path": file});
+        s.offer_files(Some(crate::cmd::exports::MAX_DOWNLOAD_BYTES));
+        let e = s.run(command, &params).unwrap_err();
+        assert!(e.contains("more than the 256 MiB"), "{command}: {e}");
+        s.offer_files(Some(crate::cmd::exports::NO_DOWNLOAD_LIMIT));
+        let pending = s.run(command, &params).unwrap_or_else(|e| panic!("{command}: {e}"));
+        let (name, bytes, _) = deliver(&mut s, &pending, None);
+        assert!(name == file && !bytes.is_empty(), "{command}: {name}");
+    }
+}
+
+/// Print Map's PDF, which the interface downloads itself, is held to the room a download has.
+#[test]
+fn a_browsers_printed_map_is_held_to_its_room() {
+    let files = Files::new();
+    let mut s = session(&files, true);
+    s.download_cap = Some(100);
+    let e = crate::cmd::share::map_pdf(&mut s, 96.0).unwrap_err();
+    assert!(e.contains(".pdf: stopped once the file passed"), "{e}");
+    s.download_cap = None;
+    let whole = crate::cmd::share::map_pdf(&mut s, 96.0).unwrap();
+    s.download_cap = Some(whole.len() - 1);
+    assert!(crate::cmd::share::map_pdf(&mut s, 96.0).is_err());
+    // By the file's own size, not the drawing's, which is compressed as it is written.
+    s.download_cap = Some(whole.len());
+    assert_eq!(crate::cmd::share::map_pdf(&mut s, 96.0).unwrap(), whole);
+    // Written, nothing holds it, and it is the same file.
+    s.queue_gp_files = false;
+    assert_eq!(crate::cmd::share::map_pdf(&mut s, 96.0).unwrap(), whole);
 }
 
 /// An STL's room is for the triangles it keeps: zero-area ones, which it leaves out, take none of
@@ -991,4 +1138,190 @@ fn what_a_download_cant_stand_in_for_is_refused() {
     // What the refusals leave to do still works: a result kept in the project, a store removed.
     s.run("raster.mosaic", &json!({"inputs": ["Dem", "Dem"]})).unwrap();
     s.run("share.dataStore", &json!({})).unwrap();
+}
+
+/// [`session`] with a few points a vector tile archive can hold.
+fn spots(files: &Files, browser: bool) -> Session {
+    let mut s = session(files, browser);
+    let mut ds = Dataset::new("Spots", GeometryType::Point, vec![Field::new("name", FieldType::Text)]);
+    for i in 0..40 {
+        let at = rustgis_data::Coord::new(f64::from(i) * 4.0 - 80.0, f64::from(i) - 20.0);
+        ds.push(Some(Geometry::Point(at)), vec![Cell::Text(format!("spot {i}"))]);
+    }
+    s.map_mut().add_dataset(ds);
+    s
+}
+
+/// A tool's file where files are downloaded has the room the downloads waiting leave: one that
+/// fits it to the byte is the desktop's file, with what the desktop says of it; with a byte less
+/// it is refused as it is made, nothing waits, and the history keeps the failed run.
+#[test]
+fn a_browser_tool_file_is_held_to_its_room_as_it_is_made() {
+    for (tool, input, file) in [("vectorToPmtiles", "Spots", "spots.pmtiles"), ("rasterToPmtiles", "Dem", "dem.pmtiles")] {
+        let files = Files::new();
+        let params = |output: &str| json!({"tool": tool, "params": {"input": input, "minZoom": 0, "maxZoom": 3, "output": output}});
+        let mut desktop = spots(&files, false);
+        let path = files.path().join(file);
+        desktop.run("gp.run", &params(path.to_str().unwrap())).unwrap();
+        let written = std::fs::read(&path).unwrap();
+        let desktop_said = desktop.project.gp_history.last().unwrap().messages.clone();
+
+        let mut s = spots(&files, true);
+        s.download_cap = Some(written.len());
+        let pending = s.run("gp.run", &params(file)).unwrap_or_else(|e| panic!("{tool}: {e}"));
+        let (_, bytes, answer) = deliver(&mut s, &pending, None);
+        assert!(bytes == written, "{tool}: {} bytes downloaded, {} written", bytes.len(), written.len());
+        assert_eq!(answer.unwrap()["messages"], json!(desktop_said), "{tool}");
+
+        s.download_cap = Some(written.len() - 1);
+        let e = s.run("gp.run", &params(file)).unwrap_err();
+        assert!(e.contains(&format!("{file}: stopped once the file passed")) && e.contains("make a smaller file"), "{tool}: {e}");
+        assert!(s.take_gp_files().is_empty(), "{tool}");
+        let record = s.project.gp_history.last().unwrap();
+        assert!(!record.ok && record.messages == [e.clone()], "{tool}: {:?}", record.messages);
+    }
+}
+
+/// A script, a model and a task step run a tool's file under the same room.
+#[test]
+fn a_browser_tool_file_from_a_script_model_or_task_is_held_to_its_room() {
+    let tool = json!({"tool": "vectorToPmtiles", "params": {"input": "Spots", "minZoom": 0, "maxZoom": 0}});
+    let files = Files::new();
+    let mut s = spots(&files, true);
+    s.run("model.new", &json!({"name": "File", "steps": [tool]})).unwrap();
+    s.run("task.new", &json!({"name": "File", "steps": [{"title": "Export", "command": "gp.run", "params": tool}]})).unwrap();
+    s.download_cap = Some(100);
+    for (command, params) in [
+        ("script.run", json!({"script": format!("gp.run {tool}")})),
+        ("model.run", json!({"name": "File"})),
+        ("task.run", json!({"task": "File"})),
+    ] {
+        let e = s.run(command, &params).unwrap_err();
+        assert!(e.contains(".pmtiles: stopped once the file passed"), "{command}: {e}");
+        assert!(s.take_gp_files().is_empty(), "{command}");
+    }
+}
+
+/// Runs the raster tile tool over Dem, counting how often the run looks at Cancel, once or more
+/// a tile, and takes what it queued.
+fn tiles_counted(s: &mut Session) -> (CmdResult, u64) {
+    let control = rustgis_analysis::control::Control::cancelled_at_look(u64::MAX);
+    let params = json!({"input": "Dem", "minZoom": 0, "maxZoom": 11});
+    let made = crate::cmd::gp::run_tool_with(s, "rasterToPmtiles", &params, &control);
+    s.take_gp_files();
+    (made, control.looked())
+}
+
+/// A tool that makes a file draws no tile after the one that takes the file past its room.
+#[test]
+fn a_browser_tool_file_past_its_room_draws_no_more_tiles() {
+    let files = Files::new();
+    let mut s = session(&files, true);
+    let (made, whole) = tiles_counted(&mut s);
+    made.unwrap();
+    assert!(whole > 100, "{whole} looks for the whole archive");
+    // Room for the header, not for a tile.
+    s.download_cap = Some(200);
+    let (made, looked) = tiles_counted(&mut s);
+    assert!(looked * 10 < whole, "{looked} looks past the room, {whole} for the whole archive: {made:?}");
+    let e = made.unwrap_err();
+    assert!(e.contains("stopped once the file passed"), "{e}");
+}
+
+/// A tool that makes a file is refused before it draws a tile when no more downloads can wait.
+#[test]
+fn a_browser_tool_file_is_refused_before_it_is_made_when_no_more_can_wait() {
+    let files = Files::new();
+    let mut s = session(&files, true);
+    for i in 0..crate::cmd::exports::MAX_DOWNLOADS {
+        s.run("share.exportTable", &json!({"table": "Totals", "path": format!("{i}.csv")})).unwrap();
+    }
+    let (made, looked) = tiles_counted(&mut s);
+    // The one look before a run starts.
+    assert!(looked <= 1, "{looked} looks with the queue full: {made:?}");
+    let e = made.unwrap_err();
+    assert!(e.contains("file export queue limit reached"), "{e}");
+    assert!(!s.project.gp_history.last().unwrap().ok);
+}
+
+/// [`session`] with the layer "Held" in UTM 31N: points, one of them a place that can't be given
+/// in longitude/latitude, with text that exports have something to say of.
+fn held_in_utm(files: &Files, browser: bool, rows: u32) -> Session {
+    let mut s = session(files, browser);
+    let mut ds = Dataset::new("Held", GeometryType::Point, vec![Field::new("name", FieldType::Text)]);
+    for i in 0..rows {
+        ds.push(Some(Geometry::Point(rustgis_data::Coord::new(2.0 + f64::from(i % 100) * 0.01, 48.0))), vec![Cell::Text(format!(" ={i}"))]);
+    }
+    ds.hold_in(rustgis_data::raster::Crs::from_epsg(32631).unwrap()).unwrap();
+    ds.push(Some(Geometry::Point(rustgis_data::Coord::new(1e9, 5_411_500.0))), vec![Cell::Text("far east".into())]);
+    s.map_mut().add_dataset(ds);
+    s
+}
+
+/// A layer held in another system downloads the file the desktop writes, with what the desktop
+/// says of it, however it is converted on the way.
+#[test]
+fn a_browser_download_of_a_projected_layer_is_the_desktops_file() {
+    let cases = [
+        ("share.exportLayer", json!({"layer": "Held"}), "h.geojson", true),
+        ("share.exportLayer", json!({"layer": "Held"}), "h.csv", true),
+        ("share.exportLayer", json!({"layer": "Held"}), "h.kml", true),
+        ("share.exportLayer", json!({"layer": "Held"}), "h.kmz", true),
+        ("share.exportLayer", json!({"layer": "Held"}), "h.gpx", true),
+        ("share.exportLayer", json!({"layer": "Held", "crs": "EPSG:32632"}), "h.csv", true),
+        ("data.convert", json!({"layer": "Held", "format": "geojson"}), "c.geojson", true),
+        ("data.convert", json!({"layer": "Held", "format": "csv"}), "c.csv", true),
+        ("data.convert", json!({"layer": "Held", "format": "kml"}), "c.kml", true),
+        ("data.convert", json!({"layer": "Held", "format": "gpx"}), "c.gpx", true),
+        ("data.convert", json!({"layer": "Held", "format": "wkt"}), "c.txt", true),
+        ("share.webLayer", json!({"layer": "Held"}), "web.zip", false),
+        ("share.geodataService", json!({}), "service.zip", false),
+    ];
+    for (command, params, file, same_bytes) in cases {
+        let files = Files::new();
+        let mut desktop = held_in_utm(&files, false, 20);
+        let path = files.path().join(file);
+        let path = path.to_str().unwrap();
+        let mark = desktop.notice_mark();
+        desktop.run(command, &to(&params, path)).unwrap_or_else(|e| panic!("{command} {file}: {e}"));
+        let written = std::fs::read(path).unwrap();
+        let folder = format!("{}{}", files.path().display(), std::path::MAIN_SEPARATOR);
+        let mut desktop_said: Vec<String> =
+            said(&desktop, mark).into_iter().map(|n| n.replace(&folder, "")).filter(|n| !says_it_is_out(n)).collect();
+        desktop_said.sort();
+        assert!(desktop_said.iter().any(|n| n.contains("can't be given in")), "{command} {file}: {desktop_said:?}");
+        let mut browser = held_in_utm(&files, true, 20);
+        let mark = browser.notice_mark();
+        let pending = browser.run(command, &to(&params, file)).unwrap_or_else(|e| panic!("{command} {file}: {e}"));
+        let (_, bytes, answer) = deliver(&mut browser, &pending, None);
+        answer.unwrap();
+        if same_bytes {
+            assert!(bytes == written, "{command} {file}: {} bytes downloaded, {} written", bytes.len(), written.len());
+        } else {
+            assert_same_shape(&bytes, &written, &format!("{command} {file}"));
+        }
+        let mut rest: Vec<_> = said(&browser, mark).into_iter().filter(|n| !says_it_is_out(n)).collect();
+        rest.sort();
+        assert_eq!(rest, desktop_said, "{command} {file}");
+    }
+}
+
+/// A download that needs a converted copy of a layer whole (a Shapefile in another system, a
+/// mobile package's simplified layers) is refused before the copy is made when the layer's
+/// features are more than the download has room for, saying what to do.
+#[test]
+fn a_browser_download_needing_a_converted_copy_past_its_room_is_refused() {
+    let files = Files::new();
+    let mut s = held_in_utm(&files, true, 20_000);
+    s.download_cap = Some(1 << 20);
+    for (command, params, file) in [
+        ("share.exportLayer", json!({"layer": "Held", "crs": "EPSG:32632"}), "h.zip"),
+        ("share.exportLayer", json!({"layer": "Held", "crs": "EPSG:4326"}), "h.parquet"),
+        ("map.package", json!({"mobile": true}), "m.rgismpk"),
+    ] {
+        let e = s.run(command, &to(&params, file)).unwrap_err();
+        assert!(e.contains("Held") && e.contains("copy of") && e.contains("more than the 1 MiB"), "{command} {file}: {e}");
+        assert!(e.contains("Make Layer From Selected Features") && e.contains("desktop app"), "{command} {file}: {e}");
+        assert!(s.take_gp_files().is_empty(), "{command} {file}");
+    }
 }
