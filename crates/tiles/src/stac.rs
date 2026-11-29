@@ -898,40 +898,43 @@ fn footprint_size(g: &Value) -> usize {
 /// An address relative to another, as a browser would resolve it (`s3://` and others are kept
 /// as they are, so they can be refused by name).
 pub fn resolve(base: &str, href: &str) -> Option<String> {
-    resolve_up_to(base, href, MAX_TEXT)
+    resolve_up_to(base, href, MAX_TEXT, false)
 }
 
 /// [`resolve`] for an address from an item's own document, which is not cut to the parsed item's
-/// text limit: up to [`MAX_DOCUMENT_HREF`] bytes, so a long relative address still resolves.
+/// text limit: up to [`MAX_DOCUMENT_HREF`] bytes (64 KB), so a long relative address still resolves.
 pub fn resolve_document_href(base: &str, href: &str) -> Option<String> {
-    resolve_up_to(base, href, MAX_DOCUMENT_HREF)
+    resolve_up_to(base, href, MAX_DOCUMENT_HREF, true)
 }
 
 /// The most bytes of an address taken from an item's own document.
-pub const MAX_DOCUMENT_HREF: usize = 1 << 20;
+pub const MAX_DOCUMENT_HREF: usize = 64 << 10;
 
-fn resolve_up_to(base: &str, href: &str, limit: usize) -> Option<String> {
+fn resolve_up_to(base: &str, href: &str, limit: usize, schemes: bool) -> Option<String> {
     // A login binding rides along only to an address on the base's own origin (`inherit`).
     let plain_base = rustgis_data::login_address::parse(base).ok()?.map_or(base, |b| b.url);
     rustgis_data::login_address::parse(href).ok()?;
-    let resolved = resolve_plain(plain_base, crate::logins::inner(href), limit)?;
+    let resolved = resolve_plain(plain_base, crate::logins::inner(href), limit, schemes)?;
     Some(crate::logins::inherit(base, &resolved))
 }
 
 /// Whether `href` begins with a URI scheme (`data:`, `mailto:`): a letter, then letters, digits,
-/// `+`, `-` or `.`, then a colon. Such an address is not relative to anything.
+/// `+`, `-` or `.`, then a colon. Such an address is not relative to anything. A single letter
+/// (`c:/a.tif`) is a drive, not a scheme, which matches what `check_asset_scheme` names.
 fn has_scheme(href: &str) -> bool {
-    let mut chars = href.chars();
-    chars.next().is_some_and(|c| c.is_ascii_alphabetic())
-        && chars.find(|c| !(c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'))) == Some(':')
+    href.split_once(':').is_some_and(|(s, _)| {
+        s.len() > 1
+            && s.starts_with(|c: char| c.is_ascii_alphabetic())
+            && s.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'))
+    })
 }
 
-fn resolve_plain(base: &str, href: &str, limit: usize) -> Option<String> {
+fn resolve_plain(base: &str, href: &str, limit: usize, schemes: bool) -> Option<String> {
     let href = href.trim();
     if href.is_empty() || href.len() > limit || href.chars().any(char::is_control) {
         return None;
     }
-    if href.contains("://") || has_scheme(href) {
+    if href.contains("://") || (schemes && has_scheme(href)) {
         return Some(href.to_string());
     }
     let (scheme, rest) = base.split_once("://")?;
@@ -1066,7 +1069,11 @@ impl Item {
         };
         let cut = href.chars().count() > 200;
         let shown: String = href.chars().take(200).chain(cut.then_some('…')).collect();
-        Err(format!("{}: asset '{}' is at {shown} ({what}); RustGIS adds assets by their web or s3:// address", self.id, key.chars().take(200).collect::<String>()))
+        Err(format!(
+            "{}: asset '{}' is at {shown} ({what}); RustGIS adds assets by their web or s3:// address",
+            self.id,
+            key.chars().take(200).collect::<String>()
+        ))
     }
 }
 
@@ -1692,9 +1699,12 @@ mod tests {
         assert_eq!(resolve("https://x.org/a", "s3://b/k").as_deref(), Some("s3://b/k"));
         assert_eq!(resolve("https://x.org/a", ""), None);
         // An address with a scheme of its own is not relative to anything.
-        assert_eq!(resolve("https://x.org/a/b.json", "data:text/plain,hi").as_deref(), Some("data:text/plain,hi"));
-        assert_eq!(resolve("https://x.org/a/b.json", "mailto:me@x.org").as_deref(), Some("mailto:me@x.org"));
+        assert_eq!(resolve_document_href("https://x.org/a/b.json", "data:text/plain,hi").as_deref(), Some("data:text/plain,hi"));
+        assert_eq!(resolve_document_href("https://x.org/a/b.json", "mailto:me@x.org").as_deref(), Some("mailto:me@x.org"));
         assert_eq!(resolve("https://x.org/a/b.json", "d.tif").as_deref(), Some("https://x.org/a/d.tif"));
+        // Only an address from a document keeps a scheme as written; an item's own link is joined as before.
+        assert_eq!(resolve("https://x.org/a/b.json", "mailto:me@x.org").as_deref(), Some("https://x.org/a/mailto:me@x.org"));
+        assert_eq!(resolve_document_href("https://x.org/a/b.json", "c:/a.tif").as_deref(), Some("https://x.org/a/c:/a.tif"));
         // A document's own address may be longer than a parsed item's text limit.
         let long = "d".repeat(MAX_TEXT + 500);
         assert_eq!(resolve("https://x.org/a/b.json", &long), None);

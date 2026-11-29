@@ -396,7 +396,7 @@ struct Landed {
     text: String,
     drawn: usize,
     doc: serde_json::Value,
-    /// How many whole numbers were too large for a 64-bit integer and are shown rounded.
+    /// How many numbers have more digits than reading keeps and are shown rounded.
     rounded: usize,
     /// The address it was read from and the reach it was read under.
     source: (String, Reach),
@@ -2367,15 +2367,22 @@ fn add_item_index(app: &mut RustGisApp, _item: &Item, _index: &str) {
 /// The catalog's document pretty-printed, and how many of its bytes the pane draws (a cut on a
 /// character boundary). Not JSON is an error: it is not shown as the item.
 fn raw_text(bytes: &[u8]) -> Result<(String, usize, serde_json::Value), String> {
-    let value: serde_json::Value = serde_json::from_slice(bytes).map_err(|e| i18n::fmt("not JSON: {e}", &[("e", &e.to_string())]))?;
+    let value: serde_json::Value = serde_json::from_slice(bytes).map_err(|e| {
+        if e.to_string().contains("number out of range") {
+            // Valid JSON, but a number no floating-point value holds (`1e400`).
+            i18n::fmt("a number is too large to read ({e})", &[("e", &e.to_string())])
+        } else {
+            i18n::fmt("not JSON: {e}", &[("e", &e.to_string())])
+        }
+    })?;
     let text = pretty_within(&value, PRETTY_BYTES)?;
     let drawn = shown_bytes(&text);
     Ok((text, drawn, value))
 }
 
-/// How many whole numbers in a document are outside what a 64-bit integer holds. Reading takes
-/// each as a floating-point number, so the text shown has a rounded value for it (`1.2e22`).
-/// A number is counted where it is an integer written with no fraction or exponent.
+/// How many numbers in a document hold more than reading keeps. Reading takes a whole number
+/// outside a 64-bit integer, and any number with more than 17 significant digits, as a
+/// floating-point number, so the text shown has a rounded value for it (`1.2e22`, `0.1`).
 fn rounded_numbers(bytes: &[u8]) -> usize {
     let (mut count, mut i, mut in_string) = (0, 0, false);
     while let Some(&b) = bytes.get(i) {
@@ -2390,14 +2397,14 @@ fn rounded_numbers(bytes: &[u8]) -> usize {
             in_string = true;
             i += 1;
         } else if b == b'-' || b.is_ascii_digit() {
+            // The whole token: sign, digits, fraction and exponent.
             let start = i;
             i += 1;
-            while bytes.get(i).is_some_and(u8::is_ascii_digit) {
+            while bytes.get(i).is_some_and(|c| c.is_ascii_digit() || matches!(c, b'.' | b'e' | b'E' | b'+' | b'-')) {
                 i += 1;
             }
-            let whole = !matches!(bytes.get(i), Some(b'.' | b'e' | b'E'));
-            let text = bytes.get(start..i).and_then(|t| std::str::from_utf8(t).ok()).unwrap_or("");
-            if whole && text.parse::<i64>().is_err() && text.parse::<u64>().is_err() && text.trim_start_matches('-').len() > 1 {
+            let token = bytes.get(start..i).and_then(|t| std::str::from_utf8(t).ok()).unwrap_or("");
+            if is_rounded(token) {
                 count += 1;
             }
         } else {
@@ -2405,6 +2412,19 @@ fn rounded_numbers(bytes: &[u8]) -> usize {
         }
     }
     count
+}
+
+/// Whether the number written as `token` is not kept exactly: a whole number outside `i64` and
+/// `u64`, or one with more than 17 significant digits in its mantissa.
+fn is_rounded(token: &str) -> bool {
+    let plain = token.trim_start_matches('-');
+    let mantissa = plain.split(['e', 'E']).next().unwrap_or("");
+    let written = !plain.contains(['.', 'e', 'E']);
+    if written {
+        return plain.len() > 1 && token.parse::<i64>().is_err() && token.parse::<u64>().is_err();
+    }
+    let digits: String = mantissa.chars().filter(char::is_ascii_digit).collect();
+    digits.trim_matches('0').len() > 17
 }
 
 /// The most bytes the pretty-printed document may take. Indentation can multiply a small document
@@ -2504,9 +2524,8 @@ fn poll_json(app: &mut RustGisApp, ctx: &egui::Context) {
     };
     let raw = match r {
         Ok(Landed { text, drawn, doc, rounded, source }) => {
-            let why = (rounded > 0).then(|| {
-                i18n::fmt("{n} whole numbers are too large for a 64-bit integer and are shown rounded.", &[("n", &rounded.to_string())])
-            });
+            let why = (rounded > 0)
+                .then(|| i18n::fmt("{n} numbers have more digits than are kept and are shown rounded.", &[("n", &rounded.to_string())]));
             let note = raw_note(&text, drawn, why);
             Raw::Shown { text, drawn, note, doc, source: Some(source) }
         }
@@ -4192,6 +4211,14 @@ mod tests {
             "c": 1.5e300, "d": "99999999999999999999999", "e": -123456789012345678901234, "f": 0}"#;
         assert_eq!(rounded_numbers(doc), 2, "only whole numbers outside i64 and u64 count");
         assert_eq!(rounded_numbers(br#"{"a": 1, "b": "text \" 99999999999999999999999"}"#), 0);
+        // A decimal is one token: its fraction digits are not a whole number of their own, and
+        // it counts only when it has more digits than an f64 keeps.
+        assert_eq!(rounded_numbers(b"[0.5, 1.5e300, 0.1000000000000000000, 123456789.12345]"), 0);
+        assert_eq!(rounded_numbers(b"[0.12345678901234567890123]"), 1);
+        assert_eq!(rounded_numbers(b"[0.1000000000000000055511151231257827, 1.2345678901234567890e5]"), 2);
+        // Valid JSON with a number no float holds is named, not called "not JSON".
+        let err = raw_text(br#"{"a": 1e400}"#).unwrap_err();
+        assert!(err.contains("too large to read") && !err.contains("not JSON"), "{err}");
     }
 
     #[test]
