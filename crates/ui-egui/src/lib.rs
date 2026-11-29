@@ -5594,9 +5594,9 @@ impl RustGisApp {
             // `{"ask": text}` opens the pane and sends the text.
             "ui.pane.assistant" => match p.get("ask").and_then(Value::as_str).map(str::trim).filter(|t| !t.is_empty()) {
                 Some(text) => {
-                    self.ui.open_right(RightPane::Assistant);
                     // Sent on the next frame, as a suggestion is.
-                    self.assistant.asked.push(text.to_string());
+                    self.assistant.ask(text)?;
+                    self.ui.open_right(RightPane::Assistant);
                 }
                 None => toggle_right(&mut self.ui, RightPane::Assistant),
             },

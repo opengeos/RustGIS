@@ -1618,6 +1618,22 @@ pub(crate) mod tests {
         }
     }
 
+    /// What commands ask to send is refused past a limit, whether one message or many, and counting
+    /// what the box holds; what was taken before is kept.
+    #[test]
+    fn messages_asked_for_are_refused_past_a_limit() {
+        let mut app = RustGisApp::with_sample();
+        let ask = |app: &mut RustGisApp, n: usize| app.run("ui.pane.assistant", serde_json::json!({"ask": "a".repeat(n)}));
+        assert!(ask(&mut app, (1 << 20) + 1).is_err());
+        assert!(app.assistant.asked.is_empty());
+        assert!(ask(&mut app, 600 << 10).is_ok());
+        assert!(ask(&mut app, 600 << 10).is_err_and(|e| e.contains("1024 KiB")));
+        assert!(ask(&mut app, 10).is_ok());
+        assert_eq!(app.assistant.asked.len(), 2);
+        app.assistant.input = "b".repeat(500 << 10);
+        assert!(ask(&mut app, 10).is_err());
+    }
+
     /// A message waits for text a phone's own field sent until the touch interface takes it, and
     /// only where that is drawn: not behind the backstage, nor in the desktop interface.
     #[test]

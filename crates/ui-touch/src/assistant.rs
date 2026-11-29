@@ -211,8 +211,12 @@ pub(crate) fn take_typed(app: &mut RustGisApp, ctx: &egui::Context, typed: Vec<T
                 }
                 assistant::apply_settings(app, cfg, before, ctx);
             }
+            // A field closes after the next one is opened in its place, with what it hadn't sent yet.
+            Typed::Text { .. } => {
+                app.session.notify(tl!("What was typed wasn't kept: another field was opened while it was typed."), true);
+            }
             Typed::Closed { id, .. } if id == open => state.entering = None,
-            _ => {}
+            Typed::Closed { .. } => {}
         }
     }
     set_chat(ctx, state);
@@ -989,6 +993,35 @@ mod tests {
             let notices = said(&held, mark);
             assert_eq!(notices.iter().filter(|n| n.contains("wasn't kept")).count(), 1, "{notices:?}");
         }
+    }
+
+    /// What a field sends once another was opened in its place is for neither, and is said.
+    #[test]
+    fn text_of_a_field_another_was_opened_in_place_of_is_said_not_to_be_kept() {
+        let mut held = Held::new();
+        provider(&mut held, "custom", "test");
+        let asked = native(&mut held);
+        raise(&held.ctx, Height::Full);
+        held.frame(Vec::new());
+        for _ in 0..2 {
+            let bar = held.find("Ask, or say what to do…").unwrap().center();
+            held.touch(&[bar]);
+        }
+        let ids: Vec<String> = asked.borrow().iter().map(|e| e.id.clone()).collect();
+        assert_eq!(ids.len(), 2);
+        let mark = held.app.session.notice_mark();
+        held.app.typed.push(Typed::Text { id: ids[0].clone(), text: "late".into() });
+        held.app.typed.push(Typed::Closed { id: ids[0].clone(), failed: None });
+        held.frame(Vec::new());
+        assert_eq!(held.app.assistant.input, "");
+        let notices = said(&held, mark);
+        assert_eq!(notices.iter().filter(|n| n.contains("wasn't kept")).count(), 1, "{notices:?}");
+        // The one open now still fills the box, and says nothing.
+        let mark = held.app.session.notice_mark();
+        held.app.typed.push(Typed::Text { id: ids[1].clone(), text: "Zoom in".into() });
+        held.frame(Vec::new());
+        assert_eq!(held.app.assistant.input, "Zoom in");
+        assert!(said(&held, mark).is_empty(), "{:?}", said(&held, mark));
     }
 
     /// Text the system's field sent before the key was read goes with the message that waited for
