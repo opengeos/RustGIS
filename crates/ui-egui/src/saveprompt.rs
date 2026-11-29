@@ -940,6 +940,33 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// A project template dropped with data starts a new project from it: asked about first, the
+    /// data isn't added to the project it replaces, and Don't Save opens the template, not as data.
+    #[test]
+    fn a_dropped_template_asks_before_replacing_unsaved_work() {
+        let dir = folder("template");
+        let template = dir.join("atlas.rgistemplate");
+        let mut h = launch();
+        frames(&mut h, 2);
+        h.state_mut().run("project.saveTemplate", json!({"path": template.display().to_string()})).unwrap();
+        edit(&mut h, "Edited");
+        let data = dir.join("sites.geojson");
+        std::fs::write(&data, r#"{"type":"FeatureCollection","features":[]}"#).unwrap();
+        let said = h.state().session.notices.len();
+        for f in [data.clone(), template.clone()] {
+            h.input_mut().dropped_files.push(std::sync::Arc::new(Dropped(f)));
+        }
+        frames(&mut h, 2);
+        assert!(asking(&h) && h.state().session.map().layer_by_name("sites").is_none());
+        assert!(h.state().session.map().layer_by_name("atlas").is_none(), "the template isn't added as data");
+        assert!(h.state().session.notices[said..].iter().any(|n| n.text.starts_with("Another dropped file wasn't opened")));
+        click(&mut h, "Don't Save");
+        assert!(!asking(&h) && !h.state().session.dirty());
+        assert_eq!(h.state().session.project.name, "atlas");
+        assert!(h.state().session.path.is_none(), "a template opens as a new, unsaved project");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// The project changed while the dialog showed (an agent's edit): Don't Save doesn't discard
     /// what the user wasn't asked about. The dialog says so and asks again; the next answer goes.
     #[test]
