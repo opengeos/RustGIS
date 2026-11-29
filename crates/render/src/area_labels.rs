@@ -294,9 +294,9 @@ pub(super) fn centre_line(rings: &[Vec<(f32, f32)>], w: f32, h: f32, half_width:
 /// of the polygon `polys` as drawn: the label's centre and its characters. Tried at the line's
 /// middle, then at places either side of it ([`line_labels::positions`]); the text must fit on the
 /// line, with the polygon at least half its height either side of it. `None` when it fits nowhere,
-/// or a part of the polygon near the view doesn't project (behind the globe): the label is then
-/// placed as `Auto`. With a `stretch`, the letters are first spaced to cover its share of the centre
-/// line, then (where that text can't follow it) `gap` apart.
+/// or no part of the polygon is on the near side of the globe: the label is then placed as `Auto`.
+/// With a `stretch`, the letters are first spaced to cover its share of the centre line, then
+/// (where that text can't follow it) `gap` apart.
 ///
 /// It works per frame, for each polygon labelled this way with its label point in view, and looks at
 /// no Cancel: a step bounded by the outline's points near the view (each read once or a few times
@@ -318,23 +318,36 @@ pub(super) fn glyphs(
 }
 
 /// The rings of the polygon `polys` near the view on the screen, thinned before they are projected
-/// (about [`MAX_VERTICES`] in all); `None` when a place of one doesn't project (behind the globe).
+/// (about [`MAX_VERTICES`] in all). On the globe they are cut at the horizon as its fill is
+/// ([`super::Ctx::globe_ring_vectors`], which draws them whole, so this never costs more): a
+/// polygon with its outer ring wholly behind is left out, holes and all, as is a hole wholly
+/// behind. `None` when none is left.
 pub(super) fn screen_rings(ctx: &super::Ctx<'_>, polys: &[Vec<Vec<Coord>>]) -> Option<Vec<Vec<(f32, f32)>>> {
     let near = |ring: &Vec<Coord>| {
         let mut e = Extent::EMPTY;
         ring.iter().for_each(|c| e.expand(*c));
         ctx.globe.is_some() || ctx.cull.intersects(&e)
     };
-    let near: Vec<&Vec<Coord>> = polys.iter().filter(|poly| poly.first().is_some_and(near)).flatten().collect();
-    let how = Thinning::new(near.iter().map(|r| r.len()));
-    near.into_iter()
-        .map(|ring| {
-            thin(ring, how, |c| (c.x, c.y))
-                .into_iter()
-                .map(|c| ctx.screen(c).map(|(x, y)| (x as f32, y as f32)))
-                .collect::<Option<Vec<_>>>()
-        })
-        .collect()
+    let near: Vec<&Vec<Vec<Coord>>> = polys.iter().filter(|poly| poly.first().is_some_and(near)).collect();
+    let how = Thinning::new(near.iter().copied().flatten().map(Vec::len));
+    let thinned = |ring: &Vec<Coord>| thin(ring, how, |c| (c.x, c.y));
+    let Some(globe) = &ctx.globe else {
+        let project = |c| ctx.screen(c).map(|(x, y)| (x as f32, y as f32));
+        return near.into_iter().flatten().map(|ring| thinned(ring).into_iter().map(project).collect()).collect();
+    };
+    let cut = |ring: &Vec<Coord>| {
+        let seen = super::Ctx::globe_ring_vectors(globe, &thinned(ring));
+        seen.into_iter().map(|v| globe.project(v)).map(|(x, y)| (x as f32, y as f32)).collect::<Vec<_>>()
+    };
+    let mut rings = Vec::new();
+    for poly in near {
+        let mut cuts = poly.iter().map(cut);
+        if let Some(outer) = cuts.next().filter(|outer| !outer.is_empty()) {
+            rings.push(outer);
+            rings.extend(cuts.filter(|hole| !hole.is_empty()));
+        }
+    }
+    (!rings.is_empty()).then_some(rings)
 }
 
 /// Where in `g`'s label part a label `aspect` times as wide as it is tall fits best on the screen
@@ -348,8 +361,9 @@ pub(super) fn screen_rings(ctx: &super::Ctx<'_>, polys: &[Vec<Vec<Coord>>]) -> O
 ///
 /// The text stays upright in the view the frame is `shown` in (a turned or tilted one; none: the
 /// frame's own), so the search is made there. The place is given in the frame's points, then in
-/// that view's. `None` for no polygon, one with no area near the view or one with a place behind
-/// the globe or the camera.
+/// that view's. On the globe it is searched in the part this side of the horizon (#3356). `None`
+/// for no polygon, one with no area near the view (or this side of the horizon) or one with a
+/// place behind the camera.
 ///
 /// With `clip` (#3276), the rings are first cut to that view, so the place is in the polygon's
 /// part in view and the view's edges count as its own: a name that fits in that part is whole on
