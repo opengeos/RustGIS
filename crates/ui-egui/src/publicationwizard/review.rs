@@ -104,14 +104,15 @@ fn heading_row(row: &mut impl FnMut(&str, String), d: &Draft, at: usize, label: 
 
 /// `typed`, said not to be used and why, rather than dropped unseen.
 fn not_used(why: LeftOut, typed: &str) -> String {
-    let said = match why {
-        LeftOut::NoSources => "{text} (not used: no sources)",
-        LeftOut::NoReference => "{text} (not used: no reference)",
-        LeftOut::NotEditorial => "{text} (not used: not an editorial sheet)",
-        LeftOut::NotEdge => "{text} (not used: not an edge sheet)",
-        LeftOut::NoFigures => "{text} (not used: not an edge or panel sheet)",
-    };
-    i18n::fmt(said, &[("text", typed)])
+    let text = [("text", typed)];
+    // Each template at its own call, where catalog extraction sees it.
+    match why {
+        LeftOut::NoSources => i18n::fmt("{text} (not used: no sources)", &text),
+        LeftOut::NoReference => i18n::fmt("{text} (not used: no reference)", &text),
+        LeftOut::NotEditorial => i18n::fmt("{text} (not used: not an editorial sheet)", &text),
+        LeftOut::NotEdge => i18n::fmt("{text} (not used: not an edge sheet)", &text),
+        LeftOut::NoFigures => i18n::fmt("{text} (not used: not an edge or panel sheet)", &text),
+    }
 }
 
 /// The kicker: its text on an edge sheet; on another, said not to be used, and no row with nothing
