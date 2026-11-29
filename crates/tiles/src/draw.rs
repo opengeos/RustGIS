@@ -810,14 +810,16 @@ fn of_source(r: &Resolved, id: &str, none: String) -> String {
     if r.style.sources.len() < 2 {
         return none;
     }
-    format!("its source \"{}\": {none}", source_name(id))
+    let at = r.style.sources.iter().position(|(s, _)| s == id).map_or(0, |i| i + 1);
+    format!("its source \"{}\": {none}", source_name(id, at))
 }
 
 /// Source `id`, a style's own text, as a notice names it: at most 60 characters, and without what a
-/// drawing's errors are split at, ending in "…" when any of it is left out.
-fn source_name(id: &str) -> String {
+/// drawing's errors are split at. When any of it is left out it ends in "…" and the source's place
+/// in the style (`at`), as another's name may begin the same.
+fn source_name(id: &str, at: usize) -> String {
     let name: String = id.chars().filter(|c| !c.is_control() && *c != ';').take(60).collect();
-    if name == id { name } else { name + "…" }
+    if name == id { name } else { format!("{name}… ({at})") }
 }
 
 /// What to say of a picture source whose server has none of the tiles in view, answering
@@ -1418,10 +1420,12 @@ pub(crate) mod tests {
 
     #[test]
     fn a_source_name_says_when_it_is_shortened() {
-        assert_eq!(super::source_name("satellite"), "satellite");
-        assert_eq!(super::source_name(&"é".repeat(60)), "é".repeat(60));
-        assert_eq!(super::source_name(&"é".repeat(61)), "é".repeat(60) + "…");
-        assert_eq!(super::source_name("a; b"), "a b…");
+        assert_eq!(super::source_name("satellite", 1), "satellite");
+        assert_eq!(super::source_name(&"é".repeat(60), 2), "é".repeat(60));
+        assert_eq!(super::source_name(&"é".repeat(61), 3), "é".repeat(60) + "… (3)");
+        assert_eq!(super::source_name("a; b", 4), "a b… (4)");
+        let long = "x".repeat(60);
+        assert_ne!(super::source_name(&format!("{long}a"), 1), super::source_name(&format!("{long}b"), 2), "each is said");
     }
 
     /// A source of pictures with no tile in view says so; one of elevations or vector tiles, whose

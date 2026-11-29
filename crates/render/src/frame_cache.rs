@@ -924,6 +924,7 @@ mod tests {
         // in is done again.
         let mut started = None;
         for drag in 0..50u8 {
+            rustgis_tiles::cache::wait(std::time::Duration::from_secs(10));
             let before = rustgis_tiles::cache::generation();
             for step in 0..4u8 {
                 if let Some(l) = map.layer_mut(above) {
