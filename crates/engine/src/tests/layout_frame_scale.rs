@@ -59,24 +59,43 @@ fn a_publication_holds_a_rectangle_wider_than_the_views_limit() {
     assert!(left <= -30_000_000.0 && right >= 30_000_000.0, "{left} to {right}");
 }
 
+/// The ground the frame called `name` shows, in map units: west, east, south, north.
+fn shown(s: &Session, name: &str) -> [f64; 4] {
+    let (cam, (w, h), _) = frame(s, name);
+    let (a, b) = (cam.to_map(0.0, 0.0, w, h), cam.to_map(w, h, w, h));
+    [a.x, b.x, b.y, a.y]
+}
+
 /// The inset shows four times the frame's width, but no farther out than the map view goes: past
-/// that the world is a small picture in an empty box. It never shows less than the frame.
+/// that the world is a small picture in an empty box. It always holds all the frame shows.
 #[test]
-fn an_inset_locator_stops_at_the_views_coarsest_zoom() {
+fn an_inset_locator_stops_at_the_views_coarsest_zoom_and_holds_the_frame() {
     let mut s = world();
-    for (case, extent, stops) in [
-        ("a continent", [-150.0, -20.0, -40.0, 60.0], true),
-        ("a country", [-10.0, 40.0, 0.0, 45.0], false),
-        ("more than the world", [-180.0, -85.0, 180.0, 85.0], false),
+    let wide = json!({"profile": "figure-1col", "crs": "EPSG:3857", "extent": [-35_000_000, -1000, 35_000_000, 1000]});
+    for (case, mut p, stops) in [
+        ("a continent", json!({"profile": "a4-portrait", "extent": [-150.0, -20.0, -40.0, 60.0]}), true),
+        ("a country", json!({"profile": "a4-portrait", "extent": [-10.0, 40.0, 0.0, 45.0]}), false),
+        ("most of the world", json!({"profile": "a4-portrait", "extent": [-180.0, -85.0, 180.0, 85.0]}), false),
+        ("a frame past the limit itself", wide, false),
     ] {
-        s.run("layout.publication", &json!({"profile": "a4-portrait", "extent": extent, "locator": "inset"})).unwrap();
-        let (inset, _, inset_scale) = frame(&s, "Locator");
-        let (_, _, main_scale) = frame(&s, "Map Frame");
-        assert!(inset_scale >= main_scale, "{case}: the inset at 1:{inset_scale}, the frame at 1:{main_scale}");
+        p.as_object_mut().unwrap().insert("locator".into(), json!("inset"));
+        if case == "a frame past the limit itself" {
+            s.run("layout.publication", &p).unwrap();
+            assert!(frame(&s, "Map Frame").0.res > MAX_RES, "{case}: {}", frame(&s, "Map Frame").0.res);
+        }
+        s.run("layout.publication", &p).unwrap();
+        let ([w, e, so, n], [iw, ie, iso, inorth]) = (shown(&s, "Map Frame"), shown(&s, "Locator"));
+        let slack = (e - w) * 1e-9;
+        assert!(
+            iw <= w + slack && ie >= e - slack && iso <= so + slack && inorth >= n - slack,
+            "{case}: the inset shows {iw} to {ie}, {iso} to {inorth} of the frame's {w} to {e}, {so} to {n}"
+        );
         if stops {
+            let (inset, _, _) = frame(&s, "Locator");
             assert!((inset.res / MAX_RES - 1.0).abs() < 1e-6, "{case}: {}", inset.res);
-        } else if case == "a country" {
-            let times = (shown_x(&s, "Locator").1 - shown_x(&s, "Locator").0) / (shown_x(&s, "Map Frame").1 - shown_x(&s, "Map Frame").0);
+        }
+        if case == "a country" {
+            let times = (ie - iw) / (e - w);
             assert!((3.8..4.2).contains(&times), "{case}: the inset shows {times:.2} times the frame");
         }
     }

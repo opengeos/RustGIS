@@ -1259,7 +1259,7 @@ pub(in crate::cmd::layout) fn publication(s: &mut Session, p: &Value) -> CmdResu
     // The inset first: it outlines the area, and the globe after it outlines the inset.
     let inset_locator = locators
         .contains(&Locator::Inset)
-        .then(|| (s.map().name.clone(), inset_scale(s.map(), center, scale, fw / side), FrameShape::Rectangle, center));
+        .then(|| (s.map().name.clone(), inset_scale(s.map(), center, scale, (fw, fh), side), FrameShape::Rectangle, center));
     let locator_maps: Vec<_> = [(Locator::Inset, inset_locator), (Locator::Globe, globe_locator)]
         .into_iter()
         .filter_map(|(kind, frame)| frame.map(|frame| (kind, frame)))
@@ -2394,13 +2394,15 @@ pub(in crate::cmd::layout) fn shows_whole_globe(map: &rustgis_map::Map, p: &Valu
 /// less than all of it, for the atmosphere's glow at its rim.
 pub(in crate::cmd::layout) const WHOLE_GLOBE_FILL: f64 = 0.94;
 
-/// The scale of an inset locator `times` narrower than a frame at 1:`scale` around `center`:
-/// four times the frame's width, but no farther out than the map view zooms, past which a flat
-/// world is a small picture in an empty box (#3362); never narrower than the frame.
-fn inset_scale(map: &Map, center: Coord, scale: f64, times: f64) -> f64 {
-    let wide = round_scale(scale * times * 4.0);
+/// The scale of a square inset locator `side` mm across, of a frame `(w, h)` mm at 1:`scale`
+/// around `center`: four times the frame's width, but no farther out than the map view zooms, past
+/// which a flat world is a small picture in an empty box (#3362); always far enough out to hold
+/// all the frame shows.
+fn inset_scale(map: &Map, center: Coord, scale: f64, (w, h): (f64, f64), side: f64) -> f64 {
+    let wide = round_scale(scale * w / side * 4.0);
     let res = rustgis_map::layout::frame_camera(map, center, wide, 0.0, 0.0).res;
-    wide.min(wide * rustgis_map::camera::MAX_RES / res).max(scale)
+    let holds = scale * w.max(h) / side;
+    wide.min(wide * rustgis_map::camera::MAX_RES / res).max(holds).min(rustgis_map::layout::MAX_FRAME_SCALE)
 }
 
 /// Parses the publication's locator choice, a name or a list of "inset" and "globe", with its
