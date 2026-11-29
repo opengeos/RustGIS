@@ -473,7 +473,7 @@ fn try_read_cpg(path: &std::path::Path) -> std::io::Result<Option<Vec<u8>>> {
     let mut non_file = false;
     for ext in CPG_SPELLINGS {
         let candidate = path.with_extension(ext);
-        match open_cpg(&candidate) {
+        match open_regular_file(&candidate) {
             Ok(None) => {
                 non_file = true;
                 continue;
@@ -499,7 +499,7 @@ fn try_read_cpg(path: &std::path::Path) -> std::io::Result<Option<Vec<u8>>> {
 
 /// Checks before and after opening. Unix nonblocking open covers a FIFO swapped in between;
 /// ordinary regular-file leases still wait, as before, with cancellation between attempts.
-fn open_cpg(path: &std::path::Path) -> std::io::Result<Option<std::fs::File>> {
+pub(crate) fn open_regular_file(path: &std::path::Path) -> std::io::Result<Option<std::fs::File>> {
     if !std::fs::metadata(path)?.is_file() {
         return Ok(None);
     }

@@ -4188,13 +4188,12 @@ pub fn gather_shapefiles(files: Vec<(String, Vec<u8>)>) -> (Vec<(String, Vec<u8>
     };
     // Files are taken out as they're zipped, so none is copied twice; each zip goes where its
     // `.shp` was.
-    let mut files: Vec<Option<(String, Vec<u8>)>> = files
-        .into_iter()
-        .map(|(n, b)| {
-            let bytes = if ext_of(&n) == "cst" { Vec::new() } else { b };
-            Some((n, bytes))
-        })
-        .collect();
+    let mut files: Vec<Option<(String, Vec<u8>)>> = files.into_iter().map(Some).collect();
+    // Only actual companions become presence markers; unrelated picker payloads pass through.
+    let marker = |(name, bytes): (String, Vec<u8>)| {
+        let bytes = if ext_of(&name) == "cst" { Vec::new() } else { bytes };
+        (name, bytes)
+    };
     let mut zips: Vec<Option<Vec<(String, Vec<u8>)>>> = files.iter().map(|_| None).collect();
     for i in 0..files.len() {
         let Some(base) = files.get(i).and_then(Option::as_ref).filter(|(n, _)| ext_of(n) == "shp").map(|(n, _)| stem(n)) else {
@@ -4206,7 +4205,7 @@ pub fn gather_shapefiles(files: Vec<(String, Vec<u8>)>) -> (Vec<(String, Vec<u8>
         let mut parts: Vec<(String, Vec<u8>)> = files.get_mut(i).and_then(Option::take).into_iter().collect();
         for ext in SHAPEFILE_SIDECARS.into_iter().chain(["cst"]) {
             if let Some(part) = sidecar(&files, &base, ext).and_then(|j| files.get_mut(j)).and_then(Option::take) {
-                parts.push(part);
+                parts.push(marker(part));
             }
         }
         if let Some(slot) = zips.get_mut(i) {
@@ -4224,7 +4223,7 @@ pub fn gather_shapefiles(files: Vec<(String, Vec<u8>)>) -> (Vec<(String, Vec<u8>
         }
         let mut parts: Vec<_> = files.get_mut(i).and_then(Option::take).into_iter().collect();
         for j in companions {
-            parts.extend(files.get_mut(j).and_then(Option::take));
+            parts.extend(files.get_mut(j).and_then(Option::take).map(marker));
         }
         if let Some(slot) = zips.get_mut(i) {
             *slot = Some(parts);
@@ -10999,6 +10998,15 @@ mod tests {
         let layers = read_zip("x.zip", &crate::zip::write(&mifs(MAX_ZIP_LAYERS + 25)).unwrap()).unwrap();
         let note = &layers[0].1.messages[0];
         assert!(note.contains("m51.mif") && !note.contains("m52.mif") && note.ends_with("; and 5 more"), "{note:?}");
+    }
+
+    /// Files unrelated to a gathered Shapefile retain their payload, regardless of extension.
+    #[test]
+    fn gathering_keeps_unmatched_cst_payload() {
+        let files = vec![("model.cst".to_string(), b"map.zoomFull".to_vec())];
+        let (gathered, notes) = gather_shapefiles(files.clone());
+        assert_eq!(gathered, files);
+        assert!(notes.is_empty());
     }
 
     /// A Shapefile's loose files picked or dropped together are zipped into one, which reads as a
