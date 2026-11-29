@@ -19,6 +19,9 @@ use crate::vector::{Brush, GlyphRun, Group, Image, Item, Pixels, Stroke};
 pub(super) struct Defs<'a> {
     /// What the document is held to, if anything: the body written so far and these together.
     pub limit: Option<&'a Limit>,
+    /// What the places kept for pictures take of that body until they are filled, which isn't the
+    /// document's.
+    pub places: usize,
     pub text: String,
     count: usize,
     /// Glyph outlines by face (its `FontRef`'s address) and glyph id: their ids.
@@ -29,10 +32,15 @@ pub(super) struct Defs<'a> {
 }
 
 impl Defs<'_> {
+    /// What is made of the document, its body `body` bytes so far.
+    fn made(&self, body: usize) -> usize {
+        body.saturating_sub(self.places).saturating_add(self.text.len())
+    }
+
     /// `None` once these and a body of `body` bytes pass the document's limit, which then says so.
     pub(super) fn fits(&self, body: usize) -> Option<()> {
         match self.limit {
-            Some(limit) => limit.fits(body.saturating_add(self.text.len())).ok(),
+            Some(limit) => limit.fits(self.made(body)).ok(),
             None => Some(()),
         }
     }
@@ -41,7 +49,7 @@ impl Defs<'_> {
     /// passes what the limit leaves. `None` then, and when it can't be encoded.
     pub(super) fn picture_base64(&self, pixmap: &Pixmap, body: usize) -> Option<String> {
         let none = Limit::none();
-        crate::png::base64_within(pixmap, self.limit.unwrap_or(&none), body.saturating_add(self.text.len())).ok()
+        crate::png::base64_within(pixmap, self.limit.unwrap_or(&none), self.made(body)).ok()
     }
 
     /// A new id for a definition of `kind` (a gradient, a clip).
