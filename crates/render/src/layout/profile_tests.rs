@@ -240,6 +240,9 @@ fn a_profiles_value_axis_is_round_or_given() {
     let given = Profile { min: Some(400.0), max: Some(2_900.0), ..base.clone() };
     assert_eq!(value_axis(&given, (412.0, 2_791.0)).0, 400.0);
     assert_eq!(value_axis(&given, (412.0, 2_791.0)).1, 2_900.0);
+    // Given the wrong way round, they make no axis: the samples' own ends again.
+    let wrong = Profile { min: Some(2_900.0), max: Some(400.0), ..base.clone() };
+    assert_eq!(value_axis(&wrong, (412.0, 2_791.0)), (0.0, 3_000.0, 1_000.0));
     // Flat, it still has a span.
     let (lo, hi, _) = value_axis(&base, (5.0, 5.0));
     assert!(lo < 5.0 && hi > 5.0);
@@ -320,7 +323,10 @@ fn a_profile_with_gaps_says_how_many_samples_have_no_value() {
     let (s, _) = profile_samples(&l, &gap, profile_of(&l, id)).unwrap();
     let blank = s.values.iter().filter(|v| v.is_none()).count();
     assert!(blank > 100, "{blank} of {}", s.values.len());
-    let want = format!("1 profile(s) drawn with gaps, where the line has no data: 'Profile' ({id}), {blank} of {} samples", s.values.len());
+    let want = format!(
+        "1 profile(s) drawn with gaps, where the line has no data or runs off its raster: 'Profile' ({id}), {blank} of {} samples",
+        s.values.len()
+    );
     assert_eq!(said(&gap), vec![want]);
     // A line read whole says nothing.
     assert!(said(&[utm_map(dem(|_, _| 100.0))]).is_empty());
@@ -338,9 +344,27 @@ fn a_thinned_or_gapped_profile_says_on_how_many_pages() {
             format!(
                 "1 profile(s) read at {MAX_PROFILE_SAMPLES} samples, fewer than their raster's cells along the line: 'Profile' (2), across 12000 cells on 2 of 3 pages"
             ),
-            "1 profile(s) drawn with gaps, where the line has no data: 'Profile' (2), 133 of 1242 samples on 1 of 3 pages".to_string(),
+            "1 profile(s) drawn with gaps, where the line has no data or runs off its raster: 'Profile' (2), 133 of 1242 samples on 1 of 3 pages".to_string(),
         ]
     );
     let one: BTreeMap<ProfileNote, usize> = [(note(0, (133, 1242)), 1)].into_iter().collect();
-    assert_eq!(profiles_notice(&one, 1), ["1 profile(s) drawn with gaps, where the line has no data: 'Profile' (2), 133 of 1242 samples"]);
+    assert_eq!(
+        profiles_notice(&one, 1),
+        ["1 profile(s) drawn with gaps, where the line has no data or runs off its raster: 'Profile' (2), 133 of 1242 samples"]
+    );
+}
+
+/// The page the Layout view draws says what its profiles read as they were drawn, as
+/// [`profiles_not_drawn`] would, so the view doesn't read each one again to say it (#2863).
+#[test]
+fn a_drawn_page_says_what_its_profiles_read() {
+    let mid = Crs::from_epsg(31983).unwrap().transformer().unwrap().from_lonlat(CENTER).unwrap().x;
+    // Drawn with a gap, and not drawn on a tilted frame.
+    let mut maps = vec![utm_map(dem(move |e, n| if (e - mid).abs() < 2_000.0 { f64::NAN } else { n }))];
+    for (bearing, pitch) in [(0.0, 0.0), (0.0, 40.0)] {
+        let (l, _) = page(SectionLine::Horizontal(CENTER), ProfileSide::Bottom, (bearing, pitch));
+        let (_, pending) = render_pending(&l, &mut maps, 30.0, &PageInfo::default()).unwrap();
+        let read = profiles_not_drawn(&l, &maps);
+        assert!(read.len() == 1 && pending.profiles == read, "{:?} drawn, {read:?} read", pending.profiles);
+    }
 }

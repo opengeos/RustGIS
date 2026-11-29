@@ -16,7 +16,7 @@ pub struct ProfileSamples {
     pub metres: Vec<f64>,
     /// The band's value at each sample; `None` where it has no data.
     pub values: Vec<Option<f64>>,
-    /// The raster's cells along the section line, when there are more than the samples read
+    /// The section line's length in the raster's cells, when it is more than the samples read
     /// ([`MAX_PROFILE_SAMPLES`]).
     pub cells: Option<usize>,
 }
@@ -34,7 +34,8 @@ impl ProfileSamples {
 const CELL_PROBES: usize = 64;
 
 /// A profile's frame, section line and raster in `layout` over `maps`, and what it reads along
-/// the line: a sample per cell of the raster it crosses (at most [`MAX_PROFILE_SAMPLES`]), each at
+/// the line: about as many samples as its length in the raster's cells (at most
+/// [`MAX_PROFILE_SAMPLES`]; a diagonal reads fewer than the cells it touches), each at
 /// its point of the line on the page, taken back through the frame's projection to the ground and
 /// read bilinearly there ([`rustgis_data::raster::Raster::bilinear`]), with no smoothing.
 /// `Err` says why it draws nothing.
@@ -122,7 +123,7 @@ pub fn profile_samples(layout: &Layout, maps: &[Map], p: &Profile) -> Result<(Pr
 }
 
 /// A profile its layout doesn't draw, or draws from fewer samples than its raster's cells along
-/// its section line, or with gaps where the line has no data ([`profile_samples`]).
+/// its section line, or with gaps where the line has no data or runs off its raster ([`profile_samples`]).
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct ProfileNote {
     /// The layout it is in, named where several are said together (a report's); empty otherwise.
@@ -144,21 +145,22 @@ pub fn profiles_not_drawn(layout: &Layout, maps: &[Map]) -> Vec<ProfileNote> {
         ElementKind::Profile(p) => Some((e, p)),
         _ => None,
     });
-    profiles
-        .filter_map(|(e, p)| {
-            let (why, cells, blank) = match profile_samples(layout, maps, p) {
-                Err(why) => (Some(why), 0, (0, 0)),
-                Ok((s, _)) => {
-                    let blank = (s.values.iter().filter(|v| v.is_none()).count(), s.values.len());
-                    if s.cells.is_none() && blank.0 == 0 {
-                        return None;
-                    }
-                    (None, s.cells.unwrap_or(0), blank)
-                }
-            };
-            Some(ProfileNote { layout: String::new(), element: e.id, name: e.name.clone(), why, cells, blank })
-        })
-        .collect()
+    profiles.filter_map(|(e, p)| profile_note(e, &profile_samples(layout, maps, p))).collect()
+}
+
+/// What profile `e` says of what it read ([`profiles_not_drawn`]), if anything.
+pub(super) fn profile_note(e: &rustgis_map::layout::Element, read: &Result<(ProfileSamples, Section), String>) -> Option<ProfileNote> {
+    let (why, cells, blank) = match read {
+        Err(why) => (Some(why.clone()), 0, (0, 0)),
+        Ok((s, _)) => {
+            let blank = (s.values.iter().filter(|v| v.is_none()).count(), s.values.len());
+            if s.cells.is_none() && blank.0 == 0 {
+                return None;
+            }
+            (None, s.cells.unwrap_or(0), blank)
+        }
+    };
+    Some(ProfileNote { layout: String::new(), element: e.id, name: e.name.clone(), why, cells, blank })
 }
 
 /// What an export of `pages` pages says of its profiles ([`profiles_not_drawn`]), each with the
@@ -216,7 +218,7 @@ pub fn profiles_notice(notes: &BTreeMap<ProfileNote, usize>, pages: usize) -> Ve
     if !gaps.is_empty() {
         let count = gaps.len();
         let items = gaps.into_iter().map(|(key, ((blank, all), n))| format!("{}, {blank} of {all} samples{}", named(key), on(n))).collect();
-        out.push(format!("{count} profile(s) drawn with gaps, where the line has no data: {}", list(items)));
+        out.push(format!("{count} profile(s) drawn with gaps, where the line has no data or runs off its raster: {}", list(items)));
     }
     out
 }
@@ -284,7 +286,9 @@ pub(super) fn draw_profile(pm: &mut Canvas, r: Rect, p: &Profile, (samples, sect
     // The strips the distance axis and the names take, across the profile.
     let axis = if horizontal { tick + label_px * 1.3 } else { tick + widest + 2.0 * k };
     let names = [section.name.clone(), format!("{}'", section.name)];
-    let head = if horizontal { name_px * 1.5 } else { names.iter().map(|n| width(n, name_px, true)).fold(0.0, f32::max) + 3.0 * k };
+    // Across a vertical one the names and the title share a strip, the title taking at most half.
+    let title = if p.title.trim().is_empty() { 0.0 } else { width(p.title.trim(), title_px, true).min((thick - axis) / 2.0) };
+    let head = if horizontal { name_px * 1.5 } else { names.iter().map(|n| width(n, name_px, true)).fold(title, f32::max) + 3.0 * k };
     let plot = thick - axis - head;
     if plot < 2.0 * k {
         placeholder(pm, r, "Profile", ppp);
@@ -391,7 +395,8 @@ pub(super) fn draw_profile(pm: &mut Canvas, r: Rect, p: &Profile, (samples, sect
         let v = v_of(*g);
         if horizontal {
             let (_, y) = page(0.0, v);
-            let cy = y - label_px * 0.55;
+            // Over its guide, inside the plot: the top one under it, clear of the names.
+            let cy = (y - label_px * 0.55).max(page(0.0, plot).1 + label_px * 0.55);
             // Stacked up the page: each over the one before.
             if before.is_finite() && cy + label_px * 0.5 > before {
                 continue;
@@ -427,9 +432,7 @@ pub(super) fn draw_profile(pm: &mut Canvas, r: Rect, p: &Profile, (samples, sect
         text::text_at(pm, &first, cx, start + name_px * 0.7, name_px, colour, true, align, false);
         text::text_at(pm, &second, cx, start + length - name_px * 0.7, name_px, colour, true, align, false);
         if !p.title.trim().is_empty() {
-            let (x, _) = page(0.0, plot);
-            let align = if p.side == ProfileSide::Right { text::Align::Right } else { text::Align::Left };
-            text::text_at(pm, p.title.trim(), x, start + name_px * 2.0, title_px, ink, true, align, true);
+            text::text_at(pm, p.title.trim(), cx, start + name_px * 2.0, title_px, ink, true, align, false);
         }
     }
 }
