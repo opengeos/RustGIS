@@ -475,6 +475,7 @@ Use these ids in `gp.run`'s `tool` parameter (`gp.tools` lists the available too
 | Zonal Statistics | `zonalStats` | Analysis › Raster |
 | Tabulate Area | `tabulateArea` | Analysis › Raster |
 | Check DEM | `checkDem` | Analysis › Terrain |
+| Texture Shading | `textureShading` | Analysis › Terrain |
 | Kernel Density | `kernelDensity` | Analysis › Density |
 
 **Raster to PMTiles** (`rasterToPmtiles`) writes Web Mercator PNG tiles using the raster's current
@@ -770,7 +771,10 @@ gp.run={"tool":"pointsAlongLines","params":{"input":"Rivers","distance":500,"uni
 cell by 1/distanceᴾ, where P is the distance coefficient (2 by default). Lines and polygons
 contribute their vertices. Leave the extent empty to use the input's, or give it as
 `xmin,ymin,xmax,ymax`. `pixelSize` sets the cell size; when omitted it starts at 300 cells
-across the extent and coarsens for large inputs. The result is a Float32 GeoTIFF layer. The
+across the extent and coarsens for large inputs. The result is a Float32 GeoTIFF layer. Features
+with no geometry, or whose field isn't a finite number, and coordinates that aren't finite numbers,
+are left out and said, once for each kind with its count (`dropped.feature`, `dropped.geometry`);
+when fewer than two points are left, the error says how many were left out. The
 **Geostatistical Wizard** is a separate IDW workflow, with its coordinate system from Environments
 (below): it uses 12 nearest neighbours by default (`neighbors`), rather than every point.
 
@@ -796,8 +800,10 @@ override the defaults: zero nugget, the sample variance (1 for near-constant val
 third of the extent's diagonal. `range`, `extent` and `pixelSize` are in the units of `crs`, or
 in degrees without it (see above). Points at the same location are averaged; multipoints
 contribute their points, while lines and polygons contribute their bounding-box centres. At least
-two distinct locations with numeric values are needed. It adds **two separate Float32 GeoTIFF
-layers**: the prediction, named by `output`, and `<output>_variance`.
+two distinct locations with numeric values are needed. Features with no geometry or no numeric
+value, and coordinates that aren't finite numbers, are left out and said, as for IDW
+Interpolation. It adds **two separate Float32 GeoTIFF layers**: the prediction, named by
+`output`, and `<output>_variance`.
 
 **Clip** (`clip`) keeps the parts of `input` inside the `clip` polygons. It gives one notice with
 the count of output polygon features whose total area is less than one millionth (`1e-6`) of
@@ -2163,7 +2169,11 @@ commands described here aren't on the tab or part of the extension, and run whet
     value (of those tied, the one that reaches the top count first, the pixels taken row by row, as
     in GDAL), which is what a coarser grid of elevation or land-cover classes should hold. A
     cell no pixel centre falls in, on a grid finer than the raster, takes the pixel under its
-    centre. Classes take `nearest` or `mode`, continuous values `bilinear` or `cubic`, or `average`
+    centre. A cell across the antimeridian of a source that spans -180° to 180° takes the pixels on
+    both sides of it (in an output whose x grows eastward; a cell over half the globe wide in one
+    that runs east to west can't be told from one across it). A source that runs from 0° to 360°
+    is not wrapped, and `bilinear` and `cubic` still clamp at the seam instead of reading across
+    it. Classes take `nearest` or `mode`, continuous values `bilinear` or `cubic`, or `average`
     going coarser. A whole-number pixel type keeps its type, so its mean is rounded. On a colour
     image the colours count as much as their pixels are opaque, and `mode` is taken band by band
     (each channel's most frequent value among the pixels that show). Class names are kept with
@@ -2510,6 +2520,26 @@ counted. On a 1-second SRTM tile of the Quadrilátero Ferrífero, 82% of the ste
 of where SRTM and the Copernicus 30 m model differ by more than 10 m, and 88% of the spikes and
 pits; the clean ANADEM terrain model of the Serra do Brigadeiro has 16 steps per million cells, and
 no spikes or pits. On the desktop it runs in the background with progress and Cancel.
+
+## Texture shading
+
+**Texture Shading** (`textureShading`) draws the drainage network and the ridges between the
+valleys at every scale at once, with no light direction: Leland Brown's texture shading, the
+fractional Laplacian of the elevation model. In frequency it multiplies the elevations by `|k|^α`,
+with `alpha` (default 0.5) more than 0 and at most 1: 0.8 sharpens the small valleys, lower values
+keep more of the large ones. Ridges come out light and valleys dark. The result is stretched to 0–1
+between the `lowPercent` and `highPercent` percentiles of its cells (defaults 0.5 and 99.5), and
+written as a 32-bit raster on the model's grid, to draw in grey, multiply with a hillshade or
+classify. The model's mean is removed and its edges are mirrored 64 cells out before the filter,
+so one edge doesn't bleed onto the other. Cells are measured in metres, a geographic model at its
+middle's latitude, as the hillshade does, and the tool says so. A cell with no value stays without
+one; the texture around it takes it as level ground at the model's mean, and the tool says how many
+there are. A no-data value near Float32's limit that the model doesn't declare overflows the
+texture and is refused: set it as the file's no-data value first. Percentiles that both fall on
+one value of a texture that isn't flat are refused too: widen them. At its peak it holds two
+working grids of 16 bytes for each cell of the model and its margins, about 8 times a Float32 model
+and more by its margins; the stretch after them holds 8 bytes a cell. On the desktop it runs in the
+background with progress and Cancel.
 
 ## Zonal statistics and polygon clipping
 

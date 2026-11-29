@@ -52,6 +52,9 @@ mod cube_mask;
 #[path = "tests/cube_rgb.rs"]
 mod cube_rgb;
 #[cfg(not(target_arch = "wasm32"))]
+#[path = "tests/cube_strips.rs"]
+mod cube_strips;
+#[cfg(not(target_arch = "wasm32"))]
 #[path = "tests/plugin_summaries.rs"]
 mod plugin_summaries;
 
@@ -105,6 +108,8 @@ mod service_logins;
 #[path = "tests/scopes_and_redaction.rs"]
 mod scopes_and_redaction;
 
+#[path = "tests/engine_guards.rs"]
+mod engine_guards;
 #[path = "tests/tiled_files.rs"]
 mod tiled_files;
 
@@ -157,11 +162,17 @@ mod layout_legend_order;
 #[path = "tests/layout_legend_subtitle.rs"]
 mod layout_legend_subtitle;
 
+#[path = "tests/layout_legend_sizes.rs"]
+mod layout_legend_sizes;
+
 #[path = "tests/layout_report_text.rs"]
 mod layout_report_text;
 
 #[path = "tests/layout_publication_locators.rs"]
 mod layout_publication_locators;
+
+#[path = "tests/layout_publication_crs.rs"]
+mod layout_publication_crs;
 
 #[path = "tests/sde_connections.rs"]
 mod sde_connections;
@@ -8777,6 +8788,7 @@ fn hostile_junk() -> Vec<Value> {
         json!({"kind": "legend", "element": 1, "classLabels": [{"Countries": [null]}]}),
         json!({"kind": "legend", "element": 1, "classLabels": {"Countries": {"Africa": f64::MAX}}}),
         json!({"kind": "legend", "element": 1, "showCounts": [{"x": f64::MAX}]}),
+        json!({"kind": "legend", "element": 1, "sizes": [{"x": f64::MAX}]}),
         json!({"kind": "legend", "element": 1, "layerOrder": vec!["x".repeat(64); 1001]}),
         json!({"kind": "legend", "element": 1, "layerOrder": [{"Countries": [null]}, f64::MAX]}),
         json!({"kind": "legend", "element": 1, "layerOrder": f64::MAX}),
@@ -12752,6 +12764,118 @@ fn layer_group_classes_makes_one_legend_entry() {
     assert!(s.run("layer.groupClasses", &json!({"layer": "Countries", "values": ["a", "b"]})).is_err());
 }
 
+/// `layer.orderClasses`: the classes keep the order given (#3319); one undo brings the sort back.
+#[test]
+fn layer_order_classes_keeps_the_order_given() {
+    let mut s = world();
+    s.run("layer.symbology", &json!({"layer": "Countries", "type": "unique", "field": "continent"})).unwrap();
+    let renderer = |s: &Session| s.map().layer_by_name("Countries").unwrap().renderer.clone();
+    let legend = |s: &Session| renderer(s).legend().into_iter().map(|e| e.label).collect::<Vec<_>>();
+    let before = legend(&s);
+    assert_eq!(before[..2], ["Africa", "Antarctica"]);
+    let r = s.run("layer.orderClasses", &json!({"layer": "Countries", "values": ["Oceania", "Atlantis", "Asia"]})).unwrap();
+    assert_eq!(r["skipped"], json!(["Atlantis"]));
+    assert_eq!(r["classes"].as_array().unwrap()[..3], [json!("Oceania"), json!("Asia"), json!("Africa")]);
+    assert!(s.notices.iter().any(|n| n.text.contains("'Atlantis'")));
+    let ordered = legend(&s);
+    assert_eq!(ordered[..3], ["Oceania", "Asia", "Africa"]);
+    assert_eq!(ordered.last().map(String::as_str), Some("<all other values>"));
+    // Saved with the project.
+    let saved = serde_json::to_string(s.map()).unwrap();
+    let opened: rustgis_map::Map = serde_json::from_str(&saved).unwrap();
+    assert_eq!(opened.layer_by_name("Countries").unwrap().renderer, renderer(&s));
+    // Classify again: the classes keep their places.
+    s.run("layer.symbology", &json!({"layer": "Countries", "type": "unique", "field": "continent"})).unwrap();
+    assert_eq!(legend(&s), ordered);
+    // One undo each.
+    s.run("edit.undo", &Value::Null).unwrap();
+    assert_eq!(legend(&s), ordered);
+    s.run("edit.undo", &Value::Null).unwrap();
+    assert_eq!(legend(&s), before);
+    s.run("edit.redo", &Value::Null).unwrap();
+    assert_eq!(legend(&s), ordered);
+    s.run("layer.orderClasses", &json!({"layer": "Countries", "by": "name"})).unwrap();
+    assert_eq!(legend(&s), before);
+    let rustgis_map::Renderer::Unique { keep_order, .. } = renderer(&s) else { panic!("unique renderer expected") };
+    assert!(!keep_order);
+    let sorted = renderer(&s);
+    for bad in [
+        json!({"layer": "Countries"}),
+        json!({"layer": "Countries", "values": []}),
+        json!({"layer": "Countries", "values": "Asia"}),
+        json!({"layer": "Countries", "values": [true]}),
+        json!({"layer": "Countries", "by": "count"}),
+        json!({"layer": "Countries", "values": ["Asia"], "by": "name"}),
+    ] {
+        assert!(s.run("layer.orderClasses", &bad).is_err(), "{bad}");
+    }
+    assert_eq!(renderer(&s), sorted);
+    // An opacity No Fill saved stays with its class.
+    s.run("layer.classStyle", &json!({"layer": "Countries", "value": "Asia", "color": "#FF000080"})).unwrap();
+    s.run("layer.noFill", &json!({"layer": "Countries"})).unwrap();
+    s.run("layer.orderClasses", &json!({"layer": "Countries", "values": ["Oceania", "Asia"]})).unwrap();
+    s.run("layer.restoreFill", &json!({"layer": "Countries"})).unwrap();
+    let rustgis_map::Renderer::Unique { classes, .. } = renderer(&s) else { panic!("unique renderer expected") };
+    let alpha = |v: &str| classes.iter().find(|c| c.0 == v).map(|c| c.1.fill.a());
+    assert_eq!(alpha("Asia"), Some(0x80));
+    assert_ne!(alpha("Oceania"), Some(0x80));
+    // Only Unique Values has classes to order.
+    s.run("layer.symbology", &json!({"layer": "Countries", "type": "graduated", "field": "pop_est", "classes": 3})).unwrap();
+    assert!(s.run("layer.orderClasses", &json!({"layer": "Countries", "by": "name"})).is_err());
+}
+
+/// A call that names no class changes nothing: no order kept, no undo step (#3367 review).
+#[test]
+fn layer_order_classes_that_names_no_class_is_refused() {
+    let mut s = world();
+    s.run("layer.symbology", &json!({"layer": "Countries", "type": "unique", "field": "continent"})).unwrap();
+    let renderer = |s: &Session| s.map().layer_by_name("Countries").unwrap().renderer.clone();
+    let before = renderer(&s);
+    let err = s.run("layer.orderClasses", &json!({"layer": "Countries", "values": ["Atlantis", "Lemuria"]})).unwrap_err();
+    assert!(err.contains("'Atlantis'") && err.contains("'Lemuria'"), "{err}");
+    assert_eq!(renderer(&s), before);
+    // A `by` that isn't text is refused, beside values too.
+    assert!(s.run("layer.orderClasses", &json!({"layer": "Countries", "values": ["Asia"], "by": 5})).is_err());
+    assert_eq!(renderer(&s), before);
+    // A value named twice is skipped once.
+    s.run("layer.orderClasses", &json!({"layer": "Countries", "values": ["Asia", "Atlantis", "Atlantis"]})).unwrap();
+    assert_eq!(s.notices.last().map(|n| n.text.matches("Atlantis").count()), Some(1));
+}
+
+/// A class order kept in a project or a saved style requires `unique-keep-order`, so an older
+/// reader refuses it rather than open it and save the classes sorted again (#3367 review).
+#[test]
+fn a_kept_class_order_requires_a_reader_that_keeps_it() {
+    let mut s = world();
+    s.run("layer.symbology", &json!({"layer": "Countries", "type": "unique", "field": "continent"})).unwrap();
+    let requires = |s: &mut Session| {
+        let (text, _) = s.project.saved_text(None).unwrap();
+        serde_json::from_str::<Value>(&text).unwrap().get("requires").cloned()
+    };
+    assert_eq!(requires(&mut s), None);
+    s.run("layer.orderClasses", &json!({"layer": "Countries", "values": ["Oceania"]})).unwrap();
+    assert_eq!(requires(&mut s), Some(json!(["unique-keep-order"])));
+    let (_, bytes) = crate::cmd::items::item_bytes(&mut s, "layer", &json!({"layer": "Countries"})).unwrap();
+    assert_eq!(serde_json::from_slice::<Value>(&bytes).unwrap()["requires"], json!(["unique-keep-order"]));
+    let item = crate::project::StyleItem {
+        name: "Ordered".into(),
+        geometry: rustgis_data::GeometryType::Polygon,
+        renderer: s.map().layer_by_name("Countries").unwrap().renderer.clone(),
+        labels: s.map().layer_by_name("Countries").unwrap().labels.clone(),
+        transparency: 0.0,
+    };
+    s.run("layer.orderClasses", &json!({"layer": "Countries", "by": "name"})).unwrap();
+    assert_eq!(requires(&mut s), None);
+    s.project.styles.push(item);
+    assert_eq!(requires(&mut s), Some(json!(["unique-keep-order"])));
+    // The fixture (`unique_keep_order.rgis`) reads back as saved, saying nothing.
+    let mut fixture = Project::from_json(include_str!("../../../schema/fixtures/unique_keep_order.rgis")).unwrap();
+    assert!(fixture.take_read_notices(&crate::project::ALL_PARTS).is_empty());
+    let legend: Vec<String> = fixture.maps[0].layers[0].renderer.legend().into_iter().map(|e| e.label).collect();
+    assert_eq!(legend, ["Alta", "Média", "Baixa", "<all other values>"]);
+    assert_eq!(serde_json::to_value(&fixture).unwrap()["requires"], json!(["unique-keep-order"]));
+}
+
 /// Grouping says how many classes lost strokes or fills of their own, shown or hidden by No Fill,
 /// and nothing when none did.
 #[test]
@@ -13733,6 +13857,7 @@ fn a_manual_legend_that_overflows_still_warns_and_a_fitted_one_does_not() {
         labels: &labels,
         class_labels: &NO_CLASS_LABELS,
         show_counts: false,
+        sizes: Default::default(),
     };
     // A box as wide as its rows at 9 points, and half-way between their heights at 9 and at 4.
     let (big, small) = (legend_sizes(&mut s, frame, &at(9.0))[0], legend_sizes(&mut s, frame, &at(4.0))[0]);
@@ -13786,6 +13911,7 @@ fn a_fit_that_cannot_make_a_legend_fit_says_so() {
         labels: &labels,
         class_labels: &NO_CLASS_LABELS,
         show_counts: false,
+        sizes: Default::default(),
     };
     let (big, small) = (legend_sizes(&mut s, frame, &at(9.0)), legend_sizes(&mut s, frame, &at(4.0)));
     // A box less than half as tall as its rows in six columns at 4 points: no fit makes them fit.
@@ -13866,6 +13992,7 @@ fn a_report_says_the_fitted_legends_on_its_layouts_that_no_longer_fit() {
         labels: &labels,
         class_labels: &NO_CLASS_LABELS,
         show_counts: false,
+        sizes: Default::default(),
     };
     let point = r#"{"type":"FeatureCollection","features":[{"type":"Feature","properties":{},"geometry":{"type":"Point","coordinates":[2.35,48.85]}}]}"#;
     let added = json!({"fileName": "extra.geojson", "text": point, "name": "Extra"});
@@ -13932,6 +14059,7 @@ fn a_fitted_legend_that_no_longer_fits_says_so_at_export() {
         labels: &labels,
         class_labels: &NO_CLASS_LABELS,
         show_counts: false,
+        sizes: Default::default(),
     };
     let point = r#"{"type":"FeatureCollection","features":[{"type":"Feature","properties":{},"geometry":{"type":"Point","coordinates":[2.35,48.85]}}]}"#;
     let added = json!({"fileName": "extra.geojson", "text": point, "name": "Extra"});
@@ -33988,7 +34116,12 @@ fn a_static_collection_by_date_as_a_data_cube() {
     assert!(!said.iter().any(|t| t.contains("left out, as their codes")), "codes read whole leave nothing out: {said:?}");
     let tile = &s.map().tiles[0];
     assert_eq!(tile.time_urls.len(), 2);
-    assert!(tile.time_urls[0].1.ends_with("/2024-01.tiff#range=0,100"), "the range through je:rasters' slope: {}", tile.time_urls[0].1);
+    // The range through je:rasters' slope, and a data cube's file (drawn in place in strips too).
+    assert!(
+        tile.time_urls[0].1.ends_with("/2024-01.tiff#range=0,100&cube=1"),
+        "the range through je:rasters' slope: {}",
+        tile.time_urls[0].1
+    );
     // A document missing: its date is left out, and said.
     let mut gap = Session::new(Project::default());
     let mark = gap.notice_mark();
@@ -34033,6 +34166,21 @@ fn a_static_collection_by_date_as_a_data_cube() {
     p["url"] = json!(odd_url);
     let e = Session::new(Project::default()).run("stac.addCube", &p).unwrap_err();
     assert!(e.contains("1 item(s) left out, as their codes for a failed retrieval"), "{e}");
+}
+
+/// A GeoTIFF in strips too large to read in place (#2592): one strip of 1,048,576 rows, 64 MiB
+/// once read, which even a data cube's file is refused for, as one that isn't cloud-optimised.
+fn strips_too_large() -> Vec<u8> {
+    let mut file = rustgis_data::raster::cog::example_strips(16, 8, 8);
+    let ifd = u32::from_le_bytes(file[4..8].try_into().unwrap()) as usize;
+    let n = u16::from_le_bytes(file[ifd..ifd + 2].try_into().unwrap()) as usize;
+    for e in (0..n).map(|i| ifd + 2 + i * 12) {
+        // ImageLength and RowsPerStrip, both LONG.
+        if matches!(u16::from_le_bytes(file[e..e + 2].try_into().unwrap()), 257 | 278) {
+            file[e + 8..e + 12].copy_from_slice(&(1u32 << 20).to_le_bytes());
+        }
+    }
+    file
 }
 
 /// A STAC collection's band as a data cube on the time slider (#559), from a local API: a tile
@@ -34108,7 +34256,7 @@ fn a_stac_data_cube_on_the_time_slider() {
     // A file per date (the first item of a tile and day), the range in stored values (0.9 / 0.0001).
     assert_eq!(t1.time_urls.len(), 2);
     assert_eq!(t2.time_urls.len(), 1);
-    assert!(t1.time_urls.iter().all(|(_, u)| u.ends_with("#range=0,9000")), "{:?}", t1.time_urls);
+    assert!(t1.time_urls.iter().all(|(_, u)| u.ends_with("#range=0,9000&cube=1")), "{:?}", t1.time_urls);
     assert!(t2.time_urls[0].1.contains("/b1.tif"));
     // The slider: on, over the two dates; at the first, both tiles draw.
     assert_eq!(s.run("time.info", &Value::Null).unwrap()["steps"], 2);
@@ -34139,22 +34287,10 @@ fn a_stac_data_cube_on_the_time_slider() {
     ] {
         assert!(s.run("stac.addCube", &bad).is_err(), "{bad}");
     }
-    // A file read whole (a GeoTIFF that isn't cloud-optimised) can't follow the slider: the cube
-    // is refused, and what it added is taken back, the view its first tile framed included.
-    let gt = rustgis_data::raster::GeoTransform { origin_x: 10.0, origin_y: 46.0, pixel_width: 0.5, pixel_height: -0.5 };
-    let plain = rustgis_data::raster::Raster::new(
-        "p",
-        2,
-        2,
-        vec![vec![1.0; 4]],
-        gt,
-        rustgis_data::raster::Crs::LonLat,
-        None,
-        rustgis_data::raster::ColorHint::Gray,
-        "Float32",
-    )
-    .unwrap();
-    let (file, _) = serve_ranges(rustgis_data::raster::geotiff::write(&plain, 0).unwrap());
+    // A file read whole (a GeoTIFF that can't be read in place, even as a data cube's) can't
+    // follow the slider: the cube is refused, and what it added is taken back, the view its first
+    // tile framed included.
+    let (file, _) = serve_ranges(strips_too_large());
     let one = format!(
         r#"{{"type": "Feature", "id": "p1", "collection": "cube", "bbox": [10, 45, 11, 46], "geometry": null,
            "properties": {{"datetime": "2024-01-01T00:00:00Z", "bdc:tiles": ["P"]}}, "assets": {{"NDVI": {{"href": "{file}/p.tif"}}}}}}"#
@@ -34170,7 +34306,8 @@ fn a_stac_data_cube_on_the_time_slider() {
             &json!({"url": format!("{plain_api}/v1"), "collection": "cube", "asset": "ndvi", "bbox": [10, 45, 11, 46], "start": "2024-01-01", "end": "2024-01-31"}),
         )
         .unwrap_err();
-    assert!(e.contains("not a cloud-optimised"), "{e}");
+    // Downloaded whole as such a file is, it can't be read (its strips are past the bytes).
+    assert!(e.contains("/p.tif"), "{e}");
     assert_eq!((s.map().tiles.len(), s.map().layers.len()), (tiles, layers));
     // The view tile A framed and the slider are put back too.
     assert_eq!(s.map().camera, camera);
@@ -34238,7 +34375,7 @@ fn a_stac_data_cube_from_a_plugin_command_in_the_app() {
     assert!(s.take_url_requests().is_empty(), "a cube's files are read in place, not left to the app to download");
     let t1 = s.map().tiles.iter().find(|t| t.name.ends_with("T1")).unwrap();
     assert_eq!(t1.time_urls.len(), 2);
-    assert!(t1.time_urls.iter().all(|(_, u)| u.ends_with("#range=0,9000")), "{:?}", t1.time_urls);
+    assert!(t1.time_urls.iter().all(|(_, u)| u.ends_with("#range=0,9000&cube=1")), "{:?}", t1.time_urls);
     assert_eq!(s.map().tiles.iter().filter(|t| !t.time_urls.is_empty()).count(), 2);
     assert_eq!(s.run("time.info", &Value::Null).unwrap()["steps"], 2);
     s.run("time.goTo", &json!({"step": 1})).unwrap();
@@ -34271,14 +34408,9 @@ fn a_stac_data_cube_from_a_plugin_command_in_the_app() {
     assert!(e.contains("left to the app to download") && !e.contains("not a cloud-optimised"), "{e}");
     assert_eq!((s.map().tiles.len(), s.map().layers.len()), (tiles, layers));
     assert!(s.take_url_requests().is_empty(), "the failed command's request is taken back with it");
-    // A file that isn't cloud-optimised is added all the same (its header isn't read on the
+    // A file that can't be read in place is added all the same (its header isn't read on the
     // frame); its header's read fails, and the map drawing it says why, as for any tile layer.
-    let gt = rustgis_data::raster::GeoTransform { origin_x: 10.0, origin_y: 46.0, pixel_width: 0.5, pixel_height: -0.5 };
-    let crs = rustgis_data::raster::Crs::LonLat;
-    let plain =
-        rustgis_data::raster::Raster::new("p", 2, 2, vec![vec![1.0; 4]], gt, crs, None, rustgis_data::raster::ColorHint::Gray, "Float32")
-            .unwrap();
-    let (stripped, _) = serve_ranges(rustgis_data::raster::geotiff::write(&plain, 0).unwrap());
+    let (stripped, _) = serve_ranges(strips_too_large());
     let one = item("p1", "P", "2024-01-01", "p1.tif").replace(&format!("{cog}/"), &format!("{stripped}/"));
     let stripped_api = serve_routes(vec![("/v1/search", format!(r#"{{"type": "FeatureCollection", "features": [{one}]}}"#))], 2);
     let mut flat = Session::new(Project::default());
@@ -34407,6 +34539,7 @@ fn an_entry_without_a_range_takes_one_from_its_files() {
     assert_eq!(r["rangeFrom"], "sample");
     let look = format!("#range={},{}", range[0] / 0.0001, range[1] / 0.0001);
     let tile = &s.map().tiles[0];
+    let look = format!("{look}&cube=1");
     assert!(tile.time_urls.len() == 2 && tile.time_urls.iter().all(|(_, u)| u.ends_with(&look)), "{:?} {look}", tile.time_urls);
     assert_eq!(tile.attribution, "JAXA, A test dataset");
     assert_eq!(
@@ -34420,7 +34553,7 @@ fn an_entry_without_a_range_takes_one_from_its_files() {
     // A range given takes its place, as for any entry.
     let mut t = Session::new(Project::default());
     let r = crate::cmd::cube_catalog::open_entry(&mut t, &entry, &json!({"bbox": [10, 45, 11, 46], "range": [0, 0.01]})).unwrap();
-    assert!(r.get("rangeFrom").is_none() && t.map().tiles[0].time_urls.iter().all(|(_, u)| u.ends_with("#range=0,100")), "{r}");
+    assert!(r.get("rangeFrom").is_none() && t.map().tiles[0].time_urls.iter().all(|(_, u)| u.ends_with("#range=0,100&cube=1")), "{r}");
     // Other text is refused, naming "auto", before anything is read.
     assert!(
         t.run("stac.addCube", &json!({"url": entry.url, "collection": "cube", "asset": "B1", "range": "wide"}))
@@ -34621,7 +34754,7 @@ fn a_catalog_entry_opens_as_its_command_would() {
         .unwrap();
     let urls = |s: &Session| s.map().tiles.iter().map(|t| t.time_urls.clone()).collect::<Vec<_>>();
     assert_eq!(urls(&by_entry), urls(&typed), "the same files, the entry's range in stored values");
-    assert!(urls(&by_entry)[0].iter().all(|(_, u)| u.ends_with("#range=0,9000")));
+    assert!(urls(&by_entry)[0].iter().all(|(_, u)| u.ends_with("#range=0,9000&cube=1")));
     // As one step: undone, the cube goes.
     by_entry.run("edit.undo", &Value::Null).unwrap();
     assert!(by_entry.map().tiles.is_empty());
@@ -34630,7 +34763,7 @@ fn a_catalog_entry_opens_as_its_command_would() {
         crate::cmd::cube_catalog::open_entry(&mut by_entry, &entry, &json!({"bbox": [10, 45, 11, 46], "range": [0, 0.5], "name": "NDVI"}))
             .unwrap();
     assert_eq!(r["layers"], 1);
-    assert!(by_entry.map().tiles[0].time_urls.iter().all(|(_, u)| u.ends_with("#range=0,5000")));
+    assert!(by_entry.map().tiles[0].time_urls.iter().all(|(_, u)| u.ends_with("#range=0,5000&cube=1")));
     assert_eq!(by_entry.map().tiles[0].name, "NDVI");
     // Refused before anything is added: an area the entry has no data in, a period outside its
     // dates, one end of the period alone.
@@ -53931,6 +54064,35 @@ fn a_window_of_a_geotiff_in_strips_comes_in_as_a_raster() {
     assert_eq!((whole.width, whole.height), (300, 200));
 }
 
+/// A file in strips without overviews: a cellSize coarser than its cells takes one strip and
+/// column in so many (#2592), each value the middle cell of its block, the raster's cells that
+/// much larger, and says so.
+#[test]
+fn a_cell_size_steps_over_the_strips_of_a_file_in_strips() {
+    // 300 × 200 cells of 0.01° (1,113.2 m) from 10° E, 46° N, a row a strip; cell (x, y) is
+    // 7 x − 3 y.
+    let (base, _) = serve_ranges(rustgis_data::raster::cog::example_strips(300, 200, 1));
+    let mut s = world();
+    let url = format!("{base}/cbers.tif");
+    let mark = s.notice_mark();
+    let r =
+        s.run("layer.addUrl", &json!({"url": url, "bbox": [10.505, 45.005, 11.005, 45.505], "cellSize": 4000, "name": "Coarse"})).unwrap();
+    let at = |k: &str, i: usize| u32::try_from(r["window"][k][i].as_u64().unwrap()).unwrap();
+    let (c0, c1, r0, r1) = (at("columns", 0), at("columns", 1), at("rows", 0), at("rows", 1));
+    let w = s.map().layer_by_name("Coarse").and_then(|l| l.raster.as_ref()?.data.clone()).unwrap();
+    assert_eq!((w.width, w.height), ((c1 - c0).div_ceil(3), (r1 - r0).div_ceil(3)), "one cell in 3: {r}");
+    assert!((w.transform.pixel_width - 0.03).abs() < 1e-9 && (w.transform.pixel_height + 0.03).abs() < 1e-9);
+    assert!((w.transform.origin_x - (10.0 + 0.01 * f64::from(c0))).abs() < 1e-9);
+    assert!((w.transform.origin_y - (46.0 - 0.01 * f64::from(r0))).abs() < 1e-9);
+    for (x, y) in [(0, 0), (4, 7), (w.width - 2, w.height - 2)] {
+        let (cx, cy) = (i64::from(c0 + 3 * x + 1), i64::from(r0 + 3 * y + 1));
+        assert_eq!(w.value(0, x.into(), y.into()), Some((7 * cx - 3 * cy) as f32), "value ({x}, {y})");
+    }
+    assert!((r["window"]["cellSize"].as_f64().unwrap() - 3339.6).abs() < 0.1, "{r}");
+    let said: Vec<String> = s.notices_since(mark).iter().map(|n| n.text.clone()).collect();
+    assert!(said.iter().any(|n| n.contains("17 × 17 window of the full image (one strip and column in 3)")), "{said:?}");
+}
+
 /// A window read for a raster made from it (AlphaEarth's similarity and change, #1720) says what
 /// its header left out, as `layer.addUrl` says it when it adds the window; a clean file, nothing.
 #[test]
@@ -58074,6 +58236,54 @@ fn rgbi_mosaics_keep_nir_without_alpha_and_reject_mixed_band_roles() {
     let v = s.run("raster.mosaic", &json!({"inputs": ["nir", "nir2"], "name": "nir raster"})).unwrap();
     let r = s.map().layer(v["layer"].as_u64().unwrap() as u32).unwrap().raster.as_ref().unwrap().data.clone().unwrap();
     assert_eq!((r.band_count(), r.color.clone()), (4, ColorHint::Rgb { alpha: false }));
+}
+
+/// A DEM in feet measures its volume in cubic metres, as the same ground in metres does: a box
+/// 10 high on 10 × 10 cells of 10 US survey feet is 100 · 10 · 3.048² m³ (#3346).
+#[test]
+fn a_volume_on_a_dem_in_feet_is_in_cubic_metres() {
+    use rustgis_data::raster::{ColorHint, Crs, GeoTransform, Raster};
+    let mut s = Session::new(Project::default());
+    let feet = Crs::Epsg(2263);
+    let metre = feet.metres_per_unit();
+    let mut volume = |name: &str, crs: Crs, cell: f64, x0: f64, y0: f64| {
+        let gt = GeoTransform { origin_x: x0, origin_y: y0, pixel_width: cell, pixel_height: -cell };
+        let z: Vec<f32> = (0..400).map(|i| if (5..15).contains(&(i % 20)) && (5..15).contains(&(i / 20)) { 10.0 } else { 0.0 }).collect();
+        let r = Raster::new(name, 20, 20, vec![z], gt, crs, None, ColorHint::Gray, "Float32").unwrap();
+        let ring: Vec<_> = [(0.25, 0.25), (19.75, 0.25), (19.75, 19.75), (0.25, 19.75)]
+            .into_iter()
+            .map(|(c, r_)| r.transformer().to_lonlat(gt.to_world(c, r_)).map(|ll| [ll.x, ll.y]).unwrap())
+            .collect();
+        s.map_mut().add_raster(name, rustgis_map::RasterLayer::from_path(r, format!("{name}.tif")));
+        let m = s.run("raster.measure", &json!({"layer": name, "kind": "volume", "points": ring, "base": 0.0})).unwrap();
+        assert_eq!(m["cells"], 400, "{m}");
+        m["cubicMetresAbove"].as_f64().unwrap()
+    };
+    let in_feet = volume("feet", feet, 10.0, 980_000.0, 200_000.0);
+    let in_metres = volume("metres", Crs::Epsg(32618), 10.0 * metre, 585_000.0, 4_510_000.0);
+    let want = 100.0 * 10.0 * (10.0 * metre).powi(2);
+    assert!((in_feet - want).abs() < 1e-6 * want && (in_metres - want).abs() < 1e-6 * want, "{in_feet} {in_metres} {want}");
+}
+
+/// A mosaic in degrees of an image in feet has the image's own pixel by default: 10 US survey
+/// feet, 3.048 m, in degrees at its latitude, not 10 m (#3346).
+#[test]
+fn a_mosaic_in_degrees_of_an_image_in_feet_keeps_its_pixel() {
+    use rustgis_data::raster::{ColorHint, Crs, GeoTransform, Raster, geotiff};
+    use rustgis_map::raster::RasterLayer;
+    let mut s = Session::new(Project::default());
+    let feet = Crs::Epsg(2263);
+    let gt = GeoTransform { origin_x: 980_000.0, origin_y: 200_000.0, pixel_width: 10.0, pixel_height: -10.0 };
+    let r = Raster::new("feet", 10, 10, vec![vec![1.0; 100]], gt, feet, None, ColorHint::Gray, "Float32").unwrap();
+    let lat = r.extent().center().y.to_radians().cos();
+    let bytes = geotiff::write(&r, 0).unwrap();
+    s.map_mut().add_raster("feet", RasterLayer::from_bytes(r, "feet.tif", bytes));
+    s.run("imagery.workspace", &json!({"kind": "ortho", "name": "Feet", "images": ["feet"], "crs": "EPSG:4326"})).unwrap();
+    let v = s.run("imagery.mosaic", &json!({"name": "Feet"})).unwrap();
+    let mo = s.map().layer(v["layer"].as_u64().unwrap() as u32).unwrap().raster.as_ref().unwrap().data.clone().unwrap();
+    let want = 10.0 * feet.metres_per_unit() / (111_320.0 * lat);
+    assert_eq!(mo.crs, Crs::LonLat, "{v}");
+    assert!((mo.transform.pixel_width / want - 1.0).abs() < 1e-9, "{} against {want}", mo.transform.pixel_width);
 }
 
 /// An ortho workspace's mosaic is made in the projected system its images share unless it sets
@@ -65567,6 +65777,115 @@ fn an_unread_delimited_file_is_named_once() {
 fn a_transparency_reads_back_without_float_noise() {
     assert_eq!(crate::cmd::project::percent(33.3), json!(33.3));
     assert_eq!(crate::cmd::project::percent(0.0), json!(0.0));
+}
+
+/// Deep learning classification warns with a count when valid pixels overflow the network, and
+/// emits no notice for clean input (AGENTS.md > Never silent).
+#[test]
+fn dl_classify_notifies_when_pixels_overflow_and_not_when_clean() {
+    use crate::cmd::deeplearning::DlModel;
+    use rustgis_analysis::neural::{Dense, Mlp};
+    use rustgis_data::raster::{ColorHint, Crs, GeoTransform, Raster};
+    use rustgis_map::RasterLayer;
+
+    let mut s = world();
+    let gt = GeoTransform { origin_x: 0.0, origin_y: 1.0, pixel_width: 1.0, pixel_height: -1.0 };
+    let r_overflow = Raster::new("overflow_img", 2, 1, vec![vec![1.0, 1.0e38]], gt, Crs::LonLat, None, ColorHint::Gray, "Float32").unwrap();
+    let r_clean = Raster::new("clean_img", 2, 1, vec![vec![1.0, -1.0]], gt, Crs::LonLat, None, ColorHint::Gray, "Float32").unwrap();
+    crate::cmd::raster::add_raster(&mut s, "overflow_img", RasterLayer::from_path(r_overflow, "overflow_img.tif")).unwrap();
+    crate::cmd::raster::add_raster(&mut s, "clean_img", RasterLayer::from_path(r_clean, "clean_img.tif")).unwrap();
+    s.project.dl_models.push(DlModel {
+        name: "m".into(),
+        model: Mlp {
+            bands: vec![0],
+            mean: vec![0.0],
+            std: vec![1.0],
+            layers: vec![Dense { inp: 1, out: 2, w: vec![10.0, -10.0], b: vec![0.0, 0.0] }],
+            classes: vec!["a".into(), "b".into()],
+        },
+        accuracy: 1.0,
+        epochs: 1,
+        limited: None,
+    });
+
+    let mark = s.notice_mark();
+    s.run("dl.classify", &json!({"layer": "overflow_img", "model": "m", "name": "out_ov"})).unwrap();
+    let notices = s.notices_since(mark);
+    assert!(notices.iter().any(|n| n.text.contains("1 pixel(s) overflowed")), "expected overflow notice, got {notices:?}");
+
+    let mark = s.notice_mark();
+    s.run("dl.classify", &json!({"layer": "clean_img", "model": "m", "name": "out_ok"})).unwrap();
+    let clean_notices = s.notices_since(mark);
+    assert!(
+        !clean_notices.iter().any(|n| n.text.contains("overflowed")),
+        "clean classification must not emit overflow notice: {clean_notices:?}"
+    );
+}
+
+/// `analysis.simulate` warns once with a count when polygons have empty, zero-area or non-finite
+/// extents, and emits no notice when all polygons are usable (AGENTS.md > Never silent).
+#[test]
+fn simulate_notifies_when_polygons_have_unusable_extents_and_not_when_clean() {
+    use rustgis_data::{Dataset, Geometry, GeometryType};
+    use rustgis_geom::Coord;
+
+    let sq = || {
+        Geometry::Polygon(vec![vec![vec![
+            Coord::new(0.0, 0.0),
+            Coord::new(1.0, 0.0),
+            Coord::new(1.0, 1.0),
+            Coord::new(0.0, 1.0),
+            Coord::new(0.0, 0.0),
+        ]]])
+    };
+
+    let mut s = world();
+    let mut mixed = Dataset::new("mixed_polys", GeometryType::Polygon, vec![]);
+    mixed.push(Some(sq()), vec![]);
+    mixed.push(Some(Geometry::Polygon(vec![])), vec![]);
+    mixed.push(Some(Geometry::Polygon(vec![vec![vec![Coord::new(0.0, 0.0), Coord::new(1.0, 0.0), Coord::new(0.0, 0.0)]]])), vec![]);
+    let mixed_id = crate::cmd::layer::add_dataset(&mut s, mixed);
+
+    let mut clean = Dataset::new("clean_polys", GeometryType::Polygon, vec![]);
+    clean.push(Some(sq()), vec![]);
+    let clean_id = crate::cmd::layer::add_dataset(&mut s, clean);
+
+    let mark = s.notice_mark();
+    let res = s.run("analysis.simulate", &json!({"layer": mixed_id, "count": 5, "name": "sim_mixed"})).unwrap();
+    assert_eq!(res["points"], 5);
+    let notices = s.notices_since(mark);
+    assert!(
+        notices.iter().any(|n| n.text.contains("2 polygon(s)") && n.text.contains("empty, zero-area or non-finite")),
+        "expected notice for 2 unusable polygons, got {notices:?}"
+    );
+
+    let mark = s.notice_mark();
+    let res_clean = s.run("analysis.simulate", &json!({"layer": clean_id, "count": 5, "name": "sim_clean"})).unwrap();
+    assert_eq!(res_clean["points"], 5);
+    let clean_notices = s.notices_since(mark);
+    assert!(clean_notices.is_empty(), "clean simulate must emit no notice: {clean_notices:?}");
+}
+
+/// `profile.alongLine` reports a non-finite coordinate directly instead of "the line doesn't cross
+/// the raster".
+#[test]
+fn profile_along_line_reports_non_finite_coordinate() {
+    use rustgis_data::raster::{ColorHint, Crs, GeoTransform, Raster};
+    use rustgis_data::{Dataset, Geometry, GeometryType};
+    use rustgis_geom::Coord;
+    use rustgis_map::RasterLayer;
+
+    let mut s = world();
+    let gt = GeoTransform { origin_x: -10.0, origin_y: 10.0, pixel_width: 1.0, pixel_height: -1.0 };
+    let r = Raster::new("dem", 20, 20, vec![vec![50.0; 400]], gt, Crs::LonLat, None, ColorHint::Gray, "Float32").unwrap();
+    crate::cmd::raster::add_raster(&mut s, "dem", RasterLayer::from_path(r, "dem.tif")).unwrap();
+
+    let mut lines = Dataset::new("bad_lines", GeometryType::Polyline, vec![]);
+    lines.push(Some(Geometry::Line(vec![vec![Coord::new(0.0, 0.0), Coord::new(f64::NAN, 1.0)]])), vec![]);
+    crate::cmd::layer::add_dataset(&mut s, lines);
+
+    let err = s.run("profile.alongLine", &json!({"layer": "dem", "lines": "bad_lines", "row": 0})).unwrap_err();
+    assert_eq!(err, "a coordinate is not a number");
 }
 
 /// Every saved-item reader refuses files saved by a newer format version or requiring an unknown

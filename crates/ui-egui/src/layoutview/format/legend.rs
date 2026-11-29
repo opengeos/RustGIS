@@ -166,8 +166,8 @@ pub(super) fn legend_layers(app: &mut RustGisApp, ui: &mut Ui, layout: &Layout, 
         let unlisted: Vec<&String> = layer_order.iter().filter(|x| on_map(x) && !names.iter().any(|n| n.eq_ignore_ascii_case(x))).collect();
         // What a row or button asks for, sent once the map is no longer read.
         let mut change = None;
-        // With none to list, still there to drop the legend's own order.
-        if !names.is_empty() || !layer_order.is_empty() {
+        // With none to list, still there to reset the legend's own order or the names left out.
+        if !names.is_empty() || !layer_order.is_empty() || !kept.is_empty() {
             ui.add_space(4.0);
             let open = !exclude.is_empty() || !layer_order.is_empty();
             // By layout too, as element ids repeat: the section's rows, scroll and open classes
@@ -191,6 +191,29 @@ pub(super) fn legend_layers(app: &mut RustGisApp, ui: &mut Ui, layout: &Layout, 
                 let shown: Vec<usize> = names.iter().enumerate().filter(|(_, n)| folded(n).contains(&needle)).map(|(i, _)| i).collect();
                 if !needle.is_empty() && shown.is_empty() {
                     ui.label(tl!("No layers match your search."));
+                }
+                // Every layer shown at once, the matches alone under a filter.
+                let rows: Vec<&String> = shown.iter().filter_map(|&i| names.get(i)).collect();
+                if !rows.is_empty() {
+                    ui.horizontal(|ui| {
+                        let some_out = rows.iter().any(|n| left_out(n));
+                        let some_listed = rows.iter().any(|n| !left_out(n));
+                        let others = || kept.iter().filter(|x| !rows.iter().any(|n| x.eq_ignore_ascii_case(n)));
+                        if ui
+                            .add_enabled(some_out, egui::Button::new(tl!("Select All")))
+                            .on_hover_text(tl!("List every layer shown"))
+                            .clicked()
+                        {
+                            change = Some(json!({"exclude": others().collect::<Vec<_>>()}));
+                        }
+                        if ui
+                            .add_enabled(some_listed, egui::Button::new(tl!("Select None")))
+                            .on_hover_text(tl!("Leave out every layer shown"))
+                            .clicked()
+                        {
+                            change = Some(json!({"exclude": others().chain(rows.iter().copied()).collect::<Vec<_>>()}));
+                        }
+                    });
                 }
                 // The places a row swaps with the one shown above or below it.
                 let mut swap = None;
@@ -286,9 +309,11 @@ pub(super) fn legend_layers(app: &mut RustGisApp, ui: &mut Ui, layout: &Layout, 
                     next.extend(&unlisted);
                     change = Some(json!({"layerOrder": next}));
                 }
-                if !layer_order.is_empty() && ui.button(tl!("Map order")).on_hover_text(tl!("List the layers in the map's order")).clicked()
+                // The legend as it started: its texts for layers and classes stay.
+                if (!layer_order.is_empty() || !kept.is_empty())
+                    && ui.button(tl!("Reset")).on_hover_text(tl!("List every layer again in the map's order")).clicked()
                 {
-                    change = Some(json!({"layerOrder": []}));
+                    change = Some(json!({"exclude": [], "layerOrder": []}));
                 }
             });
         }

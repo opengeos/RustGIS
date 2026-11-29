@@ -118,6 +118,9 @@ diagram cut to a circle or to polygons), `terrain-block-polygon` (one cut to pol
 `terrain-block-walls-top` (the band along the top of its walls from a second layer),
 `layer-raster-mask` (a layer masked by a raster's values, stored as `raster_mask` or set by a saved
 `layer.mask` step whose `"mask"` is an object),
+`unique-keep-order` (Unique Values classes kept in the order they are listed in, stored as
+`keep_order` on a layer or in a saved style, or added by a saved `style.add` step whose style
+has it),
 `shaded-relief-effects` (cast shadows, sky visibility, fill light or rock colour),
 `shaded-relief-light` (a Shaded Relief's ambient or balanced light),
 `shaded-relief-shadow-softness` (a softness stored for a Shaded Relief's cast shadows, or set by a saved step;
@@ -143,6 +146,10 @@ commands set one (an `image` in `layer.marker`, a `layer.lineStrokes` stroke's m
 an older reader must refuse them rather than fail on the marker or lose it. Where such an image
 is an SVG, they also require `svg-markers`: a reader of PNG and JPEG markers only would draw it
 as a circle and refuse the command that sets it.
+
+A layer file holding a group (#2870) lists `groups` and `layers` in place of the one layer and
+requires `layer-group`, so a reader of one layer refuses it by that name rather than as damaged.
+Add Layer File, Add Data and a drop place it as Paste Layers places a copied group.
 
 Projects, model files and web tools that save a percent-slope function require `slope-percent`:
 an older reader must refuse them rather than run the saved function in degrees. Project
@@ -303,8 +310,10 @@ has such a frame requires it as well.
 
 Projects with a profile beside a map frame (an element of kind `Profile`) require `layout-profile`,
 so an older reader refuses them instead of dropping the element (#2863 part 2). A saved
-`layout.addElement` of a profile requires it too. A saved `layout.import` whose `text` has one
-requires it as well.
+`layout.addElement` of a profile requires it too, and so does a `layout.update` with a key only a
+profile reads (`band`, `side`, `gap`, `thickness`, `unit`, `lineColor`, `lineWidth`, `guides`,
+`min`, or a `section` given as a name). A saved `layout.import` whose `text` has one requires it as
+well.
 
 Projects with a legend, a scale bar or a grid whose text isn't its default size (`text_size` on
 a legend, 9 points by default, or on a scale bar, 8; `label_size` on a frame's grid, 8) require
@@ -337,6 +346,13 @@ Projects with a legend that has a subtitle (`subtitle` on a legend element) requ
 saving the legend again without it (#3324). Saved `layout.addElement` and `layout.update` commands
 whose `subtitle` is text require it too; `""` and `null` need nothing. A saved `layout.import` or
 `report.existingTemplate` carrying such a legend requires it as well, and a layout file
+(`.rgislayout`) with one lists it in its header.
+
+Projects with a legend that nests a layer's sizes (`"sizes": "nested"` on a legend element)
+require `layout-legend-nested-sizes`, so an older reader refuses them instead of drawing rows and
+saving the legend again without the setting (#3347). Saved `layout.addElement` and `layout.update`
+commands with that value require it too; `"rows"` and `null` need nothing. A saved `layout.import`
+or `report.existingTemplate` carrying such a legend requires it as well, and a layout file
 (`.rgislayout`) with one lists it in its header.
 
 Projects with a legend that shows feature counts (`show_counts` on a legend element) require
@@ -416,6 +432,10 @@ A saved `layout.publication` that leaves out or sets up its legend (`legend` as 
 object that gives something, #3095) requires `layout-publication-legend`, so an older reader
 refuses it instead of making the default legend. `null`, a `legend` of `{}`, a blank `title` and
 an empty `exclude` need nothing.
+
+A saved `layout.publication` that gives its extent in the map's coordinate system (`crs`, #3322)
+requires `layout-publication-crs`, so an older reader refuses it instead of reading the extent as
+degrees. A `crs` of `null` needs nothing.
 
 ## New dependencies
 

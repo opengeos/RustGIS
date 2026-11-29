@@ -401,7 +401,7 @@ fn view_in_map_system(s: &Session) -> Result<(rustgis_geom::Extent, Crs), String
 }
 
 /// A coordinate system given as an EPSG code or any text [`Crs::parse`] reads.
-fn crs_param(s: &mut Session, p: &Value, key: &str) -> Result<Option<Crs>, String> {
+pub(crate) fn crs_param(s: &mut Session, p: &Value, key: &str) -> Result<Option<Crs>, String> {
     let (crs, warning) = crs_param_read(p, key)?;
     if let Some(w) = warning {
         s.warn(w);
@@ -3024,7 +3024,7 @@ fn measure(s: &mut Session, p: &Value) -> CmdResult {
             }
             let base = f(p, "base");
             let rings = vec![pts.clone()];
-            let (cx, cy) = d.cell_size_m();
+            let (cx, cy) = d.cell_size_ground_m();
             // A geographic raster's cells are degrees, measured on the Earth: on the map's body.
             let (cx, cy) = if d.crs.is_geographic() { (body.length(cx), body.length(cy)) } else { (cx, cy) };
             let (mut above, mut below, mut n, mut lowest) = (0.0, 0.0, 0usize, f64::INFINITY);
@@ -3188,7 +3188,7 @@ pub(crate) fn mosaic_work(s: &Session, p: &Value) -> Result<super::workflows::Wo
         let finest = imgs
             .iter()
             .map(|r| {
-                let (cx, _) = r.cell_size_m();
+                let (cx, _) = r.cell_size_ground_m();
                 cx / (111_320.0 * r.extent().center().y.to_radians().cos().abs().max(0.01))
             })
             .fold(f64::INFINITY, f64::min);

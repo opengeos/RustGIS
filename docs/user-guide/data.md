@@ -1862,6 +1862,20 @@ the relief as before; about 0.6 is a good start for a plateau or a plain with lo
 outside -1 to 1 is refused; `"terrain": null` or 0 removes it. It is saved with the project only
 when set.
 
+**Flat-area detail**, on a Shaded Relief layer (`raster.symbology` `"flats"`, an amount from 0 to
+1), brings out the landforms of flat ground, which the light draws as one even tone: levees,
+terraces, abandoned channels and shallow valleys on a plain or a plateau. Each cell is compared
+with the mean height of the cells within **Flat-area size** cells around it (6 by default, 1 to
+32): a cell standing above it is lit brighter, one sunk below it darker, by 40 levels of 255 for
+each unit of height (a metre in a DEM in metres), at most 80, times the amount. Only ground
+flatter than 4° changes, fading out as its own slope nears 4°, so hills and mountains keep their
+light. A wider size picks out wider landforms: about 3 for small ones, 6 for a 90 m DEM's
+plateau. It is best on a terrain model: on a surface model (Copernicus, SRTM), forest edges,
+fields, roads and embankments are heights too and show up as relief. In a script, `"flats":
+{"amount": 0.8, "size": 6}` sets it, an object's missing keys keep the current values (or 1
+and 6), and `false`, `null` or an amount of 0 removes it; an amount outside 0 to 1 or a size that
+isn't a whole number from 1 to 32 is refused. It is saved with the project only when set.
+
 With **Resampling** set to bilinear, a Shaded Relief layer's light (its hillshade, cast shadows,
 sky visibility and fill light) and its rock tint are blended between the cells' centres, as its
 values are, so a cell drawn over many pixels shades smoothly instead of in squares; nearest keeps
@@ -2035,6 +2049,7 @@ RustGIS saves pieces of a project as files you can share and reuse:
 | --- | --- | --- | --- |
 | Map file (a map with its data) | `.rgismap` | Publish › Save As › Map File | Command Search (`map.import`), or drop it on the window |
 | Layer file (a layer with its symbology) | `.rgislyr` | Publish › Save As › Layer File | Add Data |
+| Layer file of a group (the group, its subgroups and their layers) | `.rgislyr` | Save Group File… in the group's menu in the Layers pane | Add Data, Add Layer File, or drop it on the window |
 | Styles (saved symbology) | `.rgisstyle` | Style › Styles › New Style, then Publish › Save As › Style Items | Style › Styles › Add Style File |
 | [Color ramps](cartography.md#custom-color-ramps) | `.rgisramp` (also reads QGIS `.xml`/`.qml`, GDAL color `.txt` and GMT `.cpt`) | Publish › Save As › Color Ramps, or by hand | Style › Styles › Add Color Ramp File |
 | Project template (the setup without features) | `.rgistemplate` | Publish › Save As, or Command Search (`project.saveTemplate`) | Command Search (`project.fromTemplate`) |
@@ -2056,6 +2071,15 @@ layer file, map file or project. Data › Layer Templates adds empty layers with
 (places, routes, areas, observations…) to draw into. Add Folder connects a folder to the Browser,
 which also lists the project's layouts, styles and tasks. A task's steps each run a command; New Task
 From History turns the geoprocessing history into a task you can replay.
+
+A layer file of a group is for a base shared by many maps (towns, roads, rivers, boundaries):
+the layers are saved as a layer file saves one, features inside and local rasters embedded within
+one budget for the whole file (a package's), and the layers left linked to files outside it are
+named. Added, the groups come in nested as saved, with their visibility, transparency,
+visibility ranges and folding, at the top of the map in one undo step; a name the map has gets
+" copy", as when pasting. They are copies: later changes to the file don't reach the project.
+Scripts use `layer.save` with `"group"` and `layer.addLayerFile` (`"group"` or `"to"` place it
+elsewhere).
 
 Saved projects, templates, map and layer files, and packages remove recognized credentials from
 supported addresses and recognized executable parameters. The open project keeps its credentials. Removal

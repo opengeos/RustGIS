@@ -278,6 +278,19 @@ group, tick its classes and group them with the new label. By command:
 layer.groupClasses={"layer":"Countries","values":["1. High income: OECD","2. High income: nonOECD"],"label":"High income"}
 ```
 
+Unique Values classes are listed by value when the values are numbers, otherwise by name. Classes
+that are ordinal words (High, Medium, Low) can keep the order you give them instead: the values
+named come first, in that order, and the other classes follow. Values with no class are named in a
+notice and skipped; when none of them is a class, nothing changes. Classifying the same field again keeps the classes that remain in their places
+and adds the new values at the end; classifying another field sorts the classes by name or number
+again, as does `"by": "name"`. A style sets the same order with
+`"keep_order": true` next to its `classes`. By command:
+
+```text
+layer.orderClasses={"layer":"Hazard","values":["High","Medium","Low"]}
+layer.orderClasses={"layer":"Hazard","by":"name"}
+```
+
 `value` names a Unique Values class, `index` a Graduated Colors class (0 is the lowest) and
 `other` the `<all other values>` class; `outline` sets a class's outline colour.
 `#RRGGBBAA` sets the fill opacity exactly for every geometry type: `FF` is fully opaque for
@@ -784,10 +797,15 @@ Turn labels on per layer (Labeling › Labels › **Label**), then:
   tall as the text), so a name sits in the body of a lake or bay rather than against a shore. Where
   another label takes that place, it goes where it goes without this setting, and is left out if
   that is taken too (Labeling pane › Position › **Try other places inside the polygon**, for polygon
-  layers). With that point out of view, the label stays where it goes without this. On a polygon
-  more than 64 times longer than wide on screen, once narrowed to the text's shape, only its first
-  64 widths are searched. Curved labels and labels along a guide don't use it: the box is hidden for
-  them, the command refuses to turn it on, and a setting already on has no effect. Off by default,
+  layers). With that point out of view, the label stays where it goes without this. With both out of
+  view, the label goes where its shape fits best inside the part of the polygon in view, the view's
+  edges counting as the polygon's own: it follows that part as the map moves (Lock holds it), and is
+  left out if another label takes its place. On a multipolygon this is the part its label is for;
+  other parts in view don't take it. On the globe only the part on this side of the horizon counts:
+  the shape is fitted to it, and what is behind the horizon is out of view. On a polygon more than
+  64 times longer than wide on screen, once narrowed to the text's shape, only its first 64 widths
+  are searched. Curved labels and labels along a guide don't use it: the box is hidden for them,
+  the command refuses to turn it on, and a setting already on has no effect. Off by default,
   as round points; the class's position and offset apply from each of the two places (Above sets the
   name above that point), and Lock keeps the place each label took
   (`labels.placement={"layer": "Lakes", "otherPositions": true}`).
@@ -971,6 +989,15 @@ that isn't extruded yet refuses the whole list and changes none; the message nam
 For a raster layer, the **Style** tab also has **Layer Blend** (multiply, screen, overlay,
 darken, lighten, difference), **Swipe** (the layer shows only left of a divider you slide, to
 compare it with what's beneath), **Masking** and **Rotation**.
+
+**Masking** can also show a layer only where a raster's values are in a range, such as a rock
+texture on slopes above 25° or a shading on the plains below 300 m. Pick the **Raster** (a slope
+or height raster made by a tool, or any other), a **Min** and a **Max** (leave either blank for an
+open end) and a **Feather** in the raster's units: past an end the layer fades out over that width
+instead of being cut, so a feather of 5 on a minimum of 25° fades it in from 20°. **Show it outside
+the range** turns it round. Where the raster has no value, the layer is hidden. The raster is read
+as the map draws it, and it may be hidden itself. The Layer Properties pane's Display tab has the
+same choices (`layer.mask` with `{"raster", "min", "max", "inside", "feather"}`).
 
 ## Graphics
 

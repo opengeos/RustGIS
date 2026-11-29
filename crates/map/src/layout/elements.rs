@@ -165,6 +165,10 @@ pub enum ElementKind {
         /// bytes.
         #[serde(default, skip_serializing_if = "String::is_empty")]
         subtitle: String,
+        /// How it draws a point layer's rows of sizes (#3347). Left out as rows, so layouts saved
+        /// before keep their bytes.
+        #[serde(default, skip_serializing_if = "LegendSizes::is_rows")]
+        sizes: LegendSizes,
     },
     /// The colour scale of a raster layer in a frame's map: a gradient bar for a stretch, steps
     /// for classes, a block per value for unique values and colour tables (#326).
@@ -466,6 +470,12 @@ impl ElementKind {
         matches!(self, ElementKind::Legend { subtitle, .. } if !subtitle.is_empty())
     }
 
+    /// Whether this is a legend that draws sizes nested: what a layout file needs a newer reader
+    /// for.
+    pub fn legend_nested_sizes_features(&self) -> bool {
+        matches!(self, ElementKind::Legend { sizes: LegendSizes::Nested, .. })
+    }
+
     /// Whether this is a scale bar with any of the details set: subdivisions, divisions before
     /// zero, a label or unit label placement, a unit label, decimals or a fit. Its text size
     /// isn't one: [`ElementKind::has_custom_text_size`] tells that.
@@ -561,12 +571,14 @@ impl ElementKind {
     /// Whether `key` given as null changes an element of this kind, giving it back its default:
     /// an ink's `color`, a chart's `title` (the title it is given), `barColor`, `max` (its bars'
     /// own scale) and `barOutline` (none), a legend's or scale bar's `textSize` (#2581), and a
-    /// scale bar's `unitLabel` (its unit's abbreviation).
+    /// scale bar's `unitLabel` (its unit's abbreviation), and a profile's `fill` (none), `min` and
+    /// `max` (its samples' own).
     pub fn null_resets(&self, key: &str) -> bool {
         (self.takes_ink() && key == "color")
             || (matches!(self, ElementKind::Chart { .. }) && matches!(key, "title" | "barColor" | "max" | "barOutline"))
             || (matches!(self, ElementKind::Legend { .. } | ElementKind::ScaleBar { .. }) && key == "textSize")
             || (matches!(self, ElementKind::ScaleBar { .. }) && key == "unitLabel")
+            || (self.is_profile() && matches!(key, "fill" | "min" | "max"))
     }
 
     /// Its ink, when it [takes one](ElementKind::takes_ink) and has one; `None` draws in [`INK`].

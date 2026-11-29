@@ -43,6 +43,8 @@ const MAX_ROUNDS: usize = 12;
 const MAX_AT: u64 = u64::MAX >> 1;
 /// The most COG tiles one map tile may need (past that, a coarser overview is read).
 const MAX_PER_TILE: usize = 16;
+/// The most strips of a GeoTIFF in strips one map tile takes (#2592): two a row of its pixels.
+const MAX_STRIPS_PER_TILE: usize = 2 * SIZE as usize;
 /// The most tiles of the coarsest overview read for the stretch.
 const MAX_STATS_TILES: usize = 16;
 /// Decoded tiles kept, in samples.
@@ -373,14 +375,14 @@ fn forget_file_in(t: &mut Tiles, url: &str) {
 pub fn info(url: &str) -> Result<Option<Arc<Info>>, String> {
     crate::cache::check_still(&crate::cache::current_still())?;
     crate::logins::check(url).map_err(str::to_string)?;
-    let url = split(url).0;
+    let (url, look) = split(url);
     // A local file written again since its header was read is read again (as with `with_info`).
     #[cfg(not(target_arch = "wasm32"))]
     forget_if_rewritten(url);
     {
         let i = infos().lock().unwrap_or_else(|e| e.into_inner());
         match i.get(url) {
-            Some(State::Ready(info, reach)) if *reach <= crate::cache::ceiling_for(url) => return drawn(info.clone()).map(Some),
+            Some(State::Ready(info, reach)) if *reach <= crate::cache::ceiling_for(url) => return drawn(info.clone(), look.cube).map(Some),
             Some(State::Loading(..)) => return Ok(None),
             Some(State::Failed(e, at, reach)) if *reach == crate::cache::ceiling_for(url) => {
                 // Not read again until its wait is over: the map draws again then.
@@ -403,9 +405,9 @@ pub fn info(url: &str) -> Result<Option<Arc<Info>>, String> {
 pub fn info_landed(url: &str) -> Option<Arc<Info>> {
     crate::cache::check_still(&crate::cache::current_still()).ok()?;
     crate::logins::check(url).ok()?;
-    let url = split(url).0;
+    let (url, look) = split(url);
     match infos().lock().unwrap_or_else(|e| e.into_inner()).get(url) {
-        Some(State::Ready(info, reach)) if *reach <= crate::cache::ceiling_for(url) => drawn(info.clone()).ok(),
+        Some(State::Ready(info, reach)) if *reach <= crate::cache::ceiling_for(url) => drawn(info.clone(), look.cube).ok(),
         _ => None,
     }
 }
@@ -446,7 +448,12 @@ fn forget_if_rewritten(url: &str) {
 /// Shares parsed headers and loading waiters, retaining retry delays only for resource failures.
 /// A file in strips is refused, as one the map draws from it read whole ([`drawn`]).
 fn with_info(url: &str, then: Box<dyn FnOnce(Result<Arc<Info>, String>) + Send>) {
-    with_any_info(url, Box::new(move |r| then(r.and_then(drawn))));
+    with_drawn_info(url, false, then);
+}
+
+/// [`with_info`], a file in strips too when it is a data cube's (`cube`, [`drawn`]).
+fn with_drawn_info(url: &str, cube: bool, then: Box<dyn FnOnce(Result<Arc<Info>, String>) + Send>) {
+    with_any_info(url, Box::new(move |r| then(r.and_then(|info| drawn(info, cube)))));
 }
 
 /// [`with_info`], a file in strips too: for a window read from its strips ([`window_info_until`]).
@@ -454,11 +461,12 @@ fn with_any_info(url: &str, then: Box<dyn FnOnce(Result<Arc<Info>, String>) + Se
     with_info_at(url, crate::cache::ceiling_for(url), then);
 }
 
-/// A file's header, for the map to draw it in place: a file in strips (#2592), whose strips are
-/// read for a window only (it has no overviews to draw from), is refused as before, so the map
-/// draws it from the file read whole.
-fn drawn(info: Arc<Info>) -> Result<Arc<Info>, String> {
-    if info.layout.strips { Err(format!("{NOT_COG}: a GeoTIFF in strips is read whole")) } else { Ok(info) }
+/// A file's header, for the map to draw it in place. A file in strips (#2592) is drawn in place
+/// when it is a data cube's (`cube`: a scene a date, too large to download for each, such as the
+/// Brazil Data Cube's), a map tile from the strips of its rows; any other is refused as before, so
+/// the map draws it from the file read whole.
+fn drawn(info: Arc<Info>, cube: bool) -> Result<Arc<Info>, String> {
+    if info.layout.strips && !cube { Err(format!("{NOT_COG}: a GeoTIFF in strips is read whole")) } else { Ok(info) }
 }
 
 /// Retains a waiter's original ceiling when another reader's in-flight load must finish first.
@@ -912,8 +920,17 @@ fn with_stretch(info: Arc<Info>, file: String, look: Look, then: StretchThen) {
     let colour = info.colour(&look);
     let coarsest = stats_level(&info.layout.levels);
     let n = info.layout.levels.get(coarsest).map(|l| l.tiles() as usize).unwrap_or(0);
-    // Too many tiles to read for it: the values' full range for the type.
-    if n == 0 || n > MAX_STATS_TILES {
+    // A file in strips (a data cube's, #2592): strips spread down the image, each the image's
+    // width, as many as a stretch reads tiles and half the tiles' budget holds (the bound a map
+    // tile's strips keep, see `draw`); none when not even one fits.
+    // A strip's values read, every band of it read when they are stored apart.
+    let bands = if info.layout.planar { info.shown_from(colour.clone()).len().max(1) } else { info.layout.chunk_bands() };
+    let per = info.layout.levels.get(coarsest).map_or(0, |l| l.tile_width as usize * l.tile_height as usize * bands);
+    let take = if info.layout.strips { n.min(MAX_STATS_TILES).min(BUDGET / 2 / per.max(1)) } else { n.min(MAX_STATS_TILES) };
+    let tiles: Vec<u32> =
+        if info.layout.strips { (0..take).map(|k| (k * n / take.max(1)) as u32).collect() } else { (0..take as u32).collect() };
+    // Too many tiles to read for it, or strips too large: the values' full range for the type.
+    if take == 0 || (n > MAX_STATS_TILES && !info.layout.strips) {
         let s = vec![type_range(&info.layout, look.aef); colour.len()];
         keep_stretch(&info, (colour, look.aef), s.clone());
         then(Ok(s));
@@ -934,7 +951,6 @@ fn with_stretch(info: Arc<Info>, file: String, look: Look, then: StretchThen) {
         }
         reading.insert(key.clone(), vec![then]);
     }
-    let tiles: Vec<u32> = (0..n as u32).collect();
     let i = info.clone();
     let shown_bands = colour.len();
     let key_aef = look.aef;
@@ -1376,8 +1392,9 @@ pub(crate) fn fetch(url: &str, done: Done) {
     let (file, look) = split(&archive);
     let file = file.to_string();
     let f = file.clone();
-    with_info(
+    with_drawn_info(
         &file,
+        look.cube,
         Box::new(move |info| match info {
             Ok(info) => {
                 let i = info.clone();
@@ -1397,8 +1414,11 @@ pub(crate) fn fetch(url: &str, done: Done) {
     );
 }
 
-/// Where each pixel of a map tile falls in the file, at a level: (tile, sample) or none.
-fn locate(info: &Info, level: usize, native: &[Option<Coord>]) -> Vec<Option<(u32, usize)>> {
+/// Where each pixel of a map tile falls in the file, at a level: (tile, sample) or none. Its row is
+/// the middle one of its block of `rows` (1: its own), so a map tile far coarser than a file in
+/// strips takes one strip in `rows`, not one a pixel where the file's rows lie at an angle to the
+/// map's (#2592).
+fn locate(info: &Info, level: usize, native: &[Option<Coord>], rows: u32) -> Vec<Option<(u32, usize)>> {
     let Some(l) = info.layout.levels.get(level) else { return vec![None; native.len()] };
     let t = info.layout.transform_of(l);
     let (tw, th) = (l.tile_width.max(1), l.tile_height.max(1));
@@ -1412,10 +1432,16 @@ fn locate(info: &Info, level: usize, native: &[Option<Coord>]) -> Vec<Option<(u3
                 return None;
             }
             let (px, py) = (px as u32, py as u32);
+            let py = block_row(py, rows, l.height);
             let idx = (py / th) * l.across() + px / tw;
             Some((idx, ((py % th) * tw + px % tw) as usize))
         })
         .collect()
+}
+
+/// Row `py`'s block of `rows` rows, its middle row (within the file's `height`): see [`locate`].
+fn block_row(py: u32, rows: u32, height: u32) -> u32 {
+    if rows > 1 { (py / rows * rows).saturating_add(rows / 2).min(height.saturating_sub(1)) } else { py }
 }
 
 fn draw(info: Arc<Info>, url: String, look: &Look, stretch: &[(f32, f32)], z: u8, x: u32, y: u32, done: Done) {
@@ -1472,12 +1498,18 @@ fn draw(info: Arc<Info>, url: String, look: &Look, stretch: &[(f32, f32)], z: u8
         .find(|(_, l)| info.layout.transform_of(l).pixel_width.abs() <= target * 1.25)
         .map(|(i, _)| i)
         .unwrap_or(0);
+    // A file in strips (a data cube's, #2592): about a strip a row of the map tile's pixels,
+    // whatever its scale, as a strip is the image's width.
+    let (most, cap) = if info.layout.strips { (MAX_STRIPS_PER_TILE, MAX_STRIPS_PER_TILE) } else { (MAX_PER_TILE, MAX_PER_TILE * 4) };
     let (spots, wanted) = loop {
-        let spots = locate(&info, level, &native);
+        // A file in strips: the rows a map tile's pixel spans at this level, one strip of them read.
+        let cell = levels.get(level).map_or(0.0, |l| info.layout.transform_of(l).pixel_height.abs());
+        let rows = if info.layout.strips && cell > 0.0 { (target / cell).floor().clamp(1.0, f64::from(u32::MAX)) as u32 } else { 1 };
+        let spots = locate(&info, level, &native, rows);
         let mut wanted: Vec<u32> = spots.iter().flatten().map(|(t, _)| *t).collect();
         wanted.sort_unstable();
         wanted.dedup();
-        if wanted.len() <= MAX_PER_TILE || level + 1 >= levels.len() {
+        if wanted.len() <= most || level + 1 >= levels.len() {
             break (spots, wanted);
         }
         level += 1;
@@ -1486,13 +1518,21 @@ fn draw(info: Arc<Info>, url: String, look: &Look, stretch: &[(f32, f32)], z: u8
         done(Ok(Vec::new()));
         return;
     }
-    if wanted.len() > MAX_PER_TILE * 4 {
+    if wanted.len() > cap {
         done(Err("too many GeoTIFF tiles for one map tile".into()));
         return;
     }
     let colour = info.colour(look);
     let colours = colour.len();
     let shown = info.shown_from(colour);
+    // The strips kept for one map tile within half the tiles' budget, so the next one's fit too:
+    // each strip's values read, every band shown when they are stored apart.
+    let bands = if info.layout.planar { shown.len().max(1) } else { info.layout.chunk_bands() };
+    let per = levels.get(level).map_or(0, |l| l.tile_width as usize * l.tile_height as usize * bands);
+    if info.layout.strips && wanted.len().saturating_mul(per) > BUDGET / 2 {
+        done(Err(format!("{} strips of {per} values for one map tile: too wide to draw in place", wanted.len())));
+        return;
+    }
     let pen = Pen {
         rgb: colours >= 3,
         // The alpha band where it is among those shown: after the colours, or one of them.
@@ -1660,10 +1700,10 @@ pub fn forget_dropped(url: &str) {
 /// line): `Ok(false)` for any other file, read whole instead.
 #[cfg(not(target_arch = "wasm32"))]
 pub fn probe_blocking(url: &str) -> Result<bool, String> {
-    let url = split(url).0;
+    let (url, look) = split(url);
     ask_again_if_dropped(url);
     let (tx, rx) = std::sync::mpsc::channel();
-    with_info(url, Box::new(move |r| tx.send(r.map(|_| ())).unwrap_or_default()));
+    with_drawn_info(url, look.cube, Box::new(move |r| tx.send(r.map(|_| ())).unwrap_or_default()));
     match rx.recv_timeout(std::time::Duration::from_secs(60)) {
         Ok(Ok(())) => Ok(true),
         Ok(Err(e)) if read_whole(&e) => Ok(false),
@@ -1675,10 +1715,11 @@ pub fn probe_blocking(url: &str) -> Result<bool, String> {
 /// Whether the file at `url` is a cloud-optimised GeoTIFF, off the frame (the app): `then` gets
 /// `Ok(false)` for any other file, read whole instead.
 pub fn probe(url: &str, then: Box<dyn FnOnce(Result<bool, String>) + Send>) {
-    let url = split(url).0;
+    let (url, look) = split(url);
     ask_again_if_dropped(url);
-    with_info(
+    with_drawn_info(
         url,
+        look.cube,
         Box::new(move |r| {
             then(match r {
                 Ok(_) => Ok(true),
@@ -1720,15 +1761,12 @@ pub fn window_info_until(url: &str, stop: &std::sync::atomic::AtomicBool) -> Res
 /// [`info_until`], a file in strips too when `strips`.
 #[cfg(not(target_arch = "wasm32"))]
 fn info_until_then(url: &str, stop: &std::sync::atomic::AtomicBool, strips: bool) -> Result<Arc<Info>, String> {
-    let url = split(url).0;
+    let (url, look) = split(url);
     ask_again_if_dropped(url);
     let (tx, rx) = std::sync::mpsc::channel();
     let then: Box<dyn FnOnce(Result<Arc<Info>, String>) + Send> = Box::new(move |r| tx.send(r).unwrap_or_default());
-    if strips {
-        with_any_info(url, then)
-    } else {
-        with_info(url, then)
-    }
+    // A data cube's file in strips is drawn in place too ([`drawn`]).
+    with_drawn_info(url, strips || look.cube, then);
     wait_until(&rx, Duration::from_secs(120), stop).map_err(|stopped| stopped_or(stopped, url, "no answer in two minutes"))?
 }
 
@@ -1820,13 +1858,34 @@ pub fn read_bands_counted_blocking(
     wait: Duration,
     stop: &std::sync::atomic::AtomicBool,
 ) -> Result<Vec<(Vec<f32>, u64, u64)>, String> {
+    read_bands_stepped_blocking(info, url, level, bands, cols, rows, 1, wait, stop)
+}
+
+/// [`read_bands_counted_blocking`] taking every `step`-th column and row of the window, in a
+/// window of `⌈w / step⌉ × ⌈h / step⌉` values: each is the cell in the middle of its block of
+/// `step × step` (nearest), or the last inside the file of a block the file's edge cuts. Only a
+/// file in strips reads fewer bytes for it, the strips of the rows taken (#2592); a tiled file's
+/// tiles are read whole, as its overviews are what make it cheap.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn read_bands_stepped_blocking(
+    info: &Arc<Info>,
+    url: &str,
+    level: usize,
+    bands: &[usize],
+    cols: (u32, u32),
+    rows: (u32, u32),
+    step: u32,
+    wait: Duration,
+    stop: &std::sync::atomic::AtomicBool,
+) -> Result<Vec<(Vec<f32>, u64, u64)>, String> {
     let url = split(url).0.to_string();
     let l = info.layout.levels.get(level).ok_or("no such overview")?;
     if bands.iter().any(|b| *b >= info.layout.bands.max(1)) {
         return Err(format!("the file has {} band(s)", info.layout.bands));
     }
+    let step = step.max(1);
     // The window's size checked before its values are allocated: a caller's window, not the file.
-    let (w, h) = (cols.1.saturating_sub(cols.0) as usize, rows.1.saturating_sub(rows.0) as usize);
+    let (w, h) = (cols.1.saturating_sub(cols.0).div_ceil(step) as usize, rows.1.saturating_sub(rows.0).div_ceil(step) as usize);
     let n = (w as u64).saturating_mul(h as u64);
     if n > MAX_VALUES_READ {
         return Err(format!("a window of {w} × {h} values; one read takes {MAX_VALUES_READ} at most"));
@@ -1842,7 +1901,8 @@ pub fn read_bands_counted_blocking(
     if x1 <= x0 || y1 <= y0 {
         return Ok(outs);
     }
-    let window = Window { x: (x0, x1), y: (y0, y1), from: (cols.0, rows.0), w, nodata: info.layout.nodata.map(|v| v as f32) };
+    let nodata = info.layout.nodata.map(|v| v as f32);
+    let window = Window { x: (x0, x1), y: (y0, y1), from: (cols.0, rows.0), w, step, off: (step - 1) / 2, nodata };
     if info.layout.strips {
         read_strips(info, &url, level, bands, &window, &mut outs, wait, stop)?;
         return Ok(outs);
@@ -1878,25 +1938,45 @@ pub fn read_bands_counted_blocking(
 }
 
 /// Where a read's values go: the window's part inside the file (columns `x`, rows `y` of the
-/// level's grid), its first column and row (`from`), its width, and the value that means none.
+/// level's grid), its first column and row (`from`), its width (in values), the cells it steps
+/// by and where in a step's block it takes one (`off`), and the value that means none.
 #[cfg(not(target_arch = "wasm32"))]
 struct Window {
     x: (u32, u32),
     y: (u32, u32),
     from: (u32, u32),
     w: usize,
+    step: u32,
+    off: u32,
     nodata: Option<f32>,
 }
 
 #[cfg(not(target_arch = "wasm32"))]
 impl Window {
+    /// The cell of the level's grid the window's value `i` takes along one axis: `from + i × step
+    /// + off`, or the last inside the file (before `end`) when the file's edge cuts its block.
+    fn cell(&self, from: u32, end: u32, i: u32) -> u32 {
+        from.saturating_add(i.saturating_mul(self.step)).saturating_add(self.off).min(end.saturating_sub(1))
+    }
+
+    /// The window's values along one axis whose cells ([`Window::cell`]) lie in `lo..hi`.
+    fn picks(&self, from: u32, end: u32, lo: u32, hi: u32) -> std::ops::Range<u32> {
+        let start = from.saturating_add(self.off);
+        let first = lo.saturating_sub(start).div_ceil(self.step);
+        let last = if hi >= end { end.saturating_sub(from).div_ceil(self.step) } else { hi.saturating_sub(start).div_ceil(self.step) };
+        first..last.max(first)
+    }
+
     /// Copies band `b` of a decoded chunk into `out` (values, rounded, overflowed): the chunk is a
-    /// tile `tw × th` whose first cell is (`tx0`, `ty0`), and only its cells in the window go.
+    /// tile `tw × th` whose first cell is (`tx0`, `ty0`), and only its cells the window takes go.
     fn copy(&self, chunk: &cog::Tile, b: usize, (tx0, ty0, tw, th): (u32, u32, u32, u32), out: &mut (Vec<f32>, u64, u64)) {
         let Some(values) = chunk.get(b) else { return };
         let (out, rounded, overflowed) = out;
-        for py in ty0.max(self.y.0)..ty0.saturating_add(th).min(self.y.1) {
-            for px in tx0.max(self.x.0)..tx0.saturating_add(tw).min(self.x.1) {
+        let columns = self.picks(self.from.0, self.x.1, tx0.max(self.x.0), tx0.saturating_add(tw).min(self.x.1));
+        for j in self.picks(self.from.1, self.y.1, ty0.max(self.y.0), ty0.saturating_add(th).min(self.y.1)) {
+            let py = self.cell(self.from.1, self.y.1, j);
+            for k in columns.clone() {
+                let px = self.cell(self.from.0, self.x.1, k);
                 let i = (py - ty0) as usize * tw as usize + (px - tx0) as usize;
                 let Some(&v) = values.get(i) else { continue };
                 // A marked value past `f32`'s range is infinite: left out as no value, and
@@ -1906,7 +1986,7 @@ impl Window {
                 }
                 if v.is_finite()
                     && Some(v) != self.nodata
-                    && let Some(slot) = out.get_mut((py - self.from.1) as usize * self.w + (px - self.from.0) as usize)
+                    && let Some(slot) = out.get_mut(j as usize * self.w + k as usize)
                 {
                     *slot = v;
                 }
@@ -1920,22 +2000,29 @@ impl Window {
 #[cfg(not(target_arch = "wasm32"))]
 const STRIP_RUN_BYTES: u64 = 4 << 20;
 
+/// Strips this close in the file are read in one request, with the bytes between them: those a
+/// window that steps over strips (`cellSize`) leaves out, when a request costs about as much as
+/// reading them from a slow server (#2592).
+#[cfg(not(target_arch = "wasm32"))]
+const STRIP_GAP_BYTES: u64 = 256 << 10;
+
 /// The requests of a window of a file in strips under way at once.
 #[cfg(not(target_arch = "wasm32"))]
 const STRIP_RUNS_AT_ONCE: usize = 8;
 
 /// The chunks of `chunks` (in the order of the file's index) split into runs whose bytes follow
-/// one another in the file, of at most `max` bytes each unless a chunk alone is larger: each run
-/// (a range of places in `chunks`) is one request. A chunk without bytes is in no run (no data).
+/// one another in the file, or with at most `gap` bytes between two, of at most `max` bytes each
+/// (gaps counted) unless a chunk alone is larger: each run (a range of places in `chunks`) is one
+/// request. A chunk without bytes is in no run (no data).
 #[cfg(not(target_arch = "wasm32"))]
-fn strip_runs(l: &Level, chunks: &[u32], max: u64) -> Vec<std::ops::Range<usize>> {
+fn strip_runs(l: &Level, chunks: &[u32], max: u64, gap: u64) -> Vec<std::ops::Range<usize>> {
     let place = |c: u32| Some((*l.offsets.get(c as usize)?, *l.counts.get(c as usize)?));
     let mut runs: Vec<std::ops::Range<usize>> = Vec::new();
     let mut end = None::<(u64, u64)>;
     for (k, &c) in chunks.iter().enumerate() {
         let Some((at, len)) = place(c).filter(|p| p.1 > 0) else { continue };
         match (runs.last_mut(), end) {
-            (Some(run), Some((first, next))) if run.end == k && next == at && at.saturating_add(len) - first <= max => {
+            (Some(run), Some((first, next))) if run.end == k && at >= next && at - next <= gap && at.saturating_add(len) - first <= max => {
                 run.end = k + 1;
                 end = Some((first, at.saturating_add(len)));
             }
@@ -1948,8 +2035,9 @@ fn strip_runs(l: &Level, chunks: &[u32], max: u64) -> Vec<std::ops::Range<usize>
     runs
 }
 
-/// [`read_bands_counted_blocking`] for a file in strips (#2592): the window's strips that follow
-/// one another in the file are read in requests of up to [`STRIP_RUN_BYTES`],
+/// [`read_bands_stepped_blocking`] for a file in strips (#2592): the strips of the rows the window
+/// takes, those that follow one another in the file (or lie within [`STRIP_GAP_BYTES`]) read in
+/// requests of up to [`STRIP_RUN_BYTES`],
 /// [`STRIP_RUNS_AT_ONCE`] under way at once, and each strip, decoded, is copied out to the
 /// window's columns. The strips aren't kept in the tile cache: no map tile draws them. The
 /// [`MAX_VALUE_TILES`] bound counts the requests, not the strips.
@@ -1968,14 +2056,17 @@ fn read_strips(
     let th = l.tile_height.max(1);
     // Each chunk the window takes, with the bands it holds: (place in `outs`, place in the chunk).
     let mut wanted: BTreeMap<u32, Vec<(usize, usize)>> = BTreeMap::new();
-    for strip in window.y.0 / th..=(window.y.1 - 1) / th {
+    let (from, end) = (window.from.1, window.y.1);
+    let mut strips: Vec<u32> = window.picks(from, end, window.y.0, end).map(|j| window.cell(from, end, j) / th).collect();
+    strips.dedup();
+    for strip in strips {
         for (i, &b) in bands.iter().enumerate() {
             let (c, at) = info.layout.chunk(l, strip, b).ok_or_else(|| format!("no band {} in strip {strip}", b + 1))?;
             wanted.entry(c).or_default().push((i, at));
         }
     }
     let chunks: Vec<u32> = wanted.keys().copied().collect();
-    let runs = strip_runs(l, &chunks, STRIP_RUN_BYTES);
+    let runs = strip_runs(l, &chunks, STRIP_RUN_BYTES, STRIP_GAP_BYTES);
     if runs.len() > MAX_VALUE_TILES {
         return Err(format!("{} reads of the file's strips for one read; at most {MAX_VALUE_TILES}: take a smaller area", runs.len()));
     }
@@ -2146,8 +2237,190 @@ mod tests {
         // Strips 0–1 follow one another, 2 is empty, 3 lies apart, 4–6 pass 12 bytes together.
         let mut l = l.clone();
         (l.offsets, l.counts) = (vec![100, 104, 0, 200, 300, 306, 312], vec![4, 4, 0, 6, 6, 6, 6]);
-        assert_eq!(super::strip_runs(&l, &[0, 1, 2, 3, 4, 5, 6], 12), vec![0..2, 3..4, 4..6, 6..7]);
-        assert_eq!(super::strip_runs(&l, &[3], 2), vec![0..1], "a strip larger than a run is read alone");
+        assert_eq!(super::strip_runs(&l, &[0, 1, 2, 3, 4, 5, 6], 12, 0), vec![0..2, 3..4, 4..6, 6..7]);
+        assert_eq!(super::strip_runs(&l, &[3], 2, 0), vec![0..1], "a strip larger than a run is read alone");
+        // Strip 3 lies 92 bytes past 1, and 4 lies 94 past 3: a gap of 92 joins the first two, 94
+        // all; an empty strip still ends a run.
+        assert_eq!(super::strip_runs(&l, &[0, 1, 3, 4], 1000, 91), vec![0..2, 2..3, 3..4]);
+        assert_eq!(super::strip_runs(&l, &[0, 1, 3, 4], 1000, 92), vec![0..3, 3..4]);
+        assert_eq!(super::strip_runs(&l, &[0, 1, 2, 3, 4, 5, 6], 1000, 94), vec![0..2, 3..7]);
+    }
+
+    /// A window read stepping over the file's cells takes the cell in the middle of each block, or
+    /// the last in the file of a block its edge cuts: a file in strips only the strips of those
+    /// rows, those close together in one request; a tiled file's tiles whole, the same cells.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_stepped_window_takes_a_cell_a_block() {
+        let _turn = crate::cache::turn();
+        let never = std::sync::atomic::AtomicBool::new(false);
+        let file = Arc::new(cog::example_strips(300, 200, 1));
+        let (bytes, asked) = serve_strips(file, Arc::new(AtomicU64::new(u64::MAX)), 0);
+        let url = "https://strips-cog.invalid/stepped.tif";
+        let info = super::window_info_until(url, &never).unwrap();
+        let (header, headers) = (bytes.load(Ordering::SeqCst), asked.load(Ordering::SeqCst));
+        // Columns 10–49 and rows 20–60 in blocks of 4: 10 × 11 values, the last row's block cut
+        // to its first cell (row 60), the others taking their second (11, 15…; 21, 25…).
+        let wait = Duration::from_secs(120);
+        let mut read = super::read_bands_stepped_blocking(&info, url, 0, &[0], (10, 50), (20, 61), 4, wait, &never).unwrap();
+        let values = read.pop().unwrap().0;
+        assert_eq!(values.len(), 10 * 11);
+        for (k, v) in values.iter().enumerate() {
+            let (x, y) = (11 + 4 * (k as i32 % 10), (21 + 4 * (k as i32 / 10)).min(60));
+            assert_eq!(*v, (7 * x - 3 * y) as f32, "value {k}: cell ({x}, {y})");
+        }
+        let l = &info.layout.levels[0];
+        let span = l.offsets[60] + l.counts[60] - l.offsets[21];
+        assert_eq!(bytes.load(Ordering::SeqCst) - header, span, "strips 21 to 60, the gaps between them read too");
+        assert_eq!(asked.load(Ordering::SeqCst) - headers, 1, "in one request");
+        super::forget_file(url);
+        let tiled = Arc::new(cog::example(512, 128));
+        serve_strips(tiled, Arc::new(AtomicU64::new(u64::MAX)), 0);
+        let url = "https://tiled-cog.invalid/stepped.tif";
+        let info = super::info_until(url, &never).unwrap();
+        let full = super::read_values_blocking(&info, url, 0, 0, (3, 300), (5, 250)).unwrap();
+        let mut read = super::read_bands_stepped_blocking(&info, url, 0, &[0], (3, 300), (5, 250), 5, wait, &never).unwrap();
+        let stepped = read.pop().unwrap().0;
+        assert_eq!(stepped.len(), 60 * 49);
+        for (k, v) in stepped.iter().enumerate() {
+            let (x, y) = ((2 + 5 * (k % 60)).min(296), (2 + 5 * (k / 60)).min(244));
+            assert_eq!(v.to_bits(), full[y * 297 + x].to_bits(), "value {k}");
+        }
+        crate::cache::clear_fetcher();
+        super::forget_file(url);
+    }
+
+    /// A data cube's GeoTIFF in strips (#2592) is drawn in place: a map tile from the strips of
+    /// its rows, read by range and kept, its stretch from strips spread down the image. Any other
+    /// address of it is refused, as a file the map reads whole.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_data_cubes_geotiff_in_strips_is_drawn_from_its_strips() {
+        let _turn = crate::cache::turn();
+        let file = Arc::new(cog::example_strips(300, 200, 1));
+        let (bytes, _) = serve_strips(file.clone(), Arc::new(AtomicU64::new(u64::MAX)), 0);
+        let url = "https://strips-cog.invalid/cube.tif";
+        let cube = format!("{url}#cube=1");
+        assert_eq!(super::probe_blocking(url), Ok(false), "a single file is read whole");
+        assert_eq!(super::probe_blocking(&cube), Ok(true), "a cube's is drawn in place");
+        // Map tile 6/33/23 (5.6° to 11.3° E, 41° to 45.1° N) over the file's south-west.
+        let tile = |address: &str| {
+            let (tx, rx) = std::sync::mpsc::channel();
+            super::fetch(&format!("cog:6/33/23@{address}"), Box::new(move |r| tx.send(r).unwrap_or_default()));
+            rx.recv_timeout(Duration::from_secs(20)).unwrap()
+        };
+        assert!(tile(url).is_err_and(|e| e.contains(NOT_COG)), "not drawn as a single file");
+        let before = bytes.load(Ordering::SeqCst);
+        assert!(!tile(&cube).unwrap().is_empty(), "drawn");
+        let read = bytes.load(Ordering::SeqCst) - before;
+        assert!(read > 0 && read < file.len() as u64 * 2 / 3, "{read} bytes of {}", file.len());
+        let kept = bytes.load(Ordering::SeqCst);
+        assert!(!tile(&cube).unwrap().is_empty());
+        assert_eq!(bytes.load(Ordering::SeqCst), kept, "drawn again from the strips kept");
+        // The values run from −597 to 2093: not the type's full range.
+        let info = super::info(&cube).unwrap().unwrap();
+        let stretch = info.stretch.lock().unwrap().values().next().cloned().unwrap();
+        assert!(stretch[0].0 > -1000.0 && stretch[0].1 < 2200.0, "{stretch:?}");
+        crate::cache::clear_fetcher();
+        super::forget_file(url);
+    }
+
+    /// A data cube's scene in strips in UTM, its rows at an angle to the map's, drawn by a map tile
+    /// far coarser than its cells (#2592): the tile takes one strip in so many, not a strip a
+    /// pixel, so it stays within the strips a map tile reads.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_map_tile_far_coarser_than_a_scene_in_strips_takes_one_strip_in_so_many() {
+        let _turn = crate::cache::turn();
+        // 2,000 × 2,000 cells of 30 m, a row a strip: 60 km a side.
+        let file = Arc::new(cog::example_strips_utm(2000, 2000, 1));
+        serve_strips(file, Arc::new(AtomicU64::new(u64::MAX)), 0);
+        let cube = "https://strips-cog.invalid/utm.tif#cube=1";
+        let info = super::window_info_until(cube, &std::sync::atomic::AtomicBool::new(false)).unwrap();
+        // The zoom-7 map tile (about 300 km a side, 39 rows a pixel) holding the scene's middle.
+        let [w, s, e, n] = info.bounds;
+        let (lon, lat) = ((w + e) / 2.0, ((s + n) / 2.0).to_radians());
+        let x = ((lon + 180.0) / 360.0 * 128.0) as u32;
+        let y = ((1.0 - (lat.tan() + 1.0 / lat.cos()).ln() / std::f64::consts::PI) / 2.0 * 128.0) as u32;
+        let (tx, rx) = std::sync::mpsc::channel();
+        super::fetch(&format!("cog:7/{x}/{y}@{cube}"), Box::new(move |r| tx.send(r).unwrap_or_default()));
+        let drawn = rx.recv_timeout(Duration::from_secs(60)).unwrap();
+        assert!(drawn.as_ref().is_ok_and(|t| !t.is_empty()), "drawn at zoom 7 ({x}, {y}): {:?}", drawn.err());
+        crate::cache::clear_fetcher();
+        super::forget_file(cube);
+    }
+
+    /// The stretch of a data cube's file in wide, tall strips (#2592) reads only as many strips as
+    /// half the tiles' budget holds, the bound a map tile's strips keep, not 16 whatever their size.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn the_stretch_of_large_strips_reads_what_half_the_budget_holds() {
+        let _turn = crate::cache::turn();
+        // 16 strips of 2,560 × 1,024 cells: 2.6 million values each, 42 million in all.
+        let file = Arc::new(cog::example_strips(2560, 16 * 1024, 1024));
+        let (_, asked) = serve_strips(file, Arc::new(AtomicU64::new(u64::MAX)), 0);
+        let cube = "https://strips-cog.invalid/wide.tif#cube=1";
+        let info = super::window_info_until(cube, &std::sync::atomic::AtomicBool::new(false)).unwrap();
+        let before = asked.load(Ordering::SeqCst);
+        let (tx, rx) = std::sync::mpsc::channel();
+        super::with_stretch(info, split(cube).0.into(), Look::default(), Box::new(move |r| tx.send(r).unwrap_or_default()));
+        assert!(rx.recv_timeout(Duration::from_secs(120)).unwrap().is_ok());
+        let (read, fit) = (asked.load(Ordering::SeqCst) - before, BUDGET / 2 / (2560 * 1024));
+        assert!(read as usize <= fit, "{read} strips read for the stretch; half the budget holds {fit}");
+        crate::cache::clear_fetcher();
+        super::forget_file(cube);
+    }
+
+    /// A data cube's file in strips whose bands are stored apart (planar) is bounded by every band
+    /// it reads, not one: its stretch reads no more strips of its three than half the tiles'
+    /// budget holds, and a map tile whose strips of the three pass it is refused (#2592).
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn the_bounds_of_a_planar_file_in_strips_count_every_band_read() {
+        let _turn = crate::cache::turn();
+        // 4,096 × 4,096 signed bytes in three planes, strips of 256 rows: 16 a band, 1 million
+        // values each.
+        let example = cog::Example {
+            size: 4096,
+            tile: 256,
+            bands: 3,
+            planar: true,
+            photometric: 2,
+            int8: true,
+            strips: true,
+            ..cog::Example::default()
+        };
+        let file = Arc::new(cog::example_with(&example));
+        let (_, asked) = serve_strips(file, Arc::new(AtomicU64::new(u64::MAX)), 0);
+        let cube = "https://strips-cog.invalid/planar.tif#cube=1";
+        let info = super::window_info_until(cube, &std::sync::atomic::AtomicBool::new(false)).unwrap();
+        assert!(info.layout.strips && info.layout.planar && info.layout.levels[0].tiles() == 16);
+        let before = asked.load(Ordering::SeqCst);
+        let (tx, rx) = std::sync::mpsc::channel();
+        super::with_stretch(info.clone(), split(cube).0.into(), Look::default(), Box::new(move |r| tx.send(r).unwrap_or_default()));
+        assert!(rx.recv_timeout(Duration::from_secs(120)).unwrap().is_ok());
+        let read = (asked.load(Ordering::SeqCst) - before) as usize * 4096 * 256;
+        assert!(read <= BUDGET / 2, "the stretch read {read} values; half the budget is {}", BUDGET / 2);
+        // The zoom-6 map tile over the whole image: its 16 strips of three bands, 50 million values.
+        let [w, s, e, n] = info.bounds;
+        let (lon, lat) = ((w + e) / 2.0, ((s + n) / 2.0).to_radians());
+        let x = ((lon + 180.0) / 360.0 * 64.0) as u32;
+        let y = ((1.0 - (lat.tan() + 1.0 / lat.cos()).ln() / std::f64::consts::PI) / 2.0 * 64.0) as u32;
+        let (tx, rx) = std::sync::mpsc::channel();
+        super::fetch(&format!("cog:6/{x}/{y}@{cube}"), Box::new(move |r| tx.send(r).unwrap_or_default()));
+        let drawn = rx.recv_timeout(Duration::from_secs(120)).unwrap();
+        assert!(drawn.as_ref().is_err_and(|e| e.contains("too wide to draw in place")), "{:?}", drawn.map(|t| t.len()));
+        crate::cache::clear_fetcher();
+        super::forget_file(cube);
+    }
+
+    /// A row's block (`locate`, #2592): its middle row, within the file, a block as large as a
+    /// malformed file's height allows included.
+    #[test]
+    fn a_rows_block_is_its_middle_row_within_the_file() {
+        assert_eq!((super::block_row(7, 1, 10), super::block_row(7, 4, 10), super::block_row(9, 4, 10)), (7, 6, 9));
+        // The block from 3,000,000,000: its middle (4,500,000,000) is past `u32`, so the file's last row.
+        assert_eq!(super::block_row(u32::MAX - 1, 3_000_000_000, u32::MAX), u32::MAX - 1);
     }
 
     /// A read of strips stopped before it starts asks for none, and one whose address may reach
