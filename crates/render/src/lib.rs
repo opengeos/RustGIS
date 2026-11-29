@@ -9236,6 +9236,20 @@ pub fn render_png(map: &mut Map, view: &View) -> Result<Vec<u8>, String> {
 /// that, which the limit then says ([`Limit::passed`]).
 pub fn render_png_within(map: &mut Map, view: &View, limit: &Limit) -> Result<Vec<u8>, String> {
     let revisions = archive_revisions([&*map]);
+    let png = png::within(&exported_pixmap(map, view)?, limit)?;
+    revisions.finish(map, None, Some(png), "could not encode the image")
+}
+
+/// The picture [`render_png`] encodes, for a caller that puts its pixels elsewhere. Refuses an
+/// archive changed during rendering.
+pub fn render_pixmap(map: &mut Map, view: &View) -> Result<Pixmap, String> {
+    let revisions = archive_revisions([&*map]);
+    let pixmap = exported_pixmap(map, view)?;
+    revisions.finish(map, None, Some(pixmap), "could not draw the image")
+}
+
+/// The map drawn for an export, with its labels, a scale bar, a north arrow and its credits.
+fn exported_pixmap(map: &mut Map, view: &View) -> Result<Pixmap, String> {
     let r = render_exported(map, view)?;
     let mut pm = Canvas::from_pixmap(r.pixmap);
     for l in r.unplaced.iter().chain(&r.labels) {
@@ -9243,8 +9257,7 @@ pub fn render_png_within(map: &mut Map, view: &View, limit: &Limit) -> Result<Ve
     }
     text::scale_bar(&mut pm, view, map.ground_res_at(&view.camera));
     draw_attribution(&mut pm, &r.attribution, view.pixels_per_point as f32, (0.0, 0.0));
-    let png = png::within(&pm.into_pixmap(), limit)?;
-    revisions.finish(map, None, Some(png), "could not encode the image")
+    Ok(pm.into_pixmap())
 }
 
 /// A map drawn as data ([`render_placed`]), with what it holds besides its pixels.

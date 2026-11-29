@@ -374,8 +374,7 @@ fn map_pdf_inner(s: &mut Session, dpi: f64, out: super::exports::Output<'_>) -> 
     let (w, h) = (mm(view.width), mm(view.height));
     let page = if drawing.overflowed() {
         // Too large for vectors: the map as one picture, as it is drawn on screen.
-        let png = rustgis_render::render_png(s.map_mut(), &view)?;
-        let pm = rustgis_render::decode_png(&png).ok_or("could not draw the map")?;
+        let pm = rustgis_render::render_pixmap(s.map_mut(), &view)?;
         // Said once the picture is drawn. The budget counts the drawing's pictures (rasters,
         // tiles) as well as its shapes.
         let (mb, items) = (rustgis_render::vector::MAX_COST >> 20, rustgis_render::vector::MAX_ITEMS / 1_000_000);

@@ -137,6 +137,10 @@ impl Writer<'_, '_> {
     fn items(&mut self, out: &mut Vec<u8>, st: &mut State, items: &[Item]) {
         let mut rest = items.iter().peekable();
         while let Some(item) = rest.next() {
+            // Nothing more is written once a write was refused (a picture that passed the limit).
+            if self.doc.refused() {
+                return;
+            }
             // An opaque fill then an opaque stroke of the same path (a polygon and its outline): the
             // path written once, filled and stroked together. (A see-through pair stays apart: a
             // shape filled and stroked together composites as one, unlike two drawn in turn.)

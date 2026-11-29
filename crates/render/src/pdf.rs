@@ -198,6 +198,11 @@ impl<'a> Doc<'a> {
         }
     }
 
+    /// Whether a write was refused, so that nothing more is written.
+    pub(crate) fn refused(&self) -> bool {
+        self.failed.is_some()
+    }
+
     /// A new object's number.
     pub(crate) fn reserve(&mut self) -> usize {
         self.offsets.push(None);
@@ -224,7 +229,7 @@ impl<'a> Doc<'a> {
     /// compressed unless it already is (`deflated`).
     pub(crate) fn stream(&mut self, id: usize, dict: &str, data: &[u8], deflated: bool) {
         // Nothing more is written, so nothing is compressed for it.
-        if self.failed.is_some() {
+        if self.refused() {
             return;
         }
         let z;
@@ -440,7 +445,7 @@ fn write_to(out: &mut dyn Write, pages: &[Page], title: &str, options: Options) 
     let mut fonts = fonts::Fonts::with_real(&mut doc, real);
     let mut layers = Layers { on: layered, ..Layers::default() };
     for (p, &page) in pages.iter().zip(&ids) {
-        if doc.failed.is_some() {
+        if doc.refused() {
             break;
         }
         let (pw, ph) = (p.width_mm * 72.0 / 25.4, p.height_mm * 72.0 / 25.4);

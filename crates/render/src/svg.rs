@@ -107,11 +107,13 @@ fn elements(
     // The elements drawn as pictures (past the budget): their places, filled in at the end at
     // the resolution they share.
     let mut as_pictures: Vec<u32> = Vec::new();
+    // What those places take of `s` until they are filled, which isn't the document's.
+    let mut places = 0usize;
     // What the elements kept as vectors come to: held to one page's budget, as a PDF page is.
     let mut written = 0usize;
     for e in layout.elements.iter().filter(|e| e.visible) {
         // Stopped here, before the next element is drawn, once the document has passed its limit.
-        defs.fits(s.len())?;
+        defs.fits(s.len().saturating_sub(places))?;
         let _ = writeln!(s, r#"<g id="element-{}" inkscape:label="{}" inkscape:groupmode="layer">"#, e.id, esc(&e.name));
         // Its background first, as a shape of its own (#2257): the content drawn as a picture
         // below leaves it out (`draw_page` draws backgrounds only on the whole page).
@@ -250,19 +252,21 @@ fn elements(
                     }
                     pictured.push((e.id, e.name.clone()));
                 }
-                s.push_str(&picture_place(e.id));
+                let place = picture_place(e.id);
+                places += place.len();
+                s.push_str(&place);
                 as_pictures.push(e.id);
             }
         }
         s.push_str("</g>\n");
     }
-    defs.fits(s.len())?;
+    defs.fits(s.len().saturating_sub(places))?;
     // The pictures, at the resolution only they share (the elements kept as vectors take none).
     let picture_dpi = picture_dpi(layout, dpi, |e| as_pictures.contains(&e.id));
     for id in as_pictures {
         let mut image_tag = String::new();
         if let Some((image, [ix, iy, iw, ih])) = render_element(layout, id, maps, picture_dpi, (info, &env), source_error)? {
-            let png = defs.picture_base64(&image, s.len())?;
+            let png = defs.picture_base64(&image, s.len().saturating_sub(places))?;
             let _ = writeln!(
                 image_tag,
                 r#"<image x="{}" y="{}" width="{}" height="{}" preserveAspectRatio="none" xlink:href="data:image/png;base64,{}"/>"#,
@@ -276,8 +280,9 @@ fn elements(
         let place = picture_place(id);
         if let Some(at) = s.find(&place) {
             s.replace_range(at..at + place.len(), &image_tag);
+            places = places.saturating_sub(place.len());
         }
-        defs.fits(s.len())?;
+        defs.fits(s.len().saturating_sub(places))?;
     }
     Some(s)
 }
@@ -677,6 +682,20 @@ mod tests {
         assert!(refused.is_err() && limit.passed(), "{refused:?}");
         let limit = Limit::new(1 << 20);
         assert!(layout_svg_within(&layout, &mut maps, 72.0, &info, &limit).is_err() && !limit.passed());
+    }
+
+    /// The places kept for pictures until they are drawn aren't the document's: elements off the
+    /// page, which leave nothing there, don't count against its limit.
+    #[test]
+    fn an_svgs_places_for_pictures_dont_count_against_its_limit() {
+        let (mut layout, mut maps, frame) = page();
+        for _ in 0..100 {
+            let bar = serde_json::from_value(serde_json::json!({"ScaleBar": {"frame": frame}})).unwrap();
+            layout.add("Off", (-500.0, -500.0, 60.0, 10.0), bar);
+        }
+        let info = PageInfo::default();
+        let whole = layout_svg(&layout, &mut maps, 72.0, &info).unwrap();
+        assert_eq!(layout_svg_within(&layout, &mut maps, 72.0, &info, &Limit::new(whole.0.len())).unwrap(), whole);
     }
 
     /// A document held to a limit fits one of its own size and no less: text, a recorded

@@ -473,7 +473,7 @@ impl<'a> Builder<'a> {
         let mut root = write_dir(&entries);
         let mut leaves = Vec::new();
         let mut per_leaf = 4096usize;
-        while 127 + root.len() > HEAD as usize {
+        while HEADER + root.len() > HEAD as usize {
             leaves.clear();
             let mut index = Vec::new();
             for chunk in entries.chunks(per_leaf) {
@@ -485,7 +485,7 @@ impl<'a> Builder<'a> {
             root = write_dir(&index);
             per_leaf = per_leaf.checked_mul(2).ok_or("too many tiles")?;
         }
-        let root_at = 127u64;
+        let root_at = HEADER as u64;
         let meta_at = root_at + root.len() as u64;
         let leaf_at = meta_at + meta.len() as u64;
         let data_at = leaf_at + leaves.len() as u64;
