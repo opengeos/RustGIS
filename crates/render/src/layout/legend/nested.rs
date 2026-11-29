@@ -29,8 +29,7 @@ impl Ink {
 
 /// The symbol and stacked strokes a block draws for `s` with `strokes` at the reference factor
 /// `k`. Each marker that shows and has no outline of its own gets one in `ink`: the symbol's, or
-/// each such mark of its stack. One sized zero or with a fully transparent
-/// fill gets none.
+/// each such mark of its stack. One sized zero or with a fully transparent fill gets none.
 fn edged<'a>(
     s: &rustgis_map::Symbol,
     strokes: &'a [rustgis_map::LineStroke],
