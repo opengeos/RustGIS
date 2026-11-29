@@ -1258,14 +1258,14 @@ fn summary(kind: &str, r: &Value) -> String {
     let count = r["count"].as_u64().unwrap_or(0).to_string();
     match kind {
         "postgres" | "mysql" | "sqlserver" => {
-            let tables = i18n::fmt("{n} tables with geometry", &[("n", &count)]);
+            let tables = i18n::fmt_raw("{n} tables with geometry", &[("n", &count)]);
             let geodatabase = r.get("geodatabase").filter(|g| g.is_object());
             let mut said = match geodatabase {
                 Some(g) => match g.get("release").and_then(Value::as_str).filter(|v| !v.is_empty()) {
                     Some(release) => i18n::fmt("Enterprise geodatabase {release}, {tables}", &[("release", release), ("tables", &tables)]),
                     None => i18n::fmt("Enterprise geodatabase, {tables}", &[("tables", &tables)]),
                 },
-                None => tables,
+                None => i18n::display(&tables),
             };
             // What the listing says beside its rows: a catalog cut short, or one it couldn't read.
             if let Some(note) = geodatabase.and_then(|g| g.get("note")).and_then(Value::as_str) {
