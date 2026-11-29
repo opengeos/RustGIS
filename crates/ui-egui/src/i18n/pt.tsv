@@ -137,7 +137,6 @@ A WGS 84 UTM zone for MGRS labels, by its EPSG code (32632); empty: the map's wh
 A Zarr store (format 2 or 3) by its web address, with consolidated metadata, or a folder on this computer. A variable's map is read for the steps picked of its other dimensions, such as time.	Um armazenamento Zarr (formato 2 ou 3) pelo seu endereço web, com metadados consolidados, ou uma pasta neste computador. O mapa de uma variável é lido para os passos escolhidos das suas outras dimensões, como o tempo.
 A Zarr variable's values through time at points clicked on the map.	Os valores de uma variável Zarr ao longo do tempo em pontos clicados no mapa.
 A5 Grid	Grade A5
-Aa	Aa
 About	Sobre
 About plugins	Sobre plugins
 About RustGIS	Sobre o RustGIS
@@ -318,7 +317,6 @@ Adds the cube where the map is, following the time slider through its dates	Adic
 Adds the distance to the nearest feature of another layer, its id and the nearest point on it.	Adiciona a distância até a feição mais próxima de outra camada, seu id e o ponto mais próximo nela.
 Adds the whole cube, following the time slider through its dates	Adiciona o cubo inteiro, seguindo o controle deslizante de tempo pelas suas datas
 Add…	Adicionar…
-ADM	ADM
 ADM0	ADM0
 ADM0 — the country	ADM0 — o país
 ADM1	ADM1
@@ -1228,7 +1226,6 @@ Diagram	Diagrama
 Diagram Settings	Configurações do diagrama
 Diamond	Losango
 Difference, ratio or percent change between two rasters.	Diferença, razão ou variação percentual entre dois rasters.
-Digit	Digit
 Directions	Rotas
 Directions From Here	Rotas a partir daqui
 Directions To Here	Rotas até aqui
@@ -1516,7 +1513,6 @@ EnviroAtlas…	EnviroAtlas…
 Environments	Ambientes
 EPSG	EPSG
 EPSG code	Código EPSG
-EPSG:	EPSG:
 EPSG:2263	EPSG:2263
 EPSG:25832, WKT or a PROJ string; empty: the map's when projected, else the UTM zone at the frame's centre.	EPSG:25832, WKT ou uma string PROJ; vazio: o do mapa quando projetado; caso contrário, a zona UTM no centro do quadro.
 EPSG:32616	EPSG:32616
@@ -1535,7 +1531,6 @@ Errors	Erros
 Esc	Esc
 Escape	Escape
 ESRI	ESRI
-ESRI:	ESRI:
 Europe Equal Area (ETRS89 LAEA)	Europa de áreas iguais (ETRS89 LAEA)
 every	a cada
 Every editing tool.	Todas as ferramentas de edição.

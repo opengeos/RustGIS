@@ -137,7 +137,6 @@ A WGS 84 UTM zone for MGRS labels, by its EPSG code (32632); empty: the map's wh
 A Zarr store (format 2 or 3) by its web address, with consolidated metadata, or a folder on this computer. A variable's map is read for the steps picked of its other dimensions, such as time.	Magazyn Zarr (format 2 lub 3) podany przez adres internetowy, ze scalonymi metadanymi, albo folder na tym komputerze. Mapa zmiennej jest czytana dla wybranych kroków jej pozostałych wymiarów, np. czasu.
 A Zarr variable's values through time at points clicked on the map.	Wartości zmiennej Zarr w czasie, w punktach klikniętych na mapie.
 A5 Grid	Siatka A5
-Aa	Aa
 About	Informacje
 About plugins	Informacje o wtyczkach
 About RustGIS	Informacje o RustGIS
@@ -318,7 +317,6 @@ Adds the cube where the map is, following the time slider through its dates	Doda
 Adds the distance to the nearest feature of another layer, its id and the nearest point on it.	Dodaje odległość do najbliższego obiektu innej warstwy, jego identyfikator i najbliższy punkt na nim.
 Adds the whole cube, following the time slider through its dates	Dodaje całą kostkę; podąża ona za suwakiem czasu przez kolejne daty
 Add…	Dodaj…
-ADM	ADM
 ADM0	ADM0
 ADM0 — the country	ADM0, cały kraj
 ADM1	ADM1
@@ -1228,7 +1226,6 @@ Diagram	Diagram
 Diagram Settings	Ustawienia diagramu
 Diamond	Romb
 Difference, ratio or percent change between two rasters.	Różnica, iloraz albo zmiana procentowa między dwoma rastrami.
-Digit	Cyfra
 Directions	Trasa
 Directions From Here	Trasa z tego miejsca
 Directions To Here	Trasa do tego miejsca
@@ -1516,7 +1513,6 @@ EnviroAtlas…	EnviroAtlas…
 Environments	Środowiska
 EPSG	EPSG
 EPSG code	Kod EPSG
-EPSG:	EPSG:
 EPSG:2263	EPSG:2263
 EPSG:25832, WKT or a PROJ string; empty: the map's when projected, else the UTM zone at the frame's centre.	EPSG:25832, WKT lub ciąg PROJ; puste: układ mapy, jeśli jest odwzorowany, w przeciwnym razie strefa UTM w środku ramki.
 EPSG:32616	EPSG:32616
@@ -1535,7 +1531,6 @@ Errors	Błędy
 Esc	Esc
 Escape	Znak ucieczki
 ESRI	ESRI
-ESRI:	ESRI:
 Europe Equal Area (ETRS89 LAEA)	Europa równopowierzchniowa (ETRS89 LAEA)
 every	co
 Every editing tool.	Wszystkie narzędzia edycji.

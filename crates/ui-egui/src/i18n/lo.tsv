@@ -137,7 +137,6 @@ A WGS 84 UTM zone for MGRS labels, by its EPSG code (32632); empty: the map's wh
 A Zarr store (format 2 or 3) by its web address, with consolidated metadata, or a folder on this computer. A variable's map is read for the steps picked of its other dimensions, such as time.	ບ່ອນເກັບ Zarr (ຮູບແບບ 2 ຫຼື 3) ຕາມທີ່ຢູ່ເວັບ ພ້ອມເມຕາເດຕາລວມ, ຫຼື ໂຟນເດີໃນຄອມພິວເຕີນີ້. ແຜນທີ່ຂອງຕົວປ່ຽນຈະຖືກອ່ານຕາມຂັ້ນຕອນທີ່ເລືອກໄວ້ໃນມິຕິອື່ນ ເຊັ່ນ: ເວລາ.
 A Zarr variable's values through time at points clicked on the map.	ຄ່າຂອງຕົວປ່ຽນ Zarr ຕາມຊ່ວງເວລາ ຢູ່ຈຸດທີ່ກົດເທິງແຜນທີ່.
 A5 Grid	ຕາໜ່າງ A5
-Aa	Aa
 About	ກ່ຽວກັບ
 About plugins	ກ່ຽວກັບປລັກອິນ
 About RustGIS	ກ່ຽວກັບ RustGIS
@@ -318,7 +317,6 @@ Adds the cube where the map is, following the time slider through its dates	ເ�
 Adds the distance to the nearest feature of another layer, its id and the nearest point on it.	ເພີ່ມໄລຍະຫ່າງຫາຟີເຈີທີ່ໃກ້ທີ່ສຸດຂອງອີກຊັ້ນຂໍ້ມູນໜຶ່ງ, ລະຫັດຂອງມັນ ແລະ ຈຸດທີ່ໃກ້ທີ່ສຸດເທິງນັ້ນ.
 Adds the whole cube, following the time slider through its dates	ເພີ່ມຄິວບ໌ທັງໝົດ, ເຊິ່ງປ່ຽນຕາມວັນທີໃນແຖບເລື່ອນເວລາ
 Add…	ເພີ່ມ…
-ADM	ADM
 ADM0	ADM0
 ADM0 — the country	ADM0 — ປະເທດ
 ADM1	ADM1
@@ -1228,7 +1226,6 @@ Diagram	ແຜນພູມ
 Diagram Settings	ການຕັ້ງຄ່າແຜນພູມ
 Diamond	ຮູບເຂົ້າຫຼາມຕັດ
 Difference, ratio or percent change between two rasters.	ຜົນຕ່າງ, ອັດຕາສ່ວນ ຫຼື ເປີເຊັນການປ່ຽນແປງລະຫວ່າງສອງຣາສເຕີ.
-Digit	ຕົວເລກ
 Directions	ເສັ້ນທາງ
 Directions From Here	ເສັ້ນທາງເລີ່ມຈາກນີ້
 Directions To Here	ເສັ້ນທາງມານີ້
@@ -1516,7 +1513,6 @@ EnviroAtlas…	EnviroAtlas…
 Environments	ສະພາບແວດລ້ອມ
 EPSG	EPSG
 EPSG code	ລະຫັດ EPSG
-EPSG:	EPSG:
 EPSG:2263	EPSG:2263
 EPSG:25832, WKT or a PROJ string; empty: the map's when projected, else the UTM zone at the frame's centre.	EPSG:25832, ຂໍ້ຄວາມ WKT ຫຼື PROJ; ຖ້າປະວ່າງ: ໃຊ້ລະບົບສາຍແສງຂອງແຜນທີ່, ຖ້າບໍ່ດັ່ງນັ້ນຈະໃຊ້ເຂດ UTM ຢູ່ຈຸດໃຈກາງກອບ.
 EPSG:32616	EPSG:32616
@@ -1535,7 +1531,6 @@ Errors	ຂໍ້ຜິດພາດ
 Esc	Esc
 Escape	Escape
 ESRI	ESRI
-ESRI:	ESRI:
 Europe Equal Area (ETRS89 LAEA)	Europe Equal Area (ETRS89 LAEA)
 every	ທຸກໆ
 Every editing tool.	ທຸກເຄື່ອງມືແກ້ໄຂ.

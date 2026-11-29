@@ -137,7 +137,6 @@ A WGS 84 UTM zone for MGRS labels, by its EPSG code (32632); empty: the map's wh
 A Zarr store (format 2 or 3) by its web address, with consolidated metadata, or a folder on this computer. A variable's map is read for the steps picked of its other dimensions, such as time.	Penyimpanan Zarr (format 2 atau 3) melalui alamat webnya, dengan metadata terkonsolidasi, atau folder di komputer ini. Peta variabel dibaca untuk langkah yang dipilih dari dimensi lainnya, seperti waktu.
 A Zarr variable's values through time at points clicked on the map.	Nilai variabel Zarr sepanjang waktu di titik-titik yang diklik pada peta.
 A5 Grid	Grid A5
-Aa	Aa
 About	Tentang
 About plugins	Tentang plugin
 About RustGIS	Tentang RustGIS
@@ -318,7 +317,6 @@ Adds the cube where the map is, following the time slider through its dates	Mena
 Adds the distance to the nearest feature of another layer, its id and the nearest point on it.	Menambahkan jarak ke fitur terdekat dari layer lain, ID-nya, dan titik terdekat padanya.
 Adds the whole cube, following the time slider through its dates	Menambahkan seluruh kubus, mengikuti penggeser waktu melalui tanggal-tanggalnya
 Add…	Tambah…
-ADM	ADM
 ADM0	ADM0
 ADM0 — the country	ADM0 — negara
 ADM1	ADM1
@@ -1228,7 +1226,6 @@ Diagram	Diagram
 Diagram Settings	Pengaturan Diagram
 Diamond	Belah ketupat
 Difference, ratio or percent change between two rasters.	Selisih, rasio, atau persentase perubahan antara dua raster.
-Digit	Digit
 Directions	Petunjuk Arah
 Directions From Here	Petunjuk Arah dari Sini
 Directions To Here	Petunjuk Arah ke Sini
@@ -1516,7 +1513,6 @@ EnviroAtlas…	EnviroAtlas…
 Environments	Lingkungan
 EPSG	EPSG
 EPSG code	Kode EPSG
-EPSG:	EPSG:
 EPSG:2263	EPSG:2263
 EPSG:25832, WKT or a PROJ string; empty: the map's when projected, else the UTM zone at the frame's centre.	EPSG:25832, WKT, atau string PROJ; kosong: milik peta jika terproyeksi, jika tidak zona UTM di pusat bingkai.
 EPSG:32616	EPSG:32616
@@ -1535,7 +1531,6 @@ Errors	Galat
 Esc	Esc
 Escape	Escape
 ESRI	ESRI
-ESRI:	ESRI:
 Europe Equal Area (ETRS89 LAEA)	Eropa Luas Sama (ETRS89 LAEA)
 every	setiap
 Every editing tool.	Semua alat penyuntingan.

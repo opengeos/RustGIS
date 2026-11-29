@@ -137,7 +137,6 @@ A WGS 84 UTM zone for MGRS labels, by its EPSG code (32632); empty: the map's wh
 A Zarr store (format 2 or 3) by its web address, with consolidated metadata, or a folder on this computer. A variable's map is read for the steps picked of its other dimensions, such as time.	Zarr საცავი (ფორმატი 2 ან 3) ვებ მისამართით, კონსოლიდირებული მეტამონაცემებით, ან საქაღალდე ამ კომპიუტერში. ცვლადის რუკა იკითხება მისი სხვა განზომილებების არჩეული ნაბიჯებისთვის, მაგ. დროისთვის.
 A Zarr variable's values through time at points clicked on the map.	Zarr ცვლადის მნიშვნელობები დროში რუკაზე დაწკაპუნებულ წერტილებში.
 A5 Grid	A5 ბადე
-Aa	Aa
 About	შესახებ
 About plugins	დანამატების შესახებ
 About RustGIS	RustGIS-ის შესახებ
@@ -318,7 +317,6 @@ Adds the cube where the map is, following the time slider through its dates	ა�
 Adds the distance to the nearest feature of another layer, its id and the nearest point on it.	ამატებს მანძილს სხვა ფენის უახლოეს ობიექტამდე, მის id-ს და მასზე უახლოეს წერტილს.
 Adds the whole cube, following the time slider through its dates	ამატებს მთელ კუბს; მიჰყვება დროის სლაიდერს თავისი თარიღების გავლით
 Add…	დამატება…
-ADM	ADM
 ADM0	ADM0
 ADM0 — the country	ADM0 — ქვეყანა
 ADM1	ADM1
@@ -1228,7 +1226,6 @@ Diagram	დიაგრამა
 Diagram Settings	დიაგრამის პარამეტრები
 Diamond	რომბი
 Difference, ratio or percent change between two rasters.	სხვაობა, ფარდობა ან პროცენტული ცვლილება ორ რასტრს შორის.
-Digit	Digit
 Directions	მარშრუტი
 Directions From Here	მარშრუტი აქედან
 Directions To Here	მარშრუტი აქამდე
@@ -1516,7 +1513,6 @@ EnviroAtlas…	EnviroAtlas…
 Environments	გარემოები
 EPSG	EPSG
 EPSG code	EPSG კოდი
-EPSG:	EPSG:
 EPSG:2263	EPSG:2263
 EPSG:25832, WKT or a PROJ string; empty: the map's when projected, else the UTM zone at the frame's centre.	EPSG:25832, WKT ან PROJ სტრიქონი; ცარიელი: რუკისა, თუ პროეცირებულია, სხვა შემთხვევაში UTM ზონა ჩარჩოს ცენტრში.
 EPSG:32616	EPSG:32616
@@ -1535,7 +1531,6 @@ Errors	შეცდომები
 Esc	Esc
 Escape	Escape
 ESRI	ESRI
-ESRI:	ESRI:
 Europe Equal Area (ETRS89 LAEA)	ევროპის ტოლფართობიანი (ETRS89 LAEA)
 every	ყოველ
 Every editing tool.	ყველა რედაქტირების ხელსაწყო.

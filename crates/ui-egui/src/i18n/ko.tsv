@@ -137,7 +137,6 @@ A WGS 84 UTM zone for MGRS labels, by its EPSG code (32632); empty: the map's wh
 A Zarr store (format 2 or 3) by its web address, with consolidated metadata, or a folder on this computer. A variable's map is read for the steps picked of its other dimensions, such as time.	통합 메타데이터가 있는 Zarr 저장소(형식 2 또는 3)의 웹 주소 또는 이 컴퓨터의 폴더. 변수의 지도는 시간 등 다른 차원에서 선택한 단계에 대해 읽습니다.
 A Zarr variable's values through time at points clicked on the map.	지도에서 클릭한 포인트에서 Zarr 변수 값의 시간에 따른 변화.
 A5 Grid	A5 격자
-Aa	Aa
 About	정보
 About plugins	플러그인 정보
 About RustGIS	RustGIS 정보
@@ -318,7 +317,6 @@ Adds the cube where the map is, following the time slider through its dates	지�
 Adds the distance to the nearest feature of another layer, its id and the nearest point on it.	다른 레이어의 가장 가까운 피처까지의 거리, 해당 ID, 그 위의 가장 가까운 포인트를 추가합니다.
 Adds the whole cube, following the time slider through its dates	큐브 전체를 추가하며, 날짜에 따라 시간 슬라이더를 따릅니다
 Add…	추가…
-ADM	ADM
 ADM0	ADM0
 ADM0 — the country	ADM0 — 국가
 ADM1	ADM1
@@ -1228,7 +1226,6 @@ Diagram	다이어그램
 Diagram Settings	다이어그램 설정
 Diamond	마름모
 Difference, ratio or percent change between two rasters.	두 래스터 간의 차이, 비율 또는 변화율.
-Digit	Digit
 Directions	길찾기
 Directions From Here	여기에서 출발
 Directions To Here	여기로 도착
@@ -1516,7 +1513,6 @@ EnviroAtlas…	EnviroAtlas…
 Environments	환경
 EPSG	EPSG
 EPSG code	EPSG 코드
-EPSG:	EPSG:
 EPSG:2263	EPSG:2263
 EPSG:25832, WKT or a PROJ string; empty: the map's when projected, else the UTM zone at the frame's centre.	EPSG:25832, WKT 또는 PROJ 문자열. 비어 있으면: 투영된 경우 지도의 좌표계, 그렇지 않으면 프레임 중심의 UTM 존.
 EPSG:32616	EPSG:32616
@@ -1535,7 +1531,6 @@ Errors	오류
 Esc	Esc
 Escape	Escape
 ESRI	ESRI
-ESRI:	ESRI:
 Europe Equal Area (ETRS89 LAEA)	유럽 정적도법 (ETRS89 LAEA)
 every	간격
 Every editing tool.	모든 편집 도구.

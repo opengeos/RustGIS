@@ -137,7 +137,6 @@ A WGS 84 UTM zone for MGRS labels, by its EPSG code (32632); empty: the map's wh
 A Zarr store (format 2 or 3) by its web address, with consolidated metadata, or a folder on this computer. A variable's map is read for the steps picked of its other dimensions, such as time.	Μια αποθήκη Zarr (μορφή 2 ή 3) μέσω της διεύθυνσής της στο web, με ενοποιημένα μεταδεδομένα, ή ένας φάκελος σε αυτόν τον υπολογιστή. Ο χάρτης μιας μεταβλητής διαβάζεται για τα βήματα που επιλέγονται στις άλλες διαστάσεις της, όπως ο χρόνος.
 A Zarr variable's values through time at points clicked on the map.	Οι τιμές μιας μεταβλητής Zarr στον χρόνο, στα σημεία όπου κάνετε κλικ στον χάρτη.
 A5 Grid	Πλέγμα A5
-Aa	Aa
 About	Πληροφορίες
 About plugins	Πληροφορίες για τα πρόσθετα
 About RustGIS	Πληροφορίες για το RustGIS
@@ -318,7 +317,6 @@ Adds the cube where the map is, following the time slider through its dates	Πρ
 Adds the distance to the nearest feature of another layer, its id and the nearest point on it.	Προσθέτει την απόσταση από την πλησιέστερη οντότητα άλλου επιπέδου, το αναγνωριστικό της και το πλησιέστερο σημείο της.
 Adds the whole cube, following the time slider through its dates	Προσθέτει ολόκληρο τον κύβο, ακολουθώντας το ρυθμιστικό χρόνου στις ημερομηνίες του
 Add…	Προσθήκη…
-ADM	ADM
 ADM0	ADM0
 ADM0 — the country	ADM0 — η χώρα
 ADM1	ADM1
@@ -1228,7 +1226,6 @@ Diagram	Διάγραμμα
 Diagram Settings	Ρυθμίσεις διαγράμματος
 Diamond	Ρόμβος
 Difference, ratio or percent change between two rasters.	Διαφορά, λόγος ή ποσοστιαία μεταβολή μεταξύ δύο raster.
-Digit	Ψηφίο
 Directions	Οδηγίες
 Directions From Here	Οδηγίες από εδώ
 Directions To Here	Οδηγίες προς τα εδώ
@@ -1516,7 +1513,6 @@ EnviroAtlas…	EnviroAtlas…
 Environments	Περιβάλλοντα
 EPSG	EPSG
 EPSG code	Κωδικός EPSG
-EPSG:	EPSG:
 EPSG:2263	EPSG:2263
 EPSG:25832, WKT or a PROJ string; empty: the map's when projected, else the UTM zone at the frame's centre.	EPSG:25832, WKT ή συμβολοσειρά PROJ· κενό: του χάρτη όταν είναι προβεβλημένος, αλλιώς η ζώνη UTM στο κέντρο του πλαισίου.
 EPSG:32616	EPSG:32616
@@ -1535,7 +1531,6 @@ Errors	Σφάλματα
 Esc	Esc
 Escape	Escape
 ESRI	ESRI
-ESRI:	ESRI:
 Europe Equal Area (ETRS89 LAEA)	Ισεμβαδική Ευρώπης (ETRS89 LAEA)
 Every editing tool.	Όλα τα εργαλεία επεξεργασίας.
 Every label setting of this layer, in the Labeling pane.	Όλες οι ρυθμίσεις ετικετών αυτού του επιπέδου, στο πλαίσιο Απόδοση ετικετών.

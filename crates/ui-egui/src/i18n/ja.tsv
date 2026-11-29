@@ -137,7 +137,6 @@ A WGS 84 UTM zone for MGRS labels, by its EPSG code (32632); empty: the map's wh
 A Zarr store (format 2 or 3) by its web address, with consolidated metadata, or a folder on this computer. A variable's map is read for the steps picked of its other dimensions, such as time.	統合メタデータを持つ Zarr ストア (フォーマット 2 または 3) の Web アドレス、またはこのコンピューター上のフォルダー。変数のマップは、時間など他の次元で選んだステップについて読み込まれます。
 A Zarr variable's values through time at points clicked on the map.	マップ上でクリックしたポイントにおける Zarr 変数の値の時間変化。
 A5 Grid	A5 グリッド
-Aa	Aa
 About	バージョン情報
 About plugins	プラグインについて
 About RustGIS	RustGIS について
@@ -318,7 +317,6 @@ Adds the cube where the map is, following the time slider through its dates	マ�
 Adds the distance to the nearest feature of another layer, its id and the nearest point on it.	別のレイヤーの最も近いフィーチャまでの距離、その ID、その上の最も近いポイントを追加します。
 Adds the whole cube, following the time slider through its dates	キューブ全体を追加し、日付に沿ってタイム スライダーに追従します
 Add…	追加…
-ADM	ADM
 ADM0	ADM0
 ADM0 — the country	ADM0 — 国
 ADM1	ADM1
@@ -1228,7 +1226,6 @@ Diagram	ダイアグラム
 Diagram Settings	ダイアグラムの設定
 Diamond	ひし形
 Difference, ratio or percent change between two rasters.	2 つのラスター間の差分、比率、変化率。
-Digit	Digit
 Directions	ルート
 Directions From Here	ここからのルート
 Directions To Here	ここへのルート
@@ -1516,7 +1513,6 @@ EnviroAtlas…	EnviroAtlas…
 Environments	環境
 EPSG	EPSG
 EPSG code	EPSG コード
-EPSG:	EPSG:
 EPSG:2263	EPSG:2263
 EPSG:25832, WKT or a PROJ string; empty: the map's when projected, else the UTM zone at the frame's centre.	EPSG:25832、WKT、または PROJ 文字列。空の場合: 投影座標系ならマップのもの、それ以外はフレーム中心の UTM ゾーン。
 EPSG:32616	EPSG:32616
@@ -1535,7 +1531,6 @@ Errors	エラー
 Esc	Esc
 Escape	Escape
 ESRI	ESRI
-ESRI:	ESRI:
 Europe Equal Area (ETRS89 LAEA)	ヨーロッパ正積 (ETRS89 LAEA)
 every	間隔
 Every editing tool.	すべての編集ツール。

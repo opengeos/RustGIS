@@ -137,7 +137,6 @@ A WGS 84 UTM zone for MGRS labels, by its EPSG code (32632); empty: the map's wh
 A Zarr store (format 2 or 3) by its web address, with consolidated metadata, or a folder on this computer. A variable's map is read for the steps picked of its other dimensions, such as time.	ওয়েব ঠিকানা দিয়ে Zarr store (format 2 বা 3), consolidated metadata-সহ, অথবা এই কম্পিউটারের একটি folder। time-এর মতো অন্য dimension-এর নির্বাচিত ধাপগুলোর জন্য variable-এর মানচিত্র পড়া হয়।
 A Zarr variable's values through time at points clicked on the map.	মানচিত্রে ক্লিক করা বিন্দুগুলোতে সময়ের সঙ্গে Zarr variable-এর মান।
 A5 Grid	A5 গ্রিড
-Aa	Aa
 About	সম্পর্কে
 About plugins	প্লাগইন সম্পর্কে
 About RustGIS	RustGIS সম্পর্কে
@@ -318,7 +317,6 @@ Adds the cube where the map is, following the time slider through its dates	ম�
 Adds the distance to the nearest feature of another layer, its id and the nearest point on it.	অন্য layer-এর নিকটতম feature পর্যন্ত দূরত্ব, তার id এবং তার ওপর নিকটতম বিন্দু যোগ করে।
 Adds the whole cube, following the time slider through its dates	পুরো cube যোগ করে, প্রতিটি তারিখে time slider-কে অনুসরণ করে
 Add…	যোগ করুন…
-ADM	ADM
 ADM0	ADM0
 ADM0 — the country	ADM0 — দেশ
 ADM1	ADM1
@@ -1228,7 +1226,6 @@ Diagram	ডায়াগ্রাম
 Diagram Settings	ডায়াগ্রাম সেটিংস
 Diamond	হীরক
 Difference, ratio or percent change between two rasters.	দুটি raster-এর মধ্যকার পার্থক্য, অনুপাত বা শতকরা পরিবর্তন।
-Digit	অঙ্ক
 Directions	দিকনির্দেশ
 Directions From Here	এখান থেকে দিকনির্দেশ
 Directions To Here	এখানে আসার দিকনির্দেশ
@@ -1516,7 +1513,6 @@ EnviroAtlas…	EnviroAtlas…
 Environments	পরিবেশ
 EPSG	EPSG
 EPSG code	EPSG কোড
-EPSG:	EPSG:
 EPSG:2263	EPSG:2263
 EPSG:25832, WKT or a PROJ string; empty: the map's when projected, else the UTM zone at the frame's centre.	EPSG:25832, WKT বা একটি PROJ string; ফাঁকা: projected হলে মানচিত্রেরটি, নইলে ফ্রেমের কেন্দ্রে থাকা UTM zone।
 EPSG:32616	EPSG:32616
@@ -1535,7 +1531,6 @@ Errors	ত্রুটি
 Esc	Esc
 Escape	Escape
 ESRI	ESRI
-ESRI:	ESRI:
 Europe Equal Area (ETRS89 LAEA)	Europe Equal Area (ETRS89 LAEA)
 every	প্রতি
 Every editing tool.	প্রতিটি editing tool।

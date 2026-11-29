@@ -144,7 +144,6 @@ A WGS 84 UTM zone for MGRS labels, by its EPSG code (32632); empty: the map's wh
 A Zarr store (format 2 or 3) by its web address, with consolidated metadata, or a folder on this computer. A variable's map is read for the steps picked of its other dimensions, such as time.	通过网址指定的 Zarr 存储（格式 2 或 3，需含合并元数据），或本机上的文件夹。变量的地图按其他维度（如时间）中所选的步长读取。
 A Zarr variable's values through time at points clicked on the map.	在地图上单击的点处 Zarr 变量随时间变化的值。
 A5 Grid	A5 格网
-Aa	Aa
 About	关于
 About plugins	关于插件
 About RustGIS	关于 RustGIS
@@ -325,7 +324,6 @@ Adds the cube where the map is, following the time slider through its dates	添�
 Adds the distance to the nearest feature of another layer, its id and the nearest point on it.	添加到另一图层最近要素的距离、其 ID 及其上的最近点。
 Adds the whole cube, following the time slider through its dates	添加整个立方体，随时间滑块遍历其日期
 Add…	添加…
-ADM	ADM
 ADM0	ADM0
 ADM0 — the country	ADM0 — 国家
 ADM1	ADM1
@@ -1266,7 +1264,6 @@ Diagram	图表
 Diagram Settings	图表设置
 Diamond	菱形
 Difference, ratio or percent change between two rasters.	两个栅格之间的差值、比值或百分比变化。
-Digit	Digit
 Directions	路线
 Directions From Here	从这里出发的路线
 Directions To Here	到这里的路线
@@ -1560,7 +1557,6 @@ Environments	环境
 epochs	训练轮数
 EPSG	EPSG
 EPSG code	EPSG 代码
-EPSG:	EPSG:
 EPSG:2263	EPSG:2263
 EPSG:25832, WKT or a PROJ string; empty: the map's when projected, else the UTM zone at the frame's centre.	EPSG:25832、WKT 或 PROJ 字符串；留空：已投影时使用地图的坐标系，否则使用框架中心的 UTM 分带。
 EPSG:32616	EPSG:32616
@@ -1579,7 +1575,6 @@ Errors	错误
 Esc	Esc
 Escape	Escape
 ESRI	ESRI
-ESRI:	ESRI:
 Europe Equal Area (ETRS89 LAEA)	欧洲等积投影（ETRS89 LAEA）
 every	每
 Every editing tool.	所有编辑工具。

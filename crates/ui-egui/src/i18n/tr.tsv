@@ -137,7 +137,6 @@ A WGS 84 UTM zone for MGRS labels, by its EPSG code (32632); empty: the map's wh
 A Zarr store (format 2 or 3) by its web address, with consolidated metadata, or a folder on this computer. A variable's map is read for the steps picked of its other dimensions, such as time.	Web adresiyle, birleştirilmiş meta verili bir Zarr deposu (biçim 2 veya 3) ya da bu bilgisayardaki bir klasör. Bir değişkenin haritası, zaman gibi diğer boyutlarının seçilen adımları için okunur.
 A Zarr variable's values through time at points clicked on the map.	Haritada tıklanan noktalarda bir Zarr değişkeninin zaman içindeki değerleri.
 A5 Grid	A5 Izgarası
-Aa	Aa
 About	Hakkında
 About plugins	Eklentiler hakkında
 About RustGIS	RustGIS Hakkında
@@ -318,7 +317,6 @@ Adds the cube where the map is, following the time slider through its dates	Küp
 Adds the distance to the nearest feature of another layer, its id and the nearest point on it.	Başka bir katmanın en yakın detayına olan mesafeyi, kimliğini ve üzerindeki en yakın noktayı ekler.
 Adds the whole cube, following the time slider through its dates	Küpün tamamını ekler; tarihleri boyunca zaman kaydırıcısını izler
 Add…	Ekle…
-ADM	ADM
 ADM0	ADM0
 ADM0 — the country	ADM0 — ülke
 ADM1	ADM1
@@ -1228,7 +1226,6 @@ Diagram	Diyagram
 Diagram Settings	Diyagram Ayarları
 Diamond	Elmas
 Difference, ratio or percent change between two rasters.	İki raster arasındaki fark, oran veya yüzde değişim.
-Digit	Digit
 Directions	Yol Tarifi
 Directions From Here	Buradan Yol Tarifi
 Directions To Here	Buraya Yol Tarifi
@@ -1516,7 +1513,6 @@ EnviroAtlas…	EnviroAtlas…
 Environments	Ortamlar
 EPSG	EPSG
 EPSG code	EPSG kodu
-EPSG:	EPSG:
 EPSG:2263	EPSG:2263
 EPSG:25832, WKT or a PROJ string; empty: the map's when projected, else the UTM zone at the frame's centre.	EPSG:25832, WKT veya bir PROJ dizesi; boşsa projeksiyonluysa haritanınki, değilse çerçevenin merkezindeki UTM dilimi.
 EPSG:32616	EPSG:32616
@@ -1535,7 +1531,6 @@ Errors	Hatalar
 Esc	Esc
 Escape	Escape
 ESRI	ESRI
-ESRI:	ESRI:
 Europe Equal Area (ETRS89 LAEA)	Avrupa Eşalan (ETRS89 LAEA)
 every	her
 Every editing tool.	Tüm düzenleme araçları.

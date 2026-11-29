@@ -137,7 +137,6 @@ A WGS 84 UTM zone for MGRS labels, by its EPSG code (32632); empty: the map's wh
 A Zarr store (format 2 or 3) by its web address, with consolidated metadata, or a folder on this computer. A variable's map is read for the steps picked of its other dimensions, such as time.	Veb ünvanı ilə, konsolidasiya edilmiş metaməlumatlı Zarr anbarı (format 2 və ya 3), yaxud bu kompüterdəki qovluq. Dəyişənin xəritəsi onun digər ölçülərinin, məsələn zamanın, seçilmiş addımları üçün oxunur.
 A Zarr variable's values through time at points clicked on the map.	Xəritədə kliklənən nöqtələrdə Zarr dəyişəninin zamana görə qiymətləri.
 A5 Grid	A5 toru
-Aa	Aa
 About	Haqqında
 About plugins	Plaginlər haqqında
 About RustGIS	RustGIS haqqında
@@ -318,7 +317,6 @@ Adds the cube where the map is, following the time slider through its dates	Kubu
 Adds the distance to the nearest feature of another layer, its id and the nearest point on it.	Başqa layın ən yaxın obyektinə məsafəni, onun id-sini və onun üzərindəki ən yaxın nöqtəni əlavə edir.
 Adds the whole cube, following the time slider through its dates	Bütün kubu əlavə edir; o, tarixləri boyunca zaman sürgüsünü izləyir
 Add…	Əlavə et…
-ADM	ADM
 ADM0	ADM0
 ADM0 — the country	ADM0 — ölkə
 ADM1	ADM1
@@ -1228,7 +1226,6 @@ Diagram	Diaqram
 Diagram Settings	Diaqram parametrləri
 Diamond	Romb
 Difference, ratio or percent change between two rasters.	İki rastr arasında fərq, nisbət və ya faiz dəyişikliyi.
-Digit	Digit
 Directions	Marşrut
 Directions From Here	Buradan marşrut
 Directions To Here	Bura marşrut
@@ -1516,7 +1513,6 @@ EnviroAtlas…	EnviroAtlas…
 Environments	Mühitlər
 EPSG	EPSG
 EPSG code	EPSG kodu
-EPSG:	EPSG:
 EPSG:2263	EPSG:2263
 EPSG:25832, WKT or a PROJ string; empty: the map's when projected, else the UTM zone at the frame's centre.	EPSG:25832, WKT və ya PROJ sətri; boşdursa: proyeksiyalıdırsa xəritəninki, əks halda çərçivənin mərkəzindəki UTM zonası.
 EPSG:32616	EPSG:32616
@@ -1535,7 +1531,6 @@ Errors	Xətalar
 Esc	Esc
 Escape	Escape
 ESRI	ESRI
-ESRI:	ESRI:
 Europe Equal Area (ETRS89 LAEA)	Avropa bərabər sahəli (ETRS89 LAEA)
 every	hər
 Every editing tool.	Bütün redaktə alətləri.

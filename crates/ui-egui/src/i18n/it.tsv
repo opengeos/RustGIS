@@ -137,7 +137,6 @@ A WGS 84 UTM zone for MGRS labels, by its EPSG code (32632); empty: the map's wh
 A Zarr store (format 2 or 3) by its web address, with consolidated metadata, or a folder on this computer. A variable's map is read for the steps picked of its other dimensions, such as time.	Un archivio Zarr (formato 2 o 3) tramite il suo indirizzo web, con metadati consolidati, o una cartella su questo computer. La mappa di una variabile viene letta per i passi scelti delle sue altre dimensioni, come il tempo.
 A Zarr variable's values through time at points clicked on the map.	I valori di una variabile Zarr nel tempo nei punti cliccati sulla mappa.
 A5 Grid	Griglia A5
-Aa	Aa
 About	Informazioni
 About plugins	Informazioni sui plugin
 About RustGIS	Informazioni su RustGIS
@@ -318,7 +317,6 @@ Adds the cube where the map is, following the time slider through its dates	Aggi
 Adds the distance to the nearest feature of another layer, its id and the nearest point on it.	Aggiunge la distanza dall'elemento più vicino di un altro layer, il suo id e il punto più vicino su di esso.
 Adds the whole cube, following the time slider through its dates	Aggiunge l'intero cubo, seguendo il cursore temporale attraverso le sue date
 Add…	Aggiungi…
-ADM	ADM
 ADM0	ADM0
 ADM0 — the country	ADM0 — il paese
 ADM1	ADM1
@@ -1228,7 +1226,6 @@ Diagram	Diagramma
 Diagram Settings	Impostazioni del diagramma
 Diamond	Rombo
 Difference, ratio or percent change between two rasters.	Differenza, rapporto o variazione percentuale tra due raster.
-Digit	Digit
 Directions	Indicazioni stradali
 Directions From Here	Indicazioni da qui
 Directions To Here	Indicazioni fino a qui
@@ -1516,7 +1513,6 @@ EnviroAtlas…	EnviroAtlas…
 Environments	Ambienti
 EPSG	EPSG
 EPSG code	Codice EPSG
-EPSG:	EPSG:
 EPSG:2263	EPSG:2263
 EPSG:25832, WKT or a PROJ string; empty: the map's when projected, else the UTM zone at the frame's centre.	EPSG:25832, WKT o una stringa PROJ; vuoto: quello della mappa se proiettata, altrimenti la zona UTM al centro del riquadro.
 EPSG:32616	EPSG:32616
@@ -1535,7 +1531,6 @@ Errors	Errori
 Esc	Esc
 Escape	Escape
 ESRI	ESRI
-ESRI:	ESRI:
 Europe Equal Area (ETRS89 LAEA)	Europa equivalente (ETRS89 LAEA)
 every	ogni
 Every editing tool.	Ogni strumento di modifica.

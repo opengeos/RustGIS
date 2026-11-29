@@ -137,7 +137,6 @@ A WGS 84 UTM zone for MGRS labels, by its EPSG code (32632); empty: the map's wh
 A Zarr store (format 2 or 3) by its web address, with consolidated metadata, or a folder on this computer. A variable's map is read for the steps picked of its other dimensions, such as time.	Một kho Zarr (định dạng 2 hoặc 3) theo địa chỉ web, có siêu dữ liệu hợp nhất, hoặc một thư mục trên máy tính này. Bản đồ của một biến được đọc theo các bước đã chọn của các chiều khác, chẳng hạn thời gian.
 A Zarr variable's values through time at points clicked on the map.	Giá trị theo thời gian của một biến Zarr tại các điểm được nhấp trên bản đồ.
 A5 Grid	Lưới A5
-Aa	Aa
 About	Giới thiệu
 About plugins	Giới thiệu về plugin
 About RustGIS	Giới thiệu RustGIS
@@ -318,7 +317,6 @@ Adds the cube where the map is, following the time slider through its dates	Thê
 Adds the distance to the nearest feature of another layer, its id and the nearest point on it.	Thêm khoảng cách tới đối tượng gần nhất của lớp khác, id của nó và điểm gần nhất trên nó.
 Adds the whole cube, following the time slider through its dates	Thêm toàn bộ khối, theo thanh trượt thời gian qua các ngày của nó
 Add…	Thêm…
-ADM	ADM
 ADM0	ADM0
 ADM0 — the country	ADM0 — quốc gia
 ADM1	ADM1
@@ -1228,7 +1226,6 @@ Diagram	Biểu đồ
 Diagram Settings	Thiết lập biểu đồ
 Diamond	Hình thoi
 Difference, ratio or percent change between two rasters.	Hiệu, tỷ số hoặc phần trăm thay đổi giữa hai raster.
-Digit	Digit
 Directions	Chỉ đường
 Directions From Here	Chỉ đường từ đây
 Directions To Here	Chỉ đường đến đây
@@ -1516,7 +1513,6 @@ EnviroAtlas…	EnviroAtlas…
 Environments	Môi trường
 EPSG	EPSG
 EPSG code	Mã EPSG
-EPSG:	EPSG:
 EPSG:2263	EPSG:2263
 EPSG:25832, WKT or a PROJ string; empty: the map's when projected, else the UTM zone at the frame's centre.	EPSG:25832, WKT hoặc chuỗi PROJ; để trống: của bản đồ nếu đã chiếu, nếu không là múi UTM tại tâm khung.
 EPSG:32616	EPSG:32616
@@ -1535,7 +1531,6 @@ Errors	Lỗi
 Esc	Esc
 Escape	Escape
 ESRI	ESRI
-ESRI:	ESRI:
 Europe Equal Area (ETRS89 LAEA)	Châu Âu đồng diện tích (ETRS89 LAEA)
 every	mỗi
 Every editing tool.	Mọi công cụ chỉnh sửa.

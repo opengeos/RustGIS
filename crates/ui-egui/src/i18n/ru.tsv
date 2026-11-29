@@ -137,7 +137,6 @@ A WGS 84 UTM zone for MGRS labels, by its EPSG code (32632); empty: the map's wh
 A Zarr store (format 2 or 3) by its web address, with consolidated metadata, or a folder on this computer. A variable's map is read for the steps picked of its other dimensions, such as time.	Хранилище Zarr (формат 2 или 3) по веб-адресу, с консолидированными метаданными, или папка на этом компьютере. Карта переменной читается для выбранных шагов её других измерений, например времени.
 A Zarr variable's values through time at points clicked on the map.	Значения переменной Zarr во времени в точках, указанных щелчком на карте.
 A5 Grid	Сетка A5
-Aa	Aa
 About	О программе
 About plugins	О модулях
 About RustGIS	О RustGIS
@@ -318,7 +317,6 @@ Adds the cube where the map is, following the time slider through its dates	До
 Adds the distance to the nearest feature of another layer, its id and the nearest point on it.	Добавляет расстояние до ближайшего объекта другого слоя, его идентификатор и ближайшую точку на нём.
 Adds the whole cube, following the time slider through its dates	Добавляет весь куб; он следует за ползунком времени по своим датам
 Add…	Добавить…
-ADM	ADM
 ADM0	ADM0
 ADM0 — the country	ADM0 — страна
 ADM1	ADM1
@@ -1228,7 +1226,6 @@ Diagram	Диаграмма
 Diagram Settings	Параметры диаграммы
 Diamond	Ромб
 Difference, ratio or percent change between two rasters.	Разность, отношение или процентное изменение между двумя растрами.
-Digit	Digit
 Directions	Маршрут
 Directions From Here	Маршрут отсюда
 Directions To Here	Маршрут сюда
@@ -1516,7 +1513,6 @@ EnviroAtlas…	EnviroAtlas…
 Environments	Среды
 EPSG	EPSG
 EPSG code	Код EPSG
-EPSG:	EPSG:
 EPSG:2263	EPSG:2263
 EPSG:25832, WKT or a PROJ string; empty: the map's when projected, else the UTM zone at the frame's centre.	EPSG:25832, WKT или строка PROJ; если пусто — система карты, если она проекционная, иначе зона UTM в центре рамки.
 EPSG:32616	EPSG:32616
@@ -1535,7 +1531,6 @@ Errors	Ошибки
 Esc	Esc
 Escape	Escape
 ESRI	ESRI
-ESRI:	ESRI:
 Europe Equal Area (ETRS89 LAEA)	Европа, равновеликая (ETRS89 LAEA)
 every	каждые
 Every editing tool.	Все инструменты редактирования.
