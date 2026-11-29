@@ -177,13 +177,14 @@ pub(crate) fn resolve_project_s3(s: &mut Session) {
     }
     let mut pending = Vec::new();
     let mut waiting = 0usize;
+    let mut unread = Unread::default();
     for g in &groups {
         let candidates: Vec<String> =
             s.connections.connections.iter().filter(|c| matches(c, &g.endpoint, &g.bucket)).map(|c| c.id.clone()).collect();
         if let Some(existing) = s.s3_pending.iter().find(|p| p.endpoint == g.endpoint && p.bucket == g.bucket && p.candidates == candidates)
         {
             pending.push(existing.clone());
-        } else if let Some(p) = settle(s, g, may_bind) {
+        } else if let Some(p) = settle(s, g, may_bind, &mut unread) {
             // Without binding, a new pending choice is said once for them all, below.
             waiting += usize::from(!may_bind);
             pending.push(p);
@@ -198,11 +199,70 @@ pub(crate) fn resolve_project_s3(s: &mut Session) {
             false,
         );
     }
+    if unread.buckets > 0 {
+        s.notify(
+            format!(
+                "{} source(s) read {} S3 bucket(s) that no saved connection reads: add one under Data Sources › Connections, then open the project again. They are {}",
+                unread.sources,
+                unread.buckets,
+                unread.named()
+            ),
+            true,
+        );
+    }
+}
+
+/// The buckets no saved connection reads, said once for them all after settling.
+#[derive(Default)]
+struct Unread {
+    /// How many addresses read these buckets.
+    sources: usize,
+    /// How many buckets.
+    buckets: usize,
+    /// The first few buckets, quoted, under the endpoint they are at, in the order found.
+    named: Vec<(String, Vec<String>)>,
+}
+
+impl Unread {
+    /// Bucket names given in the notice; the rest are counted.
+    const NAMED: usize = 5;
+
+    fn add(&mut self, endpoint: &str, bucket: &str, sources: usize) {
+        self.sources = self.sources.saturating_add(sources);
+        self.buckets = self.buckets.saturating_add(1);
+        if self.buckets > Self::NAMED {
+            return;
+        }
+        let quoted = format!("'{bucket}'");
+        match self.named.iter_mut().find(|(e, _)| e == endpoint) {
+            Some((_, buckets)) => buckets.push(quoted),
+            None => self.named.push((endpoint.to_string(), vec![quoted])),
+        }
+    }
+
+    /// The named buckets grouped by endpoint. An endpoint is never followed by punctuation, which
+    /// would stop it being read as an address when the notice is redacted.
+    fn named(&self) -> String {
+        let mut text = self
+            .named
+            .iter()
+            .map(|(endpoint, buckets)| {
+                let buckets = buckets.join(", ");
+                if endpoint.is_empty() { buckets } else { format!("{buckets} at {endpoint}") }
+            })
+            .collect::<Vec<_>>()
+            .join(" and ");
+        if let Some(more) = self.buckets.checked_sub(Self::NAMED).filter(|&n| n > 0) {
+            text.push_str(&format!(" and {more} more"));
+        }
+        text
+    }
 }
 
 /// What `g`'s sources do now: bound to its one candidate, kept for a choice, or as they were.
-/// `may_bind` false keeps any candidate for the user's choice instead of binding it.
-fn settle(s: &mut Session, g: &Group, may_bind: bool) -> Option<PendingS3> {
+/// `may_bind` false keeps any candidate for the user's choice instead of binding it. A bucket no
+/// saved connection reads is added to `unread`, which the caller says once.
+fn settle(s: &mut Session, g: &Group, may_bind: bool, unread: &mut Unread) -> Option<PendingS3> {
     let candidates: Vec<Connection> = s.connections.connections.iter().filter(|c| matches(c, &g.endpoint, &g.bucket)).cloned().collect();
     let at = match g.endpoint.as_deref() {
         Some(e) if !e.is_empty() => format!(" at {e}"),
@@ -217,10 +277,7 @@ fn settle(s: &mut Session, g: &Group, may_bind: bool) -> Option<PendingS3> {
                 reopen_where(s, |a| g.has(a));
             } else {
                 let n = block(s, g);
-                s.notify(
-                    format!("{n} source(s) read the S3 bucket '{}'{at}, and no saved connection does: add one under Data Sources › Connections, then open the project again", g.bucket),
-                    true,
-                );
+                unread.add(g.endpoint.as_deref().unwrap_or_default(), &g.bucket, n);
             }
             None
         }

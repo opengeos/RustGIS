@@ -455,8 +455,9 @@ impl Session {
             // modified sources stay under Scope::peer() and never trigger saved login resolution.
             if !retained_db_keys.is_empty() {
                 crate::cmd::connections::resolve_keys(self, &retained_db_keys);
-                crate::cmd::connections::note_waiting(self);
             }
+            // Said once, after any retained login, so a layer just logged in isn't listed.
+            crate::cmd::connections::note_waiting(self);
             let (exchange, omitted) = Exchange::record(&self.project, self.opened);
             self.exchange = Some(exchange);
             report.not_retained = omitted;
@@ -512,7 +513,10 @@ impl Session {
         crate::cmd::project::reset_to(self, p);
         self.path = None;
         crate::cmd::connections::resolve_project(self);
-        crate::cmd::connections::note_waiting(self);
+        if peer != Peer::Bridge {
+            // Bridge says it in `open_peer_text`, after logging retained databases in.
+            crate::cmd::connections::note_waiting(self);
+        }
         self.revision = self.revision.wrapping_add(1);
         Ok((report, retained_db_keys))
     }

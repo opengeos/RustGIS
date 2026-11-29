@@ -977,3 +977,23 @@ fn peer_database_replacement_requires_the_exact_previously_shared_source() {
         }
     }
 }
+
+/// A Bridge round trip of a retained database source says once that its layers wait for a
+/// password, after the retained login was tried, not once before it and again after.
+#[test]
+fn peer_bridge_retained_database_says_waiting_once() {
+    if isolated("peer_bridge_retained_database_says_waiting_once") {
+        return;
+    }
+    let server = Server::start(false);
+    let mut s = app(Arc::new(MemorySecrets::new()), "{}");
+    remember(&mut s, "Refusing", &server.address, "RGSYNTH_refused_password");
+    s.project = serde_json::from_str(&project_layers(&server.address, 1)).unwrap();
+    let (text, _) = s.peer_text(crate::Peer::Bridge).unwrap();
+    let mut incoming: Value = serde_json::from_str(&text).unwrap();
+    incoming["maps"][0]["layers"][0]["visible"] = json!(false);
+    let mark = s.notice_mark();
+    s.open_peer_text(crate::Peer::Bridge, &incoming.to_string()).unwrap();
+    let waiting: Vec<_> = s.notices_since(mark).iter().filter(|n| n.text.contains("need its password")).map(|n| n.text.clone()).collect();
+    assert_eq!(waiting.len(), 1, "one waiting notice per connection: {waiting:?}");
+}

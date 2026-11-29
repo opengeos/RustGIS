@@ -664,3 +664,37 @@ fn peer_text_asks_for_a_service_login_instead_of_using_it() {
     s.run("project.openText", &json!({"text": text})).unwrap();
     assert_eq!(header(&s).map(|(_, v)| v).as_deref(), Some("peer-sentinel-1"), "the user's own open logs in");
 }
+
+/// Buckets no saved connection reads are said in one notice with their count, not one per bucket.
+#[test]
+fn s3_buckets_without_a_saved_connection_are_said_once() {
+    use rustgis_data::{Dataset, Field, FieldType, GeometryType};
+    use rustgis_map::Layer;
+    use rustgis_map::source::SourceLayer;
+
+    let mut s = Session::new(Project::default());
+    let mark = s.notice_mark();
+    crate::s3_connections::resolve_project_s3(&mut s);
+    assert!(
+        !s.notices_since(mark).iter().any(|n| n.text.contains("no saved connection reads")),
+        "a project without S3 sources says nothing"
+    );
+
+    let buckets = ["unread-a", "unread-a", "unread-b", "unread-c", "unread-d", "unread-e", "unread-f", "unread-g"];
+    for (i, bucket) in (1u32..).zip(buckets) {
+        let mut layer =
+            Layer::new(i, Dataset::new(format!("S3Unread{i}"), GeometryType::Point, vec![Field::new("id", FieldType::Integer)]));
+        let mut src = SourceLayer::default();
+        src.path = Some(rustgis_data::s3_address::bind("", "http://127.0.0.1:9", &format!("s3://{bucket}/data.fgb")).unwrap());
+        layer.source = Some(src);
+        s.project.map_mut().add_layer(layer);
+    }
+    let mark = s.notice_mark();
+    crate::s3_connections::resolve_project_s3(&mut s);
+    let said: Vec<_> =
+        s.notices_since(mark).iter().filter(|n| n.text.contains("no saved connection reads")).map(|n| n.text.clone()).collect();
+    assert_eq!(said.len(), 1, "one notice for every unread bucket: {said:?}");
+    let text = said.first().unwrap();
+    assert!(text.starts_with("8 source(s) read 7 S3 bucket(s)"), "{text}");
+    assert!(text.contains("at http://127.0.0.1:9 and 2 more"), "{text}");
+}
