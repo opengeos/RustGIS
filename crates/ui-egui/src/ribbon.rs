@@ -1320,7 +1320,7 @@ fn project_group(app: &mut RustGisApp, ui: &mut Ui) {
         big(ui, app, "new_map", "New\nMap", "Add a new map to the project.", "map.new", Value::Null, false, false);
         big_menu(ui, app, "new_layout", "New\nLayout", "Add a page layout for printing and exporting the map.", |ui, app| {
             // A publication layout asked step by step: its size, style and texts too (#2850).
-            if ui.button(tl!("Publication Layout Wizard…")).clicked() {
+            if ui.button(tl!("Layout Wizard…")).clicked() {
                 let _ = app.run("ui.dialog", json!({"name": "publicationWizard"}));
                 ui.close();
             }
@@ -3321,7 +3321,7 @@ fn share_groups(app: &mut RustGisApp, ui: &mut Ui) {
             ui,
             app,
             "new_layout",
-            "Publication\nLayout",
+            "Layout\nWizard…",
             "Make a publication sheet or figure of the map view, asked step by step.",
             "ui.dialog",
             json!({"name": "publicationWizard"}),
@@ -7091,7 +7091,7 @@ mod tests {
         assert!(l.elements.iter().all(|e| e.name != "Panel Box" && e.name != "Title"), "a figure, its title left to the caption");
     }
 
-    /// New Layout › Publication Layout Wizard…, the menu's first row (#3115) and no longer in the
+    /// New Layout › Layout Wizard…, the menu's first row (#3115) and no longer in the
     /// Publication Layout submenu, opens the wizard and closes the menu, with nothing made yet
     /// (#2850).
     #[test]
@@ -7115,24 +7115,24 @@ mod tests {
         h.get_by_label("Publication Layout").hover();
         h.run();
         // One row, the submenu open or not, above the first page size.
-        let wizard = h.get_by_label("Publication Layout Wizard…").rect();
+        let wizard = h.get_by_label("Layout Wizard…").rect();
         let (_, first, w, height) = rustgis_engine::map::layout::PAGES[0];
         let page = h.query_all_by_label(&page_label(first, w, height)).next().expect("the page sizes").rect();
         assert!(wizard.max.y <= page.min.y, "the wizard at {wizard:?}, the first page size at {page:?}");
-        h.get_by_label("Publication Layout Wizard…").click();
+        h.get_by_label("Layout Wizard…").click();
         h.run();
         assert_eq!(h.state().dialogs.open, Some("publicationWizard"));
         assert!(h.state().dialogs.publication.is_some());
         assert_eq!(h.state().session.project.layouts.len(), before, "nothing made yet");
-        assert!(h.query_by_label("Publication Layout Wizard…").is_none(), "the menu closed");
+        assert!(h.query_by_label("Layout Wizard…").is_none(), "the menu closed");
     }
 
-    /// Publish › Layout › Publication Layout opens the wizard, with nothing made yet (#3115).
+    /// Publish › Layout › Layout Wizard… opens the wizard, with nothing made yet (#3115).
     #[test]
     fn the_publish_tab_opens_the_wizard() {
         let mut h = tab_harness(cities(), share_groups);
         let before = h.state().session.project.layouts.len();
-        h.get_by_label("Publication Layout").click();
+        h.get_by_label("Layout Wizard…").click();
         h.run();
         assert_eq!(h.state().dialogs.open, Some("publicationWizard"));
         assert!(h.state().dialogs.publication.is_some());
