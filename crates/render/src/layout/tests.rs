@@ -2970,8 +2970,10 @@ fn a_refused_export_says_the_refused_layers_own_reason() {
     let view = crate::View { width: 64.0, height: 64.0, pixels_per_point: 1.0, camera, sky: false };
     let drawn = crate::render_complete(&mut map, &view).unwrap();
     assert!(drawn.tile_errors.first().is_some_and(|e| e.starts_with("dem: tiles: ")), "{:?}", drawn.tile_errors);
+    // Nor that of one named as its error begins.
+    map.tiles.insert(0, rustgis_map::TileLayer::new("dem: dem.tif", rustgis_map::TileKind::Raster, failing));
     let refused = crate::render_png(&mut map, &view).unwrap_err();
-    assert!(refused.starts_with("dem: dem.tif: ") && refused.ends_with("so the image isn't written"), "{refused}");
+    assert_eq!(refused, "dem: dem.tif: only http:// and https:// addresses are fetched, so the image isn't written");
 }
 
 /// A map PDF says a raster read in place that is drawn from less than it needs: unlike a PNG or a
@@ -5698,6 +5700,7 @@ fn a_frames_attribution_keeps_clear_of_its_grid_labels() {
         tiles_pending: false,
         data_pending: false,
         tile_errors: Vec::new(),
+        absent: Vec::new(),
         partial: Vec::new(),
         pending_in_place: Vec::new(),
         recorded: None,

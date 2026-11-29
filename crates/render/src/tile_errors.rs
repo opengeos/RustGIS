@@ -19,7 +19,7 @@ pub fn tile_error_notices(map: &Map, e: &str) -> Vec<(String, String)> {
 /// and why. The layer is the longest name of `map`'s tile or data layers the error starts with,
 /// so a layer named "Imagery: 2020" isn't taken for one named "Imagery". An error naming none of
 /// them is split at its first ": "; one without any is all why.
-pub(crate) fn error_layer<'a>(map: &Map, e: &'a str) -> (&'a str, &'a str) {
+fn error_layer<'a>(map: &Map, e: &'a str) -> (&'a str, &'a str) {
     let named = map
         .tiles
         .iter()
@@ -28,6 +28,32 @@ pub(crate) fn error_layer<'a>(map: &Map, e: &'a str) -> (&'a str, &'a str) {
         .filter_map(|n| Some((e.get(..n.len())?, e.strip_prefix(n)?.strip_prefix(": ")?)))
         .max_by_key(|(layer, _)| layer.len());
     named.or_else(|| e.split_once(": ")).unwrap_or(("", e))
+}
+
+/// What the bands of a tilted view say of layers whose server has none of their tiles in view: the
+/// view says it of a layer only when every band does, as one that drew some of its tiles, or is
+/// still waiting for them, shows the others' ground to be past its coverage or not known yet.
+#[derive(Default)]
+pub(crate) struct Bands(Option<Vec<String>>);
+
+impl Bands {
+    /// A band that says `absent`.
+    pub(crate) fn band(&mut self, absent: &[String]) {
+        match &mut self.0 {
+            Some(all) => all.retain(|e| absent.contains(e)),
+            None => self.0 = Some(absent.to_vec()),
+        }
+    }
+
+    /// A band that couldn't be drawn, which might have had some of any layer's tiles.
+    pub(crate) fn unknown(&mut self) {
+        self.0 = Some(Vec::new());
+    }
+
+    /// What every band says.
+    pub(crate) fn finish(self) -> Vec<String> {
+        self.0.unwrap_or_default()
+    }
 }
 
 /// Tile error reason `e` without its counts of tiles ("12 tiles left out", "3 tiles are partial",

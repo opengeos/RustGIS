@@ -562,9 +562,12 @@ pub struct Rendered {
     pub data_pending: bool,
     /// Layers that couldn't be drawn in full, or whose server has none of their tiles in view, and why.
     pub tile_errors: Vec<String>,
+    /// Those of `tile_errors` that say a layer's server has none of its tiles in view: a view drawn
+    /// in parts says one only when every part does.
+    pub absent: Vec<String>,
     /// Raster layers read in place drawn from less than the view needs (a coarser level, tiles
-    /// they couldn't read), by id, their errors among `tile_errors`: an export refuses them.
-    pub partial: Vec<u32>,
+    /// they couldn't read), by id, each with its error (also in `tile_errors`): an export refuses them.
+    pub partial: Vec<(u32, String)>,
     /// Raster layers read in place whose tiles are still on their way, by id: drawn again as
     /// they land; an export that can't wait refuses them.
     pub pending_in_place: Vec<u32>,
@@ -2905,7 +2908,8 @@ fn render_tilted(
     let mut kept: Vec<(View, (f64, f64), Pixmap)> = Vec::new();
     let last = bands_of.len().saturating_sub(1);
     let (mut attribution, mut tiles_pending, mut tile_errors) = (Vec::<String>::new(), false, Vec::<String>::new());
-    let (mut partial, mut pending_in_place) = (Vec::<u32>::new(), Vec::<u32>::new());
+    let (mut partial, mut pending_in_place) = (Vec::<(u32, String)>::new(), Vec::<u32>::new());
+    let mut absences = tile_errors::Bands::default();
     for (i, b) in bands_of.into_iter().enumerate() {
         // A stopped frame (see `cancel`) draws no further band, nor its drape or warp.
         if cancel::requested() {
@@ -2934,6 +2938,7 @@ fn render_tilted(
                 return None;
             }
             // Preserve the upstream best-effort band path for ordinary providers.
+            absences.unknown();
             continue;
         };
         for a in r.attribution {
@@ -2941,14 +2946,15 @@ fn render_tilted(
                 attribution.push(a);
             }
         }
-        for e in r.tile_errors {
+        absences.band(&r.absent);
+        for e in r.tile_errors.into_iter().filter(|e| !r.absent.contains(e)) {
             if !tile_errors.contains(&e) {
                 tile_errors.push(e);
             }
         }
-        for id in r.partial {
-            if !partial.contains(&id) {
-                partial.push(id);
+        for (id, why) in r.partial {
+            if !partial.iter().any(|(had, _)| *had == id) {
+                partial.push((id, why));
             }
         }
         for id in r.pending_in_place {
@@ -2991,6 +2997,8 @@ fn render_tilted(
         }
     }
     let unplaced = if map.label_display.show_unplaced { placed.unplaced } else { Vec::new() };
+    let absent = absences.finish();
+    tile_errors.extend(absent.iter().cloned());
     Some(Rendered {
         pixmap: pm.into_pixmap(),
         labels: placed.labels,
@@ -2999,6 +3007,7 @@ fn render_tilted(
         tiles_pending,
         data_pending,
         tile_errors,
+        absent,
         partial,
         pending_in_place,
         recorded: None,
@@ -3455,7 +3464,8 @@ fn gpu_turned(
     let mut candidates = Vec::new();
     let (mut cmds, mut clips) = (Vec::new(), Vec::new());
     let (mut attribution, mut tiles_pending, mut tile_errors, mut clear) = (Vec::<String>::new(), false, Vec::<String>::new(), [0.0; 4]);
-    let (mut partial, mut pending_in_place) = (Vec::<u32>::new(), Vec::<u32>::new());
+    let (mut partial, mut pending_in_place) = (Vec::<(u32, String)>::new(), Vec::<u32>::new());
+    let mut absences = tile_errors::Bands::default();
     let mut plain = true;
     let last = bands.len().saturating_sub(1);
     for (i, b) in bands.iter().enumerate() {
@@ -3502,14 +3512,15 @@ fn gpu_turned(
                 attribution.push(a);
             }
         }
-        for e in scene.tile_errors {
+        absences.band(&scene.absent);
+        for e in scene.tile_errors.into_iter().filter(|e| !scene.absent.contains(e)) {
             if !tile_errors.contains(&e) {
                 tile_errors.push(e);
             }
         }
-        for id in scene.partial {
-            if !partial.contains(&id) {
-                partial.push(id);
+        for (id, why) in scene.partial {
+            if !partial.iter().any(|(had, _)| *had == id) {
+                partial.push((id, why));
             }
         }
         for id in scene.pending_in_place {
@@ -3555,6 +3566,8 @@ fn gpu_turned(
         clips.push(CmdClip { upright: true, ..CmdClip::ALL });
     }
     let unplaced = if map.label_display.show_unplaced { placed.unplaced } else { Vec::new() };
+    let absent = absences.finish();
+    tile_errors.extend(absent.iter().cloned());
     Some(GpuScene {
         clear,
         cmds,
@@ -3564,6 +3577,7 @@ fn gpu_turned(
         tiles_pending,
         data_pending,
         tile_errors,
+        absent,
         partial,
         pending_in_place,
         tilt,
@@ -5328,10 +5342,10 @@ fn render_frame(
                         Err(e) => {
                             let e = format!("{}: {e}", layer.name);
                             if !tile_out.errors.contains(&e) {
-                                tile_out.errors.push(e);
+                                tile_out.errors.push(e.clone());
                             }
-                            if !tile_out.partial.contains(&layer.id) {
-                                tile_out.partial.push(layer.id);
+                            if !tile_out.partial.iter().any(|(id, _)| *id == layer.id) {
+                                tile_out.partial.push((layer.id, e));
                             }
                         }
                     },
@@ -7146,7 +7160,8 @@ fn render_frame(
     }
     let attribution = tile_out.attribution;
     let tiles_pending = tile_out.pending;
-    let tile_errors: Vec<String> = tile_out.errors.into_iter().chain(tile_out.absent).collect();
+    let absent = tile_out.absent;
+    let tile_errors: Vec<String> = tile_out.errors.into_iter().chain(absent.iter().cloned()).collect();
     let partial = tile_out.partial;
     let pending_in_place = tile_out.pending_in_place;
     match backend {
@@ -7163,6 +7178,7 @@ fn render_frame(
                 tiles_pending,
                 data_pending,
                 tile_errors,
+                absent,
                 partial,
                 pending_in_place,
                 recorded,
@@ -7192,6 +7208,7 @@ fn render_frame(
                 tiles_pending,
                 data_pending,
                 tile_errors,
+                absent,
                 partial,
                 pending_in_place,
                 tilt: None,
@@ -9124,12 +9141,7 @@ fn render_exported(map: &mut Map, view: &View) -> Result<Rendered, String> {
     if let Some(l) = r.pending_in_place.first().and_then(|id| map.layers.iter().find(|l| l.id == *id)) {
         return Err(format!("{}: its tiles are still on their way: export again once the map has drawn it", l.name));
     }
-    if let Some(l) = r.partial.first().and_then(|id| map.layers.iter().find(|l| l.id == *id)) {
-        // Its own error, named by the layer, says why; else the general one.
-        let why = r.tile_errors.iter().find(|e| tile_errors::error_layer(map, e).0 == l.name).cloned();
-        let why = why.unwrap_or_else(|| {
-            format!("{}: drawn from less than the view needs (a coarser level, or tiles that couldn't be read)", l.name)
-        });
+    if let Some((_, why)) = r.partial.first() {
         return Err(format!("{why}, so the image isn't written"));
     }
     Ok(r)

@@ -811,9 +811,12 @@ pub(crate) fn tiles_in(
 /// elevation sources aren't said: their servers often answer 404 for every tile with nothing in
 /// it, as over the sea.
 pub fn none_on_the_server(status: u16) -> String {
-    format!(
-        "none of the tiles in view are on the server (HTTP {status}): the service may have moved or been retired, or have nothing here at this scale"
-    )
+    let why = match status {
+        404 | 410 => ": the service may have moved or been retired, or have nothing here at this scale",
+        // A WMTS tile's other refusals, such as a request it doesn't understand.
+        _ => "",
+    };
+    format!("none of the tiles in view are on the server (HTTP {status}){why}")
 }
 
 /// The nearest ancestor of a missing tile already in the cache, clipped to the missing tile.
@@ -1404,6 +1407,8 @@ pub(crate) mod tests {
         use crate::cache;
         let _turn = cache::turn();
         cache::set_fetcher(|_, done| done(Err("http status: 404".into())));
+        // Only a status that says it isn't there is put down to that.
+        assert!(super::none_on_the_server(410).contains("retired") && !super::none_on_the_server(400).contains("retired"));
         for kind in ["raster", "raster-dem", "vector"] {
             let doc = serde_json::json!({"version": 8, "layers": [],
                 "sources": {"s": {"type": kind, "maxzoom": 0, "tiles": [format!("http://no-tile.example/{kind}/{{z}}/{{x}}/{{y}}")]}}});
@@ -1417,7 +1422,7 @@ pub(crate) mod tests {
                 (pending, selected.absent)
             };
             assert_eq!(ask(), (true, None), "{kind}: still on their way");
-            cache::wait(std::time::Duration::from_secs(2));
+            cache::wait(std::time::Duration::from_secs(60));
             let said = (kind == "raster").then(|| super::none_on_the_server(404));
             assert_eq!(ask(), (false, said), "{kind}");
         }

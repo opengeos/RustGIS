@@ -31,8 +31,8 @@ pub(crate) struct TileOutput {
     /// again gives no more, so a frame with one is kept as any other (see `frame_cache`).
     pub absent: Vec<String>,
     /// Raster layers read in place drawn from less than the view needs (a coarser level, tiles
-    /// they couldn't read), by id: shown, with the error among `errors`; an export refuses them.
-    pub partial: Vec<u32>,
+    /// they couldn't read), by id, each with its error (also in `errors`): shown; an export refuses them.
+    pub partial: Vec<(u32, String)>,
     /// Raster layers read in place whose tiles are still on their way, by id.
     pub pending_in_place: Vec<u32>,
 }
@@ -1021,7 +1021,9 @@ pub(crate) mod tests {
                 .find_map(|p| url.strip_prefix(p))
                 .and_then(|p| p.split('/').nth(1)?.parse::<u32>().ok());
             let gone = ["https://tiles.test/gone/", "https://wmts.test/gone/"].iter().any(|p| url.starts_with(p));
-            if gone || column.is_some_and(|x| x % 2 == 1) {
+            // Under `deep/`, one with no tile above zoom 8.
+            let deep = url.strip_prefix("https://tiles.test/deep/").and_then(|p| p.split('/').next()?.parse::<u32>().ok());
+            if gone || deep.is_some_and(|z| z < 8) || column.is_some_and(|x| x % 2 == 1) {
                 done(Err("http status: 404".into()));
             } else if url.starts_with("https://tiles.test/red/") || url.starts_with("https://tiles.test/split/11/") || column.is_some() {
                 done(Ok(color(220, 20, 20)));
@@ -1834,6 +1836,30 @@ pub(crate) mod tests {
         let (said, reds) = says("edge");
         assert!(said.is_empty(), "{said:?}");
         assert!(reds > 0 && reds < 800, "some of its tiles are there: {reds}");
+    }
+
+    /// A tilted view, drawn in bands, says that a layer has no tile in view only when no band has
+    /// one: a far band past a layer's coverage, drawn at a lower zoom, says nothing of the view.
+    #[test]
+    fn a_tilted_view_says_a_layer_has_no_tile_only_of_all_its_bands() {
+        serve();
+        let camera = Camera { center: lonlat_to_merc(Coord::new(11.25, 50.0)), res: 300.0, bearing: 0.0, pitch: 65.0 };
+        let view = View { width: 300.0, height: 300.0, pixels_per_point: 1.0, camera, sky: false };
+        assert!(camera.tilt_bands(view.width, view.height).len() > 1, "drawn in bands");
+        let says = |kind: &str| {
+            let mut map = Map::new("Map");
+            map.basemap = rustgis_map::Basemap::Blank;
+            map.graticule = false;
+            map.tiles.push(TileLayer::new("Layer", TileKind::Raster, format!("https://tiles.test/{kind}/{{z}}/{{x}}/{{y}}.png")));
+            let cpu = crate::render_complete(&mut map, &view).unwrap().tile_errors;
+            let Some(RenderOutput::Gpu(scene)) = crate::render_backend(&mut map, &view, Backend::Gpu) else { panic!("a gpu scene") };
+            (cpu, scene.tile_errors)
+        };
+        let none = |e: &Vec<String>| matches!(&e[..], [e] if e.starts_with("Layer: none of the tiles in view"));
+        let (cpu, gpu) = says("gone");
+        assert!(none(&cpu) && none(&gpu), "{cpu:?} {gpu:?}");
+        let (cpu, gpu) = says("deep");
+        assert!(cpu.is_empty() && gpu.is_empty(), "{cpu:?} {gpu:?}");
     }
 
     /// What a PNG export of `tiles` (name, address) says.
