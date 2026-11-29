@@ -1141,7 +1141,7 @@ pub static TOOLS: &[ToolSpec] = &[
         id: "checkDem",
         name: "Check DEM",
         toolbox: "Analysis › Terrain",
-        summary: "Finds steps in an elevation model (seams, voids filled at another level, reservoir edges), as points with a summary; it changes nothing.",
+        summary: "Finds steps (seams, voids filled at another level, reservoir edges), spikes, pits and runs of values no elevation has in an elevation model, as points with a summary; it changes nothing.",
         params: &[
             P {
                 name: "input",
@@ -1167,6 +1167,38 @@ pub static TOOLS: &[ToolSpec] = &[
                 required: false,
                 default: "20",
                 help: "The least drop that is a step.",
+            },
+            P {
+                name: "spikeHeight",
+                label: "Spike Height",
+                kind: K::Number,
+                required: false,
+                default: "30",
+                help: "A cell this far above the median of its eight neighbours is a spike, this far below a pit.",
+            },
+            P {
+                name: "lowest",
+                label: "Lowest Elevation",
+                kind: K::Number,
+                required: false,
+                default: "-500",
+                help: "Values below this are out of range (a no-data such as -32768 or -9999 the file doesn't declare).",
+            },
+            P {
+                name: "highest",
+                label: "Highest Elevation",
+                kind: K::Number,
+                required: false,
+                default: "9000",
+                help: "Values above this are out of range.",
+            },
+            P {
+                name: "runLength",
+                label: "Flat Run Length",
+                kind: K::Number,
+                required: false,
+                default: "100",
+                help: "A run of this many cells along a row holding the band's lowest or highest value is a flat run: an undeclared no-data, or water held level at the edge of the range.",
             },
             P { name: "output", label: "Output Name", kind: K::Text, required: false, default: "", help: "Output point layer name." },
         ],
@@ -1513,7 +1545,7 @@ fn vector_to_pmtiles(inp: &dyn Inputs, p: &Json) -> Result<ToolResult, String> {
     let default_name = ds.name.rsplit(['/', '\\']).find(|name| !name.is_empty()).unwrap_or("output");
     let file_name = if output.is_empty() { format!("{default_name}.pmtiles") } else { output.to_string() };
     let selected = inp.selection(s(p, "input"));
-    let (bytes, messages) = inp.vector_to_pmtiles(ds, selected, min_zoom, max_zoom, source_layer)?;
+    let (bytes, messages) = inp.vector_to_pmtiles(ds, selected, min_zoom, max_zoom, source_layer, &file_name)?;
     Ok(ToolResult { losses: Vec::new(), output: Output::File { file_name, bytes }, messages })
 }
 
@@ -1523,7 +1555,7 @@ fn raster_to_pmtiles(inp: &dyn Inputs, p: &Json) -> Result<ToolResult, String> {
     let output = s(p, "output").trim();
     let default_name = name.rsplit(['/', '\\']).find(|part| !part.is_empty()).unwrap_or("output");
     let file_name = if output.is_empty() { format!("{default_name}.pmtiles") } else { output.to_string() };
-    let bytes = inp.raster_to_pmtiles(name, min_zoom, max_zoom)?;
+    let bytes = inp.raster_to_pmtiles(name, min_zoom, max_zoom, &file_name)?;
     Ok(ToolResult { losses: Vec::new(), output: Output::File { file_name, bytes }, messages: vec![] })
 }
 

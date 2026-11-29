@@ -7962,6 +7962,56 @@ fn shaded_relief_keeps_its_aerial_perspective() {
     assert_eq!(serde_json::to_value(&fixture).unwrap()["requires"], json!(["shaded-relief-aerial"]));
 }
 
+/// Shaded Relief's terrain type (#3142) is set, kept when left out, refused by name outside −1 to 1
+/// (never brought into it), saved only when set, and back when the project is opened again; null
+/// or 0 lights as before again, which saves nothing new.
+#[test]
+fn shaded_relief_keeps_its_terrain_type() {
+    let mut s = with_raster();
+    let terrain = |s: &Session| match s.map().layers.iter().find_map(|l| l.raster.as_ref()).map(|r| &r.style.renderer) {
+        Some(rustgis_map::RasterRenderer::ShadedRelief { terrain_type, .. }) => *terrain_type,
+        other => panic!("{other:?}"),
+    };
+    let saved = |s: &mut Session| s.project.saved_text(None).unwrap().0;
+    s.run("raster.symbology", &json!({"type": "shadedRelief", "shadow": 0.8})).unwrap();
+    assert_eq!(terrain(&s), 0.0);
+    assert!(!saved(&mut s).contains("\"terrain_type\":"), "none saves nothing new");
+    s.run("raster.symbology", &json!({"type": "shadedRelief", "terrain": -0.6})).unwrap();
+    s.run("raster.symbology", &json!({"type": "shadedRelief", "azimuth": 200})).unwrap();
+    assert_eq!(terrain(&s), -0.6, "left out, kept");
+    for refused in [json!(-1.5), json!(1.01), json!("hills"), json!(true)] {
+        let e = s.run("raster.symbology", &json!({"type": "shadedRelief", "terrain": refused})).unwrap_err();
+        assert!(e.contains("\"terrain\"") && e.contains("-1 to 1"), "{refused}: {e}");
+        assert_eq!(terrain(&s), -0.6, "{refused}: refused, nothing changed");
+    }
+    s.run("raster.symbology", &json!({"type": "shadedRelief", "terrain": "1"})).unwrap();
+    assert_eq!(terrain(&s), 1.0, "a numeric string is its number");
+    let text = saved(&mut s);
+    assert!(text.contains("\"terrain_type\":1.0") && text.contains("shaded-relief-terrain-type"), "saved, and required by name");
+    let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos());
+    let dir = std::env::temp_dir().join(format!("rustgis-terrain-type-{}-{nanos}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("terrain.rgis");
+    s.run("project.saveAs", &json!({"path": path.display().to_string()})).unwrap();
+    let mut t = Session::new(Project::default());
+    t.run("project.open", &json!({"path": path.display().to_string()})).unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+    assert_eq!(terrain(&t), 1.0, "back when opened");
+    for none in [json!(null), json!(0)] {
+        s.run("raster.symbology", &json!({"type": "shadedRelief", "terrain": 0.3})).unwrap();
+        s.run("raster.symbology", &json!({"type": "shadedRelief", "terrain": none})).unwrap();
+        assert_eq!(terrain(&s), 0.0, "{none}: none");
+    }
+    s.run("raster.symbology", &json!({"type": "shadedRelief", "terrain": 0.3})).unwrap();
+    s.run("edit.undo", &json!({})).unwrap();
+    assert_eq!(terrain(&s), 0.0, "undone");
+    assert!(!saved(&mut s).contains("\"terrain_type\":"), "none saves nothing new");
+    // The fixture reads back as saved, requiring what it sets by name.
+    let fixture = Project::from_json(include_str!("../../../schema/fixtures/shaded_relief_terrain_type.rgis")).unwrap();
+    assert_eq!(terrain(&Session::new(fixture.clone())), 0.6);
+    assert_eq!(serde_json::to_value(&fixture).unwrap()["requires"], json!(["shaded-relief-terrain-type"]));
+}
+
 /// Shaded Relief's rock on steep slopes (#1913): an object turns it on, its missing keys from the
 /// current rock or the defaults; kept when left out; `false` removes it; a `from` not below `to`
 /// or a bad colour is refused; saved with the project only when set.
@@ -9633,8 +9683,8 @@ fn converting_labels_along_lines_says_what_they_lose() {
 
 /// A point label class tries the other places round its point when told to (#1011): alone it keeps
 /// the position, junk is refused (in it or in the position) and so is turning it on for lines at a
-/// position off them and for polygons, it undoes, the project keeps it, and turning it on or off
-/// while the labels are locked locks them again (the places they took no longer stand).
+/// position off them, it undoes, the project keeps it, and turning it on or off while the labels
+/// are locked locks them again (the places they took no longer stand).
 #[test]
 fn labels_take_other_positions_round_points() {
     use crate::render::View;
@@ -9660,12 +9710,11 @@ fn labels_take_other_positions_round_points() {
     assert!(!class(&s).0);
     s.run("labels.placement", &json!({"layer": "Cities", "position": null, "otherPositions": false})).unwrap();
     assert_eq!(class(&s), (false, placement), "null is no position");
-    // Only a point's label goes round it: on is refused for a line off its line (along it, see
-    // labels_take_other_positions_along_lines) and for polygons, off taken anywhere.
-    for layer in ["Rivers", "Countries"] {
-        assert!(s.run("labels.placement", &json!({"layer": layer, "otherPositions": true})).is_err(), "{layer}");
-        s.run("labels.placement", &json!({"layer": layer, "otherPositions": false})).unwrap();
-    }
+    // On is refused for a line off its line (along it, see
+    // labels_take_other_positions_along_lines; polygons, labels_take_other_positions_in_polygons),
+    // off taken anywhere.
+    assert!(s.run("labels.placement", &json!({"layer": "Rivers", "otherPositions": true})).is_err());
+    s.run("labels.placement", &json!({"layer": "Rivers", "otherPositions": false})).unwrap();
     s.run("labels.placement", &json!({"layer": "Cities", "otherPositions": true})).unwrap();
     let text = serde_json::to_string(&s.project).unwrap();
     assert!(Session::new(serde_json::from_str(&text).unwrap()).map().layer_by_name("Cities").unwrap().labels.default.other_positions);
@@ -9681,6 +9730,52 @@ fn labels_take_other_positions_round_points() {
     assert!(s.map().label_lock.is_some());
     s.run("labels.placement", &json!({"layer": "Cities", "otherPositions": true})).unwrap();
     assert!(s.map().label_lock.is_none(), "turned on: locked again");
+}
+
+/// A polygon label class tries its pole of inaccessibility when told to (#3268): at any position
+/// but curved, and without a guide. A refusal changes nothing, it undoes, the project keeps it, and
+/// turning it on or off locks the labels again.
+#[test]
+fn labels_take_other_positions_in_polygons() {
+    use crate::render::View;
+    let mut s = world();
+    let id = s.map().layer_by_name("Countries").unwrap().id;
+    let on = |s: &Session| s.map().layer(id).unwrap().labels.default.other_positions;
+    assert!(!on(&s));
+    s.run("labels.placement", &json!({"layer": id, "otherPositions": true})).unwrap();
+    assert!(on(&s));
+    s.run("edit.undo", &json!({})).unwrap();
+    assert!(!on(&s), "undoes");
+    for position in ["center", "above", "parallel"] {
+        s.run("labels.placement", &json!({"layer": id, "position": position, "otherPositions": true})).unwrap();
+        s.run("labels.placement", &json!({"layer": id, "otherPositions": false})).unwrap();
+    }
+    s.run("labels.placement", &json!({"layer": id, "position": "auto"})).unwrap();
+    assert!(s.run("labels.placement", &json!({"layer": id, "position": "curved", "otherPositions": true})).is_err());
+    let guide = json!({"layer": "Rivers"});
+    assert!(s.run("labels.placement", &json!({"layer": id, "guide": guide, "otherPositions": true})).is_err());
+    let class = &s.map().layer(id).unwrap().labels.default;
+    assert!(!class.other_positions && class.guide.is_none() && class.placement == rustgis_map::LabelPlacement::Auto, "nothing changes");
+    for position in ["curved", "auto"] {
+        s.run("labels.placement", &json!({"layer": id, "position": position, "otherPositions": false})).unwrap();
+    }
+    s.run("labels.placement", &json!({"layer": id, "otherPositions": true})).unwrap();
+    let text = serde_json::to_string(&s.project).unwrap();
+    assert!(on(&Session::new(serde_json::from_str(&text).unwrap())));
+    s.run("labels.enable", &json!({"layer": id, "on": true})).unwrap();
+    let v = View { width: 800.0, height: 600.0, pixels_per_point: 1.0, camera: s.map().camera, sky: false };
+    // A repeat does nothing on a polygon, so it keeps the lock.
+    s.run("labels.lock", &json!({"on": true})).unwrap();
+    crate::render::render(s.map_mut(), &v).unwrap();
+    s.run("labels.placement", &json!({"layer": id, "repeat": 144})).unwrap();
+    assert!(s.map().label_lock.is_some(), "a repeat moves no polygon label");
+    for turn in [false, true] {
+        s.run("labels.lock", &json!({"on": true})).unwrap();
+        crate::render::render(s.map_mut(), &v).unwrap();
+        assert!(s.map().label_lock.is_some());
+        s.run("labels.placement", &json!({"layer": id, "otherPositions": turn})).unwrap();
+        assert!(s.map().label_lock.is_none(), "turned {turn}: locked again");
+    }
 }
 
 /// A line label class tries other places along its line when told to (#1187): only placed parallel
@@ -9723,9 +9818,6 @@ fn labels_take_other_positions_along_lines() {
     for bad in [json!("yes"), json!(1), Value::Null] {
         assert!(s.run("labels.placement", &json!({"layer": "Rivers", "otherPositions": bad})).is_err(), "{bad}");
     }
-    // Polygons have no such places, even placed parallel.
-    assert!(s.run("labels.placement", &json!({"layer": "Countries", "position": "parallel", "otherPositions": true})).is_err());
-    s.run("labels.placement", &json!({"layer": "Countries", "otherPositions": false})).unwrap();
     // Judged in the class named, not in Default; a class that isn't there is refused.
     s.run("labels.placement", &json!({"layer": "Rivers", "position": "above", "otherPositions": false})).unwrap();
     s.run("labels.class.add", &json!({"layer": "Rivers", "name": "Big"})).unwrap();
@@ -12453,7 +12545,7 @@ fn layer_class_style_edits_one_class() {
         let rustgis_map::Renderer::Unique { classes, .. } = &r else { panic!("unique renderer expected") };
         let i = classes.iter().position(|(k, _)| *k == value).unwrap();
         let row = r.class_order().into_iter().position(|o| o == i).unwrap();
-        r.legend().into_iter().nth(row).unwrap()
+        r.class_entries().into_iter().nth(row).unwrap()
     };
     let r = s.run("layer.classStyle", &json!({"layer": "Countries", "value": value, "color": "#123456", "label": "Rich"})).unwrap();
     assert_eq!(r["label"], "Rich");

@@ -28,6 +28,7 @@ mod grid;
 mod legend;
 mod losses;
 mod north;
+mod profile;
 mod scale_bar;
 mod section;
 mod swatch;
@@ -43,6 +44,7 @@ pub use grid::*;
 pub use legend::*;
 pub use losses::*;
 use north::*;
+pub use profile::*;
 pub use scale_bar::*;
 pub use section::*;
 use swatch::*;
@@ -694,7 +696,7 @@ fn draw_page(
                     None => placeholder(&mut pm, r, "Chart", ppp),
                 }
             }
-            // What it reads and draws comes in its own steps (#2863 parts 2b to 2d).
+            // Its curve comes in its own step (#2863 part 2d); what it reads is said meanwhile.
             ElementKind::Profile(_) => placeholder(&mut pm, r, "Profile", ppp),
             ElementKind::Rectangle { fill, outline, width, radius, dash } => {
                 // Square corners filled as before, so an existing layout draws to the same pixels.
