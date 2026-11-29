@@ -136,7 +136,8 @@ pub(super) fn legend_layers(app: &mut RustGisApp, ui: &mut Ui, layout: &Layout, 
         let kept: Vec<String> = exclude.iter().filter(|x| on_map(x)).cloned().collect();
         // The same for the names ordered that aren't listed here.
         let unlisted: Vec<&String> = layer_order.iter().filter(|x| on_map(x) && !names.iter().any(|n| n.eq_ignore_ascii_case(x))).collect();
-        if !names.is_empty() {
+        // With none to list, still there to drop the legend's own order.
+        if !names.is_empty() || !layer_order.is_empty() {
             ui.add_space(4.0);
             let open = !exclude.is_empty() || !layer_order.is_empty();
             egui::CollapsingHeader::new(tl!("Layers")).id_salt(("legend_layers", id)).default_open(open).show(ui, |ui| {
@@ -144,32 +145,37 @@ pub(super) fn legend_layers(app: &mut RustGisApp, ui: &mut Ui, layout: &Layout, 
                 // The place a row moves with, up or down.
                 let mut swap = None;
                 for (i, n) in names.iter().enumerate() {
-                    // The arrows on the right, the name in what they leave.
-                    let row = vec2(ui.available_width(), ui.spacing().interact_size.y);
-                    ui.allocate_ui_with_layout(row, egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        // Named for its layer, so each row's arrows tell apart to a screen reader.
-                        let arrow = |ui: &mut Ui, glyph: &str, on: bool, hover: &str, label: String| {
-                            let r = ui.add_enabled(on, egui::Button::new(glyph).small());
-                            r.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, on, &label));
-                            r.on_hover_text(hover).clicked()
-                        };
-                        let args = [("name", n.as_str())];
-                        if arrow(ui, "▼", i + 1 < names.len(), tl!("Move down"), crate::i18n::fmt("Move {name} down", &args)) {
-                            swap = Some((i, i + 1));
-                        }
-                        if arrow(ui, "▲", i > 0, tl!("Move up"), crate::i18n::fmt("Move {name} up", &args)) {
-                            swap = Some((i - 1, i));
-                        }
-                        ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
-                            ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Truncate);
-                            let mut listed = !left_out(n);
-                            if ui.checkbox(&mut listed, n.as_str()).on_hover_text(tl!("List this layer in the legend")).changed() {
-                                let mut next: Vec<&String> = kept.iter().filter(|x| !x.eq_ignore_ascii_case(n)).collect();
-                                if !listed {
-                                    next.push(n);
-                                }
-                                update(app, json!({"exclude": next}));
+                    // Ids from the layer, not the row's place (`push_id` would mix it in), so the
+                    // keyboard's focus moves with its layer.
+                    let row_id = ui.make_persistent_id(n.to_ascii_lowercase());
+                    ui.scope_builder(egui::UiBuilder::new().scope_id(row_id), |ui| {
+                        // The arrows on the right, the name in what they leave.
+                        let row = vec2(ui.available_width(), ui.spacing().interact_size.y);
+                        ui.allocate_ui_with_layout(row, egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            // Named for its layer, so each row's arrows tell apart to a screen reader.
+                            let arrow = |ui: &mut Ui, glyph: &str, on: bool, hover: &str, label: String| {
+                                let r = ui.add_enabled(on, egui::Button::new(glyph).small());
+                                r.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, on, &label));
+                                r.on_hover_text(hover).clicked()
+                            };
+                            let args = [("name", n.as_str())];
+                            if arrow(ui, "▼", i + 1 < names.len(), tl!("Move down"), crate::i18n::fmt("Move {name} down", &args)) {
+                                swap = Some((i, i + 1));
                             }
+                            if arrow(ui, "▲", i > 0, tl!("Move up"), crate::i18n::fmt("Move {name} up", &args)) {
+                                swap = Some((i - 1, i));
+                            }
+                            ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                                ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Truncate);
+                                let mut listed = !left_out(n);
+                                if ui.checkbox(&mut listed, n.as_str()).on_hover_text(tl!("List this layer in the legend")).changed() {
+                                    let mut next: Vec<&String> = kept.iter().filter(|x| !x.eq_ignore_ascii_case(n)).collect();
+                                    if !listed {
+                                        next.push(n);
+                                    }
+                                    update(app, json!({"exclude": next}));
+                                }
+                            });
                         });
                     });
                 }

@@ -2262,6 +2262,16 @@ fn a_legends_layers_are_moved_in_the_format_pane() {
     assert!(order(&h).is_empty());
     assert_eq!(listed(&h), drawn);
     assert!(h.query_by_label("Map order").is_none(), "and its button gone");
+    // The keyboard's focus goes with the layer it moves: Enter twice moves it two places.
+    h.get_by_label(&format!("Move {} up", drawn[last])).focus();
+    h.run_steps(2);
+    for _ in 0..2 {
+        h.key_press(egui::Key::Enter);
+        h.run_steps(3);
+    }
+    let mut twice = drawn.clone();
+    twice[last - 2..].rotate_right(1);
+    assert_eq!(order(&h), twice);
 }
 
 /// An order made before opens the section in it; a layer it doesn't name follows those it
@@ -2304,6 +2314,42 @@ fn a_legends_layers_section_opens_in_the_legends_order() {
     };
     assert_eq!(ordered.last().map(String::as_str), Some("Cities"), "{ordered:?}");
     assert!(ordered.iter().position(|n| n == "Rivers") == Some(1), "{ordered:?}");
+}
+
+/// An order of its own can be dropped in the pane though no layer it names is listed there.
+#[test]
+fn a_legend_listing_no_layer_still_goes_back_to_the_maps_order() {
+    use egui_kittest::kittest::Queryable;
+    use rustgis_engine::map::layout::ElementKind;
+    let mut app = RustGisApp::with_sample();
+    app.run("layout.new", json!({"name": "Legend"})).unwrap();
+    let li = app.session.active_layout.unwrap();
+    let legend = app.session.project.layouts[li].elements.iter().find(|e| matches!(e.kind, ElementKind::Legend { .. })).unwrap().id;
+    app.run("layout.update", json!({"element": legend, "layerOrder": ["Rivers"]})).unwrap();
+    for l in &mut app.session.map_mut().layers {
+        l.graphics = true;
+    }
+    app.layout.selected = Some(legend);
+    let mut fonts = false;
+    let mut h = egui_kittest::Harness::builder().with_size(vec2(1200.0, 1400.0)).build_ui_state(
+        move |ui, app: &mut RustGisApp| {
+            if !fonts {
+                crate::theme::install_fonts(ui.ctx(), &[], None);
+                fonts = true;
+                return;
+            }
+            with_format(app, ui);
+        },
+        app,
+    );
+    h.run_steps(3);
+    h.get_by_label("Map order").click();
+    h.run_steps(3);
+    match &h.state().session.project.layouts[li].element(legend).unwrap().kind {
+        ElementKind::Legend { layer_order, .. } => assert!(layer_order.is_empty(), "{layer_order:?}"),
+        _ => panic!("a legend"),
+    }
+    assert!(h.query_by_label("Layers").is_none(), "nothing left to list");
 }
 
 /// A legend's Fit and Layer names in the Format pane: shown at their defaults on opening and
