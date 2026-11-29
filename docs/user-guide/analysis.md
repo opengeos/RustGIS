@@ -2532,10 +2532,12 @@ between the `lowPercent` and `highPercent` percentiles of its cells (defaults 0.
 written as a 32-bit raster on the model's grid, to draw in grey, multiply with a hillshade or
 classify. The model's mean is removed and its edges are mirrored 64 cells out before the filter,
 so one edge doesn't bleed onto the other. Cells are measured in metres, a geographic model at its
-middle's latitude, as the hillshade does. A cell with no value stays without one; the texture
-around it takes it as level ground at the model's mean, and the tool says how many there are. It
-holds two working grids of 16 bytes for each cell of the model and its margins. On the desktop it
-runs in the background with progress and Cancel.
+middle's latitude, as the hillshade does, and the tool says so. A cell with no value stays without
+one; the texture around it takes it as level ground at the model's mean, and the tool says how many
+there are. A no-data value near Float32's limit that the model doesn't declare overflows the
+texture and is refused: set it as the file's no-data value first. It holds two working grids of
+16 bytes for each cell of the model and its margins. On the desktop it runs in the background with
+progress and Cancel.
 
 ## Zonal statistics and polygon clipping
 

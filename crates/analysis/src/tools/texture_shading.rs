@@ -61,6 +61,13 @@ pub(super) fn run_on(inp: &dyn Inputs, p: &Json, threads: Option<usize>) -> Resu
             "{holes} cell(s) with no value stay without one; the texture around them takes them at the model's mean elevation, as level ground"
         ));
     }
+    if r.crs.is_geographic() {
+        let (cx, cy) = r.cell_size_m();
+        messages.push(format!(
+            "'{name}' is in degrees: its cells are measured as {cx:.1} m × {cy:.1} m, at its middle latitude ({:.2}°), so the texture's scale drifts a little toward its north and south edges",
+            r.extent().center().y
+        ));
+    }
     let name = out.name.clone();
     Ok(ToolResult {
         losses: Vec::new(),
@@ -134,6 +141,21 @@ mod tests {
         assert!(said.iter().any(|s| s.starts_with("3 cell(s) with no value")), "{said:?}");
         let (flat, said) = shade(&dem(20, 20, |_, _| 812.0), serde_json::json!({}));
         assert!(flat.bands[0].data.iter().all(|v| *v == 0.5) && said[0].contains("is flat"), "{said:?}");
+    }
+
+    /// A model in degrees is measured at its middle latitude, and the message says so.
+    #[test]
+    fn a_model_in_degrees_says_where_its_cells_are_measured() {
+        let values = dem(40, 20, ridges).bands.remove(0).data;
+        let transform = GeoTransform { origin_x: -44.0, origin_y: -19.99, pixel_width: 0.001, pixel_height: -0.001 };
+        let r = Raster::new("dem", 40, 20, vec![values], transform, Crs::Epsg(4326), None, ColorHint::Gray, "Float32").unwrap();
+        let (_, said) = shade(&r, serde_json::json!({}));
+        assert!(
+            said.iter().any(|s| s
+                == "'dem' is in degrees: its cells are measured as 104.6 m × 110.6 m, at its middle latitude (-20.00°), so the texture's scale drifts a little toward its north and south edges"),
+            "{said:?}"
+        );
+        assert!(!shade(&dem(40, 20, ridges), serde_json::json!({})).1.iter().any(|s| s.contains("in degrees")));
     }
 
     #[test]
