@@ -29,9 +29,11 @@ fn growth(run: impl FnOnce()) -> usize {
     peak_bytes().saturating_sub(before)
 }
 
-/// The CSV notices, counted before a file is written, then each format; the last three need the
-/// layer whole in the other system.
-const CASES: [&str; 9] = ["notices", "geojson", "csv", "kml", "kmz", "gpx", "shp", "parquet", "fgb"];
+/// The CSV notices, counted before a file is written, then each format; the three after them need
+/// the layer whole in the other system. The last write a layer of one feature, whose text alone is
+/// as large, and count what KML loses of it.
+const CASES: [&str; 13] =
+    ["notices", "geojson", "csv", "kml", "kmz", "gpx", "shp", "parquet", "fgb", "value geojson", "value csv", "value kml", "value notices"];
 
 /// The environment variable naming the one case a process of this test measures.
 const CASE: &str = "PROJECTED_DOWNLOAD_CASE";
@@ -58,27 +60,33 @@ fn a_limited_write_in_another_system_makes_no_copy_of_the_layer() {
 
 fn measure(case: &str) {
     let mut ds = Dataset::new("held", GeometryType::Point, vec![Field::new("note", FieldType::Text)]);
-    for i in 0..ROWS {
-        ds.push(Some(Geometry::Point(Coord::new(2.0 + (i % 100) as f64 * 0.01, 48.0))), vec![Value::Text("x".repeat(TEXT))]);
+    let one = case.strip_prefix("value ");
+    let (rows, text) = if one.is_some() { (1, ROWS * TEXT) } else { (ROWS, TEXT) };
+    for i in 0..rows {
+        ds.push(Some(Geometry::Point(Coord::new(2.0 + (i % 100) as f64 * 0.01, 48.0))), vec![Value::Text("x".repeat(text))]);
     }
     ds.hold_in(Crs::from_epsg(32631).unwrap()).unwrap();
     let held = ds.features.held_bytes();
-    assert!(held > 48 << 20, "{held}");
+    assert!(held > 40 << 20, "{held}");
+    let format = one.unwrap_or(case);
+    let notices = format == "notices";
     let whole = matches!(case, "shp" | "parquet" | "fgb");
     let (mut said, mut passed) = (None, false);
     let grew = growth(|| {
-        if case == "notices" {
-            rustgis_data::io::export_losses_notes_in(&ds, "csv", None, "t", Crs::LonLat).unwrap();
+        if notices {
+            let ext = if one.is_some() { "kml" } else { "csv" };
+            rustgis_data::io::export_losses_notes_in(&ds, ext, None, "t", Crs::LonLat).unwrap();
             return;
         }
         let crs = if case == "shp" { Crs::from_epsg(32632).unwrap() } else { Crs::LonLat };
         let limit = Limit::new(ROOM);
-        said = rustgis_data::io::write_bytes_noted_within(&ds, case, crs, "t", &limit).err().map(|e| e.to_string());
+        said = rustgis_data::io::write_bytes_noted_within(&ds, format, crs, "t", &limit).err().map(|e| e.to_string());
         passed = limit.passed();
     });
     eprintln!("{case}: the peak grew {:.3} of the layer ({} KiB of {} KiB)", grew as f64 / held as f64, grew >> 10, held >> 10);
     assert!(grew < held / 4, "{case}: the peak grew {} MiB, the layer holding {} MiB", grew >> 20, held >> 20);
-    assert_eq!(passed, !whole && case != "notices", "{case}: {said:?}");
+    assert_eq!(said.is_some(), !notices, "{case}: an over-limit write is refused");
+    assert_eq!(passed, !whole && !notices, "{case}: {said:?}");
     if whole {
         let e = said.unwrap_or_else(|| panic!("{case}: not refused"));
         assert!(e.contains("held: writing it in") && e.contains("Make Layer From Selected Features"), "{case}: {e}");

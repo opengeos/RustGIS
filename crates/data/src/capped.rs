@@ -54,7 +54,7 @@ impl Limit {
 
     /// Refuses, and notes the limit passed, when files that come to `bytes` can't be held: for a
     /// writer to ask before it builds a large piece of them that would then be refused.
-    pub(crate) fn fits(&self, bytes: usize) -> Result<()> {
+    pub fn fits(&self, bytes: usize) -> Result<()> {
         if bytes <= self.max {
             return Ok(());
         }

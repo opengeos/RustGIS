@@ -1263,7 +1263,10 @@ impl Dataset {
         let mut unplaced = 0usize;
         for (i, f) in out.features.iter_mut().enumerate() {
             stop_when_asked(i)?;
-            unplaced += usize::from(leave_out_of_lonlat(f, &to));
+            if let Some(g) = f.geometry.take() {
+                f.geometry = lonlat_or_left_out(&g, &to);
+                unplaced += usize::from(f.geometry.is_none());
+            }
         }
         Ok((Cow::Owned(out), unplaced))
     }
@@ -1602,13 +1605,10 @@ fn edit_into_own(to: &raster::Reprojection, g: &Geometry, held: &HeldPlaces) -> 
     if clamped { None } else { convert_keeping_missing(to, g, held) }
 }
 
-/// Converts `f`'s geometry to longitude/latitude with `to`, or leaves it out when a place of it
-/// can't be given there, returning whether it did: what [`Dataset::in_lonlat_leaving_out`] does
-/// to each feature.
-fn leave_out_of_lonlat(f: &mut Feature, to: &raster::Reprojection) -> bool {
-    let Some(g) = f.geometry.take() else { return false };
-    f.geometry = convert_keeping_missing(to, &g, &HeldPlaces::default());
-    f.geometry.is_none()
+/// `g` in longitude/latitude by `to`, or `None` when a place of it can't be given there: what
+/// [`Dataset::in_lonlat_leaving_out`] makes of each feature's geometry.
+fn lonlat_or_left_out(g: &Geometry, to: &raster::Reprojection) -> Option<Geometry> {
+    convert_keeping_missing(to, g, &HeldPlaces::default())
 }
 
 /// `g` converted, its missing coordinates (NaN, infinite) kept as they are and a held place

@@ -299,7 +299,8 @@ pub struct NewArchive {
 /// first 16 KB. Tiles given twice keep the last.
 pub fn write(tiles: Vec<(u8, u32, u32, Vec<u8>)>, a: &NewArchive) -> Result<Vec<u8>, String> {
     // Metadata that can't be written is said before anything about the tiles.
-    metadata_bytes(a)?;
+    let limit = Limit::none();
+    let meta = metadata_bytes(a, &limit, 0)?;
     if let Some((z, x, y, _)) = tiles.iter().find(|(z, x, y, _)| !is_address(*z, *x, *y)) {
         return Err(not_a_tile(*z, *x, *y));
     }
@@ -313,13 +314,12 @@ pub fn write(tiles: Vec<(u8, u32, u32, Vec<u8>)>, a: &NewArchive) -> Result<Vec<
             _ => unique.push(t),
         }
     }
-    let limit = Limit::none();
     let mut archive = Builder::new(&limit);
     // Each tile's bytes are given back as soon as the archive holds them.
     for (_, (z, x, y, bytes)) in unique {
         archive.push(z, x, y, &bytes)?;
     }
-    archive.finish(a)
+    archive.finish_with(meta, a)
 }
 
 /// Whether there is a tile at this address: one outside its zoom would take the id of another
@@ -332,16 +332,33 @@ fn not_a_tile(z: u8, x: u32, y: u32) -> String {
     format!("{z}/{x}/{y} isn't a tile (zoom 0–30, x and y below 2^zoom)")
 }
 
-/// `a`'s metadata as the archive holds it.
-fn metadata_bytes(a: &NewArchive) -> Result<Vec<u8>, String> {
+/// How many bytes were written to it.
+struct Length(usize);
+
+impl std::io::Write for Length {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.0 = self.0.saturating_add(bytes.len());
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// `a`'s metadata as the archive holds it: measured before it is made, and refused when it and the
+/// `data` bytes of tiles come to more than `limit`, or it alone to more than a reader takes.
+fn metadata_bytes(a: &NewArchive, limit: &Limit, data: usize) -> Result<Vec<u8>, String> {
     if !a.metadata.is_object() {
         return Err("PMTiles metadata must be a JSON object".into());
     }
-    let meta = serde_json::to_vec(&a.metadata).map_err(|e| e.to_string())?;
-    if meta.len() > MAX_BYTES {
+    let mut length = Length(0);
+    serde_json::to_writer(&mut length, &a.metadata).map_err(|e| e.to_string())?;
+    if length.0 > MAX_BYTES {
         return Err("PMTiles metadata exceeds the 16 MiB limit".into());
     }
-    Ok(meta)
+    limit.fits(data.saturating_add(length.0)).map_err(|e| e.to_string())?;
+    serde_json::to_vec(&a.metadata).map_err(|e| e.to_string())
 }
 
 /// An archive made a tile at a time, in the order of their ids ([`tile_id`]), as [`write`] makes
@@ -350,6 +367,7 @@ fn metadata_bytes(a: &NewArchive) -> Result<Vec<u8>, String> {
 pub struct Builder<'a> {
     /// The tile data so far; the header and directories go before it at the end.
     data: Buffer<'a>,
+    limit: &'a Limit,
     entries: Vec<Entry>,
     /// Where each tile stored lies in the data (offset, length), by the hash of its bytes.
     stored: HashMap<u64, Vec<(u64, u64)>>,
@@ -365,6 +383,7 @@ impl<'a> Builder<'a> {
     pub fn new(limit: &'a Limit) -> Self {
         Builder {
             data: limit.buffer(),
+            limit,
             entries: Vec::new(),
             stored: HashMap::new(),
             hasher: RandomState::new(),
@@ -421,8 +440,13 @@ impl<'a> Builder<'a> {
 
     /// The archive of the tiles added, said of as `a` says. Refused when its header and
     /// directories, with the data, pass the limit.
-    pub fn finish(mut self, a: &NewArchive) -> Result<Vec<u8>, String> {
-        let meta = metadata_bytes(a)?;
+    pub fn finish(self, a: &NewArchive) -> Result<Vec<u8>, String> {
+        let meta = metadata_bytes(a, self.limit, self.data.written().len())?;
+        self.finish_with(meta, a)
+    }
+
+    /// [`Builder::finish`] with `a`'s metadata as [`metadata_bytes`] gave it.
+    fn finish_with(mut self, meta: Vec<u8>, a: &NewArchive) -> Result<Vec<u8>, String> {
         let Some((min_zoom, max_zoom)) = self.zooms else { return Err("an archive needs at least one tile".into()) };
         let entries = std::mem::take(&mut self.entries);
         let addressed: u64 = entries.iter().map(|e| e.run_length).sum();
@@ -481,6 +505,9 @@ impl<'a> Builder<'a> {
         h.push(min_zoom);
         h.extend_from_slice(&e7((w + e) / 2.0, 180.0));
         h.extend_from_slice(&e7((so + n) / 2.0, 90.0));
+        // Refused before the parts are put together, not once they are.
+        let parts = [self.data.written().len(), root.len(), meta.len(), leaves.len()];
+        self.limit.fits(parts.into_iter().fold(h.len(), usize::saturating_add)).map_err(|e| e.to_string())?;
         let mut head = h;
         for part in [root, meta, leaves] {
             head.extend_from_slice(&part);
