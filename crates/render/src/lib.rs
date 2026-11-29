@@ -6715,8 +6715,12 @@ fn render_frame(
                             if tries && !own && first.is_none() {
                                 continue;
                             }
-                            if tries && point.is_none() {
-                                anchor = first.map(|(x, y)| (f64::from(x), f64::from(y)));
+                            // A callout's line goes back to the place inside when the label point
+                            // isn't in view.
+                            if let Some((fx, fy)) = first
+                                && !(point.is_some() && in_view((x as f32, y as f32)))
+                            {
+                                anchor = Some((f64::from(fx), f64::from(fy)));
                             }
                             // The first place and the label point on the map, while the lock is
                             // taken (never from a tilted view), for it to keep.

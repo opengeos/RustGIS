@@ -530,18 +530,28 @@ fn a_visible_parts_label_with_its_place_taken_is_left_out() {
     assert!(near(unplaced[0], here), "{unplaced:?} {here:?}");
 }
 
-/// A callout moved off a crowded place draws its line back to that place.
+/// A callout moved off a crowded place draws its line back to that place, with the label point far
+/// out of view or just past the edge, and with Lock on.
 #[test]
 fn a_visible_parts_callout_points_back_to_its_place() {
-    let (mut m, id) = map(Geometry::Polygon(vec![big()]), true);
-    m.layer_mut(id).unwrap().labels.default.callout = Some(60.0);
-    let v = east();
-    let here = one(&mut m, &v);
-    block(&mut m, &v, &[here]);
-    let r = render(&mut m, &v).unwrap();
-    let l = r.labels.iter().find(|l| l.text == "Lake").unwrap();
-    let [ax, ay] = l.collide.callout_anchor.expect("a line back");
-    assert!(near((l.x + ax, l.y + ay), here), "{:?} {here:?}", (l.x + ax, l.y + ay));
+    let mut past_edge = view();
+    past_edge.camera.center.x = lonlat_to_merc(c(0.0, 0.0)).x + 410.0 * past_edge.camera.res;
+    for v in [east(), past_edge] {
+        let (mut m, id) = map(Geometry::Polygon(vec![big()]), true);
+        m.layer_mut(id).unwrap().labels.default.callout = Some(60.0);
+        let here = one(&mut m, &v);
+        block(&mut m, &v, &[here]);
+        for locked in [false, true] {
+            m.label_display.locked = locked;
+            // Twice: the frame that takes the lock, then one replaying it.
+            for frame in 0..2 {
+                let r = render(&mut m, &v).unwrap();
+                let l = r.labels.iter().find(|l| l.text == "Lake").unwrap();
+                let [ax, ay] = l.collide.callout_anchor.expect("a line back");
+                assert!(near((l.x + ax, l.y + ay), here), "locked {locked}, frame {frame}: {:?} {here:?}", (l.x + ax, l.y + ay));
+            }
+        }
+    }
 }
 
 #[test]
