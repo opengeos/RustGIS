@@ -946,7 +946,7 @@ fn resolve_plain(base: &str, href: &str, limit: usize, schemes: bool) -> Option<
         let cut: &[char] = if href.starts_with('?') { &['?', '#'] } else { &['#'] };
         return Some(format!("{}{href}", base.split(cut).next().unwrap_or(base)));
     }
-    let host_end = rest.find('/').unwrap_or(rest.len());
+    let host_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
     let origin = format!("{scheme}://{}", rest.get(..host_end)?);
     if let Some(abs) = href.strip_prefix("//") {
         return Some(format!("{scheme}://{abs}"));
@@ -960,7 +960,9 @@ fn resolve_plain(base: &str, href: &str, limit: usize, schemes: bool) -> Option<
     if !path.ends_with('/') {
         parts.pop();
     }
-    for seg in href.split('/') {
+    // Only the path is worked out; its query and fragment ride along as written.
+    let (relative, tail) = href.split_at(href.find(['?', '#']).unwrap_or(href.len()));
+    for seg in relative.split('/') {
         match seg {
             "." => {}
             ".." => {
@@ -969,7 +971,7 @@ fn resolve_plain(base: &str, href: &str, limit: usize, schemes: bool) -> Option<
             s => parts.push(s),
         }
     }
-    Some(format!("{origin}/{}", parts.join("/")))
+    Some(format!("{origin}/{}{tail}", parts.join("/")))
 }
 
 impl Asset {
@@ -1712,6 +1714,9 @@ mod tests {
         assert_eq!(resolve("https://x.org/a/b.json", "d.tif").as_deref(), Some("https://x.org/a/d.tif"));
         // Only an address from a document keeps a scheme as written; an item's own link is joined as before.
         assert_eq!(resolve("https://x.org/a/b.json", "mailto:me@x.org").as_deref(), Some("https://x.org/a/mailto:me@x.org"));
+        // A host ends at a query or fragment too; a query is not worked out as a path.
+        assert_eq!(resolve("https://x.org?a=1", "d.tif").as_deref(), Some("https://x.org/d.tif"));
+        assert_eq!(resolve("https://x.org/a/b.json", "../d.tif?p=x/../y#f").as_deref(), Some("https://x.org/d.tif?p=x/../y#f"));
         // A query or a fragment alone keeps the base's path; an address inside a query is not absolute.
         let base = "https://x.org/items/scene.json?v=1#top";
         assert_eq!(resolve_document_href(base, "?asset=b04").as_deref(), Some("https://x.org/items/scene.json?asset=b04"));

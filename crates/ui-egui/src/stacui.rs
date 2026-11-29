@@ -330,7 +330,7 @@ fn post_service(app: &mut RustGisApp, url: &str, body: String) -> Answer {
 /// it), and has it parsed and printed there too, so the window only takes the finished text. The
 /// document must be this item (a `Feature` with its id), else it is refused with the reason. The
 /// read can't be stopped once started: an abandoned one runs to its end and its answer is dropped.
-fn fetch_document(app: &mut RustGisApp, url: &str, from_document: bool, id: &str) -> DocAnswer {
+fn fetch_document(app: &mut RustGisApp, url: &str, from_document: bool, id: &str, collection: &str) -> DocAnswer {
     // Read under the reach `start_json` checked the address under (the item's own), not widened
     // by whether the dialog's API came from a document.
     let connection = selected_connection(app);
@@ -341,9 +341,9 @@ fn fetch_document(app: &mut RustGisApp, url: &str, from_document: bool, id: &str
     };
     let slot: DocAnswer = Slot::default();
     let land = slot.clone();
-    let id = id.to_string();
+    let (id, collection) = (id.to_string(), collection.to_string());
     let done = Box::new(move |r: Result<cache::Fetched, String>| {
-        *land.lock().unwrap_or_else(|e| e.into_inner()) = Some(r.and_then(|f| land_document(f, &id)));
+        *land.lock().unwrap_or_else(|e| e.into_inner()) = Some(r.and_then(|f| land_document(f, &id, &collection)));
     });
     let ceiling = if from_document { Reach::Public } else { Reach::Local };
     cache::download_limited_reaching_with_origin(&url, DOCUMENT_BYTES, None, ceiling, done);
@@ -351,7 +351,7 @@ fn fetch_document(app: &mut RustGisApp, url: &str, from_document: bool, id: &str
 }
 
 /// A fetched document as the inspector shows it, if it is the item `id`.
-fn land_document(f: cache::Fetched, id: &str) -> Result<Landed, String> {
+fn land_document(f: cache::Fetched, id: &str, collection: &str) -> Result<Landed, String> {
     if f.bytes.len() > DOCUMENT_BYTES {
         return Err(i18n::fmt("larger than {n} MB", &[("n", &(DOCUMENT_BYTES >> 20).to_string())]));
     }
@@ -369,6 +369,13 @@ fn land_document(f: cache::Fetched, id: &str) -> Result<Landed, String> {
             }
             None => tl!("the address answered with a document that is not this item (it has no id)").to_string(),
         });
+    }
+    // The same id can be in two collections: when both say which, they must agree.
+    if let Some(theirs) =
+        doc.get("collection").and_then(|c| c.as_str()).filter(|c| !c.is_empty() && !collection.is_empty() && *c != collection)
+    {
+        let theirs = theirs.chars().take(100).collect::<String>();
+        return Err(i18n::fmt("the address answered with an item of another collection ({found})", &[("found", &theirs)]));
     }
     let rounded = rounded_numbers(&f.bytes);
     Ok(Landed { text, drawn, doc, rounded, source: (f.origin.url().to_string(), f.origin.reach()) })
@@ -1199,6 +1206,8 @@ pub(crate) fn switch_api(st: &mut State, url: &str) {
 fn drop_listing(st: &mut State) {
     st.collections.clear();
     st.items.clear();
+    // The open inspector belongs to a card of the list, and so does a read still going for it.
+    (st.details, st.json) = (None, None);
     st.collection.clear();
     (st.node, st.node_title, st.node_reach) = (String::new(), String::new(), None);
     st.trail.clear();
@@ -2256,6 +2265,17 @@ fn results(app: &mut RustGisApp, ui: &mut egui::Ui) {
     // The document an asset came from is kept before Details can close it in this same frame, so
     // the asset is still held to that document's reach.
     let from_document = asset.as_ref().and_then(|_| document_source(app));
+    // Copy and Cancel act on the card they were pressed on, before Details can open another.
+    if copy && let Some(JsonView { raw: Raw::Shown { text, .. }, .. }) = &app.ui.stac.json {
+        ui.ctx().copy_text(text.clone());
+    }
+    if cancel {
+        // Drops the read (a download can't be stopped once started: it runs to its end, at most
+        // 4 MB, and its answer is not kept) and with it the card's details.
+        app.ui.stac.json = None;
+        app.ui.stac.details = None;
+        details = None;
+    }
     if let Some(i) = details {
         let open = app.ui.stac.details != Some(i);
         app.ui.stac.details = open.then_some(i);
@@ -2273,15 +2293,6 @@ fn results(app: &mut RustGisApp, ui: &mut egui::Ui) {
         && let Some(item) = app.ui.stac.items.get(i).cloned()
     {
         add_document_asset(app, &item, &key, &href, from_document);
-    }
-    if cancel {
-        // Drops the read (a download can't be stopped once started: it runs to its end, at most
-        // 4 MB, and its answer is not kept) and with it the card's details.
-        app.ui.stac.json = None;
-        app.ui.stac.details = None;
-    }
-    if copy && let Some(JsonView { raw: Raw::Shown { text, .. }, .. }) = &app.ui.stac.json {
-        ui.ctx().copy_text(text.clone());
     }
     if let Some(e) = zoom.and_then(|i| app.ui.stac.items.get(i)).and_then(|i| i.bbox) {
         app.session.zoom_to(&rustgis_engine::geom::Extent::new(e[0], e[1], e[2], e[3]));
@@ -2434,7 +2445,9 @@ fn is_rounded(token: &str) -> bool {
         return plain.len() > 1 && token.parse::<i64>().is_err() && token.parse::<u64>().is_err();
     }
     let digits: String = mantissa.chars().filter(char::is_ascii_digit).collect();
-    digits.trim_matches('0').len() > 15
+    // A number with a nonzero digit that reads as zero (`1e-400`) has lost everything.
+    let to_zero = !digits.trim_matches('0').is_empty() && token.parse::<f64>().is_ok_and(|v| v == 0.0);
+    to_zero || digits.trim_matches('0').len() > 15
 }
 
 /// The most bytes the pretty-printed document may take. Indentation can multiply a small document
@@ -2511,7 +2524,7 @@ fn start_json(app: &mut RustGisApp, i: usize) {
     let from = item_document_origin(app, &item);
     let ceiling = rustgis_engine::cmd::layer::origin_ceiling(Some(&from), public);
     let raw = match address::check_reach(&url, ceiling) {
-        Ok(()) => Raw::Loading(fetch_document(app, &url, public, &item.id)),
+        Ok(()) => Raw::Loading(fetch_document(app, &url, public, &item.id, &item.collection)),
         Err(e) => trimmed(i18n::fmt(
             "{url} was not read: {e}. This is what RustGIS read of the item instead: the first 100 plain properties, long text cut.",
             &[("url", &rustgis_engine::sources::address_in_message(&url)), ("e", &e)],
@@ -4203,6 +4216,7 @@ mod tests {
             (json!({"type": "Feature", "id": "other"}), "not this item (other)"),
             (json!({"type": "Collection", "id": "scene-1"}), "not a single item"),
             (json!({"type": "Feature"}), "it has no id"),
+            (json!({"type": "Feature", "id": "scene-1", "collection": "elsewhere"}), "another collection (elsewhere)"),
         ] {
             cache::set_fetcher(move |_, done| done(Ok(doc.to_string().into_bytes())));
             start_json(&mut app, 0);
@@ -4230,6 +4244,7 @@ mod tests {
         assert_eq!(rounded_numbers(b"[0.5, 1.5e300, 0.1000000000000000000, 123456789.12345]"), 0);
         assert_eq!(rounded_numbers(b"[0.12345678901234567890123, 0.1234567890123456]"), 2);
         assert_eq!(rounded_numbers(b"[0.123456789012345]"), 0, "15 digits are kept");
+        assert_eq!(rounded_numbers(b"[1e-400, 0.0, 0e5, 0.000]"), 1, "only the nonzero number that reads as zero counts");
         assert_eq!(rounded_numbers(b"[0.1000000000000000055511151231257827, 1.2345678901234567890e5]"), 2);
         // Valid JSON with a number no float holds is named, not called "not JSON".
         let err = raw_text(br#"{"a": 1e400}"#).unwrap_err();
