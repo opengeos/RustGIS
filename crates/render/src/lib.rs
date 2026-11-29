@@ -3508,6 +3508,9 @@ fn gpu_turned(
     // Each band's frame cuts its layers into tiles of its own ground, the bands sharing the
     // scene's budget (`GpuBand`).
     let _held = GpuBandHeld::hold();
+    // The bands are one scene: what each takes of the kept meshes stays kept while the later
+    // ones keep theirs (`layer_meshes`).
+    let _mesh_scene = layer_meshes::Scene::begin();
     let mut meshed = 0usize;
     for (i, b) in bands.iter().enumerate() {
         // A stopped frame (see `cancel`) draws no further band, nor falls back to the CPU.
@@ -3518,9 +3521,9 @@ fn gpu_turned(
         let v = band_view(view, b);
         let scale = view.camera.res / b.camera.res;
         let grow = (scale * b.depth.1).max(1.0);
-        let spread = scale * b.depth_per_unit();
+        let spread = scale * b.depth_per_unit;
         let (grow, spread) = if grow.is_finite() && spread.is_finite() { (grow, spread) } else { (f64::MAX, f64::MAX) };
-        GPU_BAND.with(|g| g.set(Some(GpuBand { band: *b, grow, spread, meshed })));
+        GPU_BAND.with(|g| g.set(Some(GpuBand { band: *b, slot: i, grow, spread, meshed })));
         let frame = render_frame(map, &v, full_res_rasters, Backend::Gpu, Labels::Tilted(view, &mut candidates), false, failed_source, env);
         meshed = GPU_BAND.with(|g| g.take()).map_or(meshed, |g| g.meshed);
         let Some(RenderOutput::Gpu(scene)) = frame else {
@@ -3537,22 +3540,9 @@ fn gpu_turned(
         }
         clear = scene.clear;
         // A long band is drawn at a lower pixel density (`band_view`): its strokes and markers,
-        // sized in its pixels, are brought to the view's.
-        let k = (view.pixels_per_point / v.pixels_per_point.max(1e-9)) as f32;
-        let mut scene = scene;
-        if (k - 1.0).abs() > 1e-6 {
-            for c in &mut scene.cmds {
-                match c {
-                    DrawCmd::Mesh { vertices, .. } => std::sync::Arc::make_mut(vertices).iter_mut().for_each(|v| v.stroke_px *= k),
-                    DrawCmd::Points { instances, .. } => std::sync::Arc::make_mut(instances).iter_mut().for_each(|p| p.radius_px *= k),
-                    DrawCmd::Image { .. }
-                    | DrawCmd::Extrusion { .. }
-                    | DrawCmd::Tiles { .. }
-                    | DrawCmd::LiveTiles { .. }
-                    | DrawCmd::TileMeshes { .. } => {}
-                }
-            }
-        }
+        // sized in its pixels, are brought to the view's as they are drawn (`CmdClip::px`).
+        let px = (view.pixels_per_point / v.pixels_per_point.max(1e-9)) as f32;
+        let px = if px.is_finite() && px > 0.0 { px } else { 1.0 };
         for a in scene.attribution {
             if !attribution.contains(&a) {
                 attribution.push(a);
@@ -3578,7 +3568,7 @@ fn gpu_turned(
         // falls between them.
         let near = if i == 0 { 0.0 } else { b.depth.0 as f32 };
         let far = if i == last { f32::MAX } else { b.depth.1 as f32 };
-        let clip = CmdClip { depth: [near, far], upright: false };
+        let clip = CmdClip { depth: [near, far], px, ..CmdClip::ALL };
         clips.extend(std::iter::repeat_n(clip, scene.cmds.len()));
         cmds.extend(scene.cmds);
     }
@@ -4585,6 +4575,9 @@ thread_local! {
 #[derive(Clone, Copy)]
 struct GpuBand {
     band: rustgis_map::camera::Band,
+    /// Which of the view's bands it is, nearest first: its layers' meshes are kept for the next
+    /// frame's band in the same place ([`layer_meshes::BandMade`]).
+    slot: usize,
     /// How many times as wide as tessellated the shader draws a stroke at the band's far edge:
     /// it widens strokes by their depth (`vs_mesh`), from the tilted view's scale, while the band
     /// tessellates them at its own (that of its near edge, or coarser).
@@ -4868,10 +4861,12 @@ fn render_frame(
         Some(g) => g.may_see(e),
         None => e.intersects(&mesh_cull),
     };
-    // A screen scene keeps each layer's mesh for the next of the same view, and takes those still
-    // standing (see `layer_meshes`): the map's projection, which the meshes are in, when it does.
+    // A screen scene, or a tilted view's band, keeps each layer's mesh for the next of the same
+    // view, and takes those still standing (see `layer_meshes`): the map's projection, which the
+    // meshes are in, when it does.
     layer_meshes::let_go();
-    let mesh_projection = (gpu && !full_res_rasters && matches!(labels_to, Labels::Own)).then(|| map.projection.clone());
+    let mesh_projection =
+        (gpu && !full_res_rasters && (matches!(labels_to, Labels::Own) || band.is_some())).then(|| map.projection.clone());
     // The meshes this scene takes and keeps stay kept while it is drawn.
     let _mesh_scene = mesh_projection.is_some().then(layer_meshes::Scene::begin);
     // Bottom first; a higher depth priority draws later (on top) whatever the order.
@@ -5750,6 +5745,7 @@ fn render_frame(
                         map_per_px,
                         ppp: ctx.ppp,
                         wireframe: ctx.wireframe,
+                        band: band.map(|b| layer_meshes::BandMade { slot: b.slot, grow: b.grow, spread: b.spread, ground: b.band.ground }),
                     };
                     Some((rustgis_map::look::LayerLook::of(layer)?, made))
                 });
@@ -7479,7 +7475,8 @@ pub(crate) fn blend_mode(b: rustgis_map::effects::Blend) -> tiny_skia::BlendMode
 
 /// The mask of every masked or swiped layer: inside its mask layer's polygons, where its mask
 /// raster's values show it (#3147, `full_res` as rasters are drawn) and left of the swipe divider.
-/// A failed mask read returns its source layer's identity through `failed_source`.
+/// `None` when a mask can't be allocated or its read failed; a failed read returns its source
+/// layer's identity through `failed_source`.
 fn layer_masks(
     map: &mut Map,
     ctx: &Ctx,
@@ -7504,7 +7501,8 @@ fn layer_masks(
     let mut out = Vec::new();
     let mut paths = std::collections::HashMap::new();
     for (id, by, values, swipe) in wanted {
-        let Some(mut m) = tiny_skia::Mask::new(w, h) else { continue };
+        // A mask that can't be allocated fails the frame: drawn unmasked, its layer would be whole.
+        let mut m = tiny_skia::Mask::new(w, h)?;
         match by
             .as_deref()
             .and_then(|n| map.layers.iter().position(|l| l.name.eq_ignore_ascii_case(n) && l.geometry_type() == GeometryType::Polygon))
@@ -7606,13 +7604,10 @@ fn layer_masks(
                 Some(g) => raster::Place::Globe(g),
                 None => raster::Place::Flat(flat, key),
             };
-            let shares = map
-                .layers
-                .iter()
-                .find(|l| l.id != id && l.name.eq_ignore_ascii_case(&values.raster))
-                .and_then(|l| l.raster.as_ref())
-                .and_then(|rl| value_mask::shares(rl, &values, ctx.view, place, w, h, full_res));
-            if let Some(shares) = shares {
+            // A raster of that name, past any other layer named so, as a polygon mask finds polygons.
+            let raster = map.layers.iter().find(|l| l.id != id && l.is_raster() && l.name.eq_ignore_ascii_case(&values.raster));
+            if let Some(rl) = raster.and_then(|l| l.raster.as_ref()) {
+                let shares = value_mask::shares(rl, &values, ctx.view, place, w, h, full_res)?;
                 for (a, s) in m.data_mut().iter_mut().zip(shares) {
                     *a = ((u16::from(*a) * u16::from(s) + 127) / 255) as u8;
                 }
@@ -7997,7 +7992,14 @@ fn render_tilt_drape_drawn(map: &mut Map, view: &View, margin: f64, max_side: u3
         if let Some(RenderOutput::Cpu(r)) = render_frame(map, &v, false, Backend::Cpu, Labels::Shared, false, &mut None, &Env::default()) {
             out.push(TiltPatch {
                 pixmap: r.pixmap,
-                band: rustgis_map::camera::Band { camera, width: w, height: h, depth: b.depth, ground: b.ground },
+                band: rustgis_map::camera::Band {
+                    camera,
+                    width: w,
+                    height: h,
+                    depth: b.depth,
+                    depth_per_unit: b.depth_per_unit,
+                    ground: b.ground,
+                },
             });
         }
     }
