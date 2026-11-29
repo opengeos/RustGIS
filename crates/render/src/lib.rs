@@ -1027,7 +1027,7 @@ impl Ctx<'_> {
     /// A polygon ring on the globe, as it is filled and as its labels read it. Hidden vertices
     /// are moved radially onto the horizon circle at their own bearing, so the hidden part of the
     /// ring runs along the limb in its true order and encloses no area; empty for a ring that is
-    /// wholly hidden.
+    /// wholly hidden or has fewer than three places.
     fn globe_ring_vectors(g: &Globe, ring: &[Coord]) -> Vec<V3> {
         let vs = Self::globe_vectors(g, ring);
         let h = g.horizon();

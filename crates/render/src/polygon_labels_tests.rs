@@ -717,3 +717,20 @@ fn on_the_globe_a_guided_label_follows_its_line_in_the_visible_part() {
         assert!((there.x - 75.0).abs() < 1.0, "{} off the guide: {there:?}", g.text);
     }
 }
+
+#[test]
+fn on_the_globe_a_line_is_labelled_along_its_visible_stretch_only() {
+    let along = |lons: std::ops::RangeInclusive<i32>| {
+        let line = lons.step_by(5).map(|x| c(f64::from(x), 0.0)).collect();
+        let (mut m, id) = map(Geometry::Line(vec![line]), false);
+        m.projection = rustgis_map::Projection::Globe;
+        m.layer_mut(id).unwrap().labels.default.placement = LabelPlacement::Parallel;
+        m
+    };
+    // Wholly behind the globe: no label.
+    assert!(places(&mut along(150..=170), &globe_at(0.0)).is_empty());
+    // Its middle (110, 0) behind, its west end in view.
+    let v = globe_at(20.0);
+    let there = globe_under(&v, one(&mut along(50..=170), &v));
+    assert!((50.0..101.0).contains(&there.x), "{there:?}");
+}

@@ -328,19 +328,16 @@ pub(super) fn screen_rings(ctx: &super::Ctx<'_>, polys: &[Vec<Vec<Coord>>]) -> O
         ring.iter().for_each(|c| e.expand(*c));
         ctx.globe.is_some() || ctx.cull.intersects(&e)
     };
-    let near: Vec<&Vec<Vec<Coord>>> = polys.iter().filter(|poly| poly.first().is_some_and(near)).collect();
-    let how = Thinning::new(near.iter().copied().flatten().map(Vec::len));
+    let candidates: Vec<&Vec<Vec<Coord>>> = polys.iter().filter(|poly| poly.first().is_some_and(near)).collect();
+    let how = Thinning::new(candidates.iter().copied().flatten().map(Vec::len));
     let thinned = |ring: &Vec<Coord>| thin(ring, how, |c| (c.x, c.y));
     let Some(globe) = &ctx.globe else {
         let project = |c| ctx.screen(c).map(|(x, y)| (x as f32, y as f32));
-        return near.into_iter().flatten().map(|ring| thinned(ring).into_iter().map(project).collect()).collect();
+        return candidates.into_iter().flatten().map(|ring| thinned(ring).into_iter().map(project).collect()).collect();
     };
-    let cut = |ring: &Vec<Coord>| {
-        let seen = super::Ctx::globe_ring_vectors(globe, &thinned(ring));
-        seen.into_iter().map(|v| globe.project(v)).map(|(x, y)| (x as f32, y as f32)).collect::<Vec<_>>()
-    };
+    let cut = |ring: &Vec<Coord>| globe_outline(globe, thinned(ring));
     let mut rings = Vec::new();
-    for poly in near {
+    for poly in candidates {
         let mut cuts = poly.iter().map(cut);
         if let Some(outer) = cuts.next().filter(|outer| !outer.is_empty()) {
             rings.push(outer);
@@ -348,6 +345,18 @@ pub(super) fn screen_rings(ctx: &super::Ctx<'_>, polys: &[Vec<Vec<Coord>>]) -> O
         }
     }
     (!rings.is_empty()).then_some(rings)
+}
+
+/// A thinned ring's outline on the globe, in points, cut at the horizon. Closed first (thinning
+/// may drop the closing place), so its last edge is bent and cut as the others are.
+fn globe_outline(globe: &rustgis_map::Globe, mut ring: Vec<Coord>) -> Vec<(f32, f32)> {
+    if let Some(&first) = ring.first()
+        && ring.last() != Some(&first)
+    {
+        ring.push(first);
+    }
+    let seen = super::Ctx::globe_ring_vectors(globe, &ring);
+    seen.into_iter().map(|v| globe.project(v)).map(|(x, y)| (x as f32, y as f32)).collect()
 }
 
 /// Where in `g`'s label part a label `aspect` times as wide as it is tall fits best on the screen
@@ -663,6 +672,19 @@ mod tests {
         // Text thin enough for it gets a line down its middle.
         let line = centre_line(&[thin_band], 1000.0, 1000.0, 3.0).expect("down its middle");
         assert!(line.iter().all(|p| (p.1 - 5.0).abs() < 2.0), "{line:?}");
+    }
+
+    /// Thinning may drop a ring's closing place: the edge back to its first one is still bent
+    /// along its great circle and cut at the horizon.
+    #[test]
+    fn a_ring_without_its_closing_place_has_the_same_outline_on_the_globe() {
+        let camera = rustgis_map::Camera { center: Coord::new(0.0, 0.0), res: 25_000.0, bearing: 0.0, pitch: 0.0 };
+        let globe = rustgis_map::Globe::new(&camera, 800.0, 600.0);
+        // The edge from the last corner back to the first crosses the horizon.
+        let open: Vec<Coord> = [(60.0, 40.0), (60.0, -40.0), (140.0, -40.0), (140.0, 40.0)].map(|(x, y)| Coord::new(x, y)).into();
+        let mut closed = open.clone();
+        closed.push(Coord::new(60.0, 40.0));
+        assert_eq!(globe_outline(&globe, open), globe_outline(&globe, closed));
     }
 
     #[test]
