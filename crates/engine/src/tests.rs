@@ -19976,6 +19976,31 @@ fn the_graticule_takes_a_type_and_a_measured_grids_system() {
     assert!(!text.contains("graticule_type") && !text.contains("graticule_crs"));
 }
 
+/// A suitability whose criteria score cells past the range of 32-bit floats says so once for the
+/// run, with the total and each criterion that lost cells; criteria that fit say nothing of it.
+#[test]
+fn suitability_says_cells_past_the_range_of_32_bit_floats_once() {
+    use rustgis_data::raster::{ColorHint, Crs, GeoTransform, Raster, geotiff};
+    let mut s = Session::new(Project::default());
+    let gt = GeoTransform { origin_x: 0.0, origin_y: 1.0, pixel_width: 0.1, pixel_height: -0.1 };
+    for name in ["a", "b"] {
+        let r = Raster::new(name, 3, 1, vec![vec![1.0, 2.0, 3.0]], gt, Crs::LonLat, None, ColorHint::Gray, "Float32").unwrap();
+        let bytes = geotiff::write(&r, 0).unwrap();
+        crate::cmd::raster::add_raster(&mut s, name, rustgis_map::RasterLayer::from_bytes(r, format!("{name}.tif"), bytes)).unwrap();
+    }
+    for (score, want) in [(1e40, Some("a, b: 6 cells past the range of 32-bit floats")), (5.0, None)] {
+        let ranges = json!([[0, 10, score]]);
+        let p = json!({"criteria": [{"layer": "a", "ranges": ranges, "weight": 1}, {"layer": "b", "ranges": ranges, "weight": 1}]});
+        let mark = s.notice_mark();
+        s.run("analysis.suitability", &p).unwrap();
+        let past: Vec<_> = s.notices_since(mark).iter().filter(|n| n.text.contains("32-bit floats")).map(|n| n.text.clone()).collect();
+        match want {
+            Some(start) => assert!(past.len() == 1 && past[0].starts_with(start), "{past:?}"),
+            None => assert!(past.is_empty(), "{past:?}"),
+        }
+    }
+}
+
 /// Ranges whose ends are equal or reversed still match nothing; Raster Functions, a chain and a
 /// suitability say which, and a result with no values, once per kind, also after a background run.
 #[test]

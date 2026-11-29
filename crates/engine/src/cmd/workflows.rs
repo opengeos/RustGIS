@@ -2059,20 +2059,26 @@ fn suitability_work(s: &Session, p: &Value) -> Result<Work, String> {
         let first = first.read()?;
         let mut scored = Vec::new();
         let mut empty = Vec::new();
-        let mut past_f32 = Vec::new();
+        // One notice for cells past the range of 32-bit floats, over every criterion that lost some.
+        let (mut past_names, mut past_f32) = (Vec::<String>::new(), 0usize);
         for (r, band, ranges, weight) in &criteria {
             let r = r.read()?;
             let on_grid = rasterops::resample_to(&r, *band, &first)?;
             let remap = rasterops::remap(&rasterops::derive(&first, &r.name, vec![on_grid])?, 0, ranges, false)?;
             empty.extend(remap.empty.into_iter().map(|(lo, hi)| (r.name.clone(), lo, hi)));
-            past_f32.extend(rasterops::past_f32_note(remap.past_f32).map(|note| format!("{}: {note}", r.name)));
+            if remap.past_f32 > 0 {
+                past_f32 = past_f32.saturating_add(remap.past_f32);
+                if !past_names.contains(&r.name) {
+                    past_names.push(r.name.clone());
+                }
+            }
             scored.push((remap.cells, *weight));
         }
         let out = rasterops::weighted_overlay(&scored)?;
         // A cell is scored only where every criterion scores it.
         let none = !rasterops::has_values(&out, first.width as usize)?;
         let mut notes: Vec<String> = rasterops::empty_ranges_note(&empty).into_iter().collect();
-        notes.extend(past_f32);
+        notes.extend(rasterops::past_f32_note(past_f32).map(|note| format!("{}: {note}", past_names.join(", "))));
         if none {
             notes.push(format!("{name}: no cell is scored by every criterion, so the result has no cells with values"));
         }
