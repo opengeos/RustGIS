@@ -3877,11 +3877,10 @@ pub(super) fn queue_export(s: &mut Session, mut wrote: super::exports::Wrote) ->
 
 /// Why no more can wait for download, of the `cap` bytes that waiting files may hold in all.
 pub(crate) fn queue_full(cap: usize) -> String {
-    format!(
-        "file export queue limit reached ({} files or {} MiB); split the task, model, or script into smaller runs",
-        super::exports::MAX_DOWNLOADS,
-        super::exports::mib(cap)
-    )
+    let files = super::exports::MAX_DOWNLOADS;
+    // Without a limit on the bytes, only the files can be too many.
+    let bytes = if cap == super::exports::NO_DOWNLOAD_LIMIT { String::new() } else { format!(" or {} MiB", super::exports::mib(cap)) };
+    format!("file export queue limit reached ({files} files{bytes}); split the task, model, or script into smaller runs")
 }
 
 /// Holds `bytes` for the front end to offer as the download `file_name` and acknowledge with

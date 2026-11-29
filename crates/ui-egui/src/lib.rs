@@ -3048,7 +3048,7 @@ impl RustGisApp {
         let name = name.replace(['/', '\\'], "_");
         // Of something without a name: an extension alone isn't read as one.
         let name = if name.rfind('.') == Some(0) { format!("untitled{name}") } else { name };
-        params.as_object_mut().ok_or("parameters are an object")?.insert("path".into(), json!(name));
+        params.as_object_mut().ok_or(tl!("parameters are an object"))?.insert("path".into(), json!(name));
         let offered = offered.unwrap_or_else(|| Self::offered(&name));
         // A phone's file goes to the system to save: nothing limits it but memory, as before.
         let most = if cfg!(any(target_os = "android", target_os = "ios")) {
@@ -3058,6 +3058,9 @@ impl RustGisApp {
         };
         #[cfg(test)]
         let most = self.offer_most.unwrap_or(most);
+        // A file another command left waiting goes first, saying what it says: this one's notice is
+        // for its own file.
+        let _ = self.deliver_gp_files(Ok(Value::Null));
         let outer = (self.session.offer_files(Some(most)), self.offering.replace(offered));
         // Run here, not on another thread: its file is offered as it ends.
         let ran = self.run_with_prepared(command, params, AppDispatch::Direct);
@@ -10345,6 +10348,23 @@ mod download_service_tests {
         let path = dir.path().join("after.geojson");
         app.run("share.exportLayer", json!({"layer": "Cities/Towns", "path": path})).unwrap();
         assert!(path.exists());
+    }
+
+    /// A file already waiting is delivered before a button's, so it says what it would have said and
+    /// doesn't take the button's line: a button's file the host refuses isn't said to be offered.
+    #[test]
+    fn a_file_already_waiting_doesnt_take_a_buttons_notice() {
+        let mut app = RustGisApp::with_sample().with_services(Services {
+            download: Some(Box::new(|name, _| if name == "first.geojson" { Ok(()) } else { Err("browser rejected download".into()) })),
+            ..Default::default()
+        });
+        app.session.offer_files(Some(usize::MAX));
+        app.session.run("map.save", &json!({"path": "first.geojson"})).unwrap();
+        app.session.offer_files(None);
+        let mark = app.session.notice_mark();
+        let e = app.run("ui.exportLayer", json!({"layer": "Cities", "format": "geojson"})).unwrap_err();
+        assert!(e.contains("browser rejected download"), "{e}");
+        assert!(!app.session.notices_since(mark).iter().any(|n| n.text.contains("Cities.geojson")), "{e}");
     }
 
     /// The browser's Save Layout File downloads what `layout.save` writes, its header included, so
