@@ -174,3 +174,25 @@ fn a_line_off_the_ground_is_refused() {
     let why = profile_samples(&l, &maps, profile_of(&l, id)).err().unwrap_or_default();
     assert!(why.contains("off the ground"), "{why}");
 }
+
+/// A line across the antimeridian counts the cells it crosses, not a turn of the grid between its
+/// columns on either side of 180°: over Fiji, a frame of UTM 60S at 1:200,000 on a 0.05° grid
+/// stored from 179° to 181° crosses about eight cells, read one a cell (#2863).
+#[test]
+fn a_line_across_the_antimeridian_counts_the_cells_it_crosses() {
+    let gt = GeoTransform { origin_x: 179.0, origin_y: -16.0, pixel_width: 0.05, pixel_height: -0.05 };
+    let fiji = Raster::new("f", 40, 40, vec![vec![1.0; 40 * 40]], gt, Crs::LonLat, None, ColorHint::Gray, "Float32").unwrap();
+    let mut map = Map::new("m");
+    map.projection = Projection::Custom("EPSG:32760".into());
+    map.add_raster("DEM", rustgis_map::RasterLayer::from_path(fiji, "f.tif"));
+    let maps = vec![map];
+    let at = Coord::new(180.0, -17.0);
+    let (mut l, id) = page(SectionLine::Horizontal(at), ProfileSide::Bottom, (0.0, 0.0));
+    let frame = profile_of(&l, id).frame;
+    if let Some(ElementKind::MapFrame { center, .. }) = l.element_mut(frame).map(|e| &mut e.kind) {
+        *center = at;
+    }
+    let (s, _) = profile_samples(&l, &maps, profile_of(&l, id)).unwrap();
+    assert!(s.cells.is_none() && (5..=20).contains(&s.values.len()), "{} samples, {:?} cells", s.values.len(), s.cells);
+    assert!(s.values.iter().all(|v| v.is_some_and(|v| (v - 1.0).abs() < 1e-9)), "{:?}", s.values);
+}

@@ -92,7 +92,11 @@ pub fn profile_samples(layout: &Layout, maps: &[Map], p: &Profile) -> Result<(Pr
     let cell = |c: Coord| r.transformer().from_lonlat(c).map(|w| r.transform.to_pixel(w));
     let probes: Vec<(f64, f64)> =
         (0..=CELL_PROBES).filter_map(|i| lonlat(a + (b - a) * i as f64 / CELL_PROBES as f64).and_then(cell)).collect();
-    let crossed: f64 = probes.windows(2).map(|w| if let [p, q] = w { (q.0 - p.0).hypot(q.1 - p.1) } else { 0.0 }).sum();
+    // A geographic grid's columns either side of 180° are a turn apart: a step between them is
+    // the short way round.
+    let turn = r.transformer().is_geographic().then(|| 360.0 / r.transform.pixel_width.abs());
+    let step = |d: f64| turn.map_or(d, |t| (d + t / 2.0).rem_euclid(t) - t / 2.0);
+    let crossed: f64 = probes.windows(2).map(|w| if let [p, q] = w { step(q.0 - p.0).hypot(q.1 - p.1) } else { 0.0 }).sum();
     let cells = if crossed.is_finite() { crossed.ceil() as usize } else { 0 };
     let n = cells.saturating_add(1).clamp(2, MAX_PROFILE_SAMPLES);
     let mut out = ProfileSamples { cells: (cells.saturating_add(1) > MAX_PROFILE_SAMPLES).then_some(cells), ..ProfileSamples::default() };
