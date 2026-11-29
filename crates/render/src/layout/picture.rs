@@ -83,7 +83,7 @@ pub struct PictureGap {
 
 /// The visible pictures of `layout` whose image doesn't draw ([`picture_draws`]), drawn as a grey
 /// box, in the order of its elements. A hidden picture draws nothing and isn't listed, nor is one
-/// with none of its box on the page ([`on_page`], the test a legend's pictures are waited by):
+/// with none of its box on the page ([`on_page`], the test legend pictures are checked by):
 /// the page shows none of its grey box.
 pub fn pictures_not_drawn(layout: &Layout) -> Vec<PictureGap> {
     let gaps = layout.elements.iter().filter(|e| e.visible && on_page(layout, e)).filter_map(|e| {
