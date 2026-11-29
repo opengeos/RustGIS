@@ -29,6 +29,121 @@ fn harness(prefs: Arc<Mutex<HashMap<String, String>>>) -> egui_kittest::Harness<
     )
 }
 
+/// A two-point layer and the macOS menu policy, installed before saved shortcuts load.
+fn native_select_all_app(changes: Option<&str>) -> RustGisApp {
+    use rustgis_engine::data::{Coord, Dataset, Geometry, GeometryType};
+    let mut session = Session::new(Project::default());
+    let mut data = Dataset::new("Points", GeometryType::Point, vec![]);
+    for x in [0.0, 1.0] {
+        data.push(Some(Geometry::Point(Coord::new(x, 0.0))), vec![]);
+    }
+    let layer = session.map_mut().add_dataset(data);
+    session.active_layer = Some(layer);
+    let chord = egui::KeyboardShortcut::new(egui::Modifiers::COMMAND, egui::Key::A);
+    let mut app = RustGisApp::new(session);
+    app.ui.reserved_shortcuts = vec![chord];
+    app.ui.forwarded_shortcuts = vec![(chord, "select.all")];
+    let mut services = Services::default();
+    if let Some(changes) = changes {
+        let changes = changes.to_owned();
+        services.load_pref = Some(Box::new(move |key| (key == "shortcut_changes").then(|| changes.clone())));
+    }
+    app.with_services(services)
+}
+
+/// The macOS shell reserves its menu keys before loading preferences. A forwarded Select All
+/// must survive that startup and reach the real shortcut loop, while a text field keeps the key.
+#[test]
+fn native_select_all_survives_startup_and_respects_text_focus() {
+    let app = native_select_all_app(None);
+    let layer = app.session.active_layer.unwrap();
+    let chord = egui::KeyboardShortcut::new(egui::Modifiers::COMMAND, egui::Key::A);
+    assert_eq!(app.shortcut_command(chord).as_deref(), Some("select.all"));
+    let mut h = egui_kittest::Harness::builder().with_size(egui::vec2(1400.0, 900.0)).with_max_steps(64).build_ui_state(
+        |ui, app: &mut RustGisApp| {
+            let ctx = ui.ctx().clone();
+            app.logic(&ctx);
+            app.ui(ui);
+        },
+        app,
+    );
+    h.run_steps(3);
+    h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::A);
+    h.run_steps(3);
+    assert_eq!(h.state().session.map().layer(layer).unwrap().selection, [0, 1]);
+    h.state_mut().run("select.clear", Value::Null).unwrap();
+    h.get_by(|node| node.placeholder() == Some("Filter layers")).focus();
+    h.event(egui::Event::Text("Poi".into()));
+    h.run_steps(3);
+    h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::A);
+    h.event(egui::Event::Text("Points".into()));
+    h.run_steps(3);
+    assert_eq!(h.state().ui.layer_filter, "Points");
+    assert!(h.state().session.map().layer(layer).unwrap().selection.is_empty());
+}
+
+/// Startup, direct assignment and file import share the native menu's command ownership. An
+/// explicit removal/rebinding remains removed, and a skipped stored conflict is reported.
+#[test]
+fn native_forwarded_keys_preserve_preferences_and_refuse_other_commands() {
+    use serde_json::json;
+    let chord = egui::KeyboardShortcut::new(egui::Modifiers::COMMAND, egui::Key::A);
+    let own = r#"[{"keys":"Mod+A","command":"select.all"}]"#;
+    let other = r#"[{"keys":"Mod+A","command":"select.clear"}]"#;
+    let mut app = native_select_all_app(Some(own));
+    assert_eq!(app.shortcut_command(chord).as_deref(), Some("select.all"));
+    assert!(app.session.notices_since(0).is_empty());
+    assert!(app.run("ui.shortcuts.set", json!({"keys":"Mod+A","command":"select.clear"})).is_err());
+    assert_eq!(app.shortcut_command(chord).as_deref(), Some("select.all"));
+    let file = |bindings: &str| format!(r#"{{"rustgis_shortcuts":1,"bindings":{bindings}}}"#);
+    // Export on a shell without native reservations: a rebind includes the default's removal
+    // as well as its replacement, so importing must leave out both halves of a rejected rebind.
+    let mut source = RustGisApp::new(Session::new(Project::default()));
+    source.run("ui.shortcuts.set", json!({"keys":"Mod+A","command":"select.clear"})).unwrap();
+    source.run("ui.shortcuts.set", json!({"keys":"Mod+J","command":"select.clear"})).unwrap();
+    let mixed = source.run("ui.shortcuts.export", json!({"text":true})).unwrap()["text"].as_str().unwrap().to_owned();
+    let mark = app.session.notice_mark();
+    let summary = app.run("ui.shortcuts.import", json!({"text":mixed})).unwrap();
+    assert_eq!(summary["bindings"], 1);
+    assert_eq!(app.shortcut_command(egui::KeyboardShortcut::new(egui::Modifiers::COMMAND, egui::Key::J)), None);
+    assert!(app.session.notices_since(mark).is_empty(), "preview changes nothing");
+    app.run("ui.shortcuts.import", json!({"text":mixed,"confirm":true})).unwrap();
+    assert_eq!(app.shortcut_command(chord).as_deref(), Some("select.all"));
+    assert_eq!(app.shortcut_command(egui::KeyboardShortcut::new(egui::Modifiers::COMMAND, egui::Key::J)).as_deref(), Some("select.clear"));
+    let notices = app.session.notices_since(mark);
+    assert_eq!(notices.len(), 1);
+    assert!(!notices[0].error);
+    let key = if cfg!(target_os = "macos") { "⌘A" } else { "Ctrl+A" };
+    let skipped = format!("1 shortcut binding was not loaded because its key is kept by the native menu: {key}");
+    assert_eq!(notices[0].text, skipped);
+    let malformed = r#"[{"keys":"Mod+L","command":"ui.theme"},{"keys":"not a key","command":"ui.theme"}]"#;
+    assert_eq!(
+        app.run("ui.shortcuts.import", json!({"text":file(malformed),"confirm":true})).unwrap_err(),
+        "Shortcut file contains invalid or reserved bindings."
+    );
+    assert_eq!(app.shortcut_command(egui::KeyboardShortcut::new(egui::Modifiers::COMMAND, egui::Key::L)), None);
+    app.run("ui.shortcuts.set", json!({"keys":"Mod+A","command":"select.all","remove":true})).unwrap();
+    assert_eq!(app.shortcut_command(chord), None);
+    let mark = app.session.notice_mark();
+    app.run("ui.shortcuts.import", json!({"text":file(own),"confirm":true})).unwrap();
+    assert_eq!(app.shortcut_command(chord).as_deref(), Some("select.all"));
+    assert!(app.session.notices_since(mark).is_empty(), "a clean import has no skipped bindings");
+    let removal = r#"[{"keys":"Mod+A","command":"select.all","remove":true}]"#;
+    app.run("ui.shortcuts.import", json!({"text":file(removal),"confirm":true})).unwrap();
+    assert_eq!(app.shortcut_command(chord), None, "an explicit removal without a rejected replacement still applies");
+    assert!(app.session.notices_since(mark).is_empty());
+    let app = native_select_all_app(Some(other));
+    assert_eq!(app.shortcut_command(chord), None);
+    let notices = app.session.notices_since(0);
+    assert_eq!(notices.len(), 1);
+    assert!(!notices[0].error);
+    assert_eq!(notices[0].text, skipped);
+    let app =
+        native_select_all_app(Some(r#"[{"keys":"Mod+A","command":"select.all","remove":true},{"keys":"Mod+J","command":"select.all"}]"#));
+    assert_eq!(app.shortcut_command(chord), None);
+    assert_eq!(app.shortcut_command(egui::KeyboardShortcut::new(egui::Modifiers::COMMAND, egui::Key::J)).as_deref(), Some("select.all"));
+}
+
 #[test]
 fn assigns_a_key_confirms_conflicts_and_restores_saved_preferences() {
     let prefs = Arc::new(Mutex::new(HashMap::new()));

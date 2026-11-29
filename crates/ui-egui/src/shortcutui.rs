@@ -54,25 +54,48 @@ pub fn load(app: &mut RustGisApp) {
     if let Some(changes) = app.services.load_pref.as_ref().and_then(|load| load(PREF)) {
         app.ui.shortcut_preferences_blocked = !app.ui.keymap.apply_preferences(&changes);
     }
-    // A stored shortcut on a key the menu bar keeps would never run.
-    let kept: Vec<Chord> = app.ui.keymap.bindings.iter().map(|b| b.chord).filter(|c| reserved(app, *c)).collect();
+    // A forwarded menu key reaches its own command; other bindings on menu keys cannot run.
+    let kept: Vec<Chord> = app.ui.keymap.bindings.iter().filter(|b| reserved(app, b.chord, &b.command)).map(|b| b.chord).collect();
     app.ui.keymap.bindings.retain(|b| !kept.contains(&b.chord));
+    report_skipped(app, &kept);
 }
 
-/// Whether the native menu bar keeps a key combination for itself.
-fn reserved(app: &RustGisApp, chord: Chord) -> bool {
-    app.ui.reserved_shortcuts.iter().any(|k| {
+/// One notice for menu conflicts left out of loaded preferences or a confirmed portable import.
+/// The total counts every skipped binding; the short key list says when more are left out.
+pub(crate) fn report_skipped(app: &mut RustGisApp, skipped: &[Chord]) {
+    if !skipped.is_empty() {
+        let mut keys = skipped.iter().take(5).map(|c| c.text(cfg!(target_os = "macos"))).collect::<Vec<_>>().join(", ");
+        if skipped.len() > 5 {
+            keys.push_str(", …");
+        }
+        let message = if skipped.len() == 1 {
+            "{count} shortcut binding was not loaded because its key is kept by the native menu: {keys}"
+        } else {
+            "{count} shortcut bindings were not loaded because their keys are kept by the native menu: {keys}"
+        };
+        app.session.notify(crate::i18n::fmt(message, &[("count", &skipped.len().to_string()), ("keys", &keys)]), false);
+    }
+}
+
+/// Whether the native menu bar prevents this command from using a chord. A menu that forwards
+/// the chord to its own command keeps it from every other command, including imported bindings.
+pub(crate) fn reserved(app: &RustGisApp, chord: Chord, command: &str) -> bool {
+    let same = |k: &egui::KeyboardShortcut| {
         (k.modifiers.command || k.modifiers.mac_cmd) == chord.command
             && k.modifiers.alt == chord.alt
             && k.modifiers.shift == chord.shift
             && k.logical_key == chord.key
-    })
+    };
+    if let Some((_, own)) = app.ui.forwarded_shortcuts.iter().find(|(k, _)| same(k)) {
+        return *own != command;
+    }
+    app.ui.reserved_shortcuts.iter().any(same)
 }
 
 fn assign(app: &mut RustGisApp, editor: &mut Editor, chord: Chord, target: Target) {
     if keymap::is_clipboard(chord) {
         editor.notice_clipboard = true;
-    } else if reserved(app, chord) {
+    } else if reserved(app, chord, &target.command) {
         editor.notice_reserved = true;
     } else if app.ui.keymap.command_for(chord).is_some_and(|b| !b.runs(&target.command, &target.params)) {
         editor.pending = Some((chord, target));
@@ -383,6 +406,17 @@ mod tests {
         load(&mut app);
         assert!(app.ui.keymap.command_for(quit).is_none());
         assert!(app.ui.keymap.command_for(Chord::parse("Mod+J").unwrap()).is_some());
+        // Select All's menu item forwards its key: its own command may be restored, not another.
+        let all = Chord::parse("Mod+A").unwrap();
+        app.ui.forwarded_shortcuts = vec![(egui::KeyboardShortcut::new(egui::Modifiers::COMMAND, egui::Key::A), "select.all")];
+        app.ui.keymap.remove(all);
+        editor.notice_reserved = false;
+        assign(&mut app, &mut editor, all, Target { command: "select.all".into(), params: Value::Null });
+        assert!(!editor.notice_reserved);
+        assert_eq!(app.ui.keymap.command_for(all).unwrap().command, "select.all");
+        assign(&mut app, &mut editor, all, Target { command: "select.clear".into(), params: Value::Null });
+        assert!(editor.notice_reserved);
+        assert_eq!(app.ui.keymap.command_for(all).unwrap().command, "select.all");
         // ⌃T (Ctrl without ⌘) isn't the bare T.
         assert!(app.shortcut_command(egui::KeyboardShortcut::new(egui::Modifiers::CTRL, egui::Key::T)).is_none());
     }

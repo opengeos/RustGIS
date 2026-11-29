@@ -427,7 +427,8 @@ pub fn clipboard_text() -> Option<String> {
 }
 
 /// The key combinations the menu bar keeps: its items' fixed ones and macOS's own (Hide, Hide
-/// Others, Minimize). A shortcut on one would never reach the app.
+/// Others, Minimize). A shortcut on one would never reach the app, except the menu's own
+/// commands whose keys it forwards ([`forwarded`]).
 pub fn reserved() -> Vec<KeyboardShortcut> {
     let cmd = |m: Modifiers, key: Key| KeyboardShortcut::new(Modifiers::COMMAND | m, key);
     let mut keys: Vec<KeyboardShortcut> = MENUS
@@ -440,6 +441,22 @@ pub fn reserved() -> Vec<KeyboardShortcut> {
         .collect();
     keys.extend([cmd(Modifiers::NONE, Key::H), cmd(Modifiers::ALT, Key::H), cmd(Modifiers::NONE, Key::M)]);
     keys
+}
+
+/// Fixed menu keys sent back as key events: they may keep their own command in the keymap,
+/// while a focused text field still takes them first. Other commands cannot take these keys.
+pub fn forwarded() -> Vec<(KeyboardShortcut, &'static str)> {
+    MENUS
+        .iter()
+        .flat_map(|(_, rows)| rows.iter())
+        .filter_map(|row| match *row {
+            Item(_, SelectAll, Some((key, shift))) => Some((
+                KeyboardShortcut::new(if shift { Modifiers::COMMAND | Modifiers::SHIFT } else { Modifiers::COMMAND }, key),
+                "select.all",
+            )),
+            _ => None,
+        })
+        .collect()
 }
 
 /// Whether a native panel (a file dialog) has the keys rather than the app's window.
@@ -501,6 +518,9 @@ mod tests {
     #[test]
     fn items_name_commands_that_exist() {
         let mut app = RustGisApp::new(Session::new(Project::default()));
+        app.ui.reserved_shortcuts = reserved();
+        app.ui.forwarded_shortcuts = forwarded();
+        let mut app = app.with_services(Default::default());
         // Those that open a native file dialog, quit or go online aren't run here.
         const NOT_RUN: &[&str] = &["ui.open", "ui.save", "ui.saveAs", "ui.addData", "ui.quit", "ui.checkUpdate"];
         let mut seen = 0;
