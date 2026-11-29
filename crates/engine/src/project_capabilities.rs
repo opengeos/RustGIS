@@ -313,15 +313,19 @@ fn command_masks_by_raster(id: &str, params: &Value) -> bool {
 /// `keep_order` (or escapes, which could hide it).
 fn command_adds_kept_class_order(id: &str, params: &Value) -> bool {
     match id {
-        "style.add" | "style.import" | "layer.addLayerFile" | "map.import" | "project.openText" => crate::cmd::items::inline_text(params)
-            .ok()
-            .flatten()
-            .filter(|t| t.contains("keep_order") || t.contains('\\'))
-            .and_then(|t| serde_json::from_str::<Value>(&t).ok())
-            .is_some_and(|v| holds_kept_class_order(&v)),
+        "style.add" | "style.import" | "layer.addLayerFile" | "map.import" => {
+            crate::cmd::items::inline_text(params).ok().flatten().is_some_and(|t| text_keeps_class_order(&t))
+        }
+        // It opens its `text` only, whatever else the step holds.
+        "project.openText" => params.get("text").and_then(Value::as_str).is_some_and(text_keeps_class_order),
         "script.run" => params.get("script").and_then(Value::as_str).is_some_and(|s| script_uses(s, command_adds_kept_class_order)),
         _ => false,
     }
+}
+
+/// Whether saved JSON text holds a Unique Values renderer that keeps its class order.
+fn text_keeps_class_order(text: &str) -> bool {
+    (text.contains("keep_order") || text.contains('\\')) && serde_json::from_str::<Value>(text).is_ok_and(|v| holds_kept_class_order(&v))
 }
 
 /// A saved `labels.placement` that has a class remove duplicates, read as the command reads it
@@ -1259,7 +1263,8 @@ fn removes_duplicate_labels(layer: &Layer) -> bool {
 const UNIQUE_KEEP_ORDER: &str = "unique-keep-order";
 
 /// Whether saved JSON holds a Unique Values renderer that keeps its class order, wherever it is
-/// (a style's, a layer's, a map's or a project's).
+/// (a style's, a layer's, a map's or a project's), in JSON text a string carries too (a saved
+/// step's inline project).
 fn holds_kept_class_order(v: &Value) -> bool {
     match v {
         Value::Object(o) => {
@@ -1267,6 +1272,7 @@ fn holds_kept_class_order(v: &Value) -> bool {
                 || o.values().any(holds_kept_class_order)
         }
         Value::Array(a) => a.iter().any(holds_kept_class_order),
+        Value::String(s) => s.contains("keep_order") && text_keeps_class_order(s),
         _ => false,
     }
 }
@@ -2078,6 +2084,22 @@ mod tests {
             assert_eq!(needs(tool, text), ["unique-keep-order"], "{tool} {}", &text[..40]);
             assert!(needs(tool, &text.replace("\"keep_order\":true", "\"keep_order\":false")).is_empty(), "{tool}");
         }
+        // `project.openText` opens its `text`, whatever `data` holds (#3385 review).
+        let sorted = text.replace("\"keep_order\":true", "\"keep_order\":false");
+        let data = {
+            use base64::Engine;
+            base64::engine::general_purpose::STANDARD.encode(&sorted)
+        };
+        let both = |text: &str| {
+            let params = json!({"text": text, "data": data});
+            model_capabilities(&[ModelStep { tool: "project.openText".into(), params }], None)
+        };
+        assert_eq!(both(text), ["unique-keep-order"]);
+        assert!(both(&sorted).is_empty());
+        // A project that opens another one from its own saved step requires what that one keeps.
+        let mut outer: Value = serde_json::from_str(&sorted).unwrap();
+        outer["tasks"] = json!([{"name": "Open", "steps": [{"title": "Open", "command": "project.openText", "params": {"text": text}}]}]);
+        assert_eq!(needs("project.openText", &outer.to_string()), ["unique-keep-order"]);
     }
 
     /// `report.existingTemplate` imports a layout file as `layout.import` does, so a step of it
