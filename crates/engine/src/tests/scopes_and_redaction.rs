@@ -1354,6 +1354,36 @@ fn project_log_scrubs_active_logins_and_s3_wrappers() {
     assert!(!clipped_err.contains(&active_secret[..8]), "clipped error leaked active login prefix: {clipped_err}");
 }
 
+/// A project's anonymous raster layer read whole again as the project is checked (not read in
+/// place) is fetched anonymously: the layer's flag reaches its raster before the read, as the
+/// raster doesn't save it.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn project_repair_reloads_an_anonymous_raster_anonymously() {
+    if isolate_process_test("tests::scopes_and_redaction::project_repair_reloads_an_anonymous_raster_anonymously") {
+        return;
+    }
+    use std::sync::Mutex;
+    let captured: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let cap_cb = captured.clone();
+    rustgis_data::source::remote::set_fetcher(move |url, _want, done| {
+        cap_cb.lock().unwrap_or_else(|e| e.into_inner()).push(url.to_string());
+        done(Err(rustgis_data::source::remote::Failed::Other("captured".into())));
+    });
+    let address =
+        rustgis_data::login_address::bind("0123456789abcdef", "https://repair.example.org", "https://repair.example.org/dem.tif").unwrap();
+    let mut rl = rustgis_map::raster::RasterLayer::unread_in_place(address.clone());
+    rl.in_place = false;
+    assert!(!rl.anonymous);
+    let mut layer = rustgis_map::Layer::new_raster(1, "DEM", rl);
+    layer.anonymous = true;
+    let mut p = Project::default();
+    p.maps[0].layers.push(layer);
+    let _ = p.normalize_after("while testing");
+    let urls = captured.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    assert_eq!(urls, [format!("rustgis-anonymous:{address}")], "the reload was not anonymous");
+}
+
 /// A login far longer than the fixed margin a parameter is cut to before it is scrubbed (a
 /// bearer token or API key has no length cap) is still taken out whole where it crosses the bound
 /// the log keeps, in a text and in a field name.

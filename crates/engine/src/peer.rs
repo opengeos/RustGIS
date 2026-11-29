@@ -382,6 +382,10 @@ fn reopen(p: &mut Project, at: &At) {
             }
         }
         rustgis_map::LayerRole::Raster => {
+            let anonymous = layer.anonymous;
+            if let Some(raster) = &mut layer.raster {
+                raster.anonymous |= anonymous;
+            }
             if let Some(raster) = &mut layer.raster
                 && let Err(e) = raster.reload()
             {

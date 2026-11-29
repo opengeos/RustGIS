@@ -1806,6 +1806,11 @@ impl Project {
                         src.error = Some(error);
                     }
                 }
+                // The raster reads as its layer does: the flag isn't saved with the raster, so it
+                // is mirrored before any read below, not only for those read in place.
+                if let Some(rl) = &mut l.raster {
+                    rl.anonymous |= l.anonymous;
+                }
                 // Read in place, read together below.
                 if let Some(rl) = &mut l.raster
                     && rl.data.is_none()
