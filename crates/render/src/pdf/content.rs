@@ -20,7 +20,7 @@ use crate::vector::{Brush, Clip, GlyphRun, Group, Image, Item, Pixels, Stroke};
 /// Writes the content of a page `size` (drawing pixels) shown at `page` (points); its content
 /// stream's and resource dictionary's object numbers.
 pub(super) fn page(
-    doc: &mut Doc,
+    doc: &mut Doc<'_>,
     fonts: &mut Fonts,
     layers: &mut Layers,
     size: (f32, f32),
@@ -120,8 +120,8 @@ struct State {
     miter: Option<f32>,
 }
 
-struct Writer<'a> {
-    doc: &'a mut Doc,
+struct Writer<'a, 'out> {
+    doc: &'a mut Doc<'out>,
     fonts: &'a mut Fonts,
     layers: &'a mut Layers,
     res: Resources,
@@ -132,7 +132,7 @@ struct Writer<'a> {
     siblings: HashMap<(Option<usize>, String), usize>,
 }
 
-impl Writer<'_> {
+impl Writer<'_, '_> {
     /// Writes `items` in order.
     fn items(&mut self, out: &mut Vec<u8>, st: &mut State, items: &[Item]) {
         let mut rest = items.iter().peekable();

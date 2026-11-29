@@ -7,6 +7,7 @@ pub(super) use table::table_work;
 
 use std::path::Path;
 
+use rustgis_data::capped::Limit;
 use rustgis_data::io::{GpkgMode, GpkgTable, GpkgWritten};
 use rustgis_data::raster::Crs;
 use rustgis_render::View;
@@ -178,7 +179,7 @@ pub fn map_png_fitted(s: &mut Session, dpi: f64) -> Result<Vec<u8>, String> {
 /// without their cast shadows are said ([`saying_shadows`]).
 pub fn map_png(s: &mut Session, width: Option<f64>, height: Option<f64>, dpi: Option<f64>) -> Result<Vec<u8>, String> {
     let view_size = s.view_size;
-    saying_shadows(s, "The map image", |s| png_of(s.map_mut(), view_size, width, height, dpi))
+    saying_shadows(s, "The map image", |s| png_of(s.map_mut(), view_size, width, height, dpi, &Limit::none()))
 }
 
 /// [`map_png`] for a caller that draws several frames inside one [`saying_shadows`], which says
@@ -186,7 +187,7 @@ pub fn map_png(s: &mut Session, width: Option<f64>, height: Option<f64>, dpi: Op
 #[cfg(not(target_arch = "wasm32"))]
 pub(super) fn map_png_unsaid(s: &mut Session, width: Option<f64>, height: Option<f64>, dpi: Option<f64>) -> Result<Vec<u8>, String> {
     let view_size = s.view_size;
-    png_of(s.map_mut(), view_size, width, height, dpi)
+    png_of(s.map_mut(), view_size, width, height, dpi, &Limit::none())
 }
 
 /// Runs `draw`, which draws maps or pages for `s` (an image, an export, a shared item), and says
@@ -217,18 +218,20 @@ pub(crate) fn shadow_warnings(what: &str, said: &rustgis_render::ShadowsSaid) ->
     out
 }
 
-/// Renders `map` at its camera in a view of `(vw, vh)` points (or a requested size) to PNG bytes.
+/// Renders `map` at its camera in a view of `(vw, vh)` points (or a requested size) to PNG bytes,
+/// held to `limit`.
 pub(super) fn png_of(
     map: &mut rustgis_map::Map,
     view_size: (f64, f64),
     width: Option<f64>,
     height: Option<f64>,
     dpi: Option<f64>,
+    limit: &Limit,
 ) -> Result<Vec<u8>, String> {
     let view = export_view(map.camera, view_size, width, height, dpi);
     // Past the canvas's limit the picture would be cut off at its top left: refused instead.
     fits_pixels(&view, false)?;
-    rustgis_render::render_png(map, &view)
+    rustgis_render::render_png_within(map, &view, limit)
 }
 
 /// Refuses an export of `view` with a side past the [`rustgis_render::MAX_SIDE`] pixels a canvas
@@ -421,17 +424,21 @@ pub(crate) fn map_work(s: &Session, p: &Value) -> Result<Work, String> {
         return Err("cog is for a GeoTIFF (.tif or .tiff) export".into());
     }
     let (mut map, view_size) = (s.map().detached(), s.view_size);
-    let download = s.download_room()?.is_some();
+    let download = s.download_room()?;
     Ok(Box::new(move || {
         let mut shadows = Vec::new();
         let mut held = None;
         let written = (|| {
-            let (png, said) = rustgis_render::shadows_said(|| png_of(&mut map, view_size, width, height, dpi));
+            let (png, said) = rustgis_render::shadows_said(|| {
+                super::exports::held_to(download.map(|room| (room, path.as_str())), |limit| {
+                    png_of(&mut map, view_size, width, height, dpi, limit)
+                })
+            });
             let png = png?;
             shadows = shadow_warnings(&path, &said);
             rustgis_data::progress::check().map_err(|e| e.to_string())?;
             let bytes = png.len();
-            held = super::exports::place(download, &path, png)?;
+            held = super::exports::place(download.is_some(), &path, png)?;
             Ok(json!({"path": path, "bytes": bytes}))
         })();
         // What the size limit did, and layers drawn without their cast shadows, are said of a

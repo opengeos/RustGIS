@@ -48,13 +48,19 @@ impl Limit {
     }
 
     /// Whether there is a limit to pass: false for [`Limit::none`].
-    pub(crate) fn bounded(&self) -> bool {
+    pub fn bounded(&self) -> bool {
         self.max != usize::MAX
     }
 
+    /// The most bytes the limit holds.
+    pub fn most(&self) -> usize {
+        self.max
+    }
+
     /// Refuses, and notes the limit passed, when files that come to `bytes` can't be held: for a
-    /// writer to ask before it builds a large piece of them that would then be refused.
-    pub(crate) fn fits(&self, bytes: usize) -> Result<()> {
+    /// writer to ask before it builds a large piece of them that would then be refused, or as it
+    /// makes a file somewhere else than a buffer of this limit.
+    pub fn fits(&self, bytes: usize) -> Result<()> {
         if bytes <= self.max {
             return Ok(());
         }
