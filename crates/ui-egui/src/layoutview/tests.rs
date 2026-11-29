@@ -940,6 +940,26 @@ fn zooming_a_turned_world_frame_keeps_the_map_under_the_pointer() {
     assert!((after.0.x - before.0.x).hypot(after.0.y - before.0.y) < after.1, "the anchor moved: {before:?} → {after:?}");
 }
 
+/// Zoomed about a far corner of a frame many worlds wide, the centre stops at the map's edge, as
+/// the map view's does, rather than at a meridian turns away (#3362).
+#[test]
+fn zooming_a_very_coarse_turned_frame_keeps_its_centre_on_the_map() {
+    use rustgis_engine::map::layout::ElementKind;
+    let mut app = RustGisApp::with_sample();
+    app.run("layout.new", json!({"name": "Zoom"})).unwrap();
+    let li = app.session.active_layout.unwrap();
+    let id = app.session.project.layouts[li].first_frame().unwrap();
+    app.run("layout.update", json!({"layout": li, "element": id, "scale": 1e10, "bearing": 30, "center": [0.0, 0.0]})).unwrap();
+    let layout = app.session.project.layouts[li].clone();
+    let e = layout.element(id).unwrap().clone();
+    super::zoom_frame(&mut app, &layout, li, id, 0.5, (e.x + e.w, e.y + e.h));
+    let Some(ElementKind::MapFrame { center, scale, .. }) = app.session.project.layouts[li].element(id).map(|e| e.kind.clone()) else {
+        panic!("not a map frame")
+    };
+    assert_eq!(scale, 5e9);
+    assert!(center.x.abs() <= 270.001 && center.y.abs() <= 85.06, "{center:?}");
+}
+
 /// A wheel zoom still waiting is applied, not lost, when another frame is zoomed; one waiting
 /// for a frame of another layout is dropped, never applied to the open layout.
 #[test]

@@ -373,6 +373,8 @@ pub(super) fn zoom_frame(app: &mut RustGisApp, layout: &Layout, li: usize, id: u
         let after = c.to_map(sx, sy, w, h);
         c.center.x += anchor.x - after.x;
         c.center.y += anchor.y - after.y;
+        // The centre within the map's bounds, as there; only the centre is read from here.
+        c.clamp();
         if let Some(ll) = m.to_lonlat(c.center) {
             let _ = app.run("layout.update", json!({"layout": li, "element": id, "scale": new_scale, "center": [ll.x, ll.y]}));
         }
