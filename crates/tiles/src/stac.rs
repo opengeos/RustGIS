@@ -925,12 +925,24 @@ fn has_scheme(s: &str) -> bool {
     bytes.next().is_some_and(|b| b.is_ascii_alphabetic()) && bytes.all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.'))
 }
 
-fn resolve_plain(base: &str, href: &str) -> Option<String> {
+/// Whether `href` begins with a URI scheme even without `//` (`data:`, `mailto:`): a letter, then
+/// letters, digits, `+`, `-` or `.`, then a colon. A single letter (`c:/a.tif`) is a drive, not a
+/// scheme, which matches what `check_asset_scheme` names.
+fn has_uri_scheme(href: &str) -> bool {
+    href.split_once(':').is_some_and(|(s, _)| {
+        s.len() > 1
+            && s.starts_with(|c: char| c.is_ascii_alphabetic())
+            && s.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'))
+    })
+}
+
+fn resolve_plain(base: &str, href: &str, limit: usize, schemes: bool) -> Option<String> {
     let href = href.trim();
     if href.is_empty() || href.len() > limit || href.chars().any(char::is_control) {
         return None;
     }
-    if has_scheme(href) {
+    // A document's address with a scheme of its own (`data:`, `mailto:`) is kept as written too.
+    if has_scheme(href) || (schemes && has_uri_scheme(href)) {
         return Some(href.to_string());
     }
     let (scheme, rest) = base.split_once("://")?;
