@@ -345,6 +345,13 @@ whose `subtitle` is text require it too; `""` and `null` need nothing. A saved `
 `report.existingTemplate` carrying such a legend requires it as well, and a layout file
 (`.rgislayout`) with one lists it in its header.
 
+Projects with a legend that nests a layer's sizes (`"sizes": "nested"` on a legend element)
+require `layout-legend-nested-sizes`, so an older reader refuses them instead of drawing rows and
+saving the legend again without the setting (#3347). Saved `layout.addElement` and `layout.update`
+commands with that value require it too; `"rows"` and `null` need nothing. A saved `layout.import`
+or `report.existingTemplate` carrying such a legend requires it as well, and a layout file
+(`.rgislayout`) with one lists it in its header.
+
 Projects with a legend that shows feature counts (`show_counts` on a legend element) require
 `layout-legend-counts`, so an older reader refuses them instead of drawing no numbers and saving
 the legend again without the setting (#3237). Saved `layout.addElement` and `layout.update`
@@ -422,6 +429,10 @@ A saved `layout.publication` that leaves out or sets up its legend (`legend` as 
 object that gives something, #3095) requires `layout-publication-legend`, so an older reader
 refuses it instead of making the default legend. `null`, a `legend` of `{}`, a blank `title` and
 an empty `exclude` need nothing.
+
+A saved `layout.publication` that gives its extent in the map's coordinate system (`crs`, #3322)
+requires `layout-publication-crs`, so an older reader refuses it instead of reading the extent as
+degrees. A `crs` of `null` needs nothing.
 
 ## New dependencies
 
