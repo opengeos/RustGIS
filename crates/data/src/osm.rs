@@ -31,17 +31,31 @@ const MAX_RELATIONS: usize = MAX_NODES / 40;
 /// so 24 times leaves the busiest kind, ways, about twice what Berlin needs of its third.
 /// Split across nodes, ways and relations so heavy tags on one kind cannot starve the others.
 const TEXT_BYTES_PER_FILE_BYTE: usize = 24;
-/// The text budget's floor (a small file still reads whole) and ceiling, within the memory the
-/// node and way caps already allow.
+/// The text budget's floor (a small file still reads whole) and its most: 4 GiB on a 64-bit
+/// build, 1 GiB where `usize` is 32 bits (the browser, a 32-bit phone).
 const MIN_TEXT_BYTES: usize = if cfg!(target_arch = "wasm32") { 64 << 20 } else { 256 << 20 };
-#[cfg(target_arch = "wasm32")]
+#[cfg(not(target_pointer_width = "64"))]
 const MAX_TEXT_BYTES: usize = 1 << 30;
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(target_pointer_width = "64")]
 const MAX_TEXT_BYTES: usize = 4 << 30;
 
-/// The tag and role text budget of a file of `len` bytes ([`TEXT_BYTES_PER_FILE_BYTE`]).
+/// The tag and role text budget of a file of `len` bytes: [`TEXT_BYTES_PER_FILE_BYTE`] times its
+/// size, from [`MIN_TEXT_BYTES`] up to what this computer plans for one job
+/// ([`crate::memory::planned`], at most [`MAX_TEXT_BYTES`]). The browser doesn't say its memory,
+/// so there the ceiling is [`MAX_TEXT_BYTES`] itself, with [`MAX_NODES`] already smaller there.
+/// What is past the budget is left out and said, with a smaller extract as the way out.
 fn text_limit_for(len: usize) -> usize {
-    len.saturating_mul(TEXT_BYTES_PER_FILE_BYTE).clamp(MIN_TEXT_BYTES, MAX_TEXT_BYTES)
+    let ceiling = if cfg!(target_arch = "wasm32") {
+        MAX_TEXT_BYTES
+    } else {
+        crate::memory::planned(MIN_TEXT_BYTES, MAX_TEXT_BYTES, 1)
+    };
+    text_limit_within(len, ceiling)
+}
+
+/// [`text_limit_for`] with a given `ceiling`.
+fn text_limit_within(len: usize, ceiling: usize) -> usize {
+    len.saturating_mul(TEXT_BYTES_PER_FILE_BYTE).clamp(MIN_TEXT_BYTES, ceiling.max(MIN_TEXT_BYTES))
 }
 /// Per-tag overhead (one `(String, String)` entry) charged beside key/value text bytes so
 /// zero-length `("", "")` tag pairs from string-table index 0 cannot allocate unbounded entries.
@@ -1922,11 +1936,16 @@ pub(crate) mod tests {
     /// extract (Berlin's 100 MB holds 721 MiB of tag text) keeps its tags.
     #[test]
     fn text_budget_follows_the_file_size() {
-        assert_eq!(text_limit_for(0), MIN_TEXT_BYTES);
-        assert_eq!(text_limit_for(1 << 20), MIN_TEXT_BYTES);
-        assert_eq!(text_limit_for(usize::MAX), MAX_TEXT_BYTES);
-        if cfg!(not(target_arch = "wasm32")) {
-            let berlin = text_limit_for(100_000_000);
+        assert_eq!(text_limit_within(0, MAX_TEXT_BYTES), MIN_TEXT_BYTES);
+        assert_eq!(text_limit_within(1 << 20, MAX_TEXT_BYTES), MIN_TEXT_BYTES);
+        assert_eq!(text_limit_within(usize::MAX, MAX_TEXT_BYTES), MAX_TEXT_BYTES);
+        // The computer's share caps it, never below the floor.
+        assert_eq!(text_limit_within(100_000_000, 1 << 30), 1 << 30);
+        assert_eq!(text_limit_within(100_000_000, 0), MIN_TEXT_BYTES);
+        let planned = text_limit_for(usize::MAX);
+        assert!((MIN_TEXT_BYTES..=MAX_TEXT_BYTES).contains(&planned), "{planned}");
+        if cfg!(target_pointer_width = "64") {
+            let berlin = text_limit_within(100_000_000, MAX_TEXT_BYTES);
             assert_eq!(berlin, 2_400_000_000);
             // Each kind's third is above the 393 MiB Berlin's ways need.
             assert!(berlin / 3 > 393 << 20);
