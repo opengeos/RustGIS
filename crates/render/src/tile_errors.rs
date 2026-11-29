@@ -40,7 +40,7 @@ impl Bands {
     /// A band that says `absent`.
     pub(crate) fn band(&mut self, absent: &[String]) {
         match &mut self.0 {
-            Some(all) => all.retain(|e| absent.contains(e)),
+            Some(all) => all.retain(|e| absent.iter().any(|other| without_status(other) == without_status(e))),
             None => self.0 = Some(absent.to_vec()),
         }
     }
@@ -54,6 +54,12 @@ impl Bands {
     pub(crate) fn finish(self) -> Vec<String> {
         self.0.unwrap_or_default()
     }
+}
+
+/// An absence without the status it was answered with and what follows from that: a server may
+/// answer 404 for one band's tiles and 410 for another's, and has neither.
+fn without_status(absent: &str) -> &str {
+    absent.rsplit_once(" (HTTP ").map_or(absent, |(what, _)| what)
 }
 
 /// Tile error reason `e` without its counts of tiles ("12 tiles left out", "3 tiles are partial",
@@ -108,6 +114,17 @@ fn without_urls(e: &str) -> String {
 #[cfg(test)]
 mod tests {
     use rustgis_map::{Map, TileKind, TileLayer};
+
+    /// Bands agree on what has no tile in view whatever status each was answered with, and on each
+    /// of a layer's sources by itself.
+    #[test]
+    fn bands_agree_whatever_the_status() {
+        let of = |source: &str, status| format!("L: its source \"{source}\": {}", rustgis_tiles::none_on_the_server(status));
+        let mut bands = super::Bands::default();
+        bands.band(&[of("a", 404), of("b", 404)]);
+        bands.band(&[of("a", 410)]);
+        assert_eq!(bands.finish(), [of("a", 404)]);
+    }
 
     /// An error is said under the layer it names, whatever colons the name holds, each kind under
     /// a key of its own that no count changes.

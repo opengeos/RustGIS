@@ -548,7 +548,8 @@ fn collect(d: rustgis_tiles::Drawn, t: &TileLayer, out: &mut TileOutput) {
         out.errors.push(format!("{name}: {e}"));
     }
     if let Some(e) = d.absent {
-        out.absent.push(format!("{name}: {e}"));
+        // One for each of a style's sources: a tilted view's bands may agree on some of them.
+        out.absent.extend(e.split("; ").map(|e| format!("{name}: {e}")));
     }
     // The layer's opacity fades its text and icons as it fades the rest of what it draws (#1358).
     let _layer = crate::approximations::NamedLayer::new(name);
@@ -1096,9 +1097,9 @@ pub(crate) mod tests {
             } else if url == "https://tiles.test/style.json" {
                 let style = r##"{"version": 8, "sources": {}, "layers": [{"id": "bg", "type": "background", "paint": {"background-color": "#2050e0"}}]}"##;
                 done(Ok(style.as_bytes().to_vec()));
-            } else if url == "https://tiles.test/one-gone-style.json" {
+            } else if let Some(there) = url.strip_prefix("https://tiles.test/gone-style/") {
                 let source = |kind: &str| serde_json::json!({"type": "raster", "tiles": [format!("https://tiles.test/{kind}/{{z}}/{{x}}/{{y}}.png")]});
-                let style = serde_json::json!({"version": 8, "sources": {"there": source("red"), "retired": source("gone")},
+                let style = serde_json::json!({"version": 8, "sources": {"there": source(there), "retired": source("gone")},
                     "layers": [{"id": "a", "type": "raster", "source": "there"}, {"id": "b", "type": "raster", "source": "retired"}]});
                 done(Ok(serde_json::to_vec(&style).unwrap()));
             } else if url == "https://tiles.test/missing-source-style.json" {
@@ -1883,13 +1884,18 @@ pub(crate) mod tests {
         let view = View { width: 200.0, height: 100.0, pixels_per_point: 1.0, camera, sky: false };
         let mut map = Map::new("Map");
         map.basemap = rustgis_map::Basemap::Blank;
-        map.tiles.push(TileLayer::new("Style", TileKind::Style, "https://tiles.test/one-gone-style.json"));
+        map.tiles.push(TileLayer::new("Style", TileKind::Style, "https://tiles.test/gone-style/red"));
         let r = crate::render_complete(&mut map, &view).unwrap();
         let said = "Style: its source \"retired\": none of the tiles in view are on the server (HTTP 404)";
         assert!(matches!(&r.tile_errors[..], [e] if e.starts_with(said)), "{:?}", r.tile_errors);
         assert!(r.pixmap.pixel(100, 50).is_some_and(|p| p.red() > 200 && p.green() < 60), "the other source drew");
         let live = place_said(&map.tiles[0], &view);
         assert_eq!(live.as_deref(), r.tile_errors[0].strip_prefix("Style: "), "placed for the GPU, the same");
+        // Both of them: each said by itself.
+        map.tiles = vec![TileLayer::new("Style", TileKind::Style, "https://tiles.test/gone-style/gone")];
+        let said = crate::render_complete(&mut map, &view).unwrap().tile_errors;
+        let of = |id: &str| said.iter().filter(|e| e.starts_with(&format!("Style: its source \"{id}\": none of the tiles"))).count();
+        assert_eq!((said.len(), of("there"), of("retired")), (2, 1, 1), "{said:?}");
     }
 
     /// What a raster tile layer placed for the GPU says.

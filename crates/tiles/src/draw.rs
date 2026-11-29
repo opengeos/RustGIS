@@ -810,9 +810,14 @@ fn of_source(r: &Resolved, id: &str, none: String) -> String {
     if r.style.sources.len() < 2 {
         return none;
     }
-    // A style's own text: short, and without what a drawing's errors are split at.
-    let id: String = id.chars().filter(|c| !c.is_control() && *c != ';').take(60).collect();
-    format!("its source \"{id}\": {none}")
+    format!("its source \"{}\": {none}", source_name(id))
+}
+
+/// Source `id`, a style's own text, as a notice names it: at most 60 characters, and without what a
+/// drawing's errors are split at, ending in "…" when any of it is left out.
+fn source_name(id: &str) -> String {
+    let name: String = id.chars().filter(|c| !c.is_control() && *c != ';').take(60).collect();
+    if name == id { name } else { name + "…" }
 }
 
 /// What to say of a picture source whose server has none of the tiles in view, answering
@@ -1409,6 +1414,14 @@ pub(crate) mod tests {
         // A source drawn from zoom 11 keeps it, its tiles nearest the view's centre, rather than
         // falling back to a zoom it has none of.
         assert_eq!(zoom_of(6000.0, 3400.0, 2.0, 11), 11);
+    }
+
+    #[test]
+    fn a_source_name_says_when_it_is_shortened() {
+        assert_eq!(super::source_name("satellite"), "satellite");
+        assert_eq!(super::source_name(&"é".repeat(60)), "é".repeat(60));
+        assert_eq!(super::source_name(&"é".repeat(61)), "é".repeat(60) + "…");
+        assert_eq!(super::source_name("a; b"), "a b…");
     }
 
     /// A source of pictures with no tile in view says so; one of elevations or vector tiles, whose
