@@ -877,6 +877,8 @@ pub struct Example {
     pub rounded_down: bool,
     /// Geographic without an EPSG code (no GeographicTypeGeoKey): read as WGS 84, said.
     pub no_epsg: bool,
+    /// In strips of `tile` rows as wide as the image (#2592), no overviews.
+    pub strips: bool,
 }
 
 impl Default for Example {
@@ -902,6 +904,7 @@ impl Default for Example {
             wavelengths: false,
             rounded_down: false,
             no_epsg: false,
+            strips: false,
         }
     }
 }
@@ -914,7 +917,7 @@ pub fn example_with(e: &Example) -> Vec<u8> {
     let planes = if e.planar { nb } else { 1 };
     let per_chunk = nb / planes;
     let mut sizes = vec![size];
-    while !e.no_overviews && *sizes.last().unwrap_or(&tile) > tile {
+    while !e.no_overviews && !e.strips && *sizes.last().unwrap_or(&tile) > tile {
         let last = *sizes.last().unwrap_or(&tile);
         sizes.push(if e.rounded_down { last / 2 } else { last.div_ceil(2) });
     }
@@ -931,13 +934,16 @@ pub fn example_with(e: &Example) -> Vec<u8> {
         .map(|&s| {
             let k = size / s;
             let n = s.div_ceil(tile);
+            // A strip is `tile` rows as wide as the image (the last one what is left).
+            let (count, cw) = if e.strips { (n, s) } else { (n * n, tile) };
             let mut chunks = Vec::new();
             for plane in 0..planes {
-                for i in 0..n * n {
-                    let (tx, ty) = (i % n, i / n);
-                    let mut c = Vec::with_capacity((tile * tile * per_chunk) as usize);
-                    for p in 0..tile * tile {
-                        let (x, y) = (tx * tile + p % tile, ty * tile + p / tile);
+                for i in 0..count {
+                    let (tx, ty) = if e.strips { (0, i) } else { (i % n, i / n) };
+                    let ch = if e.strips { tile.min(s - i * tile) } else { tile };
+                    let mut c = Vec::with_capacity((cw * ch * per_chunk) as usize);
+                    for p in 0..cw * ch {
+                        let (x, y) = (tx * cw + p % cw, ty * tile + p / cw);
                         for b in 0..per_chunk {
                             let band = if e.planar { plane } else { b };
                             let v = if x < s && y < s { value(x * k, y * k, band) } else { 0 };
@@ -982,7 +988,7 @@ pub fn example_with(e: &Example) -> Vec<u8> {
         };
     let mut ifds: Vec<Vec<(u16, V)>> = Vec::new();
     for (i, &s) in sizes.iter().enumerate() {
-        let n = (s.div_ceil(tile) * s.div_ceil(tile) * planes) as usize;
+        let n = (if e.strips { s.div_ceil(tile) } else { s.div_ceil(tile) * s.div_ceil(tile) } * planes) as usize;
         let tagged_huge = e.huge || (e.huge_overviews && i > 0);
         let mut t = vec![
             (254u16, V::L(vec![if i == 0 { 0 } else { 1 }])),
@@ -1005,11 +1011,13 @@ pub fn example_with(e: &Example) -> Vec<u8> {
             (262, V::S(vec![if e.classes && !(e.stray && i == 0) { 3 } else { e.photometric }])),
             (277, V::S(vec![nb as u16])),
             (284, V::S(vec![if e.planar { 2 } else { 1 }])),
-            (322, V::L(vec![tile])),
-            (323, V::L(vec![tile])),
-            (324, V::L(vec![0; n])),
-            (325, V::L(images.get(i).map_or(vec![chunk_len; n], |c| c.iter().map(|c| c.len() as u32).collect()))),
         ];
+        let counts = V::L(images.get(i).map_or(vec![chunk_len; n], |c| c.iter().map(|c| c.len() as u32).collect()));
+        if e.strips {
+            t.extend([(273, V::L(vec![0; n])), (278, V::L(vec![tile])), (279, counts)]);
+        } else {
+            t.extend([(322, V::L(vec![tile])), (323, V::L(vec![tile])), (324, V::L(vec![0; n])), (325, counts)]);
+        }
         // The samples past the colour ones (three of an RGB image, else one): the first alpha
         // when asked, the others undefined.
         let colours = if e.photometric == 2 { 3 } else { 1 };
@@ -1083,7 +1091,7 @@ pub fn example_with(e: &Example) -> Vec<u8> {
     out.extend_from_slice(&header_len.to_le_bytes());
     for (lvl, t) in ifds.iter_mut().enumerate() {
         for (tag, v) in t.iter_mut() {
-            if *tag == 324
+            if (*tag == 324 || *tag == 273)
                 && let V::L(offs) = v
             {
                 for (j, o) in offs.iter_mut().enumerate() {

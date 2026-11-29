@@ -923,7 +923,9 @@ fn with_stretch(info: Arc<Info>, file: String, look: Look, then: StretchThen) {
     // A file in strips (a data cube's, #2592): strips spread down the image, each the image's
     // width, as many as a stretch reads tiles and half the tiles' budget holds (the bound a map
     // tile's strips keep, see `draw`); none when not even one fits.
-    let per = info.layout.levels.get(coarsest).map_or(0, |l| l.tile_width as usize * l.tile_height as usize * info.layout.chunk_bands());
+    // A strip's values read, every band of it read when they are stored apart.
+    let bands = if info.layout.planar { info.shown_from(colour.clone()).len().max(1) } else { info.layout.chunk_bands() };
+    let per = info.layout.levels.get(coarsest).map_or(0, |l| l.tile_width as usize * l.tile_height as usize * bands);
     let take = if info.layout.strips { n.min(MAX_STATS_TILES).min(BUDGET / 2 / per.max(1)) } else { n.min(MAX_STATS_TILES) };
     let tiles: Vec<u32> =
         if info.layout.strips { (0..take).map(|k| (k * n / take.max(1)) as u32).collect() } else { (0..take as u32).collect() };
@@ -1430,11 +1432,16 @@ fn locate(info: &Info, level: usize, native: &[Option<Coord>], rows: u32) -> Vec
                 return None;
             }
             let (px, py) = (px as u32, py as u32);
-            let py = if rows > 1 { (py / rows * rows + rows / 2).min(l.height - 1) } else { py };
+            let py = block_row(py, rows, l.height);
             let idx = (py / th) * l.across() + px / tw;
             Some((idx, ((py % th) * tw + px % tw) as usize))
         })
         .collect()
+}
+
+/// Row `py`'s block of `rows` rows, its middle row (within the file's `height`): see [`locate`].
+fn block_row(py: u32, rows: u32, height: u32) -> u32 {
+    if rows > 1 { (py / rows * rows).saturating_add(rows / 2).min(height.saturating_sub(1)) } else { py }
 }
 
 fn draw(info: Arc<Info>, url: String, look: &Look, stretch: &[(f32, f32)], z: u8, x: u32, y: u32, done: Done) {
@@ -1515,15 +1522,17 @@ fn draw(info: Arc<Info>, url: String, look: &Look, stretch: &[(f32, f32)], z: u8
         done(Err("too many GeoTIFF tiles for one map tile".into()));
         return;
     }
-    // The strips kept for one map tile within half the tiles' budget, so the next one's fit too.
-    let per = levels.get(level).map_or(0, |l| l.tile_width as usize * l.tile_height as usize * info.layout.chunk_bands());
+    let colour = info.colour(look);
+    let colours = colour.len();
+    let shown = info.shown_from(colour);
+    // The strips kept for one map tile within half the tiles' budget, so the next one's fit too:
+    // each strip's values read, every band shown when they are stored apart.
+    let bands = if info.layout.planar { shown.len().max(1) } else { info.layout.chunk_bands() };
+    let per = levels.get(level).map_or(0, |l| l.tile_width as usize * l.tile_height as usize * bands);
     if info.layout.strips && wanted.len().saturating_mul(per) > BUDGET / 2 {
         done(Err(format!("{} strips of {per} values for one map tile: too wide to draw in place", wanted.len())));
         return;
     }
-    let colour = info.colour(look);
-    let colours = colour.len();
-    let shown = info.shown_from(colour);
     let pen = Pen {
         rgb: colours >= 3,
         // The alpha band where it is among those shown: after the colours, or one of them.
@@ -2360,6 +2369,58 @@ mod tests {
         assert!(read as usize <= fit, "{read} strips read for the stretch; half the budget holds {fit}");
         crate::cache::clear_fetcher();
         super::forget_file(cube);
+    }
+
+    /// A data cube's file in strips whose bands are stored apart (planar) is bounded by every band
+    /// it reads, not one: its stretch reads no more strips of its three than half the tiles'
+    /// budget holds, and a map tile whose strips of the three pass it is refused (#2592).
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn the_bounds_of_a_planar_file_in_strips_count_every_band_read() {
+        let _turn = crate::cache::turn();
+        // 4,096 × 4,096 signed bytes in three planes, strips of 256 rows: 16 a band, 1 million
+        // values each.
+        let example = cog::Example {
+            size: 4096,
+            tile: 256,
+            bands: 3,
+            planar: true,
+            photometric: 2,
+            int8: true,
+            strips: true,
+            ..cog::Example::default()
+        };
+        let file = Arc::new(cog::example_with(&example));
+        let (_, asked) = serve_strips(file, Arc::new(AtomicU64::new(u64::MAX)), 0);
+        let cube = "https://strips-cog.invalid/planar.tif#cube=1";
+        let info = super::window_info_until(cube, &std::sync::atomic::AtomicBool::new(false)).unwrap();
+        assert!(info.layout.strips && info.layout.planar && info.layout.levels[0].tiles() == 16);
+        let before = asked.load(Ordering::SeqCst);
+        let (tx, rx) = std::sync::mpsc::channel();
+        super::with_stretch(info.clone(), split(cube).0.into(), Look::default(), Box::new(move |r| tx.send(r).unwrap_or_default()));
+        assert!(rx.recv_timeout(Duration::from_secs(120)).unwrap().is_ok());
+        let read = (asked.load(Ordering::SeqCst) - before) as usize * 4096 * 256;
+        assert!(read <= BUDGET / 2, "the stretch read {read} values; half the budget is {}", BUDGET / 2);
+        // The zoom-6 map tile over the whole image: its 16 strips of three bands, 50 million values.
+        let [w, s, e, n] = info.bounds;
+        let (lon, lat) = ((w + e) / 2.0, ((s + n) / 2.0).to_radians());
+        let x = ((lon + 180.0) / 360.0 * 64.0) as u32;
+        let y = ((1.0 - (lat.tan() + 1.0 / lat.cos()).ln() / std::f64::consts::PI) / 2.0 * 64.0) as u32;
+        let (tx, rx) = std::sync::mpsc::channel();
+        super::fetch(&format!("cog:6/{x}/{y}@{cube}"), Box::new(move |r| tx.send(r).unwrap_or_default()));
+        let drawn = rx.recv_timeout(Duration::from_secs(120)).unwrap();
+        assert!(drawn.as_ref().is_err_and(|e| e.contains("too wide to draw in place")), "{:?}", drawn.map(|t| t.len()));
+        crate::cache::clear_fetcher();
+        super::forget_file(cube);
+    }
+
+    /// A row's block (`locate`, #2592): its middle row, within the file, a block as large as a
+    /// malformed file's height allows included.
+    #[test]
+    fn a_rows_block_is_its_middle_row_within_the_file() {
+        assert_eq!((super::block_row(7, 1, 10), super::block_row(7, 4, 10), super::block_row(9, 4, 10)), (7, 6, 9));
+        // The block from 3,000,000,000: its middle (4,500,000,000) is past `u32`, so the file's last row.
+        assert_eq!(super::block_row(u32::MAX - 1, 3_000_000_000, u32::MAX), u32::MAX - 1);
     }
 
     /// A read of strips stopped before it starts asks for none, and one whose address may reach
