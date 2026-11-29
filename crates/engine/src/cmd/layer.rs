@@ -8489,6 +8489,12 @@ fn group_classes(s: &mut Session, p: &Value) -> CmdResult {
             false,
         );
     }
+    if group.relabelled > 0 {
+        s.notify(
+            format!("{} class(es) had a legend label of their own, replaced by '{}'; Undo brings them back", group.relabelled, group.label),
+            false,
+        );
+    }
     Ok(json!({"label": group.label, "values": group.values}))
 }
 

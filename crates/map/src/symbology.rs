@@ -1136,6 +1136,8 @@ pub struct ClassGroup {
     pub first: String,
     /// The values whose own strokes or fills differed from the first one's, now replaced.
     pub replaced: std::collections::HashSet<String>,
+    /// How many of them had a legend label of their own, other than the group's, now replaced.
+    pub relabelled: usize,
 }
 
 /// What [`Renderer::set_class_style`] changes in a class; `None` leaves that part as it is.
@@ -2288,13 +2290,15 @@ impl Renderer {
         let strokes = class_strokes.get(&first).cloned();
         let fills = class_fills.get(&first).cloned();
         let mut replaced = std::collections::HashSet::new();
+        let mut relabelled = 0;
         for v in &list {
             if class_strokes.get(v).is_some_and(|own| Some(own) != strokes.as_ref())
                 || class_fills.get(v).is_some_and(|own| Some(own) != fills.as_ref())
             {
                 replaced.insert(v.clone());
             }
-            class_labels.insert(v.clone(), label.clone());
+            let own = class_labels.insert(v.clone(), label.clone());
+            relabelled += usize::from(own.is_some_and(|own| own != label));
             match &strokes {
                 Some(x) => class_strokes.insert(v.clone(), x.clone()),
                 None => class_strokes.remove(v),
@@ -2304,7 +2308,7 @@ impl Renderer {
                 None => class_fills.remove(v),
             };
         }
-        Ok(ClassGroup { label, values: list, first, replaced })
+        Ok(ClassGroup { label, values: list, first, replaced, relabelled })
     }
 
     /// Carries hand-made class edits over from `old` when the symbology is applied again (#314).

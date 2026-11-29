@@ -12608,7 +12608,7 @@ fn layer_group_classes_says_what_stacks_it_replaced() {
         let group = |s: &mut Session, values: Value| {
             s.notices.clear();
             s.run("layer.groupClasses", &json!({"layer": "Countries", "values": values})).unwrap();
-            s.notices.iter().map(|n| n.text.clone()).filter(|t| t.contains("of their own")).collect::<Vec<_>>()
+            s.notices.iter().map(|n| n.text.clone()).filter(|t| t.contains("strokes or fills")).collect::<Vec<_>>()
         };
         assert!(group(&mut s, json!(["Africa", "Asia"])).is_empty(), "colours are what a group changes");
         let red = json!([{"color": "#FF0000"}]);
@@ -12624,6 +12624,27 @@ fn layer_group_classes_says_what_stacks_it_replaced() {
         assert_eq!(said.len(), 1, "{said:?}");
         assert!(said[0].starts_with("2 class(es)"), "{said:?}");
     }
+}
+
+/// Grouping says how many classes had a legend label of their own that the group's replaced, and
+/// nothing when none did.
+#[test]
+fn layer_group_classes_says_what_labels_it_replaced() {
+    let mut s = world();
+    s.run("layer.symbology", &json!({"layer": "Countries", "type": "unique", "field": "continent"})).unwrap();
+    let group = |s: &mut Session, values: Value, label: &str| {
+        s.notices.clear();
+        s.run("layer.groupClasses", &json!({"layer": "Countries", "values": values, "label": label})).unwrap();
+        s.notices.iter().map(|n| n.text.clone()).filter(|t| t.contains("legend label")).collect::<Vec<_>>()
+    };
+    assert!(group(&mut s, json!(["Africa", "Asia"]), "AA").is_empty(), "no class had a label of its own");
+    // The same label again replaces nothing.
+    assert!(group(&mut s, json!(["Africa", "Asia"]), "AA").is_empty());
+    s.run("layer.classStyle", &json!({"layer": "Countries", "value": "Europe", "label": "Old world"})).unwrap();
+    // Two of the group above and the one typed by hand; Oceania had none.
+    let said = group(&mut s, json!(["Africa", "Asia", "Europe", "Oceania"]), "All");
+    assert_eq!(said.len(), 1, "{said:?}");
+    assert!(said[0].starts_with("3 class(es)") && said[0].contains("'All'"), "{said:?}");
 }
 
 /// A group made while No Fill hides the fills comes back from Restore Fill with one opacity.
