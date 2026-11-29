@@ -26,26 +26,30 @@ impl Ink {
     }
 }
 
-/// Whether a block gives a marker an edge of its own: one drawn by its symbol alone, with no
-/// outline that shows.
-fn bare(s: &rustgis_map::Symbol, strokes: &[rustgis_map::LineStroke]) -> bool {
-    point_marks::plain(strokes, 0.0) && (s.stroke.a() == 0 || s.stroke_width <= 0.0)
+/// The symbol a block draws for `s` with its stacked `strokes` at the reference factor `k`: one
+/// drawn by its symbol alone, with no outline that shows, gets one in `ink`. A marker sized zero
+/// stays without ink.
+fn edged(s: &rustgis_map::Symbol, strokes: &[rustgis_map::LineStroke], k: f32, ink: Rgba) -> rustgis_map::Symbol {
+    let mut symbol = *s;
+    let bare = point_marks::plain(strokes, 0.0) && (s.stroke.a() == 0 || s.stroke_width <= 0.0);
+    if bare && s.size > 0.0 && k > 0.0 {
+        (symbol.stroke, symbol.stroke_width) = (ink, EDGE / k);
+    }
+    symbol
 }
 
-/// The [`Ink`] of the layer `l`'s marker `s` with its stacked `strokes` at 1:`scale`. A shape's is
-/// its path's, as the map draws it, and half its outline; a picture's or a stack's, its square's.
+/// The [`Ink`] of the layer `l`'s marker `s` with its stacked `strokes` at 1:`scale`, as a block
+/// draws it ([`edged`]); one with no ink takes nothing.
 fn ink_of(l: &rustgis_map::Layer, s: &rustgis_map::Symbol, strokes: &[rustgis_map::LineStroke], scale: f64) -> Ink {
     let side = point_side(l, s, strokes, scale);
-    let square = Ink { up: side / 2.0, down: side / 2.0, side };
-    if side <= 0.0 || !point_marks::plain(strokes, 0.0) || matches!(s.marker, rustgis_map::Marker::Picture(_)) {
-        return square;
-    }
     let k = l.size_factor(scale);
-    let Some(path) = crate::marker_path_report(0.0, 0.0, s.size.max(1.0) * k / 2.0, s.marker).0 else { return square };
-    let half = (if bare(s, strokes) { EDGE } else { s.stroke_width * k }) / 2.0;
-    let (up, down) = (half - path.bounds().top(), path.bounds().bottom() + half);
+    // Its colour changes nothing here.
+    let Some((up, down)) = point_marks::ink_reach(&edged(s, strokes, k, INK), strokes) else {
+        return Ink { up: 0.0, down: 0.0, side: 0.0 };
+    };
+    let (up, down) = (up * k, down * k);
     // One past the largest a legend draws is cut to its square.
-    if up + down > MAX_LEGEND_SIDE as f32 { square } else { Ink { up, down, side } }
+    if up + down > MAX_LEGEND_SIDE as f32 { Ink { up: side / 2.0, down: side / 2.0, side } } else { Ink { up, down, side } }
 }
 
 /// The row of the sizes `entries` of the point layer `l` at 1:`scale`: the tallest marker first.
@@ -113,10 +117,7 @@ pub(super) fn draw(
                 continue;
             }
             let strokes = row_strokes(l, en);
-            let mut symbol = en.symbol;
-            if bare(&symbol, strokes) && k > 0.0 {
-                (symbol.stroke, symbol.stroke_width) = (ink, EDGE / k);
-            }
+            let symbol = edged(&en.symbol, strokes, k, ink);
             let across = ink_box.side * ppp + 2.0 * room;
             // Its point as far above the base as its ink reaches below it.
             let cy = base - ink_box.down * ppp;

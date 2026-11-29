@@ -172,3 +172,51 @@ fn classes_stay_rows_over_a_size_block() {
     assert_eq!((classes, rows.len()), (3, 4));
     assert!(matches!(rows.last(), Some(LegendRow::Sizes(_, block)) if block.len() == 3));
 }
+
+#[test]
+fn stacked_markers_are_measured_by_their_ink() {
+    use rustgis_map::{LineMark, LineMarkers, LineStroke, Marker};
+    let map = circles(10.0, 40.0, 0.0);
+    let l = &map.layers[0];
+    // A 20 point circle shifted 3 points down.
+    let mark = LineMarkers { mark: LineMark::Marker(Marker::Circle), size: 20.0, ..LineMarkers::default() };
+    let stroke = LineStroke { color: Some(RED), width: Some(0.0), offset: 3.0, markers: Some(mark), ..LineStroke::default() };
+    let mut entry = l.renderer.legend().remove(0);
+    entry.strokes = vec![stroke];
+    let LegendRow::Sizes(_, block) = block(l, vec![entry], 1e6) else { panic!() };
+    let ink = block[0].1;
+    assert!((ink.height() - 20.0).abs() < 0.1 && (ink.down - 13.0).abs() < 0.1, "{} {}", ink.height(), ink.down);
+}
+
+#[test]
+fn a_size_of_zero_takes_no_ink_and_gets_no_edge() {
+    let mut map = circles(10.0, 40.0, 1.0);
+    let l = &mut map.layers[0];
+    let base = l.renderer.base_symbol();
+    l.renderer = Renderer::Unique {
+        field: "n".into(),
+        classes: vec![("1".into(), base)],
+        other: base,
+        ramp: rustgis_map::Ramp::Lagoon,
+        class_labels: Default::default(),
+        other_label: None,
+        class_strokes: Default::default(),
+        other_strokes: Vec::new(),
+        class_fills: Default::default(),
+        other_fills: Vec::new(),
+        expression: None,
+    };
+    l.size_by = Some(rustgis_map::symbol_by::SizeBy {
+        field: "n".into(),
+        min: 1.0,
+        max: 9.0,
+        min_size: 0.0,
+        max_size: 20.0,
+        scaling: Default::default(),
+    });
+    let rows = legend_rows(&map, None, &options(LegendSizes::Nested));
+    let Some(LegendRow::Sizes(_, block)) = rows.last() else { panic!("no block") };
+    let smallest = &block[block.len() - 1];
+    assert_eq!(smallest.0.label, "n 1");
+    assert_eq!((smallest.1.height(), smallest.1.side), (0.0, 0.0));
+}
