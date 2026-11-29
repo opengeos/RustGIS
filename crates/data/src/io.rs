@@ -530,7 +530,9 @@ pub fn read_path(path: &Path) -> Result<(Dataset, ReadReport)> {
             check_size(path)?;
             let mut notes = crate::loss::Notes::new();
             let cpg = crate::dbf::read_cpg(path, &mut notes);
-            let (ds, mut report) = read_dbf(std::fs::read(path)?, cpg.as_deref(), &name, &mut csv_memory_budget())?;
+            let bytes = std::fs::read(path)?;
+            crate::dbf::unused_cst(cpg.as_deref(), bytes.get(29).copied().unwrap_or(0), || crate::dbf::has_cst(path), &mut notes);
+            let (ds, mut report) = read_dbf(bytes, cpg.as_deref(), &name, &mut csv_memory_budget())?;
             report.messages.extend(notes.prefixed(&name));
             (ds, report)
         }
@@ -4162,6 +4164,7 @@ pub fn read_shapefile_in(path: &Path, name: &str, crs: Option<Crs>) -> Result<(D
         prj: crate::raster::read_prj(path),
         cpg: crate::dbf::read_cpg(path, &mut notes),
     };
+    crate::dbf::unused_cst(parts.cpg.as_deref(), parts.dbf.get(29).copied().unwrap_or(0), || crate::dbf::has_cst(path), &mut notes);
     let (ds, mut report) = read_shapefile_parts(parts, name, crs)?;
     report.messages.extend(notes.prefixed(name));
     Ok((ds, report))
@@ -4172,9 +4175,9 @@ const SHAPEFILE_SIDECARS: [&str; 4] = ["dbf", "shx", "prj", "cpg"];
 
 /// Gathers each Shapefile among files given together (several picked at once in the browser, or
 /// dropped at once) into a zip that reads as a zipped Shapefile: a `.shp` with the `.dbf` of the
-/// same base name, ignoring case, and its `.shx`, `.prj` and `.cpg` when they are there. The zip,
+/// same base name, ignoring case, and its `.shx`, `.prj`, `.cpg` and `.cst` when they are there. The zip,
 /// named after the `.shp`, takes its place; its parts go. Other files, and a `.shp` without its
-/// `.dbf`, pass through as they came. A standalone `.dbf` with a `.cpg` is zipped with it too.
+/// `.dbf`, pass through as they came. A standalone `.dbf` with a `.cpg` or `.cst` is zipped with it too.
 /// Files whose parts are too large to read together (more than [`max_bytes`], or the zip
 /// reader's limit) are left out, with an explanation in the messages returned with the files.
 pub fn gather_shapefiles(files: Vec<(String, Vec<u8>)>) -> (Vec<(String, Vec<u8>)>, Vec<String>) {
@@ -4185,7 +4188,13 @@ pub fn gather_shapefiles(files: Vec<(String, Vec<u8>)>) -> (Vec<(String, Vec<u8>
     };
     // Files are taken out as they're zipped, so none is copied twice; each zip goes where its
     // `.shp` was.
-    let mut files: Vec<Option<(String, Vec<u8>)>> = files.into_iter().map(Some).collect();
+    let mut files: Vec<Option<(String, Vec<u8>)>> = files
+        .into_iter()
+        .map(|(n, b)| {
+            let bytes = if ext_of(&n) == "cst" { Vec::new() } else { b };
+            Some((n, bytes))
+        })
+        .collect();
     let mut zips: Vec<Option<Vec<(String, Vec<u8>)>>> = files.iter().map(|_| None).collect();
     for i in 0..files.len() {
         let Some(base) = files.get(i).and_then(Option::as_ref).filter(|(n, _)| ext_of(n) == "shp").map(|(n, _)| stem(n)) else {
@@ -4195,7 +4204,7 @@ pub fn gather_shapefiles(files: Vec<(String, Vec<u8>)>) -> (Vec<(String, Vec<u8>
             continue;
         }
         let mut parts: Vec<(String, Vec<u8>)> = files.get_mut(i).and_then(Option::take).into_iter().collect();
-        for ext in SHAPEFILE_SIDECARS {
+        for ext in SHAPEFILE_SIDECARS.into_iter().chain(["cst"]) {
             if let Some(part) = sidecar(&files, &base, ext).and_then(|j| files.get_mut(j)).and_then(Option::take) {
                 parts.push(part);
             }
@@ -4209,9 +4218,14 @@ pub fn gather_shapefiles(files: Vec<(String, Vec<u8>)>) -> (Vec<(String, Vec<u8>
         let Some(base) = files.get(i).and_then(Option::as_ref).filter(|(n, _)| ext_of(n) == "dbf").map(|(n, _)| stem(n)) else {
             continue;
         };
-        let Some(j) = sidecar(&files, &base, "cpg") else { continue };
+        let companions: Vec<_> = ["cpg", "cst"].iter().filter_map(|ext| sidecar(&files, &base, ext)).collect();
+        if companions.is_empty() {
+            continue;
+        }
         let mut parts: Vec<_> = files.get_mut(i).and_then(Option::take).into_iter().collect();
-        parts.extend(files.get_mut(j).and_then(Option::take));
+        for j in companions {
+            parts.extend(files.get_mut(j).and_then(Option::take));
+        }
         if let Some(slot) = zips.get_mut(i) {
             *slot = Some(parts);
         }
@@ -4421,6 +4435,7 @@ fn read_zip_layers_budget(file_name: &str, bytes: &[u8], opts: &CsvOptions, budg
     // A `.pbf` is read only as an OpenStreetMap extract (`.osm.pbf`): a vector tile set's
     // `z/x/y.pbf` files aren't extracted at all.
     let geodatabase = std::cell::Cell::new(false);
+    let cst_names = std::cell::RefCell::new(std::collections::BTreeSet::new());
     let wanted = |n: &str| {
         if crate::progress::check().is_err() {
             return false;
@@ -4430,6 +4445,10 @@ fn read_zip_layers_budget(file_name: &str, bytes: &[u8], opts: &CsvOptions, budg
             return false;
         }
         let e = ext_of(n);
+        if e == "cst" && !is_resource_fork(n) {
+            cst_names.borrow_mut().insert(lower(n));
+            return false; // Presence only: never inflate or validate this optional member.
+        }
         !is_resource_fork(n)
             && (matches!(e.as_str(), "shp" | "shx" | "dbf" | "prj" | "cpg" | "mid")
                 || (e == "pbf" && lower(n).ends_with(".osm.pbf"))
@@ -4447,6 +4466,7 @@ fn read_zip_layers_budget(file_name: &str, bytes: &[u8], opts: &CsvOptions, budg
     let take = |entries: &mut Vec<Option<(String, Vec<u8>)>>, base: &str, ext: &str| -> Option<(String, Vec<u8>)> {
         entries.iter_mut().find(|e| e.as_ref().is_some_and(|(n, _)| ext_of(n) == ext && stem(n) == base))?.take()
     };
+    let cst_names = cst_names.into_inner();
     let mut out = Vec::new();
     // Members that couldn't be read are skipped, and said in the first layer's report.
     let mut skipped: Vec<String> = Vec::new();
@@ -4469,8 +4489,16 @@ fn read_zip_layers_budget(file_name: &str, bytes: &[u8], opts: &CsvOptions, budg
             skipped.push(format!("{n} (no .dbf beside it)"));
             continue;
         };
+        let mut advisory = crate::loss::Notes::new();
+        crate::dbf::unused_cst(
+            cpg.as_deref(),
+            dbf.get(29).copied().unwrap_or(0),
+            || cst_names.contains(&format!("{base}.cst")),
+            &mut advisory,
+        );
         match read_shapefile_parts(ShapefileParts { shp, shx, dbf, prj, cpg }, &name, crs) {
-            Ok((mut dataset, report)) => {
+            Ok((mut dataset, mut report)) => {
+                report.messages.extend(advisory.prefixed(&name));
                 dataset.source = Some(format!("{file_name}/{n}"));
                 out.push(LayerRead { dataset, report, styles: Vec::new() });
             }
@@ -4537,7 +4565,17 @@ fn read_zip_layers_budget(file_name: &str, bytes: &[u8], opts: &CsvOptions, budg
         let read = if ext_of(&n) == "dbf" {
             let cpg = take(&mut entries, &stem(&n), "cpg").map(|(_, b)| b);
             let name = Path::new(leaf).file_stem().and_then(|s| s.to_str()).unwrap_or("table");
-            read_dbf(b, cpg.as_deref(), name, budget).map(|r| plain(vec![r]))
+            let mut advisory = crate::loss::Notes::new();
+            crate::dbf::unused_cst(
+                cpg.as_deref(),
+                b.get(29).copied().unwrap_or(0),
+                || cst_names.contains(&format!("{}.cst", stem(&n))),
+                &mut advisory,
+            );
+            read_dbf(b, cpg.as_deref(), name, budget).map(|(ds, mut report)| {
+                report.messages.extend(advisory.prefixed(name));
+                plain(vec![(ds, report)])
+            })
         } else if is_city_model(leaf, &b) {
             read_city_member(leaf, &b, crs).map(plain)
         } else if is_delimited_name(leaf) {

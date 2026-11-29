@@ -431,6 +431,24 @@ pub(crate) fn date(field: &[u8]) -> std::result::Result<Option<crate::date::Date
     crate::date::Date::from_ymd(digits(&[y0, y1, y2, y3])?, digits(&[m0, m1])?, digits(&[d0, d1])?).map(Some).ok_or(())
 }
 
+/// Advises only when neither a usable CPG nor a supported DBF driver settles the encoding.
+/// CST is a filename hint, never a decoder input or an observed source part.
+pub(crate) fn unused_cst(cpg: Option<&[u8]>, ldid: u8, present: impl FnOnce() -> bool, notes: &mut crate::loss::Notes) {
+    let usable_cpg = cpg
+        .filter(|b| b.len() <= MAX_CPG_BYTES)
+        .and_then(|b| std::str::from_utf8(b).ok())
+        .and_then(|s| DbfEncoding::from_name(s.trim().trim_start_matches('\u{feff}').trim()))
+        .is_some();
+    if !usable_cpg && ldid_code_page(ldid).and_then(DbfEncoding::from_number).is_none() && present() {
+        notes.push(crate::loss::Note::plain("Shapefile: an unused .cst sidecar exists; RustGIS does not read .cst encoding declarations. If its encoding label is trusted, copy that label into a same-basename .cpg and reopen the data; otherwise confirm the encoding with the provider"));
+    }
+}
+
+/// Checks only names, including unreadable files and symlinks, without opening optional CST.
+pub(crate) fn has_cst(path: &std::path::Path) -> bool {
+    ["cst", "CST", "Cst", "cSt", "csT", "CSt", "CsT", "cST"].iter().any(|ext| std::fs::symlink_metadata(path.with_extension(ext)).is_ok())
+}
+
 /// A code-page label should be a few bytes. Bound reads even for a hostile sidecar.
 pub(crate) fn read_cpg(path: &std::path::Path, notes: &mut crate::loss::Notes) -> Option<Vec<u8>> {
     match try_read_cpg(path) {
@@ -445,14 +463,23 @@ pub(crate) fn read_cpg(path: &std::path::Path, notes: &mut crate::loss::Notes) -
 }
 
 /// Every ASCII case of the `.cpg` extension, the conventional spellings first: tried in turn,
-/// without scanning a potentially large directory, and the first there wins.
+/// without scanning a potentially large directory. Non-file spellings are skipped; the first
+/// regular file wins.
 pub(crate) const CPG_SPELLINGS: [&str; 8] = ["cpg", "CPG", "Cpg", "cPg", "cpG", "CPg", "CpG", "cPG"];
 
+/// Skips special-file spellings, retaining an unusable-declaration notice if none is regular.
 fn try_read_cpg(path: &std::path::Path) -> std::io::Result<Option<Vec<u8>>> {
     use std::io::Read;
+    let mut non_file = false;
     for ext in CPG_SPELLINGS {
-        match crate::provenance::open(path.with_extension(ext)) {
-            Ok(file) => {
+        let candidate = path.with_extension(ext);
+        match open_cpg(&candidate) {
+            Ok(None) => {
+                non_file = true;
+                continue;
+            }
+            Ok(Some(file)) => {
+                crate::provenance::opened(&candidate, &file);
                 let mut bytes = Vec::new();
                 (&file).take(MAX_CPG_BYTES as u64 + 1).read_to_end(&mut bytes)?;
                 if bytes.len() <= MAX_CPG_BYTES {
@@ -464,12 +491,91 @@ fn try_read_cpg(path: &std::path::Path) -> std::io::Result<Option<Vec<u8>>> {
             Err(e) => return Err(e),
         }
     }
+    if non_file {
+        return Err(std::io::Error::other("not a regular file"));
+    }
     Ok(None)
+}
+
+/// Checks before and after opening. Unix nonblocking open covers a FIFO swapped in between;
+/// ordinary regular-file leases still wait, as before, with cancellation between attempts.
+fn open_cpg(path: &std::path::Path) -> std::io::Result<Option<std::fs::File>> {
+    if !std::fs::metadata(path)?.is_file() {
+        return Ok(None);
+    }
+    #[cfg(unix)]
+    let file = loop {
+        use rustix::fs::{Mode, OFlags, open};
+        match open(path, OFlags::RDONLY | OFlags::NONBLOCK | OFlags::CLOEXEC | OFlags::NOCTTY, Mode::empty()) {
+            Ok(fd) => break std::fs::File::from(fd),
+            Err(rustix::io::Errno::AGAIN) => {
+                crate::progress::check().map_err(std::io::Error::other)?;
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            Err(e) => return Err(e.into()),
+        }
+    };
+    #[cfg(not(unix))]
+    let file = std::fs::File::open(path)?;
+    Ok(file.metadata()?.is_file().then_some(file))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Run a potentially blocking read in a child so a regression fails within a bounded wait.
+    #[cfg(unix)]
+    #[test]
+    fn cpg_special_files_do_not_block() {
+        use std::process::{Command, Stdio};
+        if std::env::var_os("RUSTGIS_CPG_CHILD").is_some() {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("places.dbf");
+            let cpg = path.with_extension("cpg");
+            assert!(Command::new("mkfifo").arg(&cpg).status().unwrap().success());
+            assert_eq!(read_cpg(&path, &mut crate::loss::Notes::new()), Some(Vec::new()));
+            // A rejected spelling must not hide a later regular one.
+            std::fs::write(path.with_extension("CpG"), b"1252").unwrap();
+            assert_eq!(read_cpg(&path, &mut crate::loss::Notes::new()), Some(b"1252".to_vec()));
+            std::fs::remove_file(&cpg).unwrap();
+            std::fs::remove_file(path.with_extension("CpG")).unwrap();
+            let socket = std::os::unix::net::UnixListener::bind(&cpg).unwrap();
+            assert_eq!(read_cpg(&path, &mut crate::loss::Notes::new()), Some(Vec::new()));
+            drop(socket);
+            std::fs::remove_file(&cpg).unwrap();
+            std::fs::create_dir(&cpg).unwrap();
+            assert_eq!(read_cpg(&path, &mut crate::loss::Notes::new()), Some(Vec::new()));
+            std::fs::remove_dir(&cpg).unwrap();
+            std::os::unix::fs::symlink("/dev/zero", &cpg).unwrap();
+            assert_eq!(read_cpg(&path, &mut crate::loss::Notes::new()), Some(Vec::new()));
+            std::fs::remove_file(&cpg).unwrap();
+            std::fs::write(dir.path().join("label"), b"1252").unwrap();
+            std::os::unix::fs::symlink("label", &cpg).unwrap();
+            assert_eq!(read_cpg(&path, &mut crate::loss::Notes::new()), Some(b"1252".to_vec()));
+            return;
+        }
+        let mut child = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "dbf::tests::cpg_special_files_do_not_block", "--nocapture"])
+            .env("RUSTGIS_CPG_CHILD", "1")
+            .stdout(Stdio::inherit())
+            .stderr(Stdio::inherit())
+            .spawn()
+            .unwrap();
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        loop {
+            if let Some(status) = child.try_wait().unwrap() {
+                assert!(status.success());
+                break;
+            }
+            if std::time::Instant::now() >= until {
+                child.kill().unwrap();
+                child.wait().unwrap();
+                panic!("CPG read blocked on a special file");
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10)); // test-wait: bound a child that may hang on the FIFO; no completion signal on failure.
+        }
+    }
 
     /// A `.dbf` date is a day, blank or zeros are empty, and anything else isn't a date.
     #[test]
