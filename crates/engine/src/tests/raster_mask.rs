@@ -92,4 +92,9 @@ fn a_layer_shows_only_where_the_rasters_values_are_in_its_range() {
     assert!(hill != shown && hill != hidden, "only on the hill");
     let soft = masked(json!({"raster": dem, "min": 250, "feather": 40}));
     assert!(soft != hill, "a feather fades it in below the hill's top");
+    // A mask raster with no pixels (a read that failed) has no value anywhere: hidden.
+    let id = s.map().layer_by_name(&dem).unwrap().id;
+    s.map_mut().layer_mut(id).unwrap().raster.as_mut().unwrap().data = None;
+    s.run("layer.mask", &json!({"layer": "Countries", "mask": {"raster": dem, "max": 1000}})).unwrap();
+    assert!(frame(&mut s) == hidden, "no pixels: hidden, as no value is");
 }

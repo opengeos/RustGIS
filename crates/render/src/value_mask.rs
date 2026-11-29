@@ -11,14 +11,24 @@ use tiny_skia::Pixmap;
 use crate::View;
 use crate::raster::{self, Lights, Place};
 
-/// The fade a cut with no feather is drawn with, as a share of its end's size (or of 1): narrow
-/// enough to cut, and wide enough for a stretch to have two ends.
-const CUT: f64 = 1e-9;
+/// The raster value (its pixels are `f32`) nearest past `end`, below it or with `up` above: a cut
+/// with no feather fades over the gap up to it, which no value falls in, so it cuts.
+fn next_value(end: f64, up: bool) -> f64 {
+    let v = end as f32;
+    let past = if up { f64::from(v) > end } else { f64::from(v) < end };
+    f64::from(match (past, up) {
+        (true, _) => v,
+        (false, true) => v.next_up(),
+        (false, false) => v.next_down(),
+    })
+}
 
 /// The share of each of the `w` × `h` pixels the layer shows (0–255, row by row), as `mask`
-/// reads raster layer `rl`; `None` when it has no pixels to read.
+/// reads raster layer `rl` (none where it has no pixels, as where it has no value); `None` when a
+/// frame for it can't be allocated.
 pub(crate) fn shares(rl: &RasterLayer, mask: &ValueMask, view: &View, place: Place, w: u32, h: u32, full_res: bool) -> Option<Vec<u8>> {
-    let data = rl.data.as_ref()?;
+    let n = w as usize * h as usize;
+    let Some(data) = rl.data.as_ref() else { return Some(vec![0; n]) };
     let ramp = Ramp::Custom(Box::new(
         CustomRamp::new("mask", RampKind::Sequential, vec![(Some(0.0), Rgba::rgb(0, 0, 0)), (Some(1.0), Rgba::rgb(255, 255, 255))]).ok()?,
     ));
@@ -40,21 +50,20 @@ pub(crate) fn shares(rl: &RasterLayer, mask: &ValueMask, view: &View, place: Pla
         raster::draw(&mut pm, data, &style, None, view, 1.0, full_res, place, Lights::default());
         Some(pm)
     };
-    let feather = |end: f64| if mask.feather > 0.0 { mask.feather } else { CUT * end.abs().max(1.0) };
+    let feather = mask.feather > 0.0;
     // Black a feather below the low end, white at it; white at the high end, black a feather above.
     let low = match mask.min {
-        Some(lo) => Some(grey(lo - feather(lo), lo, false)?),
+        Some(lo) => Some(grey(if feather { lo - mask.feather } else { next_value(lo, false) }, lo, false)?),
         None => None,
     };
     let high = match mask.max {
-        Some(hi) => Some(grey(hi, hi + feather(hi), true)?),
+        Some(hi) => Some(grey(hi, if feather { hi + mask.feather } else { next_value(hi, true) }, true)?),
         None => None,
     };
     // With neither end, wherever the raster has a value.
     let any = if low.is_none() && high.is_none() { Some(grey(0.0, 1.0, false)?) } else { None };
     let pixels = |pm: &Option<Pixmap>| pm.as_ref().map(|p| p.data().as_chunks::<4>().0.iter().map(|px| (px[0], px[3])).collect::<Vec<_>>());
     let (low, high, any) = (pixels(&low), pixels(&high), pixels(&any));
-    let n = w as usize * h as usize;
     let share = |i: usize| {
         let at = |p: &Option<Vec<(u8, u8)>>| p.as_ref().and_then(|p| p.get(i).copied());
         // The pixmaps are premultiplied: a grey g where the raster covers a share a of the pixel
@@ -84,7 +93,7 @@ mod tests {
         let camera = Camera { center: lonlat_to_merc(Coord::new(5.0, 5.0)), res: 1000.0, bearing: 0.0, pitch: 0.0 };
         let view = View { width: 4.0, height: 4.0, pixels_per_point: 1.0, camera, sky: false };
         let gt = GeoTransform { origin_x: 0.0, origin_y: 10.0, pixel_width: 1.0, pixel_height: -1.0 };
-        for v in [10.0, 17.5, 19.0, 20.0, 30.0, 41.0, 42.5, 50.0] {
+        for v in [-1e-10, 0.0, 1e-10, 10.0, 17.5, 19.0, 20.0, 30.0, 41.0, 42.5, 50.0] {
             let r = Raster::new("v", 10, 10, vec![vec![v as f32; 100]], gt, Crs::LonLat, None, ColorHint::Gray, "Float32").unwrap();
             let rl = RasterLayer::from_path(r, "v.tif");
             for (min, max, inside, feather) in [
@@ -92,6 +101,8 @@ mod tests {
                 (Some(20.0), None, false, 5.0),
                 (None, Some(40.0), true, 0.0),
                 (None, None, false, 0.0),
+                // A cut with no feather, past which no value shows, however near.
+                (Some(0.0), Some(0.0), true, 0.0),
             ] {
                 let mask = ValueMask { raster: "v".into(), min, max, inside, feather };
                 let got = shares(&rl, &mask, &view, Place::Flat(&Flat::Mercator, "mercator"), 4, 4, true).unwrap();

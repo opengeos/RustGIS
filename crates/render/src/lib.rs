@@ -7550,8 +7550,8 @@ fn layer_masks(
             m.intersect_path(&PathBuilder::from_rect(r), FillRule::Winding, false, Transform::identity());
         }
         if let Some(values) = values {
-            // No (or no usable) mask raster, with no pixels to read: as with no mask layer,
-            // everything shows.
+            // No raster of that name: as with no mask layer, everything shows. One with no pixels
+            // has no value anywhere, so none of the layer shows (`value_mask::shares`).
             let place = match &ctx.globe {
                 Some(g) => raster::Place::Globe(g),
                 None => raster::Place::Flat(flat, key),
