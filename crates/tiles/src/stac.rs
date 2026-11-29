@@ -29,7 +29,7 @@ const MAX_COLLECTIONS: usize = 2000;
 /// The most assets read from an item.
 const MAX_ASSETS: usize = 100;
 /// The longest text kept (titles, ids, addresses).
-const MAX_TEXT: usize = 2000;
+pub const MAX_TEXT: usize = 2000;
 /// The most coordinates a footprint keeps.
 const MAX_FOOTPRINT: usize = 20_000;
 /// The most properties kept with an item.

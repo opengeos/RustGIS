@@ -361,6 +361,10 @@ fn land_document(f: cache::Fetched, id: &str, collection: &str) -> Result<Landed
     if !is {
         return Err(tl!("the address answered with a document that is not a single item (its type is not Feature)").to_string());
     }
+    // The parser cuts an id at this length, so a cut id can't be compared with the document's own.
+    if id.chars().count() >= stac::MAX_TEXT || collection.chars().count() >= stac::MAX_TEXT {
+        return Err(tl!("the item's id or collection is too long to check against its document").to_string());
+    }
     if found != Some(id) {
         return Err(match found {
             Some(f) => {
@@ -858,6 +862,11 @@ fn add_signed(app: &mut RustGisApp, href: &str, name: &str, from: &str, public: 
                 add_url(app, &signed, name, from, public);
             }
             None => {
+                // One request is waited for at a time: signing must not drop a search under way.
+                if app.ui.stac.waiting.is_some() {
+                    app.ui.stac.error = Some(tl!("Wait for the search to finish, then add the asset").to_string());
+                    return;
+                }
                 if let Err(e) = address::check_reach(&token_url, ceiling) {
                     app.ui.stac.error = Some(e);
                     return;
@@ -2483,7 +2492,8 @@ fn pretty_within(value: &serde_json::Value, limit: usize) -> Result<String, Stri
 /// (the first hundred plain ones, long text cut), assets and footprint as RustGIS read them.
 fn trimmed_text(item: &Item) -> (String, usize, serde_json::Value) {
     let doc = stac::item_json_with(item, true);
-    let text = serde_json::to_string_pretty(&doc).unwrap_or_default();
+    // Pretty-printed within the budget; past it, the compact form (no larger than the tree itself).
+    let text = pretty_within(&doc, PRETTY_BYTES).unwrap_or_else(|_| serde_json::to_string(&doc).unwrap_or_default());
     let drawn = shown_bytes(&text);
     (text, drawn, doc)
 }
