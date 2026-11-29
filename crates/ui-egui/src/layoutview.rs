@@ -14,6 +14,8 @@ mod actions;
 mod format;
 mod handles;
 mod interact;
+#[cfg(test)]
+mod refused_tests;
 mod section;
 mod snap;
 #[cfg(test)]
@@ -177,9 +179,9 @@ pub struct LayoutView {
     /// The layouts (their [`Layout::instance_id`]), in their order, when `typing` last followed
     /// them ([`follow_project`]).
     typing_order: Vec<u64>,
-    /// Text a field sent to its element, by the same key, with the value it was typed over: shown
-    /// while the element still has that value, so a refused text stays to be corrected (#3348).
-    sent: std::collections::HashMap<(usize, u32, &'static str), (String, String)>,
+    /// Text a field sent to its element, by the same key: shown while the element still has the
+    /// value it was typed over, so a refused text stays to be corrected (#3348).
+    sent: std::collections::HashMap<(usize, u32, &'static str), format::Sent>,
     /// The layout shown, shared between frames until the project changes (layouts can hold
     /// megabytes of pictures, too much to copy every frame), keyed by layout and revision.
     shown: Option<(usize, u64, std::rc::Rc<Layout>)>,
@@ -727,8 +729,9 @@ pub fn page_info(app: &mut RustGisApp, li: usize) -> rustgis_engine::render::lay
 pub(crate) fn save_drafts(app: &mut RustGisApp) {
     follow_project(app);
     let shown = app.layout.drawn.take();
-    // A refused text goes with the field that showed it: it is never sent again.
-    app.layout.sent.retain(|(l, id, _), _| Some((*l, *id)) == shown);
+    // A refused text goes with the field that showed it: not drawn this frame (another element,
+    // mode or pane), it is dropped, never sent again.
+    app.layout.sent.retain(|_, sent| std::mem::take(&mut sent.drawn));
     save_typed(app, shown);
 }
 

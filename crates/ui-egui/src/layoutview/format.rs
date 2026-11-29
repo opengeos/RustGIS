@@ -48,15 +48,27 @@ pub(super) fn orientation_row(ui: &mut Ui, current: Orientation) -> Option<&'sta
     picked
 }
 
+/// A text a field sent to its element ([`send`]).
+pub(super) struct Sent {
+    /// The value the element had: another one drops the text.
+    was: String,
+    text: String,
+    /// Its field was drawn this frame ([`super::save_drafts`]).
+    pub(super) drawn: bool,
+}
+
 /// What a text field holding `current` shows: the text being typed, else the one it sent while the
 /// element still has the value it was typed over (so the command refused it, #3348), else `current`.
 pub(super) fn draft(app: &mut RustGisApp, key: (usize, u32, &'static str), current: &str) -> String {
     // A value set since, by this text or from elsewhere, drops what was sent.
-    if app.layout.sent.get(&key).is_some_and(|(was, _)| was != current) {
+    if app.layout.sent.get(&key).is_some_and(|s| s.was != current) {
         app.layout.sent.remove(&key);
     }
-    let typed = app.layout.typing.remove(&key);
-    typed.or_else(|| app.layout.sent.get(&key).map(|(_, text)| text.clone())).unwrap_or_else(|| current.to_string())
+    let kept = app.layout.sent.get_mut(&key).map(|s| {
+        s.drawn = true;
+        s.text.clone()
+    });
+    app.layout.typing.remove(&key).or(kept).unwrap_or_else(|| current.to_string())
 }
 
 /// What a text field gives its element on losing focus: `text`, when it differs from `current`
@@ -64,18 +76,16 @@ pub(super) fn draft(app: &mut RustGisApp, key: (usize, u32, &'static str), curre
 /// once with the same refused text (egui says so again, the user clicks in and out): it is said
 /// once.
 pub(super) fn send(app: &mut RustGisApp, key: (usize, u32, &'static str), current: &str, text: String) -> Option<String> {
-    if text == current {
+    // A name is trimmed by its command: spaces alone around it change nothing.
+    let name = key.2 == "name" || SECTION_NAMES.contains(&key.2);
+    if text == current || (name && text.trim() == current) {
         app.layout.sent.remove(&key);
         return None;
     }
-    let sent = (current.to_string(), text.clone());
-    if app.layout.sent.get(&key) == Some(&sent) {
+    if app.layout.sent.get(&key).is_some_and(|s| s.was == current && s.text == text) {
         return None;
     }
-    // A name is trimmed: spaces alone change nothing, so nothing is kept to show.
-    if key.2 != "name" || text.trim() != current {
-        app.layout.sent.insert(key, sent);
-    }
+    app.layout.sent.insert(key, Sent { was: current.to_string(), text: text.clone(), drawn: true });
     Some(text)
 }
 
