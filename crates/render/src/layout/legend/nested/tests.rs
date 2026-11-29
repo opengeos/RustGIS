@@ -220,3 +220,17 @@ fn a_size_of_zero_takes_no_ink_and_gets_no_edge() {
     assert_eq!(smallest.0.label, "n 1");
     assert_eq!((smallest.1.height(), smallest.1.side), (0.0, 0.0));
 }
+
+#[test]
+fn a_stacked_mark_sized_zero_takes_no_height() {
+    use rustgis_map::{LineMark, LineMarkers, LineStroke, Marker};
+    let map = circles(10.0, 40.0, 0.0);
+    let l = &map.layers[0];
+    // A stack's mark scaled to nothing, in a colour of its own and with no outline.
+    let mark = LineMarkers { mark: LineMark::Marker(Marker::Circle), size: 0.0, ..LineMarkers::default() };
+    let stroke = LineStroke { color: Some(RED), width: Some(0.0), markers: Some(mark), ..LineStroke::default() };
+    let mut entry = l.renderer.legend().remove(0);
+    (entry.symbol.size, entry.strokes) = (0.0, vec![stroke]);
+    let LegendRow::Sizes(_, block) = block(l, vec![entry], 1e6) else { panic!() };
+    assert_eq!((block[0].1.height(), block[0].1.side), (0.0, 0.0));
+}

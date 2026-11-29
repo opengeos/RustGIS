@@ -3,8 +3,8 @@
 
 use super::*;
 
-/// The width in points, at the default size, of the line that edges a bare marker and of the
-/// leaders.
+/// The width in points of the line that edges a bare marker, which keeps it as the marker keeps
+/// its size, and of the leaders at the default size, which follow the legend's.
 const EDGE: f32 = 0.5;
 /// The least two labels' middles are apart in a block, in points at the default size: a line of
 /// their text, closer than rows are.
@@ -42,6 +42,10 @@ fn edged(s: &rustgis_map::Symbol, strokes: &[rustgis_map::LineStroke], k: f32, i
 /// draws it ([`edged`]); one with no ink takes nothing.
 fn ink_of(l: &rustgis_map::Layer, s: &rustgis_map::Symbol, strokes: &[rustgis_map::LineStroke], scale: f64) -> Ink {
     let side = point_side(l, s, strokes, scale);
+    // One its row would give no room is not drawn.
+    if side <= 0.0 {
+        return Ink { up: 0.0, down: 0.0, side: 0.0 };
+    }
     let k = l.size_factor(scale);
     // Its colour changes nothing here.
     let Some((up, down)) = point_marks::ink_reach(&edged(s, strokes, k, INK), strokes) else {
