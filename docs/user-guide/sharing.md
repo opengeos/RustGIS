@@ -106,7 +106,8 @@ they are offered, are dropped with a notice. A tool output dropped this way leav
 the geoprocessing history. A command is refused once its file passes what is left of the 256 MiB,
 as it is made where the format allows, and for a zipped format (a package, a zipped Shapefile, a
 KMZ) counting its files before they are zipped: choose fewer features or layers, a smaller size or
-fewer pages, or use the desktop app.
+fewer pages, or use the desktop app. The buttons that save, share and export in the web app run the
+same commands, and what they download is held to the same 256 MiB.
 
 `share.exportLayer`, `data.convert`, `share.webMap`, `share.webLayer`, `share.geodataService`
 and `share.webScene` read a layer read in place whole for such a download, up to 256 MiB of
