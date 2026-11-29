@@ -1429,9 +1429,11 @@ impl StacCube {
             let lt = info.layout.transform_of(lv);
             let (dx, dy) = offset_in(&grid, &lt)
                 .ok_or_else(|| crate::sources::message_with_address(href, "on another grid of pixels than the first file"))?;
-            // Averaged, a cell is a block of `f` × `f` of the file's pixels: the file's corner
-            // has to fall on a block's, or the blocks would straddle cells.
-            if dx.rem_euclid(i64::from(f)) != 0 || dy.rem_euclid(i64::from(f)) != 0 {
+            // Averaged, a cell is a block of `f` × `f` of the file's pixels: a tiled file's corner
+            // has to fall on a block's, or the blocks would straddle cells ("nearest" reads its
+            // overview instead). A file in strips has none to take (#2592): a block its corner
+            // cuts takes its pixels from the files on both sides, each counted in the cell's mean.
+            if !info.layout.strips && (dx.rem_euclid(i64::from(f)) != 0 || dy.rem_euclid(i64::from(f)) != 0) {
                 return Err(crate::sources::message_with_address(
                     href,
                     "its pixels don't fall in whole cells of the area: take \"resampling\": \"nearest\"",
