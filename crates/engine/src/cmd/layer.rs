@@ -8482,7 +8482,7 @@ fn group_classes(s: &mut Session, p: &Value) -> CmdResult {
     if !group.replaced.is_empty() {
         s.notify(
             format!(
-                "{} class(es) had strokes or fills of their own, replaced by those of '{}'; Undo brings them back",
+                "{} class(es) lost the strokes or fills they had of their own, to match '{}'; Undo brings them back",
                 group.replaced.len(),
                 group.first
             ),
