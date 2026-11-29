@@ -535,6 +535,43 @@ impl Band {
         });
         ![(1.0, 0.0), (0.0, 1.0)].into_iter().chain(edges).any(apart)
     }
+
+    /// The least and greatest x of the band's ground between `y0` and `y1` (its edges count):
+    /// the columns a row of tiles there touches it in, as [`Band::ground_touches`] finds tile
+    /// by tile (the ground is convex, so they run unbroken). `None` when it doesn't reach there.
+    pub fn ground_across(&self, y0: f64, y1: f64) -> Option<(f64, f64)> {
+        let mut lo = f64::INFINITY;
+        let mut hi = f64::NEG_INFINITY;
+        let mut take = |x: f64| {
+            lo = lo.min(x);
+            hi = hi.max(x);
+        };
+        for i in 0..4 {
+            let (Some(a), Some(b)) = (self.ground.get(i), self.ground.get((i + 1) % 4)) else { continue };
+            if (y0..=y1).contains(&a.y) {
+                take(a.x);
+            }
+            // Where the edge crosses the row's bottom and top.
+            for y in [y0, y1] {
+                if (a.y - y) * (b.y - y) < 0.0 {
+                    take(a.x + (b.x - a.x) * (y - a.y) / (b.y - a.y));
+                }
+            }
+        }
+        (lo <= hi).then_some((lo, hi))
+    }
+
+    /// How much farther (as [`Band::depth`] counts) the ground is a map unit past the band's far
+    /// edge, away from the camera: the depth grows evenly with the distance there. 0 in a flat
+    /// view's band.
+    pub fn depth_per_unit(&self) -> f64 {
+        let [f0, f1, n0, n1] = self.ground;
+        let mid = |a: Coord, b: Coord| Coord::new((a.x + b.x) / 2.0, (a.y + b.y) / 2.0);
+        let (far, near) = (mid(f0, f1), mid(n0, n1));
+        let apart = (far.x - near.x).hypot(far.y - near.y);
+        let per = (self.depth.1 - self.depth.0) / apart;
+        if per.is_finite() && per > 0.0 { per } else { 0.0 }
+    }
 }
 
 /// An extent's corners, in turn round it.
@@ -717,6 +754,19 @@ mod tests {
         assert!(b.ground_touches(&Extent::new(7.0, 7.0, 9.0, 9.0)), "over its north-east edge");
         assert!(!b.ground_touches(&Extent::new(8.0, 8.0, 10.0, 10.0)), "in its box's corner, off the ground");
         assert!(!b.ground_touches(&Extent::new(11.0, 4.0, 12.0, 6.0)), "east of it");
+        // A row across it holds the ground's x there, as the tiles touching it find it.
+        assert_eq!(b.ground_across(7.0, 8.0), Some((2.0, 8.0)));
+        assert_eq!(b.ground_across(4.0, 6.0), Some((0.0, 10.0)));
+        assert_eq!(b.ground_across(10.0, 11.0), Some((5.0, 5.0)));
+        assert_eq!(b.ground_across(11.0, 12.0), None);
+        for row in -2..12 {
+            let (y0, y1) = (f64::from(row), f64::from(row) + 1.0);
+            for column in -2..12 {
+                let (x0, x1) = (f64::from(column), f64::from(column) + 1.0);
+                let across = b.ground_across(y0, y1).is_some_and(|(lo, hi)| x0 <= hi && lo <= x1);
+                assert_eq!(across, b.ground_touches(&Extent::new(x0, y0, x1, y1)), "{column}, {row}");
+            }
+        }
     }
 
     #[test]
@@ -734,6 +784,15 @@ mod tests {
             for b in &bands {
                 let (near, far) = (c.depth_y(b.depth.0, h), c.depth_y(b.depth.1, h));
                 assert!(far < near, "{pitch}: rows {far}..{near}");
+                // Past its far edge, away from the camera, the depth grows as it says.
+                let [f0, f1, n0, n1] = b.ground;
+                let (fx, fy) = ((f0.x + f1.x) / 2.0, (f0.y + f1.y) / 2.0);
+                let (dx, dy) = (fx - (n0.x + n1.x) / 2.0, fy - (n0.y + n1.y) / 2.0);
+                let s = 0.05 * dx.hypot(dy);
+                let past = Coord::new(fx + dx * 0.05, fy + dy * 0.05);
+                let depth = 1.0 / c.depth_scale(past, h).unwrap();
+                let want = b.depth.1 + b.depth_per_unit() * s;
+                assert!((depth - want).abs() < 1e-9 * want, "{pitch}: {depth} vs {want}");
             }
             // The fast lookup agrees with the camera.
             let look = c.ground_lookup(w, h);
@@ -766,7 +825,11 @@ mod tests {
         }
         // A flat view is one band: itself.
         c.set_pitch(0.0);
-        assert_eq!(c.tilt_bands(w, h), vec![Band::flat(c, w, h)]);
+        let e = c.extent(w, h);
+        let ground =
+            [Coord::new(e.min_x, e.max_y), Coord::new(e.max_x, e.max_y), Coord::new(e.max_x, e.min_y), Coord::new(e.min_x, e.min_y)];
+        assert_eq!(c.tilt_bands(w, h), vec![Band { camera: c, width: w, height: h, depth: (1.0, 1.0), ground }]);
+        assert_eq!(c.tilt_bands(w, h)[0].depth_per_unit(), 0.0);
     }
 
     #[test]

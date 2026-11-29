@@ -574,8 +574,10 @@ pub(crate) fn collect_layer(
                 return Err(TessError::TooDense);
             }
         }
-        // In a tilted view's band the shader widens a stroke by its depth, up to `grow` times.
-        let reach = stroke_reach(g, &s, wireframe, ppp, map_per_px) * tiling.as_ref().map_or(1.0, |t| t.grow.max(1.0));
+        // In a tilted view's band the shader widens a stroke by its depth, past `grow` times from
+        // past the far edge.
+        let reach = stroke_reach(g, &s, wireframe, ppp, map_per_px);
+        let reach = tiling.as_ref().map_or(reach, |t| t.widened(reach));
         farthest = farthest.max(reach);
         features.push(crate::mesh_tiles::Feature { geometry: g, symbol: s, estimate: n, extent: e, reach });
     }

@@ -3491,8 +3491,11 @@ fn gpu_turned(
             return None;
         }
         let v = band_view(view, b);
-        let grow = (view.camera.res * b.depth.1 / b.camera.res).max(1.0);
-        GPU_BAND.with(|g| g.set(Some(GpuBand { band: *b, grow: if grow.is_finite() { grow } else { f64::MAX }, meshed })));
+        let scale = view.camera.res / b.camera.res;
+        let grow = (scale * b.depth.1).max(1.0);
+        let spread = scale * b.depth_per_unit();
+        let (grow, spread) = if grow.is_finite() && spread.is_finite() { (grow, spread) } else { (f64::MAX, f64::MAX) };
+        GPU_BAND.with(|g| g.set(Some(GpuBand { band: *b, grow, spread, meshed })));
         let frame = render_frame(map, &v, full_res_rasters, Backend::Gpu, Labels::Tilted(view, &mut candidates), false, failed_source, env);
         meshed = GPU_BAND.with(|g| g.take()).map_or(meshed, |g| g.meshed);
         let Some(RenderOutput::Gpu(scene)) = frame else {
@@ -4558,6 +4561,9 @@ struct GpuBand {
     /// it widens strokes by their depth (`vs_mesh`), from the tilted view's scale, while the band
     /// tessellates them at its own (that of its near edge, or coarser).
     grow: f64,
+    /// And how much more past the far edge, per map unit there and per map unit a stroke reaches
+    /// as tessellated ([`mesh_tiles::Tiling::spread`]).
+    spread: f64,
     /// The mesh vertices the bands before it took of the scene's budget ([`mesh::layer_room`]):
     /// the bands are one scene. The frame adds its own.
     meshed: usize,
@@ -5731,6 +5737,7 @@ fn render_frame(
                             made: &mut made_tiles,
                             band: band.as_ref().map(|b| &b.band),
                             grow: band.map_or(1.0, |b| b.grow),
+                            spread: band.map_or(0.0, |b| b.spread),
                         });
                         let collected = mesh::collect_layer(
                             &mut cmds,
