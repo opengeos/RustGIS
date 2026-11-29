@@ -461,7 +461,7 @@ pub fn public_url(url: &str, region: Option<&str>) -> Result<String, String> {
     Ok(object_url(&bucket, &key, at.as_ref()))
 }
 
-/// Whether `r` has the form of an AWS region code (two-letter area, lowercase words, and a
+/// Whether `r` has the form of an AWS region code (a two- to four-letter area such as `eusc`, lowercase words, and a
 /// 1-2 digit number, such as `us-east-1`, `ap-southeast-2`, or `us-gov-west-1`).
 fn valid_aws_region(r: &str) -> bool {
     let parts: Vec<&str> = r.split('-').collect();
@@ -469,7 +469,7 @@ fn valid_aws_region(r: &str) -> bool {
     let word = |w: &&str| !w.is_empty() && w.bytes().all(|b| b.is_ascii_lowercase());
     r.len() <= 30
         && words.len() >= 2
-        && words.first().is_some_and(|a| a.len() == 2)
+        && words.first().is_some_and(|a| (2..=4).contains(&a.len()))
         && words.iter().all(word)
         && (1..=2).contains(&number.len())
         && number.bytes().all(|b| b.is_ascii_digit())
@@ -1293,6 +1293,10 @@ mod tests {
             assert_eq!(aws_region(&format!("https://{host}/k"), "eu-west-1"), region, "{host}");
         }
         assert!(parse_aws_host("dualstack.amazonaws.com").is_none());
+        // A region whose first word is longer than two letters (the European Sovereign Cloud's).
+        let esc = "mine.s3.eusc-de-east-1.amazonaws.com";
+        assert!(aws_host("https", &format!("https://{esc}"), esc));
+        assert_eq!(aws_region(&format!("https://{esc}/k"), "us-east-1"), "eusc-de-east-1");
         assert!(parse_aws_host("mine.s3-fips.amazonaws.com").is_none());
     }
 
