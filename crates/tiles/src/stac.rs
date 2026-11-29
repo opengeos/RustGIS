@@ -935,10 +935,10 @@ fn has_scheme(s: &str) -> bool {
 /// letters, digits, `+`, `-` or `.`, then a colon. A single letter (`c:/a.tif`) is a drive, not a
 /// scheme, which matches what `check_asset_scheme` names.
 fn has_uri_scheme(href: &str) -> bool {
-    href.split_once(':').is_some_and(|(s, _)| {
-        s.len() > 1
-            && s.starts_with(|c: char| c.is_ascii_alphabetic())
+    href.split_once(':').is_some_and(|(s, rest)| {
+        s.starts_with(|c: char| c.is_ascii_alphabetic())
             && s.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'))
+            && (s.len() > 1 || !rest.starts_with(['/', '\\']))
     })
 }
 
