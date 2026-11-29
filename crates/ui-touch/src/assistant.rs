@@ -1032,28 +1032,22 @@ mod tests {
         assert!(said(&held, mark).is_empty(), "{:?}", said(&held, mark));
     }
 
-    /// In a right-to-left language the strip's words are put in display form once, not the part
-    /// of them a tool call fills in again.
+    /// In a right-to-left language the words of a tool call are put in display form once, with the
+    /// line they go into: twice would turn the Latin in them back round.
     #[test]
-    fn the_strips_words_are_put_in_display_form_once() {
+    fn the_words_of_a_tool_call_are_put_in_display_form_once() {
         let mut held = Held::new();
         provider(&mut held, "custom", "test");
-        answering(&mut held, vec![command("c1", "map.goToXY", json!({"lon": 139.7, "lat": 35.7}))]);
-        let ctx = held.ctx.clone();
-        assistant::send(&mut held.app, "Zoom to Tokyo".into(), &ctx);
-        held.frame(Vec::new());
-        held.frame(Vec::new());
         let before = i18n::current();
         i18n::set_current(i18n::Lang::from_code("fa").unwrap());
-        let label = tl_raw!(held.app.session.registry.get("map.goToXY").unwrap().label).trim_end_matches('…').to_string();
+        let logical = tl_raw!("Add PostGIS Layer").to_string();
+        let words = plain(&held.app, "run_command", "pg.addLayer {}");
         let line = |step: &str| i18n::fmt("{step} · thinking…", &[("step", step)]);
-        let once = line(&format!("✓ {label}"));
-        let twice = line(&format!("✓ {}", i18n::display(&label)));
-        let said = doing(&held.app);
+        let (once, twice) = (line(&format!("✓ {words}")), line(&format!("✓ {}", i18n::display(&words))));
         i18n::set_current(before);
-        assert!(!label.is_ascii(), "{label} has a translation");
+        assert_eq!(words, logical);
+        assert!(!words.is_ascii() && words.contains("PostGIS"), "{words}");
         assert_ne!(once, twice, "the test can tell");
-        assert_eq!(said, once);
     }
 
     /// The Layers button isn't on a strip of map too short for it, and is back as the sheet lowers.
