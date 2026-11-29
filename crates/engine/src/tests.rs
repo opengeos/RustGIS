@@ -7765,8 +7765,11 @@ fn shaded_relief_names_values_outside_a_land_elevation() {
             Some(values) => {
                 let notice = notice.unwrap_or_else(|| panic!("{name}: {:?}", s.notices_since(mark)));
                 assert!(notice.contains(values) && notice.contains("Check DEM (checkDem)"), "{notice}");
-                // A depth is real: the notice names it as one, and doesn't ask for it to be no-data.
-                assert!(notice.contains("Depths, as in a bathymetry, are real") && !notice.contains("declare them"), "{notice}");
+                // A depth is real: the notice names it as one, and the undeclared no-data apart from it.
+                assert!(
+                    notice.contains("Depths, as in a bathymetry, are real") && notice.contains("a no-data the file doesn't declare"),
+                    "{notice}"
+                );
             }
             None => assert_eq!(notice, None, "{name}"),
         }
