@@ -353,12 +353,15 @@ fn change_extrusion(s: &mut Session, p: &Value, f: impl FnOnce(&mut Extrusion)) 
 fn mask_inputs(input: &super::InputContext<'_>, p: &Value) -> Result<super::Inputs, String> {
     let mut inputs = super::Inputs::single_layer(input, p)?;
     if let Some((name, values)) = mask_name(p)? {
-        // Preserve known live validation; future names are bound by the planner and checked
-        // against the actual polygon or raster and target when the handler runs.
-        if input.map().layer_by_name(name).is_some() {
-            mask_layer(input.map(), name, values.is_some(), input.layer_id(p).ok())?;
+        // Preserve known live validation, binding the polygon or raster found; future names are
+        // bound by the planner and checked against the actual mask and target when the handler runs.
+        let map = input.map();
+        if map.layer_by_name(name).is_some() {
+            let mask = mask_layer(map, name, values.is_some(), input.layer_id(p).ok())?;
+            inputs.extend(super::Inputs::layers([(map, mask)]));
+        } else {
+            inputs.extend(super::Inputs::named(map, [name])?);
         }
-        inputs.extend(super::Inputs::named(input.map(), [name])?);
     }
     Ok(inputs)
 }
@@ -395,11 +398,15 @@ fn mask_name(p: &Value) -> Result<Option<(&str, Option<ValueMask>)>, String> {
     }
 }
 
-/// Validates a live polygon (or with `values`, raster) mask, including the self-mask refusal.
+/// Validates a live polygon (or with `values`, raster) mask, including the self-mask refusal: the
+/// first layer of that name and kind, as the renderer finds it, past any other named so.
 fn mask_layer<'a>(map: &'a rustgis_map::Map, name: &str, values: bool, id: Option<u32>) -> Result<&'a rustgis_map::Layer, String> {
+    let kind = |l: &&rustgis_map::Layer| if values { l.is_raster() } else { l.geometry_type() == GeometryType::Polygon };
     let mask = map
-        .layer_by_name(name)
-        .filter(|l| if values { l.is_raster() } else { l.geometry_type() == GeometryType::Polygon })
+        .layers
+        .iter()
+        .filter(|l| l.name.eq_ignore_ascii_case(name))
+        .find(kind)
         .ok_or_else(|| format!("no {} layer '{name}'", if values { "raster" } else { "polygon" }))?;
     if Some(mask.id) == id {
         return Err("a layer can't mask itself".into());
