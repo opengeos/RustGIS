@@ -399,19 +399,19 @@ fn mask_name(p: &Value) -> Result<Option<(&str, Option<ValueMask>)>, String> {
 }
 
 /// Validates a live polygon (or with `values`, raster) mask, including the self-mask refusal: the
-/// first layer of that name and kind, as the renderer finds it, past any other named so.
+/// first layer of that name and kind, past any other named so, as the renderer finds it, which
+/// also passes over the layer itself for a raster mask.
 fn mask_layer<'a>(map: &'a rustgis_map::Map, name: &str, values: bool, id: Option<u32>) -> Result<&'a rustgis_map::Layer, String> {
     let kind = |l: &&rustgis_map::Layer| if values { l.is_raster() } else { l.geometry_type() == GeometryType::Polygon };
-    let mask = map
-        .layers
-        .iter()
-        .filter(|l| l.name.eq_ignore_ascii_case(name))
-        .find(kind)
-        .ok_or_else(|| format!("no {} layer '{name}'", if values { "raster" } else { "polygon" }))?;
-    if Some(mask.id) == id {
-        return Err("a layer can't mask itself".into());
+    let mut named = map.layers.iter().filter(|l| l.name.eq_ignore_ascii_case(name)).filter(kind);
+    let first = named.next().ok_or_else(|| format!("no {} layer '{name}'", if values { "raster" } else { "polygon" }))?;
+    if Some(first.id) != id {
+        return Ok(first);
     }
-    Ok(mask)
+    match named.next() {
+        Some(other) if values => Ok(other),
+        _ => Err("a layer can't mask itself".into()),
+    }
 }
 
 /// Resolves and validates the literal mask against the actual execution map: a polygon layer's

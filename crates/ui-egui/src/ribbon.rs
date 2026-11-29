@@ -5987,7 +5987,7 @@ mod tests {
     fn the_raster_mask_form_starts_again_when_the_layers_mask_changes() {
         // Layer ids are a map's own: the same id on two maps keeps two drafts.
         assert_ne!(super::raster_mask_form_id(1, 7), super::raster_mask_form_id(2, 7));
-        assert_eq!(super::raster_mask_form_id(1, 7), super::raster_mask_form_id(1, 7));
+        assert_ne!(super::raster_mask_form_id(1, 7), super::raster_mask_form_id(1, 8));
         let m = |min| ValueMask { raster: "Slope".into(), min: Some(min), max: None, inside: true, feather: 5.0 };
         let (mut typed, started) = raster_mask_draft(None, Some(&m(25.0)), "Slope");
         assert_eq!((typed.min.as_str(), typed.feather.as_str()), ("25", "5"));
