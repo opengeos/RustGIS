@@ -3497,6 +3497,9 @@ fn gpu_turned(
     // Each band's frame cuts its layers into tiles of its own ground, the bands sharing the
     // scene's budget (`GpuBand`).
     let _held = GpuBandHeld::hold();
+    // The bands are one scene: what each takes of the kept meshes stays kept while the later
+    // ones keep theirs (`layer_meshes`).
+    let _mesh_scene = layer_meshes::Scene::begin();
     let mut meshed = 0usize;
     for (i, b) in bands.iter().enumerate() {
         // A stopped frame (see `cancel`) draws no further band, nor falls back to the CPU.
@@ -3507,9 +3510,9 @@ fn gpu_turned(
         let v = band_view(view, b);
         let scale = view.camera.res / b.camera.res;
         let grow = (scale * b.depth.1).max(1.0);
-        let spread = scale * b.depth_per_unit();
+        let spread = scale * b.depth_per_unit;
         let (grow, spread) = if grow.is_finite() && spread.is_finite() { (grow, spread) } else { (f64::MAX, f64::MAX) };
-        GPU_BAND.with(|g| g.set(Some(GpuBand { band: *b, grow, spread, meshed })));
+        GPU_BAND.with(|g| g.set(Some(GpuBand { band: *b, slot: i, grow, spread, meshed })));
         let frame = render_frame(map, &v, full_res_rasters, Backend::Gpu, Labels::Tilted(view, &mut candidates), false, failed_source, env);
         meshed = GPU_BAND.with(|g| g.take()).map_or(meshed, |g| g.meshed);
         let Some(RenderOutput::Gpu(scene)) = frame else {
@@ -4572,6 +4575,9 @@ thread_local! {
 #[derive(Clone, Copy)]
 struct GpuBand {
     band: rustgis_map::camera::Band,
+    /// Which of the view's bands it is, nearest first: its layers' meshes are kept for the next
+    /// frame's band in the same place ([`layer_meshes::BandMade`]).
+    slot: usize,
     /// How many times as wide as tessellated the shader draws a stroke at the band's far edge:
     /// it widens strokes by their depth (`vs_mesh`), from the tilted view's scale, while the band
     /// tessellates them at its own (that of its near edge, or coarser).
@@ -4852,10 +4858,12 @@ fn render_frame(
         Some(g) => g.may_see(e),
         None => e.intersects(&mesh_cull),
     };
-    // A screen scene keeps each layer's mesh for the next of the same view, and takes those still
-    // standing (see `layer_meshes`): the map's projection, which the meshes are in, when it does.
+    // A screen scene, or a tilted view's band, keeps each layer's mesh for the next of the same
+    // view, and takes those still standing (see `layer_meshes`): the map's projection, which the
+    // meshes are in, when it does.
     layer_meshes::let_go();
-    let mesh_projection = (gpu && !full_res_rasters && matches!(labels_to, Labels::Own)).then(|| map.projection.clone());
+    let mesh_projection =
+        (gpu && !full_res_rasters && (matches!(labels_to, Labels::Own) || band.is_some())).then(|| map.projection.clone());
     // The meshes this scene takes and keeps stay kept while it is drawn.
     let _mesh_scene = mesh_projection.is_some().then(layer_meshes::Scene::begin);
     // Bottom first; a higher depth priority draws later (on top) whatever the order.
@@ -5733,6 +5741,7 @@ fn render_frame(
                         map_per_px,
                         ppp: ctx.ppp,
                         wireframe: ctx.wireframe,
+                        band: band.map(|b| layer_meshes::BandMade { slot: b.slot, grow: b.grow, spread: b.spread, ground: b.band.ground }),
                     };
                     Some((rustgis_map::look::LayerLook::of(layer)?, made))
                 });
@@ -7919,7 +7928,14 @@ fn render_tilt_drape_drawn(map: &mut Map, view: &View, margin: f64, max_side: u3
         if let Some(RenderOutput::Cpu(r)) = render_frame(map, &v, false, Backend::Cpu, Labels::Shared, false, &mut None, &Env::default()) {
             out.push(TiltPatch {
                 pixmap: r.pixmap,
-                band: rustgis_map::camera::Band { camera, width: w, height: h, depth: b.depth, ground: b.ground },
+                band: rustgis_map::camera::Band {
+                    camera,
+                    width: w,
+                    height: h,
+                    depth: b.depth,
+                    depth_per_unit: b.depth_per_unit,
+                    ground: b.ground,
+                },
             });
         }
     }
