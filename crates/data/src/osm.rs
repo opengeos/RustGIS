@@ -24,10 +24,25 @@ const MAX_MEMBERS: usize = 100_000;
 const MAX_WAYS: usize = MAX_NODES / 4;
 const MAX_REFS: usize = MAX_NODES * 2;
 const MAX_RELATIONS: usize = MAX_NODES / 40;
-/// The most decoded tag and role text bytes kept across an OSM PBF file: a small compressed block
-/// can repeat one string-table entry across thousands of entities. Split across nodes, ways and
-/// relations so heavy tags on one kind cannot starve the others.
-const MAX_TEXT_BYTES: usize = if cfg!(target_arch = "wasm32") { 64 << 20 } else { 256 << 20 };
+/// The decoded tag and role text bytes kept across an OSM PBF file, as a multiple of the file's
+/// size: a small compressed block can repeat one string-table entry across thousands of entities.
+/// Real extracts hold about 3.5 to 7.5 times their size (Geofabrik's Luxembourg, 48 MB: 167 MiB,
+/// 116 MiB of it on ways; Berlin, 100 MB: 721 MiB, 393 MiB on ways, per-entry overhead included),
+/// so 24 times leaves the busiest kind, ways, about twice what Berlin needs of its third.
+/// Split across nodes, ways and relations so heavy tags on one kind cannot starve the others.
+const TEXT_BYTES_PER_FILE_BYTE: usize = 24;
+/// The text budget's floor (a small file still reads whole) and ceiling, within the memory the
+/// node and way caps already allow.
+const MIN_TEXT_BYTES: usize = if cfg!(target_arch = "wasm32") { 64 << 20 } else { 256 << 20 };
+#[cfg(target_arch = "wasm32")]
+const MAX_TEXT_BYTES: usize = 1 << 30;
+#[cfg(not(target_arch = "wasm32"))]
+const MAX_TEXT_BYTES: usize = 4 << 30;
+
+/// The tag and role text budget of a file of `len` bytes ([`TEXT_BYTES_PER_FILE_BYTE`]).
+fn text_limit_for(len: usize) -> usize {
+    len.saturating_mul(TEXT_BYTES_PER_FILE_BYTE).clamp(MIN_TEXT_BYTES, MAX_TEXT_BYTES)
+}
 /// Per-tag overhead (one `(String, String)` entry) charged beside key/value text bytes so
 /// zero-length `("", "")` tag pairs from string-table index 0 cannot allocate unbounded entries.
 const TAG_OVERHEAD: usize = 48;
@@ -778,7 +793,7 @@ fn inside(p: Coord, ring: &[Coord]) -> bool {
 /// between blocks and between the ways and relations built from them; decoding one block is one
 /// step without a look.
 pub fn read(file_name: &str, bytes: &[u8]) -> Result<Vec<(Dataset, ReadReport)>> {
-    read_with_text_limit(file_name, bytes, MAX_TEXT_BYTES)
+    read_with_text_limit(file_name, bytes, text_limit_for(bytes.len()))
 }
 
 fn read_with_text_limit(file_name: &str, bytes: &[u8], text_limit: usize) -> Result<Vec<(Dataset, ReadReport)>> {
@@ -1901,5 +1916,20 @@ pub(crate) mod tests {
             .expect("node cap notice must be emitted");
         assert!(note.contains("9 tagged nodes (left out of points)"), "{note:?}");
         assert!(!note.contains("tagged way") && !note.contains("relation"), "{note:?}");
+    }
+
+    /// The text budget follows the file's size between its floor and ceiling, so an ordinary
+    /// extract (Berlin's 100 MB holds 721 MiB of tag text) keeps its tags.
+    #[test]
+    fn text_budget_follows_the_file_size() {
+        assert_eq!(text_limit_for(0), MIN_TEXT_BYTES);
+        assert_eq!(text_limit_for(1 << 20), MIN_TEXT_BYTES);
+        assert_eq!(text_limit_for(usize::MAX), MAX_TEXT_BYTES);
+        if cfg!(not(target_arch = "wasm32")) {
+            let berlin = text_limit_for(100_000_000);
+            assert_eq!(berlin, 2_400_000_000);
+            // Each kind's third is above the 393 MiB Berlin's ways need.
+            assert!(berlin / 3 > 393 << 20);
+        }
     }
 }
