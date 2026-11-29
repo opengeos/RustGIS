@@ -1,6 +1,7 @@
 //! Vector readers and writers: GeoJSON, CSV (with longitude/latitude columns) and Shapefile.
 
 use std::borrow::Cow;
+use std::cell::Cell;
 use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::atomic::AtomicUsize;
@@ -1047,7 +1048,10 @@ pub fn write_bytes_noted(
 }
 
 /// [`write_bytes_noted`] within `limit`: the file, and a zipped format's files before they are
-/// zipped, are refused as soon as they would pass it.
+/// zipped, are refused as soon as they would pass it. Written in another system under a limit, a
+/// format that goes a feature at a time converts each as it is written; one that needs the layer
+/// whole (a Shapefile, GeoParquet, FlatGeobuf) is refused before its converted copy is made when
+/// the features, which the copy takes again, are more than the limit.
 pub fn write_bytes_noted_within(
     ds: &Dataset,
     ext: &str,
@@ -1065,6 +1069,17 @@ pub fn write_bytes_noted_within(
     if crs == ds.coord_crs() {
         let (bytes, left_out) = projected_bytes_within(ds, &ext, crs, limit)?;
         return Ok((bytes, left_out, Vec::new(), ds.lonlat_extent()));
+    }
+    if limit.bounded() {
+        if goes_a_feature_at_a_time(&ext) {
+            let to = ds.coord_crs().to(crs).map_err(DataError::Format)?;
+            let tally = Cell::default();
+            let (bytes, left_out) = walked_bytes_within(ds, &ext, crs, Walk::for_export(ds, &to), &tally, limit)?;
+            let Tally { unplaced, placed, .. } = tally.get();
+            let notes = unplaced_export_note(name, &ds.name, unplaced, crs).into_iter().collect();
+            return Ok((bytes, left_out, notes, lonlat_extent_placed(ds, crs, (!to.is_identity()).then_some(placed))));
+        }
+        copy_fits(ds, crs, limit)?;
     }
     let (projected, unplaced, placed) = project_leaving_out_placed(ds, crs)?;
     let (bytes, left_out) = projected_bytes_within(&projected, &ext, crs, limit)?;
@@ -1088,18 +1103,13 @@ fn projected_bytes(ds: &Dataset, ext: &str, crs: Crs) -> Result<(Vec<u8>, usize)
 
 /// [`projected_bytes`] within `limit` ([`write_bytes_noted_within`]).
 fn projected_bytes_within(ds: &Dataset, ext: &str, crs: Crs, limit: &Limit) -> Result<(Vec<u8>, usize)> {
+    if goes_a_feature_at_a_time(ext) {
+        return walked_bytes_within(ds, ext, crs, Walk::held(ds), &Cell::default(), limit);
+    }
     crate::progress::begin(ds.features.len());
     let mut out = limit.buffer();
     let made = (|| {
         Ok(match ext {
-            "geojson" | "json" => {
-                write_geojson(ds, &mut out)?;
-                (out.into_inner(), 0)
-            }
-            "csv" => {
-                write_csv(ds, crs, &mut out)?;
-                (out.into_inner(), 0)
-            }
             "fgb" => {
                 let left_out = without_geometry(ds);
                 crate::source::fgb::write_features(&ds.name, ds.geometry_type, &ds.fields, crs, &mut out, &mut |add| add(&ds.features))?;
@@ -1108,19 +1118,6 @@ fn projected_bytes_within(ds: &Dataset, ext: &str, crs: Crs, limit: &Limit) -> R
             "parquet" | "geoparquet" => {
                 crate::source::parquet::write_features(ds.geometry_type, &ds.fields, crs, &mut out, &mut |add| add(&ds.features))?;
                 (out.into_inner(), 0)
-            }
-            "kml" => {
-                crate::interop::write_kml(ds, name_field(ds), &mut out)?;
-                (out.into_inner(), without_geometry(ds))
-            }
-            "kmz" => {
-                crate::interop::write_kml(ds, name_field(ds), &mut out)?;
-                let kml = out.into_inner();
-                (crate::zip::write_within(&[("doc.kml".to_string(), kml)], limit)?, without_geometry(ds))
-            }
-            "gpx" => {
-                crate::interop::write_gpx(ds, name_field(ds), &mut out)?;
-                (out.into_inner(), gpx_left_out(ds))
             }
             "shp" | "zip" => {
                 let (parts, left_out, _) = shapefile_parts_within(ds, crs, None, limit)?;
@@ -1136,19 +1133,185 @@ fn projected_bytes_within(ds: &Dataset, ext: &str, crs: Crs, limit: &Limit) -> R
     limit.whole(made)
 }
 
+/// Refuses, before it is made, the copy of `ds`'s features in `crs` that a writer needing the
+/// layer whole would take, when the features are more than `limit` holds: the copy is held beside
+/// the layer and the file.
+fn copy_fits(ds: &Dataset, crs: Crs, limit: &Limit) -> Result<()> {
+    let needs = ds.features.held_bytes();
+    if needs <= limit.max() {
+        return Ok(());
+    }
+    Err(DataError::Format(format!(
+        "{}: writing it in {} takes a converted copy of its features, {} MiB, more than the {} MiB this download has room for; select the features you need, use Make Layer From Selected Features and export that layer, export a clipped layer, or use the desktop app",
+        ds.name,
+        crs.label(),
+        needs.div_ceil(1 << 20),
+        limit.max().div_ceil(1 << 20)
+    )))
+}
+
+/// Whether a file of extension `ext` is written from one feature after another, so each can be
+/// converted as it is reached.
+fn goes_a_feature_at_a_time(ext: &str) -> bool {
+    matches!(ext, "geojson" | "json" | "csv" | "kml" | "kmz" | "gpx")
+}
+
+/// [`projected_bytes_within`] for those formats, its features as `walk` gives them, in `crs`'s
+/// coordinates; `tally` counts what the walk met.
+fn walked_bytes_within(ds: &Dataset, ext: &str, crs: Crs, walk: Walk<'_>, tally: &Cell<Tally>, limit: &Limit) -> Result<(Vec<u8>, usize)> {
+    crate::progress::begin(ds.features.len());
+    let mut out = limit.buffer();
+    let made = write_text(ds, ext, walk, tally, name_field(ds), crs, &mut out).and_then(|()| {
+        let file = out.into_inner();
+        Ok(match ext {
+            "kmz" => crate::zip::write_within(&[("doc.kml".to_string(), file)], limit)?,
+            _ => file,
+        })
+    });
+    let left_out = match ext {
+        "kml" | "kmz" => tally.get().without_geometry,
+        "gpx" => tally.get().gpx_left_out,
+        _ => 0,
+    };
+    limit.whole(made.map(|file| (file, left_out)))
+}
+
+/// The text of a file of extension (or `data.convert` format) `format`: GeoJSON, CSV, KML (a
+/// KMZ's document), GPX, else WKT in a CSV. `ds` gives its name, fields and kind, `walk` its
+/// features, in `crs`'s coordinates.
+fn write_text(
+    ds: &Dataset,
+    format: &str,
+    walk: Walk<'_>,
+    tally: &Cell<Tally>,
+    name_field: Option<usize>,
+    crs: Crs,
+    out: &mut impl std::io::Write,
+) -> Result<()> {
+    match format {
+        "geojson" | "json" => write_geojson_of(ds, walk.features(Some(tally)), false, out),
+        "csv" => write_csv_of(ds, walk.features(Some(tally)), crs, out),
+        "kml" | "kmz" => crate::interop::write_kml_of(ds, walk.features(Some(tally)), name_field, out),
+        "gpx" => {
+            // GPX goes through the features twice: they are counted the first time.
+            let mut counted = Some(tally);
+            crate::interop::write_gpx_of(ds, || walk.features(counted.take()), name_field, out)
+        }
+        _ => crate::interop::write_wkt_csv_of(ds, walk.features(Some(tally)), out),
+    }
+}
+
+/// A layer's features as a writer walks them: as they are held, or each converted as it is
+/// reached, so that a file made to be downloaded needs no converted copy of the layer.
+#[derive(Clone, Copy)]
+pub(crate) struct Walk<'a> {
+    features: &'a [crate::Feature],
+    convert: Option<(&'a crate::raster::Reprojection, Convert)>,
+}
+
+/// Which conversion a walk makes: that of the copy it stands in for, so both leave out the same.
+#[derive(Clone, Copy)]
+enum Convert {
+    /// [`project_leaving_out`]'s.
+    Export,
+    /// [`Dataset::in_lonlat_leaving_out`]'s.
+    LonLat,
+}
+
+/// What a walk met, counted in the features as it gave them.
+#[derive(Clone, Copy)]
+pub(crate) struct Tally {
+    /// Features whose geometry the conversion left out.
+    unplaced: usize,
+    /// Features with no geometry, those among them.
+    without_geometry: usize,
+    /// Features a GPX file leaves out ([`gpx_left_out`]).
+    gpx_left_out: usize,
+    /// The box of the places an export's conversion placed.
+    placed: rustgis_geom::Extent,
+}
+
+impl Default for Tally {
+    fn default() -> Self {
+        Tally { unplaced: 0, without_geometry: 0, gpx_left_out: 0, placed: rustgis_geom::Extent::EMPTY }
+    }
+}
+
+impl<'a> Walk<'a> {
+    pub(crate) fn held(ds: &'a Dataset) -> Self {
+        Walk { features: &ds.features, convert: None }
+    }
+
+    /// Converted by `to` as an export in another system is.
+    fn for_export(ds: &'a Dataset, to: &'a crate::raster::Reprojection) -> Self {
+        Walk { features: &ds.features, convert: (!to.is_identity()).then_some((to, Convert::Export)) }
+    }
+
+    /// Converted by `to`, its [`Dataset::lonlat_conversion`], as its copy in longitude/latitude is.
+    fn in_lonlat(ds: &'a Dataset, to: &'a crate::raster::Reprojection) -> Self {
+        Walk { features: &ds.features, convert: (!to.is_identity()).then_some((to, Convert::LonLat)) }
+    }
+
+    /// Each feature in turn, counted in `tally` when there is one. A converted one is dropped
+    /// before the next is made.
+    pub(crate) fn features(self, tally: Option<&'a Cell<Tally>>) -> impl Iterator<Item = Cow<'a, crate::Feature>> {
+        self.features.iter().map(move |held| {
+            let mut placed = rustgis_geom::Extent::EMPTY;
+            let (feature, lost) = match self.convert {
+                None => (Cow::Borrowed(held), false),
+                Some((to, convert)) => {
+                    let mut f = held.clone();
+                    let lost = match convert {
+                        Convert::Export => leave_out_unplaced(&mut f, to, &mut placed),
+                        Convert::LonLat => crate::leave_out_of_lonlat(&mut f, to),
+                    };
+                    (Cow::Owned(f), lost)
+                }
+            };
+            if let Some(tally) = tally {
+                let mut t = tally.get();
+                t.unplaced += usize::from(lost);
+                t.without_geometry += usize::from(feature.geometry.is_none());
+                t.gpx_left_out += usize::from(gpx_leaves_out(feature.geometry.as_ref()));
+                t.placed = t.placed.union(&placed);
+                tally.set(t);
+            }
+            feature
+        })
+    }
+}
+
 /// The text `data.convert` makes of a dataset in longitude/latitude, in `format` (`geojson`,
 /// `csv`, `kml`, `gpx`, else WKT in a CSV), within `limit`. KML and GPX name placemarks by the
 /// field `name_field`.
 pub fn text_bytes_within(ds: &Dataset, format: &str, name_field: Option<usize>, limit: &Limit) -> Result<Vec<u8>> {
     let mut out = limit.buffer();
-    let made = match format {
-        "geojson" => write_geojson(ds, &mut out),
-        "csv" => write_csv(ds, Crs::LonLat, &mut out),
-        "kml" => crate::interop::write_kml(ds, name_field, &mut out),
-        "gpx" => crate::interop::write_gpx(ds, name_field, &mut out),
-        _ => crate::interop::write_wkt_csv(ds, &mut out),
-    };
+    let made = write_text(ds, format, Walk::held(ds), &Cell::default(), name_field, Crs::LonLat, &mut out);
     limit.whole(made.map(|()| out.into_inner()))
+}
+
+/// What [`text_bytes_in_lonlat_within`] made, and what it counted as it went.
+pub struct LonLatText {
+    pub bytes: Vec<u8>,
+    /// Features written without their geometry, as a place of each can't be given in
+    /// longitude/latitude.
+    pub unplaced: usize,
+    /// Features with no geometry in longitude/latitude, those among them.
+    pub without_geometry: usize,
+    /// Features a GPX file leaves out ([`gpx_left_out`]).
+    pub gpx_left_out: usize,
+}
+
+/// [`text_bytes_within`] for a dataset held in any system: the file its copy in longitude/latitude
+/// ([`Dataset::in_lonlat_leaving_out`]) gives, each feature converted as it is written, so that
+/// copy is never held.
+pub fn text_bytes_in_lonlat_within(ds: &Dataset, format: &str, name_field: Option<usize>, limit: &Limit) -> Result<LonLatText> {
+    let to = ds.lonlat_conversion().map_err(DataError::of_conversion)?;
+    let tally = Cell::default();
+    let mut out = limit.buffer();
+    let made = write_text(ds, format, Walk::in_lonlat(ds, &to), &tally, name_field, Crs::LonLat, &mut out);
+    let Tally { unplaced, without_geometry, gpx_left_out, .. } = tally.get();
+    limit.whole(made.map(|()| LonLatText { bytes: out.into_inner(), unplaced, without_geometry, gpx_left_out }))
 }
 
 /// Writes a dataset by extension (`.geojson`/`.json`, `.csv`, `.fgb`, `.gpkg` on the desktop,
@@ -2437,18 +2600,42 @@ pub fn to_geojson_text(ds: &Dataset) -> Result<String> {
 /// bytes at a time. The features are written as they are walked, so a sink that refuses a write
 /// ([`crate::capped::Limit::file`]) stops it there.
 pub fn write_geojson(ds: &Dataset, out: &mut (impl std::io::Write + ?Sized)) -> Result<()> {
-    let mut writer = GeoJsonWriter::new(std::io::BufWriter::new(out), &ds.name, &ds.fields)?;
-    writer.write(&ds.features)?;
-    std::io::Write::flush(&mut writer.finish()?)?;
-    Ok(())
+    write_geojson_of(ds, Walk::held(ds).features(None), false, out)
 }
 
-/// [`write_geojson`] for an OGC API Features `items` document, which also says how many features
-/// it returns (`numberReturned`).
-pub fn write_geojson_items(ds: &Dataset, out: &mut (impl std::io::Write + ?Sized)) -> Result<()> {
+/// [`write_geojson`] for the copy of `ds` in longitude/latitude
+/// ([`Dataset::in_lonlat_leaving_out`]), each feature converted as it is written, so that copy is
+/// never held. Returns how many were written without their geometry.
+pub fn write_geojson_in_lonlat(ds: &Dataset, out: &mut (impl std::io::Write + ?Sized)) -> Result<usize> {
+    geojson_in_lonlat(ds, false, out)
+}
+
+/// [`write_geojson_in_lonlat`] for an OGC API Features `items` document, which also says how many
+/// features it returns (`numberReturned`).
+pub fn write_geojson_items_in_lonlat(ds: &Dataset, out: &mut (impl std::io::Write + ?Sized)) -> Result<usize> {
+    geojson_in_lonlat(ds, true, out)
+}
+
+fn geojson_in_lonlat(ds: &Dataset, items: bool, out: &mut (impl std::io::Write + ?Sized)) -> Result<usize> {
+    let to = ds.lonlat_conversion().map_err(DataError::of_conversion)?;
+    let tally = Cell::default();
+    write_geojson_of(ds, Walk::in_lonlat(ds, &to).features(Some(&tally)), items, out)?;
+    Ok(tally.get().unplaced)
+}
+
+/// `ds`'s collection of `features`; with `items`, saying how many it returns.
+fn write_geojson_of<'a>(
+    ds: &Dataset,
+    features: impl Iterator<Item = Cow<'a, crate::Feature>>,
+    items: bool,
+    out: &mut (impl std::io::Write + ?Sized),
+) -> Result<()> {
     let mut writer = GeoJsonWriter::new(std::io::BufWriter::new(out), &ds.name, &ds.fields)?;
-    writer.write(&ds.features)?;
-    std::io::Write::flush(&mut writer.finish_returning(ds.features.len())?)?;
+    for feature in features {
+        writer.write(std::slice::from_ref(feature.as_ref()))?;
+    }
+    let mut out = if items { writer.finish_returning(ds.features.len())? } else { writer.finish()? };
+    std::io::Write::flush(&mut out)?;
     Ok(())
 }
 
@@ -3777,8 +3964,20 @@ pub fn to_csv_in(ds: &Dataset, crs: Crs) -> Result<String> {
 
 /// [`to_csv_in`]'s text, written to `out`.
 fn write_csv(ds: &Dataset, crs: Crs, out: &mut impl std::io::Write) -> Result<()> {
+    write_csv_of(ds, Walk::held(ds).features(None), crs, out)
+}
+
+/// `ds`'s CSV of `features`, in `crs`'s coordinates.
+fn write_csv_of<'a>(
+    ds: &Dataset,
+    features: impl Iterator<Item = Cow<'a, crate::Feature>>,
+    crs: Crs,
+    out: &mut impl std::io::Write,
+) -> Result<()> {
     let mut w = CsvWriter::new(out, &ds.fields, ds.geometry_type, crs)?;
-    w.write(&ds.features)?;
+    for feature in features {
+        w.write(std::slice::from_ref(feature.as_ref()))?;
+    }
     w.finish()?;
     Ok(())
 }
@@ -5535,29 +5734,39 @@ impl CsvLosses {
     /// As [`CsvLosses::of`], for features whose points are written where `place` puts them (in
     /// another system): only the points are converted, not the features.
     fn of_placed(features: &[crate::Feature], gt: GeometryType, fields: &[Field], place: &dyn Fn(Coord) -> Option<Coord>) -> Result<Self> {
-        let mut out = Self { points: gt == GeometryType::Point, guarded: vec![0; fields.len()], ..Self::default() };
+        let mut out = Self::none_yet(gt, fields);
         for feature in features {
             crate::progress::check()?;
-            for (count, value) in out.guarded.iter_mut().zip(&feature.attrs) {
-                *count += usize::from(matches!(value, Value::Text(text) if csv_needs_guard(text)));
-            }
-            let geometry = feature.geometry.as_ref();
-            let point = if out.points { geometry.and_then(Geometry::label_point) } else { None };
-            if out.points && !point.and_then(place).is_some_and(usable_degree_point) {
-                out.unusable_points += 1;
-            }
-            let Some(g) = geometry else { continue };
-            match (gt, g) {
-                (GeometryType::Point, Geometry::Point(_)) => {}
-                // No point to write: its coordinate cells are left empty.
-                (GeometryType::Point, _) if point.is_none() => out.unwritten += 1,
-                (GeometryType::Point, Geometry::MultiPoint(v)) if v.len() <= 1 => {}
-                (GeometryType::Point, _) => out.as_one_point += 1,
-                // A layer of lines or polygons, or one that declares no type: no coordinates.
-                _ => out.unwritten += 1,
-            }
+            out.count(feature, gt, place);
         }
         Ok(out)
+    }
+
+    /// The losses of such a layer before any feature is counted.
+    fn none_yet(gt: GeometryType, fields: &[Field]) -> Self {
+        Self { points: gt == GeometryType::Point, guarded: vec![0; fields.len()], ..Self::default() }
+    }
+
+    /// Adds `feature`'s losses, its point written where `place` puts it.
+    fn count(&mut self, feature: &crate::Feature, gt: GeometryType, place: &dyn Fn(Coord) -> Option<Coord>) {
+        for (count, value) in self.guarded.iter_mut().zip(&feature.attrs) {
+            *count += usize::from(matches!(value, Value::Text(text) if csv_needs_guard(text)));
+        }
+        let geometry = feature.geometry.as_ref();
+        let point = if self.points { geometry.and_then(Geometry::label_point) } else { None };
+        if self.points && !point.and_then(place).is_some_and(usable_degree_point) {
+            self.unusable_points += 1;
+        }
+        let Some(g) = geometry else { return };
+        match (gt, g) {
+            (GeometryType::Point, Geometry::Point(_)) => {}
+            // No point to write: its coordinate cells are left empty.
+            (GeometryType::Point, _) if point.is_none() => self.unwritten += 1,
+            (GeometryType::Point, Geometry::MultiPoint(v)) if v.len() <= 1 => {}
+            (GeometryType::Point, _) => self.as_one_point += 1,
+            // A layer of lines or polygons, or one that declares no type: no coordinates.
+            _ => self.unwritten += 1,
+        }
     }
 
     /// One notice for each loss of a layer written to `target`; none without loss. Geometry
@@ -6017,15 +6226,13 @@ pub fn export_losses_notes_in(ds: &Dataset, ext: &str, name_field: Option<usize>
             // geographic system's, whose points alone are converted to be checked (no copy of the
             // layer); a projected system's aren't degrees, so aren't checked as such.
             let losses = if crs == Crs::LonLat {
-                match ds.in_lonlat() {
-                    Ok(ds) => CsvLosses::of(&ds.features, ds.geometry_type, &ds.fields)?,
+                let to = ds.lonlat_conversion().map_err(DataError::of_conversion)?;
+                match csv_losses_in_lonlat(ds, &to)? {
+                    (losses, 0) => losses,
                     // A place that can't be given there (written without its geometry, and said
                     // by [`unplaced_export_note`]): its points converted one by one, those that
                     // can't be counted as unusable.
-                    Err(_) => {
-                        let to = ds.lonlat_conversion().map_err(DataError::of_conversion)?;
-                        CsvLosses::of_placed(&ds.features, ds.geometry_type, &ds.fields, &|c| to.point(c))?
-                    }
+                    _ => CsvLosses::of_placed(&ds.features, ds.geometry_type, &ds.fields, &|c| to.point(c))?,
                 }
             } else if crs.is_geographic() && crs != ds.coord_crs() {
                 let to = ds.coord_crs().to(crs).map_err(DataError::Format)?;
@@ -6033,9 +6240,7 @@ pub fn export_losses_notes_in(ds: &Dataset, ext: &str, name_field: Option<usize>
             } else {
                 CsvLosses::of(&ds.features, ds.geometry_type, &ds.fields)?
             };
-            let mut notes = losses.notes(&ds.fields, target);
-            notes.extend(losses.coordinates_note_in(&ds.fields, target, crs).map(crate::loss::Note::plain));
-            notes
+            csv_notes(&losses, &ds.fields, target, crs)
         }
         "kml" | "kmz" => {
             let placed = written_with_geometry(ds)?;
@@ -6044,6 +6249,39 @@ pub fn export_losses_notes_in(ds: &Dataset, ext: &str, name_field: Option<usize>
         "gpx" => gpx_notes(ds, name_field, target)?,
         _ => Vec::new(),
     };
+    notes.extend(text_losses_written(ds, ext, name_field)?.notes(&ds.fields, target));
+    Ok(notes.into())
+}
+
+/// What a CSV written in `crs` says of `losses`.
+fn csv_notes(losses: &CsvLosses, fields: &[Field], target: &str, crs: Crs) -> Vec<crate::loss::Note> {
+    let mut notes = losses.notes(fields, target);
+    notes.extend(losses.coordinates_note_in(fields, target, crs).map(crate::loss::Note::plain));
+    notes
+}
+
+/// [`CsvLosses`] of `ds`'s copy in longitude/latitude (by `to`), each feature converted on its own
+/// so that copy is never held, and how many of them lose their geometry there.
+fn csv_losses_in_lonlat(ds: &Dataset, to: &crate::raster::Reprojection) -> Result<(CsvLosses, usize)> {
+    let mut losses = CsvLosses::none_yet(ds.geometry_type, &ds.fields);
+    let tally = Cell::default();
+    for feature in Walk::in_lonlat(ds, to).features(Some(&tally)) {
+        crate::progress::check()?;
+        losses.count(&feature, ds.geometry_type, &Some);
+    }
+    Ok((losses, tally.get().unplaced))
+}
+
+/// What [`export_losses_notes`] says of `ds`'s copy in longitude/latitude
+/// ([`Dataset::in_lonlat_leaving_out`]), without that copy being held. (KML's and GPX's are
+/// worked out from `ds` as it is, which converts as they go.)
+pub fn export_losses_notes_in_lonlat(ds: &Dataset, ext: &str, name_field: Option<usize>, target: &str) -> Result<crate::loss::Notes> {
+    if ext != "csv" {
+        return export_losses_notes(ds, ext, name_field, target);
+    }
+    let to = ds.lonlat_conversion().map_err(DataError::of_conversion)?;
+    let (losses, _) = csv_losses_in_lonlat(ds, &to)?;
+    let mut notes = csv_notes(&losses, &ds.fields, target, Crs::LonLat);
     notes.extend(text_losses_written(ds, ext, name_field)?.notes(&ds.fields, target));
     Ok(notes.into())
 }
@@ -6153,12 +6391,16 @@ fn kml_empty_fields_note(ds: &Dataset, placed: &[bool], target: &str) -> Result<
 /// Features a GPX file of `ds` leaves out: those without geometry, and multipoints without a
 /// point, which give no waypoint.
 pub fn gpx_left_out(ds: &Dataset) -> usize {
-    let empty = |g: &Option<Geometry>| match g {
+    ds.features.iter().filter(|f| gpx_leaves_out(f.geometry.as_ref())).count()
+}
+
+/// Whether a GPX file leaves out a feature with geometry `g` ([`gpx_left_out`]).
+fn gpx_leaves_out(g: Option<&Geometry>) -> bool {
+    match g {
         None => true,
         Some(Geometry::MultiPoint(v)) => v.is_empty(),
         Some(_) => false,
-    };
-    ds.features.iter().filter(|f| empty(&f.geometry)).count()
+    }
 }
 
 /// What a GPX file of `ds` can't hold, each feature named from field `name_field`: other

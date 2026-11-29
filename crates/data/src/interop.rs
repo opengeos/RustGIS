@@ -2,11 +2,13 @@
 //! output a coordinate at a time and values a piece at a time, escaped as they go, so a large
 //! feature's text is never held a second time.
 
+use std::borrow::Cow;
 use std::io::Write;
 
 use rustgis_geom::Coord;
 
 use crate::capped::write_pieces;
+use crate::io::Walk;
 use crate::{Dataset, Geometry};
 
 /// Refuses text XML can't hold: it is kept exactly or refused, never cleaned without reporting its
@@ -140,6 +142,16 @@ pub(crate) fn kml_typed_string(field: &crate::Field) -> bool {
 
 /// [`to_kml`]'s document, written to `out` as it is made.
 pub(crate) fn write_kml(ds: &Dataset, name_field: Option<usize>, out: &mut impl Write) -> crate::Result<()> {
+    write_kml_of(ds, Walk::held(ds).features(None), name_field, out)
+}
+
+/// [`write_kml`] of `ds`'s name and fields with `features`, in longitude/latitude.
+pub(crate) fn write_kml_of<'a>(
+    ds: &Dataset,
+    features: impl Iterator<Item = Cow<'a, crate::Feature>>,
+    name_field: Option<usize>,
+    out: &mut impl Write,
+) -> crate::Result<()> {
     check_xml(&ds.name, "KML", || "layer name".to_string())?;
     out.write_all(b"<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<kml xmlns=\"http://www.opengis.net/kml/2.2\"")?;
     out.write_all(
@@ -162,11 +174,11 @@ pub(crate) fn write_kml(ds: &Dataset, name_field: Option<usize>, out: &mut impl 
     // KML's description is text. Other types and differently-cased columns stay in
     // ExtendedData, where the reader preserves their values and reports name collisions.
     let description = ds.fields.iter().position(|f| f.name == "description" && f.ty == crate::FieldType::Text);
-    for (r, f) in ds.features.iter().enumerate() {
+    for f in features {
         crate::progress::step(1)?;
         let Some(g) = &f.geometry else { continue };
-        let name = name_field.map_or_else(|| f.id.to_string().into(), |fi| ds.value(r, fi).file_text());
-        let description = match description.map(|fi| ds.value(r, fi)) {
+        let name = name_field.map_or_else(|| f.id.to_string().into(), |fi| value(&f, fi).file_text());
+        let description = match description.map(|fi| value(&f, fi)) {
             Some(crate::Value::Text(text)) => Some(text),
             _ => None,
         };
@@ -215,6 +227,11 @@ pub(crate) fn write_kml(ds: &Dataset, name_field: Option<usize>, out: &mut impl 
     Ok(())
 }
 
+/// `f`'s value in field `field`, or Null where it has none.
+fn value(f: &crate::Feature, field: usize) -> &crate::Value {
+    f.attrs.get(field).unwrap_or(&crate::Value::Null)
+}
+
 /// A GPX track segment of `pts`.
 fn write_gpx_segment(out: &mut impl Write, pts: &[Coord]) -> std::io::Result<()> {
     out.write_all(b"<trkseg>")?;
@@ -249,11 +266,22 @@ pub fn to_gpx(ds: &Dataset, name_field: Option<usize>) -> crate::Result<String> 
 /// [`to_gpx`]'s document, written to `out` as it is made: GPX holds its waypoints before its
 /// tracks, so the features are gone through for each, and no track waits in memory.
 pub(crate) fn write_gpx(ds: &Dataset, name_field: Option<usize>, out: &mut impl Write) -> crate::Result<()> {
+    write_gpx_of(ds, || Walk::held(ds).features(None), name_field, out)
+}
+
+/// [`write_gpx`] of `ds`'s name with the features each call of `features` walks, in
+/// longitude/latitude.
+pub(crate) fn write_gpx_of<'a, I: Iterator<Item = Cow<'a, crate::Feature>>>(
+    ds: &Dataset,
+    mut features: impl FnMut() -> I,
+    name_field: Option<usize>,
+    out: &mut impl Write,
+) -> crate::Result<()> {
     out.write_all(
         b"<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<gpx version=\"1.1\" creator=\"RustGIS\" xmlns=\"http://www.topografix.com/GPX/1/1\">\n",
     )?;
     for tracks in [false, true] {
-        for (r, f) in ds.features.iter().enumerate() {
+        for f in features() {
             // Each feature counts once, in the first pass.
             if tracks {
                 crate::progress::check()?;
@@ -270,7 +298,7 @@ pub(crate) fn write_gpx(ds: &Dataset, name_field: Option<usize>, out: &mut impl 
             if !written {
                 continue;
             }
-            let name = name_field.map_or_else(|| f.id.to_string().into(), |fi| ds.value(r, fi).file_text());
+            let name = name_field.map_or_else(|| f.id.to_string().into(), |fi| value(&f, fi).file_text());
             check_xml(&name, "GPX", || feature_place(&ds.name, f.id, "name"))?;
             match g {
                 Geometry::Point(c) if !tracks => write_gpx_waypoint(out, c, &name)?,
@@ -706,6 +734,15 @@ pub fn to_wkt_csv(ds: &Dataset) -> crate::Result<String> {
 
 /// [`to_wkt_csv`]'s text, written to `out` as it is made.
 pub(crate) fn write_wkt_csv(ds: &Dataset, out: &mut impl Write) -> crate::Result<()> {
+    write_wkt_csv_of(ds, Walk::held(ds).features(None), out)
+}
+
+/// [`write_wkt_csv`] of `ds`'s fields with `features`.
+pub(crate) fn write_wkt_csv_of<'a>(
+    ds: &Dataset,
+    features: impl Iterator<Item = Cow<'a, crate::Feature>>,
+    out: &mut impl Write,
+) -> crate::Result<()> {
     /// A comma, then `text` as a CSV cell with its formula guard.
     fn cell(out: &mut impl Write, text: &str) -> std::io::Result<()> {
         out.write_all(b",")?;
@@ -716,7 +753,7 @@ pub(crate) fn write_wkt_csv(ds: &Dataset, out: &mut impl Write) -> crate::Result
         cell(out, &f.name)?;
     }
     out.write_all(b"\n")?;
-    for f in &ds.features {
+    for f in features {
         crate::progress::step(1)?;
         if let Some(g) = &f.geometry {
             // As `write_csv_cell` would: WKT holds no quote or line break and starts like no
