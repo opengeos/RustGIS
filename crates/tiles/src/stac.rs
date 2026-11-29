@@ -697,20 +697,24 @@ pub fn item_from_json(v: &Value, from: Option<&str>) -> Option<Item> {
     item(v, from)
 }
 
-/// A link's address by its relation, resolved against `from`.
-fn link(v: &Value, rel: &str, from: &str) -> Option<String> {
-    link_up_to(v, rel, from, MAX_TEXT)
-}
-
-/// [`link`] with its own address limit: an item's self link is kept up to [`MAX_DOCUMENT_HREF`], so
-/// the inspector can read a document whose address is long.
-fn link_up_to(v: &Value, rel: &str, from: &str, limit: usize) -> Option<String> {
+/// A link by its relation: its plain GET entry, if it has one.
+fn link_entry<'a>(v: &'a Value, rel: &str) -> Option<&'a Value> {
     let l = v.get("links")?.as_array()?.iter().take(100).find(|l| l.get("rel").and_then(Value::as_str) == Some(rel))?;
     // A POST link needs its body: only a plain GET is followed.
     if l.get("method").and_then(Value::as_str).is_some_and(|m| !m.eq_ignore_ascii_case("GET")) {
         return None;
     }
-    resolve_up_to(from, l.get("href")?.as_str()?, limit, false)
+    Some(l)
+}
+
+/// A link's address by its relation, resolved against `from`.
+fn link(v: &Value, rel: &str, from: &str) -> Option<String> {
+    resolve(from, link_entry(v, rel)?.get("href")?.as_str()?)
+}
+
+/// Whether a link has an address longer than the text limit, which [`link`] refuses.
+fn link_too_long(v: &Value, rel: &str) -> bool {
+    link_entry(v, rel).and_then(|l| l.get("href")?.as_str()).is_some_and(|h| h.trim().len() > MAX_TEXT)
 }
 
 fn item(f: &Value, from: Option<&str>) -> Option<Item> {
@@ -726,13 +730,12 @@ pub(crate) fn item_with_reach(f: &Value, from: Option<&str>, reach: Option<crate
         return None;
     }
     // Without a fetch address, only a self link that is a whole web address counts.
-    let own = match from {
-        Some(from) => link_up_to(f, "self", from, MAX_DOCUMENT_HREF),
-        None => link_up_to(f, "self", "", MAX_DOCUMENT_HREF).filter(|u| is_web(u)),
+    let url = match from {
+        Some(from) => link(f, "self", from),
+        None => link(f, "self", "").filter(|u| is_web(u)),
     };
-    // Kept on every item of a search, so only up to the text limit; a longer one is said to be so.
-    let url_too_long = own.as_ref().is_some_and(|u| u.len() > MAX_TEXT);
-    let url = own.filter(|u| u.len() <= MAX_TEXT);
+    // Kept on every item of a search only up to the text limit; a longer one is said to be so.
+    let url_too_long = url.is_none() && link_too_long(f, "self");
     let base = url.clone().or_else(|| from.map(str::to_string));
     let props = f.get("properties");
     let bbox = f.get("bbox").and_then(Value::as_array).and_then(|b| {
@@ -1724,9 +1727,11 @@ mod tests {
         assert!(i.asset_href(None).is_ok());
         assert!(item_from_json(&f("item.json", "x.tif"), None).unwrap().assets.is_empty());
         // A self address past the 2,000-byte text limit is not kept, and the item says so.
-        let long = format!("https://stac.example.org/items/{}", "a".repeat(3000));
-        let i = item_from_json(&f(&long, "https://data.example.org/x.tif"), None).unwrap();
-        assert!(i.url.is_none() && i.url_too_long);
+        for n in [3000, 100_000] {
+            let long = format!("https://stac.example.org/items/{}", "a".repeat(n));
+            let i = item_from_json(&f(&long, "https://data.example.org/x.tif"), None).unwrap();
+            assert!(i.url.is_none() && i.url_too_long, "{n}");
+        }
         assert!(!item_from_json(&f("item.json", "https://data.example.org/x.tif"), None).unwrap().url_too_long);
         // Dates: each side a date, a date and time, or open.
         for good in ["2024-06-01", "2024-06-01/2024-06-30", "2024-06-01/..", "../2024-06-30", "2024-06-01T10:00:00Z/.."] {

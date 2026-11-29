@@ -2758,6 +2758,8 @@ fn formatted(
             let web = href
                 .clone()
                 .filter(|h| document_asset_allowed(item, key, h, source).is_ok())
+                // Judged, and linked, by the address itself: a login binding wraps it.
+                .map(|h| rustgis_engine::data::login_address::inner(&h).to_string())
                 .filter(|h| address::is_https(h) || h.get(..7).is_some_and(|s| s.eq_ignore_ascii_case("http://")))
                 .filter(|h| !stac::needs_signing(h));
             ui.push_id(("stac_asset", id, key), |ui| {
@@ -2795,7 +2797,8 @@ fn formatted(
                     if let Some(h) = &href
                         && ui.add(egui::Button::new(tl!("Copy link")).small()).on_hover_text(cut.as_deref().unwrap_or_default()).clicked()
                     {
-                        ui.ctx().copy_text(h.clone());
+                        // A login binding is not part of the address.
+                        ui.ctx().copy_text(rustgis_engine::data::login_address::inner(h).to_string());
                     }
                 });
             });
