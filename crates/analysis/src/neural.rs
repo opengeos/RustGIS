@@ -131,7 +131,9 @@ impl Mlp {
         Some(best)
     }
 
-    /// The most likely class (0-based) and its probability (`(0, NaN)` when non-finite).
+    /// The most likely class (0-based) and its probability. When the network overflows the
+    /// probability is NaN and the class (0) means nothing; [`Mlp::predict_checked`] says so with
+    /// `None` instead.
     pub fn predict(&self, x: &[f32]) -> (usize, f32) {
         self.predict_checked(x).unwrap_or((0, f32::NAN))
     }
@@ -355,7 +357,7 @@ pub fn train(
     }
     let mean: Vec<f32> = mean64.iter().map(|m| *m as f32).collect();
     let std: Vec<f32> = var64.iter().map(|s| ((s / n_samples).sqrt() as f32).max(1e-6)).collect();
-    if !mean.iter().chain(&std).all(|v| v.is_finite()) || std.iter().any(|s| *s <= 0.0) {
+    if !mean.iter().chain(&std).all(|v| v.is_finite()) {
         return Err("training values are out of range to scale".into());
     }
     // Layers, He-initialised.
