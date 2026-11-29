@@ -66,9 +66,10 @@ const DEFAULT_GRID_STEPS: f64 = 250.0;
 /// h = 0.9 * min(StandardDistance, sqrt(1 / ln(2)) * MedianDistance) * N^(-0.2)
 ///
 /// Takes point weights into account for weighted mean center, weighted standard distance, and
-/// weighted median distance. Falls back safely and deterministically to extent-based scaling for
-/// small samples or identical coordinates (span / 30.0 when extent > 0, or 1000.0 coordinate-space
-/// units for single or coincident points).
+/// weighted median distance. Only points with finite coordinates and a finite, positive weight
+/// count. Falls back safely and deterministically to extent-based scaling for fewer than two such
+/// points or identical coordinates (span / 30.0, at least 1e-4, when the span exceeds 1e-4, or
+/// 1000.0 coordinate-space units otherwise).
 pub fn silverman_bandwidth(points: &[(Coord, f64)], extent: &Extent) -> f64 {
     let fallback = || {
         let span = extent.width().max(extent.height());

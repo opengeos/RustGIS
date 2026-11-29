@@ -96,6 +96,19 @@ fn blocks_bridge(pm: (f64, f64), v: (f64, f64), a: (f64, f64), b: (f64, f64)) ->
     false
 }
 
+/// Whether `p` lies on segment `a..b` strictly between its ends (within a tolerance relative to
+/// the segment's length, as [`blocks_bridge`] takes collinearity).
+fn on_edge_interior(p: (f64, f64), a: (f64, f64), b: (f64, f64)) -> bool {
+    let (dx, dy) = (b.0 - a.0, b.1 - a.1);
+    let len2 = dx * dx + dy * dy;
+    if len2 == 0.0 || p == a || p == b {
+        return false;
+    }
+    let c = cross(a, b, p);
+    let t = (p.0 - a.0) * dx + (p.1 - a.1) * dy;
+    c * c <= 1e-24 * len2 * len2 && t > 0.0 && t < len2
+}
+
 /// Nearest vertices before and after `pos` in `ring` whose coordinates differ from `pts[ring[pos]]`,
 /// wrapping around the ring. Returns `None` when every vertex in `ring` coincides with `pos`.
 fn distinct_neighbors(pts: &[(f64, f64)], ring: &[usize], pos: usize) -> Option<((f64, f64), (f64, f64))> {
@@ -184,6 +197,18 @@ pub fn triangulate_reporting(outer: &[(f64, f64)], holes: &[Vec<(f64, f64)>]) ->
         let (mpos, &m) = h.iter().enumerate().max_by(|a, b| pts[*a.1].0.total_cmp(&pts[*b.1].0))?;
         let pm = pts[m];
         let (h_prev, h_next) = distinct_neighbors(&pts, h, mpos)?;
+        // A hole touching the ring at its rightmost vertex is spliced in there, with a bridge of
+        // no length.
+        let mut best: Option<(usize, f64)> = ring.iter().position(|&vi| pts[vi] == pm).map(|k| (k, 0.0));
+        // One touching the inside of a ring edge there is spliced in at that point too: the edge
+        // is split at it, since no bridge of any length can leave a point on the boundary.
+        if best.is_none() {
+            let n = ring.len();
+            if let Some(k) = (0..n).find(|&k| on_edge_interior(pm, pts[ring[k]], pts[ring[(k + 1) % n]])) {
+                ring.insert(k + 1, m);
+                best = Some((k + 1, 0.0));
+            }
+        }
         let edges_clear = |v: (f64, f64), work: &mut usize| {
             let ring_ok = (0..ring.len()).all(|k| {
                 *work += 1;
@@ -198,9 +223,6 @@ pub fn triangulate_reporting(outer: &[(f64, f64)], holes: &[Vec<(f64, f64)>]) ->
                 });
             ring_ok && holes_ok
         };
-        // A hole touching the ring at its rightmost vertex is spliced in there, with a bridge of
-        // no length.
-        let mut best: Option<(usize, f64)> = ring.iter().position(|&vi| pts[vi] == pm).map(|k| (k, 0.0));
         if best.is_none() {
             work += ring.len();
             let neighbors = ring_neighbors(&pts, &ring);
@@ -313,6 +335,23 @@ mod tests {
         assert!(!triangulate_reporting(&sq, &inner).unwrap().1);
         // A hole touching the left side at points, without sharing an edge, is fine.
         assert!(!triangulate_reporting(&sq, &[vec![(0.0, 1.0), (2.0, 2.0), (0.0, 3.0)]]).unwrap().1);
+    }
+
+    #[test]
+    fn a_hole_touching_the_inside_of_an_outer_edge_keeps_its_area_out() {
+        // The hole's rightmost vertex (10, 5) lies on the outer edge (10, 0)..(10, 10), not at a
+        // vertex: no bridge can leave it, so it is spliced in by splitting that edge. 100 - 2.
+        let sq = vec![(0.0, 0.0), (10.0, 0.0), (10.0, 10.0), (0.0, 10.0)];
+        let hole = vec![(8.0, 4.0), (10.0, 5.0), (8.0, 6.0)];
+        let pts: Vec<(f64, f64)> = sq.iter().chain(&hole).copied().collect();
+        let (tris, fanned) = triangulate_reporting(&sq, std::slice::from_ref(&hole)).unwrap();
+        assert!(!fanned);
+        assert!((area(&pts, &tris) - 98.0).abs() < 1e-9, "{}", area(&pts, &tris));
+        // Clockwise outer ring too.
+        let rev: Vec<_> = sq.iter().rev().copied().collect();
+        let pts: Vec<(f64, f64)> = rev.iter().chain(&hole).copied().collect();
+        let tris = triangulate(&rev, &[hole]).unwrap();
+        assert!((area(&pts, &tris) - 98.0).abs() < 1e-9, "{}", area(&pts, &tris));
     }
 
     #[test]
