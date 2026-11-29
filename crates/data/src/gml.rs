@@ -481,24 +481,31 @@ fn is_member(n: &Node) -> bool {
     n.is_element() && matches!(local(n), "featureMember" | "featureMembers" | "member" | "members")
 }
 
+fn is_gml_shape(n: Node) -> bool {
+    n.is_element() && is_gml(&n) && is_shape(local(&n))
+}
+
 /// Whether a property of `feature` directly holds a GML shape, its bounds aside.
 fn has_shape_property(feature: &Node) -> bool {
-    let shape = |n: Node| n.is_element() && is_gml(&n) && is_shape(local(&n));
-    feature.children().any(|p| p.is_element() && !(is_gml(&p) && local(&p) == "boundedBy") && p.children().any(shape))
+    feature.children().any(|p| p.is_element() && !(is_gml(&p) && local(&p) == "boundedBy") && p.children().any(is_gml_shape))
 }
 
 /// Finds inline features in direct application-schema members. A root with a property that
 /// directly holds a GML geometry isn't read as a collection.
 fn application_features<'a, 'input>(root: Node<'a, 'input>, file_name: &str, report: &mut ReadReport) -> Result<Vec<Node<'a, 'input>>> {
-    let shape = |n: Node| n.is_element() && is_gml(&n) && is_shape(local(&n));
-    let holds_shape = |n: Node| n.is_element() && n.children().any(shape);
+    let holds_shape = |n: Node| n.is_element() && n.children().any(is_gml_shape);
     let bounds = |n: &Node| is_gml(n) && local(n) == "boundedBy";
     let has_text = |n: Node| n.is_text() && n.text().is_some_and(|text| !text.trim().is_empty());
     let property = |n: &str| n.ends_with("Member") || n.ends_with("Members");
     // GML names properties in lower camel case: a member's child named like one, with no shape of
-    // its own, is a nested collection.
-    let nested = |n: &Node| property(local(n)) && local(n).starts_with(char::is_lowercase) && !has_shape_property(n);
-    if shape(root) || root.tag_name().namespace().is_some_and(|ns| ns.starts_with(crate::citygml::CITYGML)) {
+    // its own but one further in, is a nested collection.
+    let nested = |n: &Node| {
+        property(local(n))
+            && local(n).starts_with(char::is_lowercase)
+            && !has_shape_property(n)
+            && n.descendants().any(|d| has_shape_property(&d))
+    };
+    if is_gml_shape(root) || root.tag_name().namespace().is_some_and(|ns| ns.starts_with(crate::citygml::CITYGML)) {
         return Ok(Vec::new());
     }
 
@@ -587,8 +594,8 @@ pub(crate) fn read_with_members(file_name: &str, bytes: &[u8], application_membe
     } else {
         // A root that is a member has these read as its features, and one holding members but no
         // shape of its own only wraps features that are read.
-        let left_out = |f: &&Node| has_shape_property(f) || !f.descendants().any(|n| is_member(&n));
-        let count = if is_member(&root) { 0 } else { application.iter().filter(left_out).count() };
+        let counted = |f: &&Node| has_shape_property(f) || !f.descendants().any(|n| is_member(&n));
+        let count = if is_member(&root) { 0 } else { application.iter().filter(counted).count() };
         if !members.is_empty() && count > 0 {
             let them = if count == 1 { "feature" } else { "features" };
             report.messages.push(crate::loss::Note::loss(
@@ -1135,10 +1142,11 @@ mod tests {
         assert_eq!(notes[0].loss, Some(crate::loss::LossCode::DroppedValue));
         assert!(notes[0].contains("3 items") && notes[0].contains("(root text, teamMembers text, Player)"));
 
-        let named =
-            "<a:siteMembers><a:siteMember><a:shape><gml:Point><gml:pos>1 2</gml:pos></gml:Point></a:shape></a:siteMember></a:siteMembers>";
+        let named = r#"<a:siteMembers><a:siteMember><a:name>A</a:name></a:siteMember>
+            <a:siteMember><a:shape><gml:Point><gml:pos>1 2</gml:pos></gml:Point></a:shape></a:siteMember></a:siteMembers>"#;
         let layers = read("case.gml", wrap(named).as_bytes()).unwrap();
-        assert!(layers[0].0.features.len() == 1 && layers[0].1.messages.is_empty(), "a feature type named like a member");
+        assert_eq!(layers[0].0.features.len(), 2, "a feature type named like a member, with and without a shape");
+        assert!(layers[0].1.messages.is_empty(), "{:?}", layers[0].1.messages);
 
         let stray = wrap(&point.replace("</a:Site>", "stray</a:Site>"));
         let layers = read("case.gml", stray.as_bytes()).unwrap();
