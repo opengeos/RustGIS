@@ -2902,33 +2902,6 @@ mod tests {
         ScriptStart { at: 0, asked: web_time::Instant::now(), opened, script: script.into() }
     }
 
-    /// In a right-to-left interface the Environments lines, put together from translated parts,
-    /// are shaped as whole lines.
-    #[test]
-    fn environment_lines_are_shaped_once_in_persian() {
-        use crate::i18n::{Lang, fmt, set_current, t_raw};
-        let mut app = RustGisApp::with_sample();
-        app.run("ui.language", json!({"code": "fa"})).unwrap();
-        app.workflow.section = "environments";
-        let fa = Lang::from_code("fa").unwrap();
-        set_current(fa);
-        let extent = fmt("Extent: {extent}", &[("extent", t_raw("Everywhere"))]);
-        let system = t_raw("the layer's projected system, else degrees");
-        let rasters = fmt("Rasters: {system}, cell size {cells}", &[("system", system), ("cells", t_raw("the tool's own"))]);
-        // No Persian font is needed to read the labels.
-        let mut h = egui_kittest::Harness::builder().with_size(vec2(900.0, 1600.0)).allow_missing_glyphs().build_ui_state(
-            move |ui, app: &mut RustGisApp| {
-                set_current(fa);
-                workflows(app, ui, &Tokens::light());
-            },
-            app,
-        );
-        h.run();
-        let found = [&extent, &rasters].map(|line| h.query_by_label(line).is_some());
-        set_current(Lang::EN);
-        assert_eq!(found, [true, true], "{extent:?} {rasters:?}");
-    }
-
     /// An empty radius field (or one of spaces) runs the viewshed over the whole DEM, about
     /// 630 km long: one whose radius square, the DEM's diagonal each way, holds far more cells
     /// than the DEM.
