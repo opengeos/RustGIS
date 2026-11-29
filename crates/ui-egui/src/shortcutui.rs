@@ -50,24 +50,42 @@ pub(crate) fn save(app: &mut RustGisApp) {
     }
 }
 
+/// Load saved overrides, leaving native menu conflicts out while retaining permitted defaults.
+/// Explicit removals still apply; only a rejected assignment restores its displaced default.
 pub fn load(app: &mut RustGisApp) {
     if let Some(changes) = app.services.load_pref.as_ref().and_then(|load| load(PREF)) {
         app.ui.shortcut_preferences_blocked = !app.ui.keymap.apply_preferences(&changes);
     }
     // A forwarded menu key reaches its own command; other bindings on menu keys cannot run.
-    let kept: Vec<Chord> = app.ui.keymap.bindings.iter().filter(|b| reserved(app, b.chord, &b.command)).map(|b| b.chord).collect();
-    app.ui.keymap.bindings.retain(|b| !kept.contains(&b.chord));
-    report_skipped(app, &kept);
+    let skipped: Vec<Chord> = app.ui.keymap.bindings.iter().filter(|b| reserved(app, b.chord, &b.command)).map(|b| b.chord).collect();
+    app.ui.keymap.bindings.retain(|b| !skipped.contains(&b.chord));
+    if !skipped.is_empty() {
+        let defaults = Keymap::new(&app.session.registry);
+        for &chord in &skipped {
+            if let Some(binding) = defaults.command_for(chord)
+                && !reserved(app, chord, &binding.command)
+            {
+                app.ui.keymap.assign(chord, &binding.command, binding.params.clone());
+            }
+        }
+    }
+    report_skipped(app, &skipped);
+}
+
+/// A bounded native key list shared by the import preview and the completion notice.
+pub(crate) fn skipped_keys(skipped: &[Chord]) -> String {
+    let mut keys = skipped.iter().take(5).map(|c| c.text(cfg!(target_os = "macos"))).collect::<Vec<_>>().join(", ");
+    if skipped.len() > 5 {
+        keys.push_str(", …");
+    }
+    keys
 }
 
 /// One notice for menu conflicts left out of loaded preferences or a confirmed portable import.
 /// The total counts every skipped binding; the short key list says when more are left out.
 pub(crate) fn report_skipped(app: &mut RustGisApp, skipped: &[Chord]) {
     if !skipped.is_empty() {
-        let mut keys = skipped.iter().take(5).map(|c| c.text(cfg!(target_os = "macos"))).collect::<Vec<_>>().join(", ");
-        if skipped.len() > 5 {
-            keys.push_str(", …");
-        }
+        let keys = skipped_keys(skipped);
         let message = if skipped.len() == 1 {
             "{count} shortcut binding was not loaded because its key is kept by the native menu: {keys}"
         } else {
@@ -332,6 +350,17 @@ pub fn show(app: &mut RustGisApp, ctx: &Context) {
                     ("unknown", &preview.summary.get("unknown_commands").unwrap_or(&Value::Null).to_string()),
                 ],
             ));
+            if !preview.skipped.is_empty() {
+                let message = if preview.skipped.len() == 1 {
+                    "Will skip {count} shortcut binding kept by the native menu: {keys}"
+                } else {
+                    "Will skip {count} shortcut bindings kept by the native menu: {keys}"
+                };
+                ui.label(crate::i18n::fmt(
+                    message,
+                    &[("count", &preview.skipped.len().to_string()), ("keys", &skipped_keys(&preview.skipped))],
+                ));
+            }
             ui.label(tl!("Imported bindings replace conflicting keys. Unknown commands are kept for later use."));
             if app.ui.shortcut_preferences_blocked {
                 ui.label(tl!("Reset unreadable saved shortcuts before importing."));

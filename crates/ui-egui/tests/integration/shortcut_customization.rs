@@ -133,7 +133,7 @@ fn native_forwarded_keys_preserve_preferences_and_refuse_other_commands() {
     assert_eq!(app.shortcut_command(chord), None, "an explicit removal without a rejected replacement still applies");
     assert!(app.session.notices_since(mark).is_empty());
     let app = native_select_all_app(Some(other));
-    assert_eq!(app.shortcut_command(chord), None);
+    assert_eq!(app.shortcut_command(chord).as_deref(), Some("select.all"));
     let notices = app.session.notices_since(0);
     assert_eq!(notices.len(), 1);
     assert!(!notices[0].error);
@@ -142,6 +142,57 @@ fn native_forwarded_keys_preserve_preferences_and_refuse_other_commands() {
         native_select_all_app(Some(r#"[{"keys":"Mod+A","command":"select.all","remove":true},{"keys":"Mod+J","command":"select.all"}]"#));
     assert_eq!(app.shortcut_command(chord), None);
     assert_eq!(app.shortcut_command(egui::KeyboardShortcut::new(egui::Modifiers::COMMAND, egui::Key::J)).as_deref(), Some("select.all"));
+}
+
+/// Before confirmation, the real import modal names the native key it will leave out; Cancel
+/// keeps every current binding and emits no completion notice.
+#[test]
+fn native_import_preview_names_skipped_bindings_before_confirmation() {
+    use serde_json::json;
+    let mut app = native_select_all_app(None);
+    let text =
+        r#"{"rustgis_shortcuts":1,"bindings":[{"keys":"Mod+A","command":"select.clear"},{"keys":"Mod+J","command":"select.clear"}]}"#;
+    let summary = app.run("ui.shortcuts.import", json!({"text":text})).unwrap();
+    let mut h = egui_kittest::Harness::builder().with_size(egui::vec2(1400.0, 900.0)).with_max_steps(64).build_ui_state(
+        |ui, app: &mut RustGisApp| {
+            let ctx = ui.ctx().clone();
+            app.logic(&ctx);
+            app.ui(ui);
+        },
+        app,
+    );
+    h.run_steps(3);
+    let key = if cfg!(target_os = "macos") { "⌘A" } else { "Ctrl+A" };
+    let message = format!("Will skip 1 shortcut binding kept by the native menu: {key}");
+    assert!(h.query_by_label(&message).is_some());
+    assert_eq!(summary["skipped"], 1);
+    assert_eq!(summary["bindings"], 1);
+    h.get_by_role_and_label(egui::accesskit::Role::Button, "Cancel").click();
+    h.run_steps(3);
+    assert!(h.query_by_label("Import Keyboard Shortcuts").is_none());
+    let chord = egui::KeyboardShortcut::new(egui::Modifiers::COMMAND, egui::Key::A);
+    assert_eq!(h.state().shortcut_command(chord).as_deref(), Some("select.all"));
+    assert_eq!(h.state().shortcut_command(egui::KeyboardShortcut::new(egui::Modifiers::COMMAND, egui::Key::J)), None);
+    assert!(h.state().session.notices_since(0).is_empty());
+}
+
+/// An accepted assignment makes a later removal explicit, even when an earlier assignment
+/// on that chord was rejected by the native menu policy.
+#[test]
+fn native_import_keeps_a_removal_after_an_accepted_assignment() {
+    use serde_json::json;
+    let mut app = native_select_all_app(None);
+    let text = r#"{"rustgis_shortcuts":1,"bindings":[{"keys":"Mod+A","command":"select.clear"},{"keys":"Mod+A","command":"select.all"},{"keys":"Mod+A","command":"select.all","remove":true}]}"#;
+    let summary = app.run("ui.shortcuts.import", json!({"text":text,"confirm":true})).unwrap();
+    let chord = egui::KeyboardShortcut::new(egui::Modifiers::COMMAND, egui::Key::A);
+    assert_eq!(app.shortcut_command(chord), None);
+    assert_eq!(summary["bindings"], 2);
+    assert_eq!(summary["skipped"], 1);
+    let notices = app.session.notices_since(0);
+    assert_eq!(notices.len(), 1);
+    assert!(!notices[0].error);
+    let key = if cfg!(target_os = "macos") { "⌘A" } else { "Ctrl+A" };
+    assert_eq!(notices[0].text, format!("1 shortcut binding was not loaded because its key is kept by the native menu: {key}"));
 }
 
 #[test]
@@ -290,7 +341,7 @@ fn import_preview_cancel_confirm_and_export_round_trip() {
     .to_string();
     let before = h.state().ui.keymap.clone();
     let summary = h.state_mut().run("ui.shortcuts.import", json!({"text":text})).unwrap();
-    assert_eq!(summary, json!({"bindings":3,"conflicts":1,"unknown_commands":1}));
+    assert_eq!(summary, json!({"bindings":3,"conflicts":1,"unknown_commands":1,"skipped":0}));
     assert_eq!(h.state().ui.keymap, before);
     h.run_steps(3);
     h.get_by_role_and_label(egui::accesskit::Role::Button, "Cancel").click();
@@ -390,7 +441,7 @@ fn import_counts_final_conflicting_keys_and_recognizes_help() {
     ]})
     .to_string();
     let summary = app.run("ui.shortcuts.import", json!({"text":text})).unwrap();
-    assert_eq!(summary, json!({"bindings":9,"conflicts":1,"unknown_commands":0}));
+    assert_eq!(summary, json!({"bindings":9,"conflicts":1,"unknown_commands":0,"skipped":0}));
 }
 
 #[test]
