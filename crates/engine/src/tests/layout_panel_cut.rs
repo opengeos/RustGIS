@@ -249,3 +249,60 @@ fn a_cut_panel_of_the_whole_globe_keeps_a_long_legend_whole() {
         assert!(!warnings.contains(LEGEND_CUT), "{copies} copies: {warnings}");
     }
 }
+
+#[test]
+fn no_cut_sheet_clips_its_legend() {
+    type Setup = fn(&mut Session);
+    let plain: Setup = |_| {};
+    let globe: Setup = |s| {
+        s.run("map.projection", &json!({"type": "globe"})).unwrap();
+    };
+    // Layers drawn at some scales alone, which a frame of another height can cross.
+    let scaled: Setup = |s| {
+        s.run("map.projection", &json!({"type": "globe"})).unwrap();
+        for (i, l) in s.map_mut().layers.iter_mut().enumerate() {
+            l.min_scale = Some([4e8, 2e8, 1e8, 6e7][i % 4]);
+        }
+    };
+    let raster: Setup = |s| {
+        let tif = std::env::temp_dir().join(format!("rustgis-3266-{}-{:?}.tif", std::process::id(), std::thread::current().id()));
+        std::fs::write(&tif, rustgis_data::raster::cog::example(256, 128)).unwrap();
+        s.run("layer.addData", &json!({"path": tif.display().to_string()})).unwrap();
+        let _ = std::fs::remove_file(tif);
+    };
+    let cases: [(&str, Setup, Value); 9] = [
+        ("plain", plain, json!({})),
+        ("globe", globe, json!({"extent": null})),
+        ("globe, scale limited", scaled, json!({"extent": null})),
+        ("raster colorbar", raster, json!({})),
+        ("two locators", plain, json!({"locator": ["inset", "globe"]})),
+        ("no locator", plain, json!({"locator": "none"})),
+        ("no legend", raster, json!({"legend": "none"})),
+        ("no key", plain, json!({"legend": "none", "colorbar": "none"})),
+        ("context listed", plain, json!({"contextInLegend": true})),
+    ];
+    let mut cut = 0;
+    for profile in crate::cmd::layout::PUBLICATION_PROFILES.iter().filter(|p| p.sheet) {
+        for (name, setup, extra) in &cases {
+            for south in [-20.0, -3.0] {
+                let mut p = json!({"profile": profile.id, "extent": area(south)});
+                for (k, v) in extra.as_object().unwrap() {
+                    p[k] = v.clone();
+                }
+                let mut s = world();
+                setup(&mut s);
+                let what = format!("{} {name} {south}", profile.id);
+                let (l, warnings) = panel_of(&mut s, p).unwrap_or_else(|e| panic!("{what}: {e}"));
+                // An uncut panel starts at the page's margin and padding: 15 mm on A4.
+                let whole = named(&l, "Panel Box").y <= 15.0 * l.width.min(l.height) / 210.0 + 0.5;
+                if !whole {
+                    cut += 1;
+                    for lost in [LEGEND_CUT, "leaves the legend no room", "colorbar is cut"] {
+                        assert!(!warnings.contains(lost), "{what}: {warnings}");
+                    }
+                }
+            }
+        }
+    }
+    assert!(cut > 100, "{cut} cut sheets");
+}
