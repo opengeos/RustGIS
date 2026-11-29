@@ -1025,7 +1025,11 @@ pub(crate) mod tests {
             let deep = url.strip_prefix("https://tiles.test/deep/").and_then(|p| p.split('/').next()?.parse::<u32>().ok());
             if gone || deep.is_some_and(|z| z < 8) || column.is_some_and(|x| x % 2 == 1) {
                 done(Err("http status: 404".into()));
-            } else if url.starts_with("https://tiles.test/red/") || url.starts_with("https://tiles.test/split/11/") || column.is_some() {
+            } else if url.starts_with("https://tiles.test/red/")
+                || url.starts_with("https://tiles.test/split/11/")
+                || column.is_some()
+                || deep.is_some()
+            {
                 done(Ok(color(220, 20, 20)));
             } else if url.starts_with("https://tiles.test/split/13/") {
                 done(Ok(color(20, 20, 220)));
@@ -1847,6 +1851,7 @@ pub(crate) mod tests {
     /// one: a far band past a layer's coverage, drawn at a lower zoom, says nothing of the view.
     #[test]
     fn a_tilted_view_says_a_layer_has_no_tile_only_of_all_its_bands() {
+        use crate::{Backend, RenderOutput};
         serve();
         let camera = Camera { center: lonlat_to_merc(Coord::new(11.25, 50.0)), res: 300.0, bearing: 0.0, pitch: 65.0 };
         let view = View { width: 300.0, height: 300.0, pixels_per_point: 1.0, camera, sky: false };
@@ -1856,16 +1861,18 @@ pub(crate) mod tests {
             map.basemap = rustgis_map::Basemap::Blank;
             map.graticule = false;
             map.tiles.push(TileLayer::new("Layer", TileKind::Raster, format!("https://tiles.test/{kind}/{{z}}/{{x}}/{{y}}.png")));
-            let cpu = crate::render_complete(&mut map, &view).unwrap().tile_errors;
+            let drawn = crate::render_complete(&mut map, &view).unwrap();
+            let reds = drawn.pixmap.pixels().iter().filter(|p| p.red() > 200 && p.green() < 60).count();
+            let cpu = drawn.tile_errors;
             // Asked of the GPU, a tilted map with a tile layer is drawn on the CPU too.
             let Some(RenderOutput::Cpu(asked)) = crate::render_backend(&mut map, &view, Backend::Gpu) else { panic!("a CPU frame") };
-            (cpu, asked.tile_errors)
+            (cpu, asked.tile_errors, reds)
         };
         let none = |e: &Vec<String>| matches!(&e[..], [e] if e.starts_with("Layer: none of the tiles in view"));
-        let (cpu, gpu) = says("gone");
-        assert!(none(&cpu) && none(&gpu), "{cpu:?} {gpu:?}");
-        let (cpu, gpu) = says("deep");
-        assert!(cpu.is_empty() && gpu.is_empty(), "{cpu:?} {gpu:?}");
+        let (cpu, gpu, reds) = says("gone");
+        assert!(none(&cpu) && none(&gpu) && reds == 0, "{cpu:?} {gpu:?} {reds}");
+        let (cpu, gpu, reds) = says("deep");
+        assert!(cpu.is_empty() && gpu.is_empty() && reds > 0, "{cpu:?} {gpu:?} {reds}");
     }
 
     /// A style of several sources names the one without a tile in view: the others drew theirs.
