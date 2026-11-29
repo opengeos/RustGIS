@@ -1071,13 +1071,6 @@ pub(in crate::cmd::layout) fn publication(s: &mut Session, p: &Value) -> CmdResu
     let (inner_w, inner_h) = inner_frame((fw, fh), (room_side, room_end));
     let (center, scale) = fit_frame(s.map(), &extent, rectangle.as_ref(), whole_globe, (inner_w, inner_h))
         .ok_or("the extent can't be drawn on the map's projection")?;
-    if whole_globe && center != s.map().center_lonlat() {
-        warnings.push(format!(
-            "the globe is centred at {:.1}° rather than the view's {:.1}° of latitude: nearer the pole, the frame can't draw it small enough to fit",
-            center.y,
-            s.map().center_lonlat().y
-        ));
-    }
     // A name given past the limit is refused, as layout.new refuses it, not cut (#2639).
     let given = crate::cmd::within("name", "a layout's name", ps(p, "name").unwrap_or("Publication").trim(), crate::cmd::MAX_NAME)?;
     let (name, name_cut) = unique_name(s, "New Publication Layout", "the name given", &given);
@@ -1169,19 +1162,8 @@ pub(in crate::cmd::layout) fn publication(s: &mut Session, p: &Value) -> CmdResu
             m.graticule = src.graticule;
             m.body = src.body.clone();
             m.set_projection(rustgis_map::Projection::Globe);
-            // Sized on the equator and centred as near the area as the camera draws a globe that
-            // small, as the whole globe's frame is (#2337): at the area's own latitude near a pole
-            // the camera stops at its coarsest resolution, and the disc came out larger than its
-            // circle, clipped. Further from the pole, the area is still on the disc and outlined.
             let globe = globe_scale(&m, Coord::new(center.x, 0.0), side * 0.92);
-            let (at, whole) = globe_locator_center(&m, center, globe, side);
-            if at != center {
-                warnings.push(format!(
-                    "the globe locator is centred at {:.1}° rather than the map frame's {:.1}° of latitude: nearer the pole, it can't draw the globe small enough to fit",
-                    at.y, center.y
-                ));
-            }
-            if !whole {
+            if !globe_fits(&m, center, globe, side) {
                 warnings.push("the globe locator is too small to show the whole globe: its circle clips it".into());
             }
             // Each polygon simplified to a tenth of a millimetre on the disc (its scale in metres),
@@ -1274,13 +1256,13 @@ pub(in crate::cmd::layout) fn publication(s: &mut Session, p: &Value) -> CmdResu
                 }
                 None => s.project.maps.push(m),
             }
-            Some((name, globe, FrameShape::Circle, at))
+            Some((name, globe, FrameShape::Circle, center))
         }
     };
     // The inset first: it outlines the area, and the globe after it outlines the inset.
     let inset_locator = locators
         .contains(&Locator::Inset)
-        .then(|| (s.map().name.clone(), round_scale(scale * fw / side * 4.0), FrameShape::Rectangle, center));
+        .then(|| (s.map().name.clone(), inset_scale(s.map(), center, scale, fw / side), FrameShape::Rectangle, center));
     let locator_maps: Vec<_> = [(Locator::Inset, inset_locator), (Locator::Globe, globe_locator)]
         .into_iter()
         .filter_map(|(kind, frame)| frame.map(|frame| (kind, frame)))
@@ -2281,11 +2263,10 @@ fn fit_frame(
     }
     // The globe seen whole fills the frame, centred where the view looks (#2337): fitting the
     // whole Earth's flat footprint instead drew it a fraction of the frame, around 0°, 0°.
-    // Its size at a scale is the same at any latitude, so it is worked out on the equator,
-    // where the probe stays within the camera's resolutions.
+    // Its size at a scale is the same at any latitude, so it is worked out on the equator.
     let view = map.center_lonlat();
     let scale = round_scale(globe_scale(map, Coord::new(view.x, 0.0), w.min(h) * WHOLE_GLOBE_FILL));
-    Some((drawable_globe_center(map, view, scale), scale))
+    Some((view, scale))
 }
 
 /// Reads `map`'s streamed layers as a frame `size` (mm) at 1:`scale` around `center` draws them,
@@ -2416,53 +2397,21 @@ pub(in crate::cmd::layout) fn shows_whole_globe(map: &rustgis_map::Map, p: &Valu
 /// less than all of it, for the atmosphere's glow at its rim.
 pub(in crate::cmd::layout) const WHOLE_GLOBE_FILL: f64 = 0.94;
 
-/// Where a frame of `map` at 1:`scale` centres the globe seen whole: at `view`, or as near it on
-/// its meridian as the frame's camera can draw the globe that small. Towards a pole the camera's
-/// resolution for a scale grows as one over the cosine of the latitude, and past its coarsest
-/// ([`rustgis_map::camera::MAX_RES`]) the globe would be drawn larger than the frame (#2337).
-pub(in crate::cmd::layout) fn drawable_globe_center(map: &Map, view: Coord, scale: f64) -> Coord {
-    let fits =
-        |lat: f64| rustgis_map::layout::frame_camera(map, Coord::new(view.x, lat), scale, 0.0, 0.0).res < rustgis_map::camera::MAX_RES;
-    if fits(view.y) {
-        return view;
-    }
-    // The latitude in between that the camera still draws at the scale, found by halving.
-    let (mut fit, mut over) = (0.0f64, view.y.abs());
-    for _ in 0..40 {
-        let mid = (fit + over) / 2.0;
-        if fits(mid.copysign(view.y)) { fit = mid } else { over = mid }
-    }
-    Coord::new(view.x, fit.copysign(view.y))
+/// The scale of an inset locator `times` narrower than a frame at 1:`scale` around `center`:
+/// four times the frame's width, but no farther out than the map view zooms, past which a flat
+/// world is a small picture in an empty box (#3362); never narrower than the frame.
+fn inset_scale(map: &Map, center: Coord, scale: f64, times: f64) -> f64 {
+    let wide = round_scale(scale * times * 4.0);
+    let res = rustgis_map::layout::frame_camera(map, center, wide, 0.0, 0.0).res;
+    wide.min(wide * rustgis_map::camera::MAX_RES / res).max(scale)
 }
 
-/// Centres the globe locator as close to the area as its circle can hold the rendered disc.
-/// If even the equator does not fit, or the area would be behind the rim, keep the locator
-/// centred on the area and let its circle clip the globe (#2394).
-pub(crate) fn globe_locator_center(map: &Map, area: Coord, scale: f64, side_mm: f64) -> (Coord, bool) {
+/// Whether the globe a frame of `map` at 1:`scale` draws, centred on `center`, fits whole in a
+/// circle `side_mm` across.
+fn globe_fits(map: &Map, center: Coord, scale: f64, side_mm: f64) -> bool {
     let side = side_mm * rustgis_map::layout::PT_PER_MM;
-    let globe = |at| {
-        let camera = rustgis_map::layout::frame_camera(map, at, scale, 0.0, 0.0);
-        rustgis_map::globe::Globe::new(&camera, side, side)
-    };
-    let fits = |at| 2.0 * globe(at).disc_radius() <= side;
-    if fits(area) {
-        return (area, true);
-    }
-    let equator = Coord::new(area.x, 0.0);
-    if !fits(equator) {
-        return (area, false);
-    }
-    // At a fixed scale the disc only grows towards the pole, even after resolution is clamped.
-    let (mut inside, mut outside) = (equator, area);
-    for _ in 0..40 {
-        let mid = Coord::new(area.x, (inside.y + outside.y) / 2.0);
-        if fits(mid) {
-            inside = mid;
-        } else {
-            outside = mid;
-        }
-    }
-    if globe(inside).forward(area).is_some() { (inside, true) } else { (area, false) }
+    let camera = rustgis_map::layout::frame_camera(map, center, scale, 0.0, 0.0);
+    2.0 * rustgis_map::globe::Globe::new(&camera, side, side).disc_radius() <= side
 }
 
 /// Parses the publication's locator choice, a name or a list of "inset" and "globe", with its

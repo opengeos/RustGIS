@@ -910,6 +910,36 @@ fn zooming_a_frame_keeps_the_map_under_the_pointer() {
     assert_eq!(app.session.undo_depth(), undo + 1, "one undo step");
 }
 
+/// A turned frame coarser than the map view's limit zooms about the pointer too (#3362).
+#[test]
+fn zooming_a_turned_world_frame_keeps_the_map_under_the_pointer() {
+    use rustgis_engine::map::layout::{ElementKind, PT_PER_MM, frame_camera};
+    let mut app = RustGisApp::with_sample();
+    app.run("layout.new", json!({"name": "Zoom"})).unwrap();
+    let li = app.session.active_layout.unwrap();
+    let id = app.session.project.layouts[li].first_frame().unwrap();
+    app.run("layout.update", json!({"layout": li, "element": id, "scale": 1.2e9, "bearing": 180, "center": [0.0, 0.0]})).unwrap();
+    let layout = app.session.project.layouts[li].clone();
+    let e = layout.element(id).unwrap().clone();
+    // Beside the centre: half a turn keeps it on the equator, where the resolution for a scale
+    // stays the same.
+    let anchor = (e.x + e.w * 0.55, e.y + e.h / 2.0);
+    // The map point under the anchor, and map units per point.
+    let map_at = |app: &RustGisApp| {
+        let e = app.session.project.layouts[li].element(id).unwrap().clone();
+        let ElementKind::MapFrame { map, center, scale, bearing, .. } = &e.kind else { panic!("not a map frame") };
+        let m = app.session.project.maps.iter().find(|m| m.name.eq_ignore_ascii_case(map)).unwrap();
+        let cam = frame_camera(m, *center, *scale, *bearing, 0.0);
+        let (w, h) = (e.w * PT_PER_MM, e.h * PT_PER_MM);
+        (cam.to_map((anchor.0 - e.x) * PT_PER_MM, (anchor.1 - e.y) * PT_PER_MM, w, h), cam.res)
+    };
+    let before = map_at(&app);
+    super::zoom_frame(&mut app, &layout, li, id, 0.8, anchor);
+    let after = map_at(&app);
+    assert!((after.1 / before.1 - 0.8).abs() < 0.02, "the resolution follows: {before:?} → {after:?}");
+    assert!((after.0.x - before.0.x).hypot(after.0.y - before.0.y) < after.1, "the anchor moved: {before:?} → {after:?}");
+}
+
 /// A wheel zoom still waiting is applied, not lost, when another frame is zoomed; one waiting
 /// for a frame of another layout is dropped, never applied to the open layout.
 #[test]
