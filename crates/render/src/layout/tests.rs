@@ -2974,6 +2974,7 @@ fn a_page_says_why_a_frame_drew_no_cast_shadows() {
         balanced: false,
         shadow_softness: None,
         aerial: 0.0,
+        terrain_type: 0.0,
     };
     for shadow in [0.0, 1.0] {
         let map = ramp_map(relief(shadow), rustgis_map::raster::Stretch::MinMax);
@@ -2988,15 +2989,60 @@ fn a_page_says_why_a_frame_drew_no_cast_shadows() {
     r.overview = Some((1000, 10));
     rl.data = Some(std::sync::Arc::new(r));
     let (_, said) = crate::shadows_said(|| colorbar_page(&map, Orientation::Horizontal, false, ""));
+    // And that its picture is less than the page needs: its file can't be read here.
+    let undrawn = "a layer couldn't be drawn in full, so parts of it may be empty or coarse: dem: dem.tif: ";
     let said = said.notices;
-    assert_eq!(said.len(), 1, "{said:?}");
+    assert_eq!(said.len(), 2, "{said:?}");
     assert!(said[0].starts_with("dem: ") && said[0].contains("read in place"), "{said:?}");
+    assert!(said[1].starts_with(undrawn), "{said:?}");
     // What the map view's frame said is not a page's: a clean page drawn after it says nothing.
     let camera = rustgis_map::Camera { center: rustgis_geom::lonlat_to_merc(Coord::new(0.5, 0.5)), res: 2000.0, bearing: 0.0, pitch: 0.0 };
     crate::render(&mut map, &crate::View { width: 64.0, height: 64.0, pixels_per_point: 1.0, camera, sky: false });
     let clean = ramp_map(relief(0.0), rustgis_map::raster::Stretch::MinMax);
     let (_, said) = crate::shadows_said(|| colorbar_page(&clean, Orientation::Horizontal, false, ""));
     assert!(said.notices.is_empty(), "{said:?}");
+}
+
+/// An export refused for a raster read in place says that raster's own reason, not that of a layer
+/// whose name goes on from its name with a colon.
+#[test]
+fn a_refused_export_says_the_refused_layers_own_reason() {
+    crate::tiles::tests::serve();
+    let mut map = ramp_map(rustgis_map::raster::RasterRenderer::Rgb { red: 0, green: 0, blue: 0 }, rustgis_map::raster::Stretch::MinMax);
+    let rl = map.layers.iter_mut().find_map(|l| l.raster.as_mut()).unwrap();
+    rl.in_place = true;
+    let mut r = (**rl.data.as_ref().unwrap()).clone();
+    r.overview = Some((1000, 10));
+    rl.data = Some(std::sync::Arc::new(r));
+    // Fails, and is drawn (and so said) before the raster.
+    let failing = "https://tiles.test/unknown-refused/{z}/{x}/{y}.png";
+    map.tiles = vec![rustgis_map::TileLayer::new("dem: tiles", rustgis_map::TileKind::Raster, failing)];
+    let camera = rustgis_map::Camera { center: rustgis_geom::lonlat_to_merc(Coord::new(0.5, 0.995)), res: 100.0, bearing: 0.0, pitch: 0.0 };
+    let view = crate::View { width: 64.0, height: 64.0, pixels_per_point: 1.0, camera, sky: false };
+    let drawn = crate::render_complete(&mut map, &view).unwrap();
+    assert!(drawn.tile_errors.first().is_some_and(|e| e.starts_with("dem: tiles: ")), "{:?}", drawn.tile_errors);
+    // Nor that of one named as its error begins.
+    map.tiles.insert(0, rustgis_map::TileLayer::new("dem: dem.tif", rustgis_map::TileKind::Raster, failing));
+    let refused = crate::render_png(&mut map, &view).unwrap_err();
+    assert_eq!(refused, "dem: dem.tif: only http:// and https:// addresses are fetched, so the image isn't written");
+}
+
+/// A map PDF says a raster read in place that is drawn from less than it needs: unlike a PNG or a
+/// GeoTIFF, it doesn't refuse one.
+#[test]
+fn a_map_pdf_says_a_raster_read_in_place_drawn_from_less() {
+    let mut map = ramp_map(rustgis_map::raster::RasterRenderer::Rgb { red: 0, green: 0, blue: 0 }, rustgis_map::raster::Stretch::MinMax);
+    let rl = map.layers.iter_mut().find_map(|l| l.raster.as_mut()).unwrap();
+    rl.in_place = true;
+    let mut r = (**rl.data.as_ref().unwrap()).clone();
+    r.overview = Some((1000, 10));
+    rl.data = Some(std::sync::Arc::new(r));
+    let camera = rustgis_map::Camera { center: rustgis_geom::lonlat_to_merc(Coord::new(0.5, 0.995)), res: 100.0, bearing: 0.0, pitch: 0.0 };
+    let view = crate::View { width: 64.0, height: 64.0, pixels_per_point: 1.0, camera, sky: false };
+    let (pdf, said) = crate::shadows_said(|| crate::render_drawing(&mut map, &view));
+    assert!(pdf.is_ok());
+    let undrawn = "a layer couldn't be drawn in full, so parts of it may be empty or coarse: dem: dem.tif: ";
+    assert_eq!(said.notices.iter().filter(|n| n.starts_with(undrawn)).count(), 1, "{:?}", said.notices);
 }
 
 /// A page with maps showing copies of one relief (each layer the first of its map, so with the
@@ -3028,6 +3074,7 @@ fn page_settles_with_suns(suns: &[f64]) {
             balanced: false,
             shadow_softness: None,
             aerial: 0.0,
+            terrain_type: 0.0,
         };
         let mut m = Map::new(name.clone());
         assert_eq!(m.add_raster("dem", copy), 1);
@@ -3101,6 +3148,7 @@ fn a_reliefs_shadow_softness_changes_its_page_only_off_the_default() {
             balanced: false,
             shadow_softness: softness,
             aerial: 0.0,
+            terrain_type: 0.0,
         };
         let mut m = Map::new("m");
         assert_eq!(m.add_raster("dem", rl), 1);
@@ -3156,12 +3204,95 @@ fn a_reliefs_aerial_perspective_lightens_its_page() {
             balanced: false,
             shadow_softness: None,
             aerial,
+            terrain_type: 0.0,
         };
         let map = ramp_map(relief, rustgis_map::raster::Stretch::MinMax);
         colorbar_page(&map, Orientation::Horizontal, false, "").data().iter().map(|c| u64::from(*c)).sum::<u64>()
     };
     let (none, some, full) = (page(0.0), page(0.6), page(1.0));
     assert!(none < some && some < full, "{none} {some} {full}");
+}
+
+/// A page whose frame draws gentle hills (#3142) has more contrast with a positive terrain type and
+/// less with a negative one; its colour bar, which shows flat ground, is the same at any setting.
+#[test]
+fn a_reliefs_terrain_type_changes_its_frames_contrast_not_its_colour_bar() {
+    use rustgis_data::raster::{ColorHint, Crs, GeoTransform, Raster};
+    let n = 300usize;
+    // Hills 800 m high and about 60 km across, on cells of about 740 m: slopes of a few degrees.
+    let heights: Vec<f32> = (0..n * n).map(|i| (((i % n) as f32 / 9.0).sin() + ((i / n) as f32 / 7.0).cos()) * 400.0).collect();
+    let gt = GeoTransform { origin_x: -1.0, origin_y: 1.0, pixel_width: 2.0 / n as f64, pixel_height: -2.0 / n as f64 };
+    let dem = Raster::new("dem", n as u32, n as u32, vec![heights], gt, Crs::LonLat, None, ColorHint::Gray, "Float32").unwrap();
+    // The frame's grey levels, from 20 to 110 pixels down and 20 to 170 across, and the colour bar's pixels.
+    let page = |terrain_type: f64| {
+        let mut rl = rustgis_map::raster::RasterLayer::from_path(dem.clone(), "dem.tif");
+        rl.style.renderer = rustgis_map::raster::RasterRenderer::ShadedRelief {
+            band: 0,
+            ramp: Some(rustgis_map::Ramp::Terrain),
+            azimuth: 315.0,
+            altitude: 45.0,
+            z_factor: 1.0,
+            shadow: 0.0,
+            sky: 0.0,
+            fill: 0.0,
+            rock: None,
+            ambient: None,
+            balanced: false,
+            shadow_softness: None,
+            aerial: 0.0,
+            terrain_type,
+        };
+        let mut m = Map::new("m");
+        assert_eq!(m.add_raster("dem", rl), 1);
+        let mut l = Layout::new("Layout", 100.0, 100.0);
+        let frame = ElementKind::MapFrame {
+            map: "m".into(),
+            center: Coord::new(0.0, 0.0),
+            scale: 2.5e6,
+            shape: FrameShape::Rectangle,
+            grid: None,
+            sections: Vec::new(),
+            extent_of: None,
+            extent_color: rustgis_map::layout::INDICATOR_COLOR,
+            extent_width: rustgis_map::layout::INDICATOR_WIDTH,
+            border_color: rustgis_map::layout::FRAME_BORDER_COLOR,
+            border_width: rustgis_map::layout::FRAME_BORDER_WIDTH,
+            bearing: 0.0,
+            pitch: 0.0,
+        };
+        let frame = l.add("m", (5.0, 5.0, 90.0, 60.0), frame);
+        let bar = ElementKind::Colorbar {
+            frame,
+            layer: Some("dem".into()),
+            title: String::new(),
+            orientation: Orientation::Horizontal,
+            ticks: 5,
+            tick_side: TickSide::End,
+            reverse: false,
+            color: None,
+        };
+        l.add("Colorbar", (10.0, 72.0, 80.0, 20.0), bar);
+        let drawn = render(&l, &mut [m], 48.0, &PageInfo::default()).unwrap();
+        let w = drawn.width() as usize;
+        let px = |x: usize, y: usize| &drawn.data()[(y * w + x) * 4..(y * w + x) * 4 + 4];
+        let greys: Vec<f64> = (20..110)
+            .flat_map(|y| (20..170).map(move |x| (y, x)))
+            .map(|(y, x)| px(x, y)[..3].iter().map(|c| f64::from(*c)).sum::<f64>() / 3.0)
+            .collect();
+        let bar: Vec<u8> = (136..175).flat_map(|y| (0..w).flat_map(move |x| px(x, y).to_vec())).collect();
+        (greys, bar)
+    };
+    let spread = |greys: &[f64]| {
+        let mean = greys.iter().sum::<f64>() / greys.len() as f64;
+        (greys.iter().map(|g| (g - mean).powi(2)).sum::<f64>() / greys.len() as f64).sqrt()
+    };
+    let (today, today_bar) = page(0.0);
+    let (hills, hills_bar) = page(0.6);
+    let (steep, steep_bar) = page(-0.6);
+    assert!(today_bar.iter().any(|c| *c < 200), "the colour bar is drawn");
+    assert!(hills_bar == today_bar && steep_bar == today_bar, "the colour bar is the same at any terrain type");
+    let (today, hills, steep) = (spread(&today), spread(&hills), spread(&steep));
+    assert!(steep < today && today < hills, "{steep} {today} {hills}");
 }
 
 /// A map with one 100 × 1 raster valued 0–99 by column, styled by `renderer`.
@@ -5736,6 +5867,7 @@ fn a_frames_attribution_keeps_clear_of_its_grid_labels() {
         tiles_pending: false,
         data_pending: false,
         tile_errors: Vec::new(),
+        absent: Vec::new(),
         partial: Vec::new(),
         pending_in_place: Vec::new(),
         recorded: None,

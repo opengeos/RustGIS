@@ -128,11 +128,9 @@ fn a_download_is_offered_under_its_logical_name() {
     });
     let (shown, text) = message();
     assert!(app.download_bytes(&format!("{shown}.csv"), Vec::new()));
-    let shown_name = shown.replace(MARKS, "");
-    app.save_download(&shown).unwrap();
+    app.run_offering("project.exportLog", &format!("{shown}.jsonl"), json!({}), None).unwrap();
     set_current(Lang::EN);
-    assert_eq!(*offered.borrow(), [format!("{text}.csv"), format!("{text}.rgis")]);
-    assert_eq!(app.session.project.name, shown_name);
+    assert_eq!(*offered.borrow(), [format!("{text}.csv"), format!("{text}.jsonl")]);
 }
 
 #[test]
