@@ -1553,6 +1553,12 @@ pub struct RustGisApp {
     pub map: mapview::MapView,
     pub dialogs: dialogs::Dialogs,
     pub gp: panes::GpForm,
+    /// While a command runs whose file is offered as a download ([`Self::run_offering`]): what is
+    /// said once the host takes it.
+    offering: Option<String>,
+    /// The most bytes [`Self::run_offering`] takes, for a test to reach.
+    #[cfg(test)]
+    pub(crate) offer_most: Option<usize>,
     pub table: table::TableState,
     pub layout: layoutview::LayoutView,
     /// The text graphic the Format pane edits (#516).
@@ -1949,6 +1955,9 @@ impl RustGisApp {
             map: mapview::MapView::default(),
             dialogs: dialogs::Dialogs::default(),
             gp: panes::GpForm::default(),
+            offering: None,
+            #[cfg(test)]
+            offer_most: None,
             table: table::TableState::default(),
             layout: layoutview::LayoutView::default(),
             graphic_format: graphicformat::GraphicFormat::default(),
@@ -3017,37 +3026,58 @@ impl RustGisApp {
         if self.services.download.is_none() {
             return Err(tl!("this build saves projects with Save As").into());
         }
-        let stem: String = stem.chars().take(200).collect();
-        // Not an undoable edit: saving names the project, as `project.saveAs` does. The name
-        // stays set while the download is offered, and goes back if the download fails.
-        let construction_notes = self.session.construction_output_notes()?;
-        let old = std::mem::replace(&mut self.session.project.name, stem.clone());
-        let (text, report) = match self.session.project.saved_text(None) {
-            Ok(saved) => saved,
-            Err(e) => {
-                self.session.project.name = old;
-                return Err(e.to_string());
-            }
-        };
-        let file = format!("{stem}.rgis");
-        if let Err(e) = self.services.download.as_ref().ok_or(tl!("no download service"))?(&file, Arc::new(text.into_bytes())) {
-            self.session.project.name = old;
-            return Err(e);
-        }
-        if self.session.project.name != old {
-            // Save As changed the document even when it began clean. Offering a download
-            // cannot confirm that this renamed document reached a file.
-            self.session.mark_unsaved();
-            self.ui.history_jump = None;
-        }
+        // As long as a project's name may be, which the command takes from the file's.
+        let file = format!("{}.rgis", stem.chars().take(200).collect::<String>());
+        let old = self.session.project.name.clone();
         let offered = crate::i18n::fmt("Download offered: {name}. The browser doesn't say whether it saved the file.", &[("name", &file)]);
-        self.session.notify(offered, false);
-        report.notify(&mut self.session);
-        for note in construction_notes {
-            self.session.say(note);
+        self.run_offering("project.saveAs", &file, json!({}), Some(offered))?;
+        if self.session.project.name != old {
+            // Save As changed the document even when it began clean.
+            self.ui.history_jump = None;
         }
         self.ui.web_file = Some(file);
         Ok(())
+    }
+
+    /// Runs `command` (a save, export or share that takes a path) and offers its file as the
+    /// download `name`, where the app downloads (the browser, a phone): the command a script runs,
+    /// so its file is the same and, in the browser, held to what a download may be. `offered` is
+    /// what is said once the host has taken it, else that it was offered.
+    pub(crate) fn run_offering(&mut self, command: &str, name: &str, mut params: Value, offered: Option<String>) -> Result<Value, String> {
+        // The file's name is offered in logical order; the parameters are a command's, as in `run`.
+        i18n::unmark_params(&mut params);
+        // A name is one file's: a `/` in a layer's isn't a folder.
+        let name = i18n::outgoing(name).replace(['/', '\\'], "_");
+        // Of something without a name: an extension alone isn't read as one.
+        let name = if name.rfind('.') == Some(0) { format!("untitled{name}") } else { name };
+        params.as_object_mut().ok_or(tl!("parameters are an object"))?.insert("path".into(), json!(name));
+        let offered = offered.unwrap_or_else(|| Self::offered(&name));
+        // A phone's file goes to the system to save: nothing limits it but memory, as before.
+        let most = if cfg!(any(target_os = "android", target_os = "ios")) {
+            rustgis_engine::cmd::exports::NO_DOWNLOAD_LIMIT
+        } else {
+            rustgis_engine::cmd::exports::MAX_DOWNLOAD_BYTES
+        };
+        #[cfg(test)]
+        let most = self.offer_most.unwrap_or(most);
+        // A file another command left waiting goes first, saying what it says: this one's notice is
+        // for its own file.
+        let _ = self.deliver_gp_files(Ok(Value::Null));
+        let outer = (self.session.offer_files(Some(most)), self.offering.replace(offered));
+        // Run here, not on another thread: its file is offered as it ends.
+        let ran = self.run_with_prepared(command, params, AppDispatch::Direct);
+        self.session.offer_files(outer.0);
+        self.offering = outer.1;
+        ran
+    }
+
+    /// Says that the host took the download `name`.
+    fn offered(name: &str) -> String {
+        if cfg!(any(target_os = "android", target_os = "ios")) {
+            crate::i18n::fmt("Choose where to save {name}.", &[("name", name)])
+        } else {
+            crate::i18n::fmt("Download offered: {name}", &[("name", name)])
+        }
     }
 
     /// Offers bytes as a download (web), and says whether the browser accepted the offer.
@@ -3058,17 +3088,14 @@ impl RustGisApp {
 
     /// Offers bytes as a download (web) and reports whether a download hook exists.
     fn download(&mut self, name: &str, bytes: Vec<u8>) -> bool {
+        let name = &*i18n::outgoing(name);
         match &self.services.download {
             Some(d) => {
                 if let Err(e) = d(name, Arc::new(bytes)) {
                     self.session.notify(e, true);
                     return false;
                 }
-                let offered = if cfg!(any(target_os = "android", target_os = "ios")) {
-                    crate::i18n::fmt("Choose where to save {name}.", &[("name", name)])
-                } else {
-                    crate::i18n::fmt("Download offered: {name}", &[("name", name)])
-                };
+                let offered = Self::offered(name);
                 self.session.notify(offered, false);
                 true
             }
@@ -3094,6 +3121,11 @@ impl RustGisApp {
                 Some(download) => download(&name, bytes),
                 None => Err(tl!("this build has no download service").into()),
             };
+            if delivered.is_ok()
+                && let Some(offered) = self.offering.take()
+            {
+                self.session.notify(offered, false);
+            }
             // gp.fileDelivered reports delivery failures itself. The app also reports
             // acknowledgment failures before dispatch, without repeating engine notices.
             // Asked before the acknowledgment forgets the file.
@@ -3574,7 +3606,9 @@ impl RustGisApp {
 
     /// Asks for plugin command `id`, which may wait for a server: the window says so first
     /// (#1319). Errors before it starts are notices too.
-    pub(crate) fn ask_plugin(&mut self, id: &str, params: Value) -> Result<(), String> {
+    pub(crate) fn ask_plugin(&mut self, id: &str, mut params: Value) -> Result<(), String> {
+        // Kept and run later, past `run`: its parameters lose the marks here.
+        i18n::unmark_params(&mut params);
         let notice_mark = self.session.notice_mark();
         pluginstart::ask(self, id, params).inspect_err(|e| self.command_failed(id, e, notice_mark))
     }
@@ -3652,7 +3686,9 @@ impl RustGisApp {
     }
 
     /// Runs a command by id: `ui.*` here, everything else in the engine.
-    pub fn run(&mut self, id: &str, params: Value) -> Result<Value, String> {
+    pub fn run(&mut self, id: &str, mut params: Value) -> Result<Value, String> {
+        // Names and values made from interface text are data from here on.
+        i18n::unmark_params(&mut params);
         #[cfg(not(target_arch = "wasm32"))]
         self.session.statistics_need_read_ahead(self.reads_off_frame);
         #[cfg(not(target_arch = "wasm32"))]
@@ -5273,11 +5309,7 @@ impl RustGisApp {
             "ui.save" | "ui.saveAs" if self.services.download.is_some() => {
                 let name = format!("{}.rgis", self.session.project.name);
                 if id == "ui.save" && self.ui.web_file.as_deref() == Some(name.as_str()) {
-                    // The keyboard caller discards the result, so the failure is shown here too.
-                    if let Err(error) = self.save_download(&name) {
-                        self.session.notify(error.clone(), true);
-                        return Err(error);
-                    }
+                    self.save_download(&name)?;
                 } else {
                     self.dialogs.open("saveProject", &self.session)?;
                 }
@@ -5301,8 +5333,9 @@ impl RustGisApp {
                 let print = id == "ui.printLayout";
                 let pdf_only = print || p.get("format").and_then(Value::as_str) == Some("pdf");
                 if self.services.download.is_some() {
-                    let bytes = self.layout_bytes(li, true, if print { 300.0 } else { 150.0 })?;
-                    self.download(&format!("{name}.pdf"), bytes);
+                    let dpi = if print { 300 } else { 150 };
+                    let params = json!({"layout": li, "dpi": dpi, "georeference": self.ui.pdf_georeference});
+                    return self.run_offering("layout.export", &format!("{name}.pdf"), params, None);
                 } else if print {
                     // Printing goes through the system's PDF viewer, which owns the printers.
                     let bytes = self.layout_bytes(li, true, 300.0)?;
@@ -5348,14 +5381,7 @@ impl RustGisApp {
                 let i = rustgis_engine::cmd::report::index(&self.session, p)?;
                 let name = self.session.project.reports.get(i).map(|r| r.name.clone()).unwrap_or_default();
                 if self.services.download.is_some() {
-                    let session = &mut self.session;
-                    let bytes = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                        rustgis_engine::cmd::report::report_bytes(session, i, 150.0, true)
-                    }))
-                    .unwrap_or_else(|payload| Err(crate::bug("the report export", payload.as_ref())))
-                    .inspect_err(|e| self.session.notify(e.clone(), true))?
-                    .0;
-                    self.download(&format!("{name}.pdf"), bytes);
+                    return self.run_offering("report.export", &format!("{name}.pdf"), json!({"report": i, "dpi": 150}), None);
                 } else if let Some(path) = dialogs::pick_save(&format!("{name}.pdf"), &["pdf", "png"], tl!("PDF or PNG")) {
                     // Drawn on a thread of its own, with progress and Cancel in the status bar: a
                     // layer read in place is read whole for it.
@@ -5370,8 +5396,7 @@ impl RustGisApp {
                 let li = self.session.active_layout.ok_or("open a layout first")?;
                 let l = self.session.project.layouts.get(li).cloned().ok_or("open a layout first")?;
                 if self.services.download.is_some() {
-                    let bytes = rustgis_engine::project::layout_file_bytes(&l)?;
-                    self.download(&format!("{}.rgislayout", l.name), bytes);
+                    return self.run_offering("layout.save", &format!("{}.rgislayout", l.name), json!({"layout": li}), None);
                 } else if let Some(path) = dialogs::pick_save(&format!("{}.rgislayout", l.name), &["rgislayout"], tl!("RustGIS layout")) {
                     return self.run("layout.save", json!({"layout": li, "path": path}));
                 }
@@ -5644,11 +5669,9 @@ impl RustGisApp {
             // `{"ask": text}` opens the pane and sends the text.
             "ui.pane.assistant" => match p.get("ask").and_then(Value::as_str).map(str::trim).filter(|t| !t.is_empty()) {
                 Some(text) => {
+                    // Sent on the next frame, as a suggestion is.
+                    self.assistant.ask(text)?;
                     self.ui.open_right(RightPane::Assistant);
-                    // A message still waiting isn't lost to this one: it goes back to the box.
-                    assistant::unqueue(&mut self.assistant);
-                    self.assistant.queued = Some(text.to_string());
-                    self.assistant.queued_from_box = false;
                 }
                 None => toggle_right(&mut self.ui, RightPane::Assistant),
             },
@@ -5719,14 +5742,7 @@ impl RustGisApp {
                 let i = rustgis_engine::cmd::presentation::index(&self.session, p)?;
                 let name = self.session.project.presentations.get(i).map(|r| r.name.clone()).unwrap_or_default();
                 if self.services.download.is_some() {
-                    let session = &mut self.session;
-                    let bytes = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                        rustgis_engine::cmd::presentation::export_bytes(session, i, "html", 110.0)
-                    }))
-                    .unwrap_or_else(|payload| Err(crate::bug("the presentation export", payload.as_ref())))
-                    .inspect_err(|e| self.session.notify(e.clone(), true))?
-                    .0;
-                    self.download(&format!("{name}.html"), bytes);
+                    return self.run_offering("presentation.export", &format!("{name}.html"), json!({"presentation": i, "dpi": 110}), None);
                 } else if let Some(path) =
                     dialogs::pick_save(&format!("{name}.html"), &["html", "pdf", "png"], tl!("Slideshow, PDF or PNG"))
                 {
@@ -5873,20 +5889,8 @@ impl RustGisApp {
                 };
             }
             "ui.exportMap" if self.services.download.is_some() => {
-                // The same last-resort panic guard `Session::run` gives commands.
-                let session = &mut self.session;
-                let png =
-                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| rustgis_engine::cmd::share::map_png_fitted(session, 192.0)))
-                        .unwrap_or_else(|payload| Err(crate::bug("Export Map", payload.as_ref())));
-                let png = match png {
-                    Ok(p) => p,
-                    Err(e) => {
-                        self.session.notify(e.clone(), true);
-                        return Err(e);
-                    }
-                };
                 let name = format!("{}.png", self.session.map().name);
-                self.download(&name, png);
+                return self.run_offering("share.exportMap", &name, json!({"dpi": 192, "fit": true}), None);
             }
             // Without a format, the Export Features dialog asks for one.
             "ui.exportLayer" if p.get("format").and_then(Value::as_str).is_none() => {
@@ -5908,90 +5912,14 @@ impl RustGisApp {
                 let annotation_export = id == "ui.annotationExport";
                 let table = id == "ui.exportTable";
                 let id = if table { self.export_table_target(p)? } else { self.export_target(p)? };
-                let construction_notes = if table { Default::default() } else { self.session.layer_construction_output_notes(id)? };
                 // Any format the dialog offers here (`dialogs::export_formats`): not GeoPackage or
-                // FlatGeobuf, which the data crate refuses in the browser.
+                // FlatGeobuf, which the command refuses in the browser. A Shapefile, several files,
+                // goes in a zip.
                 let ext = p.get("format").and_then(Value::as_str).unwrap_or("geojson").to_ascii_lowercase();
-                let download_ext = if ext == "shp" { "zip".to_string() } else { ext.clone() };
-                let name = self.export_file_name(id, &download_ext, table, annotation_export)?;
                 rustgis_engine::cmd::share::gpkg_table(p, &ext)?;
-                use std::borrow::Cow;
-                let (mut ds, lost, query, source_name) = if table {
-                    let t =
-                        self.session.project.table(id).ok_or_else(|| tl!("the table Export Table was opened on is gone").to_string())?;
-                    (Cow::Borrowed(&t.dataset), Default::default(), None, t.dataset.name.clone())
-                } else {
-                    let l = self.session.map().layer(id).ok_or_else(|| tl!("select a layer in the Layers pane first").to_string())?;
-                    // A streamed layer exports its whole source, not the features read for the view.
-                    let (ds, lost) = if l.is_streamed() {
-                        let (dataset, lost) = l.load_all_counted()?;
-                        (Cow::Owned(dataset), lost)
-                    } else {
-                        (Cow::Borrowed(&l.dataset), Default::default())
-                    };
-                    (ds, lost, l.definition_query.as_deref(), l.name.clone())
-                };
-                let query_report = rustgis_engine::data::export::filter_dataset(&mut ds, query).map_err(|e| e.to_string())?;
-                // A layer in its own coordinate system, as share.exportLayer writes a file; a table
-                // in longitude/latitude, as share.exportTable does.
-                use rustgis_engine::data::io;
-                let (crs, default_note) = if table {
-                    (rustgis_engine::data::raster::Crs::LonLat, None)
-                } else {
-                    io::default_export_in(&ds, &name, self.session.project.coordinate_system)
-                };
-                let written = io::write_bytes_noted(&ds, &ext, crs, &name).map_err(|e| e.to_string());
-                let (bytes, left_out, unplaced, extent) = match written {
-                    Ok(w) => w,
-                    Err(e) => {
-                        self.session.notify(e.clone(), true);
-                        return Err(e);
-                    }
-                };
-                let ext = download_ext;
-                // The features written, read whole, give their own extent, in longitude/latitude
-                // (not a raster's, or the one a streamed layer's source declares), taken from the
-                // places converted for the download when it is written there.
-                let mut notes: rustgis_engine::data::loss::Notes = rustgis_engine::data::export_notes([(ds.as_ref(), extent)], &name, crs);
-                rustgis_engine::cmd::share::coalesce_read_zm(&mut notes, &name, &ds, &lost);
-                notes.extend(unplaced);
-                // Which system it is written in, where that isn't the layer's own, as share.exportLayer says.
-                notes.extend(default_note);
-                let mut dbf_notes = rustgis_engine::data::loss::Notes::new();
-                if ext == "zip" {
-                    dbf_notes.extend(io::shapefile_names_note(&ds.fields, &name));
-                    dbf_notes.extend(io::shapefile_values_notes(&ds, &name));
-                    dbf_notes.extend(io::shapefile_geometry_notes(&ds, &name, crs));
-                }
-                if matches!(ext.as_str(), "parquet" | "geoparquet") {
-                    dbf_notes.extend(rustgis_engine::data::source::parquet::values_note(&ds, &name));
-                }
-                dbf_notes.extend(io::dates_as_text_note(&ds.fields, &name));
-                dbf_notes.extend(rustgis_engine::cmd::share::gpkg_dates_note(&ds, &ext, &name));
-                if lost.rows > 0 {
-                    dbf_notes.push(rustgis_engine::cmd::whole::unread_note(&name, lost.rows));
-                }
-                dbf_notes.extend(rustgis_engine::cmd::share::read_notes(&name, &source_name, &lost));
-                // CSV holds a point a row, GPX a name for each feature and no areas; reading text back, CSV reads blanks as null and KML and GPX trim it.
-                dbf_notes.extend(io::export_losses_notes(&ds, &ext, io::name_field(&ds), &name).map_err(|e| e.to_string())?);
-                // NaN and infinities, which GeoJSON can't hold, written as null.
-                let null_numbers = rustgis_engine::data::export::numbers_written_as_null(&ds.features, &ds.fields, &ext);
-                drop(ds);
-                // Said only once the download is taken, as the other notes are.
-                dbf_notes.extend(io::left_out_note(&name, &ext, left_out));
-                if ext == "zip" && rustgis_engine::data::raster::wkt::to_wkt(crs).is_none() {
-                    dbf_notes.push(rustgis_engine::data::loss::Note::loss(
-                        rustgis_engine::data::loss::LossCode::DroppedCrsName,
-                        format!("{name}: no .prj written, as {} has no WKT form", crs.label()),
-                    ));
-                }
-                if self.download(&name, bytes) {
-                    rustgis_engine::cmd::share::notify_export_query(&mut self.session, &name, &source_name, &query_report);
-                    rustgis_engine::cmd::share::notify_null_numbers(&mut self.session, &name, null_numbers);
-                    for note in notes.into_iter().chain(dbf_notes).chain(construction_notes) {
-                        self.session.say(note);
-                    }
-                }
+                let name = self.export_file_name(id, if ext == "shp" { "zip" } else { &ext }, table, annotation_export)?;
+                let (command, target) = if table { ("share.exportTable", "table") } else { ("share.exportLayer", "layer") };
+                return self.run_offering(command, &name, json!({target: id}), None);
             }
             "ui.exportRaster" if self.services.download.is_some() => {
                 // The web app: encode once and download. A tile layer is fetched on a thread of
@@ -6000,15 +5928,9 @@ impl RustGisApp {
                     let tiles = p.get("tiles").cloned().unwrap_or(Value::Null);
                     return self.run("share.exportRaster", json!({"path": "tiles.tif", "tiles": tiles}));
                 }
-                match rustgis_engine::cmd::raster::geotiff_bytes(&mut self.session, &Value::Null) {
-                    Ok((name, bytes)) => {
-                        self.download(&format!("{name}.tif"), bytes);
-                    }
-                    Err(e) => {
-                        self.session.notify(e.clone(), true);
-                        return Err(e);
-                    }
-                }
+                let layer = self.session.active_layer.and_then(|id| self.session.map().layer(id));
+                let name = layer.map(|l| format!("{}.tif", l.name)).unwrap_or_else(|| ".tif".into());
+                return self.run_offering("share.exportRaster", &name, json!({}), None);
             }
             "ui.exportRaster" => {
                 // A tile layer (the one its menu names, else the one picked) is written over the
@@ -7150,7 +7072,7 @@ impl RustGisApp {
             }
             Err(e) => {
                 self.dialogs.info = None;
-                self.dialogs.error = Some(connectionui::translated(rustgis_engine::Session::redacted(e).as_str()));
+                self.dialogs.error = Some(i18n::shaped(&connectionui::translated(rustgis_engine::Session::redacted(e).as_str())));
             }
         }
     }
@@ -7400,6 +7322,9 @@ impl RustGisApp {
 
     /// Per-frame work that doesn't draw (theme, fonts, files that arrived).
     pub fn logic(&mut self, ctx: &egui::Context) {
+        if ctx.plugin_opt::<i18n::LogicalOutput>().is_none() {
+            ctx.add_plugin(i18n::LogicalOutput);
+        }
         annotation::sync(self);
         #[cfg(not(target_arch = "wasm32"))]
         self.session.statistics_need_read_ahead(self.reads_off_frame);
@@ -10368,6 +10293,90 @@ mod download_service_tests {
         assert!(!app.session.notices.iter().any(|n| n.text.contains("Download offered")));
     }
 
+    /// Every button that downloads a file holds it to what a download may be, as the same command
+    /// in a script does: past it nothing is offered, and the refusal says what to do. Within it, or
+    /// with no limit (a phone), one file is offered under the button's name.
+    #[test]
+    fn a_button_over_the_download_limit_offers_nothing() {
+        let taken: std::sync::Arc<std::sync::Mutex<Vec<String>>> = Default::default();
+        let names = taken.clone();
+        let mut app = RustGisApp::with_sample().with_services(Services {
+            download: Some(Box::new(move |name, bytes| {
+                assert!(!bytes.is_empty(), "{name}");
+                names.lock().unwrap().push(name.to_string());
+                Ok(())
+            })),
+            ..Default::default()
+        });
+        let dir = tempfile::tempdir().unwrap();
+        let grid = dir.path().join("dem.asc");
+        std::fs::write(&grid, "ncols 2\nnrows 2\nxllcorner 0\nyllcorner 0\ncellsize 1\n1 2\n3 4\n").unwrap();
+        app.run("layer.addData", json!({"path": grid, "name": "Dem"})).unwrap();
+        let dem = app.session.active_layer;
+        use rustgis_engine::data::{Dataset, Field, FieldType, GeometryType, Value};
+        let mut totals = Dataset::new("Totals", GeometryType::None, vec![Field::new("population", FieldType::Integer)]);
+        totals.push(None, vec![Value::Int(1_000_000)]);
+        let totals = app.session.project.add_table(totals);
+        app.run("layer.rename", json!({"layer": "Cities", "name": "Cities/Towns"})).unwrap();
+        app.run("layout.new", json!({"name": "Page", "template": "blank"})).unwrap();
+        app.run("report.new", json!({"layer": "Cities/Towns", "name": "List"})).unwrap();
+        app.run("presentation.new", json!({"name": "Slides"})).unwrap();
+        app.run("presentation.mapPage", json!({})).unwrap();
+        let map = app.session.map().name.clone();
+        app.session.project.name = "Atlas".into();
+        app.ui.web_file = Some("Atlas.rgis".into());
+        for (id, params, file) in [
+            ("ui.exportLayer", json!({"layer": "Cities/Towns", "format": "geojson"}), "Cities_Towns.geojson".to_string()),
+            ("ui.exportLayer", json!({"layer": "Cities/Towns", "format": "shp"}), "Cities_Towns.zip".into()),
+            ("ui.exportTable", json!({"table": totals, "format": "csv"}), "Totals.csv".into()),
+            ("ui.exportRaster", json!({}), "Dem.tif".into()),
+            ("ui.exportMap", json!({}), format!("{map}.png")),
+            ("ui.exportLayout", json!({}), "Page.pdf".into()),
+            ("ui.printLayout", json!({}), "Page.pdf".into()),
+            ("ui.saveLayout", json!({}), "Page.rgislayout".into()),
+            ("ui.exportReport", json!({}), "List.pdf".into()),
+            ("ui.exportPresentation", json!({}), "Slides.html".into()),
+            ("ui.save", json!({}), "Atlas.rgis".into()),
+        ] {
+            app.session.active_layer = dem;
+            app.session.active_layout = Some(0);
+            app.offer_most = Some(10);
+            let mark = app.session.notice_mark();
+            let e = app.run(id, params.clone()).unwrap_err();
+            assert!(e.contains("MiB a command can download in the browser") && e.contains("desktop app"), "{id}: {e}");
+            assert_eq!(taken.lock().unwrap().len(), 0, "{id}");
+            assert!(!app.session.notices_since(mark).iter().any(|n| n.text.contains("offered")), "{id}");
+            for most in [Some(usize::MAX), None] {
+                app.offer_most = most;
+                app.run(id, params.clone()).unwrap_or_else(|e| panic!("{id}: {e}"));
+                assert_eq!(std::mem::take(&mut *taken.lock().unwrap()), [file.as_str()], "{id}");
+                assert!(app.session.notices_since(mark).iter().any(|n| n.text.starts_with(&format!("Download offered: {file}"))), "{id}");
+                assert!(!app.session.notices_since(mark).iter().any(|n| n.text.starts_with("Exported ")), "{id}");
+            }
+        }
+        // A script on the same session writes to its path again.
+        let path = dir.path().join("after.geojson");
+        app.run("share.exportLayer", json!({"layer": "Cities/Towns", "path": path})).unwrap();
+        assert!(path.exists());
+    }
+
+    /// A file already waiting is delivered before a button's, so it says what it would have said and
+    /// doesn't take the button's line: a button's file the host refuses isn't said to be offered.
+    #[test]
+    fn a_file_already_waiting_doesnt_take_a_buttons_notice() {
+        let mut app = RustGisApp::with_sample().with_services(Services {
+            download: Some(Box::new(|name, _| if name == "first.geojson" { Ok(()) } else { Err("browser rejected download".into()) })),
+            ..Default::default()
+        });
+        app.session.offer_files(Some(usize::MAX));
+        app.session.run("map.save", &json!({"path": "first.geojson"})).unwrap();
+        app.session.offer_files(None);
+        let mark = app.session.notice_mark();
+        let e = app.run("ui.exportLayer", json!({"layer": "Cities", "format": "geojson"})).unwrap_err();
+        assert!(e.contains("browser rejected download"), "{e}");
+        assert!(!app.session.notices_since(mark).iter().any(|n| n.text.contains("Cities.geojson")), "{e}");
+    }
+
     /// The browser's Save Layout File downloads what `layout.save` writes, its header included, so
     /// an older RustGIS refuses what the layout uses that it can't keep (#2277).
     #[test]
@@ -10739,7 +10748,8 @@ mod peer_output_tests {
         app.session.project.maps[0].layers[0].dataset.source = Some("https://h.invalid/?token=RGSYNTH_4".into());
         let (text, _) = app.session.project.saved_text(None).unwrap();
         app.session.run("task.new", &json!({"name":"prior","steps":[]})).unwrap();
-        app.assistant.queued = Some("old project action".into());
+        app.assistant.input = "old project action".into();
+        app.assistant.send_when_ready = true;
         app.ui.web_file = Some("prior.rgis".into());
         let generation = app.session.opened;
         app.ui.cog_probes.push((
@@ -10768,7 +10778,7 @@ mod peer_output_tests {
             "a clean peer replacement does not replay a retired read"
         );
         assert!(app.session.project.tasks.is_empty());
-        assert!(app.ui.web_file.is_none() && app.assistant.queued.is_none());
+        assert!(app.ui.web_file.is_none() && !app.assistant.sending_when_ready());
         assert!(!serde_json::to_string(&app.session.project).unwrap().contains("RGSYNTH_4"));
 
         // Both replacement paths retire ready answers and reads still waiting for their document.

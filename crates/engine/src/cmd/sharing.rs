@@ -376,11 +376,11 @@ fn map_of(s: &Session, p: &Value) -> Result<Map, String> {
 
 /// A streamed layer shares its whole source, not the features read for the current view; what
 /// that read couldn't read as it is (rows left out, dates read as null or rounded) is said.
-/// For a download, the layers read are held together to what the web app reads for one
+/// For a download with a limit, the layers read are held together to what the web app reads for one
 /// ([`super::exports::read_for_download_after`]), `held` counting their bytes.
 fn load_whole(s: &mut Session, l: &mut Layer, out: Output<'_>, held: &mut usize) -> Result<(), String> {
     if l.is_streamed() {
-        let (ds, unread) = if out.downloads() { super::exports::read_for_download_after(l, *held)? } else { l.load_all_counted()? };
+        let (ds, unread) = if out.limited() { super::exports::read_for_download_after(l, *held)? } else { l.load_all_counted()? };
         *held = held.saturating_add(ds.features.held_bytes());
         l.dataset = ds;
         super::whole::Unread::of(l.name.clone(), unread).say(s);
@@ -1017,12 +1017,14 @@ fn ogc_entries(parts: &mut Parts<'_>, title: &str, layers: &[&Dataset], unplaced
         }
         parts.push(format!("collections/{id}.json"), serde_json::to_vec_pretty(&col).map_err(|e| e.to_string())?)?;
         // GeoJSON is longitude/latitude, whatever system the layer holds its coordinates in; a
-        // feature with a place that can't be given there is written without its geometry.
-        let (lonlat, lost) = ds.in_lonlat_leaving_out()?;
-        unplaced.add(&ds.name, lost);
+        // feature with a place that can't be given there is written without its geometry. Each
+        // is converted as it is written, with no converted copy of the layer.
+        let mut lost = 0;
         parts.make(format!("collections/{id}/items.json"), |w| {
-            rustgis_data::io::write_geojson_items(&lonlat, w).map_err(|e| e.to_string())
+            lost = rustgis_data::io::write_geojson_items_in_lonlat(ds, w).map_err(|e| e.to_string())?;
+            Ok(())
         })?;
+        unplaced.add(&ds.name, lost);
         cols.push(col);
     }
     let landing = json!({"title": title, "links": [
@@ -1041,7 +1043,7 @@ fn web_layer_zip(s: &Session, l: &Layer, unplaced: &mut Unplaced, out: Output<'_
     let src = safe(&l.name);
     // The same features as the collection's items, counted there.
     parts.make(format!("{src}.geojson"), |w| {
-        rustgis_data::io::write_geojson(&l.dataset.in_lonlat_leaving_out()?.0, w).map_err(|e| e.to_string())
+        rustgis_data::io::write_geojson_in_lonlat(&l.dataset, w).map(drop).map_err(|e| e.to_string())
     })?;
     let mut m = s.map().clone();
     m.layers = vec![l.clone()];
