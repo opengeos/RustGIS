@@ -358,9 +358,17 @@ fn land_document(f: cache::Fetched, id: &str) -> Result<Landed, String> {
     let (text, drawn, doc) = raw_text(&f.bytes)?;
     let is = doc.get("type").and_then(|t| t.as_str()) == Some("Feature");
     let found = doc.get("id").and_then(|i| i.as_str());
-    if !is || found != Some(id) {
-        let found = found.map(|f| f.chars().take(100).collect::<String>()).unwrap_or_default();
-        return Err(i18n::fmt("the address answered with a document that is not this item ({found})", &[("found", &found)]));
+    if !is {
+        return Err(tl!("the address answered with a document that is not a single item (its type is not Feature)").to_string());
+    }
+    if found != Some(id) {
+        return Err(match found {
+            Some(f) => {
+                let f = f.chars().take(100).collect::<String>();
+                i18n::fmt("the address answered with a document that is not this item ({found})", &[("found", &f)])
+            }
+            None => tl!("the address answered with a document that is not this item (it has no id)").to_string(),
+        });
     }
     let rounded = rounded_numbers(&f.bytes);
     Ok(Landed { text, drawn, doc, rounded, source: (f.origin.url().to_string(), f.origin.reach()) })
@@ -2381,8 +2389,8 @@ fn raw_text(bytes: &[u8]) -> Result<(String, usize, serde_json::Value), String> 
 }
 
 /// How many numbers in a document hold more than reading keeps. Reading takes a whole number
-/// outside a 64-bit integer, and any number with more than 17 significant digits, as a
-/// floating-point number, so the text shown has a rounded value for it (`1.2e22`, `0.1`).
+/// outside a 64-bit integer, and any number with more than 15 significant digits, as a
+/// floating-point number, so the text shown has a rounded value for it (`1.2e22`, `0.1`); a double keeps 15 digits for certain.
 fn rounded_numbers(bytes: &[u8]) -> usize {
     let (mut count, mut i, mut in_string) = (0, 0, false);
     while let Some(&b) = bytes.get(i) {
@@ -2415,7 +2423,7 @@ fn rounded_numbers(bytes: &[u8]) -> usize {
 }
 
 /// Whether the number written as `token` is not kept exactly: a whole number outside `i64` and
-/// `u64`, or one with more than 17 significant digits in its mantissa.
+/// `u64`, or one with more than 15 significant digits in its mantissa.
 fn is_rounded(token: &str) -> bool {
     let plain = token.trim_start_matches('-');
     let mantissa = plain.split(['e', 'E']).next().unwrap_or("");
@@ -2424,7 +2432,7 @@ fn is_rounded(token: &str) -> bool {
         return plain.len() > 1 && token.parse::<i64>().is_err() && token.parse::<u64>().is_err();
     }
     let digits: String = mantissa.chars().filter(char::is_ascii_digit).collect();
-    digits.trim_matches('0').len() > 17
+    digits.trim_matches('0').len() > 15
 }
 
 /// The most bytes the pretty-printed document may take. Indentation can multiply a small document
@@ -4189,13 +4197,17 @@ mod tests {
         let mut app = RustGisApp::with_sample();
         app.ui.stac.items = vec![json_test_item(true)];
         // Another item, a collection, and a document with no id: none is this item's own.
-        for doc in [json!({"type": "Feature", "id": "other"}), json!({"type": "Collection", "id": "scene-1"}), json!({"type": "Feature"})] {
+        for (doc, said) in [
+            (json!({"type": "Feature", "id": "other"}), "not this item (other)"),
+            (json!({"type": "Collection", "id": "scene-1"}), "not a single item"),
+            (json!({"type": "Feature"}), "it has no id"),
+        ] {
             cache::set_fetcher(move |_, done| done(Ok(doc.to_string().into_bytes())));
             start_json(&mut app, 0);
             poll_json(&mut app, &ctx);
             let Some(JsonView { raw: Raw::Shown { note, source, .. }, .. }) = &app.ui.stac.json else { panic!("landed") };
             let note = note.as_deref().unwrap_or("");
-            assert!(note.contains("not this item") && source.is_none(), "{note}");
+            assert!(note.contains(said) && source.is_none(), "{note}");
         }
         // More than the cap: said, and the trimmed copy shown, not the document.
         cache::set_fetcher(|_, done| done(Ok(vec![b' '; DOCUMENT_BYTES + 1])));
@@ -4214,7 +4226,8 @@ mod tests {
         // A decimal is one token: its fraction digits are not a whole number of their own, and
         // it counts only when it has more digits than an f64 keeps.
         assert_eq!(rounded_numbers(b"[0.5, 1.5e300, 0.1000000000000000000, 123456789.12345]"), 0);
-        assert_eq!(rounded_numbers(b"[0.12345678901234567890123]"), 1);
+        assert_eq!(rounded_numbers(b"[0.12345678901234567890123, 0.1234567890123456]"), 2);
+        assert_eq!(rounded_numbers(b"[0.123456789012345]"), 0, "15 digits are kept");
         assert_eq!(rounded_numbers(b"[0.1000000000000000055511151231257827, 1.2345678901234567890e5]"), 2);
         // Valid JSON with a number no float holds is named, not called "not JSON".
         let err = raw_text(br#"{"a": 1e400}"#).unwrap_err();
