@@ -160,7 +160,23 @@ pub(super) fn profile_note(e: &rustgis_map::layout::Element, read: &Result<(Prof
     };
     let (why, cells, blank, cut) = match read {
         Err(why) => (Some(why.clone()), 0, (0, 0), 0),
-        Ok((s, _)) => {
+        Ok((s, section)) => {
+            // Drawn as the placeholder when its box can't hold its axes and names.
+            if let ElementKind::Profile(p) = &e.kind {
+                let thick = if p.side.is_horizontal() { e.h } else { e.w } * PT_PER_MM;
+                if profile_strips(p, (s, section), thick as f32, 1.0, false).2.2 < 2.0 {
+                    let why = "its box is too thin to hold its axes and names".to_string();
+                    return Some(ProfileNote {
+                        layout: String::new(),
+                        element: e.id,
+                        name: e.name.clone(),
+                        why: Some(why),
+                        cells: 0,
+                        blank: (0, 0),
+                        cut: 0,
+                    });
+                }
+            }
             let blank = (s.values.iter().filter(|v| v.is_none()).count(), s.values.len());
             let cut = s.values.iter().flatten().filter(|v| min.is_some_and(|m| **v < m) || max.is_some_and(|m| **v > m)).count();
             if s.cells.is_none() && blank.0 == 0 && cut == 0 {
@@ -261,7 +277,15 @@ fn round_step(span: f64, parts: f64) -> f64 {
 
 /// `v` written with the decimals a step of `step` needs, with a decimal comma when `comma`.
 fn number(v: f64, step: f64, comma: bool) -> String {
-    let decimals = if step >= 1.0 || step <= 0.0 { 0 } else { (-step.log10().floor()).clamp(0.0, 15.0) as usize };
+    // A step under a millionth in powers of ten, with the digits that tell its numbers apart.
+    if step > 0.0 && step < 1e-6 {
+        if v == 0.0 {
+            return "0".into();
+        }
+        let digits = (v.abs().log10().floor() - step.log10().floor()).clamp(0.0, 15.0) as usize;
+        return decimal(format!("{v:.digits$e}"), comma);
+    }
+    let decimals = if step >= 1.0 || step <= 0.0 { 0 } else { (-step.log10().floor()).clamp(0.0, 6.0) as usize };
     let k = 10f64.powi(decimals as i32);
     decimal(format!("{:.*}", decimals, (v * k).round() / k + 0.0), comma)
 }
@@ -284,6 +308,37 @@ pub(super) fn value_axis(p: &Profile, (lo, hi): (f64, f64)) -> (f64, f64, f64) {
     (lo, hi.max(lo + step * 1e-6), step)
 }
 
+/// Across a profile `thick` pixels deep at `k` pixels a point: its distance axis' ticks (pixels
+/// along, number) and unit, and the depths of the strips its distance axis, its names and its
+/// curve take; the curve's, under 2 points, too thin to draw ([`draw_profile`]).
+fn profile_strips(
+    p: &Profile,
+    (samples, section): (&ProfileSamples, &Section),
+    thick: f32,
+    k: f32,
+    comma: bool,
+) -> (Vec<(f32, String)>, &'static str, (f32, f32, f32)) {
+    let (label_px, name_px, title_px) = (PROFILE_LABEL_PT * 1.33 * k, PROFILE_NAME_PT * 1.33 * k, PROFILE_TITLE_PT * 1.33 * k);
+    let width = |s: &str, px: f32, bold: bool| text::measure(s, px / 1.33, bold);
+    // The distance axis' numbers, in the unit that reads best over the whole line.
+    let total = samples.metres.last().copied().unwrap_or(0.0);
+    let (unit_m, abbr) = p.units.resolve(total);
+    let step_d = round_step(total / unit_m, 5.0);
+    let ticks: Vec<(f32, String)> = (0..=200)
+        .map(|i| f64::from(i) * step_d)
+        .take_while(|d| *d * unit_m <= total * (1.0 + 1e-9))
+        .filter_map(|d| along_at(samples, d * unit_m).map(|a| (a as f32 * k, number(d, step_d, comma))))
+        .collect();
+    let widest = ticks.iter().map(|(_, s)| width(&format!("{s} {abbr}"), label_px, false)).fold(0.0, f32::max);
+    let axis = if p.side.is_horizontal() { 3.0 * k + label_px * 1.3 } else { 3.0 * k + widest + 2.0 * k };
+    // Across a vertical one the names and the title share a strip, the title taking at most half.
+    let title = if p.title.trim().is_empty() { 0.0 } else { width(p.title.trim(), title_px, true).min((thick - axis) / 2.0) };
+    let names = [section.name.clone(), format!("{}'", section.name)];
+    let head =
+        if p.side.is_horizontal() { name_px * 1.5 } else { names.iter().map(|n| width(n, name_px, true)).fold(title, f32::max) + 3.0 * k };
+    (ticks, abbr, (axis, head, thick - axis - head))
+}
+
 /// A profile in `r` (pixels, at `ppp` pixels a point): the frame's side along its length, so a
 /// sample `along` points from the frame's start is drawn at `along` × `ppp` pixels from the
 /// element's. Along a horizontal side the values rise up the page; along a vertical one, away from
@@ -299,24 +354,9 @@ pub(super) fn draw_profile(pm: &mut Canvas, r: Rect, p: &Profile, (samples, sect
     let width = |s: &str, px: f32, bold: bool| text::measure(s, px / 1.33, bold);
     let horizontal = p.side.is_horizontal();
     let (start, length, thick) = if horizontal { (r.x(), r.width(), r.height()) } else { (r.y(), r.height(), r.width()) };
-    // The distance axis' numbers, in the unit that reads best over the whole line.
-    let total = samples.metres.last().copied().unwrap_or(0.0);
-    let (unit_m, abbr) = p.units.resolve(total);
-    let step_d = round_step(total / unit_m, 5.0);
-    let ticks: Vec<(f32, String)> = (0..=200)
-        .map(|i| f64::from(i) * step_d)
-        .take_while(|d| *d * unit_m <= total * (1.0 + 1e-9))
-        .filter_map(|d| along_at(samples, d * unit_m).map(|a| (a as f32 * k, number(d, step_d, comma))))
-        .collect();
+    let (ticks, abbr, (axis, head, plot)) = profile_strips(p, (samples, section), thick, k, comma);
     let tick = 3.0 * k;
-    let widest = ticks.iter().map(|(_, s)| width(&format!("{s} {abbr}"), label_px, false)).fold(0.0, f32::max);
-    // The strips the distance axis and the names take, across the profile.
-    let axis = if horizontal { tick + label_px * 1.3 } else { tick + widest + 2.0 * k };
     let names = [section.name.clone(), format!("{}'", section.name)];
-    // Across a vertical one the names and the title share a strip, the title taking at most half.
-    let title = if p.title.trim().is_empty() { 0.0 } else { width(p.title.trim(), title_px, true).min((thick - axis) / 2.0) };
-    let head = if horizontal { name_px * 1.5 } else { names.iter().map(|n| width(n, name_px, true)).fold(title, f32::max) + 3.0 * k };
-    let plot = thick - axis - head;
     if plot < 2.0 * k {
         placeholder(pm, r, "Profile", ppp);
         return;
@@ -376,7 +416,7 @@ pub(super) fn draw_profile(pm: &mut Canvas, r: Rect, p: &Profile, (samples, sect
         // A sample alone between gaps has no line to draw: a dot, as wide as the line.
         if let [(u, v)] = run.as_slice() {
             let (x, y) = page(*u, *v);
-            if let Some(dot) = PathBuilder::from_circle(x, y, (p.line_width as f32 * k).max(k)) {
+            if let Some(dot) = PathBuilder::from_circle(x, y, (p.line_width as f32 * k / 2.0).max(0.5)) {
                 pm.fill_path(&dot, &paint(p.line_color, 1.0), FillRule::Winding, Transform::identity(), None);
             }
         }

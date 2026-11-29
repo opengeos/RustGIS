@@ -408,6 +408,12 @@ fn a_tiny_steps_numbers_read_apart() {
     let ticks: Vec<String> =
         (0..).map(|i| lo + f64::from(i) * step).take_while(|v| *v <= hi + step * 1e-9).map(|v| number(v, step, false)).collect();
     assert!(ticks.len() > 2 && ticks.windows(2).all(|w| w[0] != w[1]), "{ticks:?}");
+    // Past the decimals a number can carry, too.
+    let given = Profile { min: Some(0.0), max: Some(4e-17), ..given };
+    let (lo, hi, step) = value_axis(&given, (0.0, 4e-17));
+    let ticks: Vec<String> =
+        (0..).map(|i| lo + f64::from(i) * step).take_while(|v| *v <= hi + step * 1e-9).map(|v| number(v, step, false)).collect();
+    assert!(ticks.len() > 2 && ticks.windows(2).all(|w| w[0] != w[1]), "{ticks:?}");
 }
 
 /// A sample with a value between two gaps leaves its mark: a dot where a run of one point has no
@@ -449,4 +455,22 @@ fn a_lone_sample_between_gaps_is_drawn() {
         .filter(|(x, y)| pm.pixel(*x, *y).is_some_and(|c| c.red() > 150 && c.green() < 80))
         .count();
     assert!(reddish > 0, "no mark where the lone sample is");
+    // As wide as the line (1 point, 2 pixels), give or take a pixel of antialiasing.
+    let columns = (x - 6..x + 6).filter(|x| (0..h).any(|y| pm.pixel(*x, y).is_some_and(|c| c.red() > 150 && c.green() < 80))).count();
+    assert!(columns <= 3, "a dot {columns} pixels wide for a line of 2");
+}
+
+/// A profile whose box is too thin to hold its axes and names, drawn as the placeholder, says so;
+/// one that fits says nothing (#2863).
+#[test]
+fn a_profile_too_thin_for_its_axes_says_so() {
+    let maps = vec![utm_map(dem(|_, n| n))];
+    let (mut l, id) = page(SectionLine::Horizontal(CENTER), ProfileSide::Bottom, (0.0, 0.0));
+    let said = |l: &Layout| profiles_notice(&profiles_not_drawn(l, &maps).into_iter().map(|n| (n, 1)).collect(), 1);
+    assert!(said(&l).is_empty(), "{:?}", said(&l));
+    if let Some(e) = l.element_mut(id) {
+        e.h = 6.0;
+    }
+    let said = said(&l);
+    assert!(said.len() == 1 && said[0].contains("not drawn") && said[0].contains("too thin"), "{said:?}");
 }
