@@ -8504,7 +8504,7 @@ fn group_classes(s: &mut Session, p: &Value) -> CmdResult {
         );
     }
     if group.cut > 0 {
-        s.notify(format!("The group's label was cut to {MAX_LABEL} characters; {} were left out", group.cut), false);
+        s.notify(format!("The group's label was cut to at most {MAX_LABEL} characters; {} were left out", group.cut), false);
     }
     if group.relabelled > 0 {
         s.notify(

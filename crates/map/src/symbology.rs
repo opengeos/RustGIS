@@ -2291,8 +2291,7 @@ impl Renderer {
             None => list.join(", "),
         };
         let label = normalize_label(&asked);
-        let length = asked.trim().chars().count();
-        let cut = if length > MAX_LABEL { length - label.chars().count() } else { 0 };
+        let cut = one_line(&asked).chars().count().saturating_sub(label.chars().count());
         // Every entry of a repeated value, so that none of them is listed apart.
         let mut restyled = std::collections::HashSet::new();
         for (k, s) in classes.iter_mut().filter(|(k, _)| named.contains(k.as_str())) {
@@ -2506,8 +2505,14 @@ fn carry_class(new: Symbol, old: &Symbol, scheme: Rgba, g: GeometryType) -> Symb
 /// line breaks become spaces), trimmed, cut to [`MAX_LABEL`] characters and trimmed again (a cut
 /// can end in a space). An editor compares its text this way to tell whether it changed.
 pub fn normalize_label(t: &str) -> String {
+    one_line(t).chars().take(MAX_LABEL).collect::<String>().trim_end().to_string()
+}
+
+/// A label as [`normalize_label`] reads it, before it is cut: control characters as spaces, and no
+/// space at either end.
+fn one_line(t: &str) -> String {
     let t: String = t.chars().map(|c| if c.is_control() { ' ' } else { c }).collect();
-    t.trim().chars().take(MAX_LABEL).collect::<String>().trim_end().to_string()
+    t.trim().to_string()
 }
 
 /// The first values in a map's order, never more than `max` kept, each with how many features

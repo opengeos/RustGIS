@@ -12698,6 +12698,12 @@ fn layer_group_classes_says_when_it_cuts_the_label() {
     assert_eq!(said.len(), 1, "{said:?}");
     assert!(said[0].contains("50 were left out"), "{said:?}");
     assert!(group(&mut s, Some(" short ".into())).is_empty());
+    // Control characters at the ends are spaces, trimmed before anything is cut.
+    assert!(group(&mut s, Some(format!("{}A", "\0".repeat(201)))).is_empty());
+    // A space left at the cut goes too: the label is shorter than the most, and the count says so.
+    let said = group(&mut s, Some(format!("{} z", "y".repeat(199))));
+    assert_eq!(said.len(), 1, "{said:?}");
+    assert!(said[0].contains("at most 200") && said[0].contains("2 were left out"), "{said:?}");
 }
 
 /// A group made while No Fill hides the fills comes back from Restore Fill with one opacity.
