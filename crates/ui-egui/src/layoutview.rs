@@ -177,6 +177,9 @@ pub struct LayoutView {
     /// The layouts (their [`Layout::instance_id`]), in their order, when `typing` last followed
     /// them ([`follow_project`]).
     typing_order: Vec<u64>,
+    /// Text a field sent to its element, by the same key, with the value it was typed over: shown
+    /// while the element still has that value, so a refused text stays to be corrected (#3348).
+    sent: std::collections::HashMap<(usize, u32, &'static str), (String, String)>,
     /// The layout shown, shared between frames until the project changes (layouts can hold
     /// megabytes of pictures, too much to copy every frame), keyed by layout and revision.
     shown: Option<(usize, u64, std::rc::Rc<Layout>)>,
@@ -234,6 +237,7 @@ pub(crate) fn follow_project(app: &mut RustGisApp) {
         app.layout.formatted = None;
         app.layout.drawn = None;
         app.layout.typing.clear();
+        app.layout.sent.clear();
         app.layout.viewed = None;
         app.layout.text_warning = None;
         app.layout.section_warning = None;
@@ -265,6 +269,8 @@ pub(crate) fn follow_project(app: &mut RustGisApp) {
             .into_iter()
             .filter_map(|((l, id, field), text)| Some(((now.iter().position(|m| Some(m) == was.get(l))?, id, field), text)))
             .collect();
+        // Places changed: a refused text isn't worth following.
+        app.layout.sent.clear();
     }
 }
 
@@ -721,6 +727,13 @@ pub fn page_info(app: &mut RustGisApp, li: usize) -> rustgis_engine::render::lay
 pub(crate) fn save_drafts(app: &mut RustGisApp) {
     follow_project(app);
     let shown = app.layout.drawn.take();
+    // A refused text goes with the field that showed it: it is never sent again.
+    app.layout.sent.retain(|(l, id, _), _| Some((*l, *id)) == shown);
+    save_typed(app, shown);
+}
+
+/// Saves the text typed into the fields of every element but `shown`.
+fn save_typed(app: &mut RustGisApp, shown: Option<(usize, u32)>) {
     let stale: Vec<_> = app.layout.typing.keys().filter(|(l, id, _)| Some((*l, *id)) != shown).copied().collect();
     for key in stale {
         let Some(text) = app.layout.typing.remove(&key) else { continue };
@@ -734,7 +747,9 @@ pub(crate) fn save_drafts(app: &mut RustGisApp) {
             ("unitLabel", ElementKind::ScaleBar { unit_label, .. }) => Some(unit_label.clone().unwrap_or_default()),
             _ => None,
         });
-        if current.is_some_and(|c| c != text) {
+        if let Some(current) = current
+            && let Some(text) = format::send(app, key, &current, text)
+        {
             // An emptied unit label gives the unit's abbreviation back, as the field does.
             let value = if field == "unitLabel" && text.is_empty() { Value::Null } else { json!(text) };
             let _ = app.run("layout.update", json!({"layout": l, "element": id, field: value}));
@@ -745,6 +760,6 @@ pub(crate) fn save_drafts(app: &mut RustGisApp) {
 /// Saves all text being typed, the field the Format pane shows included: for a command that
 /// draws the page before the pane runs this frame (the ribbon is drawn first).
 pub(crate) fn commit_drafts(app: &mut RustGisApp) {
-    app.layout.drawn = None;
-    save_drafts(app);
+    follow_project(app);
+    save_typed(app, None);
 }

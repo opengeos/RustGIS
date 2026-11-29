@@ -48,8 +48,39 @@ pub(super) fn orientation_row(ui: &mut Ui, current: Orientation) -> Option<&'sta
     picked
 }
 
+/// What a text field holding `current` shows: the text being typed, else the one it sent while the
+/// element still has the value it was typed over (so the command refused it, #3348), else `current`.
+pub(super) fn draft(app: &mut RustGisApp, key: (usize, u32, &'static str), current: &str) -> String {
+    // A value set since, by this text or from elsewhere, drops what was sent.
+    if app.layout.sent.get(&key).is_some_and(|(was, _)| was != current) {
+        app.layout.sent.remove(&key);
+    }
+    let typed = app.layout.typing.remove(&key);
+    typed.or_else(|| app.layout.sent.get(&key).map(|(_, text)| text.clone())).unwrap_or_else(|| current.to_string())
+}
+
+/// What a text field gives its element on losing focus: `text`, when it differs from `current`
+/// and wasn't sent already, kept for [`draft`] in case it is refused. A field is left more than
+/// once with the same refused text (egui says so again, the user clicks in and out): it is said
+/// once.
+pub(super) fn send(app: &mut RustGisApp, key: (usize, u32, &'static str), current: &str, text: String) -> Option<String> {
+    if text == current {
+        app.layout.sent.remove(&key);
+        return None;
+    }
+    let sent = (current.to_string(), text.clone());
+    if app.layout.sent.get(&key) == Some(&sent) {
+        return None;
+    }
+    // A name is trimmed: spaces alone change nothing, so nothing is kept to show.
+    if key.2 != "name" || text.trim() != current {
+        app.layout.sent.insert(key, sent);
+    }
+    Some(text)
+}
+
 /// A text field whose typing is kept in the view's state while it has focus. Returns the new text
-/// when the field loses focus with a change.
+/// when the field loses focus with a change; one the element doesn't take stays in the field.
 pub(super) fn text_field(
     app: &mut RustGisApp,
     ui: &mut Ui,
@@ -71,7 +102,7 @@ pub(super) fn hinted_text_field(
     hint: Option<&str>,
     label_id: egui::Id,
 ) -> Option<String> {
-    let mut buf = app.layout.typing.remove(&key).unwrap_or_else(|| current.to_string());
+    let mut buf = draft(app, key, current);
     let mut edit = if multiline {
         egui::TextEdit::multiline(&mut buf).desired_rows(3).desired_width(240.0)
     } else {
@@ -82,7 +113,7 @@ pub(super) fn hinted_text_field(
     }
     let r = ui.add(edit).labelled_by(label_id);
     if r.lost_focus() {
-        return (buf != current).then_some(buf);
+        return send(app, key, current, buf);
     }
     if r.has_focus() {
         app.layout.typing.insert(key, buf);
