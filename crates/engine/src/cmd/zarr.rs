@@ -911,7 +911,7 @@ pub(crate) fn relink_following(
     if !store.variables().iter().any(|v| v.path == zt.variable) {
         return Err(format!("{full} has no variable '{}': choose the store the layer was added from", zt.variable));
     }
-    let coords = store_files(full, &zarr::coordinate_keys(&store, &zt.variable), false)?;
+    let coords = store_files(full, &zarr::coordinate_keys(&store, &zt.variable), rl.anonymous)?;
     let (dim, dates) =
         zarr::time_axis(&store, &zt.variable, &coords).ok_or_else(|| format!("{full}: {} no longer has a time axis", zt.variable))?;
     if dim != zt.dim || !dates.iter().all(|d| d.is_finite()) || !dates.windows(2).all(|w| w[0] < w[1]) {
@@ -968,7 +968,8 @@ pub(crate) fn relink_following(
     let window = slider.map(rustgis_map::time::TimeSlider::window);
     let want = zt.step_for(window);
     let i = want.unwrap_or(0);
-    let r = read_step_with(&zt, i, slice_key(&zt, i), false)?;
+    // Read as the layer reads (anonymously when it was added so), cached apart from signed reads.
+    let r = read_step_with(&zt, i, slice_key_for(&zt, i, rl.anonymous), rl.anonymous)?;
     rl.validate_replacement(&r, full)?;
     zt.shown = want;
     let mut new = rl.clone();

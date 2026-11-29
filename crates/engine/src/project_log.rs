@@ -131,9 +131,16 @@ pub(crate) fn kept_params(params: &Value) -> Value {
 /// clipping to [`LOG_ERROR_CHARS`] so a secret spanning the clip boundary cannot leave a prefix
 /// behind, then other secrets are removed.
 fn kept_error(e: &str) -> String {
-    let e = scrub_log_text(e);
-    let e =
-        if e.chars().nth(LOG_ERROR_CHARS).is_some() { format!("{}…", e.chars().take(LOG_ERROR_CHARS).collect::<String>()) } else { e };
+    // Only as much is scrubbed as the clip can keep, plus [`scrub_margin`], so a long error (a
+    // server's page) costs little and a secret crossing the clip is still whole when matched.
+    let keep = LOG_ERROR_CHARS.saturating_add(scrub_margin());
+    let cut = e.chars().nth(keep).is_some();
+    let e = if cut { scrub_log_text(&e.chars().take(keep).collect::<String>()) } else { scrub_log_text(e) };
+    let e = if cut || e.chars().nth(LOG_ERROR_CHARS).is_some() {
+        format!("{}…", e.chars().take(LOG_ERROR_CHARS).collect::<String>())
+    } else {
+        e
+    };
     crate::cmd::history::redacted_text(&sql_secrets_removed(&e))
 }
 
