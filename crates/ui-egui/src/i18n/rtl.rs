@@ -10,14 +10,13 @@
 //! and the right-to-left text in it reads backwards, so the catalogs of such
 //! languages start their lines with right-to-left text (see `fa.tsv`).
 //!
-//! [`visual`] (in `rustgis-data`, beside the marks it writes) rewrites a back-to-front line into the form that reads correctly
-//! once laid out: each left-to-right run is reversed ahead of time, and every
-//! bracket is mirrored, for the shaper mirrors every bracket of a back-to-front
-//! line, those inside a left-to-right run too. Joining, which the shaper does on
-//! the text as given, is untouched: right-to-left text keeps its written
-//! order. Each line is rewritten on its own strength, and a line that starts
-//! left-to-right, or a string with no right-to-left text at all, comes back
-//! unchanged.
+//! [`visual`] (in `rustgis-data`, beside the marks it writes) rewrites a back-to-front
+//! line into the form that reads correctly once laid out: each left-to-right run is reversed
+//! ahead of time, and every bracket is mirrored, for the shaper mirrors every bracket of a
+//! back-to-front line, those inside a left-to-right run too. Joining, which the shaper does on
+//! the text as given, is untouched: right-to-left text keeps its written order. Each line is
+//! rewritten on its own strength, and a line that starts left-to-right, or a string with no
+//! right-to-left text at all, comes back unchanged.
 //!
 //! [`fit`] breaks a long line into lines whose display form fits a width, so
 //! the toolkit's own wrapping never has to: it fills rows from the start of a
@@ -44,8 +43,8 @@ pub use rustgis_engine::data::display_marks::{has_rtl, visual};
 /// is laid out front to back, and the right-to-left words in it would read
 /// backwards, so it ends before the first word with right-to-left text; a row with
 /// no right-to-left text at all reads correctly front to back on its own. `width`
-/// measures a line's display form, marks included (they have no width). Strings with no right-to-left text come back
-/// unchanged.
+/// measures a line's display form, marks included (they have no width). Strings with no
+/// right-to-left text come back unchanged.
 #[must_use]
 pub fn fit(s: &str, max_width: f32, width: &dyn Fn(&str) -> f32) -> String {
     if !has_rtl(s) || !max_width.is_finite() || max_width <= 0.0 {

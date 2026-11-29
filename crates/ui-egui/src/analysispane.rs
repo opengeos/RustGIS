@@ -1155,7 +1155,7 @@ pub fn workflows(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
             let shown = env
                 .extent
                 .map(|e| format!("{:.2}, {:.2} – {:.2}, {:.2}", e.min_x, e.min_y, e.max_x, e.max_y))
-                .unwrap_or_else(|| tl_raw!("Everywhere").to_string());
+                .unwrap_or_else(|| tl!("Everywhere").to_string());
             ui.label(egui::RichText::new(crate::i18n::fmt("Extent: {extent}", &[("extent", &shown)])).small());
             ui.horizontal_wrapped(|ui| {
                 for (label, v) in [("Map View", json!("view")), ("Full Extent", json!("full")), ("Everywhere", Value::Null)] {
@@ -1165,17 +1165,17 @@ pub fn workflows(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
                 }
             });
             let system =
-                env.projected.map(|g| g.crs.label()).unwrap_or_else(|| tl_raw!("the layer's projected system, else degrees").to_string());
+                env.projected.map(|g| g.crs.label()).unwrap_or_else(|| tl!("the layer's projected system, else degrees").to_string());
             let cells = env.cell_in(env.projected.map_or(rustgis_engine::data::raster::Crs::LonLat, |g| g.crs));
             // A size in degrees is used only for a surface in degrees: said so, also beside a system
             // with no size of its own.
-            let degrees = |c: f64| crate::i18n::fmt_raw("{c}° (in degrees only)", &[("c", &c.to_string())]);
+            let degrees = |c: f64| crate::i18n::fmt("{c}° (in degrees only)", &[("c", &c.to_string())]);
             let cells = match (cells, env.projected) {
                 (Some(c), Some(_)) => c.to_string(),
                 (Some(c), None) => degrees(c),
                 (None, _) => match env.cell_size {
-                    Some(d) => crate::i18n::fmt_raw("the tool's own; {d}", &[("d", &degrees(d))]),
-                    None => tl_raw!("the tool's own").to_string(),
+                    Some(d) => crate::i18n::fmt("the tool's own; {d}", &[("d", &degrees(d))]),
+                    None => tl!("the tool's own").to_string(),
                 },
             };
             ui.label(
@@ -2902,8 +2902,8 @@ mod tests {
         ScriptStart { at: 0, asked: web_time::Instant::now(), opened, script: script.into() }
     }
 
-    /// In a right-to-left interface the Environments lines go into display form once, whole:
-    /// their parts are put in as logical text.
+    /// In a right-to-left interface the Environments lines, put together from translated parts,
+    /// are shaped as whole lines.
     #[test]
     fn environment_lines_are_shaped_once_in_persian() {
         use crate::i18n::{Lang, fmt, set_current, t_raw};

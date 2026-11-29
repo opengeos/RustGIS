@@ -296,6 +296,23 @@ fn data_identical_to_a_display_form_is_read_as_one() {
     assert_eq!(logical(&rtl::visual(text)).as_deref(), Some(text));
 }
 
+/// A message put around a display form (a `tl!` or `fmt` result as an argument) is shaped as
+/// one made of the logical parts; beside data with marks, the line stays as it was made.
+#[test]
+fn a_message_around_a_display_form_is_shaped_as_one() {
+    set_current(fa());
+    let (shown, text) = message();
+    let around = |names: &str| fmt(TEMPLATE, &[("names", names)]);
+    let (nested, whole) = (around(&shown), around(&text));
+    let logical_whole = fmt_raw(TEMPLATE, &[("names", &text)]);
+    let data = format!("{shown} {}", FAKES[0]);
+    let (kept, raw) = (around(&data), fmt_raw(TEMPLATE, &[("names", &data)]));
+    set_current(Lang::EN);
+    assert_eq!(nested, whole);
+    assert_eq!(logical(&nested), Some(logical_whole));
+    assert_eq!(kept, raw);
+}
+
 /// A line of many brackets, as data may hold, is read in one walk.
 #[test]
 fn a_long_line_of_brackets_is_read_in_one_walk() {

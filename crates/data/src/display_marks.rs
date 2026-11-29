@@ -63,7 +63,7 @@ fn unmark(shown: &str, reorder: bool) -> Option<String> {
     (text != shown).then_some(text)
 }
 
-/// One line of [`unmark`]: each pair of line marks around what [`visual_line`] makes is
+/// One line of [`unmark`]: each pair of line marks around what [`shaped_line`] makes is
 /// undone; everything else, a pair that data holds included, stays as it is.
 fn unmark_line(line: &str, reorder: bool) -> String {
     if !line.contains(MARKS) {
@@ -77,7 +77,7 @@ fn unmark_line(line: &str, reorder: bool) -> String {
             continue;
         };
         let logical = undone(inside, true);
-        if !visual_line(&logical).chars().eq(form.iter().copied()) {
+        if !shaped_line(&logical).chars().eq(form.iter().copied()) {
             continue;
         }
         out.extend(before);
@@ -203,8 +203,9 @@ pub fn back_to_front(s: &str) -> bool {
 /// left-to-right run reversed (the line's own reversal puts it back), and every bracket
 /// mirrored (the shaper mirrors them all back). Everything else is untouched, so the shaper still
 /// joins the right-to-left text as written. Every line is rewritten on its own
-/// strength; a line that starts left-to-right, and a string with no right-to-left
-/// text, come back unchanged.
+/// strength; a line that starts left-to-right, a string with no right-to-left
+/// text, and a line holding a mark of its data's own come back unchanged. A display
+/// form put into a line is shaped as part of it.
 #[must_use]
 pub fn visual(s: &str) -> String {
     if !has_rtl(s) {
@@ -213,10 +214,20 @@ pub fn visual(s: &str) -> String {
     s.split('\n').map(visual_line).collect::<Vec<_>>().join("\n")
 }
 
-/// One line of [`visual`]: rewritten only when it starts back to front and holds no mark. A
-/// line that holds one, in its data or from a display form put into it, would come back from
-/// [`logical`] as something else.
+/// One line of [`visual`]. Display forms put into it (a translated part of a message) are put
+/// back in logical order first, so the line is shaped as a whole. A line that starts
+/// left-to-right, or still holds a mark (its data's), comes back as it is.
 fn visual_line(line: &str) -> String {
+    let logical = unmark_line(line, true);
+    if !back_to_front(&logical) || logical.contains(MARKS) {
+        return line.to_owned();
+    }
+    shaped_line(&logical)
+}
+
+/// A line in logical order rewritten for display and marked: only when it starts back to front
+/// and holds no mark, for one that does would come back from [`logical`] as something else.
+fn shaped_line(line: &str) -> String {
     if !back_to_front(line) || line.contains(MARKS) {
         return line.to_owned();
     }
