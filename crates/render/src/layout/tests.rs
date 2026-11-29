@@ -757,7 +757,7 @@ fn an_ink_colours_legends_colorbars_tables_and_charts() {
     };
     for (ink, expected) in [(INK, false), (red, true)] {
         let legend = draw(&|c| {
-            legend_missing(c, r, &map, ("Key", 1, LegendFit::Manual), None, opts, ink, 1.0);
+            legend_missing(c, r, &map, (("Key", ""), 1, LegendFit::Manual), None, opts, ink, 1.0);
         });
         assert_eq!(reddish(&legend), expected, "legend {ink:?}");
         assert_eq!(reddish(&draw(&|c| colorbar(c, r, &grey, &bar(ink), 1.0))), expected, "colorbar {ink:?}");
@@ -2021,7 +2021,7 @@ fn titled(map: &Map, title: &str, (w, h): (f32, f32), (columns, fit): (usize, Le
     pm.fill(tiny_skia::Color::WHITE);
     let opts = LegendOptions { size: legend_size(text_size), text_size, ..opts(true) };
     crate::canvas::with_canvas(&mut pm, |c| {
-        legend_missing(c, Rect::from_xywh(0.0, 0.0, w, h).unwrap(), map, (title, columns, fit), None, opts, INK, 1.0);
+        legend_missing(c, Rect::from_xywh(0.0, 0.0, w, h).unwrap(), map, ((title, ""), columns, fit), None, opts, INK, 1.0);
     });
     pm
 }
@@ -2223,7 +2223,7 @@ fn a_fitted_legend_draws_as_a_manual_legend_of_its_fitted_size() {
         let manual_opts = LegendOptions { size: f.size, text_size: f.text_size, ..opts(true) };
         crate::canvas::with_canvas(&mut below, |c| {
             let r = Rect::from_xywh(0.0, title, rows_room.0, rows_room.1).unwrap();
-            legend_missing(c, r, &map, ("", f.columns, LegendFit::Manual), None, manual_opts, INK, 1.0);
+            legend_missing(c, r, &map, (("", ""), f.columns, LegendFit::Manual), None, manual_opts, INK, 1.0);
         });
         let line = 600 * 4;
         let (top, rest) = with_title.data().split_at(title as usize * line);
@@ -2447,7 +2447,7 @@ fn drawn_legend(map: &Map, (w, h): (f32, f32), (columns, fit): (usize, LegendFit
     pm.fill(tiny_skia::Color::WHITE);
     let opts = LegendOptions { hide_other: true, ..opts(false) };
     crate::canvas::with_canvas(&mut pm, |c| {
-        legend_missing(c, Rect::from_xywh(0.0, 0.0, w, h).unwrap(), map, ("", columns, fit), None, opts, INK, 1.0);
+        legend_missing(c, Rect::from_xywh(0.0, 0.0, w, h).unwrap(), map, (("", ""), columns, fit), None, opts, INK, 1.0);
     });
     pm
 }
