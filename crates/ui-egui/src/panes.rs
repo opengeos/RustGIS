@@ -5487,7 +5487,8 @@ fn run_class_style(app: &mut RustGisApp, params: Value) {
 
 /// The renderer's legend rows. A Unique Values or Graduated Colors class can be edited in place
 /// (#314): its colour button and its legend label, which applies when the field loses focus and
-/// goes back to the value or range when cleared.
+/// goes back to the value or range when cleared. Unique Values classes can also be ticked and,
+/// two or more of them, grouped into one legend entry (#3308).
 fn legend_list(app: &mut RustGisApp, ui: &mut Ui, l: &Layer, t: &Tokens) {
     // Each row's class, as layer.classStyle names it (and as the renderer does); none for
     // renderers without classes.
@@ -5522,6 +5523,11 @@ fn legend_list(app: &mut RustGisApp, ui: &mut Ui, l: &Layer, t: &Tokens) {
                 _ => ((0..legend.len()).take(MAX_EXPRESSION_CLASSES).collect(), legend.len().saturating_sub(MAX_EXPRESSION_CLASSES)),
             };
             let mut seen = std::collections::HashSet::new();
+            // The classes ticked to be grouped, by value (not by row, which another can take).
+            let ticks_key = egui::Id::unique(("group_classes", l.id, l.renderer.field().unwrap_or_default()));
+            let ticks: Vec<String> = ui.data(|d| d.get_temp(ticks_key)).unwrap_or_default();
+            // Those still listed, in the list's order.
+            let mut ticked = Vec::new();
             for i in rows {
                 let Some(e) = legend.get(i) else { continue };
                 // A value listed twice is drawn with its first class (`symbol_for`): the repeat
@@ -5551,6 +5557,13 @@ fn legend_list(app: &mut RustGisApp, ui: &mut Ui, l: &Layer, t: &Tokens) {
                     p
                 };
                 ui.horizontal(|ui| {
+                    if let ClassRef::Value(v) = class_ref {
+                        let mut on = ticks.contains(v);
+                        ui.checkbox(&mut on, "").on_hover_text(tl!("Tick two or more classes to group them"));
+                        if on {
+                            ticked.push(v.clone());
+                        }
+                    }
                     // A fill No Fill hides shows the opacity Restore Fill gives back, so a colour
                     // picked here is drawn (#2308).
                     let fill = e.symbol.fill;
@@ -5632,6 +5645,33 @@ fn legend_list(app: &mut RustGisApp, ui: &mut Ui, l: &Layer, t: &Tokens) {
                 };
                 ui.label(egui::RichText::new(note).size(11.5).color(t.text_dim));
             }
+            let label_key = ticks_key.with("label");
+            if ticked.len() > 1 {
+                // The label typed, or the values joined while none is.
+                let typed: Option<String> = ui.data(|d| d.get_temp(label_key));
+                let mut label = typed.unwrap_or_else(|| normalize_label(&ticked.join(", ")));
+                ui.horizontal(|ui| {
+                    ui.label(egui::RichText::new(tl!("Group as")).size(11.5).color(t.text));
+                    // The button at the right, the label in the room left of it.
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui.button(tl!("Group")).clicked() {
+                            let params = json!({"layer": l.id, "values": ticked, "label": label});
+                            match app.run("layer.groupClasses", params) {
+                                Ok(_) => ticked.clear(),
+                                Err(e) => app.session.notify(e, true),
+                            }
+                            ui.data_mut(|d| d.remove::<String>(label_key));
+                        }
+                        let edit = egui::TextEdit::singleline(&mut label).char_limit(MAX_LABEL).desired_width(ui.available_width());
+                        if ui.add(edit).on_hover_text(tl!("Legend label of the group")).changed() {
+                            ui.data_mut(|d| d.insert_temp(label_key, label));
+                        }
+                    });
+                });
+            } else {
+                ui.data_mut(|d| d.remove::<String>(label_key));
+            }
+            ui.data_mut(|d| d.insert_temp(ticks_key, ticked));
         },
     );
 }
@@ -10045,6 +10085,44 @@ pub(crate) mod tests {
         );
         h.run_steps(2);
         assert_eq!(h.query_all_by_role(Role::TextInput).count(), classes_len + 1);
+    }
+
+    /// Two classes ticked in the Symbology pane's list can be grouped there: one command, one undo
+    /// step (#3308).
+    #[test]
+    fn the_class_list_groups_the_classes_ticked() {
+        use egui::accesskit::Role;
+        use egui_kittest::kittest::Queryable;
+
+        let mut app = RustGisApp::with_sample();
+        app.run("layer.symbology", json!({"layer": "Countries", "type": "unique", "field": "continent"})).unwrap();
+        let id = layer(&app, "Countries");
+        let renderer = app.session.map().layer(id).unwrap().renderer.clone();
+        let (before, listed) = (renderer.legend().len(), renderer.class_entries());
+        let mut h = egui_kittest::Harness::builder().with_size(vec2(600.0, 900.0)).with_max_steps(8).build_ui_state(
+            move |ui, app: &mut RustGisApp| {
+                let layer = app.session.map().layer(id).unwrap().clone();
+                legend_list(app, ui, &layer, &Tokens::light());
+            },
+            app,
+        );
+        h.run_steps(2);
+        // A box on each class, none on `<all other values>`.
+        assert_eq!(h.query_all_by_role(Role::CheckBox).count(), listed.len() - 1);
+        // The later one first: the label still names them as the list does.
+        h.query_all_by_role(Role::CheckBox).nth(1).unwrap().click();
+        h.run_steps(2);
+        assert!(h.query_by_label("Group").is_none(), "one class is no group");
+        h.query_all_by_role(Role::CheckBox).next().unwrap().click();
+        h.run_steps(2);
+        let depth = h.state().session.undo_depth();
+        h.get_by_label("Group").click();
+        h.run_steps(2);
+        let legend = h.state().session.map().layer(id).unwrap().renderer.legend();
+        assert_eq!(legend.len(), before - 1);
+        assert_eq!(legend[0].label, format!("{}, {}", listed[0].label, listed[1].label));
+        assert_eq!(h.state().session.undo_depth(), depth + 1);
+        assert!(h.query_by_label("Group").is_none(), "the ticks are cleared");
     }
 
     /// Editing opacity must not turn a transparent red or a near-transparent colour into black.

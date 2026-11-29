@@ -1125,6 +1125,17 @@ fn class_mismatch(r: &Renderer) -> String {
     }
 }
 
+/// What [`Renderer::group_classes`] made.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ClassGroup {
+    /// The label every class of the group has now.
+    pub label: String,
+    /// Their values, each once, in the order given.
+    pub values: Vec<String>,
+    /// The value whose look the others took: the first of them in [`Renderer::class_order`].
+    pub first: String,
+}
+
 /// What [`Renderer::set_class_style`] changes in a class; `None` leaves that part as it is.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct ClassStyle {
@@ -2240,6 +2251,52 @@ impl Renderer {
             _ => return Err("only Unique Values and Graduated Colors have classes to style".into()),
         };
         self.class_entries().into_iter().nth(row).ok_or_else(|| "the class has no legend row".into())
+    }
+
+    /// Gives the Unique Values classes named one look (the symbol, stacked strokes and fills of
+    /// the first of them in [`Renderer::class_order`]) and one label, so a legend lists them as
+    /// one entry (#3308). With no `label`, or an empty one, it is their values joined with ", ".
+    /// Each stays its own class. Refused with nothing changed unless two or more different values
+    /// are named and each is a class.
+    pub fn group_classes(&mut self, values: &[String], label: Option<&str>) -> Result<ClassGroup, String> {
+        let order = self.class_order();
+        let Renderer::Unique { classes, class_labels, class_strokes, class_fills, .. } = self else {
+            return Err("only Unique Values classes can be grouped".into());
+        };
+        let keys: std::collections::HashSet<&str> = classes.iter().map(|(k, _)| k.as_str()).collect();
+        let mut named = std::collections::HashSet::new();
+        let mut list = Vec::new();
+        for v in values {
+            if !keys.contains(v.as_str()) {
+                return Err(format!("no class with the value '{v}'"));
+            }
+            if named.insert(v.as_str()) {
+                list.push(v.clone());
+            }
+        }
+        let first = order.iter().filter_map(|&i| classes.get(i)).find(|(k, _)| named.contains(k.as_str()));
+        let Some((first, symbol)) = first.filter(|_| list.len() > 1).cloned() else {
+            return Err("name two or more different classes to group".into());
+        };
+        let label = label.map(normalize_label).filter(|t| !t.is_empty()).unwrap_or_else(|| normalize_label(&list.join(", ")));
+        // Every entry of a repeated value, so that none of them is listed apart.
+        for (_, s) in classes.iter_mut().filter(|(k, _)| named.contains(k.as_str())) {
+            *s = symbol;
+        }
+        let strokes = class_strokes.get(&first).cloned();
+        let fills = class_fills.get(&first).cloned();
+        for v in &list {
+            class_labels.insert(v.clone(), label.clone());
+            match &strokes {
+                Some(x) => class_strokes.insert(v.clone(), x.clone()),
+                None => class_strokes.remove(v),
+            };
+            match &fills {
+                Some(x) => class_fills.insert(v.clone(), x.clone()),
+                None => class_fills.remove(v),
+            };
+        }
+        Ok(ClassGroup { label, values: list, first })
     }
 
     /// Carries hand-made class edits over from `old` when the symbology is applied again (#314).
@@ -5330,6 +5387,93 @@ mod tests {
         }
         assert_eq!(rows(r.legend()), named(&["x", "x"]));
         assert_eq!(r.class_entries(), r.legend());
+    }
+
+    fn group(r: &mut Renderer, values: &[&str], label: Option<&str>) -> Result<String, String> {
+        let values: Vec<String> = values.iter().map(|v| v.to_string()).collect();
+        r.group_classes(&values, label).map(|g| g.label)
+    }
+
+    /// Grouping gives the classes named one look and one label, so a legend lists them once (#3308).
+    #[test]
+    fn grouped_classes_take_the_first_ones_look_and_one_label() {
+        let s = |c| Symbol::default_for(GeometryType::Polygon, c);
+        let base = unique(&[("c", s(0)), ("d", s(1)), ("e", s(2))], s(3), Ramp::Ember);
+        // With no label, the values joined, each once; the one not named stays as it was.
+        for values in [&["c", "d"][..], &["c", "d", "c"]] {
+            let mut r = base.clone();
+            assert_eq!(group(&mut r, values, None).unwrap(), "c, d");
+            assert_eq!(rows(r.legend()), named(&["c, d", "e", OTHER_VALUES]));
+            let e = r.class_entries();
+            assert_eq!([e[0].symbol, e[1].symbol, e[2].symbol], [s(0), s(0), s(2)]);
+        }
+        let mut r = base.clone();
+        assert_eq!(group(&mut r, &["c", "d"], Some(" C or D\n")).unwrap(), "C or D");
+        assert_eq!(rows(r.legend()), named(&["C or D", "e", OTHER_VALUES]));
+        // An empty label is none.
+        let mut r = base.clone();
+        assert_eq!(group(&mut r, &["d", "c"], Some("  ")).unwrap(), "d, c");
+        // A label that is one of the values is still every class's own.
+        let mut r = base.clone();
+        group(&mut r, &["c", "d"], Some("c")).unwrap();
+        assert_eq!(rows(r.legend()), named(&["c", "e", OTHER_VALUES]));
+        // Cut as every label is.
+        let long = "x".repeat(MAX_LABEL + 100);
+        let mut r = base.clone();
+        assert_eq!(group(&mut r, &["c", "d"], Some(&long)).unwrap().chars().count(), MAX_LABEL);
+        let mut r = unique(&[(&long, s(0)), ("d", s(1))], s(3), Ramp::Ember);
+        assert_eq!(group(&mut r, &[&long, "d"], None).unwrap().chars().count(), MAX_LABEL);
+        // Editing one afterwards sets it apart again.
+        let mut r = base;
+        group(&mut r, &["c", "d"], None).unwrap();
+        let style = ClassStyle { color: Some(Rgba::rgb(1, 2, 3)), ..Default::default() };
+        r.set_class_style(&ClassRef::Value("d".into()), &style, GeometryType::Polygon).unwrap();
+        assert_eq!(rows(r.legend()), named(&["c, d", "c, d", "e", OTHER_VALUES]));
+    }
+
+    /// The look is the symbol and the stacks of the first class in the list's order, not in the
+    /// order the values are given.
+    #[test]
+    fn a_group_copies_the_first_listed_classes_stacks() {
+        let s = |c| Symbol::default_for(GeometryType::Polygon, c);
+        let mut r = unique(&[("5", s(0)), ("1", s(1)), ("3", s(2))], s(3), Ramp::Ember);
+        let stroke = vec![LineStroke::default()];
+        let fill = vec![FillLayer::default()];
+        if let Renderer::Unique { class_strokes, class_fills, .. } = &mut r {
+            class_strokes.insert("1".into(), stroke.clone());
+            class_fills.insert("1".into(), fill.clone());
+            class_strokes.insert("5".into(), vec![LineStroke::default(), LineStroke::default()]);
+        }
+        group(&mut r, &["5", "1"], None).unwrap();
+        let Renderer::Unique { classes, class_strokes, class_fills, .. } = &r else { panic!("{r:?}") };
+        assert_eq!((classes[0].1, classes[1].1, classes[2].1), (s(1), s(1), s(2)));
+        assert_eq!((class_strokes.get("5"), class_fills.get("5")), (Some(&stroke), Some(&fill)));
+        // The first has none of its own: the others lose theirs.
+        group(&mut r, &["5", "3"], None).unwrap();
+        let Renderer::Unique { class_strokes, class_fills, .. } = &r else { panic!("{r:?}") };
+        assert_eq!((class_strokes.get("5"), class_fills.get("5")), (None, None));
+        assert_eq!((class_strokes.get("1"), class_fills.get("1")), (Some(&stroke), Some(&fill)));
+        // A repeated value takes the look in every entry.
+        let mut r = unique(&[("a", s(0)), ("b", s(1)), ("a", s(2))], s(3), Ramp::Ember);
+        group(&mut r, &["b", "a"], Some("ab")).unwrap();
+        assert_eq!(rows(r.legend()), named(&["ab", OTHER_VALUES]));
+    }
+
+    /// Refused whole: nothing changes.
+    #[test]
+    fn a_group_that_cant_be_made_changes_nothing() {
+        let s = |c| Symbol::default_for(GeometryType::Polygon, c);
+        let mut r = unique(&[("c", s(0)), ("d", s(1))], s(3), Ramp::Ember);
+        let before = r.clone();
+        for values in [&[][..], &["c"], &["c", "c"]] {
+            assert!(group(&mut r, values, None).unwrap_err().contains("two or more"), "{values:?}");
+        }
+        let err = group(&mut r, &["c", "d", "zz"], None).unwrap_err();
+        assert!(err.contains("'zz'"), "{err}");
+        assert_eq!(r, before);
+        let mut graduated = graduated(&[5.0, 10.0], &[s(0), s(1)], Ramp::Ember);
+        assert!(group(&mut graduated, &["c", "d"], None).unwrap_err().contains("Unique Values"));
+        assert!(group(&mut Renderer::Single(s(0)), &["c", "d"], None).unwrap_err().contains("Unique Values"));
     }
 
     fn unique(classes: &[(&str, Symbol)], other: Symbol, ramp: Ramp) -> Renderer {

@@ -12554,6 +12554,82 @@ fn layer_class_style_edits_one_class() {
     assert!(s.run("layer.classStyle", &json!({"layer": "Countries", "index": 3, "label": "x"})).is_err());
 }
 
+/// `layer.groupClasses`: several Unique Values classes become one legend entry (#3308).
+#[test]
+fn layer_group_classes_makes_one_legend_entry() {
+    let mut s = world();
+    s.run("layer.symbology", &json!({"layer": "Countries", "type": "unique", "field": "continent"})).unwrap();
+    let renderer = |s: &Session| s.map().layer_by_name("Countries").unwrap().renderer.clone();
+    let before = renderer(&s);
+    let rows = before.legend().len();
+    let r = s.run("layer.groupClasses", &json!({"layer": "Countries", "values": ["Asia", "Africa"]})).unwrap();
+    assert_eq!(r, json!({"label": "Asia, Africa", "values": ["Asia", "Africa"]}));
+    assert_eq!(renderer(&s).legend().len(), rows - 1);
+    s.run("edit.undo", &Value::Null).unwrap();
+    assert_eq!(renderer(&s), before);
+    s.run("edit.redo", &Value::Null).unwrap();
+    assert_eq!(renderer(&s).legend().len(), rows - 1);
+    // The group is the classes' own looks and labels: a saved project keeps it.
+    let saved = serde_json::to_string(s.map()).unwrap();
+    let opened: rustgis_map::Map = serde_json::from_str(&saved).unwrap();
+    assert_eq!(opened.layer_by_name("Countries").unwrap().renderer, renderer(&s));
+    // Refused, with nothing changed.
+    let grouped = renderer(&s);
+    for bad in [
+        json!({"layer": "Countries"}),
+        json!({"layer": "Countries", "values": "Asia"}),
+        json!({"layer": "Countries", "values": []}),
+        json!({"layer": "Countries", "values": ["Europe"]}),
+        json!({"layer": "Countries", "values": ["Europe", "Atlantis"]}),
+        json!({"layer": "Countries", "values": ["Europe", true]}),
+        json!({"layer": "Countries", "values": ["Europe", "Oceania"], "label": 5}),
+    ] {
+        assert!(s.run("layer.groupClasses", &bad).is_err(), "{bad}");
+    }
+    assert_eq!(renderer(&s), grouped);
+    // Numbers name their classes as the data prints them.
+    s.run("layer.symbology", &json!({"layer": "Countries", "type": "unique", "field": "pop_est"})).unwrap();
+    let rustgis_map::Renderer::Unique { classes, .. } = renderer(&s) else { panic!("unique renderer expected") };
+    let whole: Vec<i64> = classes.iter().filter_map(|(k, _)| k.parse().ok()).take(2).collect();
+    let r = s.run("layer.groupClasses", &json!({"layer": "Countries", "values": [whole[0], whole[1] as f64], "label": "Few"})).unwrap();
+    assert_eq!(r["values"], json!([whole[0].to_string(), whole[1].to_string()]));
+    // Only Unique Values has classes to group.
+    s.run("layer.symbology", &json!({"layer": "Countries", "type": "graduated", "field": "pop_est", "classes": 3})).unwrap();
+    assert!(s.run("layer.groupClasses", &json!({"layer": "Countries", "values": ["a", "b"]})).is_err());
+}
+
+/// A group made while No Fill hides the fills comes back from Restore Fill with one opacity.
+#[test]
+fn layer_group_classes_under_no_fill_restores_one_opacity() {
+    let mut s = world();
+    s.run("layer.symbology", &json!({"layer": "Countries", "type": "unique", "field": "continent"})).unwrap();
+    let id = s.map().layer_by_name("Countries").unwrap().id;
+    let first = |s: &Session| {
+        let r = &s.map().layer(id).unwrap().renderer;
+        r.class_entries().into_iter().find(|e| e.label == "AA").unwrap().symbol.fill
+    };
+    s.run("layer.classStyle", &json!({"layer": id, "value": "Africa", "color": "#12345640"})).unwrap();
+    // Fills of their own, hidden by No Fill: the group takes the first one's (none for Africa).
+    s.run("layer.fillLayers", &json!({"layer": id, "value": "Asia", "fills": [{"color": "#FF0000"}]})).unwrap();
+    s.run("layer.noFill", &json!({"layer": id})).unwrap();
+    s.run("layer.groupClasses", &json!({"layer": id, "values": ["Africa", "Asia"], "label": "AA"})).unwrap();
+    s.run("layer.restoreFill", &json!({"layer": id})).unwrap();
+    assert_eq!(first(&s).a(), 0x40);
+    let rows = |s: &Session, label: &str| {
+        let legend = s.map().layer(id).unwrap().renderer.legend();
+        legend.into_iter().filter(|e| e.label == label).collect::<Vec<_>>()
+    };
+    assert_eq!(rows(&s, "AA").len(), 1);
+    assert!(rows(&s, "AA")[0].fills.is_empty());
+    // And a first class with fills gives them to the rest.
+    s.run("layer.fillLayers", &json!({"layer": id, "value": "Africa", "fills": [{"color": "#00FF00"}]})).unwrap();
+    s.run("layer.noFill", &json!({"layer": id})).unwrap();
+    s.run("layer.groupClasses", &json!({"layer": id, "values": ["Africa", "Europe"], "label": "AE"})).unwrap();
+    s.run("layer.restoreFill", &json!({"layer": id})).unwrap();
+    assert_eq!(rows(&s, "AE").len(), 1);
+    assert_eq!(rows(&s, "AE")[0].fills.len(), 1);
+}
+
 /// Read classes by their command identity, not their sorted legend position.
 fn class_style_rows(s: &Session, layer: &str) -> Vec<(Value, rustgis_map::Symbol)> {
     match &s.map().layer_by_name(layer).unwrap().renderer {
