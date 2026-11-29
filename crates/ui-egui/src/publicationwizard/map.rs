@@ -111,10 +111,9 @@ pub(super) fn map_step(ui: &mut egui::Ui, s: &Session, d: &mut Draft) {
         ui.end_row();
         ui.label("");
         // A pick that no longer holds marks nothing.
-        let held = held(s, &d.area, d.coords);
-        let why = held.as_ref().err().copied();
+        let marked = held(s, &d.area, d.coords);
         ui.horizontal(|ui| {
-            let picked = match held {
+            let picked = match marked {
                 Ok(Held::Layer(l)) => Some(l),
                 _ => None,
             };
@@ -143,7 +142,7 @@ pub(super) fn map_step(ui: &mut egui::Ui, s: &Session, d: &mut Draft) {
         });
         ui.end_row();
         ui.label("");
-        let selection = egui::RadioButton::new(matches!(held, Ok(Held::Selection)), tl!("Selection"));
+        let selection = egui::RadioButton::new(matches!(marked, Ok(Held::Selection)), tl!("Selection"));
         if ui
             .add_enabled(map.selection_count() > 0, selection)
             .on_hover_text(tl!("The selected features."))
@@ -168,7 +167,8 @@ pub(super) fn map_step(ui: &mut egui::Ui, s: &Session, d: &mut Draft) {
             ui.label("");
             ui.vertical(|ui| {
                 coordinate_fields(ui, d.coords.get_or_insert_with(|| from_view(s)));
-                if let Some(why) = why {
+                // Read after the fields: this frame's pick and values, not the ones it began with.
+                if let Err(why) = held(s, &d.area, d.coords) {
                     ui.set_max_width(field_width(ui));
                     ui.add(egui::Label::new(egui::RichText::new(why).color(ui.visuals().warn_fg_color)).wrap());
                 }
@@ -602,7 +602,7 @@ mod tests {
         h.drop_at(to);
         h.run_steps(4);
         let moved = (draft(&h).coords.unwrap()[0] - before).abs();
-        assert!(moved > 0.0 && moved < 0.5, "moved {moved}°");
+        assert!(moved > 0.0 && moved <= 0.1 + 1e-9, "moved {moved}°");
     }
 
     /// Coordinates out of order are said on the step, read "(none)" in the review, and Create says
@@ -618,7 +618,7 @@ mod tests {
                 egui::vec2(1400.0, 1000.0),
             );
             assert!(h.query_by_label(ORDER).is_some(), "{bad:?}");
-            assert!(h.query_all_by_role(Role::SpinButton).count() == 4, "{bad:?}");
+            assert_eq!(h.query_all_by_role(Role::SpinButton).count(), 4, "{bad:?}");
             let marked = h.get_by_role_and_label(Role::RadioButton, "Coordinates").accesskit_node().toggled();
             assert_eq!(marked, Some(egui::accesskit::Toggled::True), "{bad:?}");
             assert_eq!(area_label(&h.state().session, &draft(&h).area, draft(&h).coords), "(none)");
@@ -630,6 +630,22 @@ mod tests {
             assert_eq!(h.state().session.project.layouts.len(), before, "{bad:?}");
             assert_eq!(h.state().dialogs.open, Some("publicationWizard"));
         }
+    }
+
+    /// Coordinates picked over a pick that no longer holds never shows that pick's reason under
+    /// the fields, not even in the frame of the click.
+    #[test]
+    fn picking_coordinates_shows_no_reason_of_the_pick_before() {
+        let mut h = step_harness();
+        // Shown once before, so no first-show pass hides the frame of the click.
+        pick(&mut h, "Coordinates");
+        let map = MapOwner::of(&h.state().session);
+        h.state_mut().dialogs.publication.as_mut().unwrap().area = Area::Layer { map, layer: u64::MAX };
+        h.run_steps(4);
+        h.get_by_role_and_label(Role::RadioButton, "Coordinates").click();
+        h.step();
+        assert_eq!(draft(&h).area, Area::Coordinates);
+        assert!(h.query_by_label("The layer picked is no longer in the map: pick the map extent again.").is_none());
     }
 
     /// Typed coordinates name no map or layer: they hold through another map, a rename, a layer
