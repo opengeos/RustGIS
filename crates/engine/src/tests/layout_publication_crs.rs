@@ -114,9 +114,14 @@ fn an_extent_in_another_system_is_refused() {
 #[test]
 fn a_crs_that_is_no_system_or_has_no_extent_is_refused() {
     let mut s = on("EPSG:32633");
-    for crs in [json!(""), json!(true), json!("not a system"), json!(999_999)] {
-        let err = publish(&mut s, UTM33, json!({"crs": crs})).unwrap_err();
-        assert!(!err.starts_with("extent"), "{crs}: {err}");
+    let parsed = |text: &str| rustgis_data::raster::Crs::parse(text).unwrap_err();
+    for (crs, said) in [
+        (json!(""), parsed("")),
+        (json!("not a system"), parsed("not a system")),
+        (json!(true), "crs is an EPSG code such as 32613 or \"EPSG:32613\"".to_string()),
+        (json!(999_999), "unknown coordinate system EPSG:999999".to_string()),
+    ] {
+        assert_eq!(publish(&mut s, UTM33, json!({"crs": crs})).unwrap_err(), said, "{crs}");
     }
     assert_eq!(s.run("layout.publication", &json!({"crs": "EPSG:32633"})).unwrap_err(), "crs goes with extent");
     for extent in [json!([600_000, 0, 500_000, 1]), json!([0, 1, 1, 1]), json!([0, 0, 1]), json!([0, 0, 1, "1"]), json!("view")] {

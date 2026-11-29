@@ -3,8 +3,8 @@
 use super::*;
 use rustgis_data::raster::Crs;
 
-/// The cells a side of the grid that finds what a rectangle covers: its inside too, as a rectangle
-/// wider than its projection has no edge on the Earth.
+/// The cells a side of the grid that finds what a rectangle covers. Its inside is sampled as well as
+/// its edges: a rectangle wider than its projection has no edge on the Earth.
 const GRID: u32 = 32;
 
 /// `extent` read in `crs`, which is the active map's own system: the area's size as a
@@ -39,7 +39,8 @@ pub(super) fn in_map_system(s: &Session, extent: Option<&Value>, crs: Crs) -> Re
     Ok((size_in_degrees(map, plane, center, &places), plane))
 }
 
-/// An extent as large as `places`, those of `plane` centred on `center`: continuous over ±180°; and
+/// An extent as large as `places`, those of `plane` centred on `center` (the part of a rectangle off
+/// the Earth counts for nothing, though the frame still shows it): continuous over ±180°; and
 /// around a pole, where the width in longitude says nothing, a square twice the way from the pole to
 /// the farthest of them.
 fn size_in_degrees(map: &rustgis_map::Map, plane: Extent, center: Coord, places: &[Coord]) -> Extent {

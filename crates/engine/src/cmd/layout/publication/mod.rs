@@ -91,11 +91,11 @@ pub(in crate::cmd::layout) fn publication(s: &mut Session, p: &Value) -> CmdResu
     let whole_globe = shows_whole_globe(s.map(), p);
     // An extent in the map's own system (#3322): `plane` is that rectangle, framed as it is, and
     // `extent` only says how large it is in degrees.
-    let given = match crate::cmd::imagery::crs_param(s, p, "crs")? {
+    let in_own = match crate::cmd::imagery::crs_param(s, p, "crs")? {
         Some(crs) => Some(in_map_system(s, p.get("extent"), crs)?),
         None => None,
     };
-    let extent = match (given, p.get("extent").filter(|v| !v.is_null())) {
+    let extent = match (in_own, p.get("extent").filter(|v| !v.is_null())) {
         (Some((size, _)), _) => size,
         // The view; on a globe the whole Earth, as geoprocessing takes it (the globe camera's flat
         // extent means nothing there).
@@ -118,7 +118,7 @@ pub(in crate::cmd::layout) fn publication(s: &mut Session, p: &Value) -> CmdResu
     if !(extent.width() > 0.0 && extent.height() > 0.0) {
         return Err("the map's extent isn't known; give extent".into());
     }
-    let rectangle = given.map(|(_, plane)| plane);
+    let rectangle = in_own.map(|(_, plane)| plane);
     // Where the area lies on the map's projection.
     let plane = rectangle.unwrap_or_else(|| projected_extent(s, &extent));
     let one = |k: &str| texts_of(p, k).map(|t| t.map(|t| t.join(" ")).filter(|t| !t.trim().is_empty()));
