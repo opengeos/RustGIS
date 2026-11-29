@@ -568,6 +568,18 @@ fn unfollowed_guides<'a>(maps: impl Iterator<Item = &'a rustgis_map::Map>) -> Ve
     notices.into_iter().map(|m| (ReadPart::Labels, m)).collect()
 }
 
+/// The same audit for a layer file holding a group (#2870), whose `layers` are read as a map
+/// file's are; `name` is the group's.
+pub(crate) fn group_file_notices(text: &str, layers: &[rustgis_map::Layer], name: &str, diagrams: bool) -> Vec<String> {
+    let Ok(raw) = serde_json::from_str::<Map>(text) else { return only(hidden(layers.iter()), diagrams) };
+    let mut notices = count(raw.layers.iter(), layers.iter().map(|l| &l.labels), name, "the layer file");
+    if diagrams {
+        notices.extend(refused_reference_scales(raw.layers.iter()));
+    }
+    notices.extend(hidden(layers.iter()));
+    only(notices, diagrams)
+}
+
 /// The same audit for a layer file read on its own.
 pub(crate) fn layer_notices(text: &str, layer: &rustgis_map::Layer, diagrams: bool) -> Vec<String> {
     let Ok(raw) = serde_json::from_str::<Layer>(text) else { return only(hidden(std::iter::once(layer)), diagrams) };
