@@ -342,7 +342,9 @@ pub(super) fn screen_rings(ctx: &super::Ctx<'_>, polys: &[Vec<Vec<Coord>>]) -> O
 /// the rings narrowed `aspect` times, so the centre of the largest ellipse of that shape inside
 /// them. The largest circle's would put a wide name in a corner of a U or an L, out over its side.
 /// Searched in the narrowed rings, to about a point up and down and `aspect` points across (a
-/// two-hundredth of a large polygon where that is coarser).
+/// two-hundredth of a large polygon where that is coarser). It starts with at most 64 cells along
+/// a side and takes at most about 1,000 steps: on a shape more than 64 times longer than wide, as
+/// narrowed, only its first 64 widths are searched.
 ///
 /// The text stays upright in the view the frame is `shown` in (a turned or tilted one; none: the
 /// frame's own), so the search is made there. The place is given in the frame's points, then in

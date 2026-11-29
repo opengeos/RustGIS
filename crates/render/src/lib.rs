@@ -2867,9 +2867,6 @@ enum Labels<'a> {
     Shared,
 }
 
-/// A coordinate far outside any view, for a place kept only for its number.
-const NO_PLACE: f32 = -1.0e5;
-
 /// Labels farther than this (as a fraction of the centre's scale) are left out of a tilted view.
 const LABEL_MIN_DEPTH_SCALE: f64 = 0.3;
 
@@ -6538,53 +6535,47 @@ fn render_frame(
                                 Labels::Turned(to) | Labels::Tilted(to, _) => Some(*to),
                                 Labels::Own | Labels::Shared => None,
                             };
-                            // Locked at the pole: where it was then, not where a search finds it
-                            // now, as along a flat stretch many places are as good.
                             let key = (lid, label_id(row), ci, 0);
-                            // Locked at its label point (place 1), no pole is looked for.
                             let locked_at = lock.as_ref().and_then(|k| k.get(&key)).map(|won| won.place);
-                            let held = map.label_lock_line_anchors.get(&key).copied().filter(|_| tries && locked_at == Some(0));
-                            let pole = match held {
-                                Some(anchor) => match &globe {
-                                    Some(globe) => globe.forward(anchor),
-                                    None => flat.forward(anchor).map(|p| view.to_screen(p)),
+                            // Where it goes first, when that isn't its label point: locked there,
+                            // the map place it was locked at (not what a search finds now, as along
+                            // a flat stretch many places are as good); not locked, the pole, when a
+                            // search finds one in view. Locked at the place after, neither.
+                            let first = match locked_at {
+                                _ if !tries => None,
+                                Some(0) => {
+                                    let target = map.label_lock_line_anchors.get(&key).copied().and_then(|anchor| match &globe {
+                                        Some(globe) => globe.forward(anchor),
+                                        None => flat.forward(anchor).map(|p| view.to_screen(p)),
+                                    });
+                                    let Some((x, y)) = target else { continue };
+                                    Some((x as f32, y as f32))
                                 }
-                                .map(|(x, y)| (x as f32, y as f32)),
-                                None => (tries && locked_at.is_none_or(|place| place == 0))
-                                    .then(|| area_labels::pole(ctx, g, bw / bh, shown))
-                                    .flatten()
-                                    // Out of view it isn't tried, so View Unplaced shows the label
-                                    // here. Locked, it is: the lock names a place by its number,
-                                    // the pole's first, and an unseen place is passed over as the
-                                    // lock is taken.
+                                Some(_) => None,
+                                None => area_labels::pole(ctx, g, bw / bh, shown)
                                     .filter(|&(_, (px, py))| {
                                         let (w, h) = shown.map_or((vw, vh), |to| (to.width, to.height));
-                                        display.locked || ((0.0..=w).contains(&f64::from(px)) && (0.0..=h).contains(&f64::from(py)))
+                                        (0.0..=w).contains(&f64::from(px)) && (0.0..=h).contains(&f64::from(py))
                                     })
                                     .map(|(here, _)| here),
                             };
-                            // Each place's own on the map, while the lock is taken (never from a
-                            // tilted view), for it to keep.
+                            // The first place and the label point on the map, while the lock is
+                            // taken (never from a tilted view), for it to keep.
                             if tries && display.locked && lock.is_none() && !matches!(labels_to, Labels::Tilted(..)) {
                                 let on_map = |(x, y): (f32, f32)| match &globe {
                                     Some(globe) => globe.inverse(f64::from(x), f64::from(y)),
                                     None => flat.inverse(view.camera.to_map(f64::from(x), f64::from(y), view.width, view.height)),
                                 };
-                                let anchors = vec![pole.and_then(on_map), on_map((x as f32, y as f32))];
+                                let own = (x as f32, y as f32);
+                                let anchors = vec![on_map(first.unwrap_or(own)), on_map(own)];
                                 line_places = Some(LinePlaces { anchors, ..Default::default() });
                             }
-                            // Here again as the place after the pole's, with a pole this frame or
-                            // without, so a lock that took it second still finds it.
+                            // The label point is the place after the first, so a lock that took it
+                            // there finds it.
                             if tries {
                                 line_alternatives.push(LabelPlace { x: lx, y: ly, angle: turned, glyphs: Vec::new() });
                             }
-                            let (px, py) = match pole {
-                                Some(pole) => place_at(pole, class.placement),
-                                // Locked without one, the pole's number keeps a place no view
-                                // shows, so a lock taken now names the label point by its own.
-                                None if tries && display.locked => (NO_PLACE, NO_PLACE),
-                                None => (lx, ly),
-                            };
+                            let (px, py) = first.map_or((lx, ly), |first| place_at(first, class.placement));
                             places.push((0, px, py, turned, Vec::new()));
                         }
                         // Heavier classes first (#2803; labels moved by hand before all of them,
@@ -8484,10 +8475,6 @@ fn place_labels_with_previews(
                     at = Some((0, original.clone(), text, icon, false, false));
                 }
             }
-            // A place kept only for its number is never seen: the next one seen stands for the
-            // label where none holds all of it. (Known by how far off it is: a turned view
-            // turns it too.)
-            let reserved = original.x.abs().max(original.y.abs()) >= NO_PLACE.abs() / 2.0;
             let mut ready = std::iter::once(original).chain(alternatives);
             for i in 0..count {
                 let place = match &curves {
@@ -8528,7 +8515,7 @@ fn place_labels_with_previews(
                 }
                 let (show_text, show_icon) = shows(&l, &text, &icon, &grid, locked);
                 let whole = show_text == has_text && show_icon == has_icon;
-                if i == 0 || whole || (reserved && at.is_none()) {
+                if i == 0 || whole {
                     at = Some((i, LabelPlace::take(&mut l), text, icon, show_text, show_icon));
                 }
                 if whole {

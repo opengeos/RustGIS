@@ -291,16 +291,17 @@ fn a_lock_on_the_label_point_holds_without_a_pole() {
 }
 
 /// A lock taken where no place inside can be found (here a polygon with no area; on the globe,
-/// one reaching behind it) names the label point by its own number, so the label doesn't move
-/// when a place inside appears.
+/// one reaching behind it) keeps the label point's map place as the first, so the label doesn't
+/// move when a place inside appears.
 #[test]
-fn a_lock_taken_without_a_pole_names_the_label_point() {
+fn a_lock_taken_without_a_pole_keeps_the_label_point() {
     let g = Geometry::Polygon(vec![vec![ring(&[(-0.2, 0.0), (0.0, 0.0), (0.2, 0.0)])]]);
     let (mut m, _) = map(g.clone(), true);
     let v = view();
     m.label_display.locked = true;
     assert!(near(one(&mut m, &v), today(&v, &g)));
-    assert!(m.label_lock.as_ref().unwrap().iter().all(|(_, p)| p.place == 1), "{:?}", m.label_lock);
+    assert!(m.label_lock.as_ref().unwrap().iter().all(|(_, p)| p.place == 0), "{:?}", m.label_lock);
+    assert_eq!(m.label_lock_line_anchors.len(), 1);
     assert!(near(one(&mut m, &v), today(&v, &g)));
 }
 
@@ -360,4 +361,20 @@ fn a_lock_at_the_label_point_searches_for_no_pole() {
     let moved = view_at(0.03, 0.02);
     assert!(near(one(&mut m, &moved), today(&moved, &g)));
     area_labels::SEARCHES.with(|n| assert_eq!(n.get(), 0));
+}
+
+/// Lock doesn't bring in a pole just out of view, whose name would show in part: the label stays
+/// where it was.
+#[test]
+fn locking_leaves_a_label_whose_pole_is_just_out_of_view() {
+    let g = Geometry::Polygon(vec![u()]);
+    let pole = at(&view(), one(&mut map(g.clone(), true).0, &view()));
+    // The pole 3 points above the top of the view.
+    let mut v = view();
+    v.camera.center.y = lonlat_to_merc(pole).y - 303.0 * v.camera.res;
+    let (mut m, _) = map(g.clone(), true);
+    assert!(near(one(&mut m, &v), today(&v, &g)));
+    m.label_display.locked = true;
+    assert!(near(one(&mut m, &v), today(&v, &g)), "as before the lock");
+    assert!(near(one(&mut m, &v), today(&v, &g)), "and locked");
 }
