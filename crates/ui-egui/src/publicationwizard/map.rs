@@ -15,7 +15,8 @@ pub enum Area {
     Layer { map: MapOwner, layer: u64 },
     /// The selected features of the map it was picked in.
     Selection { map: MapOwner },
-    /// The coordinates typed ([`Draft::coords`]), whatever the map.
+    /// The coordinates typed ([`Draft::coords`]), whichever flat map is active; a map on the globe
+    /// takes none.
     Coordinates,
 }
 
@@ -82,11 +83,17 @@ fn coordinate_fields(ui: &mut egui::Ui, coords: &mut [f64; 4]) {
             let label = ui.label(text);
             if let Some(v) = coords.get_mut(at) {
                 // A decimal comma too, which egui's own parser reads as no number, and a degree sign
-                // pasted with the value.
-                let field =
-                    egui::DragValue::new(v).range(-most..=most).speed(0.01).max_decimals(5).custom_parser(|t| {
-                        t.trim().trim_end_matches('°').trim_end().replace(',', ".").replace('\u{2212}', "-").parse().ok()
-                    });
+                // pasted with the value. Finite numbers only: the range would take NaN as a limit.
+                let field = egui::DragValue::new(v).range(-most..=most).speed(0.01).max_decimals(5).custom_parser(|t| {
+                    t.trim()
+                        .trim_end_matches('°')
+                        .trim_end()
+                        .replace(',', ".")
+                        .replace('\u{2212}', "-")
+                        .parse::<f64>()
+                        .ok()
+                        .filter(|v| v.is_finite())
+                });
                 ui.add(field).labelled_by(label.id);
             }
             ui.end_row();
@@ -583,6 +590,19 @@ mod tests {
             type_into(&mut h, field, text);
             click(&mut h, "Next");
             assert_eq!(draft(&h).coords.unwrap()[at], want, "{field}: {text}");
+        }
+    }
+
+    /// What reads as no finite number leaves the field as it was.
+    #[test]
+    fn a_value_that_is_no_finite_number_leaves_the_field() {
+        for text in ["NaN", "inf", "-infinity"] {
+            let mut h = step_harness();
+            pick(&mut h, "Coordinates");
+            let before = draft(&h).coords;
+            type_into(&mut h, "West", text);
+            click(&mut h, "Next");
+            assert_eq!(draft(&h).coords, before, "{text}");
         }
     }
 
