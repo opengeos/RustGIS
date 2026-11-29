@@ -188,6 +188,7 @@ const COMMAND_CAPABILITIES: &[(&str, CommandCheck)] = &[
     ("label-clearance", command_clears_labels),
     ("label-duplicates", command_removes_duplicate_labels),
     ("layer-raster-mask", command_masks_by_raster),
+    (UNIQUE_KEEP_ORDER, command_adds_kept_class_order),
     ("tile-resampling", command_resamples_tiles),
     ("layout-page-color", command_colours_the_page),
     ("layout-text-statistics", command_uses_text_statistics),
@@ -301,6 +302,23 @@ fn command_masks_by_raster(id: &str, params: &Value) -> bool {
     match id {
         "layer.mask" => params.get("mask").is_some_and(Value::is_object),
         "script.run" => params.get("script").and_then(Value::as_str).is_some_and(|s| script_uses(s, command_masks_by_raster)),
+        _ => false,
+    }
+}
+
+/// A saved `style.add` whose style keeps its Unique Values classes in their order (#3319), from
+/// `text` or `data` (a style read from a `"path"` is a file, whose header requires what it uses):
+/// an older reader would add the style with the classes sorted. Read only when the text names
+/// `keep_order` (or escapes, which could hide it).
+fn command_adds_kept_class_order(id: &str, params: &Value) -> bool {
+    match id {
+        "style.add" => crate::cmd::items::inline_text(params)
+            .ok()
+            .flatten()
+            .filter(|t| t.contains("keep_order") || t.contains('\\'))
+            .and_then(|t| serde_json::from_str::<Vec<crate::project::StyleItem>>(&t).ok())
+            .is_some_and(|items| items.iter().any(|i| keeps_class_order(&i.renderer))),
+        "script.run" => params.get("script").and_then(Value::as_str).is_some_and(|s| script_uses(s, command_adds_kept_class_order)),
         _ => false,
     }
 }
@@ -1873,6 +1891,7 @@ mod tests {
             (&["dggs-system"], "a5Grid", json!({"system": "H3"})),
             (&["dggs-system"], "a5Aggregate", json!({"system": "S2"})),
             (&["label-weight"], "labels.placement", json!({"weight": 9})),
+            (&["unique-keep-order"], "style.add", json!({"text": kept_order_style()})),
             (&["label-clearance"], "labels.placement", json!({"clearance": 9})),
             (&["label-duplicates"], "labels.placement", json!({"removeDuplicates": 20})),
             (&["tile-resampling"], "map.addTiles", json!({"resampling": "nearest"})),
@@ -1965,6 +1984,39 @@ mod tests {
                 assert_eq!(uses("script.run", &json!({ "script": script })), needs && kind == "shadedRelief", "{kind} {key} {value}");
             }
         }
+    }
+
+    /// A style file whose Unique Values classes keep their order (#3319), from the fixture.
+    fn kept_order_style() -> String {
+        let p = Project::from_json(include_str!("../../../schema/fixtures/unique_keep_order.rgis")).unwrap();
+        let l = &p.maps[0].layers[0];
+        let item = crate::project::StyleItem {
+            name: "Ordered".into(),
+            geometry: l.geometry_type(),
+            renderer: l.renderer.clone(),
+            labels: l.labels.clone(),
+            transparency: 0.0,
+        };
+        serde_json::to_string(&[item]).unwrap()
+    }
+
+    /// A saved `style.add` whose style keeps its class order requires `unique-keep-order`, by
+    /// `text`, by `data` or in a script line; one that sorts its classes needs nothing (#3367
+    /// review): an older reader would add the style with the classes sorted.
+    #[test]
+    fn a_saved_style_add_that_keeps_a_class_order_requires_it() {
+        use base64::Engine;
+        let needs = |params: Value| model_capabilities(&[ModelStep { tool: "style.add".into(), params }], None);
+        let style = kept_order_style();
+        let data = base64::engine::general_purpose::STANDARD.encode(&style);
+        assert_eq!(needs(json!({"text": style})), ["unique-keep-order"]);
+        assert_eq!(needs(json!({"data": data})), ["unique-keep-order"]);
+        let line = format!("style.add={}", json!({"text": style}));
+        let script = model_capabilities(&[ModelStep { tool: "script.run".into(), params: json!({"script": line}) }], None);
+        assert_eq!(script, ["unique-keep-order"]);
+        let sorted = style.replace("\"keep_order\":true", "\"keep_order\":false");
+        assert_ne!(sorted, style);
+        assert!(needs(json!({"text": sorted})).is_empty());
     }
 
     /// `report.existingTemplate` imports a layout file as `layout.import` does, so a step of it

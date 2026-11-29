@@ -2280,7 +2280,7 @@ impl Renderer {
     /// values named first, then the others in [`Renderer::class_order`]'s order. Gives back the
     /// values named that have no class, once each, which are skipped; refused with nothing changed
     /// when none of the values is a class. With no `values`, the classes go back
-    /// to the sort by number or name, in the order they are listed in now. Also gives back where
+    /// to the sort by number or name, and are stored in that order. Also gives back where
     /// each class was: `moved[new] == old`, as an index into `classes`.
     pub fn order_classes(&mut self, values: Option<&[String]>) -> Result<(Vec<String>, Vec<usize>), String> {
         let order = self.class_order();
@@ -2289,7 +2289,13 @@ impl Renderer {
         };
         let Some(values) = values else {
             *keep_order = false;
-            return Ok((Vec::new(), (0..classes.len()).collect()));
+            // Stored in the order shown, so what reads `classes` in turn (Classify again, an
+            // export) sees that order too.
+            let sorted = self.class_order();
+            let Renderer::Unique { classes, .. } = self else { return Err("only Unique Values classes can be ordered".into()) };
+            let listed = sorted.iter().map(|&i| classes[i].clone()).collect();
+            *classes = listed;
+            return Ok((Vec::new(), sorted));
         };
         let mut missing = Vec::new();
         let mut rank = std::collections::HashMap::new();
@@ -5285,6 +5291,19 @@ mod tests {
         let b = Ramp::Ember.pick(1, 2);
         assert_eq!(classes.iter().map(|c| (c.0.as_str(), c.1.fill)).collect::<Vec<_>>(), [("b", b), ("a", b)]);
         assert_eq!(again.legend().len(), 2, "one row for the group, then <all other values>");
+
+        // Moved, then back to by name: classifying again with a value more gives each class the
+        // scheme's new colour, none of them edited (#3367 review).
+        let mut old = ramped(&["a", "b"]);
+        old.order_classes(Some(&["b".into()])).unwrap();
+        old.order_classes(None).unwrap();
+        let Renderer::Unique { classes, .. } = &old else { panic!("unique renderer expected") };
+        assert_eq!(classes.iter().map(|c| c.0.as_str()).collect::<Vec<_>>(), ["a", "b"], "stored as listed");
+        let mut again = ramped(&["a", "b", "c"]);
+        again.carry_edits_from(&old, g);
+        let Renderer::Unique { classes, .. } = &again else { panic!("unique renderer expected") };
+        let fresh: Vec<Rgba> = (0..3).map(|k| Ramp::Ember.pick(k, 3)).collect();
+        assert_eq!(classes.iter().map(|c| c.1.fill).collect::<Vec<_>>(), fresh);
     }
 
     /// Past [`MAX_UNIQUE`] values, the classes are the smallest numbers and the features past
