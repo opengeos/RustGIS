@@ -3918,7 +3918,7 @@ Sepia	Nâu đỏ
 Sequential	Tuần tự
 Serif	Có chân
 Server	Máy chủ
-Server or server\\instance	Máy chủ hoặc máy chủ\\phiên bản
+Server or server\\instance	Máy chủ hoặc máy chủ\\instance
 Server reachable, but no tile at {z}/0/0. Check the address and the layer's zoom range.	Máy chủ truy cập được, nhưng không có ô bản đồ tại {z}/0/0. Hãy kiểm tra địa chỉ và khoảng thu phóng của lớp.
 Service	Dịch vụ
 Service Area	Vùng phục vụ
