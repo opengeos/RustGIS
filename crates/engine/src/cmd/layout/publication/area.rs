@@ -3,8 +3,9 @@
 use super::*;
 use rustgis_data::raster::Crs;
 
-/// The cells a side of the grid that finds what a rectangle covers. Its inside is sampled as well as
-/// its edges: a rectangle wider than its projection has no edge on the Earth.
+/// How finely a rectangle is sampled to find the places it covers: a grid of this many cells along
+/// each side. Its inside is sampled as well as its edges, since a rectangle wider than its projection
+/// has no edge on the Earth.
 const GRID: u32 = 32;
 
 /// `extent` read in `crs`, which is the active map's own system: the area's size as a
@@ -24,10 +25,9 @@ pub(super) fn in_map_system(s: &Session, extent: Option<&Value>, crs: Crs) -> Re
             own.label()
         ));
     }
-    let sides: Option<Vec<f64>> =
-        extent.as_array().filter(|a| a.len() == 4).and_then(|a| a.iter().map(|x| x.as_f64().filter(|x| x.is_finite())).collect());
-    let plane = match sides.as_deref() {
-        Some([w, so, e, n]) if w < e && so < n => Extent::new(*w, *so, *e, *n),
+    // Two finite sides can still be too far apart for their difference to be one.
+    let plane = match four_sides(extent) {
+        Some([w, so, e, n]) if w < e && so < n && (e - w).is_finite() && (n - so).is_finite() => Extent::new(w, so, e, n),
         _ => return Err("extent is [west, south, east, north] in the map's coordinates with crs".into()),
     };
     let places: Vec<Coord> = crate::cmd::workspace::places_in(map, plane, GRID).collect();
@@ -40,6 +40,12 @@ pub(super) fn in_map_system(s: &Session, extent: Option<&Value>, crs: Crs) -> Re
         .filter(|c| rustgis_map::layout::frame_center_placed(map, *c))
         .ok_or("the extent's centre has no place on the map")?;
     Ok((size_in_degrees(map, plane, center, &places), plane))
+}
+
+/// The four numbers of an `extent`, when it is a list of four finite ones.
+pub(super) fn four_sides(extent: &Value) -> Option<[f64; 4]> {
+    let sides: Vec<f64> = extent.as_array()?.iter().map(|x| x.as_f64().filter(|x| x.is_finite())).collect::<Option<_>>()?;
+    sides.try_into().ok()
 }
 
 /// An extent as large as `places`, those of `plane` centred on `center` (the part of a rectangle off

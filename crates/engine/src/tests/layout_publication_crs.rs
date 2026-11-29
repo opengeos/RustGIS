@@ -124,7 +124,14 @@ fn a_crs_that_is_no_system_or_has_no_extent_is_refused() {
         assert_eq!(publish(&mut s, UTM33, json!({"crs": crs})).unwrap_err(), said, "{crs}");
     }
     assert_eq!(s.run("layout.publication", &json!({"crs": "EPSG:32633"})).unwrap_err(), "crs goes with extent");
-    for extent in [json!([600_000, 0, 500_000, 1]), json!([0, 1, 1, 1]), json!([0, 0, 1]), json!([0, 0, 1, "1"]), json!("view")] {
+    for extent in [
+        json!([600_000, 0, 500_000, 1]),
+        json!([0, 1, 1, 1]),
+        json!([0, 0, 1]),
+        json!([0, 0, 1, "1"]),
+        json!("view"),
+        json!([-1e308, 0, 1e308, 1]),
+    ] {
         let err = s.run("layout.publication", &json!({"crs": "EPSG:32633", "extent": extent})).unwrap_err();
         assert_eq!(err, BAD_EXTENT, "{extent}");
     }

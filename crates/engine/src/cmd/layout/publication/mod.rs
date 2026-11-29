@@ -104,16 +104,10 @@ pub(in crate::cmd::layout) fn publication(s: &mut Session, p: &Value) -> CmdResu
             let e = crate::cmd::workspace::view_extent(s);
             Extent::new(e.min_x.max(-180.0), e.min_y.max(-90.0), e.max_x.min(180.0), e.max_y.min(90.0))
         }
-        (None, Some(v)) => {
-            let b: Option<Vec<f64>> =
-                v.as_array().filter(|a| a.len() == 4).and_then(|a| a.iter().map(|x| x.as_f64().filter(|x| x.is_finite())).collect());
-            match b.as_deref() {
-                Some([w, so, e, n]) if w < e && so < n && *w >= -180.0 && *e <= 180.0 && *so >= -90.0 && *n <= 90.0 => {
-                    Extent::new(*w, *so, *e, *n)
-                }
-                _ => return Err("extent is [west, south, east, north] in degrees".into()),
-            }
-        }
+        (None, Some(v)) => match four_sides(v) {
+            Some([w, so, e, n]) if w < e && so < n && w >= -180.0 && e <= 180.0 && so >= -90.0 && n <= 90.0 => Extent::new(w, so, e, n),
+            _ => return Err("extent is [west, south, east, north] in degrees".into()),
+        },
     };
     if !(extent.width() > 0.0 && extent.height() > 0.0) {
         return Err("the map's extent isn't known; give extent".into());
@@ -1467,13 +1461,12 @@ pub(in crate::cmd::layout) fn publication(s: &mut Session, p: &Value) -> CmdResu
     if let Some(known) = sizes.filter(|_| column.is_none() && content_h > 0.0) {
         let need = |room: (f64, f64)| known.iter().position(|size| whole(*size).0 <= room.0 && whole(*size).1 <= room.1);
         let flat = s.map().flat();
-        let asked = plane;
-        let at = flat.forward_checked(center).filter(|_| !asked.is_empty());
+        let at = flat.forward_checked(center).filter(|_| !plane.is_empty());
         if let Some(at) = at.filter(|_| coverage.as_ref().is_some_and(|c| need(free_room(c)).is_none())) {
             let (centred, asked_scale) = (center, scale);
             let continuous = coverage.as_ref().is_some_and(|(gw, gh, cells)| {
-                let mm = 1000.0 * flat.ground_per_unit(asked.center()) * s.map().body().ratio() / asked_scale;
-                let (half_w, half_h) = (asked.width() * mm / 2.0, asked.height() * mm / 2.0);
+                let mm = 1000.0 * flat.ground_per_unit(plane.center()) * s.map().body().ratio() / asked_scale;
+                let (half_w, half_h) = (plane.width() * mm / 2.0, plane.height() * mm / 2.0);
                 let (gw, gh) = (*gw as usize, *gh as usize);
                 let (mut inside, mut inside_drawn, mut outside, mut outside_drawn) = (0usize, 0usize, 0usize, 0usize);
                 for (i, drawn) in cells.iter().enumerate() {
@@ -1511,10 +1504,10 @@ pub(in crate::cmd::layout) fn publication(s: &mut Session, p: &Value) -> CmdResu
             // A figure keeps its scale: its size is fixed, and a smaller scale costs it the most.
             for (factor, veil) in passes.into_iter().filter(|(factor, veil)| (!*veil || continuous) && (*factor == 1.0 || sheet)) {
                 let tried = if factor == 1.0 { asked_scale } else { round_scale(asked_scale * factor) };
-                let mm = 1000.0 * flat.ground_per_unit(asked.center()) * s.map().body().ratio() / tried;
+                let mm = 1000.0 * flat.ground_per_unit(plane.center()) * s.map().body().ratio() / tried;
                 // How far the extent, centred, can go each way and stay inside that side's margin
                 // (a figure labels only its left and bottom edges, so they differ).
-                let (half_w, half_h) = (asked.width() * mm / 2.0, asked.height() * mm / 2.0);
+                let (half_w, half_h) = (plane.width() * mm / 2.0, plane.height() * mm / 2.0);
                 let to = |margin: f64, half_frame: f64, half_extent: f64| (half_frame - margin - half_extent).max(0.0);
                 let (to_left, to_right) = (to(left, fw / 2.0, half_w), to(right, fw / 2.0, half_w));
                 let (to_top, to_bottom) = (to(top, fh / 2.0, half_h), to(bottom, fh / 2.0, half_h));
@@ -1609,12 +1602,12 @@ pub(in crate::cmd::layout) fn publication(s: &mut Session, p: &Value) -> CmdResu
                     // its middle while that scale moves a corner of it one cell of the coverage grid
                     // at most, which the cut is exact to anyway; past that, it is drawn on its own
                     // (what is context then judged on itself, for the legend too), once.
-                    let here_mm = mm * flat.ground_per_unit(Coord::new(cx, cy)) / flat.ground_per_unit(asked.center());
+                    let here_mm = mm * flat.ground_per_unit(Coord::new(cx, cy)) / flat.ground_per_unit(plane.center());
                     let clip = (
-                        fx + fw / 2.0 + (asked.min_x - cx) * here_mm,
-                        fy + fh / 2.0 - (asked.max_y - cy) * here_mm,
-                        asked.width() * here_mm,
-                        asked.height() * here_mm,
+                        fx + fw / 2.0 + (plane.min_x - cx) * here_mm,
+                        fy + fh / 2.0 - (plane.max_y - cy) * here_mm,
+                        plane.width() * here_mm,
+                        plane.height() * here_mm,
                     );
                     let kept_whole = clip.0 >= fx + left - 0.5
                         && clip.1 >= fy + top - 0.5
