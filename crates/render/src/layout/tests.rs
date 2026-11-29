@@ -2975,6 +2975,7 @@ fn a_page_says_why_a_frame_drew_no_cast_shadows() {
         shadow_softness: None,
         aerial: 0.0,
         terrain_type: 0.0,
+        flats: None,
     };
     for shadow in [0.0, 1.0] {
         let map = ramp_map(relief(shadow), rustgis_map::raster::Stretch::MinMax);
@@ -3075,6 +3076,7 @@ fn page_settles_with_suns(suns: &[f64]) {
             shadow_softness: None,
             aerial: 0.0,
             terrain_type: 0.0,
+            flats: None,
         };
         let mut m = Map::new(name.clone());
         assert_eq!(m.add_raster("dem", copy), 1);
@@ -3149,6 +3151,7 @@ fn a_reliefs_shadow_softness_changes_its_page_only_off_the_default() {
             shadow_softness: softness,
             aerial: 0.0,
             terrain_type: 0.0,
+            flats: None,
         };
         let mut m = Map::new("m");
         assert_eq!(m.add_raster("dem", rl), 1);
@@ -3205,6 +3208,7 @@ fn a_reliefs_aerial_perspective_lightens_its_page() {
             shadow_softness: None,
             aerial,
             terrain_type: 0.0,
+            flats: None,
         };
         let map = ramp_map(relief, rustgis_map::raster::Stretch::MinMax);
         colorbar_page(&map, Orientation::Horizontal, false, "").data().iter().map(|c| u64::from(*c)).sum::<u64>()
@@ -3241,6 +3245,7 @@ fn a_reliefs_terrain_type_changes_its_frames_contrast_not_its_colour_bar() {
             shadow_softness: None,
             aerial: 0.0,
             terrain_type,
+            flats: None,
         };
         let mut m = Map::new("m");
         assert_eq!(m.add_raster("dem", rl), 1);
@@ -8612,6 +8617,41 @@ fn a_legend_labels_a_layers_classes_itself() {
     };
     assert_eq!(labels_of(&legend_rows(&map, None, &opts(&listed, false))), ["c0", "c1", "c99"]);
     assert_eq!(class_row_labels(&map.layers[0]), ["c0", "c1", "c99"]);
+    for l in &map.layers {
+        assert_eq!(has_class_rows(l), !class_row_labels(l).is_empty(), "{}", l.name);
+    }
+    // Graduated Colors with no class, as an imported style can bring: its "No data" row is one.
+    let mut empty = rows_map(1);
+    let l = &mut empty.layers[0];
+    l.renderer = rustgis_map::Renderer::Graduated {
+        field: "g".into(),
+        breaks: Vec::new(),
+        symbols: Vec::new(),
+        ramp: rustgis_map::Ramp::Ember,
+        method: rustgis_map::ClassMethod::NaturalBreaks,
+        min: 0.0,
+        classes: 0,
+        class_labels: Default::default(),
+        class_strokes: Default::default(),
+        class_fills: Default::default(),
+    };
+    assert_eq!(class_row_labels(l), ["No data"]);
+    assert!(has_class_rows(l));
+    // One symbol: no row of its own until a diagram brings its categories.
+    l.renderer = rustgis_map::Renderer::Single(rustgis_map::Symbol::default_for(GeometryType::Point, 0));
+    assert!(class_row_labels(l).is_empty() && !has_class_rows(l));
+    l.diagram = Some(rustgis_map::DiagramSettings {
+        kind: rustgis_map::DiagramKind::Pie,
+        categories: vec![rustgis_map::DiagramCategory { field: "g".into(), colour: Rgba::rgb(255, 0, 0) }],
+        size: rustgis_map::DiagramSize::Fixed(12.0),
+        start_angle: 0.0,
+        background: None,
+        stroke: rustgis_map::DiagramSettings::default_stroke(),
+        stroke_width: 0.75,
+        labels: rustgis_map::DiagramLabel::None,
+    });
+    assert_eq!(class_row_labels(l), ["g"]);
+    assert!(has_class_rows(l));
     let mut own = ClassLabels::default();
     own.by_layer.insert(
         "PTS".into(),

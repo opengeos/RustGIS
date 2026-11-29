@@ -124,6 +124,7 @@ diagram cut to a circle or to polygons), `terrain-block-polygon` (one cut to pol
 `null` are none),
 `shaded-relief-terrain-type` (a Shaded Relief's terrain type, stored as `terrain_type`, left out at
 0, or set by a saved step's `"terrain"` on a Shaded Relief, where 0 and `null` light as before),
+`shaded-relief-flats` (a Shaded Relief's detail on flat ground),
 `blank-paper` (a blank basemap's paper colour) and
 `normalized-legend-urls` for normalized legend addresses. Project
 requirements include offline map snapshots. `table-export-order` protects saved task commands,
@@ -299,7 +300,8 @@ has such a frame requires it as well.
 
 Projects with a profile beside a map frame (an element of kind `Profile`) require `layout-profile`,
 so an older reader refuses them instead of dropping the element (#2863 part 2). A saved
-`layout.import` whose `text` has one requires it as well.
+`layout.addElement` of a profile requires it too. A saved `layout.import` whose `text` has one
+requires it as well.
 
 Projects with a legend, a scale bar or a grid whose text isn't its default size (`text_size` on
 a legend, 9 points by default, or on a scale bar, 8; `label_size` on a frame's grid, 8) require
