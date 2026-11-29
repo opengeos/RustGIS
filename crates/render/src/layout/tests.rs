@@ -882,6 +882,7 @@ fn layout_text_clipping_uses_ink_and_visibility() {
             show_layer_names: rustgis_map::layout::LayerNames::Shown,
             class_labels: Default::default(),
             show_counts: Default::default(),
+            subtitle: Default::default(),
         },
     );
     assert_eq!(clipped_text(&l, &[Map::new("m")], 96.0, &info), vec![(legend, "Legend".into())]);
@@ -936,6 +937,7 @@ fn legend_page(url: &str) -> (Layout, Vec<Map>) {
             show_layer_names: rustgis_map::layout::LayerNames::Shown,
             class_labels: Default::default(),
             show_counts: Default::default(),
+            subtitle: Default::default(),
         },
     );
     let mut tile = rustgis_map::TileLayer::new("Walls", rustgis_map::TileKind::Raster, "https://tiles.test/red/{z}/{x}/{y}.png");
@@ -1048,6 +1050,7 @@ fn an_svg_export_gives_up_on_held_legends_at_one_deadline() {
             show_layer_names: rustgis_map::layout::LayerNames::Shown,
             class_labels: Default::default(),
             show_counts: Default::default(),
+            subtitle: Default::default(),
         },
     );
     // The thread-local budget and the shortened wait belong to this worker alone.
@@ -1117,7 +1120,7 @@ fn a_legend_says_from_the_lookup_that_draws_it_whether_a_picture_is_missing() {
             canvas,
             Rect::from_xywh(0.0, 0.0, 200.0, 200.0).unwrap(),
             &maps[0],
-            ("", 1, LegendFit::Manual),
+            (("", ""), 1, LegendFit::Manual),
             None,
             opts(),
             INK,
@@ -2233,6 +2236,31 @@ fn a_fitted_legend_draws_as_a_manual_legend_of_its_fitted_size() {
     }
 }
 
+/// A subtitle takes one row under the title, or the first row without one, and the legend's rows
+/// are drawn as they are in a box starting under it (#3324).
+#[test]
+fn a_subtitle_takes_one_row_over_the_legends_rows() {
+    let map = rows_map(4);
+    let draw = |top: f32, head: (&str, &str)| {
+        let mut pm = Pixmap::new(600, 600).unwrap();
+        pm.fill(tiny_skia::Color::WHITE);
+        crate::canvas::with_canvas(&mut pm, |c| {
+            let r = Rect::from_xywh(0.0, top, 300.0, 400.0).unwrap();
+            legend_missing(c, r, &map, (head, 1, LegendFit::Manual), None, opts(true), INK, 1.0);
+        });
+        pm
+    };
+    let line = 600 * 4;
+    for title in ["", "Key"] {
+        let head = if title.is_empty() { 0.0 } else { LEGEND_ROW * LEGEND_TITLE_ROWS } + LEGEND_ROW;
+        let (with, without) = (draw(0.0, (title, "By region")), draw(head, ("", "")));
+        let (from, to) = ((head - LEGEND_ROW).ceil() as usize * line, head as usize * line);
+        assert!(with.data()[from..to].iter().any(|&b| b != 255), "{title:?}: the subtitle's row has ink");
+        let rows = head.ceil() as usize * line;
+        assert!(with.data()[rows..] == without.data()[rows..], "{title:?}: the rows start under it");
+    }
+}
+
 /// A page of one legend of `map` (its frame hidden) at (5, 5) mm, `w` × `h` mm, in `columns`
 /// under `fit`, its text `text_size` points, titled `title`; and the scale its rows are at.
 fn fit_page(map: Map, (w, h): (f64, f64), (columns, fit): (usize, LegendFit), (title, text_size): (&str, f64)) -> (Layout, Vec<Map>, f64) {
@@ -2262,6 +2290,7 @@ fn fit_page(map: Map, (w, h): (f64, f64), (columns, fit): (usize, LegendFit), (t
             show_layer_names: rustgis_map::layout::LayerNames::Shown,
             class_labels: Default::default(),
             show_counts: Default::default(),
+            subtitle: Default::default(),
         },
     );
     let scale = frame_render_scale(&map, Coord::new(0.0, 0.0), 150_000_000.0);

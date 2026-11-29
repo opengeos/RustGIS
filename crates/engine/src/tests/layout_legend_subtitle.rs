@@ -144,9 +144,13 @@ fn a_subtitle_is_exported_as_text_and_said_when_off_the_page() {
     assert!(svg.contains("Surveyed in 2024"), "no text of it in the SVG");
     // Its title stays on the page; only the subtitle's end runs past it.
     let width = s.project.layouts[0].width;
-    s.run("layout.update", &json!({"element": legend, "title": "K", "x": width - 12.0, "w": 12.0, "subtitle": "W".repeat(60)})).unwrap();
-    let mark = s.notice_mark();
-    s.run("layout.export", &json!({"path": out.display().to_string()})).unwrap();
+    let at_edge = json!({"element": legend, "title": "K", "x": width - 12.0, "w": 12.0, "subtitle": ""});
+    for (p, cut) in [(at_edge, false), (json!({"element": legend, "subtitle": "W".repeat(60)}), true)] {
+        s.run("layout.update", &p).unwrap();
+        let mark = s.notice_mark();
+        s.run("layout.export", &json!({"path": out.display().to_string()})).unwrap();
+        let said = s.notices_since(mark).iter().any(|n| n.text.contains("Text is cut off") && n.text.contains("Legend"));
+        assert_eq!(said, cut, "{p}: {:?}", s.notices_since(mark));
+    }
     let _ = std::fs::remove_file(&out);
-    assert!(s.notices_since(mark).iter().any(|n| n.text.contains("runs off the page")), "{:?}", s.notices_since(mark));
 }
