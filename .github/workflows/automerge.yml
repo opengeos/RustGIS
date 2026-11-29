@@ -57,7 +57,7 @@ jobs:
             exit 1
           }
           # Triage can label too: only someone who could merge it themselves may use the label.
-          perm=$(gh api "repos/$GITHUB_REPOSITORY/collaborators/$SENDER/permission" --jq .permission)
+          perm=$(gh api "repos/$GITHUB_REPOSITORY/collaborators/$SENDER/permission" --jq .permission) || perm=unknown
           case "$perm" in
             admin|maintain|write) ;;
             *) refuse "$SENDER ($perm) can't use automerge." ;;
