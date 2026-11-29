@@ -102,16 +102,17 @@ pub(in crate::cmd::layout) fn publication(s: &mut Session, p: &Value) -> CmdResu
         (None, None) if whole_globe => Extent::new(-180.0, -90.0, 180.0, 90.0),
         (None, None) => {
             let e = crate::cmd::workspace::view_extent(s);
-            Extent::new(e.min_x.max(-180.0), e.min_y.max(-90.0), e.max_x.min(180.0), e.max_y.min(90.0))
+            let e = Extent::new(e.min_x.max(-180.0), e.min_y.max(-90.0), e.max_x.min(180.0), e.max_y.min(90.0));
+            if !(e.width() > 0.0 && e.height() > 0.0) {
+                return Err("the map's extent isn't known; give extent".into());
+            }
+            e
         }
         (None, Some(v)) => match four_sides(v) {
             Some([w, so, e, n]) if w < e && so < n && w >= -180.0 && e <= 180.0 && so >= -90.0 && n <= 90.0 => Extent::new(w, so, e, n),
             _ => return Err("extent is [west, south, east, north] in degrees".into()),
         },
     };
-    if !(extent.width() > 0.0 && extent.height() > 0.0) {
-        return Err("the map's extent isn't known; give extent".into());
-    }
     let rectangle = in_own.map(|(_, plane)| plane);
     // Where the area lies on the map's projection, which shapes the page and the veil: the rectangle
     // given, or the box around `extent` there. The frame is fitted to `rectangle` where there is

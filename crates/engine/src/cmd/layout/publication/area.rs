@@ -8,6 +8,10 @@ use rustgis_data::raster::Crs;
 /// has no edge on the Earth.
 const GRID: u32 = 32;
 
+/// The longest side a rectangle may have, in ground metres: two Earth circumferences, past any
+/// projection's reach. A longer one would have the frame's scale cut and the rectangle missed.
+const LONGEST_SIDE_M: f64 = 4.0 * std::f64::consts::PI * rustgis_geom::EARTH_RADIUS_M;
+
 /// `extent` read in `crs`, which is the active map's own system: the area's size as a
 /// longitude/latitude extent (for the graticule and the north arrow, which go by degrees), and the
 /// rectangle itself in the map's coordinates, which is what the frame shows.
@@ -39,6 +43,11 @@ pub(super) fn in_map_system(s: &Session, extent: Option<&Value>, crs: Crs) -> Re
         .to_lonlat(plane.center())
         .filter(|c| rustgis_map::layout::frame_center_placed(map, *c))
         .ok_or("the extent's centre has no place on the map")?;
+    // Measured as the frame's fit measures it.
+    let per_unit = (map.flat().ground_per_unit(plane.center()) * map.body().ratio()).max(1e-9);
+    if plane.width().max(plane.height()) * per_unit > LONGEST_SIDE_M {
+        return Err("the extent is too large to frame: more than twice the Earth's circumference across".into());
+    }
     Ok((size_in_degrees(map, plane, center, &places), plane))
 }
 

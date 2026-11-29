@@ -201,6 +201,31 @@ fn a_rectangle_a_frame_cant_be_centred_on_is_refused() {
     assert!(s.project.layouts.is_empty());
 }
 
+/// Past two Earth circumferences the frame's scale would be cut and the rectangle missed.
+#[test]
+fn a_rectangle_too_large_to_frame_is_refused() {
+    let utm = [-1e9, -1e9, 1.0005e9, 1.01e9];
+    let cases = [
+        ("mercator", "EPSG:3857", [-1e10, -1e6, 1e10, 1e6]),
+        ("mercator", "EPSG:3857", [-5e307, 0.0, 5e307, 1.0]),
+        ("mercator", "EPSG:3857", [-8.9e307, -1.0, 8.9e307, 1.0]),
+        ("EPSG:32633", "EPSG:32633", utm),
+    ];
+    for (projection, crs, rect) in cases {
+        let mut s = on(projection);
+        let err = in_map(&mut s, rect, crs).unwrap_err();
+        assert_eq!(err, "the extent is too large to frame: more than twice the Earth's circumference across", "{rect:?}");
+        assert!(s.project.layouts.is_empty(), "{rect:?}");
+    }
+}
+
+/// Too small for a height in degrees, still a rectangle: framed at the smallest the page shows.
+#[test]
+fn a_tiny_rectangle_is_framed() {
+    let mut s = world();
+    in_map(&mut s, [0.0, 0.0, 1e-12, 1e-12], "EPSG:3857").unwrap();
+}
+
 /// Around a pole the width in longitude says nothing: the size is twice the way to the pole.
 #[test]
 fn a_rectangle_around_the_pole_takes_its_size_from_the_latitude() {
