@@ -1,7 +1,7 @@
 # Shapefile DBF language drivers
 
-RustGIS chooses a supported `.cpg` first, then a supported `.cst`, then the language driver ID
-(LDID, byte 29 of the `.dbf` header). The following inventory describes RustGIS's LDID decoding
+A usable `.cpg` selects the decoder by itself. Otherwise RustGIS checks the `.cst` and
+then the language driver ID (LDID, byte 29 of the `.dbf` header). The following inventory describes RustGIS's LDID decoding
 when neither sidecar provides a usable declaration.
 All numbers in the marker column are hexadecimal. These are language-driver identifiers,
 not the numeric code-page labels accepted in a `.cpg` or `.cst`.
@@ -56,10 +56,18 @@ Cyrillic character. The test uses `8A E8 E5 E2` → `Киев`, which both mappi
 
 These markers emit a diagnostic naming the marker and code page, then use lossy UTF-8.
 Unknown markers also emit a diagnostic and use lossy UTF-8. Valid UTF-8 survives, malformed
-bytes become replacement characters, and the records remain available. An unusable `.cpg` or
-`.cst` gives a diagnostic before falling back to the next source. Supplying a usable `.cpg` or
-`.cst` bypasses the LDID and its unsupported-code-page diagnostic. A note identifies an encoding
-taken from a `.cst`.
+bytes become replacement characters, and the records remain available. When RustGIS checks an
+unusable declaration, it gives a diagnostic before falling back to the next source. When a `.cst` supplies the
+encoding, RustGIS reports its label and decoder. A resolvable LDID that names a different
+decoder gives an encoding-loss notice. A single-byte decoder can read UTF-8 bytes as different
+characters, so RustGIS also warns if every field name and value it examined is valid UTF-8 and
+any of them contains non-ASCII bytes. An in-place read checks the rows it visits. Both notices
+fail a strict read and signal that the declaration should be checked before publishing.
+
+On disk, a declaration must be a regular file or a link to one. If a regular `.cst` is
+temporarily locked by a file lease, RustGIS gives the holder a brief chance to release it.
+A `.cst` that stays unreadable gives a fallback notice. A leased regular `.cpg` can wait for
+the lease to end, as before.
 
 Whenever text is read as UTF-8 (the markers in this section, unknown markers, `00`, `F0` or a
 UTF-8 `.cpg` or `.cst`), a notice counts the text values whose bytes aren't valid UTF-8 and names their

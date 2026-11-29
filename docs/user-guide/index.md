@@ -303,8 +303,9 @@ Reload Data even when the folder's timestamp has not changed.
 **Changed on disk (desktop).** While the app is open, RustGIS looks at the files its linked
 layers and local tile archives read every 5 seconds and when its window regains focus, in every
 map of the project. It reads only metadata (size, modification time and the file's identity: on
-Linux and macOS its status-change time too, on Windows its creation time), never the data: a Shapefile's `.dbf`, `.shx`, `.prj`, `.cpg` and `.cst` count with its
-`.shp`, a MapInfo file's `.mid` with its `.mif`, a GeoPackage, MBTiles or `.sqlite` file's `-wal`
+Linux and macOS its status-change time too, on Windows its creation time). A Shapefile's
+`.dbf`, `.shx` and `.prj` count with its `.shp`. The `.cpg` and `.cst` declarations are
+also watched for Shapefiles and standalone DBFs. A MapInfo file's `.mid` with its `.mif`, a GeoPackage, MBTiles or `.sqlite` file's `-wal`
 and `-journal` with it, and a DuckDB database's `.wal` with it (a `.db` file gets both). Other
 sidecars (a raster's `.aux.xml` or `.prj`) aren't watched. A change is reported once two looks in a row agree:
 a stability check, not proof the writer has finished (one that pauses for longer may be reported
@@ -420,7 +421,8 @@ found shows in the status bar. CLI and Python: `source.syncState` with `{"layer"
 The desktop's Layers pane also marks such a layer as it goes: **(edits not published)** once it
 holds rows its file lacks (its rows are hashed in the background while the pane shows the layer,
 once after the project opens and again after each edit), and **(changed on disk)** when the file changes, by the same look at its
-metadata as for linked files, never its data. A file whose length differs from the record, or
+metadata as for linked files, with bounded reads of code-page labels to decide which applies.
+A file whose length differs from the record, or
 that gained or lost a part, is marked even when it changed while the project was closed; one
 changed then without a change of length is found by Source File State or Publish. The row's
 tooltip says what to do; no notification offers Reload Data, which can't read such a layer.
@@ -447,6 +449,19 @@ refuses, with nothing written, when:
   text in a code page RustGIS can't write. The message names what would change and where;
 - the file can't hold the layer as it is: a feature without a shape, a field name longer than 10
   bytes, text in characters the file's code page lacks.
+
+A usable `.cpg` makes the `.cst` irrelevant to the source record and to Publish. Otherwise,
+an unreadable or unsupported declaration, an LDID that disagrees with a usable `.cst`, or
+apparently UTF-8 text under a single-byte `.cst` prevents Publish. Verify the actual encoding,
+then repair the declarations and add the source again before applying the edits.
+
+An older project may have a source record that predates `.cst` support. A `.cst` that RustGIS can record can
+appear as a newly added part in **Source File State**, even if it was already on disk. Publish
+then refuses to write. **Reload Data** is unavailable for these whole-file layers. Keep the
+edited layer, add the source again, and reapply the edits to the newly added layer. RustGIS
+0.8.0 opens projects saved with the new source record. It ignores `.cst` when it reads a
+Shapefile and treats a recorded `.cst` with a content stamp as a changed part, so use a version
+that supports `.cst` to publish such a layer.
 
 The file keeps its code page (its `.cpg`, `.cst` and the language driver in its `.dbf`), each column's
 width, decimals and type where the values still fit, and its `.prj`. A column that can't hold

@@ -5887,7 +5887,8 @@ fn parts_left_out(url: &str, bytes: &[u8], p: &Value) -> Option<String> {
             (if shp.chars().count() > 80 { format!("{}…", shp.chars().take(79).collect::<String>()) } else { shp }, lacks)
         })
         .map(|(shp, lacks)| {
-            let names = lacks.iter().map(|e| format!(".{e}")).collect::<Vec<_>>().join(", ");
+            let names =
+                lacks.iter().map(|e| if *e == "cpg" { ".cpg or .cst".into() } else { format!(".{e}") }).collect::<Vec<_>>().join(", ");
             let crs = if lacks.contains(&"prj") && !given_crs { "; its coordinates are read as longitude/latitude" } else { "" };
             let them = if lacks.len() == 1 { "it" } else { "them" };
             format!(
@@ -5910,7 +5911,7 @@ fn download_shapefile_blocking_with(url: &str, public: bool) -> Result<Vec<u8>, 
     use crate::render::rustgis_tiles::cache;
     let parts = rustgis_data::io::shapefile_part_urls(url).unwrap_or_default();
     if public {
-        for (_, part) in &parts {
+        for (_, part) in parts.iter().filter(|(ext, _)| *ext != "cst") {
             crate::render::rustgis_tiles::address::check(part, Some(url)).map_err(|e| part_failed(part, e))?;
         }
     }
@@ -5918,12 +5919,13 @@ fn download_shapefile_blocking_with(url: &str, public: bool) -> Result<Vec<u8>, 
     let until = std::time::Instant::now() + cache::BLOCKING_TIMEOUT;
     // Past it, a part isn't asked for at all (a zero timeout may mean none), and a timeout says
     // where a large file goes instead.
-    let within = |u: &str, max: usize, omit: &'static [u16]| match until.saturating_duration_since(std::time::Instant::now()) {
+    let within = |u: &str, max: usize, omit: &'static [u16], cap| match until.saturating_duration_since(std::time::Instant::now()).min(cap)
+    {
         w if w.is_zero() => Err(cache::large_file_hint("timed out".into())),
         w if public => cache::download_public_omitting_within(u, max, w, omit).map_err(cache::large_file_hint),
         w => cache::download_blocking_omitting_within(u, max, w, omit).map_err(cache::large_file_hint),
     };
-    let shp = within(url, cache::MAX_DOWNLOAD, &[]).map_err(|e| part_failed(url, e))?;
+    let shp = within(url, cache::MAX_DOWNLOAD, &[], cache::BLOCKING_TIMEOUT).map_err(|e| part_failed(url, e))?;
     // Already zipped (a server answering the address with its parts): read as it is.
     if is_zip(&shp) {
         return Ok(shp);
@@ -5938,7 +5940,14 @@ fn download_shapefile_blocking_with(url: &str, public: bool) -> Result<Vec<u8>, 
         if skip_cst(ext, &got) {
             continue;
         }
-        match within(&u, left, part_absences(ext, &u)).and_then(|b| page_part(ext, b)) {
+        if ext == "cst" {
+            let result = within(&u, rustgis_data::io::SHAPEFILE_CODE_PAGE_LIMIT, part_absences(ext, &u), CST_WAIT);
+            if let Some(b) = optional_cst(result)? {
+                got.push((ext, b));
+            }
+            break;
+        }
+        match within(&u, left, part_absences(ext, &u), cache::BLOCKING_TIMEOUT).and_then(|b| page_part(ext, b)) {
             Ok(None) => {}
             Ok(Some(b)) => {
                 left = left.saturating_sub(b.len());
@@ -5968,7 +5977,7 @@ pub fn download_data_from(url: &str, public: bool, max: usize, done: crate::rend
         return if public { cache::download_public_limited(url, max, done) } else { cache::download_limited(url, max, done) };
     };
     if public {
-        for (_, part) in &parts {
+        for (_, part) in parts.iter().filter(|(ext, _)| *ext != "cst") {
             if let Err(e) = crate::render::rustgis_tiles::address::check(part, Some(url)) {
                 return done(Err(part_failed(part, e)));
             }
@@ -6001,12 +6010,26 @@ pub fn download_data_from(url: &str, public: bool, max: usize, done: crate::rend
 /// download thread natively, on the page's event loop in the web app (as the web app's loose
 /// Shapefiles picked or dropped are zipped, #426).
 fn zipped_within(name: &str, shp: Vec<u8>, got: Vec<(&'static str, Vec<u8>)>, left: usize) -> Result<Vec<u8>, String> {
-    let max = got.iter().fold(shp.len().saturating_add(left), |n, (_, b)| n.saturating_add(b.len()));
-    let zip = rustgis_data::io::zip_shapefile_parts(name, shp, got)?;
+    let max = got.iter().filter(|(ext, _)| *ext != "cst").fold(shp.len().saturating_add(left), |n, (_, b)| n.saturating_add(b.len()));
+    let zip = rustgis_data::io::zip_shapefile_parts_for_download(name, shp, got, max)?;
     if zip.len() > max {
         return Err(format!("larger than {max} bytes, zipped"));
     }
     Ok(zip)
+}
+
+const CST_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// A failed optional request leaves the .cst absent. Cancellation still stops the add.
+fn optional_cst(result: Result<Vec<u8>, String>) -> Result<Option<Vec<u8>>, String> {
+    use crate::render::rustgis_tiles::cache;
+    cache::check_still(&cache::current_still())?;
+    rustgis_data::progress::check().map_err(|e| e.to_string())?;
+    match result {
+        Ok(bytes) => page_part("cst", bytes),
+        Err(e) if e == cache::DROPPED => Err(e),
+        Err(_) => Ok(None),
+    }
 }
 
 /// A .cst is only needed when the earlier .cpg could not select an encoding.
@@ -6033,8 +6056,24 @@ fn download_parts(
     if skip_cst(ext, &got) {
         return download_parts(name, shp, parts, got, left, public, done);
     }
-    let next = url.clone();
     let omit = part_absences(ext, &url);
+    if ext == "cst" {
+        crate::render::rustgis_tiles::cache::download_part_within(
+            &url,
+            rustgis_data::io::SHAPEFILE_CODE_PAGE_LIMIT,
+            CST_WAIT,
+            omit,
+            public,
+            Box::new(move |r| {
+                done(optional_cst(r).and_then(|b| {
+                    got.extend(b.map(|b| (ext, b)));
+                    zipped_within(&name, shp, got, left)
+                }));
+            }),
+        );
+        return;
+    }
+    let next = url.clone();
     let step: crate::render::rustgis_tiles::cache::Done = Box::new(move |r| match r.and_then(|b| page_part(ext, b)) {
         Ok(None) => download_parts(name, shp, parts, got, left, public, done),
         Ok(Some(b)) => {

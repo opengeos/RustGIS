@@ -145,6 +145,8 @@ Longitude and latitude on a body other than the Earth were written as Earth coor
 Text that is not valid in the encoding it was read with was read with a replacement character in its place.
 
 **Where you see it:** reading a Shapefile or dBASE file, a DXF drawing, or feature service answers in PBF.
+A Shapefile read can also report conflicting encoding declarations or text that appears to be
+UTF-8 under a single-byte `.cst` declaration.
 
 **What to do:** Put a .cpg file naming the file's own encoding beside it.
 

@@ -35,6 +35,7 @@ impl FileRevision {
         let shown = path.display();
         let metadata = match std::fs::metadata(path) {
             Ok(metadata) => metadata,
+            Err(_) if presence == Presence::OptionalFile => return Ok(None),
             Err(e) if presence != Presence::Required && e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
             Err(e) => {
                 return Err(format!("{shown}: could not observe {noun} metadata ({e}); finish writing or restore the file and retry"));
@@ -50,9 +51,11 @@ impl FileRevision {
             let article = if noun == "archive" { "an" } else { "a" };
             return Err(format!("{shown}: expected {article} {noun} file; restore the file and retry"));
         }
-        let modified = metadata
-            .modified()
-            .map_err(|e| format!("{shown}: could not observe the {noun} modification time ({e}); check file access and retry"))?;
+        let modified = match metadata.modified() {
+            Ok(modified) => modified,
+            Err(_) if presence == Presence::OptionalFile => return Ok(None),
+            Err(e) => return Err(format!("{shown}: could not observe the {noun} modification time ({e}); check file access and retry")),
+        };
         #[cfg(unix)]
         use std::os::unix::fs::MetadataExt;
         #[cfg(windows)]
@@ -116,8 +119,8 @@ impl Observation {
     }
 
     /// A monitored source at its linked path, with the companions its reader reads or sizes: a
-    /// Shapefile's lowercase `.dbf`, `.shx` and `.prj` and every ASCII-case `.cpg` and `.cst`
-    /// (`rustgis_data::dbf`), a MapInfo file's `.mid` (`rustgis_data::io`), a SQLite file's
+    /// Shapefile's lowercase `.dbf`, `.shx` and `.prj`, every ASCII-case `.cpg` and `.cst`
+    /// of a Shapefile or standalone DBF, a MapInfo file's `.mid` (`rustgis_data::io`), a SQLite file's
     /// `-wal` and `-journal`, or a DuckDB database's `.wal` (commits not yet checkpointed, as the
     /// DuckDB conversion's cache key counts them). A missing source is
     /// [`Observation::missing`], not an error.
@@ -126,11 +129,13 @@ impl Observation {
         let primary = FileRevision::read(path, Presence::Optional, "source")?;
         let mut companions = Vec::new();
         if has_extension(path, &["shp"]) {
-            for ext in ["dbf", "shx", "prj"].into_iter().chain(rustgis_data::io::CPG_SPELLINGS) {
+            for ext in ["dbf", "shx", "prj"] {
                 companions.push(FileRevision::read(&path.with_extension(ext), Presence::Optional, "source")?);
             }
-            for ext in rustgis_data::io::CST_SPELLINGS {
-                companions.push(FileRevision::read(&path.with_extension(ext), Presence::OptionalFile, "source")?);
+        }
+        if has_extension(path, &["shp", "dbf"]) {
+            for declaration in rustgis_data::io::declaration_paths(path) {
+                companions.push(FileRevision::read(&declaration, Presence::OptionalFile, "source")?);
             }
         } else if has_extension(path, &["mif"]) {
             // Its attributes: the spellings `rustgis_data::io` reads.
@@ -225,7 +230,11 @@ mod tests {
     #[test]
     fn shapefile_and_mapinfo_components_the_reader_opens_are_observed() {
         let dir = dir("components");
-        for (main, exts) in [("roads.shp", &["dbf", "shx", "prj", "cpg", "CPG", "cst", "CsT"][..]), ("roads.mif", &["mid"][..])] {
+        for (main, exts) in [
+            ("roads.shp", &["dbf", "shx", "prj", "cpg", "CPG", "cst", "CsT"][..]),
+            ("standalone.dbf", &["CpG", "CSt"][..]),
+            ("roads.mif", &["mid"][..]),
+        ] {
             let main = dir.join(main);
             std::fs::write(&main, b"shapes").unwrap();
             let path = main.display().to_string();

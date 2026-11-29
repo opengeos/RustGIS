@@ -69,6 +69,7 @@ pub struct ShpSource {
     index: index::Index,
     table: Table,
     encoding: crate::dbf::DbfEncoding,
+    utf8_evidence: Option<crate::dbf::Utf8Evidence>,
     reproject: Reproject,
     /// Whether every record's stored box holds its shape, as reads by area take the boxes on
     /// trust: [`BOXES_UNKNOWN`] until a whole read has looked, then [`BOXES_HOLD`] or
@@ -146,8 +147,10 @@ impl ShpSource {
         let stamps = [Stamp::of(path), Stamp::of(&dbf)];
         let mut notes = crate::loss::Notes::new();
         let table = read_table(&dbf)?;
-        let (cpg, cst) = crate::dbf::read_sidecars(path, &mut notes);
-        let (encoding, _) = crate::dbf::encoding(cpg.as_deref(), cst.as_deref(), table.ldid, &mut notes);
+        let (cpg, cst) = crate::dbf::read_sidecars(path, &mut notes)?;
+        let choice = crate::dbf::encoding(cpg.as_deref(), cst.as_deref(), table.ldid, &mut notes);
+        let encoding = choice.encoding;
+        let mut utf8_evidence = choice.check_utf8.then(crate::dbf::Utf8Evidence::default);
         let shp_len = std::fs::metadata(path)?.len();
         if shp_len > u64::from(u32::MAX) {
             return Err(bad("the .shp is larger than the format's 4 GB"));
@@ -243,7 +246,7 @@ impl ShpSource {
                 crate::loss::Note::loss(crate::loss::LossCode::AssumedCrs, text)
             });
         }
-        let (names, not_utf8) = read_names(&dbf, table.columns.len(), &encoding)?;
+        let (names, not_utf8) = read_names(&dbf, table.columns.len(), &encoding, utf8_evidence.as_mut())?;
         notes.extend(crate::dbf::not_utf8_names_note(&not_utf8, encoding.name()));
         let fields = table.columns.iter().zip(names).map(|(c, n)| Field::new(n, c.out)).collect();
         let mut info = SourceInfo {
@@ -266,7 +269,7 @@ impl ShpSource {
         }
         // Points too: each record's own type is read, whatever the header says.
         let boxes = AtomicU8::new(BOXES_UNKNOWN);
-        Ok(ShpSource { info, shp: path.to_path_buf(), dbf, index, table, encoding, reproject, boxes, stamps })
+        Ok(ShpSource { info, shp: path.to_path_buf(), dbf, index, table, encoding, utf8_evidence, reproject, boxes, stamps })
     }
 }
 
@@ -327,6 +330,7 @@ impl ShpSource {
         let mut row = vec![0u8; self.table.row_len];
         let (mut skipped, mut unread_dates, mut null_text, mut boxed_off, mut not_utf8) = (0, Vec::new(), Vec::new(), 0u64, Vec::new());
         let mut nonfinite = Vec::new();
+        let mut utf8_evidence = self.utf8_evidence;
         let mut deleted = 0usize;
         // Shapes whose coordinates aren't numbers given without geometry, and of them those under
         // a box the index takes.
@@ -400,6 +404,9 @@ impl ShpSource {
                     deleted += 1;
                     return Ok(());
                 }
+                if let Some(evidence) = &mut utf8_evidence {
+                    self.table.observe_text(&row, evidence);
+                }
                 self.table.values(&row, &encoding, &self.encoding, &mut unread_dates, &mut null_text, &mut not_utf8, &mut nonfinite)
             } else {
                 vec![Value::Null; self.table.columns.len()]
@@ -429,6 +436,7 @@ impl ShpSource {
                 .chain(kept_no_number_note(kept_no_number, kept_boxed, false))
                 .chain(deleted_note(deleted, false).map(crate::loss::Note::from))
                 .chain(nonfinite_note(&self.info.fields, &nonfinite, false))
+                .chain(utf8_evidence.and_then(|evidence| evidence.notice(&self.encoding)))
                 .collect(),
             not_utf8,
         })
@@ -475,6 +483,7 @@ impl FeatureSource for ShpSource {
         let mut features = Vec::new();
         let (mut skipped, mut unread_dates, mut null_text, mut boxed_off, mut not_utf8) = (0, Vec::new(), Vec::new(), 0u64, Vec::new());
         let mut nonfinite = Vec::new();
+        let mut utf8_evidence = self.utf8_evidence;
         let mut deleted = 0usize;
         // Shapes whose coordinates aren't numbers given without geometry, and of them those under
         // a box the index takes.
@@ -546,6 +555,9 @@ impl FeatureSource for ShpSource {
                 if late && !sample.wants() {
                     return Ok(());
                 }
+                if let Some(evidence) = &mut utf8_evidence {
+                    self.table.observe_text(&row, evidence);
+                }
                 self.table.values(&row, &encoding, &self.encoding, &mut unread_dates, &mut null_text, &mut not_utf8, &mut nonfinite)
             } else {
                 if late && !sample.wants() {
@@ -590,6 +602,7 @@ impl FeatureSource for ShpSource {
                 // The values a late read decodes are of the records its sample keeps (geometry checks
                 // aside), so its count is of a sample whenever the sample isn't the whole layer.
                 .chain(nonfinite_note(&self.info.fields, &nonfinite, !complete))
+                .chain(utf8_evidence.and_then(|evidence| evidence.notice(&self.encoding)))
                 .collect(),
             not_utf8,
         })
@@ -929,6 +942,13 @@ fn read_table(path: &Path) -> Result<Table> {
 }
 
 impl Table {
+    /// Checks only text cells of the current row; an in-place read never scans extra records.
+    fn observe_text(&self, row: &[u8], evidence: &mut crate::dbf::Utf8Evidence) {
+        for c in self.columns.iter().filter(|c| c.ty == b'C') {
+            evidence.observe(padded(row.get(1 + c.offset..1 + c.offset + c.len).unwrap_or_default()));
+        }
+    }
+
     /// A row's values (after its deletion flag), counting in `unread_dates` the dates that
     /// aren't ones ([`Batch::unread_dates`]), in `null_text` the text `<Null>` read as null
     /// ([`Batch::null_text`]) and in `not_utf8` the text that isn't valid in `declared`, the
@@ -980,7 +1000,12 @@ impl Table {
 
 /// The `.dbf`'s column names, in order (read again: the layout above keeps only offsets), and the
 /// columns (from 1) whose names aren't valid in its `encoding` ([`crate::dbf::not_utf8_names_note`]).
-fn read_names(path: &Path, n: usize, encoding: &crate::dbf::DbfEncoding) -> Result<(Vec<String>, Vec<usize>)> {
+fn read_names(
+    path: &Path,
+    n: usize,
+    encoding: &crate::dbf::DbfEncoding,
+    mut evidence: Option<&mut crate::dbf::Utf8Evidence>,
+) -> Result<(Vec<String>, Vec<usize>)> {
     let decoder = encoding.decoder();
     let mut f = BufReader::new(crate::provenance::open(path)?);
     f.seek(SeekFrom::Start(32))?;
@@ -992,6 +1017,9 @@ fn read_names(path: &Path, n: usize, encoding: &crate::dbf::DbfEncoding) -> Resu
         let name = d.get(..11).unwrap_or(&[]);
         let end = name.iter().position(|b| *b == 0).unwrap_or(name.len());
         let name = name.get(..end).unwrap_or(&[]);
+        if let Some(evidence) = &mut evidence {
+            evidence.observe(name);
+        }
         if encoding.malformed(name) {
             not_utf8.push(out.len() + 1);
         }

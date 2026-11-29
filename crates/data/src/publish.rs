@@ -173,19 +173,21 @@ impl Original {
         let dbf = read(&dbf_path)?.ok_or_else(|| missing("dbf"))?;
         let shx = read(&path.with_extension("shx"))?;
         let prj = read(&path.with_extension("prj"))?;
-        let mut cpg = None;
-        for ext in crate::dbf::CPG_SPELLINGS {
-            let p = path.with_extension(ext);
-            if let Some(bytes) = read(&p)? {
-                cpg = Some((p, bytes));
-                break;
-            }
-        }
-        let cst = if crate::dbf::sidecar_encoding(cpg.as_ref().map(|(_, b)| b.as_slice())).is_none() {
-            crate::dbf::try_read_code_page(path, crate::dbf::CST_SPELLINGS)?
-        } else {
-            None
-        };
+        let (cpg, cst) = crate::dbf::read_sidecar_files(path)?;
+        let cpg = cpg
+            .map(|d| match d.error {
+                Some(e) => Err(DataError::Io(e)),
+                None => {
+                    let bytes = d.bytes.unwrap_or_default();
+                    let max = crate::io::max_bytes();
+                    if bytes.len() > crate::dbf::MAX_CODE_PAGE_BYTES && std::fs::metadata(&d.path)?.len() > max {
+                        return Err(DataError::Format(crate::io::shapefile_size_error(&d.path.to_string_lossy(), max)));
+                    }
+                    Ok((d.path, bytes))
+                }
+            })
+            .transpose()?;
+        let cst = cst.map(|d| d.bytes.unwrap_or_default());
         Ok(Original { shp, shx, dbf, dbf_path, prj, cpg, cst })
     }
 
@@ -223,10 +225,14 @@ pub fn shapefile(ds: &Dataset, path: &Path, synced: &Synced) -> Result<Published
     let _lock = source_lock(path)?;
     let unchanged = |when: &str| -> Result<()> {
         refuse_link(path, path)?;
-        for ext in ["shx", "dbf", "prj"].into_iter().chain(crate::dbf::CPG_SPELLINGS).chain(crate::dbf::CST_SPELLINGS) {
+        for ext in ["shx", "dbf", "prj"] {
             refuse_link(path, &path.with_extension(ext))?;
         }
         refuse_link(path, &crate::io::dbf_sidecar(path))?;
+        for declaration in crate::dbf::declaration_paths(path).filter(|p| p.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("cpg")))
+        {
+            refuse_link(path, &declaration)?;
+        }
         let changed = synced.files.changed(path)?;
         if changed.is_empty() {
             return Ok(());
@@ -250,13 +256,21 @@ pub fn shapefile(ds: &Dataset, path: &Path, synced: &Synced) -> Result<Published
             format!("{} of its records are marked deleted, and writing it again would remove them from the file", table.deleted),
         ));
     }
-    let mut encoding_notes = crate::loss::Notes::new();
     let ldid = original.dbf.get(29).copied().unwrap_or(0);
-    let (encoding, publishable) =
-        crate::dbf::encoding(original.cpg.as_ref().map(|(_, b)| b.as_slice()), original.cst.as_deref(), ldid, &mut encoding_notes);
-    if !publishable {
-        let reason = encoding_notes.first().map_or("unsupported code page", crate::loss::Note::as_str);
+    let choice = crate::dbf::encoding(
+        original.cpg.as_ref().map(|(_, b)| b.as_slice()),
+        original.cst.as_deref(),
+        ldid,
+        &mut crate::loss::Notes::new(),
+    );
+    if let Some(reason) = choice.refusal {
         return Err(refused(path, format!("{reason}, so its text can't be written in its own code page")));
+    }
+    let encoding = choice.encoding;
+    if choice.check_utf8
+        && let Some(note) = crate::dbf::utf8_under_cst(&original.dbf).notice(&encoding)
+    {
+        return Err(refused(path, format!("{}; verify and correct the encoding declaration, then add the file again", note.as_str())));
     }
     let style = DbfStyle { encoding, ldid, columns: table.columns.clone() };
 
@@ -1537,26 +1551,247 @@ mod tests {
         assert!(e.contains("unsupported or empty .cst") && e.contains("nothing was written"), "{e}");
         assert_eq!(std::fs::read(&dbf_path).unwrap(), dbf);
         assert_eq!(std::fs::read(&cst).unwrap(), b"not-a-code-page");
+    }
 
-        dbf[29] = 0xF0; // UTF-8 in the header must lose to a usable .cst.
-        std::fs::write(&dbf_path, &dbf).unwrap();
+    /// Optional non-files cannot block any disk reader or hide a valid spelling.
+    #[cfg(unix)]
+    #[test]
+    fn cst_non_files_do_not_block_or_hide_regular_declarations() {
+        use rustix::fs::{CWD, Mode, mkfifoat};
+        let dir = tempfile::tempdir().unwrap();
+        let (send, recv) = std::sync::mpsc::channel();
+        let worker = std::thread::Builder::new()
+            .spawn(move || {
+                let path = dir.path().join("parcels.shp");
+                crate::io::write_path(&parcels(), &path).unwrap();
+                let cpg = path.with_extension("cpg");
+                let dbf = path.with_extension("dbf");
+                let cst = path.with_extension("cst");
+                let pipe = dir.path().join("pipe");
+                mkfifoat(CWD, &pipe, Mode::RUSR | Mode::WUSR).unwrap();
+                for linked in [false, true] {
+                    if linked {
+                        std::os::unix::fs::symlink(&pipe, &cst).unwrap();
+                    } else {
+                        mkfifoat(CWD, &cst, Mode::RUSR | Mode::WUSR).unwrap();
+                    }
+                    let (mut ds, sync) = read(&path);
+                    ds.features.set_value(0, 0, Value::Text("Café".into())).unwrap();
+                    shapefile(&ds, &path, &sync).unwrap();
+                    assert!(sync.files.files.iter().all(|(name, _)| !name.ends_with(".cst")));
+                    std::fs::remove_file(&cpg).unwrap();
+                    let (_, report) = crate::io::read_path(&path).unwrap();
+                    assert_eq!(report.messages.iter().filter(|m| m.contains("unsupported or empty .cst")).count(), 1);
+                    crate::source::open_path(&path, None).unwrap();
+                    crate::io::read_path(&dbf).unwrap();
+                    std::fs::remove_file(&cst).unwrap();
+                    std::fs::write(&cpg, "UTF-8").unwrap();
+                }
+                std::fs::remove_file(cpg).unwrap();
+                std::fs::create_dir(&cst).unwrap();
+                let label = dir.path().join("label");
+                std::fs::write(&label, "UTF-8").unwrap();
+                // Case-insensitive file systems have one spelling per stem.
+                if !path.with_extension("CST").exists() {
+                    std::os::unix::fs::symlink(&label, path.with_extension("CST")).unwrap();
+                    let (mut ds, sync) = read(&path);
+                    ds.features.set_value(0, 0, Value::Text("Zoë".into())).unwrap();
+                    shapefile(&ds, &path, &sync).unwrap();
+                    assert!(path.with_extension("CST").is_symlink());
+                    assert_eq!(std::fs::read(&label).unwrap(), b"UTF-8");
+                }
+                send.send(()).unwrap();
+            })
+            .unwrap();
+        // test-wait: a regression must fail promptly even if the reader blocks opening a FIFO.
+        recv.recv_timeout(std::time::Duration::from_secs(5)).unwrap();
+        worker.join().unwrap();
+    }
+
+    /// The shared reader also skips special files at mixed-case .cpg paths. Publish
+    /// refuses a .cpg it cannot preserve without opening a FIFO, socket or device.
+    #[cfg(unix)]
+    #[test]
+    fn cst_read_falls_back_past_non_regular_cpg() {
+        use rustix::fs::{CWD, Mode, mkfifoat};
+        let dir = tempfile::tempdir().unwrap();
+        let (send, recv) = std::sync::mpsc::channel();
+        let worker = std::thread::Builder::new()
+            .spawn(move || {
+                let path = dir.path().join("parcels.shp");
+                crate::io::write_path(&parcels(), &path).unwrap();
+                std::fs::remove_file(path.with_extension("cpg")).unwrap();
+                std::fs::write(path.with_extension("cst"), "ISO-8859-1").unwrap();
+                for (ext, kind) in [("CpG", "pipe"), ("cPG", "socket"), ("CPg", "device")] {
+                    let cpg = path.with_extension(ext);
+                    match kind {
+                        "pipe" => mkfifoat(CWD, &cpg, Mode::RUSR | Mode::WUSR).unwrap(),
+                        "socket" => drop(std::os::unix::net::UnixListener::bind(&cpg).unwrap()),
+                        _ => std::os::unix::fs::symlink("/dev/zero", &cpg).unwrap(),
+                    }
+                    let (_, report) = crate::io::read_path(&path).unwrap();
+                    assert!(report.messages.iter().any(|m| m.contains("code page taken from the .cst")), "{:?}", report.messages);
+                    crate::source::open_path(&path, None).unwrap();
+                    crate::io::read_path(&path.with_extension("dbf")).unwrap();
+                    let (mut ds, sync) = read(&path);
+                    ds.features.set_value(0, 0, Value::Text("Café".into())).unwrap();
+                    let before = std::fs::read(path.with_extension("dbf")).unwrap();
+                    let e = shapefile(&ds, &path, &sync).err().expect("an unusable .cpg must prevent Publish").to_string();
+                    assert!(
+                        e.contains("nothing was written") && (e.contains(".cpg is unsupported or empty") || e.contains("symbolic link")),
+                        "{e}"
+                    );
+                    assert_eq!(std::fs::read(path.with_extension("dbf")).unwrap(), before);
+                    std::fs::remove_file(cpg).unwrap();
+                }
+                send.send(()).unwrap();
+            })
+            .unwrap();
+        // test-wait: the previous .cpg open could block on a pipe.
+        recv.recv_timeout(std::time::Duration::from_secs(5)).unwrap();
+        worker.join().unwrap();
+    }
+
+    /// An unusable .cpg continues to prevent publishing, even with a usable .cst and any LDID.
+    #[test]
+    fn cst_does_not_make_an_unusable_cpg_writable() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("parcels.shp");
+        crate::io::write_path(&parcels(), &path).unwrap();
+        let dbf_path = path.with_extension("dbf");
+        let mut dbf = std::fs::read(&dbf_path).unwrap();
+        std::fs::write(path.with_extension("cst"), "ISO-8859-1").unwrap();
+
+        for cpg in ["BIG5-UAO", "", "cp863"] {
+            std::fs::write(path.with_extension("cpg"), cpg).unwrap();
+            for ldid in [0, 0x57, 0x6c] {
+                dbf[29] = ldid;
+                std::fs::write(&dbf_path, &dbf).unwrap();
+                let (mut ds, sync) = read(&path);
+                ds.features.set_value(0, 0, Value::Text("Café".into())).unwrap();
+                let error = shapefile(&ds, &path, &sync).err().expect("Publish must refuse an unusable .cpg");
+                assert!(error.to_string().contains(".cpg is unsupported or empty"), "{error}");
+                assert_eq!(std::fs::read(&dbf_path).unwrap(), dbf);
+            }
+        }
+    }
+
+    /// Two resolving, disagreeing LDIDs are loss notices and refuse Publish. A usable .cpg
+    /// has priority, and an equivalent LDID preserves the informational .cst notice.
+    #[test]
+    fn cst_disagreements_are_reported_and_refuse_publish() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("parcels.shp");
+        crate::io::write_path(&parcels(), &path).unwrap();
+        let cpg = path.with_extension("cpg");
+        std::fs::remove_file(&cpg).unwrap();
+        let cst = path.with_extension("cst");
         std::fs::write(&cst, "ISO-8859-1").unwrap();
-        std::fs::write(&cpg, "not-a-code-page").unwrap();
-        let (read, report) = crate::io::read_path(&path).unwrap();
-        assert_eq!(read.features[0].attrs[0], Value::Text("Café".into()));
-        assert!(report.messages.iter().any(|m| m.contains("unsupported or empty .cpg")), "{:?}", report.messages);
-        assert!(report.messages.iter().any(|m| m.loss.is_none() && m.contains("code page taken from the .cst")), "{:?}", report.messages);
-
+        let dbf_path = path.with_extension("dbf");
+        let mut dbf = std::fs::read(&dbf_path).unwrap();
+        for (ldid, other) in [(0xF0, "UTF-8"), (0xC9, "windows-1251"), (0x57, "windows-1252")] {
+            dbf[29] = ldid;
+            std::fs::write(&dbf_path, &dbf).unwrap();
+            let (_, whole) = crate::io::read_path(&path).unwrap();
+            let source = crate::source::open_path(&path, None).unwrap();
+            let (_, streamed) = crate::source::materialize(source.as_ref()).unwrap();
+            for notes in [whole.messages, streamed.messages] {
+                let declaration = notes.iter().find(|m| m.contains("code page taken from the .cst")).unwrap();
+                assert!(declaration.contains("ISO-8859-1") && declaration.contains("windows-1252"), "{}", declaration.as_str());
+                if ldid == 0x57 {
+                    assert_eq!(declaration.loss, None);
+                } else {
+                    assert_eq!(declaration.loss, Some(crate::loss::LossCode::ChangedEncoding));
+                    assert!(declaration.contains("1 encoding conflict") && declaration.contains(other), "{}", declaration.as_str());
+                }
+            }
+            if ldid != 0x57 {
+                let (mut ds, sync) = read(&path);
+                ds.features.set_value(0, 0, Value::Text("Café".into())).unwrap();
+                let error = shapefile(&ds, &path, &sync).err().expect("Publish must refuse a conflicting LDID");
+                assert!(error.to_string().contains(other), "{error}");
+            }
+        }
         std::fs::write(&cpg, "UTF-8").unwrap();
         let (_, report) = crate::io::read_path(&path).unwrap();
-        assert!(invalid_text(&report.messages), "{:?}", report.messages);
         assert!(!report.messages.iter().any(|m| m.contains("code page taken from the .cst")), "{:?}", report.messages);
+    }
 
-        std::fs::remove_file(&cpg).unwrap();
-        std::fs::write(&cst, "UTF-8").unwrap();
-        let (_, report) = crate::io::read_path(&path).unwrap();
-        assert!(report.messages.iter().any(|m| m.loss.is_none() && m.contains("code page taken from the .cst")), "{:?}", report.messages);
-        assert!(invalid_text(&report.messages), "{:?}", report.messages);
+    /// Older writers could leave valid non-ASCII UTF-8 bytes beside a single-byte .cst.
+    #[test]
+    fn cst_warns_when_all_inspected_text_is_utf8() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("parcels.shp");
+        crate::io::write_path(&parcels(), &path).unwrap();
+        std::fs::remove_file(path.with_extension("cpg")).unwrap();
+        std::fs::write(path.with_extension("cst"), "ISO-8859-1").unwrap();
+        let dbf_path = path.with_extension("dbf");
+        let mut dbf = std::fs::read(&dbf_path).unwrap();
+        dbf[29] = 0;
+        let owner = dbf.windows(5).position(|b| b == b"Smith").unwrap();
+        for (text, suspicious) in [(b"Caf\xc3\xa9", true), (b"Mu\xf1oz", false)] {
+            dbf[owner..owner + 5].copy_from_slice(text);
+            std::fs::write(&dbf_path, &dbf).unwrap();
+            let (_, whole) = crate::io::read_path(&path).unwrap();
+            let source = crate::source::open_path(&path, None).unwrap();
+            let (_, streamed) = crate::source::materialize(source.as_ref()).unwrap();
+            for messages in [whole.messages, streamed.messages] {
+                let notes: Vec<_> = messages.iter().filter(|m| m.contains("all text inspected is valid UTF-8")).collect();
+                assert_eq!(notes.len(), usize::from(suspicious), "{messages:?}");
+                if suspicious {
+                    assert!(notes[0].contains("1 non-ASCII") && notes[0].loss == Some(crate::loss::LossCode::ChangedEncoding));
+                }
+            }
+            let (mut ds, sync) = read(&path);
+            ds.features.set_value(0, 0, Value::Text("Café".into())).unwrap();
+            if suspicious {
+                let error = shapefile(&ds, &path, &sync).err().expect("Publish must refuse suspicious UTF-8");
+                assert!(error.to_string().contains("all text inspected is valid UTF-8"), "{error}");
+            } else {
+                shapefile(&ds, &path, &sync).unwrap();
+            }
+        }
+    }
+
+    /// Corrupt or oversized ZIP declarations trigger fallback in their own layer only.
+    #[test]
+    fn bad_zip_cst_is_optional_and_its_members_are_read_per_stem() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("parcels.shp");
+        crate::io::write_path(&parcels(), &path).unwrap();
+        let mut files = Vec::new();
+        for stem in ["a", "b"] {
+            for ext in ["shp", "shx", "dbf", "prj"] {
+                files.push((format!("{stem}.{ext}"), std::fs::read(path.with_extension(ext)).unwrap()));
+            }
+        }
+        files.push(("b.cpg".into(), b"UTF-8".to_vec()));
+        files.push(("b.cst".into(), b"ISO-8859-1".to_vec()));
+        for corruption in ["encrypted", "checksum", "compression", "oversized"] {
+            let label = if corruption == "oversized" { vec![b'X'; crate::dbf::MAX_CODE_PAGE_BYTES + 2] } else { b"ISO-8859-1".to_vec() };
+            files.push(("a.cst".into(), label));
+            let mut zip = crate::zip::write(&files).unwrap();
+            files.pop();
+            let mut at = u32::from_le_bytes(zip[zip.len() - 6..zip.len() - 2].try_into().unwrap()) as usize;
+            for _ in &files {
+                if &zip[at + 46..at + 51] == b"b.cst" {
+                    // The .cpg makes even an encrypted .cst irrelevant to this member.
+                    zip[at + 8] |= 1;
+                }
+                at += 46 + u16::from_le_bytes(zip[at + 28..at + 30].try_into().unwrap()) as usize;
+            }
+            assert_eq!(&zip[at + 46..at + 51], b"a.cst");
+            match corruption {
+                "encrypted" => zip[at + 8] |= 1,
+                "checksum" => zip[at + 16] ^= 1,
+                "compression" => zip[at + 10] = 12,
+                _ => {}
+            }
+            let layers = crate::io::read_zip("parts.zip", &zip).unwrap();
+            assert_eq!(layers.len(), 2);
+            assert_eq!(layers[0].1.messages.iter().filter(|m| m.contains("unsupported or empty .cst")).count(), 1, "{corruption}");
+            assert!(!layers[1].1.messages.iter().any(|m| m.contains(".cst")), "{corruption}");
+        }
     }
 
     /// What a read loses is refused before the edits are: text a read trims, a feature without a

@@ -5,8 +5,8 @@
 use serde::{Deserialize, Serialize};
 
 /// The files of a source as they were at a moment: each one's name, size and SHA-256 hash, and
-/// the files that weren't there. A Shapefile is its `.shp`, `.shx`, `.dbf`, `.prj`, `.cpg` and `.cst`
-/// (the ones its reader opens); a GeoJSON file is itself. Only the contents count: a file
+/// the files that weren't there. A Shapefile includes its `.shp`, `.shx`, `.dbf`, `.prj`, and its
+/// active code-page declarations (a usable `.cpg` makes `.cst` irrelevant); a GeoJSON file is itself. Only the contents count: a file
 /// copied, touched or moved to another disk with the same bytes is the same file.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FileSync {
@@ -177,23 +177,113 @@ mod native {
     use crate::{DataError, Result};
     use std::path::{Path, PathBuf};
 
-    /// The files of the source at `path`, each as a name beside it and its path: for a
-    /// Shapefile the companions its reader opens (the `.cpg` in whichever case is there, else
-    /// `.cpg`, plus its `.cst` when present), otherwise the file alone.
+    /// The regular source parts, excluding declarations whose contents and sizes are bounded.
     fn parts(path: &Path) -> Vec<(String, PathBuf)> {
         let mut paths = vec![path.to_path_buf()];
-        if path.extension().and_then(|e| e.to_str()).is_some_and(|e| e.eq_ignore_ascii_case("shp")) {
-            // The table in whichever case the reader finds it.
+        if has_extension(path, "shp") {
             paths.extend([path.with_extension("shx"), crate::io::dbf_sidecar(path), path.with_extension("prj")]);
-            let cpg = crate::dbf::CPG_SPELLINGS
-                .iter()
-                .map(|e| path.with_extension(e))
-                .find(|p| p.is_file())
-                .unwrap_or_else(|| path.with_extension("cpg"));
-            paths.push(cpg);
-            paths.extend(crate::dbf::CST_SPELLINGS.into_iter().map(|e| path.with_extension(e)).find(|p| p.is_file()));
         }
-        paths.into_iter().map(|p| (p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default(), p)).collect()
+        paths.into_iter().map(|p| (name(&p), p)).collect()
+    }
+
+    fn name(path: &Path) -> String {
+        path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()
+    }
+
+    fn has_extension(path: &Path, ext: &str) -> bool {
+        path.extension().is_some_and(|e| e.eq_ignore_ascii_case(ext))
+    }
+
+    struct Declarations {
+        files: Vec<(String, Option<FileStamp>)>,
+        exclude_cst: bool,
+        cpg_error: Option<DataError>,
+    }
+
+    /// Uses the decoder's selected paths. A .cst that cannot be fully inspected has no
+    /// content stamp. Retains the existing whole-file stamp for an oversized regular .cpg.
+    fn declarations(path: &Path, hash: bool) -> Result<Declarations> {
+        let mut files = Vec::new();
+        if !has_extension(path, "shp") {
+            return Ok(Declarations { files, exclude_cst: false, cpg_error: None });
+        }
+        let (cpg, cst) = if hash { crate::dbf::read_sidecar_files(path)? } else { crate::dbf::read_sidecar_files_now(path)? };
+        let exclude_cst = crate::dbf::sidecar_encoding(cpg.as_ref().map(crate::dbf::Declaration::bytes)).is_some()
+            || (!hash && cpg.as_ref().is_some_and(crate::dbf::Declaration::leased));
+        let mut cpg_error = None;
+        let (cpg_name, cpg_stamp) = match cpg {
+            None => (name(&path.with_extension("cpg")), None),
+            Some(declaration) => {
+                cpg_error = declaration.error.map(DataError::from);
+                let stamp = match declaration.bytes {
+                    _ if !hash => size_stamp(&declaration.path),
+                    Some(bytes) if bytes.len() <= crate::dbf::MAX_CODE_PAGE_BYTES => Some(stamp_bytes(&bytes)),
+                    Some(_) => match stamp_large_cpg(&declaration.path) {
+                        Ok(stamp) => stamp,
+                        Err(DataError::Cancelled) => return Err(DataError::Cancelled),
+                        Err(e) => {
+                            cpg_error = Some(e);
+                            None
+                        }
+                    },
+                    None => None,
+                };
+                (name(&declaration.path), stamp)
+            }
+        };
+        files.push((cpg_name, cpg_stamp));
+        if let Some(cst) = cst {
+            let stamp = if hash {
+                cst.bytes.filter(|b| b.len() <= crate::dbf::MAX_CODE_PAGE_BYTES).map(|b| stamp_bytes(&b))
+            } else {
+                size_stamp(&cst.path).filter(|s| s.len <= crate::dbf::MAX_CODE_PAGE_BYTES as u64)
+            };
+            files.push((name(&cst.path), stamp));
+        }
+        Ok(Declarations { files, exclude_cst, cpg_error })
+    }
+
+    /// Sync keeps checking changes to a regular .cpg even if the decoder refuses its size.
+    fn stamp_large_cpg(path: &Path) -> Result<Option<FileStamp>> {
+        let Some(file) = crate::dbf::open_with_lease_retry(path, true)? else {
+            return Ok(None);
+        };
+        let len = file.metadata()?.len();
+        Ok(Some(FileStamp { len, sha256: hash_file(path, file)? }))
+    }
+
+    /// A watch uses only the length for comparison, with metadata errors treated as absence.
+    fn size_stamp(path: &Path) -> Option<FileStamp> {
+        len(path).ok().flatten().map(|len| FileStamp { len, sha256: String::new() })
+    }
+
+    fn stamp_bytes(bytes: &[u8]) -> FileStamp {
+        use sha2::Digest;
+        FileStamp { len: bytes.len() as u64, sha256: sha2::Sha256::digest(bytes).iter().map(|b| format!("{b:02x}")).collect() }
+    }
+
+    /// Keeps an absent declaration out of the change list unless this record held its bytes.
+    /// Older records may include an unused .cst. It drops out of comparisons with a usable .cpg.
+    fn declaration_changes(before: &FileSync, now: &Declarations, same: impl Fn(&FileStamp, &FileStamp) -> bool) -> Vec<String> {
+        let find = |name, files: &[(String, Option<FileStamp>)]| files.iter().find(|(n, _)| n == name).and_then(|(_, stamp)| stamp.clone());
+        let mut changed = Vec::new();
+        for (name, stamp) in &now.files {
+            if let Some(stamp) = stamp
+                && find(name, &before.files).is_none_or(|old| !same(&old, stamp))
+            {
+                changed.push(name.clone());
+            }
+        }
+        for (name, stamp) in &before.files {
+            let part = Path::new(name);
+            if (has_extension(part, "cpg") || (has_extension(part, "cst") && !now.exclude_cst))
+                && stamp.is_some()
+                && find(name, &now.files).is_none()
+            {
+                changed.push(name.clone());
+            }
+        }
+        changed
     }
 
     /// The file's size, or `None` when it isn't there.
@@ -206,22 +296,16 @@ mod native {
         }
     }
 
-    /// The SHA-256 of the file's bytes, read a block at a time, each counted as progress
-    /// ([`crate::progress`]) and stopping once the run is cancelled. An oversized .cst
-    /// leaves the source without a sync record, so it can't be published.
+    /// The SHA-256 of an ordinary source part, counted as progress and cancellable by block.
     fn sha256(path: &Path) -> Result<String> {
+        hash_file(path, crate::provenance::open(path)?)
+    }
+
+    /// Hashes the already opened file, including code pages opened with safe flags.
+    fn hash_file(path: &Path, mut file: std::fs::File) -> Result<String> {
         use sha2::Digest;
         use std::io::Read;
-        let file = crate::provenance::open(path)?;
         let metadata = file.metadata().ok();
-        let cst = path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("cst"));
-        let limit = crate::dbf::MAX_CODE_PAGE_BYTES as u64;
-        let too_large = || DataError::Format(format!("{} is too large to record for Publish to Source", path.display()));
-        if cst && metadata.as_ref().is_some_and(|m| m.len() > limit) {
-            return Err(too_large());
-        }
-        // Bound the hash even if the declaration grows after the metadata check.
-        let mut file = file.take(if cst { limit + 1 } else { u64::MAX });
         let mut hasher = sha2::Sha256::new();
         let mut buf = vec![0u8; 1 << 16];
         loop {
@@ -231,9 +315,6 @@ mod native {
             }
             hasher.update(buf.get(..n).unwrap_or_default());
             crate::progress::step(n)?;
-        }
-        if cst && file.limit() == 0 {
-            return Err(too_large());
         }
         let hash: String = hasher.finalize().iter().map(|b| format!("{b:02x}")).collect();
         crate::provenance::hashed(path, metadata.as_ref(), hash.clone());
@@ -248,6 +329,10 @@ mod native {
     impl FileSync {
         /// The files of the source at `path` as they are now, each read whole to hash it.
         pub fn read(path: &Path) -> Result<FileSync> {
+            let declarations = declarations(path, true)?;
+            if let Some(error) = declarations.cpg_error {
+                return Err(error);
+            }
             let parts = parts(path);
             let total = parts.iter().filter_map(|(_, p)| std::fs::metadata(p).ok()).map(|m| m.len()).sum();
             crate::progress::begin(count(total));
@@ -259,6 +344,7 @@ mod native {
                 };
                 files.push((name, stamp));
             }
+            files.extend(declarations.files);
             Ok(FileSync { files })
         }
 
@@ -266,20 +352,21 @@ mod native {
         /// the bytes written to it) by those bytes, so a write made since by someone else isn't
         /// taken for this one; any other part as it is on the disk.
         pub fn of_written(path: &Path, written: &[(PathBuf, Vec<u8>)]) -> Result<FileSync> {
-            use sha2::Digest;
             let mut files = Vec::new();
             for (name, p) in parts(path) {
                 let stamp = match written.iter().find(|(w, _)| *w == p) {
-                    Some((_, bytes)) => Some(FileStamp {
-                        len: bytes.len() as u64,
-                        sha256: sha2::Sha256::digest(bytes).iter().map(|b| format!("{b:02x}")).collect(),
-                    }),
+                    Some((_, bytes)) => Some(stamp_bytes(bytes)),
                     None => match len(&p)? {
                         None => None,
                         Some(len) => Some(FileStamp { len, sha256: sha256(&p)? }),
                     },
                 };
                 files.push((name, stamp));
+            }
+            if let Some((p, bytes)) = written.iter().find(|(p, _)| has_extension(p, "cpg")) {
+                files.push((name(p), Some(stamp_bytes(bytes))));
+            } else {
+                files.extend(declarations(path, true)?.files);
             }
             Ok(FileSync { files })
         }
@@ -309,9 +396,8 @@ mod native {
         /// thread does it on a thread of its own. Errs only when the run is cancelled.
         pub fn changed(&self, path: &Path) -> Result<Vec<String>> {
             let now = parts(path);
-            let mut changed = Vec::new();
-            // Files there now that the record lacks (an added encoding declaration); not the
-            // `.cpg` name `parts` falls back to when there is none.
+            let mut changed =
+                if has_extension(path, "shp") { declaration_changes(self, &declarations(path, true)?, |a, b| a == b) } else { Vec::new() };
             for (name, p) in &now {
                 if !self.files.iter().any(|(n, _)| n == name) && p.exists() {
                     changed.push(name.clone());
@@ -320,6 +406,9 @@ mod native {
             let total = self.files.iter().filter_map(|(_, s)| s.as_ref()).map(|s| s.len).sum();
             crate::progress::begin(count(total));
             for (name, was) in &self.files {
+                if has_extension(path, "shp") && (has_extension(Path::new(name), "cpg") || has_extension(Path::new(name), "cst")) {
+                    continue;
+                }
                 let Some((_, p)) = now.iter().find(|(n, _)| n == name) else {
                     // Out of the set now: changed if it held anything.
                     if was.is_some() {
@@ -344,13 +433,21 @@ mod native {
         }
 
         /// The names of the files that differ from this record by what metadata alone shows:
-        /// added, removed, or another length. Reads no file, so a change that keeps every length
-        /// isn't seen; [`FileSync::changed`] hashes them. An unreadable file counts as differing.
+        /// added, removed, or another length. A bounded, nonwaiting label read decides which
+        /// declaration applies. [`FileSync::changed`] also hashes the source data.
         pub fn resized(&self, path: &Path) -> Vec<String> {
             let now = parts(path);
             let mut differ: Vec<String> =
                 now.iter().filter(|(name, p)| !self.files.iter().any(|(n, _)| n == name) && p.exists()).map(|(n, _)| n.clone()).collect();
+            if has_extension(path, "shp")
+                && let Ok(declarations) = declarations(path, false)
+            {
+                differ.extend(declaration_changes(self, &declarations, |a, b| a.len == b.len));
+            }
             for (name, was) in &self.files {
+                if has_extension(path, "shp") && (has_extension(Path::new(name), "cpg") || has_extension(Path::new(name), "cst")) {
+                    continue;
+                }
                 let is = now.iter().find(|(n, _)| n == name).map(|(_, p)| len(p));
                 let same = match (was, is) {
                     (None, None | Some(Ok(None))) => true,
@@ -400,9 +497,9 @@ mod tests {
         assert!(sync.changed(&path).unwrap().is_empty());
     }
 
-    /// Reading still runs with an oversized declaration, but there is no publish baseline.
+    /// The optional declaration cannot take the whole layer's sync record with it.
     #[test]
-    fn an_oversized_cst_prevents_recording_a_publish_baseline() {
+    fn an_oversized_cst_has_no_stamp_and_is_ignored_with_a_usable_cpg() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("a.shp");
         let cst = path.with_extension("CsT");
@@ -412,10 +509,18 @@ mod tests {
         std::fs::File::options().write(true).open(&cst).unwrap().set_len(crate::dbf::MAX_CODE_PAGE_BYTES as u64 + 1).unwrap();
         let (read, sync) = FileSync::around(&path, || std::fs::read_to_string(&path)).unwrap();
         assert_eq!(read.unwrap(), "shp");
-        assert!(sync.is_none());
+        let sync = sync.unwrap();
+        assert!(sync.files.iter().any(|(n, s)| n.eq_ignore_ascii_case("a.CsT") && s.is_none()));
         let changed = record.changed(&path).unwrap();
         assert_eq!(changed.len(), 1);
         assert!(changed[0].eq_ignore_ascii_case("a.cst"), "{changed:?}");
+
+        std::fs::write(path.with_extension("cpg"), "1252").unwrap();
+        let with_cpg = FileSync::read(&path).unwrap();
+        assert!(with_cpg.files.iter().all(|(n, _)| !n.eq_ignore_ascii_case("a.CsT")));
+        std::fs::write(cst, "UTF-8").unwrap();
+        assert!(with_cpg.changed(&path).unwrap().is_empty());
+        assert!(with_cpg.resized(&path).is_empty());
     }
 
     #[test]

@@ -1,5 +1,7 @@
 //! Shared Shapefile character encoding selection for whole-file and streamed reads.
 
+use std::path::{Path, PathBuf};
+
 use encoding_rs as rs;
 use shapefile::dbase::{CodePageMark, UnicodeLossy, encoding::DynEncoding};
 
@@ -28,7 +30,7 @@ impl DbfEncoding {
     }
 
     /// Whether `text` holds bytes this encoding can't read. Its decoder puts U+FFFD in place of
-    /// them without a word, so the read counts them itself ([`not_utf8`]). It asks the decoder
+    /// them without a word, so the read counts them itself ([`text_notices`]). It asks the decoder
     /// `dbase` calls, so a count is of the values that were replaced. A DOS page gives every
     /// byte a character, so nothing is.
     pub(crate) fn malformed(&self, text: &[u8]) -> bool {
@@ -43,8 +45,23 @@ impl DbfEncoding {
     pub(crate) fn name(&self) -> &'static str {
         match self {
             Self::Standard(encoding) => encoding.name(),
-            Self::Oem(_) => "a DOS code page",
+            Self::Oem(mark) => match mark {
+                CodePageMark::CP437 => "DOS 437",
+                CodePageMark::CP850 => "DOS 850",
+                CodePageMark::CP852 => "DOS 852",
+                CodePageMark::CP861 => "DOS 861",
+                CodePageMark::CP865 => "DOS 865",
+                _ => "a DOS code page",
+            },
             Self::Utf8 => "UTF-8",
+        }
+    }
+
+    fn is_single_byte(&self) -> bool {
+        match self {
+            Self::Standard(encoding) => encoding.is_single_byte(),
+            Self::Oem(_) => true,
+            Self::Utf8 => false,
         }
     }
 
@@ -141,61 +158,92 @@ fn ldid_code_page(ldid: u8) -> Option<u16> {
     })
 }
 
-/// Reads the first usable declaration in order. The flag says whether Publish to Source can
-/// write with the same selection, subject to its separate round-trip checks.
-pub(crate) fn encoding(cpg: Option<&[u8]>, cst: Option<&[u8]>, ldid: u8, notes: &mut crate::loss::Notes) -> (DbfEncoding, bool) {
-    if let Some(encoding) = sidecar_encoding(cpg) {
-        return (encoding, true);
-    }
-    if let Some(encoding) = sidecar_encoding(cst) {
-        if cpg.is_some() {
-            notes.push("Shapefile: unsupported or empty .cpg");
+/// The decoder selected for a table and the checks that its declaration requires.
+pub(crate) struct EncodingChoice {
+    pub encoding: DbfEncoding,
+    /// Why a write that keeps the original declarations would be unsafe.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub refusal: Option<String>,
+    /// A single-byte .cst may conceal UTF-8 text left by a writer that ignored it.
+    pub check_utf8: bool,
+}
+
+impl EncodingChoice {
+    fn new(encoding: DbfEncoding, check_utf8: bool, _refusal: Option<String>) -> Self {
+        Self {
+            encoding,
+            check_utf8,
+            #[cfg(not(target_arch = "wasm32"))]
+            refusal: _refusal,
         }
-        // A .cst is a convention and can name the wrong encoding. A single-byte code page
-        // can decode any byte, so the note is the only sign of which declaration was used.
-        notes.push(format!("Shapefile: code page taken from the .cst ({})", encoding.name()));
-        return (encoding, true);
+    }
+}
+
+/// Selects the first usable declaration, with the tradeoffs of the .cst fallback
+/// reported here so whole-file and in-place reads use the same precedence.
+pub(crate) fn encoding(cpg: Option<&[u8]>, cst: Option<&[u8]>, ldid: u8, notes: &mut crate::loss::Notes) -> EncodingChoice {
+    use crate::loss::{LossCode, Note};
+
+    if let Some(encoding) = sidecar_encoding(cpg) {
+        return EncodingChoice::new(encoding, false, None);
     }
     let page = ldid_code_page(ldid);
     let resolved = page.and_then(DbfEncoding::from_number);
+    if let Some((label, encoding)) =
+        cst.and_then(sidecar_label).and_then(|label| DbfEncoding::from_name(label).map(|encoding| (label, encoding)))
+    {
+        let chosen = format!("Shapefile: code page taken from the .cst ({label:?}, read as {})", encoding.name());
+        let conflict = resolved.filter(|other| other.name() != encoding.name());
+        let refusal = if let Some(other) = conflict {
+            let message = format!("{chosen}; 1 encoding conflict with .dbf language driver 0x{ldid:02X} ({})", other.name());
+            notes.push(Note::loss(LossCode::ChangedEncoding, &message));
+            Some(format!("{message}; reconcile the .dbf and .cst encoding declarations, then add the file again"))
+        } else {
+            notes.push(chosen);
+            None
+        };
+        let refusal = if cpg.is_some() {
+            notes.push("Shapefile: unsupported or empty .cpg; using the .cst");
+            Some("its .cpg is unsupported or empty; repair or remove it, then add the file again".into())
+        } else {
+            refusal
+        };
+        let check_utf8 = encoding.is_single_byte();
+        return EncodingChoice::new(encoding, check_utf8, refusal);
+    }
     let unusable = match (cpg, cst) {
         (Some(_), Some(_)) => Some(".cpg and .cst"),
         (Some(_), None) => Some(".cpg"),
         (None, Some(_)) => Some(".cst"),
         (None, None) => None,
     };
-    if let Some(sidecars) = unusable {
-        let text = format!("Shapefile: unsupported or empty {sidecars}; using the .dbf code page, or UTF-8 if unavailable");
-        notes.push(if ldid == 0 {
-            crate::loss::Note::loss(crate::loss::LossCode::AssumedEncoding, text)
-        } else {
-            crate::loss::Note::plain(text)
-        });
-    }
-    // No language driver: UTF-8, as it always was, without a note.
-    if ldid == 0 {
-        return (DbfEncoding::Utf8, unusable.is_none());
-    }
-    if let Some(encoding) = resolved {
-        // Publish keeps the sidecars, so edited text must agree with their declaration.
-        return (encoding, unusable.is_none());
+    let refusal = unusable.map(|sidecars| {
+        let unreadable = if cst.is_some() { " (including unreadable declarations)" } else { "" };
+        let text = format!("Shapefile: unsupported or empty {sidecars}{unreadable}; using the .dbf code page, or UTF-8 if unavailable");
+        notes.push(if ldid == 0 { Note::loss(LossCode::AssumedEncoding, text) } else { Note::plain(text) });
+        format!("unsupported or empty {sidecars}; repair or remove the declaration, then add the file again")
+    });
+    if ldid == 0 || resolved.is_some() {
+        return EncodingChoice::new(resolved.unwrap_or(DbfEncoding::Utf8), false, refusal);
     }
     let named = page.map_or_else(String::new, |p| match page_name(p) {
         Some(name) => format!(" (code page {p}, {name})"),
         None => format!(" (code page {p})"),
     });
-    notes.push(crate::loss::Note::loss(
-        crate::loss::LossCode::AssumedEncoding,
-        format!("Shapefile: unsupported .dbf code page 0x{ldid:02X}{named}; using UTF-8"),
-    ));
-    (DbfEncoding::Utf8, false)
+    let message = format!("Shapefile: unsupported .dbf code page 0x{ldid:02X}{named}; using UTF-8");
+    notes.push(Note::loss(LossCode::AssumedEncoding, &message));
+    EncodingChoice::new(DbfEncoding::Utf8, false, refusal.or(Some(message)))
 }
 
 /// A label small enough to be a declaration, in one of the code pages a DBF can use.
 pub(crate) fn sidecar_encoding(bytes: Option<&[u8]>) -> Option<DbfEncoding> {
-    let bytes = bytes.filter(|b| b.len() <= MAX_CODE_PAGE_BYTES)?;
-    let label = std::str::from_utf8(bytes).ok()?.trim().trim_start_matches('\u{feff}').trim();
-    DbfEncoding::from_name(label)
+    DbfEncoding::from_name(sidecar_label(bytes?)?)
+}
+
+/// Decodes the bounded label itself without changing its spelling for diagnostics.
+fn sidecar_label(bytes: &[u8]) -> Option<&str> {
+    let bytes = (bytes.len() <= MAX_CODE_PAGE_BYTES).then_some(bytes)?;
+    Some(std::str::from_utf8(bytes).ok()?.trim().trim_start_matches('\u{feff}').trim())
 }
 
 /// The name of a code page a language driver may name and RustGIS can't decode, for the note.
@@ -228,7 +276,7 @@ pub(crate) fn cause(encoding: &str) -> String {
     }
 }
 
-/// What opening a `.dbf` says of its field names that aren't valid in its `encoding` ([`not_utf8`]),
+/// What opening a `.dbf` says of its field names that aren't valid in its `encoding` ([`text_notices`]),
 /// naming the first five by their column (from 1). `None` when there are none.
 pub(crate) fn not_utf8_names_note(columns: &[usize], encoding: &str) -> Option<crate::loss::Note> {
     let (what, label) = match columns.len() {
@@ -253,8 +301,57 @@ pub(crate) fn not_utf8_names_note(columns: &[usize], encoding: &str) -> Option<c
 /// character (`C`) column's, up to a NUL, in the rows the header counts that aren't marked deleted
 /// (a row the read then leaves out as unreadable is counted too). It doesn't look at Cancel: it is
 /// one pass over a file that is read whole, so of at most [`crate::io::max_bytes`].
-pub(crate) fn not_utf8(dbf: &[u8], encoding: &DbfEncoding) -> (Vec<usize>, Vec<usize>) {
-    let lossy = |text: &[u8]| encoding.malformed(text.split(|b| *b == 0).next().unwrap_or(&[]));
+pub(crate) fn text_notices(dbf: &[u8], encoding: &DbfEncoding, check_utf8: bool) -> (Vec<usize>, Vec<usize>, Option<crate::loss::Note>) {
+    let mut evidence = check_utf8.then(Utf8Evidence::default);
+    let (names, values) = inspect_text(dbf, |text| {
+        if let Some(evidence) = &mut evidence {
+            evidence.observe(text);
+        }
+        encoding.malformed(text)
+    });
+    (names, values, evidence.and_then(|evidence| evidence.notice(encoding)))
+}
+
+/// Counts suspicious UTF-8 text in a whole DBF, using the same byte ranges as its decoder.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn utf8_under_cst(dbf: &[u8]) -> Utf8Evidence {
+    let mut evidence = Utf8Evidence::default();
+    inspect_text(dbf, |text| {
+        evidence.observe(text);
+        false
+    });
+    evidence
+}
+
+/// Evidence that non-ASCII text already uses UTF-8, gathered without retaining the values.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct Utf8Evidence {
+    non_ascii: usize,
+    invalid: bool,
+}
+
+impl Utf8Evidence {
+    pub(crate) fn observe(&mut self, text: &[u8]) {
+        if !self.invalid && !text.is_ascii() {
+            self.non_ascii += 1;
+            self.invalid = std::str::from_utf8(text).is_err();
+        }
+    }
+
+    /// The count refers only to text visited by this read, which can be a streamed sample.
+    pub(crate) fn notice(self, encoding: &DbfEncoding) -> Option<crate::loss::Note> {
+        (!self.invalid && self.non_ascii > 0).then(|| {
+            crate::loss::Note::loss(
+                crate::loss::LossCode::ChangedEncoding,
+                format!("Shapefile: all text inspected is valid UTF-8, including {} non-ASCII field names or values; decoded with {} as declared by the .cst", self.non_ascii, encoding.name()),
+            )
+        })
+    }
+}
+
+/// Inspects the text bytes of every live DBF row and field name, before NUL padding.
+fn inspect_text(dbf: &[u8], mut inspect: impl FnMut(&[u8]) -> bool) -> (Vec<usize>, Vec<usize>) {
+    let mut lossy = |text: &[u8]| inspect(text.split(|b| *b == 0).next().unwrap_or(&[]));
     let header_len = usize::from(u16::from_le_bytes([dbf.get(8).copied().unwrap_or(0), dbf.get(9).copied().unwrap_or(0)]));
     let rows = dbf.get(4..8).and_then(|b| <[u8; 4]>::try_from(b).ok()).map_or(0, |b| u32::from_le_bytes(b) as usize);
     let mut names = Vec::new();
@@ -262,7 +359,7 @@ pub(crate) fn not_utf8(dbf: &[u8], encoding: &DbfEncoding) -> (Vec<usize>, Vec<u
     let mut columns = Vec::new();
     for start in (32..header_len.min(dbf.len())).step_by(32) {
         let Some(d) = dbf.get(start..start + 32).filter(|d| d.first() != Some(&0x0D)) else { break };
-        if d.get(..11).is_some_and(lossy) {
+        if d.get(..11).is_some_and(&mut lossy) {
             names.push(columns.len() + 1);
         }
         columns.push((usize::from(d.get(16).copied().unwrap_or(0)), d.get(11) == Some(&b'C')));
@@ -275,7 +372,7 @@ pub(crate) fn not_utf8(dbf: &[u8], encoding: &DbfEncoding) -> (Vec<usize>, Vec<u
         }
         let mut at = 1;
         for ((len, text), count) in columns.iter().zip(&mut values) {
-            if *text && row.get(at..at + len).is_some_and(lossy) {
+            if *text && row.get(at..at + len).is_some_and(&mut lossy) {
                 *count += 1;
             }
             at += len;
@@ -453,56 +550,171 @@ pub(crate) fn date(field: &[u8]) -> std::result::Result<Option<crate::date::Date
     crate::date::Date::from_ymd(digits(&[y0, y1, y2, y3])?, digits(&[m0, m1])?, digits(&[d0, d1])?).map(Some).ok_or(())
 }
 
-/// A code-page label should be a few bytes. Bound reads even for a hostile sidecar.
-fn read_code_page(path: &std::path::Path, spellings: [&str; 8], notes: &mut crate::loss::Notes) -> Option<Vec<u8>> {
-    match try_read_code_page(path, spellings) {
-        Ok(bytes) => bytes,
-        Err(e) => {
-            // The selection reports the fallback as it does for an unusable declaration.
-            notes.push(crate::loss::Note::plain(format!("could not read the .{} ({e})", spellings[0])));
-            Some(Vec::new())
-        }
+/// All case spellings, in lookup order, without scanning the directory.
+const CPG_SPELLINGS: [&str; 8] = ["cpg", "CPG", "Cpg", "cPg", "cpG", "CPg", "CpG", "cPG"];
+const CST_SPELLINGS: [&str; 8] = ["cst", "CST", "Cst", "cSt", "csT", "CSt", "CsT", "cST"];
+
+/// Possible code-page sidecars, first .cpg then .cst, beside a Shapefile or a standalone DBF.
+pub fn declaration_paths(path: &Path) -> impl Iterator<Item = PathBuf> + '_ {
+    CPG_SPELLINGS.into_iter().chain(CST_SPELLINGS).map(|ext| path.with_extension(ext))
+}
+
+/// A declaration and the exact path selected. Empty bytes represent an unreadable declaration,
+/// so callers can fall back with the same notice as for an empty file.
+pub(crate) struct Declaration {
+    pub path: PathBuf,
+    pub bytes: Option<Vec<u8>>,
+    pub error: Option<std::io::Error>,
+}
+
+impl Declaration {
+    pub(crate) fn bytes(&self) -> &[u8] {
+        self.bytes.as_deref().unwrap_or_default()
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn leased(&self) -> bool {
+        self.error.as_ref().is_some_and(|e| e.kind() == std::io::ErrorKind::WouldBlock)
     }
 }
 
-/// Every ASCII case of the extension, the conventional spellings first: tried in turn,
-/// without scanning a potentially large directory, and the first there wins.
-pub const CPG_SPELLINGS: [&str; 8] = ["cpg", "CPG", "Cpg", "cPg", "cpG", "CPg", "CpG", "cPG"];
-/// Every ASCII case of the `.cst` extension, in the order tried by the DBF reader.
-pub const CST_SPELLINGS: [&str; 8] = ["cst", "CST", "Cst", "cSt", "csT", "CSt", "CsT", "cST"];
-
-/// Reads at most one byte more than a label can hold, so oversized declarations stay unusable.
-pub(crate) fn try_read_code_page(path: &std::path::Path, spellings: [&str; 8]) -> std::io::Result<Option<Vec<u8>>> {
-    use std::io::Read;
-    for ext in spellings {
-        let part = path.with_extension(ext);
-        match crate::provenance::open(&part) {
-            Ok(file) => {
-                let mut bytes = Vec::new();
-                (&file).take(MAX_CODE_PAGE_BYTES as u64 + 1).read_to_end(&mut bytes)?;
-                if bytes.len() <= MAX_CODE_PAGE_BYTES {
-                    crate::provenance::buffer(&part, &file, &bytes);
-                }
-                return Ok(Some(bytes));
+/// Finds the first regular spelling. A non-file spelling cannot hide a later regular one.
+/// If no spelling works, remember the unusable declaration so the read can explain its fallback.
+/// A regular .cpg that failed to open or read keeps the same precedence and diagnostic as before.
+fn read_declaration(paths: impl Iterator<Item = PathBuf>, cpg: bool, wait: bool) -> crate::Result<Option<Declaration>> {
+    use crate::DataError;
+    use std::io::{self, Read};
+    let mut unusable = None;
+    for path in paths {
+        let opened = if wait { open_with_lease_retry(&path, cpg) } else { open_declaration(&path).map_err(DataError::from) };
+        let file = match opened {
+            Ok(Some(file)) => file,
+            Ok(None) => {
+                unusable.get_or_insert(Declaration { path, bytes: None, error: None });
+                continue;
             }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(e) => return Err(e),
+            Err(DataError::Io(e)) if e.kind() == io::ErrorKind::NotFound => continue,
+            Err(DataError::Io(error)) if cpg || error.kind() == io::ErrorKind::WouldBlock => {
+                return Ok(Some(Declaration { path, bytes: None, error: Some(error) }));
+            }
+            Err(DataError::Io(error)) => {
+                unusable.get_or_insert(Declaration { path, bytes: None, error: Some(error) });
+                continue;
+            }
+            Err(error) => return Err(error),
+        };
+        if cpg {
+            crate::provenance::opened(&path, &file);
         }
+        let mut bytes = Vec::new();
+        let declaration = match (&file).take(MAX_CODE_PAGE_BYTES as u64 + 1).read_to_end(&mut bytes) {
+            Ok(_) => Declaration { path, bytes: Some(bytes), error: None },
+            Err(error) => Declaration { path, bytes: None, error: Some(error) },
+        };
+        if let Some(bytes) = declaration.bytes.as_deref().filter(|b| b.len() <= MAX_CODE_PAGE_BYTES) {
+            crate::provenance::buffer(&declaration.path, &file, bytes);
+        }
+        return Ok(Some(declaration));
     }
-    Ok(None)
+    Ok(unusable)
 }
 
-/// Reads encoding sidecars beside a Shapefile or DBF. Only a missing or unusable .cpg needs
-/// the fallback .cst.
-pub(crate) fn read_sidecars(path: &std::path::Path, notes: &mut crate::loss::Notes) -> (Option<Vec<u8>>, Option<Vec<u8>>) {
-    let cpg = read_code_page(path, CPG_SPELLINGS, notes);
-    let cst = if sidecar_encoding(cpg.as_deref()).is_none() { read_code_page(path, CST_SPELLINGS, notes) } else { None };
-    (cpg, cst)
+/// A nonblocking regular-file open asks a lease holder to release its lease. Keep waiting
+/// for a .cpg, as an ordinary open does. An optional .cst gets only a short grace period.
+/// Each attempt uses the same safe open and checks Cancel before waiting again.
+pub(crate) fn open_with_lease_retry(path: &Path, _cpg: bool) -> crate::Result<Option<std::fs::File>> {
+    let first = open_declaration(path);
+    #[cfg(unix)]
+    {
+        use std::io::ErrorKind::WouldBlock;
+        use std::time::{Duration, Instant};
+        if first.as_ref().is_err_and(|error| error.kind() == WouldBlock) {
+            let until = Instant::now() + Duration::from_millis(200);
+            loop {
+                crate::progress::check()?;
+                let wait = if _cpg {
+                    Duration::from_millis(20)
+                } else {
+                    until.saturating_duration_since(Instant::now()).min(Duration::from_millis(20))
+                };
+                if wait.is_zero() {
+                    break;
+                }
+                std::thread::sleep(wait);
+                crate::progress::check()?;
+                let attempt = open_declaration(path);
+                if !attempt.as_ref().is_err_and(|error| error.kind() == WouldBlock) {
+                    return Ok(attempt?);
+                }
+            }
+        }
+    }
+    Ok(first?)
+}
+
+/// Opens a regular declaration only. On Unix, nonblocking open and a descriptor check cover
+/// a path swapped for a FIFO between the metadata check and the open.
+fn open_declaration(path: &Path) -> std::io::Result<Option<std::fs::File>> {
+    if !std::fs::metadata(path)?.is_file() {
+        return Ok(None);
+    }
+    #[cfg(unix)]
+    let file = {
+        use rustix::fs::{Mode, OFlags, open};
+        std::fs::File::from(open(path, OFlags::RDONLY | OFlags::NONBLOCK | OFlags::CLOEXEC | OFlags::NOCTTY, Mode::empty())?)
+    };
+    #[cfg(not(unix))]
+    let file = std::fs::File::open(path)?;
+    Ok(file.metadata()?.is_file().then_some(file))
+}
+
+/// Reads the same bounded declarations for decoding, sync and Publish. A usable .cpg
+/// suppresses every lookup of a .cst.
+pub(crate) fn read_sidecar_files(path: &Path) -> crate::Result<(Option<Declaration>, Option<Declaration>)> {
+    let cpg = read_declaration(declaration_paths(path).take(CPG_SPELLINGS.len()), true, true)?;
+    let cst = if sidecar_encoding(cpg.as_ref().map(Declaration::bytes)).is_none() {
+        read_declaration(declaration_paths(path).skip(CPG_SPELLINGS.len()), false, true)?
+    } else {
+        None
+    };
+    Ok((cpg, cst))
+}
+
+/// A disk watch checks the small .cpg label without waiting for a lease to end. When the
+/// .cpg does not apply, the .cst is only observed by metadata.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn read_sidecar_files_now(path: &Path) -> crate::Result<(Option<Declaration>, Option<Declaration>)> {
+    let cpg = read_declaration(declaration_paths(path).take(CPG_SPELLINGS.len()), true, false)?;
+    let cst = if sidecar_encoding(cpg.as_ref().map(Declaration::bytes)).is_none() && !cpg.as_ref().is_some_and(Declaration::leased) {
+        declaration_paths(path)
+            .skip(CPG_SPELLINGS.len())
+            .find(|p| std::fs::metadata(p).is_ok_and(|m| m.is_file()))
+            .map(|path| Declaration { path, bytes: None, error: None })
+    } else {
+        None
+    };
+    Ok((cpg, cst))
+}
+
+/// Like [`read_sidecar_files`] when only the contents are needed.
+pub(crate) fn read_sidecars(path: &Path, notes: &mut crate::loss::Notes) -> crate::Result<(Option<Vec<u8>>, Option<Vec<u8>>)> {
+    let (cpg, cst) = read_sidecar_files(path)?;
+    if let Some(unreadable) = cpg.as_ref().filter(|declaration| declaration.bytes.is_none()) {
+        let reason = unreadable.error.as_ref().map_or_else(|| "not a regular file".to_string(), std::io::Error::to_string);
+        notes.push(format!("could not read the .cpg ({reason})"));
+    }
+    let bytes = |found: Declaration| found.bytes.unwrap_or_default();
+    Ok((cpg.map(bytes), cst.map(bytes)))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn not_utf8(dbf: &[u8], encoding: &DbfEncoding) -> (Vec<usize>, Vec<usize>) {
+        let (names, values, _) = text_notices(dbf, encoding, false);
+        (names, values)
+    }
 
     /// A `.dbf` date is a day, blank or zeros are empty, and anything else isn't a date.
     #[test]
@@ -633,7 +845,10 @@ mod tests {
     #[test]
     fn a_page_rustgis_cant_decode_is_named_in_the_note() {
         let mut notes = crate::loss::Notes::new();
-        assert!(matches!(encoding(None, None, 0x6C, &mut notes), (DbfEncoding::Utf8, false)));
+        let choice = encoding(None, None, 0x6C, &mut notes);
+        assert!(matches!(choice.encoding, DbfEncoding::Utf8));
+        #[cfg(not(target_arch = "wasm32"))]
+        assert!(choice.refusal.is_some());
         assert_eq!(
             notes.texts().collect::<Vec<_>>(),
             ["Shapefile: unsupported .dbf code page 0x6C (code page 863, DOS French Canadian); using UTF-8"]
@@ -649,7 +864,7 @@ mod tests {
     /// and with a code page that can't be decoded; a code page that is decoded is named by it.
     #[test]
     fn utf8_is_what_text_is_read_as_unless_another_encoding_is_named() {
-        let read = |cpg: Option<&[u8]>, ldid| encoding(cpg, None, ldid, &mut crate::loss::Notes::new()).0.name();
+        let read = |cpg: Option<&[u8]>, ldid| encoding(cpg, None, ldid, &mut crate::loss::Notes::new()).encoding.name();
         for (cpg, ldid) in [(None, 0), (None, 0xF0), (Some(b"UTF-8".as_slice()), 0x03), (Some(b"65001".as_slice()), 0), (None, 0x6C)] {
             assert_eq!(read(cpg, ldid), "UTF-8");
         }
@@ -659,7 +874,7 @@ mod tests {
         assert_eq!(read(None, 0x4D), "GBK");
         assert_eq!(read(None, 0x4E), "EUC-KR");
         assert_eq!(read(Some(b"1252"), 0xF0), "windows-1252");
-        assert_eq!(read(None, 0x01), "a DOS code page");
+        assert_eq!(read(None, 0x01), "DOS 437");
     }
 
     /// Bytes an encoding can't read are told by its own decoder: a lead byte with nothing after it,
@@ -667,7 +882,7 @@ mod tests {
     /// aren't. A DOS page gives every byte a character.
     #[test]
     fn bytes_that_cant_be_read_are_those_the_declared_decoder_replaces() {
-        let page = |cpg: &[u8]| encoding(Some(cpg), None, 0, &mut crate::loss::Notes::new()).0;
+        let page = |cpg: &[u8]| encoding(Some(cpg), None, 0, &mut crate::loss::Notes::new()).encoding;
         let (sjis, big5, utf8) = (page(b"932"), page(b"950"), page(b"UTF-8"));
         assert!(sjis.malformed(b"X\x82") && sjis.malformed(b"\x82 ") && sjis.malformed(b"\xff"));
         assert!(!sjis.malformed(b"\x93\x8c\x8b\x9e") && !sjis.malformed(b"plain") && !sjis.malformed(b""));

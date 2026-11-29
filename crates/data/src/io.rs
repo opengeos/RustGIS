@@ -6,7 +6,7 @@ use std::path::Path;
 use serde::ser::{Serialize, SerializeMap, Serializer};
 use serde_json::{Map, Value as Json, json};
 
-pub use crate::dbf::{CPG_SPELLINGS, CST_SPELLINGS};
+pub use crate::dbf::declaration_paths;
 
 use crate::capped::Limit;
 use crate::raster::{Crs, planetary};
@@ -523,7 +523,7 @@ pub fn read_path(path: &Path) -> Result<(Dataset, ReadReport)> {
         "dbf" => {
             check_size(path)?;
             let mut notes = crate::loss::Notes::new();
-            let (cpg, cst) = crate::dbf::read_sidecars(path, &mut notes);
+            let (cpg, cst) = crate::dbf::read_sidecars(path, &mut notes)?;
             let (ds, mut report) = read_dbf(std::fs::read(path)?, cpg.as_deref(), cst.as_deref(), &name, &mut csv_memory_budget())?;
             report.messages.extend(notes.prefixed(&name));
             (ds, report)
@@ -3832,7 +3832,7 @@ pub fn read_shapefile_in(path: &Path, name: &str, crs: Option<Crs>) -> Result<(D
         check_size_with(&shx, shapefile_size_error)?;
     }
     let mut notes = crate::loss::Notes::new();
-    let (cpg, cst) = crate::dbf::read_sidecars(path, &mut notes);
+    let (cpg, cst) = crate::dbf::read_sidecars(path, &mut notes)?;
     let parts = ShapefileParts {
         shp: crate::provenance::read(path)?,
         shx: if shx.is_file() { Some(crate::provenance::read(shx)?) } else { None },
@@ -3857,6 +3857,11 @@ const SHAPEFILE_SIDECARS: [&str; 5] = ["dbf", "shx", "prj", "cpg", "cst"];
 /// Files whose parts are too large to read together (more than [`max_bytes`], or the zip
 /// reader's limit) are left out, with an explanation in the messages returned with the files.
 pub fn gather_shapefiles(files: Vec<(String, Vec<u8>)>) -> (Vec<(String, Vec<u8>)>, Vec<String>) {
+    gather_shapefiles_within(files, u64::MAX)
+}
+
+/// Leaves out a .cst if the resulting ZIP would exceed the caller's byte budget.
+fn gather_shapefiles_within(files: Vec<(String, Vec<u8>)>, optional_budget: u64) -> (Vec<(String, Vec<u8>)>, Vec<String>) {
     let ext_of = |n: &str| Path::new(n).extension().and_then(|e| e.to_str()).map(|e| e.to_ascii_lowercase()).unwrap_or_default();
     let stem = |n: &str| Path::new(n).file_stem().and_then(|s| s.to_str()).unwrap_or("").to_ascii_lowercase();
     let sidecar = |files: &[Option<(String, Vec<u8>)>], base: &str, ext: &str| {
@@ -3901,18 +3906,27 @@ pub fn gather_shapefiles(files: Vec<(String, Vec<u8>)>) -> (Vec<(String, Vec<u8>
         }
     }
     // The zip must open again: within the read size and the zip reader's inflated total.
-    // Read once for the whole run: it reads what the computer has free (#2431).
     let max = max_bytes();
     let limit = crate::zip::MAX_TOTAL.min(usize::try_from(max).unwrap_or(usize::MAX));
     let (mut out, mut problems) = (Vec::new(), Vec::new());
     for (file, parts) in files.into_iter().zip(zips) {
         out.extend(file);
-        let Some(parts) = parts else {
+        let Some(mut parts) = parts else {
             continue;
         };
+        let usable_cpg = parts.iter().any(|(n, b)| ext_of(n) == "cpg" && shapefile_cpg_is_usable(b));
+        parts.retain_mut(|(n, b)| {
+            if ext_of(n) != "cst" {
+                return true;
+            }
+            if b.len() > crate::dbf::MAX_CODE_PAGE_BYTES {
+                *b = Vec::new();
+            }
+            !usable_cpg
+        });
         let shp = parts.first().map(|(n, _)| n.clone()).unwrap_or_else(|| "layer.shp".into());
         let zip_name = format!("{}.zip", Path::new(&shp).file_stem().and_then(|s| s.to_str()).unwrap_or("layer"));
-        let total = parts.iter().fold(0usize, |sum, (_, b)| sum.saturating_add(b.len()));
+        let total = parts.iter().filter(|(n, _)| ext_of(n) != "cst").fold(0usize, |sum, (_, b)| sum.saturating_add(b.len()));
         // Said by the limit it passed: the size read into memory (which follows the computer's
         // memory), or the most a zip expands to.
         if total as u64 > max {
@@ -3927,7 +3941,12 @@ pub fn gather_shapefiles(files: Vec<(String, Vec<u8>)>) -> (Vec<(String, Vec<u8>
             ));
             continue;
         }
-        match crate::zip::write(&parts) {
+        let zip = if parts.last().is_some_and(|(n, _)| ext_of(n) == "cst") {
+            crate::zip::write_with_optional_tail(&parts, usize::try_from(max.min(optional_budget)).unwrap_or(usize::MAX))
+        } else {
+            crate::zip::write(&parts)
+        };
+        match zip {
             Ok(zip) if zip.len() as u64 <= max => out.push((zip_name, zip)),
             Ok(zip) => problems.push(format!("{shp}: zipped together: {}", too_large_said(zip.len() as u64, max))),
             Err(e) => problems.push(format!("{shp}: its data files couldn't be zipped together: {e}")),
@@ -3961,6 +3980,9 @@ pub fn shapefile_part_urls(url: &str) -> Option<Vec<(&'static str, String)>> {
     )
 }
 
+/// Largest optional code-page download, including a byte to detect an oversized label.
+pub const SHAPEFILE_CODE_PAGE_LIMIT: usize = crate::dbf::MAX_CODE_PAGE_BYTES + 1;
+
 /// Whether a downloaded .cpg is enough to select a decoder without fetching a .cst.
 pub fn shapefile_cpg_is_usable(bytes: &[u8]) -> bool {
     crate::dbf::sidecar_encoding(Some(bytes)).is_some()
@@ -3970,13 +3992,23 @@ pub fn shapefile_cpg_is_usable(bytes: &[u8]) -> bool {
 /// the `.shp` named `file_name`, and the parts that answered, by extension. An error when the
 /// `.dbf` isn't among them or they are too large to read together.
 pub fn zip_shapefile_parts(file_name: &str, shp: Vec<u8>, parts: Vec<(&str, Vec<u8>)>) -> std::result::Result<Vec<u8>, String> {
+    zip_shapefile_parts_for_download(file_name, shp, parts, usize::MAX)
+}
+
+/// Packages the downloaded files, leaving out .cst if it would put the ZIP over the download budget.
+pub fn zip_shapefile_parts_for_download(
+    file_name: &str,
+    shp: Vec<u8>,
+    parts: Vec<(&str, Vec<u8>)>,
+    max: usize,
+) -> std::result::Result<Vec<u8>, String> {
     let stem = Path::new(file_name).file_stem().and_then(|s| s.to_str()).filter(|s| !s.is_empty()).unwrap_or("layer");
     if !parts.iter().any(|(e, _)| e.eq_ignore_ascii_case("dbf")) {
         return Err(format!("{stem}.shp: its .dbf isn't beside it"));
     }
     let mut files = vec![(format!("{stem}.shp"), shp)];
     files.extend(parts.into_iter().map(|(e, b)| (format!("{stem}.{}", e.to_ascii_lowercase()), b)));
-    let (out, problems) = gather_shapefiles(files);
+    let (out, problems) = gather_shapefiles_within(files, max as u64);
     out.into_iter()
         .find(|(n, _)| n.ends_with(".zip"))
         .map(|(_, b)| b)
@@ -3995,19 +4027,27 @@ fn is_resource_fork(name: &str) -> bool {
 /// [`MAX_ZIP_LAYERS`] in name order (the reader counts those it reads, so past a damaged one it
 /// reads one more than these). Empty for bytes that aren't a zip.
 pub fn shapefile_zip_lacks(bytes: &[u8]) -> Vec<(String, Vec<&'static str>)> {
-    // The entries' names only: `want` sees each, and none is inflated.
-    let names = std::cell::RefCell::new(Vec::new());
-    if crate::zip::read_matching(bytes, |n| {
-        if !is_resource_fork(n) {
-            names.borrow_mut().push(n.to_string());
-        }
-        false
-    })
+    // Read the names, saving only the .cpg headers for a bounded usability check.
+    let mut names = Vec::new();
+    let mut pages = std::collections::BTreeMap::new();
+    if crate::zip::read_deferring(
+        bytes,
+        |_| false,
+        |n, member| {
+            if !is_resource_fork(n) {
+                names.push(n.to_string());
+                let lower = n.to_ascii_lowercase();
+                if lower.ends_with(".cpg") {
+                    pages.entry(lower).or_insert(member);
+                }
+            }
+            true
+        },
+    )
     .is_err()
     {
         return Vec::new();
     }
-    let names = names.into_inner();
     // A set: a served zip may hold up to 65,535 entries.
     let lower: std::collections::HashSet<String> = names.iter().map(|n| n.to_ascii_lowercase()).collect();
     // The Shapefiles the reader takes: in name order, with their `.dbf`, as many as it reads.
@@ -4021,10 +4061,17 @@ pub fn shapefile_zip_lacks(bytes: &[u8]) -> Vec<(String, Vec<&'static str>)> {
     shps.into_iter()
         .take(MAX_ZIP_LAYERS)
         .filter_map(|(n, s)| {
-            let lacks: Vec<&'static str> = ["shx", "prj", "cpg"]
-                .into_iter()
-                .filter(|e| !lower.contains(&format!("{s}.{e}")) && (*e != "cpg" || !lower.contains(&format!("{s}.cst"))))
-                .collect();
+            let mut lacks: Vec<&'static str> = ["shx", "prj"].into_iter().filter(|e| !lower.contains(&format!("{s}.{e}"))).collect();
+            if !lower.contains(&format!("{s}.cst")) {
+                let cpg = format!("{s}.cpg");
+                match pages.get(&cpg) {
+                    None => lacks.push("cpg"),
+                    Some(page) if !page.read_small(bytes, &cpg, SHAPEFILE_CODE_PAGE_LIMIT).is_ok_and(|b| shapefile_cpg_is_usable(&b)) => {
+                        lacks.push("cst");
+                    }
+                    Some(_) => {}
+                }
+            }
             (!lacks.is_empty()).then(|| (n.clone(), lacks))
         })
         .collect()
@@ -4123,14 +4170,30 @@ fn read_zip_layers_budget(file_name: &str, bytes: &[u8], opts: &CsvOptions, budg
         }
         let e = ext_of(n);
         !is_resource_fork(n)
-            && (matches!(e.as_str(), "shp" | "shx" | "dbf" | "prj" | "cpg" | "cst" | "mid")
+            && (matches!(e.as_str(), "shp" | "shx" | "dbf" | "prj" | "cpg" | "mid")
                 || (e == "pbf" && lower(n).ends_with(".osm.pbf"))
                 || (!matches!(e.as_str(), "zip" | "pbf") && READ_EXTENSIONS.contains(&e.as_str())))
     };
-    let entries = crate::zip::read_matching(bytes, wanted).map_err(|e| DataError::Format(format!("{file_name}: {e}")))?;
-    crate::progress::check()?;
     // Sidecar files by their path without the extension, compared without regard to case.
     let stem = |n: &str| lower(n.get(..n.len().saturating_sub(ext_of(n).len() + 1)).unwrap_or(n));
+    let mut declarations = std::collections::BTreeMap::new();
+    let entries = crate::zip::read_deferring(bytes, wanted, |name, member| {
+        if ext_of(name) != "cst" || is_resource_fork(name) {
+            return false;
+        }
+        declarations.entry(stem(name)).or_insert_with(|| (name.to_owned(), member));
+        true
+    })
+    .map_err(|e| DataError::Format(format!("{file_name}: {e}")))?;
+    crate::progress::check()?;
+    let mut fallback = |base: &str, cpg: Option<&[u8]>| {
+        if shapefile_cpg_is_usable(cpg.unwrap_or_default()) {
+            return None;
+        }
+        let (name, member) = declarations.remove(base)?;
+        // A broken declaration is equivalent to an empty one for selection and its notice.
+        Some(member.read_small(bytes, &name, SHAPEFILE_CODE_PAGE_LIMIT).unwrap_or_default())
+    };
     // Entries are taken out as they're used, so no file's bytes are copied.
     let mut entries: Vec<Option<(String, Vec<u8>)>> = entries.into_iter().map(Some).collect();
     let mut shps: Vec<String> = entries.iter().flatten().filter(|(n, _)| ext_of(n) == "shp").map(|(n, _)| n.clone()).collect();
@@ -4157,11 +4220,11 @@ fn read_zip_layers_budget(file_name: &str, bytes: &[u8], opts: &CsvOptions, budg
         let shx = take(&mut entries, &base, "shx").map(|(_, b)| b);
         let prj = take(&mut entries, &base, "prj").map(|(_, b)| String::from_utf8_lossy(&b).into_owned());
         let cpg = take(&mut entries, &base, "cpg").map(|(_, b)| b);
-        let cst = take(&mut entries, &base, "cst").map(|(_, b)| b);
         let Some((_, dbf)) = take(&mut entries, &base, "dbf") else {
             skipped.push(format!("{n} (no .dbf beside it)"));
             continue;
         };
+        let cst = fallback(&base, cpg.as_deref());
         match read_shapefile_parts(ShapefileParts { shp, shx, dbf, prj, cpg, cst }, &name, crs) {
             Ok((mut dataset, report)) => {
                 dataset.source = Some(format!("{file_name}/{n}"));
@@ -4229,7 +4292,7 @@ fn read_zip_layers_budget(file_name: &str, bytes: &[u8], opts: &CsvOptions, budg
         // A city model has many layers.
         let read = if ext_of(&n) == "dbf" {
             let cpg = take(&mut entries, &stem(&n), "cpg").map(|(_, b)| b);
-            let cst = take(&mut entries, &stem(&n), "cst").map(|(_, b)| b);
+            let cst = fallback(&stem(&n), cpg.as_deref());
             let name = Path::new(leaf).file_stem().and_then(|s| s.to_str()).unwrap_or("table");
             read_dbf(b, cpg.as_deref(), cst.as_deref(), name, budget).map(|r| plain(vec![r]))
         } else if is_city_model(leaf, &b) {
@@ -4421,11 +4484,12 @@ struct DbfRead {
 /// `name` is the layer's, for the error of a `.dbf` it can't open.
 fn dbf_reader(mut bytes: Vec<u8>, cpg: Option<&[u8]>, cst: Option<&[u8]>, name: &str) -> Result<DbfRead> {
     use std::io::Cursor;
-    let mut declared = crate::loss::Notes::new();
-    let (encoding, _) = crate::dbf::encoding(cpg, cst, bytes.get(29).copied().unwrap_or(0), &mut declared);
-    let mut encoding_notes = declared;
+    let mut encoding_notes = crate::loss::Notes::new();
+    let choice = crate::dbf::encoding(cpg, cst, bytes.get(29).copied().unwrap_or(0), &mut encoding_notes);
+    let encoding = choice.encoding;
     // Counted before a date column is marked a character one below: its values aren't text.
-    let (names, not_utf8) = crate::dbf::not_utf8(&bytes, &encoding);
+    let (names, not_utf8, suspicious) = crate::dbf::text_notices(&bytes, &encoding, choice.check_utf8);
+    encoding_notes.extend(suspicious);
     encoding_notes.extend(crate::dbf::not_utf8_names_note(&names, encoding.name()));
     let deleted = crate::dbf::take_deleted(&mut bytes);
     crate::dbf::readable_header_date(&mut bytes);
@@ -10479,27 +10543,24 @@ mod tests {
         let lacks = |z: &[u8]| shapefile_zip_lacks(z).into_iter().map(|(n, e)| format!("{n}: {}", e.join(" "))).collect::<Vec<_>>();
         assert_eq!(lacks(&zip_shapefile_parts("RIOS_SIMPLES.shp", shp.clone(), no_prj).unwrap()), ["RIOS_SIMPLES.shp: prj cpg"]);
         assert!(shapefile_zip_lacks(&shp).is_empty(), "not a zip");
+        let entry = |n: &str| (n.to_string(), if n.ends_with(".cpg") { b"UTF-8".to_vec() } else { shp.clone() });
         // Another file's .prj isn't this one's.
-        let mixed: Vec<(String, Vec<u8>)> =
-            [("roads.shp", &shp), ("roads.dbf", &shp), ("roads.shx", &shp), ("roads.cpg", &shp), ("other.prj", &shp)]
-                .map(|(n, b)| (n.to_string(), b.clone()))
-                .into();
+        let mixed = ["roads.shp", "roads.dbf", "roads.shx", "roads.cpg", "other.prj"].map(entry);
         assert_eq!(lacks(&crate::zip::write(&mixed).unwrap()), ["roads.shp: prj"]);
         // A stray .shp without its .dbf, and a macOS resource fork, aren't read, so they lack nothing.
         let mut whole: Vec<(String, Vec<u8>)> =
-            ["roads.shp", "roads.dbf", "roads.shx", "roads.prj", "roads.cpg", "stray.shp", "__MACOSX/._roads.shp"]
-                .map(|n| (n.to_string(), shp.clone()))
-                .into();
+            ["roads.shp", "roads.dbf", "roads.shx", "roads.prj", "roads.cpg", "stray.shp", "__MACOSX/._roads.shp"].map(entry).into();
         assert!(shapefile_zip_lacks(&crate::zip::write(&whole).unwrap()).is_empty());
         whole.retain(|(n, _)| n != "roads.prj");
         assert_eq!(lacks(&crate::zip::write(&whole).unwrap()), ["roads.shp: prj"]);
+        whole.iter_mut().find(|(n, _)| n == "roads.cpg").unwrap().1 = b"invalid code page".to_vec();
+        assert_eq!(lacks(&crate::zip::write(&whole).unwrap()), ["roads.shp: prj cst"]);
         // Each Shapefile for itself: one with its .prj, one without.
-        let two: Vec<(String, Vec<u8>)> =
-            ["a.shp", "a.dbf", "a.shx", "a.prj", "a.cpg", "b.shp", "b.dbf", "b.shx", "b.cpg"].map(|n| (n.to_string(), shp.clone())).into();
+        let two = ["a.shp", "a.dbf", "a.shx", "a.prj", "a.cpg", "b.shp", "b.dbf", "b.shx", "b.cpg"].map(entry);
         assert_eq!(lacks(&crate::zip::write(&two).unwrap()), ["b.shp: prj"]);
         // As many as the reader reads: of 40 without a .prj, the first 32 by name.
         let many: Vec<(String, Vec<u8>)> =
-            (0..40).flat_map(|i| ["shp", "dbf", "shx", "cpg"].map(|e| (format!("s{i:02}.{e}"), shp.clone()))).collect();
+            (0..40).flat_map(|i| ["shp", "dbf", "shx", "cpg"].map(|e| entry(&format!("s{i:02}.{e}")))).collect();
         let said = shapefile_zip_lacks(&crate::zip::write(&many).unwrap());
         assert_eq!((said.len(), said[0].0.as_str(), said[31].0.as_str()), (MAX_ZIP_LAYERS, "s00.shp", "s31.shp"));
         let no_dbf: Vec<_> = others.into_iter().filter(|(e, _)| *e != "dbf").collect();

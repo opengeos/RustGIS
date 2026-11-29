@@ -4000,14 +4000,20 @@ struct Ran {
     started: u64,
 }
 
+/// Resolves an output's identity even when its final path component does not exist yet.
 #[cfg(not(target_arch = "wasm32"))]
-fn write_file_output(s: &Session, path: &std::path::Path, bytes: &[u8]) -> Result<(), String> {
+fn output_path(path: &std::path::Path) -> std::io::Result<std::path::PathBuf> {
     // A new file has no canonical path yet: resolve its folder, so a file created inside a loaded
     // source directory is refused as well as one replaced there.
-    let resolved = path.canonicalize().or_else(|error| {
+    path.canonicalize().or_else(|error| {
         let parent = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(std::path::Path::new("."));
         path.file_name().map(|name| parent.canonicalize().map(|p| p.join(name))).unwrap_or(Err(error))
-    });
+    })
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn write_file_output(s: &Session, path: &std::path::Path, bytes: &[u8]) -> Result<(), String> {
+    let resolved = output_path(path);
     if let Ok(destination) = resolved {
         if s.path.iter().chain(s.opened_package.iter()).any(|project| project.canonicalize().is_ok_and(|project| project == destination)) {
             return Err("destination is the open project's file; choose a different output file".into());
@@ -4052,7 +4058,9 @@ fn names_file(source: &str, destination: &std::path::Path) -> bool {
     }
     let shapefile = source.extension().is_some_and(|e| e.eq_ignore_ascii_case("shp"));
     let companion = |ext: &str| source.with_extension(ext).canonicalize().is_ok_and(|p| p.as_path() == destination);
-    shapefile && ["dbf", "DBF", "shx", "SHX", "prj", "PRJ", "cpg", "CPG"].into_iter().chain(rustgis_data::io::CST_SPELLINGS).any(companion)
+    (shapefile && ["dbf", "DBF", "shx", "SHX", "prj", "PRJ"].into_iter().any(companion))
+        || ((shapefile || source.extension().is_some_and(|e| e.eq_ignore_ascii_case("dbf")))
+            && rustgis_data::io::declaration_paths(source).any(|p| output_path(&p).is_ok_and(|p| p == destination)))
 }
 
 /// Adds a tool's table to the project under its name: in place of a table of that name, or, for
@@ -5134,12 +5142,17 @@ mod file_tests {
         std::fs::write(&archive, b"zip").unwrap();
         std::fs::write(&companion, b"dbf").unwrap();
         let archive_file = archive.canonicalize().unwrap();
-        let cst = root.join("roads.CsT");
-        std::fs::write(&cst, b"ISO-8859-1").unwrap();
+        let dbf = root.join("roads.dbf");
+        std::fs::write(&dbf, b"dbf").unwrap();
         let source = root.join("roads.shp").display().to_string();
         assert!(names_file(&archive.join("roads.shp").display().to_string(), &archive_file));
         assert!(names_file(&source, &companion.canonicalize().unwrap()));
-        assert!(names_file(&source, &cst.canonicalize().unwrap()));
+        for sidecar in rustgis_data::io::declaration_paths(&dbf) {
+            std::fs::write(&sidecar, b"ISO-8859-1").unwrap();
+            let sidecar = sidecar.canonicalize().unwrap();
+            assert!(names_file(&source, &sidecar), "{sidecar:?}");
+            assert!(names_file(&dbf.display().to_string(), &sidecar), "{sidecar:?}");
+        }
         assert!(!names_file(&root.join("roads.dbf").display().to_string(), &archive_file));
         std::fs::remove_dir_all(root).unwrap();
     }

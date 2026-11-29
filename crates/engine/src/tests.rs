@@ -26160,6 +26160,11 @@ fn shapefile_by_its_shp_address() {
         parts.iter().map(|(e, b)| (format!("/PI/TERESINA/HIDROGRAFIA/PI_2211001_RIOS.{e}?token=1"), b.clone())).collect();
     files.extend(parts.iter().filter(|(e, _)| *e != "cpg").map(|(e, b)| (format!("/cst/rios.{e}"), b.clone())));
     files.push(("/cst/rios.cst".into(), b"ISO-8859-1".to_vec()));
+    // A keyed server refuses the optional .cst. The ordinary .cpg request succeeds with
+    // an unusable label so the fallback really is fetched.
+    files.extend(parts.iter().filter(|(e, _)| *e != "cpg").map(|(e, b)| (format!("/signed/cst.{e}?sig=1"), b.clone())));
+    files.push(("/signed/cst.cpg?sig=1".into(), b"bad-label".to_vec()));
+
     // The same without its .prj and .cpg, and one without its .dbf.
     files.extend(parts.iter().filter(|(e, _)| !matches!(*e, "prj" | "cpg")).map(|(e, b)| (format!("/plain/rios.{e}"), b.clone())));
     files.extend(parts.iter().filter(|(e, _)| !matches!(*e, "prj" | "cpg")).map(|(e, b)| (format!("/keyed/rios.{e}?token=zz"), b.clone())));
@@ -26208,11 +26213,18 @@ fn shapefile_by_its_shp_address() {
     let said = s.notices_since(mark);
     assert_eq!(said.iter().filter(|n| n.text.contains("code page taken from the .cst")).count(), 1, "{said:?}");
     assert!(!said.iter().any(|n| n.text.contains("optional files")), "{said:?}");
+    let refused_cst = format!("{base}/signed/cst.shp?sig=1");
+    let mark = s.notice_mark();
+    let r = s.run("layer.addUrl", &json!({"url": refused_cst, "name": "Optional CST refused"})).unwrap();
+    assert_eq!(r["features"], 1, "{r}");
+    let said = s.notices_since(mark);
+    assert!(said.iter().any(|n| n.text.contains("no .cst found or readable beside it")), "{said:?}");
+    assert!(asked.lock().unwrap().iter().any(|path| path == "/signed/cst.cst?sig=1"));
     // Without a .prj or .cpg (404), it is read as a local Shapefile without them.
     let r = s.run("layer.addUrl", &json!({"url": format!("{base}/plain/rios.shp"), "name": "Sem prj"})).unwrap();
     assert_eq!(r["features"], 1, "{r}");
     let said = &s.notices.last().unwrap().text;
-    assert!(said.contains("no .prj, .cpg found or readable beside it (2 of 3") && said.contains("longitude/latitude"), "{said}");
+    assert!(said.contains("no .prj, .cpg or .cst found or readable beside it (2 of 3") && said.contains("longitude/latitude"), "{said}");
     assert!(said.contains("/plain/rios.shp: rios.shp: no .prj") && !said.contains("omitted]"), "{said}");
     // Their 404s are expected: noted once for the server, not recorded as failed requests.
     let records = s.diagnostics.records();
@@ -26224,7 +26236,7 @@ fn shapefile_by_its_shp_address() {
     // With its coordinate system given, nothing is assumed of the missing .prj.
     s.run("layer.addUrl", &json!({"url": format!("{base}/plain/rios.shp"), "name": "Com crs", "crs": "EPSG:31983"})).unwrap();
     let said = &s.notices.last().unwrap().text;
-    assert!(said.contains("no .prj, .cpg found or readable beside it") && !said.contains("longitude/latitude"), "{said}");
+    assert!(said.contains("no .prj, .cpg or .cst found or readable beside it") && !said.contains("longitude/latitude"), "{said}");
     // A secret query taken out of the address in the notice is said; no query, no marker.
     s.run("layer.addUrl", &json!({"url": format!("{base}/keyed/rios.shp?token=zz"), "name": "Keyed", "crs": "EPSG:31983"})).unwrap();
     let said = &s.notices.last().unwrap().text;
@@ -26260,7 +26272,7 @@ fn shapefile_by_its_shp_address() {
     // Parts answered with a web page are done without, and said; a .dbf answered so is refused.
     let r = s.run("layer.addUrl", &json!({"url": format!("{base}/spa/rios.shp"), "name": "SPA"})).unwrap();
     assert_eq!(r["features"], 1, "{r}");
-    assert!(s.notices.last().unwrap().text.contains("no .prj, .cpg found or readable beside it"), "{:?}", s.notices.last());
+    assert!(s.notices.last().unwrap().text.contains("no .prj, .cpg or .cst found or readable beside it"), "{:?}", s.notices.last());
     let e = s.run("layer.addUrl", &json!({"url": format!("{base}/spa/sem_dbf.shp")})).unwrap_err();
     assert!(e.contains("/spa/sem_dbf.dbf: a web page answered, not a .dbf"), "{e}");
     // A page answering for the .shp itself fails at once, its parts not asked for.
@@ -26340,6 +26352,12 @@ fn shapefile_by_its_shp_address() {
     let said = s.notices_since(mark);
     assert_eq!(said.iter().filter(|n| n.text.contains("code page taken from the .cst")).count(), 1, "{said:?}");
     assert!(!said.iter().any(|n| n.text.contains("optional files")), "{said:?}");
+    let id = s.download_started();
+    assert!(s.download_landed(id, fetch(&refused_cst, 1 << 20).unwrap()));
+    let mark = s.notice_mark();
+    s.run("layer.addDownload", &json!({"id": id, "url": refused_cst, "name": "Optional CST refused in app"})).unwrap();
+    let said = s.notices_since(mark);
+    assert!(said.iter().any(|n| n.text.contains("no .cst found or readable beside it")), "{said:?}");
     // Through the app too, what was left out is said.
     let plain = format!("{base}/plain/rios.shp");
     let id = s.download_started();
@@ -26347,7 +26365,7 @@ fn shapefile_by_its_shp_address() {
     let mark = s.notice_mark();
     s.run("layer.addDownload", &json!({"id": id, "url": plain, "name": "Sem prj pela janela"})).unwrap();
     let said = s.notices_since(mark);
-    assert!(said.iter().any(|n| n.text.contains("no .prj, .cpg found or readable beside it (2 of 3")), "{said:?}");
+    assert!(said.iter().any(|n| n.text.contains("no .prj, .cpg or .cst found or readable beside it (2 of 3")), "{said:?}");
     // A download too large for the budget together is refused: the .shp and .dbf land, and the
     // .shx goes over the 2 bytes left, named without the address's token.
     let e = fetch(&url, 200).unwrap_err();

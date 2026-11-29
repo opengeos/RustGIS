@@ -1879,6 +1879,13 @@ pub fn download_public_limited_omitting(url: &str, max: usize, omit: &'static [u
     download_reaching(url, max, DOWNLOAD_TIMEOUT, omit, Reaching::Public, Box::new(move |r| done(r.map_err(|f| f.message))));
 }
 
+/// Downloads an optional part, with its own native deadline and the caller's reach and
+/// expected statuses. The browser fetcher supplies its own deadline.
+pub fn download_part_within(url: &str, max: usize, timeout: std::time::Duration, omit: &'static [u16], public: bool, done: Done) {
+    let reach = if public { Reaching::Public } else { Reaching::Any };
+    download_reaching(url, max, timeout, omit, reach, Box::new(move |r| done(r.map_err(|f| f.message))));
+}
+
 /// Which addresses a native download may connect to.
 #[derive(Clone, Copy)]
 enum Reaching {

@@ -55,14 +55,15 @@ GeoParquet or FlatGeobuf text column holding `<Null>` keeps it as text. Number, 
 fields read past the spaces (`' 2535'` in a number column is 2535). To clean the spaces, use
 `trim()` in Calculate Field; text typed into the attribute table is trimmed.
 
-Shapefile text uses the first supported encoding in its `.cpg` sidecar, its `.cst` sidecar,
-or the language-driver code in its `.dbf` header, in that order. Include the sidecars when
-picking or dropping loose files in the web app. A notice identifies a code page taken from a `.cst`.
+Shapefile text uses a supported `.cpg` first. RustGIS checks the `.cst` only if the
+`.cpg` is missing or unusable, then falls back to the language-driver code in the `.dbf` header.
+Include the sidecars when picking or dropping loose files in the web app. When a `.cst` supplies
+the encoding, a notice gives the declaration's label and the decoder RustGIS used.
 UTF-8 (including `65001`), DOS code pages such as CP437 and CP850 (numeric, `CP` or `IBM`
 labels), Windows code pages such as `1252`, `CP1252` and `Windows-1252`, ISO-8859 encodings
 and common East Asian encodings are supported. The Esri `0x57` DBF marker
-is read as Windows-1252. An unreadable, empty, invalid, oversized or unsupported `.cpg` or `.cst`
-gives a notice before RustGIS tries the next source. An unsupported DBF code page gives a notice
+is read as Windows-1252. When a declaration that RustGIS checks is unreadable, empty, invalid,
+oversized or unsupported, RustGIS says so and tries the next source. An unsupported DBF code page gives a notice
 and falls back to UTF-8. Files without encoding metadata keep the UTF-8 default. Unsupported
 characters become replacement characters, and when text isn't valid in the encoding it is read
 in (Big5 text without a usable `.cpg` or `.cst` read as UTF-8, or a byte that isn't valid in the
@@ -99,8 +100,9 @@ uploaded file. Native formats include GeoJSON, delimited text, GeoParquet, FlatG
 zipped Shapefiles, KML/KMZ, GPX, spreadsheets, GeoRSS, GML, DXF, TopoJSON, CityJSON, CityGML, LiDAR and rasters.
 A Shapefile published as loose files, one address per part, is added by its `.shp` address: the
 `.dbf` beside it (same name and folder) is fetched too, and the `.shx`, `.prj` and `.cpg` when they
-are there. RustGIS also tries the `.cst` if the `.cpg` provides no usable encoding. All parts
-share one download limit. Their extensions follow the `.shp`'s case: a
+are there. RustGIS tries a short, bounded `.cst` request if the `.cpg` provides no usable
+encoding. If the optional request fails or stalls, RustGIS says the declaration was unavailable
+and continues opening the layer. The files share a download limit. Their extensions follow the `.shp`'s case: a
 `.SHP` asks for `.DBF`, `.SHX`, and so on. An optional part that answers 404 or 410, or 403 to an
 address without keys or a user and password (S3's answer for a missing file), or a web page in its
 place, is left out, and a notice names it. The parts are looked up beside the address as given

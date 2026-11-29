@@ -512,7 +512,9 @@ impl eframe::App for WebShell {
 /// Reads files picked or dropped together into the inbox, all at once, each Shapefile's loose
 /// parts zipped into one (`gather_shapefiles`) so it opens as a layer; `mark` starts each name.
 async fn read_together(mut files: Vec<web_sys::File>, mark: &str, inbox: &Inbox, notes: Notes) {
-    let mut read = Vec::new();
+    use rustgis_ui_egui::rustgis_engine::data::io::{SHAPEFILE_CODE_PAGE_LIMIT, shapefile_cpg_is_usable};
+
+    let mut read: Vec<(String, Vec<u8>)> = Vec::new();
     // The assistant's pictures: no more are read than a message takes, and those left out, or
     // too large, are said once each kind.
     let pictures = mark == rustgis_ui_egui::ASSISTANT_PICK;
@@ -526,8 +528,25 @@ async fn read_together(mut files: Vec<web_sys::File>, mark: &str, inbox: &Inbox,
         notes.lock().unwrap_or_else(|e| e.into_inner()).push((text, true));
     }
     let mut too_large = Vec::new();
+    // The fallback declarations go last so a picked .cpg can make reading the .cst unnecessary.
+    files.sort_by_key(|f| f.name().to_ascii_lowercase().ends_with(".cst"));
     for file in files {
         let name = file.name();
+        if let Some((stem, ext)) = name.rsplit_once('.')
+            && ext.eq_ignore_ascii_case("cst")
+        {
+            if read.iter().any(|(name, b)| {
+                name.rsplit_once('.').is_some_and(|(base, ext)| {
+                    stem.eq_ignore_ascii_case(base) && ext.eq_ignore_ascii_case("cpg") && shapefile_cpg_is_usable(b)
+                })
+            }) {
+                continue;
+            }
+            if file.size() >= SHAPEFILE_CODE_PAGE_LIMIT as f64 {
+                read.push((name, Vec::new()));
+                continue;
+            }
+        }
         let shortcut = mark == rustgis_ui_egui::SHORTCUT_PICK || (mark.is_empty() && name.to_ascii_lowercase().ends_with(".rgisshortcuts"));
         if shortcut && file.size() > rustgis_ui_egui::SHORTCUT_FILE_MAX_BYTES as f64 {
             notes
@@ -690,6 +709,7 @@ const STALL_MS: i32 = 30_000;
 async fn unless_stalled(
     step: js_sys::Promise,
     abort: Option<&web_sys::AbortController>,
+    wait_ms: i32,
 ) -> Option<Result<wasm_bindgen::JsValue, wasm_bindgen::JsValue>> {
     let Some(abort) = abort else { return Some(wasm_bindgen_futures::JsFuture::from(step).await) };
     let stalled = wasm_bindgen::JsValue::from_str("rustgis-stalled");
@@ -697,7 +717,7 @@ async fn unless_stalled(
     let handle = std::cell::Cell::new(None);
     let timer = js_sys::Promise::new(&mut |resolve, _| {
         if let Some(w) = web_sys::window() {
-            handle.set(w.set_timeout_with_callback_and_timeout_and_arguments_1(&resolve, STALL_MS, &marker).ok());
+            handle.set(w.set_timeout_with_callback_and_timeout_and_arguments_1(&resolve, wait_ms, &marker).ok());
         }
     });
     let raced = wasm_bindgen_futures::JsFuture::from(js_sys::Promise::race(&js_sys::Array::of2(&step, &timer))).await;
@@ -748,6 +768,19 @@ async fn fetch_reached(
     omit: &'static [u16],
 ) -> Result<rustgis_ui_egui::rustgis_engine::render::rustgis_tiles::cache::Fetched, String> {
     use rustgis_ui_egui::rustgis_engine::render::rustgis_tiles::{cache::RequestDiagnostics, failure::Failure};
+    use rustgis_ui_egui::rustgis_engine::{
+        data::io::SHAPEFILE_CODE_PAGE_LIMIT,
+        render::rustgis_tiles::{cache, logins},
+    };
+    let (unmarked, limit) = cache::split_download_limit(url);
+    let optional_cst = limit == Some(SHAPEFILE_CODE_PAGE_LIMIT)
+        && logins::inner(unmarked).split(['?', '#']).next().is_some_and(|p| p.to_ascii_lowercase().ends_with(".cst"));
+    let deadline = optional_cst.then(|| web_time::Instant::now() + std::time::Duration::from_secs(2));
+    let wait_ms = || {
+        deadline.map_or(STALL_MS, |until| {
+            i32::try_from(until.saturating_duration_since(web_time::Instant::now()).as_millis()).unwrap_or(STALL_MS)
+        })
+    };
     let mut diagnostics = RequestDiagnostics::with_capture(url, "GET", capture);
     diagnostics.omit_statuses(omit);
     let answer = async {
@@ -756,7 +789,7 @@ async fn fetch_reached(
             &still,
             || async {
                 let window = web_sys::window().ok_or("no window")?;
-                let gives_up = cache::gives_up_when_stalled(url, ceiling);
+                let gives_up = optional_cst || cache::gives_up_when_stalled(url, ceiling);
                 // A data download carries its caller's budget (at most MAX_DOWNLOAD); other fetches use 64 MB.
                 let (url, limit) = cache::split_download_limit(url);
                 let max = limit.map(|n| n as u64).unwrap_or(64 << 20);
@@ -776,7 +809,7 @@ async fn fetch_reached(
                 // An ArcGIS sign-in's token, for the portal and the servers it covers, renewed first when it
                 // is about to expire. It goes as the request's `token` parameter, not a header: ArcGIS's
                 // query endpoints answer the header's CORS preflight with an error.
-                if !bare && !explicit {
+                if !bare && !explicit && !optional_cst {
                     crate::arcgis::renew_if_due(url, still.clone()).await;
                     crate::copernicus::renew_if_due(url, still.clone()).await;
                     cache::check_still(&still)?;
@@ -851,11 +884,11 @@ async fn fetch_reached(
         let err = |e: wasm_bindgen::JsValue| {
             if authenticated { "the browser couldn't process the authenticated request".to_string() } else { format!("{e:?}") }
         };
-        let stalled = || format!("nothing came in {} seconds", STALL_MS / 1000);
+        let stalled = || if optional_cst { "the optional .cst download timed out".into() } else { format!("nothing came in {} seconds", STALL_MS / 1000) };
         let result = async {
             // A refused fetch is an opaque TypeError ("Failed to fetch") by design. Keep its message
             // only on requests without a login: even a browser's error may repeat credentials.
-            let resp: web_sys::Response = unless_stalled(promise, abort.as_ref())
+            let resp: web_sys::Response = unless_stalled(promise, abort.as_ref(), wait_ms())
                 .await
                 .ok_or_else(|| {
                     diagnostics.timed_out();
@@ -916,7 +949,7 @@ async fn fetch_reached(
                 loop {
                     // Headers came and then the body stalled: given up as a fetch that doesn't answer.
                     // (Aborting the fetch has cancelled its body too.)
-                    let Some(chunk) = unless_stalled(reader.read(), abort.as_ref()).await else {
+                    let Some(chunk) = unless_stalled(reader.read(), abort.as_ref(), wait_ms()).await else {
                         diagnostics.timed_out();
                         return Err(stalled());
                     };

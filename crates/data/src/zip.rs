@@ -41,16 +41,33 @@ pub fn write(entries: &[(String, Vec<u8>)]) -> Result<Vec<u8>, String> {
     Ok(out)
 }
 
+/// Writes a ZIP, omitting its final optional member if it would exceed `budget`.
+pub(crate) fn write_with_optional_tail(entries: &[(String, Vec<u8>)], budget: usize) -> Result<Vec<u8>, String> {
+    let mut out = Vec::new();
+    write_entries_to(entries, &mut out, Some(budget))?;
+    Ok(out)
+}
+
 /// [`write`]'s archive, written to `out` as it is made (a buffer held to a limit stops it there).
 /// Besides `out`, it holds the central directory and one entry's compressed bytes at a time.
 pub(crate) fn write_to(entries: &[(String, Vec<u8>)], out: &mut impl std::io::Write) -> Result<(), String> {
+    write_entries_to(entries, out, None)
+}
+
+/// Writes each compressed entry once. The tail's admission includes its local and central
+/// records and the end record, which lets an optional sidecar fit without rewriting the data.
+fn write_entries_to(
+    entries: &[(String, Vec<u8>)],
+    out: &mut impl std::io::Write,
+    optional_tail_budget: Option<usize>,
+) -> Result<(), String> {
     let too_big = || "the archive is too large for a zip file".to_string();
     let failed = |e: std::io::Error| e.to_string();
-    let count = u16::try_from(entries.len()).map_err(|_| too_big())?;
+    let mut count = u16::try_from(entries.len()).map_err(|_| too_big())?;
     // How much of the archive is written: where the next entry starts.
     let mut written: usize = 0;
     let mut central = Vec::new();
-    for (name, data) in entries {
+    for (i, (name, data)) in entries.iter().enumerate() {
         let n = name.as_bytes();
         let name_len = u16::try_from(n.len()).map_err(|_| too_big())?;
         let data_len = u32::try_from(data.len()).map_err(|_| too_big())?;
@@ -86,10 +103,19 @@ pub(crate) fn write_to(entries: &[(String, Vec<u8>)], out: &mut impl std::io::Wr
             h
         };
         let local = header(0x0403_4B50, false);
+        let directory_entry = header(0x0201_4B50, true);
+        if i + 1 == entries.len()
+            && optional_tail_budget.is_some_and(|budget| {
+                add(&[written, local.len(), body.len(), central.len(), directory_entry.len(), 22]).is_none_or(|size| size > budget)
+            })
+        {
+            count -= 1;
+            break;
+        }
         out.write_all(&local).map_err(failed)?;
         out.write_all(body).map_err(failed)?;
         written = written.saturating_add(local.len()).saturating_add(body.len());
-        central.extend_from_slice(&header(0x0201_4B50, true));
+        central.extend_from_slice(&directory_entry);
     }
     let cd_offset = u32::try_from(written).map_err(|_| too_big())?;
     let cd_len = u32::try_from(central.len()).map_err(|_| too_big())?;
@@ -151,7 +177,7 @@ pub fn read_matching(bytes: &[u8], want: impl Fn(&str) -> bool) -> Result<Vec<(S
 
 /// [`read_matching`] within `budget` inflated bytes in all (at most [`MAX_TOTAL`]).
 pub fn read_matching_within(bytes: &[u8], want: impl Fn(&str) -> bool, budget: usize) -> Result<Vec<(String, Vec<u8>)>, String> {
-    read_within(bytes, |name| !name.ends_with('/') && want(name), budget, false).map_err(Failure::message)
+    read_within(bytes, |name| !name.ends_with('/') && want(name), budget, false, |_, _| false).map_err(Failure::message)
 }
 
 /// Why a read failed.
@@ -233,10 +259,27 @@ fn effective_name<'a>(raw: &'a [u8], mut extra: &'a [u8]) -> Option<&'a [u8]> {
 /// within `budget` inflated bytes in all. Cancel is looked at between members; inflating one
 /// member, up to [`MAX_ENTRY`], isn't interrupted.
 pub(crate) fn read_all_within(bytes: &[u8], budget: usize) -> Result<Vec<(String, Vec<u8>)>, Failure> {
-    read_within(bytes, |_| true, budget, true)
+    read_within(bytes, |_| true, budget, true, |_, _| false)
 }
 
-fn read_within(bytes: &[u8], want: impl Fn(&str) -> bool, budget: usize, spreadsheet: bool) -> Result<Vec<(String, Vec<u8>)>, Failure> {
+/// Reads the requested entries and hands deferred member headers to the caller without
+/// decompressing or charging them. The caller may read a member later under its own limit.
+pub(crate) fn read_deferring(
+    bytes: &[u8],
+    want: impl Fn(&str) -> bool,
+    mut defer: impl FnMut(&str, Member) -> bool,
+) -> Result<Vec<(String, Vec<u8>)>, String> {
+    read_within(bytes, |n| !n.ends_with('/') && want(n), MAX_TOTAL, false, |n, m| !n.ends_with('/') && defer(n, m))
+        .map_err(Failure::message)
+}
+
+fn read_within(
+    bytes: &[u8],
+    want: impl Fn(&str) -> bool,
+    budget: usize,
+    spreadsheet: bool,
+    mut defer: impl FnMut(&str, Member) -> bool,
+) -> Result<Vec<(String, Vec<u8>)>, Failure> {
     let mut budget = budget.min(MAX_TOTAL);
     let bad = || Failure::Layout("not a zip archive (or a damaged one)".to_string());
     let eocd = if spreadsheet {
@@ -303,9 +346,42 @@ fn read_within(bytes: &[u8], want: impl Fn(&str) -> bool, budget: usize, spreads
         };
         let name = String::from_utf8_lossy(name).into_owned();
         p = add(&[p, 46, nl, xl, cl]).ok_or_else(bad)?;
-        if !want(&name) {
+        let member = Member { method, flags, crc, csize, usize_, local, offset };
+        if defer(&name, member) || !want(&name) {
             continue;
         }
+        let data = member.read(bytes, &name, budget)?;
+        budget -= data.len();
+        out.push((name, data));
+    }
+    Ok(out)
+}
+
+/// Central-directory information for a member, with its contents still compressed.
+#[derive(Clone, Copy)]
+pub(crate) struct Member {
+    method: usize,
+    flags: usize,
+    crc: usize,
+    csize: usize,
+    usize_: usize,
+    local: usize,
+    offset: usize,
+}
+
+impl Member {
+    /// Bounds the compressed bytes too, allowing for Deflate's framing overhead.
+    pub(crate) fn read_small(self, bytes: &[u8], name: &str, limit: usize) -> Result<Vec<u8>, Failure> {
+        if self.csize > limit.saturating_mul(2) {
+            return Err(Failure::Member(format!("{name} is too large to read as a declaration")));
+        }
+        self.read(bytes, name, limit)
+    }
+
+    /// Checks and expands just this member, bounded even when its local data lies about its size.
+    pub(crate) fn read(self, bytes: &[u8], name: &str, budget: usize) -> Result<Vec<u8>, Failure> {
+        let Self { method, flags, crc, csize, usize_, local, offset } = self;
+        let bad = || Failure::Layout("not a zip archive (or a damaged one)".to_string());
         // Say what's wrong first: an encrypted entry or a ZIP64 one isn't damaged data.
         if flags & 1 != 0 {
             return Err(Failure::Member(format!("{name} is encrypted; its contents can't be read")));
@@ -340,13 +416,11 @@ fn read_within(bytes: &[u8], want: impl Fn(&str) -> bool, budget: usize, spreads
         if data.len() != usize_ {
             return Err(Failure::Member(format!("{name} is damaged (wrong size)")));
         }
-        budget -= data.len();
         if crc32(&data) as usize != crc {
             return Err(Failure::Member(format!("{name} is damaged (checksum mismatch)")));
         }
-        out.push((name, data));
+        Ok(data)
     }
-    Ok(out)
 }
 
 #[cfg(test)]
