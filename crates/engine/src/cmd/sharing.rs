@@ -661,17 +661,18 @@ fn styled_features(
     let left_out = |from: usize| {
         l.dataset.features.rows().enumerate().skip(from).filter(|(i, ft)| rows.get(*i) == Some(&true) && ft.geometry().is_some()).count()
     };
+    // A layer that can't be given in longitude/latitude fails the page, budget left or not.
+    let to = l.dataset.lonlat_conversion().map_err(|e| format!("{}: {e}", l.name))?;
     if *budget == 0 {
-        *limited += left_out(0);
+        *limited = limited.saturating_add(left_out(0));
         return Ok(());
     }
     let opacity = 1.0 - f64::from(l.transparency.clamp(0.0, 100.0)) / 100.0;
     // Its symbol by expression (no map scale: the page zooms on its own).
     let styler = l.styler(None);
-    let to = l.dataset.lonlat_conversion().map_err(|e| format!("{}: {e}", l.name))?;
     for (row, ft) in l.dataset.features.rows().enumerate() {
         if *budget == 0 {
-            *limited += left_out(row);
+            *limited = limited.saturating_add(left_out(row));
             break;
         }
         if rows.get(row) != Some(&true) {

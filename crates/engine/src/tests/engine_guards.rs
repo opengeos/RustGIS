@@ -698,3 +698,39 @@ fn s3_buckets_without_a_saved_connection_are_said_once() {
     assert!(text.starts_with("8 source(s) read 7 S3 bucket(s)"), "{text}");
     assert!(text.contains("at http://127.0.0.1:9 and 2 more"), "{text}");
 }
+
+/// A layer that can't be given in longitude/latitude still fails the web map once an earlier layer
+/// has used up the feature limit, rather than being counted as left out by the limit.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn web_map_past_the_feature_limit_still_refuses_a_layer_it_cannot_place() {
+    use rustgis_data::{Dataset, Feature, Field, FieldType, Geometry, GeometryType, Value as AttrValue};
+    use rustgis_geom::Coord;
+    use rustgis_map::Layer;
+
+    let point = |id: u64| Feature { id, geometry: Some(Geometry::Point(Coord::new(0.0, 0.0))), attrs: vec![AttrValue::Text("p".into())] };
+    let mut big = Dataset::new("Many", GeometryType::Point, vec![Field::new("name", FieldType::Text)]);
+    big.features.reserve(200_001);
+    for id in 1..=200_001 {
+        big.features.push(point(id));
+    }
+    let mut odd = Dataset::new("Unplaceable", GeometryType::Point, vec![Field::new("name", FieldType::Text)]);
+    odd.features.push(point(1));
+    let mut saved = serde_json::to_value(&odd).unwrap();
+    saved["held_in"] = json!({"Epsg": 1});
+    let odd: Dataset = serde_json::from_value(saved).unwrap();
+    assert!(odd.lonlat_conversion().is_err(), "the fixture's system must not convert");
+
+    let mut s = Session::new(Project::default());
+    // The big layer comes first on the page and uses up the limit.
+    s.map_mut().add_layer(Layer::new(1, big));
+    s.map_mut().add_layer(Layer::new(2, odd));
+    let dir = std::env::temp_dir().join(format!("rustgis-share-unplaceable-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let mark = s.notice_mark();
+    let err = s.run("share.webMap", &json!({"path": dir.join("map.html").display().to_string()})).unwrap_err();
+    assert!(err.contains("Unplaceable"), "{err}");
+    assert!(s.notices_since(mark).iter().all(|n| !n.text.contains("feature limit")), "{:?}", s.notices_since(mark));
+    let _ = std::fs::remove_dir_all(&dir);
+}
