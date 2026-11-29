@@ -53,6 +53,8 @@ pub(crate) struct Chat {
     /// The system's text field open for one of the sheet's fields: its id, the field, and the
     /// provider it was opened for (a provider's settings never take what was typed for another's).
     entering: Option<(String, Field, String)>,
+    /// The replaced field whose late text was said not to be kept ([`take_typed`]): each is said once.
+    late_said: String,
     /// What the system's text field open for the message last held, and how many messages had gone
     /// then ([`assistant::AssistantState::sent`]).
     entered: String,
@@ -212,8 +214,11 @@ pub(crate) fn take_typed(app: &mut RustGisApp, ctx: &egui::Context, typed: Vec<T
                 assistant::apply_settings(app, cfg, before, ctx);
             }
             // A field closes after the next one is opened in its place, with what it hadn't sent yet.
-            Typed::Text { .. } => {
-                app.session.notify(tl!("What was typed wasn't kept: another field was opened while it was typed."), true);
+            Typed::Text { id, .. } => {
+                if state.late_said != id {
+                    app.session.notify(tl!("What was typed wasn't kept: another field was opened while it was typed."), true);
+                    state.late_said = id;
+                }
             }
             Typed::Closed { id, .. } if id == open => state.entering = None,
             Typed::Closed { .. } => {}
@@ -271,7 +276,8 @@ fn doing(app: &RustGisApp) -> String {
     }
 }
 
-/// A tool call in plain words: the command's name, or what the tool does.
+/// A tool call in plain words: the command's name, or what the tool does. In logical order: the
+/// caller puts the line it goes into in display form once.
 fn plain(app: &RustGisApp, name: &str, summary: &str) -> String {
     // A subagent's calls are marked as its.
     let (mark, summary) = match summary.strip_prefix("↳ ") {
@@ -282,25 +288,25 @@ fn plain(app: &RustGisApp, name: &str, summary: &str) -> String {
     let words = match name {
         "run_command" => match app.session.registry.get(first) {
             // Without the dots of a label that opens a dialog: here it ran.
-            Some(spec) => tl!(spec.label).trim_end_matches('…').to_string(),
+            Some(spec) => tl_raw!(spec.label).trim_end_matches('…').to_string(),
             None => first.to_string(),
         },
         "run_tool" => {
             let args: serde_json::Value = summary.split_once(' ').and_then(|(_, json)| serde_json::from_str(json).ok()).unwrap_or_default();
             match args.get("tool").and_then(serde_json::Value::as_str) {
-                Some(tool) => i18n::fmt("Ran the tool {tool}", &[("tool", tool)]),
-                None => tl!("Ran a tool").to_string(),
+                Some(tool) => i18n::fmt_raw("Ran the tool {tool}", &[("tool", tool)]),
+                None => tl_raw!("Ran a tool").to_string(),
             }
         }
-        "list_layers" => tl!("Looked at the layers").to_string(),
-        "view_map" => tl!("Looked at the map").to_string(),
-        "search_commands" => tl!("Looked for a command").to_string(),
-        "search_tools" => tl!("Looked for a tool").to_string(),
-        "describe_tool" => tl!("Read about a tool").to_string(),
-        "read_features" => tl!("Read features").to_string(),
-        "search_docs" | "read_doc" => tl!("Read the user guide").to_string(),
-        "load_skill" => tl!("Loaded a skill").to_string(),
-        "delegate" => tl!("Handed a task to a subagent").to_string(),
+        "list_layers" => tl_raw!("Looked at the layers").to_string(),
+        "view_map" => tl_raw!("Looked at the map").to_string(),
+        "search_commands" => tl_raw!("Looked for a command").to_string(),
+        "search_tools" => tl_raw!("Looked for a tool").to_string(),
+        "describe_tool" => tl_raw!("Read about a tool").to_string(),
+        "read_features" => tl_raw!("Read features").to_string(),
+        "search_docs" | "read_doc" => tl_raw!("Read the user guide").to_string(),
+        "load_skill" => tl_raw!("Loaded a skill").to_string(),
+        "delegate" => tl_raw!("Handed a task to a subagent").to_string(),
         _ => summary.chars().take(60).collect(),
     };
     format!("{mark}{words}")
@@ -422,7 +428,7 @@ fn messages(app: &RustGisApp, ui: &mut Ui, t: &Tokens) {
             }
             Entry::Tool { name, summary, result, error } => {
                 let (mark, ink) = if *error { ("✗", t.red) } else { ("✓", t.green) };
-                let head = RichText::new(format!("{mark} {}", plain(app, name, summary))).size(14.0).color(ink);
+                let head = RichText::new(i18n::display(&format!("{mark} {}", plain(app, name, summary)))).size(14.0).color(ink);
                 egui::CollapsingHeader::new(head).id_salt(("touch_assistant_tool", i)).show(ui, |ui| {
                     ui.label(RichText::new(summary).monospace().small());
                     let shown: String = result.chars().take(2000).collect();
@@ -1010,7 +1016,9 @@ mod tests {
         let ids: Vec<String> = asked.borrow().iter().map(|e| e.id.clone()).collect();
         assert_eq!(ids.len(), 2);
         let mark = held.app.session.notice_mark();
-        held.app.typed.push(Typed::Text { id: ids[0].clone(), text: "late".into() });
+        for text in ["late", "later"] {
+            held.app.typed.push(Typed::Text { id: ids[0].clone(), text: text.into() });
+        }
         held.app.typed.push(Typed::Closed { id: ids[0].clone(), failed: None });
         held.frame(Vec::new());
         assert_eq!(held.app.assistant.input, "");
@@ -1022,6 +1030,30 @@ mod tests {
         held.frame(Vec::new());
         assert_eq!(held.app.assistant.input, "Zoom in");
         assert!(said(&held, mark).is_empty(), "{:?}", said(&held, mark));
+    }
+
+    /// In a right-to-left language the strip's words are put in display form once, not the part
+    /// of them a tool call fills in again.
+    #[test]
+    fn the_strips_words_are_put_in_display_form_once() {
+        let mut held = Held::new();
+        provider(&mut held, "custom", "test");
+        answering(&mut held, vec![command("c1", "map.goToXY", json!({"lon": 139.7, "lat": 35.7}))]);
+        let ctx = held.ctx.clone();
+        assistant::send(&mut held.app, "Zoom to Tokyo".into(), &ctx);
+        held.frame(Vec::new());
+        held.frame(Vec::new());
+        let before = i18n::current();
+        i18n::set_current(i18n::Lang::from_code("fa").unwrap());
+        let label = tl_raw!(held.app.session.registry.get("map.goToXY").unwrap().label).trim_end_matches('…').to_string();
+        let line = |step: &str| i18n::fmt("{step} · thinking…", &[("step", step)]);
+        let once = line(&format!("✓ {label}"));
+        let twice = line(&format!("✓ {}", i18n::display(&label)));
+        let said = doing(&held.app);
+        i18n::set_current(before);
+        assert!(!label.is_ascii(), "{label} has a translation");
+        assert_ne!(once, twice, "the test can tell");
+        assert_eq!(said, once);
     }
 
     /// The Layers button isn't on a strip of map too short for it, and is back as the sheet lowers.

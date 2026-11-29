@@ -13,8 +13,8 @@
 //! that follows the layer's data design: value lists, ranges and feature templates) and the More
 //! sheet (full extent, undo, the project, the device's position, the desktop interface) and the
 //! Assistant's sheet (see [`assistant`]). A sheet is lowered by its ×, a swipe down on its heading,
-//! a tap on the map above it, or the system's Back. Where a shell reports the device's position (`RustGisApp::position`), it is drawn on the
-//! map and the capture cross can be put on it.
+//! a tap on the map above it, or the system's Back. Where a shell reports the device's position
+//! (`RustGisApp::position`), it is drawn on the map and the capture cross can be put on it.
 //! The form marks the fields the layer's constraint rules require, narrows a field to the values
 //! its contingent value sets leave it, has a calendar for dates, and keeps the field being typed
 //! in above the soft keyboard (see [`form`]).

@@ -1632,6 +1632,13 @@ pub(crate) mod tests {
         assert_eq!(app.assistant.asked.len(), 2);
         app.assistant.input = "b".repeat(500 << 10);
         assert!(ask(&mut app, 10).is_err());
+        app.assistant.input.clear();
+        app.assistant.asked.clear();
+        for _ in 0..64 {
+            assert!(ask(&mut app, 1).is_ok());
+        }
+        assert!(ask(&mut app, 1).is_err_and(|e| e.contains("64")));
+        assert_eq!(app.assistant.asked.len(), 64);
     }
 
     /// A message waits for text a phone's own field sent until the touch interface takes it, and

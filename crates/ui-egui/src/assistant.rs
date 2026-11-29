@@ -171,6 +171,12 @@ impl AssistantState {
     /// Takes a message a command asked to send, unless what waits, in the box and apart, would pass
     /// [`MAX_WAITING`] with it.
     pub(crate) fn ask(&mut self, text: &str) -> Result<(), String> {
+        if self.asked.len() >= MAX_ASKED {
+            return Err(crate::i18n::fmt(
+                "At most {count} messages wait for the assistant: this one isn't sent.",
+                &[("count", &MAX_ASKED.to_string())],
+            ));
+        }
         let waiting = self.asked.iter().fold(self.input.len(), |n, t| n.saturating_add(t.len()));
         if waiting.saturating_add(text.len()) > MAX_WAITING {
             return Err(crate::i18n::fmt(
@@ -224,6 +230,9 @@ impl AssistantState {
 /// The most text that waits to be sent, in bytes: the message being written and those commands
 /// asked for.
 const MAX_WAITING: usize = 1 << 20;
+
+/// The most messages commands asked for that wait to be sent.
+const MAX_ASKED: usize = 64;
 
 /// The ids of the settings fields typed into: changes are saved once none has focus.
 pub(crate) const FIELDS: [&str; 3] = ["assistant_model", "assistant_url", "assistant_key"];
