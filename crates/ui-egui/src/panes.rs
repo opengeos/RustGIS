@@ -5524,7 +5524,9 @@ fn legend_list(app: &mut RustGisApp, ui: &mut Ui, l: &Layer, t: &Tokens) {
             };
             let mut seen = std::collections::HashSet::new();
             // The classes ticked to be grouped, by value (not by row, which another can take).
-            let ticks_key = egui::Id::unique(("group_classes", l.id, l.renderer.field().unwrap_or_default()));
+            // Layer ids repeat across maps, so the map is part of the key.
+            let map = (app.session.project.active_map, app.session.map().name.clone());
+            let ticks_key = egui::Id::unique(("group_classes", map, l.id, l.renderer.field().unwrap_or_default()));
             let ticks: Vec<String> = ui.data(|d| d.get_temp(ticks_key)).unwrap_or_default();
             // Those still listed, in the list's order.
             let mut ticked = Vec::new();
@@ -10146,6 +10148,40 @@ pub(crate) mod tests {
         assert_eq!(legend[0].label, format!("{}, {}", listed[0].label, listed[1].label));
         assert_eq!(h.state().session.undo_depth(), depth + 1);
         assert!(h.query_by_label("Group").is_none(), "the ticks are cleared");
+    }
+
+    /// Layer ids repeat across maps: the ticks made on one map's layer aren't another's.
+    #[test]
+    fn class_ticks_stay_with_their_map() {
+        use egui::accesskit::Role;
+        use egui_kittest::kittest::Queryable;
+
+        let mut app = RustGisApp::with_sample();
+        app.run("layer.symbology", json!({"layer": "Countries", "type": "unique", "field": "continent"})).unwrap();
+        let id = layer(&app, "Countries");
+        let map = app.session.map().name.clone();
+        let mut other = app.session.map().clone();
+        other.name = "Other map".into();
+        app.session.project.maps.push(other);
+        let mut h = egui_kittest::Harness::builder().with_size(vec2(600.0, 900.0)).with_max_steps(8).build_ui_state(
+            move |ui, app: &mut RustGisApp| {
+                let layer = app.session.map().layer(id).unwrap().clone();
+                legend_list(app, ui, &layer, &Tokens::light());
+            },
+            app,
+        );
+        h.run_steps(2);
+        for i in 0..2 {
+            h.query_all_by_role(Role::CheckBox).nth(i).unwrap().click();
+            h.run_steps(2);
+        }
+        assert!(h.query_by_label("Group").is_some());
+        h.state_mut().run("map.activate", json!({"name": "Other map"})).unwrap();
+        h.run_steps(2);
+        assert!(h.query_by_label("Group").is_none(), "the other map's layer has no ticks");
+        h.state_mut().run("map.activate", json!({"name": map})).unwrap();
+        h.run_steps(2);
+        assert!(h.query_by_label("Group").is_some(), "its own are still there");
     }
 
     /// Editing opacity must not turn a transparent red or a near-transparent colour into black.

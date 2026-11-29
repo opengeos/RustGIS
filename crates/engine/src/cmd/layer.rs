@@ -8473,7 +8473,8 @@ fn group_classes(s: &mut Session, p: &Value) -> CmdResult {
             && let Some(a) = at.and_then(|i| hidden.alphas.get(i).copied())
         {
             for ((k, _), alpha) in classes.iter().zip(&mut hidden.alphas) {
-                if others.contains(k.as_str()) {
+                // Every entry of a repeated value, the first one's too.
+                if others.contains(k.as_str()) || *k == group.first {
                     *alpha = a;
                 }
             }
