@@ -3465,7 +3465,9 @@ fn gpu_turned(
     let (mut cmds, mut clips) = (Vec::new(), Vec::new());
     let (mut attribution, mut tiles_pending, mut tile_errors, mut clear) = (Vec::<String>::new(), false, Vec::<String>::new(), [0.0; 4]);
     let (mut partial, mut pending_in_place) = (Vec::<(u32, String)>::new(), Vec::<u32>::new());
-    let mut absences = tile_errors::Bands::default();
+    // No band says a layer has no tile in view: a map with tile layers isn't drawn here
+    // (`gpu_may_turn`).
+    let absent = Vec::new();
     let mut plain = true;
     let last = bands.len().saturating_sub(1);
     for (i, b) in bands.iter().enumerate() {
@@ -3512,8 +3514,7 @@ fn gpu_turned(
                 attribution.push(a);
             }
         }
-        absences.band(&scene.absent);
-        for e in scene.tile_errors.into_iter().filter(|e| !scene.absent.contains(e)) {
+        for e in scene.tile_errors {
             if !tile_errors.contains(&e) {
                 tile_errors.push(e);
             }
@@ -3566,8 +3567,6 @@ fn gpu_turned(
         clips.push(CmdClip { upright: true, ..CmdClip::ALL });
     }
     let unplaced = if map.label_display.show_unplaced { placed.unplaced } else { Vec::new() };
-    let absent = absences.finish();
-    tile_errors.extend(absent.iter().cloned());
     Some(GpuScene {
         clear,
         cmds,

@@ -1092,6 +1092,11 @@ pub(crate) mod tests {
             } else if url == "https://tiles.test/style.json" {
                 let style = r##"{"version": 8, "sources": {}, "layers": [{"id": "bg", "type": "background", "paint": {"background-color": "#2050e0"}}]}"##;
                 done(Ok(style.as_bytes().to_vec()));
+            } else if url == "https://tiles.test/one-gone-style.json" {
+                let source = |kind: &str| serde_json::json!({"type": "raster", "tiles": [format!("https://tiles.test/{kind}/{{z}}/{{x}}/{{y}}.png")]});
+                let style = serde_json::json!({"version": 8, "sources": {"there": source("red"), "retired": source("gone")},
+                    "layers": [{"id": "a", "type": "raster", "source": "there"}, {"id": "b", "type": "raster", "source": "retired"}]});
+                done(Ok(serde_json::to_vec(&style).unwrap()));
             } else if url == "https://tiles.test/missing-source-style.json" {
                 let style = serde_json::json!({"version": 8,
                 "sources": {
@@ -1852,14 +1857,40 @@ pub(crate) mod tests {
             map.graticule = false;
             map.tiles.push(TileLayer::new("Layer", TileKind::Raster, format!("https://tiles.test/{kind}/{{z}}/{{x}}/{{y}}.png")));
             let cpu = crate::render_complete(&mut map, &view).unwrap().tile_errors;
-            let Some(RenderOutput::Gpu(scene)) = crate::render_backend(&mut map, &view, Backend::Gpu) else { panic!("a gpu scene") };
-            (cpu, scene.tile_errors)
+            // Asked of the GPU, a tilted map with a tile layer is drawn on the CPU too.
+            let Some(RenderOutput::Cpu(asked)) = crate::render_backend(&mut map, &view, Backend::Gpu) else { panic!("a CPU frame") };
+            (cpu, asked.tile_errors)
         };
         let none = |e: &Vec<String>| matches!(&e[..], [e] if e.starts_with("Layer: none of the tiles in view"));
         let (cpu, gpu) = says("gone");
         assert!(none(&cpu) && none(&gpu), "{cpu:?} {gpu:?}");
         let (cpu, gpu) = says("deep");
         assert!(cpu.is_empty() && gpu.is_empty(), "{cpu:?} {gpu:?}");
+    }
+
+    /// A style of several sources names the one without a tile in view: the others drew theirs.
+    #[test]
+    fn a_style_names_its_source_without_a_tile_in_view() {
+        serve();
+        let camera = Camera { center: lonlat_to_merc(Coord::new(11.25, 50.0)), res: 2000.0, bearing: 0.0, pitch: 0.0 };
+        let view = View { width: 200.0, height: 100.0, pixels_per_point: 1.0, camera, sky: false };
+        let mut map = Map::new("Map");
+        map.basemap = rustgis_map::Basemap::Blank;
+        map.tiles.push(TileLayer::new("Style", TileKind::Style, "https://tiles.test/one-gone-style.json"));
+        let r = crate::render_complete(&mut map, &view).unwrap();
+        let said = "Style: its source \"retired\": none of the tiles in view are on the server (HTTP 404)";
+        assert!(matches!(&r.tile_errors[..], [e] if e.starts_with(said)), "{:?}", r.tile_errors);
+        assert!(r.pixmap.pixel(100, 50).is_some_and(|p| p.red() > 200 && p.green() < 60), "the other source drew");
+        let live = place_said(&map.tiles[0], &view);
+        assert_eq!(live.as_deref(), r.tile_errors[0].strip_prefix("Style: "), "placed for the GPU, the same");
+    }
+
+    /// What a raster tile layer placed for the GPU says.
+    fn place_said(t: &TileLayer, view: &View) -> Option<String> {
+        // It fetches past the view: asked again once those are here.
+        super::live(&super::spec(t), 1.0, view)?;
+        rustgis_tiles::cache::wait(std::time::Duration::from_secs(60));
+        super::live(&super::spec(t), 1.0, view).and_then(|l| l.error)
     }
 
     /// What a PNG export of `tiles` (name, address) says.

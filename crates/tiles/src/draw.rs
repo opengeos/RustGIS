@@ -294,7 +294,7 @@ pub(crate) fn draw_layers(
             let selected = tiles_in(src, &reach, None, frame, zoom, &mut out.pending, &mut out.error);
             retry |= selected.retry;
             if let Some(none) = selected.absent {
-                add_error(&mut out.absent, none);
+                add_error(&mut out.absent, of_source(r, src_id, none));
             }
             items.insert(src_id.to_string(), selected.items);
         }
@@ -463,7 +463,7 @@ fn place_as(
             let Some(src) = r.style.sources.iter().find(|s| s.0 == src_id).map(|s| &s.1) else { continue };
             let list = tiles_in(src, view, Some(reach), frame, zoom, &mut out.pending, &mut out.error);
             if let Some(none) = list.absent {
-                add_error(&mut out.absent, none);
+                add_error(&mut out.absent, of_source(&r, src_id, none));
             }
             items.insert(src_id, list.items);
         }
@@ -802,6 +802,17 @@ pub(crate) fn tiles_in(
     }
     let absent = first_status.filter(|_| pictures && not_there == asked).map(none_on_the_server);
     TileSelection { items: stand_ins, mesh_gaps, retry, absent }
+}
+
+/// What says that source `id` has no tile in view: named in a style of several, as the others may
+/// have drawn theirs.
+fn of_source(r: &Resolved, id: &str, none: String) -> String {
+    if r.style.sources.len() < 2 {
+        return none;
+    }
+    // A style's own text: short, and without what a drawing's errors are split at.
+    let id: String = id.chars().filter(|c| !c.is_control() && *c != ';').take(60).collect();
+    format!("its source \"{id}\": {none}")
 }
 
 /// What to say of a picture source whose server has none of the tiles in view, answering
