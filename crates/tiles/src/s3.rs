@@ -1293,10 +1293,15 @@ mod tests {
             assert_eq!(aws_region(&format!("https://{host}/k"), "eu-west-1"), region, "{host}");
         }
         assert!(parse_aws_host("dualstack.amazonaws.com").is_none());
-        // A region whose first word is longer than two letters (the European Sovereign Cloud's).
-        let esc = "mine.s3.eusc-de-east-1.amazonaws.com";
-        assert!(aws_host("https", &format!("https://{esc}"), esc));
-        assert_eq!(aws_region(&format!("https://{esc}/k"), "us-east-1"), "eusc-de-east-1");
+        // A region code whose first word has up to four letters, such as `eusc-de-east-1`, has a
+        // region's form. (That region is served at amazonaws.eu, which isn't AWS S3 here, as before.)
+        assert!(valid_aws_region("eusc-de-east-1") && !valid_aws_region("abcde-de-east-1"));
+        assert!(parse_aws_host("mine.s3.eusc-de-east-1.amazonaws.eu").is_none());
+        // Website endpoints serve public objects only and take no signed request: never AWS S3.
+        for website in ["mine.s3-website-us-east-1.amazonaws.com", "mine.s3-website.eu-west-1.amazonaws.com"] {
+            assert!(!aws_host("https", &format!("https://{website}"), website), "{website}");
+            assert_eq!(aws_bucket(website, &format!("{website}/k")), None, "{website}");
+        }
         assert!(parse_aws_host("mine.s3-fips.amazonaws.com").is_none());
     }
 
