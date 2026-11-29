@@ -3,8 +3,10 @@
 use super::*;
 use crate::RustGisApp;
 use crate::widgets::Dragged;
-use egui::Ui;
+use egui::{Ui, vec2};
+use rustgis_engine::map::Drawn;
 use rustgis_engine::map::layout::{Element, ElementKind, Layout, LegendFit, MAX_LEGEND_COLUMNS};
+use rustgis_engine::render::layout::{legend_lists, legend_place};
 use serde_json::{Value, json};
 
 /// A legend's rows in the grid.
@@ -103,7 +105,7 @@ pub(super) fn legend_layers(app: &mut RustGisApp, ui: &mut Ui, layout: &Layout, 
     // The layers a legend lists: a checkbox for each vector layer of its frame's map, each raster
     // drawn by classes (#1679) and each WMS or WMTS layer with a legend, ticked when listed. Names
     // gone from the map drop out of the list as it's written back.
-    if let ElementKind::Legend { frame, exclude, .. } = &e.kind {
+    if let ElementKind::Legend { frame, exclude, layer_order, .. } = &e.kind {
         let map = layout.element(*frame).and_then(|f| match &f.kind {
             ElementKind::MapFrame { map, .. } => app.session.project.maps.iter().find(|m| m.name.eq_ignore_ascii_case(map)),
             _ => None,
@@ -112,39 +114,70 @@ pub(super) fn legend_layers(app: &mut RustGisApp, ui: &mut Ui, layout: &Layout, 
             .map(|m| {
                 // Once each: layers may share a name, and the legend leaves names out.
                 let mut names: Vec<String> = Vec::new();
-                let listed = m.layers.iter().filter(|l| rustgis_engine::render::layout::legend_lists(l)).map(|l| &l.name);
-                for name in listed.chain(m.tiles.iter().filter(|t| !t.legends.is_empty()).map(|t| &t.name)) {
+                let listed = m.stack().into_iter().filter_map(|d| match d {
+                    Drawn::Layer(i) => m.layers.get(i).filter(|l| legend_lists(l)).map(|l| &l.name),
+                    Drawn::Tile(i) => m.tiles.get(i).filter(|t| !t.legends.is_empty()).map(|t| &t.name),
+                });
+                for name in listed {
                     if !names.iter().any(|n| n.eq_ignore_ascii_case(name)) {
                         names.push(name.clone());
                     }
                 }
+                // As the legend draws them.
+                names.sort_by_cached_key(|n| legend_place(layer_order, n));
                 names
             })
             .unwrap_or_default();
+        let on_map = |x: &str| {
+            map.is_some_and(|m| m.layers.iter().map(|l| &l.name).chain(m.tiles.iter().map(|t| &t.name)).any(|n| n.eq_ignore_ascii_case(x)))
+        };
         // The names left out that the map still has, those not listed here (a raster's on a ramp)
         // too.
-        let kept: Vec<String> = exclude
-            .iter()
-            .filter(|x| {
-                map.is_some_and(|m| {
-                    m.layers.iter().map(|l| &l.name).chain(m.tiles.iter().map(|t| &t.name)).any(|n| n.eq_ignore_ascii_case(x))
-                })
-            })
-            .cloned()
-            .collect();
+        let kept: Vec<String> = exclude.iter().filter(|x| on_map(x)).cloned().collect();
+        // The same for the names ordered that aren't listed here.
+        let unlisted: Vec<&String> = layer_order.iter().filter(|x| on_map(x) && !names.iter().any(|n| n.eq_ignore_ascii_case(x))).collect();
         if !names.is_empty() {
             ui.add_space(4.0);
-            egui::CollapsingHeader::new(tl!("Layers")).id_salt(("legend_layers", id)).default_open(!exclude.is_empty()).show(ui, |ui| {
+            let open = !exclude.is_empty() || !layer_order.is_empty();
+            egui::CollapsingHeader::new(tl!("Layers")).id_salt(("legend_layers", id)).default_open(open).show(ui, |ui| {
                 let left_out = |n: &str| exclude.iter().any(|x| x.eq_ignore_ascii_case(n));
-                for n in &names {
-                    let mut listed = !left_out(n);
-                    if ui.checkbox(&mut listed, n.as_str()).on_hover_text(tl!("List this layer in the legend")).changed() {
-                        let mut next: Vec<&String> = kept.iter().filter(|x| !x.eq_ignore_ascii_case(n)).collect();
-                        if !listed {
-                            next.push(n);
+                // The place a row moves with, up or down.
+                let mut swap = None;
+                for (i, n) in names.iter().enumerate() {
+                    // The arrows on the right, the name in what they leave.
+                    let row = vec2(ui.available_width(), ui.spacing().interact_size.y);
+                    ui.allocate_ui_with_layout(row, egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let down = egui::Button::new("▼").small();
+                        if ui.add_enabled(i + 1 < names.len(), down).on_hover_text(tl!("Move down")).clicked() {
+                            swap = Some((i, i + 1));
                         }
-                        update(app, json!({"exclude": next}));
-                    }
+                        if ui.add_enabled(i > 0, egui::Button::new("▲").small()).on_hover_text(tl!("Move up")).clicked() {
+                            swap = Some((i - 1, i));
+                        }
+                        ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                            ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Truncate);
+                            let mut listed = !left_out(n);
+                            if ui.checkbox(&mut listed, n.as_str()).on_hover_text(tl!("List this layer in the legend")).changed() {
+                                let mut next: Vec<&String> = kept.iter().filter(|x| !x.eq_ignore_ascii_case(n)).collect();
+                                if !listed {
+                                    next.push(n);
+                                }
+                                update(app, json!({"exclude": next}));
+                            }
+                        });
+                    });
+                }
+                if let Some((a, b)) = swap {
+                    let mut next: Vec<&String> = names.iter().collect();
+                    next.swap(a, b);
+                    // Those ordered but not listed stay ordered, after these.
+                    next.extend(&unlisted);
+                    update(app, json!({"layerOrder": next}));
+                }
+                if !layer_order.is_empty()
+                    && ui.button(tl!("Map order")).on_hover_text(tl!("List the layers as the map draws them")).clicked()
+                {
+                    update(app, json!({"layerOrder": []}));
                 }
             });
         }
