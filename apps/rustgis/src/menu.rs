@@ -38,7 +38,7 @@ pub enum Action {
     Cut,
     Copy,
     Paste,
-    /// Selects all of a focused text field (⌘A, as egui reads it).
+    /// Presses ⌘A: a focused text field or select.all takes it.
     SelectAll,
     /// Closes the window: the save prompt asks first.
     CloseWindow,
@@ -496,7 +496,8 @@ mod tests {
     use rustgis_engine::{Project, Session};
 
     /// Every item runs a command that exists, with parameters that parse; a fixed shortcut isn't
-    /// one the keymap gives another command; every shortcut shown has ⌘ and a key code.
+    /// one the keymap gives another command (Select All forwards its own); every shortcut shown
+    /// has ⌘ and a key code.
     #[test]
     fn items_name_commands_that_exist() {
         let mut app = RustGisApp::new(Session::new(Project::default()));
@@ -530,7 +531,13 @@ mod tests {
                 if let Some((key, shift)) = fixed {
                     let k = KeyboardShortcut::new(if shift { Modifiers::COMMAND | Modifiers::SHIFT } else { Modifiers::COMMAND }, key);
                     let taken = app.shortcut_command(k);
-                    assert!(taken.is_none(), "{label}: the keymap gives {key:?} to {taken:?}");
+                    if action == SelectAll {
+                        // The menu forwards ⌘A as a key event: the text field or select.all takes
+                        // it, just as when typed. This binding is intentional, not a collision.
+                        assert_eq!(taken.as_deref(), Some("select.all"), "{label}: its forwarded key");
+                    } else {
+                        assert!(taken.is_none(), "{label}: the keymap gives {key:?} to {taken:?}");
+                    }
                 }
             }
         }
