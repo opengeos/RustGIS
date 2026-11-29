@@ -12752,6 +12752,66 @@ fn layer_group_classes_makes_one_legend_entry() {
     assert!(s.run("layer.groupClasses", &json!({"layer": "Countries", "values": ["a", "b"]})).is_err());
 }
 
+/// `layer.orderClasses`: the classes keep the order given (#3319); one undo brings the sort back.
+#[test]
+fn layer_order_classes_keeps_the_order_given() {
+    let mut s = world();
+    s.run("layer.symbology", &json!({"layer": "Countries", "type": "unique", "field": "continent"})).unwrap();
+    let renderer = |s: &Session| s.map().layer_by_name("Countries").unwrap().renderer.clone();
+    let legend = |s: &Session| renderer(s).legend().into_iter().map(|e| e.label).collect::<Vec<_>>();
+    let before = legend(&s);
+    assert_eq!(before[..2], ["Africa", "Antarctica"]);
+    let r = s.run("layer.orderClasses", &json!({"layer": "Countries", "values": ["Oceania", "Atlantis", "Asia"]})).unwrap();
+    assert_eq!(r["skipped"], json!(["Atlantis"]));
+    assert_eq!(r["classes"].as_array().unwrap()[..3], [json!("Oceania"), json!("Asia"), json!("Africa")]);
+    assert!(s.notices.iter().any(|n| n.text.contains("'Atlantis'")));
+    let ordered = legend(&s);
+    assert_eq!(ordered[..3], ["Oceania", "Asia", "Africa"]);
+    assert_eq!(ordered.last().map(String::as_str), Some("<all other values>"));
+    // Saved with the project.
+    let saved = serde_json::to_string(s.map()).unwrap();
+    let opened: rustgis_map::Map = serde_json::from_str(&saved).unwrap();
+    assert_eq!(opened.layer_by_name("Countries").unwrap().renderer, renderer(&s));
+    // Classify again: the classes keep their places.
+    s.run("layer.symbology", &json!({"layer": "Countries", "type": "unique", "field": "continent"})).unwrap();
+    assert_eq!(legend(&s), ordered);
+    // One undo each.
+    s.run("edit.undo", &Value::Null).unwrap();
+    assert_eq!(legend(&s), ordered);
+    s.run("edit.undo", &Value::Null).unwrap();
+    assert_eq!(legend(&s), before);
+    s.run("edit.redo", &Value::Null).unwrap();
+    assert_eq!(legend(&s), ordered);
+    s.run("layer.orderClasses", &json!({"layer": "Countries", "by": "name"})).unwrap();
+    assert_eq!(legend(&s), before);
+    let rustgis_map::Renderer::Unique { keep_order, .. } = renderer(&s) else { panic!("unique renderer expected") };
+    assert!(!keep_order);
+    let sorted = renderer(&s);
+    for bad in [
+        json!({"layer": "Countries"}),
+        json!({"layer": "Countries", "values": []}),
+        json!({"layer": "Countries", "values": "Asia"}),
+        json!({"layer": "Countries", "values": [true]}),
+        json!({"layer": "Countries", "by": "count"}),
+        json!({"layer": "Countries", "values": ["Asia"], "by": "name"}),
+    ] {
+        assert!(s.run("layer.orderClasses", &bad).is_err(), "{bad}");
+    }
+    assert_eq!(renderer(&s), sorted);
+    // An opacity No Fill saved stays with its class.
+    s.run("layer.classStyle", &json!({"layer": "Countries", "value": "Asia", "color": "#FF000080"})).unwrap();
+    s.run("layer.noFill", &json!({"layer": "Countries"})).unwrap();
+    s.run("layer.orderClasses", &json!({"layer": "Countries", "values": ["Oceania", "Asia"]})).unwrap();
+    s.run("layer.restoreFill", &json!({"layer": "Countries"})).unwrap();
+    let rustgis_map::Renderer::Unique { classes, .. } = renderer(&s) else { panic!("unique renderer expected") };
+    let alpha = |v: &str| classes.iter().find(|c| c.0 == v).map(|c| c.1.fill.a());
+    assert_eq!(alpha("Asia"), Some(0x80));
+    assert_ne!(alpha("Oceania"), Some(0x80));
+    // Only Unique Values has classes to order.
+    s.run("layer.symbology", &json!({"layer": "Countries", "type": "graduated", "field": "pop_est", "classes": 3})).unwrap();
+    assert!(s.run("layer.orderClasses", &json!({"layer": "Countries", "by": "name"})).is_err());
+}
+
 /// Grouping says how many classes lost strokes or fills of their own, shown or hidden by No Fill,
 /// and nothing when none did.
 #[test]

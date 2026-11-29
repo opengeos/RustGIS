@@ -278,6 +278,18 @@ group, tick its classes and group them with the new label. By command:
 layer.groupClasses={"layer":"Countries","values":["1. High income: OECD","2. High income: nonOECD"],"label":"High income"}
 ```
 
+Unique Values classes are listed by value when the values are numbers, otherwise by name. Classes
+that are ordinal words (High, Medium, Low) can keep the order you give them instead: the values
+named come first, in that order, and the other classes follow. Values with no class are named in a
+notice and skipped. Classifying again keeps the classes that remain in their places and adds the new
+values at the end; `"by": "name"` sorts them again. A style sets the same order with
+`"keep_order": true` next to its `classes`. By command:
+
+```text
+layer.orderClasses={"layer":"Hazard","values":["High","Medium","Low"]}
+layer.orderClasses={"layer":"Hazard","by":"name"}
+```
+
 `value` names a Unique Values class, `index` a Graduated Colors class (0 is the lowest) and
 `other` the `<all other values>` class; `outline` sets a class's outline colour.
 `#RRGGBBAA` sets the fill opacity exactly for every geometry type: `FF` is fully opaque for
