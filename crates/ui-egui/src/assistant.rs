@@ -861,6 +861,12 @@ pub(crate) fn poll(app: &mut RustGisApp, ctx: &egui::Context) {
         ctx.request_repaint();
     }
     let ready = !key_loading(app) && !app.assistant.pictures.reading() && !typed;
+    // The user's own message goes before one a command asked for: it was sent before that was said.
+    if app.assistant.send_when_ready && ready {
+        app.assistant.send_when_ready = false;
+        let text = app.assistant.input.clone();
+        send_from(app, text, true, ctx);
+    }
     if ready {
         while !app.assistant.busy() && !app.assistant.asked.is_empty() {
             let text = app.assistant.asked.remove(0);
@@ -875,11 +881,6 @@ pub(crate) fn poll(app: &mut RustGisApp, ctx: &egui::Context) {
             app.assistant.hold();
             app.session.notify(tl!("The assistant is busy; stop it or wait for it to finish."), true);
         }
-    }
-    if app.assistant.send_when_ready && ready {
-        app.assistant.send_when_ready = false;
-        let text = app.assistant.input.clone();
-        send_from(app, text, true, ctx);
     }
     // The reply's text so far, as it streams in.
     if let Some((generation, chunks)) = &app.assistant.chunks {

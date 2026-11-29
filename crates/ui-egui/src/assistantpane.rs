@@ -1618,6 +1618,25 @@ pub(crate) mod tests {
         }
     }
 
+    /// A message the user sent goes before one a command asked for meanwhile, which is then held
+    /// in the box with a notice, as any message while the assistant is busy.
+    #[test]
+    fn a_message_the_user_sent_goes_before_one_a_command_asked_for() {
+        let mut app = RustGisApp::with_sample();
+        let mut cfg = Config::from_env("custom");
+        cfg.model = "test".into();
+        app.assistant.agent = Some(Agent::new(cfg, &app.session));
+        app.assistant.loaded = true;
+        app.services.http = Some(Box::new(|_, _| {}));
+        app.assistant.input = "mine".into();
+        app.assistant.send_when_ready = true;
+        app.assistant.asked.push("theirs".into());
+        poll(&mut app, &egui::Context::default());
+        let agent = app.assistant.agent.as_ref().unwrap();
+        assert!(matches!(agent.transcript.first(), Some(Entry::User(t)) if t == "mine"), "{:?}", agent.transcript);
+        assert_eq!(app.assistant.input, "theirs");
+    }
+
     /// What commands ask to send is refused past a limit, whether one message or many, and counting
     /// what the box holds; what was taken before is kept.
     #[test]
