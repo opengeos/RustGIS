@@ -3048,11 +3048,14 @@ impl RustGisApp {
         let name = name.replace(['/', '\\'], "_");
         // Of something without a name: an extension alone isn't read as one.
         let name = if name.rfind('.') == Some(0) { format!("untitled{name}") } else { name };
-        params["path"] = json!(name);
+        params.as_object_mut().ok_or("parameters are an object")?.insert("path".into(), json!(name));
         let offered = offered.unwrap_or_else(|| Self::offered(&name));
         // A phone's file goes to the system to save: nothing limits it but memory, as before.
-        let most =
-            if cfg!(any(target_os = "android", target_os = "ios")) { usize::MAX } else { rustgis_engine::cmd::exports::MAX_DOWNLOAD_BYTES };
+        let most = if cfg!(any(target_os = "android", target_os = "ios")) {
+            rustgis_engine::cmd::exports::NO_DOWNLOAD_LIMIT
+        } else {
+            rustgis_engine::cmd::exports::MAX_DOWNLOAD_BYTES
+        };
         #[cfg(test)]
         let most = self.offer_most.unwrap_or(most);
         let outer = (self.session.offer_files(Some(most)), self.offering.replace(offered));

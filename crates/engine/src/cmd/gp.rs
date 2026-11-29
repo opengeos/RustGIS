@@ -3898,7 +3898,7 @@ fn queue(s: &mut Session, file_name: String, bytes: Arc<Vec<u8>>, from: Delivery
         Err(shared) => shared,
     };
     let cap = s.download_cap();
-    let held = if cap == usize::MAX { 0 } else { s.waiting_download_bytes() };
+    let held = if cap == super::exports::NO_DOWNLOAD_LIMIT { 0 } else { s.waiting_download_bytes() };
     // An export whose writer takes a limit was stopped at it; this is what holds the others (a
     // picture, an SVG, a PDF past its pages, the file a raster layer holds) to it.
     // Measured as the queue counts what waits: by what the file holds, its spare room included.

@@ -1863,7 +1863,7 @@ impl Session {
 
     /// For a front end whose button saves by downloading: until it is set back, a command that
     /// takes a path queues its file ([`Session::take_gp_files`]) as a browser's script does, held
-    /// to `most` bytes (`usize::MAX` for no limit but memory). It leaves saying that the file was
+    /// to `most` bytes ([`cmd::exports::NO_DOWNLOAD_LIMIT`] for no limit but memory). It leaves saying that the file was
     /// offered to the front end. Gives what was set before.
     pub fn offer_files(&mut self, most: Option<usize>) -> Option<usize> {
         std::mem::replace(&mut self.offering, most)
@@ -1892,7 +1892,7 @@ impl Session {
         let waiting = self.waiting_download_bytes();
         // No limit stays none whatever waits.
         let cap = self.download_cap();
-        let bytes = if cap == usize::MAX { cap } else { cap.saturating_sub(waiting) };
+        let bytes = if cap == cmd::exports::NO_DOWNLOAD_LIMIT { cap } else { cap.saturating_sub(waiting) };
         if self.waiting_download_count() >= cmd::exports::MAX_DOWNLOADS || bytes == 0 {
             return Err(cmd::gp::queue_full(self.download_cap()));
         }

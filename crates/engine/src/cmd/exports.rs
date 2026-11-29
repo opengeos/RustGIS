@@ -158,8 +158,9 @@ impl<'a> Output<'a> {
     /// A file that is written, or kept in the session: nothing limits it here.
     pub(crate) const UNLIMITED: Output<'static> = Output { path: "", room: None };
 
-    /// A file the front end gets from the session itself, called `path` when it is refused: held to
-    /// the room a download has where files are downloaded.
+    /// A file the front end gets from the session itself, held to the room a download has where
+    /// files are downloaded. Its name isn't known until it is made, so a refusal calls it `path`,
+    /// what kind of file it is.
     pub(crate) fn here(s: &Session, path: &'a str) -> Result<Output<'a>, String> {
         Ok(Output { path, room: s.download_room()? })
     }
@@ -289,12 +290,15 @@ pub(crate) fn mib(bytes: usize) -> usize {
 /// `rustgis_data::memory::planned` would give its floor there.
 pub const MAX_DOWNLOAD_BYTES: usize = 256 << 20;
 
+/// What [`Session::offer_files`] is given for files that nothing limits but memory.
+pub const NO_DOWNLOAD_LIMIT: usize = usize::MAX;
+
 /// Every feature of layer `l`, read in place, for a file made in memory to be downloaded: refused
 /// past [`MAX_DOWNLOAD_BYTES`] of features, before any is read when the source's count alone says
 /// so. A definition query is applied after the read, so it doesn't make the read smaller. Where
 /// the file has no limit, neither has the read.
 pub(super) fn read_for_download(l: &rustgis_map::Layer, room: Room) -> Result<(Dataset, rustgis_map::Unreadable), String> {
-    if room.bytes == usize::MAX { l.load_all_counted() } else { read_for_download_after(l, 0) }
+    if room.bytes == NO_DOWNLOAD_LIMIT { l.load_all_counted() } else { read_for_download_after(l, 0) }
 }
 
 /// [`read_for_download`] for a file made of several layers, `held` bytes of whose features were
