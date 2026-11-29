@@ -133,6 +133,9 @@ mod layout_edge;
 #[path = "tests/layout_panel_figures.rs"]
 mod layout_panel_figures;
 
+#[path = "tests/layout_panel_cut.rs"]
+mod layout_panel_cut;
+
 #[path = "tests/layout_chart_notices.rs"]
 mod layout_chart_notices;
 
@@ -150,6 +153,9 @@ mod layout_legend_counts;
 
 #[path = "tests/layout_legend_order.rs"]
 mod layout_legend_order;
+
+#[path = "tests/layout_legend_subtitle.rs"]
+mod layout_legend_subtitle;
 
 #[path = "tests/layout_report_text.rs"]
 mod layout_report_text;
@@ -12677,6 +12683,217 @@ fn layer_class_style_edits_one_class() {
     s.run("layer.classStyle", &json!({"layer": "Countries", "index": 2, "label": "Most populous"})).unwrap();
     assert_eq!(renderer(&s).legend().get(2).map(|e| e.label.clone()).as_deref(), Some("Most populous"));
     assert!(s.run("layer.classStyle", &json!({"layer": "Countries", "index": 3, "label": "x"})).is_err());
+}
+
+/// `layer.groupClasses`: several Unique Values classes become one legend entry (#3308).
+#[test]
+fn layer_group_classes_makes_one_legend_entry() {
+    let mut s = world();
+    s.run("layer.symbology", &json!({"layer": "Countries", "type": "unique", "field": "continent"})).unwrap();
+    let renderer = |s: &Session| s.map().layer_by_name("Countries").unwrap().renderer.clone();
+    let before = renderer(&s);
+    let rows = before.legend().len();
+    let r = s.run("layer.groupClasses", &json!({"layer": "Countries", "values": ["Asia", "Africa"]})).unwrap();
+    assert_eq!(r, json!({"label": "Asia, Africa", "values": ["Asia", "Africa"]}));
+    assert_eq!(renderer(&s).legend().len(), rows - 1);
+    s.run("edit.undo", &Value::Null).unwrap();
+    assert_eq!(renderer(&s), before);
+    s.run("edit.redo", &Value::Null).unwrap();
+    assert_eq!(renderer(&s).legend().len(), rows - 1);
+    // The group is the classes' own looks and labels: a saved project keeps it.
+    let saved = serde_json::to_string(s.map()).unwrap();
+    let opened: rustgis_map::Map = serde_json::from_str(&saved).unwrap();
+    assert_eq!(opened.layer_by_name("Countries").unwrap().renderer, renderer(&s));
+    // Refused, with nothing changed.
+    let grouped = renderer(&s);
+    for bad in [
+        json!({"layer": "Countries"}),
+        json!({"layer": "Countries", "values": "Asia"}),
+        json!({"layer": "Countries", "values": []}),
+        json!({"layer": "Countries", "values": ["Europe"]}),
+        json!({"layer": "Countries", "values": ["Europe", "Atlantis"]}),
+        json!({"layer": "Countries", "values": ["Europe", true]}),
+        json!({"layer": "Countries", "values": ["Europe", "Oceania"], "label": 5}),
+    ] {
+        assert!(s.run("layer.groupClasses", &bad).is_err(), "{bad}");
+    }
+    assert_eq!(renderer(&s), grouped);
+    // Numbers name their classes as the data prints them.
+    s.run("layer.symbology", &json!({"layer": "Countries", "type": "unique", "field": "pop_est"})).unwrap();
+    let rustgis_map::Renderer::Unique { classes, .. } = renderer(&s) else { panic!("unique renderer expected") };
+    let whole: Vec<i64> = classes.iter().filter_map(|(k, _)| k.parse().ok()).take(2).collect();
+    let r = s.run("layer.groupClasses", &json!({"layer": "Countries", "values": [whole[0], whole[1] as f64], "label": "Few"})).unwrap();
+    assert_eq!(r["values"], json!([whole[0].to_string(), whole[1].to_string()]));
+    // Only Unique Values has classes to group.
+    s.run("layer.symbology", &json!({"layer": "Countries", "type": "graduated", "field": "pop_est", "classes": 3})).unwrap();
+    assert!(s.run("layer.groupClasses", &json!({"layer": "Countries", "values": ["a", "b"]})).is_err());
+}
+
+/// Grouping says how many classes lost strokes or fills of their own, shown or hidden by No Fill,
+/// and nothing when none did.
+#[test]
+fn layer_group_classes_says_what_stacks_it_replaced() {
+    for hidden in [false, true] {
+        let mut s = world();
+        s.run("layer.symbology", &json!({"layer": "Countries", "type": "unique", "field": "continent"})).unwrap();
+        let group = |s: &mut Session, values: Value| {
+            s.notices.clear();
+            s.run("layer.groupClasses", &json!({"layer": "Countries", "values": values})).unwrap();
+            s.notices.iter().map(|n| n.text.clone()).filter(|t| t.contains("strokes or fills")).collect::<Vec<_>>()
+        };
+        assert!(group(&mut s, json!(["Africa", "Asia"])).is_empty(), "colours are what a group changes");
+        let red = json!([{"color": "#FF0000"}]);
+        for value in ["Europe", "Oceania"] {
+            s.run("layer.fillLayers", &json!({"layer": "Countries", "value": value, "fills": red})).unwrap();
+        }
+        if hidden {
+            s.run("layer.noFill", &json!({"layer": "Countries"})).unwrap();
+        }
+        // The same fills on both: nothing is lost.
+        assert!(group(&mut s, json!(["Europe", "Oceania"])).is_empty());
+        let said = group(&mut s, json!(["Africa", "Europe", "Oceania"]));
+        assert_eq!(said.len(), 1, "{said:?}");
+        assert!(said[0].starts_with("2 class(es)"), "{said:?}");
+    }
+}
+
+/// Grouping says how many classes had a legend label of their own that the group's replaced, and
+/// nothing when none did.
+#[test]
+fn layer_group_classes_says_what_labels_it_replaced() {
+    let mut s = world();
+    s.run("layer.symbology", &json!({"layer": "Countries", "type": "unique", "field": "continent"})).unwrap();
+    let group = |s: &mut Session, values: Value, label: &str| {
+        s.notices.clear();
+        s.run("layer.groupClasses", &json!({"layer": "Countries", "values": values, "label": label})).unwrap();
+        s.notices.iter().map(|n| n.text.clone()).filter(|t| t.contains("legend label")).collect::<Vec<_>>()
+    };
+    assert!(group(&mut s, json!(["Africa", "Asia"]), "AA").is_empty(), "no class had a label of its own");
+    // The same label again replaces nothing.
+    assert!(group(&mut s, json!(["Africa", "Asia"]), "AA").is_empty());
+    s.run("layer.classStyle", &json!({"layer": "Countries", "value": "Europe", "label": "Old world"})).unwrap();
+    // Two of the group above and the one typed by hand; Oceania had none.
+    let said = group(&mut s, json!(["Africa", "Asia", "Europe", "Oceania"]), "All");
+    assert_eq!(said.len(), 1, "{said:?}");
+    assert!(said[0].starts_with("3 class(es)") && said[0].contains("'All'"), "{said:?}");
+}
+
+/// Grouping says how many classes had a symbol, or an opacity No Fill hid, other than the one
+/// they took, and nothing when none did.
+#[test]
+fn layer_group_classes_says_what_symbols_it_replaced() {
+    let mut s = world();
+    s.run("layer.symbology", &json!({"layer": "Countries", "type": "unique", "field": "continent"})).unwrap();
+    let group = |s: &mut Session| {
+        s.notices.clear();
+        s.run("layer.groupClasses", &json!({"layer": "Countries", "values": ["Africa", "Asia", "Europe"]})).unwrap();
+        s.notices.iter().map(|n| n.text.clone()).filter(|t| t.contains("took the symbol")).collect::<Vec<_>>()
+    };
+    let said = group(&mut s);
+    assert_eq!(said.len(), 1, "{said:?}");
+    assert!(said[0].starts_with("2 class(es)") && said[0].contains("'Africa'"), "{said:?}");
+    assert!(group(&mut s).is_empty(), "they look alike already");
+    // Only the opacity No Fill hid differs.
+    s.run("layer.classStyle", &json!({"layer": "Countries", "value": "Asia", "color": "#3B7DD820"})).unwrap();
+    s.run("layer.classStyle", &json!({"layer": "Countries", "value": "Africa", "color": "#3B7DD880"})).unwrap();
+    s.run("layer.classStyle", &json!({"layer": "Countries", "value": "Europe", "color": "#3B7DD880"})).unwrap();
+    s.run("layer.noFill", &json!({"layer": "Countries"})).unwrap();
+    let said = group(&mut s);
+    assert_eq!(said.len(), 1, "{said:?}");
+    assert!(said[0].starts_with("1 class(es)"), "{said:?}");
+}
+
+/// A group's label past the longest a legend keeps says how much of it was cut, whether it was
+/// given or made from the values.
+#[test]
+fn layer_group_classes_says_when_it_cuts_the_label() {
+    let mut s = world();
+    let (a, b) = ("a".repeat(150), "b".repeat(150));
+    let text = format!("x,y,v\n1,2,{a}\n2,3,{b}\n");
+    s.run("layer.addDataText", &json!({"fileName": "long.csv", "text": text, "x": "x", "y": "y"})).unwrap();
+    s.run("layer.symbology", &json!({"layer": "long", "type": "unique", "field": "v"})).unwrap();
+    let group = |s: &mut Session, label: Option<String>| {
+        s.notices.clear();
+        let mut p = json!({"layer": "long", "values": [a, b]});
+        if let Some(label) = label {
+            p["label"] = json!(label);
+        }
+        s.run("layer.groupClasses", &p).unwrap();
+        s.notices.iter().map(|n| n.text.clone()).filter(|t| t.contains("was cut")).collect::<Vec<_>>()
+    };
+    // 150 + ", " + 150.
+    let said = group(&mut s, None);
+    assert_eq!(said.len(), 1, "{said:?}");
+    assert!(said[0].contains("102 were left out"), "{said:?}");
+    let said = group(&mut s, Some("y".repeat(250)));
+    assert_eq!(said.len(), 1, "{said:?}");
+    assert!(said[0].contains("50 were left out"), "{said:?}");
+    assert!(group(&mut s, Some(" short ".into())).is_empty());
+    // Control characters at the ends are spaces, trimmed before anything is cut.
+    assert!(group(&mut s, Some(format!("{}A", "\0".repeat(201)))).is_empty());
+    // A space left at the cut goes too: the label is shorter than the most, and the count says so.
+    let said = group(&mut s, Some(format!("{} z", "y".repeat(199))));
+    assert_eq!(said.len(), 1, "{said:?}");
+    assert!(said[0].contains("at most 200") && said[0].contains("2 were left out"), "{said:?}");
+}
+
+/// A group made while No Fill hides the fills comes back from Restore Fill with one opacity.
+#[test]
+fn layer_group_classes_under_no_fill_restores_one_opacity() {
+    let mut s = world();
+    s.run("layer.symbology", &json!({"layer": "Countries", "type": "unique", "field": "continent"})).unwrap();
+    let id = s.map().layer_by_name("Countries").unwrap().id;
+    let first = |s: &Session| {
+        let r = &s.map().layer(id).unwrap().renderer;
+        r.class_entries().into_iter().find(|e| e.label == "AA").unwrap().symbol.fill
+    };
+    s.run("layer.classStyle", &json!({"layer": id, "value": "Africa", "color": "#12345640"})).unwrap();
+    // Fills of their own, hidden by No Fill: the group takes the first one's (none for Africa).
+    s.run("layer.fillLayers", &json!({"layer": id, "value": "Asia", "fills": [{"color": "#FF0000"}]})).unwrap();
+    s.run("layer.noFill", &json!({"layer": id})).unwrap();
+    s.run("layer.groupClasses", &json!({"layer": id, "values": ["Africa", "Asia"], "label": "AA"})).unwrap();
+    s.run("layer.restoreFill", &json!({"layer": id})).unwrap();
+    assert_eq!(first(&s).a(), 0x40);
+    let rows = |s: &Session, label: &str| {
+        let legend = s.map().layer(id).unwrap().renderer.legend();
+        legend.into_iter().filter(|e| e.label == label).collect::<Vec<_>>()
+    };
+    assert_eq!(rows(&s, "AA").len(), 1);
+    assert!(rows(&s, "AA")[0].fills.is_empty());
+    // And a first class with fills gives them to the rest.
+    s.run("layer.fillLayers", &json!({"layer": id, "value": "Africa", "fills": [{"color": "#00FF00"}]})).unwrap();
+    s.run("layer.noFill", &json!({"layer": id})).unwrap();
+    s.run("layer.groupClasses", &json!({"layer": id, "values": ["Africa", "Europe"], "label": "AE"})).unwrap();
+    s.run("layer.restoreFill", &json!({"layer": id})).unwrap();
+    assert_eq!(rows(&s, "AE").len(), 1);
+    assert_eq!(rows(&s, "AE")[0].fills.len(), 1);
+}
+
+/// Every entry of a repeated value, the first class's too, comes back from Restore Fill with the
+/// group's one opacity.
+#[test]
+fn layer_group_classes_under_no_fill_covers_a_repeated_first_value() {
+    let mut s = world();
+    s.run("layer.symbology", &json!({"layer": "Countries", "type": "unique", "field": "continent"})).unwrap();
+    let id = s.map().layer_by_name("Countries").unwrap().id;
+    // A value listed twice, as an imported style can bring it, each at an opacity of its own.
+    let rustgis_map::Renderer::Unique { classes, .. } = &mut s.map_mut().layer_mut(id).unwrap().renderer else {
+        panic!("unique renderer expected")
+    };
+    let mut twin = classes.iter().find(|(k, _)| k == "Africa").unwrap().clone();
+    twin.1.fill = twin.1.fill.with_alpha(0x20);
+    classes.push(twin);
+    s.run("layer.noFill", &json!({"layer": id})).unwrap();
+    s.run("layer.groupClasses", &json!({"layer": id, "values": ["Africa", "Asia"], "label": "AA"})).unwrap();
+    // The twin counts with Asia: it lost an opacity of its own, whatever its value.
+    assert!(
+        s.notices.iter().any(|n| n.text.starts_with("2 class(es) took the symbol of 'Africa'")),
+        "{:?}",
+        s.notices.iter().map(|n| &n.text).collect::<Vec<_>>()
+    );
+    s.run("layer.restoreFill", &json!({"layer": id})).unwrap();
+    let legend = s.map().layer(id).unwrap().renderer.legend();
+    assert_eq!(legend.iter().filter(|e| e.label == "AA").count(), 1, "{legend:?}");
 }
 
 /// Read classes by their command identity, not their sorted legend position.
@@ -53613,6 +53830,30 @@ fn a_bottom_up_cog_window_comes_in_north_up() {
     let c = s.map().layer_by_name("Corner").and_then(|l| l.raster.as_ref()?.data.clone()).unwrap();
     assert_eq!((c.value(0, 0, i64::from(c.height) - 1), c.value(0, 1, i64::from(c.height) - 1)), (None, Some(-49.0)));
     assert_eq!(c.transform.origin_y, 45.0 + f64::from(c.height) / 1024.0);
+}
+
+/// `layer.addUrl` with `"bbox"` on a GeoTIFF in strips (#2592), as the Brazil Data Cube serves its
+/// CBERS scenes: the window comes in, read by range, its values where they lie. Without a box the
+/// file is downloaded whole, as before.
+#[test]
+fn a_window_of_a_geotiff_in_strips_comes_in_as_a_raster() {
+    // 300 × 200 cells of 0.01° from 10° E, 46° N, a row a strip; cell (x, y) is 7 x − 3 y.
+    let file = rustgis_data::raster::cog::example_strips(300, 200, 1);
+    let (base, _) = serve_ranges(file.clone());
+    let mut s = world();
+    let url = format!("{base}/cbers.tif");
+    let r = s.run("layer.addUrl", &json!({"url": url, "bbox": [10.505, 45.005, 11.005, 45.505], "name": "Strips"})).unwrap();
+    let (c0, r0) = (r["window"]["columns"][0].as_i64().unwrap(), r["window"]["rows"][0].as_i64().unwrap());
+    assert!((49..=51).contains(&c0) && (49..=51).contains(&r0), "{r}");
+    let w = s.map().layer_by_name("Strips").and_then(|l| l.raster.as_ref()?.data.clone()).unwrap();
+    assert!((50..=52).contains(&w.width) && (50..=52).contains(&w.height), "{} × {}", w.width, w.height);
+    assert_eq!(w.data_type, "Int16");
+    for (x, y) in [(0, 0), (10, 5), (i64::from(w.width) - 1, i64::from(w.height) - 1)] {
+        assert_eq!(w.value(0, x, y), Some((7 * (c0 + x) - 3 * (r0 + y)) as f32), "cell ({x}, {y})");
+    }
+    s.run("layer.addUrl", &json!({"url": url, "name": "Whole"})).unwrap();
+    let whole = s.map().layer_by_name("Whole").and_then(|l| l.raster.as_ref()?.data.clone()).unwrap();
+    assert_eq!((whole.width, whole.height), (300, 200));
 }
 
 /// A window read for a raster made from it (AlphaEarth's similarity and change, #1720) says what

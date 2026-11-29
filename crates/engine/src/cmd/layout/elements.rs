@@ -294,6 +294,9 @@ pub(in crate::cmd::layout) fn add_element(s: &mut Session, p: &Value) -> CmdResu
     if legend_counts_param(p)?.is_some() && kind != "legend" {
         return Err(ONLY_LEGEND_COUNTS.into());
     }
+    if kind != "legend" && gives(p, "subtitle") {
+        return Err(ONLY_LEGEND_SUBTITLE.into());
+    }
     if legend_names_param(p)?.is_some() && kind != "legend" {
         return Err(ONLY_LEGEND_NAMES.into());
     }
@@ -424,6 +427,7 @@ pub(in crate::cmd::layout) fn add_element(s: &mut Session, p: &Value) -> CmdResu
             let fit = legend_fit_param(p)?.unwrap_or_default();
             let show_layer_names = legend_names_param(p)?.map_or(LayerNames::Shown, LayerNames::from_shown);
             let show_counts = legend_counts_param(p)?.map_or(FeatureCounts::Hidden, FeatureCounts::from_shown);
+            let subtitle = legend_subtitle_param(p)?.unwrap_or_default();
             (
                 "Legend",
                 place(p, l, (pw - 70.0, 45.0, 60.0, 80.0))?,
@@ -443,6 +447,7 @@ pub(in crate::cmd::layout) fn add_element(s: &mut Session, p: &Value) -> CmdResu
                     show_layer_names,
                     class_labels,
                     show_counts,
+                    subtitle,
                 },
             )
         }
@@ -1004,6 +1009,7 @@ const ADD_LEGEND_KEYS: &[&str] = &[
     "h",
     "background",
     "title",
+    "subtitle",
     "allClasses",
     "hideOther",
     "showNoData",

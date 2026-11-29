@@ -58,7 +58,13 @@ Layouts open as tabs next to the maps; while one is open, its groups lead the Pu
     line is widened to 0.01°, and what lies past ±180° or ±90° is left out of the frame; an area
     with nothing to frame, one gone by Create, or one picked before the map or the project was
     switched or the map renamed, is said and nothing is made); without a name the layout is
-    `Publication`; the review says when a layout has that name, so the new one is numbered. The
+    `Publication`; the review says when a layout has that name, so the new one is numbered. It can
+    also be **Coordinates**: West, East, South and North as longitude and latitude (WGS 84)
+    in decimal degrees, whatever the map's projection, filled from the view
+    when first picked, West less than East and South less than North. They are asked as the sheet
+    is made (the frame's properties don't take them afterwards, and what the sheet derives from
+    the area stays as made); an area crossing ±180° isn't taken (a view that crosses it is cut
+    there, as with View), and the choice is off for a map on the globe. The
     **elements** are what is drawn around the map: the locator (the default, named as what it will
     be, a globe, an inset, both or none), the north arrow (auto, always or none) and its style, the
     legend or not and its title, the colorbar, the scale bar with its units and style, and the frame
@@ -447,7 +453,7 @@ Layouts open as tabs next to the maps; while one is open, its groups lead the Pu
     short fills each column in turn and leaves out the last rows (a **Fit**, below, can change
     that).
     A legend says when its box loses rows or closes its columns up when it is given `"columns"`,
-    `"textSize"` (`null` included), `"showNoData"`, `"labels"`, `"classLabels"`, `"fit"`, `"showLayerNames"` or `"showCounts"`, and,
+    `"textSize"` (`null` included), `"showNoData"`, `"labels"`, `"classLabels"`, `"fit"`, `"showLayerNames"`, `"showCounts"` or `"subtitle"`, and,
     in columns, at a text size of its own or with a fit, when its box, the order of its layers or
     what it lists changes. A legend in one column at the default size and with no fit is told so
     only when given one of those. A manual legend is checked when it is added or changed, as it always has been, not again
@@ -469,6 +475,11 @@ Layouts open as tabs next to the maps; while one is open, its groups lead the Pu
     the layout view and every export, and it fits itself again on every draw, so when the map's
     layers change it follows them. A legend that can't fit even at 4 points or in the most columns
     its box takes says so, naming what it tried; one that fits says nothing.
+  - **Subtitle** (`"subtitle"`, none by default; up to 200 characters): one line under the title,
+    not bold, at the rows' text size and in the legend's ink; without a title it is the first
+    line. The rows start under it, so a box holds one row less, which the fit and its warnings
+    count; a fit shrinks the rows, not the subtitle. Like the title, a line wider than the box
+    runs past it. `""` takes it away.
   - **Layer names** (`"showLayerNames"`, on by default): off, the name over each layer's classes,
     and over a web layer's legend picture, is left off. A layer drawn in one symbol keeps its name
     beside its swatch, since that is what labels it; classes that carry no label of their own
