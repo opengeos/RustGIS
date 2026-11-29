@@ -73,7 +73,7 @@ pub fn profile_samples(layout: &Layout, maps: &[Map], p: &Profile) -> Result<(Pr
     if !r.georeferenced {
         return Err(format!("its layer '{}' isn't placed on the ground", layer.name));
     }
-    let band = usize::try_from(p.band).unwrap_or(usize::MAX).saturating_sub(1);
+    let band = usize::try_from(p.band).ok().and_then(|b| b.checked_sub(1)).unwrap_or(usize::MAX);
     if band >= r.bands.len() {
         return Err(format!("its layer '{}' has no band {} (it has {})", layer.name, p.band, r.bands.len()));
     }
@@ -99,14 +99,16 @@ pub fn profile_samples(layout: &Layout, maps: &[Map], p: &Profile) -> Result<(Pr
     let (mut metres, mut last) = (0.0, None);
     for i in 0..n {
         let along = a + (b - a) * i as f64 / (n - 1) as f64;
-        let at = lonlat(along);
-        if let (Some(p), Some(q)) = (last, at) {
-            metres += rustgis_geom::wgs84_distance_m(p, q);
+        // Off the ground there is no distance from A to measure.
+        let at =
+            lonlat(along).ok_or_else(|| format!("its section line '{}' runs off the ground of the frame's projection", section.name))?;
+        if let Some(p) = last {
+            metres += rustgis_geom::wgs84_distance_m(p, at);
         }
-        last = at.or(last);
+        last = Some(at);
         out.along.push(along);
         out.metres.push(metres);
-        out.values.push(at.and_then(|c| r.bilinear(band, c)));
+        out.values.push(r.bilinear(band, at));
     }
     if out.values.iter().all(Option::is_none) {
         return Err(format!("its layer '{}' has no data along section line '{}'", layer.name, section.name));

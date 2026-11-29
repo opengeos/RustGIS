@@ -144,3 +144,33 @@ fn a_gap_in_the_data_is_a_gap_in_the_samples() {
     let runs = s.values.windows(2).filter(|w| w[0].is_some() != w[1].is_some()).count();
     assert_eq!(runs, 2, "a gap in the middle");
 }
+
+/// A band of 0 is no band: refused, not read as the first (#2863).
+#[test]
+fn a_band_of_0_is_refused() {
+    let maps = vec![utm_map(dem(|_, n| n))];
+    let (l, id) = page(SectionLine::Horizontal(CENTER), ProfileSide::Bottom, (0.0, 0.0));
+    let p = Profile { band: 0, ..profile_of(&l, id).clone() };
+    let why = profile_samples(&l, &maps, &p).err().unwrap_or_default();
+    assert!(why.contains("no band 0"), "{why}");
+}
+
+/// A section line running off the ground of the frame's projection, as past the edge of a
+/// sinusoidal world, has no distance from its end A there: refused with that reason, not measured
+/// from wherever the ground begins (#2863).
+#[test]
+fn a_line_off_the_ground_is_refused() {
+    let gt = GeoTransform { origin_x: -180.0, origin_y: 90.0, pixel_width: 1.0, pixel_height: -1.0 };
+    let world = Raster::new("w", 360, 180, vec![vec![1.0; 360 * 180]], gt, Crs::LonLat, None, ColorHint::Gray, "Float32").unwrap();
+    let mut map = Map::new("m");
+    map.projection = Projection::Custom("ESRI:54008".into());
+    map.add_raster("DEM", rustgis_map::RasterLayer::from_path(world, "w.tif"));
+    let maps = vec![map];
+    let (mut l, id) = page(SectionLine::Horizontal(Coord::new(0.0, 60.0)), ProfileSide::Bottom, (0.0, 0.0));
+    let frame = profile_of(&l, id).frame;
+    if let Some(ElementKind::MapFrame { center, scale, .. }) = l.element_mut(frame).map(|e| &mut e.kind) {
+        (*center, *scale) = (Coord::new(0.0, 45.0), 200_000_000.0);
+    }
+    let why = profile_samples(&l, &maps, profile_of(&l, id)).err().unwrap_or_default();
+    assert!(why.contains("off the ground"), "{why}");
+}
