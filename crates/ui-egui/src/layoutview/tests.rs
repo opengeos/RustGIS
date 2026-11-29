@@ -2487,7 +2487,7 @@ fn a_legends_layers_are_all_listed_or_left_out() {
     let out = |h: &egui_kittest::Harness<'_, RustGisApp>| legend_listing(h, li, legend).0;
 
     press(&mut h, "Select All");
-    assert_eq!(out(&h), ["Lakes"], "not listed here, so left as it was; the name gone dropped");
+    assert_eq!(out(&h), ["Lakes"], "Lakes, not listed here, stays left out; Extra 000, gone from the map, drops out");
     assert!(disabled(&h, "Select All"), "all listed already");
 
     press(&mut h, "Select None");
