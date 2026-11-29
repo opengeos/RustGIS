@@ -476,13 +476,21 @@ struct Kind {
     centred: usize,
 }
 
-/// Reads inline features from direct application-schema members when the standard search found
-/// none. A root with a property that directly holds a GML geometry isn't read as a collection.
+/// A standard member element, under any namespace.
+fn is_member(n: &Node) -> bool {
+    n.is_element() && matches!(local(n), "featureMember" | "featureMembers" | "member" | "members")
+}
+
+/// Finds inline features in direct application-schema members. A root with a property that
+/// directly holds a GML geometry isn't read as a collection.
 fn application_features<'a, 'input>(root: Node<'a, 'input>, file_name: &str, report: &mut ReadReport) -> Result<Vec<Node<'a, 'input>>> {
     let shape = |n: Node| n.is_element() && is_gml(&n) && is_shape(local(&n));
     let holds_shape = |n: Node| n.is_element() && n.children().any(shape);
     let bounds = |n: &Node| is_gml(n) && local(n) == "boundedBy";
     let has_text = |n: Node| n.is_text() && n.text().is_some_and(|text| !text.trim().is_empty());
+    let property = |n: &str| n.ends_with("Member") || n.ends_with("Members");
+    // GML names properties in lower camel case: a member's child named like one is a nested collection.
+    let nested = |n: &str| property(n) && n.starts_with(char::is_lowercase);
     if shape(root) || root.tag_name().namespace().is_some_and(|ns| ns.starts_with(crate::citygml::CITYGML)) {
         return Ok(Vec::new());
     }
@@ -505,17 +513,20 @@ fn application_features<'a, 'input>(root: Node<'a, 'input>, file_name: &str, rep
             return Ok(Vec::new());
         }
         let name = local(&member);
-        if !is_gml(&member) && name != "cityObjectMember" && (name.ends_with("Member") || name.ends_with("Members")) {
+        if !is_gml(&member) && !is_member(&member) && name != "cityObjectMember" && property(name) {
             let mut empty = true;
             for child in member.children().filter(|n| n.is_element() || has_text(*n)) {
                 crate::progress::check()?;
                 empty = false;
                 if has_text(child) {
                     omit(&format!("{name} text"));
-                } else if is_gml(&child) || child.first_element_child().is_none() {
+                } else if is_gml(&child) || nested(local(&child)) || child.first_element_child().is_none() {
                     omit(local(&child));
                 } else {
                     has_shape = has_shape || child.children().any(|p| holds_shape(p) && !bounds(&p));
+                    if child.children().any(has_text) {
+                        omit(&format!("{} text", local(&child)));
+                    }
                     features.push(child);
                 }
             }
@@ -554,7 +565,6 @@ pub(crate) fn read_with_members(file_name: &str, bytes: &[u8], application_membe
     let root = doc.root_element();
     // The features: children of member elements (not of one inside a feature, such as a
     // property or a geometry collection's member named alike).
-    let is_member = |n: &Node| n.is_element() && matches!(local(n), "featureMember" | "featureMembers" | "member" | "members");
     let members: Vec<Node> = root
         .descendants()
         .filter(|n| is_member(n) && n.ancestors().skip(1).all(|a| !is_member(&a)))
@@ -562,7 +572,23 @@ pub(crate) fn read_with_members(file_name: &str, bytes: &[u8], application_membe
         .filter(|f| !(is_gml(f) && GEOMETRIES.contains(&local(f))))
         .collect();
     let mut report = ReadReport::default();
-    let members = if application_members && members.is_empty() { application_features(root, file_name, &mut report)? } else { members };
+    let mut found = ReadReport::default();
+    let application = application_features(root, file_name, &mut found)?;
+    let members = if members.is_empty() && application_members {
+        report = found;
+        application
+    } else {
+        // Those the standard search read nothing around or inside.
+        let count = application.iter().filter(|f| !is_member(&root) && !f.descendants().any(|n| is_member(&n))).count();
+        if !members.is_empty() && count > 0 {
+            let them = if count == 1 { "feature" } else { "features" };
+            report.messages.push(crate::loss::Note::loss(
+                crate::loss::LossCode::DroppedValue,
+                format!("{file_name}: {count} {them} in application members not read beside standard members"),
+            ));
+        }
+        members
+    };
     if members.is_empty() {
         let reason = if application_members {
             "no features found in featureMember, member or …Member elements"
@@ -984,7 +1010,22 @@ mod tests {
         assert_eq!(layers.len(), 1);
         assert_eq!(layers[0].0.features.len(), 1);
         assert_eq!(layers[0].0.fields[0].name, "name");
-        assert!(layers[0].1.messages.is_empty());
+        let notes = &layers[0].1.messages;
+        assert_eq!(notes.len(), 1);
+        assert_eq!(notes[0].loss, Some(crate::loss::LossCode::DroppedValue));
+        assert_eq!(notes[0].as_str(), "mixed.gml: 1 feature in application members not read beside standard members");
+
+        let around = |name: &str, root: &str| {
+            let shape = "<a:s><gml:Point/></a:s>";
+            let inner = "<gml:featureMember><a:F><a:n>1</a:n></a:F></gml:featureMember>";
+            format!(
+                r#"<a:{root} xmlns:a="urn:a" xmlns:gml="http://www.opengis.net/gml/3.2"><a:{name}><a:Set>{shape}{inner}</a:Set></a:{name}></a:{root}>"#
+            )
+        };
+        for xml in [mixed.replace("app:perceelMember", "app:featureMember"), around("setMember", "Set"), around("setMember", "members")] {
+            let layers = read("read.gml", xml.as_bytes()).unwrap();
+            assert!(layers.iter().all(|(_, r)| !r.messages.iter().any(|m| m.contains("beside"))), "{xml}");
+        }
     }
 
     #[test]
@@ -1042,7 +1083,7 @@ mod tests {
             (
                 "nested collection",
                 "<a:layerMembers><a:segMember><a:Seg><a:geom><gml:Point/></a:geom></a:Seg></a:segMember></a:layerMembers>",
-                "Seg",
+                "segMember",
             ),
             (
                 "CityGML lookalike",
@@ -1063,7 +1104,7 @@ mod tests {
             assert!(read("case.gml", wrap(xml).as_bytes()).is_err(), "{case}");
             if !omitted.is_empty() {
                 let layers = read("case.gml", wrap(&format!("{xml}{point}")).as_bytes()).unwrap();
-                assert_eq!(layers.len(), if case == "nested collection" { 2 } else { 1 }, "{case}");
+                assert_eq!(layers.len(), 1, "{case}");
                 let note = &layers[0].1.messages[0];
                 assert_eq!(note.loss, Some(crate::loss::LossCode::DroppedValue), "{case}");
                 assert!(note.contains(&format!("({omitted})")), "{case}: {note:?}");
@@ -1077,6 +1118,10 @@ mod tests {
         assert_eq!(notes.len(), 1);
         assert_eq!(notes[0].loss, Some(crate::loss::LossCode::DroppedValue));
         assert!(notes[0].contains("3 items") && notes[0].contains("(root text, teamMembers text, Player)"));
+
+        let stray = wrap(&point.replace("</a:Site>", "stray</a:Site>"));
+        let layers = read("case.gml", stray.as_bytes()).unwrap();
+        assert_eq!(layers[0].1.messages[0].as_str(), "case.gml: 1 item not read when reading application members (Site text)");
     }
 
     #[test]
