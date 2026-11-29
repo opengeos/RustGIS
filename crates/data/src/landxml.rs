@@ -45,8 +45,7 @@ fn elements<'a, 'i>(n: &Node<'a, 'i>, name: &'static str) -> impl Iterator<Item 
 /// keeps its own point-ID namespace and every node is visited once even under deep nesting.
 fn surface_nodes<'a, 'i>(s: &Node<'a, 'i>) -> Result<(Vec<Node<'a, 'i>>, Vec<Node<'a, 'i>>)> {
     let (mut pts, mut fcs) = (Vec::new(), Vec::new());
-    let mut stack: Vec<Node<'a, 'i>> = s.children().collect();
-    stack.reverse();
+    let mut stack: Vec<Node<'a, 'i>> = s.children().rev().collect();
     let mut visited = 0usize;
     while let Some(node) = stack.pop() {
         if visited.is_multiple_of(1024) {
@@ -62,9 +61,7 @@ fn surface_nodes<'a, 'i>(s: &Node<'a, 'i>) -> Result<(Vec<Node<'a, 'i>>, Vec<Nod
             "F" => fcs.push(node),
             _ => {}
         }
-        let mut children: Vec<Node<'a, 'i>> = node.children().collect();
-        children.reverse();
-        stack.extend(children);
+        stack.extend(node.children().rev());
     }
     Ok((pts, fcs))
 }
