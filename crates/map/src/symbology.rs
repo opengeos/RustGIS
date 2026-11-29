@@ -5270,12 +5270,12 @@ mod tests {
         if let Renderer::Unique { class_strokes, .. } = &mut stroked {
             class_strokes.insert("d".into(), vec![LineStroke::default()]);
         }
-        assert_eq!(rows(stroked.legend()).len(), 3);
+        assert_eq!(rows(stroked.legend()), named(&["x", "x", OTHER_VALUES]));
         let mut filled = base;
         if let Renderer::Unique { class_fills, .. } = &mut filled {
             class_fills.insert("d".into(), vec![FillLayer::default()]);
         }
-        assert_eq!(rows(filled.legend()).len(), 3);
+        assert_eq!(rows(filled.legend()), named(&["x", "x", OTHER_VALUES]));
     }
 
     /// The row takes the first one's place, and `<all other values>` stays apart.
