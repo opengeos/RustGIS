@@ -1354,6 +1354,41 @@ fn project_log_scrubs_active_logins_and_s3_wrappers() {
     assert!(!clipped_err.contains(&active_secret[..8]), "clipped error leaked active login prefix: {clipped_err}");
 }
 
+/// A login far longer than the fixed margin a parameter is cut to before it is scrubbed (a
+/// bearer token or API key has no length cap) is still taken out whole where it crosses the bound
+/// the log keeps, in a text and in a field name.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn project_log_scrubs_a_long_login_across_the_clip() {
+    if isolate_process_test("tests::scopes_and_redaction::project_log_scrubs_a_long_login_across_the_clip") {
+        return;
+    }
+    let mut s = Session::new(Project::default());
+    s.database_logins.set_store(None);
+    let conn = s
+        .run(
+            "connection.new",
+            &json!({"kind": "wms", "address": "https://long-login.example.org/wms", "auth": "header", "keyName": "X-Key"}),
+        )
+        .unwrap();
+    // 4,000 characters (an API key may be up to 4,096 bytes).
+    let long_secret: String = (0..4000).map(|i| char::from(b'A' + u8::try_from(i % 26).unwrap_or(0))).collect();
+    s.run("connection.login", &json!({"id": conn["id"], "apiKey": long_secret})).unwrap();
+
+    // Starts at character 400, inside the 512 characters a long text keeps, and ends past
+    // 4,096 + 256, where a text was cut before it was scrubbed.
+    let pad = "word ".repeat(80);
+    let logged = crate::log_params(&json!({"note": format!("{pad}{long_secret}tail")})).into_log_value().to_string();
+    assert!(logged.contains("word word"), "the text was not kept: {logged}");
+    assert!(!logged.contains(&long_secret[..32]), "a long login crossing the clip reached the log: {logged}");
+
+    // A field name, cut at 200 characters, the same way.
+    let key = format!("{}{}", "k".repeat(150), &long_secret[..1000]);
+    s.run("connection.login", &json!({"id": conn["id"], "apiKey": &long_secret[..1000]})).unwrap();
+    let logged = crate::log_params(&json!({ key: 1 })).into_log_value().to_string();
+    assert!(!logged.contains(&long_secret[..32]), "a long login crossing a field name's cut reached the log: {logged}");
+}
+
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
 fn earthdata_status_guards_keychain_restore_by_scope_and_opt_in() {

@@ -210,9 +210,16 @@ fn scrub_log_text(t: &str) -> String {
     crate::render::rustgis_tiles::logins::scrub(&crate::sources::scrub_s3_wrappers(t))
 }
 
-/// Room past a bound that a text is cut to before it is scrubbed: far longer than any secret, so
-/// one that crosses the bound is still whole when it is taken out.
+/// The least room past a bound that a text is cut to before it is scrubbed, enough for a
+/// capability wrapper's head; [`scrub_margin`] widens it to the longest active login.
 const SCRUB_MARGIN: usize = 256;
+
+/// Room past a bound that a text is cut to before it is scrubbed: at least as long as every
+/// active login (a bearer token or API key has no length cap), so one that crosses the bound is
+/// still whole when it is taken out.
+fn scrub_margin() -> usize {
+    SCRUB_MARGIN.max(crate::render::rustgis_tiles::logins::longest_redaction())
+}
 
 /// `v` with active logins and runtime capability wrappers taken out of its texts and field names
 /// ([`scrub_log_text`]). An object two of whose field names come out alike is replaced as a
@@ -228,7 +235,8 @@ fn scrub_log_value(v: &Value, depth: usize, sized: bool) -> Value {
         Value::String(t) if sized && is_document(t) => Value::String(format!("(a document of {} characters)", t.chars().count())),
         Value::String(t) if sized && is_base64(t) => Value::String(format!("(file contents of {} characters, base64)", t.len())),
         Value::String(t) if sized && t.chars().nth(LOG_PARAMS_BYTES + SCRUB_MARGIN).is_some() => {
-            Value::String(scrub_log_text(&t.chars().take(LOG_PARAMS_BYTES + SCRUB_MARGIN).collect::<String>()))
+            let keep = LOG_PARAMS_BYTES.saturating_add(scrub_margin());
+            Value::String(scrub_log_text(&t.chars().take(keep).collect::<String>()))
         }
         Value::String(t) => Value::String(scrub_log_text(t)),
         Value::Array(a) if depth < 8 => Value::Array(
@@ -242,7 +250,7 @@ fn scrub_log_value(v: &Value, depth: usize, sized: bool) -> Value {
             for (k, x) in o {
                 // A field name clip cuts (past 200 characters) is scrubbed as far as it keeps it.
                 let k = if sized && k.chars().nth(200 + SCRUB_MARGIN).is_some() {
-                    scrub_log_text(&k.chars().take(200 + SCRUB_MARGIN).collect::<String>())
+                    scrub_log_text(&k.chars().take(200usize.saturating_add(scrub_margin())).collect::<String>())
                 } else {
                     scrub_log_text(k)
                 };
