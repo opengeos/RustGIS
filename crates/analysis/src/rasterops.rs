@@ -4077,8 +4077,14 @@ mod tests {
         let vp = crate::kriging::auto_variogram(&pts, &ext, crate::kriging::VariogramModel::Spherical);
         let krig_r = crate::kriging::kriging(&pts, &ext, 0.5, &vp, 2, "krig", Crs::LonLat).unwrap();
         assert!(krig_r.bands[0].data.iter().all(|&v| v == NODATA), "{:?}", krig_r.bands[0].data);
-        // Each of the 4 cells once, though its variance may be past the range too.
-        assert_eq!(past(&krig_r), vec!["4 cells past the range of 32-bit floats (±3.4 × 10^38) have no value".to_string()]);
+        // Each note names the output that lost the values: here the prediction.
+        assert_eq!(past(&krig_r), vec!["krig: 4 cells past the range of 32-bit floats (±3.4 × 10^38) have no value".to_string()]);
+        // Values that fit but spread past it: the prediction keeps them, the variance can't.
+        let spread = vec![(Coord::new(0.0, 0.0), 0.0), (Coord::new(1.0, 1.0), 1e30)];
+        let vp = crate::kriging::auto_variogram(&spread, &ext, crate::kriging::VariogramModel::Spherical);
+        let spread_r = crate::kriging::kriging(&spread, &ext, 0.5, &vp, 2, "krig", Crs::LonLat).unwrap();
+        let notes = past(&spread_r);
+        assert!(!notes.is_empty() && notes.iter().all(|n| n.starts_with("krig_variance: ")), "{notes:?}");
 
         let clean = vec![(Coord::new(0.0, 0.0), 1.0), (Coord::new(1.0, 1.0), 3.0)];
         assert!(past(&idw(&clean, &ext, 0.5, 2.0, 0, "idw", Crs::LonLat).unwrap()).is_empty());
