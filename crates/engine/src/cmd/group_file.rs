@@ -107,6 +107,10 @@ fn saved_group(s: &Session, p: &Value) -> Result<(Vec<LayerGroup>, Vec<Layer>), 
     if p.get("layer").is_some_and(|v| !v.is_null()) {
         return Err("give a layer or a group to save, not both".into());
     }
+    // Copy Group takes the active layer when no group is named: a save names one.
+    if p.get("group").and_then(Value::as_array).is_some_and(Vec::is_empty) {
+        return Err("name the group to save".into());
+    }
     let (ids, mut groups) = super::layer_copy::copy_selection(s, &json!({"group": p["group"]}))?;
     let m = s.map();
     let layers = ids
@@ -445,6 +449,26 @@ mod tests {
             assert!(s.run("layer.save", &bad).is_err(), "{bad}");
         }
         assert!(!path.exists(), "nothing written when refused");
+    }
+
+    /// A group is saved with no layer active, as scripts call it; an empty list of groups is
+    /// refused, not taken for the active layer, and an empty group is saved.
+    #[test]
+    fn a_group_is_saved_without_an_active_layer_and_an_empty_list_is_refused() {
+        let mut s = sample();
+        let path = std::env::temp_dir().join(format!("rustgis-2870-active-{}.rgislyr", std::process::id()));
+        let at = path.to_string_lossy().to_string();
+        s.active_layer = None;
+        s.run("layer.save", &json!({"group": "Places", "path": at})).unwrap();
+        std::fs::remove_file(&path).unwrap();
+        s.active_layer = s.map().layers.first().map(|l| l.id);
+        assert!(s.run("layer.save", &json!({"group": [], "path": at})).is_err());
+        assert!(!path.exists(), "nothing written");
+        s.run("group.add", &json!({"name": "Empty"})).unwrap();
+        s.run("layer.save", &json!({"group": "Empty", "path": at})).unwrap();
+        let file: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert_eq!((file["groups"].as_array().map(Vec::len), file["layers"].clone()), (Some(1), json!([])));
+        std::fs::remove_file(&path).ok();
     }
 
     /// Import Styles takes the styles of every feature layer in a group file.

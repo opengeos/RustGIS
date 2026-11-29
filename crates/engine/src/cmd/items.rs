@@ -23,6 +23,12 @@ fn max_file() -> u64 {
     crate::project::max_bytes()
 }
 
+/// Save Layer File saves the active layer, or a group (#2870) with none active: only a map with
+/// neither has nothing to save. Saving a layer without one active is refused by its own step.
+fn need_layer_or_group(s: &Session) -> Option<&'static str> {
+    if s.map().groups.is_empty() { need_layer(s) } else { None }
+}
+
 /// The most steps a task takes (`task.new`).
 const MAX_TASK_STEPS: usize = 200;
 
@@ -72,7 +78,7 @@ pub fn commands() -> Vec<C> {
         C::new("map.import", "Import", "Command Search", import_maps).roles(&[crate::ParamRole { key: "text", role: crate::Role::Document(crate::Document::Map) }]).effects(crate::policy::Effects::NONE.with(crate::policy::Effect::Files)).params(r#"{"path": "*.rgismap|*.rgis|*.rgispkg" | "text": map file JSON | "data": base64 file}"#),
         C::new("layer.save", "Save Layer File", "Publish › Save As", |s, p| save_item(s, "layer.save", "layer", p)).roles(&[]).effects(crate::policy::Effects::NONE.with(crate::policy::Effect::Files))
         .view()
-        .when(need_layer)
+        .when(need_layer_or_group)
         .params(r#"{"layer"?, "group"?: name|id (the group with its subgroups and their layers, in place of a layer), "path": "*.rgislyr"}"#),
         C::new("layer.addLayerFile", "Add Layer File", "Home › Add", |s, p| {
             let text = read_text(p)?;
