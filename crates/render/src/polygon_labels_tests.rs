@@ -448,9 +448,9 @@ fn a_sliver_in_view_is_labelled_only_inside_it_and_no_area_not_at_all() {
     let mut v = view();
     v.camera.center.x = lonlat_to_merc(c(1.0, 0.0)).x + 397.0 * v.camera.res;
     let (mut m, _) = map(Geometry::Polygon(vec![big()]), true);
-    for (x, y) in places(&mut m, &v) {
-        assert!((0.0..=3.0).contains(&x) && (0.0..=600.0).contains(&y), "{:?}", (x, y));
-    }
+    // Too thin for the name, which then shows in part, its middle inside the sliver.
+    let (x, y) = one(&mut m, &v);
+    assert!((0.0..=3.0).contains(&x) && (0.0..=600.0).contains(&y), "{:?}", (x, y));
     let flat = Geometry::Polygon(vec![vec![ring(&[(-1.0, 0.0), (0.0, 0.0), (1.0, 0.0)])]]);
     let (mut m, _) = map(flat, true);
     assert!(places(&mut m, &east()).is_empty());
@@ -499,7 +499,7 @@ fn a_lock_on_the_label_point_hides_with_it_out_of_view() {
 /// A label point just past the view's edge, within the margin features are still drawn in, is out
 /// of view too.
 #[test]
-fn a_label_point_just_out_of_view_is_out_of_view() {
+fn a_label_point_just_past_the_edge_labels_the_visible_part() {
     let mut v = view();
     v.camera.center.x = lonlat_to_merc(c(0.0, 0.0)).x + 410.0 * v.camera.res;
     let (mut m, _) = map(Geometry::Polygon(vec![big()]), true);
@@ -549,4 +549,14 @@ fn a_curved_label_stays_out_with_its_label_point_out_of_view() {
     let (mut m, id) = map(Geometry::Polygon(vec![big()]), true);
     m.layer_mut(id).unwrap().labels.default.placement = LabelPlacement::Curved;
     assert!(places(&mut m, &east()).is_empty());
+}
+
+/// On the globe, a polygon behind it has no part in view to search.
+#[test]
+fn a_polygon_behind_the_globe_is_not_searched() {
+    let (mut m, _) = map(Geometry::Polygon(vec![vec![square(180.0 - 1.0, 0.0, 0.5)]]), true);
+    m.projection = rustgis_map::Projection::Globe;
+    area_labels::SEARCHES.with(|n| n.set(0));
+    assert!(places(&mut m, &view()).is_empty());
+    area_labels::SEARCHES.with(|n| assert_eq!(n.get(), 0));
 }

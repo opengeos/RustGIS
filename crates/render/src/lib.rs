@@ -6222,8 +6222,10 @@ fn render_frame(
                             && fid.is_some_and(|id| labels.in_order().any(|c| c.moved_to(id).is_some()))
                             && classes.classes_of(ds_ptr, row).any(|(_, c)| moved_to(c, fid).is_some())
                     };
+                    // (A polygon with its label point behind the globe is behind it too.)
                     let reaches_view = || {
-                        ((any_along && matches!(g, Geometry::Line(_))) || (any_inside && matches!(g, Geometry::Polygon(_))))
+                        ((any_along && matches!(g, Geometry::Line(_)))
+                            || (any_inside && globe.is_none() && matches!(g, Geometry::Polygon(_))))
                             && extent_in_view()
                     };
                     if point.is_none() && !reaches_view() && !moved_here() {

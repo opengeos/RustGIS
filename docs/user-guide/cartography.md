@@ -790,7 +790,8 @@ Turn labels on per layer (Labeling › Labels › **Label**), then:
   left out if another label takes its place. On a multipolygon this is the part its label is for;
   other parts in view don't take it. On a polygon more than 64 times longer than wide on screen,
   once narrowed to the text's shape, only its first 64 widths are searched. Curved labels and
-  labels along a guide don't use it: the box is hidden for them, the command refuses to turn it on, and a setting already on has no effect. Off by default,
+  labels along a guide don't use it: the box is hidden for them, the command refuses to turn it
+  on, and a setting already on has no effect. Off by default,
   as round points; the class's position and offset apply from each of the two places (Above sets the
   name above that point), and Lock keeps the place each label took
   (`labels.placement={"layer": "Lakes", "otherPositions": true}`).

@@ -352,7 +352,8 @@ pub(super) fn screen_rings(ctx: &super::Ctx<'_>, polys: &[Vec<Vec<Coord>>]) -> O
 /// the globe or the camera.
 ///
 /// With `clip` (#3276), the rings are first cut to that view, so the place is in the polygon's
-/// part in view and the view's edges count as its own, which keeps the name on the screen.
+/// part in view and the view's edges count as its own: a name that fits in that part is whole on
+/// the screen.
 pub(super) fn pole(
     ctx: &super::Ctx<'_>,
     g: &rustgis_data::Geometry,
