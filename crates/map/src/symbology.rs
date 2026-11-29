@@ -1,7 +1,7 @@
 //! Symbols, renderers (single symbol, unique values, graduated colours, graduated symbols) and
 //! labeling. A renderer maps each feature to a [`Symbol`] and describes its legend.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
 
 use rustgis_data::value::PastClasses;
 use rustgis_data::{Dataset, FieldType, GeometryType};
@@ -1040,11 +1040,13 @@ fn merge_alike(entries: Vec<LegendEntry>) -> Vec<LegendEntry> {
     let mut merged: Vec<LegendEntry> = Vec::with_capacity(entries.len());
     // The rows kept so far under each label and symbol: an imported style can bring thousands of
     // classes, and only rows that share these are compared (their stacked strokes and fills then).
-    let mut by_look = HashMap::<_, Vec<usize>>::new();
+    let mut by_look = std::collections::HashMap::<_, Vec<usize>>::new();
+    // A float's bits, with one zero: 0.0 and -0.0 compare equal, so they must share a bucket.
+    let bits = |x: f32| if x == 0.0 { 0 } else { x.to_bits() };
     for e in entries {
         if !e.fallback {
             let s = e.symbol;
-            let look = (e.label.clone(), s.fill, s.stroke, s.stroke_width.to_bits(), s.size.to_bits(), s.marker);
+            let look = (e.label.clone(), s.fill, s.stroke, bits(s.stroke_width), bits(s.size), s.marker);
             let kept = by_look.entry(look).or_default();
             let alike = kept
                 .iter()
@@ -5212,7 +5214,7 @@ mod tests {
         assert_eq!(keys, vec!["2", "1000"]);
     }
 
-    /// Points whose field `g` holds `values`.
+    /// Polygons whose field `g` holds `values`.
     fn valued(values: &[&str]) -> Dataset {
         let mut d = Dataset::new("t", GeometryType::Polygon, vec![Field::new("g", FieldType::Text)]);
         for g in values {
@@ -5259,7 +5261,7 @@ mod tests {
         assert_eq!(rows(r.counted_entries(&d, None, true)), named(&["c or d", OTHER_VALUES]));
     }
 
-    /// Any difference keeps two rows, as the map draws or names them apart.
+    /// Any difference in label, symbol, stacked strokes or fills keeps two rows.
     #[test]
     fn classes_that_differ_keep_their_own_legend_rows() {
         let s = |c| Symbol::default_for(GeometryType::Polygon, c);
@@ -5286,6 +5288,17 @@ mod tests {
         let s = |c| Symbol::default_for(GeometryType::Polygon, c);
         let r = labelled(&[("1", s(0), "odd"), ("3", s(1), "three"), ("5", s(0), "odd")], s(2));
         assert_eq!(rows(r.legend()), named(&["odd", "three", OTHER_VALUES]));
+        // With no feature in the first of them, the row is the next one's, in its place.
+        let r = labelled(&[("1", s(0), "odd"), ("3", s(1), "three"), ("5", s(0), "odd")], s(2));
+        let counted = rows(r.counted_entries(&valued(&[]), Some(&[0, 1, 2, 0]), false));
+        assert_eq!(counted, [("three".into(), Some(1)), ("odd".into(), Some(2))]);
+        // 0.0 and -0.0 are one width and one size.
+        let width = Symbol { stroke_width: 0.0, ..s(0) };
+        let size = Symbol { size: 0.0, ..s(0) };
+        for (a, b) in [(width, Symbol { stroke_width: -0.0, ..width }), (size, Symbol { size: -0.0, ..size })] {
+            let r = labelled(&[("c", a, "x"), ("d", b, "x")], s(3));
+            assert_eq!(rows(r.legend()), named(&["x", OTHER_VALUES]), "{b:?}");
+        }
         let r = labelled(&[("c", s(2), OTHER_VALUES)], s(2));
         assert_eq!(rows(r.legend()), named(&[OTHER_VALUES, OTHER_VALUES]));
     }
