@@ -20,11 +20,13 @@ use crate::{CmdResult, Session};
 /// refuses it by that name.
 pub(crate) const LAYER_GROUP: &str = "layer-group";
 
-/// Only whether the file lists groups, read without keeping them.
+/// Only whether the file lists groups and requires [`LAYER_GROUP`], read without keeping them.
 #[derive(Deserialize)]
 struct Shape {
     #[serde(default)]
     groups: Option<serde::de::IgnoredAny>,
+    #[serde(default)]
+    requires: Vec<String>,
 }
 
 /// A layer file holding a group.
@@ -35,9 +37,11 @@ struct GroupFile {
     layers: Vec<Layer>,
 }
 
-/// Whether `text`, a layer file, holds a group (lists `groups`) rather than one layer.
+/// Whether `text`, a layer file, holds a group (lists `groups` and requires [`LAYER_GROUP`])
+/// rather than one layer. A map file lists its groups too, but never requires it.
 pub(crate) fn holds_group(text: &str) -> bool {
-    !text.trim_start().starts_with('[') && serde_json::from_str::<Shape>(text).is_ok_and(|h| h.groups.is_some())
+    !text.trim_start().starts_with('[')
+        && serde_json::from_str::<Shape>(text).is_ok_and(|h| h.groups.is_some() && h.requires.iter().any(|r| r == LAYER_GROUP))
 }
 
 /// The layers of a group file, as Import Styles takes them, with what reading their labels and
@@ -78,6 +82,11 @@ pub(crate) fn add_within(s: &mut Session, text: &str, reach: Reach, p: &Value) -
         s.notify_text(notice, false);
     }
     named.say(s, &what);
+    // Guides are followed along the map's layers, so they are audited where they went.
+    let guides = s.project.maps.get(mi).map(|m| crate::project::label_losses::added_guide_notices(m, &placed.layers));
+    for notice in guides.unwrap_or_default() {
+        s.notify(notice, false);
+    }
     s.notify(format!("Added {}", pasted_what(placed.layers.len(), placed.groups.len())), false);
     placed.say(s, "Add Layer File");
     super::layer::settle_added(s, &placed.layers);
@@ -260,7 +269,7 @@ mod tests {
         // Nine groups, each in the one before.
         let deep: Vec<Value> =
             (1..=9).map(|i| json!({"id": i, "name": format!("G{i}"), "parent": if i > 1 { json!(i - 1) } else { Value::Null }})).collect();
-        cases.push((json!({"format": 2, "groups": deep}), "levels deep"));
+        cases.push((json!({"format": 2, "requires": [LAYER_GROUP], "groups": deep}), "levels deep"));
         let before = (names(&s), s.map().groups.len());
         for (text, said) in cases {
             let e = s.run("layer.addLayerFile", &json!({"text": text.to_string()})).unwrap_err();
@@ -274,6 +283,76 @@ mod tests {
         }
         let e = s.run("layer.addLayerFile", &json!({"text": file.to_string(), "group": "L6"})).unwrap_err();
         assert!(e.contains("levels deep"), "{e}");
+    }
+
+    /// A map file with a group is not a layer file: Add Layer File refuses it as before and the
+    /// map stays as it was, and Import Styles reads it as a map file.
+    #[test]
+    fn a_map_file_with_groups_is_not_a_group_file() {
+        let mut s = sample();
+        let map = String::from_utf8(crate::project::map_file_bytes(s.map()).unwrap()).unwrap();
+        let before = (names(&s), s.map().groups.len());
+        assert!(s.run("layer.addLayerFile", &json!({"text": map})).is_err());
+        assert_eq!((names(&s), s.map().groups.len()), before);
+        assert!(s.run("style.import", &json!({"text": map})).is_ok());
+    }
+
+    /// What reading a group file's labels changes is said, counted and named by its group, when
+    /// it is added and when its styles are imported; a clean file says nothing of it.
+    #[test]
+    fn a_group_file_says_what_reading_its_labels_changed() {
+        let mut s = sample();
+        let clean = group_file(&s);
+        let mut lossy = clean.clone();
+        lossy["layers"][0]["labels"]["weight"] = json!(99);
+        lossy["layers"][1]["labels"]["weight"] = json!(2.5);
+        let said = |s: &Session, from: usize| -> Vec<String> {
+            s.notices[from..].iter().map(|n| n.text.clone()).filter(|t| t.contains("while opening the layer file")).collect()
+        };
+        for command in ["layer.addLayerFile", "style.import"] {
+            let from = s.notices.len();
+            s.run(command, &json!({"text": clean.to_string()})).unwrap();
+            assert_eq!(said(&s, from), Vec::<String>::new(), "{command}");
+            let from = s.notices.len();
+            s.run(command, &json!({"text": lossy.to_string()})).unwrap();
+            assert_eq!(
+                said(&s, from),
+                ["Places: 2 label weight(s) not a whole number from 0 to 10 adjusted while opening the layer file"],
+                "{command}"
+            );
+        }
+    }
+
+    /// A label guide along a layer the map it goes to doesn't have is said, as for a map file;
+    /// one along a line layer it has, nothing.
+    #[test]
+    fn a_guide_the_map_lacks_is_said() {
+        let mut s = sample();
+        let cities = s.map().layer_by_name("Cities").unwrap().id;
+        let guide = |s: &mut Session, along: &str| {
+            let along = rustgis_map::symbology::LabelGuide { layer: along.into(), field: None };
+            s.map_mut().layer_mut(cities).unwrap().labels.default.guide = Some(along);
+            group_file(s).to_string()
+        };
+        let said = |s: &Session, from: usize| -> Vec<String> {
+            s.notices[from..].iter().map(|n| n.text.clone()).filter(|t| t.contains("label guide")).collect()
+        };
+        let missing = guide(&mut s, "Rivers");
+        s.run("map.new", &json!({"name": "Second"})).unwrap();
+        let from = s.notices.len();
+        s.run("layer.addLayerFile", &json!({"text": missing})).unwrap();
+        assert_eq!(said(&s, from), ["1 label guide(s) along 'Rivers', not a line layer of the map, are placed as without it"]);
+        assert_eq!(
+            s.map().layer_by_name("Cities").unwrap().labels.default.guide.as_ref().map(|g| g.layer.as_str()),
+            Some("Rivers"),
+            "kept"
+        );
+        // Along a line layer the map has, nothing is said.
+        let line = rustgis_data::Dataset::new("Rivers", rustgis_data::GeometryType::Polyline, Vec::new());
+        s.map_mut().add_layer(Layer::new(0, line));
+        let from = s.notices.len();
+        s.run("layer.addLayerFile", &json!({"text": missing})).unwrap();
+        assert_eq!(said(&s, from), Vec::<String>::new());
     }
 
     /// Import Styles takes the styles of every feature layer in a group file.
