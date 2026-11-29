@@ -1609,20 +1609,27 @@ fn geo_union_all<'a>(polys: impl IntoIterator<Item = &'a geo::Polygon<f64>>) -> 
     geo::unary_union(oriented.iter())
 }
 
+/// Whether `ring`'s winding can't be read from the turn at its least vertex, as geo reads it: it
+/// has no turn there (a spike), or several, as the ring comes back through it.
+fn winding_unsure(ring: &geo::LineString<f64>) -> bool {
+    let least = ring.0.iter().copied().reduce(|a, b| if (b.x, b.y) < (a.x, a.y) { b } else { a });
+    geo::Winding::winding_order(ring).is_none() || ring.0.iter().skip(1).filter(|c| Some(**c) == least).count() > 1
+}
+
 /// Union a Dissolve group using consistently oriented rings and OGC extraction. A ring whose
-/// winding can't be read at its least vertex, as with a spike there, is oriented by its signed
-/// area; at exactly zero (a collapsed ring, or lobes that cancel out) it keeps the direction it
-/// has, and the positive fill keeps only what it goes around counterclockwise. A group uses
-/// Geo's union if any coordinate is outside the finite range ±2^500 (about ±3.27e150).
-/// The i_overlay 9 stopgap uses its serial build on desktop and in the browser. Its optional
-/// parallel build would require integrating the sort and split workers with RustGIS's thread
-/// setting. The union is one step with no Cancel check inside it.
+/// winding is unsure ([`winding_unsure`]) is oriented by its signed area; at exactly zero (a
+/// collapsed ring, or lobes that cancel out) it keeps the direction it has, and the positive fill
+/// keeps only what it goes around counterclockwise. Such an exterior that encloses nothing is
+/// taken without its holes. A group uses Geo's union if any coordinate is outside the finite range
+/// ±2^500 (about ±3.27e150). The i_overlay 9 stopgap uses its serial build on desktop and in the
+/// browser. Its optional parallel build would require integrating the sort and split workers with
+/// RustGIS's thread setting. The union is one step with no Cancel check inside it.
 fn dissolve_union<'a, P>(polys: P) -> MultiPolygon<f64>
 where
     P: IntoIterator<Item = &'a geo::Polygon<f64>>,
     P::IntoIter: Clone,
 {
-    use geo::{Area, Winding};
+    use geo::Area;
     use i_overlay9::core::{fill_rule::FillRule, overlay_rule::OverlayRule};
     use i_overlay9::float::overlay::{FloatOverlay, OverlayOptions};
     use i_overlay9::i_float::float::compatible::FloatPointCompatible;
@@ -1635,7 +1642,8 @@ where
     for poly in polys.clone() {
         let (exterior, interiors) = poly.orient(Direction::Default).into_inner();
         for (hole, mut ring) in std::iter::once((false, exterior)).chain(interiors.into_iter().map(|r| (true, r))) {
-            if ring.winding_order().is_none() {
+            let unsure = winding_unsure(&ring);
+            if unsure {
                 // Taken from the ring's first vertex, so large coordinates don't cancel out.
                 let area = geo::Polygon::new(ring.clone(), vec![]).signed_area();
                 let backwards = if hole { area > 0.0 } else { area < 0.0 };
@@ -1645,15 +1653,26 @@ where
             }
             // Overlay closes paths implicitly. Polygon::new closes them again on output.
             if let Some((_, open)) = ring.0.split_last() {
-                subject.push(
-                    open.iter()
-                        .map(|c| {
-                            let point = [c.x, c.y];
-                            supported &= point.is_in_safe_range();
-                            point
-                        })
-                        .collect::<Vec<_>>(),
-                );
+                let path: Vec<_> = open
+                    .iter()
+                    .map(|c| {
+                        let point = [c.x, c.y];
+                        supported &= point.is_in_safe_range();
+                        point
+                    })
+                    .collect();
+                // The holes of an exterior that encloses nothing would cut its neighbors.
+                let nothing = !hole
+                    && unsure
+                    && supported
+                    && !poly.interiors().is_empty()
+                    && FloatOverlay::with_subj_custom(&path, OverlayOptions::<f64, i32>::ogc(), Default::default())
+                        .overlay(OverlayRule::Subject, FillRule::NonZero)
+                        .is_empty();
+                subject.push(path);
+                if nothing {
+                    break;
+                }
             }
         }
     }
@@ -1663,8 +1682,8 @@ where
         return geo_union_all(polys);
     }
     // Exteriors run counterclockwise and holes clockwise, except rings of zero area and ones that
-    // touch or cross themselves so that their least vertex turns against most of their area. The
-    // fill is positive whichever ring comes first: after a collapsed exterior, that is a hole.
+    // cross themselves so that their least vertex turns against most of their area. The fill is
+    // positive whichever ring comes first.
     let shapes = FloatOverlay::with_subj_custom(&subject, OverlayOptions::<f64, i32>::ogc(), Default::default())
         .overlay(OverlayRule::Subject, FillRule::Positive);
     MultiPolygon::new(
@@ -9878,6 +9897,17 @@ mod tests {
         }
     }
 
+    /// What `union` returns, failing the test after 15 s: a contour loop would hang CI.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn finishes<T: Send + 'static>(union: impl FnOnce() -> T + Send + 'static) -> T {
+        let (send, received) = std::sync::mpsc::channel();
+        let worker = std::thread::Builder::new().spawn(move || send.send(union()).unwrap()).unwrap();
+        // test-wait: bound the wait so a contour loop fails the test instead of hanging CI.
+        let result = received.recv_timeout(std::time::Duration::from_secs(15)).expect("polygon union did not finish");
+        worker.join().unwrap();
+        result
+    }
+
     #[cfg(not(target_arch = "wasm32"))]
     #[test]
     fn dissolve_union_finishes_extracting_contours() {
@@ -9899,11 +9929,7 @@ mod tests {
         }
         polys.push(rectangle(x, y, width, height));
 
-        let (done, result) = std::sync::mpsc::channel();
-        let worker = std::thread::Builder::new().spawn(move || done.send(dissolve_union(&polys)).unwrap()).unwrap();
-        // test-wait: bound the wait so a contour loop fails the test instead of hanging CI.
-        let union = result.recv_timeout(std::time::Duration::from_secs(15)).expect("polygon union did not finish");
-        worker.join().unwrap();
+        let union = finishes(move || dissolve_union(&polys));
         assert!(union.is_valid());
         let mut areas: Vec<_> = union.0.iter().map(geo::Area::unsigned_area).collect();
         areas.sort_by(f64::total_cmp);
@@ -9926,10 +9952,27 @@ mod tests {
         assert!((geo::Area::unsigned_area(&union) - 2.0).abs() < 1e-9);
     }
 
-    /// A ring with a spike at its lexicographically least vertex has no winding there, and keeps
-    /// its area whichever way it goes around: alone, beside other polygons, as a hole, with a
-    /// hole, and millimetres across at projected coordinates, where products of them would
-    /// swallow its area.
+    /// An exterior that encloses nothing doesn't cut the polygons its hole covers, whether its
+    /// vertices lie on one line or it goes out and back along two, and whichever comes first.
+    #[test]
+    fn dissolve_union_leaves_a_collapsed_exteriors_holes_out() {
+        let hole = geo::Rect::new((0.0, 0.0), (2.0, 2.0)).to_polygon().exterior().clone();
+        let square = geo::Rect::new((0.5, 0.5), (1.5, 1.5)).to_polygon();
+        // The second one's area rounds to -1.1e-16, not zero.
+        let there_and_back = vec![(0.1, 0.1), (0.5, 0.7), (2.2, 1.4), (2.8, 0.8), (2.2, 1.4), (0.5, 0.7)];
+        for flat in [vec![(0.0, 0.0), (1.0, 0.0), (2.0, 0.0)], there_and_back] {
+            let collapsed = geo::Polygon::new(flat.into(), vec![hole.clone()]);
+            for group in [[&collapsed, &square], [&square, &collapsed]] {
+                let union = dissolve_union(group);
+                assert!((geo::Area::unsigned_area(&union) - 1.0).abs() < 1e-9, "{union:?}");
+            }
+        }
+    }
+
+    /// A ring with a spike at its lexicographically least vertex has no winding there, and one
+    /// that comes back through that vertex can have the wrong one. Both keep their area whichever
+    /// way they go around: alone, beside other polygons, as a hole, with a hole, and millimetres
+    /// across at projected coordinates, where products of them would swallow their area.
     #[test]
     fn dissolve_union_keeps_rings_with_a_spike_at_their_least_vertex() {
         use geo::{Area, MapCoords, Winding};
@@ -9942,8 +9985,11 @@ mod tests {
         let solid = |r: &Ring| geo::Polygon::new(r.clone(), vec![]);
         let square = rect(50.0, 0.0, 1.0, 1.0);
         let window = rect(15.0, -5.0, 5.0, 10.0).exterior().clone();
-        for ring in [clockwise.clone(), reversed(&clockwise)] {
-            assert_eq!(ring.winding_order(), None);
+        assert_eq!(clockwise.winding_order(), None);
+        // Closed through a point on either side, so it passes its least vertex twice.
+        let through = |y| Ring::new([(2.0, y).into()].into_iter().chain(clockwise.0.iter().copied()).chain([(2.0, y).into()]).collect());
+        let rings = [clockwise.clone(), through(-3.0), through(3.0)];
+        for ring in rings.iter().flat_map(|r| [r.clone(), reversed(r)]) {
             let spiked = solid(&ring);
             let away = Ring::new(clockwise.0.iter().map(|c| geo::Coord { x: c.x + 100.0, y: c.y }).collect());
             let mut groups = vec![
@@ -9968,15 +10014,18 @@ mod tests {
         }
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     #[test]
     fn dissolve_union_falls_back_for_out_of_range_exteriors_and_holes() {
         let wide = geo::LineString::from(vec![(0.0, 0.0), (1e160, 1.0), (1.0, 1.0), (0.0, 1.0)]);
         let shell = geo::Rect::new((-1.0, -1.0), (2.0, 2.0)).to_polygon();
         let wide_shell = geo::Polygon::new(wide.clone(), vec![]);
         let wide_hole = geo::Polygon::new(shell.exterior().clone(), vec![wide]);
-        for poly in [&wide_shell, &wide_hole] {
-            assert_eq!(dissolve_union([poly]), geo_union_all([poly]));
-        }
+        finishes(move || {
+            for poly in [&wide_shell, &wide_hole] {
+                assert_eq!(dissolve_union([poly]), geo_union_all([poly]));
+            }
+        });
     }
 
     /// Dissolve says how many features it left out for having no polygon: a point and a line in a
