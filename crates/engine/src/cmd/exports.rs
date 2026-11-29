@@ -179,6 +179,11 @@ impl<'a> Output<'a> {
         Ok(Output { path, room: s.download_room()? })
     }
 
+    /// Whether it is held to a limit: downloaded, to a front end that has one.
+    pub(crate) fn limited(self) -> bool {
+        self.most() != NO_DOWNLOAD_LIMIT
+    }
+
     /// Whether it is made to be downloaded.
     pub(crate) fn downloads(self) -> bool {
         self.room.is_some()

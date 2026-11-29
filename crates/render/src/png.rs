@@ -19,9 +19,9 @@ pub fn within(pixmap: &Pixmap, limit: &Limit) -> Result<Vec<u8>, String> {
         .file(|out| {
             rustgis_data::png::write_rgba(out, width, height, |line| {
                 // The pixels are kept multiplied by their alpha; a PNG's colours aren't.
-                for (pixel, to) in rows.next().into_iter().flatten().zip(line.chunks_exact_mut(4)) {
+                for (pixel, to) in rows.next().into_iter().flatten().zip(line.as_chunks_mut::<4>().0) {
                     let c = pixel.demultiply();
-                    to.copy_from_slice(&[c.red(), c.green(), c.blue(), c.alpha()]);
+                    *to = [c.red(), c.green(), c.blue(), c.alpha()];
                 }
             })?;
             Ok(())

@@ -885,6 +885,42 @@ fn a_browser_item_over_the_limit_is_stopped_as_it_is_made() {
     }
 }
 
+/// Where the file has no limit, neither has the read of a layer read in place, for an export or a
+/// share.
+#[test]
+fn a_read_for_a_download_without_a_limit_has_none() {
+    let files = Files::new();
+    let mut s = session(&files, false);
+    streamed(&mut s, "Many", Some(10_000_000), 0, true);
+    for (command, file) in [("share.exportLayer", "z.geojson"), ("share.webLayer", "z.zip")] {
+        let params = json!({"layer": "Many", "path": file});
+        s.offer_files(Some(crate::cmd::exports::MAX_DOWNLOAD_BYTES));
+        let e = s.run(command, &params).unwrap_err();
+        assert!(e.contains("more than the 256 MiB"), "{command}: {e}");
+        s.offer_files(Some(crate::cmd::exports::NO_DOWNLOAD_LIMIT));
+        let pending = s.run(command, &params).unwrap_or_else(|e| panic!("{command}: {e}"));
+        let (name, bytes, _) = deliver(&mut s, &pending, None);
+        assert!(name == file && !bytes.is_empty(), "{command}: {name}");
+    }
+}
+
+/// Print Map's PDF, which the interface downloads itself, is held to the room a download has.
+#[test]
+fn a_browsers_printed_map_is_held_to_its_room() {
+    let files = Files::new();
+    let mut s = session(&files, true);
+    s.download_cap = Some(100);
+    let e = crate::cmd::share::map_pdf(&mut s, 96.0).unwrap_err();
+    assert!(e.contains(".pdf: stopped once the file passed"), "{e}");
+    s.download_cap = None;
+    let whole = crate::cmd::share::map_pdf(&mut s, 96.0).unwrap();
+    s.download_cap = Some(whole.len() - 1);
+    assert!(crate::cmd::share::map_pdf(&mut s, 96.0).is_err());
+    // Written, nothing holds it, and it is the same file.
+    s.queue_gp_files = false;
+    assert_eq!(crate::cmd::share::map_pdf(&mut s, 96.0).unwrap(), whole);
+}
+
 /// An STL's room is for the triangles it keeps: zero-area ones, which it leaves out, take none of
 /// it. A point's cube of next to no height keeps its top and bottom, 284 bytes; a whole cube is
 /// 684.

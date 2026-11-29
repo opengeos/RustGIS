@@ -358,11 +358,13 @@ fn export_view(
 /// inch of screen, kept as vectors with what is pixels by nature drawn at `dpi`.
 pub fn map_pdf(s: &mut Session, dpi: f64) -> Result<Vec<u8>, String> {
     let revisions = rustgis_render::archive_revisions([s.map()]);
-    let result = saying_shadows(s, "The map PDF", |s| map_pdf_inner(s, dpi));
+    let name = format!("{}.pdf", s.map().name);
+    let out = super::exports::Output::here(s, &name)?;
+    let result = saying_shadows(s, "The map PDF", |s| map_pdf_inner(s, dpi, out));
     revisions.finish_revision(rustgis_render::archive_revisions([s.map()]), Some(result), "could not draw the map")?
 }
 
-fn map_pdf_inner(s: &mut Session, dpi: f64) -> Result<Vec<u8>, String> {
+fn map_pdf_inner(s: &mut Session, dpi: f64, out: super::exports::Output<'_>) -> Result<Vec<u8>, String> {
     let (vw, vh) = s.view_size;
     let ppp = (dpi / 96.0).clamp(0.5, 6.0);
     let view =
@@ -384,7 +386,8 @@ fn map_pdf_inner(s: &mut Session, dpi: f64) -> Result<Vec<u8>, String> {
     } else {
         rustgis_render::pdf::Page::drawing(drawing, w, h)
     };
-    Ok(rustgis_render::pdf::write(&[page], &s.map().name))
+    out.check(page.len())?;
+    out.held_to(|limit| rustgis_render::pdf::write_within(&[page], &s.map().name, limit))
 }
 
 /// `share.exportMap`: draws the active map as it is now to a PNG, or a GeoTIFF for a `.tif` or
