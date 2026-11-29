@@ -3,7 +3,7 @@
 use std::path::Path;
 
 use rustgis_data::{Dataset, GeometryType, photo};
-use rustgis_map::symbology::{ClassRef, ClassStyle, LABEL_SIZE, MAX_STROKES};
+use rustgis_map::symbology::{ClassRef, ClassStyle, LABEL_SIZE, MAX_LABEL, MAX_STROKES};
 use rustgis_map::{
     ClassMethod, Glyph, HiddenFills, LineCap, LineJoin, LineMark, LineMarkers, LineStroke, Marker, NoFill, Picture, Placements, Ramp,
     Renderer, Rgba,
@@ -232,7 +232,7 @@ pub fn commands() -> Vec<C> {
         C::new("layer.groupClasses", "Group Classes", "Style › Drawing", group_classes).roles(&[]).effects(crate::policy::Effects::NONE)
             .when(need_feature_layer)
             .params(
-                r##"{"layer"?, "values": [text|number, …] (two or more Unique Values classes; they take the symbol, strokes and fills of the first of them in the class list's order, and one label, so a legend lists them as one entry), "label"?: text (default: the values joined with ", ")}"##,
+                r##"{"layer"?, "values": [text|number, …] (two or more Unique Values classes; they take the symbol, strokes and fills of the first of them in the class list's order, and one label, so a legend lists them as one entry), "label"?: text (default, or when empty: the values joined with ", "; cut to 200 characters)}"##,
             ),
         C::new("layer.color", "Symbol Color", "Style › Drawing", |s, p| {
             let hex = s_req(p, "color")?;
@@ -8475,7 +8475,7 @@ fn group_classes(s: &mut Session, p: &Value) -> CmdResult {
             for ((k, _), alpha) in classes.iter().zip(&mut hidden.alphas) {
                 // Every entry of a repeated value, the first one's too.
                 if others.contains(k.as_str()) || *k == group.first {
-                    if *alpha != a && *k != group.first {
+                    if *alpha != a {
                         group.restyled.insert(k.clone());
                     }
                     *alpha = a;
@@ -8496,12 +8496,15 @@ fn group_classes(s: &mut Session, p: &Value) -> CmdResult {
     if !group.restyled.is_empty() {
         s.notify(
             format!(
-                "{} class(es) took the colour, outline, size and marker of '{}'; Undo brings theirs back",
+                "{} class(es) took the symbol of '{}' (colour, outline, size, marker or the opacity No Fill hid); Undo brings theirs back",
                 group.restyled.len(),
                 group.first
             ),
             false,
         );
+    }
+    if group.cut > 0 {
+        s.notify(format!("The group's label was cut to {MAX_LABEL} characters; {} were left out", group.cut), false);
     }
     if group.relabelled > 0 {
         s.notify(

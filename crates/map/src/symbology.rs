@@ -1140,6 +1140,8 @@ pub struct ClassGroup {
     pub relabelled: usize,
     /// The values, other than the first, whose symbol differed from the one they took.
     pub restyled: std::collections::HashSet<String>,
+    /// How many characters the label, given or made from the values, lost past [`MAX_LABEL`].
+    pub cut: usize,
 }
 
 /// What [`Renderer::set_class_style`] changes in a class; `None` leaves that part as it is.
@@ -2284,11 +2286,17 @@ impl Renderer {
         let Some((first, symbol)) = first.filter(|_| list.len() > 1).cloned() else {
             return Err("name two or more different classes to group".into());
         };
-        let label = label.map(normalize_label).filter(|t| !t.is_empty()).unwrap_or_else(|| normalize_label(&list.join(", ")));
+        let asked = match label.filter(|t| !normalize_label(t).is_empty()) {
+            Some(t) => t.to_string(),
+            None => list.join(", "),
+        };
+        let label = normalize_label(&asked);
+        let length = asked.trim().chars().count();
+        let cut = if length > MAX_LABEL { length - label.chars().count() } else { 0 };
         // Every entry of a repeated value, so that none of them is listed apart.
         let mut restyled = std::collections::HashSet::new();
         for (k, s) in classes.iter_mut().filter(|(k, _)| named.contains(k.as_str())) {
-            if *s != symbol && *k != first {
+            if *s != symbol {
                 restyled.insert(k.clone());
             }
             *s = symbol;
@@ -2314,7 +2322,7 @@ impl Renderer {
                 None => class_fills.remove(v),
             };
         }
-        Ok(ClassGroup { label, values: list, first, replaced, relabelled, restyled })
+        Ok(ClassGroup { label, values: list, first, replaced, relabelled, restyled, cut })
     }
 
     /// Carries hand-made class edits over from `old` when the symbology is applied again (#314).

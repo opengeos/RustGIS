@@ -5524,9 +5524,8 @@ fn legend_list(app: &mut RustGisApp, ui: &mut Ui, l: &Layer, t: &Tokens) {
             };
             let mut seen = std::collections::HashSet::new();
             // The classes ticked to be grouped, by value (not by row, which another can take).
-            // Layer ids repeat across maps, so the map is part of the key.
-            let map = (app.session.project.active_map, app.session.map().name.clone());
-            let ticks_key = egui::Id::unique(("group_classes", map, l.id, l.renderer.field().unwrap_or_default()));
+            // By the live layer: layer ids and map names repeat across maps and projects.
+            let ticks_key = egui::Id::unique(("group_classes", l.instance_id(), l.renderer.field().unwrap_or_default()));
             let ticks: Vec<String> = ui.data(|d| d.get_temp(ticks_key)).unwrap_or_default();
             // Those still listed, in the list's order.
             let mut ticked = Vec::new();
@@ -5658,7 +5657,8 @@ fn legend_list(app: &mut RustGisApp, ui: &mut Ui, l: &Layer, t: &Tokens) {
             if ticked.len() > 1 {
                 // The label typed, or the values joined while none is.
                 let typed: Option<String> = ui.data(|d| d.get_temp(label_key));
-                let mut label = typed.unwrap_or_else(|| normalize_label(&ticked.join(", ")));
+                // Sent whole: the command cuts a long one and says so.
+                let mut label = typed.unwrap_or_else(|| ticked.join(", "));
                 ui.horizontal(|ui| {
                     ui.label(egui::RichText::new(tl!("Group as")).size(11.5).color(t.text));
                     // The button at the right, the label in the room left of it.
@@ -10150,7 +10150,7 @@ pub(crate) mod tests {
         assert!(h.query_by_label("Group").is_none(), "the ticks are cleared");
     }
 
-    /// Layer ids repeat across maps: the ticks made on one map's layer aren't another's.
+    /// Layer ids repeat across maps and projects: the ticks made on one layer aren't another's.
     #[test]
     fn class_ticks_stay_with_their_map() {
         use egui::accesskit::Role;
@@ -10160,9 +10160,8 @@ pub(crate) mod tests {
         app.run("layer.symbology", json!({"layer": "Countries", "type": "unique", "field": "continent"})).unwrap();
         let id = layer(&app, "Countries");
         let map = app.session.map().name.clone();
-        let mut other = app.session.map().clone();
-        other.name = "Other map".into();
-        app.session.project.maps.push(other);
+        app.run("map.duplicate", json!({"name": "Other map"})).unwrap();
+        app.run("map.activate", json!({"name": map})).unwrap();
         let mut h = egui_kittest::Harness::builder().with_size(vec2(600.0, 900.0)).with_max_steps(8).build_ui_state(
             move |ui, app: &mut RustGisApp| {
                 let layer = app.session.map().layer(id).unwrap().clone();
@@ -10182,6 +10181,12 @@ pub(crate) mod tests {
         h.state_mut().run("map.activate", json!({"name": map})).unwrap();
         h.run_steps(2);
         assert!(h.query_by_label("Group").is_some(), "its own are still there");
+        // Another project, with the same map names, layer ids and field.
+        let mut other = RustGisApp::with_sample();
+        other.run("layer.symbology", json!({"layer": "Countries", "type": "unique", "field": "continent"})).unwrap();
+        h.state_mut().session.project = other.session.project.clone();
+        h.run_steps(2);
+        assert!(h.query_by_label("Group").is_none(), "another project's layer has no ticks");
     }
 
     /// Editing opacity must not turn a transparent red or a near-transparent colour into black.

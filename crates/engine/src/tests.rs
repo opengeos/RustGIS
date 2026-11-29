@@ -12656,7 +12656,7 @@ fn layer_group_classes_says_what_symbols_it_replaced() {
     let group = |s: &mut Session| {
         s.notices.clear();
         s.run("layer.groupClasses", &json!({"layer": "Countries", "values": ["Africa", "Asia", "Europe"]})).unwrap();
-        s.notices.iter().map(|n| n.text.clone()).filter(|t| t.contains("took the colour")).collect::<Vec<_>>()
+        s.notices.iter().map(|n| n.text.clone()).filter(|t| t.contains("took the symbol")).collect::<Vec<_>>()
     };
     let said = group(&mut s);
     assert_eq!(said.len(), 1, "{said:?}");
@@ -12670,6 +12670,34 @@ fn layer_group_classes_says_what_symbols_it_replaced() {
     let said = group(&mut s);
     assert_eq!(said.len(), 1, "{said:?}");
     assert!(said[0].starts_with("1 class(es)"), "{said:?}");
+}
+
+/// A group's label past the longest a legend keeps says how much of it was cut, whether it was
+/// given or made from the values.
+#[test]
+fn layer_group_classes_says_when_it_cuts_the_label() {
+    let mut s = world();
+    let (a, b) = ("a".repeat(150), "b".repeat(150));
+    let text = format!("x,y,v\n1,2,{a}\n2,3,{b}\n");
+    s.run("layer.addDataText", &json!({"fileName": "long.csv", "text": text, "x": "x", "y": "y"})).unwrap();
+    s.run("layer.symbology", &json!({"layer": "long", "type": "unique", "field": "v"})).unwrap();
+    let group = |s: &mut Session, label: Option<String>| {
+        s.notices.clear();
+        let mut p = json!({"layer": "long", "values": [a, b]});
+        if let Some(label) = label {
+            p["label"] = json!(label);
+        }
+        s.run("layer.groupClasses", &p).unwrap();
+        s.notices.iter().map(|n| n.text.clone()).filter(|t| t.contains("was cut")).collect::<Vec<_>>()
+    };
+    // 150 + ", " + 150.
+    let said = group(&mut s, None);
+    assert_eq!(said.len(), 1, "{said:?}");
+    assert!(said[0].contains("102 were left out"), "{said:?}");
+    let said = group(&mut s, Some("y".repeat(250)));
+    assert_eq!(said.len(), 1, "{said:?}");
+    assert!(said[0].contains("50 were left out"), "{said:?}");
+    assert!(group(&mut s, Some(" short ".into())).is_empty());
 }
 
 /// A group made while No Fill hides the fills comes back from Restore Fill with one opacity.
@@ -12720,6 +12748,12 @@ fn layer_group_classes_under_no_fill_covers_a_repeated_first_value() {
     classes.push(twin);
     s.run("layer.noFill", &json!({"layer": id})).unwrap();
     s.run("layer.groupClasses", &json!({"layer": id, "values": ["Africa", "Asia"], "label": "AA"})).unwrap();
+    // The twin counts with Asia: it lost an opacity of its own, whatever its value.
+    assert!(
+        s.notices.iter().any(|n| n.text.starts_with("2 class(es) took the symbol of 'Africa'")),
+        "{:?}",
+        s.notices.iter().map(|n| &n.text).collect::<Vec<_>>()
+    );
     s.run("layer.restoreFill", &json!({"layer": id})).unwrap();
     let legend = s.map().layer(id).unwrap().renderer.legend();
     assert_eq!(legend.iter().filter(|e| e.label == "AA").count(), 1, "{legend:?}");
