@@ -1,0 +1,148 @@
+use super::*;
+use rustgis_data::{Dataset, Field, FieldType, Geometry, Value};
+use rustgis_map::symbology::OTHER_FILL;
+use rustgis_map::{Layer, Renderer, Symbol};
+
+const RED: Rgba = Rgba::rgb(200, 0, 0);
+
+/// A map of one point layer of proportional circles, `min` to `max` points across, over the
+/// values 1 to 9, filled red, with the outline `edge` wide.
+fn circles(min: f32, max: f32, edge: f32) -> Map {
+    let mut ds = Dataset::new("Towns", GeometryType::Point, vec![Field::new("n", FieldType::Double)]);
+    for n in [1.0, 9.0] {
+        ds.push(Some(Geometry::Point(Coord::new(0.0, 0.0))), vec![Value::Float(n)]);
+    }
+    let base = Symbol { fill: RED, stroke: RED, stroke_width: edge, size: 6.0, marker: Default::default() };
+    let mut map = Map::new("m");
+    let id = map.add_dataset(ds);
+    let l = map.layer_mut(id).unwrap();
+    l.renderer = Renderer::Proportional { field: "n".into(), base, min_size: min, max_size: max, min: 1.0, max: 9.0 };
+    map
+}
+
+fn options(sizes: LegendSizes) -> LegendOptions<'static> {
+    static LABELS: BTreeMap<String, String> = BTreeMap::new();
+    static CLASSES: std::sync::LazyLock<ClassLabels> = std::sync::LazyLock::new(Default::default);
+    LegendOptions {
+        hide_other: false,
+        show_no_data: false,
+        names: false,
+        exclude: &[],
+        layer_order: &[],
+        labels: &LABELS,
+        class_labels: &CLASSES,
+        counts: None,
+        scale: 1e6,
+        size: 1.0,
+        text_size: rustgis_map::layout::LEGEND_TEXT_PT,
+        sizes,
+    }
+}
+
+/// The legend of `map` in a white picture 200 points square, a pixel a point.
+fn drawn(map: &Map, sizes: LegendSizes) -> Pixmap {
+    drawn_at(map, sizes, 1)
+}
+
+/// [`drawn`] at `ppp` pixels a point.
+fn drawn_at(map: &Map, sizes: LegendSizes, ppp: u32) -> Pixmap {
+    let mut pm = Pixmap::new(200 * ppp, 200 * ppp).unwrap();
+    pm.fill(tiny_skia::Color::WHITE);
+    let pm_side = (200 * ppp) as f32;
+    crate::canvas::with_canvas(&mut pm, |c| {
+        let r = Rect::from_xywh(0.0, 0.0, pm_side, pm_side).unwrap();
+        legend_missing(c, r, map, (("", ""), 1, LegendFit::Manual), None, options(sizes), INK, f64::from(ppp));
+    });
+    pm
+}
+
+fn is_red(pm: &Pixmap, x: u32, y: u32) -> bool {
+    pm.pixel(x, y).is_some_and(|p| p.red() > 150 && p.green() < 60 && p.blue() < 60)
+}
+
+/// The first and last pixel rows with red in them.
+fn red_rows(pm: &Pixmap) -> (u32, u32) {
+    let rows: Vec<u32> = (0..pm.height()).filter(|&y| (0..pm.width()).any(|x| is_red(pm, x, y))).collect();
+    (rows[0], *rows.last().unwrap())
+}
+
+#[test]
+fn a_label_is_level_with_its_markers_top_or_a_line_under_the_one_above() {
+    // Tops far enough apart: each label at its top.
+    assert_eq!(places(&[60.0, 40.0, 10.0], 16.0), (68.0, vec![8.0, 28.0, 58.0], 68.0));
+    // Closer than a line: pushed down, and the block grows to hold the last.
+    assert_eq!(places(&[20.0, 19.0, 18.0], 16.0), (28.0, vec![8.0, 24.0, 40.0], 48.0));
+    // One marker, and none sized.
+    assert_eq!(places(&[20.0], 16.0), (28.0, vec![8.0], 28.0));
+    assert_eq!(places(&[20.0, 0.0], 16.0), (28.0, vec![8.0, 28.0], 36.0));
+}
+
+#[test]
+fn nested_sizes_make_one_row_largest_first() {
+    let map = circles(10.0, 40.0, 1.0);
+    let rows = legend_rows(&map, None, &options(LegendSizes::Rows));
+    assert_eq!(rows.len(), 3);
+    let nested = legend_rows(&map, None, &options(LegendSizes::Nested));
+    let [LegendRow::Sizes(_, block)] = nested.as_slice() else { panic!("{} rows", nested.len()) };
+    let labels: Vec<&str> = block.iter().map(|(e, _)| e.label.as_str()).collect();
+    assert_eq!(labels, ["9", "5", "1"]);
+    assert!(block[0].1 > block[1].1 && block[1].1 > block[2].1);
+}
+
+#[test]
+fn nested_circles_stand_on_one_base() {
+    let map = circles(10.0, 40.0, 1.0);
+    let (rows, nested) = (drawn(&map, LegendSizes::Rows), drawn(&map, LegendSizes::Nested));
+    let ((top, bottom), (rows_top, rows_bottom)) = (red_rows(&nested), red_rows(&rows));
+    // As tall as the largest circle alone, where the rows stack all three.
+    assert!((40..=43).contains(&(bottom - top)), "{top} {bottom}");
+    assert!(rows_bottom - rows_top > 60, "{rows_top} {rows_bottom}");
+    // The smallest reaches the base too: red on the axis just above it, and the outline of each
+    // meets there.
+    let axis: Vec<u32> = (0..200).filter(|&x| is_red(&nested, x, bottom - 2)).collect();
+    assert!(!axis.is_empty());
+}
+
+#[test]
+fn a_circle_without_an_edge_gets_one_in_the_legends_ink() {
+    let nested = drawn_at(&circles(10.0, 40.0, 0.0), LegendSizes::Nested, 4);
+    let (_, bottom) = red_rows(&nested);
+    let red: Vec<u32> = (0..nested.width()).filter(|&x| (0..nested.height()).any(|y| is_red(&nested, x, y))).collect();
+    let (left, axis) = (red[0], (red[0] + red[red.len() - 1]) / 2);
+    // Left of the axis, where no leader runs, the two inner circles' edges cross the red.
+    let y = bottom - 20;
+    let first = (left..axis).find(|&x| is_red(&nested, x, y)).unwrap();
+    let edges = (first..axis).filter(|&x| !is_red(&nested, x, y)).count();
+    assert!(edges >= 2, "{edges}");
+}
+
+#[test]
+fn classes_stay_rows_over_a_size_block() {
+    let mut map = circles(10.0, 40.0, 1.0);
+    let l: &mut Layer = &mut map.layers[0];
+    l.renderer = Renderer::Unique {
+        field: "n".into(),
+        classes: vec![("1".into(), l.renderer.base_symbol()), ("9".into(), l.renderer.base_symbol())],
+        other: Symbol { fill: OTHER_FILL, ..l.renderer.base_symbol() },
+        ramp: rustgis_map::Ramp::Lagoon,
+        class_labels: Default::default(),
+        other_label: None,
+        class_strokes: Default::default(),
+        other_strokes: Vec::new(),
+        class_fills: Default::default(),
+        other_fills: Vec::new(),
+        expression: None,
+    };
+    l.size_by = Some(rustgis_map::symbol_by::SizeBy {
+        field: "n".into(),
+        min: 1.0,
+        max: 9.0,
+        min_size: 4.0,
+        max_size: 20.0,
+        scaling: Default::default(),
+    });
+    let rows = legend_rows(&map, None, &options(LegendSizes::Nested));
+    let classes = rows.iter().filter(|r| matches!(r, LegendRow::Class(..))).count();
+    assert_eq!((classes, rows.len()), (3, 4));
+    assert!(matches!(rows.last(), Some(LegendRow::Sizes(_, block)) if block.len() == 3));
+}
