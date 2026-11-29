@@ -1319,6 +1319,12 @@ fn project_group(app: &mut RustGisApp, ui: &mut Ui) {
     group(ui, "Project", |ui| {
         big(ui, app, "new_map", "New\nMap", "Add a new map to the project.", "map.new", Value::Null, false, false);
         big_menu(ui, app, "new_layout", "New\nLayout", "Add a page layout for printing and exporting the map.", |ui, app| {
+            // A publication layout asked step by step: its size, style and texts too (#2850).
+            if ui.button(tl!("Publication Layout Wizard…")).clicked() {
+                let _ = app.run("ui.dialog", json!({"name": "publicationWizard"}));
+                ui.close();
+            }
+            ui.separator();
             for (id, label, w, h) in rustgis_engine::map::layout::PAGES {
                 if ui.button(page_label(label, *w, *h)).clicked() {
                     let _ = app.run("layout.new", json!({"page": id}));
@@ -1349,12 +1355,6 @@ fn project_group(app: &mut RustGisApp, ui: &mut Ui) {
                         publication_layout(app, profile, None);
                         ui.close();
                     }
-                }
-                // The same layout asked step by step: its texts and accent too (#2850).
-                ui.separator();
-                if ui.button(tl!("Publication Layout Wizard…")).clicked() {
-                    let _ = app.run("ui.dialog", json!({"name": "publicationWizard"}));
-                    ui.close();
                 }
             });
             ui.separator();
@@ -3317,6 +3317,17 @@ fn share_groups(app: &mut RustGisApp, ui: &mut Ui) {
         });
     });
     group(ui, "Layout", |ui| {
+        big(
+            ui,
+            app,
+            "new_layout",
+            "Publication\nLayout",
+            "Make a publication sheet or figure of the map view, asked step by step.",
+            "ui.dialog",
+            json!({"name": "publicationWizard"}),
+            false,
+            false,
+        );
         big(ui, app, "export", "Export\nLayout", "Export the open layout as PDF or PNG.", "ui.exportLayout", Value::Null, false, false);
         big(
             ui,
@@ -7080,10 +7091,11 @@ mod tests {
         assert!(l.elements.iter().all(|e| e.name != "Panel Box" && e.name != "Title"), "a figure, its title left to the caption");
     }
 
-    /// New Layout › Publication Layout › Publication Layout Wizard… opens the wizard and closes
-    /// the menu, with nothing made yet (#2850).
+    /// New Layout › Publication Layout Wizard…, the menu's first row (#3115) and no longer in the
+    /// Publication Layout submenu, opens the wizard and closes the menu, with nothing made yet
+    /// (#2850).
     #[test]
-    fn the_publication_menu_opens_the_wizard() {
+    fn the_new_layout_menu_opens_the_wizard() {
         let mut fonts = false;
         let mut h = egui_kittest::Harness::builder().with_size(vec2(1600.0, 1000.0)).build_ui_state(
             move |ui, app: &mut RustGisApp| {
@@ -7102,12 +7114,29 @@ mod tests {
         h.run();
         h.get_by_label("Publication Layout").hover();
         h.run();
+        // One row, the submenu open or not, above the first page size.
+        let wizard = h.get_by_label("Publication Layout Wizard…").rect();
+        let (_, first, w, height) = rustgis_engine::map::layout::PAGES[0];
+        let page = h.query_all_by_label(&page_label(first, w, height)).next().expect("the page sizes").rect();
+        assert!(wizard.max.y <= page.min.y, "the wizard at {wizard:?}, the first page size at {page:?}");
         h.get_by_label("Publication Layout Wizard…").click();
         h.run();
         assert_eq!(h.state().dialogs.open, Some("publicationWizard"));
         assert!(h.state().dialogs.publication.is_some());
         assert_eq!(h.state().session.project.layouts.len(), before, "nothing made yet");
         assert!(h.query_by_label("Publication Layout Wizard…").is_none(), "the menu closed");
+    }
+
+    /// Publish › Layout › Publication Layout opens the wizard, with nothing made yet (#3115).
+    #[test]
+    fn the_publish_tab_opens_the_wizard() {
+        let mut h = tab_harness(cities(), share_groups);
+        let before = h.state().session.project.layouts.len();
+        h.get_by_label("Publication Layout").click();
+        h.run();
+        assert_eq!(h.state().dialogs.open, Some("publicationWizard"));
+        assert!(h.state().dialogs.publication.is_some());
+        assert_eq!(h.state().session.project.layouts.len(), before, "nothing made yet");
     }
 
     /// A submenu of short rows (a sheet's styles) opens at least SUBMENU_MIN_W wide, not as a
