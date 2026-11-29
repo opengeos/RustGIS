@@ -4883,9 +4883,14 @@ fn symbology(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
             }
             ramp_picker_with(app, ui, ramp, t, !l.graphics);
             ui.add_space(6.0);
-            ui.label(
-                egui::RichText::new(crate::i18n::fmt("{n} classes", &[("n", &classes.len().to_string())])).size(11.5).color(t.text_dim),
-            );
+            // The count, and on its line the order the list keeps (#3319), so the list starts
+            // where it did.
+            ui.horizontal(|ui| {
+                ui.label(
+                    egui::RichText::new(crate::i18n::fmt("{n} classes", &[("n", &classes.len().to_string())])).size(11.5).color(t.text_dim),
+                );
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| class_order_choice(app, ui, &l, t));
+            });
             legend_list(app, ui, &l, t);
         }
         Renderer::Graduated { field, breaks, ramp, method, min, .. } => {
@@ -5501,6 +5506,36 @@ fn apply_class_color_drag(app: &mut RustGisApp, drag: ClassColorDrag) {
     run_class_style(app, drag.params);
 }
 
+/// Unique Values' values in the order the class list shows them, each once (#3319).
+fn listed_values(r: &Renderer) -> Vec<String> {
+    let Renderer::Unique { classes, .. } = r else { return Vec::new() };
+    let mut once = std::collections::HashSet::new();
+    r.class_order().into_iter().filter_map(|i| classes.get(i)).map(|(k, _)| k.clone()).filter(|k| once.insert(k.clone())).collect()
+}
+
+/// Unique Values classes listed by name (or number), or kept in the order given, which ▲/▼ in the
+/// class list then change (#3319). Drawn right to left; nothing for fewer than two classes.
+fn class_order_choice(app: &mut RustGisApp, ui: &mut Ui, l: &Layer, t: &Tokens) {
+    let listed = listed_values(&l.renderer);
+    if listed.len() < 2 {
+        return;
+    }
+    let kept = matches!(&l.renderer, Renderer::Unique { keep_order: true, .. });
+    // As tall as the count beside it, so the pane below keeps its place.
+    ui.spacing_mut().button_padding.y = 0.0;
+    ui.spacing_mut().interact_size.y = 0.0;
+    let text = |s: &str| egui::RichText::new(s).size(11.5);
+    let as_listed = ui.selectable_label(kept, text(tl!("As listed")));
+    if as_listed.on_hover_text(tl!("Kept in the order you give them, with ▲ and ▼")).clicked() && !kept {
+        run_order_classes(app, json!({"layer": l.id, "values": listed}));
+    }
+    let by_name = ui.selectable_label(!kept, text(tl!("By name")));
+    if by_name.on_hover_text(tl!("Sorted by name, or by number when the values are numbers")).clicked() && kept {
+        run_order_classes(app, json!({"layer": l.id, "by": "name"}));
+    }
+    ui.label(egui::RichText::new(tl!("Order")).size(11.5).color(t.text));
+}
+
 /// Runs a layer.orderClasses from the pane (#3319); a refusal shows as a notice.
 fn run_order_classes(app: &mut RustGisApp, params: Value) {
     if let Err(e) = app.run("layer.orderClasses", params) {
@@ -5518,8 +5553,8 @@ fn run_class_style(app: &mut RustGisApp, params: Value) {
 /// The renderer's legend rows. A Unique Values or Graduated Colors class can be edited in place
 /// (#314): its colour button and its legend label, which applies when the field loses focus and
 /// goes back to the value or range when cleared. Unique Values classes can also be ticked and,
-/// two or more of them, grouped into one legend entry (#3308), and listed by name or as listed,
-/// moved with ▲/▼ (#3319).
+/// two or more of them, grouped into one legend entry (#3308), and, kept as listed, moved with
+/// ▲/▼ ([`class_order_choice`], #3319).
 fn legend_list(app: &mut RustGisApp, ui: &mut Ui, l: &Layer, t: &Tokens) {
     // Each row's class, as layer.classStyle names it (and as the renderer does); none for
     // renderers without classes.
@@ -5544,26 +5579,7 @@ fn legend_list(app: &mut RustGisApp, ui: &mut Ui, l: &Layer, t: &Tokens) {
             // Unique Values classes sorted by name (or number), or kept in the order given (#3319):
             // the values as shown, each once, are what a move sends.
             let kept = matches!(&l.renderer, Renderer::Unique { keep_order: true, .. });
-            let listed: Vec<String> = match &l.renderer {
-                Renderer::Unique { classes, .. } => {
-                    let mut once = std::collections::HashSet::new();
-                    order.iter().filter_map(|&i| classes.get(i)).map(|(k, _)| k.clone()).filter(|k| once.insert(k.clone())).collect()
-                }
-                _ => Vec::new(),
-            };
-            if listed.len() > 1 {
-                ui.horizontal(|ui| {
-                    ui.label(egui::RichText::new(tl!("Order")).size(11.5).color(t.text));
-                    let by_name = ui.selectable_label(!kept, tl!("By name"));
-                    if by_name.on_hover_text(tl!("Sorted by name, or by number when the values are numbers")).clicked() && kept {
-                        run_order_classes(app, json!({"layer": l.id, "by": "name"}));
-                    }
-                    let as_listed = ui.selectable_label(kept, tl!("As listed"));
-                    if as_listed.on_hover_text(tl!("Kept in the order you give them, with ▲ and ▼")).clicked() && !kept {
-                        run_order_classes(app, json!({"layer": l.id, "values": listed}));
-                    }
-                });
-            }
+            let listed = listed_values(&l.renderer);
             // As many classes as can be drawn from an expression or a QGIS rule style
             // (MAX_EXPRESSION_CLASSES), then Unique Values' `<all other values>`, the legend's
             // last row, whatever their number. A categorized style import can bring more: how
@@ -10285,6 +10301,7 @@ pub(crate) mod tests {
                     return;
                 }
                 let layer = app.session.map().layer(id).unwrap().clone();
+                ui.horizontal(|ui| class_order_choice(app, ui, &layer, &Tokens::light()));
                 legend_list(app, ui, &layer, &Tokens::light());
             },
             app,
