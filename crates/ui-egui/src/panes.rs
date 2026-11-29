@@ -5657,10 +5657,13 @@ fn legend_list(app: &mut RustGisApp, ui: &mut Ui, l: &Layer, t: &Tokens) {
                         if ui.button(tl!("Group")).clicked() {
                             let params = json!({"layer": l.id, "values": ticked, "label": label});
                             match app.run("layer.groupClasses", params) {
-                                Ok(_) => ticked.clear(),
+                                Ok(_) => {
+                                    ticked.clear();
+                                    ui.data_mut(|d| d.remove::<String>(label_key));
+                                }
+                                // The ticks and the label typed stay, to try again.
                                 Err(e) => app.session.notify(e, true),
                             }
-                            ui.data_mut(|d| d.remove::<String>(label_key));
                         }
                         let edit = egui::TextEdit::singleline(&mut label).char_limit(MAX_LABEL).desired_width(ui.available_width());
                         if ui.add(edit).on_hover_text(tl!("Legend label of the group")).changed() {

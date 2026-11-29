@@ -12598,6 +12598,34 @@ fn layer_group_classes_makes_one_legend_entry() {
     assert!(s.run("layer.groupClasses", &json!({"layer": "Countries", "values": ["a", "b"]})).is_err());
 }
 
+/// Grouping says how many classes lost strokes or fills of their own, shown or hidden by No Fill,
+/// and nothing when none did.
+#[test]
+fn layer_group_classes_says_what_stacks_it_replaced() {
+    for hidden in [false, true] {
+        let mut s = world();
+        s.run("layer.symbology", &json!({"layer": "Countries", "type": "unique", "field": "continent"})).unwrap();
+        let group = |s: &mut Session, values: Value| {
+            s.notices.clear();
+            s.run("layer.groupClasses", &json!({"layer": "Countries", "values": values})).unwrap();
+            s.notices.iter().map(|n| n.text.clone()).filter(|t| t.contains("of their own")).collect::<Vec<_>>()
+        };
+        assert!(group(&mut s, json!(["Africa", "Asia"])).is_empty(), "colours are what a group changes");
+        let red = json!([{"color": "#FF0000"}]);
+        for value in ["Europe", "Oceania"] {
+            s.run("layer.fillLayers", &json!({"layer": "Countries", "value": value, "fills": red})).unwrap();
+        }
+        if hidden {
+            s.run("layer.noFill", &json!({"layer": "Countries"})).unwrap();
+        }
+        // The same fills on both: nothing is lost.
+        assert!(group(&mut s, json!(["Europe", "Oceania"])).is_empty());
+        let said = group(&mut s, json!(["Africa", "Europe", "Oceania"]));
+        assert_eq!(said.len(), 1, "{said:?}");
+        assert!(said[0].starts_with("2 class(es)"), "{said:?}");
+    }
+}
+
 /// A group made while No Fill hides the fills comes back from Restore Fill with one opacity.
 #[test]
 fn layer_group_classes_under_no_fill_restores_one_opacity() {

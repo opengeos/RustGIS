@@ -8446,7 +8446,7 @@ fn group_classes(s: &mut Session, p: &Value) -> CmdResult {
     };
     let id = s.layer_id(p)?;
     let l = s.map_mut().layer_mut(id).ok_or("no such layer")?;
-    let group = l.renderer.group_classes(&values, label)?;
+    let mut group = l.renderer.group_classes(&values, label)?;
     // What No Fill hid follows the group too, or Restore Fill would set the classes apart.
     let first = ClassRef::Value(group.first.clone());
     let at = symbol_position(&l.renderer, &first);
@@ -8454,8 +8454,17 @@ fn group_classes(s: &mut Session, p: &Value) -> CmdResult {
     l.renderer.map_symbols(|_| now += 1);
     if let Some(hidden) = &mut l.hidden_fills {
         let others: std::collections::HashSet<&str> = group.values.iter().filter(|v| **v != group.first).map(String::as_str).collect();
+        let fills = hidden.class_fills.iter().find(|(c, _)| *c == first).map(|(_, f)| f.clone());
+        for (c, own) in &hidden.class_fills {
+            if let ClassRef::Value(v) = c
+                && others.contains(v.as_str())
+                && Some(own) != fills.as_ref()
+            {
+                group.replaced.insert(v.clone());
+            }
+        }
         hidden.class_fills.retain(|(c, _)| !matches!(c, ClassRef::Value(v) if others.contains(v.as_str())));
-        if let Some(fills) = hidden.class_fills.iter().find(|(c, _)| *c == first).map(|(_, f)| f.clone()) {
+        if let Some(fills) = fills {
             let copies = group.values.iter().filter(|v| others.contains(v.as_str()));
             hidden.class_fills.extend(copies.map(|v| (ClassRef::Value(v.clone()), fills.clone())));
         }
@@ -8469,6 +8478,16 @@ fn group_classes(s: &mut Session, p: &Value) -> CmdResult {
                 }
             }
         }
+    }
+    if !group.replaced.is_empty() {
+        s.notify(
+            format!(
+                "{} class(es) had strokes or fills of their own, replaced by those of '{}'; Undo brings them back",
+                group.replaced.len(),
+                group.first
+            ),
+            false,
+        );
     }
     Ok(json!({"label": group.label, "values": group.values}))
 }

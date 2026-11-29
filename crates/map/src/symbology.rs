@@ -1134,6 +1134,8 @@ pub struct ClassGroup {
     pub values: Vec<String>,
     /// The value whose look the others took: the first of them in [`Renderer::class_order`].
     pub first: String,
+    /// The values whose own strokes or fills differed from the first one's, now replaced.
+    pub replaced: std::collections::HashSet<String>,
 }
 
 /// What [`Renderer::set_class_style`] changes in a class; `None` leaves that part as it is.
@@ -2285,7 +2287,13 @@ impl Renderer {
         }
         let strokes = class_strokes.get(&first).cloned();
         let fills = class_fills.get(&first).cloned();
+        let mut replaced = std::collections::HashSet::new();
         for v in &list {
+            if class_strokes.get(v).is_some_and(|own| Some(own) != strokes.as_ref())
+                || class_fills.get(v).is_some_and(|own| Some(own) != fills.as_ref())
+            {
+                replaced.insert(v.clone());
+            }
             class_labels.insert(v.clone(), label.clone());
             match &strokes {
                 Some(x) => class_strokes.insert(v.clone(), x.clone()),
@@ -2296,7 +2304,7 @@ impl Renderer {
                 None => class_fills.remove(v),
             };
         }
-        Ok(ClassGroup { label, values: list, first })
+        Ok(ClassGroup { label, values: list, first, replaced })
     }
 
     /// Carries hand-made class edits over from `old` when the symbology is applied again (#314).
