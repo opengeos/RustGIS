@@ -793,14 +793,32 @@ pub fn example(size: u32, tile: u32) -> Vec<u8> {
 /// 10° E, 46° N in cells of 0.01°; cell (x, y) is `7 x − 3 y`.
 #[doc(hidden)]
 pub fn example_strips(width: u32, height: u32, rows: u32) -> Vec<u8> {
+    example_strips_in(width, height, rows, None)
+}
+
+/// [`example_strips`] in UTM zone 23 south (EPSG:32723) from easting 200,000 m, northing
+/// 7,750,000 m (about 47.8° W, 20.3° S, 3° west of the zone's meridian), in cells of 30 m: its
+/// rows lie at an angle to the map's, as a CBERS scene's do.
+#[doc(hidden)]
+pub fn example_strips_utm(width: u32, height: u32, rows: u32) -> Vec<u8> {
+    example_strips_in(width, height, rows, Some(32723))
+}
+
+/// [`example_strips`], in longitude/latitude, or in the UTM zone `utm` names.
+fn example_strips_in(width: u32, height: u32, rows: u32, utm: Option<u16>) -> Vec<u8> {
     use tiff::encoder::{Compression, DeflateLevel, TiffEncoder, colortype};
     let values: Vec<i16> = (0..height).flat_map(|y| (0..width).map(move |x| (7 * x as i32 - 3 * y as i32) as i16)).collect();
+    let (cell, corner) = if utm.is_some() { (30.0, (200_000.0, 7_750_000.0)) } else { (0.01, (10.0, 46.0)) };
+    let keys = match utm {
+        Some(code) => vec![1u16, 1, 0, 2, 1024, 0, 1, 1, 3072, 0, 1, code],
+        None => vec![1u16, 1, 0, 2, 1024, 0, 1, 2, 2048, 0, 1, 4326],
+    };
     let mut out = std::io::Cursor::new(Vec::new());
     let made = TiffEncoder::new(&mut out).map(|e| e.with_compression(Compression::Deflate(DeflateLevel::Balanced))).and_then(|mut enc| {
         let mut img = enc.new_image::<colortype::GrayI16>(width, height)?;
-        img.encoder().write_tag(Tag::ModelPixelScaleTag, &[0.01f64, 0.01, 0.0][..])?;
-        img.encoder().write_tag(Tag::ModelTiepointTag, &[0.0f64, 0.0, 0.0, 10.0, 46.0, 0.0][..])?;
-        img.encoder().write_tag(Tag::GeoKeyDirectoryTag, &[1u16, 1, 0, 2, 1024, 0, 1, 2, 2048, 0, 1, 4326][..])?;
+        img.encoder().write_tag(Tag::ModelPixelScaleTag, &[cell, cell, 0.0][..])?;
+        img.encoder().write_tag(Tag::ModelTiepointTag, &[0.0f64, 0.0, 0.0, corner.0, corner.1, 0.0][..])?;
+        img.encoder().write_tag(Tag::GeoKeyDirectoryTag, &keys[..])?;
         img.rows_per_strip(rows)?;
         img.write_data(&values)
     });

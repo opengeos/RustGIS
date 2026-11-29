@@ -920,15 +920,15 @@ fn with_stretch(info: Arc<Info>, file: String, look: Look, then: StretchThen) {
     let colour = info.colour(&look);
     let coarsest = stats_level(&info.layout.levels);
     let n = info.layout.levels.get(coarsest).map(|l| l.tiles() as usize).unwrap_or(0);
-    // A file in strips (a data cube's, #2592): strips spread down the image, as many as a
-    // stretch reads tiles, each the image's width.
-    let tiles: Vec<u32> = if info.layout.strips {
-        (0..n.min(MAX_STATS_TILES)).map(|k| (k * n / n.clamp(1, MAX_STATS_TILES)) as u32).collect()
-    } else {
-        (0..n.min(MAX_STATS_TILES) as u32).collect()
-    };
-    // Too many tiles to read for it: the values' full range for the type.
-    if n == 0 || (n > MAX_STATS_TILES && !info.layout.strips) {
+    // A file in strips (a data cube's, #2592): strips spread down the image, each the image's
+    // width, as many as a stretch reads tiles and half the tiles' budget holds (the bound a map
+    // tile's strips keep, see `draw`); none when not even one fits.
+    let per = info.layout.levels.get(coarsest).map_or(0, |l| l.tile_width as usize * l.tile_height as usize * info.layout.chunk_bands());
+    let take = if info.layout.strips { n.min(MAX_STATS_TILES).min(BUDGET / 2 / per.max(1)) } else { n.min(MAX_STATS_TILES) };
+    let tiles: Vec<u32> =
+        if info.layout.strips { (0..take).map(|k| (k * n / take.max(1)) as u32).collect() } else { (0..take as u32).collect() };
+    // Too many tiles to read for it, or strips too large: the values' full range for the type.
+    if take == 0 || (n > MAX_STATS_TILES && !info.layout.strips) {
         let s = vec![type_range(&info.layout, look.aef); colour.len()];
         keep_stretch(&info, (colour, look.aef), s.clone());
         then(Ok(s));
@@ -1412,8 +1412,11 @@ pub(crate) fn fetch(url: &str, done: Done) {
     );
 }
 
-/// Where each pixel of a map tile falls in the file, at a level: (tile, sample) or none.
-fn locate(info: &Info, level: usize, native: &[Option<Coord>]) -> Vec<Option<(u32, usize)>> {
+/// Where each pixel of a map tile falls in the file, at a level: (tile, sample) or none. Its row is
+/// the middle one of its block of `rows` (1: its own), so a map tile far coarser than a file in
+/// strips takes one strip in `rows`, not one a pixel where the file's rows lie at an angle to the
+/// map's (#2592).
+fn locate(info: &Info, level: usize, native: &[Option<Coord>], rows: u32) -> Vec<Option<(u32, usize)>> {
     let Some(l) = info.layout.levels.get(level) else { return vec![None; native.len()] };
     let t = info.layout.transform_of(l);
     let (tw, th) = (l.tile_width.max(1), l.tile_height.max(1));
@@ -1427,6 +1430,7 @@ fn locate(info: &Info, level: usize, native: &[Option<Coord>]) -> Vec<Option<(u3
                 return None;
             }
             let (px, py) = (px as u32, py as u32);
+            let py = if rows > 1 { (py / rows * rows + rows / 2).min(l.height - 1) } else { py };
             let idx = (py / th) * l.across() + px / tw;
             Some((idx, ((py % th) * tw + px % tw) as usize))
         })
@@ -1491,7 +1495,10 @@ fn draw(info: Arc<Info>, url: String, look: &Look, stretch: &[(f32, f32)], z: u8
     // whatever its scale, as a strip is the image's width.
     let (most, cap) = if info.layout.strips { (MAX_STRIPS_PER_TILE, MAX_STRIPS_PER_TILE) } else { (MAX_PER_TILE, MAX_PER_TILE * 4) };
     let (spots, wanted) = loop {
-        let spots = locate(&info, level, &native);
+        // A file in strips: the rows a map tile's pixel spans at this level, one strip of them read.
+        let cell = levels.get(level).map_or(0.0, |l| info.layout.transform_of(l).pixel_height.abs());
+        let rows = if info.layout.strips && cell > 0.0 { (target / cell).floor().clamp(1.0, f64::from(u32::MAX)) as u32 } else { 1 };
+        let spots = locate(&info, level, &native, rows);
         let mut wanted: Vec<u32> = spots.iter().flatten().map(|(t, _)| *t).collect();
         wanted.sort_unstable();
         wanted.dedup();
@@ -2307,6 +2314,52 @@ mod tests {
         assert!(stretch[0].0 > -1000.0 && stretch[0].1 < 2200.0, "{stretch:?}");
         crate::cache::clear_fetcher();
         super::forget_file(url);
+    }
+
+    /// A data cube's scene in strips in UTM, its rows at an angle to the map's, drawn by a map tile
+    /// far coarser than its cells (#2592): the tile takes one strip in so many, not a strip a
+    /// pixel, so it stays within the strips a map tile reads.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_map_tile_far_coarser_than_a_scene_in_strips_takes_one_strip_in_so_many() {
+        let _turn = crate::cache::turn();
+        // 2,000 × 2,000 cells of 30 m, a row a strip: 60 km a side.
+        let file = Arc::new(cog::example_strips_utm(2000, 2000, 1));
+        serve_strips(file, Arc::new(AtomicU64::new(u64::MAX)), 0);
+        let cube = "https://strips-cog.invalid/utm.tif#cube=1";
+        let info = super::window_info_until(cube, &std::sync::atomic::AtomicBool::new(false)).unwrap();
+        // The zoom-7 map tile (about 300 km a side, 39 rows a pixel) holding the scene's middle.
+        let [w, s, e, n] = info.bounds;
+        let (lon, lat) = ((w + e) / 2.0, ((s + n) / 2.0).to_radians());
+        let x = ((lon + 180.0) / 360.0 * 128.0) as u32;
+        let y = ((1.0 - (lat.tan() + 1.0 / lat.cos()).ln() / std::f64::consts::PI) / 2.0 * 128.0) as u32;
+        let (tx, rx) = std::sync::mpsc::channel();
+        super::fetch(&format!("cog:7/{x}/{y}@{cube}"), Box::new(move |r| tx.send(r).unwrap_or_default()));
+        let drawn = rx.recv_timeout(Duration::from_secs(60)).unwrap();
+        assert!(drawn.as_ref().is_ok_and(|t| !t.is_empty()), "drawn at zoom 7 ({x}, {y}): {:?}", drawn.err());
+        crate::cache::clear_fetcher();
+        super::forget_file(cube);
+    }
+
+    /// The stretch of a data cube's file in wide, tall strips (#2592) reads only as many strips as
+    /// half the tiles' budget holds, the bound a map tile's strips keep, not 16 whatever their size.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn the_stretch_of_large_strips_reads_what_half_the_budget_holds() {
+        let _turn = crate::cache::turn();
+        // 16 strips of 2,560 × 1,024 cells: 2.6 million values each, 42 million in all.
+        let file = Arc::new(cog::example_strips(2560, 16 * 1024, 1024));
+        let (_, asked) = serve_strips(file, Arc::new(AtomicU64::new(u64::MAX)), 0);
+        let cube = "https://strips-cog.invalid/wide.tif#cube=1";
+        let info = super::window_info_until(cube, &std::sync::atomic::AtomicBool::new(false)).unwrap();
+        let before = asked.load(Ordering::SeqCst);
+        let (tx, rx) = std::sync::mpsc::channel();
+        super::with_stretch(info, split(cube).0.into(), Look::default(), Box::new(move |r| tx.send(r).unwrap_or_default()));
+        assert!(rx.recv_timeout(Duration::from_secs(120)).unwrap().is_ok());
+        let (read, fit) = (asked.load(Ordering::SeqCst) - before, BUDGET / 2 / (2560 * 1024));
+        assert!(read as usize <= fit, "{read} strips read for the stretch; half the budget holds {fit}");
+        crate::cache::clear_fetcher();
+        super::forget_file(cube);
     }
 
     /// A read of strips stopped before it starts asks for none, and one whose address may reach
