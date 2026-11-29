@@ -2278,7 +2278,8 @@ impl Renderer {
 
     /// Lists the Unique Values classes in the order given and keeps it (`keep_order`, #3319): the
     /// values named first, then the others in [`Renderer::class_order`]'s order. Gives back the
-    /// values named that have no class, which are skipped. With no `values`, the classes go back
+    /// values named that have no class, once each, which are skipped; refused with nothing changed
+    /// when none of the values is a class. With no `values`, the classes go back
     /// to the sort by number or name, in the order they are listed in now. Also gives back where
     /// each class was: `moved[new] == old`, as an index into `classes`.
     pub fn order_classes(&mut self, values: Option<&[String]>) -> Result<(Vec<String>, Vec<usize>), String> {
@@ -2294,10 +2295,16 @@ impl Renderer {
         let mut rank = std::collections::HashMap::new();
         for v in values {
             if !classes.iter().any(|(k, _)| k == v) {
-                missing.push(v.clone());
+                if !missing.contains(v) {
+                    missing.push(v.clone());
+                }
             } else if !rank.contains_key(v.as_str()) {
                 rank.insert(v.as_str(), rank.len());
             }
+        }
+        if rank.is_empty() {
+            let named = missing.iter().map(|v| format!("'{v}'")).collect::<Vec<_>>().join(", ");
+            return Err(format!("no class with the value(s) {named}"));
         }
         // Each class's place now, after the ones named: the sort is stable, so a repeated value
         // keeps its first class first.
@@ -2422,6 +2429,12 @@ impl Renderer {
                 // the scheme.
                 other_strokes.clone_from(oos);
                 other_fills.clone_from(oof);
+                // The scheme gave each class its colour at its place in the classified order,
+                // which a kept order moves it away from (#3319).
+                let mut classified: Vec<String> = oc.iter().map(|(k, _)| k.clone()).collect();
+                if *okeep {
+                    rustgis_data::value::sort_class_values(&mut classified);
+                }
                 for (k, s) in classes.iter_mut() {
                     if let Some(t) = ol.get(k.as_str()) {
                         class_labels.insert(k.clone(), t.clone());
@@ -2433,8 +2446,8 @@ impl Renderer {
                         class_fills.insert(k.clone(), f.clone());
                     }
                     if same_scheme
-                        && let Some(j) = oc.iter().position(|(ok, _)| ok == k)
-                        && let Some((_, os)) = oc.get(j)
+                        && let Some((_, os)) = oc.iter().find(|(ok, _)| ok == k)
+                        && let Some(j) = classified.iter().position(|ok| ok == k)
                     {
                         *s = carry_class(*s, os, or.pick(j, n), g);
                     }
@@ -5249,6 +5262,29 @@ mod tests {
         assert_eq!(again.class_order(), [0, 1, 2, 3]);
         let Renderer::Unique { classes, .. } = &again else { panic!("unique renderer expected") };
         assert_eq!(classes.iter().map(|c| c.0.as_str()).collect::<Vec<_>>(), ["Baixa", "Alta", "Média", "Nova"]);
+    }
+
+    #[test]
+    fn a_class_moved_by_hand_keeps_its_edited_colour_when_classified_again() {
+        // a and b grouped with b listed first: a took b's colour, which the scheme gives the
+        // class listed second, where a now is (#3367 review).
+        let g = GeometryType::Point;
+        let base = Symbol::default_for(g, 0);
+        let ramped = |keys: &[&str]| {
+            let n = keys.len();
+            let classes: Vec<(&str, Symbol)> =
+                keys.iter().enumerate().map(|(k, v)| (*v, base.with_fill(Ramp::Ember.pick(k, n), g))).collect();
+            unique(&classes, base, Ramp::Ember)
+        };
+        let mut old = ramped(&["a", "b"]);
+        old.order_classes(Some(&["b".into()])).unwrap();
+        old.group_classes(&["a".into(), "b".into()], None).unwrap();
+        let mut again = ramped(&["a", "b"]);
+        again.carry_edits_from(&old, g);
+        let Renderer::Unique { classes, .. } = &again else { panic!("unique renderer expected") };
+        let b = Ramp::Ember.pick(1, 2);
+        assert_eq!(classes.iter().map(|c| (c.0.as_str(), c.1.fill)).collect::<Vec<_>>(), [("b", b), ("a", b)]);
+        assert_eq!(again.legend().len(), 2, "one row for the group, then <all other values>");
     }
 
     /// Past [`MAX_UNIQUE`] values, the classes are the smallest numbers and the features past

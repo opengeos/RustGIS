@@ -281,8 +281,9 @@ layer.groupClasses={"layer":"Countries","values":["1. High income: OECD","2. Hig
 Unique Values classes are listed by value when the values are numbers, otherwise by name. Classes
 that are ordinal words (High, Medium, Low) can keep the order you give them instead: the values
 named come first, in that order, and the other classes follow. Values with no class are named in a
-notice and skipped. Classifying again keeps the classes that remain in their places and adds the new
-values at the end; `"by": "name"` sorts them again. A style sets the same order with
+notice and skipped; when none of them is a class, nothing changes. Classifying the same field again keeps the classes that remain in their places
+and adds the new values at the end; classifying another field sorts the classes by name or number
+again, as does `"by": "name"`. A style sets the same order with
 `"keep_order": true` next to its `classes`. By command:
 
 ```text

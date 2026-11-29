@@ -64,6 +64,10 @@ impl Project {
         if !required.contains(&"svg-markers") && self.styles.iter().any(|s| s.renderer.any_picture(svg_picture)) {
             required.push("svg-markers");
         }
+        // And its class order (#3319): an older reader would apply the style with the classes sorted.
+        if !required.contains(&UNIQUE_KEEP_ORDER) && self.styles.iter().any(|s| keeps_class_order(&s.renderer)) {
+            required.push(UNIQUE_KEEP_ORDER);
+        }
         // And its labels' weights (#2803): an older reader would apply the style without them.
         if !required.contains(&"label-weight")
             && self.styles.iter().any(|s| s.labels.in_order().any(|c| c.weight != rustgis_map::symbology::DEFAULT_LABEL_WEIGHT))
@@ -1232,6 +1236,15 @@ fn removes_duplicate_labels(layer: &Layer) -> bool {
     layer.labels.in_order().any(|c| c.remove_duplicates.is_some())
 }
 
+/// A Unique Values class order kept as listed (#3319).
+const UNIQUE_KEEP_ORDER: &str = "unique-keep-order";
+
+/// Whether Unique Values classes keep the order they are listed in (#3319): an older reader would
+/// list them sorted, and save them so.
+fn keeps_class_order(renderer: &rustgis_map::Renderer) -> bool {
+    matches!(renderer, rustgis_map::Renderer::Unique { keep_order: true, .. })
+}
+
 /// The capabilities a layer needs, in [`map_capabilities`]'s order.
 fn layer_capabilities(layer: &Layer) -> Vec<&'static str> {
     [
@@ -1247,6 +1260,7 @@ fn layer_capabilities(layer: &Layer) -> Vec<&'static str> {
         (zarr_window(layer), "zarr-window"),
         // Masked by a raster's values (#3147): an older reader would draw it whole and save it so.
         (layer.raster_mask.is_some(), "layer-raster-mask"),
+        (keeps_class_order(&layer.renderer), UNIQUE_KEEP_ORDER),
         (label_guide(layer), "label-guide"),
         (label_weight(layer), "label-weight"),
         (label_clearance(layer), "label-clearance"),
@@ -1276,7 +1290,7 @@ fn map_capabilities<'a>(maps: impl IntoIterator<Item = &'a Map>) -> Vec<&'static
         mut on_top,
         mut grid_color,
     ) = (false, false, false, false, false, false, false, false, false, false, false, false, false, false, false);
-    let (mut polygon, mut svg, mut raster_mask) = (false, false, false);
+    let (mut polygon, mut svg, mut raster_mask, mut class_order) = (false, false, false, false);
     let (mut offline_area_id, mut paper, mut native, mut guided, mut weighed, mut cleared, mut deduped) =
         (false, false, false, false, false, false, false);
     let (mut crisp, mut bed, mut walls_top, mut soft, mut aerial, mut terrain_type, mut flats) =
@@ -1327,6 +1341,7 @@ fn map_capabilities<'a>(maps: impl IntoIterator<Item = &'a Map>) -> Vec<&'static
         zarr |= map.layers.iter().any(zarr_window);
         native |= map.layers.iter().any(|layer| held_natively(&layer.dataset));
         raster_mask |= map.layers.iter().any(|layer| layer.raster_mask.is_some());
+        class_order |= map.layers.iter().any(|layer| keeps_class_order(&layer.renderer));
         legends |= map.tiles.iter().any(|tile| {
             tile.legends.iter().any(|legend| rustgis_data::login_address::inner(&legend.url).len() > rustgis_map::tiles::MAX_LEGEND_URL)
         });
@@ -1353,6 +1368,7 @@ fn map_capabilities<'a>(maps: impl IntoIterator<Item = &'a Map>) -> Vec<&'static
         (svg, "svg-markers"),
         (zarr, "zarr-window"),
         (raster_mask, "layer-raster-mask"),
+        (class_order, UNIQUE_KEEP_ORDER),
         (guided, "label-guide"),
         (weighed, "label-weight"),
         (cleared, "label-clearance"),

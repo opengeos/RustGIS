@@ -8557,9 +8557,9 @@ fn group_classes(s: &mut Session, p: &Value) -> CmdResult {
 
 /// `layer.orderClasses`: Unique Values classes kept in the order given (#3319), or sorted again.
 fn order_classes(s: &mut Session, p: &Value) -> CmdResult {
-    let values = match (p.get("values"), p.get("by").and_then(Value::as_str)) {
+    let values = match (p.get("values"), p.get("by")) {
         (Some(_), Some(_)) => return Err("give values or by, not both".into()),
-        (None, Some("name")) => None,
+        (None, Some(by)) if by.as_str() == Some("name") => None,
         (Some(Value::Array(v)), None) if !v.is_empty() => Some(v.iter().map(class_value).collect::<Result<Vec<_>, _>>()?),
         _ => return Err("values is a list of Unique Values classes, or by is \"name\"".into()),
     };
