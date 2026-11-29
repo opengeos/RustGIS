@@ -657,7 +657,11 @@ fn styled_features(
     mut each: impl FnMut(Value) -> Result<(), String>,
 ) -> Result<(), String> {
     let rows = l.visible_rows();
-    // Visible features with a geometry from `from` on: the ones the limit leaves out.
+    // Visible features with a geometry from `from` on: the ones the limit leaves out. Features past
+    // the limit are never converted, so one that couldn't be placed is counted here too: it is left
+    // out of the page either way. One pass over the rows, reading no coordinates and without a
+    // Cancel check, like the rest of this command, which runs on the UI thread (not in
+    // `exports::IN_BACKGROUND`).
     let left_out = |from: usize| {
         l.dataset.features.rows().enumerate().skip(from).filter(|(i, ft)| rows.get(*i) == Some(&true) && ft.geometry().is_some()).count()
     };
@@ -1127,7 +1131,9 @@ fn locator(l: &Layer, fields: Option<&[String]>, unplaced: &mut Unplaced, limite
     for (row, ft) in ds.features.iter().enumerate() {
         if taken >= MAX_FEATURES {
             // Rows with no geometry or an empty one were never going to be in the locator. Told
-            // apart by their parts, not their vertices, so this pass stays cheap.
+            // apart by their parts, not their vertices, so this pass stays cheap. It has no Cancel
+            // check, like the rest of `share.locator`, which runs on the UI thread (not in
+            // `exports::IN_BACKGROUND`).
             *limited = ds.features.rows().skip(row).filter(|ft| ft.geometry().is_some_and(|g| !geometry_is_empty(g))).count();
             break;
         }

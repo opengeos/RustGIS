@@ -445,7 +445,12 @@ impl Session {
     }
 
     /// Replaces a project synchronously with peer/import semantics. No command runs with User
-    /// authority. Reset advances generation, clears item trust, history, pending work and active
+    /// authority: the text is read and the project reset under [`Scope::peer`](crate::policy::Scope::peer).
+    /// The one exception is `Peer::Bridge`: after the peer scope returns, the saved logins of the
+    /// database sources [`Exchange::retain`] kept are resolved under the caller's authority. Retain
+    /// is the boundary there: it returns only sources whose address and value match the live
+    /// project and the last exchange exactly, so incoming text can't name a new database to log
+    /// in to. Reset advances generation, clears item trust, history, pending work and active
     /// connections; old approvals and continuations must bind to that generation.
     pub fn open_peer_text(&mut self, peer: Peer, text: &str) -> Result<Report, String> {
         let (mut report, retained_db_keys) = self.with_scope(crate::policy::Scope::peer(), |s| s.open_peer_text_scoped(peer, text))??;
