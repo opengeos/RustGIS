@@ -24,7 +24,8 @@ const BLOCK_CELLS: usize = 1 << 16;
 
 /// The fractional Laplacian of band `b` of `r` with exponent `alpha`: positive on ridges, negative
 /// in valleys, in the band's unit per metre^α, [`NODATA`] where the band has none. Cells are
-/// measured in metres ([`Raster::cell_size_m`]: a geographic model at its middle's latitude).
+/// measured in metres ([`Raster::cell_size_m`]: a geographic model at its middle's latitude, a
+/// projected one's unit converted). An alpha the cells overflow Float32 with is an error.
 ///
 /// A cell with no value is taken at the model's mean, so a hole stays level: the texture next to
 /// it is of the ground around it and a flat hole.
@@ -53,7 +54,10 @@ pub(crate) fn texture_on(threads: Option<usize>, r: &Raster, b: usize, alpha: f6
         return Err(format!("band {} of {} has no values", b + 1, r.name));
     }
     let mean = sum / count as f64;
+    // A projected system's unit may be a foot: `cell_size_m` gives its cells in that unit.
+    let unit = if r.crs.is_geographic() { 1.0 } else { r.crs.metres_per_unit() };
     let (cx, cy) = r.cell_size_m();
+    let (cx, cy) = (cx * unit, cy * unit);
     if !(cx.is_finite() && cy.is_finite() && cx > 0.0 && cy > 0.0) {
         return Err(format!("{}'s cells have no size", r.name));
     }
@@ -144,6 +148,10 @@ pub(crate) fn texture_on(threads: Option<usize>, r: &Raster, b: usize, alpha: f6
             }
         },
     )?;
+    // |k|^α past Float32 (a large alpha on fine cells) turns every cell to NaN.
+    if out.iter().any(|v| !v.is_finite()) {
+        return Err(format!("alpha {alpha} is too large for {}'s cells: the texture overflows", r.name));
+    }
     Ok(out)
 }
 
@@ -185,9 +193,38 @@ mod tests {
 
     /// A `width × height` grid of 30 m × 20 m cells in UTM 23S, each `z(col, row)`, -9999 its no-data.
     fn dem(width: u32, height: u32, z: impl Fn(f64, f64) -> f64) -> Raster {
+        dem_in(Crs::Epsg(32723), (30., 20.), width, height, z)
+    }
+
+    /// [`dem`] in `crs`, its cells `size` of its units across and down.
+    fn dem_in(crs: Crs, size: (f64, f64), width: u32, height: u32, z: impl Fn(f64, f64) -> f64) -> Raster {
         let values = (0..height).flat_map(|row| (0..width).map(move |col| (col, row))).map(|(c, r)| z(c.into(), r.into()) as f32).collect();
-        let transform = GeoTransform { origin_x: 600_000., origin_y: 7_750_000., pixel_width: 30., pixel_height: -20. };
-        Raster::new("dem", width, height, vec![values], transform, Crs::Epsg(32723), Some(-9999.), ColorHint::Gray, "Float32").unwrap()
+        let transform = GeoTransform { origin_x: 600_000., origin_y: 7_750_000., pixel_width: size.0, pixel_height: -size.1 };
+        Raster::new("dem", width, height, vec![values], transform, crs, Some(-9999.), ColorHint::Gray, "Float32").unwrap()
+    }
+
+    /// Cells in feet are measured in metres, so a model in feet has the texture of the same
+    /// ground in metres.
+    #[test]
+    fn cells_in_feet_are_measured_in_metres() {
+        let feet = Crs::Epsg(2263);
+        let metre = feet.metres_per_unit();
+        assert!((metre - 0.3048).abs() < 1e-4, "{metre}");
+        let hill = |c: f64, rr: f64| 300.0 + 40.0 * (c / 6.0).sin() * (rr / 4.0).cos();
+        let got = texture(&dem_in(feet, (100., 100.), 50, 40, hill), 0, 0.5).unwrap();
+        let want = texture(&dem_in(Crs::Epsg(32723), (100. * metre, 100. * metre), 50, 40, hill), 0, 0.5).unwrap();
+        for (g, w) in got.iter().zip(&want) {
+            assert!((g - w).abs() <= 1e-5 * w.abs().max(1e-3), "{g} in feet, {w} in metres");
+        }
+    }
+
+    /// An alpha that overflows the filter on fine cells (4.4 rad/m to the 100th is 1e64, past
+    /// Float32) is refused, not written as cells of NaN.
+    #[test]
+    fn an_alpha_that_overflows_is_refused() {
+        let r = dem_in(Crs::Epsg(32723), (1., 1.), 20, 20, |c, rr| 100.0 + (c / 3.0).sin() + (rr / 2.0).cos());
+        assert_eq!(texture(&r, 0, 100.0), Err("alpha 100 is too large for dem's cells: the texture overflows".into()));
+        assert!(texture(&r, 0, 2.0).unwrap().iter().all(|v| v.is_finite()));
     }
 
     #[test]
