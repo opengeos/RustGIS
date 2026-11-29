@@ -2401,6 +2401,9 @@ fn raw_text(bytes: &[u8]) -> Result<(String, usize, serde_json::Value), String> 
         if e.to_string().contains("number out of range") {
             // Valid JSON, but a number no floating-point value holds (`1e400`).
             i18n::fmt("a number is too large to read ({e})", &[("e", &e.to_string())])
+        } else if e.to_string().contains("recursion limit") {
+            // Valid JSON, nested deeper than the reader follows (128 levels).
+            i18n::fmt("the document is nested too deeply to read ({e})", &[("e", &e.to_string())])
         } else {
             i18n::fmt("not JSON: {e}", &[("e", &e.to_string())])
         }
@@ -2774,6 +2777,14 @@ fn formatted(
                     }
                     if let Some(h) = &web {
                         ui.hyperlink_to(egui::RichText::new(tl!("Download")).small(), h).on_hover_text(cut.as_deref().unwrap_or_default());
+                    }
+                    if href.is_none() && a.get("href").is_some() {
+                        // Never silent: say why the row has no actions.
+                        ui.label(
+                            egui::RichText::new(tl!("No address: it can't be read or resolved against the document's address"))
+                                .small()
+                                .weak(),
+                        );
                     }
                     if let Some(h) = &href
                         && ui.add(egui::Button::new(tl!("Copy link")).small()).on_hover_text(cut.as_deref().unwrap_or_default()).clicked()
@@ -4081,6 +4092,9 @@ mod tests {
         let note = raw_note(&text, drawn, Some("why.".into())).unwrap();
         assert!(note.starts_with("why.") && note.contains("Showing the first"), "{note}");
         assert!(raw_text(b"<html>not a document</html>").unwrap_err().contains("not JSON"));
+        let deep = format!("{}{}", "[".repeat(200), "]".repeat(200));
+        let said = raw_text(deep.as_bytes()).unwrap_err();
+        assert!(said.contains("nested too deeply") && !said.contains("not JSON"), "{said}");
     }
 
     #[test]
