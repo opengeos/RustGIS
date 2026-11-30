@@ -74,6 +74,7 @@ fn a_frame_outlines_at_most_sixteen() {
     assert_eq!(serde_json::to_value(&s.project).unwrap(), before);
     // One outlined already is still restyled.
     s.run("layout.addElement", &json!({"kind": "extentIndicator", "frame": overview, "of": of[15], "width": 3})).unwrap();
+    assert_eq!(outlined(&s, overview)[15].2, 3.0);
 }
 
 #[test]
@@ -227,12 +228,20 @@ fn a_files_indicators_past_the_limit_are_cut_and_said() {
     let kind = &mut frame["kind"]["MapFrame"];
     kind["extent_of"] = json!(of[0]);
     kind["more_extents"] = of[1..].iter().map(|of| json!({"of": of})).collect();
-    let mut other = Session::new(Project::default());
-    let mark = other.notice_mark();
-    other.run("layout.import", &json!({"text": layout.to_string()})).unwrap();
-    assert_eq!(frames(&other, overview), of[..16]);
-    let said = other.notices_since(mark);
-    assert!(said.iter().any(|n| n.text.contains("extent indicators, legend exclusions")), "{said:?}");
+    // How many "cut" and "repaired" notices an import gives, and the frames it keeps.
+    let import = |layout: &Value| {
+        let mut other = Session::new(Project::default());
+        let mark = other.notice_mark();
+        other.run("layout.import", &json!({"text": layout.to_string()})).unwrap();
+        let said = other.notices_since(mark);
+        let count = |part: &str| said.iter().filter(|n| n.text.contains(part)).count();
+        (count("extent indicators, legend exclusions"), count("a repeated extent indicator"), frames(&other, overview))
+    };
+    // A cut element counts as repaired too, as one with a cut name or legend label does.
+    assert_eq!(import(&layout), (1, 1, of[..16].to_vec()));
+    let frame = layout["elements"].as_array_mut().unwrap().iter_mut().find(|e| e["id"] == overview).unwrap();
+    frame["kind"]["MapFrame"]["more_extents"].as_array_mut().unwrap().pop();
+    assert_eq!(import(&layout), (0, 0, of[..16].to_vec()), "16 are within the limit and say nothing");
 }
 
 #[test]

@@ -17911,6 +17911,8 @@ fn layouts_compose_export_and_round_trip() {
     let err = s.run("layout.update", &json!({"element": inset, "extentIndicator": {"color": "#000000"}})).unwrap_err();
     assert!(err.contains("no extent indicator"), "{err}");
     s.run("layout.addElement", &json!({"kind": "extentIndicator", "frame": inset, "of": frame})).unwrap();
+    // A frame's first indicator takes the look it kept from the one removed.
+    assert_eq!((indicator(&s).1.as_str(), indicator(&s).2), ("#1F4E9A", rustgis_map::layout::MAX_INDICATOR_WIDTH));
     // Its border (#2557): dark grey and 0.8 pt by default and not written, its colour and width
     // set apart, 0 for none, kept within range, and null giving the default back.
     let border = |s: &Session| match s.project.layouts[0].element(inset as u32).map(|e| &e.kind) {

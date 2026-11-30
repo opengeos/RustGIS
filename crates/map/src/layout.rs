@@ -824,8 +824,9 @@ pub struct LayoutRepairs {
     /// Elements kept with a value brought into range, a new id, a reference cleared, or a unit
     /// label's line breaks replaced.
     pub elements_adjusted: usize,
-    /// Elements with a name, text, polygon points, section lines, legend exclusions, scale bar unit
-    /// labels or legend labels cut to their limits (the same element may count as adjusted too).
+    /// Elements with a name, text, polygon points, section lines, extent indicators, legend
+    /// exclusions, scale bar unit labels or legend labels cut to their limits (the same element may
+    /// count as adjusted too).
     pub elements_cut: usize,
     /// Elements removed: beyond the 500 a layout holds, or tied to a map frame it doesn't have.
     pub elements_removed: usize,
