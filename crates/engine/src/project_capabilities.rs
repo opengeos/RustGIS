@@ -57,6 +57,9 @@ impl Project {
         if self.coordinate_system.is_some() || self.crs_from_first_layer {
             required.push(super::PROJECT_CRS);
         }
+        if self.saved_open_layout().is_some() {
+            required.push(super::PROJECT_OPEN_LAYOUT);
+        }
         // Saved symbology keeps its images too.
         if !required.contains(&"picture-markers") && self.styles.iter().any(|s| s.renderer.has_picture_markers()) {
             required.push("picture-markers");
@@ -185,6 +188,7 @@ const COMMAND_CAPABILITIES: &[(&str, CommandCheck)] = &[
     ("layout-legend-nested-sizes", command_uses_legend_nested_sizes),
     ("layout-extent-indicators", command_uses_extent_indicators),
     ("layout-legend-order", command_uses_legend_order),
+    ("layout-legend-column-breaks", command_uses_legend_column_breaks),
     ("layout-picture-source", command_uses_picture_source),
     ("layout-scale-bar-details", command_uses_scale_bar_details),
     ("dggs-system", command_uses_dggs_system),
@@ -382,9 +386,33 @@ fn command_adds_kept_class_order(id: &str, params: &Value) -> bool {
     }
 }
 
-/// Whether saved JSON text holds a Unique Values renderer that keeps its class order.
+/// Whether JSON text could hide a key from the text pre-filters below: only a `\uXXXX` escape
+/// can spell one of their keys' characters (letters, `_`, `{`, `:`) another way, as no short
+/// escape (`\"`, `\\`, `\/`, `\n`, …) gives one, and a key's own quotes are never escaped. Inside
+/// a string's JSON (a saved step's inline project) that escape's backslash is itself escaped, so
+/// any run of backslashes before the `u` counts, as long as four hex digits follow. A Windows path
+/// (`C:\\Users\\me`) or an escaped quote, which nearly every saved project holds, doesn't send it
+/// to a full parse.
+fn may_hide_a_key(text: &str) -> bool {
+    text.match_indices("\\u").any(|(i, _)| text.get(i + 2..i + 6).is_some_and(|hex| hex.bytes().all(|b| b.is_ascii_hexdigit())))
+}
+
+/// Whether saved JSON text holds a Unique Values renderer that keeps its class order. Parsed when
+/// the key shows, may be hidden ([`may_hide_a_key`]), or a saved step's base64 `data` may hold it
+/// ([`names_data`]).
 fn text_keeps_class_order(text: &str) -> bool {
-    (text.contains("keep_order") || text.contains('\\')) && serde_json::from_str::<Value>(text).is_ok_and(|v| holds_kept_class_order(&v))
+    (text.contains("keep_order") || may_hide_a_key(text) || names_data(text))
+        && serde_json::from_str::<Value>(text).is_ok_and(|v| holds_kept_class_order(&v))
+}
+
+/// Whether JSON text holds a `data` key, written plain (`"data"`) or inside a string's JSON at any
+/// depth (`\"data\"`, `\\\"data\\\"`, …): `data` and then a quote after any run of backslashes.
+fn names_data(text: &str) -> bool {
+    // A key is quoted on both sides, so `metadata"` or `rawdata"` don't count.
+    text.match_indices("data").any(|(i, _)| {
+        text.get(..i).is_some_and(|before| before.ends_with('"'))
+            && text.get(i + 4..).is_some_and(|rest| rest.trim_start_matches('\\').starts_with('"'))
+    })
 }
 
 /// A saved `labels.placement` that has a class remove duplicates, read as the command reads it
@@ -469,7 +497,7 @@ fn command_uses_text_statistics(id: &str, params: &Value) -> bool {
         "presentation.import" => crate::cmd::items::inline_text(params)
             .ok()
             .flatten()
-            .filter(|t| STATISTIC_KEYS.iter().any(|key| t.contains(key)) || t.contains('\\'))
+            .filter(|t| STATISTIC_KEYS.iter().any(|key| t.contains(key)) || may_hide_a_key(t))
             .and_then(|t| serde_json::from_str::<rustgis_map::presentation::Presentation>(&t).ok())
             .is_some_and(|p| presentation_uses_text_statistics(&p)),
         "script.run" => params.get("script").and_then(Value::as_str).is_some_and(|s| script_uses(s, command_uses_text_statistics)),
@@ -642,6 +670,25 @@ fn command_uses_legend_order(id: &str, params: &Value) -> bool {
 /// Whether a layout element is a legend with its own order of layers.
 fn legend_orders_layers(e: &rustgis_map::layout::Element) -> bool {
     matches!(&e.kind, rustgis_map::layout::ElementKind::Legend { layer_order, .. } if !layer_order.is_empty())
+}
+
+/// A layout command that gives a legend the layers its columns start at (#3445): an older reader
+/// ignores `columnBreaks`, and a legend saved with them, sharing its rows out itself. `null` and
+/// an empty list only take them off.
+fn command_uses_legend_column_breaks(id: &str, params: &Value) -> bool {
+    match id {
+        "layout.addElement" | "layout.update" => {
+            params.get("columnBreaks").and_then(Value::as_array).is_some_and(|names| !names.is_empty())
+        }
+        "layout.import" | "report.existingTemplate" => imported_layout_uses(params, &["\"column_breaks\""], legend_breaks_columns),
+        "script.run" => params.get("script").and_then(Value::as_str).is_some_and(|s| script_uses(s, command_uses_legend_column_breaks)),
+        _ => false,
+    }
+}
+
+/// Whether a layout element is a legend that says where its columns start.
+fn legend_breaks_columns(e: &rustgis_map::layout::Element) -> bool {
+    matches!(&e.kind, rustgis_map::layout::ElementKind::Legend { column_breaks, .. } if !column_breaks.is_empty())
 }
 
 /// A layout command that makes a legend show feature counts (#3237): an older reader ignores
@@ -1176,7 +1223,7 @@ fn imported_layout(params: &Value, keys: &[&str]) -> Option<rustgis_map::layout:
     crate::cmd::items::inline_text(params)
         .ok()
         .flatten()
-        .filter(|t| keys.iter().any(|key| t.contains(key)) || t.contains('\\'))
+        .filter(|t| keys.iter().any(|key| t.contains(key)) || may_hide_a_key(t))
         .and_then(|t| serde_json::from_str::<rustgis_map::layout::Layout>(&t).ok())
 }
 
@@ -1614,7 +1661,12 @@ fn map_capabilities<'a>(maps: impl IntoIterator<Item = &'a Map>) -> Vec<&'static
 
 /// Whether saving `project` serializes any [`rustgis_data::raster::Crs`] requiring `crs-wkt`,
 /// inspected directly across all `Crs`-bearing fields without double-serializing the project.
-/// Every container struct is destructured exhaustively so adding a `Crs`-bearing field is a compile error.
+/// The project's own fields, and those of each `Layer` and `SourceLayer`, are destructured
+/// exhaustively, so a field added there is a compile error until it is looked at. The containers
+/// those match with `_` (layouts, reports, models, a layer's raster or database link, …) are
+/// assumed to hold no `Crs`-typed field: their coordinate systems are strings or
+/// `#[serde(skip)]`. `crs_wkt_direct_walk_matches_saves_wkt_across_all_fields` checks the walk
+/// against [`rustgis_data::raster::crs::saves_wkt`].
 fn project_needs_wkt(project: &Project) -> bool {
     let Project {
         first_layer: _,
@@ -1630,6 +1682,7 @@ fn project_needs_wkt(project: &Project) -> bool {
         next_table_id: _,
         gp_history: _,
         layouts: _,
+        open_layout: _,
         folders: _,
         styles: _,
         ramps: _,
@@ -1743,6 +1796,7 @@ fn layout_capabilities(layouts: &[rustgis_map::layout::Layout]) -> Vec<&'static 
         (elements().any(legend_nested_sizes_features), "layout-legend-nested-sizes"),
         (elements().any(extent_indicators_features), "layout-extent-indicators"),
         (elements().any(legend_orders_layers), "layout-legend-order"),
+        (elements().any(legend_breaks_columns), "layout-legend-column-breaks"),
         (elements().any(pictures_with_files), "layout-picture-source"),
         (elements().any(bar_details), "layout-scale-bar-details"),
         (layouts.iter().any(|l| l.paper.is_some()), "layout-page-color"),
@@ -2144,6 +2198,7 @@ mod tests {
             (&["layout-extent-indicators"], "layout.addElement", json!({"kind": "extentIndicator", "frame": 1, "of": 2})),
             (&["layout-legend-subtitle"], "layout.update", json!({"element": 1, "subtitle": "a"})),
             (&["layout-legend-order"], "layout.update", json!({"element": 1, "layerOrder": ["a"]})),
+            (&["layout-legend-column-breaks"], "layout.update", json!({"element": 1, "columnBreaks": ["a"]})),
             (&["layout-picture-source"], "layout.update", json!({"element": 1, "path": "logo.png"})),
             (&["dggs-system"], "a5Grid", json!({"system": "H3"})),
             (&["dggs-system"], "a5Aggregate", json!({"system": "S2"})),
@@ -2287,6 +2342,52 @@ mod tests {
         let sorted = style.replace("\"keep_order\":true", "\"keep_order\":false");
         assert_ne!(sorted, style);
         assert!(needs(json!({"text": sorted})).is_empty());
+    }
+
+    /// A key hidden behind a `\u` escape is still found: the text pre-filter parses text that
+    /// holds one. A Windows path's escaped backslashes and an escaped quote don't send it to a
+    /// parse (#3385 review).
+    #[test]
+    fn a_key_hidden_by_an_escape_still_requires_its_capability() {
+        let needs = |text: &str| model_capabilities(&[ModelStep { tool: "style.add".into(), params: json!({"text": text}) }], None);
+        let style = kept_order_style();
+        let hidden = style.replace("\"keep_order\"", "\"\\u006beep_order\"");
+        assert_ne!(hidden, style);
+        assert_eq!(needs(&hidden), ["unique-keep-order"]);
+        assert!(may_hide_a_key(r#"{"a":"\u006b"}"#));
+        assert!(may_hide_a_key(r#"{"a":"\\\u006b"}"#), "an escaped backslash, then an escape");
+        assert!(may_hide_a_key(r#"{"t":"{\\u006beep_order:true}"}"#), "an escape inside a string's JSON");
+        assert!(!may_hide_a_key(r#"{"path":"C:\\Users\\me\\unique.rgis","say":"\"quoted\""}"#));
+        assert!(!may_hide_a_key("{}"));
+    }
+
+    /// A project text whose saved step adds a kept-order style from base64 `data`, with no
+    /// `keep_order` written out and only a Windows path's backslashes, still requires it (#3433
+    /// review): the pre-filter lets a `data` key through to the parse.
+    #[test]
+    fn a_step_adding_a_kept_order_style_by_data_requires_it_without_the_key_written() {
+        use base64::Engine;
+        let data = base64::engine::general_purpose::STANDARD.encode(kept_order_style());
+        let step = json!({"title": "C:\\styles", "command": "style.add", "params": {"data": data}});
+        let text = json!({"tasks": [{"name": "Add", "steps": [step]}]}).to_string();
+        assert!(!text.contains("keep_order") && !may_hide_a_key(&text), "{text}");
+        let needs = |text: &str| model_capabilities(&[ModelStep { tool: "project.openText".into(), params: json!({"text": text}) }], None);
+        assert_eq!(needs(&text), ["unique-keep-order"]);
+        // Nested as a string inside another project's step, its `data` key is escaped.
+        let outer =
+            json!({"tasks": [{"name": "Open", "steps": [{"title": "Open", "command": "project.openText", "params": {"text": text}}]}]})
+                .to_string();
+        assert!(!outer.contains("keep_order"), "{outer}");
+        assert_eq!(needs(&outer), ["unique-keep-order"]);
+        // Two levels deeper still, its `data` key is escaped seven backslashes deep.
+        let open = |text: &str| {
+            json!({"tasks": [{"name": "Open", "steps": [{"title": "Open", "command": "project.openText", "params": {"text": text}}]}]})
+                .to_string()
+        };
+        let deepest = open(&open(&outer));
+        assert!(!deepest.contains("keep_order") && !deepest.contains("data\\\\\\\"") && names_data(&deepest), "{deepest}");
+        assert_eq!(needs(&deepest), ["unique-keep-order"]);
+        assert!(names_data(r#"{"data":1}"#) && !names_data(r#"{"database":1,"metadata":2,"rawdata":3}"#));
     }
 
     /// So does a saved `style.import`, `layer.addLayerFile`, `map.import` or `project.openText`

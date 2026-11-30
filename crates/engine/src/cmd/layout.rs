@@ -27,6 +27,7 @@ use crate::{CmdResult, CommandSpec as C, Session};
 mod chart;
 use chart::*;
 mod elements;
+pub use elements::add_element_reads_frame;
 pub(crate) use elements::*;
 mod export;
 pub(in crate::cmd) use export::chart_notice_lines_in;
@@ -49,6 +50,7 @@ mod picture;
 pub(crate) use picture::gives_picture;
 pub(in crate::cmd) use picture::say_pictures_not_drawn;
 use picture::*;
+pub(in crate::cmd) use picture::{PICTURE_ADDRESS, picture_named};
 mod page;
 use page::*;
 mod profile;
@@ -194,7 +196,7 @@ pub fn commands() -> Vec<C> {
             concat!(
                 r##"{"layout"?, "##,
                 r##""kind": "northArrow"|"scaleBar"|"legend"|"colorbar"|"text"|"dynamicText"|"picture"|"table"|"chart"|"rectangle" (a neatline framing the page unless any of x, y, w, h is given)|"ellipse"|"circle"|"line"|"arrow"|"extentIndicator"|"grid"|"section" (a section line over a map frame, named at both ends, A and A', up to 26 a frame; as a grid or an extentIndicator, it adds no element: the reply's "element" is its frame, the one layout.update changes it on with "section", and "section" its name)|"profile" (a raster's profile along a section line of the frame, beside the frame on the side the line runs along, lined up with it: each sample is read at its point of the page line, through the frame's projection, so the curve is straight across from the place it comes from; its box is the frame's side, which it follows when the frame is moved or resized; a tilted frame, one on the globe, or a raster read in place draws none, which a notice and exports say), "##,
-                r##""frame"?: element id (default: the first map frame), "##,
+                r##""frame"?: element id (default: the first map frame; read by a northArrow, scaleBar, legend, colorbar, table, chart, grid, extentIndicator, section or profile; other kinds ignore it, and say so), "##,
                 r##""of"?: frame id (extentIndicator: the frame to outline, with "color" and "width" in points, default red and 2, or for a frame's first one the look it kept from indicators removed; a frame outlines up to 16 others, and giving one it outlines already restyles that outline), "##,
                 r##""text"? (a text's words; {count:Layer}, {sum:Layer:field}, {mean:Layer:field}, {min:Layer:field} and {max:Layer:field} show the layer's figure, as {scale} shows the scale: of the first map frame's map, over the features the layer's definition query keeps, with the layout's decimal mark; one with no figure shows as written and says why), "##,
                 r##""size"?, "##,
@@ -217,6 +219,7 @@ pub fn commands() -> Vec<C> {
                 r##""showNoData"?: bool (legend: include Graduated Colors’ missing-value symbol; default false), "##,
                 r##""exclude"?: [layer names] (legend: layers it leaves out though the map draws them), "##,
                 r##""layerOrder"?: [layer names] (legend: these layers first, in this order, the others after them as the map draws them; the map is not changed), "##,
+                r##""columnBreaks"?: [layer names] (legend: each of these layers starts a column, 5 at most, so "columns" above 1 and the fits that add columns are refused beside them), "##,
                 r##""columns"?: 1..6 (legend: the columns its rows are laid in; default 1; with a fit that adds columns, the fewest it starts from), "##,
                 r##""textSize"?: points, 4 to 100 (legend: its layers' names and classes' labels, its title, rows, swatches and gaps following in proportion and a point symbol keeping the size the map draws it at; default 9; scaleBar: its labels, the room over the bar and between them following, the bar keeping its size; default 8; table: its text, its rows and columns following; default 8; colorbar: its labels, the bar making room for them; default 8; refused outside that range, and for other kinds unless null, as showNoData is), "##,
                 r##""classLabels"?: {"<layer>": {"<class label>": "<text>"}} (legend: its own text for a class, by the label the layer shows for it, up to 200 characters; the layer keeps its label; a layer or class it can't find is refused), "##,
@@ -333,6 +336,7 @@ pub fn commands() -> Vec<C> {
                 r##""showNoData"?: bool (legend; default false), "##,
                 r##""exclude"?: [layer names] (legend; [] lists every layer again), "##,
                 r##""layerOrder"?: [layer names] (legend, as in layout.addElement; [] returns to the map's order), "##,
+                r##""columnBreaks"?: [layer names] (legend, as in layout.addElement; [] takes them off), "##,
                 r##""labels"?: {"<layer>": "<label>"|null} (legend: what it shows instead of a layer's name, up to 200 characters, a longer one is refused; each entry replaces that layer's label, null or "" shows its name again, {} every layer's; a layer the map hasn't is refused), "##,
                 r##""classLabels"?: {"<layer>": {"<class label>": "<text>"|null}|null} (legend, as in layout.addElement; each entry replaces that class's text, null or "" shows the layer's label again, a layer's null or {} all of its classes', {} every layer's), "##,
                 r##""columns"?: 1..6 (legend), "##,
@@ -642,6 +646,7 @@ pub(crate) fn new_layout(s: &mut Session, p: &Value) -> CmdResult {
                     show_no_data: false,
                     exclude: Vec::new(),
                     layer_order: Vec::new(),
+                    column_breaks: Vec::new(),
                     columns: 1,
                     labels: Default::default(),
                     color: None,

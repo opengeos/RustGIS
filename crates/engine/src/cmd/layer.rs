@@ -4794,6 +4794,8 @@ pub(crate) fn settle_added(s: &mut Session, ids: &[u32]) {
     super::connections::restore_active(s);
     s.wait_in_place_reads();
     super::project::say_conversion_fallbacks(s);
+    let active = s.project.active_map;
+    super::raster::say_generalize_out_of_range(s, active..active + 1, |l| ids.contains(&l.id));
     // Only the databases the added layers read can change here.
     let m = s.map();
     let keys: Vec<_> = ids.iter().filter_map(|id| m.layer(*id)?.source.as_ref()).flat_map(super::connections::layer_keys).collect();
@@ -4871,7 +4873,7 @@ fn read_sheet(p: &Value, file_name: &str, bytes: &[u8]) -> Result<(rustgis_data:
 /// given.
 pub(crate) fn csv_options(p: &Value) -> Result<Option<rustgis_data::io::CsvOptions>, String> {
     let text = |k: &str| ps(p, k).map(str::trim).filter(|v| !v.is_empty()).map(str::to_string);
-    let (x, y, wkt, crs, delimiter) = (text("x"), text("y"), text("wkt"), text("crs"), ps(p, "delimiter"));
+    let (x, y, wkt, crs, delimiter) = (text("x"), text("y"), text("wkt"), text("crs"), ps(p, "delimiter").filter(|d| !d.is_empty()));
     if x.is_none() && y.is_none() && wkt.is_none() && crs.is_none() && delimiter.is_none() {
         return Ok(None);
     }
@@ -4886,10 +4888,11 @@ fn zip_options(p: &Value, crs: Option<rustgis_data::raster::Crs>) -> Result<rust
     Ok(rustgis_data::io::CsvOptions { crs, ..csv_options(p)?.unwrap_or_default() })
 }
 
-/// A `delimiter` parameter: one character, or `\t`/`tab`.
+/// A `delimiter` parameter: one character, or `\t`/`tab`; blank (a form field left empty) is none
+/// given, the delimiter found from the file.
 fn parse_delimiter(d: Option<&str>) -> Result<Option<u8>, String> {
     match d {
-        None => Ok(None),
+        None | Some("") => Ok(None),
         Some("\\t" | "tab" | "\t") => Ok(Some(b'\t')),
         Some(d) if d.len() == 1 && d.is_ascii() && !d.starts_with(['"', '\n', '\r']) => Ok(d.bytes().next()),
         Some(d) => Err(format!("delimiter '{d}': give one character, such as ; or \\t")),
@@ -5555,7 +5558,7 @@ fn add_url_as_given(s: &mut Session, p: &Value) -> CmdResult {
         let left_out = parts_left_out(url, &bytes, p);
         let cut = url_name_cut("Add Data From URL", url, p, &bytes);
         // A WCS coverage's own system it was asked for in, for an answer that doesn't say it.
-        let asked = if b(p, "coverage") == Some(true) { super::raster::coverage_system(p, url) } else { None };
+        let asked = if b(p, "coverage") == Some(true) { super::raster::coverage_system(s, p, url) } else { None };
         let r = super::raster::add_named_bytes_read(s, p, name, bytes, b(p, "zoom"), None, asked).map_err(named)?;
         if let Some(n) = left_out {
             s.notify(n, false);
@@ -7241,6 +7244,18 @@ fn add_download(s: &mut Session, p: &Value) -> CmdResult {
     // paging.
     let bytes = if service {
         let label = ps(p, "name").map(str::to_string).unwrap_or_else(|| crate::sources::address_in_message(&url));
+        // A WFS type asked in its own system answered with an exception report (which may refuse
+        // that system): said as `service.add` says it, with how to ask in degrees instead (the app
+        // downloaded this answer, so it isn't asked again here).
+        if super::service::is_exception_report(&bytes)
+            && let Some(lonlat) = rustgis_data::ogc::wfs_lonlat_fallback(&url)
+        {
+            let asked = rustgis_data::ogc::asked_system(&url).map(|c| c.label()).unwrap_or_default();
+            return Err(format!(
+                "{label}: asked in its own system ({asked}), the server answered with an exception report, which may refuse that system; to ask for its features in EPSG:4326 instead, add the same address, its other parameters kept, with SRSNAME=EPSG:4326 ({})",
+                crate::sources::address_in_message(&lonlat)
+            ));
+        }
         super::service::features_answer(s, &label, &url, bytes, bounds)
     } else {
         bytes
@@ -7261,7 +7276,7 @@ fn add_download(s: &mut Session, p: &Value) -> CmdResult {
     let drawn = s.landed_pages.iter().position(|(d, _)| *d == id).map(|i| s.landed_pages.remove(i).1);
     #[cfg(target_arch = "wasm32")]
     let drawn = None;
-    let asked = if coverage { super::raster::coverage_system(p, &url) } else { None };
+    let asked = if coverage { super::raster::coverage_system(s, p, &url) } else { None };
     let r = super::raster::add_named_bytes_read(s, p, name, bytes, b(p, "zoom"), drawn, asked)?;
     if let Some(n) = left_out {
         s.notify(n, false);
@@ -7439,7 +7454,8 @@ pub(crate) fn legends_follow_layer(s: &mut Session, old: &str, new: Option<&str>
             .map(|e| e.id)
             .collect();
         for e in &mut layout.elements {
-            if let rustgis_map::layout::ElementKind::Legend { frame, exclude, layer_order, labels, class_labels, .. } = &mut e.kind
+            if let rustgis_map::layout::ElementKind::Legend { frame, exclude, layer_order, column_breaks, labels, class_labels, .. } =
+                &mut e.kind
                 && frames.contains(frame)
             {
                 // Its label (#1654), taken off the old name; onto the new one unless another layer
@@ -7474,11 +7490,14 @@ pub(crate) fn legends_follow_layer(s: &mut Session, old: &str, new: Option<&str>
                     Some(n) => rename_listed(exclude, old, n),
                     None => exclude.retain(|x| !x.eq_ignore_ascii_case(old)),
                 }
-                // Its place in the legend's order (#3279) goes with it; onto a name already
-                // there, the layers sharing it go together at the first of the two.
-                match new {
-                    Some(n) => rename_listed(layer_order, old, n),
-                    None => layer_order.retain(|x| !x.eq_ignore_ascii_case(old)),
+                // Its place in the legend's order (#3279) goes with it, and the column it starts
+                // (#3445); onto a name already there, the list keeps one entry, where the first
+                // of the two was.
+                for list in [layer_order, column_breaks] {
+                    match new {
+                        Some(n) => rename_listed(list, old, n),
+                        None => list.retain(|x| !x.eq_ignore_ascii_case(old)),
+                    }
                 }
             }
         }
@@ -8438,8 +8457,9 @@ fn symbology(s: &mut Session, p: &Value) -> CmdResult {
         _ => String::new(),
     };
     let order = if rest.by_number { "by number" } else { "in text order" };
-    // A view that holds the whole source says nothing.
-    let part = l.source.as_ref().is_some_and(|src| !src.holds_only(l.dataset.features.len() as u64));
+    // A view that holds the whole source says nothing. Asked only when there is something to say
+    // (a GeoPackage's kept count steps through rows to tell).
+    let part = from_view.is_some() && l.source.as_ref().is_some_and(|src| !src.holds_only(l.dataset.features.len() as u64));
     let from_view = from_view.filter(|_| part).map(|then| (l.dataset.kept_features(&l.visible_rows()).count(), then));
     let mut dropped = None;
     let out = with(s, p, |l| {
@@ -8611,7 +8631,7 @@ fn group_classes(s: &mut Session, p: &Value) -> CmdResult {
         );
     }
     if group.cut > 0 {
-        s.notify(format!("The group's label was cut to at most {MAX_LABEL} characters; {} were left out", group.cut), false);
+        s.notify(format!("The group's label was cut to at most {MAX_LABEL} characters; {} characters were left out", group.cut), false);
     }
     if group.relabelled > 0 {
         s.notify(

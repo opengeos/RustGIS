@@ -299,6 +299,10 @@ object without a width or with one above 0 require it too (only a chart takes th
 a width of 0 need nothing. A saved `layout.import` whose `text` has such a chart requires it as
 well.
 
+Projects saved with a layout open (`open_layout`) require `project-open-layout`, so an older
+reader refuses them instead of saving them again without it (#3446). A project saved on the map
+view has no such key and requires nothing for it.
+
 Projects with a layout table whose columns are chosen (`fields` on a table element), whose text
 isn't 8 points (`text_size`) or whose header is off (`header`) require `layout-table-look`, so an
 older reader refuses them instead of drawing the whole table and saving it again without (#3409).
@@ -394,6 +398,13 @@ Projects with a legend that orders its layers itself (`layer_order` on a legend 
 `layout-legend-order`, so an older reader refuses them instead of listing the layers as the map
 draws them and saving the legend again without its order (#3279). Saved `layout.addElement` and
 `layout.update` commands whose `layerOrder` names a layer require it too; `null` and an empty
+list need nothing. A saved `layout.import` or `report.existingTemplate` carrying such a legend
+requires it as well, and a layout file (`.rgislayout`) with one lists it in its header.
+
+Projects with a legend that says where its columns start (`column_breaks` on a legend element)
+require `layout-legend-column-breaks`, so an older reader refuses them instead of sharing the rows
+out itself and saving the legend again without its breaks (#3445). Saved `layout.addElement` and
+`layout.update` commands whose `columnBreaks` names a layer require it too; `null` and an empty
 list need nothing. A saved `layout.import` or `report.existingTemplate` carrying such a legend
 requires it as well, and a layout file (`.rgislayout`) with one lists it in its header.
 
