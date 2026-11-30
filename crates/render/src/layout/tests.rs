@@ -809,6 +809,13 @@ fn a_table_draws_its_fields_at_its_size_headed_or_not() {
     let gone = draw(&ds, &["n", "gone"], 8.0, true);
     assert_eq!(ends(&gone).0, 180);
     assert_ne!(gone, draw(&ds, &["n"], 8.0, true));
+    // A field is the one its column names, spelled so: one added under another case after it was
+    // removed doesn't take the column over.
+    let other = draw(&ds, &["n", "NAME"], 8.0, true);
+    assert_ne!(other, draw(&ds, &["n", "name"], 8.0, true));
+    let mut without = ds.clone();
+    without.fields[0].name = "unrelated".into();
+    assert_eq!(other, draw(&without, &["n", "NAME"], 8.0, true), "dashes, as with no such field");
     // Rows are 17.024 high: seven fit 120 with a header's among them, and without it all seven
     // are the layer's.
     let bare = draw(&ds, &["n"], 8.0, false);

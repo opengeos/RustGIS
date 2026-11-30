@@ -34,7 +34,8 @@ pub(super) fn table(pm: &mut Canvas, r: Rect, ds: &rustgis_data::Dataset, look: 
             .iter()
             .take(cols)
             .map(|name| {
-                let at = rustgis_map::layout::table_field(ds, name);
+                // Spelled as stored: a field added since under another case is not the one chosen.
+                let at = ds.fields.iter().position(|f| f.name == *name);
                 (at, at.and_then(|i| ds.fields.get(i)).map_or(name.as_str(), |f| f.display()))
             })
             .collect()

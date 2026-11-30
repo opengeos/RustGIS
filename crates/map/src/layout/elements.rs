@@ -265,7 +265,7 @@ pub enum ElementKind {
         /// when none, so layouts saved before keep their bytes.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         color: Option<Rgba>,
-        /// The fields shown as its columns, in this order ([`table_field`]); none, the layer's
+        /// The fields shown as its columns, in this order, by their own names; none, the layer's
         /// fields in its own order. A field the layer no longer has is drawn with its name over a
         /// dash in each row. This and the options below are left out at their defaults, so
         /// layouts saved before keep their bytes.
@@ -409,7 +409,8 @@ fn is_true(v: &bool) -> bool {
     *v
 }
 
-/// The place in `ds` of the field a table's column names: spelled exactly, else ignoring case.
+/// The place in `ds` of the field a name typed for a table's column means: spelled exactly, else
+/// ignoring case. A column's stored name is the field's own and is drawn only from that field.
 pub fn table_field(ds: &rustgis_data::Dataset, name: &str) -> Option<usize> {
     ds.fields.iter().position(|f| f.name == name).or_else(|| ds.field_index(name))
 }
