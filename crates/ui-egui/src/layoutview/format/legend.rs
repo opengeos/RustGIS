@@ -69,15 +69,26 @@ pub(super) fn legend_property_rows(app: &mut RustGisApp, ui: &mut Ui, li: usize,
     let drag = Dragged::lend(ui, drag_key("columns"), &mut n);
     // Column breaks set the columns, so the command refuses these beside them (#3445).
     let broken = !column_breaks.is_empty();
-    let by_breaks = tl!("Set by the column breaks in Layers");
-    let r = ui
-        .add_enabled(!broken, egui::DragValue::new(&mut n).update_while_editing(false).range(1..=MAX_LEGEND_COLUMNS as u64))
-        .labelled_by(input_label.id)
-        .on_hover_text(tl!("The columns its rows are laid in; a fit that adds columns starts from these"))
-        .on_disabled_hover_text(by_breaks);
-    if drag.settled(ui, &r, &mut n) && n as usize != *columns {
-        update(app, json!({"columns": n}));
-    }
+    let by_breaks = tl!("Set by the legend's column breaks");
+    ui.horizontal(|ui| {
+        let r = ui
+            .add_enabled(!broken, egui::DragValue::new(&mut n).update_while_editing(false).range(1..=MAX_LEGEND_COLUMNS as u64))
+            .labelled_by(input_label.id)
+            .on_hover_text(tl!("The columns its rows are laid in; a fit that adds columns starts from these"))
+            .on_disabled_hover_text(by_breaks);
+        if drag.settled(ui, &r, &mut n) && n as usize != *columns {
+            update(app, json!({"columns": n}));
+        }
+        // Every break at once: one on a layer the legend no longer lists has no check of its own.
+        if broken
+            && ui
+                .button(tl!("Remove Column Breaks"))
+                .on_hover_text(tl!("Let the legend share its rows out among its columns again"))
+                .clicked()
+        {
+            update(app, json!({"columnBreaks": []}));
+        }
+    });
     ui.end_row();
     let input_label = ui.label(tl!("Fit"));
     let current = fit.kept();

@@ -4427,3 +4427,26 @@ fn a_legends_break_under_a_filter_keeps_the_hidden_ones() {
     press_break(&mut h, &drawn[2]);
     assert_eq!(legend_breaks(&h, li, legend).0, drawn[1..3]);
 }
+
+/// Remove Column Breaks, beside the disabled Columns box, clears every break in one step, one on a
+/// layer with no row of its own too; without breaks there is no button.
+#[test]
+fn a_legends_column_breaks_are_all_removed_from_the_pane() {
+    use egui::accesskit::Role;
+    use egui_kittest::kittest::{NodeT, Queryable};
+    let (mut h, li, legend, drawn) = a_legend_to_break(0);
+    assert!(h.query_by_label("Remove Column Breaks").is_none(), "nothing to remove");
+    h.state_mut().run("layout.update", json!({"element": legend, "columnBreaks": ["Rivers"]})).unwrap();
+    // On the map still, but no longer listed, as a raster drawn on a ramp: no row for it.
+    h.state_mut().session.map_mut().layers.iter_mut().find(|l| l.name == "Rivers").unwrap().graphics = true;
+    h.run_steps(3);
+    assert!(drawn.iter().any(|n| n == "Rivers"));
+    assert!(h.query_by_role_and_label(Role::CheckBox, "Rivers starts a column").is_none());
+    let depth = h.state().session.undo_depth();
+    h.get_by_label("Remove Column Breaks").click();
+    h.run_steps(3);
+    assert!(legend_breaks(&h, li, legend).0.is_empty());
+    assert_eq!(h.state().session.undo_depth(), depth + 1);
+    assert!(!h.get_by_role_and_label(Role::SpinButton, "Columns").accesskit_node().is_disabled());
+    assert!(h.query_by_label("Remove Column Breaks").is_none());
+}
