@@ -896,7 +896,8 @@ Layouts open as tabs next to the maps; while one is open, its groups lead the Pu
   layer has a field of exactly that name again, which the column then shows; a new list of
   `"fields"` may still name it, spelled so. It lists the layer's first rows in the layer's order.
   **Sort by** a field lists the first rows in that field's order instead, as the attribute table
-  orders a column (empty values first, text ignoring case, equal values in the layer's order), and
+  orders a column (empty values first, text ignoring case, equal values in the layer's order; in
+  a field holding several kinds of value, yes or no come first, then numbers, dates and text), and
   **Descending** turns it round. **Selected only** lists the layer's selected features, and no rows
   while none is selected. From a command:
   `layout.update={"element":6,"sort":"POP","descending":true,"selectedOnly":false}`, `"sort":null`

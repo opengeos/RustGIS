@@ -2311,6 +2311,41 @@ fn a_tables_sort_reads_values_as_the_attribute_table_does() {
     assert_eq!(sorted(FieldType::Double, vec![float(2.0), float(f64::NAN), float(1.0), Value::Null]), [1, 3, 2, 0]);
 }
 
+/// A field holding several kinds of value still lists the first rows of one order, however the
+/// layer holds them: empty, yes or no, numbers, dates, then text.
+#[test]
+fn a_tables_sort_of_mixed_values_does_not_depend_on_the_rows_order() {
+    use rustgis_data::{Dataset, Field, FieldType, Value};
+    let date = Value::Date(rustgis_data::Date::parse("2024-01-15").unwrap());
+    let ordered = [Value::Null, Value::Bool(true), Value::Int(9), Value::Float(9.5), Value::Int(10), date, Value::Text("10a".into())];
+    // Every rotation of them, forwards and backwards.
+    for turn in 0..ordered.len() {
+        for back in [false, true] {
+            let mut values = ordered.to_vec();
+            values.rotate_left(turn);
+            if back {
+                values.reverse();
+            }
+            let mut ds = Dataset::new("t", rustgis_data::GeometryType::Point, vec![Field::new("v", FieldType::Text)]);
+            for v in &values {
+                ds.push(None, vec![v.clone()]);
+            }
+            let layer = crate::Layer::new(1, ds);
+            for descending in [false, true] {
+                let mut want = ordered.to_vec();
+                if descending {
+                    want.reverse();
+                }
+                for limit in 1..=ordered.len() {
+                    let look = TableRows { sort: Some("v"), descending, selected_only: false };
+                    let listed: Vec<Value> = table_listing(&layer, look).first(limit).into_iter().map(|row| values[row].clone()).collect();
+                    assert_eq!(listed, want[..limit], "turn {turn} back {back} descending {descending}");
+                }
+            }
+        }
+    }
+}
+
 /// Many rows give the same first ones a whole sort would.
 #[test]
 fn a_tables_first_rows_of_many_are_the_whole_sorts_first() {

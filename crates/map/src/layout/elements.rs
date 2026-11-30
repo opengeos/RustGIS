@@ -489,11 +489,26 @@ struct Sorted<'a> {
 }
 
 impl Ord for Sorted<'_> {
+    /// The kind of value first (empty, yes or no, number, date, text), then [`Value`]'s order
+    /// within a kind. `Value`'s order alone isn't one across kinds ("10a" comes before 9 as text,
+    /// 9 before 10 as numbers and 10 before "10a" as text), and a heap would then keep other rows
+    /// as the layer holds them in another order. A float that is no number is an empty value.
+    ///
+    /// [`Value`]: rustgis_data::Value
     fn cmp(&self, other: &Self) -> std::cmp::Ordering {
-        // A float that is no number orders as a null, so the rest stay in order around it.
-        const NULL: &rustgis_data::Value = &rustgis_data::Value::Null;
-        let read = |v| if matches!(v, &rustgis_data::Value::Float(f) if f.is_nan()) { NULL } else { v };
-        let by_value = read(self.value).partial_cmp(read(other.value)).unwrap_or(std::cmp::Ordering::Equal);
+        use rustgis_data::Value;
+        let kind = |v: &Value| match v {
+            Value::Null => 0,
+            Value::Float(f) if f.is_nan() => 0,
+            Value::Bool(_) => 1,
+            Value::Int(_) | Value::Float(_) => 2,
+            Value::Date(_) | Value::DateTime(_) => 3,
+            Value::Text(_) => 4,
+        };
+        let by_value = kind(self.value).cmp(&kind(other.value)).then_with(|| {
+            // Two empty values, a NaN among them, are equal.
+            if kind(self.value) == 0 { None } else { self.value.partial_cmp(other.value) }.unwrap_or(std::cmp::Ordering::Equal)
+        });
         let by_value = if self.descending { by_value.reverse() } else { by_value };
         by_value.then(self.row.cmp(&other.row))
     }
@@ -519,8 +534,9 @@ impl TableListing<'_> {
         self.selected.as_ref().map_or(self.layer.dataset.features.len(), Vec::len)
     }
 
-    /// The first `limit` rows the table lists. Values order as the attribute table orders a column,
-    /// equal ones in the layer's order. Sorted, only the `limit` best rows seen so far are held (a
+    /// The first `limit` rows the table lists. A field of one kind of value orders as the
+    /// attribute table orders a column (a mix of kinds goes kind by kind), equal ones in the
+    /// layer's order. Sorted, only the `limit` best rows seen so far are held (a
     /// heap), not the whole layer's order: a table shows a few hundred rows of what may be
     /// millions.
     pub fn first(self, limit: usize) -> Vec<usize> {

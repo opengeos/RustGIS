@@ -68,8 +68,9 @@ impl TableCut {
 }
 
 /// The tables of `layout` drawn at `dpi` whose boxes don't hold the rows and columns they are
-/// asked to show (#3416), or whose sort field is gone (#3409). A hidden table, one with none of its box on the page and one drawn as a
-/// placeholder (no frame, map or layer) show nothing to count.
+/// asked to show (#3416), or whose sort field is gone (#3409). A hidden table, one with none of
+/// its box on the page and one drawn as a placeholder (no frame, map or layer) show nothing to
+/// count.
 pub fn tables_cut(layout: &Layout, maps: &[Map], dpi: f64) -> Vec<TableCut> {
     let k = page_geometry(layout, dpi).2;
     let ppp = (k / PT_PER_MM) as f32;
@@ -78,13 +79,13 @@ pub fn tables_cut(layout: &Layout, maps: &[Map], dpi: f64) -> Vec<TableCut> {
             return None;
         };
         let ElementKind::MapFrame { map, .. } = &layout.element(*frame)?.kind else { return None };
-        let layer = maps.get(map_index(maps, map)?)?.layer_by_name(layer)?;
-        let ds = &layer.dataset;
+        let shown = maps.get(map_index(maps, map)?)?.layer_by_name(layer)?;
+        let ds = &shown.dataset;
         // At least a pixel each way, as the page draws it.
         let r = Rect::from_xywh((e.x * k) as f32, (e.y * k) as f32, ((e.w * k) as f32).max(1.0), ((e.h * k) as f32).max(1.0))?;
         let listed = TableRows { sort: sort.as_deref(), descending: *descending, selected_only: *selected_only };
         let look = TableLook { rows: *rows, fields, text_size: *text_size, header: *header, listed };
-        let listable = table_listing(layer, listed).count();
+        let listable = table_listing(shown, listed).count();
         let fit = table_fit(r, look, ds.fields.len(), listable, ppp);
         let asked = asked_columns(look, ds.fields.len());
         let shown_rows = (fit.rows, (*rows).min(listable));
