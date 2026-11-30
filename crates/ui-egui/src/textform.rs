@@ -486,7 +486,7 @@ pub(crate) fn font_rows(ui: &mut Ui, id: egui::Id, fam: &mut FontFamily, name: &
     };
     if let Some(note) = note {
         ui.label("");
-        ui.label(egui::RichText::new(note).weak().small());
+        ui.add(egui::Label::new(egui::RichText::new(note).weak().small()).wrap());
         ui.end_row();
     }
     changed
