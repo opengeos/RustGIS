@@ -579,6 +579,7 @@ async fn read_together(mut files: Vec<web_sys::File>, mark: &str, inbox: &Inbox,
             read.push((name, bytes));
         }
     }
+    crate::picker::discard_failed_cst_markers(&mut read, &markers);
     if let Some(first) = too_large.first() {
         let why = rustgis_ui_egui::rustgis_assistant::attach::too_large(first.clone());
         let text = if too_large.len() == 1 {

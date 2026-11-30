@@ -504,6 +504,14 @@ fn read_batch(purpose: &str, mut files: Vec<(String, PathBuf)>, inbox: &Inbox, p
         }
         remove_copy(&path);
     }
+    let read_dbfs: std::collections::HashSet<_> =
+        read.iter().map(|(name, _)| name.to_ascii_lowercase()).filter(|name| name.ends_with(".dbf")).collect();
+    read.retain(|(name, _)| {
+        name.to_ascii_lowercase().strip_suffix(".cst").is_none_or(|stem| {
+            let dbf = format!("{stem}.dbf");
+            !dbf_names.contains(&dbf) || read_dbfs.contains(&dbf)
+        })
+    });
     if !too_large.is_empty() {
         say(Problem::PicturesTooLarge { names: too_large });
     }
@@ -1269,6 +1277,21 @@ mod tests {
                 .any(|(name, bytes)| name == &format!("{}notes.cst", rustgis_ui_egui::SHAPEFILE_PICK) && bytes.as_slice() == unrelated)
         );
         assert!(read.iter().any(|(name, bytes)| name == &format!("{}table.zip", rustgis_ui_egui::SHAPEFILE_PICK) && !bytes.is_empty()));
+        assert!(!dir.exists());
+    }
+
+    /// The failed DBF's own error is enough: its CST marker is never delivered as another file.
+    #[test]
+    fn a_failed_dbf_read_retires_its_phone_cst_marker() {
+        let dir = std::env::temp_dir().join(format!("rustgis-mobile-cst-failed-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let cst = dir.join("roads.cst");
+        std::fs::write(&cst, b"label").unwrap();
+        let (inbox, problems) = (Inbox::default(), Problems::default());
+        let files = vec![("roads.dbf".into(), dir.join("roads.dbf")), ("roads.cst".into(), cst)];
+        read_batch("shapefile", files, &inbox, &problems, &mut 0);
+        assert!(inbox.lock().unwrap().is_empty());
+        assert!(matches!(problems.lock().unwrap().as_slice(), [Problem::Unread { name, .. }] if name == "roads.dbf"));
         assert!(!dir.exists());
     }
 
