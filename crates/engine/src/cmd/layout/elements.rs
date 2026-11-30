@@ -327,9 +327,9 @@ pub(in crate::cmd::layout) fn say_table_cut(s: &mut Session, li: usize, id: u32)
     }
 }
 
-/// What a table is given that changes what its box holds, or shows it.
-pub(in crate::cmd::layout) const TABLE_FIT_KEYS: [&str; 10] =
-    ["w", "h", "rows", "fields", "textSize", "header", "sort", "selectedOnly", "layer", "visible"];
+/// What a table is given that changes what its box holds or the rows it lists, or shows it.
+pub(in crate::cmd::layout) const TABLE_FIT_KEYS: [&str; 11] =
+    ["w", "h", "rows", "fields", "textSize", "header", "sort", "descending", "selectedOnly", "layer", "visible"];
 
 /// Says what [`held_to_limits`] found, in one notice for the command `title`.
 pub(in crate::cmd::layout) fn say_held(s: &mut Session, title: &str, held: Vec<String>) {

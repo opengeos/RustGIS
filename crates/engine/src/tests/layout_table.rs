@@ -670,6 +670,14 @@ fn a_lost_sort_field_is_said_by_changes_exports_and_reports() {
     }
     assert_eq!(report(&mut s), [format!("The report: {}", in_layout(&one, id, "Tables"))]);
     assert_eq!(unsorted_said(&mut s, "layout.update", json!({"element": id, "rows": 3})), std::slice::from_ref(&one));
+    // Whatever changes the rows it lists says it.
+    for change in [json!({"descending": true}), json!({"selectedOnly": false}), json!({"sort": "f2"}), json!({"fields": ["f1"]})] {
+        let mut p = change.clone();
+        p["element"] = json!(id);
+        let said = unsorted_said(&mut s, "layout.update", p);
+        // The same field named again is held, as a lost column's name is.
+        assert_eq!(said, std::slice::from_ref(&one), "{change}");
+    }
     // Two of them, in one notice; cut as well, each kind says its own.
     let (other, _) = added(&mut s, 100.0, 100.0, json!({"rows": 3, "sort": "f3", "y": 110}));
     s.run("edit.deleteField", &json!({"layer": "Parcels", "field": "f3"})).unwrap();

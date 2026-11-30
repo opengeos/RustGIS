@@ -901,8 +901,8 @@ Layouts open as tabs next to the maps; while one is open, its groups lead the Pu
   while none is selected. From a command:
   `layout.update={"element":6,"sort":"POP","descending":true,"selectedOnly":false}`, `"sort":null`
   returning to the layer's order; another layer without a sort of its own drops it. A sort field
-  removed or renamed afterwards is kept by name, the rows in the layer's order, which changing
-  the table, an export and a report say. When its box doesn't
+  removed or renamed afterwards is kept by name and its rows come in the layer's order; a change
+  to the table's box or to what it lists says so, as an export and a report do. When its box doesn't
   hold the rows and columns it is asked to show, adding or changing the table says how many it
   shows, and so does an export or a report.
 - **Chart frame**: a bar chart of a layer of the frame's map. Its properties pick the **Layer**
