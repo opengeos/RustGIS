@@ -4690,7 +4690,8 @@ fn crs_with_compatibility_note(text: &str) -> Result<(Crs, Option<String>), Stri
     Ok((crs, rustgis_data::raster::wkt::typed_crs_note(text, crs)))
 }
 
-/// Places points from two fields, whose system is independent of any input layer geometry.
+/// Places points from X/Y fields in the requested system, or longitude/latitude when empty.
+/// The input layer's geometry system does not determine these coordinates.
 fn xy_table_to_point(inp: &dyn Inputs, p: &Json) -> Result<ToolResult, String> {
     let ds = input(inp, p, "input")?;
     let field = |k: &str| {
@@ -4698,6 +4699,9 @@ fn xy_table_to_point(inp: &dyn Inputs, p: &Json) -> Result<ToolResult, String> {
         find_field_case_insensitive(ds, name)
     };
     let (xi, yi) = (field("x")?, field("y")?);
+    if p.get("crs").is_some_and(|v| !v.is_null() && !v.is_string()) {
+        return Err("crs must be text".into());
+    }
     let crs_text = s(p, "crs").trim();
     let (crs, crs_note) = match crs_text {
         "" => (Crs::LonLat, None),
@@ -13969,6 +13973,8 @@ mod tests {
         metres.push(None, vec![Value::Float(1_113_194.9), Value::Float(0.0)]);
         let m = Map(HashMap::from([("stops".to_string(), stops), ("metres".to_string(), metres)]));
         let run = |p: serde_json::Value| crate::run("xyTableToPoint", &m, &p);
+
+        assert_eq!(run(serde_json::json!({"input": "stops", "x": "lon", "y": "lat", "crs": 3857})).unwrap_err(), "crs must be text");
 
         let r = run(serde_json::json!({"input": "stops", "x": "lon", "y": "lat"})).unwrap();
         // Rows without numbers lose nothing; the one off the globe loses its place.
