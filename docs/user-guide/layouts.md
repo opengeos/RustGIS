@@ -653,7 +653,8 @@ Layouts open as tabs next to the maps; while one is open, its groups lead the Pu
   **Orientation**, which side the **Labels** go on, how many **Ticks** a gradient labels (2 to
   21, the ends included), the labels' **Text size** (4 to 100 points, 8 unless set; the bar makes
   room for them), their **Decimals** (Automatic, or 0 to 6 with the thousands set apart and the
-  layout's decimal mark, never shortened to `K` or `M`) and **Reverse** (high values first). An RGB raster or a hillshade
+  layout's decimal mark, never shortened to `K` or `M`; too few for the ticks' step repeats a
+  label) and **Reverse** (high values first). An RGB raster or a hillshade
   without a tint has no colour scale and shows a placeholder, as does a picked layer that was
   renamed or removed (it is kept by name, like a table or chart frame's layer) until another is
   picked. From a command:

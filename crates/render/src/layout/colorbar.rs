@@ -289,10 +289,10 @@ fn label_px(pt: f64, ppp: f32) -> f32 {
 }
 
 /// The least room a colorbar's bar takes under its title, in pixels at `ppp` (#2638), as
-/// [`colorbar`] lays it out: a horizontal bar 3 pixels thick (at 96 dpi) with its ticks and
-/// its labels, of `pt` points, under it; a vertical one, whose labels are at its side, two labels' height, so
-/// its end labels, centred on the bar's ends, stay inside the element. A title stops short of it,
-/// so its lines never leave the bar without its labels.
+/// [`colorbar`] lays it out: a horizontal bar 3 pixels thick (at 96 dpi) with its ticks and its
+/// labels, of `pt` points, under it; a vertical one, whose labels are at its side, two labels'
+/// height, so its end labels, centred on the bar's ends, stay inside the element. A title stops
+/// short of it, so its lines never leave the bar without its labels.
 pub(super) fn colorbar_bar_room(ppp: f32, orientation: Orientation, pt: f64) -> f32 {
     let px = label_px(pt, ppp);
     match orientation {
