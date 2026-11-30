@@ -1251,9 +1251,19 @@ fn command_uses_north_arrow_font(id: &str, params: &Value) -> bool {
                     .is_some_and(|f| rustgis_map::layout::FontFamily::from_name(f.trim()) != Some(rustgis_map::layout::FontFamily::Sans))
         }
         "layout.import" | "report.existingTemplate" => imported_layout_uses(params, &["\"font"], north_arrows_with_font),
+        // It opens its `text` only, whatever else the step holds.
+        "project.openText" => params.get("text").and_then(Value::as_str).is_some_and(text_gives_north_arrow_font),
         "script.run" => params.get("script").and_then(Value::as_str).is_some_and(|s| script_uses(s, command_uses_north_arrow_font)),
         _ => false,
     }
+}
+
+/// Whether a project's saved text requires `layout-north-arrow-font`, as one saved would: its
+/// north arrows', its steps' and its notebooks'. Parsed only when the text may name a font, may
+/// hide the key ([`may_hide_a_key`]) or holds a step's base64 `data` ([`names_data`]).
+fn text_gives_north_arrow_font(text: &str) -> bool {
+    (text.contains("font") || may_hide_a_key(text) || names_data(text))
+        && Project::from_json(text).is_ok_and(|p| p.required_capabilities().contains(&"layout-north-arrow-font"))
 }
 
 /// Whether a command carries its layout inline with an element `uses`, as `layout.import` and
@@ -2626,6 +2636,7 @@ mod tests {
             "layout-chart-outline",
             "layout-table-look",
             "layout-colorbar-labels",
+            "layout-north-arrow-font",
             "layout-frame-border",
             "layout-text-size",
             "layout-scale-bar-details",
@@ -3809,7 +3820,30 @@ mod tests {
         }
         let base = serde_json::to_value(&clean).unwrap();
         assert!(base.get("requires").is_none(), "a plain north arrow needs nothing");
+        // Project texts a step opens: without the header an older reader would drop the font.
+        let mut headerless = saved.clone();
+        headerless.as_object_mut().unwrap().remove("requires");
+        let mut generic = headerless.clone();
+        generic["layouts"][0]["elements"][1]["kind"]["NorthArrow"].as_object_mut().unwrap().remove("font_name");
+        // Its key written with an escape, in a project whose name doesn't spell it.
+        let mut escaped = headerless.clone();
+        escaped["name"] = json!("Arrow");
+        let escaped = escaped.to_string().replace("\"font", "\"\\u0066ont");
+        let stepped = |params: Value| {
+            let mut p = base.clone();
+            p["tasks"] = json!([{"name": "Inner", "steps": [{"title": "Add", "command": "layout.addElement", "params": params}]}]);
+            p.to_string()
+        };
         for (id, params, required) in [
+            ("project.openText", json!({"text": headerless.to_string()}), true),
+            ("project.openText", json!({"text": saved.to_string()}), true),
+            ("project.openText", json!({"text": generic.to_string()}), true),
+            ("project.openText", json!({"text": escaped}), true),
+            ("project.openText", json!({"text": stepped(json!({"kind": "northArrow", "font": "serif"}))}), true),
+            ("project.openText", json!({"text": stepped(json!({"kind": "text", "font": "serif"}))}), false),
+            ("project.openText", json!({"text": base.to_string()}), false),
+            // Left out on purpose: it names no element kind, and a text takes a font too.
+            ("layout.update", json!({"element": 2, "font": "serif"}), false),
             ("layout.addElement", json!({"kind": "northArrow", "font": "serif"}), true),
             ("layout.addElement", json!({"kind": "northArrow", "font": "DejaVu Serif"}), true),
             ("layout.addElement", json!({"kind": "northArrow", "font": "sans-serif"}), false),
