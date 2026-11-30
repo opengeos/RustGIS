@@ -1350,6 +1350,15 @@ impl Raster {
         if wrapped < w { wrapped } else { c }
     }
 
+    /// The width in columns of a geographic grid spanning exactly one turn of 360°, whose columns
+    /// go round (its last is next to its first); `None` for any other grid. Its span is compared,
+    /// rather than truncating `360 / pixel_width`: a regional grid can end partway through that
+    /// column. The map's relief and [`Raster::bilinear`] both read across the seam by it.
+    pub fn full_turn_width(&self) -> Option<i64> {
+        let span = f64::from(self.width) * self.transform.pixel_width.abs();
+        (self.transformer.is_geographic() && (span - 360.0).abs() <= 360.0 * 16.0 * f64::EPSILON).then_some(i64::from(self.width))
+    }
+
     /// The value of `band` at a longitude/latitude point, read bilinearly between the four cell
     /// centres around it, in the raster's own system: the nearest cell's where one of the four is
     /// no-data or off the grid, and `None` where that one is too. A grid stored from 0 to 360° is
@@ -1363,10 +1372,8 @@ impl Raster {
         let (x, y) = (self.wrap_col(x) - 0.5, y - 0.5);
         let (c0, r0) = (x.floor() as i64, y.floor() as i64);
         let (fx, fy) = (x - c0 as f64, y - r0 as f64);
-        // One turn wide (as the relief reader's `full_turn_width`): its columns go round.
-        let span = f64::from(self.width) * self.transform.pixel_width.abs();
-        let turn =
-            (self.transformer.is_geographic() && (span - 360.0).abs() <= 360.0 * 16.0 * f64::EPSILON).then_some(i64::from(self.width));
+        // One turn wide: its columns go round.
+        let turn = self.full_turn_width();
         let v = |c: i64, r: i64| {
             let c = turn.map_or(c, |w| if c < 0 || c >= w { c.rem_euclid(w) } else { c });
             self.value(band, c, r).map(f64::from)

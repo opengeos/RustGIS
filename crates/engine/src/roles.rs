@@ -458,9 +458,8 @@ fn text_document<T: DeserializeOwned + Serialize + Durable>(text: &str, depth: u
 }
 
 /// A task document is cleaned through the typed task, as it always was (a key the task doesn't
-/// have is not kept, whether or not a step was rewritten: a stray `token` beside the steps would
-/// otherwise reach the record as written), and then `format` and `requires` are put back from the
-/// document: `task.import`
+/// have is not kept when a step is rewritten), and then `format` and `requires` are put back from
+/// the document: `task.import`
 /// reads them (it refuses a newer format and what `requires` lists that this RustGIS doesn't know),
 /// and the typed copy has neither. Neither is a place for a credential, so a document whose header
 /// holds one is withheld whole (`[parameters withheld]`, which no replay reads as a task), as a
@@ -473,17 +472,21 @@ fn task_document(text: &str, depth: usize) -> Result<(String, Report), String> {
         return Ok((WITHHELD.into(), report));
     }
     let (clean, report) = text_document::<crate::project::Task>(text, depth)?;
-    let mut rewritten: Value = if clean == text {
-        // Unchanged: kept byte for byte unless it holds a key the typed task drops.
+    if clean == text {
+        // Unchanged, it is kept byte for byte, keys this RustGIS doesn't know with it (a newer one
+        // may have added them), unless one of those holds a credential: then the document is
+        // withheld whole, as one whose header holds one is, since the typed task never looks
+        // there (a stray `token` beside the steps).
         let typed = serde_json::to_value(serde_json::from_str::<crate::project::Task>(text).map_err(|e| e.to_string())?)
             .map_err(|e| e.to_string())?;
-        if keys_within(&original, &typed, &header) {
-            return Ok((clean, report));
+        let mut stray = Vec::new();
+        strays(&original, &typed, &header, &mut stray);
+        if stray.iter().any(suspicious) {
+            return Ok((WITHHELD.into(), Report { withheld: report.withheld.saturating_add(1), ..report }));
         }
-        typed
-    } else {
-        serde_json::from_str(&clean).map_err(|e| e.to_string())?
-    };
+        return Ok((clean, report));
+    }
+    let mut rewritten: Value = serde_json::from_str(&clean).map_err(|e| e.to_string())?;
     if let (Some(from), Some(to)) = (original.as_object(), rewritten.as_object_mut()) {
         for key in header {
             if let Some(value) = from.get(key) {
@@ -494,16 +497,21 @@ fn task_document(text: &str, depth: usize) -> Result<(String, Report), String> {
     Ok((rewritten.to_string(), report))
 }
 
-/// Whether every key of `original` is one `typed` (its typed copy, serialized) has too, at every
-/// depth, but for the top-level keys in `besides`: a document with none the type drops.
-fn keys_within(original: &Value, typed: &Value, besides: &[&str]) -> bool {
+/// Each key of `original` that `typed` (its typed copy, serialized) doesn't have, at every depth
+/// but for the top-level keys in `besides`, as an object of that key and its value (so a
+/// credential's key name counts), added to `out`.
+fn strays(original: &Value, typed: &Value, besides: &[&str], out: &mut Vec<Value>) {
     match (original, typed) {
         (Value::Object(o), Value::Object(t)) => {
-            o.iter().all(|(k, v)| besides.contains(&k.as_str()) || t.get(k).is_some_and(|tv| keys_within(v, tv, &[])))
+            for (k, v) in o.iter().filter(|(k, _)| !besides.contains(&k.as_str())) {
+                match t.get(k) {
+                    Some(tv) => strays(v, tv, &[], out),
+                    None => out.push(Value::Object(serde_json::Map::from_iter([(k.clone(), v.clone())]))),
+                }
+            }
         }
-        (Value::Array(o), Value::Array(t)) => o.len() == t.len() && o.iter().zip(t).all(|(v, tv)| keys_within(v, tv, &[])),
-        (Value::Object(_) | Value::Array(_), _) => false,
-        _ => true,
+        (Value::Array(o), Value::Array(t)) => o.iter().zip(t).for_each(|(v, tv)| strays(v, tv, &[], out)),
+        _ => {}
     }
 }
 
