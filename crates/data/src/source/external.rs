@@ -253,7 +253,7 @@ fn run(
     // Its output is parsed: a part of it is no answer. Its messages are only shown: cut, and said.
     if out_cut {
         return Err(std::io::Error::other(format!(
-            "{what}'s output couldn't be read to the end, or it printed more than {PIPE_LIMIT} bytes"
+            "{what}'s output couldn't be read to the end, or it printed more than {PIPE_LIMIT} bytes: narrow the request first (a smaller extent, a row limit or a filter)"
         )));
     }
     let stderr = crate::process::marked_cut(stderr, err_cut, PIPE_LIMIT);

@@ -31,7 +31,12 @@ const BLOCK_CELLS: usize = 1 << 16;
 /// cell that [`max_pixels`] plans: half as many leaves room for the model, the output and the
 /// percentiles' copy beside them.
 fn max_padded_cells() -> usize {
-    max_pixels() / 2
+    padded_cells_within(max_pixels())
+}
+
+/// The padded cells a plan of `pixels` cells (16 bytes each) holds: half of them.
+fn padded_cells_within(pixels: usize) -> usize {
+    pixels / 2
 }
 
 /// The padded sides of a `w` × `h` model, each mirrored [`PAD`] cells out and grown to small
@@ -220,7 +225,7 @@ mod tests {
         assert_eq!(padded_size(100, 40, at), Some((pw, ph)));
         assert_eq!(padded_size(100, 40, at - 1), None);
         assert_eq!(padded_size(usize::MAX, 1, at), None, "a side past the limit isn't padded");
-        assert_eq!(max_padded_cells(), max_pixels() / 2, "two grids of 8 bytes a cell, and room beside them, against max_pixels' 16");
+        assert_eq!(padded_cells_within(64 << 20), 32 << 20, "two grids of 8 bytes a cell, and room beside them, against a plan of 16");
     }
 
     /// A `width × height` grid of 30 m × 20 m cells in UTM 23S, each `z(col, row)`, -9999 its no-data.
