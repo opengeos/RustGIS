@@ -89,6 +89,24 @@ fn a_field_the_table_holds_stays_in_a_new_list_after_the_layer_loses_it() {
     refused(&mut s, "layout.update", json!({"element": id, "fields": [a, b]}), "no field");
 }
 
+/// A field added under another case isn't the one a table lost: its column stays as it is, as it
+/// is drawn, while a name the table doesn't hold is still read in any case (#3409).
+#[test]
+fn a_lost_column_is_not_given_to_a_field_of_another_case() {
+    let (mut s, id) = tabled();
+    let [b, a] = two_fields(&s);
+    update(&mut s, id, json!({"fields": [b, a]})).unwrap();
+    s.run("edit.deleteField", &json!({"layer": "Countries", "field": b})).unwrap();
+    let other = b.to_uppercase();
+    s.run("edit.addField", &json!({"layer": "Countries", "name": other, "type": "text"})).unwrap();
+    update(&mut s, id, json!({"fields": [a, b]})).unwrap();
+    assert_eq!(table(&s, id)["fields"], json!([a, b]));
+    update(&mut s, id, json!({"fields": [b, other]})).unwrap();
+    assert_eq!(table(&s, id)["fields"], json!([b, other]));
+    update(&mut s, id, json!({"fields": [a.to_uppercase()]})).unwrap();
+    assert_eq!(table(&s, id)["fields"], json!([a]));
+}
+
 #[test]
 fn fields_of_the_wrong_type_are_refused() {
     let (mut s, id) = tabled();

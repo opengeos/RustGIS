@@ -205,6 +205,20 @@ fn a_field_the_layer_lost_is_listed_ticked() {
     assert_eq!(ticked(&h, "extra00"), None);
 }
 
+/// A field added under another case has its own row; the lost one keeps its name and its place.
+#[test]
+fn a_lost_field_is_not_listed_as_one_of_another_case() {
+    let (_, _, _, all) = columns(1, json!({}));
+    let (mut h, li, id, _) = columns(1, json!({"fields": ["extra00", all[0]]}));
+    h.state_mut().run("edit.deleteField", json!({"layer": "Countries", "field": "extra00"})).unwrap();
+    h.state_mut().run("edit.addField", json!({"layer": "Countries", "name": "EXTRA00", "type": "text"})).unwrap();
+    h.run_steps(3);
+    assert_eq!(ticked(&h, "extra00"), Some(true));
+    assert_eq!(ticked(&h, "EXTRA00"), Some(false));
+    press(&mut h, "Move extra00 down");
+    assert_eq!(kept(&h, li, id), [all[0].clone(), "extra00".to_string()]);
+}
+
 #[test]
 fn another_layer_lists_its_own_fields_and_a_lost_one_shows_no_section() {
     let (mut h, li, id, countries) = columns(0, json!({}));

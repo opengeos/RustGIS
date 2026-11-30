@@ -5,7 +5,7 @@ use super::*;
 use crate::RustGisApp;
 use crate::widgets::Dragged;
 use egui::Ui;
-use rustgis_engine::map::layout::{Element, ElementKind, Layout, table_field};
+use rustgis_engine::map::layout::{Element, ElementKind, Layout};
 use serde_json::{Value, json};
 use std::collections::HashSet;
 
@@ -43,30 +43,27 @@ pub(super) fn table_columns(app: &mut RustGisApp, ui: &mut Ui, layout: &Layout, 
         _ => None,
     };
     let Some(ds) = map.and_then(|m| m.layer_by_name(layer)).map(|l| &l.dataset) else { return };
-    let all: Vec<&str> = ds.fields.iter().map(|f| f.name.as_str()).collect();
-    let row = |name: &str, ticked: bool| Row {
-        name: name.into(),
-        key: name.into(),
-        text: name.into(),
-        also: String::new(),
-        ticked,
-        movable: ticked,
+    let all = || ds.fields.iter().map(|f| f.name.as_str());
+    let rows = || {
+        let row = |name: &str, ticked: bool| Row {
+            name: name.into(),
+            key: name.into(),
+            text: name.into(),
+            also: String::new(),
+            ticked,
+            movable: ticked,
+        };
+        // Without a choice, every field in the layer's order. A chosen one keeps the name the
+        // table stores, as it is drawn: one the layer has lost stays listed.
+        if fields.is_empty() {
+            return all().map(|n| row(n, true)).collect();
+        }
+        // The names listed, in a set as a layer's fields can be many.
+        let mut taken = HashSet::new();
+        let mut rows: Vec<Row> = fields.iter().map(String::as_str).filter(|n| taken.insert(*n)).map(|n| row(n, true)).collect();
+        rows.extend(all().filter(|n| !taken.contains(n)).map(|n| row(n, false)));
+        rows
     };
-    // Without a choice, every field in the layer's order. A chosen one the layer has lost keeps
-    // its row, as it keeps its column.
-    // A set beside the list: a layer's fields can be many.
-    let mut taken = HashSet::new();
-    let mut chosen: Vec<&str> = fields
-        .iter()
-        .map(|name| table_field(ds, name).and_then(|i| all.get(i).copied()).unwrap_or(name))
-        .filter(|name| taken.insert(*name))
-        .collect();
-    if fields.is_empty() {
-        chosen.clone_from(&all);
-        taken.extend(all.iter().copied());
-    }
-    let mut rows: Vec<Row> = chosen.iter().map(|n| row(n, true)).collect();
-    rows.extend(all.iter().filter(|n| !taken.contains(*n)).map(|n| row(n, false)));
     let spec = Spec {
         title: tl!("Columns"),
         // By layout too, as element ids repeat.
@@ -81,8 +78,8 @@ pub(super) fn table_columns(app: &mut RustGisApp, ui: &mut Ui, layout: &Layout, 
         // An empty list would show every field.
         keep_one: true,
     };
-    let Some(pick) = checklist(ui, &spec, &rows, None) else { return };
-    let mut next = chosen;
+    let Some((pick, rows)) = checklist(ui, &spec, rows, None) else { return };
+    let mut next: Vec<&str> = rows.iter().filter(|r| r.ticked).map(|r| r.name.as_str()).collect();
     // The rows named `these` ticked (added after the others) or unticked.
     let mut tick = |these: &[usize], on: bool| {
         for r in these.iter().filter_map(|&i| rows.get(i)) {
@@ -102,7 +99,7 @@ pub(super) fn table_columns(app: &mut RustGisApp, ui: &mut Ui, layout: &Layout, 
         Pick::Reset => next.clear(),
     }
     // Every field in the layer's order is no choice: the table saves none.
-    if next == all {
+    if next.iter().copied().eq(all()) {
         next.clear();
     }
     let change = json!({"fields": next});

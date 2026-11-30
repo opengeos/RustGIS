@@ -69,11 +69,18 @@ fn folded(text: &str) -> String {
     text.chars().flat_map(char::to_lowercase).map(|c| if c == 'ς' { 'σ' } else { c }).collect()
 }
 
-/// The section: collapsible, its filter, Select All and Select None, the rows and Reset.
-pub(super) fn checklist(ui: &mut Ui, spec: &Spec<'_>, rows: &[Row], mut details: Option<Details<'_>>) -> Option<Pick> {
+/// The section: collapsible, its filter, Select All and Select None, the rows and Reset. `rows`
+/// is called only while it's open; what was asked for comes with the rows it was asked of.
+pub(super) fn checklist(
+    ui: &mut Ui,
+    spec: &Spec<'_>,
+    rows: impl FnOnce() -> Vec<Row>,
+    mut details: Option<Details<'_>>,
+) -> Option<(Pick, Vec<Row>)> {
     let mut pick = None;
     ui.add_space(4.0);
-    egui::CollapsingHeader::new(spec.title).id_salt(spec.id).default_open(spec.open).show(ui, |ui| {
+    let shown_rows = egui::CollapsingHeader::new(spec.title).id_salt(spec.id).default_open(spec.open).show(ui, |ui| {
+        let rows = rows();
         // The filter is the view's, not the project's: kept by egui, and read only while its box
         // shows, so a list grown short again hides nothing.
         let mut needle = String::new();
@@ -181,6 +188,53 @@ pub(super) fn checklist(ui: &mut Ui, spec: &Spec<'_>, rows: &[Row], mut details:
         {
             pick = Some(Pick::Reset);
         }
+        rows
     });
-    pick
+    pick.zip(shown_rows.body_returned)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use egui_kittest::kittest::Queryable;
+    use std::cell::Cell;
+    use std::rc::Rc;
+
+    /// A collapsed section builds no rows; opened, it does.
+    #[test]
+    fn a_collapsed_section_builds_no_rows() {
+        let built = Rc::new(Cell::new(0));
+        let count = built.clone();
+        let mut fonts = false;
+        let mut h = egui_kittest::Harness::new_ui(move |ui| {
+            if !fonts {
+                crate::theme::install_fonts(ui.ctx(), &[], None);
+                fonts = true;
+                return;
+            }
+            let spec = Spec {
+                title: "Rows",
+                id: egui::Id::unique("rows"),
+                open: false,
+                filter: "Filter",
+                no_match: "None",
+                tick: "Tick",
+                select_all: "All",
+                select_none: "None of them",
+                reset: None,
+                keep_one: false,
+            };
+            let rows = || {
+                count.set(count.get() + 1);
+                vec![Row { name: "a".into(), key: "a".into(), text: "a".into(), also: String::new(), ticked: true, movable: true }]
+            };
+            checklist(ui, &spec, rows, None);
+        });
+        h.run_steps(3);
+        assert_eq!(built.get(), 0);
+        h.get_by_label("Rows").click();
+        h.run_steps(10);
+        assert!(built.get() > 0);
+        assert!(h.query_by_label("a").is_some());
+    }
 }

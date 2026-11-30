@@ -83,18 +83,22 @@ pub(in crate::cmd::layout) fn table_fields(p: &Value) -> Result<Option<Vec<&str>
 }
 
 /// `names` as the fields of `ds` they name, spelled as it spells them: an error for one it hasn't,
-/// or one named twice. One it hasn't that the table already shows of this layer (`held`, spelled
-/// so) stays, as the table keeps a field the layer loses.
+/// or one named twice. A name the table already shows of this layer (`held`, spelled so) that no
+/// field is spelled as stays as it is, as the table keeps a field the layer loses and draws one
+/// added since under another case as lost too.
 pub(in crate::cmd::layout) fn table_columns(ds: &rustgis_data::Dataset, names: &[&str], held: &[String]) -> Result<Vec<String>, String> {
     let mut taken = std::collections::HashSet::new();
     names
         .iter()
         .map(|&name| {
-            let found = rustgis_map::layout::table_field(ds, name).and_then(|i| ds.fields.get(i));
-            let field = match found {
+            let exact = ds.fields.iter().find(|f| f.name == name);
+            let field = match exact {
                 Some(f) => f.name.as_str(),
                 None if held.iter().any(|h| h == name) => name,
-                None => return Err(format!("no field '{name}' in {}", ds.name)),
+                None => rustgis_map::layout::table_field(ds, name)
+                    .and_then(|i| ds.fields.get(i))
+                    .map(|f| f.name.as_str())
+                    .ok_or_else(|| format!("no field '{name}' in {}", ds.name))?,
             };
             if !taken.insert(field) {
                 return Err(format!("fields names '{field}' twice"));

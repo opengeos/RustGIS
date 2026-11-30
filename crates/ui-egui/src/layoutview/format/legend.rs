@@ -209,16 +209,18 @@ pub(super) fn legend_layers(
         // With none to list, still there to reset the legend's own order or the names left out.
         if !names.is_empty() || !layer_order.is_empty() || !kept.is_empty() {
             let left_out = |n: &str| exclude.iter().any(|x| x.eq_ignore_ascii_case(n));
-            let rows: Vec<Row> = names
-                .iter()
-                .map(|n| {
-                    // By the legend's own text for it, still naming its layer: to a screen reader,
-                    // the keyboard and among equal texts.
-                    let own = legend_text(&e.kind, n, None);
-                    let text = if own.is_empty() || own == *n { n.clone() } else { format!("{own} ({n})") };
-                    Row { name: n.clone(), key: n.to_ascii_lowercase(), text, also: own, ticked: !left_out(n), movable: true }
-                })
-                .collect();
+            let rows = || {
+                names
+                    .iter()
+                    .map(|n| {
+                        // By the legend's own text for it, still naming its layer: to a screen reader,
+                        // the keyboard and among equal texts.
+                        let own = legend_text(&e.kind, n, None);
+                        let text = if own.is_empty() || own == *n { n.clone() } else { format!("{own} ({n})") };
+                        Row { name: n.clone(), key: n.to_ascii_lowercase(), text, also: own, ticked: !left_out(n), movable: true }
+                    })
+                    .collect()
+            };
             let reset = !layer_order.is_empty() || !kept.is_empty();
             let spec = Spec {
                 title: tl!("Layers"),
@@ -295,7 +297,7 @@ pub(super) fn legend_layers(
                 }
                 json!({"exclude": next})
             };
-            change = checklist(ui, &spec, &rows, Some(details)).map(|pick| match pick {
+            change = checklist(ui, &spec, rows, Some(details)).map(|(pick, _)| match pick {
                 Pick::Tick(i, on) => exclude_with(&names.get(i).into_iter().collect::<Vec<_>>(), on),
                 Pick::Shown(shown, on) => exclude_with(&shown.iter().filter_map(|&i| names.get(i)).collect::<Vec<_>>(), on),
                 Pick::Swap(a, b) => {
