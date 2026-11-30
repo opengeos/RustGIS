@@ -598,7 +598,7 @@ fn draw_with(
                     Vec::new()
                 };
                 let reached = if rotated { &turned } else { &grid };
-                bands.first().map(|&b| Smoothed::new(generalize, r, &style.mask, b, full_turn_width(r), reached))
+                bands.first().map(|&b| Smoothed::new(generalize, r, &style.mask, b, full_turn_width(r), reached, threads))
             }
             _ => None,
         },
@@ -868,9 +868,22 @@ fn cells_reached(r: &Raster, grid: &[Option<(f64, f64)>], wrap_width: Option<i64
 }
 
 /// The most cells a generalised Shaded Relief (#3145) smooths for one draw, about 2000 × 2000 in
-/// view with the filter's reach (64 MiB while it works, 32 MiB kept for the draw): past that it
-/// smooths the mean heights of square blocks of cells, as few to a block as fit.
+/// view with the filter's reach (64 MiB while it works, its work space included, and 32 MiB kept
+/// for the draw): past that it smooths square blocks of cells, as few to a block as fit.
 const MAX_SMOOTH_CELLS: usize = 1 << 22;
+
+/// The most cells a generalised Shaded Relief reads for one draw's blocks (16 Mi cells, on the
+/// draw's threads): past that, a block is the mean of a regular sample of its cells, one every so
+/// many each way, rather than of them all.
+const MAX_SMOOTH_READS: usize = 1 << 24;
+
+/// How many cells a generalised relief's smoothing keeps and reads, at most (see
+/// [`MAX_SMOOTH_CELLS`] and [`MAX_SMOOTH_READS`]).
+#[derive(Clone, Copy)]
+struct SmoothLimits {
+    cells: usize,
+    reads: usize,
+}
 
 /// The widest Gaussian a generalised Shaded Relief smooths with, in the cells it smooths.
 const MAX_SIGMA_CELLS: f64 = 256.0;
@@ -941,9 +954,11 @@ fn box_passes(line: &mut [f64], radii: [usize; 3], buf: &mut Vec<f64>, tmp: &mut
 /// The heights a generalised Shaded Relief (#3145) lights, for one draw: over the cells the view
 /// reaches, and the filter's reach past them, the valid heights smoothed with a Gaussian of a
 /// size in metres (three box passes each way), no data left out (each height is the filter's
-/// weighted mean of the valid ones). With more cells than [`MAX_SMOOTH_CELLS`], or a Gaussian
-/// wider than [`MAX_SIGMA_CELLS`] cells, it smooths the mean heights of square blocks of them and
-/// reads between the blocks' centres.
+/// weighted mean of the valid ones). With more cells than [`MAX_SMOOTH_CELLS`] (its work space
+/// counted), or a Gaussian wider than [`MAX_SIGMA_CELLS`] cells, it smooths square blocks of cells
+/// and reads between the blocks' centres. A block is the mean height of its cells, or, past
+/// [`MAX_SMOOTH_READS`] cells, of a regular sample of them. Blocks sit on the grid, at multiples of
+/// their size, so where the view is doesn't move them.
 struct Smoothed {
     /// The first column and row of the cells it covers, and how many columns and rows of them.
     origin: (i64, i64),
@@ -957,11 +972,22 @@ struct Smoothed {
 }
 
 impl Smoothed {
-    fn new(metres: f64, r: &Raster, mask: &RasterMask, band: usize, wrap_width: Option<i64>, grid: &[Option<(f64, f64)>]) -> Smoothed {
-        Smoothed::within(metres, r, mask, band, wrap_width, grid, MAX_SMOOTH_CELLS)
+    fn new(
+        metres: f64,
+        r: &Raster,
+        mask: &RasterMask,
+        band: usize,
+        wrap_width: Option<i64>,
+        grid: &[Option<(f64, f64)>],
+        threads: usize,
+    ) -> Smoothed {
+        let limits = SmoothLimits { cells: MAX_SMOOTH_CELLS, reads: MAX_SMOOTH_READS };
+        Smoothed::within(metres, r, mask, band, wrap_width, grid, limits, threads)
     }
 
-    /// [`Smoothed::new`] in at most `max_cells` blocks.
+    /// [`Smoothed::new`] in at most `limits.cells` blocks, or their worth of work space, reading at
+    /// most about `limits.reads` cells, the rows read and filtered on `threads` threads.
+    #[expect(clippy::too_many_arguments, reason = "new's settings, and the limits and threads tests choose")]
     fn within(
         metres: f64,
         r: &Raster,
@@ -969,9 +995,10 @@ impl Smoothed {
         band: usize,
         wrap_width: Option<i64>,
         grid: &[Option<(f64, f64)>],
-        max_cells: usize,
+        limits: SmoothLimits,
+        threads: usize,
     ) -> Smoothed {
-        let (sy, max_cells) = (generalise_sigma(metres, r, 0.0).1, max_cells.max(1));
+        let (sy, max_cells, threads) = (generalise_sigma(metres, r, 0.0).1, limits.cells.max(1), threads.max(1));
         let mut step = 1i64;
         loop {
             // The filter's reach: along the rows, as far as it is widest, at the rows nearest a pole.
@@ -987,36 +1014,59 @@ impl Smoothed {
             }
             let reach_x = smoothing_reach(widest, step);
             let ((c0, c1), (r0, r1)) = cells_reached(r, grid, wrap_width, (reach_x, reach_y));
+            // On the grid's multiples of the block's size.
+            let (c0, r0) = (c0.div_euclid(step) * step, r0.div_euclid(step) * step);
             let span = ((c1 - c0).max(0), (r1 - r0).max(0));
             let (cols, rows) = ((span.0 + step - 1) / step, (span.1 + step - 1) / step);
-            let blocks = usize::try_from(cols.saturating_mul(rows)).unwrap_or(usize::MAX);
-            if blocks > max_cells {
-                step *= ((blocks as f64 / max_cells as f64).sqrt().ceil() as i64).max(2);
+            // In `f64`s: the blocks' sums and counts, and each thread's line and the passes' two
+            // copies of it, as long as the longest row or column with the boxes' reach either side.
+            let line = cols.max(rows).saturating_add(2 * (reach_x.max(reach_y) / step + 1));
+            let words = cols.saturating_mul(rows).saturating_mul(2).saturating_add(line.saturating_mul(3 * threads as i64 + 3));
+            let budget = 2 * max_cells as i64;
+            if words > budget {
+                step = ((step as f64 * (words as f64 / budget as f64).sqrt()).ceil() as i64).max(step + 1);
                 continue;
             }
-            // Each block's sum of valid heights and their count, then both smoothed alike.
+            let blocks = (cols * rows) as usize;
+            // Every `every`-th cell of a block each way, so as to read at most about the cap.
+            let per_block = (limits.reads.max(1) / blocks.max(1)).max(1) as f64;
+            let every = ((step as f64 / per_block.sqrt()).ceil() as i64).clamp(1, step);
+            // Each block's sum of the valid heights read and their count, then both smoothed alike.
             let (mut sums, mut counts) = (vec![0.0; blocks], vec![0.0; blocks]);
-            for j in 0..span.1 {
-                for i in 0..span.0 {
-                    if let Some(v) = value(r, mask, band, c0 + i, r0 + j, wrap_width) {
-                        let at = ((j / step) * cols + i / step) as usize;
-                        sums[at] += f64::from(v);
-                        counts[at] += 1.0;
+            let width = cols.max(1) as usize;
+            let band_rows = (rows.max(1) as usize).div_ceil(threads);
+            each_chunk(
+                threads,
+                sums.chunks_mut(band_rows * width).zip(counts.chunks_mut(band_rows * width)).enumerate(),
+                |(k, (sums, counts))| {
+                    let (mut buf, mut tmp) = (Vec::new(), Vec::new());
+                    for (n, (sums, counts)) in sums.chunks_mut(width).zip(counts.chunks_mut(width)).enumerate() {
+                        let j = (k * band_rows + n) as i64;
+                        let first = every / 2;
+                        for (i, (sum, count)) in sums.iter_mut().zip(counts.iter_mut()).enumerate() {
+                            let (bc, br) = (c0 + i as i64 * step, r0 + j * step);
+                            for row in (br + first..(br + step).min(r1)).step_by(every as usize) {
+                                for col in (bc + first..(bc + step).min(c1)).step_by(every as usize) {
+                                    if let Some(v) = value(r, mask, band, col, row, wrap_width) {
+                                        (*sum, *count) = (*sum + f64::from(v), *count + 1.0);
+                                    }
+                                }
+                            }
+                        }
+                        let radii = box_radii(sx((r0 + j * step) as f64 + step as f64 / 2.0) / step as f64);
+                        box_passes(sums, radii, &mut buf, &mut tmp);
+                        box_passes(counts, radii, &mut buf, &mut tmp);
                     }
-                }
-            }
+                },
+            );
             let (mut line, mut buf, mut tmp) = (Vec::new(), Vec::new(), Vec::new());
             for grid in [&mut sums, &mut counts] {
-                for (j, row) in grid.chunks_mut(cols.max(1) as usize).enumerate() {
-                    let centre = (r0 + j as i64 * step) as f64 + step as f64 / 2.0;
-                    box_passes(row, box_radii(sx(centre) / step as f64), &mut buf, &mut tmp);
-                }
-                for c in 0..cols as usize {
+                for c in 0..width {
                     line.clear();
-                    line.extend(grid.iter().skip(c).step_by(cols as usize).copied());
+                    line.extend(grid.iter().skip(c).step_by(width).copied());
                     box_passes(&mut line, box_radii(sy / step as f64), &mut buf, &mut tmp);
                     for (k, v) in line.iter().enumerate() {
-                        grid[k * cols as usize + c] = *v;
+                        grid[k * width + c] = *v;
                     }
                 }
             }
@@ -2495,15 +2545,15 @@ mod tests {
         let mask = RasterMask::default();
         for r in [
             valley_in_metres(),
-            gullied_valley(Crs::LonLat, GeoTransform { origin_x: -180.0, origin_y: 2.4, pixel_width: 5.625, pixel_height: -0.1 }),
+            gullied_valley(Crs::LonLat, GeoTransform { origin_x: -180.0, origin_y: 12.0, pixel_width: 5.625, pixel_height: -0.5 }),
         ] {
             let (cols, rows, wrap) = (i64::from(r.width), i64::from(r.height), full_turn_width(&r));
             let at = |c: i64, row: i64| Some((c as f64 + 0.5, row as f64 + 0.5));
             let all: Vec<_> = (0..cols * rows).map(|i| at(i % cols, i / cols)).collect();
             let west: Vec<_> = (0..rows).flat_map(|row| [at(0, row), at(1, row)]).collect();
             let metres = 3.0 * r.cell_size_ground_m().0;
-            let whole = Smoothed::new(metres, &r, &mask, 0, wrap, &all);
-            let part = Smoothed::new(metres, &r, &mask, 0, wrap, &west);
+            let whole = Smoothed::new(metres, &r, &mask, 0, wrap, &all, 1);
+            let part = Smoothed::new(metres, &r, &mask, 0, wrap, &west, 1);
             assert!(part.span.0 < cols + 2 * wrap.unwrap_or(0), "{:?}: a part", r.crs);
             for (c, row) in (0..rows).flat_map(|row| (0..2).map(move |c| (c, row))) {
                 let (a, b) = (whole.height((c, row), wrap), part.height((c, row), wrap));
@@ -2516,8 +2566,17 @@ mod tests {
                 assert!(a.zip(b).is_some_and(|(a, b)| (a - b).abs() < 1e-9), "the seam's other side: {a:?} {b:?}");
             }
             // In blocks of two cells or more, with the size of the Gaussian twice as wide.
-            let blocks = Smoothed::within(2.0 * metres, &r, &mask, 0, wrap, &all, (cols * rows / 3) as usize);
-            let fine = Smoothed::new(2.0 * metres, &r, &mask, 0, wrap, &all);
+            let blocks = Smoothed::within(
+                2.0 * metres,
+                &r,
+                &mask,
+                0,
+                wrap,
+                &all,
+                SmoothLimits { cells: (cols * rows / 3) as usize, reads: MAX_SMOOTH_READS },
+                1,
+            );
+            let fine = Smoothed::new(2.0 * metres, &r, &mask, 0, wrap, &all, 1);
             assert!(blocks.step >= 2 && blocks.heights.len() <= (cols * rows / 3) as usize, "{}", blocks.step);
             for (c, row) in (8..rows - 8).flat_map(|row| (8..cols - 8).map(move |c| (c, row))) {
                 let (a, b) = (fine.height((c, row), wrap).unwrap(), blocks.height((c, row), wrap).unwrap());
@@ -2563,7 +2622,7 @@ mod tests {
     fn a_generalisation_past_the_widest_kernel_is_smoothed_in_blocks() {
         let r = valley_in_metres();
         let all: Vec<_> = (0..64 * 48).map(|i| Some(((i % 64) as f64 + 0.5, (i / 64) as f64 + 0.5))).collect();
-        let at = |metres| Smoothed::new(metres, &r, &RasterMask::default(), 0, None, &all);
+        let at = |metres| Smoothed::new(metres, &r, &RasterMask::default(), 0, None, &all, 1);
         let (widest, past) = (at(MAX_SIGMA_CELLS * 30.0), at(30_000.0));
         assert_eq!(widest.step, 1);
         assert!(past.step >= 4, "{}", past.step);
@@ -2581,7 +2640,7 @@ mod tests {
         assert_eq!(wrap, Some(4));
         let metres = 2.5 * generalise_sigma(1.0, &r, 1.5).0.recip();
         let all: Vec<_> = (0..12).map(|i| Some(((i % 4) as f64 + 0.5, (i / 4) as f64 + 0.5))).collect();
-        let smoothed = Smoothed::new(metres, &r, &RasterMask::default(), 0, wrap, &all);
+        let smoothed = Smoothed::new(metres, &r, &RasterMask::default(), 0, wrap, &all, 1);
         // The three boxes' kernel, wrapped round the four columns.
         let mut kernel = vec![1.0];
         for rad in box_radii(2.5) {
@@ -2599,6 +2658,62 @@ mod tests {
                 kernel.iter().enumerate().map(|(k, w)| w * if (c + k as i64 - reach).rem_euclid(4) == 3 { 100.0 } else { 0.0 }).sum();
             let got = smoothed.height((c, 1), wrap).unwrap();
             assert!((got - want).abs() < 1e-9, "{c}: {got} {want}");
+        }
+    }
+
+    /// Past the cap on reads, a block is the mean of a regular sample of its cells: with a read a
+    /// block, its middle cell. Here the cells between the middles stand a kilometre up, and no
+    /// height comes near them; with reads to spare, every cell counts.
+    #[test]
+    fn past_the_cap_a_view_reads_one_cell_a_block() {
+        let gt = GeoTransform { origin_x: 0.0, origin_y: 60.0 * 30.0, pixel_width: 30.0, pixel_height: -30.0 };
+        let data = (0..60 * 60).map(|i| if i % 60 % 3 == 1 && i / 60 % 3 == 1 { 500.0 + (i % 60) as f32 } else { 1500.0 }).collect();
+        let r = Raster::new("middles", 60, 60, vec![data], gt, Crs::WebMercator, None, ColorHint::Gray, "Float32").unwrap();
+        let all: Vec<_> = (0..60 * 60).map(|i| Some(((i % 60) as f64 + 0.5, (i / 60) as f64 + 0.5))).collect();
+        let at = |reads| Smoothed::within(30.0, &r, &RasterMask::default(), 0, None, &all, SmoothLimits { cells: 500, reads }, 1);
+        let (sampled, every) = (at(400), at(3600));
+        assert_eq!((sampled.step, every.step), (3, 3));
+        for (c, row) in (0..60 * 60).map(|i| (i % 60, i / 60)) {
+            let h = sampled.height((c, row), None).unwrap();
+            assert!((500.0..=560.0).contains(&h), "{c}, {row}: {h}");
+            assert!(every.height((c, row), None).unwrap() > 1300.0, "{c}, {row}: every cell");
+        }
+    }
+
+    /// The filter's work space counts toward the cap too: a view one block wide and many tall
+    /// (each pass's line as long as the view) is smoothed in larger blocks.
+    #[test]
+    fn the_filters_lines_count_toward_the_cap() {
+        let gt = GeoTransform { origin_x: 0.0, origin_y: 4000.0 * 30.0, pixel_width: 30.0, pixel_height: -30.0 };
+        let r = Raster::new("tall", 2, 4000, vec![vec![100.0; 8000]], gt, Crs::WebMercator, None, ColorHint::Gray, "Float32").unwrap();
+        let all: Vec<_> = (0..8000).map(|i| Some(((i % 2) as f64 + 0.5, (i / 2) as f64 + 0.5))).collect();
+        let limits = SmoothLimits { cells: 8000, reads: MAX_SMOOTH_READS };
+        let smoothed = Smoothed::within(30.0, &r, &RasterMask::default(), 0, None, &all, limits, 1);
+        assert!(smoothed.step >= 2, "{}", smoothed.step);
+        assert!(smoothed.height((1, 2000), None).is_some_and(|h| (h - 100.0).abs() < 1e-9));
+    }
+
+    /// Blocks sit on the grid, not on the view: a part of the view far from the grid's edges is
+    /// smoothed in the same blocks as the whole, so its heights are the whole's. On any number of
+    /// threads, the same heights.
+    #[test]
+    fn blocks_are_the_grids_wherever_the_view_is() {
+        let (cols, rows) = (2400i64, 8i64);
+        let gt = GeoTransform { origin_x: 0.0, origin_y: rows as f64 * 30.0, pixel_width: 30.0, pixel_height: -30.0 };
+        let data = (0..cols * rows).map(|i| 500.0 + 40.0 * ((i % cols) as f32 * 0.05).sin() + (i / cols) as f32).collect();
+        let r = Raster::new("long", cols as u32, rows as u32, vec![data], gt, Crs::WebMercator, None, ColorHint::Gray, "Float32").unwrap();
+        let at = |c: i64, row: i64| Some((c as f64 + 0.5, row as f64 + 0.5));
+        let all: Vec<_> = (0..cols * rows).map(|i| at(i % cols, i / cols)).collect();
+        let part: Vec<_> = (0..rows).flat_map(|row| (1199..1203).map(move |c| at(c, row))).collect();
+        let mask = RasterMask::default();
+        let whole = Smoothed::new(9000.0, &r, &mask, 0, None, &all, 1);
+        let small = Smoothed::new(9000.0, &r, &mask, 0, None, &part, 1);
+        assert!(whole.step >= 2 && small.step == whole.step && small.origin.0 > 0, "{} {} {:?}", whole.step, small.step, small.origin);
+        let threads = Smoothed::new(9000.0, &r, &mask, 0, None, &all, 4);
+        for (c, row) in (0..rows).flat_map(|row| (1199..1203).map(move |c| (c, row))) {
+            let (a, b) = (whole.height((c, row), None).unwrap(), small.height((c, row), None).unwrap());
+            assert!((a - b).abs() < 1e-9, "{c}, {row}: {a} {b}");
+            assert_eq!(threads.height((c, row), None), Some(a), "{c}, {row}: threads");
         }
     }
 
