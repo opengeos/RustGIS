@@ -753,7 +753,8 @@ fn save_typed(app: &mut RustGisApp, shown: Option<(usize, u32)>) {
             ("unitLabel", ElementKind::ScaleBar { unit_label, .. }) => Some(unit_label.clone().unwrap_or_default()),
             _ => None,
         });
-        // A field with no value here (a section line's name, a grid's CRS) stays being typed.
+        // A field with no value here (a section line's name, a grid's CRS, a chart's automatic
+        // title) stays being typed.
         let Some(current) = current else { continue };
         let Some(text) = app.layout.typing.remove(&key) else { continue };
         if let Some(text) = format::send(app, key, &current, text) {
@@ -764,8 +765,10 @@ fn save_typed(app: &mut RustGisApp, shown: Option<(usize, u32)>) {
     }
 }
 
-/// Saves all text being typed, the field the Format pane shows included: for a command that
-/// draws the page before the pane runs this frame (the ribbon is drawn first).
+/// Saves the text being typed, the field the Format pane shows included, for a command that
+/// draws the page before the pane runs this frame (the ribbon is drawn first). A section line's
+/// name, a grid's CRS and a chart's automatic title have no value in [`save_typed`] and stay
+/// being typed.
 pub(crate) fn commit_drafts(app: &mut RustGisApp) {
     follow_project(app);
     save_typed(app, None);

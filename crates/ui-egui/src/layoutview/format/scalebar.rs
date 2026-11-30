@@ -156,7 +156,7 @@ pub(super) fn scale_bar_rows(
         let kept = egui::Id::unique(("scale_unit_label_kept", app.session.opened, li, layout.name.as_str(), id));
         // The label being typed is dropped, so the field losing its focus
         // doesn't write it back; hidden, it is the text kept.
-        let draft = app.layout.typing.remove(&(li, id, "unitLabel"));
+        let dropped = app.layout.typing.remove(&(li, id, "unitLabel"));
         if on {
             // Read, not taken: a show that is undone can be shown again.
             let typed = ui.ctx().data(|d| d.get_temp::<String>(kept)).filter(|t| !t.is_empty());
@@ -164,7 +164,7 @@ pub(super) fn scale_bar_rows(
         } else {
             // Every hide keeps the text hidden now, and forgets an older one
             // once the label is back to the abbreviation.
-            match draft.or_else(|| unit_label.clone()).filter(|t| !t.is_empty()) {
+            match dropped.or_else(|| unit_label.clone()).filter(|t| !t.is_empty()) {
                 Some(text) => {
                     ui.ctx().data_mut(|d| d.insert_temp(kept, text));
                 }
