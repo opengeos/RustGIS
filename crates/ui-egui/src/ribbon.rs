@@ -3336,7 +3336,7 @@ fn share_groups(app: &mut RustGisApp, ui: &mut Ui) {
         });
     });
     group(ui, "Layout", |ui| {
-        export_layout_button(ui, app, "Export\nLayout", "Export the open layout as PDF or PNG.");
+        export_layout_button(ui, app, "Export\nLayout", "Export the open layout as PDF, PNG or SVG.");
         big(
             ui,
             app,
@@ -3708,7 +3708,7 @@ fn layout_groups(app: &mut RustGisApp, ui: &mut Ui) {
         {}
     });
     group(ui, "Export", |ui| {
-        export_layout_button(ui, app, "Export", "Export the layout as PDF or PNG.");
+        export_layout_button(ui, app, "Export", "Export the layout as PDF, PNG or SVG.");
         big(ui, app, "print", "Print", "Print the layout.", "ui.printLayout", Value::Null, false, false);
         col(ui, |ui| {
             small(
@@ -3744,7 +3744,7 @@ fn export_layout_button(ui: &mut Ui, app: &mut RustGisApp, label: &str, desc: &s
         big(ui, app, "export", label, desc, "ui.exportLayout", Value::Null, false, false);
         return;
     }
-    big_form_menu(ui, app, "export", label, "Export the layout as PDF, PNG or SVG.", |ui, app| {
+    big_form_menu(ui, app, "export", label, desc, |ui, app| {
         ui.label(tl!("Resolution"));
         ui.horizontal(|ui| {
             for dpi in [96, 150, 300] {
