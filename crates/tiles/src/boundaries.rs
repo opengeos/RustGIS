@@ -51,6 +51,8 @@ fn catalogue_url(level: &str) -> String {
 /// Available countries at one level, with a unit count when the service supplies one.
 /// Reject the entire catalogue on any malformed country entry: skipping it would incorrectly
 /// mark that country's level unavailable. The caller offers unknown levels and explains why.
+/// A count that isn't a non-negative whole number (as a number, `26.0` included, or as text) is
+/// treated as absent: the level is still offered, without a count.
 pub fn parse_availability(bytes: &[u8]) -> Result<std::collections::BTreeMap<String, Option<u64>>, String> {
     let v: Value = serde_json::from_slice(bytes).map_err(|_| "the geoBoundaries list isn't JSON".to_string())?;
     v.as_array()
@@ -59,7 +61,11 @@ pub fn parse_availability(bytes: &[u8]) -> Result<std::collections::BTreeMap<Str
         .map(|entry| {
             let iso = country(entry.get("boundaryISO").and_then(Value::as_str).ok_or("missing country code")?)
                 .map_err(|_| "the geoBoundaries list has an invalid country code")?;
-            let count = entry.get("admUnitCount").and_then(|n| n.as_u64().or_else(|| n.as_str()?.parse().ok()));
+            let count = entry.get("admUnitCount").and_then(|n| {
+                n.as_u64()
+                    .or_else(|| n.as_f64().filter(|f| f.fract() == 0.0 && (0.0..=u64::MAX as f64).contains(f)).map(|f| f as u64))
+                    .or_else(|| n.as_str()?.parse().ok())
+            });
             Ok((iso, count))
         })
         .collect()
@@ -136,6 +142,14 @@ mod tests {
         assert_eq!(parsed.get("CHE"), Some(&Some(26)));
         assert_eq!(parsed.get("KEN"), Some(&None));
         assert!(!parsed.contains_key("NZL"));
+        // A whole number written as a float is a count; a negative or unreadable one is none,
+        // and the country is still listed.
+        let odd = br#"[{"boundaryISO":"CHE","admUnitCount":26.0},{"boundaryISO":"PER","admUnitCount":-3},{"boundaryISO":"KEN","admUnitCount":"x"},{"boundaryISO":"NZL","admUnitCount":2.5}]"#;
+        let parsed = parse_availability(odd).unwrap();
+        assert_eq!(parsed.get("CHE"), Some(&Some(26)));
+        assert_eq!(parsed.get("PER"), Some(&None));
+        assert_eq!(parsed.get("KEN"), Some(&None));
+        assert_eq!(parsed.get("NZL"), Some(&None));
         assert!(parse_availability(b"{}").is_err());
         assert!(parse_availability(br#"[{"boundaryName":"Peru"}]"#).is_err());
         assert!(parse_availability(br#"[{"boundaryISO":"?"}]"#).is_err());

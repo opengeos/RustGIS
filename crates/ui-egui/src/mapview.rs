@@ -1529,6 +1529,9 @@ fn main_view(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
         && interacting
         && !hold
         && !app.map.motion_dropped
+        // The frame that just came back was declined by the GPU: a new GPU job now would only be
+        // declined again and thrown away.
+        && !declined_now
         && (motion.is_some() || gpu_vector)
         // The scene on screen follows the camera while its successor is drawn.
         && (!gpu_vector || (cam_only && app.map.gpu_frame.as_ref().is_some_and(|f| !f.has_images && f.follows(&cam))))
@@ -2757,7 +2760,7 @@ fn selection_interact(app: &mut RustGisApp, ui: &Ui, resp: &egui::Response, rect
         }
         return;
     }
-    if tool == Tool::SelectRadius && resp.clicked() && !app.map.radius_text.trim().is_empty() {
+    if tool == Tool::SelectRadius && resp.clicked() && !resp.double_clicked() && !app.map.radius_text.trim().is_empty() {
         let result = (|| {
             let radius = crate::measure_units::parse_distance(&app.map.radius_text, app.ui.measurement_imperial)?;
             let Some(radius) = radius else {
@@ -4852,8 +4855,9 @@ fn view_tab_w(ui: &Ui, name: &str) -> f32 {
     crate::widgets::text_w(ui, name, regular(12.0)) + 46.0 + TAB_CLOSE_W
 }
 
-/// The next view tab's place in the row, `w` wide, below the strip's top margin.
-fn next_view_tab(ui: &mut Ui, w: f32) -> Rect {
+/// Takes the next view tab's room in the row, `w` wide, and returns its rectangle below the
+/// strip's top margin.
+fn alloc_view_tab(ui: &mut Ui, w: f32) -> Rect {
     let (r, _) = ui.allocate_exact_size(vec2(w, 30.0), Sense::hover());
     Rect::from_min_max(pos2(r.min.x, r.min.y + 4.0), r.max)
 }
@@ -4927,7 +4931,7 @@ fn view_tab_row(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens, follow: bool) -> 
     let mut close: Option<Deletion> = None;
     let mut map_tabs = Vec::with_capacity(names.len());
     for (i, n) in names.iter().enumerate() {
-        let tr = next_view_tab(ui, view_tab_w(ui, n));
+        let tr = alloc_view_tab(ui, view_tab_w(ui, n));
         let resp = ui.interact(tr, egui::Id::unique(("maptab", i)), crate::widgets::reorder_sense(ui, true));
         // Painted, so named for screen readers (and tests).
         resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, n));
@@ -4978,7 +4982,7 @@ fn view_tab_row(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens, follow: bool) -> 
     let layouts: Vec<String> = app.session.project.layouts.iter().map(|l| l.name.clone()).collect();
     let mut layout_tabs = Vec::with_capacity(layouts.len());
     for (i, n) in layouts.iter().enumerate() {
-        let tr = next_view_tab(ui, view_tab_w(ui, n));
+        let tr = alloc_view_tab(ui, view_tab_w(ui, n));
         let resp = ui.interact(tr, egui::Id::unique(("layouttab", i)), crate::widgets::reorder_sense(ui, true));
         resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, n));
         let dragging = drag_tab(ui, &resp, true, n);
@@ -5027,7 +5031,7 @@ fn view_tab_row(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens, follow: bool) -> 
     }
     // ModelBuilder, after the layouts.
     if let Some(n) = model_tab_name(app) {
-        let tr = next_view_tab(ui, view_tab_w(ui, &n));
+        let tr = alloc_view_tab(ui, view_tab_w(ui, &n));
         let resp = ui.interact(tr, egui::Id::unique("modeltab"), Sense::click());
         resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, &n));
         let is = app.mb.shown();
@@ -6659,6 +6663,20 @@ mod tests {
         assert_eq!(errors.len(), 1, "a command refusal must produce one error notice");
         assert!(errors[0].text.contains("select.byRadius"), "the notice names the refused command");
         assert!(selection_rows(&h).is_empty());
+    }
+
+    /// A double-click with a typed radius selects once: the second click of the pair is the
+    /// double-click, which the tool takes without selecting again.
+    #[test]
+    fn typed_radius_double_click_selects_once() {
+        let mut h = selection_harness();
+        h.state_mut().run("tool.set", json!({"tool":"selectRadius"})).unwrap();
+        h.state_mut().map.radius_text = "1000".into();
+        h.run();
+        let depth = h.state().session.undo_depth();
+        selection_click(&mut h, [0.5, 0.5]);
+        selection_click(&mut h, [0.5, 0.5]);
+        assert_eq!(h.state().session.undo_depth(), depth + 1, "one selection step for the pair");
     }
 
     /// A circle near a local projection's boundary has valid extrema but an invalid arc.

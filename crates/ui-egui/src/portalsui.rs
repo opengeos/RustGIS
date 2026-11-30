@@ -135,9 +135,7 @@ pub fn poll(app: &mut RustGisApp, ctx: &egui::Context) {
             app.ui.portals.countries_error = match r.and_then(|b| boundaries::parse_countries(&b)) {
                 Ok(c) if c.is_empty() => Some(tl!("geoBoundaries listed no countries: type a country's code").to_string()),
                 Ok(c) => {
-                    app.ui.portals.country_search =
-                        c.iter().map(|(iso, name)| (iso.clone(), (name.clone(), format!("{name} {iso}").to_lowercase()))).collect();
-                    app.ui.portals.countries = c;
+                    set_countries(&mut app.ui.portals, c);
                     None
                 }
                 Err(e) => Some(crate::i18n::fmt("The country list couldn't be read ({e}): type a country's code", &[("e", &e)])),
@@ -290,12 +288,7 @@ pub fn boundaries(app: &mut RustGisApp, ui: &mut egui::Ui) {
                         .labelled_by(input_label.id);
                     let needle = st.country_filter.trim().to_lowercase();
                     for (iso, name) in &st.countries {
-                        let cached = st.country_search.get(iso).filter(|(original, _)| original == name);
-                        let matches = cached.map_or_else(
-                            || format!("{name} {iso}").to_lowercase().contains(&needle),
-                            |(_, search)| search.contains(&needle),
-                        );
-                        if !matches {
+                        if !country_matches(st, iso, name, &needle) {
                             continue;
                         }
                         if ui.selectable_value(&mut st.country, iso.clone(), format!("{name} ({iso})")).clicked() {
@@ -376,6 +369,34 @@ pub fn boundaries(app: &mut RustGisApp, ui: &mut egui::Ui) {
     status(app, ui);
 }
 
+/// Takes geoBoundaries' country list, with each country's search text made once.
+///
+/// Args:
+///     st: The dialog's state.
+///     countries: Each country's code and name.
+fn set_countries(st: &mut State, countries: Vec<(String, String)>) {
+    st.country_search = countries.iter().map(|(iso, name)| (iso.clone(), (name.clone(), format!("{name} {iso}").to_lowercase()))).collect();
+    st.countries = countries;
+}
+
+/// Whether the country `iso` named `name` matches the search `needle` (lower case): by the text
+/// cached for it while its name is still the one received, else made now.
+///
+/// Args:
+///     st: The dialog's state.
+///     iso: The country's code.
+///     name: The country's name as listed.
+///     needle: The search typed, in lower case.
+///
+/// Returns:
+///     True when the name or code holds the search.
+fn country_matches(st: &State, iso: &str, name: &str, needle: &str) -> bool {
+    match st.country_search.get(iso).filter(|(original, _)| original == name) {
+        Some((_, search)) => search.contains(needle),
+        None => format!("{name} {iso}").to_lowercase().contains(needle),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -407,7 +428,7 @@ mod tests {
         assert!(h.get_by_label("ADM3 — third-level divisions").accesskit_node().is_disabled());
         h.get_by_label("ADM1 — 26 units").click();
         h.run();
-        h.state_mut().ui.portals.countries = vec![("PER".into(), "Peru".into()), ("POL".into(), "Poland".into())];
+        set_countries(&mut h.state_mut().ui.portals, vec![("PER".into(), "Peru".into()), ("POL".into(), "Poland".into())]);
         h.step();
         h.get_by_label("Country").click();
         h.run();
@@ -421,6 +442,21 @@ mod tests {
         h.run();
         assert_eq!(h.state().ui.portals.country, "POL");
         assert!(h.get_by_label("Add").accesskit_node().is_disabled());
+    }
+
+    /// The country filter reads the search text cached with the list, and makes it anew for a
+    /// name changed since.
+    #[test]
+    fn the_country_filter_reads_the_cached_search_text() {
+        let mut st = State::default();
+        set_countries(&mut st, vec![("PER".into(), "Peru".into()), ("POL".into(), "Poland".into())]);
+        assert!(country_matches(&st, "PER", "Peru", "per"));
+        assert!(!country_matches(&st, "POL", "Poland", "per"));
+        assert!(country_matches(&st, "POL", "Poland", "pol"));
+        // A name changed without the cache: the cached text is for the old name, so not read.
+        st.countries[1].1 = "Polska".into();
+        assert!(country_matches(&st, "POL", "Polska", "polska"));
+        assert!(!country_matches(&st, "POL", "Polska", "poland"));
     }
 
     /// Availability lands even with no dialog open and a failed level never disables choices.
