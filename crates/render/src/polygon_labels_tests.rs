@@ -997,3 +997,16 @@ fn a_lock_round_a_polygon_holds_once_the_polygon_leaves_the_view() {
     let after = at(&moved, one(&mut m, &moved));
     assert!((after.x - before.x).abs() < 2e-3 && (after.y - before.y).abs() < 2e-3, "{before:?} {after:?}");
 }
+
+/// One label's rings are thinned once whole, and once more cut to the view when its label point is
+/// out of it: for the search inside and the box round it alike.
+#[test]
+fn a_polygon_labels_rings_are_thinned_once_whole_and_once_cut_to_the_view() {
+    for (rings, v, most) in [(small(), view(), 1), (small(), view_at(0.3643, 0.0), 2), (big()[0].clone(), east(), 2)] {
+        let (mut m, _) = islet(rings, true);
+        area_labels::THINNED.with(|n| n.set(0));
+        render(&mut m, &v).unwrap();
+        let thinned = area_labels::THINNED.with(std::cell::Cell::get);
+        assert!((1..=most).contains(&thinned), "{thinned} of at most {most}, at {:?}", v.camera.center);
+    }
+}

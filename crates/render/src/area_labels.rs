@@ -405,6 +405,8 @@ pub(super) fn shown_rings(
     shown: Option<&super::View>,
     clip: bool,
 ) -> Option<Vec<Vec<(f32, f32)>>> {
+    #[cfg(test)]
+    THINNED.with(|n| n.set(n.get() + 1));
     let mut rings = screen_rings(ctx, std::slice::from_ref(g.label_part()?))?;
     let here = ctx.view;
     // Cut to the frame before a tilted view is projected to: a vertex far outside the frame may be
@@ -453,6 +455,8 @@ fn clipped(rings: &[Vec<(f32, f32)>], view: &super::View) -> Option<Vec<Vec<(f32
 thread_local! {
     /// The [`pole`] searches made on this thread.
     pub(super) static SEARCHES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// The times [`shown_rings`] thinned a label's rings on this thread.
+    pub(super) static THINNED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// [`glyphs`]' characters `advances` wide and `height` tall, as [`Line::curved`] takes them.
