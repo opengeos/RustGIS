@@ -648,7 +648,9 @@ fn refusal_status(e: &str) -> Option<u16> {
 
 /// Whether `bytes` are an OWS or WFS 1.0 exception report (not GML, which a server ignoring the
 /// JSON output format would send): told by the name of its root element, past a byte order mark,
-/// white space, the XML declaration, comments and a DOCTYPE, within its first 64 KB.
+/// white space, the XML declaration, comments and a DOCTYPE, within its first 64 KB. A scan of the
+/// prolog rather than the XML parser: the answer may be a large feature collection, which this
+/// looks at without parsing it whole.
 pub(crate) fn is_exception_report(bytes: &[u8]) -> bool {
     let head = String::from_utf8_lossy(bytes.get(..64 << 10).unwrap_or(bytes));
     let mut rest = head.trim_start_matches('\u{feff}').trim_start();
