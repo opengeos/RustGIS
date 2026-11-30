@@ -394,7 +394,7 @@ pub(in crate::cmd::layout) fn add_element(s: &mut Session, p: &Value) -> CmdResu
     }
     // A family is a text's: refused elsewhere, as a legend's left-out layers are, so a script
     // doesn't take it as applied.
-    if !matches!(kind, "text" | "dynamicText") && gives_font(p) {
+    if !matches!(kind, "text" | "dynamicText" | "northArrow") && gives_font(p) {
         return Err(ONLY_TEXT_FONT.into());
     }
     if kind != "rectangle" && p.get("radius").is_some_and(|v| !v.is_null()) {
@@ -798,6 +798,10 @@ pub(in crate::cmd::layout) fn add_element(s: &mut Session, p: &Value) -> CmdResu
         ElementKind::Text { font, font_name, bold, italic, .. } => {
             font_warning(*font, font_name.as_deref(), p.get("fallback").is_some_and(|v| !v.is_null()), (*bold, *italic))
         }
+        // Its `N` is bold; a call that gives no font is told nothing.
+        ElementKind::NorthArrow { font, font_name, .. } if gives_font(p) => {
+            font_warning(*font, font_name.as_deref(), p.get("fallback").is_some_and(|v| !v.is_null()), (true, false))
+        }
         _ => None,
     };
     // A colorbar with nothing to show says why, as a notice the app shows.
@@ -1103,7 +1107,8 @@ pub fn add_element_reads_frame(kind: &str) -> bool {
 }
 
 /// Keys read by `layout.addElement` for a north arrow (#3074).
-const ADD_NORTH_ARROW_KEYS: &[&str] = &["layout", "kind", "frame", "x", "y", "w", "h", "background", "style", "fill", "outline"];
+const ADD_NORTH_ARROW_KEYS: &[&str] =
+    &["layout", "kind", "frame", "x", "y", "w", "h", "background", "style", "fill", "outline", "font", "fallback"];
 
 /// Keys read by `layout.addElement` for a scale bar (#3074).
 const ADD_SCALE_BAR_KEYS: &[&str] = &[
