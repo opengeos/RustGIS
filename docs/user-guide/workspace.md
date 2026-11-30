@@ -134,7 +134,7 @@ lists the newest 200 that match and says how many there are; type part of a comm
 `export`) to filter, or tick **Failed only**.
 
 A right-click on an entry offers **Copy Parameters** and **Copy Command**, the entry as a line for
-the Script pane (`layer.buffer {"distance":10}`; undo and redo as themselves). A script run offers
+the Script pane (`gp.run {"tool":"buffer","params":{"input":"Cities","distance":10}}`; undo and redo as themselves). A script run offers
 **Copy Script** and **Open in Script Pane** instead, which puts the script in the Script pane in
 place of its own (Ctrl+Z, ⌘+Z on a Mac, brings that back; not while the pane runs one). Where the
 log cut an entry's parameters short or took secrets out of them, copying its command or its
@@ -351,7 +351,8 @@ Each layer keeps its look:
   middle), turned with the line, their markers' offsets and angles kept; font markers as
   characters of their font, on points and along lines; raster image and SVG markers as
   [image markers](cartography.md#symbology) of their PNG, JPEG or SVG (embedded in the file, or a
-  file of their own, relative to the project's folder or, in a style, to the style's), on points
+  file of their own, relative to the project's folder or, in a style, to the style's; an SVG in its
+  layer's fill, outline and outline width where it takes them, as `param(fill)`), on points
   (anchored where QGIS anchors them) and along lines; a marker symbol of several layers, or one
   shifted, turned or anchored off its centre, as a point's marks; a marker angle taken from a
   field (`"field"` or `- "field"`) as the layer's rotation field; a fill symbol of several layers
@@ -438,7 +439,9 @@ approximated (vector tile styles, text matched ignoring letter case, a memory la
 raster image and SVG markers whose image RustGIS can't use as circles (one at a web address, which it
 doesn't fetch, on a network share (`\\host\share`, `file://host/share`), a relative name with `://` in it, or kept inside a `.qgz`; one a field or an expression gives, which RustGIS doesn't evaluate; a file that doesn't open or isn't a PNG, JPEG or SVG; one past
 2 MiB of base64, 2048 × 2048 pixels or as much to draw, an SVG with filters, text, images, animation or links to other files, the images it keeps or the pixels or memory of marker images it decodes
-until it restarts; an SVG whose colours the style sets; an SVG of QGIS's own library, which RustGIS doesn't bring), image markers of a fixed aspect ratio in their image's own,
+until it restarts; an SVG of QGIS's own library, which RustGIS doesn't bring),
+custom parameters a style gives an SVG marker left unapplied, an SVG marker in its layer's colours
+as a circle when a field or an expression sets its colours or outline width, image markers of a fixed aspect ratio in their image's own,
 see-through ones opaque and those anchored off their centre along lines centred,
 dashed polygon outlines solid, label halos with sharp corners drawn round and blended ones drawn
 over the map, label backgrounds of other shapes drawn as rectangles, label distances from lines
@@ -525,17 +528,23 @@ to open it in the editor. If saved preferences are unreadable or exceed the supp
 original value is preserved and edits apply only to the current session. **Reset All** explicitly
 replaces the saved shortcuts with the defaults.
 
+The macOS native menu keeps some keys, such as ⌘Q. Its forwarded ⌘A remains available for
+Select All, but cannot be assigned to another command.
+
 Use **Import…** and **Export…** in the editor to back up shortcuts or share them between desktop,
-macOS and browser sessions. Export writes `rustgis-shortcuts.json`, containing only differences
-from the current defaults. `Mod` means Ctrl, or ⌘ on macOS, so the same file works across platforms.
+macOS and browser sessions. Export writes `rustgis-shortcuts.json`, containing only differences from
+the current defaults. `Mod` means Ctrl, or ⌘ on macOS, so the same file works across platforms.
 Import merges with your current shortcuts: review the counts of bindings, conflicts and unknown
-commands, then choose **Import** or **Cancel**. The file wins on conflicting keys; unrelated
-bindings stay unchanged. Unknown command ids are retained and become usable when their plugin is
-installed. Import only files you trust: pressing an imported key runs its command with the supplied
-parameters, which can include file writes or preference changes. Inspect shared JSON before importing.
-Invalid files are rejected without changing shortcuts. Files are limited to 100,100
-bytes (including version metadata) and 1,000 records. Merged preference data must fit 100,000 bytes. If saved preferences
-are unreadable, use **Reset All** before importing so they are not silently overwritten.
+commands, plus any skipped native menu bindings and their keys, then choose **Import** or
+**Cancel**. Bindings that conflict with native menu keys are left out, preserving current bindings
+on those keys; the preview and confirmation report their count and keys. The file wins on other
+conflicting keys; unrelated bindings stay unchanged. Unknown command ids are retained and become
+usable when their plugin is installed. Import only files you trust: pressing an imported key runs
+its command with the supplied parameters, which can include file writes or preference changes.
+Inspect shared JSON before importing. Invalid files are rejected without changing shortcuts. Files
+are limited to 100,100 bytes (including version metadata) and 1,000 records. Merged preference data
+must fit 100,000 bytes. If saved preferences are unreadable, use **Reset All** before importing so
+they are not silently overwritten.
 
 The version 1 file format is:
 

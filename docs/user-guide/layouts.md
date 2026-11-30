@@ -39,14 +39,18 @@ Layouts open as tabs next to the maps; while one is open, its groups lead the Pu
     thesis (160 × 225 or 160 × 110 mm): the map edge to edge with a line of its projection and
     datum under it, at 7 pt. A figure's title and sources belong in its caption, so they are
     left out, and the result says so.
-  - **Step by step**: **Publication Layout Wizard…**, at the end of the same menu, asks for the size
+  - **Step by step**: **Layout Wizard…**, first in Home › New Layout and on Publish › New,
+    asks for the size
     (a sheet turned Auto, Portrait or Landscape, or a figure), the map extent and the layout's name,
     the style (each beside an outline of where its title, map and footer go, and its column or panel
     if it has one, with the accent colour picked, or else its own, where the sheet takes it, which
     Classic's doesn't; a click on the outline picks the style), the elements, the placement, the
     texts (title, the active map's name until one is typed; subtitle, note and credit line, or none;
-    an Editorial sheet's column heading), the sources and reference (each one per line, with its
-    heading; the reference can be left out) and the accent colour, then shows what was picked;
+    an Editorial sheet's column heading; an Edge sheet's kicker; the headline figures of an Edge or
+    Panel sheet, up to three, each a value and its label), the sources and reference (each one per
+    line, with its heading; the reference can be left out) and the accent colour, with an Edge
+    sheet's paper (the texts' colour follows it as the sheet is made, which Page Color afterwards
+    doesn't change), then shows what was picked;
     **Create** makes the layout as the menu does. **Insert Statistic**, on the texts and sources
     steps, adds a layer figure of the active map to the field the cursor was last in there (the note
     or the sources, where it was in none). The map extent is the view, the features one layer shows
@@ -54,16 +58,27 @@ Layouts open as tabs next to the maps; while one is open, its groups lead the Pu
     line is widened to 0.01°, and what lies past ±180° or ±90° is left out of the frame; an area
     with nothing to frame, one gone by Create, or one picked before the map or the project was
     switched or the map renamed, is said and nothing is made); without a name the layout is
-    `Publication`; the review says when a layout has that name, so the new one is numbered. The
+    `Publication`; the review says when a layout has that name, so the new one is numbered. It can
+    also be **Coordinates**: West, East, South and North as longitude and latitude (WGS 84)
+    in decimal degrees, whatever the map's projection, filled from the view
+    when first picked, West less than East and South less than North. They are asked as the sheet
+    is made (the frame's properties don't take them afterwards, and what the sheet derives from
+    the area stays as made); an area crossing ±180° isn't taken (a view that crosses it is cut
+    there, as with View), and the choice is off for a map on the globe. The
     **elements** are what is drawn around the map: the locator (the default, named as what it will
-    be, a globe, an inset or none), the north arrow (auto, always or none), the legend or not, which
-    can be set always on a box and to list the context layers, the colorbar and the scale bar or
-    not, whether the map may be veiled for the legend's room, and the decimal mark; a choice the
-    sheet can't use is off and isn't sent. The **placement** is the arrangement (below): `best`, the
-    favourite, one by name or one saved, or **Custom**, a corner for each surround (a corner another
-    has swaps the two; on Panel, Editorial and Modular only the north arrow and scale bar take one,
-    the locator and legend sitting in the column; a surround left out in the elements takes none, as
-    a figure's locator unless asked for); a chosen one can be made the favourite, once the layout is
+    be, a globe, an inset, both or none), the north arrow (auto, always or none) and its style, the
+    legend or not and its title, the colorbar, the scale bar with its units and style, and the frame
+    grid or not (without it the default reference leaves the graticule out; the map's own graticule
+    is still drawn when on). **Advanced**, closed at first, holds the finer settings, its header
+    counting those changed: the legend always on a box, its context layers listed, its columns
+    (Auto, or 1 to 6) and the layers ticked to be left out of it (every layer of that name, in a
+    list that scrolls), whether the map may be veiled for the legend's room, and the decimal mark. A
+    choice the sheet can't use is off and isn't sent. The
+    **placement** is the arrangement (below): `best`, the favourite, one by name or one saved, or
+    **Custom**, a corner for each surround (a corner another has swaps the two; on Panel, Editorial
+    and Modular only the north arrow and scale bar take one, the locator and legend sitting in the
+    column; a surround left out in the elements takes none, as a figure's locator unless asked for);
+    a chosen one can be made the favourite, once the layout is
     made. A saved one removed after it was picked is said at Create and nothing is made. A figure
     goes from its size to its map, its elements, its placement, its reference (each line typed; with
     no heading, and it can be left out) and the review, as it takes no style, accent or other text.
@@ -75,7 +90,12 @@ Layouts open as tabs next to the maps; while one is open, its groups lead the Pu
   - **The map**: the `extent` given (or the view) fitted north-up, without tilt, at a round scale,
     two significant figures, rounded up so it still fits within the strips the graticule's labels
     take inside the frame. A graticule's step follows the extent (2° for a state, 15′ for a city),
-    with labels on every edge of a sheet.
+    with labels on every edge of a sheet. With `crs`, the map's own coordinate system
+    (`"crs": "EPSG:32633"` on a map in it), `extent` is a rectangle in that system's units, and the
+    frame fits the rectangle itself rather than the box in degrees around it, which is larger where
+    the projection curves. Any other system is refused, as are the globe, world projections other
+    than Web Mercator, local views, another body's map and a rectangle more than twice the Earth's
+    circumference across.
     The north arrow, the legend (sized to what it lists), the scale bar with the numeric scale
     under it (in a box the size of the bar) and the locator sit in the frame's corners, clear of
     the graticule's labels. The **arrangement** says which corner is each one's. `classic` (the default favourite) puts the
@@ -198,8 +218,9 @@ Layouts open as tabs next to the maps; while one is open, its groups lead the Pu
     font (the title and headings bold, as drawn) and wrapped to their box, so none runs past it,
     and each box grows to hold them. `{projection}`, `{datum}` and
     `{grid}` are filled from the map when the layout is made. `{date}` and the other dynamic text
-    tokens stay live. The reference defaults to the projection, datum and graticule, and the
-    authorship to "Made with RustGIS · {date}" (`"author": ""` leaves it out). `headings` renames the two columns.
+    tokens stay live. The reference defaults to the projection, datum and graticule (the
+    projection and datum alone with `"grid": "none"`), and the authorship to
+    "Made with RustGIS · {date}" (`"author": ""` leaves it out). `headings` renames the two columns.
   - **The locator** (at the frame's top left unless the data is there): `"locator": "globe"` (a
     sheet's default) adds a separate globe map with simplified copies of the map's visible polygon
     layers held in the project. Streamed layers, rasters, points, lines and labels are left out.
@@ -214,8 +235,11 @@ Layouts open as tabs next to the maps; while one is open, its groups lead the Pu
     It uses the map's basemap, not its web tiles, in a round frame, the globe
     nearly filling it and the area outlined in red; `"inset"` shows the surrounding region (about
     four times the area across) on the map itself, outlined the same way; `"none"` (a figure's
-    default) leaves it out. The legend stops short of it; a frame with no room for a legend beside
-    it leaves the legend out, with a warning. Undo takes the globe's map away with the layout; a
+    default) leaves it out. `["inset", "globe"]` draws both side by side in the locator's corner
+    (or at the top of a style's column, sharing its width): the inset outlines the area, and the
+    globe outlines the inset. Their order in the list changes nothing, and the answer's `locator`
+    names both maps, the inset's first. The legend stops short of the locator; a frame with no room
+    for a legend beside it leaves the legend out, with a warning. Undo takes the globe's map away with the layout; a
     globe map no layout shows any more (its layout deleted) is replaced by the next sheet's rather
     than left beside it, which a warning says.
   - **The style** (`"style"`, on any sheet, portrait or landscape): `"classic"` (the default) sets
@@ -234,10 +258,14 @@ Layouts open as tabs next to the maps; while one is open, its groups lead the Pu
     one the texts are light), `"kicker"` (a short line in spaced capitals over the title) and
     `"figures"` (up to three `{"value", "label"}`, the label optional, in columns of one width
     under the map, the value large and bold; a value or label may hold layer statistics such as
-    `{count:Cities}`); other styles and figures refuse the three. Its graticule labels sit at the
-    page's side edges, so a printer with no bleed may clip them. `"accent"` (`#RRGGBB`) colours the
+    `{count:Cities}`). A panel sheet takes `"figures"` too, stacked in its panel under the title
+    and subtitle, over the locator and the legend; it refuses `"paper"` and `"kicker"`, and the
+    other styles and figures refuse all three. An edge sheet's graticule labels sit at the page's side
+    edges, so a printer with no bleed may clip them. `"accent"` (`#RRGGBB`) colours the
     band, the panel's tint, the headings and rules, a poster's page and an edge sheet's kicker (a
-    deep brown, green or blue by default, a brick red on an edge sheet).
+    deep brown, green or blue by default, a brick red on an edge sheet). Where the accent would be
+    hard to read on an edge sheet's paper (under 4.5:1 contrast), the kicker takes it lightened or
+    darkened toward the texts' colour, as the sheet is made.
     A figure leaves the style to its caption. In the menu, each sheet opens a list of the seven
     styles, each saying what it looks like, in its default accent (`"accent"` in the command
     picks another).
@@ -321,6 +349,34 @@ Layouts open as tabs next to the maps; while one is open, its groups lead the Pu
   (the name defaults to the first free letter, the place to the frame's centre), then
   `layout.update={"element":1,"section":{"name":"A","at":[-44.7,-22.4],"color":"#1F5C84"}}`
   (`"newName"` renames it, and `"remove": true` removes it).
+- **Profiles**: **Profile** in *Publish › Map Surrounds* draws, beside a frame, the profile of a
+  raster along one of its section lines (#2863): under or over the frame for a horizontal line,
+  right or left of it for a vertical one. It is lined up with the map: each sample is read at its
+  point of the line on the page, taken back through the frame's projection to the ground, so each
+  point of the curve is straight across from the place it comes from, whatever the projection or
+  the frame's bearing. That line is neither a parallel nor a straight line between the longitudes
+  and latitudes of its ends, which `profile.create` follows: on a map in UTM 37 km wide the two
+  part by metres. The profile takes the frame's side along its length, and keeps to it when the
+  frame is moved or resized; dragged, it moves away from the frame or nearer, and resized, it grows
+  thicker or thinner. It reads one band of any georeferenced raster held whole (not one read in
+  place, such as a web address's cloud-optimised GeoTIFF, which gives only the overview the view
+  draws), bilinearly, a sample a cell up to 10,000, nothing smoothed; where the raster has no data
+  the curve breaks. Read bilinearly, a raster of classes (land cover, soil types) gives values
+  between its codes, so it makes no curve worth reading: a profile is for a measured surface.
+  The curve can be filled under it in one colour; its value axis has round numbers on guide lines
+  (or the **min** and **max** given, so that two profiles share a scale), with a unit after them;
+  its distance axis counts along the ground from the line's A end in the units a scale bar takes;
+  and the section's names stand at its ends. A tilted frame or one on the globe takes no profile
+  (a line straight on the page there isn't a section of the ground), nor does a section line
+  running the other way: the profile draws its placeholder, and the layout view, its command and
+  exports say why. It follows its section line and layer when they are renamed, and goes with its
+  frame. From a command:
+  `layout.addElement={"kind":"profile","frame":1,"section":"A","layer":"DEM","side":"bottom","unit":"m"}`
+  (the section defaults to the frame's first, the layer to the top raster shown that it can read,
+  passing over one read in place, the title to the layer's name; `"band"`, `"gap"`, `"thickness"`,
+  `"lineColor"`, `"lineWidth"`, `"fill"` (null for none), `"min"`, `"max"`, `"units"`, `"guides"`
+  and `"color"`, its ink, are its options). `layout.update` changes them, the frame aside:
+  `layout.update={"element":7,"section":"B","thickness":40,"min":null}`.
 - **Measured grids**: a grid's **Type** is a **Graticule** (latitudes and longitudes, as above)
   or a **Measured grid**, as ArcGIS Pro has them: eastings and northings in a projected coordinate
   system, for maps read with UTM or national grid coordinates (a hiking map at 1:25,000 with a
@@ -430,10 +486,10 @@ Layouts open as tabs next to the maps; while one is open, its groups lead the Pu
     short fills each column in turn and leaves out the last rows (a **Fit**, below, can change
     that).
     A legend says when its box loses rows or closes its columns up when it is given `"columns"`,
-    `"textSize"` (`null` included), `"showNoData"`, `"labels"`, `"classLabels"`, `"fit"` or `"showLayerNames"`, and,
-    in columns, at a text size of its own or with a fit, when its box or what it lists changes. A
-    legend in one column at the default size and with no fit is told so only when given one of
-    those. A manual legend is checked when it is added or changed, as it always has been, not again
+    `"textSize"` (`null` included), `"showNoData"`, `"labels"`, `"classLabels"`, `"fit"`, `"showLayerNames"`, `"showCounts"`, `"subtitle"` or `"sizes"`, and,
+    in columns, at a text size of its own or with a fit, when its box, the order of its layers or
+    what it lists changes. A legend in one column at the default size and with no fit is told so
+    only when given one of those. A manual legend is checked when it is added or changed, as it always has been, not again
     when the map's layers change later. A legend with a fit is checked then too, and again by every
     export, which says, in the same words, when its fit no longer makes it fit (a layer added to the
     map, the frame's scale changed); the drawing itself fits again on every draw, as below.
@@ -452,10 +508,34 @@ Layouts open as tabs next to the maps; while one is open, its groups lead the Pu
     the layout view and every export, and it fits itself again on every draw, so when the map's
     layers change it follows them. A legend that can't fit even at 4 points or in the most columns
     its box takes says so, naming what it tried; one that fits says nothing.
+  - **Subtitle** (`"subtitle"`, none by default; up to 200 characters): one line under the title,
+    not bold, at the rows' text size and in the legend's ink; without a title it is the first
+    line. The rows start under it, so a box holds one row less, which the fit and its warnings
+    count; a fit shrinks the rows, not the subtitle. Like the title, a line wider than the box
+    runs past it. `""` takes it away.
+  - **Sizes** (`"sizes"`, set with a command): how the legend draws the rows that show a point
+    layer's marker sizes, those of Proportional Symbols and those a layer sized by a field lists
+    after its classes. `"rows"`, the default, gives each its own row. `"nested"` draws a layer's
+    as one block: the markers one inside another, the largest first, on a common base, each with a
+    thin line from its top to its value. A marker that shows and has no
+    outline (each such mark of a stack of markers) gets a thin one in the legend's ink. The markers
+    keep the size the map draws them at, and the block is never split between columns. Class rows
+    stay as rows.
   - **Layer names** (`"showLayerNames"`, on by default): off, the name over each layer's classes,
     and over a web layer's legend picture, is left off. A layer drawn in one symbol keeps its name
     beside its swatch, since that is what labels it; classes that carry no label of their own
     (some raster classes) are then drawn as bare swatches.
+  - **Feature counts** (`"showCounts"`, off by default): on, each class row, and the row of a
+    layer drawn in one symbol, ends in the number of features it stands for, such as
+    `Highway (12)`: those the layer's definition query, display filters and time window keep (the
+    page's in a map series), wherever the frame looks. A class with none shows `(0)` where every
+    class is listed. A layer read in place from a Shapefile, GeoPackage, FlatGeobuf or GeoParquet
+    file on this computer is counted by reading the whole file each time the page is drawn; with
+    the classes limited to what the frame draws, it then lists those of the whole file. Rasters,
+    web layers, size and diagram rows, layers read from a database, over the web or a view at a
+    time from other files, and Unique Values by an expression over too many features and classes
+    show no number.
+    A project with such a legend can't be opened by an older RustGIS.
   - **In scripts and files**: scripts set `"fit": "adjustSize"` and `"showLayerNames": false` on
     `layout.addElement` and `layout.update` (a scale bar's `fit` takes its own values); an unknown
     fit is refused, and `null` leaves each as it is. Each change is one undo step, and a value set
@@ -513,10 +593,23 @@ Layouts open as tabs next to the maps; while one is open, its groups lead the Pu
     picture lands afterwards, rather than leave the file silently incomplete. The browser cannot wait:
     export again once the pictures have arrived.
   - **Its Layers section**: a checkbox for each layer of the frame's map (and each WMS or WMTS
-    layer with a legend): untick one to leave it out of the legend while the map still draws it
-    (a mask, a highlight, a basemap-like layer). Scripts give the same with
-    `"exclude": ["Graticule"]` on `layout.addElement` or `layout.update` (`[]` lists every layer
-    again); a renamed layer stays left out.
+    layer with a legend): untick one to leave it out of the legend while the map still draws it (a
+    mask, a highlight, a basemap-like layer). Scripts give the same with `"exclude": ["Graticule"]`
+    on `layout.addElement` or `layout.update` (`[]` lists every layer again); a renamed layer stays
+    left out. The section lists the layers in the order the legend draws them; ▲ and ▼ move one a
+    place, each move one undo step. **Select All** and **Select None** tick or untick every layer
+    shown, and **Reset** lists every layer again in the map's order, keeping the legend's own
+    texts; each is one undo step. The rows scroll in a box of their own, and over eight layers
+    **Filter layers** keeps those whose name contains the text, in any case; **Select All** and
+    **Select None** then act on those alone, and ▲ and ▼ swap a layer with the nearest one shown.
+    The arrow beside a layer drawn by classes shows its classes as the legend labels them, every
+    one it can list, to read only.
+  - **Layer order** (`"layerOrder"`, or ▲ and ▼ in the Layers section): a legend lists its layers as the
+    map draws them, top first, unless it is given its own order:
+    `layout.update {"element": 3, "layerOrder": ["Rivers", "Roads"]}` lists those layers first, in
+    that order, and the others after them as the map draws them, a layer added to the map later
+    among those. The map is not changed. `[]` returns to the map's order. A renamed layer keeps
+    its place.
   - **Labels**: a legend can show a layer under a label instead of its name, so a layer named for
     a plugin or a script (`BrasilData: Setores censitários 2022 (MG)`, `setores_mg_2022_clip`)
     reads well on the page while it keeps its name everywhere else. Scripts give
@@ -689,7 +782,23 @@ Layouts open as tabs next to the maps; while one is open, its groups lead the Pu
   a setting put back to its default is no longer saved. A project that uses them can't be opened
   by an older RustGIS, and a layout file (`.rgislayout`) with such a text lists them in its
   header, so an older RustGIS refuses it as well.
-  **Picture** places a PNG or JPEG.
+  **Picture** places a PNG or JPEG. A picture added from a file remembers the file. Its image is
+  kept in the project, so the page doesn't need the file; but a picture that has no image (a
+  layout another program wrote without one, say) is drawn as a grey box with its file's name in
+  it, and its file can be read again: select it and use **Choose File…** in the **Format** pane,
+  which shows the file's name under **File** (the whole path when you hold the pointer over it).
+  Choosing a file again also brings a picture up to date when its file has changed. Only the file's
+  name is drawn or said (on the page, in a notice, in a refusal), never its folders. A picture
+  on the page that has no image or one that can't be drawn is drawn as a grey box, and the layout
+  view and every export (PNG, PDF, SVG, reports, and the Assistant's view of the layout) say so,
+  naming it. A picture is never read from its file by itself: not when a project or layout opens,
+  nor when it is exported. Scripts give `layout.update` a picture's `"path"` to read it again (a
+  missing file, one over 16 MiB, not a PNG or JPEG, or one that can't be drawn is refused and the
+  picture left as it was) or its `"image"` (its file is then no longer remembered, which is said); `null` leaves
+  each as it is. Each change is one undo step. A project with a picture that remembers its file
+  can't be opened by an older RustGIS, and a layout file with one lists it in its header. In the
+  browser, which has no file paths, a picture is added from the file's contents and doesn't remember
+  the file, and a script's `"path"` is refused before anything is read: give its `"image"`.
 - **Map Series**: one page per feature of an index layer; see [Map series](#map-series) for setup,
   page names, scales and a locator.
 - Click an element to select it, drag to move, drag its handles to resize, and edit it in the
@@ -983,8 +1092,8 @@ previews, edits and plays it.
   URL with an optional poster picture.
 - Each page has a title, speaker notes and a duration (for **Play**), and can move up or down.
 - A **Map** page follows its map by name. While the project has no map of that name, the page is
-  drawn over the active map; deleting the map (or the offline area that goes with it), or
-  importing a presentation that names it, says which pages.
+  drawn over the active map; deleting the map (or the offline area that goes with it),
+  importing a presentation that names it, or opening a project with such a page says which pages.
 - **Publish › Output › Presentation › Export Presentation** writes an HTML slideshow (arrow
   keys, `N` for notes, `P` to play; videos play in place), a PDF (kept as vectors as a layout's
   is), or the first page as PNG.

@@ -169,6 +169,27 @@ pub struct Unreadable {
     pub zm_noted: bool,
 }
 
+/// What a legend counts of a layer's features (#3237), added to as they are read
+/// ([`Layer::count_for_legend`]).
+#[derive(Debug, Default)]
+pub struct LegendCount {
+    /// Every feature read, drawn or not.
+    features: usize,
+    /// Those drawn.
+    total: u64,
+    /// Those drawn in each class, as [`Renderer`] counts them.
+    classes: Vec<u64>,
+    /// Those drawn with no value for Graduated Colors.
+    missing: u64,
+}
+
+impl LegendCount {
+    /// The number of features drawn.
+    pub fn total(&self) -> u64 {
+        self.total
+    }
+}
+
 /// A layer: a dataset drawn with a renderer and labels.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Layer {
@@ -209,6 +230,10 @@ pub struct Layer {
     /// A polygon layer (by name) outside whose shapes this layer is hidden.
     #[serde(default)]
     pub mask: Option<String>,
+    /// A raster whose values say where this layer shows (#3147); `layer.mask` sets this or
+    /// `mask`, never both.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub raster_mask: Option<effects::ValueMask>,
     /// Scale-dependent feature filters.
     #[serde(default)]
     pub display_filters: Vec<effects::DisplayFilter>,
@@ -411,6 +436,7 @@ impl Layer {
             graphics: _,
             blend: _,
             mask: _,
+            raster_mask: _,
             display_filters: _,
             aggregation: _,
             extrusion: _,
@@ -664,6 +690,7 @@ impl Layer {
             graphics: false,
             blend: effects::Blend::Normal,
             mask: None,
+            raster_mask: None,
             display_filters: Vec::new(),
             aggregation: None,
             extrusion: None,
@@ -1889,6 +1916,55 @@ impl Layer {
         rows.contains(&true).then(|| self.with_size_legend(self.renderer.legend_with(&self.dataset, &rows, env.at_scale(Some(scale)))))
     }
 
+    /// [`Layer::shown_legend_with`] for a legend that counts features (#3237): its rows at 1:`scale`
+    /// with their numbers (with `all`, every class), and the number of rows the layer draws, which
+    /// a layer of one symbol shows beside its name. With `no_data`, Graduated Colors' missing-value
+    /// row after the classes, counted. For a layer that holds all its features.
+    pub fn counted_legend(
+        &self,
+        scale: f64,
+        env: &rustgis_data::query::Env,
+        all: bool,
+        no_data: bool,
+    ) -> (Vec<symbology::LegendEntry>, u64) {
+        let mut count = LegendCount::default();
+        self.count_for_legend(scale, env, &mut count);
+        self.legend_of_count(&count, all, no_data)
+    }
+
+    /// Adds the features this layer holds and draws at 1:`scale` to a legend's `count`: a layer's
+    /// own, or each chunk of a source read whole (#3238).
+    pub fn count_for_legend(&self, scale: f64, env: &rustgis_data::query::Env, count: &mut LegendCount) {
+        let rows = self.drawn_rows_with(scale, env);
+        count.total += rows.iter().filter(|r| **r).count() as u64;
+        // Bounded over every feature counted, however many chunks they come in.
+        count.features = count.features.saturating_add(self.dataset.features.len());
+        if !self.renderer.too_many_to_class(count.features) {
+            self.renderer.count_classes(&self.dataset, &rows, env.at_scale(Some(scale)), &mut count.classes);
+        }
+        if let Renderer::Graduated { field, .. } = &self.renderer {
+            let fi = self.dataset.field_index(field);
+            let missing = (0..rows.len())
+                .filter(|r| rows.get(*r) == Some(&true) && fi.and_then(|fi| self.dataset.value(*r, fi).as_f64()).is_none())
+                .count();
+            count.missing += missing as u64;
+        }
+    }
+
+    /// The legend rows and number of drawn features ([`Layer::counted_legend`]) of `count`.
+    pub fn legend_of_count(&self, count: &LegendCount, all: bool, no_data: bool) -> (Vec<symbology::LegendEntry>, u64) {
+        let classes = (!self.renderer.too_many_to_class(count.features)).then_some(count.classes.as_slice());
+        let mut entries = self.with_size_legend(self.renderer.counted_entries(&self.dataset, classes, all));
+        if no_data
+            && (all || count.missing > 0)
+            && let Some(mut entry) = self.renderer.no_data_legend(&self.dataset, None)
+        {
+            entry.count = Some(count.missing);
+            entries.push(entry);
+        }
+        (entries, count.total)
+    }
+
     /// A legend's colour classes with the sizes of [`Layer::size_by`] after them, where it applies:
     /// the smallest, middle and largest value, drawn as the first class is. No size rows for a field
     /// the layer doesn't have, which the map can't size by either, under a Size expression, or while
@@ -2204,7 +2280,8 @@ pub struct Map {
     /// drawn while the lock holds, there, wherever the map moves. Filled by the renderer.
     #[serde(skip)]
     pub label_lock: Option<Vec<(LabelKey, LockedPlace)>>,
-    /// Geographic anchors of locked non-repeated line labels. Render cache only, never saved.
+    /// Geographic anchors of locked non-repeated line labels, and of polygon labels trying places
+    /// inside. Render cache only, never saved.
     #[serde(skip)]
     pub label_lock_line_anchors: std::collections::HashMap<LabelKey, Coord>,
     /// Relationships, snapping, topology rules and edit settings.
@@ -4014,6 +4091,7 @@ impl Layer {
             graphics: _,
             blend: _,
             mask: _,
+            raster_mask: _,
             display_filters: _,
             aggregation: _,
             extrusion: _,
@@ -4847,6 +4925,7 @@ mod tests {
             class_fills: Default::default(),
             other_fills: Vec::new(),
             expression: None,
+            keep_order: false,
         };
         let back: Layer = serde_json::from_str(&serde_json::to_string(&l).unwrap()).unwrap();
         let Renderer::Unique { class_strokes, other_strokes, .. } = &back.renderer else { panic!("unique renderer expected") };
@@ -5866,6 +5945,7 @@ mod tests {
             class_fills: Default::default(),
             other_fills: Vec::new(),
             expression: None,
+            keep_order: false,
         };
         let labels = |l: &Layer, scale| l.shown_legend(scale).map(|v| v.into_iter().map(|e| e.label).collect::<Vec<_>>());
         assert_eq!(labels(l, 1e6), Some(vec!["1".to_string(), "2".to_string()]), "no 9, no <all other values>");

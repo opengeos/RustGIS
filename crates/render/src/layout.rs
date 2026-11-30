@@ -28,6 +28,8 @@ mod grid;
 mod legend;
 mod losses;
 mod north;
+mod picture;
+mod profile;
 mod scale_bar;
 mod section;
 mod swatch;
@@ -43,6 +45,8 @@ pub use grid::*;
 pub use legend::*;
 pub use losses::*;
 use north::*;
+pub use picture::*;
+pub use profile::*;
 pub use scale_bar::*;
 pub use section::*;
 use swatch::*;
@@ -168,12 +172,15 @@ pub fn meets(e: &rustgis_map::layout::Element, [x, y, w, h]: [f64; 4], margin: f
 }
 
 /// What a page actually drew without, kept separately so legend-only waits redraw only on completion.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct PagePending {
     /// A frame drew without tiles, streamed data or cast shadows still on their way.
     pub frames: bool,
     /// A legend drew while one of its own pictures was still on its way.
     pub legends: bool,
+    /// What its profiles said of what they read as they were drawn ([`profiles_not_drawn`]), so
+    /// the Layout view needn't read them again to say it.
+    pub profiles: Vec<ProfileNote>,
 }
 
 /// [`render`], and whether a frame or legend was drawn while content was still on its way.
@@ -373,10 +380,13 @@ fn draw_page(
     // What each legend's frame draws, worked out before any element is drawn: its map is synced
     // to that frame's view first, so a streamed layer holds that frame's features whichever order
     // the frames and legends come in, and whichever other frame showed the map last.
+    // A legend that counts features reads its streamed layers whole here too (#3238).
     let mut shown = Vec::new();
+    let mut counted = Vec::new();
     for e in layout.elements.iter().filter(visible) {
-        if let ElementKind::Legend { frame: f, all_classes: false, show_no_data, .. } = &e.kind
-            && !shown.iter().any(|(id, no_data, _)| id == f && no_data == show_no_data)
+        if let ElementKind::Legend { frame: f, all_classes, show_no_data, show_counts, exclude, .. } = &e.kind
+            && let classes = (!*all_classes && !shown.iter().any(|(id, no_data, _)| id == f && no_data == show_no_data))
+            && (classes || show_counts.shown())
             && let Some(&(_, mi, cam, fw, fh)) = frame(*f)
             && let Some(map) = maps.get_mut(mi)
         {
@@ -386,11 +396,23 @@ fn draw_page(
             let scale = map.ground_res_at(&cam) / rustgis_geom::PIXEL_M;
             map.sync_sources_in(&lonlat, own.as_ref(), scale, true, env);
             let mut failed_source = None;
-            let Some(entries) = complete_shown_legends(map, scale, *show_no_data, &mut failed_source, env) else {
-                *source_error = failed_source_error(map, failed_source);
-                return None;
-            };
-            shown.push((*f, *show_no_data, entries));
+            if classes {
+                // Every layer, those a legend leaves out too: the frame draws them, and the legends
+                // of a frame share this read, each leaving out its own as it lists its rows.
+                let Some(entries) = complete_shown_legends(map, scale, *show_no_data, &[], &mut failed_source, env) else {
+                    *source_error = failed_source_error(map, failed_source);
+                    return None;
+                };
+                shown.push((*f, *show_no_data, entries));
+            }
+            if show_counts.shown() {
+                let asked = (*all_classes, *show_no_data);
+                let Some(counts) = complete_counted_legends(map, scale, asked, exclude, &mut failed_source, env) else {
+                    *source_error = failed_source_error(map, failed_source);
+                    return None;
+                };
+                counted.push((e.id, counts));
+            }
         }
     }
     for e in layout.elements.iter().filter(visible) {
@@ -518,6 +540,7 @@ fn draw_page(
                 hide_other,
                 show_no_data,
                 exclude,
+                layer_order,
                 columns,
                 labels,
                 color,
@@ -525,6 +548,9 @@ fn draw_page(
                 fit,
                 show_layer_names,
                 class_labels,
+                show_counts,
+                subtitle,
+                sizes,
             } => {
                 if let Some(&(_, mi, cam, ..)) = frame(*f)
                     && let Some(map) = maps.get(mi)
@@ -552,16 +578,22 @@ fn draw_page(
                         hide_other: *hide_other,
                         names,
                         exclude,
+                        layer_order,
                         labels,
                         class_labels,
+                        counts: show_counts.shown().then(|| Counts {
+                            env,
+                            streamed: counted.iter().find(|(id, _)| *id == e.id).map_or(&[][..], |(_, c)| c.as_slice()),
+                        }),
                         scale,
                         size,
                         text_size: *text_size,
+                        sizes: *sizes,
                     };
                     // Whether a picture was still on its way when the rows were made: the very lookup
                     // that drew the legend, not an earlier one a retry or an eviction could outdate.
                     let ink = color.unwrap_or(INK);
-                    let (missing, fitted) = legend_missing(&mut pm, r, map, (title, *columns, *fit), drawn, opts, ink, ppp);
+                    let (missing, fitted) = legend_missing(&mut pm, r, map, ((title, subtitle), *columns, *fit), drawn, opts, ink, ppp);
                     let missing = missing && on_canvas;
                     pending.legends |= missing;
                     // A fit still leaving rows out, for an export to say ([`unfitted_legends`]).
@@ -631,8 +663,8 @@ fn draw_page(
                     });
                 }
             }
-            ElementKind::Picture { image } => {
-                if let Some(img) = crate::picture::decode(image) {
+            ElementKind::Picture { image, source } => match crate::picture::decoded(image) {
+                Some(img) => {
                     let (iw, ih) = (img.width() as f32, img.height() as f32);
                     let s = (ew / iw).min(eh / ih);
                     let (dw, dh) = (iw * s, ih * s);
@@ -640,15 +672,14 @@ fn draw_page(
                     pm.draw_pixmap(
                         0,
                         0,
-                        img.as_ref(),
+                        img.as_ref().as_ref(),
                         &PixmapPaint { quality: tiny_skia::FilterQuality::Bilinear, ..PixmapPaint::default() },
                         t,
                         None,
                     );
-                } else {
-                    placeholder(&mut pm, r, "Picture", ppp);
                 }
-            }
+                None => draw_picture_box(&mut pm, r, source.as_deref(), ppp),
+            },
             ElementKind::Table { frame: f, layer, rows, color } => {
                 let ds = frame(*f).and_then(|fr| maps.get(fr.1)).and_then(|m| m.layer_by_name(layer)).map(|l| &l.dataset);
                 match ds {
@@ -670,6 +701,14 @@ fn draw_page(
                         chart(&mut pm, r, &data, &look, color.unwrap_or(INK), ppp, layout.decimal_comma)
                     }
                     None => placeholder(&mut pm, r, "Chart", ppp),
+                }
+            }
+            ElementKind::Profile(p) => {
+                let read = profile_samples(layout, maps, p);
+                pending.profiles.extend(profile_note(e, &read));
+                match read {
+                    Ok((samples, section)) => draw_profile(&mut pm, r, p, (&samples, &section), layout.decimal_comma, ppp),
+                    Err(_) => placeholder(&mut pm, r, "Profile", ppp),
                 }
             }
             ElementKind::Rectangle { fill, outline, width, radius, dash } => {
@@ -921,6 +960,7 @@ fn legend_pin_map() -> Map {
         class_fills: Default::default(),
         other_fills: Vec::new(),
         expression: None,
+        keep_order: false,
     };
     let kind = || vec![Field::new("kind", FieldType::Text)];
     let mut map = Map::new("Pins");
@@ -1006,6 +1046,7 @@ pub(crate) fn legend_pin_pages() -> Vec<(Layout, Vec<Map>)> {
             hide_other: false,
             show_no_data: false,
             exclude: Vec::new(),
+            layer_order: Default::default(),
             columns,
             labels: BTreeMap::new(),
             color: None,
@@ -1013,6 +1054,9 @@ pub(crate) fn legend_pin_pages() -> Vec<(Layout, Vec<Map>)> {
             fit: rustgis_map::layout::LegendFit::Manual,
             show_layer_names: rustgis_map::layout::LayerNames::Shown,
             class_labels: Default::default(),
+            show_counts: Default::default(),
+            subtitle: Default::default(),
+            sizes: Default::default(),
         };
         f(&mut kind);
         l.add("Legend", at, kind);
@@ -1063,6 +1107,106 @@ pub(crate) fn legend_pin_pages() -> Vec<(Layout, Vec<Map>)> {
         }
     }));
     pages
+}
+
+/// A `w` x `h` PNG, each pixel the opaque colour `colours` gives it, as base64: made when the pins
+/// run, for a picture whose declared size alone decides what is drawn.
+#[cfg(all(test, not(target_arch = "wasm32")))]
+fn png_b64(w: u32, h: u32, colours: impl Fn(u32, u32) -> [u8; 3]) -> String {
+    use base64::Engine as _;
+    let Some(mut pm) = Pixmap::new(w, h) else { return String::new() };
+    for (i, px) in pm.pixels_mut().iter_mut().enumerate() {
+        let i = i as u32;
+        let [r, g, b] = colours(i % w, i / w);
+        *px = tiny_skia::ColorU8::from_rgba(r, g, b, 255).premultiply();
+    }
+    pm.encode_png().map(|png| base64::engine::general_purpose::STANDARD.encode(png)).unwrap_or_default()
+}
+
+/// The PNG the picture pins draw, frozen so an encoder's new output can't move a pin: 40 x 20,
+/// its left half (columns 0 to 19) `#1F5C84`, its right half `#E8B04A`, row 10 white; written by
+/// `tiny_skia::Pixmap::encode_png` (8-bit RGBA, opaque) and base64 (standard) once.
+#[cfg(all(test, not(target_arch = "wasm32")))]
+pub(crate) const PIN_PNG: &str = concat!(
+    "iVBORw0KGgoAAAANSUhEUgAAACgAAAAUCAYAAAD/Rn+7AAAAWElEQVR4nO3VMQ2AUBAE0WHzfYAoSnAD1khQdUig",
+    "uYQpeAIm2+2Yt6NodK9XZ44gF+SCXJALckEuyAW5IDdVVeuTdBvLfrYG7//qZIJckAtyQS7I5esBbx4rIwruG4R9",
+    "JwAAAABJRU5ErkJggg==",
+);
+
+/// The JPEG the picture pins draw, frozen as the PNG is: 32 x 32, sixteen 8 x 8 blocks each of one
+/// colour, block (bx, by) RGB (40 + 60 bx, 40 + 60 by, 200 - 20 (bx + by)); written once by the
+/// `image` crate's `JpegEncoder` at quality 80, which writes it 4:4:4 (every component sampled
+/// 1 x 1). Each block is flat, so it holds only its DC coefficient, and every decoder path (wide
+/// registers or none) decodes it with the same one-coefficient transform and the same colour
+/// conversion: the pinned pixels are the same on every machine, while the page still tests a JPEG
+/// decoded, placed and scaled.
+#[cfg(all(test, not(target_arch = "wasm32")))]
+pub(crate) const PIN_JPEG: &str = concat!(
+    "/9j/4AAQSkZJRgABAgAAAQABAAD/wAARCAAgACADAREAAhEBAxEB/9sAQwAGBAUGBQQGBgUGBwcGCAoQCgoJCQoU",
+    "Dg8MEBcUGBgXFBYWGh0lHxobIxwWFiAsICMmJykqKRkfLTAtKDAlKCko/9sAQwEHBwcKCAoTCgoTKBoWGigoKCgo",
+    "KCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgo/8QAHwAAAQUBAQEBAQEAAAAAAAAA",
+    "AAECAwQFBgcICQoL/8QAtRAAAgEDAwIEAwUFBAQAAAF9AQIDAAQRBRIhMUEGE1FhByJxFDKBkaEII0KxwRVS0fAk",
+    "M2JyggkKFhcYGRolJicoKSo0NTY3ODk6Q0RFRkdISUpTVFVWV1hZWmNkZWZnaGlqc3R1dnd4eXqDhIWGh4iJipKT",
+    "lJWWl5iZmqKjpKWmp6ipqrKztLW2t7i5usLDxMXGx8jJytLT1NXW19jZ2uHi4+Tl5ufo6erx8vP09fb3+Pn6/8QA",
+    "HwEAAwEBAQEBAQEBAQAAAAAAAAECAwQFBgcICQoL/8QAtREAAgECBAQDBAcFBAQAAQJ3AAECAxEEBSExBhJBUQdh",
+    "cRMiMoEIFEKRobHBCSMzUvAVYnLRChYkNOEl8RcYGRomJygpKjU2Nzg5OkNERUZHSElKU1RVVldYWVpjZGVmZ2hp",
+    "anN0dXZ3eHl6goOEhYaHiImKkpOUlZaXmJmaoqOkpaanqKmqsrO0tba3uLm6wsPExcbHyMnK0tPU1dbX2Nna4uPk",
+    "5ebn6Onq8vP09fb3+Pn6/9oADAMBAAIRAxEAPwDyKv1s4DVryT6U1a8g+jNSvIPpTNr6I/nc1a8g+kNSvIPpTVry",
+    "T6Mza+iP54NWvIPpTUryD6M1a8g+lM2voz+eDVryD6Q1K8g+kNWvIPpD/9k=",
+);
+
+/// Pages of 100 x 80 mm, no maps, one picture each (no file to it, as main has none) unless
+/// said: 1, [`PIN_PNG`] in (10, 10, 60, 30), a wider box (bars left and right); 2, the PNG in (10,
+/// 10, 20, 60), a taller box (bars above and below); 3, [`PIN_JPEG`] in (10, 10, 40, 40); 4, an
+/// empty image in (10, 10, 40, 20), a grey box with "Picture"; 5, base64 that isn't an image in
+/// (10, 10, 40, 20); 6, a 30000 x 1 PNG (it declares more than 20000 pixels a side) in (10, 10,
+/// 40, 20), a grey box; 7, an empty image in a box smaller than its word, (10, 10, 6, 4); 8, the
+/// PNG in (10, 10, 60, 30) on a background (fill `#FFF3D6`, outline `#222222` 1 pt wide, padding
+/// 2 mm); 9, a hidden picture with an empty image at (10, 10, 40, 20) and the PNG visible at (55,
+/// 10, 40, 20); 10, the PNG in a box across the page's right edge, (80, 10, 40, 20); 11, the PNG
+/// in a box about two pixels by one at 96 dpi, (10, 10, 0.6, 0.3). Pictures have no turn of their
+/// own.
+#[cfg(all(test, not(target_arch = "wasm32")))]
+pub(crate) fn picture_pin_pages() -> Vec<(Layout, Vec<Map>)> {
+    let (png, jpeg) = (PIN_PNG, PIN_JPEG);
+    let huge = png_b64(30_000, 1, |_, _| [0x1F, 0x5C, 0x84]);
+    let page = |pictures: &[(&str, (f64, f64, f64, f64))]| {
+        let mut l = Layout::new("Pictures", 100.0, 80.0);
+        for (image, at) in pictures {
+            l.add("Picture", *at, ElementKind::Picture { image: (*image).to_string(), source: None });
+        }
+        l
+    };
+    let (wide, small) = ((10.0, 10.0, 60.0, 30.0), (10.0, 10.0, 40.0, 20.0));
+    let mut backed = page(&[(png, wide)]);
+    if let Some(e) = backed.elements.first_mut() {
+        e.background = Some(rustgis_map::layout::Background {
+            outline: Rgba::rgb(0x22, 0x22, 0x22),
+            width: 1.0,
+            padding: 2.0,
+            ..rustgis_map::layout::Background::filled(Rgba::rgb(0xFF, 0xF3, 0xD6))
+        });
+    }
+    let mut hidden = page(&[("", small), (png, (55.0, 10.0, 40.0, 20.0))]);
+    if let Some(e) = hidden.elements.first_mut() {
+        e.visible = false;
+    }
+    [
+        page(&[(png, wide)]),
+        page(&[(png, (10.0, 10.0, 20.0, 60.0))]),
+        page(&[(jpeg, (10.0, 10.0, 40.0, 40.0))]),
+        page(&[("", small)]),
+        page(&[("bm90IGFuIGltYWdl", small)]),
+        page(&[(&huge, small)]),
+        page(&[("", (10.0, 10.0, 6.0, 4.0))]),
+        backed,
+        hidden,
+        page(&[(png, (80.0, 10.0, 40.0, 20.0))]),
+        page(&[(png, (10.0, 10.0, 0.6, 0.3))]),
+    ]
+    .into_iter()
+    .map(|l| (l, Vec::new()))
+    .collect()
 }
 
 /// Each of `got`'s hashes that isn't its `pinned` one, named for its page (and resolution), with

@@ -167,6 +167,11 @@ pub fn commands() -> Vec<C> {
         .params(r#"{"index"?: number (the last one when omitted), "all"?: bool}"#),
         C::new("animation.export", "Export Animation", "View › Animation", |s, p| {
             let written = s.notice_mark();
+            // As the Export Animation button says: its frames are drawn on the one thread the
+            // browser has.
+            if s.downloads_files() {
+                return Err("exporting animations needs the desktop app".into());
+            }
             let path = ps(p, "path").ok_or("path is required (a .zip of PNG frames)")?.to_string();
             let bytes = animation_zip(s, p)?;
             rustgis_data::io::write_atomic(std::path::Path::new(&path), &bytes).map_err(|e| format!("{path}: {e}"))?;
@@ -495,17 +500,20 @@ pub fn view_extent(s: &Session) -> Extent {
 
 /// The longitude/latitude extent a `size` view of map `m` shows.
 pub fn view_extent_of(m: &rustgis_map::Map, (w, h): (f64, f64)) -> Extent {
-    let e = m.camera.extent(w, h);
     let mut ll = Extent::EMPTY;
-    for i in 0..=8 {
-        for j in 0..=8 {
-            let c = Coord::new(e.min_x + e.width() * i as f64 / 8.0, e.min_y + e.height() * j as f64 / 8.0);
-            if let Some(x) = m.to_lonlat(c) {
-                ll.expand(x);
-            }
-        }
+    for c in places_in(m, m.camera.extent(w, h), 8) {
+        ll.expand(c);
     }
     ll
+}
+
+/// The longitude/latitude of the points of a grid `steps` cells a side over `e`, a rectangle in map
+/// `m`'s coordinates; those with no place on the Earth are left out.
+pub(crate) fn places_in(m: &rustgis_map::Map, e: Extent, steps: u32) -> impl Iterator<Item = Coord> + '_ {
+    let at = move |min: f64, side: f64, i: u32| min + side * f64::from(i) / f64::from(steps);
+    (0..=steps)
+        .flat_map(move |i| (0..=steps).map(move |j| Coord::new(at(e.min_x, e.width(), i), at(e.min_y, e.height(), j))))
+        .filter_map(move |c| m.to_lonlat(c))
 }
 
 /// Connects active-map rendering to the common layer and raw tile route bindings.
@@ -556,6 +564,9 @@ fn dem(s: &Session, p: &Value) -> Result<std::sync::Arc<rustgis_data::raster::Ra
 
 /// An elevation profile with its summary.
 fn profile(s: &Session, p: &Value, path: &[Coord]) -> CmdResult {
+    if path.iter().any(|c| !c.is_finite()) {
+        return Err("a coordinate is not a number".into());
+    }
     let r = dem(s, p)?;
     let samples = p.get("samples").and_then(Value::as_u64).unwrap_or(200) as usize;
     let prof = rustgis_analysis::rasterops::profile(&r, 0, path, samples);

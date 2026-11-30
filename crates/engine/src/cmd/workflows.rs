@@ -476,6 +476,9 @@ struct Remaps {
     terrain: Vec<(String, rasterops::TerrainEdges)>,
     empty: Vec<(String, f64, f64)>,
     emptied: Option<String>,
+    /// Each raster whose cells came out past the range of 32-bit floats, with how many, and
+    /// whether that count may include a block's margin cells counted again in the next block.
+    past_f32: Vec<(String, usize, bool)>,
 }
 
 impl Remaps {
@@ -484,6 +487,23 @@ impl Remaps {
     fn then(self) -> Then {
         let mut notes: Vec<String> = rasterops::empty_ranges_note(&self.empty).into_iter().collect();
         notes.extend(self.emptied.map(|name| format!("{name}: the remap left no cells with values")));
+        // One notice for the kind, over every step that lost cells.
+        let mut past = (Vec::<String>::new(), 0usize, false);
+        for (name, n, at_most) in self.past_f32.into_iter().filter(|(_, n, _)| *n > 0) {
+            if !past.0.contains(&name) {
+                past.0.push(name);
+            }
+            past.1 = past.1.saturating_add(n);
+            past.2 |= at_most;
+        }
+        if let Some(note) = rasterops::past_f32_note(past.1) {
+            let names = past.0.join(", ");
+            notes.push(if past.2 {
+                format!("{names}: at most {note}; counts include repeated intermediate tile margins")
+            } else {
+                format!("{names}: {note}")
+            });
+        }
         for (stage, (name, edges)) in self.terrain.into_iter().enumerate() {
             if edges.clamped > 0 || edges.filled > 0 {
                 let limit = if edges.at_most { "at most " } else { "" };
@@ -496,7 +516,7 @@ impl Remaps {
 }
 
 /// Says `notes` when the result is added.
-fn notices(notes: Vec<String>) -> Then {
+pub(crate) fn notices(notes: Vec<String>) -> Then {
     Box::new(move |s, _| {
         for note in notes {
             s.notify(note, false);
@@ -1367,24 +1387,31 @@ fn save_model(s: &mut Session, p: &Value) -> CmdResult {
 
 /// A model as a `*.model.json` file: written to `path`, or its text returned.
 fn export_model(s: &mut Session, p: &Value) -> CmdResult {
-    let written = s.notice_mark();
-    let (name, g, _) = model_graph(s, p)?;
-    let (text, report) =
-        crate::durable::output_owned(g, |g| serde_json::to_string_pretty(&crate::model::to_file(&name, g)).map_err(|e| e.to_string()))?;
-    crate::durable::notify(s, &report);
-    let file: String = name.chars().map(|c| if c.is_alphanumeric() || c == '-' || c == '_' { c } else { '_' }).collect();
-    match ps(p, "path") {
-        Some(path) => {
-            rustgis_data::io::write_atomic(std::path::Path::new(path), text.as_bytes()).map_err(|e| format!("{path}: {e}"))?;
-            note_passed_graph(s, p);
-            s.retain_written_notices(written);
-            Ok(json!({"model": name, "path": path}))
-        }
-        None => {
-            note_passed_graph(s, p);
-            Ok(json!({"model": name, "fileName": format!("{file}.model.json"), "text": text}))
-        }
+    if ps(p, "path").is_some() {
+        return super::exports::file_command(s, "model.export", p, |s, out| {
+            let (name, text) = model_file(s, p, out)?;
+            // What the graph passed left out is said once the file is out, and not at all of one
+            // that couldn't be written.
+            let (_, left_out) = s.holding_notices(|s| note_passed_graph(s, p));
+            let left_out = left_out.into_iter().map(|n| rustgis_data::loss::Note { loss: n.loss(), text: n.text, tally: None });
+            let answer = json!({"model": name, "path": out.path});
+            Ok(super::exports::Made { notes: left_out.collect(), ..super::exports::Made::new(text, answer) })
+        });
     }
+    let (name, text) = model_file(s, p, super::exports::Output::UNLIMITED)?;
+    let text = String::from_utf8(text).map_err(|e| e.to_string())?;
+    let file: String = name.chars().map(|c| if c.is_alphanumeric() || c == '-' || c == '_' { c } else { '_' }).collect();
+    note_passed_graph(s, p);
+    Ok(json!({"model": name, "fileName": format!("{file}.model.json"), "text": text}))
+}
+
+/// The model `p` names, and its `*.model.json` file for `out`, with what writing it leaves out
+/// said.
+fn model_file(s: &mut Session, p: &Value, out: super::exports::Output<'_>) -> Result<(String, Vec<u8>), String> {
+    let (name, g, _) = model_graph(s, p)?;
+    let (text, report) = crate::durable::output_owned(g, |g| out.json_pretty(&crate::model::to_file(&name, g)))?;
+    crate::durable::notify(s, &report);
+    Ok((name, text))
 }
 
 /// Runs a model saved as steps (no graph) in order, putting each step's output layer name in place
@@ -1622,6 +1649,10 @@ fn apply_function(
     let band = band_of(p, r)?;
     let zf = f(p, "zFactor").unwrap_or(1.0).clamp(0.0001, 100_000.0);
     let function = ps(p, "function").ok_or("function is required")?;
+    // Whether this input holds cells outside its block's own (margins its neighbours read too,
+    // for this step or a later one): a count over all of it is then at most so many.
+    let whole = [0, 0, r.width as usize, r.height as usize];
+    let at_most = core.is_some_and(|(kept, later)| later || kept != whole);
     let terrain = match function {
         "slope" => Some(match p.get("units") {
             None => rasterops::TerrainFunction::Slope,
@@ -1650,9 +1681,16 @@ fn apply_function(
     match function {
         "ndvi" => {
             let (nir, red) = (p.get("nir").and_then(Value::as_u64).unwrap_or(4), p.get("red").and_then(Value::as_u64).unwrap_or(3));
-            rasterops::band_math(r, &format!("(b{nir} - b{red}) / (b{nir} + b{red})"))
+            let (cells, past) = rasterops::band_math_reported(r, &format!("(b{nir} - b{red}) / (b{nir} + b{red})"))?;
+            remaps.past_f32.push((r.name.clone(), past, at_most));
+            Ok(cells)
         }
-        "bandMath" => rasterops::band_math(r, ps(p, "expression").ok_or("expression is required (b1, b2… with + - * /)")?),
+        "bandMath" => {
+            let (cells, past) =
+                rasterops::band_math_reported(r, ps(p, "expression").ok_or("expression is required (b1, b2… with + - * /)")?)?;
+            remaps.past_f32.push((r.name.clone(), past, at_most));
+            Ok(cells)
+        }
         "remap" | "threshold" => {
             let ranges: Vec<(f64, f64, f64)> = if ps(p, "function") == Some("threshold") {
                 let v = f(p, "value").ok_or("value is required")?;
@@ -1674,6 +1712,7 @@ fn apply_function(
             };
             let remap = rasterops::remap(r, band, &ranges, b(p, "keep").unwrap_or(false))?;
             remaps.empty.extend(remap.empty.into_iter().map(|(lo, hi)| (r.name.clone(), lo, hi)));
+            remaps.past_f32.push((r.name.clone(), remap.past_f32, at_most));
             if !rasterops::has_values(&remap.cells, r.width as usize)? {
                 remaps.emptied.get_or_insert_with(|| r.name.clone());
             }
@@ -1836,6 +1875,8 @@ struct BlockRemaps {
     empty: Option<Vec<(String, f64, f64)>>,
     /// Whether every block so far was left with no value, and the raster it was said of.
     emptied: Option<Option<String>>,
+    /// Cells past the range of 32-bit floats, by step, added up over the blocks.
+    past_f32: Vec<(String, usize, bool)>,
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -1849,6 +1890,14 @@ impl BlockRemaps {
                 total.at_most |= edges.at_most;
             } else {
                 self.terrain.push((name, edges));
+            }
+        }
+        for (i, (name, n, at_most)) in r.past_f32.into_iter().enumerate() {
+            if let Some((_, total, any_at_most)) = self.past_f32.get_mut(i) {
+                *total = total.saturating_add(n);
+                *any_at_most |= at_most;
+            } else {
+                self.past_f32.push((name, n, at_most));
             }
         }
         self.empty = Some(match self.empty.take() {
@@ -1869,7 +1918,7 @@ impl BlockRemaps {
 
     /// What every block's remaps met together.
     fn met(self) -> Remaps {
-        Remaps { terrain: self.terrain, empty: self.empty.unwrap_or_default(), emptied: self.emptied.flatten() }
+        Remaps { terrain: self.terrain, empty: self.empty.unwrap_or_default(), emptied: self.emptied.flatten(), past_f32: self.past_f32 }
     }
 }
 
@@ -2010,17 +2059,26 @@ fn suitability_work(s: &Session, p: &Value) -> Result<Work, String> {
         let first = first.read()?;
         let mut scored = Vec::new();
         let mut empty = Vec::new();
+        // One notice for cells past the range of 32-bit floats, over every criterion that lost some.
+        let (mut past_names, mut past_f32) = (Vec::<String>::new(), 0usize);
         for (r, band, ranges, weight) in &criteria {
             let r = r.read()?;
             let on_grid = rasterops::resample_to(&r, *band, &first)?;
             let remap = rasterops::remap(&rasterops::derive(&first, &r.name, vec![on_grid])?, 0, ranges, false)?;
             empty.extend(remap.empty.into_iter().map(|(lo, hi)| (r.name.clone(), lo, hi)));
+            if remap.past_f32 > 0 {
+                past_f32 = past_f32.saturating_add(remap.past_f32);
+                if !past_names.contains(&r.name) {
+                    past_names.push(r.name.clone());
+                }
+            }
             scored.push((remap.cells, *weight));
         }
         let out = rasterops::weighted_overlay(&scored)?;
         // A cell is scored only where every criterion scores it.
         let none = !rasterops::has_values(&out, first.width as usize)?;
         let mut notes: Vec<String> = rasterops::empty_ranges_note(&empty).into_iter().collect();
+        notes.extend(rasterops::past_f32_note(past_f32).map(|note| format!("{}: {note}", past_names.join(", "))));
         if none {
             notes.push(format!("{name}: no cell is scored by every criterion, so the result has no cells with values"));
         }
@@ -2061,7 +2119,7 @@ fn viewshed_work(s: &Session, p: &Value) -> Result<Work, String> {
     let dem_name = dem.held().name.clone();
     Ok(Box::new(move || {
         let dem = dem.read()?;
-        let (cx, cy) = dem.cell_size_m();
+        let (cx, cy) = dem.cell_size_ground_m();
         // The whole raster by default, however large: its diagonal reaches every cell from any
         // observer, and only the raster's cells are worked out. A radius given past the diagonal
         // covers the same cells, so it is taken as the diagonal: nothing is left out.
@@ -2499,6 +2557,20 @@ fn simulate(s: &mut Session, p: &Value) -> CmdResult {
                 && polygons.features.row(r).is_some_and(|f| f.geometry().is_none())
         })
         .count();
+    // Polygons `random_points` skips for an empty, zero-area or non-finite extent, counted to be
+    // said; the scan looks at Cancel as it goes.
+    let mut unusable = 0usize;
+    for (i, &r) in rows.iter().enumerate() {
+        if i & 1023 == 0 {
+            rustgis_data::progress::check().map_err(|e| e.to_string())?;
+        }
+        let skipped = polygons
+            .features
+            .row(r)
+            .and_then(|f| f.geometry())
+            .is_some_and(|g| matches!(g, Geometry::Polygon(_)) && !network::usable_polygon_extent(g.extent()));
+        unusable += usize::from(skipped);
+    }
     let source = l.name.clone();
     let seed = f(p, "seed").map_or(42, |v| v.max(0.0) as u64);
     let pts: Vec<(usize, Coord)> = match ps(p, "field") {
@@ -2539,13 +2611,20 @@ fn simulate(s: &mut Session, p: &Value) -> CmdResult {
     if let Some(notice) = query_notice {
         s.notify_text(notice, false);
     }
-    if unplaced > 0 {
+    // One notice for the polygons left without points, whichever the reason (the two are apart:
+    // an unplaced polygon has no geometry left to measure).
+    let dropped = unplaced + unusable;
+    if dropped > 0 {
+        let why = match (unplaced > 0, unusable > 0) {
+            (true, false) => "have a place that can't be given in longitude/latitude".to_string(),
+            (false, true) => "have an empty, zero-area or non-finite extent".to_string(),
+            _ => format!(
+                "can't be used ({unplaced} with a place that can't be given in longitude/latitude, {unusable} with an empty, zero-area or non-finite extent)"
+            ),
+        };
         s.say(rustgis_data::loss::Note::loss(
             rustgis_data::loss::LossCode::DroppedFeature,
-            format!(
-                "{}: {unplaced} polygon(s) of {source} have a place that can't be given in longitude/latitude, so no points are simulated in them",
-                ds.name
-            ),
+            format!("{}: {dropped} polygon(s) of {source} {why}, so no points are simulated in them", ds.name),
         ));
     }
     let nid = super::layer::add_dataset(s, ds);
@@ -2748,8 +2827,10 @@ pub(crate) fn convert_work(s: &Session, p: &Value) -> Result<super::exports::Wor
             (notes, result.null_numbers, result.query)
         } else {
             let (mut ds, unreadable) = if layer.is_streamed() {
-                let (ds, unreadable) =
-                    if download.is_some() { super::exports::read_for_download(&layer)? } else { layer.load_all_counted()? };
+                let (ds, unreadable) = match download {
+                    Some(room) => super::exports::read_for_download(&layer, room)?,
+                    None => layer.load_all_counted()?,
+                };
                 (Cow::Owned(ds), unreadable)
             } else {
                 (Cow::Borrowed(&layer.dataset), rustgis_map::Unreadable::default())
@@ -2813,30 +2894,27 @@ fn converted(ds: &Dataset, p: &Value, download: Option<super::exports::Room>) ->
         ps(p, "nameField").and_then(|n| ds.field_index(n)).or_else(|| ds.fields.iter().position(|f| f.name.eq_ignore_ascii_case("name")));
     let format = conversion_format(p)?;
     // Every format here is longitude/latitude, whatever system the layer holds its coordinates
-    // in: the text and what it loses are read from the copy there. A feature with a place that
-    // can't be given there is written without its geometry, and said.
-    let (lonlat, unplaced) = ds.in_lonlat_leaving_out()?;
-    let encode = |limit: &rustgis_data::capped::Limit| rustgis_data::io::text_bytes_within(&lonlat, format, name_field, limit);
-    let text = match download {
+    // in: each feature is converted as it is written, with no converted copy of the layer. One
+    // with a place that can't be given there is written without its geometry, and said.
+    // (A system that can't be converted at all is refused in its own words, not as the file's.)
+    ds.lonlat_conversion()?;
+    let encode = |limit: &rustgis_data::capped::Limit| rustgis_data::io::text_bytes_in_lonlat_within(ds, format, name_field, limit);
+    let made = match download {
         Some(room) => room.encode(ps(p, "path").unwrap_or(&ds.name), encode)?,
         None => encode(&rustgis_data::capped::Limit::none()).map_err(|e| e.to_string())?,
     };
     let target = ps(p, "path").unwrap_or(&ds.name);
     let mut notes = rustgis_data::export_notes([(ds, ds.lonlat_extent())], target, rustgis_data::raster::Crs::LonLat);
-    notes.extend(rustgis_data::unplaced_note(target, &ds.name, unplaced));
+    notes.extend(rustgis_data::unplaced_note(target, &ds.name, made.unplaced));
     // CSV holds a point a row, GPX a name for each feature and no areas; reading text back, CSV reads blanks as null and KML and GPX trim it.
-    notes.extend(rustgis_data::io::export_losses_notes(&lonlat, format, name_field, target).map_err(|e| e.to_string())?);
+    notes.extend(rustgis_data::io::export_losses_notes_in_lonlat(ds, format, name_field, target).map_err(|e| e.to_string())?);
     // KML and GPX hold features with geometry only: counted in what is written, so a feature
     // whose geometry is left out above is counted as left out too.
     if let ext @ ("kml" | "gpx") = format {
-        let without = if ext == "gpx" {
-            rustgis_data::io::gpx_left_out(&lonlat)
-        } else {
-            lonlat.features.iter().filter(|f| f.geometry.is_none()).count()
-        };
+        let without = if ext == "gpx" { made.gpx_left_out } else { made.without_geometry };
         notes.extend(rustgis_data::io::left_out_note(target, ext, without));
     }
-    Ok((text, notes))
+    Ok((made.bytes, notes))
 }
 
 /// Binds the extent layer, or all full-extent layers, without computing a view or loading pixels.

@@ -736,12 +736,15 @@ fn an_ink_colours_legends_colorbars_tables_and_charts() {
         show_no_data: false,
         hide_other: false,
         exclude: &[],
+        layer_order: &[],
         labels: &NO_LABELS,
         scale: 1e6,
         size: 1.0,
         names: true,
         text_size: 9.0,
         class_labels: &NO_CLASS_LABELS,
+        counts: None,
+        sizes: Default::default(),
     };
     let grey = ColorScale::Ramp { lo: 0.0, hi: 10.0, colors: vec![Rgba::rgb(0, 0, 0), Rgba::rgb(255, 255, 255)] };
     let bar = |ink| Bar {
@@ -755,7 +758,7 @@ fn an_ink_colours_legends_colorbars_tables_and_charts() {
     };
     for (ink, expected) in [(INK, false), (red, true)] {
         let legend = draw(&|c| {
-            legend_missing(c, r, &map, ("Key", 1, LegendFit::Manual), None, opts, ink, 1.0);
+            legend_missing(c, r, &map, (("Key", ""), 1, LegendFit::Manual), None, opts, ink, 1.0);
         });
         assert_eq!(reddish(&legend), expected, "legend {ink:?}");
         assert_eq!(reddish(&draw(&|c| colorbar(c, r, &grey, &bar(ink), 1.0))), expected, "colorbar {ink:?}");
@@ -799,17 +802,20 @@ fn layout_no_data_legend_follows_the_frame() {
     .unwrap();
     let fallback = l.renderer.symbol_for(&l.dataset, 2);
     let listed = |map: &mut Map, all: bool, show: bool| {
-        let drawn = (!all).then(|| complete_shown_legends(map, 1e6, show, &mut None, &Env::default()).unwrap());
+        let drawn = (!all).then(|| complete_shown_legends(map, 1e6, show, &[], &mut None, &Env::default()).unwrap());
         let opts = LegendOptions {
             show_no_data: show,
             hide_other: true,
             exclude: &[],
+            layer_order: &[],
             labels: &NO_LABELS,
             scale: 1e6,
             size: 1.0,
             names: true,
             text_size: 9.0,
             class_labels: &NO_CLASS_LABELS,
+            counts: None,
+            sizes: Default::default(),
         };
         legend_rows(map, drawn.as_deref(), &opts)
             .into_iter()
@@ -869,6 +875,7 @@ fn layout_text_clipping_uses_ink_and_visibility() {
             hide_other: false,
             show_no_data: false,
             exclude: vec![],
+            layer_order: Default::default(),
             columns: 1,
             labels: BTreeMap::new(),
             color: None,
@@ -876,6 +883,9 @@ fn layout_text_clipping_uses_ink_and_visibility() {
             fit: rustgis_map::layout::LegendFit::Manual,
             show_layer_names: rustgis_map::layout::LayerNames::Shown,
             class_labels: Default::default(),
+            show_counts: Default::default(),
+            subtitle: Default::default(),
+            sizes: Default::default(),
         },
     );
     assert_eq!(clipped_text(&l, &[Map::new("m")], 96.0, &info), vec![(legend, "Legend".into())]);
@@ -921,6 +931,7 @@ fn legend_page(url: &str) -> (Layout, Vec<Map>) {
             hide_other: false,
             show_no_data: false,
             exclude: Vec::new(),
+            layer_order: Default::default(),
             columns: 1,
             labels: BTreeMap::new(),
             color: None,
@@ -928,6 +939,9 @@ fn legend_page(url: &str) -> (Layout, Vec<Map>) {
             fit: rustgis_map::layout::LegendFit::Manual,
             show_layer_names: rustgis_map::layout::LayerNames::Shown,
             class_labels: Default::default(),
+            show_counts: Default::default(),
+            subtitle: Default::default(),
+            sizes: Default::default(),
         },
     );
     let mut tile = rustgis_map::TileLayer::new("Walls", rustgis_map::TileKind::Raster, "https://tiles.test/red/{z}/{x}/{y}.png");
@@ -1031,6 +1045,7 @@ fn an_svg_export_gives_up_on_held_legends_at_one_deadline() {
             hide_other: false,
             show_no_data: false,
             exclude: Vec::new(),
+            layer_order: Default::default(),
             columns: 1,
             labels: BTreeMap::new(),
             color: None,
@@ -1038,6 +1053,9 @@ fn an_svg_export_gives_up_on_held_legends_at_one_deadline() {
             fit: rustgis_map::layout::LegendFit::Manual,
             show_layer_names: rustgis_map::layout::LayerNames::Shown,
             class_labels: Default::default(),
+            show_counts: Default::default(),
+            subtitle: Default::default(),
+            sizes: Default::default(),
         },
     );
     // The thread-local budget and the shortened wait belong to this worker alone.
@@ -1092,12 +1110,15 @@ fn a_legend_says_from_the_lookup_that_draws_it_whether_a_picture_is_missing() {
         show_no_data: false,
         hide_other: false,
         exclude: &[],
+        layer_order: &[],
         labels: &NO_LABELS,
         scale: 1e6,
         size: 1.0,
         names: true,
         text_size: 9.0,
         class_labels: &NO_CLASS_LABELS,
+        counts: None,
+        sizes: Default::default(),
     };
     let mut canvas = Canvas::new(200, 200).unwrap();
     let draw = |canvas: &mut Canvas| {
@@ -1105,7 +1126,7 @@ fn a_legend_says_from_the_lookup_that_draws_it_whether_a_picture_is_missing() {
             canvas,
             Rect::from_xywh(0.0, 0.0, 200.0, 200.0).unwrap(),
             &maps[0],
-            ("", 1, LegendFit::Manual),
+            (("", ""), 1, LegendFit::Manual),
             None,
             opts(),
             INK,
@@ -1405,12 +1426,15 @@ fn a_web_layers_legend_is_its_services_picture() {
             show_no_data: false,
             hide_other: false,
             exclude,
+            layer_order: &[],
             labels: &NO_LABELS,
             scale,
             size: 1.0,
             names: true,
             text_size: 9.0,
             class_labels: &NO_CLASS_LABELS,
+            counts: None,
+            sizes: Default::default(),
         };
         crate::canvas::with_canvas(&mut pm, |c| legend(c, Rect::from_xywh(0.0, 0.0, width, 400.0).unwrap(), map, ("", 1), None, opts, 1.0));
         let hits: Vec<u32> = (0..pm.height())
@@ -1445,21 +1469,24 @@ fn a_web_layers_legend_is_its_services_picture() {
         show_no_data: false,
         hide_other: false,
         exclude: &[],
+        layer_order: &[],
         labels: &NO_LABELS,
         scale: 1e6,
         size: 1.0,
         names: true,
         text_size: 9.0,
         class_labels: &NO_CLASS_LABELS,
+        counts: None,
+        sizes: Default::default(),
     };
     crate::canvas::with_canvas(&mut pm, |c| legend(c, Rect::from_xywh(0.0, 0.0, 70.0, 200.0).unwrap(), &map, ("", 1), None, opts, 1.0));
     let red_rows =
         (0..pm.height()).filter(|&y| (0..pm.width()).any(|x| pm.pixel(x, y).is_some_and(|p| p.red() > 200 && p.green() < 60))).count();
     assert!(red_rows >= 2 * 63, "both pictures, {red_rows} rows");
-    let names: Vec<&str> = legend_rows(&map, None, &opts)
+    let names: Vec<String> = legend_rows(&map, None, &opts)
         .iter()
         .filter_map(|r| match r {
-            LegendRow::Head(n) => Some(*n),
+            LegendRow::Head(n) => Some(n.to_string()),
             _ => None,
         })
         .collect();
@@ -1469,11 +1496,11 @@ fn a_web_layers_legend_is_its_services_picture() {
     let lower = map.add_dataset(rustgis_data::Dataset::new("Lower", GeometryType::Point, vec![]));
     map.add_dataset(rustgis_data::Dataset::new("Upper", GeometryType::Point, vec![]));
     map.tiles[1].over = Some(lower);
-    let listed: Vec<&str> = legend_rows(&map, None, &opts)
+    let listed: Vec<String> = legend_rows(&map, None, &opts)
         .iter()
         .filter_map(|r| match r {
-            LegendRow::Head(n) => Some(*n),
-            LegendRow::Plain(_, name) => Some(*name),
+            LegendRow::Head(n) => Some(n.to_string()),
+            LegendRow::Plain(_, name) => Some(name.to_string()),
             _ => None,
         })
         .collect();
@@ -1631,6 +1658,7 @@ fn frame_coverage_leaves_out_layers_that_only_outline() {
         class_fills: [("a".to_string(), vec![rustgis_map::fills::FillLayer::default()])].into(),
         other_fills: Vec::new(),
         expression: None,
+        keep_order: false,
     };
     assert!(!only_outlines(l), "No Fill's symbols leave a class's stacked fill drawn");
     l.no_fill = Some(rustgis_map::NoFill::Override);
@@ -1695,6 +1723,7 @@ fn frame_coverage_leaves_out_one_colour_fills_beside_classes() {
             class_fills: Default::default(),
             other_fills: Vec::new(),
             expression: None,
+            keep_order: false,
         };
     }
     let beside_classes = count(&mut map);
@@ -1726,6 +1755,7 @@ fn frame_coverage_leaves_out_one_colour_fills_beside_classes() {
             class_fills: Default::default(),
             other_fills: Vec::new(),
             expression: None,
+            keep_order: false,
         };
     }
     let drawn = |map: &mut Map, judged: (f64, f64)| {
@@ -1763,18 +1793,22 @@ fn a_legends_rows_go_into_columns() {
             class_fills: Default::default(),
             other_fills: Vec::new(),
             expression: None,
+            keep_order: false,
         };
     }
     let opts = || LegendOptions {
         show_no_data: false,
         hide_other: false,
         exclude: &[],
+        layer_order: &[],
         labels: &NO_LABELS,
         scale: 1e6,
         size: 1.0,
         names: true,
         text_size: 9.0,
         class_labels: &NO_CLASS_LABELS,
+        counts: None,
+        sizes: Default::default(),
     };
     let rows = legend_rows(&map, None, &opts());
     assert_eq!(rows.len(), 32);
@@ -1786,7 +1820,13 @@ fn a_legends_rows_go_into_columns() {
     let (starts, fits) = flow_at(&rows, 3, 5.0 * LEGEND_ROW, (1e6, 1.0));
     assert_eq!((starts, fits), (vec![0, 5, 10], false));
     // A layer's name isn't left at the foot of a column; the last, with none under it, can be.
-    let heads = [LegendRow::Head("a"), LegendRow::Head("b"), LegendRow::Head("c"), LegendRow::Head("d"), LegendRow::Head("e")];
+    let heads = [
+        LegendRow::Head("a".into()),
+        LegendRow::Head("b".into()),
+        LegendRow::Head("c".into()),
+        LegendRow::Head("d".into()),
+        LegendRow::Head("e".into()),
+    ];
     assert_eq!(flow_at(&heads, 3, 3.0 * LEGEND_ROW, (1e6, 1.0)), (vec![0, 2], true));
 
     let sizes = legend_sizes_mm(&mut map, 1e6, true, false, (&[], &NO_LABELS)).unwrap();
@@ -1850,6 +1890,7 @@ fn classed_point_map(classes: Vec<(String, rustgis_map::Symbol)>, small: rustgis
             class_fills: Default::default(),
             other_fills: Vec::new(),
             expression: None,
+            keep_order: false,
         };
     })
 }
@@ -1865,12 +1906,15 @@ fn a_layers_name_stays_with_its_class_only_in_columns() {
         show_no_data: false,
         hide_other: true,
         exclude: &[],
+        layer_order: &[],
         labels: &NO_LABELS,
         scale: 1e6,
         size: 1.0,
         names: true,
         text_size: 9.0,
         class_labels: &NO_CLASS_LABELS,
+        counts: None,
+        sizes: Default::default(),
     };
     let rows = legend_rows(&map, None, &opts());
     let (starts, _) = flow_at(&rows, 2, LEGEND_ROW, (1e6, 1.0));
@@ -1899,12 +1943,15 @@ fn a_legends_columns_hold_large_point_symbols() {
         show_no_data: false,
         hide_other: true,
         exclude: &[],
+        layer_order: &[],
         labels: &NO_LABELS,
         scale: 1e6,
         size: 1.0,
         names: true,
         text_size: 9.0,
         class_labels: &NO_CLASS_LABELS,
+        counts: None,
+        sizes: Default::default(),
     };
     let rows = legend_rows(&map, None, &opts);
     let tall = rows[1].height(1e6, 1.0);
@@ -1963,6 +2010,7 @@ fn point_rows_map(n: usize, symbol_size: Option<f64>) -> Map {
             class_fills: Default::default(),
             other_fills: Vec::new(),
             expression: None,
+            keep_order: false,
         };
     }
     map
@@ -1976,11 +2024,14 @@ fn opts(names: bool) -> LegendOptions<'static> {
         hide_other: false,
         names,
         exclude: &[],
+        layer_order: &[],
         labels: &NO_LABELS,
         scale: 1e6,
         size: 1.0,
         text_size,
         class_labels: &NO_CLASS_LABELS,
+        counts: None,
+        sizes: Default::default(),
     }
 }
 
@@ -1991,7 +2042,7 @@ fn titled(map: &Map, title: &str, (w, h): (f32, f32), (columns, fit): (usize, Le
     pm.fill(tiny_skia::Color::WHITE);
     let opts = LegendOptions { size: legend_size(text_size), text_size, ..opts(true) };
     crate::canvas::with_canvas(&mut pm, |c| {
-        legend_missing(c, Rect::from_xywh(0.0, 0.0, w, h).unwrap(), map, (title, columns, fit), None, opts, INK, 1.0);
+        legend_missing(c, Rect::from_xywh(0.0, 0.0, w, h).unwrap(), map, ((title, ""), columns, fit), None, opts, INK, 1.0);
     });
     pm
 }
@@ -2103,6 +2154,7 @@ fn row_kinds(rows: &[LegendRow]) -> Vec<String> {
             LegendRow::Head(_) => "Head".into(),
             LegendRow::Class(..) => "Class".into(),
             LegendRow::Picture(_) => "Picture".into(),
+            LegendRow::Sizes(..) => "Sizes".into(),
         })
         .collect()
 }
@@ -2138,7 +2190,7 @@ fn layer_names_can_be_left_off_a_legend() {
     let labels = BTreeMap::from([("Parks".to_string(), "Green space".to_string())]);
     for names in [true, false] {
         let rows = legend_rows(&map, None, &LegendOptions { labels: &labels, ..opts(names) });
-        assert!(rows.iter().any(|row| matches!(row, LegendRow::Plain(_, "Green space"))), "names {names}");
+        assert!(rows.iter().any(|row| matches!(row, LegendRow::Plain(_, name) if name == "Green space")), "names {names}");
     }
     // Measured as drawn: two rows less in one column, the picture's height the same either way.
     let height = |layer_names: bool| {
@@ -2149,8 +2201,11 @@ fn layer_names_can_be_left_off_a_legend() {
             layer_names,
             text_size: rustgis_map::layout::LEGEND_TEXT_PT,
             exclude: &[],
+            layer_order: &[],
             labels: &NO_LABELS,
             class_labels: &NO_CLASS_LABELS,
+            show_counts: false,
+            sizes: Default::default(),
         };
         legend_sizes_asked_mm(&mut map.clone(), 1e6, &asked).unwrap()[0].1
     };
@@ -2191,13 +2246,38 @@ fn a_fitted_legend_draws_as_a_manual_legend_of_its_fitted_size() {
         let manual_opts = LegendOptions { size: f.size, text_size: f.text_size, ..opts(true) };
         crate::canvas::with_canvas(&mut below, |c| {
             let r = Rect::from_xywh(0.0, title, rows_room.0, rows_room.1).unwrap();
-            legend_missing(c, r, &map, ("", f.columns, LegendFit::Manual), None, manual_opts, INK, 1.0);
+            legend_missing(c, r, &map, (("", ""), f.columns, LegendFit::Manual), None, manual_opts, INK, 1.0);
         });
         let line = 600 * 4;
         let (top, rest) = with_title.data().split_at(title as usize * line);
         assert!(top == &manual.data()[..title as usize * line], "{fit:?}: the title at its own size");
         let from = (title.ceil() as usize - title as usize) * line;
         assert!(rest[from..] == below.data()[(title.ceil() as usize * line)..], "{fit:?}: the rows at the fitted size");
+    }
+}
+
+/// A subtitle takes one row under the title, or the first row without one, and the legend's rows
+/// are drawn as they are in a box starting under it (#3324).
+#[test]
+fn a_subtitle_takes_one_row_over_the_legends_rows() {
+    let map = rows_map(4);
+    let draw = |top: f32, head: (&str, &str)| {
+        let mut pm = Pixmap::new(600, 600).unwrap();
+        pm.fill(tiny_skia::Color::WHITE);
+        crate::canvas::with_canvas(&mut pm, |c| {
+            let r = Rect::from_xywh(0.0, top, 300.0, 400.0).unwrap();
+            legend_missing(c, r, &map, (head, 1, LegendFit::Manual), None, opts(true), INK, 1.0);
+        });
+        pm
+    };
+    let line = 600 * 4;
+    for title in ["", "Key"] {
+        let head = if title.is_empty() { 0.0 } else { LEGEND_ROW * LEGEND_TITLE_ROWS } + LEGEND_ROW;
+        let (with, without) = (draw(0.0, (title, "By region")), draw(head, ("", "")));
+        let (from, to) = ((head - LEGEND_ROW).ceil() as usize * line, head as usize * line);
+        assert!(with.data()[from..to].iter().any(|&b| b != 255), "{title:?}: the subtitle's row has ink");
+        let rows = head.ceil() as usize * line;
+        assert!(with.data()[rows..] == without.data()[rows..], "{title:?}: the rows start under it");
     }
 }
 
@@ -2221,6 +2301,7 @@ fn fit_page(map: Map, (w, h): (f64, f64), (columns, fit): (usize, LegendFit), (t
             hide_other: false,
             show_no_data: false,
             exclude: Vec::new(),
+            layer_order: Default::default(),
             columns,
             labels: BTreeMap::new(),
             color: None,
@@ -2228,6 +2309,9 @@ fn fit_page(map: Map, (w, h): (f64, f64), (columns, fit): (usize, LegendFit), (t
             fit,
             show_layer_names: rustgis_map::layout::LayerNames::Shown,
             class_labels: Default::default(),
+            show_counts: Default::default(),
+            subtitle: Default::default(),
+            sizes: Default::default(),
         },
     );
     let scale = frame_render_scale(&map, Coord::new(0.0, 0.0), 150_000_000.0);
@@ -2247,8 +2331,11 @@ fn a_legends_fit_is_the_same_at_every_resolution() {
         layer_names: true,
         text_size: 9.0,
         exclude: &[],
+        layer_order: &[],
         labels: &NO_LABELS,
         class_labels: &NO_CLASS_LABELS,
+        show_counts: false,
+        sizes: Default::default(),
     };
     for (fit, room) in [(LegendFit::AdjustSize, (40.0, 20.0 * row)), (LegendFit::AdjustColumns, (100.0, 12.0 * row))] {
         let (page, mut maps, scale) = fit_page(rows_map(32), room, (1, fit), ("", 9.0));
@@ -2285,8 +2372,11 @@ fn a_fitted_legend_exports_as_a_manual_legend_of_its_fitted_size() {
         layer_names: true,
         text_size: 9.0,
         exclude: &[],
+        layer_order: &[],
         labels: &NO_LABELS,
         class_labels: &NO_CLASS_LABELS,
+        show_counts: false,
+        sizes: Default::default(),
     };
     let info = PageInfo::default();
     let export = |(page, mut maps, _): (Layout, Vec<Map>, f64)| {
@@ -2409,7 +2499,7 @@ fn drawn_legend(map: &Map, (w, h): (f32, f32), (columns, fit): (usize, LegendFit
     pm.fill(tiny_skia::Color::WHITE);
     let opts = LegendOptions { hide_other: true, ..opts(false) };
     crate::canvas::with_canvas(&mut pm, |c| {
-        legend_missing(c, Rect::from_xywh(0.0, 0.0, w, h).unwrap(), map, ("", columns, fit), None, opts, INK, 1.0);
+        legend_missing(c, Rect::from_xywh(0.0, 0.0, w, h).unwrap(), map, (("", ""), columns, fit), None, opts, INK, 1.0);
     });
     pm
 }
@@ -2613,8 +2703,11 @@ fn a_legend_measured_in_its_own_columns_lays_out_only_those() {
         layer_names: true,
         text_size: 9.0,
         exclude: &[],
+        layer_order: &[],
         labels: &NO_LABELS,
         class_labels: &NO_CLASS_LABELS,
+        show_counts: false,
+        sizes: Default::default(),
     };
     let six = legend_sizes_asked_mm(&mut map, 1e6, &asked).unwrap();
     for (columns, laid_in) in [(0, 1), (1, 1), (2, 2), (3, 3), (6, 6), (9, 6)] {
@@ -2650,6 +2743,7 @@ fn a_legend_shows_a_layers_label() {
             class_fills: Default::default(),
             other_fills: Vec::new(),
             expression: None,
+            keep_order: false,
         };
     }
     let labels =
@@ -2659,17 +2753,21 @@ fn a_legend_shows_a_layers_label() {
             show_no_data: false,
             hide_other: true,
             exclude: &[],
+            layer_order: &[],
             labels,
             scale: 1e6,
             size: 1.0,
             names: true,
             text_size: 9.0,
             class_labels: &NO_CLASS_LABELS,
+            counts: None,
+            sizes: Default::default(),
         };
         legend_rows(&map, None, &opts)
             .iter()
             .filter_map(|r| match r {
-                LegendRow::Head(n) | LegendRow::Plain(_, n) => Some(n.to_string()),
+                LegendRow::Head(n) => Some(n.to_string()),
+                LegendRow::Plain(_, n) => Some(n.to_string()),
                 _ => None,
             })
             .collect()
@@ -2694,12 +2792,15 @@ fn a_legend_shows_a_layers_label() {
             show_no_data: false,
             hide_other: true,
             exclude: &[],
+            layer_order: &[],
             labels,
             scale: 1e6,
             size: 1.0,
             names: true,
             text_size: 9.0,
             class_labels: &NO_CLASS_LABELS,
+            counts: None,
+            sizes: Default::default(),
         };
         crate::canvas::with_canvas(&mut pm, |c| {
             legend(c, Rect::from_xywh(0.0, 0.0, 400.0, 200.0).unwrap(), &map, ("", 1), None, opts, 1.0)
@@ -2737,6 +2838,7 @@ fn legends_leave_out_what_the_frame_does_not_draw() {
             class_fills: Default::default(),
             other_fills: Vec::new(),
             expression: None,
+            keep_order: false,
         };
     }
     // How far down the legend draws, in pixels.
@@ -2747,12 +2849,15 @@ fn legends_leave_out_what_the_frame_does_not_draw() {
             show_no_data: false,
             hide_other,
             exclude,
+            layer_order: &[],
             labels: &NO_LABELS,
             scale: 1e6,
             size: 1.0,
             names: true,
             text_size: 9.0,
             class_labels: &NO_CLASS_LABELS,
+            counts: None,
+            sizes: Default::default(),
         };
         crate::canvas::with_canvas(&mut pm, |c| {
             legend(c, Rect::from_xywh(0.0, 0.0, 300.0, 400.0).unwrap(), map, ("", 1), drawn, opts, 1.0)
@@ -2786,12 +2891,15 @@ fn legends_leave_out_what_the_frame_does_not_draw() {
                     show_no_data: false,
                     hide_other: false,
                     exclude: &[],
+                    layer_order: &[],
                     labels: &NO_LABELS,
                     scale: 1e6,
                     size: 1.0,
                     names: true,
                     text_size: 9.0,
                     class_labels: &NO_CLASS_LABELS,
+                    counts: None,
+                    sizes: Default::default(),
                 },
                 1.0,
             )
@@ -2923,6 +3031,10 @@ fn a_page_says_why_a_frame_drew_no_cast_shadows() {
         rock: None,
         ambient: None,
         balanced: false,
+        shadow_softness: None,
+        aerial: 0.0,
+        terrain_type: 0.0,
+        flats: None,
     };
     for shadow in [0.0, 1.0] {
         let map = ramp_map(relief(shadow), rustgis_map::raster::Stretch::MinMax);
@@ -2937,15 +3049,60 @@ fn a_page_says_why_a_frame_drew_no_cast_shadows() {
     r.overview = Some((1000, 10));
     rl.data = Some(std::sync::Arc::new(r));
     let (_, said) = crate::shadows_said(|| colorbar_page(&map, Orientation::Horizontal, false, ""));
+    // And that its picture is less than the page needs: its file can't be read here.
+    let undrawn = "a layer couldn't be drawn in full, so parts of it may be empty or coarse: dem: dem.tif: ";
     let said = said.notices;
-    assert_eq!(said.len(), 1, "{said:?}");
+    assert_eq!(said.len(), 2, "{said:?}");
     assert!(said[0].starts_with("dem: ") && said[0].contains("read in place"), "{said:?}");
+    assert!(said[1].starts_with(undrawn), "{said:?}");
     // What the map view's frame said is not a page's: a clean page drawn after it says nothing.
     let camera = rustgis_map::Camera { center: rustgis_geom::lonlat_to_merc(Coord::new(0.5, 0.5)), res: 2000.0, bearing: 0.0, pitch: 0.0 };
     crate::render(&mut map, &crate::View { width: 64.0, height: 64.0, pixels_per_point: 1.0, camera, sky: false });
     let clean = ramp_map(relief(0.0), rustgis_map::raster::Stretch::MinMax);
     let (_, said) = crate::shadows_said(|| colorbar_page(&clean, Orientation::Horizontal, false, ""));
     assert!(said.notices.is_empty(), "{said:?}");
+}
+
+/// An export refused for a raster read in place says that raster's own reason, not that of a layer
+/// whose name goes on from its name with a colon.
+#[test]
+fn a_refused_export_says_the_refused_layers_own_reason() {
+    crate::tiles::tests::serve();
+    let mut map = ramp_map(rustgis_map::raster::RasterRenderer::Rgb { red: 0, green: 0, blue: 0 }, rustgis_map::raster::Stretch::MinMax);
+    let rl = map.layers.iter_mut().find_map(|l| l.raster.as_mut()).unwrap();
+    rl.in_place = true;
+    let mut r = (**rl.data.as_ref().unwrap()).clone();
+    r.overview = Some((1000, 10));
+    rl.data = Some(std::sync::Arc::new(r));
+    // Fails, and is drawn (and so said) before the raster.
+    let failing = "https://tiles.test/unknown-refused/{z}/{x}/{y}.png";
+    map.tiles = vec![rustgis_map::TileLayer::new("dem: tiles", rustgis_map::TileKind::Raster, failing)];
+    let camera = rustgis_map::Camera { center: rustgis_geom::lonlat_to_merc(Coord::new(0.5, 0.995)), res: 100.0, bearing: 0.0, pitch: 0.0 };
+    let view = crate::View { width: 64.0, height: 64.0, pixels_per_point: 1.0, camera, sky: false };
+    let drawn = crate::render_complete(&mut map, &view).unwrap();
+    assert!(drawn.tile_errors.first().is_some_and(|e| e.starts_with("dem: tiles: ")), "{:?}", drawn.tile_errors);
+    // Nor that of one named as its error begins.
+    map.tiles.insert(0, rustgis_map::TileLayer::new("dem: dem.tif", rustgis_map::TileKind::Raster, failing));
+    let refused = crate::render_png(&mut map, &view).unwrap_err();
+    assert_eq!(refused, "dem: dem.tif: only http:// and https:// addresses are fetched, so the image isn't written");
+}
+
+/// A map PDF says a raster read in place that is drawn from less than it needs: unlike a PNG or a
+/// GeoTIFF, it doesn't refuse one.
+#[test]
+fn a_map_pdf_says_a_raster_read_in_place_drawn_from_less() {
+    let mut map = ramp_map(rustgis_map::raster::RasterRenderer::Rgb { red: 0, green: 0, blue: 0 }, rustgis_map::raster::Stretch::MinMax);
+    let rl = map.layers.iter_mut().find_map(|l| l.raster.as_mut()).unwrap();
+    rl.in_place = true;
+    let mut r = (**rl.data.as_ref().unwrap()).clone();
+    r.overview = Some((1000, 10));
+    rl.data = Some(std::sync::Arc::new(r));
+    let camera = rustgis_map::Camera { center: rustgis_geom::lonlat_to_merc(Coord::new(0.5, 0.995)), res: 100.0, bearing: 0.0, pitch: 0.0 };
+    let view = crate::View { width: 64.0, height: 64.0, pixels_per_point: 1.0, camera, sky: false };
+    let (pdf, said) = crate::shadows_said(|| crate::render_drawing(&mut map, &view));
+    assert!(pdf.is_ok());
+    let undrawn = "a layer couldn't be drawn in full, so parts of it may be empty or coarse: dem: dem.tif: ";
+    assert_eq!(said.notices.iter().filter(|n| n.starts_with(undrawn)).count(), 1, "{:?}", said.notices);
 }
 
 /// A page with maps showing copies of one relief (each layer the first of its map, so with the
@@ -2975,6 +3132,10 @@ fn page_settles_with_suns(suns: &[f64]) {
             rock: None,
             ambient: None,
             balanced: false,
+            shadow_softness: None,
+            aerial: 0.0,
+            terrain_type: 0.0,
+            flats: None,
         };
         let mut m = Map::new(name.clone());
         assert_eq!(m.add_raster("dem", copy), 1);
@@ -3021,6 +3182,183 @@ fn many_maps_lit_otherwise_on_a_page_all_get_their_shadows() {
     page_settles_with_suns(&[315.0, 135.0, 45.0, 225.0, 0.0]);
 }
 
+/// A page exported with a relief's shadow softness (#3144): left out or set to the default's own
+/// value it draws today's pixels; a crisp or a wide one draws other pixels, the change growing
+/// with the distance from the default.
+#[test]
+fn a_reliefs_shadow_softness_changes_its_page_only_off_the_default() {
+    use rustgis_data::raster::{ColorHint, Crs, GeoTransform, Raster};
+    let n = 300usize;
+    let heights: Vec<f32> = (0..n * n).map(|i| (((i % n) as f32 / 9.0).sin() + ((i / n) as f32 / 7.0).cos()) * 400.0).collect();
+    let gt = GeoTransform { origin_x: -1.0, origin_y: 1.0, pixel_width: 2.0 / n as f64, pixel_height: -2.0 / n as f64 };
+    let dem = Raster::new("dem", n as u32, n as u32, vec![heights], gt, Crs::LonLat, None, ColorHint::Gray, "Float32").unwrap();
+    let page = |softness: Option<f64>| {
+        let mut rl = rustgis_map::raster::RasterLayer::from_path(dem.clone(), "dem.tif");
+        rl.style.renderer = rustgis_map::raster::RasterRenderer::ShadedRelief {
+            band: 0,
+            ramp: None,
+            azimuth: 315.0,
+            altitude: 15.0,
+            // Slopes up to about 35°, so that much of the page lies in or at the edge of a shadow.
+            z_factor: 12.0,
+            shadow: 1.0,
+            sky: 0.0,
+            fill: 0.0,
+            rock: None,
+            ambient: None,
+            balanced: false,
+            shadow_softness: softness,
+            aerial: 0.0,
+            terrain_type: 0.0,
+            flats: None,
+        };
+        let mut m = Map::new("m");
+        assert_eq!(m.add_raster("dem", rl), 1);
+        let mut l = Layout::new("Layout", 100.0, 100.0);
+        let frame = ElementKind::MapFrame {
+            map: "m".into(),
+            center: Coord::new(0.0, 0.0),
+            scale: 2.5e6,
+            shape: FrameShape::Rectangle,
+            grid: None,
+            sections: Vec::new(),
+            extent_of: None,
+            extent_color: rustgis_map::layout::INDICATOR_COLOR,
+            extent_width: rustgis_map::layout::INDICATOR_WIDTH,
+            border_color: rustgis_map::layout::FRAME_BORDER_COLOR,
+            border_width: rustgis_map::layout::FRAME_BORDER_WIDTH,
+            bearing: 0.0,
+            pitch: 0.0,
+        };
+        l.add("m", (5.0, 5.0, 90.0, 90.0), frame);
+        let (drawn, said) = crate::shadows_said(|| render(&l, &mut [m], 48.0, &PageInfo::default()));
+        assert!(said.notices.is_empty() && !said.to_come, "{softness:?}: {said:?}");
+        drawn.unwrap().data().to_vec()
+    };
+    let today = page(None);
+    assert_eq!(page(Some(rustgis_map::shadow::SOFT_EDGE)), today, "the default's own value draws today's page");
+    // The mean change of a channel from today's page.
+    let change = |other: &[u8]| {
+        assert_eq!(other.len(), today.len());
+        other.iter().zip(&today).map(|(a, b)| f64::from(a.abs_diff(*b))).sum::<f64>() / today.len() as f64
+    };
+    let (crisp, wide, widest) = (change(&page(Some(1.0))), change(&page(Some(10.0))), change(&page(Some(15.0))));
+    assert!(crisp > 0.0 && wide > 0.0, "crisp {crisp}, wide {wide}");
+    assert!(widest > wide, "wide {wide}, widest {widest}");
+}
+
+/// A page whose frame and colour bar draw a relief rising eastward with aerial perspective (#3141)
+/// is lighter the stronger the setting, its low ground hazed; the default draws it as before.
+#[test]
+fn a_reliefs_aerial_perspective_lightens_its_page() {
+    let page = |aerial| {
+        let relief = rustgis_map::raster::RasterRenderer::ShadedRelief {
+            band: 0,
+            ramp: Some(rustgis_map::Ramp::Terrain),
+            azimuth: 315.0,
+            altitude: 30.0,
+            z_factor: 1.0,
+            shadow: 0.0,
+            sky: 0.0,
+            fill: 0.0,
+            rock: None,
+            ambient: None,
+            balanced: false,
+            shadow_softness: None,
+            aerial,
+            terrain_type: 0.0,
+            flats: None,
+        };
+        let map = ramp_map(relief, rustgis_map::raster::Stretch::MinMax);
+        colorbar_page(&map, Orientation::Horizontal, false, "").data().iter().map(|c| u64::from(*c)).sum::<u64>()
+    };
+    let (none, some, full) = (page(0.0), page(0.6), page(1.0));
+    assert!(none < some && some < full, "{none} {some} {full}");
+}
+
+/// A page whose frame draws gentle hills (#3142) has more contrast with a positive terrain type and
+/// less with a negative one; its colour bar, which shows flat ground, is the same at any setting.
+#[test]
+fn a_reliefs_terrain_type_changes_its_frames_contrast_not_its_colour_bar() {
+    use rustgis_data::raster::{ColorHint, Crs, GeoTransform, Raster};
+    let n = 300usize;
+    // Hills 800 m high and about 60 km across, on cells of about 740 m: slopes of a few degrees.
+    let heights: Vec<f32> = (0..n * n).map(|i| (((i % n) as f32 / 9.0).sin() + ((i / n) as f32 / 7.0).cos()) * 400.0).collect();
+    let gt = GeoTransform { origin_x: -1.0, origin_y: 1.0, pixel_width: 2.0 / n as f64, pixel_height: -2.0 / n as f64 };
+    let dem = Raster::new("dem", n as u32, n as u32, vec![heights], gt, Crs::LonLat, None, ColorHint::Gray, "Float32").unwrap();
+    // The frame's grey levels, from 20 to 110 pixels down and 20 to 170 across, and the colour bar's pixels.
+    let page = |terrain_type: f64| {
+        let mut rl = rustgis_map::raster::RasterLayer::from_path(dem.clone(), "dem.tif");
+        rl.style.renderer = rustgis_map::raster::RasterRenderer::ShadedRelief {
+            band: 0,
+            ramp: Some(rustgis_map::Ramp::Terrain),
+            azimuth: 315.0,
+            altitude: 45.0,
+            z_factor: 1.0,
+            shadow: 0.0,
+            sky: 0.0,
+            fill: 0.0,
+            rock: None,
+            ambient: None,
+            balanced: false,
+            shadow_softness: None,
+            aerial: 0.0,
+            terrain_type,
+            flats: None,
+        };
+        let mut m = Map::new("m");
+        assert_eq!(m.add_raster("dem", rl), 1);
+        let mut l = Layout::new("Layout", 100.0, 100.0);
+        let frame = ElementKind::MapFrame {
+            map: "m".into(),
+            center: Coord::new(0.0, 0.0),
+            scale: 2.5e6,
+            shape: FrameShape::Rectangle,
+            grid: None,
+            sections: Vec::new(),
+            extent_of: None,
+            extent_color: rustgis_map::layout::INDICATOR_COLOR,
+            extent_width: rustgis_map::layout::INDICATOR_WIDTH,
+            border_color: rustgis_map::layout::FRAME_BORDER_COLOR,
+            border_width: rustgis_map::layout::FRAME_BORDER_WIDTH,
+            bearing: 0.0,
+            pitch: 0.0,
+        };
+        let frame = l.add("m", (5.0, 5.0, 90.0, 60.0), frame);
+        let bar = ElementKind::Colorbar {
+            frame,
+            layer: Some("dem".into()),
+            title: String::new(),
+            orientation: Orientation::Horizontal,
+            ticks: 5,
+            tick_side: TickSide::End,
+            reverse: false,
+            color: None,
+        };
+        l.add("Colorbar", (10.0, 72.0, 80.0, 20.0), bar);
+        let drawn = render(&l, &mut [m], 48.0, &PageInfo::default()).unwrap();
+        let w = drawn.width() as usize;
+        let px = |x: usize, y: usize| &drawn.data()[(y * w + x) * 4..(y * w + x) * 4 + 4];
+        let greys: Vec<f64> = (20..110)
+            .flat_map(|y| (20..170).map(move |x| (y, x)))
+            .map(|(y, x)| px(x, y)[..3].iter().map(|c| f64::from(*c)).sum::<f64>() / 3.0)
+            .collect();
+        let bar: Vec<u8> = (136..175).flat_map(|y| (0..w).flat_map(move |x| px(x, y).to_vec())).collect();
+        (greys, bar)
+    };
+    let spread = |greys: &[f64]| {
+        let mean = greys.iter().sum::<f64>() / greys.len() as f64;
+        (greys.iter().map(|g| (g - mean).powi(2)).sum::<f64>() / greys.len() as f64).sqrt()
+    };
+    let (today, today_bar) = page(0.0);
+    let (hills, hills_bar) = page(0.6);
+    let (steep, steep_bar) = page(-0.6);
+    assert!(today_bar.iter().any(|c| *c < 200), "the colour bar is drawn");
+    assert!(hills_bar == today_bar && steep_bar == today_bar, "the colour bar is the same at any terrain type");
+    let (today, hills, steep) = (spread(&today), spread(&hills), spread(&steep));
+    assert!(steep < today && today < hills, "{steep} {today} {hills}");
+}
+
 /// A map with one 100 × 1 raster valued 0–99 by column, styled by `renderer`.
 fn ramp_map(renderer: rustgis_map::raster::RasterRenderer, stretch: rustgis_map::raster::Stretch) -> Map {
     use rustgis_data::raster::{ColorHint, Crs, GeoTransform, Raster};
@@ -3064,12 +3402,15 @@ fn a_legend_lists_a_classified_rasters_classes() {
         show_no_data: false,
         hide_other: true,
         exclude: &[],
+        layer_order: &[],
         labels: &NO_LABELS,
         scale: 1e6,
         size: 1.0,
         names: true,
         text_size: 9.0,
         class_labels: &NO_CLASS_LABELS,
+        counts: None,
+        sizes: Default::default(),
     };
     let labels = |rows: &[LegendRow]| -> Vec<String> {
         rows.iter()
@@ -3078,6 +3419,7 @@ fn a_legend_lists_a_classified_rasters_classes() {
                 LegendRow::Class(_, en) => en.label.clone(),
                 LegendRow::Plain(_, name) => format!("plain {name}"),
                 LegendRow::Picture(_) => "picture".into(),
+                LegendRow::Sizes(..) => "sizes".into(),
             })
             .collect()
     };
@@ -5591,6 +5933,7 @@ fn a_frames_attribution_keeps_clear_of_its_grid_labels() {
         tiles_pending: false,
         data_pending: false,
         tile_errors: Vec::new(),
+        absent: Vec::new(),
         partial: Vec::new(),
         pending_in_place: Vec::new(),
         recorded: None,
@@ -5849,7 +6192,7 @@ const PINNED_LEGEND_MEASURES: [u64; 18] = [
     0x0de9_b39c_7273_61da, // 14: no-data rows, two columns
     0x6de4_4bc0_7e82_51cc, // 15: across the right edge
     0xbf3a_eef4_592a_7206, // 16: shorter than its title
-    0x7249_b531_f330_3a30, // 17: nothing to list
+    0x4ad5_1f0c_6756_5855, // 17: nothing to list, zero heights canonicalized
     0x18ef_3e69_73a3_50c9, // 18: what the frame draws, no-data asked
 ];
 
@@ -5902,12 +6245,92 @@ fn legends_draw_as_before() {
         };
         let sizes =
             legend_sizes_with_no_data_mm(&mut maps[0], scale, *all_classes, *hide_other, (*show_no_data, *text_size), (exclude, labels));
-        // The first three only: these are the column counts main measures.
-        said.push_str(&format!("{:?}\n", sizes.map(|s| [s[0], s[1], s[2]])));
+        // The first three only: these are the column counts main measures. Adding positive zero
+        // canonicalizes signed zero, which empty sums/maxima can give different signs on different
+        // architectures, without rounding any other dimension or changing the drawing pins.
+        let sizes = sizes.map(|s| [s[0], s[1], s[2]].map(|(w, h)| (w + 0.0, h + 0.0)));
+        if page == 17 {
+            assert_eq!(sizes, Some([(0.0, 0.0); 3]), "the empty legend has no rows");
+        }
+        said.push_str(&format!("{sizes:?}\n"));
         measured.push((format!("page {page}"), fnv_bytes(said.as_bytes())));
     }
     let mut wrong = crate::layout::pin_mismatches("drawing", &drawn, &PINNED_LEGEND_PIXELS);
     wrong.extend(crate::layout::pin_mismatches("measures", &measured, &PINNED_LEGEND_MEASURES));
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// How [`pictures_draw_as_before`]'s pages drew before pictures remembered their file, in the
+/// built-in face, page by page: each page of [`crate::layout::picture_pin_pages`] at 96 dpi, pages
+/// 1 and 4 at 300 dpi after it; then a map graphic's picture twice.
+#[cfg(not(target_arch = "wasm32"))]
+const PINNED_PICTURE_PIXELS: [u64; 15] = [
+    0x9fa9_ca57_1c69_af27, // 1: the PNG in a wider box, 96 dpi
+    0x5752_b48f_072b_54d4, // 1: 300 dpi
+    0x7b3e_df0e_9fd1_f709, // 2: the PNG in a taller box
+    0x2def_df1a_abf3_c4ac, // 3: the JPEG
+    0x3440_95a3_d3dc_fb42, // 4: an empty image, a grey box with its word, 96 dpi
+    0xb771_eb09_bba9_f366, // 4: 300 dpi
+    0x3440_95a3_d3dc_fb42, // 5: not an image (page 4's: the same grey box in the same box)
+    0x3440_95a3_d3dc_fb42, // 6: declared too large (page 4's, as page 5)
+    0xd777_e3ef_447b_0fa6, // 7: an empty image in a box smaller than its word
+    0xe553_615c_19b6_2150, // 8: the PNG on a background
+    0xfa6f_1910_01a5_a96b, // 9: a hidden empty picture beside the PNG
+    0x6af5_c5c4_f5ee_41fa, // 10: the PNG across the page's right edge
+    0x418c_7184_49ad_1074, // 11: the PNG in a box about two pixels by one
+    0xebae_b1dc_c19e_9c2a, // a map graphic's PNG
+    0x6275_1960_a4b9_de0d, // a map graphic's JPEG at half opacity
+];
+
+/// A picture draws exactly as main drew it, page by page ([`crate::layout::picture_pin_pages`]):
+/// every page at 96 dpi, and pages 1 (a PNG in a wider box) and 4 (an empty image's grey box and
+/// its word) at 300 dpi too, which holds the scaling of the image and of the grey box's outline and
+/// word with the resolution: thirteen drawings. Then a map graphic's picture as a map draws it
+/// (`picture::draw`, which keeps decoded pictures as a layout's are): the PNG stretched over 60
+/// x 30 pixels, and the JPEG at half opacity over 20 x 40. In a process of its own, told to use the
+/// built-in face before any text.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn pictures_draw_as_before() {
+    if std::env::var_os("RUSTGIS_PICTURE_PIN_CHILD").is_none() {
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "layout::tests::pictures_draw_as_before", "--nocapture"])
+            .env("RUSTGIS_PICTURE_PIN_CHILD", "1")
+            .env("RUSTGIS_BUILTIN_FONTS", "1")
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{}\n{}", String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
+        assert!(String::from_utf8_lossy(&output.stdout).contains("1 passed"), "the test didn't run in the child process");
+        return;
+    }
+    let info = PageInfo::default();
+    let mut drawn = Vec::new();
+    for (i, (l, mut maps)) in crate::layout::picture_pin_pages().into_iter().enumerate() {
+        let page = i + 1;
+        // Pages 4 to 7 hold no picture that draws: their grey box is what is pinned.
+        let draws = l
+            .elements
+            .iter()
+            .any(|e| e.visible && matches!(&e.kind, ElementKind::Picture { image, .. } if crate::picture::decode(image).is_some()));
+        assert_eq!(draws, !(4..=7).contains(&page), "page {page}");
+        for dpi in if page == 1 || page == 4 { &[96.0, 300.0][..] } else { &[96.0][..] } {
+            let pm = render(&l, &mut maps, *dpi, &info).unwrap();
+            drawn.push((format!("page {page} at {dpi} dpi"), fnv(std::slice::from_ref(&pm))));
+        }
+    }
+    for (name, image, (w, h), opacity) in [
+        ("a map graphic's PNG", crate::layout::PIN_PNG, (60.0, 30.0), 1.0),
+        ("a map graphic's JPEG at half opacity", crate::layout::PIN_JPEG, (20.0, 40.0), 0.5),
+    ] {
+        use rustgis_data::{Dataset, Field, FieldType, GeometryType, Value};
+        let mut ds = Dataset::new("Graphics", GeometryType::Point, vec![Field::new("image", FieldType::Text)]);
+        ds.push(None, vec![Value::Text(image.into())]);
+        let mut pm = Pixmap::new(80, 50).unwrap();
+        pm.fill(tiny_skia::Color::WHITE);
+        crate::canvas::with_canvas(&mut pm, |c| crate::picture::draw(c, &ds, 0, (10.0, 5.0, 10.0 + w, 5.0 + h), opacity));
+        drawn.push((name.to_string(), fnv(std::slice::from_ref(&pm))));
+    }
+    let wrong = crate::layout::pin_mismatches("drawing", &drawn, &PINNED_PICTURE_PIXELS);
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
@@ -6965,12 +7388,15 @@ fn point_legend(map: &Map) -> Pixmap {
         show_no_data: false,
         hide_other: false,
         exclude: &[],
+        layer_order: &[],
         labels: &NO_LABELS,
         scale: 1e6,
         size: 1.0,
         names: true,
         text_size: 9.0,
         class_labels: &NO_CLASS_LABELS,
+        counts: None,
+        sizes: Default::default(),
     };
     crate::canvas::with_canvas(&mut pm, |c| legend(c, Rect::from_xywh(0.0, 0.0, 200.0, 200.0).unwrap(), map, ("", 1), None, opts, 1.0));
     pm
@@ -6984,12 +7410,15 @@ fn recorded_legend(map: &Map, side: u32) -> Pixmap {
         show_no_data: false,
         hide_other: false,
         exclude: &[],
+        layer_order: &[],
         labels: &NO_LABELS,
         scale: 1e6,
         size: 1.0,
         names: true,
         text_size: 9.0,
         class_labels: &NO_CLASS_LABELS,
+        counts: None,
+        sizes: Default::default(),
     };
     legend(&mut c, Rect::from_xywh(0.0, 0.0, side as f32, side as f32).unwrap(), map, ("", 1), None, opts, 1.0);
     let (_, _, items) = c.into_drawing().unwrap().finish();
@@ -7081,6 +7510,7 @@ fn a_legend_draws_a_point_as_the_map_does() {
             class_fills: Default::default(),
             other_fills: Vec::new(),
             expression: None,
+            keep_order: false,
         };
     });
     let got = point_legend(&map);
@@ -7209,12 +7639,15 @@ fn a_legend_grows_to_hold_a_large_point() {
         show_no_data: false,
         hide_other: false,
         exclude: &[],
+        layer_order: &[],
         labels: &NO_LABELS,
         scale: 1e6,
         size: 1.0,
         names: true,
         text_size: 9.0,
         class_labels: &NO_CLASS_LABELS,
+        counts: None,
+        sizes: Default::default(),
     };
     crate::canvas::with_canvas(&mut pm, |c| legend(c, Rect::from_xywh(0.0, 0.0, 200.0, 47.0).unwrap(), &map, ("", 1), None, opts, 1.0));
     assert!(pm.data() == blank.data());
@@ -7254,12 +7687,15 @@ fn a_legends_text_size_scales_its_rows_but_not_its_point_symbols() {
         show_no_data: false,
         hide_other: false,
         exclude: &[],
+        layer_order: &[],
         labels: &NO_LABELS,
         scale: 1e6,
         size: 2.0,
         names: true,
         text_size: 18.0,
         class_labels: &NO_CLASS_LABELS,
+        counts: None,
+        sizes: Default::default(),
     };
     crate::canvas::with_canvas(&mut pm, |c| legend(c, Rect::from_xywh(0.0, 0.0, 200.0, 200.0).unwrap(), &map, ("", 1), None, opts, 1.0));
     assert!(same_corner(&pm, &drawn_point(&s(40.0), &[], (24.0, 24.0), 1.0), 48, 48), "the symbol as the map draws it");
@@ -7558,6 +7994,7 @@ fn a_legend_draws_a_polygons_stacked_fills() {
             class_fills: [("a".to_string(), vec![hatch(black, 3.0)])].into_iter().collect(),
             other_fills: Vec::new(),
             expression: None,
+            keep_order: false,
         };
     });
     let pm = point_legend(&map);
@@ -7674,12 +8111,15 @@ fn a_recorded_point_is_cut_at_its_box() {
         show_no_data: false,
         hide_other: false,
         exclude: &[],
+        layer_order: &[],
         labels: &NO_LABELS,
         scale: 1e6,
         size: 1.0,
         names: true,
         text_size: 9.0,
         class_labels: &NO_CLASS_LABELS,
+        counts: None,
+        sizes: Default::default(),
     };
     legend(&mut c, Rect::from_xywh(0.5, 0.5, 2099.0, 2099.0).unwrap(), &map, ("", 1), None, opts, 1.0);
     let (_, _, items) = c.into_drawing().unwrap().finish();
@@ -7738,6 +8178,7 @@ fn a_legend_draws_a_class_with_its_own_marks() {
             class_fills: Default::default(),
             other_fills: Vec::new(),
             expression: None,
+            keep_order: false,
         };
     });
     let got = point_legend(&map);
@@ -7808,12 +8249,15 @@ fn an_oversized_point_stays_in_its_row() {
             show_no_data: false,
             hide_other: false,
             exclude: &[],
+            layer_order: &[],
             labels: &NO_LABELS,
             scale: 1e6,
             size: 1.0,
             names: true,
             text_size: 9.0,
             class_labels: &NO_CLASS_LABELS,
+            counts: None,
+            sizes: Default::default(),
         };
         crate::canvas::with_canvas(&mut pm, |c| {
             legend(c, Rect::from_xywh(0.0, 0.0, 2100.0, 2100.0).unwrap(), &map, ("", 1), None, opts, 1.0)
@@ -7847,12 +8291,15 @@ fn a_see_through_point_larger_than_the_canvas_covers_it_from_off_its_edge() {
         show_no_data: false,
         hide_other: false,
         exclude: &[],
+        layer_order: &[],
         labels: &NO_LABELS,
         scale: 1e6,
         size: 1.0,
         names: true,
         text_size: 9.0,
         class_labels: &NO_CLASS_LABELS,
+        counts: None,
+        sizes: Default::default(),
     };
     crate::canvas::with_canvas(&mut pm, |c| {
         legend(c, Rect::from_xywh(-50.0, -50.0, 2100.0, 2100.0).unwrap(), &map, ("", 1), None, opts, 1.0)
@@ -7882,6 +8329,7 @@ fn a_class_row_takes_the_wide_column_in_a_legends_size() {
             class_fills: Default::default(),
             other_fills: Vec::new(),
             expression: None,
+            keep_order: false,
         };
     });
     // The layer's name over the class: a row of 15 and one of 48, 6 + 48 + 6 before its label.
@@ -8237,14 +8685,52 @@ fn a_legend_labels_a_layers_classes_itself() {
         hide_other,
         names: true,
         exclude: &[],
+        layer_order: &[],
         labels: &NO_LABELS,
         class_labels,
+        counts: None,
         scale: 1e6,
         size: 1.0,
         text_size: 9.0,
+        sizes: Default::default(),
     };
     assert_eq!(labels_of(&legend_rows(&map, None, &opts(&listed, false))), ["c0", "c1", "c99"]);
     assert_eq!(class_row_labels(&map.layers[0]), ["c0", "c1", "c99"]);
+    for l in &map.layers {
+        assert_eq!(has_class_rows(l), !class_row_labels(l).is_empty(), "{}", l.name);
+    }
+    // Graduated Colors with no class, as an imported style can bring: its "No data" row is one.
+    let mut empty = rows_map(1);
+    let l = &mut empty.layers[0];
+    l.renderer = rustgis_map::Renderer::Graduated {
+        field: "g".into(),
+        breaks: Vec::new(),
+        symbols: Vec::new(),
+        ramp: rustgis_map::Ramp::Ember,
+        method: rustgis_map::ClassMethod::NaturalBreaks,
+        min: 0.0,
+        classes: 0,
+        class_labels: Default::default(),
+        class_strokes: Default::default(),
+        class_fills: Default::default(),
+    };
+    assert_eq!(class_row_labels(l), ["No data"]);
+    assert!(has_class_rows(l));
+    // One symbol: no row of its own until a diagram brings its categories.
+    l.renderer = rustgis_map::Renderer::Single(rustgis_map::Symbol::default_for(GeometryType::Point, 0));
+    assert!(class_row_labels(l).is_empty() && !has_class_rows(l));
+    l.diagram = Some(rustgis_map::DiagramSettings {
+        kind: rustgis_map::DiagramKind::Pie,
+        categories: vec![rustgis_map::DiagramCategory { field: "g".into(), colour: Rgba::rgb(255, 0, 0) }],
+        size: rustgis_map::DiagramSize::Fixed(12.0),
+        start_angle: 0.0,
+        background: None,
+        stroke: rustgis_map::DiagramSettings::default_stroke(),
+        stroke_width: 0.75,
+        labels: rustgis_map::DiagramLabel::None,
+    });
+    assert_eq!(class_row_labels(l), ["g"]);
+    assert!(has_class_rows(l));
     let mut own = ClassLabels::default();
     own.by_layer.insert(
         "PTS".into(),
@@ -8263,12 +8749,195 @@ fn a_legend_labels_a_layers_classes_itself() {
             layer_names: true,
             text_size: 9.0,
             exclude: &[],
+            layer_order: &[],
             labels: &NO_LABELS,
             class_labels,
+            show_counts: false,
+            sizes: Default::default(),
         };
         legend_size_asked_mm(&mut map, 1e6, &asked, 1).unwrap().0
     };
     let plain = width(&listed);
     own.by_layer.get_mut("PTS").unwrap().insert("c1".into(), "A much longer text for the second class".into());
     assert!(width(&own) > plain);
+}
+
+/// A legend's own order (#3279): the layers it names come first, in that order, the others follow as
+/// the map draws them; a name left out stays out, and layers sharing a name go together.
+#[test]
+fn a_legend_lists_its_layers_in_its_own_order() {
+    use rustgis_data::{Dataset, Geometry};
+    let url = "https://tiles.test/waits/ordered-legend.png";
+    let fetch = crate::tiles::tests::hold_fetch(url);
+    let mut map = Map::new("m");
+    for name in ["A", "B", "C", "b"] {
+        let mut d = Dataset::new(name, GeometryType::Point, Vec::new());
+        d.push(Some(Geometry::Point(Coord::new(0.0, 0.0))), Vec::new());
+        map.add_dataset(d);
+    }
+    let mut tile = rustgis_map::TileLayer::new("Walls", rustgis_map::TileKind::Raster, "https://tiles.test/red/{z}/{x}/{y}.png");
+    tile.legends = vec![rustgis_data::ogc::Legend { url: url.into(), ..Default::default() }];
+    map.tiles.push(tile);
+    assert!(tile_legends_pending(&map, 1e6, &[]), "the picture is asked for");
+    fetch.recv_timeout(std::time::Duration::from_secs(5)).unwrap()(Ok(red_picture()));
+    wait_for_tile_legends(&map, 1e6, &[], web_time::Instant::now() + LEGEND_WAIT).unwrap();
+    let listed_in = |map: &Map, order: &[&str], exclude: &[&str]| -> Vec<String> {
+        let order: Vec<String> = order.iter().map(|n| n.to_string()).collect();
+        let exclude: Vec<String> = exclude.iter().map(|n| n.to_string()).collect();
+        let opts = LegendOptions {
+            show_no_data: false,
+            hide_other: false,
+            names: false,
+            exclude: &exclude,
+            layer_order: &order,
+            labels: &NO_LABELS,
+            class_labels: &NO_CLASS_LABELS,
+            counts: None,
+            scale: 1e6,
+            size: 1.0,
+            text_size: 9.0,
+            sizes: Default::default(),
+        };
+        legend_rows(map, None, &opts)
+            .iter()
+            .map(|r| match r {
+                LegendRow::Plain(l, _) => l.name.clone(),
+                LegendRow::Picture(_) => "picture".into(),
+                LegendRow::Sizes(..) => "sizes".into(),
+                _ => "other".into(),
+            })
+            .collect()
+    };
+    let listed = |order: &[&str], exclude: &[&str]| listed_in(&map, order, exclude);
+    // Top first, as the map draws them.
+    let drawn = listed(&[], &[]);
+    assert_eq!(drawn.len(), 5, "{drawn:?}");
+    // Layers sharing a name keep the map's order between them.
+    let shared: Vec<String> = drawn.iter().filter(|n| n.eq_ignore_ascii_case("b")).cloned().collect();
+    let rest = |taken: &[&str]| drawn.iter().filter(|n| !taken.iter().any(|t| n.eq_ignore_ascii_case(t))).cloned().collect::<Vec<_>>();
+    let expect = |first: &[&str], taken: &[&str]| -> Vec<String> {
+        let mut out: Vec<String> = first.iter().flat_map(|f| if *f == "b" { shared.clone() } else { vec![f.to_string()] }).collect();
+        out.extend(rest(taken));
+        out
+    };
+    assert_eq!(listed(&["C", "A"], &[]), expect(&["C", "A"], &["C", "A"]));
+    assert_eq!(listed(&["a", "b"], &[]), expect(&["A", "b"], &["A", "b"]));
+    // A web layer's picture takes its place; a name the map no longer has orders nothing.
+    assert_eq!(listed(&["gone", "A", "walls"], &[]), expect(&["A", "picture"], &["A", "picture"]));
+    // Left out wins over ordered.
+    assert_eq!(listed(&["C", "A"], &["c"]), expect(&["A"], &["A", "C"]));
+    // A layer added later is one the order doesn't name: after the named, on top of the others, as
+    // the map draws it, not at the end.
+    map.add_dataset(Dataset::new("D", GeometryType::Point, Vec::new()));
+    let with_new = listed_in(&map, &["C", "A"], &[]);
+    assert_eq!(with_new[..3], ["C", "A", "D"], "{with_new:?}");
+    assert_eq!(with_new.len(), drawn.len() + 1);
+}
+
+/// A legend that counts features (#3237) ends each class row, and a one-symbol layer's row, in the
+/// number of features the layer's filters keep, after whatever text the row shows.
+#[test]
+fn a_legend_counts_the_features_of_each_row() {
+    use rustgis_data::{Dataset, Field, FieldType, Geometry, Value};
+    use rustgis_map::layout::ClassLabels;
+    let mut map = rows_map(4);
+    let at = || Some(Geometry::Point(Coord::new(0.0, 0.0)));
+    let pts = &mut map.layers[0];
+    // c0 three times, c1 none, and one value no class has.
+    pts.dataset = Dataset::new("pts", GeometryType::Point, vec![Field::new("g", FieldType::Text)]);
+    for v in ["c0", "c0", "c0", "zz"] {
+        pts.dataset.push(at(), vec![Value::Text(v.into())]);
+    }
+    let mut cities = Dataset::new("Cities", GeometryType::Point, vec![Field::new("n", FieldType::Integer)]);
+    for n in 0..5 {
+        cities.push(at(), vec![Value::Int(n)]);
+    }
+    let cities = map.add_dataset(cities);
+    if let Some(l) = map.layers.iter_mut().find(|l| l.id == cities) {
+        l.definition_query = Some("n < 2".into());
+    }
+    let env = Env::default();
+    let mut own = ClassLabels::default();
+    own.by_layer.insert("pts".into(), BTreeMap::from([("c0".into(), "First".into())]));
+    let rows = |map: &mut Map, all: bool, counted: bool, own: &ClassLabels| -> Vec<String> {
+        let drawn = (!all).then(|| complete_shown_legends(map, 1e6, false, &[], &mut None, &Env::default()).unwrap());
+        let opts = LegendOptions {
+            show_no_data: false,
+            hide_other: false,
+            names: true,
+            exclude: &[],
+            layer_order: &[],
+            labels: &NO_LABELS,
+            class_labels: own,
+            counts: counted.then_some(Counts { env: &env, streamed: &[] }),
+            scale: 1e6,
+            size: 1.0,
+            text_size: 9.0,
+            sizes: Default::default(),
+        };
+        legend_rows(map, drawn.as_deref(), &opts)
+            .iter()
+            .map(|r| match r {
+                LegendRow::Head(n) => n.to_string(),
+                LegendRow::Plain(_, n) => n.to_string(),
+                LegendRow::Class(_, e) => e.label.clone(),
+                LegendRow::Picture(_) => "picture".into(),
+                LegendRow::Sizes(..) => "sizes".into(),
+            })
+            .collect()
+    };
+    assert_eq!(rows(&mut map, false, false, &ClassLabels::NONE), ["Cities", "pts", "c0", "c99"]);
+    assert_eq!(rows(&mut map, false, true, &own), ["Cities (2)", "pts", "First (3)", "c99 (1)"]);
+    // Every class listed: one with no feature says so.
+    assert_eq!(rows(&mut map, true, true, &ClassLabels::NONE), ["Cities (2)", "pts", "c0 (3)", "c1 (0)", "c99 (1)"]);
+    // Over its diagram's rows a one-symbol layer's name is a heading, which still counts; those
+    // rows don't, and a classed layer's heading doesn't either.
+    for l in &mut map.layers {
+        l.diagram = Some(rustgis_map::DiagramSettings {
+            kind: rustgis_map::DiagramKind::Pie,
+            categories: vec![rustgis_map::DiagramCategory { field: "n".into(), colour: Rgba::rgb(255, 0, 0) }],
+            size: rustgis_map::DiagramSize::Fixed(12.0),
+            start_angle: 0.0,
+            background: None,
+            stroke: rustgis_map::DiagramSettings::default_stroke(),
+            stroke_width: 0.75,
+            labels: rustgis_map::DiagramLabel::None,
+        });
+    }
+    assert_eq!(rows(&mut map, false, true, &ClassLabels::NONE), ["Cities (2)", "n", "pts", "c0 (3)", "c99 (1)", "n"]);
+    // A streamed layer holds only the view's features, which are no count of the layer.
+    for l in &mut map.layers {
+        l.dataset.windowed = true;
+    }
+    assert_eq!(rows(&mut map, false, true, &ClassLabels::NONE), ["Cities", "n", "pts", "c0", "c99", "n"]);
+}
+
+/// Graduated Colors counts each range and its missing values.
+#[test]
+fn a_legend_counts_graduated_ranges_and_missing_values() {
+    use rustgis_data::{Dataset, Field, FieldType, Geometry, Value};
+    let mut d = Dataset::new("g", GeometryType::Point, vec![Field::new("v", FieldType::Double)]);
+    for v in [Value::Float(1.0), Value::Float(2.0), Value::Float(9.0), Value::Null] {
+        d.push(Some(Geometry::Point(Coord::new(0.0, 0.0))), vec![v]);
+    }
+    let mut map = Map::new("m");
+    let id = map.add_dataset(d);
+    let layer = map.layers.iter_mut().find(|l| l.id == id).unwrap();
+    let symbol = rustgis_map::Symbol::default_for(GeometryType::Point, 0);
+    layer.renderer = rustgis_map::Renderer::Graduated {
+        field: "v".into(),
+        breaks: vec![5.0, 10.0],
+        symbols: vec![symbol, symbol],
+        ramp: rustgis_map::Ramp::Ember,
+        method: rustgis_map::ClassMethod::NaturalBreaks,
+        min: 0.0,
+        classes: 2,
+        class_labels: BTreeMap::from([(0, "Low".into()), (1, "High".into())]),
+        class_strokes: Default::default(),
+        class_fills: Default::default(),
+    };
+    let (entries, total) = layer.counted_legend(1e6, &Env::default(), false, true);
+    let said: Vec<_> = entries.iter().map(|e| (e.label.as_str(), e.count)).collect();
+    assert_eq!(said, [("Low", Some(2)), ("High", Some(1)), ("No data", Some(1))]);
+    assert_eq!(total, 4);
 }

@@ -147,6 +147,12 @@ pub(in crate::cmd::layout) fn restyle(kind: &ElementKind, p: &Value) -> Result<O
 
 pub(in crate::cmd::layout) fn update(s: &mut Session, p: &Value) -> CmdResult {
     let id = element_id(p)?;
+    // A profile reads its own keys (#2863 part 2), several of them other kinds' too.
+    if let Ok(li) = index(s, p)
+        && is_profile(s, li, id)
+    {
+        return update_profile(s, p, li, id);
+    }
     // The first frame's map as it is, to say what the texts lose only when it changes (#2853).
     let map_before = index(s, p).ok().and_then(|li| first_frame_map(s, li));
     // Checked before anything changes, so a bad value leaves the element as it was.
@@ -415,6 +421,15 @@ pub(in crate::cmd::layout) fn update(s: &mut Session, p: &Value) -> CmdResult {
             _ => None,
         }
     };
+    // And its layers' order (#3279).
+    let new_order = {
+        let l = s.project.layouts.get(li).ok_or("no layout")?;
+        match l.element(id).map(|e| &e.kind) {
+            Some(ElementKind::Legend { frame, .. }) => legend_layer_order(s, l, *frame, p)?,
+            _ if p.get("layerOrder").is_some_and(|v| !v.is_null()) => return Err(ONLY_LEGEND_ORDER.into()),
+            _ => None,
+        }
+    };
     // And its labels, put in over those it has.
     let new_labels = {
         let l = s.project.layouts.get(li).ok_or("no layout")?;
@@ -455,6 +470,7 @@ pub(in crate::cmd::layout) fn update(s: &mut Session, p: &Value) -> CmdResult {
     };
     let new_columns = legend_columns_param(p)?;
     let new_names = legend_names_param(p)?;
+    let new_counts = legend_counts_param(p)?;
     let kind_of = s.project.layouts.get(li).and_then(|l| l.element(id)).map(|e| &e.kind);
     let is_legend = kind_of.is_some_and(|k| matches!(k, ElementKind::Legend { .. }));
     let sized = is_legend || kind_of.is_some_and(|k| matches!(k, ElementKind::ScaleBar { .. }));
@@ -466,6 +482,17 @@ pub(in crate::cmd::layout) fn update(s: &mut Session, p: &Value) -> CmdResult {
     if new_names.is_some() && !is_legend {
         return Err(ONLY_LEGEND_NAMES.into());
     }
+    if new_counts.is_some() && !is_legend {
+        return Err(ONLY_LEGEND_COUNTS.into());
+    }
+    if gives(p, "subtitle") && !is_legend {
+        return Err(ONLY_LEGEND_SUBTITLE.into());
+    }
+    let new_subtitle = legend_subtitle_param(p)?;
+    if gives(p, "sizes") && !is_legend {
+        return Err(ONLY_LEGEND_SIZES.into());
+    }
+    let new_sizes = legend_sizes_param(p)?;
     if p.get("textSize").is_some_and(|v| !v.is_null()) && !sized {
         return Err(ONLY_LAYOUT_TEXT_SIZE.into());
     }
@@ -481,6 +508,17 @@ pub(in crate::cmd::layout) fn update(s: &mut Session, p: &Value) -> CmdResult {
     if new_columns.is_some() && !is_legend {
         return Err(ONLY_LEGEND_COLUMNS.into());
     }
+    // A picture's new image, or its file read again, before anything changes; refused before any
+    // file is read on another element.
+    let new_picture = match kind_now {
+        Some(ElementKind::Picture { .. }) => picture_given(p)?,
+        _ if gives_picture(p) => return Err(ONLY_PICTURE_FILE.into()),
+        _ => None,
+    };
+    let unremembered = new_picture.as_ref().is_some_and(|g| g.unremembered);
+    // Given an image, a picture that remembered its file forgets it, which is said.
+    let forgotten =
+        matches!(kind_now, Some(ElementKind::Picture { source: Some(_), .. })) && new_picture.as_ref().is_some_and(|g| g.given_image);
     let l = active(s, p)?;
     let e = l.element_mut(id).ok_or_else(|| format!("no element {id}"))?;
     // A text or scale bar with no ink isn't measured: given a colour that shows it, it is told
@@ -584,19 +622,35 @@ pub(in crate::cmd::layout) fn update(s: &mut Session, p: &Value) -> CmdResult {
             hide_other,
             show_no_data,
             exclude,
+            layer_order,
             columns,
             labels,
             text_size,
             fit,
             show_layer_names,
             class_labels,
+            show_counts,
+            subtitle,
+            sizes,
             ..
         } => {
+            if let Some(new) = new_sizes {
+                *sizes = new;
+            }
+            if let Some(text) = new_subtitle {
+                *subtitle = text;
+            }
+            if let Some(shown) = new_counts {
+                *show_counts = FeatureCounts::from_shown(shown);
+            }
             if let Some(given) = new_class_labels {
                 *class_labels = given;
             }
             if let Some(names) = new_exclude {
                 *exclude = names;
+            }
+            if let Some(names) = new_order {
+                *layer_order = names;
             }
             if let Some(v) = new_fit {
                 *fit = v;
@@ -741,6 +795,11 @@ pub(in crate::cmd::layout) fn update(s: &mut Session, p: &Value) -> CmdResult {
                 *field = f;
             }
         }
+        ElementKind::Picture { image, source } => {
+            if let Some(g) = new_picture {
+                (*image, *source) = (g.image, g.source);
+            }
+        }
         _ => {}
     }
     // Told what it leaves out, or whether it lists every class, it says again which rasters it
@@ -748,6 +807,12 @@ pub(in crate::cmd::layout) fn update(s: &mut Session, p: &Value) -> CmdResult {
     let excluding =
         matches!(&e.kind, ElementKind::Legend { .. }) && (p.get("exclude").is_some_and(|v| !v.is_null()) || b(p, "allClasses").is_some());
     let fit = tells_legend_fit(&e.kind, p);
+    if unremembered {
+        s.notify(picture_unremembered(), false);
+    }
+    if forgotten {
+        s.notify(PICTURE_FORGOTTEN, false);
+    }
     if fit {
         say_legend_fit(s, li, id);
     }
@@ -830,6 +895,14 @@ pub(in crate::cmd::layout) fn update(s: &mut Session, p: &Value) -> CmdResult {
     }
     if let Some((_, Some(name))) = &new_sections {
         say_section_not_drawn(s, li, id, name);
+    }
+    // A frame moved or resized takes its profiles with it, and a section line renamed its
+    // profiles (#2863).
+    if let Some(l) = s.project.layouts.get_mut(li) {
+        if let (Some((_, Some(new))), Some(old)) = (&new_sections, p.get("section").and_then(|v| ps(v, "name"))) {
+            profiles_follow_section(l, id, old.trim(), new);
+        }
+        l.fit_profiles();
     }
     say_held(s, "Element Properties", held);
     if let Some(w) = font_told {

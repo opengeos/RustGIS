@@ -46,6 +46,13 @@ pub(crate) fn show(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
                 ui.ctx().copy_text(app.session.diagnostics.report(app.ui.diagnostic_filter));
             }
             if ui
+                .button(tl!("Report a Problem"))
+                .on_hover_text(tl!("See the diagnostics a bug report needs, then copy them or open a bug report on GitHub"))
+                .clicked()
+            {
+                app.open_problem_report();
+            }
+            if ui
                 .add_enabled(!records.is_empty(), egui::Button::new(tl!("Clear")))
                 .on_hover_text(tl!("Clear all diagnostic history for this session"))
                 .clicked()
@@ -171,7 +178,7 @@ fn entry(ui: &mut Ui, record: &Record, t: &Tokens, standalone: bool, open_url: &
             ui.label(RichText::new(source).small().color(t.text_dim));
         }
     });
-    ui.add(egui::Label::new(&record.message).wrap().selectable(true));
+    ui.add(egui::Label::new(crate::i18n::shaped(&record.message)).wrap().selectable(true));
     if let Some(code) = record.loss {
         let spec = code.spec();
         // What the code means and what to do, in a quiet inset under the message.

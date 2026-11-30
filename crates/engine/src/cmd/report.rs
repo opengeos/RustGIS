@@ -636,23 +636,30 @@ fn relationships(input: &impl super::InputSource) -> impl Iterator<Item = &rustg
     s.project.maps.iter().flat_map(|m| m.editing.relationships.iter())
 }
 
+/// `report.save`, or with `template` `report.saveTemplate`: the report's file at its path.
 fn save(s: &mut Session, p: &Value, template: bool) -> CmdResult {
-    let path = ps(p, "path").ok_or("path is required")?;
-    let i = index(s, p)?;
-    let bytes = report_file(s, i, template)?;
-    rustgis_data::io::write_atomic(Path::new(path), &bytes).map_err(|e| format!("{path}: {e}"))?;
-    Ok(json!({"path": path}))
+    let command = if template { "report.saveTemplate" } else { "report.save" };
+    super::exports::file_command(s, command, p, |s, out| {
+        let i = index(s, p)?;
+        Ok(super::exports::Made::new(report_within(s, i, template, out)?, json!({"path": out.path})))
+    })
 }
 
 /// A report file (the report as it is) or template (its design without the data source).
 pub fn report_file(s: &Session, i: usize, template: bool) -> Result<Vec<u8>, String> {
+    report_within(s, i, template, super::exports::Output::UNLIMITED)
+}
+
+/// [`report_file`] for the file `out` describes.
+pub(super) fn report_within(s: &Session, i: usize, template: bool, out: super::exports::Output<'_>) -> Result<Vec<u8>, String> {
     let r = s.project.reports.get(i).ok_or("no report")?;
     let r = if template { r.template() } else { r.clone() };
-    serde_json::to_vec_pretty(&r).map_err(|e| e.to_string())
+    out.json_pretty(&r)
 }
 
 fn open(s: &mut Session, p: &Value) -> CmdResult {
     let text = super::items::read_text(p)?;
+    crate::project::check_format(&text, "report")?;
     let mut r: Report = serde_json::from_str(&text).map_err(|e| format!("not a RustGIS report: {e}"))?;
     let repairs = r.clamp();
     import_layer(s, p, &mut r)?;
@@ -1213,7 +1220,9 @@ fn report_pages_bytes(
             say_report_charts(s, &charts);
             say_report_clipped(s, &clipped);
             say_sections_not_drawn(s, pages, 1);
-            return Ok((img.encode_png().map_err(|e| e.to_string())?, pages.len()));
+            say_report_pictures(s, pages, 1);
+            let png = super::exports::held_to(download, |limit| rustgis_render::png::within(&img, limit))?;
+            return Ok((png, pages.len()));
         }
         let (drawn, listed, shown) =
             listing(|| rustgis_render::report::pdf_page(doc, pages, k, dpi, &s.project.layouts, &mut s.project.maps));
@@ -1249,7 +1258,9 @@ fn report_pages_bytes(
     say_report_clipped(s, &clipped);
     super::layout::pictured_notices(s, &frames_pictured, &pages_pictured);
     say_sections_not_drawn(s, pages, n);
-    Ok((rustgis_render::pdf::write(&out, &doc.title), pages.len()))
+    say_report_pictures(s, pages, n);
+    let pdf = super::exports::held_to(download, |limit| rustgis_render::pdf::write_within(&out, &doc.title, limit))?;
+    Ok((pdf, pages.len()))
 }
 
 /// Says the section lines (#2863) the layouts of the first `n` of `pages` don't draw, as the
@@ -1273,6 +1284,51 @@ fn say_sections_not_drawn(s: &mut Session, pages: &[rustgis_render::report::Page
     if let Some(note) = rustgis_render::layout::sections_notice(&gaps, 1) {
         s.warn(format!("The report: {note}"));
     }
+    say_profiles_not_drawn(s, pages, n);
+}
+
+/// Says what the profiles (#2863 part 2) of the layouts of the first `n` of `pages` say, as
+/// [`say_sections_not_drawn`] says their section lines: one notice of a kind, each profile named
+/// with its layout.
+fn say_profiles_not_drawn(s: &mut Session, pages: &[rustgis_render::report::Page], n: usize) {
+    let mut seen = Vec::new();
+    let mut notes = std::collections::BTreeMap::new();
+    for page in pages.iter().take(n) {
+        let rustgis_render::report::Page::Layout(li) = page else { continue };
+        if seen.contains(li) {
+            continue;
+        }
+        seen.push(*li);
+        let Some(layout) = s.project.layouts.get(*li) else { continue };
+        for mut note in rustgis_render::layout::profiles_not_drawn(layout, &s.project.maps) {
+            note.layout.clone_from(&layout.name);
+            notes.insert(note, 1);
+        }
+    }
+    for note in rustgis_render::layout::profiles_notice(&notes, 1) {
+        s.warn(format!("The report: {note}"));
+    }
+}
+
+/// Says the pictures the layouts of the first `n` of `pages` draw as a grey box, as the layout's
+/// own export says them: once a kind however many layouts hold one, each picture named with its
+/// layout, and a layout on several pages counted once.
+fn say_report_pictures(s: &mut Session, pages: &[rustgis_render::report::Page], n: usize) {
+    let mut seen = Vec::new();
+    let mut gaps = Vec::new();
+    for page in pages.iter().take(n) {
+        let rustgis_render::report::Page::Layout(li) = page else { continue };
+        if seen.contains(li) {
+            continue;
+        }
+        seen.push(*li);
+        let Some(layout) = s.project.layouts.get(*li) else { continue };
+        for mut gap in rustgis_render::layout::pictures_not_drawn(layout) {
+            gap.layout = Some(layout.name.clone());
+            gaps.push(gap);
+        }
+    }
+    super::layout::say_pictures_not_drawn(s, &gaps, "The report: ");
 }
 
 /// Runs `f`, and returns its result with the legends it drew under a fit still cut and the charts

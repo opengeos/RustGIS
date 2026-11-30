@@ -17,7 +17,9 @@ Select a layer in Layers and open **Style › Symbology** (or the Symbology pane
   (by character, so `B` before `a`). Features with a value past them draw as
   `<all other values>`, and a notice says how many and in which order the classes were taken. The
   legend lists the classes by number when every class is a number, a class renamed by hand in its
-  value's place, and otherwise by label without regard to case. The Layers pane and layout
+  value's place, and otherwise by label without regard to case. Classes that share their label,
+  symbol, stacked strokes and stacked fills are one legend entry, in the place of the first of them
+  listed, with the features of all of them counted. The Layers pane and layout
   legends list only the classes that drawn features use (after the definition query and display filters);
   `<all other values>` appears only when a drawn feature falls outside the classes and its symbol
   is not fully transparent. A layout legend can leave it out with **Hide other values** (see
@@ -261,6 +263,35 @@ layer.classStyle={"layer":"Countries","value":"1. High income: OECD","color":"#2
 layer.classStyle={"layer":"Countries","index":0,"label":"Under 1 million"}
 layer.classStyle={"layer":"Countries","index":0,"color":"#2E6B4FFF"}
 layer.classStyle={"layer":"Countries","other":true,"label":"No data"}
+```
+
+To list several Unique Values classes as one legend entry, tick two or more of them in the list,
+type the entry's label (their values joined, to start with) and press **Group**. They take the
+symbol (colour, outline, size and marker), strokes and fills of the first of the ticked classes in
+the list's order, and the group's label in place of their own. Notices say how many had another
+symbol, a legend label, or strokes or fills of their own that were replaced, and how much of a
+label longer than 200 characters was cut. Each value stays
+its own class, so changing one's colour or label afterwards lists it apart again; to rename a
+group, tick its classes and group them with the new label. By command:
+
+```text
+layer.groupClasses={"layer":"Countries","values":["1. High income: OECD","2. High income: nonOECD"],"label":"High income"}
+```
+
+Unique Values classes are listed by value when the values are numbers, otherwise by name. Classes
+that are ordinal words (High, Medium, Low) can keep the order you give them instead. In the class
+list, **Order** switches between **By name** and **As listed**; as listed, ▲ and ▼ move a class one
+place, each move one undo step. By command, the values named come first, in that order, and the
+other classes follow. Values with no class are named in a notice and skipped; when none of them is a
+class, nothing changes. Classifying the same field again keeps the classes that remain in their
+places and adds the new values at the end; classifying another field sorts the classes by name or
+number again, as does **By name** (`"by": "name"`). A new colour scheme colours the classes by their
+place by value, as classifying does. A style sets the same order with `"keep_order": true` next to
+its `classes`. By command:
+
+```text
+layer.orderClasses={"layer":"Hazard","values":["High","Medium","Low"]}
+layer.orderClasses={"layer":"Hazard","by":"name"}
 ```
 
 `value` names a Unique Values class, `index` a Graduated Colors class (0 is the lowest) and
@@ -764,6 +795,23 @@ Turn labels on per layer (Labeling › Labels › **Label**), then:
   take the place a less important one had. The class's offset applies to every place, and Lock
   keeps the place each label took
   (`labels.placement={"layer": "Cities", "otherPositions": true}`).
+- **Other places inside polygons**: a polygon's label goes where its shape fits best inside the
+  polygon, as seen on the screen (the point with the most room round it for something as wide and
+  tall as the text), so a name sits in the body of a lake or bay rather than against a shore. Where
+  another label takes that place, it goes where it goes without this setting, and is left out if
+  that is taken too (Labeling pane › Position › **Try other places inside the polygon**, for polygon
+  layers). With that point out of view, the label stays where it goes without this. With both out of
+  view, the label goes where its shape fits best inside the part of the polygon in view, the view's
+  edges counting as the polygon's own: it follows that part as the map moves (Lock holds it), and is
+  left out if another label takes its place. On a multipolygon this is the part its label is for;
+  other parts in view don't take it. On the globe only the part on this side of the horizon counts:
+  the shape is fitted to it, and what is behind the horizon is out of view. On a polygon more than
+  64 times longer than wide on screen, once narrowed to the text's shape, only its first 64 widths
+  are searched. Curved labels and labels along a guide don't use it: the box is hidden for them,
+  the command refuses to turn it on, and a setting already on has no effect. Off by default,
+  as round points; the class's position and offset apply from each of the two places (Above sets the
+  name above that point), and Lock keeps the place each label took
+  (`labels.placement={"layer": "Lakes", "otherPositions": true}`).
 - **Other places along lines**: a Parallel or Curved label whose place at the middle is taken, or
   (curved) where the line bends too sharply, tries up to seven others along the same stretch,
   nearest the middle first, and goes to the first that will do (Labeling pane › Position › Along
@@ -944,6 +992,15 @@ that isn't extruded yet refuses the whole list and changes none; the message nam
 For a raster layer, the **Style** tab also has **Layer Blend** (multiply, screen, overlay,
 darken, lighten, difference), **Swipe** (the layer shows only left of a divider you slide, to
 compare it with what's beneath), **Masking** and **Rotation**.
+
+**Masking** can also show a layer only where a raster's values are in a range, such as a rock
+texture on slopes above 25° or a shading on the plains below 300 m. Pick the **Raster** (a slope
+or height raster made by a tool, or any other), a **Min** and a **Max** (leave either blank for an
+open end) and a **Feather** in the raster's units: past an end the layer fades out over that width
+instead of being cut, so a feather of 5 on a minimum of 25° fades it in from 20°. **Show it outside
+the range** turns it round. Where the raster has no value, the layer is hidden. The raster is read
+as the map draws it, and it may be hidden itself. The Layer Properties pane's Display tab has the
+same choices (`layer.mask` with `{"raster", "min", "max", "inside", "feather"}`).
 
 ## Graphics
 

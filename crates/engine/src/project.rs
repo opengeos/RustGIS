@@ -14,8 +14,11 @@ use crate::render::rustgis_tiles::address::Reach;
 mod capabilities;
 #[path = "project_label_losses.rs"]
 pub(crate) mod label_losses;
-pub use capabilities::layout_file_bytes;
-pub(crate) use capabilities::{layer_file_bytes, map_file_bytes, model_capabilities, task_capabilities};
+pub(crate) use capabilities::{
+    group_file_within, layer_file_within, layout_file_within, map_file_within, model_capabilities, task_capabilities,
+};
+#[cfg(test)]
+pub(crate) use capabilities::{layer_file_bytes, map_file_bytes};
 
 /// A map export cannot keep runtime-only download reservations, even in a larger project.
 pub(crate) fn ensure_map_imports_complete(map: &Map) -> Result<(), String> {
@@ -82,6 +85,7 @@ pub const CAPABILITIES: &[&str] = &[
     "terrain-block-water",
     "terrain-block-water-bed",
     "terrain-block-walls-layer",
+    "terrain-block-walls-top",
     "shaded-relief-effects",
     "normalized-legend-urls",
     "field-origin",
@@ -93,6 +97,7 @@ pub const CAPABILITIES: &[&str] = &[
     "layout-element-background",
     SIZE_BY_CAPABILITY,
     "picture-markers",
+    crate::cmd::group_file::LAYER_GROUP,
     "graticule-mgrs",
     "graticule-on-top",
     "graticule-color",
@@ -114,10 +119,16 @@ pub const CAPABILITIES: &[&str] = &[
     "blank-paper",
     "layout-frame-border",
     "layout-section",
+    "layout-profile",
     NATIVE_COORDINATES,
     "layout-text-size",
     "layout-legend-fit",
     "layout-legend-class-labels",
+    "layout-legend-counts",
+    "layout-legend-subtitle",
+    "layout-legend-nested-sizes",
+    "layout-legend-order",
+    "layout-picture-source",
     "layout-scale-bar-details",
     "label-guide",
     "label-weight",
@@ -126,11 +137,18 @@ pub const CAPABILITIES: &[&str] = &[
     "label-clearance",
     "svg-markers",
     "label-duplicates",
+    "layer-raster-mask",
+    "unique-keep-order",
     "tile-resampling",
     "layout-page-color",
     "layout-text-statistics",
     "layout-publication-parts",
     "layout-publication-legend",
+    "shaded-relief-shadow-softness",
+    "shaded-relief-aerial",
+    "shaded-relief-terrain-type",
+    "shaded-relief-flats",
+    "layout-publication-crs",
 ];
 /// An offline area keeping the versions that lost a sync or a Bring Back
 /// (`OfflineArea::conflicts`, #2468): an older reader would save it again without them.
@@ -1538,9 +1556,14 @@ impl Project {
     /// those `map.addTiles` adds) as raster layers read in place: as the project opens only. A
     /// later repair (a layer file added, maps imported) leaves a tile layer added this session
     /// as it is. Returns a notice for each kind of change that removed, cut or renamed
-    /// something, with the part of the project it is about.
+    /// something, and one for the presentation pages whose map the project doesn't have, each
+    /// with the part of the project it is about.
     pub(crate) fn normalize_opened(&mut self) -> Vec<(ReadPart, NoticeText)> {
-        self.repair(true, "while opening the project")
+        let mut notices = self.repair(true, "while opening the project");
+        // Pages naming a map the project doesn't have are drawn over the active map (#3191).
+        use crate::cmd::presentation::{PagesOf, pages_without_their_map};
+        notices.extend(pages_without_their_map(self, PagesOf::All).map(|notice| (ReadPart::Items, notice)));
+        notices
     }
 
     /// Reports removed or shortened content, renamed items and repaired group display settings
@@ -1879,9 +1902,19 @@ impl Project {
     /// Writes controlled durable fields and relative paths in one guarded transaction. Live
     /// fields are restored on every return and native unwind; only explicit saves are remembered.
     pub fn saved_text(&mut self, dir: Option<&Path>) -> Result<(String, crate::durable::Report), String> {
+        self.saved_with(dir, project_text)
+    }
+
+    /// [`Self::saved_text`] with the text made by `write`, for a save held to less than a project
+    /// file may come to, such as a download.
+    pub(crate) fn saved_with(
+        &mut self,
+        dir: Option<&Path>,
+        write: impl FnOnce(&Project) -> Result<String, String>,
+    ) -> Result<(String, crate::durable::Report), String> {
         self.ensure_imports_complete()?;
         let unrecorded = self.bound_address_losses(false);
-        let (text, mut report) = crate::durable::output_remembered(self, dir.and_then(Path::to_str), project_text)?;
+        let (text, mut report) = crate::durable::output_remembered(self, dir.and_then(Path::to_str), write)?;
         report.addresses = report.addresses.saturating_add(u32::try_from(unrecorded).unwrap_or(u32::MAX));
         Ok((text, report))
     }
@@ -2333,7 +2366,7 @@ pub(crate) fn picture_notices_by<'a>(
     for (names, what) in [
         (
             too_much_to_read,
-            "Image markers in {names} are SVGs whose style sheets, element attributes or entities holding tags take more to read than RustGIS allows and are drawn as circles",
+            "Image markers in {names} are SVGs whose style sheets, element attributes, namespaces or entities take more to read than RustGIS allows and are drawn as circles",
         ),
         (
             too_nested,
@@ -3047,7 +3080,12 @@ impl Durable for ModelGraph {
 /// Enforces the opening bound inside the formatter, before any destination is replaced.
 fn project_text(p: &Project) -> Result<String, String> {
     let max = max_bytes();
-    json_within(p, max)?.ok_or_else(|| format!("the project is too large to save (maximum {})", limit_said(max)))
+    json_within(p, max)?.ok_or_else(|| too_large_to_save(max))
+}
+
+/// Why a project whose text passes `max` bytes isn't saved.
+pub(crate) fn too_large_to_save(max: u64) -> String {
+    format!("the project is too large to save (maximum {})", limit_said(max))
 }
 
 #[cfg(test)]

@@ -117,6 +117,11 @@ pub enum ElementKind {
         /// highlight, a basemap-like layer. Empty, it lists every layer it would otherwise.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         exclude: Vec<String>,
+        /// The layers (by name, any case) it lists first, in this order; the others follow as the
+        /// map draws them (#3279). Empty, the map's order, and left out then, so layouts saved
+        /// before keep their bytes.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        layer_order: Vec<String>,
         /// The columns its rows are laid in, 1 to [`MAX_LEGEND_COLUMNS`], under its title: as even
         /// as they can be, a layer's name staying with the row under it. Under a fit that adds
         /// columns ([`LegendFit::AdjustColumns`], [`LegendFit::AdjustColumnsAndSize`]), the fewest
@@ -151,6 +156,19 @@ pub enum ElementKind {
         /// layer gives it. Left out when empty, so layouts saved before keep their bytes.
         #[serde(default, skip_serializing_if = "ClassLabels::is_empty")]
         class_labels: ClassLabels,
+        /// Whether its rows end in the number of features each stands for (#3237). Left out when
+        /// not, so layouts saved before keep their bytes.
+        #[serde(default, skip_serializing_if = "FeatureCounts::is_hidden")]
+        show_counts: FeatureCounts,
+        /// One line under its title (#3324), in the legend's ink at its rows' text size, at most
+        /// [`MAX_LEGEND_SUBTITLE_CHARS`]. Left out when empty, so layouts saved before keep their
+        /// bytes.
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        subtitle: String,
+        /// How it draws a point layer's rows of sizes (#3347). Left out as rows, so layouts saved
+        /// before keep their bytes.
+        #[serde(default, skip_serializing_if = "LegendSizes::is_rows")]
+        sizes: LegendSizes,
     },
     /// The colour scale of a raster layer in a frame's map: a gradient bar for a stretch, steps
     /// for classes, a block per value for unique values and colour tables (#326).
@@ -231,6 +249,11 @@ pub enum ElementKind {
     Picture {
         /// Base64 PNG or JPEG.
         image: String,
+        /// The file it was read from, as the command was given it, when [`picture_source_kept`]
+        /// keeps it: a picture whose image is missing names it, and can be read from it again.
+        /// Left out when none, so layouts saved before keep their bytes.
+        #[serde(default, deserialize_with = "de_picture_source", skip_serializing_if = "picture_source_unkept")]
+        source: Option<String>,
     },
     /// The attribute table of a layer in a frame's map.
     Table {
@@ -361,6 +384,8 @@ pub enum ElementKind {
         #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "crate::symbology::de_dash")]
         dash: Option<Dash>,
     },
+    /// A raster's profile along a section line of a map frame, beside the frame (#2863 part 2).
+    Profile(Profile),
 }
 
 pub(super) fn rows() -> usize {
@@ -439,6 +464,23 @@ impl ElementKind {
         class_labels.by_layer.values().flat_map(|classes| classes.values()).any(|text| !text.trim().is_empty())
     }
 
+    /// Whether this is a legend that shows feature counts: what a layout file needs a newer reader
+    /// for.
+    pub fn legend_counts_features(&self) -> bool {
+        matches!(self, ElementKind::Legend { show_counts, .. } if show_counts.shown())
+    }
+
+    /// Whether this is a legend with a subtitle: what a layout file needs a newer reader for.
+    pub fn legend_subtitle_features(&self) -> bool {
+        matches!(self, ElementKind::Legend { subtitle, .. } if !subtitle.is_empty())
+    }
+
+    /// Whether this is a legend that draws sizes nested: what a layout file needs a newer reader
+    /// for.
+    pub fn legend_nested_sizes_features(&self) -> bool {
+        matches!(self, ElementKind::Legend { sizes: LegendSizes::Nested, .. })
+    }
+
     /// Whether this is a scale bar with any of the details set: subdivisions, divisions before
     /// zero, a label or unit label placement, a unit label, decimals or a fit. Its text size
     /// isn't one: [`ElementKind::has_custom_text_size`] tells that.
@@ -491,6 +533,7 @@ impl ElementKind {
             ElementKind::Rectangle { .. } => "rectangle",
             ElementKind::Ellipse { .. } => "ellipse",
             ElementKind::Line { .. } => "line",
+            ElementKind::Profile(_) => "profile",
         }
     }
     pub fn label(&self) -> &'static str {
@@ -507,6 +550,7 @@ impl ElementKind {
             ElementKind::Rectangle { .. } => "Rectangle",
             ElementKind::Ellipse { .. } => "Ellipse",
             ElementKind::Line { .. } => "Line",
+            ElementKind::Profile(_) => "Profile",
         }
     }
     /// Whether an element of this kind takes a background (#2257): all but a map frame, which
@@ -515,21 +559,31 @@ impl ElementKind {
         !matches!(self, ElementKind::MapFrame { .. })
     }
 
-    /// Whether an element of this kind takes an ink (#2257): a legend, colorbar, table or chart,
-    /// whose text and lines are otherwise dark grey. The other kinds' colours are their own options.
+    /// Whether an element of this kind takes an ink (#2257): a legend, colorbar, table, chart or
+    /// profile, whose text and lines are otherwise dark grey. The other kinds' colours are their own
+    /// options.
     pub fn takes_ink(&self) -> bool {
-        matches!(self, ElementKind::Legend { .. } | ElementKind::Colorbar { .. } | ElementKind::Table { .. } | ElementKind::Chart { .. })
+        matches!(
+            self,
+            ElementKind::Legend { .. }
+                | ElementKind::Colorbar { .. }
+                | ElementKind::Table { .. }
+                | ElementKind::Chart { .. }
+                | ElementKind::Profile(_)
+        )
     }
 
     /// Whether `key` given as null changes an element of this kind, giving it back its default:
     /// an ink's `color`, a chart's `title` (the title it is given), `barColor`, `max` (its bars'
     /// own scale) and `barOutline` (none), a legend's or scale bar's `textSize` (#2581), and a
-    /// scale bar's `unitLabel` (its unit's abbreviation).
+    /// scale bar's `unitLabel` (its unit's abbreviation), and a profile's `fill` (none), `min` and
+    /// `max` (its samples' own).
     pub fn null_resets(&self, key: &str) -> bool {
         (self.takes_ink() && key == "color")
             || (matches!(self, ElementKind::Chart { .. }) && matches!(key, "title" | "barColor" | "max" | "barOutline"))
             || (matches!(self, ElementKind::Legend { .. } | ElementKind::ScaleBar { .. }) && key == "textSize")
             || (matches!(self, ElementKind::ScaleBar { .. }) && key == "unitLabel")
+            || (self.is_profile() && matches!(key, "fill" | "min" | "max"))
     }
 
     /// Its ink, when it [takes one](ElementKind::takes_ink) and has one; `None` draws in [`INK`].
@@ -538,7 +592,8 @@ impl ElementKind {
             ElementKind::Legend { color, .. }
             | ElementKind::Colorbar { color, .. }
             | ElementKind::Table { color, .. }
-            | ElementKind::Chart { color, .. } => *color,
+            | ElementKind::Chart { color, .. }
+            | ElementKind::Profile(Profile { color, .. }) => *color,
             _ => None,
         }
     }
@@ -549,7 +604,8 @@ impl ElementKind {
             ElementKind::Legend { color, .. }
             | ElementKind::Colorbar { color, .. }
             | ElementKind::Table { color, .. }
-            | ElementKind::Chart { color, .. } => Some(color),
+            | ElementKind::Chart { color, .. }
+            | ElementKind::Profile(Profile { color, .. }) => Some(color),
             _ => None,
         }
     }
@@ -576,6 +632,11 @@ impl ElementKind {
         matches!(self, ElementKind::MapFrame { sections, .. } if !sections.is_empty())
     }
 
+    /// Whether it is a profile (#2863 part 2).
+    pub fn is_profile(&self) -> bool {
+        matches!(self, ElementKind::Profile(_))
+    }
+
     /// The map frame this element belongs to.
     pub fn frame(&self) -> Option<u32> {
         match self {
@@ -584,7 +645,8 @@ impl ElementKind {
             | ElementKind::Legend { frame, .. }
             | ElementKind::Colorbar { frame, .. }
             | ElementKind::Table { frame, .. }
-            | ElementKind::Chart { frame, .. } => Some(*frame),
+            | ElementKind::Chart { frame, .. }
+            | ElementKind::Profile(Profile { frame, .. }) => Some(*frame),
             _ => None,
         }
     }

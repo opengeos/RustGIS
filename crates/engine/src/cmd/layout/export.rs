@@ -33,8 +33,8 @@ pub fn layout_bytes_with(
     layout_bytes_for(s, li, pdf, dpi, all, georeference, options, None)
 }
 
-/// [`layout_bytes_with`] for a file that may be downloaded to the path given: a PDF's pages are
-/// then held to that room too, and stopped as they pass it.
+/// [`layout_bytes_with`] for a file that may be downloaded to the path given: the file, and a
+/// PDF's pages as they are drawn, are then held to that room, and stopped as they pass it.
 #[expect(clippy::too_many_arguments, reason = "the export's own settings")]
 fn layout_bytes_for(
     s: &mut Session,
@@ -61,7 +61,7 @@ fn layout_bytes_for(
 /// millimetres from the page's top left), drawn at that `dpi` rather than cut out of the whole
 /// page: what the assistant's `view_map` shows of a layout. It says what exporting the page says
 /// of it: texts cut off, named fonts still being read, frames drawn without their cast shadows,
-/// charts' notices.
+/// pictures drawn as a grey box, charts' notices.
 pub fn layout_png(s: &mut Session, li: usize, dpi: f64, region: Option<[f64; 4]>) -> Result<Vec<u8>, String> {
     let layout = s.project.layouts.get(li).ok_or("no layout")?.clone();
     if let Some(note) = named_fonts_unread(&layout) {
@@ -82,6 +82,15 @@ pub fn layout_png(s: &mut Session, li: usize, dpi: f64, region: Option<[f64; 4]>
     let mut gaps: SectionGaps = rustgis_render::layout::sections_not_drawn(&layout, &s.project.maps).into_iter().map(|g| (g, 1)).collect();
     if let Some(r) = region {
         gaps.retain(|g, _| layout.element(g.frame).is_some_and(|e| rustgis_render::layout::meets(e, r, 0.0)));
+    }
+    let mut grey = rustgis_render::layout::pictures_not_drawn(&layout);
+    if let Some(r) = region {
+        grey.retain(|g| layout.element(g.id).is_some_and(|e| rustgis_render::layout::meets(e, r, 0.0)));
+    }
+    let mut profiles: ProfileNotes =
+        rustgis_render::layout::profiles_not_drawn(&layout, &s.project.maps).into_iter().map(|n| (n, 1)).collect();
+    if let Some(r) = region {
+        profiles.retain(|n, _| layout.element(n.element).is_some_and(|e| rustgis_render::layout::meets(e, r, 0.0)));
     }
     let ((img, mut unfitted), mut charts) = rustgis_render::layout::drawn_charts(|| {
         rustgis_render::layout::unfitted_legends(|| {
@@ -104,6 +113,10 @@ pub fn layout_png(s: &mut Session, li: usize, dpi: f64, region: Option<[f64; 4]>
         s.warn(note);
     }
     if let Some(note) = rustgis_render::layout::sections_notice(&gaps, 1) {
+        s.warn(note);
+    }
+    say_pictures_not_drawn(s, &grey, "");
+    for note in rustgis_render::layout::profiles_notice(&profiles, 1) {
         s.warn(note);
     }
     img.encode_png().map_err(|e| e.to_string())
@@ -152,6 +165,9 @@ pub(in crate::cmd) fn chart_notice_lines_in<'a>(
 
 /// The section lines an export doesn't draw, each with the pages it is missing from.
 type SectionGaps = BTreeMap<rustgis_render::layout::SectionGap, usize>;
+/// What an export's profiles say ([`rustgis_render::layout::profiles_not_drawn`]), each with the
+/// pages it is said on.
+type ProfileNotes = BTreeMap<rustgis_render::layout::ProfileNote, usize>;
 
 /// What `view_map` draws when it is given a `layout`: the layout's frames' maps and their tiles,
 /// as exporting it reads them, rather than the active map's. `None` without a `layout`.
@@ -211,6 +227,7 @@ pub(in crate::cmd::layout) fn layout_bytes_inner(
     let (mut left_out, mut by_corners): (Vec<(usize, u32, String, &'static str)>, Vec<(usize, u32, String)>) = (Vec::new(), Vec::new());
     let mut clipped = BTreeMap::new();
     let mut gaps = SectionGaps::new();
+    let mut profiles = ProfileNotes::new();
     let render_pages = || -> Result<(Vec<rustgis_render::pdf::Page>, Option<Vec<u8>>), String> {
         let mut out = Vec::new();
         let mut png = None;
@@ -235,6 +252,9 @@ pub(in crate::cmd::layout) fn layout_bytes_inner(
             clipped.extend(rustgis_render::layout::clipped_text(layout, &s.project.maps, dpi, &info));
             for gap in rustgis_render::layout::sections_not_drawn(layout, &s.project.maps) {
                 *gaps.entry(gap).or_default() += 1;
+            }
+            for note in rustgis_render::layout::profiles_not_drawn(layout, &s.project.maps) {
+                *profiles.entry(note).or_default() += 1;
             }
             // Each page is kept as vectors (its pictures compressed) as soon as it's drawn, within
             // a memory budget.
@@ -273,7 +293,7 @@ pub(in crate::cmd::layout) fn layout_bytes_inner(
                 }
             } else {
                 let img = rustgis_render::layout::render(layout, &mut s.project.maps, dpi, &info)?;
-                png = Some(img.encode_png().map_err(|e| e.to_string())?);
+                png = Some(crate::cmd::exports::held_to(download, |limit| rustgis_render::png::within(&img, limit))?);
             }
             // A cancelled export stops here, its layout put back below.
             rustgis_data::progress::step(1).map_err(|e| e.to_string())?;
@@ -303,6 +323,11 @@ pub(in crate::cmd::layout) fn layout_bytes_inner(
     if let Some(note) = rustgis_render::layout::sections_notice(&gaps, pages.len()) {
         s.warn(note);
     }
+    // A series' pages move its frame only: its pictures are the same on every page.
+    say_pictures_not_drawn(s, &rustgis_render::layout::pictures_not_drawn(&saved), "");
+    for note in rustgis_render::layout::profiles_notice(&profiles, pages.len()) {
+        s.warn(note);
+    }
     say_unfitted_legends(s, &unfitted);
     for note in chart_notice_lines(&saved, &charts) {
         s.warn(note);
@@ -312,7 +337,8 @@ pub(in crate::cmd::layout) fn layout_bytes_inner(
     if !pdf {
         return png.ok_or_else(|| "nothing to draw".to_string());
     }
-    let (bytes, outlined) = rustgis_render::pdf::write_with(&pages, &saved.name, options);
+    let (bytes, outlined) =
+        crate::cmd::exports::held_to(download, |limit| rustgis_render::pdf::write_with_within(&pages, &saved.name, options, limit))?;
     outlined_notice(s, &outlined);
     Ok(bytes)
 }
@@ -501,11 +527,11 @@ pub(crate) fn export_work(s: &Session, p: &Value) -> Result<crate::cmd::exports:
         let mut copy = Session::new(project);
         let mut held = None;
         let written = (|| {
+            let to = download.map(|room| (room, path.as_str()));
             let bytes = if svg {
-                layout_svg(&mut copy, li, dpi)?.into_bytes()
+                layout_svg(&mut copy, li, dpi, to)?.into_bytes()
             } else {
-                let download = download.map(|room| (room, path.as_str()));
-                layout_bytes_for(&mut copy, li, pdf, dpi, all, georeference, options, download)?
+                layout_bytes_for(&mut copy, li, pdf, dpi, all, georeference, options, to)?
             };
             rustgis_data::progress::check().map_err(|e| e.to_string())?;
             let len = bytes.len();
@@ -520,8 +546,9 @@ pub(crate) fn export_work(s: &Session, p: &Value) -> Result<crate::cmd::exports:
 }
 
 /// The layout `li` as it is now (a map series at its current page) as SVG, kept as vectors with
-/// pictures at `dpi`; a frame too large for vectors is a picture, and the export says so.
-pub(in crate::cmd::layout) fn layout_svg(s: &mut Session, li: usize, dpi: f64) -> Result<String, String> {
+/// pictures at `dpi`; a frame too large for vectors is a picture, and the export says so. Where
+/// it is downloaded (`download`: its room and name), it is stopped as it passes the room.
+fn layout_svg(s: &mut Session, li: usize, dpi: f64, download: Option<(crate::cmd::exports::Room, &str)>) -> Result<String, String> {
     let dpi = if dpi.is_finite() { dpi.clamp(36.0, 600.0) } else { 150.0 };
     let current = s.project.layouts.get(li).ok_or("no layout")?.series.as_ref().map_or(0, |sr| sr.page);
     let series = series_info(s, li, current);
@@ -535,12 +562,22 @@ pub(in crate::cmd::layout) fn layout_svg(s: &mut Session, li: usize, dpi: f64) -
     let clipped = rustgis_render::layout::clipped_text(layout, &s.project.maps, dpi, &info);
     let note = rustgis_render::layout::clipped_text_notice(layout, &clipped);
     let gaps = rustgis_render::layout::sections_not_drawn(layout, &s.project.maps).into_iter().map(|g| (g, 1)).collect();
+    let grey = rustgis_render::layout::pictures_not_drawn(layout);
+    let profiles: ProfileNotes = rustgis_render::layout::profiles_not_drawn(layout, &s.project.maps).into_iter().map(|n| (n, 1)).collect();
     let ((drawn, unfitted), charts) = rustgis_render::layout::drawn_charts(|| {
-        rustgis_render::layout::unfitted_legends(|| rustgis_render::svg::layout_svg(layout, &mut s.project.maps, dpi, &info))
+        rustgis_render::layout::unfitted_legends(|| {
+            crate::cmd::exports::held_to(download, |limit| {
+                rustgis_render::svg::layout_svg_within(layout, &mut s.project.maps, dpi, &info, limit)
+            })
+        })
     });
     let (text, pictured) = drawn?;
     let chart_notes = chart_notice_lines(layout, &charts);
     for note in [note, rustgis_render::layout::sections_notice(&gaps, 1)].into_iter().flatten() {
+        s.warn(note);
+    }
+    say_pictures_not_drawn(s, &grey, "");
+    for note in rustgis_render::layout::profiles_notice(&profiles, 1) {
         s.warn(note);
     }
     say_unfitted_legends(s, &unfitted);

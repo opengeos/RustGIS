@@ -61,6 +61,22 @@ pub(crate) fn say_frame_shadows(app: &mut RustGisApp, said: &rustgis_engine::ren
     }
 }
 
+/// Says the pictures of `layout` drawn as a grey box (see
+/// [`rustgis_engine::render::layout::pictures_not_drawn`]), each kind once, again only when what
+/// is said of them changes, and forgets it once none is left. Their images are decoded through the
+/// cache the page draws from.
+pub(crate) fn say_pictures_not_drawn(app: &mut RustGisApp, layout: &Layout) {
+    use rustgis_engine::render::layout::{pictures_not_drawn, pictures_notices};
+    let notices = pictures_notices(&pictures_not_drawn(layout));
+    let note = Some(notices.join("\n")).filter(|n| !n.is_empty());
+    if note != app.layout.picture_warning {
+        for notice in notices {
+            app.session.warn(notice);
+        }
+        app.layout.picture_warning = note;
+    }
+}
+
 /// The key a preview drawn for `base` is kept under: with the tile cache's generation read before
 /// it was drawn (`drawn_at`) when its frames drew without cast shadows still being worked out (on
 /// the interface's thread, which doesn't wait for them), so it is drawn again as they land, even
@@ -119,6 +135,15 @@ pub struct LayoutView {
     text_warning: Option<String>,
     /// The last notice of the section lines the page's frames don't draw.
     section_warning: Option<String>,
+    /// The last notice of the pictures the page draws as a grey box.
+    picture_warning: Option<String>,
+    /// The layout (by its index) and the project revision its pictures were last checked at
+    /// ([`say_pictures_not_drawn`]): the check can decode pictures, so it runs once per layout and
+    /// revision, not on every redraw of the page for a zoom or a resize.
+    pictures_checked: Option<(usize, u64)>,
+    /// The last notices of the profiles the page doesn't draw, or draws from fewer samples than
+    /// cells or with gaps (#2863).
+    profile_warning: Vec<String>,
     /// The texts of the layout drawn (by its index) cut off on its page, with their lines left
     /// out of their box, as the Format pane tells them (#2346).
     text_losses: Option<(usize, Vec<rustgis_engine::render::layout::TextLoss>)>,
@@ -212,8 +237,13 @@ pub(crate) fn follow_project(app: &mut RustGisApp) {
         app.layout.viewed = None;
         app.layout.text_warning = None;
         app.layout.section_warning = None;
+        app.layout.picture_warning = None;
+        app.layout.pictures_checked = None;
+        app.layout.profile_warning.clear();
         app.layout.text_losses = None;
         app.layout.views.clear();
+        // The pictures decoded for the project that is gone aren't kept for this one.
+        rustgis_engine::render::forget_decoded_pictures();
     }
     app.layout.project = Some(opened);
     // A page view stays with its layout: one removed or renamed leaves none for a new layout
@@ -289,6 +319,9 @@ impl LayoutView {
         }
         self.text_warning = None;
         self.section_warning = None;
+        self.picture_warning = None;
+        self.pictures_checked = None;
+        self.profile_warning.clear();
         self.text_losses = None;
         if let Some(old) = self.viewed.replace(name.to_string()) {
             self.views.insert(old, (self.zoom, self.pan));
@@ -429,6 +462,22 @@ pub fn show(app: &mut RustGisApp, ui: &mut Ui) {
                     app.session.warn(note.clone());
                 }
                 app.layout.section_warning = note;
+            }
+            if app.layout.pictures_checked != Some((li, key.0)) {
+                say_pictures_not_drawn(app, &layout);
+                app.layout.pictures_checked = Some((li, key.0));
+            }
+            // From what the drawing read, not read again.
+            let notes = pending.profiles.into_iter().map(|n| (n, 1)).collect();
+            let said = rustgis_engine::render::layout::profiles_notice(&notes, 1);
+            if said != app.layout.profile_warning {
+                // (An export of this page may have just said the same; it isn't said twice.)
+                for note in said.iter().filter(|n| !app.layout.profile_warning.contains(n)) {
+                    if app.session.notices.last().is_none_or(|last| last.text != *note) {
+                        app.session.warn(note.clone());
+                    }
+                }
+                app.layout.profile_warning = said;
             }
             // The Format pane is drawn before the page: a count that changed shows on the next
             // frame, without waiting for an input event.
@@ -680,6 +729,7 @@ pub(crate) fn save_drafts(app: &mut RustGisApp) {
             ("name", _) => Some(e.name.clone()),
             ("text", ElementKind::Text { text, .. }) => Some(text.clone()),
             ("title", ElementKind::Legend { title, .. } | ElementKind::Colorbar { title, .. }) => Some(title.clone()),
+            ("subtitle", ElementKind::Legend { subtitle, .. }) => Some(subtitle.clone()),
             ("title", ElementKind::Chart { title, .. }) => title.clone(),
             ("unitLabel", ElementKind::ScaleBar { unit_label, .. }) => Some(unit_label.clone().unwrap_or_default()),
             _ => None,
