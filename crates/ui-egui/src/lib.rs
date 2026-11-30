@@ -5397,9 +5397,10 @@ impl RustGisApp {
                         ["pdf", "png", "svg"].into_iter().find(|f| v == f).ok_or_else(|| tl!("format is pdf, png or svg").to_string())?,
                     ),
                 };
-                let dpi = p.get("dpi").and_then(Value::as_f64).filter(|_| !print);
+                // Passed on as given: `layout.export` reads it, a number in text too.
+                let dpi = p.get("dpi").filter(|v| !v.is_null() && !print).cloned();
                 if self.services.download.is_some() {
-                    let dpi = dpi.unwrap_or(if print { 300.0 } else { 150.0 });
+                    let dpi = dpi.unwrap_or_else(|| json!(if print { 300 } else { 150 }));
                     let params = json!({"layout": li, "dpi": dpi, "georeference": self.ui.pdf_georeference});
                     let file = format!("{name}.{}", format.unwrap_or("pdf"));
                     return self.run_offering("layout.export", &file, params, None);
@@ -5421,7 +5422,7 @@ impl RustGisApp {
                     };
                     if let Some(path) = dialogs::pick_save(&format!("{name}.{}", exts[0]), exts, kinds) {
                         // Drawn on a thread of its own, with progress and Cancel in the status bar.
-                        let dpi = dpi.unwrap_or(200.0);
+                        let dpi = dpi.unwrap_or_else(|| json!(200));
                         let params = json!({"layout": li, "path": path, "dpi": dpi, "georeference": self.ui.pdf_georeference});
                         #[cfg(not(target_arch = "wasm32"))]
                         return exportjob::start(self, "layout.export", params);
@@ -10499,9 +10500,12 @@ mod download_service_tests {
             assert_eq!(files.len(), 1);
             files.pop().unwrap()
         };
-        for (params, dpi) in
-            [(json!({"format": "png"}), 150.0), (json!({"format": "png", "dpi": 96}), 96.0), (json!({"format": "png", "dpi": 300}), 300.0)]
-        {
+        for (params, dpi) in [
+            (json!({"format": "png"}), 150.0),
+            (json!({"format": "png", "dpi": 96}), 96.0),
+            (json!({"format": "png", "dpi": 300}), 300.0),
+            (json!({"format": "png", "dpi": "96"}), 96.0),
+        ] {
             let (name, bytes) = export(params);
             assert_eq!(name, "Page.png");
             let got = image::load_from_memory(&bytes).unwrap().width() as f64;
