@@ -2304,6 +2304,15 @@ pub fn coverage_request_system(url: &str) -> Option<crate::raster::Crs> {
     projected_system(&named).map(|(_, crs)| crs)
 }
 
+/// Whether a WCS GetCoverage address names the system it asks its coverage in at all (as
+/// [`coverage_request_system`] reads it), whichever system that is.
+pub fn coverage_request_names_system(url: &str) -> bool {
+    let is = |key: &str, value: &str| query_value(url, key).is_some_and(|v| v.eq_ignore_ascii_case(value));
+    is("service", "wcs")
+        && is("request", "getcoverage")
+        && ["outputcrs", "response_crs", "crs"].iter().any(|k| query_value(url, k).is_some())
+}
+
 /// Whether a coverage's axis labels name the north-south axis first (`N E`), the east-west one
 /// first, or neither; with `xy`, `x` and `y` count as east and north too.
 fn north_first_labels(a: &str, b: &str, xy: bool) -> Option<bool> {

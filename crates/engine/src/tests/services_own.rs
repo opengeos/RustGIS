@@ -314,6 +314,21 @@ fn a_coverage_answer_without_its_system_is_read_in_the_one_asked_for() {
         .unwrap();
     assert_eq!(crs_of(&s, &added["layer"]), lv95);
     assert!(notices(&s).iter().any(|n| n.contains("not in coverageCrs")), "{:?}", notices(&s));
+    // An address asking for longitude/latitude isn't read in a projected coverageCrs.
+    let in_degrees = get.replace(
+        "EPSG/0/2056&OUTPUTCRS=http://www.opengis.net/def/crs/EPSG/0/2056",
+        "EPSG/0/2056&OUTPUTCRS=http://www.opengis.net/def/crs/EPSG/0/4326",
+    );
+    assert_ne!(in_degrees, get);
+    let mut q = Session::new(Project::default());
+    q.downloaded.push((16, tiff.clone()));
+    let added =
+        q.run("layer.addDownload", &json!({"id": 16, "url": in_degrees, "name": "Terrain", "coverage": true, "coverageCrs": "EPSG:2056"}));
+    // Its metres can't be placed in degrees: refused, never read in LV95.
+    if let Ok(added) = added {
+        assert_ne!(crs_of(&q, &added["layer"]), lv95);
+        assert!(notices(&q).iter().any(|n| n.contains("another system than coverageCrs")), "{:?}", notices(&q));
+    }
     // Added by address, as the command line adds service.coverage's address: the address says
     // the system, or coverageCrs does.
     let added = s.run("layer.addUrl", &json!({"url": get, "name": "By address", "coverage": true})).unwrap();
