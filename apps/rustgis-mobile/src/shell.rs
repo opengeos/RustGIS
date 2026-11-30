@@ -465,8 +465,20 @@ fn read_batch(purpose: &str, mut files: Vec<(String, PathBuf)>, inbox: &Inbox, p
     let max = PICK_MAX_BYTES;
     let mut read = Vec::new();
     let mut too_large = Vec::new();
+    // Only a Shapefile dialog's matched CST is a presence marker. Other picks keep their bytes.
+    let dbf_names: std::collections::HashSet<_> = if mark == rustgis_ui_egui::SHAPEFILE_PICK {
+        files.iter().map(|(name, _)| name.to_ascii_lowercase()).filter(|name| name.ends_with(".dbf")).collect()
+    } else {
+        std::collections::HashSet::new()
+    };
     for (name, path) in files {
-        let shortcut = mark == rustgis_ui_egui::SHORTCUT_PICK || (mark.is_empty() && name.to_ascii_lowercase().ends_with(".rgisshortcuts"));
+        let lower = name.to_ascii_lowercase();
+        if lower.strip_suffix(".cst").is_some_and(|stem| dbf_names.contains(&format!("{stem}.dbf"))) {
+            read.push((name, Vec::new()));
+            remove_copy(&path);
+            continue;
+        }
+        let shortcut = mark == rustgis_ui_egui::SHORTCUT_PICK || (mark.is_empty() && lower.ends_with(".rgisshortcuts"));
         let size = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
         if shortcut && size > rustgis_ui_egui::SHORTCUT_FILE_MAX_BYTES as u64 {
             say(Problem::ShortcutTooLarge { name });
@@ -1227,6 +1239,37 @@ mod tests {
         assert!(result.is_err());
         assert_eq!(reading.load(Ordering::Relaxed), 0);
         assert_eq!(*inbox.lock().unwrap(), vec![(crate::mark("dxf:7"), Vec::<u8>::new())]);
+    }
+
+    /// The dialog needs only a matched CST's name; unrelated payloads still count and arrive whole.
+    #[test]
+    fn a_shapefile_pick_keeps_cst_presence_without_reading_its_body() {
+        let dir = std::env::temp_dir().join(format!("rustgis-mobile-cst-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        // The picker packages these bytes; the dialog reads the DBF from that package later.
+        let table = b"DBF payload";
+        let unrelated = b"keep me";
+        let files = [("table.DBF", &table[..]), ("TABLE.CsT", &b"label"[..]), ("notes.cst", &unrelated[..])]
+            .into_iter()
+            .map(|(name, bytes)| {
+                let path = dir.join(name);
+                std::fs::write(&path, bytes).unwrap();
+                (name.to_string(), path)
+            })
+            .collect();
+        let (inbox, problems) = (Inbox::default(), Problems::default());
+        let mut held = 0;
+        read_batch("shapefile", files, &inbox, &problems, &mut held);
+        assert!(problems.lock().unwrap().is_empty());
+        assert_eq!(held, (table.len() + unrelated.len()) as u64);
+        let read = inbox.lock().unwrap();
+        assert_eq!(read.len(), 2);
+        assert!(
+            read.iter()
+                .any(|(name, bytes)| name == &format!("{}notes.cst", rustgis_ui_egui::SHAPEFILE_PICK) && bytes.as_slice() == unrelated)
+        );
+        assert!(read.iter().any(|(name, bytes)| name == &format!("{}table.zip", rustgis_ui_egui::SHAPEFILE_PICK) && !bytes.is_empty()));
+        assert!(!dir.exists());
     }
 
     /// A script picked for Load… over the pane's limit is refused before it is read, naming it; one

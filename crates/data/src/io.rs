@@ -13,7 +13,7 @@ use crate::capped::Limit;
 use crate::raster::{Crs, planetary};
 use crate::{Coord, DataError, Dataset, Field, FieldType, Geometry, GeometryType, ReadReport, Result, Value};
 
-pub use crate::dbf::CPG_SPELLINGS;
+pub use crate::dbf::{CPG_SPELLINGS, DBF_SPELLINGS};
 
 /// Largest file read into memory in the browser, on a 32-bit build, or on a computer whose memory
 /// isn't known (256 MiB): the floor of [`max_bytes`]. Also where a file stops being read whole and
@@ -4134,9 +4134,6 @@ pub fn shapefile_for_dbf(path: &Path) -> Option<std::path::PathBuf> {
     }
     ["shp", "SHP", "Shp", "sHp", "shP", "SHp", "ShP", "sHP"].iter().map(|e| path.with_extension(e)).find(|p| p.is_file())
 }
-
-/// Every ASCII case of a Shapefile attribute table's extension, in reader preference order.
-pub const DBF_SPELLINGS: [&str; 8] = ["dbf", "DBF", "Dbf", "dBf", "dbF", "DBf", "DbF", "dBF"];
 
 /// Finds the attributes beside a Shapefile, accepting every ASCII case of `.dbf` in whole
 /// and streamed reads. A missing sidecar keeps the usual lowercase path for the error.

@@ -141,13 +141,11 @@ fn ldid_code_page(ldid: u8) -> Option<u16> {
     })
 }
 
+/// Selects a supported CPG, otherwise the language driver and then UTF-8.
+/// Unusable declarations and unsupported nonzero drivers add their existing fallback notes.
 pub(crate) fn encoding(cpg: Option<&[u8]>, ldid: u8, notes: &mut crate::loss::Notes) -> DbfEncoding {
-    if let Some(bytes) = cpg {
-        let label = if bytes.len() <= MAX_CPG_BYTES { std::str::from_utf8(bytes).unwrap_or("") } else { "" };
-        let label = label.trim().trim_start_matches('\u{feff}').trim();
-        if let Some(encoding) = DbfEncoding::from_name(label) {
-            return encoding;
-        }
+    if let Some(encoding) = cpg_encoding(cpg) {
+        return encoding;
     }
     // A `.cpg` that can't be used: the file's own language driver gives the encoding, and then
     // nothing is assumed; without one it is UTF-8, assumed. One that names a code page RustGIS
@@ -434,14 +432,16 @@ pub(crate) fn date(field: &[u8]) -> std::result::Result<Option<crate::date::Date
 /// Advises only when neither a usable CPG nor a supported DBF driver settles the encoding.
 /// CST is a filename hint, never a decoder input or an observed source part.
 pub(crate) fn unused_cst(cpg: Option<&[u8]>, ldid: u8, present: impl FnOnce() -> bool, notes: &mut crate::loss::Notes) {
-    let usable_cpg = cpg
-        .filter(|b| b.len() <= MAX_CPG_BYTES)
-        .and_then(|b| std::str::from_utf8(b).ok())
-        .and_then(|s| DbfEncoding::from_name(s.trim().trim_start_matches('\u{feff}').trim()))
-        .is_some();
-    if !usable_cpg && ldid_code_page(ldid).and_then(DbfEncoding::from_number).is_none() && present() {
+    if cpg_encoding(cpg).is_none() && ldid_code_page(ldid).and_then(DbfEncoding::from_number).is_none() && present() {
         notes.push(crate::loss::Note::plain("Shapefile: an unused .cst sidecar exists; RustGIS does not read .cst encoding declarations. If its encoding label is trusted, write that label to a same-basename .cpg (replacing an unusable declaration if present) and reopen the data; otherwise confirm the encoding with the provider"));
     }
+}
+
+/// The decoder named by a bounded UTF-8 CPG label, with its optional BOM and padding removed.
+fn cpg_encoding(cpg: Option<&[u8]>) -> Option<DbfEncoding> {
+    cpg.filter(|b| b.len() <= MAX_CPG_BYTES)
+        .and_then(|b| std::str::from_utf8(b).ok())
+        .and_then(|s| DbfEncoding::from_name(s.trim().trim_start_matches('\u{feff}').trim()))
 }
 
 /// Stats regular files and links to them, without opening optional CST contents.
@@ -476,6 +476,9 @@ fn cpg_result(result: std::io::Result<Option<Vec<u8>>>, notes: &mut crate::loss:
 /// regular file wins.
 pub const CPG_SPELLINGS: [&str; 8] = ["cpg", "CPG", "Cpg", "cPg", "cpG", "CPg", "CpG", "cPG"];
 
+/// Every ASCII case of a Shapefile attribute table's extension, in reader preference order.
+pub const DBF_SPELLINGS: [&str; 8] = ["dbf", "DBF", "Dbf", "dBf", "dbF", "DBf", "DbF", "dBF"];
+
 /// Skips special-file spellings, retaining an unusable-declaration notice if none is regular.
 fn try_read_cpg(path: &std::path::Path) -> std::io::Result<Option<Vec<u8>>> {
     use std::io::Read;
@@ -507,7 +510,7 @@ fn try_read_cpg(path: &std::path::Path) -> std::io::Result<Option<Vec<u8>>> {
 }
 
 /// Checks before and after opening. Unix nonblocking open covers a FIFO swapped in between;
-/// ordinary regular-file leases still wait, as before, with cancellation between attempts.
+/// regular-file leases retry with cancellation between attempts instead of blocking in the kernel.
 pub(crate) fn open_regular_file(path: &std::path::Path) -> std::io::Result<Option<std::fs::File>> {
     if !std::fs::metadata(path)?.is_file() {
         return Ok(None);
