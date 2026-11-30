@@ -1,0 +1,319 @@
+//! QGIS print layouts as RustGIS layouts (piece 12a of #882): the generated map sheets of the
+//! corpus, and items written by hand in the shapes QGIS writes them.
+
+use super::*;
+use crate::layout::{ElementKind, LineDir, LineHead, PT_PER_MM, TextAlign, TextVAlign};
+
+fn read(text: &str, report: &mut Report) -> Project {
+    super::read_project(text, "/data/proj", &mut |_, _| Err((super::IMAGE_UNOPENED, false)), report).unwrap()
+}
+
+fn sheets() -> (Project, Report) {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("testdata/qgis/generated/qgs");
+    let text = std::fs::read_to_string(root.join("layout-sheets.qgs")).unwrap();
+    let mut report = Report::default();
+    let p = super::read_project(&text, &root.to_string_lossy(), &mut |_, _| Err((super::IMAGE_UNOPENED, false)), &mut report).unwrap();
+    (p, report)
+}
+
+fn near(a: f64, b: f64) -> bool {
+    (a - b).abs() < 1e-3
+}
+
+fn text_of<'a>(l: &'a ProjectLayout, text: &str) -> &'a crate::layout::Element {
+    l.layout.elements.iter().find(|e| matches!(&e.kind, ElementKind::Text { text: t, .. } if t == text)).unwrap()
+}
+
+fn said(report: &Report, part: &str) -> bool {
+    report.notes.iter().any(|n| n.text.contains(part))
+}
+
+/// The corpus's A4 sheet of two pages and its Letter sheet, as QGIS 4.4 wrote them: each page a
+/// layout, each item where QGIS draws it.
+#[test]
+fn qgis_map_sheets_come_in_as_layouts() {
+    let (p, report) = sheets();
+    let names: Vec<&str> = p.layouts.iter().map(|l| l.layout.name.as_str()).collect();
+    assert_eq!(names, ["Sheet A4", "Sheet A4 (page 2)", "Sheet Letter"]);
+    let a4 = &p.layouts[0];
+    assert!(near(a4.layout.width, 297.0) && near(a4.layout.height, 210.0));
+    let letter = &p.layouts[2];
+    assert!(near(letter.layout.width, 215.9) && near(letter.layout.height, 279.4), "{} {}", letter.layout.width, letter.layout.height);
+
+    // The map item, bottom of the drawing order (its `zValue` is the lowest), framed and turned.
+    let map = &a4.layout.elements[0];
+    assert!((near(map.x, 10.0), near(map.y, 25.0), near(map.w, 200.0), near(map.h, 150.0)) == (true, true, true, true), "{map:?}");
+    let ElementKind::MapFrame { bearing, border_color, border_width, .. } = &map.kind else { panic!("{:?}", map.kind) };
+    assert!(near(*bearing, -10.0));
+    assert_eq!(*border_color, Rgba::rgb(40, 40, 120));
+    assert!(near(*border_width, 0.6 * PT_PER_MM));
+    assert_eq!(a4.frames.len(), 1);
+    assert_eq!(a4.frames[0].element, map.id);
+    assert_eq!(a4.frames[0].extent, [2696300.0, 1261200.0, 2698000.0, 1262475.0]);
+    assert_eq!(a4.frames[0].crs, None);
+
+    // The title: bold, coloured, centred across and down.
+    let title = text_of(a4, "Sample sheet");
+    let ElementKind::Text { size, color, bold, align, valign, wrap, font_name, rotation, .. } = &title.kind else {
+        panic!("not the kind expected")
+    };
+    assert!(near(*size, 20.0) && *bold && *wrap && near(*rotation, 0.0));
+    assert_eq!((*color, *align, *valign), (Rgba::rgb(20, 60, 140), TextAlign::Center, TextVAlign::Middle));
+    assert_eq!(font_name.as_deref(), Some("DejaVu Sans"));
+    // In centimetres, its margins inside its box; its expressions as tokens.
+    let made = text_of(a4, "Made {date} for {map}");
+    assert!(near(made.x, 216.0) && near(made.y, 201.5) && near(made.w, 68.0) && near(made.h, 7.0), "{made:?}");
+    assert!(matches!(made.kind, ElementKind::Text { align: TextAlign::Right, .. }));
+    // Turned about its centre: its box the unturned one, where it was placed.
+    let note = text_of(a4, "Turned note");
+    assert!(near(note.x, 230.0) && near(note.y, 120.0) && near(note.w, 50.0) && near(note.h, 10.0), "{note:?}");
+    assert!(matches!(note.kind, ElementKind::Text { rotation, .. } if near(rotation, -30.0)));
+    let b = note.background.unwrap();
+    assert_eq!((b.fill, b.outline), (Rgba::rgb(255, 250, 200), Rgba::rgb(160, 120, 0)));
+    assert!(near(b.width, 0.3 * PT_PER_MM));
+
+    // The picture, in inches, from its file beside the project.
+    assert_eq!(a4.pictures.len(), 1);
+    let pic = a4.layout.element(a4.pictures[0].element).unwrap();
+    assert!(near(pic.x, 8.9 * 25.4) && near(pic.y, 0.4 * 25.4) && near(pic.w, 1.6 * 25.4), "{pic:?}");
+    assert!(a4.pictures[0].source.replace('\\', "/").ends_with("data/picture.png"), "{}", a4.pictures[0].source);
+
+    // The rounded rectangle in points; the half-transparent ellipse.
+    let rect = a4.layout.elements.iter().find(|e| matches!(e.kind, ElementKind::Rectangle { .. })).unwrap();
+    assert!(near(rect.x, 650.0 * 25.4 / 72.0) && near(rect.w, 150.0 * 25.4 / 72.0));
+    let ElementKind::Rectangle { fill, outline, width, radius, .. } = rect.kind else { panic!("not the kind expected") };
+    assert_eq!((fill, outline), (Rgba::rgb(255, 230, 200), Rgba::rgb(200, 100, 0)));
+    assert!(near(radius, 3.0) && near(width, 0.8 * 96.0 / 25.4), "{width}");
+    let ellipse = a4.layout.elements.iter().find(|e| matches!(e.kind, ElementKind::Ellipse { .. })).unwrap();
+    assert!(matches!(ellipse.kind, ElementKind::Ellipse { fill, .. } if fill == Rgba::new(120, 200, 120, 128)));
+
+    // The triangle's three edges; the polyline's two, dashed, falling to the right.
+    let lines: Vec<_> = a4.layout.elements.iter().filter(|e| matches!(e.kind, ElementKind::Line { .. })).collect();
+    assert_eq!(lines.len(), 5);
+    let red: Vec<_> = lines.iter().filter(|e| matches!(e.kind, ElementKind::Line { color, .. } if color == Rgba::rgb(200, 0, 0))).collect();
+    assert_eq!(red.len(), 2);
+    assert!(matches!(red[0].kind, ElementKind::Line { dir: LineDir::Horizontal, head: LineHead::None, dash: Some(_), .. }));
+    assert!(near(red[0].x, 10.0) && near(red[0].w, 110.0), "{:?}", red[0]);
+    assert!(matches!(red[1].kind, ElementKind::Line { dir: LineDir::Falling, .. }));
+    assert!(near(red[1].x, 120.0) && near(red[1].y, 182.0) && near(red[1].w, 20.0) && near(red[1].h, 13.0), "{:?}", red[1]);
+
+    // Hidden, and left out of exports: kept hidden. Grouped: kept.
+    assert!(!text_of(a4, "Hidden").visible && !text_of(a4, "Not exported").visible);
+    assert!(text_of(a4, "Grouped A").visible && text_of(a4, "Grouped B").visible);
+    // The second page's label, on its own page.
+    let second = text_of(&p.layouts[1], "Second page");
+    assert!(near(second.x, 10.0) && near(second.y, 0.0));
+
+    for part in [
+        "print layouts of several pages, each page a layout of its own (1: Sheet A4)",
+        "item groups, their items kept on their own (1)",
+        "items left out of exports, kept hidden (1)",
+        "labels showing the project's title",
+        "filled polygons and triangles, drawn as their outlines (1)",
+        "map items' background colours",
+    ] {
+        assert!(said(&report, part), "{part}: {:?}", report.notes);
+    }
+    assert!(!said(&report, "print layouts (") && !said(&report, "label expressions"), "{:?}", report.notes);
+}
+
+/// The corpus's layout of every item: what a RustGIS layout has no place for is noted, kind by
+/// kind.
+#[test]
+fn qgis_layout_items_without_a_place_are_noted() {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("testdata/qgis/generated/qgs");
+    let text = std::fs::read_to_string(root.join("layout-every-item-atlas.qgs")).unwrap();
+    let mut report = Report::default();
+    let p = super::read_project(&text, &root.to_string_lossy(), &mut |_, _| Err((super::IMAGE_UNOPENED, false)), &mut report).unwrap();
+    assert_eq!(p.layouts.len(), 1);
+    for part in [
+        "legends (1)",
+        "scale bars (1)",
+        "north arrows (pictures turned with a map) (1)",
+        "attribute tables (1)",
+        "HTML frames (1)",
+        "marker items (1)",
+        "atlases (1)",
+        "labels showing the project's title",
+    ] {
+        assert!(said(&report, part), "{part}: {:?}", report.notes);
+    }
+}
+
+const PLAIN: &str = r#"<qgis version="4.4.0"><title>T</title>
+  <projectCrs><spatialrefsys><authid>EPSG:2056</authid></spatialrefsys></projectCrs>
+  <Layouts><Layout name="Plain" units="mm" printResolution="300">
+    <PageCollection>
+      <LayoutItem type="65638" position="0,0,mm" size="210,297,mm"/>
+    </PageCollection>
+    <LayoutItem type="65639" position="10,10,mm" size="190,150,mm" zValue="1" frame="false" background="true">
+      <BackgroundColor red="255" green="255" blue="255" alpha="255"/>
+      <Extent xmin="2600000" ymin="1200000" xmax="2619000" ymax="1215000"/>
+    </LayoutItem>
+    <LayoutItem type="65641" labelText="Plan" position="10,165,mm" size="190,10,mm" zValue="2" halign="1" valign="32">
+      <text-style fontSize="12" fontSizeUnit="Point" fontWeight="400" textColor="0,0,0,255"/>
+    </LayoutItem>
+  </Layout></Layouts></qgis>"#;
+
+/// A layout QGIS draws as RustGIS does says nothing; one with items RustGIS can't carry over says
+/// what (never silent, both ways).
+#[test]
+fn a_plain_layout_comes_in_without_a_note() {
+    let mut report = Report::default();
+    let p = read(PLAIN, &mut report);
+    assert_eq!(p.layouts.len(), 1);
+    assert_eq!(p.layouts[0].layout.elements.len(), 2);
+    assert!(report.notes.is_empty(), "{:?}", report.notes);
+    let lossy = PLAIN
+        .replace(r#"zValue="2""#, r#"zValue="2" blendMode="6" itemRotation="0""#)
+        .replace("labelText=\"Plan\"", "labelText=\"Plan [% @atlas_featurenumber %]\"");
+    let mut report = Report::default();
+    read(&lossy, &mut report);
+    assert!(said(&report, "blending modes, drawn normally (1)"), "{:?}", report.notes);
+    assert!(said(&report, "label expressions with no RustGIS counterpart, kept as written (1)"), "{:?}", report.notes);
+}
+
+/// Expressions printing what a RustGIS token prints become that token; others are kept.
+#[test]
+fn label_expressions_become_tokens() {
+    let mut tally = layout::Tally::default();
+    let text = "p [% @layout_page %]/[%@layout_numpages%] [% @map_scale %] [% now() %] [% 1+1 %] [% unclosed";
+    let t = layout::tokens(text, &mut tally, (0, 1));
+    assert_eq!(t, "p {page}/{pages} {scale} {date} [% 1+1 %] [% unclosed");
+    assert_eq!(tally.expressions, 1);
+    // A layout of several pages is a layout a page: its own number, and how many there were.
+    assert_eq!(layout::tokens("[% @layout_page %] of [% @layout_numpages %]", &mut tally, (1, 3)), "2 of 3");
+}
+
+/// QGIS places an item by its reference point after its turn: the box it comes in as is the
+/// unturned one with the same centre, whichever point it is placed by.
+#[test]
+fn a_turned_item_is_placed_by_its_reference_point() {
+    for (r, (px, py)) in [(0, (0.0, 0.0)), (4, (25.0, 5.0)), (8, (50.0, 10.0))] {
+        // A 50 × 10 box at 100, 100, turned 90° clockwise about its centre (125, 105).
+        let (sin, cos) = 90f64.to_radians().sin_cos();
+        let (dx, dy) = (px - 25.0, py - 5.0);
+        let (x, y) = (125.0 + dx * cos - dy * sin, 105.0 + dx * sin + dy * cos);
+        let qgs = PLAIN.replace(
+            r#"position="10,165,mm" size="190,10,mm""#,
+            &format!(r#"position="{x},{y},mm" size="50,10,mm" itemRotation="90" referencePoint="{r}""#),
+        );
+        let mut report = Report::default();
+        let p = read(&qgs, &mut report);
+        let e = text_of(&p.layouts[0], "Plan");
+        assert!(near(e.x, 100.0) && near(e.y, 100.0), "{r}: {e:?}");
+        assert!(matches!(e.kind, ElementKind::Text { rotation, .. } if near(rotation, 90.0)));
+    }
+}
+
+/// An item on a later page is on that page's layout, placed on it; a layout without pages is A4.
+#[test]
+fn items_land_on_their_page() {
+    let qgs = PLAIN
+        .replace(r#"<LayoutItem type="65638" position="0,0,mm" size="210,297,mm"/>"#, r#"<LayoutItem type="65638" position="0,0,mm" size="210,297,mm"/><LayoutItem type="65638" position="0,307,mm" size="297,210,mm"/>"#)
+        .replace(r#"position="10,165,mm""#, r#"position="10,320,mm""#);
+    let mut report = Report::default();
+    let p = read(&qgs, &mut report);
+    assert_eq!(p.layouts.len(), 2);
+    assert!(near(p.layouts[1].layout.width, 297.0));
+    assert!(near(text_of(&p.layouts[1], "Plan").y, 13.0));
+    assert!(p.layouts[0].layout.elements.iter().all(|e| !matches!(e.kind, ElementKind::Text { .. })));
+    let mut report = Report::default();
+    let p = read(r#"<qgis><Layouts><Layout name=""/></Layouts><Composer/></qgis>"#, &mut report);
+    assert_eq!(p.layouts.len(), 1);
+    assert_eq!(p.layouts[0].layout.name, "Layout");
+    assert!(near(p.layouts[0].layout.width, 210.0));
+    assert!(said(&report, "print composers of QGIS 2 (1)"), "{:?}", report.notes);
+}
+
+/// Hostile layouts: numbers that aren't, units that aren't, huge counts, no panics and bounded
+/// output.
+#[test]
+fn hostile_layouts_are_bounded() {
+    let mut items = String::new();
+    for i in 0..700 {
+        items.push_str(&format!(r#"<LayoutItem type="65641" labelText="L{i}" position="1,1,mm" size="5,5,mm"/>"#));
+    }
+    items.push_str(r#"<LayoutItem type="65641" labelText="x" position="NaN,1,mm" size="5,5,mm"/>"#);
+    items.push_str(r#"<LayoutItem type="65641" labelText="x" position="1,1,furlong" size="5,5,mm"/>"#);
+    items.push_str(r#"<LayoutItem type="65645" position="1,1,mm" size="5,5,mm"><nodes><node x="1" y="1"/></nodes></LayoutItem>"#);
+    items.push_str(r#"<LayoutItem type="99999" position="1,1,mm" size="5,5,mm"/>"#);
+    let qgs = format!(
+        r#"<qgis><Layouts><Layout name="H" printResolution="-3"><PageCollection><LayoutItem type="65638" position="0,0,mm" size="1e300,5,mm"/><LayoutItem type="65638" position="0,0,mm" size="100,100,mm"/></PageCollection>{items}</Layout></Layouts></qgis>"#
+    );
+    let mut report = Report::default();
+    let p = read(&qgs, &mut report);
+    assert!(p.layouts.iter().all(|l| l.layout.elements.len() <= layout::MAX_ELEMENTS));
+    assert!(said(&report, "items past the 500 a layout keeps"), "{:?}", report.notes);
+    assert!(said(&report, "items whose place or shape doesn't read (3)"), "{:?}", report.notes);
+    assert!(said(&report, "items of other kinds (1: types 99999)"), "{:?}", report.notes);
+}
+
+/// What the layouts cut or read in part is said: a long label, a line of too many vertices (a
+/// polygon cut so left open), the pages past those read and their items, a map in a coordinate
+/// system of its own, and what reading a shape's symbol notes. A picture left out counts for
+/// nothing else.
+#[test]
+fn what_a_layout_cuts_is_said() {
+    let long = "x".repeat(10_001);
+    let nodes: String = (0..201).map(|i| format!(r#"<node x="{}" y="{}"/>"#, i % 7, i % 5)).collect();
+    let mut pages = String::new();
+    for i in 0..52 {
+        pages.push_str(&format!(r#"<LayoutItem type="65638" position="0,{},mm" size="210,297,mm"/>"#, i * 307));
+    }
+    let qgs = format!(
+        r#"<qgis><Layouts><Layout name="Cut"><PageCollection>{pages}</PageCollection>
+        <LayoutItem type="65641" labelText="{long}" position="1,1,mm" size="50,10,mm"/>
+        <LayoutItem type="65644" position="1,20,mm" size="7,5,mm"><nodes>{nodes}</nodes></LayoutItem>
+        <LayoutItem type="65641" labelText="Far" position="1,{far},mm" size="50,10,mm"/>
+        <LayoutItem type="65639" position="1,40,mm" size="50,50,mm"><Extent xmin="0" ymin="0" xmax="1" ymax="1"/>
+          <crs><spatialrefsys><authid>EPSG:4326</authid></spatialrefsys></crs></LayoutItem>
+        <LayoutItem type="65643" shapeType="1" position="1,100,mm" size="10,10,mm"><symbol type="fill" name="">
+          <layer class="GeometryGenerator"><Option type="Map"><Option name="color" value="255,0,0,255"/></Option></layer></symbol></LayoutItem>
+        <LayoutItem type="65640" file="sign.svg" opacity="0.5" excludeFromExports="1" position="1,120,mm" size="10,10,mm"/>
+        </Layout></Layouts></qgis>"#,
+        far = 51 * 307 + 10
+    );
+    let mut report = Report::default();
+    let p = read(&qgs, &mut report);
+    assert_eq!(p.layouts.len(), 50);
+    let first = &p.layouts[0];
+    assert!(first.layout.elements.iter().any(|e| matches!(&e.kind, ElementKind::Text { text, .. } if text.chars().count() == 10_000)));
+    let lines = first.layout.elements.iter().filter(|e| matches!(e.kind, ElementKind::Line { .. })).count();
+    assert_eq!(lines, 199, "200 vertices kept, the polygon left open");
+    for part in [
+        "labels longer than 10000 characters, cut there (1)",
+        "lines and polygons of more than 200 vertices, cut there (a polygon left open) (1)",
+        "pages past the first 50 of a layout, or whose size doesn't read (2)",
+        "items on those pages (1)",
+        "map items in a coordinate system of their own",
+        "SVG pictures",
+    ] {
+        assert!(said(&report, part), "{part}: {:?}", report.notes);
+    }
+    assert!(report.notes.iter().any(|n| n.layer == "print layouts"), "the shape's symbol notes: {:?}", report.notes);
+    assert!(!said(&report, "translucent") && !said(&report, "left out of exports"), "{:?}", report.notes);
+}
+
+/// An upright label's background and frame fill its whole box, under its margins: a rectangle
+/// under the text, which sits inside its margins.
+#[test]
+fn a_labels_background_fills_its_box() {
+    let qgs = PLAIN.replace(
+        r#"halign="1" valign="32">"#,
+        r#"halign="1" valign="32" marginX="0" marginY="4" background="true" frame="true" opacity="0.5" outlineWidthM="0.5,mm"><BackgroundColor red="255" green="255" blue="0" alpha="255"/><FrameColor red="0" green="0" blue="255" alpha="255"/>"#,
+    );
+    let mut report = Report::default();
+    let p = read(&qgs, &mut report);
+    let l = &p.layouts[0].layout;
+    let back = l.elements.iter().find(|e| matches!(e.kind, ElementKind::Rectangle { .. })).unwrap();
+    assert!(near(back.x, 10.0) && near(back.y, 165.0) && near(back.w, 190.0) && near(back.h, 10.0), "{back:?}");
+    let ElementKind::Rectangle { fill, outline, width, .. } = back.kind else { panic!("not the kind expected") };
+    assert_eq!((fill, outline), (Rgba::new(255, 255, 0, 128), Rgba::new(0, 0, 255, 128)), "faded with the item");
+    assert!(near(width, 0.5 * PT_PER_MM));
+    let text = text_of(&p.layouts[0], "Plan");
+    assert!(near(text.x, 10.0) && near(text.y, 169.0) && near(text.h, 2.0) && text.background.is_none(), "{text:?}");
+    let back_at = l.elements.iter().position(|e| e.id == back.id).unwrap();
+    let text_at = l.elements.iter().position(|e| e.id == text.id).unwrap();
+    assert!(back_at < text_at, "under it");
+}

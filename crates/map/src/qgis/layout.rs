@@ -1,0 +1,909 @@
+//! A QGIS project's print layouts as RustGIS layouts (piece 12a of #882): each page a layout,
+//! its map items map frames (placed on the imported map by the engine, from the extent each shows),
+//! its labels text, its pictures pictures (read by the engine, from the file each names), its
+//! rectangles and ellipses those shapes, and its lines and polygons straight lines along their
+//! edges. Items are drawn in QGIS's order (its `zValue`), placed where QGIS draws them on their
+//! page in millimetres, a turned label turned about its centre as QGIS turns it.
+//!
+//! What a RustGIS layout has no place for is noted, counted over all the layouts: scale bars,
+//! legends, north arrows, tables, HTML and the other item kinds, map grids and overviews, the
+//! atlas, groups, blending, and settings set by expressions. A QGIS 2 composer isn't read.
+
+use roxmltree::Node;
+
+use super::{Report, annotation, child, color, labels, listed, symbol};
+use crate::Rgba;
+use crate::layout::{
+    Background, ElementKind, FRAME_BORDER_COLOR, INDICATOR_COLOR, INDICATOR_WIDTH, Layout, LineDir, LineHead, TextAlign, TextVAlign,
+};
+
+/// The most layouts an import reads; those past it are noted.
+pub const MAX_LAYOUTS: usize = 200;
+/// The most items of a page that become elements; a RustGIS layout keeps 500 ([`Layout::clamp`]).
+pub const MAX_ELEMENTS: usize = 500;
+/// The most pages of one layout read, each a layout of its own.
+const MAX_PAGES: usize = 50;
+/// The longest text kept of a label, in characters.
+const MAX_TEXT: usize = 10_000;
+/// The most vertices of a line or polygon item read, each edge a line.
+const MAX_NODES: usize = 200;
+
+/// A QGIS layout's page, as a RustGIS layout, with what the engine finishes: its map frames'
+/// places and its pictures' images.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ProjectLayout {
+    /// The layout: its map frames show no map yet (an empty `map`), centred on 0, 0 at 1:1.
+    pub layout: Layout,
+    pub frames: Vec<LayoutFrame>,
+    pub pictures: Vec<LayoutPicture>,
+}
+
+/// A map frame of a [`ProjectLayout`] and the extent its QGIS map item shows.
+#[derive(Clone, Debug, PartialEq)]
+pub struct LayoutFrame {
+    /// The element.
+    pub element: u32,
+    /// [xmin, ymin, xmax, ymax], in `crs`: the rectangle the item shows, before its map's turn.
+    pub extent: [f64; 4],
+    /// The item's own coordinate system; `None`, the project's.
+    pub crs: Option<String>,
+}
+
+/// A picture of a [`ProjectLayout`] and the image it shows.
+#[derive(Clone, Debug, PartialEq)]
+pub struct LayoutPicture {
+    /// The element: a picture with no image yet.
+    pub element: u32,
+    /// The image: a file resolved from the project's folder, or `base64:…`.
+    pub source: String,
+}
+
+/// What the layouts held that their RustGIS layouts don't carry over, counted over them all.
+#[derive(Default)]
+pub(super) struct Tally {
+    legends: usize,
+    scale_bars: usize,
+    north_arrows: usize,
+    tables: usize,
+    html: usize,
+    markers: usize,
+    other: usize,
+    other_kinds: Vec<String>,
+    groups: usize,
+    map_backgrounds: usize,
+    grids: usize,
+    overviews: usize,
+    atlases: usize,
+    locked_layers: usize,
+    turned_items: usize,
+    blended: usize,
+    translucent: usize,
+    data_defined: usize,
+    not_exported: usize,
+    pub(super) expressions: usize,
+    project_title: usize,
+    html_labels: usize,
+    justified: usize,
+    svg: usize,
+    no_picture: usize,
+    bad_picture: Vec<String>,
+    picture_fits: usize,
+    picture_turned: usize,
+    polygon_fills: usize,
+    joined_lines: usize,
+    unplaced: usize,
+    over: usize,
+    pixels: usize,
+    unread_text: Vec<&'static str>,
+    unread_texts: usize,
+    /// What reading their symbols and text sizes noted.
+    notes: Report,
+    cut_lines: usize,
+    cut_texts: usize,
+    /// Pages left out (past [`MAX_PAGES`], or whose size doesn't read), and the items on them.
+    pages_left: usize,
+    off_pages: usize,
+    own_crs: usize,
+    turned_backgrounds: usize,
+}
+
+/// Reads the project's print layouts (`<Layouts>`), each page a [`ProjectLayout`], `dir` the
+/// project's folder (pictures named relative to it). What can't be carried over is noted.
+pub fn read_layouts(root: Node, dir: &str, report: &mut Report) -> Vec<ProjectLayout> {
+    let composers = root.children().filter(|c| c.has_tag_name("Composer")).count();
+    if composers > 0 {
+        report.skipped("", format!("its print composers of QGIS 2 ({composers})"));
+    }
+    let Some(list) = child(root, "Layouts") else { return Vec::new() };
+    let mut tally = Tally::default();
+    let mut out = Vec::new();
+    let mut names = Vec::new();
+    let all: Vec<Node> = list.children().filter(|c| c.has_tag_name("Layout")).collect();
+    for layout in all.iter().take(MAX_LAYOUTS) {
+        let read = read_layout(*layout, dir, &mut tally);
+        if read.len() > 1 {
+            names.push(read.first().map(|l| l.layout.name.clone()).unwrap_or_default());
+        }
+        out.extend(read);
+    }
+    if all.len() > MAX_LAYOUTS {
+        report.skipped("", format!("its print layouts past the first {MAX_LAYOUTS} ({})", all.len() - MAX_LAYOUTS));
+    }
+    if !names.is_empty() {
+        let refs: Vec<&str> = names.iter().map(String::as_str).collect();
+        report.approximated("", format!("print layouts of several pages, each page a layout of its own ({})", listed(&refs)));
+    }
+    tally.say(report);
+    out
+}
+
+/// A layout's pages, each as a layout of its own: the first under the layout's name, the others
+/// numbered (`Plan (page 2)`).
+fn read_layout(node: Node, dir: &str, tally: &mut Tally) -> Vec<ProjectLayout> {
+    let name: String = node.attribute("name").map(str::trim).filter(|n| !n.is_empty()).unwrap_or("Layout").chars().take(200).collect();
+    // The resolution a size in pixels is read at.
+    let dpi = num(node, "printResolution").filter(|d| *d >= 1.0 && *d <= 10_000.0).unwrap_or(300.0);
+    // Its pages, each where it starts down the layout, and read (its size) when it is one of
+    // the first [`MAX_PAGES`] and reads.
+    let mut pages: Vec<Slot> = child(node, "PageCollection")
+        .map(|pc| {
+            pc.children()
+                .filter(|c| c.has_tag_name("LayoutItem") && c.attribute("type") == Some(PAGE))
+                .take(MAX_PAGE_NODES)
+                .enumerate()
+                .map(|(i, p)| Slot {
+                    top: p.attribute("position").and_then(|v| pair(v, dpi)).map(|(_, y)| y),
+                    page: if i < MAX_PAGES { Page::read(p, dpi) } else { None },
+                    layout: None,
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    if pages.is_empty() {
+        // A layout with no page QGIS can read: A4 portrait, as QGIS starts one.
+        pages.push(Slot { top: Some(0.0), page: Some(Page { top: 0.0, w: 210.0, h: 297.0 }), layout: None });
+    }
+    tally.pages_left += pages.iter().filter(|s| s.page.is_none()).count();
+    // The page's paper: its fill symbol's colour, when not white.
+    let paper = child(node, "PageCollection")
+        .and_then(|pc| pc.children().find(|c| c.has_tag_name("symbol")))
+        .and_then(|s| s.descendants().find(|d| d.has_tag_name("layer")))
+        .and_then(|l| super::prop(&super::props(l), "color").and_then(color))
+        .filter(|c| *c != Rgba::rgb(255, 255, 255));
+    if child(node, "Atlas").is_some_and(|a| a.attribute("enabled") == Some("1")) {
+        tally.atlases += 1;
+    }
+    let mut layouts: Vec<ProjectLayout> = Vec::new();
+    for slot in &mut pages {
+        let Some(p) = &slot.page else { continue };
+        let n = layouts.len();
+        let name = if n == 0 { name.clone() } else { format!("{name} (page {})", n + 1) };
+        let mut layout = Layout::new(name, p.w, p.h);
+        layout.paper = paper;
+        slot.layout = Some(n);
+        layouts.push(ProjectLayout { layout, frames: Vec::new(), pictures: Vec::new() });
+    }
+    // The items bottom first, as QGIS draws them (by `zValue`, ties in the file's order, which
+    // lists them top first).
+    let mut items: Vec<(f64, usize, Node)> = node
+        .children()
+        .filter(|c| c.has_tag_name("LayoutItem"))
+        .enumerate()
+        .map(|(i, n)| (num(n, "zValue").unwrap_or(0.0), usize::MAX - i, n))
+        .collect();
+    items.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
+    let multiframes: Vec<Node> = node.children().filter(|c| c.has_tag_name("LayoutMultiFrame")).collect();
+    for (_, _, item) in items {
+        read_item(item, &pages, &mut layouts, &multiframes, dir, dpi, tally);
+    }
+    layouts
+}
+
+/// QGIS's layout item types, as `type` names them.
+const PAGE: &str = "65638";
+const MAP: &str = "65639";
+const PICTURE: &str = "65640";
+const LABEL: &str = "65641";
+const LEGEND: &str = "65642";
+const SHAPE: &str = "65643";
+const POLYGON: &str = "65644";
+const POLYLINE: &str = "65645";
+const SCALE_BAR: &str = "65646";
+const FRAME: &str = "65647";
+const GROUP: &str = "65637";
+const MARKER: &str = "65653";
+/// QGIS's multi-frame types: an HTML frame, an attribute table.
+const HTML: &str = "65648";
+const ATTRIBUTE_TABLE: &str = "65649";
+
+/// The most page entries of one layout looked at.
+const MAX_PAGE_NODES: usize = 10_000;
+
+/// A page of a QGIS layout: where it starts, the page when it is read, and the layout it became.
+struct Slot {
+    top: Option<f64>,
+    page: Option<Page>,
+    layout: Option<usize>,
+}
+
+/// A page: where it sits in the layout's coordinates (pages are stacked down, a gap between
+/// them) and its size, in millimetres.
+struct Page {
+    top: f64,
+    w: f64,
+    h: f64,
+}
+
+impl Page {
+    fn read(node: Node, dpi: f64) -> Option<Page> {
+        let (_, top) = pair(node.attribute("position")?, dpi)?;
+        let (w, h) = pair(node.attribute("size")?, dpi)?;
+        (w > 0.0 && h > 0.0).then_some(Page { top, w, h })
+    }
+}
+
+/// An item's box on its page, unturned: (page, x, y, w, h) in millimetres, and its turn.
+struct Placed {
+    /// The layout its page became, and how many its QGIS layout became.
+    page: usize,
+    pages: usize,
+    /// The resolution a size in pixels is read at.
+    dpi: f64,
+    x: f64,
+    y: f64,
+    w: f64,
+    h: f64,
+    /// Degrees clockwise, as QGIS's `itemRotation`.
+    turn: f64,
+}
+
+impl Placed {
+    /// The point (mm, on the page) of `(u, v)` in the item's own unturned box.
+    fn at(&self, u: f64, v: f64) -> (f64, f64) {
+        let (cx, cy) = (self.x + self.w / 2.0, self.y + self.h / 2.0);
+        let (sin, cos) = self.turn.to_radians().sin_cos();
+        let (dx, dy) = (u - self.w / 2.0, v - self.h / 2.0);
+        (cx + dx * cos - dy * sin, cy + dx * sin + dy * cos)
+    }
+}
+
+/// Where `item` is drawn: QGIS saves the place of its reference point (`referencePoint`, its top
+/// left by default) after its turn (`itemRotation`, about its centre), in its layout's units.
+fn placed(item: Node, pages: &[Slot], dpi: f64, tally: &mut Tally) -> Option<Placed> {
+    let read = |k: &str| item.attribute(k).and_then(|v| pair(v, dpi));
+    let (Some((px, py)), Some((w, h))) = (read("position"), read("size")) else {
+        tally.unplaced += 1;
+        return None;
+    };
+    let turn = num(item, "itemRotation").unwrap_or(0.0);
+    // The reference point: 0 to 8, by rows from the top left.
+    let r = num(item, "referencePoint").map_or(0, |r| r as i64).clamp(0, 8);
+    let (rx, ry) = ((r % 3) as f64 / 2.0, (r / 3) as f64 / 2.0);
+    let (sin, cos) = turn.to_radians().sin_cos();
+    let (dx, dy) = (rx * w - w / 2.0, ry * h - h / 2.0);
+    let (cx, cy) = (px - (dx * cos - dy * sin), py - (dx * sin + dy * cos));
+    let (x, y) = (cx - w / 2.0, cy - h / 2.0);
+    if ![x, y, w, h, turn].iter().all(|v| v.is_finite()) {
+        tally.unplaced += 1;
+        return None;
+    }
+    // The page its centre is on: the last one starting above it.
+    let slot = pages.iter().rposition(|p| p.top.is_some_and(|t| t <= cy + 1e-6)).unwrap_or(0);
+    let Some((page, top)) = pages.get(slot).and_then(|s| Some((s.layout?, s.page.as_ref()?.top))) else {
+        tally.off_pages += 1;
+        return None;
+    };
+    let count = pages.iter().filter(|s| s.layout.is_some()).count();
+    Some(Placed { page, pages: count, dpi, x, y: y - top, w: w.max(0.0), h: h.max(0.0), turn })
+}
+
+fn read_item(item: Node, pages: &[Slot], layouts: &mut [ProjectLayout], multiframes: &[Node], dir: &str, dpi: f64, tally: &mut Tally) {
+    let kind = item.attribute("type").unwrap_or_default();
+    match kind {
+        PAGE => return,
+        LEGEND => {
+            tally.legends += 1;
+            return;
+        }
+        SCALE_BAR => {
+            tally.scale_bars += 1;
+            return;
+        }
+        GROUP => {
+            tally.groups += 1;
+            return;
+        }
+        MARKER => {
+            tally.markers += 1;
+            return;
+        }
+        FRAME => {
+            let of = item.attribute("multiFrame").unwrap_or_default();
+            match multiframes.iter().find(|m| m.attribute("uuid") == Some(of)).and_then(|m| m.attribute("type")) {
+                Some(HTML) => tally.html += 1,
+                Some(ATTRIBUTE_TABLE) => tally.tables += 1,
+                _ => tally.other += 1,
+            }
+            return;
+        }
+        MAP | PICTURE | LABEL | SHAPE | POLYGON | POLYLINE => {}
+        other => {
+            tally.other += 1;
+            if !other.is_empty() && tally.other_kinds.len() < 8 && !tally.other_kinds.iter().any(|k| k == other) {
+                tally.other_kinds.push(other.chars().take(20).collect());
+            }
+            return;
+        }
+    }
+    if item.attribute("position").is_some_and(|p| p.ends_with(",px")) {
+        tally.pixels += 1;
+    }
+    let Some(place) = placed(item, pages, dpi, tally) else { return };
+    let Some(target) = layouts.get_mut(place.page) else {
+        tally.unplaced += 1;
+        return;
+    };
+    if target.layout.elements.len() >= MAX_ELEMENTS {
+        tally.over += 1;
+        return;
+    }
+    let opacity = num(item, "opacity").unwrap_or(1.0).clamp(0.0, 1.0);
+    if num(item, "blendMode").is_some_and(|b| b != 0.0) {
+        tally.blended += 1;
+    }
+    if child(item, "LayoutObject").is_some_and(|o| {
+        o.descendants().any(|d| d.has_tag_name("Option") && d.attribute("name") == Some("active") && d.attribute("value") == Some("true"))
+    }) {
+        tally.data_defined += 1;
+    }
+    let shown = item.attribute("visibility") != Some("0");
+    let exported = item.attribute("excludeFromExports") != Some("1");
+    let fade = |c: Rgba| c.with_alpha((f64::from(c.a()) * opacity).round() as u8);
+    let first = target.layout.elements.len();
+    let id = item.attribute("id").map(str::trim).filter(|i| !i.is_empty()).map(|i| i.chars().take(100).collect::<String>());
+    match kind {
+        MAP => map_item(item, &place, id, target, tally),
+        LABEL => label_item(item, &place, id, fade, target, tally),
+        PICTURE => picture_item(item, &place, id, dir, fade, target, tally),
+        SHAPE => shape_item(item, &place, id, fade, target, tally),
+        _ => line_item(item, kind, &place, id, fade, target, tally),
+    }
+    // Counted for what came in.
+    let added = target.layout.elements.len() > first;
+    tally.translucent += usize::from(added && opacity < 1.0 && matches!(kind, MAP | PICTURE));
+    tally.not_exported += usize::from(added && shown && !exported);
+    // A hidden item, and one QGIS leaves out of its exports, is kept hidden.
+    let locked = item.attribute("positionLock") == Some("true");
+    for e in target.layout.elements.iter_mut().skip(first) {
+        e.visible = shown && exported;
+        e.locked = locked;
+    }
+}
+
+/// The background and frame QGIS draws for an item (`background`, `frame`), as an element's.
+fn backdrop(item: Node, fill_too: bool, dpi: f64, fade: &impl Fn(Rgba) -> Rgba) -> Option<Background> {
+    let fill = (fill_too && item.attribute("background") == Some("true")).then(|| rgba_of(child(item, "BackgroundColor")?)).flatten();
+    let frame = (item.attribute("frame") == Some("true")).then(|| rgba_of(child(item, "FrameColor")?)).flatten();
+    let width = item.attribute("outlineWidthM").and_then(|m| length(m, dpi)).unwrap_or(0.3) * crate::layout::PT_PER_MM;
+    if fill.is_none() && frame.is_none() {
+        return None;
+    }
+    let none = Rgba::new(0, 0, 0, 0);
+    Some(
+        Background {
+            fill: fill.map_or(none, fade),
+            outline: frame.map_or(none, fade),
+            width: if frame.is_some() { width } else { 0.0 },
+            radius: 0.0,
+            padding: 0.0,
+        }
+        .clamped(),
+    )
+}
+
+/// A colour element's `red`, `green`, `blue` and `alpha`.
+fn rgba_of(n: Node) -> Option<Rgba> {
+    let c = |k: &str| n.attribute(k).and_then(|v| v.trim().parse::<u8>().ok());
+    Some(Rgba::new(c("red")?, c("green")?, c("blue")?, c("alpha").unwrap_or(255)))
+}
+
+fn name_or(id: Option<String>, kind: &str) -> String {
+    id.unwrap_or_else(|| kind.to_string())
+}
+
+fn map_item(item: Node, place: &Placed, id: Option<String>, target: &mut ProjectLayout, tally: &mut Tally) {
+    if place.turn.rem_euclid(360.0) != 0.0 {
+        tally.turned_items += 1;
+    }
+    let extent = child(item, "Extent").and_then(|e| {
+        let v = |k: &str| num(e, k);
+        let x = [v("xmin")?, v("ymin")?, v("xmax")?, v("ymax")?];
+        (x[0] < x[2] && x[1] < x[3]).then_some(x)
+    });
+    let Some(extent) = extent else {
+        tally.unplaced += 1;
+        return;
+    };
+    let crs = child(item, "crs").and_then(super::crs_of);
+    tally.own_crs += usize::from(crs.is_some());
+    for c in item.children() {
+        let shown = c.attribute("show") != Some("0");
+        if c.has_tag_name("ComposerMapGrid") && shown {
+            tally.grids += 1;
+        } else if c.has_tag_name("ComposerMapOverview") && shown {
+            tally.overviews += 1;
+        }
+    }
+    if item.attribute("keepLayerSet") == Some("true") || item.attribute("followPreset") == Some("true") {
+        tally.locked_layers += 1;
+    }
+    let framed = item.attribute("frame") == Some("true");
+    let border_color = child(item, "FrameColor").and_then(rgba_of).filter(|_| framed).unwrap_or(FRAME_BORDER_COLOR);
+    let border_width = if framed {
+        item.attribute("outlineWidthM").and_then(|m| length(m, place.dpi)).unwrap_or(0.3) * crate::layout::PT_PER_MM
+    } else {
+        0.0
+    };
+    let bearing = crate::layout::rotation(-num(item, "mapRotation").unwrap_or(0.0));
+    let kind = ElementKind::MapFrame {
+        map: String::new(),
+        center: rustgis_geom::Coord::new(0.0, 0.0),
+        scale: 1.0,
+        shape: Default::default(),
+        grid: None,
+        sections: Vec::new(),
+        extent_of: None,
+        extent_color: INDICATOR_COLOR,
+        extent_width: INDICATOR_WIDTH,
+        border_color,
+        border_width,
+        bearing,
+        pitch: 0.0,
+    };
+    // Its background shows only where the map draws nothing: a frame draws its map's own.
+    let white = Rgba::rgb(255, 255, 255);
+    if item.attribute("background") == Some("true")
+        && child(item, "BackgroundColor").and_then(rgba_of).is_some_and(|c| c.a() > 0 && c != white)
+    {
+        tally.map_backgrounds += 1;
+    }
+    let element = target.layout.add(name_or(id, "Map"), (place.x, place.y, place.w, place.h), kind);
+    target.frames.push(LayoutFrame { element, extent, crs });
+}
+
+fn label_item(item: Node, place: &Placed, id: Option<String>, fade: impl Fn(Rgba) -> Rgba, target: &mut ProjectLayout, tally: &mut Tally) {
+    let raw = item.attribute("labelText").unwrap_or_default();
+    let html = item.attribute("htmlState") == Some("1");
+    tally.html_labels += usize::from(html);
+    let plain = if html { annotation::plain(raw) } else { raw.to_string() };
+    let text = tokens(&plain, tally, (place.page, place.pages));
+    tally.cut_texts += usize::from(text.chars().nth(MAX_TEXT).is_some());
+    let text: String = text.chars().take(MAX_TEXT).collect();
+    let style = child(item, "text-style");
+    let (size, color, bold, italic, spacing, font) = match style {
+        Some(s) => {
+            let unit = s.attribute("fontSizeUnit").unwrap_or("Point");
+            let size = labels::points(num(s, "fontSize").unwrap_or(10.0), unit, "label sizes", "", &mut tally.notes);
+            let opacity = num(s, "textOpacity").unwrap_or(1.0).clamp(0.0, 1.0);
+            let c = s.attribute("textColor").and_then(color).unwrap_or(Rgba::rgb(0, 0, 0));
+            let c = c.with_alpha((f64::from(c.a()) * opacity).round() as u8);
+            let (mut bold, mut italic) = labels::bold_italic(s);
+            bold |= s.attribute("forcedBold") == Some("1");
+            italic |= s.attribute("forcedItalic") == Some("1");
+            let spacing = num(s, "fontLetterSpacing")
+                .filter(|v| *v != 0.0)
+                .map_or(0.0, |v| labels::points(v, unit, "letter spacing", "", &mut tally.notes));
+            let font = s.attribute("fontFamily").map(str::trim).filter(|f| !f.is_empty() && !annotation::generic(f)).map(str::to_string);
+            let unread = [
+                (s.attribute("capitalization").is_some_and(|c| c != "0"), "capitalisation"),
+                (s.attribute("fontUnderline") == Some("1"), "underlines"),
+                (s.attribute("fontStrikeout") == Some("1"), "strikeouts"),
+                (child(s, "background").is_some_and(|n| n.attribute("shapeDraw") == Some("1")), "backgrounds"),
+                (child(s, "shadow").is_some_and(|n| n.attribute("shadowDraw") == Some("1")), "shadows"),
+                (child(s, "text-buffer").is_some_and(|n| n.attribute("bufferDraw") == Some("1")), "buffers"),
+            ];
+            tally.unread_texts += usize::from(unread.iter().any(|(set, _)| *set));
+            for (set, what) in unread {
+                if set && !tally.unread_text.contains(&what) {
+                    tally.unread_text.push(what);
+                }
+            }
+            (size, c, bold, italic, spacing, font)
+        }
+        None => (10.0, Rgba::rgb(0, 0, 0), false, false, 0.0, None),
+    };
+    // Qt's alignment flags: across left 1, right 2, centre 4, justified 8; down top 32, bottom 64,
+    // centre 128.
+    let h = num(item, "halign").map_or(1, |a| a as i64);
+    tally.justified += usize::from(h & 8 != 0);
+    let align = match h & 0xF {
+        2 => TextAlign::Right,
+        4 => TextAlign::Center,
+        _ => TextAlign::Left,
+    };
+    let valign = match num(item, "valign").map_or(32, |a| a as i64) & 0xE0 {
+        64 => TextVAlign::Bottom,
+        128 => TextVAlign::Middle,
+        _ => TextVAlign::Top,
+    };
+    let backdrop = backdrop(item, true, place.dpi, &fade);
+    let mut kind = ElementKind::text(text, size.clamp(1.0, 400.0), fade(color), bold);
+    if let ElementKind::Text { italic: i, align: a, valign: v, letter_spacing, font_name, rotation, wrap, .. } = &mut kind {
+        *i = italic;
+        *a = align;
+        *v = valign;
+        *letter_spacing = spacing;
+        *font_name = font;
+        *rotation = crate::layout::rotation(place.turn);
+        // QGIS breaks a label's lines to fit its box.
+        *wrap = true;
+    }
+    // Its margins inside its box, on both sides; its background and frame fill the whole box:
+    // a rectangle under it, or, turned, its own background (a rectangle doesn't turn), reaching
+    // the smaller margin past it.
+    let (mx, my) = (num(item, "marginX").unwrap_or(0.0).max(0.0), num(item, "marginY").unwrap_or(0.0).max(0.0));
+    let (mx, my) = (mx.min(place.w / 2.0), my.min(place.h / 2.0));
+    let name = name_or(id, "Text");
+    let turned = place.turn.rem_euclid(360.0) != 0.0;
+    if let Some(b) = backdrop.filter(|_| !turned) {
+        let kind = ElementKind::Rectangle { fill: b.fill, outline: b.outline, width: b.width, radius: 0.0, dash: None };
+        target.layout.add(format!("{name} background"), (place.x, place.y, place.w, place.h), kind);
+    }
+    let (px, py) = if turned && backdrop.is_some() { (mx.min(my), mx.min(my)) } else { (mx, my) };
+    tally.turned_backgrounds += usize::from(turned && backdrop.is_some() && (mx - my).abs() > 1e-9);
+    let element = target.layout.add(name, (place.x + mx, place.y + my, place.w - 2.0 * mx, place.h - 2.0 * my), kind);
+    if turned && let Some(e) = target.layout.element_mut(element) {
+        e.background = backdrop.map(|b| Background { padding: px.min(py), ..b }.clamped());
+    }
+}
+
+/// A label's text with its `[% … %]` expressions as RustGIS's layout tokens where one prints
+/// the same; the others kept as written, counted.
+pub(super) fn tokens(text: &str, tally: &mut Tally, (page, pages): (usize, usize)) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(open) = rest.find("[%") {
+        out.push_str(&rest[..open]);
+        let after = &rest[open + 2..];
+        let Some(close) = after.find("%]") else {
+            out.push_str(&rest[open..]);
+            return out;
+        };
+        let expr = after[..close].trim();
+        let compact: String = expr.chars().filter(|c| !c.is_whitespace()).collect::<String>().to_ascii_lowercase();
+        // A layout of several pages is a layout a page: its page's number, and how many.
+        let (number, count) = ((page + 1).to_string(), pages.to_string());
+        let token = match compact.as_str() {
+            "@layout_page" => Some(if pages > 1 { number.as_str() } else { "{page}" }),
+            "@layout_numpages" => Some(if pages > 1 { count.as_str() } else { "{pages}" }),
+            "@layout_name" => Some("{layout}"),
+            "@atlas_pagename" => Some("{pageName}"),
+            "@map_scale" => Some("{scale}"),
+            "@project_crs" => Some("{crs}"),
+            "@project_title" => {
+                // The map an import makes is named for the project's title.
+                tally.project_title += 1;
+                Some("{map}")
+            }
+            e if e == "now()" || e == "to_date(now())" || e.starts_with("format_date(now()") => Some("{date}"),
+            _ => None,
+        };
+        match token {
+            Some(t) => out.push_str(t),
+            None => {
+                tally.expressions += 1;
+                out.push_str(&rest[open..open + 2 + close + 2]);
+            }
+        }
+        rest = &after[close + 2..];
+    }
+    out.push_str(rest);
+    out
+}
+
+fn picture_item(
+    item: Node,
+    place: &Placed,
+    id: Option<String>,
+    dir: &str,
+    fade: impl Fn(Rgba) -> Rgba,
+    target: &mut ProjectLayout,
+    tally: &mut Tally,
+) {
+    let file = item.attribute("file").map(str::trim).unwrap_or_default();
+    if item.attribute("mapUuid").is_some_and(|m| !m.trim().is_empty()) && item.attribute("northMode").is_some() {
+        tally.north_arrows += 1;
+        return;
+    }
+    if file.is_empty() {
+        tally.no_picture += 1;
+        return;
+    }
+    if file.to_ascii_lowercase().ends_with(".svg") || file.to_ascii_lowercase().ends_with(".svgz") {
+        tally.svg += 1;
+        return;
+    }
+    if place.turn.rem_euclid(360.0) != 0.0 || num(item, "pictureRotation").is_some_and(|r| r.rem_euclid(360.0) != 0.0) {
+        tally.picture_turned += 1;
+    }
+    // Resize modes: zoom 0 and zoom-and-resize-frame 3 fit it keeping its aspect, as RustGIS
+    // draws a picture; stretch 1, clip 2 and frame-to-image-size 4 don't.
+    if num(item, "resizeMode").is_some_and(|m| m == 1.0 || m == 2.0 || m == 4.0) {
+        tally.picture_fits += 1;
+    }
+    let source = match super::source::local_image_source(file, dir) {
+        Ok(super::source::ImageSource::Base64) => file.to_string(),
+        Ok(super::source::ImageSource::File(path)) => path,
+        Err(why) => {
+            if tally.bad_picture.len() < 8 {
+                tally.bad_picture.push(format!("{}: {why}", file.chars().take(80).collect::<String>()));
+            }
+            return;
+        }
+    };
+    let element = target.layout.add(
+        name_or(id, "Picture"),
+        (place.x, place.y, place.w, place.h),
+        ElementKind::Picture { image: String::new(), source: None },
+    );
+    if let Some(e) = target.layout.element_mut(element) {
+        e.background = backdrop(item, true, place.dpi, &fade);
+    }
+    target.pictures.push(LayoutPicture { element, source });
+}
+
+/// A fill symbol's fill, outline and outline width (points), and its outline's dash.
+fn fill_of(item: Node, fade: &impl Fn(Rgba) -> Rgba, notes: &mut Report) -> (Rgba, Rgba, f64, Option<crate::symbology::Dash>) {
+    match item.children().find(|c| c.has_tag_name("symbol")) {
+        Some(s) => {
+            let c = symbol::read(s, None, false, "", notes);
+            let dash = c.strokes.first().and_then(|st| st.dash);
+            (fade(c.symbol.fill), fade(c.symbol.stroke), f64::from(c.symbol.stroke_width), dash)
+        }
+        None => (fade(Rgba::rgb(255, 255, 255)), fade(Rgba::rgb(0, 0, 0)), 0.3 * crate::layout::PT_PER_MM, None),
+    }
+}
+
+fn shape_item(item: Node, place: &Placed, id: Option<String>, fade: impl Fn(Rgba) -> Rgba, target: &mut ProjectLayout, tally: &mut Tally) {
+    let (fill, outline, width, dash) = fill_of(item, &fade, &mut tally.notes);
+    let (x, y, w, h) = (place.x, place.y, place.w, place.h);
+    let shape = item.attribute("shapeType").unwrap_or("1");
+    // A triangle's edges turn with it; a rectangle or an ellipse is drawn upright.
+    tally.turned_items += usize::from(shape != "2" && place.turn.rem_euclid(360.0) != 0.0);
+    match shape {
+        "0" => {
+            target.layout.add(name_or(id, "Ellipse"), (x, y, w, h), ElementKind::Ellipse { fill, outline, width, dash });
+        }
+        "2" => {
+            // A triangle: its point at the top's middle.
+            if fill.a() > 0 {
+                tally.polygon_fills += 1;
+            }
+            let corners = [(w / 2.0, 0.0), (w, h), (0.0, h), (w / 2.0, 0.0)];
+            edges(&corners, place, id, outline, width, dash, (false, false), target, tally);
+        }
+        _ => {
+            let radius = item.attribute("cornerRadiusMeasure").and_then(|m| length(m, place.dpi)).unwrap_or(0.0).max(0.0);
+            target.layout.add(name_or(id, "Rectangle"), (x, y, w, h), ElementKind::Rectangle { fill, outline, width, radius, dash });
+        }
+    }
+}
+
+fn line_item(
+    item: Node,
+    kind: &str,
+    place: &Placed,
+    id: Option<String>,
+    fade: impl Fn(Rgba) -> Rgba,
+    target: &mut ProjectLayout,
+    tally: &mut Tally,
+) {
+    let all = child(item, "nodes").map_or(0, |n| n.children().filter(|c| c.has_tag_name("node")).count());
+    let cut = all > MAX_NODES;
+    tally.cut_lines += usize::from(cut);
+    let nodes: Vec<(f64, f64)> = child(item, "nodes")
+        .map(|n| {
+            n.children().filter(|c| c.has_tag_name("node")).filter_map(|c| Some((num(c, "x")?, num(c, "y")?))).take(MAX_NODES).collect()
+        })
+        .unwrap_or_default();
+    if nodes.len() < 2 {
+        tally.unplaced += 1;
+        return;
+    }
+    let (color, width, dash) = if kind == POLYLINE {
+        match item.children().find(|c| c.has_tag_name("symbol")) {
+            Some(s) => {
+                let c = symbol::read(s, None, false, "", &mut tally.notes);
+                let dash = c.strokes.first().and_then(|st| st.dash);
+                (fade(c.symbol.stroke), f64::from(c.symbol.stroke_width), dash)
+            }
+            None => (fade(Rgba::rgb(0, 0, 0)), 0.3 * crate::layout::PT_PER_MM, None),
+        }
+    } else {
+        let (fill, outline, width, dash) = fill_of(item, &fade, &mut tally.notes);
+        if fill.a() > 0 {
+            tally.polygon_fills += 1;
+        }
+        (outline, width, dash)
+    };
+    let mut points = nodes;
+    // A polygon cut short isn't closed: its last edge would cross it.
+    if kind == POLYGON
+        && !cut
+        && let Some(first) = points.first().copied()
+        && points.last() != Some(&first)
+    {
+        points.push(first);
+    }
+    tally.joined_lines += usize::from(points.len() > 2);
+    // Arrowheads (QGIS's marker modes: 1 an arrowhead; 2 an SVG, drawn as one).
+    let heads = (
+        kind == POLYLINE && num(item, "startMarkerMode").is_some_and(|m| m > 0.0),
+        kind == POLYLINE && num(item, "markerMode").is_some_and(|m| m > 0.0),
+    );
+    edges(&points, place, id, color, width, dash, heads, target, tally);
+}
+
+/// Straight lines along `points` (in the item's own box), turned with it, the start's head on
+/// the first and the end's on the last.
+#[expect(clippy::too_many_arguments, reason = "one edge's look, place and heads, and where it goes")]
+fn edges(
+    points: &[(f64, f64)],
+    place: &Placed,
+    id: Option<String>,
+    color: Rgba,
+    width: f64,
+    dash: Option<crate::symbology::Dash>,
+    (start_head, end_head): (bool, bool),
+    target: &mut ProjectLayout,
+    tally: &mut Tally,
+) {
+    let name = name_or(id, "Line");
+    let segments = points.len().saturating_sub(1);
+    for (i, pair) in points.windows(2).enumerate() {
+        if target.layout.elements.len() >= MAX_ELEMENTS {
+            tally.over += 1;
+            return;
+        }
+        let [(u0, v0), (u1, v1)] = pair else { continue };
+        let ((x0, y0), (x1, y1)) = (place.at(*u0, *v0), place.at(*u1, *v1));
+        let (dx, dy) = (x1 - x0, y1 - y0);
+        if dx.abs() < 1e-9 && dy.abs() < 1e-9 {
+            continue;
+        }
+        let flat = dy.abs() < 1e-6 * dx.abs().max(1.0) || dy.abs() < 1e-3;
+        let upright = dx.abs() < 1e-3;
+        // The line's own way across its box, and whether this edge runs against it.
+        let (dir, against) = if flat {
+            (LineDir::Horizontal, dx < 0.0)
+        } else if upright {
+            (LineDir::Vertical, dy < 0.0)
+        } else if (dx > 0.0) == (dy > 0.0) {
+            (LineDir::Falling, dx < 0.0)
+        } else {
+            (LineDir::Rising, dx < 0.0)
+        };
+        let (start, end) = (start_head && i == 0, end_head && i + 1 == segments);
+        let (start, end) = if against { (end, start) } else { (start, end) };
+        let head = match (start, end) {
+            (true, true) => LineHead::Both,
+            (true, false) => LineHead::Start,
+            (false, true) => LineHead::End,
+            (false, false) => LineHead::None,
+        };
+        // A box at least as thick as the line, so a flat or upright one has room.
+        let thick = (width / crate::layout::PT_PER_MM).max(crate::layout::MIN_ELEMENT_MM);
+        let (bx, bw) = if upright { (x0 - thick / 2.0, thick) } else { (x0.min(x1), dx.abs()) };
+        let (by, bh) = if flat { (y0 - thick / 2.0, thick) } else { (y0.min(y1), dy.abs()) };
+        target.layout.add(name.clone(), (bx, by, bw, bh), ElementKind::Line { color, width, dir, head, dash });
+    }
+}
+
+impl Tally {
+    fn say(&self, report: &mut Report) {
+        let skipped = [
+            (self.legends, "legends"),
+            (self.scale_bars, "scale bars"),
+            (self.north_arrows, "north arrows (pictures turned with a map)"),
+            (self.tables, "attribute tables"),
+            (self.html, "HTML frames"),
+            (self.markers, "marker items"),
+            (self.grids, "map grids"),
+            (self.overviews, "map overviews"),
+            (self.atlases, "atlases"),
+            (self.svg, "SVG pictures (RustGIS's pictures are PNG or JPEG)"),
+            (self.no_picture, "pictures that name no file"),
+            (self.unplaced, "items whose place or shape doesn't read"),
+            (self.pages_left, &format!("pages past the first {MAX_PAGES} of a layout, or whose size doesn't read")),
+            (self.off_pages, "items on those pages"),
+            (self.over, &format!("items past the {MAX_ELEMENTS} a layout keeps")),
+        ];
+        for (n, what) in skipped {
+            if n > 0 {
+                report.skipped("", format!("its print layouts' {what} ({n})"));
+            }
+        }
+        if self.other > 0 {
+            let kinds = if self.other_kinds.is_empty() { String::new() } else { format!(": types {}", self.other_kinds.join(", ")) };
+            report.skipped("", format!("its print layouts' items of other kinds ({}{kinds})", self.other));
+        }
+        if !self.bad_picture.is_empty() {
+            report.skipped("", format!("its print layouts' pictures that can't be read ({})", self.bad_picture.join("; ")));
+        }
+        let approximated = [
+            (self.groups, "item groups, their items kept on their own"),
+            (self.map_backgrounds, "map items' background colours, drawn as the map's own"),
+            (self.locked_layers, "map items showing a set of layers or a map theme of their own, showing the map's layers"),
+            (self.turned_items, "turned maps and shapes, drawn upright"),
+            (self.picture_turned, "turned pictures, drawn upright"),
+            (self.picture_fits, "pictures stretched, clipped or sized to their image, drawn fitted in their box"),
+            (self.blended, "items' blending modes, drawn normally"),
+            (self.translucent, "translucent maps and pictures, drawn opaque"),
+            (self.data_defined, "items with settings set by expressions, drawn as set"),
+            (self.not_exported, "items left out of exports, kept hidden"),
+            (self.expressions, "label expressions with no RustGIS counterpart, kept as written"),
+            (self.project_title, "labels showing the project's title, which show the name of the map the import makes"),
+            (self.html_labels, "labels in HTML, as their plain text"),
+            (self.justified, "justified labels, aligned left"),
+            (self.polygon_fills, "filled polygons and triangles, drawn as their outlines"),
+            (self.joined_lines, "lines and polygons of several edges, drawn as straight lines that don't join"),
+            (self.pixels, "item positions in pixels, read at the layout's print resolution"),
+            (self.own_crs, "map items in a coordinate system of their own, showing their extent in the map's"),
+            (
+                self.turned_backgrounds,
+                "turned labels with a background, whose margins differ across and down, the background reaching the smaller past them",
+            ),
+            (self.cut_lines, &format!("lines and polygons of more than {MAX_NODES} vertices, cut there (a polygon left open)")),
+            (self.cut_texts, &format!("labels longer than {MAX_TEXT} characters, cut there")),
+        ];
+        for (n, what) in approximated {
+            if n > 0 {
+                report.approximated("", format!("its print layouts' {what} ({n})"));
+            }
+        }
+        // What their symbols and sizes noted, as theirs.
+        for n in &self.notes.notes {
+            report.note("print layouts", n.kind, n.text.clone());
+        }
+        if self.unread_texts > 0 {
+            report.skipped("", format!("its print layouts' labels' {} ({})", self.unread_text.join(", "), self.unread_texts));
+        }
+    }
+}
+
+/// A number attribute.
+fn num(n: Node, k: &str) -> Option<f64> {
+    n.attribute(k).and_then(|v| v.trim().parse::<f64>().ok()).filter(|v| v.is_finite())
+}
+
+/// `x,y,unit` (a position or a size) in millimetres.
+fn pair(s: &str, dpi: f64) -> Option<(f64, f64)> {
+    let mut parts = s.split(',').map(str::trim);
+    let (x, y, unit) = (parts.next()?.parse::<f64>().ok()?, parts.next()?.parse::<f64>().ok()?, parts.next().unwrap_or("mm"));
+    let k = unit_mm(unit, dpi)?;
+    let (x, y) = (x * k, y * k);
+    (x.is_finite() && y.is_finite() && x.abs() <= 1e6 && y.abs() <= 1e6).then_some((x, y))
+}
+
+/// `value,unit` (a measurement) in millimetres.
+fn length(s: &str, dpi: f64) -> Option<f64> {
+    let mut parts = s.split(',').map(str::trim);
+    let (v, unit) = (parts.next()?.parse::<f64>().ok()?, parts.next().unwrap_or("mm"));
+    let v = v * unit_mm(unit, dpi)?;
+    (v.is_finite() && v.abs() <= 1e6).then_some(v)
+}
+
+/// Millimetres in one of QGIS's layout units.
+fn unit_mm(unit: &str, dpi: f64) -> Option<f64> {
+    Some(match unit {
+        "mm" => 1.0,
+        "cm" => 10.0,
+        "m" => 1000.0,
+        "in" => 25.4,
+        "ft" => 304.8,
+        "pt" => 25.4 / 72.0,
+        "pi" => 25.4 / 6.0,
+        "px" => 25.4 / dpi,
+        _ => return None,
+    })
+}

@@ -1,0 +1,120 @@
+//! A QGIS project's print layouts imported as layouts of the project (piece 12a of #882): their
+//! map frames showing the map the import makes, where QGIS's map items show it; their pictures
+//! read; Undo taking them away with the map; and the same from an import run on a copy.
+
+use super::{Project, Session};
+use rustgis_analysis::control::Control;
+use rustgis_map::layout::ElementKind;
+use serde_json::json;
+
+fn sheets() -> serde_json::Value {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../map/testdata/qgis/generated/qgs/layout-sheets.qgs");
+    json!({"path": path.display().to_string()})
+}
+
+/// The A4 sheet's map frame: the map it shows, its centre and scale.
+fn frame(s: &Session, layout: &str) -> (String, rustgis_geom::Coord, f64, f64) {
+    let l = s.project.layouts.iter().find(|l| l.name == layout).unwrap();
+    l.elements
+        .iter()
+        .find_map(|e| match &e.kind {
+            ElementKind::MapFrame { map, center, scale, bearing, .. } => Some((map.clone(), *center, *scale, *bearing)),
+            _ => None,
+        })
+        .unwrap()
+}
+
+#[test]
+fn a_qgis_projects_layouts_come_in_showing_its_map() {
+    let mut s = Session::new(Project::default());
+    let layouts = s.project.layouts.len();
+    let answer = s.run("project.importQgis", &sheets()).unwrap();
+    assert_eq!(answer["layouts"], json!(["Sheet A4", "Sheet A4 (page 2)", "Sheet Letter"]));
+    assert_eq!(s.project.layouts.len(), layouts + 3);
+    let (map, center, scale, bearing) = frame(&s, "Sheet A4");
+    assert_eq!(map, "Sheets");
+    // The item shows 1,700 m of LV95 across 200 mm: 1:8,500, centred on its extent's centre.
+    let back = rustgis_data::raster::crs::Crs::parse("EPSG:2056")
+        .unwrap()
+        .transformer()
+        .unwrap()
+        .to_lonlat(rustgis_geom::Coord::new(2697150.0, 1261837.5))
+        .unwrap();
+    assert!((center.x - back.x).abs() < 1e-6 && (center.y - back.y).abs() < 1e-6, "{center:?} {back:?}");
+    // 1:8,500 on LV95's grid; the frame shows the same 1,700 m of it across its 200 mm.
+    let m = s.project.maps.iter().find(|m| m.name == "Sheets").unwrap();
+    let cam = rustgis_map::layout::frame_camera(m, center, scale, 0.0, 0.0);
+    let across = cam.res * 200.0 * rustgis_map::layout::PT_PER_MM;
+    assert!((across - 1700.0).abs() < 1e-3, "{across} ({scale})");
+    assert!((bearing + 10.0).abs() < 1e-9);
+    // Its picture read from its file.
+    let a4 = s.project.layouts.iter().find(|l| l.name == "Sheet A4").unwrap();
+    let picture = a4.elements.iter().find_map(|e| match &e.kind {
+        ElementKind::Picture { image, source } => Some((image.clone(), source.clone())),
+        _ => None,
+    });
+    let (image, source) = picture.unwrap();
+    assert!(!image.is_empty());
+    assert!(source.is_some_and(|s| s.replace('\\', "/").ends_with("data/picture.png")));
+    // One Undo step takes the map and its layouts away.
+    s.run("edit.undo", &json!({})).unwrap();
+    assert_eq!(s.project.layouts.len(), layouts);
+}
+
+/// A layout name the project has already is numbered, as a new layout's is; its frame shows the
+/// map the import made.
+#[test]
+fn an_imported_layout_named_as_one_there_is_numbered() {
+    let mut s = Session::new(Project::default());
+    s.run("project.importQgis", &sheets()).unwrap();
+    let answer = s.run("project.importQgis", &sheets()).unwrap();
+    assert_eq!(answer["map"], "Sheets2");
+    assert_eq!(answer["layouts"], json!(["Sheet A4 2", "Sheet A4 (page 2) 2", "Sheet Letter 2"]));
+    assert_eq!(frame(&s, "Sheet A4 2").0, "Sheets2");
+    assert_eq!(frame(&s, "Sheet A4").0, "Sheets");
+}
+
+/// Run on a copy (the desktop app's way), the layouts land with the map, named as the session
+/// has them then, their frames showing the map by its name here.
+#[test]
+fn an_import_on_a_copy_lands_its_layouts_with_its_map() {
+    let mut here = Session::new(Project::default());
+    let inline = here.run("project.importQgis", &sheets()).unwrap();
+    let mut s = Session::new(Project::default());
+    let read = crate::cmd::reads::read_ahead(&mut s, "project.importQgis", &sheets()).unwrap();
+    assert!(read.reads());
+    let done = read.run(&Control::new()).unwrap();
+    let answer = crate::cmd::reads::read_land(&mut s, done).unwrap();
+    assert_eq!(answer, inline);
+    assert!(s.project.layouts == here.project.layouts);
+    // Meanwhile, a map took its name and a layout one of its layouts' names.
+    let mut s = Session::new(Project::default());
+    let read = crate::cmd::reads::read_ahead(&mut s, "project.importQgis", &sheets()).unwrap();
+    let done = read.run(&Control::new()).unwrap();
+    s.map_mut().name = "Sheets".into();
+    s.project.layouts.push(rustgis_map::layout::Layout::new("Sheet Letter", 210.0, 297.0));
+    let answer = crate::cmd::reads::read_land(&mut s, done).unwrap();
+    assert_eq!(answer["map"], "Sheets2");
+    assert_eq!(answer["layouts"], json!(["Sheet A4", "Sheet A4 (page 2)", "Sheet Letter 2"]));
+    assert_eq!(frame(&s, "Sheet A4").0, "Sheets2");
+    s.run("edit.undo", &json!({})).unwrap();
+    assert_eq!(s.project.layouts.len(), 1);
+}
+
+/// A project that holds as many layouts as it can by the time the copy's import lands takes none
+/// of its layouts, says so, and answers none.
+#[test]
+fn an_import_landing_on_a_full_project_answers_no_layouts() {
+    let mut s = Session::new(Project::default());
+    let read = crate::cmd::reads::read_ahead(&mut s, "project.importQgis", &sheets()).unwrap();
+    let done = read.run(&Control::new()).unwrap();
+    while s.project.layouts.len() < crate::project::MAX_LAYOUTS {
+        let n = s.project.layouts.len();
+        s.project.layouts.push(rustgis_map::layout::Layout::new(format!("L{n}"), 210.0, 297.0));
+    }
+    let mark = s.notice_mark();
+    let answer = crate::cmd::reads::read_land(&mut s, done).unwrap();
+    assert!(answer.get("layouts").is_none(), "{answer}");
+    assert_eq!(s.project.layouts.len(), crate::project::MAX_LAYOUTS);
+    assert!(s.notices_since(mark).iter().any(|n| n.text.contains("3 of the QGIS project's print layouts left out")));
+}

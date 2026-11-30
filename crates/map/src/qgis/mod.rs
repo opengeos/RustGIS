@@ -13,6 +13,9 @@ mod annotation;
 mod diagram;
 mod expr;
 mod labels;
+mod layout;
+#[cfg(test)]
+mod layout_tests;
 mod raster;
 mod renderer;
 mod source;
@@ -31,6 +34,7 @@ use crate::effects::Blend;
 use crate::symbology::{Labeling, LineStroke, MarkerRotation, Renderer};
 pub use annotation::{Annotation, MAX_ITEMS as MAX_ANNOTATIONS};
 pub use expr::{reads_measure, to_sql};
+pub use layout::{LayoutFrame, LayoutPicture, MAX_LAYOUTS, ProjectLayout};
 use rustgis_data::loss::LossCode;
 pub use source::{
     ImageSource, MAX_MEMORY_FIELDS, Source, VirtualFrom, WebOptions, check_resolved_image_source, is_drive_relative, is_relative,
@@ -537,6 +541,8 @@ pub struct Project {
     pub bookmarks: Vec<ProjectBookmark>,
     /// Its relations between layers.
     pub relations: Vec<ProjectRelation>,
+    /// Its print layouts, each page a layout of its own ([`layout`]).
+    pub layouts: Vec<ProjectLayout>,
 }
 
 /// A group of a QGIS project's layer tree.
@@ -616,11 +622,13 @@ pub fn read_project(text: &str, dir: &str, images: &mut ReadImage, report: &mut 
         rotation: 0.0,
         bookmarks: Vec::new(),
         relations: Vec::new(),
+        layouts: Vec::new(),
     };
     // The layer tree (QGIS 2's legend before it): the order layers draw in (top first), which
     // are checked, and their groups.
     let mut tree = Tree::read(root);
     project_notes(root, report);
+    project.layouts = layout::read_layouts(root, dir, report);
     // The map's rotation: one that doesn't read faces north, noted.
     if let Some(r) = canvas.and_then(|c| child(c, "rotation")).and_then(|r| r.text()).map(str::trim).filter(|r| !r.is_empty()) {
         match r.parse::<f64>().ok().filter(|r| r.is_finite()) {
@@ -1073,14 +1081,10 @@ fn layer_notes(node: Node, layer: &str, report: &mut Report) {
     }
 }
 
-/// Notes the project's parts RustGIS has no place for: print layouts, annotations of QGIS's
-/// older kind and map themes.
+/// Notes the project's parts RustGIS has no place for: annotations of QGIS's older kind and map
+/// themes (print layouts: [`layout::read_layouts`]).
 fn project_notes(root: Node, report: &mut Report) {
     let count = |list: &str, item: &str| child(root, list).map_or(0, |l| l.children().filter(|c| c.has_tag_name(item)).count());
-    let layouts = count("Layouts", "Layout") + root.children().filter(|c| c.has_tag_name("Composer")).count();
-    if layouts > 0 {
-        report.skipped("", format!("its print layouts ({layouts})"));
-    }
     // QGIS 3's older annotations, kept beside the annotation layers (form, HTML, SVG and text
     // balloons).
     let balloons = child(root, "Annotations").map_or(0, |a| a.children().filter(Node::is_element).count());
