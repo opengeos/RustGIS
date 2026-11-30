@@ -536,10 +536,13 @@ mod tests {
             assert!(Command::new("mkfifo").arg(&cpg).status().unwrap().success());
             assert_eq!(read_cpg(&path, &mut crate::loss::Notes::new()), Some(Vec::new()));
             // A rejected spelling must not hide a later regular one.
-            std::fs::write(path.with_extension("CpG"), b"1252").unwrap();
-            assert_eq!(read_cpg(&path, &mut crate::loss::Notes::new()), Some(b"1252".to_vec()));
+            // A case-insensitive filesystem gives this spelling to the FIFO itself.
+            if !path.with_extension("CpG").exists() {
+                std::fs::write(path.with_extension("CpG"), b"1252").unwrap();
+                assert_eq!(read_cpg(&path, &mut crate::loss::Notes::new()), Some(b"1252".to_vec()));
+                std::fs::remove_file(path.with_extension("CpG")).unwrap();
+            }
             std::fs::remove_file(&cpg).unwrap();
-            std::fs::remove_file(path.with_extension("CpG")).unwrap();
             let socket = std::os::unix::net::UnixListener::bind(&cpg).unwrap();
             assert_eq!(read_cpg(&path, &mut crate::loss::Notes::new()), Some(Vec::new()));
             drop(socket);
