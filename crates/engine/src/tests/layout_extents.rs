@@ -232,5 +232,5 @@ fn a_files_indicators_past_the_limit_are_cut_and_said() {
     other.run("layout.import", &json!({"text": layout.to_string()})).unwrap();
     assert_eq!(frames(&other, overview), of[..16]);
     let said = other.notices_since(mark);
-    assert!(said.iter().any(|n| n.text.contains("extent indicators cut to their limits")), "{said:?}");
+    assert!(said.iter().any(|n| n.text.contains("extent indicators, legend exclusions")), "{said:?}");
 }

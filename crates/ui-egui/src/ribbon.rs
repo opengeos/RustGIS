@@ -3538,7 +3538,11 @@ fn layout_groups(app: &mut RustGisApp, ui: &mut Ui) {
                     if outlined.iter().any(|i| i.of == *id) {
                         // Ticked, and changed or removed in the Format pane.
                         ui.add_enabled(false, egui::Checkbox::new(&mut true, label));
-                    } else if ui.button(label).clicked() {
+                    } else if ui
+                        .add_enabled(outlined.len() < rustgis_engine::map::layout::MAX_EXTENT_INDICATORS, egui::Button::new(label))
+                        .on_disabled_hover_text(tl!("A map frame outlines at most 16 other frames"))
+                        .clicked()
+                    {
                         add(app, json!({"kind": "extentIndicator", "of": id}));
                         ui.close();
                     }
