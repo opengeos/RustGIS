@@ -103,14 +103,16 @@ fn held<'a>(s: &'a Session, area: &Area, coords: Option<&Coords>) -> Result<Held
         }
         // What `layout.publication` asks of an `extent`.
         Area::Coordinates => coords
-            .filter(|c| {
-                let [w, s, e, n] = c.sides;
-                w < e && s < n
-            })
+            .filter(|c| ordered(c.sides))
             .cloned()
             .map(Held::Coordinates)
             .ok_or_else(|| tl!("West must be less than East, and South less than North.")),
     }
+}
+
+/// Whether sides name an area: West less than East, and South less than North.
+fn ordered([w, s, e, n]: [f64; 4]) -> bool {
+    w < e && s < n
 }
 
 fn on_globe() -> &'static str {
@@ -216,6 +218,8 @@ fn in_map_units(text: &str, unit: &str, axis: char) -> Option<f64> {
         ("ftN", "ft", Some('N')),
         ("mE", "m", Some('E')),
         ("mN", "m", Some('N')),
+        ("ft", "ft", None),
+        ("m", "m", None),
         ("E", "", Some('E')),
         ("N", "", Some('N')),
     ];
@@ -355,15 +359,21 @@ pub(super) fn map_step(ui: &mut egui::Ui, s: &Session, d: &mut Draft) -> Vec<&'s
                 let system = typed_in(map);
                 // Typed in another system: converted as the step shows. The globe takes none.
                 if !map.projection.is_globe() && coords.crs.as_ref() != system.as_ref().map(|s| &s.0) {
-                    *coords = match converted(map, coords) {
-                        Some((new, said)) => {
+                    // The box around the places of sides out of order would be an area nobody typed.
+                    let new = if ordered(coords.sides) {
+                        converted(map, coords).ok_or_else(|| {
+                            tl!("No part of the area typed has a place in the map's new system: the coordinates start again on the view.")
+                        })
+                    } else {
+                        Err(tl!("The coordinates typed were out of order and can't be converted: they start again on the view."))
+                    };
+                    *coords = match new {
+                        Ok((new, said)) => {
                             lost = said;
                             new
                         }
-                        None => {
-                            lost.push(tl!(
-                                "No part of the area typed has a place in the map's new system: the coordinates start again on the view."
-                            ));
+                        Err(why) => {
+                            lost.push(why);
                             from_view(s)
                         }
                     };
@@ -378,7 +388,8 @@ pub(super) fn map_step(ui: &mut egui::Ui, s: &Session, d: &mut Draft) -> Vec<&'s
                     ui.set_max_width(field_width(ui));
                     ui.add(egui::Label::new(line).wrap());
                 }
-                // Read after the fields: this frame's pick and values, not the ones it began with.
+                // Read after the fields: this frame's values, not the ones it began with. The area is
+                // the one drawn: a pick made this frame is taken once the step is.
                 if let Err(why) = held(s, &d.area, d.coords.as_ref()) {
                     ui.set_max_width(field_width(ui));
                     ui.add(egui::Label::new(egui::RichText::new(why).color(ui.visuals().warn_fg_color)).wrap());
@@ -1072,6 +1083,8 @@ mod tests {
             (UTM, "West", 0, "512345,5", 512_345.5),
             (UTM, "West", 0, "512345.5", 512_345.5),
             (UTM, "West", 0, "-512345", -512_345.0),
+            (UTM, "West", 0, "512345 m", 512_345.0),
+            ("EPSG:2222", "North", 3, "512345 ft", 512_345.0),
             (UTM, "West", 0, "2600000 mE", 2_600_000.0),
             (UTM, "South", 1, "1200000 mN", 1_200_000.0),
             (UTM, "East", 2, "512345 E", 512_345.0),
@@ -1112,6 +1125,7 @@ mod tests {
         for (field, text) in [
             ("West", "512345 ftUS"),
             ("West", "512345 ftE"),
+            ("West", "512345 ft"),
             ("South", "512345 ftUSN"),
             ("West", "1200000 mN"),
             ("East", "1200000 N"),
@@ -1295,6 +1309,28 @@ mod tests {
                 }
                 None => assert_eq!(session.notice_mark(), before, "{to}"),
             }
+        }
+    }
+
+    /// Sides out of order name no area to convert: after a change of system the fields start on the
+    /// view again, which is said, instead of becoming an ordered box nobody typed.
+    #[test]
+    fn sides_out_of_order_are_not_converted_into_an_area_nobody_typed() {
+        for sides in [[600_000.0, 5_000_000.0, 500_000.0, 5_100_000.0], [500_000.0, 5_100_000.0, 600_000.0, 5_100_000.0]] {
+            let mut h = holding(UTM, typed(sides, UTM));
+            let before = h.state().session.notice_mark();
+            change(&mut h, "EPSG:32634");
+            let got = draft(&h).coords.clone().unwrap();
+            assert_eq!(got.crs.as_deref(), Some("EPSG:32634"));
+            let (w, height) = h.state().session.view_size;
+            let view = h.state().session.map().camera.extent(w, height);
+            assert_eq!(got.sides, [view.min_x.floor(), view.min_y.floor(), view.max_x.ceil(), view.max_y.ceil()], "{sides:?}");
+            let said = h.state().session.notices_since(before);
+            assert_eq!(
+                said.iter().map(|n| n.text.as_str()).collect::<Vec<_>>(),
+                ["The coordinates typed were out of order and can't be converted: they start again on the view."],
+                "{sides:?}"
+            );
         }
     }
 
