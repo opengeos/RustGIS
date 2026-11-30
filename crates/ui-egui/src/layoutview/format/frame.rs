@@ -61,7 +61,7 @@ fn section_rows(
         ui.push_id(("section", id, i), |ui| {
             egui::Grid::new("section_place").num_columns(2).spacing(vec2(8.0, 6.0)).show(ui, |ui| {
                 let label = ui.label(tl!("Name"));
-                // A frame has at most MAX_SECTIONS; a file's extra ones would share the last box.
+                // Sections are capped at MAX_SECTIONS on load and on add: the clamp only guards the index.
                 let key = (li, id, SECTION_NAMES[i.min(MAX_SECTIONS - 1)]);
                 let mut name = draft(app, key, &s.name);
                 let r = ui.add(egui::TextEdit::singleline(&mut name).desired_width(60.0)).labelled_by(label.id);
