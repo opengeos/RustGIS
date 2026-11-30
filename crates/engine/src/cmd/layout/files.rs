@@ -49,7 +49,8 @@ pub(crate) fn import(s: &mut Session, text: &str) -> CmdResult {
     }
     // A frame centred where its map can't place the point (a pole on Web Mercator) is said (#2684).
     // One notice for them all, counted.
-    let unplaced: Vec<(String, Option<f64>)> = l.elements.iter().filter_map(|e| unplaced_center(&s.project.maps, &l, e.id)).collect();
+    let unplaced: Vec<(Option<String>, String, Option<f64>)> =
+        l.elements.iter().filter_map(|e| unplaced_center(&s.project.maps, &l, e.id)).map(|(name, lat)| (None, name, lat)).collect();
     if let Some(said) = unplaced_notice(std::slice::from_ref(&l.name), &unplaced) {
         s.notify(said, false);
     }
@@ -81,7 +82,10 @@ pub(crate) fn unplaced_center(maps: &[rustgis_map::Map], l: &Layout, id: u32) ->
 /// One notice for the map frames of `layouts` centred where their maps' projections can't show
 /// them, with where each is drawn instead ([`unplaced_center`]): counted, the first five frames
 /// and the first five layouts named. `None` for none (#2684).
-pub(crate) fn unplaced_notice(layouts: &[String], frames: &[(String, Option<f64>)]) -> Option<String> {
+///
+/// Each frame is `(its layout, when named with it, its name, latitude)`: frames of several layouts
+/// say which layout each is in.
+pub(crate) fn unplaced_notice(layouts: &[String], frames: &[(Option<String>, String, Option<f64>)]) -> Option<String> {
     if frames.is_empty() {
         return None;
     }
@@ -92,7 +96,10 @@ pub(crate) fn unplaced_notice(layouts: &[String], frames: &[(String, Option<f64>
     let mut named = frames
         .iter()
         .take(5)
-        .map(|(name, lat)| format!("'{}' at {}", crate::project::short_name(name), at(lat)))
+        .map(|(layout, name, lat)| match layout {
+            Some(l) => format!("'{}' in '{}' at {}", crate::project::short_name(name), crate::project::short_name(l), at(lat)),
+            None => format!("'{}' at {}", crate::project::short_name(name), at(lat)),
+        })
         .collect::<Vec<_>>()
         .join(", ");
     if frames.len() > 5 {
@@ -122,7 +129,7 @@ pub(crate) fn say_unplaced_on_active_map(s: &mut Session) {
 /// those on the map named `only` alone when given, as one notice ([`unplaced_notice`]): what
 /// opening a project and `map.projection` say (#2711).
 pub(crate) fn unplaced_in_layouts(layouts: &[Layout], maps: &[rustgis_map::Map], only: Option<&str>) -> Option<String> {
-    let (mut owners, mut frames) = (Vec::new(), Vec::new());
+    let (mut owners, mut frames): (Vec<String>, Vec<(Option<String>, String, Option<f64>)>) = (Vec::new(), Vec::new());
     for l in layouts {
         let on_map = |e: &&rustgis_map::layout::Element| match (&e.kind, only) {
             (ElementKind::MapFrame { map, .. }, Some(only)) => map.eq_ignore_ascii_case(only),
@@ -131,8 +138,12 @@ pub(crate) fn unplaced_in_layouts(layouts: &[Layout], maps: &[rustgis_map::Map],
         let here: Vec<(String, Option<f64>)> = l.elements.iter().filter(on_map).filter_map(|e| unplaced_center(maps, l, e.id)).collect();
         if !here.is_empty() {
             owners.push(l.name.clone());
-            frames.extend(here);
+            frames.extend(here.into_iter().map(|(name, lat)| (Some(l.name.clone()), name, lat)));
         }
+    }
+    // One layout's frames need no layout beside each.
+    if owners.len() == 1 {
+        frames.iter_mut().for_each(|f| f.0 = None);
     }
     unplaced_notice(&owners, &frames)
 }

@@ -66,7 +66,7 @@ Layouts open as tabs next to the maps; while one is open, its groups lead the Pu
     the area stays as made); an area crossing ±180° isn't taken (a view that crosses it is cut
     there, as with View), and the choice is off for a map on the globe. The
     **elements** are what is drawn around the map: the locator (the default, named as what it will
-    be, a globe, an inset, both or none), the north arrow (auto, always or none) and its style, the
+    be, a globe, an inset, an inset and a globe, or none), the north arrow (auto, always or none) and its style, the
     legend or not and its title, the colorbar, the scale bar with its units and style, and the frame
     grid or not (without it the default reference leaves the graticule out; the map's own graticule
     is still drawn when on). **Advanced**, closed at first, holds the finer settings, its header
@@ -845,6 +845,14 @@ Layouts open as tabs next to the maps; while one is open, its groups lead the Pu
   give it a **Background** for a box. From a command:
   `layout.update={"element":5,"color":"#FFFFFF"}`, and `"color":null` for the default;
   `layout.addElement` takes it too.
+- **Table frame**: a layer's attribute table. Its properties set the **Rows** (1 to 500), the
+  **Text size** (4 to 100 points, 8 unless set; rows and columns follow it) and the **Header**, the
+  row of field names. It shows the layer's fields in their order, as many as its box holds;
+  `"fields"` picks which and their order, from a command:
+  `layout.update={"element":6,"fields":["NAME","POP"],"textSize":10,"header":false}`. `"fields":[]`
+  shows every field again, and another layer without fields of its own does too. A field removed or
+  renamed afterwards keeps its column, headed by that name over a dash in every row, until the
+  layer has a field of exactly that name again, which the column then shows.
 - **Chart frame**: a bar chart of a layer of the frame's map. Its properties pick the **Layer**
   and the numeric **Field**, and by default draw a bar per feature, the largest first, each
   labelled by the **Label** field. **Group by** a field draws a bar per value of that field
