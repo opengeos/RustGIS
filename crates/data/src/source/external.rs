@@ -248,8 +248,10 @@ fn run(
             return Err(e);
         }
     };
-    let (stdout, out_cut) = out.join().unwrap_or_default();
-    let (stderr, err_cut) = err.join().unwrap_or_default();
+    // A reader that stopped without an answer leaves nothing to trust: an error, not an empty one.
+    let unread = |pipe: &str| std::io::Error::other(format!("{what}'s {pipe} couldn't be read"));
+    let (stdout, out_cut) = out.join().map_err(|_| unread("output"))?;
+    let (stderr, err_cut) = err.join().map_err(|_| unread("messages"))?;
     // Its output is parsed: a part of it is no answer. Its messages are only shown: cut, and said.
     if out_cut {
         return Err(std::io::Error::other(format!(

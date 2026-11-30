@@ -2395,7 +2395,8 @@ fn read_vectors_with(file: &Arc<Remote>, extent: &Extent, column: &str, limits: 
     let mut out = Vectors::default();
     for (g, inside) in &found {
         let rg = reader.get_row_group(*g).map_err(err)?;
-        let rows = usize::try_from(rg.metadata().num_rows()).unwrap_or(0).min(group_rows);
+        // Every group in `found` passed `whole_group` above.
+        let rows = usize::try_from(rg.metadata().num_rows()).unwrap_or(0);
         let mut take = vec![false; rows];
         for (r, _) in inside {
             if let Some(t) = take.get_mut(*r) {
