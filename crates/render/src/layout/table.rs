@@ -65,18 +65,20 @@ pub(super) fn table(pm: &mut Canvas, r: Rect, ds: &rustgis_data::Dataset, look: 
         }
         t
     };
-    for (c, (_, heading)) in columns.iter().enumerate().filter(|_| look.header) {
-        text::text_at(
-            pm,
-            &fit(heading),
-            r.x() + c as f32 * col_w + 3.0 * ppp,
-            r.y() + row_h / 2.0,
-            px,
-            dark,
-            true,
-            text::Align::Left,
-            false,
-        );
+    if look.header {
+        for (c, (_, heading)) in columns.iter().enumerate() {
+            text::text_at(
+                pm,
+                &fit(heading),
+                r.x() + c as f32 * col_w + 3.0 * ppp,
+                r.y() + row_h / 2.0,
+                px,
+                dark,
+                true,
+                text::Align::Left,
+                false,
+            );
+        }
     }
     for row in 0..n {
         let y = r.y() + row_h * (row + head) as f32;

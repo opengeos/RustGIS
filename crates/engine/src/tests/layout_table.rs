@@ -111,6 +111,23 @@ fn another_layer_drops_the_fields_unless_it_comes_with_its_own() {
 }
 
 #[test]
+fn dropping_the_fields_for_another_layer_is_said() {
+    let (mut s, id) = tabled();
+    let [b, _] = two_fields(&s);
+    let cities = s.map().layer_by_name("Cities").unwrap().dataset.fields[0].name.clone();
+    let said = |s: &Session, mark: u64| s.notices_since(mark).iter().any(|n| n.text.contains("shows every field"));
+    // Nothing chosen, the same layer, or new fields given: nothing is dropped.
+    let mark = s.notice_mark();
+    update(&mut s, id, json!({"layer": "Cities"})).unwrap();
+    update(&mut s, id, json!({"layer": "Countries", "fields": [b]})).unwrap();
+    update(&mut s, id, json!({"layer": "countries"})).unwrap();
+    update(&mut s, id, json!({"layer": "Cities", "fields": [cities]})).unwrap();
+    assert!(!said(&s, mark));
+    update(&mut s, id, json!({"layer": "Countries"})).unwrap();
+    assert!(said(&s, mark));
+}
+
+#[test]
 fn a_text_size_is_kept_within_4_to_100_points_and_null_gives_8_back() {
     let (mut s, id) = tabled();
     for size in [4.0, 14.0, 100.0] {

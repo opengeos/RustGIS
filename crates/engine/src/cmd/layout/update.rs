@@ -533,6 +533,11 @@ pub(in crate::cmd::layout) fn update(s: &mut Session, p: &Value) -> CmdResult {
     // Given an image, a picture that remembered its file forgets it, which is said.
     let forgotten =
         matches!(kind_now, Some(ElementKind::Picture { source: Some(_), .. })) && new_picture.as_ref().is_some_and(|g| g.given_image);
+    // Given another layer and no fields of it, a table that had chosen some drops them, which is
+    // said.
+    let fields_dropped = new_fields.is_none()
+        && matches!((s.project.layouts.get(li).and_then(|l| l.element(id)).map(|e| &e.kind), &checked), (Some(ElementKind::Table { layer, fields, .. }), Some((to, _)))
+            if !fields.is_empty() && !to.eq_ignore_ascii_case(layer));
     let l = active(s, p)?;
     let e = l.element_mut(id).ok_or_else(|| format!("no element {id}"))?;
     // A text or scale bar with no ink isn't measured: given a colour that shows it, it is told
@@ -840,6 +845,9 @@ pub(in crate::cmd::layout) fn update(s: &mut Session, p: &Value) -> CmdResult {
     if forgotten {
         s.notify(PICTURE_FORGOTTEN, false);
     }
+    if fields_dropped {
+        s.notify(TABLE_FIELDS_DROPPED, false);
+    }
     if fit {
         say_legend_fit(s, li, id);
     }
@@ -937,6 +945,8 @@ pub(in crate::cmd::layout) fn update(s: &mut Session, p: &Value) -> CmdResult {
     }
     Ok(Value::Null)
 }
+
+const TABLE_FIELDS_DROPPED: &str = "Update Element: the table shows every field of its new layer; the fields chosen were the other's";
 
 /// The fields a table is given, read against the layer it will show (`checked`'s, which
 /// [`checked_update`] gives whenever fields come); `None` for another element or when none come.

@@ -8,7 +8,7 @@ use rustgis_engine::map::layout::{Element, ElementKind};
 use serde_json::{Value, json};
 
 /// A table's rows, text size and header in the grid.
-pub(super) fn table_rows(app: &mut RustGisApp, ui: &mut Ui, li: usize, e: &Element, update: &dyn Fn(&mut RustGisApp, Value)) {
+pub(super) fn table_look(app: &mut RustGisApp, ui: &mut Ui, li: usize, e: &Element, update: &dyn Fn(&mut RustGisApp, Value)) {
     let ElementKind::Table { rows, text_size, header, .. } = &e.kind else { return };
     let id = e.id;
     let drag_key = |field: &str| number_key(li, id, field);

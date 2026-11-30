@@ -1629,10 +1629,10 @@ fn the_format_pane_says_the_lines_left_out_of_a_text() {
     assert!(h.query_by_label("2 lines don't fit the box").is_none(), "they fit");
 }
 
-/// A table's header is turned off in the Format pane through layout.update, one undo step, beside
-/// its Rows and Text size (#3409).
+/// A table's header is turned off and its text size typed in the Format pane through
+/// layout.update, each one undo step (#3409).
 #[test]
-fn a_table_takes_its_header_in_the_format_pane() {
+fn a_table_takes_its_header_and_text_size_in_the_format_pane() {
     use egui_kittest::kittest::Queryable;
     use rustgis_engine::map::layout::ElementKind;
     let mut app = RustGisApp::with_sample();
@@ -1666,6 +1666,19 @@ fn a_table_takes_its_header_in_the_format_pane() {
     h.state_mut().run("edit.undo", json!({})).unwrap();
     h.run_steps(2);
     assert!(headed(&h), "one step");
+    let size = |h: &egui_kittest::Harness<'_, RustGisApp>| match &h.state().session.project.layouts[li].element(table).unwrap().kind {
+        ElementKind::Table { text_size, .. } => *text_size,
+        _ => panic!("a table"),
+    };
+    let undo = h.state().session.undo_depth();
+    h.get_by_role_and_label(egui::accesskit::Role::SpinButton, "Text size").focus();
+    h.run();
+    h.event(egui::Event::Text("14".into()));
+    h.run();
+    h.key_press(egui::Key::Enter);
+    h.run();
+    assert_eq!(size(&h), 14.0);
+    assert_eq!(h.state().session.undo_depth(), undo + 1, "one step");
 }
 
 /// A scale bar's details are set in the Format pane through layout.update, each one undo step.
