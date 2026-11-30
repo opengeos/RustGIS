@@ -13,6 +13,8 @@ use crate::capped::Limit;
 use crate::raster::{Crs, planetary};
 use crate::{Coord, DataError, Dataset, Field, FieldType, Geometry, GeometryType, ReadReport, Result, Value};
 
+pub use crate::dbf::CPG_SPELLINGS;
+
 /// Largest file read into memory in the browser, on a 32-bit build, or on a computer whose memory
 /// isn't known (256 MiB): the floor of [`max_bytes`]. Also where a file stops being read whole and
 /// is read in place instead (a GeoJSON file, a Shapefile), or handed to GDAL (an OpenStreetMap

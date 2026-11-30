@@ -541,11 +541,16 @@ async fn read_together(mut files: Vec<web_sys::File>, mark: &str, inbox: &Inbox,
         );
         notes.lock().unwrap_or_else(|e| e.into_inner()).push((text, true));
     }
+    let markers = if mark.is_empty() || mark == rustgis_ui_egui::SHAPEFILE_PICK {
+        crate::picker::cst_markers(files.iter().map(|file| file.name()))
+    } else {
+        Default::default()
+    };
     let mut too_large = Vec::new();
     for file in files {
         let name = file.name();
         // Data sidecars travel as presence markers; script and tool pickers keep their own reads.
-        if (mark.is_empty() || mark == rustgis_ui_egui::SHAPEFILE_PICK) && name.to_ascii_lowercase().ends_with(".cst") {
+        if markers.contains(&name.to_ascii_lowercase()) {
             read.push((name, Vec::new()));
             continue;
         }

@@ -311,7 +311,9 @@ a usable `.cpg` nor a supported DBF language driver declares the encoding, an ac
 same-basename `.cpg` and reopen the data, or confirm the encoding with the provider. This applies
 to local whole and streamed Shapefiles, standalone DBF files, ZIP members, and loose browser
 files picked together. CST contents are never read. Loose URL imports do not probe for CST;
-a downloaded ZIP can report it from the member names. The advisory changes no decoded values,
+a downloaded ZIP can report it from the member names. This is an informational reminder about
+unused metadata, including for ASCII-only text, rather than a report of changed or lost values.
+The advisory changes no decoded values,
 saved project data, sync tracking or Publish behavior. A shape with a coordinate that isn't a number (NaN,
 which some programs write for an empty point, or an infinity) has no place: its feature keeps its
 attributes without geometry, and a notice says how many (a large Shapefile read in place on the

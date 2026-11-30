@@ -4076,8 +4076,10 @@ fn names_file(source: &str, destination: &std::path::Path) -> bool {
         return true;
     }
     let shapefile = source.extension().is_some_and(|e| e.eq_ignore_ascii_case("shp"));
+    let dbf = source.extension().is_some_and(|e| e.eq_ignore_ascii_case("dbf"));
     let companion = |ext: &str| source.with_extension(ext).canonicalize().is_ok_and(|p| p.as_path() == destination);
-    shapefile && ["dbf", "shx", "prj", "cpg"].iter().any(|&ext| companion(ext) || companion(ext.to_ascii_uppercase().as_str()))
+    (shapefile && ["dbf", "shx", "prj"].iter().any(|&ext| companion(ext) || companion(ext.to_ascii_uppercase().as_str())))
+        || ((shapefile || dbf) && rustgis_data::io::CPG_SPELLINGS.iter().any(|ext| companion(ext)))
 }
 
 /// Adds a tool's table to the project under its name: in place of a table of that name, or, for
@@ -5163,6 +5165,16 @@ mod file_tests {
         assert!(names_file(&archive.join("roads.shp").display().to_string(), &archive_file));
         assert!(names_file(&root.join("roads.shp").display().to_string(), &companion_file));
         assert!(!names_file(&root.join("roads.dbf").display().to_string(), &archive_file));
+        // All reader spellings are protected, including standalone table declarations.
+        for extension in ["shp", "dbf"] {
+            let source = root.join(format!("roads.{extension}"));
+            std::fs::write(&source, b"source").unwrap();
+            for ext in rustgis_data::io::CPG_SPELLINGS {
+                let declaration = source.with_extension(ext);
+                std::fs::write(&declaration, b"1252").unwrap();
+                assert!(names_file(&source.to_string_lossy(), &declaration.canonicalize().unwrap()), "{extension}: {ext}");
+            }
+        }
         std::fs::remove_dir_all(root).unwrap();
     }
 

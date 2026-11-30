@@ -870,6 +870,21 @@ fn unused_cst_advises_without_changing_decoding() {
     }
 }
 
+/// An unused declaration is informational even when all current text is ASCII.
+#[test]
+fn unused_cst_ascii_advisory_is_not_a_loss() {
+    let baseline = parts(b"plain", 0, None);
+    let mut with = baseline.clone();
+    with.push(("places.cst".into(), b"1252".to_vec()));
+    let base = io::read_zip("places.zip", &rustgis_data::zip::write(&baseline).unwrap()).unwrap();
+    let read = io::read_zip("places.zip", &rustgis_data::zip::write(&with).unwrap()).unwrap();
+    assert_eq!(names(&base[0].0), names(&read[0].0));
+    assert!(!base[0].1.messages.iter().any(|n| n.contains("unused .cst")));
+    let notices: Vec<_> = read[0].1.messages.iter().filter(|n| n.contains("unused .cst")).collect();
+    assert_eq!(notices.len(), 1);
+    assert_eq!(notices[0].loss, None);
+}
+
 /// An optional CST with an unreadable ZIP body must not turn a valid layer into a failure.
 #[test]
 fn damaged_cst_zip_body_is_not_read() {

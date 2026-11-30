@@ -3,6 +3,12 @@
 
 use rustgis_ui_egui::{GEOLIBRE_EXTS, ITEM_EXTS, PROJECT_EXTS};
 
+/// Names whose CST contents can be replaced by a presence marker during a data pick.
+pub(crate) fn cst_markers(names: impl Iterator<Item = String>) -> std::collections::HashSet<String> {
+    let names: std::collections::HashSet<_> = names.map(|name| name.to_ascii_lowercase()).collect();
+    names.iter().filter(|name| name.strip_suffix(".cst").is_some_and(|stem| names.contains(&format!("{stem}.dbf")))).cloned().collect()
+}
+
 /// Returns the static extension filter list for a named picker `purpose`, when it uses one.
 pub(crate) fn filter_extensions(purpose: &str) -> Option<&'static [&'static str]> {
     match purpose {
@@ -17,6 +23,15 @@ pub(crate) fn filter_extensions(purpose: &str) -> Option<&'static [&'static str]
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Unrelated CST files keep their payload; matched DBF companions need only their names.
+    #[test]
+    fn cst_markers_require_a_matching_table() {
+        let names = ["roads.SHP", "ROADS.dbf", "Roads.CsT", "notes.cst", "lone.shp", "lone.cst", "table.DBF", "table.cst"];
+        let markers = cst_markers(names.into_iter().map(str::to_string));
+        assert_eq!(markers, ["roads.cst".to_string(), "table.cst".to_string()].into_iter().collect());
+        assert!(cst_markers(["notes.cst".to_string()].into_iter()).is_empty());
+    }
 
     /// The browser picker re-exports `ui-egui`'s canonical project and item extension slices.
     #[test]

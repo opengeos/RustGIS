@@ -446,8 +446,11 @@ pub(crate) fn unused_cst(cpg: Option<&[u8]>, ldid: u8, present: impl FnOnce() ->
 
 /// Checks only names, including unreadable files and symlinks, without opening optional CST.
 pub(crate) fn has_cst(path: &std::path::Path) -> bool {
-    ["cst", "CST", "Cst", "cSt", "csT", "CSt", "CsT", "cST"].iter().any(|ext| std::fs::symlink_metadata(path.with_extension(ext)).is_ok())
+    CST_SPELLINGS.iter().any(|ext| std::fs::symlink_metadata(path.with_extension(ext)).is_ok())
 }
+
+/// Every ASCII case of the optional CST hint's extension.
+const CST_SPELLINGS: [&str; 8] = ["cst", "CST", "Cst", "cSt", "csT", "CSt", "CsT", "cST"];
 
 /// A code-page label should be a few bytes. Bound reads even for a hostile sidecar.
 pub(crate) fn read_cpg(path: &std::path::Path, notes: &mut crate::loss::Notes) -> Option<Vec<u8>> {
@@ -465,7 +468,7 @@ pub(crate) fn read_cpg(path: &std::path::Path, notes: &mut crate::loss::Notes) -
 /// Every ASCII case of the `.cpg` extension, the conventional spellings first: tried in turn,
 /// without scanning a potentially large directory. Non-file spellings are skipped; the first
 /// regular file wins.
-pub(crate) const CPG_SPELLINGS: [&str; 8] = ["cpg", "CPG", "Cpg", "cPg", "cpG", "CPg", "CpG", "cPG"];
+pub const CPG_SPELLINGS: [&str; 8] = ["cpg", "CPG", "Cpg", "cPg", "cpG", "CPg", "CpG", "cPG"];
 
 /// Skips special-file spellings, retaining an unusable-declaration notice if none is regular.
 fn try_read_cpg(path: &std::path::Path) -> std::io::Result<Option<Vec<u8>>> {
