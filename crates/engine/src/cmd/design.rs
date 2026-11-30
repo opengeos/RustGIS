@@ -1716,7 +1716,10 @@ fn merge(s: &mut Session, _: &Json) -> CmdResult {
     }
     let (merged, thin) = {
         let _plane = own.then(|| rustgis_analysis::convert::install(rustgis_analysis::convert::run_plane_for(l.dataset.coord_crs())));
-        rustgis_analysis::topology::merge(&geoms).map_err(|why| format!("these features can't be merged: {why}"))?
+        rustgis_analysis::topology::merge(&geoms).map_err(|(why, which)| match which.and_then(|i| with_ids.get(i)) {
+            Some((fid, _)) => format!("these features can't be merged because of feature {fid}: {why}"),
+            None => format!("these features can't be merged: {why}"),
+        })?
     };
     let merged = if own {
         merged
@@ -1744,7 +1747,7 @@ fn merge(s: &mut Session, _: &Json) -> CmdResult {
     if thin > 0 {
         s.say(rustgis_data::loss::Note::loss(
             rustgis_data::loss::LossCode::DroppedGeometry,
-            format!("Merge: {thin} polygon(s) are thinner than the grid the shapes were merged on; what of them lies apart from the rest isn't in the merged shape"),
+            format!("Merge: {thin} polygon(s) of the features are thinner than the grid the shapes were merged on, so they, or part of them, aren't in the merged shape"),
         ));
     }
     Ok(json!({"merged": sel.len()}))
