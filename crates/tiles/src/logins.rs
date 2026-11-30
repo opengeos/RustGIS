@@ -492,12 +492,12 @@ pub fn scrub(text: &str) -> String {
     scrub_measured(text).0
 }
 
-/// [`scrub`], with the length in bytes of the longest pattern it took out of the same snapshot of
-/// the active logins (0 with none). A caller that cut `text` before scrubbing it checks that its
-/// margin covered this, as [`longest_redaction`] read earlier may miss a login activated since.
+/// [`scrub`], with the length in bytes of the longest active pattern in the same snapshot of the
+/// logins (0 with none), matched or not. A caller that cut `text` before scrubbing it checks that
+/// its margin covers this, as [`longest_redaction`] read earlier may miss a login activated since.
 pub fn scrub_measured(text: &str) -> (String, usize) {
     let entries = entries();
-    let longest = entries.values().flat_map(|entry| &entry.redactions).map(|pattern| pattern.value.expose().len()).max().unwrap_or(0);
+    let longest = longest_in(&entries);
     if entries.is_empty() && !text.contains(rustgis_data::login_address::PREFIX) {
         return (text.to_string(), longest);
     }
@@ -510,7 +510,12 @@ pub fn scrub_measured(text: &str) -> (String, usize) {
 /// A caller that cuts a text before scrubbing it keeps at least this much past its bound, so a
 /// credential that crosses the bound is still whole when it is matched.
 pub fn longest_redaction() -> usize {
-    entries().values().flat_map(|entry| &entry.redactions).map(|pattern| pattern.value.expose().len()).max().unwrap_or(0)
+    longest_in(&entries())
+}
+
+/// The length in bytes of the longest pattern among `entries` (0 with none).
+fn longest_in(entries: &BTreeMap<String, Entry>) -> usize {
+    entries.values().flat_map(|entry| &entry.redactions).map(|pattern| pattern.value.expose().len()).max().unwrap_or(0)
 }
 
 /// Cleans generated error text before active values can obscure its address syntax.
