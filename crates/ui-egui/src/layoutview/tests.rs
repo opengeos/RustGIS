@@ -2883,6 +2883,51 @@ fn a_legends_refused_label_stays_in_its_box() {
     assert_eq!(box_text(&h, "Label of Countries"), "One more", "kept to be corrected");
 }
 
+/// A refused label stays to be corrected when its box is hidden while its legend stays shown, and
+/// is said once; a value set meanwhile takes its place (#3436).
+#[test]
+fn a_legends_refused_label_outlives_its_hidden_box() {
+    use egui_kittest::kittest::Queryable;
+    use rustgis_engine::map::layout::MAX_LEGEND_LABEL_CHARS;
+    let long = "a".repeat(MAX_LEGEND_LABEL_CHARS + 1);
+    // Hidden with the text still being typed, or once it is refused.
+    for refused_first in [false, true] {
+        for exit in ["row", "filter", "section"] {
+            for label in ["Label of Countries", "Label of Africa in Countries"] {
+                let case = format!("{exit}, {label}, refused first: {refused_first}");
+                let (mut h, li, legend) = countries_open(8, json!({"layerOrder": ["Countries"]}));
+                let before = legend_texts(h.state(), li, legend);
+                let (depth, mark) = (h.state().session.undo_depth(), h.state().session.notice_mark());
+                type_label(&mut h, label, &long);
+                if refused_first {
+                    leave_box(&mut h);
+                }
+                for shown in [false, true] {
+                    match exit {
+                        "row" if shown => h.get_by_label("Show the labels of Countries").click(),
+                        "row" => h.get_by_label("Hide the labels of Countries").click(),
+                        "filter" => type_layer_filter(&mut h, if shown { "" } else { "rivers" }),
+                        _ => h.get_by_label("Layers").click(),
+                    }
+                    h.run_steps(10);
+                }
+                assert_eq!(box_text(&h, label), long, "{case}");
+                assert_eq!(legend_texts(h.state(), li, legend), before, "{case}");
+                assert_eq!(h.state().session.undo_depth(), depth, "{case}");
+                assert_eq!(h.state().session.notices_since(mark).iter().filter(|n| n.error).count(), 1, "{case}");
+            }
+        }
+    }
+    let (mut h, li, legend) = countries_open(0, json!({"layerOrder": ["Countries"]}));
+    type_label(&mut h, "Label of Countries", &long);
+    h.get_by_label("Hide the labels of Countries").click();
+    h.run_steps(5);
+    h.state_mut().run("layout.update", json!({"layout": li, "element": legend, "labels": {"Countries": "Elsewhere"}})).unwrap();
+    h.get_by_label("Show the labels of Countries").click();
+    h.run_steps(5);
+    assert_eq!(box_text(&h, "Label of Countries"), "Elsewhere");
+}
+
 /// The filter finds a layer by the legend's own text for it as by its name (#3436).
 #[test]
 fn a_legends_layer_filter_finds_its_own_text() {

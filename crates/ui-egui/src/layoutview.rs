@@ -725,7 +725,8 @@ pub fn page_info(app: &mut RustGisApp, li: usize) -> rustgis_engine::render::lay
 
 /// Saves the text typed into fields the Format pane didn't draw this frame: the selection or the
 /// layout changed, or the pane was closed or hidden, before the field could notice it lost focus.
-/// A text kept after a refusal is dropped with its field.
+/// A text kept after a refusal is dropped with its field; a legend's label box goes only with its
+/// legend, as its row can be closed or filtered out while the legend stays shown (#3436).
 /// Runs once a frame, after the panes and the view.
 pub(crate) fn save_drafts(app: &mut RustGisApp) {
     follow_project(app);
@@ -735,7 +736,9 @@ pub(crate) fn save_drafts(app: &mut RustGisApp) {
     app.layout.typing.retain(|(l, id, _), _| Some((*l, *id)) == shown);
     // A refused text goes with the field that showed it: not drawn this frame (another element,
     // mode or pane), it is dropped, never sent again, one just saved for such an element too.
-    app.layout.sent.retain(|(l, id, _), sent| std::mem::take(&mut sent.drawn) && Some((*l, *id)) == shown);
+    app.layout.sent.retain(|(l, id, field), sent| {
+        (std::mem::take(&mut sent.drawn) || matches!(field, format::Field::Label { .. })) && Some((*l, *id)) == shown
+    });
 }
 
 /// Saves the text typed into the fields of every element but `shown` (all of them when `shown` is
