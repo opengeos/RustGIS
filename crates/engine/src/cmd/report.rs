@@ -1191,6 +1191,8 @@ fn report_pages_bytes(
     let (mut unfitted, mut charts) = (Vec::new(), Vec::new());
     // The texts cut off on its layouts' pages, by layout and element.
     let mut clipped = ClippedTexts::new();
+    // The tables its layouts' pages cut, by layout.
+    let mut tables = Vec::new();
     // Counted, and stopped on Cancel, a page at a time.
     rustgis_data::progress::begin(n);
     for k in 0..n {
@@ -1214,12 +1216,13 @@ fn report_pages_bytes(
             let (drawn, listed, shown) =
                 listing(|| rustgis_render::report::draw_page(doc, pages, k, dpi, &s.project.layouts, &mut s.project.maps));
             let (img, ..) = drawn?;
+            keep_tables(s, &mut tables, page_layout, dpi);
             keep_drawn(&mut unfitted, page_layout, listed);
             keep_drawn(&mut charts, page_layout, shown);
             say_report_unfitted(s, &unfitted);
             say_report_charts(s, &charts);
             say_report_clipped(s, &clipped);
-            say_report_tables(s, pages, 1, dpi);
+            say_report_tables(s, tables);
             say_sections_not_drawn(s, pages, 1);
             say_report_pictures(s, pages, 1);
             let png = super::exports::held_to(download, |limit| rustgis_render::png::within(&img, limit))?;
@@ -1228,6 +1231,7 @@ fn report_pages_bytes(
         let (drawn, listed, shown) =
             listing(|| rustgis_render::report::pdf_page(doc, pages, k, dpi, &s.project.layouts, &mut s.project.maps));
         let (page, pictured) = drawn?;
+        keep_tables(s, &mut tables, page_layout, dpi);
         keep_drawn(&mut unfitted, page_layout, listed);
         keep_drawn(&mut charts, page_layout, shown);
         if page.overflowed() {
@@ -1258,31 +1262,29 @@ fn report_pages_bytes(
     say_report_charts(s, &charts);
     say_report_clipped(s, &clipped);
     super::layout::pictured_notices(s, &frames_pictured, &pages_pictured);
-    say_report_tables(s, pages, n, dpi);
+    say_report_tables(s, tables);
     say_sections_not_drawn(s, pages, n);
     say_report_pictures(s, pages, n);
     let pdf = super::exports::held_to(download, |limit| rustgis_render::pdf::write_within(&out, &doc.title, limit))?;
     Ok((pdf, pages.len()))
 }
 
-/// Says the tables cut by their boxes (#3416) on the layouts of the first `n` of `pages`, drawn
-/// at `dpi`, in one notice however many layouts cut one, each table named with its layout; a
-/// layout on several pages is counted once.
-fn say_report_tables(s: &mut Session, pages: &[rustgis_render::report::Page], n: usize, dpi: f64) {
-    let mut seen = Vec::new();
-    let mut cut = Vec::new();
-    for page in pages.iter().take(n) {
-        let rustgis_render::report::Page::Layout(li) = page else { continue };
-        if seen.contains(li) {
-            continue;
-        }
-        seen.push(*li);
-        let Some(layout) = s.project.layouts.get(*li) else { continue };
-        for mut table in rustgis_render::layout::tables_cut(layout, &s.project.maps, dpi) {
+/// Keeps the tables the layout just drawn, `layout` by its index, cuts at `dpi` (#3416), each
+/// with its layout's name: counted after the page is drawn, as a layer read in place then holds
+/// that page's rows. A table a layout cut on an earlier page is kept as it was.
+fn keep_tables(s: &Session, kept: &mut Vec<(usize, rustgis_render::layout::TableCut)>, layout: Option<usize>, dpi: f64) {
+    let Some((li, layout)) = layout.and_then(|li| Some((li, s.project.layouts.get(li)?))) else { return };
+    for mut table in rustgis_render::layout::tables_cut(layout, &s.project.maps, dpi) {
+        if !kept.iter().any(|(at, t)| *at == li && t.id == table.id) {
             table.layout = Some(layout.name.clone());
-            cut.push(table);
+            kept.push((li, table));
         }
     }
+}
+
+/// Says the tables [`keep_tables`] kept in one notice however many layouts cut one.
+fn say_report_tables(s: &mut Session, kept: Vec<(usize, rustgis_render::layout::TableCut)>) {
+    let cut: Vec<_> = kept.into_iter().map(|(_, table)| table).collect();
     if let Some(note) = rustgis_render::layout::table_cut_notice(&cut) {
         s.warn(format!("The report: {note}"));
     }

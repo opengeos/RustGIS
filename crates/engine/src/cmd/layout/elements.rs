@@ -282,6 +282,8 @@ pub(in crate::cmd::layout) fn held_rows(p: &Value) -> Option<String> {
 /// measured as [`super::text::text_fit_loss`] measures a text; nothing of another element.
 pub(in crate::cmd::layout) fn say_table_cut(s: &mut Session, li: usize, id: u32) {
     let Some(l) = s.project.layouts.get(li) else { return };
+    // The counts don't depend on the resolution: the box, its columns and its rows scale with it.
+    // Nothing is drawn here, so a layer read in place counts the rows it holds now.
     let mut cut = rustgis_render::layout::tables_cut(l, &s.project.maps, 300.0);
     cut.retain(|t| t.id == id);
     if let Some(note) = rustgis_render::layout::table_cut_notice(&cut) {

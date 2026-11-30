@@ -244,13 +244,43 @@ fn cut(s: &Session, id: u64, shown: &str) -> String {
     format!("Table \"{name}\" ({id}): its box shows {shown}; {ADVICE}")
 }
 
+/// A temporary directory of this thread's, removed however the test ends.
+struct Dir(std::path::PathBuf);
+
+impl Dir {
+    fn new(tag: &str) -> Self {
+        let dir = std::env::temp_dir().join(format!("rustgis-3416-{tag}-{}-{:?}", std::process::id(), std::thread::current().id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        Dir(dir)
+    }
+}
+
+impl Drop for Dir {
+    fn drop(&mut self) {
+        std::fs::remove_dir_all(&self.0).ok();
+    }
+}
+
 /// What exporting the layout to a file of `ext` says of its tables.
 fn table_exported(s: &mut Session, ext: &str) -> Vec<String> {
-    let dir = std::env::temp_dir().join(format!("rustgis-3416-{}-{:?}", std::process::id(), std::thread::current().id()));
-    std::fs::create_dir_all(&dir).unwrap();
-    let said = cut_said(s, "layout.export", json!({"path": dir.join(format!("page.{ext}")), "dpi": 36}));
-    std::fs::remove_dir_all(&dir).unwrap();
-    said
+    let dir = Dir::new("export");
+    cut_said(s, "layout.export", json!({"path": dir.0.join(format!("page.{ext}")), "dpi": 36}))
+}
+
+/// What a report "R" drawing each of `layouts` as a page after its own says of tables, exported
+/// to a file of `ext`.
+fn reported(s: &mut Session, layouts: &[&str], ext: &str) -> Vec<String> {
+    s.run("report.new", &json!({"layer": "Few", "name": "R"})).unwrap();
+    for layout in layouts {
+        s.run("report.existingTemplate", &json!({"report": "R", "layout": layout, "end": true})).unwrap();
+    }
+    let dir = Dir::new("report");
+    cut_said(s, "report.export", json!({"report": "R", "path": dir.0.join(format!("r.{ext}")), "dpi": 36}))
+}
+
+/// `said` of the table `id`, as a report says it: naming its layout.
+fn in_layout(said: &str, id: u64, layout: &str) -> String {
+    said.replace(&format!("({id}):"), &format!("({id}) in \"{layout}\":"))
 }
 
 #[test]
@@ -315,9 +345,10 @@ fn a_table_that_draws_nothing_of_its_box_says_nothing() {
     let (id, _) = added(&mut s, 60.0, 42.0, json!({}));
     s.run("layout.update", &json!({"element": id, "visible": false})).unwrap();
     assert!(table_exported(&mut s, "png").is_empty());
-    // Its layer gone: a placeholder.
+    // Shown again, it is cut.
     s.run("layout.update", &json!({"element": id, "visible": true})).unwrap();
     assert_eq!(table_exported(&mut s, "png").len(), 1);
+    // Its layer gone: a placeholder.
     let layer = s.map().layer_by_name("Parcels").unwrap().id;
     s.map_mut().layers.retain(|l| l.id != layer);
     assert!(table_exported(&mut s, "png").is_empty());
@@ -368,16 +399,8 @@ fn a_map_series_says_a_cut_table_once() {
 fn a_report_says_the_tables_cut_on_its_layout_pages() {
     let mut s = parcels();
     let (id, _) = added(&mut s, 100.0, 42.0, json!({}));
-    s.run("report.new", &json!({"layer": "Few", "name": "R"})).unwrap();
-    for _ in 0..2 {
-        s.run("report.existingTemplate", &json!({"report": "R", "layout": "Tables", "end": true})).unwrap();
-    }
-    let dir = std::env::temp_dir().join(format!("rustgis-3416r-{}-{:?}", std::process::id(), std::thread::current().id()));
-    std::fs::create_dir_all(&dir).unwrap();
-    let said = cut_said(&mut s, "report.export", json!({"report": "R", "path": dir.join("r.pdf"), "dpi": 36}));
-    std::fs::remove_dir_all(&dir).unwrap();
-    let one = cut(&s, id, "8 of 20 rows").replace(&format!("({id}):"), &format!("({id}) in \"Tables\":"));
-    assert_eq!(said, [format!("The report: {one}")]);
+    let said = reported(&mut s, &["Tables", "Tables"], "pdf");
+    assert_eq!(said, [format!("The report: {}", in_layout(&cut(&s, id, "8 of 20 rows"), id, "Tables"))]);
 }
 
 #[test]
@@ -387,14 +410,7 @@ fn a_report_says_the_tables_cut_on_several_layouts_in_one_notice() {
     s.run("layout.new", &json!({"name": "More"})).unwrap();
     s.run("layout.addElement", &json!({"layout": 1, "kind": "table", "layer": "Parcels", "rows": 20, "w": 60, "h": 100})).unwrap();
     let second = s.project.layouts[1].elements.last().unwrap().id;
-    s.run("report.new", &json!({"layer": "Few", "name": "R"})).unwrap();
-    for layout in ["Tables", "More"] {
-        s.run("report.existingTemplate", &json!({"report": "R", "layout": layout, "end": true})).unwrap();
-    }
-    let dir = std::env::temp_dir().join(format!("rustgis-3416m-{}-{:?}", std::process::id(), std::thread::current().id()));
-    std::fs::create_dir_all(&dir).unwrap();
-    let said = cut_said(&mut s, "report.export", json!({"report": "R", "path": dir.join("r.pdf"), "dpi": 36}));
-    std::fs::remove_dir_all(&dir).unwrap();
+    let said = reported(&mut s, &["Tables", "More"], "pdf");
     let name = |li: usize, id: u32| s.project.layouts[li].element(id).unwrap().name.clone();
     let want = format!(
         "The report: 2 tables show only part of what they are asked to: \"{}\" ({first}) in \"Tables\" 8 of 20 rows; \"{}\" ({second}) in \"More\" 2 of 4 columns; make them larger, reduce their text size, or show fewer rows or fields",
@@ -402,4 +418,41 @@ fn a_report_says_the_tables_cut_on_several_layouts_in_one_notice() {
         name(1, second)
     );
     assert_eq!(said, [want]);
+}
+
+/// Parcels read in place: its table lists the rows the page's frame read, so an export counts them
+/// once it has drawn.
+#[test]
+fn an_export_counts_a_layer_read_in_place_after_drawing_it() {
+    let features: Vec<Value> = (0..20)
+        .map(|n| json!({"type": "Feature", "properties": {"f1": n}, "geometry": {"type": "Point", "coordinates": [f64::from(n), 0.0]}}))
+        .collect();
+    let dir = Dir::new("streamed");
+    let data = dir.0.join("streamed.geojson");
+    std::fs::write(&data, json!({"type": "FeatureCollection", "features": features}).to_string()).unwrap();
+    for ext in ["png", "pdf", "svg", "report.pdf", "report.png", "region"] {
+        let mut s = parcels();
+        s.run("layer.addData", &json!({"path": data.display().to_string(), "stream": true, "name": "Streamed"})).unwrap();
+        // Nothing read yet, so nothing to count.
+        let (id, said) = added(&mut s, 100.0, 42.0, json!({"layer": "Streamed"}));
+        assert!(said.is_empty(), "{ext}: {said:?}");
+        let one = cut(&s, id, "8 of 20 rows");
+        let (said, want) = match ext {
+            "region" => {
+                let mark = s.notice_mark();
+                crate::cmd::layout::layout_png(&mut s, 0, 36.0, Some([0.0, 0.0, 50.0, 30.0])).unwrap();
+                let said = s.notices_since(mark).iter().map(|n| n.text.clone()).filter(|t| t.contains("box shows")).collect();
+                (said, one)
+            }
+            "report.pdf" => (reported(&mut s, &["Tables"], "pdf"), format!("The report: {}", in_layout(&one, id, "Tables"))),
+            "report.png" => {
+                s.run("report.new", &json!({"layer": "Few", "name": "R"})).unwrap();
+                s.run("report.existingTemplate", &json!({"report": "R", "layout": "Tables"})).unwrap();
+                let said = cut_said(&mut s, "report.export", json!({"report": "R", "path": dir.0.join("first.png"), "dpi": 36}));
+                (said, format!("The report: {}", in_layout(&one, id, "Tables")))
+            }
+            _ => (table_exported(&mut s, ext), one),
+        };
+        assert_eq!(said, [want], "{ext}");
+    }
 }
