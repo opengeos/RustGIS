@@ -478,8 +478,10 @@ fn form_address(st: &State) -> Result<String, String> {
     if keys().any(|k| k == "instance") {
         return Err(tl!("Put the instance in Server, not in Options").into());
     }
-    // A certificate key read as `parse_mssql` reads it: a value the engine takes belongs in the
-    // box; any other value is a typo the box can't stand for.
+    // A certificate key in Options is refused whatever the box says (ticking the box doesn't
+    // remove it), so each message says to delete the entry: read as `parse_mssql` reads it, a
+    // value turning trust on is the box ticked, one turning it off the box left as it is, and any
+    // other value is one SQL Server doesn't take.
     for kv in options.split('&') {
         let (key, value) = kv.split_once('=').unwrap_or((kv, ""));
         let key = key.trim().to_ascii_lowercase().replace('_', "-");
@@ -487,11 +489,14 @@ fn form_address(st: &State) -> Result<String, String> {
             continue;
         }
         return Err(match percent_decode(value.trim()).to_ascii_lowercase().as_str() {
-            "true" | "yes" | "1" | "false" | "no" | "0" => {
-                tl!("Tick Trust the server's certificate instead of typing it in Options").into()
+            "true" | "yes" | "1" => {
+                tl!("Delete the certificate option from Options and tick Trust the server's certificate instead").into()
+            }
+            "false" | "no" | "0" => {
+                tl!("Delete the certificate option from Options: leaving Trust the server's certificate unticked does the same").into()
             }
             _ => tl!(
-                "The certificate option in Options has a value SQL Server doesn't take (true or false): fix it, or delete it from Options"
+                "The certificate option in Options has a value SQL Server doesn't take: delete it from Options, and tick Trust the server's certificate if you want it"
             )
             .into(),
         });
@@ -2364,11 +2369,23 @@ mod tests {
         assert_eq!(
             form_error(&typo).as_deref(),
             Some(
-                "The certificate option in Options has a value SQL Server doesn't take (true or false): fix it, or delete it from Options"
+                "The certificate option in Options has a value SQL Server doesn't take: delete it from Options, and tick Trust the server's certificate if you want it"
             )
         );
         let typed = State { form_options: "trust-server-certificate=true".into(), ..gdb_form("sql") };
-        assert_eq!(form_error(&typed).as_deref(), Some("Tick Trust the server's certificate instead of typing it in Options"));
+        assert_eq!(
+            form_error(&typed).as_deref(),
+            Some("Delete the certificate option from Options and tick Trust the server's certificate instead")
+        );
+        // Ticking the box doesn't clear the entry, so the message still says to delete it.
+        let ticked = State { trust_cert: true, form_options: "trust-server-certificate=true".into(), ..gdb_form("sql") };
+        assert!(form_error(&ticked).is_some_and(|e| e.starts_with("Delete the certificate option")));
+        // A value turning trust off is the box left unticked, not ticked.
+        let off = State { form_options: "TrustServerCertificate=no".into(), ..gdb_form("sql") };
+        assert_eq!(
+            form_error(&off).as_deref(),
+            Some("Delete the certificate option from Options: leaving Trust the server's certificate unticked does the same")
+        );
         // An empty instance after the backslash would connect on the default route.
         for server in ["gis-db\\", "gis-db\\,1433", "gis-db\\ "] {
             let empty = State { server: server.into(), ..gdb_form("sql") };
