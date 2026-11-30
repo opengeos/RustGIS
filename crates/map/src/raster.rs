@@ -1059,6 +1059,12 @@ impl RasterLayer {
             _ => 0.0,
         };
         let key = LightKey { band, grid, z_factor, mask: self.style.mask.clone(), generalize };
+        // A generalised relief's shadows and sky, both asked for, each trace its smoothed heights,
+        // at once: their memory is planned for both.
+        let together = match self.style.renderer {
+            RasterRenderer::ShadedRelief { shadow, sky, .. } if shadow > 0.0 && sky > 0.0 => 2,
+            _ => 1,
+        };
         let mut start = None;
         let work = {
             let Ok(mut jobs) = self.cast.0.lock() else { return CastShadows::None };
@@ -1067,6 +1073,9 @@ impl RasterLayer {
             jobs.retain(|j| j.pixels.strong_count() > 0 && !j.work.was_stopped(j.key.grid.stopped()));
             let pixels = Arc::downgrade(r);
             let same = |j: &LightJob| j.key == key && Weak::ptr_eq(&j.pixels, &pixels);
+            // A grid that failed for a plan of other traces (the sky turned on or off since) is
+            // tried again; one that landed is kept.
+            jobs.retain(|j| !(same(j) && j.planned_for != together && j.work.failed(j.key.grid.stopped())));
             // The same owner's work for another sun, not done and not waited for, is superseded
             // (going back to a sun kept too): it stops, as it is dropped. Grids done are kept, for
             // going back. Its other kind of grid (its sky, or its shadows) is left alone.
@@ -1103,21 +1112,33 @@ impl RasterLayer {
                     }
                     let work = Arc::new(LightWork::default());
                     work.on_landing(landed);
-                    jobs.push(LightJob { key: key.clone(), pixels: Arc::downgrade(r), owner, work: work.clone() });
-                    start = Some((r.clone(), key));
+                    // The smoothed heights of a grid of the same pixels, band, mask and size worked
+                    // out or read now, or new ones.
+                    let shares = |j: &LightJob| {
+                        Weak::ptr_eq(&j.pixels, &pixels)
+                            && j.key.band == key.band
+                            && j.key.mask == key.mask
+                            && j.key.generalize == key.generalize
+                    };
+                    let smoothing = (key.generalize > 0.0)
+                        .then(|| jobs.iter().filter(|j| shares(j)).find_map(|j| j.smoothing.upgrade()).unwrap_or_default());
+                    let job = LightJob {
+                        key: key.clone(),
+                        pixels: Arc::downgrade(r),
+                        smoothing: smoothing.as_ref().map_or_else(Weak::new, Arc::downgrade),
+                        planned_for: together,
+                        owner,
+                        work: work.clone(),
+                    };
+                    jobs.push(job);
+                    start = Some((r.clone(), key, smoothing));
                     work
                 }
             }
         };
         // Started without holding the lock: a thread the system refuses runs it here.
-        if let Some((r, key)) = start {
-            // A generalised relief's shadows and sky each smooth its grid, at once when both are
-            // asked for: each plans for both.
-            let together = match self.style.renderer {
-                RasterRenderer::ShadedRelief { shadow, sky, .. } if shadow > 0.0 && sky > 0.0 => 2,
-                _ => 1,
-            };
-            start_light(r, key, work.clone(), together);
+        if let Some((r, key, smoothing)) = start {
+            start_light(r, key, work.clone(), together, smoothing);
         }
         work.result(wait)
     }
@@ -1187,6 +1208,9 @@ struct LightWork {
     landings: Mutex<Vec<Box<dyn FnOnce() + Send>>>,
 }
 
+/// A generalised relief's smoothed heights, worked out once for the light grids that read them.
+type SharedSmoothing = std::sync::OnceLock<Result<Arc<Raster>, crate::shadow::Unlit>>;
+
 /// The most landing calls a light grid's work keeps.
 const MAX_LANDINGS: usize = 32;
 
@@ -1220,6 +1244,11 @@ impl LightWork {
 
     fn waited(&self) -> bool {
         self.waiting.load(std::sync::atomic::Ordering::SeqCst) > 0
+    }
+
+    /// Whether it is done with no grid, other than stopped (`stopped`, see [`Grid::stopped`]).
+    fn failed(&self, stopped: &str) -> bool {
+        self.done.lock().is_ok_and(|d| matches!(d.as_ref(), Some(Err(e)) if e != stopped))
     }
 
     fn finish(&self, out: Result<Arc<Vec<u8>>, String>) {
@@ -1273,6 +1302,11 @@ struct LightJob {
     key: LightKey,
     /// Held weakly, so their address isn't reused.
     pixels: Weak<Raster>,
+    /// A generalised relief's smoothed heights its trace reads, while it is worked out or read: a
+    /// grid of the same pixels, band, mask and size started meanwhile reads them too (#3145).
+    smoothing: Weak<SharedSmoothing>,
+    /// How many traces its memory was planned for (see [`crate::generalize::traced_bytes`]).
+    planned_for: usize,
     /// Who drew it last (see [`RasterLayer::cast_shadows`]).
     owner: (u64, u64),
     work: Arc<LightWork>,
@@ -1312,20 +1346,26 @@ pub fn hold_cast_shadows() -> std::sync::RwLockWriteGuard<'static, ()> {
 
 /// Works out a light grid: natively on a thread of its own (here if the system refuses one),
 /// in the browser here.
-fn start_light(r: Arc<Raster>, key: LightKey, work: Arc<LightWork>, together: usize) {
+fn start_light(r: Arc<Raster>, key: LightKey, work: Arc<LightWork>, together: usize, smoothing: Option<Arc<SharedSmoothing>>) {
     let run = move || {
         drop(LIGHT_HOLD.read().unwrap_or_else(|e| e.into_inner()));
         let threads = rustgis_data::threads::max();
         let traced = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            // A generalised relief's are traced over its smoothed heights, one band with no mask.
-            let smoothed = if key.generalize > 0.0 {
-                Some(crate::generalize::smoothed(&r, key.band, &key.mask, key.generalize, &work.stop, together)?)
-            } else {
-                None
+            // A generalised relief's are traced over its smoothed heights, one band with no mask,
+            // worked out by the first of its grids to ask (stopped with it: the others then start
+            // again).
+            let smoothed = match &smoothing {
+                Some(cell) => Some(
+                    cell.get_or_init(|| {
+                        crate::generalize::smoothed(&r, key.band, &key.mask, key.generalize, &work.stop, together).map(Arc::new)
+                    })
+                    .clone()?,
+                ),
+                None => None,
             };
             let unmasked = RasterMask::default();
             let (heights, band, mask) = match &smoothed {
-                Some(smoothed) => (smoothed, 0, &unmasked),
+                Some(smoothed) => (smoothed.as_ref(), 0, &unmasked),
                 None => (r.as_ref(), key.band, &key.mask),
             };
             match key.grid {
@@ -4009,6 +4049,54 @@ mod tests {
         assert!(near(&shadow, &want_shadow), "shadows");
         assert!(near(&sky, &want_sky), "sky");
         assert_ne!(*shadow, traced(&raw).0, "the tower's shadow is softened");
+    }
+
+    /// A generalised relief (#3145) with both cast shadows and sky asked for at once smooths its
+    /// grid once, for both traces, and both grids land.
+    #[test]
+    fn a_reliefs_shadows_and_sky_share_one_smoothed_grid() {
+        let mut rl = tower(1.0);
+        let name = "shares its smoothing";
+        rl.data = rl.data.as_deref().cloned().map(|mut r| {
+            r.name = name.into();
+            Arc::new(r)
+        });
+        if let RasterRenderer::ShadedRelief { generalize, sky, .. } = &mut rl.style.renderer {
+            (*generalize, *sky) = (90.0, 1.0);
+        }
+        {
+            // Both asked while neither has started tracing.
+            let _hold = hold_cast_shadows();
+            assert_eq!(rl.cast_shadows(false, (0, 1), || {}), CastShadows::Pending);
+            assert_eq!(rl.sky_view(false, (0, 1), || {}), CastShadows::Pending);
+        }
+        assert!(matches!(rl.cast_shadows(true, (0, 1), || {}), CastShadows::Ready(_)));
+        assert!(matches!(rl.sky_view(true, (0, 1), || {}), CastShadows::Ready(_)));
+        assert_eq!(crate::generalize::smoothings_of(name), 1);
+    }
+
+    /// A relief's grid refused for the memory its shadows and sky would hold together is worked out
+    /// again once the sky is off and the shadows alone fit (#3448 review).
+    #[test]
+    fn a_grid_refused_for_two_traces_is_tried_again_for_one() {
+        let mut rl = tower(1.0);
+        let name = "refused for two";
+        rl.data = rl.data.as_deref().cloned().map(|mut r| {
+            r.name = name.into();
+            Arc::new(r)
+        });
+        let set = |rl: &mut RasterLayer, sky_on: f64| {
+            if let RasterRenderer::ShadedRelief { generalize, sky, .. } = &mut rl.style.renderer {
+                (*generalize, *sky) = (90.0, sky_on);
+            }
+        };
+        set(&mut rl, 1.0);
+        let r = rl.data.clone().unwrap();
+        // Room for the smoothing and one trace, not two.
+        crate::generalize::limit_for(name, crate::generalize::traced_bytes(&r, 90.0, 1));
+        assert!(matches!(rl.cast_shadows(true, (0, 1), || {}), CastShadows::Unavailable(e) if e.contains("clip")));
+        set(&mut rl, 0.0);
+        assert!(matches!(rl.cast_shadows(true, (0, 1), || {}), CastShadows::Ready(_)), "the sky off, the shadows fit");
     }
 
     /// A tower lit from the east, drawn as Shaded Relief with `shadow`.
