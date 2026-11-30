@@ -5773,12 +5773,12 @@ fn content_part_notes_are_bounded() {
     let notes = notes_for(json!(parts));
     assert_eq!(notes.len(), 6);
     let last = &notes[5];
-    assert_eq!(last.template, "The reply contains {count} content parts of {kinds} other types that aren't displayed.");
-    assert_eq!(last.args, [("count", "15".to_string()), ("kinds", "15".to_string())]);
+    assert_eq!(last.template, "The reply contains {count} content parts of {types} further type(s) that aren't displayed.");
+    assert_eq!(last.args, [("count", "15".to_string()), ("types", "15".to_string())]);
     // Types that look alike once shown are still counted apart; a line break shows as a space.
     let parts: Vec<Value> = ["a", "b", "c", "d", "e", "z\n", "z "].iter().map(|t| json!({"type": t})).collect();
     let notes = notes_for(json!(parts));
-    assert_eq!(notes[5].args, [("count", "2".to_string()), ("kinds", "2".to_string())]);
+    assert_eq!(notes[5].args, [("count", "2".to_string()), ("types", "2".to_string())]);
     let notes = notes_for(json!([{"type":"x\ny"}]));
     assert_eq!(notes[0].args[1].1, "x y");
     // A few types give a note each and no fold.

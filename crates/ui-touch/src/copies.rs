@@ -421,7 +421,9 @@ fn remove_unused(picked: &Path, found: &Unused, project: WriteProject, cancelled
     Ok(removed)
 }
 
-/// Removes `picks` (folders or files), looking for `cancelled` between them.
+/// Removes `picks` (folders or files), looking for `cancelled` between them. The walk inside one
+/// pick, which counts what its removal takes, doesn't look at Cancel: the counts said must be
+/// whole for what is removed.
 fn remove(picks: &[PathBuf], cancelled: &AtomicBool) -> Removed {
     let (mut files, mut bytes, mut failed) = (0usize, 0u64, Vec::new());
     for pick in picks {
@@ -429,7 +431,6 @@ fn remove(picks: &[PathBuf], cancelled: &AtomicBool) -> Removed {
             break;
         }
         let mut held = Vec::new();
-        // Counted whole, whatever Cancel says now: what the removal takes is said.
         gather(pick, DEPTH, &mut held, &AtomicBool::new(false));
         let gone = if pick.is_dir() { std::fs::remove_dir_all(pick) } else { std::fs::remove_file(pick) };
         // What is gone is counted, also when the removal stopped partway through a pick.
