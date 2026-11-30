@@ -261,7 +261,7 @@ pub fn commands() -> Vec<C> {
                 r##""rows"?, "##,
                 r##""fields"?: [field names] (table: its columns, in this order; default [], every field in the layer's order), "##,
                 r##""header"?: bool (table: the row of field names; default true), "##,
-                r##""sort"?: field (table: its rows ordered by this field, as the attribute table orders a column; default none, the layer's order), "##,
+                r##""sort"?: field (table: its rows ordered by this field, empty values first, numbers by value, dates by instant, text ignoring case; default none, the layer's order), "##,
                 r##""descending"?: bool (table: the largest value of "sort" first; default false), "##,
                 r##""selectedOnly"?: bool (table: only the layer's selected features, none selected leaving it without rows; default false), "##,
                 r##""step"?: degrees, or a measured grid's units (metres) (0 picks one), "##,

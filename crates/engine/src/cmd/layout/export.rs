@@ -235,7 +235,7 @@ pub(in crate::cmd::layout) fn layout_bytes_inner(
     let mut gaps = SectionGaps::new();
     let mut profiles = ProfileNotes::new();
     // Each table cut on a page, as its first such page cut it.
-    let mut cut = BTreeMap::new();
+    let mut cut = BTreeMap::<u32, rustgis_render::layout::TableCut>::new();
     let render_pages = || -> Result<(Vec<rustgis_render::pdf::Page>, Option<Vec<u8>>), String> {
         let mut out = Vec::new();
         let mut png = None;
@@ -307,9 +307,11 @@ pub(in crate::cmd::layout) fn layout_bytes_inner(
             if let Some(layout) = s.project.layouts.get(li) {
                 for table in rustgis_render::layout::tables_cut(layout, &s.project.maps, dpi) {
                     // As the first page that cuts it counts it; a lost sort field is every page's.
-                    let kept = cut.entry(table.id).or_insert_with(|| table.clone());
-                    if !kept.is_cut() {
-                        *kept = table;
+                    match cut.get(&table.id) {
+                        Some(kept) if kept.is_cut() => {}
+                        _ => {
+                            cut.insert(table.id, table);
+                        }
                     }
                 }
             }

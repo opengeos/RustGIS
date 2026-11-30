@@ -2317,7 +2317,33 @@ fn a_tables_sort_reads_values_as_the_attribute_table_does() {
 fn a_tables_sort_of_mixed_values_does_not_depend_on_the_rows_order() {
     use rustgis_data::{Dataset, Field, FieldType, Value};
     let date = Value::Date(rustgis_data::Date::parse("2024-01-15").unwrap());
-    let ordered = [Value::Null, Value::Bool(true), Value::Int(9), Value::Float(9.5), Value::Int(10), date, Value::Text("10a".into())];
+    let noon = Value::DateTime(rustgis_data::DateTime::parse("2024-01-15T12:00Z").unwrap());
+    let text = |t: &str| Value::Text(t.into());
+    let float = Value::Float;
+    // Infinities and the floats whose text is "inf" among them, zero twice, and a negative one.
+    let ordered = [
+        Value::Null,
+        Value::Bool(false),
+        Value::Bool(true),
+        float(f64::NEG_INFINITY),
+        float(-1e303),
+        Value::Int(-5),
+        float(-0.5),
+        Value::Int(0),
+        float(-0.0),
+        float(0.5),
+        Value::Int(9),
+        float(9.5),
+        float(1e303),
+        float(1e304),
+        float(f64::INFINITY),
+        date,
+        noon,
+        text("10a"),
+        text("Alpha"),
+        text("alpha"),
+        text("beta"),
+    ];
     // Every rotation of them, forwards and backwards.
     for turn in 0..ordered.len() {
         for back in [false, true] {
