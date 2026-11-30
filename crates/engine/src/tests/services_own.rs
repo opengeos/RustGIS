@@ -313,6 +313,7 @@ fn a_coverage_answer_without_its_system_is_read_in_the_one_asked_for() {
         .run("layer.addDownload", &json!({"id": 15, "url": get, "name": "Terrain", "coverage": true, "coverageCrs": "EPSG:21781"}))
         .unwrap();
     assert_eq!(crs_of(&s, &added["layer"]), lv95);
+    assert!(notices(&s).iter().any(|n| n.contains("not in coverageCrs")), "{:?}", notices(&s));
     // Added by address, as the command line adds service.coverage's address: the address says
     // the system, or coverageCrs does.
     let added = s.run("layer.addUrl", &json!({"url": get, "name": "By address", "coverage": true})).unwrap();

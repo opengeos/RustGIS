@@ -846,16 +846,25 @@ fn add_bytes<const LIMIT: usize>(s: &mut Session, p: &Value) -> CmdResult {
 /// The system a WCS coverage was asked for in, for an answer that doesn't say its own: the one
 /// its GetCoverage address `url` names ([`coverage_request_system`](rustgis_data::ogc::coverage_request_system)),
 /// which is what the server was asked for, else `"coverageCrs"` (`service.coverage`'s,
-/// `EPSG:<code>`).
-pub(crate) fn coverage_system(p: &Value, url: &str) -> Option<rustgis_data::raster::Crs> {
+/// `EPSG:<code>`). A `coverageCrs` the address overrules is said.
+pub(crate) fn coverage_system(s: &mut Session, p: &Value, url: &str) -> Option<rustgis_data::raster::Crs> {
     // Only `EPSG:<code>`: `Crs::parse` takes WKT and PROJ text too, and keeps a system for them.
-    let given = || {
-        ps(p, "coverageCrs")
-            .and_then(|c| c.strip_prefix("EPSG:")?.parse::<u32>().ok())
-            .and_then(rustgis_data::raster::Crs::from_epsg)
-            .filter(|c| !c.is_geographic())
-    };
-    rustgis_data::ogc::coverage_request_system(url).or_else(given)
+    let given = ps(p, "coverageCrs")
+        .and_then(|c| c.strip_prefix("EPSG:")?.parse::<u32>().ok())
+        .and_then(rustgis_data::raster::Crs::from_epsg)
+        .filter(|c| !c.is_geographic());
+    let Some(asked) = rustgis_data::ogc::coverage_request_system(url) else { return given };
+    if let Some(given) = given.filter(|g| *g != asked) {
+        s.notify(
+            format!(
+                "the coverage's address asks for it in {}, so its answer is read in that system, not in coverageCrs {}",
+                asked.label(),
+                given.label()
+            ),
+            false,
+        );
+    }
+    Some(asked)
 }
 
 /// Adds a file's contents (an upload, a download) as its name's extension says. A PDF's page is
