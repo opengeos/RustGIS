@@ -3532,8 +3532,13 @@ fn layout_groups(app: &mut RustGisApp, ui: &mut Ui) {
                 if others.is_empty() {
                     ui.label(egui::RichText::new(tl!("Add a second map frame first")).weak());
                 }
+                let outlined = frame.and_then(|f| layout.element(f)).map(|e| e.kind.extent_indicators()).unwrap_or_default();
                 for (id, name) in &others {
-                    if ui.button(format!("{name} ({id})")).clicked() {
+                    let label = format!("{name} ({id})");
+                    if outlined.iter().any(|i| i.of == *id) {
+                        // Ticked, and changed or removed in the Format pane.
+                        ui.add_enabled(false, egui::Checkbox::new(&mut true, label));
+                    } else if ui.button(label).clicked() {
                         add(app, json!({"kind": "extentIndicator", "of": id}));
                         ui.close();
                     }

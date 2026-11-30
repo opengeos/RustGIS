@@ -172,6 +172,9 @@ mod layout_publication_locators;
 #[path = "tests/layout_publication_crs.rs"]
 mod layout_publication_crs;
 
+#[path = "tests/layout_extents.rs"]
+mod layout_extents;
+
 #[path = "tests/sde_connections.rs"]
 mod sde_connections;
 

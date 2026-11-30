@@ -1103,6 +1103,7 @@ pub(in crate::cmd::layout) fn publication(s: &mut Session, p: &Value) -> CmdResu
             extent_of: None,
             extent_color: rustgis_map::layout::INDICATOR_COLOR,
             extent_width: rustgis_map::layout::INDICATOR_WIDTH,
+            more_extents: Vec::new(),
             border_color: rustgis_map::layout::FRAME_BORDER_COLOR,
             // A map that runs to the page's edges has no border.
             border_width: if edge { 0.0 } else { rustgis_map::layout::FRAME_BORDER_WIDTH },
@@ -1976,6 +1977,7 @@ pub(in crate::cmd::layout) fn publication(s: &mut Session, p: &Value) -> CmdResu
                     extent_of: Some(target),
                     extent_color: rustgis_map::layout::INDICATOR_COLOR,
                     extent_width: rustgis_map::layout::INDICATOR_WIDTH,
+                    more_extents: Vec::new(),
                     border_color: rustgis_map::layout::FRAME_BORDER_COLOR,
                     border_width: rustgis_map::layout::FRAME_BORDER_WIDTH,
                     bearing: 0.0,
