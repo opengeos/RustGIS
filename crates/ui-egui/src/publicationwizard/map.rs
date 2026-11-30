@@ -171,10 +171,20 @@ fn converted(map: &rustgis_engine::map::Map, held: &Coords) -> Option<(Coords, V
             }
         }
     }
-    // An area over ±180° is narrow around its centre, and cut there as a view over it is. One
-    // around a pole is wide both ways: it keeps every longitude.
-    if !around.is_empty() && around.width() < 180.0 {
-        got = around;
+    // A pole the rectangle holds, as `layout.publication` tells it (the engine's `size_in_degrees`).
+    let holds = |c: Coord| c.x >= w && c.x <= e && c.y >= s && c.y <= n;
+    let pole = middle.and_then(|m| {
+        [90.0, -90.0].into_iter().find(|lat| from.as_ref().and_then(|f| f.forward_checked(Coord::new(m.x, *lat))).is_some_and(holds))
+    });
+    match pole {
+        // Around a pole it takes every longitude and the pole, whichever of them the grid lands on.
+        Some(lat) => {
+            got.expand(Coord::new(-180.0, lat));
+            got.expand(Coord::new(180.0, lat));
+        }
+        // Else it is the box around its centre, cut at ±180° where it crosses, as a view over it is.
+        None if !around.is_empty() => got = around,
+        None => {}
     }
     let mut lost = Vec::new();
     if left_out {
@@ -1229,6 +1239,22 @@ mod tests {
         let (w, height) = h.state().session.view_size;
         let view = h.state().session.map().camera.extent(w, height);
         assert_eq!(got.sides, [view.min_x.floor(), view.min_y.floor(), view.max_x.ceil(), view.max_y.ceil()]);
+    }
+
+    /// An area around a pole keeps every longitude and the pole itself in degrees, whether the
+    /// grid over it lands on them or not, and loses nothing to be said.
+    #[test]
+    fn an_area_around_a_pole_keeps_the_pole_in_degrees() {
+        const SOUTH: &str = "EPSG:3031";
+        for sides in [[-1_000_000.0, -1_000_000.0, 1_000_000.0, 1_000_000.0], [-300_000.0, -310_000.0, 1_700_000.0, 1_690_000.0]] {
+            let mut h = holding(SOUTH, typed(sides, SOUTH));
+            let before = h.state().session.notice_mark();
+            change(&mut h, "mercator");
+            let [w, s, e, n] = draft(&h).coords.as_ref().unwrap().sides;
+            assert_eq!([w, s, e], [-180.0, -90.0, 180.0], "{sides:?}");
+            assert!(n > -90.0 && n < -60.0, "{sides:?}: {n}");
+            assert_eq!(h.state().session.notice_mark(), before, "{sides:?}");
+        }
     }
 
     /// What a conversion loses of the area typed is said, once: all of it, where no place of it is
