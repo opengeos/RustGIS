@@ -899,10 +899,6 @@ impl FeatureSource for Fetching {
         self.0.reads_own_box()
     }
 
-    fn visits_own_box(&self) -> bool {
-        self.0.visits_own_box()
-    }
-
     fn lost_to_crs(&self) -> bool {
         self.0.lost_to_crs()
     }

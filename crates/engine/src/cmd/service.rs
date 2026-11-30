@@ -696,7 +696,8 @@ pub(crate) fn add_service_layer(
         Some(lonlat) => {
             // Its status only: the error's text may hold the address.
             let why = match &first {
-                Err(e) => refusal_status(e).map_or_else(|| "an error".to_string(), |status| format!("HTTP {status}")),
+                // Only a refusal reaches here (`refused`), so it has a status.
+                Err(e) => format!("HTTP {}", refusal_status(e).unwrap_or_default()),
                 Ok(_) => "an exception report".into(),
             };
             // Failing too, both are said.
