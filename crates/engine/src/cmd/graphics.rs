@@ -130,16 +130,19 @@ fn points(p: &Value, plane: &Plane) -> Result<(Vec<Coord>, usize), String> {
 }
 
 /// Says that `n` points of a graphic (those given, or of the ring or curve built through them)
-/// were placed at 85°, where Web Mercator stops.
-fn say_clamped(s: &mut Session, n: usize) {
-    if n > 0 {
-        s.notify(
-            format!(
-                "{n} point(s) of the graphic past 85° latitude were placed at 85°: built in Web Mercator, which can't show a pole (\"frame\": \"view\" keeps them where given on a map that shows one)"
-            ),
-            false,
-        );
+/// were placed at 85°: built in Web Mercator (the default plane), which can't show a pole, or on a
+/// view of a map that stops there ([`Plane::lat_max`]).
+fn say_clamped(s: &mut Session, n: usize, plane: &Plane) {
+    if n == 0 {
+        return;
     }
+    let why = match plane {
+        Plane::Mercator => {
+            "built in Web Mercator, which can't show a pole (\"frame\": \"view\" keeps them where given on a map that shows one)"
+        }
+        Plane::View { .. } => "built on the map's view, which stops there",
+    };
+    s.notify(format!("{n} point(s) of the graphic past 85° latitude were placed at 85°: {why}"), false);
 }
 
 fn need(pts: &[Coord], n: usize, shape: &str) -> Result<(), String> {
@@ -576,7 +579,7 @@ fn add(s: &mut Session, p: &Value) -> CmdResult {
         }
     }
     l.touch_geometry();
-    say_clamped(s, clamped);
+    say_clamped(s, clamped, &plane);
     Ok(json!({"layer": id, "row": row, "shape": shape}))
 }
 
@@ -613,11 +616,11 @@ fn edit(s: &mut Session, p: &Value) -> CmdResult {
             // As the map shows it: a point at 88° on a polar map stays there.
             let plane = Plane::view(s);
             let (pts, clamped) = points(p, &plane)?;
-            Some((geometry(&kind, pts, &plane)?, clamped))
+            Some((geometry(&kind, pts, &plane)?, clamped, plane))
         }
         None => None,
     };
-    if let Some((g, clamped)) = placed {
+    if let Some((g, clamped, plane)) = placed {
         let held = super::design::held_places(s, id, &[], &[&g]);
         let l = s.map_mut().layer_mut(id).ok_or("no such layer")?;
         // Placed in longitude/latitude, written in the layer's own coordinates.
@@ -626,7 +629,7 @@ fn edit(s: &mut Session, p: &Value) -> CmdResult {
             ft.geometry = Some(g);
         }
         l.touch_geometry();
-        say_clamped(s, clamped);
+        say_clamped(s, clamped, &plane);
         // A null is no style, as `restyle` reads it: placed with only nulls, it is just placed.
         let styled = ["text", "fill", "outline", "width", "size", "fontSize", "bold", "italic", "align", "letterSpacing"]
             .iter()

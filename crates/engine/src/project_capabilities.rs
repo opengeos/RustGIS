@@ -343,9 +343,12 @@ fn may_hide_a_key(text: &str) -> bool {
     false
 }
 
-/// Whether saved JSON text holds a Unique Values renderer that keeps its class order.
+/// Whether saved JSON text holds a Unique Values renderer that keeps its class order. Parsed when
+/// the key shows, may be hidden ([`may_hide_a_key`]), or a saved step's base64 `data` may hold it
+/// (a `data` key, written plain or inside a string's JSON).
 fn text_keeps_class_order(text: &str) -> bool {
-    (text.contains("keep_order") || may_hide_a_key(text)) && serde_json::from_str::<Value>(text).is_ok_and(|v| holds_kept_class_order(&v))
+    (text.contains("keep_order") || may_hide_a_key(text) || text.contains("data\"") || text.contains("data\\\""))
+        && serde_json::from_str::<Value>(text).is_ok_and(|v| holds_kept_class_order(&v))
 }
 
 /// A saved `labels.placement` that has a class remove duplicates, read as the command reads it
@@ -2207,6 +2210,26 @@ mod tests {
         assert!(may_hide_a_key(r#"{"a":"\\\u006b"}"#), "an escaped backslash, then an escape");
         assert!(!may_hide_a_key(r#"{"path":"C:\\Users\\me\\unique.rgis","say":"\"quoted\""}"#));
         assert!(!may_hide_a_key("{}"));
+    }
+
+    /// A project text whose saved step adds a kept-order style from base64 `data`, with no
+    /// `keep_order` written out and only a Windows path's backslashes, still requires it (#3433
+    /// review): the pre-filter lets a `data` key through to the parse.
+    #[test]
+    fn a_step_adding_a_kept_order_style_by_data_requires_it_without_the_key_written() {
+        use base64::Engine;
+        let data = base64::engine::general_purpose::STANDARD.encode(kept_order_style());
+        let step = json!({"title": "C:\\styles", "command": "style.add", "params": {"data": data}});
+        let text = json!({"tasks": [{"name": "Add", "steps": [step]}]}).to_string();
+        assert!(!text.contains("keep_order") && !may_hide_a_key(&text), "{text}");
+        let needs = |text: &str| model_capabilities(&[ModelStep { tool: "project.openText".into(), params: json!({"text": text}) }], None);
+        assert_eq!(needs(&text), ["unique-keep-order"]);
+        // Nested as a string inside another project's step, its `data` key is escaped.
+        let outer =
+            json!({"tasks": [{"name": "Open", "steps": [{"title": "Open", "command": "project.openText", "params": {"text": text}}]}]})
+                .to_string();
+        assert!(!outer.contains("keep_order"), "{outer}");
+        assert_eq!(needs(&outer), ["unique-keep-order"]);
     }
 
     /// So does a saved `style.import`, `layer.addLayerFile`, `map.import` or `project.openText`

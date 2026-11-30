@@ -802,6 +802,7 @@ pub(in crate::cmd::layout) fn add_element(s: &mut Session, p: &Value) -> CmdResu
     }
     say_held(s, "Add Element", held);
     say_name_ignored(s, p, kind);
+    say_frame_ignored(s, p, kind);
     let mut out = json!({"element": id});
     if let Some(w) = warning {
         out["warning"] = json!(w);
@@ -858,6 +859,15 @@ pub(in crate::cmd::layout) fn border_style(p: &Value, kind: &ElementKind) -> Res
 fn say_name_ignored(s: &mut Session, p: &Value, kind: &str) {
     if gives(p, "name") {
         s.notify(format!("Add Element ignores \"name\" for a {kind}: only a section takes one (layout.update names an element)"), false);
+    }
+}
+
+/// Says a `frame` given a kind with no frame to read it for is ignored: taken rather than refused,
+/// as every release before took it with every kind (the ribbon sent one, and recorded steps may
+/// still), but not passed over without a word.
+fn say_frame_ignored(s: &mut Session, p: &Value, kind: &str) {
+    if gives(p, "frame") && !add_element_reads_frame(kind) {
+        s.notify(format!("Add Element ignores \"frame\" for a {kind}: it isn't drawn from a map frame"), false);
     }
 }
 
@@ -1026,14 +1036,15 @@ pub(in crate::cmd::layout) const ADD_GRID_KEYS: &[&str] = &[
 
 /// Keys `layout.addElement` takes of any kind though a kind may not read them, so its error does not
 /// list them: `name`, which a kind that isn't a section says it ignores (`say_name_ignored`) rather
-/// than refuses. A `frame` given to a kind with no frame to read it for (a text, picture,
-/// rectangle, ellipse, circle, line or arrow) is refused as any unread key is; the ribbon sends it
-/// only to the kinds that read it ([`add_element_reads_frame`]).
-const ADD_ACCEPTED_KEYS: &[&str] = &["name"];
+/// than refuses, and `frame`, which a text, picture, rectangle, ellipse, circle, line or arrow has
+/// no frame to read for: it says so (`say_frame_ignored`), as steps recorded when the ribbon sent
+/// it with every kind still give it. The ribbon now sends it only to the kinds that read it
+/// ([`add_element_reads_frame`]).
+const ADD_ACCEPTED_KEYS: &[&str] = &["frame", "name"];
 
 /// Whether `layout.addElement` reads a `frame` for an element of `kind`: a north arrow, scale bar,
-/// legend, colorbar, table, chart, grid, extent indicator, section or profile does, the others
-/// refuse one.
+/// legend, colorbar, table, chart, grid, extent indicator, section or profile does; the others
+/// ignore one, and say so.
 pub fn add_element_reads_frame(kind: &str) -> bool {
     added_keys(kind).is_none_or(|(_, keys)| keys.contains(&"frame"))
 }
@@ -1560,16 +1571,16 @@ mod tests {
             s.run("layout.addElement", &p).unwrap_or_else(|e| panic!("{kind}: {e}"));
         }
 
-        // A frame given a kind that has none to read it for is refused, naming the key.
+        // A frame given a kind that has none to read it for (as steps recorded from the ribbon
+        // give it) is taken and said to be ignored; one given a kind that reads it says nothing.
         for (kind, base, _) in added_kinds() {
-            if super::add_element_reads_frame(kind) {
-                continue;
-            }
             let mut p = base;
             p["kind"] = json!(kind);
             p["frame"] = json!(frame);
-            let err = s.run("layout.addElement", &p).unwrap_err();
-            assert!(err.contains("takes no \"frame\""), "{kind}: {err}");
+            let mark = s.notice_mark();
+            s.run("layout.addElement", &p).unwrap_or_else(|e| panic!("{kind}: {e}"));
+            let ignored = s.notices_since(mark).iter().any(|n| n.text.contains("ignores \"frame\""));
+            assert_eq!(ignored, !super::add_element_reads_frame(kind), "{kind}");
         }
         for kind in ["northArrow", "scaleBar", "legend", "colorbar", "table", "chart", "grid", "extentIndicator", "section", "profile"] {
             assert!(super::add_element_reads_frame(kind), "{kind}");

@@ -457,9 +457,8 @@ fn text_document<T: DeserializeOwned + Serialize + Durable>(text: &str, depth: u
     })
 }
 
-/// A task document is cleaned through the typed task, as it always was (a key the task doesn't
-/// have is not kept when a step is rewritten), and then `format` and `requires` are put back from
-/// the document: `task.import`
+/// A task document is cleaned through the typed task, as it always was, and then `format`,
+/// `requires` and the keys the task doesn't have are put back from the document: `task.import`
 /// reads them (it refuses a newer format and what `requires` lists that this RustGIS doesn't know),
 /// and the typed copy has neither. Neither is a place for a credential, so a document whose header
 /// holds one is withheld whole (`[parameters withheld]`, which no replay reads as a task), as a
@@ -472,29 +471,43 @@ fn task_document(text: &str, depth: usize) -> Result<(String, Report), String> {
         return Ok((WITHHELD.into(), report));
     }
     let (clean, report) = text_document::<crate::project::Task>(text, depth)?;
+    // Keys this RustGIS doesn't know (a newer one may have added them) are kept, written again or
+    // not, unless one of them holds a credential: then the document is withheld whole, as one
+    // whose header holds one is, since the typed task never looks there (a stray `token` beside
+    // the steps).
+    let typed =
+        serde_json::to_value(serde_json::from_str::<crate::project::Task>(text).map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;
+    let mut stray = Vec::new();
+    strays(&original, &typed, &header, &mut stray);
+    if stray.iter().any(suspicious) {
+        return Ok((WITHHELD.into(), Report { withheld: report.withheld.saturating_add(1), ..report }));
+    }
     if clean == text {
-        // Unchanged, it is kept byte for byte, keys this RustGIS doesn't know with it (a newer one
-        // may have added them), unless one of those holds a credential: then the document is
-        // withheld whole, as one whose header holds one is, since the typed task never looks
-        // there (a stray `token` beside the steps).
-        let typed = serde_json::to_value(serde_json::from_str::<crate::project::Task>(text).map_err(|e| e.to_string())?)
-            .map_err(|e| e.to_string())?;
-        let mut stray = Vec::new();
-        strays(&original, &typed, &header, &mut stray);
-        if stray.iter().any(suspicious) {
-            return Ok((WITHHELD.into(), Report { withheld: report.withheld.saturating_add(1), ..report }));
-        }
         return Ok((clean, report));
     }
     let mut rewritten: Value = serde_json::from_str(&clean).map_err(|e| e.to_string())?;
-    if let (Some(from), Some(to)) = (original.as_object(), rewritten.as_object_mut()) {
-        for key in header {
-            if let Some(value) = from.get(key) {
-                to.insert(key.into(), value.clone());
-            }
+    put_back_strays(&original, &typed, &mut rewritten);
+    Ok((rewritten.to_string(), report))
+}
+
+/// Puts the keys of task document `original` that its typed copy `typed` doesn't have, beside the
+/// steps and in each step, back into `rewritten` (the typed copy cleaned). Those are the only
+/// places they can be: a step's `params` is kept whole by the typed task, and cleaned there.
+fn put_back_strays(original: &Value, typed: &Value, rewritten: &mut Value) {
+    fn missing(from: &Value, typed: &Value, to: &mut Value) {
+        let (Some(from), Some(typed), Some(to)) = (from.as_object(), typed.as_object(), to.as_object_mut()) else { return };
+        for (k, v) in from.iter().filter(|(k, _)| !typed.contains_key(*k)) {
+            to.entry(k.clone()).or_insert_with(|| v.clone());
         }
     }
-    Ok((rewritten.to_string(), report))
+    missing(original, typed, rewritten);
+    let steps = |v: &Value| v.get("steps").and_then(Value::as_array).cloned().unwrap_or_default();
+    let (from, kinds) = (steps(original), steps(typed));
+    if let Some(to) = rewritten.get_mut("steps").and_then(Value::as_array_mut) {
+        for ((from, typed), to) in from.iter().zip(&kinds).zip(to.iter_mut()) {
+            missing(from, typed, to);
+        }
+    }
 }
 
 /// Each key of `original` that `typed` (its typed copy, serialized) doesn't have, at every depth
