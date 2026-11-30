@@ -490,11 +490,15 @@ fn task_document(text: &str, depth: usize) -> Result<(String, Report), String> {
     Ok((rewritten.to_string(), report))
 }
 
-/// Whether `v` or anything in it is [`suspicious`]: a secret-named key, an address or a PEM key,
-/// or a credential assignment (`token=…`) in any of its strings.
+/// Whether `v` or anything in it holds a credential: a secret-named key, an address or a PEM key
+/// ([`crate::sources::holds_secret`]), or a credential's name (`token=…`) anywhere in any of its
+/// strings, however long (unlike [`suspicious`], which reads a string's first 65,536 words).
 fn holds_credential(v: &Value) -> bool {
-    suspicious(v)
+    crate::sources::holds_secret(v)
         || match v {
+            Value::String(s) => s
+                .split(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '%')))
+                .any(|word| !word.is_empty() && rustgis_data::address::secret_key(word)),
             Value::Object(o) => o.values().any(holds_credential),
             Value::Array(a) => a.iter().any(holds_credential),
             _ => false,

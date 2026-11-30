@@ -203,7 +203,7 @@ fn a_drag_previews_and_adds_within_85_degrees_on_a_web_mercator_map_and_says_so(
     assert_eq!(outline, ring_of(&s, &r));
     assert!(outline.iter().all(|c| c.y <= 85.0) && outline.iter().any(|c| c.y == 85.0), "{outline:?}");
     let said: Vec<String> = s.notices_since(mark).iter().map(|n| n.text.clone()).collect();
-    assert!(said.iter().any(|t| t.contains("placed at 85°: built on the map's view, which stops there")), "{said:?}");
+    assert!(said.iter().any(|t| t.contains("placed at ±85°: built on the map's view, which stops there")), "{said:?}");
     let mark = s.notice_mark();
     let below = [Coord::new(0.0, 80.0), Coord::new(1.0, 84.5)];
     let outline = crate::cmd::graphics::dragged_outline(&s, "rectangle", &below).unwrap();
@@ -228,7 +228,7 @@ fn a_mercator_circle_whose_ring_reaches_past_85_degrees_is_kept_within_and_says_
     assert_eq!(
         said,
         [format!(
-            "{past} point(s) of the graphic past 85° latitude were placed at 85°: built in Web Mercator, which can't show a pole (\"frame\": \"view\" keeps them where given on a map that shows one)"
+            "{past} point(s) of the graphic beyond ±85° latitude were placed at ±85°: built in Web Mercator, which can't show a pole (\"frame\": \"view\" keeps them where given on a map that shows one)"
         )]
     );
     // Well below 85°: nothing moved, nothing said.

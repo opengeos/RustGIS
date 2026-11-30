@@ -328,20 +328,13 @@ fn command_adds_kept_class_order(id: &str, params: &Value) -> bool {
 
 /// Whether JSON text could hide a key from the text pre-filters below: only a `\uXXXX` escape
 /// can spell one of their keys' characters (letters, `_`, `{`, `:`) another way, as no short
-/// escape (`\"`, `\\`, `\/`, `\n`, …) gives one, and a key's own quotes are never escaped. A
-/// Windows path (`C:\\Users`: an escaped backslash, then `U`) or an escaped quote, which nearly
-/// every saved project holds, doesn't send it to a full parse.
+/// escape (`\"`, `\\`, `\/`, `\n`, …) gives one, and a key's own quotes are never escaped. Inside
+/// a string's JSON (a saved step's inline project) that escape's backslash is itself escaped, so
+/// any run of backslashes before the `u` counts, as long as four hex digits follow. A Windows path
+/// (`C:\\Users\\me`) or an escaped quote, which nearly every saved project holds, doesn't send it
+/// to a full parse.
 fn may_hide_a_key(text: &str) -> bool {
-    // A `u` after an odd run of backslashes is an escape's; after an even one, a letter.
-    let mut run = 0usize;
-    for b in text.bytes() {
-        match b {
-            b'\\' => run += 1,
-            b'u' if run % 2 == 1 => return true,
-            _ => run = 0,
-        }
-    }
-    false
+    text.match_indices("\\u").any(|(i, _)| text.get(i + 2..i + 6).is_some_and(|hex| hex.bytes().all(|b| b.is_ascii_hexdigit())))
 }
 
 /// Whether saved JSON text holds a Unique Values renderer that keeps its class order. Parsed when
@@ -355,7 +348,11 @@ fn text_keeps_class_order(text: &str) -> bool {
 /// Whether JSON text holds a `data` key, written plain (`"data"`) or inside a string's JSON at any
 /// depth (`\"data\"`, `\\\"data\\\"`, …): `data` and then a quote after any run of backslashes.
 fn names_data(text: &str) -> bool {
-    text.match_indices("data").any(|(i, _)| text.get(i + 4..).is_some_and(|rest| rest.trim_start_matches('\\').starts_with('"')))
+    // A key is quoted on both sides, so `metadata"` or `rawdata"` don't count.
+    text.match_indices("data").any(|(i, _)| {
+        text.get(..i).is_some_and(|before| before.ends_with('"'))
+            && text.get(i + 4..).is_some_and(|rest| rest.trim_start_matches('\\').starts_with('"'))
+    })
 }
 
 /// A saved `labels.placement` that has a class remove duplicates, read as the command reads it
@@ -2238,6 +2235,7 @@ mod tests {
         assert_eq!(needs(&hidden), ["unique-keep-order"]);
         assert!(may_hide_a_key(r#"{"a":"\u006b"}"#));
         assert!(may_hide_a_key(r#"{"a":"\\\u006b"}"#), "an escaped backslash, then an escape");
+        assert!(may_hide_a_key(r#"{"t":"{\\u006beep_order:true}"}"#), "an escape inside a string's JSON");
         assert!(!may_hide_a_key(r#"{"path":"C:\\Users\\me\\unique.rgis","say":"\"quoted\""}"#));
         assert!(!may_hide_a_key("{}"));
     }
@@ -2268,7 +2266,7 @@ mod tests {
         let deepest = open(&open(&outer));
         assert!(!deepest.contains("keep_order") && !deepest.contains("data\\\\\\\"") && names_data(&deepest), "{deepest}");
         assert_eq!(needs(&deepest), ["unique-keep-order"]);
-        assert!(names_data(r#"{"data":1}"#) && !names_data(r#"{"database":1,"metadata_x":2}"#));
+        assert!(names_data(r#"{"data":1}"#) && !names_data(r#"{"database":1,"metadata":2,"rawdata":3}"#));
     }
 
     /// So does a saved `style.import`, `layer.addLayerFile`, `map.import` or `project.openText`

@@ -130,7 +130,7 @@ fn points(p: &Value, plane: &Plane) -> Result<(Vec<Coord>, usize), String> {
 }
 
 /// Says that `n` points of a graphic (those given, or of the ring or curve built through them)
-/// were placed at 85°: built in Web Mercator (the default plane), which can't show a pole, or on a
+/// were placed at ±85°: built in Web Mercator (the default plane), which can't show a pole, or on a
 /// view of a map that stops there ([`Plane::lat_max`]).
 fn say_clamped(s: &mut Session, n: usize, plane: &Plane) {
     if n == 0 {
@@ -143,7 +143,7 @@ fn say_clamped(s: &mut Session, n: usize, plane: &Plane) {
         Plane::View { .. } => "built on the map's view, which stops there",
     };
     let m = plane.lat_max();
-    s.notify(format!("{n} point(s) of the graphic past {m}° latitude were placed at {m}°: {why}"), false);
+    s.notify(format!("{n} point(s) of the graphic beyond ±{m}° latitude were placed at ±{m}°: {why}"), false);
 }
 
 fn need(pts: &[Coord], n: usize, shape: &str) -> Result<(), String> {
