@@ -351,6 +351,9 @@ pub(in crate::cmd::layout) fn add_element(s: &mut Session, p: &Value) -> CmdResu
     if kind != "legend" && gives(p, "layerOrder") {
         return Err(ONLY_LEGEND_ORDER.into());
     }
+    if kind != "legend" && gives(p, "columnBreaks") {
+        return Err(ONLY_LEGEND_BREAKS.into());
+    }
     if kind != "legend" && p.get("columns").is_some_and(|v| !v.is_null()) {
         return Err(ONLY_LEGEND_COLUMNS.into());
     }
@@ -481,6 +484,7 @@ pub(in crate::cmd::layout) fn add_element(s: &mut Session, p: &Value) -> CmdResu
             let exclude = legend_exclude(s, l, frame, p)?.unwrap_or_default();
             let layer_order = legend_layer_order(s, l, frame, p)?.unwrap_or_default();
             let columns = legend_columns_param(p)?.unwrap_or(1);
+            let column_breaks = legend_column_breaks(s, l, frame, p)?.unwrap_or_default();
             let labels = match legend_labels(s, l, frame, p)? {
                 Some(given) => with_labels(&BTreeMap::new(), given)?,
                 None => BTreeMap::new(),
@@ -496,6 +500,7 @@ pub(in crate::cmd::layout) fn add_element(s: &mut Session, p: &Value) -> CmdResu
             let show_counts = legend_counts_param(p)?.map_or(FeatureCounts::Hidden, FeatureCounts::from_shown);
             let subtitle = legend_subtitle_param(p)?.unwrap_or_default();
             let sizes = legend_sizes_param(p)?.unwrap_or_default();
+            columns_set_by_breaks((&column_breaks, true), (columns, true), (fit, true))?;
             (
                 "Legend",
                 place(p, l, (pw - 70.0, 45.0, 60.0, 80.0))?,
@@ -507,6 +512,7 @@ pub(in crate::cmd::layout) fn add_element(s: &mut Session, p: &Value) -> CmdResu
                     show_no_data,
                     exclude,
                     layer_order,
+                    column_breaks,
                     columns,
                     labels,
                     color: ink,
@@ -818,6 +824,7 @@ pub(in crate::cmd::layout) fn add_element(s: &mut Session, p: &Value) -> CmdResu
     }
     say_held(s, "Add Element", held);
     say_name_ignored(s, p, kind);
+    say_frame_ignored(s, p, kind);
     let mut out = json!({"element": id});
     if let Some(w) = warning {
         out["warning"] = json!(w);
@@ -895,6 +902,15 @@ pub(in crate::cmd::layout) fn border_style(p: &Value, kind: &ElementKind) -> Res
 fn say_name_ignored(s: &mut Session, p: &Value, kind: &str) {
     if gives(p, "name") {
         s.notify(format!("Add Element ignores \"name\" for a {kind}: only a section takes one (layout.update names an element)"), false);
+    }
+}
+
+/// Says a `frame` given a kind with no frame to read it for is ignored: taken rather than refused,
+/// as every release before took it with every kind (the ribbon sent one, and recorded steps may
+/// still), but not passed over without a word.
+fn say_frame_ignored(s: &mut Session, p: &Value, kind: &str) {
+    if gives(p, "frame") && !add_element_reads_frame(kind) {
+        s.notify(format!("Add Element ignores \"frame\": {kind} isn't drawn from a map frame"), false);
     }
 }
 
@@ -1062,10 +1078,19 @@ pub(in crate::cmd::layout) const ADD_GRID_KEYS: &[&str] = &[
 ];
 
 /// Keys `layout.addElement` takes of any kind though a kind may not read them, so its error does not
-/// list them: `frame`, which the ribbon sends with every kind (a text, picture, rectangle, ellipse,
-/// circle, line or arrow has no frame to read it for, so it is dropped there still), and `name`,
-/// which a kind that isn't a section says it ignores (`say_name_ignored`) rather than refuses.
+/// list them: `name`, which a kind that isn't a section says it ignores (`say_name_ignored`) rather
+/// than refuses, and `frame`, which a text, picture, rectangle, ellipse, circle, line or arrow has
+/// no frame to read for: it says so (`say_frame_ignored`), as steps recorded when the ribbon sent
+/// it with every kind still give it. The ribbon now sends it only to the kinds that read it
+/// ([`add_element_reads_frame`]).
 const ADD_ACCEPTED_KEYS: &[&str] = &["frame", "name"];
+
+/// Whether `layout.addElement` reads a `frame` for an element of `kind`: a north arrow, scale bar,
+/// legend, colorbar, table, chart, grid, extent indicator, section or profile does; the others
+/// ignore one, and say so.
+pub fn add_element_reads_frame(kind: &str) -> bool {
+    added_keys(kind).is_none_or(|(_, keys)| keys.contains(&"frame"))
+}
 
 /// Keys read by `layout.addElement` for a north arrow (#3074).
 const ADD_NORTH_ARROW_KEYS: &[&str] = &["layout", "kind", "frame", "x", "y", "w", "h", "background", "style", "fill", "outline"];
@@ -1112,6 +1137,7 @@ const ADD_LEGEND_KEYS: &[&str] = &[
     "showNoData",
     "exclude",
     "layerOrder",
+    "columnBreaks",
     "columns",
     "labels",
     "classLabels",
@@ -1583,8 +1609,28 @@ mod tests {
             let mut p = base;
             p["kind"] = json!(kind);
             p["layout"] = json!(0);
-            p["frame"] = json!(frame);
+            if super::add_element_reads_frame(kind) {
+                p["frame"] = json!(frame);
+            }
             s.run("layout.addElement", &p).unwrap_or_else(|e| panic!("{kind}: {e}"));
+        }
+
+        // A frame given a kind that has none to read it for (as steps recorded from the ribbon
+        // give it) is taken and said to be ignored; one given a kind that reads it says nothing.
+        for (kind, base, _) in added_kinds() {
+            let mut p = base;
+            p["kind"] = json!(kind);
+            p["frame"] = json!(frame);
+            let mark = s.notice_mark();
+            s.run("layout.addElement", &p).unwrap_or_else(|e| panic!("{kind}: {e}"));
+            let ignored = s.notices_since(mark).iter().any(|n| n.text.contains("ignores \"frame\""));
+            assert_eq!(ignored, !super::add_element_reads_frame(kind), "{kind}");
+        }
+        for kind in ["northArrow", "scaleBar", "legend", "colorbar", "table", "chart", "grid", "extentIndicator", "section", "profile"] {
+            assert!(super::add_element_reads_frame(kind), "{kind}");
+        }
+        for kind in ["text", "dynamicText", "picture", "rectangle", "ellipse", "circle", "line", "arrow"] {
+            assert!(!super::add_element_reads_frame(kind), "{kind}");
         }
 
         // Null counts as not given.

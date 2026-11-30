@@ -839,16 +839,44 @@ fn add_bytes<const LIMIT: usize>(s: &mut Session, p: &Value) -> CmdResult {
     add_named_bytes(s, p, name, bytes, b(p, "zoom"))
 }
 
-/// The system a WCS coverage was asked for in, for an answer that doesn't say its own:
-/// `"coverageCrs"` (`service.coverage`'s, `EPSG:<code>`), else the one its GetCoverage address
-/// `url` names ([`coverage_request_system`](rustgis_data::ogc::coverage_request_system)).
-pub(crate) fn coverage_system(p: &Value, url: &str) -> Option<rustgis_data::raster::Crs> {
+/// The system a WCS coverage was asked for in, for an answer that doesn't say its own: the one
+/// its GetCoverage address `url` names ([`coverage_request_system`](rustgis_data::ogc::coverage_request_system)),
+/// which is what the server was asked for; when the address names no system, `"coverageCrs"`
+/// (`service.coverage`'s, `EPSG:<code>`). A `coverageCrs` the address overrules is said.
+pub(crate) fn coverage_system(s: &mut Session, p: &Value, url: &str) -> Option<rustgis_data::raster::Crs> {
     // Only `EPSG:<code>`: `Crs::parse` takes WKT and PROJ text too, and keeps a system for them.
     let given = ps(p, "coverageCrs")
         .and_then(|c| c.strip_prefix("EPSG:")?.parse::<u32>().ok())
         .and_then(rustgis_data::raster::Crs::from_epsg)
         .filter(|c| !c.is_geographic());
-    given.or_else(|| rustgis_data::ogc::coverage_request_system(url))
+    let Some(asked) = rustgis_data::ogc::coverage_request_system(url) else {
+        // An address naming another system (longitude/latitude, one RustGIS doesn't read) asked
+        // the server for that one: its answer isn't read in coverageCrs.
+        if rustgis_data::ogc::coverage_request_names_system(url) {
+            if let Some(given) = given {
+                s.notify(
+                    format!(
+                        "the coverage's address asks for it in another system than coverageCrs {}, so its answer isn't read in that one",
+                        given.label()
+                    ),
+                    false,
+                );
+            }
+            return None;
+        }
+        return given;
+    };
+    if let Some(given) = given.filter(|g| *g != asked) {
+        s.notify(
+            format!(
+                "the coverage's address asks for it in {}, so its answer is read in that system, not in coverageCrs {}",
+                asked.label(),
+                given.label()
+            ),
+            false,
+        );
+    }
+    Some(asked)
 }
 
 /// Adds a file's contents (an upload, a download) as its name's extension says. A PDF's page is
@@ -1174,6 +1202,43 @@ fn relief_aerial(v: Option<f64>) -> Result<f64, String> {
     match v {
         Some(v) if (0.0..=1.0).contains(&v) => Ok(v),
         _ => Err("\"aerial\" must be a number from 0 to 1, or null for none".into()),
+    }
+}
+
+/// A Shaded Relief's generalisation outside 0 to [`GENERALIZE_MAX`] in the layers `which` picks of
+/// the maps `range` (a file written by hand, #3434 review) set to the nearest `raster.symbology`
+/// takes, as it is drawn: past the widest, the widest; below 0 or not a number, none. Said, with
+/// the layers, their maps and how many, as a project opens, maps are imported, layer files are
+/// added and an offline area's map opens.
+pub(crate) fn say_generalize_out_of_range(s: &mut Session, range: std::ops::Range<usize>, which: impl Fn(&rustgis_map::Layer) -> bool) {
+    let mut set = Vec::new();
+    for m in s.project.maps.get_mut(range).unwrap_or_default() {
+        let map = m.name.clone();
+        for l in m.layers.iter_mut().filter(|l| which(l)) {
+            let name = l.name.clone();
+            if let Some(RasterRenderer::ShadedRelief { generalize, .. }) = l.raster.as_mut().map(|r| &mut r.style.renderer)
+                && !(0.0..=GENERALIZE_MAX).contains(generalize)
+            {
+                let to = if *generalize > GENERALIZE_MAX { GENERALIZE_MAX } else { 0.0 };
+                set.push(format!("{name} in {map} ({generalize} m, now {to} m)"));
+                *generalize = to;
+            }
+        }
+    }
+    match set.as_slice() {
+        [] => {}
+        [one] => s.notify(
+            format!("{one}: its Shaded Relief's generalisation was outside 0 to {GENERALIZE_MAX} m, so it is set to the nearest it can be"),
+            false,
+        ),
+        _ => s.notify(
+            format!(
+                "{} Shaded Reliefs had a generalisation outside 0 to {GENERALIZE_MAX} m, so each is set to the nearest it can be: {}",
+                set.len(),
+                set.join(", ")
+            ),
+            false,
+        ),
     }
 }
 

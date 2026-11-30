@@ -131,6 +131,7 @@ pub const CAPABILITIES: &[&str] = &[
     "layout-extent-indicators",
     "layout-extent-numbers",
     "layout-legend-order",
+    "layout-legend-column-breaks",
     "layout-picture-source",
     "layout-scale-bar-details",
     "label-guide",
