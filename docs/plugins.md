@@ -202,8 +202,9 @@ cargo build --release --target wasm32-unknown-unknown
   with ` › `: `1. Grid and isolines › Variograms` makes a **1. Grid and isolines** group with a
   **Variograms** group in it, up to eight levels counting **Plugins**. A tool with no toolbox sits
   in a group named after the plugin. Groups are sorted by their toolbox text as written in
-  `plugin.json`, with spaces at either end of a level trimmed and never translated, in whatever
-  order the tools come; empty levels are skipped. The order is by character code: ASCII capitals
+  `plugin.json`, with spaces at either end of a level trimmed, in whatever order the tools come
+  (a level shown translated, as command search shows it, still sorts by that text); empty levels
+  are skipped. The order is by character code: ASCII capitals
   come before lowercase letters, and accented or other non-ASCII letters after both. Numbered
   groups sort as text, so write the numbers with leading zeros (`01.`, `02.`, … `10.`) to keep
   their order.
