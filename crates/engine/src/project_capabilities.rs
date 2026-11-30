@@ -183,6 +183,7 @@ const COMMAND_CAPABILITIES: &[(&str, CommandCheck)] = &[
     ("layout-legend-subtitle", command_uses_legend_subtitle),
     ("layout-legend-nested-sizes", command_uses_legend_nested_sizes),
     ("layout-extent-indicators", command_uses_extent_indicators),
+    ("layout-extent-numbers", command_numbers_extents),
     ("layout-legend-order", command_uses_legend_order),
     ("layout-picture-source", command_uses_picture_source),
     ("layout-scale-bar-details", command_uses_scale_bar_details),
@@ -692,6 +693,23 @@ fn command_uses_extent_indicators(id: &str, params: &Value) -> bool {
 /// Whether a layout element is a map frame that outlines more than one other frame.
 fn extent_indicators_features(e: &rustgis_map::layout::Element) -> bool {
     e.kind.has_more_extents()
+}
+
+/// A layout command that numbers a frame's extent indicators (#3394): an older reader ignores
+/// `extentNumbers`, and a frame saved with it, drawing no numbers. `false` and `null` ask for what
+/// it draws.
+fn command_numbers_extents(id: &str, params: &Value) -> bool {
+    match id {
+        "layout.update" => params.get("extentNumbers") == Some(&Value::Bool(true)),
+        "layout.import" | "report.existingTemplate" => imported_layout_uses(params, &["\"extent_numbers\""], extent_numbers_features),
+        "script.run" => params.get("script").and_then(Value::as_str).is_some_and(|s| script_uses(s, command_numbers_extents)),
+        _ => false,
+    }
+}
+
+/// Whether a layout element is a map frame that numbers its extent indicators.
+fn extent_numbers_features(e: &rustgis_map::layout::Element) -> bool {
+    e.kind.numbers_extents()
 }
 
 /// A layout command that nests a legend's sizes (#3347): an older reader ignores `sizes`, and a
@@ -1715,6 +1733,7 @@ fn layout_capabilities(layouts: &[rustgis_map::layout::Layout]) -> Vec<&'static 
         (elements().any(legend_subtitle_features), "layout-legend-subtitle"),
         (elements().any(legend_nested_sizes_features), "layout-legend-nested-sizes"),
         (elements().any(extent_indicators_features), "layout-extent-indicators"),
+        (elements().any(extent_numbers_features), "layout-extent-numbers"),
         (elements().any(legend_orders_layers), "layout-legend-order"),
         (elements().any(pictures_with_files), "layout-picture-source"),
         (elements().any(bar_details), "layout-scale-bar-details"),
@@ -2115,6 +2134,7 @@ mod tests {
             (&["layout-legend-counts"], "layout.update", json!({"element": 1, "showCounts": true})),
             (&["layout-legend-nested-sizes"], "layout.update", json!({"element": 1, "sizes": "nested"})),
             (&["layout-extent-indicators"], "layout.addElement", json!({"kind": "extentIndicator", "frame": 1, "of": 2})),
+            (&["layout-extent-numbers"], "layout.update", json!({"element": 1, "extentNumbers": true})),
             (&["layout-legend-subtitle"], "layout.update", json!({"element": 1, "subtitle": "a"})),
             (&["layout-legend-order"], "layout.update", json!({"element": 1, "layerOrder": ["a"]})),
             (&["layout-picture-source"], "layout.update", json!({"element": 1, "path": "logo.png"})),

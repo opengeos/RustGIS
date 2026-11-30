@@ -570,3 +570,19 @@ pub(super) fn outline_lonlat(pm: &mut Canvas, map: &Map, view: &View, ring: &[Op
         pm.stroke_path(&p, &paint(color, 1.0), &Stroke { width: width * ppp, ..Stroke::default() }, Transform::identity(), None);
     }
 }
+
+/// Where a frame's map shows `c` (longitude, latitude), the middle of another frame, in pixels of
+/// its drawing: placed as [`outline_lonlat`] places that frame's outline, so on a map cut at its
+/// edge it falls with the piece holding it. `None` where the map can't show it.
+pub(super) fn place_lonlat(map: &Map, view: &View, c: Coord, from_globe: bool) -> Option<(f32, f32)> {
+    let (x, y) = if map.projection.is_globe() {
+        rustgis_map::globe::Globe::new(&view.camera, view.width, view.height).forward(c)
+    } else {
+        // As a ring of no length: the cut at a map's edge takes lines.
+        let placed = ring_on_flat(map, map.to_lonlat(view.camera.center), &[Some(c), Some(c)], from_globe);
+        let c = placed.into_iter().flatten().next()?;
+        map.to_map(c).and_then(|m| view.camera.try_to_screen(m, view.width, view.height))
+    }?;
+    let ppp = view.pixels_per_point as f32;
+    Some((x as f32 * ppp, y as f32 * ppp))
+}
