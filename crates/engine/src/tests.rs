@@ -28757,6 +28757,7 @@ fn wms_layers_with_time() {
     assert!(e.contains("no time to follow"), "{e}");
     let foreign = WMS.replace("https://maps.example.com/wms?", "https://fallback-b.invalid/wms?");
     service_logins::foreign_service_fallback_stays_anonymous("wms", url, "population", WMS, &foreign);
+    service_logins::explicit_anonymous_add_stays_unbound("wms", url, "population", WMS);
 }
 
 /// Identify asks a WMS layer what is at the point (GetFeatureInfo): the request from the

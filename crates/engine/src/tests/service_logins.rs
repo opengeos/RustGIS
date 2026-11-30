@@ -2410,6 +2410,23 @@ fn delayed_head_refusal_keeps_secrets_out_of_history_across_login_lifecycle() {
     }
 }
 
+/// A service layer added with `"anonymous": true` outside an anonymous scope comes out unbound and
+/// marked anonymous, though a login for its origin is active, now and after reopening.
+pub(super) fn explicit_anonymous_add_stays_unbound(kind: &str, source: &str, layer: &str, text: &str) {
+    let mut s = session(None);
+    let a = new(&mut s, json!({"kind":kind,"address":source,"auth":"header","keyName":"X-Key"}));
+    s.run("connection.login", &json!({"id":a,"apiKey":"RGSYNTH_explicit_anonymous"})).unwrap();
+    s.run("service.add", &json!({"url":source,"layer":layer,"text":text,"time":"default","anonymous":true})).unwrap();
+    for reopened in [false, true] {
+        if reopened {
+            let saved = s.project.saved_text(None).unwrap().0;
+            s.run("project.openText", &json!({"text":saved})).unwrap();
+        }
+        let tile = &s.map().tiles[0];
+        assert!(tile.anonymous && tile.connection.is_empty() && header(&tile.url).is_none(), "reopened {reopened}: {}", tile.url);
+    }
+}
+
 /// A foreign capability fallback cannot select a destination login now or after reopening.
 pub(super) fn foreign_service_fallback_stays_anonymous(kind: &str, source: &str, layer: &str, clean: &str, foreign: &str) {
     let mut results = Vec::new();
