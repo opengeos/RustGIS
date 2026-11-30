@@ -1651,6 +1651,23 @@ fn say_uncut(r: &mut ToolResult, tool: &str, ds: &Dataset, rows: &[usize], kept:
         (_, true) => r.messages.push(text),
         (_, false) => r.losses.push(rustgis_data::loss::LossMessage { code: rustgis_data::loss::LossCode::DroppedFeature, text }),
     }
+    say_broken(r, tool, ds, rows);
+}
+
+/// Says how many input lines have a coordinate that isn't finite: [`part`] breaks them there, without
+/// the segments that meet it.
+fn say_broken(r: &mut ToolResult, tool: &str, ds: &Dataset, rows: &[usize]) {
+    let broken = |g: &Geometry| matches!(g, Geometry::Line(parts) if parts.iter().flatten().any(|c| !c.is_finite()));
+    let n = rows.iter().filter(|&&r| ds.features.get(r).and_then(|f| f.geometry.as_ref()).is_some_and(broken)).count();
+    if n > 0 {
+        r.losses.push(rustgis_data::loss::LossMessage {
+            code: rustgis_data::loss::LossCode::DroppedGeometry,
+            text: format!(
+                "{tool}: {n} line feature(s) of '{}' have a coordinate that isn't a number; where they are cut, they are broken there",
+                ds.name
+            ),
+        });
+    }
 }
 
 /// The error when `tool`, whose output would be empty, left out every feature of `layer` it was
@@ -2518,6 +2535,7 @@ fn clip_on(inp: &dyn Inputs, p: &Json, threads: Option<usize>, cache_bytes: Opti
             ),
         });
     }
+    say_broken(&mut r, "Clip", ds, &input_rows);
     r.messages.extend(left.notes("Clip", &clip_ds.name));
     if slivers > 0 {
         r.messages.push(format!("Clip: {slivers} output feature(s) have less than one millionth of their input feature's area in the overlay plane; they may be slivers along the clip boundary (kept unchanged)"));
@@ -16033,6 +16051,16 @@ mod tests {
                 assert_eq!(rows(&masked), rows(&clean), "{id}");
                 assert!(said(&masked).iter().any(|m| m.contains("1 feature(s) of 'bad' left out")), "{id}: {:?}", said(&masked));
             }
+            // Dissolve has no refusal of latitudes past ±90°: it counts them.
+            for y in [f64::NAN, f64::INFINITY] {
+                let mut bad = sq(3.0, 0.0, 1.0);
+                if let Geometry::Polygon(parts) = &mut bad {
+                    parts[0][0][2].y = y;
+                }
+                let m = Map(HashMap::from([of("d", vec![sq(0.0, 0.0, 1.0), bad])]));
+                let r = crate::run("dissolve", &m, &serde_json::json!({"input": "d"})).unwrap();
+                assert!(said(&r).iter().any(|m| m.contains("1 feature(s) left out") && m.contains("isn't a number")), "{:?}", said(&r));
+            }
             let tabulate =
                 |zones: &str| crate::run("tabulateIntersection", &m, &serde_json::json!({"zones": zones, "classes": "b"})).unwrap();
             let no_polygon = |r: &ToolResult| said(r).iter().any(|m| m.contains("feature has no polygon and was left out"));
@@ -16049,6 +16077,20 @@ mod tests {
             let line = Geometry::Line(vec![vec![at(0.25, 0.5), at(0.5, 0.5), bad]]);
             let Some(Geometry::Line(parts)) = part(&line, &mask, true) else { panic!("a line") };
             assert!(parts.iter().flatten().all(|c| (c.y - 0.5).abs() < 1e-8 && c.x < 0.5 + 1e-8), "{parts:?}");
+        }
+        // Said by each tool that cuts lines, and not of a clean line.
+        for (id, other) in [("clip", "clip"), ("erase", "erase"), ("intersect", "overlay"), ("identity", "overlay"), ("split", "split")] {
+            let said = |end: f64| {
+                let mut lines = Dataset::new("lines", GeometryType::Polyline, vec![]);
+                lines.push(Some(Geometry::Line(vec![vec![at(0.25, 0.5), at(0.5, 0.5), at(0.75, end)]])), vec![]);
+                let mut masks = Dataset::new("masks", GeometryType::Polygon, vec![]);
+                masks.push(Some(sq(0.0, 0.0, 1.0)), vec![]);
+                let m = Map(HashMap::from([("lines".to_string(), lines), ("masks".to_string(), masks)]));
+                said(&crate::run(id, &m, &serde_json::json!({"input": "lines", other: "masks"})).unwrap())
+            };
+            let note = "1 line feature(s) of 'lines' have a coordinate that isn't a number";
+            assert!(said(f64::NAN).iter().any(|m| m.contains(note)), "{id}: {:?}", said(f64::NAN));
+            assert!(!said(0.5).iter().any(|m| m.contains("isn't a number")), "{id}: {:?}", said(0.5));
         }
     }
 

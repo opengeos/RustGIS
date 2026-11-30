@@ -77,12 +77,28 @@ thread_local! {
     static LOOKED_AT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
-/// One geometry from several: polygons are unioned, lines and points gathered.
+/// Why [`merge`] refuses these geometries, as it would lose one of them and the features merged are
+/// deleted: a polygon with a coordinate that isn't finite, or one too small or thin beside the others'
+/// extent for the union's grid to hold.
+pub fn merge_refusal(geoms: &[Geometry]) -> Option<&'static str> {
+    use geo::CoordsIter;
+    if geoms.iter().any(polygon_not_finite) {
+        return Some("one has a coordinate that isn't a number");
+    }
+    let polys: Vec<geo::MultiPolygon<f64>> = geoms.iter().filter_map(to_multipolygon).collect();
+    let step = rustgis_data::overlay::grid_step(polys.iter().flat_map(|m| m.coords_iter()).map(|c| (c.x, c.y)))?;
+    let parts = || polys.iter().flat_map(|m| &m.0);
+    let small = |p: &&geo::Polygon<f64>| p.bounding_rect().is_some_and(|b| b.width().min(b.height()) <= step);
+    let lost = parts().filter(small).any(|p| !rustgis_data::overlay::union_all([p]).0.is_empty());
+    lost.then_some("one is too small or thin beside the distance between them")
+}
+
+/// One geometry from several: polygons are unioned, lines and points gathered. None when it would lose
+/// one ([`merge_refusal`]).
 pub fn merge(geoms: &[Geometry]) -> Option<Geometry> {
     match geoms.first()? {
         Geometry::Polygon(_) => {
-            // Refused, not merged without a part: the features merged are deleted.
-            if geoms.iter().any(polygon_not_finite) {
+            if merge_refusal(geoms).is_some() {
                 return None;
             }
             let polys: Vec<geo::MultiPolygon<f64>> = geoms.iter().filter_map(to_multipolygon).collect();
@@ -1094,7 +1110,8 @@ fn less(of: &[(f64, f64)], holes: &[(f64, f64)]) -> Vec<(f64, f64)> {
 /// as everywhere else (#1033). Features of `by` the test at a pole had to leave out (a coordinate
 /// missing or infinite, or a million turns around) when the rest don't surround it, or might not
 /// have with them, are counted in `skipped`, each once at either pole, for the check to say its
-/// result there may be wrong. Each point is tested only against the polygons whose boxes may hold
+/// result there may be wrong; so are those with a coordinate missing or infinite when some point is
+/// found uncovered. Each point is tested only against the polygons whose boxes may hold
 /// it, through an index of them (#1252).
 pub fn not_covered(ds: &Dataset, rows: &[usize], by: &Dataset) -> Checked {
     let all: Vec<usize> = (0..by.features.len()).collect();
@@ -1106,6 +1123,11 @@ pub fn not_covered(ds: &Dataset, rows: &[usize], by: &Dataset) -> Checked {
     let (mut holds_north, mut holds_south): (Holds, Holds) = (None, None);
     let with_skipped = |c: Checked, north: &Holds, south: &Holds| {
         let mut left_out: Vec<usize> = north.iter().chain(south).flat_map(|(_, rows)| rows.iter().copied()).collect();
+        // A point found uncovered may lie in a polygon that can't be used.
+        if !c.errors.is_empty() {
+            let bad = |r: &usize| by.features.get(*r).and_then(|f| f.geometry.as_ref()).is_some_and(polygon_not_finite);
+            left_out.extend(all.iter().copied().filter(bad));
+        }
         left_out.sort_unstable();
         left_out.dedup();
         Checked { skipped: left_out.len(), ..c }
@@ -1148,6 +1170,22 @@ pub fn not_covered(ds: &Dataset, rows: &[usize], by: &Dataset) -> Checked {
 
 #[cfg(test)]
 mod tests {
+    /// Merge deletes the features it merges, so it refuses polygons its grid can't hold together, and
+    /// takes the same ones near each other, or one with no area to lose.
+    #[test]
+    fn merge_refuses_polygons_its_grid_would_lose() {
+        let _plane = crate::convert::install(crate::convert::run_plane_for(rustgis_data::raster::Crs::WebMercator));
+        let square = |x: f64, w: f64| {
+            let ring = [(x, 0.0), (x + w, 0.0), (x + w, w), (x, w), (x, 0.0)];
+            Geometry::Polygon(vec![vec![ring.iter().map(|&(x, y)| Coord::new(x, y)).collect()]])
+        };
+        assert!(merge(&[square(0.0, 100.0), square(1e16, 128.0)]).is_none());
+        assert!(
+            merge_refusal(&[square(0.0, 1e10), square(1e16, 1e9)]).is_none() && merge(&[square(0.0, 100.0), square(1e6, 100.0)]).is_some()
+        );
+        assert!(merge(&[square(0.0, 100.0), square(1e6, 0.0)]).is_some());
+    }
+
     /// A polygon with a coordinate that isn't finite: the checks skip it and count it, and Merge refuses
     /// it, as it deletes the features it merges.
     #[test]

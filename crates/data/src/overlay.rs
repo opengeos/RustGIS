@@ -82,7 +82,7 @@ impl Near {
     const AS_IS: Near = Near { origin: [0.0, 0.0], by: 1.0 };
 
     /// What the points need.
-    fn of<'a>(pts: impl Iterator<Item = &'a Point> + Clone) -> Near {
+    fn of(pts: impl Iterator<Item = Point> + Clone) -> Near {
         let largest = pts.clone().flatten().fold(0.0_f64, |m, v| m.max(v.abs()));
         if largest > 0.0 && largest < TOO_SMALL {
             return Near { by: LARGER, ..Near::AS_IS };
@@ -90,7 +90,7 @@ impl Near {
         if largest <= TOO_FAR {
             return Near::AS_IS;
         }
-        let origin = pts.clone().next().copied().unwrap_or_default();
+        let origin = pts.clone().next().unwrap_or_default();
         // A difference past the largest float is infinite, so past it too.
         let spread = pts.into_iter().any(|p| (p[0] - origin[0]).abs() > TOO_FAR || (p[1] - origin[1]).abs() > TOO_FAR);
         Near { origin, by: if spread { NEARER } else { 1.0 } }
@@ -169,7 +169,7 @@ fn adapter<'a>(pts: impl Iterator<Item = &'a Point> + Clone) -> Adapter {
 
 /// Runs `rule` on paths of finite coordinates.
 fn overlay(mut subject: Vec<Vec<Point>>, mut clip: Vec<Vec<Point>>, rule: OverlayRule, fill: FillRule) -> MultiPolygon<f64> {
-    let near = Near::of(points(&subject, &clip));
+    let near = Near::of(points(&subject, &clip).copied());
     near.bring(&mut subject);
     near.bring(&mut clip);
     let grid = adapter(points(&subject, &clip));
@@ -218,7 +218,7 @@ pub trait Overlay {
             .filter(|run| run.len() > 1)
             .map(|run| run.iter().map(|c| [c.x, c.y]).collect())
             .collect();
-        let near = Near::of(points(&shape, &strings));
+        let near = Near::of(points(&shape, &strings).copied());
         near.bring(&mut shape);
         near.bring(&mut strings);
         let grid = adapter(points(&shape, &strings));
@@ -277,8 +277,7 @@ where
     if all().all(|c| ordinary(c.x) && ordinary(c.y)) {
         return union_near(polys);
     }
-    let every: Vec<Point> = all().map(|c| [c.x, c.y]).collect();
-    let near = Near::of(every.iter());
+    let near = Near::of(all().map(|c| [c.x, c.y]));
     let moved: Vec<Polygon<f64>> = polys.map(|p| p.map_coords(|c| near.to([c.x, c.y]).into())).collect();
     union_near(moved.iter()).map_coords(|c| near.back([c.x, c.y]).into())
 }

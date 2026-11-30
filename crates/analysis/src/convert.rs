@@ -123,9 +123,10 @@ fn gc(c: Coord) -> GC<f64> {
 }
 
 /// Whether a geometry is a polygon with a coordinate that isn't finite, in its own coordinates or in
-/// the run's plane. Its own are asked first: an infinite latitude is a pole once in the plane.
+/// the run's plane. Its own are asked first: an infinite latitude is a pole once in the plane, where only a longitude
+/// far past any on the globe stops being finite.
 pub fn polygon_not_finite(g: &Geometry) -> bool {
-    matches!(g, Geometry::Polygon(polys) if polys.iter().flatten().flatten().any(|&c| !c.is_finite() || !to_plane(c).is_finite()))
+    matches!(g, Geometry::Polygon(polys) if polys.iter().flatten().flatten().any(|&c| !c.is_finite() || (c.x.abs() > 1e290 && !to_plane(c).is_finite())))
 }
 
 fn back(c: &GC<f64>) -> Coord {
