@@ -489,6 +489,9 @@ fn oversized_items_and_unread_pictures_are_counted() {
     let mut report = Report::default();
     read(qgs, &mut report);
     assert!(report.notes.iter().all(|n| !n.text.contains("s3cret") && !n.text.contains("cdn.")), "{:?}", report.notes);
+    // A folder whose name holds a `?` or `#` is never named either.
+    assert_eq!(layout::picture_named("/home/bob?x/logo.png"), "logo.png");
+    assert_eq!(layout::picture_named(r"C:\Users\bob#1\logo.png?k=1"), "logo.png");
 }
 
 /// Notes merged into a report past its cap count every occurrence in its closing note.
@@ -608,7 +611,24 @@ fn written_out_titles_are_bounded_over_the_import() {
         .sum();
     assert!(kept <= 4 << 20, "{kept}");
     // 838 labels of 5,000 bytes fit in 4 MiB; the other 162 are left without it.
-    assert!(said(&report, "past the 4 MiB of it an import writes out, left without it (162)"), "{:?}", report.notes);
+    assert!(said(&report, "past the 4 MiB of titles and layout names an import writes out, left without it (162)"), "{:?}", report.notes);
+    // A layout's name printed in each label is bounded the same way.
+    let name = "N".repeat(4999);
+    let labels: String =
+        (0..500).map(|_| r#"<LayoutItem type="65641" labelText="[% @layout_name %]" position="1,1,mm" size="5,5,mm"/>"#).collect();
+    let layouts: String = (0..2).map(|i| format!(r#"<Layout name="{name}{i}">{labels}</Layout>"#)).collect();
+    let mut report = Report::default();
+    let p = read(&format!("<qgis><Layouts>{layouts}</Layouts></qgis>"), &mut report);
+    let kept: usize = p
+        .layouts
+        .iter()
+        .flat_map(|l| &l.layout.elements)
+        .map(|e| if let ElementKind::Text { text, .. } = &e.kind { text.len() } else { 0 })
+        .sum();
+    assert!(kept <= 4 << 20, "{kept}");
+    // 5,000 bytes a label: 838 fit in 4 MiB, 162 are left out.
+    let note = "layout names past the 4 MiB of titles and layout names an import writes out, left out of their labels (162)";
+    assert!(said(&report, note), "{:?}", report.notes);
 }
 
 /// A polygon cut at 200 vertices is left open, so a full layout counts the 199 edges it would
@@ -625,6 +645,11 @@ fn a_full_layout_counts_the_edges_a_polygon_would_draw() {
         read(&format!(r#"<qgis><Layouts><Layout name="F">{full}{polygon}</Layout></Layouts></qgis>"#), &mut report);
         assert!(said(&report, &format!("elements past the 500 a layout keeps ({edges})")), "{n}: {:?}", report.notes);
     }
+    // A polygon of one point repeated draws nothing, so a full layout leaves nothing out for it.
+    let polygon = r#"<LayoutItem type="65644" zValue="2" position="1,1,mm" size="10,1,mm"><nodes><node x="1" y="1"/><node x="1" y="1"/><node x="1" y="1"/></nodes></LayoutItem>"#;
+    let mut report = Report::default();
+    read(&format!(r#"<qgis><Layouts><Layout name="F">{full}{polygon}</Layout></Layouts></qgis>"#), &mut report);
+    assert!(!said(&report, "elements past the 500"), "{:?}", report.notes);
 }
 
 /// A line's arrowheads go on its first and last edges drawn, past a repeated vertex at either end.
@@ -642,8 +667,8 @@ fn arrowheads_go_on_the_edges_drawn() {
     assert_eq!(heads, vec![LineHead::Both]);
 }
 
-/// A picture fitted at a corner of its box (QGIS's zoom mode) is drawn centred, said; one fitted
-/// at its centre is not.
+/// A picture fitted at a corner of its box (QGIS's zoom mode) is drawn centred, noted with it;
+/// one fitted at its centre is not.
 #[test]
 fn a_pictures_anchor_is_said() {
     for (anchor, noted) in [("0", true), ("4", false)] {
@@ -651,13 +676,10 @@ fn a_pictures_anchor_is_said() {
             r#"<qgis><Layouts><Layout name="P"><LayoutItem type="65640" file="logo.png" resizeMode="0" anchorPoint="{anchor}" position="1,1,mm" size="40,40,mm"/></Layout></Layouts></qgis>"#
         );
         let mut report = Report::default();
-        read(&qgs, &mut report);
-        assert_eq!(
-            said(&report, "pictures fitted at a corner or side of their box, drawn centred in it (1)"),
-            noted,
-            "{anchor}: {:?}",
-            report.notes
-        );
+        let p = read(&qgs, &mut report);
+        // Said by the engine once the picture reads (one that doesn't is left out, so isn't).
+        let notes = &p.layouts[0].pictures[0].notes;
+        assert_eq!(notes.contains(&"pictures fitted at a corner or side of their box, drawn centred in it"), noted, "{anchor}: {notes:?}");
     }
 }
 

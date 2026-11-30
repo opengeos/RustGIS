@@ -32,8 +32,8 @@ const MAX_ELEMENT_NAME: usize = 100;
 const MAX_SIDE: f64 = 5000.0;
 /// The most vertices of a line or polygon item read, each edge a line.
 const MAX_NODES: usize = 200;
-/// The most of the project's title written out into labels over an import, in bytes: past it, a
-/// label on a page without a map is left without it, said.
+/// The most of the project's title and layouts' names written out into labels over an import, in
+/// bytes: past it, a label is left without them, said.
 const MAX_TITLE_TEXT: usize = 4 << 20;
 
 /// A QGIS layout's page, as a RustGIS layout, with what the engine finishes: its map frames'
@@ -64,6 +64,9 @@ pub struct LayoutPicture {
     pub element: u32,
     /// The image: a file resolved from the project's folder, or `base64:…`.
     pub source: String,
+    /// What it comes in as otherwise than QGIS draws it, as notes say it (`turned pictures, drawn
+    /// upright`): said by the engine once the picture comes in, as one that doesn't read is left out.
+    pub notes: Vec<&'static str>,
 }
 
 /// What the layouts held that their RustGIS layouts don't carry over, counted over them all.
@@ -97,8 +100,6 @@ pub(super) struct Tally {
     bad_picture: Vec<String>,
     bad_pictures: usize,
     oversized: usize,
-    picture_fits: usize,
-    picture_turned: usize,
     polygon_fills: usize,
     joined_lines: usize,
     unplaced: usize,
@@ -137,15 +138,14 @@ pub(super) struct Tally {
     /// Pages past the [`MAX_LAYOUTS`] layouts an import makes, and QGIS layouts with none left.
     pages_past: usize,
     layouts_past: usize,
-    /// The bytes of the project's title written out into labels, and the labels left without it
-    /// past [`MAX_TITLE_TEXT`].
+    /// The bytes of the project's title and layouts' names written out into labels, and the
+    /// labels left without the title, and the names left out, past [`MAX_TITLE_TEXT`].
     title_bytes: usize,
     titles_left: usize,
+    names_left: usize,
     /// The length of the project's title as a label writes it, in bytes: what reading a label's
     /// expressions counts for each of its title's on a page without a map.
     pub(super) title_len: usize,
-    /// Pictures fitted in their box anchored at a corner or side, drawn centred.
-    picture_anchors: usize,
 }
 
 /// `text` written into a label as it reads: its braces as parentheses, as a brace starts one of
@@ -547,16 +547,32 @@ fn read_item(
         SHAPE => shape_item(item, &place, id, fade, target, tally),
         _ => line_item(item, kind, &place, id, fade, target, tally),
     }
-    // Counted for what came in.
+    // Counted for what came in: a picture's said by the engine once its image reads.
     let added = target.layout.elements.len() > first;
-    tally.cut_names += usize::from(added && id_cut);
-    tally.pixels += usize::from(added && item.attribute("position").is_some_and(|p| p.ends_with(",px")));
+    let pixels = item.attribute("position").is_some_and(|p| p.ends_with(",px"));
     // A layout's elements are at most 5 m a side: a larger one is cut to it.
-    tally.oversized += usize::from(added && (place.w > MAX_SIDE || place.h > MAX_SIDE));
-    tally.blended += usize::from(added && blended);
-    tally.data_defined += usize::from(added && data_defined);
-    tally.translucent += usize::from(added && opacity < 1.0 && matches!(kind, MAP | PICTURE));
-    tally.not_exported += usize::from(added && shown && !exported);
+    let oversized = place.w > MAX_SIDE || place.h > MAX_SIDE;
+    let counts = [
+        (id_cut, &mut tally.cut_names, "pictures' ids longer than 100 characters, cut to fit"),
+        (pixels, &mut tally.pixels, "picture positions in pixels, read at the layout's print resolution"),
+        (oversized, &mut tally.oversized, "pictures larger than 5 m a side, cut to it"),
+        (blended, &mut tally.blended, "pictures' blending modes, drawn normally"),
+        (data_defined, &mut tally.data_defined, "pictures with settings set by expressions, drawn as set"),
+        (opacity < 1.0 && matches!(kind, MAP | PICTURE), &mut tally.translucent, "translucent pictures, drawn opaque"),
+        (shown && !exported, &mut tally.not_exported, "pictures left out of exports, kept hidden"),
+    ];
+    for (set, count, picture_note) in counts {
+        if !(added && set) {
+            continue;
+        }
+        if kind == PICTURE {
+            if let Some(p) = target.pictures.last_mut() {
+                p.notes.push(picture_note);
+            }
+        } else {
+            *count += 1;
+        }
+    }
     // A hidden item, and one QGIS leaves out of its exports, is kept hidden.
     let locked = item.attribute("positionLock") == Some("true");
     for e in target.layout.elements.iter_mut().skip(first) {
@@ -571,8 +587,10 @@ fn elements_needed(item: Node, kind: &str) -> usize {
     match kind {
         // The edges `line_item` would draw: of the vertices it reads, closed as it closes them.
         POLYLINE | POLYGON => {
+            // One whose vertices don't read counts as the one item left out; one of a single point
+            // repeated draws nothing, so leaves nothing out.
             let (points, _) = outline(item, kind);
-            points.windows(2).filter(|w| drawn(w[0], w[1])).count().max(1)
+            if points.len() < 2 { 1 } else { points.windows(2).filter(|w| drawn(w[0], w[1])).count() }
         }
         SHAPE if item.attribute("shapeType") == Some("2") => 3,
         LABEL => {
@@ -855,8 +873,15 @@ pub(super) fn tokens(text: &str, tally: &mut Tally, (page, pages): (usize, usize
             "@layout_page" => Some(if pages > 1 { number.as_str() } else { "{page}" }),
             "@layout_numpages" => Some(if pages > 1 { count.as_str() } else { "{pages}" }),
             "@layout_name" => {
-                tally.braces += usize::from(name != layout);
-                Some(name.as_str())
+                // Written out within what an import writes of names and titles; past it, left out.
+                if tally.title_bytes.saturating_add(name.len()) > MAX_TITLE_TEXT {
+                    tally.names_left += 1;
+                    Some("")
+                } else {
+                    tally.title_bytes += name.len();
+                    tally.braces += usize::from(name != layout);
+                    Some(name.as_str())
+                }
             }
             "@atlas_pagename" => Some("{pageName}"),
             "@map_scale" => {
@@ -950,18 +975,19 @@ fn picture_item(
         tally.over += 1;
         return;
     }
+    let mut notes = Vec::new();
     if place.turn.rem_euclid(360.0) != 0.0 || num(item, "pictureRotation").is_some_and(|r| r.rem_euclid(360.0) != 0.0) {
-        tally.picture_turned += 1;
+        notes.push("turned pictures, drawn upright");
     }
     // Resize modes: zoom 0 and zoom-and-resize-frame 3 fit it keeping its aspect, as RustGIS
     // draws a picture; stretch 1, clip 2 and frame-to-image-size 4 don't.
     let mode = num(item, "resizeMode").unwrap_or(0.0);
     if mode == 1.0 || mode == 2.0 || mode == 4.0 {
-        tally.picture_fits += 1;
+        notes.push("pictures stretched, clipped or sized to their image, drawn fitted in their box");
     } else if mode == 0.0 && num(item, "anchorPoint").is_some_and(|a| a != 4.0) {
         // Zoom fits it keeping its aspect at its anchor (QGIS's default the top left); RustGIS
         // centres it, which moves one whose aspect isn't its box's.
-        tally.picture_anchors += 1;
+        notes.push("pictures fitted at a corner or side of their box, drawn centred in it");
     }
     let element = target.layout.add(
         name_or(id, "Picture"),
@@ -971,21 +997,21 @@ fn picture_item(
     if let Some(e) = target.layout.element_mut(element) {
         e.background = backdrop(item, true, place.dpi, &fade);
     }
-    target.pictures.push(LayoutPicture { element, source });
+    target.pictures.push(LayoutPicture { element, source, notes });
 }
 
 /// A picture's file as a note names it: its file name, cut to 80 characters; never a web or
 /// `file:` address, nor where an attachment or a folder is, which may hold a login or a user's name.
-fn picture_named(file: &str) -> String {
+pub fn picture_named(file: &str) -> String {
     let file = file.trim();
     let attachment = file.get(..11).is_some_and(|p| p.eq_ignore_ascii_case("attachment:"));
     let host = file.starts_with("//") || file.starts_with("\\\\");
     if !attachment && (file.contains("://") || host || file.get(..5).is_some_and(|p| p.eq_ignore_ascii_case("file:"))) {
         return "an address".to_string();
     }
-    // Its name, without a query or fragment (which may hold a key).
-    let file = file.split(['?', '#']).next().unwrap_or_default();
+    // Its name (the last part of its path), without a query or fragment (which may hold a key).
     let name = file.rsplit(['/', '\\', ':']).next().unwrap_or(file);
+    let name = name.split(['?', '#']).next().unwrap_or_default();
     name.chars().take(80).collect()
 }
 
@@ -1175,7 +1201,14 @@ impl Tally {
             (
                 self.titles_left,
                 &format!(
-                    "labels showing the project's title past the {} MiB of it an import writes out, left without it",
+                    "labels showing the project's title past the {} MiB of titles and layout names an import writes out, left without it",
+                    MAX_TITLE_TEXT >> 20
+                ),
+            ),
+            (
+                self.names_left,
+                &format!(
+                    "layout names past the {} MiB of titles and layout names an import writes out, left out of their labels",
                     MAX_TITLE_TEXT >> 20
                 ),
             ),
@@ -1202,11 +1235,8 @@ impl Tally {
             (self.map_backgrounds, "map items' background colours, drawn as the map's own"),
             (self.locked_layers, "map items showing a set of layers or a map theme of their own, showing the map's layers"),
             (self.turned_items, "turned maps and shapes, drawn upright"),
-            (self.picture_turned, "turned pictures, drawn upright"),
-            (self.picture_fits, "pictures stretched, clipped or sized to their image, drawn fitted in their box"),
-            (self.picture_anchors, "pictures fitted at a corner or side of their box, drawn centred in it"),
             (self.blended, "items' blending modes, drawn normally"),
-            (self.translucent, "translucent maps and pictures, drawn opaque"),
+            (self.translucent, "translucent maps, drawn opaque"),
             (self.data_defined, "items with settings set by expressions, drawn as set"),
             (self.not_exported, "items left out of exports, kept hidden"),
             (self.expressions, "label expressions with no RustGIS counterpart, kept as written"),

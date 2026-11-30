@@ -1108,7 +1108,7 @@ fn add_annotations(
                 Some(read) => Some(read.clone()),
                 None => {
                     let read = match checked_annotation_picture(picture, dir) {
-                        Err(why) => Err(format!("{picture}: {why}")),
+                        Err(why) => Err(format!("{}: {why}", qgis::picture_named(picture))),
                         Ok(source) => {
                             // Its size first, from its text or its file's length (base64 is 4 bytes for 3):
                             // one that can't fit isn't read.
@@ -1295,6 +1295,8 @@ fn add_layouts(
     let (mut unplaced, mut over, mut too_many, mut unread) = (0usize, 0usize, 0usize, 0usize);
     let mut repairs = rustgis_map::layout::LayoutRepairs::default();
     let (mut scaled, mut cut_names) = (0usize, 0usize);
+    // What the pictures that came in are drawn as otherwise than QGIS draws them, kind by kind.
+    let mut picture_notes: Vec<(&'static str, usize)> = Vec::new();
     let mut first_error: Option<String> = None;
     let mut transformers: std::collections::HashMap<String, Option<rustgis_data::raster::crs::Transformer>> =
         std::collections::HashMap::new();
@@ -1343,6 +1345,12 @@ fn add_layouts(
                     if let Some(e) = layout.element_mut(p.element) {
                         let source = (!p.source.starts_with("base64:")).then(|| p.source.clone());
                         e.kind = rustgis_map::layout::ElementKind::Picture { image: b64, source };
+                        for note in &p.notes {
+                            match picture_notes.iter_mut().find(|(n, _)| n == note) {
+                                Some((_, count)) => *count += 1,
+                                None => picture_notes.push((note, 1)),
+                            }
+                        }
                     }
                 }
                 Some(Err(e)) => {
@@ -1378,6 +1386,9 @@ fn add_layouts(
     }
     if let Some(e) = first_error {
         report.skipped("", format!("its print layouts' pictures that don't read ({unread}; the first: {e})"));
+    }
+    for (note, n) in picture_notes {
+        report.approximated("", format!("its print layouts' {note} ({n})"));
     }
     if over > 0 {
         report.skipped(
@@ -1466,14 +1477,20 @@ fn frame_place(m: &rustgis_map::Map, t: &rustgis_data::raster::crs::Transformer,
 /// `None` past the budget, an error where it doesn't read.
 fn layout_picture(pictures: &mut Pictures, picture: &str, dir: Option<&str>) -> Option<Result<String, String>> {
     let left = MAX_PICTURE_BYTES.saturating_sub(pictures.bytes);
-    if pictures.over.contains(picture) {
+    // An inline picture is its own text: never copied into the caches, nor hashed to look it up.
+    let inline = picture.starts_with("base64:");
+    if inline && picture.len() - "base64:".len() > left {
         return None;
     }
-    let read = match pictures.read.get(picture) {
+    if !inline && pictures.over.contains(picture) {
+        return None;
+    }
+    let cached = if inline { None } else { pictures.read.get(picture) };
+    let read = match cached {
         Some(read) => read.clone(),
         None => {
             let read = match checked_annotation_picture(picture, dir) {
-                Err(why) => Err(format!("{picture}: {why}")),
+                Err(why) => Err(format!("{}: {why}", qgis::picture_named(picture))),
                 Ok(qgis::ImageSource::Base64) => {
                     super::graphics::picture(&json!({"image": picture.strip_prefix("base64:").unwrap_or_default()}))
                 }
@@ -1490,7 +1507,7 @@ fn layout_picture(pictures: &mut Pictures, picture: &str, dir: Option<&str>) -> 
             };
             // Only a failure is kept for the next use: an image read is held by its element, and
             // read again for another (a second copy here would outlive the import's budget).
-            if read.is_err() {
+            if read.is_err() && !inline {
                 pictures.read.insert(picture.to_string(), read.clone());
             }
             read
@@ -1498,7 +1515,9 @@ fn layout_picture(pictures: &mut Pictures, picture: &str, dir: Option<&str>) -> 
     };
     match read {
         Ok(b64) if b64.len() > left => {
-            pictures.over.insert(picture.to_string());
+            if !inline {
+                pictures.over.insert(picture.to_string());
+            }
             None
         }
         Ok(b64) => {
@@ -2844,6 +2863,51 @@ mod tests {
         let missing = "/no/such/picture.png";
         assert!(layout_picture(&mut pictures, missing, None).unwrap().is_err());
         assert!(pictures.read.get(missing).is_some_and(Result::is_err));
+    }
+
+    /// An inline picture is read from its own text, never kept in the caches; one past the budget
+    /// isn't read.
+    #[test]
+    fn inline_layout_pictures_are_never_cached() {
+        use base64::Engine as _;
+        let png = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../map/testdata/qgis/generated/data/picture.png");
+        let inline = format!("base64:{}", base64::engine::general_purpose::STANDARD.encode(std::fs::read(png).unwrap()));
+        let mut pictures = Pictures::default();
+        assert!(layout_picture(&mut pictures, &inline, None).unwrap().is_ok());
+        assert!(pictures.read.is_empty() && pictures.over.is_empty());
+        let big = format!("base64:{}", "A".repeat(MAX_PICTURE_BYTES + 4));
+        assert!(layout_picture(&mut Pictures::default(), &big, None).is_none());
+        assert!(pictures.over.is_empty());
+    }
+
+    /// A picture's notes are said only when it comes in: a turned picture whose file doesn't read
+    /// is left out and says nothing else; one that reads says it. A refused picture's note names
+    /// its file, not its folder.
+    #[test]
+    fn a_pictures_notes_are_said_only_when_it_comes_in() {
+        let png = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../map/testdata/qgis/generated/data/picture.png");
+        let turned = "turned pictures, drawn upright";
+        for (source, comes_in) in [(png.display().to_string(), true), ("/home/someone/no/such/x.png".to_string(), false)] {
+            let mut layout = rustgis_map::layout::Layout::new("P".to_string(), 210.0, 297.0);
+            let element = layout.add(
+                "Picture".to_string(),
+                (1.0, 1.0, 5.0, 5.0),
+                rustgis_map::layout::ElementKind::Picture { image: String::new(), source: None },
+            );
+            let mut project = qgis::Project::default();
+            project.layouts.push(qgis::ProjectLayout {
+                layout,
+                frames: Vec::new(),
+                pictures: vec![qgis::LayoutPicture { element, source, notes: vec![turned] }],
+            });
+            let mut s = Session::new(crate::Project::default());
+            let mut report = Report::default();
+            add_layouts(&mut s, &mut project, None, &mut Pictures::default(), &mut report, true).unwrap();
+            let said = |part: &str| report.notes.iter().any(|n| n.text.contains(part));
+            assert_eq!(said(&format!("{turned} (1)")), comes_in, "{:?}", report.notes);
+            assert!(!said("someone"), "{:?}", report.notes);
+            assert_eq!(said("x.png: "), !comes_in, "{:?}", report.notes);
+        }
     }
 
     #[test]
