@@ -951,6 +951,24 @@ fn box_passes(line: &mut [f64], radii: [usize; 3], buf: &mut Vec<f64>, tmp: &mut
     line.copy_from_slice(&buf[reach..reach + line.len()]);
 }
 
+/// How sparse the sample of a block of `step` cells a side is: every `every`-th cell each way, from
+/// `every / 2`, as dense as keeps `blocks` such blocks within `reads` cells read, the cells counted
+/// as the sample reads them; every cell when they fit, one a block at the sparsest.
+fn sample_every(step: i64, blocks: usize, reads: usize) -> i64 {
+    let read = |every: i64| {
+        let per_side = (step - every / 2 + every - 1) / every;
+        i64::try_from(blocks).unwrap_or(i64::MAX).saturating_mul(per_side.saturating_mul(per_side))
+    };
+    let reads = i64::try_from(reads).unwrap_or(i64::MAX);
+    let per_block = (reads / i64::try_from(blocks.max(1)).unwrap_or(i64::MAX)).max(1) as f64;
+    // From just under the estimate, as few steps as reach it.
+    let mut every = (((step as f64 / per_block.sqrt()).ceil() as i64) - 1).clamp(1, step.max(1));
+    while every < step && read(every) > reads {
+        every += 1;
+    }
+    every
+}
+
 /// The heights a generalised Shaded Relief (#3145) lights, for one draw: over the cells the view
 /// reaches, and the filter's reach past them, the valid heights smoothed with a Gaussian of a
 /// size in metres (three box passes each way), no data left out (each height is the filter's
@@ -1018,25 +1036,29 @@ impl Smoothed {
             let (c0, r0) = (c0.div_euclid(step) * step, r0.div_euclid(step) * step);
             let span = ((c1 - c0).max(0), (r1 - r0).max(0));
             let (cols, rows) = ((span.0 + step - 1) / step, (span.1 + step - 1) / step);
-            // In `f64`s: the blocks' sums and counts, and each thread's line and the passes' two
-            // copies of it, as long as the longest row or column with the boxes' reach either side.
+            // In `f64`s: the blocks' sums and counts, the passes down the columns (a line and its
+            // two copies), and a worker's two copies of a row, each line as long as the longest row
+            // or column with the boxes' reach either side. The block size is chosen for one worker,
+            // so it is the same on any number of threads; more work only where their lines fit.
+            // Past the grid's size a block can't grow any use, whatever the budget.
             let line = cols.max(rows).saturating_add(2 * (reach_x.max(reach_y) / step + 1));
-            let words = cols.saturating_mul(rows).saturating_mul(2).saturating_add(line.saturating_mul(3 * threads as i64 + 3));
+            let base = cols.saturating_mul(rows).saturating_mul(2).saturating_add(line.saturating_mul(3));
             let budget = 2 * max_cells as i64;
-            if words > budget {
+            let words = base.saturating_add(line.saturating_mul(2));
+            if words > budget && step <= i64::from(r.width.max(r.height)) {
                 step = ((step as f64 * (words as f64 / budget as f64).sqrt()).ceil() as i64).max(step + 1);
                 continue;
             }
+            let workers = (budget.saturating_sub(base) / line.saturating_mul(2).max(1)).clamp(1, threads as i64) as usize;
             let blocks = (cols * rows) as usize;
-            // Every `every`-th cell of a block each way, so as to read at most about the cap.
-            let per_block = (limits.reads.max(1) / blocks.max(1)).max(1) as f64;
-            let every = ((step as f64 / per_block.sqrt()).ceil() as i64).clamp(1, step);
+            // Every `every`-th cell of a block each way, so as to read at most the cap.
+            let every = sample_every(step, blocks, limits.reads.max(1));
             // Each block's sum of the valid heights read and their count, then both smoothed alike.
             let (mut sums, mut counts) = (vec![0.0; blocks], vec![0.0; blocks]);
             let width = cols.max(1) as usize;
-            let band_rows = (rows.max(1) as usize).div_ceil(threads);
+            let band_rows = (rows.max(1) as usize).div_ceil(workers);
             each_chunk(
-                threads,
+                workers,
                 sums.chunks_mut(band_rows * width).zip(counts.chunks_mut(band_rows * width)).enumerate(),
                 |(k, (sums, counts))| {
                     let (mut buf, mut tmp) = (Vec::new(), Vec::new());
@@ -2539,7 +2561,8 @@ mod tests {
 
     /// The smoothed heights over a part of the view are the whole grid's (the filter's reach past
     /// it is read), across a whole turn's seam too; in blocks, when too many cells are in view,
-    /// they stay close to them; outside the cells covered there are none.
+    /// they stay within a metre and a half of them (blocks of 3 cells, a Gaussian of 6, gullies 4 m
+    /// deep); outside the cells covered there are none.
     #[test]
     fn smoothed_heights_in_part_of_the_view_are_the_whole_grids() {
         let mask = RasterMask::default();
@@ -2580,7 +2603,7 @@ mod tests {
             assert!(blocks.step >= 2 && blocks.heights.len() <= (cols * rows / 3) as usize, "{}", blocks.step);
             for (c, row) in (8..rows - 8).flat_map(|row| (8..cols - 8).map(move |c| (c, row))) {
                 let (a, b) = (fine.height((c, row), wrap).unwrap(), blocks.height((c, row), wrap).unwrap());
-                assert!((a - b).abs() < 1.0, "{c}, {row}: {a} {b}");
+                assert!((a - b).abs() < 1.5, "{c}, {row}: {a} {b}");
             }
         }
     }
@@ -2715,6 +2738,48 @@ mod tests {
             assert!((a - b).abs() < 1e-9, "{c}, {row}: {a} {b}");
             assert_eq!(threads.height((c, row), None), Some(a), "{c}, {row}: threads");
         }
+    }
+
+    /// A view smoothed within a tight budget keeps its blocks on any number of threads: what the
+    /// threads' lines need comes out of the workers, not the block size (#3435 review). With a
+    /// budget below what any block size needs, it still ends, in blocks the grid's size.
+    #[test]
+    fn the_budget_sets_the_blocks_whatever_the_threads() {
+        let gt = GeoTransform { origin_x: 0.0, origin_y: 40.0 * 30.0, pixel_width: 30.0, pixel_height: -30.0 };
+        let data = (0..40 * 40).map(|i| if i == 20 * 40 + 20 { 100.0 } else { 0.0 }).collect();
+        let r = Raster::new("spike", 40, 40, vec![data], gt, Crs::WebMercator, None, ColorHint::Gray, "Float32").unwrap();
+        let all: Vec<_> = (0..40 * 40).map(|i| Some(((i % 40) as f64 + 0.5, (i / 40) as f64 + 0.5))).collect();
+        let at = |cells, threads| {
+            Smoothed::within(30.0, &r, &RasterMask::default(), 0, None, &all, SmoothLimits { cells, reads: MAX_SMOOTH_READS }, threads)
+        };
+        let (one, eight) = (at(1800, 1), at(1800, 8));
+        assert_eq!((one.step, eight.step), (1, 1));
+        assert_eq!(one.heights, eight.heights);
+        for threads in [1, 8] {
+            let least = at(1, threads);
+            assert!(least.step >= 1 && least.step <= 64, "{threads}: {}", least.step);
+            assert!(least.height((20, 20), None).is_some_and(f64::is_finite), "{threads}");
+        }
+    }
+
+    /// The cells read a block, counted as the sample reads them, keep the reads within the cap;
+    /// a sample no sparser than it needs, and every cell when they fit (#3435 review).
+    #[test]
+    fn a_blocks_sample_keeps_the_reads_within_the_cap() {
+        let read = |step: i64, every: i64| {
+            let per_side = (step - every / 2 + every - 1) / every;
+            per_side * per_side
+        };
+        for (step, blocks, reads) in
+            [(8, 1_960_000, MAX_SMOOTH_READS), (3, 400, 3600), (3, 400, 400), (7, 1000, 9000), (16, 70_000, MAX_SMOOTH_READS)]
+        {
+            let every = sample_every(step, blocks, reads);
+            assert!(blocks as i64 * read(step, every) <= reads as i64 || every == step, "{step} {blocks} {reads}: {every}");
+            if every > 1 {
+                assert!(blocks as i64 * read(step, every - 1) > reads as i64, "{step} {blocks} {reads}: {every} could be less");
+            }
+        }
+        assert_eq!(sample_every(3, 400, 3600), 1);
     }
 
     /// Three box passes add up to about the Gaussian's spread (within a fifth of a cell from one
