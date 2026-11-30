@@ -644,9 +644,13 @@ fn open_regular_file_now(path: &std::path::Path) -> std::io::Result<Option<std::
 /// Regular-file leases retain their cancellable wait for imports and Publish. Comparisons
 /// use the one-attempt opener instead; neither opener records a destination as a source input.
 pub(crate) fn open_regular_file(path: &std::path::Path) -> std::io::Result<Option<std::fs::File>> {
+    #[cfg(not(unix))]
+    {
+        open_regular_file_now(path)
+    }
+    #[cfg(unix)]
     loop {
         match open_regular_file_now(path) {
-            #[cfg(unix)]
             Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
                 crate::progress::check().map_err(std::io::Error::other)?;
                 std::thread::sleep(std::time::Duration::from_millis(20));

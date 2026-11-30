@@ -224,9 +224,9 @@ fn make_room(conn: &Connection, file: &str, table: &str, replace: bool) -> Resul
                 )));
             }
             let dependents = dependents(conn, &old)?;
-            let declarations = declarations(conn, &old);
+            let old_declarations = declarations(conn, &old);
             drop_table(conn, &old)?;
-            Ok(Some(ReplacedTable { dependents, declarations }))
+            Ok(Some(ReplacedTable { dependents, declarations: old_declarations }))
         }
         (_, Some((old, data_type))) => Err(DataError::Format(format!(
             "{file}: {old} is a {data_type} table, which an export doesn't replace; choose another table name"

@@ -621,7 +621,7 @@ fn export_declarations_on_shapefile_overwrite() {
     let notes: Vec<_> = s.notices_since(mark).iter().filter(|n| n.text.contains("column declaration")).collect();
     assert_eq!(notes.len(), 1);
     assert_eq!(notes[0].text, format!("{}: changed 2 column declarations (café, code)", path.display()));
-    assert!(notes[0].translated(|key, _| key.to_string()).is_some());
+    assert_eq!(notes[0].translated(|key, _| key.to_string()), Some("{target}: changed {count} column declarations ({columns})".into()));
 
     let mark = s.notice_mark();
     s.run("share.exportLayer", &params).unwrap();
@@ -640,15 +640,27 @@ fn export_declarations_report_uncompared_zip_overwrite() {
     let dir = Files::new();
     let path = dir.path().join("places.zip");
     let mut s = places();
+    let contents = || {
+        rustgis_data::zip::read(&std::fs::read(&path).unwrap())
+            .unwrap()
+            .into_iter()
+            .map(|(name, mut bytes)| {
+                if name.ends_with(".dbf") {
+                    bytes[1..4].fill(0); // The writer stamps its current day.
+                }
+                (name, bytes)
+            })
+            .collect::<Vec<_>>()
+    };
     let params = json!({"layer":"Places", "path":path});
     let mark = s.notice_mark();
     s.run("share.exportLayer", &params).unwrap();
     assert!(declaration_notices(&s, mark).is_empty());
-    let original = std::fs::read(&path).unwrap();
+    let original = contents();
     let mark = s.notice_mark();
     s.run("share.exportLayer", &params).unwrap();
     assert_eq!(declaration_notices(&s, mark), [unavailable_declarations(&path)]);
-    assert_eq!(std::fs::read(&path).unwrap(), original);
+    assert_eq!(contents(), original);
 }
 
 /// Replacing a GeoPackage feature table compares the declared types of matching columns.
@@ -685,7 +697,7 @@ fn export_declarations_on_geopackage_replace() {
     let notes: Vec<_> = s.notices_since(mark).iter().filter(|n| n.text.contains("column declaration")).collect();
     assert_eq!(notes.len(), 1);
     assert_eq!(notes[0].text, format!("{} (Places): changed 2 column declarations (label, code)", path.display()));
-    assert!(notes[0].translated(|key, _| key.to_string()).is_some());
+    assert_eq!(notes[0].translated(|key, _| key.to_string()), Some("{target}: changed {count} column declarations ({columns})".into()));
 
     let mark = s.notice_mark();
     s.run("share.exportLayer", &json!({"layer": "Places", "path": path, "mode": "replaceTable"})).unwrap();
@@ -753,7 +765,8 @@ fn export_declarations_report_type_and_decimals_even_if_delivery_is_refused() {
             result.unwrap();
             assert_eq!(seen, [notice]);
         }
-        assert_eq!(std::fs::read(&dbf).unwrap(), expected);
+        let actual = std::fs::read(&dbf).unwrap();
+        assert_eq!((&actual[..1], &actual[4..]), (&expected[..1], &expected[4..]));
     }
 }
 
@@ -793,6 +806,29 @@ fn export_declarations_match_exact_names_before_unambiguous_shortened_names() {
     let mark = s.notice_mark();
     s.run("share.exportLayer", &params).unwrap();
     assert!(declaration_notices(&s, mark).is_empty());
+
+    // Legacy descriptors can hold eleven bytes without a NUL. Reordering the original
+    // fields changes the writer's shortened aliases, but neither field's declaration.
+    for reversed in [false, true] {
+        let mut s = places();
+        let ds = &mut s.map_mut().layers.first_mut().unwrap().dataset;
+        ds.fields[0].name = "ABCDEFGHIJK".into();
+        let number = ds.ensure_field("ABCDEFGHIJL", FieldType::Integer);
+        ds.features[0].attrs[number] = Cell::Int(7);
+        s.run("share.exportLayer", &params).unwrap();
+        let mut old = std::fs::read(&dbf).unwrap();
+        old[32..43].copy_from_slice(b"ABCDEFGHIJK");
+        old[64..75].copy_from_slice(b"ABCDEFGHIJL");
+        std::fs::write(&dbf, old).unwrap();
+        if reversed {
+            let ds = &mut s.map_mut().layers.first_mut().unwrap().dataset;
+            ds.fields.swap(0, 1);
+            ds.features[0].attrs.swap(0, 1);
+        }
+        let mark = s.notice_mark();
+        s.run("share.exportLayer", &params).unwrap();
+        assert!(declaration_notices(&s, mark).is_empty(), "reversed={reversed}: {:?}", declaration_notices(&s, mark));
+    }
 }
 
 /// Covers independently readable declarations, legacy headers, and names the writer numbers.
@@ -833,7 +869,7 @@ fn export_declarations_compare_old_metadata_independently() {
         ("numbered after cutting", cpg, 0, Some(number)),
         ("numbered case twins", cpg, 0, Some("changed 2 column declarations (name, NAME_1)")),
         ("ambiguous cut", cpg, 0, Some(partial)),
-        ("alias already matched exactly", cpg, 0, Some("changed 1 column declaration (ABCDEFGHIJ). Could not compare 1 declaration")),
+        ("alias already matched exactly", cpg, 0, Some("changed 2 column declarations (ABCDEFGHIJ, ABCDEFGH_1)")),
         ("ambiguous written name", cpg, 0, Some("could not compare 2 column declarations")),
         ("retained after rollback", cpg, 0, Some(changed)),
         #[cfg(unix)]
@@ -919,7 +955,8 @@ fn export_declarations_compare_old_metadata_independently() {
                 fs::write(&codepage, b"1252").unwrap();
                 fs::set_permissions(&codepage, fs::Permissions::from_mode(0o000)).unwrap();
                 if fs::File::open(&codepage).is_ok() {
-                    continue; // A privileged runner can read the sidecar.
+                    eprintln!("skipping unreadable CPG case: this runner can read a mode-000 file");
+                    continue;
                 }
             }
             _ => {}
@@ -1110,5 +1147,5 @@ fn export_declarations_count_all_changed_columns_of_a_wide_table() {
     let expected = format!("{} (Places): changed 241 column declarations (label, {names} and 236 more)", path.display());
     assert_eq!(declaration_notices(&s, mark), [expected.as_str()]);
     let notice = s.notices_since(mark).iter().find(|n| n.text == expected).unwrap();
-    assert!(notice.translated(|key, _| key.to_owned()).is_some());
+    assert_eq!(notice.translated(|key, _| key.to_owned()), Some("{target}: changed {count} column declarations ({columns})".into()));
 }

@@ -1524,7 +1524,7 @@ fn write_path_as(
             let parts: Vec<(std::path::PathBuf, Vec<u8>)> = parts.into_iter().map(|(e, bytes)| (shapefile_part(path, e), bytes)).collect();
             let staged = stage_shapefile(&parts)?;
             let declaration_changes =
-                if compare { shapefile_declaration_changes(path, &parts, ds.fields.len()) } else { DeclarationChanges::Unchanged };
+                if compare { shapefile_declaration_changes(path, &parts, &ds.fields) } else { DeclarationChanges::Unchanged };
             let kept = place_shapefile(path, &staged)?;
             let notes = unplaced.into_iter().chain(kept_backups_note(path, &kept).map(crate::loss::Note::plain)).collect();
             Ok((PathWritten { left_out, table: None, notes, declaration_changes }, placed))
@@ -1546,36 +1546,48 @@ fn write_path_as(
 }
 
 /// Compares the old attributes independently of the state of the geometry file.
-fn shapefile_declaration_changes(path: &Path, parts: &[(std::path::PathBuf, Vec<u8>)], count: usize) -> DeclarationChanges {
+fn shapefile_declaration_changes(path: &Path, parts: &[(std::path::PathBuf, Vec<u8>)], fields: &[Field]) -> DeclarationChanges {
     let Some(after) = parts
         .iter()
         .find(|(part, _)| part.extension().is_some_and(|e| e == "dbf"))
-        .and_then(|(_, bytes)| crate::dbf::written_declarations(bytes, count))
+        .and_then(|(_, bytes)| crate::dbf::written_declarations(bytes, fields.len()))
     else {
         return DeclarationChanges::Unavailable;
     };
     match crate::dbf::read_declarations(&dbf_sidecar(path)) {
-        Ok((before, ldid)) => compare_dbf_declarations(&before, &after, crate::dbf::declaration_names(path, &before, ldid)),
+        Ok((before, ldid)) => compare_dbf_declarations(&before, &after, fields, crate::dbf::declaration_names(path, &before, ldid)),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => DeclarationChanges::Unchanged,
         Err(_) => DeclarationChanges::Unavailable,
     }
 }
 
-/// Prefers exact stored names. Remaining names can follow the writer's shortening and
-/// numbering when the corresponding names identify the whole collision group.
+/// Matches original export names first, then stored output names and unambiguous writer aliases.
+/// Original names pair legacy eleven-byte descriptors correctly after field reordering.
+/// Without those matches, `abcdefghijk` and `abcdefghijl` can match `abcdefghij` and `abcdefgh_1`
+/// together; with just one output name present, that collision group stays unresolved.
 fn compare_dbf_declarations(
     before: &[crate::dbf::Column],
     after: &[crate::dbf::Column],
+    fields: &[Field],
     decoded: Vec<Option<String>>,
 ) -> DeclarationChanges {
     use std::collections::{HashMap, HashSet};
 
     let mut unresolved = decoded.iter().filter(|name| name.is_none()).count();
     let mut exact = HashMap::new();
+    let mut stored = HashMap::new();
     for (i, name) in decoded.iter().enumerate() {
         if let Some(name) = name {
             exact.entry(name.to_ascii_lowercase()).or_insert(i);
+            stored.entry(name.as_str()).or_insert(i);
         }
+    }
+    // Original export names survive field reordering; numbered writer aliases do not.
+    let original: Vec<_> =
+        fields.iter().map(|f| stored.get(f.name.as_str()).or_else(|| exact.get(&f.name.to_ascii_lowercase())).copied()).collect();
+    let mut claimed = HashMap::new();
+    for &old in original.iter().flatten() {
+        *claimed.entry(old).or_insert(0) += 1;
     }
     let mut writer = DbfNames::default();
     // An undecodable name may reserve a writer collision number. Only exact matches remain
@@ -1611,21 +1623,28 @@ fn compare_dbf_declarations(
     }
 
     let mut changed = Vec::new();
-    for ((column, name), key) in after.iter().zip(names).zip(&keys) {
+    for (at, ((column, name), key)) in after.iter().zip(names).zip(&keys).enumerate() {
         let (Some(name), Some(key)) = (name, key) else {
             unresolved += 1;
             continue;
         };
         let key = key.as_str();
-        let old = exact.get(key).copied().or_else(|| {
-            let (i, group) = aliases.get(key)?;
-            (!incomplete.contains(group)).then_some(*i)
+        let direct = original.get(at).copied().flatten();
+        let old = direct.filter(|i| claimed.get(i) == Some(&1)).or_else(|| {
+            exact
+                .get(key)
+                .copied()
+                .or_else(|| {
+                    let (i, group) = aliases.get(key)?;
+                    (!incomplete.contains(group)).then_some(*i)
+                })
+                .filter(|i| !claimed.contains_key(i))
         });
         if let Some(old) = old.and_then(|i| before.get(i)).filter(|_| written.get(key) == Some(&1)) {
             if !column.same_declaration(old) {
                 changed.push(name.to_owned());
             }
-        } else if exact.contains_key(key) || aliases.contains_key(key) || used_by_exact_match.contains(key) {
+        } else if direct.is_some() || exact.contains_key(key) || aliases.contains_key(key) || used_by_exact_match.contains(key) {
             unresolved += 1;
         }
     }
