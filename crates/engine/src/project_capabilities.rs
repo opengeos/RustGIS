@@ -191,6 +191,7 @@ const COMMAND_CAPABILITIES: &[(&str, CommandCheck)] = &[
     ("layout-extent-numbers", command_numbers_extents),
     ("layout-legend-order", command_uses_legend_order),
     ("layout-legend-column-breaks", command_uses_legend_column_breaks),
+    ("layout-legend-one-row", command_uses_legend_one_row),
     ("layout-picture-source", command_uses_picture_source),
     ("layout-scale-bar-details", command_uses_scale_bar_details),
     ("dggs-system", command_uses_dggs_system),
@@ -691,6 +692,22 @@ fn command_uses_legend_column_breaks(id: &str, params: &Value) -> bool {
 /// Whether a layout element is a legend that says where its columns start.
 fn legend_breaks_columns(e: &rustgis_map::layout::Element) -> bool {
     matches!(&e.kind, rustgis_map::layout::ElementKind::Legend { column_breaks, .. } if !column_breaks.is_empty())
+}
+
+/// A layout command that lays a legend in one row (L1): an older reader ignores `oneRow`, and a
+/// legend saved with it, drawing its rows in one column. `false` and `null` ask for what it draws.
+fn command_uses_legend_one_row(id: &str, params: &Value) -> bool {
+    match id {
+        "layout.addElement" | "layout.update" => matches!(crate::cmd::layout::legend_one_row_param(params), Ok(Some(true))),
+        "layout.import" | "report.existingTemplate" => imported_layout_uses(params, &["\"one_row\""], legend_in_one_row),
+        "script.run" => params.get("script").and_then(Value::as_str).is_some_and(|s| script_uses(s, command_uses_legend_one_row)),
+        _ => false,
+    }
+}
+
+/// Whether a layout element is a legend in one row.
+fn legend_in_one_row(e: &rustgis_map::layout::Element) -> bool {
+    matches!(&e.kind, rustgis_map::layout::ElementKind::Legend { one_row: true, .. })
 }
 
 /// A layout command that makes a legend show feature counts (#3237): an older reader ignores
@@ -1860,6 +1877,7 @@ fn layout_capabilities(layouts: &[rustgis_map::layout::Layout]) -> Vec<&'static 
         (elements().any(extent_numbers_features), "layout-extent-numbers"),
         (elements().any(legend_orders_layers), "layout-legend-order"),
         (elements().any(legend_breaks_columns), "layout-legend-column-breaks"),
+        (elements().any(legend_in_one_row), "layout-legend-one-row"),
         (elements().any(pictures_with_files), "layout-picture-source"),
         (elements().any(bar_details), "layout-scale-bar-details"),
         (layouts.iter().any(|l| l.paper.is_some()), "layout-page-color"),
@@ -2263,6 +2281,7 @@ mod tests {
             (&["layout-legend-subtitle"], "layout.update", json!({"element": 1, "subtitle": "a"})),
             (&["layout-legend-order"], "layout.update", json!({"element": 1, "layerOrder": ["a"]})),
             (&["layout-legend-column-breaks"], "layout.update", json!({"element": 1, "columnBreaks": ["a"]})),
+            (&["layout-legend-one-row"], "layout.update", json!({"element": 1, "oneRow": true})),
             (&["layout-picture-source"], "layout.update", json!({"element": 1, "path": "logo.png"})),
             (&["dggs-system"], "a5Grid", json!({"system": "H3"})),
             (&["dggs-system"], "a5Aggregate", json!({"system": "S2"})),

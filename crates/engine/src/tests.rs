@@ -163,6 +163,8 @@ mod layout_legend_order;
 
 #[path = "tests/layout_legend_breaks.rs"]
 mod layout_legend_breaks;
+#[path = "tests/layout_legend_row.rs"]
+mod layout_legend_row;
 
 #[path = "tests/layout_legend_subtitle.rs"]
 mod layout_legend_subtitle;
@@ -14178,6 +14180,7 @@ fn a_manual_legend_that_overflows_still_warns_and_a_fitted_one_does_not() {
         exclude: &[],
         layer_order: &[],
         column_breaks: &[],
+        one_row: false,
         labels: &labels,
         class_labels: &NO_CLASS_LABELS,
         show_counts: false,
@@ -14233,6 +14236,7 @@ fn a_fit_that_cannot_make_a_legend_fit_says_so() {
         exclude: &[],
         layer_order: &[],
         column_breaks: &[],
+        one_row: false,
         labels: &labels,
         class_labels: &NO_CLASS_LABELS,
         show_counts: false,
@@ -14315,6 +14319,7 @@ fn a_report_says_the_fitted_legends_on_its_layouts_that_no_longer_fit() {
         exclude: &[],
         layer_order: &[],
         column_breaks: &[],
+        one_row: false,
         labels: &labels,
         class_labels: &NO_CLASS_LABELS,
         show_counts: false,
@@ -14383,6 +14388,7 @@ fn a_fitted_legend_that_no_longer_fits_says_so_at_export() {
         exclude: &[],
         layer_order: &[],
         column_breaks: &[],
+        one_row: false,
         labels: &labels,
         class_labels: &NO_CLASS_LABELS,
         show_counts: false,
