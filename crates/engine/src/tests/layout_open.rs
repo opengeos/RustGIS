@@ -185,3 +185,35 @@ fn the_open_layout_fixture_opens_on_its_second_layout() {
     assert_eq!(o.active_layout, Some(1));
     assert!(!said_unread(&o));
 }
+
+/// Whether the saved text requires the capability an older reader refuses it by.
+fn required(text: &str) -> bool {
+    let v: Value = serde_json::from_str(text).unwrap();
+    v["requires"].as_array().is_some_and(|r| r.contains(&json!("project-open-layout")))
+}
+
+#[test]
+fn only_a_project_saved_with_a_layout_open_requires_the_capability() {
+    let mut s = two_layouts();
+    assert!(required(&saved(&mut s)));
+    assert!(required(&s.project.clone().recovery_text().unwrap()));
+    s.run("layout.close", &Value::Null).unwrap();
+    assert!(!required(&saved(&mut s)));
+    assert!(required(include_str!("../../../../schema/fixtures/open_layout.rgis")));
+}
+
+#[test]
+fn a_task_that_opens_another_layout_and_saves_writes_it() {
+    let dir = Dir::new("task");
+    let path = dir.0.join("atlas.rgis");
+    let mut s = two_layouts();
+    for (name, then, open) in [
+        ("To A", json!({"title": "Open A", "command": "layout.activate", "params": {"name": "A"}}), json!(0)),
+        ("To the map", json!({"title": "Map", "command": "layout.close", "params": {}}), Value::Null),
+    ] {
+        let steps = json!([then, {"title": "Save", "command": "project.saveAs", "params": {"path": path}}]);
+        s.run("task.new", &json!({"name": name, "steps": steps})).unwrap();
+        s.run("task.run", &json!({"task": name})).unwrap();
+        assert_eq!(written(&std::fs::read_to_string(&path).unwrap()), open, "{name}");
+    }
+}

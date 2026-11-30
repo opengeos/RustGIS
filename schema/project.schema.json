@@ -1320,7 +1320,8 @@
           "shaded-relief-terrain-type",
           "shaded-relief-flats",
           "layout-publication-crs",
-          "shaded-relief-generalize"
+          "shaded-relief-generalize",
+          "project-open-layout"
         ],
         "type": "string"
       },
@@ -1459,7 +1460,8 @@
     "shaded-relief-terrain-type",
     "shaded-relief-flats",
     "layout-publication-crs",
-    "shaded-relief-generalize"
+    "shaded-relief-generalize",
+    "project-open-layout"
   ],
   "x-rustgis-reads-format": 2,
   "x-rustgis-writes-format": 2
