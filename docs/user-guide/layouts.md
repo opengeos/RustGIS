@@ -52,7 +52,9 @@ Layouts open as tabs next to the maps; while one is open, its groups lead the Pu
     sheet's paper (the texts' colour follows it as the sheet is made, which Page Color afterwards
     doesn't change), then shows what was picked. There **Preview** draws the sheet Create would
     make, with Create's warnings under it, or its refusal in its place; no layout is made. In the
-    desktop app and on the phone it draws while the window stays usable, with **Cancel preview**. It
+    desktop app, and in the phone's desktop interface (More › Use the Desktop Interface), it
+    draws while the window stays usable, with **Cancel preview**; Preview waits for a cancelled
+    drawing to end. It
     doesn't wait for tiles, cast shadows or legend pictures still on their way, and says so. The
     picture goes when a choice, the project or the map's view changes; Preview draws it again;
     **Create** makes the layout as the menu does. **Insert Statistic**, on the texts and sources

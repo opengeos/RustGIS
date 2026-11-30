@@ -100,11 +100,28 @@ pub(super) struct Preview {
 
 enum Shown {
     Drawing(Drawing),
+    /// Told to stop, by Cancel or a change of what it draws, and not ended yet: the plain page
+    /// drawing doesn't look at Cancel, so no other starts beside it.
+    Stopping(Drawing),
     Drawn(Result<Picture, String>),
 }
 
-/// A sheet being drawn on a thread of its own, cancelled when dropped: by Cancel, a change of
-/// what it draws, or the wizard closing.
+impl Preview {
+    /// What is left of it once Cancel is pressed or what it was drawn from changes: only a
+    /// drawing still running, told to stop.
+    fn stopped(self) -> Option<Self> {
+        match self.shown {
+            Shown::Drawing(drawing) | Shown::Stopping(drawing) => {
+                drawing.control.cancel();
+                Some(Self { key: self.key, shown: Shown::Stopping(drawing) })
+            }
+            Shown::Drawn(_) => None,
+        }
+    }
+}
+
+/// A sheet being drawn on a thread of its own, cancelled when dropped, as the wizard closing
+/// drops it; its thread may then run to its end.
 struct Drawing {
     made: Receiver<Result<PublicationPreview, String>>,
     control: std::sync::Arc<Control>,
@@ -134,8 +151,11 @@ fn picture(ctx: &egui::Context, made: PublicationPreview) -> Picture {
 }
 
 /// Starts drawing the sheet Create would make: on a thread of its own with `off_frame` (the
-/// desktop app and the phone, whose windows it would otherwise hold), else here (the browser, which
-/// has one thread, tests and the examples). The area is resolved here either way, as Create does.
+/// desktop app, and the phone's desktop interface, whose windows it would otherwise hold), else
+/// here (the browser, which has one thread, tests and the examples). The area is resolved here
+/// either way, as Create does, since it reads the wizard's draft and the session: about 2 ms for
+/// 100,000 selected features and 4 ms for a layer of as many with a definition query (a debug
+/// build).
 fn draw(ctx: &egui::Context, s: &Session, d: &Draft, off_frame: bool) -> Shown {
     let params = match create_params(s, d) {
         Ok(params) => params,
@@ -149,7 +169,8 @@ fn draw(ctx: &egui::Context, s: &Session, d: &Draft, off_frame: bool) -> Shown {
     let control = Control::stoppable();
     let (stop, repaint) = (control.clone(), ctx.clone());
     let spawned = std::thread::Builder::new().name("Layout preview".into()).spawn(move || {
-        // Stops at Cancel. A drawing that panics drops `send`, which the step says.
+        // Cancel stops it where the work looks at it: its reads, not the plain page drawing.
+        // A drawing that panics drops `send`, which the step says.
         let drawn = rustgis_engine::analysis::run_under("Layout preview", &stop, work);
         // Nothing waits for a dropped one.
         let _ = send.send(drawn);
@@ -165,10 +186,10 @@ fn draw(ctx: &egui::Context, s: &Session, d: &Draft, off_frame: bool) -> Shown {
 /// would warn of; a refusal in its place. While it draws, a spinner and Cancel.
 fn preview_part(ui: &mut egui::Ui, s: &Session, d: &mut Draft, off_frame: bool) {
     if d.preview.as_ref().is_some_and(|p| p.key != Key::now(s, d)) {
-        d.preview = None;
+        d.preview = d.preview.take().and_then(Preview::stopped);
     }
     if let Some(preview) = &mut d.preview
-        && let Shown::Drawing(drawing) = &preview.shown
+        && let Shown::Drawing(drawing) | Shown::Stopping(drawing) = &preview.shown
     {
         let made = match drawing.made.try_recv() {
             Ok(made) => Some(made),
@@ -176,23 +197,34 @@ fn preview_part(ui: &mut egui::Ui, s: &Session, d: &mut Draft, off_frame: bool) 
             Err(TryRecvError::Disconnected) => Some(Err(tl!("The preview couldn't be drawn.").to_string())),
         };
         if let Some(made) = made {
-            preview.shown = Shown::Drawn(made.map(|made| picture(ui.ctx(), made)));
+            if matches!(preview.shown, Shown::Stopping(_)) {
+                d.preview = None;
+            } else {
+                preview.shown = Shown::Drawn(made.map(|made| picture(ui.ctx(), made)));
+            }
         }
     }
-    let drawing = d.preview.as_ref().is_some_and(|p| matches!(p.shown, Shown::Drawing(_)));
+    let busy = d.preview.as_ref().is_some_and(|p| !matches!(p.shown, Shown::Drawn(_)));
     let mut cancel = false;
     ui.horizontal(|ui| {
-        if ui.add_enabled(!drawing, egui::Button::new(tl!("Preview"))).clicked() {
+        if ui.add_enabled(!busy, egui::Button::new(tl!("Preview"))).clicked() {
             d.preview = Some(Preview { key: Key::now(s, d), shown: draw(ui.ctx(), s, d, off_frame) });
         }
         // Asked after the click, so Cancel shows from the frame the drawing starts.
-        if d.preview.as_ref().is_some_and(|p| matches!(p.shown, Shown::Drawing(_))) {
-            ui.spinner();
-            cancel = ui.button(tl!("Cancel preview")).clicked();
+        match d.preview.as_ref().map(|p| &p.shown) {
+            Some(Shown::Drawing(_)) => {
+                ui.spinner();
+                cancel = ui.button(tl!("Cancel preview")).clicked();
+            }
+            Some(Shown::Stopping(_)) => {
+                ui.spinner();
+                ui.label(tl!("Cancelling the preview…"));
+            }
+            _ => {}
         }
     });
     if cancel {
-        d.preview = None;
+        d.preview = d.preview.take().and_then(Preview::stopped);
     }
     let Some(Preview { shown: Shown::Drawn(shown), .. }) = &d.preview else {
         ui.separator();
@@ -335,7 +367,7 @@ mod tests {
     use super::harness::*;
     use super::*;
     use egui::accesskit::Role;
-    use egui_kittest::kittest::Queryable;
+    use egui_kittest::kittest::{NodeT, Queryable};
 
     /// The review says what will be drawn: the default credit line, dated when the layout is made, and for
     /// a figure, that its texts and accent are left to the caption.
@@ -619,6 +651,40 @@ mod tests {
         assert!(!cancel_of_the_preview(&h));
         settle(&mut h);
         assert!(!pictured(&h));
+    }
+
+    /// A wizard whose preview's drawing the test answers for, with that drawing's control.
+    fn held() -> (Wizard, std::sync::mpsc::Sender<Result<PublicationPreview, String>>, std::sync::Arc<Control>) {
+        let mut h = reviewing(|_| {});
+        let (send, made) = channel();
+        let control = Control::stoppable();
+        let app = h.state_mut();
+        let d = app.dialogs.publication.as_mut().unwrap();
+        let drawing = Drawing { made, control: control.clone() };
+        d.preview = Some(Preview { key: Key::now(&app.session, d), shown: Shown::Drawing(drawing) });
+        h.run_steps(2);
+        (h, send, control)
+    }
+
+    fn can_preview(h: &Wizard) -> bool {
+        !h.get_by_role_and_label(Role::Button, "Preview").accesskit_node().is_disabled()
+    }
+
+    /// A drawing told to stop may run on, so no other starts beside it.
+    #[test]
+    fn preview_waits_for_a_cancelled_drawing_to_end() {
+        let stops: [fn(&mut Wizard); 2] =
+            [|h| h.get_by_role_and_label(Role::Button, "Cancel preview").click(), |h| h.state_mut().session.view_size = (400.0, 900.0)];
+        for stop in stops {
+            let (mut h, send, control) = held();
+            stop(&mut h);
+            h.run_steps(3);
+            assert!(control.is_cancelled() && !can_preview(&h) && !cancel_of_the_preview(&h));
+            let sheet = publication_preview_work(&h.state().session, json!({"profile": "a4-portrait"}))();
+            send.send(sheet).unwrap();
+            h.run_steps(3);
+            assert!(can_preview(&h) && !pictured(&h), "ended, and nothing of it shown");
+        }
     }
 
     #[test]
