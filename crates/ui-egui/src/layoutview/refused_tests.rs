@@ -270,3 +270,23 @@ fn a_text_refused_after_its_element_is_left_is_not_kept() {
     assert_eq!(h.state().session.notices_since(mark).iter().filter(|n| n.error).count(), 1, "sent and refused");
     assert!(h.state().layout.sent.is_empty());
 }
+
+/// A refused text whose box is focused again and left by selecting another element is not sent, or
+/// said, a second time (#3348).
+#[test]
+fn a_refused_text_left_by_selecting_another_element_is_said_once() {
+    use egui_kittest::kittest::Queryable;
+    let (mut app, li, id) = layout_with(json!({"kind": "legend"}));
+    let p = json!({"layout": li, "kind": "text", "text": "Other"});
+    let other = app.run("layout.addElement", p).unwrap()["element"].as_u64().unwrap() as u32;
+    let mut h = format_harness(app, li, id);
+    type_and_leave(&mut h, "Subtitle", &"a".repeat(201));
+    h.get_by_label("Subtitle").focus();
+    h.run_steps(2);
+    assert!(!h.state().layout.typing.is_empty(), "focused again, unchanged");
+    let mark = h.state().session.notice_mark();
+    h.state_mut().layout.selected = Some(other);
+    h.run_steps(3);
+    assert_eq!(h.state().session.notices_since(mark).iter().filter(|n| n.error).count(), 0);
+    assert!(h.state().layout.typing.is_empty() && h.state().layout.sent.is_empty());
+}
