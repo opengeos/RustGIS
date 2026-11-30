@@ -233,6 +233,9 @@ impl ParquetSource {
         if let Some(note) = declared.chain(lost).next() {
             return Some(note.as_str().to_string());
         }
+        if self.info.extent.beyond_lonlat() {
+            return Some("its coordinates are not longitude/latitude".to_string());
+        }
         let other = self.reproject.t.is_some();
         other.then(|| format!("its coordinates are in {}, not WGS 84 longitude/latitude", self.reproject.label()))
     }
@@ -2238,6 +2241,15 @@ const MAX_DIMS: usize = 8192;
 /// The most vector values one read keeps (in all; 4 bytes each).
 const MAX_VECTOR_VALUES: usize = if cfg!(target_arch = "wasm32") { 8 << 20 } else { 32 << 20 };
 
+/// The rows of row group `g`, refused when they are more than the `cap` read from one, for a read
+/// that can't say it left some out.
+fn whole_group(g: usize, rows: i64, cap: usize) -> Result<usize> {
+    usize::try_from(rows)
+        .ok()
+        .filter(|rows| *rows <= cap)
+        .ok_or_else(|| DataError::Format(format!("GeoParquet: row group {g} has {rows} rows, more than the {cap} read from one")))
+}
+
 /// Reads the points of a GeoParquet in `extent` (longitude/latitude) with the vectors of a list
 /// column (`column`, such as `embedding`), from a file by its web address, in longitude/latitude.
 /// A file whose geometry column's declaration gives a notice is refused, and so is one with Z or M
@@ -2283,8 +2295,11 @@ pub fn read_vectors(file: &Arc<Remote>, extent: &Extent, column: &str, max_group
     let (mut zm, mut unplaced, mut others) = (0usize, 0usize, 0usize);
     for &g in &groups {
         let rg = reader.get_row_group(g).map_err(err)?;
-        let rows = usize::try_from(rg.metadata().num_rows()).unwrap_or(0).min(MAX_GROUP_ROWS);
+        let rows = whole_group(g, rg.metadata().num_rows(), MAX_GROUP_ROWS)?;
         let geoms = read_bytes(rg.as_ref(), geom, &vec![true; rows], &Budget::new(*decoded, g))?;
+        if geoms.len() != rows {
+            return Err(DataError::Format(format!("GeoParquet: row group {g} has columns shorter than its rows")));
+        }
         let inside: Vec<(usize, (f64, f64))> = geoms
             .iter()
             .enumerate()
@@ -2932,6 +2947,14 @@ mod tests {
 
     /// A page can't hold more than the column chunk it belongs to says it does, nor more than the
     /// read allows; a footer without a size leaves the read's limit.
+    #[test]
+    fn a_group_past_the_cap_is_refused_not_cut() {
+        assert_eq!(whole_group(0, 40, 40).unwrap(), 40);
+        for rows in [41, i64::MAX, -1] {
+            assert!(whole_group(3, rows, 40).unwrap_err().to_string().contains("row group 3"), "{rows}");
+        }
+    }
+
     #[test]
     fn checked_pages_refuse_a_page_larger_than_its_chunk_or_the_limit() {
         let error = checked(data_page(11, Encoding::PLAIN), Some(10), u64::MAX, false).unwrap_err().to_string();

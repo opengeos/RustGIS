@@ -3711,6 +3711,12 @@ fn vectors_and_index_rows_by_address_keep_to_the_files_system() {
     assert!(refused.contains("1 of its geometries aren't single points"), "{refused}");
     let lost = "https://test.example/lost.parquet";
     let nowhere = |b: &mut Vec<u8>| b[5..13].copy_from_slice(&f64::INFINITY.to_le_bytes());
+    // A box beyond degrees in a file that says it is in degrees.
+    let metres = "https://test.example/metres.parquet";
+    let bounded = geo(r#"{"id":{"authority":"EPSG","code":4326}},"bbox":[222146,3893937,222147,3893938]"#);
+    remote::testing::serve(metres, write_index_and_vectors(&bounded, None));
+    let refused = query_url_blocking(metres, vec![], Request { extent: Some(far), limit: 10, own: None }).unwrap_err().to_string();
+    assert!(refused.contains("not longitude/latitude"), "{refused}");
     let polar = "https://test.example/beyond-the-pole.parquet";
     let beyond = |b: &mut Vec<u8>| b[13..21].copy_from_slice(&95f64.to_le_bytes());
     remote::testing::serve(polar, write_index_and_vectors_with(&wgs84, None, beyond));
