@@ -3963,8 +3963,9 @@ pub(crate) fn field_suggestions<'a>(
             value.clear();
             value.push_str(field);
             response.mark_changed();
-        } else if !value.split([',', ';']).any(|part| part.trim().to_lowercase() == field.to_lowercase()) {
-            // Tools match field names regardless of case, so `Name` after `name` is the same field.
+        } else if !value.split([',', ';']).any(|part| part.trim().eq_ignore_ascii_case(field)) {
+            // Tools find a field regardless of ASCII case (`Dataset::field_index`), so `Name` after
+            // `name` is the same field.
             let separator = if value.contains(';') { ';' } else { ',' };
             if !value.trim_end().ends_with([',', ';']) {
                 value.push(separator);

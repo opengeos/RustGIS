@@ -309,6 +309,9 @@ pub struct MapView {
     selection_gesture: Option<SelectionGesture>,
     radius_preview: Option<(Coord, f64, Vec<Option<Pos2>>)>,
     radius_text: String,
+    /// The selection mode of the last click that selected with a typed radius: the second click of
+    /// a double-click selects again only with another mode (Shift then Ctrl, say).
+    radius_click_mode: &'static str,
     radius_imperial: bool,
     /// A finished measurement stays on screen until the next click.
     sketch_done: bool,
@@ -464,6 +467,7 @@ impl Default for MapView {
             selection_gesture: None,
             radius_preview: None,
             radius_text: String::new(),
+            radius_click_mode: "",
             radius_imperial: false,
             sketch_done: false,
             split_mode: false,
@@ -2760,7 +2764,12 @@ fn selection_interact(app: &mut RustGisApp, ui: &Ui, resp: &egui::Response, rect
         }
         return;
     }
-    if tool == Tool::SelectRadius && resp.clicked() && !resp.double_clicked() && !app.map.radius_text.trim().is_empty() {
+    // A double-click's second click selects again only when its mode changed (egui's double-click
+    // doesn't look at the modifiers); with the same mode it would add a second, identical step.
+    let mode = selection_mode(ui);
+    let repeated = resp.double_clicked() && app.map.radius_click_mode == mode;
+    if tool == Tool::SelectRadius && resp.clicked() && !repeated && !app.map.radius_text.trim().is_empty() {
+        app.map.radius_click_mode = mode;
         let result = (|| {
             let radius = crate::measure_units::parse_distance(&app.map.radius_text, app.ui.measurement_imperial)?;
             let Some(radius) = radius else {
@@ -2773,7 +2782,7 @@ fn selection_interact(app: &mut RustGisApp, ui: &Ui, resp: &egui::Response, rect
             let center = selection_coord(app, rect, point, &Flat::of(&app.session.map().projection))?;
             radius_outline(app, rect, center, radius)?;
             // The app dispatcher reports command failures; only pre-dispatch errors escape here.
-            let _ = app.run("select.byRadius", json!({"lon":center.x,"lat":center.y,"radius":radius,"mode":selection_mode(ui)}));
+            let _ = app.run("select.byRadius", json!({"lon":center.x,"lat":center.y,"radius":radius,"mode":mode}));
             Ok(())
         })();
         app.map.cancel_sketch();
@@ -6677,6 +6686,23 @@ mod tests {
         selection_click(&mut h, [0.5, 0.5]);
         selection_click(&mut h, [0.5, 0.5]);
         assert_eq!(h.state().session.undo_depth(), depth + 1, "one selection step for the pair");
+    }
+
+    /// A quick second click with another mode (Ctrl to remove) is its own selection, though egui
+    /// reads the pair as a double-click.
+    #[test]
+    fn typed_radius_quick_click_with_another_mode_selects_again() {
+        let mut h = selection_harness();
+        h.state_mut().run("tool.set", json!({"tool":"selectRadius"})).unwrap();
+        h.state_mut().map.radius_text = "1000".into();
+        h.run();
+        let at = selection_screen(&h, [0.5, 0.5]);
+        selection_pointer(&mut h, at, Some(true), egui::Modifiers::NONE);
+        selection_pointer(&mut h, at, Some(false), egui::Modifiers::NONE);
+        assert_eq!(selection_rows(&h), vec![0]);
+        selection_pointer(&mut h, at, Some(true), egui::Modifiers::COMMAND);
+        selection_pointer(&mut h, at, Some(false), egui::Modifiers::COMMAND);
+        assert!(selection_rows(&h).is_empty(), "the Ctrl click removed it: {:?}", selection_rows(&h));
     }
 
     /// A circle near a local projection's boundary has valid extrema but an invalid arc.

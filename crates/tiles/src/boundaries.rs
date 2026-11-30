@@ -63,7 +63,7 @@ pub fn parse_availability(bytes: &[u8]) -> Result<std::collections::BTreeMap<Str
                 .map_err(|_| "the geoBoundaries list has an invalid country code")?;
             let count = entry.get("admUnitCount").and_then(|n| {
                 n.as_u64()
-                    .or_else(|| n.as_f64().filter(|f| f.fract() == 0.0 && (0.0..=u64::MAX as f64).contains(f)).map(|f| f as u64))
+                    .or_else(|| n.as_f64().filter(|f| f.fract() == 0.0 && (0.0..u64::MAX as f64).contains(f)).map(|f| f as u64))
                     .or_else(|| n.as_str()?.parse().ok())
             });
             Ok((iso, count))
@@ -144,12 +144,13 @@ mod tests {
         assert!(!parsed.contains_key("NZL"));
         // A whole number written as a float is a count; a negative or unreadable one is none,
         // and the country is still listed.
-        let odd = br#"[{"boundaryISO":"CHE","admUnitCount":26.0},{"boundaryISO":"PER","admUnitCount":-3},{"boundaryISO":"KEN","admUnitCount":"x"},{"boundaryISO":"NZL","admUnitCount":2.5}]"#;
+        let odd = br#"[{"boundaryISO":"CHE","admUnitCount":26.0},{"boundaryISO":"PER","admUnitCount":-3},{"boundaryISO":"KEN","admUnitCount":"x"},{"boundaryISO":"NZL","admUnitCount":2.5},{"boundaryISO":"FJI","admUnitCount":18446744073709551616.0}]"#;
         let parsed = parse_availability(odd).unwrap();
         assert_eq!(parsed.get("CHE"), Some(&Some(26)));
         assert_eq!(parsed.get("PER"), Some(&None));
         assert_eq!(parsed.get("KEN"), Some(&None));
         assert_eq!(parsed.get("NZL"), Some(&None));
+        assert_eq!(parsed.get("FJI"), Some(&None), "2^64 is past u64");
         assert!(parse_availability(b"{}").is_err());
         assert!(parse_availability(br#"[{"boundaryName":"Peru"}]"#).is_err());
         assert!(parse_availability(br#"[{"boundaryISO":"?"}]"#).is_err());
