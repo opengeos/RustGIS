@@ -21,6 +21,7 @@ pub(crate) struct Cache {
     pub projected_bytes: usize,
     /// The read kept the definition query's matches (its `matched` counts them).
     pub filtered: bool,
+    pub whole: bool,
     /// The system its rows are given in, the source's own ([`FeatureSource::coord_crs`]).
     pub crs: Crs,
 }
@@ -264,6 +265,7 @@ fn whole(batch: Batch, projection: &crate::Projection, crs: Crs) -> (Batch, Cach
         projected: Arc::new(projected.unwrap_or_default()),
         key: projection.code(),
         filtered: false,
+        whole: false,
         crs,
     };
     (batch, cache)
@@ -429,6 +431,7 @@ fn trim(mut batch: Batch, mut projected: Drawn, bytes: usize, projection: &crate
             feature_bytes,
             projected_bytes,
             filtered: false,
+            whole: false,
             crs,
         },
     ))

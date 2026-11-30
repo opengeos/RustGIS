@@ -223,7 +223,7 @@ pub(super) fn chart_rows(
         if ui.checkbox(&mut auto, tl!("Automatic")).labelled_by(input_label.id).changed() {
             // Fixed, it starts from where its bars reach, so none runs past it yet.
             let reach = || {
-                let (m, env) = rustgis_engine::render::layout::frame_page_env(layout, &app.session.project.maps, *frame)?;
+                let (m, env) = rustgis_engine::render::layout::frame_page_env(layout, &app.session.project.maps, *frame).ok()??;
                 let data = e.kind.chart_data_of(m.layer_by_name(layer)?, &env)?;
                 Some(rustgis_engine::render::layout::chart_span(&data).1).filter(|v| *v > 0.0)
             };
