@@ -99,6 +99,22 @@ fn the_copy_previewed_on_keeps_the_sessions_settings() {
     assert_eq!(copy.project.maps.len(), s.project.maps.len());
 }
 
+/// What the page drawing leaves out, as an export of the sheet says it, is said under the preview.
+#[test]
+fn a_preview_says_what_the_drawing_leaves_out() {
+    let mut s = world();
+    let params = json!({"profile": "a4-portrait", "legend": {"title": "W".repeat(150)}});
+    let warned = preview(&s, params.clone()).warnings;
+    s.run("layout.publication", &params).unwrap();
+    let seen = s.notices_since(0).len();
+    layout_png(&mut s, 0, PREVIEW_DPI, None).unwrap();
+    let said = s.notices_since(0)[seen..].to_vec();
+    assert!(!said.is_empty(), "the export says the legend's title is cut");
+    for n in said {
+        assert!(warned.contains(&n.text), "{}: {warned:?}", n.text);
+    }
+}
+
 /// A tile that never comes doesn't hold the preview, which says its frames are short of it.
 #[cfg(not(target_arch = "wasm32"))]
 #[test]

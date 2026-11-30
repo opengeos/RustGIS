@@ -213,6 +213,8 @@ fn preview_part(ui: &mut egui::Ui, s: &Session, d: &mut Draft, off_frame: bool) 
         };
         if let Some(made) = made {
             if matches!(preview.shown, Shown::Stopping(_)) {
+                // Cancelled, so nothing of it is shown; a bug it met is still said.
+                bug = made.err().filter(|e| rustgis_engine::data::incident::named(e).is_some());
                 d.preview = None;
             } else {
                 preview.shown = Shown::Drawn(made.map(|made| picture(ui.ctx(), made)));
@@ -741,6 +743,18 @@ mod tests {
         h.run_steps(8);
         assert_eq!(h.state().session.notices.iter().filter(|n| n.text == said).count(), 1);
         assert!(h.query_by_label(&said).is_some(), "and in the step");
+    }
+
+    #[test]
+    fn a_bug_in_a_cancelled_drawing_is_still_said() {
+        let (mut h, send, _) = held();
+        click(&mut h, "Cancel preview");
+        let caught = std::panic::catch_unwind(|| panic!("a drawing's bug")).unwrap_err();
+        let said = rustgis_engine::data::incident::bug("The preview", caught.as_ref());
+        send.send(Err(said.clone())).unwrap();
+        h.run_steps(8);
+        assert_eq!(h.state().session.notices.iter().filter(|n| n.text == said).count(), 1);
+        assert!(h.query_by_label(&said).is_none(), "no picture or refusal for a cancelled one");
     }
 
     #[test]

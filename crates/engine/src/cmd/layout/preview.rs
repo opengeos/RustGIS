@@ -1,6 +1,6 @@
 //! The sheet `layout.publication` would make, drawn without touching the project (#3475).
 
-use rustgis_render::layout::{PageInfo, PagePending};
+use rustgis_render::layout::PagePending;
 use serde_json::Value;
 
 use crate::Session;
@@ -14,7 +14,8 @@ pub struct PublicationPreview {
     pub pixmap: tiny_skia::Pixmap,
     /// What was still on its way when it was drawn.
     pub pending: PagePending,
-    /// What `layout.publication` warns of and says, and what the drawing left out.
+    /// What `layout.publication` warns of and says, and what an export of the page would say it
+    /// leaves out.
     pub warnings: Vec<String>,
 }
 
@@ -83,18 +84,18 @@ fn draw(copy: impl FnOnce() -> (ReadRows, Session), params: &Value) -> Result<Pu
     // Bound first, so it is dropped after the copy.
     let (_retained, mut copy) = copy();
     let made = copy.run("layout.publication", params)?;
-    let layout = copy.project.layouts.last().ok_or("no layout")?.clone();
-    let info = PageInfo { page: 1, pages: 1, page_name: String::new() };
-    let (drawn, said) =
-        rustgis_render::shadows_said(|| rustgis_render::layout::render_preview(&layout, &mut copy.project.maps, PREVIEW_DPI, &info));
-    let (pixmap, mut pending) = drawn?;
-    // Cast shadows still being worked out are content on its way too.
-    pending.frames |= said.to_come;
-    // What Create answers, then what it says as notices, then what the drawing left out.
+    let li = copy.project.layouts.len().checked_sub(1).ok_or("no layout")?;
+    // The page as an export draws it, but without waiting, and what it leaves out said alike.
+    let mut pending = PagePending::default();
+    let pixmap = super::export::layout_page(&mut copy, li, PREVIEW_DPI, None, |layout, maps, info| {
+        let (pixmap, short) = rustgis_render::layout::render_preview(layout, maps, PREVIEW_DPI, info)?;
+        pending = short;
+        Ok(pixmap)
+    })?;
+    // What Create answers, then what it and the drawing say as notices.
     let mut warnings: Vec<String> =
         made["warnings"].as_array().into_iter().flatten().filter_map(|w| w.as_str().map(String::from)).collect();
     warnings.extend(copy.notices.iter().map(|n| n.text.clone()));
-    warnings.extend(said.notices);
     Ok(PublicationPreview { pixmap, pending, warnings })
 }
 
