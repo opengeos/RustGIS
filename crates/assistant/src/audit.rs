@@ -648,5 +648,17 @@ mod tests {
         let redacted = redact(json!({"long": shrinking}), 0).to_string();
         assert!(!redacted.contains(&active_secret[..4]), "redacted leaked active login prefix: {redacted:.200}");
         assert!(redacted.contains("(cut: "), "{redacted:.200}");
+
+        // A capability wrapper straddling the clip, or cut at the end of the scrubbed head, leaves
+        // no part of its binding behind.
+        for at in [MAX_ARGS - 20, MAX_ARGS - 2, MAX_ARGS + scrub_margin() - 30] {
+            let long = format!("{}{wrapped}/{}", "x".repeat(at), "p".repeat(5_000));
+            let redacted = redact(json!({"long": long}), 0).to_string();
+            assert!(
+                !redacted.contains("0123456789abcdef") && !redacted.contains("rustgis-s3:"),
+                "{at}: {:.300}",
+                &redacted[redacted.len().saturating_sub(300)..]
+            );
+        }
     }
 }

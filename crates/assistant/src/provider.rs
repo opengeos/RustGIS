@@ -1340,23 +1340,25 @@ fn openai_content_notes(content: Option<&Value>) -> Vec<Note> {
         if kind == "thinking" || (kind == "text" && part.get("text").is_some_and(Value::is_string)) {
             continue;
         }
-        // The server names the type: control characters become spaces, and a long one is cut,
-        // so a note stays a line.
+        *counts.entry(kind.to_string()).or_default() += 1;
+    }
+    // The server names the type: shown with control characters as spaces, and cut when long, so
+    // a note stays a line. Types are counted as sent, so two that look alike stay two.
+    let shown = |kind: &str| {
         let kind: String = kind.chars().map(|c| if c.is_control() { ' ' } else { c }).collect();
-        let kind = if kind.chars().nth(MAX_KIND_CHARS).is_some() {
+        if kind.chars().nth(MAX_KIND_CHARS).is_some() {
             format!("{}…", kind.chars().take(MAX_KIND_CHARS).collect::<String>())
         } else {
             kind
-        };
-        *counts.entry(kind).or_default() += 1;
-    }
+        }
+    };
     let mut notes: Vec<Note> = counts
         .iter()
         .take(MAX_KIND_NOTES)
         .map(|(kind, count)| {
             Note::with(
                 "The reply contains {count} content parts of type {kind} that aren't displayed.",
-                [("count", count.to_string()), ("kind", kind.clone())],
+                [("count", count.to_string()), ("kind", shown(kind))],
             )
         })
         .collect();
