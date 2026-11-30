@@ -113,10 +113,18 @@ pub fn poll(app: &mut RustGisApp, ctx: &egui::Context) {
         false
     });
     for (level, n) in unread {
-        let text = crate::i18n::fmt(
-            "geoBoundaries ADM{level}: {n} countries' unit counts couldn't be read (not a whole number), so their levels are offered without a count",
-            &[("level", &level.to_string()), ("n", &n.to_string())],
-        );
+        let level = level.to_string();
+        let text = if n == 1 {
+            crate::i18n::fmt(
+                "geoBoundaries ADM{level}: 1 country's unit count couldn't be read (not a non-negative whole number), so its level is offered without a count",
+                &[("level", &level)],
+            )
+        } else {
+            crate::i18n::fmt(
+                "geoBoundaries ADM{level}: {n} countries' unit counts couldn't be read (not a non-negative whole number), so their levels are offered without a count",
+                &[("level", &level), ("n", &n.to_string())],
+            )
+        };
         app.session.notify(text, false);
     }
     let Some((_, slot)) = &app.ui.portals.waiting else { return };
@@ -485,6 +493,13 @@ mod tests {
         assert_eq!(said.len(), 1, "{said:?}");
         assert!(said[0].starts_with("geoBoundaries ADM1: 2 countries' unit counts couldn't be read"), "{said:?}");
         assert_eq!(app.ui.portals.availability[1].as_ref().and_then(|a| a.get("PER")), Some(&None), "still offered");
+        // One is said in the singular.
+        let list = br#"[{"boundaryISO":"PER","admUnitCount":"x"}]"#;
+        app.ui.portals.level_waiting = vec![(2, answer(Ok((list.to_vec(), Reach::Public))))];
+        let mark = app.session.notice_mark();
+        poll(&mut app, &egui::Context::default());
+        let said: Vec<String> = app.session.notices_since(mark).iter().map(|n| n.text.clone()).collect();
+        assert!(said.first().is_some_and(|s| s.starts_with("geoBoundaries ADM2: 1 country's unit count couldn't be read")), "{said:?}");
     }
 
     /// Availability lands even with no dialog open and a failed level never disables choices.

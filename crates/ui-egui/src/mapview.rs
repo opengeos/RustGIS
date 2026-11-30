@@ -3040,6 +3040,11 @@ fn interact(app: &mut RustGisApp, ui: &mut Ui, resp: &egui::Response, rect: Rect
         app.map.kept_lonlat = Some((c, app.session.map().instance_id(), app.session.opened));
     }
     let tool = app.session.tool;
+    // A radius click's mode is for the next click of a typed-radius double-click only: any other
+    // tool ends it (a click the radius branch doesn't take ends it there).
+    if tool != Tool::SelectRadius {
+        app.map.radius_click = None;
+    }
     if resp.secondary_clicked()
         && let Some(c) = resp.interact_pointer_pos().and_then(|p| screen_to_lonlat(app, rect, p))
     {
@@ -6717,6 +6722,28 @@ mod tests {
         selection_pointer(&mut h, at, Some(true), egui::Modifiers::NONE);
         selection_pointer(&mut h, at, Some(false), egui::Modifiers::NONE);
         assert_eq!(selection_rows(&h), vec![0]);
+    }
+
+    /// Another tool in between ends a radius click's mode: a quick same-mode radius click after
+    /// switching back still selects.
+    #[test]
+    fn typed_radius_mode_ends_with_another_tool() {
+        let mut h = selection_harness();
+        h.state_mut().run("tool.set", json!({"tool":"selectRadius"})).unwrap();
+        h.state_mut().map.radius_text = "1000".into();
+        h.run();
+        let at = selection_screen(&h, [0.5, 0.5]);
+        selection_pointer(&mut h, at, Some(true), egui::Modifiers::NONE);
+        selection_pointer(&mut h, at, Some(false), egui::Modifiers::NONE);
+        assert_eq!(selection_rows(&h), vec![0]);
+        h.state_mut().run("select.clear", json!({})).unwrap();
+        h.state_mut().run("tool.set", json!({"tool":"explore"})).unwrap();
+        h.step();
+        assert!(h.state().map.radius_click.is_none(), "another tool ends it");
+        h.state_mut().run("tool.set", json!({"tool":"selectRadius"})).unwrap();
+        selection_pointer(&mut h, at, Some(true), egui::Modifiers::NONE);
+        selection_pointer(&mut h, at, Some(false), egui::Modifiers::NONE);
+        assert_eq!(selection_rows(&h), vec![0], "the quick click after switching back selects");
     }
 
     /// A quick second click with another mode (Ctrl to remove) is its own selection, though egui
