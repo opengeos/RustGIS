@@ -331,6 +331,10 @@ fn a_coverage_answer_without_its_system_is_read_in_the_one_asked_for() {
     let p = json!({"coverageCrs": "EPSG:2056"});
     assert_eq!(crate::cmd::raster::coverage_system(&mut q, &p, &in_degrees), None);
     assert!(q.notices_since(0).iter().any(|n| n.text.contains("another system than coverageCrs")));
+    // An empty OUTPUTCRS names nothing: coverageCrs decides.
+    let empty = in_degrees.replace("OUTPUTCRS=http://www.opengis.net/def/crs/EPSG/0/4326", "OUTPUTCRS=");
+    assert_ne!(empty, in_degrees);
+    assert_eq!(crate::cmd::raster::coverage_system(&mut q, &p, &empty), Some(lv95));
     // Added by address, as the command line adds service.coverage's address: the address says
     // the system, or coverageCrs does.
     let added = s.run("layer.addUrl", &json!({"url": get, "name": "By address", "coverage": true})).unwrap();

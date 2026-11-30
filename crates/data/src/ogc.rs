@@ -2307,7 +2307,8 @@ fn coverage_request_named(url: &str) -> Option<&str> {
     if !(is("service", "wcs") && is("request", "getcoverage")) {
         return None;
     }
-    ["outputcrs", "response_crs", "crs"].iter().find_map(|k| query_value(url, k))
+    // An empty value names nothing.
+    ["outputcrs", "response_crs", "crs"].iter().find_map(|k| query_value(url, k).filter(|v| !v.trim().is_empty()))
 }
 
 /// Whether a WCS GetCoverage address names the system it asks its coverage in at all (as
