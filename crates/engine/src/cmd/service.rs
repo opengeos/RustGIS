@@ -658,7 +658,12 @@ pub(crate) fn is_exception_report(bytes: &[u8]) -> bool {
         } else if rest.starts_with("<!--") {
             rest.find("-->").map(|at| at + 3)
         } else if rest.starts_with("<!") {
-            rest.find('>').map(|at| at + 1)
+            // A DOCTYPE, past its internal subset (`[ … ]`) when it has one.
+            let close = match (rest.find('['), rest.find('>')) {
+                (Some(open), Some(end)) if open < end => rest.get(open..).and_then(|t| t.find(']')).map(|at| open + at),
+                _ => Some(0),
+            };
+            close.and_then(|from| rest.get(from..)?.find('>').map(|at| from + at + 1))
         } else {
             break;
         };
@@ -2159,6 +2164,7 @@ mod tests {
         assert!(is_exception_report("\u{feff}<ows:ExceptionReport/>".as_bytes()), "after a byte order mark");
         assert!(!is_exception_report(br#"<wfs:FeatureCollection/>"#));
         assert!(is_exception_report(br#"<?xml version="1.0"?><!-- a comment --><ServiceExceptionReport version="1.2.0"/>"#));
+        assert!(is_exception_report(br#"<!DOCTYPE x [ <!ENTITY a "b"> ]><ows:ExceptionReport/>"#), "past a DOCTYPE's subset");
         // The words inside another document don't make it one.
         assert!(!is_exception_report(br#"<wfs:FeatureCollection><name>ExceptionReport</name></wfs:FeatureCollection>"#));
         assert!(!is_exception_report(br#"{"type":"FeatureCollection","features":[{"properties":{"n":"<ExceptionReport>"}}]}"#));
