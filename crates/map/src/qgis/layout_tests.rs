@@ -178,11 +178,25 @@ fn a_plain_layout_comes_in_without_a_note() {
 fn label_expressions_become_tokens() {
     let mut tally = layout::Tally::default();
     let text = "p [% @layout_page %]/[%@layout_numpages%] [% @map_scale %] [% now() %] [% 1+1 %] [% unclosed";
-    let t = layout::tokens(text, &mut tally, (0, 1));
-    assert_eq!(t, "p {page}/{pages} {scale} {date} [% 1+1 %] [% unclosed");
+    let t = layout::tokens(text, &mut tally, (0, 1), "Plan");
+    assert_eq!(t, "p {page}/{pages} {scale} {date} {time} [% 1+1 %] [% unclosed");
     assert_eq!(tally.expressions, 1);
-    // A layout of several pages is a layout a page: its own number, and how many there were.
-    assert_eq!(layout::tokens("[% @layout_page %] of [% @layout_numpages %]", &mut tally, (1, 3)), "2 of 3");
+    // A layout of several pages is a layout a page: its own number, and how many there were; its
+    // name the QGIS layout's on each.
+    assert_eq!(
+        layout::tokens("[% @layout_page %] of [% @layout_numpages %] of [% @layout_name %]", &mut tally, (1, 3), "Plan"),
+        "2 of 3 of Plan"
+    );
+    // What prints in RustGIS's format (a date and time, a scale) is said; the page tokens print
+    // the same, unsaid.
+    let mut report = Report::default();
+    tally.say(&mut report);
+    assert!(said(&report, "printing a date, a time or the map's scale, in RustGIS's format (2)"), "{:?}", report.notes);
+    let mut tally = layout::Tally::default();
+    layout::tokens("[% @layout_page %] [% @layout_name %]", &mut tally, (0, 1), "Plan");
+    let mut report = Report::default();
+    tally.say(&mut report);
+    assert!(report.notes.is_empty(), "{:?}", report.notes);
 }
 
 /// QGIS places an item by its reference point after its turn: the box it comes in as is the
@@ -337,7 +351,15 @@ fn page_counts_and_names_are_kept_or_said() {
     let p = read(&qgs, &mut report);
     assert!(text_of(&p.layouts[0], "1 of 52").name.chars().count() == 100);
     assert_eq!(p.layouts[0].layout.name.chars().count(), 200);
-    assert!(said(&report, "layout names longer than 200 characters and item ids longer than 100, cut there (2)"), "{:?}", report.notes);
+    // The name, the id, and the 49 later pages' names cut to fit their page numbers.
+    assert!(
+        said(
+            &report,
+            "layout names longer than 200 characters (a later page's with its number) and item ids longer than 100, cut to fit (51)"
+        ),
+        "{:?}",
+        report.notes
+    );
     let mut many = String::new();
     for _ in 0..10_001 {
         many.push_str(r#"<LayoutItem type="65638" position="0,0,mm" size="210,297,mm"/>"#);
@@ -414,9 +436,9 @@ fn symbol_notes_keep_their_count() {
 #[test]
 fn only_a_whole_date_expression_becomes_the_date() {
     let mut tally = layout::Tally::default();
-    assert_eq!(layout::tokens("[% format_date(now(), 'dd.MM.yyyy') %]", &mut tally, (0, 1)), "{date}");
+    assert_eq!(layout::tokens("[% format_date(now(), 'dd.MM.yyyy') %]", &mut tally, (0, 1), "L"), "{date}");
     let kept = "[% format_date(now(),'yyyy') || ' report' %]";
-    assert_eq!(layout::tokens(kept, &mut tally, (0, 1)), kept);
+    assert_eq!(layout::tokens(kept, &mut tally, (0, 1), "L"), kept);
     assert_eq!(tally.expressions, 1);
 }
 
@@ -450,4 +472,191 @@ fn merged_notes_keep_their_count_past_the_cap() {
     let closing = report.notes.last().unwrap();
     assert_eq!(closing.count, 40, "{closing:?}");
     assert!(closing.text.contains("40 more note(s) not listed"), "{closing:?}");
+}
+
+/// Pictures that never come in as elements (north arrows, SVGs, no file, a path that doesn't
+/// check) aren't counted past a full layout: they are said as what they are; a picture that
+/// would come in is.
+#[test]
+fn a_full_layout_counts_only_pictures_that_would_come_in() {
+    let mut items = String::new();
+    for i in 0..500 {
+        items.push_str(&format!(r#"<LayoutItem type="65641" labelText="L{i}" zValue="1" position="1,1,mm" size="5,5,mm"/>"#));
+    }
+    for _ in 0..3 {
+        items.push_str(
+            r#"<LayoutItem type="65640" zValue="2" file="arrow.png" mapUuid="{m}" northMode="0" position="1,1,mm" size="5,5,mm"/>"#,
+        );
+    }
+    items.push_str(r#"<LayoutItem type="65640" zValue="2" file="a.svg" position="1,1,mm" size="5,5,mm"/>"#);
+    items.push_str(r#"<LayoutItem type="65640" zValue="2" file="" position="1,1,mm" size="5,5,mm"/>"#);
+    items.push_str(
+        r#"<LayoutItem type="65640" zValue="2" blendMode="1" file="https://example.invalid/p.png" position="1,1,mm" size="5,5,mm"/>"#,
+    );
+    let page = r#"<PageCollection><LayoutItem type="65638" position="0,0,mm" size="210,297,mm"/></PageCollection>"#;
+    let qgs = format!(r#"<qgis><Layouts><Layout name="F">{page}{items}</Layout></Layouts></qgis>"#);
+    let mut report = Report::default();
+    read(&qgs, &mut report);
+    assert!(!said(&report, "elements past the 500"), "{:?}", report.notes);
+    assert!(said(&report, "north arrows (pictures turned with a map) (3)"), "{:?}", report.notes);
+    assert!(said(&report, "pictures that can't be read (1;"), "{:?}", report.notes);
+    // What doesn't come in isn't said as drawn otherwise.
+    assert!(!said(&report, "blending modes"), "{:?}", report.notes);
+    let one = items + r#"<LayoutItem type="65640" zValue="2" file="picture.png" position="1,1,mm" size="5,5,mm"/>"#;
+    let mut report = Report::default();
+    read(&format!(r#"<qgis><Layouts><Layout name="F">{page}{one}</Layout></Layouts></qgis>"#), &mut report);
+    assert!(said(&report, "elements past the 500 a layout keeps (1)"), "{:?}", report.notes);
+}
+
+/// A layout with no page that reads is given an A4 page, said; one with its page says nothing.
+#[test]
+fn a_layout_without_a_page_is_given_a4_said() {
+    let label = r#"<LayoutItem type="65641" labelText="A" position="1,1,mm" size="50,10,mm"/>"#;
+    let mut report = Report::default();
+    let p = read(&format!(r#"<qgis><Layouts><Layout name="N">{label}</Layout></Layouts></qgis>"#), &mut report);
+    assert!(near(p.layouts[0].layout.width, 210.0) && near(p.layouts[0].layout.height, 297.0));
+    assert!(said(&report, "layouts with no page that reads, given an A4 page (1)"), "{:?}", report.notes);
+    let page = r#"<PageCollection><LayoutItem type="65638" position="0,0,mm" size="210,297,mm"/></PageCollection>"#;
+    let mut report = Report::default();
+    read(&format!(r#"<qgis><Layouts><Layout name="N">{page}{label}</Layout></Layouts></qgis>"#), &mut report);
+    assert!(report.notes.is_empty(), "{:?}", report.notes);
+}
+
+/// An item is on the page QGIS saves it on (`positionOnPage`), or, without it, the one its top
+/// left corner is on: a tall label from the foot of page 1 stays there, hanging past its foot.
+#[test]
+fn an_item_is_on_the_page_its_top_is_on() {
+    let pages = r#"<PageCollection><LayoutItem type="65638" position="0,0,mm" size="210,297,mm"/><LayoutItem type="65638" position="0,307,mm" size="210,297,mm"/></PageCollection>"#;
+    for on_page in [r#" positionOnPage="10,285,mm""#, ""] {
+        let label = format!(r#"<LayoutItem type="65641" labelText="Tall" position="10,285,mm"{on_page} size="50,50,mm"/>"#);
+        let mut report = Report::default();
+        let p = read(&format!(r#"<qgis><Layouts><Layout name="P">{pages}{label}</Layout></Layouts></qgis>"#), &mut report);
+        let tall = text_of(&p.layouts[0], "Tall");
+        assert!(near(tall.y, 285.0), "{on_page}: {tall:?}");
+        assert!(p.layouts[1].layout.elements.is_empty());
+    }
+    // Saved on page 2 (its top 307 mm down): there, though its box starts a little above it.
+    let label = r#"<LayoutItem type="65641" labelText="Second" position="10,306.5,mm" positionOnPage="10,-0.5,mm" size="50,10,mm"/>"#;
+    let mut report = Report::default();
+    let p = read(&format!(r#"<qgis><Layouts><Layout name="P">{pages}{label}</Layout></Layouts></qgis>"#), &mut report);
+    assert!(near(text_of(&p.layouts[1], "Second").y, -0.5));
+}
+
+/// Each page takes its own paper, else its collection's; white is no paper.
+#[test]
+fn each_page_takes_its_own_paper() {
+    let fill = |c: &str| {
+        format!(
+            r#"<symbol type="fill" name=""><layer class="SimpleFill"><Option type="Map"><Option name="color" type="QString" value="{c}"/></Option></layer></symbol>"#
+        )
+    };
+    let qgs = format!(
+        r#"<qgis><Layouts><Layout name="P"><PageCollection>{}<LayoutItem type="65638" position="0,0,mm" size="210,297,mm"/><LayoutItem type="65638" position="0,307,mm" size="210,297,mm">{}</LayoutItem><LayoutItem type="65638" position="0,614,mm" size="210,297,mm">{}</LayoutItem></PageCollection></Layout></Layouts></qgis>"#,
+        fill("255,255,200,255"),
+        fill("0,0,255,255"),
+        fill("255,255,255,255")
+    );
+    let mut report = Report::default();
+    let p = read(&qgs, &mut report);
+    let papers: Vec<Option<Rgba>> = p.layouts.iter().map(|l| l.layout.paper).collect();
+    assert_eq!(papers, [Some(Rgba::rgb(255, 255, 200)), Some(Rgba::rgb(0, 0, 255)), None]);
+}
+
+/// A label in QGIS 3's older style (`LabelFont`, `FontColor`) keeps its font, size and colour; a
+/// size that doesn't read is 10 pt, said.
+#[test]
+fn a_label_in_the_older_style_keeps_its_font() {
+    let page = r#"<PageCollection><LayoutItem type="65638" position="0,0,mm" size="210,297,mm"/></PageCollection>"#;
+    let label = |font: &str| {
+        format!(
+            r#"<qgis><Layouts><Layout name="O">{page}<LayoutItem type="65641" labelText="Old" position="1,1,mm" size="50,10,mm"><LabelFont description="{font}" style=""/><FontColor red="200" green="0" blue="0" alpha="255"/></LayoutItem></Layout></Layouts></qgis>"#
+        )
+    };
+    for font in ["Serif Name,24,-1,5,75,1,0,0,0,0", "Serif Name,24,-1,5,700,1,0,0,0,0,0,0,0,0,0,1"] {
+        let mut report = Report::default();
+        let p = read(&label(font), &mut report);
+        let ElementKind::Text { size, color, bold, italic, font_name, .. } = &text_of(&p.layouts[0], "Old").kind else {
+            panic!("not text")
+        };
+        assert!(near(*size, 24.0) && *bold && *italic, "{font}");
+        assert_eq!(*color, Rgba::rgb(200, 0, 0));
+        assert_eq!(font_name.as_deref(), Some("Serif Name"));
+        assert!(report.notes.is_empty(), "{:?}", report.notes);
+    }
+    let mut report = Report::default();
+    let p = read(&label("Serif Name,-1,32,5,50,0,0,0,0,0"), &mut report);
+    let ElementKind::Text { size, bold, .. } = &text_of(&p.layouts[0], "Old").kind else { panic!("not text") };
+    assert!(near(*size, 10.0) && !*bold);
+    assert!(said(&report, "older style whose font size doesn't read, drawn at 10 pt (1)"), "{:?}", report.notes);
+}
+
+/// The project's title on a page with a map is its map's name (the import names the map for
+/// it); on a page without one, the title as written.
+#[test]
+fn the_project_title_without_a_map_is_written_out() {
+    let pages = r#"<PageCollection><LayoutItem type="65638" position="0,0,mm" size="210,297,mm"/><LayoutItem type="65638" position="0,307,mm" size="210,297,mm"/></PageCollection>"#;
+    let qgs = format!(
+        r#"<qgis><title>Valley</title><Layouts><Layout name="T">{pages}
+        <LayoutItem type="65639" position="10,10,mm" size="100,100,mm"><Extent xmin="0" ymin="0" xmax="1" ymax="1"/></LayoutItem>
+        <LayoutItem type="65641" labelText="[% @project_title %]" position="10,120,mm" size="50,10,mm"/>
+        <LayoutItem type="65641" labelText="Cover: [% @project_title %]" position="10,320,mm" size="50,10,mm"/>
+        </Layout></Layouts></qgis>"#
+    );
+    let mut report = Report::default();
+    let p = read(&qgs, &mut report);
+    text_of(&p.layouts[0], "{map}");
+    text_of(&p.layouts[1], "Cover: Valley");
+    assert!(said(&report, "labels showing the project's title, which show the name of the map the import makes (1)"), "{:?}", report.notes);
+}
+
+/// A later page's name keeps its page number when the layout's name is as long as a name goes.
+#[test]
+fn a_long_layout_name_keeps_its_page_number() {
+    let long = "N".repeat(200);
+    let pages = r#"<PageCollection><LayoutItem type="65638" position="0,0,mm" size="210,297,mm"/><LayoutItem type="65638" position="0,307,mm" size="210,297,mm"/></PageCollection>"#;
+    let mut report = Report::default();
+    let p = read(&format!(r#"<qgis><Layouts><Layout name="{long}">{pages}</Layout></Layouts></qgis>"#), &mut report);
+    assert_eq!(p.layouts[0].layout.name, long);
+    let second = &p.layouts[1].layout.name;
+    assert_eq!(second.chars().count(), 200);
+    assert!(second.ends_with("N (page 2)"), "{second}");
+    assert!(said(&report, "cut to fit (1)"), "{:?}", report.notes);
+    // A cut that ends in a space leaves none before the number.
+    let spaced = format!("{} M", "N".repeat(190));
+    let mut report = Report::default();
+    let p = read(&format!(r#"<qgis><Layouts><Layout name="{spaced}">{pages}</Layout></Layouts></qgis>"#), &mut report);
+    assert_eq!(p.layouts[1].layout.name, format!("{} (page 2)", "N".repeat(190)));
+}
+
+/// A long title written out on pages without a map, and a long layout name in many labels, stay
+/// within a text's characters, cut and said once.
+#[test]
+fn written_out_names_stay_within_a_text() {
+    let page = r#"<PageCollection><LayoutItem type="65638" position="0,0,mm" size="210,297,mm"/></PageCollection>"#;
+    let title = "T".repeat(1_000_000);
+    let label = "[% @project_title %]".repeat(1000);
+    let qgs = format!(
+        r#"<qgis><title>{title}</title><Layouts><Layout name="L">{page}<LayoutItem type="65641" labelText="{label}" position="1,1,mm" size="50,10,mm"/></Layout></Layouts></qgis>"#
+    );
+    let mut report = Report::default();
+    let p = read(&qgs, &mut report);
+    let ElementKind::Text { text, .. } = &p.layouts[0].layout.elements[0].kind else { panic!("not text") };
+    assert_eq!(text.chars().count(), crate::layout::MAX_TEXT_CHARS);
+    assert!(said(&report, "labels longer than 5000 characters, cut there (1)"), "{:?}", report.notes);
+    let mut tally = layout::Tally::default();
+    let name = "N".repeat(200);
+    let out = layout::tokens(&"[%@layout_name%]".repeat(100_000), &mut tally, (0, 1), &name);
+    assert!(out.len() <= 4 * crate::layout::MAX_TEXT_CHARS + 200, "{}", out.len());
+}
+
+/// An older label's underline and strikeout, which RustGIS's text lacks, are said.
+#[test]
+fn an_older_labels_underline_is_said() {
+    let page = r#"<PageCollection><LayoutItem type="65638" position="0,0,mm" size="210,297,mm"/></PageCollection>"#;
+    let qgs = format!(
+        r#"<qgis><Layouts><Layout name="O">{page}<LayoutItem type="65641" labelText="Old" position="1,1,mm" size="50,10,mm"><LabelFont description="Arial,12,-1,5,50,0,1,1,0,0"/></LayoutItem></Layout></Layouts></qgis>"#
+    );
+    let mut report = Report::default();
+    read(&qgs, &mut report);
+    assert!(said(&report, "labels' underlines, strikeouts (1)"), "{:?}", report.notes);
 }

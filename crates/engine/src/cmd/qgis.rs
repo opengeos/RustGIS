@@ -218,7 +218,9 @@ fn import_project(s: &mut Session, p: &Value) -> CmdResult {
     let parsed = super::reads::take::<Parsed>(s, PARSED);
     #[cfg(target_arch = "wasm32")]
     let parsed: Option<Parsed> = None;
-    let Parsed { project, mut report } = match parsed {
+    // On the copy, its layouts keep their names: they are numbered where they land.
+    let on_copy = parsed.is_some();
+    let Parsed { mut project, mut report } = match parsed {
         Some(parsed) => parsed,
         None => parse(p)?,
     };
@@ -348,7 +350,7 @@ fn import_project(s: &mut Session, p: &Value) -> CmdResult {
     add_relations(s, &project, &came_in, &mut report);
     go_to_view(s, &project, degrees);
     add_bookmarks(s, &project, &mut report);
-    let layouts = add_layouts(s, &project, dir.as_deref(), &mut pictures, &mut report)?;
+    let layouts = add_layouts(s, &mut project, dir.as_deref(), &mut pictures, &mut report, !on_copy)?;
     let notes: Vec<Value> = report.notes.iter().map(note_json).collect();
     if !report.notes.is_empty() {
         let left = report.notes.iter().filter(|n| n.kind == NoteKind::Skipped).count();
@@ -1271,16 +1273,19 @@ fn add_annotations(
 /// On the thread that runs the import. Its work is bounded: at most [`qgis::MAX_LAYOUTS`] layouts
 /// of at most 500 elements, their coordinate systems parsed once each (at most
 /// [`MAX_BOOKMARK_CRS`]), and their pictures within [`MAX_PICTURE_BYTES`], each use of a file
-/// read and counted. Cancel is looked at before each layout.
+/// read and counted. Cancel is looked at before each layout and each picture. The layouts are
+/// taken out of `project`; each is named as the QGIS page, `number`ed when a layout has the name.
 fn add_layouts(
     s: &mut Session,
-    project: &qgis::Project,
+    project: &mut qgis::Project,
     dir: Option<&str>,
     pictures: &mut Pictures,
     report: &mut Report,
+    number: bool,
 ) -> Result<Vec<String>, String> {
     let mut names = Vec::new();
-    if project.layouts.is_empty() {
+    let read_layouts = std::mem::take(&mut project.layouts);
+    if read_layouts.is_empty() {
         return Ok(names);
     }
     let map = s.map().name.clone();
@@ -1292,13 +1297,13 @@ fn add_layouts(
         std::collections::HashMap::new();
     let (w, _) = s.view_size;
     let view = (s.map().center_lonlat(), s.map().ground_res() * w);
-    for read in &project.layouts {
+    for read in read_layouts {
         rustgis_data::progress::check().map_err(|e| e.to_string())?;
         if s.project.layouts.len() >= crate::project::MAX_LAYOUTS {
             too_many += 1;
             continue;
         }
-        let mut layout = read.layout.clone();
+        let mut layout = read.layout;
         for f in &read.frames {
             let crs = f.crs.as_deref().or(project.crs.as_deref());
             let t = crs.and_then(|crs| {
@@ -1329,6 +1334,7 @@ fn add_layouts(
             }
         }
         for p in &read.pictures {
+            rustgis_data::progress::check().map_err(|e| e.to_string())?;
             match layout_picture(pictures, &p.source, dir) {
                 Some(Ok(b64)) => {
                     if let Some(e) = layout.element_mut(p.element) {
@@ -1347,7 +1353,9 @@ fn add_layouts(
                 }
             }
         }
-        layout.name = super::numbered(&read.layout.name, |n| s.project.layouts.iter().any(|l| l.name.eq_ignore_ascii_case(n)));
+        if number {
+            layout.name = super::numbered(&layout.name, |n| s.project.layouts.iter().any(|l| l.name.eq_ignore_ascii_case(n)));
+        }
         // Within what a layout keeps (its page, its elements' sizes and texts): what changed is said.
         let r = layout.clamp();
         repairs.elements_adjusted += r.elements_adjusted;
@@ -2638,8 +2646,8 @@ fn land_import(s: &mut Session, ahead: ImportAhead) -> CmdResult {
     crate::service_logins::release_held(s, &ahead.held);
     let mut answer = imported.answer;
     answer["map"] = json!(name);
-    // Its layouts, named here as they were on the copy (numbered when a layout has the name by
-    // now), their frames showing the map by its name here.
+    // Its layouts, named as the QGIS pages (numbered here, against this project's layouts), their
+    // frames showing the map by its name here.
     let mut layouts = Vec::new();
     let mut too_many = 0usize;
     for mut layout in imported.layouts {

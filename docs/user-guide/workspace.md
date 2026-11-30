@@ -426,8 +426,10 @@ its own (a second page as `Plan (page 2)`), named as QGIS names them (numbered w
 a layout of that name). Their items are placed where QGIS draws them, from any of QGIS's units, in
 QGIS's drawing order: map items as map frames showing the map the import makes, at the extent and
 turn each shows; labels as text, with their font, size, colour, alignment, margins and turn, and
-`[% … %]` expressions as the tokens that print the same (`@layout_page` as `{page}`, `now()` as
-`{date}`, `@map_scale` as `{scale}`, the project's title as `{map}`, the map's name); pictures from
+`[% … %]` expressions as the tokens that print the same (`@layout_page` as `{page}`, the layout's
+name as written, the project's title as `{map}`, the map's name, or as written on a page without a
+map), or in RustGIS's format, noted (`now()` as `{date} {time}`, `@map_scale` as `{scale}`); older
+QGIS 3 labels keep their font and colour too; a page keeps its paper's colour; pictures from
 their files; rectangles and ellipses with their fill, outline and rounded corners; and lines and
 polygons as straight lines along their edges, with arrowheads. Labels' and pictures' backgrounds
 and frames, a map's frame, hidden items and locked ones carry over. What a layout can't hold is

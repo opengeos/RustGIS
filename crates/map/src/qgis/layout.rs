@@ -114,22 +114,35 @@ pub(super) struct Tally {
     turned_backgrounds: usize,
     cut_names: usize,
     date_formats: usize,
+    /// Dates, times and map scales printed in RustGIS's format.
+    formats: usize,
+    /// Layouts with no page that reads, given an A4 one.
+    no_pages: usize,
+    /// Labels in QGIS 3's older style whose font size doesn't read.
+    font_sizes: usize,
+    /// The labels showing the project's title, as (layout, element, how many times), while their
+    /// QGIS layout is read (and whether its text was cut): on a page without a map, the title as
+    /// written.
+    titled: Vec<(usize, u32, usize, bool)>,
 }
 
 /// Reads the project's print layouts (`<Layouts>`), each page a [`ProjectLayout`], `dir` the
-/// project's folder (pictures named relative to it). What can't be carried over is noted.
-pub fn read_layouts(root: Node, dir: &str, report: &mut Report) -> Vec<ProjectLayout> {
+/// project's folder (pictures named relative to it), `title` the project's title. What can't be
+/// carried over is noted.
+pub fn read_layouts(root: Node, dir: &str, title: &str, report: &mut Report) -> Vec<ProjectLayout> {
     let composers = root.children().filter(|c| c.has_tag_name("Composer")).count();
     if composers > 0 {
         report.skipped("", format!("its print composers of QGIS 2 ({composers})"));
     }
     let Some(list) = child(root, "Layouts") else { return Vec::new() };
     let mut tally = Tally::default();
+    // A label holds no more than its text's characters of it.
+    let title: String = title.chars().take(MAX_TEXT).collect();
     let mut out = Vec::new();
     let mut names = Vec::new();
     let all: Vec<Node> = list.children().filter(|c| c.has_tag_name("Layout")).collect();
     for layout in all.iter().take(MAX_LAYOUTS) {
-        let read = read_layout(*layout, dir, &mut tally);
+        let read = read_layout(*layout, dir, &title, &mut tally);
         if read.len() > 1 {
             names.push(read.first().map(|l| l.layout.name.clone()).unwrap_or_default());
         }
@@ -148,7 +161,7 @@ pub fn read_layouts(root: Node, dir: &str, report: &mut Report) -> Vec<ProjectLa
 
 /// A layout's pages, each as a layout of its own: the first under the layout's name, the others
 /// numbered (`Plan (page 2)`).
-fn read_layout(node: Node, dir: &str, tally: &mut Tally) -> Vec<ProjectLayout> {
+fn read_layout(node: Node, dir: &str, title: &str, tally: &mut Tally) -> Vec<ProjectLayout> {
     let given = node.attribute("name").map(str::trim).filter(|n| !n.is_empty()).unwrap_or("Layout");
     tally.cut_names += usize::from(given.chars().nth(MAX_LAYOUT_NAME).is_some());
     let name: String = given.chars().take(MAX_LAYOUT_NAME).collect();
@@ -156,10 +169,13 @@ fn read_layout(node: Node, dir: &str, tally: &mut Tally) -> Vec<ProjectLayout> {
     let dpi = num(node, "printResolution").filter(|d| *d >= 1.0 && *d <= 10_000.0).unwrap_or(300.0);
     // Its pages, each where it starts down the layout, and read (its size) when it is one of
     // the first [`MAX_PAGES`] and reads.
-    let entries = child(node, "PageCollection")
-        .map_or(0, |pc| pc.children().filter(|c| c.has_tag_name("LayoutItem") && c.attribute("type") == Some(PAGE)).count());
+    let collection = child(node, "PageCollection");
+    // The paper: a page's fill symbol's colour (when not white), else its collection's.
+    let paper = collection.and_then(paper_of).flatten();
+    let entries =
+        collection.map_or(0, |pc| pc.children().filter(|c| c.has_tag_name("LayoutItem") && c.attribute("type") == Some(PAGE)).count());
     tally.pages_left += entries.saturating_sub(MAX_PAGE_NODES);
-    let mut pages: Vec<Slot> = child(node, "PageCollection")
+    let mut pages: Vec<Slot> = collection
         .map(|pc| {
             pc.children()
                 .filter(|c| c.has_tag_name("LayoutItem") && c.attribute("type") == Some(PAGE))
@@ -168,22 +184,18 @@ fn read_layout(node: Node, dir: &str, tally: &mut Tally) -> Vec<ProjectLayout> {
                 .map(|(i, p)| Slot {
                     top: p.attribute("position").and_then(|v| pair(v, dpi)).map(|(_, y)| y),
                     page: if i < MAX_PAGES { Page::read(p, dpi) } else { None },
+                    paper: paper_of(p).unwrap_or(paper),
                     layout: None,
                 })
                 .collect()
         })
         .unwrap_or_default();
     if pages.is_empty() {
-        // A layout with no page QGIS can read: A4 portrait, as QGIS starts one.
-        pages.push(Slot { top: Some(0.0), page: Some(Page { top: 0.0, w: 210.0, h: 297.0 }), layout: None });
+        // A layout with no page QGIS can read: A4 portrait, as QGIS starts one, said.
+        tally.no_pages += 1;
+        pages.push(Slot { top: Some(0.0), page: Some(Page { top: 0.0, w: 210.0, h: 297.0 }), paper, layout: None });
     }
     tally.pages_left += pages.iter().filter(|s| s.page.is_none()).count();
-    // The page's paper: its fill symbol's colour, when not white.
-    let paper = child(node, "PageCollection")
-        .and_then(|pc| pc.children().find(|c| c.has_tag_name("symbol")))
-        .and_then(|s| s.descendants().find(|d| d.has_tag_name("layer")))
-        .and_then(|l| super::prop(&super::props(l), "color").and_then(color))
-        .filter(|c| *c != Rgba::rgb(255, 255, 255));
     if child(node, "Atlas").is_some_and(|a| a.attribute("enabled") == Some("1")) {
         tally.atlases += 1;
     }
@@ -191,9 +203,17 @@ fn read_layout(node: Node, dir: &str, tally: &mut Tally) -> Vec<ProjectLayout> {
     for slot in &mut pages {
         let Some(p) = &slot.page else { continue };
         let n = layouts.len();
-        let name = if n == 0 { name.clone() } else { format!("{name} (page {})", n + 1) };
+        let name = if n == 0 {
+            name.clone()
+        } else {
+            // Room for the page's number in a name's characters.
+            let page = format!(" (page {})", n + 1);
+            let room = MAX_LAYOUT_NAME.saturating_sub(page.chars().count());
+            tally.cut_names += usize::from(name.chars().nth(room).is_some());
+            format!("{}{page}", name.chars().take(room).collect::<String>().trim_end())
+        };
         let mut layout = Layout::new(name, p.w, p.h);
-        layout.paper = paper;
+        layout.paper = slot.paper;
         slot.layout = Some(n);
         layouts.push(ProjectLayout { layout, frames: Vec::new(), pictures: Vec::new() });
     }
@@ -212,11 +232,48 @@ fn read_layout(node: Node, dir: &str, tally: &mut Tally) -> Vec<ProjectLayout> {
         .filter(|c| c.has_tag_name("LayoutMultiFrame"))
         .filter_map(|m| Some((m.attribute("uuid")?, m.attribute("type")?)))
         .collect();
-    let pages = Pages::new(pages, entries.max(1));
+    let pages = Pages::new(pages, entries.max(1), name);
+    tally.titled.clear();
     for (_, _, item) in items {
         read_item(item, &pages, &mut layouts, &multiframes, dir, dpi, tally);
     }
+    // A page without a map shows the project's title as written (a frame shows its map's name).
+    for (page, element, n, cut) in std::mem::take(&mut tally.titled) {
+        let Some(l) = layouts.get_mut(page) else { continue };
+        if l.layout.elements.iter().any(|e| matches!(e.kind, ElementKind::MapFrame { .. })) {
+            continue;
+        }
+        if let Some(e) = l.layout.element_mut(element)
+            && let ElementKind::Text { text, .. } = &mut e.kind
+        {
+            tally.project_title = tally.project_title.saturating_sub(n);
+            // Written out no further than a text holds.
+            let mut parts = text.split("{map}");
+            let mut titled = parts.next().unwrap_or_default().to_string();
+            for part in parts {
+                if titled.len() > 4 * MAX_TEXT {
+                    break;
+                }
+                titled.push_str(title);
+                titled.push_str(part);
+            }
+            tally.cut_texts += usize::from(!cut && titled.chars().nth(MAX_TEXT).is_some());
+            *text = titled.chars().take(MAX_TEXT).collect();
+        }
+    }
     layouts
+}
+
+/// The paper a fill symbol under `node` gives: `None` with no symbol, `Some(None)` for white (or a
+/// colour that doesn't read).
+fn paper_of(node: Node) -> Option<Option<Rgba>> {
+    let s = node.children().find(|c| c.has_tag_name("symbol"))?;
+    Some(
+        s.descendants()
+            .find(|d| d.has_tag_name("layer"))
+            .and_then(|l| super::prop(&super::props(l), "color").and_then(color))
+            .filter(|c| *c != Rgba::rgb(255, 255, 255)),
+    )
 }
 
 /// A layout's pages, with where each starts in order (for finding an item's page by halving)
@@ -226,13 +283,15 @@ struct Pages {
     /// (top, index in `slots`), by top, then index.
     order: Vec<(f64, usize)>,
     total: usize,
+    /// The QGIS layout's name.
+    name: String,
 }
 
 impl Pages {
-    fn new(slots: Vec<Slot>, total: usize) -> Pages {
+    fn new(slots: Vec<Slot>, total: usize, name: String) -> Pages {
         let mut order: Vec<(f64, usize)> = slots.iter().enumerate().filter_map(|(i, s)| Some((s.top?, i))).collect();
         order.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
-        Pages { slots, order, total }
+        Pages { slots, order, total, name }
     }
 
     /// The page a point `y` down the layout is on: the one starting last above it.
@@ -264,10 +323,12 @@ const ATTRIBUTE_TABLE: &str = "65649";
 /// The most page entries of one layout looked at.
 const MAX_PAGE_NODES: usize = 10_000;
 
-/// A page of a QGIS layout: where it starts, the page when it is read, and the layout it became.
+/// A page of a QGIS layout: where it starts, the page when it is read, its paper, and the layout
+/// it became.
 struct Slot {
     top: Option<f64>,
     page: Option<Page>,
+    paper: Option<Rgba>,
     layout: Option<usize>,
 }
 
@@ -334,8 +395,12 @@ fn placed(item: Node, pages: &Pages, dpi: f64, tally: &mut Tally) -> Option<Plac
         tally.unplaced += 1;
         return None;
     }
-    // The page its centre is on: the last one starting above it.
-    let Some((number, page, top)) = pages.at(cy).and_then(|(i, s)| Some((i, s.layout?, s.page.as_ref()?.top))) else {
+    // Its page: where QGIS saves it as on its page (`positionOnPage`, its reference point there),
+    // the page starting where the two differ; else the one its top left corner (turned) is on.
+    let on_page = read("positionOnPage").map(|(_, oy)| py - oy + 0.5).filter(|v| v.is_finite());
+    let corner = cy - (w / 2.0) * sin - (h / 2.0) * cos;
+    let Some((number, page, top)) = pages.at(on_page.unwrap_or(corner)).and_then(|(i, s)| Some((i, s.layout?, s.page.as_ref()?.top)))
+    else {
         tally.off_pages += 1;
         return None;
     };
@@ -398,19 +463,16 @@ fn read_item(
         tally.unplaced += 1;
         return;
     };
-    if target.layout.elements.len() >= MAX_ELEMENTS {
+    // A picture is counted where it would come in (one that can't is said as such).
+    if kind != PICTURE && target.layout.elements.len() >= MAX_ELEMENTS {
         tally.over += elements_needed(item, kind);
         return;
     }
     let opacity = num(item, "opacity").unwrap_or(1.0).clamp(0.0, 1.0);
-    if num(item, "blendMode").is_some_and(|b| b != 0.0) {
-        tally.blended += 1;
-    }
-    if child(item, "LayoutObject").is_some_and(|o| {
+    let blended = num(item, "blendMode").is_some_and(|b| b != 0.0);
+    let data_defined = child(item, "LayoutObject").is_some_and(|o| {
         o.descendants().any(|d| d.has_tag_name("Option") && d.attribute("name") == Some("active") && d.attribute("value") == Some("true"))
-    }) {
-        tally.data_defined += 1;
-    }
+    });
     let shown = item.attribute("visibility") != Some("0");
     let exported = item.attribute("excludeFromExports") != Some("1");
     let fade = |c: Rgba| c.with_alpha((f64::from(c.a()) * opacity).round() as u8);
@@ -420,7 +482,7 @@ fn read_item(
     let id = given.map(|i| i.chars().take(MAX_ELEMENT_NAME).collect::<String>());
     match kind {
         MAP => map_item(item, &place, id, target, tally),
-        LABEL => label_item(item, &place, id, fade, target, tally),
+        LABEL => label_item(item, &place, (id, &pages.name), fade, target, tally),
         PICTURE => picture_item(item, &place, id, dir, fade, target, tally),
         SHAPE => shape_item(item, &place, id, fade, target, tally),
         _ => line_item(item, kind, &place, id, fade, target, tally),
@@ -428,6 +490,8 @@ fn read_item(
     // Counted for what came in.
     let added = target.layout.elements.len() > first;
     tally.cut_names += usize::from(added && id_cut);
+    tally.blended += usize::from(added && blended);
+    tally.data_defined += usize::from(added && data_defined);
     tally.translucent += usize::from(added && opacity < 1.0 && matches!(kind, MAP | PICTURE));
     tally.not_exported += usize::from(added && shown && !exported);
     // A hidden item, and one QGIS leaves out of its exports, is kept hidden.
@@ -546,13 +610,24 @@ fn map_item(item: Node, place: &Placed, id: Option<String>, target: &mut Project
     target.frames.push(LayoutFrame { element, extent, crs });
 }
 
-fn label_item(item: Node, place: &Placed, id: Option<String>, fade: impl Fn(Rgba) -> Rgba, target: &mut ProjectLayout, tally: &mut Tally) {
+/// A label, `id` its name and `layout` its QGIS layout's.
+fn label_item(
+    item: Node,
+    place: &Placed,
+    (id, layout): (Option<String>, &str),
+    fade: impl Fn(Rgba) -> Rgba,
+    target: &mut ProjectLayout,
+    tally: &mut Tally,
+) {
     let raw = item.attribute("labelText").unwrap_or_default();
     let html = item.attribute("htmlState") == Some("1");
     tally.html_labels += usize::from(html);
     let plain = if html { annotation::plain(raw) } else { raw.to_string() };
-    let text = tokens(&plain, tally, (place.number, place.pages));
-    tally.cut_texts += usize::from(text.chars().nth(MAX_TEXT).is_some());
+    let titles = tally.project_title;
+    let text = tokens(&plain, tally, (place.number, place.pages), layout);
+    let titles = tally.project_title - titles;
+    let cut = text.chars().nth(MAX_TEXT).is_some();
+    tally.cut_texts += usize::from(cut);
     let text: String = text.chars().take(MAX_TEXT).collect();
     let style = child(item, "text-style");
     let (size, color, bold, italic, spacing, font) = match style {
@@ -585,7 +660,7 @@ fn label_item(item: Node, place: &Placed, id: Option<String>, fade: impl Fn(Rgba
             }
             (size, c, bold, italic, spacing, font)
         }
-        None => (10.0, Rgba::rgb(0, 0, 0), false, false, 0.0, None),
+        None => older_style(item, tally),
     };
     // Qt's alignment flags: across left 1, right 2, centre 4, justified 8; down top 32, bottom 64,
     // centre 128.
@@ -633,17 +708,53 @@ fn label_item(item: Node, place: &Placed, id: Option<String>, fade: impl Fn(Rgba
     let (px, py) = if turned && backdrop.is_some() { (mx.min(my), mx.min(my)) } else { (mx, my) };
     tally.turned_backgrounds += usize::from(turned && backdrop.is_some() && (mx - my).abs() > 1e-9);
     let element = target.layout.add(name, (place.x + mx, place.y + my, place.w - 2.0 * mx, place.h - 2.0 * my), kind);
+    if titles > 0 {
+        tally.titled.push((place.page, element, titles, cut));
+    }
     if turned && let Some(e) = target.layout.element_mut(element) {
         e.background = backdrop.map(|b| Background { padding: px.min(py), ..b }.clamped());
     }
 }
 
+/// A label's style as QGIS 3 wrote it before `text-style` (`LabelFont`, Qt's font description,
+/// and `FontColor`): its size, colour, bold, italic, letter spacing and font. A size that doesn't
+/// read is 10 pt, counted.
+fn older_style(item: Node, tally: &mut Tally) -> (f64, Rgba, bool, bool, f64, Option<String>) {
+    let c = child(item, "FontColor").and_then(rgba_of).unwrap_or(Rgba::rgb(0, 0, 0));
+    let Some(font) = child(item, "LabelFont").and_then(|f| f.attribute("description")) else {
+        return (10.0, c, false, false, 0.0, None);
+    };
+    // Family, size in points, size in pixels, style hint, weight, italic, …
+    let parts: Vec<&str> = font.split(',').map(str::trim).collect();
+    let family = parts.first().filter(|f| !f.is_empty() && !annotation::generic(f)).map(|f| f.to_string());
+    let size = parts.get(1).and_then(|v| v.parse::<f64>().ok()).filter(|v| v.is_finite() && *v > 0.0);
+    tally.font_sizes += usize::from(size.is_none());
+    // Bold from demibold: 63 on Qt 5's scale (to 99), 600 on Qt 6's.
+    let weight = parts.get(4).and_then(|v| v.parse::<i64>().ok()).unwrap_or(50);
+    let bold = (63..=99).contains(&weight) || weight >= 600;
+    let italic = parts.get(5) == Some(&"1");
+    // Underline and strikeout, which RustGIS's text lacks: said.
+    let unread = [(parts.get(6) == Some(&"1"), "underlines"), (parts.get(7) == Some(&"1"), "strikeouts")];
+    tally.unread_texts += usize::from(unread.iter().any(|(set, _)| *set));
+    for (set, what) in unread {
+        if set && !tally.unread_text.contains(&what) {
+            tally.unread_text.push(what);
+        }
+    }
+    (size.unwrap_or(10.0), c, bold, italic, 0.0, family)
+}
+
 /// A label's text with its `[% … %]` expressions as RustGIS's layout tokens where one prints
-/// the same; the others kept as written, counted.
-pub(super) fn tokens(text: &str, tally: &mut Tally, (page, pages): (usize, usize)) -> String {
+/// the same (its QGIS layout's name, `layout`, as written), or in RustGIS's format (counted);
+/// the others kept as written, counted.
+pub(super) fn tokens(text: &str, tally: &mut Tally, (page, pages): (usize, usize), layout: &str) -> String {
     let mut out = String::with_capacity(text.len());
     let mut rest = text;
     while let Some(open) = rest.find("[%") {
+        // Past what a text holds (its characters at most 4 bytes): it is cut there anyway.
+        if out.len() > 4 * MAX_TEXT {
+            return out;
+        }
         out.push_str(&rest[..open]);
         let after = &rest[open + 2..];
         let Some(close) = after.find("%]") else {
@@ -657,16 +768,26 @@ pub(super) fn tokens(text: &str, tally: &mut Tally, (page, pages): (usize, usize
         let token = match compact.as_str() {
             "@layout_page" => Some(if pages > 1 { number.as_str() } else { "{page}" }),
             "@layout_numpages" => Some(if pages > 1 { count.as_str() } else { "{pages}" }),
-            "@layout_name" => Some("{layout}"),
+            "@layout_name" => Some(layout),
             "@atlas_pagename" => Some("{pageName}"),
-            "@map_scale" => Some("{scale}"),
+            "@map_scale" => {
+                tally.formats += 1;
+                Some("{scale}")
+            }
             "@project_crs" => Some("{crs}"),
             "@project_title" => {
                 // The map an import makes is named for the project's title.
                 tally.project_title += 1;
                 Some("{map}")
             }
-            "now()" | "to_date(now())" => Some("{date}"),
+            "now()" => {
+                tally.formats += 1;
+                Some("{date} {time}")
+            }
+            "to_date(now())" => {
+                tally.formats += 1;
+                Some("{date}")
+            }
             // A date in a format of its own (the whole expression): RustGIS's date, noted.
             e if e.strip_prefix("format_date(now(),'").and_then(|f| f.strip_suffix("')")).is_some_and(|f| !f.contains('\'')) => {
                 tally.date_formats += 1;
@@ -709,14 +830,6 @@ fn picture_item(
         tally.svg += 1;
         return;
     }
-    if place.turn.rem_euclid(360.0) != 0.0 || num(item, "pictureRotation").is_some_and(|r| r.rem_euclid(360.0) != 0.0) {
-        tally.picture_turned += 1;
-    }
-    // Resize modes: zoom 0 and zoom-and-resize-frame 3 fit it keeping its aspect, as RustGIS
-    // draws a picture; stretch 1, clip 2 and frame-to-image-size 4 don't.
-    if num(item, "resizeMode").is_some_and(|m| m == 1.0 || m == 2.0 || m == 4.0) {
-        tally.picture_fits += 1;
-    }
     let source = match super::source::local_image_source(file, dir) {
         Ok(super::source::ImageSource::Base64) => file.to_string(),
         Ok(super::source::ImageSource::File(path)) => path,
@@ -728,6 +841,18 @@ fn picture_item(
             return;
         }
     };
+    if target.layout.elements.len() >= MAX_ELEMENTS {
+        tally.over += 1;
+        return;
+    }
+    if place.turn.rem_euclid(360.0) != 0.0 || num(item, "pictureRotation").is_some_and(|r| r.rem_euclid(360.0) != 0.0) {
+        tally.picture_turned += 1;
+    }
+    // Resize modes: zoom 0 and zoom-and-resize-frame 3 fit it keeping its aspect, as RustGIS
+    // draws a picture; stretch 1, clip 2 and frame-to-image-size 4 don't.
+    if num(item, "resizeMode").is_some_and(|m| m == 1.0 || m == 2.0 || m == 4.0) {
+        tally.picture_fits += 1;
+    }
     let element = target.layout.add(
         name_or(id, "Picture"),
         (place.x, place.y, place.w, place.h),
@@ -890,7 +1015,7 @@ fn edges(
 }
 
 impl Tally {
-    fn say(&self, report: &mut Report) {
+    pub(super) fn say(&self, report: &mut Report) {
         let skipped = [
             (self.legends, "legends"),
             (self.scale_bars, "scale bars"),
@@ -904,6 +1029,7 @@ impl Tally {
             (self.svg, "SVG pictures (RustGIS's pictures are PNG or JPEG)"),
             (self.no_picture, "pictures that name no file"),
             (self.unplaced, "items whose place or shape doesn't read"),
+            (self.no_pages, "layouts with no page that reads, given an A4 page"),
             (self.pages_left, &format!("pages past the first {MAX_PAGES} of a layout, or whose size doesn't read")),
             (self.off_pages, "items on those pages"),
             (self.over, &format!("elements past the {MAX_ELEMENTS} a layout keeps")),
@@ -953,9 +1079,13 @@ impl Tally {
             (self.cut_texts, &format!("labels longer than {MAX_TEXT} characters, cut there")),
             (
                 self.cut_names,
-                &format!("layout names longer than {MAX_LAYOUT_NAME} characters and item ids longer than {MAX_ELEMENT_NAME}, cut there"),
+                &format!(
+                    "layout names longer than {MAX_LAYOUT_NAME} characters (a later page's with its number) and item ids longer than {MAX_ELEMENT_NAME}, cut to fit"
+                ),
             ),
             (self.date_formats, "dates in a format of their own, in RustGIS's"),
+            (self.formats, "label expressions printing a date, a time or the map's scale, in RustGIS's format"),
+            (self.font_sizes, "labels in QGIS 3's older style whose font size doesn't read, drawn at 10 pt"),
         ];
         for (n, what) in approximated {
             if n > 0 {

@@ -664,7 +664,7 @@ pub fn read_project(text: &str, dir: &str, images: &mut ReadImage, report: &mut 
     // are checked, and their groups.
     let mut tree = Tree::read(root);
     project_notes(root, report);
-    project.layouts = layout::read_layouts(root, dir, report);
+    project.layouts = layout::read_layouts(root, dir, &project.title, report);
     // The map's rotation: one that doesn't read faces north, noted.
     if let Some(r) = canvas.and_then(|c| child(c, "rotation")).and_then(|r| r.text()).map(str::trim).filter(|r| !r.is_empty()) {
         match r.parse::<f64>().ok().filter(|r| r.is_finite()) {

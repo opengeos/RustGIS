@@ -107,6 +107,21 @@ fn an_import_on_a_copy_lands_its_layouts_with_its_map() {
     assert_eq!(s.project.layouts.len(), 1);
 }
 
+/// A layout that had a QGIS layout's name when the copy started, renamed to that name numbered by
+/// the time it lands, leaves the name free: the QGIS layout takes it, numbered from its own name.
+#[test]
+fn an_import_on_a_copy_numbers_from_the_qgis_names() {
+    let mut s = Session::new(Project::default());
+    s.project.layouts.push(rustgis_map::layout::Layout::new("Sheet A4", 210.0, 297.0));
+    let read = crate::cmd::reads::read_ahead(&mut s, "project.importQgis", &sheets()).unwrap();
+    let done = read.run(&Control::new()).unwrap();
+    if let Some(l) = s.project.layouts.iter_mut().find(|l| l.name == "Sheet A4") {
+        l.name = "Sheet A4 2".into();
+    }
+    let answer = crate::cmd::reads::read_land(&mut s, done).unwrap();
+    assert_eq!(answer["layouts"], json!(["Sheet A4", "Sheet A4 (page 2)", "Sheet Letter"]));
+}
+
 /// A project that holds as many layouts as it can by the time the copy's import lands takes none
 /// of its layouts, says so, and answers none.
 #[test]
