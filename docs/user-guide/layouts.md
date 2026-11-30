@@ -54,8 +54,7 @@ Layouts open as tabs next to the maps; while one is open, its groups lead the Pu
     make, with Create's warnings under it, or its refusal in its place; no layout is made. In the
     desktop app, and in the phone's desktop interface (More › Use the Desktop Interface), it
     draws while the window stays usable, with **Cancel preview**; Preview waits for a cancelled
-    drawing to end. It
-    doesn't wait for tiles, cast shadows or legend pictures still on their way, and says so. The
+    drawing to end. The drawing doesn't wait for tiles, cast shadows or legend pictures still on their way, and says so. The
     picture goes when a choice, the project or the map's view changes; Preview draws it again;
     **Create** makes the layout as the menu does. **Insert Statistic**, on the texts and sources
     steps, adds a layer figure of the active map to the field the cursor was last in there (the note

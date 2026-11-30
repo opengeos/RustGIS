@@ -109,13 +109,18 @@ fn a_preview_does_not_wait_for_tiles() {
     }
     isolate_plugins();
     static HELD: std::sync::Mutex<Vec<Box<dyn std::any::Any + Send>>> = std::sync::Mutex::new(Vec::new());
-    crate::render::rustgis_tiles::cache::set_fetcher(|_, done| HELD.lock().unwrap().push(Box::new(done)));
+    crate::render::rustgis_tiles::cache::set_fetcher(|url, done| {
+        // As a request's failure is noted: under whoever the drawing's thread draws for.
+        rustgis_data::diagnostics::Capture::current().note_absence("GET", &url, 404);
+        HELD.lock().unwrap().push(Box::new(done));
+    });
     let mut s = world();
     s.map_mut().tiles.push(TileLayer::new("Held", TileKind::Raster, "https://tiles.test/held/{z}/{x}/{y}.png"));
     let start = std::time::Instant::now();
     let p = preview(&s, json!({"profile": "a4-portrait"}));
     assert!(start.elapsed() < std::time::Duration::from_secs(20), "waited {:?}", start.elapsed());
     assert!(p.pending.frames);
+    assert!(!s.diagnostics.records().is_empty(), "the drawing's requests are the session's to show");
 }
 
 /// What Create says as notices (the locator map's name cut short) is a warning of the preview too.

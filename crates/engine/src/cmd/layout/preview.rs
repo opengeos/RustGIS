@@ -29,7 +29,6 @@ fn copy_of(s: &Session) -> impl FnOnce() -> (ReadRows, Session) + Send + 'static
     let (extensions, connections, web_logins) = (s.extensions().clone(), s.connections.clone(), s.web_logins.borrowing_open());
     let selections: Vec<(String, String)> =
         s.database_logins.web_selections().into_iter().map(|(origin, id)| (origin.to_string(), id.to_string())).collect();
-    #[cfg(not(target_arch = "wasm32"))]
     let requests = s.diagnostics.capture();
     let (view_size, active_layer, opened) = (s.view_size, s.active_layer, s.opened);
     let (in_place_wait, raster_defaults, grids, auto_cache) =
@@ -46,10 +45,7 @@ fn copy_of(s: &Session) -> impl FnOnce() -> (ReadRows, Session) + Send + 'static
         for (origin, id) in &selections {
             copy.database_logins.select(crate::connections::WEB, origin, id);
         }
-        #[cfg(not(target_arch = "wasm32"))]
-        {
-            copy.requests_into = Some(requests);
-        }
+        copy.requests_into = Some(requests);
         (copy.view_size, copy.active_layer, copy.opened) = (view_size, active_layer, opened);
         (copy.in_place_wait, copy.raster_defaults, copy.offers_grid_downloads, copy.auto_cache) =
             (in_place_wait, raster_defaults, grids, auto_cache);
@@ -70,27 +66,36 @@ pub(crate) fn preview_copy(s: &Session) -> Session {
 
 /// What draws the sheet `layout.publication` with `params` would make, at [`PREVIEW_DPI`] without
 /// waiting for what is still on its way, here or on a thread of its own; `s` doesn't change. Its
-/// refusal is the error. The command reads streamed layers as it does when run on `s`.
+/// refusal is the error, and so is a bug caught in the drawing, with its incident (natively: the
+/// browser stops at a panic). The command reads streamed layers as it does when run on `s`, and
+/// what the whole drawing asks of servers goes in `s`'s Diagnostics.
 pub fn publication_preview_work(s: &Session, params: Value) -> impl FnOnce() -> Result<PublicationPreview, String> + Send + 'static {
-    let copy = copy_of(s);
+    let (copy, requests) = (copy_of(s), s.diagnostics.capture());
     move || {
-        // Bound first, so it is dropped after the copy.
-        let (_retained, mut copy) = copy();
-        let made = copy.run("layout.publication", &params)?;
-        let layout = copy.project.layouts.last().ok_or("no layout")?.clone();
-        let info = PageInfo { page: 1, pages: 1, page_name: String::new() };
-        let (drawn, said) =
-            rustgis_render::shadows_said(|| rustgis_render::layout::render_preview(&layout, &mut copy.project.maps, PREVIEW_DPI, &info));
-        let (pixmap, mut pending) = drawn?;
-        // Cast shadows still being worked out are content on its way too.
-        pending.frames |= said.to_come;
-        // What Create answers, then what it says as notices, then what the drawing left out.
-        let mut warnings: Vec<String> =
-            made["warnings"].as_array().into_iter().flatten().filter_map(|w| w.as_str().map(String::from)).collect();
-        warnings.extend(copy.notices.iter().map(|n| n.text.clone()));
-        warnings.extend(said.notices);
-        Ok(PublicationPreview { pixmap, pending, warnings })
+        let _requests = requests.enter();
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || draw(copy, &params)))
+            .unwrap_or_else(|payload| Err(rustgis_data::incident::bug("The preview", payload.as_ref())))
     }
+}
+
+/// Runs `layout.publication` with `params` on the copy `copy` makes and draws the sheet.
+fn draw(copy: impl FnOnce() -> (ReadRows, Session), params: &Value) -> Result<PublicationPreview, String> {
+    // Bound first, so it is dropped after the copy.
+    let (_retained, mut copy) = copy();
+    let made = copy.run("layout.publication", params)?;
+    let layout = copy.project.layouts.last().ok_or("no layout")?.clone();
+    let info = PageInfo { page: 1, pages: 1, page_name: String::new() };
+    let (drawn, said) =
+        rustgis_render::shadows_said(|| rustgis_render::layout::render_preview(&layout, &mut copy.project.maps, PREVIEW_DPI, &info));
+    let (pixmap, mut pending) = drawn?;
+    // Cast shadows still being worked out are content on its way too.
+    pending.frames |= said.to_come;
+    // What Create answers, then what it says as notices, then what the drawing left out.
+    let mut warnings: Vec<String> =
+        made["warnings"].as_array().into_iter().flatten().filter_map(|w| w.as_str().map(String::from)).collect();
+    warnings.extend(copy.notices.iter().map(|n| n.text.clone()));
+    warnings.extend(said.notices);
+    Ok(PublicationPreview { pixmap, pending, warnings })
 }
 
 /// [`publication_preview_work`], done here.

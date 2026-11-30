@@ -569,6 +569,8 @@ pub fn show(app: &mut RustGisApp, ctx: &egui::Context) {
     let (mut open, mut close, mut create) = (true, false, false);
     // What the map step's conversion of the coordinates lost, said once.
     let mut lost = Vec::new();
+    // A bug the preview's drawing met, said once.
+    let mut bug = None;
     // Narrower on a screen too narrow for it, as the other dialogs are.
     let frame = egui::Frame::window(&ctx.global_style());
     let screen = ctx.content_rect();
@@ -627,7 +629,7 @@ pub fn show(app: &mut RustGisApp, ctx: &egui::Context) {
                             Step::Sources => sources_step(ui, &mut d, app.session.map()),
                             Step::Reference => reference_step(ui, &mut d),
                             Step::Accent => accent_step(ui, &mut d, t.accent),
-                            Step::Review => review_step(ui, &app.session, &mut d, app.reads_off_frame),
+                            Step::Review => bug = review_step(ui, &app.session, &mut d, app.reads_off_frame),
                         });
                 });
                 if let Some(step) = picked {
@@ -655,8 +657,8 @@ pub fn show(app: &mut RustGisApp, ctx: &egui::Context) {
                 });
             });
         });
-    for lost in lost {
-        app.session.warn(lost);
+    for said in lost.into_iter().map(String::from).chain(bug) {
+        app.session.warn(said);
     }
     // A layout the command refuses is said (a map with no extent), and the wizard stays.
     if create {

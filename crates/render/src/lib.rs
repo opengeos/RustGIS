@@ -9195,10 +9195,15 @@ pub(crate) fn without_shadow_wait<T>(f: impl FnOnce() -> T) -> T {
 /// Runs `f` (a publication preview's page) with its frames drawn with the tiles that have come,
 /// rather than waiting for the others.
 pub(crate) fn without_tile_wait<T>(f: impl FnOnce() -> T) -> T {
-    let before = NO_TILE_WAIT.with(|c| c.replace(true));
-    let out = f();
-    NO_TILE_WAIT.with(|c| c.set(before));
-    out
+    /// Puts the flag back however `f` ends: a panic caught above it leaves the wait on.
+    struct Before(bool);
+    impl Drop for Before {
+        fn drop(&mut self) {
+            let _ = NO_TILE_WAIT.try_with(|c| c.set(self.0));
+        }
+    }
+    let _before = Before(NO_TILE_WAIT.with(|c| c.replace(true)));
+    f()
 }
 
 /// Runs `f`, which draws one frame, and whether that frame had cast shadows still to come; what
@@ -10669,6 +10674,14 @@ mod tests {
         let a = beach.angle.expect("turned").to_degrees();
         // The coast runs up to the right on the screen (y down: along -45°); square to it, 45°.
         assert!((a.rem_euclid(180.0) - 45.0).abs() < 0.5, "{a}");
+    }
+
+    /// A preview's drawing that panics leaves the tile wait as it was.
+    #[test]
+    fn a_panicking_preview_leaves_the_tile_wait_on() {
+        let panicked = std::panic::catch_unwind(|| without_tile_wait(|| panic!("a drawing's bug")));
+        assert!(panicked.is_err());
+        assert!(!NO_TILE_WAIT.with(std::cell::Cell::get));
     }
 
     /// A drawing that panics (a command's panic is caught) leaves nothing noted: reads outside a
