@@ -887,10 +887,10 @@ are), an empty polygon, or one with a coordinate that isn't a number. Clip also 
 whose polygons, unioned, have no area, and the others a feature of several parts that, unioned, come
 to nothing (Update writes it as it is), saying how many. An input polygon with a coordinate that
 isn't a number is left out by Clip, Intersect and Split and kept uncut by the others, and a line is
-broken at one; each is said, with how many. Clip also says how many input features it leaves out for having no geometry, or
-an empty one. When none of the features of that layer is left, Clip, Intersect and Split, whose
-result would be empty, stop with an error. In all of them, a feature selected twice in that layer is
-used once.
+broken at one; each is said, with how many. Clip also says how many input features it leaves out
+for having no geometry, or an empty one. When none of the features of that layer is left, Clip,
+Intersect and Split, whose result would be empty, stop with an error. In all of them, a feature
+selected twice in that layer is used once.
 
 **Near** (`near`) copies `input` and adds, for each feature, the nearest feature of `near`: its OID
 as the attribute table shows it (`near_fid`), the distance to it (`near_dist`, in `units`,

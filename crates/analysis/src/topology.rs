@@ -128,7 +128,7 @@ pub fn merge(geoms: &[Geometry]) -> Result<(Geometry, usize), &'static str> {
             let union = rustgis_data::overlay::union_all(all.iter());
             let merged = from_multipolygon(&union).ok_or(nothing)?;
             let step = rustgis_data::overlay::grid_step(all.iter().flat_map(|p| p.coords_iter()).map(|c| (c.x, c.y)));
-            let thin = step.map_or(Some(0), |step| thinned(&all, &union, step));
+            let thin = step.and_then(|step| thinned(&all, &union, step));
             let thin = thin.ok_or("one is too small or thin beside the distance between them")?;
             Ok((merged, thin))
         }
@@ -1224,6 +1224,9 @@ mod tests {
         assert_eq!(merge(&[square(0.0, 1.0), square(1.0, f64::NAN)]), Err("one has a coordinate that isn't a number"));
         // Slivers along a neighbour, or in it, are in the result; one with no area has none to lose.
         let sliver = poly(&[(100.0, 0.0), (100.0 + 1e-9, 50.0), (100.0, 100.0), (100.0, 0.0)]);
+        // So small that their own coordinates have no grid, though the union scales them: refused, as
+        // what it lost can't be told.
+        assert!(merge(&[square(0.0, 1e-305), square(2e-305, 1e-305)]).is_err());
         // Those that could have lost something are counted: a triangle too, whose corners each meet a
         // square but whose sides between them are lost.
         let at = |x: f64, y: f64| {

@@ -278,6 +278,10 @@ where
         return union_near(polys);
     }
     let near = Near::of(all().map(|c| [c.x, c.y]));
+    // A stray tiny coordinate among ordinary ones needs nothing, and no copy.
+    if near == Near::AS_IS {
+        return union_near(polys);
+    }
     let moved: Vec<Polygon<f64>> = polys.map(|p| p.map_coords(|c| near.to([c.x, c.y]).into())).collect();
     union_near(moved.iter()).map_coords(|c| near.back([c.x, c.y]).into())
 }
