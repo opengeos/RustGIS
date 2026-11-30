@@ -6286,6 +6286,7 @@ fn render_frame(
                 // in view once the polygon has left it.
                 let locked_rounds: std::collections::HashSet<u64> = lock
                     .iter()
+                    .filter(|_| any_inside)
                     .flat_map(|locks| locks.iter())
                     .filter(|((layer, ..), place)| *layer == lid && place.place >= 2)
                     .map(|((_, feature, ..), _)| *feature)
@@ -6790,8 +6791,8 @@ fn render_frame(
                             };
                             // Whether its label point is in the view shown.
                             let own_seen = point.is_some() && in_view((x as f32, y as f32));
-                            // Its part's rings as shown, whole and cut to the view: each thinned once,
-                            // for the search inside and the box round it alike.
+                            // Its part's rings as shown, whole and cut to the view: each thinned once.
+                            // The box round it is the whole one's, which the search inside thins first.
                             let rings: [std::cell::OnceCell<_>; 2] = Default::default();
                             let ringed = |clip: bool| {
                                 rings[usize::from(clip)].get_or_init(|| area_labels::shown_rings(ctx, g, shown, clip)).as_ref()
@@ -6801,7 +6802,7 @@ fn render_frame(
                             // the map place it was locked at (not what a search finds now, as along
                             // a flat stretch many places are as good); not locked, the pole, when a
                             // search finds one in view, or with its label point out of view too, the
-                            // pole of its part in view (#3276). Locked at the place after, neither.
+                            // pole of its part in view (#3276). Locked at a later place, neither.
                             let first = match locked_at {
                                 _ if !tries => None,
                                 Some(0) => {
@@ -6860,7 +6861,7 @@ fn render_frame(
                             } else if tries
                                 && turned.is_none()
                                 && locked_at.is_none()
-                                && let Some((left, top, right, bottom)) = ringed(!own_seen).and_then(|r| area_labels::around(r))
+                                && let Some((left, top, right, bottom)) = ringed(false).and_then(|r| area_labels::around(r))
                                 && (bw * label_factor > right - left || bh * label_factor > bottom - top)
                             {
                                 let along = |d: f32, lo: f32, hi: f32| {

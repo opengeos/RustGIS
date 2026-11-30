@@ -812,8 +812,7 @@ Turn labels on per layer (Labeling › Labels › **Label**), then:
   the first place inside out of view, the label starts where it goes without this. With both
   places inside out of view, it goes where its shape fits best inside the part of the polygon in
   view, the view's edges counting as the polygon's own: it follows that part as the map moves (Lock
-  holds it), and if another label takes its place it goes round that part when its name doesn't
-  fit it. On a multipolygon this is the part its label is for;
+  holds it), and if another label takes its place it goes round the polygon as above. On a multipolygon this is the part its label is for;
   other parts in view don't take it. On the globe only the part on this side of the horizon counts:
   the shape is fitted to it, and what is behind the horizon is out of view. On a polygon more than
   64 times longer than wide on screen, once narrowed to the text's shape, only its first 64 widths

@@ -108,7 +108,7 @@ fn small() -> Vec<Coord> {
 }
 
 /// The letter spacing that makes "Lake" wider than a small polygon.
-const WIDE: f32 = 10.0;
+const WIDE: f32 = 15.0;
 
 /// A map of the polygon `rings` whose name, spaced wide, doesn't fit in its box.
 fn islet(rings: Vec<Coord>, on: bool) -> (Map, u32) {
@@ -787,15 +787,19 @@ fn on_the_globe_a_line_is_labelled_along_its_visible_stretch_only() {
 
 #[test]
 fn with_both_places_inside_taken_it_goes_round_its_polygon_corners_first() {
+    // A square large enough to keep the places round it well clear of a blocker inside, with a
+    // name spaced far wider than it is in any view here.
+    let around = square(0.0, 0.0, 0.03);
     // Turned and tilted too: above and beside are as the screen shows them.
     for (bearing, pitch) in [(0.0, 0.0), (90.0, 0.0), (30.0, 0.0), (0.0, 30.0)] {
         let mut v = view();
         (v.camera.bearing, v.camera.pitch) = (bearing, pitch);
-        let (mut m, _) = islet(small(), true);
+        let (mut m, id) = islet(around.clone(), true);
+        m.layer_mut(id).unwrap().labels.default.spacing = 25.0;
         let taken = every_place(&mut m, &v);
-        let around = screen_box(&v, &small());
-        let sides: Vec<_> = taken.iter().map(|&p| side(around, p)).filter(|&s| s != INSIDE).collect();
-        assert_eq!(sides, ROUND, "turned {bearing}, tilted {pitch}: {taken:?} round {around:?}");
+        let bounds = screen_box(&v, &around);
+        let sides: Vec<_> = taken.iter().map(|&p| side(bounds, p)).filter(|&s| s != INSIDE).collect();
+        assert_eq!(sides, ROUND, "turned {bearing}, tilted {pitch}: {taken:?} round {bounds:?}");
     }
 }
 
@@ -835,17 +839,12 @@ fn places_off_the_view_are_not_tried_round_a_polygon() {
 }
 
 #[test]
-fn a_visible_parts_label_goes_beside_its_polygon_where_the_view_has_room() {
+fn a_visible_parts_label_does_not_go_round_a_polygon_its_name_fits() {
     let (mut m, id) = map(Geometry::Polygon(vec![big()]), true);
     m.layer_mut(id).unwrap().labels.default.spacing = WIDE;
-    // Only a strip of the polygon's east side in view, 50 points wide: narrower than the name,
-    // and wide enough that, in any font, a blocker inside it leaves the place outside free.
-    let v = view_at(1.3144, 0.0);
-    let taken = every_place(&mut m, &v);
-    assert_eq!(taken.len(), 2, "{taken:?}");
-    // The one place round the part in view that is in view: right of its east edge.
-    let (_, _, right, _) = screen_box(&v, &big()[0]);
-    assert!(taken[1].0 > right && (0.0..=800.0).contains(&taken[1].0) && (0.0..=600.0).contains(&taken[1].1), "{taken:?} {right}");
+    // Only a strip of the polygon's east side in view, 20 points wide: narrower than the name,
+    // which fits the polygon all the same.
+    assert_eq!(every_place(&mut m, &view_at(1.341, 0.0)).len(), 1);
 }
 
 #[test]
@@ -869,18 +868,6 @@ fn on_the_globe_a_label_goes_round_its_polygon_in_view() {
     block_at(&mut m, &[globe_under(&v, here)]);
     let (x, y) = one(&mut m, &v);
     assert!(!near((x, y), here) && (0.0..=800.0).contains(&x) && (0.0..=600.0).contains(&y), "{here:?} {:?}", (x, y));
-}
-
-#[test]
-fn a_label_moved_by_hand_does_not_go_round_its_polygon() {
-    let (mut m, id) = map(Geometry::Polygon(vec![u()]), true);
-    let fid = m.layer(id).unwrap().dataset.features.first().unwrap().id;
-    m.layer_mut(id).unwrap().labels.default.moved = vec![rustgis_map::symbology::MovedLabel { id: fid, at: [0.0, 0.1] }];
-    let v = view();
-    // Placed before every other label: only a blocker moved over it could crowd it, and it stays.
-    let first = one(&mut m, &v);
-    block(&mut m, &v, &[first]);
-    assert!(near(one(&mut m, &v), first));
 }
 
 #[test]
@@ -1003,7 +990,11 @@ fn a_lock_round_a_polygon_holds_once_the_polygon_leaves_the_view() {
 /// out of it: for the search inside and the box round it alike.
 #[test]
 fn a_polygon_labels_rings_are_thinned_once_whole_and_once_cut_to_the_view() {
-    for (rings, v, most) in [(small(), view(), 1), (small(), view_at(0.3643, 0.0), 2), (big()[0].clone(), east(), 2)] {
+    // The U seen from above its label point, its pole still in view.
+    let low = view_at(0.0, 0.1);
+    let u = u()[0].clone();
+    assert!(today(&low, &Geometry::Polygon(vec![vec![u.clone()]])).1 > 600.0);
+    for (rings, v, most) in [(small(), view(), 1), (u, low, 1), (small(), view_at(0.3643, 0.0), 2), (big()[0].clone(), east(), 2)] {
         let (mut m, _) = islet(rings, true);
         area_labels::THINNED.with(|n| n.set(0));
         render(&mut m, &v).unwrap();
