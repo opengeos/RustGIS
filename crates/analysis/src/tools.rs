@@ -1657,7 +1657,7 @@ fn say_uncut(r: &mut ToolResult, tool: &str, ds: &Dataset, rows: &[usize], kept:
 /// Says how many input lines have a coordinate that isn't finite: [`part`] breaks them there, without
 /// the segments that meet it.
 fn say_broken(r: &mut ToolResult, tool: &str, ds: &Dataset, rows: &[usize]) {
-    let broken = |g: &Geometry| matches!(g, Geometry::Line(parts) if parts.iter().flatten().any(|c| !c.is_finite()));
+    let broken = |g: &Geometry| matches!(g, Geometry::Line(parts) if parts.iter().flatten().any(crate::convert::not_finite));
     let n = rows.iter().filter(|&&r| ds.features.geometry(r).is_some_and(broken)).count();
     if n > 0 {
         r.losses.push(rustgis_data::loss::LossMessage {
@@ -1977,7 +1977,7 @@ fn part(g: &Geometry, mask: &MultiPolygon<f64>, inside: bool) -> Option<Geometry
         }
         // Broken here, in the line's own coordinates: an infinite latitude is a pole in the plane.
         Geometry::Line(parts) => {
-            let runs = parts.iter().flat_map(|p| p.split(|c| !c.is_finite())).map(crate::convert::ring);
+            let runs = parts.iter().flat_map(|p| p.split(crate::convert::not_finite)).map(crate::convert::ring);
             from_line(&mask.clip(&geo::MultiLineString::new(runs.collect()), !inside))
         }
         Geometry::Point(_) | Geometry::MultiPoint(_) => {
@@ -16071,9 +16071,10 @@ mod tests {
     /// A line breaks at a coordinate that isn't a number: an infinite latitude isn't taken for a pole.
     #[test]
     fn clip_breaks_a_line_at_a_coordinate_that_is_not_a_number() {
+        use crate::convert::not_finite;
         let at = |x, y| Coord::new(x, y);
         let mask = union_all(&to_multipolygon(&sq(0.0, 0.0, 1.0)).unwrap());
-        for bad in [at(0.75, f64::INFINITY), at(0.75, f64::NAN), at(f64::INFINITY, 0.5)] {
+        for bad in [at(0.75, f64::INFINITY), at(0.75, f64::NAN), at(f64::INFINITY, 0.5), at(1e308, 0.5)] {
             let line = Geometry::Line(vec![vec![at(0.25, 0.5), at(0.5, 0.5), bad]]);
             let Some(Geometry::Line(parts)) = part(&line, &mask, true) else { panic!("a line") };
             assert!(parts.iter().flatten().all(|c| (c.y - 0.5).abs() < 1e-8 && c.x < 0.5 + 1e-8), "{parts:?}");
@@ -16088,6 +16089,7 @@ mod tests {
                 let m = Map(HashMap::from([("lines".to_string(), lines), ("masks".to_string(), masks)]));
                 said(&crate::run(id, &m, &serde_json::json!({"input": "lines", other: "masks"})).unwrap())
             };
+            assert!(not_finite(&at(1e308, 0.0)) && !not_finite(&at(1e200, 90.0)));
             let note = "1 line feature(s) of 'lines' have a coordinate that isn't a number";
             assert!(said(f64::NAN).iter().any(|m| m.contains(note)), "{id}: {:?}", said(f64::NAN));
             assert!(!said(0.5).iter().any(|m| m.contains("isn't a number")), "{id}: {:?}", said(0.5));
