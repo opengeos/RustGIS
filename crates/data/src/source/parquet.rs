@@ -409,12 +409,15 @@ impl ParquetSource {
             src.info.geometry_type = super::peek_kind(&src);
         }
         let assumed = |n: &crate::loss::Note| n.loss == Some(crate::loss::LossCode::AssumedCrs);
-        if column.unknown_crs || column.notes.iter().any(assumed) {
+        let in_assumed = column.notes.iter().any(assumed);
+        if src.reproject.t.is_none() {
             // Nothing of a file read by its address is fetched only to word a notice.
             let known = Some(src.info.extent).filter(|e| !e.is_empty() || src.remote.is_some()).or_else(|| src.peek_extent());
             let known = known.unwrap_or(Extent::EMPTY);
             if column.unknown_crs {
                 src.info.notes.push(declared::unknown_note(&known));
+            } else if known.beyond_lonlat() && !in_assumed {
+                src.info.notes.push(column.beyond_note());
             } else if known.beyond_lonlat() {
                 let notes = std::mem::take(&mut src.info.notes);
                 for note in notes.iter().cloned() {

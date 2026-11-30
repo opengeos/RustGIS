@@ -154,6 +154,13 @@ impl Column {
         })
     }
 
+    /// The notice for coordinates read as longitude/latitude that aren't, as a Shapefile's: the
+    /// file says they are, or it says nothing (no native type and no `geo` metadata).
+    pub(super) fn beyond_note(&self) -> Note {
+        let text = "coordinates are not longitude/latitude; RustGIS reads them as WGS 84 and they may draw out of place: load the layer and give its system with Define Projection";
+        if self.native.is_some() || self.meta().is_some() { Note::plain(text) } else { Note::loss(LossCode::AssumedCrs, text) }
+    }
+
     /// The `geo` metadata's entry for this column.
     pub(super) fn meta(&self) -> Option<&Value> {
         self.columns().and_then(|c| c.get(&self.name))
@@ -674,6 +681,21 @@ mod tests {
         ] {
             let reader = SerializedFileReader::new(bytes::Bytes::from(file(&columns, DEGREES, &metadata))).unwrap();
             assert_eq!(Column::find(reader.metadata()).unwrap().plain_bbox, plain, "{columns:?}");
+        }
+    }
+
+    /// Coordinates that can't be degrees in a file that says they are, or that says nothing.
+    #[test]
+    fn coordinates_beyond_degrees_are_said() {
+        for (ty, metadata, loss) in [
+            (None, vec![], Some(LossCode::AssumedCrs)),
+            (geometry(None), vec![], None),
+            (geometry(Some("OGC:CRS84")), vec![], None),
+            (None, vec![geo("1.1.0", json!({}))], None),
+        ] {
+            let all = notes(&open(&[("geometry", ty.clone())], UTM, &metadata));
+            assert!(all.len() == 1 && all[0].0 == loss && all[0].1.contains("Define Projection"), "{ty:?}: {all:?}");
+            assert_eq!(notes(&open(&[("geometry", ty)], DEGREES, &metadata)), []);
         }
     }
 
