@@ -1,7 +1,7 @@
 //! The attribute table element.
 
 use super::*;
-use rustgis_map::layout::{TABLE_TEXT_PT, TableRows, table_row_count, table_row_order};
+use rustgis_map::layout::{TABLE_TEXT_PT, TableRows, table_listing};
 
 /// How a table is laid out: the rows and fields it shows, its text and whether it is headed.
 #[derive(Clone, Copy)]
@@ -74,7 +74,7 @@ pub fn tables_cut(layout: &Layout, maps: &[Map], dpi: f64) -> Vec<TableCut> {
         let r = Rect::from_xywh((e.x * k) as f32, (e.y * k) as f32, ((e.w * k) as f32).max(1.0), ((e.h * k) as f32).max(1.0))?;
         let listed = TableRows { sort: sort.as_deref(), descending: *descending, selected_only: *selected_only };
         let look = TableLook { rows: *rows, fields, text_size: *text_size, header: *header, listed };
-        let listable = table_row_count(layer, listed);
+        let listable = table_listing(layer, listed).count();
         let fit = table_fit(r, look, ds.fields.len(), listable, ppp);
         let asked = asked_columns(look, ds.fields.len());
         let shown_rows = (fit.rows, (*rows).min(listable));
@@ -128,8 +128,8 @@ pub fn table_cut_notice(cut: &[TableCut]) -> Option<String> {
 pub(super) fn table(pm: &mut Canvas, r: Rect, layer: &rustgis_map::Layer, look: TableLook, ink: Option<Rgba>, ppp: f64) {
     let ppp = ppp as f32;
     let ds = &layer.dataset;
-    let listable = table_row_count(layer, look.listed);
-    let TableFit { pt, px, row_h, col_w, cols, rows: n } = table_fit(r, look, ds.fields.len(), listable, ppp);
+    let listing = table_listing(layer, look.listed);
+    let TableFit { pt, px, row_h, col_w, cols, rows: n } = table_fit(r, look, ds.fields.len(), listing.count(), ppp);
     // Each column shown: its field's place in the layer, and its heading.
     let columns: Vec<(Option<usize>, &str)> = if look.fields.is_empty() {
         ds.fields.iter().enumerate().take(cols).map(|(i, f)| (Some(i), f.display())).collect()
@@ -184,7 +184,7 @@ pub(super) fn table(pm: &mut Canvas, r: Rect, layer: &rustgis_map::Layer, look: 
             );
         }
     }
-    for (line, row) in table_row_order(layer, look.listed, n).into_iter().enumerate() {
+    for (line, row) in listing.first(n).into_iter().enumerate() {
         let y = r.y() + row_h * (line + head) as f32;
         if line % 2 == 1
             && let Some(b) = Rect::from_xywh(r.x(), y, col_w * cols as f32, row_h)

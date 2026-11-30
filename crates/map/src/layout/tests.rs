@@ -2261,7 +2261,7 @@ fn a_colorbars_label_size_and_decimals_out_of_range_are_counted() {
 fn a_table_lists_rows_sorted_and_selected() {
     let mut layer = crate::Layer::new(1, places());
     let order = |layer: &crate::Layer, sort: Option<&str>, descending, selected_only, limit| {
-        table_row_order(layer, TableRows { sort, descending, selected_only }, limit)
+        table_listing(layer, TableRows { sort, descending, selected_only }).first(limit)
     };
     assert_eq!(order(&layer, None, false, false, 3), [0, 1, 2]);
     assert_eq!(order(&layer, None, true, false, 20), [0, 1, 2, 3, 4, 5, 6], "no field to turn round");
@@ -2278,16 +2278,16 @@ fn a_table_lists_rows_sorted_and_selected() {
     assert_eq!(order(&layer, Some("gone"), true, false, 3), [0, 1, 2]);
     assert_eq!(order(&layer, Some("PEOPLE"), false, false, 3), [0, 1, 2]);
     let selected = TableRows { selected_only: true, ..TableRows::default() };
-    assert!(order(&layer, None, false, true, 20).is_empty() && table_row_count(&layer, selected) == 0);
+    assert!(order(&layer, None, false, true, 20).is_empty() && table_listing(&layer, selected).count() == 0);
     // Each once, in the layer's order, and none past its last row.
     layer.selection = vec![6, 0, 3, 0, 99];
-    assert_eq!(table_row_count(&layer, selected), 3);
+    assert_eq!(table_listing(&layer, selected).count(), 3);
     assert_eq!(order(&layer, None, false, true, 20), [0, 3, 6]);
     assert_eq!(order(&layer, None, false, true, 2), [0, 3]);
     assert_eq!(order(&layer, Some("people"), false, true, 20), [6, 3, 0]);
     assert_eq!(order(&layer, Some("people"), true, true, 2), [0, 3]);
-    assert_eq!(table_row_count(&layer, TableRows::default()), 7);
-    layer.dataset.features.truncate(0);
+    assert_eq!(table_listing(&layer, TableRows::default()).count(), 7);
+    layer.dataset.features.clear();
     assert!(order(&layer, Some("people"), false, false, 500).is_empty());
 }
 
@@ -2301,11 +2301,12 @@ fn a_tables_sort_reads_values_as_the_attribute_table_does() {
             ds.push(None, vec![v]);
         }
         let look = TableRows { sort: Some("v"), ..TableRows::default() };
-        table_row_order(&crate::Layer::new(1, ds), look, 10)
+        table_listing(&crate::Layer::new(1, ds), look).first(10)
     };
     let text = |t: &str| Value::Text(t.into());
     assert_eq!(sorted(FieldType::Text, vec![text("beta"), text("Alpha"), text("gamma")]), [1, 0, 2]);
-    assert_eq!(sorted(FieldType::Date, vec![text("2024-02-01"), text("2023-12-31"), text("2024-01-15")]), [1, 2, 0]);
+    let date = |d: &str| Value::Date(rustgis_data::Date::parse(d).unwrap());
+    assert_eq!(sorted(FieldType::Date, vec![date("2024-02-01"), date("2023-12-31"), date("2024-01-15")]), [1, 2, 0]);
     let float = Value::Float;
     assert_eq!(sorted(FieldType::Double, vec![float(2.0), float(f64::NAN), float(1.0), Value::Null]), [1, 3, 2, 0]);
 }
@@ -2326,6 +2327,6 @@ fn a_tables_first_rows_of_many_are_the_whole_sorts_first() {
             (if descending { -n } else { n }, row)
         });
         let look = TableRows { sort: Some("n"), descending, selected_only: false };
-        assert_eq!(table_row_order(&layer, look, 500), whole[..500]);
+        assert_eq!(table_listing(&layer, look).first(500), whole[..500]);
     }
 }

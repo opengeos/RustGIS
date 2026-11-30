@@ -458,17 +458,24 @@ pub struct TableRows<'a> {
     pub selected_only: bool,
 }
 
-/// The selected rows of `layer`, each once, in the layer's order.
-fn table_selection(layer: &crate::Layer) -> Vec<usize> {
-    let mut rows: Vec<usize> = layer.selection.iter().copied().filter(|r| *r < layer.dataset.features.len()).collect();
-    rows.sort_unstable();
-    rows.dedup();
-    rows
+/// The features of a layer a table has to list from, whatever rows it asks for: its selected rows,
+/// worked out once for the count and the order, or all of them.
+pub struct TableListing<'a> {
+    layer: &'a crate::Layer,
+    look: TableRows<'a>,
+    /// The selected rows, each once, in the layer's order; none when every row is listed from.
+    selected: Option<Vec<usize>>,
 }
 
-/// How many features of `layer` a table has to list from, whatever rows it asks for.
-pub fn table_row_count(layer: &crate::Layer, look: TableRows) -> usize {
-    if look.selected_only { table_selection(layer).len() } else { layer.dataset.features.len() }
+/// What a table showing `look` lists from in `layer`.
+pub fn table_listing<'a>(layer: &'a crate::Layer, look: TableRows<'a>) -> TableListing<'a> {
+    let selected = look.selected_only.then(|| {
+        let mut rows: Vec<usize> = layer.selection.iter().copied().filter(|r| *r < layer.dataset.features.len()).collect();
+        rows.sort_unstable();
+        rows.dedup();
+        rows
+    });
+    TableListing { layer, look, selected }
 }
 
 /// A feature in a table's order: by its value, then by its place in the layer.
@@ -503,37 +510,44 @@ impl PartialEq for Sorted<'_> {
 
 impl Eq for Sorted<'_> {}
 
-/// The first `limit` rows of `layer` a table lists. Values order as the attribute table orders a
-/// column, equal ones in the layer's order. Sorted, only the `limit` best rows seen so far are
-/// held (a heap), not the whole layer's order: a table shows a few hundred rows of what may be
-/// millions.
-pub fn table_row_order(layer: &crate::Layer, look: TableRows, limit: usize) -> Vec<usize> {
-    let ds = &layer.dataset;
-    let selected = look.selected_only.then(|| table_selection(layer));
-    // Spelled as stored, as a column's field is.
-    let field = look.sort.and_then(|name| ds.fields.iter().position(|f| f.name == name));
-    let Some(field) = field else {
-        return match selected {
-            Some(rows) => rows.into_iter().take(limit).collect(),
-            None => (0..ds.features.len().min(limit)).collect(),
-        };
-    };
-    let mut best = std::collections::BinaryHeap::new();
-    let mut offer = |row: usize| {
-        let next = Sorted { value: ds.value(row, field), row, descending: look.descending };
-        if best.len() < limit {
-            best.push(next);
-        } else if let Some(mut last) = best.peek_mut()
-            && next < *last
-        {
-            *last = next;
-        }
-    };
-    match selected {
-        Some(rows) => rows.into_iter().for_each(&mut offer),
-        None => (0..ds.features.len()).for_each(&mut offer),
+impl TableListing<'_> {
+    /// How many features there are to list.
+    pub fn count(&self) -> usize {
+        self.selected.as_ref().map_or(self.layer.dataset.features.len(), Vec::len)
     }
-    best.into_sorted_vec().into_iter().map(|s| s.row).collect()
+
+    /// The first `limit` rows the table lists. Values order as the attribute table orders a column,
+    /// equal ones in the layer's order. Sorted, only the `limit` best rows seen so far are held (a
+    /// heap), not the whole layer's order: a table shows a few hundred rows of what may be
+    /// millions.
+    pub fn first(self, limit: usize) -> Vec<usize> {
+        let ds = &self.layer.dataset;
+        let descending = self.look.descending;
+        // Spelled as stored, as a column's field is.
+        let field = self.look.sort.and_then(|name| ds.fields.iter().position(|f| f.name == name));
+        let Some(field) = field else {
+            return match self.selected {
+                Some(rows) => rows.into_iter().take(limit).collect(),
+                None => (0..ds.features.len().min(limit)).collect(),
+            };
+        };
+        let mut best = std::collections::BinaryHeap::new();
+        let mut offer = |row: usize| {
+            let next = Sorted { value: ds.value(row, field), row, descending };
+            if best.len() < limit {
+                best.push(next);
+            } else if let Some(mut last) = best.peek_mut()
+                && next < *last
+            {
+                *last = next;
+            }
+        };
+        match self.selected {
+            Some(rows) => rows.into_iter().for_each(&mut offer),
+            None => (0..ds.features.len()).for_each(&mut offer),
+        }
+        best.into_sorted_vec().into_iter().map(|s| s.row).collect()
+    }
 }
 
 impl ElementKind {
