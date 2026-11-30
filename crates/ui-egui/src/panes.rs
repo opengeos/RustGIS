@@ -7768,12 +7768,12 @@ fn raster_symbology(app: &mut RustGisApp, ui: &mut Ui, l: &Layer, t: &Tokens) {
                     ("Aerial perspective", ae, 0.0..=1.0, 0.01, 8),
                     ("Terrain type", tt, -1.0..=1.0, 0.01, 9),
                     ("Flat-area detail", flats.map_or(0.0, |f| f.amount), 0.0..=1.0, 0.01, 10),
-                    ("Generalise", *generalize, 0.0..=GENERALIZE_MAX, 1.0, 12),
                 ];
-                // Its neighbourhood, once it is on.
+                // Its neighbourhood, once it is on, right below it.
                 if let Some(f) = flats {
                     rows.push(("Flat-area size", f64::from(f.size), 1.0..=f64::from(Flats::MAX_SIZE), 1.0, 11));
                 }
+                rows.push(("Generalise", *generalize, 0.0..=GENERALIZE_MAX, 1.0, 12));
                 for (label, v, range, speed, which) in rows {
                     let input_label = ui.label(tl!(label));
                     let mut x = v;
@@ -10757,7 +10757,8 @@ pub(crate) mod tests {
 
     /// A Shaded Relief's style pane sets its generalisation (#3145), in metres: a size smooths the
     /// heights its light reads, 0 turns it off again, and the field goes no further than the
-    /// command takes.
+    /// command takes. It comes after flat ground's detail and its size, which stay together
+    /// (#3456 review).
     #[test]
     fn the_relief_pane_sets_its_generalisation() {
         use egui::accesskit::{Action, ActionData, ActionRequest, Role};
@@ -10791,8 +10792,8 @@ pub(crate) mod tests {
             },
             None => panic!("no raster"),
         };
-        let set = |h: &mut egui_kittest::Harness<'_, RustGisApp>, value: f64| {
-            let (node, tree) = h.get_by_role_and_label(Role::SpinButton, "Generalise").accesskit_node().locate();
+        let set_field = |h: &mut egui_kittest::Harness<'_, RustGisApp>, label: &str, value: f64| {
+            let (node, tree) = h.get_by_role_and_label(Role::SpinButton, label).accesskit_node().locate();
             h.event(egui::Event::AccessKitActionRequest(ActionRequest {
                 action: Action::SetValue,
                 target_tree: tree,
@@ -10801,6 +10802,7 @@ pub(crate) mod tests {
             }));
             h.run_steps(3);
         };
+        let set = |h: &mut egui_kittest::Harness<'_, RustGisApp>, value: f64| set_field(h, "Generalise", value);
         assert_eq!(generalize(&h), 0.0);
         set(&mut h, 120.0);
         assert_eq!(generalize(&h), 120.0);
@@ -10808,6 +10810,11 @@ pub(crate) mod tests {
         assert_eq!(generalize(&h), rustgis_engine::map::raster::GENERALIZE_MAX, "no further than the command takes");
         set(&mut h, 0.0);
         assert_eq!(generalize(&h), 0.0);
+        // Flat ground's detail turned on shows its size right below it, then Generalise.
+        set_field(&mut h, "Flat-area detail", 0.5);
+        let top = |h: &egui_kittest::Harness<'_, RustGisApp>, label: &str| h.get_by_role_and_label(Role::SpinButton, label).rect().min.y;
+        let (detail, size, generalise) = (top(&h, "Flat-area detail"), top(&h, "Flat-area size"), top(&h, "Generalise"));
+        assert!(detail < size && size < generalise, "{detail} {size} {generalise}");
     }
 
     /// A Shaded Relief's style pane sets its flat-area detail (#3143): an amount turns it on, with
