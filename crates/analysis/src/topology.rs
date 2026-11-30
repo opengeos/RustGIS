@@ -77,25 +77,45 @@ thread_local! {
     static LOOKED_AT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
-/// Whether `union` has what `p` covers, to a few steps of the union's grid. Only a polygon rounding to
-/// that grid could leave without area is looked at: one thinner than that lies on the union's edge or
-/// in it, as a sliver along its neighbour does, or it is gone.
-fn in_union(p: &geo::Polygon<f64>, union: &geo::MultiPolygon<f64>, step: f64) -> bool {
+/// How many of `polys` the union's grid may have left without area: those of so little area beside
+/// their length that rounding could take it. `None` when one of them has a corner more than two steps
+/// from the union, so it is gone (rounding moves an edge by less than a step, and a sliver along its
+/// neighbour is thinner). One with no area at all has none to lose.
+fn thinned(polys: &[geo::Polygon<f64>], union: &geo::MultiPolygon<f64>, step: f64) -> Option<usize> {
     use geo::{CoordsIter, Distance, Euclidean, Length};
-    let rings = || std::iter::once(p.exterior()).chain(p.interiors());
-    let length: f64 = rings().map(|r| Euclidean.length(r)).sum();
-    if p.unsigned_area() > (2.0 * length + p.coords_count() as f64 * step) * step {
-        return true;
+    // The union's parts by their boxes, made for the first polygon that needs them.
+    let index = std::cell::OnceCell::new();
+    let boxes =
+        || union.0.iter().map(|p| p.bounding_rect().map_or(Extent::EMPTY, |b| Extent::new(b.min().x, b.min().y, b.max().x, b.max().y)));
+    let reach = 2.0 * step;
+    let mut thin = 0;
+    for p in polys {
+        let length: f64 = std::iter::once(p.exterior()).chain(p.interiors()).map(|r| Euclidean.length(r)).sum();
+        if p.unsigned_area() > (2.0 * length + p.coords_count() as f64 * step) * step {
+            continue;
+        }
+        if p.unsigned_area() == 0.0 && rustgis_data::overlay::union_all([p]).0.is_empty() {
+            continue;
+        }
+        let index = index.get_or_init(|| crate::tools::ExtentIndex::new(boxes()));
+        let near = |c: geo::Coord<f64>| {
+            let around = Extent::new(c.x - reach, c.y - reach, c.x + reach, c.y + reach);
+            index.any_candidate(&around, |i| union.0.get(i).is_some_and(|part| Euclidean.distance(&geo::Point(c), part) <= reach))
+        };
+        if !p.exterior().0.iter().all(|&c| near(c)) {
+            return None;
+        }
+        thin += 1;
     }
-    let near = |c: geo::Coord<f64>| Euclidean.distance(&geo::Point(c), union) <= 4.0 * step;
-    p.exterior().0.iter().all(|&c| near(c)) || rustgis_data::overlay::union_all([p]).0.is_empty()
+    Some(thin)
 }
 
 /// One geometry from several: polygons are unioned, lines and points gathered. Refused, saying why,
 /// when there would be none, or the union would lose a polygon, as the features merged are deleted: one
 /// with a coordinate that isn't finite, or too small or thin beside their extent for the union's grid
-/// and apart from the rest.
-pub fn merge(geoms: &[Geometry]) -> Result<Geometry, &'static str> {
+/// and apart from the rest. With it, how many polygons were thin enough that some of them may not be in
+/// it.
+pub fn merge(geoms: &[Geometry]) -> Result<(Geometry, usize), &'static str> {
     let nothing = "nothing of them is left";
     match geoms.first().ok_or(nothing)? {
         Geometry::Polygon(_) => {
@@ -108,15 +128,14 @@ pub fn merge(geoms: &[Geometry]) -> Result<Geometry, &'static str> {
             let union = rustgis_data::overlay::union_all(all.iter());
             let merged = from_multipolygon(&union).ok_or(nothing)?;
             let step = rustgis_data::overlay::grid_step(all.iter().flat_map(|p| p.coords_iter()).map(|c| (c.x, c.y)));
-            if step.is_some_and(|step| !all.iter().all(|p| in_union(p, &union, step))) {
-                return Err("one is too small or thin beside the distance between them");
-            }
-            Ok(merged)
+            let thin = step.map_or(Some(0), |step| thinned(&all, &union, step));
+            let thin = thin.ok_or("one is too small or thin beside the distance between them")?;
+            Ok((merged, thin))
         }
         Geometry::Line(_) => {
             let parts: Vec<Vec<Coord>> =
                 geoms.iter().filter_map(|g| if let Geometry::Line(p) = g { Some(p.clone()) } else { None }).flatten().collect();
-            (!parts.is_empty()).then_some(Geometry::Line(parts)).ok_or(nothing)
+            (!parts.is_empty()).then_some((Geometry::Line(parts), 0)).ok_or(nothing)
         }
         Geometry::Point(_) | Geometry::MultiPoint(_) => {
             let pts: Vec<Coord> = geoms
@@ -127,7 +146,7 @@ pub fn merge(geoms: &[Geometry]) -> Result<Geometry, &'static str> {
                     _ => Vec::new(),
                 })
                 .collect();
-            (!pts.is_empty()).then_some(Geometry::MultiPoint(pts)).ok_or(nothing)
+            (!pts.is_empty()).then_some((Geometry::MultiPoint(pts), 0)).ok_or(nothing)
         }
     }
 }
@@ -154,7 +173,7 @@ fn polygons(ds: &Dataset, rows: &[usize]) -> Vec<(usize, geo::MultiPolygon<f64>,
 
 /// The rows whose coordinates are all finite, which the overlay can take, and how many aren't.
 fn usable(ds: &Dataset, rows: &[usize]) -> (Vec<usize>, usize) {
-    let whole = |r: &usize| !ds.features.get(*r).and_then(|f| f.geometry.as_ref()).is_some_and(polygon_not_finite);
+    let whole = |r: &usize| !ds.features.geometry(*r).is_some_and(polygon_not_finite);
     let usable: Vec<usize> = rows.iter().copied().filter(whole).collect();
     let skipped = rows.len().saturating_sub(usable.len());
     (usable, skipped)
@@ -1133,7 +1152,7 @@ pub fn not_covered(ds: &Dataset, rows: &[usize], by: &Dataset) -> Checked {
         let mut left_out: Vec<usize> = north.iter().chain(south).flat_map(|(_, rows)| rows.iter().copied()).collect();
         // A point found uncovered may lie in a polygon that can't be used.
         if !c.errors.is_empty() {
-            let bad = |r: &usize| by.features.get(*r).and_then(|f| f.geometry.as_ref()).is_some_and(polygon_not_finite);
+            let bad = |r: &usize| by.features.geometry(*r).is_some_and(polygon_not_finite);
             left_out.extend(all.iter().copied().filter(bad));
         }
         left_out.sort_unstable();
@@ -1192,21 +1211,36 @@ mod tests {
         let wide = poly(&[(0.0, 0.0), (1073741824.0, 0.0), (1073741824.0, 1e8), (0.0, 1e8), (0.0, 0.0)]);
         let thin = |y: f64| poly(&[(0.0, y), (2.0, y + 2.0), (4.0, y + 4.125), (0.0, y)]);
         assert_eq!(merge(&[square(0.0, 100.0), square(1e16, 128.0)]), Err("nothing of them is left"));
-        for lost in [[square(0.0, 1e10), square(1e16, 128.0)], [wide.clone(), thin(5e8)]] {
+        // Three steps off an edge is apart from it. The shape reaches twice as high elsewhere, so the
+        // sliver's corners round alike.
+        let w = 1073741824.0;
+        let step_shape = poly(&[(0.0, 0.0), (w, 0.0), (w, 2e8), (w - 1e8, 2e8), (w - 1e8, 1e8), (0.0, 1e8), (0.0, 0.0)]);
+        let off = poly(&[(5.0, 1e8 + 3.0), (6.0, 1e8 + 3.1), (7.0, 1e8 + 3.0), (5.0, 1e8 + 3.0)]);
+        // So thin it has no area on a grid of its own either, but some all the same.
+        let thread = poly(&[(5.0, 0.0), (6.0, 0.0), (6.0, 1e-12), (5.0, 1e-12), (5.0, 0.0)]);
+        for lost in [[square(0.0, 1e10), square(1e16, 128.0)], [wide.clone(), thin(5e8)], [step_shape, off], [square(0.0, 1.0), thread]] {
             assert_eq!(merge(&lost), Err("one is too small or thin beside the distance between them"));
         }
         assert_eq!(merge(&[square(0.0, 1.0), square(1.0, f64::NAN)]), Err("one has a coordinate that isn't a number"));
         // Slivers along a neighbour, or in it, are in the result; one with no area has none to lose.
         let sliver = poly(&[(100.0, 0.0), (100.0 + 1e-9, 50.0), (100.0, 100.0), (100.0, 0.0)]);
-        for kept in [
-            [square(0.0, 100.0), sliver],
-            [square(0.0, 1e6), poly(&[(1e6, 5.0), (1e6 + 1e-5, 5.5), (1e6, 6.0), (1e6, 5.0)])],
-            [wide, thin(1e7)],
-            [square(0.0, 1e10), square(1e16, 1e9)],
-            [square(0.0, 100.0), square(1e6, 100.0)],
-            [square(0.0, 100.0), square(1e6, 0.0)],
+        // Those that could have lost something are counted: a triangle too, whose corners each meet a
+        // square but whose sides between them are lost.
+        let at = |x: f64, y: f64| {
+            poly(&[(x - 10.0, y - 10.0), (x + 10.0, y - 10.0), (x + 10.0, y + 10.0), (x - 10.0, y + 10.0), (x - 10.0, y - 10.0)])
+        };
+        let long = poly(&[(0.0, 5e8), (10000.0, 500010000.0), (20000.0, 500020000.125), (0.0, 5e8)]);
+        let spread = [wide.clone(), at(0.0, 5e8), at(10000.0, 500010000.0), at(20000.0, 500020000.125), long];
+        assert!(matches!(merge(&spread), Ok((_, 1))), "{:?}", merge(&spread).map(|(_, thin)| thin));
+        for (kept, thin) in [
+            ([square(0.0, 100.0), sliver], 1),
+            ([square(0.0, 1e6), poly(&[(1e6, 5.0), (1e6 + 1e-5, 5.5), (1e6, 6.0), (1e6, 5.0)])], 1),
+            ([wide, thin(1e7)], 1),
+            ([square(0.0, 1e10), square(1e16, 1e9)], 0),
+            ([square(0.0, 100.0), square(1e6, 100.0)], 0),
+            ([square(0.0, 100.0), square(1e6, 0.0)], 0),
         ] {
-            assert!(merge(&kept).is_ok(), "{kept:?}: {:?}", merge(&kept));
+            assert_eq!(merge(&kept).map(|(_, thin)| thin), Ok(thin), "{kept:?}");
         }
     }
 
@@ -1697,8 +1731,8 @@ mod tests {
         pts.push(Some(Geometry::Point(Coord::new(9.0, 9.0))), vec![]);
         assert_eq!(not_covered(&pts, &[0, 1], &ds).errors.iter().map(|e| e.rows.clone()).collect::<Vec<_>>(), vec![vec![1]]);
         // Merging two overlapping squares makes one polygon.
-        let m = merge(&[square(0.0, 0.0, 1.0), square(0.5, 0.0, 1.0)]).unwrap_or(Geometry::Point(Coord::default()));
-        assert!(matches!(&m, Geometry::Polygon(p) if p.len() == 1));
+        let m = merge(&[square(0.0, 0.0, 1.0), square(0.5, 0.0, 1.0)]);
+        assert!(matches!(&m, Ok((Geometry::Polygon(p), 0)) if p.len() == 1), "{m:?}");
         assert_eq!(explode(&Geometry::MultiPoint(vec![Coord::new(0.0, 0.0), Coord::new(1.0, 1.0)])).len(), 2);
     }
 

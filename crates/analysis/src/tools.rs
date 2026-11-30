@@ -1643,7 +1643,7 @@ fn polygon_of(g: &Geometry) -> Option<MultiPolygon<f64>> {
 /// Says which input features `tool` can't cut ([`polygon_not_finite`]), when there are any: those kept as they
 /// are in a message, as nothing of them is lost, those left out as a loss.
 fn say_uncut(r: &mut ToolResult, tool: &str, ds: &Dataset, rows: &[usize], kept: bool) {
-    let n = rows.iter().filter(|&&r| ds.features.get(r).and_then(|f| f.geometry.as_ref()).is_some_and(polygon_not_finite)).count();
+    let n = rows.iter().filter(|&&r| ds.features.geometry(r).is_some_and(polygon_not_finite)).count();
     let what = if kept { "kept as they are, not cut" } else { "left out" };
     let text = format!("{tool}: {n} feature(s) of '{}' {what}: they have a coordinate that isn't a number", ds.name);
     match (n, kept) {
@@ -1658,7 +1658,7 @@ fn say_uncut(r: &mut ToolResult, tool: &str, ds: &Dataset, rows: &[usize], kept:
 /// the segments that meet it.
 fn say_broken(r: &mut ToolResult, tool: &str, ds: &Dataset, rows: &[usize]) {
     let broken = |g: &Geometry| matches!(g, Geometry::Line(parts) if parts.iter().flatten().any(|c| !c.is_finite()));
-    let n = rows.iter().filter(|&&r| ds.features.get(r).and_then(|f| f.geometry.as_ref()).is_some_and(broken)).count();
+    let n = rows.iter().filter(|&&r| ds.features.geometry(r).is_some_and(broken)).count();
     if n > 0 {
         r.losses.push(rustgis_data::loss::LossMessage {
             code: rustgis_data::loss::LossCode::DroppedGeometry,
@@ -3290,7 +3290,7 @@ fn split_on(inp: &dyn Inputs, p: &Json, threads: Option<usize>) -> Result<ToolRe
     let mut located = Vec::new();
     for row in rows(inp, p, "input", ds) {
         crate::control::check()?;
-        if let Some(geometry) = ds.features.get(row).and_then(|feature| feature.geometry.as_ref()).filter(|g| !polygon_not_finite(g)) {
+        if let Some(geometry) = ds.features.geometry(row).filter(|g| !polygon_not_finite(g)) {
             located.push((row, geometry.extent()));
         }
     }

@@ -1699,7 +1699,7 @@ fn merge(s: &mut Session, _: &Json) -> CmdResult {
     if geoms.len() != sel.len() || geoms.windows(2).any(|w| w.first().map(kind) != w.get(1).map(kind)) {
         return Err("merge features of one kind (all points, all lines or all polygons), each with a shape".into());
     }
-    let merged = {
+    let (merged, thin) = {
         let _plane = own.then(|| rustgis_analysis::convert::install(rustgis_analysis::convert::run_plane_for(l.dataset.coord_crs())));
         rustgis_analysis::topology::merge(&geoms).map_err(|why| format!("these features can't be merged: {why}"))?
     };
@@ -1726,6 +1726,12 @@ fn merge(s: &mut Session, _: &Json) -> CmdResult {
     l.selection = vec![keep];
     l.touch_geometry();
     apply(s, id, changes)?;
+    if thin > 0 {
+        s.say(rustgis_data::loss::Note::loss(
+            rustgis_data::loss::LossCode::DroppedGeometry,
+            format!("Merge: {thin} polygon(s) are thinner than the grid the shapes were merged on; what of them lies apart from the rest isn't in the merged shape"),
+        ));
+    }
     Ok(json!({"merged": sel.len()}))
 }
 
