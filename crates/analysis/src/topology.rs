@@ -80,6 +80,9 @@ thread_local! {
 /// The stretch of `line` within `reach` of `edge`, as fractions of its length: one, as what lies within
 /// a distance of a segment is convex.
 fn stretch_near(line: geo::Line<f64>, edge: geo::Line<f64>, reach: f64) -> Option<(f64, f64)> {
+    // In units of the reach, so that the squares of large or small coordinates stay numbers.
+    let [line, edge] = [line, edge].map(|l| geo::Line::new(l.start / reach, l.end / reach));
+    let reach = 1.0;
     let (d, e) = (line.delta(), edge.delta());
     let dot = |a: geo::Coord<f64>, b: geo::Coord<f64>| a.x * b.x + a.y * b.y;
     let mut near: Option<(f64, f64)> = None;
@@ -1305,6 +1308,11 @@ mod tests {
         for _ in 0..3000 {
             let (line, edge) = (geo::Line::new(at(), at()), geo::Line::new(at(), at()));
             let near = stretch_near(line, edge, 1.5);
+            // The same at any size.
+            for by in [f64::exp2(600.0), f64::exp2(-600.0)] {
+                let [line, edge] = [line, edge].map(|l| geo::Line::new(l.start * by, l.end * by));
+                assert_eq!(stretch_near(line, edge, 1.5 * by), near, "{line:?} {edge:?}");
+            }
             for i in 0..=50 {
                 let t = f64::from(i) / 50.0;
                 let d = Euclidean.distance(&geo::Point(line.start + line.delta() * t), &edge);
@@ -1420,7 +1428,7 @@ mod tests {
                 points.push(Some(Geometry::Point(Coord::new(1.5, 0.25))), vec![]);
                 let covered = not_covered(&points, &[0, 1], &ds);
                 assert_eq!(covered.skipped, 1);
-                assert!(covered.errors.len() == 1 || !bad.is_nan());
+                assert_eq!(covered.errors.len(), usize::from(bad.is_nan()), "{bad}");
                 assert_eq!((overlaps(&ds, &[0]).skipped, gaps(&ds, &[0]).skipped), (0, 0));
             }
         }

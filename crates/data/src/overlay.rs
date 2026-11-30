@@ -250,14 +250,18 @@ fn double_area(path: &[Point]) -> f64 {
     path.iter().zip(next).map(|(&[ax, ay], &[bx, by])| (ax - ox) * (by - oy) - (bx - ox) * (ay - oy)).sum()
 }
 
-/// Whether a ring of this path encloses nothing. Rounding to its grid moves each vertex by at most
-/// half a step on each axis, which changes its signed area by less than its length times a step and a
+/// Whether a ring of this path encloses nothing on the union's `grid`, of this `step`. Rounding to it
+/// moves each vertex by at most half a step on each axis, which changes its signed area by less than its length times a step and a
 /// squared step a vertex: one with more has some. The overlay tells for the rest.
-fn encloses_nothing(path: &[Point], double_area: f64) -> bool {
+fn encloses_nothing(path: &[Point], double_area: f64, step: Option<f64>, grid: &Adapter) -> bool {
     let length: f64 = path.iter().zip(path.iter().cycle().skip(1)).map(|(a, b)| (b[0] - a[0]).hypot(b[1] - a[1])).sum();
-    let some = grid_step(path.iter().map(|&[x, y]| (x, y)))
-        .is_some_and(|step| double_area.abs() > 2.0 * (2.0 * length + path.len() as f64 * step) * step);
-    !some && overlay(vec![path.to_vec()], Vec::new(), OverlayRule::Subject, FillRule::NonZero).0.is_empty()
+    let some = step.is_some_and(|step| double_area.abs() > 2.0 * (2.0 * length + path.len() as f64 * step) * step);
+    let on_grid = || {
+        FloatOverlay::new_custom(grid.clone(), OverlayOptions::<f64, i32>::ogc(), Default::default(), path.len())
+            .unsafe_add_source(path, ShapeType::Subject)
+            .overlay(OverlayRule::Subject, FillRule::NonZero)
+    };
+    !some && on_grid().is_empty()
 }
 
 /// The union of `polys`, which may overlap and wind either way. Each ring is oriented by its signed
@@ -292,7 +296,14 @@ fn ordinary(v: f64) -> bool {
 }
 
 /// [`union_all`] of polygons within range.
-fn union_near<'a>(polys: impl Iterator<Item = &'a Polygon<f64>>) -> MultiPolygon<f64> {
+fn union_near<'a>(polys: impl Iterator<Item = &'a Polygon<f64>> + Clone) -> MultiPolygon<f64> {
+    // The grid the holes are cut on, which a hole that counts lies within.
+    let grid = std::cell::OnceCell::new();
+    let exteriors = polys.clone();
+    let of_exteriors = || {
+        let pts: Vec<Point> = exteriors.clone().flat_map(|p| &p.exterior().0).map(|c| [c.x, c.y]).collect();
+        (grid_step(pts.iter().map(|&[x, y]| (x, y))), adapter(pts.iter()))
+    };
     let mut subject = Vec::new();
     for poly in polys {
         let (exterior, interiors) = poly.orient(Direction::Default).into_inner();
@@ -300,7 +311,10 @@ fn union_near<'a>(polys: impl Iterator<Item = &'a Polygon<f64>>) -> MultiPolygon
         for (hole, ring) in std::iter::once((false, exterior)).chain(interiors.into_iter().map(|r| (true, r))) {
             let mut path = path(&ring);
             let area = double_area(&path);
-            let nothing = !hole && holed && encloses_nothing(&path, area);
+            let nothing = !hole && holed && {
+                let (step, grid) = grid.get_or_init(of_exteriors);
+                encloses_nothing(&path, area, *step, grid)
+            };
             let backwards = if hole { area > 0.0 } else { area < 0.0 };
             if backwards {
                 path.reverse();
@@ -320,6 +334,20 @@ fn union_near<'a>(polys: impl Iterator<Item = &'a Polygon<f64>>) -> MultiPolygon
 mod tests {
     use super::*;
     use geo::Area;
+
+    /// An exterior with area on a grid of its own but none on the union's is taken without its holes
+    /// too, as it is on the union's that they would cut other polygons.
+    #[test]
+    fn the_holes_of_an_exterior_too_small_for_the_unions_grid_cut_nothing() {
+        let square = geo::Rect::new((0.0, 0.0), (1.0, 1.0)).to_polygon();
+        let tiny = geo::Triangle::new((0.125, 0.125).into(), (0.125 + 1e-10, 0.125).into(), (0.125, 0.125 + 1e-10).into()).to_polygon();
+        let hole = geo::Rect::new((0.25, 0.25), (0.75, 0.75)).to_polygon();
+        let holed = Polygon::new(tiny.exterior().clone(), vec![hole.exterior().clone()]);
+        assert_eq!(union_all([&square, &holed]).unsigned_area(), 1.0);
+        // An exterior the grid holds keeps its hole.
+        let holed = Polygon::new(square.exterior().clone(), vec![hole.exterior().clone()]);
+        assert_eq!(union_all([&holed, &tiny]).unsigned_area(), 0.75);
+    }
 
     /// Neighbours whose shared corners differ by a nanometre, as each reprojected on its own does,
     /// merge into one polygon without pinholes: the grid's step is what joins them.

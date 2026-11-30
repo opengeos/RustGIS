@@ -38,7 +38,7 @@ use rustgis_data::{Coord, Geometry};
 /// Work per vertex the overlay takes in or makes, against the same bound as a check
 /// ([`validity::MAX_WORK`]): at 25, up to 2 million vertices a feature, as Buffer allows.
 const OVERLAY_COST: u64 = 25;
-/// The memory the overlay holds per vertex, as estimated: geo's and i_overlay's copies of the
+/// The memory the overlay holds per vertex, as estimated: our and i_overlay's copies of the
 /// rings in floats and on the grid, their segments and sort, the overlay's graph and its output.
 const OVERLAY_BYTES: u64 = 160;
 /// How far a coordinate may move through the overlays of one repair, in steps of the grid: a
