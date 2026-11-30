@@ -1241,7 +1241,7 @@ pub(super) fn legend_rows_missing<'a>(
 /// the row under it. With names shown, the other columns leave that line free, so every entry is on
 /// the one under the names: after an [`LegendRow::Under`] where the layer goes on, and after an
 /// empty name for a layer drawn in one symbol, which has none over it.
-fn in_one_row(rows: Vec<LegendRow>) -> Vec<LegendRow> {
+pub(super) fn in_one_row(rows: Vec<LegendRow>) -> Vec<LegendRow> {
     let named = rows.iter().any(|row| matches!(row, LegendRow::Head(_)));
     let mut laid = Vec::with_capacity(rows.len() * 3);
     let mut under_a_name = false;

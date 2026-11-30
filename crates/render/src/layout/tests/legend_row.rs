@@ -154,3 +154,49 @@ fn entries_with_symbols_of_different_sizes_stay_on_one_line() {
         assert!(heights[0] > LEGEND_ROW && heights.iter().all(|h| h.to_bits() == heights[0].to_bits()), "{heights:?}");
     });
 }
+
+/// The kinds of `rows`, as [`row_kinds`] names them, and each one's height in points.
+fn kinds_and_heights(rows: &[LegendRow]) -> (Vec<String>, Vec<f32>) {
+    (row_kinds(rows), measured(rows, (1e6, 1.0), |m| m.heights.to_vec()))
+}
+
+/// A web layer's legend picture stays in its name's column, at its own height.
+#[test]
+fn a_legend_picture_stays_under_its_name_and_keeps_its_height() {
+    let map = layers("b", 1);
+    let picture = std::sync::Arc::new(rustgis_tiles::cache::Payload::Image(Pixmap::new(40, 60).unwrap()));
+    let rows = in_one_row(vec![LegendRow::Head("web".into()), LegendRow::Picture(picture), LegendRow::Plain(&map.layers[0], "c".into())]);
+    let (kinds, heights) = kinds_and_heights(&rows);
+    assert_eq!(kinds, ["Break", "Head", "Picture", "Break", "Head", "Plain(c)"]);
+    assert_eq!((heights[2], heights[5]), (60.0, LEGEND_ROW));
+}
+
+/// A block of nested sizes goes on under its layer's name, or on the line under the names, and
+/// neither takes the other entries' height nor gives them its own.
+#[test]
+fn a_block_of_nested_sizes_goes_under_the_names_and_keeps_its_height() {
+    use rustgis_data::{Dataset, Field, FieldType, Geometry, Value};
+    let mut map = layers("b", 1);
+    let mut d = Dataset::new("towns", GeometryType::Point, vec![Field::new("n", FieldType::Double)]);
+    for n in [1.0, 9.0] {
+        d.push(Some(Geometry::Point(Coord::new(0.0, 0.0))), vec![Value::Float(n)]);
+    }
+    let id = map.add_dataset(d);
+    let base = rustgis_map::Symbol { size: 6.0, ..rustgis_map::Symbol::default_for(GeometryType::Point, 0) };
+    map.layer_mut(id).unwrap().renderer =
+        rustgis_map::Renderer::Proportional { field: "n".into(), base, min_size: 10.0, max_size: 60.0, min: 1.0, max: 9.0 };
+    let nested = LegendOptions { sizes: rustgis_map::layout::LegendSizes::Nested, ..opts(false) };
+    let block = || legend_rows(&map, None, &nested).into_iter().find(|r| matches!(r, LegendRow::Sizes(..))).unwrap();
+    let class = || legend_rows(&map, None, &opts(false)).into_iter().find(|r| matches!(r, LegendRow::Class(..))).unwrap();
+    // After a class of its layer, and first under the name.
+    for (rows, wanted) in [
+        (vec![LegendRow::Head("towns".into()), class(), block()], vec!["Break", "Head", "Class", "Break", "Under", "Sizes"]),
+        (vec![LegendRow::Head("towns".into()), block(), class()], vec!["Break", "Head", "Sizes", "Break", "Under", "Class"]),
+    ] {
+        let (kinds, heights) = kinds_and_heights(&in_one_row(rows));
+        assert_eq!(kinds, wanted);
+        let at = |kind: &str| heights[kinds.iter().position(|k| k == kind).unwrap()];
+        assert!(at("Sizes") > at("Class"), "{heights:?}");
+        assert!(at("Class") < 60.0, "{heights:?}");
+    }
+}
