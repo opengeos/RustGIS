@@ -267,13 +267,12 @@ pub(crate) fn follow_project(app: &mut RustGisApp) {
     if !app.layout.typing_order.iter().copied().eq(layouts.iter().map(Layout::instance_id)) {
         let was = std::mem::replace(&mut app.layout.typing_order, layouts.iter().map(Layout::instance_id).collect());
         let now = &app.layout.typing_order;
+        let follow = |(l, id, field): (usize, u32, &'static str)| Some((now.iter().position(|m| Some(m) == was.get(l))?, id, field));
         let typing = std::mem::take(&mut app.layout.typing);
-        app.layout.typing = typing
-            .into_iter()
-            .filter_map(|((l, id, field), text)| Some(((now.iter().position(|m| Some(m) == was.get(l))?, id, field), text)))
-            .collect();
-        // Places changed: a refused text isn't worth following.
-        app.layout.sent.clear();
+        app.layout.typing = typing.into_iter().filter_map(|(key, text)| Some((follow(key)?, text))).collect();
+        // What a field sent goes with it, so a refused text isn't sent as new.
+        let sent = std::mem::take(&mut app.layout.sent);
+        app.layout.sent = sent.into_iter().filter_map(|(key, text)| Some((follow(key)?, text))).collect();
     }
 }
 
@@ -732,16 +731,18 @@ pub(crate) fn save_drafts(app: &mut RustGisApp) {
     follow_project(app);
     let shown = app.layout.drawn.take();
     save_typed(app, shown);
+    // What save_typed has no value for goes with an element no longer shown.
+    app.layout.typing.retain(|(l, id, _), _| Some((*l, *id)) == shown);
     // A refused text goes with the field that showed it: not drawn this frame (another element,
     // mode or pane), it is dropped, never sent again, one just saved for such an element too.
     app.layout.sent.retain(|(l, id, _), sent| std::mem::take(&mut sent.drawn) && Some((*l, *id)) == shown);
 }
 
-/// Saves the text typed into the fields of every element but `shown`.
+/// Saves the text typed into the fields of every element but `shown`, as far as their values are
+/// known here.
 fn save_typed(app: &mut RustGisApp, shown: Option<(usize, u32)>) {
     let stale: Vec<_> = app.layout.typing.keys().filter(|(l, id, _)| Some((*l, *id)) != shown).copied().collect();
     for key in stale {
-        let Some(text) = app.layout.typing.remove(&key) else { continue };
         let (l, id, field) = key;
         let current = app.session.project.layouts.get(l).and_then(|x| x.element(id)).and_then(|e| match (field, &e.kind) {
             ("name", _) => Some(e.name.clone()),
@@ -752,9 +753,10 @@ fn save_typed(app: &mut RustGisApp, shown: Option<(usize, u32)>) {
             ("unitLabel", ElementKind::ScaleBar { unit_label, .. }) => Some(unit_label.clone().unwrap_or_default()),
             _ => None,
         });
-        if let Some(current) = current
-            && let Some(text) = format::send(app, key, &current, text)
-        {
+        // A field with no value here (a section line's name, a grid's CRS) stays being typed.
+        let Some(current) = current else { continue };
+        let Some(text) = app.layout.typing.remove(&key) else { continue };
+        if let Some(text) = format::send(app, key, &current, text) {
             // An emptied unit label gives the unit's abbreviation back, as the field does.
             let value = if field == "unitLabel" && text.is_empty() { Value::Null } else { json!(text) };
             let _ = app.run("layout.update", json!({"layout": l, "element": id, field: value}));

@@ -180,7 +180,7 @@ fn a_refused_text_and_unit_label_stay_in_their_boxes() {
     h.run_steps(3);
     assert_eq!(text_box(&h).chars().count(), rustgis_engine::map::layout::MAX_TEXT_CHARS + 1, "kept to be corrected");
     assert!(
-        matches!(&h.state().session.project.layouts[li].element(id).unwrap().kind, ElementKind::Text { text, .. } if !text.contains('b'))
+        matches!(&h.state().session.project.layouts[li].element(id).unwrap().kind, ElementKind::Text { text, .. } if *text == "a".repeat(rustgis_engine::map::layout::MAX_TEXT_CHARS))
     );
 
     let (mut app, li, _) = layout_with(json!({"kind": "text"}));
@@ -289,4 +289,70 @@ fn a_refused_text_left_by_selecting_another_element_is_said_once() {
     h.run_steps(3);
     assert_eq!(h.state().session.notices_since(mark).iter().filter(|n| n.error).count(), 0);
     assert!(h.state().layout.typing.is_empty() && h.state().layout.sent.is_empty());
+}
+
+/// A refused text follows its layout when the layouts change, as the text being typed does: left
+/// again, it isn't sent or said a second time (#3348).
+#[test]
+fn a_refused_text_follows_its_layout_when_the_layouts_change() {
+    use egui_kittest::kittest::Queryable;
+    let (app, li, id) = layout_with(json!({"kind": "legend"}));
+    let mut h = format_harness(app, li, id);
+    let long = "a".repeat(201);
+    type_and_leave(&mut h, "Subtitle", &long);
+    h.get_by_label("Subtitle").focus();
+    h.run_steps(2);
+    let mark = h.state().session.notice_mark();
+    // As an agent or a script does, through the session: the pane keeps showing the element.
+    h.state_mut().session.run("layout.new", &json!({"name": "Another"})).unwrap();
+    h.run_steps(2);
+    h.key_press(Key::Enter);
+    h.run_steps(3);
+    assert_eq!(h.state().session.notices_since(mark).iter().filter(|n| n.error).count(), 0);
+    assert_eq!(box_value(&h, "Subtitle"), long);
+}
+
+/// A capture leaves a section line's name and a grid's coordinate system being typed in their
+/// boxes, to be saved when they are left (#3348).
+#[test]
+fn a_capture_leaves_a_section_name_and_grid_crs_being_typed() {
+    use egui::accesskit::Role;
+    use egui_kittest::kittest::Queryable;
+    let mut app = RustGisApp::with_sample();
+    app.run("layout.new", json!({"name": "Capture"})).unwrap();
+    let li = app.session.active_layout.unwrap();
+    let elements = &app.session.project.layouts[li].elements;
+    let id = elements.iter().find(|e| matches!(e.kind, ElementKind::MapFrame { .. })).unwrap().id;
+    app.run("layout.addElement", json!({"layout": li, "kind": "section", "frame": id})).unwrap();
+    app.run("layout.update", json!({"layout": li, "element": id, "grid": {"type": "measured"}})).unwrap();
+    let mut h = format_harness(app, li, id);
+    let section = |h: &egui_kittest::Harness<'_, RustGisApp>| {
+        h.query_all_by_role_and_label(Role::TextInput, "Name").last().unwrap().value().unwrap_or_default()
+    };
+    let before = section(&h);
+    h.query_all_by_role_and_label(Role::TextInput, "Name").last().unwrap().focus();
+    h.run_steps(2);
+    h.query_all_by_role_and_label(Role::TextInput, "Name").last().unwrap().type_text("x");
+    h.run_steps(2);
+    h.state_mut().run("ui.captureLayout", json!(null)).unwrap();
+    h.run_steps(2);
+    assert_eq!(section(&h), format!("{before}x"), "still being typed");
+    h.key_press(Key::Enter);
+    h.run_steps(3);
+    assert_eq!(section(&h), format!("{before}x"), "saved");
+    let crs = |h: &egui_kittest::Harness<'_, RustGisApp>| {
+        h.get_by_role_and_label(Role::TextInput, "Coordinate system").value().unwrap_or_default()
+    };
+    h.get_by_role_and_label(Role::TextInput, "Coordinate system").focus();
+    h.run_steps(2);
+    h.get_by_role_and_label(Role::TextInput, "Coordinate system").type_text("EPSG:32632");
+    h.run_steps(2);
+    h.state_mut().run("ui.captureLayout", json!(null)).unwrap();
+    h.run_steps(2);
+    assert_eq!(crs(&h), "EPSG:32632", "still being typed");
+    h.key_press(Key::Enter);
+    h.run_steps(3);
+    assert!(
+        matches!(&h.state().session.project.layouts[li].element(id).unwrap().kind, ElementKind::MapFrame { grid: Some(g), .. } if g.crs.as_deref() == Some("EPSG:32632"))
+    );
 }
