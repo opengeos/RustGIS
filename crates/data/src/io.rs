@@ -531,7 +531,7 @@ pub fn read_path(path: &Path) -> Result<(Dataset, ReadReport)> {
         "dbf" => {
             check_size(path)?;
             let mut notes = crate::loss::Notes::new();
-            let cpg = crate::dbf::read_cpg(path, &mut notes);
+            let cpg = crate::dbf::read_cpg(path, &mut notes)?;
             let bytes = std::fs::read(path)?;
             crate::dbf::unused_cst(cpg.as_deref(), bytes.get(29).copied().unwrap_or(0), || crate::dbf::has_cst(path), &mut notes);
             let (ds, mut report) = read_dbf(bytes, cpg.as_deref(), &name, &mut csv_memory_budget())?;
@@ -4163,7 +4163,7 @@ pub fn read_shapefile_in(path: &Path, name: &str, crs: Option<Crs>) -> Result<(D
         shx: if shx.is_file() { Some(crate::provenance::read(shx)?) } else { None },
         dbf: crate::provenance::read(dbf)?,
         prj: crate::raster::read_prj(path),
-        cpg: crate::dbf::read_cpg(path, &mut notes),
+        cpg: crate::dbf::read_cpg(path, &mut notes)?,
     };
     crate::dbf::unused_cst(parts.cpg.as_deref(), parts.dbf.get(29).copied().unwrap_or(0), || crate::dbf::has_cst(path), &mut notes);
     let (ds, mut report) = read_shapefile_parts(parts, name, crs)?;

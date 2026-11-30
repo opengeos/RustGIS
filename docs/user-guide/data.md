@@ -307,8 +307,9 @@ exported coordinate system definitions.
 Shapefile text uses a supported `.cpg` encoding, otherwise the `.dbf` code page, with UTF-8 as
 the fallback. Keep the sidecar files together. RustGIS does not decode using `.cst`. When neither
 a usable `.cpg` nor a supported DBF language driver declares the encoding, an accompanying
-`.cst` produces an advisory: if you trust its encoding label, copy that label into a
-same-basename `.cpg` and reopen the data, or confirm the encoding with the provider. This applies
+`.cst` produces an advisory: if you trust its encoding label, write that label to a
+same-basename `.cpg` (replacing an unusable declaration if present) and reopen the data, or
+confirm the encoding with the provider. This applies
 to local whole and streamed Shapefiles, standalone DBF files, ZIP members, and loose browser
 files picked together. CST contents are never read. Loose URL imports do not probe for CST;
 a downloaded ZIP can report it from the member names. This is an informational reminder about

@@ -162,10 +162,13 @@ fn read_part(p: &Path, size_error: fn(&str, u64) -> String) -> Result<Option<Vec
     };
     let max = crate::io::max_bytes();
     let too_large = || DataError::Format(size_error(&p.to_string_lossy(), max));
-    if file.metadata()?.len() > max {
+    let len = file.metadata()?.len();
+    if len > max {
         return Err(too_large());
     }
     let mut bytes = Vec::new();
+    let capacity = usize::try_from(len).map_err(|_| too_large())?;
+    bytes.try_reserve_exact(capacity).map_err(|e| std::io::Error::new(std::io::ErrorKind::OutOfMemory, e))?;
     file.take(max.saturating_add(1)).read_to_end(&mut bytes)?;
     if bytes.len() as u64 > max {
         return Err(too_large());
@@ -922,6 +925,18 @@ fn same_rows(ds: &Dataset, back: &Dataset, tolerance: f64) -> Option<String> {
 mod tests {
     use super::*;
     use crate::{Coord, Field, GeometryType};
+
+    /// A part just above a growth boundary needs one part's storage, rather than double capacity.
+    #[test]
+    fn original_part_buffer_follows_the_file_length() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("part.dbf");
+        let len = 1024 * 1024 + 1;
+        std::fs::File::create(&path).unwrap().set_len(len as u64).unwrap();
+        let bytes = read_part(&path, crate::io::shapefile_size_error).unwrap().unwrap();
+        assert_eq!(bytes.len(), len);
+        assert!(bytes.capacity() <= len + 4096, "{} bytes reserved for a {len}-byte part", bytes.capacity());
+    }
 
     /// A layer held in the file's own system (#2032 C2) is written as it is held; one held in
     /// another is converted from it, without matching the file as read in longitude/latitude.

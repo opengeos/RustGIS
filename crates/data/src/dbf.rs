@@ -440,7 +440,7 @@ pub(crate) fn unused_cst(cpg: Option<&[u8]>, ldid: u8, present: impl FnOnce() ->
         .and_then(|s| DbfEncoding::from_name(s.trim().trim_start_matches('\u{feff}').trim()))
         .is_some();
     if !usable_cpg && ldid_code_page(ldid).and_then(DbfEncoding::from_number).is_none() && present() {
-        notes.push(crate::loss::Note::plain("Shapefile: an unused .cst sidecar exists; RustGIS does not read .cst encoding declarations. If its encoding label is trusted, copy that label into a same-basename .cpg and reopen the data; otherwise confirm the encoding with the provider"));
+        notes.push(crate::loss::Note::plain("Shapefile: an unused .cst sidecar exists; RustGIS does not read .cst encoding declarations. If its encoding label is trusted, write that label to a same-basename .cpg (replacing an unusable declaration if present) and reopen the data; otherwise confirm the encoding with the provider"));
     }
 }
 
@@ -453,15 +453,21 @@ pub(crate) fn has_cst(path: &std::path::Path) -> bool {
 const CST_SPELLINGS: [&str; 8] = ["cst", "CST", "Cst", "cSt", "csT", "CSt", "CsT", "cST"];
 
 /// A code-page label should be a few bytes. Bound reads even for a hostile sidecar.
-pub(crate) fn read_cpg(path: &std::path::Path, notes: &mut crate::loss::Notes) -> Option<Vec<u8>> {
-    match try_read_cpg(path) {
-        Ok(bytes) => bytes,
-        Err(e) => {
+pub(crate) fn read_cpg(path: &std::path::Path, notes: &mut crate::loss::Notes) -> crate::Result<Option<Vec<u8>>> {
+    cpg_result(try_read_cpg(path), notes)
+}
+
+/// An optional declaration can fall back after an I/O failure, but Cancel must end the read.
+fn cpg_result(result: std::io::Result<Option<Vec<u8>>>, notes: &mut crate::loss::Notes) -> crate::Result<Option<Vec<u8>>> {
+    match result.map_err(crate::DataError::from) {
+        Ok(bytes) => Ok(bytes),
+        Err(crate::DataError::Io(e)) => {
             // Why it can't be used; what the encoding falls back to, and whether that is assumed,
             // is said with the `.dbf`'s code page in hand ([`encoding`]), as for one that can't be.
             notes.push(crate::loss::Note::plain(format!("could not read the .cpg ({e})")));
-            Some(Vec::new())
+            Ok(Some(Vec::new()))
         }
+        Err(e) => Err(e),
     }
 }
 
@@ -527,6 +533,22 @@ pub(crate) fn open_regular_file(path: &std::path::Path) -> std::io::Result<Optio
 mod tests {
     use super::*;
 
+    /// A cancelled lease wait ends the import; ordinary optional-file failures keep their notice.
+    #[test]
+    fn cpg_cancellation_is_not_an_encoding_fallback() {
+        let mut notes = crate::loss::Notes::new();
+        let cancelled = std::io::Error::other(crate::DataError::Cancelled);
+        assert!(matches!(cpg_result(Err(cancelled), &mut notes), Err(crate::DataError::Cancelled)));
+        assert!(notes.is_empty());
+        let unreadable = std::io::Error::new(std::io::ErrorKind::PermissionDenied, "permission denied");
+        assert_eq!(cpg_result(Err(unreadable), &mut notes).unwrap(), Some(Vec::new()));
+        assert_eq!(notes.len(), 1);
+        assert_eq!(notes[0].text, "could not read the .cpg (permission denied)");
+        notes.clear();
+        assert_eq!(cpg_result(Ok(None), &mut notes).unwrap(), None);
+        assert!(notes.is_empty());
+    }
+
     /// Directories and dangling links are not encoding hints; a regular unread label is.
     #[test]
     fn cst_presence_requires_a_regular_file() {
@@ -559,28 +581,28 @@ mod tests {
             let path = dir.path().join("places.dbf");
             let cpg = path.with_extension("cpg");
             assert!(Command::new("mkfifo").arg(&cpg).status().unwrap().success());
-            assert_eq!(read_cpg(&path, &mut crate::loss::Notes::new()), Some(Vec::new()));
+            assert_eq!(read_cpg(&path, &mut crate::loss::Notes::new()).unwrap(), Some(Vec::new()));
             // A rejected spelling must not hide a later regular one.
             // A case-insensitive filesystem gives this spelling to the FIFO itself.
             if !path.with_extension("CpG").exists() {
                 std::fs::write(path.with_extension("CpG"), b"1252").unwrap();
-                assert_eq!(read_cpg(&path, &mut crate::loss::Notes::new()), Some(b"1252".to_vec()));
+                assert_eq!(read_cpg(&path, &mut crate::loss::Notes::new()).unwrap(), Some(b"1252".to_vec()));
                 std::fs::remove_file(path.with_extension("CpG")).unwrap();
             }
             std::fs::remove_file(&cpg).unwrap();
             let socket = std::os::unix::net::UnixListener::bind(&cpg).unwrap();
-            assert_eq!(read_cpg(&path, &mut crate::loss::Notes::new()), Some(Vec::new()));
+            assert_eq!(read_cpg(&path, &mut crate::loss::Notes::new()).unwrap(), Some(Vec::new()));
             drop(socket);
             std::fs::remove_file(&cpg).unwrap();
             std::fs::create_dir(&cpg).unwrap();
-            assert_eq!(read_cpg(&path, &mut crate::loss::Notes::new()), Some(Vec::new()));
+            assert_eq!(read_cpg(&path, &mut crate::loss::Notes::new()).unwrap(), Some(Vec::new()));
             std::fs::remove_dir(&cpg).unwrap();
             std::os::unix::fs::symlink("/dev/zero", &cpg).unwrap();
-            assert_eq!(read_cpg(&path, &mut crate::loss::Notes::new()), Some(Vec::new()));
+            assert_eq!(read_cpg(&path, &mut crate::loss::Notes::new()).unwrap(), Some(Vec::new()));
             std::fs::remove_file(&cpg).unwrap();
             std::fs::write(dir.path().join("label"), b"1252").unwrap();
             std::os::unix::fs::symlink("label", &cpg).unwrap();
-            assert_eq!(read_cpg(&path, &mut crate::loss::Notes::new()), Some(b"1252".to_vec()));
+            assert_eq!(read_cpg(&path, &mut crate::loss::Notes::new()).unwrap(), Some(b"1252".to_vec()));
             return;
         }
         let mut child = Command::new(std::env::current_exe().unwrap())

@@ -807,7 +807,7 @@ fn unused_cst_advises_without_changing_decoding() {
         let found: Vec<_> = notes.iter().filter(|n| n.contains("unused .cst")).collect();
         assert_eq!(found.len(), usize::from(expected), "{notes:?}");
         if expected {
-            assert!(found[0].contains("trusted") && found[0].contains(".cpg and reopen"));
+            assert!(found[0].contains("trusted") && found[0].contains(".cpg (replacing an unusable declaration if present) and reopen"));
             assert_eq!(found[0].loss, None);
         }
     };
