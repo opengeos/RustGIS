@@ -2093,6 +2093,8 @@ pub(in crate::cmd::layout) fn publication(s: &mut Session, p: &Value) -> CmdResu
                     tick_side: TickSide::End,
                     reverse: false,
                     color: None,
+                    text_size: COLORBAR_TEXT_PT,
+                    decimals: None,
                 },
             );
         }

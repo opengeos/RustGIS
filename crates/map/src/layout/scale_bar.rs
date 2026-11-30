@@ -230,12 +230,12 @@ impl ScaleBarFit {
     }
 }
 
-/// What a file's scale bar decimals that are no count at all (negative, fractional, not a number)
+/// What a file's scale bar or colorbar decimals that are no count at all (negative, fractional, not a number)
 /// read as: read from a file only, never kept. `Layout::clamp` sends it back to automatic and
 /// counts it.
 pub(super) const SCALE_DECIMALS_INVALID: u8 = u8::MAX;
 
-/// A scale bar's decimals as a file holds them, of whatever JSON kind: null or the word "auto"
+/// A scale bar's or colorbar's decimals as a file holds them, of whatever JSON kind: null or the word "auto"
 /// (any case, trimmed) as automatic, a whole number from 0 to 253 as it is, a whole number past
 /// that as 254 (more than any count, so `Layout::clamp` cuts it to the most), and anything else
 /// (negative, fractional, another word, a flag, a list, an object) as

@@ -28,14 +28,25 @@ pub(super) fn bar_number(v: f64, step: f64, decimals: Option<usize>, comma: bool
     let v = if v.is_finite() { v } else { 0.0 };
     let body = match decimals {
         None => decimal(scale_number(v.abs(), step), comma),
-        Some(d) => {
-            let places = d.min(rustgis_map::layout::MAX_SCALE_DECIMALS);
-            let s = format!("{:.*}", places, v.abs());
-            let (whole, part) = s.split_once('.').unwrap_or((s.as_str(), ""));
-            let whole = rustgis_map::graphics::thousands(whole.parse().unwrap_or(0.0));
-            if part.is_empty() { decimal(whole, comma) } else { decimal(format!("{whole}.{part}"), comma) }
-        }
+        Some(d) => return fixed_number(v, d.min(rustgis_map::layout::MAX_SCALE_DECIMALS), comma),
     };
+    signed(v, body)
+}
+
+/// `v` with `places` decimals and its thousands apart, with a decimal comma when `comma`: a scale
+/// bar's and a colorbar's labels with their decimals chosen. NaN and infinity print 0.
+pub(super) fn fixed_number(v: f64, places: usize, comma: bool) -> String {
+    let v = if v.is_finite() { v } else { 0.0 };
+    let s = format!("{:.*}", places, v.abs());
+    let (whole, part) = s.split_once('.').unwrap_or((s.as_str(), ""));
+    // Grouped as written: [`thousands`](rustgis_map::graphics::thousands) holds its value to 1e15.
+    let whole = rustgis_map::graphics::commas(whole);
+    let body = if part.is_empty() { whole } else { format!("{whole}.{part}") };
+    signed(v, decimal(body, comma))
+}
+
+/// `body`, the digits of `v`, with a minus only in front of a digit other than zero.
+fn signed(v: f64, body: String) -> String {
     if v < 0.0 && body.chars().any(|c| matches!(c, '1'..='9')) { format!("-{body}") } else { body }
 }
 

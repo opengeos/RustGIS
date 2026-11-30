@@ -755,6 +755,8 @@ fn an_ink_colours_legends_colorbars_tables_and_charts() {
         reverse: false,
         comma: false,
         ink,
+        text_pt: COLORBAR_TEXT_PT,
+        decimals: None,
     };
     for (ink, expected) in [(INK, false), (red, true)] {
         let legend = draw(&|c| {
@@ -3066,8 +3068,18 @@ fn colorbar_page(map: &Map, orientation: Orientation, reverse: bool, title: &str
     );
     let rect = if orientation == Orientation::Vertical { (10.0, 10.0, 20.0, 80.0) } else { (10.0, 10.0, 80.0, 20.0) };
     let layer = map.layers.iter().find(|l| l.is_raster()).map(|l| l.name.clone());
-    let kind =
-        ElementKind::Colorbar { frame, layer, title: title.into(), orientation, ticks: 5, tick_side: TickSide::End, reverse, color: None };
+    let kind = ElementKind::Colorbar {
+        frame,
+        layer,
+        title: title.into(),
+        orientation,
+        ticks: 5,
+        tick_side: TickSide::End,
+        reverse,
+        color: None,
+        text_size: COLORBAR_TEXT_PT,
+        decimals: None,
+    };
     l.add("Colorbar", rect, kind);
     render(&l, &mut [map.clone()], 96.0, &PageInfo::default()).unwrap()
 }
@@ -3400,6 +3412,8 @@ fn a_reliefs_terrain_type_changes_its_frames_contrast_not_its_colour_bar() {
             tick_side: TickSide::End,
             reverse: false,
             color: None,
+            text_size: COLORBAR_TEXT_PT,
+            decimals: None,
         };
         l.add("Colorbar", (10.0, 72.0, 80.0, 20.0), bar);
         let drawn = render(&l, &mut [m], 48.0, &PageInfo::default()).unwrap();
@@ -5133,7 +5147,17 @@ fn rgb(pm: &Pixmap, x: u32, y: u32) -> (u8, u8, u8) {
 fn a_colorbars_long_title_wraps_inside_it() {
     let scale = ColorScale::Ramp { lo: 0.0, hi: 10.0, colors: vec![Rgba::rgb(200, 200, 200), Rgba::rgb(230, 230, 230)] };
     let title = "Precipitação média mensal JAXA GSMaP (mm/mês), jan–mar 2025";
-    let bar = Bar { title, orientation: Orientation::Horizontal, ticks: 3, side: TickSide::End, reverse: false, comma: false, ink: INK };
+    let bar = Bar {
+        title,
+        orientation: Orientation::Horizontal,
+        ticks: 3,
+        side: TickSide::End,
+        reverse: false,
+        comma: false,
+        ink: INK,
+        text_pt: COLORBAR_TEXT_PT,
+        decimals: None,
+    };
     // A canvas wider than the element, so ink past its right edge shows.
     let mut c = Canvas::new(600, 200).unwrap();
     let r = Rect::from_xywh(10.0, 10.0, 200.0, 150.0).unwrap();
@@ -5158,7 +5182,17 @@ fn a_colorbars_long_title_leaves_its_bar_room_for_labels() {
     // A red-to-blue bar, so its pixels are told apart from the grey text.
     let scale = ColorScale::Ramp { lo: 0.0, hi: 10.0, colors: vec![Rgba::rgb(220, 30, 30), Rgba::rgb(30, 30, 220)] };
     let title = "Precipitação média mensal JAXA GSMaP (mm/mês), jan–mar 2025";
-    let bar = Bar { title, orientation: Orientation::Horizontal, ticks: 3, side: TickSide::End, reverse: false, comma: false, ink: INK };
+    let bar = Bar {
+        title,
+        orientation: Orientation::Horizontal,
+        ticks: 3,
+        side: TickSide::End,
+        reverse: false,
+        comma: false,
+        ink: INK,
+        text_pt: COLORBAR_TEXT_PT,
+        decimals: None,
+    };
     // 100 × 40 px: one line of title, then the bar with its labels under it; a second line would
     // take their room.
     let mut c = Canvas::new(300, 200).unwrap();
@@ -5212,6 +5246,8 @@ fn a_colorbars_labels_left_out_are_said() {
             tick_side: TickSide::End,
             reverse: false,
             color: None,
+            text_size: COLORBAR_TEXT_PT,
+            decimals: None,
         };
         l.add("Colorbar", (5.0, 5.0, w, h), kind);
         let losses = text_losses(&l, std::slice::from_ref(&map), 96.0, &info);
@@ -5234,6 +5270,8 @@ fn a_colorbars_labels_left_out_are_said() {
         reverse: false,
         comma: false,
         ink: INK,
+        text_pt: COLORBAR_TEXT_PT,
+        decimals: None,
     };
     let mut c = Canvas::new(200, 100).unwrap();
     colorbar(&mut c, Rect::from_xywh(10.0, 10.0, 100.0, 25.0).unwrap(), &scale, &bar, 1.0);
@@ -5250,8 +5288,17 @@ fn a_colorbars_labels_left_out_are_said() {
 #[test]
 fn a_colorbars_spilled_label_doesnt_thin_the_next() {
     let scale = ColorScale::Ramp { lo: 1000.0, hi: 2000.0, colors: vec![Rgba::rgb(220, 30, 30), Rgba::rgb(30, 30, 220)] };
-    let bar =
-        Bar { title: "", orientation: Orientation::Horizontal, ticks: 3, side: TickSide::End, reverse: false, comma: false, ink: INK };
+    let bar = Bar {
+        title: "",
+        orientation: Orientation::Horizontal,
+        ticks: 3,
+        side: TickSide::End,
+        reverse: false,
+        comma: false,
+        ink: INK,
+        text_pt: COLORBAR_TEXT_PT,
+        decimals: None,
+    };
     let plan = colorbar_plan(Rect::from_xywh(0.0, 0.0, 40.0, 40.0).unwrap(), &scale, &bar, 1.0);
     let drawn: Vec<&str> = plan.labels.iter().map(|l| l.0.as_str()).collect();
     assert!(plan.spilled >= 1, "the end label spills: {drawn:?}");
@@ -5265,10 +5312,28 @@ fn a_colorbars_spilled_label_doesnt_thin_the_next() {
 fn a_colorbar_whose_title_is_held_back_keeps_its_labels() {
     let scale = ColorScale::Ramp { lo: 0.0, hi: 10.0, colors: vec![Rgba::rgb(220, 30, 30), Rgba::rgb(30, 30, 220)] };
     let title = "Precipitação média mensal JAXA GSMaP (mm/mês), jan–mar 2025";
-    let bar = Bar { title, orientation: Orientation::Horizontal, ticks: 3, side: TickSide::End, reverse: false, comma: false, ink: INK };
+    let bar = Bar {
+        title,
+        orientation: Orientation::Horizontal,
+        ticks: 3,
+        side: TickSide::End,
+        reverse: false,
+        comma: false,
+        ink: INK,
+        text_pt: COLORBAR_TEXT_PT,
+        decimals: None,
+    };
     // 100 × 30 px, from y = 10 to 40: a line of title (16.8 px) and the bar's own room
     // (19.8) don't both fit, so no line is drawn.
-    assert_eq!(colorbar_title_drawn(4, 10.0, 40.0 - colorbar_bar_room(1.0, Orientation::Horizontal), COLORBAR_TITLE_PT as f32 * 1.33), 0);
+    assert_eq!(
+        colorbar_title_drawn(
+            4,
+            10.0,
+            40.0 - colorbar_bar_room(1.0, Orientation::Horizontal, COLORBAR_TEXT_PT),
+            COLORBAR_TITLE_PT as f32 * 1.33
+        ),
+        0
+    );
     let mut c = Canvas::new(300, 200).unwrap();
     colorbar(&mut c, Rect::from_xywh(10.0, 10.0, 100.0, 30.0).unwrap(), &scale, &bar, 1.0);
     let px = |x: u32, y: u32| c.pixmap().pixel(x, y);
@@ -5285,7 +5350,7 @@ fn a_colorbar_whose_title_is_held_back_keeps_its_labels() {
 /// the first needs 16.8 px and each further one 15 more, over the bar's 19.8.
 #[test]
 fn a_colorbars_title_lines_leave_the_bar_its_room() {
-    let (px, room) = (COLORBAR_TITLE_PT as f32 * 1.33, colorbar_bar_room(1.0, Orientation::Horizontal));
+    let (px, room) = (COLORBAR_TITLE_PT as f32 * 1.33, colorbar_bar_room(1.0, Orientation::Horizontal, COLORBAR_TEXT_PT));
     for (height, lines) in [(20.0, 0), (36.0, 0), (37.0, 1), (51.2, 1), (52.0, 2), (200.0, 5)] {
         assert_eq!(colorbar_title_drawn(5, 0.0, height - room, px), lines, "{height} px");
     }
@@ -5304,7 +5369,17 @@ fn a_colorbars_title_lines_leave_the_bar_its_room() {
 fn a_colorbars_title_lines_past_its_bottom_are_left_out_and_said() {
     let scale = ColorScale::Ramp { lo: 0.0, hi: 10.0, colors: vec![Rgba::rgb(200, 200, 200), Rgba::rgb(230, 230, 230)] };
     let title = "Precipitação média mensal JAXA GSMaP (mm/mês), jan–mar 2025";
-    let bar = Bar { title, orientation: Orientation::Horizontal, ticks: 3, side: TickSide::End, reverse: false, comma: false, ink: INK };
+    let bar = Bar {
+        title,
+        orientation: Orientation::Horizontal,
+        ticks: 3,
+        side: TickSide::End,
+        reverse: false,
+        comma: false,
+        ink: INK,
+        text_pt: COLORBAR_TEXT_PT,
+        decimals: None,
+    };
     // 100 px wide, four lines or more; 20 px high, no line: the first's room would end at
     // 10 + 12 × 1.4 = 26.8, leaving the bar less than its own 19.8 (a second would be centred
     // at 32, within a line of the bottom at 30, as a text element's line may be).
@@ -5334,6 +5409,8 @@ fn a_colorbars_title_lines_past_its_bottom_are_left_out_and_said() {
         tick_side: TickSide::End,
         reverse: false,
         color: None,
+        text_size: COLORBAR_TEXT_PT,
+        decimals: None,
     };
     let id = l.add("Colorbar", (5.0, 5.0, 25.0, 6.0), kind);
     let info = PageInfo::default();
@@ -5431,6 +5508,8 @@ fn colorbars_draw_the_raster_colour_scale() {
         tick_side: TickSide::End,
         reverse: false,
         color: None,
+        text_size: COLORBAR_TEXT_PT,
+        decimals: None,
     };
     l.add("Colorbar", (10.0, 10.0, 80.0, 3.0), kind);
     let short = render(&l, &mut [map.clone()], 96.0, &PageInfo::default()).unwrap();
@@ -9066,4 +9145,63 @@ fn a_tables_fit_is_what_it_draws() {
         assert!((right as f32 - 180.0 * ppp).abs() <= 1.0, "{right}");
         assert!((bottom as f32 - lines * 17.024 * ppp).abs() <= 1.0, "{bottom}");
     }
+}
+
+/// The labels a colorbar draws in a roomy element, with `decimals` chosen and a decimal comma
+/// when `comma` (#3437).
+fn colorbar_written(scale: &ColorScale, ticks: usize, decimals: Option<u8>, comma: bool) -> Vec<String> {
+    let bar = Bar {
+        title: "",
+        orientation: Orientation::Horizontal,
+        ticks,
+        side: TickSide::End,
+        reverse: false,
+        comma,
+        ink: INK,
+        text_pt: COLORBAR_TEXT_PT,
+        decimals,
+    };
+    let plan = colorbar_plan(Rect::from_xywh(0.0, 0.0, 2000.0, 60.0).unwrap(), scale, &bar, 1.0);
+    plan.labels.into_iter().map(|(s, ..)| s).collect()
+}
+
+/// A colorbar's chosen decimals write every scale's labels with that many, their thousands apart,
+/// never shortened; none keeps the automatic labels (#3437).
+#[test]
+fn a_colorbars_labels_take_the_decimals_chosen() {
+    let grey = Rgba::rgb(200, 200, 200);
+    let ramp = |lo, hi| ColorScale::Ramp { lo, hi, colors: vec![grey, grey] };
+    let steps = ColorScale::Steps { edges: vec![0.0, 1_250_000.0], colors: vec![grey] };
+    let values = ColorScale::Values(vec![(1.0, grey), (2.0, grey), (3.0, grey)]);
+    assert_eq!(colorbar_written(&ramp(0.0, 1.0), 5, Some(0), false), ["0", "0", "0", "1", "1"], "halves to even");
+    assert_eq!(colorbar_written(&ramp(0.0, 12_500.0), 3, Some(2), false), ["0.00", "6,250.00", "12,500.00"]);
+    assert_eq!(colorbar_written(&ramp(0.0, 12_500.0), 2, Some(2), true), ["0,00", "12.500,00"]);
+    assert_eq!(colorbar_written(&ramp(0.0, 4e6), 2, Some(0), false), ["0", "4,000,000"]);
+    assert_eq!(colorbar_written(&ramp(-0.004, 1.0), 2, Some(2), false), ["0.00", "1.00"], "no -0");
+    assert_eq!(colorbar_written(&ramp(-1500.0, 0.0), 2, Some(1), false), ["-1,500.0", "0.0"]);
+    assert_eq!(colorbar_written(&steps, 5, Some(1), false), ["0.0", "1,250,000.0"]);
+    assert_eq!(colorbar_written(&values, 5, Some(0), false), ["1", "2", "3"]);
+    assert_eq!(colorbar_written(&steps, 5, None, false), ["0", "1.2M"], "automatic, as before");
+    // Past what the scale bar's thousands hold, still the number itself.
+    assert_eq!(colorbar_written(&ramp(0.0, 2e15), 2, Some(0), false), ["0", "2,000,000,000,000,000"]);
+}
+
+/// A colorbar's larger labels take their room from the bar, and those that no longer fit are left
+/// out and counted (#3437).
+#[test]
+fn a_colorbars_larger_labels_take_room_from_its_bar() {
+    let grey = Rgba::rgb(200, 200, 200);
+    let scale = ColorScale::Ramp { lo: 0.0, hi: 10.0, colors: vec![grey, grey] };
+    let plan = |orientation, w, h, text_pt| {
+        let bar =
+            Bar { title: "", orientation, ticks: 5, side: TickSide::End, reverse: false, comma: false, ink: INK, text_pt, decimals: None };
+        colorbar_plan(Rect::from_xywh(0.0, 0.0, w, h).unwrap(), &scale, &bar, 1.0)
+    };
+    let (small, large) = (plan(Orientation::Horizontal, 300.0, 60.0, 8.0), plan(Orientation::Horizontal, 300.0, 60.0, 20.0));
+    assert!(large.rect.3 < small.rect.3, "a thinner horizontal bar");
+    let (small, large) = (plan(Orientation::Vertical, 90.0, 300.0, 8.0), plan(Orientation::Vertical, 90.0, 300.0, 20.0));
+    assert!(large.rect.2 <= small.rect.2, "a vertical bar no wider");
+    assert!(plan(Orientation::Horizontal, 60.0, 30.0, 60.0).spilled > 0);
+    assert!(colorbar_bar_room(1.0, Orientation::Horizontal, 20.0) > colorbar_bar_room(1.0, Orientation::Horizontal, 8.0));
+    assert!(colorbar_bar_room(1.0, Orientation::Vertical, 20.0) > colorbar_bar_room(1.0, Orientation::Vertical, 8.0));
 }
