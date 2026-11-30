@@ -252,12 +252,8 @@ pub(crate) fn draw_in_place(
         // The part in view, in the level's pixels, `pad` past each side.
         let (sx, sy) = (f64::from(l.width) / f64::from(r.width.max(1)), f64::from(l.height) / f64::from(r.height.max(1)));
         let edge = |v: f64, k: f64, max: u32| ((v * k).floor() as i64).clamp(0, i64::from(max)) as u32;
-        let cols: Vec<(u32, u32)> = strips
-            .iter()
-            .map(|c| (edge(c.0, sx, l.width).saturating_sub(pad), edge(c.1, sx, l.width).saturating_add(pad + 1).min(l.width)))
-            .collect();
-        let rows =
-            (edge(want.rows.0, sy, l.height).saturating_sub(pad), edge(want.rows.1, sy, l.height).saturating_add(pad + 1).min(l.height));
+        let cols: Vec<(u32, u32)> = strips.iter().map(|c| padded((edge(c.0, sx, l.width), edge(c.1, sx, l.width)), pad, l.width)).collect();
+        let rows = padded((edge(want.rows.0, sy, l.height), edge(want.rows.1, sy, l.height)), pad, l.height);
         if cols.iter().all(|cols| rustgis_tiles::cog::raster::fits(address, level, *cols, rows, &read)) {
             window = Some((level, cols, rows));
             break;
@@ -929,6 +925,12 @@ fn generalisation(renderer: &RasterRenderer) -> Option<f64> {
         RasterRenderer::ShadedRelief { generalize, .. } if *generalize > 0.0 => Some(generalize.min(GENERALIZE_MAX)),
         _ => None,
     }
+}
+
+/// The pixels `from` to `to` (half-open) of a level `len` pixels long, `pad` past each side and
+/// one more past the end, kept on the level whatever the pad.
+fn padded((from, to): (u32, u32), pad: u32, len: u32) -> (u32, u32) {
+    (from.saturating_sub(pad), to.saturating_add(pad).saturating_add(1).min(len))
 }
 
 /// Cells to a block's side for a Gaussian of `sigma` cells at its widest: as many as make it fit
@@ -2684,6 +2686,17 @@ mod tests {
         // However small the cells, the smoothing's sums stay in range.
         assert!(smoothing_reach(f64::MAX, block_step(f64::MAX)) > 0);
         assert!(generalised_reach(1e300, 1e300).0 > 0);
+    }
+
+    /// A part's pixels `pad` past each side of a level `len` pixels long stay on the level, however
+    /// large the pad: a generalisation's reach on a hostile file's tiny cells is `u32::MAX`
+    /// (#3434 review).
+    #[test]
+    fn a_part_padded_past_its_level_stays_on_it() {
+        assert_eq!(padded((10, 20), 3, 100), (7, 24));
+        assert_eq!(padded((10, 20), 50, 100), (0, 71));
+        assert_eq!(padded((10, 20), u32::MAX, 100), (0, 100));
+        assert_eq!(padded((u32::MAX - 1, u32::MAX), u32::MAX, u32::MAX), (0, u32::MAX));
     }
 
     /// Three box passes add up to about the Gaussian's spread (within a fifth of a cell from one
