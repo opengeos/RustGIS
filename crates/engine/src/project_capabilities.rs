@@ -324,9 +324,17 @@ fn command_sets_generalize(id: &str, params: &Value) -> bool {
 }
 
 /// Whether saved JSON text holds a generalised Shaded Relief. Read only when the text names
-/// `generalize` (or escapes, which could hide it).
+/// `generalize`, or could hide it: escapes, base64 `data` of a step, a notebook. A project is read
+/// as one and requires what it would saved, its steps' and notebooks' included (#3434 review).
 fn text_generalizes(text: &str) -> bool {
-    (text.contains("generalize") || text.contains('\\')) && serde_json::from_str::<Value>(text).is_ok_and(|v| holds_generalize(&v))
+    let hidden = ["generalize", "\\", "\"data\"", "\"notebooks\""].iter().any(|k| text.contains(k));
+    let Some(v) = hidden.then(|| serde_json::from_str::<Value>(text).ok()).flatten() else { return false };
+    if v.get("maps").is_some()
+        && let Ok(project) = Project::from_json(text)
+    {
+        return project.required_capabilities().contains(&"shaded-relief-generalize");
+    }
+    holds_generalize(&v)
 }
 
 /// Whether saved JSON holds a Shaded Relief generalised (#3145), wherever it is, in JSON text a
@@ -2272,6 +2280,42 @@ mod tests {
             assert!(needs(tool, json!({"text": off(text)})).is_empty(), "{tool}: at 0");
             let line = format!("{tool} {}", json!({"text": text}));
             assert_eq!(needs("script.run", json!({"script": line})), ["shaded-relief-generalize"], "script.run {tool}");
+        }
+    }
+
+    /// An inline project requires `shaded-relief-generalize` as the same project saved does: for a
+    /// saved step in it that adds a generalised layer from base64 `data`, and for a code cell of its
+    /// own notebook that sets one; at 0, in a Markdown cell or in a Python notebook, nothing (#3434
+    /// review).
+    #[test]
+    fn an_inline_project_requires_what_its_steps_and_notebooks_generalise() {
+        use base64::Engine;
+        let text = include_str!("../../../schema/fixtures/shaded_relief_generalize.rgis");
+        let mut project: Value = serde_json::from_str(text).unwrap();
+        let layer = project["maps"][0]["layers"][0].to_string();
+        // A project of its own that generalises nothing, without its header.
+        project.as_object_mut().unwrap().remove("requires");
+        project["maps"][0]["layers"][0]["raster"]["style"]["renderer"]["ShadedRelief"].as_object_mut().unwrap().remove("generalize");
+        assert!(!project.to_string().contains("generalize"));
+        let needs =
+            |p: &Value| model_capabilities(&[ModelStep { tool: "project.openText".into(), params: json!({"text": p.to_string()}) }], None);
+        assert!(needs(&project).is_empty(), "nothing generalised");
+        for (layer, wanted) in [(layer.clone(), true), (layer.replace("\"generalize\":90.0", "\"generalize\":0.0"), false)] {
+            let data = base64::engine::general_purpose::STANDARD.encode(&layer);
+            let mut with = project.clone();
+            with["tasks"] =
+                json!([{"name": "Add", "steps": [{"title": "Add", "command": "layer.addLayerFile", "params": {"data": data}}]}]);
+            assert_eq!(needs(&with).contains(&"shaded-relief-generalize"), wanted, "base64 layer");
+        }
+        let line = r#"raster.symbology {"type": "shadedRelief", "generalize": 90}"#;
+        for (kind, jupyter, wanted) in [
+            ("code", json!(null), true),
+            ("markdown", json!(null), false),
+            ("code", json!({"metadata": {"kernelspec": {"language": "python"}}}), false),
+        ] {
+            let mut with = project.clone();
+            with["notebooks"] = json!([{"name": "N", "cells": [{"kind": kind, "source": line}], "jupyter": jupyter}]);
+            assert_eq!(needs(&with).contains(&"shaded-relief-generalize"), wanted, "{kind} {jupyter}");
         }
     }
 

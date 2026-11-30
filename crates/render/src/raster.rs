@@ -11,7 +11,7 @@ use rustgis_geom::{Coord, Extent, extent_to_merc, lonlat_to_merc};
 use rustgis_map::Globe;
 use rustgis_map::projection::Flat;
 use rustgis_map::raster::{
-    Colorizer, Flats, RasterMask, RasterRenderer, RasterStyle, Resampling, Rock, hillshade, relief_hillshade, slope,
+    Colorizer, Flats, GENERALIZE_MAX, RasterMask, RasterRenderer, RasterStyle, Resampling, Rock, hillshade, relief_hillshade, slope,
 };
 use tiny_skia::{FilterQuality, Pixmap, PixmapPaint, Transform};
 
@@ -237,10 +237,7 @@ pub(crate) fn draw_in_place(
             RasterRenderer::ShadedRelief { flats: Some(f), .. } if f.amount > 0.0 => f.size.min(Flats::MAX_SIZE) + 1,
             _ => 1,
         };
-        let RasterRenderer::ShadedRelief { generalize, .. } = style.renderer else { return flats };
-        if generalize <= 0.0 {
-            return flats;
-        }
+        let Some(generalize) = generalisation(&style.renderer) else { return flats };
         let scale = (f64::from(r.width) / f64::from(l.width.max(1)), f64::from(r.height) / f64::from(l.height.max(1)));
         let sy = generalise_sigma(generalize, r, scale, 0.0).1;
         // Along the rows, at the rows nearest a pole the part reaches, as the smoothing reads them.
@@ -599,8 +596,8 @@ fn draw_with(
             }
             _ => None,
         },
-        smoothed: match style.renderer {
-            RasterRenderer::ShadedRelief { generalize, .. } if generalize > 0.0 => {
+        smoothed: match generalisation(&style.renderer) {
+            Some(generalize) => {
                 // A turned raster's pixels are found turned back about its centre: the smoothing
                 // covers where they fall, not the unturned box.
                 let turned: Vec<_> = if rotated {
@@ -922,14 +919,24 @@ fn generalise_sigma(metres: f64, r: &Raster, scale: (f64, f64), row: f64) -> (f6
 /// How many cells past those it lights a smoothing of `sigma` cells, in blocks of `step`, reads:
 /// its boxes' reach, and a light's neighbours.
 fn smoothing_reach(sigma: f64, step: i64) -> i64 {
-    (box_radii(sigma / step as f64).iter().sum::<usize>() as i64 + 1) * step + 2
+    (box_radii(sigma / step as f64).iter().sum::<usize>() as i64 + 1).saturating_mul(step).saturating_add(2)
+}
+
+/// A Shaded Relief's generalisation, in metres, as drawn: none when it isn't one or is 0 or less
+/// (NaN too), and past [`GENERALIZE_MAX`] (a file written by hand) the widest.
+fn generalisation(renderer: &RasterRenderer) -> Option<f64> {
+    match renderer {
+        RasterRenderer::ShadedRelief { generalize, .. } if *generalize > 0.0 => Some(generalize.min(GENERALIZE_MAX)),
+        _ => None,
+    }
 }
 
 /// Cells to a block's side for a Gaussian of `sigma` cells at its widest: as many as make it fit
 /// [`MAX_SIGMA_CELLS`], at least 1.
 fn block_step(sigma: f64) -> i64 {
+    // At most a block of 2³² cells a side, larger than any grid, so the sums stay in range.
     let fits = (sigma / MAX_SIGMA_CELLS).ceil();
-    if fits.is_finite() && fits > 1.0 { fits as i64 } else { 1 }
+    if fits > 1.0 { fits.min(4_294_967_296.0) as i64 } else { 1 }
 }
 
 /// [`smoothing_reach`] along the rows and down the columns, for a Gaussian of `sx` and `sy` cells,
@@ -2642,6 +2649,41 @@ mod tests {
             assert!(reach.0 as f64 >= 2.95 * sigma && reach.1 as f64 >= 1.45 * sigma, "{sigma}: {reach:?}");
             assert!((reach.0 as f64) < 3.0 * sigma + 2.0 * block_step(sigma) as f64 + 4.0, "{sigma}: {reach:?}");
         }
+    }
+
+    /// A generalisation written by hand past the widest, or not a size, draws without a panic (a
+    /// file is hostile): past the widest, as the widest; NaN or below 0, as none (#3434 review).
+    #[test]
+    fn a_generalisation_out_of_range_in_a_file_draws_within_it() {
+        let r = valley_in_metres();
+        let view = View {
+            width: 64.0,
+            height: 48.0,
+            pixels_per_point: 1.0,
+            camera: Camera { center: Coord::new(960.0, 720.0), res: 30.0, bearing: 0.0, pitch: 0.0 },
+            sky: false,
+        };
+        let paint = |generalize: f64| {
+            let mut style = RasterStyle::default_for(&r);
+            style.renderer = grey_relief(315.0, 45.0, 1.0, 0.0, 0.0);
+            if let RasterRenderer::ShadedRelief { generalize: g, .. } = &mut style.renderer {
+                *g = generalize;
+            }
+            let mut pm = Pixmap::new(64, 48).unwrap();
+            draw(&mut pm, &r, &style, None, &view, 1.0, false, Place::Flat(&Flat::Mercator, "mercator"), Lights::default());
+            pm.data().to_vec()
+        };
+        let (widest, none) = (paint(rustgis_map::raster::GENERALIZE_MAX), paint(0.0));
+        assert_ne!(widest, none);
+        for past in [1e20, f64::INFINITY, f64::MAX, rustgis_map::raster::GENERALIZE_MAX + 1.0] {
+            assert!(paint(past) == widest, "{past}");
+        }
+        for odd in [f64::NAN, -5.0, f64::NEG_INFINITY] {
+            assert!(paint(odd) == none, "{odd}");
+        }
+        // However small the cells, the smoothing's sums stay in range.
+        assert!(smoothing_reach(f64::MAX, block_step(f64::MAX)) > 0);
+        assert!(generalised_reach(1e300, 1e300).0 > 0);
     }
 
     /// Three box passes add up to about the Gaussian's spread (within a fifth of a cell from one
