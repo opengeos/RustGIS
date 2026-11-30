@@ -647,10 +647,28 @@ fn refusal_status(e: &str) -> Option<u16> {
 }
 
 /// Whether `bytes` are an OWS or WFS 1.0 exception report (not GML, which a server ignoring the
-/// JSON output format would send), told by their first kilobyte.
+/// JSON output format would send): told by the name of its root element, past a byte order mark,
+/// white space, the XML declaration, comments and a DOCTYPE, within its first 64 KB.
 pub(crate) fn is_exception_report(bytes: &[u8]) -> bool {
-    let head = String::from_utf8_lossy(bytes.get(..1024).unwrap_or(bytes));
-    head.trim_start_matches('\u{feff}').trim_start().starts_with('<') && head.contains("ExceptionReport")
+    let head = String::from_utf8_lossy(bytes.get(..64 << 10).unwrap_or(bytes));
+    let mut rest = head.trim_start_matches('\u{feff}').trim_start();
+    loop {
+        let skipped = if rest.starts_with("<?") {
+            rest.find("?>").map(|at| at + 2)
+        } else if rest.starts_with("<!--") {
+            rest.find("-->").map(|at| at + 3)
+        } else if rest.starts_with("<!") {
+            rest.find('>').map(|at| at + 1)
+        } else {
+            break;
+        };
+        let Some(at) = skipped else { return false };
+        rest = rest.get(at..).unwrap_or_default().trim_start();
+    }
+    let Some(tag) = rest.strip_prefix('<') else { return false };
+    let name = tag.split(|c: char| c.is_whitespace() || c == '>' || c == '/').next().unwrap_or_default();
+    let local = name.rsplit(':').next().unwrap_or_default();
+    matches!(local, "ExceptionReport" | "ServiceExceptionReport")
 }
 
 /// A service layer's features at `url` read whole while the command waits, as [`download_layer`]
@@ -2140,6 +2158,10 @@ mod tests {
         assert!(is_exception_report(br#"<?xml version="1.0"?><ows:ExceptionReport/>"#));
         assert!(is_exception_report("\u{feff}<ows:ExceptionReport/>".as_bytes()), "after a byte order mark");
         assert!(!is_exception_report(br#"<wfs:FeatureCollection/>"#));
+        assert!(is_exception_report(br#"<?xml version="1.0"?><!-- a comment --><ServiceExceptionReport version="1.2.0"/>"#));
+        // The words inside another document don't make it one.
+        assert!(!is_exception_report(br#"<wfs:FeatureCollection><name>ExceptionReport</name></wfs:FeatureCollection>"#));
+        assert!(!is_exception_report(br#"{"type":"FeatureCollection","features":[{"properties":{"n":"<ExceptionReport>"}}]}"#));
         assert!(!is_exception_report(b""));
     }
 
