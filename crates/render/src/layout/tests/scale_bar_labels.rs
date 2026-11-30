@@ -51,8 +51,8 @@ fn a_scale_bars_step_counts_from_zero() {
     assert_eq!(scale_bar_kept(&spans(&[14.0, 14.0, 4.0, 4.0, 4.0, 4.0]), 1, 1.0), [0, 5]);
 }
 
-/// Over widths, text sizes, divisions and faces, a bar's labels are its ends and, between them,
-/// every `step`th division from zero.
+/// Over widths, text sizes, divisions and faces, the labels a bar places, read back from where
+/// they stand along it, are its ends and, between them, every `step`th division from zero.
 #[test]
 fn a_scale_bar_draws_evenly_spaced_labels() {
     let mut faces = vec![text::Face::default()];
@@ -73,11 +73,11 @@ fn a_scale_bar_draws_evenly_spaced_labels() {
                     let seg = b.len / b.divs as f32;
                     let at: Vec<usize> = b.labels.iter().map(|(x, _)| ((x - b.x0) / seg).round() as usize).collect();
                     let after = b.divs - b.before;
-                    let even = (1..=after).filter(|s| after % s == 0).any(|s| {
+                    let stepped = (1..=after).filter(|s| after % s == 0).any(|s| {
                         let step: Vec<usize> = (0..=b.divs).filter(|&j| j == 0 || j == b.divs || j.abs_diff(b.before) % s == 0).collect();
                         at == step
                     });
-                    assert!(even || at == [0, b.divs], "{divisions}+{before} at {text_size} pt in {w} px: {at:?}");
+                    assert!(stepped || at == [0, b.divs], "{divisions}+{before} at {text_size} pt in {w} px: {at:?}");
                 }
             }
         }

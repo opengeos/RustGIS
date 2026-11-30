@@ -296,8 +296,8 @@ pub(super) struct BarLayout {
     pub(super) len: f32,
     pub(super) bar_h: f32,
     /// Its labels' size in pixels, the middle of their line, and each drawn: its centre across
-    /// and its text. Where they would touch, only every so many divisions' are drawn, evenly
-    /// spaced, and always the ends ([`scale_bar_kept`]).
+    /// and its text. The ends are always drawn; where labels would touch, those between are
+    /// thinned evenly ([`scale_bar_kept`]).
     pub(super) px: f32,
     pub(super) label_y: f32,
     pub(super) labels: Vec<(f32, String)>,
@@ -473,7 +473,7 @@ pub(super) fn bar_layout(r: Rect, ground_per_pt: f64, bar: &BarOptions<'_>, ppp:
             (x0 + seg * j as f32, s)
         })
         .collect();
-    let spans: Vec<(f32, f32)> = all.iter().map(|(x, s)| (x - half(s), x + half(s))).collect();
+    let spans: Vec<(f32, f32)> = all.iter().map(|(x, s)| (x, half(s))).map(|(x, h)| (x - h, x + h)).collect();
     let kept = scale_bar_kept(&spans, before, gap);
     let right_label = spans.last().map_or(f32::MIN, |s| s.1);
     let labels: Vec<(f32, String)> = all.into_iter().enumerate().filter(|(j, _)| kept.contains(j)).map(|(_, l)| l).collect();
