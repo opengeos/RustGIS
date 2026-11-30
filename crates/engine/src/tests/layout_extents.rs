@@ -234,3 +234,22 @@ fn a_files_indicators_past_the_limit_are_cut_and_said() {
     let said = other.notices_since(mark);
     assert!(said.iter().any(|n| n.text.contains("extent indicators, legend exclusions")), "{said:?}");
 }
+
+#[test]
+fn a_files_further_width_past_the_limit_is_said() {
+    let (mut s, overview, of) = laid_out(2);
+    add(&mut s, overview, of[0]);
+    add(&mut s, overview, of[1]);
+    let mut layout = serde_json::to_value(&s.project.layouts[0]).unwrap();
+    let said = |layout: &Value| {
+        let mut other = Session::new(Project::default());
+        let mark = other.notice_mark();
+        other.run("layout.import", &json!({"text": layout.to_string()})).unwrap();
+        let repaired = other.notices_since(mark).iter().filter(|n| n.text.contains("value out of range")).count();
+        (repaired, outlined(&other, overview)[1].2)
+    };
+    assert_eq!(said(&layout), (0, 2.0), "a file within its limits says nothing");
+    let frame = layout["elements"].as_array_mut().unwrap().iter_mut().find(|e| e["id"] == overview).unwrap();
+    frame["kind"]["MapFrame"]["more_extents"][0]["width"] = json!(99);
+    assert_eq!(said(&layout), (1, rustgis_map::layout::MAX_INDICATOR_WIDTH));
+}
