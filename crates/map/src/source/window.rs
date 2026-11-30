@@ -113,8 +113,9 @@ pub(super) fn read_mode(
         check_areas(&expr, &scratch, &first.0.features, &source.info().name, first.0.complete)?;
     }
     if rustgis_data::query::reads_row_number(&query.text) {
-        first.1.row_order = source.window_row_order(&first.0);
-        first.1.row_order_refused = first.1.row_order.is_none() && !first.0.features.is_empty();
+        // Known positions for a sample do not prove that the query's matches survived thinning.
+        first.1.row_order = first.0.complete.then(|| source.window_row_order(&first.0)).flatten();
+        first.1.row_order_refused = !first.0.complete || (first.1.row_order.is_none() && !first.0.features.is_empty());
         return Ok(first);
     }
     if first.0.complete || !source.visits_chunks() {
@@ -793,6 +794,15 @@ mod tests {
         assert_eq!(batch.features.len(), cache.projected.len());
         assert!(base_bytes(&batch, &(!cache.own).then(|| cache.projected.to_vec())) <= 96 * 1024);
         assert_eq!(source.read(&Request::all()).unwrap().features.len(), 600);
+
+        // A capped probe that stays empty must refuse a row-number query too.
+        let mut reader = super::super::SourceLayer::from_path("sparse.fgb", None, Box::new(source));
+        reader.limit = 1;
+        let mut layer = crate::Layer::new_streamed(1, reader);
+        layer.definition_query = Some("@row_number = 1".into());
+        layer.sync_source(&Extent::WORLD_LONLAT, true);
+        assert!(layer.dataset.features.is_empty());
+        assert!(layer.source.as_ref().unwrap().read_error().is_some_and(|why| why.contains("Use Load All Features")));
     }
     #[test]
     fn one_feature_can_use_the_optional_display_reservation() {

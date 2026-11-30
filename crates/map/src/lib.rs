@@ -5343,6 +5343,26 @@ mod tests {
         assert_eq!(layer.visible_rows(), [true]);
         assert_eq!(layer.dataset.features[0].id, first.id);
         assert!(layer.source.as_ref().unwrap().read_error().is_none());
+
+        // Even a correctly numbered prefix can omit the feature the query asks for.
+        layer.definition_query = Some("@row_number = 2".into());
+        let source = layer.source.as_mut().unwrap();
+        source.limit = 1;
+        source.reset();
+        layer.sync_source(&Extent::WORLD_LONLAT, true);
+        let source = layer.source.as_ref().unwrap();
+        assert_eq!(source.sampled(), Some((1, 2)));
+        assert_eq!(layer.dataset.features[0].id, first.id);
+        assert_eq!(layer.query_rows(&whole).unwrap(), [false, true]);
+        assert_eq!(layer.visible_rows(), [false]);
+        assert!(source.read_error().is_some_and(|why| why.contains("@row_number") && why.contains("Use Load All Features")));
+
+        let source = layer.source.as_mut().unwrap();
+        source.limit = 2;
+        source.reset();
+        layer.sync_source(&Extent::WORLD_LONLAT, true);
+        assert_eq!(layer.visible_rows(), [false, true]);
+        assert!(layer.source.as_ref().unwrap().read_error().is_none());
     }
 
     /// The GeoJSON index knows that the geometry-less row belongs before a spatial match.
