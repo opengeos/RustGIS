@@ -327,8 +327,12 @@ fn a_coverage_answer_without_its_system_is_read_in_the_one_asked_for() {
     // Its metres can't be placed in degrees: refused, never read in LV95.
     if let Ok(added) = added {
         assert_ne!(crs_of(&q, &added["layer"]), lv95);
-        assert!(notices(&q).iter().any(|n| n.contains("another system than coverageCrs")), "{:?}", notices(&q));
     }
+    // The coverageCrs set aside is said, whatever the read then does.
+    let mut q = Session::new(Project::default());
+    let p = json!({"coverageCrs": "EPSG:2056"});
+    assert_eq!(crate::cmd::raster::coverage_system(&mut q, &p, &in_degrees), None);
+    assert!(q.notices_since(0).iter().any(|n| n.text.contains("another system than coverageCrs")));
     // Added by address, as the command line adds service.coverage's address: the address says
     // the system, or coverageCrs does.
     let added = s.run("layer.addUrl", &json!({"url": get, "name": "By address", "coverage": true})).unwrap();

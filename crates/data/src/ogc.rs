@@ -7064,15 +7064,17 @@ mod tests {
         let first = br#"{"features":[{"id":"roads.tmp-9","properties":{"record_number":"9"}},{"id":"roads.tmp-2","properties":{"record_number":"2"}}]}"#;
         for lead in ["\n  ", "\u{feff}", "\u{feff}\n "] {
             let spaced = [lead.as_bytes(), WFS_SORT_SCHEMA].concat();
+            let sorted_first = br#"{"features":[{"id":"roads.tmp-1","properties":{"record_number":1}},{"id":"roads.tmp-2","properties":{"record_number":2}}]}"#;
+            let sorted_next = br#"{"features":[{"id":"roads.tmp-9","properties":{"record_number":3}}]}"#;
             let (bytes, note) = join_pages(url, first.to_vec(), 100, |next| {
                 match (query_value(next, "REQUEST"), query_value(next, "STARTINDEX"), query_value(next, "SORTBY")) {
-                (Some("DescribeFeatureType"), None, None) => Ok(spaced.clone()),
-                (_, None, None) => Ok(br#"<FeatureCollection numberMatched="3"/>"#.to_vec()),
-                (_, Some("2"), None) => Err("http status: 400".into()),
-                (_, Some("0"), Some("record_number")) => Ok(br#"{"features":[{"id":"roads.tmp-1","properties":{"record_number":1}},{"id":"roads.tmp-2","properties":{"record_number":2}}]}"#.to_vec()),
-                (_, Some("2"), Some("record_number")) => Ok(br#"{"features":[{"id":"roads.tmp-9","properties":{"record_number":3}}]}"#.to_vec()),
-                _ => panic!("unexpected request: {next}"),
-            }
+                    (Some("DescribeFeatureType"), None, None) => Ok(spaced.clone()),
+                    (_, None, None) => Ok(br#"<FeatureCollection numberMatched="3"/>"#.to_vec()),
+                    (_, Some("2"), None) => Err("http status: 400".into()),
+                    (_, Some("0"), Some("record_number")) => Ok(sorted_first.to_vec()),
+                    (_, Some("2"), Some("record_number")) => Ok(sorted_next.to_vec()),
+                    _ => panic!("unexpected request: {next}"),
+                }
             });
             let doc: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
             let ids: Vec<_> = doc["features"].as_array().unwrap().iter().map(|f| f["id"].as_str().unwrap()).collect();
