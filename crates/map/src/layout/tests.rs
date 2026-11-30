@@ -2254,3 +2254,78 @@ fn a_colorbars_label_size_and_decimals_out_of_range_are_counted() {
         assert_eq!(((*text_size, *d), repairs.elements_adjusted), (kept, adjusted), "{size} {decimals}");
     }
 }
+
+/// The rows a table lists: the layer's first, a field's order either way with equal values as the
+/// layer holds them, the selected ones alone, and never more than asked (#3409).
+#[test]
+fn a_table_lists_rows_sorted_and_selected() {
+    let mut layer = crate::Layer::new(1, places());
+    let order = |layer: &crate::Layer, sort: Option<&str>, descending, selected_only, limit| {
+        table_row_order(layer, TableRows { sort, descending, selected_only }, limit)
+    };
+    assert_eq!(order(&layer, None, false, false, 3), [0, 1, 2]);
+    assert_eq!(order(&layer, None, true, false, 20), [0, 1, 2, 3, 4, 5, 6], "no field to turn round");
+    // The missing number first going up, last going down.
+    assert_eq!(order(&layer, Some("people"), false, false, 20), [4, 6, 5, 2, 1, 3, 0]);
+    assert_eq!(order(&layer, Some("people"), true, false, 20), [0, 3, 1, 2, 5, 6, 4]);
+    assert_eq!(order(&layer, Some("people"), true, false, 2), [0, 3]);
+    assert_eq!(order(&layer, Some("people"), false, false, 3), [4, 6, 5]);
+    assert!(order(&layer, Some("people"), false, false, 0).is_empty());
+    // Equal values in the layer's order, either way.
+    assert_eq!(order(&layer, Some("region"), false, false, 20), [5, 3, 0, 2, 1, 4, 6]);
+    assert_eq!(order(&layer, Some("region"), true, false, 20), [6, 1, 4, 0, 2, 3, 5]);
+    // A field the layer hasn't, or spelled another way, leaves the layer's order.
+    assert_eq!(order(&layer, Some("gone"), true, false, 3), [0, 1, 2]);
+    assert_eq!(order(&layer, Some("PEOPLE"), false, false, 3), [0, 1, 2]);
+    let selected = TableRows { selected_only: true, ..TableRows::default() };
+    assert!(order(&layer, None, false, true, 20).is_empty() && table_row_count(&layer, selected) == 0);
+    // Each once, in the layer's order, and none past its last row.
+    layer.selection = vec![6, 0, 3, 0, 99];
+    assert_eq!(table_row_count(&layer, selected), 3);
+    assert_eq!(order(&layer, None, false, true, 20), [0, 3, 6]);
+    assert_eq!(order(&layer, None, false, true, 2), [0, 3]);
+    assert_eq!(order(&layer, Some("people"), false, true, 20), [6, 3, 0]);
+    assert_eq!(order(&layer, Some("people"), true, true, 2), [0, 3]);
+    assert_eq!(table_row_count(&layer, TableRows::default()), 7);
+    layer.dataset.features.truncate(0);
+    assert!(order(&layer, Some("people"), false, false, 500).is_empty());
+}
+
+/// Text sorts ignoring case, dates by instant, and a number that isn't one with the nulls.
+#[test]
+fn a_tables_sort_reads_values_as_the_attribute_table_does() {
+    use rustgis_data::{Dataset, Field, FieldType, Value};
+    let sorted = |ty: FieldType, values: Vec<Value>| {
+        let mut ds = Dataset::new("t", rustgis_data::GeometryType::Point, vec![Field::new("v", ty)]);
+        for v in values {
+            ds.push(None, vec![v]);
+        }
+        let look = TableRows { sort: Some("v"), ..TableRows::default() };
+        table_row_order(&crate::Layer::new(1, ds), look, 10)
+    };
+    let text = |t: &str| Value::Text(t.into());
+    assert_eq!(sorted(FieldType::Text, vec![text("beta"), text("Alpha"), text("gamma")]), [1, 0, 2]);
+    assert_eq!(sorted(FieldType::Date, vec![text("2024-02-01"), text("2023-12-31"), text("2024-01-15")]), [1, 2, 0]);
+    let float = Value::Float;
+    assert_eq!(sorted(FieldType::Double, vec![float(2.0), float(f64::NAN), float(1.0), Value::Null]), [1, 3, 2, 0]);
+}
+
+/// Many rows give the same first ones a whole sort would.
+#[test]
+fn a_tables_first_rows_of_many_are_the_whole_sorts_first() {
+    use rustgis_data::{Dataset, Field, FieldType, Value};
+    let mut ds = Dataset::new("t", rustgis_data::GeometryType::Point, vec![Field::new("n", FieldType::Integer)]);
+    for i in 0..20_000_i64 {
+        ds.push(None, vec![Value::Int((i * 7919) % 1009)]);
+    }
+    let layer = crate::Layer::new(1, ds);
+    for descending in [false, true] {
+        let mut whole: Vec<usize> = (0..layer.dataset.features.len()).collect();
+        whole.sort_by_key(|&row| {
+            let n = layer.dataset.value(row, 0).as_f64().unwrap_or_default() as i64;
+            (if descending { -n } else { n }, row)
+        });
+        let look = TableRows { sort: Some("n"), descending, selected_only: false };
+        assert_eq!(table_row_order(&layer, look, 500), whole[..500]);
+    }
+}

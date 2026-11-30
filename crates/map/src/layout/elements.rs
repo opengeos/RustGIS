@@ -303,6 +303,16 @@ pub enum ElementKind {
         /// The row of field names over its rows.
         #[serde(default = "yes", skip_serializing_if = "is_true")]
         header: bool,
+        /// The field its rows are ordered by, by its own name; none, the layer's order. Kept when
+        /// the layer loses the field, and its rows then come in the layer's order.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        sort: Option<String>,
+        /// The largest value of `sort` first.
+        #[serde(default, skip_serializing_if = "is_false")]
+        descending: bool,
+        /// Only the layer's selected features: with none selected, no rows.
+        #[serde(default, skip_serializing_if = "is_false")]
+        selected_only: bool,
     },
     /// A bar chart of a numeric field of a layer in a frame's map: one bar per feature, or one
     /// per value of a `group` field ([`ElementKind::chart_data`], #2487).
@@ -438,6 +448,92 @@ fn is_true(v: &bool) -> bool {
 /// ignoring case. A column's stored name is the field's own and is drawn only from that field.
 pub fn table_field(ds: &rustgis_data::Dataset, name: &str) -> Option<usize> {
     ds.fields.iter().position(|f| f.name == name).or_else(|| ds.field_index(name))
+}
+
+/// Which of a layer's features a table lists, and in what order.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct TableRows<'a> {
+    pub sort: Option<&'a str>,
+    pub descending: bool,
+    pub selected_only: bool,
+}
+
+/// The selected rows of `layer`, each once, in the layer's order.
+fn table_selection(layer: &crate::Layer) -> Vec<usize> {
+    let mut rows: Vec<usize> = layer.selection.iter().copied().filter(|r| *r < layer.dataset.features.len()).collect();
+    rows.sort_unstable();
+    rows.dedup();
+    rows
+}
+
+/// How many features of `layer` a table has to list from, whatever rows it asks for.
+pub fn table_row_count(layer: &crate::Layer, look: TableRows) -> usize {
+    if look.selected_only { table_selection(layer).len() } else { layer.dataset.features.len() }
+}
+
+/// A feature in a table's order: by its value, then by its place in the layer.
+struct Sorted<'a> {
+    value: &'a rustgis_data::Value,
+    row: usize,
+    descending: bool,
+}
+
+impl Ord for Sorted<'_> {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        // A float that is no number orders as a null, so the rest stay in order around it.
+        const NULL: &rustgis_data::Value = &rustgis_data::Value::Null;
+        let read = |v| if matches!(v, &rustgis_data::Value::Float(f) if f.is_nan()) { NULL } else { v };
+        let by_value = read(self.value).partial_cmp(read(other.value)).unwrap_or(std::cmp::Ordering::Equal);
+        let by_value = if self.descending { by_value.reverse() } else { by_value };
+        by_value.then(self.row.cmp(&other.row))
+    }
+}
+
+impl PartialOrd for Sorted<'_> {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl PartialEq for Sorted<'_> {
+    fn eq(&self, other: &Self) -> bool {
+        self.cmp(other).is_eq()
+    }
+}
+
+impl Eq for Sorted<'_> {}
+
+/// The first `limit` rows of `layer` a table lists. Values order as the attribute table orders a
+/// column, equal ones in the layer's order. Sorted, only the `limit` best rows seen so far are
+/// held (a heap), not the whole layer's order: a table shows a few hundred rows of what may be
+/// millions.
+pub fn table_row_order(layer: &crate::Layer, look: TableRows, limit: usize) -> Vec<usize> {
+    let ds = &layer.dataset;
+    let selected = look.selected_only.then(|| table_selection(layer));
+    // Spelled as stored, as a column's field is.
+    let field = look.sort.and_then(|name| ds.fields.iter().position(|f| f.name == name));
+    let Some(field) = field else {
+        return match selected {
+            Some(rows) => rows.into_iter().take(limit).collect(),
+            None => (0..ds.features.len().min(limit)).collect(),
+        };
+    };
+    let mut best = std::collections::BinaryHeap::new();
+    let mut offer = |row: usize| {
+        let next = Sorted { value: ds.value(row, field), row, descending: look.descending };
+        if best.len() < limit {
+            best.push(next);
+        } else if let Some(mut last) = best.peek_mut()
+            && next < *last
+        {
+            *last = next;
+        }
+    };
+    match selected {
+        Some(rows) => rows.into_iter().for_each(&mut offer),
+        None => (0..ds.features.len()).for_each(&mut offer),
+    }
+    best.into_sorted_vec().into_iter().map(|s| s.row).collect()
 }
 
 impl ElementKind {
@@ -634,6 +730,7 @@ impl ElementKind {
                 ElementKind::Legend { .. } | ElementKind::ScaleBar { .. } | ElementKind::Table { .. } | ElementKind::Colorbar { .. }
             ) && key == "textSize")
             || (matches!(self, ElementKind::ScaleBar { .. }) && key == "unitLabel")
+            || (matches!(self, ElementKind::Table { .. }) && key == "sort")
             || (self.is_profile() && matches!(key, "fill" | "min" | "max"))
     }
 
@@ -737,6 +834,13 @@ impl ElementKind {
     pub fn table_uses_look(&self) -> bool {
         matches!(self, ElementKind::Table { fields, text_size, header, .. }
             if !fields.is_empty() || !is_table_text_pt(text_size) || !header)
+    }
+
+    /// Whether this is a table with its rows sorted or only the selected ones listed (#3409): an
+    /// older reader would draw the layer's first rows and save it again without.
+    pub fn table_uses_rows(&self) -> bool {
+        matches!(self, ElementKind::Table { sort, descending, selected_only, .. }
+            if sort.is_some() || *descending || *selected_only)
     }
 
     /// Whether this is a colorbar with its labels sized or their decimals chosen (#3437): an

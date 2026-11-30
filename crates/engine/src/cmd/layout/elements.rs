@@ -72,7 +72,10 @@ pub(in crate::cmd::layout) fn table_rows(p: &Value) -> Result<Option<usize>, Str
     }
 }
 
-pub(in crate::cmd::layout) const ONLY_TABLE_LOOK: &str = "only tables take fields and header";
+/// The keys only a table takes.
+pub(in crate::cmd::layout) const TABLE_ONLY_KEYS: [&str; 5] = ["fields", "header", "sort", "descending", "selectedOnly"];
+
+pub(in crate::cmd::layout) const ONLY_TABLE_LOOK: &str = "only tables take fields, header, sort, descending and selectedOnly";
 
 /// The field names a table is given as `"fields"`, when it's given (and not null): an error when
 /// it's not a list of names. [`table_columns`] reads them against its layer.
@@ -114,6 +117,21 @@ pub(in crate::cmd::layout) fn table_header(p: &Value) -> Result<Option<bool>, St
         Some(v) => crate::cmd::bool_value(v).map(Some).ok_or_else(|| "header must be true or false".to_string()),
         None => Ok(None),
     }
+}
+
+/// A table's switch `k`, when it's given (and not null): an error when it's not true or false.
+pub(in crate::cmd::layout) fn table_switch(p: &Value, k: &str) -> Result<Option<bool>, String> {
+    match p.get(k).filter(|v| !v.is_null()) {
+        Some(v) => crate::cmd::bool_value(v).map(Some).ok_or_else(|| format!("{k} must be true or false")),
+        None => Ok(None),
+    }
+}
+
+/// The field a table is given to sort by, when it's given (and not null), spelled as `ds` spells
+/// it: the one it already sorts that layer by (`held`) stays, as a column the layer lost does.
+pub(in crate::cmd::layout) fn table_sort(ds: &rustgis_data::Dataset, name: &str, held: Option<&str>) -> Result<String, String> {
+    let held = held.map(str::to_string).into_iter().collect::<Vec<_>>();
+    table_columns(ds, &[name], &held)?.pop().ok_or_else(|| format!("no field '{name}' in {}", ds.name))
 }
 
 /// A line's "dir": `default` when it's not given (or null), an error when it's not a direction's
@@ -309,7 +327,8 @@ pub(in crate::cmd::layout) fn say_table_cut(s: &mut Session, li: usize, id: u32)
 }
 
 /// What a table is given that changes what its box holds, or shows it.
-pub(in crate::cmd::layout) const TABLE_FIT_KEYS: [&str; 8] = ["w", "h", "rows", "fields", "textSize", "header", "layer", "visible"];
+pub(in crate::cmd::layout) const TABLE_FIT_KEYS: [&str; 9] =
+    ["w", "h", "rows", "fields", "textSize", "header", "selectedOnly", "layer", "visible"];
 
 /// Says what [`held_to_limits`] found, in one notice for the command `title`.
 pub(in crate::cmd::layout) fn say_held(s: &mut Session, title: &str, held: Vec<String>) {
@@ -344,7 +363,7 @@ pub(in crate::cmd::layout) fn add_element(s: &mut Session, p: &Value) -> CmdResu
     if !matches!(kind, "legend" | "scaleBar" | "table" | "colorbar") && p.get("textSize").is_some_and(|v| !v.is_null()) {
         return Err(ONLY_LAYOUT_TEXT_SIZE.into());
     }
-    if kind != "table" && (gives(p, "fields") || gives(p, "header")) {
+    if kind != "table" && TABLE_ONLY_KEYS.iter().any(|k| gives(p, k)) {
         return Err(ONLY_TABLE_LOOK.into());
     }
     if kind != "grid" && p.get("labelSize").is_some_and(|v| !v.is_null()) {
@@ -606,7 +625,13 @@ pub(in crate::cmd::layout) fn add_element(s: &mut Session, p: &Value) -> CmdResu
             };
             let text_size = text_size_param(p, "textSize", TABLE_TEXT_PT)?.unwrap_or(TABLE_TEXT_PT);
             let header = table_header(p)?.unwrap_or(true);
-            let k = ElementKind::Table { frame, layer, rows, color: ink, fields, text_size, header };
+            let sort = match given_name(p, "sort", "a field's name")? {
+                Some(name) => Some(table_sort(frame_dataset(s, l, frame, &layer).ok_or("no such layer")?, name, None)?),
+                None => None,
+            };
+            let descending = table_switch(p, "descending")?.unwrap_or(false);
+            let selected_only = table_switch(p, "selectedOnly")?.unwrap_or(false);
+            let k = ElementKind::Table { frame, layer, rows, color: ink, fields, text_size, header, sort, descending, selected_only };
             ("Table Frame", place(p, l, (15.0, ph * 0.6, pw * 0.5, ph * 0.35))?, k)
         }
         "chart" => {
@@ -1209,8 +1234,25 @@ const ADD_TEXT_KEYS: &[&str] = &[
 const ADD_PICTURE_KEYS: &[&str] = &["layout", "kind", "x", "y", "w", "h", "background", "image", "path"];
 
 /// Keys read by `layout.addElement` for a table (#3074).
-const ADD_TABLE_KEYS: &[&str] =
-    &["layout", "kind", "frame", "x", "y", "w", "h", "background", "layer", "rows", "color", "fields", "textSize", "header"];
+const ADD_TABLE_KEYS: &[&str] = &[
+    "layout",
+    "kind",
+    "frame",
+    "x",
+    "y",
+    "w",
+    "h",
+    "background",
+    "layer",
+    "rows",
+    "color",
+    "fields",
+    "textSize",
+    "header",
+    "sort",
+    "descending",
+    "selectedOnly",
+];
 
 /// Keys read by `layout.addElement` for a chart (#3074).
 const ADD_CHART_KEYS: &[&str] = &[

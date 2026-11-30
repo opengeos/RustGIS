@@ -497,3 +497,142 @@ fn an_export_counts_a_layer_read_in_place_after_drawing_it() {
         assert_eq!(said, [want], "{ext}");
     }
 }
+
+/// The selected rows of layer `name`, set as given.
+fn select(s: &mut Session, name: &str, rows: &[usize]) {
+    let layer = s.map_mut().layers.iter_mut().find(|l| l.name == name).unwrap();
+    layer.selection = rows.to_vec();
+}
+
+#[test]
+fn a_table_is_sorted_by_a_field_kept_by_its_own_name() {
+    let (mut s, id) = tabled();
+    let [b, a] = two_fields(&s);
+    update(&mut s, id, json!({"sort": b.to_uppercase(), "descending": true, "selectedOnly": true})).unwrap();
+    let stored = table(&s, id);
+    assert_eq!((&stored["sort"], &stored["descending"], &stored["selected_only"]), (&json!(b), &json!(true), &json!(true)));
+    // Null leaves the switches; it takes the sort away.
+    update(&mut s, id, json!({"descending": null, "selectedOnly": null, "rows": 3})).unwrap();
+    assert_eq!(table(&s, id)["sort"], json!(b));
+    update(&mut s, id, json!({"sort": null})).unwrap();
+    assert!(table(&s, id).get("sort").is_none());
+    assert_eq!(table(&s, id)["descending"], json!(true));
+    update(&mut s, id, json!({"descending": false, "selectedOnly": false})).unwrap();
+    let stored = table(&s, id);
+    for key in ["sort", "descending", "selected_only"] {
+        assert!(stored.get(key).is_none(), "{key}: {stored}");
+    }
+    let out = s
+        .run("layout.addElement", &json!({"kind": "table", "layer": "Countries", "sort": a, "descending": true, "selectedOnly": true}))
+        .unwrap();
+    let added = table(&s, out["element"].as_u64().unwrap());
+    assert_eq!((&added["sort"], &added["descending"], &added["selected_only"]), (&json!(a), &json!(true), &json!(true)));
+}
+
+#[test]
+fn a_sort_or_a_row_switch_of_the_wrong_kind_is_refused() {
+    let (mut s, id) = tabled();
+    for (key, value, said) in [
+        ("sort", json!("nope"), "no field 'nope'"),
+        ("sort", json!(""), "no field ''"),
+        ("sort", json!(3), "sort is "),
+        ("sort", json!(["f1"]), "sort is "),
+        ("descending", json!("sideways"), "descending must be"),
+        ("descending", json!(2), "descending must be"),
+        ("selectedOnly", json!("some"), "selectedOnly must be"),
+        ("selectedOnly", json!([]), "selectedOnly must be"),
+    ] {
+        let mut add = json!({"kind": "table", "layer": "Countries"});
+        add[key] = value.clone();
+        refused(&mut s, "layout.addElement", add, said);
+        let mut change = json!({"element": id});
+        change[key] = value;
+        refused(&mut s, "layout.update", change, said);
+    }
+}
+
+#[test]
+fn only_tables_take_a_sort_and_selected_rows() {
+    let (mut s, _) = tabled();
+    let other = s.run("layout.addElement", &json!({"kind": "legend"})).unwrap()["element"].clone();
+    for (key, value) in [("sort", json!("NAME")), ("descending", json!(true)), ("selectedOnly", json!(true))] {
+        let mut add = json!({"kind": "legend"});
+        add[key] = value.clone();
+        refused(&mut s, "layout.addElement", add, "only tables take");
+        let mut change = json!({"element": other});
+        change[key] = value;
+        refused(&mut s, "layout.update", change, "only tables take");
+    }
+}
+
+#[test]
+fn another_layer_drops_the_sort_unless_it_comes_with_its_own_and_says_so() {
+    let (mut s, id) = tabled();
+    let [b, _] = two_fields(&s);
+    let cities = s.map().layer_by_name("Cities").unwrap().dataset.fields[0].name.clone();
+    let said = |s: &Session, mark: u64| {
+        s.notices_since(mark).iter().map(|n| n.text.clone()).filter(|t| t.contains("no longer sorted")).collect::<Vec<_>>()
+    };
+    update(&mut s, id, json!({"sort": b})).unwrap();
+    let mark = s.notice_mark();
+    update(&mut s, id, json!({"layer": "countries"})).unwrap();
+    assert_eq!(table(&s, id)["sort"], json!(b));
+    assert!(said(&s, mark).is_empty());
+    update(&mut s, id, json!({"layer": "Cities"})).unwrap();
+    assert!(table(&s, id).get("sort").is_none());
+    assert_eq!(said(&s, mark), [format!("Update Element: Table Frame ({id}) is no longer sorted: {b} was a field of Countries")]);
+    // A sort of the new layer is read against it, and nothing is said.
+    update(&mut s, id, json!({"layer": "Countries", "sort": b})).unwrap();
+    let mark = s.notice_mark();
+    update(&mut s, id, json!({"layer": "Cities", "sort": cities.to_uppercase()})).unwrap();
+    assert_eq!(table(&s, id)["sort"], json!(cities));
+    assert!(said(&s, mark).is_empty());
+    refused(&mut s, "layout.update", json!({"element": id, "layer": "Countries", "sort": "nope"}), "no field 'nope'");
+}
+
+/// A sort field removed afterwards stays as stored, and the table can still be changed.
+#[test]
+fn a_sort_field_the_layer_loses_stays_until_changed() {
+    let (mut s, id) = tabled();
+    let [b, _] = two_fields(&s);
+    update(&mut s, id, json!({"sort": b})).unwrap();
+    s.run("edit.deleteField", &json!({"layer": "Countries", "field": b})).unwrap();
+    update(&mut s, id, json!({"rows": 3})).unwrap();
+    assert_eq!(table(&s, id)["sort"], json!(b));
+    // Given again as stored, it is kept, as a column's name is.
+    update(&mut s, id, json!({"sort": b})).unwrap();
+    assert_eq!(table(&s, id)["sort"], json!(b));
+    refused(&mut s, "layout.update", json!({"element": id, "sort": b.to_uppercase()}), "no field");
+}
+
+#[test]
+fn undo_redo_and_a_reopened_project_keep_the_sort_and_the_row_switches() {
+    let (mut s, id) = tabled();
+    let plain = table(&s, id);
+    let [b, _] = two_fields(&s);
+    update(&mut s, id, json!({"sort": b, "descending": true, "selectedOnly": true})).unwrap();
+    let set = table(&s, id);
+    s.run("edit.undo", &Value::Null).unwrap();
+    assert_eq!(table(&s, id), plain);
+    s.run("edit.redo", &Value::Null).unwrap();
+    assert_eq!(table(&s, id), set);
+    let saved = serde_json::to_value(&s.project).unwrap();
+    let requires = saved["requires"].as_array().unwrap();
+    assert!(requires.contains(&json!("layout-table-rows")), "{requires:?}");
+    assert!(!requires.contains(&json!("layout-table-look")), "{requires:?}");
+    let reopened = Project::from_json(&saved.to_string()).unwrap();
+    assert_eq!(serde_json::to_value(&reopened.layouts).unwrap(), saved["layouts"]);
+}
+
+#[test]
+fn selected_rows_alone_are_counted_as_asked_for() {
+    let mut s = parcels();
+    // No selection: no rows asked for, so nothing cut.
+    let (id, said) = added(&mut s, 100.0, 42.0, json!({"selectedOnly": true}));
+    assert!(said.is_empty(), "{said:?}");
+    select(&mut s, "Parcels", &[7, 2]);
+    assert!(table_exported(&mut s, "png").is_empty());
+    assert_eq!(cut_said(&mut s, "layout.update", json!({"element": id, "h": 10})), [cut(&s, id, "1 of 2 rows")]);
+    // Turned off, all twenty are asked for again.
+    assert_eq!(cut_said(&mut s, "layout.update", json!({"element": id, "selectedOnly": false})), [cut(&s, id, "1 of 20 rows")]);
+}

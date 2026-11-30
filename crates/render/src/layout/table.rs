@@ -1,7 +1,7 @@
 //! The attribute table element.
 
 use super::*;
-use rustgis_map::layout::TABLE_TEXT_PT;
+use rustgis_map::layout::{TABLE_TEXT_PT, TableRows, table_row_count, table_row_order};
 
 /// How a table is laid out: the rows and fields it shows, its text and whether it is headed.
 #[derive(Clone, Copy)]
@@ -11,6 +11,8 @@ pub(super) struct TableLook<'a> {
     pub fields: &'a [String],
     pub text_size: f64,
     pub header: bool,
+    /// Which features its rows are, in what order.
+    pub listed: TableRows<'a>,
 }
 
 /// How much of a table its box holds: the size it draws at and the columns and rows shown.
@@ -25,7 +27,7 @@ pub(super) struct TableFit {
     pub rows: usize,
 }
 
-/// What a table of a layer with `fields` fields and `features` features shows in `r`: what
+/// What a table of a layer with `fields` fields and `features` features to list shows in `r`: what
 /// [`table`] draws and [`tables_cut`] counts.
 pub(super) fn table_fit(r: Rect, look: TableLook, fields: usize, features: usize, ppp: f32) -> TableFit {
     let pt = rustgis_map::layout::layout_text_in_range(look.text_size, TABLE_TEXT_PT) as f32;
@@ -62,15 +64,20 @@ pub fn tables_cut(layout: &Layout, maps: &[Map], dpi: f64) -> Vec<TableCut> {
     let k = page_geometry(layout, dpi).2;
     let ppp = (k / PT_PER_MM) as f32;
     let cut = layout.elements.iter().filter(|e| e.visible && on_page(layout, e)).filter_map(|e| {
-        let ElementKind::Table { frame, layer, rows, fields, text_size, header, .. } = &e.kind else { return None };
+        let ElementKind::Table { frame, layer, rows, fields, text_size, header, sort, descending, selected_only, .. } = &e.kind else {
+            return None;
+        };
         let ElementKind::MapFrame { map, .. } = &layout.element(*frame)?.kind else { return None };
-        let ds = &maps.get(map_index(maps, map)?)?.layer_by_name(layer)?.dataset;
+        let layer = maps.get(map_index(maps, map)?)?.layer_by_name(layer)?;
+        let ds = &layer.dataset;
         // At least a pixel each way, as the page draws it.
         let r = Rect::from_xywh((e.x * k) as f32, (e.y * k) as f32, ((e.w * k) as f32).max(1.0), ((e.h * k) as f32).max(1.0))?;
-        let look = TableLook { rows: *rows, fields, text_size: *text_size, header: *header };
-        let fit = table_fit(r, look, ds.fields.len(), ds.features.len(), ppp);
+        let listed = TableRows { sort: sort.as_deref(), descending: *descending, selected_only: *selected_only };
+        let look = TableLook { rows: *rows, fields, text_size: *text_size, header: *header, listed };
+        let listable = table_row_count(layer, listed);
+        let fit = table_fit(r, look, ds.fields.len(), listable, ppp);
         let asked = asked_columns(look, ds.fields.len());
-        let shown_rows = (fit.rows, (*rows).min(ds.features.len()));
+        let shown_rows = (fit.rows, (*rows).min(listable));
         let shown_cols = (fit.cols.min(asked), asked);
         (shown_rows.0 < shown_rows.1 || shown_cols.0 < shown_cols.1).then(|| TableCut {
             id: e.id,
@@ -114,13 +121,15 @@ pub fn table_cut_notice(cut: &[TableCut]) -> Option<String> {
     }
 }
 
-/// The first rows of a table, with as many columns as fit: on white cells in dark grey, or
+/// The rows of a table, with as many columns as fit: on white cells in dark grey, or
 /// with an `ink` (#2257) in it on no paper of its own, its header and stripes a tint of the ink, so
 /// it reads on whatever is behind it (a dark page, or the element's background). A column whose
 /// field the layer hasn't (removed or renamed since) keeps its name, its cells a dash.
-pub(super) fn table(pm: &mut Canvas, r: Rect, ds: &rustgis_data::Dataset, look: TableLook, ink: Option<Rgba>, ppp: f64) {
+pub(super) fn table(pm: &mut Canvas, r: Rect, layer: &rustgis_map::Layer, look: TableLook, ink: Option<Rgba>, ppp: f64) {
     let ppp = ppp as f32;
-    let TableFit { pt, px, row_h, col_w, cols, rows: n } = table_fit(r, look, ds.fields.len(), ds.features.len(), ppp);
+    let ds = &layer.dataset;
+    let listable = table_row_count(layer, look.listed);
+    let TableFit { pt, px, row_h, col_w, cols, rows: n } = table_fit(r, look, ds.fields.len(), listable, ppp);
     // Each column shown: its field's place in the layer, and its heading.
     let columns: Vec<(Option<usize>, &str)> = if look.fields.is_empty() {
         ds.fields.iter().enumerate().take(cols).map(|(i, f)| (Some(i), f.display())).collect()
@@ -175,9 +184,9 @@ pub(super) fn table(pm: &mut Canvas, r: Rect, ds: &rustgis_data::Dataset, look: 
             );
         }
     }
-    for row in 0..n {
-        let y = r.y() + row_h * (row + head) as f32;
-        if row % 2 == 1
+    for (line, row) in table_row_order(layer, look.listed, n).into_iter().enumerate() {
+        let y = r.y() + row_h * (line + head) as f32;
+        if line % 2 == 1
             && let Some(b) = Rect::from_xywh(r.x(), y, col_w * cols as f32, row_h)
         {
             pm.fill_rect(b, &paint(stripe, stripe_alpha), Transform::identity(), None);

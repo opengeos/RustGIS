@@ -894,7 +894,14 @@ Layouts open as tabs next to the maps; while one is open, its groups lead the Pu
   shows every field again, and another layer without fields of its own does too. A field removed or
   renamed afterwards keeps its column, headed by that name over a dash in every row, until the
   layer has a field of exactly that name again, which the column then shows; a new list of
-  `"fields"` may still name it, spelled so. When its box doesn't
+  `"fields"` may still name it, spelled so. It lists the layer's first rows in the layer's order.
+  **Sort by** a field lists the first rows in that field's order instead, as the attribute table
+  orders a column (empty values first, text ignoring case, equal values in the layer's order), and
+  **Descending** turns it round. **Selected only** lists the layer's selected features, and no rows
+  while none is selected. From a command:
+  `layout.update={"element":6,"sort":"POP","descending":true,"selectedOnly":false}`, `"sort":null`
+  returning to the layer's order; another layer without a sort of its own drops it. A sort field
+  removed or renamed afterwards is kept by name, the rows in the layer's order. When its box doesn't
   hold the rows and columns it is asked to show, adding or changing the table says how many it
   shows, and so does an export or a report.
 - **Chart frame**: a bar chart of a layer of the frame's map. Its properties pick the **Layer**
