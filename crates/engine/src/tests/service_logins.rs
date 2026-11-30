@@ -1432,6 +1432,22 @@ fn test_refuses_changed_endpoint_and_missing_login_instead_of_testing_anonymousl
     assert!(!s.database_logins.has_session_password(&id));
 }
 
+/// `map.addTiles` with `"anonymous": true` adds its tile layer unbound and marked anonymous, though
+/// a login for its origin is active.
+#[test]
+fn map_add_tiles_asked_anonymous_takes_no_login() {
+    let mut s = session(None);
+    let a = new(&mut s, json!({"kind":"service","address":"https://anon-tiles757.example.org","auth":"header","keyName":"X-Key"}));
+    s.run("connection.login", &json!({"id":a,"apiKey":"RGSYNTH_anon_tiles"})).unwrap();
+    s.run("map.addTiles", &json!({"url":"https://anon-tiles757.example.org/{z}/{x}/{y}.png","anonymous":true})).unwrap();
+    let tile = &s.map().tiles[0];
+    assert!(tile.anonymous && tile.connection.is_empty() && header(&tile.url).is_none(), "{}", tile.url);
+    // Without it, the tile layer takes the origin's login as before.
+    s.run("map.addTiles", &json!({"url":"https://anon-tiles757.example.org/b/{z}/{x}/{y}.png","name":"Signed"})).unwrap();
+    let signed = s.map().tiles.iter().find(|t| t.name == "Signed").unwrap();
+    assert!(!signed.anonymous && signed.connection == a, "{}", signed.url);
+}
+
 #[test]
 fn junk_login_parameters_never_panic() {
     let mut s = session(Some(Arc::new(MemorySecrets::new())));
