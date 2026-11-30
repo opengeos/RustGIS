@@ -212,7 +212,12 @@ fn groups(pdf: &Pdf) -> (Vec<Group>, usize) {
             name = format!("{first} ({n})");
         }
         next.insert(first, n);
-        groups.push(Group { id, name, on: !off.contains(&id) && (base || on.contains(&id)), ancestors });
+        groups.push(Group { id, name, on: false, ancestors });
+    }
+    // Shown when it and every group it is nested in are on, as a reader shows it.
+    let own = |id: &ObjectIdentifier| !off.contains(id) && (base || on.contains(id));
+    for g in &mut groups {
+        g.on = own(&g.id) && g.ancestors.iter().all(own);
     }
     (groups, cut)
 }
@@ -1057,6 +1062,10 @@ mod tests {
         // Opened again alone, as drawn with the others.
         let one = read_bytes("m", layered(content, "<< /Order [5 0 R [6 0 R]] >>"), Some(&all.layers[0].subdataset), true).unwrap();
         assert_eq!([20.0, 40.0].map(|at| square(&one, at)), [none, blue]);
+        // With its parent off, a group the PDF has on is hidden too, as a reader hides it.
+        let all = read_layers(layered(content, "<< /Order [5 0 R [6 0 R]] /OFF [5 0 R] >>").into(), None, true).unwrap();
+        let shown: Vec<(&str, bool)> = all.layers.iter().map(|l| (l.name.as_str(), l.visible)).collect();
+        assert_eq!(shown, [("Relevo / Água", false), ("Relevo", false)]);
     }
 
     #[test]

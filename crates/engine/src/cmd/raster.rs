@@ -356,7 +356,8 @@ pub(crate) fn add_raster_after(s: &mut Session, name: &str, mut layer: RasterLay
     // A scan has no coordinates: it is laid over what the view shows, and says so.
     let mut laid = None;
     if let Some(d) = layer.data.as_mut().filter(|d| !d.georeferenced) {
-        let bbox = scan_box(s, d.width, d.height);
+        // Where it is to lie when given (a PDF's layers all lie where the first does).
+        let bbox = layer.placement.unwrap_or_else(|| scan_box(s, d.width, d.height));
         Arc::make_mut(d).place(bbox).map_err(|e| format!("{name}: {e}"))?;
         layer.placement = Some(bbox);
         laid = Some(bbox);
@@ -684,10 +685,14 @@ fn add_pdf_layers(s: &mut Session, path: &str, name: Option<&str>, all: raster::
     let full = std::path::absolute(path).map(|p| p.display().to_string()).unwrap_or_else(|_| path.to_string());
     let names: Vec<String> = all.layers.iter().map(|l| l.name.clone()).collect();
     let mut ids = Vec::with_capacity(names.len());
+    // A page without coordinates: its layers laid over one part of the view, though the first
+    // frames an empty map.
+    let laid = all.layers.first().filter(|l| !l.raster.georeferenced).map(|l| scan_box(s, l.raster.width, l.raster.height));
     // The bottom first, so that each lies over those under it, as in the PDF.
     for l in all.layers.into_iter().rev() {
         let mut rl = RasterLayer::from_path(l.raster, full.clone());
         rl.subdataset = Some(l.subdataset);
+        rl.placement = laid;
         let id = add_raster(s, &l.name, rl)?["layer"].as_u64().and_then(|i| u32::try_from(i).ok()).ok_or("the layer wasn't added")?;
         if let Some(layer) = s.map_mut().layer_mut(id) {
             layer.visible = l.visible;

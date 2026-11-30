@@ -56603,17 +56603,23 @@ fn a_pdf_with_layers_is_added_as_a_group_of_them() {
     // Top first, as the PDF lists them: the first lies over the last.
     let index = |id: u32| t.map().layer_index(id).unwrap();
     assert!(index(ids[0]) < index(ids[ids.len() - 1]));
-    let layers: Vec<(String, rustgis_geom::Extent, usize)> = ids
-        .iter()
-        .map(|id| {
-            let l = t.map().layer(*id).unwrap();
-            let d = l.raster.as_ref().unwrap().data.as_ref().unwrap();
-            assert!(d.georeferenced, "{}", l.name);
-            (l.name.clone(), d.extent(), d.band_count())
-        })
-        .collect();
+    // Each with its extent, bands, file and subdataset ("<page>#<layer>").
+    type Kept = (String, rustgis_geom::Extent, usize, Option<String>, Option<String>);
+    let kept = |l: &rustgis_map::Layer| -> Kept {
+        let r = l.raster.as_ref().unwrap();
+        let d = r.data.as_ref().unwrap();
+        assert!(d.georeferenced, "{}", l.name);
+        (l.name.clone(), d.extent(), d.band_count(), r.path.clone(), r.subdataset.clone())
+    };
+    let layers: Vec<Kept> = ids.iter().map(|id| kept(t.map().layer(*id).unwrap())).collect();
     assert!(layers.iter().any(|(n, ..)| n.ends_with("Countries")), "{layers:?}");
-    assert!(layers.iter().all(|(_, e, bands)| *e == layers[0].1 && *bands == 4), "{layers:?}");
+    assert!(layers.iter().all(|(_, e, bands, ..)| *e == layers[0].1 && *bands == 4), "{layers:?}");
+    let full = std::path::absolute(&path).unwrap().display().to_string();
+    assert!(
+        layers.iter().all(|(n, .., file, sub)| file.as_deref() == Some(full.as_str())
+            && sub.as_ref().is_some_and(|s| s.starts_with("1#") && (s.ends_with(n.as_str()) || s == "1#"))),
+        "{layers:?}"
+    );
     assert!(said.iter().any(|t| t.starts_with(&format!("camadas: added {} PDF layers (", ids.len()))), "{said:?}");
     // As one picture, when asked; anything but true or false is refused.
     let r = t.run("layer.addData", &json!({"path": path, "pdfLayers": false})).unwrap();
@@ -56624,11 +56630,22 @@ fn a_pdf_with_layers_is_added_as_a_group_of_them() {
     t.run("project.saveAs", &json!({"path": rgis.display().to_string()})).unwrap();
     let mut u = Session::new(Project::default());
     u.run("project.open", &json!({"path": rgis.display().to_string()})).unwrap();
-    for (name, extent, bands) in &layers {
-        let l = u.map().layers.iter().find(|l| &l.name == name).unwrap_or_else(|| panic!("no {name}"));
-        let d = l.raster.as_ref().unwrap().data.as_ref().unwrap();
-        assert_eq!((d.extent(), d.band_count()), (*extent, *bands), "{name}");
+    for before in &layers {
+        let l = u.map().layers.iter().find(|l| l.name == before.0).unwrap_or_else(|| panic!("no {}", before.0));
+        assert_eq!(&kept(l), before);
     }
+    // Without coordinates, on an empty map: every layer laid over the same part of the view.
+    let plain = dir.join("sem_coordenadas.pdf");
+    s.run("layout.export", &json!({"path": plain, "dpi": 36, "georeference": false})).unwrap();
+    let mut v = Session::new(Project::default());
+    let r = v.run("layer.addData", &json!({"path": plain})).unwrap();
+    let boxes: Vec<Option<[f64; 4]>> = r["layers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|id| v.map().layer(id.as_u64().unwrap() as u32).unwrap().raster.as_ref().unwrap().placement)
+        .collect();
+    assert!(boxes.len() > 2 && boxes[0].is_some() && boxes.iter().all(|b| *b == boxes[0]), "{boxes:?}");
     let _ = std::fs::remove_dir_all(&dir);
 }
 
