@@ -208,8 +208,7 @@ pub(in crate::cmd::layout) fn update(s: &mut Session, p: &Value) -> CmdResult {
         _ => None,
     };
     // A table's fields, read against the layer it will show; its header.
-    let kind_now = s.project.layouts.get(li).and_then(|l| l.element(id)).map(|e| &e.kind);
-    if !matches!(kind_now, Some(ElementKind::Table { .. })) && (gives(p, "fields") || gives(p, "header")) {
+    if !matches!(current, Some(ElementKind::Table { .. })) && (gives(p, "fields") || gives(p, "header")) {
         return Err(ONLY_TABLE_LOOK.into());
     }
     let new_header = table_header(p)?;
@@ -535,9 +534,10 @@ pub(in crate::cmd::layout) fn update(s: &mut Session, p: &Value) -> CmdResult {
         matches!(kind_now, Some(ElementKind::Picture { source: Some(_), .. })) && new_picture.as_ref().is_some_and(|g| g.given_image);
     // Given another layer and no fields of it, a table that had chosen some drops them, which is
     // said.
+    let moved = checked.as_ref().map(|(to, _)| to);
     let fields_dropped = new_fields.is_none()
-        && matches!((s.project.layouts.get(li).and_then(|l| l.element(id)).map(|e| &e.kind), &checked), (Some(ElementKind::Table { layer, fields, .. }), Some((to, _)))
-            if !fields.is_empty() && !to.eq_ignore_ascii_case(layer));
+        && matches!(kind_now, Some(ElementKind::Table { layer, fields, .. })
+            if !fields.is_empty() && moved.is_some_and(|to| !to.eq_ignore_ascii_case(layer)));
     let l = active(s, p)?;
     let e = l.element_mut(id).ok_or_else(|| format!("no element {id}"))?;
     // A text or scale bar with no ink isn't measured: given a colour that shows it, it is told

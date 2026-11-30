@@ -266,9 +266,9 @@ pub enum ElementKind {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         color: Option<Rgba>,
         /// The fields shown as its columns, in this order ([`table_field`]); none, the layer's
-        /// fields in its own order. One the layer no longer has is drawn with its name over empty
-        /// cells. This and the options below are left out at their defaults, so layouts saved
-        /// before keep their bytes.
+        /// fields in its own order. A field the layer no longer has is drawn with its name over a
+        /// dash in each row. This and the options below are left out at their defaults, so
+        /// layouts saved before keep their bytes.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         fields: Vec<String>,
         /// The size of its text, in points, within [`LAYOUT_TEXT_SIZE`]: its rows and columns
