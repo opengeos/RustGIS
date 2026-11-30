@@ -479,7 +479,7 @@ fn task_document(text: &str, depth: usize) -> Result<(String, Report), String> {
         serde_json::to_value(serde_json::from_str::<crate::project::Task>(text).map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;
     let mut stray = Vec::new();
     strays(&original, &typed, &header, &mut stray);
-    if stray.iter().any(suspicious) {
+    if stray.iter().any(holds_credential) {
         return Ok((WITHHELD.into(), Report { withheld: report.withheld.saturating_add(1), ..report }));
     }
     if clean == text {
@@ -488,6 +488,17 @@ fn task_document(text: &str, depth: usize) -> Result<(String, Report), String> {
     let mut rewritten: Value = serde_json::from_str(&clean).map_err(|e| e.to_string())?;
     put_back_strays(&original, &typed, &mut rewritten);
     Ok((rewritten.to_string(), report))
+}
+
+/// Whether `v` or anything in it is [`suspicious`]: a secret-named key, an address or a PEM key,
+/// or a credential assignment (`token=…`) in any of its strings.
+fn holds_credential(v: &Value) -> bool {
+    suspicious(v)
+        || match v {
+            Value::Object(o) => o.values().any(holds_credential),
+            Value::Array(a) => a.iter().any(holds_credential),
+            _ => false,
+        }
 }
 
 /// Puts the keys of task document `original` that its typed copy `typed` doesn't have, beside the

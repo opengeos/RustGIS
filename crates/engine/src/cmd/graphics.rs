@@ -142,7 +142,8 @@ fn say_clamped(s: &mut Session, n: usize, plane: &Plane) {
         }
         Plane::View { .. } => "built on the map's view, which stops there",
     };
-    s.notify(format!("{n} point(s) of the graphic past 85° latitude were placed at 85°: {why}"), false);
+    let m = plane.lat_max();
+    s.notify(format!("{n} point(s) of the graphic past {m}° latitude were placed at {m}°: {why}"), false);
 }
 
 fn need(pts: &[Coord], n: usize, shape: &str) -> Result<(), String> {

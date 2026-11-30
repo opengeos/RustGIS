@@ -197,7 +197,10 @@ fn a_recorded_task_import_withholds_a_stray_key_holding_a_credential() {
     top["token"] = json!(SECRET);
     let mut in_step = bare();
     in_step["steps"][0]["token"] = json!(SECRET);
-    for task in [top, in_step] {
+    // An assignment in a stray key's text, nested, under a name that isn't a secret's.
+    let mut assigned = bare();
+    assigned["notes"] = json!({"lines": [format!("token={SECRET}")]});
+    for task in [top, in_step, assigned] {
         let (clean, report) = crate::roles::command("task.import", &json!({"text": task.to_string()}), 0);
         let params = clean.unwrap_or_else(|| panic!("{task}: kept as written, stray key and all"));
         let cleaned = params["text"].as_str().unwrap();

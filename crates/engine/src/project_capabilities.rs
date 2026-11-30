@@ -346,10 +346,16 @@ fn may_hide_a_key(text: &str) -> bool {
 
 /// Whether saved JSON text holds a Unique Values renderer that keeps its class order. Parsed when
 /// the key shows, may be hidden ([`may_hide_a_key`]), or a saved step's base64 `data` may hold it
-/// (a `data` key, written plain or inside a string's JSON).
+/// ([`names_data`]).
 fn text_keeps_class_order(text: &str) -> bool {
-    (text.contains("keep_order") || may_hide_a_key(text) || text.contains("data\"") || text.contains("data\\\""))
+    (text.contains("keep_order") || may_hide_a_key(text) || names_data(text))
         && serde_json::from_str::<Value>(text).is_ok_and(|v| holds_kept_class_order(&v))
+}
+
+/// Whether JSON text holds a `data` key, written plain (`"data"`) or inside a string's JSON at any
+/// depth (`\"data\"`, `\\\"data\\\"`, …): `data` and then a quote after any run of backslashes.
+fn names_data(text: &str) -> bool {
+    text.match_indices("data").any(|(i, _)| text.get(i + 4..).is_some_and(|rest| rest.trim_start_matches('\\').starts_with('"')))
 }
 
 /// A saved `labels.placement` that has a class remove duplicates, read as the command reads it
@@ -2254,6 +2260,15 @@ mod tests {
                 .to_string();
         assert!(!outer.contains("keep_order"), "{outer}");
         assert_eq!(needs(&outer), ["unique-keep-order"]);
+        // Two levels deeper, its `data` key is escaped three times over.
+        let open = |text: &str| {
+            json!({"tasks": [{"name": "Open", "steps": [{"title": "Open", "command": "project.openText", "params": {"text": text}}]}]})
+                .to_string()
+        };
+        let deepest = open(&open(&outer));
+        assert!(!deepest.contains("keep_order") && deepest.contains("data\\\\\\\""), "{deepest}");
+        assert_eq!(needs(&deepest), ["unique-keep-order"]);
+        assert!(names_data(r#"{"data":1}"#) && !names_data(r#"{"database":1,"metadata_x":2}"#));
     }
 
     /// So does a saved `style.import`, `layer.addLayerFile`, `map.import` or `project.openText`

@@ -885,7 +885,7 @@ fn say_name_ignored(s: &mut Session, p: &Value, kind: &str) {
 /// still), but not passed over without a word.
 fn say_frame_ignored(s: &mut Session, p: &Value, kind: &str) {
     if gives(p, "frame") && !add_element_reads_frame(kind) {
-        s.notify(format!("Add Element ignores \"frame\" for a {kind}: it isn't drawn from a map frame"), false);
+        s.notify(format!("Add Element ignores \"frame\": {kind} isn't drawn from a map frame"), false);
     }
 }
 
