@@ -102,6 +102,21 @@ fn block_at(m: &mut Map, places: &[Coord]) {
     }
 }
 
+/// A square 44 points across in [`view`]: with [`islet`]'s spacing, narrower than its name.
+fn small() -> Vec<Coord> {
+    square(0.0, 0.0, 0.02)
+}
+
+/// The letter spacing that makes "Lake" wider than a small polygon.
+const WIDE: f32 = 10.0;
+
+/// A map of the polygon `rings` whose name, spaced wide, doesn't fit in its box.
+fn islet(rings: Vec<Coord>, on: bool) -> (Map, u32) {
+    let (mut m, id) = map(Geometry::Polygon(vec![vec![rings]]), on);
+    m.layer_mut(id).unwrap().labels.default.spacing = WIDE;
+    (m, id)
+}
+
 /// The places the "Lake" label takes one after another, each blocked once it has taken it, until
 /// it is left out.
 fn every_place(m: &mut Map, v: &View) -> Vec<(f32, f32)> {
@@ -772,15 +787,13 @@ fn on_the_globe_a_line_is_labelled_along_its_visible_stretch_only() {
 
 #[test]
 fn with_both_places_inside_taken_it_goes_round_its_polygon_corners_first() {
-    // Its places inside are near its middle, well away from those round it.
-    let g = Geometry::Polygon(vec![vec![square(0.0, 0.0, 0.2)]]);
     // Turned and tilted too: above and beside are as the screen shows them.
     for (bearing, pitch) in [(0.0, 0.0), (90.0, 0.0), (30.0, 0.0), (0.0, 30.0)] {
         let mut v = view();
-        (v.camera.res, v.camera.bearing, v.camera.pitch) = (200.0, bearing, pitch);
-        let (mut m, _) = map(g.clone(), true);
+        (v.camera.bearing, v.camera.pitch) = (bearing, pitch);
+        let (mut m, _) = islet(small(), true);
         let taken = every_place(&mut m, &v);
-        let around = screen_box(&v, &square(0.0, 0.0, 0.2));
+        let around = screen_box(&v, &small());
         let sides: Vec<_> = taken.iter().map(|&p| side(around, p)).filter(|&s| s != INSIDE).collect();
         assert_eq!(sides, ROUND, "turned {bearing}, tilted {pitch}: {taken:?} round {around:?}");
     }
@@ -788,29 +801,25 @@ fn with_both_places_inside_taken_it_goes_round_its_polygon_corners_first() {
 
 #[test]
 fn a_place_round_a_polygon_stands_off_it_by_the_classs_offset() {
-    let g = Geometry::Polygon(vec![u()]);
     let v = view();
-    let fifth = |offset: [f32; 2]| {
-        let (mut m, id) = map(g.clone(), true);
+    let first = |offset: [f32; 2]| {
+        let (mut m, id) = islet(small(), true);
         m.layer_mut(id).unwrap().labels.default.offset = offset;
-        every_place(&mut m, &v)[2]
+        every_place(&mut m, &v)[1]
     };
-    let (plain, off) = (fifth([0.0, 0.0]), fifth([9.0, -6.0]));
+    let (plain, off) = (first([0.0, 0.0]), first([9.0, -6.0]));
     assert!(near((off.0 - plain.0, off.1 - plain.1), (9.0 * 1.33, -6.0 * 1.33)), "{plain:?} {off:?}");
     // The whole name clear of the box, just past its corner.
-    let (mut m, _) = map(g.clone(), true);
-    every_place(&mut m, &v);
-    let (_, top, right, _) = screen_box(&v, &u()[0]);
-    let size = render(&mut map(g, false).0, &v).unwrap().labels[0].size;
+    let (_, top, right, _) = screen_box(&v, &small());
+    let size = render(&mut islet(small(), false).0, &v).unwrap().labels[0].size;
     let face = text::Face { bold: false, italic: false, serif: false, family: None };
-    let (hw, hh) = (text::spaced_block_width("Lake", size, face, 0.0) / 2.0, text::block_height("Lake", size) / 2.0);
+    let (hw, hh) = (text::spaced_block_width("Lake", size, face, WIDE) / 2.0, text::block_height("Lake", size) / 2.0);
     assert!(near(plain, (right + hw + 2.0, top - hh - 2.0)), "{plain:?} {right} {top}");
 }
 
 #[test]
 fn off_a_polygons_label_does_not_go_round_it() {
-    let g = Geometry::Polygon(vec![u()]);
-    let (mut m, _) = map(g, false);
+    let (mut m, _) = islet(small(), false);
     let v = view();
     assert_eq!(every_place(&mut m, &v).len(), 1);
 }
@@ -826,8 +835,10 @@ fn places_off_the_view_are_not_tried_round_a_polygon() {
 
 #[test]
 fn a_visible_parts_label_goes_beside_its_polygon_where_the_view_has_room() {
-    let (mut m, _) = map(Geometry::Polygon(vec![big()]), true);
-    let v = east();
+    let (mut m, id) = map(Geometry::Polygon(vec![big()]), true);
+    m.layer_mut(id).unwrap().labels.default.spacing = WIDE;
+    // Only a strip of the polygon's east side in view, 20 points wide.
+    let v = view_at(1.341, 0.0);
     let taken = every_place(&mut m, &v);
     assert_eq!(taken.len(), 2, "{taken:?}");
     // The one place round the part in view that is in view: right of its east edge.
@@ -837,19 +848,20 @@ fn a_visible_parts_label_goes_beside_its_polygon_where_the_view_has_room() {
 
 #[test]
 fn a_multipolygon_is_labelled_round_the_part_its_label_point_picks() {
-    let g = Geometry::Polygon(vec![vec![square(0.6, 0.4, 0.03)], vec![square(0.0, 0.0, 0.2)]]);
-    let (mut m, _) = map(g, true);
-    let mut v = view();
-    v.camera.res = 200.0;
+    let g = Geometry::Polygon(vec![vec![square(0.2, 0.15, 0.01)], vec![small()]]);
+    let (mut m, id) = map(g, true);
+    m.layer_mut(id).unwrap().labels.default.spacing = WIDE;
+    let v = view();
     let taken = every_place(&mut m, &v);
-    let sides: Vec<_> = taken.iter().map(|&p| side(screen_box(&v, &square(0.0, 0.0, 0.2)), p)).filter(|&s| s != INSIDE).collect();
+    let sides: Vec<_> = taken.iter().map(|&p| side(screen_box(&v, &small()), p)).filter(|&s| s != INSIDE).collect();
     assert_eq!(sides, ROUND, "{taken:?}");
 }
 
 #[test]
-fn on_the_globe_a_label_goes_round_the_visible_part_in_view() {
-    let rings = [eastward()];
-    let (mut m, _) = globe(&rings, true);
+fn on_the_globe_a_label_goes_round_its_polygon_in_view() {
+    let rings = [square(30.0, 0.0, 4.0)];
+    let (mut m, id) = globe(&rings, true);
+    m.layer_mut(id).unwrap().labels.default.spacing = WIDE;
     let v = globe_at(0.0);
     let here = one(&mut m, &v);
     block_at(&mut m, &[globe_under(&v, here)]);
@@ -871,21 +883,20 @@ fn a_label_moved_by_hand_does_not_go_round_its_polygon() {
 
 #[test]
 fn a_label_turned_by_an_expression_does_not_go_round_its_polygon() {
-    let (mut m, id) = map(Geometry::Polygon(vec![u()]), true);
+    let (mut m, id) = islet(small(), true);
     m.layer_mut(id).unwrap().labels.default.by.angle = Some("20".into());
     let v = view();
-    assert_eq!(every_place(&mut m, &v).len(), 2);
+    assert_eq!(every_place(&mut m, &v).len(), 1);
 }
 
 /// A lock keeps the side a label took round its polygon, also once its label point has left the
 /// view.
 #[test]
 fn a_lock_keeps_the_side_a_label_took_round_its_polygon() {
-    let g = Geometry::Polygon(vec![u()]);
     for taken in [2, 3] {
-        let (mut m, _) = map(g.clone(), true);
+        let (mut m, _) = islet(small(), true);
         let v = view();
-        for _ in 0..taken {
+        for _ in 1..taken {
             let here = one(&mut m, &v);
             block(&mut m, &v, &[here]);
         }
@@ -893,7 +904,7 @@ fn a_lock_keeps_the_side_a_label_took_round_its_polygon() {
         let before = at(&v, one(&mut m, &v));
         assert!(m.label_lock.as_ref().unwrap().iter().any(|(_, p)| usize::from(p.place) == taken), "{:?}", m.label_lock);
         // Panned, then panned so far north that the label point is below the view.
-        for moved in [view_at(0.03, 0.02), view_at(0.0, 0.4)] {
+        for moved in [view_at(0.03, 0.02), view_at(0.0, 0.28)] {
             let after = at(&moved, one(&mut m, &moved));
             assert!((after.x - before.x).abs() < 2e-3 && (after.y - before.y).abs() < 2e-3, "{taken}: {before:?} {after:?}");
         }
@@ -907,7 +918,8 @@ fn locking_keeps_a_label_round_a_polygon_past_the_globes_edge() {
     // Up against the west edge of a globe centred on the prime meridian.
     let rings = [ring(&[(-89.0, -10.0), (-60.0, -10.0), (-60.0, 10.0), (-89.0, 10.0)])];
     let v = globe_at(0.0);
-    let (mut m, _) = globe(&rings, true);
+    let (mut m, id) = globe(&rings, true);
+    m.layer_mut(id).unwrap().labels.default.spacing = WIDE;
     let off_the_globe =
         |(x, y): (f32, f32)| rustgis_map::Globe::new(&v.camera, v.width, v.height).inverse(f64::from(x), f64::from(y)).is_none();
     // Block each place it takes until it takes one past the edge.
@@ -924,4 +936,34 @@ fn locking_keeps_a_label_round_a_polygon_past_the_globes_edge() {
     for frame in 0..2 {
         assert!(near(one(&mut m, &v), here), "frame {frame}");
     }
+}
+
+#[test]
+fn a_name_that_fits_its_polygons_box_does_not_go_round_it() {
+    let (mut m, _) = map(Geometry::Polygon(vec![u()]), true);
+    // Its two places inside, and no more.
+    assert_eq!(every_place(&mut m, &view()).len(), 2);
+}
+
+#[test]
+fn a_name_taller_than_its_polygon_goes_round_it() {
+    let rings = vec![vec![ring(&[(-0.2, -0.003), (0.2, -0.003), (0.2, 0.003), (-0.2, 0.003)])]];
+    let (mut m, _) = map(Geometry::Polygon(rings), true);
+    let taken = every_place(&mut m, &view());
+    assert!(taken.len() > 2, "{taken:?}");
+}
+
+/// Zoomed in so that its name fits, a label locked round its polygon stays there.
+#[test]
+fn a_lock_round_a_polygon_holds_once_the_name_fits() {
+    let (mut m, _) = islet(small(), true);
+    let v = view();
+    let here = one(&mut m, &v);
+    block(&mut m, &v, &[here]);
+    m.label_display.locked = true;
+    assert!(!near(one(&mut m, &v), here));
+    let mut closer = v;
+    closer.camera.res = 40.0;
+    let after = one(&mut m, &closer);
+    assert!(side(screen_box(&closer, &small()), after) == ROUND[0], "{after:?}");
 }

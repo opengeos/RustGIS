@@ -6817,15 +6817,19 @@ fn render_frame(
                             {
                                 anchor = Some((f64::from(fx), f64::from(fy)));
                             }
-                            // After both places inside, round the box of its part, upright in the
-                            // view shown (#3484): the places a point's label tries, each as far off
-                            // the box's side or corner. Not a label turned by its expression, whose
-                            // box this isn't. A place off the view has none, but keeps its slot.
+                            // After both places inside, a name wider or taller than the box of its
+                            // part goes round that box, upright in the view shown (#3484): the
+                            // places a point's label tries, each as far off the box's side or corner.
+                            // A name that fits stays on its own polygon: off the box of a large one it
+                            // would read as another's. Not a label turned by its expression, whose box
+                            // this isn't. A place off the view has none, but keeps its slot.
                             let mut round = Vec::new();
                             if tries
                                 && turned.is_none()
                                 && (locked_at.is_none() || locked_round)
                                 && let Some((left, top, right, bottom)) = area_labels::around(ctx, g, shown, !own_seen)
+                                // A lock holds the place it took, whatever fits now.
+                                && (locked_round || bw * label_factor > right - left || bh * label_factor > bottom - top)
                             {
                                 let along = |d: f32, lo: f32, hi: f32| {
                                     if d < 0.0 {
