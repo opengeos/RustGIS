@@ -33,7 +33,7 @@
 //! What is rewritten is marked ([`rustgis_engine::data::display_marks`]), so text that leaves
 //! the screen can be put back in logical order.
 
-use rustgis_engine::data::display_marks::{back_to_front, strong};
+use rustgis_engine::data::display_marks::{back_to_front, strong, visual_line};
 pub use rustgis_engine::data::display_marks::{has_rtl, visual};
 
 /// `s` broken into lines whose display form is no wider than `max_width`, so the
@@ -69,7 +69,7 @@ fn fit_line(line: &str, max_width: f32, width: &dyn Fn(&str) -> f32, rows: &mut 
         // The widest run of words that fits, always at least one word: a single
         // word wider than the row goes on one of its own.
         let mut end = start + 1;
-        while end < words.len() && width(&visual(&words[start..=end].join(" "))) <= max_width {
+        while end < words.len() && width(&visual_line(&words[start..=end].join(" "))) <= max_width {
             end += 1;
         }
         // A row whose first strong word is left-to-right is laid out front to
@@ -80,7 +80,7 @@ fn fit_line(line: &str, max_width: f32, width: &dyn Fn(&str) -> f32, rows: &mut 
         {
             end = cut;
         }
-        rows.push(visual(&words[start..end].join(" ")));
+        rows.push(visual_line(&words[start..end].join(" ")));
         start = end;
     }
 }
@@ -179,6 +179,14 @@ mod tests {
         assert_eq!(fit("پنل خوب Symbology است", 8.0, &chars), "پنل خوب\nSymbology\nاست");
         // Text with no right-to-left letters is left to the toolkit.
         assert_eq!(fit("hello world", 2.0, &chars), "hello world");
+    }
+
+    #[test]
+    fn a_row_of_digits_alone_is_put_in_display_form() {
+        let chars = |s: &str| s.chars().count() as f32;
+        // Persian and Arabic digits are laid out back to front, with no letter beside them.
+        assert_eq!(fit("سلام ۱۲۳", 4.0, &chars), "سلام\n۳۲۱");
+        assert_eq!(fit("سلام ١٢٣", 4.0, &chars), "سلام\n٣٢١");
     }
 
     #[test]

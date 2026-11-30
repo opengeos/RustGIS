@@ -216,8 +216,10 @@ pub fn visual(s: &str) -> String {
 
 /// One line of [`visual`]. Display forms put into it (a translated part of a message) are put
 /// back in logical order first, so the line is shaped as a whole. A line that starts
-/// left-to-right, or still holds a mark (its data's), comes back as it is.
-fn visual_line(line: &str) -> String {
+/// left-to-right, or still holds a mark (its data's), comes back as it is. A line of Persian or
+/// Arabic digits alone is back to front too, though [`has_rtl`] finds no letter in it.
+#[must_use]
+pub fn visual_line(line: &str) -> String {
     let logical = unmark_line(line, true);
     if !back_to_front(&logical) || logical.contains(MARKS) {
         return line.to_owned();

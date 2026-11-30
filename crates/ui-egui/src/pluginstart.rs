@@ -283,8 +283,10 @@ mod tests {
         let shown = crate::i18n::display("رود Streams");
         h.state_mut().run_by_user("plugin:ui-pinned-marks/f", rename("Rivers", &shown)).unwrap();
         h.run();
-        // Kept as painted, its Latin run reversed: storing names in logical order is #3329.
-        assert!(h.state().session.map().layer_by_name("رود smaertS").is_some());
+        // Kept as painted, without the marks: storing names in logical order is #3329.
+        let kept = shown.replace(rustgis_engine::data::display_marks::MARKS, "");
+        assert_ne!(kept, shown);
+        assert!(h.state().session.map().layer_by_name(&kept).is_some());
         plugins::unload("ui-pinned-marks");
     }
 
