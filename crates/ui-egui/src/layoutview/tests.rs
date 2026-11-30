@@ -2848,14 +2848,25 @@ fn a_legends_typed_label_is_saved_when_its_box_goes() {
     }
 }
 
-/// A box stops at a label's longest text; one the command refuses stays to be corrected (#3436).
+/// A label the command refuses, too long or one too many, stays in its box to be corrected (#3436).
 #[test]
-fn a_legends_label_box_holds_what_a_legend_can_keep() {
+fn a_legends_refused_label_stays_in_its_box() {
     use rustgis_engine::map::layout::{MAX_LEGEND_LABEL_CHARS, MAX_LEGEND_LABELS};
     let (mut h, li, legend) = countries_open(0, json!({"layerOrder": ["Countries"]}));
-    type_label(&mut h, "Label of Countries", &"a".repeat(MAX_LEGEND_LABEL_CHARS + 1));
+    let long = "a".repeat(MAX_LEGEND_LABEL_CHARS + 1);
+    for label in ["Label of Countries", "Label of Africa in Countries"] {
+        let (before, mark) = (legend_texts(h.state(), li, legend), h.state().session.notice_mark());
+        let depth = h.state().session.undo_depth();
+        type_label(&mut h, label, &long);
+        leave_box(&mut h);
+        assert_eq!(legend_texts(h.state(), li, legend), before, "{label}: refused, never cut");
+        assert_eq!(box_text(&h, label), long, "{label}: kept to be corrected");
+        assert_eq!(h.state().session.undo_depth(), depth, "{label}");
+        assert_eq!(h.state().session.notices_since(mark).iter().filter(|n| n.error).count(), 1, "{label}");
+    }
+    type_label(&mut h, "Label of Countries", &long[1..]);
     leave_box(&mut h);
-    assert_eq!(legend_texts(h.state(), li, legend).0, json!({"Countries": "a".repeat(MAX_LEGEND_LABEL_CHARS)}));
+    assert_eq!(legend_texts(h.state(), li, legend).0, json!({"Countries": &long[1..]}));
     // A legend with all the labels it keeps refuses another layer's.
     let element = h.state_mut().session.project.layouts[li].element_mut(legend).unwrap();
     let ElementKind::Legend { labels, .. } = &mut element.kind else { panic!("a legend") };
@@ -2934,7 +2945,7 @@ fn a_legends_layer_filter_is_its_layouts_own() {
     h.state_mut().layout.selected = Some(other);
     h.run_steps(10);
     assert!(h.query_by_role_and_label(Role::CheckBox, "Lakes").is_some());
-    assert!(h.query_by_label("Show the labels of Countries").is_some(), "and its classes closed");
+    assert!(h.query_by_label("Show the labels of Countries").is_some(), "and its labels closed");
 }
 
 /// The filter finds a name in any case, a Greek sigma too, whose lower case depends on its place

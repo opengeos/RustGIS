@@ -5,7 +5,7 @@ use crate::RustGisApp;
 use crate::widgets::Dragged;
 use egui::{Ui, vec2};
 use rustgis_engine::map::Drawn;
-use rustgis_engine::map::layout::{Element, ElementKind, Layout, LegendFit, LegendSizes, MAX_LEGEND_COLUMNS, MAX_LEGEND_LABEL_CHARS};
+use rustgis_engine::map::layout::{Element, ElementKind, Layout, LegendFit, LegendSizes, MAX_LEGEND_COLUMNS};
 use rustgis_engine::render::layout::{class_row_labels, legend_lists, legend_place};
 use serde_json::{Value, json};
 use std::collections::HashSet;
@@ -149,11 +149,8 @@ fn folded(text: &str) -> String {
 /// without one) while it's empty. What it sends is saved as any Format box's is (#3348).
 fn label_box(app: &mut RustGisApp, ui: &mut Ui, key: &DraftKey, current: &str, hint: &str, name: &str) -> Option<String> {
     let mut buf = draft(app, key, current);
-    let edit = egui::TextEdit::singleline(&mut buf)
-        .id_salt("label")
-        .char_limit(MAX_LEGEND_LABEL_CHARS)
-        .hint_text(hint)
-        .desired_width(f32::INFINITY);
+    // No limit of its own: a text too long is refused and stays here, never cut.
+    let edit = egui::TextEdit::singleline(&mut buf).id_salt("label").hint_text(hint).desired_width(f32::INFINITY);
     let r = ui.add(edit);
     // Named for its layer and class, so the boxes tell apart to a screen reader.
     r.widget_info(|| egui::WidgetInfo::labeled(egui::Role::TextInput, true, name));

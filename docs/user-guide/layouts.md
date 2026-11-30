@@ -601,8 +601,8 @@ Layouts open as tabs next to the maps; while one is open, its groups lead the Pu
     shown, and **Reset** lists every layer again in the map's order, keeping the legend's own
     texts; each is one undo step. The rows scroll in a box of their own, and over eight layers
     **Filter layers** keeps those whose name, or the legend's own text for it, contains the text,
-    in any case; **Select All** and
-    **Select None** then act on those alone, and ▲ and ▼ swap a layer with the nearest one shown.
+    in any case; **Select All** and **Select None** then act on those alone,
+    and ▲ and ▼ swap a layer with the nearest one shown.
     The arrow beside a layer opens its labels: a **Label** box for the legend's own text for the
     layer (the layer's name while empty; the row then shows that text, and the name on hover) and,
     for a layer drawn by classes, a box for each class it can list (the layer's own label while
