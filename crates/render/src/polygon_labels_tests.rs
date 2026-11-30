@@ -838,8 +838,9 @@ fn places_off_the_view_are_not_tried_round_a_polygon() {
 fn a_visible_parts_label_goes_beside_its_polygon_where_the_view_has_room() {
     let (mut m, id) = map(Geometry::Polygon(vec![big()]), true);
     m.layer_mut(id).unwrap().labels.default.spacing = WIDE;
-    // Only a strip of the polygon's east side in view, 20 points wide.
-    let v = view_at(1.341, 0.0);
+    // Only a strip of the polygon's east side in view, 50 points wide: narrower than the name,
+    // and wide enough that, in any font, a blocker inside it leaves the place outside free.
+    let v = view_at(1.3144, 0.0);
     let taken = every_place(&mut m, &v);
     assert_eq!(taken.len(), 2, "{taken:?}");
     // The one place round the part in view that is in view: right of its east edge.
