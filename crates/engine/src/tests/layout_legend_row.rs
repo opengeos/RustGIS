@@ -127,7 +127,8 @@ fn one_row_requires_its_capability_wherever_it_is_saved() {
 #[test]
 fn a_row_wider_than_the_legends_box_is_said() {
     let (mut s, legend) = laid_out();
-    s.run("layout.update", &json!({"element": legend, "w": 250, "h": 60})).unwrap();
+    // Two short entries, which a box this wide holds in a row whatever the machine's fonts.
+    s.run("layout.update", &json!({"element": legend, "w": 250, "h": 60, "exclude": ["Cities", "Countries"]})).unwrap();
     s.notices.clear();
     s.run("layout.update", &json!({"element": legend, "oneRow": true})).unwrap();
     assert!(!s.notices.iter().any(|n| n.text.contains("wider than its box")), "{:?}", s.notices);
