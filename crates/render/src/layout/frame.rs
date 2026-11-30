@@ -142,9 +142,10 @@ pub(super) fn attribution_mask_scale((w, h): (f32, f32)) -> f32 {
 
 /// [`attribution_inset`] on a frame of another `shape` than a rectangle, whose box's corner the
 /// shape cuts off: the credit goes on the lowest row of the shape that holds all of it clear of
-/// every one of the `labels`, against the right end of its room there. One that no row holds is
-/// centred on the widest, the lowest of them when several are as wide; on a shape lower than the
-/// credit everywhere, which has no such row, it lies across the shape's middle.
+/// every one of the `labels`, against the right end of its room there. One that no row holds so
+/// is centred on the widest room clear of them (of rows with none, on the widest inside the
+/// shape), the lowest of those as wide; on a shape lower than the credit everywhere, which has
+/// no such row, it lies across the shape's middle.
 pub(super) fn attribution_in_shape((w, h): (f32, f32), tw: f32, shape: &FrameShape, labels: &[(Edge, [f32; 4])]) -> (f32, f32) {
     let size = crate::ATTRIBUTION_SIZE;
     // The shape at a cell a point (fewer on a huge frame), cut as the frame's drawing is
@@ -161,11 +162,11 @@ pub(super) fn attribution_in_shape((w, h): (f32, f32), tw: f32, shape: &FrameSha
     let room = (tw + margin) * scale;
     // Per column, how many rows up to this one are inside the shape.
     let mut inside = vec![0u32; cols as usize];
-    // The credit's right end and its foot on the lowest row holding it; the widest row's length,
-    // middle and foot.
+    // The credit's right end and its foot on the lowest row holding it; of the widest room, its
+    // lengths clear of the labels and inside the shape, its middle and its foot.
     let middle = path.bounds();
     let across = ((middle.left() + middle.right()) / 2.0 * scale, (middle.top() + middle.bottom()) / 2.0 * scale + band as f32 / 2.0);
-    let (mut lowest, mut widest) = (None, (0u32, across.0, across.1));
+    let (mut lowest, mut widest) = (None, ((0u32, 0u32), across.0, across.1));
     for (y, line) in mask.data().chunks_exact(cols as usize).enumerate() {
         for (n, &a) in inside.iter_mut().zip(line) {
             // Wholly inside: a cell half covered would let the credit past the edge by half a cell.
@@ -189,8 +190,10 @@ pub(super) fn attribution_in_shape((w, h): (f32, f32), tw: f32, shape: &FrameSha
             let x = x as f32;
             run = if full { run + 1 } else { 0 };
             free = if full && !in_row.iter().any(|b| x < b[2] && b[0] < x + 1.0) { free + 1 } else { 0 };
-            if run > 0 && (run > widest.0 || (run == widest.0 && foot > widest.2)) {
-                widest = (run, x + 1.0 - run as f32 / 2.0, foot);
+            let found = (free, run);
+            if run > 0 && (found > widest.0 || (found == widest.0 && foot > widest.2)) {
+                let length = if free > 0 { free } else { run };
+                widest = (found, x + 1.0 - length as f32 / 2.0, foot);
             }
             // The rightmost room of the lowest row wins.
             if free as f32 >= room {

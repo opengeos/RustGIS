@@ -6255,6 +6255,15 @@ fn a_shaped_frames_attribution_takes_the_lowest_row_that_holds_it() {
     // The lowest of the rows as wide, a few points under the centre.
     assert!((y - 71.0).abs() <= 6.0, "{y}");
     assert!((x - 71.0).abs() <= 1.0, "{x}");
+    // Wider than every row, with a label on the widest: it goes on the widest row clear of it.
+    let across = [(Edge::Right, [0.0, 50.0, 142.0, 90.0])];
+    let (_, y) = place((142.0, 142.0), 300.0, &FrameShape::Circle, &across);
+    assert!(y - size * 0.8 >= 90.0 || y + size * 0.8 <= 50.0, "{y} covers the label");
+    // The same for one narrower than the frame that the labels leave no row wide enough: a
+    // label down the middle splits every row of the lower half.
+    let split = [(Edge::Bottom, [60.0, 40.0, 82.0, 142.0])];
+    let (x, y) = place((142.0, 142.0), 130.0, &FrameShape::Circle, &split);
+    assert!(y + size * 0.8 <= 40.0, "({x}, {y}) covers the label");
     // A shape lower than the credit in a tall box: the credit lies across it.
     let strip = FrameShape::Polygon(vec![(0.0, 0.4), (1.0, 0.4), (1.0, 0.42), (0.0, 0.42)]);
     let (x, y) = place((227.0, 227.0), 100.0, &strip, &[]);
