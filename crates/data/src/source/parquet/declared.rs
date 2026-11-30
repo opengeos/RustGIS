@@ -4,7 +4,7 @@
 //! (<https://github.com/opengeospatial/geoparquet/blob/v2.0.0/format-specs/geoparquet.md>,
 //! <https://github.com/apache/parquet-format/blob/apache-parquet-format-2.12.0/Geospatial.md>).
 
-use super::{DataError, ParquetMetaData, Physical, Reproject, Result, crs_code, is_crs84, projjson};
+use super::{DataError, ParquetMetaData, Physical, Reproject, Result, crs_code, is_crs84};
 use crate::loss::{LossCode, Note, Notes};
 use crate::raster::Crs;
 use crate::raster::planetary::{self, Declared};
@@ -475,7 +475,7 @@ fn esri(crs: &Value) -> Option<Crs> {
 
 #[cfg(test)]
 mod tests {
-    use super::super::ParquetSource;
+    use super::super::{ParquetSource, projjson};
     use super::*;
     use crate::Geometry;
     use crate::source::{FeatureSource, Request};
