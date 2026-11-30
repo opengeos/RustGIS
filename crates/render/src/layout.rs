@@ -483,7 +483,9 @@ fn draw_page(
                             // Its number's place, for an outline there is (a frame showing the
                             // whole globe has none): the middle of what that frame shows.
                             let middle = om.to_lonlat(other.2.center).filter(|_| ring.iter().any(Option::is_some));
-                            if let Some(at) = middle.and_then(|c| place_lonlat(map, &view, c, from_globe)) {
+                            if e.kind.numbers_extents()
+                                && let Some(at) = middle.and_then(|c| place_lonlat(map, &view, c, from_globe))
+                            {
                                 numbers.push((n + 1, i.color, at));
                             }
                         }
@@ -492,13 +494,11 @@ fn draw_page(
                 // Their numbers (#3394), over every outline so none crosses one: each in its
                 // outline's colour, where its middle is on this frame. A clear colour
                 // draws none, as it draws no outline, rather than a halo alone.
-                if e.kind.numbers_extents() {
-                    let (cw, ch) = (frame_pm.width() as f32, frame_pm.height() as f32);
-                    let size = EXTENT_NUMBER_SIZE * 1.33 * fppp as f32;
-                    for (n, color, (nx, ny)) in numbers {
-                        if color.a() > 0 && (0.0..=cw).contains(&nx) && (0.0..=ch).contains(&ny) {
-                            text::text_at(&mut frame_pm, &n.to_string(), nx, ny, size, color, true, text::Align::Center, true);
-                        }
+                let (cw, ch) = (frame_pm.width() as f32, frame_pm.height() as f32);
+                let size = EXTENT_NUMBER_SIZE * 1.33 * fppp as f32;
+                for (n, color, (nx, ny)) in numbers {
+                    if color.a() > 0 && (0.0..=cw).contains(&nx) && (0.0..=ch).contains(&ny) {
+                        text::text_at(&mut frame_pm, &n.to_string(), nx, ny, size, color, true, text::Align::Center, true);
                     }
                 }
                 // Whole pixels, so the clipped image and its outline line up.
