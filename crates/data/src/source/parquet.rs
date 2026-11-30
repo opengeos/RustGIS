@@ -40,6 +40,9 @@ const MAX_GROUP_ROWS: usize = if cfg!(target_arch = "wasm32") { 1 << 21 } else {
 /// Conservative decoded-column budget for one group scanned without native view bounds.
 const MAX_SCAN_BYTES: u64 = if cfg!(target_arch = "wasm32") { 64 << 20 } else { 256 << 20 };
 
+/// The largest geometry, encoded, decoded to look at a file's coordinates as it opens.
+const PEEK_BYTES: usize = 1 << 20;
+
 /// The least [`max_decoded_bytes`] allows, and its limit in the browser.
 const DECODED_FLOOR: usize = if cfg!(target_arch = "wasm32") { 128 << 20 } else { 512 << 20 };
 /// The most [`max_decoded_bytes`] allows, however much the computer has.
@@ -121,6 +124,9 @@ pub struct ParquetSource {
     reproject: Reproject,
     /// The file, when it is read by its web address.
     remote: Option<Arc<Remote>>,
+    /// What opening it said of its geometry column: the first of `info.notes`, of which there are
+    /// this many.
+    declared_notes: usize,
     /// Every row group meeting a read's extent is read (a catalog's index), never a sample of them.
     exact: bool,
     /// The most rows read from one row group: `MAX_GROUP_ROWS`, lowered by tests.
@@ -211,6 +217,18 @@ impl ParquetSource {
             }
         }
         self
+    }
+
+    /// Why its rows can't be read by place as longitude/latitude without a word, for a reader that
+    /// gives no notices: something its geometry column declares isn't kept or is only assumed, or
+    /// its system is another one.
+    pub(super) fn refusal(&self) -> Option<String> {
+        let assumed = self.info.notes.iter().filter(|n| n.loss == Some(crate::loss::LossCode::AssumedCrs));
+        if let Some(note) = self.info.notes.iter().take(self.declared_notes).chain(assumed).next() {
+            return Some(note.as_str().to_string());
+        }
+        let projected = self.reproject.t.is_some() && !self.reproject.crs.is_geographic();
+        projected.then(|| format!("its coordinates are in {}, not longitude/latitude", self.reproject.label()))
     }
 
     /// Reads take every row group an extent meets (a catalog's index, whose matches are all
@@ -357,6 +375,7 @@ impl ParquetSource {
             declared_covering,
             reproject,
             remote,
+            declared_notes: column.notes.iter().count(),
             exact: false,
             group_rows: MAX_GROUP_ROWS,
             scan_bytes: MAX_SCAN_BYTES,
@@ -365,7 +384,7 @@ impl ParquetSource {
             _workspace: None,
         };
         if untyped {
-            match src.peek().map(|(zm, _)| zm) {
+            match src.peek_zm() {
                 Some(true) => src.info.drop_zm(None),
                 Some(false) => {}
                 None => src.info.notes.push("couldn't tell whether it has Z or M values, which RustGIS doesn't keep"),
@@ -375,19 +394,34 @@ impl ParquetSource {
             src.info.geometry_type = super::peek_kind(&src);
         }
         if column.unknown_crs {
-            let known = Some(src.info.extent).filter(|e| !e.is_empty()).or_else(|| src.peek().map(|(_, e)| e));
+            let known = Some(src.info.extent).filter(|e| !e.is_empty()).or_else(|| src.peek_extent());
             src.info.notes.push(declared::unknown_note(&known.unwrap_or(Extent::EMPTY)));
         }
         Ok(src)
     }
 
-    /// Whether any of the first 16 geometries has Z or M values, and the box of their coordinates
-    /// as the file holds them; `None` when they can't be read here (a remote file's first row group
-    /// not fetched yet).
-    fn peek(&self) -> Option<(bool, Extent)> {
+    /// Whether any of the first 16 geometries has Z or M values; `None` when they can't be read
+    /// here.
+    fn peek_zm(&self) -> Option<bool> {
+        Some(self.peek()?.iter().any(|b| wkb::has_zm(b)))
+    }
+
+    /// The box of the first 16 geometries' coordinates, as the file holds them, without those too
+    /// large to decode for it; `None` when they can't be read here.
+    fn peek_extent(&self) -> Option<Extent> {
+        let mut extent = Extent::EMPTY;
+        for g in self.peek()?.iter().filter(|b| b.len() <= PEEK_BYTES).filter_map(|b| wkb::decode(b)) {
+            extent = extent.union(&g.extent());
+        }
+        Some(extent)
+    }
+
+    /// The first 16 geometries, encoded; `None` when they can't be read here (a remote file's first
+    /// row group not fetched yet).
+    fn peek(&self) -> Option<Vec<Vec<u8>>> {
         let md = self.reader.metadata();
         if md.num_row_groups() == 0 {
-            return Some((false, Extent::EMPTY));
+            return Some(Vec::new());
         }
         if let Some(file) = &self.remote
             && !want_chunks(file, md, &[0], &[self.geom_col]).ok()?
@@ -397,11 +431,7 @@ impl ParquetSource {
         let rows = usize::try_from(md.row_group(0).num_rows()).unwrap_or(0).min(16);
         let rg = self.reader.get_row_group(0).ok()?;
         let geoms = read_bytes(rg.as_ref(), self.geom_col, &vec![true; rows], &Budget::new(self.decoded_limit(), 0)).ok()?;
-        let mut extent = Extent::EMPTY;
-        for g in geoms.iter().filter_map(|b| wkb::decode(b.as_deref()?)) {
-            extent = extent.union(&g.extent());
-        }
-        Some((geoms.iter().filter_map(|b| b.as_deref()).any(wkb::has_zm), extent))
+        Some(geoms.into_iter().flatten().collect())
     }
 }
 
@@ -2186,8 +2216,10 @@ pub fn read_vectors(file: &Arc<Remote>, extent: &Extent, column: &str, max_group
     let schema = md.file_metadata().schema_descr();
     let leaf = |pred: &dyn Fn(&ColumnDescPtr) -> bool| (0..schema.num_columns()).find(|&i| pred(&schema.column(i)));
     let geometry = declared::Column::find(md)?;
-    // A caller gets points alone, so what can't be read without a word is refused.
-    if let Some(note) = geometry.notes.texts().next() {
+    // A caller gets points alone, so what can't be read without a word is refused. Edges are no
+    // matter to points.
+    let said = |n: &&crate::loss::Note| n.loss != Some(crate::loss::LossCode::ApproximatedCurve);
+    if let Some(note) = geometry.notes.iter().find(said).map(|n| n.as_str()) {
         return Err(DataError::Format(format!("GeoParquet: {note}")));
     }
     if geometry.unknown_crs {

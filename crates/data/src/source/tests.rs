@@ -3530,7 +3530,7 @@ fn a_csv_export_takes_x_and_y_in_a_system_asked_for() {
 /// A catalog index as AlphaEarth's is (a `bbox` struct, a nested `assets.data.href`), and patch
 /// embeddings as Earth Index's are (a fixed-size list of floats a point), in row groups of 50, with
 /// `geo` metadata.
-fn write_index_and_vectors(geo: &str) -> Vec<u8> {
+fn write_index_and_vectors(geo: &str, native: Option<::parquet::basic::LogicalType>) -> Vec<u8> {
     use arrow_array::builder::{FixedSizeListBuilder, Float32Builder};
     use arrow_array::{BinaryArray, Float64Array, RecordBatch, StringArray, StructArray};
     use arrow_schema::{DataType, Field as AField, Fields, Schema};
@@ -3572,7 +3572,22 @@ fn write_index_and_vectors(geo: &str) -> Vec<u8> {
         .set_key_value_metadata(Some(vec![::parquet::file::metadata::KeyValue::new("geo".to_string(), geo.to_string())]))
         .build();
     let mut out = Vec::new();
-    let mut w = ::parquet::arrow::ArrowWriter::try_new(&mut out, schema.clone(), Some(props)).unwrap();
+    // The arrow writer gives a geometry column no native type, so it is put in the schema.
+    let parquet_schema = ::parquet::arrow::ArrowSchemaConverter::new().convert(&schema).unwrap();
+    let fields = parquet_schema.root_schema().get_fields().iter().map(|f| match native.clone().filter(|_| f.name() == "geometry") {
+        Some(ty) => Arc::new(
+            ::parquet::schema::types::Type::primitive_type_builder("geometry", ::parquet::basic::Type::BYTE_ARRAY)
+                .with_repetition(::parquet::basic::Repetition::REQUIRED)
+                .with_logical_type(Some(ty))
+                .build()
+                .unwrap(),
+        ),
+        None => f.clone(),
+    });
+    let root = ::parquet::schema::types::Type::group_type_builder("schema").with_fields(fields.collect()).build().unwrap();
+    let described = ::parquet::schema::types::SchemaDescriptor::new(Arc::new(root));
+    let options = ::parquet::arrow::arrow_writer::ArrowWriterOptions::new().with_properties(props).with_parquet_schema(described);
+    let mut w = ::parquet::arrow::ArrowWriter::try_new_with_options(&mut out, schema.clone(), options).unwrap();
     w.write(&RecordBatch::try_new(schema, cols).unwrap()).unwrap();
     w.close().unwrap();
     out
@@ -3582,6 +3597,7 @@ fn write_index_and_vectors(geo: &str) -> Vec<u8> {
 fn nested_columns_and_vectors_by_address() {
     let bytes = write_index_and_vectors(
         r#"{"version":"1.0.0","primary_column":"geometry","columns":{"geometry":{"encoding":"WKB","geometry_types":["Point"]}}}"#,
+        None,
     );
     let url = "https://test.example/index.parquet";
     remote::testing::serve(url, bytes.clone());
@@ -3627,15 +3643,29 @@ fn vectors_and_index_rows_by_address_keep_to_the_files_system() {
     };
     // Degrees' numbers as metres: all of them within a few metres of 0, 0.
     let mercator = "https://test.example/mercator.parquet";
-    remote::testing::serve(mercator, write_index_and_vectors(&geo(r#"{"id":{"authority":"EPSG","code":3857}}"#)));
+    remote::testing::serve(mercator, write_index_and_vectors(&geo(r#"{"id":{"authority":"EPSG","code":3857}}"#), None));
     let near = Extent::new(-0.01, -0.01, 0.01, 0.01);
     let v = vectors_url_blocking(mercator, near, "embedding".into(), (100, 10_000)).unwrap();
     assert_eq!(v.points.len(), points().len());
     assert!(v.points.iter().all(|(x, y)| near.contains(Coord::new(*x, *y))));
     let far = Extent::new(10.0, 10.0, 40.0, 30.0);
     assert!(vectors_url_blocking(mercator, far, "embedding".into(), (100, 10_000)).unwrap().points.is_empty());
+    let refused = query_url_blocking(mercator, vec![], Request { extent: Some(near), limit: 10, own: None }).unwrap_err().to_string();
+    assert!(refused.contains("not longitude/latitude"), "{refused}");
+    let dated = "https://test.example/dated.parquet";
+    remote::testing::serve(dated, write_index_and_vectors(&geo(r#"{"id":{"authority":"EPSG","code":4326}},"epoch":2021.5"#), None));
+    let refused = query_url_blocking(dated, vec![], Request { extent: Some(far), limit: 10, own: None }).unwrap_err().to_string();
+    assert!(refused.contains("epoch"), "{refused}");
     let unknown = "https://test.example/unknown.parquet";
-    remote::testing::serve(unknown, write_index_and_vectors(&geo("null")));
+    remote::testing::serve(unknown, write_index_and_vectors(&geo("null"), None));
+    // Geography points have no edges to approximate, and a native type gives the system.
+    let native = |crs: &str| Some(::parquet::basic::LogicalType::geography(Some(crs.into()), None));
+    let geography = "https://test.example/geography.parquet";
+    remote::testing::serve(geography, write_index_and_vectors("{}", native("OGC:CRS84")));
+    assert_eq!(vectors_url_blocking(geography, far, "embedding".into(), (100, 10_000)).unwrap().points.len(), in_box(&far));
+    let native_mercator = "https://test.example/native-mercator.parquet";
+    remote::testing::serve(native_mercator, write_index_and_vectors("{}", native("EPSG:3857")));
+    assert_eq!(vectors_url_blocking(native_mercator, near, "embedding".into(), (100, 10_000)).unwrap().points.len(), points().len());
     let refused = vectors_url_blocking(unknown, far, "embedding".into(), (100, 10_000)).err().unwrap().to_string();
     assert!(refused.contains("coordinate system is unknown"), "{refused}");
     let refused = query_url_blocking(unknown, vec![], Request { extent: Some(far), limit: 10, own: None }).unwrap_err().to_string();

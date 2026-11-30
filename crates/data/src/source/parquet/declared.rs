@@ -21,6 +21,9 @@ const MAJOR_VERSIONS: std::ops::RangeInclusive<u32> = 0..=2;
 /// The longest authority, or code, of a native type's `authority:code`.
 const MAX_NAME: usize = 64;
 
+/// The longest PROJJSON, in bytes, read to compare two definitions by their parameters.
+const MAX_DEFINITION: usize = 64 << 10;
+
 /// A column's native type.
 struct Native {
     /// Its `crs` as written; absent means OGC:CRS84.
@@ -116,9 +119,18 @@ impl Column {
         // An empty file loses nothing.
         if md.file_metadata().num_rows() != 0 {
             column.note_epoch();
-            column.note_edges();
+            column.note_edges(md);
         }
         Ok(column)
+    }
+
+    /// Whether every row group's statistics list its geometries' types, all of them points.
+    fn native_points(&self, md: &ParquetMetaData) -> bool {
+        md.row_groups().iter().all(|g| {
+            let types = g.columns().get(self.leaf).and_then(|c| c.geo_statistics()).and_then(|s| s.geospatial_types());
+            // ISO WKB codes: thousands for Z and M, 1 a point and 4 a multipoint.
+            types.is_some_and(|t| !t.is_empty() && t.iter().all(|t| matches!(t % 1000, 1 | 4)))
+        })
     }
 
     /// The `geo` metadata's entry for this column.
@@ -152,9 +164,13 @@ impl Column {
             let from_geo = native.usable().is_none() && (only_named || geo.usable().is_some());
             return if from_geo { geo } else { native };
         }
-        if only_named && native.usable().is_none() && matches!(geo, Said::System(_)) {
+        // A definition without a code can't be told to differ from a code RustGIS doesn't know.
+        if only_named && native.usable().is_none() && geo.identity() == Identity::None {
+            return geo;
+        }
+        if matches!((&native, &geo), (Said::Unresolved(_), Said::System(_))) {
             self.notes.push(format!(
-                "its geometry column's type gives the coordinate system {}, which RustGIS can't use, and its 'geo' metadata {}: the metadata's is used",
+                "its geometry column's type gives the coordinate system {}, which RustGIS can't read, and its 'geo' metadata {}: the metadata's is used",
                 native.name(),
                 geo.name()
             ));
@@ -230,7 +246,7 @@ impl Column {
     }
 
     /// Says that edges other than straight lines are read as straight lines. Points have none.
-    fn note_edges(&mut self) {
+    fn note_edges(&mut self, md: &ParquetMetaData) {
         let meta = self.meta();
         let edges = match self.native.as_ref().and_then(|n| n.edges.clone()) {
             Some(edges) => edges,
@@ -244,7 +260,7 @@ impl Column {
         let mut types = meta.and_then(|m| m.get("geometry_types")).and_then(Value::as_array).into_iter().flatten().peekable();
         let points =
             types.peek().is_some() && types.all(|t| t.as_str().and_then(super::geometry_type_name) == Some(crate::GeometryType::Point));
-        if !points {
+        if !points && !self.native_points(md) {
             self.notes.push(Note::loss(
                 LossCode::ApproximatedCurve,
                 format!("its edges follow the Earth's curve ({edges}) and are read as straight lines between their vertices"),
@@ -337,29 +353,39 @@ impl Said {
     }
 
     /// Whether `other` declares the same system, in whatever form. A definition without a code is
-    /// told by its name.
+    /// told by its name and its parameters.
     fn same(&self, other: &Said) -> bool {
         let (a, b) = (self.identity(), other.identity());
-        match (&a, &b) {
-            (Identity::None, _) | (_, Identity::None) if self != other => match (self.system_name(), other.system_name()) {
-                (Some(a), Some(b)) => a.eq_ignore_ascii_case(&b),
-                _ => false,
-            },
-            _ => a == b,
+        if self == other {
+            return true;
+        }
+        if a != Identity::None && b != Identity::None {
+            return a == b;
+        }
+        match (self.definition(), other.definition()) {
+            (Some(a), Some(b)) => a == b,
+            _ => false,
         }
     }
 
-    /// The name of the system: its definition's, else the one its EPSG code has.
-    fn system_name(&self) -> Option<String> {
-        let given = match self {
-            Said::System(v) => v.get("name").and_then(Value::as_str).map(str::to_string),
-            Said::Default | Said::Unknown | Said::Unresolved(_) => None,
+    /// The name and the parameters (as a PROJ definition) of the system, by its own definition or
+    /// its EPSG code's. `None` when there is none or it can't be read.
+    fn definition(&self) -> Option<(String, String)> {
+        let system = match self {
+            Said::System(v) if v.get("type").is_some() => {
+                let text = v.to_string();
+                if text.len() > MAX_DEFINITION {
+                    return None;
+                }
+                terrio_crs::SpatialRef::from_projjson(&text).ok()?
+            }
+            _ => match self.identity() {
+                Identity::LonLat => terrio_crs::SpatialRef::from_epsg(4326).ok()?,
+                Identity::Epsg(code) => terrio_crs::SpatialRef::from_epsg(code).ok()?,
+                Identity::Unknown | Identity::Code(_) | Identity::None => return None,
+            },
         };
-        given.or_else(|| match self.identity() {
-            Identity::LonLat => Some("WGS 84".to_string()),
-            Identity::Epsg(code) => projjson(Crs::from_epsg(code)?)?.get("name")?.as_str().map(str::to_string),
-            Identity::Unknown | Identity::Code(_) | Identity::None => None,
-        })
+        Some((system.name()?.to_ascii_lowercase(), system.to_proj4()?))
     }
 
     /// The system RustGIS reads it in, `None` for one it can't use.
@@ -466,7 +492,12 @@ mod tests {
 
     /// A Parquet file of binary columns, each with a logical type and one row, a point at `at`, and
     /// the file's metadata.
-    pub(crate) fn file(columns: &[(&str, Option<LogicalType>)], at: Coord, metadata: &[(&str, String)]) -> Vec<u8> {
+    fn file(columns: &[(&str, Option<LogicalType>)], at: Coord, metadata: &[(&str, String)]) -> Vec<u8> {
+        file_of(columns, at, metadata, false)
+    }
+
+    /// As [`file`], of a line from `at` when `line`.
+    fn file_of(columns: &[(&str, Option<LogicalType>)], at: Coord, metadata: &[(&str, String)], line: bool) -> Vec<u8> {
         let fields = columns
             .iter()
             .map(|(name, ty)| {
@@ -479,10 +510,12 @@ mod tests {
         let schema = Arc::new(parquet::schema::types::Type::group_type_builder("schema").with_fields(fields).build().unwrap());
         let kv = metadata.iter().map(|(k, v)| KeyValue::new(k.to_string(), v.clone())).collect();
         let props = Arc::new(WriterProperties::builder().set_key_value_metadata(Some(kv)).build());
+        let end = Coord::new(at.x + 1.0, at.y + 1.0);
+        let geometry = if line { Geometry::Line(vec![vec![at, end]]) } else { Geometry::Point(at) };
         let mut writer = SerializedFileWriter::new(Vec::new(), schema, props).unwrap();
         let mut group = writer.next_row_group().unwrap();
         while let Some(mut column) = group.next_column().unwrap() {
-            let wkb = crate::wkb::encode(&Geometry::Point(at));
+            let wkb = crate::wkb::encode(&geometry);
             column.typed::<ByteArrayType>().write_batch(&[wkb.into()], None, None).unwrap();
             column.close().unwrap();
         }
@@ -607,6 +640,10 @@ mod tests {
         let wgs84 = json!({"type": "GeographicCRS", "name": "WGS 84", "id": {"authority": "EPSG", "code": 4326}});
         let mut no_code = utm16();
         no_code.as_object_mut().unwrap().remove("id");
+        // Its name on another system: a false easting of 400 km.
+        let mut moved = no_code.clone();
+        let parameters = moved.pointer_mut("/conversion/parameters").and_then(Value::as_array_mut).unwrap();
+        parameters.iter_mut().find(|p| p["name"] == "False easting").unwrap()["value"] = json!(400000.0);
         // The same system in another form says nothing.
         for (native, meta) in [
             (None, json!({})),
@@ -630,6 +667,7 @@ mod tests {
             (Some("EPSG:26916"), json!({"crs": crs84}), 26916, "EPSG:26916 and OGC:CRS84"),
             (Some("EPSG:26916"), json!({"crs": null}), 26916, "EPSG:26916 and unknown"),
             (Some("EPSG:32616"), json!({"crs": utm16()}), 32616, "EPSG:32616 and EPSG:26916"),
+            (Some("EPSG:26916"), json!({"crs": moved}), 26916, "EPSG:26916 and NAD83 / UTM zone 16N"),
             (None, json!({"crs": utm16()}), 4326, "OGC:CRS84, the default and EPSG:26916"),
         ] {
             let s = open(&[("geometry", geometry(native))], DEGREES, &[geo("2.0.0", meta.clone())]);
@@ -637,10 +675,17 @@ mod tests {
             let all = notes(&s);
             assert!(all.len() == 1 && all[0].0.is_none() && all[0].1.contains(said) && all[0].1.contains("the type's is used"), "{all:?}");
         }
-        // A type naming a system RustGIS can't use leaves it to the metadata's definition.
-        let s = open(&[("geometry", geometry(Some("IGNF:ATI")))], UTM, &[geo("2.0.0", json!({"crs": utm16()}))]);
+        // A type that names no system leaves it to the metadata.
+        let s = open(&[("geometry", geometry(Some("projjson:missing")))], UTM, &[geo("2.0.0", json!({"crs": utm16()}))]);
         assert_eq!(s.coord_crs(), Crs::from_epsg(26916).unwrap());
         assert!(notes(&s).len() == 1 && notes(&s)[0].1.contains("the metadata's is used"), "{:?}", notes(&s));
+        // One that names another system, though RustGIS can't use it, doesn't.
+        for crs in ["IGNF:ATI", "EPSG:4979999"] {
+            let s = open(&[("geometry", geometry(Some(crs)))], DEGREES, &[geo("2.0.0", json!({"crs": utm16()}))]);
+            let all = notes(&s);
+            assert_eq!(s.coord_crs(), Crs::LonLat);
+            assert!(all.len() == 2 && all[0].1.contains("the type's is used") && all[1].0 == Some(LossCode::AssumedCrs), "{all:?}");
+        }
         // A file without the type is read by its metadata, as before.
         let s = open(&[("geometry", None)], UTM, &[geo("1.1.0", json!({"crs": utm16()}))]);
         assert_eq!((s.coord_crs(), notes(&s)), (Crs::from_epsg(26916).unwrap(), vec![]));
@@ -672,6 +717,9 @@ mod tests {
 
     #[test]
     fn curved_edges_are_said_unless_the_layer_is_points() {
+        let open = |columns: &[(&str, Option<LogicalType>)], at, metadata: &[(&str, String)]| {
+            ParquetSource::open_bytes(file_of(columns, at, metadata, true), "t").unwrap()
+        };
         let geography = |e| Some(LogicalType::geography(Some("OGC:CRS84".into()), e));
         for (ty, name) in [
             (geography(None), "spherical"),
@@ -689,10 +737,28 @@ mod tests {
         for edges in ["spherical", "vincenty", "thomas", "andoyer", "karney"] {
             let said = notes(&open(&[("geometry", None)], DEGREES, &[geo("2.0.0", json!({"edges": edges}))]));
             assert!(said.len() == 1 && said[0].0 == Some(LossCode::ApproximatedCurve) && said[0].1.contains(edges), "{said:?}");
+            let open = super::tests::open;
             let points = json!({"edges": edges, "geometry_types": ["Point", "MultiPoint"]});
             assert_eq!(notes(&open(&[("geometry", None)], DEGREES, &[geo("2.0.0", points)])), []);
         }
         assert_eq!(notes(&open(&[("geometry", None)], DEGREES, &[geo("2.0.0", json!({"edges": "planar"}))])), []);
+    }
+
+    /// The statistics of every row group say that a geography holds points alone.
+    #[test]
+    fn a_geography_of_points_by_its_statistics_has_no_edges() {
+        use parquet::file::reader::{FileReader, SerializedFileReader};
+        let ty = Some(LogicalType::geography(None, None));
+        let bytes = bytes::Bytes::from(file(&[("geog", ty)], DEGREES, &[]));
+        let md = SerializedFileReader::new(bytes).unwrap().metadata().clone();
+        for (types, said) in [(None, 1), (Some(vec![]), 1), (Some(vec![1, 3004]), 0), (Some(vec![1001]), 0), (Some(vec![1, 2]), 1)] {
+            let group = md.row_group(0).clone();
+            let stats = parquet::geospatial::statistics::GeospatialStatistics::new(None, types.clone());
+            let chunk = group.column(0).clone().into_builder().set_geo_statistics(Box::new(stats)).build().unwrap();
+            let group = group.into_builder().set_column_metadata(vec![chunk]).build().unwrap();
+            let md = ParquetMetaData::new(md.file_metadata().clone(), vec![group]);
+            assert_eq!(Column::find(&md).unwrap().notes.iter().count(), said, "{types:?}");
+        }
     }
 
     #[test]
