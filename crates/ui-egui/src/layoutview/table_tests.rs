@@ -112,7 +112,7 @@ fn a_table_without_fields_lists_every_one_ticked() {
     let top = |f: &str| h.get_by_role_and_label(Role::CheckBox, f).rect().top();
     assert!(fields.windows(2).all(|w| top(&w[0]) < top(&w[1])), "in the layer's order");
     assert!(h.query_by_label("Reset").is_none());
-    assert!(filter(&h).is_none() || fields.len() > 8);
+    assert_eq!(filter(&h).is_some(), fields.len() > 8);
     assert!(disabled(&h, "Select All") && disabled(&h, "Select None"), "none can be left out at once");
     assert!(kept(&h, li, id).is_empty());
 }

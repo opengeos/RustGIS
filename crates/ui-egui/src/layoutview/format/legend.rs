@@ -216,12 +216,12 @@ pub(super) fn legend_layers(
                     // the keyboard and among equal texts.
                     let own = legend_text(&e.kind, n, None);
                     let text = if own.is_empty() || own == *n { n.clone() } else { format!("{own} ({n})") };
-                    Row { name: n.clone(), key: n.to_ascii_lowercase(), text, ticked: !left_out(n), movable: true }
+                    Row { name: n.clone(), key: n.to_ascii_lowercase(), text, also: own, ticked: !left_out(n), movable: true }
                 })
                 .collect();
             let reset = !layer_order.is_empty() || !kept.is_empty();
             let spec = Spec {
-                title: "Layers",
+                title: tl!("Layers"),
                 // By layout too, as element ids repeat: the section's filter, rows, scroll and
                 // open classes take their ids from it.
                 id: egui::Id::unique(("legend_layers", &layout.name, id)),
@@ -278,13 +278,15 @@ pub(super) fn legend_layers(
                     }
                 });
             };
-            let details = Details {
-                show: tl!("Show labels"),
-                hide: tl!("Hide labels"),
-                show_named: "Show the labels of {name}",
-                hide_named: "Hide the labels of {name}",
-                body: &mut body,
+            let named = |open: bool, name: &str| {
+                let args = [("name", name)];
+                if open {
+                    crate::i18n::fmt("Hide the labels of {name}", &args)
+                } else {
+                    crate::i18n::fmt("Show the labels of {name}", &args)
+                }
             };
+            let details = Details { show: tl!("Show labels"), hide: tl!("Hide labels"), named: &named, body: &mut body };
             // The names left out once `these` are listed or not, the rest as they are.
             let exclude_with = |these: &[&String], listed: bool| {
                 let mut next: Vec<&String> = kept.iter().filter(|x| !these.iter().any(|n| x.eq_ignore_ascii_case(n))).collect();

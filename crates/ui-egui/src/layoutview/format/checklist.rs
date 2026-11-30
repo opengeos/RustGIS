@@ -15,8 +15,10 @@ pub(super) struct Row {
     pub(super) name: String,
     /// What its focus and its expansion follow as it moves: one per row.
     pub(super) key: String,
-    /// What its checkbox shows; the filter reads it and the name.
+    /// What its checkbox shows.
     pub(super) text: String,
+    /// Another text the filter finds it by, besides its name; empty for none.
+    pub(super) also: String,
     pub(super) ticked: bool,
     /// Whether ▲ and ▼ move it, past other movable rows.
     pub(super) movable: bool,
@@ -24,7 +26,7 @@ pub(super) struct Row {
 
 /// What the section says and allows. Its texts come translated.
 pub(super) struct Spec<'a> {
-    pub(super) title: &'static str,
+    pub(super) title: &'a str,
     /// What its ids come from: one per layout and element.
     pub(super) id: egui::Id,
     pub(super) open: bool,
@@ -55,9 +57,8 @@ pub(super) struct Details<'a> {
     /// The hovers of its arrow, closed and open.
     pub(super) show: &'a str,
     pub(super) hide: &'a str,
-    /// The names of its arrow, closed and open, with `{name}` for the row's.
-    pub(super) show_named: &'static str,
-    pub(super) hide_named: &'static str,
+    /// The name of its arrow, open or closed, for the row named.
+    pub(super) named: &'a dyn Fn(bool, &str) -> String,
     /// Draws what the row at this place opens.
     pub(super) body: &'a mut dyn FnMut(&mut Ui, usize),
 }
@@ -72,7 +73,7 @@ fn folded(text: &str) -> String {
 pub(super) fn checklist(ui: &mut Ui, spec: &Spec<'_>, rows: &[Row], mut details: Option<Details<'_>>) -> Option<Pick> {
     let mut pick = None;
     ui.add_space(4.0);
-    egui::CollapsingHeader::new(tl!(spec.title)).id_salt(spec.id).default_open(spec.open).show(ui, |ui| {
+    egui::CollapsingHeader::new(spec.title).id_salt(spec.id).default_open(spec.open).show(ui, |ui| {
         // The filter is the view's, not the project's: kept by egui, and read only while its box
         // shows, so a list grown short again hides nothing.
         let mut needle = String::new();
@@ -86,7 +87,7 @@ pub(super) fn checklist(ui: &mut Ui, spec: &Spec<'_>, rows: &[Row], mut details:
             ui.data_mut(|d| d.insert_temp(key, text));
         }
         // The places of the rows shown.
-        let found = |r: &Row| folded(&r.name).contains(&needle) || folded(&r.text).contains(&needle);
+        let found = |r: &Row| needle.is_empty() || folded(&r.name).contains(&needle) || folded(&r.also).contains(&needle);
         let shown: Vec<usize> = rows.iter().enumerate().filter(|(_, r)| found(r)).map(|(i, _)| i).collect();
         if !needle.is_empty() && shown.is_empty() {
             ui.label(spec.no_match);
@@ -117,8 +118,9 @@ pub(super) fn checklist(ui: &mut Ui, spec: &Spec<'_>, rows: &[Row], mut details:
                 ui,
                 |ui| {
                     for (k, (i, row)) in shown.iter().filter_map(|&i| rows.get(i).map(|r| (i, r))).enumerate() {
-                        let above = shown.iter().take(k).rev().find(movable).copied().filter(|_| row.movable);
-                        let below = shown.iter().skip(k + 1).find(movable).copied().filter(|_| row.movable);
+                        // A row that doesn't move looks for neither: a table's fields can be many.
+                        let above = row.movable.then(|| shown.iter().take(k).rev().find(movable).copied()).flatten();
+                        let below = row.movable.then(|| shown.iter().skip(k + 1).find(movable).copied()).flatten();
                         // Ids from the row's key, not its place (`push_id` would mix it in), so the
                         // keyboard's focus and the row's expansion move with it.
                         let row_id = ui.make_persistent_id(&row.key);
@@ -144,9 +146,9 @@ pub(super) fn checklist(ui: &mut Ui, spec: &Spec<'_>, rows: &[Row], mut details:
                                 ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
                                     ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Truncate);
                                     if let Some(d) = &details {
-                                        let (glyph, hover, named) =
-                                            if opened.is_open() { ("▾", d.hide, d.hide_named) } else { ("▸", d.show, d.show_named) };
-                                        let label = crate::i18n::fmt(named, &args);
+                                        let open = opened.is_open();
+                                        let (glyph, hover) = if open { ("▾", d.hide) } else { ("▸", d.show) };
+                                        let label = (d.named)(open, &row.name);
                                         let toggle = ui.add(egui::Button::new(glyph).small().frame(false));
                                         toggle.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, &label));
                                         if toggle.on_hover_text(hover).clicked() {
