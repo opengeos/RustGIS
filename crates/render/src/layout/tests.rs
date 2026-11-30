@@ -6255,6 +6255,10 @@ fn a_shaped_frames_attribution_takes_the_lowest_row_that_holds_it() {
     // The lowest of the rows as wide, a few points under the centre.
     assert!((y - 71.0).abs() <= 6.0, "{y}");
     assert!((x - 71.0).abs() <= 1.0, "{x}");
+    // A shape lower than the credit in a tall box: the credit lies across it.
+    let strip = FrameShape::Polygon(vec![(0.0, 0.4), (1.0, 0.4), (1.0, 0.42), (0.0, 0.42)]);
+    let (x, y) = place((227.0, 227.0), 100.0, &strip, &[]);
+    assert!((x - 113.5).abs() <= 1.0 && (y - 0.41 * 227.0).abs() <= 1.0, "({x}, {y})");
     // A frame lower than the credit.
     let (x, y) = place((20.0, 6.0), 100.0, &FrameShape::Circle, &[]);
     assert!(x.is_finite() && y.is_finite());

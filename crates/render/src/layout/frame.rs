@@ -143,7 +143,8 @@ pub(super) fn attribution_mask_scale((w, h): (f32, f32)) -> f32 {
 /// [`attribution_inset`] on a frame of another `shape` than a rectangle, whose box's corner the
 /// shape cuts off: the credit goes on the lowest row of the shape that holds all of it clear of
 /// every one of the `labels`, against the right end of its room there. One that no row holds is
-/// centred on the widest, the lowest of them when several are as wide.
+/// centred on the widest, the lowest of them when several are as wide; on a shape lower than the
+/// credit everywhere, which has no such row, it lies across the shape's middle.
 pub(super) fn attribution_in_shape((w, h): (f32, f32), tw: f32, shape: &FrameShape, labels: &[(Edge, [f32; 4])]) -> (f32, f32) {
     let size = crate::ATTRIBUTION_SIZE;
     // The shape at a cell a point (fewer on a huge frame), cut as the frame's drawing is
@@ -155,14 +156,16 @@ pub(super) fn attribution_in_shape((w, h): (f32, f32), tw: f32, shape: &FrameSha
     mask.fill_path(&path, FillRule::Winding, true, Transform::from_scale(scale, scale));
     // The rows the credit takes, its halo included, and the gaps at its right and from a label.
     let band = ((size * 1.6 * scale).ceil() as u32).min(rows);
-    let (margin, gap) = (4.0f32, 2.0);
+    let (margin, gap) = (crate::ATTRIBUTION_MARGIN, 2.0);
     // The room it needs across, in cells.
     let room = (tw + margin) * scale;
     // Per column, how many rows up to this one are inside the shape.
     let mut inside = vec![0u32; cols as usize];
     // The credit's right end and its foot on the lowest row holding it; the widest row's length,
     // middle and foot.
-    let (mut lowest, mut widest) = (None, (0u32, w * scale / 2.0, rows as f32));
+    let middle = path.bounds();
+    let across = ((middle.left() + middle.right()) / 2.0 * scale, (middle.top() + middle.bottom()) / 2.0 * scale + band as f32 / 2.0);
+    let (mut lowest, mut widest) = (None, (0u32, across.0, across.1));
     for (y, line) in mask.data().chunks_exact(cols as usize).enumerate() {
         for (n, &a) in inside.iter_mut().zip(line) {
             // Wholly inside: a cell half covered would let the credit past the edge by half a cell.
