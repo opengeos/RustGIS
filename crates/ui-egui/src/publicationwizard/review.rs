@@ -5,10 +5,10 @@ use super::*;
 use rustgis_engine::cmd::layout::publication_preview;
 use rustgis_engine::map::Camera;
 
-/// The review step: what was picked, and the sheet they make once asked for.
+/// The review step: the sheet once asked for, then what was picked.
 pub(super) fn review_step(ui: &mut egui::Ui, s: &Session, d: &mut Draft) {
-    picked_rows(ui, s, d);
     preview_part(ui, s, d);
+    picked_rows(ui, s, d);
 }
 
 /// What was picked, step by step.
@@ -120,32 +120,28 @@ fn preview_part(ui: &mut egui::Ui, s: &Session, d: &mut Draft) {
     if d.preview.as_ref().is_some_and(|p| p.key != Key::now(s, d)) {
         d.preview = None;
     }
-    ui.add_space(8.0);
-    let asked = ui.button(tl!("Preview")).clicked();
-    if asked {
+    if ui.button(tl!("Preview")).clicked() {
         d.preview = Some(Preview { key: Key::now(s, d), shown: draw(ui.ctx(), s, d) });
     }
     let Some(preview) = &d.preview else { return };
-    let r = match &preview.shown {
-        Err(e) => ui.add(egui::Label::new(egui::RichText::new(e).color(ui.visuals().error_fg_color)).wrap()),
+    match &preview.shown {
+        Err(e) => {
+            ui.add(egui::Label::new(egui::RichText::new(e).color(ui.visuals().error_fg_color)).wrap());
+        }
         Ok(shown) => {
             let size = shown.texture.size_vec2();
             let size = size * (ui.available_width() / size.x);
             let picture = egui::Image::new((shown.texture.id(), size)).alt_text(tl!("Preview of the sheet"));
-            let r = ui.add(picture);
+            ui.add(picture);
             if shown.pending {
                 ui.add(egui::Label::new(tl!("Some content was still loading: press Preview to draw it again.")).wrap());
             }
             for warning in &shown.warnings {
                 ui.add(egui::Label::new(warning).wrap());
             }
-            r
         }
-    };
-    // Drawn under the rows, out of sight in a short window.
-    if asked {
-        r.scroll_to_me(Some(egui::Align::Min));
     }
+    ui.separator();
 }
 
 /// The placement's row, and one more when Create also makes it the favourite.
@@ -366,9 +362,8 @@ mod tests {
         harness(app)
     }
 
-    /// Presses Preview, which sits under the rows, out of the step's sight.
     fn preview(h: &mut Wizard) {
-        h.get_by_role_and_label(Role::Button, "Preview").click_accesskit();
+        h.get_by_role_and_label(Role::Button, "Preview").click();
         h.run_steps(4);
     }
 
@@ -392,6 +387,19 @@ mod tests {
         assert!(pictured(&h), "it stays while nothing changes");
         assert_eq!(made(&h), before);
         assert!(h.query_by_role_and_label(Role::Button, "Preview").is_some(), "pressed again, it draws again");
+    }
+
+    /// The button and its picture come before the rows, which a sheet has more of than the step
+    /// shows at once.
+    #[test]
+    fn preview_and_its_picture_come_before_the_rows() {
+        let mut h = reviewing(|_| {});
+        let top = |h: &Wizard, label: &str| h.get_by_label(label).rect().top();
+        let button = h.get_by_role_and_label(Role::Button, "Preview").rect();
+        assert!(button.bottom() <= top(&h, "Map extent"), "{button:?}");
+        preview(&mut h);
+        let picture = h.get_by_role_and_label(Role::Image, PICTURE).rect();
+        assert!(button.bottom() <= picture.top() && picture.bottom() <= top(&h, "Map extent"), "{picture:?}");
     }
 
     #[test]
