@@ -17958,6 +17958,17 @@ fn a_pole_centred_frame_is_said_on_open_and_on_a_projection_change() {
     let mark = s.notice_mark();
     s.run("map.projection", &json!({"type": "mercator"})).unwrap();
     assert_eq!(told(&s, mark), 1, "{:?}", s.notices_since(mark));
+    // Set again, or a layer file added (a later repair), nothing new is said.
+    let again = s.notice_mark();
+    s.run("map.projection", &json!({"type": "mercator"})).unwrap();
+    let pts = dir.join("pts.geojson");
+    std::fs::write(
+        &pts,
+        r#"{"type":"FeatureCollection","features":[{"type":"Feature","properties":{},"geometry":{"type":"Point","coordinates":[0,0]}}]}"#,
+    )
+    .unwrap();
+    s.run("layer.addData", &json!({"path": pts.display().to_string()})).unwrap();
+    assert_eq!(told(&s, again), 0, "{:?}", s.notices_since(again));
     let said = s.notices_since(mark).iter().find(|n| n.text.contains("can't show")).map(|n| n.text.clone()).unwrap_or_default();
     assert!(said.starts_with("Polo, Polo 2: 2 map frame(s)"), "{said}");
     assert!(said.contains("'Mapa' in 'Polo' at latitude -85") && said.contains("'Mapa' in 'Polo 2' at latitude -85"), "{said}");

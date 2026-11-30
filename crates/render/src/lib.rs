@@ -12090,6 +12090,8 @@ mod tests {
             l.renderer = rustgis_map::Renderer::Single(wide);
         }
         let Some(RenderOutput::Gpu(scene)) = render_backend(&mut m, &view, Backend::Gpu) else { panic!("a GPU scene") };
+        // The view is one band, so every mesh is that band's.
+        assert_eq!(bands.len(), 1, "{:?}", bands.iter().map(|b| b.depth).collect::<Vec<_>>());
         let first = scene.cmds.iter().find_map(|c| match c {
             gpu_scene::DrawCmd::Mesh { square, .. } => Some(square.is_none()),
             _ => None,

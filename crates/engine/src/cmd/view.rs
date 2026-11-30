@@ -103,10 +103,14 @@ pub fn commands() -> Vec<C> {
                 m => return Err(format!("unknown view '{m}'")),
             };
             let m = s.map_mut();
+            let before = m.projection.code();
             m.set_projection(next);
             let out = json!({"projection": m.projection.code(), "label": m.projection.label()});
-            // Frames centred where the new projection can't show the centre are said (#2711).
-            super::layout::say_unplaced_on_active_map(s);
+            // Frames centred where the new projection can't show the centre are said (#2711),
+            // when it changed.
+            if out["projection"].as_str() != Some(before.as_str()) {
+                super::layout::say_unplaced_on_active_map(s);
+            }
             Ok(out)
         }).roles(&[]).effects(crate::policy::Effects::NONE)
         .params(r#"{"mode": "global" (a globe)|"local" (a flat view centred here)}"#),

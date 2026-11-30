@@ -497,7 +497,8 @@ pub(crate) fn stroke_reach(g: &Geometry, s: &Symbol, wireframe: bool, ppp: f32, 
 
 /// How many tiles past a band's tiles a stroke is looked for whose widening by depth brings it
 /// back over the band's ground ([`collect_layer`]): farther ones aren't looked at, so a tilted
-/// frame's cost follows the features near its view, not the whole layer.
+/// frame's cost follows the features near its view, not the whole layer. A stroke farther than
+/// this whose widened reach would still come back over the ground is not drawn on that band.
 const BAND_REACH_TILES: f64 = 8.0;
 
 /// How far any line or polygon of `layer` reaches on a tilted view's band (`tiling`), its widest
@@ -605,7 +606,9 @@ pub(crate) fn collect_layer(
         // out, the ground near the far edge would lose its widened part.
         // Only those within `BAND_REACH_TILES` tiles of `near` are looked at, so a tilted frame
         // doesn't work out the symbol of every row of a large layer; a reach past that (or
-        // unbounded) counts as that far.
+        // unbounded) counts as that far. A stroke farther out than that whose widening would
+        // still reach the band's ground isn't drawn on it: a known limit, for a stroke widened
+        // past 8 tiles, which only a very wide stroke at a steep pitch is.
         let mut symbol = None;
         if !seen {
             let reaches_in = !marker
