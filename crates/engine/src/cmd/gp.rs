@@ -4078,7 +4078,9 @@ fn names_file(source: &str, destination: &std::path::Path) -> bool {
     let shapefile = source.extension().is_some_and(|e| e.eq_ignore_ascii_case("shp"));
     let dbf = source.extension().is_some_and(|e| e.eq_ignore_ascii_case("dbf"));
     let companion = |ext: &str| source.with_extension(ext).canonicalize().is_ok_and(|p| p.as_path() == destination);
-    (shapefile && ["dbf", "shx", "prj"].iter().any(|&ext| companion(ext) || companion(ext.to_ascii_uppercase().as_str())))
+    (shapefile
+        && (rustgis_data::io::DBF_SPELLINGS.iter().any(|ext| companion(ext))
+            || ["shx", "prj"].iter().any(|&ext| companion(ext) || companion(ext.to_ascii_uppercase().as_str()))))
         || ((shapefile || dbf) && rustgis_data::io::CPG_SPELLINGS.iter().any(|ext| companion(ext)))
 }
 
@@ -5174,6 +5176,12 @@ mod file_tests {
                 std::fs::write(&declaration, b"1252").unwrap();
                 assert!(names_file(&source.to_string_lossy(), &declaration.canonicalize().unwrap()), "{extension}: {ext}");
             }
+        }
+        // Attribute-table spelling follows the same list as the Shapefile reader too.
+        for ext in rustgis_data::io::DBF_SPELLINGS {
+            let table = root.join(format!("roads.{ext}"));
+            std::fs::write(&table, b"dbf").unwrap();
+            assert!(names_file(&root.join("roads.shp").to_string_lossy(), &table.canonicalize().unwrap()), "{ext}");
         }
         std::fs::remove_dir_all(root).unwrap();
     }

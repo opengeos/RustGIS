@@ -444,9 +444,9 @@ pub(crate) fn unused_cst(cpg: Option<&[u8]>, ldid: u8, present: impl FnOnce() ->
     }
 }
 
-/// Checks only names, including unreadable files and symlinks, without opening optional CST.
+/// Stats regular files and links to them, without opening optional CST contents.
 pub(crate) fn has_cst(path: &std::path::Path) -> bool {
-    CST_SPELLINGS.iter().any(|ext| std::fs::symlink_metadata(path.with_extension(ext)).is_ok())
+    CST_SPELLINGS.iter().any(|ext| std::fs::metadata(path.with_extension(ext)).is_ok_and(|m| m.is_file()))
 }
 
 /// Every ASCII case of the optional CST hint's extension.
@@ -526,6 +526,28 @@ pub(crate) fn open_regular_file(path: &std::path::Path) -> std::io::Result<Optio
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Directories and dangling links are not encoding hints; a regular unread label is.
+    #[test]
+    fn cst_presence_requires_a_regular_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("places.shp");
+        let cst = path.with_extension("cst");
+        assert!(!has_cst(&path));
+        std::fs::create_dir(&cst).unwrap();
+        assert!(!has_cst(&path));
+        std::fs::remove_dir(&cst).unwrap();
+        std::fs::write(&cst, b"1252").unwrap();
+        assert!(has_cst(&path));
+        std::fs::remove_file(&cst).unwrap();
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink("label", &cst).unwrap();
+            assert!(!has_cst(&path));
+            std::fs::write(dir.path().join("label"), b"1252").unwrap();
+            assert!(has_cst(&path));
+        }
+    }
 
     /// Run a potentially blocking read in a child so a regression fails within a bounded wait.
     #[cfg(unix)]

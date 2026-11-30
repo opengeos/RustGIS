@@ -4135,14 +4135,13 @@ pub fn shapefile_for_dbf(path: &Path) -> Option<std::path::PathBuf> {
     ["shp", "SHP", "Shp", "sHp", "shP", "SHp", "ShP", "sHP"].iter().map(|e| path.with_extension(e)).find(|p| p.is_file())
 }
 
+/// Every ASCII case of a Shapefile attribute table's extension, in reader preference order.
+pub const DBF_SPELLINGS: [&str; 8] = ["dbf", "DBF", "Dbf", "dBf", "dbF", "DBf", "DbF", "dBF"];
+
 /// Finds the attributes beside a Shapefile, accepting every ASCII case of `.dbf` in whole
 /// and streamed reads. A missing sidecar keeps the usual lowercase path for the error.
 pub fn dbf_sidecar(path: &Path) -> std::path::PathBuf {
-    ["dbf", "DBF", "Dbf", "dBf", "dbF", "DBf", "DbF", "dBF"]
-        .iter()
-        .map(|e| path.with_extension(e))
-        .find(|p| p.is_file())
-        .unwrap_or_else(|| path.with_extension("dbf"))
+    DBF_SPELLINGS.iter().map(|e| path.with_extension(e)).find(|p| p.is_file()).unwrap_or_else(|| path.with_extension("dbf"))
 }
 
 /// Reads a Shapefile with an optional source CRS replacing its `.prj`, before any geometry is
