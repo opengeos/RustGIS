@@ -324,10 +324,8 @@ fn a_coverage_answer_without_its_system_is_read_in_the_one_asked_for() {
     q.downloaded.push((16, tiff.clone()));
     let added =
         q.run("layer.addDownload", &json!({"id": 16, "url": in_degrees, "name": "Terrain", "coverage": true, "coverageCrs": "EPSG:2056"}));
-    // Its metres can't be placed in degrees: refused, never read in LV95.
-    if let Ok(added) = added {
-        assert_ne!(crs_of(&q, &added["layer"]), lv95);
-    }
+    // Its metres can't be placed without a system: refused, never read in LV95.
+    assert!(added.is_err(), "{added:?}");
     // The coverageCrs set aside is said, whatever the read then does.
     let mut q = Session::new(Project::default());
     let p = json!({"coverageCrs": "EPSG:2056"});
