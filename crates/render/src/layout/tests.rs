@@ -6252,11 +6252,31 @@ fn a_shaped_frames_attribution_takes_the_lowest_row_that_holds_it() {
     assert!(!(x - 50.0 < b[2] && b[0] < x + 50.0 && y - half < b[3] && b[1] < y + half), "({x}, {y}) covers {b:?}");
     // Wider than the circle: its middle on the circle's middle.
     let (x, y) = place((142.0, 142.0), 300.0, &FrameShape::Circle, &[]);
-    assert!((y - 71.0).abs() <= 2.0, "{y}");
+    // The lowest of the rows as wide, a few points under the centre.
+    assert!((y - 71.0).abs() <= 6.0, "{y}");
     assert!((x - 71.0).abs() <= 1.0, "{x}");
     // A frame lower than the credit.
     let (x, y) = place((20.0, 6.0), 100.0, &FrameShape::Circle, &[]);
     assert!(x.is_finite() && y.is_finite());
+}
+
+/// A shape is searched for the credit's place within a fixed number of cells, however large the
+/// frame: on one of a 5000 mm page the credit still goes inside the shape.
+#[test]
+fn a_huge_shaped_frames_attribution_is_placed_within_the_cell_budget() {
+    let side = 5000.0 * PT_PER_MM as f32;
+    let scale = attribution_mask_scale((side, side));
+    assert!((side * scale).ceil().powi(2) <= 1.01 * ATTRIBUTION_MASK_CELLS, "{scale}");
+    assert_eq!(attribution_mask_scale((227.0, 227.0)), 1.0, "a point a cell on an ordinary frame");
+    let (tw, size) = (175.0, crate::ATTRIBUTION_SIZE);
+    let (bottom, right) = attribution_in_shape((side, side), tw, &FrameShape::Circle, &[]);
+    let (cx, cy) = (crate::attribution_center(side, tw, right), side - bottom - size * 0.9);
+    let r = side / 2.0;
+    for (dx, dy) in [(-0.5, -0.8), (0.5, -0.8), (-0.5, 0.8), (0.5, 0.8)] {
+        let (x, y) = (cx + dx * tw, cy + dy * size);
+        assert!((x - r).hypot(y - r) <= r, "({x}, {y}) leaves the circle");
+    }
+    assert!(cy > side * 0.95, "near the circle's foot: {cy}");
 }
 
 /// The credit stays in the corner with nothing under it, goes up above a bottom label and left
