@@ -135,9 +135,9 @@ fn command(exe: &Path) -> Command {
 /// Runs `c` to completion, or kills it after `limit`. For the quick queries (version,
 /// manifests): a program that only happens to be called `geolibre` mustn't hang the app. Tool
 /// runs have no limit, since a large raster can legitimately take a long time.
-fn output_within(c: Command, limit: Duration) -> Option<Output> {
+fn output_within(c: Command, limit: Duration) -> Result<Output, String> {
     let start = Instant::now();
-    output_until(c, &|| (start.elapsed() >= limit).then(|| "timed out".to_string())).ok()
+    output_until(c, &|| (start.elapsed() >= limit).then(|| "timed out".to_string()))
 }
 
 /// Starts `c`, waiting out a program file that is still held open for writing ("text file
@@ -222,7 +222,7 @@ pub fn version_of(exe: &Path) -> Option<String> {
     }
     let mut c = command(exe);
     c.arg("version");
-    let out = output_within(c, Duration::from_secs(10))?;
+    let out = output_within(c, Duration::from_secs(10)).ok()?;
     let text = String::from_utf8_lossy(&out.stdout).trim().to_string();
     (out.status.success() && text.starts_with("geolibre-cli")).then_some(text)
 }
@@ -323,7 +323,7 @@ pub fn manifests() -> Result<Vec<Value>, String> {
     let (exe, _) = find().ok_or("the GeoLibre runner isn't installed")?;
     let mut c = command(&exe);
     c.arg("manifests");
-    let out = output_within(c, Duration::from_secs(60)).ok_or_else(|| format!("{}: no answer to `manifests`", exe.display()))?;
+    let out = output_within(c, Duration::from_secs(60)).map_err(|e| format!("{}: no answer to `manifests` ({e})", exe.display()))?;
     if !out.status.success() {
         return Err(format!("{}: {}", exe.display(), String::from_utf8_lossy(&out.stderr).trim()));
     }
