@@ -3531,11 +3531,17 @@ fn a_csv_export_takes_x_and_y_in_a_system_asked_for() {
 /// embeddings as Earth Index's are (a fixed-size list of floats a point), in row groups of 50, with
 /// `geo` metadata.
 fn write_index_and_vectors(geo: &str, native: Option<::parquet::basic::LogicalType>) -> Vec<u8> {
+    write_index_and_vectors_with(geo, native, |_| {})
+}
+
+/// As [`write_index_and_vectors`], with the first point's WKB changed.
+fn write_index_and_vectors_with(geo: &str, native: Option<::parquet::basic::LogicalType>, first: impl FnOnce(&mut Vec<u8>)) -> Vec<u8> {
     use arrow_array::builder::{FixedSizeListBuilder, Float32Builder};
     use arrow_array::{BinaryArray, Float64Array, RecordBatch, StringArray, StructArray};
     use arrow_schema::{DataType, Field as AField, Fields, Schema};
     let pts = points();
-    let wkbs: Vec<Vec<u8>> = pts.iter().map(|(c, ..)| wkb::encode(&Geometry::Point(*c))).collect();
+    let mut wkbs: Vec<Vec<u8>> = pts.iter().map(|(c, ..)| wkb::encode(&Geometry::Point(*c))).collect();
+    first(&mut wkbs[0]);
     let bbox_fields: Fields =
         ["xmin", "ymin", "xmax", "ymax"].map(|n| Arc::new(AField::new(n, DataType::Float64, false))).into_iter().collect();
     let coord =
@@ -3678,6 +3684,35 @@ fn vectors_and_index_rows_by_address_keep_to_the_files_system() {
         write_index_and_vectors("{}", Some(::parquet::basic::LogicalType::geometry(Some("EPSG:3857".into())))),
     );
     assert_eq!(vectors_url_blocking(native_mercator, near, "embedding".into(), (100, 10_000)).unwrap().points.len(), points().len());
+    // A point with a height, and one with no place, are refused rather than lost without a word.
+    let wgs84 = geo(r#"{"id":{"authority":"EPSG","code":4326}}"#);
+    let height = "https://test.example/height.parquet";
+    let with_z = |b: &mut Vec<u8>| {
+        // The ISO code of a Point Z, and its Z after x and y.
+        b[1..5].copy_from_slice(&1001u32.to_le_bytes());
+        b.extend(5f64.to_le_bytes());
+    };
+    remote::testing::serve(height, write_index_and_vectors_with(&wgs84, None, with_z));
+    let refused = vectors_url_blocking(height, far, "embedding".into(), (100, 10_000)).err().unwrap().to_string();
+    assert!(refused.contains("1 of its points have Z or M values"), "{refused}");
+    let refused = query_url_blocking(height, vec![], Request { extent: None, limit: 1000, own: None }).unwrap_err().to_string();
+    assert!(refused.contains("Z or M"), "{refused}");
+    // Points of a geography have no edges to say anything of; a line has.
+    assert_eq!(
+        query_url_blocking(geography, vec![], Request { extent: Some(far), limit: 1000, own: None }).unwrap().1.features.len(),
+        in_box(&far)
+    );
+    let curved = "https://test.example/curved.parquet";
+    let line = |b: &mut Vec<u8>| *b = wkb::encode(&Geometry::Line(vec![vec![Coord::new(0.0, 0.0), Coord::new(1.0, 1.0)]]));
+    remote::testing::serve(curved, write_index_and_vectors_with("{}", native("OGC:CRS84"), line));
+    let refused = query_url_blocking(curved, vec![], Request { extent: None, limit: 1000, own: None }).unwrap_err().to_string();
+    assert!(refused.contains("straight lines"), "{refused}");
+    let lost = "https://test.example/lost.parquet";
+    let nowhere = |b: &mut Vec<u8>| b[5..13].copy_from_slice(&f64::INFINITY.to_le_bytes());
+    let utm = geo(r#"{"id":{"authority":"EPSG","code":32616}}"#);
+    remote::testing::serve(lost, write_index_and_vectors_with(&utm, None, nowhere));
+    let refused = vectors_url_blocking(lost, far, "embedding".into(), (100, 10_000)).err().unwrap().to_string();
+    assert!(refused.contains("1 of its points have no place"), "{refused}");
     let refused = vectors_url_blocking(unknown, far, "embedding".into(), (100, 10_000)).err().unwrap().to_string();
     assert!(refused.contains("coordinate system is unknown"), "{refused}");
     let refused = query_url_blocking(unknown, vec![], Request { extent: Some(far), limit: 10, own: None }).unwrap_err().to_string();

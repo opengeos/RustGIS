@@ -43,6 +43,9 @@ const MAX_SCAN_BYTES: u64 = if cfg!(target_arch = "wasm32") { 64 << 20 } else { 
 /// The largest geometry, encoded, decoded to look at a file's coordinates as it opens.
 const PEEK_BYTES: usize = 1 << 20;
 
+/// The notice of a file whose first geometries couldn't be looked at for Z or M values.
+const UNTOLD_ZM: &str = "couldn't tell whether it has Z or M values, which RustGIS doesn't keep";
+
 /// The least [`max_decoded_bytes`] allows, and its limit in the browser.
 const DECODED_FLOOR: usize = if cfg!(target_arch = "wasm32") { 128 << 20 } else { 512 << 20 };
 /// The most [`max_decoded_bytes`] allows, however much the computer has.
@@ -223,13 +226,22 @@ impl ParquetSource {
     /// gives no notices: something its geometry column declares isn't kept or is only assumed, or
     /// its system is another one.
     pub(super) fn refusal(&self) -> Option<String> {
-        use crate::loss::LossCode::{AssumedCrs, DroppedZm};
-        let lost = self.info.notes.iter().filter(|n| matches!(n.loss, Some(AssumedCrs | DroppedZm)));
-        if let Some(note) = self.info.notes.iter().take(self.declared_notes).chain(lost).next() {
+        use crate::loss::LossCode::{ApproximatedCurve, AssumedCrs, DroppedZm};
+        let lost = self.info.notes.iter().filter(|n| matches!(n.loss, Some(AssumedCrs | DroppedZm)) || **n == UNTOLD_ZM);
+        // Curved edges are looked at in the rows read ([`Self::curved`]).
+        let declared = self.info.notes.iter().take(self.declared_notes).filter(|n| n.loss != Some(ApproximatedCurve));
+        if let Some(note) = declared.chain(lost).next() {
             return Some(note.as_str().to_string());
         }
         let other = self.reproject.t.is_some();
         other.then(|| format!("its coordinates are in {}, not WGS 84 longitude/latitude", self.reproject.label()))
+    }
+
+    /// The notice of curved edges read as straight lines, unless every one of `rows` is a point.
+    pub(super) fn curved(&self, rows: &[Feature]) -> Option<String> {
+        let point = |g: &crate::Geometry| matches!(g, crate::Geometry::Point(_) | crate::Geometry::MultiPoint(_));
+        let note = self.info.notes.iter().find(|n| n.loss == Some(crate::loss::LossCode::ApproximatedCurve))?;
+        rows.iter().filter_map(|f| f.geometry.as_ref()).any(|g| !point(g)).then(|| note.as_str().to_string())
     }
 
     /// Reads take every row group an extent meets (a catalog's index, whose matches are all
@@ -277,7 +289,7 @@ impl ParquetSource {
         };
         let reproject = column.reproject.clone();
         let col_meta = column.meta();
-        let covering = find_covering(md, col_meta, &primary);
+        let covering = find_covering(md, col_meta, &primary, column.plain_bbox);
         let declared_covering = col_meta.and_then(|c| c.get("covering")).and_then(|c| c.get("bbox")).is_some();
 
         let mut fields = Vec::new();
@@ -388,15 +400,27 @@ impl ParquetSource {
             match src.peek_zm() {
                 Some(true) => src.info.drop_zm(None),
                 Some(false) => {}
-                None => src.info.notes.push("couldn't tell whether it has Z or M values, which RustGIS doesn't keep"),
+                None => src.info.notes.push(UNTOLD_ZM),
             }
         }
         if src.info.geometry_type == GeometryType::None {
             src.info.geometry_type = super::peek_kind(&src);
         }
-        if column.unknown_crs {
-            let known = Some(src.info.extent).filter(|e| !e.is_empty()).or_else(|| src.peek_extent());
-            src.info.notes.push(declared::unknown_note(&known.unwrap_or(Extent::EMPTY)));
+        let assumed = |n: &crate::loss::Note| n.loss == Some(crate::loss::LossCode::AssumedCrs);
+        if column.unknown_crs || column.notes.iter().any(assumed) {
+            // Nothing of a file read by its address is fetched only to word a notice.
+            let known = Some(src.info.extent).filter(|e| !e.is_empty() || src.remote.is_some()).or_else(|| src.peek_extent());
+            let known = known.unwrap_or(Extent::EMPTY);
+            if column.unknown_crs {
+                src.info.notes.push(declared::unknown_note(&known));
+            } else if known.beyond_lonlat() {
+                let notes = std::mem::take(&mut src.info.notes);
+                for note in notes.iter().cloned() {
+                    let out_of_place =
+                        |text| format!("{text}, though its coordinates aren't: load the layer and give its system with Define Projection");
+                    src.info.notes.push(if assumed(&note) { note.map_text(out_of_place) } else { note });
+                }
+            }
         }
         Ok(src)
     }
@@ -773,6 +797,10 @@ impl FeatureSource for ParquetSource {
             let rg = self.reader.get_row_group(g).map_err(err)?;
             let budget = Budget::new(*decoded, g);
             let geoms = read_bytes(rg.as_ref(), self.geom_col, take, &budget)?;
+            // A catalog's reader gives no notices, so a value dropped from a row is refused.
+            if self.exact && geoms.iter().flatten().any(|b| wkb::has_zm(b)) {
+                return Err(DataError::Format(format!("GeoParquet: row group {g} has Z or M values, which RustGIS doesn't keep")));
+            }
             let base = starts.get(g).copied().unwrap_or(0);
             let wanted = take.iter().filter(|&&t| t).count();
             if late {
@@ -1642,8 +1670,8 @@ fn crs_code(crs: Option<&serde_json::Value>) -> Option<u32> {
 }
 
 /// The bbox covering's leaf columns: the declared `covering.bbox`, else a `<geometry>_bbox` or
-/// `bbox` struct.
-fn find_covering(md: &ParquetMetaData, col_meta: Option<&serde_json::Value>, primary: &str) -> Option<[usize; 4]> {
+/// (when `plain`, so that it is this column's) `bbox` struct.
+fn find_covering(md: &ParquetMetaData, col_meta: Option<&serde_json::Value>, primary: &str, plain: bool) -> Option<[usize; 4]> {
     let schema = md.file_metadata().schema_descr();
     let leaf = |path: &[&str]| -> Option<usize> {
         let want = path.join(".");
@@ -1656,7 +1684,8 @@ fn find_covering(md: &ParquetMetaData, col_meta: Option<&serde_json::Value>, pri
             .map(|k| b.get(*k).and_then(|p| p.as_array()).map(|p| p.iter().filter_map(|s| s.as_str().map(str::to_string)).collect()))
             .collect::<Option<Vec<Vec<String>>>>()?,
         None => {
-            let base = [format!("{primary}_bbox"), "bbox".to_string()].into_iter().find(|b| leaf(&[b.as_str(), "xmin"]).is_some())?;
+            let plain = plain.then(|| "bbox".to_string());
+            let base = [format!("{primary}_bbox")].into_iter().chain(plain).find(|b| leaf(&[b.as_str(), "xmin"]).is_some())?;
             ["xmin", "ymin", "xmax", "ymax"].iter().map(|k| vec![base.clone(), (*k).to_string()]).collect()
         }
     };
@@ -2206,7 +2235,9 @@ const MAX_VECTOR_VALUES: usize = if cfg!(target_arch = "wasm32") { 8 << 20 } els
 
 /// Reads the points of a GeoParquet in `extent` (longitude/latitude) with the vectors of a list
 /// column (`column`, such as `embedding`), from a file by its web address, in longitude/latitude.
-/// A file opening which would give a notice is refused. The geometry of every
+/// A file whose geometry column's declaration gives a notice is refused, and so is one with Z or M
+/// values or with points that have no place in longitude/latitude, which would be lost without a
+/// word. The geometry of every
 /// row group is read (it has no bbox covering), then the vectors of those holding points in the
 /// extent: at most `max_groups` of them and `max_points` points, or an error saying how many the
 /// extent needs. Fails with [`remote::NEED`] until the bytes it needs are fetched (run it with
@@ -2244,6 +2275,7 @@ pub fn read_vectors(file: &Arc<Remote>, extent: &Extent, column: &str, max_group
     let mut found: Vec<(usize, Vec<(usize, (f64, f64))>)> = Vec::new();
     let mut total = 0usize;
     let mut hit = 0usize;
+    let (mut zm, mut unplaced) = (0usize, 0usize);
     for &g in &groups {
         let rg = reader.get_row_group(g).map_err(err)?;
         let rows = usize::try_from(rg.metadata().num_rows()).unwrap_or(0).min(MAX_GROUP_ROWS);
@@ -2253,8 +2285,17 @@ pub fn read_vectors(file: &Arc<Remote>, extent: &Extent, column: &str, max_group
             .enumerate()
             .filter_map(|(r, b)| match b.as_deref().and_then(wkb::decode) {
                 Some(crate::Geometry::Point(c)) => {
-                    let c = to_lonlat.map_or(Some(c), |t| t.to_lonlat(c))?;
+                    zm += usize::from(b.as_deref().is_some_and(wkb::has_zm));
+                    let Some(c) = to_lonlat.map_or(Some(c), |t| t.to_lonlat(c)).filter(|c| c.is_finite()) else {
+                        unplaced += 1;
+                        return None;
+                    };
                     extent.contains(c).then_some((r, (c.x, c.y)))
+                }
+                // One that can't be read is as lost as one with no place.
+                None if b.is_some() => {
+                    unplaced += 1;
+                    None
                 }
                 _ => None,
             })
@@ -2267,6 +2308,12 @@ pub fn read_vectors(file: &Arc<Remote>, extent: &Extent, column: &str, max_group
                 found.push((g, inside));
             }
         }
+    }
+    if unplaced > 0 {
+        return Err(DataError::Format(format!("GeoParquet: {unplaced} of its points have no place in longitude/latitude")));
+    }
+    if zm > 0 {
+        return Err(DataError::Format(format!("GeoParquet: {zm} of its points have Z or M values, which RustGIS doesn't keep")));
     }
     if hit > max_groups || total > max_points {
         return Err(DataError::Format(format!("the area holds {total} points in {hit} row groups, more than are read at once: zoom in")));

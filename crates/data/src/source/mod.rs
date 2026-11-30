@@ -823,6 +823,9 @@ fn query_now(file: &std::sync::Arc<remote::Remote>, columns: &[String], req: &Re
         return Err(DataError::Format(format!("GeoParquet: {why}")));
     }
     let batch = src.read(req)?;
+    if let Some(why) = src.curved(&batch.features) {
+        return Err(DataError::Format(format!("GeoParquet: {why}")));
+    }
     Ok((src.info().fields.clone(), batch))
 }
 

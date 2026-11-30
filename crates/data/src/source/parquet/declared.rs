@@ -44,6 +44,9 @@ pub(super) struct Column {
     pub reproject: Reproject,
     /// What was assumed, dropped or left unused. The columns left out aren't among them.
     pub notes: Notes,
+    /// A `bbox` struct that nothing declares is this column's: the metadata names the column, or
+    /// it has a usual name and no other is before it, or it is the only geometry column.
+    pub plain_bbox: bool,
     /// The file says that its coordinate system is unknown ([`unknown_note`]).
     pub unknown_crs: bool,
 }
@@ -68,9 +71,14 @@ impl Column {
             })
             .collect();
         let binary = |i: usize| schema.column(i).physical_type() == Physical::BYTE_ARRAY;
-        let (leaf, name) = match geo.as_ref().and_then(|g| g.get("primary_column")).and_then(Value::as_str) {
+        let (leaf, name, plain_bbox) = match geo.as_ref().and_then(|g| g.get("primary_column")).and_then(Value::as_str) {
             Some(primary) => {
-                columns.iter().copied().find(|(_, c)| *c == primary).ok_or_else(|| DataError::Format(format!("no column '{primary}'")))?
+                let (leaf, name) = columns
+                    .iter()
+                    .copied()
+                    .find(|(_, c)| *c == primary)
+                    .ok_or_else(|| DataError::Format(format!("no column '{primary}'")))?;
+                (leaf, name, true)
             }
             None => {
                 let natives: Vec<(usize, &str)> =
@@ -87,12 +95,14 @@ impl Column {
                         clip(found.1)
                     ));
                 }
-                found
+                let plain_bbox = usual(&named).map_or(natives.len() == 1, |usual| usual == found);
+                (found.0, found.1, plain_bbox)
             }
         };
         let native = native(schema.column(leaf).logical_type_ref());
         let name = name.to_string();
-        let mut column = Column { name, leaf, geo, native, reproject: Reproject { crs: Crs::LonLat, t: None }, notes, unknown_crs: false };
+        let mut column =
+            Column { name, leaf, geo, native, reproject: Reproject { crs: Crs::LonLat, t: None }, notes, plain_bbox, unknown_crs: false };
         let encoding = column.meta().and_then(|c| c.get("encoding")).and_then(Value::as_str).unwrap_or("WKB");
         if !encoding.eq_ignore_ascii_case("wkb") {
             return Err(DataError::Unsupported(format!("GeoParquet geometry encoding '{}' (only WKB is read)", clip(encoding))));
@@ -155,6 +165,7 @@ impl Column {
         let Some(native) = &self.native else { return geo.unwrap_or(Said::Default) };
         let native = Said::native(native.crs.as_deref(), md);
         let Some(geo) = geo else { return native };
+        // A type that only names a system leaves its definition to the metadata.
         let only_named = match &native {
             Said::Unresolved(_) => true,
             Said::System(v) => v.as_object().is_some_and(|o| o.len() == 1),
@@ -164,7 +175,7 @@ impl Column {
             let from_geo = native.usable().is_none() && (only_named || geo.usable().is_some());
             return if from_geo { geo } else { native };
         }
-        if matches!((&native, &geo), (Said::Unresolved(_), Said::System(_))) {
+        if matches!((&native, &geo), (Said::Unresolved(_), Said::System(_) | Said::Unknown)) {
             self.notes.push(format!(
                 "its geometry column's type gives the coordinate system {}, which RustGIS can't read, and its 'geo' metadata {}: the metadata's is used",
                 native.name(),
@@ -172,12 +183,13 @@ impl Column {
             ));
             return geo;
         }
-        // A definition without a code can't be told to differ from a code RustGIS doesn't know.
-        if only_named && native.usable().is_none() && geo.identity() == Identity::None {
-            return geo;
-        }
+        let differ = if native.identity() == Identity::None || geo.identity() == Identity::None {
+            "coordinate systems that can't be told to be the same"
+        } else {
+            "different coordinate systems"
+        };
         self.notes.push(format!(
-            "its geometry column's type and its 'geo' metadata give different coordinate systems ({} and {}): the type's is used",
+            "its geometry column's type and its 'geo' metadata give {differ} ({} and {}): the type's is used",
             native.name(),
             geo.name()
         ));
@@ -274,6 +286,8 @@ impl Column {
 pub(super) fn unknown_note(extent: &rustgis_geom::Extent) -> Note {
     let what = if extent.beyond_lonlat() {
         "the file says its coordinate system is unknown, and its coordinates are not longitude/latitude; RustGIS reads them as WGS 84 and they may draw out of place: load the layer and give its system with Define Projection"
+    } else if extent.is_empty() {
+        "the file says its coordinate system is unknown; read as longitude/latitude, though its coordinates couldn't be checked: if they aren't, load the layer and give its system with Define Projection"
     } else {
         "the file says its coordinate system is unknown; read as longitude/latitude"
     };
@@ -441,13 +455,13 @@ fn key<'a>(md: &'a ParquetMetaData, key: &str) -> Option<&'a str> {
 /// Refuses `geo` metadata of a major version RustGIS doesn't know, whose fields may mean
 /// something else. One without a version is read.
 fn check_version(geo: &Value) -> Result<()> {
-    let version = match geo.get("version") {
+    let (version, text) = match geo.get("version") {
         None | Some(Value::Null) => return Ok(()),
-        Some(Value::String(s)) => s.clone(),
-        Some(v) => v.to_string(),
+        Some(Value::String(s)) => (s.clone(), true),
+        Some(v) => (v.to_string(), false),
     };
     let major = version.split('.').next().and_then(|m| m.trim().parse::<u32>().ok());
-    if major.is_some_and(|m| MAJOR_VERSIONS.contains(&m)) {
+    if text && major.is_some_and(|m| MAJOR_VERSIONS.contains(&m)) {
         return Ok(());
     }
     Err(DataError::Unsupported(format!("GeoParquet version {} (versions up to 2.x are read)", clip(&version))))
@@ -634,6 +648,31 @@ mod tests {
         }
     }
 
+    /// An undeclared `bbox` struct belongs to a usual column, not to another one read in its place.
+    #[test]
+    fn a_plain_bbox_is_only_the_columns_it_can_belong_to() {
+        use parquet::file::reader::{FileReader, SerializedFileReader};
+        let native = || geometry(None);
+        for (columns, metadata, plain) in [
+            (vec![("geometry", None)], vec![], true),
+            (vec![("shape", native())], vec![], true),
+            (vec![("a", native()), ("geometry", native())], vec![], true),
+            (vec![("geometry", None), ("shape", native())], vec![], false),
+            (vec![("a", native()), ("b", native())], vec![], false),
+            (vec![("geometry", None), ("shape", native())], vec![geo("1.0.0", json!({}))], true),
+        ] {
+            let reader = SerializedFileReader::new(bytes::Bytes::from(file(&columns, DEGREES, &metadata))).unwrap();
+            assert_eq!(Column::find(reader.metadata()).unwrap().plain_bbox, plain, "{columns:?}");
+        }
+    }
+
+    #[test]
+    fn an_unknown_system_unchecked_says_so() {
+        let note = super::unknown_note(&rustgis_geom::Extent::EMPTY);
+        assert_eq!(note.loss, Some(LossCode::AssumedCrs));
+        assert!(note.contains("couldn't be checked") && note.contains("Define Projection"), "{note:?}");
+    }
+
     #[test]
     fn the_native_type_wins_over_the_metadata_with_a_notice() {
         let crs84 = json!({"type": "GeographicCRS", "name": "WGS 84 longitude-latitude", "id": {"authority": "OGC", "code": "CRS84"}});
@@ -683,6 +722,18 @@ mod tests {
         let s = open(&[("geometry", geometry(Some("projjson:missing")))], DEGREES, &[geo("2.0.0", json!({"crs": no_code}))]);
         let all = notes(&s);
         assert!(all.len() == 2 && all[0].1.contains("the metadata's is used") && all[1].0 == Some(LossCode::AssumedCrs), "{all:?}");
+        // And the metadata's unknown.
+        let s = open(&[("geometry", geometry(Some("projjson:missing")))], UTM, &[geo("2.0.0", json!({"crs": null}))]);
+        let all = notes(&s);
+        assert!(all.len() == 2 && all[0].1.contains("the metadata's is used") && all[1].1.contains("Define Projection"), "{all:?}");
+        // Another body's system isn't taken for the Earth's by a definition that can't be compared.
+        let bytes = file(&[("geometry", geometry(Some("IAU_2015:49910")))], UTM, &[geo("2.0.0", json!({"crs": no_code}))]);
+        assert!(ParquetSource::open_bytes(bytes, "t").err().unwrap().to_string().contains("another body"));
+        // Coordinates that can't be degrees say the way out when their system is assumed.
+        for (at, said) in [(UTM, true), (DEGREES, false)] {
+            let all = notes(&open(&[("geometry", geometry(Some("IGNF:ATI")))], at, &[]));
+            assert!(all.len() == 1 && all[0].0 == Some(LossCode::AssumedCrs) && all[0].1.contains("Define Projection") == said, "{all:?}");
+        }
         // One that names another system, though RustGIS can't use it, doesn't.
         for crs in ["IGNF:ATI", "EPSG:4979999"] {
             let s = open(&[("geometry", geometry(Some(crs)))], DEGREES, &[geo("2.0.0", json!({"crs": utm16()}))]);
@@ -777,6 +828,8 @@ mod tests {
         for version in ["0.1.0", "0.4.0", "1.0.0-beta.1", "1.0.0", "1.1.0", "1.9.0", "2.0.0", "2.3.1", "2.0.0-dev"] {
             assert_eq!(notes(&open(&[("geometry", None)], DEGREES, &[geo(version, json!({}))])), [], "{version}");
         }
+        let number = ("geo", r#"{"version":2.5,"primary_column":"geometry","columns":{"geometry":{"encoding":"WKB"}}}"#.to_string());
+        assert!(ParquetSource::open_bytes(file(&[("geometry", None)], DEGREES, &[number]), "t").is_err());
         for version in ["3.0.0", "10.0.0", "", "two", "-1.0"] {
             let e = ParquetSource::open_bytes(file(&[("geometry", geometry(None))], DEGREES, &[geo(version, json!({}))]), "t").err();
             assert!(e.is_some_and(|e| e.to_string().contains("GeoParquet version")), "{version}");
