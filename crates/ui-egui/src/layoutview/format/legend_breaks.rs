@@ -38,15 +38,15 @@ pub(super) fn break_change(
 /// Why a layer's check can't be ticked, if it can't: a layer left out or the first listed starts
 /// no column of its own, and `breaks` already set can fill the columns a legend has. A ticked one
 /// is never disabled: its break can always come off, which frees Columns and the fits.
-pub(super) fn break_mark(listed: bool, first: bool, on: bool, breaks: usize) -> Option<&'static str> {
+pub(super) fn break_mark(listed: bool, first: bool, on: bool, breaks: usize) -> Option<String> {
     if on {
         None
     } else if !listed {
-        Some(tl!("Not listed in the legend"))
+        Some(tl!("Not listed in the legend").into())
     } else if first {
-        Some(tl!("The first layer starts the first column"))
+        Some(tl!("The first layer starts the first column").into())
     } else if breaks + 1 >= MAX_LEGEND_COLUMNS {
-        Some(tl!("A legend has at most 6 columns"))
+        Some(crate::i18n::fmt("A legend has at most {max} columns", &[("max", &MAX_LEGEND_COLUMNS.to_string())]))
     } else {
         None
     }
@@ -65,6 +65,17 @@ mod tests {
     }
 
     const PLAIN: (usize, LegendFit) = (1, LegendFit::Manual);
+
+    #[test]
+    fn a_check_says_why_it_cant_be_ticked() {
+        let most = MAX_LEGEND_COLUMNS - 1;
+        assert_eq!(break_mark(true, false, false, most - 1), None);
+        let full = format!("A legend has at most {MAX_LEGEND_COLUMNS} columns");
+        assert_eq!(break_mark(true, false, false, most), Some(full));
+        assert_eq!(break_mark(false, false, false, 0).as_deref(), Some("Not listed in the legend"));
+        assert_eq!(break_mark(true, true, false, 0).as_deref(), Some("The first layer starts the first column"));
+        assert_eq!(break_mark(false, true, true, most), None, "a ticked one always comes off");
+    }
 
     #[test]
     fn breaks_go_in_the_order_drawn() {

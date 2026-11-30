@@ -33,7 +33,7 @@ pub(super) struct Mark {
     pub(super) name: String,
     pub(super) hover: &'static str,
     /// Why it can't be changed, shown as its hover then.
-    pub(super) disabled: Option<&'static str>,
+    pub(super) disabled: Option<String>,
 }
 
 /// What the section says and allows. Its texts come translated.
@@ -168,7 +168,8 @@ pub(super) fn checklist(
                                     let (free, mut on) = (m.disabled.is_none(), m.on);
                                     let r = ui.add_enabled(free, egui::Checkbox::new(&mut on, "↵"));
                                     r.widget_info(|| egui::WidgetInfo::selected(egui::Role::CheckBox, free, m.on, &m.name));
-                                    if r.on_hover_text(m.hover).on_disabled_hover_text(m.disabled.unwrap_or_default()).changed() {
+                                    if r.on_hover_text(m.hover).on_disabled_hover_text(m.disabled.as_deref().unwrap_or_default()).changed()
+                                    {
                                         pick = Some(Pick::Mark(i, on));
                                     }
                                 }
