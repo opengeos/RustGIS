@@ -299,7 +299,8 @@ Layouts open as tabs next to the maps; while one is open, its groups lead the Pu
   paper colour to match a coloured page.
 
 - **Map frames**: rectangle, circle and ellipse frames, or polygon and lasso frames drawn on the
-  page. Each frame shows a map of the project at its own centre and scale. Turn on **Pan/Zoom
+  page. The credits of a frame's web tiles are written inside its shape. Each frame shows a map
+  of the project at its own centre and scale. Turn on **Pan/Zoom
   Map** (Map Frames group, or a frame's properties) to drag inside frames to pan their maps and
   turn the wheel to zoom them about the pointer; Esc turns it off. Without it, Shift-drag a frame
   to pan its map. Double-click a frame to match the map view, or set the scale in its properties:
