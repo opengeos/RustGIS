@@ -96,6 +96,21 @@ fn the_columns_asked_for_are_not_used_with_breaks() {
     assert_eq!(columns_of(&three_layers(), &opts, 4), [vec!["a", "b", "x", "y"], vec!["c"]]);
 }
 
+/// Breaks that open no column still set the columns: one, whatever `columns` and the fit say.
+#[test]
+fn breaks_that_open_no_column_leave_one() {
+    for breaks in [names(&["a"]), names(&["z"])] {
+        let opts = LegendOptions { column_breaks: &breaks, hide_other: true, ..opts(true) };
+        assert_eq!(columns_of(&three_layers(), &opts, 4), [vec!["a", "b", "x", "y", "c"]], "{breaks:?}");
+        let map = three_layers();
+        let rows = legend_rows(&map, None, &opts);
+        let room = (500.0, 3.0 * LEGEND_ROW);
+        for fit in [LegendFit::Manual, LegendFit::AdjustColumns, LegendFit::AdjustColumnsAndSize] {
+            assert_eq!(fit_legend(&rows, (4, fit), room, (1e6, 9.0)).columns, 1, "{breaks:?} {fit:?}");
+        }
+    }
+}
+
 /// A name starts one column, at the first layer listed under it, so layers sharing it take no
 /// more of the columns a legend has.
 #[test]

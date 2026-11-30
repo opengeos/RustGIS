@@ -248,7 +248,8 @@ pub(super) enum LegendRow<'a> {
     Sizes(&'a rustgis_map::Layer, Vec<(LegendEntry, nested::Ink)>),
     Picture(std::sync::Arc<rustgis_tiles::cache::Payload>),
     /// Where a column starts at a layer the legend names (#3445): no height, width or ink. With
-    /// one among them, a legend's rows are laid in the columns these open ([`flow`]).
+    /// one among them, a legend's rows are laid in the columns these open ([`flow`]); the first
+    /// row is one whenever the legend names such layers, so breaks that open no column leave one.
     Break,
 }
 
@@ -424,7 +425,8 @@ pub(super) fn flow(m: Measured, columns: usize, limit: f32) -> (Vec<usize>, bool
     let limit = limit + LEGEND_ROW * m.size * 1e-3;
     let rows = m.rows;
     if broken(rows) {
-        let opened = rows.iter().enumerate().filter(|(_, row)| matches!(row, LegendRow::Break));
+        // The one at the first row opens none: the first column starts there anyway.
+        let opened = rows.iter().enumerate().skip(1).filter(|(_, row)| matches!(row, LegendRow::Break));
         let starts: Vec<usize> = std::iter::once(0).chain(opened.map(|(i, _)| i)).collect();
         let fits = m.parts(&starts).all(|part| part.heights.iter().copied().sum::<f32>() <= limit);
         return (starts, fits);
@@ -1174,6 +1176,10 @@ pub(super) fn legend_rows_missing<'a>(
     for start in opened.into_iter().rev() {
         rows.insert(start, LegendRow::Break);
     }
+    // Named layers set the columns even when they open none, which the first row's mark says.
+    if !opts.column_breaks.is_empty() && !rows.is_empty() {
+        rows.insert(0, LegendRow::Break);
+    }
     (rows, missing)
 }
 
@@ -1238,6 +1244,8 @@ pub(super) fn legend_missing(
         }
     };
     let m = Measured::new(&rows, &sides, &sizes);
+    // Broken into columns, those it starts are its columns, whatever it was given.
+    let columns = if broken(&rows) { starts.len() } else { columns };
     let gap = LEGEND_COLUMN_GAP * opts.size;
     let across = across(m, &starts) * ppp;
     let close_up = if across > r.width() { r.width() / across } else { 1.0 };
@@ -1249,7 +1257,7 @@ pub(super) fn legend_missing(
         // The room left of it that holds nothing: none at the box's edge, the gap between columns
         // as drawn after it.
         let lead = if k == 0 { 0.0 } else { gap * ppp * close_up };
-        legend_column(pm, column, part, (columns > 1 || starts.len() > 1, lead), map, &opts, ink, ppp);
+        legend_column(pm, column, part, (columns > 1, lead), map, &opts, ink, ppp);
         x = right + gap * ppp * close_up;
     }
     (missing, fitted)
