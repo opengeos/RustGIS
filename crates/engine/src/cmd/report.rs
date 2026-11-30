@@ -1219,6 +1219,7 @@ fn report_pages_bytes(
             say_report_unfitted(s, &unfitted);
             say_report_charts(s, &charts);
             say_report_clipped(s, &clipped);
+            say_report_tables(s, pages, 1, dpi);
             say_sections_not_drawn(s, pages, 1);
             say_report_pictures(s, pages, 1);
             let png = super::exports::held_to(download, |limit| rustgis_render::png::within(&img, limit))?;
@@ -1257,10 +1258,29 @@ fn report_pages_bytes(
     say_report_charts(s, &charts);
     say_report_clipped(s, &clipped);
     super::layout::pictured_notices(s, &frames_pictured, &pages_pictured);
+    say_report_tables(s, pages, n, dpi);
     say_sections_not_drawn(s, pages, n);
     say_report_pictures(s, pages, n);
     let pdf = super::exports::held_to(download, |limit| rustgis_render::pdf::write_within(&out, &doc.title, limit))?;
     Ok((pdf, pages.len()))
+}
+
+/// Says the tables cut by their boxes (#3416) on the layouts of the first `n` of `pages`, drawn
+/// at `dpi`, one notice a layout, which it names; a layout on several pages is said once.
+fn say_report_tables(s: &mut Session, pages: &[rustgis_render::report::Page], n: usize, dpi: f64) {
+    let mut seen = Vec::new();
+    for page in pages.iter().take(n) {
+        let rustgis_render::report::Page::Layout(li) = page else { continue };
+        if seen.contains(li) {
+            continue;
+        }
+        seen.push(*li);
+        let Some(layout) = s.project.layouts.get(*li) else { continue };
+        let cut = rustgis_render::layout::tables_cut(layout, &s.project.maps, dpi);
+        let Some(note) = rustgis_render::layout::table_cut_notice(&cut) else { continue };
+        let name = crate::project::short_name(&layout.name);
+        s.warn(format!("The report, layout \"{name}\": {note}"));
+    }
 }
 
 /// Says the section lines (#2863) the layouts of the first `n` of `pages` don't draw, as the

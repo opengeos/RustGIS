@@ -79,6 +79,10 @@ pub fn layout_png(s: &mut Session, li: usize, dpi: f64, region: Option<[f64; 4]>
     if let Some(r) = region {
         clipped.retain(|(id, _)| layout.element(*id).is_some_and(|e| rustgis_render::layout::meets(e, r, 0.0)));
     }
+    let mut cut = rustgis_render::layout::tables_cut(&layout, &s.project.maps, dpi);
+    if let Some(r) = region {
+        cut.retain(|t| layout.element(t.id).is_some_and(|e| rustgis_render::layout::meets(e, r, 0.0)));
+    }
     let mut gaps: SectionGaps = rustgis_render::layout::sections_not_drawn(&layout, &s.project.maps).into_iter().map(|g| (g, 1)).collect();
     if let Some(r) = region {
         gaps.retain(|g, _| layout.element(g.frame).is_some_and(|e| rustgis_render::layout::meets(e, r, 0.0)));
@@ -109,6 +113,9 @@ pub fn layout_png(s: &mut Session, li: usize, dpi: f64, region: Option<[f64; 4]>
         s.warn(note);
     }
     say_unfitted_legends(s, &unfitted);
+    if let Some(note) = rustgis_render::layout::table_cut_notice(&cut) {
+        s.warn(note);
+    }
     for note in chart_notice_lines(&layout, &charts) {
         s.warn(note);
     }
@@ -329,6 +336,10 @@ pub(in crate::cmd::layout) fn layout_bytes_inner(
         s.warn(note);
     }
     say_unfitted_legends(s, &unfitted);
+    // A table reads its layer whole, so a series' pages leave the same out: said once.
+    if let Some(note) = rustgis_render::layout::table_cut_notice(&rustgis_render::layout::tables_cut(&saved, &s.project.maps, dpi)) {
+        s.warn(note);
+    }
     for note in chart_notice_lines(&saved, &charts) {
         s.warn(note);
     }
@@ -563,6 +574,7 @@ fn layout_svg(s: &mut Session, li: usize, dpi: f64, download: Option<(crate::cmd
     let note = rustgis_render::layout::clipped_text_notice(layout, &clipped);
     let gaps = rustgis_render::layout::sections_not_drawn(layout, &s.project.maps).into_iter().map(|g| (g, 1)).collect();
     let grey = rustgis_render::layout::pictures_not_drawn(layout);
+    let cut = rustgis_render::layout::table_cut_notice(&rustgis_render::layout::tables_cut(layout, &s.project.maps, dpi));
     let profiles: ProfileNotes = rustgis_render::layout::profiles_not_drawn(layout, &s.project.maps).into_iter().map(|n| (n, 1)).collect();
     let ((drawn, unfitted), charts) = rustgis_render::layout::drawn_charts(|| {
         rustgis_render::layout::unfitted_legends(|| {
@@ -581,6 +593,9 @@ fn layout_svg(s: &mut Session, li: usize, dpi: f64, download: Option<(crate::cmd
         s.warn(note);
     }
     say_unfitted_legends(s, &unfitted);
+    if let Some(note) = cut {
+        s.warn(note);
+    }
     for note in chart_notes {
         s.warn(note);
     }
