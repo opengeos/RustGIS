@@ -5580,6 +5580,14 @@ fn legend_list(app: &mut RustGisApp, ui: &mut Ui, l: &Layer, t: &Tokens) {
             // the values as shown, each once, are what a move sends.
             let kept = matches!(&l.renderer, Renderer::Unique { keep_order: true, .. });
             let listed = listed_values(&l.renderer);
+            // The values the rows drawn show, each once: a value listed twice takes two rows.
+            let drawn_values = match &l.renderer {
+                Renderer::Unique { classes, .. } => {
+                    let shown = order.iter().take(MAX_EXPRESSION_CLASSES).filter_map(|&i| classes.get(i)).map(|(k, _)| k.as_str());
+                    shown.collect::<std::collections::HashSet<_>>().len()
+                }
+                _ => 0,
+            };
             // As many classes as can be drawn from an expression or a QGIS rule style
             // (MAX_EXPRESSION_CLASSES), then Unique Values' `<all other values>`, the legend's
             // last row, whatever their number. A categorized style import can bring more: how
@@ -5645,7 +5653,7 @@ fn legend_list(app: &mut RustGisApp, ui: &mut Ui, l: &Layer, t: &Tokens) {
                             }
                             // Not past the last class drawn, which would move out of sight.
                             if ui
-                                .add_enabled(at + 1 < listed.len().min(MAX_EXPRESSION_CLASSES), egui::Button::new("▼").small())
+                                .add_enabled(at + 1 < drawn_values, egui::Button::new("▼").small())
                                 .on_hover_text(tl!("Move down"))
                                 .clicked()
                             {
@@ -10334,40 +10342,48 @@ pub(crate) mod tests {
         assert_eq!(labels(h.state()), sorted);
     }
 
-    /// Past the list's limit, the last class drawn can't move down out of sight (#3385 review).
+    /// Past the list's limit, the last class drawn can't move down out of sight (#3385 review),
+    /// with a value listed twice among those drawn too (#3410 review).
     #[test]
     fn the_last_class_drawn_does_not_move_out_of_the_list() {
         use egui_kittest::kittest::{NodeT, Queryable};
 
-        let mut app = RustGisApp::with_sample();
-        app.run("layer.symbology", json!({"layer": "Countries", "type": "unique", "field": "continent"})).unwrap();
-        let id = layer(&app, "Countries");
-        let values: Vec<String> = (0..MAX_EXPRESSION_CLASSES + 5).map(|i| format!("v{i:03}")).collect();
-        if let Some(l) = app.session.map_mut().layer_mut(id)
-            && let Renderer::Unique { classes, keep_order, .. } = &mut l.renderer
-        {
-            let symbol = classes[0].1;
-            *classes = values.iter().map(|v| (v.clone(), symbol)).collect();
-            *keep_order = true;
+        let distinct: Vec<String> = (0..MAX_EXPRESSION_CLASSES + 5).map(|i| format!("v{i:03}")).collect();
+        let mut repeated = distinct.clone();
+        repeated.insert(1, distinct[0].clone());
+        for values in [distinct, repeated] {
+            let mut app = RustGisApp::with_sample();
+            app.run("layer.symbology", json!({"layer": "Countries", "type": "unique", "field": "continent"})).unwrap();
+            let id = layer(&app, "Countries");
+            let twice = values.len() - MAX_EXPRESSION_CLASSES - 5;
+            if let Some(l) = app.session.map_mut().layer_mut(id)
+                && let Renderer::Unique { classes, keep_order, .. } = &mut l.renderer
+            {
+                let symbol = classes[0].1;
+                *classes = values.iter().map(|v| (v.clone(), symbol)).collect();
+                *keep_order = true;
+            }
+            let mut fonts = false;
+            let mut h = egui_kittest::Harness::builder().with_size(vec2(600.0, 900.0)).with_max_steps(8).build_ui_state(
+                move |ui, app: &mut RustGisApp| {
+                    if !fonts {
+                        crate::theme::install_fonts(ui.ctx(), &[], None);
+                        fonts = true;
+                        return;
+                    }
+                    let layer = app.session.map().layer(id).unwrap().clone();
+                    egui::ScrollArea::vertical().show(ui, |ui| legend_list(app, ui, &layer, &Tokens::light()));
+                },
+                app,
+            );
+            h.run_steps(2);
+            // A value's repeat is shown but not editable: it has no ▼ of its own.
+            let downs: Vec<bool> = h.query_all_by_label("▼").map(|n| n.accesskit_node().is_disabled()).collect();
+            let drawn = MAX_EXPRESSION_CLASSES - twice;
+            assert_eq!(downs.len(), drawn, "one ▼ on each class drawn ({twice} repeated)");
+            assert!(!downs[drawn - 2]);
+            assert!(downs[drawn - 1], "the last class drawn can't go down ({twice} repeated)");
         }
-        let mut fonts = false;
-        let mut h = egui_kittest::Harness::builder().with_size(vec2(600.0, 900.0)).with_max_steps(8).build_ui_state(
-            move |ui, app: &mut RustGisApp| {
-                if !fonts {
-                    crate::theme::install_fonts(ui.ctx(), &[], None);
-                    fonts = true;
-                    return;
-                }
-                let layer = app.session.map().layer(id).unwrap().clone();
-                egui::ScrollArea::vertical().show(ui, |ui| legend_list(app, ui, &layer, &Tokens::light()));
-            },
-            app,
-        );
-        h.run_steps(2);
-        let downs: Vec<bool> = h.query_all_by_label("▼").map(|n| n.accesskit_node().is_disabled()).collect();
-        assert_eq!(downs.len(), MAX_EXPRESSION_CLASSES, "one ▼ on each class drawn");
-        assert!(!downs[MAX_EXPRESSION_CLASSES - 2]);
-        assert!(downs[MAX_EXPRESSION_CLASSES - 1], "the last class drawn can't go down");
     }
 
     /// A group label typed for the classes ticked stays when one of them moves (#3385 review).
