@@ -3248,7 +3248,7 @@ fn topology_validate(s: &mut Session, p: &Json) -> CmdResult {
     }
     if !skipped.is_empty() {
         s.warn(format!(
-            "Features not checked completely (a coordinate missing or infinite, or, at a pole, a polygon a million turns around), so the result there may be wrong: {}",
+            "Features not checked completely (a coordinate missing or infinite, or, at a pole, a polygon a million turns around), so their results may be wrong: {}",
             skipped.join("; ")
         ));
     }

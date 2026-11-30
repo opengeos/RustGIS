@@ -202,10 +202,11 @@ cargo build --release --target wasm32-unknown-unknown
   with ` › `: `1. Grid and isolines › Variograms` makes a **1. Grid and isolines** group with a
   **Variograms** group in it, up to eight levels counting **Plugins**. A tool with no toolbox sits
   in a group named after the plugin. Groups are sorted by their toolbox text as written in
-  `plugin.json` (with spaces at either end of a level trimmed, never translated), by character code (ASCII capitals come before lowercase letters, and accented or
-  other non-ASCII letters after both), in whatever order the tools come in `plugin.json`; empty
-  levels are skipped. Numbered groups sort as text, so write the numbers with leading zeros
-  (`01.`, `02.`, … `10.`) to keep their order.
+  `plugin.json`, with spaces at either end of a level trimmed and never translated, in whatever
+  order the tools come; empty levels are skipped. The order is by character code: ASCII capitals
+  come before lowercase letters, and accented or other non-ASCII letters after both. Numbered
+  groups sort as text, so write the numbers with leading zeros (`01.`, `02.`, … `10.`) to keep
+  their order.
 - `commands[].icon`: the name of one of RustGIS's own icons (`stats`, `zoom_full`, `bookmark`,
   `buffer`…), or a puzzle piece when it isn't one.
 - `commands[].form` (optional) gives the command a dialog of its own: its ribbon button (tab
