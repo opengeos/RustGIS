@@ -86,8 +86,9 @@ const SMOOTHED_FLOOR: usize = 768 << 20;
 /// mean of the valid heights around it (no data and masked heights left out), the others NaN.
 /// Past [`MAX_SIGMA_CELLS`] cells it smooths the mean heights of square blocks of cells, as the
 /// renderer does, and reads between the blocks' centres. The grid's edges stop the filter, a
-/// whole turn's too. It holds what [`smoothing_bytes`] counts (3 times a `Float32` layer's band at
-/// most, but for a grid a few cells across), then the band, `together` times when that many
+/// whole turn's too. It holds what [`smoothing_bytes`] counts (about 3 times a `Float32` layer's
+/// band for a grid many cells across both ways, up to about 9 times for one a row or a column
+/// wide, whose filter lines are as long as itself), then the band, `together` times when that many
 /// smoothings run at once (a relief's cast shadows and its sky): past what
 /// [`rustgis_data::memory::planned`] gives, it is refused ([`Unlit::TooLarge`]). It looks at `stop`
 /// before it holds anything and at each row and column ([`Unlit::Stopped`]).
@@ -112,11 +113,54 @@ fn line_cells(cols: i64, rows: i64) -> usize {
 }
 
 /// The bytes [`smoothed`] holds for `r` over `metres` while it works: each block's sum and count
-/// (8), the smoothed band (4 a cell), and the filter's line with its two copies (24 a cell of it).
+/// (8), a row of blocks' `f64` sums and whole counts while they are read (16 a block of the row),
+/// the smoothed band (4 a cell), and the filter's line with its two copies (24 a cell of it).
 pub fn smoothing_bytes(r: &Raster, metres: f64) -> usize {
     let (cols, rows, _) = blocks_of(r, metres);
     let cells = r.width as usize * r.height as usize;
-    (8 * (cols * rows) as usize).saturating_add(4 * cells).saturating_add(24 * line_cells(cols, rows))
+    (8 * (cols * rows) as usize).saturating_add(16 * cols as usize).saturating_add(4 * cells).saturating_add(24 * line_cells(cols, rows))
+}
+
+/// Each block's sum of the `height`s of the cells of a `size` grid in it and their count, into
+/// `sums` and `counts`, the blocks `step` cells a side, row by row. Looks at `stopped` at each row.
+fn block_sums(
+    (w, h): (i64, i64),
+    step: i64,
+    height: &impl Fn(i64, i64) -> Option<f32>,
+    stopped: &impl Fn() -> bool,
+    sums: &mut [f32],
+    counts: &mut [f32],
+) -> Result<(), Unlit> {
+    // A row of blocks at a time in `f64` sums and whole counts, so a block of more cells than an
+    // `f32` counts one by one (2²⁴) still sums them all; then kept as `f32`, a relative error of
+    // about 6e-8 in each.
+    let cols = (w + step - 1) / step;
+    let (mut row_sums, mut row_counts) = (Vec::new(), Vec::new());
+    row_sums.try_reserve_exact(cols as usize).map_err(|_| Unlit::NoMemory)?;
+    row_counts.try_reserve_exact(cols as usize).map_err(|_| Unlit::NoMemory)?;
+    for (j, (sums, counts)) in sums.chunks_mut(cols.max(1) as usize).zip(counts.chunks_mut(cols.max(1) as usize)).enumerate() {
+        row_sums.clear();
+        row_counts.clear();
+        row_sums.resize(cols as usize, 0.0f64);
+        row_counts.resize(cols as usize, 0u64);
+        for row in (j as i64 * step..(j as i64 + 1) * step).take_while(|row| *row < h) {
+            if stopped() {
+                return Err(Unlit::Stopped);
+            }
+            for c in 0..w {
+                if let Some(v) = height(c, row) {
+                    let at = (c / step) as usize;
+                    if let (Some(sum), Some(count)) = (row_sums.get_mut(at), row_counts.get_mut(at)) {
+                        (*sum, *count) = (*sum + f64::from(v), *count + 1);
+                    }
+                }
+            }
+        }
+        for (out, (sum, count)) in sums.iter_mut().zip(counts.iter_mut()).zip(row_sums.iter().zip(&row_counts)) {
+            (*out.0, *out.1) = (*sum as f32, *count as f32);
+        }
+    }
+    Ok(())
 }
 
 /// [`smoothed`] within `limit` bytes for `together` smoothings at once.
@@ -159,19 +203,7 @@ fn smoothed_within(
     sums.resize(blocks, 0.0f32);
     counts.resize(blocks, 0.0f32);
     let height = |c: i64, row: i64| r.value(band, c, row).filter(|v| !mask.hides(*v));
-    for row in 0..h {
-        if stopped() {
-            return Err(Unlit::Stopped);
-        }
-        for c in 0..w {
-            if let Some(v) = height(c, row) {
-                let at = ((row / step) * cols + c / step) as usize;
-                if let (Some(sum), Some(count)) = (sums.get_mut(at), counts.get_mut(at)) {
-                    (*sum, *count) = (*sum + v, *count + 1.0);
-                }
-            }
-        }
-    }
+    block_sums((w, h), step, &height, &stopped, &mut sums, &mut counts)?;
     for grid in [&mut sums, &mut counts] {
         for (j, block_row) in grid.chunks_mut(cols as usize).enumerate() {
             if stopped() {
@@ -256,6 +288,18 @@ mod tests {
         }
         let stopped = smoothed(&r, 0, &RasterMask::default(), 10_000.0, &AtomicBool::new(true), 1);
         assert_eq!(stopped.err(), Some(Unlit::Stopped));
+    }
+
+    /// A block of more cells than an `f32` counts one by one (2²⁴) sums and counts them all: an
+    /// even height stays that height (#3448 review: it came out half as high again).
+    #[test]
+    fn a_block_past_two_to_the_twenty_four_cells_keeps_its_mean() {
+        let side = 4100;
+        let (mut sums, mut counts) = (vec![0.0f32], vec![0.0f32]);
+        block_sums((side, side), side, &|_, _| Some(812.5), &|| false, &mut sums, &mut counts).unwrap();
+        let mean = sums[0] / counts[0];
+        assert!((mean - 812.5).abs() < 1e-3, "{mean}");
+        assert_eq!(counts[0], (side * side) as f32);
     }
 
     /// A grid whose smoothing would hold more than the memory planned for it is refused, saying
