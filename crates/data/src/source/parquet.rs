@@ -576,6 +576,17 @@ impl ParquetSource {
             return Err(DataError::Format(format!("GeoParquet: row group {g} has covering columns shorter than its rows")));
         }
         let v = |k: usize, r: usize| cols.get(k).and_then(|c| c.get(r).copied().flatten());
+        // A catalog's reader has no notice that boxes read as longitude/latitude aren't (the
+        // statistics, where there are some, say it as the file opens).
+        if self.exact && self.reproject.t.is_none() {
+            let beyond = |r: usize| match [v(0, r), v(1, r), v(2, r), v(3, r)] {
+                [Some(x0), Some(y0), Some(x1), Some(y1)] => Extent::new(x0, y0, x1, y1).beyond_lonlat(),
+                _ => false,
+            };
+            if (0..n).any(beyond) {
+                return Err(DataError::Format(format!("GeoParquet: row group {g} has coordinates that are not longitude/latitude")));
+            }
+        }
         Ok((0..n)
             .map(|r| {
                 let [Some(min_x), Some(min_y), Some(max_x), Some(max_y)] = [v(0, r), v(1, r), v(2, r), v(3, r)] else {
@@ -2346,7 +2357,7 @@ pub fn read_vectors(file: &Arc<Remote>, extent: &Extent, column: &str, max_group
         }
     }
     if unplaced > 0 {
-        return Err(DataError::Format(format!("GeoParquet: {unplaced} of its points have no place in longitude/latitude")));
+        return Err(DataError::Format(format!("GeoParquet: {unplaced} of its rows have no place in longitude/latitude that can be read")));
     }
     if others > 0 {
         return Err(DataError::Format(format!("GeoParquet: {others} of its geometries aren't single points, which aren't read here")));
@@ -2957,8 +2968,6 @@ mod tests {
         .get_next_page()
     }
 
-    /// A page can't hold more than the column chunk it belongs to says it does, nor more than the
-    /// read allows; a footer without a size leaves the read's limit.
     #[test]
     fn a_group_past_the_cap_is_refused_not_cut() {
         assert_eq!(whole_group(0, 40, 40).unwrap(), 40);
@@ -2967,6 +2976,8 @@ mod tests {
         }
     }
 
+    /// A page can't hold more than the column chunk it belongs to says it does, nor more than the
+    /// read allows; a footer without a size leaves the read's limit.
     #[test]
     fn checked_pages_refuse_a_page_larger_than_its_chunk_or_the_limit() {
         let error = checked(data_page(11, Encoding::PLAIN), Some(10), u64::MAX, false).unwrap_err().to_string();

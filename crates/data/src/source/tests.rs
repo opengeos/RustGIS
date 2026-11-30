@@ -3544,8 +3544,10 @@ fn write_index_and_vectors_with(geo: &str, native: Option<::parquet::basic::Logi
     first(&mut wkbs[0]);
     let bbox_fields: Fields =
         ["xmin", "ymin", "xmax", "ymax"].map(|n| Arc::new(AField::new(n, DataType::Float64, false))).into_iter().collect();
-    let coord =
-        |f: fn(&Coord) -> f64| Arc::new(Float64Array::from(pts.iter().map(|(c, ..)| f(c)).collect::<Vec<_>>())) as arrow_array::ArrayRef;
+    let coord = |f: fn(&Coord) -> f64| {
+        Arc::new(Float64Array::from(pts.iter().map(|(c, ..)| f(c) * if geo.contains("metres") { 1e5 } else { 1.0 }).collect::<Vec<_>>()))
+            as arrow_array::ArrayRef
+    };
     let bbox = StructArray::new(bbox_fields.clone(), vec![coord(|c| c.x), coord(|c| c.y), coord(|c| c.x), coord(|c| c.y)], None);
     let href =
         Arc::new(StringArray::from(pts.iter().map(|p| format!("s3://bucket/{}.tiff", p.1)).collect::<Vec<_>>())) as arrow_array::ArrayRef;
@@ -3575,6 +3577,11 @@ fn write_index_and_vectors_with(geo: &str, native: Option<::parquet::basic::Logi
     ];
     let props = ::parquet::file::properties::WriterProperties::builder()
         .set_max_row_group_row_count(Some(50))
+        .set_statistics_enabled(if geo.contains("no-statistics") {
+            ::parquet::file::properties::EnabledStatistics::None
+        } else {
+            ::parquet::file::properties::EnabledStatistics::Chunk
+        })
         .set_key_value_metadata(Some(vec![::parquet::file::metadata::KeyValue::new("geo".to_string(), geo.to_string())]))
         .build();
     let mut out = Vec::new();
@@ -3711,6 +3718,17 @@ fn vectors_and_index_rows_by_address_keep_to_the_files_system() {
     assert!(refused.contains("1 of its geometries aren't single points"), "{refused}");
     let lost = "https://test.example/lost.parquet";
     let nowhere = |b: &mut Vec<u8>| b[5..13].copy_from_slice(&f64::INFINITY.to_le_bytes());
+    // Boxes in metres with no statistics to say so as the file opens, and the same in degrees.
+    for (writer, refused) in [("no-statistics metres", true), ("no-statistics", false)] {
+        let url = format!("https://test.example/{}.parquet", writer.replace(' ', "-"));
+        let more = format!(r#"{{"id":{{"authority":"EPSG","code":4326}}}},"writer":"{writer}""#);
+        remote::testing::serve(&url, write_index_and_vectors(&geo(&more), None));
+        let read = query_url_blocking(&url, vec![], Request { extent: Some(far), limit: 1000, own: None });
+        match refused {
+            true => assert!(read.unwrap_err().to_string().contains("not longitude/latitude")),
+            false => assert_eq!(read.unwrap().1.features.len(), in_box(&far)),
+        }
+    }
     // A box beyond degrees in a file that says it is in degrees.
     let metres = "https://test.example/metres.parquet";
     let bounded = geo(r#"{"id":{"authority":"EPSG","code":4326}},"bbox":[222146,3893937,222147,3893938]"#);
@@ -3724,13 +3742,13 @@ fn vectors_and_index_rows_by_address_keep_to_the_files_system() {
     let beyond = |b: &mut Vec<u8>| b[5..13].copy_from_slice(&500_000f64.to_le_bytes());
     remote::testing::serve(east, write_index_and_vectors_with(&wgs84, None, beyond));
     let refused = vectors_url_blocking(east, far, "embedding".into(), (100, 10_000)).err().unwrap().to_string();
-    assert!(refused.contains("1 of its points have no place"), "{refused}");
+    assert!(refused.contains("1 of its rows have no place"), "{refused}");
     let refused = vectors_url_blocking(polar, far, "embedding".into(), (100, 10_000)).err().unwrap().to_string();
-    assert!(refused.contains("1 of its points have no place"), "{refused}");
+    assert!(refused.contains("1 of its rows have no place"), "{refused}");
     let utm = geo(r#"{"id":{"authority":"EPSG","code":32616}}"#);
     remote::testing::serve(lost, write_index_and_vectors_with(&utm, None, nowhere));
     let refused = vectors_url_blocking(lost, far, "embedding".into(), (100, 10_000)).err().unwrap().to_string();
-    assert!(refused.contains("1 of its points have no place"), "{refused}");
+    assert!(refused.contains("1 of its rows have no place"), "{refused}");
     let refused = vectors_url_blocking(unknown, far, "embedding".into(), (100, 10_000)).err().unwrap().to_string();
     assert!(refused.contains("coordinate system is unknown"), "{refused}");
     let refused = query_url_blocking(unknown, vec![], Request { extent: Some(far), limit: 10, own: None }).unwrap_err().to_string();
