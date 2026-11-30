@@ -98,6 +98,9 @@ fn one_row_requires_its_capability_wherever_it_is_saved() {
     let again: Project = serde_json::from_str(&text).unwrap();
     assert_eq!(serde_json::to_string(&again).unwrap(), text);
     let rowed = serde_json::to_string(&s.project.layouts[0]).unwrap();
+    // A project as a hand writes it, with no header of its own to carry the capability.
+    let mut headerless = serde_json::to_value(&s.project).unwrap();
+    headerless.as_object_mut().unwrap().remove("requires");
     let requires = |id: &str, params: Value| {
         let mut p = Project::default();
         p.tasks.push(
@@ -113,6 +116,8 @@ fn one_row_requires_its_capability_wherever_it_is_saved() {
         ("layout.import", json!({"text": rowed}), true),
         ("layout.import", json!({"text": plain}), false),
         ("report.existingTemplate", json!({"text": rowed}), true),
+        ("project.openText", json!({"text": headerless.to_string()}), true),
+        ("project.openText", json!({"text": serde_json::to_string(&Project::default()).unwrap()}), false),
         ("script.run", json!({"script": format!("layout.update {}", json!({"element": 3, "oneRow": true}))}), true),
     ] {
         assert_eq!(requires(id, params.clone()), required, "{id} {params}");

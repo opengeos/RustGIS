@@ -427,9 +427,9 @@ requires it as well, and a layout file (`.rgislayout`) with one lists it in its 
 Projects with a legend in one row (`one_row` on a legend element) require
 `layout-legend-one-row`, so an older reader refuses them instead of drawing its rows in one column
 and saving the legend again without its row. Saved `layout.addElement` and `layout.update` commands
-whose `oneRow` is `true` require it too; `false` and `null` need nothing. A saved `layout.import` or
-`report.existingTemplate` carrying such a legend requires it as well, and a layout file
-(`.rgislayout`) with one lists it in its header.
+whose `oneRow` is `true` require it too; `false` and `null` need nothing. A saved `layout.import`,
+`report.existingTemplate` or `project.openText` carrying such a legend requires it as well, and a
+layout file (`.rgislayout`) with one lists it in its header.
 
 Projects with a layout picture that remembers the file it was read from (`source` on a picture
 element) require `layout-picture-source`, so an older reader refuses them instead of drawing the

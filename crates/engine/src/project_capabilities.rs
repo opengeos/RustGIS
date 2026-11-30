@@ -700,9 +700,19 @@ fn command_uses_legend_one_row(id: &str, params: &Value) -> bool {
     match id {
         "layout.addElement" | "layout.update" => matches!(crate::cmd::layout::legend_one_row_param(params), Ok(Some(true))),
         "layout.import" | "report.existingTemplate" => imported_layout_uses(params, &["\"one_row\""], legend_in_one_row),
+        // It opens its `text` only, whatever else the step holds.
+        "project.openText" => params.get("text").and_then(Value::as_str).is_some_and(text_lays_a_legend_in_one_row),
         "script.run" => params.get("script").and_then(Value::as_str).is_some_and(|s| script_uses(s, command_uses_legend_one_row)),
         _ => false,
     }
+}
+
+/// Whether a project's saved text requires `layout-legend-one-row`, as one saved would: its
+/// layouts', its steps' and its notebooks'. Parsed only when the text names the key, either way it
+/// is written, may hide it ([`may_hide_a_key`]), or holds a step's base64 `data` ([`names_data`]).
+fn text_lays_a_legend_in_one_row(text: &str) -> bool {
+    (["one_row", "oneRow"].iter().any(|key| text.contains(key)) || may_hide_a_key(text) || names_data(text))
+        && Project::from_json(text).is_ok_and(|p| p.required_capabilities().contains(&"layout-legend-one-row"))
 }
 
 /// Whether a layout element is a legend in one row.
