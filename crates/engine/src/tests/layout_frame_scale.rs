@@ -100,3 +100,34 @@ fn an_inset_locator_stops_at_the_views_coarsest_zoom_and_holds_the_frame() {
         }
     }
 }
+
+/// Where the legend's room moves or zooms out the map frame, the inset follows it: centred on it
+/// and holding all it shows.
+#[test]
+fn an_inset_locator_follows_a_frame_moved_for_the_legend() {
+    let dir = std::env::temp_dir().join(format!("rustgis-inset-moved-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("a_layer_name.geojson");
+    let data = json!({"type": "FeatureCollection", "features": [{"type": "Feature", "properties": {}, "geometry":
+        {"type": "Polygon", "coordinates": [[[0.0, 0.0], [15.0, 0.0], [15.0, 10.0], [0.0, 10.0], [0.0, 0.0]]]}}]});
+    std::fs::write(&path, data.to_string()).unwrap();
+    // A legend long enough to move the map aside, then one that has it drawn at a smaller scale.
+    for (layers, extent, said) in [(30, [0.0, 0.0, 15.0, 10.0], "the map is moved"), (12, [5.0, 4.0, 8.7, 6.0], "the map is drawn at 1:")] {
+        let mut s = Session::new(Project::default());
+        for _ in 0..layers {
+            s.run("layer.addData", &json!({"path": path.display().to_string()})).unwrap();
+        }
+        let p = json!({"profile": "a4-landscape", "extent": extent, "author": "", "locator": "inset"});
+        let r = s.run("layout.publication", &p).unwrap();
+        assert!(r["warnings"].to_string().contains(said), "{said}: {}", r["warnings"]);
+        let l = s.project.layouts.last().unwrap();
+        let centre = |name: &str| match l.elements.iter().find(|e| e.name == name).map(|e| &e.kind) {
+            Some(ElementKind::MapFrame { center, .. }) => *center,
+            _ => panic!("{said}: no {name}"),
+        };
+        assert_eq!(centre("Locator"), centre("Map Frame"), "{said}");
+        let ([w, e, so, n], [iw, ie, iso, inorth]) = (shown(&s, "Map Frame"), shown(&s, "Locator"));
+        assert!(iw <= w && ie >= e && iso <= so && inorth >= n, "{said}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}

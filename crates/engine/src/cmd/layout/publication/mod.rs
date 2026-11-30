@@ -1257,9 +1257,8 @@ pub(in crate::cmd::layout) fn publication(s: &mut Session, p: &Value) -> CmdResu
         }
     };
     // The inset first: it outlines the area, and the globe after it outlines the inset.
-    let inset_locator = locators
-        .contains(&Locator::Inset)
-        .then(|| (s.map().name.clone(), inset_scale(s.map(), center, scale, (fw, fh), side), FrameShape::Rectangle, center));
+    // The inset's centre and scale here are the frame's: its own are worked out as it is added.
+    let inset_locator = locators.contains(&Locator::Inset).then(|| (s.map().name.clone(), scale, FrameShape::Rectangle, center));
     let locator_maps: Vec<_> = [(Locator::Inset, inset_locator), (Locator::Globe, globe_locator)]
         .into_iter()
         .filter_map(|(kind, frame)| frame.map(|frame| (kind, frame)))
@@ -1942,13 +1941,19 @@ pub(in crate::cmd::layout) fn publication(s: &mut Session, p: &Value) -> CmdResu
                 Locator::Inset => "Locator Inset",
                 Locator::Globe => "Locator Globe",
             };
+            // The inset follows the map frame as placed: the legend's room may have moved or
+            // zoomed it out (#3362).
+            let (locator_center, locator_scale) = match kind {
+                Locator::Inset => (center, inset_scale(s.map(), center, scale, (fw, fh), side)),
+                Locator::Globe => (*locator_center, *locator_scale),
+            };
             target = l.add(
                 name,
                 (r.0 + slot as f64 * (side + locator_gap), r.1, side, r.3),
                 ElementKind::MapFrame {
                     map: map.clone(),
-                    center: *locator_center,
-                    scale: *locator_scale,
+                    center: locator_center,
+                    scale: locator_scale,
                     shape: shape.clone(),
                     grid: None,
                     sections: Vec::new(),
