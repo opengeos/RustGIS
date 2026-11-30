@@ -8243,13 +8243,6 @@ fn a_generalisation_out_of_range_in_a_file_is_set_within_it_and_said() {
         Some(RasterRenderer::ShadedRelief { generalize, .. }) => *generalize,
         other => panic!("{other:?}"),
     };
-    let set = |p: &mut Project, i: usize, metres: f64| {
-        if let Some(RasterRenderer::ShadedRelief { generalize, .. }) =
-            p.maps[0].layers.get_mut(i).and_then(|l| l.raster.as_mut()).map(|r| &mut r.style.renderer)
-        {
-            *generalize = metres;
-        }
-    };
     let mut p = Project::from_json(text).unwrap();
     let mut second = p.maps[0].layers[0].clone();
     (second.id, second.name) = (2, "dem2".into());
@@ -8259,9 +8252,8 @@ fn a_generalisation_out_of_range_in_a_file_is_set_within_it_and_said() {
     let mut quiet = Session::new(Project::default());
     crate::cmd::project::reset_to(&mut quiet, p.clone());
     assert!(said(&quiet).is_empty(), "{:?}", said(&quiet));
-    // Opened: past 10 km and below 0.
-    set(&mut p, 0, 1e20);
-    set(&mut p, 1, -5.0);
+    // Opened from a file holding 1e20 and -5, as written by hand.
+    let p = Project::from_json(include_str!("../../../schema/fixtures/shaded_relief_generalize_out_of_range.rgis")).unwrap();
     let mut s = Session::new(Project::default());
     crate::cmd::project::reset_to(&mut s, p.clone());
     let layers = &s.project.maps[0].layers;
