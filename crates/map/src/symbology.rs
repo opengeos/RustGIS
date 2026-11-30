@@ -6001,40 +6001,47 @@ mod tests {
         assert_eq!(more, fresh, "another number of classes starts fresh");
     }
 
+    /// Polygon Unique Values classes coloured by the Ember scheme, as `Renderer::unique` makes them.
+    fn ember(keys: &[&str]) -> Renderer {
+        let g = GeometryType::Polygon;
+        let base = Symbol::default_for(g, 0);
+        let n = keys.len();
+        let classes: Vec<(&str, Symbol)> = keys.iter().enumerate().map(|(k, v)| (*v, base.with_fill(Ramp::Ember.pick(k, n), g))).collect();
+        unique(&classes, base.with_fill(OTHER_FILL, g), Ramp::Ember)
+    }
+
     /// A group made by `group_classes` stays one when the layer is classified again and a new
     /// value moves the classes' places: its classes share the new symbol of the first (#3378).
     #[test]
     fn a_group_stays_one_when_classified_again() {
         let g = GeometryType::Polygon;
-        let base = Symbol::default_for(g, 0);
-        let ramped = |keys: &[&str]| {
-            let n = keys.len();
-            let classes: Vec<(&str, Symbol)> =
-                keys.iter().enumerate().map(|(k, v)| (*v, base.with_fill(Ramp::Ember.pick(k, n), g))).collect();
-            unique(&classes, base.with_fill(OTHER_FILL, g), Ramp::Ember)
-        };
         let symbol = |r: &Renderer, v: &str| {
             let Renderer::Unique { classes, .. } = r else { panic!("unique renderer expected") };
             classes.iter().find(|(k, _)| k == v).map(|(_, s)| *s).unwrap()
         };
-        let mut old = ramped(&["a", "b", "c"]);
+        let mut old = ember(&["a", "b", "c"]);
         group(&mut old, &["b", "c"], None).unwrap();
-        let fresh = ramped(&["a", "aa", "b", "c"]);
+        let fresh = ember(&["a", "aa", "b", "c"]);
         let mut again = fresh.clone();
         again.carry_edits_from(&old, g);
         assert_eq!(symbol(&again, "b"), symbol(&fresh, "b"), "b takes the scheme's colour at its new place");
         assert_eq!(symbol(&again, "c"), symbol(&again, "b"), "c stays with b");
         assert_eq!(rows(again.legend()), named(&["a", "aa", "b, c", OTHER_VALUES]));
-        // A class with only its own label edited is no group: it keeps the colour of its place.
-        let mut old = ramped(&["a", "b", "c"]);
+    }
+
+    /// A class with only its own label edited is no group: classified again after a new value
+    /// moved the places, it keeps the scheme's colour of its place and its label (#3378).
+    #[test]
+    fn a_class_with_only_its_label_edited_keeps_its_colour() {
+        let g = GeometryType::Polygon;
+        let mut old = ember(&["a", "b", "c"]);
         let style = ClassStyle { label: Some("Bee".into()), ..Default::default() };
         old.set_class_style(&ClassRef::Value("b".into()), &style, g).unwrap();
+        let fresh = ember(&["a", "aa", "b", "c"]);
         let mut again = fresh.clone();
         again.carry_edits_from(&old, g);
-        assert_eq!(
-            again.class_entries().iter().map(|e| e.symbol).collect::<Vec<_>>(),
-            fresh.class_entries().iter().map(|e| e.symbol).collect::<Vec<_>>()
-        );
+        let symbols = |r: &Renderer| r.class_entries().iter().map(|e| e.symbol).collect::<Vec<_>>();
+        assert_eq!(symbols(&again), symbols(&fresh));
         assert_eq!(labels_of(&again), ["a", "aa", "Bee", "c", OTHER_VALUES]);
     }
 
