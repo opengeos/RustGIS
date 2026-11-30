@@ -566,7 +566,7 @@ mod tests {
             (Some("ESRI:102033"), Coord::new(0.0, 0.0), 0),
         ] {
             for name in ["geometry", "shape"] {
-                let s = open(&[(name, geometry(crs))], at, &[key.clone()]);
+                let s = open(&[(name, geometry(crs))], at, std::slice::from_ref(&key));
                 let expected = if epsg == 0 { crate::raster::crs::esri_crs(102033).unwrap() } else { Crs::from_epsg(epsg).unwrap() };
                 assert_eq!(s.coord_crs(), expected, "{crs:?}");
                 assert_eq!(s.info().coordinate_system().unwrap_or(Crs::LonLat), expected, "{crs:?}: as the layer keeps it");
