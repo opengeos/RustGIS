@@ -548,7 +548,8 @@ impl Ord for Sorted<'_> {
                 (Value::Text(a), Value::Text(b)) => match (&self.lowered, &other.lowered) {
                     (Some(x), Some(y)) => x.cmp(y),
                     (None, Some(y)) => lowered(a).cmp(y.chars()),
-                    _ => lowered(a).cmp(lowered(b)),
+                    (Some(x), None) => x.chars().cmp(lowered(b)),
+                    (None, None) => lowered(a).cmp(lowered(b)),
                 }
                 .then_with(|| a.cmp(b)),
                 _ => rustgis_data::value::cmp_values(self.value, other.value),
@@ -977,7 +978,8 @@ impl ElementKind {
     /// bar not yet cut to its limit (every feature with a number, ungrouped), about the label
     /// field's own text twice over.
     ///
-    /// It looks at Cancel every few thousand features, and a cancelled read is no data.
+    /// It looks at Cancel every few thousand features, and a cancelled read is no data. Ordering
+    /// the bars once they are read is one step, without a look.
     ///
     /// It reads no colours ([`ChartData::colors`] stays empty): [`ElementKind::chart_data_of`] reads
     /// them from the layer for a chart coloured by classes.

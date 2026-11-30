@@ -2420,7 +2420,7 @@ fn ten_thousand() -> crate::Layer {
     let fields = vec![Field::new("n", FieldType::Integer), Field::new("t", FieldType::Text)];
     let mut ds = Dataset::new("t", rustgis_data::GeometryType::Point, fields);
     for i in 0..10_000_i64 {
-        ds.push(None, vec![Value::Int(i), Value::Text(format!("group {}", i % 7).into())]);
+        ds.push(None, vec![Value::Int(i), Value::Text(format!("group {}", i % 7))]);
     }
     crate::Layer::new(1, ds)
 }
