@@ -569,15 +569,25 @@ fn clip(v: &Value, chars: usize, items: usize, depth: usize) -> Value {
             Value::Array(out)
         }
         Value::Object(o) if depth < 8 => {
-            // Two keys alike in their first 200 characters: the first stays. A key cut short may
-            // hide a secret's name past the cut (redaction reads the names after this): its value
-            // goes.
+            // Two keys alike in their first 200 characters: the first stays, and how many were left
+            // out is said. A key cut short may hide a secret's name past the cut (redaction reads
+            // the names after this): its value goes.
             let mut out = serde_json::Map::new();
+            let mut alike = 0usize;
             for (k, x) in o {
-                let value = || {
-                    if k.chars().nth(200).is_some() { Value::String("…".into()) } else { clip(x, chars, items, depth + 1) }
-                };
-                out.entry(k.chars().take(200).collect::<String>()).or_insert_with(value);
+                let key: String = k.chars().take(200).collect();
+                if out.contains_key(&key) {
+                    alike = alike.saturating_add(1);
+                    continue;
+                }
+                let value = if k.chars().nth(200).is_some() { Value::String("…".into()) } else { clip(x, chars, items, depth + 1) };
+                out.insert(key, value);
+            }
+            if alike > 0 {
+                out.insert(
+                    "…".into(),
+                    Value::String(format!("{alike} field(s) left out: their names were alike in their first 200 characters")),
+                );
             }
             Value::Object(out)
         }

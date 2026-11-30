@@ -1384,6 +1384,18 @@ fn project_repair_reloads_an_anonymous_raster_anonymously() {
     assert_eq!(urls, [format!("rustgis-anonymous:{address}")], "the reload was not anonymous");
 }
 
+/// Two field names alike in their first 200 characters, cut to them for the log, keep the first
+/// and say how many were left out, not dropping one without a word.
+#[test]
+fn project_log_says_fields_left_out_whose_names_are_alike_once_cut() {
+    let stem = "f".repeat(200);
+    let logged = crate::log_params(&json!({ format!("{stem}a"): 1, format!("{stem}b"): 2, "short": 3 })).into_log_value().to_string();
+    assert!(logged.contains("1 field(s) left out"), "{logged}");
+    assert!(logged.contains("\"short\":3"), "{logged}");
+    let clean = crate::log_params(&json!({ "a": 1, "b": 2 })).into_log_value().to_string();
+    assert!(!clean.contains("left out"), "{clean}");
+}
+
 /// An S3 capability wrapper that a long parameter is cut through before it is scrubbed leaks
 /// nothing: cut in its header, the rest is redacted; cut in its address, what is kept is the plain
 /// address's start, whose named query secrets are taken out after.

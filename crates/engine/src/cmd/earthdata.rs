@@ -27,6 +27,10 @@ pub fn commands() -> Vec<C> {
         C::new("earthdata.status", "Earthdata Login Status", "Home › Add › Web Data › NASA Earthaccess", |s, _p| {
             // Only a native user session may restore from the keychain (when saved secrets are
             // enabled) or mutate process-wide expiry state; other scopes get a read-only status.
+            // That status is the session's as it stands. The desktop app reads a remembered
+            // token at launch; on the command line, in Python or over MCP, one not yet read back
+            // shows as not kept and not remembered until the user's own status or a command
+            // reading an Earthdata host (`plan.rs`, `bind`) reads it.
             // Without opt-in, skip expiry cleanup when the token is remembered in the keychain so
             // an unopted session does not delete a keychain entry.
             if s.policy_user() {
@@ -40,7 +44,7 @@ pub fn commands() -> Vec<C> {
             Ok(status())
         }).roles(&[]).effects(crate::policy::Effects::NONE)
         .view()
-        .params("{} — whether a token is kept, its expiry, whether it is remembered on this computer, and whether an expired one was forgotten (give a new one with earthdata.login)"),
+        .params("{} — whether a token is kept, its expiry, whether it is remembered on this computer, and whether an expired one was forgotten (give a new one with earthdata.login); asked by the Assistant, MCP or a plugin, a remembered token not yet read back this session (the app reads it at launch) shows as not kept"),
     ]
 }
 
