@@ -535,9 +535,14 @@ pub(in crate::cmd::layout) fn update(s: &mut Session, p: &Value) -> CmdResult {
     // Given another layer and no fields of it, a table that had chosen some drops them, which is
     // said.
     let moved = checked.as_ref().map(|(to, _)| to);
-    let fields_dropped = new_fields.is_none()
-        && matches!(kind_now, Some(ElementKind::Table { layer, fields, .. })
-            if !fields.is_empty() && moved.is_some_and(|to| !to.eq_ignore_ascii_case(layer)));
+    let fields_dropped = match (s.project.layouts.get(li).and_then(|l| l.element(id)), moved) {
+        (Some(rustgis_map::layout::Element { name, kind: ElementKind::Table { layer, fields, .. }, .. }), Some(to))
+            if new_fields.is_none() && !fields.is_empty() && !to.eq_ignore_ascii_case(layer) =>
+        {
+            Some(format!("Update Element: {name} ({id}) shows every field of {to}: its {} chosen field(s) were {layer}'s", fields.len()))
+        }
+        _ => None,
+    };
     let l = active(s, p)?;
     let e = l.element_mut(id).ok_or_else(|| format!("no element {id}"))?;
     // A text or scale bar with no ink isn't measured: given a colour that shows it, it is told
@@ -845,8 +850,8 @@ pub(in crate::cmd::layout) fn update(s: &mut Session, p: &Value) -> CmdResult {
     if forgotten {
         s.notify(PICTURE_FORGOTTEN, false);
     }
-    if fields_dropped {
-        s.notify(TABLE_FIELDS_DROPPED, false);
+    if let Some(said) = fields_dropped {
+        s.notify(said, false);
     }
     if fit {
         say_legend_fit(s, li, id);
@@ -946,8 +951,6 @@ pub(in crate::cmd::layout) fn update(s: &mut Session, p: &Value) -> CmdResult {
     Ok(Value::Null)
 }
 
-const TABLE_FIELDS_DROPPED: &str = "Update Element: the table shows every field of its new layer; the fields chosen were the other's";
-
 /// The fields a table is given, read against the layer it will show (`checked`'s, which
 /// [`checked_update`] gives whenever fields come); `None` for another element or when none come.
 fn table_update(
@@ -959,7 +962,8 @@ fn table_update(
 ) -> Result<Option<Vec<String>>, String> {
     let Some(l) = s.project.layouts.get(li) else { return Ok(None) };
     let Some(ElementKind::Table { frame, .. }) = l.element(id).map(|e| &e.kind) else { return Ok(None) };
-    let (Some(names), Some((layer, _))) = (table_fields(p)?, checked) else { return Ok(None) };
+    let Some(names) = table_fields(p)? else { return Ok(None) };
+    let Some((layer, _)) = checked else { return Err("fields need the table's layer".into()) };
     Ok(Some(table_columns(frame_dataset(s, l, *frame, layer).ok_or("no such layer")?, &names)?))
 }
 

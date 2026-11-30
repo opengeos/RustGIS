@@ -816,6 +816,10 @@ fn a_table_draws_its_fields_at_its_size_headed_or_not() {
     let mut without = ds.clone();
     without.fields[0].name = "unrelated".into();
     assert_eq!(other, draw(&without, &["n", "NAME"], 8.0, true), "dashes, as with no such field");
+    // A field of that very name, added since, is the column's again, as a chart's field is.
+    let mut again = ds.clone();
+    again.fields[0].name = "NAME".into();
+    assert_ne!(other, draw(&again, &["n", "NAME"], 8.0, true));
     // Rows are 17.024 high: seven fit 120 with a header's among them, and without it all seven
     // are the layer's.
     let bare = draw(&ds, &["n"], 8.0, false);

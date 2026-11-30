@@ -851,7 +851,8 @@ Layouts open as tabs next to the maps; while one is open, its groups lead the Pu
   `"fields"` picks which and their order, from a command:
   `layout.update={"element":6,"fields":["NAME","POP"],"textSize":10,"header":false}`. `"fields":[]`
   shows every field again, and another layer without fields of its own does too. A field removed or
-  renamed afterwards keeps its column, headed by that name over a dash in every row.
+  renamed afterwards keeps its column, headed by that name over a dash in every row, until the
+  layer has a field of exactly that name again, which the column then shows.
 - **Chart frame**: a bar chart of a layer of the frame's map. Its properties pick the **Layer**
   and the numeric **Field**, and by default draw a bar per feature, the largest first, each
   labelled by the **Label** field. **Group by** a field draws a bar per value of that field
