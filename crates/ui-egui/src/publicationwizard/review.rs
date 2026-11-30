@@ -200,14 +200,19 @@ fn refused(e: &std::io::Error) -> Shown {
     Shown::Drawn(Err(crate::thread_refused(e)))
 }
 
+/// Drops the preview, its drawing told to stop, once what it was drawn from changes: asked each
+/// frame whatever the step, so a choice changed elsewhere stops a drawing then.
+pub(super) fn drop_stale_preview(s: &Session, d: &mut Draft) {
+    if d.preview.as_ref().is_some_and(|p| p.key != Key::now(s, d)) {
+        d.preview = d.preview.take().and_then(Preview::stopped);
+    }
+}
+
 /// The Preview button, and under it the sheet it last drew, as wide as the step, with what Create
 /// would warn of; a refusal in its place. While it draws, a spinner and Cancel. Returns the text
 /// of a bug caught in a drawing that just ended, for Messages.
 fn preview_part(ui: &mut egui::Ui, s: &Session, d: &mut Draft, off_frame: bool) -> Option<String> {
     let mut bug = None;
-    if d.preview.as_ref().is_some_and(|p| p.key != Key::now(s, d)) {
-        d.preview = d.preview.take().and_then(Preview::stopped);
-    }
     if let Some(preview) = &mut d.preview
         && let Shown::Drawing(drawing) | Shown::Stopping(drawing) = &preview.shown
     {
@@ -767,6 +772,17 @@ mod tests {
         let e = std::io::Error::other("no threads left");
         let Shown::Drawn(Err(said)) = refused(&e) else { panic!("a refusal") };
         assert_eq!(said, "The system refused a thread to do this on (no threads left); try again");
+    }
+
+    #[test]
+    fn a_choice_changed_on_another_step_stops_the_drawing_there() {
+        let (mut h, _send, stops) = held();
+        click(&mut h, "Back");
+        assert!(!stops.told(), "another step alone changes nothing");
+        let d = h.state_mut().dialogs.publication.as_mut().unwrap();
+        (d.title, d.title_typed) = ("Another".into(), true);
+        h.run_steps(4);
+        assert!(stops.told());
     }
 
     #[test]

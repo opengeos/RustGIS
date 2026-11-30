@@ -17,7 +17,7 @@ use accent::accent_step;
 use arrange::{Arrangement, arrange_step};
 use elements::{Elements, elements_step};
 use map::{Area, Coords, area_extent, map_step};
-use review::{Preview, review_step};
+use review::{Preview, drop_stale_preview, review_step};
 use rustgis_engine::Session;
 use rustgis_engine::cmd::layout::{
     MAX_PUBLICATION_LINES, MAX_PUBLICATION_TEXT, PUBLICATION_HEADINGS, PUBLICATION_PROFILES, publication_default_reference,
@@ -565,6 +565,7 @@ pub fn show(app: &mut RustGisApp, ctx: &egui::Context) {
     if !d.title_typed {
         d.title.clone_from(&app.session.map().name);
     }
+    drop_stale_preview(&app.session, &mut d);
     let t = Tokens::get(ctx);
     let (mut open, mut close, mut create) = (true, false, false);
     // What the map step's conversion of the coordinates lost, said once.
