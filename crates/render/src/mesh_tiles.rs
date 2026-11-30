@@ -154,8 +154,9 @@ pub(crate) struct Tiling<'a> {
     /// as tessellated: [`rustgis_map::camera::Band::depth_per_unit`] times `grow`'s scale.
     pub spread: f64,
     /// How far past the band's ground (map units) a tile on its edge holds features: a pan moves
-    /// the ground, and the tile is taken again while the ground in it stays within that
-    /// ([`MadeTile::cut_for`]). 0 for a flat scene.
+    /// the ground, and the tile is taken again while the ground near it stays within most of that
+    /// ([`MadeTile::cut_for`], [`taken_on`]), the rest a kept scene's pan ([`pan_room`]).
+    /// 0 for a flat scene.
     pub margin: f64,
 }
 
@@ -224,16 +225,19 @@ fn buckets(
     let index = |v: f64| (v / side).floor() as i64;
     let (in_columns, in_rows) = grid(area, side)?;
     // A band draws only its own ground: a tile off it shows nothing there, so it is neither made
-    // nor counted (its cull, the ground's box, is much larger at a steep pitch). Each row's
-    // tiles on it run unbroken, the ground being convex: their columns, by row.
-    let on_ground: Option<Vec<std::ops::RangeInclusive<i64>>> = band.map(|(b, _)| {
+    // nor counted (its cull, the ground's box, is much larger at a steep pitch). The ground is
+    // grown by the share of the margin a kept scene is panned in ([`pan_room`]), so a pan shows
+    // no tile that wasn't made. Each row's tiles on it run unbroken, the ground being convex:
+    // their columns, by row.
+    let on_ground: Option<Vec<std::ops::RangeInclusive<i64>>> = band.map(|(b, margin)| {
+        let h = pan_room(margin);
         in_rows
             .clone()
             .map(|row| {
                 let y = row as f64 * side;
-                match b.ground_across(y, y + side) {
+                match b.ground_across(y - h, y + side + h) {
                     // A tile whose edge meets the ground's touches it.
-                    Some((lo, hi)) => ((lo / side).ceil() as i64).saturating_sub(1)..=index(hi),
+                    Some((lo, hi)) => (((lo - h) / side).ceil() as i64).saturating_sub(1)..=index(hi + h),
                     None => NO_COLUMNS,
                 }
             })
@@ -557,20 +561,33 @@ pub(crate) fn tile_meshes(
     tile_meshes_on(features, area, band, kept, wireframe, ppp, map_per_px, limit, CAPS, None)
 }
 
+/// How far a kept scene of a band is panned before it is made again: a quarter of its `margin`.
+/// The rest is how far the ground may move off an edge tile before it is made again
+/// ([`taken_on`]), so the two together stay within what the tile holds. A tile taken again
+/// saves far more than a scene kept a little longer, a far band's edge tiles holding much of
+/// a layer at a steep pitch.
+pub(crate) fn pan_room(margin: f64) -> f64 {
+    margin / 4.0
+}
+
 /// Whether `kept` holds what a tile of `square` made now for `band` (with its `margin`) would
-/// draw: every feature reaching it, or, made on a band's edge, those reaching that band's ground
-/// grown by the margin, as long as the ground in the tile now lies within that. A pan moves the
-/// ground over an edge tile; what it then holds past the ground the band's depth clipping leaves
-/// out.
+/// draw, also once the scene is panned by up to [`pan_room`]: every feature reaching it, or, made
+/// on a band's edge, those reaching that band's ground grown by the margin, as long as the ground
+/// now near the tile lies within the rest of it. A pan moves the ground over an edge tile;
+/// what it then holds past the ground the band's depth clipping leaves out.
 fn taken_on(kept: &MadeTile, band: Option<&rustgis_map::camera::Band>, square: &Extent, margin: f64) -> bool {
     let (Some(made_for), Some(band)) = (kept.cut_for, band) else { return kept.cut_for.is_none() };
     let then = rustgis_map::camera::Band { ground: made_for, ..*band };
-    // The ground in the tile, a convex polygon: within the ground then, grown by the margin (a
-    // convex shape too), when each of its corners is. A ground meeting the tile only along its
-    // edge or at a corner clips to nothing: the tile is made again, as what reaches that edge
-    // can't be told from the corners.
-    let ground = clip_ring(&band.ground, square);
-    !ground.is_empty() && ground.iter().all(|p| then.ground_touches(&Extent::new(p.x - margin, p.y - margin, p.x + margin, p.y + margin)))
+    // The ground a pan can bring into the tile is the ground now within `pan` of it, a convex
+    // polygon: within the ground then, grown by the rest of the margin (a convex shape too), when
+    // each of its corners is; a pan then keeps it within the whole margin. A ground meeting that
+    // box only along its edge or at a corner clips to nothing: the tile is made again, as what
+    // reaches that edge can't be told from the corners.
+    let pan = pan_room(margin);
+    let rest = margin - pan;
+    let near = Extent::new(square.min_x - pan, square.min_y - pan, square.max_x + pan, square.max_y + pan);
+    let ground = clip_ring(&band.ground, &near);
+    !ground.is_empty() && ground.iter().all(|p| then.ground_touches(&Extent::new(p.x - rest, p.y - rest, p.x + rest, p.y + rest)))
 }
 
 /// [`tile_meshes`] within `caps`, on `threads` threads, or as [`threads_for`] decides.
@@ -942,55 +959,84 @@ mod tests {
     #[test]
     fn a_bands_edge_tile_is_taken_again_only_while_its_ground_lies_within_it() {
         use rustgis_map::camera::{Band, Camera};
+        let square = |x: f64, y: f64, side: f64| {
+            Geometry::Polygon(vec![vec![vec![Coord::new(x, y), Coord::new(x + side, y), Coord::new(x + side, y + side), Coord::new(x, y)]]])
+        };
+        // Small squares all over, a row of them just north of the margin past the ground's north
+        // edge (64.4), and one over the whole area, in every tile.
         let squares: Vec<Geometry> = (0..1600)
-            .map(|i| {
-                let (x, y) = (f64::from(i % 40) * 2.5 + 0.5, f64::from(i / 40) * 2.5 + 0.5);
-                Geometry::Polygon(vec![vec![vec![
-                    Coord::new(x, y),
-                    Coord::new(x + 0.5, y),
-                    Coord::new(x + 0.5, y + 0.5),
-                    Coord::new(x, y),
-                ]]])
-            })
+            .map(|i| square(f64::from(i % 40) * 2.5 + 0.5, f64::from(i / 40) * 2.5 + 0.5, 0.5))
+            .chain((0..44).map(|i| square(6.0 + f64::from(i) * 2.0, 64.45, 0.05)))
+            .chain(std::iter::once(square(0.0, 0.0, 100.0)))
             .collect();
         let s = symbol(rustgis_map::Rgba::rgb(200, 0, 0), 0.0);
         let features: Vec<Feature<'_>> = squares.iter().map(|g| feature(g, s)).collect();
         let area = Extent::new(0.0, 0.0, 100.0, 100.0);
-        // A trapezoid, moved north by `dy`.
-        let band = |dy: f64| Band {
-            camera: Camera::new(Coord::new(50.0, 50.0 + dy), 1.0),
+        // A trapezoid, moved east by `dx` and north by `dy`; its north edge just south of a tile's.
+        let band = |dx: f64, dy: f64| Band {
+            camera: Camera::new(Coord::new(50.0 + dx, 50.0 + dy), 1.0),
             width: 100.0,
             height: 100.0,
             depth: (1.0, 2.0),
             depth_per_unit: 0.0,
-            ground: [Coord::new(5.0, 60.0 + dy), Coord::new(95.0, 60.0 + dy), Coord::new(70.0, 20.0 + dy), Coord::new(30.0, 20.0 + dy)],
+            ground: [
+                Coord::new(5.0 + dx, 63.9 + dy),
+                Coord::new(95.0 + dx, 63.9 + dy),
+                Coord::new(70.0 + dx, 20.0 + dy),
+                Coord::new(30.0 + dx, 20.0 + dy),
+            ],
         };
         let margin = 0.5;
-        let tiles = |b: &Band, kept: &[MadeTile]| {
-            // Tiles of 8 units: 512 pixels at a 64th of a unit a pixel.
+        // Tiles of 8 units: 512 pixels at a 64th of a unit a pixel.
+        let tiles_with = |b: &Band, kept: &[MadeTile], margin: f64| {
             tile_meshes_on(&features, &area, Some((b, margin)), kept, false, 1.0, 1.0 / 64.0, usize::MAX, CAPS, Some(1)).unwrap().unwrap().0
         };
+        let tiles = |b: &Band, kept: &[MadeTile]| tiles_with(b, kept, margin);
         let vertices = |t: &MadeTile| -> std::collections::HashSet<[u32; 2]> {
             match &t.cmd {
                 Some(DrawCmd::Mesh { vertices, .. }) => vertices.iter().map(|v| v.position.map(f32::to_bits)).collect(),
                 _ => Default::default(),
             }
         };
-        let first = tiles(&band(0.0), &[]);
+        let first = tiles(&band(0.0, 0.0), &[]);
         assert!(first.iter().any(|t| t.cut_for.is_some()) && first.iter().any(|t| t.cut_for.is_none()), "edge and whole tiles");
         let ptr = |t: &MadeTile| match &t.cmd {
             Some(DrawCmd::Mesh { vertices, .. }) => Some(Arc::as_ptr(vertices)),
             _ => None,
         };
-        for dy in [0.25, 12.0] {
-            let (taken, afresh) = (tiles(&band(dy), &first), tiles(&band(dy), &[]));
+        for dy in [0.2, 12.0] {
+            let (taken, afresh) = (tiles(&band(0.0, dy), &first), tiles(&band(0.0, dy), &[]));
             assert_eq!(taken.iter().map(|t| t.tile).collect::<Vec<_>>(), afresh.iter().map(|t| t.tile).collect::<Vec<_>>());
-            for (t, a) in taken.iter().zip(&afresh) {
-                assert!(vertices(a).is_subset(&vertices(t)), "moved {dy}: tile {:?} draws all it would afresh", t.tile);
+            // All the ground can show, panned by up to `pan_room`: its tiles made afresh with that
+            // as their margin.
+            for a in &tiles_with(&band(0.0, dy), &[], pan_room(margin)) {
+                let t = taken.iter().find(|t| t.tile == a.tile);
+                assert!(t.is_some_and(|t| vertices(a).is_subset(&vertices(t))), "moved {dy}: tile {:?} draws all it would afresh", a.tile);
             }
             let edge_taken =
                 taken.iter().any(|t| first.iter().any(|f| f.tile == t.tile && f.cut_for.is_some() && ptr(f).is_some() && ptr(f) == ptr(t)));
-            assert!(dy > margin || edge_taken, "moved {dy}, within the margin: an edge tile taken again");
+            assert!(dy > margin - pan_room(margin) || edge_taken, "moved {dy}, within the margin less the pan: an edge tile taken again");
+        }
+        // A scene of tiles made for one ground, or taken for it from those made for another (as
+        // far off it as an edge tile is taken again with the whole margin, not the rest), is panned by
+        // up to `pan_room` before it is made again: whichever way, across the tiles' edges, what
+        // the ground then shows (its tiles made afresh with no margin) is among its tiles, each
+        // drawing no more than its own does.
+        let room = pan_room(margin);
+        for (made, kept) in [(band(0.0, 0.0), &[][..]), (band(0.0, 0.45), &first[..])] {
+            let scene = tiles(&made, kept);
+            let (x, y) = (made.camera.center.x, made.camera.center.y);
+            for (ex, ey) in [(1.0, 0.0), (-1.0, 0.0), (0.0, 1.0), (0.0, -1.0), (0.7, 0.7), (-0.7, 0.7), (0.7, -0.7), (-0.7, -0.7)] {
+                let (dx, dy) = (x - 50.0 + ex * room * 0.99, y - 50.0 + ey * room * 0.99);
+                for a in &tiles_with(&band(dx, dy), &[], 0.0) {
+                    let t = scene.iter().find(|t| t.tile == a.tile);
+                    assert!(
+                        t.is_some_and(|t| vertices(a).is_subset(&vertices(t))),
+                        "panned by ({dx}, {dy}): tile {:?} is in the scene and draws all it would afresh",
+                        a.tile
+                    );
+                }
+            }
         }
     }
 

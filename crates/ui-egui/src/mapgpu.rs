@@ -1310,12 +1310,11 @@ impl SceneBuffers {
                     turn < 0.5
                     && (pitch - t.camera.pitch).abs() < 0.5
                     && (0.7..1.4).contains(&zoom)
-                    // Panned less than a quarter of the view, and within what its bands hold past
-                    // their ground (`BAND_EDGE_MARGIN`): the ground it drew still covers it.
+                    // Panned less than a quarter of the view, and within the room its bands' tiles
+                    // keep for a pan (`band_pan_room`): the ground it drew still covers it.
                     && (cam.center.x - t.camera.center.x).hypot(cam.center.y - t.camera.center.y)
-                        < (0.25 * self.size[0].min(self.size[1]))
-                            .min(rustgis_engine::render::BAND_EDGE_MARGIN * self.size[0].max(self.size[1]))
-                            * t.camera.res
+                        < (0.25 * self.size[0].min(self.size[1]) * t.camera.res)
+                            .min(rustgis_engine::render::band_pan_room(self.size[0], self.size[1], t.camera.res))
                 }
             }
     }

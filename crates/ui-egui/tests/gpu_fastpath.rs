@@ -446,13 +446,15 @@ fn a_tilted_maps_new_scene_is_made_off_the_ui_thread() {
             source: egui::MouseWheelSource::Wheel,
         });
         h.step();
-        // Zoomed in past 0.7 of the scene's resolution, the scene no longer fits the view.
-        if h.state().session.map().camera.res < 0.7 * before.res {
+        // Zoomed in past 0.7 of the scene's resolution, or the centre moved by the zoom at the
+        // pointer past the room its bands keep for a pan, the scene no longer fits the view.
+        if h.state().map.drawing() {
             left = true;
             break;
         }
     }
-    assert!(left, "the wheel zoomed the tilted map in");
+    assert!(left, "the wheel zoomed the tilted map past its scene");
+    assert!(h.state().session.map().camera.res < before.res, "zoomed in");
     let cam = h.state().session.map().camera;
     assert_eq!(h.state().map.full_frame_camera(), before, "the frame that outgrew the scene shows it");
     assert_eq!(h.state().map.scene_camera(), Some(cam), "the scene on screen follows the camera");

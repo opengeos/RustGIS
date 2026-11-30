@@ -535,7 +535,7 @@ mod tests {
                         };
                         Some((
                             (origin.map(f64::to_bits), square.map(|q| q.map(f32::to_bits))),
-                            indices.chunks_exact(3).map(|t| [at(t[0]), at(t[1]), at(t[2])]).collect(),
+                            indices.as_chunks::<3>().0.iter().map(|t| [at(t[0]), at(t[1]), at(t[2])]).collect(),
                         ))
                     }
                     _ => None,

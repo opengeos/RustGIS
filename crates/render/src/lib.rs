@@ -440,13 +440,22 @@ const READ_ALL_OVER: f64 = 0.5;
 pub const GPU_CULL_MARGIN: f64 = 0.5;
 
 /// How far past its ground (a share of the tilted view's longer side, at its centre's scale) a
-/// band's tile on the ground's edge holds features ([`mesh_tiles::Tiling::margin`]): a pan of up
-/// to about that takes the tile again rather than make it. Less than a flat view's
+/// band's tile on the ground's edge holds features ([`mesh_tiles::Tiling::margin`]). A quarter
+/// of it is the room a kept tilted scene is panned in before it is made again
+/// ([`band_pan_room`]), the rest how far the ground may move off an edge tile before it is made
+/// again. Less than a flat view's
 /// [`GPU_CULL_MARGIN`]: at a steep pitch much of a band's tiles lie off its ground, and what an
 /// edge tile holds past it is meshed for nothing. An eighth was quickest at 60–85° on the
-/// benchmark's sheet, its pans a quarter of the view a frame. A kept tilted scene is panned
-/// only within it in the desktop app (`SceneBuffers::fits`), as what lies past it is left out.
+/// benchmark's sheet, its pans a quarter of the view a frame.
 pub const BAND_EDGE_MARGIN: f64 = 0.125;
+
+/// How far (map units) a kept tilted scene of a `width` × `height` view at `res` map units a
+/// point is panned before it is made again: the share of [`BAND_EDGE_MARGIN`] its bands' tiles
+/// keep for a pan (`SceneBuffers::fits`, in the desktop and browser apps), as what lies past it
+/// is left out.
+pub fn band_pan_room(width: f64, height: f64, res: f64) -> f64 {
+    mesh_tiles::pan_room(BAND_EDGE_MARGIN * width.max(height) * res)
+}
 
 /// The map extent a frame drawn for `view` holds features for: the view grown by `margin`
 /// ([`CULL_MARGIN`], or [`GPU_CULL_MARGIN`] for GPU meshes) on every side.
@@ -11899,7 +11908,10 @@ mod tests {
             tiles += 1;
             let e =
                 Extent::new(origin[0] + f64::from(*x0), origin[1] + f64::from(*y0), origin[0] + f64::from(*x1), origin[1] + f64::from(*y1));
-            assert!(bands[i].ground_touches(&e), "band {i}'s tile {e:?} on its ground");
+            // On its ground, or within the room a pan of the kept scene takes past it.
+            let room = band_pan_room(view.width, view.height, view.camera.res);
+            let near = Extent::new(e.min_x - room, e.min_y - room, e.max_x + room, e.max_y + room);
+            assert!(bands[i].ground_touches(&near), "band {i}'s tile {e:?} on its ground");
         }
         assert!(per_band.iter().any(|v| *v > mesh::MAX_LAYER_VERTICES), "a band past one mesh's limit: {per_band:?}");
         assert!(tiles > bands.len(), "in tiles: {tiles}");
