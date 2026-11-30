@@ -8231,6 +8231,64 @@ fn shaded_relief_keeps_its_generalisation() {
     assert!(text.contains(r#""generalize":120.0"#) && text.contains("shaded-relief-generalize"), "{text}");
 }
 
+/// A Shaded Relief's generalisation outside 0 to 10 km in a file (written by hand) is set to the
+/// nearest the command takes, past 10 km to 10 km and below 0 to none, as the project opens, as
+/// maps are imported and as a layer file is added, and said with how many (#3434 review). One
+/// inside the range is left as it is, unsaid.
+#[test]
+fn a_generalisation_out_of_range_in_a_file_is_set_within_it_and_said() {
+    use rustgis_map::RasterRenderer;
+    let text = include_str!("../../../schema/fixtures/shaded_relief_generalize.rgis");
+    let generalize = |l: &rustgis_map::Layer| match l.raster.as_ref().map(|r| &r.style.renderer) {
+        Some(RasterRenderer::ShadedRelief { generalize, .. }) => *generalize,
+        other => panic!("{other:?}"),
+    };
+    let set = |p: &mut Project, i: usize, metres: f64| {
+        if let Some(RasterRenderer::ShadedRelief { generalize, .. }) =
+            p.maps[0].layers.get_mut(i).and_then(|l| l.raster.as_mut()).map(|r| &mut r.style.renderer)
+        {
+            *generalize = metres;
+        }
+    };
+    let mut p = Project::from_json(text).unwrap();
+    let mut second = p.maps[0].layers[0].clone();
+    (second.id, second.name) = (2, "dem2".into());
+    p.maps[0].layers.push(second);
+    let said = |s: &Session| s.notices.iter().map(|n| n.text.clone()).filter(|t| t.contains("generalisation")).collect::<Vec<_>>();
+    // In range, nothing.
+    let mut quiet = Session::new(Project::default());
+    crate::cmd::project::reset_to(&mut quiet, p.clone());
+    assert!(said(&quiet).is_empty(), "{:?}", said(&quiet));
+    // Opened: past 10 km and below 0.
+    set(&mut p, 0, 1e20);
+    set(&mut p, 1, -5.0);
+    let mut s = Session::new(Project::default());
+    crate::cmd::project::reset_to(&mut s, p.clone());
+    let layers = &s.project.maps[0].layers;
+    assert_eq!((generalize(&layers[0]), generalize(&layers[1])), (10_000.0, 0.0));
+    let notes = said(&s);
+    assert!(notes.len() == 1 && notes[0].contains("2 ") && notes[0].contains("dem") && notes[0].contains("dem2"), "{notes:?}");
+    // Imported in a map: said again for that map.
+    let mut map = p.maps[0].clone();
+    map.name = "Imported".into();
+    map.layers.truncate(1);
+    let mark = s.notice_mark();
+    s.run("map.import", &json!({"text": serde_json::to_string(&map).unwrap()})).unwrap();
+    let notes: Vec<String> = s.notices_since(mark).iter().map(|n| n.text.clone()).filter(|t| t.contains("generalisation")).collect();
+    assert_eq!(notes.len(), 1, "{notes:?}");
+    let imported = s.project.maps.iter().find(|m| m.name == "Imported").unwrap();
+    assert_eq!(generalize(&imported.layers[0]), 10_000.0);
+    // A layer file added.
+    let mut layer = p.maps[0].layers[1].clone();
+    layer.name = "dem3".into();
+    let file = String::from_utf8(crate::project::layer_file_bytes(&layer).unwrap()).unwrap();
+    let mark = s.notice_mark();
+    s.run("layer.addLayerFile", &json!({"text": file})).unwrap();
+    let notes: Vec<String> = s.notices_since(mark).iter().map(|n| n.text.clone()).filter(|t| t.contains("generalisation")).collect();
+    assert!(notes.len() == 1 && notes[0].contains("dem3"), "{notes:?}");
+    assert_eq!(s.map().layers.iter().find(|l| l.name == "dem3").map(generalize), Some(0.0));
+}
+
 /// Shaded Relief's rock on steep slopes (#1913): an object turns it on, its missing keys from the
 /// current rock or the defaults; kept when left out; `false` removes it; a `from` not below `to`
 /// or a bad colour is refused; saved with the project only when set.
@@ -35569,6 +35627,30 @@ fn flat_ground_detail_read_in_place_has_no_step_at_the_views_edges() {
         assert_eq!(differ.count(), 0, "{flats}: pixels of the small view drawn otherwise");
     }
     let _ = std::fs::remove_file(&tif);
+}
+
+/// A generalised relief (#3145) whose reach past the view is more than the tiles kept can read at
+/// the level the view needs is read there with as much of its reach as fits, rather than from a
+/// coarser level, and says so by its generalisation, not as a view too large (#3434 review). One
+/// whose reach fits draws as before.
+#[test]
+fn a_generalisation_reaching_past_what_fits_is_cut_at_the_level_needed_and_said() {
+    use rustgis_data::raster::cog::{Example, example_with};
+    let (base, _) = serve_ranges(example_with(&Example { size: 4096, tile: 256, bands: 3, ..Example::default() }));
+    let mut s = Session::new(Project::default());
+    s.run("layer.addUrl", &json!({"url": format!("{base}/scene.tif")})).unwrap();
+    s.map_mut().camera.center = rustgis_geom::lonlat_to_merc(rustgis_geom::Coord::new(10.5, 45.5));
+    s.map_mut().camera.res = 25.0;
+    s.view_size = (768.0, 768.0);
+    let png = std::env::temp_dir().join(format!("rustgis-generalize-cut-{}.png", std::process::id()));
+    let export = |s: &mut Session, metres: f64| {
+        s.run("raster.symbology", &json!({"type": "shadedRelief", "generalize": metres})).unwrap();
+        s.run("share.exportMap", &json!({"path": png.to_string_lossy(), "width": 768, "height": 768}))
+    };
+    assert!(export(&mut s, 1000.0).is_ok());
+    let e = export(&mut s, 10_000.0).unwrap_err().to_string();
+    assert!(e.contains("generalisation") && !e.contains("too large a part"), "{e}");
+    let _ = std::fs::remove_file(&png);
 }
 
 /// A generalised relief (#3145) read in place smooths the cells past the part in view too: a
