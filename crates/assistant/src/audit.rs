@@ -277,34 +277,26 @@ fn scrub_margin() -> usize {
 fn redact(v: Value, depth: usize) -> Value {
     let redact_bounded = |s: &str| {
         if s.len() > MAX_ARGS {
-            // Scrub wrappers and active logins before clipping so a secret crossing MAX_ARGS
-            // cannot leave a recognizable prefix behind. Only as much as the clip keeps, plus
-            // [`scrub_margin`], is scrubbed, so a multi-megabyte argument costs little.
-            // The margin is checked against the logins the scrub itself used: one activated by
-            // another session in between widens it and the head is scrubbed again. A secret cut
-            // at the head's end is left as it is, as the head's last characters (fewer than the
-            // margin): the clip must end at least a margin before the scrubbed head does, or
-            // redactions before it (shorter than what they replace) could pull it into the clip.
-            // Short of that, the head grows and is scrubbed again, at worst the whole text.
+            // Only the first MAX_ARGS characters are kept, so only what starts there is scrubbed
+            // and kept ([`logins::scrub_until`]): a secret that starts there is taken out whole,
+            // as the head scrubbed runs [`scrub_margin`] past it, and nothing after it (a secret
+            // cut at the head's end) can reach what is kept, whatever the redactions before it
+            // do to the length. A login activated in between by another session, longer than
+            // the margin read first, widens it and the head is scrubbed again. Capability
+            // wrappers come out after, from what is kept: one cut at its end can't be read and
+            // is redacted whole. A multi-megabyte argument costs little.
             use rustgis_engine::render::rustgis_tiles::logins;
             let mut margin = scrub_margin();
-            let mut keep = MAX_ARGS.saturating_add(margin);
             let scrubbed = loop {
-                let head: String = s.chars().take(keep).collect();
-                let (scrubbed, longest) = logins::scrub_measured(&rustgis_engine::sources::scrub_s3_wrappers(&head));
-                if longest > margin {
-                    margin = longest;
-                    keep = keep.max(MAX_ARGS.saturating_add(margin));
-                    continue;
+                let head: String = s.chars().take(MAX_ARGS.saturating_add(margin)).collect();
+                let stop = head.char_indices().nth(MAX_ARGS).map_or(head.len(), |(i, _)| i);
+                let (scrubbed, longest) = logins::scrub_until(&head, stop);
+                if longest <= margin {
+                    break rustgis_engine::sources::scrub_s3_wrappers(&scrubbed);
                 }
-                let whole = s.chars().nth(keep).is_none();
-                let short = scrubbed.chars().count() < MAX_ARGS.saturating_add(margin);
-                if whole || !short {
-                    break scrubbed;
-                }
-                keep = keep.saturating_mul(2);
+                margin = longest;
             };
-            let kept = if s.chars().nth(keep).is_some() || scrubbed.chars().nth(MAX_ARGS).is_some() {
+            let kept = if s.chars().nth(MAX_ARGS).is_some() || scrubbed.chars().nth(MAX_ARGS).is_some() {
                 format!("{}… (cut: {} characters in all)", scrubbed.chars().take(MAX_ARGS).collect::<String>(), s.chars().count())
             } else {
                 scrubbed
