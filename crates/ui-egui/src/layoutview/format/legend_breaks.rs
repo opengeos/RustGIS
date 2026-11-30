@@ -35,14 +35,17 @@ pub(super) fn break_change(
     change
 }
 
-/// Why a layer's check can't be changed, if it can't: a layer left out or the first listed starts
-/// no column of its own, and `breaks` already set can fill the columns a legend has.
+/// Why a layer's check can't be ticked, if it can't: a layer left out or the first listed starts
+/// no column of its own, and `breaks` already set can fill the columns a legend has. A ticked one
+/// is never disabled: its break can always come off, which frees Columns and the fits.
 pub(super) fn break_mark(listed: bool, first: bool, on: bool, breaks: usize) -> Option<&'static str> {
-    if !listed {
+    if on {
+        None
+    } else if !listed {
         Some(tl!("Not listed in the legend"))
     } else if first {
         Some(tl!("The first layer starts the first column"))
-    } else if !on && breaks + 1 >= MAX_LEGEND_COLUMNS {
+    } else if breaks + 1 >= MAX_LEGEND_COLUMNS {
         Some(tl!("A legend has at most 6 columns"))
     } else {
         None

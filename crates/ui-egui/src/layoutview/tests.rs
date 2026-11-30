@@ -4365,8 +4365,9 @@ fn a_legends_first_break_takes_its_columns_and_fit_in_one_step() {
     }
 }
 
-/// The checks that can't start a column are disabled: a layer left out, the first listed, and the
-/// rest once five hold a break. A break goes with its layer as it moves, and Reset leaves it.
+/// The unticked checks that can't start a column are disabled: a layer left out, the first listed,
+/// and the rest once five hold a break. A break goes with its layer as it moves, one already set can
+/// always come off, and Reset leaves them.
 #[test]
 fn a_legends_break_checks_are_disabled_where_no_column_can_start() {
     use egui::accesskit::Role;
@@ -4391,10 +4392,21 @@ fn a_legends_break_checks_are_disabled_where_no_column_can_start() {
         h.get_by_label(&format!("Move {} up", drawn[2])).click();
         h.run_steps(3);
     }
-    assert_eq!(break_check(&h, &drawn[2]), (true, true), "first, its break kept");
+    assert_eq!(break_check(&h, &drawn[2]), (true, false), "first, its break kept");
+    // Left out, it keeps its break too, still to be taken off.
+    h.get_by_role_and_label(Role::CheckBox, &drawn[3]).click();
+    h.run_steps(3);
+    assert_eq!(break_check(&h, &drawn[3]), (true, false), "left out, its break kept");
     h.get_by_label("Reset").click();
     h.run_steps(3);
     assert_eq!(legend_breaks(&h, li, legend).0.len(), 5, "Reset leaves the breaks");
+    for _ in 0..2 {
+        h.get_by_label(&format!("Move {} up", drawn[2])).click();
+        h.run_steps(3);
+    }
+    press_break(&mut h, &drawn[2]);
+    assert_eq!(legend_breaks(&h, li, legend).0, drawn[3..7]);
+    assert_eq!(break_check(&h, &drawn[2]), (false, true), "off, the first starts none again");
 }
 
 /// Under a filter, a check keeps the breaks of the rows hidden.
