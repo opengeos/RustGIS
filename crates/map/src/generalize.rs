@@ -78,39 +78,70 @@ pub fn box_passes(line: &mut [f64], radii: [usize; 3], buf: &mut Vec<f64>, tmp: 
     line.copy_from_slice(&buf[reach..reach + line.len()]);
 }
 
-/// The most cells a whole grid is smoothed for when the memory isn't known (12 bytes a cell: 768
-/// MiB).
-const SMOOTHED_FLOOR: usize = 1 << 26;
+/// What a whole grid's smoothing plans for when the memory isn't known: 768 MiB.
+const SMOOTHED_FLOOR: usize = 768 << 20;
 
 /// The heights of `band` of `r` smoothed with a Gaussian of `metres` as a whole grid, for the
 /// traces of cast shadows and the sky: a raster of one band, each valid cell the filter's weighted
 /// mean of the valid heights around it (no data and masked heights left out), the others NaN.
 /// Past [`MAX_SIGMA_CELLS`] cells it smooths the mean heights of square blocks of cells, as the
 /// renderer does, and reads between the blocks' centres. The grid's edges stop the filter, a
-/// whole turn's too. It holds 8 bytes a block and the smoothed band's 4 a cell while it works (3
-/// times a `Float32` layer's band at most), then the band: a grid past what
-/// [`rustgis_data::memory::planned`] gives for that is refused ([`Unlit::TooLarge`]). It looks at
-/// `stop` before it holds anything and at each row and column ([`Unlit::Stopped`]).
-pub fn smoothed(r: &Raster, band: usize, mask: &RasterMask, metres: f64, stop: &AtomicBool) -> Result<Raster, Unlit> {
-    let limit = rustgis_data::memory::planned(SMOOTHED_FLOOR, usize::MAX, 12);
-    smoothed_within(r, band, mask, metres, stop, limit)
+/// whole turn's too. It holds what [`smoothing_bytes`] counts (3 times a `Float32` layer's band at
+/// most, but for a grid a few cells across), then the band, `together` times when that many
+/// smoothings run at once (a relief's cast shadows and its sky): past what
+/// [`rustgis_data::memory::planned`] gives, it is refused ([`Unlit::TooLarge`]). It looks at `stop`
+/// before it holds anything and at each row and column ([`Unlit::Stopped`]).
+pub fn smoothed(r: &Raster, band: usize, mask: &RasterMask, metres: f64, stop: &AtomicBool, together: usize) -> Result<Raster, Unlit> {
+    let limit = rustgis_data::memory::planned(SMOOTHED_FLOOR, usize::MAX, 1);
+    smoothed_within(r, band, mask, metres, stop, limit, together)
 }
 
-/// [`smoothed`] for a grid of at most `limit` cells.
-fn smoothed_within(r: &Raster, band: usize, mask: &RasterMask, metres: f64, stop: &AtomicBool, limit: usize) -> Result<Raster, Unlit> {
+/// The blocks, rows and cells to a block's side of `r` smoothed over `metres`.
+fn blocks_of(r: &Raster, metres: f64) -> (i64, i64, i64) {
+    let (w, h) = (i64::from(r.width), i64::from(r.height));
+    let sy = generalise_sigma(metres, r, (1.0, 1.0), 0.0).1;
+    let sx = |row: f64| generalise_sigma(metres, r, (1.0, 1.0), row).0;
+    let step = block_step(sx(0.0).max(sx(h as f64)).max(sy)).min(w.max(h).max(1));
+    ((w + step - 1) / step, (h + step - 1) / step, step)
+}
+
+/// The cells of the filter's lines: the longest row or column of blocks, with the widest boxes'
+/// reach either side.
+fn line_cells(cols: i64, rows: i64) -> usize {
+    cols.max(rows) as usize + 6 * MAX_SIGMA_CELLS as usize + 6
+}
+
+/// The bytes [`smoothed`] holds for `r` over `metres` while it works: each block's sum and count
+/// (8), the smoothed band (4 a cell), and the filter's line with its two copies (24 a cell of it).
+pub fn smoothing_bytes(r: &Raster, metres: f64) -> usize {
+    let (cols, rows, _) = blocks_of(r, metres);
+    let cells = r.width as usize * r.height as usize;
+    (8 * (cols * rows) as usize).saturating_add(4 * cells).saturating_add(24 * line_cells(cols, rows))
+}
+
+/// [`smoothed`] within `limit` bytes for `together` smoothings at once.
+fn smoothed_within(
+    r: &Raster,
+    band: usize,
+    mask: &RasterMask,
+    metres: f64,
+    stop: &AtomicBool,
+    limit: usize,
+    together: usize,
+) -> Result<Raster, Unlit> {
     let stopped = || stop.load(Ordering::Relaxed);
     let (w, h) = (i64::from(r.width), i64::from(r.height));
     let cells = usize::try_from(w * h).map_err(|_| Unlit::NoMemory)?;
-    if cells > limit {
-        return Err(Unlit::TooLarge { cells, limit });
+    let bytes = smoothing_bytes(r, metres).saturating_mul(together.max(1));
+    if bytes > limit {
+        return Err(Unlit::TooLarge { bytes, limit });
     }
     if stopped() {
         return Err(Unlit::Stopped);
     }
     let sy = generalise_sigma(metres, r, (1.0, 1.0), 0.0).1;
     let sx = |row: f64| generalise_sigma(metres, r, (1.0, 1.0), row).0;
-    let step = block_step(sx(0.0).max(sx(h as f64)).max(sy)).min(w.max(h).max(1));
-    let (cols, rows) = ((w + step - 1) / step, (h + step - 1) / step);
+    let (cols, rows, step) = blocks_of(r, metres);
     let blocks = (cols * rows) as usize;
     fn reserve<T>(v: &mut Vec<T>, n: usize) -> Result<(), Unlit> {
         v.try_reserve_exact(n).map_err(|_| Unlit::NoMemory)
@@ -119,7 +150,7 @@ fn smoothed_within(r: &Raster, band: usize, mask: &RasterMask, metres: f64, stop
     // passes' line and its two copies: the longest row or column, with the widest boxes' reach.
     let (mut sums, mut counts) = (Vec::new(), Vec::new());
     let (mut line, mut buf, mut tmp) = (Vec::new(), Vec::new(), Vec::new());
-    let longest = cols.max(rows) as usize + 6 * MAX_SIGMA_CELLS as usize + 6;
+    let longest = line_cells(cols, rows);
     reserve(&mut sums, blocks)?;
     reserve(&mut counts, blocks)?;
     reserve(&mut line, longest)?;
@@ -215,7 +246,7 @@ mod tests {
         let data = (0..600 * 600).map(|i| if i % 600 < 3 && i / 600 < 3 { -9999.0 } else { 250.0 }).collect();
         let r = Raster::new("even", 600, 600, vec![data], gt, Crs::WebMercator, Some(-9999.0), ColorHint::Gray, "Float32").unwrap();
         assert!(block_step(generalise_sigma(10_000.0, &r, (1.0, 1.0), 0.0).0) >= 2);
-        let s = smoothed(&r, 0, &RasterMask::default(), 10_000.0, &AtomicBool::new(false)).ok().unwrap();
+        let s = smoothed(&r, 0, &RasterMask::default(), 10_000.0, &AtomicBool::new(false), 1).ok().unwrap();
         for (i, v) in s.bands[0].data.iter().enumerate() {
             if i % 600 < 3 && i / 600 < 3 {
                 assert!(v.is_nan(), "{i}");
@@ -223,18 +254,31 @@ mod tests {
                 assert!((v - 250.0).abs() < 1e-3, "{i}: {v}");
             }
         }
-        let stopped = smoothed(&r, 0, &RasterMask::default(), 10_000.0, &AtomicBool::new(true));
+        let stopped = smoothed(&r, 0, &RasterMask::default(), 10_000.0, &AtomicBool::new(true), 1);
         assert_eq!(stopped.err(), Some(Unlit::Stopped));
     }
 
     /// A grid whose smoothing would hold more than the memory planned for it is refused, saying
-    /// how many cells it has and how many fit, rather than run out of memory partway (AGENTS.md).
+    /// how much it needs and how much is planned, rather than run out of memory partway
+    /// (AGENTS.md). All it holds is counted: the blocks, the band, and the filter's three lines,
+    /// which a grid one row tall makes as long as itself; and as many times as smoothings run
+    /// together, a relief's cast shadows and its sky each smoothing its grid (#3448 review).
     #[test]
     fn a_grid_past_the_memory_planned_is_refused() {
-        let gt = GeoTransform { origin_x: 0.0, origin_y: 100.0 * 30.0, pixel_width: 30.0, pixel_height: -30.0 };
-        let r = Raster::new("even", 100, 100, vec![vec![250.0; 10_000]], gt, Crs::WebMercator, None, ColorHint::Gray, "Float32").unwrap();
-        let at = |limit| smoothed_within(&r, 0, &RasterMask::default(), 90.0, &AtomicBool::new(false), limit);
-        assert_eq!(at(9_999).err(), Some(Unlit::TooLarge { cells: 10_000, limit: 9_999 }));
-        assert!(at(10_000).is_ok());
+        let even = |w: u32, h: u32| {
+            let gt = GeoTransform { origin_x: 0.0, origin_y: f64::from(h) * 30.0, pixel_width: 30.0, pixel_height: -30.0 };
+            Raster::new("even", w, h, vec![vec![250.0; (w * h) as usize]], gt, Crs::WebMercator, None, ColorHint::Gray, "Float32").unwrap()
+        };
+        let at =
+            |r: &Raster, limit, together| smoothed_within(r, 0, &RasterMask::default(), 90.0, &AtomicBool::new(false), limit, together);
+        let square = even(100, 100);
+        let need = smoothing_bytes(&square, 90.0);
+        assert_eq!(at(&square, need - 1, 1).err(), Some(Unlit::TooLarge { bytes: need, limit: need - 1 }));
+        assert!(at(&square, need, 1).is_ok());
+        assert_eq!(at(&square, need, 2).err(), Some(Unlit::TooLarge { bytes: 2 * need, limit: need }));
+        // A row 4000 cells long: its lines are 24 bytes a cell, past the 12 a cell of the rest.
+        let row = even(4000, 1);
+        assert!(smoothing_bytes(&row, 90.0) >= 36 * 4000, "{}", smoothing_bytes(&row, 90.0));
+        assert!(at(&row, 12 * 4000, 1).is_err());
     }
 }

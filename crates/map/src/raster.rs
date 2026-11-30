@@ -1111,7 +1111,13 @@ impl RasterLayer {
         };
         // Started without holding the lock: a thread the system refuses runs it here.
         if let Some((r, key)) = start {
-            start_light(r, key, work.clone());
+            // A generalised relief's shadows and sky each smooth its grid, at once when both are
+            // asked for: each plans for both.
+            let together = match self.style.renderer {
+                RasterRenderer::ShadedRelief { shadow, sky, .. } if shadow > 0.0 && sky > 0.0 => 2,
+                _ => 1,
+            };
+            start_light(r, key, work.clone(), together);
         }
         work.result(wait)
     }
@@ -1306,14 +1312,14 @@ pub fn hold_cast_shadows() -> std::sync::RwLockWriteGuard<'static, ()> {
 
 /// Works out a light grid: natively on a thread of its own (here if the system refuses one),
 /// in the browser here.
-fn start_light(r: Arc<Raster>, key: LightKey, work: Arc<LightWork>) {
+fn start_light(r: Arc<Raster>, key: LightKey, work: Arc<LightWork>, together: usize) {
     let run = move || {
         drop(LIGHT_HOLD.read().unwrap_or_else(|e| e.into_inner()));
         let threads = rustgis_data::threads::max();
         let traced = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             // A generalised relief's are traced over its smoothed heights, one band with no mask.
             let smoothed = if key.generalize > 0.0 {
-                Some(crate::generalize::smoothed(&r, key.band, &key.mask, key.generalize, &work.stop)?)
+                Some(crate::generalize::smoothed(&r, key.band, &key.mask, key.generalize, &work.stop, together)?)
             } else {
                 None
             };
@@ -1340,9 +1346,11 @@ fn start_light(r: Arc<Raster>, key: LightKey, work: Arc<LightWork>) {
             Ok(out) => {
                 work.finish(out.map(Arc::new).map_err(|e| match e {
                     crate::shadow::Unlit::Failed => format!("{not_drawn}: working it out failed"),
-                    crate::shadow::Unlit::TooLarge { cells, limit } => format!(
-                        "{not_drawn}: smoothing its {cells} cells for its generalisation needs more memory than is planned for \
-                         ({limit} cells): clip the raster to the area drawn first"
+                    crate::shadow::Unlit::TooLarge { bytes, limit } => format!(
+                        "{not_drawn}: smoothing its heights for its generalisation needs {} MiB, more than the {} MiB planned \
+                         for it: clip the raster to the area drawn first",
+                        bytes >> 20,
+                        limit >> 20
                     ),
                     _ => format!("{not_drawn}: there isn't the memory for it"),
                 }));
