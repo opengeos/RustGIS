@@ -6282,6 +6282,14 @@ fn render_frame(
                         .and_then(|c| if globe.is_some() { Some(c) } else { flat.forward_checked(c) })
                         .and_then(|c| ctx.screen(c))
                 };
+                // Features a lock holds at a place round their polygon (#3484), which may still be
+                // in view once the polygon has left it.
+                let locked_rounds: std::collections::HashSet<u64> = lock
+                    .iter()
+                    .flat_map(|locks| locks.iter())
+                    .filter(|((layer, ..), place)| *layer == lid && place.place >= 2)
+                    .map(|((_, feature, ..), _)| *feature)
+                    .collect();
                 for (row, g) in geoms.iter().enumerate() {
                     let Some(g) = g else { continue };
                     if rows.get(row) != Some(&true) {
@@ -6317,7 +6325,8 @@ fn render_frame(
                         ((any_along && matches!(g, Geometry::Line(_))) || (any_inside && matches!(g, Geometry::Polygon(_))))
                             && extent_in_view()
                     };
-                    if point.is_none() && !reaches_view() && !moved_here() {
+                    let held_round = || matches!(g, Geometry::Polygon(_)) && locked_rounds.contains(&label_id(row));
+                    if point.is_none() && !reaches_view() && !moved_here() && !held_round() {
                         continue;
                     }
                     let is_point = g.kind() == GeometryType::Point;
@@ -6781,6 +6790,13 @@ fn render_frame(
                             };
                             // Whether its label point is in the view shown.
                             let own_seen = point.is_some() && in_view((x as f32, y as f32));
+                            // Its part's rings as shown, whole and cut to the view: each thinned once,
+                            // for the search inside and the box round it alike.
+                            let rings: [std::cell::OnceCell<_>; 2] = Default::default();
+                            let ringed = |clip: bool| {
+                                rings[usize::from(clip)].get_or_init(|| area_labels::shown_rings(ctx, g, shown, clip)).as_ref()
+                            };
+                            let pole = |clip: bool| area_labels::pole(ctx, ringed(clip)?.clone(), bw / bh, shown);
                             // Where it goes first, when that isn't its label point: locked there,
                             // the map place it was locked at (not what a search finds now, as along
                             // a flat stretch many places are as good); not locked, the pole, when a
@@ -6797,9 +6813,9 @@ fn render_frame(
                                     Some((x as f32, y as f32)).filter(|&at| point.is_some() || in_view(at))
                                 }
                                 Some(_) => None,
-                                None => area_labels::pole(ctx, g, bw / bh, shown, false)
+                                None => pole(false)
                                     .filter(|&(_, (px, py))| on_shown((f64::from(px), f64::from(py))))
-                                    .or_else(|| if own_seen { None } else { area_labels::pole(ctx, g, bw / bh, shown, true) })
+                                    .or_else(|| if own_seen { None } else { pole(true) })
                                     .map(|(here, _)| here),
                             };
                             // Its label point, where that is a place for it: not one out of view
@@ -6831,7 +6847,8 @@ fn render_frame(
                             // keep (past the globe's edge), isn't one, but keeps its slot.
                             let mut round = Vec::new();
                             if let Some(place) = locked_at.filter(|_| tries && locked_round) {
-                                // Locked there: the map place it was locked at, as the first inside is.
+                                // Locked there: the map place it was locked at, as the first inside is,
+                                // and like it no label where that has no place in this view.
                                 let target = map.label_lock_line_anchors.get(&key).copied().and_then(|anchor| match &globe {
                                     Some(globe) => globe.forward(anchor),
                                     None => flat.forward(anchor).map(|p| view.to_screen(p)),
@@ -6843,7 +6860,7 @@ fn render_frame(
                             } else if tries
                                 && turned.is_none()
                                 && locked_at.is_none()
-                                && let Some((left, top, right, bottom)) = area_labels::around(ctx, g, shown, !own_seen)
+                                && let Some((left, top, right, bottom)) = ringed(!own_seen).and_then(|r| area_labels::around(r))
                                 && (bw * label_factor > right - left || bh * label_factor > bottom - top)
                             {
                                 let along = |d: f32, lo: f32, hi: f32| {

@@ -826,11 +826,12 @@ fn off_a_polygons_label_does_not_go_round_it() {
 
 #[test]
 fn places_off_the_view_are_not_tried_round_a_polygon() {
-    // The whole view inside the polygon.
-    let (mut m, _) = map(Geometry::Polygon(vec![big()]), true);
-    let mut v = view();
-    v.camera.res = 50.0;
-    assert_eq!(every_place(&mut m, &v).len(), 1);
+    let (mut m, _) = islet(small(), true);
+    // The polygon against the view's right edge: the places right of it are off the view.
+    let v = view_at(-0.33, 0.0);
+    let taken = every_place(&mut m, &v);
+    let sides: Vec<_> = taken.iter().map(|&p| side(screen_box(&v, &small()), p)).filter(|&s| s != INSIDE).collect();
+    assert_eq!(sides, [(-1, -1), (-1, 1), (-1, 0), (0, -1), (0, 1)], "{taken:?}");
 }
 
 #[test]
@@ -977,6 +978,22 @@ fn a_lock_round_a_polygon_stays_as_its_part_in_view_changes() {
     let before = at(&v, one(&mut m, &v));
     // Its label point just past the left edge.
     let moved = view_at(0.3643, 0.0);
+    let after = at(&moved, one(&mut m, &moved));
+    assert!((after.x - before.x).abs() < 2e-3 && (after.y - before.y).abs() < 2e-3, "{before:?} {after:?}");
+}
+
+/// A place round a polygon can still be in view once the polygon has left it: a lock holds it.
+#[test]
+fn a_lock_round_a_polygon_holds_once_the_polygon_leaves_the_view() {
+    let (mut m, _) = islet(small(), true);
+    let v = view();
+    let here = one(&mut m, &v);
+    block(&mut m, &v, &[here]);
+    m.label_display.locked = true;
+    let before = at(&v, one(&mut m, &v));
+    // The polygon 60 points past the left edge, its name partly in view still.
+    let moved = view_at(0.4332, 0.0);
+    assert!(screen_box(&moved, &small()).2 < -55.0);
     let after = at(&moved, one(&mut m, &moved));
     assert!((after.x - before.x).abs() < 2e-3 && (after.y - before.y).abs() < 2e-3, "{before:?} {after:?}");
 }
