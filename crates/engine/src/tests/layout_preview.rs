@@ -117,3 +117,19 @@ fn a_preview_does_not_wait_for_tiles() {
     assert!(start.elapsed() < std::time::Duration::from_secs(20), "waited {:?}", start.elapsed());
     assert!(p.pending.frames);
 }
+
+/// What Create says as notices (the locator map's name cut short) is a warning of the preview too.
+#[test]
+fn a_preview_warns_of_what_create_says_as_notices() {
+    let mut s = world();
+    s.run("map.rename", &json!({"name": "m".repeat(crate::cmd::MAX_NAME)})).unwrap();
+    let params = json!({"profile": "a4-portrait"});
+    let warned = preview(&s, params.clone()).warnings;
+    let seen = s.notices_since(0).len();
+    s.run("layout.publication", &params).unwrap();
+    let said = s.notices_since(0)[seen..].to_vec();
+    assert!(!said.is_empty(), "the cut is said");
+    for n in said {
+        assert!(warned.contains(&n.text), "{}: {warned:?}", n.text);
+    }
+}

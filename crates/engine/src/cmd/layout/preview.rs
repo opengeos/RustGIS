@@ -13,7 +13,7 @@ pub struct PublicationPreview {
     pub pixmap: tiny_skia::Pixmap,
     /// What was still on its way when it was drawn.
     pub pending: PagePending,
-    /// What `layout.publication` warns of.
+    /// What `layout.publication` warns of and says, and what the drawing left out.
     pub warnings: Vec<String>,
 }
 
@@ -61,6 +61,10 @@ pub fn publication_preview(s: &Session, params: &Value) -> Result<PublicationPre
     let (pixmap, mut pending) = drawn?;
     // Cast shadows still being worked out are content on its way too.
     pending.frames |= said.to_come;
-    let warnings = made["warnings"].as_array().into_iter().flatten().filter_map(|w| w.as_str().map(String::from)).collect();
+    // What Create answers, then what it says as notices, then what the drawing left out.
+    let mut warnings: Vec<String> =
+        made["warnings"].as_array().into_iter().flatten().filter_map(|w| w.as_str().map(String::from)).collect();
+    warnings.extend(copy.notices.iter().map(|n| n.text.clone()));
+    warnings.extend(said.notices);
     Ok(PublicationPreview { pixmap, pending, warnings })
 }
