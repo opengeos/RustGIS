@@ -1279,6 +1279,7 @@ fn add_layouts(s: &mut Session, project: &qgis::Project, dir: Option<&str>, pict
     let map = s.map().name.clone();
     let (mut unplaced, mut over, mut too_many, mut unread) = (0usize, 0usize, 0usize, 0usize);
     let mut repairs = rustgis_map::layout::LayoutRepairs::default();
+    let mut scaled = 0usize;
     let mut first_error: Option<String> = None;
     let mut transformers: std::collections::HashMap<String, Option<rustgis_data::raster::crs::Transformer>> =
         std::collections::HashMap::new();
@@ -1310,10 +1311,13 @@ fn add_layouts(s: &mut Session, project: &qgis::Project, dir: Option<&str>, pict
                 let (c, ground_w) = view;
                 (c, ground_w / (e.w.max(1.0) / 1000.0))
             });
+            let kept = scale.clamp(rustgis_map::layout::MIN_FRAME_SCALE, rustgis_map::layout::MAX_FRAME_SCALE);
+            // A placed frame whose scale a frame can't take shows less or more than QGIS's item.
+            scaled += usize::from(placed.is_some() && kept != scale);
             if let rustgis_map::layout::ElementKind::MapFrame { map: m, center, scale: sc, .. } = &mut e.kind {
                 m.clone_from(&map);
                 *center = c;
-                *sc = scale.clamp(rustgis_map::layout::MIN_FRAME_SCALE, rustgis_map::layout::MAX_FRAME_SCALE);
+                *sc = kept;
             }
         }
         for p in &read.pictures {
@@ -1364,6 +1368,7 @@ fn add_layouts(s: &mut Session, project: &qgis::Project, dir: Option<&str>, pict
         report.skipped("", format!("its print layouts past the {} a project holds ({too_many})", crate::project::MAX_LAYOUTS));
     }
     let brought = [
+        (scaled, "map items whose scale was brought within a frame's range (2:1 to 1:10,000,000,000)"),
         (repairs.page_adjusted, "pages or papers brought within what a layout takes (20 mm to 5 m a side, an opaque paper)"),
         (repairs.elements_adjusted, "elements whose sizes or settings were brought within a layout's limits"),
         (repairs.elements_cut, "elements whose names or texts were cut to a layout's limits"),

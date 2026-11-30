@@ -145,3 +145,22 @@ fn an_imported_layout_brought_within_limits_is_said() {
         "{notes:?}"
     );
 }
+
+/// A map item showing more or less than a frame's scales reach is shown at the nearest, said.
+#[test]
+fn a_map_item_past_a_frames_scales_is_said() {
+    let text = r#"<qgis><title>T</title><projectCrs><spatialrefsys><authid>EPSG:2056</authid></spatialrefsys></projectCrs>
+      <Layouts><Layout name="Close"><PageCollection><LayoutItem type="65638" position="0,0,mm" size="210,297,mm"/></PageCollection>
+      <LayoutItem type="65639" position="10,10,mm" size="100,100,mm"><Extent xmin="2600000" ymin="1200000" xmax="2600000.00001" ymax="1200000.00001"/></LayoutItem>
+      </Layout></Layouts></qgis>"#;
+    let mut s = Session::new(Project::default());
+    let answer = s.run("project.importQgis", &json!({"text": text})).unwrap();
+    assert!((frame(&s, "Close").2 - rustgis_map::layout::MIN_FRAME_SCALE).abs() < 1e-12);
+    let notes = answer["notes"].as_array().unwrap();
+    assert!(
+        notes.iter().any(|n| n["text"]
+            .as_str()
+            .is_some_and(|t| t.contains("map items whose scale was brought within a frame's range") && t.ends_with("(1)"))),
+        "{notes:?}"
+    );
+}
