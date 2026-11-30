@@ -376,5 +376,30 @@ fn a_report_says_the_tables_cut_on_its_layout_pages() {
     std::fs::create_dir_all(&dir).unwrap();
     let said = cut_said(&mut s, "report.export", json!({"report": "R", "path": dir.join("r.pdf"), "dpi": 36}));
     std::fs::remove_dir_all(&dir).unwrap();
-    assert_eq!(said, [format!("The report, layout \"Tables\": {}", cut(&s, id, "8 of 20 rows"))]);
+    let one = cut(&s, id, "8 of 20 rows").replace(&format!("({id}):"), &format!("({id}) in \"Tables\":"));
+    assert_eq!(said, [format!("The report: {one}")]);
+}
+
+#[test]
+fn a_report_says_the_tables_cut_on_several_layouts_in_one_notice() {
+    let mut s = parcels();
+    let (first, _) = added(&mut s, 100.0, 42.0, json!({}));
+    s.run("layout.new", &json!({"name": "More"})).unwrap();
+    s.run("layout.addElement", &json!({"layout": 1, "kind": "table", "layer": "Parcels", "rows": 20, "w": 60, "h": 100})).unwrap();
+    let second = s.project.layouts[1].elements.last().unwrap().id;
+    s.run("report.new", &json!({"layer": "Few", "name": "R"})).unwrap();
+    for layout in ["Tables", "More"] {
+        s.run("report.existingTemplate", &json!({"report": "R", "layout": layout, "end": true})).unwrap();
+    }
+    let dir = std::env::temp_dir().join(format!("rustgis-3416m-{}-{:?}", std::process::id(), std::thread::current().id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let said = cut_said(&mut s, "report.export", json!({"report": "R", "path": dir.join("r.pdf"), "dpi": 36}));
+    std::fs::remove_dir_all(&dir).unwrap();
+    let name = |li: usize, id: u32| s.project.layouts[li].element(id).unwrap().name.clone();
+    let want = format!(
+        "The report: 2 tables show only part of what they are asked to: \"{}\" ({first}) in \"Tables\" 8 of 20 rows; \"{}\" ({second}) in \"More\" 2 of 4 columns; make them larger, reduce their text size, or show fewer rows or fields",
+        name(0, first as u32),
+        name(1, second)
+    );
+    assert_eq!(said, [want]);
 }

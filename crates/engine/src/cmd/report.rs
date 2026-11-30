@@ -1266,9 +1266,11 @@ fn report_pages_bytes(
 }
 
 /// Says the tables cut by their boxes (#3416) on the layouts of the first `n` of `pages`, drawn
-/// at `dpi`, one notice a layout, which it names; a layout on several pages is said once.
+/// at `dpi`, in one notice however many layouts cut one, each table named with its layout; a
+/// layout on several pages is counted once.
 fn say_report_tables(s: &mut Session, pages: &[rustgis_render::report::Page], n: usize, dpi: f64) {
     let mut seen = Vec::new();
+    let mut cut = Vec::new();
     for page in pages.iter().take(n) {
         let rustgis_render::report::Page::Layout(li) = page else { continue };
         if seen.contains(li) {
@@ -1276,10 +1278,13 @@ fn say_report_tables(s: &mut Session, pages: &[rustgis_render::report::Page], n:
         }
         seen.push(*li);
         let Some(layout) = s.project.layouts.get(*li) else { continue };
-        let cut = rustgis_render::layout::tables_cut(layout, &s.project.maps, dpi);
-        let Some(note) = rustgis_render::layout::table_cut_notice(&cut) else { continue };
-        let name = crate::project::short_name(&layout.name);
-        s.warn(format!("The report, layout \"{name}\": {note}"));
+        for mut table in rustgis_render::layout::tables_cut(layout, &s.project.maps, dpi) {
+            table.layout = Some(layout.name.clone());
+            cut.push(table);
+        }
+    }
+    if let Some(note) = rustgis_render::layout::table_cut_notice(&cut) {
+        s.warn(format!("The report: {note}"));
     }
 }
 

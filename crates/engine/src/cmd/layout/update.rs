@@ -845,7 +845,7 @@ pub(in crate::cmd::layout) fn update(s: &mut Session, p: &Value) -> CmdResult {
         matches!(&e.kind, ElementKind::Legend { .. }) && (p.get("exclude").is_some_and(|v| !v.is_null()) || b(p, "allClasses").is_some());
     let fit = tells_legend_fit(&e.kind, p);
     // `null` included: it gives a text size or the header back.
-    let table_fit = TABLE_FIT_KEYS.iter().any(|k| p.get(*k).is_some());
+    let tells_table_fit = TABLE_FIT_KEYS.iter().any(|k| p.get(*k).is_some());
     if unremembered {
         s.notify(picture_unremembered(), false);
     }
@@ -861,7 +861,7 @@ pub(in crate::cmd::layout) fn update(s: &mut Session, p: &Value) -> CmdResult {
     if excluding {
         say_raster_keys(s, li, id);
     }
-    if table_fit {
+    if tells_table_fit {
         say_table_cut(s, li, id);
     }
     // A chart told what to draw, or coloured by classes, says what it leaves out of it.

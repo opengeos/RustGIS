@@ -49,6 +49,8 @@ fn asked_columns(look: TableLook, fields: usize) -> usize {
 pub struct TableCut {
     pub id: u32,
     pub name: String,
+    /// Its layout's name, said with it: set by a report, whose pages draw several.
+    pub layout: Option<String>,
     pub rows: (usize, usize),
     pub cols: (usize, usize),
 }
@@ -68,9 +70,15 @@ pub fn tables_cut(layout: &Layout, maps: &[Map], dpi: f64) -> Vec<TableCut> {
         let look = TableLook { rows: *rows, fields, text_size: *text_size, header: *header };
         let fit = table_fit(r, look, ds.fields.len(), ds.features.len(), ppp);
         let asked = asked_columns(look, ds.fields.len());
-        let rows = (fit.rows, (*rows).min(ds.features.len()));
-        let cols = (fit.cols.min(asked), asked);
-        (rows.0 < rows.1 || cols.0 < cols.1).then(|| TableCut { id: e.id, name: e.name.clone(), rows, cols })
+        let shown_rows = (fit.rows, (*rows).min(ds.features.len()));
+        let shown_cols = (fit.cols.min(asked), asked);
+        (shown_rows.0 < shown_rows.1 || shown_cols.0 < shown_cols.1).then(|| TableCut {
+            id: e.id,
+            name: e.name.clone(),
+            layout: None,
+            rows: shown_rows,
+            cols: shown_cols,
+        })
     });
     cut.collect()
 }
@@ -82,7 +90,10 @@ pub fn table_cut_notice(cut: &[TableCut]) -> Option<String> {
         let part = |(shown, asked): (usize, usize), what: &str| (shown < asked).then(|| format!("{shown} of {asked} {what}"));
         [part(t.rows, "rows"), part(t.cols, "columns")].into_iter().flatten().collect::<Vec<_>>().join(" and ")
     };
-    let named = |t: &TableCut| format!("\"{}\" ({})", notice_cut(&t.name), t.id);
+    let named = |t: &TableCut| {
+        let layout = t.layout.as_ref().map(|l| format!(" in \"{}\"", notice_cut(l))).unwrap_or_default();
+        format!("\"{}\" ({}){layout}", notice_cut(&t.name), t.id)
+    };
     match cut {
         [] => None,
         [t] => Some(format!(
