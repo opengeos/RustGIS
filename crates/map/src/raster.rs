@@ -1313,11 +1313,7 @@ fn start_light(r: Arc<Raster>, key: LightKey, work: Arc<LightWork>) {
         let traced = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             // A generalised relief's are traced over its smoothed heights, one band with no mask.
             let smoothed = if key.generalize > 0.0 {
-                match crate::generalize::smoothed(&r, key.band, &key.mask, key.generalize, &work.stop) {
-                    Some(smoothed) => Some(smoothed),
-                    None if work.stop.load(std::sync::atomic::Ordering::Relaxed) => return Err(crate::shadow::Unlit::Stopped),
-                    None => return Err(crate::shadow::Unlit::NoMemory),
-                }
+                Some(crate::generalize::smoothed(&r, key.band, &key.mask, key.generalize, &work.stop)?)
             } else {
                 None
             };
@@ -1344,6 +1340,10 @@ fn start_light(r: Arc<Raster>, key: LightKey, work: Arc<LightWork>) {
             Ok(out) => {
                 work.finish(out.map(Arc::new).map_err(|e| match e {
                     crate::shadow::Unlit::Failed => format!("{not_drawn}: working it out failed"),
+                    crate::shadow::Unlit::TooLarge { cells, limit } => format!(
+                        "{not_drawn}: smoothing its {cells} cells for its generalisation needs more memory than is planned for \
+                         ({limit} cells): clip the raster to the area drawn first"
+                    ),
                     _ => format!("{not_drawn}: there isn't the memory for it"),
                 }));
                 work.land();
