@@ -68,7 +68,7 @@ pub(super) fn legend_property_rows(app: &mut RustGisApp, ui: &mut Ui, li: usize,
     let input_label = ui.label(tl!("Columns"));
     let mut n = *columns as u64;
     let drag = Dragged::lend(ui, drag_key("columns"), &mut n);
-    // Column breaks (#3445) and one row (L1) set the columns, so the command refuses these beside
+    // Column breaks (#3445) and one row (#3487) set the columns, so the command refuses these beside
     // them.
     let broken = !column_breaks.is_empty();
     let set = broken || *one_row;

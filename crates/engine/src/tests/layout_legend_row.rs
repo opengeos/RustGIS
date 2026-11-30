@@ -1,4 +1,4 @@
-//! A legend laid in one row (L1).
+//! A legend laid in one row (#3487).
 
 use super::*;
 

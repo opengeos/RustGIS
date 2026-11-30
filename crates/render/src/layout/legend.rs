@@ -209,7 +209,7 @@ pub(super) struct LegendOptions<'a> {
     pub(super) layer_order: &'a [String],
     /// The layers that each start a column, by name (#3445).
     pub(super) column_breaks: &'a [String],
-    /// Every entry side by side in one row (L1).
+    /// Every entry side by side in one row (#3487).
     pub(super) one_row: bool,
     pub(super) labels: &'a BTreeMap<String, String>,
     pub(super) class_labels: &'a ClassLabels,
@@ -1237,7 +1237,7 @@ pub(super) fn legend_rows_missing<'a>(
     (rows, missing)
 }
 
-/// `rows` with a column of its own for every entry, side by side in one row (L1): a name stays over
+/// `rows` with a column of its own for every entry, side by side in one row (#3487): a name stays over
 /// the row under it. With names shown, the other columns leave that line free, so every entry is on
 /// the one under the names: after an [`LegendRow::Under`] where the layer goes on, and after an
 /// empty name for a layer drawn in one symbol, which has none over it.
@@ -1576,7 +1576,7 @@ pub struct LegendAsked<'a> {
     pub layer_order: &'a [String],
     /// The layers that each start a column (#3445).
     pub column_breaks: &'a [String],
-    /// Every entry side by side in one row (L1).
+    /// Every entry side by side in one row (#3487).
     pub one_row: bool,
     pub labels: &'a BTreeMap<String, String>,
     pub class_labels: &'a ClassLabels,

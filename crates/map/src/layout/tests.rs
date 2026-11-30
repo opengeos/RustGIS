@@ -2072,7 +2072,7 @@ fn a_legends_column_breaks_save_only_when_set_and_load_into_range() {
     assert_eq!(load(&["a", "b", "c", "d", "e", "f", "g"]), (json!(["a", "b", "c", "d", "e"]), 1, 1));
 }
 
-/// A legend's one row (L1) saves only when on; a hand-edited file's columns beside it are
+/// A legend's one row (#3487) saves only when on; a hand-edited file's columns beside it are
 /// dropped, as the commands refuse them, and counted.
 #[test]
 fn a_legends_one_row_saves_only_when_on_and_drops_the_columns_beside_it() {

@@ -694,7 +694,7 @@ fn legend_breaks_columns(e: &rustgis_map::layout::Element) -> bool {
     matches!(&e.kind, rustgis_map::layout::ElementKind::Legend { column_breaks, .. } if !column_breaks.is_empty())
 }
 
-/// A layout command that lays a legend in one row (L1): an older reader ignores `oneRow`, and a
+/// A layout command that lays a legend in one row (#3487): an older reader ignores `oneRow`, and a
 /// legend saved with it, drawing its rows in one column. `false` and `null` ask for what it draws.
 fn command_uses_legend_one_row(id: &str, params: &Value) -> bool {
     match id {

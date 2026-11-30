@@ -1,4 +1,4 @@
-//! A legend with every entry side by side in one row (L1).
+//! A legend with every entry side by side in one row (#3487).
 
 use super::*;
 

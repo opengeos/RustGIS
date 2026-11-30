@@ -448,7 +448,7 @@ pub(in crate::cmd::layout) fn legend_column_breaks(
 }
 
 /// Refuses columns of its own, or a fit that adds them, beside what sets a legend's columns: the
-/// layers it starts them at (#3445), or its one row (L1), which takes no such layers either.
+/// layers it starts them at (#3445), or its one row (#3487), which takes no such layers either.
 /// `one_row`, `breaks`, `columns` and `fit` are what the legend would end with; all but the first
 /// each with whether this command gave it, since what a legend already held beside breaks is refused
 /// only when the command gives it breaks. A legend in one row holds none of them.

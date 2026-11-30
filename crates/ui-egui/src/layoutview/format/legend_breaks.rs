@@ -1,5 +1,5 @@
 //! What the Format pane sends for what sets a legend's columns: its column breaks (#3445) and its
-//! one row (L1).
+//! one row (#3487).
 
 use rustgis_engine::map::layout::{LegendFit, MAX_LEGEND_COLUMNS};
 use serde_json::{Value, json};

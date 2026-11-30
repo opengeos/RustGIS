@@ -4291,7 +4291,7 @@ fn a_legends_column_breaks_disable_columns_and_the_fits_that_add_them() {
 }
 
 /// One row takes off the columns and the fit that adds them in the one step, and disables Columns,
-/// those fits and the layers' column checks, as the command refuses them (L1).
+/// those fits and the layers' column checks, as the command refuses them (#3487).
 #[test]
 fn a_legends_one_row_check_takes_its_columns_and_disables_them() {
     use egui::accesskit::Role;

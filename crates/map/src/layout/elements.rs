@@ -143,7 +143,7 @@ pub enum ElementKind {
         /// saved before keep their bytes.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         column_breaks: Vec<String>,
-        /// Every entry side by side in one row, however many (L1): it sets the columns, so `columns`
+        /// Every entry side by side in one row, however many (#3487): it sets the columns, so `columns`
         /// and `column_breaks` are not used with it. Left out when off, so layouts saved before keep
         /// their bytes.
         #[serde(default, skip_serializing_if = "is_false")]
