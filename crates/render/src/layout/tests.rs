@@ -6998,7 +6998,8 @@ fn a_scale_bars_label_off_the_page_is_judged_in_its_face() {
     }
     let id = l.add("Scale Bar", (0.0, 0.0, 100.0, 20.0), kind);
     let e = l.element(id).unwrap();
-    let r = Rect::from_xywh(0.0, 10.0, 400.0, 80.0).unwrap();
+    // Clear of the page's other edges, which a first label can pass in some faces.
+    let r = Rect::from_xywh(40.0, 10.0, 400.0, 80.0).unwrap();
     let Some(ElementKind::MapFrame { center, scale, .. }) = l.element(frame).map(|e| &e.kind) else { panic!("a frame") };
     let ground = maps[0].ground_res_at(&frame_camera(&maps[0], *center, *scale, 0.0, 0.0));
     let mut pm = Pixmap::new(600, 100).unwrap();
