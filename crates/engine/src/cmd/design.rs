@@ -1701,10 +1701,7 @@ fn merge(s: &mut Session, _: &Json) -> CmdResult {
     }
     let merged = {
         let _plane = own.then(|| rustgis_analysis::convert::install(rustgis_analysis::convert::run_plane_for(l.dataset.coord_crs())));
-        if let Some(why) = rustgis_analysis::topology::merge_refusal(&geoms) {
-            return Err(format!("these features can't be merged: {why}"));
-        }
-        rustgis_analysis::topology::merge(&geoms).ok_or("these features can't be merged")?
+        rustgis_analysis::topology::merge(&geoms).map_err(|why| format!("these features can't be merged: {why}"))?
     };
     let merged = if own {
         merged

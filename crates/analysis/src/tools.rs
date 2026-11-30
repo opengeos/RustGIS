@@ -10190,7 +10190,7 @@ mod tests {
         // Merge, of the parts as they are.
         let Geometry::Polygon(parts) = trap else { panic!("a polygon") };
         let parts: Vec<Geometry> = parts.into_iter().map(|p| Geometry::Polygon(vec![p])).collect();
-        assert!(finishes(move || crate::topology::merge(&parts).is_some()), "merge");
+        assert!(finishes(move || crate::topology::merge(&parts).is_ok()), "merge");
     }
 
     #[test]

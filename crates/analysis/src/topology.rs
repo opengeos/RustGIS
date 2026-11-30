@@ -77,38 +77,46 @@ thread_local! {
     static LOOKED_AT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
-/// Why [`merge`] refuses these geometries, as it would lose one of them and the features merged are
-/// deleted: a polygon with a coordinate that isn't finite, or one too small or thin beside the others'
-/// extent for the union's grid to hold.
-pub fn merge_refusal(geoms: &[Geometry]) -> Option<&'static str> {
-    use geo::CoordsIter;
-    if geoms.iter().any(polygon_not_finite) {
-        return Some("one has a coordinate that isn't a number");
+/// Whether `union` has what `p` covers, to a few steps of the union's grid. Only a polygon rounding to
+/// that grid could leave without area is looked at: one thinner than that lies on the union's edge or
+/// in it, as a sliver along its neighbour does, or it is gone.
+fn in_union(p: &geo::Polygon<f64>, union: &geo::MultiPolygon<f64>, step: f64) -> bool {
+    use geo::{CoordsIter, Distance, Euclidean, Length};
+    let rings = || std::iter::once(p.exterior()).chain(p.interiors());
+    let length: f64 = rings().map(|r| Euclidean.length(r)).sum();
+    if p.unsigned_area() > (2.0 * length + p.coords_count() as f64 * step) * step {
+        return true;
     }
-    let polys: Vec<geo::MultiPolygon<f64>> = geoms.iter().filter_map(to_multipolygon).collect();
-    let step = rustgis_data::overlay::grid_step(polys.iter().flat_map(|m| m.coords_iter()).map(|c| (c.x, c.y)))?;
-    let parts = || polys.iter().flat_map(|m| &m.0);
-    let small = |p: &&geo::Polygon<f64>| p.bounding_rect().is_some_and(|b| b.width().min(b.height()) <= step);
-    let lost = parts().filter(small).any(|p| !rustgis_data::overlay::union_all([p]).0.is_empty());
-    lost.then_some("one is too small or thin beside the distance between them")
+    let near = |c: geo::Coord<f64>| Euclidean.distance(&geo::Point(c), union) <= 4.0 * step;
+    p.exterior().0.iter().all(|&c| near(c)) || rustgis_data::overlay::union_all([p]).0.is_empty()
 }
 
-/// One geometry from several: polygons are unioned, lines and points gathered. None when it would lose
-/// one ([`merge_refusal`]).
-pub fn merge(geoms: &[Geometry]) -> Option<Geometry> {
-    match geoms.first()? {
+/// One geometry from several: polygons are unioned, lines and points gathered. Refused, saying why,
+/// when there would be none, or the union would lose a polygon, as the features merged are deleted: one
+/// with a coordinate that isn't finite, or too small or thin beside their extent for the union's grid
+/// and apart from the rest.
+pub fn merge(geoms: &[Geometry]) -> Result<Geometry, &'static str> {
+    let nothing = "nothing of them is left";
+    match geoms.first().ok_or(nothing)? {
         Geometry::Polygon(_) => {
-            if merge_refusal(geoms).is_some() {
-                return None;
+            use geo::CoordsIter;
+            if geoms.iter().any(polygon_not_finite) {
+                return Err("one has a coordinate that isn't a number");
             }
             let polys: Vec<geo::MultiPolygon<f64>> = geoms.iter().filter_map(to_multipolygon).collect();
             let all: Vec<geo::Polygon<f64>> = polys.into_iter().flat_map(|m| m.0).collect();
-            from_multipolygon(&rustgis_data::overlay::union_all(all.iter()))
+            let union = rustgis_data::overlay::union_all(all.iter());
+            let merged = from_multipolygon(&union).ok_or(nothing)?;
+            let step = rustgis_data::overlay::grid_step(all.iter().flat_map(|p| p.coords_iter()).map(|c| (c.x, c.y)));
+            if step.is_some_and(|step| !all.iter().all(|p| in_union(p, &union, step))) {
+                return Err("one is too small or thin beside the distance between them");
+            }
+            Ok(merged)
         }
         Geometry::Line(_) => {
             let parts: Vec<Vec<Coord>> =
                 geoms.iter().filter_map(|g| if let Geometry::Line(p) = g { Some(p.clone()) } else { None }).flatten().collect();
-            (!parts.is_empty()).then_some(Geometry::Line(parts))
+            (!parts.is_empty()).then_some(Geometry::Line(parts)).ok_or(nothing)
         }
         Geometry::Point(_) | Geometry::MultiPoint(_) => {
             let pts: Vec<Coord> = geoms
@@ -119,7 +127,7 @@ pub fn merge(geoms: &[Geometry]) -> Option<Geometry> {
                     _ => Vec::new(),
                 })
                 .collect();
-            (!pts.is_empty()).then_some(Geometry::MultiPoint(pts))
+            (!pts.is_empty()).then_some(Geometry::MultiPoint(pts)).ok_or(nothing)
         }
     }
 }
@@ -1179,11 +1187,27 @@ mod tests {
             let ring = [(x, 0.0), (x + w, 0.0), (x + w, w), (x, w), (x, 0.0)];
             Geometry::Polygon(vec![vec![ring.iter().map(|&(x, y)| Coord::new(x, y)).collect()]])
         };
-        assert!(merge(&[square(0.0, 100.0), square(1e16, 128.0)]).is_none());
-        assert!(
-            merge_refusal(&[square(0.0, 1e10), square(1e16, 1e9)]).is_none() && merge(&[square(0.0, 100.0), square(1e6, 100.0)]).is_some()
-        );
-        assert!(merge(&[square(0.0, 100.0), square(1e6, 0.0)]).is_some());
+        let poly = |r: &[(f64, f64)]| Geometry::Polygon(vec![vec![r.iter().map(|&(x, y)| Coord::new(x, y)).collect()]]);
+        // 2^30 across, so a step is a unit: a thin diagonal triangle out of reach of the rest is lost.
+        let wide = poly(&[(0.0, 0.0), (1073741824.0, 0.0), (1073741824.0, 1e8), (0.0, 1e8), (0.0, 0.0)]);
+        let thin = |y: f64| poly(&[(0.0, y), (2.0, y + 2.0), (4.0, y + 4.125), (0.0, y)]);
+        assert_eq!(merge(&[square(0.0, 100.0), square(1e16, 128.0)]), Err("nothing of them is left"));
+        for lost in [[square(0.0, 1e10), square(1e16, 128.0)], [wide.clone(), thin(5e8)]] {
+            assert_eq!(merge(&lost), Err("one is too small or thin beside the distance between them"));
+        }
+        assert_eq!(merge(&[square(0.0, 1.0), square(1.0, f64::NAN)]), Err("one has a coordinate that isn't a number"));
+        // Slivers along a neighbour, or in it, are in the result; one with no area has none to lose.
+        let sliver = poly(&[(100.0, 0.0), (100.0 + 1e-9, 50.0), (100.0, 100.0), (100.0, 0.0)]);
+        for kept in [
+            [square(0.0, 100.0), sliver],
+            [square(0.0, 1e6), poly(&[(1e6, 5.0), (1e6 + 1e-5, 5.5), (1e6, 6.0), (1e6, 5.0)])],
+            [wide, thin(1e7)],
+            [square(0.0, 1e10), square(1e16, 1e9)],
+            [square(0.0, 100.0), square(1e6, 100.0)],
+            [square(0.0, 100.0), square(1e6, 0.0)],
+        ] {
+            assert!(merge(&kept).is_ok(), "{kept:?}: {:?}", merge(&kept));
+        }
     }
 
     /// A polygon with a coordinate that isn't finite: the checks skip it and count it, and Merge refuses
@@ -1202,7 +1226,7 @@ mod tests {
             let Geometry::Polygon(parts) = &mut pole else { panic!("a polygon") };
             parts[0][0][2].y = bad;
             for broken in [broken, pole] {
-                assert!(merge(&[square(0.0), broken.clone()]).is_none() && merge(&[square(0.0), square(1.0)]).is_some());
+                assert!(merge(&[square(0.0), broken.clone()]).is_err() && merge(&[square(0.0), square(1.0)]).is_ok());
                 let mut ds = Dataset::new("d", rustgis_data::GeometryType::Polygon, vec![]);
                 ds.push(Some(square(0.0)), vec![]);
                 ds.push(Some(broken), vec![]);
