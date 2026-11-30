@@ -68,6 +68,27 @@ fn a_field_the_layer_does_not_have_or_named_twice_is_refused() {
     }
 }
 
+/// A field removed after the table chose it keeps its column through later changes of the list;
+/// a name the table doesn't hold is still refused (#3409).
+#[test]
+fn a_field_the_table_holds_stays_in_a_new_list_after_the_layer_loses_it() {
+    let (mut s, id) = tabled();
+    let [b, a] = two_fields(&s);
+    update(&mut s, id, json!({"fields": [b, a]})).unwrap();
+    s.run("edit.deleteField", &json!({"layer": "Countries", "field": b})).unwrap();
+    update(&mut s, id, json!({"fields": [a, b]})).unwrap();
+    assert_eq!(table(&s, id)["fields"], json!([a, b]));
+    // Only as the table spells it, once, and no other name the layer lacks.
+    for (fields, said) in [(json!([a, b.to_uppercase()]), "no field"), (json!([b, b]), "twice"), (json!([b, "nope"]), "no field 'nope'")] {
+        refused(&mut s, "layout.update", json!({"element": id, "fields": fields}), said);
+    }
+    // A new table, or another layer, holds no such name.
+    refused(&mut s, "layout.addElement", json!({"kind": "table", "layer": "Countries", "fields": [b]}), "no field");
+    refused(&mut s, "layout.update", json!({"element": id, "layer": "Cities", "fields": [b]}), "no field");
+    update(&mut s, id, json!({"fields": [a]})).unwrap();
+    refused(&mut s, "layout.update", json!({"element": id, "fields": [a, b]}), "no field");
+}
+
 #[test]
 fn fields_of_the_wrong_type_are_refused() {
     let (mut s, id) = tabled();
