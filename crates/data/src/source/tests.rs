@@ -3528,8 +3528,9 @@ fn a_csv_export_takes_x_and_y_in_a_system_asked_for() {
 }
 
 /// A catalog index as AlphaEarth's is (a `bbox` struct, a nested `assets.data.href`), and patch
-/// embeddings as Earth Index's are (a fixed-size list of floats a point), in row groups of 50.
-fn write_index_and_vectors() -> Vec<u8> {
+/// embeddings as Earth Index's are (a fixed-size list of floats a point), in row groups of 50, with
+/// `geo` metadata.
+fn write_index_and_vectors(geo: &str) -> Vec<u8> {
     use arrow_array::builder::{FixedSizeListBuilder, Float32Builder};
     use arrow_array::{BinaryArray, Float64Array, RecordBatch, StringArray, StructArray};
     use arrow_schema::{DataType, Field as AField, Fields, Schema};
@@ -3566,7 +3567,6 @@ fn write_index_and_vectors() -> Vec<u8> {
         Arc::new(assets),
         Arc::new(emb),
     ];
-    let geo = r#"{"version":"1.0.0","primary_column":"geometry","columns":{"geometry":{"encoding":"WKB","geometry_types":["Point"]}}}"#;
     let props = ::parquet::file::properties::WriterProperties::builder()
         .set_max_row_group_row_count(Some(50))
         .set_key_value_metadata(Some(vec![::parquet::file::metadata::KeyValue::new("geo".to_string(), geo.to_string())]))
@@ -3580,7 +3580,9 @@ fn write_index_and_vectors() -> Vec<u8> {
 
 #[test]
 fn nested_columns_and_vectors_by_address() {
-    let bytes = write_index_and_vectors();
+    let bytes = write_index_and_vectors(
+        r#"{"version":"1.0.0","primary_column":"geometry","columns":{"geometry":{"encoding":"WKB","geometry_types":["Point"]}}}"#,
+    );
     let url = "https://test.example/index.parquet";
     remote::testing::serve(url, bytes.clone());
     let e = Extent::new(10.0, 10.0, 40.0, 30.0);
@@ -3612,6 +3614,32 @@ fn nested_columns_and_vectors_by_address() {
         remote::testing::serve(&cut, bytes[bytes.len() - n..].to_vec());
         let _ = vectors_url_blocking(&cut, e, "embedding".into(), (100, 10_000));
     }
+}
+
+/// Points and rows found by place are in the file's own system, and refused when the file doesn't
+/// say it.
+#[test]
+fn vectors_and_index_rows_by_address_keep_to_the_files_system() {
+    let geo = |crs: &str| {
+        format!(
+            r#"{{"version":"2.0.0","primary_column":"geometry","columns":{{"geometry":{{"encoding":"WKB","geometry_types":["Point"],"crs":{crs}}}}}}}"#
+        )
+    };
+    // Degrees' numbers as metres: all of them within a few metres of 0, 0.
+    let mercator = "https://test.example/mercator.parquet";
+    remote::testing::serve(mercator, write_index_and_vectors(&geo(r#"{"id":{"authority":"EPSG","code":3857}}"#)));
+    let near = Extent::new(-0.01, -0.01, 0.01, 0.01);
+    let v = vectors_url_blocking(mercator, near, "embedding".into(), (100, 10_000)).unwrap();
+    assert_eq!(v.points.len(), points().len());
+    assert!(v.points.iter().all(|(x, y)| near.contains(Coord::new(*x, *y))));
+    let far = Extent::new(10.0, 10.0, 40.0, 30.0);
+    assert!(vectors_url_blocking(mercator, far, "embedding".into(), (100, 10_000)).unwrap().points.is_empty());
+    let unknown = "https://test.example/unknown.parquet";
+    remote::testing::serve(unknown, write_index_and_vectors(&geo("null")));
+    let refused = vectors_url_blocking(unknown, far, "embedding".into(), (100, 10_000)).err().unwrap().to_string();
+    assert!(refused.contains("coordinate system is unknown"), "{refused}");
+    let refused = query_url_blocking(unknown, vec![], Request { extent: Some(far), limit: 10, own: None }).unwrap_err().to_string();
+    assert!(refused.contains("coordinate system is unknown"), "{refused}");
 }
 
 #[test]

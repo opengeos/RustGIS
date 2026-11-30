@@ -11,6 +11,8 @@
 //! chunks of the rows the read takes, each set fetched in one round. Files without a covering are
 //! downloaded whole instead.
 
+mod declared;
+
 use super::remote::{self, Remote};
 use super::{Batch, FeatureSource, Reproject, Request, Sampler, SourceInfo, clamp_limit};
 use crate::raster::Crs;
@@ -241,60 +243,21 @@ fn remote_reader(file: &Arc<Remote>) -> Result<Arc<RemoteFile>> {
 }
 
 impl ParquetSource {
-    /// Opens a GeoParquet from its `geo` metadata: geometry column, types, bbox and coordinate
-    /// system, noting Z or M values (which reading drops).
+    /// Opens a GeoParquet from its geometry column's native type and its `geo` metadata (column,
+    /// types, bbox and coordinate system), noting Z or M values (which reading drops).
     fn new(reader: Arc<dyn FileReader>, name: &str, remote: Option<Arc<Remote>>) -> Result<Self> {
         let md = reader.metadata();
         validate_chunks(md)?;
         let schema = md.file_metadata().schema_descr();
-        let kv = md.file_metadata().key_value_metadata();
-        let geo: Option<serde_json::Value> = kv
-            .and_then(|kv| kv.iter().find(|k| k.key == "geo"))
-            .and_then(|k| k.value.as_deref())
-            .and_then(|v| serde_json::from_str(v).ok());
+        let column = declared::Column::find(md)?;
+        let (primary, geom_col) = (column.name.clone(), column.leaf);
         // Top-level leaf columns by name (nested ones are left out of the fields).
         let top = |i: usize| -> Option<String> {
             let c = schema.column(i);
             (c.path().parts().len() == 1 && c.max_rep_level() == 0).then(|| c.name().to_string())
         };
-        let leaf_named = |n: &str| (0..schema.num_columns()).find(|&i| top(i).as_deref() == Some(n));
-        // The geometry column: the metadata's primary column, else a binary column with a usual name.
-        let primary = geo.as_ref().and_then(|g| g.get("primary_column")).and_then(|v| v.as_str()).map(str::to_string).or_else(|| {
-            ["geometry", "geom", "wkb_geometry", "the_geom", "wkb"]
-                .into_iter()
-                .find(|n| leaf_named(n).is_some_and(|i| schema.column(i).physical_type() == Physical::BYTE_ARRAY))
-                .map(str::to_string)
-        });
-        let Some(primary) = primary else {
-            return Err(DataError::Format("not a GeoParquet file: no geometry column".into()));
-        };
-        let col_meta = geo.as_ref().and_then(|g| g.get("columns")).and_then(|c| c.get(&primary));
-        let encoding = col_meta.and_then(|c| c.get("encoding")).and_then(|v| v.as_str()).unwrap_or("WKB");
-        if !encoding.eq_ignore_ascii_case("wkb") {
-            return Err(DataError::Unsupported(format!("GeoParquet geometry encoding '{encoding}' (only WKB is read)")));
-        }
-        let geom_col = leaf_named(&primary).ok_or_else(|| DataError::Format(format!("no column '{primary}'")))?;
-        if schema.column(geom_col).physical_type() != Physical::BYTE_ARRAY {
-            return Err(DataError::Format(format!("geometry column '{primary}' is not binary")));
-        }
-        let mut notes = crate::loss::Notes::new();
-        let crs = col_meta.and_then(|c| c.get("crs"));
-        let code = crs_code(crs);
-        // Another body's system is said, or refused when its coordinates aren't longitude/latitude.
-        let other_body = crs.filter(|_| code.is_none()).and_then(crate::raster::planetary::projjson);
-        if let Some(crate::raster::planetary::Declared::Refused(e)) = &other_body {
-            return Err(DataError::Format(format!("its coordinate system: {e}")));
-        }
-        if let Some(crate::raster::planetary::Declared::LonLat { note, .. }) = &other_body {
-            notes.push(format!("its coordinate system: {note}"));
-        } else if code.is_none() && crs.is_some_and(|c| !c.is_null() && !is_crs84(c)) {
-            // A coordinate system given without an EPSG code (and not OGC:CRS84) can't be converted.
-            notes.push(crate::loss::Note::loss(
-                crate::loss::LossCode::AssumedCrs,
-                "its coordinate system has no EPSG code; read as longitude/latitude",
-            ));
-        }
-        let reproject = Reproject::from_epsg(code, &mut notes);
+        let reproject = column.reproject.clone();
+        let col_meta = column.meta();
         let covering = find_covering(md, col_meta, &primary);
         let declared_covering = col_meta.and_then(|c| c.get("covering")).and_then(|c| c.get("bbox")).is_some();
 
@@ -322,7 +285,7 @@ impl ParquetSource {
                 parts => parts.first().cloned(),
             })
             .collect();
-        let geometries = geo.as_ref().and_then(|g| g.get("columns")).and_then(|c| c.as_object());
+        let geometries = column.columns().and_then(|c| c.as_object());
         let left_out: Vec<(String, String)> = schema
             .root_schema()
             .get_fields()
@@ -372,7 +335,7 @@ impl ParquetSource {
             count,
             crs: reproject.label(),
             indexed: covering.is_some(),
-            notes,
+            notes: column.notes.clone(),
             zm_dropped: false,
         };
         info.note_columns(
@@ -402,7 +365,7 @@ impl ParquetSource {
             _workspace: None,
         };
         if untyped {
-            match src.peek_zm() {
+            match src.peek().map(|(zm, _)| zm) {
                 Some(true) => src.info.drop_zm(None),
                 Some(false) => {}
                 None => src.info.notes.push("couldn't tell whether it has Z or M values, which RustGIS doesn't keep"),
@@ -411,15 +374,20 @@ impl ParquetSource {
         if src.info.geometry_type == GeometryType::None {
             src.info.geometry_type = super::peek_kind(&src);
         }
+        if column.unknown_crs {
+            let known = Some(src.info.extent).filter(|e| !e.is_empty()).or_else(|| src.peek().map(|(_, e)| e));
+            src.info.notes.push(declared::unknown_note(&known.unwrap_or(Extent::EMPTY)));
+        }
         Ok(src)
     }
 
-    /// Whether any of the first 16 geometries has Z or M values; `None` when they can't be read
-    /// here (a remote file's first row group not fetched yet).
-    fn peek_zm(&self) -> Option<bool> {
+    /// Whether any of the first 16 geometries has Z or M values, and the box of their coordinates
+    /// as the file holds them; `None` when they can't be read here (a remote file's first row group
+    /// not fetched yet).
+    fn peek(&self) -> Option<(bool, Extent)> {
         let md = self.reader.metadata();
         if md.num_row_groups() == 0 {
-            return Some(false);
+            return Some((false, Extent::EMPTY));
         }
         if let Some(file) = &self.remote
             && !want_chunks(file, md, &[0], &[self.geom_col]).ok()?
@@ -429,7 +397,11 @@ impl ParquetSource {
         let rows = usize::try_from(md.row_group(0).num_rows()).unwrap_or(0).min(16);
         let rg = self.reader.get_row_group(0).ok()?;
         let geoms = read_bytes(rg.as_ref(), self.geom_col, &vec![true; rows], &Budget::new(self.decoded_limit(), 0)).ok()?;
-        Some(geoms.iter().filter_map(|b| b.as_deref()).any(wkb::has_zm))
+        let mut extent = Extent::EMPTY;
+        for g in geoms.iter().filter_map(|b| wkb::decode(b.as_deref()?)) {
+            extent = extent.union(&g.extent());
+        }
+        Some((geoms.iter().filter_map(|b| b.as_deref()).any(wkb::has_zm), extent))
     }
 }
 
@@ -1622,9 +1594,17 @@ fn crs_code(crs: Option<&serde_json::Value>) -> Option<u32> {
     }
     let id = crs.get("id")?;
     let authority = id.get("authority").and_then(|a| a.as_str()).unwrap_or("");
+    // The longitude/latitude of NAD 83 and NAD 27.
+    if let (true, Some(code)) = (authority.eq_ignore_ascii_case("OGC"), id.get("code").and_then(|c| c.as_str())) {
+        return match code.to_ascii_uppercase().as_str() {
+            "CRS83" => Some(4269),
+            "CRS27" => Some(4267),
+            _ => None,
+        };
+    }
     let code = id.get("code").and_then(|c| c.as_u64().or_else(|| c.as_str().and_then(|s| s.parse().ok())))?;
     match authority.to_ascii_uppercase().as_str() {
-        "EPSG" => u32::try_from(code).ok(),
+        "EPSG" => u32::try_from(code).ok().filter(|c| *c != 0),
         // OGC:CRS84 is longitude/latitude.
         _ => None,
     }
@@ -2194,7 +2174,8 @@ const MAX_DIMS: usize = 8192;
 const MAX_VECTOR_VALUES: usize = if cfg!(target_arch = "wasm32") { 8 << 20 } else { 32 << 20 };
 
 /// Reads the points of a GeoParquet in `extent` (longitude/latitude) with the vectors of a list
-/// column (`column`, such as `embedding`), from a file by its web address. The geometry of every
+/// column (`column`, such as `embedding`), from a file by its web address, in longitude/latitude.
+/// A file opening which would give a notice is refused. The geometry of every
 /// row group is read (it has no bbox covering), then the vectors of those holding points in the
 /// extent: at most `max_groups` of them and `max_points` points, or an error saying how many the
 /// extent needs. Fails with [`remote::NEED`] until the bytes it needs are fetched (run it with
@@ -2204,8 +2185,15 @@ pub fn read_vectors(file: &Arc<Remote>, extent: &Extent, column: &str, max_group
     let md = reader.metadata();
     let schema = md.file_metadata().schema_descr();
     let leaf = |pred: &dyn Fn(&ColumnDescPtr) -> bool| (0..schema.num_columns()).find(|&i| pred(&schema.column(i)));
-    let geom = leaf(&|c| c.path().string() == "geometry" && c.physical_type() == Physical::BYTE_ARRAY)
-        .ok_or_else(|| DataError::Format("GeoParquet: no geometry column".into()))?;
+    let geometry = declared::Column::find(md)?;
+    // A caller gets points alone, so what can't be read without a word is refused.
+    if let Some(note) = geometry.notes.texts().next() {
+        return Err(DataError::Format(format!("GeoParquet: {note}")));
+    }
+    if geometry.unknown_crs {
+        return Err(DataError::Format("GeoParquet: the file says its coordinate system is unknown".into()));
+    }
+    let (geom, to_lonlat) = (geometry.leaf, geometry.reproject.t.as_ref());
     let prefix = format!("{column}.");
     let vec_col = leaf(&|c| {
         c.path().string().starts_with(&prefix) && c.max_rep_level() == 1 && matches!(c.physical_type(), Physical::FLOAT | Physical::DOUBLE)
@@ -2231,7 +2219,10 @@ pub fn read_vectors(file: &Arc<Remote>, extent: &Extent, column: &str, max_group
             .iter()
             .enumerate()
             .filter_map(|(r, b)| match b.as_deref().and_then(wkb::decode) {
-                Some(crate::Geometry::Point(c)) if extent.contains(c) => Some((r, (c.x, c.y))),
+                Some(crate::Geometry::Point(c)) => {
+                    let c = to_lonlat.map_or(Some(c), |t| t.to_lonlat(c))?;
+                    extent.contains(c).then_some((r, (c.x, c.y)))
+                }
                 _ => None,
             })
             .collect();

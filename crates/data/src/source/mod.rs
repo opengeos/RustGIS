@@ -818,6 +818,11 @@ pub type Queried = (Vec<crate::Field>, Batch);
 fn query_now(file: &std::sync::Arc<remote::Remote>, columns: &[String], req: &Request) -> Result<Queried> {
     let cols: Vec<&str> = columns.iter().map(String::as_str).collect();
     let src = parquet::ParquetSource::open_remote(file.clone(), &url_name(file.url()))?.with_columns(&cols).exact();
+    // Rows found by place are the wrong ones when the places are only assumed, and a caller gets
+    // no notice of it.
+    if let Some(note) = src.info().notes.iter().find(|n| n.loss == Some(crate::loss::LossCode::AssumedCrs)) {
+        return Err(DataError::Format(format!("GeoParquet: {}", note.as_str())));
+    }
     let batch = src.read(req)?;
     Ok((src.info().fields.clone(), batch))
 }
