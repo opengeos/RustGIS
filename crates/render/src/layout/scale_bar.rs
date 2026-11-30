@@ -35,7 +35,9 @@ pub(super) fn bar_number(v: f64, step: f64, decimals: Option<usize>, comma: bool
 }
 
 /// `v` with `places` decimals and its thousands apart, with a decimal comma when `comma`: a scale
-/// bar's and a colorbar's labels with their decimals chosen. NaN and infinity print 0.
+/// bar's and a colorbar's labels with their decimals chosen. NaN and infinity print 0. It holds
+/// `v` to no limit: a colorbar prints it as it is, and [`bar_number`] holds a scale bar's to 1e15
+/// before calling.
 pub(super) fn fixed_number(v: f64, places: usize, comma: bool) -> String {
     let v = if v.is_finite() { v } else { 0.0 };
     let s = format!("{:.*}", places, v.abs());

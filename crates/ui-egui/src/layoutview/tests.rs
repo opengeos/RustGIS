@@ -1719,9 +1719,9 @@ fn a_colorbar_takes_its_text_size_and_decimals_in_the_format_pane() {
     h.run();
     assert_eq!(set(&h), (14.0, None));
     assert_eq!(h.state().session.undo_depth(), undo + 1, "one step");
-    h.get_by_role_and_label(Role::ComboBox, "Decimals").click();
+    h.get_by_role_and_label(Role::ComboBox, "Decimals").click_accesskit();
     h.run_steps(3);
-    h.get_by_label("2").click();
+    h.get_by_role_and_label(Role::Button, "2").click_accesskit();
     h.run_steps(3);
     assert_eq!(set(&h), (14.0, Some(2)));
     assert_eq!(h.state().session.undo_depth(), undo + 2, "one step");
