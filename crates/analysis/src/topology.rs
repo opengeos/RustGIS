@@ -9,7 +9,7 @@ use rustgis_data::overlay::Overlay as _;
 use rustgis_data::{Dataset, Geometry};
 use rustgis_geom::{Coord, Extent, MAX_LAT, WGS84_POLAR_RADIUS_M, lonlat_to_plane, plane_to_lonlat};
 
-use crate::convert::{Plane, from_multipolygon, from_plane, own_length, own_unit_m, plane, to_multipolygon, to_plane};
+use crate::convert::{Plane, from_multipolygon, from_plane, own_length, own_unit_m, plane, polygon_not_finite, to_multipolygon, to_plane};
 
 /// A topology problem: the rows involved and where it is, in the coordinates the layer was given
 /// in (longitude/latitude, or a projected system's own in a run there).
@@ -82,10 +82,10 @@ pub fn merge(geoms: &[Geometry]) -> Option<Geometry> {
     match geoms.first()? {
         Geometry::Polygon(_) => {
             // Refused, not merged without a part: the features merged are deleted.
-            let polys: Vec<geo::MultiPolygon<f64>> = geoms.iter().filter_map(to_multipolygon).collect();
-            if !polys.iter().all(finite) {
+            if geoms.iter().any(polygon_not_finite) {
                 return None;
             }
+            let polys: Vec<geo::MultiPolygon<f64>> = geoms.iter().filter_map(to_multipolygon).collect();
             let all: Vec<geo::Polygon<f64>> = polys.into_iter().flat_map(|m| m.0).collect();
             from_multipolygon(&rustgis_data::overlay::union_all(all.iter()))
         }
@@ -118,11 +118,6 @@ pub fn explode(g: &Geometry) -> Vec<Geometry> {
     }
 }
 
-fn finite(mp: &geo::MultiPolygon<f64>) -> bool {
-    use geo::CoordsIter;
-    mp.coords_iter().all(|c| c.x.is_finite() && c.y.is_finite())
-}
-
 fn polygons(ds: &Dataset, rows: &[usize]) -> Vec<(usize, geo::MultiPolygon<f64>, geo::Rect<f64>)> {
     rows.iter()
         .filter_map(|r| {
@@ -135,7 +130,7 @@ fn polygons(ds: &Dataset, rows: &[usize]) -> Vec<(usize, geo::MultiPolygon<f64>,
 
 /// The rows whose coordinates are all finite, which the overlay can take, and how many aren't.
 fn usable(ds: &Dataset, rows: &[usize]) -> (Vec<usize>, usize) {
-    let whole = |r: &usize| ds.features.get(*r).and_then(|f| f.geometry.as_ref()).and_then(to_multipolygon).is_none_or(|m| finite(&m));
+    let whole = |r: &usize| !ds.features.get(*r).and_then(|f| f.geometry.as_ref()).is_some_and(polygon_not_finite);
     let usable: Vec<usize> = rows.iter().copied().filter(whole).collect();
     let skipped = rows.len().saturating_sub(usable.len());
     (usable, skipped)
@@ -1165,12 +1160,17 @@ mod tests {
             let mut broken = square(1.0);
             let Geometry::Polygon(parts) = &mut broken else { panic!("a polygon") };
             parts[0][0][2].x = bad;
-            assert!(merge(&[square(0.0), broken.clone()]).is_none() && merge(&[square(0.0), square(1.0)]).is_some());
-            let mut ds = Dataset::new("d", rustgis_data::GeometryType::Polygon, vec![]);
-            ds.push(Some(square(0.0)), vec![]);
-            ds.push(Some(broken), vec![]);
-            assert_eq!((overlaps(&ds, &[0, 1]).skipped, gaps(&ds, &[0, 1]).skipped), (1, 1));
-            assert_eq!((overlaps(&ds, &[0]).skipped, gaps(&ds, &[0]).skipped), (0, 0));
+            let mut pole = square(1.0);
+            let Geometry::Polygon(parts) = &mut pole else { panic!("a polygon") };
+            parts[0][0][2].y = bad;
+            for broken in [broken, pole] {
+                assert!(merge(&[square(0.0), broken.clone()]).is_none() && merge(&[square(0.0), square(1.0)]).is_some());
+                let mut ds = Dataset::new("d", rustgis_data::GeometryType::Polygon, vec![]);
+                ds.push(Some(square(0.0)), vec![]);
+                ds.push(Some(broken), vec![]);
+                assert_eq!((overlaps(&ds, &[0, 1]).skipped, gaps(&ds, &[0, 1]).skipped), (1, 1));
+                assert_eq!((overlaps(&ds, &[0]).skipped, gaps(&ds, &[0]).skipped), (0, 0));
+            }
         }
     }
 

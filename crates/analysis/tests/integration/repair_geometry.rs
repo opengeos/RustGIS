@@ -1087,7 +1087,7 @@ fn postgis_examples() -> Vec<(Vec<Vec<(f64, f64)>>, f64)> {
 /// The two examples of overlapping parts in the PostGIS manual's ST_MakeValid page
 /// (https://postgis.net/docs/ST_MakeValid.html), whose "structure" method gives one polygon for
 /// each, as merging the parts does here. The manual gives no areas: the expected ones are this
-/// tool's own (geo's overlay), pinned so that a change shows, and checked against what any union
+/// tool's own (the boolean overlay), pinned so that a change shows, and checked against what any union
 /// of the parts must cover: at least the largest part, less than all of them added up.
 #[test]
 fn the_postgis_manual_examples_merge_into_one_polygon() {

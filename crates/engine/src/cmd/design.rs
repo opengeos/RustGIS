@@ -1701,6 +1701,9 @@ fn merge(s: &mut Session, _: &Json) -> CmdResult {
     }
     let merged = {
         let _plane = own.then(|| rustgis_analysis::convert::install(rustgis_analysis::convert::run_plane_for(l.dataset.coord_crs())));
+        if geoms.iter().any(rustgis_analysis::convert::polygon_not_finite) {
+            return Err("these features can't be merged: one has a coordinate that isn't a number".into());
+        }
         rustgis_analysis::topology::merge(&geoms).ok_or("these features can't be merged")?
     };
     let merged = if own {

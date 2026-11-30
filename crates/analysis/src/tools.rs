@@ -19,7 +19,7 @@ use std::borrow::Cow;
 use std::collections::{HashMap, HashSet, TryReserveError, VecDeque};
 use std::ops::ControlFlow;
 
-use crate::convert::{from_line, from_multipolygon, from_point, reaches_poles, to_geo, to_multiline, to_multipolygon};
+use crate::convert::{from_line, from_multipolygon, from_point, polygon_not_finite, reaches_poles, to_geo, to_multiline, to_multipolygon};
 use crate::geodesic::{PARALLEL_FEATURES, VERTEX_BUDGET_ERROR, geodesic_buffer_with_limit, geodesic_buffers_with_limit};
 use crate::{Inputs, Output, OutputLayer, ParamKind as K, ParamSpec as P, ToolResult, ToolSpec};
 
@@ -1637,18 +1637,13 @@ fn result(ds: Dataset, msg: String) -> Result<ToolResult, String> {
 /// coordinate that isn't finite, or a point or line, which a polygon layer can hold (Minimum Bounding
 /// Geometry writes its flat hulls so).
 fn polygon_of(g: &Geometry) -> Option<MultiPolygon<f64>> {
-    to_multipolygon(g).filter(|_| !unusable(g)).filter(|mp| mp.0.iter().any(|p| !p.exterior().0.is_empty()))
+    to_multipolygon(g).filter(|_| !polygon_not_finite(g)).filter(|mp| mp.0.iter().any(|p| !p.exterior().0.is_empty()))
 }
 
-/// Whether a geometry is a polygon with a coordinate that isn't finite, which no overlay can cut.
-fn unusable(g: &Geometry) -> bool {
-    to_multipolygon(g).is_some_and(|mp| mp.coords_iter().any(|c| !(c.x.is_finite() && c.y.is_finite())))
-}
-
-/// Says which input features `tool` can't cut ([`unusable`]), when there are any: those kept as they
+/// Says which input features `tool` can't cut ([`polygon_not_finite`]), when there are any: those kept as they
 /// are in a message, as nothing of them is lost, those left out as a loss.
 fn say_uncut(r: &mut ToolResult, tool: &str, ds: &Dataset, rows: &[usize], kept: bool) {
-    let n = rows.iter().filter(|&&r| ds.features.get(r).and_then(|f| f.geometry.as_ref()).is_some_and(unusable)).count();
+    let n = rows.iter().filter(|&&r| ds.features.get(r).and_then(|f| f.geometry.as_ref()).is_some_and(polygon_not_finite)).count();
     let what = if kept { "kept as they are, not cut" } else { "left out" };
     let text = format!("{tool}: {n} feature(s) of '{}' {what}: they have a coordinate that isn't a number", ds.name);
     match (n, kept) {
@@ -1963,7 +1958,11 @@ fn part(g: &Geometry, mask: &MultiPolygon<f64>, inside: bool) -> Option<Geometry
         Geometry::Polygon(_) => {
             to_multipolygon(g).and_then(|m| from_multipolygon(&if inside { m.intersection(mask) } else { m.difference(mask) }))
         }
-        Geometry::Line(_) => to_multiline(g).and_then(|m| from_line(&mask.clip(&m, !inside))),
+        // Broken here, in the line's own coordinates: an infinite latitude is a pole in the plane.
+        Geometry::Line(parts) => {
+            let runs = parts.iter().flat_map(|p| p.split(|c| !c.is_finite())).map(crate::convert::ring);
+            from_line(&mask.clip(&geo::MultiLineString::new(runs.collect()), !inside))
+        }
         Geometry::Point(_) | Geometry::MultiPoint(_) => {
             let pts: &[Coord] = match g {
                 Geometry::Point(c) => std::slice::from_ref(c),
@@ -2381,7 +2380,7 @@ fn clip_on(inp: &dyn Inputs, p: &Json, threads: Option<usize>, cache_bytes: Opti
     let mut out = copy_schema(ds, out_name(p, format!("{}_Clip", ds.name)), ds.geometry_type);
     let mut slivers = 0;
     let input_rows = rows(inp, p, "input", ds);
-    let nothing = |g: &Geometry| g.coord_count() == 0 || unusable(g);
+    let nothing = |g: &Geometry| g.coord_count() == 0 || polygon_not_finite(g);
     // Input features without geometry, with an empty one, or a polygon with a coordinate that isn't
     // finite: nothing of them can be kept.
     let without = input_rows.iter().filter(|&&r| ds.features.get(r).is_some_and(|f| f.geometry.as_ref().is_none_or(nothing))).count();
@@ -2513,7 +2512,10 @@ fn clip_on(inp: &dyn Inputs, p: &Json, threads: Option<usize>, cache_bytes: Opti
     if without > 0 {
         r.losses.push(rustgis_data::loss::LossMessage {
             code: rustgis_data::loss::LossCode::DroppedFeature,
-            text: format!("Clip: {without} feature(s) of '{}' left out: they have no geometry to clip", ds.name),
+            text: format!(
+                "Clip: {without} feature(s) of '{}' left out: they have no geometry to clip, or a coordinate that isn't a number",
+                ds.name
+            ),
         });
     }
     r.messages.extend(left.notes("Clip", &clip_ds.name));
@@ -2747,7 +2749,7 @@ impl Overlay {
 /// left out. A feature no zone overlaps is its own part outside, coordinates untouched; one that
 /// is cut comes out rebuilt, its overlapping parts unioned (see [`dissolved`]).
 fn cut(g: &Geometry, zones: &[Zone], index: (&ExtentIndex, &AtPoles), outside: bool) -> (Vec<(usize, Geometry)>, Option<Geometry>) {
-    if unusable(g) {
+    if polygon_not_finite(g) {
         return (Vec::new(), outside.then(|| g.clone()));
     }
     let ext = g.extent();
@@ -2796,7 +2798,7 @@ fn rest_outside(g: &Geometry, whole: &Geometry, hit: &[&Zone]) -> Option<Geometr
 /// extent meets the feature's are tested. A feature no zone cuts is kept as it is, coordinates
 /// untouched: a polygon that at most touches them, a line or point that doesn't meet them.
 fn outside(g: &Geometry, zones: &[Zone], index: (&ExtentIndex, &AtPoles)) -> Option<Geometry> {
-    if unusable(g) {
+    if polygon_not_finite(g) {
         return Some(g.clone());
     }
     let ext = g.extent();
@@ -3270,7 +3272,7 @@ fn split_on(inp: &dyn Inputs, p: &Json, threads: Option<usize>) -> Result<ToolRe
     let mut located = Vec::new();
     for row in rows(inp, p, "input", ds) {
         crate::control::check()?;
-        if let Some(geometry) = ds.features.get(row).and_then(|feature| feature.geometry.as_ref()).filter(|g| !unusable(g)) {
+        if let Some(geometry) = ds.features.get(row).and_then(|feature| feature.geometry.as_ref()).filter(|g| !polygon_not_finite(g)) {
             located.push((row, geometry.extent()));
         }
     }
@@ -3557,14 +3559,14 @@ fn dissolve(inp: &dyn Inputs, p: &Json) -> Result<ToolResult, String> {
     // Features read, none with a polygon: an unusable result, so an error saying why.
     if n == 0 && not_polygons > 0 {
         return Err(format!(
-            "Dissolve: none of the {not_polygons} feature(s) has a polygon: no geometry, an empty polygon, or a point or line"
+            "Dissolve: none of the {not_polygons} feature(s) has a polygon: no geometry, an empty polygon, a coordinate that isn't a number, or a point or line"
         ));
     }
     let mut messages = vec![format!("Dissolve: {n} features")];
     let mut losses: Vec<rustgis_data::loss::LossMessage> = Vec::new();
     if not_polygons > 0 {
         losses.push(rustgis_data::loss::LossMessage { code: rustgis_data::loss::LossCode::DroppedFeature, text: format!(
-            "Dissolve: {not_polygons} feature(s) left out, with their values: no geometry, an empty polygon, or a point or line rather than a polygon"
+            "Dissolve: {not_polygons} feature(s) left out, with their values: no geometry, an empty polygon, a coordinate that isn't a number, or a point or line rather than a polygon"
         ) });
     }
     if no_shape > 0 {
@@ -7299,7 +7301,7 @@ fn tabulate_intersection(inp: &dyn Inputs, p: &Json) -> Result<ToolResult, Strin
     // no polygon, so no area to tabulate. The area is taken in longitude and latitude.
     let has_shape = |g: &Geometry| {
         matches!(g, Geometry::Polygon(polys) if polys.iter().any(|rings| rings.first().is_some_and(|r| lonlat_ring_area(r) > 0.0)))
-            && !unusable(g)
+            && !polygon_not_finite(g)
     };
     let shapeless = |ds: &Dataset, rs: &[usize]| {
         rs.iter().filter(|&&r| ds.features.get(r).and_then(|f| f.geometry.as_ref()).is_none_or(|g| !has_shape(g))).count()
@@ -10299,7 +10301,7 @@ mod tests {
         assert_eq!(
             note.as_deref(),
             Some(
-                "DroppedFeature: Dissolve: 4 feature(s) left out, with their values: no geometry, an empty polygon, or a point or line rather than a polygon"
+                "DroppedFeature: Dissolve: 4 feature(s) left out, with their values: no geometry, an empty polygon, a coordinate that isn't a number, or a point or line rather than a polygon"
             )
         );
         assert_eq!(notice(false), (1, Some(2.0), Some(3.0), None));
@@ -15964,7 +15966,7 @@ mod tests {
         let m = Map(HashMap::from([("input".to_string(), input), ("clean".to_string(), clean), ("masks".to_string(), masks)]));
         let lossy = clip(&m, &serde_json::json!({"input": "input", "clip": "masks"})).unwrap();
         assert!(
-            said(&lossy).iter().any(|m| m == "DroppedFeature: Clip: 4 feature(s) of 'input' left out: they have no geometry to clip"),
+            said(&lossy).iter().any(|m| m == "DroppedFeature: Clip: 4 feature(s) of 'input' left out: they have no geometry to clip, or a coordinate that isn't a number"),
             "{:?}",
             said(&lossy)
         );
@@ -15979,49 +15981,75 @@ mod tests {
     #[test]
     fn overlay_tools_say_which_inputs_they_cannot_cut() {
         // One of its two parts is good, and meets the other layer: the whole feature counts.
-        let mut broken = sq(0.0, 0.0, 1.0);
-        if let Geometry::Polygon(parts) = &mut broken {
-            let mut bad = parts[0].clone();
-            bad[0][2].x = f64::NAN;
-            parts.push(bad);
-        }
-        let of = |name: &str, shapes: Vec<Geometry>| {
-            let mut ds = Dataset::new(name, GeometryType::Polygon, vec![]);
-            for g in shapes {
-                ds.push(Some(g), vec![]);
+        // An infinite latitude, a pole once in the analysis plane, is asked of the geometry itself: the
+        // tools refuse it before.
+        let broken = |x: f64, y: f64| {
+            let mut g = sq(0.0, 0.0, 1.0);
+            if let Geometry::Polygon(parts) = &mut g {
+                let mut bad = parts[0].clone();
+                (bad[0][2].x, bad[0][2].y) = (x, y);
+                parts.push(bad);
             }
-            (name.to_string(), ds)
+            g
         };
-        let m = Map(HashMap::from([
-            of("input", vec![sq(0.0, 0.0, 1.0), broken]),
-            of("clean", vec![sq(0.0, 0.0, 1.0)]),
-            of("b", vec![sq(0.5, 0.0, 1.0)]),
-        ]));
-        for (id, other, kept) in [
-            ("erase", "erase", true),
-            ("identity", "overlay", true),
-            ("union", "overlay", true),
-            ("symmetricalDifference", "overlay", true),
-            ("update", "update", true),
-            ("intersect", "overlay", false),
-            ("split", "split", false),
-        ] {
-            let run = |input: &str| crate::run(id, &m, &serde_json::json!({"input": input, other: "b"})).unwrap();
-            let rows = |r: &ToolResult| match &r.output {
-                Output::Layer(d) => d.features.len(),
-                Output::Layers(v) => v.iter().map(|o| if let crate::OutputLayer::Vector(d) = o { d.features.len() } else { 0 }).sum(),
-                _ => 0,
+        assert!([f64::INFINITY, f64::NEG_INFINITY].iter().all(|&y| polygon_not_finite(&broken(1.0, y))));
+        for broken in [broken(f64::NAN, 1.0), broken(1.0, f64::NAN), broken(f64::INFINITY, 1.0)] {
+            let of = |name: &str, shapes: Vec<Geometry>| {
+                let mut ds = Dataset::new(name, GeometryType::Polygon, vec![]);
+                for g in shapes {
+                    ds.push(Some(g), vec![]);
+                }
+                (name.to_string(), ds)
             };
-            let (lossy, clean) = (run("input"), run("clean"));
-            let what = if kept { "kept as they are, not cut" } else { "left out" };
-            let note = format!("1 feature(s) of 'input' {what}: they have a coordinate that isn't a number");
-            assert!(said(&lossy).iter().any(|m| m.ends_with(&note)), "{id}: {:?}", said(&lossy));
-            assert!(!said(&clean).iter().any(|m| m.contains("isn't a number")), "{id}: {:?}", said(&clean));
-            assert_eq!(rows(&lossy), rows(&clean) + usize::from(kept), "{id}");
+            let m = Map(HashMap::from([
+                of("input", vec![sq(0.0, 0.0, 1.0), broken.clone()]),
+                of("bad", vec![sq(0.5, 0.0, 1.0), broken]),
+                of("clean", vec![sq(0.0, 0.0, 1.0)]),
+                of("b", vec![sq(0.5, 0.0, 1.0)]),
+            ]));
+            for (id, other, kept) in [
+                ("erase", "erase", true),
+                ("identity", "overlay", true),
+                ("union", "overlay", true),
+                ("symmetricalDifference", "overlay", true),
+                ("update", "update", true),
+                ("intersect", "overlay", false),
+                ("split", "split", false),
+            ] {
+                let run = |input: &str| crate::run(id, &m, &serde_json::json!({"input": input, other: "b"})).unwrap();
+                let rows = |r: &ToolResult| match &r.output {
+                    Output::Layer(d) => d.features.len(),
+                    Output::Layers(v) => v.iter().map(|o| if let crate::OutputLayer::Vector(d) = o { d.features.len() } else { 0 }).sum(),
+                    _ => 0,
+                };
+                let (lossy, clean) = (run("input"), run("clean"));
+                let what = if kept { "kept as they are, not cut" } else { "left out" };
+                let note = format!("1 feature(s) of 'input' {what}: they have a coordinate that isn't a number");
+                assert!(said(&lossy).iter().any(|m| m.ends_with(&note)), "{id}: {:?}", said(&lossy));
+                assert!(!said(&clean).iter().any(|m| m.contains("isn't a number")), "{id}: {:?}", said(&clean));
+                assert_eq!(rows(&lossy), rows(&clean) + usize::from(kept), "{id}");
+                // As the other layer, it takes no part.
+                let masked = crate::run(id, &m, &serde_json::json!({"input": "clean", other: "bad"})).unwrap();
+                assert_eq!(rows(&masked), rows(&clean), "{id}");
+                assert!(said(&masked).iter().any(|m| m.contains("1 feature(s) of 'bad' left out")), "{id}: {:?}", said(&masked));
+            }
+            let tabulate =
+                |zones: &str| crate::run("tabulateIntersection", &m, &serde_json::json!({"zones": zones, "classes": "b"})).unwrap();
+            let no_polygon = |r: &ToolResult| said(r).iter().any(|m| m.contains("feature has no polygon and was left out"));
+            assert!(no_polygon(&tabulate("input")) && !no_polygon(&tabulate("clean")), "{:?}", said(&tabulate("input")));
         }
-        let tabulate = |zones: &str| crate::run("tabulateIntersection", &m, &serde_json::json!({"zones": zones, "classes": "b"})).unwrap();
-        let no_polygon = |r: &ToolResult| said(r).iter().any(|m| m.contains("feature has no polygon and was left out"));
-        assert!(no_polygon(&tabulate("input")) && !no_polygon(&tabulate("clean")), "{:?}", said(&tabulate("input")));
+    }
+
+    /// A line breaks at a coordinate that isn't a number: an infinite latitude isn't taken for a pole.
+    #[test]
+    fn clip_breaks_a_line_at_a_coordinate_that_is_not_a_number() {
+        let at = |x, y| Coord::new(x, y);
+        let mask = union_all(&to_multipolygon(&sq(0.0, 0.0, 1.0)).unwrap());
+        for bad in [at(0.75, f64::INFINITY), at(0.75, f64::NAN), at(f64::INFINITY, 0.5)] {
+            let line = Geometry::Line(vec![vec![at(0.25, 0.5), at(0.5, 0.5), bad]]);
+            let Some(Geometry::Line(parts)) = part(&line, &mask, true) else { panic!("a line") };
+            assert!(parts.iter().flatten().all(|c| (c.y - 0.5).abs() < 1e-8 && c.x < 0.5 + 1e-8), "{parts:?}");
+        }
     }
 
     /// A shared diagonal becomes a small positive-area overlap when the mask is normalized.

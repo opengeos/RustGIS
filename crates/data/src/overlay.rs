@@ -144,6 +144,9 @@ fn multipolygon(shapes: Vec<Vec<Vec<Point>>>, near: Near) -> MultiPolygon<f64> {
 pub fn grid_step(pts: impl Iterator<Item = (f64, f64)>) -> Option<f64> {
     let (mut lo_x, mut lo_y, mut hi_x, mut hi_y) = (f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY);
     for (x, y) in pts {
+        if !(x.is_finite() && y.is_finite()) {
+            return None;
+        }
         (lo_x, lo_y, hi_x, hi_y) = (lo_x.min(x), lo_y.min(y), hi_x.max(x), hi_y.max(y));
     }
     let half = (hi_x - lo_x).max(hi_y - lo_y) * 0.5;
@@ -156,8 +159,8 @@ pub fn grid_step(pts: impl Iterator<Item = (f64, f64)>) -> Option<f64> {
 }
 
 /// The grid for `pts`, at [`grid_step`]'s step: coordinates up to 2^29.5 steps from its middle, within
-/// the 2^30 the engine's 32-bit arithmetic takes, which the 30 bits asked for here check. Points with no such step (all one point, or an extent
-/// near the limits of a float) get the engine's own grid.
+/// the 2^30 the engine's 32-bit arithmetic takes (the 30 bits asked for, which it checks). Points with
+/// no such step (all one point, or an extent near the limits of a float) get the engine's own grid.
 fn adapter<'a>(pts: impl Iterator<Item = &'a Point> + Clone) -> Adapter {
     grid_step(pts.clone().map(|&[x, y]| (x, y)))
         .and_then(|step| Adapter::try_with_iter_and_scale_and_coordinate_bits(pts.clone(), step.recip(), 30).ok())
@@ -295,7 +298,8 @@ fn union_near<'a>(polys: impl Iterator<Item = &'a Polygon<f64>>) -> MultiPolygon
             let mut path = path(&ring);
             let area = double_area(&path);
             let nothing = !hole && holed && encloses_nothing(&path, area);
-            if if hole { area > 0.0 } else { area < 0.0 } {
+            let backwards = if hole { area > 0.0 } else { area < 0.0 };
+            if backwards {
                 path.reverse();
             }
             subject.push(path);
@@ -402,6 +406,14 @@ mod tests {
             let kept = none.clip(&line, true);
             assert!(kept.0.iter().flat_map(|l| &l.0).any(|c| (c.x / x - 1.0).abs() < 1e-8), "{x:e}: {kept:?}");
         }
+    }
+
+    #[test]
+    fn coordinates_that_are_not_finite_have_no_grid() {
+        for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            assert_eq!(grid_step([(0.0, 0.0), (1.0, 1.0), (bad, 0.5)].into_iter()), None);
+        }
+        assert!(grid_step([(0.0, 0.0), (1.0, 1.0)].into_iter()).is_some());
     }
 
     /// A polygon with a coordinate that isn't finite is left out, without a panic or a made-up result.
