@@ -25,10 +25,12 @@ fn changed_indicators(kind: &ElementKind, v: &Value) -> Result<Vec<ExtentIndicat
         None if list.len() == 1 => 0,
         None => return Err(format!("this frame outlines {} frames: say which with of", list.len())),
     };
+    if let Some(i) = list.get_mut(at) {
+        // Read before a removal too: a bad colour or width is refused either way.
+        (i.color, i.width) = indicator_style(v, (i.color, i.width))?;
+    }
     if remove {
         list.remove(at);
-    } else if let Some(i) = list.get_mut(at) {
-        (i.color, i.width) = indicator_style(v, (i.color, i.width))?;
     }
     Ok(list)
 }

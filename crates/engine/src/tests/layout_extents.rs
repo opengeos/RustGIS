@@ -118,6 +118,8 @@ fn update_refuses_what_it_cannot_tell_and_changes_nothing() {
         (json!({"of": of[2], "remove": true}), "doesn't outline"),
         (json!({"of": "first", "width": 3}), "of is the id"),
         (json!({"of": of[0], "remove": "yes"}), "remove is true or false"),
+        (json!({"of": of[0], "remove": true, "width": "wide"}), "width must be a number"),
+        (json!({"of": of[0], "remove": true, "color": 123}), "color must be"),
     ] {
         let before = serde_json::to_value(&s.project).unwrap();
         let err = update(&mut s, overview, indicator.clone()).expect_err(&indicator.to_string());
