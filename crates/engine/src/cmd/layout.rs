@@ -327,7 +327,7 @@ pub fn commands() -> Vec<C> {
                 r##""valign"?, "##,
                 r##""lineSpacing"?, "##,
                 r##""case"? (text, as in layout.addElement; null leaves each as it is; refused for other elements), "##,
-                r##""font"?: "sans"|"serif"|an installed font family's name, "##,
+                r##""font"?: "sans"|"serif"|an installed font family's name (text, dynamicText, a northArrow's N), "##,
                 r##""fallback"?: "sans"|"serif" (text and northArrow, as in layout.addElement; refused for other elements), "##,
                 r##""title"? (legend, colorbar; chart: its own title ("" for none; null giving it the title it is given again)), "##,
                 r##""subtitle"?: text (legend, as in layout.addElement; "" takes it away, null leaves it as it is), "##,
