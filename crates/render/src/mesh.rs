@@ -502,10 +502,10 @@ pub(crate) fn stroke_reach(g: &Geometry, s: &Symbol, wireframe: bool, ppp: f32, 
 /// (`side`) or more: such a stroke makes the layer one mesh, which a feature left out here mustn't
 /// change.
 fn ground_reach(layer: &Layer, tiling: &Tiling<'_>, side: f64, wireframe: bool, ppp: f32, map_per_px: f64) -> Option<f64> {
-    // What can stroke a feature wider than `widest_stroke` says (stacked strokes and fills, symbols
-    // by feature: `symbol_by`, `size_by`, a class expression) keeps a layer off the GPU
-    // (`render_frame`'s `gpu_layer`, which also leaves out what draws no stroke here), and leaves
-    // it unfiltered here too, should it ever be meshed.
+    // What draws a feature otherwise than `widest_stroke` says (stacked strokes, stacked fills
+    // with their outlines, symbols by feature: `symbol_by`, `size_by`, a class expression) keeps
+    // a layer off the GPU (`render_frame`'s `gpu_layer`, which also leaves out what draws no
+    // stroke here), and leaves it unfiltered here too, should it ever be meshed.
     let by_feature = layer.has_strokes()
         || layer.has_fills()
         || !layer.symbol_by.is_empty()
@@ -534,7 +534,9 @@ fn ground_reach(layer: &Layer, tiling: &Tiling<'_>, side: f64, wireframe: bool, 
 /// the rest meshed on several threads, or made one mesh when `tiling` is `None` (a view drawn
 /// tilted whole); its markers follow them as one command. A tilted view's band
 /// ([`Tiling::band`]) makes only the tiles on its ground, its strokes reaching as far as the
-/// shader widens them, and is one mesh when one reaches a tile side or more.
+/// shader widens them, and is one mesh when one reaches a tile side or more; a line or polygon
+/// whose widest stroke can't reach that ground, grown by the band's margin, is left out before
+/// it is styled ([`ground_reach`]).
 /// Tiled, its lines and polygons are those within a tile of the cull's tiles
 /// ([`crate::mesh_tiles::feature_area`]), which may be more than `visible` keeps, out of view.
 /// `limit` is what is left of the layer's room ([`layer_room`]; its earlier batches took the

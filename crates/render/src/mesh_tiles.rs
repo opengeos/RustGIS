@@ -992,9 +992,13 @@ mod tests {
             tile_meshes_on(&features, &area, Some((b, margin)), kept, false, 1.0, 1.0 / 64.0, usize::MAX, CAPS, Some(1)).unwrap().unwrap().0
         };
         let tiles = |b: &Band, kept: &[MadeTile]| tiles_with(b, kept, margin);
-        let vertices = |t: &MadeTile| -> std::collections::HashSet<[u32; 2]> {
+        // A tile's triangles, by their corners' positions: a tile drawing all another does has
+        // each of its triangles.
+        let vertices = |t: &MadeTile| -> std::collections::HashSet<[[u32; 2]; 3]> {
             match &t.cmd {
-                Some(DrawCmd::Mesh { vertices, .. }) => vertices.iter().map(|v| v.position.map(f32::to_bits)).collect(),
+                Some(DrawCmd::Mesh { vertices, indices, .. }) => {
+                    indices.as_chunks::<3>().0.iter().map(|c| c.map(|i| vertices[i as usize].position.map(f32::to_bits))).collect()
+                }
                 _ => Default::default(),
             }
         };
