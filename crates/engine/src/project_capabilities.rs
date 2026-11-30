@@ -2260,13 +2260,13 @@ mod tests {
                 .to_string();
         assert!(!outer.contains("keep_order"), "{outer}");
         assert_eq!(needs(&outer), ["unique-keep-order"]);
-        // Two levels deeper, its `data` key is escaped three times over.
+        // Two levels deeper still, its `data` key is escaped seven backslashes deep.
         let open = |text: &str| {
             json!({"tasks": [{"name": "Open", "steps": [{"title": "Open", "command": "project.openText", "params": {"text": text}}]}]})
                 .to_string()
         };
         let deepest = open(&open(&outer));
-        assert!(!deepest.contains("keep_order") && deepest.contains("data\\\\\\\""), "{deepest}");
+        assert!(!deepest.contains("keep_order") && !deepest.contains("data\\\\\\\"") && names_data(&deepest), "{deepest}");
         assert_eq!(needs(&deepest), ["unique-keep-order"]);
         assert!(names_data(r#"{"data":1}"#) && !names_data(r#"{"database":1,"metadata_x":2}"#));
     }
