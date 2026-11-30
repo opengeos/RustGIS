@@ -627,7 +627,7 @@ pub fn show(app: &mut RustGisApp, ctx: &egui::Context) {
                             Step::Sources => sources_step(ui, &mut d, app.session.map()),
                             Step::Reference => reference_step(ui, &mut d),
                             Step::Accent => accent_step(ui, &mut d, t.accent),
-                            Step::Review => review_step(ui, &app.session, &mut d),
+                            Step::Review => review_step(ui, &app.session, &mut d, app.reads_off_frame),
                         });
                 });
                 if let Some(step) = picked {

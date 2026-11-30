@@ -2,12 +2,14 @@
 use super::elements::elements_value;
 use super::map::{area_label, name_label};
 use super::*;
-use rustgis_engine::cmd::layout::publication_preview;
+use rustgis_engine::analysis::control::Control;
+use rustgis_engine::cmd::layout::{PublicationPreview, publication_preview_work};
 use rustgis_engine::map::Camera;
+use std::sync::mpsc::{Receiver, TryRecvError, channel};
 
 /// The review step: the sheet once asked for, then what was picked.
-pub(super) fn review_step(ui: &mut egui::Ui, s: &Session, d: &mut Draft) {
-    preview_part(ui, s, d);
+pub(super) fn review_step(ui: &mut egui::Ui, s: &Session, d: &mut Draft, off_frame: bool) {
+    preview_part(ui, s, d, off_frame);
     picked_rows(ui, s, d);
 }
 
@@ -90,44 +92,113 @@ impl Key {
     }
 }
 
-/// The sheet last drawn, or why there is none.
+/// The sheet asked for last: being drawn, drawn, or why there is none.
 pub(super) struct Preview {
     key: Key,
-    shown: Result<Shown, String>,
+    shown: Shown,
 }
 
-struct Shown {
+enum Shown {
+    Drawing(Drawing),
+    Drawn(Result<Picture, String>),
+}
+
+/// A sheet being drawn on a thread of its own, cancelled when dropped: by Cancel, a change of
+/// what it draws, or the wizard closing.
+struct Drawing {
+    made: Receiver<Result<PublicationPreview, String>>,
+    control: std::sync::Arc<Control>,
+}
+
+impl Drop for Drawing {
+    fn drop(&mut self) {
+        self.control.cancel();
+    }
+}
+
+struct Picture {
     texture: egui::TextureHandle,
     warnings: Vec<String>,
     /// Something was still on its way when it was drawn.
     pending: bool,
 }
 
-/// Draws the sheet Create would make, on the UI thread, as Create runs `layout.publication`
-/// there: only on request, not waiting for tiles. A thread of its own would not serve the browser,
-/// and `layout.publication` has no progress or Cancel to give.
-fn draw(ctx: &egui::Context, s: &Session, d: &Draft) -> Result<Shown, String> {
-    let made = publication_preview(s, &create_params(s, d)?)?;
+fn picture(ctx: &egui::Context, made: PublicationPreview) -> Picture {
     let size = [made.pixmap.width() as usize, made.pixmap.height() as usize];
     let pixels = egui::ColorImage::from_rgba_premultiplied(size, made.pixmap.data());
-    Ok(Shown {
+    Picture {
         texture: ctx.load_texture("publication_preview", pixels, egui::TextureOptions::LINEAR),
         warnings: made.warnings,
         pending: made.pending.frames || made.pending.legends,
-    })
+    }
+}
+
+/// Starts drawing the sheet Create would make: on a thread of its own with `off_frame` (the
+/// desktop app and the phone, whose windows it would otherwise hold), else here (the browser, which
+/// has one thread, tests and the examples). The area is resolved here either way, as Create does.
+fn draw(ctx: &egui::Context, s: &Session, d: &Draft, off_frame: bool) -> Shown {
+    let params = match create_params(s, d) {
+        Ok(params) => params,
+        Err(e) => return Shown::Drawn(Err(e)),
+    };
+    let work = publication_preview_work(s, params);
+    if !off_frame {
+        return Shown::Drawn(work().map(|made| picture(ctx, made)));
+    }
+    let (send, made) = channel();
+    let control = Control::stoppable();
+    let (stop, repaint) = (control.clone(), ctx.clone());
+    let spawned = std::thread::Builder::new().name("Layout preview".into()).spawn(move || {
+        // Stops at Cancel. A drawing that panics drops `send`, which the step says.
+        let drawn = rustgis_engine::analysis::run_under("Layout preview", &stop, work);
+        // Nothing waits for a dropped one.
+        let _ = send.send(drawn);
+        repaint.request_repaint();
+    });
+    match spawned {
+        Ok(_) => Shown::Drawing(Drawing { made, control }),
+        Err(e) => Shown::Drawn(Err(e.to_string())),
+    }
 }
 
 /// The Preview button, and under it the sheet it last drew, as wide as the step, with what Create
-/// would warn of; a refusal in its place.
-fn preview_part(ui: &mut egui::Ui, s: &Session, d: &mut Draft) {
+/// would warn of; a refusal in its place. While it draws, a spinner and Cancel.
+fn preview_part(ui: &mut egui::Ui, s: &Session, d: &mut Draft, off_frame: bool) {
     if d.preview.as_ref().is_some_and(|p| p.key != Key::now(s, d)) {
         d.preview = None;
     }
-    if ui.button(tl!("Preview")).clicked() {
-        d.preview = Some(Preview { key: Key::now(s, d), shown: draw(ui.ctx(), s, d) });
+    if let Some(preview) = &mut d.preview
+        && let Shown::Drawing(drawing) = &preview.shown
+    {
+        let made = match drawing.made.try_recv() {
+            Ok(made) => Some(made),
+            Err(TryRecvError::Empty) => None,
+            Err(TryRecvError::Disconnected) => Some(Err(tl!("The preview couldn't be drawn.").to_string())),
+        };
+        if let Some(made) = made {
+            preview.shown = Shown::Drawn(made.map(|made| picture(ui.ctx(), made)));
+        }
     }
-    let Some(preview) = &d.preview else { return };
-    match &preview.shown {
+    let drawing = d.preview.as_ref().is_some_and(|p| matches!(p.shown, Shown::Drawing(_)));
+    let mut cancel = false;
+    ui.horizontal(|ui| {
+        if ui.add_enabled(!drawing, egui::Button::new(tl!("Preview"))).clicked() {
+            d.preview = Some(Preview { key: Key::now(s, d), shown: draw(ui.ctx(), s, d, off_frame) });
+        }
+        // Asked after the click, so Cancel shows from the frame the drawing starts.
+        if d.preview.as_ref().is_some_and(|p| matches!(p.shown, Shown::Drawing(_))) {
+            ui.spinner();
+            cancel = ui.button(tl!("Cancel preview")).clicked();
+        }
+    });
+    if cancel {
+        d.preview = None;
+    }
+    let Some(Preview { shown: Shown::Drawn(shown), .. }) = &d.preview else {
+        ui.separator();
+        return;
+    };
+    match shown {
         Err(e) => {
             ui.add(egui::Label::new(egui::RichText::new(e).color(ui.visuals().error_fg_color)).wrap());
         }
@@ -496,6 +567,58 @@ mod tests {
             serde_json::to_value(h.state().session.project.layouts.last().expect("made")).unwrap()
         };
         assert_eq!(sheet(true), sheet(false));
+    }
+
+    /// The desktop app's wizard, which draws on a thread of its own, just asked for a preview.
+    fn drawing() -> Wizard {
+        let mut h = reviewing(|app| app.reads_off_frame = true);
+        h.get_by_role_and_label(Role::Button, "Preview").click();
+        h.step();
+        h
+    }
+
+    fn cancel_of_the_preview(h: &Wizard) -> bool {
+        h.query_by_role_and_label(Role::Button, "Cancel preview").is_some()
+    }
+
+    /// Runs frames until the drawing thread has had time to answer.
+    fn settle(h: &mut Wizard) {
+        let start = std::time::Instant::now();
+        while cancel_of_the_preview(h) && start.elapsed() < std::time::Duration::from_secs(30) {
+            std::thread::sleep(std::time::Duration::from_millis(10)); // test-wait: the preview's thread answers
+            h.step();
+        }
+        std::thread::sleep(std::time::Duration::from_millis(500)); // test-wait: a dropped drawing must not land
+        h.run_steps(4);
+    }
+
+    #[test]
+    fn on_the_desktop_the_preview_draws_off_the_window_with_cancel() {
+        let mut h = drawing();
+        assert!(cancel_of_the_preview(&h) && !pictured(&h), "drawing, not drawn on the click");
+        settle(&mut h);
+        assert!(pictured(&h) && !cancel_of_the_preview(&h));
+    }
+
+    #[test]
+    fn a_cancelled_preview_shows_no_picture() {
+        let mut h = drawing();
+        h.get_by_role_and_label(Role::Button, "Cancel preview").click();
+        // The click's frame still draws the button; the next doesn't.
+        h.run_steps(2);
+        assert!(!cancel_of_the_preview(&h));
+        settle(&mut h);
+        assert!(!pictured(&h));
+    }
+
+    #[test]
+    fn a_change_while_drawing_drops_the_preview() {
+        let mut h = drawing();
+        h.state_mut().session.view_size = (400.0, 900.0);
+        h.step();
+        assert!(!cancel_of_the_preview(&h));
+        settle(&mut h);
+        assert!(!pictured(&h));
     }
 
     #[test]
