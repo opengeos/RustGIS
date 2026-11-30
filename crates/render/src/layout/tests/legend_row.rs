@@ -133,3 +133,24 @@ fn a_row_wider_than_its_room_is_said_and_adjust_size_shrinks_it() {
     assert!(fitted.fits() && fitted.text_size < 9.0, "{fitted:?}");
     assert_eq!(fitted.columns, 10);
 }
+
+/// Each entry's row is as tall as the tallest, so a larger point symbol leaves the labels beside
+/// the others on one line.
+#[test]
+fn entries_with_symbols_of_different_sizes_stay_on_one_line() {
+    let mut map = layers("b", 2);
+    for l in &mut map.layers {
+        if let rustgis_map::Renderer::Unique { classes, .. } = &mut l.renderer
+            && let Some(class) = classes.get_mut(0)
+        {
+            class.1.size = 30.0;
+        }
+    }
+    let rows = legend_rows(&map, None, &row(true));
+    measured(&rows, (1e6, 1.0), |m| {
+        let heights: Vec<f32> =
+            rows.iter().zip(m.heights).filter(|(r, _)| matches!(r, LegendRow::Plain(..) | LegendRow::Class(..))).map(|(_, &h)| h).collect();
+        assert_eq!(heights.len(), 4);
+        assert!(heights[0] > LEGEND_ROW && heights.iter().all(|h| h.to_bits() == heights[0].to_bits()), "{heights:?}");
+    });
+}

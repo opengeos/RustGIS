@@ -2240,7 +2240,7 @@ fn row_kinds(rows: &[LegendRow]) -> Vec<String> {
             LegendRow::Class(..) => "Class".into(),
             LegendRow::Picture(_) => "Picture".into(),
             LegendRow::Sizes(..) => "Sizes".into(),
-            LegendRow::Break => "Break".into(),
+            LegendRow::Break | LegendRow::OneRow => "Break".into(),
             LegendRow::Under => "Under".into(),
         })
         .collect()
@@ -3553,7 +3553,7 @@ fn a_legend_lists_a_classified_rasters_classes() {
                 LegendRow::Plain(_, name) => format!("plain {name}"),
                 LegendRow::Picture(_) => "picture".into(),
                 LegendRow::Sizes(..) => "sizes".into(),
-                LegendRow::Break => "break".into(),
+                LegendRow::Break | LegendRow::OneRow => "break".into(),
                 LegendRow::Under => "under".into(),
             })
             .collect()
@@ -9300,7 +9300,7 @@ fn a_legend_counts_the_features_of_each_row() {
                 LegendRow::Class(_, e) => e.label.clone(),
                 LegendRow::Picture(_) => "picture".into(),
                 LegendRow::Sizes(..) => "sizes".into(),
-                LegendRow::Break => "break".into(),
+                LegendRow::Break | LegendRow::OneRow => "break".into(),
                 LegendRow::Under => "under".into(),
             })
             .collect()
