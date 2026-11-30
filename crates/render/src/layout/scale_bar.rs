@@ -612,7 +612,7 @@ pub(super) fn scale_bar(pm: &mut Canvas, r: Rect, ground_per_pt: f64, bar: &BarO
     }
     // Labels at the divisions, over or under the bar, and the unit label where it is asked.
     // A line of it, placed across as `align` says, in the bar's face.
-    let write = |pm: &mut Canvas, s: &str, x: f32, y: f32, align: text::Align| {
+    let draw_label = |pm: &mut Canvas, s: &str, x: f32, y: f32, align: text::Align| {
         let w = || text::measure_in(s, px / 1.33, bar.face);
         let left = match align {
             text::Align::Left => x,
@@ -622,10 +622,10 @@ pub(super) fn scale_bar(pm: &mut Canvas, r: Rect, ground_per_pt: f64, bar: &BarO
         text::styled_at(pm, s, left, y, px, dark, bar.face, 0.0);
     };
     for (x, s) in &labels {
-        write(pm, s, *x, label_y, text::Align::Center);
+        draw_label(pm, s, *x, label_y, text::Align::Center);
     }
     if let Some(BarUnit { x, y, text: shown, align }) = unit {
-        write(pm, &shown, x, y, align);
+        draw_label(pm, &shown, x, y, align);
     }
 }
 

@@ -65,8 +65,8 @@ pub fn text_loss(layout: &Layout, maps: &[Map], dpi: f64, info: &PageInfo, id: u
 /// whether its box is too small for its labels and bar ([`BarLayout::cramped`]), its labels placed
 /// by [`bar_layout`] as the drawing places them: their line's middle at `label_y`, each centred on
 /// its advance in the bar's face as the drawing writes it, and its unit label where it is drawn;
-/// and whether that unit
-/// label is shortened or left out to fit ([`BarLayout::unit_cut`]). `None` when it draws no bar.
+/// and whether that unit label is shortened or left out to fit ([`BarLayout::unit_cut`]). `None`
+/// when it draws no bar.
 pub(super) fn bar_labels_cut(
     layout: &Layout,
     maps: &[Map],
