@@ -491,7 +491,7 @@ fn draw_page(
                             // whole globe has none): the middle of what that frame shows.
                             let middle = om.to_lonlat(other.2.center).filter(|_| ring.iter().any(Option::is_some));
                             if e.kind.numbers_extents()
-                                && let Some(at) = middle.and_then(|c| place_lonlat(map, &view, c, from_globe))
+                                && let Some(at) = middle.and_then(|c| place_lonlat(map, &view, c, &ring, from_globe))
                             {
                                 numbers.push((n + 1, i.color, at));
                             }

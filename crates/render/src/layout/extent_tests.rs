@@ -152,6 +152,30 @@ fn an_outline_cut_at_the_maps_edge_is_numbered_on_the_side_of_its_centre() {
     }
 }
 
+/// A globe frame's outline is moved a turn of longitude to sit by a flat overview's middle
+/// (#2348): its number goes with it, not left a turn away.
+#[test]
+fn a_globe_frames_number_moves_a_turn_with_its_outline() {
+    const WIDE: f64 = 6e8;
+    let mut globe = Map::new("m");
+    globe.set_projection(rustgis_map::Projection::Globe);
+    let mut l = page(&[(175.0, 0.0)], true, &COLORS);
+    if let Some(ElementKind::MapFrame { bearing, pitch, .. }) = l.elements.first_mut().map(|e| &mut e.kind) {
+        (*bearing, *pitch) = (90.0, 60.0);
+    }
+    if let Some(ElementKind::MapFrame { scale, .. }) = l.elements.last_mut().map(|e| &mut e.kind) {
+        *scale = WIDE;
+    }
+    let drawn = written_from(&l, [globe, Map::new("Over")], &COLORS);
+    assert_eq!(said(&drawn), [("1", COLORS[0])]);
+    let over = Map::new("Over");
+    let (x, y, w, h) = OVERVIEW_MM;
+    let camera = rustgis_map::layout::frame_camera(&over, Coord::new(0.0, 0.0), WIDE, 0.0, 0.0);
+    let at = camera.try_to_screen(over.to_map(Coord::new(-185.0, 0.0)).unwrap(), w * PT_PER_MM, h * PT_PER_MM).unwrap();
+    let centre = ((x * PT_PER_MM + at.0) as f32, (y * PT_PER_MM + at.1) as f32);
+    assert!(centred(drawn[0].2, centre, 8.0), "{drawn:?}, expected about {centre:?}");
+}
+
 /// A frame showing the whole globe has no outline, and so no number.
 #[test]
 fn a_frame_with_no_outline_has_no_number() {
