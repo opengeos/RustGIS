@@ -731,10 +731,10 @@ pub fn page_info(app: &mut RustGisApp, li: usize) -> rustgis_engine::render::lay
 pub(crate) fn save_drafts(app: &mut RustGisApp) {
     follow_project(app);
     let shown = app.layout.drawn.take();
-    // A refused text goes with the field that showed it: not drawn this frame (another element,
-    // mode or pane), it is dropped, never sent again.
-    app.layout.sent.retain(|_, sent| std::mem::take(&mut sent.drawn));
     save_typed(app, shown);
+    // A refused text goes with the field that showed it: not drawn this frame (another element,
+    // mode or pane), it is dropped, never sent again, one just saved for such an element too.
+    app.layout.sent.retain(|(l, id, _), sent| std::mem::take(&mut sent.drawn) && Some((*l, *id)) == shown);
 }
 
 /// Saves the text typed into the fields of every element but `shown`.

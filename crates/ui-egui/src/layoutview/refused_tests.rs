@@ -250,3 +250,23 @@ fn a_refused_section_name_and_grid_crs_stay_in_their_boxes() {
         matches!(&h.state().session.project.layouts[li].element(id).unwrap().kind, ElementKind::MapFrame { grid: Some(g), .. } if g.crs.is_none())
     );
 }
+
+/// A text refused as it is saved for an element no longer shown is not kept at all: showing the
+/// element again, the next frame, shows its value (#3348).
+#[test]
+fn a_text_refused_after_its_element_is_left_is_not_kept() {
+    use egui_kittest::kittest::Queryable;
+    let (mut app, li, id) = layout_with(json!({"kind": "legend"}));
+    let p = json!({"layout": li, "kind": "text", "text": "Other"});
+    let other = app.run("layout.addElement", p).unwrap()["element"].as_u64().unwrap() as u32;
+    let mut h = format_harness(app, li, id);
+    h.get_by_label("Subtitle").focus();
+    h.run_steps(2);
+    h.get_by_label("Subtitle").type_text(&"a".repeat(201));
+    h.run_steps(2);
+    let mark = h.state().session.notice_mark();
+    h.state_mut().layout.selected = Some(other);
+    h.run_steps(1);
+    assert_eq!(h.state().session.notices_since(mark).iter().filter(|n| n.error).count(), 1, "sent and refused");
+    assert!(h.state().layout.sent.is_empty());
+}
