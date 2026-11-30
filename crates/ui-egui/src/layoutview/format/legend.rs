@@ -21,6 +21,7 @@ pub(super) fn legend_property_rows(app: &mut RustGisApp, ui: &mut Ui, li: usize,
         hide_other,
         show_no_data,
         columns,
+        column_breaks,
         text_size,
         fit,
         show_layer_names,
@@ -65,10 +66,14 @@ pub(super) fn legend_property_rows(app: &mut RustGisApp, ui: &mut Ui, li: usize,
     let input_label = ui.label(tl!("Columns"));
     let mut n = *columns as u64;
     let drag = Dragged::lend(ui, drag_key("columns"), &mut n);
+    // Column breaks set the columns, so the command refuses these beside them (#3445).
+    let broken = !column_breaks.is_empty();
+    let by_breaks = tl!("Set by the column breaks in Layers");
     let r = ui
-        .add(egui::DragValue::new(&mut n).update_while_editing(false).range(1..=MAX_LEGEND_COLUMNS as u64))
+        .add_enabled(!broken, egui::DragValue::new(&mut n).update_while_editing(false).range(1..=MAX_LEGEND_COLUMNS as u64))
         .labelled_by(input_label.id)
-        .on_hover_text(tl!("The columns its rows are laid in; a fit that adds columns starts from these"));
+        .on_hover_text(tl!("The columns its rows are laid in; a fit that adds columns starts from these"))
+        .on_disabled_hover_text(by_breaks);
     if drag.settled(ui, &r, &mut n) && n as usize != *columns {
         update(app, json!({"columns": n}));
     }
@@ -79,7 +84,9 @@ pub(super) fn legend_property_rows(app: &mut RustGisApp, ui: &mut Ui, li: usize,
         .selected_text(tl!(current.label()))
         .show_ui(ui, |ui| {
             for v in LegendFit::ALL {
-                if ui.selectable_label(current == v, tl!(v.label())).clicked() && current != v {
+                let adds = matches!(v, LegendFit::AdjustColumns | LegendFit::AdjustColumnsAndSize);
+                let row = egui::Button::selectable(current == v, tl!(v.label()));
+                if ui.add_enabled(!(broken && adds), row).on_disabled_hover_text(by_breaks).clicked() && current != v {
                     update(app, json!({"fit": v.code()}));
                 }
             }

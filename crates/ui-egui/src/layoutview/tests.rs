@@ -4202,3 +4202,48 @@ fn a_chart_keeps_automatic_maximum_when_its_series_cannot_be_read() {
     h.run_steps(3);
     assert!(maximum(&h).is_some_and(|n| n > 100.0), "complete data supplies its actual reach");
 }
+
+/// With column breaks set, the Format pane's Columns box and the fits that add columns are
+/// disabled, as the command refuses them (#3445); the other fits stay pickable.
+#[test]
+fn a_legends_column_breaks_disable_columns_and_the_fits_that_add_them() {
+    use egui::accesskit::Role;
+    use egui_kittest::kittest::{NodeT, Queryable};
+    use rustgis_engine::map::layout::ElementKind;
+    let mut app = RustGisApp::with_sample();
+    app.run("layout.new", json!({"name": "Key", "template": "map"})).unwrap();
+    let li = app.session.active_layout.unwrap();
+    let legend = app.session.project.layouts[li].elements.iter().find(|e| matches!(e.kind, ElementKind::Legend { .. })).unwrap().id;
+    app.layout.selected = Some(legend);
+    let mut fonts = false;
+    let mut h = egui_kittest::Harness::builder().with_size(vec2(1200.0, 900.0)).build_ui_state(
+        move |ui, app: &mut RustGisApp| {
+            if !fonts {
+                crate::theme::install_fonts(ui.ctx(), &[], None);
+                fonts = true;
+                return;
+            }
+            with_format(app, ui);
+        },
+        app,
+    );
+    let disabled = |h: &mut egui_kittest::Harness<'_, RustGisApp>| {
+        h.run_steps(3);
+        let columns = h.get_by_role_and_label(Role::SpinButton, "Columns").accesskit_node().is_disabled();
+        h.get_by_role_and_label(Role::ComboBox, "Fit").click();
+        h.run_steps(2);
+        let fits = ["Manual", "Shrink the text", "Add columns", "Add columns, then shrink the text"]
+            // The combo shows the current fit's text too: the last of the two is its row.
+            .map(|item| h.query_all_by_label(item).last().unwrap().accesskit_node().is_disabled());
+        h.key_press(egui::Key::Escape);
+        h.run_steps(3);
+        (columns, fits)
+    };
+    assert_eq!(disabled(&mut h), (false, [false; 4]), "without breaks, as ever");
+    h.state_mut().run("layout.update", json!({"element": legend, "columnBreaks": ["Rivers"]})).unwrap();
+    let depth = h.state().session.undo_depth();
+    assert_eq!(disabled(&mut h), (true, [false, false, true, true]));
+    assert_eq!(h.state().session.undo_depth(), depth, "showing them sends nothing");
+    h.state_mut().run("layout.update", json!({"element": legend, "columnBreaks": []})).unwrap();
+    assert_eq!(disabled(&mut h), (false, [false; 4]), "the breaks taken off");
+}
