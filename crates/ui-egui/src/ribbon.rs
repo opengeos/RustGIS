@@ -3748,7 +3748,8 @@ fn export_layout_button(ui: &mut Ui, app: &mut RustGisApp, label: &str, desc: &s
         ui.label(tl!("Resolution"));
         ui.horizontal(|ui| {
             for dpi in [96, 150, 300] {
-                ui.radio_value(&mut app.ui.layout_export_dpi, dpi, format!("{dpi} dpi"));
+                let text = crate::i18n::fmt("{dpi} dpi", &[("dpi", &dpi.to_string())]);
+                ui.radio_value(&mut app.ui.layout_export_dpi, dpi, text);
             }
         });
         ui.separator();
