@@ -1,5 +1,5 @@
 //! A polygon's label trying other places (#3268): its pole of inaccessibility first, then where
-//! it goes without the setting.
+//! it goes without the setting, then round the polygon (#3484).
 
 use super::*;
 use rustgis_data::{Dataset, Field, FieldType, Value};
@@ -84,9 +84,14 @@ fn depth(rings: &[Vec<Coord>], p: Coord) -> f64 {
 
 /// A point layer above the polygon with a heavier label centred at `places`, which take them.
 fn block(m: &mut Map, v: &View, places: &[(f32, f32)]) {
+    block_at(m, &places.iter().map(|&p| at(v, p)).collect::<Vec<_>>());
+}
+
+/// [`block`] at longitudes and latitudes.
+fn block_at(m: &mut Map, places: &[Coord]) {
     let mut d = Dataset::new("blockers", GeometryType::Point, vec![Field::new("name", FieldType::Text)]);
     for &p in places {
-        d.push(Some(Geometry::Point(at(v, p))), vec![Value::Text("XX".into())]);
+        d.push(Some(Geometry::Point(p)), vec![Value::Text("XX".into())]);
     }
     let id = m.add_dataset(d);
     if let Some(l) = m.layer_mut(id) {
@@ -96,6 +101,39 @@ fn block(m: &mut Map, v: &View, places: &[(f32, f32)]) {
         l.labels.default.weight = 10;
     }
 }
+
+/// The places the "Lake" label takes one after another, each blocked once it has taken it, until
+/// it is left out.
+fn every_place(m: &mut Map, v: &View) -> Vec<(f32, f32)> {
+    let mut taken = Vec::new();
+    while let Some(&here) = places(m, v).first() {
+        assert!(taken.len() < 12, "{taken:?}");
+        taken.push(here);
+        block(m, v, &[here]);
+    }
+    taken
+}
+
+/// The box on the screen round `ring`: left, top, right, bottom.
+fn screen_box(v: &View, ring: &[Coord]) -> (f32, f32, f32, f32) {
+    ring.iter().fold((f32::INFINITY, f32::INFINITY, f32::NEG_INFINITY, f32::NEG_INFINITY), |b, &p| {
+        let (x, y) = v.to_screen(lonlat_to_merc(p));
+        (b.0.min(x as f32), b.1.min(y as f32), b.2.max(x as f32), b.3.max(y as f32))
+    })
+}
+
+/// Which side of the box `b` the place is past, across and down: -1, 0 (between its sides) or 1.
+fn side((l, t, r, b): (f32, f32, f32, f32), (x, y): (f32, f32)) -> (i8, i8) {
+    let past = |v: f32, lo: f32, hi: f32| i8::from(v > hi) - i8::from(v < lo);
+    (past(x, l, r), past(y, t, b))
+}
+
+/// [`side`] of a place between the box's sides.
+const INSIDE: (i8, i8) = (0, 0);
+
+/// The sides of the places round a polygon, in the order a point's label tries them: corners
+/// first.
+const ROUND: [(i8, i8); 8] = [(1, -1), (-1, -1), (1, 1), (-1, 1), (1, 0), (-1, 0), (0, -1), (0, 1)];
 
 /// The polygon's label point on the screen.
 fn today(v: &View, g: &Geometry) -> (f32, f32) {
@@ -162,12 +200,11 @@ fn with_its_pole_taken_it_goes_to_its_label_point() {
 }
 
 #[test]
-fn with_both_taken_it_is_unplaced_once_at_its_pole() {
+fn with_every_place_taken_it_is_unplaced_once_at_its_pole() {
     let g = Geometry::Polygon(vec![u()]);
-    let (mut m, _) = map(g.clone(), true);
+    let (mut m, _) = map(g, true);
     let v = view();
-    let pole = one(&mut m, &v);
-    block(&mut m, &v, &[pole, today(&v, &g)]);
+    let pole = every_place(&mut m, &v)[0];
     m.label_display.show_unplaced = true;
     let r = render(&mut m, &v).unwrap();
     assert!(r.labels.iter().all(|l| l.text != "Lake"));
@@ -312,8 +349,7 @@ fn a_crowded_label_locked_without_a_pole_is_unplaced() {
         let mut v = v;
         v.camera.bearing = bearing;
         let (mut m, _) = map(g.clone(), true);
-        let at_label = one(&mut m, &v);
-        block(&mut m, &v, &[at_label]);
+        every_place(&mut m, &v);
         m.label_display.show_unplaced = true;
         m.label_display.locked = true;
         let r = render(&mut m, &v).unwrap();
@@ -515,11 +551,10 @@ fn turned_and_tilted_views_label_the_visible_part() {
 }
 
 #[test]
-fn a_visible_parts_label_with_its_place_taken_is_left_out() {
+fn a_visible_parts_label_with_every_place_taken_is_left_out() {
     let (mut m, _) = map(Geometry::Polygon(vec![big()]), true);
     let v = east();
-    let here = one(&mut m, &v);
-    block(&mut m, &v, &[here]);
+    let here = every_place(&mut m, &v)[0];
     m.label_display.show_unplaced = true;
     let r = render(&mut m, &v).unwrap();
     assert!(r.labels.iter().all(|l| l.text != "Lake"));
@@ -536,9 +571,9 @@ fn a_visible_parts_callout_points_back_to_its_place() {
     past_edge.camera.center.x = lonlat_to_merc(c(0.0, 0.0)).x + 410.0 * past_edge.camera.res;
     for v in [east(), past_edge] {
         let (mut m, id) = map(Geometry::Polygon(vec![big()]), true);
+        let here = every_place(&mut m, &v)[0];
+        // Set after: a label with a callout moves off a crowded place instead of being left out.
         m.layer_mut(id).unwrap().labels.default.callout = Some(60.0);
-        let here = one(&mut m, &v);
-        block(&mut m, &v, &[here]);
         for locked in [false, true] {
             m.label_display.locked = locked;
             // Twice: the frame that takes the lock, then one replaying it.
@@ -733,4 +768,160 @@ fn on_the_globe_a_line_is_labelled_along_its_visible_stretch_only() {
     let v = globe_at(20.0);
     let there = globe_under(&v, one(&mut along(50..=170), &v));
     assert!((50.0..101.0).contains(&there.x), "{there:?}");
+}
+
+#[test]
+fn with_both_places_inside_taken_it_goes_round_its_polygon_corners_first() {
+    // Its places inside are near its middle, well away from those round it.
+    let g = Geometry::Polygon(vec![vec![square(0.0, 0.0, 0.2)]]);
+    // Turned and tilted too: above and beside are as the screen shows them.
+    for (bearing, pitch) in [(0.0, 0.0), (90.0, 0.0), (30.0, 0.0), (0.0, 30.0)] {
+        let mut v = view();
+        (v.camera.res, v.camera.bearing, v.camera.pitch) = (200.0, bearing, pitch);
+        let (mut m, _) = map(g.clone(), true);
+        let taken = every_place(&mut m, &v);
+        let around = screen_box(&v, &square(0.0, 0.0, 0.2));
+        let sides: Vec<_> = taken.iter().map(|&p| side(around, p)).filter(|&s| s != INSIDE).collect();
+        assert_eq!(sides, ROUND, "turned {bearing}, tilted {pitch}: {taken:?} round {around:?}");
+    }
+}
+
+#[test]
+fn a_place_round_a_polygon_stands_off_it_by_the_classs_offset() {
+    let g = Geometry::Polygon(vec![u()]);
+    let v = view();
+    let fifth = |offset: [f32; 2]| {
+        let (mut m, id) = map(g.clone(), true);
+        m.layer_mut(id).unwrap().labels.default.offset = offset;
+        every_place(&mut m, &v)[2]
+    };
+    let (plain, off) = (fifth([0.0, 0.0]), fifth([9.0, -6.0]));
+    assert!(near((off.0 - plain.0, off.1 - plain.1), (9.0 * 1.33, -6.0 * 1.33)), "{plain:?} {off:?}");
+    // The whole name clear of the box, just past its corner.
+    let (mut m, _) = map(g.clone(), true);
+    every_place(&mut m, &v);
+    let (_, top, right, _) = screen_box(&v, &u()[0]);
+    let size = render(&mut map(g, false).0, &v).unwrap().labels[0].size;
+    let face = text::Face { bold: false, italic: false, serif: false, family: None };
+    let (hw, hh) = (text::spaced_block_width("Lake", size, face, 0.0) / 2.0, text::block_height("Lake", size) / 2.0);
+    assert!(near(plain, (right + hw + 2.0, top - hh - 2.0)), "{plain:?} {right} {top}");
+}
+
+#[test]
+fn off_a_polygons_label_does_not_go_round_it() {
+    let g = Geometry::Polygon(vec![u()]);
+    let (mut m, _) = map(g, false);
+    let v = view();
+    assert_eq!(every_place(&mut m, &v).len(), 1);
+}
+
+#[test]
+fn places_off_the_view_are_not_tried_round_a_polygon() {
+    // The whole view inside the polygon.
+    let (mut m, _) = map(Geometry::Polygon(vec![big()]), true);
+    let mut v = view();
+    v.camera.res = 50.0;
+    assert_eq!(every_place(&mut m, &v).len(), 1);
+}
+
+#[test]
+fn a_visible_parts_label_goes_beside_its_polygon_where_the_view_has_room() {
+    let (mut m, _) = map(Geometry::Polygon(vec![big()]), true);
+    let v = east();
+    let taken = every_place(&mut m, &v);
+    assert_eq!(taken.len(), 2, "{taken:?}");
+    // The one place round the part in view that is in view: right of its east edge.
+    let (_, _, right, _) = screen_box(&v, &big()[0]);
+    assert!(taken[1].0 > right && (0.0..=800.0).contains(&taken[1].0) && (0.0..=600.0).contains(&taken[1].1), "{taken:?} {right}");
+}
+
+#[test]
+fn a_multipolygon_is_labelled_round_the_part_its_label_point_picks() {
+    let g = Geometry::Polygon(vec![vec![square(0.6, 0.4, 0.03)], vec![square(0.0, 0.0, 0.2)]]);
+    let (mut m, _) = map(g, true);
+    let mut v = view();
+    v.camera.res = 200.0;
+    let taken = every_place(&mut m, &v);
+    let sides: Vec<_> = taken.iter().map(|&p| side(screen_box(&v, &square(0.0, 0.0, 0.2)), p)).filter(|&s| s != INSIDE).collect();
+    assert_eq!(sides, ROUND, "{taken:?}");
+}
+
+#[test]
+fn on_the_globe_a_label_goes_round_the_visible_part_in_view() {
+    let rings = [eastward()];
+    let (mut m, _) = globe(&rings, true);
+    let v = globe_at(0.0);
+    let here = one(&mut m, &v);
+    block_at(&mut m, &[globe_under(&v, here)]);
+    let (x, y) = one(&mut m, &v);
+    assert!(!near((x, y), here) && (0.0..=800.0).contains(&x) && (0.0..=600.0).contains(&y), "{here:?} {:?}", (x, y));
+}
+
+#[test]
+fn a_label_moved_by_hand_does_not_go_round_its_polygon() {
+    let (mut m, id) = map(Geometry::Polygon(vec![u()]), true);
+    let fid = m.layer(id).unwrap().dataset.features.first().unwrap().id;
+    m.layer_mut(id).unwrap().labels.default.moved = vec![rustgis_map::symbology::MovedLabel { id: fid, at: [0.0, 0.1] }];
+    let v = view();
+    // Placed before every other label: only a blocker moved over it could crowd it, and it stays.
+    let first = one(&mut m, &v);
+    block(&mut m, &v, &[first]);
+    assert!(near(one(&mut m, &v), first));
+}
+
+#[test]
+fn a_label_turned_by_an_expression_does_not_go_round_its_polygon() {
+    let (mut m, id) = map(Geometry::Polygon(vec![u()]), true);
+    m.layer_mut(id).unwrap().labels.default.by.angle = Some("20".into());
+    let v = view();
+    assert_eq!(every_place(&mut m, &v).len(), 2);
+}
+
+/// A lock keeps the side a label took round its polygon, also once its label point has left the
+/// view.
+#[test]
+fn a_lock_keeps_the_side_a_label_took_round_its_polygon() {
+    let g = Geometry::Polygon(vec![u()]);
+    for taken in [2, 3] {
+        let (mut m, _) = map(g.clone(), true);
+        let v = view();
+        for _ in 0..taken {
+            let here = one(&mut m, &v);
+            block(&mut m, &v, &[here]);
+        }
+        m.label_display.locked = true;
+        let before = at(&v, one(&mut m, &v));
+        assert!(m.label_lock.as_ref().unwrap().iter().any(|(_, p)| usize::from(p.place) == taken), "{:?}", m.label_lock);
+        // Panned, then panned so far north that the label point is below the view.
+        for moved in [view_at(0.03, 0.02), view_at(0.0, 0.4)] {
+            let after = at(&moved, one(&mut m, &moved));
+            assert!((after.x - before.x).abs() < 2e-3 && (after.y - before.y).abs() < 2e-3, "{taken}: {before:?} {after:?}");
+        }
+    }
+}
+
+/// A place round a polygon may be past the globe's edge, with no place on the map: turning Lock on
+/// keeps the label there all the same.
+#[test]
+fn locking_keeps_a_label_round_a_polygon_past_the_globes_edge() {
+    // Up against the west edge of a globe centred on the prime meridian.
+    let rings = [ring(&[(-89.0, -10.0), (-60.0, -10.0), (-60.0, 10.0), (-89.0, 10.0)])];
+    let v = globe_at(0.0);
+    let (mut m, _) = globe(&rings, true);
+    let off_the_globe =
+        |(x, y): (f32, f32)| rustgis_map::Globe::new(&v.camera, v.width, v.height).inverse(f64::from(x), f64::from(y)).is_none();
+    // Block each place it takes until it takes one past the edge.
+    let mut here = one(&mut m, &v);
+    for _ in 0..10 {
+        if off_the_globe(here) {
+            break;
+        }
+        block_at(&mut m, &[globe_under(&v, here)]);
+        here = one(&mut m, &v);
+    }
+    assert!(off_the_globe(here), "{here:?}");
+    m.label_display.locked = true;
+    for frame in 0..2 {
+        assert!(near(one(&mut m, &v), here), "frame {frame}");
+    }
 }

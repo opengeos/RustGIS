@@ -802,9 +802,12 @@ Turn labels on per layer (Labeling › Labels › **Label**), then:
 - **Other places inside polygons**: a polygon's label goes where its shape fits best inside the
   polygon, as seen on the screen (the point with the most room round it for something as wide and
   tall as the text), so a name sits in the body of a lake or bay rather than against a shore. Where
-  another label takes that place, it goes where it goes without this setting, and is left out if
-  that is taken too (Labeling pane › Position › **Try other places inside the polygon**, for polygon
-  layers). With that point out of view, the label stays where it goes without this. With both out of
+  another label takes that place, it goes where it goes without this setting. With that taken too,
+  it goes round the polygon: just off the box round it on the screen, in the order round points
+  (above right, above left, below right, below left, right, left, above, below), at the places in
+  view, and is left out if all are taken (Labeling pane › Position › **Try other places inside and
+  around the polygon**, for polygon layers). A label turned by an angle expression doesn't go round
+  it. With that point out of view, the label stays where it goes without this. With both out of
   view, the label goes where its shape fits best inside the part of the polygon in view, the view's
   edges counting as the polygon's own: it follows that part as the map moves (Lock holds it), and is
   left out if another label takes its place. On a multipolygon this is the part its label is for;
@@ -813,8 +816,9 @@ Turn labels on per layer (Labeling › Labels › **Label**), then:
   64 times longer than wide on screen, once narrowed to the text's shape, only its first 64 widths
   are searched. Curved labels and labels along a guide don't use it: the box is hidden for them,
   the command refuses to turn it on, and a setting already on has no effect. Off by default,
-  as round points; the class's position and offset apply from each of the two places (Above sets the
-  name above that point), and Lock keeps the place each label took
+  as round points; the class's position and offset apply from each of the two places inside (Above
+  sets the name above that point), the offset alone to those round it, and Lock keeps the place
+  each label took
   (`labels.placement={"layer": "Lakes", "otherPositions": true}`).
 - **Other places along lines**: a Parallel or Curved label whose place at the middle is taken, or
   (curved) where the line bends too sharply, tries up to seven others along the same stretch,

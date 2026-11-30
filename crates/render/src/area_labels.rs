@@ -386,6 +386,22 @@ pub(super) fn pole(
 ) -> Option<((f32, f32), (f32, f32))> {
     #[cfg(test)]
     SEARCHES.with(|n| n.set(n.get() + 1));
+    let mut rings = shown_rings(ctx, g, shown, clip)?;
+    let here = ctx.view;
+    // A text of no measurable shape counts as square; a very long or tall one as 20 to 1.
+    let aspect = if aspect.is_finite() && aspect > 0.0 { aspect.clamp(0.05, 20.0) } else { 1.0 };
+    rings.iter_mut().flatten().for_each(|p| p.0 /= aspect);
+    let (x, y) = rustgis_tiles::symbols::pole_of_inaccessibility(&rings, 1.0)?;
+    let there = (x * aspect, y);
+    let Some(to) = shown else { return Some((there, there)) };
+    let m = to.camera.try_to_map(f64::from(there.0), f64::from(there.1), to.width, to.height)?;
+    let (x, y) = here.to_screen(m);
+    Some(((x as f32, y as f32), there))
+}
+
+/// The rings of `g`'s label part as [`pole`] searches them, in the points of the view the frame is
+/// `shown` in (none: the frame's own), cut to the frame and that view with `clip`.
+fn shown_rings(ctx: &super::Ctx<'_>, g: &rustgis_data::Geometry, shown: Option<&super::View>, clip: bool) -> Option<Vec<Vec<(f32, f32)>>> {
     let mut rings = screen_rings(ctx, std::slice::from_ref(g.label_part()?))?;
     let here = ctx.view;
     // Cut to the frame before a tilted view is projected to: a vertex far outside the frame may be
@@ -403,15 +419,21 @@ pub(super) fn pole(
     if let Some(to) = shown.filter(|_| clip) {
         rings = clipped(&rings, to)?;
     }
-    // A text of no measurable shape counts as square; a very long or tall one as 20 to 1.
-    let aspect = if aspect.is_finite() && aspect > 0.0 { aspect.clamp(0.05, 20.0) } else { 1.0 };
-    rings.iter_mut().flatten().for_each(|p| p.0 /= aspect);
-    let (x, y) = rustgis_tiles::symbols::pole_of_inaccessibility(&rings, 1.0)?;
-    let there = (x * aspect, y);
-    let Some(to) = shown else { return Some((there, there)) };
-    let m = to.camera.try_to_map(f64::from(there.0), f64::from(there.1), to.width, to.height)?;
-    let (x, y) = here.to_screen(m);
-    Some(((x as f32, y as f32), there))
+    Some(rings)
+}
+
+/// The box round [`shown_rings`], as left, top, right and bottom: what a label goes round when its
+/// places inside are taken (#3484).
+pub(super) fn around(
+    ctx: &super::Ctx<'_>,
+    g: &rustgis_data::Geometry,
+    shown: Option<&super::View>,
+    clip: bool,
+) -> Option<(f32, f32, f32, f32)> {
+    let rings = shown_rings(ctx, g, shown, clip)?;
+    let none = (f32::INFINITY, f32::INFINITY, f32::NEG_INFINITY, f32::NEG_INFINITY);
+    let (l, t, r, b) = rings.iter().flatten().fold(none, |(l, t, r, b), &(x, y)| (l.min(x), t.min(y), r.max(x), b.max(y)));
+    (l <= r && t <= b).then_some((l, t, r, b))
 }
 
 /// The parts of `rings` (an outer ring first) inside `view`'s box, in its points; `None` with none
