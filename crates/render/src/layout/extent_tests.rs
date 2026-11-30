@@ -180,6 +180,19 @@ fn an_outline_centred_off_a_shaped_overview_has_no_number() {
     }
 }
 
+/// A centre far off the frame, as a hostile file can put it, is off it: the mask is not read
+/// there, where its index would not fit.
+#[test]
+fn a_place_far_off_a_shaped_frame_is_off_it() {
+    let mut mask = Mask::new(8, 8).unwrap();
+    mask.data_mut().fill(255);
+    assert!(on_frame(Some(&mask), (8, 8), (4.0, 4.0)));
+    for at in [(0.0, 1e30), (1e30, 0.0), (-1.0, 4.0), (4.0, 8.0), (f32::NAN, 4.0)] {
+        assert!(!on_frame(Some(&mask), (8, 8), at), "{at:?}");
+        assert!(!on_frame(None, (8, 8), at), "{at:?}");
+    }
+}
+
 /// A globe frame is drawn as pixels, so its number is found as what numbering changes.
 #[test]
 fn a_globe_overview_numbers_the_outline_where_the_globe_shows_it() {

@@ -337,6 +337,13 @@ fn element_bounds(layout: &Layout, id: u32, dpi: f64) -> Option<Option<(tiny_ski
     Some(bounds.map(|b| (b, k, [x0 / k, y0 / k, (x1 - x0) / k, (y1 - y0) / k])))
 }
 
+/// Whether `at` is on a frame's drawing of `size` pixels, inside its shape's `mask` if it has one.
+fn on_frame(mask: Option<&Mask>, (w, h): (u32, u32), (x, y): (f32, f32)) -> bool {
+    let in_box = (0.0..w as f32).contains(&x) && (0.0..h as f32).contains(&y);
+    // The box first: only a place in it has an index in the mask.
+    in_box && mask.is_none_or(|m| m.data().get(y as usize * w as usize + x as usize).is_some_and(|&a| a >= 128))
+}
+
 /// The size of an extent indicator's number, in points (#3394).
 const EXTENT_NUMBER_SIZE: f32 = 10.0;
 
@@ -515,10 +522,7 @@ fn draw_page(
                 let (cw, ch) = (frame_pm.width(), frame_pm.height());
                 let size = EXTENT_NUMBER_SIZE * 1.33 * fppp as f32;
                 for (n, color, (nx, ny)) in numbers {
-                    let in_box = (0.0..cw as f32).contains(&nx) && (0.0..ch as f32).contains(&ny);
-                    let in_shape =
-                        mask.as_ref().is_none_or(|m| m.data().get(ny as usize * cw as usize + nx as usize).is_some_and(|&a| a >= 128));
-                    if color.a() > 0 && in_box && in_shape {
+                    if color.a() > 0 && on_frame(mask.as_ref(), (cw, ch), (nx, ny)) {
                         text::text_at(&mut frame_pm, &n.to_string(), nx, ny, size, color, true, text::Align::Center, true);
                     }
                 }
