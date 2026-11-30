@@ -2529,11 +2529,12 @@ impl Renderer {
     fn keep_groups(&mut self, old: &Renderer) {
         let Renderer::Unique { classes: oc, class_labels: ol, .. } = old else { return };
         let mut groups: Vec<(&str, Symbol, Vec<&str>)> = Vec::new();
+        // A repeated value is drawn by its first class only: a later one joins no group.
+        let mut seen = std::collections::HashSet::new();
         for (k, s) in oc {
-            let Some(label) = ol.get(k.as_str()) else { continue };
+            let Some(label) = ol.get(k.as_str()).filter(|_| seen.insert(k.as_str())) else { continue };
             match groups.iter_mut().find(|(l, gs, _)| *l == label.as_str() && gs == s) {
-                Some((_, _, values)) if !values.contains(&k.as_str()) => values.push(k.as_str()),
-                Some(_) => {}
+                Some((_, _, values)) => values.push(k.as_str()),
                 None => groups.push((label.as_str(), *s, vec![k.as_str()])),
             }
         }
@@ -6027,6 +6028,26 @@ mod tests {
         assert_eq!(symbol(&again, "b"), symbol(&fresh, "b"), "b takes the scheme's colour at its new place");
         assert_eq!(symbol(&again, "c"), symbol(&again, "b"), "c stays with b");
         assert_eq!(rows(again.legend()), named(&["a", "aa", "b, c", OTHER_VALUES]));
+    }
+
+    /// A repeated value is drawn by its first class only, so only that one makes it part of a
+    /// group: one later in the list doesn't join it to another group, which would take its look.
+    #[test]
+    fn a_repeated_value_joins_only_its_first_classes_group() {
+        let g = GeometryType::Polygon;
+        let base = Symbol::default_for(g, 0);
+        let look = |fill: Rgba, stroke: Rgba| Symbol { stroke, ..base.with_fill(fill, g) };
+        let a = look(Rgba::rgb(0xC0, 0x30, 0x20), Rgba::rgb(0, 0, 0xFF));
+        let b = look(Rgba::rgb(0x20, 0xC0, 0x30), Rgba::rgb(0xFF, 0, 0xFF));
+        let mut old = unique(&[("2", a), ("3", a), ("2", b), ("1", b)], base.with_fill(OTHER_FILL, g), Ramp::Ember);
+        if let Renderer::Unique { class_labels, .. } = &mut old {
+            class_labels.extend(["1", "2", "3"].map(|v| (v.to_string(), "G".to_string())));
+        }
+        let mut again = ember(&["1", "2", "3"]);
+        again.carry_edits_from(&old, g);
+        let Renderer::Unique { classes, .. } = &again else { panic!("unique renderer expected") };
+        let symbols: Vec<(&str, Symbol)> = classes.iter().map(|(k, s)| (k.as_str(), *s)).collect();
+        assert_eq!(symbols, [("1", b), ("2", a), ("3", a)]);
     }
 
     /// A class with only its own label edited is no group: classified again after a new value
