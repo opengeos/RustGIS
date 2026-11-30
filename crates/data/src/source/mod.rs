@@ -591,6 +591,12 @@ pub trait FeatureSource: Send + Sync {
     /// against it, converting nothing. One that doesn't visits every feature when given a box in
     /// its own system, never fewer than it holds (its extent, in longitude/latitude, may hold
     /// less), and reads the extent otherwise (no box, or one in another system).
+    /// Whether [`FeatureSource::visit_request_chunks`] narrows a box in the source's own system
+    /// itself (an index read by that box, as a Shapefile's), rather than visiting every feature:
+    /// a caller sampling a view walks the request only where this costs no more than the extent.
+    fn visits_own_box(&self) -> bool {
+        false
+    }
     fn visit_request_chunks(&self, req: &Request, bytes: usize, visit: &mut dyn FnMut(Vec<Feature>) -> Result<()>) -> Result<Batch> {
         // A box in another system is read as if absent, as `Request::own` has it.
         let in_own = req.own.is_some_and(|(crs, _)| crs == self.coord_crs());
@@ -898,6 +904,10 @@ impl FeatureSource for Fetching {
 
     fn reads_own_box(&self) -> bool {
         self.0.reads_own_box()
+    }
+
+    fn visits_own_box(&self) -> bool {
+        self.0.visits_own_box()
     }
 
     fn lost_to_crs(&self) -> bool {

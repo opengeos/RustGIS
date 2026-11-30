@@ -177,11 +177,15 @@ fn read_filtered(
     let (mut kept, mut kept_bytes, mut step, mut seen) = (Vec::new(), 0usize, 1u64, 0u64);
     let mut areas = super::AmbiguousAreas::default();
     let measures_area = rustgis_data::query::uses_area(expr);
-    // By the whole request, its box in the source's own system too: a map in that system keeps
-    // features its longitude/latitude extent would leave out (#2778). A source that doesn't test
-    // that box itself visits every feature, so each is tested here, as the first read does.
-    let own = req.own.filter(|(crs, _)| *crs == source.coord_crs()).map(|(_, b)| b);
-    let summary = source.visit_request_chunks(req, FILTER_CHUNK_BYTES, &mut |mut chunk| {
+    // By the whole request, its box in the source's own system too, where the source narrows by
+    // that box itself (a Shapefile): a map in that system keeps features its longitude/latitude
+    // extent would leave out (#2778). Another source is walked by the extent, as before, which
+    // keeps its index; walking it by its own box would visit every feature. Each feature is
+    // tested against the own box here too, as the first read does.
+    let by_own = source.visits_own_box();
+    let own = req.own.filter(|(crs, _)| by_own && *crs == source.coord_crs()).map(|(_, b)| b);
+    let walked = if by_own { *req } else { Request { own: None, ..*req } };
+    let summary = source.visit_request_chunks(&walked, FILTER_CHUNK_BYTES, &mut |mut chunk| {
         if let Some(b) = own {
             rustgis_data::source::retain_in_own_box(&mut chunk, &b);
         }
@@ -560,6 +564,10 @@ mod tests {
             }
             fn coord_crs(&self) -> Crs {
                 Crs::Epsg(32632)
+            }
+            // As a Shapefile says: its request walk narrows by its own box.
+            fn visits_own_box(&self) -> bool {
+                true
             }
             fn visit_chunks(
                 &self,
