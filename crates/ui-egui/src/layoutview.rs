@@ -434,10 +434,10 @@ pub fn show(app: &mut RustGisApp, ui: &mut Ui) {
     let due = app.layout.page_wait.is_some_and(|w| {
         redraw_due(w, landed, now, || rustgis_engine::render::layout::legends_pending(&layout, &app.session.project.maps))
     });
-    let blocked = layout
-        .series_index(&app.session.project.maps)
-        .err()
-        .map(|error| crate::i18n::fmt(rustgis_engine::map::layout::INCOMPLETE_SERIES_INDEX, &[("layer", error.0)]));
+    let blocked = layout.series_index(&app.session.project.maps).err().map(|error| match error.source_error {
+        Some(cause) => crate::i18n::fmt("Map series index layer '{layer}': {error}", &[("layer", error.layer), ("error", &cause)]),
+        None => crate::i18n::fmt(rustgis_engine::map::layout::INCOMPLETE_SERIES_INDEX, &[("layer", error.layer)]),
+    });
     if blocked.is_some() {
         app.layout.texture = None;
         app.layout.key = None;

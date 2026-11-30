@@ -287,23 +287,34 @@ pub struct MapSeries {
 }
 
 /// The index layer currently cannot resolve map series rows.
-#[derive(Clone, Copy, Debug)]
-pub struct IncompleteSeriesIndex<'a>(pub &'a str);
+#[derive(Clone, Debug)]
+pub struct IncompleteSeriesIndex<'a> {
+    pub layer: &'a str,
+    pub source_error: Option<String>,
+}
 
 pub const INCOMPLETE_SERIES_INDEX: &str = "Map series index layer '{layer}' is read in place. Use Load All Features (layer.loadAll).";
 
 impl From<IncompleteSeriesIndex<'_>> for String {
+    /// Keeps the source failure and its repair advice when the index could not be read.
     fn from(error: IncompleteSeriesIndex<'_>) -> Self {
-        INCOMPLETE_SERIES_INDEX.replace("{layer}", error.0)
+        match error.source_error {
+            Some(cause) => format!("Map series index layer '{}': {cause}", error.layer),
+            None => INCOMPLETE_SERIES_INDEX.replace("{layer}", error.layer),
+        }
     }
 }
 
 /// A map series needs the whole index, even when its current page is in the window.
 pub fn require_series_index(layer: &Layer) -> Result<(), IncompleteSeriesIndex<'_>> {
-    let whole = layer.source.as_ref().map_or(!layer.dataset.windowed, |source| {
-        source.error.is_none() && source.window().is_some_and(|w| w.whole && w.kept == layer.dataset.features.len())
-    });
-    whole.then_some(()).ok_or(IncompleteSeriesIndex(&layer.name))
+    if let Some(source_error) = layer.source.as_ref().and_then(|source| source.read_error()) {
+        return Err(IncompleteSeriesIndex { layer: &layer.name, source_error: Some(source_error) });
+    }
+    let whole = layer
+        .source
+        .as_ref()
+        .map_or(!layer.dataset.windowed, |source| source.window().is_some_and(|w| w.whole && w.kept == layer.dataset.features.len()));
+    whole.then_some(()).ok_or(IncompleteSeriesIndex { layer: &layer.name, source_error: None })
 }
 
 /// A series row's name, or its one-based row number when the field is missing, null or blank.

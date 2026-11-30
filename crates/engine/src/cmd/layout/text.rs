@@ -208,7 +208,7 @@ pub(in crate::cmd::layout) fn text_fit_loss(s: &mut Session, li: usize, id: u32)
     let l = s.project.layouts.get(li)?;
     let page = l.series.as_ref().map_or(0, |sr| sr.page);
     let reads_page = matches!(&l.element(id)?.kind, ElementKind::Text { text, .. }
-        if ["{page}", "{pages}", "{pageName}"].iter().any(|token| text.contains(token)));
+        if rustgis_map::layout::PAGE_TOKENS.iter().any(|(token, _)| *token != "{layout}" && text.contains(token)));
     let series = if reads_page {
         match series_info(s, li, page) {
             Ok(series) => series,

@@ -18180,6 +18180,11 @@ fn map_series_requires_all_index_features() {
     s.run("layout.addElement", &json!({"kind": "text", "text": "{pageName} of {pages}"})).unwrap();
     let said = s.notices_since(mark);
     assert_eq!(said.iter().filter(|n| n.text.contains("Load All Features")).count(), 1, "{said:?}");
+    s.map_mut().layer_mut(id).unwrap().source.as_mut().unwrap().error = Some("permission denied".into());
+    let error = s.run("layout.seriesPage", &json!({"page": "next"})).unwrap_err();
+    assert!(error.contains("series-index") && error.contains("permission denied"), "{error}");
+    assert!(!error.contains("Use Load All Features"), "{error}");
+    s.map_mut().layer_mut(id).unwrap().source.as_mut().unwrap().clear_error();
     let mark = s.notice_mark();
     s.run("layer.loadAll", &json!({"layer": id})).unwrap();
     let next = s.run("layout.seriesPage", &json!({"page": "next"})).unwrap();

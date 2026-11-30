@@ -21,6 +21,7 @@ pub(crate) struct Cache {
     pub projected_bytes: usize,
     /// The read kept the definition query's matches (its `matched` counts them).
     pub filtered: bool,
+    /// Whether this retained read was verified to hold the complete source.
     pub whole: bool,
     /// The system its rows are given in, the source's own ([`FeatureSource::coord_crs`]).
     pub crs: Crs,
