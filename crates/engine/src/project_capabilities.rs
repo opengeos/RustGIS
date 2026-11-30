@@ -1239,7 +1239,8 @@ fn north_arrows_with_font(e: &rustgis_map::layout::Element) -> bool {
 }
 
 /// A layout command that gives a north arrow a font (#3467). A saved `layout.update` isn't told
-/// what kind of element it changes, and a reader without this refuses a font on a north arrow.
+/// what kind of element it changes (a text takes a font too), so it requires nothing here on
+/// purpose: a reader without this refuses a font on a north arrow when the step runs.
 fn command_uses_north_arrow_font(id: &str, params: &Value) -> bool {
     match id {
         "layout.addElement" => {
