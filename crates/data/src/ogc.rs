@@ -2295,22 +2295,25 @@ fn grid_labels(root: &Node, env: [&str; 2], north_first: bool) -> Option<(String
 /// doesn't say its system is read in it. `None` for longitude/latitude, a system RustGIS doesn't
 /// read, and any other address.
 pub fn coverage_request_system(url: &str) -> Option<crate::raster::Crs> {
+    let decoded = |v: &str| v.replace("%3A", ":").replace("%3a", ":").replace("%2F", "/").replace("%2f", "/");
+    let named = coverage_request_named(url).map(decoded)?;
+    projected_system(&named).map(|(_, crs)| crs)
+}
+
+/// The system a WCS GetCoverage address names, as written: WCS 2.0's `OUTPUTCRS`, WCS 1.0's
+/// `RESPONSE_CRS`, else its `CRS`. `None` for an address naming none, and any other address.
+fn coverage_request_named(url: &str) -> Option<&str> {
     let is = |key: &str, value: &str| query_value(url, key).is_some_and(|v| v.eq_ignore_ascii_case(value));
     if !(is("service", "wcs") && is("request", "getcoverage")) {
         return None;
     }
-    let decoded = |v: &str| v.replace("%3A", ":").replace("%3a", ":").replace("%2F", "/").replace("%2f", "/");
-    let named = ["outputcrs", "response_crs", "crs"].iter().find_map(|k| query_value(url, k)).map(decoded)?;
-    projected_system(&named).map(|(_, crs)| crs)
+    ["outputcrs", "response_crs", "crs"].iter().find_map(|k| query_value(url, k))
 }
 
 /// Whether a WCS GetCoverage address names the system it asks its coverage in at all (as
 /// [`coverage_request_system`] reads it), whichever system that is.
 pub fn coverage_request_names_system(url: &str) -> bool {
-    let is = |key: &str, value: &str| query_value(url, key).is_some_and(|v| v.eq_ignore_ascii_case(value));
-    is("service", "wcs")
-        && is("request", "getcoverage")
-        && ["outputcrs", "response_crs", "crs"].iter().any(|k| query_value(url, k).is_some())
+    coverage_request_named(url).is_some()
 }
 
 /// Whether a coverage's axis labels name the north-south axis first (`N E`), the east-west one
