@@ -294,16 +294,25 @@ fn uninstall_geolibre_language(_s: &mut Session, p: &Value) -> CmdResult {
 }
 
 /// Downloads and installs the pinned GeoLibre runner release for this platform; returns the
-/// program's path. `progress` gets the bytes received and the expected total. Blocks: the app
-/// calls it from a background thread, then picks the runner with `gp.setGeolibre`. Native only.
+/// program's path. `progress` gets the bytes received and the expected total. This blocking path
+/// serves `gp.installGeolibre` and scripts; the desktop card uses [`install_geolibre_cancellable`]
+/// on a background thread. Native only.
 pub fn install_geolibre(progress: &dyn Fn(u64, Option<u64>)) -> Result<String, String> {
+    install_geolibre_cancellable(progress, &std::sync::atomic::AtomicBool::new(false))
+}
+
+/// The desktop card's background install path: checks Cancel between download chunks, before
+/// extraction and before publication. A blocked HTTP read finishes or times out first. Checksum
+/// verification, extraction, runner lookup and version probing have no internal Cancel checks;
+/// cancellation waits for those steps to finish.
+pub fn install_geolibre_cancellable(progress: &dyn Fn(u64, Option<u64>), cancel: &std::sync::atomic::AtomicBool) -> Result<String, String> {
     #[cfg(all(feature = "geolibre", not(target_arch = "wasm32")))]
     {
-        rustgis_geolibre::install::install(progress).map(|p| p.display().to_string())
+        rustgis_geolibre::install::install_cancellable(progress, cancel).map(|p| p.display().to_string())
     }
     #[cfg(not(all(feature = "geolibre", not(target_arch = "wasm32"))))]
     {
-        let _ = progress;
+        let _ = (progress, cancel);
         Err("this build can't install the GeoLibre runner".into())
     }
 }
@@ -2470,7 +2479,9 @@ impl Inputs for MapInputs<'_> {
         let layer = map.layer_by_name(layer).ok_or_else(|| format!("no raster layer named '{layer}'"))?;
         let raster = layer.raster.as_ref().ok_or_else(|| format!("no raster layer named '{}'", layer.name))?;
         let opacity = map.layer_opacity(layer);
-        self.file_within(file_name, |limit| crate::render::raster_export::export_within(raster, min_zoom, max_zoom, opacity, limit))
+        self.file_within(file_name, |limit| {
+            crate::render::raster_export::export_within(raster, layer.anonymous, min_zoom, max_zoom, opacity, limit)
+        })
     }
     fn dataset(&self, layer: &str) -> Option<&Dataset> {
         // (A standalone table converted for the run is had by its number, [`table_key`].)
@@ -4076,8 +4087,12 @@ fn names_file(source: &str, destination: &std::path::Path) -> bool {
         return true;
     }
     let shapefile = source.extension().is_some_and(|e| e.eq_ignore_ascii_case("shp"));
+    let dbf = source.extension().is_some_and(|e| e.eq_ignore_ascii_case("dbf"));
     let companion = |ext: &str| source.with_extension(ext).canonicalize().is_ok_and(|p| p.as_path() == destination);
-    shapefile && ["dbf", "shx", "prj", "cpg"].iter().any(|&ext| companion(ext) || companion(ext.to_ascii_uppercase().as_str()))
+    (shapefile
+        && (rustgis_data::io::DBF_SPELLINGS.iter().any(|ext| companion(ext))
+            || ["shx", "prj"].iter().any(|&ext| companion(ext) || companion(ext.to_ascii_uppercase().as_str()))))
+        || ((shapefile || dbf) && rustgis_data::io::CPG_SPELLINGS.iter().any(|ext| companion(ext)))
 }
 
 /// Adds a tool's table to the project under its name: in place of a table of that name, or, for
@@ -5163,6 +5178,22 @@ mod file_tests {
         assert!(names_file(&archive.join("roads.shp").display().to_string(), &archive_file));
         assert!(names_file(&root.join("roads.shp").display().to_string(), &companion_file));
         assert!(!names_file(&root.join("roads.dbf").display().to_string(), &archive_file));
+        // All reader spellings are protected, including standalone table declarations.
+        for extension in ["shp", "dbf"] {
+            let source = root.join(format!("roads.{extension}"));
+            std::fs::write(&source, b"source").unwrap();
+            for ext in rustgis_data::io::CPG_SPELLINGS {
+                let declaration = source.with_extension(ext);
+                std::fs::write(&declaration, b"1252").unwrap();
+                assert!(names_file(&source.to_string_lossy(), &declaration.canonicalize().unwrap()), "{extension}: {ext}");
+            }
+        }
+        // Attribute-table spelling follows the same list as the Shapefile reader too.
+        for ext in rustgis_data::io::DBF_SPELLINGS {
+            let table = root.join(format!("roads.{ext}"));
+            std::fs::write(&table, b"dbf").unwrap();
+            assert!(names_file(&root.join("roads.shp").to_string_lossy(), &table.canonicalize().unwrap()), "{ext}");
+        }
         std::fs::remove_dir_all(root).unwrap();
     }
 

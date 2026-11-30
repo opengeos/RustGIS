@@ -4,8 +4,8 @@
 
 **Home › Select** picks features by clicking or dragging a box. Open **Select options** to choose
 **Select by Polygon** (click vertices; click the first vertex or double-click to finish), **Select by
-Lasso** (drag a freehand outline), or **Select by Radius**. For a radius, enter a distance and click
-its centre, or drag from the centre to an edge. A drag replaces the box's value; click another
+Lasso** (drag a freehand outline), or **Select by Radius**. For a radius, enter a distance (up to
+5,000 km) and click its centre, or drag from the centre to an edge. A drag replaces the box's value; click another
 centre to reuse that distance or edit the box to correct it. Bare numbers use metres or feet,
 following the measurement setting; `m`, `km`, `ft` and `mi` suffixes select units explicitly.
 Use a decimal point and no thousands separators. Shift adds to the selection; Ctrl/Cmd removes;
@@ -1535,7 +1535,11 @@ version RustGIS works with, and only then installs it in its data folder
 (by default `~/.local/share/rustgis/geolibre` on Linux, `~/Library/Application Support/RustGIS/geolibre`
 on macOS, `%LOCALAPPDATA%\RustGIS\geolibre` on Windows). `RUSTGIS_APP_DATA_DIR` overrides the
 data folder; Linux also honours `XDG_DATA_HOME`. From the command line, `gp.installGeolibre`
-does the same.
+installs the same runner synchronously. The desktop install card shows download progress and
+**Cancel**, then **Cancelling…** while a cancelled read unwinds. Cancellation is checked
+between network reads and before the runner replaces an installed copy; a blocked read must end
+or time out first. A notice reports success with the tool count, or failure, even if the Tools
+pane was closed while the installation ran.
 
 To remove it, click **Uninstall** beside *GeoLibre* at the top of the Tools pane, then
 **Confirm uninstall** (`gp.uninstallGeolibre` from the command line): RustGIS deletes the runner

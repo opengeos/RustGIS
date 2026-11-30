@@ -2082,11 +2082,17 @@ fn linked_note(l: &Layer, other: Option<(String, String, Option<bool>)>) -> Opti
     Some(match other {
         Some((note, detail, tint)) if !note.is_empty() => {
             let inner = note.trim().trim_start_matches('(').trim_end_matches(')');
-            (crate::i18n::fmt("(linked, {note})", &[("note", inner)]), format!("{linked}\n{detail}"), tint)
+            (crate::i18n::fmt("(linked, {note})", &[("note", inner)]), join_lines(&linked, &detail), tint)
         }
-        Some((_, detail, tint)) => (tl!("(linked)").to_string(), format!("{linked}\n{detail}"), tint),
+        Some((_, detail, tint)) => (tl!("(linked)").to_string(), join_lines(&linked, &detail), tint),
         None => (tl!("(linked)").to_string(), linked, None),
     })
+}
+
+/// `first` with `second` on the line below it, or `first` alone when `second` is empty (no
+/// trailing line break in a hover text).
+fn join_lines(first: &str, second: &str) -> String {
+    if second.is_empty() { first.to_owned() } else { format!("{first}\n{second}") }
 }
 
 /// A layer's row and, expanded, its legend; returns the rectangle of both. With `reorder` off
@@ -3082,6 +3088,8 @@ pub struct GpForm {
     pub coordinate_fields: Option<((u64, String, Option<u32>), Vec<String>)>,
     /// A GeoLibre runner install in progress (it runs on a background thread).
     pub install: Option<std::sync::Arc<std::sync::Mutex<Install>>>,
+    /// Why installing or loading the GeoLibre runner failed, independent of tool-run feedback.
+    pub install_error: Option<String>,
     /// The browser's GeoLibre tools loading.
     pub web_load: Option<crate::Slot<Result<String, String>>>,
     /// A tool running in the browser's GeoLibre runner: its run id, and where the result lands.
@@ -3267,6 +3275,7 @@ pub fn start_geolibre_load(app: &mut RustGisApp) {
         return;
     }
     let Some(load) = &app.services.geolibre_manifests else { return };
+    app.gp.install_error = None;
     let slot = crate::Slot::default();
     load(slot.clone());
     app.gp.web_load = Some(slot);
@@ -3283,11 +3292,16 @@ pub fn poll_geolibre(app: &mut RustGisApp, ctx: &egui::Context) {
         app.gp.web_load = None;
         match r.and_then(|json| rustgis_engine::cmd::gp::external_load_manifests(&json)) {
             Ok(_) => {
+                app.gp.install_error = None;
                 if let Some(save) = &app.services.save_pref {
                     save("geolibre_web", "on");
                 }
             }
-            Err(e) => app.gp.last = Some((false, vec![e])),
+            Err(e) => {
+                let error = Session::redacted(&e);
+                app.gp.install_error = Some(error.as_str().to_string());
+                app.session.notify_redacted(error, true);
+            }
         }
     }
     if let Some((id, tool, out)) = app.gp.web_run.as_ref().and_then(|(id, tool, slot)| take(slot).map(|o| (*id, *tool, o))) {
@@ -3303,6 +3317,7 @@ pub fn poll_geolibre(app: &mut RustGisApp, ctx: &egui::Context) {
 /// Progress of a one-click GeoLibre runner install.
 #[derive(Default)]
 pub struct Install {
+    pub cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
     pub done: u64,
     pub total: Option<u64>,
     /// The installed program, or why it failed; set when the install ends.
@@ -3502,6 +3517,64 @@ fn no_geolibre_here(ui: &mut Ui, t: &Tokens) {
     );
 }
 
+/// Collects an install even when the Tools pane is closed. Preferences belong to the
+/// application, so completion is independent of which project is currently open.
+/// Installer feedback never replaces the result of a tool run.
+pub(crate) fn poll_geolibre_install(app: &mut RustGisApp, ctx: &egui::Context) {
+    // An install that just finished: use the runner, and remember it.
+    let finished = app.gp.install.as_ref().and_then(|st| {
+        let mut st = st.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        st.result.take()
+    });
+    if let Some(result) = finished {
+        app.gp.install = None;
+        // The worker's cancellation result is distinct from a failure followed by a late click.
+        if result.as_ref().is_err_and(|error| error == "GeoLibre installation cancelled") {
+            app.session.notify(tl!("GeoLibre installation cancelled"), false);
+            app.gp.install_error = None;
+            return;
+        }
+        let mark = app.session.notice_mark();
+        match result.and_then(|path| app.run("gp.setGeolibre", json!({"path": path})).map(|_| path)) {
+            Ok(path) => {
+                if let Some(save) = &app.services.save_pref {
+                    save("geolibre_runner", &path);
+                }
+                app.gp.install_error = None;
+                let count = rustgis_engine::cmd::gp::geolibre_status()["tools"].as_u64().unwrap_or(0);
+                let key = if count == 1 { "GeoLibre tool installed: {count} tool" } else { "GeoLibre tools installed: {count} tools" };
+                app.session.notify(crate::i18n::fmt(key, &[("count", &count.to_string())]), false);
+            }
+            Err(e) => {
+                app.command_failed("gp.installGeolibre", &e, mark);
+                app.gp.install_error = Some(Session::redacted(&e).as_str().to_string());
+            }
+        }
+    }
+    if app.gp.install.is_some() {
+        ctx.request_repaint_after(std::time::Duration::from_millis(100));
+    }
+}
+
+/// Draws the running install's received bytes and acknowledges Cancel while a read unwinds.
+fn geolibre_install_progress(ui: &mut Ui, install: &std::sync::Mutex<Install>) {
+    let (done, total, cancel) = {
+        let st = install.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        (st.done, st.total, st.cancel.clone())
+    };
+    let cancelled = cancel.load(std::sync::atomic::Ordering::Relaxed);
+    let text = crate::i18n::fmt(
+        if cancelled { "Cancelling… {size}" } else { "Downloading… {size}" },
+        &[("size", &rustgis_engine::grids::size_text(done))],
+    );
+    let bar = egui::ProgressBar::new(total.map(|t| done as f32 / t.max(1) as f32).unwrap_or(0.0)).text(text);
+    ui.add(if total.is_some() { bar } else { bar.animate(true) });
+    if ui.add_enabled(!cancelled, egui::Button::new(tl!("Cancel"))).clicked() {
+        cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+    ui.ctx().request_repaint_after(std::time::Duration::from_millis(100));
+}
+
 /// Where to get the GeoLibre tools when the runner isn't installed (desktop and CLI builds only).
 fn geolibre_card(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
     // Read directly, not through Session::run: a command each frame would bump the session's
@@ -3512,21 +3585,6 @@ fn geolibre_card(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
         // can't start): said where the card would be, so the tools aren't simply missing (#1902).
         if !rustgis_engine::data::RUNS_PROGRAMS && !cfg!(target_arch = "wasm32") {
             no_geolibre_here(ui, t);
-        }
-        return;
-    }
-    // An install that just finished: use the runner, and remember it.
-    let finished = app.gp.install.as_ref().and_then(|st| st.lock().unwrap_or_else(std::sync::PoisonError::into_inner).result.take());
-    if let Some(result) = finished {
-        app.gp.install = None;
-        match result.and_then(|path| app.run("gp.setGeolibre", json!({"path": path})).map(|_| path)) {
-            Ok(path) => {
-                if let Some(save) = &app.services.save_pref {
-                    save("geolibre_runner", &path);
-                }
-                app.gp.last = None;
-            }
-            Err(e) => app.gp.last = Some((false, vec![e])),
         }
         return;
     }
@@ -3563,30 +3621,26 @@ fn geolibre_card(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
             );
             geolibre_passed_over(app, ui, t, true);
             ui.add_space(6.0);
-            let progress = app.gp.install.as_ref().and_then(|st| st.lock().ok().map(|s| (s.done, s.total)));
-            match progress {
-                Some((done, total)) => {
-                    let mb = |b: u64| format!("{:.1}", b as f64 / 1_048_576.0);
-                    let text = crate::i18n::fmt("Downloading… {mb} MB", &[("mb", &mb(done))]);
-                    let bar = egui::ProgressBar::new(total.map(|t| done as f32 / t.max(1) as f32).unwrap_or(0.0)).text(text);
-                    ui.add(if total.is_some() { bar } else { bar.animate(true) });
-                    // Keep drawing while the download runs on its thread.
-                    ui.ctx().request_repaint_after(std::time::Duration::from_millis(100));
-                }
+            match &app.gp.install {
+                Some(install) => geolibre_install_progress(ui, install),
                 None => {
                     #[cfg(not(target_arch = "wasm32"))]
                     if crate::widgets::primary_button(ui, tl!("Install Whitebox and GeoLibre tools"), true, vec2(0.0, 28.0)).clicked() {
                         let st = std::sync::Arc::new(std::sync::Mutex::new(Install::default()));
                         app.gp.install = Some(st.clone());
-                        app.gp.last = None;
+                        app.gp.install_error = None;
                         let ctx = ui.ctx().clone();
+                        let cancel = st.lock().unwrap_or_else(std::sync::PoisonError::into_inner).cancel.clone();
                         let spawned = std::thread::Builder::new().name("geolibre-install".into()).spawn(move || {
-                            let result = rustgis_engine::cmd::gp::install_geolibre(&|done, total| {
-                                if let Ok(mut s) = st.lock() {
-                                    s.done = done;
-                                    s.total = total;
-                                }
-                            });
+                            let result = rustgis_engine::cmd::gp::install_geolibre_cancellable(
+                                &|done, total| {
+                                    if let Ok(mut s) = st.lock() {
+                                        s.done = done;
+                                        s.total = total;
+                                    }
+                                },
+                                &cancel,
+                            );
                             if let Ok(mut s) = st.lock() {
                                 s.result = Some(result);
                             }
@@ -3594,7 +3648,9 @@ fn geolibre_card(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
                         });
                         if let Err(e) = spawned {
                             app.gp.install = None;
-                            app.gp.last = Some((false, vec![e.to_string()]));
+                            let error = Session::redacted(&e.to_string());
+                            app.gp.install_error = Some(error.as_str().to_string());
+                            app.session.notify_redacted(error, true);
                         }
                     }
                     ui.add_space(2.0);
@@ -3620,18 +3676,16 @@ fn geolibre_card(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
                                     if let Some(save) = &app.services.save_pref {
                                         save("geolibre_runner", &path);
                                     }
-                                    app.gp.last = None;
+                                    app.gp.install_error = None;
                                 }
-                                Err(e) => app.gp.last = Some((false, vec![e])),
+                                Err(e) => app.gp.install_error = Some(Session::redacted(&e).as_str().to_string()),
                             }
                         }
                     });
                 }
             }
-            if let Some((false, msgs)) = &app.gp.last {
-                for m in msgs {
-                    ui.label(egui::RichText::new(m).size(11.0).color(t.red));
-                }
+            if let Some(error) = &app.gp.install_error {
+                ui.label(egui::RichText::new(error).size(11.0).color(t.red));
             }
         },
     );
@@ -3643,7 +3697,7 @@ fn geolibre_card(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
 /// (`shown_below`), not when the Locate… error drawn below it already says it.
 fn geolibre_passed_over(app: &RustGisApp, ui: &mut Ui, t: &Tokens, shown_below: bool) {
     let Some(note) = rustgis_engine::cmd::gp::geolibre_passed_over() else { return };
-    if shown_below && matches!(&app.gp.last, Some((false, msgs)) if msgs.contains(&note)) {
+    if shown_below && app.gp.install_error.as_deref() == Some(note.as_str()) {
         return;
     }
     ui.add_space(4.0);
@@ -3694,6 +3748,7 @@ fn geolibre_uninstall(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
                 }
             }
             app.gp.uninstall_error = None;
+            app.gp.install_error = None;
         }
         Err(e) => app.gp.uninstall_error = Some(e),
     }
@@ -3791,13 +3846,11 @@ fn geolibre_web_card(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
                     ui.label(egui::RichText::new(tl!("Loading the GeoLibre tools…")).size(11.5));
                 });
             } else if crate::widgets::primary_button(ui, tl!("Load Whitebox and GeoLibre tools"), true, vec2(0.0, 28.0)).clicked() {
-                app.gp.last = None;
+                app.gp.install_error = None;
                 start_geolibre_load(app);
             }
-            if let Some((false, msgs)) = &app.gp.last {
-                for m in msgs {
-                    ui.label(egui::RichText::new(m).size(11.0).color(t.red));
-                }
+            if let Some(error) = &app.gp.install_error {
+                ui.label(egui::RichText::new(error).size(11.0).color(t.red));
             }
         });
 }
@@ -3910,7 +3963,9 @@ pub(crate) fn field_suggestions<'a>(
             value.clear();
             value.push_str(field);
             response.mark_changed();
-        } else if !value.split([',', ';']).any(|part| part.trim() == field) {
+        } else if !value.split([',', ';']).any(|part| part.trim().eq_ignore_ascii_case(field)) {
+            // Tools find a field regardless of ASCII case (`Dataset::field_index`), so `Name` after
+            // `name` is the same field.
             let separator = if value.contains(';') { ';' } else { ',' };
             if !value.trim_end().ends_with([',', ';']) {
                 value.push(separator);
@@ -5580,6 +5635,14 @@ fn legend_list(app: &mut RustGisApp, ui: &mut Ui, l: &Layer, t: &Tokens) {
             // the values as shown, each once, are what a move sends.
             let kept = matches!(&l.renderer, Renderer::Unique { keep_order: true, .. });
             let listed = listed_values(&l.renderer);
+            // The values the rows drawn show, each once: a value listed twice takes two rows.
+            let drawn_values = match &l.renderer {
+                Renderer::Unique { classes, .. } => {
+                    let shown = order.iter().take(MAX_EXPRESSION_CLASSES).filter_map(|&i| classes.get(i)).map(|(k, _)| k.as_str());
+                    shown.collect::<std::collections::HashSet<_>>().len()
+                }
+                _ => 0,
+            };
             // As many classes as can be drawn from an expression or a QGIS rule style
             // (MAX_EXPRESSION_CLASSES), then Unique Values' `<all other values>`, the legend's
             // last row, whatever their number. A categorized style import can bring more: how
@@ -5643,8 +5706,9 @@ fn legend_list(app: &mut RustGisApp, ui: &mut Ui, l: &Layer, t: &Tokens) {
                             if ui.add_enabled(at > 0, egui::Button::new("▲").small()).on_hover_text(tl!("Move up")).clicked() {
                                 moved = Some(at - 1);
                             }
+                            // Not past the last class drawn, which would move out of sight.
                             if ui
-                                .add_enabled(at + 1 < listed.len(), egui::Button::new("▼").small())
+                                .add_enabled(at + 1 < drawn_values, egui::Button::new("▼").small())
                                 .on_hover_text(tl!("Move down"))
                                 .clicked()
                             {
@@ -5739,8 +5803,8 @@ fn legend_list(app: &mut RustGisApp, ui: &mut Ui, l: &Layer, t: &Tokens) {
                 ui.label(egui::RichText::new(note).size(11.5).color(t.text_dim));
             }
             let label_key = ticks_key.with("label");
-            // A label typed for other ticks doesn't name these.
-            if ticked != ticks {
+            // A label typed for other ticks doesn't name these; the same ones moved in the list do.
+            if ticked.len() != ticks.len() || ticked.iter().any(|v| !ticks.contains(v)) {
                 ui.data_mut(|d| d.remove::<String>(label_key));
             }
             if ticked.len() > 1 {
@@ -7670,6 +7734,8 @@ fn raster_symbology(app: &mut RustGisApp, ui: &mut Ui, l: &Layer, t: &Tokens) {
             aerial,
             terrain_type,
             flats,
+            // Its pane field comes with #3145's last part.
+            generalize: _,
         } => {
             use rustgis_engine::map::shadow::{SOFT_EDGE_MAX, SOFT_EDGE_MIN, soft_edge};
             let (az, alt, zf, sh, sk, fl) = (*azimuth, *altitude, *z_factor, *shadow, *sky, *fill);
@@ -8725,6 +8791,38 @@ pub(crate) mod tests {
         h.event(egui::Event::Text(",typed_column".into()));
         h.run_steps(3);
         assert_eq!(h.state(), "new_column,population,typed_column");
+    }
+
+    /// The Flat-area hovers say "flatter than 4°" and "from 1 to 32" in words, as `tl!` looks
+    /// the text up by them: a change to `Flats::SLOPE` or `Flats::MAX_SIZE` changes those two
+    /// hover texts and `docs/user-guide/data.md` with it.
+    #[test]
+    fn the_flat_area_hovers_name_the_flats_constants() {
+        assert_eq!(Flats::SLOPE, 4.0);
+        assert_eq!(Flats::MAX_SIZE, 32);
+    }
+
+    #[test]
+    fn a_linked_note_with_no_other_detail_has_no_trailing_line() {
+        assert_eq!(join_lines("Linked", ""), "Linked");
+        assert_eq!(join_lines("Linked", "Read only"), "Linked\nRead only");
+    }
+
+    #[test]
+    fn field_suggestions_skip_a_name_already_typed_in_another_case() {
+        use egui_kittest::kittest::Queryable;
+        let mut h = egui_kittest::Harness::builder().with_size(vec2(400.0, 150.0)).build_ui_state(
+            |ui, value: &mut String| {
+                field_suggestions(ui, egui::Id::unique("fields"), value, "Fields", "", ["name", "population"].into_iter(), true);
+            },
+            String::from("Population"),
+        );
+        h.run_steps(3);
+        h.get_by_role(egui::accesskit::Role::ComboBox).click();
+        h.run_steps(3);
+        h.get_by_label("population").click();
+        h.run_steps(3);
+        assert_eq!(h.state(), "Population");
     }
 
     /// A run opened again from the History pane (#539) fills its tool's form as the form would
@@ -10333,6 +10431,93 @@ pub(crate) mod tests {
         assert_eq!(labels(h.state()), sorted);
     }
 
+    /// Past the list's limit, the last class drawn can't move down out of sight (#3385 review),
+    /// with a value listed twice among those drawn too (#3410 review).
+    #[test]
+    fn the_last_class_drawn_does_not_move_out_of_the_list() {
+        use egui_kittest::kittest::{NodeT, Queryable};
+
+        let distinct: Vec<String> = (0..MAX_EXPRESSION_CLASSES + 5).map(|i| format!("v{i:03}")).collect();
+        let mut repeated = distinct.clone();
+        repeated.insert(1, distinct[0].clone());
+        for values in [distinct, repeated] {
+            let mut app = RustGisApp::with_sample();
+            app.run("layer.symbology", json!({"layer": "Countries", "type": "unique", "field": "continent"})).unwrap();
+            let id = layer(&app, "Countries");
+            let twice = values.len() - MAX_EXPRESSION_CLASSES - 5;
+            if let Some(l) = app.session.map_mut().layer_mut(id)
+                && let Renderer::Unique { classes, keep_order, .. } = &mut l.renderer
+            {
+                let symbol = classes[0].1;
+                *classes = values.iter().map(|v| (v.clone(), symbol)).collect();
+                *keep_order = true;
+            }
+            let mut fonts = false;
+            let mut h = egui_kittest::Harness::builder().with_size(vec2(600.0, 900.0)).with_max_steps(8).build_ui_state(
+                move |ui, app: &mut RustGisApp| {
+                    if !fonts {
+                        crate::theme::install_fonts(ui.ctx(), &[], None);
+                        fonts = true;
+                        return;
+                    }
+                    let layer = app.session.map().layer(id).unwrap().clone();
+                    egui::ScrollArea::vertical().show(ui, |ui| legend_list(app, ui, &layer, &Tokens::light()));
+                },
+                app,
+            );
+            h.run_steps(2);
+            // A value's repeat is shown but not editable: it has no ▼ of its own.
+            let downs: Vec<bool> = h.query_all_by_label("▼").map(|n| n.accesskit_node().is_disabled()).collect();
+            let drawn = MAX_EXPRESSION_CLASSES - twice;
+            assert_eq!(downs.len(), drawn, "one ▼ on each class drawn ({twice} repeated)");
+            assert!(!downs[drawn - 2]);
+            assert!(downs[drawn - 1], "the last class drawn can't go down ({twice} repeated)");
+        }
+    }
+
+    /// A group label typed for the classes ticked stays when one of them moves (#3385 review).
+    #[test]
+    fn a_typed_group_label_stays_when_a_ticked_class_moves() {
+        use egui::accesskit::Role;
+        use egui_kittest::kittest::{NodeT, Queryable};
+
+        let mut app = RustGisApp::with_sample();
+        app.run("layer.symbology", json!({"layer": "Countries", "type": "unique", "field": "continent"})).unwrap();
+        app.run("layer.orderClasses", json!({"layer": "Countries", "values": ["Africa"]})).unwrap();
+        let id = layer(&app, "Countries");
+        let listed = app.session.map().layer(id).unwrap().renderer.class_entries();
+        let mut fonts = false;
+        let mut h = egui_kittest::Harness::builder().with_size(vec2(600.0, 900.0)).with_max_steps(8).build_ui_state(
+            move |ui, app: &mut RustGisApp| {
+                if !fonts {
+                    crate::theme::install_fonts(ui.ctx(), &[], None);
+                    fonts = true;
+                    return;
+                }
+                let layer = app.session.map().layer(id).unwrap().clone();
+                legend_list(app, ui, &layer, &Tokens::light());
+            },
+            app,
+        );
+        h.run_steps(2);
+        h.get_by_role_and_label(Role::CheckBox, &listed[0].label).click();
+        h.get_by_role_and_label(Role::CheckBox, &listed[1].label).click();
+        h.run_steps(2);
+        let group_label = |h: &egui_kittest::Harness<'_, RustGisApp>| {
+            h.query_all_by_role(Role::TextInput).last().unwrap().accesskit_node().value().unwrap_or_default()
+        };
+        h.query_all_by_role(Role::TextInput).last().unwrap().focus();
+        h.run_steps(2);
+        h.query_all_by_role(Role::TextInput).last().unwrap().type_text("Regions");
+        h.run_steps(2);
+        assert!(group_label(&h).contains("Regions"), "{}", group_label(&h));
+        // The first ticked class moves below the second: the same two are ticked.
+        h.query_all_by_label("▼").next().unwrap().click();
+        h.run_steps(2);
+        assert_eq!(h.state().session.map().layer(id).unwrap().renderer.class_entries()[1].label, listed[0].label);
+        assert!(group_label(&h).contains("Regions"), "{}", group_label(&h));
+    }
+
     /// Layer ids repeat across maps and projects: the ticks made on one layer aren't another's.
     #[test]
     fn class_ticks_stay_with_their_map() {
@@ -10619,5 +10804,99 @@ pub(crate) mod tests {
         set(&mut h, "Flat-area detail", 0.0);
         assert_eq!(flats(&h), None);
         assert!(h.query_by_role_and_label(Role::SpinButton, "Flat-area size").is_none(), "off again, no size");
+    }
+}
+
+#[cfg(test)]
+mod install_completion_tests {
+    use super::*;
+
+    /// The card's real progress control acknowledges a click before the worker finishes a read.
+    #[test]
+    fn install_cancel_shows_pending_state() {
+        use egui_kittest::kittest::{NodeT, Queryable};
+        let install = std::sync::Arc::new(std::sync::Mutex::new(Install { done: 13_442, total: Some(20_000_000), ..Default::default() }));
+        let mut h = egui_kittest::Harness::builder()
+            .build_ui_state(|ui, st: &mut std::sync::Arc<std::sync::Mutex<Install>>| geolibre_install_progress(ui, st), install);
+        h.run();
+        assert!(h.query_by_label("Downloading… 14 KB").is_some());
+        h.get_by_label("Cancel").click();
+        h.run();
+        assert!(h.state().lock().unwrap().cancel.load(std::sync::atomic::Ordering::Relaxed));
+        assert!(h.query_by_label("Cancelling… 14 KB").is_some());
+        assert!(h.get_by_label("Cancel").accesskit_node().is_disabled());
+    }
+
+    /// An install completing in the frame loop cannot replace an open tool form's feedback.
+    #[test]
+    fn install_completion_preserves_open_tool_failure() {
+        use egui_kittest::kittest::Queryable;
+        for (text, error, web) in [
+            ("fixture: install failed", true, false),
+            ("GeoLibre installation cancelled", false, false),
+            ("fixture: manifest failed", true, true),
+        ] {
+            let mut app = RustGisApp::new(Session::new(rustgis_engine::Project::default()));
+            app.gp.open(Some("buffer"), &app.session);
+            app.ui.right = Some(RightPane::Geoprocessing);
+            let tool_error = "fixture: buffer tool failed";
+            app.gp.last = Some((false, vec![tool_error.into()]));
+            let mut h = egui_kittest::Harness::builder().with_size(vec2(1400.0, 860.0)).build_ui_state(
+                |ui, app: &mut RustGisApp| {
+                    app.logic(ui.ctx());
+                    app.ui(ui);
+                },
+                app,
+            );
+            h.run();
+            assert!(h.query_by_label(tool_error).is_some(), "the open form shows its tool error");
+            let mark = h.state().session.notice_mark();
+            if web {
+                let slot = crate::Slot::default();
+                *slot.lock().unwrap() = Some(Err(text.into()));
+                h.state_mut().gp.web_load = Some(slot);
+            } else {
+                h.state_mut().gp.install =
+                    Some(std::sync::Arc::new(std::sync::Mutex::new(Install { result: Some(Err(text.into())), ..Default::default() })));
+            }
+            h.step();
+            assert!(h.state().gp.install.is_none() && h.state().gp.web_load.is_none(), "the normal frame collects install completion");
+            assert_eq!(h.state().gp.last, Some((false, vec![tool_error.into()])), "install completion preserves the tool result");
+            assert!(h.query_by_label(tool_error).is_some(), "the tool error remains visible");
+            let notices = h.state().session.notices_since(mark);
+            assert_eq!(notices.iter().map(|n| (n.text.as_str(), n.error)).collect::<Vec<_>>(), [(text, error)]);
+        }
+    }
+
+    /// The normal frame, with Tools closed, preserves a worker failure after a late Cancel
+    /// request and reports genuine cancellation as information, each exactly once.
+    #[test]
+    fn closed_tools_pane_still_reports_install_failure() {
+        for (text, error) in [("fixture: truncated runner", true), ("GeoLibre installation cancelled", false)] {
+            let mut app = RustGisApp::new(Session::new(rustgis_engine::Project::default()));
+            app.ui.right = None;
+            app.gp.install = Some(std::sync::Arc::new(std::sync::Mutex::new(Install {
+                result: Some(Err(text.into())),
+                cancel: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true)),
+                ..Default::default()
+            })));
+            let mark = app.session.notice_mark();
+            let mut h = egui_kittest::Harness::builder().with_size(vec2(1000.0, 800.0)).build_ui_state(
+                |ui, app: &mut RustGisApp| {
+                    app.logic(ui.ctx());
+                    app.ui(ui);
+                },
+                app,
+            );
+            h.step();
+            assert!(h.state().gp.install.is_none());
+            assert_eq!(h.state().ui.right, None);
+            assert!(h.state().gp.last.is_none(), "install feedback belongs to the install card");
+            assert_eq!(h.state().gp.install_error.is_some(), error, "the worker result determines whether a failure is retained");
+            let notices = h.state().session.notices_since(mark);
+            assert_eq!(notices.iter().map(|n| (n.text.as_str(), n.error)).collect::<Vec<_>>(), [(text, error)]);
+            h.step();
+            assert_eq!(h.state().session.notices_since(mark).len(), 1);
+        }
     }
 }

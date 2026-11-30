@@ -115,6 +115,10 @@ pub struct RasterLayer {
     /// a new allocation, breaks the pairing.
     #[serde(skip)]
     written: Option<(Weak<Raster>, Weak<Vec<u8>>)>,
+    /// Runtime flag mirroring [`crate::Layer::anonymous`]: in-place COG overview and tile reads
+    /// suppress implicit S3 and web-service credentials when true.
+    #[serde(skip)]
+    pub anonymous: bool,
 }
 
 /// Called once with a cloud-optimised GeoTIFF's overview, or why it couldn't be read.
@@ -350,6 +354,7 @@ impl RasterLayer {
             look_lost: None,
             dropped: Vec::new(),
             written: None,
+            anonymous: false,
         })
     }
 
@@ -401,6 +406,7 @@ impl RasterLayer {
             look_lost: None,
             dropped: Vec::new(),
             written: None,
+            anonymous: false,
         }
     }
 
@@ -458,6 +464,7 @@ impl RasterLayer {
             look_lost: None,
             dropped: Vec::new(),
             written: None,
+            anonymous: false,
         }
     }
 
@@ -503,6 +510,27 @@ impl RasterLayer {
             look_lost: None,
             dropped: Vec::new(),
             written: None,
+            anonymous: false,
+        }
+    }
+
+    /// Marks the raster layer as read without implicit S3 or saved web-service credentials.
+    pub fn with_anonymous(mut self, anonymous: bool) -> RasterLayer {
+        self.anonymous = anonymous;
+        self
+    }
+
+    /// The address passed to the COG reader: wrapped with `rustgis-anonymous:` when `self.anonymous`
+    /// is set so lazy overview and tile reads do not sign with an active S3 or web-service login.
+    pub fn fetch_address(&self) -> Option<std::borrow::Cow<'_, str>> {
+        let path = self.path.as_deref()?;
+        // A file on this computer is read as it is: no login reaches it, and its readers don't see
+        // through the wrapper.
+        let local = !path.contains("://") || path.get(..7).is_some_and(|h| h.eq_ignore_ascii_case("file://"));
+        if self.anonymous && !local && !path.starts_with("rustgis-anonymous:") {
+            Some(std::borrow::Cow::Owned(format!("rustgis-anonymous:{path}")))
+        } else {
+            Some(std::borrow::Cow::Borrowed(path))
         }
     }
 
@@ -561,8 +589,9 @@ impl RasterLayer {
         let land = slot.clone();
         self.opening = Some(slot);
         self.read_still = still.clone();
+        let fetch = self.fetch_address().unwrap_or(std::borrow::Cow::Borrowed(&address));
         reader(
-            &address,
+            &fetch,
             Box::new(move |result| {
                 *land.lock().unwrap_or_else(|e| e.into_inner()) = Some(remote::check_still(&still).and(result.map(Arc::new)));
                 crate::source::wake();
@@ -688,6 +717,7 @@ impl RasterLayer {
                 .next()
                 .unwrap_or("raster.tif")
                 .to_string();
+            let fetch_path = self.fetch_address().unwrap_or(std::borrow::Cow::Borrowed(path)).into_owned();
             let placement = self.placement;
             // A PDF's page, read again from the download.
             let page = self.subdataset.clone();
@@ -697,7 +727,7 @@ impl RasterLayer {
             self.data = None;
             self.opening = Some(slot);
             rustgis_data::source::remote::fetch_whole(
-                path,
+                &fetch_path,
                 Box::new(move |result| {
                     let result = remote::check_still(&still)
                         .and(result.map_err(|e| match e {
@@ -935,6 +965,7 @@ impl RasterLayer {
             look_lost: _,
             dropped: _,
             written: _,
+            anonymous: _,
         } = self;
         if *in_place || *tiled || opening.is_some() || read_still.is_some() || self.casts_shadows() {
             return None;
@@ -1781,9 +1812,13 @@ pub enum RasterRenderer {
     /// (−1 to 1) reshapes each cell's gradient for the sun's light only (#3142, see
     /// [`relief_hillshade`]): above 0 gentle relief shows, below 0 steep ground stands out; 0, the
     /// default, lights as before. Cast shadows, the sky, the fill light and rock keep the ground's
-    /// own slope.
+    /// own slope (the smoothed one for the fill light and rock when it is generalised).
     /// `flats` brings out flat ground's detail (#3143, see [`Flats`]); none, the default, lights it
-    /// as before.
+    /// as before. `generalize` (metres, 0 or more) generalises the relief (#3145): every light read
+    /// from its slopes (the sun's, the fill light and rock) is worked out from its heights smoothed
+    /// with a Gaussian of that size, so small landforms fade and large ones stay. The colour ramp
+    /// keeps each cell's own height, and so does flat ground's detail (on the smoothed slope); cast
+    /// shadows and the sky read the heights as they are. 0, the default, lights as before.
     ShadedRelief {
         band: usize,
         ramp: Option<Ramp>,
@@ -1810,6 +1845,8 @@ pub enum RasterRenderer {
         terrain_type: f64,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         flats: Option<Flats>,
+        #[serde(default, skip_serializing_if = "is_no_light")]
+        generalize: f64,
     },
 }
 
@@ -2793,6 +2830,7 @@ impl RasterLayer {
             look_lost: _,
             dropped: _,
             written: _,
+            anonymous: _,
         } = self;
         let mut out = Vec::new();
         if let Some(p) = path {
@@ -2883,6 +2921,7 @@ mod tests {
             aerial: 0.0,
             terrain_type: 0.0,
             flats: None,
+            generalize: 0.0,
         }
     }
 
@@ -3477,6 +3516,7 @@ mod tests {
             aerial: 0.0,
             terrain_type: 0.0,
             flats: None,
+            generalize: 0.0,
         };
         let (mut rocky, mut plain) = (RasterStyle::default_for(&r), RasterStyle::default_for(&r));
         (rocky.renderer, plain.renderer) = (relief(Some(rock)), relief(None));
@@ -3536,6 +3576,7 @@ mod tests {
             aerial: 0.0,
             terrain_type: 0.0,
             flats: None,
+            generalize: 0.0,
         };
         let relief = |altitude, ambient, balanced| tinted_relief(None, altitude, ambient, balanced);
         // Grey relief: white shaded, so a channel is 255 times the light.
@@ -3626,6 +3667,7 @@ mod tests {
             aerial,
             terrain_type: 0.0,
             flats: None,
+            generalize: 0.0,
         }
     }
 
@@ -3846,6 +3888,20 @@ mod tests {
         let read: RasterRenderer = serde_json::from_str(before).unwrap();
         assert!(matches!(read, RasterRenderer::ShadedRelief { flats: None, .. }));
         assert_eq!(serde_json::to_string(&read).unwrap(), before);
+    }
+
+    /// A Shaded Relief's generalisation (#3145): a project from before it reads as 0 (off) and
+    /// saves as it was; one set is saved in metres and reads back.
+    #[test]
+    fn a_reliefs_generalisation_is_saved_only_when_set() {
+        let before = r#"{"ShadedRelief":{"band":0,"ramp":"Terrain","azimuth":315.0,"altitude":45.0,"z_factor":2.0}}"#;
+        let read: RasterRenderer = serde_json::from_str(before).unwrap();
+        assert!(matches!(read, RasterRenderer::ShadedRelief { generalize: 0.0, .. }));
+        assert_eq!(serde_json::to_string(&read).unwrap(), before);
+        let set = r#"{"ShadedRelief":{"band":0,"ramp":"Terrain","azimuth":315.0,"altitude":45.0,"z_factor":2.0,"generalize":120.0}}"#;
+        let read: RasterRenderer = serde_json::from_str(set).unwrap();
+        assert!(matches!(read, RasterRenderer::ShadedRelief { generalize: 120.0, .. }));
+        assert_eq!(serde_json::to_string(&read).unwrap(), set);
     }
 
     /// A tower lit from the east, drawn as Shaded Relief with `shadow`.
@@ -4083,5 +4139,21 @@ mod tests {
         rl.data = Some(Arc::new(r));
         let CastShadows::Unavailable(why) = rl.sky_view(true, (0, 1), || {}) else { panic!("said") };
         assert!(why.contains("sky visibility") && why.contains("read in place"), "{why}");
+    }
+
+    #[test]
+    fn anonymous_fetch_address_wraps_plain_and_is_idempotent() {
+        let plain = RasterLayer::unread_in_place("s3://bucket/scene.tif");
+        assert_eq!(plain.fetch_address().as_deref(), Some("s3://bucket/scene.tif"));
+
+        let anon = RasterLayer::unread_in_place("s3://bucket/scene.tif").with_anonymous(true);
+        assert_eq!(anon.fetch_address().as_deref(), Some("rustgis-anonymous:s3://bucket/scene.tif"));
+
+        let already = RasterLayer::unread_in_place("rustgis-anonymous:s3://bucket/scene.tif").with_anonymous(true);
+        assert_eq!(already.fetch_address().as_deref(), Some("rustgis-anonymous:s3://bucket/scene.tif"));
+
+        // A file on this computer is read as it is: its in-place readers don't see through the wrapper.
+        let local = RasterLayer::unread_in_place("/data/big.tif").with_anonymous(true);
+        assert_eq!(local.fetch_address().as_deref(), Some("/data/big.tif"));
     }
 }
