@@ -161,6 +161,9 @@ mod layout_legend_counts;
 #[path = "tests/layout_legend_order.rs"]
 mod layout_legend_order;
 
+#[path = "tests/layout_legend_breaks.rs"]
+mod layout_legend_breaks;
+
 #[path = "tests/layout_legend_subtitle.rs"]
 mod layout_legend_subtitle;
 
@@ -184,9 +187,6 @@ mod layout_table;
 
 #[path = "tests/layout_extents.rs"]
 mod layout_extents;
-
-#[path = "tests/layout_legend_breaks.rs"]
-mod layout_legend_breaks;
 
 #[path = "tests/sde_connections.rs"]
 mod sde_connections;

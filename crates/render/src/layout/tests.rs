@@ -1,5 +1,7 @@
 use super::*;
 
+mod legend_breaks;
+
 thread_local! {
     /// How often [`LegendRow::symbol_side`] measured a row on this thread, and
     /// [`LegendRow::text_width`] a row's name or label: what a legend's layout costs, counted.
@@ -9103,5 +9105,3 @@ fn a_tables_fit_is_what_it_draws() {
         assert!((bottom as f32 - lines * 17.024 * ppp).abs() <= 1.0, "{bottom}");
     }
 }
-
-mod legend_breaks;

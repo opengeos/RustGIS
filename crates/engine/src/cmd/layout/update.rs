@@ -536,13 +536,6 @@ pub(in crate::cmd::layout) fn update(s: &mut Session, p: &Value) -> CmdResult {
         return Err(ONLY_LEGEND_SIZES.into());
     }
     let new_sizes = legend_sizes_param(p)?;
-    if let Some(ElementKind::Legend { column_breaks, columns, fit, .. }) = kind_of {
-        columns_set_by_breaks(
-            (new_breaks.as_deref().unwrap_or(column_breaks), new_breaks.is_some()),
-            (new_columns.unwrap_or(*columns), new_columns.is_some()),
-            (new_fit.unwrap_or(*fit), new_fit.is_some()),
-        )?;
-    }
     if p.get("textSize").is_some_and(|v| !v.is_null()) && !sized && !is_table {
         return Err(ONLY_LAYOUT_TEXT_SIZE.into());
     }
@@ -563,6 +556,13 @@ pub(in crate::cmd::layout) fn update(s: &mut Session, p: &Value) -> CmdResult {
     }
     if new_columns.is_some() && !is_legend {
         return Err(ONLY_LEGEND_COLUMNS.into());
+    }
+    if let Some(ElementKind::Legend { column_breaks, columns, fit, .. }) = kind_of {
+        columns_set_by_breaks(
+            (new_breaks.as_deref().unwrap_or(column_breaks), new_breaks.is_some()),
+            (new_columns.unwrap_or(*columns), new_columns.is_some()),
+            (new_fit.unwrap_or(*fit), new_fit.is_some()),
+        )?;
     }
     // A picture's new image, or its file read again, before anything changes; refused before any
     // file is read on another element.
