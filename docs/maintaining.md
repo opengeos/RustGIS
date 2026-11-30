@@ -381,7 +381,8 @@ element) require `layout-extent-numbers`, so an older reader refuses them instea
 outlines without their numbers and saving the frame again without the setting (#3394). Saved
 `layout.update` commands whose `extentNumbers` is `true` require it too; `false` and `null` need
 nothing. A saved `layout.import` or `report.existingTemplate` carrying such a frame requires it as
-well, and a layout file (`.rgislayout`) with one lists it in its header.
+well, as does a saved `project.openText` whose project has one, and a layout file (`.rgislayout`)
+with one lists it in its header.
 
 Projects with a legend that shows feature counts (`show_counts` on a legend element) require
 `layout-legend-counts`, so an older reader refuses them instead of drawing no numbers and saving
