@@ -736,10 +736,10 @@ fn draw_page(
             },
             ElementKind::Table { frame: f, layer, rows, color, fields, text_size, header, sort, descending, selected_only } => {
                 match frame(*f).and_then(|fr| maps.get(fr.1)).and_then(|m| m.layer_by_name(layer)) {
-                    Some(layer) => {
+                    Some(shown) => {
                         let listed = TableRows { sort: sort.as_deref(), descending: *descending, selected_only: *selected_only };
                         let look = TableLook { rows: *rows, fields, text_size: *text_size, header: *header, listed };
-                        table(&mut pm, r, layer, look, *color, ppp)
+                        table(&mut pm, r, shown, look, *color, ppp)
                     }
                     None => placeholder(&mut pm, r, "Table", ppp),
                 }

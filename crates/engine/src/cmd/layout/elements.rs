@@ -314,8 +314,8 @@ pub(in crate::cmd::layout) fn held_rows(p: &Value) -> Option<String> {
 }
 
 /// Says the rows and columns the box of the table `id` of layout `li` leaves out (#3416), and a
-/// sort field its layer no longer has (#3409),
-/// measured as [`super::text::text_fit_loss`] measures a text; nothing of another element.
+/// sort field its layer no longer has (#3409), measured as [`super::text::text_fit_loss`] measures
+/// a text; nothing of another element.
 pub(in crate::cmd::layout) fn say_table_cut(s: &mut Session, li: usize, id: u32) {
     let Some(l) = s.project.layouts.get(li) else { return };
     // The counts don't depend on the resolution: the box, its columns and its rows scale with it.
