@@ -113,7 +113,7 @@ pub fn defs() -> Vec<ToolDef> {
         },
         ToolDef {
             name: "read_features",
-            description: "Read a vector layer's or a standalone table's attribute rows, optionally only those matching a where clause (SQL-like: pop_max > 1000000 AND continent = 'Asia'). Give layer or table. Returns the number matching and up to `limit` rows, each with its row number (_row: what select.rows and the edit commands take), its feature id (_id: what labels.move takes) and a layer's location (_lon, _lat).",
+            description: "Read a vector layer's or a standalone table's attribute rows, optionally only those matching a where clause (SQL-like: pop_max > 1000000 AND continent = 'Asia'). Give layer or table. Returns the number matching and up to `limit` rows, each with its row number (_row: what select.rows and the edit commands take), its feature id (_id: what labels.move takes) and a layer's location (_lon, _lat); a field named like one of these is given as field:<name>.",
             schema: json!({
                 "type": "object",
                 "properties": {
@@ -1359,7 +1359,13 @@ fn read_features(s: &Session, a: &Value) -> Result<Value, String> {
                     rustgis_engine::data::Value::Text(t) => json!(clip(t, 200)),
                     d @ (rustgis_engine::data::Value::Date(_) | rustgis_engine::data::Value::DateTime(_)) => json!(d.to_string()),
                 };
-                o.insert(field.name.clone(), v);
+                // A field named like one of the keys above doesn't replace it (#3391).
+                let key = if ["_row", "_id", "_lon", "_lat"].contains(&field.name.as_str()) {
+                    format!("field:{}", field.name)
+                } else {
+                    field.name.clone()
+                };
+                o.insert(key, v);
             }
             Some(Value::Object(o))
         })

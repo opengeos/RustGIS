@@ -514,7 +514,7 @@ pub fn commands() -> Vec<C> {
         }).roles(&[]).effects(crate::policy::Effects::NONE)
         .inputs(super::Inputs::single_layer)
         .when(need_feature_layer)
-        .params(r#"{"layer"?, "class"?: name (none: the Default class), "feature"?: the feature's id (read_features's _id), "row"?: its row (read_features's _row; one of feature or row), "to": [x, y] (longitude, latitude: where the label's text is centred) | null (back where its class puts it); answers with the feature's id and its label (its class's field's value), and says when the definition query or the class's where leaves the feature out}"#),
+        .params(r#"{"layer"?, "class"?: name (none: the Default class), "feature"?: the feature's id (read_features's _id), "row"?: its row (read_features's _row; one of feature or row), "to": [x, y] (longitude, latitude: where the label's text is centred) | null (back where its class puts it); answers with the feature's id and its label's text (its class's text expression, else its field), and says when the definition query or the class's where leaves the feature out}"#),
         C::new("labels.resetMoved", "Reset Moved", "Labeling › Label Placement", |s, p| {
             let all = match p.get("all") {
                 None | Some(Value::Null) => false,
@@ -746,8 +746,9 @@ pub(crate) fn with_class(s: &mut Session, p: &Value, f: impl FnOnce(&mut LabelCl
     })
 }
 
-/// For a label moved (#3391): its text, as its class's field gives it (null where the feature isn't
-/// loaded or has none), and why the map doesn't draw the feature there, if it doesn't.
+/// For a label moved (#3391): its text, as its class's text expression or field gives it (null
+/// where the feature isn't loaded or has none), and why the map doesn't draw the feature there,
+/// if it doesn't.
 fn moved_label(s: &Session, p: &Value, feature: u64) -> (Option<String>, Option<String>) {
     let Some(l) = s.layer_id(p).ok().and_then(|id| s.map().layer(id)) else { return (None, None) };
     let ds = &l.dataset;
@@ -756,11 +757,16 @@ fn moved_label(s: &Session, p: &Value, feature: u64) -> (Option<String>, Option<
         Ok(Some(n)) => l.labels.class(n),
         _ => Some(&l.labels.default),
     };
-    let label = class
-        .and_then(|c| ds.fields.iter().position(|f| f.name == c.field))
-        .and_then(|fi| ds.features.get(row)?.attrs.get(fi))
-        .filter(|v| !matches!(v, Attr::Null))
-        .map(ToString::to_string);
+    // As the map draws it (and `convert` takes it): a text expression first, else the field.
+    let by_text = class.and_then(|c| rustgis_map::label_by::LabelExprs::new(&c.by, ds, Some(s.map().scale()))).filter(|e| e.has_text());
+    let label = match by_text.and_then(|e| e.text(ds, row)) {
+        Some(text) => text,
+        None => class
+            .and_then(|c| ds.fields.iter().position(|f| f.name == c.field))
+            .and_then(|fi| ds.features.get(row)?.attrs.get(fi))
+            .filter(|v| !matches!(v, Attr::Null))
+            .map(ToString::to_string),
+    };
     let env = rustgis_data::query::Env::default();
     // A definition query that doesn't read draws every feature (`Layer::query_rows`).
     let query = rustgis_data::rows::Query::compile(l.definition_query.as_deref(), ds).ok();

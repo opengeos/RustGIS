@@ -765,6 +765,16 @@ fn geoprocessing_and_reading_data() {
     // Its id too, which labels.move takes (#3391).
     let fid = s.map().layer_by_name("Cities").unwrap().dataset.features[1].id;
     assert_eq!(v["rows"][0]["_id"], json!(fid), "{latest}");
+    // A field named like one of those keys doesn't replace it: it is given as field:<name>.
+    for f in ["_id", "_row"] {
+        s.run("edit.addField", &json!({"layer": "Cities", "name": f, "type": "integer"})).unwrap();
+        s.run("edit.setValue", &json!({"layer": "Cities", "row": 1, "field": f, "value": 999})).unwrap();
+    }
+    let named =
+        run_tool_call(&mut s, &t("read_features", json!({"layer": "Cities", "order_by": "seen DESC", "limit": 1}))).unwrap_or_default();
+    let v: Value = serde_json::from_str(&named).unwrap_or(Value::Null);
+    assert_eq!((&v["rows"][0]["_row"], &v["rows"][0]["_id"]), (&json!(1), &json!(fid)), "{named}");
+    assert_eq!((&v["rows"][0]["field:_id"], &v["rows"][0]["field:_row"]), (&json!(999), &json!(999)), "{named}");
     assert!(run_tool_call(&mut s, &t("read_features", json!({"layer": "Cities", "fields": ["nope"]}))).is_err());
     assert!(run_tool_call(&mut s, &t("read_features", json!({"layer": "Cities", "fields": [1, null]}))).is_err());
     let cmds = run_tool_call(&mut s, &t("search_commands", json!({"query": "basemap"}))).unwrap_or_default();

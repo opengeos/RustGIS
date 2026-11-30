@@ -9340,6 +9340,14 @@ fn labels_move_takes_a_row_names_the_label_and_says_when_hidden() {
     let mark = s.notice_mark();
     s.run("labels.move", &json!({"layer": id, "class": "Others", "row": 3, "to": null})).unwrap();
     assert!(!hidden(&s, mark));
+    // Labels by a text expression: the text the map shows, not the field's value.
+    s.run("labels.by", &json!({"layer": id, "text": format!("\"{field}\" || '!'")})).unwrap();
+    let r = s.run("labels.move", &json!({"layer": id, "row": 3, "to": [1, 6]})).unwrap();
+    assert_eq!(r["label"], json!(format!("{name}!")));
+    // One giving no text there: no label.
+    s.run("labels.by", &json!({"layer": id, "text": "' '"})).unwrap();
+    let r = s.run("labels.move", &json!({"layer": id, "row": 3, "to": [1, 7]})).unwrap();
+    assert_eq!(r["label"], Value::Null);
 }
 
 /// A streamed window cannot discard saved moves for off-window features to make space at the cap.
