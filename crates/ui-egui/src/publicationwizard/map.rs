@@ -147,7 +147,9 @@ fn converted(map: &rustgis_engine::map::Map, held: &Coords) -> Option<Coords> {
     let to = crs.is_some().then(|| map.flat());
     let [w, s, e, n] = held.sides;
     let at = |min: f64, max: f64, i: u32| min + (max - min) * f64::from(i) / f64::from(GRID);
-    let mut got = Extent::EMPTY;
+    // Into degrees, the places too as longitudes continuous around the rectangle's centre.
+    let middle = from.as_ref().filter(|_| to.is_none()).and_then(|f| f.inverse(Coord::new((w + e) / 2.0, (s + n) / 2.0)));
+    let (mut got, mut around) = (Extent::EMPTY, Extent::EMPTY);
     for (i, j) in (0..=GRID).flat_map(|i| (0..=GRID).map(move |j| (i, j))) {
         let c = Coord::new(at(w, e, i), at(s, n, j));
         let place = match &from {
@@ -160,7 +162,15 @@ fn converted(map: &rustgis_engine::map::Map, held: &Coords) -> Option<Coords> {
         };
         if let Some(c) = there {
             got.expand(c);
+            if let Some(m) = middle {
+                around.expand(Coord::new(m.x + (c.x - m.x + 180.0).rem_euclid(360.0) - 180.0, c.y));
+            }
         }
+    }
+    // An area over ±180° is narrow around its centre, and cut there as a view over it is. One
+    // around a pole is wide both ways: it keeps every longitude.
+    if !around.is_empty() && around.width() < 180.0 {
+        got = around;
     }
     let sides = if to.is_none() {
         in_degrees(framed(got)?)
@@ -1095,6 +1105,22 @@ mod tests {
         let back = draft(&h).coords.clone().unwrap();
         assert_eq!(back.crs.as_deref(), Some(UTM));
         holds_places(back.sides, AREA, UTM, UTM);
+    }
+
+    /// An area over ±180° is cut there in degrees, as a view over it is, not widened to the other
+    /// way round the world.
+    #[test]
+    fn an_area_over_the_antimeridian_is_cut_at_180_in_degrees() {
+        const ZONE: &str = "EPSG:32660";
+        for (sides, side) in
+            [([600_000.0, 5_500_000.0, 800_000.0, 5_600_000.0], 2), ([650_000.0, 5_500_000.0, 1_200_000.0, 5_600_000.0], 0)]
+        {
+            let mut h = holding(ZONE, typed(sides, ZONE));
+            change(&mut h, "mercator");
+            let [w, s, e, n] = draft(&h).coords.as_ref().unwrap().sides;
+            assert!(e - w < 20.0 && w < e && s < n, "{w} {e}");
+            assert_eq!([w, s, e, n][side].abs(), 180.0, "{w} {e}");
+        }
     }
 
     /// Where nothing of the area held has a place in the new system, the fields start on the view.

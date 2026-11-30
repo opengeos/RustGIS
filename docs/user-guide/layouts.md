@@ -67,8 +67,8 @@ Layouts open as tabs next to the maps; while one is open, its groups lead the Pu
     a comma followed by exactly three digits isn't read there, as it may part the thousands.
     On every other flat map they are longitude and latitude (WGS 84) in decimal degrees. After
     the map's projection changes, the Map step converts them (to the box around the area, which
-    can grow a little each time) and Create says to go back to it first. They are asked as the sheet
-    is made (the frame's properties don't take them afterwards, and what the sheet derives from
+    can grow each time; an area over ±180° is cut there in degrees) and Create says to go back to
+    it first. They are asked as the sheet is made (the frame's properties don't take them afterwards, and what the sheet derives from
     the area stays as made); in degrees an area crossing ±180° isn't taken (a view that crosses it
     is cut there, as with View), and the choice is off for a map on the globe. The
     **elements** are what is drawn around the map: the locator (the default, named as what it will
