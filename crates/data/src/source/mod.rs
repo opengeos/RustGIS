@@ -241,13 +241,6 @@ impl Request {
     }
 }
 
-/// Keeps the features of `chunk` whose box in the source's own system meets `own`, as a source
-/// that reads [`Request::own`] itself would have visited them: for a caller walking a source that
-/// visits every feature for that box ([`FeatureSource::visit_request_chunks`]'s default).
-pub fn retain_in_own_box(chunk: &mut Vec<Feature>, own: &Extent) {
-    chunk.retain(|f| f.geometry.as_ref().is_some_and(|g| g.extent().intersects(own)));
-}
-
 /// A box over the whole plane: as [`Request::own`], every feature in the source's own system,
 /// those longitude/latitude can't place included (a map in that system draws them as they are).
 pub fn whole_plane() -> Extent {
@@ -591,16 +584,16 @@ pub trait FeatureSource: Send + Sync {
     /// against it, converting nothing. One that doesn't visits every feature when given a box in
     /// its own system, never fewer than it holds (its extent, in longitude/latitude, may hold
     /// less), and reads the extent otherwise (no box, or one in another system).
+    fn visit_request_chunks(&self, req: &Request, bytes: usize, visit: &mut dyn FnMut(Vec<Feature>) -> Result<()>) -> Result<Batch> {
+        // A box in another system is read as if absent, as `Request::own` has it.
+        let in_own = req.own.is_some_and(|(crs, _)| crs == self.coord_crs());
+        self.visit_chunks(if in_own { None } else { req.extent }, bytes, visit)
+    }
     /// Whether [`FeatureSource::visit_request_chunks`] narrows a box in the source's own system
     /// itself (an index read by that box, as a Shapefile's), rather than visiting every feature:
     /// a caller sampling a view walks the request only where this costs no more than the extent.
     fn visits_own_box(&self) -> bool {
         false
-    }
-    fn visit_request_chunks(&self, req: &Request, bytes: usize, visit: &mut dyn FnMut(Vec<Feature>) -> Result<()>) -> Result<Batch> {
-        // A box in another system is read as if absent, as `Request::own` has it.
-        let in_own = req.own.is_some_and(|(crs, _)| crs == self.coord_crs());
-        self.visit_chunks(if in_own { None } else { req.extent }, bytes, visit)
     }
     fn info(&self) -> &SourceInfo;
     /// The coordinate system of the features it gives: a file read in place gives them as the file
