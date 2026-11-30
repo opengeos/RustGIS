@@ -2,9 +2,17 @@
 use super::elements::elements_value;
 use super::map::{area_label, name_label};
 use super::*;
+use rustgis_engine::cmd::layout::publication_preview;
+use rustgis_engine::map::Camera;
 
-/// The review step: what was picked, step by step.
-pub(super) fn review_step(ui: &mut egui::Ui, s: &Session, d: &Draft) {
+/// The review step: what was picked, and the sheet they make once asked for.
+pub(super) fn review_step(ui: &mut egui::Ui, s: &Session, d: &mut Draft) {
+    picked_rows(ui, s, d);
+    preview_part(ui, s, d);
+}
+
+/// What was picked, step by step.
+fn picked_rows(ui: &mut egui::Ui, s: &Session, d: &Draft) {
     let none = tl!("(none)");
     let or_none = |t: &str| if t.trim().is_empty() { none.to_string() } else { t.trim().to_string() };
     egui::Grid::new("publication_wizard_review").num_columns(2).spacing(egui::vec2(12.0, 6.0)).show(ui, |ui| {
@@ -51,6 +59,92 @@ pub(super) fn review_step(ui: &mut egui::Ui, s: &Session, d: &Draft) {
     });
     if d.figure() {
         figure_note(ui);
+    }
+}
+
+/// What a preview was drawn from, cheap enough to compare each frame: the area as picked, not
+/// resolved ([`create_params`] may walk a whole layer), and what of the session the sheet reads.
+#[derive(PartialEq)]
+struct Key {
+    sent: Value,
+    area: Area,
+    coords: Option<Coords>,
+    revision: u64,
+    opened: u64,
+    camera: Camera,
+    view: (f64, f64),
+}
+
+impl Key {
+    fn now(s: &Session, d: &Draft) -> Self {
+        Self {
+            sent: d.sent(s),
+            area: d.area.clone(),
+            coords: d.coords.clone(),
+            revision: s.revision,
+            opened: s.opened,
+            camera: s.map().camera,
+            view: s.view_size,
+        }
+    }
+}
+
+/// The sheet last drawn, or why there is none.
+pub(super) struct Preview {
+    key: Key,
+    shown: Result<Shown, String>,
+}
+
+struct Shown {
+    texture: egui::TextureHandle,
+    warnings: Vec<String>,
+    /// Something was still on its way when it was drawn.
+    pending: bool,
+}
+
+/// Draws the sheet Create would make.
+fn draw(ctx: &egui::Context, s: &Session, d: &Draft) -> Result<Shown, String> {
+    let made = publication_preview(s, &create_params(s, d)?)?;
+    let size = [made.pixmap.width() as usize, made.pixmap.height() as usize];
+    let pixels = egui::ColorImage::from_rgba_premultiplied(size, made.pixmap.data());
+    Ok(Shown {
+        texture: ctx.load_texture("publication_preview", pixels, egui::TextureOptions::LINEAR),
+        warnings: made.warnings,
+        pending: made.pending.frames || made.pending.legends,
+    })
+}
+
+/// The Preview button, and under it the sheet it last drew, as wide as the step, with what Create
+/// would warn of; a refusal in its place.
+fn preview_part(ui: &mut egui::Ui, s: &Session, d: &mut Draft) {
+    if d.preview.as_ref().is_some_and(|p| p.key != Key::now(s, d)) {
+        d.preview = None;
+    }
+    ui.add_space(8.0);
+    let asked = ui.button(tl!("Preview")).clicked();
+    if asked {
+        d.preview = Some(Preview { key: Key::now(s, d), shown: draw(ui.ctx(), s, d) });
+    }
+    let Some(preview) = &d.preview else { return };
+    let r = match &preview.shown {
+        Err(e) => ui.add(egui::Label::new(egui::RichText::new(e).color(ui.visuals().error_fg_color)).wrap()),
+        Ok(shown) => {
+            let size = shown.texture.size_vec2();
+            let size = size * (ui.available_width() / size.x);
+            let picture = egui::Image::new((shown.texture.id(), size)).alt_text(tl!("Preview of the sheet"));
+            let r = ui.add(picture);
+            if shown.pending {
+                ui.add(egui::Label::new(tl!("Some content was still loading: press Preview to draw it again.")).wrap());
+            }
+            for warning in &shown.warnings {
+                ui.add(egui::Label::new(warning).wrap());
+            }
+            r
+        }
+    };
+    // Drawn under the rows, out of sight in a short window.
+    if asked {
+        r.scroll_to_me(Some(egui::Align::Min));
     }
 }
 
@@ -170,6 +264,7 @@ fn paper_review_row(row: &mut impl FnMut(&str, String), d: &Draft) {
 mod tests {
     use super::harness::*;
     use super::*;
+    use egui::accesskit::Role;
     use egui_kittest::kittest::Queryable;
 
     /// The review says what will be drawn: the default credit line, dated when the layout is made, and for
@@ -256,5 +351,140 @@ mod tests {
         ] {
             assert!(h.query_by_label(text).is_some(), "{text}");
         }
+    }
+
+    type Wizard = egui_kittest::Harness<'static, RustGisApp>;
+
+    const PICTURE: &str = "Preview of the sheet";
+
+    /// The wizard on its review, `set` applied to the app first.
+    fn reviewing(set: impl FnOnce(&mut RustGisApp)) -> Wizard {
+        let mut app = app();
+        open(&mut app);
+        app.dialogs.publication.as_mut().unwrap().step = Step::Review;
+        set(&mut app);
+        harness(app)
+    }
+
+    /// Presses Preview, which sits under the rows, out of the step's sight.
+    fn preview(h: &mut Wizard) {
+        h.get_by_role_and_label(Role::Button, "Preview").click_accesskit();
+        h.run_steps(4);
+    }
+
+    fn pictured(h: &Wizard) -> bool {
+        h.query_by_role_and_label(Role::Image, PICTURE).is_some()
+    }
+
+    /// The layouts there are and the step Undo would take.
+    fn made(h: &Wizard) -> (usize, Option<&'static str>) {
+        let s = &h.state().session;
+        (s.project.layouts.len(), s.undo_label())
+    }
+
+    #[test]
+    fn a_preview_shows_the_sheet_and_makes_nothing() {
+        let mut h = reviewing(|_| {});
+        assert!(!pictured(&h), "drawn only on request");
+        let before = made(&h);
+        preview(&mut h);
+        h.run_steps(20);
+        assert!(pictured(&h), "it stays while nothing changes");
+        assert_eq!(made(&h), before);
+        assert!(h.query_by_role_and_label(Role::Button, "Preview").is_some(), "pressed again, it draws again");
+    }
+
+    #[test]
+    fn a_choice_changed_removes_the_preview_and_going_back_and_forth_keeps_it() {
+        let mut h = reviewing(|_| {});
+        preview(&mut h);
+        click(&mut h, "Back");
+        click(&mut h, "Next");
+        assert!(pictured(&h), "nothing changed");
+        click(&mut h, "Back");
+        {
+            let d = h.state_mut().dialogs.publication.as_mut().unwrap();
+            (d.title, d.title_typed) = ("Another".into(), true);
+        }
+        click(&mut h, "Next");
+        assert!(!pictured(&h));
+    }
+
+    #[test]
+    fn moving_the_map_removes_the_preview() {
+        let mut h = reviewing(|_| {});
+        preview(&mut h);
+        h.state_mut().session.map_mut().camera.center.x += 1000.0;
+        h.run_steps(4);
+        assert!(!pictured(&h));
+        preview(&mut h);
+        h.state_mut().session.view_size = (400.0, 900.0);
+        h.run_steps(4);
+        assert!(!pictured(&h), "the view resized");
+    }
+
+    #[test]
+    fn a_change_to_the_project_removes_the_preview() {
+        let mut h = reviewing(|_| {});
+        preview(&mut h);
+        h.state_mut().run("layout.new", json!({"page": "a4", "template": "map"})).unwrap();
+        h.run_steps(4);
+        assert!(!pictured(&h));
+        preview(&mut h);
+        h.state_mut().run("edit.undo", Value::Null).unwrap();
+        h.run_steps(4);
+        assert!(!pictured(&h), "undone");
+    }
+
+    #[test]
+    fn the_preview_says_what_create_warns_of_under_the_picture() {
+        let mut h = reviewing(|app| {
+            app.run("map.projection", json!({"type": "globe"})).unwrap();
+            app.dialogs.publication.as_mut().unwrap().elements.scale_bar = true;
+        });
+        let said = h.state().session.notices.len();
+        let s = &h.state().session;
+        let params = create_params(s, h.state().dialogs.publication.as_ref().unwrap()).unwrap();
+        let warnings = rustgis_engine::cmd::layout::publication_preview(s, &params).unwrap().warnings;
+        assert!(!warnings.is_empty());
+        preview(&mut h);
+        for w in &warnings {
+            assert!(h.query_by_label(w).is_some(), "{w}");
+        }
+        assert_eq!(h.state().session.notices.len(), said);
+    }
+
+    #[test]
+    fn a_refused_sheet_is_said_in_place_of_the_picture() {
+        let mut h = reviewing(|app| app.dialogs.publication.as_mut().unwrap().style = "unknown".into());
+        let said = h.state().session.notices.len();
+        preview(&mut h);
+        assert!(!pictured(&h));
+        assert!(h.query_all_by_label_contains("unknown").count() > 1, "the refusal, besides the style's row");
+        assert_eq!(h.state().session.notices.len(), said);
+    }
+
+    #[test]
+    fn create_makes_the_same_layout_after_a_preview() {
+        let sheet = |previewed: bool| {
+            let mut h = reviewing(|_| {});
+            if previewed {
+                preview(&mut h);
+            }
+            click(&mut h, "Create");
+            serde_json::to_value(h.state().session.project.layouts.last().expect("made")).unwrap()
+        };
+        assert_eq!(sheet(true), sheet(false));
+    }
+
+    #[test]
+    fn the_next_wizard_opens_without_a_preview() {
+        let mut h = reviewing(|_| {});
+        preview(&mut h);
+        click(&mut h, "Cancel");
+        open(h.state_mut());
+        h.state_mut().dialogs.publication.as_mut().unwrap().step = Step::Review;
+        h.run_steps(4);
+        assert!(!pictured(&h));
     }
 }
