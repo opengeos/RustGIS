@@ -156,8 +156,14 @@ pub(super) fn scale_bar_rows(
         let kept = egui::Id::unique(("scale_unit_label_kept", app.session.opened, li, layout.name.as_str(), id));
         // The label being typed is dropped, so the field losing its focus
         // doesn't write it back; hidden, it is the text kept, unless the command
-        // would refuse it.
-        let dropped = app.layout.typing.remove(&(li, id, "unitLabel")).filter(|t| t.chars().count() <= MAX_UNIT_LABEL_CHARS);
+        // would refuse it: that one is sent, to say why (once).
+        let key = (li, id, "unitLabel");
+        let mut dropped = app.layout.typing.remove(&key);
+        if let Some(long) = dropped.take_if(|t| t.chars().count() > MAX_UNIT_LABEL_CHARS)
+            && let Some(long) = send(app, key, unit_label.as_deref().unwrap_or(""), long)
+        {
+            update(app, json!({"unitLabel": long}));
+        }
         if on {
             // Read, not taken: a show that is undone can be shown again.
             let typed = ui.ctx().data(|d| d.get_temp::<String>(kept)).filter(|t| !t.is_empty());

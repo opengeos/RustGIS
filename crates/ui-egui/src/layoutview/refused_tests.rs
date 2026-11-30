@@ -378,3 +378,25 @@ fn hiding_a_unit_label_never_keeps_a_refused_text() {
         assert_eq!(label(&h), shown);
     }
 }
+
+/// A unit label over its limit, hidden before its box is left, is refused with its reason, once
+/// (#3348).
+#[test]
+fn hiding_an_unsent_unit_label_over_its_limit_says_why() {
+    use egui_kittest::kittest::Queryable;
+    let (app, li, id) = layout_with(json!({"kind": "scaleBar", "unitLabel": "Kilometres"}));
+    let mut h = format_harness(app, li, id);
+    h.get_by_label("Unit label").focus();
+    h.run_steps(2);
+    h.get_by_label("Unit label").type_text(&"u".repeat(101));
+    h.run_steps(2);
+    let mark = h.state().session.notice_mark();
+    h.get_by_label("Show unit label").click();
+    h.run_steps(3);
+    assert_eq!(h.state().session.notices_since(mark).iter().filter(|n| n.error).count(), 1);
+    assert!(
+        matches!(&h.state().session.project.layouts[li].element(id).unwrap().kind,
+        ElementKind::ScaleBar { unit_label: Some(label), .. } if label.is_empty()),
+        "hidden all the same"
+    );
+}
