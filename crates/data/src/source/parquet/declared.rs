@@ -136,10 +136,21 @@ impl Column {
 
     /// Whether every row group's statistics list its geometries' types, all of them points.
     fn native_points(&self, md: &ParquetMetaData) -> bool {
-        md.row_groups().iter().all(|g| {
+        // 1 is a point and 4 a multipoint.
+        self.native_types(md).all(|t| t.is_some_and(|t| t.iter().all(|t| matches!(t % 1000, 1 | 4))))
+    }
+
+    /// Whether the statistics of any row group list a type with Z or M values.
+    pub(super) fn native_zm(&self, md: &ParquetMetaData) -> bool {
+        self.native_types(md).flatten().flatten().any(|t| matches!(t / 1000, 1..=3))
+    }
+
+    /// The ISO WKB codes (thousands for Z and M) of the types in each row group, by its statistics;
+    /// `None` for one whose statistics don't say.
+    fn native_types<'a>(&'a self, md: &'a ParquetMetaData) -> impl Iterator<Item = Option<&'a Vec<i32>>> {
+        md.row_groups().iter().map(|g| {
             let types = g.columns().get(self.leaf).and_then(|c| c.geo_statistics()).and_then(|s| s.geospatial_types());
-            // ISO WKB codes: thousands for Z and M, 1 a point and 4 a multipoint.
-            types.is_some_and(|t| !t.is_empty() && t.iter().all(|t| matches!(t % 1000, 1 | 4)))
+            types.filter(|t| !t.is_empty())
         })
     }
 
@@ -812,7 +823,9 @@ mod tests {
             let chunk = group.column(0).clone().into_builder().set_geo_statistics(Box::new(stats)).build().unwrap();
             let group = group.into_builder().set_column_metadata(vec![chunk]).build().unwrap();
             let md = ParquetMetaData::new(md.file_metadata().clone(), vec![group]);
-            assert_eq!(Column::find(&md).unwrap().notes.iter().count(), said, "{types:?}");
+            let column = Column::find(&md).unwrap();
+            assert_eq!(column.notes.iter().count(), said, "{types:?}");
+            assert_eq!(column.native_zm(&md), types.is_some_and(|t| t.iter().any(|t| *t > 1000)));
         }
     }
 

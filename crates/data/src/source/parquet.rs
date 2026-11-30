@@ -355,7 +355,9 @@ impl ParquetSource {
             .collect();
         let has_zm = |v: &&str| v.ends_with(" Z") || v.ends_with(" M") || v.ends_with(" ZM");
         let all_zm = !types.is_empty() && types.iter().all(has_zm);
-        let zm = types.iter().any(has_zm) || col_meta.and_then(|c| c.get("bbox")).and_then(|b| b.as_array()).is_some_and(|b| b.len() == 6);
+        let zm = types.iter().any(has_zm)
+            || column.native_zm(md)
+            || col_meta.and_then(|c| c.get("bbox")).and_then(|b| b.as_array()).is_some_and(|b| b.len() == 6);
         let count = u64::try_from(md.file_metadata().num_rows()).ok();
         let mut info = SourceInfo {
             name: name.to_string(),
@@ -2236,8 +2238,8 @@ const MAX_VECTOR_VALUES: usize = if cfg!(target_arch = "wasm32") { 8 << 20 } els
 /// Reads the points of a GeoParquet in `extent` (longitude/latitude) with the vectors of a list
 /// column (`column`, such as `embedding`), from a file by its web address, in longitude/latitude.
 /// A file whose geometry column's declaration gives a notice is refused, and so is one with Z or M
-/// values or with points that have no place in longitude/latitude, which would be lost without a
-/// word. The geometry of every
+/// values, with points that have no place in longitude/latitude or with other geometries, which
+/// would be lost without a word. The geometry of every
 /// row group is read (it has no bbox covering), then the vectors of those holding points in the
 /// extent: at most `max_groups` of them and `max_points` points, or an error saying how many the
 /// extent needs. Fails with [`remote::NEED`] until the bytes it needs are fetched (run it with
@@ -2275,7 +2277,7 @@ pub fn read_vectors(file: &Arc<Remote>, extent: &Extent, column: &str, max_group
     let mut found: Vec<(usize, Vec<(usize, (f64, f64))>)> = Vec::new();
     let mut total = 0usize;
     let mut hit = 0usize;
-    let (mut zm, mut unplaced) = (0usize, 0usize);
+    let (mut zm, mut unplaced, mut others) = (0usize, 0usize, 0usize);
     for &g in &groups {
         let rg = reader.get_row_group(g).map_err(err)?;
         let rows = usize::try_from(rg.metadata().num_rows()).unwrap_or(0).min(MAX_GROUP_ROWS);
@@ -2286,7 +2288,7 @@ pub fn read_vectors(file: &Arc<Remote>, extent: &Extent, column: &str, max_group
             .filter_map(|(r, b)| match b.as_deref().and_then(wkb::decode) {
                 Some(crate::Geometry::Point(c)) => {
                     zm += usize::from(b.as_deref().is_some_and(wkb::has_zm));
-                    let Some(c) = to_lonlat.map_or(Some(c), |t| t.to_lonlat(c)).filter(|c| c.is_finite()) else {
+                    let Some(c) = to_lonlat.map_or(Some(c), |t| t.to_lonlat(c)).filter(|c| c.is_finite() && c.y.abs() <= 90.5) else {
                         unplaced += 1;
                         return None;
                     };
@@ -2297,7 +2299,11 @@ pub fn read_vectors(file: &Arc<Remote>, extent: &Extent, column: &str, max_group
                     unplaced += 1;
                     None
                 }
-                _ => None,
+                Some(_) => {
+                    others += 1;
+                    None
+                }
+                None => None,
             })
             .collect();
         if !inside.is_empty() {
@@ -2311,6 +2317,9 @@ pub fn read_vectors(file: &Arc<Remote>, extent: &Extent, column: &str, max_group
     }
     if unplaced > 0 {
         return Err(DataError::Format(format!("GeoParquet: {unplaced} of its points have no place in longitude/latitude")));
+    }
+    if others > 0 {
+        return Err(DataError::Format(format!("GeoParquet: {others} of its geometries aren't single points, which aren't read here")));
     }
     if zm > 0 {
         return Err(DataError::Format(format!("GeoParquet: {zm} of its points have Z or M values, which RustGIS doesn't keep")));

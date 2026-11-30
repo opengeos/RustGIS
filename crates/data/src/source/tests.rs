@@ -3707,8 +3707,15 @@ fn vectors_and_index_rows_by_address_keep_to_the_files_system() {
     remote::testing::serve(curved, write_index_and_vectors_with("{}", native("OGC:CRS84"), line));
     let refused = query_url_blocking(curved, vec![], Request { extent: None, limit: 1000, own: None }).unwrap_err().to_string();
     assert!(refused.contains("straight lines"), "{refused}");
+    let refused = vectors_url_blocking(curved, far, "embedding".into(), (100, 10_000)).err().unwrap().to_string();
+    assert!(refused.contains("1 of its geometries aren't single points"), "{refused}");
     let lost = "https://test.example/lost.parquet";
     let nowhere = |b: &mut Vec<u8>| b[5..13].copy_from_slice(&f64::INFINITY.to_le_bytes());
+    let polar = "https://test.example/beyond-the-pole.parquet";
+    let beyond = |b: &mut Vec<u8>| b[13..21].copy_from_slice(&95f64.to_le_bytes());
+    remote::testing::serve(polar, write_index_and_vectors_with(&wgs84, None, beyond));
+    let refused = vectors_url_blocking(polar, far, "embedding".into(), (100, 10_000)).err().unwrap().to_string();
+    assert!(refused.contains("1 of its points have no place"), "{refused}");
     let utm = geo(r#"{"id":{"authority":"EPSG","code":32616}}"#);
     remote::testing::serve(lost, write_index_and_vectors_with(&utm, None, nowhere));
     let refused = vectors_url_blocking(lost, far, "embedding".into(), (100, 10_000)).err().unwrap().to_string();
