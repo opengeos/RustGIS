@@ -461,9 +461,18 @@ pub fn wgs84_step_m(a: Coord, b: Coord) -> f64 {
     if !a.is_finite() || !b.is_finite() {
         return f64::NAN;
     }
-    // Wrapped only across ±180°: `wrap_lon` rounds a tiny difference to its 180° offset's precision.
+    // Across ±180° the eastern point is moved a turn before subtracting, so a tiny step keeps its
+    // length (`wrap_lon` of the rounded difference would round it to 180°'s precision); only
+    // longitudes further out than one turn are wrapped.
     let dx = b.x - a.x;
-    let (dlat, dlon) = (b.y - a.y, if dx.abs() > 180.0 { wrap_lon(dx) } else { dx });
+    let dlon = if dx > 180.0 {
+        (b.x - 360.0) - a.x
+    } else if dx < -180.0 {
+        (b.x + 360.0) - a.x
+    } else {
+        dx
+    };
+    let (dlat, dlon) = (b.y - a.y, if dlon.abs() > 180.0 { wrap_lon(dlon) } else { dlon });
     if dlat.abs() > 0.05 || dlon.abs() > 0.05 || a.y.abs().max(b.y.abs()) > 89.0 {
         return wgs84_distance_m(a, b);
     }
@@ -1598,6 +1607,10 @@ mod tests {
             }
         }
         assert!(worst < 1e-6, "{worst}");
+        // A step of a few hundredths of a nanodegree across ±180° keeps its length.
+        let (a, b) = (Coord::new(180.0, 89.0), Coord::new(-179.999_999_999_999_97, 89.0));
+        let exact = wgs84_distance_m(a, b);
+        assert!(exact > 0.0 && ((wgs84_step_m(a, b) - exact) / exact).abs() < 1e-9, "{} {exact}", wgs84_step_m(a, b));
         let far = (Coord::new(10.0, 40.0), Coord::new(10.2, 40.0));
         assert_eq!(wgs84_step_m(far.0, far.1), wgs84_distance_m(far.0, far.1));
         let polar = (Coord::new(10.0, 89.5), Coord::new(10.01, 89.5));
