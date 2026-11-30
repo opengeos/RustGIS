@@ -775,6 +775,11 @@ fn geoprocessing_and_reading_data() {
     let v: Value = serde_json::from_str(&named).unwrap_or(Value::Null);
     assert_eq!((&v["rows"][0]["_row"], &v["rows"][0]["_id"]), (&json!(1), &json!(fid)), "{named}");
     assert_eq!((&v["rows"][0]["field:_id"], &v["rows"][0]["field:_row"]), (&json!(999), &json!(999)), "{named}");
+    // Nor does one take the key of a field literally named field:<name>: each value is kept.
+    s.run("layer.addDataText", &json!({"fileName": "clash.csv", "text": "_id,field:_id\na,b\n"})).unwrap();
+    let both = run_tool_call(&mut s, &t("read_features", json!({"table": "clash"}))).unwrap_or_default();
+    let v: Value = serde_json::from_str(&both).unwrap_or(Value::Null);
+    assert_eq!((&v["rows"][0]["field:_id"], &v["rows"][0]["field:field:_id"]), (&json!("b"), &json!("a")), "{both}");
     assert!(run_tool_call(&mut s, &t("read_features", json!({"layer": "Cities", "fields": ["nope"]}))).is_err());
     assert!(run_tool_call(&mut s, &t("read_features", json!({"layer": "Cities", "fields": [1, null]}))).is_err());
     let cmds = run_tool_call(&mut s, &t("search_commands", json!({"query": "basemap"}))).unwrap_or_default();

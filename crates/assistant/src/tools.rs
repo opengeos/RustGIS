@@ -113,7 +113,7 @@ pub fn defs() -> Vec<ToolDef> {
         },
         ToolDef {
             name: "read_features",
-            description: "Read a vector layer's or a standalone table's attribute rows, optionally only those matching a where clause (SQL-like: pop_max > 1000000 AND continent = 'Asia'). Give layer or table. Returns the number matching and up to `limit` rows, each with its row number (_row: what select.rows and the edit commands take), its feature id (_id: what labels.move takes) and a layer's location (_lon, _lat); a field named like one of these is given as field:<name>.",
+            description: "Read a vector layer's or a standalone table's attribute rows, optionally only those matching a where clause (SQL-like: pop_max > 1000000 AND continent = 'Asia'). Give layer or table. Returns the number matching and up to `limit` rows, each with its row number (_row: what select.rows and the edit commands take), its feature id (_id: what labels.move takes) and a layer's location (_lon, _lat); a field named like one of these is given as field:<name> (field:field:<name> where that is a field's name too).",
             schema: json!({
                 "type": "object",
                 "properties": {
@@ -1342,7 +1342,7 @@ fn read_features(s: &Session, a: &Value) -> Result<Value, String> {
             let mut o = serde_json::Map::new();
             o.insert("_row".into(), json!(r));
             // Its id, which labels.move takes (#3391); a row moves with a sort or an edit.
-            o.insert("_id".into(), json!(f.id));
+            o.insert("_id".into(), json!(ds.features.row(r).map(|f| f.id())));
             // Where it is (its extent's centre, in longitude/latitude), for zooming or going to it.
             // Left out where it isn't a place (`point` gives only finite ones).
             if let Some(c) = f.geometry.as_ref().and_then(|g| lonlat.point(g.extent().center())) {
@@ -1359,12 +1359,15 @@ fn read_features(s: &Session, a: &Value) -> Result<Value, String> {
                     rustgis_engine::data::Value::Text(t) => json!(clip(t, 200)),
                     d @ (rustgis_engine::data::Value::Date(_) | rustgis_engine::data::Value::DateTime(_)) => json!(d.to_string()),
                 };
-                // A field named like one of the keys above doesn't replace it (#3391).
-                let key = if ["_row", "_id", "_lon", "_lat"].contains(&field.name.as_str()) {
-                    format!("field:{}", field.name)
-                } else {
-                    field.name.clone()
-                };
+                // A field named like one of the keys above doesn't replace it (#3391), nor takes the
+                // key of a field literally named field:<name>.
+                let mut key = field.name.clone();
+                if ["_row", "_id", "_lon", "_lat"].contains(&key.as_str()) {
+                    key = format!("field:{key}");
+                    while ds.fields.iter().any(|f| f.name == key) {
+                        key = format!("field:{key}");
+                    }
+                }
                 o.insert(key, v);
             }
             Some(Value::Object(o))

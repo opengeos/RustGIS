@@ -447,7 +447,7 @@ pub fn commands() -> Vec<C> {
                 (None, Some(r)) => s
                     .layer_id(p)
                     .ok()
-                    .and_then(|id| s.map().layer(id)?.dataset.features.get(r).map(|f| f.id))
+                    .and_then(|id| s.map().layer(id)?.dataset.features.row(r).map(|f| f.id()))
                     .ok_or_else(|| format!("row {r} is not one of the layer's loaded rows"))?,
             };
             let to = match p.get("to") {
@@ -752,7 +752,7 @@ pub(crate) fn with_class(s: &mut Session, p: &Value, f: impl FnOnce(&mut LabelCl
 fn moved_label(s: &Session, p: &Value, feature: u64) -> (Option<String>, Option<String>) {
     let Some(l) = s.layer_id(p).ok().and_then(|id| s.map().layer(id)) else { return (None, None) };
     let ds = &l.dataset;
-    let Some(row) = ds.features.iter().position(|f| f.id == feature) else { return (None, None) };
+    let Some(row) = ds.features.rows().position(|f| f.id() == feature) else { return (None, None) };
     let class = match class_param(p, "class") {
         Ok(Some(n)) => l.labels.class(n),
         _ => Some(&l.labels.default),
@@ -763,8 +763,8 @@ fn moved_label(s: &Session, p: &Value, feature: u64) -> (Option<String>, Option<
         Some(text) => text,
         None => class
             .and_then(|c| ds.fields.iter().position(|f| f.name == c.field))
-            .and_then(|fi| ds.features.get(row)?.attrs.get(fi))
-            .filter(|v| !matches!(v, Attr::Null))
+            .map(|fi| ds.features.value(row, fi))
+            .filter(|v| !v.is_null())
             .map(ToString::to_string),
     };
     let env = rustgis_data::query::Env::default();
