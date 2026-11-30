@@ -806,7 +806,7 @@ Turn labels on per layer (Labeling › Labels › **Label**), then:
   a name wider or taller than the polygon on the screen (a small country, an island) goes round it:
   just off the box round it, in the order round points
   (above right, above left, below right, below left, right, left, above, below), at the places in
-  view. A name that fits that box stays on its polygon, so it never reads as a neighbour's. It is
+  view (on the globe, those on it). A name that fits that box stays on its polygon, so it never reads as a neighbour's. It is
   left out if every place is taken (Labeling pane › Position › **Try other places inside and
   around the polygon**, for polygon layers). A label turned by an angle expression doesn't go round
   it. With that point out of view, the label stays where it goes without this. With both out of

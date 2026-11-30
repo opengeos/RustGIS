@@ -6817,19 +6817,34 @@ fn render_frame(
                             {
                                 anchor = Some((f64::from(fx), f64::from(fy)));
                             }
+                            // A place in the frame's points on the map, and one on the map on the screen.
+                            let on_map = |(x, y): (f32, f32)| match &globe {
+                                Some(globe) => globe.inverse(f64::from(x), f64::from(y)),
+                                None => flat.inverse(view.camera.to_map(f64::from(x), f64::from(y), view.width, view.height)),
+                            };
                             // After both places inside, a name wider or taller than the box of its
                             // part goes round that box, upright in the view shown (#3484): the
                             // places a point's label tries, each as far off the box's side or corner.
                             // A name that fits stays on its own polygon: off the box of a large one it
                             // would read as another's. Not a label turned by its expression, whose box
-                            // this isn't. A place off the view has none, but keeps its slot.
+                            // this isn't. A place off the view, or with none on the map for a lock to
+                            // keep (past the globe's edge), isn't one, but keeps its slot.
                             let mut round = Vec::new();
-                            if tries
+                            if let Some(place) = locked_at.filter(|_| tries && locked_round) {
+                                // Locked there: the map place it was locked at, as the first inside is.
+                                let target = map.label_lock_line_anchors.get(&key).copied().and_then(|anchor| match &globe {
+                                    Some(globe) => globe.forward(anchor),
+                                    None => flat.forward(anchor).map(|p| view.to_screen(p)),
+                                });
+                                let Some((x, y)) = target else { continue };
+                                // The slots before it (the label point's is the first), then its own.
+                                round.resize(usize::from(place) - 2, LabelPlace::from((f32::NAN, f32::NAN)));
+                                round.push(LabelPlace::from((x as f32, y as f32)));
+                            } else if tries
                                 && turned.is_none()
-                                && (locked_at.is_none() || locked_round)
+                                && locked_at.is_none()
                                 && let Some((left, top, right, bottom)) = area_labels::around(ctx, g, shown, !own_seen)
-                                // A lock holds the place it took, whatever fits now.
-                                && (locked_round || bw * label_factor > right - left || bh * label_factor > bottom - top)
+                                && (bw * label_factor > right - left || bh * label_factor > bottom - top)
                             {
                                 let along = |d: f32, lo: f32, hi: f32| {
                                     if d < 0.0 {
@@ -6844,33 +6859,26 @@ fn render_frame(
                                     let (dx, dy) = p.offset(0.0, 0.0, 0.0, false);
                                     let (px, py) = place_at((along(dx, left, right), along(dy, top, bottom)), p);
                                     let there = (f64::from(px), f64::from(py));
-                                    let here = match shown {
-                                        _ if locked_at.is_none() && !on_shown(there) => None,
+                                    let here = Some(there).filter(|&at| on_shown(at)).and_then(|(x, y)| match shown {
                                         Some(to) => to
                                             .camera
-                                            .try_to_map(there.0, there.1, to.width, to.height)
+                                            .try_to_map(x, y, to.width, to.height)
                                             .map(|m| ctx.view.to_screen(m))
                                             .map(|(x, y)| (x as f32, y as f32)),
                                         None => Some((px, py)),
-                                    };
-                                    LabelPlace::from(here.unwrap_or((f32::NAN, f32::NAN)))
+                                    });
+                                    LabelPlace::from(here.filter(|&at| on_map(at).is_some()).unwrap_or((f32::NAN, f32::NAN)))
                                 }));
                             }
                             // Each place on the map, while the lock is taken (never from a tilted
-                            // view): it keeps the first's, and takes none without one.
+                            // view): it keeps the one it took.
                             if tries && display.locked && lock.is_none() && !matches!(labels_to, Labels::Tilted(..)) {
-                                let on_map = |(x, y): (f32, f32)| match &globe {
-                                    Some(globe) => globe.inverse(f64::from(x), f64::from(y)),
-                                    None => flat.inverse(view.camera.to_map(f64::from(x), f64::from(y), view.width, view.height)),
-                                };
                                 let label_point = (x as f32, y as f32);
                                 let mut anchors = vec![on_map(first.unwrap_or(label_point))];
                                 if own || !round.is_empty() {
                                     anchors.push(own.then(|| on_map(label_point)).flatten());
                                 }
-                                // A lock finds a place round again from the box, not from the map (one
-                                // may be past the globe's edge): it needs the first's alone.
-                                anchors.extend(std::iter::repeat_n(anchors[0], round.len()));
+                                anchors.extend(round.iter().map(|p: &LabelPlace| on_map((p.x, p.y))));
                                 line_places = Some(LinePlaces { anchors, ..Default::default() });
                             }
                             // The label point is the place after the first, so a lock that took it

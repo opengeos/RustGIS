@@ -911,31 +911,25 @@ fn a_lock_keeps_the_side_a_label_took_round_its_polygon() {
     }
 }
 
-/// A place round a polygon may be past the globe's edge, with no place on the map: turning Lock on
-/// keeps the label there all the same.
+/// A place past the globe's edge has no place on the map for a lock to keep: it isn't tried.
 #[test]
-fn locking_keeps_a_label_round_a_polygon_past_the_globes_edge() {
+fn a_place_past_the_globes_edge_is_not_tried_round_a_polygon() {
     // Up against the west edge of a globe centred on the prime meridian.
     let rings = [ring(&[(-89.0, -10.0), (-60.0, -10.0), (-60.0, 10.0), (-89.0, 10.0)])];
     let v = globe_at(0.0);
     let (mut m, id) = globe(&rings, true);
     m.layer_mut(id).unwrap().labels.default.spacing = WIDE;
-    let off_the_globe =
-        |(x, y): (f32, f32)| rustgis_map::Globe::new(&v.camera, v.width, v.height).inverse(f64::from(x), f64::from(y)).is_none();
-    // Block each place it takes until it takes one past the edge.
-    let mut here = one(&mut m, &v);
-    for _ in 0..10 {
-        if off_the_globe(here) {
-            break;
-        }
+    let on_the_globe =
+        |(x, y): (f32, f32)| rustgis_map::Globe::new(&v.camera, v.width, v.height).inverse(f64::from(x), f64::from(y)).is_some();
+    let first = one(&mut m, &v);
+    block_at(&mut m, &[globe_under(&v, first)]);
+    let mut taken = 0;
+    while let Some(&here) = places(&mut m, &v).first() {
+        assert!(on_the_globe(here) && taken < 10, "{taken}: {here:?}");
         block_at(&mut m, &[globe_under(&v, here)]);
-        here = one(&mut m, &v);
+        taken += 1;
     }
-    assert!(off_the_globe(here), "{here:?}");
-    m.label_display.locked = true;
-    for frame in 0..2 {
-        assert!(near(one(&mut m, &v), here), "frame {frame}");
-    }
+    assert!(taken > 0);
 }
 
 #[test]
@@ -966,4 +960,23 @@ fn a_lock_round_a_polygon_holds_once_the_name_fits() {
     closer.camera.res = 40.0;
     let after = one(&mut m, &closer);
     assert!(side(screen_box(&closer, &small()), after) == ROUND[0], "{after:?}");
+}
+
+/// A lock keeps a place round a polygon where it is on the map, not on the part still in view.
+#[test]
+fn a_lock_round_a_polygon_stays_as_its_part_in_view_changes() {
+    let (mut m, _) = islet(small(), true);
+    let v = view();
+    // Above it: between its sides, so a box of the part in view would move it.
+    for _ in 1..8 {
+        let here = one(&mut m, &v);
+        block(&mut m, &v, &[here]);
+    }
+    assert_eq!(side(screen_box(&v, &small()), one(&mut m, &v)), (0, -1));
+    m.label_display.locked = true;
+    let before = at(&v, one(&mut m, &v));
+    // Its label point just past the left edge.
+    let moved = view_at(0.3643, 0.0);
+    let after = at(&moved, one(&mut m, &moved));
+    assert!((after.x - before.x).abs() < 2e-3 && (after.y - before.y).abs() < 2e-3, "{before:?} {after:?}");
 }
