@@ -660,3 +660,80 @@ fn an_older_labels_underline_is_said() {
     read(&qgs, &mut report);
     assert!(said(&report, "labels' underlines, strikeouts (1)"), "{:?}", report.notes);
 }
+
+/// A label size past what a text takes (1 to 400 pt) is drawn at the nearest, said; a 12 pt one
+/// says nothing.
+#[test]
+fn a_label_size_past_a_texts_is_said() {
+    let page = r#"<PageCollection><LayoutItem type="65638" position="0,0,mm" size="210,297,mm"/></PageCollection>"#;
+    let label = |pt: u32| {
+        format!(
+            r#"<qgis><Layouts><Layout name="S">{page}<LayoutItem type="65641" labelText="Big" position="1,1,mm" size="50,10,mm"><text-style fontSize="{pt}" fontSizeUnit="Point" textColor="0,0,0,255"/></LayoutItem></Layout></Layouts></qgis>"#
+        )
+    };
+    let mut report = Report::default();
+    let p = read(&label(500), &mut report);
+    let ElementKind::Text { size, .. } = &text_of(&p.layouts[0], "Big").kind else { panic!("not text") };
+    assert!(near(*size, 400.0));
+    assert!(said(&report, "label sizes outside 1 to 400 pt, drawn at the nearest (1)"), "{:?}", report.notes);
+    let mut report = Report::default();
+    read(&label(12), &mut report);
+    assert!(report.notes.is_empty(), "{:?}", report.notes);
+}
+
+/// A layout name or title written into a label keeps its words, its braces as parentheses (a
+/// brace starts a RustGIS token), said.
+#[test]
+fn braces_written_into_a_label_are_parentheses() {
+    let page = r#"<PageCollection><LayoutItem type="65638" position="0,0,mm" size="210,297,mm"/></PageCollection>"#;
+    let qgs = format!(
+        r#"<qgis><title>Plan {{date}}</title><Layouts><Layout name="Sheet {{scale}}">{page}
+        <LayoutItem type="65641" labelText="[% @project_title %] / [% @layout_name %]" position="1,1,mm" size="50,10,mm"/></Layout></Layouts></qgis>"#
+    );
+    let mut report = Report::default();
+    let p = read(&qgs, &mut report);
+    text_of(&p.layouts[0], "Plan (date) / Sheet (scale)");
+    assert!(said(&report, "their braces as parentheses (a brace starts a RustGIS token) (2)"), "{:?}", report.notes);
+}
+
+/// A label showing the title on a page without a map is cut after the title is written out, so
+/// what follows short titles stays; a title longer than a text is said when written out.
+#[test]
+fn a_written_out_title_is_cut_after_it_is_written() {
+    let page = r#"<PageCollection><LayoutItem type="65638" position="0,0,mm" size="210,297,mm"/></PageCollection>"#;
+    let label = format!("{} Footer", "[% @project_title %]".repeat(1000));
+    let qgs = |title: &str| {
+        format!(
+            r#"<qgis><title>{title}</title><Layouts><Layout name="L">{page}<LayoutItem type="65641" labelText="{label}" position="1,1,mm" size="50,10,mm"/></Layout></Layouts></qgis>"#
+        )
+    };
+    let mut report = Report::default();
+    let p = read(&qgs("T"), &mut report);
+    text_of(&p.layouts[0], &format!("{} Footer", "T".repeat(1000)));
+    assert!(!said(&report, "labels longer than"), "{:?}", report.notes);
+    let single = format!(
+        r#"<qgis><title>{}</title><Layouts><Layout name="L">{page}<LayoutItem type="65641" labelText="[% @project_title %]" position="1,1,mm" size="50,10,mm"/></Layout></Layouts></qgis>"#,
+        "T".repeat(5001)
+    );
+    let mut report = Report::default();
+    read(&single, &mut report);
+    assert!(said(&report, "labels longer than 5000 characters, cut there (1)"), "{:?}", report.notes);
+    let exact = single.replace(&"T".repeat(5001), &"T".repeat(5000));
+    let mut report = Report::default();
+    read(&exact, &mut report);
+    assert!(report.notes.is_empty(), "{:?}", report.notes);
+}
+
+/// A label whose expressions are read only so far (past what a text holds) is said as cut, even
+/// when the title it then writes out is shorter than its token.
+#[test]
+fn a_label_read_short_is_said_cut() {
+    let page = r#"<PageCollection><LayoutItem type="65638" position="0,0,mm" size="210,297,mm"/></PageCollection>"#;
+    let label = format!("{} Footer", "[% @project_title %]".repeat(4500));
+    let qgs = format!(
+        r#"<qgis><title>T</title><Layouts><Layout name="L">{page}<LayoutItem type="65641" labelText="{label}" position="1,1,mm" size="50,10,mm"/></Layout></Layouts></qgis>"#
+    );
+    let mut report = Report::default();
+    read(&qgs, &mut report);
+    assert!(said(&report, "labels longer than 5000 characters, cut there (1)"), "{:?}", report.notes);
+}

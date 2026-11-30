@@ -179,3 +179,41 @@ fn a_map_item_past_a_frames_scales_is_said() {
         "{notes:?}"
     );
 }
+
+/// A layout whose name is as long as a name goes, imported where it is taken, is numbered with
+/// its page's number kept whole and the cut said, inline and from a copy.
+#[test]
+fn a_long_layout_name_numbered_keeps_its_page_and_says_the_cut() {
+    let long = "N".repeat(200);
+    let text = format!(
+        r#"<qgis><title>T</title><Layouts><Layout name="{long}"><PageCollection><LayoutItem type="65638" position="0,0,mm" size="210,297,mm"/><LayoutItem type="65638" position="0,307,mm" size="210,297,mm"/></PageCollection></Layout></Layouts></qgis>"#
+    );
+    let mut s = Session::new(Project::default());
+    s.run("project.importQgis", &json!({"text": text})).unwrap();
+    let answer = s.run("project.importQgis", &json!({"text": text})).unwrap();
+    let names: Vec<String> = serde_json::from_value(answer["layouts"].clone()).unwrap();
+    assert!(names[0].ends_with("N 2") && names[0].chars().count() == 200, "{names:?}");
+    assert!(names[1].ends_with("N (page 2) 2") && names[1].chars().count() == 200, "{names:?}");
+    let said = |answer: &serde_json::Value| {
+        answer["notes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|n| n["text"].as_str().is_some_and(|t| t.contains("names cut to fit the number") && t.ends_with("(2)")))
+    };
+    assert!(said(&answer), "{answer}");
+    // From a copy: numbered where it lands, said there.
+    let read = crate::cmd::reads::read_ahead(&mut s, "project.importQgis", &json!({"text": text})).unwrap();
+    let done = read.run(&Control::new()).unwrap();
+    let mark = s.notice_mark();
+    let answer = crate::cmd::reads::read_land(&mut s, done).unwrap();
+    let names: Vec<String> = serde_json::from_value(answer["layouts"].clone()).unwrap();
+    assert!(names[1].ends_with("N (page 2) 3"), "{names:?}");
+    assert!(said(&answer), "{answer}");
+    assert!(s.notices_since(mark).iter().any(|n| n.text.contains("2 of the QGIS project's print layout names cut")));
+    // A name with room for its number isn't said.
+    let mut s = Session::new(Project::default());
+    s.run("project.importQgis", &sheets()).unwrap();
+    let answer = s.run("project.importQgis", &sheets()).unwrap();
+    assert!(!said(&answer), "{answer}");
+}

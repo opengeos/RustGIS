@@ -1294,7 +1294,7 @@ fn add_layouts(
     let map = s.map().name.clone();
     let (mut unplaced, mut over, mut too_many, mut unread) = (0usize, 0usize, 0usize, 0usize);
     let mut repairs = rustgis_map::layout::LayoutRepairs::default();
-    let mut scaled = 0usize;
+    let (mut scaled, mut cut_names) = (0usize, 0usize);
     let mut first_error: Option<String> = None;
     let mut transformers: std::collections::HashMap<String, Option<rustgis_data::raster::crs::Transformer>> =
         std::collections::HashMap::new();
@@ -1357,7 +1357,9 @@ fn add_layouts(
             }
         }
         if number {
-            layout.name = super::numbered(&layout.name, |n| s.project.layouts.iter().any(|l| l.name.eq_ignore_ascii_case(n)));
+            let (named, cut) = layout_named(&layout.name, |n| s.project.layouts.iter().any(|l| l.name.eq_ignore_ascii_case(n)));
+            layout.name = named;
+            cut_names += usize::from(cut);
         }
         // Within what a layout keeps (its page, its elements' sizes and texts): what changed is said.
         let r = layout.clamp();
@@ -1386,6 +1388,9 @@ fn add_layouts(
     if too_many > 0 {
         report.skipped("", format!("its print layouts past the {} a project holds ({too_many})", crate::project::MAX_LAYOUTS));
     }
+    if cut_names > 0 {
+        report.approximated("", names_cut(cut_names));
+    }
     let brought = [
         (scaled, "map items whose scale was brought within a frame's range (2:1 to 1:10,000,000,000)"),
         (repairs.page_adjusted, "pages or papers brought within what a layout takes (20 mm to 5 m a side, an opaque paper)"),
@@ -1401,6 +1406,38 @@ fn add_layouts(
         report.skipped("", format!("its print layouts' elements past what a layout holds ({})", repairs.elements_removed));
     }
     Ok(names)
+}
+
+/// `name` numbered as [`super::numbered`] numbers a name `taken` (`Plan 2`), a page's number kept
+/// whole (`Plan (page 2) 2`, the name cut before it to fit); and whether the number cut it.
+fn layout_named(name: &str, taken: impl Fn(&str) -> bool) -> (String, bool) {
+    if !taken(name) {
+        return (name.to_string(), false);
+    }
+    let page_number = |i: usize| {
+        name.ends_with(')') && name.get(i + 7..name.len() - 1).is_some_and(|d| !d.is_empty() && d.chars().all(|c| c.is_ascii_digit()))
+    };
+    // A page's number too long to leave room for any of the name is no page's number to keep.
+    let (base, page) = match name.rfind(" (page ") {
+        Some(i) if page_number(i) && name.len() - i < super::MAX_NAME / 2 => name.split_at(i),
+        _ => (name, ""),
+    };
+    let mut k = 1u64;
+    loop {
+        k += 1;
+        let suffix = format!("{page} {k}");
+        let room = super::MAX_NAME.saturating_sub(suffix.chars().count());
+        let kept: String = base.chars().take(room).collect();
+        let candidate = format!("{}{suffix}", kept.trim_end());
+        if !taken(&candidate) {
+            return (candidate, kept.chars().count() < base.chars().count());
+        }
+    }
+}
+
+/// The note for `n` layout names cut to fit the number telling them apart.
+fn names_cut(n: usize) -> String {
+    format!("its print layouts' names cut to fit the number telling them from a layout of that name ({n})")
 }
 
 /// The centre (longitude/latitude) and scale at which a frame `w_mm` wide shows `extent` (in the
@@ -2652,13 +2689,15 @@ fn land_import(s: &mut Session, ahead: ImportAhead) -> CmdResult {
     // Its layouts, named as the QGIS pages (numbered here, against this project's layouts), their
     // frames showing the map by its name here.
     let mut layouts = Vec::new();
-    let mut too_many = 0usize;
+    let (mut too_many, mut cut_names) = (0usize, 0usize);
     for mut layout in imported.layouts {
         if s.project.layouts.len() >= crate::project::MAX_LAYOUTS {
             too_many += 1;
             continue;
         }
-        layout.name = super::numbered(&layout.name, |n| s.project.layouts.iter().any(|l| l.name.eq_ignore_ascii_case(n)));
+        let (named, cut) = layout_named(&layout.name, |n| s.project.layouts.iter().any(|l| l.name.eq_ignore_ascii_case(n)));
+        layout.name = named;
+        cut_names += usize::from(cut);
         for e in &mut layout.elements {
             if let rustgis_map::layout::ElementKind::MapFrame { map: m, .. } = &mut e.kind
                 && m.eq_ignore_ascii_case(&copied_name)
@@ -2679,6 +2718,14 @@ fn land_import(s: &mut Session, ahead: ImportAhead) -> CmdResult {
         left.skipped("", format!("its print layouts past the {} a project holds ({too_many})", crate::project::MAX_LAYOUTS));
         if let Some(notes) = answer.get_mut("notes").and_then(Value::as_array_mut) {
             notes.extend(left.notes.iter().map(note_json));
+        }
+    }
+    if cut_names > 0 {
+        s.notify(format!("{cut_names} of the QGIS project's print layout names cut to fit the number telling them apart"), false);
+        let mut cut = Report::default();
+        cut.approximated("", names_cut(cut_names));
+        if let Some(notes) = answer.get_mut("notes").and_then(Value::as_array_mut) {
+            notes.extend(cut.notes.iter().map(note_json));
         }
     }
     // The copy's names, or none where none came in here.
@@ -2773,6 +2820,17 @@ mod tests {
 
     /// A layout picture read is held by its element, not kept again for the import: each use
     /// reads and counts its own; a failure is kept, not read again.
+    #[test]
+    fn a_numbered_layout_name_stays_within_a_name() {
+        // A page's number too long to keep: the name numbered as any, within a name's characters.
+        let name = format!("x (page {})", "9".repeat(191));
+        let (named, cut) = layout_named(&name, |n| n == name);
+        assert!(named.chars().count() == super::super::MAX_NAME && named.starts_with("x (page") && named.ends_with(" 2"), "{named}");
+        assert!(cut);
+        let (named, cut) = layout_named("Plan (page 2)", |n| n == "Plan (page 2)");
+        assert_eq!((named.as_str(), cut), ("Plan (page 2) 2", false));
+    }
+
     #[test]
     fn layout_pictures_keep_no_second_copy() {
         let png = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../map/testdata/qgis/generated/data/picture.png");

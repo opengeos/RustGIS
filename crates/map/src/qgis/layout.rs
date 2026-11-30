@@ -120,10 +120,22 @@ pub(super) struct Tally {
     no_pages: usize,
     /// Labels in QGIS 3's older style whose font size doesn't read.
     font_sizes: usize,
-    /// The labels showing the project's title, as (layout, element, how many times), while their
-    /// QGIS layout is read (and whether its text was cut): on a page without a map, the title as
-    /// written.
-    titled: Vec<(usize, u32, usize, bool)>,
+    /// The labels showing the project's title, as (layout, element, how many times, its whole
+    /// text, whether reading its expressions stopped short), while their QGIS layout is read: on
+    /// a page without a map, the title as written.
+    titled: Vec<(usize, u32, usize, String, bool)>,
+    /// Whether [`tokens`] stopped short of the text it was given (past what a text holds).
+    pub(super) stopped: bool,
+    /// Label sizes outside what a text takes (1 to 400 pt).
+    label_sizes: usize,
+    /// Layout names and titles written into labels with their braces as parentheses.
+    braces: usize,
+}
+
+/// `text` written into a label as it reads: its braces as parentheses, as a brace starts one of
+/// RustGIS's tokens (`{date}`).
+fn as_written(text: &str) -> String {
+    text.replace('{', "(").replace('}', ")")
 }
 
 /// Reads the project's print layouts (`<Layouts>`), each page a [`ProjectLayout`], `dir` the
@@ -136,8 +148,9 @@ pub fn read_layouts(root: Node, dir: &str, title: &str, report: &mut Report) -> 
     }
     let Some(list) = child(root, "Layouts") else { return Vec::new() };
     let mut tally = Tally::default();
-    // A label holds no more than its text's characters of it.
-    let title: String = title.chars().take(MAX_TEXT).collect();
+    // A label holds no more than its text's characters of it (one that holds it cut is said).
+    let cut = title.chars().nth(MAX_TEXT).is_some();
+    let title = Title { text: as_written(&title.chars().take(MAX_TEXT).collect::<String>()), cut, braced: title.contains(['{', '}']) };
     let mut out = Vec::new();
     let mut names = Vec::new();
     let all: Vec<Node> = list.children().filter(|c| c.has_tag_name("Layout")).collect();
@@ -159,9 +172,17 @@ pub fn read_layouts(root: Node, dir: &str, title: &str, report: &mut Report) -> 
     out
 }
 
+/// The project's title as a label on a page without a map writes it: its text (braces as
+/// parentheses), whether it was cut to fit a text, and whether it had braces.
+struct Title {
+    text: String,
+    cut: bool,
+    braced: bool,
+}
+
 /// A layout's pages, each as a layout of its own: the first under the layout's name, the others
 /// numbered (`Plan (page 2)`).
-fn read_layout(node: Node, dir: &str, title: &str, tally: &mut Tally) -> Vec<ProjectLayout> {
+fn read_layout(node: Node, dir: &str, title: &Title, tally: &mut Tally) -> Vec<ProjectLayout> {
     let given = node.attribute("name").map(str::trim).filter(|n| !n.is_empty()).unwrap_or("Layout");
     tally.cut_names += usize::from(given.chars().nth(MAX_LAYOUT_NAME).is_some());
     let name: String = given.chars().take(MAX_LAYOUT_NAME).collect();
@@ -238,28 +259,29 @@ fn read_layout(node: Node, dir: &str, title: &str, tally: &mut Tally) -> Vec<Pro
         read_item(item, &pages, &mut layouts, &multiframes, dir, dpi, tally);
     }
     // A page without a map shows the project's title as written (a frame shows its map's name).
-    for (page, element, n, cut) in std::mem::take(&mut tally.titled) {
+    // Its text is cut to what a text holds after that, and a cut said.
+    for (page, element, n, whole, stopped) in std::mem::take(&mut tally.titled) {
         let Some(l) = layouts.get_mut(page) else { continue };
         if l.layout.elements.iter().any(|e| matches!(e.kind, ElementKind::MapFrame { .. })) {
+            tally.cut_texts += usize::from(stopped || whole.chars().nth(MAX_TEXT).is_some());
             continue;
         }
-        if let Some(e) = l.layout.element_mut(element)
-            && let ElementKind::Text { text, .. } = &mut e.kind
-        {
-            tally.project_title = tally.project_title.saturating_sub(n);
-            // Written out no further than a text holds.
-            let mut parts = text.split("{map}");
-            let mut titled = parts.next().unwrap_or_default().to_string();
-            for part in parts {
-                if titled.len() > 4 * MAX_TEXT {
-                    break;
-                }
-                titled.push_str(title);
-                titled.push_str(part);
+        let Some(e) = l.layout.element_mut(element) else { continue };
+        let ElementKind::Text { text, .. } = &mut e.kind else { continue };
+        tally.project_title = tally.project_title.saturating_sub(n);
+        tally.braces += usize::from(title.braced);
+        // Written out no further than a text holds.
+        let mut parts = whole.split("{map}");
+        let mut titled = parts.next().unwrap_or_default().to_string();
+        for part in parts {
+            if titled.len() > 4 * MAX_TEXT {
+                break;
             }
-            tally.cut_texts += usize::from(!cut && titled.chars().nth(MAX_TEXT).is_some());
-            *text = titled.chars().take(MAX_TEXT).collect();
+            titled.push_str(&title.text);
+            titled.push_str(part);
         }
+        tally.cut_texts += usize::from(stopped || title.cut || titled.chars().nth(MAX_TEXT).is_some());
+        *text = titled.chars().take(MAX_TEXT).collect();
     }
     layouts
 }
@@ -598,6 +620,7 @@ fn map_item(item: Node, place: &Placed, id: Option<String>, target: &mut Project
         bearing,
         pitch: 0.0,
         more_extents: Vec::new(),
+        extent_numbers: false,
     };
     // Its background shows only where the map draws nothing: a frame draws its map's own.
     let white = Rgba::rgb(255, 255, 255);
@@ -624,11 +647,18 @@ fn label_item(
     tally.html_labels += usize::from(html);
     let plain = if html { annotation::plain(raw) } else { raw.to_string() };
     let titles = tally.project_title;
+    tally.stopped = false;
     let text = tokens(&plain, tally, (place.number, place.pages), layout);
-    let titles = tally.project_title - titles;
-    let cut = text.chars().nth(MAX_TEXT).is_some();
-    tally.cut_texts += usize::from(cut);
-    let text: String = text.chars().take(MAX_TEXT).collect();
+    let (titles, stopped) = (tally.project_title - titles, tally.stopped);
+    // A label showing the title is cut (and said) once its page is known to have a map or not.
+    let cut: String = text.chars().take(MAX_TEXT).collect();
+    let whole = if titles > 0 {
+        Some(text)
+    } else {
+        tally.cut_texts += usize::from(stopped || text.chars().nth(MAX_TEXT).is_some());
+        None
+    };
+    let text = cut;
     let style = child(item, "text-style");
     let (size, color, bold, italic, spacing, font) = match style {
         Some(s) => {
@@ -677,7 +707,8 @@ fn label_item(
         _ => TextVAlign::Top,
     };
     let backdrop = backdrop(item, true, place.dpi, &fade);
-    let mut kind = ElementKind::text(text, size.clamp(1.0, 400.0), fade(color), bold);
+    let kept = size.clamp(1.0, 400.0);
+    let mut kind = ElementKind::text(text, kept, fade(color), bold);
     if let ElementKind::Text { italic: i, align: a, valign: v, letter_spacing, font_name, rotation, wrap, .. } = &mut kind {
         *i = italic;
         *a = align;
@@ -708,8 +739,9 @@ fn label_item(
     let (px, py) = if turned && backdrop.is_some() { (mx.min(my), mx.min(my)) } else { (mx, my) };
     tally.turned_backgrounds += usize::from(turned && backdrop.is_some() && (mx - my).abs() > 1e-9);
     let element = target.layout.add(name, (place.x + mx, place.y + my, place.w - 2.0 * mx, place.h - 2.0 * my), kind);
+    tally.label_sizes += usize::from(kept != size);
     if titles > 0 {
-        tally.titled.push((place.page, element, titles, cut));
+        tally.titled.push((place.page, element, titles, whole.unwrap_or_default(), stopped));
     }
     if turned && let Some(e) = target.layout.element_mut(element) {
         e.background = backdrop.map(|b| Background { padding: px.min(py), ..b }.clamped());
@@ -745,14 +777,18 @@ fn older_style(item: Node, tally: &mut Tally) -> (f64, Rgba, bool, bool, f64, Op
 }
 
 /// A label's text with its `[% … %]` expressions as RustGIS's layout tokens where one prints
-/// the same (its QGIS layout's name, `layout`, as written), or in RustGIS's format (counted);
+/// the same (its QGIS layout's name, `layout`, as written, its braces as parentheses, counted), or
+/// in RustGIS's format (counted);
 /// the others kept as written, counted.
 pub(super) fn tokens(text: &str, tally: &mut Tally, (page, pages): (usize, usize), layout: &str) -> String {
     let mut out = String::with_capacity(text.len());
     let mut rest = text;
+    let name = as_written(layout);
     while let Some(open) = rest.find("[%") {
-        // Past what a text holds (its characters at most 4 bytes): it is cut there anyway.
+        // Past what a text holds (its characters at most 4 bytes): it is cut there anyway, and
+        // said (a title written out later may be shorter than its token).
         if out.len() > 4 * MAX_TEXT {
+            tally.stopped = true;
             return out;
         }
         out.push_str(&rest[..open]);
@@ -768,7 +804,10 @@ pub(super) fn tokens(text: &str, tally: &mut Tally, (page, pages): (usize, usize
         let token = match compact.as_str() {
             "@layout_page" => Some(if pages > 1 { number.as_str() } else { "{page}" }),
             "@layout_numpages" => Some(if pages > 1 { count.as_str() } else { "{pages}" }),
-            "@layout_name" => Some(layout),
+            "@layout_name" => {
+                tally.braces += usize::from(name != layout);
+                Some(name.as_str())
+            }
             "@atlas_pagename" => Some("{pageName}"),
             "@map_scale" => {
                 tally.formats += 1;
@@ -1086,6 +1125,11 @@ impl Tally {
             (self.date_formats, "dates in a format of their own, in RustGIS's"),
             (self.formats, "label expressions printing a date, a time or the map's scale, in RustGIS's format"),
             (self.font_sizes, "labels in QGIS 3's older style whose font size doesn't read, drawn at 10 pt"),
+            (self.label_sizes, "label sizes outside 1 to 400 pt, drawn at the nearest"),
+            (
+                self.braces,
+                "layout names and project titles written into labels, their braces as parentheses (a brace starts a RustGIS token)",
+            ),
         ];
         for (n, what) in approximated {
             if n > 0 {
