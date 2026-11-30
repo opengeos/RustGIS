@@ -411,6 +411,19 @@ fn a_full_layout_counts_what_it_leaves_out() {
     let mut report = Report::default();
     read(&format!(r#"<qgis><Layouts><Layout name="F">{items}</Layout></Layouts></qgis>"#), &mut report);
     assert!(said(&report, "elements past the 500 a layout keeps (10)"), "{:?}", report.notes);
+    // A label left out counts for nothing else: not its title, length or size.
+    let mut items = String::new();
+    for i in 0..500 {
+        items.push_str(&format!(r#"<LayoutItem type="65641" labelText="L{i}" zValue="1" position="1,1,mm" size="5,5,mm"/>"#));
+    }
+    let long = "x".repeat(5001);
+    items.push_str(&format!(r#"<LayoutItem type="65641" labelText="[% @project_title %] [% now() %] {{a}} {long}" zValue="2" position="1,1,mm" size="6000,5,mm"/>"#));
+    let mut report = Report::default();
+    read(&format!(r#"<qgis><title>T</title><Layouts><Layout name="F">{items}</Layout></Layouts></qgis>"#), &mut report);
+    assert!(said(&report, "elements past the 500 a layout keeps (1)"), "{:?}", report.notes);
+    for part in ["labels longer than", "larger than 5 m", "project's title", "RustGIS's format", "braces"] {
+        assert!(!said(&report, part), "{part}: {:?}", report.notes);
+    }
 }
 
 /// A page left out still counts in the page numbers labels print: the third page is page 3.
@@ -426,6 +439,8 @@ fn a_page_number_is_the_qgis_pages() {
     let p = read(qgs, &mut report);
     assert_eq!(p.layouts.len(), 2);
     text_of(&p.layouts[1], "3 of 3");
+    // Named for its place among the QGIS layout's pages, as its label numbers it.
+    assert_eq!(p.layouts[1].layout.name, "P (page 3)");
 }
 
 /// What reading the items' symbols notes is said once a kind, with how many items said it.
@@ -462,6 +477,18 @@ fn oversized_items_and_unread_pictures_are_counted() {
     assert!(near(text_of(&p.layouts[0], "Wide").w, 5000.0));
     assert!(said(&report, "items larger than 5 m a side, cut to it (1)"), "{:?}", report.notes);
     assert!(said(&report, "pictures that can't be read (9; the first 8: "), "{:?}", report.notes);
+    // A web address is never quoted (it may hold a login), a folder's path neither.
+    let qgs = r#"<qgis><Layouts><Layout name="W"><LayoutItem type="65640" file="https://user:s3cret@example.invalid/p.png" position="1,1,mm" size="5,5,mm"/><LayoutItem type="65640" file="attachment:///home/someone/pic.png" position="1,1,mm" size="5,5,mm"/></Layout></Layouts></qgis>"#;
+    let mut report = Report::default();
+    read(qgs, &mut report);
+    assert!(said(&report, "an address: whose image is at a web address"), "{:?}", report.notes);
+    assert!(said(&report, "pic.png: whose image is kept inside the .qgz"), "{:?}", report.notes);
+    assert!(report.notes.iter().all(|n| !n.text.contains("s3cret") && !n.text.contains("someone")), "{:?}", report.notes);
+    // Nor one given without its scheme, nor a query on a file's name.
+    let qgs = r#"<qgis><Layouts><Layout name="W"><LayoutItem type="65640" file="//cdn.example.invalid/p.png?key=s3cret" position="1,1,mm" size="5,5,mm"/><LayoutItem type="65640" file="https://x.invalid/q.png" position="1,1,mm" size="5,5,mm"/></Layout></Layouts></qgis>"#;
+    let mut report = Report::default();
+    read(qgs, &mut report);
+    assert!(report.notes.iter().all(|n| !n.text.contains("s3cret") && !n.text.contains("cdn.")), "{:?}", report.notes);
 }
 
 /// Notes merged into a report past its cap count every occurrence in its closing note.
@@ -523,10 +550,115 @@ fn a_layout_without_a_page_is_given_a4_said() {
     let p = read(&format!(r#"<qgis><Layouts><Layout name="N">{label}</Layout></Layouts></qgis>"#), &mut report);
     assert!(near(p.layouts[0].layout.width, 210.0) && near(p.layouts[0].layout.height, 297.0));
     assert!(said(&report, "layouts with no page that reads, given an A4 page (1)"), "{:?}", report.notes);
+    // A collection whose only page doesn't read is given one too, and keeps its label.
+    let unread = r#"<PageCollection><LayoutItem type="65638" position="0,0,mm" size="0,0,mm"/></PageCollection>"#;
+    let mut report = Report::default();
+    let p = read(&format!(r#"<qgis><Layouts><Layout name="N">{unread}{label}</Layout></Layouts></qgis>"#), &mut report);
+    assert!(near(p.layouts[0].layout.width, 210.0) && near(p.layouts[0].layout.height, 297.0));
+    text_of(&p.layouts[0], "A");
+    assert!(said(&report, "layouts with no page that reads, given an A4 page (1)"), "{:?}", report.notes);
+    assert!(said(&report, "or whose size doesn't read (1)"), "{:?}", report.notes);
     let page = r#"<PageCollection><LayoutItem type="65638" position="0,0,mm" size="210,297,mm"/></PageCollection>"#;
     let mut report = Report::default();
     read(&format!(r#"<qgis><Layouts><Layout name="N">{page}{label}</Layout></Layouts></qgis>"#), &mut report);
     assert!(report.notes.is_empty(), "{:?}", report.notes);
+}
+
+/// `@layout_name` prints the QGIS layout's whole name, though the layout's own is cut to 200.
+#[test]
+fn a_label_prints_the_whole_layout_name() {
+    let long = "N".repeat(201);
+    let qgs = format!(
+        r#"<qgis><Layouts><Layout name="{long}"><LayoutItem type="65641" labelText="[% @layout_name %]" position="1,1,mm" size="50,10,mm"/></Layout></Layouts></qgis>"#
+    );
+    let mut report = Report::default();
+    let p = read(&qgs, &mut report);
+    assert_eq!(p.layouts[0].layout.name.chars().count(), 200);
+    text_of(&p.layouts[0], &long);
+}
+
+/// The pages of all the layouts together make no more than the layouts an import keeps: six
+/// layouts of 45 pages make 200, the 25 pages past them and the layout with none left said.
+#[test]
+fn pages_past_the_layouts_an_import_makes_are_said() {
+    let pages: String = (0..45).map(|i| format!(r#"<LayoutItem type="65638" position="0,{},mm" size="210,297,mm"/>"#, i * 307)).collect();
+    let layouts: String = (0..6).map(|i| format!(r#"<Layout name="L{i}"><PageCollection>{pages}</PageCollection></Layout>"#)).collect();
+    let mut report = Report::default();
+    let p = read(&format!("<qgis><Layouts>{layouts}</Layouts></qgis>"), &mut report);
+    assert_eq!(p.layouts.len(), layout::MAX_LAYOUTS);
+    assert!(said(&report, "pages past the 200 layouts an import makes (a page a layout) (25)"), "{:?}", report.notes);
+    assert!(said(&report, "its print layouts past the 200 layouts an import makes (a page a layout) (1)"), "{:?}", report.notes);
+}
+
+/// The project's title written out on pages without a map stops at what an import writes out of
+/// it (4 MiB): the labels past it are left without it, said, and the text kept stays within it.
+#[test]
+fn written_out_titles_are_bounded_over_the_import() {
+    let title = "T".repeat(5000);
+    let labels: String =
+        (0..500).map(|_| r#"<LayoutItem type="65641" labelText="[% @project_title %]" position="1,1,mm" size="5,5,mm"/>"#).collect();
+    let layouts: String = (0..2).map(|i| format!(r#"<Layout name="L{i}">{labels}</Layout>"#)).collect();
+    let mut report = Report::default();
+    let p = read(&format!("<qgis><title>{title}</title><Layouts>{layouts}</Layouts></qgis>"), &mut report);
+    let kept: usize = p
+        .layouts
+        .iter()
+        .flat_map(|l| &l.layout.elements)
+        .map(|e| if let ElementKind::Text { text, .. } = &e.kind { text.len() } else { 0 })
+        .sum();
+    assert!(kept <= 4 << 20, "{kept}");
+    // 838 labels of 5,000 bytes fit in 4 MiB; the other 162 are left without it.
+    assert!(said(&report, "past the 4 MiB of it an import writes out, left without it (162)"), "{:?}", report.notes);
+}
+
+/// A polygon cut at 200 vertices is left open, so a full layout counts the 199 edges it would
+/// draw; an ordinary unclosed ring counts its closing edge.
+#[test]
+fn a_full_layout_counts_the_edges_a_polygon_would_draw() {
+    let full: String =
+        (0..500).map(|i| format!(r#"<LayoutItem type="65641" labelText="L{i}" zValue="1" position="1,1,mm" size="5,5,mm"/>"#)).collect();
+    for (n, edges) in [(201, 199), (4, 4)] {
+        let nodes: String = (0..n).map(|i| format!(r#"<node x="{}" y="{}"/>"#, i, i % 2)).collect();
+        let polygon =
+            format!(r#"<LayoutItem type="65644" zValue="2" position="1,1,mm" size="10,1,mm"><nodes>{nodes}</nodes></LayoutItem>"#);
+        let mut report = Report::default();
+        read(&format!(r#"<qgis><Layouts><Layout name="F">{full}{polygon}</Layout></Layouts></qgis>"#), &mut report);
+        assert!(said(&report, &format!("elements past the 500 a layout keeps ({edges})")), "{n}: {:?}", report.notes);
+    }
+}
+
+/// A line's arrowheads go on its first and last edges drawn, past a repeated vertex at either end.
+#[test]
+fn arrowheads_go_on_the_edges_drawn() {
+    let qgs = r#"<qgis><Layouts><Layout name="A"><LayoutItem type="65645" startMarkerMode="1" markerMode="1" position="1,1,mm" size="10,1,mm"><nodes><node x="0" y="0"/><node x="0" y="0"/><node x="10" y="0"/><node x="10" y="0"/></nodes></LayoutItem></Layout></Layouts></qgis>"#;
+    let mut report = Report::default();
+    let p = read(qgs, &mut report);
+    let heads: Vec<LineHead> = p.layouts[0]
+        .layout
+        .elements
+        .iter()
+        .filter_map(|e| if let ElementKind::Line { head, .. } = e.kind { Some(head) } else { None })
+        .collect();
+    assert_eq!(heads, vec![LineHead::Both]);
+}
+
+/// A picture fitted at a corner of its box (QGIS's zoom mode) is drawn centred, said; one fitted
+/// at its centre is not.
+#[test]
+fn a_pictures_anchor_is_said() {
+    for (anchor, noted) in [("0", true), ("4", false)] {
+        let qgs = format!(
+            r#"<qgis><Layouts><Layout name="P"><LayoutItem type="65640" file="logo.png" resizeMode="0" anchorPoint="{anchor}" position="1,1,mm" size="40,40,mm"/></Layout></Layouts></qgis>"#
+        );
+        let mut report = Report::default();
+        read(&qgs, &mut report);
+        assert_eq!(
+            said(&report, "pictures fitted at a corner or side of their box, drawn centred in it (1)"),
+            noted,
+            "{anchor}: {:?}",
+            report.notes
+        );
+    }
 }
 
 /// An item is on the page QGIS saves it on (`positionOnPage`), or, without it, the one its top
@@ -757,10 +889,18 @@ fn a_written_out_title_is_cut_after_it_is_written() {
 fn a_label_read_short_is_said_cut() {
     let page = r#"<PageCollection><LayoutItem type="65638" position="0,0,mm" size="210,297,mm"/></PageCollection>"#;
     let label = format!("{} Footer", "[% @project_title %]".repeat(4500));
-    let qgs = format!(
-        r#"<qgis><title>T</title><Layouts><Layout name="L">{page}<LayoutItem type="65641" labelText="{label}" position="1,1,mm" size="50,10,mm"/></Layout></Layouts></qgis>"#
-    );
+    let qgs = |title: &str| {
+        format!(
+            r#"<qgis><title>{title}</title><Layouts><Layout name="L">{page}<LayoutItem type="65641" labelText="{label}" position="1,1,mm" size="50,10,mm"/></Layout></Layouts></qgis>"#
+        )
+    };
+    // Its titles written out fit: read whole, the footer kept.
     let mut report = Report::default();
-    read(&qgs, &mut report);
+    let p = read(&qgs("T"), &mut report);
+    text_of(&p.layouts[0], &format!("{} Footer", "T".repeat(4500)));
+    assert!(!said(&report, "labels longer than"), "{:?}", report.notes);
+    // They don't: cut, said.
+    let mut report = Report::default();
+    read(&qgs("TT"), &mut report);
     assert!(said(&report, "labels longer than 5000 characters, cut there (1)"), "{:?}", report.notes);
 }

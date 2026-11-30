@@ -437,9 +437,11 @@ map), or in RustGIS's format, noted (`now()` as `{date} {time}`, `@map_scale` as
 `@project_crs` as `{crs}`, the map's coordinate system by its name, nothing on a page without a
 map); braces in a label's own words become parentheses, noted, so they don't print as tokens;
 older QGIS 3 labels keep their font and colour too; a page keeps its paper's colour; pictures from
-their files; rectangles and ellipses with their fill, outline and rounded corners; and lines and
-polygons as straight lines along their edges, with arrowheads. Labels' and pictures' backgrounds
-and frames, a map's frame, hidden items and locked ones carry over. What a layout can't hold is
+their PNG or JPEG files, or kept in the project as written (a picture kept inside a `.qgz`
+isn't read, noted: save it as a file beside the project and point the item at it); rectangles
+and ellipses with their fill, outline and rounded corners; and lines and polygons as straight
+lines along their edges, with arrowheads. Labels' and pictures' backgrounds and frames, a map's
+frame, hidden items and locked ones carry over. What a layout can't hold is
 noted: scale bars, legends, north arrows, tables, HTML and other items, map grids, overviews and
 the atlas, SVG pictures, groups (their items kept on their own), turned maps, shapes and pictures
 (drawn upright), stretched or clipped pictures, a polygon's fill, a map's background colour, label

@@ -32,6 +32,9 @@ const MAX_ELEMENT_NAME: usize = 100;
 const MAX_SIDE: f64 = 5000.0;
 /// The most vertices of a line or polygon item read, each edge a line.
 const MAX_NODES: usize = 200;
+/// The most of the project's title written out into labels over an import, in bytes: past it, a
+/// label on a page without a map is left without it, said.
+const MAX_TITLE_TEXT: usize = 4 << 20;
 
 /// A QGIS layout's page, as a RustGIS layout, with what the engine finishes: its map frames'
 /// places and its pictures' images.
@@ -131,6 +134,18 @@ pub(super) struct Tally {
     /// Labels' own text, layout names and titles written into labels with their braces as
     /// parentheses.
     braces: usize,
+    /// Pages past the [`MAX_LAYOUTS`] layouts an import makes, and QGIS layouts with none left.
+    pages_past: usize,
+    layouts_past: usize,
+    /// The bytes of the project's title written out into labels, and the labels left without it
+    /// past [`MAX_TITLE_TEXT`].
+    title_bytes: usize,
+    titles_left: usize,
+    /// The length of the project's title as a label writes it, in bytes: what reading a label's
+    /// expressions counts for each of its title's on a page without a map.
+    pub(super) title_len: usize,
+    /// Pictures fitted in their box anchored at a corner or side, drawn centred.
+    picture_anchors: usize,
 }
 
 /// `text` written into a label as it reads: its braces as parentheses, as a brace starts one of
@@ -152,18 +167,27 @@ pub fn read_layouts(root: Node, dir: &str, title: &str, report: &mut Report) -> 
     // A label holds no more than its text's characters of it (one that holds it cut is said).
     let cut = title.chars().nth(MAX_TEXT).is_some();
     let title = Title { text: as_written(&title.chars().take(MAX_TEXT).collect::<String>()), cut, braced: title.contains(['{', '}']) };
+    tally.title_len = title.text.len();
     let mut out = Vec::new();
     let mut names = Vec::new();
     let all: Vec<Node> = list.children().filter(|c| c.has_tag_name("Layout")).collect();
     for layout in all.iter().take(MAX_LAYOUTS) {
-        let read = read_layout(*layout, dir, &title, &mut tally);
+        // An import makes no more layouts than it keeps: a page a layout, counted over them all.
+        let room = MAX_LAYOUTS.saturating_sub(out.len());
+        if room == 0 {
+            tally.layouts_past += 1;
+            continue;
+        }
+        let read = read_layout(*layout, dir, &title, room, &mut tally);
         if read.len() > 1 {
             names.push(read.first().map(|l| l.layout.name.clone()).unwrap_or_default());
         }
         out.extend(read);
     }
-    if all.len() > MAX_LAYOUTS {
-        report.skipped("", format!("its print layouts past the first {MAX_LAYOUTS} ({})", all.len() - MAX_LAYOUTS));
+    // Those read for no room and those not read, together.
+    let past = tally.layouts_past + all.len().saturating_sub(MAX_LAYOUTS);
+    if past > 0 {
+        report.skipped("", format!("its print layouts past the {MAX_LAYOUTS} layouts an import makes (a page a layout) ({past})"));
     }
     if !names.is_empty() {
         let refs: Vec<&str> = names.iter().map(String::as_str).collect();
@@ -182,8 +206,8 @@ struct Title {
 }
 
 /// A layout's pages, each as a layout of its own: the first under the layout's name, the others
-/// numbered (`Plan (page 2)`).
-fn read_layout(node: Node, dir: &str, title: &Title, tally: &mut Tally) -> Vec<ProjectLayout> {
+/// numbered by their place among the QGIS layout's pages (`Plan (page 2)`); no more than `room`.
+fn read_layout(node: Node, dir: &str, title: &Title, room: usize, tally: &mut Tally) -> Vec<ProjectLayout> {
     let given = node.attribute("name").map(str::trim).filter(|n| !n.is_empty()).unwrap_or("Layout");
     tally.cut_names += usize::from(given.chars().nth(MAX_LAYOUT_NAME).is_some());
     let name: String = given.chars().take(MAX_LAYOUT_NAME).collect();
@@ -212,24 +236,30 @@ fn read_layout(node: Node, dir: &str, title: &Title, tally: &mut Tally) -> Vec<P
                 .collect()
         })
         .unwrap_or_default();
-    if pages.is_empty() {
-        // A layout with no page QGIS can read: A4 portrait, as QGIS starts one, said.
-        tally.no_pages += 1;
-        pages.push(Slot { top: Some(0.0), page: Some(Page { top: 0.0, w: 210.0, h: 297.0 }), paper, layout: None });
-    }
     tally.pages_left += pages.iter().filter(|s| s.page.is_none()).count();
+    if pages.iter().all(|s| s.page.is_none()) {
+        // A layout with no page QGIS can read: A4 portrait, as QGIS starts one, said (the pages
+        // that don't read counted above).
+        tally.no_pages += 1;
+        pages = vec![Slot { top: Some(0.0), page: Some(Page { top: 0.0, w: 210.0, h: 297.0 }), paper, layout: None }];
+    }
     if child(node, "Atlas").is_some_and(|a| a.attribute("enabled") == Some("1")) {
         tally.atlases += 1;
     }
     let mut layouts: Vec<ProjectLayout> = Vec::new();
-    for slot in &mut pages {
+    for (i, slot) in pages.iter_mut().enumerate() {
         let Some(p) = &slot.page else { continue };
         let n = layouts.len();
+        if n >= room {
+            // Its items are counted with the pages left out.
+            tally.pages_past += 1;
+            continue;
+        }
         let name = if n == 0 {
             name.clone()
         } else {
-            // Room for the page's number in a name's characters.
-            let page = format!(" (page {})", n + 1);
+            // Room for the page's number (its place among the QGIS layout's) in a name's characters.
+            let page = format!(" (page {})", i + 1);
             let room = MAX_LAYOUT_NAME.saturating_sub(page.chars().count());
             tally.cut_names += usize::from(name.chars().nth(room).is_some());
             format!("{}{page}", name.chars().take(room).collect::<String>().trim_end())
@@ -254,7 +284,8 @@ fn read_layout(node: Node, dir: &str, title: &Title, tally: &mut Tally) -> Vec<P
         .filter(|c| c.has_tag_name("LayoutMultiFrame"))
         .filter_map(|m| Some((m.attribute("uuid")?, m.attribute("type")?)))
         .collect();
-    let pages = Pages::new(pages, entries.max(1), name);
+    // `@layout_name` prints the QGIS layout's name as far as a text holds, not the layout's.
+    let pages = Pages::new(pages, entries.max(1), given.chars().take(MAX_TEXT).collect());
     tally.titled.clear();
     for (_, _, item) in items {
         read_item(item, &pages, &mut layouts, &multiframes, dir, dpi, tally);
@@ -270,6 +301,16 @@ fn read_layout(node: Node, dir: &str, title: &Title, tally: &mut Tally) -> Vec<P
         let Some(e) = l.layout.element_mut(element) else { continue };
         let ElementKind::Text { text, .. } = &mut e.kind else { continue };
         tally.project_title = tally.project_title.saturating_sub(n);
+        // The title's bytes this label writes out (no more than a text holds).
+        let cost = n.saturating_mul(title.text.len()).min(4 * MAX_TEXT);
+        if tally.title_bytes.saturating_add(cost) > MAX_TITLE_TEXT {
+            // Past what an import writes out of it: the label without its title, said.
+            tally.titles_left += 1;
+            let kept = whole.replace("{map}", "");
+            tally.cut_texts += usize::from(stopped || kept.chars().nth(MAX_TEXT).is_some());
+            *text = kept.chars().take(MAX_TEXT).collect();
+            continue;
+        }
         tally.braces += usize::from(title.braced);
         // Written out no further than a text holds.
         let mut parts = whole.split("{map}");
@@ -283,6 +324,7 @@ fn read_layout(node: Node, dir: &str, title: &Title, tally: &mut Tally) -> Vec<P
         }
         tally.cut_texts += usize::from(stopped || title.cut || titled.chars().nth(MAX_TEXT).is_some());
         *text = titled.chars().take(MAX_TEXT).collect();
+        tally.title_bytes += cost;
     }
     layouts
 }
@@ -476,12 +518,7 @@ fn read_item(
             return;
         }
     }
-    if item.attribute("position").is_some_and(|p| p.ends_with(",px")) {
-        tally.pixels += 1;
-    }
     let Some(place) = placed(item, pages, dpi, tally) else { return };
-    // A layout's elements are at most 5 m a side: a larger one is cut to it.
-    tally.oversized += usize::from(place.w > MAX_SIDE || place.h > MAX_SIDE);
     let Some(target) = layouts.get_mut(place.page) else {
         tally.unplaced += 1;
         return;
@@ -513,6 +550,9 @@ fn read_item(
     // Counted for what came in.
     let added = target.layout.elements.len() > first;
     tally.cut_names += usize::from(added && id_cut);
+    tally.pixels += usize::from(added && item.attribute("position").is_some_and(|p| p.ends_with(",px")));
+    // A layout's elements are at most 5 m a side: a larger one is cut to it.
+    tally.oversized += usize::from(added && (place.w > MAX_SIDE || place.h > MAX_SIDE));
     tally.blended += usize::from(added && blended);
     tally.data_defined += usize::from(added && data_defined);
     tally.translucent += usize::from(added && opacity < 1.0 && matches!(kind, MAP | PICTURE));
@@ -528,13 +568,17 @@ fn read_item(
 /// The elements `item` comes in as (a line one an edge, a label with a background two), counted
 /// when a full layout leaves it out.
 fn elements_needed(item: Node, kind: &str) -> usize {
-    let nodes = || child(item, "nodes").map_or(0, |n| n.children().filter(|c| c.has_tag_name("node")).count().min(MAX_NODES));
     match kind {
-        POLYLINE => nodes().saturating_sub(1).max(1),
-        POLYGON => nodes().max(1),
+        // The edges `line_item` would draw: of the vertices it reads, closed as it closes them.
+        POLYLINE | POLYGON => {
+            let (points, _) = outline(item, kind);
+            points.windows(2).filter(|w| drawn(w[0], w[1])).count().max(1)
+        }
         SHAPE if item.attribute("shapeType") == Some("2") => 3,
         LABEL => {
-            let boxed = item.attribute("background") == Some("true") || item.attribute("frame") == Some("true");
+            // As `backdrop` reads it: a background or frame with its colour.
+            let boxed = (item.attribute("background") == Some("true") && child(item, "BackgroundColor").and_then(rgba_of).is_some())
+                || (item.attribute("frame") == Some("true") && child(item, "FrameColor").and_then(rgba_of).is_some());
             1 + usize::from(boxed && num(item, "itemRotation").is_none_or(|r| r.rem_euclid(360.0) == 0.0))
         }
         _ => 1,
@@ -643,6 +687,15 @@ fn label_item(
     target: &mut ProjectLayout,
     tally: &mut Tally,
 ) {
+    // Both or neither: the text with the rectangle under it. Decided first, so a label left out
+    // counts for nothing else.
+    let backdrop = backdrop(item, true, place.dpi, &fade);
+    let turned = place.turn.rem_euclid(360.0) != 0.0;
+    let needs = 1 + usize::from(backdrop.is_some() && !turned);
+    if target.layout.elements.len() + needs > MAX_ELEMENTS {
+        tally.over += needs;
+        return;
+    }
     let raw = item.attribute("labelText").unwrap_or_default();
     let html = item.attribute("htmlState") == Some("1");
     tally.html_labels += usize::from(html);
@@ -707,7 +760,6 @@ fn label_item(
         128 => TextVAlign::Middle,
         _ => TextVAlign::Top,
     };
-    let backdrop = backdrop(item, true, place.dpi, &fade);
     let kept = size.clamp(1.0, 400.0);
     let mut kind = ElementKind::text(text, kept, fade(color), bold);
     if let ElementKind::Text { italic: i, align: a, valign: v, letter_spacing, font_name, rotation, wrap, .. } = &mut kind {
@@ -726,13 +778,6 @@ fn label_item(
     let (mx, my) = (num(item, "marginX").unwrap_or(0.0).max(0.0), num(item, "marginY").unwrap_or(0.0).max(0.0));
     let (mx, my) = (mx.min(place.w / 2.0), my.min(place.h / 2.0));
     let name = name_or(id, "Text");
-    let turned = place.turn.rem_euclid(360.0) != 0.0;
-    // Both or neither: the text with the rectangle under it.
-    let needs = 1 + usize::from(backdrop.is_some() && !turned);
-    if target.layout.elements.len() + needs > MAX_ELEMENTS {
-        tally.over += needs;
-        return;
-    }
     if let Some(b) = backdrop.filter(|_| !turned) {
         let kind = ElementKind::Rectangle { fill: b.fill, outline: b.outline, width: b.width, radius: 0.0, dash: None };
         target.layout.add(format!("{name} background"), (place.x, place.y, place.w, place.h), kind);
@@ -786,10 +831,13 @@ pub(super) fn tokens(text: &str, tally: &mut Tally, (page, pages): (usize, usize
     let mut out = String::with_capacity(text.len());
     let mut rest = text;
     let name = as_written(layout);
+    // Its titles (`{map}`), as many bytes as the title a page without a map writes for each.
+    let mut titles = 0usize;
     while let Some(open) = rest.find("[%") {
-        // Past what a text holds (its characters at most 4 bytes): it is cut there anyway, and
-        // said (a title written out later may be shorter than its token).
-        if out.len() > 4 * MAX_TEXT {
+        // Past what a text holds (its characters at most 4 bytes) on a page with a map and on one
+        // without (its titles written out): it is cut there anyway, and said.
+        let written_out = out.len().saturating_sub(5 * titles).saturating_add(titles.saturating_mul(tally.title_len));
+        if out.len().min(written_out) > 4 * MAX_TEXT {
             tally.stopped = true;
             return out;
         }
@@ -823,6 +871,7 @@ pub(super) fn tokens(text: &str, tally: &mut Tally, (page, pages): (usize, usize
             "@project_title" => {
                 // The map an import makes is named for the project's title.
                 tally.project_title += 1;
+                titles += 1;
                 Some("{map}")
             }
             "now()" => {
@@ -892,7 +941,7 @@ fn picture_item(
         Err(why) => {
             tally.bad_pictures += 1;
             if tally.bad_picture.len() < 8 {
-                tally.bad_picture.push(format!("{}: {why}", file.chars().take(80).collect::<String>()));
+                tally.bad_picture.push(format!("{}: {why}", picture_named(file)));
             }
             return;
         }
@@ -906,8 +955,13 @@ fn picture_item(
     }
     // Resize modes: zoom 0 and zoom-and-resize-frame 3 fit it keeping its aspect, as RustGIS
     // draws a picture; stretch 1, clip 2 and frame-to-image-size 4 don't.
-    if num(item, "resizeMode").is_some_and(|m| m == 1.0 || m == 2.0 || m == 4.0) {
+    let mode = num(item, "resizeMode").unwrap_or(0.0);
+    if mode == 1.0 || mode == 2.0 || mode == 4.0 {
         tally.picture_fits += 1;
+    } else if mode == 0.0 && num(item, "anchorPoint").is_some_and(|a| a != 4.0) {
+        // Zoom fits it keeping its aspect at its anchor (QGIS's default the top left); RustGIS
+        // centres it, which moves one whose aspect isn't its box's.
+        tally.picture_anchors += 1;
     }
     let element = target.layout.add(
         name_or(id, "Picture"),
@@ -918,6 +972,21 @@ fn picture_item(
         e.background = backdrop(item, true, place.dpi, &fade);
     }
     target.pictures.push(LayoutPicture { element, source });
+}
+
+/// A picture's file as a note names it: its file name, cut to 80 characters; never a web or
+/// `file:` address, nor where an attachment or a folder is, which may hold a login or a user's name.
+fn picture_named(file: &str) -> String {
+    let file = file.trim();
+    let attachment = file.get(..11).is_some_and(|p| p.eq_ignore_ascii_case("attachment:"));
+    let host = file.starts_with("//") || file.starts_with("\\\\");
+    if !attachment && (file.contains("://") || host || file.get(..5).is_some_and(|p| p.eq_ignore_ascii_case("file:"))) {
+        return "an address".to_string();
+    }
+    // Its name, without a query or fragment (which may hold a key).
+    let file = file.split(['?', '#']).next().unwrap_or_default();
+    let name = file.rsplit(['/', '\\', ':']).next().unwrap_or(file);
+    name.chars().take(80).collect()
 }
 
 /// A fill symbol's fill, outline and outline width (points), and its outline's dash.
@@ -966,15 +1035,9 @@ fn line_item(
     target: &mut ProjectLayout,
     tally: &mut Tally,
 ) {
-    let all = child(item, "nodes").map_or(0, |n| n.children().filter(|c| c.has_tag_name("node")).count());
-    let cut = all > MAX_NODES;
+    let (points, cut) = outline(item, kind);
     tally.cut_lines += usize::from(cut);
-    let nodes: Vec<(f64, f64)> = child(item, "nodes")
-        .map(|n| {
-            n.children().filter(|c| c.has_tag_name("node")).filter_map(|c| Some((num(c, "x")?, num(c, "y")?))).take(MAX_NODES).collect()
-        })
-        .unwrap_or_default();
-    if nodes.len() < 2 {
+    if points.len() < 2 {
         tally.unplaced += 1;
         return;
     }
@@ -994,15 +1057,6 @@ fn line_item(
         }
         (outline, width, dash)
     };
-    let mut points = nodes;
-    // A polygon cut short isn't closed: its last edge would cross it.
-    if kind == POLYGON
-        && !cut
-        && let Some(first) = points.first().copied()
-        && points.last() != Some(&first)
-    {
-        points.push(first);
-    }
     tally.joined_lines += usize::from(points.len() > 2);
     // Arrowheads (QGIS's marker modes: 1 an arrowhead; 2 an SVG, drawn as one).
     let heads = (
@@ -1012,8 +1066,34 @@ fn line_item(
     edges(&points, place, id, color, width, dash, heads, target, tally);
 }
 
+/// A line or polygon item's vertices (in its own box), the first [`MAX_NODES`] that read, a polygon
+/// closed unless cut short (its last edge would cross it); and whether it was cut.
+fn outline(item: Node, kind: &str) -> (Vec<(f64, f64)>, bool) {
+    let all = child(item, "nodes").map_or(0, |n| n.children().filter(|c| c.has_tag_name("node")).count());
+    let cut = all > MAX_NODES;
+    let mut points: Vec<(f64, f64)> = child(item, "nodes")
+        .map(|n| {
+            n.children().filter(|c| c.has_tag_name("node")).filter_map(|c| Some((num(c, "x")?, num(c, "y")?))).take(MAX_NODES).collect()
+        })
+        .unwrap_or_default();
+    if kind == POLYGON
+        && !cut
+        && points.len() >= 2
+        && let Some(first) = points.first().copied()
+        && points.last() != Some(&first)
+    {
+        points.push(first);
+    }
+    (points, cut)
+}
+
+/// Whether the edge from `a` to `b` (in an item's own box) is drawn: not of no length.
+fn drawn(a: (f64, f64), b: (f64, f64)) -> bool {
+    (b.0 - a.0).abs() >= 1e-9 || (b.1 - a.1).abs() >= 1e-9
+}
+
 /// Straight lines along `points` (in the item's own box), turned with it, the start's head on
-/// the first and the end's on the last.
+/// the first edge drawn and the end's on the last.
 #[expect(clippy::too_many_arguments, reason = "one edge's look, place and heads, and where it goes")]
 fn edges(
     points: &[(f64, f64)],
@@ -1027,19 +1107,21 @@ fn edges(
     tally: &mut Tally,
 ) {
     let name = name_or(id, "Line");
-    let segments = points.len().saturating_sub(1);
+    // The heads go on the first and last edges drawn (an edge of no length isn't).
+    let first = points.windows(2).position(|w| drawn(w[0], w[1]));
+    let last = points.windows(2).rposition(|w| drawn(w[0], w[1]));
     for (i, pair) in points.windows(2).enumerate() {
         if target.layout.elements.len() >= MAX_ELEMENTS {
-            // This edge and those after it.
-            tally.over += segments - i;
+            // This edge and those after it that would be drawn.
+            tally.over += points.windows(2).skip(i).filter(|w| drawn(w[0], w[1])).count();
             return;
         }
         let [(u0, v0), (u1, v1)] = pair else { continue };
-        let ((x0, y0), (x1, y1)) = (place.at(*u0, *v0), place.at(*u1, *v1));
-        let (dx, dy) = (x1 - x0, y1 - y0);
-        if dx.abs() < 1e-9 && dy.abs() < 1e-9 {
+        if !drawn((*u0, *v0), (*u1, *v1)) {
             continue;
         }
+        let ((x0, y0), (x1, y1)) = (place.at(*u0, *v0), place.at(*u1, *v1));
+        let (dx, dy) = (x1 - x0, y1 - y0);
         let flat = dy.abs() < 1e-6 * dx.abs().max(1.0) || dy.abs() < 1e-3;
         let upright = dx.abs() < 1e-3;
         // The line's own way across its box, and whether this edge runs against it.
@@ -1052,7 +1134,7 @@ fn edges(
         } else {
             (LineDir::Rising, dx < 0.0)
         };
-        let (start, end) = (start_head && i == 0, end_head && i + 1 == segments);
+        let (start, end) = (start_head && Some(i) == first, end_head && Some(i) == last);
         let (start, end) = if against { (end, start) } else { (start, end) };
         let head = match (start, end) {
             (true, true) => LineHead::Both,
@@ -1089,6 +1171,14 @@ impl Tally {
             (self.pages_left, &format!("pages past the first {MAX_PAGES} of a layout, or whose size doesn't read")),
             (self.off_pages, "items on those pages"),
             (self.over, &format!("elements past the {MAX_ELEMENTS} a layout keeps")),
+            (self.pages_past, &format!("pages past the {MAX_LAYOUTS} layouts an import makes (a page a layout)")),
+            (
+                self.titles_left,
+                &format!(
+                    "labels showing the project's title past the {} MiB of it an import writes out, left without it",
+                    MAX_TITLE_TEXT >> 20
+                ),
+            ),
         ];
         for (n, what) in skipped {
             if n > 0 {
@@ -1114,6 +1204,7 @@ impl Tally {
             (self.turned_items, "turned maps and shapes, drawn upright"),
             (self.picture_turned, "turned pictures, drawn upright"),
             (self.picture_fits, "pictures stretched, clipped or sized to their image, drawn fitted in their box"),
+            (self.picture_anchors, "pictures fitted at a corner or side of their box, drawn centred in it"),
             (self.blended, "items' blending modes, drawn normally"),
             (self.translucent, "translucent maps and pictures, drawn opaque"),
             (self.data_defined, "items with settings set by expressions, drawn as set"),
