@@ -21,6 +21,13 @@ fn update(s: &mut Session, id: u64, mut params: Value) -> Result<Value, String> 
     s.run("layout.update", &params)
 }
 
+/// Whether the project, as saved, requires the colorbar's capability (an open layout requires
+/// one of its own).
+fn requires_labels(s: &Session) -> bool {
+    let saved = serde_json::to_value(&s.project).unwrap();
+    saved["requires"].as_array().is_some_and(|r| r.contains(&json!("layout-colorbar-labels")))
+}
+
 /// Runs `command` and expects it refused naming `said`, with nothing changed and no undo step.
 fn refused(s: &mut Session, command: &str, params: Value, said: &str) {
     let before = serde_json::to_value(&s.project).unwrap();
@@ -43,7 +50,7 @@ fn a_colorbar_without_the_new_options_saves_none_of_them() {
         }
     }
     assert!(bar(&s, id).get("ticks").is_some());
-    assert!(serde_json::to_value(&s.project).unwrap().get("requires").is_none());
+    assert!(!requires_labels(&s));
 }
 
 #[test]
@@ -121,14 +128,13 @@ fn undo_redo_duplicate_and_a_reopened_project_keep_the_options() {
     let copy = s.run("layout.duplicateElement", &json!({"element": id})).unwrap()["element"].as_u64().unwrap();
     assert_eq!(bar(&s, copy), set);
     let saved = serde_json::to_value(&s.project).unwrap();
-    let requires = saved["requires"].as_array().unwrap();
-    assert!(requires.contains(&json!("layout-colorbar-labels")), "{requires:?}");
+    assert!(requires_labels(&s), "{saved}");
     let reopened = Project::from_json(&saved.to_string()).unwrap();
     assert_eq!(serde_json::to_value(&reopened.layouts).unwrap(), saved["layouts"]);
     for id in [id, copy] {
         update(&mut s, id, json!({"textSize": null, "decimals": "auto"})).unwrap();
     }
-    assert!(serde_json::to_value(&s.project).unwrap().get("requires").is_none());
+    assert!(!requires_labels(&s));
 }
 
 #[test]
