@@ -433,7 +433,7 @@ Layouts open as tabs next to the maps; while one is open, its groups lead the Pu
   properties pick its **Style** (classic arrow, compass rose, triangle or star) and its **Fill**
   and **Outline** colours (`"style":"compass","fill":"#B91C1C"`), and the **Font** of its N, with
   its **Fallback**, chosen as a text's is (`"font":"serif"`, or an installed family's name with
-  `"fallback"`; the sans-serif by default). A scale bar's pick its
+  `"fallback"`; sans-serif by default). A scale bar's pick its
   **Style** (alternating bar, stepped line or single line), its **Units** (metres or kilometres
   to suit the scale, or kilometres, metres, miles or feet), its **Divisions** (1 to 10), each
   labelled where there is room, its **Color** (the lines, the dark divisions and the labels), its
