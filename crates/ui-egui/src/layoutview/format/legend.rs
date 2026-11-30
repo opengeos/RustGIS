@@ -1,6 +1,7 @@
 //! A legend's Format rows.
 
-use super::checklist::{Details, Pick, Row, Spec, checklist};
+use super::checklist::{Details, Mark, Pick, Row, Spec, checklist};
+use super::legend_breaks::{break_change, break_mark};
 use super::*;
 use crate::RustGisApp;
 use crate::widgets::Dragged;
@@ -178,7 +179,7 @@ pub(super) fn legend_layers(
     // The layers a legend lists: a checkbox for each vector layer of its frame's map, each raster
     // drawn by classes (#1679) and each WMS or WMTS layer with a legend, ticked when listed. Names
     // gone from the map drop out of the list as it's written back.
-    if let ElementKind::Legend { frame, exclude, layer_order, .. } = &e.kind {
+    if let ElementKind::Legend { frame, exclude, layer_order, column_breaks, columns, fit, .. } = &e.kind {
         let frame_map = layout.element(*frame).and_then(|f| match &f.kind {
             ElementKind::MapFrame { map, .. } => Some(map),
             _ => None,
@@ -216,15 +217,34 @@ pub(super) fn legend_layers(
         // With none to list, still there to reset the legend's own order or the names left out.
         if !names.is_empty() || !layer_order.is_empty() || !kept.is_empty() {
             let left_out = |n: &str| exclude.iter().any(|x| x.eq_ignore_ascii_case(n));
+            // The breaks the map still has, which a change writes back.
+            let breaks_kept: Vec<String> = column_breaks.iter().filter(|x| on_map(x)).cloned().collect();
+            let first = names.iter().position(|n| !left_out(n));
             let rows = || {
                 names
                     .iter()
-                    .map(|n| {
+                    .enumerate()
+                    .map(|(i, n)| {
                         // By the legend's own text for it, still naming its layer: to a screen reader,
                         // the keyboard and among equal texts.
                         let own = legend_text(&e.kind, n, None);
                         let text = if own.is_empty() || own == *n { n.clone() } else { format!("{own} ({n})") };
-                        Row { name: n.clone(), key: n.to_ascii_lowercase(), text, also: own, ticked: !left_out(n), movable: true }
+                        let on = column_breaks.iter().any(|b| b.eq_ignore_ascii_case(n));
+                        let mark = Mark {
+                            on,
+                            name: crate::i18n::fmt("{name} starts a column", &[("name", n.as_str())]),
+                            hover: tl!("Starts a column"),
+                            disabled: break_mark(!left_out(n), first == Some(i), on, breaks_kept.len()),
+                        };
+                        Row {
+                            name: n.clone(),
+                            key: n.to_ascii_lowercase(),
+                            text,
+                            also: own,
+                            ticked: !left_out(n),
+                            movable: true,
+                            mark: Some(mark),
+                        }
                     })
                     .collect()
             };
@@ -313,6 +333,12 @@ pub(super) fn legend_layers(
                     // Those ordered but not listed stay ordered, after these.
                     next.extend(&unlisted);
                     json!({"layerOrder": next})
+                }
+                Pick::Mark(i, on) => {
+                    let name = names.get(i).map_or("", String::as_str);
+                    // Of the breaks, only those the map has are written back.
+                    let has = |x: &str| breaks_kept.iter().any(|b| b == x);
+                    break_change(&names, column_breaks, has, (*columns, *fit), name, on)
                 }
                 Pick::Reset => json!({"exclude": [], "layerOrder": []}),
             });

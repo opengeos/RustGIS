@@ -1,6 +1,6 @@
 //! What the Format pane sends for a legend's column breaks (#3445).
 
-use rustgis_engine::map::layout::LegendFit;
+use rustgis_engine::map::layout::{LegendFit, MAX_LEGEND_COLUMNS};
 use serde_json::{Value, json};
 
 /// The `layout.update` that makes the layer `name` start a column (`on`) or stop. `drawn` are the
@@ -33,6 +33,20 @@ pub(super) fn break_change(
         }
     }
     change
+}
+
+/// Why a layer's check can't be changed, if it can't: a layer left out or the first listed starts
+/// no column of its own, and `breaks` already set can fill the columns a legend has.
+pub(super) fn break_mark(listed: bool, first: bool, on: bool, breaks: usize) -> Option<&'static str> {
+    if !listed {
+        Some(tl!("Not listed in the legend"))
+    } else if first {
+        Some(tl!("The first layer starts the first column"))
+    } else if !on && breaks + 1 >= MAX_LEGEND_COLUMNS {
+        Some(tl!("A legend has at most 6 columns"))
+    } else {
+        None
+    }
 }
 
 #[cfg(test)]
