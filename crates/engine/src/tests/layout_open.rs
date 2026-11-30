@@ -99,6 +99,15 @@ fn a_moved_open_layout_reopens_at_its_new_place() {
 }
 
 #[test]
+fn another_layout_moved_past_the_open_one_shifts_what_is_written() {
+    let mut s = two_layouts();
+    s.run("layout.move", &json!({"name": "A", "to": 1})).unwrap();
+    let text = saved(&mut s);
+    assert_eq!(written(&text), json!(0));
+    assert_eq!(opened(&text).project.layouts[0].name, "B");
+}
+
+#[test]
 fn removing_the_open_layout_leaves_none_to_reopen() {
     let mut s = two_layouts();
     s.run("layout.remove", &json!({"name": "B"})).unwrap();
