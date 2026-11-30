@@ -3651,7 +3651,16 @@ fn vectors_and_index_rows_by_address_keep_to_the_files_system() {
     let far = Extent::new(10.0, 10.0, 40.0, 30.0);
     assert!(vectors_url_blocking(mercator, far, "embedding".into(), (100, 10_000)).unwrap().points.is_empty());
     let refused = query_url_blocking(mercator, vec![], Request { extent: Some(near), limit: 10, own: None }).unwrap_err().to_string();
-    assert!(refused.contains("not longitude/latitude"), "{refused}");
+    assert!(refused.contains("not WGS 84 longitude/latitude"), "{refused}");
+    for (name, more, why) in [
+        ("nad27", r#"{"id":{"authority":"OGC","code":"CRS27"}}"#, "not WGS 84"),
+        ("zm", r#"{"id":{"authority":"EPSG","code":4326}},"bbox":[0,0,0,1,1,1]"#, "Z"),
+    ] {
+        let url = format!("https://test.example/{name}.parquet");
+        remote::testing::serve(&url, write_index_and_vectors(&geo(more), None));
+        let refused = query_url_blocking(&url, vec![], Request { extent: Some(far), limit: 10, own: None }).unwrap_err().to_string();
+        assert!(refused.contains(why), "{refused}");
+    }
     let dated = "https://test.example/dated.parquet";
     remote::testing::serve(dated, write_index_and_vectors(&geo(r#"{"id":{"authority":"EPSG","code":4326}},"epoch":2021.5"#), None));
     let refused = query_url_blocking(dated, vec![], Request { extent: Some(far), limit: 10, own: None }).unwrap_err().to_string();
@@ -3664,7 +3673,10 @@ fn vectors_and_index_rows_by_address_keep_to_the_files_system() {
     remote::testing::serve(geography, write_index_and_vectors("{}", native("OGC:CRS84")));
     assert_eq!(vectors_url_blocking(geography, far, "embedding".into(), (100, 10_000)).unwrap().points.len(), in_box(&far));
     let native_mercator = "https://test.example/native-mercator.parquet";
-    remote::testing::serve(native_mercator, write_index_and_vectors("{}", native("EPSG:3857")));
+    remote::testing::serve(
+        native_mercator,
+        write_index_and_vectors("{}", Some(::parquet::basic::LogicalType::geometry(Some("EPSG:3857".into())))),
+    );
     assert_eq!(vectors_url_blocking(native_mercator, near, "embedding".into(), (100, 10_000)).unwrap().points.len(), points().len());
     let refused = vectors_url_blocking(unknown, far, "embedding".into(), (100, 10_000)).err().unwrap().to_string();
     assert!(refused.contains("coordinate system is unknown"), "{refused}");

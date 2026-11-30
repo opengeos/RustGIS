@@ -223,12 +223,13 @@ impl ParquetSource {
     /// gives no notices: something its geometry column declares isn't kept or is only assumed, or
     /// its system is another one.
     pub(super) fn refusal(&self) -> Option<String> {
-        let assumed = self.info.notes.iter().filter(|n| n.loss == Some(crate::loss::LossCode::AssumedCrs));
-        if let Some(note) = self.info.notes.iter().take(self.declared_notes).chain(assumed).next() {
+        use crate::loss::LossCode::{AssumedCrs, DroppedZm};
+        let lost = self.info.notes.iter().filter(|n| matches!(n.loss, Some(AssumedCrs | DroppedZm)));
+        if let Some(note) = self.info.notes.iter().take(self.declared_notes).chain(lost).next() {
             return Some(note.as_str().to_string());
         }
-        let projected = self.reproject.t.is_some() && !self.reproject.crs.is_geographic();
-        projected.then(|| format!("its coordinates are in {}, not longitude/latitude", self.reproject.label()))
+        let other = self.reproject.t.is_some();
+        other.then(|| format!("its coordinates are in {}, not WGS 84 longitude/latitude", self.reproject.label()))
     }
 
     /// Reads take every row group an extent meets (a catalog's index, whose matches are all

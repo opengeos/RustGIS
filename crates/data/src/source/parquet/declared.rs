@@ -164,16 +164,16 @@ impl Column {
             let from_geo = native.usable().is_none() && (only_named || geo.usable().is_some());
             return if from_geo { geo } else { native };
         }
-        // A definition without a code can't be told to differ from a code RustGIS doesn't know.
-        if only_named && native.usable().is_none() && geo.identity() == Identity::None {
-            return geo;
-        }
         if matches!((&native, &geo), (Said::Unresolved(_), Said::System(_))) {
             self.notes.push(format!(
                 "its geometry column's type gives the coordinate system {}, which RustGIS can't read, and its 'geo' metadata {}: the metadata's is used",
                 native.name(),
                 geo.name()
             ));
+            return geo;
+        }
+        // A definition without a code can't be told to differ from a code RustGIS doesn't know.
+        if only_named && native.usable().is_none() && geo.identity() == Identity::None {
             return geo;
         }
         self.notes.push(format!(
@@ -679,6 +679,10 @@ mod tests {
         let s = open(&[("geometry", geometry(Some("projjson:missing")))], UTM, &[geo("2.0.0", json!({"crs": utm16()}))]);
         assert_eq!(s.coord_crs(), Crs::from_epsg(26916).unwrap());
         assert!(notes(&s).len() == 1 && notes(&s)[0].1.contains("the metadata's is used"), "{:?}", notes(&s));
+        // So does one whose definition has no code, which is then assumed.
+        let s = open(&[("geometry", geometry(Some("projjson:missing")))], DEGREES, &[geo("2.0.0", json!({"crs": no_code}))]);
+        let all = notes(&s);
+        assert!(all.len() == 2 && all[0].1.contains("the metadata's is used") && all[1].0 == Some(LossCode::AssumedCrs), "{all:?}");
         // One that names another system, though RustGIS can't use it, doesn't.
         for crs in ["IGNF:ATI", "EPSG:4979999"] {
             let s = open(&[("geometry", geometry(Some(crs)))], DEGREES, &[geo("2.0.0", json!({"crs": utm16()}))]);
