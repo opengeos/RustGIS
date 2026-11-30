@@ -164,6 +164,22 @@ fn a_frame_with_no_outline_has_no_number() {
     assert!(written_from(&l, [globe, Map::new("Over")], &COLORS).is_empty());
 }
 
+/// On a shaped overview a middle inside its box but outside its shape is off the overview: no
+/// number, whole or cut.
+#[test]
+fn an_outline_centred_off_a_shaped_overview_has_no_number() {
+    // In the box's top right corner of the triangle and the ellipse, and just past the circle.
+    let triangle = FrameShape::Polygon(vec![(0.5, 0.0), (1.0, 1.0), (0.0, 1.0)]);
+    for (shape, off) in [(FrameShape::Circle, (55.0, 0.0)), (FrameShape::Ellipse, (55.0, 41.0)), (triangle, (55.0, 30.0))] {
+        let mut l = page(&[(0.0, 0.0), off], true, &COLORS);
+        assert_eq!(written(&l, Map::new("Over"), &COLORS).len(), 2, "{shape:?}: both are inside the box");
+        if let Some(ElementKind::MapFrame { shape: of_frame, .. }) = l.elements.last_mut().map(|e| &mut e.kind) {
+            *of_frame = shape.clone();
+        }
+        assert_eq!(said(&written(&l, Map::new("Over"), &COLORS)), [("1", COLORS[0])], "{shape:?}");
+    }
+}
+
 /// A globe frame is drawn as pixels, so its number is found as what numbering changes.
 #[test]
 fn a_globe_overview_numbers_the_outline_where_the_globe_shows_it() {

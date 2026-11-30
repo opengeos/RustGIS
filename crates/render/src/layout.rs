@@ -491,30 +491,41 @@ fn draw_page(
                         }
                     }
                 }
-                // Their numbers (#3394), over every outline so none crosses one: each in its
-                // outline's colour, where its middle is on this frame. A clear colour
-                // draws none, as it draws no outline, rather than a halo alone.
-                let (cw, ch) = (frame_pm.width() as f32, frame_pm.height() as f32);
-                let size = EXTENT_NUMBER_SIZE * 1.33 * fppp as f32;
-                for (n, color, (nx, ny)) in numbers {
-                    if color.a() > 0 && (0.0..=cw).contains(&nx) && (0.0..=ch).contains(&ny) {
-                        text::text_at(&mut frame_pm, &n.to_string(), nx, ny, size, color, true, text::Align::Center, true);
-                    }
-                }
                 // Whole pixels, so the clipped image and its outline line up.
                 let (x0, y0) = (x.round(), y.round());
                 let r = Rect::from_xywh(x0, y0, ew.max(1.0), eh.max(1.0)).unwrap_or(r);
                 let path = shape_path(shape, r);
                 let up = (ppp / fppp) as f32;
-                // Shaped frames are clipped by a mask of the frame's own size.
-                if !matches!(shape, FrameShape::Rectangle)
-                    && !frame_pm.is_recording()
+                // A shaped frame's mask, of the frame's own size: it cuts a frame drawn as pixels,
+                // and says which numbers are on the frame.
+                let mask = if !matches!(shape, FrameShape::Rectangle)
+                    && (!frame_pm.is_recording() || !numbers.is_empty())
                     && let Some(p) =
                         path.as_ref().and_then(|p| p.clone().transform(Transform::from_translate(-x0, -y0).post_scale(1.0 / up, 1.0 / up)))
                     && let Some(mut m) = Mask::new(frame_pm.width(), frame_pm.height())
                 {
                     m.fill_path(&p, FillRule::Winding, true, Transform::identity());
-                    frame_pm.pixels().apply_mask(&m);
+                    Some(m)
+                } else {
+                    None
+                };
+                // Their numbers (#3394), over every outline so none crosses one: each in its
+                // outline's colour, where its middle is on this frame, inside its shape. A clear
+                // colour draws none, as it draws no outline, rather than a halo alone.
+                let (cw, ch) = (frame_pm.width(), frame_pm.height());
+                let size = EXTENT_NUMBER_SIZE * 1.33 * fppp as f32;
+                for (n, color, (nx, ny)) in numbers {
+                    let in_box = (0.0..cw as f32).contains(&nx) && (0.0..ch as f32).contains(&ny);
+                    let in_shape =
+                        mask.as_ref().is_none_or(|m| m.data().get(ny as usize * cw as usize + nx as usize).is_some_and(|&a| a >= 128));
+                    if color.a() > 0 && in_box && in_shape {
+                        text::text_at(&mut frame_pm, &n.to_string(), nx, ny, size, color, true, text::Align::Center, true);
+                    }
+                }
+                if !frame_pm.is_recording()
+                    && let Some(m) = &mask
+                {
+                    frame_pm.pixels().apply_mask(m);
                 }
                 let place = Transform::from_row(up, 0.0, 0.0, up, x0, y0);
                 if frame_pm.is_recording() {
