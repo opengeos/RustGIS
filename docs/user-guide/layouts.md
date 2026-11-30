@@ -438,7 +438,9 @@ Layouts open as tabs next to the maps; while one is open, its groups lead the Pu
   or an installed family's name, with `"fallback"` if wanted). A scale bar's pick its
   **Style** (alternating bar, stepped line or single line), its **Units** (metres or kilometres
   to suit the scale, or kilometres, metres, miles or feet), its **Divisions** (1 to 10), each
-  labelled where there is room, its **Color** (the lines, the dark divisions and the labels), its
+  labelled where there is room (where labels would touch, only every second one from zero, or
+  every third and so on, evenly spaced, with both ends always labelled), its **Color** (the
+  lines, the dark divisions and the labels), its
   **Fill** (the alternating bar's light divisions) and its **Text size** (`"textSize"`, 4 to 100
   points, 8 by default; the room over the bar and between the labels follows, the bar keeps its
   length and height and moves down, and right, in its box to make room for larger labels, which

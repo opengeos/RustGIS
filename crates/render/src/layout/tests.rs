@@ -1,6 +1,7 @@
 use super::*;
 
 mod legend_breaks;
+mod scale_bar_labels;
 
 thread_local! {
     /// How often [`LegendRow::symbol_side`] measured a row on this thread, and
@@ -6738,11 +6739,11 @@ fn pictures_draw_as_before() {
 }
 
 /// How [`scale_bars_without_details_draw_as_before`]'s bars drew before scale bars had details,
-/// their labels in the built-in face.
+/// their labels in the built-in face, those too close for all of them thinned evenly (#3490).
 #[cfg(not(target_arch = "wasm32"))]
-const PINNED: u64 = 0x3975_8d68_da45_882b;
+const PINNED: u64 = 0xd4dc_54da_fba7_13eb;
 
-/// A bar with none of the details draws exactly as main drew it: every style, unit, division
+/// A bar with none of the details draws as it did before them: every style, unit, division
 /// count, ground resolution, density and decimal mark. Its labels are drawn in the built-in
 /// face, whatever fonts the machine has: in a process of its own, told so before any text.
 #[cfg(not(target_arch = "wasm32"))]
