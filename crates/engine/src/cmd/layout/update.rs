@@ -39,8 +39,8 @@ fn changed_indicators(kind: &ElementKind, v: &Value) -> Result<Vec<ExtentIndicat
 /// or when `p` has none. A bad value is an error, leaving nothing changed.
 pub(in crate::cmd::layout) fn restyle(kind: &ElementKind, p: &Value) -> Result<Option<ElementKind>, String> {
     match kind {
-        ElementKind::NorthArrow { frame, style, fill, outline } => {
-            if ["style", "fill", "outline"].iter().all(|k| p.get(k).is_none()) {
+        ElementKind::NorthArrow { frame, style, fill, outline, font, font_name } => {
+            if ["style", "fill", "outline", "font", "fallback"].iter().all(|k| p.get(k).is_none()) {
                 return Ok(None);
             }
             let style = match given_name(p, "style", "classic, compass, triangle or star")? {
@@ -48,11 +48,14 @@ pub(in crate::cmd::layout) fn restyle(kind: &ElementKind, p: &Value) -> Result<O
                     .ok_or_else(|| format!("unknown north arrow style '{v}' (classic, compass, triangle or star)"))?,
                 None => *style,
             };
+            let (font, font_name) = text_font(p, (*font, font_name.clone()))?;
             Ok(Some(ElementKind::NorthArrow {
                 frame: *frame,
                 style,
                 fill: color(p, "fill", *fill)?,
                 outline: color(p, "outline", *outline)?,
+                font,
+                font_name,
             }))
         }
         ElementKind::ScaleBar {
@@ -86,8 +89,7 @@ pub(in crate::cmd::layout) fn restyle(kind: &ElementKind, p: &Value) -> Result<O
                 }
                 None => *units,
             };
-            let divisions =
-                given_num(p, "divisions", "a number")?.map_or(*divisions, |n| n.round().clamp(1.0, MAX_SCALE_DIVISIONS as f64) as usize);
+            let divisions = given_count_from(p, "divisions", 1, MAX_SCALE_DIVISIONS)?.unwrap_or(*divisions);
             let (color, fill) = (color(p, "color", *c)?, color(p, "fill", *fill)?);
             let text_size = text_size_param(p, "textSize", SCALE_BAR_TEXT_PT)?.unwrap_or(*text_size);
             // Its details, each read before any is set: one part is the division whole.
@@ -100,16 +102,7 @@ pub(in crate::cmd::layout) fn restyle(kind: &ElementKind, p: &Value) -> Result<O
             }
             // As a chart's: "auto", the decimals each label needs, or that many with the thousands
             // apart, a whole number given as the counts are; null leaves them as they are.
-            let decimals = match p.get("decimals").filter(|v| !v.is_null()) {
-                None => *decimals,
-                Some(v) if v.as_str().is_some_and(|t| t.trim().eq_ignore_ascii_case("auto")) => None,
-                Some(_) => given_count(p, "decimals", MAX_SCALE_DECIMALS)
-                    .ok()
-                    .flatten()
-                    .and_then(|n| u8::try_from(n).ok())
-                    .map(Some)
-                    .ok_or_else(|| format!("decimals is \"auto\" or a whole number from 0 to {MAX_SCALE_DECIMALS}"))?,
-            };
+            let decimals = given_decimals(p, MAX_SCALE_DECIMALS)?.unwrap_or(*decimals);
             let label_position =
                 given_choice(p, "labelPosition", ScaleLabelPosition::from_name, "above or below")?.unwrap_or(*label_position);
             let unit_label_position =
@@ -270,7 +263,7 @@ pub(in crate::cmd::layout) fn update(s: &mut Session, p: &Value) -> CmdResult {
     // `true` adds the default one, an object changes the options it names, and null (not set)
     // leaves it as it is.
     let held;
-    let (restyled, new_grid, new_indicator, new_border, new_sections) = {
+    let (restyled, new_grid, new_indicator, new_numbers, new_border, new_sections) = {
         let l = s.project.layouts.get(li).ok_or("no layout")?;
         let kind = &l.element(id).ok_or_else(|| format!("no element {id}"))?.kind;
         // `"extentIndicator": false` takes the frame's indicators away; an object restyles or
@@ -280,6 +273,13 @@ pub(in crate::cmd::layout) fn update(s: &mut Session, p: &Value) -> CmdResult {
             (ElementKind::MapFrame { .. }, Some(v @ Value::Object(_))) => Some(changed_indicators(kind, v)?),
             (ElementKind::MapFrame { .. }, Some(_)) => return Err("extentIndicator is an object, or false".into()),
             (_, Some(_)) => return Err("only map frames have an extent indicator".into()),
+            _ => None,
+        };
+        // Whether the frame numbers its extent indicators (#3394).
+        let numbers = match (kind, p.get("extentNumbers").filter(|v| !v.is_null())) {
+            (ElementKind::MapFrame { .. }, Some(Value::Bool(on))) => Some(*on),
+            (ElementKind::MapFrame { .. }, Some(_)) => return Err("extentNumbers is true or false".into()),
+            (_, Some(_)) => return Err("only map frames number their extent indicators".into()),
             _ => None,
         };
         // `"border": null` gives the frame the default border back; an object changes the colour
@@ -327,7 +327,7 @@ pub(in crate::cmd::layout) fn update(s: &mut Session, p: &Value) -> CmdResult {
             said.extend(held_width(v, "border width", (0.0, rustgis_map::layout::MAX_FRAME_BORDER_WIDTH)));
         }
         held = said;
-        (restyle(kind, p)?, grid, indicator, border, sections)
+        (restyle(kind, p)?, grid, indicator, numbers, border, sections)
     };
     // A line turned to an "angle" or made a "length" long, about its centre: its new box,
     // direction and heads.
@@ -398,6 +398,8 @@ pub(in crate::cmd::layout) fn update(s: &mut Session, p: &Value) -> CmdResult {
         Some(ElementKind::Text { italic, align, letter_spacing, font, font_name, .. }) => {
             Some((text_style(p, *italic, *align, *letter_spacing)?, text_font(p, (*font, font_name.clone()))?))
         }
+        // A north arrow's are read with its look, by `restyle`.
+        Some(ElementKind::NorthArrow { .. }) => None,
         _ if gives_font(p) => return Err(ONLY_TEXT_FONT.into()),
         _ => None,
     };
@@ -426,12 +428,15 @@ pub(in crate::cmd::layout) fn update(s: &mut Session, p: &Value) -> CmdResult {
         Some(ElementKind::Text { bold, .. }) => b(p, "bold").unwrap_or(*bold),
         _ => false,
     };
-    let font_told = match &new_text_style {
-        Some(((italic, _, _), (f, n))) if gives_font(p) => {
-            font_warning(*f, n.as_deref(), p.get("fallback").is_some_and(|v| !v.is_null()), (bold_now, *italic))
-        }
+    // The family asked for: a text's, or a north arrow's, whose `N` is bold.
+    let asked = match (&new_text_style, &restyled) {
+        (Some(((italic, _, _), (f, n))), _) => Some((*f, n.as_deref(), (bold_now, *italic))),
+        (None, Some(ElementKind::NorthArrow { font, font_name, .. })) => Some((*font, font_name.as_deref(), (true, false))),
         _ => None,
     };
+    let font_told = asked
+        .filter(|_| gives_font(p))
+        .and_then(|(f, n, style)| font_warning(f, n, p.get("fallback").is_some_and(|v| !v.is_null()), style));
     if p.get("radius").is_some_and(|v| !v.is_null())
         && !matches!(s.project.layouts.get(li).and_then(|l| l.element(id)).map(|e| &e.kind), Some(ElementKind::Rectangle { .. }))
     {
@@ -461,6 +466,15 @@ pub(in crate::cmd::layout) fn update(s: &mut Session, p: &Value) -> CmdResult {
         match l.element(id).map(|e| &e.kind) {
             Some(ElementKind::Legend { frame, .. }) => legend_layer_order(s, l, *frame, p)?,
             _ if p.get("layerOrder").is_some_and(|v| !v.is_null()) => return Err(ONLY_LEGEND_ORDER.into()),
+            _ => None,
+        }
+    };
+    // And the layers it starts its columns at (#3445).
+    let new_breaks = {
+        let l = s.project.layouts.get(li).ok_or("no layout")?;
+        match l.element(id).map(|e| &e.kind) {
+            Some(ElementKind::Legend { frame, .. }) => legend_column_breaks(s, l, *frame, p)?,
+            _ if p.get("columnBreaks").is_some_and(|v| !v.is_null()) => return Err(ONLY_LEGEND_BREAKS.into()),
             _ => None,
         }
     };
@@ -508,6 +522,8 @@ pub(in crate::cmd::layout) fn update(s: &mut Session, p: &Value) -> CmdResult {
     let kind_of = s.project.layouts.get(li).and_then(|l| l.element(id)).map(|e| &e.kind);
     let is_legend = kind_of.is_some_and(|k| matches!(k, ElementKind::Legend { .. }));
     let is_table = kind_of.is_some_and(|k| matches!(k, ElementKind::Table { .. }));
+    let is_colorbar = kind_of.is_some_and(|k| matches!(k, ElementKind::Colorbar { .. }));
+    let new_decimals = if is_colorbar { given_decimals(p, usize::from(MAX_COLORBAR_DECIMALS))? } else { None };
     let sized = is_legend || kind_of.is_some_and(|k| matches!(k, ElementKind::ScaleBar { .. }));
     // A legend's fit; a scale bar's is read with its other options (`restyle`), by its own names.
     let new_fit = if is_legend { legend_fit_param(p)? } else { None };
@@ -528,18 +544,20 @@ pub(in crate::cmd::layout) fn update(s: &mut Session, p: &Value) -> CmdResult {
         return Err(ONLY_LEGEND_SIZES.into());
     }
     let new_sizes = legend_sizes_param(p)?;
-    if p.get("textSize").is_some_and(|v| !v.is_null()) && !sized && !is_table {
+    if p.get("textSize").is_some_and(|v| !v.is_null()) && !sized && !is_table && !is_colorbar {
         return Err(ONLY_LAYOUT_TEXT_SIZE.into());
     }
     // A grid's label size is one of its options, given in "grid".
     if p.get("labelSize").is_some_and(|v| !v.is_null()) {
         return Err(ONLY_GRID_LABEL_SIZE.into());
     }
-    // A legend's or a table's; a scale bar's is set with its other options.
+    // A legend's, a table's or a colorbar's; a scale bar's is set with its other options.
     let new_text_size = if is_legend {
         text_size_param(p, "textSize", rustgis_map::layout::LEGEND_TEXT_PT)?
     } else if is_table {
         text_size_param(p, "textSize", TABLE_TEXT_PT)?
+    } else if is_colorbar {
+        text_size_param(p, "textSize", COLORBAR_TEXT_PT)?
     } else {
         None
     };
@@ -548,6 +566,13 @@ pub(in crate::cmd::layout) fn update(s: &mut Session, p: &Value) -> CmdResult {
     }
     if new_columns.is_some() && !is_legend {
         return Err(ONLY_LEGEND_COLUMNS.into());
+    }
+    if let Some(ElementKind::Legend { column_breaks, columns, fit, .. }) = kind_of {
+        columns_set_by_breaks(
+            (new_breaks.as_deref().unwrap_or(column_breaks), new_breaks.is_some()),
+            (new_columns.unwrap_or(*columns), new_columns.is_some()),
+            (new_fit.unwrap_or(*fit), new_fit.is_some()),
+        )?;
     }
     // A picture's new image, or its file read again, before anything changes; refused before any
     // file is read on another element.
@@ -629,6 +654,11 @@ pub(in crate::cmd::layout) fn update(s: &mut Session, p: &Value) -> CmdResult {
     if let Some(indicators) = new_indicator {
         e.kind.set_extent_indicators(indicators);
     }
+    if let Some(on) = new_numbers
+        && let ElementKind::MapFrame { extent_numbers, .. } = &mut e.kind
+    {
+        *extent_numbers = on;
+    }
     match &mut e.kind {
         ElementKind::Text {
             text,
@@ -678,6 +708,7 @@ pub(in crate::cmd::layout) fn update(s: &mut Session, p: &Value) -> CmdResult {
             show_no_data,
             exclude,
             layer_order,
+            column_breaks,
             columns,
             labels,
             text_size,
@@ -707,6 +738,9 @@ pub(in crate::cmd::layout) fn update(s: &mut Session, p: &Value) -> CmdResult {
             if let Some(names) = new_order {
                 *layer_order = names;
             }
+            if let Some(names) = new_breaks {
+                *column_breaks = names;
+            }
             if let Some(v) = new_fit {
                 *fit = v;
             }
@@ -735,7 +769,13 @@ pub(in crate::cmd::layout) fn update(s: &mut Session, p: &Value) -> CmdResult {
                 *show_no_data = v;
             }
         }
-        ElementKind::Colorbar { layer, title, orientation, ticks: n, tick_side, reverse, .. } => {
+        ElementKind::Colorbar { layer, title, orientation, ticks: n, tick_side, reverse, text_size, decimals, .. } => {
+            if let Some(v) = new_text_size {
+                *text_size = v;
+            }
+            if let Some(v) = new_decimals {
+                *decimals = v;
+            }
             if let Some(t) = new_title {
                 *title = t;
             }
@@ -856,6 +896,8 @@ pub(in crate::cmd::layout) fn update(s: &mut Session, p: &Value) -> CmdResult {
     let excluding =
         matches!(&e.kind, ElementKind::Legend { .. }) && (p.get("exclude").is_some_and(|v| !v.is_null()) || b(p, "allClasses").is_some());
     let fit = tells_legend_fit(&e.kind, p);
+    // `null` included: it gives a text size or the header back.
+    let tells_table_fit = TABLE_FIT_KEYS.iter().any(|k| p.get(*k).is_some());
     if unremembered {
         s.notify(picture_unremembered(), false);
     }
@@ -870,6 +912,9 @@ pub(in crate::cmd::layout) fn update(s: &mut Session, p: &Value) -> CmdResult {
     }
     if excluding {
         say_raster_keys(s, li, id);
+    }
+    if tells_table_fit {
+        say_table_cut(s, li, id);
     }
     // A chart told what to draw, or coloured by classes, says what it leaves out of it.
     // Given a maximum, it says the bars past it.
@@ -939,8 +984,12 @@ pub(in crate::cmd::layout) fn update(s: &mut Session, p: &Value) -> CmdResult {
     }
     // A centre the frame's map can't place (a pole on Web Mercator) is said (#2684).
     if new_center.is_some() || given(&["map"]) {
-        let said =
-            s.project.layouts.get(li).and_then(|l| unplaced_notice(&l.name, &unplaced_center(s, l, id).into_iter().collect::<Vec<_>>()));
+        let said = s.project.layouts.get(li).and_then(|l| {
+            unplaced_notice(
+                std::slice::from_ref(&l.name),
+                &unplaced_center(&s.project.maps, l, id).map(|(n, lat)| (None, n, lat)).into_iter().collect::<Vec<_>>(),
+            )
+        });
         if let Some(said) = said {
             s.notify(said, false);
         }
@@ -973,10 +1022,12 @@ fn table_update(
     checked: Option<&(String, Option<String>)>,
 ) -> Result<Option<Vec<String>>, String> {
     let Some(l) = s.project.layouts.get(li) else { return Ok(None) };
-    let Some(ElementKind::Table { frame, .. }) = l.element(id).map(|e| &e.kind) else { return Ok(None) };
+    let Some(ElementKind::Table { frame, layer: shown, fields, .. }) = l.element(id).map(|e| &e.kind) else { return Ok(None) };
     let Some(names) = table_fields(p)? else { return Ok(None) };
     let Some((layer, _)) = checked else { return Err("fields need the table's layer".into()) };
-    Ok(Some(table_columns(frame_dataset(s, l, *frame, layer).ok_or("no such layer")?, &names)?))
+    // Another layer's fields aren't held for this one.
+    let held: &[String] = if layer.eq_ignore_ascii_case(shown) { fields } else { &[] };
+    Ok(Some(table_columns(frame_dataset(s, l, *frame, layer).ok_or("no such layer")?, &names, held)?))
 }
 
 /// Validates a table/chart's effective layer and field before mutation; input binding uses this same choice.

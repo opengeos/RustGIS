@@ -74,8 +74,8 @@ const BYTE_COUNT_CHUNK: usize = 1 << 20;
 fn byte_stats(cells: &[f32]) -> Result<Option<BandStats>, String> {
     let chunks: Vec<&[f32]> = cells.chunks(BYTE_COUNT_CHUNK).collect();
     crate::control::begin(chunks.len());
-    // Two chunks, two million cells, before threads pay off; each thread takes one at a time, as
-    // there are few of them.
+    // Two chunks (more than a million cells) before threads pay off; each thread takes one at a
+    // time, as there are few of them.
     let threads = crate::parallel::threads_for_each(chunks.len(), 2, 0);
     let counted = crate::parallel::try_map_each_on(
         &chunks,
@@ -458,7 +458,9 @@ pub(crate) fn stored_counting(v: f64, past: &std::sync::atomic::AtomicUsize) -> 
     }
 }
 
-/// A band arithmetic expression over `b1`, `b2`… (+ - * / and parentheses, numbers).
+/// A band arithmetic expression over `b1`, `b2`… (+ - * / and parentheses, numbers). Discards how
+/// many cells were stored as no-data past the f32 range: a caller that reports losses uses
+/// [`band_math_reported`].
 pub fn band_math(r: &Raster, expr: &str) -> Result<Vec<f32>, String> {
     band_math_reported(r, expr).map(|(cells, _)| cells)
 }

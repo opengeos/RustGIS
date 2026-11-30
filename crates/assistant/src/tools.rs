@@ -907,17 +907,12 @@ fn losses_since(s: &Session, said: &Said) -> Vec<Value> {
     };
     let kept: Vec<_> = s.notices_since(said.mark).iter().filter_map(|n| Some((n.loss()?, public_text(n.text.clone())))).collect();
     let mut out: Vec<Value> = s
-        .losses_given()
-        .iter()
-        .filter_map(|&(code, given)| {
-            let was = said.given.iter().find(|(c, _)| *c == code).map_or(0, |(_, n)| *n);
-            let held = kept.iter().filter(|(c, _)| *c == code).count() as u64;
-            let lost = given.saturating_sub(was).saturating_sub(held);
-            (lost > 0).then(|| {
-                let mut e = entry(code, format!("{lost} further {} notice(s) were not kept", code.spec().id));
-                e["count"] = json!(lost);
-                e
-            })
+        .losses_not_kept(said.mark, &said.given)
+        .into_iter()
+        .map(|(code, lost)| {
+            let mut e = entry(code, format!("{lost} further {} notice(s) were not kept", code.spec().id));
+            e["count"] = json!(lost);
+            e
         })
         .collect();
     out.extend(kept.into_iter().map(|(code, text)| entry(code, text)));
@@ -1065,11 +1060,7 @@ fn loss_forms(losses: &[Value]) -> Vec<(Value, bool)> {
 
 /// The first `max` bytes of `text`, cut at a character boundary.
 fn clip_bytes(text: &str, max: usize) -> String {
-    let mut end = max.min(text.len());
-    while !text.is_char_boundary(end) {
-        end -= 1;
-    }
-    text[..end].to_string()
+    text.get(..text.floor_char_boundary(max)).unwrap_or_default().to_string()
 }
 
 /// A failed command's error, cleaned of login values, with what the command said before failing
@@ -1090,8 +1081,8 @@ fn error_with_notices(e: String, s: &Session, said: &Said, tokens: usize) -> Str
     // Within the 8,000-character cap, and the agent's `{"error": …}` within its output budget,
     // the error giving way first and then the list ([`loss_forms`]).
     let fits = |t: &str| t.chars().count() <= 8000 && json!({"error": t}).to_string().len() <= output_bytes(tokens);
-    let raw: Vec<Value> = losses.as_array().cloned().unwrap_or_default();
-    let lines = loss_forms(&raw).into_iter().skip(2).map(|(list, _)| format!("\nlosses: {list}"));
+    let list: Vec<Value> = losses.as_array().cloned().unwrap_or_default();
+    let lines = loss_forms(&list).into_iter().skip(2).map(|(list, _)| format!("\nlosses: {list}"));
     // The first line that fits alone, for a budget with no room for any of the error.
     let mut alone = None;
     for line in lines.chain(["\nlossesTrimmed: true".to_string()]) {
@@ -1535,6 +1526,14 @@ mod tests {
     }
     use super::*;
     use rustgis_engine::render::rustgis_tiles::logins;
+
+    /// A clip keeps whole characters: one straddling the limit is dropped, not cut.
+    #[test]
+    fn clip_bytes_drops_a_character_straddling_the_limit() {
+        assert_eq!(clip_bytes("aé", 2), "a");
+        assert_eq!(clip_bytes("aé", 3), "aé");
+        assert_eq!(clip_bytes("abc", 10), "abc");
+    }
 
     #[test]
     fn results_carry_plain_addresses_not_login_wrappers() {

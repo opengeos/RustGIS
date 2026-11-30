@@ -148,7 +148,10 @@ fn pictures_save_and_say_as_before() {
     let li = s.project.layouts.len() - 1;
     let name = s.project.layouts[li].name.clone();
     assert_eq!((s.project.layouts.len(), name.as_str(), s.project.layouts[li].elements.len()), (1, "Pictures", 4));
-    let requires = serde_json::to_value(&s.project).unwrap()["requires"].to_string();
+    // As saved on the map view: an open layout adds a requirement of the project's own (#3446).
+    let mut on_map = s.project.clone();
+    on_map.open_layout = None;
+    let requires = serde_json::to_value(&on_map).unwrap()["requires"].to_string();
     let saves = [
         ("layouts".to_string(), super::fnv_bytes(serde_json::to_string(&s.project.layouts).unwrap().as_bytes())),
         (
@@ -559,10 +562,15 @@ fn a_refused_picture_file_is_named_by_its_name_never_the_path_given() {
             assert!(state(&s) == before, "{command} {path} changed the layout");
         }
     }
-    // Map graphics name the path given, as they always have.
+    // Map graphics name the file by its name too, never the folders or a login in the path given.
     let missing = at("missing.png");
     let e = s.run("graphics.add", &json!({"shape": "picture", "points": [[0, 0], [1, 1]], "path": missing})).unwrap_err();
-    assert_eq!(e, format!("{missing}: {}", system(&missing)));
+    assert_eq!(e, format!("missing.png: {}", system(&missing)));
+    for path in ["user:secret@example.invalid/x.png", "https://user:secret@example.invalid/x.png", "user:secret@example.invalid:/x.png"] {
+        let e = s.run("graphics.add", &json!({"shape": "picture", "points": [[0, 0], [1, 1]], "path": path})).unwrap_err();
+        assert!(!e.contains("secret") && !e.contains("example.invalid"), "{path}: {e}");
+        assert_eq!(e, "a picture is read from a file on this computer, not an address", "{path}");
+    }
 }
 
 /// A path the rule doesn't keep: the picture is read, its file not remembered, and that is said.
@@ -743,7 +751,7 @@ fn a_picture_drawn_as_a_grey_box_is_said_by_every_export() {
         }
     }
     series.run("layout.series", &json!({"layout": "L", "layer": "Countries"})).unwrap();
-    assert_eq!(crate::cmd::layout::series_pages(&series, 0).map(|p| p.len()), Some(3));
+    assert_eq!(crate::cmd::layout::series_pages(&series, 0).unwrap().map(|p| p.len()), Some(3));
     let pages = said(&mut series, export("series.pdf").as_ref());
     assert_eq!(pages.len(), 2, "{pages:?}");
     assert!(pages[0].contains("2 layout picture(s) have no image"), "{pages:?}");

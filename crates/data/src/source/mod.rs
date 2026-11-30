@@ -522,6 +522,20 @@ pub fn rounded_dates_note(fields: &[crate::Field], counts: &[usize]) -> Option<c
     Some(crate::loss::Note::loss(crate::loss::LossCode::ChangedRounded, text))
 }
 
+/// What a read proves about its window's positions in the layer.
+#[derive(Clone, Copy)]
+pub enum WindowRowOrder {
+    /// The read returned every feature in layer order.
+    WholeLayer,
+    /// IDs are increasing and are the zero-based layer positions plus this first ID.
+    IdsStartingAt(u64),
+}
+
+/// A view containing the file prefix can prove its record ids are dense row numbers.
+fn dense_one_based_prefix(rows: &[Feature]) -> Option<WindowRowOrder> {
+    rows.iter().enumerate().all(|(i, row)| row.id == i as u64 + 1).then_some(WindowRowOrder::IdsStartingAt(1))
+}
+
 /// A vector data source read in place.
 pub trait FeatureSource: Send + Sync {
     /// Whether the map draws the source by complete traversal ([`FeatureSource::visit_chunks`])
@@ -589,6 +603,13 @@ pub trait FeatureSource: Send + Sync {
         let in_own = req.own.is_some_and(|(crs, _)| crs == self.coord_crs());
         self.visit_chunks(if in_own { None } else { req.extent }, bytes, visit)
     }
+    /// Whether [`FeatureSource::visit_request_chunks`] narrows a box in the source's own system
+    /// itself (an index read by that box, as a Shapefile's), rather than visiting every feature:
+    /// a caller sampling a view walks the request only where this costs no more than the extent.
+    /// Not [`FeatureSource::reads_own_box`], which is about `read` and is true for more sources.
+    fn walks_own_box(&self) -> bool {
+        false
+    }
     fn info(&self) -> &SourceInfo;
     /// The coordinate system of the features it gives: a file read in place gives them as the file
     /// holds them, in its own system (Shapefile, GeoPackage, FlatGeobuf, GeoParquet, GeoJSON); a
@@ -608,6 +629,12 @@ pub trait FeatureSource: Send + Sync {
     fn reads_own_box(&self) -> bool {
         false
     }
+    /// The window's ordering, when it proves the positions of its rows in the whole layer.
+    /// Physical record positions alone are insufficient when earlier records can be skipped.
+    fn window_row_order(&self, _batch: &Batch) -> Option<WindowRowOrder> {
+        None
+    }
+
     /// The encoding the source's text values are read in, for the notice of those that aren't
     /// valid in it ([`not_utf8_note`]).
     fn text_encoding(&self) -> &'static str {
@@ -629,9 +656,10 @@ pub trait FeatureSource: Send + Sync {
     fn field_range(&self, _field: &str) -> Option<(f64, f64)> {
         None
     }
-    /// Whether the source holds more features than the `n` read, asked of it when its count
-    /// ([`SourceInfo::count`]) may be wrong and it can tell without reading them all (a
-    /// GeoPackage's kept count, #2898); `None` when its count is taken as it is, or it can't tell.
+    /// Whether the source holds more features than the `n` read, where it can tell without reading
+    /// them all and its [`SourceInfo::count`] may be wrong (a GeoPackage's kept count, #2898).
+    /// Asked of every source by `SourceLayer::holds_only`; `None` when its count is taken as it
+    /// is, or it can't tell.
     fn holds_more_than(&self, _n: u64) -> Option<bool> {
         None
     }
@@ -914,6 +942,10 @@ impl FeatureSource for Fetching {
 
     fn holds_more_than(&self, n: u64) -> Option<bool> {
         self.0.holds_more_than(n)
+    }
+
+    fn window_row_order(&self, batch: &Batch) -> Option<WindowRowOrder> {
+        self.0.window_row_order(batch)
     }
 
     fn says_unplaced_at_open(&self) -> bool {

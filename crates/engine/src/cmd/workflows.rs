@@ -316,8 +316,8 @@ impl Drop for RunReads {
 }
 
 /// Runs `work` (command `name`'s) so the raster layers read in place it reads are read from their
-/// file ([`Input::read`]), each file read once for the run, and adds to what is said once its
-/// raster is added each that was read from an overview, or with values rounded.
+/// file ([`Input::read`]), each file read once for the run, and, once its raster is added, says
+/// which of them were read from an overview or with values rounded.
 pub(crate) fn reading_files(name: &str, work: impl FnOnce() -> Result<Made, String>) -> Result<Made, String> {
     #[cfg(target_arch = "wasm32")]
     {
@@ -421,6 +421,38 @@ pub(crate) fn made_then(raster: Raster, extra: Option<Value>, then: Option<Then>
     let mut m = made(raster, extra)?;
     m.then = then;
     Ok(m)
+}
+
+/// What to say of a made layer once it is added: each note, by the layer's name on the map
+/// (`name` when the answer names no layer).
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn noted(name: String, notes: Vec<rustgis_data::loss::Note>) -> Then {
+    Box::new(move |s: &mut Session, v: &mut Value| {
+        let id = v.get("layer").and_then(Value::as_u64).and_then(|i| u32::try_from(i).ok());
+        let added = id.and_then(|id| s.map().layer(id)).map_or(name, |l| l.name.clone());
+        for note in notes {
+            s.say(note.prefixed(&added));
+        }
+    })
+}
+
+/// The made raster, kept as a GeoTIFF and styled by `style`, with what to say of it once it is
+/// added ([`noted`]) and what the command answers besides (`extra`). The encode is one step with
+/// no look inside it: Cancel is looked at before it.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn made_noted(
+    raster: Raster,
+    notes: Vec<rustgis_data::loss::Note>,
+    extra: Value,
+    style: impl FnOnce(&mut rustgis_map::RasterLayer),
+) -> Result<Made, String> {
+    rustgis_data::progress::check().map_err(|e| e.to_string())?;
+    let bytes = rustgis_data::raster::geotiff::write_all(&raster).map_err(|e| e.to_string())?;
+    let name = raster.name.clone();
+    let mut layer = rustgis_map::RasterLayer::from_written(raster, format!("{name}.tif"), bytes);
+    style(&mut layer);
+    let then = noted(name.clone(), notes);
+    Ok(made_layer(name, layer, Some(extra), Some(then)))
 }
 
 /// A layer made (styled, say), to be added as `name`.
@@ -586,8 +618,9 @@ pub(crate) fn made_or_ran(s: &mut Session, p: &Value, command: &str) -> CmdResul
 
 #[cfg(not(target_arch = "wasm32"))]
 /// A command that makes a raster ([`IN_BACKGROUND`]), started to make it on another thread
-/// ([`RasterRun::run`]) while the session goes on: its inputs are read now (cheaply: the pixels
-/// are shared), and [`raster_land`] hands the raster to the command, which adds it with undo and
+/// ([`RasterRun::run`]) while the session goes on: its inputs are taken now (cheaply: the pixels
+/// are shared), and a layer read in place from a file is read on the run's thread as the work
+/// runs ([`reading_files`]); [`raster_land`] hands the raster to the command, which adds it with undo and
 /// history when run again with `ran` (#1291 step 3).
 pub struct RasterRun {
     pub id: u64,
@@ -2247,7 +2280,9 @@ fn interpolate(s: &mut Session, p: &Value) -> CmdResult {
 fn interpolate_work(s: &Session, p: &Value) -> Result<Work, String> {
     let ds = feature_ds(s, p)?;
     let field = ps(p, "field").ok_or("field is required")?;
-    let fi = ds.field_index(field).ok_or_else(|| format!("no field named '{field}'"))?;
+    // Read once, not kept by name: the field named exactly, else the only one so named ignoring
+    // case (an ambiguous name is refused).
+    let fi = super::edit::field_in(&ds.fields, field)?.ok_or_else(|| format!("no field named '{field}'"))?;
     let name = out_name(p, format!("{}_{field}_idw", ds.name))?;
     // Features without a place or a number are left out, and said (by kind, with a count).
     let (mut no_point, mut no_value) = (0usize, 0usize);

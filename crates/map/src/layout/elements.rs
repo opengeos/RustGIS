@@ -33,6 +33,10 @@ pub enum ElementKind {
         /// is left out when empty, so a frame with one indicator keeps its bytes.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         more_extents: Vec<ExtentIndicator>,
+        /// Whether each outline carries its place in that list (1, 2, 3…) at its centre (#3394).
+        /// Left out when not, so layouts saved before keep their bytes.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        extent_numbers: bool,
         /// The outline drawn round the frame, along its shape: its colour and width (points), 0
         /// for none (#2557). Dark grey and 0.8 unless set, and left out then, so layouts saved
         /// before keep their bytes.
@@ -57,6 +61,12 @@ pub enum ElementKind {
         /// The outline and the `N`.
         #[serde(default = "ink")]
         outline: Rgba,
+        /// The `N`'s family, as a text's `font`; left out when sans.
+        #[serde(default, skip_serializing_if = "is_sans")]
+        font: FontFamily,
+        /// An installed family for the `N`, as a text's `font_name`.
+        #[serde(default, deserialize_with = "crate::symbology::de_font", skip_serializing_if = "Option::is_none")]
+        font_name: Option<String>,
     },
     ScaleBar {
         frame: u32,
@@ -128,6 +138,11 @@ pub enum ElementKind {
         /// before keep their bytes.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         layer_order: Vec<String>,
+        /// The layers (by name, any case) that each start a column (#3445): with any, its columns
+        /// are those they open, and `columns` is not used. Empty, and left out then, so layouts
+        /// saved before keep their bytes.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        column_breaks: Vec<String>,
         /// The columns its rows are laid in, 1 to [`MAX_LEGEND_COLUMNS`], under its title: as even
         /// as they can be, a layer's name staying with the row under it. Under a fit that adds
         /// columns ([`LegendFit::AdjustColumns`], [`LegendFit::AdjustColumnsAndSize`]), the fewest
@@ -203,6 +218,16 @@ pub enum ElementKind {
         /// when none, so layouts saved before keep their bytes.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         color: Option<Rgba>,
+        /// The size of its labels, in points, within [`LAYOUT_TEXT_SIZE`]: the bar makes room
+        /// for them. This and `decimals` are left out at their defaults, so layouts saved before
+        /// keep their bytes.
+        #[serde(default = "colorbar_text_pt", skip_serializing_if = "is_colorbar_text_pt")]
+        text_size: f64,
+        /// The decimals its labels are written with, 0 to [`MAX_COLORBAR_DECIMALS`], their
+        /// thousands set apart; none (auto), a ramp's labels with the decimals that tell them
+        /// apart and classes' and values' shortened.
+        #[serde(default, deserialize_with = "de_scale_decimals", skip_serializing_if = "Option::is_none")]
+        decimals: Option<u8>,
     },
     /// Text; dynamic tokens (`{page}`, `{date}`, `{scale}`…) expand when drawn.
     Text {
@@ -444,7 +469,14 @@ impl ElementKind {
 
     /// A north arrow for `frame`, in the default style.
     pub fn north_arrow(frame: u32) -> ElementKind {
-        ElementKind::NorthArrow { frame, style: ArrowStyle::default(), fill: ink(), outline: ink() }
+        ElementKind::NorthArrow {
+            frame,
+            style: ArrowStyle::default(),
+            fill: ink(),
+            outline: ink(),
+            font: FontFamily::Sans,
+            font_name: None,
+        }
     }
 
     /// A scale bar for `frame`, in the default style.
@@ -610,7 +642,10 @@ impl ElementKind {
     pub fn null_resets(&self, key: &str) -> bool {
         (self.takes_ink() && key == "color")
             || (matches!(self, ElementKind::Chart { .. }) && matches!(key, "title" | "barColor" | "max" | "barOutline"))
-            || (matches!(self, ElementKind::Legend { .. } | ElementKind::ScaleBar { .. } | ElementKind::Table { .. }) && key == "textSize")
+            || (matches!(
+                self,
+                ElementKind::Legend { .. } | ElementKind::ScaleBar { .. } | ElementKind::Table { .. } | ElementKind::Colorbar { .. }
+            ) && key == "textSize")
             || (matches!(self, ElementKind::ScaleBar { .. }) && key == "unitLabel")
             || (self.is_profile() && matches!(key, "fill" | "min" | "max"))
     }
@@ -681,6 +716,11 @@ impl ElementKind {
         matches!(self, ElementKind::MapFrame { more_extents, .. } if !more_extents.is_empty())
     }
 
+    /// Whether it is a map frame that numbers its extent indicators (#3394).
+    pub fn numbers_extents(&self) -> bool {
+        matches!(self, ElementKind::MapFrame { extent_numbers: true, .. })
+    }
+
     /// Whether it is a map frame with section lines (#2863).
     pub fn has_sections(&self) -> bool {
         matches!(self, ElementKind::MapFrame { sections, .. } if !sections.is_empty())
@@ -710,6 +750,26 @@ impl ElementKind {
     pub fn table_uses_look(&self) -> bool {
         matches!(self, ElementKind::Table { fields, text_size, header, .. }
             if !fields.is_empty() || !is_table_text_pt(text_size) || !header)
+    }
+
+    /// Whether this is a colorbar with its labels sized or their decimals chosen (#3437): an
+    /// older reader would draw it without and save it again without.
+    pub fn colorbar_uses_labels(&self) -> bool {
+        matches!(self, ElementKind::Colorbar { text_size, decimals, .. } if !is_colorbar_text_pt(text_size) || decimals.is_some())
+    }
+
+    /// The installed family a text or a north arrow's `N` is set in by name.
+    pub fn named_font(&self) -> Option<&str> {
+        match self {
+            ElementKind::Text { font_name, .. } | ElementKind::NorthArrow { font_name, .. } => font_name.as_deref(),
+            _ => None,
+        }
+    }
+
+    /// Whether this is a north arrow with a font of its own (#3467): an older reader would draw
+    /// its `N` in the sans and save it again without.
+    pub fn north_arrow_uses_font(&self) -> bool {
+        matches!(self, ElementKind::NorthArrow { font, font_name, .. } if !is_sans(font) || font_name.is_some())
     }
 
     /// Whether a chart uses what a chart had none of before (grouping, its statistic, its order,

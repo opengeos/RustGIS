@@ -57,6 +57,9 @@ impl Project {
         if self.coordinate_system.is_some() || self.crs_from_first_layer {
             required.push(super::PROJECT_CRS);
         }
+        if self.saved_open_layout().is_some() {
+            required.push(super::PROJECT_OPEN_LAYOUT);
+        }
         // Saved symbology keeps its images too.
         if !required.contains(&"picture-markers") && self.styles.iter().any(|s| s.renderer.has_picture_markers()) {
             required.push("picture-markers");
@@ -172,6 +175,8 @@ const COMMAND_CAPABILITIES: &[(&str, CommandCheck)] = &[
     ("layout-chart-facing", command_uses_chart_facing),
     ("layout-chart-outline", command_uses_chart_outline),
     ("layout-table-look", command_uses_table_look),
+    ("layout-colorbar-labels", command_uses_colorbar_labels),
+    ("layout-north-arrow-font", command_uses_north_arrow_font),
     ("blank-paper", command_uses_blank_paper),
     ("layout-frame-border", command_uses_frame_border),
     ("layout-section", command_uses_section),
@@ -183,7 +188,9 @@ const COMMAND_CAPABILITIES: &[(&str, CommandCheck)] = &[
     ("layout-legend-subtitle", command_uses_legend_subtitle),
     ("layout-legend-nested-sizes", command_uses_legend_nested_sizes),
     ("layout-extent-indicators", command_uses_extent_indicators),
+    ("layout-extent-numbers", command_numbers_extents),
     ("layout-legend-order", command_uses_legend_order),
+    ("layout-legend-column-breaks", command_uses_legend_column_breaks),
     ("layout-picture-source", command_uses_picture_source),
     ("layout-scale-bar-details", command_uses_scale_bar_details),
     ("dggs-system", command_uses_dggs_system),
@@ -381,9 +388,33 @@ fn command_adds_kept_class_order(id: &str, params: &Value) -> bool {
     }
 }
 
-/// Whether saved JSON text holds a Unique Values renderer that keeps its class order.
+/// Whether JSON text could hide a key from the text pre-filters below: only a `\uXXXX` escape
+/// can spell one of their keys' characters (letters, `_`, `{`, `:`) another way, as no short
+/// escape (`\"`, `\\`, `\/`, `\n`, …) gives one, and a key's own quotes are never escaped. Inside
+/// a string's JSON (a saved step's inline project) that escape's backslash is itself escaped, so
+/// any run of backslashes before the `u` counts, as long as four hex digits follow. A Windows path
+/// (`C:\\Users\\me`) or an escaped quote, which nearly every saved project holds, doesn't send it
+/// to a full parse.
+fn may_hide_a_key(text: &str) -> bool {
+    text.match_indices("\\u").any(|(i, _)| text.get(i + 2..i + 6).is_some_and(|hex| hex.bytes().all(|b| b.is_ascii_hexdigit())))
+}
+
+/// Whether saved JSON text holds a Unique Values renderer that keeps its class order. Parsed when
+/// the key shows, may be hidden ([`may_hide_a_key`]), or a saved step's base64 `data` may hold it
+/// ([`names_data`]).
 fn text_keeps_class_order(text: &str) -> bool {
-    (text.contains("keep_order") || text.contains('\\')) && serde_json::from_str::<Value>(text).is_ok_and(|v| holds_kept_class_order(&v))
+    (text.contains("keep_order") || may_hide_a_key(text) || names_data(text))
+        && serde_json::from_str::<Value>(text).is_ok_and(|v| holds_kept_class_order(&v))
+}
+
+/// Whether JSON text holds a `data` key, written plain (`"data"`) or inside a string's JSON at any
+/// depth (`\"data\"`, `\\\"data\\\"`, …): `data` and then a quote after any run of backslashes.
+fn names_data(text: &str) -> bool {
+    // A key is quoted on both sides, so `metadata"` or `rawdata"` don't count.
+    text.match_indices("data").any(|(i, _)| {
+        text.get(..i).is_some_and(|before| before.ends_with('"'))
+            && text.get(i + 4..).is_some_and(|rest| rest.trim_start_matches('\\').starts_with('"'))
+    })
 }
 
 /// A saved `labels.placement` that has a class remove duplicates, read as the command reads it
@@ -468,7 +499,7 @@ fn command_uses_text_statistics(id: &str, params: &Value) -> bool {
         "presentation.import" => crate::cmd::items::inline_text(params)
             .ok()
             .flatten()
-            .filter(|t| STATISTIC_KEYS.iter().any(|key| t.contains(key)) || t.contains('\\'))
+            .filter(|t| STATISTIC_KEYS.iter().any(|key| t.contains(key)) || may_hide_a_key(t))
             .and_then(|t| serde_json::from_str::<rustgis_map::presentation::Presentation>(&t).ok())
             .is_some_and(|p| presentation_uses_text_statistics(&p)),
         "script.run" => params.get("script").and_then(Value::as_str).is_some_and(|s| script_uses(s, command_uses_text_statistics)),
@@ -643,6 +674,25 @@ fn legend_orders_layers(e: &rustgis_map::layout::Element) -> bool {
     matches!(&e.kind, rustgis_map::layout::ElementKind::Legend { layer_order, .. } if !layer_order.is_empty())
 }
 
+/// A layout command that gives a legend the layers its columns start at (#3445): an older reader
+/// ignores `columnBreaks`, and a legend saved with them, sharing its rows out itself. `null` and
+/// an empty list only take them off.
+fn command_uses_legend_column_breaks(id: &str, params: &Value) -> bool {
+    match id {
+        "layout.addElement" | "layout.update" => {
+            params.get("columnBreaks").and_then(Value::as_array).is_some_and(|names| !names.is_empty())
+        }
+        "layout.import" | "report.existingTemplate" => imported_layout_uses(params, &["\"column_breaks\""], legend_breaks_columns),
+        "script.run" => params.get("script").and_then(Value::as_str).is_some_and(|s| script_uses(s, command_uses_legend_column_breaks)),
+        _ => false,
+    }
+}
+
+/// Whether a layout element is a legend that says where its columns start.
+fn legend_breaks_columns(e: &rustgis_map::layout::Element) -> bool {
+    matches!(&e.kind, rustgis_map::layout::ElementKind::Legend { column_breaks, .. } if !column_breaks.is_empty())
+}
+
 /// A layout command that makes a legend show feature counts (#3237): an older reader ignores
 /// `showCounts`, and a legend saved with it, drawing no numbers. `false` and `null` ask for what
 /// it draws.
@@ -692,6 +742,33 @@ fn command_uses_extent_indicators(id: &str, params: &Value) -> bool {
 /// Whether a layout element is a map frame that outlines more than one other frame.
 fn extent_indicators_features(e: &rustgis_map::layout::Element) -> bool {
     e.kind.has_more_extents()
+}
+
+/// A layout command that numbers a frame's extent indicators (#3394): an older reader ignores
+/// `extentNumbers`, and a frame saved with it, drawing no numbers. `false` and `null` ask for what
+/// it draws.
+fn command_numbers_extents(id: &str, params: &Value) -> bool {
+    match id {
+        "layout.update" => params.get("extentNumbers") == Some(&Value::Bool(true)),
+        "layout.import" | "report.existingTemplate" => imported_layout_uses(params, &["\"extent_numbers\""], extent_numbers_features),
+        // It opens its `text` only, whatever else the step holds.
+        "project.openText" => params.get("text").and_then(Value::as_str).is_some_and(text_numbers_extents),
+        "script.run" => params.get("script").and_then(Value::as_str).is_some_and(|s| script_uses(s, command_numbers_extents)),
+        _ => false,
+    }
+}
+
+/// Whether a project's saved text requires `layout-extent-numbers`, as one saved would: its
+/// frames', its steps' and its notebooks'. Parsed only when the text names the key, either way it
+/// is written, may hide it ([`may_hide_a_key`]), or holds a step's base64 `data` ([`names_data`]).
+fn text_numbers_extents(text: &str) -> bool {
+    (["extent_numbers", "extentNumbers"].iter().any(|key| text.contains(key)) || may_hide_a_key(text) || names_data(text))
+        && Project::from_json(text).is_ok_and(|p| p.required_capabilities().contains(&"layout-extent-numbers"))
+}
+
+/// Whether a layout element is a map frame that numbers its extent indicators.
+fn extent_numbers_features(e: &rustgis_map::layout::Element) -> bool {
+    e.kind.numbers_extents()
 }
 
 /// A layout command that nests a legend's sizes (#3347): an older reader ignores `sizes`, and a
@@ -1132,6 +1209,63 @@ fn command_uses_table_look(id: &str, params: &Value) -> bool {
     }
 }
 
+fn colorbars_with_labels(e: &rustgis_map::layout::Element) -> bool {
+    e.kind.colorbar_uses_labels()
+}
+
+/// A layout command that sizes a colorbar's labels or chooses their decimals (#3437). A saved
+/// `layout.update` isn't told what kind of element it changes: a `textSize` there needs
+/// `layout-text-size` and a number of `decimals` `layout-scale-bar-details`, and a reader with
+/// those but not this refuses either on a colorbar.
+fn command_uses_colorbar_labels(id: &str, params: &Value) -> bool {
+    match id {
+        "layout.addElement" => {
+            params.get("kind").and_then(Value::as_str).is_some_and(|k| k.trim().eq_ignore_ascii_case("colorbar"))
+                && (params.get("textSize").is_some_and(|v| !v.is_null() && v.as_f64() != Some(rustgis_map::layout::COLORBAR_TEXT_PT))
+                    || params
+                        .get("decimals")
+                        .is_some_and(|v| !v.is_null() && !v.as_str().is_some_and(|t| t.trim().eq_ignore_ascii_case("auto"))))
+        }
+        "layout.import" | "report.existingTemplate" => {
+            imported_layout_uses(params, &["\"text_size\"", "\"decimals\""], colorbars_with_labels)
+        }
+        "script.run" => params.get("script").and_then(Value::as_str).is_some_and(|s| script_uses(s, command_uses_colorbar_labels)),
+        _ => false,
+    }
+}
+
+fn north_arrows_with_font(e: &rustgis_map::layout::Element) -> bool {
+    e.kind.north_arrow_uses_font()
+}
+
+/// A layout command that gives a north arrow a font (#3467). A saved `layout.update` isn't told
+/// what kind of element it changes (a text takes a font too), so it requires nothing here on
+/// purpose: a reader without this refuses a font on a north arrow when the step runs.
+fn command_uses_north_arrow_font(id: &str, params: &Value) -> bool {
+    match id {
+        "layout.addElement" => {
+            params.get("kind").and_then(Value::as_str).is_some_and(|k| k.trim().eq_ignore_ascii_case("northArrow"))
+                && params
+                    .get("font")
+                    .and_then(Value::as_str)
+                    .is_some_and(|f| rustgis_map::layout::FontFamily::from_name(f.trim()) != Some(rustgis_map::layout::FontFamily::Sans))
+        }
+        "layout.import" | "report.existingTemplate" => imported_layout_uses(params, &["\"font"], north_arrows_with_font),
+        // It opens its `text` only, whatever else the step holds.
+        "project.openText" => params.get("text").and_then(Value::as_str).is_some_and(text_gives_north_arrow_font),
+        "script.run" => params.get("script").and_then(Value::as_str).is_some_and(|s| script_uses(s, command_uses_north_arrow_font)),
+        _ => false,
+    }
+}
+
+/// Whether a project's saved text requires `layout-north-arrow-font`, as one saved would: its
+/// north arrows', its steps' and its notebooks'. Parsed only when the text may name a font, may
+/// hide the key ([`may_hide_a_key`]) or holds a step's base64 `data` ([`names_data`]).
+fn text_gives_north_arrow_font(text: &str) -> bool {
+    (text.contains("font") || may_hide_a_key(text) || names_data(text))
+        && Project::from_json(text).is_ok_and(|p| p.required_capabilities().contains(&"layout-north-arrow-font"))
+}
+
 /// Whether a command carries its layout inline with an element `uses`, as `layout.import` and
 /// `report.existingTemplate` do: an older reader reads it without the keys it doesn't know. One
 /// read from a `"path"` is a layout file, whose own header requires what it uses (#2277). Every
@@ -1150,7 +1284,7 @@ fn imported_layout(params: &Value, keys: &[&str]) -> Option<rustgis_map::layout:
     crate::cmd::items::inline_text(params)
         .ok()
         .flatten()
-        .filter(|t| keys.iter().any(|key| t.contains(key)) || t.contains('\\'))
+        .filter(|t| keys.iter().any(|key| t.contains(key)) || may_hide_a_key(t))
         .and_then(|t| serde_json::from_str::<rustgis_map::layout::Layout>(&t).ok())
 }
 
@@ -1588,7 +1722,12 @@ fn map_capabilities<'a>(maps: impl IntoIterator<Item = &'a Map>) -> Vec<&'static
 
 /// Whether saving `project` serializes any [`rustgis_data::raster::Crs`] requiring `crs-wkt`,
 /// inspected directly across all `Crs`-bearing fields without double-serializing the project.
-/// Every container struct is destructured exhaustively so adding a `Crs`-bearing field is a compile error.
+/// The project's own fields, and those of each `Layer` and `SourceLayer`, are destructured
+/// exhaustively, so a field added there is a compile error until it is looked at. The containers
+/// those match with `_` (layouts, reports, models, a layer's raster or database link, …) are
+/// assumed to hold no `Crs`-typed field: their coordinate systems are strings or
+/// `#[serde(skip)]`. `crs_wkt_direct_walk_matches_saves_wkt_across_all_fields` checks the walk
+/// against [`rustgis_data::raster::crs::saves_wkt`].
 fn project_needs_wkt(project: &Project) -> bool {
     let Project {
         first_layer: _,
@@ -1604,6 +1743,7 @@ fn project_needs_wkt(project: &Project) -> bool {
         next_table_id: _,
         gp_history: _,
         layouts: _,
+        open_layout: _,
         folders: _,
         styles: _,
         ramps: _,
@@ -1705,6 +1845,8 @@ fn layout_capabilities(layouts: &[rustgis_map::layout::Layout]) -> Vec<&'static 
         (elements().any(charts_facing), "layout-chart-facing"),
         (elements().any(charts_outlined), "layout-chart-outline"),
         (elements().any(tables_with_a_look), "layout-table-look"),
+        (elements().any(colorbars_with_labels), "layout-colorbar-labels"),
+        (elements().any(north_arrows_with_font), "layout-north-arrow-font"),
         (elements().any(|e| e.kind.has_custom_border()), "layout-frame-border"),
         (elements().any(|e| e.kind.has_sections()), "layout-section"),
         (elements().any(|e| e.kind.is_profile()), "layout-profile"),
@@ -1715,7 +1857,9 @@ fn layout_capabilities(layouts: &[rustgis_map::layout::Layout]) -> Vec<&'static 
         (elements().any(legend_subtitle_features), "layout-legend-subtitle"),
         (elements().any(legend_nested_sizes_features), "layout-legend-nested-sizes"),
         (elements().any(extent_indicators_features), "layout-extent-indicators"),
+        (elements().any(extent_numbers_features), "layout-extent-numbers"),
         (elements().any(legend_orders_layers), "layout-legend-order"),
+        (elements().any(legend_breaks_columns), "layout-legend-column-breaks"),
         (elements().any(pictures_with_files), "layout-picture-source"),
         (elements().any(bar_details), "layout-scale-bar-details"),
         (layouts.iter().any(|l| l.paper.is_some()), "layout-page-color"),
@@ -2115,8 +2259,10 @@ mod tests {
             (&["layout-legend-counts"], "layout.update", json!({"element": 1, "showCounts": true})),
             (&["layout-legend-nested-sizes"], "layout.update", json!({"element": 1, "sizes": "nested"})),
             (&["layout-extent-indicators"], "layout.addElement", json!({"kind": "extentIndicator", "frame": 1, "of": 2})),
+            (&["layout-extent-numbers"], "layout.update", json!({"element": 1, "extentNumbers": true})),
             (&["layout-legend-subtitle"], "layout.update", json!({"element": 1, "subtitle": "a"})),
             (&["layout-legend-order"], "layout.update", json!({"element": 1, "layerOrder": ["a"]})),
+            (&["layout-legend-column-breaks"], "layout.update", json!({"element": 1, "columnBreaks": ["a"]})),
             (&["layout-picture-source"], "layout.update", json!({"element": 1, "path": "logo.png"})),
             (&["dggs-system"], "a5Grid", json!({"system": "H3"})),
             (&["dggs-system"], "a5Aggregate", json!({"system": "S2"})),
@@ -2186,6 +2332,8 @@ mod tests {
             (&["picture-markers", "svg-markers"], "layer.marker", json!({"image": svg})),
             (&[], "buffer", json!({"input": "Cities", "distance": 1})),
             (&[], "layout.addElement", chart),
+            (&["layout-colorbar-labels"], "layout.addElement", json!({"kind": "colorbar", "decimals": 2})),
+            (&["layout-north-arrow-font"], "layout.addElement", json!({"kind": "northArrow", "font": "serif"})),
         ];
         let mut covered = std::collections::BTreeSet::new();
         for (capability, id, params) in samples {
@@ -2259,6 +2407,52 @@ mod tests {
         let sorted = style.replace("\"keep_order\":true", "\"keep_order\":false");
         assert_ne!(sorted, style);
         assert!(needs(json!({"text": sorted})).is_empty());
+    }
+
+    /// A key hidden behind a `\u` escape is still found: the text pre-filter parses text that
+    /// holds one. A Windows path's escaped backslashes and an escaped quote don't send it to a
+    /// parse (#3385 review).
+    #[test]
+    fn a_key_hidden_by_an_escape_still_requires_its_capability() {
+        let needs = |text: &str| model_capabilities(&[ModelStep { tool: "style.add".into(), params: json!({"text": text}) }], None);
+        let style = kept_order_style();
+        let hidden = style.replace("\"keep_order\"", "\"\\u006beep_order\"");
+        assert_ne!(hidden, style);
+        assert_eq!(needs(&hidden), ["unique-keep-order"]);
+        assert!(may_hide_a_key(r#"{"a":"\u006b"}"#));
+        assert!(may_hide_a_key(r#"{"a":"\\\u006b"}"#), "an escaped backslash, then an escape");
+        assert!(may_hide_a_key(r#"{"t":"{\\u006beep_order:true}"}"#), "an escape inside a string's JSON");
+        assert!(!may_hide_a_key(r#"{"path":"C:\\Users\\me\\unique.rgis","say":"\"quoted\""}"#));
+        assert!(!may_hide_a_key("{}"));
+    }
+
+    /// A project text whose saved step adds a kept-order style from base64 `data`, with no
+    /// `keep_order` written out and only a Windows path's backslashes, still requires it (#3433
+    /// review): the pre-filter lets a `data` key through to the parse.
+    #[test]
+    fn a_step_adding_a_kept_order_style_by_data_requires_it_without_the_key_written() {
+        use base64::Engine;
+        let data = base64::engine::general_purpose::STANDARD.encode(kept_order_style());
+        let step = json!({"title": "C:\\styles", "command": "style.add", "params": {"data": data}});
+        let text = json!({"tasks": [{"name": "Add", "steps": [step]}]}).to_string();
+        assert!(!text.contains("keep_order") && !may_hide_a_key(&text), "{text}");
+        let needs = |text: &str| model_capabilities(&[ModelStep { tool: "project.openText".into(), params: json!({"text": text}) }], None);
+        assert_eq!(needs(&text), ["unique-keep-order"]);
+        // Nested as a string inside another project's step, its `data` key is escaped.
+        let outer =
+            json!({"tasks": [{"name": "Open", "steps": [{"title": "Open", "command": "project.openText", "params": {"text": text}}]}]})
+                .to_string();
+        assert!(!outer.contains("keep_order"), "{outer}");
+        assert_eq!(needs(&outer), ["unique-keep-order"]);
+        // Two levels deeper still, its `data` key is escaped seven backslashes deep.
+        let open = |text: &str| {
+            json!({"tasks": [{"name": "Open", "steps": [{"title": "Open", "command": "project.openText", "params": {"text": text}}]}]})
+                .to_string()
+        };
+        let deepest = open(&open(&outer));
+        assert!(!deepest.contains("keep_order") && !deepest.contains("data\\\\\\\"") && names_data(&deepest), "{deepest}");
+        assert_eq!(needs(&deepest), ["unique-keep-order"]);
+        assert!(names_data(r#"{"data":1}"#) && !names_data(r#"{"database":1,"metadata":2,"rawdata":3}"#));
     }
 
     /// So does a saved `style.import`, `layer.addLayerFile`, `map.import` or `project.openText`
@@ -2379,6 +2573,26 @@ mod tests {
         }
     }
 
+    /// A saved step that opens a project from its text requires `layout-extent-numbers` when that
+    /// project numbers a frame's outlines, header or not, in a script too; and nothing when it
+    /// doesn't.
+    #[test]
+    fn an_opened_project_that_numbers_outlines_requires_it() {
+        let text = include_str!("../../../schema/fixtures/layout_extent_numbers.rgis");
+        let mut project: Value = serde_json::from_str(text).unwrap();
+        project.as_object_mut().unwrap().remove("requires");
+        let on = project.to_string();
+        let off = on.replace("\"extent_numbers\":true", "\"extent_numbers\":false");
+        assert_ne!(on, off);
+        let needs =
+            |id: &str, params: Value| model_capabilities(&[ModelStep { tool: id.into(), params }], None).contains(&"layout-extent-numbers");
+        for (text, wanted) in [(&on, true), (&off, false), (&on.replace("extent_numbers", "extent\\u005fnumbers"), true)] {
+            assert_eq!(needs("project.openText", json!({"text": text})), wanted, "{text}");
+            let line = format!("project.openText {}", json!({"text": text}));
+            assert_eq!(needs("script.run", json!({"script": line})), wanted, "in a script: {text}");
+        }
+    }
+
     /// `report.existingTemplate` imports a layout file as `layout.import` does, so a step of it
     /// requires what a `layout.import` of the same file does (#3226), by `text` or by `data`. Every
     /// `layout_*` fixture is walked, so a capability added with one and read for `layout.import`
@@ -2421,6 +2635,8 @@ mod tests {
             "layout-chart-facing",
             "layout-chart-outline",
             "layout-table-look",
+            "layout-colorbar-labels",
+            "layout-north-arrow-font",
             "layout-frame-border",
             "layout-text-size",
             "layout-scale-bar-details",
@@ -3546,6 +3762,106 @@ mod tests {
                 let saved = serde_json::to_value(Project::from_json(&document.to_string()).unwrap()).unwrap();
                 let expected = if required { json!(["layout-table-look"]) } else { Value::Null };
                 assert_eq!(saved.get("requires").cloned().unwrap_or(Value::Null), expected, "{id} {params}");
+            }
+        }
+    }
+
+    /// A colorbar's label size and decimals (#3437) require `layout-colorbar-labels`, in a saved
+    /// layout and in a saved command.
+    #[test]
+    fn colorbar_labels_capability_follows_saved_layouts_and_commands() {
+        use rustgis_map::layout::{COLORBAR_TEXT_PT, ElementKind};
+        let fixture = Project::from_json(include_str!("../../../schema/fixtures/layout_colorbar_labels.rgis")).unwrap();
+        let saved = serde_json::to_value(&fixture).unwrap();
+        assert_eq!(saved["requires"], json!(["layout-colorbar-labels"]));
+        let mut clean = fixture;
+        for e in &mut clean.layouts[0].elements {
+            if let ElementKind::Colorbar { text_size, decimals, .. } = &mut e.kind {
+                (*text_size, *decimals) = (COLORBAR_TEXT_PT, None);
+            }
+        }
+        let base = serde_json::to_value(&clean).unwrap();
+        assert!(base.get("requires").is_none(), "a plain colorbar needs nothing");
+        for (id, params, required) in [
+            ("layout.addElement", json!({"kind": "colorbar", "textSize": 12}), true),
+            ("layout.addElement", json!({"kind": "colorbar", "decimals": 0}), true),
+            ("layout.addElement", json!({"kind": "colorbar", "textSize": 8, "decimals": "auto"}), false),
+            ("layout.addElement", json!({"kind": "colorbar", "textSize": null, "decimals": null}), false),
+            ("layout.import", json!({"text": saved["layouts"][0].to_string()}), true),
+            ("layout.import", json!({"text": base["layouts"][0].to_string()}), false),
+        ] {
+            let script = format!("{id}= {params}");
+            for value in [
+                json!([{"name": "Task", "steps": [{"title": "Bar", "command": id, "params": params}]}]),
+                json!([{"name": "Script", "steps": [{"title": "Bar", "command": "script.run", "params": {"script": script}}]}]),
+            ] {
+                let mut document = base.clone();
+                document["tasks"] = value;
+                let saved = serde_json::to_value(Project::from_json(&document.to_string()).unwrap()).unwrap();
+                let has = saved["requires"].as_array().is_some_and(|r| r.contains(&json!("layout-colorbar-labels")));
+                assert_eq!(has, required, "{id} {params}");
+            }
+        }
+    }
+
+    /// A north arrow's font (#3467) requires `layout-north-arrow-font`, in a saved layout and in
+    /// a saved command.
+    #[test]
+    fn north_arrow_font_capability_follows_saved_layouts_and_commands() {
+        use rustgis_map::layout::{ElementKind, FontFamily};
+        let fixture = Project::from_json(include_str!("../../../schema/fixtures/layout_north_arrow_font.rgis")).unwrap();
+        let saved = serde_json::to_value(&fixture).unwrap();
+        assert_eq!(saved["requires"], json!(["layout-north-arrow-font"]));
+        let mut clean = fixture;
+        for e in &mut clean.layouts[0].elements {
+            if let ElementKind::NorthArrow { font, font_name, .. } = &mut e.kind {
+                (*font, *font_name) = (FontFamily::Sans, None);
+            }
+        }
+        let base = serde_json::to_value(&clean).unwrap();
+        assert!(base.get("requires").is_none(), "a plain north arrow needs nothing");
+        // Project texts a step opens: without the header an older reader would drop the font.
+        let mut headerless = saved.clone();
+        headerless.as_object_mut().unwrap().remove("requires");
+        let mut generic = headerless.clone();
+        generic["layouts"][0]["elements"][1]["kind"]["NorthArrow"].as_object_mut().unwrap().remove("font_name");
+        // Its key written with an escape, in a project whose name doesn't spell it.
+        let mut escaped = headerless.clone();
+        escaped["name"] = json!("Arrow");
+        let escaped = escaped.to_string().replace("\"font", "\"\\u0066ont");
+        let stepped = |params: Value| {
+            let mut p = base.clone();
+            p["tasks"] = json!([{"name": "Inner", "steps": [{"title": "Add", "command": "layout.addElement", "params": params}]}]);
+            p.to_string()
+        };
+        for (id, params, required) in [
+            ("project.openText", json!({"text": headerless.to_string()}), true),
+            ("project.openText", json!({"text": saved.to_string()}), true),
+            ("project.openText", json!({"text": generic.to_string()}), true),
+            ("project.openText", json!({"text": escaped}), true),
+            ("project.openText", json!({"text": stepped(json!({"kind": "northArrow", "font": "serif"}))}), true),
+            ("project.openText", json!({"text": stepped(json!({"kind": "text", "font": "serif"}))}), false),
+            ("project.openText", json!({"text": base.to_string()}), false),
+            // Left out on purpose: it names no element kind, and a text takes a font too.
+            ("layout.update", json!({"element": 2, "font": "serif"}), false),
+            ("layout.addElement", json!({"kind": "northArrow", "font": "serif"}), true),
+            ("layout.addElement", json!({"kind": "northArrow", "font": "DejaVu Serif"}), true),
+            ("layout.addElement", json!({"kind": "northArrow", "font": "sans-serif"}), false),
+            ("layout.addElement", json!({"kind": "northArrow", "font": null}), false),
+            ("layout.addElement", json!({"kind": "text", "font": "serif"}), false),
+            ("layout.import", json!({"text": saved["layouts"][0].to_string()}), true),
+            ("layout.import", json!({"text": base["layouts"][0].to_string()}), false),
+        ] {
+            let script = format!("{id} {params}");
+            for value in [
+                json!([{"name": "Task", "steps": [{"title": "Arrow", "command": id, "params": params}]}]),
+                json!([{"name": "Script", "steps": [{"title": "Arrow", "command": "script.run", "params": {"script": script}}]}]),
+            ] {
+                let mut document = base.clone();
+                document["tasks"] = value;
+                let saved = serde_json::to_value(Project::from_json(&document.to_string()).unwrap()).unwrap();
+                let has = saved["requires"].as_array().is_some_and(|r| r.contains(&json!("layout-north-arrow-font")));
+                assert_eq!(has, required, "{id} {params}");
             }
         }
     }

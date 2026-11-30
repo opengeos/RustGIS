@@ -124,8 +124,10 @@ that it cannot keep.
 Text that doesn't match becomes empty, and a notice counts those rows and shows the first
 few; undo brings the text back. Digits past the microsecond are rounded to it, and a notice
 counts those. A field with text and none of it a date is refused and stays text. A field with
-a domain, subtypes or contingent values, or one a definition query or display filter would no
-longer read as dates (comparing it with a number), is refused.
+a domain, subtypes, a subtype default, contingent values or a calculation rule, or one a
+definition query or display filter would no longer read as dates (comparing it with a number),
+is refused. Design names its field ignoring case, so with two fields named the same but for case
+it belongs to the first of them.
 
 #### Editing a standalone table
 
@@ -553,10 +555,11 @@ east–west), and the tool says how many features reach that far. For a layer in
 (see above), the tolerance is a length in that system, the same everywhere. A feature without
 geometry is left out, and the tool says how many. A tolerance of 0 leaves every line and polygon as
 it is. Otherwise a line or polygon with a coordinate missing, or a longitude too far out to place,
-is left as it was; a latitude past ±90° is taken as the pole; a line part of fewer than 2 vertices
-beside a longer one is left out; and, in a run that can't be canceled, a feature too intricate to
-simplify whole within the work allowed keeps more vertices than asked in part of it (a run you can
-cancel takes no limit, looking at Cancel within each feature). The tool says how many of each.
+is left as it was; in longitude/latitude, a latitude past ±90° is taken as the pole; a line part of
+fewer than 2 vertices beside a longer one is left out; and, in a run that can't be canceled, a
+feature too intricate to simplify whole within the work allowed keeps more vertices than asked in
+part of it (a run you can cancel takes no limit, looking at Cancel within each feature). The tool
+says how many of each.
 
 **Kernel Density** (`kernelDensity`) calculates a continuous magnitude-per-unit-area raster
 surface from point features using a Quartic (biweight, default) or Gaussian kernel (truncated at 3σ and
@@ -883,12 +886,14 @@ gp.run={"tool":"split","params":{"input":"roads","split":"districts","field":"na
 Clip, Erase, Intersect, Identity, Union, Symmetrical Difference, Update and Split leave out a
 feature of the clip, erase, overlay, update or split layer with no polygon, and say how many: one
 without geometry, a point or line in the polygon layer (as Minimum Bounding Geometry's flat hulls
-are), or an empty polygon. Clip also leaves out a mask whose polygons, unioned, have no area, and
-the others a feature of several parts that, unioned, come to nothing (Update writes it as it is),
-saying how many. Clip also says how many input features it leaves out for having no geometry, or
-an empty one. When none of the features of that layer is left, Clip, Intersect and Split, whose
-result would be empty, stop with an error. In all of them, a feature selected twice in that layer is
-used once.
+are), an empty polygon, or one with a coordinate that isn't a number. Clip also leaves out a mask
+whose polygons, unioned, have no area, and the others a feature of several parts that, unioned, come
+to nothing (Update writes it as it is), saying how many. An input polygon with a coordinate that
+isn't a number is left out by Clip, Intersect and Split and kept uncut by the others, and a line is
+broken at one; each is said, with how many. Clip also says how many input features it leaves out
+for having no geometry, or an empty one. When none of the features of that layer is left, Clip,
+Intersect and Split, whose result would be empty, stop with an error. In all of them, a feature
+selected twice in that layer is used once.
 
 **Near** (`near`) copies `input` and adds, for each feature, the nearest feature of `near`: its OID
 as the attribute table shows it (`near_fid`), the distance to it (`near_dist`, in `units`,
@@ -1549,7 +1554,10 @@ You can install the tools again at any time. In the browser,
 **Remove** unloads the tools and stops loading them when RustGIS starts.
 
 An existing desktop runner is kept when RustGIS updates. To update a runner installed by RustGIS
-in place, run `gp.installGeolibre` from the command line in the updated RustGIS build. It downloads
+in place, run `gp.installGeolibre` from the command line in the updated RustGIS build, as the
+same user as the desktop app and with the same `RUSTGIS_APP_DATA_DIR` (and on Linux
+`XDG_DATA_HOME`), or none when the app uses the default folder; another folder installs a second
+runner the app doesn't use. It downloads
 and checks the replacement before changing the installed program, so a download or verification
 failure leaves the installed runner in place. Restart the desktop app afterwards to reload its
 tools. For a runner you located yourself, download the new release and use **Locate…**.

@@ -140,7 +140,9 @@ fn a_saved_layout_file_requires_what_its_elements_use_and_reads_back_the_same() 
         ("legend-subtitle", include_str!("../../../../schema/fixtures/layout_legend_subtitle.rgis")),
         ("legend-nested-sizes", include_str!("../../../../schema/fixtures/layout_legend_nested_sizes.rgis")),
         ("extent-indicators", include_str!("../../../../schema/fixtures/layout_extent_indicators.rgis")),
+        ("extent-numbers", include_str!("../../../../schema/fixtures/layout_extent_numbers.rgis")),
         ("legend-order", include_str!("../../../../schema/fixtures/layout_legend_order.rgis")),
+        ("legend-column-breaks", include_str!("../../../../schema/fixtures/layout_legend_column_breaks.rgis")),
         ("picture-source", include_str!("../../../../schema/fixtures/layout_picture_source.rgis")),
         ("scale-grid-text", include_str!("../../../../schema/fixtures/layout_scale_grid_text.rgis")),
         ("page-color", include_str!("../../../../schema/fixtures/layout_page_color.rgis")),
@@ -173,6 +175,8 @@ fn a_layout_file_requires_nothing_for_other_layouts_or_saved_commands() {
     document["tasks"] = json!([{"name": "Task", "steps": [{"title": "Wrap", "command": "layout.addElement", "params": {"kind": "text", "text": "A", "wrap": true}}]}]);
     let mut s = Session::new(Project::from_json(&document.to_string()).unwrap());
     s.run("layout.new", &json!({"page": "a4", "template": "map"})).unwrap();
+    // On the map view: an open layout is the project's own requirement (#3446).
+    s.run("layout.close", &Value::Null).unwrap();
     let project = serde_json::to_value(&s.project).unwrap();
     assert_eq!(project["requires"], json!(["layout-element-wrap", "layout-element-background"]));
     let (_, background) = saved_file(&mut s, 0, "other-background");

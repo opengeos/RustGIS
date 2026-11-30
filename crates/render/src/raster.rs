@@ -9,6 +9,7 @@
 use rustgis_data::raster::{BandStats, ColorHint, Raster, Reprojection};
 use rustgis_geom::{Coord, Extent, extent_to_merc, lonlat_to_merc};
 use rustgis_map::Globe;
+use rustgis_map::generalize::{block_step, box_passes, box_radii, generalise_sigma};
 use rustgis_map::projection::Flat;
 use rustgis_map::raster::{
     Colorizer, Flats, GENERALIZE_MAX, RasterMask, RasterRenderer, RasterStyle, Resampling, Rock, hillshade, relief_hillshade, slope,
@@ -68,11 +69,10 @@ fn direct_of(r: &Raster, place: Place) -> Option<Reprojection> {
     map.to(r.crs).ok()
 }
 
-/// A whole geographic turn has exactly this many columns. Compare the grid's span rather
-/// than truncating `360 / pixel_width`: a regional grid can end partway through that column.
+/// A whole geographic turn has exactly this many columns ([`Raster::full_turn_width`], which the
+/// profiles' bilinear reads share).
 pub(crate) fn full_turn_width(r: &Raster) -> Option<i64> {
-    let span = f64::from(r.width) * r.transform.pixel_width.abs();
-    (r.transformer().is_geographic() && (span - 360.0).abs() <= 360.0 * 16.0 * f64::EPSILON).then_some(i64::from(r.width))
+    r.full_turn_width()
 }
 
 /// The value of `band` at a pixel, unless it is no data, masked or outside the grid.
@@ -140,6 +140,9 @@ pub(crate) fn draw(
 const WINDOW_GRID: usize = 17;
 /// Why a part in view was drawn from a coarser level than it needs.
 const TOO_LARGE: &str = "the view is too large a part of the image to read at the resolution it needs";
+/// Why a generalised relief's part in view was read with less of its reach than it smooths.
+const GENERALISE_CUT: &str = "its generalisation reaches farther past the view than can be read at the resolution it needs, so \
+     near the view's edges it is smoothed from fewer cells: a smaller generalisation or a smaller view draws it whole";
 /// Why a turned layer is drawn from its overview.
 const TURNED: &str = "turned, it is drawn from its overview, not at the resolution the view needs";
 
@@ -232,31 +235,49 @@ pub(crate) fn draw_in_place(
     // A pixel past each side for bilinear sampling, or the cells flat ground's detail averages
     // (#3143), or a generalised relief smooths (#3145), so the part's edge is drawn as the whole
     // image's.
+    let least = match style.renderer {
+        RasterRenderer::ShadedRelief { flats: Some(f), .. } if f.amount > 0.0 => f.size.min(Flats::MAX_SIZE) + 1,
+        _ => 1,
+    };
     let pad = |l: &rustgis_data::raster::cog::Level| {
-        let flats = match style.renderer {
-            RasterRenderer::ShadedRelief { flats: Some(f), .. } if f.amount > 0.0 => f.size.min(Flats::MAX_SIZE) + 1,
-            _ => 1,
-        };
-        let Some(generalize) = generalisation(&style.renderer) else { return flats };
+        let Some(generalize) = generalisation(&style.renderer) else { return least };
         let scale = (f64::from(r.width) / f64::from(l.width.max(1)), f64::from(r.height) / f64::from(l.height.max(1)));
         let sy = generalise_sigma(generalize, r, scale, 0.0).1;
         // Along the rows, at the rows nearest a pole the part reaches, as the smoothing reads them.
         let sx = |row: f64| generalise_sigma(generalize, r, scale, row.clamp(0.0, f64::from(r.height))).0;
         let past = generalised_reach(sx(want.rows.0).max(sx(want.rows.1)), sy).1 as f64 * scale.1;
         let (reach_x, reach_y) = generalised_reach(sx(want.rows.0 - past).max(sx(want.rows.1 + past)), sy);
-        flats.max(u32::try_from(reach_x.max(reach_y)).unwrap_or(u32::MAX))
+        least.max(u32::try_from(reach_x.max(reach_y)).unwrap_or(u32::MAX))
     };
-    let mut window = None;
+    let (mut window, mut cut) = (None, false);
     while let Some(l) = levels.get(level) {
-        let pad = pad(l);
-        // The part in view, in the level's pixels, `pad` past each side.
+        // The part in view, in the level's pixels, `pad` past each side, when it fits.
         let (sx, sy) = (f64::from(l.width) / f64::from(r.width.max(1)), f64::from(l.height) / f64::from(r.height.max(1)));
         let edge = |v: f64, k: f64, max: u32| ((v * k).floor() as i64).clamp(0, i64::from(max)) as u32;
-        let cols: Vec<(u32, u32)> = strips.iter().map(|c| padded((edge(c.0, sx, l.width), edge(c.1, sx, l.width)), pad, l.width)).collect();
-        let rows = padded((edge(want.rows.0, sy, l.height), edge(want.rows.1, sy, l.height)), pad, l.height);
-        if cols.iter().all(|cols| rustgis_tiles::cog::raster::fits(address, level, *cols, rows, &read)) {
+        let part = |pad: u32| {
+            let cols: Vec<(u32, u32)> =
+                strips.iter().map(|c| padded((edge(c.0, sx, l.width), edge(c.1, sx, l.width)), pad, l.width)).collect();
+            let rows = padded((edge(want.rows.0, sy, l.height), edge(want.rows.1, sy, l.height)), pad, l.height);
+            cols.iter().all(|cols| rustgis_tiles::cog::raster::fits(address, level, *cols, rows, &read)).then_some((cols, rows))
+        };
+        let full = pad(l);
+        if let Some((cols, rows)) = part(full) {
             window = Some((level, cols, rows));
             break;
+        }
+        // A generalisation reaching farther past the view than the tiles kept hold at the level
+        // the view needs (#3145) is read there with as much of its reach as fits, the most that
+        // does, rather than the view from a coarser level: said.
+        if level == needed && full > least && part(least).is_some() {
+            let (mut fits, mut over) = (least, full);
+            while over - fits > 1 {
+                let mid = fits + (over - fits) / 2;
+                if part(mid).is_some() { fits = mid } else { over = mid }
+            }
+            if let Some((cols, rows)) = part(fits) {
+                (window, cut) = (Some((level, cols, rows)), true);
+                break;
+            }
         }
         // Too large a part for the tiles kept (a view far wider than the screen, a file of many
         // bands stored together): a coarser level.
@@ -332,6 +353,7 @@ pub(crate) fn draw_in_place(
         // Read coarser than the view needs (too large a part for the tiles kept): the map shows
         // it, an export refuses it.
         (false, false) if level > needed => Err(TOO_LARGE.into()),
+        (false, false) if cut => Err(GENERALISE_CUT.into()),
         (false, false) => Ok(false),
     }
 }
@@ -893,38 +915,6 @@ struct SmoothLimits {
     reads: usize,
 }
 
-/// The widest Gaussian a generalised Shaded Relief smooths with, in the cells it smooths.
-const MAX_SIGMA_CELLS: f64 = 256.0;
-
-/// The radii of three box filters that, passed one after another, are about a Gaussian of
-/// `sigma` cells: boxes of two neighbouring odd widths, as many of each as bring their variance
-/// nearest `sigma²` (the Fast Almost Gaussian Filter's method). Under about half a cell, none.
-fn box_radii(sigma: f64) -> [usize; 3] {
-    let s2 = if sigma.is_finite() { sigma.clamp(0.0, MAX_SIGMA_CELLS).powi(2) } else { 0.0 };
-    let mut low = (4.0 * s2 + 1.0).sqrt().floor() as usize;
-    if low.is_multiple_of(2) {
-        low -= 1;
-    }
-    let l = low as f64;
-    let wide = ((12.0 * s2 - 3.0 * l * l - 12.0 * l - 9.0) / (-4.0 * l - 4.0)).round();
-    [0.0, 1.0, 2.0].map(|i| if i < wide { (low - 1) / 2 } else { low.div_ceil(2) })
-}
-
-/// A generalisation's Gaussian (#3145) over `metres`, in cells of `r` made `scale` times larger (a
-/// coarser level's), each way: along the row `row` of `r` (a geographic grid's cells narrow toward
-/// the poles), and down the columns.
-fn generalise_sigma(metres: f64, r: &Raster, scale: (f64, f64), row: f64) -> (f64, f64) {
-    let (x, y) = if r.crs.is_geographic() {
-        let (x, y) = r.cell_size();
-        let lat = r.transform.to_world(0.0, row).y.to_radians().cos().abs().max(0.01);
-        (x.abs() * 111_320.0 * lat, y.abs() * 110_574.0)
-    } else {
-        r.cell_size_ground_m()
-    };
-    let sigma = |cell: f64| if cell.abs() > 0.0 && metres.is_finite() { metres / cell.abs() } else { 0.0 };
-    (sigma(x * scale.0), sigma(y * scale.1))
-}
-
 /// How many cells past those it lights a smoothing of `sigma` cells, in blocks of `step`, reads:
 /// its boxes' reach, and a light's neighbours.
 fn smoothing_reach(sigma: f64, step: i64) -> i64 {
@@ -946,48 +936,11 @@ fn padded((from, to): (u32, u32), pad: u32, len: u32) -> (u32, u32) {
     (from.saturating_sub(pad), to.saturating_add(pad).saturating_add(1).min(len))
 }
 
-/// Cells to a block's side for a Gaussian of `sigma` cells at its widest: as many as make it fit
-/// [`MAX_SIGMA_CELLS`], at least 1.
-fn block_step(sigma: f64) -> i64 {
-    // At most a block of 2³² cells a side, larger than any grid, so the sums stay in range.
-    let fits = (sigma / MAX_SIGMA_CELLS).ceil();
-    if fits > 1.0 { fits.min(4_294_967_296.0) as i64 } else { 1 }
-}
-
 /// [`smoothing_reach`] along the rows and down the columns, for a Gaussian of `sx` and `sy` cells,
 /// in the blocks it is smoothed in ([`block_step`]).
 fn generalised_reach(sx: f64, sy: f64) -> (i64, i64) {
     let step = block_step(sx.max(sy));
     (smoothing_reach(sx, step), smoothing_reach(sy, step))
-}
-
-/// Box filters of `radii` passed one after another along `line`, the cells past its ends counting
-/// as 0: each pass makes every value the mean of the `2 × rad + 1` around it. What a pass spreads
-/// past the ends is kept for the next one, so the line ends up as one filter of the three boxes'
-/// kernel. `buf` and `tmp` are work space.
-fn box_passes(line: &mut [f64], radii: [usize; 3], buf: &mut Vec<f64>, tmp: &mut Vec<f64>) {
-    let reach: usize = radii.iter().sum();
-    if reach == 0 || line.is_empty() {
-        return;
-    }
-    buf.clear();
-    buf.resize(reach, 0.0);
-    buf.extend_from_slice(line);
-    buf.resize(line.len() + 2 * reach, 0.0);
-    for rad in radii.into_iter().filter(|r| *r > 0) {
-        tmp.clear();
-        tmp.extend_from_slice(buf);
-        let width = (2 * rad + 1) as f64;
-        let mut sum: f64 = tmp.iter().take(rad).sum();
-        for (i, out) in buf.iter_mut().enumerate() {
-            sum += tmp.get(i + rad).copied().unwrap_or(0.0);
-            if i > rad {
-                sum -= tmp.get(i - rad - 1).copied().unwrap_or(0.0);
-            }
-            *out = sum / width;
-        }
-    }
-    line.copy_from_slice(&buf[reach..reach + line.len()]);
 }
 
 /// How sparse the sample of a block of `step` cells a side is: every `every`-th cell each way, from
@@ -1012,7 +965,7 @@ fn sample_every(step: i64, blocks: usize, reads: usize) -> i64 {
 /// reaches, and the filter's reach past them, the valid heights smoothed with a Gaussian of a
 /// size in metres (three box passes each way), no data left out (each height is the filter's
 /// weighted mean of the valid ones). With more cells than [`MAX_SMOOTH_CELLS`] (its work space
-/// counted), or a Gaussian wider than [`MAX_SIGMA_CELLS`] cells, it smooths square blocks of cells
+/// counted), or a Gaussian wider than [`rustgis_map::generalize::MAX_SIGMA_CELLS`] cells, it smooths square blocks of cells
 /// and reads between the blocks' centres. A block is the mean height of its cells, or, past
 /// [`MAX_SMOOTH_READS`] cells, of a regular sample of them. Blocks sit on the grid, at multiples of
 /// their size, so where the view is doesn't move them.
@@ -1599,6 +1552,7 @@ mod tests {
     use rustgis_data::raster::{ColorHint, Crs, GeoTransform};
     use rustgis_geom::lonlat_to_merc;
     use rustgis_map::Camera;
+    use rustgis_map::generalize::MAX_SIGMA_CELLS;
     use rustgis_map::raster::RasterStyle;
 
     use super::*;

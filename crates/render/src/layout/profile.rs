@@ -16,7 +16,7 @@ pub struct ProfileSamples {
     pub metres: Vec<f64>,
     /// The band's value at each sample; `None` where it has no data.
     pub values: Vec<Option<f64>>,
-    /// The section line's length in the raster's cells, when it is more than the samples read
+    /// About the section line's length in the raster's cells, when it is more than the samples read
     /// ([`MAX_PROFILE_SAMPLES`]).
     pub cells: Option<usize>,
 }
@@ -30,7 +30,7 @@ impl ProfileSamples {
     }
 }
 
-/// How many points of the line a profile probes to count the raster's cells it crosses.
+/// How many points of the line a profile probes to measure its length in the raster's cells.
 const CELL_PROBES: usize = 64;
 
 /// A profile's frame, section line and raster in `layout` over `maps`, and what it reads along
@@ -90,7 +90,7 @@ pub fn profile_samples(layout: &Layout, maps: &[Map], p: &Profile) -> Result<(Pr
         let (x, y) = swap((along, across));
         cam.try_to_map(x, y, fw, fh).and_then(|m| map.to_lonlat(m)).filter(|c| c.x.is_finite() && c.y.is_finite())
     };
-    // The cells the line crosses, counted along it in the raster's own grid.
+    // About the line's length in the raster's cells, measured along it in the raster's own grid.
     let cell = |c: Coord| r.transformer().from_lonlat(c).map(|w| r.transform.to_pixel(w));
     let probes: Vec<(f64, f64)> =
         (0..=CELL_PROBES).filter_map(|i| lonlat(a + (b - a) * i as f64 / CELL_PROBES as f64).and_then(cell)).collect();
@@ -496,9 +496,8 @@ pub(super) fn draw_profile(pm: &mut Canvas, r: Rect, p: &Profile, (samples, sect
         let cy = r.y() + head / 2.0;
         text::text_at(pm, &first, start + 2.0 * k, cy, name_px, colour, true, text::Align::Left, false);
         text::text_at(pm, &second, start + length - 2.0 * k, cy, name_px, colour, true, text::Align::Right, false);
-        if !p.title.trim().is_empty() {
-            let x = start + 2.0 * k + width(&first, name_px, true) + 4.0 * k;
-            text::text_at(pm, p.title.trim(), x, cy, title_px, ink, true, text::Align::Left, false);
+        if let (x, Some(title)) = profile_title_fit(p.title.trim(), [&first, &second], start, length, k) {
+            text::text_at(pm, &title, x, cy, title_px, ink, true, text::Align::Left, false);
         }
     } else {
         let (cx, align) =
@@ -509,6 +508,38 @@ pub(super) fn draw_profile(pm: &mut Canvas, r: Rect, p: &Profile, (samples, sect
             text::text_at(pm, p.title.trim(), cx, start + name_px * 2.0, title_px, ink, true, align, false);
         }
     }
+}
+
+/// A horizontal profile's `title` as it is drawn after the first of its section's `names` (#3316),
+/// the profile running `length` pixels from `start` at `k` pixels a point: where it starts, and
+/// its text, shortened with an ellipsis to the room before the second name, `None` when not even
+/// one character fits (or it has none). [`profile_title_cut`] says it.
+pub(super) fn profile_title_fit(title: &str, [first, second]: [&str; 2], start: f32, length: f32, k: f32) -> (f32, Option<String>) {
+    let (name_px, title_px) = (PROFILE_NAME_PT * 1.33 * k, PROFILE_TITLE_PT * 1.33 * k);
+    let width = |s: &str, px: f32| text::measure(s, px / 1.33, true);
+    let x = start + 2.0 * k + width(first, name_px) + 4.0 * k;
+    let room = start + length - 2.0 * k - width(second, name_px) - 4.0 * k - x;
+    let drawn = if title.is_empty() || room <= 0.0 { None } else { shortened(title, room, |t| width(t, title_px)) };
+    (x, drawn)
+}
+
+/// Whether profile `p`, drawn in `r` at `ppp` pixels a point, draws its title shortened or leaves
+/// it out ([`profile_title_fit`]): a horizontal one whose title is wider than the room between its
+/// section's names. A profile drawn as its placeholder, or not at all, says nothing of its title
+/// (its own notice says why: [`profile_note`]).
+pub(super) fn profile_title_cut(layout: &Layout, maps: &[Map], p: &Profile, r: Rect, ppp: f32) -> bool {
+    let title = p.title.trim();
+    // A title in a transparent ink draws nothing to cut, as a text without ink.
+    if title.is_empty() || !p.side.is_horizontal() || p.color.unwrap_or(INK).a() == 0 {
+        return false;
+    }
+    let Ok((samples, section)) = profile_samples(layout, maps, p) else { return false };
+    let (_, _, (_, _, plot)) = profile_strips(p, (&samples, &section), r.height(), ppp, false);
+    if plot < 2.0 * ppp || samples.range().is_none() {
+        return false;
+    }
+    let second = format!("{}'", section.name);
+    profile_title_fit(title, [&section.name, &second], r.x(), r.width(), ppp).1.as_deref() != Some(title)
 }
 
 /// The place along the frame's side (points) where the ground distance from the section's start is

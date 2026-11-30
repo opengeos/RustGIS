@@ -111,6 +111,8 @@ pub const CAPABILITIES: &[&str] = &[
     "layout-chart-facing",
     "layout-chart-outline",
     "layout-table-look",
+    "layout-colorbar-labels",
+    "layout-north-arrow-font",
     "field-generation",
     "field-package",
     FIELD_CONFLICTS,
@@ -129,7 +131,9 @@ pub const CAPABILITIES: &[&str] = &[
     "layout-legend-subtitle",
     "layout-legend-nested-sizes",
     "layout-extent-indicators",
+    "layout-extent-numbers",
     "layout-legend-order",
+    "layout-legend-column-breaks",
     "layout-picture-source",
     "layout-scale-bar-details",
     "label-guide",
@@ -152,6 +156,7 @@ pub const CAPABILITIES: &[&str] = &[
     "shaded-relief-flats",
     "layout-publication-crs",
     "shaded-relief-generalize",
+    PROJECT_OPEN_LAYOUT,
 ];
 /// An offline area keeping the versions that lost a sync or a Bring Back
 /// (`OfflineArea::conflicts`, #2468): an older reader would save it again without them.
@@ -163,6 +168,9 @@ pub(crate) const NATIVE_COORDINATES: &str = "native-coordinates";
 /// (`Project::coordinate_system`, `Project::crs_from_first_layer`, #2032 C3a): an older reader
 /// would save it again without them.
 pub(crate) const PROJECT_CRS: &str = "project-crs";
+/// A project saved with a layout open (`Project::open_layout`, #3446): an older reader would
+/// save it again without it.
+pub(crate) const PROJECT_OPEN_LAYOUT: &str = "project-open-layout";
 /// Independent marker sizes alongside classified point colours (`Layer::size_by`).
 pub(crate) const SIZE_BY_CAPABILITY: &str = "classified-point-size";
 /// The most entries a document's `requires` may list: past it the document is refused without
@@ -475,6 +483,10 @@ pub struct Project {
     #[serde(default)]
     #[cfg_attr(feature = "schema", schemars(with = "Vec<crate::schema::Open>"))]
     pub layouts: Vec<rustgis_map::layout::Layout>,
+    /// The layout shown when the project was saved, an index into `layouts`; none is the map
+    /// view. Kept as the session's open layout after each command, and opened with the project.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub open_layout: Option<usize>,
     /// Folder connections shown in the Browser.
     #[serde(default)]
     pub folders: Vec<String>,
@@ -1353,6 +1365,7 @@ impl Project {
             next_table_id: 1,
             gp_history: Vec::new(),
             layouts: Vec::new(),
+            open_layout: None,
             folders: Vec::new(),
             styles: Vec::new(),
             ramps: Vec::new(),
@@ -1563,6 +1576,13 @@ impl Project {
     /// with the part of the project it is about.
     pub(crate) fn normalize_opened(&mut self) -> Vec<(ReadPart, NoticeText)> {
         let mut notices = self.repair(true, "while opening the project");
+        // Frames centred where their map's projection can't show the centre (a pole on Web
+        // Mercator) are drawn centred elsewhere: one counted notice for them all, as
+        // `layout.import` says it (#2684). Said as the project opens only, not on each later
+        // repair (a map imported, a layer file added), which leaves the layouts as they were.
+        if let Some(said) = crate::cmd::layout::unplaced_in_layouts(&self.layouts, &self.maps, None) {
+            notices.push((ReadPart::Layouts, said.into()));
+        }
         // Pages naming a map the project doesn't have are drawn over the active map (#3191).
         use crate::cmd::presentation::{PagesOf, pages_without_their_map};
         notices.extend(pages_without_their_map(self, PagesOf::All).map(|notice| (ReadPart::Items, notice)));
@@ -1852,6 +1872,12 @@ impl Project {
         }
         notices.extend(done.notices(&self.name, when));
         notices
+    }
+
+    /// The layout the project was saved with open, as a session opens it; an index the project
+    /// has no layout for is the map view.
+    pub(crate) fn saved_open_layout(&self) -> Option<usize> {
+        self.open_layout.filter(|i| *i < self.layouts.len())
     }
 
     pub fn map(&self) -> &Map {
@@ -2920,6 +2946,7 @@ impl Durable for Project {
             next_table_id: _,
             gp_history,
             layouts: _,
+            open_layout: _,
             folders: _,
             styles: _,
             ramps: _,

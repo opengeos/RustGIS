@@ -854,6 +854,7 @@ fn elements_add_hit_and_remove_with_surrounds() {
             extent_color: INDICATOR_COLOR,
             extent_width: INDICATOR_WIDTH,
             more_extents: Vec::new(),
+            extent_numbers: false,
             border_color: FRAME_BORDER_COLOR,
             border_width: FRAME_BORDER_WIDTH,
             bearing: 0.0,
@@ -1352,6 +1353,7 @@ fn mgrs_labels_need_a_wgs84_utm_zone() {
                 extent_color: INDICATOR_COLOR,
                 extent_width: INDICATOR_WIDTH,
                 more_extents: Vec::new(),
+                extent_numbers: false,
                 border_color: FRAME_BORDER_COLOR,
                 border_width: FRAME_BORDER_WIDTH,
                 bearing: 0.0,
@@ -2047,6 +2049,29 @@ fn a_legends_layer_order_saves_only_when_set_and_loads_into_range() {
     assert_eq!((saved.as_array().unwrap().len(), cut), (MAX_LEGEND_EXCLUDED, 1));
 }
 
+/// The layers a legend starts its columns at (#3445) save only when set; a hand-edited file's keep
+/// one entry a name and no more than the columns after the first, what is cut being counted, and
+/// its own columns stay as they were.
+#[test]
+fn a_legends_column_breaks_save_only_when_set_and_load_into_range() {
+    use serde_json::json;
+    let set = r#"{"Legend":{"frame":1,"title":"L","all_classes":false,"hide_other":false,"column_breaks":["b","a"],"columns":3}}"#;
+    let k: ElementKind = serde_json::from_str(set).unwrap();
+    assert_eq!(serde_json::to_string(&k).unwrap(), set);
+    let load = |given: &[&str]| {
+        let frame = json!({"id": 1, "name": "f", "x": 0, "y": 0, "w": 100, "h": 100,
+            "kind": {"MapFrame": {"map": "M", "center": {"x": 0, "y": 0}, "scale": 1e6}}});
+        let legend = json!({"id": 2, "name": "l", "x": 0, "y": 0, "w": 50, "h": 50,
+            "kind": {"Legend": {"frame": 1, "title": "L", "all_classes": false, "hide_other": false, "column_breaks": given}}});
+        let mut l: Layout = serde_json::from_value(json!({"name": "x", "width": 297, "height": 210, "elements": [frame, legend]})).unwrap();
+        let repairs = l.clamp();
+        let saved = serde_json::to_value(&l.element(2).unwrap().kind).unwrap()["Legend"]["column_breaks"].clone();
+        (saved, repairs.elements_adjusted, repairs.elements_cut)
+    };
+    assert_eq!(load(&["B", "a", "b"]), (json!(["B", "a"]), 1, 1));
+    assert_eq!(load(&["a", "b", "c", "d", "e", "f", "g"]), (json!(["a", "b", "c", "d", "e"]), 1, 1));
+}
+
 /// A legend's class labels (#3187) save only when set; a hand-edited file's are brought into
 /// range and counted, and never fail the read.
 #[test]
@@ -2147,6 +2172,7 @@ fn a_profile_keeps_to_its_frames_side() {
             extent_color: INDICATOR_COLOR,
             extent_width: INDICATOR_WIDTH,
             more_extents: Vec::new(),
+            extent_numbers: false,
             border_color: FRAME_BORDER_COLOR,
             border_width: FRAME_BORDER_WIDTH,
             bearing: 0.0,
@@ -2202,4 +2228,29 @@ fn a_profile_keeps_to_its_frames_side() {
     assert!(l.clamp().is_empty() && l.element(id).is_some_and(|e| e.y == 5103.0));
     // Its frame removed, it goes with it.
     assert!(l.remove(f) && l.element(id).is_none());
+}
+
+/// A file's colorbar label size and decimals out of range are brought into it and counted as one
+/// adjusted element; ones in range, or the automatic decimals, are counted as none (#3437).
+#[test]
+fn a_colorbars_label_size_and_decimals_out_of_range_are_counted() {
+    for (size, decimals, kept, adjusted) in [
+        (12.0, serde_json::json!(2), (12.0, Some(2)), 0),
+        (8.0, serde_json::json!("auto"), (8.0, None), 0),
+        (500.0, serde_json::json!(2), (100.0, Some(2)), 1),
+        (12.0, serde_json::json!(40), (12.0, Some(MAX_COLORBAR_DECIMALS)), 1),
+        (12.0, serde_json::json!(-1), (12.0, None), 1),
+    ] {
+        let kind = serde_json::json!({"Colorbar": {"frame": 1, "text_size": size, "decimals": decimals}});
+        let mut l = Layout::new("Page", 120.0, 90.0);
+        l.add(
+            "Frame",
+            (0.0, 0.0, 50.0, 50.0),
+            serde_json::from_value(serde_json::json!({"MapFrame":{"map":"m", "center":{"x":0,"y":0}, "scale":1000000}})).unwrap(),
+        );
+        let id = l.add("Colorbar", (60.0, 10.0, 40.0, 15.0), serde_json::from_value(kind).unwrap());
+        let repairs = l.clamp();
+        let Some(ElementKind::Colorbar { text_size, decimals: d, .. }) = l.element(id).map(|e| &e.kind) else { panic!("a colorbar") };
+        assert_eq!(((*text_size, *d), repairs.elements_adjusted), (kept, adjusted), "{size} {decimals}");
+    }
 }

@@ -299,6 +299,10 @@ object without a width or with one above 0 require it too (only a chart takes th
 a width of 0 need nothing. A saved `layout.import` whose `text` has such a chart requires it as
 well.
 
+Projects saved with a layout open (`open_layout`) require `project-open-layout`, so an older
+reader refuses them instead of saving them again without it (#3446). A project saved on the map
+view has no such key and requires nothing for it.
+
 Projects with a layout table whose columns are chosen (`fields` on a table element), whose text
 isn't 8 points (`text_size`) or whose header is off (`header`) require `layout-table-look`, so an
 older reader refuses them instead of drawing the whole table and saving it again without (#3409).
@@ -306,6 +310,21 @@ In a hand-edited file, a text size outside 4 to 100 points is brought into that 
 as a value out of range. Saved `layout.addElement` commands for a table with any of them, and
 `layout.update` commands that give `fields` or `header`, require it too; `null` needs nothing. A
 saved `layout.import` whose `text` has such a table requires it as well.
+
+Projects with a layout colorbar whose labels aren't 8 points (`text_size`) or have their decimals
+chosen (`decimals`) require `layout-colorbar-labels`, so an older reader refuses them instead of
+drawing the default labels and saving the colorbar again without (#3437). In a hand-edited file, a
+text size outside 4 to 100 points or a count of decimals past 6 is brought into range on read, and
+one that is no count reads as automatic. Saved `layout.addElement` commands for a colorbar with
+either require it too, as does a saved `layout.import` whose `text` has such a colorbar.
+
+Projects with a layout north arrow whose `N` has a font of its own (`font` or `font_name` on a
+north arrow) require `layout-north-arrow-font`, so an older reader refuses them instead of drawing
+the sans-serif and saving the arrow again without (#3467). Saved `layout.addElement` commands for a
+north arrow with a font other than the sans require it too. A saved `layout.import` or
+`report.existingTemplate` carrying such an arrow requires it as well, as does a saved
+`project.openText` whose project needs it. A saved `layout.update` doesn't: it names no element
+kind, and an older reader refuses a font on a north arrow when the step runs.
 
 Projects with a map frame whose border isn't the default dark grey 0.8 pt line (`border_color`,
 `border_width` on a map frame, a width of 0 drawing none) require `layout-frame-border`, so an
@@ -376,6 +395,14 @@ replaces the frame's indicator instead of adding one, as do saved `layout.update
 `layout.import` or `report.existingTemplate` carrying such a frame requires it as well, and a
 layout file (`.rgislayout`) with one lists it in its header.
 
+Projects with a map frame that numbers its extent indicators (`extent_numbers` on a map frame
+element) require `layout-extent-numbers`, so an older reader refuses them instead of drawing the
+outlines without their numbers and saving the frame again without the setting (#3394). Saved
+`layout.update` commands whose `extentNumbers` is `true` require it too; `false` and `null` need
+nothing. A saved `layout.import` or `report.existingTemplate` carrying such a frame requires it as
+well, as does a saved `project.openText` whose project has one, and a layout file (`.rgislayout`)
+with one lists it in its header.
+
 Projects with a legend that shows feature counts (`show_counts` on a legend element) require
 `layout-legend-counts`, so an older reader refuses them instead of drawing no numbers and saving
 the legend again without the setting (#3237). Saved `layout.addElement` and `layout.update`
@@ -387,6 +414,13 @@ Projects with a legend that orders its layers itself (`layer_order` on a legend 
 `layout-legend-order`, so an older reader refuses them instead of listing the layers as the map
 draws them and saving the legend again without its order (#3279). Saved `layout.addElement` and
 `layout.update` commands whose `layerOrder` names a layer require it too; `null` and an empty
+list need nothing. A saved `layout.import` or `report.existingTemplate` carrying such a legend
+requires it as well, and a layout file (`.rgislayout`) with one lists it in its header.
+
+Projects with a legend that says where its columns start (`column_breaks` on a legend element)
+require `layout-legend-column-breaks`, so an older reader refuses them instead of sharing the rows
+out itself and saving the legend again without its breaks (#3445). Saved `layout.addElement` and
+`layout.update` commands whose `columnBreaks` names a layer require it too; `null` and an empty
 list need nothing. A saved `layout.import` or `report.existingTemplate` carrying such a legend
 requires it as well, and a layout file (`.rgislayout`) with one lists it in its header.
 

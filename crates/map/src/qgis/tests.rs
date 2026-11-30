@@ -1807,6 +1807,8 @@ fn raster_image_markers_read_a_file_address_as_the_file_it_names() {
     };
     let cases = [
         ("file:///data/my%20pin.png", "/data/my pin.png"),
+        // `localhost` is this computer (RFC 8089), not a network share.
+        ("file://localhost/data/my%20pin.png", "/data/my pin.png"),
         ("file:///C:/data/a.png", "C:/data/a.png"),
         // A drive's colon may be encoded.
         ("file:///C%3A/data/a.png", "C:/data/a.png"),
@@ -3845,7 +3847,8 @@ fn picture_annotations_reject_unsafe_paths() {
         (r"\/server/share/a.png", "/d", "network share"),
         ("C:relative.png", "/d", "drive's working folder"),
         ("https://example.com/a.png", "/d", "web address"),
-        ("file:///etc/passwd.png", "/d", "web address"),
+        ("file:///etc/passwd.png", "/d", "given as a file: address"),
+        ("FILE:///etc/passwd.png", "/d", "given as a file: address"),
         ("attachment:a.png", "/d", ".qgz project"),
         ("relative.png", "", "folder the import wasn't given"),
     ];

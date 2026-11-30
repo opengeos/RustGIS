@@ -416,7 +416,8 @@ fn reset(s: &mut Session, p: Project) {
     s.active_layer = s.map().layers.first().map(|l| l.id);
     s.table_layer = None;
     s.table_standalone = None;
-    s.active_layout = None;
+    // The layout open when it was saved; one the file doesn't have is the map view (#3446).
+    s.active_layout = s.project.saved_open_layout();
     s.tool = Tool::Explore;
     s.clear_history();
     s.file_identity = s.state();
@@ -528,6 +529,7 @@ fn reset(s: &mut Session, p: Project) {
         super::terrain_blocks::told_uncut(s);
     }
     say_block_layers(s, 0..s.project.maps.len());
+    super::raster::say_generalize_out_of_range(s, 0..s.project.maps.len(), |_| true);
     // Water on a layer read a view at a time (#2305), which `map.terrain` refuses, would come
     // from the rows the view holds (the map draws none from it): dropped and said, as the project
     // opens.
