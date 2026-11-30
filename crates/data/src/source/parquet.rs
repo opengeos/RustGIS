@@ -660,6 +660,15 @@ impl FeatureSource for ParquetSource {
                 _ => true,
             })
             .collect();
+        // A catalog's reader takes the rows for all of them, so a group is read whole or refused.
+        if self.exact {
+            for &g in &groups {
+                let rows = whole_group(g, md.row_group(g).num_rows(), self.group_rows)?;
+                if rows_in(g) != rows {
+                    return Err(DataError::Format(format!("GeoParquet: row group {g} has columns shorter than its rows")));
+                }
+            }
+        }
         // Read by address: no more row groups than a read may fetch (an evenly spread part of them,
         // a sample), and the covering's chunks of those asked for together.
         // A row group wholly inside the extent with no null boxes: every row matches,
@@ -2306,7 +2315,10 @@ pub fn read_vectors(file: &Arc<Remote>, extent: &Extent, column: &str, max_group
             .filter_map(|(r, b)| match b.as_deref().and_then(wkb::decode) {
                 Some(crate::Geometry::Point(c)) => {
                     zm += usize::from(b.as_deref().is_some_and(wkb::has_zm));
-                    let Some(c) = to_lonlat.map_or(Some(c), |t| t.to_lonlat(c)).filter(|c| c.is_finite() && c.y.abs() <= 90.5) else {
+                    let Some(c) = to_lonlat
+                        .map_or(Some(c), |t| t.to_lonlat(c))
+                        .filter(|c| c.is_finite() && !Extent::new(c.x, c.y, c.x, c.y).beyond_lonlat())
+                    else {
                         unplaced += 1;
                         return None;
                     };

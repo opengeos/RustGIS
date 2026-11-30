@@ -3720,6 +3720,11 @@ fn vectors_and_index_rows_by_address_keep_to_the_files_system() {
     let polar = "https://test.example/beyond-the-pole.parquet";
     let beyond = |b: &mut Vec<u8>| b[13..21].copy_from_slice(&95f64.to_le_bytes());
     remote::testing::serve(polar, write_index_and_vectors_with(&wgs84, None, beyond));
+    let east = "https://test.example/beyond-the-edge.parquet";
+    let beyond = |b: &mut Vec<u8>| b[5..13].copy_from_slice(&500_000f64.to_le_bytes());
+    remote::testing::serve(east, write_index_and_vectors_with(&wgs84, None, beyond));
+    let refused = vectors_url_blocking(east, far, "embedding".into(), (100, 10_000)).err().unwrap().to_string();
+    assert!(refused.contains("1 of its points have no place"), "{refused}");
     let refused = vectors_url_blocking(polar, far, "embedding".into(), (100, 10_000)).err().unwrap().to_string();
     assert!(refused.contains("1 of its points have no place"), "{refused}");
     let utm = geo(r#"{"id":{"authority":"EPSG","code":32616}}"#);
@@ -3945,6 +3950,10 @@ fn geopackage_flatgeobuf_and_geoparquet_visit_what_a_whole_read_gives() {
     let error = capped.visit_chunks(None, 4096, &mut |_| Ok(())).unwrap_err().to_string();
     assert!(error.contains("row group 0 has 50 rows, more than the 40"), "{error}");
     // A capped row group outside the extent is passed over, not refused.
+    // A catalog's read refuses the group, whichever of its rows would match.
+    let exact = parquet::ParquetSource::open_path(&pq, "grid").unwrap().with_group_rows(40).exact();
+    let world = Request { extent: Some(Extent::new(-180.0, -90.0, 180.0, 90.0)), limit: 1000, own: None };
+    assert!(exact.read(&world).unwrap_err().to_string().contains("more than the 40 read from one"));
     let capped = parquet::ParquetSource::open_path(&pq, "grid").unwrap().with_group_rows(40);
     assert!(visit_all(&capped, Some(Extent::new(178.0, 0.0, 179.0, 1.0)), 4096).0.is_empty());
     // A GeoPackage put in place of the one added is refused, not read as the layer.
