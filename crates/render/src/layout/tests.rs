@@ -3057,6 +3057,7 @@ fn colorbar_page(map: &Map, orientation: Orientation, reverse: bool, title: &str
             extent_of: None,
             extent_color: rustgis_map::layout::INDICATOR_COLOR,
             extent_width: rustgis_map::layout::INDICATOR_WIDTH,
+            more_extents: Vec::new(),
             border_color: rustgis_map::layout::FRAME_BORDER_COLOR,
             border_width: rustgis_map::layout::FRAME_BORDER_WIDTH,
             bearing: 0.0,
@@ -3091,6 +3092,7 @@ fn a_page_says_why_a_frame_drew_no_cast_shadows() {
         aerial: 0.0,
         terrain_type: 0.0,
         flats: None,
+        generalize: 0.0,
     };
     for shadow in [0.0, 1.0] {
         let map = ramp_map(relief(shadow), rustgis_map::raster::Stretch::MinMax);
@@ -3192,6 +3194,7 @@ fn page_settles_with_suns(suns: &[f64]) {
             aerial: 0.0,
             terrain_type: 0.0,
             flats: None,
+            generalize: 0.0,
         };
         let mut m = Map::new(name.clone());
         assert_eq!(m.add_raster("dem", copy), 1);
@@ -3206,6 +3209,7 @@ fn page_settles_with_suns(suns: &[f64]) {
             extent_of: None,
             extent_color: rustgis_map::layout::INDICATOR_COLOR,
             extent_width: rustgis_map::layout::INDICATOR_WIDTH,
+            more_extents: Vec::new(),
             border_color: rustgis_map::layout::FRAME_BORDER_COLOR,
             border_width: rustgis_map::layout::FRAME_BORDER_WIDTH,
             bearing: 0.0,
@@ -3267,6 +3271,7 @@ fn a_reliefs_shadow_softness_changes_its_page_only_off_the_default() {
             aerial: 0.0,
             terrain_type: 0.0,
             flats: None,
+            generalize: 0.0,
         };
         let mut m = Map::new("m");
         assert_eq!(m.add_raster("dem", rl), 1);
@@ -3281,6 +3286,7 @@ fn a_reliefs_shadow_softness_changes_its_page_only_off_the_default() {
             extent_of: None,
             extent_color: rustgis_map::layout::INDICATOR_COLOR,
             extent_width: rustgis_map::layout::INDICATOR_WIDTH,
+            more_extents: Vec::new(),
             border_color: rustgis_map::layout::FRAME_BORDER_COLOR,
             border_width: rustgis_map::layout::FRAME_BORDER_WIDTH,
             bearing: 0.0,
@@ -3324,6 +3330,7 @@ fn a_reliefs_aerial_perspective_lightens_its_page() {
             aerial,
             terrain_type: 0.0,
             flats: None,
+            generalize: 0.0,
         };
         let map = ramp_map(relief, rustgis_map::raster::Stretch::MinMax);
         colorbar_page(&map, Orientation::Horizontal, false, "").data().iter().map(|c| u64::from(*c)).sum::<u64>()
@@ -3338,7 +3345,8 @@ fn a_reliefs_aerial_perspective_lightens_its_page() {
 fn a_reliefs_terrain_type_changes_its_frames_contrast_not_its_colour_bar() {
     use rustgis_data::raster::{ColorHint, Crs, GeoTransform, Raster};
     let n = 300usize;
-    // Hills 800 m high and about 60 km across, on cells of about 740 m: slopes of a few degrees.
+    // Hills about 800 m up and down (1,600 m peak to peak), crests about 42 and 33 km apart on
+    // cells of about 740 m: slopes up to about 6°.
     let heights: Vec<f32> = (0..n * n).map(|i| (((i % n) as f32 / 9.0).sin() + ((i / n) as f32 / 7.0).cos()) * 400.0).collect();
     let gt = GeoTransform { origin_x: -1.0, origin_y: 1.0, pixel_width: 2.0 / n as f64, pixel_height: -2.0 / n as f64 };
     let dem = Raster::new("dem", n as u32, n as u32, vec![heights], gt, Crs::LonLat, None, ColorHint::Gray, "Float32").unwrap();
@@ -3361,6 +3369,7 @@ fn a_reliefs_terrain_type_changes_its_frames_contrast_not_its_colour_bar() {
             aerial: 0.0,
             terrain_type,
             flats: None,
+            generalize: 0.0,
         };
         let mut m = Map::new("m");
         assert_eq!(m.add_raster("dem", rl), 1);
@@ -3375,6 +3384,7 @@ fn a_reliefs_terrain_type_changes_its_frames_contrast_not_its_colour_bar() {
             extent_of: None,
             extent_color: rustgis_map::layout::INDICATOR_COLOR,
             extent_width: rustgis_map::layout::INDICATOR_WIDTH,
+            more_extents: Vec::new(),
             border_color: rustgis_map::layout::FRAME_BORDER_COLOR,
             border_width: rustgis_map::layout::FRAME_BORDER_WIDTH,
             bearing: 0.0,
@@ -3546,6 +3556,7 @@ fn indicator_page(color: Rgba, width: f64) -> Pixmap {
         extent_of,
         extent_color: color,
         extent_width: width,
+        more_extents: Vec::new(),
         border_color: rustgis_map::layout::FRAME_BORDER_COLOR,
         border_width: rustgis_map::layout::FRAME_BORDER_WIDTH,
         bearing: 0.0,
@@ -3655,6 +3666,27 @@ fn dashed_lines_and_outlines_have_gaps() {
     };
     assert_eq!(round(&png(oval(None))), 0, "solid");
     assert!(round(&png(oval(dash))) >= 20, "{}", round(&png(oval(dash))));
+}
+
+/// A layout element's dash pattern under a pixel a round is drawn solid and said once with the
+/// page; a pattern that can be drawn says nothing.
+#[test]
+fn a_layout_dash_drawn_solid_is_said() {
+    let rect = |steps: &[f32]| ElementKind::Rectangle {
+        fill: Rgba::new(0, 0, 0, 0),
+        outline: Rgba::rgb(0, 0, 0),
+        width: 2.0,
+        radius: 0.0,
+        dash: rustgis_map::symbology::Dash::new(steps),
+    };
+    let dashes =
+        |said: &crate::ShadowsSaid| said.notices.iter().filter(|n| n.contains("dashed line(s) drawn solid")).cloned().collect::<Vec<_>>();
+    let (_, said) = crate::shadows_said(|| render(&shape_page(rect(&[0.1, 0.1])), &mut [], 96.0, &PageInfo::default()).unwrap());
+    let solid = dashes(&said);
+    assert_eq!(solid.len(), 1, "{said:?}");
+    assert!(solid[0].contains(": 1 dashed line(s)"), "{solid:?}");
+    let (_, said) = crate::shadows_said(|| render(&shape_page(rect(&[6.0, 6.0])), &mut [], 96.0, &PageInfo::default()).unwrap());
+    assert!(dashes(&said).is_empty(), "{said:?}");
 }
 
 /// A dashed box round a turned text, on one page (#1763): the picture has the box's gaps and
@@ -4571,6 +4603,7 @@ fn a_map_frame_border_takes_its_colour_and_width_or_none() {
                 extent_of: None,
                 extent_color: INDICATOR_COLOR,
                 extent_width: INDICATOR_WIDTH,
+                more_extents: Vec::new(),
                 border_color,
                 border_width,
                 bearing: 0.0,
@@ -4634,6 +4667,7 @@ fn an_extent_indicator_on_a_globe_lands_on_the_area() {
         extent_of,
         extent_color: INDICATOR_COLOR,
         extent_width: INDICATOR_WIDTH,
+        more_extents: Vec::new(),
         border_color: rustgis_map::layout::FRAME_BORDER_COLOR,
         border_width: rustgis_map::layout::FRAME_BORDER_WIDTH,
         bearing: 0.0,
@@ -4684,6 +4718,7 @@ fn a_frame_on_the_globe_is_outlined_by_what_it_shows() {
         extent_of,
         extent_color: INDICATOR_COLOR,
         extent_width: INDICATOR_WIDTH,
+        more_extents: Vec::new(),
         border_color: rustgis_map::layout::FRAME_BORDER_COLOR,
         border_width: rustgis_map::layout::FRAME_BORDER_WIDTH,
         bearing: 0.0,
@@ -4739,6 +4774,7 @@ fn a_frame_partly_off_the_globe_is_outlined_without_a_chord() {
         extent_of,
         extent_color: INDICATOR_COLOR,
         extent_width: INDICATOR_WIDTH,
+        more_extents: Vec::new(),
         border_color: rustgis_map::layout::FRAME_BORDER_COLOR,
         border_width: rustgis_map::layout::FRAME_BORDER_WIDTH,
         bearing: 0.0,
@@ -4815,6 +4851,7 @@ fn a_globe_frame_across_the_antimeridian_is_outlined_in_one_piece() {
         extent_of,
         extent_color: INDICATOR_COLOR,
         extent_width: INDICATOR_WIDTH,
+        more_extents: Vec::new(),
         border_color: rustgis_map::layout::FRAME_BORDER_COLOR,
         border_width: rustgis_map::layout::FRAME_BORDER_WIDTH,
         bearing: 0.0,
@@ -4860,6 +4897,7 @@ fn outline_on(map: Map, source: (Coord, f64, f64, f64), locator: Map, view: (Coo
         extent_of,
         extent_color: INDICATOR_COLOR,
         extent_width: INDICATOR_WIDTH,
+        more_extents: Vec::new(),
         border_color: rustgis_map::layout::FRAME_BORDER_COLOR,
         border_width: rustgis_map::layout::FRAME_BORDER_WIDTH,
         bearing: 0.0,
@@ -5060,6 +5098,7 @@ fn a_flat_frame_wider_than_the_world_is_outlined_where_it_is() {
         extent_of,
         extent_color: INDICATOR_COLOR,
         extent_width: INDICATOR_WIDTH,
+        more_extents: Vec::new(),
         border_color: rustgis_map::layout::FRAME_BORDER_COLOR,
         border_width: rustgis_map::layout::FRAME_BORDER_WIDTH,
         bearing: 0.0,
@@ -5120,7 +5159,8 @@ fn a_colorbars_long_title_leaves_its_bar_room_for_labels() {
     let scale = ColorScale::Ramp { lo: 0.0, hi: 10.0, colors: vec![Rgba::rgb(220, 30, 30), Rgba::rgb(30, 30, 220)] };
     let title = "Precipitação média mensal JAXA GSMaP (mm/mês), jan–mar 2025";
     let bar = Bar { title, orientation: Orientation::Horizontal, ticks: 3, side: TickSide::End, reverse: false, comma: false, ink: INK };
-    // 100 × 40 px: room for two lines of title, but then only 8 px of bar, with no labels.
+    // 100 × 40 px: one line of title, then the bar with its labels under it; a second line would
+    // take their room.
     let mut c = Canvas::new(300, 200).unwrap();
     colorbar(&mut c, Rect::from_xywh(10.0, 10.0, 100.0, 40.0).unwrap(), &scale, &bar, 1.0);
     let px = |x: u32, y: u32| c.pixmap().pixel(x, y);
@@ -5375,6 +5415,7 @@ fn colorbars_draw_the_raster_colour_scale() {
             extent_of: None,
             extent_color: rustgis_map::layout::INDICATOR_COLOR,
             extent_width: rustgis_map::layout::INDICATOR_WIDTH,
+            more_extents: Vec::new(),
             border_color: rustgis_map::layout::FRAME_BORDER_COLOR,
             border_width: rustgis_map::layout::FRAME_BORDER_WIDTH,
             bearing: 0.0,
@@ -5498,6 +5539,7 @@ fn grid_page(grid: rustgis_map::layout::Grid) -> Pixmap {
             extent_of: None,
             extent_color: rustgis_map::layout::INDICATOR_COLOR,
             extent_width: rustgis_map::layout::INDICATOR_WIDTH,
+            more_extents: Vec::new(),
             border_color: rustgis_map::layout::FRAME_BORDER_COLOR,
             border_width: rustgis_map::layout::FRAME_BORDER_WIDTH,
             bearing: 0.0,
@@ -5540,6 +5582,7 @@ fn winterthur_page(grid: rustgis_map::layout::Grid, projection: rustgis_map::Pro
             extent_of: None,
             extent_color: rustgis_map::layout::INDICATOR_COLOR,
             extent_width: rustgis_map::layout::INDICATOR_WIDTH,
+            more_extents: Vec::new(),
             border_color: rustgis_map::layout::FRAME_BORDER_COLOR,
             border_width: rustgis_map::layout::FRAME_BORDER_WIDTH,
             bearing: 0.0,
@@ -5797,6 +5840,7 @@ fn a_measured_grid_on_the_globe_seen_whole_is_drawn() {
             extent_of: None,
             extent_color: rustgis_map::layout::INDICATOR_COLOR,
             extent_width: rustgis_map::layout::INDICATOR_WIDTH,
+            more_extents: Vec::new(),
             border_color: rustgis_map::layout::FRAME_BORDER_COLOR,
             border_width: rustgis_map::layout::FRAME_BORDER_WIDTH,
             bearing: 0.0,
@@ -5832,6 +5876,7 @@ fn a_grid_on_the_globe_is_drawn_on_it() {
             extent_of: None,
             extent_color: rustgis_map::layout::INDICATOR_COLOR,
             extent_width: rustgis_map::layout::INDICATOR_WIDTH,
+            more_extents: Vec::new(),
             border_color: rustgis_map::layout::FRAME_BORDER_COLOR,
             border_width: rustgis_map::layout::FRAME_BORDER_WIDTH,
             bearing: 0.0,
@@ -6824,6 +6869,7 @@ fn colour_test_page() -> (Vec<Map>, Layout, u32) {
             extent_of: None,
             extent_color: rustgis_map::layout::INDICATOR_COLOR,
             extent_width: rustgis_map::layout::INDICATOR_WIDTH,
+            more_extents: Vec::new(),
             border_color: rustgis_map::layout::FRAME_BORDER_COLOR,
             border_width: rustgis_map::layout::FRAME_BORDER_WIDTH,
             bearing: 0.0,
@@ -8647,6 +8693,7 @@ fn section_lines_are_drawn_over_their_frame() {
             extent_of: None,
             extent_color: INDICATOR_COLOR,
             extent_width: INDICATOR_WIDTH,
+            more_extents: Vec::new(),
             border_color: FRAME_BORDER_COLOR,
             border_width: FRAME_BORDER_WIDTH,
             bearing: 0.0,
@@ -8754,9 +8801,6 @@ fn a_legend_labels_a_layers_classes_itself() {
     };
     assert_eq!(labels_of(&legend_rows(&map, None, &opts(&listed, false))), ["c0", "c1", "c99"]);
     assert_eq!(class_row_labels(&map.layers[0]), ["c0", "c1", "c99"]);
-    for l in &map.layers {
-        assert_eq!(has_class_rows(l), !class_row_labels(l).is_empty(), "{}", l.name);
-    }
     // Graduated Colors with no class, as an imported style can bring: its "No data" row is one.
     let mut empty = rows_map(1);
     let l = &mut empty.layers[0];
@@ -8773,10 +8817,9 @@ fn a_legend_labels_a_layers_classes_itself() {
         class_fills: Default::default(),
     };
     assert_eq!(class_row_labels(l), ["No data"]);
-    assert!(has_class_rows(l));
     // One symbol: no row of its own until a diagram brings its categories.
     l.renderer = rustgis_map::Renderer::Single(rustgis_map::Symbol::default_for(GeometryType::Point, 0));
-    assert!(class_row_labels(l).is_empty() && !has_class_rows(l));
+    assert!(class_row_labels(l).is_empty());
     l.diagram = Some(rustgis_map::DiagramSettings {
         kind: rustgis_map::DiagramKind::Pie,
         categories: vec![rustgis_map::DiagramCategory { field: "g".into(), colour: Rgba::rgb(255, 0, 0) }],
@@ -8788,7 +8831,6 @@ fn a_legend_labels_a_layers_classes_itself() {
         labels: rustgis_map::DiagramLabel::None,
     });
     assert_eq!(class_row_labels(l), ["g"]);
-    assert!(has_class_rows(l));
     let mut own = ClassLabels::default();
     own.by_layer.insert(
         "PTS".into(),
@@ -8998,4 +9040,30 @@ fn a_legend_counts_graduated_ranges_and_missing_values() {
     let said: Vec<_> = entries.iter().map(|e| (e.label.as_str(), e.count)).collect();
     assert_eq!(said, [("Low", Some(2)), ("High", Some(1)), ("No data", Some(1))]);
     assert_eq!(total, 4);
+}
+
+/// What [`table_fit`] counts is what [`table`] paints, at either resolution (#3416).
+#[test]
+fn a_tables_fit_is_what_it_draws() {
+    use rustgis_data::{Dataset, Field, FieldType, Geometry, Value};
+    let fields = (1..=4).map(|i| Field::new(format!("f{i}"), FieldType::Integer)).collect();
+    let mut ds = Dataset::new("t", GeometryType::Point, fields);
+    for n in 0..20 {
+        ds.push(Some(Geometry::Point(Coord::new(0.0, 0.0))), vec![Value::Int(n); 4]);
+    }
+    for (ppp, header) in [(1.0_f32, true), (1.0, false), (3.125, true), (3.125, false)] {
+        let (w, h) = ((200.0 * ppp) as u32, (120.0 * ppp) as u32);
+        let r = Rect::from_xywh(0.0, 0.0, w as f32, h as f32).unwrap();
+        let look = TableLook { rows: 20, fields: &[], text_size: 8.0, header };
+        let fit = table_fit(r, look, ds.fields.len(), ds.features.len(), ppp);
+        assert_eq!((fit.cols, fit.rows), (2, if header { 6 } else { 7 }), "{ppp} {header}");
+        let mut c = Canvas::new(w, h).unwrap();
+        table(&mut c, r, &ds, look, None, f64::from(ppp));
+        // The white paper's right and bottom ends: two columns of 90, and its rows of 17.024.
+        let painted = c.pixmap().pixels().iter().enumerate().filter(|(_, p)| p.alpha() > 0);
+        let (right, bottom) = painted.fold((0, 0), |(x, y), (i, _)| (x.max(i as u32 % w + 1), y.max(i as u32 / w + 1)));
+        let lines = (fit.rows + usize::from(header)) as f32;
+        assert!((right as f32 - 180.0 * ppp).abs() <= 1.0, "{right}");
+        assert!((bottom as f32 - lines * 17.024 * ppp).abs() <= 1.0, "{bottom}");
+    }
 }

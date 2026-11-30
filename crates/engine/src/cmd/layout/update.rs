@@ -5,6 +5,36 @@ use super::*;
 /// A scale bar's keys beyond its details ([`SCALE_BAR_KEYS`]).
 pub(in crate::cmd::layout) const SCALE_BAR_LOOK_KEYS: [&str; 7] = ["style", "units", "divisions", "color", "fill", "textSize", "decimals"];
 
+/// A map frame's extent indicators with the one the object `v` names restyled, or removed with
+/// `"remove": true`. `of` is the frame it outlines; left out, the frame's only one (#3394).
+fn changed_indicators(kind: &ElementKind, v: &Value) -> Result<Vec<ExtentIndicator>, String> {
+    let mut list = kind.extent_indicators();
+    if list.is_empty() {
+        return Err("this frame has no extent indicator: add one with layout.addElement (kind extentIndicator)".into());
+    }
+    let remove = match v.get("remove") {
+        None | Some(Value::Null) => false,
+        Some(Value::Bool(b)) => *b,
+        Some(_) => return Err("remove is true or false".into()),
+    };
+    let at = match v.get("of").filter(|of| !of.is_null()) {
+        Some(of) => {
+            let of = of.as_u64().ok_or("of is the id of a frame this one outlines")?;
+            list.iter().position(|i| u64::from(i.of) == of).ok_or_else(|| format!("this frame doesn't outline {of}"))?
+        }
+        None if list.len() == 1 => 0,
+        None => return Err(format!("this frame outlines {} frames: say which with of", list.len())),
+    };
+    if let Some(i) = list.get_mut(at) {
+        // Read before a removal too: a bad colour or width is refused either way.
+        (i.color, i.width) = indicator_style(v, (i.color, i.width))?;
+    }
+    if remove {
+        list.remove(at);
+    }
+    Ok(list)
+}
+
 /// A north arrow or scale bar with the options in `p` over `kind`'s; `None` for other elements
 /// or when `p` has none. A bad value is an error, leaving nothing changed.
 pub(in crate::cmd::layout) fn restyle(kind: &ElementKind, p: &Value) -> Result<Option<ElementKind>, String> {
@@ -56,8 +86,7 @@ pub(in crate::cmd::layout) fn restyle(kind: &ElementKind, p: &Value) -> Result<O
                 }
                 None => *units,
             };
-            let divisions =
-                given_num(p, "divisions", "a number")?.map_or(*divisions, |n| n.round().clamp(1.0, MAX_SCALE_DIVISIONS as f64) as usize);
+            let divisions = given_count_from(p, "divisions", 1, MAX_SCALE_DIVISIONS)?.unwrap_or(*divisions);
             let (color, fill) = (color(p, "color", *c)?, color(p, "fill", *fill)?);
             let text_size = text_size_param(p, "textSize", SCALE_BAR_TEXT_PT)?.unwrap_or(*text_size);
             // Its details, each read before any is set: one part is the division whole.
@@ -123,7 +152,7 @@ pub(in crate::cmd::layout) fn restyle(kind: &ElementKind, p: &Value) -> Result<O
             let dash = element_dash(p)?.unwrap_or(*dash);
             // The outline's colour is "outline", or "color" as when adding one.
             let (fill, outline) = (color(p, "fill", *fill)?, color(p, "outline", color(p, "color", *outline)?)?);
-            let width = shape_width(p, *width)?.clamp(0.0, 50.0);
+            let width = shape_width(p, *width)?.clamp(super::elements::SHAPE_WIDTH.0, super::elements::SHAPE_WIDTH.1);
             Ok(Some(match kind {
                 ElementKind::Rectangle { radius, .. } => {
                     ElementKind::Rectangle { fill, outline, width, radius: corner_radius(p, *radius)?, dash }
@@ -138,7 +167,7 @@ pub(in crate::cmd::layout) fn restyle(kind: &ElementKind, p: &Value) -> Result<O
             let dash = element_dash(p)?.unwrap_or(*dash);
             let dir = line_dir(p, *dir)?;
             let head = line_head(p, *head)?;
-            let width = shape_width(p, *width)?.clamp(0.1, 50.0);
+            let width = shape_width(p, *width)?.clamp(super::elements::LINE_WIDTH.0, super::elements::LINE_WIDTH.1);
             Ok(Some(ElementKind::Line { color: color(p, "color", *c)?, width, dir, head, dash }))
         }
         _ => Ok(None),
@@ -243,14 +272,12 @@ pub(in crate::cmd::layout) fn update(s: &mut Session, p: &Value) -> CmdResult {
     let (restyled, new_grid, new_indicator, new_border, new_sections) = {
         let l = s.project.layouts.get(li).ok_or("no layout")?;
         let kind = &l.element(id).ok_or_else(|| format!("no element {id}"))?.kind;
-        // `"extentIndicator": false` takes the frame's indicator away; an object restyles it.
+        // `"extentIndicator": false` takes the frame's indicators away; an object restyles or
+        // removes one.
         let indicator = match (kind, p.get("extentIndicator").filter(|v| !v.is_null())) {
-            (ElementKind::MapFrame { .. }, Some(Value::Bool(false))) => Some(None),
-            (ElementKind::MapFrame { extent_of: Some(_), .. }, Some(v @ Value::Object(_))) => Some(Some(indicator_style(v, Some(kind))?)),
-            (ElementKind::MapFrame { .. }, Some(Value::Object(_))) => {
-                return Err("this frame has no extent indicator: add one with layout.addElement (kind extentIndicator)".into());
-            }
-            (ElementKind::MapFrame { .. }, Some(_)) => return Err("extentIndicator is an object of color and width, or false".into()),
+            (ElementKind::MapFrame { .. }, Some(Value::Bool(false))) => Some(Vec::new()),
+            (ElementKind::MapFrame { .. }, Some(v @ Value::Object(_))) => Some(changed_indicators(kind, v)?),
+            (ElementKind::MapFrame { .. }, Some(_)) => return Err("extentIndicator is an object, or false".into()),
             (_, Some(_)) => return Err("only map frames have an extent indicator".into()),
             _ => None,
         };
@@ -289,8 +316,8 @@ pub(in crate::cmd::layout) fn update(s: &mut Session, p: &Value) -> CmdResult {
         if let (Some((_, Some(_))), Some(v)) = (&sections, p.get("section")) {
             said.extend(held_width(v, "section width", rustgis_map::layout::SECTION_WIDTHS));
         }
-        if let (ElementKind::MapFrame { .. }, Some(Some(_))) = (kind, &indicator)
-            && let Some(v) = p.get("extentIndicator")
+        if let (ElementKind::MapFrame { .. }, Some(v @ Value::Object(_))) = (kind, p.get("extentIndicator"))
+            && v.get("remove") != Some(&Value::Bool(true))
         {
             let range = (rustgis_map::layout::MIN_INDICATOR_WIDTH, rustgis_map::layout::MAX_INDICATOR_WIDTH);
             said.extend(held_width(v, "extent indicator width", range));
@@ -598,6 +625,9 @@ pub(in crate::cmd::layout) fn update(s: &mut Session, p: &Value) -> CmdResult {
             (*dir, *head) = (d, hd);
         }
     }
+    if let Some(indicators) = new_indicator {
+        e.kind.set_extent_indicators(indicators);
+    }
     match &mut e.kind {
         ElementKind::Text {
             text,
@@ -726,28 +756,9 @@ pub(in crate::cmd::layout) fn update(s: &mut Session, p: &Value) -> CmdResult {
                 *reverse = v;
             }
         }
-        ElementKind::MapFrame {
-            map,
-            center,
-            scale,
-            grid,
-            bearing,
-            pitch,
-            extent_of,
-            extent_color,
-            extent_width,
-            border_color,
-            border_width,
-            sections,
-            ..
-        } => {
+        ElementKind::MapFrame { map, center, scale, grid, bearing, pitch, border_color, border_width, sections, .. } => {
             if let Some((new, _)) = &new_sections {
                 sections.clone_from(new);
-            }
-            match new_indicator {
-                Some(None) => *extent_of = None,
-                Some(Some((c, w))) => (*extent_color, *extent_width) = (c, w),
-                None => {}
             }
             if let Some((c, w)) = new_border {
                 (*border_color, *border_width) = (c, w);
@@ -844,6 +855,8 @@ pub(in crate::cmd::layout) fn update(s: &mut Session, p: &Value) -> CmdResult {
     let excluding =
         matches!(&e.kind, ElementKind::Legend { .. }) && (p.get("exclude").is_some_and(|v| !v.is_null()) || b(p, "allClasses").is_some());
     let fit = tells_legend_fit(&e.kind, p);
+    // `null` included: it gives a text size or the header back.
+    let tells_table_fit = TABLE_FIT_KEYS.iter().any(|k| p.get(*k).is_some());
     if unremembered {
         s.notify(picture_unremembered(), false);
     }
@@ -858,6 +871,9 @@ pub(in crate::cmd::layout) fn update(s: &mut Session, p: &Value) -> CmdResult {
     }
     if excluding {
         say_raster_keys(s, li, id);
+    }
+    if tells_table_fit {
+        say_table_cut(s, li, id);
     }
     // A chart told what to draw, or coloured by classes, says what it leaves out of it.
     // Given a maximum, it says the bars past it.
@@ -927,8 +943,12 @@ pub(in crate::cmd::layout) fn update(s: &mut Session, p: &Value) -> CmdResult {
     }
     // A centre the frame's map can't place (a pole on Web Mercator) is said (#2684).
     if new_center.is_some() || given(&["map"]) {
-        let said =
-            s.project.layouts.get(li).and_then(|l| unplaced_notice(&l.name, &unplaced_center(s, l, id).into_iter().collect::<Vec<_>>()));
+        let said = s.project.layouts.get(li).and_then(|l| {
+            unplaced_notice(
+                std::slice::from_ref(&l.name),
+                &unplaced_center(&s.project.maps, l, id).map(|(n, lat)| (None, n, lat)).into_iter().collect::<Vec<_>>(),
+            )
+        });
         if let Some(said) = said {
             s.notify(said, false);
         }

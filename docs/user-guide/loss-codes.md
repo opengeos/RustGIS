@@ -1,8 +1,8 @@
 # Data loss codes
 
 RustGIS never drops or changes data silently. A notice says what happened, how much and where.
-A notice that reports a loss also carries one of the codes on this page. Each notice links to its
-entry here, which says what the code means and what to do about it.
+A notice that reports a loss with a code carries one of the codes on this page. Each such notice
+links to its entry here, which says what the code means and what to do about it.
 
 A code is never translated, renamed or reused, so a script can match on it.
 [`rustgis-cli run --strict`](../cli.md#strict-runs) stops at a code that no `--allow` accepts,
@@ -54,7 +54,7 @@ A value could not be kept and was read or written as empty (null). Examples are 
 
 **Where you see it:** reading a spreadsheet, Parquet, PostGIS or table-based source; reading DTED or GRIB rasters; Calculate Field.
 
-**What to do:** Correct the value or use a destination field that can hold it.
+**What to do:** Correct the value in the source, or, on export, use a destination field that can hold it.
 
 ### `dropped.calculation-result` { #dropped.calculation-result }
 
@@ -78,7 +78,15 @@ A coordinate system's name or definition could not be written with the data, so 
 
 **Where you see it:** exporting to a Shapefile (no .prj file) or to CSV; exporting layers on another body than the Earth; reading Zarr stores.
 
-**What to do:** Keep the source file's coordinate system definition with the export, or export in WGS 84, which every format can name.
+**What to do:** On reading, give the coordinate system in a form RustGIS reads ("crs" when adding the data, or Define Projection); on export, keep the source's coordinate system definition with it, or export in WGS 84, which every format can name.
+
+### `dropped.epoch` { #dropped.epoch }
+
+The date the coordinates are valid at (the coordinate epoch) was not kept, so positions are read as if the coordinate system did not change over time.
+
+**Where you see it:** adding a GeoParquet file that gives an epoch. Reading one for a catalog search or as embeddings is refused instead.
+
+**What to do:** Keep the source file where the epoch matters, or convert the coordinates to a system that does not move with the ground before adding them.
 
 ### `dropped.feature` { #dropped.feature }
 
@@ -94,15 +102,15 @@ A feature's geometry could not be read or written. The feature was kept without 
 
 **Where you see it:** reading CSV with WKT, GPX, TopoJSON or MapInfo data; exporting layers with a place the target coordinate system cannot hold; Repair Geometry.
 
-**What to do:** Correct the geometry in the source, or give the coordinate system its coordinates are in.
+**What to do:** Correct the geometry in the source; when the notice names a coordinate system, give the one its coordinates are in.
 
 ### `dropped.over-limit` { #dropped.over-limit }
 
 RustGIS read only part of the data because it is past a size limit.
 
-**Where you see it:** reading point-cloud (LAS and LAZ), DXF, KML or photo data, or a raster with a very long list of class names.
+**Where you see it:** reading point-cloud (LAS and LAZ), DXF, GML, KML or photo data, or a raster with a very long list of class names.
 
-**What to do:** Read less at once, such as by filtering or clipping the source first.
+**What to do:** Read less at once, such as by filtering or clipping the source first, or keep fewer fields (columns) in it.
 
 ## Changed
 
@@ -130,7 +138,7 @@ Text was cut short to fit a format or a limit.
 
 **Where you see it:** exporting to Shapefile (254 bytes per value); labels and annotations; reading raster band or class names.
 
-**What to do:** Shorten the text to what the format holds (254 bytes for a Shapefile; nothing past a NUL character), or write to a format without the limit, such as GeoPackage.
+**What to do:** Shorten the text or name in the source; on export, to what the format holds (254 bytes for a Shapefile; nothing past a NUL character), or write to a format without the limit, such as GeoPackage.
 
 ### `changed.body` { #changed.body }
 
@@ -146,7 +154,7 @@ Text that is not valid in the encoding it was read with was read with a replacem
 
 **Where you see it:** reading a Shapefile or dBASE file, a DXF drawing, or feature service answers in PBF.
 
-**What to do:** Put a .cpg file naming the file's own encoding beside it.
+**What to do:** Give the source's encoding in a form RustGIS reads: a .cpg beside a Shapefile or dBASE file, a DXF saved as UTF-8 or with its $DWGCODEPAGE, or a service that sends UTF-8.
 
 ### `changed.rounded` { #changed.rounded }
 
@@ -174,13 +182,13 @@ A datum RustGIS does not shift was treated as WGS 84, so places may be a little 
 
 **Where you see it:** reading DTED rasters; exporting a layer that is not in WGS 84 to a format that holds only longitude and latitude.
 
-**What to do:** Export in the layer's own coordinate system, or give that system with a known transformation to WGS 84.
+**What to do:** On reading, give the coordinate system with a known transformation to WGS 84; on export, export in the layer's own coordinate system.
 
 ### `approximated.curve` { #approximated.curve }
 
-Curves, circles or rotated boxes were drawn or written as straight segments.
+Curves, circles, rotated boxes or edges that follow the Earth's curve were read, drawn or written as straight segments.
 
-**Where you see it:** reading GML or File Geodatabase data; the Buffer tool; exporting circles and rotated boxes drawn in the session.
+**Where you see it:** reading GML or File Geodatabase data, or a GeoParquet file with curved edges; the Buffer tool; exporting circles and rotated boxes drawn in the session.
 
 **What to do:** Keep the source file where exact curves matter: RustGIS draws curves as straight segments.
 
@@ -202,7 +210,7 @@ data.
 
 The file does not say which coordinate system its coordinates are in, or says one RustGIS cannot use, so RustGIS read them as longitude and latitude (WGS 84).
 
-**Where you see it:** reading a Shapefile with an unusable .prj file, GeoPackage, PostGIS or SQL Server data, Zarr stores and point-cloud files.
+**Where you see it:** reading a Shapefile with an unusable .prj file, GeoPackage, GeoParquet, PostGIS or SQL Server data, Zarr stores and point-cloud files.
 
 **What to do:** Give the coordinate system the coordinates are in ("crs" when adding the data, or Define Projection).
 

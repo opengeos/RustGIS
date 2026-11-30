@@ -7,7 +7,8 @@ use std::sync::Arc;
 use rustgis_data::raster::{self, Raster};
 use rustgis_geom::Extent;
 use rustgis_map::raster::{
-    Flats, Normalizer, RasterLayer, RasterMask, RasterRenderer, RasterStyle, Resampling, Rock, Stretch, classify_masked, unique_values,
+    Flats, GENERALIZE_MAX, Normalizer, RasterLayer, RasterMask, RasterRenderer, RasterStyle, Resampling, Rock, Stretch, classify_masked,
+    unique_values,
 };
 use rustgis_map::{ClassMethod, Ramp, RasterDefaults};
 use serde_json::{Value, json};
@@ -39,7 +40,7 @@ pub fn commands() -> Vec<C> {
         C::new("layer.addDataBytes", "Add Data (from file contents)", "Home › Add", add_bytes::<MAX_UPLOAD_BYTES>).roles(&[]).effects(crate::policy::Effects::NONE)
             .params(r#"{"fileName": "name.tif|.tiff|.asc|.grb|.grib|.grb2|.grib2 (GRIB)|.hgt|.dt0|.dt1|.dt2|.geojson|.csv|.zip|.kml|.kmz|.gpx|.parquet|.fgb|.gpkg|.mbtiles|.jp2|.j2k|.dxf|.pdf (JPEG 2000: desktop, through GDAL; PDF: desktop, command line and Python)", "data": base64, "zoom"?: bool, "layer"?: "one layer of a zip, KML or GPX by name, or a PDF's page number (the first when left out or blank)", "name"?: text, "x"?, "y"?, "wkt"?, "crs"?, "delimiter"?, "paperSpace"?, "blocks"?, "stream"?, "as"? (as layer.addData)}"#),
         C::new("raster.symbology", "Symbology", "Style › Rendering", symbology).when(need_raster).roles(&[]).effects(crate::policy::Effects::NONE).params(
-            r#"{"layer"?, "type": "stretch"|"rgb"|"classify"|"unique"|"colormap"|"shadedRelief", "band"?: 1.., "ramp"?, "invert"?: bool, "classes"?: 1..32, "method"?, "azimuth"?, "altitude"?, "zFactor"?, "shadow"?: 0..1 (shadedRelief: how dark the shadows the terrain casts are; left out, kept; 0 casts none), "sky"?: 0..1 (shadedRelief: how much the share of the sky each cell sees dims its ambient light; left out, kept; 0 leaves it whole), "fill"?: 0..1 (shadedRelief: a fill light from the side opposite the sun that lightens the slopes turned toward it; left out, kept; 0 has none), "ambient"?: 0..1|null (shadedRelief: the share of the colour a slope turned fully from the sun keeps; left out, kept; null, the default: 0.25, or 0.5 balanced), "balanced"?: bool (shadedRelief: flat ground keeps the ramp's colour and slopes facing the sun brighten, up to 1.3; left out, kept; false, the default, lights as before), "shadowSoftness"?: 0.5..15|null (shadedRelief: how soft the edges of its cast shadows are, as half the sun's apparent size in degrees; left out, kept; outside 0.5 to 15, refused; null, the default: 5), "aerial"?: 0..1|null (shadedRelief: aerial perspective, low ground on the layer's stretch lit with less contrast and hazed toward #ECECEC, the more the lower; left out, kept; outside 0 to 1, refused; null or 0, the default: none), "terrain"?: -1..1|null (shadedRelief: terrain type, each cell's gradient g reshaped for the sun's light only as tan 30° × (g / tan 30°)^(1 − 0.5 × terrain), steepened at most 8 times: above 0 gentle relief shows, below 0 steep ground stands out; cast shadows, sky, fill light and rock keep the ground's slope; left out, kept; outside -1 to 1, refused; null or 0, the default: lit as before), "flats"?: {"amount"?: 0..1, "size"?: 1..32} | false (shadedRelief: flat ground's detail, each cell's direct light moved by its height above the mean within size cells around it, 40 per unit of height (a metre on most DEMs) within 80, times amount, fading out by 4° of slope; best on a terrain model, as a surface model's trees and roads show too; left out, kept; an object's missing keys keep the current one's, or 1 and 6; amount 0, false or null: none, the default; outside, refused), "rock"?: {"from"?: 0..90, "to"?: 0..90, "color"?: #RRGGBB} | false (shadedRelief: steep slopes tinted toward a rock colour before the light, from the ground's own slope in degrees, without the Z factor: the ramp below from, the colour above to, blended between; left out, kept; an object's missing keys keep the current rock's, or 25, 40 and #B2ACA4; false or null removes it), "grey"?: bool (shadedRelief without its colour ramp)}"#,
+            r#"{"layer"?, "type": "stretch"|"rgb"|"classify"|"unique"|"colormap"|"shadedRelief", "band"?: 1.., "ramp"?, "invert"?: bool, "classes"?: 1..32, "method"?, "azimuth"?, "altitude"?, "zFactor"?, "shadow"?: 0..1 (shadedRelief: how dark the shadows the terrain casts are; left out, kept; 0 casts none), "sky"?: 0..1 (shadedRelief: how much the share of the sky each cell sees dims its ambient light; left out, kept; 0 leaves it whole), "fill"?: 0..1 (shadedRelief: a fill light from the side opposite the sun that lightens the slopes turned toward it; left out, kept; 0 has none), "ambient"?: 0..1|null (shadedRelief: the share of the colour a slope turned fully from the sun keeps; left out, kept; null, the default: 0.25, or 0.5 balanced), "balanced"?: bool (shadedRelief: flat ground keeps the ramp's colour and slopes facing the sun brighten, up to 1.3; left out, kept; false, the default, lights as before), "shadowSoftness"?: 0.5..15|null (shadedRelief: how soft the edges of its cast shadows are, as half the sun's apparent size in degrees; left out, kept; outside 0.5 to 15, refused; null, the default: 5), "aerial"?: 0..1|null (shadedRelief: aerial perspective, low ground on the layer's stretch lit with less contrast and hazed toward #ECECEC, the more the lower; left out, kept; outside 0 to 1, refused; null or 0, the default: none), "terrain"?: -1..1|null (shadedRelief: terrain type, each cell's gradient g reshaped for the sun's light only as tan 30° × (g / tan 30°)^(1 − 0.5 × terrain), steepened at most 8 times: above 0 gentle relief shows, below 0 steep ground stands out; cast shadows, sky, fill light and rock keep the ground's slope; left out, kept; outside -1 to 1, refused; null or 0, the default: lit as before), "flats"?: {"amount"?: 0..1, "size"?: 1..32} | false (shadedRelief: flat ground's detail, each cell's direct light moved by its height above the mean within size cells around it, 40 per unit of height (a metre on most DEMs) within 80, times amount, fading out by 4° of slope; best on a terrain model, as a surface model's trees and roads show too; left out, kept; an object's missing keys keep the current one's, or 1 and 6; amount 0, false or null: none, the default; outside, refused), "generalize"?: 0..10000|null (shadedRelief: generalisation, in metres: the lights read from the slopes (sun, fill light, rock) are worked out from the heights smoothed with a Gaussian of that size, so small landforms fade and large ones stay; the colour ramp keeps each cell's own height; left out, kept; outside 0 to 10000, refused; null or 0, the default: none), "rock"?: {"from"?: 0..90, "to"?: 0..90, "color"?: #RRGGBB} | false (shadedRelief: steep slopes tinted toward a rock colour before the light, from the ground's own slope in degrees, without the Z factor: the ramp below from, the colour above to, blended between; left out, kept; an object's missing keys keep the current rock's, or 25, 40 and #B2ACA4; false or null removes it), "grey"?: bool (shadedRelief without its colour ramp)}"#,
         ),
         C::new("raster.stretch", "Stretch Type", "Style › Rendering", stretch).inputs(stretch_inputs).roles(&[]).effects(crate::policy::Effects::NONE)
         .when(need_raster)
@@ -651,13 +652,8 @@ pub fn download_page(url: &str, p: &Value, bytes: &[u8]) -> Option<(String, Opti
 }
 
 /// Draws a downloaded PDF's page, or reads a downloaded GRIB file, off the frame
-/// ([`download_page`]), for [`crate::Session::download_landed_page`].
-#[cfg(not(target_arch = "wasm32"))]
-pub fn read_download_page(name: &str, bytes: &[u8], page: Option<&str>, place: bool) -> Result<Raster, String> {
-    raster::read_bytes_page(name, bytes, page, place).map_err(|e| format!("{name}: {e}"))
-}
-
-/// Reads a download whose retry/landing state already shares its bytes, without copying a PDF.
+/// ([`download_page`]), for [`crate::Session::download_landed_page`]: from bytes its retry or
+/// landing state already shares, without copying a PDF.
 #[cfg(not(target_arch = "wasm32"))]
 pub fn read_download_shared_page(name: &str, bytes: std::sync::Arc<Vec<u8>>, page: Option<&str>, place: bool) -> Result<Raster, String> {
     raster::read_shared_page(name, bytes, page, place).map_err(|e| format!("{name}: {e}"))
@@ -843,16 +839,44 @@ fn add_bytes<const LIMIT: usize>(s: &mut Session, p: &Value) -> CmdResult {
     add_named_bytes(s, p, name, bytes, b(p, "zoom"))
 }
 
-/// The system a WCS coverage was asked for in, for an answer that doesn't say its own:
-/// `"coverageCrs"` (`service.coverage`'s, `EPSG:<code>`), else the one its GetCoverage address
-/// `url` names ([`coverage_request_system`](rustgis_data::ogc::coverage_request_system)).
-pub(crate) fn coverage_system(p: &Value, url: &str) -> Option<rustgis_data::raster::Crs> {
+/// The system a WCS coverage was asked for in, for an answer that doesn't say its own: the one
+/// its GetCoverage address `url` names ([`coverage_request_system`](rustgis_data::ogc::coverage_request_system)),
+/// which is what the server was asked for; when the address names no system, `"coverageCrs"`
+/// (`service.coverage`'s, `EPSG:<code>`). A `coverageCrs` the address overrules is said.
+pub(crate) fn coverage_system(s: &mut Session, p: &Value, url: &str) -> Option<rustgis_data::raster::Crs> {
     // Only `EPSG:<code>`: `Crs::parse` takes WKT and PROJ text too, and keeps a system for them.
     let given = ps(p, "coverageCrs")
         .and_then(|c| c.strip_prefix("EPSG:")?.parse::<u32>().ok())
         .and_then(rustgis_data::raster::Crs::from_epsg)
         .filter(|c| !c.is_geographic());
-    given.or_else(|| rustgis_data::ogc::coverage_request_system(url))
+    let Some(asked) = rustgis_data::ogc::coverage_request_system(url) else {
+        // An address naming another system (longitude/latitude, one RustGIS doesn't read) asked
+        // the server for that one: its answer isn't read in coverageCrs.
+        if rustgis_data::ogc::coverage_request_names_system(url) {
+            if let Some(given) = given {
+                s.notify(
+                    format!(
+                        "the coverage's address asks for it in another system than coverageCrs {}, so its answer isn't read in that one",
+                        given.label()
+                    ),
+                    false,
+                );
+            }
+            return None;
+        }
+        return given;
+    };
+    if let Some(given) = given.filter(|g| *g != asked) {
+        s.notify(
+            format!(
+                "the coverage's address asks for it in {}, so its answer is read in that system, not in coverageCrs {}",
+                asked.label(),
+                given.label()
+            ),
+            false,
+        );
+    }
+    Some(asked)
 }
 
 /// Adds a file's contents (an upload, a download) as its name's extension says. A PDF's page is
@@ -1045,10 +1069,10 @@ fn symbology(s: &mut Session, p: &Value) -> CmdResult {
                     }
                     _ => (0.0, 0.0, 0.0, None, None, false, None, 0.0),
                 };
-                // And its terrain type and flat ground's detail, likewise.
-                let (cur_terrain, cur_flats) = match rl.style.renderer {
-                    RasterRenderer::ShadedRelief { terrain_type, flats, .. } => (terrain_type, flats),
-                    _ => (0.0, None),
+                // And its terrain type, flat ground's detail and generalisation, likewise.
+                let (cur_terrain, cur_flats, cur_generalize) = match rl.style.renderer {
+                    RasterRenderer::ShadedRelief { terrain_type, flats, generalize, .. } => (terrain_type, flats, generalize),
+                    _ => (0.0, None, 0.0),
                 };
                 RasterRenderer::ShadedRelief {
                     band: bi,
@@ -1088,6 +1112,11 @@ fn symbology(s: &mut Session, p: &Value) -> CmdResult {
                     flats: match p.get("flats") {
                         None => cur_flats,
                         Some(v) => relief_flats(v, cur_flats)?,
+                    },
+                    generalize: match p.get("generalize") {
+                        None => cur_generalize,
+                        Some(Value::Null) => 0.0,
+                        Some(_) => relief_generalize(f(p, "generalize"))?,
                     },
                 }
             }
@@ -1173,6 +1202,15 @@ fn relief_aerial(v: Option<f64>) -> Result<f64, String> {
     match v {
         Some(v) if (0.0..=1.0).contains(&v) => Ok(v),
         _ => Err("\"aerial\" must be a number from 0 to 1, or null for none".into()),
+    }
+}
+
+/// A Shaded Relief's `"generalize"` (see `raster.symbology`), `v` being the number of metres given,
+/// if it is one: refused by name outside 0 to [`GENERALIZE_MAX`], never brought into it.
+pub(crate) fn relief_generalize(v: Option<f64>) -> Result<f64, String> {
+    match v {
+        Some(v) if (0.0..=GENERALIZE_MAX).contains(&v) => Ok(v),
+        _ => Err(format!("\"generalize\" must be a number of metres from 0 to {GENERALIZE_MAX}, or null for none")),
     }
 }
 

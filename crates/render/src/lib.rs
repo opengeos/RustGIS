@@ -439,6 +439,24 @@ const READ_ALL_OVER: f64 = 0.5;
 /// or zooming out to twice the extent reveals (as MapLibre keeps the tiles around the view).
 pub const GPU_CULL_MARGIN: f64 = 0.5;
 
+/// How far past its ground (a share of the tilted view's longer side, at its centre's scale) a
+/// band's tile on the ground's edge holds features ([`mesh_tiles::Tiling::margin`]). A quarter
+/// of it is the room a kept tilted scene is panned in before it is made again
+/// ([`band_pan_room`]), the rest how far the ground may move off an edge tile before it is made
+/// again. Less than a flat view's
+/// [`GPU_CULL_MARGIN`]: at a steep pitch much of a band's tiles lie off its ground, and what an
+/// edge tile holds past it is meshed for nothing. An eighth was quickest at 60–85° on the
+/// benchmark's sheet, its pans a quarter of the view a frame.
+pub const BAND_EDGE_MARGIN: f64 = 0.125;
+
+/// How far (map units) a kept tilted scene of a `width` × `height` view at `res` map units a
+/// point is panned before it is made again: the share of [`BAND_EDGE_MARGIN`] its bands' tiles
+/// keep for a pan (`SceneBuffers::fits`, in the desktop and browser apps), as what lies past it
+/// is left out.
+pub fn band_pan_room(width: f64, height: f64, res: f64) -> f64 {
+    mesh_tiles::pan_room(BAND_EDGE_MARGIN * width.max(height) * res)
+}
+
 /// The map extent a frame drawn for `view` holds features for: the view grown by `margin`
 /// ([`CULL_MARGIN`], or [`GPU_CULL_MARGIN`] for GPU meshes) on every side.
 pub fn cull_extent(view: &View, margin: f64) -> Extent {
@@ -3527,6 +3545,8 @@ fn gpu_turned(
     // ones keep theirs (`layer_meshes`).
     let _mesh_scene = layer_meshes::Scene::begin();
     let mut meshed = 0usize;
+    // Not finite (a degenerate view), no feature is left out for its ground.
+    let margin = Some(BAND_EDGE_MARGIN * view.width.max(view.height) * view.camera.res).filter(|m| m.is_finite()).unwrap_or(f64::MAX);
     for (i, b) in bands.iter().enumerate() {
         // A stopped frame (see `cancel`) draws no further band, nor falls back to the CPU.
         if cancel::requested() {
@@ -3538,7 +3558,7 @@ fn gpu_turned(
         let grow = (scale * b.depth.1).max(1.0);
         let spread = scale * b.depth_per_unit;
         let (grow, spread) = if grow.is_finite() && spread.is_finite() { (grow, spread) } else { (f64::MAX, f64::MAX) };
-        GPU_BAND.with(|g| g.set(Some(GpuBand { band: *b, slot: i, grow, spread, meshed })));
+        GPU_BAND.with(|g| g.set(Some(GpuBand { band: *b, slot: i, grow, spread, margin, meshed })));
         let frame = render_frame(map, &v, full_res_rasters, Backend::Gpu, Labels::Tilted(view, &mut candidates), false, failed_source, env);
         meshed = GPU_BAND.with(|g| g.take()).map_or(meshed, |g| g.meshed);
         let Some(RenderOutput::Gpu(scene)) = frame else {
@@ -4137,7 +4157,13 @@ fn upright_markers_with(map: &mut Map, view: &View, margin: f64, env: &Env) -> V
     order.sort_by_key(|i| map.layers.get(*i).map_or(0, |l| l.priority));
     let (cam, h) = (view.camera, view.height);
     // The pitch's cosine as the camera clamps it: down the view a ground unit is `lean * k * k` px.
-    let lean = cam.pitch.clamp(0.0, rustgis_map::camera::MAX_PITCH).to_radians().cos();
+    // A pitch the camera takes as looking straight down (too small, or not a finite number, from
+    // a hand-edited or old file) leans none, as `Camera::tilt` has it.
+    let lean = if cam.pitch.is_finite() && cam.pitch >= rustgis_map::camera::MIN_PITCH {
+        cam.pitch.clamp(0.0, rustgis_map::camera::MAX_PITCH).to_radians().cos()
+    } else {
+        1.0
+    };
     let ground = terrain::Ground::of(map, &view.camera);
     let mut out = Vec::new();
     for li in order {
@@ -4600,6 +4626,8 @@ struct GpuBand {
     /// And how much more past the far edge, per map unit there and per map unit a stroke reaches
     /// as tessellated ([`mesh_tiles::Tiling::spread`]).
     spread: f64,
+    /// How far past its ground a tile on its edge holds features ([`mesh_tiles::Tiling::margin`]).
+    margin: f64,
     /// The mesh vertices the bands before it took of the scene's budget ([`mesh::layer_room`]):
     /// the bands are one scene. The frame adds its own.
     meshed: usize,
@@ -5766,7 +5794,13 @@ fn render_frame(
                         map_per_px,
                         ppp: ctx.ppp,
                         wireframe: ctx.wireframe,
-                        band: band.map(|b| layer_meshes::BandMade { slot: b.slot, grow: b.grow, spread: b.spread, ground: b.band.ground }),
+                        band: band.map(|b| layer_meshes::BandMade {
+                            slot: b.slot,
+                            grow: b.grow,
+                            spread: b.spread,
+                            margin: b.margin,
+                            ground: b.band.ground,
+                        }),
                     };
                     Some((rustgis_map::look::LayerLook::of(layer)?, made))
                 });
@@ -5790,6 +5824,7 @@ fn render_frame(
                             band: band.as_ref().map(|b| &b.band),
                             grow: band.map_or(1.0, |b| b.grow),
                             spread: band.map_or(0.0, |b| b.spread),
+                            margin: band.map_or(0.0, |b| b.margin),
                         });
                         let collected = mesh::collect_layer(
                             &mut cmds,
@@ -6508,7 +6543,12 @@ fn render_frame(
                                 let first = locked_at.or_else(|| fitted.as_ref().and_then(|f| f.first().copied()));
                                 if try_others {
                                     let width = line_labels::curved_len(&advances, gap);
-                                    let positions = fitted.clone().map_or_else(|| positions(width), |f| line_labels::both_sides(f, off));
+                                    // Places offered at the class's own spacing: a stretched name
+                                    // falls back to it place by place (`Curves::place`), so the
+                                    // places near the ends a close-set one reaches stay offered.
+                                    let close_width = line_labels::curved_len(&advances, close_gap);
+                                    let positions =
+                                        fitted.clone().map_or_else(|| positions(close_width), |f| line_labels::both_sides(f, off));
                                     // A saved slot the curve cannot take has no truthful preview either (as for a
                                     // straight line): never draw one at the anchor or the middle.
                                     if lock.as_ref().and_then(|k| k.get(&key)).is_some_and(|won| usize::from(won.place) >= positions.len())
@@ -7041,6 +7081,8 @@ fn render_frame(
                 let mut boxes = Vec::new();
                 boxes.try_reserve_exact(n).ok().map(|()| boxes)
             });
+            // As many boxes as the source said it holds, not the room reserved (which may be more).
+            let limit = count.unwrap_or(0);
             // Records the read left out: one it couldn't read this time may read on another.
             let mut skipped = 0usize;
             // The view's own read isn't needed when a wider one is read to keep: its ids let go.
@@ -7075,7 +7117,7 @@ fn render_frame(
                                 && (e.is_empty()
                                     // Never more than it has room for: a source that gives more
                                     // than it said gets no index.
-                                    || (boxes.len() < boxes.capacity()
+                                    || (boxes.len() < limit
                                         && u32::try_from(row.id()).is_ok_and(|id| {
                                             boxes.push((id, f32_box(e)));
                                             true
@@ -11879,12 +11921,97 @@ mod tests {
             tiles += 1;
             let e =
                 Extent::new(origin[0] + f64::from(*x0), origin[1] + f64::from(*y0), origin[0] + f64::from(*x1), origin[1] + f64::from(*y1));
-            assert!(bands[i].ground_touches(&e), "band {i}'s tile {e:?} on its ground");
+            // On its ground, or within the room a pan of the kept scene takes past it.
+            let room = band_pan_room(view.width, view.height, view.camera.res);
+            let near = Extent::new(e.min_x - room, e.min_y - room, e.max_x + room, e.max_y + room);
+            assert!(bands[i].ground_touches(&near), "band {i}'s tile {e:?} on its ground");
         }
         assert!(per_band.iter().any(|v| *v > mesh::MAX_LAYER_VERTICES), "a band past one mesh's limit: {per_band:?}");
         assert!(tiles > bands.len(), "in tiles: {tiles}");
         // The bands' meshes are counted together, against the scene's budget.
         assert_eq!(TILTED_MESHED.get(), Some(per_band.iter().sum::<usize>()));
+    }
+
+    /// At a steep pitch a far band's tiles are many times the layer's size, so a tile on its
+    /// ground holds features far off it: a band meshes only the lines and polygons that reach its
+    /// ground, and a band whose ground holds none of the layer meshes nothing.
+    #[test]
+    fn a_steep_views_far_bands_mesh_only_what_reaches_their_ground() {
+        let mut m = Map::new("Map");
+        m.basemap = rustgis_map::Basemap::Blank;
+        m.graticule = false;
+        // Stroked lines over a few kilometres around the view's centre.
+        let mut d = Dataset::new("near", GeometryType::Polyline, vec![]);
+        for i in 0..40 {
+            let k = f64::from(i) * 0.001;
+            d.push(
+                Some(Geometry::Line(vec![vec![Coord::new(8.0 + k, 47.0), Coord::new(8.02 - k, 47.02), Coord::new(8.0, 47.01 + k * 0.2)]])),
+                vec![],
+            );
+        }
+        m.add_dataset(d);
+        let camera = Camera { center: lonlat_to_merc(Coord::new(8.01, 47.01)), res: 5.0, bearing: 0.0, pitch: 80.0 };
+        let view = View { width: 1600.0, height: 1000.0, pixels_per_point: 1.0, camera, sky: false };
+        let bands = view.camera.tilt_bands(view.width, view.height);
+        assert!(bands.len() >= 4, "a steep view's bands: {}", bands.len());
+        let Some(RenderOutput::Gpu(scene)) = render_backend(&mut m, &view, Backend::Gpu) else { panic!("a GPU scene") };
+        let mut per_band = vec![0usize; bands.len()];
+        for (c, clip) in scene.cmds.iter().zip(&scene.clips) {
+            let gpu_scene::DrawCmd::Mesh { vertices, .. } = c else { continue };
+            let i = if clip.depth[1] == f32::MAX {
+                bands.len() - 1
+            } else {
+                bands.iter().position(|b| b.depth.1 as f32 == clip.depth[1]).expect("a band's clip")
+            };
+            per_band[i] += vertices.len();
+        }
+        // The lines' box, grown by the bands' margin and a kilometre (far past any stroke's reach
+        // at these scales).
+        let margin = BAND_EDGE_MARGIN * view.width.max(view.height) * view.camera.res;
+        let lines = m.layers[0].extent_on(&m.flat(), rustgis_map::ExtentOf::All).padded(0.0, margin + 1_000.0);
+        let on = |b: &rustgis_map::camera::Band| {
+            b.ground_across(lines.min_y, lines.max_y).is_some_and(|(lo, hi)| lo <= lines.max_x && hi >= lines.min_x)
+        };
+        for (i, b) in bands.iter().enumerate() {
+            let side = mesh_tiles::tile_side(b.camera.res).unwrap();
+            assert!(on(b) || per_band[i] == 0, "band {i} ({side:.0} m tiles) meshes {} vertices off its ground", per_band[i]);
+        }
+        assert!(
+            bands.iter().any(|b| !on(b) && mesh_tiles::tile_side(b.camera.res).unwrap() > lines.width()),
+            "a far band whose tile holds the lines"
+        );
+        assert!(per_band.iter().sum::<usize>() > 0, "the near bands mesh the lines: {per_band:?}");
+    }
+
+    /// Each band of a steep view thins a dense layer at the level of its own scale: the layer
+    /// keeps every band's level, so the next frame of the view thins nothing again.
+    #[test]
+    fn a_steep_views_bands_keep_each_level_they_thin() {
+        let mut m = Map::new("Map");
+        m.basemap = rustgis_map::Basemap::Blank;
+        m.graticule = false;
+        // Past `THIN_ABOVE` vertices: lines of fine zigzags, thinned at any of these levels, held
+        // in a projected system (rows in longitude/latitude take display copies instead).
+        let mut d = Dataset::new("dense", GeometryType::Polyline, vec![]);
+        for i in 0..300 {
+            let y = 46.0 + f64::from(i) * 0.01;
+            let line = (0..1000).map(|j| Coord::new(6.0 + f64::from(j) * 0.004, y + if j % 2 == 0 { 0.0 } else { 1e-5 })).collect();
+            d.push(Some(Geometry::Line(vec![line])), vec![]);
+        }
+        d.hold_in(rustgis_data::raster::Crs::Epsg(2056)).unwrap();
+        m.add_dataset(d);
+        let camera = Camera { center: lonlat_to_merc(Coord::new(8.0, 47.0)), res: 20.0, bearing: 0.0, pitch: 80.0 };
+        let view = View { width: 1600.0, height: 1000.0, pixels_per_point: 1.0, camera, sky: false };
+        let bands = view.camera.tilt_bands(view.width, view.height);
+        let levels: std::collections::BTreeSet<i32> =
+            bands.iter().filter_map(|b| rustgis_map::lod::level(band_view(&view, b).lod_tolerance())).collect();
+        assert!(levels.len() > 3, "more levels than a layer kept before: {levels:?}");
+        let Some(RenderOutput::Gpu(_)) = render_backend(&mut m, &view, Backend::Gpu) else { panic!("a GPU scene") };
+        let layer = &m.layers[0];
+        for b in &bands {
+            let tol = band_view(&view, b).lod_tolerance();
+            assert!(!layer.thinned_cache(tol).same(layer.projected_cache()), "the level of a band at {:.0} m kept", b.camera.res);
+        }
     }
 
     /// A stroke reaching less than a tile past its line is cut into tiles, but in a tilted view's
@@ -11927,6 +12054,49 @@ mod tests {
         assert!(tiled(&mut m, &View { camera: Camera { pitch: 0.0, bearing: 0.0, ..near.camera }, ..near }), "flat: in tiles");
         // In the near band, widened: one mesh.
         assert!(!tiled(&mut m, &view), "tilted: one mesh");
+    }
+
+    /// A wide stroke past a tilted view's band's tiles, whose widening by depth brings it back over
+    /// the band's ground, is meshed for that band (one mesh), not left out with its line.
+    #[test]
+    fn a_tilted_bands_stroke_from_past_its_tiles_is_meshed_where_it_widens_over_its_ground() {
+        let mut m = Map::new("Map");
+        m.basemap = rustgis_map::Basemap::Blank;
+        m.graticule = false;
+        let camera = Camera { center: lonlat_to_merc(Coord::new(0.0, 0.5)), res: 2000.0, bearing: 0.0, pitch: 50.0 };
+        let view = View { width: 1200.0, height: 900.0, pixels_per_point: 1.0, camera, sky: false };
+        let bands = view.camera.tilt_bands(view.width, view.height);
+        let near = band_view(&view, &bands[0]);
+        let mpp = near.camera.res / near.pixels_per_point;
+        let side = mesh_tiles::tile_side(mpp).expect("tiles");
+        let area = cull_extent(&near, GPU_CULL_MARGIN);
+        let tiles = mesh_tiles::feature_area(&area, mpp).expect("tiles");
+        let grow = view.camera.res * bands[0].depth.1 / bands[0].camera.res;
+        // A level line half a tile past the band's tiles, up the view (north).
+        let y = tiles.max_y + side / 2.0;
+        let line = Geometry::Line(vec![vec![
+            rustgis_geom::merc_to_lonlat(Coord::new(area.min_x, y)),
+            rustgis_geom::merc_to_lonlat(Coord::new(area.max_x, y)),
+        ]]);
+        let mut d = Dataset::new("wide", GeometryType::Polyline, vec![]);
+        d.push(Some(line.clone()), vec![]);
+        let id = m.add_dataset(d);
+        // Widened at least `grow` times, it reaches well past the band's cull.
+        let symbol = |w: f32| Symbol { stroke_width: w, ..m.layers[0].symbol(0) };
+        let reach = |w: f32| mesh::stroke_reach(&line, &symbol(w), false, near.pixels_per_point as f32, mpp);
+        let w = (1..40_000).map(|w| w as f32 * 0.5).find(|w| reach(*w) * grow >= (y - area.max_y) * 1.2).expect("a width");
+        let wide = symbol(w);
+        if let Some(l) = m.layer_mut(id) {
+            l.renderer = rustgis_map::Renderer::Single(wide);
+        }
+        let Some(RenderOutput::Gpu(scene)) = render_backend(&mut m, &view, Backend::Gpu) else { panic!("a GPU scene") };
+        // The view is one band, so every mesh is that band's.
+        assert_eq!(bands.len(), 1, "{:?}", bands.iter().map(|b| b.depth).collect::<Vec<_>>());
+        let first = scene.cmds.iter().find_map(|c| match c {
+            gpu_scene::DrawCmd::Mesh { square, .. } => Some(square.is_none()),
+            _ => None,
+        });
+        assert_eq!(first, Some(true), "the band meshes the stroke, as one mesh");
     }
 
     /// A turned or tilted view with a layer too dense to mesh is drawn on the CPU, as the CPU
@@ -12433,6 +12603,23 @@ mod tests {
         assert_eq!(rows(Marker::Circle, 10.0, 175.0), 0, "a small one all under the edge: nothing");
     }
 
+    /// A pitch that isn't a finite number (a hand-edited or old file) looks straight down, as the
+    /// camera has it: a marker beyond the view's edge isn't kept for a reach grown as at 85°.
+    #[test]
+    fn an_upright_marker_under_a_pitch_that_isnt_a_number_is_kept_as_looking_straight_down() {
+        // 60 px under the view's bottom edge, a 10-point circle reaching some 11 px round it.
+        let kept = |pitch: f64| {
+            let camera = Camera { center: Coord::new(0.0, 0.0), res: 1000.0, bearing: 0.0, pitch };
+            let view = View { width: 200.0, height: 200.0, pixels_per_point: 1.0, camera, sky: false };
+            let (_, mut m) = upright_frame(&view, Coord::new(0.0, -160.0 * 1000.0), Marker::Circle, 10.0, 0.0, false);
+            upright_markers(&mut m, &view, 0.0).len()
+        };
+        assert_eq!(kept(0.0), 0);
+        for pitch in [f64::INFINITY, f64::NAN, f64::NEG_INFINITY] {
+            assert_eq!(kept(pitch), 0, "{pitch}");
+        }
+    }
+
     /// A marker past the view's reach (the sky band, where `place` draws none) isn't kept for its
     /// size, however large: the GPU path draws every marker the list holds.
     #[test]
@@ -12762,6 +12949,7 @@ mod tests {
                 aerial: 0.0,
                 terrain_type: 0.0,
                 flats: None,
+                generalize: 0.0,
             };
         };
         let camera = Camera { center: lonlat_to_merc(Coord::new(0.0, 0.0)), res: 1200.0, bearing: 0.0, pitch: 0.0 };
@@ -12803,6 +12991,7 @@ mod tests {
             aerial: 0.0,
             terrain_type: 0.0,
             flats: None,
+            generalize: 0.0,
         };
         // Drawn only zoomed out past a scale between the centre's and the far band's.
         l.max_scale = Some((centre + farthest) / 2.0);
@@ -12855,6 +13044,7 @@ mod tests {
                 aerial: 0.0,
                 terrain_type: 0.0,
                 flats: None,
+                generalize: 0.0,
             };
             // Drawn only zoomed in past 1:1: or in a group drawn only there.
             if grouped {
@@ -16690,6 +16880,48 @@ mod tests {
         );
         let torto = r.labels.iter().find(|l| l.text == "Rio Torto").expect("placed at its own spacing");
         assert!((covered(torto) - line_labels::curved_len(&advances("Rio Torto"), 0.0)).abs() < 1.0, "{}", covered(torto));
+    }
+
+    /// A stretched name (#2262) whose line's middle is taken by another label is still offered
+    /// the places nearer the ends a close-set one reaches, and goes there at its own spacing, as
+    /// the same name without `stretch` does.
+    #[test]
+    fn a_stretched_name_whose_middle_is_taken_goes_close_set_nearer_an_end() {
+        let deg = |points: f64| points / (111_320.0 / 1500.0);
+        let mut m = Map::new("Map");
+        m.basemap = rustgis_map::Basemap::Blank;
+        let mut d = Dataset::new("rivers", GeometryType::Polyline, vec![Field::new("name", FieldType::Text)]);
+        d.push(
+            Some(Geometry::Line(vec![vec![Coord::new(deg(-600.0), 0.0), Coord::new(deg(600.0), 0.0)]])),
+            vec![Value::Text("Rio Longo".into())],
+        );
+        let river = m.add_dataset(d);
+        let l = m.layer_mut(river).unwrap();
+        l.labels.enabled = true;
+        l.labels.default.field = "name".into();
+        l.labels.default.size = 12.0;
+        l.labels.default.placement = rustgis_map::LabelPlacement::Curved;
+        l.labels.default.other_positions = true;
+        // A wide label on the line's middle, covering about 500 points of it.
+        let mut d = Dataset::new("towns", GeometryType::Point, vec![Field::new("name", FieldType::Text)]);
+        d.push(Some(Geometry::Point(Coord::new(0.0, 0.0))), vec![Value::Text("MMMMMMMMMMMM".into())]);
+        let town = m.add_dataset(d);
+        let l = m.layer_mut(town).unwrap();
+        l.labels.enabled = true;
+        l.labels.default.field = "name".into();
+        l.labels.default.size = 36.0;
+        let camera = Camera { center: lonlat_to_merc(Coord::new(0.0, 0.0)), res: 1500.0, bearing: 0.0, pitch: 0.0 };
+        let view = View { width: 1600.0, height: 600.0, pixels_per_point: 1.0, camera, sky: false };
+        let r = render(&mut m, &view).unwrap();
+        let blocker = r.labels.iter().find(|l| l.text.starts_with('M')).expect("the town's label placed");
+        let plain = r.labels.iter().find(|l| l.text == "Rio Longo").unwrap_or_else(|| {
+            panic!("placed away from the middle without stretch: {:?}", r.labels.iter().map(|l| (&l.text, l.x, l.y)).collect::<Vec<_>>())
+        });
+        assert!((plain.x - blocker.x).abs() > 150.0, "{} {}", plain.x, blocker.x);
+        m.layer_mut(river).unwrap().labels.default.stretch = Some(0.7);
+        let r = render(&mut m, &view).unwrap();
+        let stretched = r.labels.iter().find(|l| l.text == "Rio Longo").expect("placed with stretch too");
+        assert!((stretched.x - blocker.x).abs() > 150.0, "{} {}", stretched.x, blocker.x);
     }
 
     #[test]

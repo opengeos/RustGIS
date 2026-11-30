@@ -773,6 +773,7 @@ fn a_balanced_reliefs_colour_bar_is_its_flat_ground() {
             aerial: 0.0,
             terrain_type: 0.0,
             flats: None,
+            generalize: 0.0,
         };
         let Some(ColorScale::Ramp { lo, hi, colors }) = color_scale(&rl) else { panic!("a ramp") };
         let colorizer = Colorizer::new(&rl.style, &r, None);
@@ -852,6 +853,7 @@ fn elements_add_hit_and_remove_with_surrounds() {
             extent_of: None,
             extent_color: INDICATOR_COLOR,
             extent_width: INDICATOR_WIDTH,
+            more_extents: Vec::new(),
             border_color: FRAME_BORDER_COLOR,
             border_width: FRAME_BORDER_WIDTH,
             bearing: 0.0,
@@ -1349,6 +1351,7 @@ fn mgrs_labels_need_a_wgs84_utm_zone() {
                 extent_of: None,
                 extent_color: INDICATOR_COLOR,
                 extent_width: INDICATOR_WIDTH,
+                more_extents: Vec::new(),
                 border_color: FRAME_BORDER_COLOR,
                 border_width: FRAME_BORDER_WIDTH,
                 bearing: 0.0,
@@ -2143,6 +2146,7 @@ fn a_profile_keeps_to_its_frames_side() {
             extent_of: None,
             extent_color: INDICATOR_COLOR,
             extent_width: INDICATOR_WIDTH,
+            more_extents: Vec::new(),
             border_color: FRAME_BORDER_COLOR,
             border_width: FRAME_BORDER_WIDTH,
             bearing: 0.0,

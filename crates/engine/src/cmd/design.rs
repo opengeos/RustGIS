@@ -269,7 +269,7 @@ pub(crate) fn apply_with<B: Borrow<Feature>>(s: &mut Session, id: u32, changes: 
     // (`WriteLosses`), and its type.
     let (cuts, unread) = calculation_rules(&l.design, &mut l.dataset, &metadata, &rows, 0);
     // Validation (`refusal`), against each row's state before the first edit.
-    let constraints = constraint_rules(&l.design, &metadata);
+    let (constraints, unread_constraints) = constraint_rules(&l.design, &metadata);
     let mut original = HashMap::new();
     if !l.design.domains.is_empty() || !l.design.contingent.is_empty() {
         // A row edited more than once still validates against its state before the first edit.
@@ -356,6 +356,17 @@ pub(crate) fn apply_with<B: Borrow<Feature>>(s: &mut Session, id: u32, changes: 
             false,
         );
     }
+    // Said only for an edit with rows: one with none (a deletion) checks nothing anyway.
+    if !rows.is_empty() && !unread_constraints.is_empty() {
+        s.notify(
+            format!(
+                "{layer}: {} constraint rule(s) skipped because they no longer read, so edits weren't checked against them: {}",
+                unread_constraints.len(),
+                unread_constraints.join(", ")
+            ),
+            false,
+        );
+    }
     Ok(())
 }
 
@@ -402,20 +413,24 @@ pub(crate) fn calculation_rules(
     (cuts, unread)
 }
 
-/// `design`'s constraint rules that read against `metadata` (the layer's fields): name,
-/// expression as written, and parsed.
+/// A constraint rule that reads: its name, its expression as written, and parsed.
+pub(crate) type ConstraintRule = (String, String, rustgis_data::query::Expr);
+
+/// `design`'s constraint rules that read against `metadata` (the layer's fields), and the names
+/// of those that no longer read (a hand-edited file, one past the length limit from an earlier
+/// version, a field gone), which are skipped and for the caller to say.
 pub(crate) fn constraint_rules(
     design: &rustgis_map::design::Design,
     metadata: &rustgis_data::Dataset,
-) -> Vec<(String, String, rustgis_data::query::Expr)> {
-    design
-        .rules
-        .iter()
-        .filter(|r| r.kind == RuleKind::Constraint)
-        .filter_map(|rule| {
-            rustgis_data::query::parse(&rule.expression, metadata).ok().map(|e| (rule.name.clone(), rule.expression.clone(), e))
-        })
-        .collect()
+) -> (Vec<ConstraintRule>, Vec<String>) {
+    let (mut read, mut unread) = (Vec::new(), Vec::new());
+    for rule in design.rules.iter().filter(|r| r.kind == RuleKind::Constraint) {
+        match rustgis_data::query::parse(&rule.expression, metadata) {
+            Ok(e) => read.push((rule.name.clone(), rule.expression.clone(), e)),
+            Err(_) => unread.push(rule.name.clone()),
+        }
+    }
+    (read, unread)
 }
 
 /// The error an edit of row `r` of `ds` is refused with, by the first of `design`'s checks it
@@ -2249,14 +2264,25 @@ fn domain(s: &mut Session, p: &Json) -> CmdResult {
     }
     let kind = if let Some(codes) = p.get("coded").and_then(Json::as_array) {
         // A code its field can't hold as given is refused, not cut to another or left out.
+        // Nor is a list too long, an entry that isn't a pair, or a code that asks for null.
+        super::at_most("coded", "a coded domain", codes, 10_000)?;
         let mut pairs: Vec<(Value, String)> = Vec::new();
-        for c in codes.iter().take(10_000) {
-            let Some(given) = c.get(0) else { continue };
+        for c in codes {
+            let given = c
+                .as_array()
+                .filter(|a| (1..=2).contains(&a.len()))
+                .and_then(|a| a.first())
+                .ok_or("coded is a list of [code, description] pairs")?;
             let code = super::edit::held_default(&fname, &Value::from_json(given), ty)?;
-            let desc = c.get(1).and_then(Json::as_str).map(String::from).unwrap_or_else(|| code.to_string());
-            if !code.is_null() {
-                pairs.push((code, desc));
+            if code.is_null() {
+                return Err(format!("coded: a code for '{fname}' can't be empty or null"));
             }
+            // No description (or null) is the code's own text; one of another kind is refused.
+            let desc = match c.get(1) {
+                None | Some(Json::Null) => code.to_string(),
+                Some(d) => d.as_str().map(String::from).ok_or("coded: a description is text")?,
+            };
+            pairs.push((code, desc));
         }
         if pairs.is_empty() {
             return Err("coded is a list of [code, description] pairs".into());
@@ -3179,7 +3205,7 @@ fn topology_validate(s: &mut Session, p: &Json) -> CmdResult {
     #[cfg(not(target_arch = "wasm32"))]
     if ahead.is_none() && !inputs.is_empty() && s.statistics_window_thread == Some(std::thread::current().id()) {
         return Err(
-            "Topology validation needs the desktop background read queue; run Error Inspector or a direct MCP topology.validate request"
+            "Topology validation needs the desktop background read queue; run Error Inspector or a direct MCP topology.validate request. In desktop scripts, run file or network setup separately before the validating script."
                 .into(),
         );
     }
@@ -3254,7 +3280,7 @@ fn topology_validate(s: &mut Session, p: &Json) -> CmdResult {
     }
     if !skipped.is_empty() {
         s.warn(format!(
-            "Polygons left out of the check (a coordinate missing or infinite, or, at a pole, a million turns around), so its result there may be wrong: {}",
+            "Features not checked completely (a coordinate missing or infinite, or, at a pole, a polygon a million turns around), so their results may be wrong: {}",
             skipped.join("; ")
         ));
     }
@@ -3285,18 +3311,8 @@ fn topology_validate(s: &mut Session, p: &Json) -> CmdResult {
             details.push(NoticeText::format("{layer}: {error}", [("layer", input.layer.clone().into()), ("error", error.clone().into())]));
         }
     }
-    if !seen.is_empty() {
-        let more = seen.len() - details.len();
-        let mut layers = NoticeText::list(details);
-        if more > 0 {
-            layers = NoticeText::format("{layers}; {count} more layers", [("layers", layers), ("count", more.to_string().into())]);
-        }
-        let key = if seen.len() == 1 {
-            "{count} layer with an unreadable definition query; reading without that query: {layers}"
-        } else {
-            "{count} layers with unreadable definition queries; reading without those queries: {layers}"
-        };
-        s.notify_text(NoticeText::format(key, [("count", seen.len().to_string().into()), ("layers", layers)]), false);
+    if let Some(notice) = NoticeText::unreadable_queries(seen.len(), details) {
+        s.notify_text(notice, false);
     }
     Ok(json!({"errors": n, "first": out, "incomplete": incomplete}))
 }

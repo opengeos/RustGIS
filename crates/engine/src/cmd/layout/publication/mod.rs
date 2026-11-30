@@ -1072,7 +1072,7 @@ pub(in crate::cmd::layout) fn publication(s: &mut Session, p: &Value) -> CmdResu
     let (center, scale) = fit_frame(s.map(), &extent, rectangle.as_ref(), whole_globe, (inner_w, inner_h))
         .ok_or("the extent can't be drawn on the map's projection")?;
     // A name given past the limit is refused, as layout.new refuses it, not cut (#2639).
-    let given = crate::cmd::within("name", "a layout's name", ps(p, "name").unwrap_or("Publication").trim(), crate::cmd::MAX_NAME)?;
+    let given = crate::cmd::within("name", "a layout's name", ps(p, "name").unwrap_or(PUBLICATION_NAME).trim(), crate::cmd::MAX_NAME)?;
     let (name, name_cut) = unique_name(s, "New Publication Layout", "the name given", &given);
     let mut l = Layout::new(name.clone(), w, h);
     (l.decimal_comma, l.paper) = (comma, page_colour);
@@ -1096,6 +1096,7 @@ pub(in crate::cmd::layout) fn publication(s: &mut Session, p: &Value) -> CmdResu
             extent_of: None,
             extent_color: rustgis_map::layout::INDICATOR_COLOR,
             extent_width: rustgis_map::layout::INDICATOR_WIDTH,
+            more_extents: Vec::new(),
             border_color: rustgis_map::layout::FRAME_BORDER_COLOR,
             // A map that runs to the page's edges has no border.
             border_width: if edge { 0.0 } else { rustgis_map::layout::FRAME_BORDER_WIDTH },
@@ -1344,19 +1345,20 @@ pub(in crate::cmd::layout) fn publication(s: &mut Session, p: &Value) -> CmdResu
     let card = style == Style::Modular && column.is_some();
     let (card_r, card_pad) = (3.0 * k, 2.5 * k);
     let bar_gap = if ch > 0.0 { 2.0 } else { 0.0 };
-    // Over the map the box is never placed taller than 60% of the frame, so the title's lines
-    // count only up to that, less the rows of the legend beside them (a colorbar's own height, as
-    // before, at the least): the map isn't moved, veiled or scaled for room the box can't have, and
-    // each candidate's rows keep their height (the fit test and the placement below). The lines past
-    // it are said as cut off.
+    // Over the map the box starts held to `LEGEND_MAX_FRAME` (60%) of the frame's height (one that
+    // fits whole in the room the map leaves free may take more, below), except where a colorbar's
+    // floor (`COLORBAR_MM`, 15 mm) needs more beside tall rows: the title's lines
+    // count only up to that, less the rows of the legend beside them: the map isn't moved, veiled
+    // or scaled for room the box can't have, and each candidate's rows keep their height (the fit
+    // test and the placement below). What is past it, the floor's excess too, is said as cut off.
     let over_map = column.is_none();
-    let cap = |rows_h: f64| (fh * 0.6 - 2.0 * pad - rows_h - bar_gap).max(COLORBAR_MM);
+    let cap = |rows_h: f64| (fh * LEGEND_MAX_FRAME - 2.0 * pad - rows_h - bar_gap).max(COLORBAR_MM);
     let bar_reserve = |rows_h: f64| if over_map { bar_measured.min(cap(rows_h)) } else { bar_measured };
     let bar_part = if bar.is_some() { bar_reserve(ch) + bar_gap } else { 0.0 };
     let (content_w, content_h) = (if bar.is_some() { cw.max(bar_w) } else { cw }, ch + bar_part);
     let legend_in_column = column.is_some();
     if content_h > 0.0 && !legend_in_column {
-        surrounds.push((Surround::Legend, (content_w + 2.0 * pad).min(fw * 0.45), (content_h + 2.0 * pad).min(fh * 0.6)));
+        surrounds.push((Surround::Legend, (content_w + 2.0 * pad).min(fw * 0.45), (content_h + 2.0 * pad).min(fh * LEGEND_MAX_FRAME)));
     }
     // Its width is set once the frame's centre and scale are settled, below; nothing reads it before.
     // A globe seen whole has none: its scale holds at its centre only, falling to nothing at its
@@ -1678,7 +1680,7 @@ pub(in crate::cmd::layout) fn publication(s: &mut Session, p: &Value) -> CmdResu
                 (cw, ch) = chosen[0];
                 let (w, h) = whole(chosen[0]);
                 if let Some(entry) = surrounds.iter_mut().find(|x| x.0 == Surround::Legend) {
-                    (entry.1, entry.2) = (w.min(fw * 0.45), h.min(fh * 0.6));
+                    (entry.1, entry.2) = (w.min(fw * 0.45), h.min(fh * LEGEND_MAX_FRAME));
                 }
             }
         }
@@ -1817,6 +1819,7 @@ pub(in crate::cmd::layout) fn publication(s: &mut Session, p: &Value) -> CmdResu
         // One column too, when the rectangle holds what the box a legend starts with cuts.
         if let Some(i) = fits.filter(|i| *i > 0 || whole(sizes[0]).0 > at_most_one.0 + 1e-6 || whole(sizes[0]).1 > at_most_one.1 + 1e-6) {
             let (w, h) = whole(sizes[i]);
+            // Whole, however tall: the free rectangle holds it, over no drawn data (#1379).
             let more = arranged((w.min(wide), h));
             let new = (shown(&more.1, (w, h)), more.1.3.1);
             if more.1.0.is_some() && new.0 >= score.0 - 1e-6 {
@@ -1828,7 +1831,7 @@ pub(in crate::cmd::layout) fn publication(s: &mut Session, p: &Value) -> CmdResu
                 break;
             }
             let (w, h) = whole(*size);
-            let more = arranged((w.min(wide), h.min(fh * 0.6)));
+            let more = arranged((w.min(wide), h.min(fh * LEGEND_MAX_FRAME)));
             let new = (shown(&more.1, (w, h)), more.1.3.1);
             if more.1.0.is_some() && more_columns_win(new, score) {
                 (legend_cols, best, score) = (i + 1, more, new);
@@ -1960,6 +1963,7 @@ pub(in crate::cmd::layout) fn publication(s: &mut Session, p: &Value) -> CmdResu
                     extent_of: Some(target),
                     extent_color: rustgis_map::layout::INDICATOR_COLOR,
                     extent_width: rustgis_map::layout::INDICATOR_WIDTH,
+                    more_extents: Vec::new(),
                     border_color: rustgis_map::layout::FRAME_BORDER_COLOR,
                     border_width: rustgis_map::layout::FRAME_BORDER_WIDTH,
                     bearing: 0.0,

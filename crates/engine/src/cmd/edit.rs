@@ -1080,7 +1080,7 @@ fn add_field(s: &mut Session, p: &Json) -> CmdResult {
     if table {
         rustgis_data::progress::begin(ds.features.len());
     }
-    // A table's runs ahead on a worker, with progress and Cancel ([`table_ahead`]).
+    // A table's edit runs ahead on a worker, with progress and Cancel ([`table_ahead`]).
     ds.features.try_add_columns(
         1,
         Value::Null,
@@ -1948,7 +1948,8 @@ pub fn preview_calculation(
     // The layer's fields, which its rules are read against, and its constraint rules.
     let prepared = ruled.map(|d| {
         let metadata = rustgis_data::Dataset::new(ds.name.clone(), ds.geometry_type, ds.fields.clone());
-        let constraints = super::design::constraint_rules(d, &metadata);
+        // Those that no longer read are said by the edit itself, not by this preview.
+        let (constraints, _) = super::design::constraint_rules(d, &metadata);
         (d, metadata, constraints)
     });
     // What the layer's rules leave in `field` of `row` with `value` written (the value and what

@@ -183,13 +183,22 @@ pub(in crate::cmd::layout) fn element_background(p: &Value, current: Option<Back
     ))
 }
 
-/// A rectangle's `radius`: its corners rounded by up to 50 mm; `d` when not given.
+/// A rectangle's or ellipse's outline `width` in points: the least and the most a command keeps.
+pub(in crate::cmd::layout) const SHAPE_WIDTH: (f64, f64) = (0.0, 50.0);
+/// A line's or arrow's `width` in points: the least and the most a command keeps.
+pub(in crate::cmd::layout) const LINE_WIDTH: (f64, f64) = (0.1, 50.0);
+/// The most a rectangle's corners are rounded by, in millimetres.
+pub(in crate::cmd::layout) const MAX_CORNER_RADIUS: f64 = 50.0;
+
+/// A rectangle's `radius`: its corners rounded by up to [`MAX_CORNER_RADIUS`] mm; `d` when not given.
 pub(in crate::cmd::layout) fn corner_radius(p: &Value, d: f64) -> Result<f64, String> {
     match p.get("radius").filter(|v| !v.is_null()) {
         None => Ok(d),
-        Some(v) => {
-            v.as_f64().filter(|r| r.is_finite() && *r >= 0.0).map(|r| r.min(50.0)).ok_or_else(|| "radius is millimetres, 0 or more".into())
-        }
+        Some(v) => v
+            .as_f64()
+            .filter(|r| r.is_finite() && *r >= 0.0)
+            .map(|r| r.min(MAX_CORNER_RADIUS))
+            .ok_or_else(|| "radius is millimetres, 0 or more".into()),
     }
 }
 
@@ -237,13 +246,13 @@ pub(in crate::cmd::layout) fn held_to_limits(p: &Value, shape: Option<Shape>) ->
     };
     if let Some(shape) = shape {
         if let Some(w) = f(p, "width") {
-            let least = if shape == Shape::Line { 0.1 } else { 0.0 };
-            hold("width", w, w.clamp(least, 50.0), if shape == Shape::Line { "0.1 to 50 points" } else { "0 to 50 points" });
+            let (least, most) = if shape == Shape::Line { LINE_WIDTH } else { SHAPE_WIDTH };
+            hold("width", w, w.clamp(least, most), &format!("{least} to {most} points"));
         }
         if shape == Shape::Rectangle
             && let Some(r) = p.get("radius").and_then(Value::as_f64).filter(|r| r.is_finite() && *r >= 0.0)
         {
-            hold("radius", r, r.min(50.0), "up to 50 mm");
+            hold("radius", r, r.min(MAX_CORNER_RADIUS), &format!("up to {MAX_CORNER_RADIUS} mm"));
         }
     }
     if let Some(w) = p.get("barOutline").and_then(|o| f(o, "width")) {
@@ -277,6 +286,22 @@ pub(in crate::cmd::layout) fn held_rows(p: &Value) -> Option<String> {
     let kept = n.clamp(least, most);
     (n != kept).then(|| format!("rows {n} held to {kept} ({least} to {most})"))
 }
+
+/// Says the rows and columns the box of the table `id` of layout `li` leaves out (#3416),
+/// measured as [`super::text::text_fit_loss`] measures a text; nothing of another element.
+pub(in crate::cmd::layout) fn say_table_cut(s: &mut Session, li: usize, id: u32) {
+    let Some(l) = s.project.layouts.get(li) else { return };
+    // The counts don't depend on the resolution: the box, its columns and its rows scale with it.
+    // Nothing is drawn here, so a layer read in place counts the rows it holds now.
+    let mut cut = rustgis_render::layout::tables_cut(l, &s.project.maps, 300.0);
+    cut.retain(|t| t.id == id);
+    if let Some(note) = rustgis_render::layout::table_cut_notice(&cut) {
+        s.warn(note);
+    }
+}
+
+/// What a table is given that changes what its box holds, or shows it.
+pub(in crate::cmd::layout) const TABLE_FIT_KEYS: [&str; 8] = ["w", "h", "rows", "fields", "textSize", "header", "layer", "visible"];
 
 /// Says what [`held_to_limits`] found, in one notice for the command `title`.
 pub(in crate::cmd::layout) fn say_held(s: &mut Session, title: &str, held: Vec<String>) {
@@ -620,7 +645,7 @@ pub(in crate::cmd::layout) fn add_element(s: &mut Session, p: &Value) -> CmdResu
             let k = ElementKind::Rectangle {
                 fill: color(p, "fill", Rgba::new(0, 0, 0, 0))?,
                 outline: color(p, "outline", color(p, "color", Rgba::rgb(0x22, 0x22, 0x22))?)?,
-                width: shape_width(p, 1.0)?.clamp(0.0, 50.0),
+                width: shape_width(p, 1.0)?.clamp(SHAPE_WIDTH.0, SHAPE_WIDTH.1),
                 radius: corner_radius(p, 0.0)?,
                 dash: element_dash(p)?.flatten(),
             };
@@ -635,7 +660,7 @@ pub(in crate::cmd::layout) fn add_element(s: &mut Session, p: &Value) -> CmdResu
             let k = ElementKind::Ellipse {
                 fill: color(p, "fill", Rgba::new(0, 0, 0, 0))?,
                 outline: color(p, "outline", color(p, "color", Rgba::rgb(0x22, 0x22, 0x22))?)?,
-                width: shape_width(p, 1.0)?.clamp(0.0, 50.0),
+                width: shape_width(p, 1.0)?.clamp(SHAPE_WIDTH.0, SHAPE_WIDTH.1),
                 dash: element_dash(p)?.flatten(),
             };
             // A circle is an ellipse in a square box.
@@ -648,7 +673,7 @@ pub(in crate::cmd::layout) fn add_element(s: &mut Session, p: &Value) -> CmdResu
             let arrow = kind == "arrow";
             let head = line_head(p, if arrow { LineHead::End } else { LineHead::None })?;
             let color = color(p, "color", Rgba::rgb(0x22, 0x22, 0x22))?;
-            let width = shape_width(p, if arrow { 1.5 } else { 1.0 })?.clamp(0.1, 50.0);
+            let width = shape_width(p, if arrow { 1.5 } else { 1.0 })?.clamp(LINE_WIDTH.0, LINE_WIDTH.1);
             let dash = element_dash(p)?.flatten();
             let len = (pw.min(ph) * 0.4).max(10.0);
             let name = if head == LineHead::None { "Line" } else { "Arrow" };
@@ -693,12 +718,11 @@ pub(in crate::cmd::layout) fn add_element(s: &mut Session, p: &Value) -> CmdResu
                 return Err("of must be another map frame".into());
             }
             unlocked(l, frame)?;
-            let (color, width) = indicator_style(p, l.element(frame).map(|e| &e.kind))?;
+            let kind = &l.element(frame).ok_or_else(|| format!("no element {frame}"))?.kind;
+            let indicators = with_indicator(kind, of, p)?;
             let l = active(s, p)?;
-            if let Some(ElementKind::MapFrame { extent_of, extent_color, extent_width, .. }) = l.element_mut(frame).map(|e| &mut e.kind) {
-                *extent_of = Some(of);
-                *extent_color = color;
-                *extent_width = width;
+            if let Some(e) = l.element_mut(frame) {
+                e.kind.set_extent_indicators(indicators);
             }
             let range = (rustgis_map::layout::MIN_INDICATOR_WIDTH, rustgis_map::layout::MAX_INDICATOR_WIDTH);
             say_held(s, "Add Element", held_width(p, "extent indicator width", range).into_iter().collect());
@@ -779,6 +803,7 @@ pub(in crate::cmd::layout) fn add_element(s: &mut Session, p: &Value) -> CmdResu
     if kind == "chart" {
         say_chart_losses(s, i, id);
     }
+    say_table_cut(s, i, id);
     say_text_fit(s, i, id, true);
     say_text_statistics(s, i, id);
     if let Some(said) = empty_colorbar {
@@ -820,19 +845,40 @@ pub(in crate::cmd::layout) fn tick_side(p: &Value) -> Result<Option<TickSide>, S
     }
 }
 
+/// A colorbar's tick count: one outside 2 to [`MAX_COLORBAR_TICKS`] is refused, not held to the
+/// nearest end.
 pub(in crate::cmd::layout) fn ticks(p: &Value) -> Result<Option<usize>, String> {
-    Ok(given_num(p, "ticks", "a number")?.map(|v| v.round().clamp(2.0, MAX_COLORBAR_TICKS as f64) as usize))
+    given_count_from(p, "ticks", 2, MAX_COLORBAR_TICKS)
 }
 
 /// An extent indicator's outline colour and width (points) from `color` and `width` in `p`, each
-/// keeping the frame's (`kind`) when not given; one given but not a colour or a number is an
-/// error, not left as it was.
-pub(in crate::cmd::layout) fn indicator_style(p: &Value, kind: Option<&ElementKind>) -> Result<(Rgba, f64), String> {
-    let current = match kind {
-        Some(ElementKind::MapFrame { extent_color, extent_width, .. }) => (*extent_color, *extent_width),
+/// keeping `current`'s when not given; one given but not a colour or a number is an error, not
+/// left as it was.
+pub(in crate::cmd::layout) fn indicator_style(p: &Value, current: (Rgba, f64)) -> Result<(Rgba, f64), String> {
+    outline_style(p, current, (rustgis_map::layout::MIN_INDICATOR_WIDTH, rustgis_map::layout::MAX_INDICATOR_WIDTH))
+}
+
+/// A map frame's extent indicators with `of` outlined as `p` says: restyled when outlined
+/// already, else added after the others (#3394).
+fn with_indicator(kind: &ElementKind, of: u32, p: &Value) -> Result<Vec<ExtentIndicator>, String> {
+    let mut list = kind.extent_indicators();
+    let at = list.iter().position(|i| i.of == of);
+    if at.is_none() && list.len() >= rustgis_map::layout::MAX_EXTENT_INDICATORS {
+        return Err(format!("a map frame outlines at most {} other frames", rustgis_map::layout::MAX_EXTENT_INDICATORS));
+    }
+    let current = match (at.and_then(|i| list.get(i)), kind) {
+        (Some(i), _) => (i.color, i.width),
+        // A frame's first keeps the look of one removed before it.
+        (None, ElementKind::MapFrame { extent_color, extent_width, .. }) if list.is_empty() => (*extent_color, *extent_width),
         _ => (rustgis_map::layout::INDICATOR_COLOR, rustgis_map::layout::INDICATOR_WIDTH),
     };
-    outline_style(p, current, (rustgis_map::layout::MIN_INDICATOR_WIDTH, rustgis_map::layout::MAX_INDICATOR_WIDTH))
+    let (color, width) = indicator_style(p, current)?;
+    let new = ExtentIndicator { of, color, width };
+    match at.and_then(|i| list.get_mut(i)) {
+        Some(i) => *i = new,
+        None => list.push(new),
+    }
+    Ok(list)
 }
 
 /// A map frame's border colour and width (points, 0 for none) from `color` and `width` in `p`,
