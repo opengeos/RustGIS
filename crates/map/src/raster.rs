@@ -1213,20 +1213,36 @@ struct LightWork {
 /// held while they are worked out, so a grid that reads them meanwhile waits for them.
 type SharedSmoothing = Mutex<Option<Arc<Raster>>>;
 
-/// The smoothed heights `cell` holds, or those `smooth` works out, then kept there. Only heights are
-/// kept: a smoothing stopped with the grid that started it, or refused for that grid's plan, is
-/// worked out again by the next grid that reads `cell`, under its own stop and plan.
+/// The smoothed heights `cell` holds, and whether they were another grid's, or those `smooth` works
+/// out, then kept there. Only heights are kept: a smoothing stopped with the grid that started it,
+/// or refused for that grid's plan, is worked out again by the next grid that reads `cell`, under
+/// its own stop and plan. A grid waiting for another's smoothing looks at its own `stop` and its
+/// run's Cancel meanwhile.
 fn shared_smoothed(
     cell: &SharedSmoothing,
+    stop: &std::sync::atomic::AtomicBool,
     smooth: impl FnOnce() -> Result<Raster, crate::shadow::Unlit>,
-) -> Result<Arc<Raster>, crate::shadow::Unlit> {
-    let mut kept = cell.lock().unwrap_or_else(|e| e.into_inner());
+) -> Result<(Arc<Raster>, bool), crate::shadow::Unlit> {
+    // Waited for without blocking: a grid stopped meanwhile (superseded, its export cancelled)
+    // stops waiting rather than block until the other's smoothing is done.
+    let mut kept = loop {
+        match cell.try_lock() {
+            Ok(kept) => break kept,
+            Err(std::sync::TryLockError::Poisoned(e)) => break e.into_inner(),
+            Err(std::sync::TryLockError::WouldBlock) => {
+                if stop.load(std::sync::atomic::Ordering::Relaxed) || rustgis_data::progress::check().is_err() {
+                    return Err(crate::shadow::Unlit::Stopped);
+                }
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+        }
+    };
     if let Some(heights) = kept.as_ref() {
-        return Ok(heights.clone());
+        return Ok((heights.clone(), true));
     }
     let heights = Arc::new(smooth()?);
     *kept = Some(heights.clone());
-    Ok(heights)
+    Ok((heights, false))
 }
 
 /// The most landing calls a light grid's work keeps.
@@ -1373,9 +1389,17 @@ fn start_light(r: Arc<Raster>, key: LightKey, work: Arc<LightWork>, together: us
             // worked out by the first of its grids to ask, or by the next if that one is stopped or
             // refused for its plan.
             let smoothed = match &smoothing {
-                Some(cell) => Some(shared_smoothed(cell, || {
-                    crate::generalize::smoothed(&r, key.band, &key.mask, key.generalize, &work.stop, together)
-                })?),
+                Some(cell) => {
+                    let (heights, read) = shared_smoothed(cell, &work.stop, || {
+                        crate::generalize::smoothed(&r, key.band, &key.mask, key.generalize, &work.stop, together)
+                    })?;
+                    // Another grid's heights: its plan counted its own traces, so this one's trace
+                    // is planned for here.
+                    if read {
+                        crate::generalize::traces_fit(&r, 1)?;
+                    }
+                    Some(heights)
+                }
                 None => None,
             };
             let unmasked = RasterMask::default();
@@ -4099,12 +4123,37 @@ mod tests {
         let heights = tower(0.0).data.as_deref().cloned().unwrap();
         for failed in [Unlit::Stopped, Unlit::TooLarge { bytes: 2, limit: 1 }] {
             let cell = SharedSmoothing::default();
-            assert_eq!(shared_smoothed(&cell, || Err(failed.clone())).err(), Some(failed.clone()));
-            let worked = shared_smoothed(&cell, || Ok(heights.clone()));
-            assert!(worked.is_ok(), "{failed:?}: smoothed again, under the next grid's stop and plan");
-            let kept = shared_smoothed(&cell, || panic!("{failed:?}: kept heights are read, not smoothed again"));
-            assert!(kept.is_ok_and(|k| worked.is_ok_and(|w| Arc::ptr_eq(&k, &w))));
+            let go = std::sync::atomic::AtomicBool::new(false);
+            assert_eq!(shared_smoothed(&cell, &go, || Err(failed.clone())).err(), Some(failed.clone()));
+            let worked = shared_smoothed(&cell, &go, || Ok(heights.clone()));
+            assert!(worked.as_ref().is_ok_and(|(_, joined)| !joined), "{failed:?}: smoothed again, under the next grid's stop and plan");
+            let kept = shared_smoothed(&cell, &go, || panic!("{failed:?}: kept heights are read, not smoothed again"));
+            assert!(kept.is_ok_and(|(k, joined)| joined && worked.is_ok_and(|(w, _)| Arc::ptr_eq(&k, &w))));
         }
+    }
+
+    /// A grid that waits for another's smoothing stops waiting when it is stopped itself, rather
+    /// than block until that one is done (#3466 review).
+    #[test]
+    fn a_grid_waiting_for_a_shared_smoothing_stops_with_its_own_stop() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let cell = Arc::new(SharedSmoothing::default());
+        let smoothing = cell.lock().unwrap_or_else(|e| e.into_inner());
+        let stop = Arc::new(AtomicBool::new(false));
+        let (sent, got) = std::sync::mpsc::channel();
+        {
+            let (cell, stop) = (cell.clone(), stop.clone());
+            std::thread::Builder::new()
+                .spawn(move || {
+                    let _ = sent.send(shared_smoothed(&cell, &stop, || Err(crate::shadow::Unlit::Failed)).err());
+                })
+                .expect("a thread for the waiting grid");
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        stop.store(true, Ordering::Relaxed);
+        let waited = got.recv_timeout(std::time::Duration::from_secs(5));
+        drop(smoothing);
+        assert_eq!(waited, Ok(Some(crate::shadow::Unlit::Stopped)));
     }
 
     /// A grid planned for more traces than another's smoothing was (the sky turned on while the

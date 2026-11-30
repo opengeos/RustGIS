@@ -109,6 +109,16 @@ pub fn traced_bytes(r: &Raster, metres: f64, traces: usize) -> usize {
     smoothing_bytes(r, metres).saturating_add(traces.max(1).saturating_mul(5).saturating_mul(cells))
 }
 
+/// Whether `traces` more traces of `r` fit the memory planned, beside smoothed heights already held
+/// (a grid that reads another's smoothing): each trace's own copy of the heights and its grid.
+pub fn traces_fit(r: &Raster, traces: usize) -> Result<(), Unlit> {
+    let limit = rustgis_data::memory::planned(SMOOTHED_FLOOR, usize::MAX, 1);
+    #[cfg(test)]
+    let limit = tests_hooks::limit(&r.name).unwrap_or(limit);
+    let bytes = traces.saturating_mul(5).saturating_mul(r.width as usize * r.height as usize);
+    if bytes > limit { Err(Unlit::TooLarge { bytes, limit }) } else { Ok(()) }
+}
+
 /// Test hooks, by the raster's name so tests running at once don't meet: a limit in place of the
 /// memory planned, and how many times a raster was smoothed.
 #[cfg(test)]
@@ -356,6 +366,20 @@ mod tests {
         let smoothing = smoothing_bytes(&r, 90.0);
         assert_eq!(traced_bytes(&r, 90.0, 1), smoothing + 5 * 10_000);
         assert_eq!(traced_bytes(&r, 90.0, 2), smoothing + 10 * 10_000);
+    }
+
+    /// A grid that reads another's smoothed heights plans for its own trace: refused when the
+    /// trace's copy and grid don't fit (#3466 review).
+    #[test]
+    fn a_grid_reading_shared_heights_plans_its_own_trace() {
+        let gt = GeoTransform { origin_x: 0.0, origin_y: 100.0 * 30.0, pixel_width: 30.0, pixel_height: -30.0 };
+        let r = Raster::new("joins", 100, 100, vec![vec![250.0; 10_000]], gt, Crs::WebMercator, None, ColorHint::Gray, "Float32").unwrap();
+        limit_for("joins", 5 * 10_000 - 1);
+        assert_eq!(traces_fit(&r, 1).err(), Some(Unlit::TooLarge { bytes: 5 * 10_000, limit: 5 * 10_000 - 1 }));
+        let ok =
+            Raster::new("joins fits", 100, 100, vec![vec![250.0; 10_000]], gt, Crs::WebMercator, None, ColorHint::Gray, "Float32").unwrap();
+        limit_for("joins fits", 5 * 10_000);
+        assert!(traces_fit(&ok, 1).is_ok());
     }
 
     /// A grid whose smoothing would hold more than the memory planned for it is refused, saying
