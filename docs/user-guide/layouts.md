@@ -440,9 +440,9 @@ Layouts open as tabs next to the maps; while one is open, its groups lead the Pu
   to suit the scale, or kilometres, metres, miles or feet), its **Divisions** (1 to 10), each
   labelled where there is room (the ends always are; where labels would touch, those between
   are thinned evenly from zero, every second or third one and so on as the divisions after zero
-  allow: seven then keep only the ends), its **Color** (the lines, the dark divisions and the
-  labels), its
-  **Fill** (the alternating bar's light divisions) and its **Text size** (`"textSize"`, 4 to 100
+  allow, so a bar of seven divisions then labels only its ends), its **Color** (the lines, the
+  dark divisions and the labels), its **Fill** (the alternating bar's light divisions) and its
+  **Text size** (`"textSize"`, 4 to 100
   points, 8 by default; the room over the bar and between the labels follows, the bar keeps its
   length and height and moves down, and right, in its box to make room for larger labels, which
   reach no further past its top and left than the default size's, and `null` gives the default
