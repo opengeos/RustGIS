@@ -1157,12 +1157,17 @@ fn less(of: &[(f64, f64)], holes: &[(f64, f64)]) -> Vec<(f64, f64)> {
 /// as everywhere else (#1033). Features of `by` the test at a pole had to leave out (a coordinate
 /// missing or infinite, or a million turns around) when the rest don't surround it, or might not
 /// have with them, are counted in `skipped`, each once at either pole, for the check to say its
-/// result there may be wrong; so are those with a coordinate missing or infinite, which no point is
+/// result there may be wrong; so are those with a coordinate infinite, or missing, which no point is
 /// tested against. Each point is tested only against the polygons whose boxes may hold
 /// it, through an index of them (#1252).
 pub fn not_covered(ds: &Dataset, rows: &[usize], by: &Dataset) -> Checked {
     let all: Vec<usize> = (0..by.features.len()).collect();
-    let (whole, not_finite) = usable(by, &all);
+    // Geo can't orient a ring with a coordinate missing, so one with it can't be tested.
+    let missing = |r: &usize| {
+        let no_number = |c: &Coord| c.x.is_nan() || c.y.is_nan();
+        matches!(by.features.geometry(*r), Some(Geometry::Polygon(parts)) if parts.iter().flatten().flatten().any(no_number))
+    };
+    let whole: Vec<usize> = all.iter().copied().filter(|r| !missing(r)).collect();
     let polys = polygons(by, &whole);
     let index = crate::tools::ExtentIndex::new(polys.iter().map(|(_, _, bb)| Extent::new(bb.min().x, bb.min().y, bb.max().x, bb.max().y)));
     // Whether the polygons together surround each pole, found at the first point there, with the
@@ -1171,9 +1176,11 @@ pub fn not_covered(ds: &Dataset, rows: &[usize], by: &Dataset) -> Checked {
     let (mut holds_north, mut holds_south): (Holds, Holds) = (None, None);
     let with_skipped = |c: Checked, north: &Holds, south: &Holds| {
         let mut left_out: Vec<usize> = north.iter().chain(south).flat_map(|(_, rows)| rows.iter().copied()).collect();
+        let bad = |r: &usize| by.features.geometry(*r).is_some_and(polygon_not_finite);
+        left_out.extend(all.iter().copied().filter(bad));
         left_out.sort_unstable();
         left_out.dedup();
-        Checked { skipped: not_finite + left_out.len(), ..c }
+        Checked { skipped: left_out.len(), ..c }
     };
     let parts = || polys.iter().flat_map(|(r, mp, _)| mp.0.iter().map(move |p| (*r, p)));
     let mut out = Vec::new();
@@ -1308,9 +1315,11 @@ mod tests {
                 points.push(Some(Geometry::Point(Coord::new(0.5, 0.25))), vec![]);
                 let covered = not_covered(&points, &[0], &ds);
                 assert_eq!((covered.errors.len(), covered.skipped), (0, 1));
+                // An infinite one is still tested, but may cover what it shouldn't: counted either way.
                 points.push(Some(Geometry::Point(Coord::new(1.5, 0.25))), vec![]);
                 let covered = not_covered(&points, &[0, 1], &ds);
-                assert_eq!((covered.errors.len(), covered.skipped), (1, 1));
+                assert_eq!(covered.skipped, 1);
+                assert!(covered.errors.len() == 1 || !bad.is_nan());
                 assert_eq!((overlaps(&ds, &[0]).skipped, gaps(&ds, &[0]).skipped), (0, 0));
             }
         }
