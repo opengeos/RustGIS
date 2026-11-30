@@ -144,10 +144,9 @@ impl Report {
     /// Takes `other`'s notes as notes about `layer`, each with its count and loss code.
     pub(crate) fn merge_as(&mut self, layer: &str, other: &Report) {
         for n in &other.notes {
-            self.note_coded(layer, n.kind, n.loss, n.text.clone());
-            let key: NoteKey = (layer.to_string(), n.kind, n.loss, n.text.clone());
-            if let Some(m) = self.index.get(&key).and_then(|&i| self.notes.get_mut(i)) {
-                m.count = m.count.saturating_add(n.count.saturating_sub(1));
+            // Once per occurrence, so a note past the cap is counted in the closing note too.
+            for _ in 0..n.count {
+                self.note_coded(layer, n.kind, n.loss, n.text.clone());
             }
         }
     }

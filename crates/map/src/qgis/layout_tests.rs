@@ -419,3 +419,35 @@ fn only_a_whole_date_expression_becomes_the_date() {
     assert_eq!(layout::tokens(kept, &mut tally, (0, 1)), kept);
     assert_eq!(tally.expressions, 1);
 }
+
+/// An item larger than a layout's elements are (5 m a side) is cut to it, said; nine unreadable
+/// pictures are counted, the first eight named.
+#[test]
+fn oversized_items_and_unread_pictures_are_counted() {
+    let mut items = String::from(r#"<LayoutItem type="65641" labelText="Wide" position="0,0,mm" size="6000,10,mm"/>"#);
+    for i in 0..9 {
+        items.push_str(&format!(r#"<LayoutItem type="65640" file="https://example.invalid/p{i}.png" position="1,1,mm" size="5,5,mm"/>"#));
+    }
+    let mut report = Report::default();
+    let p = read(&format!(r#"<qgis><Layouts><Layout name="W">{items}</Layout></Layouts></qgis>"#), &mut report);
+    assert!(near(text_of(&p.layouts[0], "Wide").w, 5000.0));
+    assert!(said(&report, "items larger than 5 m a side, cut to it (1)"), "{:?}", report.notes);
+    assert!(said(&report, "pictures that can't be read (9; the first 8: "), "{:?}", report.notes);
+}
+
+/// Notes merged into a report past its cap count every occurrence in its closing note.
+#[test]
+fn merged_notes_keep_their_count_past_the_cap() {
+    let mut report = Report::default();
+    for i in 0..5000 {
+        report.skipped("", format!("note {i}"));
+    }
+    let mut other = Report::default();
+    for _ in 0..40 {
+        other.skipped("", "late");
+    }
+    report.merge_as("print layouts", &other);
+    let closing = report.notes.last().unwrap();
+    assert_eq!(closing.count, 40, "{closing:?}");
+    assert!(closing.text.contains("40 more note(s) not listed"), "{closing:?}");
+}

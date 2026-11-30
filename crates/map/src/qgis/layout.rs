@@ -28,6 +28,8 @@ const MAX_TEXT: usize = crate::layout::MAX_TEXT_CHARS;
 /// The longest layout name and element name kept, in characters.
 const MAX_LAYOUT_NAME: usize = 200;
 const MAX_ELEMENT_NAME: usize = 100;
+/// The largest side an element has, in millimetres (`Layout::add` keeps it so).
+const MAX_SIDE: f64 = 5000.0;
 /// The most vertices of a line or polygon item read, each edge a line.
 const MAX_NODES: usize = 200;
 
@@ -90,6 +92,8 @@ pub(super) struct Tally {
     svg: usize,
     no_picture: usize,
     bad_picture: Vec<String>,
+    bad_pictures: usize,
+    oversized: usize,
     picture_fits: usize,
     picture_turned: usize,
     polygon_fills: usize,
@@ -388,6 +392,8 @@ fn read_item(
         tally.pixels += 1;
     }
     let Some(place) = placed(item, pages, dpi, tally) else { return };
+    // A layout's elements are at most 5 m a side: a larger one is cut to it.
+    tally.oversized += usize::from(place.w > MAX_SIDE || place.h > MAX_SIDE);
     let Some(target) = layouts.get_mut(place.page) else {
         tally.unplaced += 1;
         return;
@@ -527,6 +533,7 @@ fn map_item(item: Node, place: &Placed, id: Option<String>, target: &mut Project
         border_width,
         bearing,
         pitch: 0.0,
+        more_extents: Vec::new(),
     };
     // Its background shows only where the map draws nothing: a frame draws its map's own.
     let white = Rgba::rgb(255, 255, 255);
@@ -714,6 +721,7 @@ fn picture_item(
         Ok(super::source::ImageSource::Base64) => file.to_string(),
         Ok(super::source::ImageSource::File(path)) => path,
         Err(why) => {
+            tally.bad_pictures += 1;
             if tally.bad_picture.len() < 8 {
                 tally.bad_picture.push(format!("{}: {why}", file.chars().take(80).collect::<String>()));
             }
@@ -910,7 +918,12 @@ impl Tally {
             report.skipped("", format!("its print layouts' items of other kinds ({}{kinds})", self.other));
         }
         if !self.bad_picture.is_empty() {
-            report.skipped("", format!("its print layouts' pictures that can't be read ({})", self.bad_picture.join("; ")));
+            let first =
+                if self.bad_pictures > self.bad_picture.len() { format!("the first {}: ", self.bad_picture.len()) } else { String::new() };
+            report.skipped(
+                "",
+                format!("its print layouts' pictures that can't be read ({}; {first}{})", self.bad_pictures, self.bad_picture.join("; ")),
+            );
         }
         let approximated = [
             (self.groups, "item groups, their items kept on their own"),
@@ -930,6 +943,7 @@ impl Tally {
             (self.polygon_fills, "filled polygons and triangles, drawn as their outlines"),
             (self.joined_lines, "lines and polygons of several edges, drawn as straight lines that don't join"),
             (self.pixels, "item positions in pixels, read at the layout's print resolution"),
+            (self.oversized, "items larger than 5 m a side, cut to it"),
             (self.own_crs, "map items in a coordinate system of their own, showing their extent in the map's"),
             (
                 self.turned_backgrounds,

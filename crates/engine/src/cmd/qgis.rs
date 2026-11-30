@@ -348,7 +348,7 @@ fn import_project(s: &mut Session, p: &Value) -> CmdResult {
     add_relations(s, &project, &came_in, &mut report);
     go_to_view(s, &project, degrees);
     add_bookmarks(s, &project, &mut report);
-    let layouts = add_layouts(s, &project, dir.as_deref(), &mut pictures, &mut report);
+    let layouts = add_layouts(s, &project, dir.as_deref(), &mut pictures, &mut report)?;
     let notes: Vec<Value> = report.notes.iter().map(note_json).collect();
     if !report.notes.is_empty() {
         let left = report.notes.iter().filter(|n| n.kind == NoteKind::Skipped).count();
@@ -1270,11 +1270,18 @@ fn add_annotations(
 ///
 /// On the thread that runs the import. Its work is bounded: at most [`qgis::MAX_LAYOUTS`] layouts
 /// of at most 500 elements, their coordinate systems parsed once each (at most
-/// [`MAX_BOOKMARK_CRS`]), and their pictures within [`MAX_PICTURE_BYTES`], each file read once.
-fn add_layouts(s: &mut Session, project: &qgis::Project, dir: Option<&str>, pictures: &mut Pictures, report: &mut Report) -> Vec<String> {
+/// [`MAX_BOOKMARK_CRS`]), and their pictures within [`MAX_PICTURE_BYTES`], each use of a file
+/// read and counted. Cancel is looked at before each layout.
+fn add_layouts(
+    s: &mut Session,
+    project: &qgis::Project,
+    dir: Option<&str>,
+    pictures: &mut Pictures,
+    report: &mut Report,
+) -> Result<Vec<String>, String> {
     let mut names = Vec::new();
     if project.layouts.is_empty() {
-        return names;
+        return Ok(names);
     }
     let map = s.map().name.clone();
     let (mut unplaced, mut over, mut too_many, mut unread) = (0usize, 0usize, 0usize, 0usize);
@@ -1286,6 +1293,7 @@ fn add_layouts(s: &mut Session, project: &qgis::Project, dir: Option<&str>, pict
     let (w, _) = s.view_size;
     let view = (s.map().center_lonlat(), s.map().ground_res() * w);
     for read in &project.layouts {
+        rustgis_data::progress::check().map_err(|e| e.to_string())?;
         if s.project.layouts.len() >= crate::project::MAX_LAYOUTS {
             too_many += 1;
             continue;
@@ -1381,7 +1389,7 @@ fn add_layouts(s: &mut Session, project: &qgis::Project, dir: Option<&str>, pict
     if repairs.elements_removed > 0 {
         report.skipped("", format!("its print layouts' elements past what a layout holds ({})", repairs.elements_removed));
     }
-    names
+    Ok(names)
 }
 
 /// The centre (longitude/latitude) and scale at which a frame `w_mm` wide shows `extent` (in the
@@ -1405,7 +1413,8 @@ fn frame_place(m: &rustgis_map::Map, t: &rustgis_data::raster::crs::Transformer,
     scale.is_finite().then_some((center, scale))
 }
 
-/// A layout picture's image (base64), read once per file within the import's picture budget:
+/// A layout picture's image (base64), read for each use within the import's picture budget (a
+/// failed read is kept, not tried again):
 /// `None` past the budget, an error where it doesn't read.
 fn layout_picture(pictures: &mut Pictures, picture: &str, dir: Option<&str>) -> Option<Result<String, String>> {
     let left = MAX_PICTURE_BYTES.saturating_sub(pictures.bytes);
@@ -2652,7 +2661,8 @@ fn land_import(s: &mut Session, ahead: ImportAhead) -> CmdResult {
     if too_many > 0 {
         let said =
             format!("{too_many} of the QGIS project's print layouts left out: a project holds at most {}", crate::project::MAX_LAYOUTS);
-        s.notify(said, true);
+        // The import is usable: what fitted landed, as its other losses are said.
+        s.notify(said, false);
         // In the answer's notes too, as the import's own are.
         let mut left = Report::default();
         left.skipped("", format!("its print layouts past the {} a project holds ({too_many})", crate::project::MAX_LAYOUTS));
