@@ -152,6 +152,31 @@ fn an_outline_cut_at_the_maps_edge_is_numbered_on_the_side_of_its_centre() {
     }
 }
 
+/// The leftmost and rightmost pixel columns of what is stroked in `color`.
+fn stroked_columns(l: &Layout, mut maps: [Map; 2], color: [u8; 4]) -> (f32, f32) {
+    fn walk(items: &[Item], at: Transform, color: [u8; 4], out: &mut (f32, f32)) {
+        for item in items {
+            match item {
+                Item::Group(g) => walk(&g.items, at.pre_concat(g.transform), color, out),
+                Item::Stroke { path, color: c, transform, .. } => {
+                    let c = c.to_color_u8();
+                    if [c.red(), c.green(), c.blue(), c.alpha()] == color
+                        && let Some(p) = path.clone().transform(at.pre_concat(*transform))
+                    {
+                        *out = (out.0.min(p.bounds().left()), out.1.max(p.bounds().right()));
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    let (drawing, _) = render_drawing(l, &mut maps, 96.0, &PageInfo::default()).unwrap();
+    let (_, _, items) = drawing.finish();
+    let mut out = (f32::INFINITY, f32::NEG_INFINITY);
+    walk(&items, Transform::identity(), color, &mut out);
+    out
+}
+
 /// A globe frame's outline is moved a turn of longitude to sit by a flat overview's middle
 /// (#2348): its number goes with it, not left a turn away.
 #[test]
@@ -159,19 +184,45 @@ fn a_globe_frames_number_moves_a_turn_with_its_outline() {
     const WIDE: f64 = 6e8;
     let mut globe = Map::new("m");
     globe.set_projection(rustgis_map::Projection::Globe);
-    let mut l = page(&[(175.0, 0.0)], true, &COLORS);
+    // Tilted and turned east, the frame's middle is west of 180° and most of what it shows is
+    // east of it.
+    let mut l = page(&[(179.0, 0.0)], true, &COLORS);
     if let Some(ElementKind::MapFrame { bearing, pitch, .. }) = l.elements.first_mut().map(|e| &mut e.kind) {
         (*bearing, *pitch) = (90.0, 60.0);
     }
     if let Some(ElementKind::MapFrame { scale, .. }) = l.elements.last_mut().map(|e| &mut e.kind) {
         *scale = WIDE;
     }
+    // The overview's middle by the frame, and far enough west that the outline moves a turn.
+    for over_lon in [0.0, -100.0] {
+        if let Some(ElementKind::MapFrame { center, .. }) = l.elements.last_mut().map(|e| &mut e.kind) {
+            *center = Coord::new(over_lon, 0.0);
+        }
+        let drawn = written_from(&l, [globe.clone(), Map::new("Over")], &COLORS);
+        assert_eq!(said(&drawn), [("1", COLORS[0])], "{over_lon}");
+        let (left, right) = stroked_columns(&l, [globe.clone(), Map::new("Over")], COLORS[0]);
+        let x = drawn[0].2.0;
+        assert!(left - 8.0 < x && x < right + 8.0, "{over_lon}: the number at {x}, its outline from {left} to {right}");
+    }
+}
+
+/// An outline round a pole runs a whole turn and is not moved: nor is its number, whatever the
+/// overview's middle.
+#[test]
+fn a_number_round_a_pole_stays_where_its_outline_is_cut() {
+    const WIDE: f64 = 6e8;
+    let mut globe = Map::new("m");
+    globe.set_projection(rustgis_map::Projection::Globe);
+    let mut l = page(&[(-60.0, 82.0)], true, &COLORS);
+    if let Some(ElementKind::MapFrame { center, scale, .. }) = l.elements.last_mut().map(|e| &mut e.kind) {
+        (*center, *scale) = (Coord::new(150.0, 0.0), WIDE);
+    }
     let drawn = written_from(&l, [globe, Map::new("Over")], &COLORS);
     assert_eq!(said(&drawn), [("1", COLORS[0])]);
     let over = Map::new("Over");
     let (x, y, w, h) = OVERVIEW_MM;
-    let camera = rustgis_map::layout::frame_camera(&over, Coord::new(0.0, 0.0), WIDE, 0.0, 0.0);
-    let at = camera.try_to_screen(over.to_map(Coord::new(-185.0, 0.0)).unwrap(), w * PT_PER_MM, h * PT_PER_MM).unwrap();
+    let camera = rustgis_map::layout::frame_camera(&over, Coord::new(150.0, 0.0), WIDE, 0.0, 0.0);
+    let at = camera.try_to_screen(over.to_map(Coord::new(-60.0, 82.0)).unwrap(), w * PT_PER_MM, h * PT_PER_MM).unwrap();
     let centre = ((x * PT_PER_MM + at.0) as f32, (y * PT_PER_MM + at.1) as f32);
     assert!(centred(drawn[0].2, centre, 8.0), "{drawn:?}, expected about {centre:?}");
 }
