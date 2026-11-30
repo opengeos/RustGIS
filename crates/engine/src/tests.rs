@@ -8259,7 +8259,40 @@ fn a_generalisation_out_of_range_in_a_file_is_set_within_it_and_said() {
     let layers = &s.project.maps[0].layers;
     assert_eq!((generalize(&layers[0]), generalize(&layers[1])), (10_000.0, 0.0));
     let notes = said(&s);
-    assert!(notes.len() == 1 && notes[0].contains("2 ") && notes[0].contains("dem") && notes[0].contains("dem2"), "{notes:?}");
+    // Each layer with its map, the file's values and what they are now.
+    let one = |name: &str, map: &str, was: &str, now: &str| format!("{name} in {map} ({was} m, now {now} m)");
+    assert!(
+        notes.len() == 1
+            && notes[0].starts_with("2 Shaded Reliefs")
+            && notes[0].contains(&one("dem", "Map", "100000000000000000000", "10000"))
+            && notes[0].contains(&one("dem2", "Map", "-5", "0")),
+        "{notes:?}"
+    );
+    // A style file takes no raster's style, so none reaches a layer from it (#3443 review).
+    let e = s.run("style.import", &json!({"text": include_str!("../../../schema/fixtures/shaded_relief_generalize_out_of_range.rgis")}));
+    assert!(e.is_err_and(|e| e.to_string().contains("no feature layers")), "rasters' styles aren't imported");
+    // An offline area's snapshot, which a project's read doesn't check, is set and said as its map
+    // opens (#3443 review).
+    let mut snapshot = p.maps[0].clone();
+    snapshot.layers.truncate(1);
+    s.project.offline_areas.push(crate::project::OfflineArea {
+        id: String::new(),
+        name: "Field".into(),
+        map: "Map".into(),
+        extent: rustgis_geom::Extent::new(10.0, 45.0, 11.0, 46.0),
+        created: 0.0,
+        synced: 0.0,
+        generation: String::new(),
+        returned: Vec::new(),
+        ids: Default::default(),
+        conflicts: Default::default(),
+        data: snapshot,
+    });
+    let mark = s.notice_mark();
+    s.run("offline.open", &json!({"name": "Field"})).unwrap();
+    let notes: Vec<String> = s.notices_since(mark).iter().map(|n| n.text.clone()).filter(|t| t.contains("generalisation")).collect();
+    assert!(notes.len() == 1 && notes[0].starts_with(&one("dem", &s.map().name, "100000000000000000000", "10000")), "{notes:?}");
+    assert_eq!(generalize(&s.map().layers[0]), 10_000.0);
     // Imported in a map: said again for that map.
     let mut map = p.maps[0].clone();
     map.name = "Imported".into();
