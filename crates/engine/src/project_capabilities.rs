@@ -1035,8 +1035,8 @@ fn tables_with_a_look(e: &rustgis_map::layout::Element) -> bool {
 /// A layout command that chooses a table's fields, sizes its text or leaves its header off
 /// (#3409). An empty list of fields, the default size and a header need nothing on a new table; a
 /// saved `layout.update` isn't told what it changes, so `fields` or `header` given require it
-/// there. Its `textSize` there requires `layout-text-size`, which an older reader without this
-/// refuses on a table.
+/// there. A `textSize` there needs `layout-text-size`, as any `layout.update` one does: a reader
+/// with that but not this refuses it on a table.
 fn command_uses_table_look(id: &str, params: &Value) -> bool {
     let given = |k: &str| params.get(k).is_some_and(|v| !v.is_null());
     match id {
