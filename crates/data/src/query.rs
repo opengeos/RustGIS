@@ -662,6 +662,12 @@ pub fn reads_series_page(text: &str) -> bool {
         })
 }
 
+/// Whether the text refers to a row number outside quotes.
+pub fn reads_row_number(text: &str) -> bool {
+    text.contains('@')
+        && lex(text).is_ok_and(|tokens| tokens.iter().any(|t| matches!(t, Tok::Var(name) if name.eq_ignore_ascii_case("@row_number"))))
+}
+
 fn lex(s: &str) -> Result<Vec<Tok>, String> {
     lex_spans(s, false).map(|l| l.toks)
 }

@@ -92,6 +92,9 @@ operator: write `a < b AND b < c`, not `a < b < c`.
 | `$area`, `$perimeter` | A polygon's area in square metres (holes subtract) and the length of its rings in metres |
 | `$length` | A line's length in metres |
 
+A definition query using `@row_number` needs whole-layer positions. When a view of a layer read
+in place can't determine those positions, use **Load All Features**. Other expressions on a layer read in place can still number the current window; load all features when they need whole-layer positions.
+
 The three page variables are available to symbols, labels, definition queries and display filters
 in every map frame on a series page. They are null outside a series page, including in the map
 view, tools and Calculate Field, so `$id = @page_feature_id` matches no feature there. A definition

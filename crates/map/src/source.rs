@@ -15,7 +15,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 
 use crate::projection::Flat;
-use rustgis_data::source::{Batch, FeatureSource, Request, SourceInfo};
+use rustgis_data::source::{Batch, FeatureSource, Request, SourceInfo, WindowRowOrder};
 use rustgis_geom::{Coord, Extent};
 use serde::{Deserialize, Serialize};
 
@@ -182,6 +182,9 @@ pub struct SourceLayer {
     read_note_kinds: Vec<String>,
     #[serde(skip)]
     window: Option<Window>,
+    /// How positions in the current window relate to positions in the layer.
+    #[serde(skip)]
+    pub(crate) row_order: Option<WindowRowOrder>,
     /// Whole-source thinning decisions shared by render snapshots, independent of view rows.
     #[serde(skip)]
     render_lod: Arc<Mutex<render_lod::Decisions>>,
@@ -911,6 +914,7 @@ impl SourceLayer {
             byte_budget: _,
             estimated_row_bytes: _,
             full_read: _,
+            row_order: _,
             saved_selection: _,
             grids: _,
             window_fields: _,
@@ -1116,6 +1120,13 @@ impl SourceLayer {
         self.schema_refused = false;
         self.error = None;
         self.error_said = None;
+    }
+
+    /// A whole-source draw can succeed while the window still cannot number its rows.
+    pub fn clear_whole_draw_error(&mut self) {
+        if self.error.as_deref() != Some(window::ROW_ORDER_REFUSAL) {
+            self.clear_error();
+        }
     }
 
     /// Takes each persistent read failure once, so redraws do not repeat its notice. A successful
@@ -2046,13 +2057,15 @@ impl SourceLayer {
         let text = text.map(str::trim).filter(|t| !t.is_empty());
         let page = env.page.as_ref().filter(|_| text.is_some_and(rustgis_data::query::reads_series_page));
         if self.query.as_ref().map(|q| (q.text.as_str(), q.fields.as_slice(), q.env.page.as_ref())) != text.map(|t| (t, fields, page)) {
+            let reread = self.handle.as_ref().is_some_and(|h| h.visits_chunks())
+                || [text, self.query.as_ref().map(|q| q.text.as_str())].into_iter().flatten().any(rustgis_data::query::reads_row_number);
             self.query = text.map(|t| Query {
                 text: t.to_string(),
                 fields: fields.to_vec(),
                 env: rustgis_data::query::Env { page: page.cloned(), ..Default::default() },
             });
-            // A source that can't be walked reads the same rows whatever the query.
-            if self.handle.as_ref().is_some_and(|h| h.visits_chunks()) {
+            // Row numbering also needs a fresh window to verify its order or report a refusal.
+            if reread {
                 self.reread();
             }
         }
@@ -2060,6 +2073,7 @@ impl SourceLayer {
 
     /// Drops disposable view rows while retaining decisions about the unchanged full source.
     pub(crate) fn reset_window(&mut self) {
+        self.row_order = None;
         self.window = None;
         self.pending = None;
         self.ready_cache = None;
@@ -2246,14 +2260,21 @@ impl SourceLayer {
                     let (extent, own) = (p.extent, p.own);
                     let (kept, filtered, whole) = (b.features.len(), cache.filtered, cache.whole);
                     let w = Window { extent, complete: b.complete, whole, matched: b.matched, kept, filtered, own };
+                    self.row_order = cache.row_order;
+                    let row_order_refused = cache.row_order_refused;
                     self.ready_cache = Some(cache);
                     self.window = Some(w);
-                    self.clear_error();
+                    if row_order_refused {
+                        self.error = Some(window::ROW_ORDER_REFUSAL.into());
+                    } else {
+                        self.clear_error();
+                    }
                     return Polled::Done(w, Box::new(b));
                 }
                 Some(Err(e)) => {
                     self.pending = None;
                     self.ready_cache = None;
+                    self.row_order = None;
                     self.saved_selection.clear();
                     self.error = Some(e.clone());
                     // Not read again until the view moves past it.
@@ -2408,6 +2429,7 @@ impl SourceLayer {
             byte_budget: _,
             estimated_row_bytes: _,
             full_read: _,
+            row_order: _,
             saved_selection: _,
             grids: _,
             window_fields: _,

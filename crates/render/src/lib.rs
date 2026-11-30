@@ -2499,7 +2499,7 @@ fn render_pass(
                 return None;
             }
             if let Some(source) = map.layer_mut(layer.id).and_then(|l| l.source.as_mut()) {
-                source.clear_error();
+                source.clear_whole_draw_error();
             }
             layer.selection = features.iter().enumerate().filter_map(|(r, f)| ids.contains(&f.id).then_some(r)).collect();
             layer.source = None;
@@ -5522,6 +5522,16 @@ fn render_frame(
         }
         let source = layer.source.as_ref().and_then(|s| s.chunk_source());
         let complete_source = source.is_some();
+        // A complete chunk traversal can draw even if the window refused row numbering.
+        // A window-only export must report that refusal.
+        if full_res_rasters
+            && !complete_source
+            && layer.source.as_ref().is_some_and(|source| source.error.is_some())
+            && layer.definition_query.as_deref().is_some_and(rustgis_data::query::reads_row_number)
+        {
+            *failed_source = Some(layer.instance_id());
+            return None;
+        }
         // LOD is chosen for the entire layer, not separately for each chunk. Both the
         // activation threshold and the required saving must match an ordinary whole read.
         let thin_tol = view.lod_tolerance();
@@ -7212,7 +7222,7 @@ fn render_frame(
                 return None;
             }
             if let Some(source) = &mut layer.source {
-                source.clear_error();
+                source.clear_whole_draw_error();
             }
         } else if let Err(e) = draw_chunk(layer, 0) {
             if !declined {
@@ -7631,7 +7641,7 @@ fn layer_masks(
                             return None;
                         }
                         if let Some(source) = map.layers.get_mut(mi).and_then(|l| l.source.as_mut()) {
-                            source.clear_error();
+                            source.clear_whole_draw_error();
                         }
                     } else if let Some(ml) = map.layers.get_mut(mi) {
                         if ctx.globe.is_some() {
