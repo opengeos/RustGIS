@@ -2401,8 +2401,9 @@ pub(in crate::cmd::layout) const WHOLE_GLOBE_FILL: f64 = 0.94;
 
 /// The scale of a square inset locator `side` mm across, of a frame `(w, h)` mm at 1:`scale`
 /// around `center`: four times the frame's width, but no farther out than the map view zooms, past
-/// which a flat world is a small picture in an empty box (#3362); always far enough out to hold
-/// all the frame shows.
+/// which a flat world is a small picture in an empty box (#3362); far enough out to hold all the
+/// frame shows, up to [`rustgis_map::layout::MAX_FRAME_SCALE`], which only a locator a long note
+/// has squeezed under about a centimetre reaches (the publication says the column has little room).
 fn inset_scale(map: &Map, center: Coord, scale: f64, (w, h): (f64, f64), side: f64) -> f64 {
     let wide = round_scale(scale * w / side * 4.0);
     let res = rustgis_map::layout::frame_camera(map, center, wide, 0.0, 0.0).res;
