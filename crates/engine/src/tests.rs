@@ -56638,7 +56638,11 @@ fn a_pdf_with_layers_is_added_as_a_group_of_them() {
     let plain = dir.join("sem_coordenadas.pdf");
     s.run("layout.export", &json!({"path": plain, "dpi": 36, "georeference": false})).unwrap();
     let mut v = Session::new(Project::default());
+    let mark = v.notice_mark();
     let r = v.run("layer.addData", &json!({"path": plain})).unwrap();
+    // Said once, for the PDF, not for each of its layers.
+    let said: Vec<String> = v.notices_since(mark).iter().map(|n| n.text.clone()).filter(|t| t.contains("no coordinates")).collect();
+    assert!(said.len() == 1 && said[0].starts_with("sem_coordenadas: "), "{said:?}");
     let boxes: Vec<Option<[f64; 4]>> = r["layers"]
         .as_array()
         .unwrap()

@@ -355,6 +355,8 @@ pub fn add_raster(s: &mut Session, name: &str, layer: RasterLayer) -> CmdResult 
 pub(crate) fn add_raster_after(s: &mut Session, name: &str, mut layer: RasterLayer, zoom: Option<bool>) -> CmdResult {
     // A scan has no coordinates: it is laid over what the view shows, and says so.
     let mut laid = None;
+    // A placement given (a PDF's layers) is said by the caller, once for them all.
+    let given = layer.placement.is_some();
     if let Some(d) = layer.data.as_mut().filter(|d| !d.georeferenced) {
         // Where it is to lie when given (a PDF's layers all lie where the first does).
         let bbox = layer.placement.unwrap_or_else(|| scan_box(s, d.width, d.height));
@@ -387,7 +389,9 @@ pub(crate) fn add_raster_after(s: &mut Session, name: &str, mut layer: RasterLay
     let mut v = json!({"layer": id, "width": w, "height": h, "bands": n});
     if let Some(bbox) = laid {
         let note = "it has no coordinates, so it is drawn over the current view until it is georeferenced";
-        s.notify(format!("{unique}: {note}"), false);
+        if !given {
+            s.notify(format!("{unique}: {note}"), false);
+        }
         v["georeferenced"] = json!(false);
         v["placedOver"] = json!(bbox);
         v["note"] = json!(note);
@@ -711,6 +715,12 @@ fn add_pdf_layers(s: &mut Session, path: &str, name: Option<&str>, all: raster::
     let tail = if more > 0 { format!(", and {more} more") } else { String::new() };
     let shown = names.iter().take(20).cloned().collect::<Vec<_>>().join(", ");
     s.notify(format!("{title}: added {} PDF layers ({shown}{tail})", names.len()), false);
+    if laid.is_some() {
+        s.notify(
+            format!("{title}: it has no coordinates, so its layers are drawn over the current view until they are georeferenced"),
+            false,
+        );
+    }
     Ok(json!({"group": group_id, "layers": ids}))
 }
 

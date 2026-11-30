@@ -169,6 +169,8 @@ struct Group {
     /// The groups it is nested in, in `/Order`, the outermost first: drawn on with it, as content
     /// nested in theirs shows only when they are on.
     ancestors: Vec<ObjectIdentifier>,
+    /// Whether the groups it is nested in are all on as the PDF opens.
+    under_on: bool,
 }
 
 /// A group named in [`groups`]: its id, its full name, whether that was cut, and its ancestors.
@@ -212,12 +214,11 @@ fn groups(pdf: &Pdf) -> (Vec<Group>, usize) {
             name = format!("{first} ({n})");
         }
         next.insert(first, n);
-        groups.push(Group { id, name, on: false, ancestors });
+        groups.push(Group { id, name, on: false, ancestors, under_on: true });
     }
-    // Shown when it and every group it is nested in are on, as a reader shows it.
     let own = |id: &ObjectIdentifier| !off.contains(id) && (base || on.contains(id));
     for g in &mut groups {
-        g.on = own(&g.id) && g.ancestors.iter().all(own);
+        (g.on, g.under_on) = (own(&g.id), g.ancestors.iter().all(own));
     }
     (groups, cut)
 }
@@ -379,14 +380,17 @@ fn layers_limited(bytes: PdfData, page: Option<&str>, place: bool, max: usize, o
     };
     let none = draw_with(&[])?;
     // A nested group is drawn with the groups it is in on, and kept where it changes their drawing.
-    let mut under: HashMap<Vec<ObjectIdentifier>, Pixmap> = HashMap::new();
+    // Their drawing is drawn again for each group rather than kept, so at most three drawings of
+    // the page are held at once beside the layers: the one with no group on, the group's, theirs.
     for g in picked {
-        if !g.ancestors.is_empty() && !under.contains_key(&g.ancestors) {
-            under.insert(g.ancestors.clone(), draw_with(&g.ancestors)?);
-        }
-        let base = under.get(&g.ancestors).unwrap_or(&none);
         let on: Vec<ObjectIdentifier> = g.ancestors.iter().copied().chain([g.id]).collect();
-        add(&mut out, &g.name, g.on, rgba(&draw_with(&on)?, Some(base), &g.name)?);
+        let base = if g.ancestors.is_empty() { None } else { Some(draw_with(&g.ancestors)?) };
+        let layer = rgba(&draw_with(&on)?, Some(base.as_ref().unwrap_or(&none)), &g.name)?;
+        drop(base);
+        // Shown as a reader shows it: when on, and the groups it is listed under are too, or it
+        // draws something outside their content (`/Order` only lists, the content nests).
+        let visible = g.on && (g.under_on || draw_with(&[g.id])?.data_as_u8_slice() != none.data_as_u8_slice());
+        add(&mut out, &g.name, visible, layer);
     }
     if only.is_none_or(str::is_empty) {
         add(&mut out, "", true, rgba(&none, None, OUTSIDE)?);
@@ -1066,6 +1070,10 @@ mod tests {
         let all = read_layers(layered(content, "<< /Order [5 0 R [6 0 R]] /OFF [5 0 R] >>").into(), None, true).unwrap();
         let shown: Vec<(&str, bool)> = all.layers.iter().map(|l| (l.name.as_str(), l.visible)).collect();
         assert_eq!(shown, [("Relevo / Água", false), ("Relevo", false)]);
+        // Listed under a group that is off, but drawn outside its content: a reader shows it.
+        let all = read_layers(layered(SQUARES, "<< /Order [5 0 R [6 0 R]] /OFF [5 0 R] >>").into(), None, true).unwrap();
+        let shown: Vec<(&str, bool)> = all.layers.iter().take(2).map(|l| (l.name.as_str(), l.visible)).collect();
+        assert_eq!(shown, [("Relevo / Água", true), ("Relevo", false)]);
     }
 
     #[test]
