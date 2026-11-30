@@ -367,8 +367,8 @@ pub(in crate::cmd::layout) fn chart_update(
         ..
     } = &e.kind
     else {
-        let bar = matches!(e.kind, ElementKind::ScaleBar { .. } | ElementKind::Colorbar { .. });
-        return if gives_chart_options_to(p, bar) { Err(ONLY_CHART_OPTIONS.into()) } else { Ok(None) };
+        let decimals_too = matches!(e.kind, ElementKind::ScaleBar { .. } | ElementKind::Colorbar { .. });
+        return if gives_chart_options_to(p, decimals_too) { Err(ONLY_CHART_OPTIONS.into()) } else { Ok(None) };
     };
     if checked.is_none() && !gives_chart_options(p) && !changes_chart_look(p) {
         return Ok(None);

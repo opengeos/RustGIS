@@ -28,7 +28,8 @@ pub(super) fn bar_number(v: f64, step: f64, decimals: Option<usize>, comma: bool
     let v = if v.is_finite() { v } else { 0.0 };
     let body = match decimals {
         None => decimal(scale_number(v.abs(), step), comma),
-        Some(d) => return fixed_number(v, d.min(rustgis_map::layout::MAX_SCALE_DECIMALS), comma),
+        // Held to 1e15, as a bar's thousands always were.
+        Some(d) => return fixed_number(v.clamp(-1e15, 1e15), d.min(rustgis_map::layout::MAX_SCALE_DECIMALS), comma),
     };
     signed(v, body)
 }
@@ -39,7 +40,6 @@ pub(super) fn fixed_number(v: f64, places: usize, comma: bool) -> String {
     let v = if v.is_finite() { v } else { 0.0 };
     let s = format!("{:.*}", places, v.abs());
     let (whole, part) = s.split_once('.').unwrap_or((s.as_str(), ""));
-    // Grouped as written: [`thousands`](rustgis_map::graphics::thousands) holds its value to 1e15.
     let whole = rustgis_map::graphics::commas(whole);
     let body = if part.is_empty() { whole } else { format!("{whole}.{part}") };
     signed(v, decimal(body, comma))

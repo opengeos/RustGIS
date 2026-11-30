@@ -6999,6 +6999,7 @@ fn scale_numbers_have_decimals_and_thousands() {
     assert_eq!(bar_number(-0.001, 5.0, Some(1), false), "0.0", "no sign on a zero");
     assert_eq!(bar_number(f64::NAN, 1.0, Some(2), false), "0.00", "never a panic");
     assert_eq!(bar_number(1250.0, 250.0, Some(9), false), "1,250.000", "at most 3");
+    assert_eq!(bar_number(-2e15, 1e15, Some(0), false), "-1,000,000,000,000,000", "held to 1e15");
 }
 
 #[test]
