@@ -62,8 +62,9 @@ fn picked_rows(ui: &mut egui::Ui, s: &Session, d: &Draft) {
     }
 }
 
-/// What a preview was drawn from, cheap enough to compare each frame: the area as picked, not
-/// resolved ([`create_params`] may walk a whole layer), and what of the session the sheet reads.
+/// What a preview was drawn from, compared each frame it is shown: the area as picked, not
+/// resolved ([`create_params`] may walk a whole layer), and what of the session the sheet reads
+/// (`revision` moves with every command).
 #[derive(PartialEq)]
 struct Key {
     sent: Value,
@@ -102,7 +103,9 @@ struct Shown {
     pending: bool,
 }
 
-/// Draws the sheet Create would make.
+/// Draws the sheet Create would make, on the UI thread, as Create runs `layout.publication`
+/// there: only on request, not waiting for tiles. A thread of its own would not serve the browser,
+/// and `layout.publication` has no progress or Cancel to give.
 fn draw(ctx: &egui::Context, s: &Session, d: &Draft) -> Result<Shown, String> {
     let made = publication_preview(s, &create_params(s, d)?)?;
     let size = [made.pixmap.width() as usize, made.pixmap.height() as usize];
@@ -442,6 +445,16 @@ mod tests {
         h.state_mut().run("edit.undo", Value::Null).unwrap();
         h.run_steps(4);
         assert!(!pictured(&h), "undone");
+    }
+
+    /// The favourite is the app's, not the project's: Create reads it all the same.
+    #[test]
+    fn a_favourite_changed_removes_the_preview() {
+        let mut h = reviewing(|app| app.dialogs.publication.as_mut().unwrap().arrangement = Arrangement::Favourite);
+        preview(&mut h);
+        h.state_mut().run("layout.arrangement", json!({"favourite": "mirrored"})).unwrap();
+        h.run_steps(4);
+        assert!(!pictured(&h));
     }
 
     #[test]
