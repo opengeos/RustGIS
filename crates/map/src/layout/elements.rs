@@ -487,11 +487,40 @@ pub fn table_listing<'a>(layer: &'a crate::Layer, look: TableRows<'a>) -> TableL
     TableListing { layer, look, selected }
 }
 
+/// How many rows a table or a chart reads between looks at Cancel.
+const LOOK_EVERY: usize = 4096;
+
+/// Whether the run reading `read` rows was asked to stop, looked at every [`LOOK_EVERY`] rows.
+fn stopped_at(read: usize) -> bool {
+    read.is_multiple_of(LOOK_EVERY) && rustgis_data::progress::check().is_err()
+}
+
 /// A feature in a table's order: by its value, then by its place in the layer.
 struct Sorted<'a> {
     value: &'a rustgis_data::Value,
+    /// A text value in lowercase, once its row is kept: a kept row is compared many times, and
+    /// lowering both texts each time took seconds over many rows (#3493). A row only weighed
+    /// against the last kept one holds none, and is lowered no further than their first
+    /// difference.
+    lowered: Option<String>,
     row: usize,
     descending: bool,
+}
+
+/// `text` in lowercase, character by character, as
+/// [`cmp_values`](rustgis_data::value::cmp_values) reads it.
+fn lowered(text: &str) -> impl Iterator<Item = char> + '_ {
+    text.chars().flat_map(char::to_lowercase)
+}
+
+impl Sorted<'_> {
+    /// The same, ready to be compared many times.
+    fn kept(mut self) -> Self {
+        if let rustgis_data::Value::Text(text) = self.value {
+            self.lowered = Some(lowered(text).collect());
+        }
+        self
+    }
 }
 
 impl Ord for Sorted<'_> {
@@ -514,7 +543,16 @@ impl Ord for Sorted<'_> {
         let by_value = kind(self.value).cmp(&kind(other.value)).then_with(|| match kind(self.value) {
             // Two empty values, a NaN among them, are equal.
             0 => std::cmp::Ordering::Equal,
-            _ => rustgis_data::value::cmp_values(self.value, other.value),
+            _ => match (self.value, other.value) {
+                // As `cmp_values` orders text, from the lowercase already held.
+                (Value::Text(a), Value::Text(b)) => match (&self.lowered, &other.lowered) {
+                    (Some(x), Some(y)) => x.cmp(y),
+                    (None, Some(y)) => lowered(a).cmp(y.chars()),
+                    _ => lowered(a).cmp(lowered(b)),
+                }
+                .then_with(|| a.cmp(b)),
+                _ => rustgis_data::value::cmp_values(self.value, other.value),
+            },
         });
         let by_value = if self.descending { by_value.reverse() } else { by_value };
         by_value.then(self.row.cmp(&other.row))
@@ -543,10 +581,10 @@ impl TableListing<'_> {
 
     /// The first `limit` rows the table lists: kind by kind, numbers by value, dates by instant,
     /// text ignoring case and then by case, equal values in the layer's order. One pass over every
-    /// row of the layer (or every selected one) per call, without looking at Cancel: an export
-    /// looks between its pages. Sorted, only the `limit` best rows seen so far are held (a
-    /// heap), not the whole layer's order: a table shows a few hundred rows of what may be
-    /// millions.
+    /// row of the layer (or every selected one) per call. Sorted, only the `limit` best rows seen
+    /// so far are held (a heap), not the whole layer's order: a table shows a few hundred rows of
+    /// what may be millions. A sorted pass looks at Cancel every few thousand rows and stops
+    /// there, with the rows kept so far: the export drawing them refuses its page as cancelled.
     pub fn first(self, limit: usize) -> Vec<usize> {
         let ds = &self.layer.dataset;
         let descending = self.look.descending;
@@ -559,20 +597,25 @@ impl TableListing<'_> {
             };
         };
         let mut best = std::collections::BinaryHeap::new();
-        let mut offer = |row: usize| {
-            let next = Sorted { value: ds.value(row, field), row, descending };
+        let mut offer = |(read, row): (usize, usize)| {
+            if stopped_at(read) {
+                return None;
+            }
+            let next = Sorted { value: ds.value(row, field), lowered: None, row, descending };
             if best.len() < limit {
-                best.push(next);
+                best.push(next.kept());
             } else if let Some(mut last) = best.peek_mut()
                 && next < *last
             {
-                *last = next;
+                *last = next.kept();
             }
+            Some(())
         };
-        match self.selected {
-            Some(rows) => rows.into_iter().for_each(&mut offer),
-            None => (0..ds.features.len()).for_each(&mut offer),
-        }
+        // `None` once cancelled: what is kept by then is returned.
+        let _ = match self.selected {
+            Some(rows) => rows.into_iter().enumerate().try_for_each(&mut offer),
+            None => (0..ds.features.len()).enumerate().try_for_each(&mut offer),
+        };
         best.into_sorted_vec().into_iter().map(|s| s.row).collect()
     }
 }
@@ -934,6 +977,8 @@ impl ElementKind {
     /// bar not yet cut to its limit (every feature with a number, ungrouped), about the label
     /// field's own text twice over.
     ///
+    /// It looks at Cancel every few thousand features, and a cancelled read is no data.
+    ///
     /// It reads no colours ([`ChartData::colors`] stays empty): [`ElementKind::chart_data_of`] reads
     /// them from the layer for a chart coloured by classes.
     pub fn chart_data(&self, ds: &rustgis_data::Dataset) -> Option<ChartData> {
@@ -1005,6 +1050,9 @@ impl ElementKind {
             Some(gi) => {
                 let mut index = ValueIndex::default();
                 for row in 0..ds.features.len() {
+                    if stopped_at(row) {
+                        return None;
+                    }
                     let at = index.slot(ds.value(row, gi));
                     if at == groups.len() {
                         groups.push(Tally::default());
@@ -1063,6 +1111,9 @@ impl ElementKind {
             }
             None => {
                 for row in 0..ds.features.len() {
+                    if stopped_at(row) {
+                        return None;
+                    }
                     match number(row) {
                         Some(n) => drawn.push((n, row)),
                         None => no_number += 1,
