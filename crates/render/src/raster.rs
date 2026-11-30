@@ -1052,7 +1052,8 @@ impl Smoothed {
             let workers = (budget.saturating_sub(base) / line.saturating_mul(2).max(1)).clamp(1, threads as i64) as usize;
             let blocks = (cols * rows) as usize;
             // Every `every`-th cell of a block each way, so as to read at most the cap.
-            let every = sample_every(step, blocks, limits.reads.max(1));
+            let cells = span.0.saturating_mul(span.1);
+            let every = if cells <= limits.reads as i64 { 1 } else { sample_every(step, blocks, limits.reads.max(1)) };
             // Each block's sum of the valid heights read and their count, then both smoothed alike.
             let (mut sums, mut counts) = (vec![0.0; blocks], vec![0.0; blocks]);
             let width = cols.max(1) as usize;
@@ -1064,11 +1065,13 @@ impl Smoothed {
                     let (mut buf, mut tmp) = (Vec::new(), Vec::new());
                     for (n, (sums, counts)) in sums.chunks_mut(width).zip(counts.chunks_mut(width)).enumerate() {
                         let j = (k * band_rows + n) as i64;
-                        let first = every / 2;
                         for (i, (sum, count)) in sums.iter_mut().zip(counts.iter_mut()).enumerate() {
                             let (bc, br) = (c0 + i as i64 * step, r0 + j * step);
-                            for row in (br + first..(br + step).min(r1)).step_by(every as usize) {
-                                for col in (bc + first..(bc + step).min(c1)).step_by(every as usize) {
+                            let (ce, re) = ((bc + step).min(c1), (br + step).min(r1));
+                            // From `every / 2` in, or a block's last cell where it is narrower.
+                            let (fc, fr) = ((every / 2).min(ce - bc - 1).max(0), (every / 2).min(re - br - 1).max(0));
+                            for row in (br + fr..re).step_by(every as usize) {
+                                for col in (bc + fc..ce).step_by(every as usize) {
                                     if let Some(v) = value(r, mask, band, col, row, wrap_width) {
                                         (*sum, *count) = (*sum + f64::from(v), *count + 1.0);
                                     }
@@ -2759,6 +2762,24 @@ mod tests {
             let least = at(1, threads);
             assert!(least.step >= 1 && least.step <= 64, "{threads}: {}", least.step);
             assert!(least.height((20, 20), None).is_some_and(f64::is_finite), "{threads}");
+        }
+    }
+
+    /// A view narrower than a block (a raster one cell wide) reads its cells: every one when they
+    /// fit the cap, and a sample that reaches into each block that has cells when they don't
+    /// (#3435 review: a column one cell wide was sampled past its edge and drawn flat).
+    #[test]
+    fn a_view_narrower_than_a_block_samples_its_cells() {
+        let gt = GeoTransform { origin_x: 0.0, origin_y: 3000.0 * 30.0, pixel_width: 30.0, pixel_height: -30.0 };
+        let r = Raster::new("column", 1, 3000, vec![vec![100.0; 3000]], gt, Crs::WebMercator, None, ColorHint::Gray, "Float32").unwrap();
+        let all: Vec<_> = (0..3000).map(|row| Some((0.5, row as f64 + 0.5))).collect();
+        for reads in [3000, 700] {
+            let smoothed = Smoothed::within(30.0, &r, &RasterMask::default(), 0, None, &all, SmoothLimits { cells: 400, reads }, 1);
+            assert!(smoothed.step >= 2, "{reads}: {}", smoothed.step);
+            for row in (0..3000).step_by(7) {
+                let h = smoothed.height((0, row), None);
+                assert!(h.is_some_and(|h| (h - 100.0).abs() < 1e-9), "{reads}: {row}: {h:?}");
+            }
         }
     }
 
