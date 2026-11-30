@@ -182,15 +182,30 @@ fn converted(map: &rustgis_engine::map::Map, held: &Coords) -> Option<Coords> {
     Some(Coords { sides, crs })
 }
 
-/// A value typed or pasted in a map's units: with the unit and axis the pointer readout writes
-/// after it, and a decimal comma too, but for one with exactly three digits after it, which may
-/// part the thousands.
-fn in_map_units(text: &str) -> Option<f64> {
-    let text = text.trim();
-    let text = ["ftUSE", "ftUSN", "ftUS", "ftE", "ftN", "mE", "mN", "E", "N"]
-        .iter()
-        .find_map(|unit| text.strip_suffix(unit))
-        .map_or(text, str::trim_end);
+/// A value typed or pasted in a map's `unit` into a field along `axis` (`E` or `N`): with the
+/// unit and axis the pointer readout writes after it, where they are these ones, and a decimal
+/// comma too, but for one with exactly three digits after it, which may part the thousands.
+fn in_map_units(text: &str, unit: &str, axis: char) -> Option<f64> {
+    let mut text = text.trim();
+    // Each suffix with the unit and the axis it names, a longer one before its own ending.
+    let suffixes = [
+        ("ftUSE", "ftUS", Some('E')),
+        ("ftUSN", "ftUS", Some('N')),
+        ("ftUS", "ftUS", None),
+        ("ftE", "ft", Some('E')),
+        ("ftN", "ft", Some('N')),
+        ("mE", "m", Some('E')),
+        ("mN", "m", Some('N')),
+        ("E", "", Some('E')),
+        ("N", "", Some('N')),
+    ];
+    if let Some((rest, named, along)) = suffixes.iter().find_map(|(s, named, along)| Some((text.strip_suffix(s)?, *named, *along))) {
+        // Another unit's or the other axis's number names another place.
+        if (!named.is_empty() && named != unit) || along.is_some_and(|a| a != axis) {
+            return None;
+        }
+        text = rest.trim_end();
+    }
     if text.rsplit_once(',').is_some_and(|(_, after)| after.len() == 3 && after.bytes().all(|b| b.is_ascii_digit())) {
         return None;
     }
@@ -204,7 +219,7 @@ fn number(text: &str) -> Option<f64> {
 
 /// The four fields of the coordinates, written to the draft as they change: no command runs, so a
 /// value holds even when Next is pressed while it is being typed.
-fn coordinate_fields(ui: &mut egui::Ui, coords: &mut Coords, res: f64) {
+fn coordinate_fields(ui: &mut egui::Ui, coords: &mut Coords, unit: &'static str, res: f64) {
     let projected = coords.crs.is_some();
     egui::Grid::new("publication_wizard_coordinates").num_columns(2).spacing(egui::vec2(8.0, 4.0)).show(ui, |ui| {
         for (text, at, most) in [(tl!("West"), 0, 180.0), (tl!("East"), 2, 180.0), (tl!("South"), 1, 90.0), (tl!("North"), 3, 90.0)] {
@@ -215,7 +230,12 @@ fn coordinate_fields(ui: &mut egui::Ui, coords: &mut Coords, res: f64) {
                 let field = if projected {
                     // A drag moves by the view's pixels. Read once typed, not key by key: "512,34"
                     // on the way to the ambiguous "512,345" would otherwise stay.
-                    egui::DragValue::new(v).speed(res).max_decimals(3).update_while_editing(false).custom_parser(in_map_units)
+                    let axis = if at % 2 == 0 { 'E' } else { 'N' };
+                    egui::DragValue::new(v)
+                        .speed(res)
+                        .max_decimals(3)
+                        .update_while_editing(false)
+                        .custom_parser(move |t| in_map_units(t, unit, axis))
                 } else {
                     // A degree sign pasted with the value too.
                     egui::DragValue::new(v)
@@ -311,9 +331,10 @@ pub(super) fn map_step(ui: &mut egui::Ui, s: &Session, d: &mut Draft) {
                 if !map.projection.is_globe() && coords.crs.as_ref() != system.as_ref().map(|s| &s.0) {
                     *coords = converted(map, coords).unwrap_or_else(|| from_view(s));
                 }
-                coordinate_fields(ui, coords, map.camera.res);
-                if let Some((crs, to_meter)) = &system {
-                    let line = match crate::coordreadout::unit_of(*to_meter) {
+                let unit = system.as_ref().map_or("", |s| crate::coordreadout::unit_of(s.1));
+                coordinate_fields(ui, coords, unit, map.camera.res);
+                if let Some((crs, _)) = &system {
+                    let line = match unit {
                         "" => i18n::fmt("Easting and northing in {crs}", &[("crs", crs)]),
                         unit => i18n::fmt("Easting and northing in {crs} ({unit})", &[("crs", crs), ("unit", unit)]),
                     };
@@ -405,8 +426,6 @@ mod tests {
     use egui_kittest::kittest::{NodeT, Queryable};
     use rustgis_engine::data::{Dataset, GeometryType};
     use rustgis_engine::geom::{Coord, lonlat_to_merc};
-    use rustgis_engine::map::Projection;
-    use rustgis_engine::map::projection::Flat;
 
     fn close(got: Option<[f64; 4]>, want: [f64; 4]) {
         let got = got.expect("an extent");
@@ -1004,28 +1023,51 @@ mod tests {
     }
 
     /// Typed in the map's units: a decimal comma or point, no cut at ±180, and the unit and axis
-    /// the pointer readout writes pasted with it.
+    /// the pointer readout writes pasted with it, each in its own system and field.
     #[test]
     fn a_value_in_map_units_is_read_whole() {
-        for (text, want) in [
-            ("512345,5", 512_345.5),
-            ("512345.5", 512_345.5),
-            ("-512345", -512_345.0),
-            ("2600000 mE", 2_600_000.0),
-            ("1200000 mN", 1_200_000.0),
-            ("512345 ftUS", 512_345.0),
-            ("512345 ftUSE", 512_345.0),
-            ("512345 ftUSN", 512_345.0),
-            ("512345 ftE", 512_345.0),
-            ("512345 ftN", 512_345.0),
-            ("512345 E", 512_345.0),
-            ("512345 N", 512_345.0),
+        const FEET: &str = "EPSG:2263";
+        for (code, field, at, text, want) in [
+            (UTM, "West", 0, "512345,5", 512_345.5),
+            (UTM, "West", 0, "512345.5", 512_345.5),
+            (UTM, "West", 0, "-512345", -512_345.0),
+            (UTM, "West", 0, "2600000 mE", 2_600_000.0),
+            (UTM, "South", 1, "1200000 mN", 1_200_000.0),
+            (UTM, "East", 2, "512345 E", 512_345.0),
+            (UTM, "North", 3, "512345 N", 512_345.0),
+            (FEET, "West", 0, "512345 ftUS", 512_345.0),
+            (FEET, "West", 0, "512345 ftUSE", 512_345.0),
+            (FEET, "North", 3, "512345 ftUSN", 512_345.0),
+            ("EPSG:2222", "West", 0, "512345 ftE", 512_345.0),
+            ("EPSG:2222", "South", 1, "512345 ftN", 512_345.0),
+        ] {
+            let mut h = map_wizard(|a| in_system(a, code), egui::vec2(1400.0, 1000.0));
+            pick(&mut h, "Coordinates");
+            type_into(&mut h, field, text);
+            click(&mut h, "Next");
+            assert_eq!(sides(&h).unwrap()[at], want, "{code} {field}: {text}");
+        }
+    }
+
+    /// A value in another unit than the map's, or of the other axis than the field's, would name
+    /// another place: it leaves the field as it was.
+    #[test]
+    fn a_value_of_another_unit_or_axis_leaves_the_field() {
+        for (field, text) in [
+            ("West", "512345 ftUS"),
+            ("West", "512345 ftE"),
+            ("South", "512345 ftUSN"),
+            ("West", "1200000 mN"),
+            ("East", "1200000 N"),
+            ("South", "512345 mE"),
+            ("North", "512345 E"),
         ] {
             let mut h = utm_harness();
             pick(&mut h, "Coordinates");
-            type_into(&mut h, "West", text);
+            let before = sides(&h);
+            type_into(&mut h, field, text);
             click(&mut h, "Next");
-            assert_eq!(sides(&h).unwrap()[0], want, "{text}");
+            assert_eq!(sides(&h), before, "{field}: {text}");
         }
     }
 
@@ -1195,7 +1237,7 @@ mod tests {
         h.drop_at(to);
         h.run_steps(4);
         let moved = sides(&h).unwrap()[0] - AREA[0];
-        assert!(moved >= 200.0 && moved <= 10.0 * 200.0 + 1.0, "moved {moved} m");
+        assert!((200.0..=10.0 * 200.0 + 1.0).contains(&moved), "moved {moved} m");
     }
 
     /// Fields holding seven digits stay inside the window at its smallest.

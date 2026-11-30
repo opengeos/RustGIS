@@ -64,7 +64,8 @@ Layouts open as tabs next to the maps; while one is open, its groups lead the Pu
     its own with an EPSG or ESRI code (UTM, a national grid; not Web Mercator, a world
     projection or a local view, nor one whose axes don't point east and north) they are easting
     and northing in its units, the step naming the system, and the sheet frames that rectangle;
-    a comma followed by exactly three digits isn't read there, as it may part the thousands.
+    a comma followed by exactly three digits isn't read there, as it may part the thousands, nor a
+    value written with another unit or the other axis (`ftUS` on a map in metres, `mN` in West).
     On every other flat map they are longitude and latitude (WGS 84) in decimal degrees. After
     the map's projection changes, the Map step converts them (to the box around the area, which
     can grow each time; an area over ±180° is cut there in degrees) and Create says to go back to
