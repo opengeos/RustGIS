@@ -10757,8 +10757,7 @@ pub(crate) mod tests {
 
     /// A Shaded Relief's style pane sets its generalisation (#3145), in metres: a size smooths the
     /// heights its light reads, 0 turns it off again, and the field goes no further than the
-    /// command takes. It comes after flat ground's detail and its size, which stay together
-    /// (#3456 review).
+    /// command takes. It comes after flat ground's detail and its size, which stay together.
     #[test]
     fn the_relief_pane_sets_its_generalisation() {
         use egui::accesskit::{Action, ActionData, ActionRequest, Role};
