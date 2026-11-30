@@ -354,12 +354,11 @@ pub(super) fn legend_layers(
                                                     None => {
                                                         ui.label(tl!("Label"));
                                                     }
-                                                    // Filled, the box shows no hint: its class beside it.
-                                                    Some(class) if !current.is_empty() => {
+                                                    // Always: a box holding any text shows no hint.
+                                                    Some(class) => {
                                                         let half = vec2(ui.available_width() / 2.0, ui.spacing().interact_size.y);
                                                         ui.allocate_ui(half, |ui| ui.add(egui::Label::new(class).truncate()));
                                                     }
-                                                    Some(_) => {}
                                                 }
                                                 if let Some(text) = label_box(app, ui, &key, &current, hint, &name) {
                                                     texts.push(field_change(&key.2, text));

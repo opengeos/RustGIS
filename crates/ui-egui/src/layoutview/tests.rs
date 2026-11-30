@@ -2961,7 +2961,7 @@ fn a_legends_accepted_label_is_not_kept() {
 }
 
 /// A row with the legend's own text still names its layer, so two given one text tell apart, and a
-/// filled class box names its class beside it (#3436).
+/// class box names its class beside it, empty, being typed, refused or filled (#3436).
 #[test]
 fn a_legends_own_texts_still_say_what_they_rename() {
     use egui::accesskit::Role;
@@ -2974,10 +2974,23 @@ fn a_legends_own_texts_still_say_what_they_rename() {
     for row in ["Water (Rivers)", "Water (Lakes)", "Countries", "Cities"] {
         assert!(h.query_by_role_and_label(Role::CheckBox, row).is_some(), "{row}");
     }
-    let class = h.get_by_label("Africa");
-    let filled = h.get_by_label("Label of Africa in Countries").rect();
-    assert!(class.rect().max.x <= filled.min.x && (class.rect().center().y - filled.center().y).abs() < 4.0, "beside its box");
-    assert!(h.query_by_label("Europe").is_none(), "an empty box names its class by its hint");
+    let mut h = h;
+    let long = "a".repeat(rustgis_engine::map::layout::MAX_LEGEND_LABEL_CHARS + 1);
+    let beside = |h: &egui_kittest::Harness<'_, RustGisApp>, class: &str| {
+        let name = h.get_by_label(class).rect();
+        let held = h.get_by_label(&format!("Label of {class} in Countries")).rect();
+        assert!(name.max.x <= held.min.x && (name.center().y - held.center().y).abs() < 4.0, "{class}: {name:?} {held:?}");
+        held
+    };
+    // Filled, and empty.
+    beside(&h, "Africa");
+    let empty = beside(&h, "Europe");
+    // Being typed, the box stays where it was; refused, it still says its class.
+    type_label(&mut h, "Label of Europe in Countries", &long);
+    assert_eq!(beside(&h, "Europe").min.x, empty.min.x);
+    leave_box(&mut h);
+    beside(&h, "Europe");
+    assert_eq!(box_text(&h, "Label of Europe in Countries"), long);
 }
 
 /// The filter finds a layer by the legend's own text for it as by its name (#3436).
