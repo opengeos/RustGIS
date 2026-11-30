@@ -45,8 +45,9 @@ const DEFAULT_NAME: &str = "Publication";
 /// ±90 edge half of it is cut off again.
 const MIN_SIDE: f64 = 0.01;
 
-/// The cells a side of the grid that takes coordinates from one system to another: a rectangle's
-/// sides, and what lies inside it, may reach past its corners there.
+/// The cells along each side of the grid of points that takes a rectangle from one system to
+/// another, where its sides, and what lies inside it, may reach past its corners: the box around
+/// those points is what the area becomes.
 const GRID: u32 = 8;
 
 /// The system a map's coordinates are typed in: its code and the metres in one of its units; none
@@ -137,8 +138,8 @@ fn in_degrees(sides: [f64; 4]) -> [f64; 4] {
 }
 
 /// `held` in the system the coordinates of `map` are typed in now: the box around the places of a
-/// grid over it. None when none of them has a place there.
-fn converted(map: &rustgis_engine::map::Map, held: &Coords) -> Option<Coords> {
+/// grid over it, and whether it was cut at ±180°. None when none of them has a place there.
+fn converted(map: &rustgis_engine::map::Map, held: &Coords) -> Option<(Coords, bool)> {
     let from = match &held.crs {
         Some(code) => Some(Flat::of(&Projection::from_code(code).ok()?)),
         None => None,
@@ -172,6 +173,8 @@ fn converted(map: &rustgis_engine::map::Map, held: &Coords) -> Option<Coords> {
     if !around.is_empty() && around.width() < 180.0 {
         got = around;
     }
+    // Only a box built around the rectangle's centre reaches past ±180°.
+    let cut = to.is_none() && (got.min_x < -180.0 || got.max_x > 180.0);
     let sides = if to.is_none() {
         in_degrees(framed(got)?)
     } else if got.is_empty() {
@@ -179,7 +182,7 @@ fn converted(map: &rustgis_engine::map::Map, held: &Coords) -> Option<Coords> {
     } else {
         outward([got.min_x, got.min_y, got.max_x, got.max_y], true)
     };
-    Some(Coords { sides, crs })
+    Some((Coords { sides, crs }, cut))
 }
 
 /// A value typed or pasted in a map's `unit` into a field along `axis` (`E` or `N`): with the
@@ -251,8 +254,11 @@ fn coordinate_fields(ui: &mut egui::Ui, coords: &mut Coords, unit: &'static str,
     });
 }
 
-/// The map step: the area the map frame shows and the layout's name.
-pub(super) fn map_step(ui: &mut egui::Ui, s: &Session, d: &mut Draft) {
+/// The map step: the area the map frame shows and the layout's name. Answers what a conversion of
+/// the coordinates to the map's new system lost of the area, in the one frame it is made, for the
+/// caller to say.
+pub(super) fn map_step(ui: &mut egui::Ui, s: &Session, d: &mut Draft) -> Option<&'static str> {
+    let mut lost = None;
     let map = s.map();
     // In the map's layer order, top first, by what costs nothing a frame: whether it has rows, a
     // raster or a source. Its places are read at Create ([`Layer::extent`] walks every
@@ -329,7 +335,18 @@ pub(super) fn map_step(ui: &mut egui::Ui, s: &Session, d: &mut Draft) {
                 let system = typed_in(map);
                 // Typed in another system: converted as the step shows. The globe takes none.
                 if !map.projection.is_globe() && coords.crs.as_ref() != system.as_ref().map(|s| &s.0) {
-                    *coords = converted(map, coords).unwrap_or_else(|| from_view(s));
+                    *coords = match converted(map, coords) {
+                        Some((new, cut)) => {
+                            lost = cut.then(|| tl!("The area typed crosses ±180°: it is cut there."));
+                            new
+                        }
+                        None => {
+                            lost = Some(tl!(
+                                "No part of the area typed has a place in the map's new system: the coordinates start again on the view."
+                            ));
+                            from_view(s)
+                        }
+                    };
                 }
                 let unit = system.as_ref().map_or("", |s| crate::coordreadout::unit_of(s.1));
                 coordinate_fields(ui, coords, unit, map.camera.res);
@@ -353,6 +370,7 @@ pub(super) fn map_step(ui: &mut egui::Ui, s: &Session, d: &mut Draft) {
         ui.add(egui::TextEdit::singleline(&mut d.name).hint_text(DEFAULT_NAME).desired_width(field_width(ui))).labelled_by(label.id);
         ui.end_row();
     });
+    lost
 }
 
 /// How the review names the layout: as typed, or as the command names one given no name, saying
@@ -1181,6 +1199,43 @@ mod tests {
         let (w, height) = h.state().session.view_size;
         let view = h.state().session.map().camera.extent(w, height);
         assert_eq!(got.sides, [view.min_x.floor(), view.min_y.floor(), view.max_x.ceil(), view.max_y.ceil()]);
+    }
+
+    /// What a conversion loses of the area typed is said, once: all of it, where no place of it is
+    /// in the new system, and what lies past ±180° in degrees. A conversion that keeps the area
+    /// says nothing.
+    #[test]
+    fn what_a_conversion_loses_of_the_area_is_said_once() {
+        const ZONE: &str = "EPSG:32660";
+        for (code, held, to, said) in [
+            (
+                "mercator",
+                Coords::from([170.0, -45.0, 175.0, -40.0]),
+                "EPSG:2056",
+                Some("No part of the area typed has a place in the map's new system: the coordinates start again on the view."),
+            ),
+            (
+                ZONE,
+                typed([600_000.0, 5_500_000.0, 800_000.0, 5_600_000.0], ZONE),
+                "mercator",
+                Some("The area typed crosses ±180°: it is cut there."),
+            ),
+            (UTM, typed(AREA, UTM), "mercator", None),
+        ] {
+            let mut h = holding(code, held);
+            let before = h.state().session.notice_mark();
+            change(&mut h, to);
+            h.run_steps(8);
+            let session = &h.state().session;
+            match said {
+                Some(said) => {
+                    assert_eq!(session.notice_mark(), before + 1, "{to}");
+                    assert!(h.query_by_label(said).is_none(), "a notice, not a line of the step");
+                    assert_eq!(session.notices_since(before).first().map(|n| n.text.as_str()), Some(said), "{to}");
+                }
+                None => assert_eq!(session.notice_mark(), before, "{to}"),
+            }
+        }
     }
 
     /// Changed while on the review, the coordinates read "(none)", and Create says to go back to

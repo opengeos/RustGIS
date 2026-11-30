@@ -110,8 +110,9 @@ pub struct Draft {
     pub size: String,
     pub orientation: Orientation,
     pub area: Area,
-    /// West, south, east and north as typed for [`Area::Coordinates`], filled from the view when
-    /// it is first picked and kept while another choice is.
+    /// West, south, east and north for [`Area::Coordinates`], with the code of the map's system
+    /// they are in (none: degrees): filled from the view when it is first picked, kept while
+    /// another choice is, and converted by the map step when the map's system changes.
     pub coords: Option<Coords>,
     /// The layout's name; empty leaves it to the command.
     pub name: String,
@@ -545,6 +546,8 @@ pub fn show(app: &mut RustGisApp, ctx: &egui::Context) {
     }
     let t = Tokens::get(ctx);
     let (mut open, mut close, mut create) = (true, false, false);
+    // What the map step's conversion of the coordinates lost, said once.
+    let mut lost = None;
     // Narrower on a screen too narrow for it, as the other dialogs are.
     let frame = egui::Frame::window(&ctx.global_style());
     let screen = ctx.content_rect();
@@ -594,7 +597,7 @@ pub fn show(app: &mut RustGisApp, ctx: &egui::Context) {
                         .auto_shrink([false, false])
                         .show(ui, |ui| match d.step {
                             Step::Size => size_step(ui, &mut d),
-                            Step::Map => map_step(ui, &app.session, &mut d),
+                            Step::Map => lost = map_step(ui, &app.session, &mut d),
                             Step::Style => style_step(ui, &mut d, t.accent),
                             Step::Elements => elements_step(ui, &app.session, &mut d),
                             Step::Placement => arrange_step(ui, &app.session, &mut d),
@@ -627,6 +630,9 @@ pub fn show(app: &mut RustGisApp, ctx: &egui::Context) {
                 });
             });
         });
+    if let Some(lost) = lost {
+        app.session.warn(lost);
+    }
     // A layout the command refuses is said (a map with no extent), and the wizard stays.
     if create {
         let held = d.arrangement.held(&app.session).map_err(String::from);

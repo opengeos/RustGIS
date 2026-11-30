@@ -68,11 +68,12 @@ Layouts open as tabs next to the maps; while one is open, its groups lead the Pu
     value written with another unit or the other axis (`ftUS` on a map in metres, `mN` in West).
     On every other flat map they are longitude and latitude (WGS 84) in decimal degrees. After
     the map's projection changes, the Map step converts them (to the box around the area, which
-    can grow each time; an area over ±180° is cut there in degrees) and Create says to go back to
-    it first. They are asked as the sheet is made (the frame's properties don't take them afterwards, and what the sheet derives from
-    the area stays as made); in degrees an area crossing ±180° isn't taken (a view that crosses it
-    is cut there, as with View), and the choice is off for a map on the globe. The
-    **elements** are what is drawn around the map: the locator (the default, named as what it will
+    can grow each time), saying when it cuts an area over ±180° there in degrees, or starts again
+    on the view because no part of it has a place; Create says to go back to the step first. They
+    are asked as the sheet is made (the frame's properties don't take them afterwards, and what the
+    sheet derives from the area stays as made); in degrees an area crossing ±180° isn't taken (a
+    view that crosses it is cut there, as with View), and the choice is off for a map on the globe.
+    The **elements** are what is drawn around the map: the locator (the default, named as what it will
     be, a globe, an inset, both or none), the north arrow (auto, always or none) and its style, the
     legend or not and its title, the colorbar, the scale bar with its units and style, and the frame
     grid or not (without it the default reference leaves the graticule out; the map's own graticule
