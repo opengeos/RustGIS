@@ -2928,6 +2928,37 @@ fn a_legends_refused_label_outlives_its_hidden_box() {
     assert_eq!(box_text(&h, "Label of Countries"), "Elsewhere");
 }
 
+/// A label the command takes leaves nothing kept, its box shown or hidden: undone, the box shows
+/// the legend's text again, and the same text can be set again (#3436).
+#[test]
+fn a_legends_accepted_label_is_not_kept() {
+    use egui_kittest::kittest::Queryable;
+    // Left in its box, or saved as its row closes.
+    for hidden_first in [false, true] {
+        for label in ["Label of Countries", "Label of Africa in Countries"] {
+            let case = format!("{label}, hidden first: {hidden_first}");
+            let (mut h, li, legend) = countries_open(0, json!({"layerOrder": ["Countries"]}));
+            let before = legend_texts(h.state(), li, legend);
+            type_label(&mut h, label, "Typed");
+            if !hidden_first {
+                leave_box(&mut h);
+            }
+            h.get_by_label("Hide the labels of Countries").click();
+            h.run_steps(5);
+            let set = legend_texts(h.state(), li, legend);
+            assert_ne!(set, before, "{case}");
+            assert!(h.state().layout.sent.is_empty(), "{case}");
+            h.state_mut().run("edit.undo", json!({})).unwrap();
+            h.get_by_label("Show the labels of Countries").click();
+            h.run_steps(5);
+            assert_eq!(box_text(&h, label), "", "{case}");
+            type_label(&mut h, label, "Typed");
+            leave_box(&mut h);
+            assert_eq!(legend_texts(h.state(), li, legend), set, "{case}");
+        }
+    }
+}
+
 /// The filter finds a layer by the legend's own text for it as by its name (#3436).
 #[test]
 fn a_legends_layer_filter_finds_its_own_text() {

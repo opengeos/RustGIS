@@ -93,7 +93,7 @@ pub(super) fn field_change(field: &Field, text: String) -> Value {
 /// A text a field sent to its element ([`send`]).
 pub(super) struct Sent {
     /// The value the element had: another one drops the text.
-    was: String,
+    pub(super) was: String,
     text: String,
     /// Set when its field was drawn or saved this frame; [`super::save_drafts`] keeps the text
     /// only for a drawn field of the element shown.
