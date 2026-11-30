@@ -1,0 +1,162 @@
+//! A project reopens on the layout that was open when it was saved (#3446).
+
+use crate::{Project, Session};
+use serde_json::{Value, json};
+use std::path::PathBuf;
+
+/// A folder of this test's own, removed when it ends.
+struct Dir(PathBuf);
+
+impl Dir {
+    fn new(name: &str) -> Self {
+        let dir = std::env::temp_dir().join(format!("rustgis-open-layout-{name}-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        Dir(dir)
+    }
+}
+
+impl Drop for Dir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+/// A session with the layouts A and B, B open.
+fn two_layouts() -> Session {
+    let mut s = Session::new(Project::default());
+    for name in ["A", "B"] {
+        s.run("layout.new", &json!({"page": "a4", "template": "map", "name": name})).unwrap();
+    }
+    assert_eq!(s.active_layout, Some(1));
+    s
+}
+
+/// The project as a save writes it.
+fn saved(s: &mut Session) -> String {
+    s.project.saved_text(None).unwrap().0
+}
+
+/// What the saved text says is open.
+fn written(text: &str) -> Value {
+    serde_json::from_str::<Value>(text).unwrap().get("open_layout").cloned().unwrap_or(Value::Null)
+}
+
+/// `text` opened in a new session.
+fn opened(text: &str) -> Session {
+    let mut s = Session::new(Project::default());
+    s.run("project.openText", &json!({"text": text})).unwrap();
+    s
+}
+
+/// Whether opening said a key was left out.
+fn said_unread(s: &Session) -> bool {
+    s.notices_since(0).iter().any(|n| n.text.contains("this version doesn't read"))
+}
+
+#[test]
+fn a_saved_project_reopens_on_the_layout_that_was_open() {
+    let dir = Dir::new("save");
+    let path = dir.0.join("atlas.rgis");
+    let mut s = two_layouts();
+    s.run("project.saveAs", &json!({"path": path})).unwrap();
+    let mut o = Session::new(Project::default());
+    o.run("project.open", &json!({"path": path})).unwrap();
+    assert_eq!(o.active_layout, Some(1));
+    assert!(!said_unread(&o));
+}
+
+#[test]
+fn text_a_package_and_a_recovery_copy_reopen_on_the_layout() {
+    let dir = Dir::new("package");
+    let package = dir.0.join("atlas.rgispkg");
+    let mut s = two_layouts();
+    let text = saved(&mut s);
+    assert_eq!(written(&text), json!(1));
+    assert_eq!(opened(&text).active_layout, Some(1));
+    assert_eq!(opened(&s.project.clone().recovery_text().unwrap()).active_layout, Some(1));
+    s.run("project.package", &json!({"path": package})).unwrap();
+    let mut o = Session::new(Project::default());
+    o.run("project.open", &json!({"path": package})).unwrap();
+    assert_eq!(o.active_layout, Some(1));
+}
+
+#[test]
+fn a_project_saved_on_the_map_view_reopens_on_it() {
+    let mut s = two_layouts();
+    s.run("layout.close", &Value::Null).unwrap();
+    let text = saved(&mut s);
+    assert_eq!(written(&text), Value::Null);
+    assert_eq!(opened(&text).active_layout, None);
+}
+
+#[test]
+fn a_moved_open_layout_reopens_at_its_new_place() {
+    let mut s = two_layouts();
+    s.run("layout.move", &json!({"name": "B", "to": 0})).unwrap();
+    let o = opened(&saved(&mut s));
+    assert_eq!(o.active_layout, Some(0));
+    assert_eq!(o.project.layouts[0].name, "B");
+}
+
+#[test]
+fn removing_the_open_layout_leaves_none_to_reopen() {
+    let mut s = two_layouts();
+    s.run("layout.remove", &json!({"name": "B"})).unwrap();
+    assert_eq!(s.active_layout, None);
+    assert_eq!(written(&saved(&mut s)), Value::Null);
+}
+
+#[test]
+fn undo_writes_the_layout_then_open() {
+    let mut s = two_layouts();
+    s.run("layout.remove", &json!({"name": "A"})).unwrap();
+    assert_eq!(written(&saved(&mut s)), json!(0));
+    s.run("edit.undo", &Value::Null).unwrap();
+    assert_eq!(written(&saved(&mut s)), json!(1));
+}
+
+#[test]
+fn a_file_without_the_key_or_with_one_past_the_layouts_opens_on_the_map() {
+    let mut s = two_layouts();
+    let mut v: Value = serde_json::from_str(&saved(&mut s)).unwrap();
+    v["open_layout"] = json!(2);
+    let o = opened(&v.to_string());
+    assert_eq!(o.active_layout, None);
+    assert_eq!(o.project.open_layout, None);
+    v.as_object_mut().unwrap().remove("open_layout");
+    let o = opened(&v.to_string());
+    assert_eq!(o.active_layout, None);
+    assert!(!said_unread(&o));
+}
+
+#[test]
+fn a_new_or_sample_project_opens_on_the_map() {
+    for command in ["project.new", "project.sample"] {
+        let mut s = two_layouts();
+        s.run(command, &Value::Null).unwrap();
+        assert_eq!((s.active_layout, s.project.open_layout), (None, None), "{command}");
+    }
+}
+
+#[test]
+fn a_failed_command_keeps_the_layout_open_before_it() {
+    let mut s = two_layouts();
+    let steps = json!([
+        {"title": "Open A", "command": "layout.activate", "params": {"name": "A"}},
+        {"title": "Fail", "command": "layout.activate", "params": {"name": "none"}},
+    ]);
+    s.run("task.new", &json!({"name": "Fails", "steps": steps})).unwrap();
+    assert!(s.run("task.run", &json!({"task": "Fails"})).is_err());
+    assert_eq!(s.project.open_layout, s.active_layout);
+}
+
+#[test]
+fn switching_layouts_leaves_the_project_saved() {
+    let mut s = two_layouts();
+    s.mark_saved();
+    let state = s.state();
+    s.run("layout.activate", &json!({"name": "A"})).unwrap();
+    assert_eq!((s.state(), s.project.open_layout), (state, Some(0)));
+    s.run("layout.close", &Value::Null).unwrap();
+    assert_eq!((s.state(), s.project.open_layout), (state, None));
+}

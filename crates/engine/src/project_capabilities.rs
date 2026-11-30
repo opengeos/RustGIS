@@ -1604,6 +1604,7 @@ fn project_needs_wkt(project: &Project) -> bool {
         next_table_id: _,
         gp_history: _,
         layouts: _,
+        open_layout: _,
         folders: _,
         styles: _,
         ramps: _,

@@ -11,6 +11,10 @@ streamed layers reopen their sources, and file-backed rasters reopen their files
 sources accessible when moving a project. See [Project items](data.md#project-items) for
 templates, packages and files for individual items.
 
+A project saved while a layout is open opens on that layout, also from a package, from a
+recovery copy and in the web app; saved on a map, it opens on the map view. Opening another
+layout isn't an unsaved change: save the project to keep which one is open.
+
 A project file holds the features of every layer loaded whole (GeoJSON, KML/KMZ, GPX, and
 Shapefiles of up to 100,000 features), so a project of many such layers grows large. How large a
 project can be saved and opened follows the computer's memory: on the desktop, as much as a

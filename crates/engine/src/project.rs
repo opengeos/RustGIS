@@ -475,6 +475,10 @@ pub struct Project {
     #[serde(default)]
     #[cfg_attr(feature = "schema", schemars(with = "Vec<crate::schema::Open>"))]
     pub layouts: Vec<rustgis_map::layout::Layout>,
+    /// The layout shown when the project was saved, an index into `layouts`; none is the map
+    /// view. Kept as the session's open layout after each command, and opened with the project.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub open_layout: Option<usize>,
     /// Folder connections shown in the Browser.
     #[serde(default)]
     pub folders: Vec<String>,
@@ -1353,6 +1357,7 @@ impl Project {
             next_table_id: 1,
             gp_history: Vec::new(),
             layouts: Vec::new(),
+            open_layout: None,
             folders: Vec::new(),
             styles: Vec::new(),
             ramps: Vec::new(),
@@ -2927,6 +2932,7 @@ impl Durable for Project {
             next_table_id: _,
             gp_history,
             layouts: _,
+            open_layout: _,
             folders: _,
             styles: _,
             ramps: _,

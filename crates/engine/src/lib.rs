@@ -4374,11 +4374,14 @@ impl Session {
         self.layer_selection_of = active;
     }
 
-    /// Keeps `active_layer` pointing at a layer of the active map.
+    /// Keeps `active_layer` pointing at a layer of the active map, the other open items within
+    /// the project's, and the open layout written in the project, so every save carries it
+    /// (#3446). Writing it isn't an edit: [`Session::state`] doesn't change.
     pub(crate) fn fix_active_layer(&mut self) {
         if self.active_layout.is_some_and(|i| i >= self.project.layouts.len()) {
             self.active_layout = None;
         }
+        self.project.open_layout = self.active_layout;
         if self.active_report.is_some_and(|i| i >= self.project.reports.len()) {
             self.active_report = None;
         }
