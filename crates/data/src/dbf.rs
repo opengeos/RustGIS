@@ -141,13 +141,11 @@ fn ldid_code_page(ldid: u8) -> Option<u16> {
     })
 }
 
+/// Selects a supported CPG, otherwise the language driver and then UTF-8.
+/// Unusable declarations and unsupported nonzero drivers add their existing fallback notes.
 pub(crate) fn encoding(cpg: Option<&[u8]>, ldid: u8, notes: &mut crate::loss::Notes) -> DbfEncoding {
-    if let Some(bytes) = cpg {
-        let label = if bytes.len() <= MAX_CPG_BYTES { std::str::from_utf8(bytes).unwrap_or("") } else { "" };
-        let label = label.trim().trim_start_matches('\u{feff}').trim();
-        if let Some(encoding) = DbfEncoding::from_name(label) {
-            return encoding;
-        }
+    if let Some(encoding) = cpg_encoding(cpg) {
+        return encoding;
     }
     // A `.cpg` that can't be used: the file's own language driver gives the encoding, and then
     // nothing is assumed; without one it is UTF-8, assumed. One that names a code page RustGIS
@@ -155,7 +153,7 @@ pub(crate) fn encoding(cpg: Option<&[u8]>, ldid: u8, notes: &mut crate::loss::No
     let page = (ldid != 0).then(|| ldid_code_page(ldid)).flatten();
     let resolved = page.and_then(DbfEncoding::from_number);
     if cpg.is_some() {
-        let text = "Shapefile: unsupported or empty .cpg; using the .dbf code page, or UTF-8 if unavailable";
+        let text = "unsupported or empty .cpg; using the .dbf code page, or UTF-8 if unavailable";
         notes.push(if ldid == 0 {
             crate::loss::Note::loss(crate::loss::LossCode::AssumedEncoding, text)
         } else {
@@ -175,7 +173,7 @@ pub(crate) fn encoding(cpg: Option<&[u8]>, ldid: u8, notes: &mut crate::loss::No
     });
     notes.push(crate::loss::Note::loss(
         crate::loss::LossCode::AssumedEncoding,
-        format!("Shapefile: unsupported .dbf code page 0x{ldid:02X}{named}; using UTF-8"),
+        format!("unsupported .dbf code page 0x{ldid:02X}{named}; using UTF-8"),
     ));
     DbfEncoding::Utf8
 }
@@ -217,7 +215,7 @@ pub(crate) fn not_utf8_names_note(columns: &[usize], encoding: &str) -> Option<c
     let named: Vec<String> = columns.iter().take(5).map(usize::to_string).collect();
     let more = if columns.len() > 5 { format!(" and {} more", columns.len() - 5) } else { String::new() };
     let text = format!(
-        "Shapefile: {what} read with U+FFFD in place of the bytes that can't be read, in {label} {}{more}; {}",
+        "{what} read with U+FFFD in place of the bytes that can't be read, in {label} {}{more}; {}",
         named.join(", "),
         cause(encoding)
     );
@@ -431,28 +429,74 @@ pub(crate) fn date(field: &[u8]) -> std::result::Result<Option<crate::date::Date
     crate::date::Date::from_ymd(digits(&[y0, y1, y2, y3])?, digits(&[m0, m1])?, digits(&[d0, d1])?).map(Some).ok_or(())
 }
 
-/// A code-page label should be a few bytes. Bound reads even for a hostile sidecar.
-pub(crate) fn read_cpg(path: &std::path::Path, notes: &mut crate::loss::Notes) -> Option<Vec<u8>> {
-    match try_read_cpg(path) {
-        Ok(bytes) => bytes,
-        Err(e) => {
-            // Why it can't be used; what the encoding falls back to, and whether that is assumed,
-            // is said with the `.dbf`'s code page in hand ([`encoding`]), as for one that can't be.
-            notes.push(crate::loss::Note::plain(format!("could not read the .cpg ({e})")));
-            Some(Vec::new())
+/// Advises only when neither a usable CPG nor a supported DBF driver settles the encoding.
+/// CST is a filename hint, never a decoder input or an observed source part.
+pub(crate) fn unused_cst(cpg: Option<&[u8]>, ldid: u8, present: impl FnOnce() -> bool, notes: &mut crate::loss::Notes) {
+    if cpg_encoding(cpg).is_none() && ldid_code_page(ldid).and_then(DbfEncoding::from_number).is_none() && present() {
+        notes.push(crate::loss::Note::plain("an unused .cst sidecar exists; RustGIS does not read .cst encoding declarations. If its encoding label is trusted, write that label to a same-basename .cpg (replacing an unusable declaration if present) and reopen the data; otherwise confirm the encoding with the provider"));
+    }
+}
+
+/// The decoder named by a bounded UTF-8 CPG label, with its optional BOM and padding removed.
+fn cpg_encoding(cpg: Option<&[u8]>) -> Option<DbfEncoding> {
+    cpg.filter(|b| b.len() <= MAX_CPG_BYTES)
+        .and_then(|b| std::str::from_utf8(b).ok())
+        .and_then(|s| DbfEncoding::from_name(s.trim().trim_start_matches('\u{feff}').trim()))
+}
+
+/// Stats regular files and links to them, without opening optional CST contents.
+pub(crate) fn has_cst(path: &std::path::Path) -> bool {
+    CST_SPELLINGS.iter().any(|ext| std::fs::metadata(path.with_extension(ext)).is_ok_and(|m| m.is_file()))
+}
+
+/// Every ASCII case of the optional CST hint's extension.
+const CST_SPELLINGS: [&str; 8] = ["cst", "CST", "Cst", "cSt", "csT", "CSt", "CsT", "cST"];
+
+/// A code-page label should be a few bytes. Bound reads even for a hostile sidecar. A `.cpg` that
+/// can't be read is said once, with what is used instead: the `.dbf`'s code page (its language
+/// driver `ldid`), or UTF-8, assumed, when it names none.
+pub(crate) fn read_cpg(path: &std::path::Path, ldid: u8, notes: &mut crate::loss::Notes) -> crate::Result<Option<Vec<u8>>> {
+    cpg_result(try_read_cpg(path), ldid, notes)
+}
+
+/// An optional declaration can fall back after an I/O failure, but Cancel must end the read.
+fn cpg_result(result: std::io::Result<Option<Vec<u8>>>, ldid: u8, notes: &mut crate::loss::Notes) -> crate::Result<Option<Vec<u8>>> {
+    match result.map_err(crate::DataError::from) {
+        Ok(bytes) => Ok(bytes),
+        Err(crate::DataError::Io(e)) => {
+            let text = format!("could not read the .cpg ({e}); using the .dbf code page if RustGIS reads it, otherwise UTF-8");
+            notes.push(if ldid == 0 {
+                crate::loss::Note::loss(crate::loss::LossCode::AssumedEncoding, text)
+            } else {
+                crate::loss::Note::plain(text)
+            });
+            Ok(None)
         }
+        Err(e) => Err(e),
     }
 }
 
 /// Every ASCII case of the `.cpg` extension, the conventional spellings first: tried in turn,
-/// without scanning a potentially large directory, and the first there wins.
-pub(crate) const CPG_SPELLINGS: [&str; 8] = ["cpg", "CPG", "Cpg", "cPg", "cpG", "CPg", "CpG", "cPG"];
+/// without scanning a potentially large directory. Non-file spellings are skipped; the first
+/// regular file wins.
+pub const CPG_SPELLINGS: [&str; 8] = ["cpg", "CPG", "Cpg", "cPg", "cpG", "CPg", "CpG", "cPG"];
 
+/// Every ASCII case of a Shapefile attribute table's extension, in reader preference order.
+pub const DBF_SPELLINGS: [&str; 8] = ["dbf", "DBF", "Dbf", "dBf", "dbF", "DBf", "DbF", "dBF"];
+
+/// Skips special-file spellings, retaining an unusable-declaration notice if none is regular.
 fn try_read_cpg(path: &std::path::Path) -> std::io::Result<Option<Vec<u8>>> {
     use std::io::Read;
+    let mut non_file = false;
     for ext in CPG_SPELLINGS {
-        match crate::provenance::open(path.with_extension(ext)) {
-            Ok(file) => {
+        let candidate = path.with_extension(ext);
+        match open_regular_file(&candidate) {
+            Ok(None) => {
+                non_file = true;
+                continue;
+            }
+            Ok(Some(file)) => {
+                crate::provenance::opened(&candidate, &file);
                 let mut bytes = Vec::new();
                 (&file).take(MAX_CPG_BYTES as u64 + 1).read_to_end(&mut bytes)?;
                 if bytes.len() <= MAX_CPG_BYTES {
@@ -464,12 +508,142 @@ fn try_read_cpg(path: &std::path::Path) -> std::io::Result<Option<Vec<u8>>> {
             Err(e) => return Err(e),
         }
     }
+    if non_file {
+        return Err(std::io::Error::other("not a regular file"));
+    }
     Ok(None)
+}
+
+/// Checks before and after opening. Unix nonblocking open covers a FIFO swapped in between;
+/// regular-file leases retry with cancellation between attempts instead of blocking in the kernel.
+pub(crate) fn open_regular_file(path: &std::path::Path) -> std::io::Result<Option<std::fs::File>> {
+    if !std::fs::metadata(path)?.is_file() {
+        return Ok(None);
+    }
+    #[cfg(unix)]
+    let file = loop {
+        use rustix::fs::{Mode, OFlags, open};
+        match open(path, OFlags::RDONLY | OFlags::NONBLOCK | OFlags::CLOEXEC | OFlags::NOCTTY, Mode::empty()) {
+            Ok(fd) => break std::fs::File::from(fd),
+            Err(rustix::io::Errno::AGAIN) => {
+                crate::progress::check().map_err(std::io::Error::other)?;
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            Err(e) => return Err(e.into()),
+        }
+    };
+    #[cfg(not(unix))]
+    let file = std::fs::File::open(path)?;
+    Ok(file.metadata()?.is_file().then_some(file))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A cancelled lease wait ends the import; ordinary optional-file failures keep their notice.
+    #[test]
+    fn cpg_cancellation_is_not_an_encoding_fallback() {
+        let mut notes = crate::loss::Notes::new();
+        let cancelled = std::io::Error::other(crate::DataError::Cancelled);
+        assert!(matches!(cpg_result(Err(cancelled), 0, &mut notes), Err(crate::DataError::Cancelled)));
+        assert!(notes.is_empty());
+        let unreadable = std::io::Error::new(std::io::ErrorKind::PermissionDenied, "permission denied");
+        assert_eq!(cpg_result(Err(unreadable), 0, &mut notes).unwrap(), None);
+        assert_eq!(notes.len(), 1);
+        assert_eq!(
+            notes[0].text,
+            "could not read the .cpg (permission denied); using the .dbf code page if RustGIS reads it, otherwise UTF-8"
+        );
+        notes.clear();
+        assert_eq!(cpg_result(Ok(None), 0, &mut notes).unwrap(), None);
+        assert!(notes.is_empty());
+    }
+
+    /// Directories and dangling links are not encoding hints; a regular unread label is.
+    #[test]
+    fn cst_presence_requires_a_regular_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("places.shp");
+        let cst = path.with_extension("cst");
+        assert!(!has_cst(&path));
+        std::fs::create_dir(&cst).unwrap();
+        assert!(!has_cst(&path));
+        std::fs::remove_dir(&cst).unwrap();
+        std::fs::write(&cst, b"1252").unwrap();
+        assert!(has_cst(&path));
+        std::fs::remove_file(&cst).unwrap();
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink("label", &cst).unwrap();
+            assert!(!has_cst(&path));
+            std::fs::write(dir.path().join("label"), b"1252").unwrap();
+            assert!(has_cst(&path));
+        }
+    }
+
+    /// Run a potentially blocking read in a child so a regression fails within a bounded wait.
+    #[cfg(unix)]
+    #[test]
+    fn cpg_special_files_do_not_block() {
+        use std::process::{Command, Stdio};
+        if std::env::var_os("RUSTGIS_CPG_CHILD").is_some() {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("places.dbf");
+            let cpg = path.with_extension("cpg");
+            assert!(Command::new("mkfifo").arg(&cpg).status().unwrap().success());
+            // No label, and one note saying so.
+            let unusable = |path: &std::path::Path| {
+                let mut notes = crate::loss::Notes::new();
+                let read = read_cpg(path, 0, &mut notes).unwrap();
+                assert_eq!(notes.len(), 1, "{notes:?}");
+                read
+            };
+            assert_eq!(unusable(&path), None);
+            // A rejected spelling must not hide a later regular one.
+            // A case-insensitive filesystem gives this spelling to the FIFO itself.
+            if !path.with_extension("CpG").exists() {
+                std::fs::write(path.with_extension("CpG"), b"1252").unwrap();
+                assert_eq!(read_cpg(&path, 0, &mut crate::loss::Notes::new()).unwrap(), Some(b"1252".to_vec()));
+                std::fs::remove_file(path.with_extension("CpG")).unwrap();
+            }
+            std::fs::remove_file(&cpg).unwrap();
+            let socket = std::os::unix::net::UnixListener::bind(&cpg).unwrap();
+            assert_eq!(unusable(&path), None);
+            drop(socket);
+            std::fs::remove_file(&cpg).unwrap();
+            std::fs::create_dir(&cpg).unwrap();
+            assert_eq!(unusable(&path), None);
+            std::fs::remove_dir(&cpg).unwrap();
+            std::os::unix::fs::symlink("/dev/zero", &cpg).unwrap();
+            assert_eq!(unusable(&path), None);
+            std::fs::remove_file(&cpg).unwrap();
+            std::fs::write(dir.path().join("label"), b"1252").unwrap();
+            std::os::unix::fs::symlink("label", &cpg).unwrap();
+            assert_eq!(read_cpg(&path, 0, &mut crate::loss::Notes::new()).unwrap(), Some(b"1252".to_vec()));
+            return;
+        }
+        let mut child = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "dbf::tests::cpg_special_files_do_not_block", "--nocapture"])
+            .env("RUSTGIS_CPG_CHILD", "1")
+            .stdout(Stdio::inherit())
+            .stderr(Stdio::inherit())
+            .spawn()
+            .unwrap();
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        loop {
+            if let Some(status) = child.try_wait().unwrap() {
+                assert!(status.success());
+                break;
+            }
+            if std::time::Instant::now() >= until {
+                child.kill().unwrap();
+                child.wait().unwrap();
+                panic!("CPG read blocked on a special file");
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10)); // test-wait: bound a child that may hang on the FIFO; no completion signal on failure.
+        }
+    }
 
     /// A `.dbf` date is a day, blank or zeros are empty, and anything else isn't a date.
     #[test]
@@ -603,12 +777,12 @@ mod tests {
         assert!(matches!(encoding(None, 0x6C, &mut notes), DbfEncoding::Utf8));
         assert_eq!(
             notes.texts().collect::<Vec<_>>(),
-            ["Shapefile: unsupported .dbf code page 0x6C (code page 863, DOS French Canadian); using UTF-8"]
+            ["unsupported .dbf code page 0x6C (code page 863, DOS French Canadian); using UTF-8"]
         );
         assert_eq!(notes[0].loss, Some(crate::loss::LossCode::AssumedEncoding));
         let mut notes = crate::loss::Notes::new();
         encoding(None, 0xFF, &mut notes);
-        assert_eq!(notes.texts().collect::<Vec<_>>(), ["Shapefile: unsupported .dbf code page 0xFF; using UTF-8"]);
+        assert_eq!(notes.texts().collect::<Vec<_>>(), ["unsupported .dbf code page 0xFF; using UTF-8"]);
         assert_eq!(notes[0].loss, Some(crate::loss::LossCode::AssumedEncoding));
     }
 
@@ -694,11 +868,11 @@ mod tests {
         let one = not_utf8_names_note(&[3], "UTF-8").unwrap();
         assert_eq!(one.loss, Some(crate::loss::LossCode::ChangedEncoding));
         let one = one.as_str();
-        assert!(one.starts_with("Shapefile: 1 field name isn't valid UTF-8 and was read with U+FFFD"), "{one}");
+        assert!(one.starts_with("1 field name isn't valid UTF-8 and was read with U+FFFD"), "{one}");
         assert!(one.contains("in field 3;"), "{one}");
         let two = not_utf8_names_note(&[3, 7], "UTF-8").unwrap();
         let two = two.as_str();
-        assert!(two.starts_with("Shapefile: 2 field names aren't valid UTF-8 and were read with U+FFFD"), "{two}");
+        assert!(two.starts_with("2 field names aren't valid UTF-8 and were read with U+FFFD"), "{two}");
         assert!(two.contains("in fields 3, 7;"), "{two}");
         assert!(two.ends_with(NO_OTHER_ENCODING), "{two}");
         let many = not_utf8_names_note(&[1, 2, 3, 4, 5, 6, 7], "UTF-8").unwrap();
@@ -708,7 +882,7 @@ mod tests {
         assert_eq!(
             not_utf8_names_note(&[1], "Big5").as_ref().map(crate::loss::Note::as_str),
             Some(
-                "Shapefile: 1 field name isn't valid Big5 and was read with U+FFFD in place of the bytes that can't be read, in field 1; the .cpg or the .dbf's language driver declares Big5"
+                "1 field name isn't valid Big5 and was read with U+FFFD in place of the bytes that can't be read, in field 1; the .cpg or the .dbf's language driver declares Big5"
             )
         );
     }

@@ -680,10 +680,13 @@ fn draw_page(
                 }
                 None => draw_picture_box(&mut pm, r, source.as_deref(), ppp),
             },
-            ElementKind::Table { frame: f, layer, rows, color } => {
+            ElementKind::Table { frame: f, layer, rows, color, fields, text_size, header } => {
                 let ds = frame(*f).and_then(|fr| maps.get(fr.1)).and_then(|m| m.layer_by_name(layer)).map(|l| &l.dataset);
                 match ds {
-                    Some(ds) => table(&mut pm, r, ds, *rows, *color, ppp),
+                    Some(ds) => {
+                        let look = TableLook { rows: *rows, fields, text_size: *text_size, header: *header };
+                        table(&mut pm, r, ds, look, *color, ppp)
+                    }
                     None => placeholder(&mut pm, r, "Table", ppp),
                 }
             }
@@ -783,9 +786,14 @@ fn draw_page(
 
 /// `stroke` dashed along `path` by an element's pattern (points, at `ppp` pixels a point), as a
 /// line layer's stroke is ([`crate::dash_steps`]): solid when it has none, or when the pattern is
-/// under a pixel a round or would cut the path into too many dashes.
+/// under a pixel a round or would cut the path into too many dashes, which is counted as a line
+/// layer's is ([`crate::approximations::dashes_drawn_solid`]) and said with the page.
 fn dashed(stroke: Stroke, dash: Option<&rustgis_map::symbology::Dash>, ppp: f64, path: &tiny_skia::Path) -> Stroke {
+    let asked = dash.is_some();
     let dash = dash.and_then(|d| crate::dash_steps(d, ppp as f32, path)).and_then(|steps| tiny_skia::StrokeDash::new(steps, 0.0));
+    if asked && dash.is_none() {
+        crate::approximations::dashes_drawn_solid();
+    }
     Stroke { dash, ..stroke }
 }
 

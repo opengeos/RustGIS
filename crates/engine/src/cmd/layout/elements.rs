@@ -72,6 +72,42 @@ pub(in crate::cmd::layout) fn table_rows(p: &Value) -> Result<Option<usize>, Str
     }
 }
 
+pub(in crate::cmd::layout) const ONLY_TABLE_LOOK: &str = "only tables take fields and header";
+
+/// The field names a table is given as `"fields"`, when it's given (and not null): an error when
+/// it's not a list of names. [`table_columns`] reads them against its layer.
+pub(in crate::cmd::layout) fn table_fields(p: &Value) -> Result<Option<Vec<&str>>, String> {
+    let bad = || "fields is a list of field names".to_string();
+    let Some(v) = p.get("fields").filter(|v| !v.is_null()) else { return Ok(None) };
+    v.as_array().ok_or_else(bad)?.iter().map(|n| n.as_str().ok_or_else(bad)).collect::<Result<_, _>>().map(Some)
+}
+
+/// `names` as the fields of `ds` they name, spelled as it spells them: an error for one it hasn't,
+/// or one named twice.
+pub(in crate::cmd::layout) fn table_columns(ds: &rustgis_data::Dataset, names: &[&str]) -> Result<Vec<String>, String> {
+    let mut taken = std::collections::HashSet::new();
+    names
+        .iter()
+        .map(|name| {
+            let at = rustgis_map::layout::table_field(ds, name);
+            let (i, field) =
+                at.and_then(|i| ds.fields.get(i).map(|f| (i, f))).ok_or_else(|| format!("no field '{name}' in {}", ds.name))?;
+            if !taken.insert(i) {
+                return Err(format!("fields names '{}' twice", field.name));
+            }
+            Ok(field.name.clone())
+        })
+        .collect()
+}
+
+/// A table's "header", when it's given (and not null): an error when it's not true or false.
+pub(in crate::cmd::layout) fn table_header(p: &Value) -> Result<Option<bool>, String> {
+    match p.get("header").filter(|v| !v.is_null()) {
+        Some(v) => crate::cmd::bool_value(v).map(Some).ok_or_else(|| "header must be true or false".to_string()),
+        None => Ok(None),
+    }
+}
+
 /// A line's "dir": `default` when it's not given (or null), an error when it's not a direction's
 /// name.
 pub(in crate::cmd::layout) fn line_dir(p: &Value, default: LineDir) -> Result<LineDir, String> {
@@ -147,13 +183,22 @@ pub(in crate::cmd::layout) fn element_background(p: &Value, current: Option<Back
     ))
 }
 
-/// A rectangle's `radius`: its corners rounded by up to 50 mm; `d` when not given.
+/// A rectangle's or ellipse's outline `width` in points: the least and the most a command keeps.
+pub(in crate::cmd::layout) const SHAPE_WIDTH: (f64, f64) = (0.0, 50.0);
+/// A line's or arrow's `width` in points: the least and the most a command keeps.
+pub(in crate::cmd::layout) const LINE_WIDTH: (f64, f64) = (0.1, 50.0);
+/// The most a rectangle's corners are rounded by, in millimetres.
+pub(in crate::cmd::layout) const MAX_CORNER_RADIUS: f64 = 50.0;
+
+/// A rectangle's `radius`: its corners rounded by up to [`MAX_CORNER_RADIUS`] mm; `d` when not given.
 pub(in crate::cmd::layout) fn corner_radius(p: &Value, d: f64) -> Result<f64, String> {
     match p.get("radius").filter(|v| !v.is_null()) {
         None => Ok(d),
-        Some(v) => {
-            v.as_f64().filter(|r| r.is_finite() && *r >= 0.0).map(|r| r.min(50.0)).ok_or_else(|| "radius is millimetres, 0 or more".into())
-        }
+        Some(v) => v
+            .as_f64()
+            .filter(|r| r.is_finite() && *r >= 0.0)
+            .map(|r| r.min(MAX_CORNER_RADIUS))
+            .ok_or_else(|| "radius is millimetres, 0 or more".into()),
     }
 }
 
@@ -201,13 +246,13 @@ pub(in crate::cmd::layout) fn held_to_limits(p: &Value, shape: Option<Shape>) ->
     };
     if let Some(shape) = shape {
         if let Some(w) = f(p, "width") {
-            let least = if shape == Shape::Line { 0.1 } else { 0.0 };
-            hold("width", w, w.clamp(least, 50.0), if shape == Shape::Line { "0.1 to 50 points" } else { "0 to 50 points" });
+            let (least, most) = if shape == Shape::Line { LINE_WIDTH } else { SHAPE_WIDTH };
+            hold("width", w, w.clamp(least, most), &format!("{least} to {most} points"));
         }
         if shape == Shape::Rectangle
             && let Some(r) = p.get("radius").and_then(Value::as_f64).filter(|r| r.is_finite() && *r >= 0.0)
         {
-            hold("radius", r, r.min(50.0), "up to 50 mm");
+            hold("radius", r, r.min(MAX_CORNER_RADIUS), &format!("up to {MAX_CORNER_RADIUS} mm"));
         }
     }
     if let Some(w) = p.get("barOutline").and_then(|o| f(o, "width")) {
@@ -272,8 +317,11 @@ pub(in crate::cmd::layout) fn add_element(s: &mut Session, p: &Value) -> CmdResu
     if kind == "profile" {
         return add_profile(s, p);
     }
-    if kind != "legend" && kind != "scaleBar" && p.get("textSize").is_some_and(|v| !v.is_null()) {
+    if !matches!(kind, "legend" | "scaleBar" | "table") && p.get("textSize").is_some_and(|v| !v.is_null()) {
         return Err(ONLY_LAYOUT_TEXT_SIZE.into());
+    }
+    if kind != "table" && (gives(p, "fields") || gives(p, "header")) {
+        return Err(ONLY_TABLE_LOOK.into());
     }
     if kind != "grid" && p.get("labelSize").is_some_and(|v| !v.is_null()) {
         return Err(ONLY_GRID_LABEL_SIZE.into());
@@ -520,7 +568,14 @@ pub(in crate::cmd::layout) fn add_element(s: &mut Session, p: &Value) -> CmdResu
             let frame = frame_of(l, p)?;
             let layer = frame_layer_name(s, l, frame, p)?;
             let rows = table_rows(p)?.unwrap_or(12);
-            ("Table Frame", place(p, l, (15.0, ph * 0.6, pw * 0.5, ph * 0.35))?, ElementKind::Table { frame, layer, rows, color: ink })
+            let fields = match table_fields(p)? {
+                Some(names) => table_columns(frame_dataset(s, l, frame, &layer).ok_or("no such layer")?, &names)?,
+                None => Vec::new(),
+            };
+            let text_size = text_size_param(p, "textSize", TABLE_TEXT_PT)?.unwrap_or(TABLE_TEXT_PT);
+            let header = table_header(p)?.unwrap_or(true);
+            let k = ElementKind::Table { frame, layer, rows, color: ink, fields, text_size, header };
+            ("Table Frame", place(p, l, (15.0, ph * 0.6, pw * 0.5, ph * 0.35))?, k)
         }
         "chart" => {
             let frame = frame_of(l, p)?;
@@ -574,7 +629,7 @@ pub(in crate::cmd::layout) fn add_element(s: &mut Session, p: &Value) -> CmdResu
             let k = ElementKind::Rectangle {
                 fill: color(p, "fill", Rgba::new(0, 0, 0, 0))?,
                 outline: color(p, "outline", color(p, "color", Rgba::rgb(0x22, 0x22, 0x22))?)?,
-                width: shape_width(p, 1.0)?.clamp(0.0, 50.0),
+                width: shape_width(p, 1.0)?.clamp(SHAPE_WIDTH.0, SHAPE_WIDTH.1),
                 radius: corner_radius(p, 0.0)?,
                 dash: element_dash(p)?.flatten(),
             };
@@ -589,7 +644,7 @@ pub(in crate::cmd::layout) fn add_element(s: &mut Session, p: &Value) -> CmdResu
             let k = ElementKind::Ellipse {
                 fill: color(p, "fill", Rgba::new(0, 0, 0, 0))?,
                 outline: color(p, "outline", color(p, "color", Rgba::rgb(0x22, 0x22, 0x22))?)?,
-                width: shape_width(p, 1.0)?.clamp(0.0, 50.0),
+                width: shape_width(p, 1.0)?.clamp(SHAPE_WIDTH.0, SHAPE_WIDTH.1),
                 dash: element_dash(p)?.flatten(),
             };
             // A circle is an ellipse in a square box.
@@ -602,7 +657,7 @@ pub(in crate::cmd::layout) fn add_element(s: &mut Session, p: &Value) -> CmdResu
             let arrow = kind == "arrow";
             let head = line_head(p, if arrow { LineHead::End } else { LineHead::None })?;
             let color = color(p, "color", Rgba::rgb(0x22, 0x22, 0x22))?;
-            let width = shape_width(p, if arrow { 1.5 } else { 1.0 })?.clamp(0.1, 50.0);
+            let width = shape_width(p, if arrow { 1.5 } else { 1.0 })?.clamp(LINE_WIDTH.0, LINE_WIDTH.1);
             let dash = element_dash(p)?.flatten();
             let len = (pw.min(ph) * 0.4).max(10.0);
             let name = if head == LineHead::None { "Line" } else { "Arrow" };
@@ -1087,7 +1142,8 @@ const ADD_TEXT_KEYS: &[&str] = &[
 const ADD_PICTURE_KEYS: &[&str] = &["layout", "kind", "x", "y", "w", "h", "background", "image", "path"];
 
 /// Keys read by `layout.addElement` for a table (#3074).
-const ADD_TABLE_KEYS: &[&str] = &["layout", "kind", "frame", "x", "y", "w", "h", "background", "layer", "rows", "color"];
+const ADD_TABLE_KEYS: &[&str] =
+    &["layout", "kind", "frame", "x", "y", "w", "h", "background", "layer", "rows", "color", "fields", "textSize", "header"];
 
 /// Keys read by `layout.addElement` for a chart (#3074).
 const ADD_CHART_KEYS: &[&str] = &[

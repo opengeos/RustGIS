@@ -678,9 +678,9 @@ edit.previewShapeConversion={"layer":"Annotations","row":0,"kind":"rotatedBox","
 Pass that command's complete answer as `preview` to
 `edit.applyShapeConversion={"preview":…,"confirm":true}` in the **same live session**. Preview is
 read-only and does not grant consent to Apply. Preview tokens cannot be reused after reopening a
-project; saved workflows must obtain a fresh preview. Omit `image` to use Web Mercator, or supply
-`frame` with the same EPSG, dimensions and affine fields accepted by `edit.addBox` (image and frame
-are mutually exclusive). Preview may read a source file and therefore declares the Files permission.
-Synchronous API callers must invoke fitting off their own UI thread. On the phone the commands are
-usable through its existing command interface; the desktop-style right-click menu is not a new
-touch-bar destination.
+project; saved workflows must obtain a fresh preview. Omit `image` and `frame` to use the layer's
+own grid when it has one, else Web Mercator, or supply `frame` with the same EPSG, dimensions and
+affine fields accepted by `edit.addBox` (image and frame are mutually exclusive). Preview may read a
+source file and therefore declares the Files permission. Synchronous API callers must invoke fitting
+off their own UI thread. On the phone the commands are usable through its existing command
+interface; the desktop-style right-click menu is not a new touch-bar destination.

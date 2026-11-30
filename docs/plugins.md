@@ -796,7 +796,9 @@ or the command is refused before anything is read; an address inside another par
 when it is read, naming it, as every request such a command makes connects only to the internet,
 wherever its name resolves: the address itself, the requests made from it (a listing, a search,
 the next page), those a saved connection sends, and the documents read from it, any `text` the
-plugin supplies and everything they name.
+plugin supplies and everything they name. A catalogue's answer is the exception to naming: its
+links to this computer or the local network (in a document read from the internet, or `text` the
+plugin supplies) are left out of the records and counted in the answer's `notes`, not named.
 
 Use `host::call("host.fetch", json!({"url": url}))` in the Rust SDK, or
 `host::call("host.fetch", json!({"url": url, "json": false}))` for the text only.
