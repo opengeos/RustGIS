@@ -61,11 +61,13 @@ fn column_breaks_a_legend_cannot_take_are_refused_and_change_nothing() {
     for name in &six {
         s.map_mut().add_dataset(rustgis_data::Dataset::new(name, rustgis_data::GeometryType::Point, Vec::new()));
     }
+    let many = vec!["Rivers"; rustgis_map::layout::MAX_LEGEND_EXCLUDED + 1];
     for (command, p, said) in [
         ("layout.update", json!({"element": legend, "columnBreaks": "Rivers"}), "columnBreaks is a list of layer names"),
         ("layout.update", json!({"element": legend, "columnBreaks": [3]}), "columnBreaks is a list of layer names"),
         ("layout.update", json!({"element": legend, "columnBreaks": ["Roads"]}), "no layer 'Roads'"),
         ("layout.update", json!({"element": legend, "columnBreaks": six}), "a legend has at most 6 columns"),
+        ("layout.update", json!({"element": legend, "columnBreaks": many}), "a legend starts columns for at most 1000 layers"),
         ("layout.update", json!({"element": legend, "columnBreaks": ["Rivers"], "columns": 2}), SET_BY_BREAKS),
         ("layout.update", json!({"element": legend, "columnBreaks": ["Rivers"], "fit": "adjustColumns"}), SET_BY_BREAKS),
         ("layout.update", json!({"element": legend, "columnBreaks": ["Rivers"], "fit": "adjustColumnsAndSize"}), SET_BY_BREAKS),

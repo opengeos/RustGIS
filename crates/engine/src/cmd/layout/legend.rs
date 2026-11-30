@@ -417,7 +417,7 @@ pub(in crate::cmd::layout) fn legend_column_breaks(
     p: &Value,
 ) -> Result<Option<Vec<String>>, String> {
     let Some(v) = p.get("columnBreaks").filter(|v| !v.is_null()) else { return Ok(None) };
-    let names = listed_layers(legend_map(input, l, frame)?, v, "columnBreaks", "breaks at")?;
+    let names = listed_layers(legend_map(input, l, frame)?, v, "columnBreaks", "starts columns for")?;
     if names.len() >= MAX_LEGEND_COLUMNS {
         return Err(format!(
             "a legend has at most {MAX_LEGEND_COLUMNS} columns: columnBreaks names {} layers at most",
