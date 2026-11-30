@@ -1812,7 +1812,7 @@ pub enum RasterRenderer {
     /// (−1 to 1) reshapes each cell's gradient for the sun's light only (#3142, see
     /// [`relief_hillshade`]): above 0 gentle relief shows, below 0 steep ground stands out; 0, the
     /// default, lights as before. Cast shadows, the sky, the fill light and rock keep the ground's
-    /// own slope.
+    /// own slope (the smoothed one for the fill light and rock when it is generalised).
     /// `flats` brings out flat ground's detail (#3143, see [`Flats`]); none, the default, lights it
     /// as before. `generalize` (metres, 0 or more) generalises the relief (#3145): every light read
     /// from its slopes (the sun's, the fill light and rock) is worked out from its heights smoothed

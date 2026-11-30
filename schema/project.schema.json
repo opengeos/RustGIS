@@ -1307,7 +1307,8 @@
           "shaded-relief-aerial",
           "shaded-relief-terrain-type",
           "shaded-relief-flats",
-          "layout-publication-crs"
+          "layout-publication-crs",
+          "shaded-relief-generalize"
         ],
         "type": "string"
       },
@@ -1443,7 +1444,8 @@
     "shaded-relief-aerial",
     "shaded-relief-terrain-type",
     "shaded-relief-flats",
-    "layout-publication-crs"
+    "layout-publication-crs",
+    "shaded-relief-generalize"
   ],
   "x-rustgis-reads-format": 2,
   "x-rustgis-writes-format": 2

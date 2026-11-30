@@ -586,7 +586,19 @@ fn draw_with(
         },
         smoothed: match style.renderer {
             RasterRenderer::ShadedRelief { generalize, .. } if generalize > 0.0 => {
-                bands.first().map(|&b| Smoothed::new(generalize, r, &style.mask, b, full_turn_width(r), &grid))
+                // A turned raster's pixels are found turned back about its centre: the smoothing
+                // covers where they fall, not the unturned box.
+                let turned: Vec<_> = if rotated {
+                    let back = |(x, y): (f64, f64)| {
+                        let (dx, dy) = (x - centre.0, y - centre.1);
+                        source(r, view, place, direct.as_ref(), k, centre.0 + dx * cos - dy * sin, centre.1 + dx * sin + dy * cos)
+                    };
+                    (0..gw * gh).map(|i| back(((x0 + i % gw * STEP) as f64, (y0 + i / gw * STEP) as f64))).collect()
+                } else {
+                    Vec::new()
+                };
+                let reached = if rotated { &turned } else { &grid };
+                bands.first().map(|&b| Smoothed::new(generalize, r, &style.mask, b, full_turn_width(r), reached))
             }
             _ => None,
         },
@@ -842,7 +854,7 @@ impl FlatMeans {
 
 /// The columns and rows (half-open) of `r` that the source positions in `grid` reach, `margin`
 /// cells (columns, rows) past them, within the grid; a whole turn's columns (`wrap_width`) run on
-/// a turn past either edge.
+/// past either edge, round the turn as often as the margin reaches.
 fn cells_reached(r: &Raster, grid: &[Option<(f64, f64)>], wrap_width: Option<i64>, margin: (i64, i64)) -> ((i64, i64), (i64, i64)) {
     let (mut c0, mut r0, mut c1, mut r1) = (f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY);
     for (c, row) in grid.iter().flatten() {
@@ -850,7 +862,7 @@ fn cells_reached(r: &Raster, grid: &[Option<(f64, f64)>], wrap_width: Option<i64
     }
     let (w, h) = (i64::from(r.width), i64::from(r.height));
     let edge = |v: f64, lo: i64, hi: i64| if v.is_finite() { (v.floor() as i64).clamp(lo, hi) } else { 0 };
-    let (lo, hi) = if wrap_width.is_some() { (-w, 2 * w) } else { (0, w) };
+    let (lo, hi) = if wrap_width.is_some() { (-w - margin.0, 2 * w + margin.0) } else { (0, w) };
     let (mx, my) = (margin.0 as f64, margin.1 as f64);
     ((edge(c0 - mx, lo, hi), edge(c1 + mx + 1.0, lo, hi)), (edge(r0 - my, 0, h), edge(r1 + my + 1.0, 0, h)))
 }
@@ -929,13 +941,14 @@ fn box_passes(line: &mut [f64], radii: [usize; 3], buf: &mut Vec<f64>, tmp: &mut
 /// The heights a generalised Shaded Relief (#3145) lights, for one draw: over the cells the view
 /// reaches, and the filter's reach past them, the valid heights smoothed with a Gaussian of a
 /// size in metres (three box passes each way), no data left out (each height is the filter's
-/// weighted mean of the valid ones). With more cells than [`MAX_SMOOTH_CELLS`], it smooths the
-/// mean heights of square blocks of them and reads between the blocks' centres.
+/// weighted mean of the valid ones). With more cells than [`MAX_SMOOTH_CELLS`], or a Gaussian
+/// wider than [`MAX_SIGMA_CELLS`] cells, it smooths the mean heights of square blocks of them and
+/// reads between the blocks' centres.
 struct Smoothed {
     /// The first column and row of the cells it covers, and how many columns and rows of them.
     origin: (i64, i64),
     span: (i64, i64),
-    /// Cells to a block's side: 1 unless the view holds too many.
+    /// Cells to a block's side: 1 unless the view holds too many or the Gaussian is too wide.
     step: i64,
     /// How many blocks a row.
     cols: i64,
@@ -965,7 +978,14 @@ impl Smoothed {
             let reach_y = smoothing_reach(sy, step);
             let (_, (r0, r1)) = cells_reached(r, grid, wrap_width, (0, reach_y));
             let sx = |row: f64| generalise_sigma(metres, r, row).0;
-            let reach_x = smoothing_reach(sx(r0 as f64).max(sx(r1 as f64)), step);
+            let widest = sx(r0 as f64).max(sx(r1 as f64));
+            // Blocks wide enough that the Gaussian fits the widest kernel.
+            let fits = (widest.max(sy) / MAX_SIGMA_CELLS).ceil();
+            if fits.is_finite() && fits > step as f64 {
+                step = fits as i64;
+                continue;
+            }
+            let reach_x = smoothing_reach(widest, step);
             let ((c0, c1), (r0, r1)) = cells_reached(r, grid, wrap_width, (reach_x, reach_y));
             let span = ((c1 - c0).max(0), (r1 - r0).max(0));
             let (cols, rows) = ((span.0 + step - 1) / step, (span.1 + step - 1) / step);
@@ -1294,8 +1314,9 @@ impl Pass1<'_> {
     /// [`relief_hillshade`]) times what the cast shadows leave on it; and the
     /// ambient light, scaled by the sky the cell sees; the fill light (see [`FILL_ALTITUDE`]), which
     /// nothing shadows; and its share of rock (see [`Rock::share`]), from the ground's own slope in
-    /// the same window. `centre` is the cell's height, and stands in for a neighbour that is no
-    /// data, masked or outside the grid. Every light a cell gets is worked out here, so that
+    /// the same window. Generalised (#3145), the window holds the smoothed heights (see
+    /// [`Smoothed`]). `centre` is the cell's height, and stands in for a neighbour that is no data,
+    /// masked or outside the grid. Every light a cell gets is worked out here, so that
     /// [`blend`] smooths each of them.
     fn light(&self, band: usize, (az, alt, zf): (f64, f64, f64), (ci, ri): (i64, i64), centre: f64) -> Lit {
         let r = self.r;
@@ -2474,7 +2495,7 @@ mod tests {
         let mask = RasterMask::default();
         for r in [
             valley_in_metres(),
-            gullied_valley(Crs::LonLat, GeoTransform { origin_x: -180.0, origin_y: 0.0, pixel_width: 5.625, pixel_height: -0.01 }),
+            gullied_valley(Crs::LonLat, GeoTransform { origin_x: -180.0, origin_y: 2.4, pixel_width: 5.625, pixel_height: -0.1 }),
         ] {
             let (cols, rows, wrap) = (i64::from(r.width), i64::from(r.height), full_turn_width(&r));
             let at = |c: i64, row: i64| Some((c as f64 + 0.5, row as f64 + 0.5));
@@ -2502,6 +2523,82 @@ mod tests {
                 let (a, b) = (fine.height((c, row), wrap).unwrap(), blocks.height((c, row), wrap).unwrap());
                 assert!((a - b).abs() < 1.0, "{c}, {row}: {a} {b}");
             }
+        }
+    }
+
+    /// A turned raster is lit from smoothed heights wherever its pixels fall, not only where the
+    /// view's unturned box does: a tilted plane, which smoothing leaves as it is, drawn turned a
+    /// quarter in a long, low view is lit as it is without the generalisation.
+    #[test]
+    fn a_turned_generalised_relief_is_smoothed_wherever_its_pixels_fall() {
+        let gt = GeoTransform { origin_x: 0.0, origin_y: 400.0 * 30.0, pixel_width: 30.0, pixel_height: -30.0 };
+        let plane = (0..400 * 400).map(|i| 100.0 + 9.0 * (i % 400) as f32 + 4.0 * (i / 400) as f32).collect();
+        let r = Raster::new("plane", 400, 400, vec![plane], gt, Crs::WebMercator, None, ColorHint::Gray, "Float32").unwrap();
+        let view = View {
+            width: 200.0,
+            height: 20.0,
+            pixels_per_point: 1.0,
+            camera: Camera { center: Coord::new(6000.0, 6000.0), res: 30.0, bearing: 0.0, pitch: 0.0 },
+            sky: false,
+        };
+        let paint = |generalize: f64| {
+            let mut style = RasterStyle::default_for(&r);
+            style.renderer = grey_relief(315.0, 45.0, 1.0, 0.0, 0.0);
+            if let RasterRenderer::ShadedRelief { generalize: g, .. } = &mut style.renderer {
+                *g = generalize;
+            }
+            (style.resampling, style.rotation) = (Resampling::Nearest, 90.0);
+            let mut pm = Pixmap::new(200, 20).unwrap();
+            draw(&mut pm, &r, &style, None, &view, 1.0, false, Place::Flat(&Flat::Mercator, "mercator"), Lights::default());
+            pm.data().to_vec()
+        };
+        let (today, generalised) = (paint(0.0), paint(60.0));
+        let differ = today.chunks(4).zip(generalised.chunks(4)).filter(|(a, b)| a != b).count();
+        assert_eq!(differ, 0, "pixels lit otherwise");
+    }
+
+    /// A generalisation wider than [`MAX_SIGMA_CELLS`] cells is smoothed in blocks wide enough to
+    /// hold it, not cut to the widest: 30 km on 30 m cells isn't 7.68 km.
+    #[test]
+    fn a_generalisation_past_the_widest_kernel_is_smoothed_in_blocks() {
+        let r = valley_in_metres();
+        let all: Vec<_> = (0..64 * 48).map(|i| Some(((i % 64) as f64 + 0.5, (i / 64) as f64 + 0.5))).collect();
+        let at = |metres| Smoothed::new(metres, &r, &RasterMask::default(), 0, None, &all);
+        let (widest, past) = (at(MAX_SIGMA_CELLS * 30.0), at(30_000.0));
+        assert_eq!(widest.step, 1);
+        assert!(past.step >= 4, "{}", past.step);
+        assert_ne!(past.height((32, 24), None), widest.height((32, 24), None));
+    }
+
+    /// On a whole turn narrower than the filter's reach, a height takes in every column the
+    /// filter reaches, round the turn as often as it does: as filtering the turn periodically.
+    #[test]
+    fn a_whole_turn_narrower_than_the_filter_is_smoothed_round_it() {
+        let gt = GeoTransform { origin_x: -180.0, origin_y: 1.35, pixel_width: 90.0, pixel_height: -0.9 };
+        let r =
+            Raster::new("turn", 4, 3, vec![[0.0, 0.0, 0.0, 100.0].repeat(3)], gt, Crs::LonLat, None, ColorHint::Gray, "Float32").unwrap();
+        let wrap = full_turn_width(&r);
+        assert_eq!(wrap, Some(4));
+        let metres = 2.5 * generalise_sigma(1.0, &r, 1.5).0.recip();
+        let all: Vec<_> = (0..12).map(|i| Some(((i % 4) as f64 + 0.5, (i / 4) as f64 + 0.5))).collect();
+        let smoothed = Smoothed::new(metres, &r, &RasterMask::default(), 0, wrap, &all);
+        // The three boxes' kernel, wrapped round the four columns.
+        let mut kernel = vec![1.0];
+        for rad in box_radii(2.5) {
+            let mut next = vec![0.0; kernel.len() + 2 * rad];
+            for (i, k) in kernel.iter().enumerate() {
+                for slot in next.iter_mut().skip(i).take(2 * rad + 1) {
+                    *slot += k / (2 * rad + 1) as f64;
+                }
+            }
+            kernel = next;
+        }
+        let reach = (kernel.len() / 2) as i64;
+        for c in 0..4 {
+            let want: f64 =
+                kernel.iter().enumerate().map(|(k, w)| w * if (c + k as i64 - reach).rem_euclid(4) == 3 { 100.0 } else { 0.0 }).sum();
+            let got = smoothed.height((c, 1), wrap).unwrap();
+            assert!((got - want).abs() < 1e-9, "{c}: {got} {want}");
         }
     }
 
