@@ -3057,6 +3057,7 @@ fn colorbar_page(map: &Map, orientation: Orientation, reverse: bool, title: &str
             extent_of: None,
             extent_color: rustgis_map::layout::INDICATOR_COLOR,
             extent_width: rustgis_map::layout::INDICATOR_WIDTH,
+            more_extents: Vec::new(),
             border_color: rustgis_map::layout::FRAME_BORDER_COLOR,
             border_width: rustgis_map::layout::FRAME_BORDER_WIDTH,
             bearing: 0.0,
@@ -3208,6 +3209,7 @@ fn page_settles_with_suns(suns: &[f64]) {
             extent_of: None,
             extent_color: rustgis_map::layout::INDICATOR_COLOR,
             extent_width: rustgis_map::layout::INDICATOR_WIDTH,
+            more_extents: Vec::new(),
             border_color: rustgis_map::layout::FRAME_BORDER_COLOR,
             border_width: rustgis_map::layout::FRAME_BORDER_WIDTH,
             bearing: 0.0,
@@ -3284,6 +3286,7 @@ fn a_reliefs_shadow_softness_changes_its_page_only_off_the_default() {
             extent_of: None,
             extent_color: rustgis_map::layout::INDICATOR_COLOR,
             extent_width: rustgis_map::layout::INDICATOR_WIDTH,
+            more_extents: Vec::new(),
             border_color: rustgis_map::layout::FRAME_BORDER_COLOR,
             border_width: rustgis_map::layout::FRAME_BORDER_WIDTH,
             bearing: 0.0,
@@ -3380,6 +3383,7 @@ fn a_reliefs_terrain_type_changes_its_frames_contrast_not_its_colour_bar() {
             extent_of: None,
             extent_color: rustgis_map::layout::INDICATOR_COLOR,
             extent_width: rustgis_map::layout::INDICATOR_WIDTH,
+            more_extents: Vec::new(),
             border_color: rustgis_map::layout::FRAME_BORDER_COLOR,
             border_width: rustgis_map::layout::FRAME_BORDER_WIDTH,
             bearing: 0.0,
@@ -3551,6 +3555,7 @@ fn indicator_page(color: Rgba, width: f64) -> Pixmap {
         extent_of,
         extent_color: color,
         extent_width: width,
+        more_extents: Vec::new(),
         border_color: rustgis_map::layout::FRAME_BORDER_COLOR,
         border_width: rustgis_map::layout::FRAME_BORDER_WIDTH,
         bearing: 0.0,
@@ -3660,6 +3665,27 @@ fn dashed_lines_and_outlines_have_gaps() {
     };
     assert_eq!(round(&png(oval(None))), 0, "solid");
     assert!(round(&png(oval(dash))) >= 20, "{}", round(&png(oval(dash))));
+}
+
+/// A layout element's dash pattern under a pixel a round is drawn solid and said once with the
+/// page; a pattern that can be drawn says nothing.
+#[test]
+fn a_layout_dash_drawn_solid_is_said() {
+    let rect = |steps: &[f32]| ElementKind::Rectangle {
+        fill: Rgba::new(0, 0, 0, 0),
+        outline: Rgba::rgb(0, 0, 0),
+        width: 2.0,
+        radius: 0.0,
+        dash: rustgis_map::symbology::Dash::new(steps),
+    };
+    let dashes =
+        |said: &crate::ShadowsSaid| said.notices.iter().filter(|n| n.contains("dashed line(s) drawn solid")).cloned().collect::<Vec<_>>();
+    let (_, said) = crate::shadows_said(|| render(&shape_page(rect(&[0.1, 0.1])), &mut [], 96.0, &PageInfo::default()).unwrap());
+    let solid = dashes(&said);
+    assert_eq!(solid.len(), 1, "{said:?}");
+    assert!(solid[0].contains(": 1 dashed line(s)"), "{solid:?}");
+    let (_, said) = crate::shadows_said(|| render(&shape_page(rect(&[6.0, 6.0])), &mut [], 96.0, &PageInfo::default()).unwrap());
+    assert!(dashes(&said).is_empty(), "{said:?}");
 }
 
 /// A dashed box round a turned text, on one page (#1763): the picture has the box's gaps and
@@ -4576,6 +4602,7 @@ fn a_map_frame_border_takes_its_colour_and_width_or_none() {
                 extent_of: None,
                 extent_color: INDICATOR_COLOR,
                 extent_width: INDICATOR_WIDTH,
+                more_extents: Vec::new(),
                 border_color,
                 border_width,
                 bearing: 0.0,
@@ -4639,6 +4666,7 @@ fn an_extent_indicator_on_a_globe_lands_on_the_area() {
         extent_of,
         extent_color: INDICATOR_COLOR,
         extent_width: INDICATOR_WIDTH,
+        more_extents: Vec::new(),
         border_color: rustgis_map::layout::FRAME_BORDER_COLOR,
         border_width: rustgis_map::layout::FRAME_BORDER_WIDTH,
         bearing: 0.0,
@@ -4689,6 +4717,7 @@ fn a_frame_on_the_globe_is_outlined_by_what_it_shows() {
         extent_of,
         extent_color: INDICATOR_COLOR,
         extent_width: INDICATOR_WIDTH,
+        more_extents: Vec::new(),
         border_color: rustgis_map::layout::FRAME_BORDER_COLOR,
         border_width: rustgis_map::layout::FRAME_BORDER_WIDTH,
         bearing: 0.0,
@@ -4744,6 +4773,7 @@ fn a_frame_partly_off_the_globe_is_outlined_without_a_chord() {
         extent_of,
         extent_color: INDICATOR_COLOR,
         extent_width: INDICATOR_WIDTH,
+        more_extents: Vec::new(),
         border_color: rustgis_map::layout::FRAME_BORDER_COLOR,
         border_width: rustgis_map::layout::FRAME_BORDER_WIDTH,
         bearing: 0.0,
@@ -4820,6 +4850,7 @@ fn a_globe_frame_across_the_antimeridian_is_outlined_in_one_piece() {
         extent_of,
         extent_color: INDICATOR_COLOR,
         extent_width: INDICATOR_WIDTH,
+        more_extents: Vec::new(),
         border_color: rustgis_map::layout::FRAME_BORDER_COLOR,
         border_width: rustgis_map::layout::FRAME_BORDER_WIDTH,
         bearing: 0.0,
@@ -4865,6 +4896,7 @@ fn outline_on(map: Map, source: (Coord, f64, f64, f64), locator: Map, view: (Coo
         extent_of,
         extent_color: INDICATOR_COLOR,
         extent_width: INDICATOR_WIDTH,
+        more_extents: Vec::new(),
         border_color: rustgis_map::layout::FRAME_BORDER_COLOR,
         border_width: rustgis_map::layout::FRAME_BORDER_WIDTH,
         bearing: 0.0,
@@ -5065,6 +5097,7 @@ fn a_flat_frame_wider_than_the_world_is_outlined_where_it_is() {
         extent_of,
         extent_color: INDICATOR_COLOR,
         extent_width: INDICATOR_WIDTH,
+        more_extents: Vec::new(),
         border_color: rustgis_map::layout::FRAME_BORDER_COLOR,
         border_width: rustgis_map::layout::FRAME_BORDER_WIDTH,
         bearing: 0.0,
@@ -5380,6 +5413,7 @@ fn colorbars_draw_the_raster_colour_scale() {
             extent_of: None,
             extent_color: rustgis_map::layout::INDICATOR_COLOR,
             extent_width: rustgis_map::layout::INDICATOR_WIDTH,
+            more_extents: Vec::new(),
             border_color: rustgis_map::layout::FRAME_BORDER_COLOR,
             border_width: rustgis_map::layout::FRAME_BORDER_WIDTH,
             bearing: 0.0,
@@ -5503,6 +5537,7 @@ fn grid_page(grid: rustgis_map::layout::Grid) -> Pixmap {
             extent_of: None,
             extent_color: rustgis_map::layout::INDICATOR_COLOR,
             extent_width: rustgis_map::layout::INDICATOR_WIDTH,
+            more_extents: Vec::new(),
             border_color: rustgis_map::layout::FRAME_BORDER_COLOR,
             border_width: rustgis_map::layout::FRAME_BORDER_WIDTH,
             bearing: 0.0,
@@ -5545,6 +5580,7 @@ fn winterthur_page(grid: rustgis_map::layout::Grid, projection: rustgis_map::Pro
             extent_of: None,
             extent_color: rustgis_map::layout::INDICATOR_COLOR,
             extent_width: rustgis_map::layout::INDICATOR_WIDTH,
+            more_extents: Vec::new(),
             border_color: rustgis_map::layout::FRAME_BORDER_COLOR,
             border_width: rustgis_map::layout::FRAME_BORDER_WIDTH,
             bearing: 0.0,
@@ -5802,6 +5838,7 @@ fn a_measured_grid_on_the_globe_seen_whole_is_drawn() {
             extent_of: None,
             extent_color: rustgis_map::layout::INDICATOR_COLOR,
             extent_width: rustgis_map::layout::INDICATOR_WIDTH,
+            more_extents: Vec::new(),
             border_color: rustgis_map::layout::FRAME_BORDER_COLOR,
             border_width: rustgis_map::layout::FRAME_BORDER_WIDTH,
             bearing: 0.0,
@@ -5837,6 +5874,7 @@ fn a_grid_on_the_globe_is_drawn_on_it() {
             extent_of: None,
             extent_color: rustgis_map::layout::INDICATOR_COLOR,
             extent_width: rustgis_map::layout::INDICATOR_WIDTH,
+            more_extents: Vec::new(),
             border_color: rustgis_map::layout::FRAME_BORDER_COLOR,
             border_width: rustgis_map::layout::FRAME_BORDER_WIDTH,
             bearing: 0.0,
@@ -6829,6 +6867,7 @@ fn colour_test_page() -> (Vec<Map>, Layout, u32) {
             extent_of: None,
             extent_color: rustgis_map::layout::INDICATOR_COLOR,
             extent_width: rustgis_map::layout::INDICATOR_WIDTH,
+            more_extents: Vec::new(),
             border_color: rustgis_map::layout::FRAME_BORDER_COLOR,
             border_width: rustgis_map::layout::FRAME_BORDER_WIDTH,
             bearing: 0.0,
@@ -8652,6 +8691,7 @@ fn section_lines_are_drawn_over_their_frame() {
             extent_of: None,
             extent_color: INDICATOR_COLOR,
             extent_width: INDICATOR_WIDTH,
+            more_extents: Vec::new(),
             border_color: FRAME_BORDER_COLOR,
             border_width: FRAME_BORDER_WIDTH,
             bearing: 0.0,
