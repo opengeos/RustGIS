@@ -129,3 +129,21 @@ fn a_row_wider_than_the_legends_box_is_said() {
     s.run("layout.update", &json!({"element": legend, "w": 12})).unwrap();
     assert!(s.notices.iter().any(|n| n.text.contains("wider than its box")), "{:?}", s.notices);
 }
+
+/// A hand-edited file with columns beside one row says on opening that they were repaired; the
+/// same legend saved as the commands leave it says nothing.
+#[test]
+fn opening_a_file_with_columns_beside_one_row_says_so() {
+    let (mut s, legend) = laid_out();
+    s.run("layout.update", &json!({"element": legend, "oneRow": true})).unwrap();
+    let mut saved = serde_json::to_value(&s.project).unwrap();
+    let said = |v: &Value| {
+        let opened = Session::new(Project::from_json(&v.to_string()).unwrap());
+        opened.notices.iter().filter(|n| n.text.contains("columns beside a legend's one row")).count()
+    };
+    assert_eq!(said(&saved), 0);
+    let elements = saved["layouts"][0]["elements"].as_array_mut().unwrap();
+    let found = elements.iter_mut().find(|e| e["kind"].get("Legend").is_some()).unwrap();
+    found["kind"]["Legend"]["column_breaks"] = json!(["Rivers"]);
+    assert_eq!(said(&saved), 1);
+}

@@ -787,7 +787,7 @@ pub(super) const LEGEND_FIT_STEP_PT: f64 = 0.25;
 /// still wider or taller than its room there.
 #[derive(Clone, Debug, PartialEq)]
 pub(super) struct Fitted {
-    /// 1 to [`MAX_LEGEND_COLUMNS`]; one an entry in a legend in one row.
+    /// 1 to [`MAX_LEGEND_COLUMNS`]; in a legend in one row, one per entry.
     pub(super) columns: usize,
     /// How many times the default its rows are drawn: [`legend_size`] of `text_size`, the very
     /// computation a legend's own size is made by, so a manual legend keeps its size bit for bit.
@@ -1009,8 +1009,8 @@ pub(super) fn column_widths(m: Measured, starts: &[usize]) -> Vec<f32> {
             let (mut name, mut under) = (0.0f32, 0.0f32);
             for (row, &text) in part.rows.iter().zip(part.texts) {
                 let width = row.width(column, part.size, text);
-                let widest = if matches!(row, LegendRow::Head(_)) { &mut name } else { &mut under };
-                *widest = widest.max(width);
+                let most = if matches!(row, LegendRow::Head(_)) { &mut name } else { &mut under };
+                *most = most.max(width);
             }
             if let Some(width) = widths.get_mut(first) {
                 *width = under;
