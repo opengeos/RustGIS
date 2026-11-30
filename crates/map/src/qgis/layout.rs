@@ -24,7 +24,10 @@ pub const MAX_ELEMENTS: usize = 500;
 /// The most pages of one layout read, each a layout of its own.
 const MAX_PAGES: usize = 50;
 /// The longest text kept of a label, in characters.
-const MAX_TEXT: usize = 10_000;
+const MAX_TEXT: usize = crate::layout::MAX_TEXT_CHARS;
+/// The longest layout name and element name kept, in characters.
+const MAX_LAYOUT_NAME: usize = 200;
+const MAX_ELEMENT_NAME: usize = 100;
 /// The most vertices of a line or polygon item read, each edge a line.
 const MAX_NODES: usize = 200;
 
@@ -105,6 +108,8 @@ pub(super) struct Tally {
     off_pages: usize,
     own_crs: usize,
     turned_backgrounds: usize,
+    cut_names: usize,
+    date_formats: usize,
 }
 
 /// Reads the project's print layouts (`<Layouts>`), each page a [`ProjectLayout`], `dir` the
@@ -140,11 +145,16 @@ pub fn read_layouts(root: Node, dir: &str, report: &mut Report) -> Vec<ProjectLa
 /// A layout's pages, each as a layout of its own: the first under the layout's name, the others
 /// numbered (`Plan (page 2)`).
 fn read_layout(node: Node, dir: &str, tally: &mut Tally) -> Vec<ProjectLayout> {
-    let name: String = node.attribute("name").map(str::trim).filter(|n| !n.is_empty()).unwrap_or("Layout").chars().take(200).collect();
+    let given = node.attribute("name").map(str::trim).filter(|n| !n.is_empty()).unwrap_or("Layout");
+    tally.cut_names += usize::from(given.chars().nth(MAX_LAYOUT_NAME).is_some());
+    let name: String = given.chars().take(MAX_LAYOUT_NAME).collect();
     // The resolution a size in pixels is read at.
     let dpi = num(node, "printResolution").filter(|d| *d >= 1.0 && *d <= 10_000.0).unwrap_or(300.0);
     // Its pages, each where it starts down the layout, and read (its size) when it is one of
     // the first [`MAX_PAGES`] and reads.
+    let entries = child(node, "PageCollection")
+        .map_or(0, |pc| pc.children().filter(|c| c.has_tag_name("LayoutItem") && c.attribute("type") == Some(PAGE)).count());
+    tally.pages_left += entries.saturating_sub(MAX_PAGE_NODES);
     let mut pages: Vec<Slot> = child(node, "PageCollection")
         .map(|pc| {
             pc.children()
@@ -192,11 +202,42 @@ fn read_layout(node: Node, dir: &str, tally: &mut Tally) -> Vec<ProjectLayout> {
         .map(|(i, n)| (num(n, "zValue").unwrap_or(0.0), usize::MAX - i, n))
         .collect();
     items.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
-    let multiframes: Vec<Node> = node.children().filter(|c| c.has_tag_name("LayoutMultiFrame")).collect();
+    // Each multi-frame's type, by its id: what a frame item shows.
+    let multiframes: std::collections::HashMap<&str, &str> = node
+        .children()
+        .filter(|c| c.has_tag_name("LayoutMultiFrame"))
+        .filter_map(|m| Some((m.attribute("uuid")?, m.attribute("type")?)))
+        .collect();
+    let pages = Pages::new(pages, entries.max(1));
     for (_, _, item) in items {
         read_item(item, &pages, &mut layouts, &multiframes, dir, dpi, tally);
     }
     layouts
+}
+
+/// A layout's pages, with where each starts in order (for finding an item's page by halving)
+/// and how many pages the QGIS layout has.
+struct Pages {
+    slots: Vec<Slot>,
+    /// (top, index in `slots`), by top, then index.
+    order: Vec<(f64, usize)>,
+    total: usize,
+}
+
+impl Pages {
+    fn new(slots: Vec<Slot>, total: usize) -> Pages {
+        let mut order: Vec<(f64, usize)> = slots.iter().enumerate().filter_map(|(i, s)| Some((s.top?, i))).collect();
+        order.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
+        Pages { slots, order, total }
+    }
+
+    /// The page a point `y` down the layout is on: the one starting last above it.
+    /// With its place among the QGIS layout's pages (0 for the first).
+    fn at(&self, y: f64) -> Option<(usize, &Slot)> {
+        let n = self.order.partition_point(|(top, _)| *top <= y + 1e-6);
+        let i = n.checked_sub(1).and_then(|k| self.order.get(k)).map_or(0, |(_, i)| *i);
+        self.slots.get(i).map(|s| (i, s))
+    }
 }
 
 /// QGIS's layout item types, as `type` names them.
@@ -244,8 +285,10 @@ impl Page {
 
 /// An item's box on its page, unturned: (page, x, y, w, h) in millimetres, and its turn.
 struct Placed {
-    /// The layout its page became, and how many its QGIS layout became.
+    /// The layout its page became, its page's place among the QGIS layout's (0 for the first),
+    /// and how many pages that has.
     page: usize,
+    number: usize,
     pages: usize,
     /// The resolution a size in pixels is read at.
     dpi: f64,
@@ -269,7 +312,7 @@ impl Placed {
 
 /// Where `item` is drawn: QGIS saves the place of its reference point (`referencePoint`, its top
 /// left by default) after its turn (`itemRotation`, about its centre), in its layout's units.
-fn placed(item: Node, pages: &[Slot], dpi: f64, tally: &mut Tally) -> Option<Placed> {
+fn placed(item: Node, pages: &Pages, dpi: f64, tally: &mut Tally) -> Option<Placed> {
     let read = |k: &str| item.attribute(k).and_then(|v| pair(v, dpi));
     let (Some((px, py)), Some((w, h))) = (read("position"), read("size")) else {
         tally.unplaced += 1;
@@ -288,16 +331,22 @@ fn placed(item: Node, pages: &[Slot], dpi: f64, tally: &mut Tally) -> Option<Pla
         return None;
     }
     // The page its centre is on: the last one starting above it.
-    let slot = pages.iter().rposition(|p| p.top.is_some_and(|t| t <= cy + 1e-6)).unwrap_or(0);
-    let Some((page, top)) = pages.get(slot).and_then(|s| Some((s.layout?, s.page.as_ref()?.top))) else {
+    let Some((number, page, top)) = pages.at(cy).and_then(|(i, s)| Some((i, s.layout?, s.page.as_ref()?.top))) else {
         tally.off_pages += 1;
         return None;
     };
-    let count = pages.iter().filter(|s| s.layout.is_some()).count();
-    Some(Placed { page, pages: count, dpi, x, y: y - top, w: w.max(0.0), h: h.max(0.0), turn })
+    Some(Placed { page, number, pages: pages.total, dpi, x, y: y - top, w: w.max(0.0), h: h.max(0.0), turn })
 }
 
-fn read_item(item: Node, pages: &[Slot], layouts: &mut [ProjectLayout], multiframes: &[Node], dir: &str, dpi: f64, tally: &mut Tally) {
+fn read_item(
+    item: Node,
+    pages: &Pages,
+    layouts: &mut [ProjectLayout],
+    multiframes: &std::collections::HashMap<&str, &str>,
+    dir: &str,
+    dpi: f64,
+    tally: &mut Tally,
+) {
     let kind = item.attribute("type").unwrap_or_default();
     match kind {
         PAGE => return,
@@ -319,7 +368,7 @@ fn read_item(item: Node, pages: &[Slot], layouts: &mut [ProjectLayout], multifra
         }
         FRAME => {
             let of = item.attribute("multiFrame").unwrap_or_default();
-            match multiframes.iter().find(|m| m.attribute("uuid") == Some(of)).and_then(|m| m.attribute("type")) {
+            match multiframes.get(of).copied() {
                 Some(HTML) => tally.html += 1,
                 Some(ATTRIBUTE_TABLE) => tally.tables += 1,
                 _ => tally.other += 1,
@@ -344,7 +393,7 @@ fn read_item(item: Node, pages: &[Slot], layouts: &mut [ProjectLayout], multifra
         return;
     };
     if target.layout.elements.len() >= MAX_ELEMENTS {
-        tally.over += 1;
+        tally.over += elements_needed(item, kind);
         return;
     }
     let opacity = num(item, "opacity").unwrap_or(1.0).clamp(0.0, 1.0);
@@ -360,7 +409,9 @@ fn read_item(item: Node, pages: &[Slot], layouts: &mut [ProjectLayout], multifra
     let exported = item.attribute("excludeFromExports") != Some("1");
     let fade = |c: Rgba| c.with_alpha((f64::from(c.a()) * opacity).round() as u8);
     let first = target.layout.elements.len();
-    let id = item.attribute("id").map(str::trim).filter(|i| !i.is_empty()).map(|i| i.chars().take(100).collect::<String>());
+    let given = item.attribute("id").map(str::trim).filter(|i| !i.is_empty());
+    let id_cut = given.is_some_and(|i| i.chars().nth(MAX_ELEMENT_NAME).is_some());
+    let id = given.map(|i| i.chars().take(MAX_ELEMENT_NAME).collect::<String>());
     match kind {
         MAP => map_item(item, &place, id, target, tally),
         LABEL => label_item(item, &place, id, fade, target, tally),
@@ -370,6 +421,7 @@ fn read_item(item: Node, pages: &[Slot], layouts: &mut [ProjectLayout], multifra
     }
     // Counted for what came in.
     let added = target.layout.elements.len() > first;
+    tally.cut_names += usize::from(added && id_cut);
     tally.translucent += usize::from(added && opacity < 1.0 && matches!(kind, MAP | PICTURE));
     tally.not_exported += usize::from(added && shown && !exported);
     // A hidden item, and one QGIS leaves out of its exports, is kept hidden.
@@ -377,6 +429,22 @@ fn read_item(item: Node, pages: &[Slot], layouts: &mut [ProjectLayout], multifra
     for e in target.layout.elements.iter_mut().skip(first) {
         e.visible = shown && exported;
         e.locked = locked;
+    }
+}
+
+/// The elements `item` comes in as (a line one an edge, a label with a background two), counted
+/// when a full layout leaves it out.
+fn elements_needed(item: Node, kind: &str) -> usize {
+    let nodes = || child(item, "nodes").map_or(0, |n| n.children().filter(|c| c.has_tag_name("node")).count().min(MAX_NODES));
+    match kind {
+        POLYLINE => nodes().saturating_sub(1).max(1),
+        POLYGON => nodes().max(1),
+        SHAPE if item.attribute("shapeType") == Some("2") => 3,
+        LABEL => {
+            let boxed = item.attribute("background") == Some("true") || item.attribute("frame") == Some("true");
+            1 + usize::from(boxed && num(item, "itemRotation").is_none_or(|r| r.rem_euclid(360.0) == 0.0))
+        }
+        _ => 1,
     }
 }
 
@@ -476,7 +544,7 @@ fn label_item(item: Node, place: &Placed, id: Option<String>, fade: impl Fn(Rgba
     let html = item.attribute("htmlState") == Some("1");
     tally.html_labels += usize::from(html);
     let plain = if html { annotation::plain(raw) } else { raw.to_string() };
-    let text = tokens(&plain, tally, (place.page, place.pages));
+    let text = tokens(&plain, tally, (place.number, place.pages));
     tally.cut_texts += usize::from(text.chars().nth(MAX_TEXT).is_some());
     let text: String = text.chars().take(MAX_TEXT).collect();
     let style = child(item, "text-style");
@@ -545,6 +613,12 @@ fn label_item(item: Node, place: &Placed, id: Option<String>, fade: impl Fn(Rgba
     let (mx, my) = (mx.min(place.w / 2.0), my.min(place.h / 2.0));
     let name = name_or(id, "Text");
     let turned = place.turn.rem_euclid(360.0) != 0.0;
+    // Both or neither: the text with the rectangle under it.
+    let needs = 1 + usize::from(backdrop.is_some() && !turned);
+    if target.layout.elements.len() + needs > MAX_ELEMENTS {
+        tally.over += needs;
+        return;
+    }
     if let Some(b) = backdrop.filter(|_| !turned) {
         let kind = ElementKind::Rectangle { fill: b.fill, outline: b.outline, width: b.width, radius: 0.0, dash: None };
         target.layout.add(format!("{name} background"), (place.x, place.y, place.w, place.h), kind);
@@ -585,7 +659,12 @@ pub(super) fn tokens(text: &str, tally: &mut Tally, (page, pages): (usize, usize
                 tally.project_title += 1;
                 Some("{map}")
             }
-            e if e == "now()" || e == "to_date(now())" || e.starts_with("format_date(now()") => Some("{date}"),
+            "now()" | "to_date(now())" => Some("{date}"),
+            // A date in a format of its own (the whole expression): RustGIS's date, noted.
+            e if e.strip_prefix("format_date(now(),'").and_then(|f| f.strip_suffix("')")).is_some_and(|f| !f.contains('\'')) => {
+                tally.date_formats += 1;
+                Some("{date}")
+            }
             _ => None,
         };
         match token {
@@ -762,7 +841,8 @@ fn edges(
     let segments = points.len().saturating_sub(1);
     for (i, pair) in points.windows(2).enumerate() {
         if target.layout.elements.len() >= MAX_ELEMENTS {
-            tally.over += 1;
+            // This edge and those after it.
+            tally.over += segments - i;
             return;
         }
         let [(u0, v0), (u1, v1)] = pair else { continue };
@@ -795,6 +875,8 @@ fn edges(
         let thick = (width / crate::layout::PT_PER_MM).max(crate::layout::MIN_ELEMENT_MM);
         let (bx, bw) = if upright { (x0 - thick / 2.0, thick) } else { (x0.min(x1), dx.abs()) };
         let (by, bh) = if flat { (y0 - thick / 2.0, thick) } else { (y0.min(y1), dy.abs()) };
+        // A hairline (width 0) is drawn thinnest, as QGIS draws one a pixel wide.
+        let width = width.max(0.1);
         target.layout.add(name.clone(), (bx, by, bw, bh), ElementKind::Line { color, width, dir, head, dash });
     }
 }
@@ -816,7 +898,7 @@ impl Tally {
             (self.unplaced, "items whose place or shape doesn't read"),
             (self.pages_left, &format!("pages past the first {MAX_PAGES} of a layout, or whose size doesn't read")),
             (self.off_pages, "items on those pages"),
-            (self.over, &format!("items past the {MAX_ELEMENTS} a layout keeps")),
+            (self.over, &format!("elements past the {MAX_ELEMENTS} a layout keeps")),
         ];
         for (n, what) in skipped {
             if n > 0 {
@@ -855,6 +937,11 @@ impl Tally {
             ),
             (self.cut_lines, &format!("lines and polygons of more than {MAX_NODES} vertices, cut there (a polygon left open)")),
             (self.cut_texts, &format!("labels longer than {MAX_TEXT} characters, cut there")),
+            (
+                self.cut_names,
+                &format!("layout names longer than {MAX_LAYOUT_NAME} characters and item ids longer than {MAX_ELEMENT_NAME}, cut there"),
+            ),
+            (self.date_formats, "dates in a format of their own, in RustGIS's"),
         ];
         for (n, what) in approximated {
             if n > 0 {
@@ -862,9 +949,7 @@ impl Tally {
             }
         }
         // What their symbols and sizes noted, as theirs.
-        for n in &self.notes.notes {
-            report.note("print layouts", n.kind, n.text.clone());
-        }
+        report.merge_as("print layouts", &self.notes);
         if self.unread_texts > 0 {
             report.skipped("", format!("its print layouts' labels' {} ({})", self.unread_text.join(", "), self.unread_texts));
         }

@@ -31,6 +31,12 @@ fn a_qgis_projects_layouts_come_in_showing_its_map() {
     let answer = s.run("project.importQgis", &sheets()).unwrap();
     assert_eq!(answer["layouts"], json!(["Sheet A4", "Sheet A4 (page 2)", "Sheet Letter"]));
     assert_eq!(s.project.layouts.len(), layouts + 3);
+    // Within a layout's limits as read: nothing brought within them.
+    let notes = answer["notes"].as_array().unwrap();
+    assert!(
+        !notes.iter().any(|n| n["text"].as_str().is_some_and(|t| t.contains("brought within") || t.contains("past what a layout holds"))),
+        "{notes:?}"
+    );
     let (map, center, scale, bearing) = frame(&s, "Sheet A4");
     assert_eq!(map, "Sheets");
     // The item shows 1,700 m of LV95 across 200 mm: 1:8,500, centred on its extent's centre.
@@ -117,4 +123,25 @@ fn an_import_landing_on_a_full_project_answers_no_layouts() {
     assert!(answer.get("layouts").is_none(), "{answer}");
     assert_eq!(s.project.layouts.len(), crate::project::MAX_LAYOUTS);
     assert!(s.notices_since(mark).iter().any(|n| n.text.contains("3 of the QGIS project's print layouts left out")));
+    // In the answer's notes too.
+    let notes = answer["notes"].as_array().unwrap();
+    assert!(
+        notes.iter().any(|n| n["text"].as_str().is_some_and(|t| t.contains("print layouts past the 200 a project holds (3)"))),
+        "{notes:?}"
+    );
+}
+
+/// What a layout keeps changes an imported one (a page smaller than 20 mm): said.
+#[test]
+fn an_imported_layout_brought_within_limits_is_said() {
+    let text = r#"<qgis><title>T</title><Layouts><Layout name="Tiny"><PageCollection><LayoutItem type="65638" position="0,0,mm" size="10,10,mm"/></PageCollection></Layout></Layouts></qgis>"#;
+    let mut s = Session::new(Project::default());
+    let answer = s.run("project.importQgis", &json!({"text": text})).unwrap();
+    let l = s.project.layouts.iter().find(|l| l.name == "Tiny").unwrap();
+    assert!((l.width - 20.0).abs() < 1e-9);
+    let notes = answer["notes"].as_array().unwrap();
+    assert!(
+        notes.iter().any(|n| n["text"].as_str().is_some_and(|t| t.contains("pages or papers brought within what a layout takes"))),
+        "{notes:?}"
+    );
 }

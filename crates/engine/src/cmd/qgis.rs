@@ -1278,6 +1278,7 @@ fn add_layouts(s: &mut Session, project: &qgis::Project, dir: Option<&str>, pict
     }
     let map = s.map().name.clone();
     let (mut unplaced, mut over, mut too_many, mut unread) = (0usize, 0usize, 0usize, 0usize);
+    let mut repairs = rustgis_map::layout::LayoutRepairs::default();
     let mut first_error: Option<String> = None;
     let mut transformers: std::collections::HashMap<String, Option<rustgis_data::raster::crs::Transformer>> =
         std::collections::HashMap::new();
@@ -1335,7 +1336,12 @@ fn add_layouts(s: &mut Session, project: &qgis::Project, dir: Option<&str>, pict
             }
         }
         layout.name = super::numbered(&read.layout.name, |n| s.project.layouts.iter().any(|l| l.name.eq_ignore_ascii_case(n)));
-        layout.clamp();
+        // Within what a layout keeps (its page, its elements' sizes and texts): what changed is said.
+        let r = layout.clamp();
+        repairs.elements_adjusted += r.elements_adjusted;
+        repairs.elements_cut += r.elements_cut;
+        repairs.elements_removed += r.elements_removed;
+        repairs.page_adjusted += r.page_adjusted;
         names.push(layout.name.clone());
         s.project.layouts.push(layout);
     }
@@ -1356,6 +1362,19 @@ fn add_layouts(s: &mut Session, project: &qgis::Project, dir: Option<&str>, pict
     }
     if too_many > 0 {
         report.skipped("", format!("its print layouts past the {} a project holds ({too_many})", crate::project::MAX_LAYOUTS));
+    }
+    let brought = [
+        (repairs.page_adjusted, "pages or papers brought within what a layout takes (20 mm to 5 m a side, an opaque paper)"),
+        (repairs.elements_adjusted, "elements whose sizes or settings were brought within a layout's limits"),
+        (repairs.elements_cut, "elements whose names or texts were cut to a layout's limits"),
+    ];
+    for (n, what) in brought {
+        if n > 0 {
+            report.approximated("", format!("its print layouts' {what} ({n})"));
+        }
+    }
+    if repairs.elements_removed > 0 {
+        report.skipped("", format!("its print layouts' elements past what a layout holds ({})", repairs.elements_removed));
     }
     names
 }
@@ -1407,7 +1426,11 @@ fn layout_picture(pictures: &mut Pictures, picture: &str, dir: Option<&str>) -> 
                     super::graphics::picture(&json!({"path": path}))
                 }
             };
-            pictures.read.insert(picture.to_string(), read.clone());
+            // Only a failure is kept for the next use: an image read is held by its element, and
+            // read again for another (a second copy here would outlive the import's budget).
+            if read.is_err() {
+                pictures.read.insert(picture.to_string(), read.clone());
+            }
             read
         }
     };
@@ -2617,10 +2640,15 @@ fn land_import(s: &mut Session, ahead: ImportAhead) -> CmdResult {
         s.project.layouts.push(layout);
     }
     if too_many > 0 {
-        s.notify(
-            format!("{too_many} of the QGIS project's print layouts left out: a project holds at most {}", crate::project::MAX_LAYOUTS),
-            true,
-        );
+        let said =
+            format!("{too_many} of the QGIS project's print layouts left out: a project holds at most {}", crate::project::MAX_LAYOUTS);
+        s.notify(said, true);
+        // In the answer's notes too, as the import's own are.
+        let mut left = Report::default();
+        left.skipped("", format!("its print layouts past the {} a project holds ({too_many})", crate::project::MAX_LAYOUTS));
+        if let Some(notes) = answer.get_mut("notes").and_then(Value::as_array_mut) {
+            notes.extend(left.notes.iter().map(note_json));
+        }
     }
     // The copy's names, or none where none came in here.
     if layouts.is_empty() {
@@ -2711,6 +2739,23 @@ fn import_style(s: &mut Session, p: &Value) -> CmdResult {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A layout picture read is held by its element, not kept again for the import: each use
+    /// reads and counts its own; a failure is kept, not read again.
+    #[test]
+    fn layout_pictures_keep_no_second_copy() {
+        let png = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../map/testdata/qgis/generated/data/picture.png");
+        let png = png.display().to_string();
+        let mut pictures = Pictures::default();
+        let first = layout_picture(&mut pictures, &png, None).unwrap().unwrap();
+        assert!(pictures.read.is_empty());
+        assert_eq!(pictures.bytes, first.len());
+        layout_picture(&mut pictures, &png, None).unwrap().unwrap();
+        assert_eq!(pictures.bytes, 2 * first.len());
+        let missing = "/no/such/picture.png";
+        assert!(layout_picture(&mut pictures, missing, None).unwrap().is_err());
+        assert!(pictures.read.get(missing).is_some_and(Result::is_err));
+    }
 
     #[test]
     fn add_annotations_refuses_unsafe_picture_paths_defensively() {

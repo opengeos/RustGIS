@@ -141,6 +141,17 @@ impl Report {
         self.note_coded(layer, kind, None, text.into());
     }
 
+    /// Takes `other`'s notes as notes about `layer`, each with its count and loss code.
+    pub(crate) fn merge_as(&mut self, layer: &str, other: &Report) {
+        for n in &other.notes {
+            self.note_coded(layer, n.kind, n.loss, n.text.clone());
+            let key: NoteKey = (layer.to_string(), n.kind, n.loss, n.text.clone());
+            if let Some(m) = self.index.get(&key).and_then(|&i| self.notes.get_mut(i)) {
+                m.count = m.count.saturating_add(n.count.saturating_sub(1));
+            }
+        }
+    }
+
     fn note_coded(&mut self, layer: &str, kind: NoteKind, loss: Option<LossCode>, text: String) {
         let key: NoteKey = (layer.to_string(), kind, loss, text);
         if let Some(n) = self.index.get(&key).and_then(|&i| self.notes.get_mut(i)) {

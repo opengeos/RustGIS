@@ -244,7 +244,7 @@ fn hostile_layouts_are_bounded() {
     let mut report = Report::default();
     let p = read(&qgs, &mut report);
     assert!(p.layouts.iter().all(|l| l.layout.elements.len() <= layout::MAX_ELEMENTS));
-    assert!(said(&report, "items past the 500 a layout keeps"), "{:?}", report.notes);
+    assert!(said(&report, "elements past the 500 a layout keeps"), "{:?}", report.notes);
     assert!(said(&report, "items whose place or shape doesn't read (3)"), "{:?}", report.notes);
     assert!(said(&report, "items of other kinds (1: types 99999)"), "{:?}", report.notes);
 }
@@ -255,7 +255,7 @@ fn hostile_layouts_are_bounded() {
 /// nothing else.
 #[test]
 fn what_a_layout_cuts_is_said() {
-    let long = "x".repeat(10_001);
+    let long = "x".repeat(6_000);
     let nodes: String = (0..201).map(|i| format!(r#"<node x="{}" y="{}"/>"#, i % 7, i % 5)).collect();
     let mut pages = String::new();
     for i in 0..52 {
@@ -278,11 +278,11 @@ fn what_a_layout_cuts_is_said() {
     let p = read(&qgs, &mut report);
     assert_eq!(p.layouts.len(), 50);
     let first = &p.layouts[0];
-    assert!(first.layout.elements.iter().any(|e| matches!(&e.kind, ElementKind::Text { text, .. } if text.chars().count() == 10_000)));
+    assert!(first.layout.elements.iter().any(|e| matches!(&e.kind, ElementKind::Text { text, .. } if text.chars().count() == 5_000)));
     let lines = first.layout.elements.iter().filter(|e| matches!(e.kind, ElementKind::Line { .. })).count();
     assert_eq!(lines, 199, "200 vertices kept, the polygon left open");
     for part in [
-        "labels longer than 10000 characters, cut there (1)",
+        "labels longer than 5000 characters, cut there (1)",
         "lines and polygons of more than 200 vertices, cut there (a polygon left open) (1)",
         "pages past the first 50 of a layout, or whose size doesn't read (2)",
         "items on those pages (1)",
@@ -316,4 +316,106 @@ fn a_labels_background_fills_its_box() {
     let back_at = l.elements.iter().position(|e| e.id == back.id).unwrap();
     let text_at = l.elements.iter().position(|e| e.id == text.id).unwrap();
     assert!(back_at < text_at, "under it");
+}
+
+/// The page count a label prints is the QGIS layout's, though the pages past those read are left
+/// out; names and ids too long are cut and said; page entries past those looked at are said.
+#[test]
+fn page_counts_and_names_are_kept_or_said() {
+    let mut pages = String::new();
+    for i in 0..52 {
+        pages.push_str(&format!(r#"<LayoutItem type="65638" position="0,{},mm" size="210,297,mm"/>"#, i * 307));
+    }
+    let long = "N".repeat(201);
+    let id = "i".repeat(101);
+    let qgs = format!(
+        r#"<qgis><Layouts><Layout name="{long}"><PageCollection>{pages}</PageCollection>
+        <LayoutItem type="65641" id="{id}" labelText="[% @layout_page %] of [% @layout_numpages %]" position="1,1,mm" size="50,10,mm"/>
+        </Layout></Layouts></qgis>"#
+    );
+    let mut report = Report::default();
+    let p = read(&qgs, &mut report);
+    assert!(text_of(&p.layouts[0], "1 of 52").name.chars().count() == 100);
+    assert_eq!(p.layouts[0].layout.name.chars().count(), 200);
+    assert!(said(&report, "layout names longer than 200 characters and item ids longer than 100, cut there (2)"), "{:?}", report.notes);
+    let mut many = String::new();
+    for _ in 0..10_001 {
+        many.push_str(r#"<LayoutItem type="65638" position="0,0,mm" size="210,297,mm"/>"#);
+    }
+    let mut report = Report::default();
+    read(&format!(r#"<qgis><Layouts><Layout name="M"><PageCollection>{many}</PageCollection></Layout></Layouts></qgis>"#), &mut report);
+    assert!(said(&report, "pages past the first 50 of a layout, or whose size doesn't read (9951)"), "{:?}", report.notes);
+}
+
+/// A label that would come in as a rectangle under its text takes both or neither when the
+/// layout is nearly full; a line cut off there counts the edges it loses.
+#[test]
+fn a_full_layout_counts_what_it_leaves_out() {
+    let mut items = String::new();
+    for i in 0..499 {
+        items.push_str(&format!(r#"<LayoutItem type="65641" labelText="L{i}" zValue="1" position="1,1,mm" size="5,5,mm"/>"#));
+    }
+    items.push_str(r#"<LayoutItem type="65641" labelText="Boxed" zValue="2" background="true" position="1,1,mm" size="5,5,mm"><BackgroundColor red="255" green="0" blue="0" alpha="255"/></LayoutItem>"#);
+    let qgs = format!(r#"<qgis><Layouts><Layout name="F">{items}</Layout></Layouts></qgis>"#);
+    let mut report = Report::default();
+    let p = read(&qgs, &mut report);
+    let l = &p.layouts[0].layout;
+    assert_eq!(l.elements.len(), 499);
+    assert!(l.elements.iter().all(|e| !matches!(e.kind, ElementKind::Rectangle { .. })), "no background without its text");
+    assert!(said(&report, "elements past the 500 a layout keeps (2)"), "{:?}", report.notes);
+    let mut items = String::new();
+    for i in 0..495 {
+        items.push_str(&format!(r#"<LayoutItem type="65641" labelText="L{i}" zValue="1" position="1,1,mm" size="5,5,mm"/>"#));
+    }
+    let nodes: String = (0..11).map(|i| format!(r#"<node x="{}" y="{}"/>"#, i, i % 2)).collect();
+    items.push_str(&format!(r#"<LayoutItem type="65645" zValue="2" position="1,1,mm" size="10,1,mm"><nodes>{nodes}</nodes></LayoutItem>"#));
+    let mut report = Report::default();
+    read(&format!(r#"<qgis><Layouts><Layout name="F">{items}</Layout></Layouts></qgis>"#), &mut report);
+    assert!(said(&report, "elements past the 500 a layout keeps (5)"), "{:?}", report.notes);
+    // A line arriving at a full layout counts its edges.
+    let nodes: String = (0..11).map(|i| format!(r#"<node x="{}" y="{}"/>"#, i, i % 2)).collect();
+    let mut items = String::new();
+    for i in 0..500 {
+        items.push_str(&format!(r#"<LayoutItem type="65641" labelText="L{i}" zValue="1" position="1,1,mm" size="5,5,mm"/>"#));
+    }
+    items.push_str(&format!(r#"<LayoutItem type="65645" zValue="2" position="1,1,mm" size="10,1,mm"><nodes>{nodes}</nodes></LayoutItem>"#));
+    let mut report = Report::default();
+    read(&format!(r#"<qgis><Layouts><Layout name="F">{items}</Layout></Layouts></qgis>"#), &mut report);
+    assert!(said(&report, "elements past the 500 a layout keeps (10)"), "{:?}", report.notes);
+}
+
+/// A page left out still counts in the page numbers labels print: the third page is page 3.
+#[test]
+fn a_page_number_is_the_qgis_pages() {
+    let qgs = r#"<qgis><Layouts><Layout name="P"><PageCollection>
+        <LayoutItem type="65638" position="0,0,mm" size="210,297,mm"/>
+        <LayoutItem type="65638" position="0,307,mm" size="0,0,mm"/>
+        <LayoutItem type="65638" position="0,614,mm" size="210,297,mm"/></PageCollection>
+        <LayoutItem type="65641" labelText="[% @layout_page %] of [% @layout_numpages %]" position="1,620,mm" size="50,10,mm"/>
+        </Layout></Layouts></qgis>"#;
+    let mut report = Report::default();
+    let p = read(qgs, &mut report);
+    assert_eq!(p.layouts.len(), 2);
+    text_of(&p.layouts[1], "3 of 3");
+}
+
+/// What reading the items' symbols notes is said once a kind, with how many items said it.
+#[test]
+fn symbol_notes_keep_their_count() {
+    let shape = r#"<LayoutItem type="65643" shapeType="1" position="1,1,mm" size="10,10,mm"><symbol type="fill" name=""><layer class="GeometryGenerator"/></symbol></LayoutItem>"#;
+    let qgs = format!(r#"<qgis><Layouts><Layout name="S">{shape}{shape}</Layout></Layouts></qgis>"#);
+    let mut report = Report::default();
+    read(&qgs, &mut report);
+    let notes: Vec<_> = report.notes.iter().filter(|n| n.layer == "print layouts").collect();
+    assert!(!notes.is_empty() && notes.iter().all(|n| n.count == 2), "{:?}", report.notes);
+}
+
+/// A date in a format of its own is RustGIS's date, said; a date joined to more is kept.
+#[test]
+fn only_a_whole_date_expression_becomes_the_date() {
+    let mut tally = layout::Tally::default();
+    assert_eq!(layout::tokens("[% format_date(now(), 'dd.MM.yyyy') %]", &mut tally, (0, 1)), "{date}");
+    let kept = "[% format_date(now(),'yyyy') || ' report' %]";
+    assert_eq!(layout::tokens(kept, &mut tally, (0, 1)), kept);
+    assert_eq!(tally.expressions, 1);
 }
