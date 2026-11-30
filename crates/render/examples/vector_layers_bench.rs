@@ -182,7 +182,7 @@ fn main() {
     }
     let back: Vec<Camera> = zoom.iter().rev().skip(1).copied().collect();
     zoom.extend(back);
-    let pitch: f64 = std::env::var("BENCH_PITCH").ok().and_then(|p| p.parse().ok()).unwrap_or(60.0);
+    let pitch: f64 = std::env::var("BENCH_PITCH").ok().and_then(|p| p.parse().ok()).filter(|p: &f64| p.is_finite()).unwrap_or(60.0);
     let tilt: Vec<Camera> = pan(10.0).into_iter().map(|c| Camera { pitch, ..c }).collect();
     let sequences: [(&str, Vec<Camera>); 5] = [
         ("whole", (0..4).map(|_| camera(centre, whole)).collect()),

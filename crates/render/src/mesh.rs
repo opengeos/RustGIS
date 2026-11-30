@@ -507,6 +507,11 @@ fn ground_reach(layer: &Layer, tiling: &Tiling<'_>, side: f64, wireframe: bool, 
     }
     // A line's stroke at that width reaches as far as any line's or polygon's (`stroke_reach`).
     let width = layer.renderer.widest_stroke(layer.geometry_type()).max(if wireframe { 1.0 } else { 0.0 });
+    // An infinite width (an unused class, say) bounds nothing: `stroke_reach` gives it no reach,
+    // which would leave out what a finite stroke reaches.
+    if !(width * ppp).is_finite() {
+        return None;
+    }
     let widest = Symbol { stroke_width: width, stroke: Rgba::rgb(0, 0, 0), ..Symbol::default_for(rustgis_data::GeometryType::Polyline, 0) };
     let reach = tiling.widened(stroke_reach(&Geometry::Line(Vec::new()), &widest, false, ppp, map_per_px));
     (reach.is_finite() && reach < side).then_some(reach)

@@ -29,7 +29,9 @@ pub const MIN_SAVING: f64 = 0.25;
 /// How many levels a layer keeps: as many as a tilted view has bands
 /// ([`crate::camera::MAX_TILT_BANDS`]), each drawn at the level of its own scale, so the bands of
 /// one view don't push each other's copies out and thin the layer again every frame. The copies
-/// stay within [`CACHE_BYTES`], and a far band's are small.
+/// stay within [`CACHE_BYTES`], and a far band's are small. It also bounds, for every layer, a
+/// streamed source's thinning decisions and the levels found not worth a copy: each as small as
+/// a level's key.
 pub const LEVELS_KEPT: usize = crate::camera::MAX_TILT_BANDS;
 
 /// Additional geometry retained for display levels per layer, excluding original/projected data.

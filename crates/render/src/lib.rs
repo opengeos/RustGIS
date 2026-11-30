@@ -444,8 +444,9 @@ pub const GPU_CULL_MARGIN: f64 = 0.5;
 /// to about that takes the tile again rather than make it. Less than a flat view's
 /// [`GPU_CULL_MARGIN`]: at a steep pitch much of a band's tiles lie off its ground, and what an
 /// edge tile holds past it is meshed for nothing. An eighth was quickest at 60–85° on the
-/// benchmark's sheet, its pans a quarter of the view a frame.
-const BAND_EDGE_MARGIN: f64 = 0.125;
+/// benchmark's sheet, its pans a quarter of the view a frame. A kept tilted scene is panned
+/// only within it in the desktop app (`SceneBuffers::fits`), as what lies past it is left out.
+pub const BAND_EDGE_MARGIN: f64 = 0.125;
 
 /// The map extent a frame drawn for `view` holds features for: the view grown by `margin`
 /// ([`CULL_MARGIN`], or [`GPU_CULL_MARGIN`] for GPU meshes) on every side.

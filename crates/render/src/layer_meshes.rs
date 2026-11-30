@@ -519,26 +519,31 @@ mod tests {
 
     /// Whether `scene` draws all `afresh` draws, mesh by mesh in the same place: a tilted view's
     /// band tile taken again may hold features past its ground too, which its depth clipping
-    /// leaves out, so each of `afresh`'s meshes need only be within `scene`'s there.
+    /// leaves out, so each of `afresh`'s meshes' triangles (by their vertices' values) need only
+    /// be among `scene`'s there.
     fn draws_all_of(scene: &GpuScene, afresh: &GpuScene) -> bool {
         type Key = ([u64; 2], Option<[u32; 4]>);
-        let placed = |s: &GpuScene| -> Vec<(Key, std::collections::HashSet<[u32; 4]>)> {
+        type Triangle = [[u32; 4]; 3];
+        let placed = |s: &GpuScene| -> Vec<(Key, std::collections::HashSet<Triangle>)> {
             s.cmds
                 .iter()
                 .filter_map(|c| match c {
-                    DrawCmd::Mesh { origin, square, vertices, .. } => Some((
-                        (origin.map(f64::to_bits), square.map(|q| q.map(f32::to_bits))),
-                        vertices
-                            .iter()
-                            .map(|v| [v.position[0].to_bits(), v.position[1].to_bits(), v.color[0].to_bits(), v.stroke_px.to_bits()])
-                            .collect(),
-                    )),
+                    DrawCmd::Mesh { origin, square, vertices, indices, .. } => {
+                        let at = |i: u32| {
+                            let v = &vertices[i as usize];
+                            [v.position[0].to_bits(), v.position[1].to_bits(), v.color[0].to_bits(), v.stroke_px.to_bits()]
+                        };
+                        Some((
+                            (origin.map(f64::to_bits), square.map(|q| q.map(f32::to_bits))),
+                            indices.chunks_exact(3).map(|t| [at(t[0]), at(t[1]), at(t[2])]).collect(),
+                        ))
+                    }
                     _ => None,
                 })
                 .collect()
         };
         let (have, want) = (placed(scene), placed(afresh));
-        let keys = |m: &[(Key, std::collections::HashSet<[u32; 4]>)]| m.iter().map(|(k, _)| *k).collect::<std::collections::BTreeSet<_>>();
+        let keys = |m: &[(Key, std::collections::HashSet<Triangle>)]| m.iter().map(|(k, _)| *k).collect::<std::collections::BTreeSet<_>>();
         keys(&have) == keys(&want) && want.iter().all(|(k, w)| have.iter().any(|(h, v)| h == k && w.is_subset(v)))
     }
 

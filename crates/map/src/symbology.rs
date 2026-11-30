@@ -4012,6 +4012,7 @@ mod tests {
             class_fills: BTreeMap::new(),
             other_fills: Vec::new(),
             expression: None,
+            keep_order: false,
         };
         assert_eq!(unique(0.5).widest_stroke(GeometryType::Polyline), 3.0);
         assert_eq!(unique(6.0).widest_stroke(GeometryType::Polyline), 6.0, "the stroke of no class");
