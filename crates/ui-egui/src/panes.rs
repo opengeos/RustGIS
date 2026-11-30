@@ -7780,7 +7780,7 @@ fn raster_symbology(app: &mut RustGisApp, ui: &mut Ui, l: &Layer, t: &Tokens) {
                     // Kept across a drag until it is let go (#607).
                     let drag = Dragged::lend(ui, egui::Id::unique(("relief_drag", l.id, which)), &mut x);
                     let r = ui
-                        .add(egui::DragValue::new(&mut x).update_while_editing(false).range(range).speed(speed).max_decimals(3))
+                        .add(egui::DragValue::new(&mut x).update_while_editing(false).range(range.clone()).speed(speed).max_decimals(3))
                         .labelled_by(input_label.id);
                     let r = match which {
                         3 => r.on_hover_text(tl!("How dark the shadows the terrain casts are, from 0 (none) to 1, for the sun set above")),
@@ -7809,7 +7809,11 @@ fn raster_symbology(app: &mut RustGisApp, ui: &mut Ui, l: &Layer, t: &Tokens) {
                         )),
                         _ => r,
                     };
-                    if drag.settled(ui, &r, &mut x) && x != v {
+                    let settled = drag.settled(ui, &r, &mut x);
+                    // egui adds an arrow key's step after it clamps to the range: kept in it here,
+                    // so a step past an end sends the end, not a value the command refuses.
+                    let x = x.clamp(*range.start(), *range.end());
+                    if settled && x != v {
                         let (a, b, c, d) = match which {
                             0 => (x, alt, zf, sh),
                             1 => (az, x, zf, sh),
@@ -10809,6 +10813,23 @@ pub(crate) mod tests {
         assert_eq!(generalize(&h), rustgis_engine::map::raster::GENERALIZE_MAX, "no further than the command takes");
         set(&mut h, 0.0);
         assert_eq!(generalize(&h), 0.0);
+        // A step of the arrow keys stays in the range: egui clamps before it adds the step (and
+        // rounds to it), so 0.2 less a metre would ask for -1, which the command refuses.
+        let step = |h: &mut egui_kittest::Harness<'_, RustGisApp>, action: Action| {
+            let (node, tree) = h.get_by_role_and_label(Role::SpinButton, "Generalise").accesskit_node().locate();
+            h.event(egui::Event::AccessKitActionRequest(ActionRequest { action, target_tree: tree, target_node: node, data: None }));
+            h.run_steps(3);
+        };
+        for (from, action, to) in [
+            (0.2, Action::Decrement, 0.0),
+            (rustgis_engine::map::raster::GENERALIZE_MAX - 0.4, Action::Increment, rustgis_engine::map::raster::GENERALIZE_MAX),
+        ] {
+            set(&mut h, from);
+            assert_eq!(generalize(&h), from);
+            step(&mut h, action);
+            assert_eq!(generalize(&h), to, "{action:?} from {from}");
+        }
+        set(&mut h, 0.0);
         // Flat ground's detail turned on shows its size right below it, then Generalise.
         set_field(&mut h, "Flat-area detail", 0.5);
         let top = |h: &egui_kittest::Harness<'_, RustGisApp>, label: &str| h.get_by_role_and_label(Role::SpinButton, label).rect().min.y;
