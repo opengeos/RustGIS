@@ -1113,12 +1113,13 @@ impl RasterLayer {
                     let work = Arc::new(LightWork::default());
                     work.on_landing(landed);
                     // The smoothed heights of a grid of the same pixels, band, mask and size worked
-                    // out or read now, or new ones.
+                    // out or read now, planned for as many traces or more, or new ones.
                     let shares = |j: &LightJob| {
                         Weak::ptr_eq(&j.pixels, &pixels)
                             && j.key.band == key.band
                             && j.key.mask == key.mask
                             && j.key.generalize == key.generalize
+                            && j.planned_for >= together
                     };
                     let smoothing = (key.generalize > 0.0)
                         .then(|| jobs.iter().filter(|j| shares(j)).find_map(|j| j.smoothing.upgrade()).unwrap_or_default());
@@ -1208,8 +1209,25 @@ struct LightWork {
     landings: Mutex<Vec<Box<dyn FnOnce() + Send>>>,
 }
 
-/// A generalised relief's smoothed heights, worked out once for the light grids that read them.
-type SharedSmoothing = std::sync::OnceLock<Result<Arc<Raster>, crate::shadow::Unlit>>;
+/// A generalised relief's smoothed heights, worked out once for the light grids that read them:
+/// held while they are worked out, so a grid that reads them meanwhile waits for them.
+type SharedSmoothing = Mutex<Option<Arc<Raster>>>;
+
+/// The smoothed heights `cell` holds, or those `smooth` works out, then kept there. Only heights are
+/// kept: a smoothing stopped with the grid that started it, or refused for that grid's plan, is
+/// worked out again by the next grid that reads `cell`, under its own stop and plan.
+fn shared_smoothed(
+    cell: &SharedSmoothing,
+    smooth: impl FnOnce() -> Result<Raster, crate::shadow::Unlit>,
+) -> Result<Arc<Raster>, crate::shadow::Unlit> {
+    let mut kept = cell.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(heights) = kept.as_ref() {
+        return Ok(heights.clone());
+    }
+    let heights = Arc::new(smooth()?);
+    *kept = Some(heights.clone());
+    Ok(heights)
+}
 
 /// The most landing calls a light grid's work keeps.
 const MAX_LANDINGS: usize = 32;
@@ -1352,15 +1370,12 @@ fn start_light(r: Arc<Raster>, key: LightKey, work: Arc<LightWork>, together: us
         let threads = rustgis_data::threads::max();
         let traced = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             // A generalised relief's are traced over its smoothed heights, one band with no mask,
-            // worked out by the first of its grids to ask (stopped with it: the others then start
-            // again).
+            // worked out by the first of its grids to ask, or by the next if that one is stopped or
+            // refused for its plan.
             let smoothed = match &smoothing {
-                Some(cell) => Some(
-                    cell.get_or_init(|| {
-                        crate::generalize::smoothed(&r, key.band, &key.mask, key.generalize, &work.stop, together).map(Arc::new)
-                    })
-                    .clone()?,
-                ),
+                Some(cell) => Some(shared_smoothed(cell, || {
+                    crate::generalize::smoothed(&r, key.band, &key.mask, key.generalize, &work.stop, together)
+                })?),
                 None => None,
             };
             let unmasked = RasterMask::default();
@@ -4073,6 +4088,50 @@ mod tests {
         assert!(matches!(rl.cast_shadows(true, (0, 1), || {}), CastShadows::Ready(_)));
         assert!(matches!(rl.sky_view(true, (0, 1), || {}), CastShadows::Ready(_)));
         assert_eq!(crate::generalize::smoothings_of(name), 1);
+    }
+
+    /// A shared smoothing keeps only heights: one stopped with the grid that started it, or refused
+    /// for that grid's plan, is worked out again by the next grid that reads it, under its own stop
+    /// and plan; heights worked out are read by the next with no smoothing (#3466 review).
+    #[test]
+    fn a_shared_smoothing_keeps_only_heights() {
+        use crate::shadow::Unlit;
+        let heights = tower(0.0).data.as_deref().cloned().unwrap();
+        for failed in [Unlit::Stopped, Unlit::TooLarge { bytes: 2, limit: 1 }] {
+            let cell = SharedSmoothing::default();
+            assert_eq!(shared_smoothed(&cell, || Err(failed.clone())).err(), Some(failed.clone()));
+            let worked = shared_smoothed(&cell, || Ok(heights.clone()));
+            assert!(worked.is_ok(), "{failed:?}: smoothed again, under the next grid's stop and plan");
+            let kept = shared_smoothed(&cell, || panic!("{failed:?}: kept heights are read, not smoothed again"));
+            assert!(kept.is_ok_and(|k| worked.is_ok_and(|w| Arc::ptr_eq(&k, &w))));
+        }
+    }
+
+    /// A grid planned for more traces than another's smoothing was (the sky turned on while the
+    /// shadows' smoothing runs) smooths under its own plan rather than read it (#3466 review).
+    #[test]
+    fn a_grid_planned_for_more_traces_smooths_on_its_own() {
+        let mut rl = tower(1.0);
+        let name = "planned for more";
+        rl.data = rl.data.as_deref().cloned().map(|mut r| {
+            r.name = name.into();
+            Arc::new(r)
+        });
+        let set = |rl: &mut RasterLayer, sky_on: f64| {
+            if let RasterRenderer::ShadedRelief { generalize, sky, .. } = &mut rl.style.renderer {
+                (*generalize, *sky) = (90.0, sky_on);
+            }
+        };
+        {
+            let _hold = hold_cast_shadows();
+            set(&mut rl, 0.0);
+            assert_eq!(rl.cast_shadows(false, (0, 1), || {}), CastShadows::Pending);
+            set(&mut rl, 1.0);
+            assert_eq!(rl.sky_view(false, (0, 1), || {}), CastShadows::Pending);
+        }
+        assert!(matches!(rl.sky_view(true, (0, 1), || {}), CastShadows::Ready(_)));
+        assert!(matches!(rl.cast_shadows(true, (0, 1), || {}), CastShadows::Ready(_)));
+        assert_eq!(crate::generalize::smoothings_of(name), 2);
     }
 
     /// A relief's grid refused for the memory its shadows and sky would hold together is worked out
