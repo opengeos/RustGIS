@@ -182,7 +182,7 @@ fn read_filtered(
     // its longitude/latitude extent would leave out (#2778). Another source is walked by the
     // extent, as before, which keeps its index; walking it by its own box would visit every
     // feature.
-    let walked = if source.visits_own_box() { *req } else { Request { own: None, ..*req } };
+    let walked = if source.walks_own_box() { *req } else { Request { own: None, ..*req } };
     let summary = source.visit_request_chunks(&walked, FILTER_CHUNK_BYTES, &mut |chunk| {
         scratch.features = chunk.into();
         if strict
@@ -561,7 +561,7 @@ mod tests {
                 Crs::Epsg(32632)
             }
             // As a Shapefile does: its request walk narrows by its own box.
-            fn visits_own_box(&self) -> bool {
+            fn walks_own_box(&self) -> bool {
                 true
             }
             fn visit_request_chunks(

@@ -726,12 +726,12 @@ pub(crate) fn add_service_layer(
                 Ok(_) => "an exception report".into(),
             };
             // Failing too, both are said.
-            let second = fetch(s, &lonlat).map_err(|e| format!("{e} (asked in its own system first, it answered {why})"))?;
+            let second = fetch(s, &lonlat).map_err(|e| format!("{e} (asked in its own system first, it answered with {why})"))?;
             let asked = rustgis_data::ogc::asked_system(url).map(|c| c.label()).unwrap_or_default();
             // The answer may refuse the system or something else: what it was is said, not why.
             s.notify(
                 format!(
-                    "{name}: asked in its own system ({asked}), the server answered {why}; its features were asked for in EPSG:4326 instead"
+                    "{name}: asked in its own system ({asked}), the server answered with {why}; its features were asked for in EPSG:4326 instead"
                 ),
                 false,
             );

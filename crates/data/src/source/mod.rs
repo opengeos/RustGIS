@@ -592,7 +592,8 @@ pub trait FeatureSource: Send + Sync {
     /// Whether [`FeatureSource::visit_request_chunks`] narrows a box in the source's own system
     /// itself (an index read by that box, as a Shapefile's), rather than visiting every feature:
     /// a caller sampling a view walks the request only where this costs no more than the extent.
-    fn visits_own_box(&self) -> bool {
+    /// Not [`FeatureSource::reads_own_box`], which is about `read` and is true for more sources.
+    fn walks_own_box(&self) -> bool {
         false
     }
     fn info(&self) -> &SourceInfo;

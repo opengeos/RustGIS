@@ -109,7 +109,7 @@ fn a_wfs_type_whose_system_is_refused_is_asked_in_degrees() {
     assert_eq!(first_point(&s, "Towns"), (Crs::LonLat, 7.44, 46.95));
     let said = notices(&s);
     assert!(
-        said.iter().any(|n| n.starts_with("Towns: asked in its own system (EPSG:2056), the server answered an exception report")
+        said.iter().any(|n| n.starts_with("Towns: asked in its own system (EPSG:2056), the server answered with an exception report")
             && n.ends_with("asked for in EPSG:4326 instead")),
         "{said:?}"
     );

@@ -5437,8 +5437,9 @@ fn inside(extent: [f64; 4], b: [f64; 4]) -> bool {
     extent[0] >= b[0] && extent[1] >= b[1] && extent[2] <= b[2] && extent[3] <= b[3]
 }
 
-/// What a page with positions says of its system: the one it names (`None`: none, or one by a
-/// code RustGIS can't use, both read in the system asked for when it is projected), and, naming
+/// What a page with positions says of its system: the one it names (`None`: none, one by a code
+/// RustGIS can't use, or the projected system asked for itself, all read in the system asked for,
+/// which is why such pages join), and, naming
 /// none, whether its positions are in degrees (when a projected system was asked for). `None` for
 /// a page without positions.
 #[derive(Clone, Copy, Debug, PartialEq)]
