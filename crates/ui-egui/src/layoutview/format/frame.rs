@@ -444,7 +444,11 @@ pub(super) fn frame_sections(
         ui.add_space(4.0);
         egui::CollapsingHeader::new(title).id_salt(("frame_indicator", id)).default_open(true).show(ui, |ui| {
             for i in &indicators {
-                let other = layout.element(i.of).map_or_else(|| i.of.to_string(), |o| o.name.clone());
+                let mut other = layout.element(i.of).map_or_else(|| i.of.to_string(), |o| o.name.clone());
+                if several {
+                    // Frames often share a name: the id tells the rows apart, as in the menu.
+                    other = format!("{other} ({})", i.of);
+                }
                 ui.label(egui::RichText::new(crate::i18n::fmt("Outlines {frame}", &[("frame", &other)])).size(11.5));
                 let of = i.of;
                 let one = |app: &mut RustGisApp, mut change: Value| {
