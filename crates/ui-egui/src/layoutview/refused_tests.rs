@@ -178,7 +178,7 @@ fn a_refused_text_and_unit_label_stay_in_their_boxes() {
     // Enter adds a line in this box: leave it by focusing the Name box.
     h.get_by_label("Name").focus();
     h.run_steps(3);
-    assert!(text_box(&h).contains('b'), "kept to be corrected");
+    assert_eq!(text_box(&h).chars().count(), rustgis_engine::map::layout::MAX_TEXT_CHARS + 1, "kept to be corrected");
     assert!(
         matches!(&h.state().session.project.layouts[li].element(id).unwrap().kind, ElementKind::Text { text, .. } if !text.contains('b'))
     );
