@@ -88,7 +88,7 @@ pub fn read(file_name: &str, bytes: &[u8]) -> Result<Vec<Layer>> {
         geometry_losses: GeometryLosses::default(),
     };
     r.collect_styles(doc.root());
-    r.walk(doc.root(), &mut Vec::new(), 0);
+    r.walk(doc.root(), &schema_strings(doc.root()), &mut Vec::new(), 0);
     r.collect_fields(doc.root());
     Ok(r.layers(&name))
 }
@@ -231,6 +231,20 @@ fn explicit_string(n: &Node) -> bool {
     let Some(ty) = n.attribute(("http://www.w3.org/2001/XMLSchema-instance", "type")) else { return false };
     let (prefix, name) = ty.trim().split_once(':').map_or((None, ty.trim()), |(prefix, name)| (Some(prefix), name));
     name == "string" && n.lookup_namespace_uri(prefix) == Some("http://www.w3.org/2001/XMLSchema")
+}
+
+/// Index local schema declarations so a field's type follows its own SchemaData reference.
+fn schema_strings<'a>(root: Node<'a, '_>) -> HashSet<(&'a str, &'a str)> {
+    let mut strings = HashSet::new();
+    for schema in root.descendants().filter(|n| local(n) == "Schema") {
+        let Some(id) = schema.attribute("id") else { continue };
+        for field in schema.children().filter(|n| local(n) == "SimpleField" && n.attribute("type") == Some("string")) {
+            if let Some(name) = field.attribute("name") {
+                strings.insert((id, name));
+            }
+        }
+    }
+    strings
 }
 
 fn local<'a>(n: &Node<'a, '_>) -> &'a str {
@@ -592,7 +606,8 @@ impl Reader {
         self.styles.contains_key(&id).then_some(id)
     }
 
-    fn walk(&mut self, n: Node, folders: &mut Vec<String>, depth: usize) {
+    /// Visits nested folders in source order, keeping the path used by each placemark.
+    fn walk(&mut self, n: Node, strings: &HashSet<(&str, &str)>, folders: &mut Vec<String>, depth: usize) {
         if depth > MAX_DEPTH {
             return;
         }
@@ -603,21 +618,22 @@ impl Reader {
                     if named {
                         folders.push(child_text(&c, "name").unwrap_or_default());
                     }
-                    self.walk(c, folders, depth + 1);
+                    self.walk(c, strings, folders, depth + 1);
                     if named {
                         folders.pop();
                     }
                 }
-                "Placemark" => self.placemark(&c, folders),
+                "Placemark" => self.placemark(&c, strings, folders),
                 // Pictures, read by `ground_overlays`.
                 "GroundOverlay" => {}
-                "kml" => self.walk(c, folders, depth + 1),
+                "kml" => self.walk(c, strings, folders, depth + 1),
                 _ => {}
             }
         }
     }
 
-    fn placemark(&mut self, pm: &Node, folders: &[String]) {
+    /// Keeps the first value for each extended data field and retains each drawable geometry kind.
+    fn placemark(&mut self, pm: &Node, strings: &HashSet<(&str, &str)>, folders: &[String]) {
         let mut parts = Parts::default();
         for g in pm.children().filter(|c| c.is_element()) {
             geometry(&g, &mut parts, 0);
@@ -638,7 +654,16 @@ impl Reader {
                         let text = value.map(|v| if string { raw_text_of(&v) } else { data_text(&v, k) }).unwrap_or_default();
                         (k.to_string(), text, string)
                     }),
-                    "SimpleData" => d.attribute("name").map(|k| (k.to_string(), data_text(&d, k), false)),
+                    "SimpleData" => d.attribute("name").map(|k| {
+                        let string = d
+                            .parent_element()
+                            .filter(|parent| local(parent) == "SchemaData")
+                            .and_then(|parent| parent.attribute("schemaUrl"))
+                            .and_then(|url| url.strip_prefix('#'))
+                            .is_some_and(|id| strings.contains(&(id, k)));
+                        let text = if string { raw_text_of(&d) } else { data_text(&d, k) };
+                        (k.to_string(), text, string)
+                    }),
                     _ => None,
                 };
                 if let Some((k, v, string)) = pair.filter(|(k, _, _)| !k.trim().is_empty()) {
@@ -1128,6 +1153,30 @@ mod tests {
         let ds = &layers[0].dataset;
         let id = ds.field_index("id").unwrap();
         assert_eq!(ds.value(0, id), &Value::Text("12345678901234567891".into()));
+    }
+
+    /// A local schema keeps numeric-looking house numbers as text, including padding.
+    #[test]
+    fn local_kml_schema_strings_keep_their_spelling() {
+        let xml = br##"<kml><Document>
+          <Placemark><ExtendedData><SchemaData schemaUrl="#permits">
+            <SimpleData name="House"> 12 </SimpleData><SimpleData name="sequence">7</SimpleData>
+          </SchemaData></ExtendedData><Point><coordinates>1,2</coordinates></Point></Placemark>
+          <Placemark><ExtendedData><SchemaData schemaUrl="#roads">
+            <SimpleData name="House">42</SimpleData>
+          </SchemaData></ExtendedData><LineString><coordinates>1,2 3,4</coordinates></LineString></Placemark>
+          <Schema id="permits"><SimpleField name="House" type="string"/><SimpleField name="sequence" type="int"/></Schema>
+          <Schema id="roads"><SimpleField name="House" type="int"/></Schema>
+        </Document></kml>"##;
+        let layers = read("permits.kml", xml).unwrap();
+        let points = &layers[0].dataset;
+        let house = points.field_index("House").unwrap();
+        assert_eq!(points.fields[house].ty, FieldType::Text);
+        assert_eq!(points.value(0, house), &Value::Text(" 12 ".into()));
+        assert_eq!(points.value(0, points.field_index("sequence").unwrap()), &Value::Int(7));
+        let lines = &layers[1].dataset;
+        assert_eq!(lines.value(0, lines.field_index("House").unwrap()), &Value::Int(42));
+        assert!(layers.iter().all(|layer| layer.report.messages.is_empty()));
     }
 
     #[test]
