@@ -32,7 +32,11 @@ fn inked(paper: Rgba, background: Option<Rgba>, under: impl FnOnce(&mut Layout),
     let mut layout = Layout::new("Ink", 297.0, 210.0);
     layout.paper = Some(paper);
     under(&mut layout);
-    let id = layout.add("Table", (10.0, 10.0, 40.0, 40.0), ElementKind::Table { frame: 1, layer: "Cities".into(), rows: 3, color: None });
+    let id = layout.add(
+        "Table",
+        (10.0, 10.0, 40.0, 40.0),
+        ElementKind::Table { frame: 1, layer: "Cities".into(), rows: 3, color: None, fields: Vec::new(), text_size: 8.0, header: true },
+    );
     layout.element_mut(id).unwrap().background = background.map(Background::filled);
     over(&mut layout);
     first_ink(&layout, layout.element(id).unwrap())
@@ -1625,6 +1629,58 @@ fn the_format_pane_says_the_lines_left_out_of_a_text() {
     assert!(h.query_by_label("2 lines don't fit the box").is_none(), "they fit");
 }
 
+/// A table's header is turned off and its text size typed in the Format pane through
+/// layout.update, each one undo step (#3409).
+#[test]
+fn a_table_takes_its_header_and_text_size_in_the_format_pane() {
+    use egui_kittest::kittest::Queryable;
+    use rustgis_engine::map::layout::ElementKind;
+    let mut app = RustGisApp::with_sample();
+    app.run("layout.new", json!({"name": "Listed", "template": "map"})).unwrap();
+    let table = app.run("layout.addElement", json!({"kind": "table", "layer": "Countries"})).unwrap()["element"].as_u64().unwrap() as u32;
+    let li = app.session.active_layout.unwrap();
+    app.layout.selected = Some(table);
+    let mut fonts = false;
+    let mut h = egui_kittest::Harness::builder().with_size(vec2(1200.0, 900.0)).build_ui_state(
+        move |ui, app: &mut RustGisApp| {
+            if !fonts {
+                crate::theme::install_fonts(ui.ctx(), &[], None);
+                fonts = true;
+                return;
+            }
+            with_format(app, ui);
+        },
+        app,
+    );
+    h.run_steps(3);
+    let headed = |h: &egui_kittest::Harness<'_, RustGisApp>| match &h.state().session.project.layouts[li].element(table).unwrap().kind {
+        ElementKind::Table { header, .. } => *header,
+        _ => panic!("a table"),
+    };
+    for label in ["Rows", "Text size", "Header"] {
+        assert!(h.query_by_label(label).is_some(), "{label}");
+    }
+    h.get_by_role_and_label(egui::accesskit::Role::CheckBox, "Header").click();
+    h.run_steps(3);
+    assert!(!headed(&h));
+    h.state_mut().run("edit.undo", json!({})).unwrap();
+    h.run_steps(2);
+    assert!(headed(&h), "one step");
+    let size = |h: &egui_kittest::Harness<'_, RustGisApp>| match &h.state().session.project.layouts[li].element(table).unwrap().kind {
+        ElementKind::Table { text_size, .. } => *text_size,
+        _ => panic!("a table"),
+    };
+    let undo = h.state().session.undo_depth();
+    h.get_by_role_and_label(egui::accesskit::Role::SpinButton, "Text size").focus();
+    h.run();
+    h.event(egui::Event::Text("14".into()));
+    h.run();
+    h.key_press(egui::Key::Enter);
+    h.run();
+    assert_eq!(size(&h), 14.0);
+    assert_eq!(h.state().session.undo_depth(), undo + 1, "one step");
+}
+
 /// A scale bar's details are set in the Format pane through layout.update, each one undo step.
 #[test]
 fn a_scale_bar_takes_its_details_in_the_format_pane() {
@@ -2879,6 +2935,76 @@ fn a_legends_fit_and_layer_names_are_one_undo_step_each() {
     assert_eq!(h.state().session.undo_depth(), depth + 6);
     h.state_mut().run("edit.undo", json!({})).unwrap();
     assert_eq!(set(h.state()), (LegendFit::AdjustColumnsAndSize, LayerNames::Hidden, 1), "one step undoes the columns alone");
+}
+
+/// A legend's Sizes in the Format pane: the value the legend has, set by a command or read from a
+/// file, shown without sending anything, each change one undo step and picking the current one none.
+#[test]
+fn a_legends_sizes_are_picked_in_the_format_pane() {
+    use egui::accesskit::Role;
+    use egui_kittest::kittest::Queryable;
+    use rustgis_engine::map::layout::{ElementKind, LegendSizes};
+    let mut app = RustGisApp::with_sample();
+    app.run("layout.new", json!({"name": "Key", "template": "map"})).unwrap();
+    let li = app.session.active_layout.unwrap();
+    let legend = app.session.project.layouts[li].elements.iter().find(|e| matches!(e.kind, ElementKind::Legend { .. })).unwrap().id;
+    app.run("layout.update", json!({"element": legend, "sizes": "nested"})).unwrap();
+    app.layout.selected = Some(legend);
+    let set = |app: &RustGisApp| match &app.session.project.layouts[li].element(legend).unwrap().kind {
+        ElementKind::Legend { sizes, .. } => *sizes,
+        other => panic!("{other:?}"),
+    };
+    let mut fonts = false;
+    let mut h = egui_kittest::Harness::builder().with_size(vec2(1200.0, 900.0)).build_ui_state(
+        move |ui, app: &mut RustGisApp| {
+            if !fonts {
+                crate::theme::install_fonts(ui.ctx(), &[], None);
+                fonts = true;
+                return;
+            }
+            with_format(app, ui);
+        },
+        app,
+    );
+    let depth = h.state().session.undo_depth();
+    h.run_steps(3);
+    let shown = |h: &egui_kittest::Harness<'_, RustGisApp>| h.get_by_role_and_label(Role::ComboBox, "Sizes").value();
+    assert_eq!(h.state().session.undo_depth(), depth, "opening the pane changed nothing");
+    assert_eq!(shown(&h).as_deref(), Some("Nested on one base"));
+    let pick = |h: &mut egui_kittest::Harness<'_, RustGisApp>, item: &str| {
+        h.get_by_role_and_label(Role::ComboBox, "Sizes").click();
+        h.run_steps(2);
+        // The item, not the combo box showing the same words.
+        h.get_by_role_and_label(Role::Button, item).click();
+        h.run_steps(3);
+    };
+    pick(&mut h, "Nested on one base");
+    assert_eq!(h.state().session.undo_depth(), depth, "the sizes already set are no step");
+    pick(&mut h, "One row each");
+    assert_eq!(set(h.state()), LegendSizes::Rows);
+    assert_eq!(h.state().session.undo_depth(), depth + 1, "one step");
+    assert_eq!(shown(&h).as_deref(), Some("One row each"));
+    pick(&mut h, "One row each");
+    assert_eq!(h.state().session.undo_depth(), depth + 1);
+    pick(&mut h, "Nested on one base");
+    assert_eq!(set(h.state()), LegendSizes::Nested);
+    assert_eq!(h.state().session.undo_depth(), depth + 2);
+    h.state_mut().run("edit.undo", json!({})).unwrap();
+    h.run_steps(3);
+    assert_eq!(set(h.state()), LegendSizes::Rows);
+    assert_eq!(shown(&h).as_deref(), Some("One row each"));
+    // A file's value that is not a name shows as the default, and picking the default sends nothing.
+    for e in &mut h.state_mut().session.project.layouts[li].elements {
+        if let ElementKind::Legend { sizes, .. } = &mut e.kind {
+            *sizes = LegendSizes::Invalid;
+        }
+    }
+    let depth = h.state().session.undo_depth();
+    h.run_steps(3);
+    assert_eq!(shown(&h).as_deref(), Some("One row each"));
+    pick(&mut h, "One row each");
+    assert_eq!(h.state().session.undo_depth(), depth);
+    assert_eq!(set(h.state()), LegendSizes::Invalid);
 }
 
 /// The layout view with the Format pane beside it, as the app draws them: after following
