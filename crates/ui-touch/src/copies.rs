@@ -132,6 +132,12 @@ pub(crate) type WriteProject<'a> = &'a dyn Fn(&mut dyn Write) -> Result<(), serd
 /// picks and as the project is written out. The project is scanned as it is written: only a
 /// buffer of its text is held at a time, never all of it (see [`Names`]).
 pub(crate) fn unused(picked: &Path, project: WriteProject, cancelled: &AtomicBool) -> Result<Unused, String> {
+    unused_then(picked, project, cancelled, &|| {})
+}
+
+/// [`unused`], running `after_scan` once the project has been scanned (a test presses Cancel
+/// there).
+fn unused_then(picked: &Path, project: WriteProject, cancelled: &AtomicBool, after_scan: &dyn Fn()) -> Result<Unused, String> {
     let entries = std::fs::read_dir(picked).map_err(|e| format!("{}: {e}", picked.display()))?;
     let mut found = Unused::default();
     let mut picks = Vec::new();
@@ -151,7 +157,10 @@ pub(crate) fn unused(picked: &Path, project: WriteProject, cancelled: &AtomicBoo
         }
         let mut files = Vec::new();
         // A pick not read in full may hold a file the project names: kept.
-        if !gather(&pick, DEPTH, &mut files) {
+        if !gather(&pick, DEPTH, &mut files, cancelled) {
+            if cancelled.load(Ordering::Relaxed) {
+                return Err(tl!("Stopped.").to_string());
+            }
             found.unreadable += 1;
             found.unreadable_picks.push(pick);
             continue;
@@ -172,6 +181,7 @@ pub(crate) fn unused(picked: &Path, project: WriteProject, cancelled: &AtomicBoo
     let rests: HashSet<Vec<u8>> = candidates.iter().flat_map(|(_, files)| files).filter_map(|(file, _)| rest_of(&prefix, file)).collect();
     // No file to look for (none of their paths can be told from the folder's): all are kept.
     let named = if rests.is_empty() { HashSet::new() } else { scan(project, Names::new(prefix.clone(), rests, cancelled))? };
+    after_scan();
     for (pick, files) in candidates {
         // A file whose path can't be told apart from the folder's is kept, never judged unused.
         if files.iter().any(|(file, _)| rest_of(&prefix, file).is_none_or(|rest| named.contains(&rest))) {
@@ -185,7 +195,10 @@ pub(crate) fn unused(picked: &Path, project: WriteProject, cancelled: &AtomicBoo
         // copied into or otherwise changed meanwhile (files added, emptied, resized) is busy,
         // its new files not judged. Remove Them looks again regardless.
         let mut now = Vec::new();
-        if !gather(&pick, DEPTH, &mut now) {
+        if !gather(&pick, DEPTH, &mut now, cancelled) {
+            if cancelled.load(Ordering::Relaxed) {
+                return Err(tl!("Stopped.").to_string());
+            }
             found.unreadable += 1;
             found.unreadable_picks.push(pick);
             continue;
@@ -201,12 +214,20 @@ pub(crate) fn unused(picked: &Path, project: WriteProject, cancelled: &AtomicBoo
         found.bytes += files.iter().map(|(_, size)| size).sum::<u64>();
         found.picks.push(pick);
     }
+    // Cancelled during the last pick's look: stopped, not a count to ask about.
+    if cancelled.load(Ordering::Relaxed) {
+        return Err(tl!("Stopped.").to_string());
+    }
     Ok(found)
 }
 
 /// The files at or under `path` (itself, if it is one), with their sizes, `depth` levels down at
-/// most. Links aren't followed. Returns whether everything there could be read.
-fn gather(path: &Path, depth: usize, files: &mut Vec<(PathBuf, u64)>) -> bool {
+/// most. Links aren't followed. Returns whether everything there could be read; a walk stopped by
+/// `cancelled` (looked at for each entry) wasn't, and its caller says it stopped.
+fn gather(path: &Path, depth: usize, files: &mut Vec<(PathBuf, u64)>, cancelled: &AtomicBool) -> bool {
+    if cancelled.load(Ordering::Relaxed) {
+        return false;
+    }
     let Ok(meta) = std::fs::symlink_metadata(path) else { return false };
     if meta.is_file() {
         files.push((path.to_path_buf(), meta.len()));
@@ -221,7 +242,7 @@ fn gather(path: &Path, depth: usize, files: &mut Vec<(PathBuf, u64)>) -> bool {
     let mut complete = true;
     for entry in entries {
         match entry {
-            Ok(entry) => complete &= gather(&entry.path(), depth - 1, files),
+            Ok(entry) => complete &= gather(&entry.path(), depth - 1, files, cancelled),
             Err(_) => complete = false,
         }
     }
@@ -408,7 +429,8 @@ fn remove(picks: &[PathBuf], cancelled: &AtomicBool) -> Removed {
             break;
         }
         let mut held = Vec::new();
-        gather(pick, DEPTH, &mut held);
+        // Counted whole, whatever Cancel says now: what the removal takes is said.
+        gather(pick, DEPTH, &mut held, &AtomicBool::new(false));
         let gone = if pick.is_dir() { std::fs::remove_dir_all(pick) } else { std::fs::remove_file(pick) };
         // What is gone is counted, also when the removal stopped partway through a pick.
         let removed: Vec<&(PathBuf, u64)> =
@@ -707,6 +729,22 @@ mod tests {
         assert_eq!(found.picks, [picked.join("9")]);
         assert_eq!(found.busy_picks, [picked.join("8")]);
         assert_eq!(found.files, 1);
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// Cancel pressed after the scan, while the picks are looked at again, ends the look with
+    /// Stopped, not a count to ask about.
+    #[test]
+    fn cancel_during_the_recheck_stops() {
+        let root = std::env::temp_dir().join(format!("rustgis-copies-cancel-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let picked = root.join("picked");
+        std::fs::create_dir_all(picked.join("3/0")).unwrap();
+        std::fs::write(picked.join("3/0/roads.gpkg"), b"whole").unwrap();
+        let cancelled = AtomicBool::new(false);
+        assert!(unused_then(&picked, &of(json!({})), &cancelled, &|| {}).is_ok_and(|f| f.picks.len() == 1));
+        let stopped = unused_then(&picked, &of(json!({})), &cancelled, &|| cancelled.store(true, Ordering::Relaxed));
+        assert_eq!(stopped, Err(tl!("Stopped.").to_string()));
         std::fs::remove_dir_all(&root).unwrap();
     }
 
