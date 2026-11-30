@@ -85,6 +85,8 @@ fn fetch_catalogue(url: &str) -> Answer {
 
 /// Lands the answers.
 pub fn poll(app: &mut RustGisApp, ctx: &egui::Context) {
+    // Counts a catalogue gave that couldn't be read: said once per level, after the borrow.
+    let mut unread: Vec<(usize, usize)> = Vec::new();
     app.ui.portals.level_waiting.retain(|(level, slot)| {
         let Some(result) = slot.lock().unwrap_or_else(|e| e.into_inner()).take() else {
             ctx.request_repaint_after(std::time::Duration::from_millis(100));
@@ -95,9 +97,12 @@ pub fn poll(app: &mut RustGisApp, ctx: &egui::Context) {
             (app.ui.portals.availability.get_mut(*level), app.ui.portals.availability_errors.get_mut(*level))
         {
             match result {
-                Ok(available) => {
+                Ok((available, unreadable)) => {
                     *catalogue = Some(available);
                     *error = None;
+                    if unreadable > 0 {
+                        unread.push((*level, unreadable));
+                    }
                 }
                 Err(reason) => {
                     *catalogue = None;
@@ -107,6 +112,13 @@ pub fn poll(app: &mut RustGisApp, ctx: &egui::Context) {
         }
         false
     });
+    for (level, n) in unread {
+        let text = crate::i18n::fmt(
+            "geoBoundaries ADM{level}: {n} countries' unit counts couldn't be read (not a whole number), so their levels are offered without a count",
+            &[("level", &level.to_string()), ("n", &n.to_string())],
+        );
+        app.session.notify(text, false);
+    }
     let Some((_, slot)) = &app.ui.portals.waiting else { return };
     let Some(r) = slot.lock().unwrap_or_else(|e| e.into_inner()).take() else {
         ctx.request_repaint_after(std::time::Duration::from_millis(100));
@@ -459,6 +471,22 @@ mod tests {
         assert!(!country_matches(&st, "POL", "Polska", "poland"));
     }
 
+    /// Counts a catalogue gives that can't be read are said, one notice for the level.
+    #[test]
+    fn unreadable_unit_counts_are_said() {
+        let mut app = RustGisApp::new(rustgis_engine::Session::new(rustgis_engine::Project::default()));
+        let answer = |result| std::sync::Arc::new(std::sync::Mutex::new(Some(result)));
+        let list =
+            br#"[{"boundaryISO":"PER","admUnitCount":"x"},{"boundaryISO":"CHE","admUnitCount":-3},{"boundaryISO":"KEN","admUnitCount":4}]"#;
+        app.ui.portals.level_waiting = vec![(1, answer(Ok((list.to_vec(), Reach::Public))))];
+        let mark = app.session.notice_mark();
+        poll(&mut app, &egui::Context::default());
+        let said: Vec<String> = app.session.notices_since(mark).iter().map(|n| n.text.clone()).collect();
+        assert_eq!(said.len(), 1, "{said:?}");
+        assert!(said[0].starts_with("geoBoundaries ADM1: 2 countries' unit counts couldn't be read"), "{said:?}");
+        assert_eq!(app.ui.portals.availability[1].as_ref().and_then(|a| a.get("PER")), Some(&None), "still offered");
+    }
+
     /// Availability lands even with no dialog open and a failed level never disables choices.
     #[test]
     fn availability_lands_independently_of_boundary_downloads() {
@@ -471,7 +499,9 @@ mod tests {
             (4, answer(Err("offline".to_string()))),
             (5, answer(Ok((b"{}".to_vec(), Reach::Public)))),
         ];
+        let mark = app.session.notice_mark();
         poll(&mut app, &egui::Context::default());
+        assert!(app.session.notices_since(mark).is_empty(), "clean counts say nothing");
         assert_eq!(app.ui.portals.availability[2].as_ref().unwrap().get("PER"), Some(&Some(196)));
         assert!(!app.ui.portals.availability[3].as_ref().unwrap().contains_key("PER"));
         assert!(app.ui.portals.availability[4].is_none());

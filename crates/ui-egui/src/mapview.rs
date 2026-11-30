@@ -2791,6 +2791,10 @@ fn selection_interact(app: &mut RustGisApp, ui: &Ui, resp: &egui::Response, rect
         }
         return;
     }
+    // The mode kept is only ever the last click's that selected by radius.
+    if resp.clicked() {
+        app.map.radius_click_mode = "";
+    }
     // Both drag tools consume ordinary clicks and double-clicks without identifying or zooming.
     if resp.double_clicked() {
         app.map.cancel_sketch();
