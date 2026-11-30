@@ -9298,7 +9298,7 @@ fn labels_move_takes_a_row_names_the_label_and_says_when_hidden() {
     assert_ne!(fid, 3, "the row and the id differ");
     let others = format!("\"{field}\" <> '{}'", name.replace('\'', "''"));
     let moved = |s: &Session| s.map().layer(id).unwrap().labels.default.moved.clone();
-    let hidden = |s: &Session, mark| s.notices_since(mark).iter().any(|n: &crate::Notice| n.text.contains("isn't drawn"));
+    let hidden = |s: &Session, mark| s.notices_since(mark).iter().any(|n: &crate::Notice| n.text.contains("won't show"));
     let mark = s.notice_mark();
     let r = s.run("labels.move", &json!({"layer": id, "row": 3, "to": [1, 2]})).unwrap();
     assert_eq!(r, json!({"feature": fid, "label": name}));
@@ -9332,7 +9332,8 @@ fn labels_move_takes_a_row_names_the_label_and_says_when_hidden() {
     let mark = s.notice_mark();
     s.run("labels.move", &json!({"layer": id, "class": "Others", "row": 3, "to": [1, 5]})).unwrap();
     assert!(
-        s.notices_since(mark).iter().any(|n| n.text.contains("(label class Others's where leaves it out)")),
+        s.notices_since(mark).iter().any(|n| n.text
+            == format!("the label of feature {fid} won't show (label class Others's where leaves it out); it is moved all the same")),
         "{:?}",
         s.notices_since(mark)
     );
@@ -9340,6 +9341,12 @@ fn labels_move_takes_a_row_names_the_label_and_says_when_hidden() {
     let mark = s.notice_mark();
     s.run("labels.move", &json!({"layer": id, "class": "Others", "row": 3, "to": null})).unwrap();
     assert!(!hidden(&s, mark));
+    // A where reading the map's scale is read at it: drawn at 1:5000, nothing said.
+    s.run("map.goToXY", &json!({"lon": 0, "lat": 0, "scale": 5000})).unwrap();
+    s.run("labels.class.add", &json!({"layer": id, "name": "Near", "where": "@map_scale > 1000"})).unwrap();
+    let mark = s.notice_mark();
+    s.run("labels.move", &json!({"layer": id, "class": "Near", "row": 3, "to": [1, 5]})).unwrap();
+    assert!(!hidden(&s, mark), "{:?}", s.notices_since(mark));
     // Labels by a text expression: the text the map shows, not the field's value.
     s.run("labels.by", &json!({"layer": id, "text": format!("\"{field}\" || '!'")})).unwrap();
     let r = s.run("labels.move", &json!({"layer": id, "row": 3, "to": [1, 6]})).unwrap();

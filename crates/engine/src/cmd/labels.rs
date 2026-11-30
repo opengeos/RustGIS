@@ -505,8 +505,8 @@ pub fn commands() -> Vec<C> {
                 );
             }
             let (label, hidden) = moved_label(s, p, feature);
-            if let Some(why) = hidden.filter(|_| to.is_some()) {
-                s.notify(format!("feature {feature} isn't drawn ({why}); its label is moved but won't show"), false);
+            if let Some(said) = hidden.filter(|_| to.is_some()) {
+                s.notify(said, false);
             }
             // Locked, the labels are locked again where they are placed next (`with_labels`: the
             // moves changed), as the one moved may not have been placed when the lock was taken.
@@ -747,8 +747,7 @@ pub(crate) fn with_class(s: &mut Session, p: &Value, f: impl FnOnce(&mut LabelCl
 }
 
 /// For a label moved (#3391): its text, as its class's text expression or field gives it (null
-/// where the feature isn't loaded or has none), and why the map doesn't draw the feature there,
-/// if it doesn't.
+/// where the feature isn't loaded or has none), and a notice when the map doesn't draw it there.
 fn moved_label(s: &Session, p: &Value, feature: u64) -> (Option<String>, Option<String>) {
     let Some(l) = s.layer_id(p).ok().and_then(|id| s.map().layer(id)) else { return (None, None) };
     let ds = &l.dataset;
@@ -771,12 +770,15 @@ fn moved_label(s: &Session, p: &Value, feature: u64) -> (Option<String>, Option<
     // A definition query that doesn't read draws every feature (`Layer::query_rows`).
     let query = rustgis_data::rows::Query::compile(l.definition_query.as_deref(), ds).ok();
     let why = if query.is_some_and(|q| q.is_filtered() && !q.matches(ds, row, &env)) {
-        Some("the definition query leaves it out".to_string())
+        Some(format!("feature {feature} isn't drawn (the definition query leaves it out); its label is moved but won't show"))
     } else {
+        // The class's where hides its label only: the feature, and other classes' labels, still draw.
+        let hidden = |why: String| format!("the label of feature {feature} won't show ({why}); it is moved all the same");
         class.and_then(|c| match c.query(ds) {
-            None => Some(format!("label class {}'s where doesn't read", c.name)),
-            Some(Some(e)) if !rustgis_data::query::matches(&e, ds, row, &env) => {
-                Some(format!("label class {}'s where leaves it out", c.name))
+            None => Some(hidden(format!("label class {}'s where doesn't read", c.name))),
+            // At the map's scale, as `LabelMatcher` reads it (`@map_scale`).
+            Some(Some(e)) if !rustgis_data::query::matches(&e, ds, row, &env.at_scale(Some(s.map().scale()))) => {
+                Some(hidden(format!("label class {}'s where leaves it out", c.name)))
             }
             Some(_) => None,
         })
