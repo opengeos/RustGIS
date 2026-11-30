@@ -829,6 +829,10 @@ impl FeatureSource for ParquetSource {
             if self.exact && geoms.iter().flatten().any(|b| wkb::has_zm(b)) {
                 return Err(DataError::Format(format!("GeoParquet: row group {g} has Z or M values, which RustGIS doesn't keep")));
             }
+            let in_degrees = |b: &Vec<u8>| wkb::decode(b).is_none_or(|g| !g.extent().beyond_lonlat());
+            if self.exact && self.reproject.t.is_none() && !geoms.iter().flatten().all(in_degrees) {
+                return Err(DataError::Format(format!("GeoParquet: row group {g} has coordinates that are not longitude/latitude")));
+            }
             let base = starts.get(g).copied().unwrap_or(0);
             let wanted = take.iter().filter(|&&t| t).count();
             if late {
@@ -1669,8 +1673,11 @@ fn is_crs84(crs: &serde_json::Value) -> bool {
     let id = crs.get("id");
     let authority = id.and_then(|i| i.get("authority")).and_then(|a| a.as_str()).unwrap_or("");
     let code = id.and_then(|i| i.get("code")).map(|c| c.to_string().trim_matches('"').to_string()).unwrap_or_default();
+    // A name alone says it only of a system that can be longitude/latitude.
+    let kind = crs.get("type").and_then(|t| t.as_str());
     (authority.eq_ignore_ascii_case("OGC") && code.eq_ignore_ascii_case("CRS84"))
-        || crs.get("name").and_then(|n| n.as_str()).is_some_and(|n| n.contains("CRS84"))
+        || matches!(kind, None | Some("GeographicCRS" | "GeodeticCRS"))
+            && crs.get("name").and_then(|n| n.as_str()).is_some_and(|n| n.contains("CRS84"))
 }
 
 /// The EPSG code of a GeoParquet `crs` (PROJJSON); absent means OGC:CRS84 (longitude/latitude).

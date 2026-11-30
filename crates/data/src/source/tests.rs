@@ -3729,6 +3729,11 @@ fn vectors_and_index_rows_by_address_keep_to_the_files_system() {
             false => assert_eq!(read.unwrap().1.features.len(), in_box(&far)),
         }
     }
+    let east = "https://test.example/one-point-in-metres.parquet";
+    let beyond = |b: &mut Vec<u8>| b[5..13].copy_from_slice(&500_000f64.to_le_bytes());
+    remote::testing::serve(east, write_index_and_vectors_with(&geo(r#"{"id":{"authority":"EPSG","code":4326}}"#), None, beyond));
+    let refused = query_url_blocking(east, vec![], Request { extent: None, limit: 1000, own: None }).unwrap_err().to_string();
+    assert!(refused.contains("not longitude/latitude"), "{refused}");
     // A box beyond degrees in a file that says it is in degrees.
     let metres = "https://test.example/metres.parquet";
     let bounded = geo(r#"{"id":{"authority":"EPSG","code":4326}},"bbox":[222146,3893937,222147,3893938]"#);

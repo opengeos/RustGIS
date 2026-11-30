@@ -344,7 +344,8 @@ impl Said {
         let Some(text) = text.map(str::trim) else { return Said::Default };
         let unresolved = || Said::Unresolved(clip(text));
         let definition = |v: &str| match serde_json::from_str::<Value>(v) {
-            Ok(v) if v.is_object() => Said::System(v),
+            // An object that is no definition (a type or a code) says nothing.
+            Ok(v) if v.get("type").is_some_and(Value::is_string) || id(&v).is_some() => Said::System(v),
             _ => unresolved(),
         };
         if text.starts_with('{') {
@@ -751,6 +752,17 @@ mod tests {
         let s = open(&[("geometry", geometry(Some("projjson:missing")))], UTM, &[geo("2.0.0", json!({"crs": utm16()}))]);
         assert_eq!(s.coord_crs(), Crs::from_epsg(26916).unwrap());
         assert!(notes(&s).len() == 1 && notes(&s)[0].1.contains("the metadata's is used"), "{:?}", notes(&s));
+        for empty in ["{}", "projjson:empty"] {
+            let metadata = [geo("2.0.0", json!({"crs": utm16()})), ("empty", "{}".to_string())];
+            let s = open(&[("geometry", geometry(Some(empty)))], UTM, &metadata);
+            assert_eq!(s.coord_crs(), Crs::from_epsg(26916).unwrap(), "{empty}");
+            assert!(notes(&s).len() == 1 && notes(&s)[0].1.contains("the metadata's is used"), "{:?}", notes(&s));
+        }
+        // A projected definition's name doesn't make it longitude/latitude.
+        let mut named = no_code.clone();
+        named["name"] = json!("CRS84 / local grid");
+        let all = notes(&open(&[("geometry", geometry(Some(&named.to_string())))], DEGREES, &[]));
+        assert!(all.len() == 1 && all[0].0 == Some(LossCode::AssumedCrs), "{all:?}");
         // So does one whose definition has no code, which is then assumed.
         let s = open(&[("geometry", geometry(Some("projjson:missing")))], DEGREES, &[geo("2.0.0", json!({"crs": no_code}))]);
         let all = notes(&s);
