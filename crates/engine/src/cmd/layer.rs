@@ -7476,8 +7476,8 @@ pub(crate) fn legends_follow_layer(s: &mut Session, old: &str, new: Option<&str>
                     None => exclude.retain(|x| !x.eq_ignore_ascii_case(old)),
                 }
                 // Its place in the legend's order (#3279) goes with it, and the column it starts
-                // (#3445); onto a name already there, the layers sharing it go together at the
-                // first of the two.
+                // (#3445); onto a name already there, the list keeps one entry, where the first
+                // of the two was.
                 for list in [layer_order, column_breaks] {
                     match new {
                         Some(n) => rename_listed(list, old, n),

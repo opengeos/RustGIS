@@ -907,8 +907,10 @@ impl Trials<'_, '_> {
     /// else `n`; and whether it fits.
     fn columns_at(&mut self, n: usize, pt: f64) -> (Fitted, bool) {
         let first = self.at(n, pt);
-        if first.fits() {
-            return (first, true);
+        // Broken into columns, the breaks set them: no other count is tried.
+        if first.fits() || broken(self.rows) {
+            let fits = first.fits();
+            return (first, fits);
         }
         // The most beyond `n` that fit across; `n` itself when none does, whether or not it does.
         let mut across = None;
@@ -1024,7 +1026,7 @@ pub(super) fn legend_rows_missing<'a>(
     let mut missing = false;
     let excluded = |name: &str| opts.exclude.iter().any(|n| n.eq_ignore_ascii_case(name));
     let mut rows = Vec::new();
-    // Where each listed item's rows start, and whether it starts a column (#3445).
+    // Where each item's rows start, and the name among `column_breaks` it bears (#3445).
     let mut items = Vec::new();
     // In the order the map draws them and the Layers pane lists them, top first; those the legend
     // orders (#3279) come before the others, in its order. The sort is stable, so layers sharing a
@@ -1044,8 +1046,8 @@ pub(super) fn legend_rows_missing<'a>(
             rustgis_map::Drawn::Layer(i) => map.layers.get(i).map(|l| &l.name),
             rustgis_map::Drawn::Tile(i) => map.tiles.get(i).map(|t| &t.name),
         };
-        let opens = name.is_some_and(|n| opts.column_breaks.iter().any(|b| b.eq_ignore_ascii_case(n)));
-        items.push((rows.len(), opens));
+        let breaks_at = name.and_then(|n| opts.column_breaks.iter().position(|b| b.eq_ignore_ascii_case(n)));
+        items.push((rows.len(), breaks_at));
         let l = match item {
             rustgis_map::Drawn::Layer(i) => match map.layers.get(i) {
                 Some(l) => l,
@@ -1154,15 +1156,19 @@ pub(super) fn legend_rows_missing<'a>(
             rows.extend(entries.map(|en| LegendRow::Class(l, en)));
         }
     }
-    // A column opens at each named item that lists a row, but the first rows start one already;
-    // no more than the most a legend takes (layers sharing a name each count). From the last, so
-    // the places before it stay.
+    // A column opens at the first item of each name that lists a row, so layers sharing a name
+    // open one; the first rows start one already. No more than the most a legend takes. From the
+    // last, so the places before it stay.
     let ends = items.iter().skip(1).map(|&(start, _)| start).chain([rows.len()]);
+    let mut taken = vec![false; opts.column_breaks.len()];
     let opened: Vec<usize> = items
         .iter()
         .zip(ends)
-        .filter(|&(&(start, opens), end)| opens && start > 0 && end > start)
-        .map(|(&(start, _), _)| start)
+        .filter(|&(&(start, _), end)| end > start)
+        .filter_map(|(&(start, breaks_at), _)| {
+            let first = !std::mem::replace(taken.get_mut(breaks_at?)?, true);
+            (first && start > 0).then_some(start)
+        })
         .take(MAX_LEGEND_COLUMNS - 1)
         .collect();
     for start in opened.into_iter().rev() {

@@ -96,6 +96,21 @@ fn the_columns_asked_for_are_not_used_with_breaks() {
     assert_eq!(columns_of(&three_layers(), &opts, 4), [vec!["a", "b", "x", "y"], vec!["c"]]);
 }
 
+/// A name starts one column, at the first layer listed under it, so layers sharing it take no
+/// more of the columns a legend has.
+#[test]
+fn layers_sharing_a_name_start_one_column() {
+    let shared = |renamed: &str, to: &str| {
+        let mut map = three_layers();
+        map.layers.iter_mut().filter(|l| l.name == renamed).for_each(|l| l.name = to.into());
+        let breaks = names(&[to]);
+        columns_of(&map, &LegendOptions { column_breaks: &breaks, hide_other: true, ..opts(true) }, 1)
+    };
+    assert_eq!(shared("c", "b"), [vec!["a"], vec!["b", "x", "y", "b"]]);
+    // The first of them starts the first column: the other starts none.
+    assert_eq!(shared("c", "a"), [vec!["a", "b", "x", "y", "a"]]);
+}
+
 #[test]
 fn no_more_columns_open_than_a_legend_takes() {
     use rustgis_data::Dataset;

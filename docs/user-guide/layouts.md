@@ -634,7 +634,7 @@ Layouts open as tabs next to the maps; while one is open, its groups lead the Pu
     Rivers in the first column, from Rivers in the second and from Roads in the third, up to six
     columns. Layers are named as in `"layerOrder"`, and the columns follow the order the legend
     lists them in. The first layer listed starts the first column anyway, and a layer the legend
-    doesn't list starts none. The breaks set the columns, so `"columns"` above 1 and the fits that
+    doesn't list starts none; of layers sharing a name, only the first listed starts one. The breaks set the columns, so `"columns"` above 1 and the fits that
     add columns are refused beside them (send `"columns": 1` and `"fit": "manual"` in the same
     call to a legend that has them); `"fit": "adjustSize"` still shrinks the text. A column taller
     than the box loses its last rows, which is said. `[]` takes the breaks off. A renamed layer
