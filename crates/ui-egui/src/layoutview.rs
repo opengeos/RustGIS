@@ -735,8 +735,8 @@ pub(crate) fn save_drafts(app: &mut RustGisApp) {
     save_typed(app, shown);
     // What save_typed has no value for goes with an element no longer shown.
     app.layout.typing.retain(|(l, id, _), _| Some((*l, *id)) == shown);
-    // A refused text goes with the field that showed it: not drawn this frame (another element,
-    // mode or pane), it is dropped, never sent again, one just saved for such an element too.
+    // A refused text goes with the field that showed it, a legend label's with its legend: then it
+    // is dropped, never sent again, one just saved for such an element too.
     let layouts = &app.session.project.layouts;
     app.layout.sent.retain(|(l, id, field), sent| {
         let drawn = std::mem::take(&mut sent.drawn);

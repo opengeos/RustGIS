@@ -95,8 +95,8 @@ pub(super) struct Sent {
     /// The value the element had: another one drops the text.
     pub(super) was: String,
     text: String,
-    /// Set when its field was drawn or saved this frame; [`super::save_drafts`] keeps the text
-    /// only for a drawn field of the element shown.
+    /// Set when its field was drawn or saved this frame. [`super::save_drafts`] keeps the text of
+    /// the element shown: an own field's while drawn, a legend label's while its value is `was`.
     pub(super) drawn: bool,
 }
 

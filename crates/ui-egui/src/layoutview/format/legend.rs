@@ -318,14 +318,12 @@ pub(super) fn legend_layers(
                                                 labels.toggle(ui);
                                             }
                                             let mut listed = !left_out(n);
-                                            // By the legend's own text for it, its name on hover then.
+                                            // By the legend's own text for it, still naming its layer:
+                                            // to a screen reader, the keyboard and among equal texts.
                                             let own = legend_text(&e.kind, n, None);
-                                            let (text, hover) = if own.is_empty() {
-                                                (n.as_str(), tl!("List this layer in the legend").to_string())
-                                            } else {
-                                                (own.as_str(), crate::i18n::fmt("List the layer {name} in the legend", &args))
-                                            };
-                                            if ui.checkbox(&mut listed, text).on_hover_text(hover).changed() {
+                                            let text = if own.is_empty() || own == *n { n.clone() } else { format!("{own} ({n})") };
+                                            if ui.checkbox(&mut listed, text).on_hover_text(tl!("List this layer in the legend")).changed()
+                                            {
                                                 let mut next: Vec<&String> = kept.iter().filter(|x| !x.eq_ignore_ascii_case(n)).collect();
                                                 if !listed {
                                                     next.push(n);
@@ -351,15 +349,25 @@ pub(super) fn legend_layers(
                                             let current = legend_text(&e.kind, n, class);
                                             drawn.insert(field.clone());
                                             let key = (li, id, field);
-                                            if let Some(text) = label_box(app, ui, &key, &current, hint, &name) {
-                                                texts.push(field_change(&key.2, text));
-                                            }
+                                            ui.horizontal(|ui| {
+                                                match class {
+                                                    None => {
+                                                        ui.label(tl!("Label"));
+                                                    }
+                                                    // Filled, the box shows no hint: its class beside it.
+                                                    Some(class) if !current.is_empty() => {
+                                                        let half = vec2(ui.available_width() / 2.0, ui.spacing().interact_size.y);
+                                                        ui.allocate_ui(half, |ui| ui.add(egui::Label::new(class).truncate()));
+                                                    }
+                                                    Some(_) => {}
+                                                }
+                                                if let Some(text) = label_box(app, ui, &key, &current, hint, &name) {
+                                                    texts.push(field_change(&key.2, text));
+                                                }
+                                            });
                                         };
                                         ui.indent("labels", |ui| {
-                                            ui.horizontal(|ui| {
-                                                ui.label(tl!("Label"));
-                                                entry(ui, None, n, crate::i18n::fmt("Label of {name}", &args));
-                                            });
+                                            entry(ui, None, n, crate::i18n::fmt("Label of {name}", &args));
                                             // One box a label: classes that share one share its text.
                                             let mut seen = HashSet::new();
                                             for class in classes.iter().filter(|c| seen.insert(c.as_str())) {

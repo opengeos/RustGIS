@@ -2713,7 +2713,7 @@ fn a_legends_layers_expand_to_their_labels() {
     h.run_steps(3);
     assert_eq!(box_text(&h, "Label of Countries"), "");
     assert_eq!(box_text(&h, &class_box(&classes[0])), "Renamed here");
-    assert_eq!(box_text(&h, &class_box(&classes[1])), "", "the layer's label as its hint");
+    assert_eq!(box_text(&h, &class_box(&classes[1])), "", "the label the layer shows for it as its hint");
     let rows: Vec<f32> = classes.iter().map(|c| h.get_by_label(&class_box(c)).rect().min.y).collect();
     assert!(rows.windows(2).all(|w| w[0] < w[1]), "in the legend's order: {classes:?}");
     let way = if h.query_by_label("Move Countries up").is_some_and(|n| !egui_kittest::kittest::NodeT::accesskit_node(&n).is_disabled()) {
@@ -2794,7 +2794,8 @@ fn a_legends_labels_are_set_in_its_boxes() {
         let (layers, classes) = legend_texts(h.state(), li, legend);
         if label == "Label of Countries" {
             assert_eq!(layers, json!({"Countries": shown}));
-            assert!(h.query_by_role_and_label(egui::accesskit::Role::CheckBox, shown).is_some(), "the row shows it");
+            let row = format!("{shown} (Countries)");
+            assert!(h.query_by_role_and_label(egui::accesskit::Role::CheckBox, &row).is_some(), "the row shows it");
         } else {
             assert_eq!(classes, json!({"Africa": shown}));
         }
@@ -2959,6 +2960,26 @@ fn a_legends_accepted_label_is_not_kept() {
     }
 }
 
+/// A row with the legend's own text still names its layer, so two given one text tell apart, and a
+/// filled class box names its class beside it (#3436).
+#[test]
+fn a_legends_own_texts_still_say_what_they_rename() {
+    use egui::accesskit::Role;
+    use egui_kittest::kittest::Queryable;
+    let (h, ..) = countries_open(
+        0,
+        json!({"layerOrder": ["Countries"], "labels": {"Rivers": "Water", "Lakes": "Water", "Cities": "Cities"},
+               "classLabels": {"Countries": {"Africa": "Asia"}}}),
+    );
+    for row in ["Water (Rivers)", "Water (Lakes)", "Countries", "Cities"] {
+        assert!(h.query_by_role_and_label(Role::CheckBox, row).is_some(), "{row}");
+    }
+    let class = h.get_by_label("Africa");
+    let filled = h.get_by_label("Label of Africa in Countries").rect();
+    assert!(class.rect().max.x <= filled.min.x && (class.rect().center().y - filled.center().y).abs() < 4.0, "beside its box");
+    assert!(h.query_by_label("Europe").is_none(), "an empty box names its class by its hint");
+}
+
 /// The filter finds a layer by the legend's own text for it as by its name (#3436).
 #[test]
 fn a_legends_layer_filter_finds_its_own_text() {
@@ -2967,10 +2988,10 @@ fn a_legends_layer_filter_finds_its_own_text() {
     let (mut h, li, legend) = legend_tree(8, json!({"labels": {"Rivers": "Waterways"}, "layerOrder": ["Rivers"]}));
     for typed in ["waterw", "river"] {
         type_layer_filter(&mut h, typed);
-        assert!(h.query_by_role_and_label(Role::CheckBox, "Waterways").is_some(), "{typed}");
+        assert!(h.query_by_role_and_label(Role::CheckBox, "Waterways (Rivers)").is_some(), "{typed}");
         assert!(h.query_by_role_and_label(Role::CheckBox, "Cities").is_none(), "{typed}");
     }
-    // Rows are still named for their layer, which every legend and command knows it by.
+    // The layer keeps its name for every legend and command, so its box sets `labels` under it.
     h.get_by_label("Show the labels of Rivers").click();
     h.run_steps(3);
     type_label(&mut h, "Label of Rivers", "Streams");
