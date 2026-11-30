@@ -9,7 +9,8 @@ mod repair_geometry;
 mod tabulate_area;
 mod texture_shading;
 
-use geo::{BooleanOps, Contains, ConvexHull, CoordsIter, InteriorPoint, Intersects, MultiPolygon, Orient, Relate, orient::Direction};
+use geo::{Contains, ConvexHull, CoordsIter, InteriorPoint, Intersects, MultiPolygon, Orient, Relate, orient::Direction};
+use rustgis_data::overlay::{Overlay as _, union_all};
 use rustgis_data::raster::{Crs, Transformer};
 use rustgis_data::{Coord, Dataset, Feature, Field, FieldType, Geometry, GeometryType, Measure, Value};
 use rustgis_geom::Extent;
@@ -1632,10 +1633,29 @@ fn result(ds: Dataset, msg: String) -> Result<ToolResult, String> {
     Ok(ToolResult { losses: Vec::new(), output: Output::Layer(ds), messages: vec![msg] })
 }
 
-/// A geometry's polygons, or none when it has no polygon to give: an empty polygon, or a point
-/// or line, which a polygon layer can hold (Minimum Bounding Geometry writes its flat hulls so).
+/// A geometry's polygons, or none when it has no polygon to give: an empty polygon, one with a
+/// coordinate that isn't finite, or a point or line, which a polygon layer can hold (Minimum Bounding
+/// Geometry writes its flat hulls so).
 fn polygon_of(g: &Geometry) -> Option<MultiPolygon<f64>> {
-    to_multipolygon(g).filter(|mp| mp.0.iter().any(|p| !p.exterior().0.is_empty()))
+    to_multipolygon(g).filter(|_| !unusable(g)).filter(|mp| mp.0.iter().any(|p| !p.exterior().0.is_empty()))
+}
+
+/// Whether a geometry is a polygon with a coordinate that isn't finite, which no overlay can cut.
+fn unusable(g: &Geometry) -> bool {
+    to_multipolygon(g).is_some_and(|mp| mp.coords_iter().any(|c| !(c.x.is_finite() && c.y.is_finite())))
+}
+
+/// Says which input features `tool` can't cut ([`unusable`]), when there are any: those kept as they
+/// are in a message, as nothing of them is lost, those left out as a loss.
+fn say_uncut(r: &mut ToolResult, tool: &str, ds: &Dataset, rows: &[usize], kept: bool) {
+    let n = rows.iter().filter(|&&r| ds.features.get(r).and_then(|f| f.geometry.as_ref()).is_some_and(unusable)).count();
+    let what = if kept { "kept as they are, not cut" } else { "left out" };
+    let text = format!("{tool}: {n} feature(s) of '{}' {what}: they have a coordinate that isn't a number", ds.name);
+    match (n, kept) {
+        (0, _) => {}
+        (_, true) => r.messages.push(text),
+        (_, false) => r.losses.push(rustgis_data::loss::LossMessage { code: rustgis_data::loss::LossCode::DroppedFeature, text }),
+    }
 }
 
 /// The error when `tool`, whose output would be empty, left out every feature of `layer` it was
@@ -1651,7 +1671,7 @@ fn nothing_covered(tool: &str, layer: &str, left: LeftOut) -> String {
 
 /// What a feature [`overlay_zones_on`] leaves out holds: no geometry, or a geometry [`polygon_of`]
 /// gives nothing for.
-const NO_POLYGON: &str = "no geometry, a point or line, or an empty polygon";
+const NO_POLYGON: &str = "no geometry, a point or line, an empty polygon, or one with a coordinate that isn't a number";
 
 /// What a feature whose polygons, unioned, come to nothing holds: Clip leaves out such a mask, and
 /// the overlay tools such a feature of several parts (see [`ZoneUse`]).
@@ -1714,91 +1734,6 @@ pub fn find_field_case_insensitive(ds: &Dataset, name: &str) -> Result<usize, St
             ))
         }
     }
-}
-
-/// Geo's polygon union, with consistent ring orientation so the fill rule follows the first ring.
-fn geo_union_all<'a>(polys: impl IntoIterator<Item = &'a geo::Polygon<f64>>) -> MultiPolygon<f64> {
-    let oriented: Vec<geo::Polygon<f64>> = polys.into_iter().map(|p| p.orient(Direction::Default)).collect();
-    geo::unary_union(oriented.iter())
-}
-
-/// Union a Dissolve group using consistently oriented rings and OGC extraction. Each ring is
-/// oriented by its signed area: geo reads the turn at its least vertex, which a spike there leaves
-/// missing and nearly coincident vertices there can leave wrong. At exactly zero (a collapsed
-/// ring, or lobes that cancel out) it keeps geo's direction, and the positive fill keeps only what
-/// it goes around counterclockwise. An exterior that encloses nothing is taken without its holes.
-/// A group uses Geo's union if any coordinate is outside the finite range ±2^500 (about
-/// ±3.27e150). The i_overlay 9 stopgap uses its serial build on desktop and in the browser. Its
-/// optional parallel build would require integrating the sort and split workers with RustGIS's
-/// thread setting. The union is one step with no Cancel check inside it.
-fn dissolve_union<'a, P>(polys: P) -> MultiPolygon<f64>
-where
-    P: IntoIterator<Item = &'a geo::Polygon<f64>>,
-    P::IntoIter: Clone,
-{
-    use geo::Area;
-    use i_overlay9::core::{fill_rule::FillRule, overlay_rule::OverlayRule};
-    use i_overlay9::float::overlay::{FloatOverlay, OverlayOptions};
-    use i_overlay9::i_float::float::compatible::FloatPointCompatible;
-
-    // i_overlay 4.5 can loop forever during contour extraction. Once geo ships with i_overlay 9,
-    // drop the direct dependency, but keep the orientation and the positive fill: geo's own main
-    // still picks the fill from the first ring with a winding, which loses other polygons.
-    let polys = polys.into_iter();
-    let mut supported = true;
-    let mut subject = Vec::new();
-    for poly in polys.clone() {
-        let (exterior, interiors) = poly.orient(Direction::Default).into_inner();
-        for (hole, mut ring) in std::iter::once((false, exterior)).chain(interiors.into_iter().map(|r| (true, r))) {
-            // Taken from the ring's first vertex, so large coordinates don't cancel out.
-            let area = geo::Polygon::new(ring.clone(), vec![]).signed_area();
-            let backwards = if hole { area > 0.0 } else { area < 0.0 };
-            if backwards {
-                ring.0.reverse();
-            }
-            // Overlay closes paths implicitly. Polygon::new closes them again on output.
-            let path: Vec<_> = ring
-                .0
-                .split_last()
-                .map_or(&[][..], |(_, open)| open)
-                .iter()
-                .map(|c| {
-                    let point = [c.x, c.y];
-                    supported &= point.is_in_safe_range();
-                    point
-                })
-                .collect();
-            // The holes of an exterior that encloses nothing would cut its neighbors.
-            let nothing = !hole
-                && supported
-                && !poly.interiors().is_empty()
-                && FloatOverlay::with_subj_custom(&path, OverlayOptions::<f64, i32>::ogc(), Default::default())
-                    .overlay(OverlayRule::Subject, FillRule::NonZero)
-                    .is_empty();
-            subject.push(path);
-            if nothing {
-                break;
-            }
-        }
-    }
-    // Out-of-range groups still use Geo's contour extraction, which can hang.
-    if !supported {
-        drop(subject);
-        return geo_union_all(polys);
-    }
-    // Exteriors run counterclockwise and holes clockwise, by area, except rings of zero area. The
-    // fill is positive whichever ring comes first.
-    let shapes = FloatOverlay::with_subj_custom(&subject, OverlayOptions::<f64, i32>::ogc(), Default::default())
-        .overlay(OverlayRule::Subject, FillRule::Positive);
-    MultiPolygon::new(
-        shapes
-            .into_iter()
-            .map(|shape| {
-                let mut rings = shape.into_iter().map(|path| path.into_iter().map(|[x, y]| (x, y)).collect());
-                geo::Polygon::new(rings.next().unwrap_or_else(geo::LineString::empty), rings.collect())
-            })
-            .collect(),
-    )
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1969,7 +1904,7 @@ fn buffer_with_limits(inp: &dyn Inputs, p: &Json, limit: usize, bytes: usize) ->
             crate::control::check()?;
             // The union isn't counted: the buffers' count ends here rather than stand at its end.
             crate::control::begin(0);
-            let u = geo_union_all(all.iter().flat_map(|m| m.0.iter()));
+            let u = union_all(all.iter().flat_map(|m| m.0.iter()));
             if u.coords_count() > limit {
                 return Err(VERTEX_BUDGET_ERROR.into());
             }
@@ -2009,7 +1944,7 @@ fn buffer_with_limits(inp: &dyn Inputs, p: &Json, limit: usize, bytes: usize) ->
 fn dissolved(g: &Geometry) -> std::borrow::Cow<'_, Geometry> {
     match g {
         Geometry::Polygon(polys) if polys.len() > 1 => to_multipolygon(g)
-            .and_then(|m| from_multipolygon(&geo_union_all(m.0.iter())))
+            .and_then(|m| from_multipolygon(&union_all(m.0.iter())))
             .map_or(std::borrow::Cow::Borrowed(g), std::borrow::Cow::Owned),
         _ => std::borrow::Cow::Borrowed(g),
     }
@@ -2019,7 +1954,7 @@ fn dissolved(g: &Geometry) -> std::borrow::Cow<'_, Geometry> {
 /// overlap with it, a line's stretches in it, the points in it or on its edge; outside, the rest.
 /// `None` when nothing is left, or only a shared edge or corner.
 ///
-/// The mask's polygons are in the run's plane ([`crate::convert::plane`]), oriented as `geo_union_all`
+/// The mask's polygons are in the run's plane ([`crate::convert::plane`]), oriented as [`union_all`]
 /// leaves them. The feature's may wind either way (the reference corpus has a clockwise parcel),
 /// but must not overlap each other: pass a feature of several polygons through [`dissolved`] first,
 /// once for all its masks.
@@ -2342,7 +2277,7 @@ impl MaskCache {
 
     /// The union of the masks `near` names, from the cache, or made and kept there.
     fn union_of(&mut self, near: &[usize], masks: &[(MultiPolygon<f64>, Extent)]) -> Cow<'_, MultiPolygon<f64>> {
-        let make = || geo_union_all(near.iter().filter_map(|i| masks.get(*i)).flat_map(|(m, _)| m.0.iter()));
+        let make = || union_all(near.iter().filter_map(|i| masks.get(*i)).flat_map(|(m, _)| m.0.iter()));
         if self.big.as_ref().is_some_and(|(ids, _)| ids.as_slice() == near) {
             return match &self.big {
                 Some((_, mask)) => Cow::Borrowed(mask),
@@ -2422,7 +2357,7 @@ fn clip_on(inp: &dyn Inputs, p: &Json, threads: Option<usize>, cache_bytes: Opti
             let ext = merc_extent(&m);
             // Union even one polygon: collapsed rings have no filled area. Keep the original
             // bounds too: rounding an edge must not hide a line the boolean overlay clips to it.
-            let mask = geo_union_all(m.0.iter());
+            let mask = union_all(m.0.iter());
             let ext = ext.union(&merc_extent(&mask));
             Ok(if mask.0.is_empty() { ClipMask::NoArea } else { ClipMask::Mask(mask, ext) })
         },
@@ -2446,16 +2381,15 @@ fn clip_on(inp: &dyn Inputs, p: &Json, threads: Option<usize>, cache_bytes: Opti
     let mut out = copy_schema(ds, out_name(p, format!("{}_Clip", ds.name)), ds.geometry_type);
     let mut slivers = 0;
     let input_rows = rows(inp, p, "input", ds);
-    // Input features without geometry, or with an empty one: nothing of them can be kept.
-    let without = input_rows
-        .iter()
-        .filter(|&&r| ds.features.get(r).is_some_and(|f| f.geometry.as_ref().is_none_or(|g| g.coord_count() == 0)))
-        .count();
+    let nothing = |g: &Geometry| g.coord_count() == 0 || unusable(g);
+    // Input features without geometry, with an empty one, or a polygon with a coordinate that isn't
+    // finite: nothing of them can be kept.
+    let without = input_rows.iter().filter(|&&r| ds.features.get(r).is_some_and(|f| f.geometry.as_ref().is_none_or(nothing))).count();
     // The masks whose extents meet a feature's, and the poles' for a point at one.
     let near_of = |g: &Geometry| {
         let ext = projected_extent(g);
-        // i_overlay uses 29 integer bits about the domain centre. Allow several grid steps
-        // for normalization and clipping: a line just outside an edge can snap onto it.
+        // The overlay rounds to a grid over the domain. Allow many grid steps for normalization and
+        // clipping: a line just outside an edge can snap onto it.
         // This widens only the candidate search; the boolean overlay still decides the result.
         let domain = index.total.union(&ext);
         let margin = domain.width().max(domain.height()) / f64::from(1_u32 << 27);
@@ -2511,7 +2445,9 @@ fn clip_on(inp: &dyn Inputs, p: &Json, threads: Option<usize>, cache_bytes: Opti
             clip_threads,
             || MaskCache::new(cache_cap),
             |cache, _, &r| {
-                let Some(g) = ds.features.get(r).and_then(|f| f.geometry.as_ref()) else { return Ok::<_, String>(None) };
+                let Some(g) = ds.features.get(r).and_then(|f| f.geometry.as_ref()).filter(|g| !nothing(g)) else {
+                    return Ok::<_, String>(None);
+                };
                 let (near, ext) = near_of(g);
                 if near.is_empty() {
                     // A big union is kept only while the features next to each other meet it.
@@ -2617,6 +2553,7 @@ fn erase_on(inp: &dyn Inputs, p: &Json, threads: Option<usize>) -> Result<ToolRe
     }
     let n = out.features.len();
     let mut r = result(out, format!("Erase: {n} features remain"))?;
+    say_uncut(&mut r, "Erase", ds, &rows(inp, p, "input", ds), true);
     r.messages.extend(left_out.notes("Erase", &er.name));
     Ok(r)
 }
@@ -2653,7 +2590,7 @@ struct Zone {
 /// overlay can't take as they are, so several are unioned; one polygon is only oriented, so its
 /// edges stay exactly where they are.
 fn mask_of(poly: MultiPolygon<f64>) -> MultiPolygon<f64> {
-    if poly.0.len() > 1 { geo_union_all(poly.0.iter()) } else { poly.orient(Direction::Default) }
+    if poly.0.len() > 1 { union_all(poly.0.iter()) } else { poly.orient(Direction::Default) }
 }
 
 /// How an overlay tool uses its overlay polygons, for [`overlay_zones_on`].
@@ -2810,6 +2747,9 @@ impl Overlay {
 /// left out. A feature no zone overlaps is its own part outside, coordinates untouched; one that
 /// is cut comes out rebuilt, its overlapping parts unioned (see [`dissolved`]).
 fn cut(g: &Geometry, zones: &[Zone], index: (&ExtentIndex, &AtPoles), outside: bool) -> (Vec<(usize, Geometry)>, Option<Geometry>) {
+    if unusable(g) {
+        return (Vec::new(), outside.then(|| g.clone()));
+    }
     let ext = g.extent();
     let meets = meeting(g, &ext, zones, index);
     // A feature of overlapping parts is unioned once, for all the zones it may meet, and only
@@ -2846,7 +2786,7 @@ fn rest_outside(g: &Geometry, whole: &Geometry, hit: &[&Zone]) -> Option<Geometr
     match hit {
         [] => Some(g.clone()),
         [only] => part(whole, &only.poly, false),
-        _ => part(whole, &geo_union_all(hit.iter().flat_map(|z| z.poly.0.iter())), false),
+        _ => part(whole, &union_all(hit.iter().flat_map(|z| z.poly.0.iter())), false),
     }
 }
 
@@ -2856,6 +2796,9 @@ fn rest_outside(g: &Geometry, whole: &Geometry, hit: &[&Zone]) -> Option<Geometr
 /// extent meets the feature's are tested. A feature no zone cuts is kept as it is, coordinates
 /// untouched: a polygon that at most touches them, a line or point that doesn't meet them.
 fn outside(g: &Geometry, zones: &[Zone], index: (&ExtentIndex, &AtPoles)) -> Option<Geometry> {
+    if unusable(g) {
+        return Some(g.clone());
+    }
     let ext = g.extent();
     let near: Vec<&Zone> = meeting(g, &ext, zones, index).into_iter().filter_map(|zi| zones.get(zi)).collect();
     if near.is_empty() {
@@ -3001,6 +2944,7 @@ fn overlay_on(inp: &dyn Inputs, p: &Json, op: Overlay, threads: Option<usize>) -
     }
     let n = out.features.len();
     let mut r = result(out, format!("{}: {n} features", op.name()))?;
+    say_uncut(&mut r, op.name(), ds, &input_rows, op.keeps_outside());
     r.messages.extend(left_out.notes(op.name(), &ov.name));
     Ok(r)
 }
@@ -3189,7 +3133,9 @@ fn update_on(inp: &dyn Inputs, p: &Json, threads: Option<usize>) -> Result<ToolR
             text: format!("Update: {values} {was} rounded to the digits a decimal holds, in {fields}"),
         });
     }
-    Ok(ToolResult { losses, output: Output::Layer(out), messages })
+    let mut r = ToolResult { losses, output: Output::Layer(out), messages };
+    say_uncut(&mut r, "Update", ds, &rows(inp, p, "input", ds), true);
+    Ok(r)
 }
 
 /// What [`converted`] lost of one input field's update values, counted for one notice per kind.
@@ -3324,7 +3270,7 @@ fn split_on(inp: &dyn Inputs, p: &Json, threads: Option<usize>) -> Result<ToolRe
     let mut located = Vec::new();
     for row in rows(inp, p, "input", ds) {
         crate::control::check()?;
-        if let Some(geometry) = ds.features.get(row).and_then(|feature| feature.geometry.as_ref()) {
+        if let Some(geometry) = ds.features.get(row).and_then(|feature| feature.geometry.as_ref()).filter(|g| !unusable(g)) {
             located.push((row, geometry.extent()));
         }
     }
@@ -3465,7 +3411,7 @@ fn split_on(inp: &dyn Inputs, p: &Json, threads: Option<usize>) -> Result<ToolRe
             |_, _, (_, polys, ..)| {
                 Ok::<_, String>(match polys.as_slice() {
                     [only] => std::borrow::Cow::Borrowed(&only.poly),
-                    _ => std::borrow::Cow::Owned(geo_union_all(polys.iter().flat_map(|z| z.poly.0.iter()))),
+                    _ => std::borrow::Cow::Owned(union_all(polys.iter().flat_map(|z| z.poly.0.iter()))),
                 })
             },
         )?;
@@ -3522,11 +3468,13 @@ fn split_on(inp: &dyn Inputs, p: &Json, threads: Option<usize>) -> Result<ToolRe
         let areas = if empty == 1 { "split area" } else { "split areas" };
         msg = format!("{msg} ({empty} {areas} held no features)");
     }
-    Ok(ToolResult {
+    let mut r = ToolResult {
         losses: Vec::new(),
         output: Output::Layers(layers),
         messages: std::iter::once(msg).chain(left_out.notes("Split", &sp.name)).collect(),
-    })
+    };
+    say_uncut(&mut r, "Split", ds, &rows(inp, p, "input", ds), false);
+    Ok(r)
 }
 
 /// Dissolve: one feature for each value of the dissolve field (one for all without it), the union
@@ -3593,7 +3541,7 @@ fn dissolve(inp: &dyn Inputs, p: &Json) -> Result<ToolResult, String> {
         crate::control::check()?;
         crate::control::reached(done);
         let n = parts.len() as i64;
-        let u = dissolve_union(parts.iter().flat_map(|m| m.0.iter()));
+        let u = union_all(parts.iter().flat_map(|m| m.0.iter()));
         let mut attrs = if fi.is_some() { vec![key, Value::Int(n)] } else { vec![Value::Int(n)] };
         if !requests.is_empty() {
             record_order(&mut records);
@@ -7349,7 +7297,10 @@ fn tabulate_intersection(inp: &dyn Inputs, p: &Json) -> Result<ToolResult, Strin
     // A feature without geometry, with an empty one (`"coordinates": []`), with a line or point in
     // a polygon layer, or whose polygons have no area in its own coordinates (a collapsed ring) has
     // no polygon, so no area to tabulate. The area is taken in longitude and latitude.
-    let has_shape = |g: &Geometry| matches!(g, Geometry::Polygon(polys) if polys.iter().any(|rings| rings.first().is_some_and(|r| lonlat_ring_area(r) > 0.0)));
+    let has_shape = |g: &Geometry| {
+        matches!(g, Geometry::Polygon(polys) if polys.iter().any(|rings| rings.first().is_some_and(|r| lonlat_ring_area(r) > 0.0)))
+            && !unusable(g)
+    };
     let shapeless = |ds: &Dataset, rs: &[usize]| {
         rs.iter().filter(|&&r| ds.features.get(r).and_then(|f| f.geometry.as_ref()).is_none_or(|g| !has_shape(g))).count()
     };
@@ -7549,7 +7500,7 @@ fn tabulate_intersection(inp: &dyn Inputs, p: &Json) -> Result<ToolResult, Strin
                             if near_unions.len() == MAX_CACHED_UNIONS {
                                 near_unions.pop_front();
                             }
-                            let union = geo_union_all(near.iter().filter_map(|&zi| zone_list.get(zi)).flat_map(|z| z.mask.0.iter()));
+                            let union = union_all(near.iter().filter_map(|&zi| zone_list.get(zi)).flat_map(|z| z.mask.0.iter()));
                             near_unions.push_back((near.clone(), union));
                         }
                         near_unions.back().and_then(|(_, union)| part(&whole, union, false))
@@ -7612,7 +7563,7 @@ fn tabulate_intersection(inp: &dyn Inputs, p: &Json) -> Result<ToolResult, Strin
                 [one] => one,
                 parts => {
                     let polys: Vec<MultiPolygon<f64>> = parts.iter().filter_map(to_multipolygon).collect();
-                    let Some(g) = from_multipolygon(&geo_union_all(polys.iter().flat_map(|m| m.0.iter()))) else {
+                    let Some(g) = from_multipolygon(&union_all(polys.iter().flat_map(|m| m.0.iter()))) else {
                         let key: Vec<String> = zone.key.iter().map(ToString::to_string).collect();
                         return Err(format!(
                             "Tabulate Intersection: the parts of a class in the zone '{}' could not be combined",
@@ -10133,7 +10084,7 @@ mod tests {
     }
 
     #[test]
-    fn dissolve_union_finishes_extracting_contours() {
+    fn union_all_finishes_extracting_contours() {
         use geo::Validation;
 
         let paths: Vec<Vec<(f64, f64)>> = serde_json::from_str(include_str!("../testdata/dissolve-contours.json")).unwrap();
@@ -10152,7 +10103,7 @@ mod tests {
         }
         polys.push(rectangle(x, y, width, height));
 
-        let union = finishes(move || dissolve_union(&polys));
+        let union = finishes(move || union_all(&polys));
         assert!(union.is_valid());
         let mut areas: Vec<_> = union.0.iter().map(geo::Area::unsigned_area).collect();
         areas.sort_by(f64::total_cmp);
@@ -10163,15 +10114,74 @@ mod tests {
         }
     }
 
+    /// Every tool that overlays polygons finishes on a multipart feature whose contours trapped
+    /// i_overlay 4.5, given as either of its layers.
     #[test]
-    fn dissolve_union_keeps_shells_after_a_collapsed_exterior() {
+    fn overlay_tools_finish_extracting_contours() {
+        let paths: Vec<Vec<(f64, f64)>> = serde_json::from_str(include_str!("../testdata/dissolve-contours.json")).unwrap();
+        let mut parts: Vec<Vec<Vec<Coord>>> = paths.iter().map(|p| vec![p.iter().map(|&(x, y)| Coord::new(x, y)).collect()]).collect();
+        for p in parts.iter_mut().flatten().filter(|p| p.first() != p.last()) {
+            p.extend(p.first().copied());
+        }
+        // Past the fragment solver's threshold, as in `union_all_finishes_extracting_contours`.
+        let (x, y, dx, dy) = (-123.796, 42.736, 0.013 / 64.0, 0.004 / 64.0);
+        for (row, col) in (0..64).flat_map(|r| (0..64).map(move |c| (f64::from(r), f64::from(c)))) {
+            let (x, y) = (x + col * dx + dx / 4.0, y + row * dy + dy / 4.0);
+            let corners = [(x, y), (x + dx / 2.0, y), (x + dx / 2.0, y + dy / 2.0), (x, y + dy / 2.0), (x, y)];
+            parts.push(vec![corners.iter().map(|&(x, y)| Coord::new(x, y)).collect()]);
+        }
+        let trap = Geometry::Polygon(parts);
+        let around = Geometry::Polygon(vec![vec![
+            [(-123.9, 42.6), (-123.6, 42.6), (-123.6, 42.9), (-123.9, 42.9), (-123.9, 42.6)]
+                .iter()
+                .map(|&(x, y)| Coord::new(x, y))
+                .collect(),
+        ]]);
+        for (id, other) in [
+            ("clip", "clip"),
+            ("erase", "erase"),
+            ("intersect", "overlay"),
+            ("identity", "overlay"),
+            ("union", "overlay"),
+            ("symmetricalDifference", "overlay"),
+            ("update", "update"),
+            ("split", "split"),
+            ("tabulateIntersection", "classes"),
+            ("repairGeometry", ""),
+        ] {
+            for (a, b) in [(&trap, &around), (&around, &trap)] {
+                let layer_of = |name: &str, g: &Geometry| {
+                    let mut ds = Dataset::new(name, GeometryType::Polygon, vec![Field::new("k", FieldType::Text)]);
+                    ds.push(Some(g.clone()), vec![Value::Text("k".into())]);
+                    (name.to_string(), ds)
+                };
+                let m = Map(HashMap::from([layer_of("a", a), layer_of("b", b)]));
+                let first = if id == "tabulateIntersection" { "zones" } else { "input" };
+                let mut params = serde_json::json!({first: "a"});
+                if !other.is_empty() {
+                    params[other] = "b".into();
+                }
+                if id == "split" {
+                    params["field"] = "k".into();
+                }
+                assert!(finishes(move || crate::run(id, &m, &params).is_ok()), "{id}");
+            }
+        }
+        // Merge, of the parts as they are.
+        let Geometry::Polygon(parts) = trap else { panic!("a polygon") };
+        let parts: Vec<Geometry> = parts.into_iter().map(|p| Geometry::Polygon(vec![p])).collect();
+        assert!(finishes(move || crate::topology::merge(&parts).is_some()), "merge");
+    }
+
+    #[test]
+    fn union_all_keeps_shells_after_a_collapsed_exterior() {
         finishes(|| {
             let hole = geo::Rect::new((0.0, 0.0), (2.0, 2.0)).to_polygon();
             let collapsed = geo::Polygon::new(vec![(0.0, 0.0), (1.0, 0.0), (2.0, 0.0)].into(), vec![hole.exterior().clone()]);
             let a = geo::Rect::new((3.0, 0.0), (4.0, 1.0)).to_polygon();
             let b = geo::Rect::new((5.0, 0.0), (6.0, 1.0)).to_polygon();
 
-            let union = dissolve_union([&collapsed, &a, &b]);
+            let union = union_all([&collapsed, &a, &b]);
             assert_eq!(union.0.len(), 2);
             assert!((geo::Area::unsigned_area(&union) - 2.0).abs() < 1e-9);
         });
@@ -10180,7 +10190,7 @@ mod tests {
     /// An exterior that encloses nothing doesn't cut the polygons its hole covers: it has no
     /// vertices, they lie on one line, or it goes out and back along two, whichever comes first.
     #[test]
-    fn dissolve_union_leaves_a_collapsed_exteriors_holes_out() {
+    fn union_all_leaves_a_collapsed_exteriors_holes_out() {
         finishes(|| {
             let hole = geo::Rect::new((0.0, 0.0), (2.0, 2.0)).to_polygon().exterior().clone();
             let square = geo::Rect::new((0.5, 0.5), (1.5, 1.5)).to_polygon();
@@ -10189,7 +10199,7 @@ mod tests {
             for flat in [vec![], vec![(0.0, 0.0), (1.0, 0.0), (2.0, 0.0)], there_and_back] {
                 let collapsed = geo::Polygon::new(flat.into(), vec![hole.clone()]);
                 for group in [[&collapsed, &square], [&square, &collapsed]] {
-                    let union = dissolve_union(group);
+                    let union = union_all(group);
                     assert!((geo::Area::unsigned_area(&union) - 1.0).abs() < 1e-9, "{union:?}");
                 }
             }
@@ -10201,7 +10211,7 @@ mod tests {
     /// way they go around: alone, beside other polygons, as a hole, with a hole, and millimetres
     /// across at projected coordinates, where products of them would swallow their area.
     #[test]
-    fn dissolve_union_keeps_rings_with_a_spike_at_their_least_vertex() {
+    fn union_all_keeps_rings_with_a_spike_at_their_least_vertex() {
         finishes(|| {
             use geo::{Area, MapCoords, Winding};
             type Ring = geo::LineString<f64>;
@@ -10236,7 +10246,7 @@ mod tests {
                     for (scale, x, y) in [(1.0, 0.0, 0.0), (0.001, 500_000.0, 5_000_000.0)] {
                         let placed: Vec<_> =
                             polys.iter().map(|p| p.map_coords(|c| geo::Coord { x: x + c.x * scale, y: y + c.y * scale })).collect();
-                        let area = dissolve_union(&placed).unsigned_area() / (scale * scale);
+                        let area = union_all(&placed).unsigned_area() / (scale * scale);
                         assert!((area - expected).abs() < 0.01, "area {area}, expected {expected}: {placed:?}");
                     }
                 }
@@ -10247,32 +10257,14 @@ mod tests {
     /// A 100 m parcel whose westmost corner has three vertices within four micrometres, where
     /// its edges cross: the turn at its least vertex says the wrong way around.
     #[test]
-    fn dissolve_union_keeps_a_ring_that_crosses_itself_at_near_duplicate_vertices() {
+    fn union_all_keeps_a_ring_that_crosses_itself_at_near_duplicate_vertices() {
         finishes(|| {
             let (e, n) = (500_000.0, 5_000_000.0);
             let mut ring = vec![(e + 100.0, n), (e + 100.0, n + 100.0), (e, n + 50.0 - 2e-6), (e - 1e-6, n + 50.0), (e, n + 50.0 + 2e-6)];
             for _ in 0..2 {
-                let area = geo::Area::unsigned_area(&dissolve_union([&geo::Polygon::new(ring.clone().into(), vec![])]));
+                let area = geo::Area::unsigned_area(&union_all([&geo::Polygon::new(ring.clone().into(), vec![])]));
                 assert!((area - 5000.0).abs() < 0.01, "area {area}");
                 ring.reverse();
-            }
-        });
-    }
-
-    #[test]
-    fn dissolve_union_falls_back_for_out_of_range_exteriors_and_holes() {
-        finishes(|| {
-            let shell = geo::Rect::new((-1.0, -1.0), (2.0, 2.0)).to_polygon();
-            let window = geo::Rect::new((15.0, -5.0), (20.0, 5.0)).to_polygon();
-            for x in [1e160, f64::INFINITY] {
-                let wide = geo::LineString::from(vec![(0.0, 0.0), (x, 1.0), (1.0, 1.0), (0.0, 1.0)]);
-                let wide_shell = geo::Polygon::new(wide.clone(), vec![]);
-                let wide_hole = geo::Polygon::new(shell.exterior().clone(), vec![wide]);
-                let spiked = vec![(0.0, 0.0), (10.0, 0.0), (10.0, 10.0), (x, 10.0), (30.0, -10.0), (10.0, -10.0), (10.0, 0.0)];
-                let spiked = geo::Polygon::new(spiked.into(), vec![window.exterior().clone()]);
-                for poly in [&wide_shell, &wide_hole, &spiked] {
-                    assert_eq!(dissolve_union([poly]), geo_union_all([poly]));
-                }
             }
         });
     }
@@ -14367,7 +14359,7 @@ mod tests {
                 .flat_map(|p| std::iter::once(p.exterior()).chain(p.interiors()))
                 .map(|ring| Euclidean.length(ring))
                 .sum();
-            let error = a.xor(&b).unsigned_area();
+            let error = a.difference(&b).unsigned_area() + b.difference(&a).unsigned_area();
             assert!(error <= perimeter * 0.1, "area error {error}: {got:?} vs {want:?}");
         } else {
             match (got, want) {
@@ -14474,7 +14466,7 @@ mod tests {
                 .iter()
                 .filter_map(|r| masks.features[*r].geometry.as_ref().and_then(to_multipolygon))
                 .collect();
-            let whole = geo_union_all(polys.iter().flat_map(|m| m.0.iter()));
+            let whole = union_all(polys.iter().flat_map(|m| m.0.iter()));
             let features = &inp.0.0["features"];
             let expected: Vec<_> = rows(&inp, &p, "input", features)
                 .into_iter()
@@ -14621,7 +14613,7 @@ mod tests {
     /// no area or a coordinate that isn't finite, whatever the mask.
     #[test]
     fn a_feature_is_placed_without_an_overlay_only_clear_of_the_mask_edges() {
-        let mask = geo_union_all(to_multipolygon(&sq(0.0, 0.0, 1.0)).unwrap().0.iter());
+        let mask = union_all(to_multipolygon(&sq(0.0, 0.0, 1.0)).unwrap().0.iter());
         let edges = MaskEdges::new(&mask);
         let place = |g: &Geometry| {
             let whole = to_multipolygon(g).unwrap();
@@ -14783,7 +14775,7 @@ mod tests {
         for y in [-1e-12, -0.01] {
             lines.push(Some(Geometry::Line(vec![vec![Coord::new(0.1, y), Coord::new(0.9, y)]])), vec![]);
         }
-        let whole = geo_union_all(to_multipolygon(masks.features[0].geometry.as_ref().unwrap()).unwrap().0.iter());
+        let whole = union_all(to_multipolygon(masks.features[0].geometry.as_ref().unwrap()).unwrap().0.iter());
         let expected: Vec<_> = lines.features.iter().filter_map(|f| part(f.geometry.as_ref().unwrap(), &whole, true)).collect();
         // The integer overlay snaps the near line onto the edge, but leaves the far line out.
         assert_eq!(expected.len(), 1);
@@ -15957,6 +15949,14 @@ mod tests {
         input.push(None, vec![]);
         input.push(None, vec![]);
         input.push(Some(Geometry::Polygon(vec![])), vec![]);
+        let mut broken = sq(0.0, 0.0, 1.0);
+        if let Geometry::Polygon(parts) = &mut broken {
+            // One part that can't be used leaves the whole feature out, as it is counted.
+            let mut bad = parts[0].clone();
+            bad[0][2].x = f64::NAN;
+            parts.push(bad);
+        }
+        input.push(Some(broken), vec![]);
         let mut clean = Dataset::new("clean", GeometryType::Polygon, vec![]);
         clean.push(Some(sq(0.0, 0.0, 1.0)), vec![]);
         let mut masks = Dataset::new("masks", GeometryType::Polygon, vec![]);
@@ -15964,12 +15964,64 @@ mod tests {
         let m = Map(HashMap::from([("input".to_string(), input), ("clean".to_string(), clean), ("masks".to_string(), masks)]));
         let lossy = clip(&m, &serde_json::json!({"input": "input", "clip": "masks"})).unwrap();
         assert!(
-            said(&lossy).iter().any(|m| m == "DroppedFeature: Clip: 3 feature(s) of 'input' left out: they have no geometry to clip"),
+            said(&lossy).iter().any(|m| m == "DroppedFeature: Clip: 4 feature(s) of 'input' left out: they have no geometry to clip"),
             "{:?}",
             said(&lossy)
         );
+        assert_eq!(layer(lossy).features.len(), 1, "the features it says are left out aren't written");
         let clean = clip(&m, &serde_json::json!({"input": "clean", "clip": "masks"})).unwrap();
         assert!(!clean.messages.iter().any(|m| m.contains("no geometry")), "{:?}", clean.messages);
+    }
+
+    /// An input polygon with a coordinate that isn't a number can't be cut: the tools that keep what
+    /// lies outside keep it as it is, the others leave it out, and all say so. A clean input says
+    /// nothing of the kind.
+    #[test]
+    fn overlay_tools_say_which_inputs_they_cannot_cut() {
+        // One of its two parts is good, and meets the other layer: the whole feature counts.
+        let mut broken = sq(0.0, 0.0, 1.0);
+        if let Geometry::Polygon(parts) = &mut broken {
+            let mut bad = parts[0].clone();
+            bad[0][2].x = f64::NAN;
+            parts.push(bad);
+        }
+        let of = |name: &str, shapes: Vec<Geometry>| {
+            let mut ds = Dataset::new(name, GeometryType::Polygon, vec![]);
+            for g in shapes {
+                ds.push(Some(g), vec![]);
+            }
+            (name.to_string(), ds)
+        };
+        let m = Map(HashMap::from([
+            of("input", vec![sq(0.0, 0.0, 1.0), broken]),
+            of("clean", vec![sq(0.0, 0.0, 1.0)]),
+            of("b", vec![sq(0.5, 0.0, 1.0)]),
+        ]));
+        for (id, other, kept) in [
+            ("erase", "erase", true),
+            ("identity", "overlay", true),
+            ("union", "overlay", true),
+            ("symmetricalDifference", "overlay", true),
+            ("update", "update", true),
+            ("intersect", "overlay", false),
+            ("split", "split", false),
+        ] {
+            let run = |input: &str| crate::run(id, &m, &serde_json::json!({"input": input, other: "b"})).unwrap();
+            let rows = |r: &ToolResult| match &r.output {
+                Output::Layer(d) => d.features.len(),
+                Output::Layers(v) => v.iter().map(|o| if let crate::OutputLayer::Vector(d) = o { d.features.len() } else { 0 }).sum(),
+                _ => 0,
+            };
+            let (lossy, clean) = (run("input"), run("clean"));
+            let what = if kept { "kept as they are, not cut" } else { "left out" };
+            let note = format!("1 feature(s) of 'input' {what}: they have a coordinate that isn't a number");
+            assert!(said(&lossy).iter().any(|m| m.ends_with(&note)), "{id}: {:?}", said(&lossy));
+            assert!(!said(&clean).iter().any(|m| m.contains("isn't a number")), "{id}: {:?}", said(&clean));
+            assert_eq!(rows(&lossy), rows(&clean) + usize::from(kept), "{id}");
+        }
+        let tabulate = |zones: &str| crate::run("tabulateIntersection", &m, &serde_json::json!({"zones": zones, "classes": "b"})).unwrap();
+        let no_polygon = |r: &ToolResult| said(r).iter().any(|m| m.contains("feature has no polygon and was left out"));
+        assert!(no_polygon(&tabulate("input")) && !no_polygon(&tabulate("clean")), "{:?}", said(&tabulate("input")));
     }
 
     /// A shared diagonal becomes a small positive-area overlap when the mask is normalized.
@@ -15982,7 +16034,7 @@ mod tests {
         let (x, y, d) = (-89.7, 35.05, 0.01);
         let tract = poly(&[(x, y), (x + d, y + d), (x - d, y + d), (x, y)]);
         let town = poly(&[(x, y), (x + d, y + d), (x + 6.0 * d, y - 0.3 * d), (x, y)]);
-        let mask = geo_union_all(to_multipolygon(&town).unwrap().0.iter());
+        let mask = union_all(to_multipolygon(&town).unwrap().0.iter());
         // The old part path keeps this sliver: exactly-zero checks miss it. Keep its coordinates
         // bit for bit, and count the two output features rather than dropped boundary contacts.
         let expected = part(&tract, &mask, true).unwrap();

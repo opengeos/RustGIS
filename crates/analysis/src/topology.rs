@@ -4,7 +4,8 @@
 //! in it; a projected system's own coordinates as they are, with no poles, the tolerance and the
 //! least area taken in its unit (#2032 C2e-5).
 
-use geo::{Area, BooleanOps, BoundingRect, Contains, Intersects, Orient, orient::Direction};
+use geo::{Area, BoundingRect, Contains, Intersects, Orient, orient::Direction};
+use rustgis_data::overlay::Overlay as _;
 use rustgis_data::{Dataset, Geometry};
 use rustgis_geom::{Coord, Extent, MAX_LAT, WGS84_POLAR_RADIUS_M, lonlat_to_plane, plane_to_lonlat};
 
@@ -80,10 +81,13 @@ thread_local! {
 pub fn merge(geoms: &[Geometry]) -> Option<Geometry> {
     match geoms.first()? {
         Geometry::Polygon(_) => {
-            let polys: Vec<geo::MultiPolygon<f64>> =
-                geoms.iter().filter_map(to_multipolygon).map(|m| m.orient(Direction::Default)).collect();
+            // Refused, not merged without a part: the features merged are deleted.
+            let polys: Vec<geo::MultiPolygon<f64>> = geoms.iter().filter_map(to_multipolygon).collect();
+            if !polys.iter().all(finite) {
+                return None;
+            }
             let all: Vec<geo::Polygon<f64>> = polys.into_iter().flat_map(|m| m.0).collect();
-            from_multipolygon(&geo::unary_union(all.iter()))
+            from_multipolygon(&rustgis_data::overlay::union_all(all.iter()))
         }
         Geometry::Line(_) => {
             let parts: Vec<Vec<Coord>> =
@@ -114,6 +118,11 @@ pub fn explode(g: &Geometry) -> Vec<Geometry> {
     }
 }
 
+fn finite(mp: &geo::MultiPolygon<f64>) -> bool {
+    use geo::CoordsIter;
+    mp.coords_iter().all(|c| c.x.is_finite() && c.y.is_finite())
+}
+
 fn polygons(ds: &Dataset, rows: &[usize]) -> Vec<(usize, geo::MultiPolygon<f64>, geo::Rect<f64>)> {
     rows.iter()
         .filter_map(|r| {
@@ -122,6 +131,14 @@ fn polygons(ds: &Dataset, rows: &[usize]) -> Vec<(usize, geo::MultiPolygon<f64>,
             Some((*r, mp, bb))
         })
         .collect()
+}
+
+/// The rows whose coordinates are all finite, which the overlay can take, and how many aren't.
+fn usable(ds: &Dataset, rows: &[usize]) -> (Vec<usize>, usize) {
+    let whole = |r: &usize| ds.features.get(*r).and_then(|f| f.geometry.as_ref()).and_then(to_multipolygon).is_none_or(|m| finite(&m));
+    let usable: Vec<usize> = rows.iter().copied().filter(whole).collect();
+    let skipped = rows.len().saturating_sub(usable.len());
+    (usable, skipped)
 }
 
 fn centre(mp: &geo::MultiPolygon<f64>) -> Coord {
@@ -141,7 +158,8 @@ fn rects_touch(a: &geo::Rect<f64>, b: &geo::Rect<f64>) -> bool {
 
 /// Pairs of polygons that overlap (share area, not just an edge).
 pub fn overlaps(ds: &Dataset, rows: &[usize]) -> Checked {
-    let mut p = polygons(ds, rows);
+    let (rows, skipped) = usable(ds, rows);
+    let mut p = polygons(ds, &rows);
     // Sweep from west to east: only polygons whose boxes overlap in x are compared.
     p.sort_by(|a, b| a.2.min().x.total_cmp(&b.2.min().x));
     let mut out = Vec::new();
@@ -149,7 +167,7 @@ pub fn overlaps(ds: &Dataset, rows: &[usize]) -> Checked {
     crate::control::begin(p.len());
     for (i, (ra, a, ba)) in p.iter().enumerate() {
         if crate::control::cancelled() {
-            return Checked::partial(out);
+            return Checked { skipped, ..Checked::partial(out) };
         }
         crate::control::reached(i);
         for (rb, b, bb) in p.iter().skip(i + 1) {
@@ -158,7 +176,7 @@ pub fn overlaps(ds: &Dataset, rows: &[usize]) -> Checked {
             }
             work += 1;
             if past_limit(work) {
-                return Checked::partial(out);
+                return Checked { skipped, ..Checked::partial(out) };
             }
             if !rects_touch(ba, bb) || !a.intersects(b) {
                 continue;
@@ -168,20 +186,21 @@ pub fn overlaps(ds: &Dataset, rows: &[usize]) -> Checked {
             if inter.unsigned_area() > least_area() {
                 out.push(TopologyError { rows: vec![*ra, *rb], at: centre(&inter) });
                 if out.len() >= MAX_ERRORS {
-                    return Checked::partial(out);
+                    return Checked { skipped, ..Checked::partial(out) };
                 }
             }
         }
     }
-    Checked::done(out)
+    Checked { skipped, ..Checked::done(out) }
 }
 
 /// Holes in the union of a layer's polygons that no polygon covers (the outer boundary isn't a
 /// gap). The union of every polygon is one step: it looks at no Cancel and counts no progress
 /// until it is done; the holes after it are checked a polygon at a time.
 pub fn gaps(ds: &Dataset, rows: &[usize]) -> Checked {
-    let all: Vec<geo::Polygon<f64>> = polygons(ds, rows).into_iter().flat_map(|(_, m, _)| m.0).collect();
-    let u = geo::unary_union(all.iter());
+    let (rows, skipped) = usable(ds, rows);
+    let all: Vec<geo::Polygon<f64>> = polygons(ds, &rows).into_iter().flat_map(|(_, m, _)| m.0).collect();
+    let u = rustgis_data::overlay::union_all(all.iter());
     let mut out = Vec::new();
     for poly in &u.0 {
         for hole in poly.interiors() {
@@ -189,12 +208,12 @@ pub fn gaps(ds: &Dataset, rows: &[usize]) -> Checked {
             if mp.unsigned_area() > least_area() {
                 out.push(TopologyError { rows: Vec::new(), at: centre(&mp) });
                 if out.len() >= MAX_ERRORS {
-                    return Checked::partial(out);
+                    return Checked { skipped, ..Checked::partial(out) };
                 }
             }
         }
     }
-    Checked::done(out)
+    Checked { skipped, ..Checked::done(out) }
 }
 
 fn segments_cross(a: (Coord, Coord), b: (Coord, Coord)) -> Option<Coord> {
@@ -1134,6 +1153,27 @@ pub fn not_covered(ds: &Dataset, rows: &[usize], by: &Dataset) -> Checked {
 
 #[cfg(test)]
 mod tests {
+    /// A polygon with a coordinate that isn't finite: the checks skip it and count it, and Merge refuses
+    /// it, as it deletes the features it merges.
+    #[test]
+    fn polygons_that_are_not_finite_are_counted_and_not_merged() {
+        let square = |x: f64| {
+            let ring = [(x, 0.0), (x + 1.0, 0.0), (x + 1.0, 1.0), (x, 1.0), (x, 0.0)];
+            Geometry::Polygon(vec![vec![ring.iter().map(|&(x, y)| Coord::new(x, y)).collect()]])
+        };
+        for bad in [f64::NAN, f64::INFINITY] {
+            let mut broken = square(1.0);
+            let Geometry::Polygon(parts) = &mut broken else { panic!("a polygon") };
+            parts[0][0][2].x = bad;
+            assert!(merge(&[square(0.0), broken.clone()]).is_none() && merge(&[square(0.0), square(1.0)]).is_some());
+            let mut ds = Dataset::new("d", rustgis_data::GeometryType::Polygon, vec![]);
+            ds.push(Some(square(0.0)), vec![]);
+            ds.push(Some(broken), vec![]);
+            assert_eq!((overlaps(&ds, &[0, 1]).skipped, gaps(&ds, &[0, 1]).skipped), (1, 1));
+            assert_eq!((overlaps(&ds, &[0]).skipped, gaps(&ds, &[0]).skipped), (0, 0));
+        }
+    }
+
     use super::*;
     use rustgis_data::GeometryType;
 

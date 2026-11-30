@@ -55263,7 +55263,8 @@ fn must_be_covered_by_says_which_polygons_it_left_out_at_a_pole() {
         assert_eq!(v["errors"], u64::from(warned));
         assert_eq!(v["incomplete"].as_array().map(Vec::len), Some(usize::from(warned)));
         let said = s.notices_since(mark).iter().any(|n| {
-            n.text.contains("left out of the check at a pole") && n.text.contains("Must Be Covered By on 'Pole': 1 feature(s) of 'Caps'")
+            n.text.contains("left out of the check (a coordinate missing or infinite")
+                && n.text.contains("Must Be Covered By on 'Pole': 1 feature(s) of 'Caps'")
         });
         assert_eq!(said, warned, "{:?}", s.notices_since(mark));
     }
