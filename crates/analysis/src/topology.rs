@@ -77,10 +77,60 @@ thread_local! {
     static LOOKED_AT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
+/// The stretch of `line` within `reach` of `edge`, as fractions of its length: one, as what lies within
+/// a distance of a segment is convex.
+fn stretch_near(line: geo::Line<f64>, edge: geo::Line<f64>, reach: f64) -> Option<(f64, f64)> {
+    let (d, e) = (line.delta(), edge.delta());
+    let dot = |a: geo::Coord<f64>, b: geo::Coord<f64>| a.x * b.x + a.y * b.y;
+    let mut near: Option<(f64, f64)> = None;
+    let mut take = |from: f64, to: f64| {
+        let (from, to) = (from.max(0.0), to.min(1.0));
+        if from <= to {
+            near = Some(near.map_or((from, to), |(a, b)| (a.min(from), b.max(to))));
+        }
+    };
+    // Around each end of the edge.
+    let len2 = dot(d, d);
+    for end in [edge.start, edge.end] {
+        let off = line.start - end;
+        if len2 == 0.0 {
+            if dot(off, off) <= reach * reach {
+                take(0.0, 1.0);
+            }
+            continue;
+        }
+        let middle = -dot(off, d) / len2;
+        let nearest = off + d * middle;
+        let half2 = (reach * reach - dot(nearest, nearest)) / len2;
+        if half2 >= 0.0 {
+            take(middle - half2.sqrt(), middle + half2.sqrt());
+        }
+    }
+    // Between them: along the edge from 0 to its length, and to either side of it by `reach`.
+    let length = dot(e, e).sqrt();
+    if length > 0.0 {
+        let (u, off) = (e / length, line.start - edge.start);
+        let side = geo::Coord { x: -u.y, y: u.x };
+        let (mut from, mut to) = (0.0_f64, 1.0_f64);
+        for (at, by, low, high) in [(dot(off, u), dot(d, u), 0.0, length), (dot(off, side), dot(d, side), -reach, reach)] {
+            if by == 0.0 {
+                if at < low || at > high {
+                    (from, to) = (1.0, 0.0);
+                }
+            } else {
+                let (a, b) = ((low - at) / by, (high - at) / by);
+                (from, to) = (from.max(a.min(b)), to.min(a.max(b)));
+            }
+        }
+        take(from, to);
+    }
+    near
+}
+
 /// How many parts of `features` (each one's, `None` for a feature without any) the union's grid left
-/// out, wholly or between their corners: those of so little area beside their length that rounding
-/// could take it, with a corner or the middle of an edge more than two steps from the union (rounding
-/// moves an edge by less than a step, and a sliver along its neighbour is thinner). `Err` names a
+/// out, wholly or in stretches: those of so little area beside their length that rounding could take it,
+/// with a corner or some of an edge more than two steps from the union (rounding moves an edge by less
+/// than a step, and a sliver along its neighbour is thinner). `Err` names a
 /// feature all of whose parts with any area have a corner that far, so it is gone.
 fn thinned(features: &[Option<geo::MultiPolygon<f64>>], union: &geo::MultiPolygon<f64>, step: f64) -> Result<usize, usize> {
     use geo::{Contains, CoordsIter, Distance, Euclidean, Length};
@@ -119,7 +169,25 @@ fn thinned(features: &[Option<geo::MultiPolygon<f64>>], union: &geo::MultiPolygo
                 continue;
             }
             kept = true;
-            if !p.exterior().lines().all(|e| near(e.start + (e.end - e.start) / 2.0)) {
+            let whole = |line: geo::Line<f64>| {
+                let b = line.bounding_rect();
+                let around = Extent::new(b.min().x - reach, b.min().y - reach, b.max().x + reach, b.max().y + reach);
+                let mut close = Vec::new();
+                index.any_candidate(&around, |i| {
+                    close.extend(edges.get(i).and_then(|e| stretch_near(line, *e, reach)));
+                    false
+                });
+                close.sort_by(|a: &(f64, f64), b| a.0.total_cmp(&b.0));
+                // What is left between them meets no edge of the union, so all of it is inside or outside,
+                // and after the last it is as the corner there, which was found near.
+                let mut reached = 0.0;
+                close.into_iter().all(|(from, to)| {
+                    let covered = from <= reached || near(line.start + line.delta() * ((reached + from) / 2.0));
+                    reached = f64::max(reached, to);
+                    covered
+                })
+            };
+            if !p.exterior().lines().all(whole) {
                 lost += 1;
             }
         }
@@ -1157,8 +1225,8 @@ fn less(of: &[(f64, f64)], holes: &[(f64, f64)]) -> Vec<(f64, f64)> {
 /// as everywhere else (#1033). Features of `by` the test at a pole had to leave out (a coordinate
 /// missing or infinite, or a million turns around) when the rest don't surround it, or might not
 /// have with them, are counted in `skipped`, each once at either pole, for the check to say its
-/// result there may be wrong; so are those with a coordinate infinite, or missing, which no point is
-/// tested against. Each point is tested only against the polygons whose boxes may hold
+/// result there may be wrong; so are those with a coordinate that isn't a number (no point is tested
+/// against one with a coordinate missing). Each point is tested only against the polygons whose boxes may hold
 /// it, through an index of them (#1252).
 pub fn not_covered(ds: &Dataset, rows: &[usize], by: &Dataset) -> Checked {
     let all: Vec<usize> = (0..by.features.len()).collect();
@@ -1220,6 +1288,34 @@ pub fn not_covered(ds: &Dataset, rows: &[usize], by: &Dataset) -> Checked {
 
 #[cfg(test)]
 mod tests {
+    /// The stretch of a line near an edge is what a walk along it finds.
+    #[test]
+    fn the_stretch_of_a_line_near_an_edge_is_what_a_walk_finds() {
+        use geo::{Distance, Euclidean};
+        let mut seed = 5_u64;
+        let mut at = || {
+            let mut next = || {
+                seed ^= seed << 13;
+                seed ^= seed >> 7;
+                seed ^= seed << 17;
+                (seed % 11) as f64 - 5.0
+            };
+            geo::Coord { x: next(), y: next() }
+        };
+        for _ in 0..3000 {
+            let (line, edge) = (geo::Line::new(at(), at()), geo::Line::new(at(), at()));
+            let near = stretch_near(line, edge, 1.5);
+            for i in 0..=50 {
+                let t = f64::from(i) / 50.0;
+                let d = Euclidean.distance(&geo::Point(line.start + line.delta() * t), &edge);
+                // A walk's step on the limit itself may go either way.
+                if (d - 1.5).abs() > 1e-9 {
+                    assert_eq!(near.is_some_and(|(a, b)| a <= t && t <= b), d < 1.5, "{line:?} {edge:?} {t}");
+                }
+            }
+        }
+    }
+
     /// Merge deletes the features it merges, so it refuses polygons its grid can't hold together, and
     /// takes the same ones near each other, or one with no area to lose.
     #[test]
@@ -1278,6 +1374,11 @@ mod tests {
         let long = poly(&[(0.0, 5e8), (10000.0, 500010000.0), (20000.0, 500020000.125), (0.0, 5e8)]);
         let spread = [wide.clone(), at(0.0, 5e8), at(10000.0, 500010000.0), at(20000.0, 500020000.125), long];
         assert!(matches!(merge(&spread), Ok((_, 1))), "{:?}", merge(&spread).map(|(_, thin)| thin));
+        // Neighbours at its corners and the middles of its edges don't make it whole.
+        let long = poly(&[(1000.0, 5e8), (11000.0, 500010000.0), (21000.0, 500020000.125), (1000.0, 5e8)]);
+        let mut spread = vec![wide.clone(), at(1000.0, 5e8), at(11000.0, 500010000.0), at(21000.0, 500020000.125)];
+        spread.extend([at(6000.0, 500005000.0), at(16000.0, 500015000.0625), long]);
+        assert_eq!(merge(&spread).map(|(_, lost)| lost), Ok(1));
         for (kept, thin) in [
             ([square(0.0, 100.0), sliver], 0),
             ([square(0.0, 1e6), poly(&[(1e6, 5.0), (1e6 + 1e-5, 5.5), (1e6, 6.0), (1e6, 5.0)])], 0),

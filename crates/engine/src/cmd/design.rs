@@ -1683,6 +1683,8 @@ fn selection_layer(s: &Session) -> Result<u32, String> {
     }
 }
 
+/// Runs on the UI thread, as the other edits of the selection do: it replaces rows of the layer's own
+/// data. Its union is one step of the overlay engine, with no Cancel check inside it.
 fn merge(s: &mut Session, _: &Json) -> CmdResult {
     let id = selection_layer(s)?;
     let l = s.map_mut().layer_mut(id).ok_or("no such layer")?;
