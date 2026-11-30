@@ -46,7 +46,8 @@ fn asked_columns(look: TableLook, fields: usize) -> usize {
     if look.fields.is_empty() { fields } else { look.fields.len() }
 }
 
-/// A table whose box leaves out rows or columns it is asked to show, each as shown and asked.
+/// A table that draws other than it is asked to: its box leaves out rows or columns, each as shown
+/// and asked, or its layer no longer has the field it sorts by.
 #[derive(Debug, Clone, PartialEq)]
 pub struct TableCut {
     pub id: u32,
@@ -55,10 +56,19 @@ pub struct TableCut {
     pub layout: Option<String>,
     pub rows: (usize, usize),
     pub cols: (usize, usize),
+    /// The field it sorts by that its layer no longer has: its rows come in the layer's order.
+    pub lost_sort: Option<String>,
+}
+
+impl TableCut {
+    /// Whether its box leaves any of them out.
+    pub fn is_cut(&self) -> bool {
+        self.rows.0 < self.rows.1 || self.cols.0 < self.cols.1
+    }
 }
 
 /// The tables of `layout` drawn at `dpi` whose boxes don't hold the rows and columns they are
-/// asked to show (#3416). A hidden table, one with none of its box on the page and one drawn as a
+/// asked to show (#3416), or whose sort field is gone (#3409). A hidden table, one with none of its box on the page and one drawn as a
 /// placeholder (no frame, map or layer) show nothing to count.
 pub fn tables_cut(layout: &Layout, maps: &[Map], dpi: f64) -> Vec<TableCut> {
     let k = page_geometry(layout, dpi).2;
@@ -79,45 +89,75 @@ pub fn tables_cut(layout: &Layout, maps: &[Map], dpi: f64) -> Vec<TableCut> {
         let asked = asked_columns(look, ds.fields.len());
         let shown_rows = (fit.rows, (*rows).min(listable));
         let shown_cols = (fit.cols.min(asked), asked);
-        (shown_rows.0 < shown_rows.1 || shown_cols.0 < shown_cols.1).then(|| TableCut {
-            id: e.id,
-            name: e.name.clone(),
-            layout: None,
-            rows: shown_rows,
-            cols: shown_cols,
-        })
+        // Spelled as stored, as the rows are ordered.
+        let lost_sort = sort.as_ref().filter(|name| ds.fields.iter().all(|f| f.name != **name)).cloned();
+        let table = TableCut { id: e.id, name: e.name.clone(), layout: None, rows: shown_rows, cols: shown_cols, lost_sort };
+        (table.is_cut() || table.lost_sort.is_some()).then_some(table)
     });
     cut.collect()
 }
 
-/// One notice for the tables [`tables_cut`] found: each with what it shows of what it is asked
-/// to, the first ten by name and id, and how many more. `None` when there are none.
-pub fn table_cut_notice(cut: &[TableCut]) -> Option<String> {
+/// A table as a notice names it: by name and id, and in a report by its layout.
+fn named(t: &TableCut) -> String {
+    let layout = t.layout.as_ref().map(|l| format!(" in \"{}\"", notice_cut(l))).unwrap_or_default();
+    format!("\"{}\" ({}){layout}", notice_cut(&t.name), t.id)
+}
+
+/// The first ten of `tables`, each as `said` says it, and how many more.
+fn listed(tables: &[&TableCut], said: impl Fn(&TableCut) -> String) -> String {
+    let mut each = tables.iter().take(10).map(|t| said(t)).collect::<Vec<_>>().join("; ");
+    if tables.len() > 10 {
+        each.push_str(&format!("; and {} more", tables.len() - 10));
+    }
+    each
+}
+
+/// What to say of the tables [`tables_cut`] found: one notice for those whose boxes leave rows or
+/// columns out, and one for those whose sort field is gone.
+pub fn table_notices(found: &[TableCut]) -> impl Iterator<Item = String> {
+    [table_cut_notice(found), table_sort_notice(found)].into_iter().flatten()
+}
+
+/// One notice for the tables whose sort field is gone, each with that field. `None` when there are
+/// none.
+fn table_sort_notice(found: &[TableCut]) -> Option<String> {
+    let lost: Vec<&TableCut> = found.iter().filter(|t| t.lost_sort.is_some()).collect();
+    let field = |t: &TableCut| notice_cut(t.lost_sort.as_deref().unwrap_or_default()).to_string();
+    match lost.as_slice() {
+        [] => None,
+        [t] => Some(format!(
+            "Table {}: its layer no longer has the field \"{}\" it sorts by, so its rows come in the layer's order; choose another field to sort by, or none",
+            named(t),
+            field(t)
+        )),
+        _ => Some(format!(
+            "{} tables sort by a field their layer no longer has, so their rows come in the layer's order: {}; choose another field to sort each by, or none",
+            lost.len(),
+            listed(&lost, |t| format!("{} by \"{}\"", named(t), field(t)))
+        )),
+    }
+}
+
+/// One notice for the tables whose boxes leave some out: each with what it shows of what it is
+/// asked to, the first ten by name and id, and how many more. `None` when there are none.
+fn table_cut_notice(found: &[TableCut]) -> Option<String> {
+    let cut: Vec<&TableCut> = found.iter().filter(|t| t.is_cut()).collect();
     let shown = |t: &TableCut| {
         let part = |(shown, asked): (usize, usize), what: &str| (shown < asked).then(|| format!("{shown} of {asked} {what}"));
         [part(t.rows, "rows"), part(t.cols, "columns")].into_iter().flatten().collect::<Vec<_>>().join(" and ")
     };
-    let named = |t: &TableCut| {
-        let layout = t.layout.as_ref().map(|l| format!(" in \"{}\"", notice_cut(l))).unwrap_or_default();
-        format!("\"{}\" ({}){layout}", notice_cut(&t.name), t.id)
-    };
-    match cut {
+    match cut.as_slice() {
         [] => None,
         [t] => Some(format!(
             "Table {}: its box shows {}; make it larger, reduce its text size, or show fewer rows or fields",
             named(t),
             shown(t)
         )),
-        _ => {
-            let mut each = cut.iter().take(10).map(|t| format!("{} {}", named(t), shown(t))).collect::<Vec<_>>().join("; ");
-            if cut.len() > 10 {
-                each.push_str(&format!("; and {} more", cut.len() - 10));
-            }
-            Some(format!(
-                "{} tables show only part of what they are asked to: {each}; make them larger, reduce their text size, or show fewer rows or fields",
-                cut.len()
-            ))
-        }
+        _ => Some(format!(
+            "{} tables show only part of what they are asked to: {}; make them larger, reduce their text size, or show fewer rows or fields",
+            cut.len(),
+            listed(&cut, |t| format!("{} {}", named(t), shown(t)))
+        )),
     }
 }
 

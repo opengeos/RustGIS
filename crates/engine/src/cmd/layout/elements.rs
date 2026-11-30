@@ -313,7 +313,8 @@ pub(in crate::cmd::layout) fn held_rows(p: &Value) -> Option<String> {
     (n != kept).then(|| format!("rows {n} held to {kept} ({least} to {most})"))
 }
 
-/// Says the rows and columns the box of the table `id` of layout `li` leaves out (#3416),
+/// Says the rows and columns the box of the table `id` of layout `li` leaves out (#3416), and a
+/// sort field its layer no longer has (#3409),
 /// measured as [`super::text::text_fit_loss`] measures a text; nothing of another element.
 pub(in crate::cmd::layout) fn say_table_cut(s: &mut Session, li: usize, id: u32) {
     let Some(l) = s.project.layouts.get(li) else { return };
@@ -321,14 +322,14 @@ pub(in crate::cmd::layout) fn say_table_cut(s: &mut Session, li: usize, id: u32)
     // Nothing is drawn here, so a layer read in place counts the rows it holds now.
     let mut cut = rustgis_render::layout::tables_cut(l, &s.project.maps, 300.0);
     cut.retain(|t| t.id == id);
-    if let Some(note) = rustgis_render::layout::table_cut_notice(&cut) {
+    for note in rustgis_render::layout::table_notices(&cut) {
         s.warn(note);
     }
 }
 
 /// What a table is given that changes what its box holds, or shows it.
-pub(in crate::cmd::layout) const TABLE_FIT_KEYS: [&str; 9] =
-    ["w", "h", "rows", "fields", "textSize", "header", "selectedOnly", "layer", "visible"];
+pub(in crate::cmd::layout) const TABLE_FIT_KEYS: [&str; 10] =
+    ["w", "h", "rows", "fields", "textSize", "header", "sort", "selectedOnly", "layer", "visible"];
 
 /// Says what [`held_to_limits`] found, in one notice for the command `title`.
 pub(in crate::cmd::layout) fn say_held(s: &mut Session, title: &str, held: Vec<String>) {

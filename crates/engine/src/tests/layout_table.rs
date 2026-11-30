@@ -636,3 +636,55 @@ fn selected_rows_alone_are_counted_as_asked_for() {
     // Turned off, all twenty are asked for again.
     assert_eq!(cut_said(&mut s, "layout.update", json!({"element": id, "selectedOnly": false})), [cut(&s, id, "1 of 20 rows")]);
 }
+
+/// What `command` with `p` says of tables whose sort field is gone.
+fn unsorted_said(s: &mut Session, command: &str, p: Value) -> Vec<String> {
+    let mark = s.notice_mark();
+    s.run(command, &p).unwrap();
+    s.notices_since(mark).iter().map(|n| n.text.clone()).filter(|t| t.contains("no longer")).collect()
+}
+
+/// A table sorted by a field its layer then loses draws in the layer's order: a change to it, an
+/// export and a report say so (#3409), and say nothing while the field is there.
+#[test]
+fn a_lost_sort_field_is_said_by_changes_exports_and_reports() {
+    let mut s = parcels();
+    let (id, _) = added(&mut s, 100.0, 100.0, json!({"rows": 5, "sort": "f2"}));
+    let dir = Dir::new("unsorted");
+    let export =
+        |s: &mut Session, ext: &str| unsorted_said(s, "layout.export", json!({"path": dir.0.join(format!("page.{ext}")), "dpi": 36}));
+    let report = |s: &mut Session| unsorted_said(s, "report.export", json!({"report": "R", "path": dir.0.join("r.pdf"), "dpi": 36}));
+    s.run("report.new", &json!({"layer": "Few", "name": "R"})).unwrap();
+    for _ in 0..2 {
+        s.run("report.existingTemplate", &json!({"report": "R", "layout": "Tables", "end": true})).unwrap();
+    }
+    assert!(export(&mut s, "png").is_empty() && report(&mut s).is_empty());
+    assert!(unsorted_said(&mut s, "layout.update", json!({"element": id, "rows": 4})).is_empty());
+    s.run("edit.deleteField", &json!({"layer": "Parcels", "field": "f2"})).unwrap();
+    let name = s.project.layouts[0].element(id as u32).unwrap().name.clone();
+    let one = format!(
+        "Table \"{name}\" ({id}): its layer no longer has the field \"f2\" it sorts by, so its rows come in the layer's order; choose another field to sort by, or none"
+    );
+    for ext in ["png", "pdf", "svg"] {
+        assert_eq!(export(&mut s, ext), std::slice::from_ref(&one), "{ext}");
+    }
+    assert_eq!(report(&mut s), [format!("The report: {}", in_layout(&one, id, "Tables"))]);
+    assert_eq!(unsorted_said(&mut s, "layout.update", json!({"element": id, "rows": 3})), std::slice::from_ref(&one));
+    // Two of them, in one notice; cut as well, each kind says its own.
+    let (other, _) = added(&mut s, 100.0, 100.0, json!({"rows": 3, "sort": "f3", "y": 110}));
+    s.run("edit.deleteField", &json!({"layer": "Parcels", "field": "f3"})).unwrap();
+    let second = s.project.layouts[0].element(other as u32).unwrap().name.clone();
+    let both = format!(
+        "2 tables sort by a field their layer no longer has, so their rows come in the layer's order: \"{name}\" ({id}) by \"f2\"; \"{second}\" ({other}) by \"f3\"; choose another field to sort each by, or none"
+    );
+    assert_eq!(export(&mut s, "png"), [both]);
+    let mark = s.notice_mark();
+    s.run("layout.update", &json!({"element": other, "h": 9})).unwrap();
+    let said: Vec<String> = s.notices_since(mark).iter().map(|n| n.text.clone()).collect();
+    assert_eq!(said.iter().filter(|t| t.contains("box shows")).count(), 1, "{said:?}");
+    assert_eq!(said.iter().filter(|t| t.contains("no longer")).count(), 1, "{said:?}");
+    // Sorted by a field it has, or by none, there is nothing to say.
+    assert!(unsorted_said(&mut s, "layout.update", json!({"element": id, "sort": "f1"})).is_empty());
+    assert!(unsorted_said(&mut s, "layout.update", json!({"element": other, "sort": null})).is_empty());
+    assert!(export(&mut s, "png").is_empty());
+}

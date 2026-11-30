@@ -112,7 +112,7 @@ pub fn layout_png(s: &mut Session, li: usize, dpi: f64, region: Option<[f64; 4]>
         s.warn(note);
     }
     say_unfitted_legends(s, &unfitted);
-    if let Some(note) = rustgis_render::layout::table_cut_notice(&cut) {
+    for note in rustgis_render::layout::table_notices(&cut) {
         s.warn(note);
     }
     for note in chart_notice_lines(&layout, &charts) {
@@ -306,7 +306,11 @@ pub(in crate::cmd::layout) fn layout_bytes_inner(
             // Counted once the page is drawn: a layer read in place holds that page's rows.
             if let Some(layout) = s.project.layouts.get(li) {
                 for table in rustgis_render::layout::tables_cut(layout, &s.project.maps, dpi) {
-                    cut.entry(table.id).or_insert(table);
+                    // As the first page that cuts it counts it; a lost sort field is every page's.
+                    let kept = cut.entry(table.id).or_insert_with(|| table.clone());
+                    if !kept.is_cut() {
+                        *kept = table;
+                    }
                 }
             }
             // A cancelled export stops here, its layout put back below.
@@ -343,7 +347,7 @@ pub(in crate::cmd::layout) fn layout_bytes_inner(
         s.warn(note);
     }
     say_unfitted_legends(s, &unfitted);
-    if let Some(note) = rustgis_render::layout::table_cut_notice(&cut.into_values().collect::<Vec<_>>()) {
+    for note in rustgis_render::layout::table_notices(&cut.into_values().collect::<Vec<_>>()) {
         s.warn(note);
     }
     for note in chart_notice_lines(&saved, &charts) {
@@ -592,7 +596,7 @@ fn layout_svg(s: &mut Session, li: usize, dpi: f64, download: Option<(crate::cmd
     let (text, pictured) = drawn?;
     let chart_notes = chart_notice_lines(layout, &charts);
     // After drawing, as the other exports count.
-    let cut = rustgis_render::layout::table_cut_notice(&rustgis_render::layout::tables_cut(layout, &s.project.maps, dpi));
+    let cut = rustgis_render::layout::tables_cut(layout, &s.project.maps, dpi);
     for note in [note, rustgis_render::layout::sections_notice(&gaps, 1)].into_iter().flatten() {
         s.warn(note);
     }
@@ -601,7 +605,7 @@ fn layout_svg(s: &mut Session, li: usize, dpi: f64, download: Option<(crate::cmd
         s.warn(note);
     }
     say_unfitted_legends(s, &unfitted);
-    if let Some(note) = cut {
+    for note in rustgis_render::layout::table_notices(&cut) {
         s.warn(note);
     }
     for note in chart_notes {
