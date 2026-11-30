@@ -110,24 +110,21 @@ fn an_installed_family_is_kept_as_the_font_names_it() {
 #[test]
 fn a_bad_font_or_fallback_is_refused() {
     let (mut s, id) = arrowed(json!({}));
-    for bad in [
-        json!({"font": "  "}),
-        json!({"font": 2}),
-        json!({"font": ["serif"]}),
-        json!({"fallback": "serif"}),
-        json!({"font": "serif", "fallback": "sans"}),
-        json!({"font": "Arial", "fallback": "mono"}),
+    let name = "font must be sans, serif or an installed font family's name";
+    for (bad, said) in [
+        (json!({"font": "  "}), name),
+        (json!({"font": 2}), name),
+        (json!({"font": ["serif"]}), name),
+        (json!({"fallback": "serif"}), "fallback goes with a font family's name"),
+        (json!({"font": "serif", "fallback": "sans"}), "fallback goes with a font family's name, not sans or serif"),
+        (json!({"font": "Arial", "fallback": "mono"}), "fallback must be sans or serif"),
     ] {
         let mut add = bad.clone();
         add["kind"] = json!("northArrow");
+        refused(&mut s, "layout.addElement", add, said);
         let mut change = bad;
         change["element"] = json!(id);
-        for (command, params) in [("layout.addElement", add), ("layout.update", change)] {
-            // Refused for the value, not because a north arrow takes no font.
-            let err = s.run(command, &params).expect_err(&params.to_string());
-            assert!(!err.contains("only text elements"), "{params}: {err}");
-            refused(&mut s, command, params, "fa");
-        }
+        refused(&mut s, "layout.update", change, said);
     }
 }
 
