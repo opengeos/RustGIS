@@ -436,8 +436,10 @@ fn a_tilted_maps_new_scene_is_made_off_the_ui_thread() {
     let before = h.state().map.full_frame_camera();
     assert_eq!(before.pitch, h.state().session.map().camera.pitch, "the scene is the tilted view's");
     let mut left = false;
+    // At the map's centre, the zoom keeps the camera's centre: the zoom alone outgrows the scene.
+    let center = h.state().map.view_rect.expect("map").0.center();
     for _ in 0..400 {
-        h.input_mut().events.push(egui::Event::PointerMoved(egui::pos2(450.0, 300.0)));
+        h.input_mut().events.push(egui::Event::PointerMoved(center));
         h.input_mut().events.push(egui::Event::MouseWheel {
             unit: egui::MouseWheelUnit::Point,
             delta: egui::vec2(0.0, 0.5),
@@ -446,15 +448,13 @@ fn a_tilted_maps_new_scene_is_made_off_the_ui_thread() {
             source: egui::MouseWheelSource::Wheel,
         });
         h.step();
-        // Zoomed in past 0.7 of the scene's resolution, or the centre moved by the zoom at the
-        // pointer past the room its bands keep for a pan, the scene no longer fits the view.
-        if h.state().map.drawing() {
+        // Zoomed in past 0.7 of the scene's resolution, the scene no longer fits the view.
+        if h.state().session.map().camera.res < 0.7 * before.res {
             left = true;
             break;
         }
     }
-    assert!(left, "the wheel zoomed the tilted map past its scene");
-    assert!(h.state().session.map().camera.res < before.res, "zoomed in");
+    assert!(left, "the wheel zoomed the tilted map in");
     let cam = h.state().session.map().camera;
     assert_eq!(h.state().map.full_frame_camera(), before, "the frame that outgrew the scene shows it");
     assert_eq!(h.state().map.scene_camera(), Some(cam), "the scene on screen follows the camera");

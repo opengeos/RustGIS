@@ -502,10 +502,12 @@ pub(crate) fn stroke_reach(g: &Geometry, s: &Symbol, wireframe: bool, ppp: f32, 
 /// (`side`) or more: such a stroke makes the layer one mesh, which a feature left out here mustn't
 /// change.
 fn ground_reach(layer: &Layer, tiling: &Tiling<'_>, side: f64, wireframe: bool, ppp: f32, map_per_px: f64) -> Option<f64> {
-    // Stacked strokes and symbols by feature (`symbol_by`, `size_by`, a class expression) aren't
-    // in `widest_stroke`: such a layer isn't meshed on the GPU (`render_frame`'s `gpu_layer`),
-    // and is left unfiltered here too, should it ever be.
+    // What can stroke a feature wider than `widest_stroke` says (stacked strokes and fills, symbols
+    // by feature: `symbol_by`, `size_by`, a class expression) keeps a layer off the GPU
+    // (`render_frame`'s `gpu_layer`, which also leaves out what draws no stroke here), and leaves
+    // it unfiltered here too, should it ever be meshed.
     let by_feature = layer.has_strokes()
+        || layer.has_fills()
         || !layer.symbol_by.is_empty()
         || (layer.size_by.is_some() && rustgis_map::symbol_by::SizeBy::applies_to(layer))
         || layer.renderer.expression().is_some();
