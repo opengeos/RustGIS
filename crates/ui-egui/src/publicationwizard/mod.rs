@@ -16,7 +16,7 @@ use crate::{RustGisApp, i18n, theme::Tokens};
 use accent::accent_step;
 use arrange::{Arrangement, arrange_step};
 use elements::{Elements, elements_step};
-use map::{Area, area_extent, map_step};
+use map::{Area, Coords, area_extent, map_step};
 use review::review_step;
 use rustgis_engine::Session;
 use rustgis_engine::cmd::layout::{
@@ -112,7 +112,7 @@ pub struct Draft {
     pub area: Area,
     /// West, south, east and north as typed for [`Area::Coordinates`], filled from the view when
     /// it is first picked and kept while another choice is.
-    pub coords: Option<[f64; 4]>,
+    pub coords: Option<Coords>,
     /// The layout's name; empty leaves it to the command.
     pub name: String,
     pub style: String,
@@ -630,11 +630,14 @@ pub fn show(app: &mut RustGisApp, ctx: &egui::Context) {
     // A layout the command refuses is said (a map with no extent), and the wizard stays.
     if create {
         let held = d.arrangement.held(&app.session).map_err(String::from);
-        match held.and_then(|_| area_extent(&app.session, &d.area, d.coords)) {
+        match held.and_then(|_| area_extent(&app.session, &d.area, d.coords.as_ref())) {
             Ok(extent) => {
                 let mut params = d.sent(&app.session);
-                if let Some(extent) = extent {
-                    params["extent"] = json!(extent);
+                if let Some(Coords { sides, crs }) = extent {
+                    params["extent"] = json!(sides);
+                    if let Some(crs) = crs {
+                        params["crs"] = json!(crs);
+                    }
                 }
                 if crate::ribbon::make_publication(app, params) {
                     close = true;

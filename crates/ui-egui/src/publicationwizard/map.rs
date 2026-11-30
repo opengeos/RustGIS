@@ -2,7 +2,9 @@
 use super::*;
 use crate::dialogs::MapOwner;
 use rustgis_engine::cmd::workspace::view_extent;
-use rustgis_engine::map::Layer;
+use rustgis_engine::geom::Coord;
+use rustgis_engine::map::projection::Flat;
+use rustgis_engine::map::{Layer, Projection};
 
 /// Which area the map frame shows.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -15,9 +17,25 @@ pub enum Area {
     Layer { map: MapOwner, layer: u64 },
     /// The selected features of the map it was picked in.
     Selection { map: MapOwner },
-    /// The coordinates typed ([`Draft::coords`]), whichever flat map is active; a map on the globe
-    /// takes none.
+    /// The coordinates typed ([`Draft::coords`]), whichever flat map is active: the map step
+    /// converts them to its system. A map on the globe takes none.
     Coordinates,
+}
+
+/// An area as `layout.publication` takes it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Coords {
+    /// West, south, east and north.
+    pub sides: [f64; 4],
+    /// The code of the map's system the sides are in; none for longitude and latitude.
+    pub crs: Option<String>,
+}
+
+impl From<[f64; 4]> for Coords {
+    /// Longitude and latitude.
+    fn from(sides: [f64; 4]) -> Self {
+        Coords { sides, crs: None }
+    }
 }
 
 /// The name `layout.publication` gives when none is: data, not translated.
@@ -27,18 +45,45 @@ const DEFAULT_NAME: &str = "Publication";
 /// ±90 edge half of it is cut off again.
 const MIN_SIDE: f64 = 0.01;
 
+/// The cells a side of the grid that takes coordinates from one system to another: a rectangle's
+/// sides, and what lies inside it, may reach past its corners there.
+const GRID: u32 = 8;
+
+/// The system a map's coordinates are typed in: its code and the metres in one of its units; none
+/// where they are longitude and latitude. That is a map of the Earth in a system of its own with no
+/// world edge ([`Flat::direct_system`]) whose axes point east, then north, as the pointer readout
+/// asks of an easting and northing. On Web Mercator and the world projections the box in degrees is
+/// the area framed, or no one has an area in their units.
+fn typed_in(map: &rustgis_engine::map::Map) -> Option<(String, f64)> {
+    if !map.body().is_earth() {
+        return None;
+    }
+    let flat = map.flat();
+    let crs = flat.direct_system()?;
+    let Flat::Custom(p) = flat else { return None };
+    (p.axis_directions() == [(1.0, 0.0), (0.0, 1.0)]).then(|| (crs.label(), p.to_meter()))
+}
+
+/// `sides` rounded outward to what a field starts on: five decimals of a degree, whole units of a
+/// map's system.
+fn outward([w, s, e, n]: [f64; 4], projected: bool) -> [f64; 4] {
+    let per = if projected { 1.0 } else { 1e5 };
+    let down = |v: f64| (v * per).floor() / per;
+    let up = |v: f64| (v * per).ceil() / per;
+    [down(w), down(s), up(e), up(n)]
+}
+
 /// What a pick names in the session now.
 enum Held<'a> {
     View,
     Layer(&'a Layer),
     Selection,
-    /// West, south, east and north.
-    Coordinates([f64; 4]),
+    Coordinates(Coords),
 }
 
 /// What `area` names now, or why it no longer holds: the one check the step, the review and Create
 /// share, so a stale pick reads the same in the three. It reads no places, as it runs every frame.
-fn held<'a>(s: &'a Session, area: &Area, coords: Option<[f64; 4]>) -> Result<Held<'a>, &'static str> {
+fn held<'a>(s: &'a Session, area: &Area, coords: Option<&Coords>) -> Result<Held<'a>, &'static str> {
     let map = s.map();
     match area {
         Area::View => Ok(Held::View),
@@ -54,9 +99,16 @@ fn held<'a>(s: &'a Session, area: &Area, coords: Option<[f64; 4]>) -> Result<Hel
         Area::Selection { .. } if map.selection_count() == 0 => Err(tl!("Nothing is selected: pick the map extent again.")),
         Area::Selection { .. } => Ok(Held::Selection),
         Area::Coordinates if map.projection.is_globe() => Err(on_globe()),
-        // What `layout.publication` asks of an `extent`; the fields keep it to the Earth.
+        Area::Coordinates if coords.is_some_and(|c| c.crs != typed_in(map).map(|s| s.0)) => {
+            Err(tl!("The map's coordinate system changed since the coordinates were typed: go back to the Map step"))
+        }
+        // What `layout.publication` asks of an `extent`.
         Area::Coordinates => coords
-            .filter(|[w, s, e, n]| w < e && s < n)
+            .filter(|c| {
+                let [w, s, e, n] = c.sides;
+                w < e && s < n
+            })
+            .cloned()
             .map(Held::Coordinates)
             .ok_or_else(|| tl!("West must be less than East, and South less than North.")),
     }
@@ -66,34 +118,102 @@ fn on_globe() -> &'static str {
     tl!("A map on the globe takes no coordinates: pick another map extent.")
 }
 
-/// What the coordinate fields start on: the view, rounded outward to the five decimals they show;
-/// the whole Earth where the view has nothing to frame.
-fn from_view(s: &Session) -> [f64; 4] {
-    let [w, so, e, n] = framed(view_extent(s)).unwrap_or([-180.0, -90.0, 180.0, 90.0]);
-    let down = |v: f64| (v * 1e5).floor() / 1e5;
-    let up = |v: f64| (v * 1e5).ceil() / 1e5;
-    [down(w).max(-180.0), down(so).max(-90.0), up(e).min(180.0), up(n).min(90.0)]
+/// What the coordinate fields start on: the view, rounded outward. In a map's system, its
+/// rectangle there; in degrees, the box around it, or the whole Earth where it has nothing to
+/// frame.
+fn from_view(s: &Session) -> Coords {
+    if let Some((crs, _)) = typed_in(s.map()) {
+        let (w, h) = s.view_size;
+        let e = s.map().camera.extent(w, h);
+        return Coords { sides: outward([e.min_x, e.min_y, e.max_x, e.max_y], true), crs: Some(crs) };
+    }
+    in_degrees(framed(view_extent(s)).unwrap_or([-180.0, -90.0, 180.0, 90.0])).into()
+}
+
+/// `sides` in degrees as the fields start on them, kept to the Earth.
+fn in_degrees(sides: [f64; 4]) -> [f64; 4] {
+    let [w, s, e, n] = outward(sides, false);
+    [w.max(-180.0), s.max(-90.0), e.min(180.0), n.min(90.0)]
+}
+
+/// `held` in the system the coordinates of `map` are typed in now: the box around the places of a
+/// grid over it. None when none of them has a place there.
+fn converted(map: &rustgis_engine::map::Map, held: &Coords) -> Option<Coords> {
+    let from = match &held.crs {
+        Some(code) => Some(Flat::of(&Projection::from_code(code).ok()?)),
+        None => None,
+    };
+    let crs = typed_in(map).map(|s| s.0);
+    let to = crs.is_some().then(|| map.flat());
+    let [w, s, e, n] = held.sides;
+    let at = |min: f64, max: f64, i: u32| min + (max - min) * f64::from(i) / f64::from(GRID);
+    let mut got = Extent::EMPTY;
+    for (i, j) in (0..=GRID).flat_map(|i| (0..=GRID).map(move |j| (i, j))) {
+        let c = Coord::new(at(w, e, i), at(s, n, j));
+        let place = match &from {
+            Some(f) => f.inverse(c),
+            None => Some(c),
+        };
+        let there = match &to {
+            Some(f) => place.and_then(|c| f.forward_checked(c)),
+            None => place,
+        };
+        if let Some(c) = there {
+            got.expand(c);
+        }
+    }
+    let sides = if to.is_none() {
+        in_degrees(framed(got)?)
+    } else if got.is_empty() {
+        return None;
+    } else {
+        outward([got.min_x, got.min_y, got.max_x, got.max_y], true)
+    };
+    Some(Coords { sides, crs })
+}
+
+/// A value typed or pasted in a map's units: with the unit and axis the pointer readout writes
+/// after it, and a decimal comma too, but for one with exactly three digits after it, which may
+/// part the thousands.
+fn in_map_units(text: &str) -> Option<f64> {
+    let text = text.trim();
+    let text = ["ftUSE", "ftUSN", "ftUS", "ftE", "ftN", "mE", "mN", "E", "N"]
+        .iter()
+        .find_map(|unit| text.strip_suffix(unit))
+        .map_or(text, str::trim_end);
+    if text.rsplit_once(',').is_some_and(|(_, after)| after.len() == 3 && after.bytes().all(|b| b.is_ascii_digit())) {
+        return None;
+    }
+    number(text)
+}
+
+/// A finite number, with a decimal comma or point.
+fn number(text: &str) -> Option<f64> {
+    text.replace(',', ".").replace('\u{2212}', "-").parse::<f64>().ok().filter(|v| v.is_finite())
 }
 
 /// The four fields of the coordinates, written to the draft as they change: no command runs, so a
 /// value holds even when Next is pressed while it is being typed.
-fn coordinate_fields(ui: &mut egui::Ui, coords: &mut [f64; 4]) {
+fn coordinate_fields(ui: &mut egui::Ui, coords: &mut Coords, res: f64) {
+    let projected = coords.crs.is_some();
     egui::Grid::new("publication_wizard_coordinates").num_columns(2).spacing(egui::vec2(8.0, 4.0)).show(ui, |ui| {
         for (text, at, most) in [(tl!("West"), 0, 180.0), (tl!("East"), 2, 180.0), (tl!("South"), 1, 90.0), (tl!("North"), 3, 90.0)] {
             let label = ui.label(text);
-            if let Some(v) = coords.get_mut(at) {
-                // A decimal comma too, which egui's own parser reads as no number, and a degree sign
-                // pasted with the value. Finite numbers only: the range would take NaN as a limit.
-                let field = egui::DragValue::new(v).range(-most..=most).speed(0.01).max_decimals(5).custom_parser(|t| {
-                    t.trim()
-                        .trim_end_matches('°')
-                        .trim_end()
-                        .replace(',', ".")
-                        .replace('\u{2212}', "-")
-                        .parse::<f64>()
-                        .ok()
-                        .filter(|v| v.is_finite())
-                });
+            if let Some(v) = coords.sides.get_mut(at) {
+                // A decimal comma too, which egui's own parser reads as no number. Finite numbers
+                // only: the range would take NaN as a limit.
+                let field = if projected {
+                    // A drag moves by the view's pixels. Read once typed, not key by key: "512,34"
+                    // on the way to the ambiguous "512,345" would otherwise stay.
+                    egui::DragValue::new(v).speed(res).max_decimals(3).update_while_editing(false).custom_parser(in_map_units)
+                } else {
+                    // A degree sign pasted with the value too.
+                    egui::DragValue::new(v)
+                        .range(-most..=most)
+                        .speed(0.01)
+                        .max_decimals(5)
+                        .custom_parser(|t| number(t.trim().trim_end_matches('°').trim_end()))
+                };
                 ui.add(field).labelled_by(label.id);
             }
             ui.end_row();
@@ -117,7 +237,7 @@ pub(super) fn map_step(ui: &mut egui::Ui, s: &Session, d: &mut Draft) {
         ui.end_row();
         ui.label("");
         // A pick that no longer holds marks nothing.
-        let marked = held(s, &d.area, d.coords);
+        let marked = held(s, &d.area, d.coords.as_ref());
         ui.horizontal(|ui| {
             let picked = match marked {
                 Ok(Held::Layer(l)) => Some(l),
@@ -162,7 +282,10 @@ pub(super) fn map_step(ui: &mut egui::Ui, s: &Session, d: &mut Draft) {
         let coordinates = egui::RadioButton::new(d.area == Area::Coordinates, tl!("Coordinates"));
         if ui
             .add_enabled(!map.projection.is_globe(), coordinates)
-            .on_hover_text(tl!("An area typed as longitude and latitude (WGS 84), in decimal degrees."))
+            .on_hover_text(match typed_in(map) {
+                Some(_) => tl!("An area typed as easting and northing in the map's coordinate system."),
+                None => tl!("An area typed as longitude and latitude (WGS 84), in decimal degrees."),
+            })
             .on_disabled_hover_text(on_globe())
             .clicked()
         {
@@ -172,9 +295,23 @@ pub(super) fn map_step(ui: &mut egui::Ui, s: &Session, d: &mut Draft) {
         if d.area == Area::Coordinates {
             ui.label("");
             ui.vertical(|ui| {
-                coordinate_fields(ui, d.coords.get_or_insert_with(|| from_view(s)));
+                let coords = d.coords.get_or_insert_with(|| from_view(s));
+                let system = typed_in(map);
+                // Typed in another system: converted as the step shows. The globe takes none.
+                if !map.projection.is_globe() && coords.crs.as_ref() != system.as_ref().map(|s| &s.0) {
+                    *coords = converted(map, coords).unwrap_or_else(|| from_view(s));
+                }
+                coordinate_fields(ui, coords, map.camera.res);
+                if let Some((crs, to_meter)) = &system {
+                    let line = match crate::coordreadout::unit_of(*to_meter) {
+                        "" => i18n::fmt("Easting and northing in {crs}", &[("crs", crs)]),
+                        unit => i18n::fmt("Easting and northing in {crs} ({unit})", &[("crs", crs), ("unit", unit)]),
+                    };
+                    ui.set_max_width(field_width(ui));
+                    ui.add(egui::Label::new(line).wrap());
+                }
                 // Read after the fields: this frame's pick and values, not the ones it began with.
-                if let Err(why) = held(s, &d.area, d.coords) {
+                if let Err(why) = held(s, &d.area, d.coords.as_ref()) {
                     ui.set_max_width(field_width(ui));
                     ui.add(egui::Label::new(egui::RichText::new(why).color(ui.visuals().warn_fg_color)).wrap());
                 }
@@ -199,17 +336,21 @@ pub(super) fn name_label(s: &Session, name: &str) -> String {
 }
 
 /// How the review names the area.
-pub(super) fn area_label(s: &Session, area: &Area, coords: Option<[f64; 4]>) -> String {
+pub(super) fn area_label(s: &Session, area: &Area, coords: Option<&Coords>) -> String {
     match held(s, area, coords) {
         Ok(Held::View) => tl!("The view").to_string(),
         Ok(Held::Layer(l)) => i18n::fmt("Layer: {layer}", &[("layer", &l.name)]),
         Ok(Held::Selection) => tl!("Selected features").to_string(),
-        Ok(Held::Coordinates([w, so, e, n])) => {
-            let [w, so, e, n] = [w, so, e, n].map(|v| v.to_string());
-            i18n::fmt(
-                "West {west}, South {south}, East {east}, North {north}",
-                &[("west", &w), ("south", &so), ("east", &e), ("north", &n)],
-            )
+        Ok(Held::Coordinates(c)) => {
+            let [w, so, e, n] = c.sides.map(|v| v.to_string());
+            let sides = [("west", w.as_str()), ("south", &so), ("east", &e), ("north", &n)];
+            match &c.crs {
+                None => i18n::fmt("West {west}, South {south}, East {east}, North {north}", &sides),
+                Some(crs) => {
+                    let [w, so, e, n] = sides;
+                    i18n::fmt("West {west}, South {south}, East {east}, North {north} ({crs})", &[w, so, e, n, ("crs", crs)])
+                }
+            }
         }
         Err(_) => tl!("(none)").to_string(),
     }
@@ -233,7 +374,7 @@ fn framed(e: Extent) -> Option<[f64; 4]> {
 /// The `extent` to send for `area`, none for the view; a pick that no longer holds is an error
 /// rather than another area framed. Read once, at Create, on the UI thread where
 /// `layout.publication` runs next: it may walk the whole layer, or the whole selection.
-pub(super) fn area_extent(s: &Session, area: &Area, coords: Option<[f64; 4]>) -> Result<Option<[f64; 4]>, String> {
+pub(super) fn area_extent(s: &Session, area: &Area, coords: Option<&Coords>) -> Result<Option<Coords>, String> {
     let extent = match held(s, area, coords)? {
         Held::View => return Ok(None),
         // As typed: checked by `held`, so neither widened nor cut.
@@ -241,7 +382,9 @@ pub(super) fn area_extent(s: &Session, area: &Area, coords: Option<[f64; 4]>) ->
         Held::Layer(l) => l.shown_extent(),
         Held::Selection => s.map().selection_extent(),
     };
-    framed(extent).map(Some).ok_or_else(|| tl!("There is nothing to frame there: pick another map extent.").to_string())
+    framed(extent)
+        .map(|sides| Some(sides.into()))
+        .ok_or_else(|| tl!("There is nothing to frame there: pick another map extent.").to_string())
 }
 
 #[cfg(test)]
@@ -252,6 +395,8 @@ mod tests {
     use egui_kittest::kittest::{NodeT, Queryable};
     use rustgis_engine::data::{Dataset, GeometryType};
     use rustgis_engine::geom::{Coord, lonlat_to_merc};
+    use rustgis_engine::map::Projection;
+    use rustgis_engine::map::projection::Flat;
 
     fn close(got: Option<[f64; 4]>, want: [f64; 4]) {
         let got = got.expect("an extent");
@@ -284,12 +429,12 @@ mod tests {
             (l.instance_id(), l.shown_extent(), l.extent())
         };
         assert_ne!(shown, all, "the query narrows it");
-        assert_eq!(area_extent(&app.session, &Area::Layer { map: map.clone(), layer: id }, None), Ok(framed(shown)));
+        assert_eq!(area_extent(&app.session, &Area::Layer { map: map.clone(), layer: id }, None), Ok(framed(shown).map(Coords::from)));
         app.run("select.byAttributes", json!({"layer": "Cities", "where": "name = 'Tokyo'"})).unwrap();
         let selected = app.session.map().selection_extent();
         let got = area_extent(&app.session, &Area::Selection { map }, None).unwrap();
-        assert_eq!(got, framed(selected));
-        assert!(got.is_some_and(|[w, s, e, n]| w < e && s < n), "one point, framed: {got:?}");
+        assert_eq!(got, framed(selected).map(Coords::from));
+        assert!(got.as_ref().is_some_and(|c| c.sides[0] < c.sides[2] && c.sides[1] < c.sides[3]), "one point, framed: {got:?}");
     }
 
     /// The step starts on the view; Layer picks one from the list; Selection is off with nothing
@@ -524,8 +669,12 @@ mod tests {
         h.state().dialogs.publication.as_ref().expect("the wizard is open")
     }
 
-    fn sent(h: &Wizard) -> Result<Option<[f64; 4]>, String> {
-        area_extent(&h.state().session, &draft(h).area, draft(h).coords)
+    fn sides(h: &Wizard) -> Option<[f64; 4]> {
+        draft(h).coords.as_ref().map(|c| c.sides)
+    }
+
+    fn sent(h: &Wizard) -> Result<Option<Coords>, String> {
+        area_extent(&h.state().session, &draft(h).area, draft(h).coords.as_ref())
     }
 
     fn type_into(h: &mut Wizard, field: &str, text: &str) {
@@ -544,22 +693,22 @@ mod tests {
         let view = framed(view_extent(&h.state().session)).unwrap();
         pick(&mut h, "Coordinates");
         assert_eq!(draft(&h).area, Area::Coordinates);
-        let held = draft(&h).coords.expect("filled from the view");
+        let held = sides(&h).expect("filled from the view");
         assert!(held[0] <= view[0] && held[1] <= view[1] && held[2] >= view[2] && held[3] >= view[3], "{held:?} {view:?}");
         assert!(held.iter().zip(view).all(|(a, b)| (a - b).abs() <= 1e-5), "{held:?} {view:?}");
         assert!(held.iter().all(|v| ((v * 1e5).round() - v * 1e5).abs() < 1e-6), "five decimals: {held:?}");
         for field in ["West", "East", "South", "North"] {
             h.get_by_role_and_label(Role::SpinButton, field);
         }
-        assert_eq!(sent(&h), Ok(Some(held)));
+        assert_eq!(sent(&h), Ok(Some(held.into())));
         h.state_mut().session.map_mut().camera.center.x += 1_000_000.0;
         h.run_steps(4);
-        assert_eq!(draft(&h).coords, Some(held), "the view moved");
+        assert_eq!(sides(&h), Some(held), "the view moved");
         pick(&mut h, "View");
         assert!(h.query_by_role(Role::SpinButton).is_none());
         assert_eq!(sent(&h), Ok(None));
         pick(&mut h, "Coordinates");
-        assert_eq!(draft(&h).coords, Some(held));
+        assert_eq!(sides(&h), Some(held));
     }
 
     /// A view over ±180° is cut there, as `layout.publication` cuts the view.
@@ -574,7 +723,7 @@ mod tests {
         );
         let view = framed(view_extent(&h.state().session)).unwrap();
         pick(&mut h, "Coordinates");
-        let [w, _, e, _] = draft(&h).coords.unwrap();
+        let [w, _, e, _] = sides(&h).unwrap();
         assert_eq!(e, 180.0);
         assert!(w > 0.0 && (w - view[0]).abs() <= 1e-5, "{w} {view:?}");
     }
@@ -589,7 +738,7 @@ mod tests {
             pick(&mut h, "Coordinates");
             type_into(&mut h, field, text);
             click(&mut h, "Next");
-            assert_eq!(draft(&h).coords.unwrap()[at], want, "{field}: {text}");
+            assert_eq!(sides(&h).unwrap()[at], want, "{field}: {text}");
         }
     }
 
@@ -599,7 +748,7 @@ mod tests {
         for text in ["NaN", "inf", "-infinity"] {
             let mut h = step_harness();
             pick(&mut h, "Coordinates");
-            let before = draft(&h).coords;
+            let before = draft(&h).coords.clone();
             type_into(&mut h, "West", text);
             click(&mut h, "Next");
             assert_eq!(draft(&h).coords, before, "{text}");
@@ -611,7 +760,7 @@ mod tests {
     fn a_short_drag_moves_a_field_by_hundredths() {
         let mut h = step_harness();
         pick(&mut h, "Coordinates");
-        let before = draft(&h).coords.unwrap()[0];
+        let before = sides(&h).unwrap()[0];
         let at = h.get_by_role_and_label(Role::SpinButton, "West").rect().center();
         let to = at + egui::vec2(10.0, 0.0);
         h.drag_at(at);
@@ -620,7 +769,7 @@ mod tests {
         h.run_steps(2);
         h.drop_at(to);
         h.run_steps(4);
-        let moved = (draft(&h).coords.unwrap()[0] - before).abs();
+        let moved = (sides(&h).unwrap()[0] - before).abs();
         assert!(moved > 0.0 && moved <= 0.1 + 1e-9, "moved {moved}°");
     }
 
@@ -632,7 +781,7 @@ mod tests {
             let mut h = map_wizard(
                 |a| {
                     let d = a.dialogs.publication.as_mut().unwrap();
-                    (d.area, d.coords) = (Area::Coordinates, Some(bad));
+                    (d.area, d.coords) = (Area::Coordinates, Some(bad.into()));
                 },
                 egui::vec2(1400.0, 1000.0),
             );
@@ -640,7 +789,7 @@ mod tests {
             assert_eq!(h.query_all_by_role(Role::SpinButton).count(), 4, "{bad:?}");
             let marked = h.get_by_role_and_label(Role::RadioButton, "Coordinates").accesskit_node().toggled();
             assert_eq!(marked, Some(egui::accesskit::Toggled::True), "{bad:?}");
-            assert_eq!(area_label(&h.state().session, &draft(&h).area, draft(&h).coords), "(none)");
+            assert_eq!(area_label(&h.state().session, &draft(&h).area, draft(&h).coords.as_ref()), "(none)");
             assert_eq!(sent(&h), Err(ORDER.to_string()));
             h.state_mut().dialogs.publication.as_mut().unwrap().step = Step::Review;
             h.run_steps(4);
@@ -672,7 +821,7 @@ mod tests {
     #[test]
     fn coordinates_hold_whatever_changes_in_the_session() {
         let mut app = app();
-        let coords = Some([-10.5, -20.0, 30.0, 40.25]);
+        let coords = Some(Coords::from([-10.5, -20.0, 30.0, 40.25]));
         for (command, params) in [
             ("map.rename", json!({"name": "Renamed"})),
             ("select.byAttributes", json!({"layer": "Cities", "where": "name = 'Tokyo'"})),
@@ -681,9 +830,9 @@ mod tests {
             ("map.new", json!({})),
         ] {
             app.run(command, params).unwrap();
-            assert_eq!(area_extent(&app.session, &Area::Coordinates, coords), Ok(coords), "{command}");
+            assert_eq!(area_extent(&app.session, &Area::Coordinates, coords.as_ref()), Ok(coords.clone()), "{command}");
         }
-        assert_eq!(area_label(&app.session, &Area::Coordinates, coords), "West -10.5, South -20, East 30, North 40.25");
+        assert_eq!(area_label(&app.session, &Area::Coordinates, coords.as_ref()), "West -10.5, South -20, East 30, North 40.25");
     }
 
     /// On the globe the choice is off; one picked before no longer holds, and is said.
@@ -696,13 +845,13 @@ mod tests {
             |a| {
                 globe(a);
                 let d = a.dialogs.publication.as_mut().unwrap();
-                (d.area, d.coords) = (Area::Coordinates, Some([0.0, 0.0, 1.0, 1.0]));
+                (d.area, d.coords) = (Area::Coordinates, Some([0.0, 0.0, 1.0, 1.0].into()));
             },
             egui::vec2(1400.0, 1000.0),
         );
         assert!(h.query_by_label(ON_GLOBE).is_some());
         assert_eq!(sent(&h), Err(ON_GLOBE.to_string()));
-        assert_eq!(area_label(&h.state().session, &draft(&h).area, draft(&h).coords), "(none)");
+        assert_eq!(area_label(&h.state().session, &draft(&h).area, draft(&h).coords.as_ref()), "(none)");
     }
 
     /// Create frames the typed area, for a sheet and a figure, the whole world on Mercator too.
@@ -715,7 +864,7 @@ mod tests {
             open(&mut app);
             let d = app.dialogs.publication.as_mut().unwrap();
             d.size = size.into();
-            (d.area, d.coords, d.step) = (Area::Coordinates, Some(coords), Step::Review);
+            (d.area, d.coords, d.step) = (Area::Coordinates, Some(coords.into()), Step::Review);
             let before = app.session.project.layouts.len();
             let mut h = harness(app);
             click(&mut h, "Create");
@@ -751,5 +900,293 @@ mod tests {
         open(h.state_mut());
         let d = draft(&h);
         assert!(d.area == Area::View && d.coords.is_none());
+    }
+
+    const UTM: &str = "EPSG:32633";
+    const UTM_LINE: &str = "Easting and northing in EPSG:32633 (m)";
+    const SYSTEM_CHANGED: &str = "The map's coordinate system changed since the coordinates were typed: go back to the Map step";
+    const AREA: [f64; 4] = [500_000.0, 5_000_000.0, 600_000.0, 5_100_000.0];
+
+    /// The map in `code`, its view 200 m a pixel around 550 km east, 5 050 km north.
+    fn in_system(a: &mut RustGisApp, code: &str) {
+        a.run("map.projection", json!({"type": code})).unwrap();
+        let camera = &mut a.session.map_mut().camera;
+        camera.center = Coord::new(550_000.25, 5_050_000.75);
+        camera.res = 200.0;
+    }
+
+    fn utm_harness() -> Wizard {
+        map_wizard(|a| in_system(a, UTM), egui::vec2(1400.0, 1000.0))
+    }
+
+    fn typed(sides: [f64; 4], crs: &str) -> Coords {
+        Coords { sides, crs: Some(crs.to_string()) }
+    }
+
+    /// The wizard on the map step in the map's `code`, holding `coords`.
+    fn holding(code: &str, coords: Coords) -> Wizard {
+        map_wizard(
+            |a| {
+                in_system(a, code);
+                let d = a.dialogs.publication.as_mut().unwrap();
+                (d.area, d.coords) = (Area::Coordinates, Some(coords));
+            },
+            egui::vec2(1400.0, 1000.0),
+        )
+    }
+
+    fn change(h: &mut Wizard, code: &str) {
+        h.state_mut().run("map.projection", json!({"type": code})).unwrap();
+        h.run_steps(4);
+    }
+
+    /// `got` holds the longitude/latitude places of the rectangle `old`, given in `from`, in the
+    /// system `to`.
+    fn holds_places(got: [f64; 4], old: [f64; 4], from: &str, to: &str) {
+        let flat = |code: &str| Flat::of(&Projection::from_code(code).unwrap());
+        let (from, to) = (flat(from), flat(to));
+        let [w, s, e, n] = old;
+        for c in [Coord::new(w, s), Coord::new(w, n), Coord::new(e, s), Coord::new(e, n)] {
+            let at = to.forward(from.inverse(c).unwrap()).unwrap();
+            assert!(got[0] <= at.x && at.x <= got[2] && got[1] <= at.y && at.y <= got[3], "{at:?} outside {got:?}");
+        }
+    }
+
+    /// Web Mercator, a world preset, its ESRI code and a local view keep longitude and latitude.
+    #[test]
+    fn a_map_with_no_projected_system_of_its_own_keeps_degrees() {
+        for code in ["mercator", "robinson", "ESRI:54030", "local:7.4386,46.9511"] {
+            let mut h = map_wizard(|a| drop(a.run("map.projection", json!({"type": code})).unwrap()), egui::vec2(1400.0, 1000.0));
+            pick(&mut h, "Coordinates");
+            let c = draft(&h).coords.clone().unwrap();
+            assert_eq!(c.crs, None, "{code}");
+            assert!(c.sides.iter().all(|v| v.abs() <= 180.0), "{code}: {c:?}");
+            assert!(h.query_by_label_contains("Easting and northing").is_none(), "{code}");
+        }
+    }
+
+    /// A system whose axes don't point east, then north, keeps degrees, as the pointer readout
+    /// refuses it an easting and northing.
+    #[test]
+    fn a_system_with_other_axes_keeps_degrees() {
+        for code in ["EPSG:5513", "EPSG:22285"] {
+            let mut h = map_wizard(|a| drop(a.run("map.projection", json!({"type": code})).unwrap()), egui::vec2(1400.0, 1000.0));
+            pick(&mut h, "Coordinates");
+            assert_eq!(draft(&h).coords.as_ref().unwrap().crs, None, "{code}");
+        }
+    }
+
+    /// On a map in a projected system the fields start on the view's rectangle there, rounded
+    /// outward to whole units, and the step names the system and its unit.
+    #[test]
+    fn a_projected_map_starts_on_the_view_in_its_units() {
+        let mut h = utm_harness();
+        pick(&mut h, "Coordinates");
+        let c = draft(&h).coords.clone().unwrap();
+        assert_eq!(c.crs.as_deref(), Some(UTM));
+        let (w, height) = h.state().session.view_size;
+        let view = h.state().session.map().camera.extent(w, height);
+        let want = [view.min_x.floor(), view.min_y.floor(), view.max_x.ceil(), view.max_y.ceil()];
+        assert_eq!(c.sides, want);
+        assert!(h.query_by_label(UTM_LINE).is_some());
+        let feet = holding("EPSG:2263", typed([900_000.0, 100_000.0, 1_000_000.0, 200_000.0], "EPSG:2263"));
+        assert!(feet.query_by_label("Easting and northing in EPSG:2263 (ftUS)").is_some());
+    }
+
+    /// Typed in the map's units: a decimal comma or point, no cut at ±180, and the unit and axis
+    /// the pointer readout writes pasted with it.
+    #[test]
+    fn a_value_in_map_units_is_read_whole() {
+        for (text, want) in [
+            ("512345,5", 512_345.5),
+            ("512345.5", 512_345.5),
+            ("-512345", -512_345.0),
+            ("2600000 mE", 2_600_000.0),
+            ("1200000 mN", 1_200_000.0),
+            ("512345 ftUS", 512_345.0),
+            ("512345 ftUSE", 512_345.0),
+            ("512345 ftUSN", 512_345.0),
+            ("512345 ftE", 512_345.0),
+            ("512345 ftN", 512_345.0),
+            ("512345 E", 512_345.0),
+            ("512345 N", 512_345.0),
+        ] {
+            let mut h = utm_harness();
+            pick(&mut h, "Coordinates");
+            type_into(&mut h, "West", text);
+            click(&mut h, "Next");
+            assert_eq!(sides(&h).unwrap()[0], want, "{text}");
+        }
+    }
+
+    /// A comma with exactly three digits after it may part the thousands, and what is no finite
+    /// number names no place: both leave the field as it was, typed key by key too.
+    #[test]
+    fn an_ambiguous_or_unreadable_value_leaves_a_field_in_map_units() {
+        for text in ["512,345", "1,234,567", "512,345 mE", "NaN", "inf"] {
+            for key_by_key in [false, true] {
+                let mut h = utm_harness();
+                pick(&mut h, "Coordinates");
+                let before = sides(&h);
+                h.get_by_role_and_label(Role::SpinButton, "West").click();
+                h.run_steps(4);
+                let parts: Vec<String> = if key_by_key { text.chars().map(String::from).collect() } else { vec![text.to_string()] };
+                for part in parts {
+                    h.event(egui::Event::Text(part));
+                    h.run_steps(2);
+                }
+                click(&mut h, "Next");
+                assert_eq!(sides(&h), before, "{text}, key by key: {key_by_key}");
+            }
+        }
+        // In degrees the comma is the decimal one, whatever follows it.
+        let mut h = step_harness();
+        pick(&mut h, "Coordinates");
+        type_into(&mut h, "West", "40,125");
+        click(&mut h, "Next");
+        assert_eq!(sides(&h).unwrap()[0], 40.125);
+    }
+
+    /// Create sends the rectangle in the map's system, so the frame is centred inside it; the
+    /// review names the system.
+    #[test]
+    fn create_frames_the_rectangle_in_the_maps_system() {
+        let mut h = holding(UTM, typed(AREA, UTM));
+        assert_eq!(sent(&h), Ok(Some(typed(AREA, UTM))));
+        h.state_mut().dialogs.publication.as_mut().unwrap().step = Step::Review;
+        h.run_steps(4);
+        assert!(h.query_by_label("West 500000, South 5000000, East 600000, North 5100000 (EPSG:32633)").is_some());
+        let before = h.state().session.project.layouts.len();
+        click(&mut h, "Create");
+        let layouts = &h.state().session.project.layouts;
+        assert_eq!(layouts.len(), before + 1);
+        let center = layouts.last().unwrap().elements.iter().find_map(|el| match &el.kind {
+            rustgis_engine::map::layout::ElementKind::MapFrame { center, .. } if el.name == "Map Frame" => Some(*center),
+            _ => None,
+        });
+        let at = h.state().session.map().flat().forward(center.expect("the map frame")).unwrap();
+        assert!((at.x - 550_000.0).abs() < 1_000.0 && (at.y - 5_050_000.0).abs() < 1_000.0, "{at:?}");
+    }
+
+    /// Sides out of order are said in map units as they are in degrees.
+    #[test]
+    fn sides_out_of_order_in_map_units_are_said() {
+        let h = holding(UTM, typed([600_000.0, 5_000_000.0, 500_000.0, 5_100_000.0], UTM));
+        assert!(h.query_by_label(ORDER).is_some());
+        assert_eq!(sent(&h), Err(ORDER.to_string()));
+    }
+
+    /// The step converts the coordinates held to the map's system as it is now: to another zone,
+    /// to degrees and back.
+    #[test]
+    fn the_step_converts_the_coordinates_to_the_maps_new_system() {
+        let mut h = holding(UTM, typed(AREA, UTM));
+        change(&mut h, "EPSG:32634");
+        let zone = draft(&h).coords.clone().unwrap();
+        assert_eq!(zone.crs.as_deref(), Some("EPSG:32634"));
+        assert!(zone.sides.iter().all(|v| v.fract() == 0.0), "{zone:?}");
+        holds_places(zone.sides, AREA, UTM, "EPSG:32634");
+        change(&mut h, "mercator");
+        let degrees = draft(&h).coords.clone().unwrap();
+        assert_eq!(degrees.crs, None);
+        let [w, s, e, n] = degrees.sides;
+        assert!(w > 10.0 && e < 22.0 && s > 44.0 && n < 47.0 && w < e && s < n, "{degrees:?}");
+        change(&mut h, UTM);
+        let back = draft(&h).coords.clone().unwrap();
+        assert_eq!(back.crs.as_deref(), Some(UTM));
+        holds_places(back.sides, AREA, UTM, UTM);
+    }
+
+    /// Where nothing of the area held has a place in the new system, the fields start on the view.
+    #[test]
+    fn an_area_with_no_place_in_the_new_system_starts_again_on_the_view() {
+        let mut h = map_wizard(
+            |a| {
+                let d = a.dialogs.publication.as_mut().unwrap();
+                (d.area, d.coords) = (Area::Coordinates, Some([170.0, -45.0, 175.0, -40.0].into()));
+            },
+            egui::vec2(1400.0, 1000.0),
+        );
+        change(&mut h, "EPSG:2056");
+        let got = draft(&h).coords.clone().unwrap();
+        assert_eq!(got.crs.as_deref(), Some("EPSG:2056"));
+        let (w, height) = h.state().session.view_size;
+        let view = h.state().session.map().camera.extent(w, height);
+        assert_eq!(got.sides, [view.min_x.floor(), view.min_y.floor(), view.max_x.ceil(), view.max_y.ceil()]);
+    }
+
+    /// Changed while on the review, the coordinates read "(none)", and Create says to go back to
+    /// the Map step and makes nothing.
+    #[test]
+    fn a_system_changed_on_the_review_makes_nothing() {
+        let mut h = holding(UTM, typed(AREA, UTM));
+        h.state_mut().dialogs.publication.as_mut().unwrap().step = Step::Review;
+        h.run_steps(4);
+        change(&mut h, "EPSG:32634");
+        assert_eq!(draft(&h).coords, Some(typed(AREA, UTM)), "converted only as the step shows");
+        assert_eq!(area_label(&h.state().session, &draft(&h).area, draft(&h).coords.as_ref()), "(none)");
+        assert_eq!(sent(&h), Err(SYSTEM_CHANGED.to_string()));
+        let before = h.state().session.project.layouts.len();
+        click(&mut h, "Create");
+        assert_eq!(h.state().session.project.layouts.len(), before);
+        assert_eq!(h.state().dialogs.open, Some("publicationWizard"));
+    }
+
+    /// Another map in the same system, and a rename, leave the coordinates as they are.
+    #[test]
+    fn coordinates_hold_across_maps_of_the_same_system() {
+        let mut h = holding(UTM, typed(AREA, UTM));
+        h.state_mut().run("map.rename", json!({"name": "Renamed"})).unwrap();
+        h.run_steps(2);
+        h.state_mut().run("map.new", json!({})).unwrap();
+        change(&mut h, UTM);
+        assert_eq!(draft(&h).coords, Some(typed(AREA, UTM)));
+        assert_eq!(sent(&h), Ok(Some(typed(AREA, UTM))));
+    }
+
+    /// Undoing the change of system converts them back by the same rule.
+    #[test]
+    fn undoing_a_change_of_system_converts_them_again() {
+        let mut h = holding(UTM, typed(AREA, UTM));
+        change(&mut h, "EPSG:32634");
+        h.state_mut().run("edit.undo", Value::Null).unwrap();
+        h.run_steps(4);
+        let back = draft(&h).coords.clone().unwrap();
+        assert_eq!(back.crs.as_deref(), Some(UTM));
+        holds_places(back.sides, AREA, UTM, UTM);
+    }
+
+    /// A short drag moves a field in map units by about the view's pixels.
+    #[test]
+    fn a_short_drag_moves_a_field_in_map_units_by_pixels() {
+        let mut h = holding(UTM, typed(AREA, UTM));
+        let at = h.get_by_role_and_label(Role::SpinButton, "West").rect().center();
+        let to = at + egui::vec2(10.0, 0.0);
+        h.drag_at(at);
+        h.run_steps(2);
+        h.hover_at(to);
+        h.run_steps(2);
+        h.drop_at(to);
+        h.run_steps(4);
+        let moved = sides(&h).unwrap()[0] - AREA[0];
+        assert!(moved >= 200.0 && moved <= 10.0 * 200.0 + 1.0, "moved {moved} m");
+    }
+
+    /// Fields holding seven digits stay inside the window at its smallest.
+    #[test]
+    fn the_fields_in_map_units_stay_in_the_window() {
+        let h = map_wizard(
+            |a| {
+                in_system(a, UTM);
+                let d = a.dialogs.publication.as_mut().unwrap();
+                (d.area, d.coords) = (Area::Coordinates, Some(typed([-9_999_999.125, 1_000_000.0, 9_999_999.125, 9_999_999.0], UTM)));
+            },
+            egui::vec2(420.0, 600.0),
+        );
+        for field in ["West", "East", "South", "North"] {
+            let right = h.get_by_role_and_label(Role::SpinButton, field).rect().right();
+            assert!(right <= 420.0, "{field} runs to {right}");
+        }
+        assert!(h.get_by_label(UTM_LINE).rect().right() <= 420.0);
     }
 }
