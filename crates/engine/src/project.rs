@@ -1866,6 +1866,12 @@ impl Project {
         notices
     }
 
+    /// The layout the project was saved with open, as a session opens it; an index the project
+    /// has no layout for is the map view.
+    pub(crate) fn saved_open_layout(&self) -> Option<usize> {
+        self.open_layout.filter(|i| *i < self.layouts.len())
+    }
+
     pub fn map(&self) -> &Map {
         // `normalize` guarantees a map; fall back to the first for safety.
         self.maps.get(self.active_map).or_else(|| self.maps.first()).unwrap_or_else(|| empty_map())

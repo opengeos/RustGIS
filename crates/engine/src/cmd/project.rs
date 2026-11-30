@@ -417,7 +417,7 @@ fn reset(s: &mut Session, p: Project) {
     s.table_layer = None;
     s.table_standalone = None;
     // The layout open when it was saved; one the file doesn't have is the map view (#3446).
-    s.active_layout = s.project.open_layout.filter(|i| *i < s.project.layouts.len());
+    s.active_layout = s.project.saved_open_layout();
     s.tool = Tool::Explore;
     s.clear_history();
     s.file_identity = s.state();

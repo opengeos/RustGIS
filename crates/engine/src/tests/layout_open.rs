@@ -147,7 +147,7 @@ fn a_failed_command_keeps_the_layout_open_before_it() {
     ]);
     s.run("task.new", &json!({"name": "Fails", "steps": steps})).unwrap();
     assert!(s.run("task.run", &json!({"task": "Fails"})).is_err());
-    assert_eq!(s.project.open_layout, s.active_layout);
+    assert_eq!((s.active_layout, s.project.open_layout), (Some(1), Some(1)));
 }
 
 #[test]
@@ -159,4 +159,20 @@ fn switching_layouts_leaves_the_project_saved() {
     assert_eq!((s.state(), s.project.open_layout), (state, Some(0)));
     s.run("layout.close", &Value::Null).unwrap();
     assert_eq!((s.state(), s.project.open_layout), (state, None));
+}
+
+#[test]
+fn a_session_made_from_a_project_keeps_its_open_layout() {
+    let s = two_layouts();
+    let mut copy = Session::new(s.project.clone());
+    assert_eq!(copy.active_layout, Some(1));
+    copy.run("project.rename", &json!({"name": "Copy"})).unwrap();
+    assert_eq!(copy.project.open_layout, Some(1));
+}
+
+#[test]
+fn the_open_layout_fixture_opens_on_its_second_layout() {
+    let o = opened(include_str!("../../../../schema/fixtures/open_layout.rgis"));
+    assert_eq!(o.active_layout, Some(1));
+    assert!(!said_unread(&o));
 }
