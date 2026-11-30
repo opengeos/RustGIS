@@ -31,7 +31,8 @@ pub fn is_local(p: &str) -> bool {
 }
 
 /// Absolute POSIX or drive path, excluding network shares (`//server`, and `/\server`, which
-/// Windows reads as one).
+/// Windows reads as one). On every platform, as for `//`: a project moves between systems, and a
+/// path left out here is only kept as written on save, never rewritten relative.
 pub fn is_absolute_local(p: &str) -> bool {
     let b = local_path(p);
     is_local(p)
