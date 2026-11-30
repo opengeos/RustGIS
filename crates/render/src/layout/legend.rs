@@ -207,6 +207,8 @@ pub(super) struct LegendOptions<'a> {
     pub(super) exclude: &'a [String],
     /// The layers listed first, by name; the others follow in the map's order (#3279).
     pub(super) layer_order: &'a [String],
+    /// The layers that each start a column, by name (#3445).
+    pub(super) column_breaks: &'a [String],
     pub(super) labels: &'a BTreeMap<String, String>,
     pub(super) class_labels: &'a ClassLabels,
     /// Its features' numbers (#3237); none, no numbers.
@@ -245,6 +247,9 @@ pub(super) enum LegendRow<'a> {
     /// takes.
     Sizes(&'a rustgis_map::Layer, Vec<(LegendEntry, nested::Ink)>),
     Picture(std::sync::Arc<rustgis_tiles::cache::Payload>),
+    /// Where a column starts at a layer the legend names (#3445): no height, width or ink. With
+    /// one among them, a legend's rows are laid in the columns these open ([`flow`]).
+    Break,
 }
 
 impl LegendRow<'_> {
@@ -282,6 +287,7 @@ impl LegendRow<'_> {
     fn height_beside(&self, side: f32, size: f32) -> f32 {
         match self {
             LegendRow::Picture(p) => picture_size(p).1 * size,
+            LegendRow::Break => 0.0,
             LegendRow::Sizes(_, block) => nested::places(&nested::heights(block), nested::LINE * size).2,
             _ => (LEGEND_ROW * size).max(side),
         }
@@ -299,7 +305,7 @@ impl LegendRow<'_> {
                 tests::TEXT_MEASURES.with(|n| n.set(n.get() + 1));
                 return block.iter().map(|(en, _)| text::measure(&en.label, LEGEND_LABEL_PT * size, false)).fold(0.0, f32::max);
             }
-            LegendRow::Picture(_) => return 0.0,
+            LegendRow::Picture(_) | LegendRow::Break => return 0.0,
         };
         #[cfg(test)]
         tests::TEXT_MEASURES.with(|n| n.set(n.get() + 1));
@@ -314,7 +320,7 @@ impl LegendRow<'_> {
             LegendRow::Plain(..) => column + LEGEND_INDENT * size + text,
             LegendRow::Head(_) => text,
             LegendRow::Class(..) | LegendRow::Sizes(..) => column + LEGEND_LABEL_INDENT * size + text,
-            LegendRow::Picture(_) => text,
+            LegendRow::Picture(_) | LegendRow::Break => text,
         }
     }
 }
@@ -410,11 +416,19 @@ impl<'m, 'a> Measured<'m, 'a> {
 
 /// The rows `m` laid into at most `columns` columns `limit` points high: the row each column
 /// starts at, and whether they all fit. A layer's name stays with the row under it; a row taller
-/// than `limit` has a column to itself, and the last column takes what is left.
+/// than `limit` has a column to itself, and the last column takes what is left. Rows with a
+/// [`LegendRow::Break`] among them are in the columns those open, whatever `columns` says; they
+/// fit when none of those is taller than `limit`.
 pub(super) fn flow(m: Measured, columns: usize, limit: f32) -> (Vec<usize>, bool) {
     // A thousandth of a row's slack, as the rows have when drawn.
     let limit = limit + LEGEND_ROW * m.size * 1e-3;
     let rows = m.rows;
+    if broken(rows) {
+        let opened = rows.iter().enumerate().filter(|(_, row)| matches!(row, LegendRow::Break));
+        let starts: Vec<usize> = std::iter::once(0).chain(opened.map(|(i, _)| i)).collect();
+        let fits = m.parts(&starts).all(|part| part.heights.iter().copied().sum::<f32>() <= limit);
+        return (starts, fits);
+    }
     let (mut starts, mut used, mut fits, mut i) = (vec![0], 0.0f32, true, 0);
     while i < rows.len() {
         let end = if matches!(rows[i], LegendRow::Head(_)) { (i + 2).min(rows.len()) } else { i + 1 };
@@ -428,6 +442,11 @@ pub(super) fn flow(m: Measured, columns: usize, limit: f32) -> (Vec<usize>, bool
         i = end;
     }
     (starts, fits)
+}
+
+/// Whether a legend's rows say where their columns start.
+fn broken(rows: &[LegendRow]) -> bool {
+    rows.iter().any(|row| matches!(row, LegendRow::Break))
 }
 
 /// The rows `m` laid into at most `columns` columns as evenly as they go: where each starts
@@ -803,6 +822,9 @@ pub(super) fn beyond(measured: f32, room: f32, size: f32) -> bool {
 /// - adjustColumnsAndSize: the size found the same way at which some of those columns fit, in the
 ///   fewest that do; else the least size, in the most columns that fit across at it.
 ///
+/// Rows with a [`LegendRow::Break`] among them are in the columns those open in every candidate
+/// ([`flow`]), so only the size changes under a fit, and the columns returned are those (#3445).
+///
 /// A fitted legend is drawn as a manual legend of the columns and size returned, and `too_wide`
 /// and `too_tall` say what still doesn't fit there. A room that is no number or below 0 is no room;
 /// no rows always fit. At most 11 sizes are tried ([`largest_fitting`]), in at most
@@ -868,6 +890,7 @@ impl Trials<'_, '_> {
         self.sizes.push(sizes);
         let listed = !self.rows.is_empty();
         let (too_wide, too_tall) = (listed && beyond(width, self.room.0, size), listed && beyond(tallest, self.room.1, size));
+        let columns = if broken(self.rows) { starts.len() } else { columns };
         Fitted { columns, size, text_size: pt, starts, too_wide, too_tall }
     }
 
@@ -1001,6 +1024,8 @@ pub(super) fn legend_rows_missing<'a>(
     let mut missing = false;
     let excluded = |name: &str| opts.exclude.iter().any(|n| n.eq_ignore_ascii_case(name));
     let mut rows = Vec::new();
+    // Where each listed item's rows start, and whether it starts a column (#3445).
+    let mut items = Vec::new();
     // In the order the map draws them and the Layers pane lists them, top first; those the legend
     // orders (#3279) come before the others, in its order. The sort is stable, so layers sharing a
     // name keep the map's.
@@ -1015,6 +1040,12 @@ pub(super) fn legend_rows_missing<'a>(
         });
     }
     for item in stack {
+        let name = match item {
+            rustgis_map::Drawn::Layer(i) => map.layers.get(i).map(|l| &l.name),
+            rustgis_map::Drawn::Tile(i) => map.tiles.get(i).map(|t| &t.name),
+        };
+        let opens = name.is_some_and(|n| opts.column_breaks.iter().any(|b| b.eq_ignore_ascii_case(n)));
+        items.push((rows.len(), opens));
         let l = match item {
             rustgis_map::Drawn::Layer(i) => match map.layers.get(i) {
                 Some(l) => l,
@@ -1123,6 +1154,20 @@ pub(super) fn legend_rows_missing<'a>(
             rows.extend(entries.map(|en| LegendRow::Class(l, en)));
         }
     }
+    // A column opens at each named item that lists a row, but the first rows start one already;
+    // no more than the most a legend takes (layers sharing a name each count). From the last, so
+    // the places before it stay.
+    let ends = items.iter().skip(1).map(|&(start, _)| start).chain([rows.len()]);
+    let opened: Vec<usize> = items
+        .iter()
+        .zip(ends)
+        .filter(|&(&(start, opens), end)| opens && start > 0 && end > start)
+        .map(|(&(start, _), _)| start)
+        .take(MAX_LEGEND_COLUMNS - 1)
+        .collect();
+    for start in opened.into_iter().rev() {
+        rows.insert(start, LegendRow::Break);
+    }
     (rows, missing)
 }
 
@@ -1198,7 +1243,7 @@ pub(super) fn legend_missing(
         // The room left of it that holds nothing: none at the box's edge, the gap between columns
         // as drawn after it.
         let lead = if k == 0 { 0.0 } else { gap * ppp * close_up };
-        legend_column(pm, column, part, (columns > 1, lead), map, &opts, ink, ppp);
+        legend_column(pm, column, part, (columns > 1 || starts.len() > 1, lead), map, &opts, ink, ppp);
         x = right + gap * ppp * close_up;
     }
     (missing, fitted)
@@ -1314,7 +1359,7 @@ pub(super) fn legend_column(
                 (size, ppp),
                 (r.x() + sw + LEGEND_LABEL_INDENT * size * ppp, dark),
             ),
-            LegendRow::Picture(_) => {}
+            LegendRow::Picture(_) | LegendRow::Break => {}
         }
         y += height;
     }
@@ -1413,6 +1458,7 @@ pub fn legend_sizes_in_columns_mm<const N: usize>(
         exclude,
         // Publication's legends and the public sizers list the map's order.
         layer_order: &[],
+        column_breaks: &[],
         labels,
         class_labels,
         show_counts: false,
@@ -1432,6 +1478,8 @@ pub struct LegendAsked<'a> {
     pub text_size: f64,
     pub exclude: &'a [String],
     pub layer_order: &'a [String],
+    /// The layers that each start a column (#3445).
+    pub column_breaks: &'a [String],
     pub labels: &'a BTreeMap<String, String>,
     pub class_labels: &'a ClassLabels,
     pub show_counts: bool,
@@ -1459,6 +1507,7 @@ fn asked_rows<T>(map: &mut Map, scale: f64, asked: &LegendAsked, with: impl FnOn
         text_size,
         exclude,
         layer_order,
+        column_breaks,
         labels,
         class_labels,
         show_counts,
@@ -1476,6 +1525,7 @@ fn asked_rows<T>(map: &mut Map, scale: f64, asked: &LegendAsked, with: impl FnOn
         names: layer_names,
         exclude,
         layer_order,
+        column_breaks,
         labels,
         class_labels,
         counts,
