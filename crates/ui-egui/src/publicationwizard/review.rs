@@ -191,8 +191,13 @@ fn draw(ctx: &egui::Context, s: &Session, d: &Draft, off_frame: bool) -> Shown {
     });
     match spawned {
         Ok(_) => Shown::Drawing(Drawing { made, control, frames }),
-        Err(e) => Shown::Drawn(Err(e.to_string())),
+        Err(e) => refused(&e),
     }
+}
+
+/// A preview the system refused a thread for.
+fn refused(e: &std::io::Error) -> Shown {
+    Shown::Drawn(Err(crate::thread_refused(e)))
 }
 
 /// The Preview button, and under it the sheet it last drew, as wide as the step, with what Create
@@ -755,6 +760,13 @@ mod tests {
         h.run_steps(8);
         assert_eq!(h.state().session.notices.iter().filter(|n| n.text == said).count(), 1);
         assert!(h.query_by_label(&said).is_none(), "no picture or refusal for a cancelled one");
+    }
+
+    #[test]
+    fn a_preview_refused_a_thread_says_so_as_other_jobs_do() {
+        let e = std::io::Error::other("no threads left");
+        let Shown::Drawn(Err(said)) = refused(&e) else { panic!("a refusal") };
+        assert_eq!(said, "The system refused a thread to do this on (no threads left); try again");
     }
 
     #[test]
