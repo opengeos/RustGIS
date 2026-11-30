@@ -1,7 +1,7 @@
 //! Tests of the text a Format box keeps when its command refuses it (#3348).
 
 use crate::RustGisApp;
-use egui::{Key, vec2};
+use egui::{Key, Modifiers, vec2};
 use rustgis_engine::map::layout::ElementKind;
 use serde_json::json;
 
@@ -88,6 +88,7 @@ fn a_refused_subtitle_stays_in_its_box_until_it_fits() {
 /// A text the command takes leaves nothing kept (#3348).
 #[test]
 fn an_accepted_title_is_not_kept() {
+    use egui_kittest::kittest::Queryable;
     let (app, li, id) = layout_with(json!({"kind": "legend", "title": "Mine"}));
     let mut h = format_harness(app, li, id);
     let mark = h.state().session.notice_mark();
@@ -100,6 +101,17 @@ fn an_accepted_title_is_not_kept() {
     // Spaces alone around a name change nothing: the box shows the name again.
     let name = box_value(&h, "Name");
     type_and_leave(&mut h, "Name", " ");
+    assert_eq!(box_value(&h, "Name"), name);
+    assert!(h.state().layout.sent.is_empty());
+    // A blank name is ignored by the command: the box shows the name again too.
+    h.get_by_label("Name").focus();
+    h.run_steps(2);
+    h.key_press_modifiers(Modifiers::COMMAND, Key::A);
+    h.key_press(Key::Backspace);
+    h.run_steps(2);
+    assert_eq!(box_value(&h, "Name"), "", "emptied");
+    h.key_press(Key::Enter);
+    h.run_steps(3);
     assert_eq!(box_value(&h, "Name"), name);
     assert!(h.state().layout.sent.is_empty());
     assert_eq!(h.state().session.notices_since(mark).iter().filter(|n| n.error).count(), 0);

@@ -76,9 +76,10 @@ pub(super) fn draft(app: &mut RustGisApp, key: (usize, u32, &'static str), curre
 /// once with the same refused text (egui says so again, the user clicks in and out): it is said
 /// once.
 pub(super) fn send(app: &mut RustGisApp, key: (usize, u32, &'static str), current: &str, text: String) -> Option<String> {
-    // A name is trimmed by its command: spaces alone around it change nothing.
+    // A name is trimmed by its command: spaces alone around it change nothing. A blank element
+    // name is ignored without a word, so it isn't kept either.
     let name = key.2 == "name" || SECTION_NAMES.contains(&key.2);
-    if text == current || (name && text.trim() == current) {
+    if text == current || (name && text.trim() == current) || (key.2 == "name" && text.trim().is_empty()) {
         app.layout.sent.remove(&key);
         return None;
     }

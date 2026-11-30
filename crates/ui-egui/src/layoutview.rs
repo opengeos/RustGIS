@@ -231,7 +231,8 @@ impl LayoutView {
 
 /// Forgets the selection, the text typed into its fields or kept after a refusal, and the
 /// layouts' page views once another project has replaced the one they were for: its elements and
-/// layouts may have the same ids and names. Run after every command, after what agents and scripts sent, and before drafts are saved.
+/// layouts may have the same ids and names. Run after every command, after what agents and scripts
+/// sent, and before drafts are saved.
 pub(crate) fn follow_project(app: &mut RustGisApp) {
     let opened = app.session.opened;
     if app.layout.project.is_some_and(|p| p != opened) {
