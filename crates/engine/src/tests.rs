@@ -9284,6 +9284,64 @@ fn labels_take_a_font_by_family_name() {
     assert!(s.run("labels.fonts", &json!({})).unwrap()["fonts"].is_array());
 }
 
+/// `labels.move` takes a row, as `read_features` gives it, or a feature's id, not both; it answers
+/// with the feature moved and its label, and says when the map doesn't draw it there (#3391).
+#[test]
+fn labels_move_takes_a_row_names_the_label_and_says_when_hidden() {
+    let mut s = world();
+    let id = s.map().layer_by_name("Cities").unwrap().id;
+    let l = s.map().layer(id).unwrap();
+    let field = l.labels.default.field.clone();
+    let fi = l.dataset.fields.iter().position(|f| f.name == field).unwrap();
+    let f = &l.dataset.features[3];
+    let (fid, name) = (f.id, f.attrs[fi].to_string());
+    assert_ne!(fid, 3, "the row and the id differ");
+    let others = format!("\"{field}\" <> '{}'", name.replace('\'', "''"));
+    let moved = |s: &Session| s.map().layer(id).unwrap().labels.default.moved.clone();
+    let hidden = |s: &Session, mark| s.notices_since(mark).iter().any(|n: &crate::Notice| n.text.contains("isn't drawn"));
+    let mark = s.notice_mark();
+    let r = s.run("labels.move", &json!({"layer": id, "row": 3, "to": [1, 2]})).unwrap();
+    assert_eq!(r, json!({"feature": fid, "label": name}));
+    assert_eq!(moved(&s), vec![rustgis_map::symbology::MovedLabel { id: fid, at: [1.0, 2.0] }]);
+    assert!(!hidden(&s, mark), "drawn: no notice");
+    // By its id, the same answer.
+    let r = s.run("labels.move", &json!({"layer": id, "feature": fid, "to": [1, 3]})).unwrap();
+    assert_eq!(r, json!({"feature": fid, "label": name}));
+    // Both, neither, or a row that isn't one: refused, nothing changed.
+    for bad in [
+        json!({"row": 3, "feature": fid, "to": [1, 1]}),
+        json!({"to": [1, 1]}),
+        json!({"row": 1_000_000, "to": [1, 1]}),
+        json!({"row": -1, "to": [1, 1]}),
+    ] {
+        let mut p = bad.clone();
+        p["layer"] = json!(id);
+        assert!(s.run("labels.move", &p).is_err(), "{bad}");
+    }
+    assert_eq!(moved(&s)[0].at, [1.0, 3.0]);
+    // Left out by the definition query: moved, and said.
+    s.run("layer.definitionQuery", &json!({"layer": id, "where": others})).unwrap();
+    let mark = s.notice_mark();
+    s.run("labels.move", &json!({"layer": id, "row": 3, "to": [1, 4]})).unwrap();
+    let said = format!("feature {fid} isn't drawn (the definition query leaves it out); its label is moved but won't show");
+    assert!(s.notices_since(mark).iter().any(|n| n.text == said), "{:?}", s.notices_since(mark));
+    assert_eq!(moved(&s)[0].at, [1.0, 4.0], "kept");
+    s.run("layer.definitionQuery", &json!({"layer": id, "where": ""})).unwrap();
+    // Left out by its label class's where.
+    s.run("labels.class.add", &json!({"layer": id, "name": "Others", "where": others})).unwrap();
+    let mark = s.notice_mark();
+    s.run("labels.move", &json!({"layer": id, "class": "Others", "row": 3, "to": [1, 5]})).unwrap();
+    assert!(
+        s.notices_since(mark).iter().any(|n| n.text.contains("(label class Others's where leaves it out)")),
+        "{:?}",
+        s.notices_since(mark)
+    );
+    // Put back: nothing to say.
+    let mark = s.notice_mark();
+    s.run("labels.move", &json!({"layer": id, "class": "Others", "row": 3, "to": null})).unwrap();
+    assert!(!hidden(&s, mark));
+}
+
 /// A streamed window cannot discard saved moves for off-window features to make space at the cap.
 #[test]
 fn moved_labels_preserve_off_window_features_at_the_cap() {
