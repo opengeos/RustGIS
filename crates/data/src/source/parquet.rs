@@ -228,7 +228,7 @@ impl ParquetSource {
     pub(super) fn refusal(&self) -> Option<String> {
         use crate::loss::LossCode::{ApproximatedCurve, AssumedCrs, DroppedZm};
         let lost = self.info.notes.iter().filter(|n| matches!(n.loss, Some(AssumedCrs | DroppedZm)) || **n == UNTOLD_ZM);
-        // Curved edges are looked at in the rows read ([`Self::curved`]).
+        // Curved edges are looked at in the rows an exact read takes.
         let declared = self.info.notes.iter().take(self.declared_notes).filter(|n| n.loss != Some(ApproximatedCurve));
         if let Some(note) = declared.chain(lost).next() {
             return Some(note.as_str().to_string());
@@ -238,13 +238,6 @@ impl ParquetSource {
         }
         let other = self.reproject.t.is_some();
         other.then(|| format!("its coordinates are in {}, not WGS 84 longitude/latitude", self.reproject.label()))
-    }
-
-    /// The notice of curved edges read as straight lines, unless every one of `rows` is a point.
-    pub(super) fn curved(&self, rows: &[Feature]) -> Option<String> {
-        let point = |g: &crate::Geometry| matches!(g, crate::Geometry::Point(_) | crate::Geometry::MultiPoint(_));
-        let note = self.info.notes.iter().find(|n| n.loss == Some(crate::loss::LossCode::ApproximatedCurve))?;
-        rows.iter().filter_map(|f| f.geometry.as_ref()).any(|g| !point(g)).then(|| note.as_str().to_string())
     }
 
     /// Reads take every row group an extent meets (a catalog's index, whose matches are all
@@ -829,9 +822,21 @@ impl FeatureSource for ParquetSource {
             if self.exact && geoms.iter().flatten().any(|b| wkb::has_zm(b)) {
                 return Err(DataError::Format(format!("GeoParquet: row group {g} has Z or M values, which RustGIS doesn't keep")));
             }
-            let in_degrees = |b: &Vec<u8>| wkb::decode(b).is_none_or(|g| !g.extent().beyond_lonlat());
-            if self.exact && self.reproject.t.is_none() && !geoms.iter().flatten().all(in_degrees) {
-                return Err(DataError::Format(format!("GeoParquet: row group {g} has coordinates that are not longitude/latitude")));
+            if self.exact {
+                let curved = self.info.notes.iter().find(|n| n.loss == Some(crate::loss::LossCode::ApproximatedCurve));
+                for geometry in geoms.iter().flatten().filter_map(|b| wkb::decode(b)) {
+                    if self.reproject.t.is_none() && geometry.extent().beyond_lonlat() {
+                        return Err(DataError::Format(format!(
+                            "GeoParquet: row group {g} has coordinates that are not longitude/latitude"
+                        )));
+                    }
+                    // Before the extent is tested, which a straight edge may miss and a curved one meet.
+                    if let Some(note) = curved
+                        && !matches!(geometry, crate::Geometry::Point(_) | crate::Geometry::MultiPoint(_))
+                    {
+                        return Err(DataError::Format(format!("GeoParquet: {}", note.as_str())));
+                    }
+                }
             }
             let base = starts.get(g).copied().unwrap_or(0);
             let wanted = take.iter().filter(|&&t| t).count();

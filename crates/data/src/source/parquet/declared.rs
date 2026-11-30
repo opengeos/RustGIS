@@ -344,8 +344,9 @@ impl Said {
         let Some(text) = text.map(str::trim) else { return Said::Default };
         let unresolved = || Said::Unresolved(clip(text));
         let definition = |v: &str| match serde_json::from_str::<Value>(v) {
-            // An object that is no definition (a type or a code) says nothing.
-            Ok(v) if v.get("type").is_some_and(Value::is_string) || id(&v).is_some() => Said::System(v),
+            // An object that defines no system, by its type, says nothing. Without a type, its code
+            // names one.
+            Ok(v) if v.get("type").map_or(id(&v).is_some(), |t| t.as_str().is_some_and(|t| t.ends_with("CRS"))) => Said::System(v),
             _ => unresolved(),
         };
         if text.starts_with('{') {
@@ -752,7 +753,7 @@ mod tests {
         let s = open(&[("geometry", geometry(Some("projjson:missing")))], UTM, &[geo("2.0.0", json!({"crs": utm16()}))]);
         assert_eq!(s.coord_crs(), Crs::from_epsg(26916).unwrap());
         assert!(notes(&s).len() == 1 && notes(&s)[0].1.contains("the metadata's is used"), "{:?}", notes(&s));
-        for empty in ["{}", "projjson:empty"] {
+        for empty in ["{}", "projjson:empty", r#"{"type":"Ellipsoid"}"#] {
             let metadata = [geo("2.0.0", json!({"crs": utm16()})), ("empty", "{}".to_string())];
             let s = open(&[("geometry", geometry(Some(empty)))], UTM, &metadata);
             assert_eq!(s.coord_crs(), Crs::from_epsg(26916).unwrap(), "{empty}");
