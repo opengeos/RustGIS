@@ -13018,7 +13018,7 @@ fn layer_order_classes_keeps_the_order_given() {
     let r = s.run("layer.orderClasses", &json!({"layer": "Countries", "values": ["Oceania", "Atlantis", "Asia"]})).unwrap();
     assert_eq!(r["skipped"], json!(["Atlantis"]));
     assert_eq!(r["classes"].as_array().unwrap()[..3], [json!("Oceania"), json!("Asia"), json!("Africa")]);
-    assert!(s.notices.iter().any(|n| n.text.contains("'Atlantis'")));
+    assert!(s.notices.iter().any(|n| n.text == "1 value(s) with no class skipped: 'Atlantis'"), "{:?}", s.notices);
     let ordered = legend(&s);
     assert_eq!(ordered[..3], ["Oceania", "Asia", "Africa"]);
     assert_eq!(ordered.last().map(String::as_str), Some("<all other values>"));
@@ -13082,6 +13082,13 @@ fn layer_order_classes_that_names_no_class_is_refused() {
     // A value named twice is skipped once.
     s.run("layer.orderClasses", &json!({"layer": "Countries", "values": ["Asia", "Atlantis", "Atlantis"]})).unwrap();
     assert_eq!(s.notices.last().map(|n| n.text.matches("Atlantis").count()), Some(1));
+    // Past five, the rest are counted, not named.
+    let values: Vec<String> = std::iter::once("Asia".to_string()).chain((1..=8).map(|i| format!("Nowhere {i}"))).collect();
+    s.run("layer.orderClasses", &json!({"layer": "Countries", "values": values})).unwrap();
+    assert_eq!(
+        s.notices.last().map(|n| n.text.as_str()),
+        Some("8 value(s) with no class skipped: 'Nowhere 1', 'Nowhere 2', 'Nowhere 3', 'Nowhere 4', 'Nowhere 5' and 3 more")
+    );
 }
 
 /// A class order kept in a project or a saved style requires `unique-keep-order`, so an older
@@ -13705,9 +13712,15 @@ fn layout_surrounds_take_cartographic_options() {
     assert!(matches!(find(&s, "northArrow").kind, ElementKind::NorthArrow { style: ArrowStyle::Compass, .. }));
     let star = s.run("layout.addElement", &json!({"kind": "northArrow", "style": "STAR"})).unwrap()["element"].as_u64().unwrap() as u32;
     assert!(matches!(s.project.layouts[0].element(star).unwrap().kind, ElementKind::NorthArrow { style: ArrowStyle::Star, .. }));
-    // Scale bars: units, divisions and a style; divisions are clamped.
+    // Scale bars: units, divisions and a style; divisions out of range are refused, not held.
     let bar = find(&s, "scaleBar").id;
-    s.run("layout.update", &json!({"element": bar, "units": "mi", "divisions": 99, "style": "stepped"})).unwrap();
+    let before = find(&s, "scaleBar").kind.clone();
+    for divisions in [json!(99), json!(50), json!(0), json!(-3), json!(2.5)] {
+        let err = s.run("layout.update", &json!({"element": bar, "units": "mi", "divisions": divisions})).unwrap_err();
+        assert_eq!(err, "divisions is a whole number from 1 to 10", "{divisions}");
+        assert_eq!(find(&s, "scaleBar").kind, before, "{divisions}: a refused update changes nothing");
+    }
+    s.run("layout.update", &json!({"element": bar, "units": "mi", "divisions": 10, "style": "stepped"})).unwrap();
     assert!(matches!(
         find(&s, "scaleBar").kind,
         ElementKind::ScaleBar { units: ScaleUnits::Miles, divisions: 10, style: ScaleBarStyle::Stepped, .. }
@@ -14939,10 +14952,24 @@ fn layout_colorbars_follow_a_raster() {
     let id = s.run("layout.addElement", &json!({"kind": "colorbar"})).unwrap()["element"].as_u64().unwrap() as u32;
     assert!(matches!(kind(&s, id), ElementKind::Colorbar { layer: None, ticks: 5, reverse: false, .. }), "{:?}", kind(&s, id));
     assert!(s.run("layout.addElement", &json!({"kind": "colorbar", "layer": "Countries"})).is_err(), "a feature layer has no colour scale");
+    // A tick count out of range is refused, not held to 2 or 21; one in range says nothing.
+    let count = s.project.layouts[0].elements.len();
+    for ticks in [json!(100), json!(1e9), json!(0), json!(1), json!(3.6)] {
+        let err = s.run("layout.addElement", &json!({"kind": "colorbar", "ticks": ticks})).unwrap_err();
+        assert_eq!(err, "ticks is a whole number from 2 to 21", "{ticks}");
+        assert!(s.run("layout.update", &json!({"element": id, "ticks": ticks})).is_err(), "{ticks}");
+    }
+    assert_eq!(s.project.layouts[0].elements.len(), count, "a refused colorbar isn't added");
+    assert!(matches!(kind(&s, id), ElementKind::Colorbar { ticks: 5, .. }), "a refused update changes nothing");
+    let mark = s.notice_mark();
+    s.run("layout.update", &json!({"element": id, "ticks": 7})).unwrap();
+    assert!(s.notices_since(mark).is_empty(), "{:?}", s.notices_since(mark));
+    assert!(matches!(kind(&s, id), ElementKind::Colorbar { ticks: 7, .. }));
+    s.run("layout.update", &json!({"element": id, "ticks": 5})).unwrap();
     s.run("layer.addDataBytes", &json!({"fileName": "dem.tif", "data": dem_b64()})).unwrap();
     let dem = s.map().layers.iter().find(|l| l.is_raster()).unwrap().name.clone();
     let named = s
-        .run("layout.addElement", &json!({"kind": "colorbar", "layer": dem.to_uppercase(), "orientation": "vertical", "ticks": 1e9, "tickSide": "left", "reverse": true}))
+        .run("layout.addElement", &json!({"kind": "colorbar", "layer": dem.to_uppercase(), "orientation": "vertical", "ticks": 21, "tickSide": "left", "reverse": true}))
         .unwrap()["element"]
         .as_u64()
         .unwrap() as u32;
@@ -17937,6 +17964,40 @@ fn a_publications_colorbar_title_stays_in_the_legends_box() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// Over the map a publication's legend box that doesn't fit whole in the room the map leaves free
+/// is held to 60% of its frame's height, a raster's 200-character name as its colorbar's title
+/// too: the title's lines past that are cut (and said), the map frame left where a short name
+/// leaves it (#2638).
+#[test]
+fn a_publications_legend_box_over_the_map_keeps_to_60_percent_of_the_frame() {
+    let dir = std::env::temp_dir().join(format!("rustgis-legend-cap-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let tif = dir.join("rain.tif");
+    std::fs::write(&tif, rustgis_data::raster::cog::example(256, 128)).unwrap();
+    let parcels = dir.join("parcels.geojson");
+    std::fs::write(
+        &parcels,
+        r#"{"type":"FeatureCollection","features":[{"type":"Feature","properties":{},"geometry":{"type":"Polygon","coordinates":[[[10.2,45.2],[10.8,45.2],[10.8,45.8],[10.2,45.2]]]}}]}"#,
+    )
+    .unwrap();
+    let publish = |name: &str| {
+        let mut s = Session::new(Project::default());
+        s.run("layer.addData", &json!({"path": tif.display().to_string(), "name": name})).unwrap();
+        s.run("layer.addData", &json!({"path": parcels.display().to_string()})).unwrap();
+        let p = json!({"extent": [10, 45, 11, 46], "profile": "figure-1col", "author": "", "locator": "none"});
+        let r = s.run("layout.publication", &p).unwrap();
+        let l = s.project.layouts.last().unwrap();
+        let named = |n: &str| l.elements.iter().find(|e| e.name == n).cloned().unwrap_or_else(|| panic!("no {n}: {r}"));
+        (named("Legend Box"), named("Map Frame"), r)
+    };
+    let long: String = "Precipitação média mensal ".repeat(8).chars().take(200).collect();
+    let (then, frame, r) = publish(&long);
+    assert!(then.h <= frame.h * 0.6 + 1e-6, "a box {} mm tall over a frame {} mm tall: {r}", then.h, frame.h);
+    let (_, short_frame, _) = publish("rain");
+    assert_eq!((frame.x, frame.y, frame.w, frame.h), (short_frame.x, short_frame.y, short_frame.w, short_frame.h), "{r}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// A publication's colorbar takes what its title needs, leaving the legend's rows the room they
 /// were sized to over the map, but never less than a colorbar's own height while the box has it:
 /// rows that fill the box are cut and said, not the bar (#2638).
@@ -18015,6 +18076,85 @@ fn a_layout_frame_centred_on_a_pole_is_kept_and_said_where_it_cant_be_shown() {
         said[0].contains("2 map frame(s)") && said[0].contains("'Mapa' at latitude -85") && said[0].contains("'Norte' at latitude 85"),
         "{said:?}"
     );
+}
+
+/// A frame centred on a pole is said where it can't be shown when a project holding it opens, and
+/// when its map is switched to a projection that can't show it; a polar map says nothing (#2711).
+#[test]
+fn a_pole_centred_frame_is_said_on_open_and_on_a_projection_change() {
+    let layout = r#"{"name":"Polo","width":150,"height":150,"elements":[{"id":1,"name":"Mapa","x":5,"y":5,"w":140,"h":140,"visible":true,
+ "kind":{"MapFrame":{"map":"Mapa","center":{"x":0.0,"y":-90.0},"scale":60000000.0,"shape":"Circle","grid":null,"extent_of":null}}}],
+ "series":null,"next_id":2}"#;
+    let told = |s: &Session, mark| s.notices_since(mark).iter().filter(|n| n.text.contains("can't show")).count();
+    let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos());
+    let dir = std::env::temp_dir().join(format!("rustgis-pole-open-{}-{nanos}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    // (a) Opened: said on Web Mercator, not on the South Polar Stereographic.
+    for (projection, said) in [(Some("EPSG:3031"), 0), (None, 1)] {
+        let mut s = Session::new(Project::default());
+        s.run("map.new", &json!({"name": "Mapa"})).unwrap();
+        if let Some(p) = projection {
+            s.run("map.projection", &json!({"type": p})).unwrap();
+        }
+        s.run("layout.import", &json!({"text": layout})).unwrap();
+        let path = dir.join(format!("pole-{said}.rgis"));
+        s.run("project.saveAs", &json!({"path": path.display().to_string()})).unwrap();
+        let mut t = Session::new(Project::default());
+        let mark = t.notice_mark();
+        t.run("project.open", &json!({"path": path.display().to_string()})).unwrap();
+        assert_eq!(told(&t, mark), said, "{projection:?}: {:?}", t.notices_since(mark));
+    }
+    // (b) A polar map switched to Web Mercator says it once, for the frames of both its layouts
+    // together; back to polar, nothing.
+    let mut s = Session::new(Project::default());
+    s.run("map.new", &json!({"name": "Mapa"})).unwrap();
+    s.run("map.projection", &json!({"type": "EPSG:3031"})).unwrap();
+    s.run("layout.import", &json!({"text": layout})).unwrap();
+    s.run("layout.import", &json!({"text": layout.replace("\"name\":\"Polo\"", "\"name\":\"Polo 2\"")})).unwrap();
+    let mark = s.notice_mark();
+    s.run("map.projection", &json!({"type": "mercator"})).unwrap();
+    assert_eq!(told(&s, mark), 1, "{:?}", s.notices_since(mark));
+    // Set again, or a layer file added (a later repair), nothing new is said.
+    let again = s.notice_mark();
+    s.run("map.projection", &json!({"type": "mercator"})).unwrap();
+    let pts = dir.join("pts.geojson");
+    std::fs::write(
+        &pts,
+        r#"{"type":"FeatureCollection","features":[{"type":"Feature","properties":{},"geometry":{"type":"Point","coordinates":[0,0]}}]}"#,
+    )
+    .unwrap();
+    s.run("layer.addData", &json!({"path": pts.display().to_string()})).unwrap();
+    assert_eq!(told(&s, again), 0, "{:?}", s.notices_since(again));
+    let said = s.notices_since(mark).iter().find(|n| n.text.contains("can't show")).map(|n| n.text.clone()).unwrap_or_default();
+    assert!(said.starts_with("Polo, Polo 2: 2 map frame(s)"), "{said}");
+    assert!(said.contains("'Mapa' in 'Polo' at latitude -85") && said.contains("'Mapa' in 'Polo 2' at latitude -85"), "{said}");
+    // Opened, the same: one notice for both layouts.
+    let path = dir.join("pole-two.rgis");
+    s.run("project.saveAs", &json!({"path": path.display().to_string()})).unwrap();
+    let mut t = Session::new(Project::default());
+    let opened = t.notice_mark();
+    t.run("project.open", &json!({"path": path.display().to_string()})).unwrap();
+    assert_eq!(told(&t, opened), 1, "{:?}", t.notices_since(opened));
+    let mark = s.notice_mark();
+    s.run("map.projection", &json!({"type": "EPSG:3031"})).unwrap();
+    assert_eq!(told(&s, mark), 0, "{:?}", s.notices_since(mark));
+    // (c) A globe made flat by `map.navigation` planar says it too, and so does `map.viewMode`
+    // local, a flat view that can't show the pole either.
+    s.run("map.projection", &json!({"type": "globe"})).unwrap();
+    let mark = s.notice_mark();
+    s.run("map.navigation", &json!({"mode": "planar"})).unwrap();
+    assert_eq!(told(&s, mark), 1, "{:?}", s.notices_since(mark));
+    s.run("map.projection", &json!({"type": "globe"})).unwrap();
+    let mark = s.notice_mark();
+    s.run("map.viewMode", &json!({"mode": "local"})).unwrap();
+    let local = s.map().projection.code();
+    let placed = s
+        .project
+        .layouts
+        .iter()
+        .all(|l| l.elements.iter().all(|e| crate::cmd::layout::unplaced_center(&s.project.maps, l, e.id).is_none()));
+    assert_eq!(told(&s, mark), usize::from(!placed), "{local}: {:?}", s.notices_since(mark));
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// Series page labels and dynamic text share the row-number fallback for null and blank names.
@@ -18550,6 +18690,34 @@ fn project_items_files_styles_packages_tasks_and_3d() {
     let (name, bytes) = crate::cmd::items::item_bytes(&mut s, "obj", &json!({"layer": "Cities"})).unwrap();
     assert!(name.ends_with(".obj") && !bytes.is_empty());
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_coded_domain_refuses_codes_it_would_leave_out() {
+    let mut s = world();
+    s.run("layer.template", &json!({"template": "routes", "name": "Roads"})).unwrap();
+    let domains = |s: &Session| s.map().layer_by_name("Roads").unwrap().design.domains.clone();
+    let many: Vec<Value> = (0..10_001).map(|i| json!([format!("c{i}"), "C"])).collect();
+    let err = s.run("data.domain", &json!({"layer": "Roads", "field": "surface", "coded": many})).unwrap_err();
+    assert!(err.contains("at most 10000"), "{err}");
+    let err = s.run("data.domain", &json!({"layer": "Roads", "field": "surface", "coded": [["paved", "Paved"], "gravel"]})).unwrap_err();
+    assert_eq!(err, "coded is a list of [code, description] pairs");
+    let err = s.run("data.domain", &json!({"layer": "Roads", "field": "surface", "coded": [["paved", "Paved", "extra"]]})).unwrap_err();
+    assert_eq!(err, "coded is a list of [code, description] pairs");
+    let err = s.run("data.domain", &json!({"layer": "Roads", "field": "surface", "coded": [["paved", 5]]})).unwrap_err();
+    assert_eq!(err, "coded: a description is text");
+    let err =
+        s.run("data.domain", &json!({"layer": "Roads", "field": "surface", "coded": [[null, "None"], ["paved", "Paved"]]})).unwrap_err();
+    assert_eq!(err, "coded: a code for 'surface' can't be empty or null");
+    let err =
+        s.run("data.domain", &json!({"layer": "Roads", "field": "surface", "coded": [["", "None"], ["paved", "Paved"]]})).unwrap_err();
+    assert_eq!(err, "coded: a code for 'surface' can't be empty or null");
+    assert!(domains(&s).is_empty(), "a refused domain isn't set");
+    s.run("data.domain", &json!({"layer": "Roads", "field": "surface", "coded": [["paved", "Paved"], ["gravel", "Gravel"]]})).unwrap();
+    match domains(&s).first().map(|d| &d.kind) {
+        Some(rustgis_map::design::DomainKind::Coded(pairs)) => assert_eq!(pairs.len(), 2),
+        other => panic!("{other:?}"),
+    }
 }
 
 #[test]
@@ -55484,7 +55652,30 @@ fn must_be_covered_by_says_which_polygons_it_left_out_at_a_pole() {
         assert_eq!(v["errors"], u64::from(warned));
         assert_eq!(v["incomplete"].as_array().map(Vec::len), Some(usize::from(warned)));
         let said = s.notices_since(mark).iter().any(|n| {
-            n.text.contains("left out of the check at a pole") && n.text.contains("Must Be Covered By on 'Pole': 1 feature(s) of 'Caps'")
+            n.text.contains("Features not checked completely") && n.text.contains("Must Be Covered By on 'Pole': 1 feature(s) of 'Caps'")
+        });
+        assert_eq!(said, warned, "{:?}", s.notices_since(mark));
+    }
+}
+
+/// A line with a vertex that isn't a number isn't checked completely by Must Not Self-Intersect,
+/// and the validation says so in words that fit a line, not only a polygon at a pole; a whole line,
+/// nothing.
+#[test]
+fn must_not_self_intersect_says_which_lines_it_left_out() {
+    use rustgis_data::{Coord, Dataset, Geometry, GeometryType};
+    let c = Coord::new;
+    for (middle, warned) in [(c(f64::NAN, 1.0), true), (c(1.0, 1.0), false)] {
+        let mut s = Session::new(Project::default());
+        let mut lines = Dataset::new("Roads", GeometryType::Polyline, vec![]);
+        lines.push(Some(Geometry::Line(vec![vec![c(0.0, 0.0), middle, c(2.0, 0.0)]])), vec![]);
+        s.map_mut().add_dataset(lines);
+        s.run("topology.rules", &json!({"add": {"rule": "mustNotSelfIntersect", "layer": "Roads"}})).unwrap();
+        let mark = s.notice_mark();
+        s.run("topology.validate", &Value::Null).unwrap();
+        let said = s.notices_since(mark).iter().any(|n| {
+            n.text.contains("Features not checked completely (a coordinate missing or infinite")
+                && n.text.contains("Must Not Self-Intersect on 'Roads': 1 feature(s) of 'Roads'")
         });
         assert_eq!(said, warned, "{:?}", s.notices_since(mark));
     }

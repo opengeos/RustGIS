@@ -3345,7 +3345,8 @@ fn a_reliefs_aerial_perspective_lightens_its_page() {
 fn a_reliefs_terrain_type_changes_its_frames_contrast_not_its_colour_bar() {
     use rustgis_data::raster::{ColorHint, Crs, GeoTransform, Raster};
     let n = 300usize;
-    // Hills 800 m high and about 60 km across, on cells of about 740 m: slopes of a few degrees.
+    // Hills about 800 m up and down (1,600 m peak to peak), crests about 42 and 33 km apart on
+    // cells of about 740 m: slopes up to about 6°.
     let heights: Vec<f32> = (0..n * n).map(|i| (((i % n) as f32 / 9.0).sin() + ((i / n) as f32 / 7.0).cos()) * 400.0).collect();
     let gt = GeoTransform { origin_x: -1.0, origin_y: 1.0, pixel_width: 2.0 / n as f64, pixel_height: -2.0 / n as f64 };
     let dem = Raster::new("dem", n as u32, n as u32, vec![heights], gt, Crs::LonLat, None, ColorHint::Gray, "Float32").unwrap();
@@ -5158,7 +5159,8 @@ fn a_colorbars_long_title_leaves_its_bar_room_for_labels() {
     let scale = ColorScale::Ramp { lo: 0.0, hi: 10.0, colors: vec![Rgba::rgb(220, 30, 30), Rgba::rgb(30, 30, 220)] };
     let title = "Precipitação média mensal JAXA GSMaP (mm/mês), jan–mar 2025";
     let bar = Bar { title, orientation: Orientation::Horizontal, ticks: 3, side: TickSide::End, reverse: false, comma: false, ink: INK };
-    // 100 × 40 px: room for two lines of title, but then only 8 px of bar, with no labels.
+    // 100 × 40 px: one line of title, then the bar with its labels under it; a second line would
+    // take their room.
     let mut c = Canvas::new(300, 200).unwrap();
     colorbar(&mut c, Rect::from_xywh(10.0, 10.0, 100.0, 40.0).unwrap(), &scale, &bar, 1.0);
     let px = |x: u32, y: u32| c.pixmap().pixel(x, y);
@@ -8799,9 +8801,6 @@ fn a_legend_labels_a_layers_classes_itself() {
     };
     assert_eq!(labels_of(&legend_rows(&map, None, &opts(&listed, false))), ["c0", "c1", "c99"]);
     assert_eq!(class_row_labels(&map.layers[0]), ["c0", "c1", "c99"]);
-    for l in &map.layers {
-        assert_eq!(has_class_rows(l), !class_row_labels(l).is_empty(), "{}", l.name);
-    }
     // Graduated Colors with no class, as an imported style can bring: its "No data" row is one.
     let mut empty = rows_map(1);
     let l = &mut empty.layers[0];
@@ -8818,10 +8817,9 @@ fn a_legend_labels_a_layers_classes_itself() {
         class_fills: Default::default(),
     };
     assert_eq!(class_row_labels(l), ["No data"]);
-    assert!(has_class_rows(l));
     // One symbol: no row of its own until a diagram brings its categories.
     l.renderer = rustgis_map::Renderer::Single(rustgis_map::Symbol::default_for(GeometryType::Point, 0));
-    assert!(class_row_labels(l).is_empty() && !has_class_rows(l));
+    assert!(class_row_labels(l).is_empty());
     l.diagram = Some(rustgis_map::DiagramSettings {
         kind: rustgis_map::DiagramKind::Pie,
         categories: vec![rustgis_map::DiagramCategory { field: "g".into(), colour: Rgba::rgb(255, 0, 0) }],
@@ -8833,7 +8831,6 @@ fn a_legend_labels_a_layers_classes_itself() {
         labels: rustgis_map::DiagramLabel::None,
     });
     assert_eq!(class_row_labels(l), ["g"]);
-    assert!(has_class_rows(l));
     let mut own = ClassLabels::default();
     own.by_layer.insert(
         "PTS".into(),
@@ -9043,4 +9040,30 @@ fn a_legend_counts_graduated_ranges_and_missing_values() {
     let said: Vec<_> = entries.iter().map(|e| (e.label.as_str(), e.count)).collect();
     assert_eq!(said, [("Low", Some(2)), ("High", Some(1)), ("No data", Some(1))]);
     assert_eq!(total, 4);
+}
+
+/// What [`table_fit`] counts is what [`table`] paints, at either resolution (#3416).
+#[test]
+fn a_tables_fit_is_what_it_draws() {
+    use rustgis_data::{Dataset, Field, FieldType, Geometry, Value};
+    let fields = (1..=4).map(|i| Field::new(format!("f{i}"), FieldType::Integer)).collect();
+    let mut ds = Dataset::new("t", GeometryType::Point, fields);
+    for n in 0..20 {
+        ds.push(Some(Geometry::Point(Coord::new(0.0, 0.0))), vec![Value::Int(n); 4]);
+    }
+    for (ppp, header) in [(1.0_f32, true), (1.0, false), (3.125, true), (3.125, false)] {
+        let (w, h) = ((200.0 * ppp) as u32, (120.0 * ppp) as u32);
+        let r = Rect::from_xywh(0.0, 0.0, w as f32, h as f32).unwrap();
+        let look = TableLook { rows: 20, fields: &[], text_size: 8.0, header };
+        let fit = table_fit(r, look, ds.fields.len(), ds.features.len(), ppp);
+        assert_eq!((fit.cols, fit.rows), (2, if header { 6 } else { 7 }), "{ppp} {header}");
+        let mut c = Canvas::new(w, h).unwrap();
+        table(&mut c, r, &ds, look, None, f64::from(ppp));
+        // The white paper's right and bottom ends: two columns of 90, and its rows of 17.024.
+        let painted = c.pixmap().pixels().iter().enumerate().filter(|(_, p)| p.alpha() > 0);
+        let (right, bottom) = painted.fold((0, 0), |(x, y), (i, _)| (x.max(i as u32 % w + 1), y.max(i as u32 / w + 1)));
+        let lines = (fit.rows + usize::from(header)) as f32;
+        assert!((right as f32 - 180.0 * ppp).abs() <= 1.0, "{right}");
+        assert!((bottom as f32 - lines * 17.024 * ppp).abs() <= 1.0, "{bottom}");
+    }
 }

@@ -59,15 +59,25 @@ Layouts open as tabs next to the maps; while one is open, its groups lead the Pu
     with nothing to frame, one gone by Create, or one picked before the map or the project was
     switched or the map renamed, is said and nothing is made); without a name the layout is
     `Publication`; the review says when a layout has that name, so the new one is numbered. It can
-    also be **Coordinates**: West, East, South and North as longitude and latitude (WGS 84)
-    in decimal degrees, whatever the map's projection, filled from the view
-    when first picked, West less than East and South less than North. They are asked as the sheet
-    is made (the frame's properties don't take them afterwards, and what the sheet derives from
-    the area stays as made); an area crossing ±180° isn't taken (a view that crosses it is cut
-    there, as with View), and the choice is off for a map on the globe. The
-    **elements** are what is drawn around the map: the locator (the default, named as what it will
-    be, a globe, an inset, an inset and a globe, or none), the north arrow (auto, always or none) and its style, the
-    legend or not and its title, the colorbar, the scale bar with its units and style, and the frame
+    also be **Coordinates**: West, East, South and North, filled from the view when first picked,
+    West less than East and South less than North. On a map of the Earth in a projected system of
+    its own with an EPSG or ESRI code (UTM, a national grid; not Web Mercator, a world
+    projection or a local view, nor one whose axes don't point east and north) they are easting
+    and northing in its units, the step naming the system, and the sheet frames that rectangle;
+    a comma followed by exactly three digits isn't read there, as it may part the thousands, nor a
+    value written with another unit or the other axis (`ftUS` on a map in metres, `mN` in West).
+    On every other flat map they are longitude and latitude (WGS 84) in decimal degrees. After the
+    map's projection changes, the Map step converts them (to the box around the area, which can grow
+    each time), saying when part of the area has no place there and is left out, when it cuts an
+    area over ±180° there in degrees, or when it starts again on the view because no part of it has
+    a place or its sides were out of order; Create says to go back to the step first. They are asked
+    as the sheet is made (the frame's properties don't take them afterwards, and what the sheet
+    derives from the area stays as made); in degrees an area crossing ±180° isn't taken (a view that
+    crosses it is cut there, as with View), and the choice is off for a map on the globe.
+    The **elements** are what is drawn around the map: the locator (the default, named as what it
+    will be, a globe, an inset, an inset and a globe, or none), the north arrow (auto, always or
+    none) and its style, the legend or not and its title, the colorbar, the scale bar with its units
+    and style, and the frame
     grid or not (without it the default reference leaves the graticule out; the map's own graticule
     is still drawn when on). **Advanced**, closed at first, holds the finer settings, its header
     counting those changed: the legend always on a box, its context layers listed, its columns
@@ -547,7 +557,7 @@ Layouts open as tabs next to the maps; while one is open, its groups lead the Pu
     a fit, leaves its layer names off or has more than three columns can't be opened by an older
     RustGIS, and a layout file (`.rgislayout`) with such a legend lists that in its header, so an
     older RustGIS refuses it as well.
-  - **Class labels** (`"classLabels"`, commands and scripts only): the legend's own text for a
+  - **Class labels** (`"classLabels"`, or the boxes in the Layers section): the legend's own text for a
     class, leaving the layer, the Layers pane and every other legend as they are:
     `layout.update {"element": 3, "classLabels": {"Roads": {"Primary": "Main roads"}}}`.
     A class is named by the label the layer shows for it, a range or `<all other values>` included;
@@ -604,10 +614,14 @@ Layouts open as tabs next to the maps; while one is open, its groups lead the Pu
     place, each move one undo step. **Select All** and **Select None** tick or untick every layer
     shown, and **Reset** lists every layer again in the map's order, keeping the legend's own
     texts; each is one undo step. The rows scroll in a box of their own, and over eight layers
-    **Filter layers** keeps those whose name contains the text, in any case; **Select All** and
-    **Select None** then act on those alone, and ▲ and ▼ swap a layer with the nearest one shown.
-    The arrow beside a layer drawn by classes shows its classes as the legend labels them, every
-    one it can list, to read only.
+    **Filter layers** keeps those whose name, or the legend's own text for it, contains the text,
+    in any case; **Select All** and **Select None** then act on those alone, and ▲ and ▼ swap a
+    layer with the nearest one shown. The arrow beside a layer opens its labels: a **Label** box
+    for the legend's own text for the layer (the layer's name while empty; with a text, the row
+    shows it followed by the name) and, for a layer drawn by classes, a box for each class it can
+    list, beside the label the layer shows for it (also the box's hint while empty). Leaving a box
+    sets that text, one undo step, and emptying it shows the original again, as `"labels"` and
+    `"classLabels"` do.
   - **Layer order** (`"layerOrder"`, or ▲ and ▼ in the Layers section): a legend lists its layers as the
     map draws them, top first, unless it is given its own order:
     `layout.update {"element": 3, "layerOrder": ["Rivers", "Roads"]}` lists those layers first, in
@@ -856,7 +870,9 @@ Layouts open as tabs next to the maps; while one is open, its groups lead the Pu
   `layout.update={"element":6,"fields":["NAME","POP"],"textSize":10,"header":false}`. `"fields":[]`
   shows every field again, and another layer without fields of its own does too. A field removed or
   renamed afterwards keeps its column, headed by that name over a dash in every row, until the
-  layer has a field of exactly that name again, which the column then shows.
+  layer has a field of exactly that name again, which the column then shows. When its box doesn't
+  hold the rows and columns it is asked to show, adding or changing the table says how many it
+  shows, and so does an export or a report.
 - **Chart frame**: a bar chart of a layer of the frame's map. Its properties pick the **Layer**
   and the numeric **Field**, and by default draw a bar per feature, the largest first, each
   labelled by the **Label** field. **Group by** a field draws a bar per value of that field
