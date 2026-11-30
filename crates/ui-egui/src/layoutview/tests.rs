@@ -2983,8 +2983,11 @@ fn a_legends_own_texts_still_say_what_they_rename() {
         held
     };
     // Filled, and empty.
-    beside(&h, "Africa");
+    let filled = beside(&h, "Africa");
     let empty = beside(&h, "Europe");
+    // The boxes line up under the layer's, whatever their classes' names measure.
+    assert_eq!(filled.min.x, empty.min.x);
+    assert_eq!(h.get_by_label("Label of Countries").rect().min.x, empty.min.x);
     // Being typed, the box stays where it was; refused, it still says its class.
     type_label(&mut h, "Label of Europe in Countries", &long);
     assert_eq!(beside(&h, "Europe").min.x, empty.min.x);

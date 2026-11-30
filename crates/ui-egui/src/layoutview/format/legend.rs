@@ -138,6 +138,9 @@ const FILTER_OVER: usize = 8;
 /// The height its rows scroll in, in points.
 const LAYERS_HEIGHT: f32 = 320.0;
 
+/// The share of a label box's row its caption takes.
+const CAPTION_WIDTH: f32 = 0.4;
+
 /// `text` as the Layers filter compares it: lower case a character at a time, as
 /// `str::to_lowercase` turns a capital sigma into one letter or another by its place, and the final
 /// sigma as the other.
@@ -350,16 +353,17 @@ pub(super) fn legend_layers(
                                             drawn.insert(field.clone());
                                             let key = (li, id, field);
                                             ui.horizontal(|ui| {
-                                                match class {
-                                                    None => {
-                                                        ui.label(tl!("Label"));
-                                                    }
-                                                    // Always: a box holding any text shows no hint.
-                                                    Some(class) => {
-                                                        let half = vec2(ui.available_width() / 2.0, ui.spacing().interact_size.y);
-                                                        ui.allocate_ui(half, |ui| ui.add(egui::Label::new(class).truncate()));
-                                                    }
-                                                }
+                                                // Its caption, in a column of one width: a class's
+                                                // always, as a box holding any text shows no hint.
+                                                let column = vec2(ui.available_width() * CAPTION_WIDTH, ui.spacing().interact_size.y);
+                                                ui.allocate_ui_with_layout(
+                                                    column,
+                                                    egui::Layout::left_to_right(egui::Align::Center),
+                                                    |ui| {
+                                                        ui.set_min_width(column.x);
+                                                        ui.add(egui::Label::new(class.unwrap_or(tl!("Label"))).truncate());
+                                                    },
+                                                );
                                                 if let Some(text) = label_box(app, ui, &key, &current, hint, &name) {
                                                     texts.push(field_change(&key.2, text));
                                                 }
