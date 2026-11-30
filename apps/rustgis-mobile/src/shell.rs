@@ -518,10 +518,9 @@ fn remove_copy(path: &Path) {
 }
 
 /// Whether a request for files (`purpose`) has something waiting on its answer, which an empty
-/// one ends: Import DXF (`dxf:<id>`), a marker's «Image…» (`marker:<id>`) or Add Delimited
-/// Text's options (`text`).
+/// one ends: Import DXF (`dxf:<id>`) or a marker's «Image…» (`marker:<id>`).
 fn waits(purpose: &str) -> bool {
-    purpose.starts_with("dxf:") || purpose.starts_with("marker:") || purpose == "text"
+    purpose.starts_with("dxf:") || purpose.starts_with("marker:")
 }
 
 /// Ends a request for files that got none (`purpose`): a dialog or marker waiting for its answer
@@ -1284,9 +1283,5 @@ mod tests {
         answer_ended(&inbox, Some("marker:3".into()));
         answer_ended(&inbox, Some("data".into()));
         assert_eq!(*inbox.lock().unwrap(), vec![(format!("{}3:", rustgis_ui_egui::MARKER_PICK), Vec::<u8>::new())]);
-        // Add Delimited Text's request too, so its options don't wait for a file never coming.
-        let inbox = Inbox::default();
-        answer_ended(&inbox, Some("text".into()));
-        assert_eq!(*inbox.lock().unwrap(), vec![(rustgis_ui_egui::DELIMITED_PICK.to_string(), Vec::<u8>::new())]);
     }
 }

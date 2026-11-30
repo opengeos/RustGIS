@@ -582,14 +582,9 @@ async fn read_together(mut files: Vec<web_sys::File>, mark: &str, inbox: &Inbox,
         };
         notes.lock().unwrap_or_else(|e| e.into_inner()).push((text, true));
     }
-    // A request something waits on (Import DXF, a marker's «Image…», Add Delimited Text's
-    // options) with nothing read, its picker cancelled or its file refused or unread, is answered
-    // empty: it stops waiting.
-    if (mark.starts_with(rustgis_ui_egui::DXF_PICK)
-        || mark.starts_with(rustgis_ui_egui::MARKER_PICK)
-        || mark == rustgis_ui_egui::DELIMITED_PICK)
-        && read.is_empty()
-    {
+    // A request something waits on (Import DXF, a marker's «Image…») with nothing read, its
+    // picker cancelled or its file refused or unread, is answered empty: it stops waiting.
+    if (mark.starts_with(rustgis_ui_egui::DXF_PICK) || mark.starts_with(rustgis_ui_egui::MARKER_PICK)) && read.is_empty() {
         inbox.lock().unwrap_or_else(|e| e.into_inner()).push((mark.to_string(), Vec::new()));
     }
     let (read, problems) = rustgis_ui_egui::rustgis_engine::data::io::gather_shapefiles(read);
