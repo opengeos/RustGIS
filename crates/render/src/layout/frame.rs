@@ -163,7 +163,7 @@ pub(super) fn attribution_in_shape((w, h): (f32, f32), tw: f32, shape: &FrameSha
     // Per column, how many rows up to this one are inside the shape.
     let mut inside = vec![0u32; cols as usize];
     // The credit's right end and its foot on the lowest row holding it; of the widest room, its
-    // lengths clear of the labels and inside the shape, its middle and its foot.
+    // length clear of the labels (with none, inside the shape), its middle and its foot.
     let middle = path.bounds();
     let across = ((middle.left() + middle.right()) / 2.0 * scale, (middle.top() + middle.bottom()) / 2.0 * scale + band as f32 / 2.0);
     let (mut lowest, mut widest) = (None, ((0u32, 0u32), across.0, across.1));
@@ -190,7 +190,7 @@ pub(super) fn attribution_in_shape((w, h): (f32, f32), tw: f32, shape: &FrameSha
             let x = x as f32;
             run = if full { run + 1 } else { 0 };
             free = if full && !in_row.iter().any(|b| x < b[2] && b[0] < x + 1.0) { free + 1 } else { 0 };
-            let found = (free, run);
+            let found = (free, if free == 0 { run } else { 0 });
             if run > 0 && (found > widest.0 || (found == widest.0 && foot > widest.2)) {
                 let length = if free > 0 { free } else { run };
                 widest = (found, x + 1.0 - length as f32 / 2.0, foot);

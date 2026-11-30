@@ -6264,6 +6264,16 @@ fn a_shaped_frames_attribution_takes_the_lowest_row_that_holds_it() {
     let split = [(Edge::Bottom, [60.0, 40.0, 82.0, 142.0])];
     let (x, y) = place((142.0, 142.0), 130.0, &FrameShape::Circle, &split);
     assert!(y + size * 0.8 <= 40.0, "({x}, {y}) covers the label");
+    // Of rooms clear of the labels as wide as each other, the lowest, though the shape is
+    // narrower there.
+    let step = FrameShape::Polygon(
+        [(0.0, 0.0), (142.0, 0.0), (142.0, 60.0), (142.0, 142.0), (20.0, 142.0), (20.0, 60.0), (0.0, 60.0)]
+            .map(|(x, y): (f64, f64)| (x / 142.0, y / 142.0))
+            .to_vec(),
+    );
+    let bar = [(Edge::Bottom, [40.0, 0.0, 82.0, 142.0])];
+    let (x, y) = place((142.0, 142.0), 58.0, &step, &bar);
+    assert!(y > 120.0, "({x}, {y}) is not on the lowest of the rooms");
     // A shape lower than the credit in a tall box: the credit lies across it.
     let strip = FrameShape::Polygon(vec![(0.0, 0.4), (1.0, 0.4), (1.0, 0.42), (0.0, 0.42)]);
     let (x, y) = place((227.0, 227.0), 100.0, &strip, &[]);
