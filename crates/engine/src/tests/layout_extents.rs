@@ -173,6 +173,7 @@ fn several_indicators_survive_a_save_and_require_their_capability() {
     assert!(requires("layout.import", json!({"text": layout})));
     assert!(!requires("layout.update", json!({"element": 1, "extentIndicator": {"width": 1}})));
     assert!(!requires("layout.update", json!({"element": 1, "extentIndicator": false})));
+    assert!(!requires("layout.update", json!({"element": 1, "extentIndicator": {"remove": false, "width": 1}})));
     assert!(!requires("layout.addElement", json!({"kind": "northArrow"})));
 }
 
@@ -188,10 +189,9 @@ fn each_indicator_is_drawn_in_its_own_colour() {
         s.run("layout.addElement", &json!({"kind": "extentIndicator", "frame": overview, "of": frame, "color": color, "width": 4}))
             .unwrap();
     }
-    // The overview alone, so no other element's pixels are counted.
+    // The overview alone is drawn, so no other element's pixels are counted.
     let mut page = s.project.layouts[0].clone();
-    page.elements.iter_mut().for_each(|e| e.visible = u64::from(e.id) == overview || of.contains(&e.id.into()));
-    page.elements.iter_mut().filter(|e| of.contains(&e.id.into())).for_each(|e| (e.x, e.y) = (4000.0, 4000.0));
+    page.elements.iter_mut().for_each(|e| e.visible = u64::from(e.id) == overview);
     let info = crate::render::layout::PageInfo { page: 1, pages: 1, page_name: String::new() };
     let pm = crate::render::layout::render(&page, &mut s.project.maps, 96.0, &info).unwrap();
     for rgb in [[255, 0, 255], [0, 255, 255]] {
@@ -211,7 +211,26 @@ fn a_files_orphan_and_repeated_indicators_are_dropped() {
     kind["extent_of"] = json!(999);
     kind["more_extents"] = json!([{"of": overview}, {"of": 998}, {"of": of[1], "width": 99}, {"of": of[1]}, {"of": of[0]}]);
     let mut other = Session::new(Project::default());
+    let mark = other.notice_mark();
     other.run("layout.import", &json!({"text": layout.to_string()})).unwrap();
+    let said = other.notices_since(mark);
+    assert!(said.iter().any(|n| n.text.contains("a repeated extent indicator")), "{said:?}");
     assert_eq!(frames(&other, overview), [of[1], of[0]]);
     assert_eq!(outlined(&other, overview)[0].2, rustgis_map::layout::MAX_INDICATOR_WIDTH);
+}
+
+#[test]
+fn a_files_indicators_past_the_limit_are_cut_and_said() {
+    let (s, overview, of) = laid_out(17);
+    let mut layout = serde_json::to_value(&s.project.layouts[0]).unwrap();
+    let frame = layout["elements"].as_array_mut().unwrap().iter_mut().find(|e| e["id"] == overview).unwrap();
+    let kind = &mut frame["kind"]["MapFrame"];
+    kind["extent_of"] = json!(of[0]);
+    kind["more_extents"] = of[1..].iter().map(|of| json!({"of": of})).collect();
+    let mut other = Session::new(Project::default());
+    let mark = other.notice_mark();
+    other.run("layout.import", &json!({"text": layout.to_string()})).unwrap();
+    assert_eq!(frames(&other, overview), of[..16]);
+    let said = other.notices_since(mark);
+    assert!(said.iter().any(|n| n.text.contains("extent indicators cut to their limits")), "{said:?}");
 }

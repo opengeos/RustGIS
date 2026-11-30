@@ -360,7 +360,7 @@ element) require `layout-extent-indicators`, so an older reader refuses them ins
 the first outline and saving the frame again without the others (#3394). Saved
 `layout.addElement` commands that add an extent indicator require it too, since an older reader
 replaces the frame's indicator instead of adding one, as do saved `layout.update` commands whose
-`extentIndicator` gives `of` or `remove`; its colour, its width and `false` need nothing. A saved
+`extentIndicator` gives `of` or `"remove": true`; its colour, its width and `false` need nothing. A saved
 `layout.import` or `report.existingTemplate` carrying such a frame requires it as well, and a
 layout file (`.rgislayout`) with one lists it in its header.
 

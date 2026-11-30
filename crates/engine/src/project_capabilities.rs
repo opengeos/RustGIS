@@ -618,9 +618,9 @@ fn command_uses_legend_subtitle(id: &str, params: &Value) -> bool {
 fn command_uses_extent_indicators(id: &str, params: &Value) -> bool {
     match id {
         "layout.addElement" => params.get("kind").and_then(Value::as_str) == Some("extentIndicator"),
-        "layout.update" => {
-            params.get("extentIndicator").is_some_and(|v| ["of", "remove"].iter().any(|k| v.get(k).is_some_and(|v| !v.is_null())))
-        }
+        "layout.update" => params
+            .get("extentIndicator")
+            .is_some_and(|v| v.get("of").is_some_and(|of| !of.is_null()) || v.get("remove") == Some(&Value::Bool(true))),
         "layout.import" | "report.existingTemplate" => imported_layout_uses(params, &["\"more_extents\""], extent_indicators_features),
         "script.run" => params.get("script").and_then(Value::as_str).is_some_and(|s| script_uses(s, command_uses_extent_indicators)),
         _ => false,
