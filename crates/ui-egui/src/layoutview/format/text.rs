@@ -100,9 +100,9 @@ pub(super) fn text_section(
         if settled.typing {
             app.layout.typing.insert(key, buf);
         } else if settled.text
-            && let Some(text) = send(app, key, text, buf)
+            && let Some(new_text) = send(app, key, text, buf)
         {
-            update(app, json!({"text": text}));
+            update(app, json!({"text": new_text}));
         }
         if settled.size {
             update(app, json!({"size": sz}));

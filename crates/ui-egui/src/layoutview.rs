@@ -738,8 +738,8 @@ pub(crate) fn save_drafts(app: &mut RustGisApp) {
     app.layout.sent.retain(|(l, id, _), sent| std::mem::take(&mut sent.drawn) && Some((*l, *id)) == shown);
 }
 
-/// Saves the text typed into the fields of every element but `shown`, as far as their values are
-/// known here.
+/// Saves the text typed into the fields of every element but `shown` (all of them when `shown` is
+/// `None`), as far as their values are known here.
 fn save_typed(app: &mut RustGisApp, shown: Option<(usize, u32)>) {
     let stale: Vec<_> = app.layout.typing.keys().filter(|(l, id, _)| Some((*l, *id)) != shown).copied().collect();
     for key in stale {
