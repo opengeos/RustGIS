@@ -138,8 +138,9 @@ fn in_degrees(sides: [f64; 4]) -> [f64; 4] {
 }
 
 /// `held` in the system the coordinates of `map` are typed in now: the box around the places of a
-/// grid over it, and whether it was cut at ±180°. None when none of them has a place there.
-fn converted(map: &rustgis_engine::map::Map, held: &Coords) -> Option<(Coords, bool)> {
+/// grid over it, and what of the area that box leaves out, to be said. None when none of them has
+/// a place there.
+fn converted(map: &rustgis_engine::map::Map, held: &Coords) -> Option<(Coords, Vec<&'static str>)> {
     let from = match &held.crs {
         Some(code) => Some(Flat::of(&Projection::from_code(code).ok()?)),
         None => None,
@@ -151,6 +152,7 @@ fn converted(map: &rustgis_engine::map::Map, held: &Coords) -> Option<(Coords, b
     // Into degrees, the places too as longitudes continuous around the rectangle's centre.
     let middle = from.as_ref().filter(|_| to.is_none()).and_then(|f| f.inverse(Coord::new((w + e) / 2.0, (s + n) / 2.0)));
     let (mut got, mut around) = (Extent::EMPTY, Extent::EMPTY);
+    let mut left_out = false;
     for (i, j) in (0..=GRID).flat_map(|i| (0..=GRID).map(move |j| (i, j))) {
         let c = Coord::new(at(w, e, i), at(s, n, j));
         let place = match &from {
@@ -161,6 +163,7 @@ fn converted(map: &rustgis_engine::map::Map, held: &Coords) -> Option<(Coords, b
             Some(f) => place.and_then(|c| f.forward_checked(c)),
             None => place,
         };
+        left_out |= there.is_none();
         if let Some(c) = there {
             got.expand(c);
             if let Some(m) = middle {
@@ -173,8 +176,14 @@ fn converted(map: &rustgis_engine::map::Map, held: &Coords) -> Option<(Coords, b
     if !around.is_empty() && around.width() < 180.0 {
         got = around;
     }
+    let mut lost = Vec::new();
+    if left_out {
+        lost.push(tl!("Part of the area typed has no place in the map's new system: it is left out of the box."));
+    }
     // Only a box built around the rectangle's centre reaches past ±180°.
-    let cut = to.is_none() && (got.min_x < -180.0 || got.max_x > 180.0);
+    if to.is_none() && (got.min_x < -180.0 || got.max_x > 180.0) {
+        lost.push(tl!("The area typed crosses ±180°: it is cut there."));
+    }
     let sides = if to.is_none() {
         in_degrees(framed(got)?)
     } else if got.is_empty() {
@@ -182,7 +191,7 @@ fn converted(map: &rustgis_engine::map::Map, held: &Coords) -> Option<(Coords, b
     } else {
         outward([got.min_x, got.min_y, got.max_x, got.max_y], true)
     };
-    Some((Coords { sides, crs }, cut))
+    Some((Coords { sides, crs }, lost))
 }
 
 /// A value typed or pasted in a map's `unit` into a field along `axis` (`E` or `N`): with the
@@ -257,8 +266,11 @@ fn coordinate_fields(ui: &mut egui::Ui, coords: &mut Coords, unit: &'static str,
 /// The map step: the area the map frame shows and the layout's name. Answers what a conversion of
 /// the coordinates to the map's new system lost of the area, in the one frame it is made, for the
 /// caller to say.
-pub(super) fn map_step(ui: &mut egui::Ui, s: &Session, d: &mut Draft) -> Option<&'static str> {
-    let mut lost = None;
+pub(super) fn map_step(ui: &mut egui::Ui, s: &Session, d: &mut Draft) -> Vec<&'static str> {
+    let mut lost = Vec::new();
+    // Taken once the step is drawn: a value being typed in its fields is read in the click's
+    // frame, which a choice that hides them would skip.
+    let mut picked_area = None;
     let map = s.map();
     // In the map's layer order, top first, by what costs nothing a frame: whether it has rows, a
     // raster or a source. Its places are read at Create ([`Layer::extent`] walks every
@@ -268,7 +280,7 @@ pub(super) fn map_step(ui: &mut egui::Ui, s: &Session, d: &mut Draft) -> Option<
         // A row for each choice, so the label sits beside the first one.
         ui.label(tl!("Map extent"));
         if ui.radio(d.area == Area::View, tl!("View")).on_hover_text(tl!("What the map view shows.")).clicked() {
-            d.area = Area::View;
+            picked_area = Some(Area::View);
         }
         ui.end_row();
         ui.label("");
@@ -284,7 +296,7 @@ pub(super) fn map_step(ui: &mut egui::Ui, s: &Session, d: &mut Draft) -> Option<
             if radio.clicked()
                 && let Some(layer) = picked.map(Layer::instance_id).or(top)
             {
-                d.area = Area::Layer { map: MapOwner::of(s), layer };
+                picked_area = Some(Area::Layer { map: MapOwner::of(s), layer });
             }
             if let Some(picked) = picked {
                 egui::ComboBox::from_id_salt("publication_wizard_map_layer")
@@ -294,7 +306,7 @@ pub(super) fn map_step(ui: &mut egui::Ui, s: &Session, d: &mut Draft) -> Option<
                     .show_ui(ui, |ui| {
                         for l in framable() {
                             if ui.selectable_label(l.instance_id() == picked.instance_id(), l.name.as_str()).clicked() {
-                                d.area = Area::Layer { map: MapOwner::of(s), layer: l.instance_id() };
+                                picked_area = Some(Area::Layer { map: MapOwner::of(s), layer: l.instance_id() });
                             }
                         }
                     })
@@ -311,7 +323,7 @@ pub(super) fn map_step(ui: &mut egui::Ui, s: &Session, d: &mut Draft) -> Option<
             .on_disabled_hover_text(tl!("Nothing is selected in the map."))
             .clicked()
         {
-            d.area = Area::Selection { map: MapOwner::of(s) };
+            picked_area = Some(Area::Selection { map: MapOwner::of(s) });
         }
         ui.end_row();
         ui.label("");
@@ -325,7 +337,7 @@ pub(super) fn map_step(ui: &mut egui::Ui, s: &Session, d: &mut Draft) -> Option<
             .on_disabled_hover_text(on_globe())
             .clicked()
         {
-            d.area = Area::Coordinates;
+            picked_area = Some(Area::Coordinates);
         }
         ui.end_row();
         if d.area == Area::Coordinates {
@@ -336,12 +348,12 @@ pub(super) fn map_step(ui: &mut egui::Ui, s: &Session, d: &mut Draft) -> Option<
                 // Typed in another system: converted as the step shows. The globe takes none.
                 if !map.projection.is_globe() && coords.crs.as_ref() != system.as_ref().map(|s| &s.0) {
                     *coords = match converted(map, coords) {
-                        Some((new, cut)) => {
-                            lost = cut.then(|| tl!("The area typed crosses ±180°: it is cut there."));
+                        Some((new, said)) => {
+                            lost = said;
                             new
                         }
                         None => {
-                            lost = Some(tl!(
+                            lost.push(tl!(
                                 "No part of the area typed has a place in the map's new system: the coordinates start again on the view."
                             ));
                             from_view(s)
@@ -370,6 +382,9 @@ pub(super) fn map_step(ui: &mut egui::Ui, s: &Session, d: &mut Draft) -> Option<
         ui.add(egui::TextEdit::singleline(&mut d.name).hint_text(DEFAULT_NAME).desired_width(field_width(ui))).labelled_by(label.id);
         ui.end_row();
     });
+    if let Some(area) = picked_area {
+        d.area = area;
+    }
     lost
 }
 
@@ -1067,6 +1082,21 @@ mod tests {
         }
     }
 
+    /// A value typed in a field in map units, read once typed, holds when the click that ends it
+    /// takes the field away: a step of the list, or another map extent.
+    #[test]
+    fn a_value_typed_in_map_units_holds_when_the_click_takes_the_field_away() {
+        for (role, away) in [(Role::Button, "Review"), (Role::RadioButton, "View"), (Role::RadioButton, "Layer")] {
+            let mut h = utm_harness();
+            pick(&mut h, "Coordinates");
+            type_into(&mut h, "West", "512345");
+            h.get_by_role_and_label(role, away).click();
+            h.run_steps(4);
+            assert!(h.query_by_role(Role::SpinButton).is_none(), "{away}");
+            assert_eq!(sides(&h).unwrap()[0], 512_345.0, "{away}");
+        }
+    }
+
     /// A value in another unit than the map's, or of the other axis than the field's, would name
     /// another place: it leaves the field as it was.
     #[test]
@@ -1202,8 +1232,8 @@ mod tests {
     }
 
     /// What a conversion loses of the area typed is said, once: all of it, where no place of it is
-    /// in the new system, and what lies past ±180° in degrees. A conversion that keeps the area
-    /// says nothing.
+    /// in the new system, part of it, and what lies past ±180° in degrees. A conversion that keeps
+    /// the area says nothing.
     #[test]
     fn what_a_conversion_loses_of_the_area_is_said_once() {
         const ZONE: &str = "EPSG:32660";
@@ -1219,6 +1249,12 @@ mod tests {
                 typed([600_000.0, 5_500_000.0, 800_000.0, 5_600_000.0], ZONE),
                 "mercator",
                 Some("The area typed crosses ±180°: it is cut there."),
+            ),
+            (
+                "mercator",
+                Coords::from([0.0, 30.0, 100.0, 50.0]),
+                "EPSG:2056",
+                Some("Part of the area typed has no place in the map's new system: it is left out of the box."),
             ),
             (UTM, typed(AREA, UTM), "mercator", None),
         ] {

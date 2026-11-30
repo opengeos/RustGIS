@@ -512,8 +512,10 @@ const LIST_WIDTH: f32 = 110.0;
 
 /// The steps of this draft, each clickable to go to it, in `height`: a shorter window scrolls
 /// them, bringing the current one into view once when it changes, not each frame, so the list can
-/// be scrolled by hand.
-fn step_list(ui: &mut egui::Ui, d: &mut Draft, height: f32) {
+/// be scrolled by hand. Answers the step clicked, for the caller to go to once the step shown is
+/// drawn: a value being typed in it is read in the click's frame.
+fn step_list(ui: &mut egui::Ui, d: &mut Draft, height: f32) -> Option<Step> {
+    let mut picked = None;
     ui.vertical(|ui| {
         ui.set_width(LIST_WIDTH);
         egui::ScrollArea::vertical().id_salt("publication_wizard_steps").max_height(height).auto_shrink([false, false]).show(ui, |ui| {
@@ -526,11 +528,12 @@ fn step_list(ui: &mut egui::Ui, d: &mut Draft, height: f32) {
                     item.scroll_to_me(None);
                 }
                 if item.clicked() {
-                    d.go(step);
+                    picked = Some(step);
                 }
             }
         });
     });
+    picked
 }
 
 /// Shows the wizard while it is open; Create runs `layout.publication` as the menu does, and the
@@ -547,7 +550,7 @@ pub fn show(app: &mut RustGisApp, ctx: &egui::Context) {
     let t = Tokens::get(ctx);
     let (mut open, mut close, mut create) = (true, false, false);
     // What the map step's conversion of the coordinates lost, said once.
-    let mut lost = None;
+    let mut lost = Vec::new();
     // Narrower on a screen too narrow for it, as the other dialogs are.
     let frame = egui::Frame::window(&ctx.global_style());
     let screen = ctx.content_rect();
@@ -586,8 +589,9 @@ pub fn show(app: &mut RustGisApp, ctx: &egui::Context) {
             let body = egui::vec2(ui.available_width(), (ui.available_height() - footer).max(0.0));
             ui.allocate_ui_with_layout(body, egui::Layout::left_to_right(egui::Align::Min), |ui| {
                 ui.set_min_size(body);
+                let mut picked = None;
                 if list {
-                    step_list(ui, &mut d, body.y);
+                    picked = step_list(ui, &mut d, body.y);
                     ui.separator();
                 }
                 ui.vertical(|ui| {
@@ -608,6 +612,9 @@ pub fn show(app: &mut RustGisApp, ctx: &egui::Context) {
                             Step::Review => review_step(ui, &app.session, &d),
                         });
                 });
+                if let Some(step) = picked {
+                    d.go(step);
+                }
             });
             ui.separator();
             ui.horizontal(|ui| {
@@ -630,7 +637,7 @@ pub fn show(app: &mut RustGisApp, ctx: &egui::Context) {
                 });
             });
         });
-    if let Some(lost) = lost {
+    for lost in lost {
         app.session.warn(lost);
     }
     // A layout the command refuses is said (a map with no extent), and the wizard stays.
