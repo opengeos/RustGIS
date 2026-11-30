@@ -116,7 +116,7 @@ pub fn traces_fit(r: &Raster, traces: usize) -> Result<(), Unlit> {
     #[cfg(test)]
     let limit = tests_hooks::limit(&r.name).unwrap_or(limit);
     let bytes = traces.saturating_mul(5).saturating_mul(r.width as usize * r.height as usize);
-    if bytes > limit { Err(Unlit::TooLarge { bytes, limit }) } else { Ok(()) }
+    if bytes > limit { Err(Unlit::TraceTooLarge { bytes, limit }) } else { Ok(()) }
 }
 
 /// Test hooks, by the raster's name so tests running at once don't meet: a limit in place of the
@@ -375,7 +375,7 @@ mod tests {
         let gt = GeoTransform { origin_x: 0.0, origin_y: 100.0 * 30.0, pixel_width: 30.0, pixel_height: -30.0 };
         let r = Raster::new("joins", 100, 100, vec![vec![250.0; 10_000]], gt, Crs::WebMercator, None, ColorHint::Gray, "Float32").unwrap();
         limit_for("joins", 5 * 10_000 - 1);
-        assert_eq!(traces_fit(&r, 1).err(), Some(Unlit::TooLarge { bytes: 5 * 10_000, limit: 5 * 10_000 - 1 }));
+        assert_eq!(traces_fit(&r, 1).err(), Some(Unlit::TraceTooLarge { bytes: 5 * 10_000, limit: 5 * 10_000 - 1 }));
         let ok =
             Raster::new("joins fits", 100, 100, vec![vec![250.0; 10_000]], gt, Crs::WebMercator, None, ColorHint::Gray, "Float32").unwrap();
         limit_for("joins fits", 5 * 10_000);

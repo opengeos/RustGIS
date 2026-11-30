@@ -1213,11 +1213,31 @@ struct LightWork {
 /// held while they are worked out, so a grid that reads them meanwhile waits for them.
 type SharedSmoothing = Mutex<Option<Arc<Raster>>>;
 
+/// Why a light grid isn't drawn, after `not_drawn` (see [`Grid::not_drawn`]), for the map and exports.
+fn unlit_said(not_drawn: &str, e: crate::shadow::Unlit) -> String {
+    use crate::shadow::Unlit;
+    let clip = "clip the raster to the area drawn first";
+    match e {
+        Unlit::Failed => format!("{not_drawn}: working it out failed"),
+        Unlit::TooLarge { bytes, limit } => format!(
+            "{not_drawn}: smoothing its heights for its generalisation needs {} MiB, more than the {} MiB planned for it: {clip}",
+            bytes >> 20,
+            limit >> 20
+        ),
+        Unlit::TraceTooLarge { bytes, limit } => format!(
+            "{not_drawn}: its trace over the smoothed heights needs {} MiB, more than the {} MiB planned for it: {clip}",
+            bytes >> 20,
+            limit >> 20
+        ),
+        Unlit::Stopped | Unlit::NoMemory => format!("{not_drawn}: there isn't the memory for it"),
+    }
+}
+
 /// The smoothed heights `cell` holds, and whether they were another grid's, or those `smooth` works
 /// out, then kept there. Only heights are kept: a smoothing stopped with the grid that started it,
 /// or refused for that grid's plan, is worked out again by the next grid that reads `cell`, under
-/// its own stop and plan. A grid waiting for another's smoothing looks at its own `stop` and its
-/// run's Cancel meanwhile.
+/// its own stop and plan. A grid waiting for another's smoothing looks at its own `stop`
+/// meanwhile (a cancelled export that waited for it alone sets it).
 fn shared_smoothed(
     cell: &SharedSmoothing,
     stop: &std::sync::atomic::AtomicBool,
@@ -1230,7 +1250,7 @@ fn shared_smoothed(
             Ok(kept) => break kept,
             Err(std::sync::TryLockError::Poisoned(e)) => break e.into_inner(),
             Err(std::sync::TryLockError::WouldBlock) => {
-                if stop.load(std::sync::atomic::Ordering::Relaxed) || rustgis_data::progress::check().is_err() {
+                if stop.load(std::sync::atomic::Ordering::Relaxed) {
                     return Err(crate::shadow::Unlit::Stopped);
                 }
                 std::thread::sleep(std::time::Duration::from_millis(5));
@@ -1423,16 +1443,7 @@ fn start_light(r: Arc<Raster>, key: LightKey, work: Arc<LightWork>, together: us
                 work.land();
             }
             Ok(out) => {
-                work.finish(out.map(Arc::new).map_err(|e| match e {
-                    crate::shadow::Unlit::Failed => format!("{not_drawn}: working it out failed"),
-                    crate::shadow::Unlit::TooLarge { bytes, limit } => format!(
-                        "{not_drawn}: smoothing its heights for its generalisation needs {} MiB, more than the {} MiB planned \
-                         for it: clip the raster to the area drawn first",
-                        bytes >> 20,
-                        limit >> 20
-                    ),
-                    _ => format!("{not_drawn}: there isn't the memory for it"),
-                }));
+                work.finish(out.map(Arc::new).map_err(|e| unlit_said(not_drawn, e)));
                 work.land();
             }
             // Said, rather than leaving an export waiting.
@@ -4136,10 +4147,11 @@ mod tests {
     /// than block until that one is done (#3466 review).
     #[test]
     fn a_grid_waiting_for_a_shared_smoothing_stops_with_its_own_stop() {
-        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::atomic::AtomicBool;
         let cell = Arc::new(SharedSmoothing::default());
         let smoothing = cell.lock().unwrap_or_else(|e| e.into_inner());
-        let stop = Arc::new(AtomicBool::new(false));
+        // Stopped before it starts waiting: it must not wait for the smoothing held here.
+        let stop = Arc::new(AtomicBool::new(true));
         let (sent, got) = std::sync::mpsc::channel();
         {
             let (cell, stop) = (cell.clone(), stop.clone());
@@ -4149,11 +4161,20 @@ mod tests {
                 })
                 .expect("a thread for the waiting grid");
         }
-        std::thread::sleep(std::time::Duration::from_millis(50));
-        stop.store(true, Ordering::Relaxed);
         let waited = got.recv_timeout(std::time::Duration::from_secs(5));
         drop(smoothing);
         assert_eq!(waited, Ok(Some(crate::shadow::Unlit::Stopped)));
+    }
+
+    /// A grid refused for its smoothing's memory and one refused for its own trace's are said by the
+    /// phase that doesn't fit (#3466 review).
+    #[test]
+    fn a_grid_refused_for_memory_says_which_phase() {
+        use crate::shadow::Unlit;
+        let smoothing = unlit_said("Cast shadows aren't drawn", Unlit::TooLarge { bytes: 3 << 20, limit: 2 << 20 });
+        assert!(smoothing.contains("smoothing its heights") && smoothing.contains("3 MiB"), "{smoothing}");
+        let trace = unlit_said("Cast shadows aren't drawn", Unlit::TraceTooLarge { bytes: 3 << 20, limit: 2 << 20 });
+        assert!(trace.contains("its trace over the smoothed heights") && !trace.contains("smoothing its"), "{trace}");
     }
 
     /// A grid planned for more traces than another's smoothing was (the sky turned on while the
