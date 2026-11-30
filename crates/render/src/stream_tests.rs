@@ -2411,6 +2411,19 @@ fn streamed_row_number_refusal_survives_whole_draw() {
 /// A map export must report an unnumbered window rather than write a picture missing its layer.
 #[test]
 fn streamed_row_number_refusal_reaches_map_export() {
+    for pitch in [0.0, 35.0] {
+        row_number_export_refusal(pitch, false);
+    }
+}
+
+/// A complete point layer must not strip a refused window's source from the tilted snapshot.
+#[test]
+fn streamed_row_number_refusal_survives_tilted_snapshot() {
+    row_number_export_refusal(35.0, true);
+}
+
+/// Exercises exports with one window source, or with an additional complete depth snapshot.
+fn row_number_export_refusal(pitch: f64, mixed: bool) {
     let mut ds = Dataset::new("sites", GeometryType::Point, vec![]);
     for x in [-20.0, 20.0] {
         ds.push(Some(Geometry::Point(Coord::new(x, 0.0))), vec![]);
@@ -2424,13 +2437,19 @@ fn streamed_row_number_refusal_reaches_map_export() {
     layer.definition_query = Some("@row_number = 1".into());
     let whole = layer.load_all().unwrap();
     let second = whole.features.last().unwrap().geometry.as_ref().unwrap().extent().center();
+    if mixed {
+        let other = map.add_dataset(whole.clone());
+        *map.layer_mut(other).unwrap() = streamed(map.layer(other).unwrap(), 1);
+    }
     let view = View {
         width: 240.0,
         height: 120.0,
         pixels_per_point: 1.0,
-        camera: Camera::new(rustgis_geom::lonlat_to_merc(second), 30.0),
+        camera: Camera { pitch, ..Camera::new(rustgis_geom::lonlat_to_merc(second), 30.0) },
         sky: false,
     };
     let why = render_png(&mut map, &view).unwrap_err();
     assert!(why.contains("Sites") && why.contains("@row_number") && why.contains("Use Load All Features"), "{why}");
+    map.layer_mut(id).unwrap().definition_query = None;
+    assert!(render_png(&mut map, &view).is_ok(), "clearing the query must recover the export");
 }

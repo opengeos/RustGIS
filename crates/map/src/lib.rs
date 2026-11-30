@@ -5349,10 +5349,18 @@ mod tests {
     #[cfg(not(target_arch = "wasm32"))]
     #[test]
     fn a_geojson_window_uses_the_whole_layer_position() {
+        // Remove the fixture on a failing assertion too, without adding a test dependency.
+        struct Remove(std::path::PathBuf);
+        impl Drop for Remove {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_file(&self.0);
+            }
+        }
         let mut ds = Dataset::new("sites", GeometryType::Point, vec![]);
         ds.push(None, vec![]);
         ds.push(Some(Geometry::Point(Coord::new(20.0, 0.0))), vec![]);
         let path = std::env::temp_dir().join(format!("rustgis-map-row-number-{}.geojson", std::process::id()));
+        let _remove = Remove(path.clone());
         std::fs::write(&path, rustgis_data::io::to_geojson(&ds).to_string()).unwrap();
         let source = rustgis_data::source::geojson::GeoJsonSource::open_path(&path, "sites").unwrap();
         let reader = source::SourceLayer::from_path(path.to_string_lossy(), None, Box::new(source));

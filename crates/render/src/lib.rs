@@ -2477,8 +2477,15 @@ fn render_pass(
         let mut snapshot = map.clone();
         let mut snapshot_budget = SnapshotBudget::new(complete_snapshot_limit());
         for layer in &mut snapshot.layers {
-            if !complete_layers.contains(&layer.id) || layer.source.as_ref().and_then(|s| s.chunk_source()).is_none() {
+            if !complete_layers.contains(&layer.id) {
                 layer.source = None;
+                continue;
+            }
+            if layer.source.as_ref().and_then(|s| s.chunk_source()).is_none() {
+                // Keep a window's row-position proof or refusal, without sharing its pending read.
+                if let Some(source) = &mut layer.source {
+                    source.detach_read();
+                }
                 continue;
             }
             if !needs_tilted_snapshot(map, layer, &complete_layers, depth_scale) {
@@ -2977,7 +2984,7 @@ fn render_tilted(
                             .and_then(|s| s.chunk_source())
                             .is_some()
                 });
-            if complete {
+            if failed_source.is_some() || complete {
                 map.label_lock = lock;
                 return None;
             }
