@@ -356,3 +356,25 @@ fn a_capture_leaves_a_section_name_and_grid_crs_being_typed() {
         matches!(&h.state().session.project.layouts[li].element(id).unwrap().kind, ElementKind::MapFrame { grid: Some(g), .. } if g.crs.as_deref() == Some("EPSG:32632"))
     );
 }
+
+/// Hiding the unit label while its box holds a refused text keeps the label the bar had, so it can
+/// be shown again (#3348).
+#[test]
+fn hiding_a_unit_label_never_keeps_a_refused_text() {
+    use egui_kittest::kittest::Queryable;
+    let (app, li, id) = layout_with(json!({"kind": "scaleBar", "unitLabel": "Kilometres"}));
+    let mut h = format_harness(app, li, id);
+    let label = |h: &egui_kittest::Harness<'_, RustGisApp>| match &h.state().session.project.layouts[li].element(id).unwrap().kind {
+        ElementKind::ScaleBar { unit_label, .. } => unit_label.clone(),
+        k => panic!("{k:?}"),
+    };
+    type_and_leave(&mut h, "Unit label", &"u".repeat(101));
+    // Focused again, unchanged, and hidden from there.
+    h.get_by_label("Unit label").focus();
+    h.run_steps(2);
+    for shown in [Some(String::new()), Some("Kilometres".to_string())] {
+        h.get_by_label("Show unit label").click();
+        h.run_steps(3);
+        assert_eq!(label(&h), shown);
+    }
+}

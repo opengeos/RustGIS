@@ -5,8 +5,8 @@ use crate::RustGisApp;
 use crate::widgets::Dragged;
 use egui::Ui;
 use rustgis_engine::map::layout::{
-    Element, ElementKind, Layout, MAX_SCALE_BEFORE_ZERO, MAX_SCALE_DECIMALS, MAX_SCALE_DIVISIONS, MAX_SCALE_SUBDIVISIONS, ScaleBarFit,
-    ScaleBarStyle, ScaleLabelPosition, ScaleUnits, UnitLabelPosition,
+    Element, ElementKind, Layout, MAX_SCALE_BEFORE_ZERO, MAX_SCALE_DECIMALS, MAX_SCALE_DIVISIONS, MAX_SCALE_SUBDIVISIONS,
+    MAX_UNIT_LABEL_CHARS, ScaleBarFit, ScaleBarStyle, ScaleLabelPosition, ScaleUnits, UnitLabelPosition,
 };
 use serde_json::{Value, json};
 
@@ -155,8 +155,9 @@ pub(super) fn scale_bar_rows(
         // gets this one's text; a renamed layout forgets it.
         let kept = egui::Id::unique(("scale_unit_label_kept", app.session.opened, li, layout.name.as_str(), id));
         // The label being typed is dropped, so the field losing its focus
-        // doesn't write it back; hidden, it is the text kept.
-        let dropped = app.layout.typing.remove(&(li, id, "unitLabel"));
+        // doesn't write it back; hidden, it is the text kept, unless the command
+        // would refuse it.
+        let dropped = app.layout.typing.remove(&(li, id, "unitLabel")).filter(|t| t.chars().count() <= MAX_UNIT_LABEL_CHARS);
         if on {
             // Read, not taken: a show that is undone can be shown again.
             let typed = ui.ctx().data(|d| d.get_temp::<String>(kept)).filter(|t| !t.is_empty());
