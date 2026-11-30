@@ -1061,7 +1061,12 @@ fn load(
             }
         },
         "geojson" | "json" | "shp" | "csv" => {
-            let as_written = |text: String| if file_name == original { text } else { text.replace(file_name, original) };
+            // Only the name a message starts with, as the readers name the file: the same text
+            // elsewhere in it (a `crs` name, a value) is the file's own and kept.
+            let as_written = |text: String| match text.strip_prefix(file_name) {
+                Some(rest) if file_name != original => format!("{original}{rest}"),
+                _ => text,
+            };
             let read = match (ext.as_str(), dir) {
                 ("shp", Some(d)) => rustgis_data::io::read_path(&d.join(file_name)),
                 _ => rustgis_data::io::read_bytes(file_name, bytes),

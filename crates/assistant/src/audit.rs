@@ -281,17 +281,28 @@ fn redact(v: Value, depth: usize) -> Value {
             // cannot leave a recognizable prefix behind. Only as much as the clip keeps, plus
             // [`scrub_margin`], is scrubbed, so a multi-megabyte argument costs little.
             // The margin is checked against the logins the scrub itself used: one activated by
-            // another session in between widens it and the head is scrubbed again.
+            // another session in between widens it and the head is scrubbed again. A secret cut
+            // at the head's end is left as it is, as the head's last characters (fewer than the
+            // margin): the clip must end at least a margin before the scrubbed head does, or
+            // redactions before it (shorter than what they replace) could pull it into the clip.
+            // Short of that, the head grows and is scrubbed again, at worst the whole text.
             use rustgis_engine::render::rustgis_tiles::logins;
             let mut margin = scrub_margin();
-            let (keep, scrubbed) = loop {
-                let keep = MAX_ARGS.saturating_add(margin);
+            let mut keep = MAX_ARGS.saturating_add(margin);
+            let scrubbed = loop {
                 let head: String = s.chars().take(keep).collect();
                 let (scrubbed, longest) = logins::scrub_measured(&rustgis_engine::sources::scrub_s3_wrappers(&head));
-                if longest <= margin {
-                    break (keep, scrubbed);
+                if longest > margin {
+                    margin = longest;
+                    keep = keep.max(MAX_ARGS.saturating_add(margin));
+                    continue;
                 }
-                margin = longest;
+                let whole = s.chars().nth(keep).is_none();
+                let short = scrubbed.chars().count() < MAX_ARGS.saturating_add(margin);
+                if whole || !short {
+                    break scrubbed;
+                }
+                keep = keep.saturating_mul(2);
             };
             let kept = if s.chars().nth(keep).is_some() || scrubbed.chars().nth(MAX_ARGS).is_some() {
                 format!("{}… (cut: {} characters in all)", scrubbed.chars().take(MAX_ARGS).collect::<String>(), s.chars().count())
@@ -629,5 +640,13 @@ mod tests {
             "{:.200}",
             &redacted[redacted.len().saturating_sub(200)..]
         );
+
+        // Many whole copies before the clip shrink as they are redacted: the copy cut at the end of
+        // the scrubbed head isn't pulled into what is kept.
+        // (Back to back, a copy is cut wherever the head ends.)
+        let shrinking = format!("{}tail", active_secret.repeat(1_000));
+        let redacted = redact(json!({"long": shrinking}), 0).to_string();
+        assert!(!redacted.contains(&active_secret[..4]), "redacted leaked active login prefix: {redacted:.200}");
+        assert!(redacted.contains("(cut: "), "{redacted:.200}");
     }
 }

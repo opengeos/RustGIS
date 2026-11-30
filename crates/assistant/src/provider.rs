@@ -1340,11 +1340,13 @@ fn openai_content_notes(content: Option<&Value>) -> Vec<Note> {
         if kind == "thinking" || (kind == "text" && part.get("text").is_some_and(Value::is_string)) {
             continue;
         }
-        // The server names the type: a long one is cut, so a note stays a line.
+        // The server names the type: control characters become spaces, and a long one is cut,
+        // so a note stays a line.
+        let kind: String = kind.chars().map(|c| if c.is_control() { ' ' } else { c }).collect();
         let kind = if kind.chars().nth(MAX_KIND_CHARS).is_some() {
             format!("{}…", kind.chars().take(MAX_KIND_CHARS).collect::<String>())
         } else {
-            kind.to_string()
+            kind
         };
         *counts.entry(kind).or_default() += 1;
     }

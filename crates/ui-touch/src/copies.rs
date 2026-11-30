@@ -177,10 +177,23 @@ pub(crate) fn unused(picked: &Path, project: WriteProject, cancelled: &AtomicBoo
         if files.iter().any(|(file, _)| rest_of(&prefix, file).is_none_or(|rest| named.contains(&rest))) {
             continue;
         }
-        // Copied into while the project was scanned (a long wait on a large project): busy, so
-        // the count the user is asked about leaves it out. Remove Them looks again regardless.
+        if cancelled.load(Ordering::Relaxed) {
+            return Err(tl!("Stopped.").to_string());
+        }
+        // Looked at again after the scan (a long wait on a large project), so the count the user
+        // is asked about is what is there: one no longer read in full is unreadable, and one
+        // copied into or otherwise changed meanwhile (files added, emptied, resized) is busy,
+        // its new files not judged. Remove Them looks again regardless.
         let mut now = Vec::new();
-        if !gather(&pick, DEPTH, &mut now) || now.iter().any(|(file, _)| in_flight(file)) {
+        if !gather(&pick, DEPTH, &mut now) {
+            found.unreadable += 1;
+            found.unreadable_picks.push(pick);
+            continue;
+        }
+        let mut before = files.clone();
+        before.sort();
+        now.sort();
+        if now != before || now.iter().any(|(file, _)| in_flight(file)) {
             found.busy_picks.push(pick);
             continue;
         }

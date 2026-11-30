@@ -569,17 +569,15 @@ fn add_layer(
             // refuses it.)
             let sep = |b: Option<&u8>| matches!(b, Some(b'/' | b'\\'));
             let share = path.starts_with("file://") || (sep(path.as_bytes().first()) && sep(path.as_bytes().get(1)));
-            // A drive's working folder (`C:x.pmtiles`) names no one file.
-            let drive_relative = path.as_bytes().first().is_some_and(u8::is_ascii_alphabetic)
-                && path.as_bytes().get(1) == Some(&b':')
-                && !sep(path.as_bytes().get(2))
-                && !path.contains("://");
-            if drive_relative {
+            // A drive's working folder (`C:x.pmtiles`) names no one file: said as the check
+            // above says it for a file source (an archive read from a tile address reaches here
+            // without passing it).
+            if qgis::is_drive_relative(path) {
                 report.lost(
                     name,
                     NoteKind::Skipped,
                     LossCode::DroppedFeature,
-                    format!("the tile archive {path}: give the full path of the archive on this computer"),
+                    format!("the file {path}, relative to a drive's working directory (give a full path in QGIS)"),
                 );
                 return Ok(None);
             }
