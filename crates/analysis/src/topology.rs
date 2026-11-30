@@ -80,8 +80,10 @@ thread_local! {
 /// The stretch of `line` within `reach` of `edge`, as fractions of its length: one, as what lies within
 /// a distance of a segment is convex.
 fn stretch_near(line: geo::Line<f64>, edge: geo::Line<f64>, reach: f64) -> Option<(f64, f64)> {
-    // In units of the reach, so that the squares of large or small coordinates stay numbers.
-    let [line, edge] = [line, edge].map(|l| geo::Line::new(l.start / reach, l.end / reach));
+    // In units of the reach from the line's start, so that the squares of large or small coordinates
+    // stay numbers.
+    let from = line.start;
+    let [line, edge] = [line, edge].map(|l| geo::Line::new((l.start - from) / reach, (l.end - from) / reach));
     let reach = 1.0;
     let (d, e) = (line.delta(), edge.delta());
     let dot = |a: geo::Coord<f64>, b: geo::Coord<f64>| a.x * b.x + a.y * b.y;
