@@ -6946,6 +6946,37 @@ fn a_scale_bar_draws_the_same_in_its_narrowest_element() {
     assert!(w <= 300.0 && bar_plan(100.0, w, ScaleUnits::Miles) == bar_plan(100.0, 300.0, ScaleUnits::Miles));
 }
 
+/// A bar's labels in another face (#3468) are drawn in it and measured with it: the box that
+/// holds a wider face is no narrower, and its bar still fits it.
+#[test]
+fn a_scale_bars_labels_are_drawn_and_measured_in_its_face() {
+    if !crate::fonts::serif_available() {
+        return;
+    }
+    let mut serif = ElementKind::scale_bar(0);
+    if let ElementKind::ScaleBar { font, text_size, .. } = &mut serif {
+        (*font, *text_size) = (rustgis_map::layout::FontFamily::Serif, 20.0);
+    }
+    let mut sans = serif.clone();
+    if let ElementKind::ScaleBar { font, .. } = &mut sans {
+        *font = rustgis_map::layout::FontFamily::Sans;
+    }
+    let (a, b) = (BarOptions::of(&sans).unwrap(), BarOptions::of(&serif).unwrap());
+    assert_ne!(draw_bar(&a, 300).data(), draw_bar(&b, 300).data());
+    let r = Rect::from_xywh(0.0, 0.0, 300.0, 60.0).unwrap();
+    let placed = |bar: &BarOptions<'_>| bar_layout(r, 100.0, bar, 1.0, false).unwrap();
+    let last = |p: &BarLayout, face| p.labels.last().map(|(x, s)| x + text::measure_in(s, p.px / 1.33, face) / 2.0).unwrap();
+    let right = placed(&b);
+    assert!(right.right >= last(&right, b.face) - 0.01, "the ink the box counts is the face's");
+    for kind in [&sans, &serif] {
+        let w = scale_bar_box_width_pt(100.0, 300.0, kind, false, 4.0).unwrap();
+        let bar = BarOptions::of(kind).unwrap();
+        let narrow = Rect::from_xywh(0.0, 0.0, w as f32, 60.0).unwrap();
+        let p = bar_layout(narrow, 100.0, &bar, 1.0, false).unwrap();
+        assert!(!p.cramped && last(&p, bar.face) <= w as f32 + 0.01, "{w} points");
+    }
+}
+
 #[test]
 fn scale_bars_draw_in_their_colours() {
     let mut pm = Pixmap::new(300, 60).unwrap();
