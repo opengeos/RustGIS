@@ -433,8 +433,10 @@ QGIS's drawing order: map items as map frames showing the map the import makes, 
 turn each shows; labels as text, with their font, size, colour, alignment, margins and turn, and
 `[% … %]` expressions as the tokens that print the same (`@layout_page` as `{page}`, the layout's
 name as written, the project's title as `{map}`, the map's name, or as written on a page without a
-map), or in RustGIS's format, noted (`now()` as `{date} {time}`, `@map_scale` as `{scale}`); older
-QGIS 3 labels keep their font and colour too; a page keeps its paper's colour; pictures from
+map), or in RustGIS's format, noted (`now()` as `{date} {time}`, `@map_scale` as `{scale}`,
+`@project_crs` as `{crs}`, the map's coordinate system by its name, nothing on a page without a
+map); braces in a label's own words become parentheses, noted, so they don't print as tokens;
+older QGIS 3 labels keep their font and colour too; a page keeps its paper's colour; pictures from
 their files; rectangles and ellipses with their fill, outline and rounded corners; and lines and
 polygons as straight lines along their edges, with arrowheads. Labels' and pictures' backgrounds
 and frames, a map's frame, hidden items and locked ones carry over. What a layout can't hold is

@@ -128,7 +128,8 @@ pub(super) struct Tally {
     pub(super) stopped: bool,
     /// Label sizes outside what a text takes (1 to 400 pt).
     label_sizes: usize,
-    /// Layout names and titles written into labels with their braces as parentheses.
+    /// Labels' own text, layout names and titles written into labels with their braces as
+    /// parentheses.
     braces: usize,
 }
 
@@ -779,7 +780,8 @@ fn older_style(item: Node, tally: &mut Tally) -> (f64, Rgba, bool, bool, f64, Op
 /// A label's text with its `[% … %]` expressions as RustGIS's layout tokens where one prints
 /// the same (its QGIS layout's name, `layout`, as written, its braces as parentheses, counted), or
 /// in RustGIS's format (counted);
-/// the others kept as written, counted.
+/// the others kept as written, counted. Its own words keep their braces as parentheses (counted),
+/// so only the tokens put here are read as RustGIS's.
 pub(super) fn tokens(text: &str, tally: &mut Tally, (page, pages): (usize, usize), layout: &str) -> String {
     let mut out = String::with_capacity(text.len());
     let mut rest = text;
@@ -791,10 +793,10 @@ pub(super) fn tokens(text: &str, tally: &mut Tally, (page, pages): (usize, usize
             tally.stopped = true;
             return out;
         }
-        out.push_str(&rest[..open]);
+        written(&mut out, &rest[..open], tally);
         let after = &rest[open + 2..];
         let Some(close) = after.find("%]") else {
-            out.push_str(&rest[open..]);
+            written(&mut out, &rest[open..], tally);
             return out;
         };
         let expr = after[..close].trim();
@@ -813,7 +815,11 @@ pub(super) fn tokens(text: &str, tally: &mut Tally, (page, pages): (usize, usize
                 tally.formats += 1;
                 Some("{scale}")
             }
-            "@project_crs" => Some("{crs}"),
+            // The map's coordinate system by its name, where QGIS prints the project's code.
+            "@project_crs" => {
+                tally.formats += 1;
+                Some("{crs}")
+            }
             "@project_title" => {
                 // The map an import makes is named for the project's title.
                 tally.project_title += 1;
@@ -838,13 +844,24 @@ pub(super) fn tokens(text: &str, tally: &mut Tally, (page, pages): (usize, usize
             Some(t) => out.push_str(t),
             None => {
                 tally.expressions += 1;
-                out.push_str(&rest[open..open + 2 + close + 2]);
+                written(&mut out, &rest[open..open + 2 + close + 2], tally);
             }
         }
         rest = &after[close + 2..];
     }
-    out.push_str(rest);
+    written(&mut out, rest, tally);
     out
+}
+
+/// `text`, a label's own words, pushed onto `out` as it reads ([`as_written`]): a brace in it is
+/// counted, as RustGIS would read it as the start of a token.
+fn written(out: &mut String, text: &str, tally: &mut Tally) {
+    if text.contains(['{', '}']) {
+        tally.braces += 1;
+        out.push_str(&as_written(text));
+    } else {
+        out.push_str(text);
+    }
 }
 
 fn picture_item(
@@ -1123,12 +1140,15 @@ impl Tally {
                 ),
             ),
             (self.date_formats, "dates in a format of their own, in RustGIS's"),
-            (self.formats, "label expressions printing a date, a time or the map's scale, in RustGIS's format"),
+            (
+                self.formats,
+                "label expressions printing a date, a time, the map's scale or the map's coordinate system (its name, nothing on a page without a map), in RustGIS's format",
+            ),
             (self.font_sizes, "labels in QGIS 3's older style whose font size doesn't read, drawn at 10 pt"),
             (self.label_sizes, "label sizes outside 1 to 400 pt, drawn at the nearest"),
             (
                 self.braces,
-                "layout names and project titles written into labels, their braces as parentheses (a brace starts a RustGIS token)",
+                "pieces of labels' text, layout names and project titles with braces, written as parentheses (a brace starts a RustGIS token)",
             ),
         ];
         for (n, what) in approximated {

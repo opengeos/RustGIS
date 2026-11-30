@@ -191,7 +191,14 @@ fn label_expressions_become_tokens() {
     // the same, unsaid.
     let mut report = Report::default();
     tally.say(&mut report);
-    assert!(said(&report, "printing a date, a time or the map's scale, in RustGIS's format (2)"), "{:?}", report.notes);
+    assert!(
+        said(
+            &report,
+            "the map's scale or the map's coordinate system (its name, nothing on a page without a map), in RustGIS's format (2)"
+        ),
+        "{:?}",
+        report.notes
+    );
     let mut tally = layout::Tally::default();
     layout::tokens("[% @layout_page %] [% @layout_name %]", &mut tally, (0, 1), "Plan");
     let mut report = Report::default();
@@ -693,7 +700,27 @@ fn braces_written_into_a_label_are_parentheses() {
     let mut report = Report::default();
     let p = read(&qgs, &mut report);
     text_of(&p.layouts[0], "Plan (date) / Sheet (scale)");
-    assert!(said(&report, "their braces as parentheses (a brace starts a RustGIS token) (2)"), "{:?}", report.notes);
+    assert!(said(&report, "with braces, written as parentheses (a brace starts a RustGIS token) (2)"), "{:?}", report.notes);
+}
+
+/// A label's own words keep their braces as parentheses, around its expressions, in an unclosed
+/// one and in one kept as written: only the tokens put in are read as RustGIS's. The map's
+/// coordinate system prints by its name, where QGIS prints the project's code, said.
+#[test]
+fn a_labels_own_braces_are_parentheses() {
+    let mut tally = layout::Tally::default();
+    let t = layout::tokens("Scale {scale} [% @map_scale %] [% '{x}' %] [% @project_crs %] {date [% {y}", &mut tally, (0, 1), "Plan");
+    assert_eq!(t, "Scale (scale) {scale} [% '(x)' %] {crs} (date [% (y)");
+    let mut report = Report::default();
+    tally.say(&mut report);
+    assert!(said(&report, "with braces, written as parentheses (a brace starts a RustGIS token) (4)"), "{:?}", report.notes);
+    assert!(said(&report, "without a map), in RustGIS's format (2)"), "{:?}", report.notes);
+    // Words without braces are unchanged and unsaid.
+    let mut tally = layout::Tally::default();
+    assert_eq!(layout::tokens("Plan (A) [% @layout_page %]", &mut tally, (0, 1), "Plan"), "Plan (A) {page}");
+    let mut report = Report::default();
+    tally.say(&mut report);
+    assert!(report.notes.is_empty(), "{:?}", report.notes);
 }
 
 /// A label showing the title on a page without a map is cut after the title is written out, so
