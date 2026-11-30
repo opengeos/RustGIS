@@ -4442,6 +4442,10 @@ fn a_legends_column_breaks_are_all_removed_from_the_pane() {
     h.run_steps(3);
     assert!(drawn.iter().any(|n| n == "Rivers"));
     assert!(h.query_by_role_and_label(Role::CheckBox, "Rivers starts a column").is_none());
+    // In a row of its own: beside the box it widened the pane past its edge, 1200 here.
+    let button = h.get_by_label("Remove Column Breaks").rect();
+    let columns = h.get_by_role_and_label(Role::SpinButton, "Columns").rect();
+    assert!(button.max.x <= 1200.0 && button.min.y >= columns.max.y, "{button:?} {columns:?}");
     let depth = h.state().session.undo_depth();
     h.get_by_label("Remove Column Breaks").click();
     h.run_steps(3);

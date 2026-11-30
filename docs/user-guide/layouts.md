@@ -645,7 +645,7 @@ Layouts open as tabs next to the maps; while one is open, its groups lead the Pu
     which is said. `[]` takes the breaks off. A renamed layer keeps its column. In the Format
     pane, the ↵ check beside a layer in the Layers section starts a column at it; the first break
     sets Columns to 1 and a fit that adds columns to the one that doesn't, in one undo step, and
-    both stay disabled while a break is set. **Remove Column Breaks**, beside Columns, takes every
+    both stay disabled while a break is set. **Remove Column Breaks**, under Columns, takes every
     break off, one on a layer the legend no longer lists too.
   - **Labels**: a legend can show a layer under a label instead of its name, so a layer named for
     a plugin or a script (`BrasilData: Setores censitários 2022 (MG)`, `setores_mg_2022_clip`)
