@@ -39,6 +39,9 @@ pub struct State {
     /// Each successful catalogue is authoritative only for its own level.
     availability: [Option<std::collections::BTreeMap<String, Option<u64>>>; 6],
     availability_errors: [Option<String>; 6],
+    /// Unit counts the catalogues landed so far couldn't be read, by level: said in one notice
+    /// once no level is still being read.
+    unread_counts: std::collections::BTreeMap<usize, usize>,
     level_waiting: Vec<(usize, Answer)>,
     pub level: String,
     waiting: Option<(Asked, Answer)>,
@@ -60,6 +63,7 @@ impl Default for State {
             country_search: Default::default(),
             availability: Default::default(),
             availability_errors: Default::default(),
+            unread_counts: Default::default(),
             level_waiting: Vec::new(),
             level: "ADM1".into(),
             waiting: None,
@@ -85,8 +89,6 @@ fn fetch_catalogue(url: &str) -> Answer {
 
 /// Lands the answers.
 pub fn poll(app: &mut RustGisApp, ctx: &egui::Context) {
-    // Counts a catalogue gave that couldn't be read: said once per level, after the borrow.
-    let mut unread: Vec<(usize, usize)> = Vec::new();
     app.ui.portals.level_waiting.retain(|(level, slot)| {
         let Some(result) = slot.lock().unwrap_or_else(|e| e.into_inner()).take() else {
             ctx.request_repaint_after(std::time::Duration::from_millis(100));
@@ -101,7 +103,7 @@ pub fn poll(app: &mut RustGisApp, ctx: &egui::Context) {
                     *catalogue = Some(available);
                     *error = None;
                     if unreadable > 0 {
-                        unread.push((*level, unreadable));
+                        app.ui.portals.unread_counts.insert(*level, unreadable);
                     }
                 }
                 Err(reason) => {
@@ -112,17 +114,20 @@ pub fn poll(app: &mut RustGisApp, ctx: &egui::Context) {
         }
         false
     });
-    for (level, n) in unread {
-        let level = level.to_string();
+    // One notice for every catalogue's unreadable counts, once none is still being read.
+    if app.ui.portals.level_waiting.is_empty() && !app.ui.portals.unread_counts.is_empty() {
+        let unread = std::mem::take(&mut app.ui.portals.unread_counts);
+        let n: usize = unread.values().sum();
+        let levels = unread.keys().map(|l| format!("ADM{l}")).collect::<Vec<_>>().join(", ");
         let text = if n == 1 {
             crate::i18n::fmt(
-                "geoBoundaries ADM{level}: 1 country's unit count couldn't be read (not a non-negative whole number), so its level is offered without a count",
-                &[("level", &level)],
+                "geoBoundaries {levels}: 1 country's unit count couldn't be read (not a non-negative whole number), so its level is offered without a count",
+                &[("levels", &levels)],
             )
         } else {
             crate::i18n::fmt(
-                "geoBoundaries ADM{level}: {n} countries' unit counts couldn't be read (not a non-negative whole number), so their levels are offered without a count",
-                &[("level", &level), ("n", &n.to_string())],
+                "geoBoundaries {levels}: {n} countries' unit counts couldn't be read (not a non-negative whole number), so their levels are offered without a count",
+                &[("levels", &levels), ("n", &n.to_string())],
             )
         };
         app.session.notify(text, false);
@@ -500,6 +505,20 @@ mod tests {
         poll(&mut app, &egui::Context::default());
         let said: Vec<String> = app.session.notices_since(mark).iter().map(|n| n.text.clone()).collect();
         assert!(said.first().is_some_and(|s| s.starts_with("geoBoundaries ADM2: 1 country's unit count couldn't be read")), "{said:?}");
+        // Several levels with unreadable counts are said in one notice, once none is still read.
+        let pending = std::sync::Arc::new(std::sync::Mutex::new(None));
+        app.ui.portals.level_waiting =
+            vec![(3, answer(Ok((list.to_vec(), Reach::Public)))), (4, answer(Ok((list.to_vec(), Reach::Public)))), (5, pending.clone())];
+        let mark = app.session.notice_mark();
+        poll(&mut app, &egui::Context::default());
+        assert!(app.session.notices_since(mark).is_empty(), "one level is still being read");
+        if let Ok(mut slot) = pending.lock() {
+            *slot = Some(Ok((b"[]".to_vec(), Reach::Public)));
+        }
+        poll(&mut app, &egui::Context::default());
+        let said: Vec<String> = app.session.notices_since(mark).iter().map(|n| n.text.clone()).collect();
+        assert_eq!(said.len(), 1, "{said:?}");
+        assert!(said[0].starts_with("geoBoundaries ADM3, ADM4: 2 countries' unit counts couldn't be read"), "{said:?}");
     }
 
     /// Availability lands even with no dialog open and a failed level never disables choices.
