@@ -106,6 +106,9 @@ pub struct RasterLayer {
     /// what the pixels lost.
     #[serde(skip)]
     look_lost: Option<String>,
+    /// Whether [`RasterLayer::say_stored_values`] has been asked since the layer was made or opened.
+    #[serde(skip)]
+    values_said: bool,
     /// Settings of the tile layer this one was opened from that a raster layer hasn't (see
     /// [`RasterLayer::dropped_unsaid`]).
     #[serde(skip)]
@@ -352,6 +355,7 @@ impl RasterLayer {
             failures: 0,
             lost_said: false,
             look_lost: None,
+            values_said: true,
             dropped: Vec::new(),
             written: None,
             anonymous: false,
@@ -404,6 +408,7 @@ impl RasterLayer {
             failures: 0,
             lost_said: false,
             look_lost: None,
+            values_said: true,
             dropped: Vec::new(),
             written: None,
             anonymous: false,
@@ -462,6 +467,7 @@ impl RasterLayer {
             failures: 0,
             lost_said: false,
             look_lost: None,
+            values_said: true,
             dropped: Vec::new(),
             written: None,
             anonymous: false,
@@ -508,6 +514,7 @@ impl RasterLayer {
             failures: 0,
             lost_said: false,
             look_lost: None,
+            values_said: true,
             dropped: Vec::new(),
             written: None,
             anonymous: false,
@@ -764,6 +771,7 @@ impl RasterLayer {
             Ok(r) => {
                 self.forget_ignored_options();
                 self.style.repair(&r);
+                self.say_stored_values(&r);
                 self.data = Some(Arc::new(r));
                 self.pixels_said = false;
                 self.lost_said = false;
@@ -845,6 +853,17 @@ impl RasterLayer {
         lost
     }
 
+    /// Leaves a notice, as a saved layer's pixels are read, when its style names values of a file
+    /// whose 0 is white: RustGIS read such values inverted before 0.10, and a project doesn't say
+    /// which its style's are. A stretch worked out from the pixels draws as it did.
+    fn say_stored_values(&mut self, r: &Raster) {
+        if !std::mem::replace(&mut self.values_said, true) && r.white_is_zero && self.style.names_values() {
+            let said = "its file says 0 is white: its values are now read as the file stores them, where RustGIS before 0.10 inverted them, \
+                        so set its ranges, classes or mask again if they were set then";
+            self.look_lost = Some(self.look_lost.take().map_or_else(|| said.to_string(), |l| format!("{l}; {said}")));
+        }
+    }
+
     /// Why a layer read in place couldn't be read, the first time it is asked for after the read
     /// failed, so it is said once (a project, an import or the browser read it after adding it).
     pub fn error_unsaid(&mut self) -> Option<String> {
@@ -887,6 +906,7 @@ impl RasterLayer {
                     self.style = look.unwrap_or_else(|| RasterStyle::default_for(&raster));
                 } else {
                     self.style.repair(&raster);
+                    self.say_stored_values(&raster);
                 }
                 self.data = Some(raster);
                 self.error = None;
@@ -963,6 +983,7 @@ impl RasterLayer {
             failures: _,
             lost_said: _,
             look_lost: _,
+            values_said: _,
             dropped: _,
             written: _,
             anonymous: _,
@@ -2403,6 +2424,14 @@ impl RasterStyle {
         }
     }
 
+    /// Whether the style holds values of the raster's own (fixed bounds, classes, a mask), or
+    /// lights them as heights, rather than working them out from the pixels.
+    fn names_values(&self) -> bool {
+        !matches!(self.renderer, RasterRenderer::Stretch { .. } | RasterRenderer::Rgb { .. })
+            || matches!(self.stretch, Stretch::Custom { .. })
+            || self.mask != RasterMask::default()
+    }
+
     /// The default look, as the file's PhotometricInterpretation says: the file's colours, RGB for
     /// colour images and for grey ones of exactly three bands (most remote sensing images are
     /// grey, whatever their bands: three are taken as red, green and blue), unique values for a
@@ -2616,7 +2645,8 @@ impl<'a> Colorizer<'a> {
             .collect();
         let ramp_lut = match &style.renderer {
             RasterRenderer::Stretch { ramp, invert, .. } => {
-                (0..256).map(|i| ramp.at(if *invert { 1.0 - i as f64 / 255.0 } else { i as f64 / 255.0 }).0).collect()
+                let invert = *invert != r.white_is_zero;
+                (0..256).map(|i| ramp.at(if invert { 1.0 - i as f64 / 255.0 } else { i as f64 / 255.0 }).0).collect()
             }
             RasterRenderer::ShadedRelief { ramp: Some(ramp), .. } => (0..256).map(|i| ramp.at(i as f64 / 255.0).0).collect(),
             _ => Vec::new(),
@@ -2826,7 +2856,7 @@ impl RasterLayer {
             RasterRenderer::Stretch { band, ramp, invert } => {
                 let n = stats(*band).map(|s| Normalizer::new(self.style.stretch, s, &r.data_type));
                 let (lo, hi) = n.map(|n| (n.lo, n.hi)).unwrap_or((0.0, 1.0));
-                vec![RasterLegend::Ramp { ramp: ramp.clone(), invert: *invert, high: fmt_num(hi), low: fmt_num(lo) }]
+                vec![RasterLegend::Ramp { ramp: ramp.clone(), invert: *invert != r.white_is_zero, high: fmt_num(hi), low: fmt_num(lo) }]
             }
             RasterRenderer::ShadedRelief { ramp: Some(ramp), band, .. } => {
                 let s = stats(*band).map(|s| (s.min, s.max)).unwrap_or((0.0, 1.0));
@@ -3052,6 +3082,7 @@ impl RasterLayer {
             failures: _,
             lost_said: _,
             look_lost: _,
+            values_said: _,
             dropped: _,
             written: _,
             anonymous: _,
@@ -3450,6 +3481,48 @@ mod tests {
         let mut rl = RasterLayer::in_place(r, "test://look-first.tif").with_look(AddressLook { bands: vec![9], range: None });
         assert_eq!(rl.lost_unsaid().len(), 2);
         assert!(rl.lost_unsaid().is_empty());
+    }
+
+    /// A file whose 0 is white draws its lowest value white, its legend the same way round, and an
+    /// inverted ramp the other way; a saved style that names values is said to need a look, one
+    /// worked out from the pixels isn't (#2761).
+    #[test]
+    fn white_is_zero_is_drawn_the_other_way_round() {
+        let mut r = dem();
+        r.white_is_zero = true;
+        let (lo, hi) = (r.bands[0].stats.min as f32, r.bands[0].stats.max as f32);
+        let mut style = RasterStyle::default_for(&r);
+        style.renderer = RasterRenderer::Stretch { band: 0, ramp: Ramp::gray(), invert: false };
+        style.stretch = Stretch::MinMax;
+        let drawn = |style: &RasterStyle, r: &Raster| {
+            let c = Colorizer::new(style, r, None);
+            [lo, hi].map(|v| c.color(&[v], None).unwrap()[0])
+        };
+        let mut plain = r.clone();
+        plain.white_is_zero = false;
+        let [dark, light] = drawn(&style, &plain);
+        assert!(dark < light);
+        assert_eq!(drawn(&style, &r), [light, dark]);
+        let mut rl = RasterLayer::from_path(r.clone(), "w.tif");
+        rl.style = style.clone();
+        assert!(matches!(rl.legend()[0], RasterLegend::Ramp { invert: true, .. }));
+        style.invert_ramp();
+        assert_eq!(drawn(&style, &r), [dark, light]);
+        // Read again for a saved project: said for fixed bounds alone.
+        for (stretch, said) in [(Stretch::MinMax, false), (Stretch::custom(1.0, 2.0), true)] {
+            for (raster, white) in [(&r, true), (&plain, false)] {
+                rl.style.stretch = stretch;
+                rl.data = None;
+                rl.look_lost = None;
+                // As a project opens it.
+                rl.values_said = false;
+                rl.land(Ok(Arc::new(raster.clone())));
+                assert_eq!(rl.lost_unsaid().iter().any(|n| format!("{n:?}").contains("0 is white")), said && white);
+                // Read again this session: not said again.
+                rl.land(Ok(Arc::new(raster.clone())));
+                assert_eq!(rl.look_lost, None);
+            }
+        }
     }
 
     /// A project file may ask for any band number: the one past the last `usize` is said by

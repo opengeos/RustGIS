@@ -235,6 +235,8 @@ fn copied(r: &Raster) -> Result<Vec<Vec<f32>>, String> {
         .map_err(|e| e.to_string())
 }
 
+/// `r`'s pixels, given as `bands`, on another grid: its bands' names and wavelengths, and which way
+/// round its grey is drawn, are kept; what its file said it lost, and its overview, aren't.
 fn rebuild(r: &Raster, transform: GeoTransform, crs: Crs, bands: Vec<Vec<f32>>) -> Result<Raster, String> {
     let mut out = Raster::new(r.name.clone(), r.width, r.height, bands, transform, crs, r.nodata, r.color.clone(), r.data_type.clone())
         .map_err(|e| e.to_string())?;
@@ -242,6 +244,7 @@ fn rebuild(r: &Raster, transform: GeoTransform, crs: Crs, bands: Vec<Vec<f32>>) 
         o.name = i.name.clone();
         o.wavelength = i.wavelength;
     }
+    out.white_is_zero = r.white_is_zero;
     Ok(out)
 }
 

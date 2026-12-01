@@ -74,6 +74,9 @@ pub fn overview_blocking(url: &str) -> Result<Raster, String> {
     rx.recv_timeout(rustgis_data::raster::IN_PLACE_WAIT).map_err(|_| format!("{}: no answer in two minutes", split(url).0))?
 }
 
+/// Reads the level a layer holds ([`overview_level`]), every band, its tiles asked for together,
+/// as a raster with what the header says of it; `done` is given it, or why it can't be read. A
+/// file on this computer that changes meanwhile is an error, as its tiles would be of two files.
 fn read_overview(info: Arc<Info>, url: String, done: Box<dyn FnOnce(Result<Raster, String>) + Send>) {
     let Some(coarsest) = info.layout.levels.last() else {
         done(Err(format!("{url}: the GeoTIFF has no image")));
@@ -155,6 +158,7 @@ fn read_overview(info: Arc<Info>, url: String, done: Box<dyn FnOnce(Result<Raste
                     r.color = ColorHint::Palette(table.clone());
                 }
                 r.lost = i.layout.lost.clone();
+                r.white_is_zero = i.layout.white_is_zero;
                 r.copyright.clone_from(&i.layout.copyright);
                 if let Some(described) = &i.layout.described {
                     r.apply_pam(described, rustgis_data::raster::pam::GDAL_METADATA);
@@ -396,7 +400,7 @@ pub fn window(url: &str, level: usize, cols: (u32, u32), rows: (u32, u32), bands
         origin_y: t.origin_y + f64::from(r0) * t.pixel_height,
         ..t
     };
-    let raster = Raster::unmeasured(
+    let mut raster = Raster::unmeasured(
         file_name(file),
         c1 - c0,
         r1 - r0,
@@ -408,6 +412,7 @@ pub fn window(url: &str, level: usize, cols: (u32, u32), rows: (u32, u32), bands
         info.layout.data_type,
     )
     .map_err(|e| e.to_string())?;
+    raster.white_is_zero = info.layout.white_is_zero;
     Ok(Window { raster: Some(raster), pending, failed: waiting })
 }
 
