@@ -34,11 +34,12 @@ fn town() -> (Map, u32) {
     (m, id)
 }
 
-/// A layer, its labels off, with one 16 point marker at `p` and the obstacle weight `weight`.
+/// A layer, its labels off, with one 16 point marker without an outline at `p` and the obstacle
+/// weight `weight`.
 fn obstacle(m: &mut Map, p: Coord, weight: u8) -> u32 {
     let id = points(m, "hospitals", &[(p, None)]);
     let l = m.layer_mut(id).unwrap();
-    l.renderer = rustgis_map::Renderer::Single(rustgis_map::Symbol { size: 16.0, ..l.symbol(0) });
+    l.renderer = rustgis_map::Renderer::Single(rustgis_map::Symbol { size: 16.0, stroke_width: 0.0, ..l.symbol(0) });
     l.labels.enabled = false;
     l.labels.obstacle_weight = weight;
     id
@@ -332,4 +333,78 @@ fn a_marker_of_no_size_reaches_as_far_as_it_is_drawn() {
     l.renderer = rustgis_map::Renderer::Single(rustgis_map::Symbol { size: 0.0, ..l.symbol(0) });
     let r = gathered(&mut m, &view(), view()).obstacles[0].r;
     assert!((r - 0.6).abs() < 0.01, "{r}");
+}
+
+/// Points in one point of the screen are one obstacle, so what a frame holds follows its size,
+/// not the layer's rows. With more than one feature there, none goes over it; the points of one
+/// feature stay its own.
+#[test]
+fn points_in_one_point_of_the_screen_are_one_obstacle() {
+    let v = view();
+    let at_screen = |x: f32, y: f32| at(&v, (x, y));
+    let crowd: Vec<_> = (0..1000).map(|i| (at_screen(400.0 + (i % 10) as f32 * 0.02, 300.0), None)).collect();
+    let mut m = Map::new("Map");
+    let id = points(&mut m, "hospitals", &[crowd, vec![(at_screen(410.0, 300.0), None)]].concat());
+    m.layer_mut(id).unwrap().labels.obstacle_weight = 5;
+    let held = gathered(&mut m, &v, v).obstacles;
+    assert_eq!(held.len(), 2, "{held:?}");
+
+    // Two features in one place, labelled on their points: neither goes over the other.
+    let mut m = Map::new("Map");
+    let here = Coord::new(0.0, 0.0);
+    let id = points(&mut m, "towns", &[(here, Some("Town")), (here, None)]);
+    let l = m.layer_mut(id).unwrap();
+    l.labels.enabled = true;
+    l.labels.default.field = "name".into();
+    l.labels.default.placement = LabelPlacement::Center;
+    l.labels.obstacle_weight = 5;
+    assert_eq!(placed(&mut m, &v), None);
+
+    // One feature of two points in one place: still its own.
+    let mut m = Map::new("Map");
+    let mut d = Dataset::new("towns", GeometryType::Point, vec![Field::new("name", FieldType::Text)]);
+    d.push(Some(Geometry::MultiPoint(vec![here, here])), vec![Value::Text("Town".into())]);
+    let id = m.add_dataset(d);
+    let l = m.layer_mut(id).unwrap();
+    l.labels.enabled = true;
+    l.labels.default.field = "name".into();
+    l.labels.default.placement = LabelPlacement::Center;
+    l.labels.obstacle_weight = 5;
+    assert!(placed(&mut m, &v).is_some());
+}
+
+/// A point that draws nothing is in no label's way: a symbol with nothing visible, or a layer
+/// wholly transparent, in a frame drawn whole or from a kept one.
+#[test]
+fn points_that_draw_nothing_are_no_obstacle() {
+    let v = view();
+    let (base, towns) = town();
+    let here = free(&base, &v);
+    let mut m = base.clone();
+    let id = obstacle(&mut m, at(&v, here), 10);
+    let l = m.layer_mut(id).unwrap();
+    let none = Rgba::new(0, 0, 0, 0);
+    l.renderer = rustgis_map::Renderer::Single(rustgis_map::Symbol { fill: none, stroke: none, ..l.symbol(0) });
+    assert!(placed(&mut m, &v).is_some_and(|p| near(p, here)), "nothing visible");
+    let mut m = base;
+    let hospitals = obstacle(&mut m, at(&v, here), 10);
+    m.layers.swap(0, 1);
+    for (i, t) in [0.0, 0.0, 100.0, 100.0, 0.0].into_iter().enumerate() {
+        m.layer_mut(hospitals).unwrap().transparency = t;
+        let l = m.layer_mut(towns).unwrap();
+        let size = 8.0 + (i % 2) as f32;
+        l.renderer = rustgis_map::Renderer::Single(rustgis_map::Symbol { size, ..l.symbol(0) });
+        assert_eq!(placed(&mut m, &v).is_some(), t == 100.0, "frame {i}, transparency {t}");
+    }
+}
+
+/// A marker's outline is part of how far it reaches.
+#[test]
+fn a_markers_outline_reaches_as_far_as_it_is_drawn() {
+    let mut m = Map::new("Map");
+    let id = obstacle(&mut m, Coord::new(0.0, 0.0), 5);
+    let l = m.layer_mut(id).unwrap();
+    l.renderer = rustgis_map::Renderer::Single(rustgis_map::Symbol { size: 2.0, stroke_width: 20.0, ..l.symbol(0) });
+    let r = gathered(&mut m, &view(), view()).obstacles[0].r;
+    assert!((r - 11.2).abs() < 0.01, "{r}");
 }

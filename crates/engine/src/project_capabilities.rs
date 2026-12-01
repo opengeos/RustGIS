@@ -414,6 +414,30 @@ fn text_keeps_class_order(text: &str) -> bool {
         && serde_json::from_str::<Value>(text).is_ok_and(|v| holds_kept_class_order(&v))
 }
 
+/// Whether saved JSON text holds a layer that is an obstacle for labels (#3526). Parsed when the
+/// key shows, may be hidden ([`may_hide_a_key`]), or a saved step's base64 `data` may hold it
+/// ([`names_data`]).
+fn text_sets_obstacles(text: &str) -> bool {
+    (text.contains("obstacle") || may_hide_a_key(text) || names_data(text))
+        && serde_json::from_str::<Value>(text).is_ok_and(|v| holds_obstacles(&v))
+}
+
+/// Whether saved JSON holds an obstacle weight other than none, wherever it is, in JSON text a
+/// string carries too; a saved step in it is read as the command reads it.
+fn holds_obstacles(v: &Value) -> bool {
+    match v {
+        Value::Object(o) => {
+            let step = ["command", "tool", "id"].iter().find_map(|k| o.get(*k).and_then(Value::as_str)).zip(o.get("params"));
+            o.get("obstacle_weight").and_then(Value::as_f64).is_some_and(|w| rustgis_map::symbology::label_weight(w) > 0)
+                || step.is_some_and(|(id, params)| command_sets_obstacles(id, params))
+                || o.values().any(holds_obstacles)
+        }
+        Value::Array(a) => a.iter().any(holds_obstacles),
+        Value::String(s) => text_sets_obstacles(s),
+        _ => false,
+    }
+}
+
 /// Whether JSON text holds a `data` key, written plain (`"data"`) or inside a string's JSON at any
 /// depth (`\"data\"`, `\\\"data\\\"`, …): `data` and then a quote after any run of backslashes.
 fn names_data(text: &str) -> bool {
@@ -535,6 +559,13 @@ fn command_sets_obstacles(id: &str, params: &Value) -> bool {
         "labels.placement" => {
             params.get("obstacleWeight").and_then(crate::cmd::labels::number).is_some_and(|w| rustgis_map::symbology::label_weight(w) > 0)
         }
+        // A style, layer, map or project given inline (`text` or `data`) that holds one; one read
+        // from a `"path"` is a file, whose header requires what it uses.
+        "style.add" | "style.import" | "layer.addLayerFile" | "map.import" => {
+            crate::cmd::items::inline_text(params).ok().flatten().is_some_and(|t| text_sets_obstacles(&t))
+        }
+        // It opens its `text` only, whatever else the step holds.
+        "project.openText" => params.get("text").and_then(Value::as_str).is_some_and(text_sets_obstacles),
         "script.run" => params.get("script").and_then(Value::as_str).is_some_and(|s| script_uses(s, command_sets_obstacles)),
         _ => false,
     }

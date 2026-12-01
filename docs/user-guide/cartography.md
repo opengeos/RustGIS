@@ -699,10 +699,12 @@ Turn labels on per layer (Labeling › Labels › **Label**), then:
   and shows in View Unplaced. A heavier label goes over them. A label never keeps off its own
   feature's point, but keeps off the other points of its layer. Only the points drawn count (a
   clustered or heat map layer draws none), whether or not their layer's labels are on; vector
-  tile labels keep off them too. A label moved by hand, one with Show all labels and locked
+  tile labels keep off them too. Points that show nothing (a wholly transparent layer or symbol)
+  are none. Points falling in one point of the screen count as one, so where two features share
+  it neither's label goes over it. A label moved by hand, one with Show all labels and locked
   labels are drawn where they go, over them or not. Layers with points only for now, set by
-  command (`labels.placement={"layer": "Hospitals", "obstacleWeight": 5}`; a fraction is
-  rounded and a number past 0 or 10 brought to it, with a notice; `0` or `null` turns it off).
+  command (`labels.placement={"layer": "Hospitals", "obstacleWeight": 5}`; a fraction is rounded
+  and a number past 0 or 10 brought to it, with a notice; `0` or `null` turns it off).
 - **Clearance** (Labeling pane › Position): the room, in points, a class's labels keep free of
   other labels (0 to 100, 2 to start with, the room every label kept before). Two labels keep
   both their clearances apart: a river's name with 10 keeps a town's with 2 at least 12 points

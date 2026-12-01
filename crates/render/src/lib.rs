@@ -5715,6 +5715,8 @@ fn render_frame(
         // Copied only while the frame's copies stay within what a view keeps.
         let room = frame_cache::MAX_LABEL_BYTES.saturating_sub(layer_label_bytes);
         let mut gave_labels: Option<Gathered> = None;
+        // Where its obstacles are, by the point of the screen, for all of a streamed layer's chunks.
+        let mut obstacle_cells: std::collections::HashMap<(i32, i32), usize> = Default::default();
         // Whether the picture being drawn held anything before this layer: a layer drawn as a
         // picture of its own (`gpu_own`) leaves it so.
         let dirty_before = cpu_dirty;
@@ -6294,11 +6296,41 @@ fn render_frame(
                     }
                     let (sym, strokes) = styler.style(row);
                     let marks = styler.marks(row, strokes);
-                    let reach =
-                        if marks.is_empty() { sym.size.max(1.0) * marker_reach(sym.marker) } else { point_marks::reach(&sym, &marks) };
+                    // A marker's own shape, with half its outline outside it; an image has none.
+                    let picture = matches!(sym.marker, Marker::Picture(_));
+                    let outline = if !picture && sym.stroke.a() > 0 { sym.stroke_width.max(0.0) } else { 0.0 };
+                    // (One with nothing visible is in no label's way.)
+                    if marks.is_empty() && !picture && sym.fill.a() == 0 && outline == 0.0 {
+                        continue;
+                    }
+                    let reach = if marks.is_empty() {
+                        sym.size.max(1.0) * marker_reach(sym.marker) + outline / 2.0
+                    } else {
+                        point_marks::reach(&sym, &marks)
+                    };
                     let (owner, weight) = ((lid, label_id(row)), labels.obstacle_weight);
                     let r = reach * size_factor;
-                    label_obstacles.extend(here.map(|(x, y)| Obstacle { owner, x: x as f32, y: y as f32, r, weight }));
+                    for (x, y) in here {
+                        let (x, y) = (x as f32, y as f32);
+                        // One for each point of the screen, so what a frame holds follows its
+                        // size, not the layer's rows. With more than one feature there, it is none's
+                        // own, at the point's centre.
+                        let (cx, cy) = (x.round(), y.round());
+                        match obstacle_cells.entry((cx as i32, cy as i32)) {
+                            std::collections::hash_map::Entry::Vacant(cell) => {
+                                cell.insert(label_obstacles.len());
+                                label_obstacles.push(Obstacle { owner, x, y, r, weight });
+                            }
+                            std::collections::hash_map::Entry::Occupied(cell) => {
+                                if let Some(o) = label_obstacles.get_mut(*cell.get()) {
+                                    o.r = o.r.max(r);
+                                    if o.owner != owner {
+                                        (o.owner, o.x, o.y) = ((lid, u64::MAX), cx, cy);
+                                    }
+                                }
+                            }
+                        }
+                    }
                 }
             }
             // Each label class labels every feature its clause takes, as in ArcGIS Pro (#732), when
@@ -7551,6 +7583,13 @@ fn render_frame(
         for (i, (l, pri)) in tile_out.labels.into_iter().enumerate() {
             label_candidates.push(tile_candidate(l, pri, i));
         }
+    }
+    // A layer wholly transparent shows no points to keep off. (Here, not as they are gathered:
+    // kept ones take no transparency.)
+    if !label_obstacles.is_empty() {
+        let unseen: std::collections::HashSet<u32> =
+            map.layers.iter().filter(|l| l.opacity() * group_opacity.get(&l.id).copied().unwrap_or(1.0) <= 0.0).map(|l| l.id).collect();
+        label_obstacles.retain(|o| !unseen.contains(&o.owner.0));
     }
     if let Labels::Tilted(to, out) = &mut labels_to {
         // At their places in the tilted view; those behind the camera, under the sky or too far
