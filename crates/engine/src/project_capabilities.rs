@@ -414,12 +414,19 @@ fn text_keeps_class_order(text: &str) -> bool {
         && serde_json::from_str::<Value>(text).is_ok_and(|v| holds_kept_class_order(&v))
 }
 
-/// Whether saved JSON text holds a layer that is an obstacle for labels (#3526). Parsed when the
-/// key shows, may be hidden ([`may_hide_a_key`]), or a saved step's base64 `data` may hold it
-/// ([`names_data`]).
+/// Whether saved JSON text holds a layer that is an obstacle for labels (#3526). Read only when
+/// the text names `obstacle`, or could hide it ([`may_hide_a_key`], a step's base64 `data` or a
+/// notebook). A project is read as one and requires what it would saved, its steps' and
+/// notebooks' included.
 fn text_sets_obstacles(text: &str) -> bool {
-    (text.contains("obstacle") || may_hide_a_key(text) || names_data(text))
-        && serde_json::from_str::<Value>(text).is_ok_and(|v| holds_obstacles(&v))
+    let hidden = text.contains("obstacle") || may_hide_a_key(text) || names_data(text) || text.contains("\"notebooks\"");
+    let Some(v) = hidden.then(|| serde_json::from_str::<Value>(text).ok()).flatten() else { return false };
+    if v.get("maps").is_some()
+        && let Ok(project) = Project::from_json(text)
+    {
+        return project.required_capabilities().contains(&"label-obstacles");
+    }
+    holds_obstacles(&v)
 }
 
 /// Whether saved JSON holds an obstacle weight other than none, wherever it is, in JSON text a

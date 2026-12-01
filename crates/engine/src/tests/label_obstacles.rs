@@ -116,7 +116,17 @@ fn inline_obstacle_weights_are_required_by_name() {
     weighted.run("labels.placement", &json!({"layer": "Cities", "obstacleWeight": 7})).unwrap();
     let text = serde_json::to_string(&weighted.project).unwrap();
     let plain = serde_json::to_string(&world().project).unwrap();
-    for (command, text, needs) in [("project.openText", &text, true), ("map.import", &text, true), ("project.openText", &plain, false)] {
+    // A project written without its header, whose notebook cell sets one.
+    let mut noted: serde_json::Value = serde_json::from_str(&plain).unwrap();
+    noted["notebooks"] = json!([{"name": "N", "cells": [{"kind": "code",
+        "source": "labels.placement {\"layer\": \"Cities\", \"obstacleWeight\": 7}"}]}]);
+    let noted = noted.to_string();
+    for (command, text, needs) in [
+        ("project.openText", &text, true),
+        ("map.import", &text, true),
+        ("project.openText", &plain, false),
+        ("project.openText", &noted, true),
+    ] {
         let mut project = world().project.clone();
         project.tasks = vec![
             serde_json::from_value(json!({"name": "T", "steps": [{"title": "T", "command": command, "params": {"text": text}}]})).unwrap(),
