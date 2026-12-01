@@ -268,6 +268,14 @@ impl Layout {
         }
     }
 
+    /// What to say of the tiles or strips the full image leaves out, when the file gives no no-data
+    /// value; kept apart from `lost`, as they are read alike in place and whole.
+    pub fn absent_said(&self) -> Option<String> {
+        let full = self.levels.first().filter(|_| self.nodata.is_none())?;
+        let absent = full.offsets.iter().zip(&full.counts).filter(|chunk| *chunk == (&0, &0)).count();
+        (absent > 0).then(|| super::geotiff::absent_note(absent, full.offsets.len()))
+    }
+
     /// How many bands one chunk (a tile's bytes) holds: one when they are stored apart.
     pub fn chunk_bands(&self) -> usize {
         if self.planar { 1 } else { self.bands.max(1) }

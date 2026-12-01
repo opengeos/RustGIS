@@ -121,15 +121,15 @@ pub(super) fn read<R: Read + Seek>(dec: &mut Decoder<R>, index: usize, step: u32
         if tile.first(step, span).is_none() {
             continue;
         }
-        // A tile holds every row, padded; a strip only the image's.
-        let rows = if tiled { ch as u64 } else { tile.dh } as usize;
-        let need =
-            row_bytes.checked_mul(rows).filter(|n| *n <= MAX_CHUNK_BYTES).ok_or_else(|| err("a transparency mask's chunk is too large"))?;
         let (Some(&offset), Some(&count)) = (offsets.get(c), counts.get(c)) else { continue };
         // One a sparse file leaves out is all 0: masked, as `out` starts (#2761).
         if (offset, count) == (0, 0) {
             continue;
         }
+        // A tile holds every row, padded; a strip only the image's.
+        let rows = if tiled { ch as u64 } else { tile.dh } as usize;
+        let need =
+            row_bytes.checked_mul(rows).filter(|n| *n <= MAX_CHUNK_BYTES).ok_or_else(|| err("a transparency mask's chunk is too large"))?;
         let count =
             usize::try_from(count).ok().filter(|n| *n <= MAX_CHUNK_BYTES).ok_or_else(|| err("a transparency mask's chunk is too large"))?;
         // Read as far as the file goes, not allocated from the claim.

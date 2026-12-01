@@ -769,6 +769,12 @@ fn sample_bytes<R: Read + Seek>(dec: &mut Decoder<R>) -> usize {
     (bits(dec) as usize).div_ceil(8).max(1)
 }
 
+/// What a file says that gives no no-data value and leaves `absent` of an image's `chunks` out:
+/// taking them as no data is an assumption (they read as 0 elsewhere).
+pub(super) fn absent_note(absent: usize, chunks: usize) -> String {
+    format!("{absent} of its {chunks} tiles or strips aren't in the file, and it gives no no-data value: they are read as no data")
+}
+
 /// The type the current image's header gives its samples, as [`to_f32`] names them: an image with
 /// no chunk decoded (a sparse file's) has it too.
 fn declared_type<R: Read + Seek>(dec: &mut Decoder<R>) -> &'static str {
@@ -1995,7 +2001,7 @@ fn read_image(
     let by_chunk = decimate_by > 1 || extra_samples || planar_tiles || chunked || lerc || span.is_some();
     let (chunk_count, absent) = super::lerc::Table::default().chunks(&mut dec);
     let sparse = !by_chunk && absent > 0;
-    if sparse && bits(&mut dec) < 8 {
+    if absent > 0 && bits(&mut dec) < 8 {
         return Err(err("a sparse file of fewer than 8 bits a sample isn't supported"));
     }
     let whole = if by_chunk || sparse {
@@ -2082,11 +2088,9 @@ fn read_image(
         super::mask::Found::Unscanned(why) => mask_lost = Some(why),
         super::mask::Found::None => {}
     }
-    // Where the file gives no no-data value, taking its missing chunks as no data is an assumption
-    // (they read as 0 elsewhere): said, for a whole image, not for each part read of it.
-    let absent_said = (absent > 0 && span.is_none() && geo.nodata.is_none() && sidecar_nodata.is_none()).then(|| {
-        format!("{absent} of its {chunk_count} tiles or strips aren't in the file, and it gives no no-data value: they are read as no data")
-    });
+    // Said for a whole image, not for each part read of it: the layer it is a part of said so.
+    let absent_said =
+        (absent > 0 && span.is_none() && geo.nodata.is_none() && sidecar_nodata.is_none()).then(|| absent_note(absent, chunk_count));
     let mask_lost = mask_lost.map(|why| format!("its transparency mask isn't applied ({why}): masked pixels draw as stored"));
     // A scan keeps a stand-in transform, sized to the pixels read.
     if !geo.referenced {
