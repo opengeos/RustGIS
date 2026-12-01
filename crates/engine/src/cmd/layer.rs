@@ -2611,7 +2611,8 @@ fn link_choice(path: &str, tables: &[String]) -> Option<Value> {
             rustgis_data::progress::check().ok()?;
             let src = rustgis_data::source::open_path(Path::new(path), table).ok()?;
             // One table read in place links them all, so those after it aren't opened.
-            if streams_by_count(src.info().count) {
+            // A Parquet file with no geometry column is a table, always read whole (#3539).
+            if src.info().format != rustgis_data::source::parquet::TABLE_FORMAT && streams_by_count(src.info().count) {
                 linked = true;
                 break;
             }
@@ -3556,6 +3557,11 @@ fn add_source_read(
             })?,
         };
         let info = src.info().clone();
+        // A Parquet file with no geometry column is a standalone table, read whole (#3539).
+        if info.format == source::parquet::TABLE_FORMAT {
+            let read = whole.take().unwrap_or_else(|| source::materialize(src.as_ref())).map_err(err)?;
+            return add_read(s, p, read, zoom);
+        }
         // A point cloud is always read in place, so a project keeps its file's path, not millions
         // of points; its colours come from a sample of it.
         let lidar = info.format == "LiDAR";
