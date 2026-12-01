@@ -1890,10 +1890,20 @@ pub(in crate::cmd::layout) fn publication(s: &mut Session, p: &Value) -> CmdResu
     // it no room.
     let mut arrangement_used =
         tries.iter().find(|(_, h)| *h == homes).map_or_else(|| arrangement_name(homes).to_string(), |(n, _)| n.clone());
-    if let (Some(clip), Some(known)) = (veiled, sizes)
-        && let Some((i, (legend_place, locator_place, arrow_place, scale_place))) =
-            grouped(clip, 0, &known, scale_box(ground_per_pt(s, center, scale), scale))
+    let mut group = veiled
+        .zip(sizes)
+        .and_then(|(clip, known)| grouped(clip, 0, &known, scale_box(ground_per_pt(s, center, scale), scale)).map(|g| (g, known)));
+    // A group that would hide a panel's number isn't taken, nor the map veiled for it: the corners,
+    // which keep off the numbers, stay.
+    if let Some(((_, (legend_place, locator_place, arrow_place, scale_place)), _)) = &group
+        && [Some(*legend_place), *locator_place, *arrow_place, Some(*scale_place)]
+            .iter()
+            .flatten()
+            .any(|place| numbers.iter().any(|n| overlap_area(&[n.1, *place]) > 0.0))
     {
+        (group, veiled) = (None, None);
+    }
+    if let Some(((i, (legend_place, locator_place, arrow_place, scale_place)), known)) = group {
         legend_cols = i + 1;
         (cw, ch) = known[i];
         for (kind, place) in [

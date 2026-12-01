@@ -362,3 +362,43 @@ fn a_panel_the_key_map_cant_number_is_warned_about_on_any_view() {
         assert_eq!(said, ["1 panel isn't numbered on the key map, its middle outside what the key map shows: panel 2"], "globe {globe}");
     }
 }
+
+#[test]
+fn a_veiled_key_maps_group_covers_no_panels_number() {
+    let path = std::env::temp_dir().join(format!("rustgis-mosaic-veil-{}.geojson", std::process::id()));
+    let ring = json!([[[0.0, 0.0], [15.0, 0.0], [15.0, 10.0], [0.0, 10.0], [0.0, 0.0]]]);
+    let feature = json!({"type": "Feature", "properties": {}, "geometry": {"type": "Polygon", "coordinates": ring}});
+    std::fs::write(&path, json!({"type": "FeatureCollection", "features": [feature]}).to_string()).unwrap();
+    // A map running on past a narrow extent, with a long legend: veiled, the surrounds in a band.
+    let veiled = |panels: Value| {
+        let mut s = Session::new(Project::default());
+        for _ in 0..12 {
+            s.run("layer.addData", &json!({"path": path.display().to_string()})).unwrap();
+        }
+        let parts = json!({"profile": "a4-landscape", "extent": [7, 4, 9, 6], "author": "", "locator": "none", "panels": panels});
+        let r = publish(&mut s, parts).unwrap();
+        (s, r)
+    };
+    let (plain, r) = veiled(json!([[7.9, 4.9, 8.1, 5.1]]));
+    assert_eq!(r["veiled"], json!(true), "{r}");
+    // A second panel where the group's legend went, outside the extent.
+    let (guide, legend) = (find(&plain, "Map Frame"), find(&plain, "Legend Box"));
+    let ElementKind::MapFrame { center, scale, .. } = &guide.kind else { panic!("no frame") };
+    let cam = rustgis_map::layout::frame_camera(plain.map(), *center, *scale, 0.0, 0.0);
+    let pt = rustgis_map::layout::PT_PER_MM;
+    let (x, y) = (legend.x + legend.w / 2.0 - guide.x, legend.y + legend.h / 2.0 - guide.y);
+    let at = plain.map().to_lonlat(cam.to_map(x * pt, y * pt, guide.w * pt, guide.h * pt)).unwrap();
+    let (s, r) = veiled(json!([[7.9, 4.9, 8.1, 5.1], [at.x - 0.05, at.y - 0.05, at.x + 0.05, at.y + 0.05]]));
+    std::fs::remove_file(&path).unwrap();
+    let guide = find(&s, "Map Frame");
+    let ElementKind::MapFrame { center, scale, .. } = &guide.kind else { panic!("no frame") };
+    let cam = rustgis_map::layout::frame_camera(s.map(), *center, *scale, 0.0, 0.0);
+    let (nx, ny) = cam.to_screen(s.map().to_map(at).unwrap(), guide.w * pt, guide.h * pt);
+    let (px, py) = (guide.x + nx / pt, guide.y + ny / pt);
+    for name in ["Legend Box", "Scale Box", "North Arrow"] {
+        let Some(e) = elements(&s).iter().find(|e| e.name == name) else { continue };
+        let covers = px > e.x - 2.0 && px < e.x + e.w + 2.0 && py > e.y - 2.0 && py < e.y + e.h + 2.0;
+        assert!(!covers, "{name} covers the number at {px} {py}: {e:?} {r}");
+    }
+    assert!(!warnings(&r).iter().any(|w| w.contains("is covered by")), "{r}");
+}
