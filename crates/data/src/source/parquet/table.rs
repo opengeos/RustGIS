@@ -86,6 +86,7 @@ impl FeatureSource for ParquetTable {
         let md = self.reader.metadata();
         let (mut base, mut held) = (0u64, 0u64);
         for g in 0..md.num_row_groups() {
+            crate::progress::check()?;
             let rows = whole_group(g, md.row_group(g).num_rows(), super::MAX_GROUP_ROWS)?;
             batch.matched = batch.matched.saturating_add(rows as u64);
             let wanted = rows.min(limit.saturating_sub(batch.features.len()));
@@ -147,5 +148,18 @@ mod tests {
         assert_eq!((read.features.len(), read.complete), (100, true));
         let error = open(held - 1).read(&Request::all()).unwrap_err().to_string();
         assert!(error.contains("t: the table holds more than") && error.contains("fewer rows or columns"), "{error}");
+    }
+
+    /// A read whose run was cancelled stops instead of reading the rows.
+    #[test]
+    fn a_cancelled_read_stops() {
+        let mut ds = Dataset::new("t", GeometryType::None, vec![Field::new("n", FieldType::Integer)]);
+        ds.features.push(Feature { id: 1, geometry: None, attrs: vec![Value::Int(7)] });
+        let reader = SerializedFileReader::new(bytes::Bytes::from(super::super::write(&ds).unwrap())).unwrap();
+        let table = ParquetTable::new(Arc::new(reader), "t", None);
+        let probe = Arc::new(crate::progress::tests::Counted::default());
+        probe.cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+        let _g = crate::progress::install(Some(probe));
+        assert!(matches!(table.read(&Request::all()), Err(DataError::Cancelled)));
     }
 }
