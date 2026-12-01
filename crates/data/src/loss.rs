@@ -86,8 +86,8 @@ loss_codes! {
     DroppedColumn => (
         "dropped.column",
         Dropped,
-        "A column was left out because its type cannot be held, such as binary values or an additional geometry column.",
-        "Keep the source file; convert the needed columns to supported types or read them with a tool that supports their types."
+        "A column was left out because its type cannot be held, or because only one geometry column is read.",
+        "Keep the source file. Convert unsupported columns to supported types or use a reader that supports them. Export additional geometry columns as separate layers before importing them."
     ),
     DroppedCopyright => (
         "dropped.copyright",
