@@ -693,10 +693,11 @@ pub fn extent_number_mm(
 }
 
 /// The places of numbers of `size` pixels (their font size), with the ones that fall on one
-/// another (within `size` each way, linked to the first by a chain of such pairs) spread in a row
-/// across their middle, in list order, 1.3 × `size` apart (room for two-digit numbers), where
-/// `fits` says every place of the row is usable and it is near no number outside the group; else they keep their places, as without a row. Numbers
-/// nowhere near another keep theirs (#3528).
+/// another (outlines with one centre, or close ones: within `size` each way, linked to the first
+/// by a chain of such pairs) spread in a row across their middle, in list order, 1.3 × `size`
+/// apart (room for two-digit numbers). A row is used only where `fits` says every place of it is
+/// usable and it is near no number outside the group nor a row laid before; else the group keeps
+/// its places, as without a row. Numbers nowhere near another keep theirs (#3528).
 pub(super) fn set_apart(places: &[(f32, f32)], size: f32, fits: impl Fn((f32, f32)) -> bool) -> Vec<(f32, f32)> {
     let near = |a: (f32, f32), b: (f32, f32)| (a.0 - b.0).abs() < size && (a.1 - b.1).abs() < size;
     let mut out = places.to_vec();
