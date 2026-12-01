@@ -499,7 +499,8 @@ pub struct TableListing<'a> {
 
 /// What a table showing `look` lists from in `layer`, its definition query read in `env`, the
 /// map frame's scale and the series page (#3478). Reading the query over the layer's rows is one
-/// step, without a look at Cancel, as the map frame reads it.
+/// step, without a look at Cancel, as the map frame reads it. A query that doesn't read keeps every
+/// row, as the map draws it; `layer.definitionQuery` refuses to set one.
 pub fn table_listing<'a>(layer: &'a crate::Layer, look: TableRows<'a>, env: &rustgis_data::query::Env) -> TableListing<'a> {
     let kept = layer.query_rows_with(&layer.dataset, env);
     let selected = look.selected_only.then(|| {
@@ -1030,12 +1031,13 @@ impl ElementKind {
     /// the bars once they are read is one step, without a look.
     ///
     /// The features are those its definition query keeps in `env` (#3478), the frame's scale and the
-    /// series page, as the map frame draws them; the query's answer is held while they are read, a
-    /// byte a feature, and reading it is one step, without a look at Cancel. A chart coloured by
-    /// classes reads each feature's colour as the frame draws it ([`crate::Layer::styler_with`]), by
-    /// the feature's own geometry, the layer's where it has none
-    /// ([`crate::symbology::Symbol::shown_colour`]). A feature its symbol draws nothing of, in a
-    /// hidden class, has none. The layer's transparency isn't read: a bar is drawn whole.
+    /// series page, as the map frame draws them (all of them under a query that doesn't read, which
+    /// `layer.definitionQuery` refuses to set); the query's answer is held while they are read, a byte
+    /// a feature, and reading it is one step, without a look at Cancel. A chart coloured by classes
+    /// reads each feature's colour as the frame draws it ([`crate::Layer::styler_with`]), by the
+    /// feature's own geometry, the layer's where it has none
+    /// ([`crate::symbology::Symbol::shown_colour`]). A feature its symbol draws nothing of, in a hidden
+    /// class, has none. The layer's transparency isn't read: a bar is drawn whole.
     pub fn chart_data_of(&self, layer: &crate::Layer, env: &rustgis_data::query::Env) -> Option<ChartData> {
         let ds = &layer.dataset;
         let kept = layer.query_rows_with(ds, env);
