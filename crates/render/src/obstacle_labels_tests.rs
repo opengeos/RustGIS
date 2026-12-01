@@ -550,7 +550,7 @@ fn big_markers_keep_the_obstacles_and_their_grid_small() {
     // 200,000 points over a 2000 × 1500 frame, each of a marker 2,000 points across.
     for i in 0..200_000u64 {
         let (x, y) = ((i * 7919 % 2000) as f32, (i * 104_729 % 1500) as f32);
-        cells.add(&mut merged, Obstacle { owner: (1, i), x, y, r: 1000.0, weight: 5 });
+        cells.add(&mut merged, Obstacle { owner: (1, i), x, y, r: 1000.0, weight: 5 }, usize::MAX);
     }
     assert!(merged.iter().all(|o| o.r <= MAX_OBSTACLE_REACH + 1.0), "no marker counts beyond its limit, merged ones apart");
     let obstacles = Obstacles::new(merged, 2000.0, 1500.0);
@@ -594,7 +594,7 @@ fn a_merged_obstacle_still_covers_each_of_its_points() {
     let mut cells = ObstacleMerge::default();
     let points = [(100.0, 100.0), (100.4, 100.4)];
     for (i, (x, y)) in points.into_iter().enumerate() {
-        cells.add(&mut merged, Obstacle { owner: (1, i as u64), x, y, r: 6.0, weight: 5 });
+        cells.add(&mut merged, Obstacle { owner: (1, i as u64), x, y, r: 6.0, weight: 5 }, usize::MAX);
     }
     assert_eq!(merged.len(), 1);
     let o = merged[0];
@@ -651,4 +651,69 @@ fn a_transparent_images_upright_obstacle_is_none() {
         held(&gathered(&mut m, &view(), tilted())).len()
     };
     assert_eq!((on(0.0), on(100.0)), (1, 0));
+}
+
+/// An image too wide to draw (100,000 pixels across or more) is the circle `draw_marker` falls
+/// back to, an obstacle as that circle is.
+#[test]
+fn an_image_too_wide_to_draw_is_the_circle_it_falls_back_to() {
+    use base64::Engine;
+    let mut red = tiny_skia::Pixmap::new(4, 4).unwrap();
+    red.fill(tiny_skia::Color::from_rgba8(255, 0, 0, 255));
+    let png = base64::engine::general_purpose::STANDARD.encode(red.encode_png().unwrap());
+    let reach_of = |size: f32| {
+        let mut m = Map::new("Map");
+        let id = obstacle(&mut m, Coord::new(0.0, 0.0), 5);
+        let l = m.layer_mut(id).unwrap();
+        let none = Rgba::new(0, 0, 0, 0);
+        let marker = Marker::Picture(rustgis_map::Picture::new(&png));
+        l.renderer = rustgis_map::Renderer::Single(rustgis_map::Symbol { fill: none, stroke: none, size, stroke_width: 0.0, marker });
+        held(&gathered(&mut m, &view(), tilted())).first().map(|o| o.r)
+    };
+    assert!(reach_of(12.0).is_some(), "an image that draws is in the way");
+    assert_eq!(reach_of(150_000.0), None, "too wide to draw, a circle with nothing visible");
+}
+
+/// A frame holds only the obstacles memory allows: the points of a layer past the limit are left
+/// out of it, said once, and a point in a cell it holds still merges into it.
+#[test]
+fn obstacles_past_the_limit_are_left_out_and_said() {
+    let mut merge = ObstacleMerge::default();
+    let mut list = Vec::new();
+    let o = |x: f32| Obstacle { owner: (1, x as u64), x, y: 0.0, r: 3.0, weight: 5 };
+    assert!(merge.add(&mut list, o(10.0), 2));
+    assert!(merge.add(&mut list, o(20.0), 2));
+    assert!(!merge.add(&mut list, o(30.0), 2), "a third cell is past the limit");
+    assert!(merge.add(&mut list, o(10.2), 2), "a point of a cell it holds merges");
+    assert_eq!(list.len(), 2);
+
+    let v = view();
+    let mut m = Map::new("Map");
+    let places: Vec<_> = (0..10).map(|i| (at(&v, (100.0 + 40.0 * i as f32, 300.0)), None)).collect();
+    let id = points(&mut m, "hospitals", &places);
+    let l = m.layer_mut(id).unwrap();
+    // Blended, its markers lie on the ground: its obstacles are gathered by the bands.
+    (l.labels.obstacle_weight, l.blend) = (5, rustgis_map::effects::Blend::Multiply);
+    OBSTACLE_LIMIT.with(|l| l.set(Some(3)));
+    approximations::take();
+    let made = held(&gathered(&mut m, &v, tilted())).len();
+    let said = approximations::take();
+    OBSTACLE_LIMIT.with(|l| l.set(None));
+    assert_eq!(made, 3);
+    assert!(said.iter().any(|t| t.contains("hospitals") && t.contains("7 points")), "{said:?}");
+}
+
+/// A layer's points far from the view aren't projected: its rows are skipped by their extent,
+/// as the drawing skips them.
+#[test]
+fn rows_far_from_the_view_are_skipped_before_they_are_projected() {
+    let v = view();
+    let mut m = Map::new("Map");
+    let mut places = vec![(at(&v, (400.0, 300.0)), None)];
+    places.extend((0..500).map(|i| (Coord::new(40.0 + f64::from(i) * 0.01, 40.0), None)));
+    let id = points(&mut m, "hospitals", &places);
+    m.layer_mut(id).unwrap().labels.obstacle_weight = 5;
+    OBSTACLE_ROWS.with(|c| c.set(0));
+    render(&mut m, &v).unwrap();
+    assert_eq!(OBSTACLE_ROWS.with(std::cell::Cell::get), 1);
 }

@@ -325,6 +325,17 @@ pub(crate) fn walls_left_plain(name: &str, n: usize) {
     );
 }
 
+/// What a frame kept of layer `name`'s points as obstacles for labels (#3526): `n` points in view
+/// were left out, as a frame holds only as many as memory allows.
+pub(crate) fn obstacles_left_out(name: &str, n: usize) {
+    note(
+        format!("{name}\0obstacles"),
+        format!(
+            "{name}: {n} points in view aren't kept off by labels, as a frame holds only as many obstacles as memory allows; zoom in or filter the layer"
+        ),
+    );
+}
+
 /// What a block diagram's top band (#2607) drew of layer `name`: `n` of the polygons along it
 /// fill with hatches, markers, gradients or shapebursts, which the band leaves off.
 pub(crate) fn band_left_plain(name: &str, n: usize) {

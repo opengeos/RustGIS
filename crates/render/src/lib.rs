@@ -4217,9 +4217,9 @@ fn upright_obstacles(map: &Map, view: &View, markers: &[UprightMarker]) -> Vec<O
             continue;
         }
         let Some((x, y, k, _)) = m.place(&view.camera, view.width, view.height) else { continue };
-        let Some(reach) = marker_obstacle_reach(&m.symbol, &[]) else { continue };
+        let Some(reach) = marker_obstacle_reach(&m.symbol, &[], k as f32 * view.pixels_per_point as f32) else { continue };
         let o = Obstacle { owner: m.owner, x: x as f32, y: y as f32, r: reach * k as f32, weight };
-        merges.entry(m.owner.0).or_default().add(&mut out, o);
+        merges.entry(m.owner.0).or_default().add(&mut out, o, usize::MAX);
     }
     out
 }
@@ -5317,6 +5317,8 @@ fn render_frame(
     // Layers, bottom first.
     let mut label_candidates: Vec<Candidate> = Vec::new();
     let mut label_obstacles: Vec<Obstacle> = Vec::new();
+    // How many obstacles a frame may hold, asked of the system once a frame, when a layer needs it.
+    let mut obstacle_room: Option<usize> = None;
     let display = map.label_display;
     if !display.locked {
         map.label_lock = None;
@@ -6309,6 +6311,11 @@ fn render_frame(
                 // Only those near enough the frame to reach a label, so they cost what is in view.
                 let near = f64::from(LabelGrid::MARGIN);
                 let (right, bottom) = (ctx.view.width + near, ctx.view.height + near);
+                // The same, on the map, by each feature's extent as the drawing skips them, so a
+                // layer's rows far from the view cost a look at their extent, not a projection.
+                let reach_cull = ctx.cull.padded(0.0, near * map_per_px);
+                let limit = *obstacle_room.get_or_insert_with(obstacle_limit);
+                let mut left_out = 0usize;
                 for (row, g) in geoms.iter().enumerate() {
                     let Some(g) = g else { continue };
                     let points = match g {
@@ -6316,9 +6323,11 @@ fn render_frame(
                         Geometry::MultiPoint(v) => v.as_slice(),
                         _ => continue,
                     };
-                    if rows.get(row) != Some(&true) {
+                    if rows.get(row) != Some(&true) || (globe.is_none() && extents.get(row).is_some_and(|e| !e.intersects(&reach_cull))) {
                         continue;
                     }
+                    #[cfg(test)]
+                    OBSTACLE_ROWS.with(|c| c.set(c.get() + 1));
                     let near_frame = |&(_, (x, y)): &(Coord, (f64, f64))| x >= -near && y >= -near && x <= right && y <= bottom;
                     let mut here = points.iter().filter_map(|&c| ctx.screen(c).map(|xy| (c, xy))).filter(near_frame).peekable();
                     // Styled only with a point in reach, as the drawing styles only what is in view.
@@ -6327,7 +6336,7 @@ fn render_frame(
                     }
                     let (sym, strokes) = styler.style(row);
                     let marks = styler.marks(row, strokes);
-                    let Some(reach) = marker_obstacle_reach(&sym, &marks) else { continue };
+                    let Some(reach) = marker_obstacle_reach(&sym, &marks, ctx.ppp) else { continue };
                     // A plain marker is drawn only where its point is in the cull, as the drawing has
                     // it (images and marks reach in from further out, which the margin above holds).
                     let plain = globe.is_none()
@@ -6336,8 +6345,14 @@ fn render_frame(
                     let drawn_cull = if gpu { &mesh_cull } else { &ctx.cull };
                     let (owner, weight, r) = ((lid, label_id(row)), labels.obstacle_weight, reach * size_factor);
                     for (_, (x, y)) in here.filter(|(c, _)| !plain || drawn_cull.contains(*c)) {
-                        obstacle_cells.add(&mut label_obstacles, Obstacle { owner, x: x as f32, y: y as f32, r, weight });
+                        let o = Obstacle { owner, x: x as f32, y: y as f32, r, weight };
+                        if !obstacle_cells.add(&mut label_obstacles, o, limit) {
+                            left_out += 1;
+                        }
                     }
+                }
+                if left_out > 0 {
+                    approximations::obstacles_left_out(&layer.name, left_out);
                 }
             }
             // Each label class labels every feature its clause takes, as in ArcGIS Pro (#732), when
@@ -9441,11 +9456,14 @@ const NO_OWNER: u64 = u64::MAX;
 /// How near a label's own point an obstacle is for it to be that point, in points.
 const SAME_PLACE: f32 = 1.0;
 
+/// The widest an image marker is drawn, in pixels (`picture_marker`): past it, the circle.
+const PICTURE_MARKER_MAX_PX: f32 = 1e5;
+
 /// How far a marker reaches from its point, in points at its own size, as it is drawn: to its
 /// outline for a plain marker (an image that draws has none, and one that doesn't falls back to
 /// the circle, which does), by its marks when it has some. None where it shows nothing, so is in
 /// no label's way.
-fn marker_obstacle_reach(sym: &Symbol, marks: &[LineStroke]) -> Option<f32> {
+fn marker_obstacle_reach(sym: &Symbol, marks: &[LineStroke], px_per_point: f32) -> Option<f32> {
     if !marks.is_empty() {
         return Some(point_marks::reach(sym, marks));
     }
@@ -9453,9 +9471,38 @@ fn marker_obstacle_reach(sym: &Symbol, marks: &[LineStroke]) -> Option<f32> {
     if matches!(sym.marker, Marker::Char(g) if g.ch.is_whitespace() && glyphs::shape(g).is_none()) {
         return None;
     }
-    let image = matches!(sym.marker, Marker::Picture(p) if picture::marker_aspect(p).is_some());
+    // An image wider than `picture_marker` draws (100,000 pixels) is the circle, too.
+    let image = matches!(sym.marker, Marker::Picture(p) if picture::marker_aspect(p).is_some())
+        && sym.size.max(1.0) * px_per_point < PICTURE_MARKER_MAX_PX;
     let outline = if !image && sym.stroke.a() > 0 { sym.stroke_width.max(0.0) } else { 0.0 };
     (image || sym.fill.a() > 0 || outline > 0.0).then(|| sym.size.max(1.0) * marker_reach(sym.marker) + outline / 2.0)
+}
+
+/// What a frame's obstacles take, in bytes each, with the copies kept beside them (a checkpoint, a
+/// layer kept alone), the merge map, the placement's index and its grid: the list's 32 and about
+/// 220 more, measured at the worst case of one in every point of a frame (#3526).
+const OBSTACLE_BYTES: u64 = 256;
+
+/// The fewest obstacles a frame may hold, whatever memory is free: about 60 MB, more than any view
+/// of a few thousand points makes.
+const OBSTACLES_FLOOR: usize = 250_000;
+
+/// How many obstacles a frame may hold, as the memory left allows ([`rustgis_data::memory::planned`]):
+/// past it a layer's points aren't kept off by labels, and the layer says so.
+fn obstacle_limit() -> usize {
+    #[cfg(test)]
+    if let Some(n) = OBSTACLE_LIMIT.with(std::cell::Cell::get) {
+        return n;
+    }
+    rustgis_data::memory::planned(OBSTACLES_FLOOR, usize::MAX, OBSTACLE_BYTES)
+}
+
+#[cfg(test)]
+thread_local! {
+    /// A limit set for a test, in place of the memory's.
+    static OBSTACLE_LIMIT: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+    /// The rows of an obstacle layer that reached their projection, for a test.
+    static OBSTACLE_ROWS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// The most a marker counts as reaching from its point, in points, as an obstacle: a bigger one
@@ -9472,12 +9519,16 @@ struct ObstacleMerge(std::collections::HashMap<(i32, i32), (usize, bool)>);
 
 impl ObstacleMerge {
     /// Adds `o`, its reach held to [`MAX_OBSTACLE_REACH`], to `list`, or merges it into the obstacle
-    /// already in its point of the screen.
-    fn add(&mut self, list: &mut Vec<Obstacle>, o: Obstacle) {
+    /// already in its point of the screen. A point in a point of the screen with no obstacle yet is
+    /// left out, and this says so, once `list` holds `limit`.
+    fn add(&mut self, list: &mut Vec<Obstacle>, o: Obstacle, limit: usize) -> bool {
         let o = Obstacle { r: o.r.min(MAX_OBSTACLE_REACH), ..o };
         let key = (o.x.round() as i32, o.y.round() as i32);
         match self.0.entry(key) {
             std::collections::hash_map::Entry::Vacant(cell) => {
+                if list.len() >= limit {
+                    return false;
+                }
                 cell.insert((list.len(), false));
                 list.push(o);
             }
@@ -9496,6 +9547,7 @@ impl ObstacleMerge {
                 }
             }
         }
+        true
     }
 }
 

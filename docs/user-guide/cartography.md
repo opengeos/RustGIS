@@ -703,11 +703,13 @@ Turn labels on per layer (Labeling › Labels › **Label**), then:
   layer's labels are on; vector tile labels keep off them too. Points that show nothing (a wholly
   transparent layer or symbol) are none. Points in one point of the screen count as one, so a
   dense layer takes room as the view does, not as its rows do, and a marker counts as no more
-  than 32 points from its centre. Points a layer mask hides still count. The points of a graphics
-  layer (its text and images) are no obstacle. A label moved by hand, one with Show all labels
-  and locked labels are drawn where they go, over them or not. Layers with points only for now,
-  set by command (`labels.placement={"layer": "Hospitals", "obstacleWeight": 5}`; a fraction is
-  rounded and a number past 0 or 10 brought to it, with a notice; `0` or `null` turns it off).
+  than 32 points from its centre. A frame holds only as many obstacles as memory allows (never
+  fewer than 250,000): past that, the layer's remaining points aren't kept off, and a notice says
+  how many. Points a layer mask hides still count. The points of a graphics layer (its text and
+  images) are no obstacle. A label moved by hand, one with Show all labels and locked labels are
+  drawn where they go, over them or not. Layers with points only for now, set by command
+  (`labels.placement={"layer": "Hospitals", "obstacleWeight": 5}`; a fraction is rounded and a
+  number past 0 or 10 brought to it, with a notice; `0` or `null` turns it off).
 - **Clearance** (Labeling pane › Position): the room, in points, a class's labels keep free of
   other labels (0 to 100, 2 to start with, the room every label kept before). Two labels keep
   both their clearances apart: a river's name with 10 keeps a town's with 2 at least 12 points
