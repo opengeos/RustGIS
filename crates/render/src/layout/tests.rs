@@ -6458,7 +6458,7 @@ fn a_frame_says_when_its_attribution_is_cut_off() {
 /// (as [`attribution_in_shape`] places it) is cut off, at 2 pixels a point (#3474).
 fn placed_credit_is_cut((w, h): (f32, f32), tw: f32, shape: &FrameShape, labels: &[(Edge, [f32; 4])]) -> bool {
     let inset = attribution_in_shape((w, h), tw, shape, labels);
-    credit_leaves_frame((w, h), tw, inset, Some(shape), 2.0)
+    credit_leaves_frame((w, h), tw, inset, Some(shape))
 }
 
 /// The verdict is on the credit as drawn: cut when its box leaves the shape, however the search
@@ -6475,6 +6475,14 @@ fn a_credit_is_said_cut_when_its_box_leaves_the_shape() {
     for short in [0.3, 1.0, 2.5] {
         assert!(placed_credit_is_cut((tw - short, tw - short), tw, &square, &[]), "{short} narrower");
     }
+    // An edge a fraction of a point inside the credit's end is seen, at any output resolution
+    // (the box is sampled by points, not by the frame's pixels): a shape whose left edge is 1 pt in
+    // from a frame 0.4 pt wider than the credit overhangs it by 0.6 pt.
+    let w = tw + 0.4;
+    let inset = FrameShape::Polygon(vec![(f64::from(1.0 / w), 0.0), (1.0, 0.0), (1.0, 1.0), (f64::from(1.0 / w), 1.0)]);
+    assert!(placed_credit_is_cut((w, w), tw, &inset, &[]), "0.6 pt over");
+    let roomy = FrameShape::Polygon(vec![(f64::from(0.2 / (tw + 4.0)), 0.0), (1.0, 0.0), (1.0, 1.0), (f64::from(0.2 / (tw + 4.0)), 1.0)]);
+    assert!(!placed_credit_is_cut((tw + 4.0, tw + 4.0), tw, &roomy, &[]), "3.8 pt of room");
     // On a tall frame, searched at a coarser scale, the same.
     assert!(attribution_mask_scale((tw + 0.5, 100_000.0)) < 1.0);
     assert!(!placed_credit_is_cut((tw + 0.5, 100_000.0), tw, &square, &[]));
@@ -6506,8 +6514,8 @@ fn a_slanted_shapes_verdict_is_the_boxs_against_its_edges() {
     let tw = crate::attribution_text(&one).unwrap().1;
     let trapezoid = FrameShape::Polygon(vec![(0.0, 0.0), (1.0, 0.0), (0.8, 1.0), (0.2, 1.0)]);
     let (mut cut, mut whole) = (0, 0);
-    for i in 0..120 {
-        let w = tw + 1.0 + f32::from(i as u8) * 0.5;
+    for i in 0..400 {
+        let w = tw + 1.0 + i as f32 * 0.15;
         let h = 150.0;
         let (bottom, right) = attribution_in_shape((w, h), tw, &trapezoid, &[]);
         let (x0, x1) = (crate::attribution_center(w, tw, right) - tw / 2.0, crate::attribution_center(w, tw, right) + tw / 2.0);
@@ -6515,8 +6523,8 @@ fn a_slanted_shapes_verdict_is_the_boxs_against_its_edges() {
         // The edges at the box's foot, the narrowest row it spans.
         let (left, rightmost) = (0.2 * w * foot / h, w - 0.2 * w * foot / h);
         let margin = (x0 - left).min(rightmost - x1);
-        // Within a pixel of an edge the answer may go either way.
-        if margin.abs() < 0.6 {
+        // Within a sample (a quarter of a point) of an edge the answer may go either way.
+        if margin.abs() < 0.3 {
             continue;
         }
         let said = placed_credit_is_cut((w, h), tw, &trapezoid, &[]);

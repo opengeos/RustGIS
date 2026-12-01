@@ -93,17 +93,23 @@ pub(super) fn finish_frame(
         _ => attribution_inset((w, h), tw, &kept_clear),
     });
     crate::draw_attribution(&mut pm, &attribution, ppp as f32, inset);
-    let cut = tw.is_some_and(|tw| credit_leaves_frame((w, h), tw, inset, shape, ppp as f32));
+    let cut = tw.is_some_and(|tw| credit_leaves_frame((w, h), tw, inset, shape));
     (pm, cut)
 }
 
+/// Samples across the credit's box, per point of it, that [`credit_leaves_frame`] tests against the
+/// shape: its width and height are sampled by rows and columns of this many to the point, whatever
+/// the pixels the frame is drawn at, so an overhang is seen from a quarter of a point.
+const CREDIT_SAMPLES: f32 = 4.0;
+
 /// Whether the credit `tw` points wide that [`crate::draw_attribution`] writes `inset` further in
 /// (up, in) on a frame `w` × `h` points reaches outside the frame's `shape`, so that its ends are
-/// cut off. Judged on the credit as drawn, not on the search that placed it: at the frame's own
-/// pixels, a pixel of the credit's box counting as inside the shape when its centre is, so it errs
-/// by half a pixel at most either way, the resolution the credit is drawn at. A rectangle's credit
-/// is cut when it is wider than the frame; `attribution_center` keeps it inside otherwise.
-pub(super) fn credit_leaves_frame((w, h): (f32, f32), tw: f32, (bottom, right): (f32, f32), shape: Option<&FrameShape>, ppp: f32) -> bool {
+/// cut off. Judged on the credit as drawn, not on the search that placed it: its box is sampled
+/// ([`CREDIT_SAMPLES`] to the point, the samples spread evenly over the box so the last one is half
+/// a sample from its end) and any sample outside the shape cuts it, so an overhang over an eighth of
+/// a point goes unsaid at most, at any resolution. A rectangle's credit is cut when it is wider
+/// than the frame; `attribution_center` keeps it inside otherwise.
+pub(super) fn credit_leaves_frame((w, h): (f32, f32), tw: f32, (bottom, right): (f32, f32), shape: Option<&FrameShape>) -> bool {
     if tw > w {
         return true;
     }
@@ -111,12 +117,13 @@ pub(super) fn credit_leaves_frame((w, h): (f32, f32), tw: f32, (bottom, right): 
     let size = crate::ATTRIBUTION_SIZE;
     // The box [`attribution_inset`] keeps clear of the labels: the credit's width, its height with
     // its halo.
-    let (x0, y0) = (crate::attribution_center(w, tw, right) - tw / 2.0, h - bottom - size * 0.9 - size * 0.8);
-    let (cols, rows) = ((tw * ppp).floor().max(1.0) as u32, (size * 1.6 * ppp).floor().max(1.0) as u32);
+    let (x0, y0, box_h) = (crate::attribution_center(w, tw, right) - tw / 2.0, h - bottom - size * 0.9 - size * 0.8, size * 1.6);
+    let (cols, rows) = ((tw * CREDIT_SAMPLES).ceil().max(1.0) as u32, (box_h * CREDIT_SAMPLES).ceil().max(1.0) as u32);
     let (Some(mut mask), Some(path)) = (Mask::new(cols, rows), Rect::from_xywh(0.0, 0.0, w, h).and_then(|r| shape_path(shape, r))) else {
         return false;
     };
-    mask.fill_path(&path, FillRule::Winding, false, Transform::from_translate(-x0, -y0).post_scale(ppp, ppp));
+    let to_samples = Transform::from_translate(-x0, -y0).post_scale(cols as f32 / tw, rows as f32 / box_h);
+    mask.fill_path(&path, FillRule::Winding, false, to_samples);
     mask.data().contains(&0)
 }
 
