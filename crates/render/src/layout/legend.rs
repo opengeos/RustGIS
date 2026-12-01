@@ -1614,7 +1614,7 @@ pub fn legend_sizes_in_columns_mm<const N: usize>(
         class_labels,
         show_counts: false,
         sizes: Default::default(),
-        patch: (16.0, 9.0),
+        patch: (rustgis_map::layout::LEGEND_PATCH_WIDTH_PT, rustgis_map::layout::LEGEND_PATCH_HEIGHT_PT),
     };
     sizes_asked_mm(map, scale, &asked)
 }

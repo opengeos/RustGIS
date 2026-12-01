@@ -129,23 +129,25 @@ fn a_files_patch_out_of_range_is_brought_in_and_counted() {
 fn a_patch_takes_the_legends_room_and_the_fit_says_so() {
     let (mut s, legend) = laid_out();
     // A box its title and rows fill: found by growing it until nothing is said.
-    let said = |s: &mut Session, p: Value| {
+    let said = |s: &mut Session, p: Value, notice: &[&str]| {
         s.notices.clear();
         s.run("layout.update", &p).unwrap();
-        s.notices.iter().any(|n| n.text.to_lowercase().contains("legend"))
+        s.notices.iter().any(|n| n.text.starts_with("the legend") && notice.iter().any(|k| n.text.contains(k)))
     };
+    // What the fit says of a legend that is too tall for its box, and of one too wide.
+    let (tall_notice, wide_notice) = (["lists more than fits its box"], ["columns are wider than its box", "lists more than fits its box"]);
     let mut h = 10.0;
-    while said(&mut s, json!({"element": legend, "w": 90, "h": h, "textSize": 10, "patchWidth": 16, "patchHeight": 9})) {
+    while said(&mut s, json!({"element": legend, "w": 90, "h": h, "textSize": 10, "patchWidth": 16, "patchHeight": 9}), &tall_notice) {
         h += 1.0;
         assert!(h < 300.0, "never fits");
     }
-    assert!(said(&mut s, json!({"element": legend, "patchHeight": 40})), "{h}: taller patches take taller rows");
-    assert!(!said(&mut s, json!({"element": legend, "patchHeight": 3})), "{h}: smaller patches never need more room");
+    assert!(said(&mut s, json!({"element": legend, "patchHeight": 40}), &tall_notice), "{h}: taller patches take taller rows");
+    assert!(!said(&mut s, json!({"element": legend, "patchHeight": 3}), &tall_notice), "{h}: smaller patches never need more room");
     // As wide as its box: a wider patch pushes the text out of it.
     let mut w = 20.0;
-    while said(&mut s, json!({"element": legend, "w": w, "h": 200, "patchHeight": 9})) {
+    while said(&mut s, json!({"element": legend, "w": w, "h": 200, "patchHeight": 9}), &wide_notice) {
         w += 1.0;
         assert!(w < 300.0, "never fits");
     }
-    assert!(said(&mut s, json!({"element": legend, "patchWidth": 60})), "{w}: wider patches take a wider legend");
+    assert!(said(&mut s, json!({"element": legend, "patchWidth": 60}), &wide_notice), "{w}: wider patches take a wider legend");
 }

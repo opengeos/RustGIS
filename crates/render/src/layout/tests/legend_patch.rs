@@ -153,5 +153,5 @@ fn a_taller_or_wider_patch_needs_more_room_to_fit() {
     assert!(wide.too_wide && !wide.too_tall, "{wide:?}");
     // The sizes the engine measures for the same legend are the drawing's.
     let shrinks = fit_legend_patched(&rows, patch(16.0, 30.0), (1, LegendFit::AdjustSize), room, (1e6, LEGEND_TEXT_PT));
-    assert!(shrinks.text_size < LEGEND_TEXT_PT || shrinks.too_tall, "{shrinks:?}");
+    assert!(shrinks.text_size < LEGEND_TEXT_PT, "{shrinks:?}");
 }

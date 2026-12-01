@@ -4,7 +4,7 @@ use super::*;
 
 /// A legend entry's symbol `s` of the layer `l` in the box (`x`, `y`, `w`, `h`), with its stacked
 /// `strokes` and `fills` (#2490): a point as [`point_swatch`] draws it, or a line or a filled box a
-/// swatch wide in the middle of the box (`across` pixels: [`Patch`] in the legend's size),
+/// swatch wide in the middle of the box (`across` pixels: the legend's [`Patch`] at its size),
 /// by the paths the map draws its features with, its widths at `ppp`. A line or polygon swatch's
 /// ink ([`swatch_ink`]) is held to its row's top and bottom and, at its sides, to the `room` (left,
 /// right, in pixels) its row leaves empty: left, its indent and what lies left of its column, none
@@ -130,8 +130,8 @@ pub(super) fn swatch_across(x: f32, w: f32, across: f32) -> (f32, f32) {
     (x + (w - across) / 2.0, across)
 }
 
-/// How wide and how tall a line or polygon swatch is, in pixels, as `(width, height)` (#3559): its box's sides, a line's
-/// zigzag as wide and its bends within the same height.
+/// How wide and how tall a line or polygon swatch is, in pixels, as `(width, height)` (#3559):
+/// its box's sides, a line's zigzag as wide and its bends within the same height.
 pub(super) type PatchSize = (f32, f32);
 
 /// The three points of a line swatch `across` pixels in the box, in pixels.
