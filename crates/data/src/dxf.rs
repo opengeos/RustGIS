@@ -362,6 +362,8 @@ impl Xf {
 #[derive(Clone, Debug)]
 enum Shape {
     Point(P3),
+    /// A supplied fallback label with unreadable coordinates, counted only when used.
+    UnreadablePoint,
     /// `constant_z` records a construction proof, not a comparison of rounded samples.
     Line {
         points: Vec<P3>,
@@ -1003,8 +1005,10 @@ fn dimension(g: &G, loss: &mut PathLoss) -> (Vec<Shape>, Option<String>) {
         _ => measure(length),
     };
     let mut shapes = vec![Shape::line(vec![a, b]), Shape::line(vec![p13, a]), Shape::line(vec![p14, b])];
-    if let Some(t) = used_point(g, 11, loss) {
-        shapes.push(Shape::Point(t));
+    match optional_used_point(g, 11, loss) {
+        Some(Some(t)) => shapes.push(Shape::Point(t)),
+        Some(None) => {}
+        None => shapes.push(Shape::UnreadablePoint),
     }
     (shapes, Some(text))
 }
@@ -1671,7 +1675,7 @@ fn emit(
             Shape::Point(_) => 1,
             Shape::Line { points: ps, .. } | Shape::Polygon(ps) => ps.len(),
             Shape::Rings { rings: rs, .. } => rs.iter().map(Vec::len).sum(),
-            Shape::Insert(_) => 0,
+            Shape::Insert(_) | Shape::UnreadablePoint => 0,
         };
         if out.vertices.saturating_add(n) > MAX_TOTAL_VERTICES {
             out.vertex_capped = true;
@@ -1682,6 +1686,10 @@ fn emit(
         let tr = |ps: &[P3]| -> Vec<P3> { ps.iter().map(|p| xf.apply(*p)).collect() };
         let mut loss = e.loss;
         let (geometry, first, target, varying_z) = match &e.shape {
+            Shape::UnreadablePoint => {
+                out.bad += 1;
+                continue;
+            }
             Shape::Point(p) => {
                 let p = xf.apply(*p);
                 (finite(&[p]).then(|| Geometry::Point(xy(p))), Some(p), 0, false)
@@ -2038,6 +2046,8 @@ pub fn read(file_name: &str, bytes: &[u8], opts: &Options) -> Result<Vec<(Datase
             {
                 previous.text.push_str("; ");
                 previous.text.push_str(&note.text);
+                // Combined causes have separate counts and units in their text.
+                previous.tally = None;
             } else {
                 grouped.push(note);
             }
@@ -2596,6 +2606,33 @@ mod tests {
             assert!(layers("a.dxf", bytes.as_bytes()).is_ok());
             assert!(read("a.dxf", bytes.as_bytes(), &Options { blocks: false, ..opts }).is_ok());
             assert!(read("a.dxf", bytes.as_bytes(), &Options { layer: Some("safe"), ..opts }).is_ok());
+        }
+    }
+
+    /// A supplied unreadable fallback label is counted only when that representation is used.
+    #[test]
+    fn dimension_fallback_reports_unreadable_text_point() {
+        for exists in [false, true] {
+            for (point, count, skipped) in [("11 1 21 1", 4, 0), ("11 bad 21 1", 3, 1), ("21 bad", 3, 1), ("", 3, 0)] {
+                let block = if exists { "0 SECTION 2 BLOCKS 0 BLOCK 2 b 0 LINE 10 0 20 0 11 1 21 1 0 ENDBLK 0 ENDSEC" } else { "" };
+                let text = format!(
+                    "{block} 0 SECTION 2 ENTITIES 0 POINT 8 safe 10 3 20 3 0 DIMENSION 2 b 8 dim 10 0 20 1 13 0 23 0 14 2 24 0 {point} 0 ENDSEC 0 EOF"
+                );
+                let bytes = text.split_whitespace().collect::<Vec<_>>().join("\n") + "\n";
+                let opts = Options { crs: Some(Crs::LonLat), ..Options::default() };
+                let got = read("a.dxf", bytes.as_bytes(), &opts).unwrap();
+                assert_eq!(got.iter().map(|(d, _)| d.features.len()).sum::<usize>(), 1 + if exists { 1 } else { count });
+                let notes: Vec<_> = got
+                    .iter()
+                    .flat_map(|(_, r)| r.messages.iter())
+                    .filter(|n| n.loss == Some(crate::loss::LossCode::DroppedFeature))
+                    .collect();
+                assert_eq!(notes.len(), if exists { 0 } else { skipped });
+                assert_eq!(got[0].1.skipped, if exists { 0 } else { skipped });
+                let filtered = read("a.dxf", bytes.as_bytes(), &Options { layer: Some("safe"), ..opts }).unwrap();
+                assert_eq!(filtered[0].0.features.len(), 1);
+                assert!(filtered[0].1.messages.is_empty());
+            }
         }
     }
 
