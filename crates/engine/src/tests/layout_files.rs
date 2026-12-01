@@ -269,3 +269,41 @@ fn a_layout_file_with_a_text_block_says_so_in_its_header() {
     s.run("layout.import", &json!({"text": text})).unwrap();
     assert!(s.project.layouts[2].elements.iter().any(|e| e.kind.text_uses_block()));
 }
+
+/// Whether a project with one saved step requires `layout-element-wrap`.
+fn step_requires_wrap(command: &str, params: Value) -> bool {
+    let mut p = Project::default();
+    p.tasks.push(serde_json::from_value(json!({"name": "t", "steps": [{"title": "s", "command": command, "params": params}]})).unwrap());
+    serde_json::to_value(&p).unwrap()["requires"].as_array().is_some_and(|r| r.contains(&json!("layout-element-wrap")))
+}
+
+/// A saved step that imports a layout is checked against the layout its command reads (#3482):
+/// `layout.import` reads `text` and never `data`; `report.existingTemplate` takes a layout's name
+/// first, then `data`, then `text`.
+#[test]
+fn a_saved_import_step_is_checked_against_the_layout_its_command_reads() {
+    use base64::Engine;
+    let (mut s, plain) = with_layout();
+    s.run("layout.addElement", &json!({"kind": "text", "wrap": true})).unwrap();
+    let wrapped = serde_json::to_string(&s.project.layouts[0]).unwrap();
+    let plain = plain.to_string();
+    let data = |t: &str| base64::engine::general_purpose::STANDARD.encode(t);
+
+    let mixed = json!({"text": wrapped, "data": data(&plain)});
+    assert!(step_requires_wrap("layout.import", mixed.clone()));
+    assert!(!step_requires_wrap("layout.import", json!({"text": plain, "data": data(&wrapped)})));
+    assert!(!step_requires_wrap("layout.import", json!({"data": data(&wrapped)})));
+    assert!(step_requires_wrap("layout.import", json!({"text": wrapped})));
+    assert!(step_requires_wrap("report.existingTemplate", json!({"text": plain, "data": data(&wrapped)})));
+    assert!(!step_requires_wrap("report.existingTemplate", json!({"layout": "L", "text": wrapped})));
+
+    // The same step in a script line and as an inline model step.
+    assert!(step_requires_wrap("script.run", json!({"script": format!("layout.import {mixed}")})));
+    assert!(step_requires_wrap("model.new", json!({"name": "m", "steps": [{"tool": "layout.import", "params": mixed.clone()}]})));
+
+    // What is checked is what the step imports.
+    s.run("task.new", &json!({"name": "t", "steps": [{"title": "s", "command": "layout.import", "params": mixed}]})).unwrap();
+    s.run("task.run", &json!({"task": "t"})).unwrap();
+    let imported = s.project.layouts.last().unwrap();
+    assert!(imported.elements.iter().any(|e| matches!(e.kind, rustgis_map::layout::ElementKind::Text { wrap: true, .. })));
+}
