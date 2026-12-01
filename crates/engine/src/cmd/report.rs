@@ -1560,9 +1560,7 @@ fn say_report_charts(s: &mut Session, kept: &[(usize, rustgis_render::layout::Dr
 fn say_report_credits(s: &mut Session, kept: &[(usize, rustgis_render::layout::CutCredit)]) {
     let found: Vec<_> = kept
         .iter()
-        .filter_map(|(li, c)| {
-            Some(rustgis_render::layout::CutCredit { layout: Some(s.project.layouts.get(*li)?.name.clone()), ..c.clone() })
-        })
+        .map(|(li, c)| rustgis_render::layout::CutCredit { layout: s.project.layouts.get(*li).map(|l| l.name.clone()), ..c.clone() })
         .collect();
     if let Some(note) = rustgis_render::layout::credit_notice(&found) {
         s.warn(format!("The report: {note}"));

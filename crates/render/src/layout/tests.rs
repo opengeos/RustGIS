@@ -6454,6 +6454,23 @@ fn a_frame_says_when_its_attribution_is_cut_off() {
     assert!(!credit_is_cut((227.0, 227.0), &one, Some(&down)));
 }
 
+/// A label over the rows of a shape that hold the credit leaves the credit over it, not cut off:
+/// only a shape with no row as long as the credit cuts it (#3474).
+#[test]
+fn a_label_over_the_rows_that_hold_the_credit_isnt_a_cut() {
+    let one = vec!["© OpenStreetMap contributors".to_string()];
+    let tw = crate::attribution_text(&one).unwrap().1;
+    // A circle just wide enough for the credit across its middle rows only.
+    let side = (tw + 12.0).ceil();
+    let band = [(Edge::Bottom, [0.0, side * 0.3, side, side * 0.7])];
+    let (_, cut) = attribution_in_shape((side, side), tw, &FrameShape::Circle, &band);
+    assert!(!cut, "the middle rows hold it, under the label");
+    let (_, cut) = attribution_in_shape((side, side), tw, &FrameShape::Circle, &[]);
+    assert!(!cut);
+    let (_, cut) = attribution_in_shape((tw - 10.0, tw - 10.0), tw, &FrameShape::Circle, &band);
+    assert!(cut, "no row holds it");
+}
+
 /// A credit that fits the frame within its right margin is drawn whole, nudged into the margin,
 /// where it was cut by the margin's width (#3474); one wider than the frame is centred on it.
 #[test]

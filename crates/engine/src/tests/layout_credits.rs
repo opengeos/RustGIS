@@ -109,12 +109,10 @@ fn a_report_names_the_layout_whose_frame_cuts_its_credit() {
     let id = frame(&mut s, 10.0, 20.0);
     s.run("report.new", &json!({"layer": "Countries", "name": "R"})).unwrap();
     s.run("report.existingTemplate", &json!({"report": "R", "layout": "Credits", "end": true})).unwrap();
-    // A PNG is the report's first page, which is not this layout's (it follows the report's own).
-    for ext in ["pdf"] {
-        let mark = s.notice_mark();
-        s.run("report.export", &json!({"report": "R", "path": dir.0.join(format!("r.{ext}")), "dpi": 36})).unwrap();
-        let said: Vec<_> = s.notices_since(mark).iter().map(|n| n.text.clone()).filter(|t| t.contains("tile credits")).collect();
-        let name = &s.project.layouts.last().unwrap().element(id as u32).unwrap().name;
-        assert_eq!(said, [format!("The report: Map frame \"{name}\" ({id}) in \"Credits\": {ADVICE}")], "{ext}");
-    }
+    // A PDF: a PNG is the report's first page, which is not this layout's (it follows the report's own).
+    let mark = s.notice_mark();
+    s.run("report.export", &json!({"report": "R", "path": dir.0.join("r.pdf"), "dpi": 36})).unwrap();
+    let said: Vec<_> = s.notices_since(mark).iter().map(|n| n.text.clone()).filter(|t| t.contains("tile credits")).collect();
+    let name = &s.project.layouts.last().unwrap().element(id as u32).unwrap().name;
+    assert_eq!(said, [format!("The report: Map frame \"{name}\" ({id}) in \"Credits\": {ADVICE}")]);
 }
