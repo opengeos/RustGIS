@@ -912,8 +912,8 @@ impl RasterLayer {
                     self.style = look.unwrap_or_else(|| RasterStyle::default_for(&raster));
                 } else {
                     self.style.repair(&raster);
-                    self.say_stored_values(&raster);
                 }
+                self.say_stored_values(&raster);
                 self.data = Some(raster);
                 self.error = None;
                 self.failed_at = None;
@@ -3487,6 +3487,20 @@ mod tests {
         let mut rl = RasterLayer::in_place(r, "test://look-first.tif").with_look(AddressLook { bands: vec![9], range: None });
         assert_eq!(rl.lost_unsaid().len(), 2);
         assert!(rl.lost_unsaid().is_empty());
+    }
+
+    /// A layer saved before its pixels arrived takes its address's range when they do, which may
+    /// be of the inverted values: said (#2761).
+    #[test]
+    fn an_address_range_saved_before_its_pixels_is_said() {
+        let mut r = dem();
+        r.white_is_zero = true;
+        let mut rl = RasterLayer::from_path(dem(), "scene.tif");
+        (rl.restyle, rl.look) = (true, Some(AddressLook { bands: Vec::new(), range: Some((1.0, 2.0)) }));
+        (rl.values_checked, rl.data) = (false, None);
+        rl.land(Ok(Arc::new(r)));
+        assert!(matches!(rl.style.stretch, Stretch::Custom { .. }));
+        assert!(rl.lost_unsaid().iter().any(|n| format!("{n:?}").contains("0 is white")));
     }
 
     /// A layer opened with its file missing is checked when the file is found: its style's values are

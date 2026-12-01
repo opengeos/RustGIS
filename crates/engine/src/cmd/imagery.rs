@@ -2654,7 +2654,8 @@ pub(crate) fn mosaic_rasters_work(s: &Session, p: &Value) -> Result<super::workf
 fn other_way_round(a: &Raster, b: &Raster) -> String {
     let (white, black) = if a.white_is_zero { (a, b) } else { (b, a) };
     format!(
-        "{}'s values take 0 as white and {}'s as black, so one mosaic can't hold both: invert one first (Raster Calculator, such as 255 - the raster)",
+        "{}'s values take 0 as white and {}'s as black, so one mosaic can't hold both: invert one first, \
+         taking its values from the most they can be in Raster Calculator (255 - the raster for 8-bit values, 65535 - the raster for 16-bit)",
         white.name, black.name
     )
 }
@@ -3312,6 +3313,9 @@ pub(crate) fn mosaic_work(s: &Session, p: &Value) -> Result<super::workflows::Wo
         extra["messages"] = json!(messages);
     }
     Ok(Box::new(move || {
+        if let Some(other) = imgs.first().and_then(|a| imgs.iter().find(|b| b.white_is_zero != a.white_is_zero).map(|b| (a, b))) {
+            return Err(other_way_round(other.0, other.1));
+        }
         let refs: Vec<&Raster> = imgs.iter().map(|r| &**r).collect();
         let mut bands = rasterops::mosaic(&refs, &e, cell, (cols, rows), nb, w.method == "mean", crs)?;
         // Colour only when every image is colour. A mosaic of 8-bit images stays 8-bit (means
@@ -3322,9 +3326,6 @@ pub(crate) fn mosaic_work(s: &Session, p: &Value) -> Result<super::workflows::Wo
             return Err("RGBA images cannot share a mosaic's fourth band with data bands: use images with matching band roles".into());
         }
         let color = if matches!(nb, 3 | 4) && all_rgb { ColorHint::Rgb { alpha: nb == 4 && all_alpha } } else { ColorHint::Gray };
-        if let Some(other) = imgs.first().and_then(|a| imgs.iter().find(|b| b.white_is_zero != a.white_is_zero).map(|b| (a, b))) {
-            return Err(other_way_round(other.0, other.1));
-        }
         let all_u8 = imgs.iter().all(|r| r.data_type == "UInt8");
         let dt = if matches!(color, ColorHint::Rgb { .. }) && all_u8 { "UInt8" } else { "Float32" };
         if dt == "UInt8" {
