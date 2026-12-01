@@ -3,11 +3,12 @@
 //! its labels text, its pictures pictures (read by the engine, from the file each names), its
 //! rectangles and ellipses those shapes, and its lines and polygons straight lines along their
 //! edges. Items are drawn in QGIS's order (its `zValue`), placed where QGIS draws them on their
-//! page in millimetres, a turned label turned about its centre as QGIS turns it.
+//! page in millimetres, a turned label turned about its centre as QGIS turns it. Its scale bars,
+//! north arrows and map overviews show their map's frame ([`surround`], piece 12b).
 //!
-//! What a RustGIS layout has no place for is noted, counted over all the layouts: scale bars,
-//! legends, north arrows, tables, HTML and the other item kinds, map grids and overviews, the
-//! atlas, groups, blending, and settings set by expressions. A QGIS 2 composer isn't read.
+//! What a RustGIS layout has no place for is noted, counted over all the layouts: legends,
+//! tables, HTML and the other item kinds, map grids, the atlas, groups, blending, and settings set
+//! by expressions. A QGIS 2 composer isn't read.
 
 use roxmltree::Node;
 
@@ -160,6 +161,8 @@ pub(super) struct Tally {
     /// Overviews past what a frame outlines, and scale bars' text bold, italic, underlined,
     /// buffered or shadowed.
     overviews_past: usize,
+    /// Overviews of a map another overview of the same item already outlines, kept once.
+    overviews_twice: usize,
     bar_text_styles: usize,
     linked: Vec<surround::Linked>,
     /// Scale bars and north arrows whose map isn't on their page, left out; overviews of a map
@@ -1288,6 +1291,7 @@ impl Tally {
             (self.unlinked, "scale bars and north arrows whose map isn't on their page, or is left out"),
             (self.overviews_unlinked, "map overviews of their own map, or of a map not on their page or left out"),
             (self.overviews_off, "map overviews and grids switched off"),
+            (self.overviews_twice, "map overviews of a map their map item already outlines (kept once)"),
             (self.overviews_past, &format!("map overviews past the {} a frame outlines", crate::layout::MAX_EXTENT_INDICATORS)),
             (self.bar_subdivisions, "scale bars' subdivisions"),
             (self.tables, "attribute tables"),
@@ -1465,4 +1469,10 @@ fn unit_mm(unit: &str, dpi: f64) -> Option<f64> {
         "px" => 25.4 / dpi,
         _ => return None,
     })
+}
+
+/// The width an overview's hairline outline is drawn at, for tests.
+#[cfg(test)]
+pub(super) fn surround_hairline() -> f64 {
+    surround::HAIRLINE_PT
 }

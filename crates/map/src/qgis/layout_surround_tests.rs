@@ -475,5 +475,44 @@ fn linked_surrounds_say_their_placement_and_a_hairline_overview_is_drawn() {
     assert!(said(&report, "items left out of exports, kept hidden (1)"), "{:?}", report.notes);
     let shown: Vec<ExtentIndicator> = p.layouts[0].layout.elements.iter().flat_map(|e| e.kind.extent_indicators()).collect();
     assert_eq!(shown.len(), 1);
-    assert!(shown[0].width > 0.0 && shown[0].color == Rgba::rgb(0, 0, 200));
+    assert_eq!((shown[0].width, shown[0].color), (super::layout::surround_hairline(), Rgba::rgb(0, 0, 200)));
+}
+
+/// A scale bar whose dark divisions' fill is switched off draws in its text's colour, said; its
+/// light divisions switched off are transparent.
+#[test]
+fn a_scale_bars_fill_switched_off_is_said() {
+    let fill = |tag: &str, style: &str| {
+        format!(
+            r#"<{tag}><symbol type="fill" name=""><layer class="SimpleFill"><Option type="Map"><Option name="color" type="QString" value="0,0,0,255"/><Option name="style" type="QString" value="{style}"/></Option></layer></symbol></{tag}>"#
+        )
+    };
+    let children = fill("fillSymbol1", "no") + &fill("fillSymbol2", "no");
+    let text = bar("{m}", r#"style="Single Box" segmentSizeMode="1""#, &children)
+        .replace(r#"textColor="0,0,0,255""#, r#"textColor="20,40,60,255""#);
+    let mut report = Report::default();
+    let p = read(&layout(PAGE, &(map("{m}", 10.0, 0, "") + &text)), &mut report);
+    assert!(
+        matches!(bars(&p.layouts[0].layout)[0].kind, ElementKind::ScaleBar { color, fill, .. } if color == Rgba::rgb(20, 40, 60) && fill.a() == 0)
+    );
+    assert!(said(&report, "scale bars whose lines, labels and dark divisions differ in colour, drawn in one (1)"), "{:?}", report.notes);
+}
+
+/// A map item's overviews past what a frame outlines are said as past it, and not held; a second
+/// overview of the same map is kept once, said.
+#[test]
+fn overviews_past_a_frames_are_said() {
+    let targets: String = (0..18).map(|i| map(&format!("{{t{i}}}"), 10.0, 1, "")).collect();
+    let mut overviews: String = (0..18).map(|i| format!(r#"<ComposerMapOverview show="1" frameMap="{{t{i}}}"/>"#)).collect();
+    overviews.push_str(r#"<ComposerMapOverview show="1" frameMap="{t0}"/>"#);
+    let items = format!("{targets}{}", map("{ov}", 115.0, 0, &overviews));
+    let mut report = Report::default();
+    let p = read(&layout(PAGE, &items), &mut report);
+    let mut shown: Vec<u32> = p.layouts[0].layout.elements.iter().flat_map(|e| e.kind.extent_indicators()).map(|i| i.of).collect();
+    assert_eq!(shown.len(), 16);
+    shown.sort_unstable();
+    shown.dedup();
+    assert_eq!(shown.len(), 16, "each frame outlined once");
+    assert!(said(&report, "map overviews past the 16 a frame outlines (2)"), "{:?}", report.notes);
+    assert!(said(&report, "map overviews of a map their map item already outlines (kept once) (1)"), "{:?}", report.notes);
 }

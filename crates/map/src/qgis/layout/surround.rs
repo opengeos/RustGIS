@@ -8,6 +8,10 @@ use crate::layout::{
 };
 use crate::layout::{ScaleBarFit, ScaleBarStyle, ScaleLabelPosition, ScaleUnits};
 
+/// The width (points) an overview's hairline outline (QGIS's outline of no width, a pixel on
+/// screen) is drawn at: a pixel at 96 dpi, as a layout point is.
+pub(super) const HAIRLINE_PT: f64 = 1.0;
+
 /// What an element links to its map item as.
 pub(super) enum Link {
     /// A scale bar or a north arrow: its `frame`.
@@ -155,6 +159,8 @@ pub(super) fn link(layouts: &mut [ProjectLayout], tally: &mut Tally) {
 /// no outline, its fill's colour opaque.
 pub(super) fn overviews(item: Node, page: usize, element: u32, tally: &mut Tally) {
     let own = item.attribute("uuid").map(str::trim).unwrap_or_default();
+    // The maps its overviews outline: one outlined twice is kept once, as a layout keeps it.
+    let mut kept: Vec<String> = Vec::new();
     for o in item.children().filter(|c| c.has_tag_name("ComposerMapOverview")) {
         // Switched off, QGIS draws it not; said, as an indicator can't be kept switched off.
         if o.attribute("show") == Some("0") {
@@ -169,14 +175,14 @@ pub(super) fn overviews(item: Node, page: usize, element: u32, tally: &mut Tally
         }
         let mut counts = Counts::default();
         let (fill, outline, width, dash) = fill_of(o, &|c| c, &mut counts.notes);
-        // An outline of no width is QGIS's hairline: RustGIS's thinnest indicator's width.
+        // An outline of no width is QGIS's hairline, drawn a pixel wide.
         let drawn_outline = outline.a() > 0;
         // Neither fill nor outline: QGIS draws nothing of it, nor does RustGIS.
         if !drawn_outline && fill.a() == 0 {
             continue;
         }
         let (color, width) =
-            if drawn_outline { (outline, if width > 0.0 { width } else { 1.0 }) } else { (fill.with_alpha(255), INDICATOR_WIDTH) };
+            if drawn_outline { (outline, if width > 0.0 { width } else { HAIRLINE_PT }) } else { (fill.with_alpha(255), INDICATOR_WIDTH) };
         counts.overview_fills += usize::from(fill.a() > 0);
         counts.overview_ways += usize::from(
             o.attribute("inverted") == Some("1")
@@ -184,6 +190,16 @@ pub(super) fn overviews(item: Node, page: usize, element: u32, tally: &mut Tally
                 || num(o, "blendMode").is_some_and(|b| b != 0.0)
                 || dash.is_some(),
         );
+        if kept.contains(&map) {
+            tally.overviews_twice += 1;
+            continue;
+        }
+        // A frame outlines no more than a layout keeps: those past it said, and not held.
+        if kept.len() >= MAX_EXTENT_INDICATORS {
+            tally.overviews_past += 1;
+            continue;
+        }
+        kept.push(map.clone());
         tally.linked.push(Linked { page, element, map, link: Link::Overview { color, width }, counts });
     }
 }
@@ -291,10 +307,13 @@ pub(super) fn scale_bar_item(
         symbol_color(item, "fillSymbol2").or_else(|| child(item, "fillColor2").and_then(rgba_of)).unwrap_or(Rgba::rgb(255, 255, 255));
     // RustGIS draws a bar's lines, dark divisions and labels in one colour: its dark divisions'
     // (a line's lines'); another in QGIS's is drawn in it, said.
-    let color = if line { stroke } else { dark };
+    let drawn = if line { stroke } else { dark };
+    // Switched off (transparent), RustGIS would draw the bar's labels so too: its text's colour,
+    // said with the colours below.
+    let color = if drawn.a() == 0 { text_color } else { drawn };
     // Its ticks' (a line's divisions' and subdivisions') colours too.
     let ticks = ["divisionLineSymbol", "subdivisionLineSymbol"].iter().filter_map(|t| symbol_color(item, t)).any(|c| line && c != color);
-    counts.bar_colors += usize::from(text_color != color || (!line && stroke != color) || ticks);
+    counts.bar_colors += usize::from(drawn.a() == 0 || text_color != color || (!line && stroke != color) || ticks);
     let (units, abbr) = match item.attribute("unitType").map(str::trim).unwrap_or("meters") {
         "meters" | "m" => (ScaleUnits::Meters, Some("m")),
         "km" | "kilometers" => (ScaleUnits::Kilometers, Some("km")),
@@ -409,6 +428,8 @@ fn symbol_color(item: Node, tag: &str) -> Option<Rgba> {
     let layer = symbol.descendants().find(|d| d.has_tag_name("layer"))?;
     let props = super::super::props(layer);
     let c = super::super::prop(&props, "color").or_else(|| super::super::prop(&props, "line_color")).and_then(color)?;
-    let alpha = num(symbol, "alpha").unwrap_or(1.0).clamp(0.0, 1.0);
+    // A fill or line switched off (`style`, `line_style` "no") draws nothing: transparent.
+    let off = |k: &str| super::super::prop(&props, k).is_some_and(|v| v.trim() == "no");
+    let alpha = if off("style") || off("line_style") { 0.0 } else { num(symbol, "alpha").unwrap_or(1.0).clamp(0.0, 1.0) };
     Some(c.with_alpha((f64::from(c.a()) * alpha).round() as u8))
 }
