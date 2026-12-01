@@ -33226,7 +33226,9 @@ fn raster_export_paths_report_band_class_and_credit_changes() {
         let mark = s.notice_mark();
         let out = s.run("raster.mosaic", &json!({"inputs": ["Metadata", second], "name": "rights"})).unwrap();
         assert_eq!(out_raster(&s, &out).copyright.as_deref(), Some("© Owner"));
-        assert_eq!(s.notices_since(mark).iter().any(|n| n.text.contains("copyright differs")), changed, "{:?}", s.notices_since(mark));
+        let credits: Vec<_> = s.notices_since(mark).iter().filter(|n| n.text.contains("copyright differs")).collect();
+        assert_eq!(credits.len(), usize::from(changed));
+        assert!(credits.iter().all(|n| n.loss == Some(rustgis_data::loss::LossCode::DroppedCopyright)));
     }
     std::fs::remove_dir_all(dir).unwrap();
 }

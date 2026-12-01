@@ -28,7 +28,7 @@ A map service offered legend pictures that RustGIS does not show, so they were l
 
 A polygon ring was left out. Rings that could not be read, or that have no area, are skipped, and a format with no holes keeps only the outer edge of each polygon.
 
-**Where you see it:** reading GeoRSS, GML or MapInfo data, or feature service answers in PBF; exporting polygons to GPX (their holes are left out).
+**Where you see it:** reading GeoRSS, GML, DXF or MapInfo data, or feature service answers in PBF; exporting polygons to GPX (their holes are left out).
 
 **What to do:** Correct the unreadable polygon ring in the source, or write to a format that holds holes, such as GeoPackage.
 
@@ -47,6 +47,22 @@ A date-time was written to a date field, which keeps only the day, so the time o
 **Where you see it:** Calculate Field; editing or pasting table values into a date field; the Update tool.
 
 **What to do:** Write to a date-time field to keep the time of day.
+
+### `dropped.column` { #dropped.column }
+
+A column was left out because its type cannot be held, such as binary values or an additional geometry column.
+
+**Where you see it:** reading FileGDB, GeoPackage, FlatGeobuf or GeoParquet data, or a SQL Server geodatabase table.
+
+**What to do:** Keep the source file; convert the needed columns to supported types or read them with a tool that supports their types.
+
+### `dropped.copyright` { #dropped.copyright }
+
+An input raster's copyright differs from the first input's and was not kept in the mosaic.
+
+**Where you see it:** Mosaic Rasters.
+
+**What to do:** Keep the source credits and include the required attribution when sharing the mosaic.
 
 ### `dropped.value` { #dropped.value }
 
@@ -68,7 +84,7 @@ A calculation gave no result for some rows, so the field was left empty there. T
 
 Z (height) or M (measure) values were not kept. RustGIS keeps x and y only.
 
-**Where you see it:** reading KML, CSV or WKT, or a table read through DuckDB or GDAL; exporting a layer whose Z or M values were dropped when it was read.
+**Where you see it:** reading KML, CSV, WKT or DXF, or a table read through DuckDB or GDAL; exporting a layer whose Z or M values were dropped when it was read.
 
 **What to do:** Keep the source file where heights or measures matter: RustGIS keeps x and y only.
 
@@ -116,6 +132,14 @@ RustGIS read only part of the data because it is past a size limit.
 
 Changed means data is still there but was altered, such as cut short or rounded.
 
+### `changed.csv-guard` { #changed.csv-guard }
+
+CSV text was prefixed with an apostrophe to protect against spreadsheet formula execution.
+
+**Where you see it:** exporting CSV or WKT CSV. The CSV contains the prefix; RustGIS removes a recognized formula guard when reading the text back.
+
+**What to do:** Keep the protective prefix when opening CSV in a spreadsheet; use GeoPackage when exact text must be stored without a prefix.
+
 ### `changed.truncated` { #changed.truncated }
 
 A number lost its fractional part because the field holds whole numbers.
@@ -126,11 +150,11 @@ A number lost its fractional part because the field holds whole numbers.
 
 ### `changed.field-name` { #changed.field-name }
 
-A field name was changed to fit the format it was written to.
+A field name was changed to fit the format it was written to, or prefixed with an apostrophe for CSV spreadsheet protection.
 
-**Where you see it:** exporting to Shapefile or GeoPackage.
+**Where you see it:** exporting to Shapefile, GeoPackage, CSV or WKT CSV.
 
-**What to do:** Use field names the format holds: at most 10 bytes and unique ignoring case for a Shapefile, unique ignoring case for a GeoPackage.
+**What to do:** Use field names the format holds: at most 10 bytes and unique ignoring case for a Shapefile, unique ignoring case for a GeoPackage. For CSV, use names that do not need spreadsheet protection.
 
 ### `changed.cut` { #changed.cut }
 
@@ -210,7 +234,7 @@ data.
 
 The file does not say which coordinate system its coordinates are in, or says one RustGIS cannot use, so RustGIS read them as longitude and latitude (WGS 84).
 
-**Where you see it:** reading a Shapefile with an unusable .prj file, GeoPackage, GeoParquet, PostGIS or SQL Server data, Zarr stores and point-cloud files.
+**Where you see it:** XY Table To Point; reading a Shapefile with an unusable .prj file, GeoPackage, GeoParquet, PostGIS or SQL Server data, Zarr stores and point-cloud files.
 
 **What to do:** Give the coordinate system the coordinates are in ("crs" when adding the data, or Define Projection).
 

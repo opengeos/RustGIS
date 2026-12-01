@@ -424,6 +424,8 @@ struct PathLoss {
     missing_y: u64,
     invalid_z: u64,
     short_rings: u64,
+    missing_faces: u64,
+    unreadable_z: u64,
 }
 
 impl PathLoss {
@@ -433,6 +435,8 @@ impl PathLoss {
         self.missing_y = self.missing_y.saturating_add(other.missing_y);
         self.invalid_z = self.invalid_z.saturating_add(other.invalid_z);
         self.short_rings = self.short_rings.saturating_add(other.short_rings);
+        self.missing_faces = self.missing_faces.saturating_add(other.missing_faces);
+        self.unreadable_z = self.unreadable_z.saturating_add(other.unreadable_z);
     }
 }
 
@@ -658,6 +662,11 @@ fn plain_text(s: &str) -> String {
 /// Cancellation also stops the Option-based builders; the caller checks and propagates it.
 fn entity(kind: &'static str, g: &G, vertices: &[Record], loss: &mut PathLoss) -> Option<Shape> {
     let ocs = Xf::ocs(g.extrusion());
+    if !(kind == "POLYLINE" && g.i(70).unwrap_or(0) & (8 | 64) != 0) {
+        loss.unreadable_z +=
+            g.p.iter().filter(|(c, v)| (if kind == "INSERT" { *c == 30 } else { (30..=38).contains(c) }) && num(v).is_none()).count()
+                as u64;
+    }
     Some(match kind {
         "POINT" => Shape::Point(g.pt(10)?),
         "LINE" => Shape::line(vec![g.pt(10)?, g.pt(11)?]),
@@ -696,7 +705,7 @@ fn entity(kind: &'static str, g: &G, vertices: &[Record], loss: &mut PathLoss) -
         "POLYLINE" => {
             let flags = g.i(70).unwrap_or(0);
             if flags & 64 != 0 {
-                return polyface(vertices);
+                return polyface(vertices, loss);
             }
             if flags & 16 != 0 {
                 // A polygon mesh: its rows as lines would be clutter; left out.
@@ -829,7 +838,8 @@ fn entity(kind: &'static str, g: &G, vertices: &[Record], loss: &mut PathLoss) -
                         Some((20, y)) => num(y)?,
                         _ => return None,
                     };
-                    pts.push([x, y, 0.0]);
+                    let z = it.clone().nth(1).filter(|(c, _)| *c == 30).and_then(|(_, z)| num(z)).unwrap_or(0.0);
+                    pts.push([x, y, z]);
                 }
             }
             Shape::line(pts)
@@ -909,7 +919,8 @@ fn entity(kind: &'static str, g: &G, vertices: &[Record], loss: &mut PathLoss) -
                         Some((21, y)) => num(y)?,
                         _ => return None,
                     };
-                    pts.push([x, y, 0.0]);
+                    let z = it.clone().nth(1).filter(|(c, _)| *c == 31).and_then(|(_, z)| num(z)).unwrap_or(0.0);
+                    pts.push([x, y, z]);
                 }
             }
             if g.i(71).unwrap_or(0) & 2 != 0
@@ -969,22 +980,37 @@ fn measure(v: f64) -> String {
 }
 
 /// A polyface mesh's faces as polygons (its VERTEX records: positions, then faces by index).
-fn polyface(vertices: &[Record]) -> Option<Shape> {
+fn polyface(vertices: &[Record], loss: &mut PathLoss) -> Option<Shape> {
     let mut pos: Vec<P3> = Vec::new();
     let mut faces: Vec<Vec<P3>> = Vec::new();
-    for v in vertices.iter().take(MAX_VERTICES) {
+    for (index, v) in vertices.iter().take(MAX_VERTICES).enumerate() {
+        if index % 1024 == 0 {
+            crate::progress::check().ok()?;
+        }
         let g = G { p: &v.groups };
         let flags = g.i(70).unwrap_or(0);
         if flags & 64 != 0 {
+            loss.unreadable_z += g.p.iter().filter(|(c, v)| *c == 30 && num(v).is_none()).count() as u64;
             pos.push(g.pt(10)?);
         } else if flags & 128 != 0 {
-            let ring: Vec<P3> = [71, 72, 73, 74]
-                .iter()
-                .filter_map(|c| g.i(*c))
-                .filter(|i| *i != 0)
-                .filter_map(|i| usize::try_from(i.unsigned_abs()).ok())
-                .filter_map(|i| pos.get(i.checked_sub(1)?).copied())
-                .collect();
+            let mut ring = Vec::new();
+            let mut missing = false;
+            for c in [71, 72, 73, 74] {
+                if g.s(c).is_some() && g.i(c).is_none() {
+                    missing = true;
+                    continue;
+                }
+                let Some(i) = g.i(c).filter(|i| *i != 0) else { continue };
+                let point = usize::try_from(i.unsigned_abs()).ok().and_then(|i| pos.get(i.checked_sub(1)?));
+                match point {
+                    Some(p) => ring.push(*p),
+                    None => missing = true,
+                }
+            }
+            if missing {
+                loss.missing_faces += 1;
+                continue;
+            }
             if ring.len() >= 3 {
                 let mut r = ring;
                 if let Some(f) = r.first().copied() {
@@ -1155,11 +1181,18 @@ fn append(ring: &mut Vec<P3>, mut piece: Vec<P3>) {
     ring.extend(piece);
 }
 
+/// A block's placement and entities; an unreadable supplied base height is checked only if used.
+struct Block {
+    base: P3,
+    entities: Vec<Ent>,
+    invalid_z: bool,
+}
+
 /// A drawing's layers (name → colour, linetype) and blocks (name → base point and entities).
 struct Drawing {
     /// Lower-cased name → the name as written, colour, linetype.
     layers: HashMap<String, (String, i64, String)>,
-    blocks: HashMap<String, (P3, Vec<Ent>)>,
+    blocks: HashMap<String, Block>,
     entities: Vec<Ent>,
     /// The entities that can't be drawn, counted by where they would have been, so they are
     /// counted only where drawn: the model's and paper space's (`lost`), and each block's,
@@ -1188,7 +1221,7 @@ fn drawing(records: &[Record]) -> Result<Drawing> {
     let mut block_lost = LostCounts::new();
     let mut section = "";
     // The block being read: name, base point, entities.
-    let mut block: Option<(String, P3, Vec<Ent>)> = None;
+    let mut block: Option<(String, Block)> = None;
     let mut i = 0usize;
     while let Some(r) = records.get(i) {
         crate::progress::check()?;
@@ -1217,12 +1250,19 @@ fn drawing(records: &[Record]) -> Result<Drawing> {
                 if section == "BLOCKS" {
                     if r.kind == "BLOCK" {
                         let name = g.s(2).map(str::trim).unwrap_or("").to_string();
-                        block = Some((name, g.pt(10).unwrap_or([0.0; 3]), Vec::new()));
+                        block = Some((
+                            name,
+                            Block {
+                                base: g.pt(10).unwrap_or([0.0; 3]),
+                                entities: Vec::new(),
+                                invalid_z: g.s(30).is_some() && g.f(30).is_none(),
+                            },
+                        ));
                         block_lost = LostCounts::new();
                         continue;
                     }
                     if r.kind == "ENDBLK" {
-                        if let Some((name, base, ents)) = block.take()
+                        if let Some((name, body)) = block.take()
                             && !name.is_empty()
                         {
                             // A block defined again replaces the earlier one, and what it couldn't
@@ -1233,7 +1273,7 @@ fn drawing(records: &[Record]) -> Result<Drawing> {
                             } else {
                                 d.block_lost.insert(key.clone(), std::mem::take(&mut block_lost));
                             }
-                            d.blocks.insert(key, (base, ents));
+                            d.blocks.insert(key, body);
                         }
                         continue;
                     }
@@ -1304,7 +1344,7 @@ fn drawing(records: &[Record]) -> Result<Drawing> {
                     loss,
                 };
                 match &mut block {
-                    Some((_, _, ents)) if section == "BLOCKS" => ents.push(e),
+                    Some((_, body)) if section == "BLOCKS" => body.entities.push(e),
                     _ if section == "ENTITIES" => d.entities.push(e),
                     _ => {}
                 }
@@ -1323,6 +1363,8 @@ struct Inherit<'a> {
     color: Option<i64>,
     linetype: Option<&'a str>,
     block: Option<&'a str>,
+    /// An unreadable base/insertion height on the path; ignored for unselected or undrawn content.
+    invalid_z: bool,
     paper: bool,
 }
 
@@ -1489,13 +1531,14 @@ fn emit(
                 out.cut += 1;
                 continue;
             }
-            let Some((base, inner)) = d.blocks.get(&key) else {
+            let Some(Block { base, entities: inner, invalid_z }) = d.blocks.get(&key) else {
                 // A dimension without its block: the lines and text it describes.
                 if !ins.fallback.is_empty() {
                     let drawn: Vec<Ent> = ins
                         .fallback
                         .iter()
-                        .map(|s| Ent {
+                        .enumerate()
+                        .map(|(i, s)| Ent {
                             kind: e.kind,
                             layer: e.layer.clone(),
                             layer_key: e.layer_key.clone(),
@@ -1506,7 +1549,7 @@ fn emit(
                             rotation: None,
                             paper: e.paper,
                             shape: s.clone(),
-                            loss: PathLoss::default(),
+                            loss: if i == 0 { e.loss } else { PathLoss::default() },
                         })
                         .collect();
                     emit(d, &drawn, None, xf, from, depth + 1, stack, opts, out)?;
@@ -1540,6 +1583,7 @@ fn emit(
                         color: Some(color),
                         linetype: linetype().or(from.linetype),
                         block: Some(ins.block.as_str()),
+                        invalid_z: from.invalid_z || *invalid_z || (e.kind == "INSERT" && e.loss.unreadable_z > 0),
                         paper: from.paper || e.paper,
                     };
                     let lost = stack.last().and_then(|k| d.block_lost.get(k));
@@ -1576,6 +1620,11 @@ fn emit(
         let preserves_z = xf.0[2][0] == 0.0 && xf.0[2][1] == 0.0;
         let tr = |ps: &[P3]| -> Vec<P3> { ps.iter().map(|p| xf.apply(*p)).collect() };
         let mut loss = e.loss;
+        if from.invalid_z {
+            return Err(DataError::Format(
+                "a placed block has an unreadable supplied Z value; correct its base or insertion height before importing".into(),
+            ));
+        }
         let (geometry, first, target, varying_z) = match &e.shape {
             Shape::Point(p) => {
                 let p = xf.apply(*p);
@@ -1701,7 +1750,7 @@ pub fn read(file_name: &str, bytes: &[u8], opts: &Options) -> Result<Vec<(Datase
         unread: BTreeMap::new(),
         bad: 0,
     };
-    let none = Inherit { layer: None, layer_key: None, color: None, linetype: None, block: None, paper: false };
+    let none = Inherit { layer: None, layer_key: None, color: None, linetype: None, block: None, invalid_z: false, paper: false };
     emit(&d, &d.entities, Some(&d.lost), &Xf::ID, none, 0, &mut Vec::new(), opts, &mut out)?;
 
     let mut report = ReadReport::default();
@@ -1830,6 +1879,13 @@ pub fn read(file_name: &str, bytes: &[u8], opts: &Options) -> Result<Vec<(Datase
         use crate::loss::LossCode::{DroppedGeometry, DroppedOverLimit, DroppedRing};
         for (count, single, plural, reason, code) in [
             (
+                recovered.missing_faces,
+                "polyface face with a missing vertex was",
+                "polyface faces with missing vertices were",
+                "left out",
+                DroppedRing,
+            ),
+            (
                 recovered.capped,
                 "polyline path coordinate was",
                 "polyline path coordinates were",
@@ -1865,6 +1921,17 @@ pub fn read(file_name: &str, bytes: &[u8], opts: &Options) -> Result<Vec<(Datase
         report.messages.push(crate::loss::Note::loss(
             crate::loss::LossCode::DroppedZm,
             format!("{varying_count} {subject} lost varying Z coordinates; only the elevation attribute is kept"),
+        ));
+    }
+    // ZIP layer selection removes the first DroppedZm as the layer's own varying-Z note.
+    // Keep the drawing-wide unreadable-Z diagnostic after it, so picking another layer keeps it.
+    if recovered.unreadable_z > 0
+        && let Some((_, report)) = layers.first_mut()
+    {
+        let what = if recovered.unreadable_z == 1 { "value" } else { "values" };
+        report.messages.push(crate::loss::Note::loss(
+            crate::loss::LossCode::DroppedZm,
+            format!("{} unreadable supplied Z {what} could not be kept", recovered.unreadable_z),
         ));
     }
     if recovered.unreadable_vertices > 0
@@ -1920,7 +1987,7 @@ pub fn layers(file_name: &str, bytes: &[u8]) -> Result<Vec<String>> {
     for e in &d.entities {
         add(&e.layer, &e.layer_key);
     }
-    for (_, ents) in d.blocks.values() {
+    for Block { entities: ents, .. } in d.blocks.values() {
         for e in ents.iter().filter(|e| e.layer != "0") {
             add(&e.layer, &e.layer_key);
         }
@@ -2048,6 +2115,134 @@ mod tests {
                 assert_eq!(layers[0].1.messages.texts().collect::<Vec<_>>(), ["1 vertex without Y was left out of spline paths"]);
                 assert_eq!(layers[0].1.messages[0].loss, Some(crate::loss::LossCode::DroppedGeometry));
                 assert_eq!(layers[0].1.skipped, 0);
+            }
+        }
+    }
+
+    /// A missing face reference must not turn a four-vertex face into a different triangle.
+    #[test]
+    fn loss_coverage_polyface_missing_vertex() {
+        for bad in [false, true] {
+            let bytes = dxf(&[
+                (0, "SECTION"),
+                (2, "ENTITIES"),
+                (0, "POLYLINE"),
+                (70, "64"),
+                (0, "VERTEX"),
+                (70, "64"),
+                (10, "0"),
+                (20, "0"),
+                (0, "VERTEX"),
+                (70, "64"),
+                (10, "1"),
+                (20, "0"),
+                (0, "VERTEX"),
+                (70, "64"),
+                (10, "0"),
+                (20, "1"),
+                (0, "VERTEX"),
+                (70, "128"),
+                (71, "1"),
+                (72, "2"),
+                (73, "3"),
+                (0, "VERTEX"),
+                (70, "128"),
+                (71, "1"),
+                (72, "2"),
+                (73, "3"),
+                (74, if bad { "99" } else { "0" }),
+                (0, "SEQEND"),
+                (0, "ENDSEC"),
+                (0, "EOF"),
+            ]);
+            let layers = read("a.dxf", &bytes, &Options { crs: Some(Crs::LonLat), ..Options::default() }).unwrap();
+            let Some(Geometry::Polygon(polys)) = &layers[0].0.features[0].geometry else { panic!("polygon") };
+            assert_eq!(polys.iter().map(Vec::len).sum::<usize>(), if bad { 1 } else { 2 });
+            let notes: Vec<_> = layers[0].1.messages.iter().filter(|n| n.loss == Some(crate::loss::LossCode::DroppedRing)).collect();
+            assert_eq!(notes.len(), usize::from(bad));
+            if bad {
+                assert_eq!(notes[0].text, "1 polyface face with a missing vertex was left out");
+            }
+        }
+    }
+
+    /// A supplied unreadable height is distinct from an omitted optional height.
+    #[test]
+    fn loss_coverage_unreadable_entity_height() {
+        for z in [None, Some("0"), Some("bad")] {
+            let mut pairs = vec![(0, "SECTION"), (2, "ENTITIES"), (0, "LINE"), (10, "0"), (20, "0"), (11, "1"), (21, "1")];
+            if let Some(z) = z {
+                pairs.push((30, z));
+            }
+            pairs.extend([(0, "ENDSEC"), (0, "EOF")]);
+            let layers = read("a.dxf", &dxf(&pairs), &Options { crs: Some(Crs::LonLat), ..Options::default() }).unwrap();
+            assert_eq!(layers[0].0.features[0].geometry, Some(Geometry::Line(vec![vec![Coord::new(0., 0.), Coord::new(1., 1.)]])));
+            let notes: Vec<_> = layers[0].1.messages.iter().filter(|n| n.loss == Some(crate::loss::LossCode::DroppedZm)).collect();
+            assert_eq!(notes.len(), usize::from(z == Some("bad")));
+            if z == Some("bad") {
+                assert_eq!(notes[0].text, "1 unreadable supplied Z value could not be kept");
+            }
+        }
+    }
+
+    /// LEADER heights must reach the shared elevation/height-loss reporting, not become zero early.
+    #[test]
+    fn leader_and_mline_keep_supplied_height_for_reporting() {
+        for (kind, x, y, z) in [("LEADER", 10, 20, 30), ("MLINE", 11, 21, 31)] {
+            let bytes = dxf(&[
+                (0, "SECTION"),
+                (2, "ENTITIES"),
+                (0, kind),
+                (x, "0"),
+                (y, "0"),
+                (z, "5"),
+                (x, "1"),
+                (y, "1"),
+                (z, "5"),
+                (0, "ENDSEC"),
+                (0, "EOF"),
+            ]);
+            let layers = read("a.dxf", &bytes, &Options { crs: Some(Crs::LonLat), ..Options::default() }).unwrap();
+            assert_eq!(layers[0].0.value(0, 8), &Value::Float(5.0));
+            assert!(layers[0].1.messages.is_empty());
+        }
+    }
+
+    /// Only placements which actually draw a selected child validate their base/insertion height.
+    #[test]
+    fn malformed_block_heights_are_refused_only_when_used() {
+        for (base, insert) in [("bad", "0"), ("0", "bad")] {
+            let text = format!(
+                "0 SECTION 2 BLOCKS 0 BLOCK 2 b 10 0 20 0 30 {base} 0 LINE 8 0 10 0 20 0 11 1 21 1 0 ENDBLK 0 ENDSEC 0 SECTION 2 ENTITIES 0 POINT 8 safe 10 2 20 2 0 INSERT 8 placed 2 b 10 0 20 0 30 {insert} 0 ENDSEC 0 EOF"
+            );
+            let bytes = text.split_whitespace().collect::<Vec<_>>().join("\n") + "\n";
+            let opts = Options { crs: Some(Crs::LonLat), ..Options::default() };
+            assert!(read("a.dxf", bytes.as_bytes(), &opts).unwrap_err().to_string().contains("unreadable supplied Z value"));
+            assert!(layers("a.dxf", bytes.as_bytes()).is_ok());
+            assert!(read("a.dxf", bytes.as_bytes(), &Options { blocks: false, ..opts }).is_ok());
+            assert!(read("a.dxf", bytes.as_bytes(), &Options { layer: Some("safe"), ..opts }).is_ok());
+        }
+    }
+
+    /// A dimension uses its available block, so unused fallback heights must not refuse it.
+    #[test]
+    fn dimension_ignores_unused_fallback_heights() {
+        let text = "0 SECTION 2 BLOCKS 0 BLOCK 2 b 10 0 20 0 0 LINE 8 0 10 0 20 0 11 1 21 1 0 ENDBLK 0 ENDSEC 0 SECTION 2 ENTITIES 0 DIMENSION 2 b 10 0 20 0 11 1 21 1 31 bad 13 0 23 0 14 2 24 0 0 ENDSEC 0 EOF";
+        let bytes = text.split_whitespace().collect::<Vec<_>>().join("\n") + "\n";
+        let got = read("a.dxf", bytes.as_bytes(), &Options { crs: Some(Crs::LonLat), ..Options::default() }).unwrap();
+        assert_eq!(got[0].0.features.len(), 1);
+        assert!(got[0].1.messages.is_empty());
+        // Without the block, its three lines and text point share one source loss.
+        let fallback = bytes.replace("DIMENSION\n2\nb\n", "DIMENSION\n2\nmissing\n");
+        for bad in [false, true] {
+            let bytes = if bad { fallback.clone() } else { fallback.replace("31\nbad\n", "31\n0\n") };
+            let got = read("a.dxf", bytes.as_bytes(), &Options { crs: Some(Crs::LonLat), ..Options::default() }).unwrap();
+            assert_eq!(got.iter().map(|(ds, _)| ds.features.len()).sum::<usize>(), 4);
+            let notes: Vec<_> =
+                got.iter().flat_map(|(_, report)| report.messages.iter()).filter(|n| n.text.contains("unreadable supplied Z")).collect();
+            assert_eq!(notes.len(), usize::from(bad));
+            if bad {
+                assert_eq!(notes[0].text, "1 unreadable supplied Z value could not be kept");
             }
         }
     }

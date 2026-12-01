@@ -83,6 +83,18 @@ loss_codes! {
         "A date-time was written to a date field, which keeps only the day, so the time of day was lost.",
         "Write to a date-time field to keep the time of day.",
     ),
+    DroppedColumn => (
+        "dropped.column",
+        Dropped,
+        "A column was left out because its type cannot be held, such as binary values or an additional geometry column.",
+        "Keep the source file; convert the needed columns to supported types or read them with a tool that supports their types."
+    ),
+    DroppedCopyright => (
+        "dropped.copyright",
+        Dropped,
+        "An input raster's copyright differs from the first input's and was not kept in the mosaic.",
+        "Keep the source credits and include the required attribution when sharing the mosaic."
+    ),
     DroppedValue => (
         "dropped.value",
         Dropped,
@@ -131,6 +143,12 @@ loss_codes! {
         "RustGIS read only part of the data because it is past a size limit.",
         "Read less at once, such as by filtering or clipping the source first, or keep fewer fields (columns) in it."
     ),
+    ChangedCsvGuard => (
+        "changed.csv-guard",
+        Changed,
+        "CSV text was prefixed with an apostrophe to protect against spreadsheet formula execution.",
+        "Keep the protective prefix when opening CSV in a spreadsheet; use GeoPackage when exact text must be stored without a prefix."
+    ),
     ChangedTruncated => (
         "changed.truncated",
         Changed,
@@ -140,8 +158,8 @@ loss_codes! {
     ChangedFieldName => (
         "changed.field-name",
         Changed,
-        "A field name was changed to fit the format it was written to.",
-        "Use field names the format holds: at most 10 bytes and unique ignoring case for a Shapefile, unique ignoring case for a GeoPackage."
+        "A field name was changed to fit the format it was written to, or prefixed with an apostrophe for CSV spreadsheet protection.",
+        "Use field names the format holds: at most 10 bytes and unique ignoring case for a Shapefile, unique ignoring case for a GeoPackage. For CSV, use names that do not need spreadsheet protection."
     ),
     ChangedCut => (
         "changed.cut",
