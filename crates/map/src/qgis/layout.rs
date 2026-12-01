@@ -1017,6 +1017,11 @@ pub fn picture_named(file: &str) -> String {
     if !attachment && (file.contains("://") || host || file.get(..5).is_some_and(|p| p.eq_ignore_ascii_case("file:"))) {
         return "an address".to_string();
     }
+    // An attachment's address may hold a login (`user:pass@`) or a host before its name: one
+    // that holds `@` or a further `:` is not named.
+    if attachment && file.get(11..).is_some_and(|rest| rest.contains(['@', ':'])) {
+        return "an attachment".to_string();
+    }
     // Its name (the last part of its path), without a query or fragment (which may hold a key).
     let name = file.rsplit(['/', '\\', ':']).next().unwrap_or(file);
     let name = name.split(['?', '#']).next().unwrap_or_default();

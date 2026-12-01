@@ -14,7 +14,7 @@ use crate::{CmdResult, CommandSpec as C, Session};
 pub fn commands() -> Vec<C> {
     vec![
         C::new("project.importQgis", "Import QGIS Project", "Project › Import", import_project).roles(&[]).effects(crate::policy::Effects::NONE.with(crate::policy::Effect::Reserved).with(crate::policy::Effect::Files).with(crate::policy::Effect::Network)).params(
-            r#"{"path"?: "*.qgs|*.qgz", "text"?: "a .qgs file's text", "data"?: "a .qgs or .qgz file, base64", "dir"?: "the folder its relative paths start from (default: the file's)"} → the layers added and notes on what wasn't carried over"#,
+            r#"{"path"?: "*.qgs|*.qgz", "text"?: "a .qgs file's text", "data"?: "a .qgs or .qgz file, base64", "dir"?: "the folder its relative paths start from (default: the file's)"} → the map, the layers added, the print layouts added (`layouts`, when any) and notes on what wasn't carried over"#,
         ),
         C::new("style.importQgis", "Import QGIS Style", "Style › Styles", import_style).roles(&[]).effects(crate::policy::Effects::NONE.with(crate::policy::Effect::Files)).when(need_layer).params(
             r#"{"layer"?, "path"?: "*.qml", "text"?: "a .qml file's text", "data"?: "a .qml file, base64"} → notes on what wasn't carried over"#,
@@ -1304,7 +1304,11 @@ fn add_layouts(
     let view = (s.map().center_lonlat(), s.map().ground_res() * w);
     for read in read_layouts {
         rustgis_data::progress::check().map_err(|e| e.to_string())?;
-        if s.project.layouts.len() >= crate::project::MAX_LAYOUTS {
+        // At most what a project holds: counted against this project's layouts, or, on a copy
+        // of it, against the layouts made, since the project they land in is counted at landing
+        // (one deleted meanwhile leaves room).
+        let held = if number { s.project.layouts.len() } else { names.len() };
+        if held >= crate::project::MAX_LAYOUTS {
             too_many += 1;
             continue;
         }
@@ -2908,6 +2912,42 @@ mod tests {
             assert!(!said("someone"), "{:?}", report.notes);
             assert_eq!(said("x.png: "), !comes_in, "{:?}", report.notes);
         }
+    }
+
+    /// On a copy of a full project, the layouts are made anyway (bounded by what a project
+    /// holds): the project they land in is counted at landing.
+    #[test]
+    fn layouts_made_on_a_full_copy_wait_for_landing() {
+        let mut project = crate::Project::default();
+        for i in 0..crate::project::MAX_LAYOUTS {
+            project.layouts.push(rustgis_map::layout::Layout::new(format!("L{i}"), 210.0, 297.0));
+        }
+        let mut s = Session::new(project);
+        let mut read = qgis::Project::default();
+        for i in 0..crate::project::MAX_LAYOUTS + 1 {
+            read.layouts.push(qgis::ProjectLayout {
+                layout: rustgis_map::layout::Layout::new(format!("Q{i}"), 210.0, 297.0),
+                frames: Vec::new(),
+                pictures: Vec::new(),
+            });
+        }
+        let mut report = Report::default();
+        let names = add_layouts(&mut s, &mut read, None, &mut Pictures::default(), &mut report, false).unwrap();
+        assert_eq!(names.len(), crate::project::MAX_LAYOUTS);
+        let note = format!("its print layouts past the {} a project holds (1)", crate::project::MAX_LAYOUTS);
+        assert!(report.notes.iter().any(|n| n.text.contains(&note)), "{:?}", report.notes);
+        // In the project itself, those past what it holds are left out there.
+        let mut report = Report::default();
+        let mut again = qgis::Project::default();
+        again.layouts.push(qgis::ProjectLayout {
+            layout: rustgis_map::layout::Layout::new("R".to_string(), 210.0, 297.0),
+            frames: Vec::new(),
+            pictures: Vec::new(),
+        });
+        let mut s = Session::new(crate::Project::default());
+        s.project.layouts =
+            (0..crate::project::MAX_LAYOUTS).map(|i| rustgis_map::layout::Layout::new(format!("L{i}"), 210.0, 297.0)).collect();
+        assert!(add_layouts(&mut s, &mut again, None, &mut Pictures::default(), &mut report, true).unwrap().is_empty());
     }
 
     #[test]

@@ -492,6 +492,12 @@ fn oversized_items_and_unread_pictures_are_counted() {
     // A folder whose name holds a `?` or `#` is never named either.
     assert_eq!(layout::picture_named("/home/bob?x/logo.png"), "logo.png");
     assert_eq!(layout::picture_named(r"C:\Users\bob#1\logo.png?k=1"), "logo.png");
+    // An attachment's address with a login or a host is not named; one of its own name is.
+    for a in ["attachment://user:pw@example.invalid/p.png", "attachment:user@example.invalid"] {
+        let named = layout::picture_named(a);
+        assert!(!named.contains("pw") && !named.contains("example.invalid"), "{named}");
+    }
+    assert_eq!(layout::picture_named("attachment:///abc_logo.png"), "abc_logo.png");
 }
 
 /// Notes merged into a report past its cap count every occurrence in its closing note.
