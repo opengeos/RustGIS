@@ -700,7 +700,9 @@ fn obstacles_past_the_limit_are_left_out_and_said() {
     let said = approximations::take();
     OBSTACLE_LIMIT.with(|l| l.set(None));
     assert_eq!(made, 3);
-    assert!(said.iter().any(|t| t.contains("hospitals") && t.contains("7 points")), "{said:?}");
+    // Said once, with no count: a streamed layer's chunks and a tilted view's bands each leave some
+    // out, and a notice keeps only its first text.
+    assert!(said.iter().any(|t| t.starts_with("hospitals: some points in view aren't kept off by labels")), "{said:?}");
 }
 
 /// A layer's points far from the view aren't projected: its rows are skipped by their extent,
@@ -809,4 +811,19 @@ fn a_ground_obstacle_shown_larger_counts_no_more_than_the_limit() {
     let all = held(&gathered(&mut m, &view(), shown));
     assert_eq!(all.len(), 1, "{all:?}");
     assert!(all[0].r <= MAX_OBSTACLE_REACH + 0.01, "{}", all[0].r);
+}
+
+/// A streamed point layer with an obstacle weight and its labels off still reads only the features
+/// near the view: its markers count only where the drawing's cull has their point, which the read
+/// holds.
+#[test]
+fn an_obstacle_only_point_layer_still_reads_its_view_only() {
+    let mut m = Map::new("Map");
+    let id = obstacle(&mut m, Coord::new(0.0, 0.0), 5);
+    let layer = m.layer(id).unwrap();
+    assert!(draws_in_view_only(layer, true, false));
+    // With its labels on, labels reach in from beyond the view: all of it.
+    let mut labelled = layer.clone();
+    labelled.labels.enabled = true;
+    assert!(!draws_in_view_only(&labelled, true, false));
 }

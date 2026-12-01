@@ -2719,7 +2719,9 @@ fn covers_most(b: &Extent, layer: &Extent) -> bool {
 /// ([`FeatureSource::streams_chunks`](rustgis_data::source::FeatureSource::streams_chunks),
 /// Shapefiles) hold one kind of shape.
 fn draws_in_view_only(layer: &rustgis_map::Layer, labels_drawn: bool, shore: bool) -> bool {
-    let plain = !(labels_drawn && (layer.labels.enabled || layer.labels.obstacle_weight > 0))
+    // (A layer with only an obstacle weight reads its view alone: its plain markers, the ones this
+    // reads by, count as obstacles where the drawing's cull has their point.)
+    let plain = !(labels_drawn && layer.labels.enabled)
         && !shore
         && layer.aggregation.is_none()
         && layer.extrusion.is_none()
@@ -6321,7 +6323,7 @@ fn render_frame(
                 let reach_cull = ctx.cull.padded(0.0, near * map_per_px);
                 // The system is asked for the memory left only by a frame with that many obstacles.
                 let ask_from = obstacle_check_from();
-                let mut left_out = 0usize;
+                let mut left_out = false;
                 for (row, g) in geoms.iter().enumerate() {
                     let Some(g) = g else { continue };
                     let points = match g {
@@ -6356,12 +6358,12 @@ fn render_frame(
                         let limit =
                             if label_obstacles.len() < ask_from { usize::MAX } else { *obstacle_room.get_or_insert_with(obstacle_limit) };
                         if !obstacle_cells.add(&mut label_obstacles, o, limit) {
-                            left_out += 1;
+                            left_out = true;
                         }
                     }
                 }
-                if left_out > 0 {
-                    approximations::obstacles_left_out(&layer.name, left_out);
+                if left_out {
+                    approximations::obstacles_left_out(&layer.name);
                 }
             }
             // Each label class labels every feature its clause takes, as in ArcGIS Pro (#732), when

@@ -325,13 +325,14 @@ pub(crate) fn walls_left_plain(name: &str, n: usize) {
     );
 }
 
-/// What a frame kept of layer `name`'s points as obstacles for labels (#3526): `n` points in view
-/// were left out, as a frame holds only as many as memory allows.
-pub(crate) fn obstacles_left_out(name: &str, n: usize) {
+/// What a frame kept of layer `name`'s points as obstacles for labels (#3526): some points in view
+/// were left out, as a frame holds only as many as memory allows. No count: a streamed layer's
+/// chunks and a tilted view's bands each leave some out, and a notice keeps its first text.
+pub(crate) fn obstacles_left_out(name: &str) {
     note(
         format!("{name}\0obstacles"),
         format!(
-            "{name}: {n} points in view aren't kept off by labels, as a frame holds only as many obstacles as memory allows; zoom in or filter the layer"
+            "{name}: some points in view aren't kept off by labels, as a frame holds only as many obstacles as memory allows; zoom in or filter the layer"
         ),
     );
 }
