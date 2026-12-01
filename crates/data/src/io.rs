@@ -1089,7 +1089,7 @@ pub fn write_bytes_noted_within(
     }
     if crs == ds.coord_crs() {
         let (bytes, left_out) = projected_bytes_within(ds, &ext, crs, limit)?;
-        let notes = shapefile_export_values_notes(ds, &ext, name);
+        let notes = shapefile_export_values_notes(ds, &ext, name, crate::progress::check)?;
         return Ok((bytes, left_out, notes, ds.lonlat_extent()));
     }
     if limit.bounded() {
@@ -1109,7 +1109,7 @@ pub fn write_bytes_noted_within(
     let (bytes, left_out) = projected_bytes_within(&projected, &ext, crs, limit)?;
     let notes = unplaced_export_note(name, &ds.name, unplaced, crs)
         .into_iter()
-        .chain(shapefile_export_values_notes(&projected, &ext, name))
+        .chain(shapefile_export_values_notes(&projected, &ext, name, crate::progress::check)?)
         .collect();
     Ok((bytes, left_out, notes, lonlat_extent_placed(ds, crs, placed)))
 }
@@ -1506,7 +1506,8 @@ fn write_path_as(
     let notes = || {
         let mut notes: Vec<_> = unplaced_export_note(&target, &ds.name, unplaced, crs).into_iter().collect();
         if leaving_out {
-            notes.extend(shapefile_export_values_notes(ds, &ext, &target));
+            // The file is in place: Cancel can't take it back, nor its notices.
+            notes.extend(shapefile_export_values_notes(ds, &ext, &target, || Ok(())).unwrap_or_default());
         }
         notes
     };
@@ -5820,17 +5821,27 @@ struct DbfLosses {
 }
 
 /// Shapefile value losses are counted on the dataset the writer sees after any reprojection.
-fn shapefile_export_values_notes(ds: &Dataset, ext: &str, target: &str) -> Vec<crate::loss::Note> {
-    if matches!(ext, "shp" | "zip") { shapefile_values_notes(ds, target) } else { Vec::new() }
+fn shapefile_export_values_notes(ds: &Dataset, ext: &str, target: &str, check: fn() -> Result<()>) -> Result<Vec<crate::loss::Note>> {
+    if matches!(ext, "shp" | "zip") { shapefile_values_notes_checked(ds, target, check) } else { Ok(Vec::new()) }
 }
 
 /// Counts text cut to 254 bytes, non-null values left empty, and numbers rounded to the field's
 /// precision, in rows whose geometry is written. Each kind has one notice naming the affected
 /// source fields (first five, bounded and flattened); a clean dataset gives none.
 pub fn shapefile_values_notes(ds: &Dataset, target: &str) -> Vec<crate::loss::Note> {
-    let decimals = shapefile_decimals(ds, || Ok(())).unwrap_or_default();
+    // A check that never stops can't fail.
+    shapefile_values_notes_checked(ds, target, || Ok(())).unwrap_or_default()
+}
+
+/// [`shapefile_values_notes`], asking `check` before each row.
+fn shapefile_values_notes_checked(ds: &Dataset, target: &str, check: fn() -> Result<()>) -> Result<Vec<crate::loss::Note>> {
+    let decimals = shapefile_decimals(ds, check)?;
     let mut counts = vec![DbfLosses::default(); ds.fields.len()];
-    for row in ds.features.iter().filter(|f| shapefile_keeps(f.geometry.as_ref(), ds.geometry_type)) {
+    for row in &ds.features {
+        check()?;
+        if !shapefile_keeps(row.geometry.as_ref(), ds.geometry_type) {
+            continue;
+        }
         for (k, (field, value)) in ds.fields.iter().zip(&row.attrs).enumerate() {
             if value.is_null() {
                 continue;
@@ -5892,7 +5903,7 @@ pub fn shapefile_values_notes(ds: &Dataset, target: &str) -> Vec<crate::loss::No
             format!("{target}: {what} rounded to fit dBase field precision, in {fields}"),
         ));
     }
-    notes
+    Ok(notes)
 }
 
 /// The names of the `.dbf` columns a Shapefile written from `fields` has, in order
@@ -5943,8 +5954,8 @@ fn dbf_names(fields: &[Field]) -> Vec<String> {
 
 /// Decimal places for each field, using only rows the Shapefile writes. A Double gets as many
 /// as fit in 24 characters beside its largest whole part, up to 15. `check` runs before each row.
-/// The writer passes one that looks at Cancel; the notices are counted once the file is in place, and
-/// pass one that doesn't.
+/// The writer passes one that looks at Cancel, as do the notices of a file made in memory; those
+/// counted once the file is in place pass one that doesn't.
 fn shapefile_decimals(ds: &Dataset, check: fn() -> Result<()>) -> Result<Vec<usize>> {
     let mut decimals = vec![0; ds.fields.len()];
     let mut maxima: Vec<_> =
