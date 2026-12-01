@@ -541,7 +541,7 @@ pub(super) fn cases(fixture_dir: &std::path::Path) -> Vec<Case> {
         case("DXF: a polyface face with a missing vertex", "a.dxf",
             dxf(&["0 POLYLINE 70 64 0 VERTEX 70 64 10 0 20 0 0 VERTEX 70 64 10 1 20 0 0 VERTEX 70 64 10 0 20 1 0 VERTEX 70 128 71 1 72 2 73 3 0 VERTEX 70 128 71 1 72 2 73 3 74 0 0 SEQEND"]),
             dxf(&["0 POLYLINE 70 64 0 VERTEX 70 64 10 0 20 0 0 VERTEX 70 64 10 1 20 0 0 VERTEX 70 64 10 0 20 1 0 VERTEX 70 128 71 1 72 2 73 3 0 VERTEX 70 128 71 1 72 2 73 3 74 99 0 SEQEND"]),
-            Expect::Classified(LossCode::DroppedRing, "1 polyface face with a missing vertex was left out")),
+            Expect::Classified(LossCode::DroppedRing, "1 polyface face with missing or too few vertices was left out")),
     ]);
 
     out.extend([
