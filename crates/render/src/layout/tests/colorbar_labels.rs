@@ -6,7 +6,8 @@ const PT: f64 = 16.0;
 
 /// A colorbar of `scale` in a `w` by `h` element at one pixel per point of its own: the indices,
 /// low to high, of the labels it draws among all of its labels, how many it has, and how many
-/// spilled. Panics if two drawn labels stand closer than the plan's gap.
+/// spilled. Panics if two drawn labels stand closer than the plan's gap, or two of the bar's labels
+/// have the same text, which would not tell them apart.
 fn kept(scale: &ColorScale, ticks: usize, orientation: Orientation, reverse: bool, w: f32, h: f32) -> (Vec<usize>, usize, usize) {
     let bar = Bar { title: "", orientation, ticks, side: TickSide::End, reverse, comma: false, ink: INK, text_pt: PT, decimals: Some(2) };
     let plan = |w, h| colorbar_plan(Rect::from_xywh(0.0, 0.0, w, h).unwrap(), scale, &bar, 1.0);
@@ -14,6 +15,7 @@ fn kept(scale: &ColorScale, ticks: usize, orientation: Orientation, reverse: boo
     if reverse != (orientation == Orientation::Vertical) {
         all.reverse();
     }
+    assert_eq!(all.iter().collect::<std::collections::BTreeSet<_>>().len(), all.len(), "a repeated label: {all:?}");
     let drawn = plan(w, h);
     let px = label_px(PT, 1.0);
     let spans: Vec<(f32, f32)> = drawn
