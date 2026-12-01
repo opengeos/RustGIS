@@ -67003,6 +67003,19 @@ fn parquet_without_geometry_is_added_as_a_standalone_table() {
     assert_eq!(table.fields, fields);
     let rows: Vec<&Vec<Cell>> = table.features.iter().map(|f| &f.attrs).collect();
     assert_eq!(rows, ds.features.iter().map(|f| &f.attrs).collect::<Vec<_>>());
+    // Its file is kept, which a tool's output may not write over.
+    assert_eq!(table.source.as_deref(), Some(path.to_str().unwrap()));
+
+    // The desktop app reads the table ahead, on a thread of its own, and lands it as the command.
+    let mut app = Session::new(Project::default());
+    let p = json!({"path": path.display().to_string()});
+    let ahead = crate::cmd::reads::read_ahead(&mut app, "layer.addData", &p).unwrap();
+    assert!(ahead.reads(), "read ahead");
+    let read = ahead.run(&rustgis_analysis::control::Control::new()).unwrap();
+    let r = crate::cmd::reads::read_land(&mut app, read).unwrap();
+    let id = r["id"].as_u64().and_then(|i| u32::try_from(i).ok()).expect("a table id");
+    assert_eq!(app.project.table(id).expect("the table").dataset.features.len(), 4, "{r}");
+    assert!(app.read_ahead.is_none() && app.map().layers.is_empty(), "{r}");
 
     let mut points = Dataset::new("pts", GeometryType::Point, vec![Field::new("n", FieldType::Integer)]);
     points.features.push(Feature { id: 1, geometry: Some(Geometry::Point(rustgis_geom::Coord::new(1.0, 2.0))), attrs: vec![Cell::Int(7)] });

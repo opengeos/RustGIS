@@ -3,7 +3,7 @@
 //! limits of a GeoParquet's row groups.
 
 use super::{Budget, ColumnValues, FileReader, column_kind, err, field_type, max_decoded_bytes, read_values, whole_group};
-use crate::source::{Batch, FeatureSource, Request, SourceInfo, clamp_limit};
+use crate::source::{Batch, FeatureSource, MAX_READ_BYTES, Request, SourceInfo, clamp_limit};
 use crate::{DataError, Feature, Field, GeometryType, Result};
 use rustgis_geom::Extent;
 use std::collections::HashSet;
@@ -20,6 +20,8 @@ pub struct ParquetTable {
     reader: Arc<dyn FileReader>,
     /// Leaf column index of each field, in `info.fields` order.
     field_cols: Vec<usize>,
+    /// Most bytes the rows read may hold, across all row groups: [`MAX_READ_BYTES`], lowered by tests.
+    read_bytes: u64,
 }
 
 impl ParquetTable {
@@ -61,7 +63,7 @@ impl ParquetTable {
             &left_out,
             ["of a type RustGIS has no field for was left out", "of types RustGIS has no field for were left out"],
         );
-        ParquetTable { path: path.map(std::path::Path::to_path_buf), info, reader, field_cols }
+        ParquetTable { path: path.map(std::path::Path::to_path_buf), info, reader, field_cols, read_bytes: MAX_READ_BYTES }
     }
 }
 
@@ -71,6 +73,7 @@ impl FeatureSource for ParquetTable {
     }
 
     /// The first rows up to the request's limit, in the file's order; a read by place meets none.
+    /// A table whose rows would hold more than [`MAX_READ_BYTES`] is refused as it passes them.
     fn read(&self, req: &Request) -> Result<Batch> {
         if let Some(path) = &self.path {
             crate::provenance::path(path);
@@ -81,7 +84,7 @@ impl FeatureSource for ParquetTable {
         }
         let limit = clamp_limit(req.limit);
         let md = self.reader.metadata();
-        let mut base = 0u64;
+        let (mut base, mut held) = (0u64, 0u64);
         for g in 0..md.num_row_groups() {
             let rows = whole_group(g, md.row_group(g).num_rows(), super::MAX_GROUP_ROWS)?;
             batch.matched = batch.matched.saturating_add(rows as u64);
@@ -101,12 +104,48 @@ impl FeatureSource for ParquetTable {
                         .enumerate()
                         .map(|(field, col)| col.value(k, field, &mut batch.unread_dates, &mut batch.rounded_dates))
                         .collect();
-                    batch.features.push(Feature { id: base.saturating_add(k as u64 + 1), geometry: None, attrs });
+                    let feature = Feature { id: base.saturating_add(k as u64 + 1), geometry: None, attrs };
+                    held = held.saturating_add(crate::source::memory::feature_bytes(&feature) as u64);
+                    if held > self.read_bytes {
+                        return Err(DataError::Format(format!(
+                            "{}: the table holds more than the {} MiB read at once: add a file with fewer rows or columns",
+                            self.info.name,
+                            self.read_bytes >> 20
+                        )));
+                    }
+                    batch.features.push(feature);
                 }
             }
             base = base.saturating_add(rows as u64);
         }
         batch.complete = batch.features.len() as u64 == batch.matched;
         Ok(batch)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{Dataset, FieldType, Value};
+    use parquet::file::reader::SerializedFileReader;
+
+    /// A table whose rows hold more than the budget is refused, saying what to do; one within it is
+    /// read whole.
+    #[test]
+    fn a_table_past_the_read_budget_is_refused() {
+        let mut ds = Dataset::new("t", GeometryType::None, vec![Field::new("note", FieldType::Text)]);
+        for i in 0..100u64 {
+            ds.features.push(Feature { id: i + 1, geometry: None, attrs: vec![Value::Text("x".repeat(1000))] });
+        }
+        let bytes = bytes::Bytes::from(super::super::write(&ds).unwrap());
+        let open = |read_bytes| {
+            let reader = SerializedFileReader::new(bytes.clone()).unwrap();
+            ParquetTable { read_bytes, ..ParquetTable::new(Arc::new(reader), "t", None) }
+        };
+        let held: u64 = ds.features.iter().map(|f| crate::source::memory::feature_bytes(f) as u64).sum();
+        let read = open(held).read(&Request::all()).unwrap();
+        assert_eq!((read.features.len(), read.complete), (100, true));
+        let error = open(held - 1).read(&Request::all()).unwrap_err().to_string();
+        assert!(error.contains("t: the table holds more than") && error.contains("fewer rows or columns"), "{error}");
     }
 }

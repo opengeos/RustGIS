@@ -2109,6 +2109,13 @@ fn add_data(s: &mut Session, p: &Value) -> CmdResult {
         return add_layer_file(s, path);
     }
     if rustgis_data::source::is_source_name(path) {
+        // A Parquet file opened ahead in the desktop app, a table read whole there ([`in_place_ahead`]).
+        #[cfg(not(target_arch = "wasm32"))]
+        if is_parquet_name(path)
+            && let Some(Opened { source, whole, .. }) = take_opened(s, path, None)
+        {
+            return add_source_read(s, p, Origin::Path(path), Some(source.map_err(|e| format!("{path}: {e}"))?), whole, None);
+        }
         return add_source(s, p, Origin::Path(path), None);
     }
     // Only a possible city model is read whole; ordinary GeoJSON keeps its streaming path.
@@ -2624,7 +2631,8 @@ fn link_choice(path: &str, tables: &[String]) -> Option<Value> {
     Some(json!({"linked": linked, "copy": copy}))
 }
 
-/// A large Shapefile or GeoJSON file, read in place, as Add Data opens it ahead (#2446).
+/// A large Shapefile or GeoJSON file, read in place, or a Parquet file, as Add Data opens it ahead
+/// (#2446, #3539).
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) struct Opened {
     /// The size and modification time of the file and those beside it of its name (a
@@ -2660,6 +2668,13 @@ impl Opened {
         };
         Self { stamp, source, whole }
     }
+}
+
+/// Whether `path` names a Parquet file, which Add Data opens ahead ([`in_place_ahead`]).
+#[cfg(not(target_arch = "wasm32"))]
+fn is_parquet_name(path: &str) -> bool {
+    let lower = path.to_ascii_lowercase();
+    lower.ends_with(".parquet") || lower.ends_with(".geoparquet")
 }
 
 /// The size and modification time (where the file system keeps one) of `path` and of the files
@@ -2719,6 +2734,22 @@ fn in_place_ahead(p: &Value, path: &str) -> Option<super::reads::ReadWork> {
     let lower = path.to_ascii_lowercase();
     let name = Path::new(path).file_stem().and_then(|n| n.to_str()).unwrap_or("layer").to_string();
     let given = |k: &str| ps(p, k).is_some_and(|v| !v.trim().is_empty());
+    // A Parquet file: one with no geometry column is a standalone table, read whole here (#3539);
+    // a GeoParquet is only opened, and add_data reads it as before.
+    if is_parquet_name(path) {
+        let path = path.to_string();
+        return Some(super::reads::ahead(NAME, in_place_key(&path, None), move || {
+            let stamp = file_stamp(&path);
+            let source = rustgis_data::source::open_path(Path::new(&path), None);
+            let whole = match &source {
+                Ok(src) if src.info().format == rustgis_data::source::parquet::TABLE_FORMAT => {
+                    Some(rustgis_data::source::materialize(src.as_ref()))
+                }
+                _ => None,
+            };
+            Opened { stamp, source, whole }
+        }));
+    }
     if is_geojson(path)
         && !rustgis_data::cityjson::is_cityjson_name(path)
         // Match add_data's bounded city-model probe before opening GeoJSON in place.
@@ -3559,8 +3590,10 @@ fn add_source_read(
         let info = src.info().clone();
         // A Parquet file with no geometry column is a standalone table, read whole (#3539).
         if info.format == source::parquet::TABLE_FORMAT {
-            let read = whole.take().unwrap_or_else(|| source::materialize(src.as_ref())).map_err(err)?;
-            return add_read(s, p, read, zoom);
+            let (mut ds, report) = whole.take().unwrap_or_else(|| source::materialize(src.as_ref())).map_err(err)?;
+            // Kept, so a tool's output can't write over the file the table was read from.
+            ds.source = Some(label.clone());
+            return add_read(s, p, (ds, report), zoom);
         }
         // A point cloud is always read in place, so a project keeps its file's path, not millions
         // of points; its colours come from a sample of it.
