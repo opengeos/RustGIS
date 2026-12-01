@@ -712,9 +712,10 @@ fn command_uses_legend_one_row(id: &str, params: &Value) -> bool {
 /// Whether a project's saved text requires `layout-legend-one-row`, as one saved would: its
 /// layouts', its steps' and its notebooks'. Parsed only when the text names the key, either way it
 /// is written, may hide it ([`may_hide_a_key`]), or holds a step's base64 `data` ([`names_data`]).
+/// Read without repair, so asking reads nothing the text names.
 fn text_lays_a_legend_in_one_row(text: &str) -> bool {
     (["one_row", "oneRow"].iter().any(|key| text.contains(key)) || may_hide_a_key(text) || names_data(text))
-        && Project::from_json(text).is_ok_and(|p| p.required_capabilities().contains(&"layout-legend-one-row"))
+        && Project::from_peer_raw(text).is_ok_and(|p| p.required_capabilities().contains(&"layout-legend-one-row"))
 }
 
 /// Whether a layout element is a legend in one row.
@@ -2010,6 +2011,29 @@ mod tests {
     /// which an older release reads, doesn't place points as the WKT does: one in grads (NTF
     /// (Paris), EPSG:4807 as GDAL writes it) does; the fixture's, whose definition does, doesn't,
     /// so an older release still opens it.
+    /// The one-row check of a step that opens an inline project asks only what that project
+    /// needs: a raster it names, read in place from a server, is never asked for.
+    #[test]
+    fn the_one_row_check_of_an_inline_project_reads_nothing_it_names() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let scene = format!("http://{}/one-row/scene.tif", listener.local_addr().unwrap());
+        let mut s = crate::Session::new(Project::default());
+        s.map_mut().add_raster("Scene".to_string(), rustgis_map::raster::RasterLayer::unread_in_place(scene.clone()));
+        s.run("layout.new", &json!({"template": "map"})).unwrap();
+        let legend = s.project.layouts[0].elements.iter().find(|e| e.kind.code() == "legend").unwrap().id;
+        s.run("layout.update", &json!({"element": legend, "oneRow": true})).unwrap();
+        let (text, _) = s.project.saved_text(None).unwrap();
+        crate::render::rustgis_tiles::cache::allow_named(&scene);
+        s.wait_in_place_reads();
+        while listener.accept().is_ok() {}
+        assert!(command_uses_legend_one_row("project.openText", &json!({"text": text})));
+        for _ in 0..20 {
+            assert_eq!(listener.accept().map(|_| ()).unwrap_err().kind(), std::io::ErrorKind::WouldBlock, "the raster was read");
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+    }
+
     #[test]
     fn a_system_only_its_wkt_places_requires_crs_wkt() {
         let mut p = Project::from_json(include_str!("../../../schema/fixtures/crs_with_wkt.rgis")).unwrap();

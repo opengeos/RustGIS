@@ -662,7 +662,8 @@ Layouts open as tabs next to the maps; while one is open, its groups lead the Pu
     wider than its classes moves the next layer along. One row sets the columns, so `"columns"`
     above 1, `"columnBreaks"` and the fits that add columns are refused beside it, and checking it
     in Format takes them off in the same step. A row wider than the box closes up, as columns do;
-    **Shrink the text** (`"adjustSize"`) makes it smaller until it fits.
+    **Shrink the text** (`"adjustSize"`) makes the text smaller, down to 4 points, to fit it. Point
+    symbols keep their size, so a row can still be wider than the box, which is then said.
   - **Labels**: a legend can show a layer under a label instead of its name, so a layer named for
     a plugin or a script (`BrasilData: Setores censitários 2022 (MG)`, `setores_mg_2022_clip`)
     reads well on the page while it keeps its name everywhere else. Scripts give
