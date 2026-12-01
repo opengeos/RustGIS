@@ -336,7 +336,7 @@ fn command_sets_generalize(id: &str, params: &Value) -> bool {
 
 /// Whether saved JSON text holds a generalised Shaded Relief. Read only when the text names
 /// `generalize`, or could hide it: escapes, base64 `data` of a step, a notebook. A project is read
-/// as one and requires what it would saved, its steps' and notebooks' included (#3434 review).
+/// as one ([`inline_project_requires`]), its steps' and notebooks' included (#3434 review).
 fn text_generalizes(text: &str) -> bool {
     let hidden = ["generalize", "\\", "\"data\"", "\"notebooks\""].iter().any(|k| text.contains(k));
     let Some(v) = hidden.then(|| serde_json::from_str::<Value>(text).ok()).flatten() else { return false };
@@ -709,16 +709,16 @@ fn command_uses_legend_one_row(id: &str, params: &Value) -> bool {
     }
 }
 
-/// Whether a project's saved text requires `layout-legend-one-row`, as one saved would: its
-/// layouts', its steps' and its notebooks'. Parsed only when the text names the key, either way it
+/// Whether a project's saved text requires `layout-legend-one-row`: for its layouts, its steps
+/// or its notebooks. Parsed only when the text names the key, either way it
 /// is written, may hide it ([`may_hide_a_key`]), or holds a step's base64 `data` ([`names_data`]).
 fn text_lays_a_legend_in_one_row(text: &str) -> bool {
     (["one_row", "oneRow"].iter().any(|key| text.contains(key)) || may_hide_a_key(text) || names_data(text))
         && inline_project_requires(text, "layout-legend-one-row") == Some(true)
 }
 
-/// Whether a project given as text requires `capability`, as one saved would; `None` for text
-/// that isn't a project. Read without repair, so asking reads nothing the text names (#3530),
+/// Whether a project given as text requires `capability` for what it holds as written; `None`
+/// for text that isn't a project. Read without repair, so asking reads nothing the text names (#3530),
 /// and what loading it would cut still counts.
 fn inline_project_requires(text: &str, capability: &str) -> Option<bool> {
     Project::from_peer_raw(text).ok().map(|p| p.required_capabilities().contains(&capability))
@@ -794,8 +794,8 @@ fn command_numbers_extents(id: &str, params: &Value) -> bool {
     }
 }
 
-/// Whether a project's saved text requires `layout-extent-numbers`, as one saved would: its
-/// frames', its steps' and its notebooks'. Parsed only when the text names the key, either way it
+/// Whether a project's saved text requires `layout-extent-numbers`: for its frames, its steps
+/// or its notebooks. Parsed only when the text names the key, either way it
 /// is written, may hide it ([`may_hide_a_key`]), or holds a step's base64 `data` ([`names_data`]).
 fn text_numbers_extents(text: &str) -> bool {
     (["extent_numbers", "extentNumbers"].iter().any(|key| text.contains(key)) || may_hide_a_key(text) || names_data(text))
@@ -1312,12 +1312,11 @@ fn command_uses_north_arrow_font(id: &str, params: &Value) -> bool {
     }
 }
 
-/// Whether a project's saved text requires the font `capability`, as one saved would: its
-/// elements', its steps' and its notebooks'. Parsed only when the text may name a font, may
+/// Whether a project's saved text requires the font `capability`: for its elements, its steps
+/// or its notebooks. Parsed only when the text may name a font, may
 /// hide the key ([`may_hide_a_key`]) or holds a step's base64 `data` ([`names_data`]).
 fn text_gives_font(text: &str, capability: &str) -> bool {
-    (text.contains("font") || may_hide_a_key(text) || names_data(text))
-        && inline_project_requires(text, capability) == Some(true)
+    (text.contains("font") || may_hide_a_key(text) || names_data(text)) && inline_project_requires(text, capability) == Some(true)
 }
 
 fn scale_bars_with_font(e: &rustgis_map::layout::Element) -> bool {
@@ -2086,7 +2085,8 @@ mod tests {
                 let mut headerless: Value = serde_json::from_str(&saved).unwrap();
                 headerless.as_object_mut().unwrap().remove("requires");
                 let mut outer = serde_json::to_value(Project::default()).unwrap();
-                outer["tasks"] = json!([{"name": "Open", "steps": [{"title": "Open", "command": "project.openText", "params": {"text": saved}}]}]);
+                outer["tasks"] =
+                    json!([{"name": "Open", "steps": [{"title": "Open", "command": "project.openText", "params": {"text": saved}}]}]);
                 crate::render::rustgis_tiles::cache::allow_named(&scene);
                 crate::Session::new(project).wait_in_place_reads();
                 while listener.accept().is_ok() {}
