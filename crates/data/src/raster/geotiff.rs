@@ -1343,6 +1343,9 @@ fn decimate<R: Read + Seek>(
         return Err(err(format!("a strip or tile of {cols} × {rows} pixels is too large to read ({} MB)", bytes >> 20)));
     }
     let mut bands = (0..nbands).map(|_| super::filled(ow, oh, f32::NAN)).collect::<Result<Vec<_>>>()?;
+    // The chunks' places, read once and shared by the threads.
+    let mut table = super::lerc::Table::default();
+    table.chunks(dec);
     #[cfg(not(target_arch = "wasm32"))]
     if let Some((open, image, limits)) = open
         && examined >= PARALLEL_CHUNKS
@@ -1354,14 +1357,13 @@ fn decimate<R: Read + Seek>(
         let chunk_count = usize::try_from(examined).unwrap_or(usize::MAX);
         let threads = crate::threads::max().min(affordable.max(crate::threads::default_max())).min(chunk_count);
         if threads > 1 {
-            return decimate_parallel(chunks, bands, declared_type(dec), k, span, nodata, threads, open, image, limits);
+            return decimate_parallel(chunks, bands, declared_type(dec), k, span, nodata, threads, open, image, limits, &table);
         }
     }
     let _ = open;
     crate::progress::begin(usize::try_from(examined).unwrap_or(usize::MAX));
     let mut data_type = declared_type(dec);
     let mut rounded = vec![0u64; nbands];
-    let mut table = super::lerc::Table::default();
     for p in 0..examined {
         crate::progress::check()?;
         if let Some((plane, index)) = chunks.nth(p, span, k).and_then(|i| chunks.wanted(i, k, span)) {
@@ -1396,6 +1398,7 @@ fn decimate_parallel(
     open: Opener<'_>,
     image: usize,
     limits: Limits,
+    table: &super::lerc::Table,
 ) -> Result<(Vec<Vec<f32>>, &'static str, Vec<u64>)> {
     use std::sync::Mutex;
     use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -1425,7 +1428,7 @@ fn decimate_parallel(
             Ok(d) => d,
             Err(e) => return fail(e),
         };
-        let mut table = super::lerc::Table::default();
+        let mut table = table.clone();
         while !failed.load(Ordering::Relaxed) {
             if let Err(e) = crate::progress::check() {
                 return fail(e);
@@ -1990,7 +1993,8 @@ fn read_image(
     // A sparse file's chunks aren't there to decode: the decoder fails on them, or reads another
     // part of the file. Read a chunk at a time, they are no-data (#2761), as they are in place.
     let by_chunk = decimate_by > 1 || extra_samples || planar_tiles || chunked || lerc || span.is_some();
-    let sparse = !by_chunk && super::lerc::Table::default().any_absent(&mut dec);
+    let (chunk_count, absent) = super::lerc::Table::default().chunks(&mut dec);
+    let sparse = !by_chunk && absent > 0;
     if sparse && bits(&mut dec) < 8 {
         return Err(err("a sparse file of fewer than 8 bits a sample isn't supported"));
     }
@@ -2078,6 +2082,11 @@ fn read_image(
         super::mask::Found::Unscanned(why) => mask_lost = Some(why),
         super::mask::Found::None => {}
     }
+    // Where the file gives no no-data value, taking its missing chunks as no data is an assumption
+    // (they read as 0 elsewhere): said, for a whole image, not for each part read of it.
+    let absent_said = (absent > 0 && span.is_none() && geo.nodata.is_none() && sidecar_nodata.is_none()).then(|| {
+        format!("{absent} of its {chunk_count} tiles or strips aren't in the file, and it gives no no-data value: they are read as no data")
+    });
     let mask_lost = mask_lost.map(|why| format!("its transparency mask isn't applied ({why}): masked pixels draw as stored"));
     // A scan keeps a stand-in transform, sized to the pixels read.
     if !geo.referenced {
@@ -2090,6 +2099,7 @@ fn read_image(
         r.lost.extend(copyright_lost);
         r.lost.extend(table_lost);
         r.lost.extend(mask_lost);
+        r.lost.extend(absent_said);
         if let Some(p) = &described {
             r.apply_pam(p, super::pam::GDAL_METADATA);
         }
@@ -2189,6 +2199,7 @@ fn read_image(
     r.lost.extend(turned);
     r.lost.extend(table_lost);
     r.lost.extend(mask_lost);
+    r.lost.extend(absent_said);
     if let Some(p) = &described {
         r.apply_pam(p, super::pam::GDAL_METADATA);
     }
@@ -2728,6 +2739,7 @@ mod tests {
                             &open,
                             0,
                             Limits::default(),
+                            &super::super::lerc::Table::default(),
                         )
                     } else {
                         decimate(&mut dec, 16, 16, 1, false, k, None, Uncounted::new(None, None), None)
@@ -5457,6 +5469,12 @@ mod tests {
         let bytes = sparse(grey8(40, 16, &data, None), &[1, 3]);
         let r = read(std::io::Cursor::new(&bytes), "holes").unwrap();
         assert_eq!(r.data_type, "UInt8");
+        let said = "2 of its 4 tiles or strips aren't in the file, and it gives no no-data value: they are read as no data";
+        assert!(r.lost.iter().any(|n| *n == said), "{:?}", r.lost);
+        let whole = read(std::io::Cursor::new(&grey8(40, 16, &data, None)), "whole").unwrap();
+        assert!(whole.lost.is_empty(), "{:?}", whole.lost);
+        let declared = read_with_nodata(std::io::Cursor::new(&bytes), "declared", Some(255.0)).unwrap();
+        assert!(!declared.lost.iter().any(|n| *n == said), "{:?}", declared.lost);
         for y in 0..16i64 {
             for x in 0..40i64 {
                 let want = (y / 4 % 2 == 0).then(|| f32::from(data[(y * 40 + x) as usize]));

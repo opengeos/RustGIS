@@ -14,6 +14,7 @@
 //! no-data. A blob must hold samples of the image's own type: another type is an error, not a cast.
 
 use std::io::{Read, Seek, SeekFrom};
+use std::sync::Arc;
 
 use tiff::decoder::{Decoder, DecodingResult};
 use tiff::tags::Tag;
@@ -37,10 +38,10 @@ pub(crate) fn is_lerc<R: Read + Seek>(dec: &mut Decoder<R>) -> bool {
 
 /// Where an image's chunks are in the file: its offsets and byte counts, read once for every chunk
 /// of the image a reader decodes (the `tiff` crate keeps its own copy private).
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(crate) struct Table {
-    offsets: Vec<u64>,
-    counts: Vec<u64>,
+    offsets: Arc<Vec<u64>>,
+    counts: Arc<Vec<u64>>,
 }
 
 impl Table {
@@ -49,8 +50,8 @@ impl Table {
     fn get<R: Read + Seek>(&mut self, dec: &mut Decoder<R>, tiled: bool, index: u32) -> Result<(u64, u64)> {
         if self.offsets.is_empty() {
             let (offsets, counts) = if tiled { (Tag::TileOffsets, Tag::TileByteCounts) } else { (Tag::StripOffsets, Tag::StripByteCounts) };
-            self.offsets = dec.find_tag_unsigned_vec::<u64>(offsets).ok().flatten().unwrap_or_default();
-            self.counts = dec.find_tag_unsigned_vec::<u64>(counts).ok().flatten().unwrap_or_default();
+            self.offsets = Arc::new(dec.find_tag_unsigned_vec::<u64>(offsets).ok().flatten().unwrap_or_default());
+            self.counts = Arc::new(dec.find_tag_unsigned_vec::<u64>(counts).ok().flatten().unwrap_or_default());
         }
         match (self.offsets.get(index as usize), self.counts.get(index as usize)) {
             (Some(o), Some(c)) => Ok((*o, *c)),
@@ -66,9 +67,10 @@ impl Table {
         matches!(self.get(dec, tiled, index), Ok((0, 0)))
     }
 
-    /// Whether the file leaves out any chunk of the decoder's current image.
-    pub(crate) fn any_absent<R: Read + Seek>(&mut self, dec: &mut Decoder<R>) -> bool {
-        self.absent(dec, 0) || self.offsets.iter().zip(&self.counts).any(|chunk| chunk == (&0, &0))
+    /// How many chunks the decoder's current image has, and how many of them the file leaves out.
+    pub(crate) fn chunks<R: Read + Seek>(&mut self, dec: &mut Decoder<R>) -> (usize, usize) {
+        self.absent(dec, 0);
+        (self.offsets.len(), self.offsets.iter().zip(self.counts.iter()).filter(|chunk| *chunk == (&0, &0)).count())
     }
 }
 
