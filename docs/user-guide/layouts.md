@@ -572,8 +572,9 @@ Layouts open as tabs next to the maps; while one is open, its groups lead the Pu
     They grow and shrink with the legend's text size, as its rows do. A taller patch makes the
     rows of lines, polygons and raster classes taller (a row is never shorter than the default's), and a wider one
     widens the column of patches, so the labels stay lined up. A point symbol keeps the size the
-    map draws it at, and its column is as wide as the wider of it and the patch; a layer's name,
-    a web layer's legend picture and nested sizes don't change. `null` leaves each as it is.
+    map draws it at, and its column is as wide as the wider of it and the patch; a layer's name
+    and a web layer's legend picture don't change, and a nested block keeps its marker sizes, though its
+    markers and labels move with the widened column. `null` leaves each as it is.
   - **Layer names** (`"showLayerNames"`, on by default): off, the name over each layer's classes,
     and over a web layer's legend picture, is left off. A layer drawn in one symbol keeps its name
     beside its swatch, since that is what labels it; classes that carry no label of their own
