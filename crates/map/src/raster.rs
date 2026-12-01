@@ -865,7 +865,7 @@ impl RasterLayer {
     fn say_stored_values(&mut self, r: &Raster) {
         if !std::mem::replace(&mut self.values_checked, true) && r.white_is_zero && self.style.names_values() {
             let said = "its file says 0 is white: RustGIS before 0.10 inverted its values, and they are now read as stored. If its ranges, \
-                        classes or mask were set before 0.10, set them again";
+                        classes, uneven percent clip or mask were set before 0.10, set them again";
             self.look_lost = Some(self.look_lost.take().map_or_else(|| said.to_string(), |l| format!("{l}; {said}")));
         }
     }
@@ -2430,11 +2430,13 @@ impl RasterStyle {
         }
     }
 
-    /// Whether the style holds values of the raster's own (fixed bounds, classes, a mask), or
-    /// lights them as heights, rather than working them out from the pixels.
+    /// Whether the style holds values of the raster's own (fixed bounds, classes, a mask), lights
+    /// them as heights, or clips more of one end than the other: what draws otherwise when the
+    /// values are the other way round. Histogram equalization moves by a few grey levels at most.
     fn names_values(&self) -> bool {
         !matches!(self.renderer, RasterRenderer::Stretch { .. } | RasterRenderer::Rgb { .. })
             || matches!(self.stretch, Stretch::Custom { .. })
+            || matches!(self.stretch, Stretch::PercentClip { low, high } if low != high)
             || self.mask != RasterMask::default()
     }
 
@@ -3547,8 +3549,13 @@ mod tests {
         assert!(matches!(rl.legend()[0], RasterLegend::Ramp { invert: true, .. }));
         style.invert_ramp();
         assert_eq!(drawn(&style, &r), [dark, light]);
-        // Read again for a saved project: said for fixed bounds alone.
-        for (stretch, said) in [(Stretch::MinMax, false), (Stretch::custom(1.0, 2.0), true)] {
+        // Read again for a saved project: said for fixed bounds and an uneven clip alone.
+        for (stretch, said) in [
+            (Stretch::MinMax, false),
+            (Stretch::PercentClip { low: 2.0, high: 2.0 }, false),
+            (Stretch::PercentClip { low: 0.0, high: 25.0 }, true),
+            (Stretch::custom(1.0, 2.0), true),
+        ] {
             for (raster, white) in [(&r, true), (&plain, false)] {
                 rl.style.stretch = stretch;
                 rl.data = None;

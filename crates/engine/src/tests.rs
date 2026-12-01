@@ -54579,9 +54579,17 @@ fn a_white_is_zero_raster_stays_one() {
     assert_eq!((data(&s, "Window").value(0, 0, 0), data(&s, "Window").value(0, 10, 5)), (Some(0.0), Some(15.0)));
     assert!(data(&s, "Scene").white_is_zero && data(&s, "Window").white_is_zero);
     s.run("raster.georeference", &json!({"layer": "Window", "extent": [0, 0, 1, 1], "crs": 4326})).unwrap();
-    let dir = std::env::temp_dir().join(format!("rustgis-white-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
-    let project = dir.join("p.rgis").display().to_string();
+    /// The folder, gone with the test however it ends.
+    struct Dir(std::path::PathBuf);
+    impl Drop for Dir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    let now = web_time::SystemTime::now().duration_since(web_time::UNIX_EPOCH).unwrap().as_nanos();
+    let dir = Dir(std::env::temp_dir().join(format!("rustgis-white-{}-{now}", std::process::id())));
+    std::fs::create_dir(&dir.0).unwrap();
+    let project = dir.0.join("p.rgis").display().to_string();
     for reopened in [false, true] {
         if reopened {
             s.run("project.saveAs", &json!({"path": project})).unwrap();
@@ -54604,8 +54612,7 @@ fn a_white_is_zero_raster_stays_one() {
     black.white_is_zero = false;
     s.map_mut().add_raster("Black", rustgis_map::RasterLayer::from_path(black, "black.tif"));
     let e = s.run("raster.mosaic", &json!({"inputs": ["Window", "Black"], "name": "Mixed"})).unwrap_err();
-    assert!(e.contains("0 as white") && e.contains("as black"), "{e}");
-    std::fs::remove_dir_all(&dir).unwrap();
+    assert!(e.contains("invert scene.tif first") && e.contains("0 as white") && e.contains("as black"), "{e}");
 }
 
 /// A window's read needs no session: on a thread, as the app reads it, then added when it lands

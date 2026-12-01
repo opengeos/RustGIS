@@ -2654,8 +2654,8 @@ pub(crate) fn mosaic_rasters_work(s: &Session, p: &Value) -> Result<super::workf
 fn other_way_round(a: &Raster, b: &Raster) -> String {
     let (white, black) = if a.white_is_zero { (a, b) } else { (b, a) };
     format!(
-        "{}'s values take 0 as white and {}'s as black, so one mosaic can't hold both: invert one first, \
-         taking its values from the most they can be in Raster Calculator (255 - the raster for 8-bit values, 65535 - the raster for 16-bit)",
+        "{0}'s values take 0 as white and {1}'s as black, so one mosaic can't hold both: invert {0} first, taking its values from the \
+         most they can be in Raster Calculator (255 - the raster for 8-bit values, 65535 - the raster for 16-bit, its largest value - the raster for floats)",
         white.name, black.name
     )
 }
