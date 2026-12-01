@@ -1506,15 +1506,16 @@ impl CheckedPages {
     }
 
     /// Refuses a data page whose levels are longer than it is: the crate slices the page by their
-    /// length (`parquet` 60.2.0 `read_new_page`, `parse_v1_level`), but for a version 1 page's RLE
-    /// levels, whose length it checks.
+    /// lengths (`parquet` 60.2.0 `read_new_page`, `parse_v1_level`). A version 1 page's RLE levels, whose
+    /// length the crate checks, are walked to find where the bit-packed ones start.
     fn check_levels(&self, page: &parquet::column::page::Page) -> parquet::errors::Result<()> {
         use parquet::column::page::Page;
         let (bytes, len) = match page {
             Page::DataPage { buf, num_values, def_level_encoding, rep_level_encoding, .. } => {
                 #[expect(deprecated, reason = "BIT_PACKED levels are deprecated but still read")]
                 let packed = Encoding::BIT_PACKED;
-                // Where the RLE levels in front of them end is known once they are read.
+                // A stream's place is known from those in front of it. One whose length is cut off is an
+                // error of the crate's, unless those in front already run past the page.
                 let mut at = 0u64;
                 for (max, encoding) in [(self.max_rep, rep_level_encoding), (self.max_def, def_level_encoding)] {
                     if max <= 0 {
@@ -1524,7 +1525,7 @@ impl CheckedPages {
                         at = at.saturating_add(packed_levels(max, *num_values));
                     } else {
                         let prefix = usize::try_from(at).ok().and_then(|at| buf.get(at..at.checked_add(4)?));
-                        let Some(prefix) = prefix.and_then(|b| <[u8; 4]>::try_from(b).ok()) else { return Ok(()) };
+                        let Some(prefix) = prefix.and_then(|b| <[u8; 4]>::try_from(b).ok()) else { break };
                         at = at.saturating_add(4).saturating_add(u64::from(u32::from_le_bytes(prefix)));
                     }
                 }
@@ -3334,6 +3335,63 @@ mod tests {
         }
         for fits in [v1(32), v2(4, 0), v2(2, 2)] {
             assert!(checked_in(fits, 1, u64::MAX, u64::MAX).unwrap().is_some());
+        }
+        // A column with repetition levels too, in front of the definition levels.
+        let both = |buf: Vec<u8>, num_values, rep, def| {
+            CheckedPages {
+                pages: Box::new(Pages(
+                    vec![Page::DataPage {
+                        buf: Bytes::from(buf),
+                        num_values,
+                        encoding: Encoding::PLAIN,
+                        def_level_encoding: def,
+                        rep_level_encoding: rep,
+                        statistics: None,
+                    }]
+                    .into_iter(),
+                )),
+                bits: 32,
+                limit: u64::MAX,
+                chunk_bytes: None,
+                delta_listed: [false; 2],
+                max_def: 3,
+                max_rep: 1,
+                chunk_values: u64::MAX,
+                note: Arc::new(PageNote::default()),
+                column: "c".into(),
+                dictionary: Dictionary::default(),
+            }
+            .get_next_page()
+        };
+        let rle = Encoding::RLE;
+        for (buf, n, rep, def) in [
+            // Packed repetition levels past the page, where the length after them would be.
+            (vec![0; 4], 33, packed, rle),
+            // An RLE length past the page, and packed definition levels that don't fit after one.
+            (vec![9, 0, 0, 0], 1, rle, packed),
+            (vec![1, 0, 0, 0, 0, 0], 8, rle, packed),
+        ] {
+            let error = both(buf, n, rep, def).unwrap_err().to_string();
+            assert!(error.contains("a page's levels take"), "{error}");
+        }
+        // One byte of each fits; a length that is cut off is left to the crate, which refuses it.
+        assert!(both(vec![1, 0, 0, 0, 0, 0], 4, rle, packed).unwrap().is_some());
+        for cut in [vec![0; 2], vec![0; 4]] {
+            let descr = std::sync::Arc::new(parquet::schema::types::ColumnDescriptor::new(
+                std::sync::Arc::new(parquet::schema::types::Type::primitive_type_builder("c", Physical::INT32).build().unwrap()),
+                3,
+                1,
+                parquet::schema::types::ColumnPath::from("c"),
+            ));
+            let page = both(cut, 1, rle, rle).unwrap().unwrap();
+            let ColumnReader::Int32ColumnReader(mut r) =
+                parquet::column::reader::get_column_reader(descr, Box::new(Pages(vec![page].into_iter())))
+            else {
+                panic!("numbers")
+            };
+            let (mut defs, mut reps, mut values) = (vec![], vec![], vec![]);
+            let error = r.read_records(1, Some(&mut defs), Some(&mut reps), &mut values).unwrap_err().to_string();
+            assert!(error.contains("not enough data to read levels"), "{error}");
         }
     }
 
