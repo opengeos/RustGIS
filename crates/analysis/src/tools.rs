@@ -2312,10 +2312,11 @@ impl MaskCache {
 }
 
 /// [`clip`] on `threads` threads (by the number of items in each step, and the memory each
-/// takes, when `None`): the masks are checked, those that aren't valid unioned, and each input feature clipped, on their own
+/// takes, when `None`): the masks are made ready ([`keeps_its_edges`], or a union), and each input
+/// feature clipped, on their own
 /// (#1252), in batches of [`CLIP_BATCH`] features a thread, and the rows come back in input
 /// order, as on one thread. A thread's work in progress takes about twice the largest mask's
-/// coordinates while the masks are unioned (and what checking one takes), then twice the largest input feature's, a list of
+/// coordinates while the masks are made ready, and what checking one takes, then twice the largest input feature's, a list of
 /// the masks (or the index's references to them), and the larger of the largest mask and the
 /// largest size of the masks one feature meets, together (found for each batch first, standing
 /// for their union); as many threads run as fit, at that much work each, in half the scratch
@@ -2341,26 +2342,21 @@ fn clip_on(inp: &dyn Inputs, p: &Json, threads: Option<usize>, cache_bytes: Opti
     };
     let largest_mask = largest(clip_ds, &mask_rows);
     // Each mask is checked, and unioned unless it is valid: Cancel is looked at, and progress counted,
-    // before each. A thread holds a mask's polygons and their union, and for one small enough to be
-    // checked, a copy in the plane and about 100 bytes a coordinate ([`KEEP_WHOLE_COORDS`]).
-    let checked = largest_mask.min(KEEP_WHOLE_COORDS * std::mem::size_of::<Coord>()).saturating_mul(8);
+    // before each. A thread holds a mask's polygons and their union, or what checking one takes.
     crate::control::begin(mask_rows.len());
     let made = crate::parallel::try_map_on(
         &mask_rows,
-        threads_for(mask_rows.len(), largest_mask.saturating_mul(2).saturating_add(checked)),
+        threads_for(mask_rows.len(), largest_mask.saturating_mul(2).saturating_add(edges_check_bytes(largest_mask))),
         || (),
         |_, _, &r| {
             let Some(m) = clip_ds.features.get(r).and_then(|f| f.geometry.as_ref()).and_then(polygon_of) else {
                 return Ok::<_, String>(ClipMask::NoPolygon);
             };
             let ext = merc_extent(&m);
-            // A valid mask's edges stay exactly where they are, so masks that share one leave no gap along
-            // it: a union would round each to a grid of its own. Any other is unioned,
-            // even one polygon: collapsed rings have no filled area. Keep the original bounds too:
-            // rounding an edge must not hide a line the boolean overlay clips to it.
-            let valid = geo::CoordsIter::coords_count(&m) <= KEEP_WHOLE_COORDS
-                && crate::validity::check(Some(&in_plane(&m)), crate::validity::MAX_WORK).problems.is_empty();
-            let mask = if valid { m.orient(Direction::Default) } else { union_all(m.0.iter()) };
+            // A valid mask keeps its edges. Any other is unioned, even one polygon: collapsed rings have no
+            // filled area. Keep the original bounds too: rounding an edge must not hide a line the boolean
+            // overlay clips to it.
+            let mask = if keeps_its_edges(&m) { m.orient(Direction::Default) } else { union_all(m.0.iter()) };
             let ext = ext.union(&merc_extent(&mask));
             Ok(if mask.0.is_empty() { ClipMask::NoArea } else { ClipMask::Mask(mask, ext) })
         },
@@ -2586,7 +2582,7 @@ fn outside_each(
 }
 
 /// An overlay polygon: its row in the overlay layer, its extent and its polygons in the analysis
-/// plane, oriented for the overlay, its parts unioned when it has several (as Clip's mask is).
+/// plane, oriented for the overlay, its parts unioned when it has several that aren't valid as they are.
 struct Zone {
     row: usize,
     ext: Extent,
@@ -2594,10 +2590,23 @@ struct Zone {
 }
 
 /// A feature's polygons as a mask for the overlay: parts of one feature may overlap, which the
-/// overlay can't take as they are, so several are unioned; one polygon is only oriented, so its
-/// edges stay exactly where they are.
+/// overlay can't take as they are, so several are unioned unless they are valid together; those, and
+/// one polygon, are only oriented, so their edges stay exactly where they are.
 fn mask_of(poly: MultiPolygon<f64>) -> MultiPolygon<f64> {
-    if poly.0.len() > 1 { union_all(poly.0.iter()) } else { poly.orient(Direction::Default) }
+    if poly.0.len() > 1 && !keeps_its_edges(&poly) { union_all(poly.0.iter()) } else { poly.orient(Direction::Default) }
+}
+
+/// Whether the overlay can take a mask's polygons as they are: valid, and few enough to look at
+/// ([`KEEP_WHOLE_COORDS`]). A union would round them to a grid of its own, apart from a neighbour's, and
+/// leave a gap along an edge they share.
+fn keeps_its_edges(m: &MultiPolygon<f64>) -> bool {
+    m.coords_count() <= KEEP_WHOLE_COORDS && crate::validity::check(Some(&in_plane(m)), crate::validity::MAX_WORK).problems.is_empty()
+}
+
+/// What [`keeps_its_edges`] holds at most while it looks at a feature of `largest` bytes of coordinates:
+/// a copy in the plane (16 bytes a coordinate) and the check's state (about 100).
+fn edges_check_bytes(largest: usize) -> usize {
+    largest.min(KEEP_WHOLE_COORDS * std::mem::size_of::<Coord>()).saturating_mul(8)
 }
 
 /// How an overlay tool uses its overlay polygons, for [`overlay_zones_on`].
@@ -2645,7 +2654,10 @@ fn overlay_zones_on<'a>(
         return Err(format!("'{}' is not a polygon layer", ov.name));
     }
     let zone_rows = each_once(rows(inp, p, k, ov));
-    let threads = geometry_threads(zone_rows.len(), threads, || Ok(largest_geometry_bytes(ov, &zone_rows)?.saturating_mul(2)))?;
+    let threads = geometry_threads(zone_rows.len(), threads, || {
+        let largest = largest_geometry_bytes(ov, &zone_rows)?;
+        Ok(largest.saturating_mul(2).saturating_add(edges_check_bytes(largest)))
+    })?;
     let made = crate::parallel::try_map_on(
         &zone_rows,
         threads,
@@ -16144,6 +16156,39 @@ mod tests {
             let out = layer(crate::run("clip", &m, &serde_json::json!({"input": "input", "clip": "masks"})).unwrap());
             let Some(Geometry::Polygon(parts)) = &out.features[0].geometry else { panic!("a polygon") };
             assert_eq!(parts.len(), 1, "{parts:?}");
+        }
+    }
+
+    /// Zones of several parts that share an edge leave no gap along it either: nothing of a feature
+    /// across it is left when both are erased (#2573). 644 of 3,000 such pairs left some when each was
+    /// unioned first.
+    #[test]
+    fn zones_of_several_parts_that_share_an_edge_leave_no_gap() {
+        let mut seed = 11_u64;
+        let mut rnd = |lo: f64, hi: f64| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            lo + (hi - lo) * ((seed >> 11) as f64 / (1u64 << 53) as f64)
+        };
+        for round in 0..100 {
+            let (x, y, dx, dy) = (rnd(-170.0, 170.0), rnd(-70.0, 70.0), rnd(0.01, 0.3), rnd(-0.1, 0.1));
+            let (a, b) = (Coord::new(x, y), Coord::new(x + dx, y + dy));
+            // Above the edge and below it, each with a part far from it.
+            let mut zone = |side: f64| {
+                let Geometry::Polygon(far) = sq(x + side * rnd(1.0, 3.0), y + side * rnd(1.0, 3.0), 0.1) else { panic!("a polygon") };
+                let tip = Coord::new(x + rnd(0.0, dx), y + side * 0.5);
+                Geometry::Polygon([vec![vec![vec![a, b, tip, a]]], far].concat())
+            };
+            let mut zones = Dataset::new("zones", GeometryType::Polygon, vec![]);
+            zones.push(Some(zone(1.0)), vec![]);
+            zones.push(Some(zone(-1.0)), vec![]);
+            let w = dx.min(0.05) / 8.0;
+            let mut input = Dataset::new("input", GeometryType::Polygon, vec![]);
+            input.push(Some(sq(x + dx / 2.0 - w / 2.0, y + dy / 2.0 - w / 2.0, w)), vec![]);
+            let m = Map(HashMap::from([("input".into(), input), ("zones".into(), zones)]));
+            let out = layer(crate::run("erase", &m, &serde_json::json!({"input": "input", "erase": "zones"})).unwrap());
+            assert_eq!(out.features.len(), 0, "round {round}: {:?}", out.features.geometry(0));
         }
     }
 
