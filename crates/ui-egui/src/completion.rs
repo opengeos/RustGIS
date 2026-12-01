@@ -111,7 +111,12 @@ fn footed(
     content: impl FnOnce(&mut Ui),
     footer: Option<impl FnOnce(&mut Ui)>,
 ) -> (egui::Rect, egui::Vec2) {
-    let under = if footer.is_some() { ui.spacing().interact_size.y + ui.spacing().item_spacing.y } else { 0.0 };
+    // A button as tall as the popup's own style draws it (its text and padding), and the gap.
+    let under = footer.as_ref().map_or(0.0, |_| {
+        let style = ui.ctx().global_style();
+        let s = &style.spacing;
+        (ui.text_style_height(&egui::TextStyle::Button) + 2.0 * s.button_padding.y).max(s.interact_size.y) + s.item_spacing.y
+    });
     let room = (room - under).max(0.0);
     let area = egui::Area::new(id).order(egui::Order::Foreground).fixed_pos(corner).show(ui.ctx(), |ui| {
         egui::Frame::popup(ui.style())
@@ -262,15 +267,15 @@ pub(crate) struct Tip<K> {
     size: Option<egui::Vec2>,
     /// What More showed the whole help of.
     expanded: Option<K>,
-    /// With More or Less shown: where the help was drawn and the cursor it was for, to keep it
-    /// while a press on it takes the focus from the box.
-    button: Option<(egui::Rect, usize)>,
+    /// With More or Less shown: where the whole popup was drawn and the cursor it was for, to
+    /// keep it while a press anywhere on it takes the focus from the box.
+    popup: Option<(egui::Rect, usize)>,
     press: Press,
 }
 
 impl<K> Default for Tip<K> {
     fn default() -> Self {
-        Self { shown: None, dismissed: None, size: None, expanded: None, button: None, press: Press::default() }
+        Self { shown: None, dismissed: None, size: None, expanded: None, popup: None, press: Press::default() }
     }
 }
 
@@ -283,7 +288,7 @@ impl<K: Clone + PartialEq> Tip<K> {
     /// The cursor the help is kept for while its More or Less is pressed: the box may have no
     /// focus then, nor a cursor of its own.
     pub fn held(&self, ui: &Ui) -> Option<usize> {
-        let (rect, at) = self.button?;
+        let (rect, at) = self.popup?;
         ui.input(|i| {
             let pressed = i.pointer.any_pressed() && i.pointer.interact_pos().is_some_and(|p| rect.contains(p));
             (i.focused && (self.press.0 || pressed)).then_some(at)
@@ -295,7 +300,7 @@ impl<K: Clone + PartialEq> Tip<K> {
     /// (`Asked::keys`), which takes the key with Shift down too.
     pub fn toggle_keys(&mut self, ui: &Ui, id: Id) -> bool {
         let shortcut = Modifiers::CTRL | Modifiers::SHIFT;
-        if self.button.is_none() || !ui.memory(|m| m.has_focus(id)) || !ui.input_mut(|i| i.consume_key(shortcut, Key::Space)) {
+        if self.popup.is_none() || !ui.memory(|m| m.has_focus(id)) || !ui.input_mut(|i| i.consume_key(shortcut, Key::Space)) {
             return false;
         }
         self.toggle();
@@ -310,7 +315,7 @@ impl<K: Clone + PartialEq> Tip<K> {
     /// Nothing shown: where it goes and its button start over.
     fn gone(&mut self) {
         self.size = None;
-        self.button = None;
+        self.popup = None;
         self.press = Press::default();
     }
 
@@ -409,10 +414,10 @@ impl<K: Clone + PartialEq> Tip<K> {
             Some(at) => {
                 let on = ui.input(|i| i.pointer.interact_pos().is_some_and(|p| rect.contains(p)));
                 self.press.give_back(ui, on, out.response.response.id);
-                self.button = Some((rect, at));
+                self.popup = Some((rect, at));
             }
             None => {
-                self.button = None;
+                self.popup = None;
                 self.press = Press::default();
             }
         }

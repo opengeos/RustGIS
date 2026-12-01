@@ -422,11 +422,11 @@ fn line_of<'a>(script: &'a str, h: &Hint) -> Option<&'a str> {
 /// The keys of the parameters `desc` describes, entry by entry, each with its alternatives
 /// (`"lon" | "x"`), and the entry's text as described.
 fn entries(desc: &str) -> Vec<(Vec<String>, String)> {
-    keyed(&rustgis_engine::param_list(desc).unwrap_or_default())
+    with_keys(&rustgis_engine::param_list(desc).unwrap_or_default())
 }
 
 /// `entries`, of a description already split into its `params`.
-fn keyed(params: &[rustgis_engine::Param]) -> Vec<(Vec<String>, String)> {
+fn with_keys(params: &[rustgis_engine::Param]) -> Vec<(Vec<String>, String)> {
     params
         .iter()
         .map(|p| {
@@ -1264,7 +1264,7 @@ pub fn help(session: &rustgis_engine::Session, id: &str) -> Option<Help> {
     };
     let params = rustgis_engine::param_list(&desc).unwrap_or_default();
     let keys = signature(params.iter().map(|p| (p.key, p.optional)));
-    Some(Help { id: id.to_string(), keys, label, about, params: keyed(&params), location })
+    Some(Help { id: id.to_string(), keys, label, about, params: with_keys(&params), location })
 }
 
 /// The keys after an id in a help's signature, each with `?` when it may be left out
@@ -3087,12 +3087,32 @@ mod tests {
         let sig = format!("{}{}", help.id, help.keys);
         let kind = entry(&h, "layout.addElement", "kind");
         type_in(&mut h, r#"layout.addElement {"kind": "#);
-        let row = h.get_by_label(&sig).rect().height();
+        // In rows of the help's font, whatever its size.
+        let mono = egui::TextStyle::Monospace.resolve(&h.ctx.global_style());
+        let row = h.ctx.fonts_mut(|f| f.row_height(&mono));
+        let rows = |n: usize| (n as f32 + 0.5) * row;
+        let signature = h.get_by_label(&sig).rect().height();
         let line = h.get_by_label(&kind).rect().height();
-        assert!(row < 50.0, "two lines of signature: {row}");
-        assert!(line < 110.0, "six lines of parameter: {line}");
+        assert!(signature < rows(super::SHORT_SIGNATURE_ROWS), "cut off: {signature} in rows of {row}");
+        assert!(line < rows(super::SHORT_PARAM_ROWS), "cut off: {line} in rows of {row}");
         press(&mut h, "More");
-        assert!(h.get_by_label(&sig).rect().height() > 100.0, "whole");
+        assert!(h.get_by_label(&sig).rect().height() > rows(super::SHORT_SIGNATURE_ROWS), "whole");
+    }
+
+    /// A button taller than the usual (its padding) has its room under the whole help too: the
+    /// help stays under the line instead of being pushed up over it.
+    #[test]
+    fn a_tall_button_keeps_the_whole_help_under_the_line() {
+        use egui_kittest::kittest::Queryable;
+        let mut h = pane();
+        h.ctx.all_styles_mut(|s| s.spacing.button_padding.y = 24.0);
+        let help = super::help(&h.state().session, "layout.addElement").unwrap();
+        let sig = format!("{}{}", help.id, help.keys);
+        type_in(&mut h, "layout.addElement {");
+        let short = h.get_by_label(&sig).rect().top();
+        press(&mut h, "More");
+        let whole = h.get_by_label(&sig).rect().top();
+        assert!((whole - short).abs() < 0.5, "still where it was: {whole}, short at {short}");
     }
 
     /// In a second-level object the line is its top-level key's, not that of a key of the same
