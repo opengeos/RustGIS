@@ -1980,6 +1980,8 @@ the box. Escape in the bar, or the close button, closes it and leaves the curren
 the box. Escape in the box closes it too, once no list or help is open over the box, and the cursor
 stays where it is.
 
+<a id="modelbuilder"></a>
+
 ## Model Designer
 
 <figure markdown="span">

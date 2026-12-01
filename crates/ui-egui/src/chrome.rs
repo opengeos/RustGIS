@@ -231,7 +231,7 @@ fn quick_access(ui: &mut Ui, app: &mut RustGisApp, right: f32, separate_search: 
         (HISTORY, "history", "Undo History"),
     ];
     items.extend(pinned.iter().map(|id| {
-        let label = crate::ribbon::QUICK.iter().find(|q| q.0 == id).map_or(id.as_str(), |q| q.1);
+        let label = crate::ribbon::QUICK.iter().find(|q| q.0 == id).map(|q| q.1).or_else(|| crate::keymap::ui_label(id)).unwrap_or(id);
         (id.as_str(), crate::ribbon::quick_icon(id), label)
     }));
     if !separate_search && !pinned.iter().any(|id| id == "ui.commandSearch") {

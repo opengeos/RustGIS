@@ -2242,7 +2242,12 @@ impl RustGisApp {
         // Which extensions are on, before the tabs they add are looked at.
         extensionsui::load(&mut self);
         self.ui.hidden_tabs = ribbon::current_hidden_tabs(list(self.services.load_pref.as_ref().and_then(|load| load("hidden_tabs"))));
-        self.ui.quick_access = list(self.services.load_pref.as_ref().and_then(|load| load("quick_access")));
+        for id in list(self.services.load_pref.as_ref().and_then(|load| load("quick_access"))) {
+            let id = keymap::current_id(&id).to_string();
+            if !self.ui.quick_access.contains(&id) {
+                self.ui.quick_access.push(id);
+            }
+        }
         // The browser's GeoLibre tools, loaded in an earlier visit: load them again (the runner
         // comes from the browser's cache).
         if self.services.load_pref.as_ref().and_then(|load| load("geolibre_web")).as_deref() == Some("on") {
@@ -5691,7 +5696,7 @@ impl RustGisApp {
             "ui.taskShowMe" => {
                 let st: rustgis_engine::project::TaskStep = serde_json::from_value(json!({
                     "title": p.get("title").cloned().unwrap_or(json!("")),
-                    "command": p.get("command").cloned().unwrap_or(Value::Null),
+                    "command": p.get("command").map_or(Value::Null, |c| c.as_str().map_or_else(|| c.clone(), |id| keymap::current_id(id).into())),
                     "params": p.get("params").cloned().unwrap_or(Value::Null),
                 }))
                 .map_err(|e| format!("a step needs a command: {e}"))?;
@@ -5891,7 +5896,8 @@ impl RustGisApp {
                 }
             }
             "ui.quickAccess" => {
-                let id = p.get("command").and_then(Value::as_str).ok_or("command is required")?.to_string();
+                let id = p.get("command").and_then(Value::as_str).ok_or("command is required")?;
+                let id = keymap::current_id(id).to_string();
                 if self.ui.quick_access.contains(&id) {
                     self.ui.quick_access.retain(|c| *c != id);
                 } else if self.session.registry.get(&id).is_some() || id.starts_with("ui.") {

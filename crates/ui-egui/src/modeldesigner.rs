@@ -2187,8 +2187,8 @@ mod tests {
         assert_eq!(h.state().session.map().layers.len(), layers - 1);
     }
 
-    /// The old id, `ui.modelBuilder`, opens and closes Model Designer, and a key bound to either id
-    /// shows its name.
+    /// The old id, `ui.modelBuilder`, opens and closes Model Designer, and settings that hold it
+    /// become the new id: a shortcut its button shows, the one Quick Access pin, and Show Me.
     #[test]
     fn the_old_command_id_still_works() {
         let mut app = RustGisApp::with_sample();
@@ -2196,9 +2196,22 @@ mod tests {
         assert!(app.mb.shown());
         app.run("ui.modelBuilder", json!({"close": true})).unwrap();
         assert!(!app.mb.open);
-        for id in ["ui.modelDesigner", "ui.modelBuilder"] {
-            assert_eq!(crate::keymap::label(&app, id, &Value::Null), "Model Designer");
-        }
+
+        assert!(app.ui.keymap.apply_preferences(r#"[{"keys":"Mod+Alt+M","command":"ui.modelBuilder"}]"#));
+        assert_eq!(app.ui.keymap.keys_for("ui.modelDesigner", &Value::Null).count(), 1);
+        assert_eq!(crate::keymap::label(&app, "ui.modelDesigner", &Value::Null), "Model Designer");
+
+        app.run("ui.quickAccess", json!({"command": "ui.modelBuilder"})).unwrap();
+        assert_eq!(app.ui.quick_access, ["ui.modelDesigner"]);
+        app.run("ui.quickAccess", json!({"command": "ui.modelDesigner"})).unwrap();
+        assert!(app.ui.quick_access.is_empty(), "one pin, whichever id is used");
+
+        let file = r#"{"rustgis_shortcuts":1,"bindings":[{"keys":"Mod+Alt+J","command":"ui.modelBuilder"}]}"#;
+        let seen = app.run("ui.shortcuts.import", json!({"text": file})).unwrap();
+        assert_eq!(seen["unknown_commands"], 0, "{seen}");
+
+        app.run("ui.taskShowMe", json!({"command": "ui.modelBuilder"})).unwrap();
+        assert_eq!(app.ui.show_me.as_ref().map(|s| s.id.as_str()), Some("ui.modelDesigner"));
     }
 
     /// Closing with unsaved changes asks first; Discard closes, Cancel keeps the model open.
