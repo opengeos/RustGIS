@@ -104,7 +104,10 @@ fn a_colorbar_of_one_value_labels_it_once() {
 /// top) is drawn, and the other end is said to be cut off.
 #[test]
 fn a_colorbar_whose_ends_would_touch_keeps_one_and_says_so() {
-    assert_eq!(kept(&ramp(), 5, Orientation::Horizontal, false, 130.0, 80.0), (vec![0], 5, 1));
+    // Twice the wider end label: both just fit, a label's width apart. Measured, as fonts differ.
+    let end = |s: &str| text::measure(s, label_px(PT, 1.0) / 1.33, false);
+    let narrow = 2.0 * end("415.82").max(end("569.18"));
+    assert_eq!(kept(&ramp(), 5, Orientation::Horizontal, false, narrow, 80.0), (vec![0], 5, 1));
     assert_eq!(kept(&ramp(), 5, Orientation::Vertical, false, 300.0, 43.0), (vec![4], 5, 1));
 }
 

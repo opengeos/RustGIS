@@ -65,9 +65,10 @@ pub(super) struct ColorbarPlan {
     /// The labels drawn: each one's text, its tick's two ends, where it is drawn, and whether
     /// centred on it (else from its left).
     pub(super) labels: Vec<(String, [(f32, f32); 2], (f32, f32), bool)>,
-    /// Labels left out because they would spill out of the element (#2638), and the other end
-    /// where the first and last would touch (#3501), not those thinned between them: a short or
-    /// narrow element, or one with no room for a bar.
+    /// How many labels a short or narrow element leaves out that the page's cut-off check says:
+    /// those that would spill out of it, or all of them with no room for a bar (#2638), and the
+    /// last one where the first and last would touch (#3501). Labels thinned between the two
+    /// aren't counted.
     pub(super) spilled: usize,
 }
 
