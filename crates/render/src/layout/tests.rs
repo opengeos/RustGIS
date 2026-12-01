@@ -6338,7 +6338,7 @@ fn a_shaped_frames_attribution_stays_inside_its_shape() {
 fn a_shaped_frames_attribution_takes_the_lowest_row_that_holds_it() {
     let size = crate::ATTRIBUTION_SIZE;
     let place = |(w, h): (f32, f32), tw: f32, shape: &FrameShape, labels: &[(Edge, [f32; 4])]| {
-        let ((bottom, right), _) = attribution_in_shape((w, h), tw, shape, labels);
+        let (bottom, right) = attribution_in_shape((w, h), tw, shape, labels);
         (crate::attribution_center(w, tw, right), h - bottom - size * 0.9)
     };
     let (_, circle) = place((142.0, 142.0), 100.0, &FrameShape::Circle, &[]);
@@ -6392,7 +6392,7 @@ fn a_huge_shaped_frames_attribution_is_placed_within_the_cell_budget() {
     assert!((side * scale).ceil().powi(2) <= 1.01 * ATTRIBUTION_MASK_CELLS, "{scale}");
     assert_eq!(attribution_mask_scale((227.0, 227.0)), 1.0, "a point a cell on an ordinary frame");
     let (tw, size) = (175.0, crate::ATTRIBUTION_SIZE);
-    let ((bottom, right), _) = attribution_in_shape((side, side), tw, &FrameShape::Circle, &[]);
+    let (bottom, right) = attribution_in_shape((side, side), tw, &FrameShape::Circle, &[]);
     let (cx, cy) = (crate::attribution_center(side, tw, right), side - bottom - size * 0.9);
     let r = side / 2.0;
     for (dx, dy) in [(-0.5, -0.8), (0.5, -0.8), (-0.5, 0.8), (0.5, 0.8)] {
@@ -6454,48 +6454,76 @@ fn a_frame_says_when_its_attribution_is_cut_off() {
     assert!(!credit_is_cut((227.0, 227.0), &one, Some(&down)));
 }
 
-/// The verdict is the placement's: a credit is said cut when the room it is centred on is shorter
-/// than it, however long a run under a label is (#3474). A label across the middle of a circle
-/// leaves it clear segments shorter than the credit on its widest rows, so it overhangs the shape;
-/// a label that leaves a clear segment as long as the credit doesn't cut it.
-#[test]
-fn a_credit_centred_on_a_room_shorter_than_it_is_said_cut() {
-    let one = vec!["© OpenStreetMap contributors".to_string()];
-    let tw = crate::attribution_text(&one).unwrap().1;
-    // A circle just wide enough for the credit across its middle rows only.
-    let side = (tw + 12.0).ceil();
-    // A label across its middle: the rows that hold the credit are under it.
-    let across = [(Edge::Bottom, [0.0, side * 0.3, side, side * 0.7])];
-    let (_, cut) = attribution_in_shape((side, side), tw, &FrameShape::Circle, &across);
-    assert!(cut, "clear of the label, no room holds it");
-    // A label over the middle's right part only: the left part is clear but shorter than the credit.
-    let part = [(Edge::Right, [side * 0.45, side * 0.3, side, side * 0.7])];
-    let (_, cut) = attribution_in_shape((side, side), tw, &FrameShape::Circle, &part);
-    assert!(cut, "the clear room left of the label is shorter than the credit");
-    // No label, or one off the rows that hold it: whole.
-    let (_, cut) = attribution_in_shape((side, side), tw, &FrameShape::Circle, &[]);
-    assert!(!cut);
-    let high = [(Edge::Right, [0.0, 0.0, side, side * 0.1])];
-    let (_, cut) = attribution_in_shape((side, side), tw, &FrameShape::Circle, &high);
-    assert!(!cut, "a label above the credit's rows doesn't move it");
-    let (_, cut) = attribution_in_shape((tw - 10.0, tw - 10.0), tw, &FrameShape::Circle, &[]);
-    assert!(cut, "no row holds it");
+/// Whether the credit of `tw` points placed on a `w` × `h` point frame of `shape` with `labels`
+/// (as [`attribution_in_shape`] places it) is cut off, at 2 pixels a point (#3474).
+fn placed_credit_is_cut((w, h): (f32, f32), tw: f32, shape: &FrameShape, labels: &[(Edge, [f32; 4])]) -> bool {
+    let inset = attribution_in_shape((w, h), tw, shape, labels);
+    credit_leaves_frame((w, h), tw, inset, Some(shape), 2.0)
 }
 
-/// A shape that holds the credit by a fraction of a point isn't said to cut it: the search counts
-/// only the cells wholly inside the shape (#3474).
+/// The verdict is on the credit as drawn: cut when its box leaves the shape, however the search
+/// that placed it counted its cells, and the same with labels as without (#3474).
 #[test]
-fn a_shape_that_barely_holds_the_credit_isnt_a_cut() {
+fn a_credit_is_said_cut_when_its_box_leaves_the_shape() {
     let one = vec!["© OpenStreetMap contributors".to_string()];
     let tw = crate::attribution_text(&one).unwrap().1;
     let square = FrameShape::Polygon(vec![(0.0, 0.0), (1.0, 0.0), (1.0, 1.0), (0.0, 1.0)]);
-    for extra in [0.2, 0.5, 0.9, 1.5] {
-        let side = tw + extra;
-        let (_, cut) = attribution_in_shape((side, side), tw, &square, &[]);
-        assert!(!cut, "{side} points hold {tw}");
+    // A square a fraction wider than the credit holds it; one narrower doesn't, however little.
+    for extra in [0.2, 0.5, 0.9, 1.5, 4.0] {
+        assert!(!placed_credit_is_cut((tw + extra, tw + extra), tw, &square, &[]), "{extra} wider");
     }
-    let (_, cut) = attribution_in_shape((tw - 6.0, tw - 6.0), tw, &square, &[]);
-    assert!(cut, "narrower than the credit");
+    for short in [0.3, 1.0, 2.5] {
+        assert!(placed_credit_is_cut((tw - short, tw - short), tw, &square, &[]), "{short} narrower");
+    }
+    // On a tall frame, searched at a coarser scale, the same.
+    assert!(attribution_mask_scale((tw + 0.5, 100_000.0)) < 1.0);
+    assert!(!placed_credit_is_cut((tw + 0.5, 100_000.0), tw, &square, &[]));
+    assert!(placed_credit_is_cut((tw - 0.3, 100_000.0), tw, &square, &[]));
+    // A label over every row, to the right: the credit goes left of it, whole inside the square,
+    // not cut (as on a rectangle).
+    let side = 300.0;
+    let over = [(Edge::Right, [100.0, 0.0, side, side])];
+    assert!(!placed_credit_is_cut((side, side), tw, &square, &over));
+    // A label across a circle's middle leaves the credit clear rooms shorter than itself: it is
+    // centred on one and overhangs the circle.
+    let round = (tw + 12.0).ceil();
+    let across = [(Edge::Bottom, [0.0, round * 0.3, round, round * 0.7])];
+    assert!(placed_credit_is_cut((round, round), tw, &FrameShape::Circle, &across));
+    let part = [(Edge::Right, [round * 0.45, round * 0.3, round, round * 0.7])];
+    assert!(placed_credit_is_cut((round, round), tw, &FrameShape::Circle, &part));
+    // No label, or one above the credit's rows: whole.
+    assert!(!placed_credit_is_cut((round, round), tw, &FrameShape::Circle, &[]));
+    let high = [(Edge::Right, [0.0, 0.0, round, round * 0.1])];
+    assert!(!placed_credit_is_cut((round, round), tw, &FrameShape::Circle, &high));
+    assert!(placed_credit_is_cut((tw - 10.0, tw - 10.0), tw, &FrameShape::Circle, &[]));
+}
+
+/// On a trapezoid (narrower at its foot, its edges slanted off the cell grid) the verdict is the
+/// credit's box against the shape's edges, wherever the room is.
+#[test]
+fn a_slanted_shapes_verdict_is_the_boxs_against_its_edges() {
+    let one = vec!["© OpenStreetMap contributors".to_string()];
+    let tw = crate::attribution_text(&one).unwrap().1;
+    let trapezoid = FrameShape::Polygon(vec![(0.0, 0.0), (1.0, 0.0), (0.8, 1.0), (0.2, 1.0)]);
+    let (mut cut, mut whole) = (0, 0);
+    for i in 0..120 {
+        let w = tw + 1.0 + f32::from(i as u8) * 0.5;
+        let h = 150.0;
+        let (bottom, right) = attribution_in_shape((w, h), tw, &trapezoid, &[]);
+        let (x0, x1) = (crate::attribution_center(w, tw, right) - tw / 2.0, crate::attribution_center(w, tw, right) + tw / 2.0);
+        let foot = h - bottom - crate::ATTRIBUTION_SIZE * 0.9 + crate::ATTRIBUTION_SIZE * 0.8;
+        // The edges at the box's foot, the narrowest row it spans.
+        let (left, rightmost) = (0.2 * w * foot / h, w - 0.2 * w * foot / h);
+        let margin = (x0 - left).min(rightmost - x1);
+        // Within a pixel of an edge the answer may go either way.
+        if margin.abs() < 0.6 {
+            continue;
+        }
+        let said = placed_credit_is_cut((w, h), tw, &trapezoid, &[]);
+        assert_eq!(said, margin < 0.0, "w {w}: box {x0}..{x1} against {left}..{rightmost}");
+        if said { cut += 1 } else { whole += 1 }
+    }
+    assert!(cut > 0 && whole > 0, "the sweep sees both: {cut} cut, {whole} whole");
 }
 
 /// A credit that fits the frame within its right margin is drawn whole, nudged into the margin,

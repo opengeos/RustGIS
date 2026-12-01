@@ -87,12 +87,37 @@ pub(super) fn finish_frame(
     kept_clear.extend(draw_sections(&mut pm, sections, ppp));
     pm.layer(None);
     let (w, h) = (pm.width() as f32 / ppp as f32, pm.height() as f32 / ppp as f32);
-    let (inset, cut) = crate::attribution_text(&attribution).map_or(((0.0, 0.0), false), |(_, tw)| match shape {
+    let tw = crate::attribution_text(&attribution).map(|(_, tw)| tw);
+    let inset = tw.map_or((0.0, 0.0), |tw| match shape {
         Some(s) if !matches!(s, FrameShape::Rectangle) => attribution_in_shape((w, h), tw, s, &kept_clear),
-        _ => (attribution_inset((w, h), tw, &kept_clear), tw > w),
+        _ => attribution_inset((w, h), tw, &kept_clear),
     });
     crate::draw_attribution(&mut pm, &attribution, ppp as f32, inset);
+    let cut = tw.is_some_and(|tw| credit_leaves_frame((w, h), tw, inset, shape, ppp as f32));
     (pm, cut)
+}
+
+/// Whether the credit `tw` points wide that [`crate::draw_attribution`] writes `inset` further in
+/// (up, in) on a frame `w` × `h` points reaches outside the frame's `shape`, so that its ends are
+/// cut off. Judged on the credit as drawn, not on the search that placed it: at the frame's own
+/// pixels, a pixel of the credit's box counting as inside the shape when its centre is, so it errs
+/// by half a pixel at most either way, the resolution the credit is drawn at. A rectangle's credit
+/// is cut when it is wider than the frame; `attribution_center` keeps it inside otherwise.
+pub(super) fn credit_leaves_frame((w, h): (f32, f32), tw: f32, (bottom, right): (f32, f32), shape: Option<&FrameShape>, ppp: f32) -> bool {
+    if tw > w {
+        return true;
+    }
+    let Some(shape) = shape.filter(|s| !matches!(s, FrameShape::Rectangle)) else { return false };
+    let size = crate::ATTRIBUTION_SIZE;
+    // The box [`attribution_inset`] keeps clear of the labels: the credit's width, its height with
+    // its halo.
+    let (x0, y0) = (crate::attribution_center(w, tw, right) - tw / 2.0, h - bottom - size * 0.9 - size * 0.8);
+    let (cols, rows) = ((tw * ppp).floor().max(1.0) as u32, (size * 1.6 * ppp).floor().max(1.0) as u32);
+    let (Some(mut mask), Some(path)) = (Mask::new(cols, rows), Rect::from_xywh(0.0, 0.0, w, h).and_then(|r| shape_path(shape, r))) else {
+        return false;
+    };
+    mask.fill_path(&path, FillRule::Winding, false, Transform::from_translate(-x0, -y0).post_scale(ppp, ppp));
+    mask.data().contains(&0)
 }
 
 /// How far further in (up from the bottom, in from the right, in points) the attribution `tw`
@@ -149,16 +174,16 @@ pub(super) fn attribution_mask_scale((w, h): (f32, f32)) -> f32 {
 /// every one of the `labels`, against the right end of its room there. One that no row holds so
 /// is centred on the widest room clear of them (of rows with none, on the widest inside the
 /// shape), the lowest of those as wide; on a shape lower than the credit everywhere, which has
-/// no such row, it lies across the shape's middle. Also whether it is cut off: the room it is
-/// centred on is shorter than it.
-pub(super) fn attribution_in_shape((w, h): (f32, f32), tw: f32, shape: &FrameShape, labels: &[(Edge, [f32; 4])]) -> ((f32, f32), bool) {
+/// no such row, it lies across the shape's middle (see [`credit_leaves_frame`] for whether that
+/// leaves it cut off).
+pub(super) fn attribution_in_shape((w, h): (f32, f32), tw: f32, shape: &FrameShape, labels: &[(Edge, [f32; 4])]) -> (f32, f32) {
     let size = crate::ATTRIBUTION_SIZE;
     // The shape at a cell a point (fewer on a huge frame), cut as the frame's drawing is
     // ([`shape_path`]).
     let scale = attribution_mask_scale((w, h));
     let (cols, rows) = ((w * scale).ceil().max(1.0) as u32, (h * scale).ceil().max(1.0) as u32);
-    let Some(mut mask) = Mask::new(cols, rows) else { return ((0.0, 0.0), false) };
-    let Some(path) = Rect::from_xywh(0.0, 0.0, w, h).and_then(|r| shape_path(shape, r)) else { return ((0.0, 0.0), false) };
+    let Some(mut mask) = Mask::new(cols, rows) else { return (0.0, 0.0) };
+    let Some(path) = Rect::from_xywh(0.0, 0.0, w, h).and_then(|r| shape_path(shape, r)) else { return (0.0, 0.0) };
     mask.fill_path(&path, FillRule::Winding, true, Transform::from_scale(scale, scale));
     // The rows the credit takes, its halo included, and the gaps at its right and from a label.
     let band = ((size * 1.6 * scale).ceil() as u32).min(rows);
@@ -212,15 +237,7 @@ pub(super) fn attribution_in_shape((w, h): (f32, f32), tw: f32, shape: &FrameSha
         None => (widest.1 / scale, widest.2),
     };
     let cy = (foot - band as f32 / 2.0) / scale;
-    // Cut off when the room it is centred on, where it is placed (the widest clear of the labels
-    // when no row holds it so), is shorter than it: a verdict of the placement itself, so the two
-    // can't disagree.
-    // The mask counts only the cells wholly inside the shape, so a room is up to a cell short at
-    // each end, and more points a cell on a frame searched at a coarser scale: two cells of
-    // slack, not to say cut a credit that fits.
-    let room_there = widest.0.0.max(widest.0.1) as f32;
-    let cut = lowest.is_none() && room_there + 2.0 < tw * scale;
-    ((h - size * 0.9 - cy, w - cx - tw.min(w) / 2.0 - margin), cut)
+    (h - size * 0.9 - cy, w - cx - tw.min(w) / 2.0 - margin)
 }
 
 pub(super) fn shape_path(shape: &FrameShape, r: Rect) -> Option<tiny_skia::Path> {
