@@ -116,7 +116,7 @@ pub fn traces_fit(r: &Raster, metres: f64, traces: usize) -> Result<(), Unlit> {
     #[cfg(test)]
     let limit = tests_hooks::limit(&r.name).unwrap_or(limit);
     let bytes = traced_bytes(r, metres, traces);
-    if bytes > limit { Err(Unlit::TraceTooLarge { bytes, limit }) } else { Ok(()) }
+    if bytes > limit { Err(Unlit::TraceTooLarge { traces, bytes, limit }) } else { Ok(()) }
 }
 
 /// Test hooks, by the raster's name so tests running at once don't meet: a limit in place of the
@@ -376,7 +376,7 @@ mod tests {
         let r = Raster::new("joins", 100, 100, vec![vec![250.0; 10_000]], gt, Crs::WebMercator, None, ColorHint::Gray, "Float32").unwrap();
         let two = traced_bytes(&r, 90.0, 2);
         limit_for("joins", two - 1);
-        assert_eq!(traces_fit(&r, 90.0, 2).err(), Some(Unlit::TraceTooLarge { bytes: two, limit: two - 1 }));
+        assert_eq!(traces_fit(&r, 90.0, 2).err(), Some(Unlit::TraceTooLarge { traces: 2, bytes: two, limit: two - 1 }));
         let ok =
             Raster::new("joins fits", 100, 100, vec![vec![250.0; 10_000]], gt, Crs::WebMercator, None, ColorHint::Gray, "Float32").unwrap();
         limit_for("joins fits", two);

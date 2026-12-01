@@ -1250,8 +1250,8 @@ fn unlit_said(not_drawn: &str, e: crate::shadow::Unlit) -> String {
             bytes >> 20,
             limit >> 20
         ),
-        Unlit::TraceTooLarge { bytes, limit } => format!(
-            "{not_drawn}: its trace over the smoothed heights needs {} MiB, more than the {} MiB planned for it: {clip}",
+        Unlit::TraceTooLarge { traces, bytes, limit } => format!(
+            "{not_drawn}: its smoothed heights and the {traces} traces reading them need {} MiB, more than the {} MiB planned for them: {clip}",
             bytes >> 20,
             limit >> 20
         ),
@@ -4274,8 +4274,11 @@ mod tests {
         use crate::shadow::Unlit;
         let smoothing = unlit_said("Cast shadows aren't drawn", Unlit::TooLarge { bytes: 3 << 20, limit: 2 << 20 });
         assert!(smoothing.contains("smoothing its heights") && smoothing.contains("3 MiB"), "{smoothing}");
-        let trace = unlit_said("Cast shadows aren't drawn", Unlit::TraceTooLarge { bytes: 3 << 20, limit: 2 << 20 });
-        assert!(trace.contains("its trace over the smoothed heights") && !trace.contains("smoothing its"), "{trace}");
+        let trace = unlit_said("Cast shadows aren't drawn", Unlit::TraceTooLarge { traces: 3, bytes: 3 << 20, limit: 2 << 20 });
+        assert!(
+            trace.contains("its smoothed heights and the 3 traces reading them need 3 MiB") && !trace.contains("smoothing its"),
+            "{trace}"
+        );
     }
 
     /// A grid that reads another's smoothed heights plans all the traces reading them together, its
@@ -4307,7 +4310,7 @@ mod tests {
         light_hooks::release(name);
         assert!(one_held, "one trace runs, the other is refused");
         let running = grids.iter().filter(|g| **g == CastShadows::Pending).count();
-        let refused = grids.iter().filter(|g| matches!(g, CastShadows::Unavailable(e) if e.contains("its trace"))).count();
+        let refused = grids.iter().filter(|g| matches!(g, CastShadows::Unavailable(e) if e.contains("traces reading them"))).count();
         assert_eq!((running, refused), (1, 1), "one grid smooths and traces, the other's trace doesn't fit beside it");
         assert_eq!(crate::generalize::smoothings_of(name), 1);
     }
@@ -4345,7 +4348,7 @@ mod tests {
         let grids: Vec<_> = suns.iter().map(|(sun, owner)| sun.cast_shadows(false, *owner, || {})).collect();
         light_hooks::release(name);
         assert!(two_held, "two traces run, the third is refused: {grids:?}");
-        let refused = grids.iter().position(|g| matches!(g, CastShadows::Unavailable(e) if e.contains("its trace")));
+        let refused = grids.iter().position(|g| matches!(g, CastShadows::Unavailable(e) if e.contains("traces reading them")));
         assert_eq!(grids.iter().filter(|g| **g == CastShadows::Pending).count(), 2, "{grids:?}");
         let refused = refused.expect("the third sun's trace is refused");
         for (sun, owner) in &suns {
