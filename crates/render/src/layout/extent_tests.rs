@@ -363,3 +363,28 @@ fn a_number_the_row_would_push_off_the_frame_stays_at_its_centre() {
     assert_eq!(said(&drawn), [("1", COLORS[0]), ("2", COLORS[1])]);
     assert_eq!(drawn[0].2, drawn[1].2, "both stay at the one centre: {drawn:?}");
 }
+
+/// A row that doesn't fit the frame whole isn't used: three outlines with one centre on a frame too
+/// narrow for it keep one place, not a middle number in the row's middle with the others on it.
+#[test]
+fn a_row_too_wide_for_the_frame_is_not_used_by_halves() {
+    let mut l = page_at(&[((0.0, 0.0), 2e7), ((0.0, 0.0), 5e7), ((0.0, 0.0), 8e7)], true, &COLORS);
+    l.elements.last_mut().unwrap().w = 3.0;
+    let drawn = written(&l, Map::new("Over"), &COLORS);
+    assert_eq!(drawn.len(), 3, "{drawn:?}");
+    assert!(drawn.iter().all(|d| d.2 == drawn[0].2), "all at the one centre, as without the row: {drawn:?}");
+}
+
+/// Numbers linked by a chain of near pairs are one row, not the ones near the first alone.
+#[test]
+fn numbers_in_a_chain_of_near_places_are_one_row() {
+    let size = 13.3;
+    let chain = [(100.0, 50.0), (100.0 + 0.9 * size, 50.0), (100.0 + 1.8 * size, 50.0)];
+    let apart = set_apart(&chain, size, |_| true);
+    assert!(apart.windows(2).all(|w| w[1].0 - w[0].0 >= size), "{apart:?}");
+    // Places far from one another keep theirs.
+    let far = [(10.0, 10.0), (200.0, 10.0)];
+    assert_eq!(set_apart(&far, size, |_| true), far);
+    // A row that doesn't fit leaves the group where it was.
+    assert_eq!(set_apart(&chain, size, |at| at.0 >= 100.0 && at.0 <= 101.0), chain);
+}

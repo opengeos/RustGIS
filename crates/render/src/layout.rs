@@ -539,17 +539,14 @@ fn draw_page(
                 let (cw, ch) = (frame_pm.width(), frame_pm.height());
                 let size = EXTENT_NUMBER_SIZE * 1.33 * fppp as f32;
                 // Numbers that would fall on one another (outlines with one centre) are set apart
-                // in a row there, so each outline keeps one that can be told apart (#3528). A clear
-                // outline has none to set apart; a number the row would push off the frame stays
-                // where it was, as it would without the row.
+                // in a row there, so each outline keeps one that can be told apart (#3528); a row
+                // the frame can't hold whole isn't used, and a clear outline has no place in one.
                 let drawn: Vec<_> = numbers.into_iter().filter(|(_, color, _)| color.a() > 0).collect();
-                let apart = set_apart(&drawn.iter().map(|n| n.2).collect::<Vec<_>>(), size);
-                for ((n, color, was), moved) in drawn.into_iter().zip(apart) {
+                let on = |at| on_frame(mask.as_ref(), (cw, ch), at);
+                let apart = set_apart(&drawn.iter().map(|n| n.2).collect::<Vec<_>>(), size, on);
+                for ((n, color, was), (nx, ny)) in drawn.into_iter().zip(apart) {
                     // Its middle is on the frame (inside its shape) for it to have a number at all.
-                    let at = [moved, was].into_iter().find(|&at| on_frame(mask.as_ref(), (cw, ch), at));
-                    if on_frame(mask.as_ref(), (cw, ch), was)
-                        && let Some((nx, ny)) = at
-                    {
+                    if on(was) {
                         text::text_at(&mut frame_pm, &n.to_string(), nx, ny, size, color, true, text::Align::Center, true);
                     }
                 }

@@ -693,24 +693,43 @@ pub fn extent_number_mm(
 }
 
 /// The places of numbers of `size` pixels (their font size), with the ones that fall on one
-/// another (within `size` of the first of them, each way) spread in a row across that point, in
-/// list order, 1.3 × `size` apart (room for two digits, as many as 16 outlines need), centred
-/// where they fall. Numbers nowhere near another keep their place (#3528).
-pub(super) fn set_apart(places: &[(f32, f32)], size: f32) -> Vec<(f32, f32)> {
+/// another (within `size` each way, linked to the first by a chain of such pairs) spread in a row
+/// across their middle, in list order, 1.3 × `size` apart (room for two-digit numbers), where
+/// `fits` says every place of the row is usable; else they keep their places, as without a row. Numbers
+/// nowhere near another keep theirs (#3528).
+pub(super) fn set_apart(places: &[(f32, f32)], size: f32, fits: impl Fn((f32, f32)) -> bool) -> Vec<(f32, f32)> {
+    let near = |a: (f32, f32), b: (f32, f32)| (a.0 - b.0).abs() < size && (a.1 - b.1).abs() < size;
     let mut out = places.to_vec();
     let mut placed = vec![false; places.len()];
     for first in 0..places.len() {
         if placed[first] {
             continue;
         }
-        let (fx, fy) = places[first];
-        let on_it: Vec<usize> =
-            (first..places.len()).filter(|&i| !placed[i] && (places[i].0 - fx).abs() < size && (places[i].1 - fy).abs() < size).collect();
-        let middle = on_it.iter().map(|&i| places[i].0).sum::<f32>() / on_it.len() as f32;
-        for (k, &i) in on_it.iter().enumerate() {
-            placed[i] = true;
-            if on_it.len() > 1 {
-                out[i].0 = middle + (k as f32 - (on_it.len() - 1) as f32 / 2.0) * size * 1.3;
+        placed[first] = true;
+        let mut group = vec![first];
+        let mut at = 0;
+        while at < group.len() {
+            for other in 0..places.len() {
+                if !placed[other] && near(places[group[at]], places[other]) {
+                    placed[other] = true;
+                    group.push(other);
+                }
+            }
+            at += 1;
+        }
+        if group.len() < 2 {
+            continue;
+        }
+        group.sort_unstable();
+        let middle = group.iter().map(|&i| places[i].0).sum::<f32>() / group.len() as f32;
+        let row: Vec<(f32, f32)> = group
+            .iter()
+            .enumerate()
+            .map(|(k, &i)| (middle + (k as f32 - (group.len() - 1) as f32 / 2.0) * size * 1.3, places[i].1))
+            .collect();
+        if row.iter().all(|&at| fits(at)) {
+            for (&i, at) in group.iter().zip(row) {
+                out[i] = at;
             }
         }
     }
