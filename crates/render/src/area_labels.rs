@@ -405,8 +405,9 @@ fn narrow(rings: &mut [Vec<(f32, f32)>], aspect: f32) -> f32 {
 }
 
 /// Whether a box `w` by `h` centred on a point lies whole inside `rings`, holes kept out (#3500):
-/// the circle round the box, narrowed as [`pole`] narrows them, is inside. So a box that only just
-/// fits may be refused, never one sticking out taken.
+/// the circle round the box, narrowed as [`pole`] narrows them, is inside, so a box that only just
+/// fits may be refused. Inside the rings as given: of an outline of more than about
+/// [`MAX_VERTICES`], the thinned one [`pole`] searches too, whose chords may pass over a notch.
 pub(super) fn holds(mut rings: Vec<Vec<(f32, f32)>>, (w, h): (f32, f32)) -> impl Fn((f32, f32)) -> bool {
     let aspect = narrow(&mut rings, w / h);
     let reach = (w / aspect).hypot(h) / 2.0;

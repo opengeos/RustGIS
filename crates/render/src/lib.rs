@@ -6916,6 +6916,7 @@ fn render_frame(
                                     let holds = area_labels::holds(rings.clone(), (w, h));
                                     // Clear of a label of its size at the place before.
                                     let (across, down) = (w + 2.0 * class.clearance, h + 2.0 * class.clearance);
+                                    // (Two opposite corners stand for the box: the view is a rectangle.)
                                     let seen = |(x, y): (f32, f32)| {
                                         [(x - w / 2.0, y - h / 2.0), (x + w / 2.0, y + h / 2.0)]
                                             .into_iter()
