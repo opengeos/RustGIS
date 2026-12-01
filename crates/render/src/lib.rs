@@ -2771,6 +2771,9 @@ struct Candidate {
     /// Its class removes duplicates (#2847): left out within this many points of a label placed
     /// before it for another feature of its layer and class with the same text. None keeps it.
     remove_duplicates: Option<f32>,
+    /// Its feature is a point: it goes over an obstacle where that point is, whichever layer
+    /// holds it (#3526: an annotation on its source's point).
+    marks_point: bool,
 }
 
 impl Candidate {
@@ -2910,6 +2913,7 @@ impl From<(PlacedLabel, f64, rustgis_map::LabelKey)> for Candidate {
             line: None,
             row: usize::MAX,
             remove_duplicates: None,
+            marks_point: false,
         }
     }
 }
@@ -7193,6 +7197,7 @@ fn render_frame(
                                 line: line_places.take(),
                                 row,
                                 remove_duplicates: class.remove_duplicates,
+                                marks_point: is_point,
                             });
                         }
                     }
@@ -9048,7 +9053,7 @@ fn place_labels_with_previews(
         let fallbacks = head.line.as_mut().map(|line| std::mem::take(&mut line.fallbacks)).unwrap_or_default();
         // Siblings are contiguous: hold just one temporary preview until the group finishes.
         let mut pending = None;
-        for Candidate { label: mut l, key, weight, alternatives, curves, line, remove_duplicates, .. } in
+        for Candidate { label: mut l, key, weight, alternatives, curves, line, remove_duplicates, marks_point, .. } in
             std::iter::once(head).chain(fallbacks)
         {
             let c = l.collide;
@@ -9060,7 +9065,8 @@ fn place_labels_with_previews(
             let collide = l.collide;
             // Whether a box is taken for this label: by a label placed before it, or by a point
             // it keeps off.
-            let taken = |b: &[f32; 4]| grid.hits(b) || obstacles.hits(b, weight, (key.0, key.1));
+            let marked = feature.filter(|_| marks_point);
+            let taken = |b: &[f32; 4]| grid.hits(b) || obstacles.hits(b, weight, (key.0, key.1), marked);
             let (has_text, has_icon) = (!l.text.is_empty(), l.icon.is_some());
             // Its own place, else the first alternative where all of it shows (the text moves there;
             // an icon stays).
@@ -9421,8 +9427,8 @@ impl LabelGrid {
 /// The points labels keep off ([`Obstacle`]), their boxes in a grid of their own.
 struct Obstacles {
     grid: LabelGrid,
-    /// Each box's owner and weight, in the grid's order.
-    who: Vec<((u32, u64), u8)>,
+    /// Each point's owner, weight and place, in the grid's order.
+    who: Vec<((u32, u64), u8, [f32; 2])>,
     /// The heaviest: a label above it has nothing to look for.
     heaviest: u8,
 }
@@ -9438,16 +9444,23 @@ impl Obstacles {
                 continue;
             }
             out.grid.insert(b);
-            out.who.push((o.owner, o.weight));
+            out.who.push((o.owner, o.weight, [o.x, o.y]));
             out.heaviest = out.heaviest.max(o.weight);
         }
         out
     }
 
-    /// Whether a label of `weight` of the feature `owner` keeps off a point in the box: one
-    /// weighing at least as much, of another feature.
-    fn hits(&self, b: &[f32; 4], weight: u8, owner: (u32, u64)) -> bool {
-        weight <= self.heaviest && self.grid.hits_where(b, |i| self.who.get(i).is_some_and(|&(o, w)| w >= weight && o != owner))
+    /// Whether a label of `weight` of the feature `owner`, marking the point at `marked` if its
+    /// feature is one, keeps off a point in the box: one weighing at least as much, of another
+    /// feature, and not where the label's own point is (within the point of the screen obstacles
+    /// are merged by).
+    fn hits(&self, b: &[f32; 4], weight: u8, owner: (u32, u64), marked: Option<[f32; 2]>) -> bool {
+        weight <= self.heaviest
+            && self.grid.hits_where(b, |i| {
+                self.who
+                    .get(i)
+                    .is_some_and(|&(o, w, [x, y])| w >= weight && o != owner && marked.is_none_or(|[mx, my]| (x - mx).hypot(y - my) >= 1.0))
+            })
     }
 }
 
@@ -10369,6 +10382,7 @@ mod tests {
             line: None,
             row: 0,
             remove_duplicates: None,
+            marks_point: false,
         };
         let at = |p: &Placement| p.labels.iter().map(|l| (l.text.clone(), l.x, l.y)).collect::<Vec<_>>();
         // None: left out, as before.
@@ -10412,6 +10426,7 @@ mod tests {
             line: None,
             row: 0,
             remove_duplicates: None,
+            marks_point: false,
             alternatives: vec![other.clone()],
         };
         let blocker = label("Blocker", 100.0, None, 0.0);
@@ -10451,6 +10466,7 @@ mod tests {
             line: None,
             row: 0,
             remove_duplicates: None,
+            marks_point: false,
             alternatives: vec![alternative.clone()],
         };
         let projected = tilt_candidate(c, &|x, y| (y > 50.0).then_some((2.0 * x + 10.0, 2.0 * y))).unwrap();
@@ -10479,6 +10495,7 @@ mod tests {
             line: None,
             row: 0,
             remove_duplicates: None,
+            marks_point: false,
         };
         let c = tilt_candidate(offer((10.0, 50.0), vec![(10.0, 60.0), (10.0, 150.0), (20.0, 160.0)]), &at).unwrap();
         assert_eq!((c.label.x, c.label.y), (1010.0, 150.0));
@@ -10536,6 +10553,7 @@ mod tests {
                         line: None,
                         row: usize::MAX,
                         remove_duplicates: None,
+                        marks_point: false,
                     }
                 })
                 .collect()

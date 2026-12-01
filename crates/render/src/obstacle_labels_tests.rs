@@ -349,7 +349,7 @@ fn points_in_one_point_of_the_screen_are_one_obstacle() {
     let held = gathered(&mut m, &v, v).obstacles;
     assert_eq!(held.len(), 2, "{held:?}");
 
-    // Two features in one place, labelled on their points: neither goes over the other.
+    // Two features in one place, labelled on their points: it is the point each marks.
     let mut m = Map::new("Map");
     let here = Coord::new(0.0, 0.0);
     let id = points(&mut m, "towns", &[(here, Some("Town")), (here, None)]);
@@ -358,7 +358,7 @@ fn points_in_one_point_of_the_screen_are_one_obstacle() {
     l.labels.default.field = "name".into();
     l.labels.default.placement = LabelPlacement::Center;
     l.labels.obstacle_weight = 5;
-    assert_eq!(placed(&mut m, &v), None);
+    assert!(placed(&mut m, &v).is_some());
 
     // One feature of two points in one place: still its own.
     let mut m = Map::new("Map");
@@ -407,4 +407,32 @@ fn a_markers_outline_reaches_as_far_as_it_is_drawn() {
     l.renderer = rustgis_map::Renderer::Single(rustgis_map::Symbol { size: 2.0, stroke_width: 20.0, ..l.symbol(0) });
     let r = gathered(&mut m, &view(), view()).obstacles[0].r;
     assert!((r - 11.2).abs() < 0.01, "{r}");
+}
+
+/// A label never keeps off an obstacle where the point it marks is, whichever layer holds it:
+/// an annotation on its source's point, a layer added twice. A polygon's label marks no point,
+/// so one at its label point is in its way.
+#[test]
+fn a_label_goes_over_the_point_it_marks_in_any_layer() {
+    let v = view();
+    let (mut m, id) = town();
+    m.layer_mut(id).unwrap().labels.default.placement = LabelPlacement::Center;
+    let mut off = m.clone();
+    obstacle(&mut m, Coord::new(0.0, 0.0), 10);
+    assert!(placed(&mut m, &v).is_some());
+    // Off its point, it is in the way.
+    obstacle(&mut off, at(&v, (404.0, 300.0)), 10);
+    assert!(placed(&mut off, &v).is_none());
+    let mut m = Map::new("Map");
+    let h = 0.1;
+    let ring = [(-h, -h), (h, -h), (h, h), (-h, h), (-h, -h)].map(|(x, y)| Coord::new(x, y)).to_vec();
+    let mut d = Dataset::new("areas", GeometryType::Polygon, vec![Field::new("name", FieldType::Text)]);
+    d.push(Some(Geometry::Polygon(vec![vec![ring]])), vec![Value::Text("Town".into())]);
+    let id = m.add_dataset(d);
+    let l = m.layer_mut(id).unwrap();
+    l.labels.enabled = true;
+    l.labels.default.field = "name".into();
+    assert!(placed(&mut m, &v).is_some());
+    obstacle(&mut m, Coord::new(0.0, 0.0), 10);
+    assert!(placed(&mut m, &v).is_none());
 }
