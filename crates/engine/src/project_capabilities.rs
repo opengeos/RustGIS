@@ -2030,7 +2030,8 @@ mod tests {
         while listener.accept().is_ok() {}
         assert!(command_uses_legend_one_row("project.openText", &json!({"text": text})));
         for _ in 0..20 {
-            assert_eq!(listener.accept().map(|_| ()).unwrap_err().kind(), std::io::ErrorKind::WouldBlock, "the raster was read");
+            let nothing = listener.accept().err().map(|e| e.kind());
+            assert_eq!(nothing, Some(std::io::ErrorKind::WouldBlock), "the raster was read");
             std::thread::sleep(std::time::Duration::from_millis(50)); // test-wait: a read that must not happen signals nothing, so a stray one gets time to arrive
         }
     }
@@ -2101,8 +2102,8 @@ mod tests {
         }
         for _ in 0..20 {
             for (capability, wanted, listener) in &listeners {
-                let nothing = listener.accept().map(|_| ()).unwrap_err().kind();
-                assert_eq!(nothing, std::io::ErrorKind::WouldBlock, "{capability} {wanted}: the raster was read");
+                let nothing = listener.accept().err().map(|e| e.kind());
+                assert_eq!(nothing, Some(std::io::ErrorKind::WouldBlock), "{capability} {wanted}: the raster was read");
             }
             std::thread::sleep(std::time::Duration::from_millis(50)); // test-wait: a read that must not happen signals nothing, so a stray one gets time to arrive
         }
@@ -2120,6 +2121,7 @@ mod tests {
         let mut layouts = vec![plain; crate::project::MAX_LAYOUTS];
         layouts.push(with_font);
         text["layouts"] = Value::Array(layouts);
+        assert_eq!(Project::from_json(&text.to_string()).unwrap().layouts.len(), crate::project::MAX_LAYOUTS, "loading cuts it");
         assert!(command_uses_north_arrow_font("project.openText", &json!({"text": text.to_string()})));
     }
 
