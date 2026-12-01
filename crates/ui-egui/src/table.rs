@@ -87,7 +87,7 @@ impl RowOrder {
             }
             if let Some((c, asc)) = sort {
                 indices.sort_by(|a, b| {
-                    // Not `Value`'s `partial_cmp`: that isn't a total order (#3483).
+                    // Not `Value`'s `partial_cmp`, which isn't a total order: see `cmp_values`.
                     let o = cmp_values(ds.value(*a, c), ds.value(*b, c));
                     if asc { o } else { o.reverse() }
                 });
@@ -1232,6 +1232,8 @@ mod tests {
                 i += 1;
             }
         }
+        let reversed: Vec<_> = expected.iter().rev().cloned().collect();
+        assert_eq!(row_order(&values, false, "", None), reversed);
     }
 
     #[test]
