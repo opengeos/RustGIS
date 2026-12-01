@@ -188,6 +188,7 @@ const COMMAND_CAPABILITIES: &[(&str, CommandCheck)] = &[
     ("layout-legend-class-labels", command_uses_legend_class_labels),
     ("layout-legend-counts", command_uses_legend_counts),
     ("layout-legend-subtitle", command_uses_legend_subtitle),
+    ("layout-legend-patch-size", command_uses_legend_patch_size),
     ("layout-legend-nested-sizes", command_uses_legend_nested_sizes),
     ("layout-extent-indicators", command_uses_extent_indicators),
     ("layout-extent-numbers", command_numbers_extents),
@@ -757,6 +758,29 @@ fn command_uses_legend_subtitle(id: &str, params: &Value) -> bool {
         "script.run" => params.get("script").and_then(Value::as_str).is_some_and(|s| script_uses(s, command_uses_legend_subtitle)),
         _ => false,
     }
+}
+
+/// A layout command that gives a legend patches of another size than the default (#3559): an older
+/// reader ignores `patchWidth` and `patchHeight`, and a legend saved with them, drawing the
+/// patches at the default. The defaults and `null` ask for what it draws.
+fn command_uses_legend_patch_size(id: &str, params: &Value) -> bool {
+    let (width, height) = (crate::cmd::layout::legend_patch_width_param(params), crate::cmd::layout::legend_patch_height_param(params));
+    match id {
+        "layout.addElement" | "layout.update" => {
+            width.is_ok_and(|w| w.is_some_and(|w| w != rustgis_map::layout::LEGEND_PATCH_WIDTH_PT))
+                || height.is_ok_and(|h| h.is_some_and(|h| h != rustgis_map::layout::LEGEND_PATCH_HEIGHT_PT))
+        }
+        "layout.import" | "report.existingTemplate" => {
+            imported_layout_uses(params, &["\"patch_width\"", "\"patch_height\""], legend_patch_features)
+        }
+        "script.run" => params.get("script").and_then(Value::as_str).is_some_and(|s| script_uses(s, command_uses_legend_patch_size)),
+        _ => false,
+    }
+}
+
+/// Whether a layout element is a legend whose patches aren't at the default size.
+fn legend_patch_features(e: &rustgis_map::layout::Element) -> bool {
+    e.kind.legend_patch_features()
 }
 
 /// A layout command that may give a frame more than one extent indicator, or names one of
@@ -1935,6 +1959,7 @@ fn layout_capabilities(layouts: &[rustgis_map::layout::Layout]) -> Vec<&'static 
         (elements().any(legend_labels_classes), "layout-legend-class-labels"),
         (elements().any(legend_counts_features), "layout-legend-counts"),
         (elements().any(legend_subtitle_features), "layout-legend-subtitle"),
+        (elements().any(legend_patch_features), "layout-legend-patch-size"),
         (elements().any(legend_nested_sizes_features), "layout-legend-nested-sizes"),
         (elements().any(extent_indicators_features), "layout-extent-indicators"),
         (elements().any(extent_numbers_features), "layout-extent-numbers"),
@@ -2456,6 +2481,7 @@ mod tests {
             (&["layout-extent-indicators"], "layout.addElement", json!({"kind": "extentIndicator", "frame": 1, "of": 2})),
             (&["layout-extent-numbers"], "layout.update", json!({"element": 1, "extentNumbers": true})),
             (&["layout-legend-subtitle"], "layout.update", json!({"element": 1, "subtitle": "a"})),
+            (&["layout-legend-patch-size"], "layout.update", json!({"element": 1, "patchWidth": 20})),
             (&["layout-legend-order"], "layout.update", json!({"element": 1, "layerOrder": ["a"]})),
             (&["layout-legend-column-breaks"], "layout.update", json!({"element": 1, "columnBreaks": ["a"]})),
             (&["layout-legend-one-row"], "layout.update", json!({"element": 1, "oneRow": true})),

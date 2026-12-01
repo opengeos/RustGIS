@@ -398,6 +398,12 @@ pub(in crate::cmd::layout) fn add_element(s: &mut Session, p: &Value) -> CmdResu
     if kind != "legend" && gives(p, "sizes") {
         return Err(ONLY_LEGEND_SIZES.into());
     }
+    if kind != "legend" && gives(p, "patchWidth") {
+        return Err(ONLY_LEGEND_PATCH_WIDTH.into());
+    }
+    if kind != "legend" && gives(p, "patchHeight") {
+        return Err(ONLY_LEGEND_PATCH_HEIGHT.into());
+    }
     if legend_names_param(p)?.is_some() && kind != "legend" {
         return Err(ONLY_LEGEND_NAMES.into());
     }
@@ -531,6 +537,8 @@ pub(in crate::cmd::layout) fn add_element(s: &mut Session, p: &Value) -> CmdResu
             let show_counts = legend_counts_param(p)?.map_or(FeatureCounts::Hidden, FeatureCounts::from_shown);
             let subtitle = legend_subtitle_param(p)?.unwrap_or_default();
             let sizes = legend_sizes_param(p)?.unwrap_or_default();
+            let patch_width = legend_patch_width_param(p)?.unwrap_or(rustgis_map::layout::LEGEND_PATCH_WIDTH_PT);
+            let patch_height = legend_patch_height_param(p)?.unwrap_or(rustgis_map::layout::LEGEND_PATCH_HEIGHT_PT);
             let one_row = legend_one_row_param(p)?.unwrap_or(false);
             columns_set_elsewhere(one_row, (&column_breaks, true), (columns, true), (fit, true))?;
             (
@@ -556,6 +564,8 @@ pub(in crate::cmd::layout) fn add_element(s: &mut Session, p: &Value) -> CmdResu
                     show_counts,
                     subtitle,
                     sizes,
+                    patch_width,
+                    patch_height,
                 },
             )
         }
@@ -1198,6 +1208,8 @@ const ADD_LEGEND_KEYS: &[&str] = &[
     "showLayerNames",
     "showCounts",
     "sizes",
+    "patchWidth",
+    "patchHeight",
     "color",
 ];
 
