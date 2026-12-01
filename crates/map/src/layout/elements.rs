@@ -597,10 +597,11 @@ impl TableListing<'_> {
                 None => (0..ds.features.len().min(limit)).collect(),
             };
         };
+        use std::ops::ControlFlow;
         let mut best = std::collections::BinaryHeap::new();
         let mut offer = |(read, row): (usize, usize)| {
             if stopped_at(read) {
-                return None;
+                return ControlFlow::Break(());
             }
             let next = Sorted { value: ds.value(row, field), lowered: None, row, descending };
             if best.len() < limit {
@@ -610,9 +611,9 @@ impl TableListing<'_> {
             {
                 *last = next.with_lowered();
             }
-            Some(())
+            ControlFlow::Continue(())
         };
-        // `None` once cancelled: what is kept by then is returned.
+        // Cancelled or walked to the end, what is kept by then is returned.
         let _ = match self.selected {
             Some(rows) => rows.into_iter().enumerate().try_for_each(&mut offer),
             None => (0..ds.features.len()).enumerate().try_for_each(&mut offer),
