@@ -2655,7 +2655,7 @@ fn other_way_round(a: &Raster, b: &Raster) -> String {
     let (white, black) = if a.white_is_zero { (a, b) } else { (b, a) };
     format!(
         "{0}'s values take 0 as white and {1}'s as black, so one mosaic can't hold both: invert {0} first, taking its values from the \
-         most they can be in Raster Calculator (255 - the raster for 8-bit values, 65535 - the raster for 16-bit, its largest value - the raster for floats)",
+         most they can be in Raster Calculator (255 - the raster for 8-bit values, 65535 - the raster for 16-bit, for floats the top of the scale both share - the raster)",
         white.name, black.name
     )
 }

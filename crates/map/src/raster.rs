@@ -865,7 +865,7 @@ impl RasterLayer {
     fn say_stored_values(&mut self, r: &Raster) {
         if !std::mem::replace(&mut self.values_checked, true) && r.white_is_zero && self.style.names_values() {
             let said = "its file says 0 is white: RustGIS before 0.10 inverted its values, and they are now read as stored. If its ranges, \
-                        classes, uneven percent clip or mask were set before 0.10, set them again";
+                        classes or mask were set before 0.10, set them again";
             self.look_lost = Some(self.look_lost.take().map_or_else(|| said.to_string(), |l| format!("{l}; {said}")));
         }
     }
@@ -2430,13 +2430,12 @@ impl RasterStyle {
         }
     }
 
-    /// Whether the style holds values of the raster's own (fixed bounds, classes, a mask), lights
-    /// them as heights, or clips more of one end than the other: what draws otherwise when the
-    /// values are the other way round. Histogram equalization moves by a few grey levels at most.
+    /// Whether the style holds values of the raster's own (fixed bounds, classes, a mask), or
+    /// lights them as heights: what draws otherwise when the values are the other way round. A
+    /// stretch worked out from the pixels draws the same ([`Normalizer::drawn`]).
     fn names_values(&self) -> bool {
         !matches!(self.renderer, RasterRenderer::Stretch { .. } | RasterRenderer::Rgb { .. })
             || matches!(self.stretch, Stretch::Custom { .. })
-            || matches!(self.stretch, Stretch::PercentClip { low, high } if low != high)
             || self.mask != RasterMask::default()
     }
 
@@ -2598,6 +2597,39 @@ impl Normalizer {
         Normalizer { lo, hi, cdf }
     }
 
+    /// The normaliser `style` draws `r`'s channel `channel` with, from its band's statistics `s`.
+    /// Where 0 is white ([`Raster::white_is_zero`]) a stretch's ramp is turned round, and so is
+    /// what isn't alike at both ends, so it draws as it would the values mirrored: a percent clip's
+    /// low end is the dark one, and equalization counts from the top.
+    pub fn drawn(style: &RasterStyle, r: &Raster, channel: usize, s: &BandStats) -> Normalizer {
+        if !r.white_is_zero || !matches!(style.renderer, RasterRenderer::Stretch { .. }) {
+            return Normalizer::for_channel(style.stretch, channel, s, &r.data_type);
+        }
+        let mut n = Normalizer::for_channel(style.stretch, channel, s, &r.data_type);
+        if matches!(style.stretch, Stretch::PercentClip { .. }) {
+            // From the statistics of the values mirrored about 0: a percentile counts up from the
+            // low end, so one counted down isn't another percentage counted up where values tie.
+            let mirrored = BandStats {
+                min: -s.max,
+                max: -s.min,
+                mean: -s.mean,
+                histogram: s.histogram.iter().rev().copied().collect(),
+                categories: None,
+                ..*s
+            };
+            let m = Normalizer::for_channel(style.stretch, channel, &mirrored, &r.data_type);
+            (n.lo, n.hi) = (-m.hi, -m.lo);
+        }
+        if let Some(cdf) = &mut n.cdf {
+            // The share of the cells below each bin, not up to it.
+            cdf.rotate_right(1);
+            if let Some(first) = cdf.first_mut() {
+                *first = 0.0;
+            }
+        }
+        n
+    }
+
     /// `v` scaled to 0–1 (clamped).
     pub fn t(&self, v: f64) -> f64 {
         let span = self.hi - self.lo;
@@ -2648,7 +2680,7 @@ impl<'a> Colorizer<'a> {
             .enumerate()
             .map(|(i, b)| {
                 let s = view_stats.and_then(|v| v.get(i)).or_else(|| r.bands.get(*b).map(|b| &b.stats));
-                s.map(|s| Normalizer::for_channel(style.stretch, i, s, &r.data_type)).unwrap_or(Normalizer { lo: 0.0, hi: 1.0, cdf: None })
+                s.map(|s| Normalizer::drawn(style, r, i, s)).unwrap_or(Normalizer { lo: 0.0, hi: 1.0, cdf: None })
             })
             .collect();
         let ramp_lut = match &style.renderer {
@@ -2862,7 +2894,7 @@ impl RasterLayer {
         let mask = &self.style.mask;
         match &self.style.renderer {
             RasterRenderer::Stretch { band, ramp, invert } => {
-                let n = stats(*band).map(|s| Normalizer::new(self.style.stretch, s, &r.data_type));
+                let n = stats(*band).map(|s| Normalizer::drawn(&self.style, r, 0, s));
                 let (lo, hi) = n.map(|n| (n.lo, n.hi)).unwrap_or((0.0, 1.0));
                 vec![RasterLegend::Ramp { ramp: ramp.clone(), invert: *invert != r.white_is_zero, high: fmt_num(hi), low: fmt_num(lo) }]
             }
@@ -3505,6 +3537,43 @@ mod tests {
         assert!(rl.lost_unsaid().iter().any(|n| format!("{n:?}").contains("0 is white")));
     }
 
+    /// However it is stretched, a raster whose 0 is white draws each value as one whose 0 is black
+    /// draws it mirrored, as it was drawn when its values were inverted as they were read (#2761).
+    #[test]
+    fn white_is_zero_draws_as_the_mirrored_values() {
+        let gt = GeoTransform { origin_x: 0.0, origin_y: 0.0, pixel_width: 1.0, pixel_height: -1.0 };
+        let of = |v: Vec<f32>| Raster::new("g", v.len() as u32, 1, vec![v], gt, Crs::LonLat, None, ColorHint::Gray, "UInt8").unwrap();
+        let spread: Vec<f32> = (0..2000).map(|i| ((i * i) % 211 + 20) as f32).collect();
+        // Nine cells in ten one value, and two values alone.
+        let skewed: Vec<f32> = (0..2000).map(|i| if i % 10 > 0 { 5.0 } else { (i % 250) as f32 }).collect();
+        let two: Vec<f32> = (0..2000).map(|i| if i % 10 > 0 { 0.0 } else { 255.0 }).collect();
+        for values in [spread, skewed, two] {
+            let mirrored = of(values.iter().map(|v| 255.0 - v).collect());
+            let mut white = of(values.clone());
+            white.white_is_zero = true;
+            for stretch in [
+                Stretch::None,
+                Stretch::MinMax,
+                Stretch::PercentClip { low: 0.5, high: 0.5 },
+                Stretch::PercentClip { low: 0.0, high: 25.0 },
+                Stretch::PercentClip { low: 10.0, high: 0.0 },
+                Stretch::StandardDeviation { n: 1.0 },
+                Stretch::HistogramEqualize,
+            ] {
+                for invert in [false, true] {
+                    let mut style = RasterStyle::default_for(&white);
+                    style.renderer = RasterRenderer::Stretch { band: 0, ramp: Ramp::gray(), invert };
+                    style.stretch = stretch;
+                    let (a, b) = (Colorizer::new(&style, &white, None), Colorizer::new(&style, &mirrored, None));
+                    for v in &values {
+                        let (a, b) = (a.color(&[*v], None).unwrap()[0], b.color(&[255.0 - v], None).unwrap()[0]);
+                        assert!(a.abs_diff(b) <= 1, "{stretch:?}, inverted {invert}, value {v}: {a}, not {b}");
+                    }
+                }
+            }
+        }
+    }
+
     /// A layer opened with its file missing is checked when the file is found: its style's values are
     /// said once, and not again by another repair (#2761).
     #[test]
@@ -3549,11 +3618,12 @@ mod tests {
         assert!(matches!(rl.legend()[0], RasterLegend::Ramp { invert: true, .. }));
         style.invert_ramp();
         assert_eq!(drawn(&style, &r), [dark, light]);
-        // Read again for a saved project: said for fixed bounds and an uneven clip alone.
+        // Read again for a saved project: said for fixed bounds alone.
         for (stretch, said) in [
             (Stretch::MinMax, false),
             (Stretch::PercentClip { low: 2.0, high: 2.0 }, false),
-            (Stretch::PercentClip { low: 0.0, high: 25.0 }, true),
+            (Stretch::PercentClip { low: 0.0, high: 25.0 }, false),
+            (Stretch::HistogramEqualize, false),
             (Stretch::custom(1.0, 2.0), true),
         ] {
             for (raster, white) in [(&r, true), (&plain, false)] {
