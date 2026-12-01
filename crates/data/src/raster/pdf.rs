@@ -432,10 +432,13 @@ fn layers_limited(name: &str, bytes: PdfData, page: Option<&str>, place: bool, m
     if only.is_none_or(str::is_empty) {
         add(&mut out, "", true, rgba(&none, None, OUTSIDE)?);
     }
-    // Nothing drawn at all (a copy that can't be decrypted, say): the page as one picture, which
-    // says its other pages itself.
+    // Nothing drawn at all (a copy that can't be decrypted, or a blank page): the page as one
+    // picture, which says its other pages itself; what was said of its layers is kept.
     if out.layers.is_empty() && only.is_none() {
-        out.lost = crate::loss::Notes::from(vec!["its PDF layers couldn't be drawn; the page is read as one picture"]);
+        if let Some(pages) = more_pages(number, count) {
+            out.lost.retain(|n| n.as_str() != pages);
+        }
+        out.lost.push("its PDF layers couldn't be drawn, or draw nothing on this page; the page is read as one picture");
         out.picture = Some(picture(&pdf, name, (number, count), place, max)?);
     } else if let [one] = empty.as_slice() {
         out.lost.push(format!("its PDF layer {one} has nothing on this page: left out"));
@@ -1202,7 +1205,13 @@ mod tests {
         // Groups, and nothing drawn (as when a copy can't be decrypted): said, and read as a picture.
         let all = read_layers("m", layered("", "<< >>").into(), None, true).unwrap();
         assert!(all.layers.is_empty());
-        assert_eq!(all.lost, ["its PDF layers couldn't be drawn; the page is read as one picture"]);
+        let blank = "its PDF layers couldn't be drawn, or draw nothing on this page; the page is read as one picture";
+        assert_eq!(all.lost, [blank]);
+        // What was said of the layers before is kept: a name cut, here.
+        let mut objects = layered_objects("", "<< >>");
+        objects[4] = format!("<< /Type /OCG /Name ({}) >>", "A".repeat(300));
+        let all = read_layers("m", build(&objects).into(), None, true).unwrap();
+        assert_eq!(all.lost, [format!("1 PDF layer names are cut to {MAX_NAME} characters").as_str(), blank]);
     }
 
     #[test]
