@@ -18,13 +18,70 @@ pub(super) enum Link {
     Overview { color: Rgba, width: f64 },
 }
 
-/// An element waiting for the frame of a map item (by its `uuid`) on its page.
+/// An element waiting for the frame of a map item (by its `uuid`) on its page, with what it is
+/// said as: counted once it links, so one left out says only that.
 pub(super) struct Linked {
     pub(super) page: usize,
     pub(super) element: u32,
     pub(super) map: String,
     pub(super) link: Link,
+    pub(super) counts: Counts,
 }
+
+/// What a surround or overview, or another item, counts in the layouts' notes ([`Tally`]'s
+/// fields of the same names), and what reading its text size noted.
+macro_rules! counts {
+    ($($field:ident),* $(,)?) => {
+        #[derive(Default)]
+        pub(super) struct Counts {
+            $(pub(super) $field: usize,)*
+            pub(super) notes: Report,
+        }
+
+        impl Counts {
+            /// Counted in the layouts' notes.
+            pub(super) fn add_to(self, tally: &mut Tally) {
+                $(tally.$field += self.$field;)*
+                tally.notes.merge_as("", &self.notes);
+            }
+
+            /// Added to these, waiting with them.
+            pub(super) fn merge(&mut self, other: Counts) {
+                $(self.$field += other.$field;)*
+                self.notes.merge_as("", &other.notes);
+            }
+        }
+    };
+}
+
+counts!(
+    north_arrows,
+    true_north,
+    turned_items,
+    numeric_formats,
+    numeric_sizes,
+    bar_styles,
+    bar_colors,
+    bar_units,
+    bar_divisions,
+    bar_subdivisions,
+    bar_values,
+    bar_layout,
+    bar_text_sizes,
+    bar_text_styles,
+    cut_texts,
+    braces,
+    overview_fills,
+    overview_ways,
+    cut_names,
+    pixels,
+    oversized,
+    tiny,
+    blended,
+    data_defined,
+    translucent,
+    not_exported,
+);
 
 /// The QGIS layout's map items that will come in, by (uuid, layout): those with an id, an extent
 /// and a place, looked at before its items are read, so that a surround whose map isn't on its
@@ -56,6 +113,7 @@ pub(super) fn link(layouts: &mut [ProjectLayout], tally: &mut Tally) {
     for l in std::mem::take(&mut tally.linked) {
         let Some(target) = layouts.get_mut(l.page) else { continue };
         let frame = maps.get(&(l.map, l.page)).copied();
+        let counts = l.counts;
         match (l.link, frame) {
             (Link::Overview { color, width }, Some(of)) if of != l.element => {
                 if let Some(e) = target.layout.element_mut(l.element) {
@@ -67,6 +125,7 @@ pub(super) fn link(layouts: &mut [ProjectLayout], tally: &mut Tally) {
                     }
                     shown.push(ExtentIndicator { of, color, width });
                     e.kind.set_extent_indicators(shown);
+                    counts.add_to(tally);
                 }
             }
             (Link::Overview { .. }, _) => tally.overviews_unlinked += 1,
@@ -76,10 +135,12 @@ pub(super) fn link(layouts: &mut [ProjectLayout], tally: &mut Tally) {
                 {
                     *frame = of;
                 }
+                counts.add_to(tally);
             }
             (Link::Numeric, Some(of)) => {
                 // `{scale}` prints the layout's first frame's scale.
                 tally.numeric_other += usize::from(target.layout.first_frame() != Some(of));
+                counts.add_to(tally);
             }
             (Link::Surround | Link::Numeric, None) => {
                 target.layout.remove(l.element);
@@ -106,16 +167,24 @@ pub(super) fn overviews(item: Node, page: usize, element: u32, tally: &mut Tally
             tally.overviews_unlinked += 1;
             continue;
         }
-        let (fill, outline, width, dash) = fill_of(o, &|c| c, &mut tally.notes);
-        let (color, width) = if outline.a() > 0 && width > 0.0 { (outline, width) } else { (fill.with_alpha(255), INDICATOR_WIDTH) };
-        tally.overview_fills += usize::from(fill.a() > 0);
-        tally.overview_ways += usize::from(
+        let mut counts = Counts::default();
+        let (fill, outline, width, dash) = fill_of(o, &|c| c, &mut counts.notes);
+        // An outline of no width is QGIS's hairline: RustGIS's thinnest indicator's width.
+        let drawn_outline = outline.a() > 0;
+        // Neither fill nor outline: QGIS draws nothing of it, nor does RustGIS.
+        if !drawn_outline && fill.a() == 0 {
+            continue;
+        }
+        let (color, width) =
+            if drawn_outline { (outline, if width > 0.0 { width } else { 1.0 }) } else { (fill.with_alpha(255), INDICATOR_WIDTH) };
+        counts.overview_fills += usize::from(fill.a() > 0);
+        counts.overview_ways += usize::from(
             o.attribute("inverted") == Some("1")
                 || o.attribute("centered") == Some("1")
                 || num(o, "blendMode").is_some_and(|b| b != 0.0)
                 || dash.is_some(),
         );
-        tally.linked.push(Linked { page, element, map, link: Link::Overview { color, width } });
+        tally.linked.push(Linked { page, element, map, link: Link::Overview { color, width }, counts });
     }
 }
 
@@ -139,10 +208,11 @@ pub(super) fn north_arrow(
         return;
     }
     // QGIS's arrow is a picture (an SVG); RustGIS draws its own, in ink faded as the item is.
-    tally.north_arrows += 1;
-    tally.turned_items += usize::from(place.turn.rem_euclid(360.0) != 0.0);
+    let mut counts = Counts { north_arrows: 1, ..Counts::default() };
+    counts.turned_items += usize::from(place.turn.rem_euclid(360.0) != 0.0);
     // Grid north 0 is the map's; true north 1 and an offset turn it from there.
-    tally.true_north += usize::from(num(item, "northMode").is_some_and(|m| m != 0.0) || num(item, "northOffset").is_some_and(|o| o != 0.0));
+    counts.true_north +=
+        usize::from(num(item, "northMode").is_some_and(|m| m != 0.0) || num(item, "northOffset").is_some_and(|o| o != 0.0));
     let mut kind = ElementKind::north_arrow(0);
     if let ElementKind::NorthArrow { fill, outline, .. } = &mut kind {
         (*fill, *outline) = (fade(*fill), fade(*outline));
@@ -151,7 +221,7 @@ pub(super) fn north_arrow(
     if let Some(e) = target.layout.element_mut(element) {
         e.background = backdrop(item, true, place.dpi, &fade);
     }
-    tally.linked.push(Linked { page: place.page, element, map, link: Link::Surround });
+    tally.linked.push(Linked { page: place.page, element, map, link: Link::Surround, counts });
 }
 
 /// Whether a scale bar's map comes in on its page: one whose map doesn't is left out, said, and
@@ -173,14 +243,15 @@ pub(super) fn scale_bar_item(
     tally: &mut Tally,
 ) {
     let map = item.attribute("mapUuid").map(str::trim).unwrap_or_default().to_string();
-    let (size, text_color, font) = text_style(item, tally);
+    let mut counts = Counts::default();
+    let (size, text_color, font) = text_style(item, &mut counts);
     let turned = place.turn.rem_euclid(360.0) != 0.0;
     let style = item.attribute("style").map(str::trim).unwrap_or("Single Box");
     let name = name_or(id, "Scale bar");
     let bounds = (place.x, place.y, place.w, place.h);
     if style == "Numeric" {
         let kept = size.clamp(1.0, 400.0);
-        tally.numeric_sizes += usize::from(kept != size);
+        counts.numeric_sizes += usize::from(kept != size);
         let mut kind = ElementKind::text("{scale}", kept, fade(text_color), false);
         if let ElementKind::Text { align, valign, font_name, rotation, .. } = &mut kind {
             // Across: left 0, centre 1, right 2; QGIS centres it down its box.
@@ -198,8 +269,8 @@ pub(super) fn scale_bar_item(
             e.background = backdrop(item, true, place.dpi, &fade);
         }
         // QGIS's number format (`1:25'000.5`) as RustGIS's (`1:25,000`), said.
-        tally.numeric_formats += 1;
-        tally.linked.push(Linked { page: place.page, element, map, link: Link::Numeric });
+        counts.numeric_formats += 1;
+        tally.linked.push(Linked { page: place.page, element, map, link: Link::Numeric, counts });
         return;
     }
     let (style, exact) = match style {
@@ -210,8 +281,8 @@ pub(super) fn scale_bar_item(
         // A double box, a hollow bar and a style of a plugin: RustGIS's alternating bar.
         _ => (ScaleBarStyle::Alternating, false),
     };
-    tally.bar_styles += usize::from(!exact);
-    tally.turned_items += usize::from(turned);
+    counts.bar_styles += usize::from(!exact);
+    counts.turned_items += usize::from(turned);
     let line = style != ScaleBarStyle::Alternating;
     // Its lines' colour (a line's), its dark divisions' and its light ones'.
     let stroke = symbol_color(item, "lineSymbol").or_else(|| child(item, "strokeColor").and_then(rgba_of)).unwrap_or(Rgba::rgb(0, 0, 0));
@@ -223,7 +294,7 @@ pub(super) fn scale_bar_item(
     let color = if line { stroke } else { dark };
     // Its ticks' (a line's divisions' and subdivisions') colours too.
     let ticks = ["divisionLineSymbol", "subdivisionLineSymbol"].iter().filter_map(|t| symbol_color(item, t)).any(|c| line && c != color);
-    tally.bar_colors += usize::from(text_color != color || (!line && stroke != color) || ticks);
+    counts.bar_colors += usize::from(text_color != color || (!line && stroke != color) || ticks);
     let (units, abbr) = match item.attribute("unitType").map(str::trim).unwrap_or("meters") {
         "meters" | "m" => (ScaleUnits::Meters, Some("m")),
         "km" | "kilometers" => (ScaleUnits::Kilometers, Some("km")),
@@ -233,13 +304,15 @@ pub(super) fn scale_bar_item(
         // (millimetres to kilometres), said.
         _ => (ScaleUnits::Auto, None),
     };
-    tally.bar_units += usize::from(abbr.is_none());
+    counts.bar_units += usize::from(abbr.is_none());
     // The label QGIS prints for its units: none where it is RustGIS's abbreviation, and none in
     // RustGIS's choice of units (its own abbreviation, for what it counts in).
-    let label = item.attribute("unitLabelString").unwrap_or_default();
+    // No label written (QGIS before it had one): the abbreviation, as QGIS prints then. One
+    // written empty prints none, in both.
+    let label = item.attribute("unitLabelString").unwrap_or(abbr.unwrap_or_default());
     let unit_label = (abbr.is_some() && Some(label) != abbr).then(|| {
-        tally.cut_texts += usize::from(label.chars().nth(MAX_UNIT_LABEL_CHARS).is_some());
-        tally.braces += usize::from(label.contains(['{', '}']));
+        counts.cut_texts += usize::from(label.chars().nth(MAX_UNIT_LABEL_CHARS).is_some());
+        counts.braces += usize::from(label.contains(['{', '}']));
         as_written(&label.chars().take(MAX_UNIT_LABEL_CHARS).collect::<String>())
     });
     let count = |k: &str, max: usize, least: usize| {
@@ -248,16 +321,16 @@ pub(super) fn scale_bar_item(
     };
     let (divisions, more) = count("numSegments", MAX_SCALE_DIVISIONS, 1);
     let (before, more_before) = count("numSegmentsLeft", MAX_SCALE_BEFORE_ZERO, 0);
-    tally.bar_divisions += usize::from(more || more_before);
+    counts.bar_divisions += usize::from(more || more_before);
     // Subdivisions of its divisions (drawn by QGIS's line styles): left out, said.
-    tally.bar_subdivisions += usize::from(line && num(item, "numSubdivisions").is_some_and(|n| n > 1.0));
+    counts.bar_subdivisions += usize::from(line && num(item, "numSubdivisions").is_some_and(|n| n > 1.0));
     // A fixed value a division (`segmentSizeMode` 0): RustGIS picks its own to fit the bar's box.
-    tally.bar_values += usize::from(num(item, "segmentSizeMode").is_none_or(|m| m == 0.0));
+    counts.bar_values += usize::from(num(item, "segmentSizeMode").is_none_or(|m| m == 0.0));
     // Its labels over the middle of their division (1), its bar in the middle or right of its box,
     // its height and its lines' width other than RustGIS's (3 mm, 0.3 mm): drawn as RustGIS draws
     // a bar.
     let width = symbol_number(item, "lineSymbol", "line_width").or_else(|| num(item, "outlineWidth"));
-    tally.bar_layout += usize::from(
+    counts.bar_layout += usize::from(
         num(item, "labelHorizontalPlacement").is_some_and(|p| p != 0.0)
             || num(item, "alignment").is_some_and(|a| a != 0.0)
             || num(item, "height").is_some_and(|h| (h - 3.0).abs() > 1e-9)
@@ -291,17 +364,17 @@ pub(super) fn scale_bar_item(
         *fit = ScaleBarFit::AdjustDivisionValue;
         *font_name = font;
     }
-    tally.bar_text_sizes += usize::from(!LAYOUT_TEXT_SIZE.contains(&size));
+    counts.bar_text_sizes += usize::from(!LAYOUT_TEXT_SIZE.contains(&size));
     let element = target.layout.add(name, bounds, kind);
     if let Some(e) = target.layout.element_mut(element) {
         e.background = backdrop(item, true, place.dpi, &fade);
     }
-    tally.linked.push(Linked { page: place.page, element, map, link: Link::Surround });
+    tally.linked.push(Linked { page: place.page, element, map, link: Link::Surround, counts });
 }
 
 /// A surround's text style (`text-style`): its size in points, colour and installed font; its
 /// bold, italic, underline, buffer and shadow, which a scale bar's text lacks, counted.
-fn text_style(item: Node, tally: &mut Tally) -> (f64, Rgba, Option<String>) {
+fn text_style(item: Node, counts: &mut Counts) -> (f64, Rgba, Option<String>) {
     let Some(s) = child(item, "text-style") else { return (10.0, Rgba::rgb(0, 0, 0), None) };
     let (bold, italic) = labels::bold_italic(s);
     let styled = bold
@@ -313,9 +386,9 @@ fn text_style(item: Node, tally: &mut Tally) -> (f64, Rgba, Option<String>) {
         || child(s, "text-buffer").is_some_and(|n| n.attribute("bufferDraw") == Some("1"))
         || child(s, "shadow").is_some_and(|n| n.attribute("shadowDraw") == Some("1"))
         || child(s, "background").is_some_and(|n| n.attribute("shapeDraw") == Some("1"));
-    tally.bar_text_styles += usize::from(styled);
+    counts.bar_text_styles += usize::from(styled);
     let unit = s.attribute("fontSizeUnit").unwrap_or("Point");
-    let size = labels::points(num(s, "fontSize").unwrap_or(10.0), unit, "scale bar text sizes", "", &mut tally.notes);
+    let size = labels::points(num(s, "fontSize").unwrap_or(10.0), unit, "scale bar text sizes", "", &mut counts.notes);
     let opacity = num(s, "textOpacity").unwrap_or(1.0).clamp(0.0, 1.0);
     let c = s.attribute("textColor").and_then(color).unwrap_or(Rgba::rgb(0, 0, 0));
     let c = c.with_alpha((f64::from(c.a()) * opacity).round() as u8);
@@ -329,9 +402,13 @@ fn symbol_number(item: Node, tag: &str, key: &str) -> Option<f64> {
     super::super::prop(&super::super::props(layer), key)?.trim().parse::<f64>().ok().filter(|v| v.is_finite())
 }
 
-/// The colour of a symbol held under `tag` (its first layer's fill or line colour).
+/// The colour of a symbol held under `tag` (its first layer's fill or line colour), faded by the
+/// symbol's own opacity (`alpha`).
 fn symbol_color(item: Node, tag: &str) -> Option<Rgba> {
-    let layer = child(item, tag)?.descendants().find(|d| d.has_tag_name("layer"))?;
+    let symbol = child(item, tag)?.descendants().find(|d| d.has_tag_name("symbol"))?;
+    let layer = symbol.descendants().find(|d| d.has_tag_name("layer"))?;
     let props = super::super::props(layer);
-    super::super::prop(&props, "color").or_else(|| super::super::prop(&props, "line_color")).and_then(color)
+    let c = super::super::prop(&props, "color").or_else(|| super::super::prop(&props, "line_color")).and_then(color)?;
+    let alpha = num(symbol, "alpha").unwrap_or(1.0).clamp(0.0, 1.0);
+    Some(c.with_alpha((f64::from(c.a()) * alpha).round() as u8))
 }

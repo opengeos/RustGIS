@@ -390,3 +390,90 @@ fn numeric_sizes_forced_bold_and_switched_off_overviews_are_said() {
         assert!(said(&report, part), "{part}: {:?}", report.notes);
     }
 }
+
+/// A north arrow read before its map, whose map a full layout then leaves out, is left out too and
+/// said only as that: none of its own notes, nor its placement's, are said.
+#[test]
+fn a_surround_whose_map_a_full_layout_leaves_out_says_only_that() {
+    let mut items = String::new();
+    for i in 0..499 {
+        items.push_str(&format!(r#"<LayoutItem type="65641" labelText="L{i}" zValue="1" position="1,1,mm" size="5,5,mm"/>"#));
+    }
+    items.push_str(r#"<LayoutItem type="65640" file="a.svg" mapUuid="{m}" northMode="1" blendMode="1" itemRotation="20" zValue="2" position="170,70,mm" size="20,20,mm"/>"#);
+    items.push_str(&map("{m}", 10.0, 3, ""));
+    let mut report = Report::default();
+    let p = read(&layout(PAGE, &items), &mut report);
+    assert!(p.layouts[0].layout.elements.iter().all(|e| !matches!(e.kind, ElementKind::NorthArrow { .. })));
+    let texts: Vec<&str> = report.notes.iter().map(|n| n.text.as_str()).collect();
+    assert_eq!(
+        texts,
+        [
+            "its print layouts' scale bars and north arrows whose map isn't on their page, or is left out (1)",
+            "its print layouts' elements past the 500 a layout keeps (1)"
+        ]
+    );
+}
+
+/// A scale bar with no unit label written prints its units' abbreviation; one written empty prints
+/// none, as QGIS does.
+#[test]
+fn a_scale_bar_without_a_unit_label_prints_its_abbreviation() {
+    let label = |attrs: &str| {
+        let p = read(&layout(PAGE, &(map("{m}", 10.0, 0, "") + &bar("{m}", attrs, BAR_COLOURS))), &mut Report::default());
+        match &bars(&p.layouts[0].layout)[0].kind {
+            ElementKind::ScaleBar { unit_label, .. } => unit_label.clone(),
+            _ => None,
+        }
+    };
+    assert_eq!(label(r#"style="Single Box" unitType="km""#), None);
+    assert_eq!(label(r#"style="Single Box" unitType="km" unitLabelString="""#), Some(String::new()));
+}
+
+/// An overview with neither fill nor outline draws nothing, in QGIS as here: no indicator, nothing
+/// said.
+#[test]
+fn an_invisible_overview_draws_nothing() {
+    let invisible = r#"<ComposerMapOverview show="1" frameMap="{main}"><symbol type="fill" name=""><layer class="SimpleFill"><Option type="Map"><Option name="color" type="QString" value="255,0,0,255"/><Option name="style" type="QString" value="no"/><Option name="outline_style" type="QString" value="no"/></Option></layer></symbol></ComposerMapOverview>"#;
+    let items = format!("{}{}", map("{main}", 10.0, 1, ""), map("{ov}", 115.0, 0, invisible));
+    let mut report = Report::default();
+    let p = read(&layout(PAGE, &items), &mut report);
+    assert!(p.layouts[0].layout.elements.iter().all(|e| e.kind.extent_indicators().is_empty()));
+    assert!(report.notes.is_empty(), "{:?}", report.notes);
+}
+
+/// A scale bar's colours take their symbol's own opacity.
+#[test]
+fn a_scale_bars_colours_take_their_symbols_opacity() {
+    let symbol = |tag: &str, c: &str| {
+        format!(
+            r#"<{tag}><symbol type="fill" name="" alpha="0.25"><layer class="SimpleFill"><Option type="Map"><Option name="color" type="QString" value="{c}"/></Option></layer></symbol></{tag}>"#
+        )
+    };
+    let children = symbol("fillSymbol1", "0,0,0,255") + &symbol("fillSymbol2", "255,255,255,255");
+    let p = read(
+        &layout(PAGE, &(map("{m}", 10.0, 0, "") + &bar("{m}", r#"style="Single Box" segmentSizeMode="1""#, &children))),
+        &mut Report::default(),
+    );
+    assert!(matches!(bars(&p.layouts[0].layout)[0].kind, ElementKind::ScaleBar { color, fill, .. } if color.a() == 64 && fill.a() == 64));
+}
+
+/// A scale bar and north arrow that link say their placement's notes as other items do
+/// (blending, left out of exports); an overview's hairline outline (no width) is drawn thin.
+#[test]
+fn linked_surrounds_say_their_placement_and_a_hairline_overview_is_drawn() {
+    let arrow = r#"<LayoutItem type="65640" file="a.svg" mapUuid="{m}" northMode="0" blendMode="1" position="170,70,mm" size="20,20,mm"/>"#;
+    let hairline = r#"<ComposerMapOverview show="1" frameMap="{m}"><symbol type="fill" name=""><layer class="SimpleFill"><Option type="Map"><Option name="color" type="QString" value="0,0,0,0"/><Option name="outline_color" type="QString" value="0,0,200,255"/><Option name="outline_width" type="QString" value="0"/><Option name="outline_style" type="QString" value="solid"/></Option></layer></symbol></ComposerMapOverview>"#;
+    let items = format!(
+        "{}{}{arrow}{}",
+        map("{m}", 10.0, 1, ""),
+        map("{o}", 115.0, 0, hairline),
+        bar("{m}", r#"style="Single Box" segmentSizeMode="1" excludeFromExports="1""#, BAR_COLOURS)
+    );
+    let mut report = Report::default();
+    let p = read(&layout(PAGE, &items), &mut report);
+    assert!(said(&report, "items' blending modes, drawn normally (1)"), "{:?}", report.notes);
+    assert!(said(&report, "items left out of exports, kept hidden (1)"), "{:?}", report.notes);
+    let shown: Vec<ExtentIndicator> = p.layouts[0].layout.elements.iter().flat_map(|e| e.kind.extent_indicators()).collect();
+    assert_eq!(shown.len(), 1);
+    assert!(shown[0].width > 0.0 && shown[0].color == Rgba::rgb(0, 0, 200));
+}

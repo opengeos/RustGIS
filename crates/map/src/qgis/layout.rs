@@ -608,15 +608,16 @@ fn read_item(
     let tiny = !matches!(kind, POLYLINE | POLYGON) && (place.w < crate::layout::MIN_ELEMENT_MM || place.h < crate::layout::MIN_ELEMENT_MM);
     // A picture's notes wait for its image (a north arrow, also a QGIS picture, is not one).
     let picture = target.layout.elements.get(first).is_some_and(|e| matches!(e.kind, ElementKind::Picture { .. }));
+    let mut counted = surround::Counts::default();
     let counts = [
-        (id_cut, &mut tally.cut_names, "pictures' ids longer than 100 characters, cut to fit"),
-        (pixels, &mut tally.pixels, "picture positions in pixels, read at the layout's print resolution"),
-        (oversized, &mut tally.oversized, "pictures larger than 5 m a side, cut to it"),
-        (tiny, &mut tally.tiny, "pictures less than 0.05 mm across or down, widened to it"),
-        (blended, &mut tally.blended, "pictures' blending modes, drawn normally"),
-        (data_defined, &mut tally.data_defined, "pictures with settings set by expressions, drawn as set"),
-        (opacity < 1.0 && (kind == MAP || picture), &mut tally.translucent, "translucent pictures, drawn opaque"),
-        (shown && !exported, &mut tally.not_exported, "pictures left out of exports, kept hidden"),
+        (id_cut, &mut counted.cut_names, "pictures' ids longer than 100 characters, cut to fit"),
+        (pixels, &mut counted.pixels, "picture positions in pixels, read at the layout's print resolution"),
+        (oversized, &mut counted.oversized, "pictures larger than 5 m a side, cut to it"),
+        (tiny, &mut counted.tiny, "pictures less than 0.05 mm across or down, widened to it"),
+        (blended, &mut counted.blended, "pictures' blending modes, drawn normally"),
+        (data_defined, &mut counted.data_defined, "pictures with settings set by expressions, drawn as set"),
+        (opacity < 1.0 && (kind == MAP || picture), &mut counted.translucent, "translucent pictures, drawn opaque"),
+        (shown && !exported, &mut counted.not_exported, "pictures left out of exports, kept hidden"),
     ];
     for (set, count, picture_note) in counts {
         if !(added && set) {
@@ -629,6 +630,19 @@ fn read_item(
         } else {
             *count += 1;
         }
+    }
+    // A scale bar's or north arrow's wait for its link (one that doesn't link says only that).
+    let element = target.layout.elements.get(first).map(|e| e.id);
+    match tally.linked.last_mut() {
+        Some(l)
+            if added
+                && l.page == place.page
+                && element == Some(l.element)
+                && matches!(l.link, surround::Link::Surround | surround::Link::Numeric) =>
+        {
+            l.counts.merge(counted);
+        }
+        _ => counted.add_to(tally),
     }
     // A hidden item, and one QGIS leaves out of its exports, is kept hidden.
     let locked = item.attribute("positionLock") == Some("true");
