@@ -2242,6 +2242,7 @@ impl RustGisApp {
         // Which extensions are on, before the tabs they add are looked at.
         extensionsui::load(&mut self);
         self.ui.hidden_tabs = ribbon::current_hidden_tabs(list(self.services.load_pref.as_ref().and_then(|load| load("hidden_tabs"))));
+        self.ui.quick_access.clear();
         for id in list(self.services.load_pref.as_ref().and_then(|load| load("quick_access"))) {
             let id = keymap::current_id(&id).to_string();
             if !self.ui.quick_access.contains(&id) {
@@ -5696,7 +5697,7 @@ impl RustGisApp {
             "ui.taskShowMe" => {
                 let st: rustgis_engine::project::TaskStep = serde_json::from_value(json!({
                     "title": p.get("title").cloned().unwrap_or(json!("")),
-                    "command": p.get("command").map_or(Value::Null, |c| c.as_str().map_or_else(|| c.clone(), |id| keymap::current_id(id).into())),
+                    "command": p.get("command").cloned().unwrap_or(Value::Null),
                     "params": p.get("params").cloned().unwrap_or(Value::Null),
                 }))
                 .map_err(|e| format!("a step needs a command: {e}"))?;

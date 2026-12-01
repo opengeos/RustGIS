@@ -2210,8 +2210,21 @@ mod tests {
         let seen = app.run("ui.shortcuts.import", json!({"text": file})).unwrap();
         assert_eq!(seen["unknown_commands"], 0, "{seen}");
 
-        app.run("ui.taskShowMe", json!({"command": "ui.modelBuilder"})).unwrap();
-        assert_eq!(app.ui.show_me.as_ref().map(|s| s.id.as_str()), Some("ui.modelDesigner"));
+        // The Tasks pane starts Show Me itself, not through `ui.taskShowMe`.
+        let step = json!({"title": "", "command": "ui.modelBuilder", "params": null});
+        crate::showme::start(&mut app, &serde_json::from_value(step).unwrap());
+        let shown = app.ui.show_me.as_ref().unwrap();
+        assert_eq!((shown.id.as_str(), shown.label.as_str()), ("ui.modelDesigner", "Model Designer"));
+
+        // Saved pins replace those there, the old id and the new as one.
+        let saved = |pins: &'static str| crate::Services {
+            load_pref: Some(Box::new(move |key| (key == "quick_access").then(|| pins.to_string()))),
+            ..Default::default()
+        };
+        app = app.with_services(saved("ui.modelBuilder,ui.modelDesigner,map.zoomFull"));
+        assert_eq!(app.ui.quick_access, ["ui.modelDesigner", "map.zoomFull"]);
+        app = app.with_services(saved(""));
+        assert!(app.ui.quick_access.is_empty());
     }
 
     /// Closing with unsaved changes asks first; Discard closes, Cancel keeps the model open.
