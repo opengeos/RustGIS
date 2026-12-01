@@ -515,6 +515,18 @@ fn merged_notes_keep_their_count_past_the_cap() {
     let closing = report.notes.last().unwrap();
     assert_eq!(closing.count, 40, "{closing:?}");
     assert!(closing.text.contains("40 more note(s) not listed"), "{closing:?}");
+    // A report merged past its own cap: its closing note is counted in this one's, not listed.
+    let mut report = Report::default();
+    report.skipped("", "mine");
+    let mut other = Report::default();
+    for i in 0..5003 {
+        other.skipped("", format!("note {i}"));
+    }
+    report.merge_as("print layouts", &other);
+    assert!(report.notes.iter().all(|n| n.layer.is_empty() || !n.text.contains("not listed")), "{:?}", report.notes.last());
+    let closing = report.notes.last().unwrap();
+    // 4,999 of `other`'s listed notes fit beside "mine"; its last listed one and its 3 past the cap don't.
+    assert_eq!((closing.count, closing.text.as_str()), (4, "4 more note(s) not listed"), "{closing:?}");
 }
 
 /// Pictures that never come in as elements (north arrows, SVGs, no file, a path that doesn't
@@ -676,6 +688,21 @@ fn arrowheads_go_on_the_edges_drawn() {
         .filter_map(|e| if let ElementKind::Line { head, .. } = e.kind { Some(head) } else { None })
         .collect();
     assert_eq!(heads, vec![LineHead::Both]);
+}
+
+/// A slanted edge whose box is thinner than an element can be is widened to it, and said; a
+/// clean line says nothing.
+#[test]
+fn thin_slanted_edges_are_said() {
+    for (y, said) in [("0.02", true), ("5", false)] {
+        let qgs = format!(
+            r#"<qgis><Layouts><Layout name="A"><LayoutItem type="65645" position="1,1,mm" size="10,5,mm"><nodes><node x="0" y="0"/><node x="10" y="{y}"/></nodes></LayoutItem></Layout></Layouts></qgis>"#
+        );
+        let mut report = Report::default();
+        read(&qgs, &mut report);
+        let noted = report.notes.iter().any(|n| n.text.contains("less than 0.05 mm across or down, widened to it (1)"));
+        assert_eq!(noted, said, "{y}: {:?}", report.notes);
+    }
 }
 
 /// A picture fitted at a corner of its box (QGIS's zoom mode) is drawn centred, noted with it;

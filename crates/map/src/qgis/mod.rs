@@ -142,8 +142,13 @@ impl Report {
     }
 
     /// Takes `other`'s notes as notes about `layer`, each with its count and loss code.
+    /// `other`'s closing notes (past its cap) are counted in this report's, never listed.
     pub(crate) fn merge_as(&mut self, layer: &str, other: &Report) {
-        for n in &other.notes {
+        for (i, n) in other.notes.iter().enumerate() {
+            if other.closing.get(&(n.kind, n.loss)) == Some(&i) {
+                self.count_past_cap(n.kind, n.loss, other.more.get(&(n.kind, n.loss)).copied().unwrap_or(n.count));
+                continue;
+            }
             // Once per occurrence, so a note past the cap is counted in the closing note too.
             for _ in 0..n.count {
                 self.note_coded(layer, n.kind, n.loss, n.text.clone());
@@ -160,23 +165,30 @@ impl Report {
             let (layer, kind, loss, text) = key;
             self.notes.push(Note { layer, kind, text, count: 1, loss });
         } else {
-            // Past the cap, a new note is counted in the one closing note of its kind and code,
-            // never listed itself (a loss keeps its code there).
-            let at = (kind, loss);
-            let more = self.more.get(&at).copied().unwrap_or(0).saturating_add(1);
-            let text = format!("{more} more note(s) not listed");
-            match self.closing.get(&at).copied().and_then(|i| self.notes.get_mut(i)) {
-                Some(closing) => {
-                    closing.text = text;
-                    closing.count = closing.count.saturating_add(1);
-                }
-                None => {
-                    self.notes.push(Note { layer: String::new(), kind, text, count: 1, loss });
-                    self.closing.insert(at, self.notes.len() - 1);
-                }
-            }
-            self.more.insert(at, more);
+            self.count_past_cap(kind, loss, 1);
         }
+    }
+
+    /// Past the cap, `n` new notes are counted in the one closing note of their kind and code,
+    /// never listed themselves (a loss keeps its code there).
+    fn count_past_cap(&mut self, kind: NoteKind, loss: Option<LossCode>, n: usize) {
+        if n == 0 {
+            return;
+        }
+        let at = (kind, loss);
+        let more = self.more.get(&at).copied().unwrap_or(0).saturating_add(n);
+        let text = format!("{more} more note(s) not listed");
+        match self.closing.get(&at).copied().and_then(|i| self.notes.get_mut(i)) {
+            Some(closing) => {
+                closing.text = text;
+                closing.count = closing.count.saturating_add(n);
+            }
+            None => {
+                self.notes.push(Note { layer: String::new(), kind, text, count: n, loss });
+                self.closing.insert(at, self.notes.len() - 1);
+            }
+        }
+        self.more.insert(at, more);
     }
 
     pub fn approximated(&mut self, layer: &str, text: impl Into<String>) {

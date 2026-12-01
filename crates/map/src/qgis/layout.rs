@@ -146,6 +146,9 @@ pub(super) struct Tally {
     /// The length of the project's title as a label writes it, in bytes: what reading a label's
     /// expressions counts for each of its title's on a page without a map.
     pub(super) title_len: usize,
+    /// Line edges whose box is narrower than an element can be across or down (a slanted edge
+    /// nearly flat or upright, or a very short one), widened to it.
+    thin_edges: usize,
 }
 
 /// `text` written into a label as it reads: its braces as parentheses, as a brace starts one of
@@ -848,7 +851,8 @@ fn older_style(item: Node, tally: &mut Tally) -> (f64, Rgba, bool, bool, f64, Op
 pub(super) fn tokens(text: &str, tally: &mut Tally, (page, pages): (usize, usize), layout: &str) -> String {
     let mut out = String::with_capacity(text.len());
     let mut rest = text;
-    let name = as_written(layout);
+    // The layout's name as written, made once a label prints it.
+    let mut name: Option<String> = None;
     // Its titles (`{map}`), as many bytes as the title a page without a map writes for each.
     let mut titles = 0usize;
     // The bytes of `out` whose characters are counted, and how many.
@@ -881,6 +885,7 @@ pub(super) fn tokens(text: &str, tally: &mut Tally, (page, pages): (usize, usize
                 seen.1 += out[seen.0..].chars().count();
                 seen.0 = out.len();
                 let room = MAX_TEXT.saturating_sub(seen.1.saturating_sub(5 * titles));
+                let name = name.get_or_insert_with(|| as_written(layout));
                 let cost = name.char_indices().nth(room).map_or(name.len(), |(i, _)| i);
                 if tally.title_bytes.saturating_add(cost) > MAX_TITLE_TEXT {
                     tally.names_left += 1;
@@ -1185,6 +1190,8 @@ fn edges(
         let thick = (width / crate::layout::PT_PER_MM).max(crate::layout::MIN_ELEMENT_MM);
         let (bx, bw) = if upright { (x0 - thick / 2.0, thick) } else { (x0.min(x1), dx.abs()) };
         let (by, bh) = if flat { (y0 - thick / 2.0, thick) } else { (y0.min(y1), dy.abs()) };
+        // A side under what an element holds is widened to it when added: said.
+        tally.thin_edges += usize::from(bw < crate::layout::MIN_ELEMENT_MM || bh < crate::layout::MIN_ELEMENT_MM);
         // A hairline (width 0) is drawn thinnest, as QGIS draws one a pixel wide.
         let width = width.max(0.1);
         target.layout.add(name.clone(), (bx, by, bw, bh), ElementKind::Line { color, width, dir, head, dash });
@@ -1267,6 +1274,10 @@ impl Tally {
             ),
             (self.cut_lines, &format!("lines and polygons of more than {MAX_NODES} vertices, cut there (a polygon left open)")),
             (self.cut_texts, &format!("labels longer than {MAX_TEXT} characters, cut there")),
+            (
+                self.thin_edges,
+                &format!("edges of lines and polygons less than {} mm across or down, widened to it", crate::layout::MIN_ELEMENT_MM),
+            ),
             (
                 self.cut_names,
                 &format!(

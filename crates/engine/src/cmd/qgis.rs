@@ -1292,7 +1292,7 @@ fn add_layouts(
         return Ok(names);
     }
     let map = s.map().name.clone();
-    let (mut unplaced, mut over, mut too_many, mut unread) = (0usize, 0usize, 0usize, 0usize);
+    let (mut unplaced, mut over, mut too_many, mut unread, mut past_failed) = (0usize, 0usize, 0usize, 0usize, 0usize);
     let mut repairs = rustgis_map::layout::LayoutRepairs::default();
     let (mut scaled, mut cut_names) = (0usize, 0usize);
     // What the pictures that came in are drawn as otherwise than QGIS draws them, kind by kind.
@@ -1344,6 +1344,7 @@ fn add_layouts(
         }
         for p in &read.pictures {
             rustgis_data::progress::check().map_err(|e| e.to_string())?;
+            let untried = pictures.untried;
             match layout_picture(pictures, &p.source, dir) {
                 Some(Ok(b64)) => {
                     if let Some(e) = layout.element_mut(p.element) {
@@ -1363,7 +1364,11 @@ fn add_layouts(
                     layout.remove(p.element);
                 }
                 None => {
-                    over += 1;
+                    if pictures.untried > untried {
+                        past_failed += 1;
+                    } else {
+                        over += 1;
+                    }
                     layout.remove(p.element);
                 }
             }
@@ -1398,6 +1403,15 @@ fn add_layouts(
         report.skipped(
             "",
             format!("its print layouts' pictures past the {} of pictures an import takes ({over})", size_text(MAX_PICTURE_BYTES)),
+        );
+    }
+    if past_failed > 0 {
+        report.skipped(
+            "",
+            format!(
+                "its print layouts' pictures not read, past the {} of pictures that don't read an import tries ({past_failed})",
+                size_text(MAX_PICTURE_BYTES)
+            ),
         );
     }
     if too_many > 0 {
@@ -1490,6 +1504,12 @@ fn layout_picture(pictures: &mut Pictures, picture: &str, dir: Option<&str>) -> 
         return None;
     }
     let cached = if inline { None } else { pictures.read.get(picture) };
+    // Reads that failed are bounded too: past [`MAX_PICTURE_BYTES`] of them, a picture not yet
+    // read isn't tried (`None`, counted in `untried`).
+    if cached.is_none() && pictures.failed >= MAX_PICTURE_BYTES {
+        pictures.untried += 1;
+        return None;
+    }
     let read = match cached {
         Some(read) => read.clone(),
         None => {
@@ -1511,8 +1531,21 @@ fn layout_picture(pictures: &mut Pictures, picture: &str, dir: Option<&str>) -> 
             };
             // Only a failure is kept for the next use: an image read is held by its element, and
             // read again for another (a second copy here would outlive the import's budget).
-            if read.is_err() && !inline {
-                pictures.read.insert(picture.to_string(), read.clone());
+            if read.is_err() {
+                // What the failed read took: the file's bytes, or the inline text's.
+                let tried = if inline {
+                    picture.len()
+                } else {
+                    let path = match checked_annotation_picture(picture, dir) {
+                        Ok(qgis::ImageSource::File(path)) => std::fs::metadata(path).ok().map(|m| m.len()),
+                        _ => None,
+                    };
+                    path.map_or(0, |n| usize::try_from(n).unwrap_or(usize::MAX))
+                };
+                pictures.failed = pictures.failed.saturating_add(tried);
+                if !inline {
+                    pictures.read.insert(picture.to_string(), read.clone());
+                }
             }
             read
         }
@@ -1550,6 +1583,10 @@ struct Pictures {
     /// Those read that didn't fit what was left of the budget, not kept.
     over: std::collections::HashSet<String>,
     bytes: usize,
+    /// The bytes of the pictures that were read and didn't read as an image.
+    failed: usize,
+    /// Uses of pictures not tried, past [`MAX_PICTURE_BYTES`] of failed reads.
+    untried: usize,
 }
 
 /// The box `rect` (a rectangle's polygon) shrunk to a picture's aspect (`size`: its width and
@@ -2867,6 +2904,39 @@ mod tests {
         let missing = "/no/such/picture.png";
         assert!(layout_picture(&mut pictures, missing, None).unwrap().is_err());
         assert!(pictures.read.get(missing).is_some_and(Result::is_err));
+    }
+
+    /// Pictures that don't read are bounded too: past the budget of failed reads, the next
+    /// distinct file isn't read, and that is said.
+    #[test]
+    fn failed_picture_reads_are_bounded() {
+        let dir = std::env::temp_dir().join(format!("rustgis-failed-pictures-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut pictures = Pictures::default();
+        let mut project = qgis::Project::default();
+        let mut layout = rustgis_map::layout::Layout::new("P".to_string(), 210.0, 297.0);
+        let mut list = Vec::new();
+        for i in 0..4 {
+            let path = dir.join(format!("bad{i}.png"));
+            std::fs::write(&path, vec![b'x'; 600]).unwrap();
+            let element = layout.add(
+                format!("Picture {i}"),
+                (1.0, 1.0, 5.0, 5.0),
+                rustgis_map::layout::ElementKind::Picture { image: String::new(), source: None },
+            );
+            list.push(qgis::LayoutPicture { element, source: path.display().to_string(), notes: Vec::new() });
+        }
+        project.layouts.push(qgis::ProjectLayout { layout, frames: Vec::new(), pictures: list });
+        let mut s = Session::new(crate::Project::default());
+        let mut report = Report::default();
+        add_layouts(&mut s, &mut project, None, &mut pictures, &mut report, true).unwrap();
+        std::fs::remove_dir_all(&dir).ok();
+        // 600 bytes each: two are read (1,200 bytes, past the 1 KiB of tests), two aren't.
+        assert_eq!(pictures.failed, 1200);
+        assert_eq!(pictures.untried, 2);
+        let said = |part: &str| report.notes.iter().any(|n| n.text.contains(part));
+        assert!(said("that don't read an import tries (2)"), "{:?}", report.notes);
+        assert!(said("pictures that don't read (2;"), "{:?}", report.notes);
     }
 
     /// An inline picture is read from its own text, never kept in the caches; one past the budget
