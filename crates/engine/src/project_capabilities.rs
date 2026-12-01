@@ -497,7 +497,7 @@ fn command_uses_text_statistics(id: &str, params: &Value) -> bool {
         // A map page's title, which the page draws over its map frame; `updatePage` doesn't say the
         // kind of the page it changes, so a title with a token counts.
         "presentation.mapPage" | "presentation.updatePage" => params.get("title").is_some_and(holds_statistic),
-        // A layout file, read as `layout.import` reads it, which `report.existingTemplate` also does.
+        // A layout given inline, taken as each of the two commands takes it ([`imported_layout`]).
         "layout.import" | "report.existingTemplate" => imported_layout_uses(id, params, &STATISTIC_KEYS, text_statistics),
         "presentation.import" => crate::cmd::items::inline_text(params)
             .ok()
@@ -629,7 +629,7 @@ fn command_uses_legend_fit(id: &str, params: &Value) -> bool {
                 || legend_names_param(params) == Ok(Some(false))
                 || legend_columns_param(params).is_ok_and(|n| n.is_some_and(|n| n > LEGEND_COLUMNS_BEFORE_FIT))
         }
-        // A layout file, read as `layout.import` reads it, which `report.existingTemplate` also does.
+        // A layout given inline, taken as each of the two commands takes it ([`imported_layout`]).
         "layout.import" | "report.existingTemplate" => {
             imported_layout_uses(id, params, &["\"fit\"", "\"show_layer_names\"", "\"columns\""], legends_fitting)
         }
@@ -848,7 +848,7 @@ fn pictures_with_files(e: &rustgis_map::layout::Element) -> bool {
 fn command_uses_picture_source(id: &str, params: &Value) -> bool {
     match id {
         "layout.update" => crate::cmd::layout::gives_picture(params),
-        // A layout file, read as `layout.import` reads it, which `report.existingTemplate` also does.
+        // A layout given inline, taken as each of the two commands takes it ([`imported_layout`]).
         "layout.import" | "report.existingTemplate" => imported_layout_uses(id, params, &["\"source\""], pictures_with_files),
         "script.run" => params.get("script").and_then(Value::as_str).is_some_and(|s| script_uses(s, command_uses_picture_source)),
         _ => false,
@@ -873,7 +873,7 @@ fn command_uses_section(id: &str, params: &Value) -> bool {
     match id {
         "layout.addElement" => params.get("kind").and_then(Value::as_str).is_some_and(|k| k.trim().eq_ignore_ascii_case("section")),
         "layout.update" => params.get("section").is_some_and(|v| !v.is_null()),
-        // A layout file, read as `layout.import` reads it, which `report.existingTemplate` also does.
+        // A layout given inline, taken as each of the two commands takes it ([`imported_layout`]).
         "layout.import" | "report.existingTemplate" => imported_layout_uses(id, params, &["\"sections\""], |e| e.kind.has_sections()),
         "script.run" => params.get("script").and_then(Value::as_str).is_some_and(|s| script_uses(s, command_uses_section)),
         _ => false,
@@ -894,7 +894,7 @@ fn command_uses_profile(id: &str, params: &Value) -> bool {
             PROFILE_ONLY_KEYS.iter().any(|k| params.get(*k).is_some_and(|v| !v.is_null()))
                 || params.get("section").is_some_and(Value::is_string)
         }
-        // A layout file, read as `layout.import` reads it, which `report.existingTemplate` also does.
+        // A layout given inline, taken as each of the two commands takes it ([`imported_layout`]).
         "layout.import" | "report.existingTemplate" => imported_layout_uses(id, params, &["\"Profile\""], |e| e.kind.is_profile()),
         "script.run" => params.get("script").and_then(Value::as_str).is_some_and(|s| script_uses(s, command_uses_profile)),
         _ => false,
@@ -1361,7 +1361,7 @@ fn imported_layout_uses(id: &str, params: &Value, keys: &[&str], uses: fn(&rustg
 /// `text` only, never `data`; `report.existingTemplate` takes a layout of the project named by
 /// `layout` before any text, and otherwise `data` (base64) before `text`. One it refuses is no
 /// layout. `data` is decoded for each check, rather than keeping it: only a step that carries it
-/// pays, and only on a save.
+/// pays, and only on a save. Any other `id` reads none.
 fn imported_layout(id: &str, params: &Value, keys: &[&str]) -> Option<rustgis_map::layout::Layout> {
     let text = match id {
         "layout.import" => crate::cmd::ps(params, "text").map(std::borrow::Cow::Borrowed),
