@@ -1,0 +1,335 @@
+//! A point layer's points as obstacles for labels (#3526): a label whose class's weight isn't
+//! above the layer's obstacle weight isn't placed over one of them.
+
+use super::*;
+use rustgis_data::{Dataset, Field, FieldType, Value};
+use rustgis_map::{Camera, LabelPlacement};
+
+fn view() -> View {
+    let camera = Camera { center: lonlat_to_merc(Coord::new(0.0, 0.0)), res: 100.0, bearing: 0.0, pitch: 0.0 };
+    View { width: 800.0, height: 600.0, pixels_per_point: 1.0, camera, sky: false }
+}
+
+/// The longitude and latitude under a place on the screen.
+fn at(v: &View, (x, y): (f32, f32)) -> Coord {
+    rustgis_geom::merc_to_lonlat(v.camera.to_map(f64::from(x), f64::from(y), v.width, v.height))
+}
+
+/// A point layer of the places `points`, each named or left without a name.
+fn points(m: &mut Map, layer: &str, points: &[(Coord, Option<&str>)]) -> u32 {
+    let mut d = Dataset::new(layer, GeometryType::Point, vec![Field::new("name", FieldType::Text)]);
+    for &(p, name) in points {
+        d.push(Some(Geometry::Point(p)), vec![name.map_or(Value::Null, |n| Value::Text(n.into()))]);
+    }
+    m.add_dataset(d)
+}
+
+/// A map with one town, "Town", at the view's centre.
+fn town() -> (Map, u32) {
+    let mut m = Map::new("Map");
+    let id = points(&mut m, "towns", &[(Coord::new(0.0, 0.0), Some("Town"))]);
+    let l = m.layer_mut(id).unwrap();
+    l.labels.enabled = true;
+    l.labels.default.field = "name".into();
+    (m, id)
+}
+
+/// A layer, its labels off, with one 16 point marker at `p` and the obstacle weight `weight`.
+fn obstacle(m: &mut Map, p: Coord, weight: u8) -> u32 {
+    let id = points(m, "hospitals", &[(p, None)]);
+    let l = m.layer_mut(id).unwrap();
+    l.renderer = rustgis_map::Renderer::Single(rustgis_map::Symbol { size: 16.0, ..l.symbol(0) });
+    l.labels.enabled = false;
+    l.labels.obstacle_weight = weight;
+    id
+}
+
+fn label_of(r: &Rendered) -> Option<PlacedLabel> {
+    r.labels.iter().find(|l| l.text == "Town").cloned()
+}
+
+fn placed(m: &mut Map, v: &View) -> Option<(f32, f32)> {
+    label_of(&render(m, v).unwrap()).map(|l| (l.x, l.y))
+}
+
+/// Where the town's label goes with nothing in its way.
+fn free(m: &Map, v: &View) -> (f32, f32) {
+    placed(&mut m.clone(), v).unwrap()
+}
+
+fn near(a: (f32, f32), b: (f32, f32)) -> bool {
+    (a.0 - b.0).hypot(a.1 - b.1) < 1.0
+}
+
+/// Whether the town's label, as `r` placed it, reaches the screen place `p`.
+fn covers(r: &Rendered, p: (f32, f32)) -> bool {
+    label_of(r).is_some_and(|l| {
+        let face = text::Face { bold: false, italic: false, serif: false, family: None };
+        let (hw, hh) = (text::spaced_block_width("Town", l.size, face, 0.0) / 2.0, text::block_height("Town", l.size) / 2.0);
+        (l.center_x() - p.0).abs() < hw && (l.y - p.1).abs() < hh
+    })
+}
+
+#[test]
+fn a_layer_with_no_obstacle_weight_moves_nothing() {
+    let (mut m, _) = town();
+    let v = view();
+    let here = free(&m, &v);
+    obstacle(&mut m, at(&v, here), 0);
+    assert!(near(placed(&mut m, &v).unwrap(), here));
+}
+
+#[test]
+fn a_label_no_heavier_than_the_obstacle_tries_another_place() {
+    let (mut m, id) = town();
+    m.layer_mut(id).unwrap().labels.default.other_positions = true;
+    let v = view();
+    let here = free(&m, &v);
+    obstacle(&mut m, at(&v, here), 5);
+    let r = render(&mut m, &v).unwrap();
+    assert!(label_of(&r).is_some() && !covers(&r, here), "{:?}", label_of(&r));
+}
+
+#[test]
+fn with_no_other_place_it_is_unplaced() {
+    let (mut m, _) = town();
+    let v = view();
+    let here = free(&m, &v);
+    obstacle(&mut m, at(&v, here), 5);
+    m.label_display.show_unplaced = true;
+    let r = render(&mut m, &v).unwrap();
+    assert!(label_of(&r).is_none(), "{:?}", label_of(&r));
+    assert_eq!(r.unplaced.iter().filter(|l| l.text == "Town").count(), 1);
+}
+
+#[test]
+fn a_heavier_label_goes_over_the_obstacle() {
+    let (mut m, id) = town();
+    m.layer_mut(id).unwrap().labels.default.weight = 6;
+    let v = view();
+    let here = free(&m, &v);
+    obstacle(&mut m, at(&v, here), 5);
+    assert!(near(placed(&mut m, &v).unwrap(), here));
+}
+
+#[test]
+fn weight_ten_keeps_the_heaviest_label_off_but_not_one_moved_by_hand() {
+    let (mut m, id) = town();
+    m.layer_mut(id).unwrap().labels.default.weight = 10;
+    let v = view();
+    let here = free(&m, &v);
+    obstacle(&mut m, at(&v, here), 10);
+    assert_eq!(placed(&mut m, &v), None);
+    let to = at(&v, here);
+    let layer = m.layer_mut(id).unwrap();
+    let feature = layer.dataset.features.first().unwrap().id;
+    layer.labels.default.moved = vec![rustgis_map::symbology::MovedLabel { id: feature, at: [to.x, to.y] }];
+    assert!(near(placed(&mut m, &v).unwrap(), here), "moved by hand, where it was put");
+}
+
+#[test]
+fn a_class_showing_all_labels_goes_over_the_obstacle() {
+    let (mut m, id) = town();
+    m.layer_mut(id).unwrap().labels.default.show_all = true;
+    let v = view();
+    let here = free(&m, &v);
+    obstacle(&mut m, at(&v, here), 10);
+    assert!(near(placed(&mut m, &v).unwrap(), here));
+}
+
+#[test]
+fn a_label_never_keeps_off_its_own_point() {
+    let (mut m, id) = town();
+    let l = m.layer_mut(id).unwrap();
+    l.labels.default.placement = LabelPlacement::Center;
+    l.labels.obstacle_weight = 10;
+    assert!(placed(&mut m, &view()).is_some());
+}
+
+#[test]
+fn another_point_of_its_own_layer_is_an_obstacle() {
+    let v = view();
+    let (m, _) = town();
+    let here = free(&m, &v);
+    // The town, and a point with no name where its name would go.
+    let mut m = Map::new("Map");
+    let id = points(&mut m, "towns", &[(Coord::new(0.0, 0.0), Some("Town")), (at(&v, here), None)]);
+    let l = m.layer_mut(id).unwrap();
+    l.labels.enabled = true;
+    l.labels.default.field = "name".into();
+    assert!(near(placed(&mut m, &v).unwrap(), here), "weight 0");
+    m.layer_mut(id).unwrap().labels.obstacle_weight = 5;
+    assert_eq!(placed(&mut m, &v), None);
+}
+
+#[test]
+fn points_not_drawn_are_no_obstacle() {
+    let v = view();
+    let (base, _) = town();
+    let here = free(&base, &v);
+    let hide: [(&str, fn(&mut rustgis_map::Layer)); 3] = [
+        ("hidden", |l| l.visible = false),
+        ("out of its scale range", |l| l.min_scale = Some(1.0)),
+        ("left out by its query", |l| l.definition_query = Some("name = 'none'".into())),
+    ];
+    for (case, set) in hide {
+        let mut m = base.clone();
+        let id = obstacle(&mut m, at(&v, here), 10);
+        set(m.layer_mut(id).unwrap());
+        assert!(placed(&mut m, &v).is_some_and(|p| near(p, here)), "{case}");
+    }
+}
+
+#[test]
+fn a_locked_label_stays_where_it_was_locked() {
+    let (mut m, _) = town();
+    let v = view();
+    let here = free(&m, &v);
+    let id = obstacle(&mut m, at(&v, here), 0);
+    m.label_display.locked = true;
+    assert!(near(placed(&mut m, &v).unwrap(), here));
+    m.layer_mut(id).unwrap().labels.obstacle_weight = 10;
+    assert!(near(placed(&mut m, &v).unwrap(), here));
+}
+
+#[test]
+fn a_callouts_free_spot_is_off_the_obstacles() {
+    let (mut m, id) = town();
+    m.layer_mut(id).unwrap().labels.default.callout = Some(60.0);
+    let v = view();
+    let here = free(&m, &v);
+    obstacle(&mut m, at(&v, here), 5);
+    let r = render(&mut m, &v).unwrap();
+    assert!(label_of(&r).is_some_and(|l| l.collide.callout.is_some()), "{:?}", label_of(&r));
+    assert!(!covers(&r, here));
+}
+
+#[test]
+fn turned_tilted_and_globe_views_keep_off_too() {
+    for (bearing, pitch, globe) in [(90.0, 0.0, false), (0.0, 30.0, false), (30.0, 30.0, false), (0.0, 0.0, true)] {
+        let (mut m, _) = town();
+        if globe {
+            m.projection = rustgis_map::Projection::Globe;
+        }
+        let mut v = view();
+        (v.camera.bearing, v.camera.pitch) = (bearing, pitch);
+        let here = free(&m, &v);
+        obstacle(&mut m, at(&v, here), 5);
+        let r = render(&mut m, &v).unwrap();
+        assert!(label_of(&r).is_none(), "turned {bearing}, tilted {pitch}, globe {globe}: {:?}", label_of(&r));
+    }
+}
+
+/// A frame drawn from a kept picture, or with a layer's kept labels, keeps off as one drawn
+/// whole does.
+#[test]
+fn a_frame_drawn_from_a_kept_one_keeps_off_too() {
+    let v = view();
+    let (mut m, towns) = town();
+    let here = free(&m, &v);
+    let hospitals = obstacle(&mut m, at(&v, here), 5);
+    m.layers.swap(0, 1);
+    for (i, id) in [towns, towns, towns, towns, hospitals, towns].into_iter().enumerate() {
+        let l = m.layer_mut(id).unwrap();
+        let size = 16.0 + (i % 2) as f32;
+        l.renderer = rustgis_map::Renderer::Single(rustgis_map::Symbol { size, ..l.symbol(0) });
+        assert_eq!(placed(&mut m, &v), None, "frame {i}");
+    }
+}
+
+#[test]
+fn a_tile_label_keeps_off_the_obstacle() {
+    let text = PlacedLabel { x: 100.0, y: 100.0, text: "Road".into(), ..tests::label("Road", 100.0, None, 0.0) };
+    let point = Obstacle { owner: (1, 1), x: 100.0, y: 100.0, r: 8.0, weight: 1 };
+    let place = |obstacles: Vec<Obstacle>| {
+        place_labels_with_previews([tile_candidate(text.clone(), 0.0, 0)], Vec::new(), obstacles, 400.0, 300.0, false, true).labels.len()
+    };
+    assert_eq!(place(Vec::new()), 1);
+    assert_eq!(place(vec![point]), 0);
+}
+
+#[test]
+fn many_obstacles_are_placed_quickly() {
+    let cands: Vec<Candidate> = (0..20_000)
+        .map(|i| {
+            let (x, y) = ((i % 200) as f32 * 10.0, (i / 200) as f32 * 10.0);
+            let l = PlacedLabel { x, y, ..tests::label("ab", x, None, 0.0) };
+            let alternatives = [(-6.0, -6.0), (6.0, -6.0), (-6.0, 6.0), (6.0, 6.0), (-8.0, 0.0), (8.0, 0.0), (0.0, 8.0)]
+                .map(|(dx, dy)| LabelPlace::from((x + dx, y + dy)))
+                .to_vec();
+            Candidate { alternatives, ..(l, -f64::from(i), (1, i as u64, 0, 0)).into() }
+        })
+        .collect();
+    let obstacles: Vec<Obstacle> = (0..200_000)
+        .map(|i| Obstacle { owner: (2, i), x: (i % 500) as f32 * 4.0, y: (i / 500) as f32 * 2.5, r: 2.0, weight: (i % 10) as u8 + 1 })
+        .collect();
+    let start = web_time::Instant::now();
+    place_labels_with_previews(cands, Vec::new(), obstacles, 2000.0, 1000.0, false, true);
+    assert!(start.elapsed() < web_time::Duration::from_secs(5), "{:?}", start.elapsed());
+}
+
+/// What a band `band` of the tilted view `shown` hands back to place its labels by.
+fn gathered(m: &mut Map, band: &View, shown: View) -> Gathered {
+    let mut out = Gathered::default();
+    render_frame(m, band, false, Backend::Cpu, Labels::Tilted(&shown, &mut out), false, &mut None, &Env::default()).unwrap();
+    out
+}
+
+/// In a tilted view an obstacle reaches as far as its marker does on the screen: one standing up
+/// is drawn at the view's size, smaller further away; one on the ground as large as its band is
+/// shown. Held to a reference scale or not.
+#[test]
+fn a_tilted_views_obstacles_reach_as_far_as_their_markers() {
+    let mut shown = view();
+    shown.camera.pitch = 45.0;
+    // A flat band at half the sharpness: each of its points is two of the view's at the centre.
+    let mut band = view();
+    band.camera.res = 200.0;
+    let scale = Map::new("Map").ground_res_at(&shown.camera) / rustgis_geom::PIXEL_M;
+    // Far from the centre, where upright markers shrink; and at it.
+    let far = shown.camera.to_map(400.0, 100.0, shown.width, shown.height);
+    let k = shown.camera.depth_scale(far, shown.height).unwrap();
+    assert!(k < 0.9, "{k}");
+    for reference in [None, Some(scale)] {
+        let mut m = Map::new("Map");
+        let id = obstacle(&mut m, rustgis_geom::merc_to_lonlat(far), 5);
+        m.layer_mut(id).unwrap().reference_scale = reference;
+        let r = gathered(&mut m, &band, shown).obstacles[0].r;
+        assert!((r - 9.6 * k as f32).abs() < 0.5, "upright, {reference:?}: {r}, k {k}");
+        // Blended, its markers lie on the ground, drawn on the band.
+        let mut m = Map::new("Map");
+        let id = obstacle(&mut m, Coord::new(0.0, 0.0), 5);
+        let l = m.layer_mut(id).unwrap();
+        (l.reference_scale, l.blend) = (reference, rustgis_map::effects::Blend::Multiply);
+        let r = gathered(&mut m, &band, shown).obstacles[0].r;
+        // Its band's marker, held to the reference scale, is half the size.
+        let on_band = if reference.is_some() { 4.8 } else { 9.6 };
+        let o = shown.camera.to_screen(Coord::new(0.0, 0.0), shown.width, shown.height);
+        let e = shown.camera.to_screen(band.camera.to_map(400.0 + on_band, 300.0, band.width, band.height), shown.width, shown.height);
+        let expected = (e.0 - o.0).hypot(e.1 - o.1) as f32;
+        assert!((r - expected).abs() < 0.5, "ground, {reference:?}: {r}, expected {expected}");
+    }
+}
+
+/// Only the points near enough the frame to reach a label are gathered, so a layer costs what is
+/// in view.
+#[test]
+fn points_far_off_the_view_are_not_gathered() {
+    let mut m = Map::new("Map");
+    let id = points(&mut m, "hospitals", &[(Coord::new(0.0, 0.0), None), (Coord::new(20.0, 0.0), None)]);
+    m.layer_mut(id).unwrap().labels.obstacle_weight = 5;
+    let mut shown = view();
+    shown.camera.pitch = 30.0;
+    assert_eq!(gathered(&mut m, &view(), shown).obstacles.len(), 1);
+}
+
+/// A marker sized under a point is drawn at one point, and takes that room.
+#[test]
+fn a_marker_of_no_size_reaches_as_far_as_it_is_drawn() {
+    let mut m = Map::new("Map");
+    let id = obstacle(&mut m, Coord::new(0.0, 0.0), 5);
+    let l = m.layer_mut(id).unwrap();
+    l.renderer = rustgis_map::Renderer::Single(rustgis_map::Symbol { size: 0.0, ..l.symbol(0) });
+    let r = gathered(&mut m, &view(), view()).obstacles[0].r;
+    assert!((r - 0.6).abs() < 0.01, "{r}");
+}

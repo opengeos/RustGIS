@@ -71,6 +71,10 @@ impl Project {
         if !required.contains(&UNIQUE_KEEP_ORDER) && self.styles.iter().any(|s| keeps_class_order(&s.renderer)) {
             required.push(UNIQUE_KEEP_ORDER);
         }
+        // And its obstacle weight (#3526): an older reader would apply the style without it.
+        if !required.contains(&"label-obstacles") && self.styles.iter().any(|s| s.labels.obstacle_weight > 0) {
+            required.push("label-obstacles");
+        }
         // And its labels' weights (#2803): an older reader would apply the style without them.
         if !required.contains(&"label-weight")
             && self.styles.iter().any(|s| s.labels.in_order().any(|c| c.weight != rustgis_map::symbology::DEFAULT_LABEL_WEIGHT))
@@ -197,6 +201,7 @@ const COMMAND_CAPABILITIES: &[(&str, CommandCheck)] = &[
     ("layout-scale-bar-details", command_uses_scale_bar_details),
     ("dggs-system", command_uses_dggs_system),
     ("label-weight", command_weighs_labels),
+    ("label-obstacles", command_sets_obstacles),
     ("label-clearance", command_clears_labels),
     ("label-duplicates", command_removes_duplicate_labels),
     ("layer-raster-mask", command_masks_by_raster),
@@ -519,6 +524,18 @@ fn command_clears_labels(id: &str, params: &Value) -> bool {
             .and_then(crate::cmd::labels::number)
             .is_some_and(|c| rustgis_map::symbology::label_clearance(c) != rustgis_map::symbology::DEFAULT_LABEL_CLEARANCE),
         "script.run" => params.get("script").and_then(Value::as_str).is_some_and(|s| script_uses(s, command_clears_labels)),
+        _ => false,
+    }
+}
+
+/// A saved `labels.placement` that makes a layer an obstacle (#3526), read as the command reads
+/// it: an older reader runs it without the key, saying nothing. 0 or null is what it keeps.
+fn command_sets_obstacles(id: &str, params: &Value) -> bool {
+    match id {
+        "labels.placement" => {
+            params.get("obstacleWeight").and_then(crate::cmd::labels::number).is_some_and(|w| rustgis_map::symbology::label_weight(w) > 0)
+        }
+        "script.run" => params.get("script").and_then(Value::as_str).is_some_and(|s| script_uses(s, command_sets_obstacles)),
         _ => false,
     }
 }
@@ -1576,6 +1593,12 @@ fn label_guide(layer: &Layer) -> bool {
     layer.labels.in_order().any(|c| c.guide.is_some())
 }
 
+/// Whether a layer's points are obstacles for labels (#3526): an older reader would drop the
+/// weight, and place and save the labels as without it.
+fn label_obstacle(layer: &Layer) -> bool {
+    layer.labels.obstacle_weight > 0
+}
+
 /// Whether a layer's label classes weigh other than the default (#2803): an older reader would
 /// drop the weights, and place and save the labels as without them.
 fn label_weight(layer: &Layer) -> bool {
@@ -1640,6 +1663,7 @@ fn layer_capabilities(layer: &Layer) -> Vec<&'static str> {
         (keeps_class_order(&layer.renderer), UNIQUE_KEEP_ORDER),
         (label_guide(layer), "label-guide"),
         (label_weight(layer), "label-weight"),
+        (label_obstacle(layer), "label-obstacles"),
         (label_clearance(layer), "label-clearance"),
         (removes_duplicate_labels(layer), "label-duplicates"),
         (held_natively(&layer.dataset), super::NATIVE_COORDINATES),
@@ -1670,6 +1694,7 @@ fn map_capabilities<'a>(maps: impl IntoIterator<Item = &'a Map>) -> Vec<&'static
     let (mut polygon, mut svg, mut raster_mask, mut class_order) = (false, false, false, false);
     let (mut offline_area_id, mut paper, mut native, mut guided, mut weighed, mut cleared, mut deduped) =
         (false, false, false, false, false, false, false);
+    let mut obstructing = false;
     let (mut crisp, mut bed, mut walls_top, mut soft, mut aerial, mut terrain_type, mut flats, mut generalize) =
         (false, false, false, false, false, false, false, false);
     for map in maps {
@@ -1678,6 +1703,7 @@ fn map_capabilities<'a>(maps: impl IntoIterator<Item = &'a Map>) -> Vec<&'static
         paper |= map.paper.is_some();
         guided |= map.layers.iter().any(label_guide);
         weighed |= map.layers.iter().any(label_weight);
+        obstructing |= map.layers.iter().any(label_obstacle);
         cleared |= map.layers.iter().any(label_clearance);
         deduped |= map.layers.iter().any(removes_duplicate_labels);
         // A tile layer drawn nearest (#2804), which an older reader would draw and save blended.
@@ -1750,6 +1776,7 @@ fn map_capabilities<'a>(maps: impl IntoIterator<Item = &'a Map>) -> Vec<&'static
         (class_order, UNIQUE_KEEP_ORDER),
         (guided, "label-guide"),
         (weighed, "label-weight"),
+        (obstructing, "label-obstacles"),
         (cleared, "label-clearance"),
         (deduped, "label-duplicates"),
         (crisp, "tile-resampling"),
@@ -2315,6 +2342,7 @@ mod tests {
             (&["dggs-system"], "a5Grid", json!({"system": "H3"})),
             (&["dggs-system"], "a5Aggregate", json!({"system": "S2"})),
             (&["label-weight"], "labels.placement", json!({"weight": 9})),
+            (&["label-obstacles"], "labels.placement", json!({"obstacleWeight": 9})),
             (&["unique-keep-order"], "style.add", json!({"text": kept_order_style()})),
             (&["label-clearance"], "labels.placement", json!({"clearance": 9})),
             (&["label-duplicates"], "labels.placement", json!({"removeDuplicates": 20})),
