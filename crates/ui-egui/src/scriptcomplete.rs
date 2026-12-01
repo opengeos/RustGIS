@@ -1195,7 +1195,14 @@ fn help_at(session: &rustgis_engine::Session, script: &str, at: usize, h: &Hint)
 /// the entry of the line's object naming the key there, or, with the help of what a `"params"`
 /// object runs, of that object.
 fn param_here(script: &str, at: usize, h: &Hint, help: &Help) -> Option<usize> {
-    let read = scan(script.get(byte_at(script, h.brace)?..byte_at(script, at)?)?);
+    let (from, to) = (byte_at(script, h.brace)?, byte_at(script, at)?);
+    let mut read = scan(script.get(from..to)?);
+    // With the cursor in a key, the key whole: read on to its closing quote on the line.
+    if read.start.is_some()
+        && let Some(end) = script.get(to..)?.split('\n').next()?.find('"')
+    {
+        read = scan(script.get(from..=to + end)?);
+    }
     let key = if help.id == h.id { read.entry } else { read.inner }?;
     help.params.iter().position(|(keys, _)| keys.contains(&key))
 }
@@ -3132,6 +3139,26 @@ mod tests {
         type_in(&mut h, r#"gp.run {"tool": "buffer", "params": {"distance": 5"#);
         h.get_by_label(&line);
         assert!(h.query_by_label(&params).is_none());
+    }
+
+    /// With the cursor inside a key already written, the line is that key's, not one named by what
+    /// comes before the cursor (`"halo|Color"` isn't `halo`), at the top level and in `"params"`.
+    #[test]
+    fn the_short_helps_parameter_is_the_whole_key_under_the_cursor() {
+        let app = crate::RustGisApp::with_sample();
+        for (script, key) in [
+            (r##"labels.style {"haloColor": "#ffffff"}"##, "haloColor"),
+            (r#"map.goToXY {"lat": 5, "lon": 2}"#, "lat"),
+            (r#"gp.run {"tool": "buffer", "params": {"distance": 5}}"#, "distance"),
+        ] {
+            let from = script.find(&format!("\"{key}\"")).unwrap() + 1;
+            for at in from..=from + key.len() {
+                let h = super::hint_at(script, at).unwrap();
+                let help = super::help_at(&app.session, script, at, &h).unwrap();
+                let param = super::param_here(script, at, &h, &help).map(|i| &help.params[i].0);
+                assert!(param.is_some_and(|keys| keys.iter().any(|k| k == key)), "{key} at {at}: {param:?}");
+            }
+        }
     }
 
     /// More shows the whole help and Less the short one again, the script keeping the focus; it
