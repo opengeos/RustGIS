@@ -612,23 +612,28 @@ fn written_out_titles_are_bounded_over_the_import() {
     assert!(kept <= 4 << 20, "{kept}");
     // 838 labels of 5,000 bytes fit in 4 MiB; the other 162 are left without it.
     assert!(said(&report, "past the 4 MiB of titles and layout names an import writes out, left without it (162)"), "{:?}", report.notes);
-    // A layout's name printed in each label is bounded the same way.
+    // A layout's name printed in each label is bounded the same way, charged for what the label
+    // keeps: printed four times, only the first fits in a text, so it costs as much as once.
     let name = "N".repeat(4999);
-    let labels: String =
-        (0..500).map(|_| r#"<LayoutItem type="65641" labelText="[% @layout_name %]" position="1,1,mm" size="5,5,mm"/>"#).collect();
-    let layouts: String = (0..2).map(|i| format!(r#"<Layout name="{name}{i}">{labels}</Layout>"#)).collect();
-    let mut report = Report::default();
-    let p = read(&format!("<qgis><Layouts>{layouts}</Layouts></qgis>"), &mut report);
-    let kept: usize = p
-        .layouts
-        .iter()
-        .flat_map(|l| &l.layout.elements)
-        .map(|e| if let ElementKind::Text { text, .. } = &e.kind { text.len() } else { 0 })
-        .sum();
-    assert!(kept <= 4 << 20, "{kept}");
-    // 5,000 bytes a label: 838 fit in 4 MiB, 162 are left out.
-    let note = "layout names past the 4 MiB of titles and layout names an import writes out, left out of their labels (162)";
-    assert!(said(&report, note), "{:?}", report.notes);
+    for (times, left) in [(1, 162), (4, 162 * 4)] {
+        let printed = "[% @layout_name %]".repeat(times);
+        let labels: String =
+            (0..500).map(|_| format!(r#"<LayoutItem type="65641" labelText="{printed}" position="1,1,mm" size="5,5,mm"/>"#)).collect();
+        let layouts: String = (0..2).map(|i| format!(r#"<Layout name="{name}{i}">{labels}</Layout>"#)).collect();
+        let mut report = Report::default();
+        let p = read(&format!("<qgis><Layouts>{layouts}</Layouts></qgis>"), &mut report);
+        let kept: usize = p
+            .layouts
+            .iter()
+            .flat_map(|l| &l.layout.elements)
+            .map(|e| if let ElementKind::Text { text, .. } = &e.kind { text.len() } else { 0 })
+            .sum();
+        assert!(kept <= 4 << 20, "{kept}");
+        // 5,000 bytes a label: 838 fit in 4 MiB, 162 are left out (each of their names).
+        let note =
+            format!("layout names past the 4 MiB of titles and layout names an import writes out, left out of their labels ({left})");
+        assert!(said(&report, &note), "{times}: {:?}", report.notes);
+    }
 }
 
 /// A polygon cut at 200 vertices is left open, so a full layout counts the 199 edges it would

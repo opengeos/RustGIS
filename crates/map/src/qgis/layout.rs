@@ -851,6 +851,8 @@ pub(super) fn tokens(text: &str, tally: &mut Tally, (page, pages): (usize, usize
     let name = as_written(layout);
     // Its titles (`{map}`), as many bytes as the title a page without a map writes for each.
     let mut titles = 0usize;
+    // The bytes of `out` whose characters are counted, and how many.
+    let mut seen = (0usize, 0usize);
     while let Some(open) = rest.find("[%") {
         // Past what a text holds (its characters at most 4 bytes) on a page with a map and on one
         // without (its titles written out): it is cut there anyway, and said.
@@ -873,12 +875,18 @@ pub(super) fn tokens(text: &str, tally: &mut Tally, (page, pages): (usize, usize
             "@layout_page" => Some(if pages > 1 { number.as_str() } else { "{page}" }),
             "@layout_numpages" => Some(if pages > 1 { count.as_str() } else { "{pages}" }),
             "@layout_name" => {
-                // Written out within what an import writes of names and titles; past it, left out.
-                if tally.title_bytes.saturating_add(name.len()) > MAX_TITLE_TEXT {
+                // Written out within what an import writes of names and titles, charged for the
+                // part a text keeps (its characters before this at least those of `out` without
+                // its titles); past it, left out.
+                seen.1 += out[seen.0..].chars().count();
+                seen.0 = out.len();
+                let room = MAX_TEXT.saturating_sub(seen.1.saturating_sub(5 * titles));
+                let cost = name.char_indices().nth(room).map_or(name.len(), |(i, _)| i);
+                if tally.title_bytes.saturating_add(cost) > MAX_TITLE_TEXT {
                     tally.names_left += 1;
                     Some("")
                 } else {
-                    tally.title_bytes += name.len();
+                    tally.title_bytes += cost;
                     tally.braces += usize::from(name != layout);
                     Some(name.as_str())
                 }

@@ -2876,8 +2876,8 @@ mod tests {
         assert!(layout_picture(&mut pictures, &inline, None).unwrap().is_ok());
         assert!(pictures.read.is_empty() && pictures.over.is_empty());
         let big = format!("base64:{}", "A".repeat(MAX_PICTURE_BYTES + 4));
-        assert!(layout_picture(&mut Pictures::default(), &big, None).is_none());
-        assert!(pictures.over.is_empty());
+        assert!(layout_picture(&mut pictures, &big, None).is_none());
+        assert!(pictures.read.is_empty() && pictures.over.is_empty());
     }
 
     /// A picture's notes are said only when it comes in: a turned picture whose file doesn't read
