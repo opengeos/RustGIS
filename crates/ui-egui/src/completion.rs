@@ -231,7 +231,7 @@ impl<W: PartialEq, T: Clone> Worked<W, T> {
 struct Press(bool);
 
 impl Press {
-    /// Each frame the popup may be pressed: `on`, whether the pointer is down on it.
+    /// Each frame the popup may be pressed: `on`, whether the pointer is over it.
     fn give_back(&mut self, ui: &Ui, on: bool, id: Id) {
         if on && ui.input(|i| i.pointer.any_pressed()) {
             self.0 = true;

@@ -170,8 +170,8 @@ struct Scan {
     nested: Option<Nested>,
     value: Option<(usize, String, bool)>,
     values: Vec<(String, String, bool)>,
-    /// The key of the entry the end is in: at the top level, and in a second-level object that is
-    /// a top-level key's own value.
+    /// The key of the entry the end is in: at the top level (`entry`), and in a second-level
+    /// object that is a top-level key's own value (`inner`).
     entry: Option<String>,
     inner: Option<String>,
     // Top-level strings and numeric table IDs, in order; command value_of stays string-only.
@@ -1361,10 +1361,9 @@ fn draw_help(ui: &mut Ui, help: &Help, width: f32) {
     let palette = crate::scriptcolor::Palette::of(&crate::theme::Tokens::get(ui.ctx()));
     let mono = egui::TextStyle::Monospace.resolve(ui.style());
     let small = egui::FontId::monospace(mono.size * 0.85);
-    let coloured = |id: Option<&str>, text: &str, font: &egui::FontId| coloured(id, text, palette, font, width);
     ui.vertical(|ui| {
         ui.set_max_width(width);
-        ui.label(coloured(Some(&help.id), &help.keys, &mono));
+        ui.label(coloured(Some(&help.id), &help.keys, palette, &mono, width));
         ui.label(&help.label);
         if !help.about.is_empty() {
             ui.label(egui::RichText::new(&help.about).small());
@@ -1372,7 +1371,7 @@ fn draw_help(ui: &mut Ui, help: &Help, width: f32) {
         if !help.params.is_empty() {
             ui.add_space(4.0);
             for (_, p) in &help.params {
-                ui.label(coloured(None, p, &small));
+                ui.label(coloured(None, p, palette, &small, width));
             }
         }
         ui.add_space(4.0);
