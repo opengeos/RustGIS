@@ -895,7 +895,7 @@ fn write_layer(
             lonlat_extent = Some(lonlat);
             let PathWritten { left_out, table, notes, declaration_changes: changes } = written;
             declaration_changes = changes;
-            // Shapefile value losses are counted on the rows actually written.
+            // What the writer says of the file: features left out, values changed, old parts kept.
             format_notes.extend(notes);
             let unfit = if parquet { rustgis_data::source::parquet::values_note(ds, path) } else { None };
             let null_numbers = rustgis_data::export::numbers_written_as_null(&ds.features, &ds.fields, &ext);

@@ -5828,7 +5828,7 @@ fn shapefile_export_values_notes(ds: &Dataset, ext: &str, target: &str) -> Vec<c
 /// precision, in rows whose geometry is written. Each kind has one notice naming the affected
 /// source fields (first five, bounded and flattened); a clean dataset gives none.
 pub fn shapefile_values_notes(ds: &Dataset, target: &str) -> Vec<crate::loss::Note> {
-    let decimals = shapefile_decimals(ds);
+    let decimals = shapefile_decimals(ds, || Ok(())).unwrap_or_default();
     let mut counts = vec![DbfLosses::default(); ds.fields.len()];
     for row in ds.features.iter().filter(|f| shapefile_keeps(f.geometry.as_ref(), ds.geometry_type)) {
         for (k, (field, value)) in ds.fields.iter().zip(&row.attrs).enumerate() {
@@ -5942,15 +5942,17 @@ fn dbf_names(fields: &[Field]) -> Vec<String> {
 }
 
 /// Decimal places for each field, using only rows the Shapefile writes. A Double gets as many
-/// as fit in 24 characters beside its largest whole part, up to 15.
-fn shapefile_decimals(ds: &Dataset) -> Vec<usize> {
+/// as fit in 24 characters beside its largest whole part, up to 15. `check` is asked before each row:
+/// the writer's looks at Cancel, and the notices', counted once the file is in place, doesn't.
+fn shapefile_decimals(ds: &Dataset, check: fn() -> Result<()>) -> Result<Vec<usize>> {
     let mut decimals = vec![0; ds.fields.len()];
     let mut maxima: Vec<_> =
         ds.fields.iter().enumerate().filter(|(_, field)| field.ty == FieldType::Double).map(|(k, _)| (k, 0.0_f64)).collect();
     if maxima.is_empty() {
-        return decimals;
+        return Ok(decimals);
     }
     for row in ds.features.iter().filter(|f| shapefile_keeps(f.geometry.as_ref(), ds.geometry_type)) {
+        check()?;
         for (k, max) in &mut maxima {
             if let Some(v) = row.attrs.get(*k).and_then(Value::as_f64).filter(|v| v.is_finite()) {
                 *max = max.max(v.abs());
@@ -5964,7 +5966,7 @@ fn shapefile_decimals(ds: &Dataset) -> Vec<usize> {
             *d = 24usize.saturating_sub(int_digits + 2).min(15);
         }
     }
-    decimals
+    Ok(decimals)
 }
 
 /// The number a `.dbf` numeric field of type `ty` with `d` decimals holds for `v`: none for a
@@ -7031,7 +7033,7 @@ impl std::fmt::Display for Spec {
 
 /// The column field `k` (written as `name`) is written to over a file whose `.dbf` `style`
 /// describes: the file's column of that name where the field's kind and every value still fit
-/// it, so the file keeps its widths and decimals; otherwise a new one ([`new_column`]), at least
+/// it, so the file keeps its widths and decimals; otherwise `new` ([`new_column`]'s), at least
 /// as wide as the file's, and, when a column of that name changes kind or can't
 /// hold the values, what changed (`'ACRES' N(10,2) to N(24,9)`).
 fn kept_column(ds: &Dataset, k: usize, name: &str, style: &DbfStyle, new: Spec) -> (Spec, Option<String>) {
@@ -7107,7 +7109,7 @@ fn shapefile_parts_within(
     // couldn't hold their values changed.
     let mut specs = Vec::with_capacity(ds.fields.len());
     let mut widened = Vec::new();
-    let decimals = shapefile_decimals(ds);
+    let decimals = shapefile_decimals(ds, crate::progress::check)?;
     for (k, n) in names.iter().enumerate() {
         let new = new_column(ds, k, decimals.get(k).copied().unwrap_or(0));
         let spec = match style {
