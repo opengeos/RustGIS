@@ -56740,8 +56740,15 @@ fn a_pdf_with_layers_is_added_as_a_group_of_them() {
         probe.1.load(std::sync::atomic::Ordering::Relaxed)
     };
     assert_eq!(looks(json!({"path": picture})), looks(json!({"path": picture, "pdfLayers": false})));
-    // A group's name is cut as a layer's is (layer.rename takes at most MAX_LAYER_NAME), and said.
+    // A group's name past MAX_LAYER_NAME characters is cut, and said; one of that many is kept whole.
     let most = crate::cmd::layer::MAX_LAYER_NAME;
+    let mut w = Session::new(Project::default());
+    let mark = w.notice_mark();
+    let r = w.run("layer.addData", &json!({"path": path, "name": "h".repeat(most)})).unwrap();
+    let group = w.map().groups.iter().find(|g| Some(u64::from(g.id)) == r["group"].as_u64()).unwrap();
+    assert_eq!(group.name, "h".repeat(most));
+    let said: Vec<String> = w.notices_since(mark).iter().map(|n| n.text.clone()).collect();
+    assert!(!said.iter().any(|t| t.contains("name is cut")), "{said:?}");
     let mut w = Session::new(Project::default());
     let mark = w.notice_mark();
     let r = w.run("layer.addData", &json!({"path": path, "name": "g".repeat(most + 50)})).unwrap();
@@ -56756,6 +56763,12 @@ fn a_pdf_with_layers_is_added_as_a_group_of_them() {
     crate::cmd::raster::add_pdf(&mut w, path.to_str().unwrap(), None, None, Some("the \"crs\" given is ignored".into())).unwrap();
     let said: Vec<String> = w.notices_since(mark).iter().map(|n| n.text.clone()).collect();
     assert!(said.iter().any(|t| t.starts_with("camadas") && t.contains("the \"crs\" given is ignored")), "{said:?}");
+    // Nothing ignored, nothing said of it.
+    let mut w = Session::new(Project::default());
+    let mark = w.notice_mark();
+    crate::cmd::raster::add_pdf(&mut w, path.to_str().unwrap(), None, None, None).unwrap();
+    let said: Vec<String> = w.notices_since(mark).iter().map(|n| n.text.clone()).collect();
+    assert!(!said.iter().any(|t| t.contains("ignored")), "{said:?}");
 }
 
 /// A frame drawn over another (an inset on the main map) is cut out of the other's viewport, so

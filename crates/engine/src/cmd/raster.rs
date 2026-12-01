@@ -691,7 +691,7 @@ fn add_pdf_layers(s: &mut Session, path: &str, name: Option<&str>, mut all: rast
         return Err(format!("a map holds at most {} groups", rustgis_map::MAX_GROUPS));
     }
     let stem = Path::new(path).file_stem().and_then(|s| s.to_str()).unwrap_or("PDF");
-    // Cut as a layer's name would be (layer.rename takes at most MAX_LAYER_NAME), and said.
+    // Cut to MAX_LAYER_NAME characters and said. layer.rename refuses a longer name instead (#1817).
     let mut title = name.unwrap_or(stem).to_string();
     let most = super::layer::MAX_LAYER_NAME;
     if title.chars().count() > most {
