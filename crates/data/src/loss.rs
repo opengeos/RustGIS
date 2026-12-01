@@ -92,8 +92,8 @@ loss_codes! {
     DroppedCopyright => (
         "dropped.copyright",
         Dropped,
-        "An input raster's copyright differs from the first input's and was not kept in the mosaic.",
-        "Keep the source credits and include the required attribution when sharing the mosaic."
+        "Copyright text could not be read or written in a raster's tag, or differs from the first input's and was not kept in the mosaic.",
+        "Keep the source credits and include the required attribution when sharing the raster."
     ),
     DroppedValue => (
         "dropped.value",
@@ -182,8 +182,8 @@ loss_codes! {
     ChangedEncoding => (
         "changed.encoding",
         Changed,
-        "Text that is not valid in the encoding it was read with was read with a replacement character in its place.",
-        "Give the source's encoding in a form RustGIS reads: a .cpg beside a Shapefile or dBASE file, a DXF saved as UTF-8 or with its $DWGCODEPAGE, or a service that sends UTF-8."
+        "Text could not be represented in its source or destination encoding, so replacement characters or equivalent ASCII text were used.",
+        "Give the source's encoding in a form RustGIS reads: a .cpg beside a Shapefile or dBASE file, a DXF saved as UTF-8 or with its $DWGCODEPAGE, or a service that sends UTF-8. TIFF copyright tags hold ASCII only; keep the original credits with the exported file."
     ),
     ChangedRounded => (
         "changed.rounded",

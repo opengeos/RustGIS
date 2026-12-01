@@ -58,11 +58,11 @@ A column was left out because its type cannot be held, its name repeats an earli
 
 ### `dropped.copyright` { #dropped.copyright }
 
-An input raster's copyright differs from the first input's and was not kept in the mosaic.
+Copyright text could not be read or written in a raster's tag, or differs from the first input's and was not kept in the mosaic.
 
-**Where you see it:** Mosaic Rasters.
+**Where you see it:** reading a GeoTIFF or COG; exporting a raster or map as GeoTIFF or COG; Mosaic Rasters.
 
-**What to do:** Keep the source credits and include the required attribution when sharing the mosaic.
+**What to do:** Keep the source credits and include the required attribution when sharing the raster.
 
 ### `dropped.value` { #dropped.value }
 
@@ -182,11 +182,11 @@ Longitude and latitude on a body other than the Earth were written as Earth coor
 
 ### `changed.encoding` { #changed.encoding }
 
-Text that is not valid in the encoding it was read with was read with a replacement character in its place.
+Text could not be represented in its source or destination encoding, so replacement characters or equivalent ASCII text were used.
 
-**Where you see it:** reading a Shapefile or dBASE file, a DXF drawing, or feature service answers in PBF.
+**Where you see it:** reading a Shapefile or dBASE file, a DXF drawing, or feature service answers in PBF; exporting copyright text in a GeoTIFF or COG.
 
-**What to do:** Give the source's encoding in a form RustGIS reads: a .cpg beside a Shapefile or dBASE file, a DXF saved as UTF-8 or with its $DWGCODEPAGE, or a service that sends UTF-8.
+**What to do:** Give the source's encoding in a form RustGIS reads: a .cpg beside a Shapefile or dBASE file, a DXF saved as UTF-8 or with its $DWGCODEPAGE, or a service that sends UTF-8. TIFF copyright tags hold ASCII only; keep the original credits with the exported file.
 
 ### `changed.rounded` { #changed.rounded }
 
