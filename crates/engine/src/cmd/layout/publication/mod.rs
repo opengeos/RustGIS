@@ -66,6 +66,12 @@ pub(in crate::cmd::layout) fn landscape_suits(aspect: f64, short: f64, long: f64
         let sides = if style == Style::Edge { 0.0 } else { 30.0 * k };
         let (iw, ih) = (w - sides, h - texts);
         let fw = if style.has_column() { 0.68 * iw } else { iw };
+        // A mosaic's map is its key map, which takes a share of the area's longer side.
+        let (fw, ih) = match style {
+            Style::Mosaic if fw >= ih => (KEY_MAP_SHARE * fw, ih),
+            Style::Mosaic => (fw, KEY_MAP_SHARE * ih),
+            _ => (fw, ih),
+        };
         let (fw, fh) = (fw - 2.0 * LABEL_ROOM_SIDE * k, ih - 2.0 * LABEL_ROOM_END * k);
         fw.min(fh / aspect.max(1e-6))
     };
@@ -1948,6 +1954,7 @@ pub(in crate::cmd::layout) fn publication(s: &mut Session, p: &Value) -> CmdResu
     // A surround with nowhere else to go may still hide one: said.
     let covers: Vec<(&str, Rect)> = spots.iter().map(|(kind, r)| (named(*kind), *r)).collect();
     warnings.extend(covered_numbers_warning(&numbers, &covers));
+    warnings.extend(unnumbered_panels_warning(&numbers, panels.len()));
     if surrounds.iter().any(|x| x.0 == Surround::Legend) && !spots.iter().any(|(kind, _)| *kind == Surround::Legend) {
         warnings.push(
             "the frame leaves the legend no room beside the locator, so it is left out: give the map more room, or set \"locator\": \"none\""
@@ -2204,8 +2211,6 @@ pub(in crate::cmd::layout) fn publication(s: &mut Session, p: &Value) -> CmdResu
             Err(why) => warnings.push(format!("the coverage image isn't written: {why}")),
         }
     }
-    // Judged on the key map's view as the placement left it.
-    warnings.extend(panels_off_the_key_map(s.map(), center, scale, (fw, fh), &panels));
     // Every element by name and id, for `layout.update`.
     let elements = element_list(&l);
     s.project.layouts.push(l);

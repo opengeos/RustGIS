@@ -8,7 +8,7 @@ use rustgis_map::layout::ExtentIndicator;
 const MAX_PANELS: usize = 6;
 
 /// The share of the map area's longer side the key map takes.
-const KEY_MAP_SHARE: f64 = 0.55;
+pub(super) const KEY_MAP_SHARE: f64 = 0.55;
 
 /// What a mosaic sheet given no list of panels, or one of the wrong length, is told.
 pub(super) const PANELS_WANTED: &str = "a mosaic sheet takes panels: a list of 1 to 6 extents, each [west, south, east, north] in degrees";
@@ -40,7 +40,8 @@ pub(super) fn panels_extent(panels: &[Extent], globe: bool) -> Extent {
     };
     let across = panels.iter().map(|e| run(e.min_x)).min_by(|a, b| (a.1 - a.0).total_cmp(&(b.1 - b.0)));
     let (west, east, limit) = match across {
-        Some((west, east)) if globe && east - west < all.width() => (west, east, 360.0),
+        // Not cut: past 360° it still centres the run.
+        Some((west, east)) if globe && east - west < all.width() => (west, east, f64::INFINITY),
         _ => (all.min_x, all.max_x, 180.0),
     };
     let (x, y) = ((east - west) / 10.0, all.height() / 10.0);
@@ -176,42 +177,37 @@ pub(super) fn covered_numbers_warning(numbers: &[(usize, Cell)], covers: &[(&str
     }
 }
 
-/// The warning naming the panels that lie wholly outside what the key map shows at `center` and
-/// `scale`, `size` mm large. On the globe the view's box is the whole
-/// world, so none is said there.
-pub(super) fn panels_off_the_key_map(
-    map: &rustgis_map::Map,
-    center: Coord,
-    scale: f64,
-    (w, h): (f64, f64),
-    panels: &[Extent],
-) -> Option<String> {
-    let view = crate::render::View {
-        width: w * rustgis_map::layout::PT_PER_MM,
-        height: h * rustgis_map::layout::PT_PER_MM,
-        pixels_per_point: 1.0,
-        camera: rustgis_map::layout::frame_camera(map, center, scale, 0.0, 0.0),
-        sky: false,
-    };
-    let seen = crate::render::view_lonlat(map, &view);
-    // A view across the antimeridian runs past ±180°: a panel counts a turn of the globe either way.
-    let meets = |e: &Extent| {
-        e.min_y <= seen.max_y
-            && e.max_y >= seen.min_y
-            && [-360.0, 0.0, 360.0].iter().any(|turn| e.min_x + turn <= seen.max_x && e.max_x + turn >= seen.min_x)
-    };
-    let out: Vec<String> = panels.iter().enumerate().filter(|(_, e)| !meets(e)).map(|(i, _)| (i + 1).to_string()).collect();
+/// The warning naming the panels the key map draws no number for, their middle off what it shows
+/// (past its edges, or on the globe's far side). `numbers` are the ones it draws.
+pub(super) fn unnumbered_panels_warning(numbers: &[(usize, Cell)], panels: usize) -> Option<String> {
+    let out: Vec<String> = (1..=panels).filter(|n| numbers.iter().all(|drawn| drawn.0 != *n)).map(|n| n.to_string()).collect();
     let named = out.join(", ");
     match out.len() {
         0 => None,
-        1 => Some(format!("1 panel's extent lies outside what the key map shows: panel {named}")),
-        n => Some(format!("{n} panels' extents lie outside what the key map shows: panels {named}")),
+        1 => Some(format!("1 panel isn't numbered on the key map, its middle outside what the key map shows: panel {named}")),
+        n => Some(format!("{n} panels aren't numbered on the key map, their middles outside what the key map shows: panels {named}")),
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::covered_numbers_warning;
+    use super::super::{Style, landscape_suits};
+    use super::{Extent, covered_numbers_warning, panels_extent};
+
+    #[test]
+    fn the_globes_run_of_longitudes_past_180_is_kept_whole() {
+        // The shortest run holding both starts at 170 and ends at 460, a tenth more on each side.
+        let panels = [Extent::new(-170.0, 70.0, 100.0, 80.0), Extent::new(170.0, 70.0, 179.0, 80.0)];
+        let around = panels_extent(&panels, true);
+        assert_eq!((around.min_x, around.max_x), (141.0, 489.0));
+    }
+
+    #[test]
+    fn a_page_turns_to_suit_a_mosaics_key_map() {
+        // A wide row of panels: a classic sheet gains from landscape, a mosaic's key map doesn't.
+        assert!(landscape_suits(0.1, 210.0, 297.0, Style::Classic));
+        assert!(!landscape_suits(0.1, 210.0, 297.0, Style::Mosaic));
+    }
 
     #[test]
     fn the_covered_numbers_share_one_counted_warning() {

@@ -203,7 +203,7 @@ fn a_panel_outside_the_extent_given_is_warned_about() {
     let (s, r) = sheet(json!({"extent": [-47, -12, -38, -1], "panels": [PANELS[0], far]}));
     assert_outlines(&s, 2);
     let said: Vec<_> = warnings(&r).into_iter().filter(|w| w.contains("what the key map shows")).collect();
-    assert_eq!(said, ["1 panel's extent lies outside what the key map shows: panel 2"]);
+    assert_eq!(said, ["1 panel isn't numbered on the key map, its middle outside what the key map shows: panel 2"]);
 }
 
 #[test]
@@ -211,7 +211,7 @@ fn the_panels_outside_the_extent_given_are_warned_about_once() {
     let (far, further) = ([20.0, 10.0, 23.0, 13.0], [60.0, 10.0, 63.0, 13.0]);
     let (_, r) = sheet(json!({"extent": [-47, -12, -38, -1], "panels": [far, PANELS[0], further]}));
     let said: Vec<_> = warnings(&r).into_iter().filter(|w| w.contains("what the key map shows")).collect();
-    assert_eq!(said, ["2 panels' extents lie outside what the key map shows: panels 1, 3"]);
+    assert_eq!(said, ["2 panels aren't numbered on the key map, their middles outside what the key map shows: panels 1, 3"]);
 }
 
 #[test]
@@ -347,4 +347,18 @@ fn no_surround_covers_a_panels_number_on_the_key_map() {
 
 fn has_all(s: &Session, names: &[&str]) -> bool {
     names.iter().all(|n| elements(s).iter().any(|e| e.name == *n))
+}
+
+#[test]
+fn a_panel_the_key_map_cant_number_is_warned_about_on_any_view() {
+    // The globe's far side, then a flat panel half on the key map with its middle off it.
+    for (globe, panel) in [(true, [140, -35, 150, -25]), (false, [-20, 35, 130, 40])] {
+        let mut s = world();
+        if globe {
+            s.run("map.projection", &json!({"type": "globe"})).unwrap();
+        }
+        let r = publish(&mut s, json!({"extent": [-10, 35, 12, 60], "panels": [[0, 45, 5, 50], panel]})).unwrap();
+        let said: Vec<_> = warnings(&r).into_iter().filter(|w| w.contains("what the key map shows")).collect();
+        assert_eq!(said, ["1 panel isn't numbered on the key map, its middle outside what the key map shows: panel 2"], "globe {globe}");
+    }
 }
