@@ -124,8 +124,8 @@ pub(super) fn add_panels(l: &mut Layout, map: &str, key: u32, cells: &[Cell], vi
     }
 }
 
-/// A warning for each panel that lies wholly outside what the key map shows at `center` and
-/// `scale`, `size` mm large: its outline isn't on it. On the globe the view's box is the whole
+/// The warning naming the panels that lie wholly outside what the key map shows at `center` and
+/// `scale`, `size` mm large: their outlines aren't on it. On the globe the view's box is the whole
 /// world, so none is said there.
 pub(super) fn panels_off_the_key_map(
     map: &rustgis_map::Map,
@@ -133,7 +133,7 @@ pub(super) fn panels_off_the_key_map(
     scale: f64,
     (w, h): (f64, f64),
     panels: &[Extent],
-) -> Vec<String> {
+) -> Option<String> {
     let view = crate::render::View {
         width: w * rustgis_map::layout::PT_PER_MM,
         height: h * rustgis_map::layout::PT_PER_MM,
@@ -148,10 +148,11 @@ pub(super) fn panels_off_the_key_map(
             && e.max_y >= seen.min_y
             && [-360.0, 0.0, 360.0].iter().any(|turn| e.min_x + turn <= seen.max_x && e.max_x + turn >= seen.min_x)
     };
-    panels
-        .iter()
-        .enumerate()
-        .filter(|(_, e)| !meets(e))
-        .map(|(i, _)| format!("panel {} lies outside the key map's extent: its outline isn't seen", i + 1))
-        .collect()
+    let out: Vec<String> = panels.iter().enumerate().filter(|(_, e)| !meets(e)).map(|(i, _)| (i + 1).to_string()).collect();
+    let named = out.join(", ");
+    match out.len() {
+        0 => None,
+        1 => Some(format!("1 panel lies outside the key map's extent, its outline unseen: panel {named}")),
+        n => Some(format!("{n} panels lie outside the key map's extent, their outlines unseen: panels {named}")),
+    }
 }

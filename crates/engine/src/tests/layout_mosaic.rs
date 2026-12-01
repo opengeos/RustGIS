@@ -145,7 +145,7 @@ fn a_malformed_panel_is_named() {
 
 #[test]
 fn panels_are_for_a_mosaic_sheet() {
-    for parts in [json!({"style": null}), json!({"style": "classic"}), json!({"style": "panel"}), json!({"profile": "figure-1col"})] {
+    for parts in [json!({"style": null}), json!({"style": "classic"}), json!({"style": "panel"})] {
         let mut s = world();
         let err = publish(&mut s, parts.clone()).unwrap_err();
         assert!(err.contains("panels is for a sheet with \"style\": \"mosaic\""), "{parts}: {err}");
@@ -155,6 +155,16 @@ fn panels_are_for_a_mosaic_sheet() {
     for panels in [json!([]), json!("all"), json!([[1, 2, 3]])] {
         let err = publish(&mut world(), json!({"style": "classic", "panels": panels})).unwrap_err();
         assert!(err.contains("panels is for a sheet with \"style\": \"mosaic\""), "{panels}: {err}");
+    }
+}
+
+#[test]
+fn a_figure_is_told_it_takes_no_panels() {
+    for style in [json!("mosaic"), json!("classic"), json!(null)] {
+        let mut s = world();
+        let err = publish(&mut s, json!({"profile": "figure-1col", "style": style})).unwrap_err();
+        assert!(err.contains("panels is for a sheet: a figure takes none"), "{style}: {err}");
+        assert!(s.project.layouts.is_empty());
     }
 }
 
@@ -193,7 +203,15 @@ fn a_panel_outside_the_extent_given_is_warned_about() {
     let (s, r) = sheet(json!({"extent": [-47, -12, -38, -1], "panels": [PANELS[0], far]}));
     assert_outlines(&s, 2);
     let said: Vec<_> = warnings(&r).into_iter().filter(|w| w.contains("key map's extent")).collect();
-    assert_eq!(said, ["panel 2 lies outside the key map's extent: its outline isn't seen"]);
+    assert_eq!(said, ["1 panel lies outside the key map's extent, its outline unseen: panel 2"]);
+}
+
+#[test]
+fn the_panels_outside_the_extent_given_are_warned_about_once() {
+    let (far, further) = ([20.0, 10.0, 23.0, 13.0], [60.0, 10.0, 63.0, 13.0]);
+    let (_, r) = sheet(json!({"extent": [-47, -12, -38, -1], "panels": [far, PANELS[0], further]}));
+    let said: Vec<_> = warnings(&r).into_iter().filter(|w| w.contains("key map's extent")).collect();
+    assert_eq!(said, ["2 panels lie outside the key map's extent, their outlines unseen: panels 1, 3"]);
 }
 
 #[test]

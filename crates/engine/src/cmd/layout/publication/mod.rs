@@ -172,7 +172,9 @@ pub(in crate::cmd::layout) fn publication(s: &mut Session, p: &Value) -> CmdResu
     }
     let mosaic = sheet && style == Style::Mosaic;
     if !mosaic && given("panels") {
-        return Err("panels is for a sheet with \"style\": \"mosaic\"".into());
+        return Err(
+            if sheet { "panels is for a sheet with \"style\": \"mosaic\"" } else { "panels is for a sheet: a figure takes none" }.into()
+        );
     }
     let panels = match panels? {
         None if mosaic => return Err(PANELS_WANTED.into()),
