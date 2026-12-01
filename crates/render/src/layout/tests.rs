@@ -779,8 +779,8 @@ fn an_ink_colours_legends_colorbars_tables_and_charts() {
     // row's empty right end, (175, 8) in the header's.
     let look = TableLook { rows: 5, fields: &[], text_size: 8.0, header: true, listed: Default::default() };
     let layer = rustgis_map::Layer::new(1, ds.clone());
-    let plain = draw(&|c| table(c, r, &layer, look, None, 1.0));
-    let inked = draw(&|c| table(c, r, &layer, look, Some(red), 1.0));
+    let plain = draw(&|c| table(c, r, (&layer, &Default::default()), look, None, 1.0));
+    let inked = draw(&|c| table(c, r, (&layer, &Default::default()), look, Some(red), 1.0));
     assert!(!reddish(&plain) && reddish(&inked));
     let at = |c: &Canvas, x, y| c.pixmap().pixel(x, y).unwrap();
     assert_eq!((at(&plain, 175, 25).red(), at(&plain, 175, 25).alpha()), (255, 255), "white cells without an ink");
@@ -803,7 +803,7 @@ fn a_table_draws_its_fields_at_its_size_headed_or_not() {
         let fields: Vec<String> = fields.iter().map(|f| (*f).to_string()).collect();
         let mut c = Canvas::new(300, 120).unwrap();
         let look = TableLook { rows: 20, fields: &fields, text_size, header, listed: Default::default() };
-        table(&mut c, r, &rustgis_map::Layer::new(1, ds.clone()), look, None, 1.0);
+        table(&mut c, r, (&rustgis_map::Layer::new(1, ds.clone()), &Default::default()), look, None, 1.0);
         c.pixmap().data().to_vec()
     };
     // The white paper's right and bottom ends, from the pixels painted.
@@ -861,7 +861,14 @@ fn a_table_draws_its_rows_sorted_and_selected() {
     let r = Rect::from_xywh(0.0, 0.0, 120.0, 120.0).unwrap();
     let draw = |layer: &rustgis_map::Layer, listed: TableRows| {
         let mut c = Canvas::new(120, 120).unwrap();
-        table(&mut c, r, layer, TableLook { rows: 20, fields: &[], text_size: 8.0, header: true, listed }, None, 1.0);
+        table(
+            &mut c,
+            r,
+            (layer, &Default::default()),
+            TableLook { rows: 20, fields: &[], text_size: 8.0, header: true, listed },
+            None,
+            1.0,
+        );
         c.pixmap().data().to_vec()
     };
     let mut layer = places(&[30, 10, 40, 20]);
@@ -9482,7 +9489,7 @@ fn a_tables_fit_is_what_it_draws() {
         let fit = table_fit(r, look, ds.fields.len(), ds.features.len(), ppp);
         assert_eq!((fit.cols, fit.rows), (2, if header { 6 } else { 7 }), "{ppp} {header}");
         let mut c = Canvas::new(w, h).unwrap();
-        table(&mut c, r, &rustgis_map::Layer::new(1, ds.clone()), look, None, f64::from(ppp));
+        table(&mut c, r, (&rustgis_map::Layer::new(1, ds.clone()), &Default::default()), look, None, f64::from(ppp));
         // The white paper's right and bottom ends: two columns of 90, and its rows of 17.024.
         let painted = c.pixmap().pixels().iter().enumerate().filter(|(_, p)| p.alpha() > 0);
         let (right, bottom) = painted.fold((0, 0), |(x, y), (i, _)| (x.max(i as u32 % w + 1), y.max(i as u32 / w + 1)));
