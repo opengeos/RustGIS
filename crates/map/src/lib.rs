@@ -615,9 +615,15 @@ impl Layer {
         moved
     }
 
-    /// Keeps aliases for exact names and types, in the order the replacement reader decodes.
+    /// The replacement reader's fields, in the order it decodes them: the saved one where the name and
+    /// type are the same, and the saved alias, the name a person gave it, where only the type changed.
     fn replacement_fields(saved: &[rustgis_data::Field], fresh: &[rustgis_data::Field]) -> Vec<rustgis_data::Field> {
-        fresh.iter().map(|field| saved.iter().find(|old| old.name == field.name && old.ty == field.ty).unwrap_or(field).clone()).collect()
+        let kept = |field: &rustgis_data::Field| match saved.iter().find(|old| old.name == field.name) {
+            Some(old) if old.ty == field.ty => old.clone(),
+            Some(old) => rustgis_data::Field { alias: old.alias.clone().or_else(|| field.alias.clone()), ..field.clone() },
+            None => field.clone(),
+        };
+        fresh.iter().map(kept).collect()
     }
 
     /// Reopens a source whose contents a command deliberately replaced. Its new header is

@@ -229,7 +229,7 @@ fn first_point(ds: &Dataset) -> Coord {
 
 /// Repair follows the replacement header order and keeps aliases only for unchanged fields.
 #[test]
-fn vector_replacement_keeps_aliases_by_name_and_type() {
+fn vector_replacement_keeps_aliases_by_name() {
     for ext in ["shp", "fgb"] {
         let f = Fixture::new("replacement-aliases");
         let path = f.file(&format!("points.{ext}"));
@@ -253,7 +253,7 @@ fn vector_replacement_keeps_aliases_by_name_and_type() {
         let ds = loaded(&s, id);
         assert_eq!(ds.fields.iter().map(|field| field.name.as_str()).collect::<Vec<_>>(), ["changed", "stable"], "{ext}");
         assert_eq!(ds.fields[0].ty, FieldType::Text, "{ext}");
-        assert_eq!(ds.fields[0].alias, None, "{ext}");
+        assert_eq!(ds.fields[0].alias.as_deref(), Some("Saved changed"), "{ext}");
         assert_eq!(ds.fields[1].alias.as_deref(), Some("Saved stable"), "{ext}");
         assert_eq!(ds.value(0, 0), &Value::Text("new".into()), "{ext}");
         assert_eq!(ds.value(0, 1), &Value::Int(42), "{ext}");
