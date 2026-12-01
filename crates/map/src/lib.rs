@@ -798,6 +798,36 @@ impl Layer {
         }
     }
 
+    /// Opens a saved project's source. A linked GeoJSON has already scanned its properties
+    /// by the time it opens, so adopt compatible additions before any window or export reads.
+    /// A refusal also closes the direct chunk paths until the schema is reconciled.
+    pub fn open_saved_source(&mut self) -> Result<Option<rustgis_data::loss::Note>, String> {
+        let Some(source) = &mut self.source else { return Ok(None) };
+        source.open_for_fields(&self.dataset.fields)?;
+        let Some(info) = self.source.as_ref().and_then(source::SourceLayer::info).filter(|info| info.format == "GeoJSON") else {
+            return Ok(None);
+        };
+        match self.fields_from_source(&info.fields, info.format) {
+            Ok(fields) => {
+                // Project repair checks any saved rows against the schema they were saved with.
+                // A normal linked project has no rows to check and can adopt the fields now.
+                if !self.dataset.features.is_empty() {
+                    return Ok(None);
+                }
+                let note = self.added_source_fields_note(&fields);
+                self.dataset.fields = fields;
+                Ok(note)
+            }
+            Err(error) => {
+                if let Some(source) = &mut self.source {
+                    source.schema_refused = true;
+                    source.error = Some(error.clone());
+                }
+                Err(error)
+            }
+        }
+    }
+
     /// Keeps a streamed layer's features up with the view (longitude/latitude): takes a finished
     /// read, and starts one when the view has moved beyond what was read. With `block`, reads in
     /// place and waits (for exports). Returns whether a read is still running.
@@ -813,7 +843,7 @@ impl Layer {
         let Some(src) = &mut self.source else { return false };
         if !src.is_open() {
             // Opened once after a project loads; a failure is kept, not retried every frame.
-            if src.error.is_some() || src.open().is_err() {
+            if src.error.is_some() || src.open_for_fields(&self.dataset.fields).is_err() {
                 return false;
             }
             // A source by its web address opens off the frame: an export waits for it.
@@ -1217,7 +1247,7 @@ impl Layer {
         let Some(src) = &self.source else { return Ok(None) };
         let mut copy = src.clone();
         if !copy.is_open() {
-            copy.open()?;
+            copy.open_for_fields(&self.dataset.fields)?;
             // A source by its web address may still be opening in the background (the view or the
             // project started it): wait for it, as an export does, rather than read nothing.
             copy.wait_open(std::time::Duration::from_secs(30));

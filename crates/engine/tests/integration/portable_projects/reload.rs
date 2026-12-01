@@ -36,6 +36,88 @@ fn loaded(s: &Session, id: u32) -> Dataset {
     s.map().layer(id).unwrap().load_all().unwrap()
 }
 
+/// A linked GeoJSON discovers properties by name, even when they sort between saved columns.
+/// A window, a whole read and a streamed export must assign each value to the same name.
+#[test]
+fn linked_geojson_adopts_new_properties_on_reopen() {
+    let f = Fixture::new("linked-geojson-columns");
+    let path = f.file("points.geojson");
+    let project = f.file("points.rgis");
+    let write = |properties: &str| {
+        std::fs::write(
+            &path,
+            format!(
+                r#"{{"type":"FeatureCollection","features":[{{"type":"Feature","properties":{properties},"geometry":{{"type":"Point","coordinates":[2,48]}}}}]}}"#
+            ),
+        )
+        .unwrap();
+    };
+    write(r#"{"b":20,"d":40}"#);
+    let mut s = session();
+    let id = add_stream(&mut s, &path, None);
+    s.map_mut().layer_mut(id).unwrap().dataset.fields[1].alias = Some("Saved D".into());
+    s.run("project.saveAs", &json!({"path": project})).unwrap();
+    drop(s);
+
+    let reopen = |path: &Path| {
+        let mut s = session();
+        s.run("project.open", &json!({"path": path})).unwrap();
+        s
+    };
+    let check_values = |ds: &Dataset| {
+        assert_eq!(ds.features.len(), 1);
+        for (name, value) in [("a", 10), ("b", 20), ("c", 30), ("d", 40), ("e", 50)] {
+            assert_eq!(ds.value(0, ds.field_index(name).unwrap()), &Value::Int(value), "{name}");
+        }
+    };
+    let view = rustgis_engine::geom::Extent::new(1.0, 47.0, 3.0, 49.0);
+    let added_note = |s: &Session| s.notices_since(0).iter().filter(|n| n.text.contains("field(s) not listed in the saved layer")).count();
+    write(r#"{"b":20,"d":40,"a":10,"c":30,"e":50}"#);
+    let mut s = reopen(&project);
+    let info = s.run("info.project", &json!({})).unwrap();
+    check_values(&loaded(&s, id));
+    let layer = &info["layers"][0];
+    assert_eq!(layer["loaded"], 0);
+    assert_eq!(layer["fields"], json!(["b (Long)", "d (Long)", "a (Long)", "c (Long)", "e (Long)"]));
+    assert_eq!(added_note(&s), 1);
+    assert!(
+        s.notices_since(0)
+            .iter()
+            .any(|n| { n.text.contains("points: the source has 3 field(s) not listed in the saved layer, read with: 'a', 'c', 'e'") })
+    );
+
+    let out = f.file("export.geojson");
+    s.run("share.exportLayer", &json!({"layer": id, "path": out})).unwrap();
+    check_values(&io::read_path(&out).unwrap().0);
+    let layer = s.map_mut().layer_mut(id).unwrap();
+    layer.sync_source(&view, true);
+    check_values(&layer.dataset);
+    assert_eq!(layer.dataset.fields[1].alias.as_deref(), Some("Saved D"));
+    assert!(layer.source.as_mut().unwrap().take_read_notes().is_empty());
+    assert_eq!(added_note(&s), 1);
+
+    let updated = f.file("updated.rgis");
+    s.run("project.saveAs", &json!({"path": updated})).unwrap();
+    let s = reopen(&updated);
+    check_values(&loaded(&s, id));
+    assert_eq!(added_note(&s), 0);
+
+    for properties in [r#"{"d":40}"#, r#"{"b":"twenty","d":40}"#] {
+        write(properties);
+        let mut s = reopen(&project);
+        let refused = f.file("refused.geojson");
+        let err = s.run("share.exportLayer", &json!({"layer": id, "path": refused})).unwrap_err();
+        assert!(err.contains("columns no longer match the saved layer at 'b'"), "{err}");
+        assert!(!refused.exists());
+        let layer = s.map_mut().layer_mut(id).unwrap();
+        assert!(layer.load_all().unwrap_err().contains("at 'b'"));
+        layer.sync_source(&view, true);
+        assert!(layer.dataset.features.is_empty());
+        assert_eq!(layer.dataset.fields[0], Field::new("b", FieldType::Integer));
+        assert_eq!(added_note(&s), 0);
+    }
+}
+
 fn first_point(ds: &Dataset) -> Coord {
     // In longitude/latitude, from the system the layer holds its coordinates in.
     let ds = ds.in_lonlat().unwrap();

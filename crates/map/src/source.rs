@@ -1538,6 +1538,11 @@ impl SourceLayer {
     /// Opens the source again (after a project loads). Web addresses and native FlatGeobuf date
     /// scans open off the frame: `Ok` while pending, open once a later call installs the result.
     pub fn open(&mut self) -> Result<(), String> {
+        self.open_for_fields(&[])
+    }
+
+    /// Opens a linked layer with its saved field order where the file supports name-based reads.
+    pub(crate) fn open_for_fields(&mut self, fields: &[rustgis_data::Field]) -> Result<(), String> {
         rustgis_data::source::remote::check_still(&rustgis_data::source::remote::current_still())?;
         if self.reconnect_required {
             self.error = Some(RECONNECT_REQUIRED.into());
@@ -1639,10 +1644,10 @@ impl SourceLayer {
                     rustgis_data::source::shp::ShpSource::open_path_in(std::path::Path::new(p), name, Some(crs))
                         .map(|src| Box::new(src) as Box<dyn FeatureSource>)
                 } else {
-                    rustgis_data::source::open_path(std::path::Path::new(p), self.table.as_deref())
+                    rustgis_data::source::open_path_for_fields(std::path::Path::new(p), self.table.as_deref(), fields)
                 }
                 #[cfg(target_arch = "wasm32")]
-                rustgis_data::source::open_path(std::path::Path::new(p), self.table.as_deref())
+                rustgis_data::source::open_path_for_fields(std::path::Path::new(p), self.table.as_deref(), fields)
             };
             match (opened, &self.duckdb) {
                 // Queries and server origins retain their existing restoration restrictions.

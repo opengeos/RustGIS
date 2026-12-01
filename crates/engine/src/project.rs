@@ -1853,12 +1853,12 @@ impl Project {
                 // before): reading a project fetches nothing with another session's keys.
                 if let Some(src) = &mut l.source {
                     l.dataset.windowed = true;
-                    if !src.is_open()
-                        && src.error.is_none()
-                        && !src.path.as_deref().is_some_and(crate::s3_connections::is_s3_backed)
-                        && let Err(e) = src.open()
-                    {
-                        log::warn!("{}: {e}", l.name);
+                    if !src.is_open() && src.error.is_none() && !src.path.as_deref().is_some_and(crate::s3_connections::is_s3_backed) {
+                        match l.open_saved_source() {
+                            Ok(Some(note)) => notices.push((ReadPart::Maps, note.prefixed(&l.name).text.into())),
+                            Ok(None) => {}
+                            Err(e) => log::warn!("{}: {e}", l.name),
+                        }
                     }
                 }
                 l.normalize_selection();
