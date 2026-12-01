@@ -412,3 +412,16 @@ fn a_number_with_its_centre_off_the_frame_takes_no_place_in_the_row() {
     let middle = (drawn[0].2.0 + drawn[1].2.0) / 2.0;
     assert!(drawn[1].2.0 - drawn[0].2.0 >= 10.0 && (middle - on_page(0.0, 0.0).0).abs() < 8.0, "{drawn:?}");
 }
+
+/// A row isn't laid on a row laid before it: two pairs 2 sizes apart would meet at 1.35 sizes. The
+/// first pair is spread; the second, which would land on it, keeps its place, as before the rows.
+#[test]
+fn a_row_is_not_laid_on_another_row() {
+    let size = 13.3;
+    let places = [(100.0, 50.0), (100.0, 50.0), (100.0 + 2.0 * size, 50.0), (100.0 + 2.0 * size, 50.0)];
+    let apart = set_apart(&places, size, |_| true);
+    assert!(apart[1].0 - apart[0].0 >= size, "the first pair is a row: {apart:?}");
+    for (a, b) in [(0, 2), (0, 3), (1, 2), (1, 3)] {
+        assert!((apart[a].0 - apart[b].0).abs() >= size, "numbers of two groups within a size of each other: {apart:?}");
+    }
+}

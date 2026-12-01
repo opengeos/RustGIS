@@ -728,7 +728,7 @@ pub(super) fn set_apart(places: &[(f32, f32)], size: f32, fits: impl Fn((f32, f3
             .map(|(k, &i)| (middle + (k as f32 - (group.len() - 1) as f32 / 2.0) * size * 1.3, places[i].1))
             .collect();
         // A row on a number outside the group would only move the overlap there.
-        let clear = places.iter().enumerate().all(|(i, &p)| group.contains(&i) || row.iter().all(|&at| !near(at, p)));
+        let clear = out.iter().enumerate().all(|(i, &p)| group.contains(&i) || row.iter().all(|&at| !near(at, p)));
         if clear && row.iter().all(|&at| fits(at)) {
             for (&i, at) in group.iter().zip(row) {
                 out[i] = at;
