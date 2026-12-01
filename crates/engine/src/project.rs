@@ -136,6 +136,7 @@ pub const CAPABILITIES: &[&str] = &[
     "layout-extent-numbers",
     "layout-legend-order",
     "layout-legend-column-breaks",
+    "layout-legend-one-row",
     "layout-picture-source",
     "layout-scale-bar-details",
     "label-guide",
@@ -939,7 +940,7 @@ pub struct ProjectedCells {
 }
 
 /// A model: geoprocessing steps run in order. A parameter value `%n` stands for the output layer
-/// of step n (1-based). A model drawn in ModelBuilder keeps its `graph` too, which is what runs;
+/// of step n (1-based). A model drawn in Model Designer keeps its `graph` too, which is what runs;
 /// `steps` then holds the same tools in run order, for older versions and web tools.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
@@ -951,7 +952,7 @@ pub struct Model {
     pub graph: Option<ModelGraph>,
 }
 
-/// A model as ModelBuilder draws it: input, tool and output nodes joined by edges from an output
+/// A model as Model Designer draws it: input, tool and output nodes joined by edges from an output
 /// port to an input port (see `crate::model`).
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
@@ -2869,7 +2870,7 @@ pub(crate) fn layout_notices(
     let adjusted = total(|r| r.elements_adjusted);
     if adjusted > 0 {
         notices.push(format!(
-            "{name}: {adjusted} layout element(s) with a value out of range, a repeated id, an over-long name, a missing map frame reference, a repeated extent indicator or a background on a map frame repaired {when} (in {})",
+            "{name}: {adjusted} layout element(s) with a value out of range, a repeated id, an over-long name, a missing map frame reference, a repeated extent indicator, a background on a map frame or columns beside a legend's one row repaired {when} (in {})",
             layout_names(repairs, |r| r.elements_adjusted)
         ));
     }

@@ -169,9 +169,14 @@ mod layout_legend_order;
 
 #[path = "tests/layout_legend_breaks.rs"]
 mod layout_legend_breaks;
+#[path = "tests/layout_legend_row.rs"]
+mod layout_legend_row;
 
 #[path = "tests/layout_legend_subtitle.rs"]
 mod layout_legend_subtitle;
+
+#[path = "tests/layout_import_reads.rs"]
+mod layout_import_reads;
 
 #[path = "tests/layout_legend_sizes.rs"]
 mod layout_legend_sizes;
@@ -187,6 +192,9 @@ mod layout_publication_crs;
 
 #[path = "tests/layout_frame_scale.rs"]
 mod layout_frame_scale;
+
+#[path = "tests/layer_ids.rs"]
+mod layer_ids;
 
 #[path = "tests/layout_table.rs"]
 mod layout_table;
@@ -207,6 +215,10 @@ mod layout_north_font;
 /// A scale bar's font (#3468).
 #[path = "tests/layout_scale_font.rs"]
 mod layout_scale_font;
+
+/// A mosaic publication sheet (#3513).
+#[path = "tests/layout_mosaic.rs"]
+mod layout_mosaic;
 
 #[path = "tests/sde_connections.rs"]
 mod sde_connections;
@@ -14191,6 +14203,7 @@ fn a_manual_legend_that_overflows_still_warns_and_a_fitted_one_does_not() {
         exclude: &[],
         layer_order: &[],
         column_breaks: &[],
+        one_row: false,
         labels: &labels,
         class_labels: &NO_CLASS_LABELS,
         show_counts: false,
@@ -14246,6 +14259,7 @@ fn a_fit_that_cannot_make_a_legend_fit_says_so() {
         exclude: &[],
         layer_order: &[],
         column_breaks: &[],
+        one_row: false,
         labels: &labels,
         class_labels: &NO_CLASS_LABELS,
         show_counts: false,
@@ -14328,6 +14342,7 @@ fn a_report_says_the_fitted_legends_on_its_layouts_that_no_longer_fit() {
         exclude: &[],
         layer_order: &[],
         column_breaks: &[],
+        one_row: false,
         labels: &labels,
         class_labels: &NO_CLASS_LABELS,
         show_counts: false,
@@ -14396,6 +14411,7 @@ fn a_fitted_legend_that_no_longer_fits_says_so_at_export() {
         exclude: &[],
         layer_order: &[],
         column_breaks: &[],
+        one_row: false,
         labels: &labels,
         class_labels: &NO_CLASS_LABELS,
         show_counts: false,
@@ -20807,19 +20823,19 @@ fn model_new_refuses_or_says_what_it_leaves() {
     let r = s.run("model.new", &json!({"name": at(200), "steps": [step.clone()]})).unwrap();
     assert_eq!(r["model"].as_str().map(|n| (n.chars().count(), n.ends_with(" 2"))), Some((200, true)), "{r}");
     assert_eq!(
-        said(&s, mark, "ModelBuilder"),
-        ["ModelBuilder: a model has that name already, so the name given is cut to 198 characters to fit \" 2\""]
+        said(&s, mark, "Model Designer"),
+        ["Model Designer: a model has that name already, so the name given is cut to 198 characters to fit \" 2\""]
     );
     let mark = s.notice_mark();
     s.run("model.new", &json!({"name": "Long", "steps": [step.clone()]})).unwrap();
-    assert!(said(&s, mark, "ModelBuilder").is_empty(), "a short name only gains the suffix");
+    assert!(said(&s, mark, "Model Designer").is_empty(), "a short name only gains the suffix");
     // A cut that lands on a space keeps no space before the suffix: the name's 197 letters, then " 2".
     let spaced = format!("{} bc", "a".repeat(197));
     s.run("model.new", &json!({"name": spaced, "steps": [step.clone()]})).unwrap();
     let mark = s.notice_mark();
     let r = s.run("model.new", &json!({"name": spaced, "steps": [step.clone()]})).unwrap();
     assert_eq!(r["model"], format!("{} 2", "a".repeat(197)), "{r}");
-    assert_eq!(said(&s, mark, "ModelBuilder").len(), 1, "the cut to 197 is said");
+    assert_eq!(said(&s, mark, "Model Designer").len(), 1, "the cut to 197 is said");
     // From the history: 2,006 runs, five with a tool that isn't available. The model replays the
     // first 2,000 of the 2,001 it can, in their order, and says both.
     let run = |i: usize| crate::GpRecord {
@@ -47507,7 +47523,7 @@ fn unreadable_model_nodes_do_not_redirect_their_connections() {
     assert_eq!(graph.edges.len(), 1);
 }
 
-/// ModelBuilder graphs: validated, run in flow order, intermediate results dropped, outputs named.
+/// Model Designer graphs: validated, run in flow order, intermediate results dropped, outputs named.
 fn model_graphs(s: &mut Session) {
     let graph = json!({
         "nodes": [
@@ -56500,9 +56516,11 @@ fn a_pdf_is_added_back_as_a_raster() {
     let dir = Dir(std::env::temp_dir().join(format!("rustgis-pdf-read-{}-{nanos}", std::process::id())));
     std::fs::create_dir_all(&dir.0).unwrap();
     let (series, single, plain) = (dir.0.join("series.pdf"), dir.0.join("single.pdf"), dir.0.join("plain.pdf"));
-    s.run("layout.export", &json!({"path": series, "dpi": 36})).unwrap();
-    s.run("layout.export", &json!({"path": single, "dpi": 36, "allPages": false})).unwrap();
-    s.run("layout.export", &json!({"path": plain, "dpi": 36, "allPages": false, "georeference": false})).unwrap();
+    // Without PDF layers, which open as a group of their own (#3442).
+    let no_layers = json!({"layers": false});
+    s.run("layout.export", &json!({"path": series, "dpi": 36, "pdf": no_layers})).unwrap();
+    s.run("layout.export", &json!({"path": single, "dpi": 36, "allPages": false, "pdf": no_layers})).unwrap();
+    s.run("layout.export", &json!({"path": plain, "dpi": 36, "allPages": false, "georeference": false, "pdf": no_layers})).unwrap();
     let frame = s.project.layouts[0].elements.iter().find(|e| e.kind.code() == "mapFrame").unwrap().clone();
     let added = |s: &mut Session, p: Value| {
         let mark = s.notice_mark();
@@ -56591,6 +56609,176 @@ fn a_pdf_is_added_back_as_a_raster() {
             assert_eq!(data.extent(), second, "{name}");
         }
     }
+}
+
+/// A GeoPDF with layers (optional content groups) opens as a group of them, named after the file:
+/// one raster each, the PDF's first on top, all where the page lies. `"pdfLayers": false` opens
+/// the page as one picture, and a project saved with the layers opens the same ones again (#3442).
+#[test]
+fn a_pdf_with_layers_is_added_as_a_group_of_them() {
+    let mut s = world();
+    s.run("layout.new", &json!({"page": "a4", "orientation": "landscape", "template": "map"})).unwrap();
+    let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos());
+    // Removed when the test ends, though an assertion fails.
+    struct Dir(std::path::PathBuf);
+    impl Drop for Dir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    let dir = Dir(std::env::temp_dir().join(format!("rustgis-pdf-layers-{}-{nanos}", std::process::id())));
+    std::fs::create_dir_all(&dir.0).unwrap();
+    let dir = &dir.0;
+    let path = dir.join("camadas.pdf");
+    s.run("layout.export", &json!({"path": path, "dpi": 36})).unwrap();
+    let mut t = Session::new(Project::default());
+    let mark = t.notice_mark();
+    let r = t.run("layer.addData", &json!({"path": path})).unwrap();
+    let said: Vec<String> = t.notices_since(mark).iter().map(|n| n.text.clone()).collect();
+    let ids: Vec<u32> = r["layers"].as_array().unwrap().iter().map(|v| v.as_u64().unwrap() as u32).collect();
+    assert!(ids.len() > 2, "{r}");
+    let group = t.map().groups.iter().find(|g| Some(u64::from(g.id)) == r["group"].as_u64()).unwrap();
+    let mut children = group.children.clone();
+    children.sort_unstable();
+    let mut sorted = ids.clone();
+    sorted.sort_unstable();
+    assert_eq!((group.name.as_str(), children), ("camadas", sorted));
+    // Top first, as the PDF lists them: the first lies over the last.
+    let index = |id: u32| t.map().layer_index(id).unwrap();
+    assert!(index(ids[0]) < index(ids[ids.len() - 1]));
+    // Each with its extent, bands, file and subdataset ("<page>#<layer>").
+    type Kept = (String, rustgis_geom::Extent, usize, Option<String>, Option<String>);
+    let kept = |l: &rustgis_map::Layer| -> Kept {
+        let r = l.raster.as_ref().unwrap();
+        let d = r.data.as_ref().unwrap();
+        assert!(d.georeferenced, "{}", l.name);
+        (l.name.clone(), d.extent(), d.band_count(), r.path.clone(), r.subdataset.clone())
+    };
+    let layers: Vec<Kept> = ids.iter().map(|id| kept(t.map().layer(*id).unwrap())).collect();
+    assert!(layers.iter().any(|(n, ..)| n.ends_with("Countries")), "{layers:?}");
+    assert!(layers.iter().all(|(_, e, bands, ..)| *e == layers[0].1 && *bands == 4), "{layers:?}");
+    let full = std::path::absolute(&path).unwrap().display().to_string();
+    assert!(
+        layers.iter().all(|(n, .., file, sub)| file.as_deref() == Some(full.as_str())
+            && sub.as_ref().is_some_and(|s| s.starts_with("1#") && (s.ends_with(n.as_str()) || s == "1#"))),
+        "{layers:?}"
+    );
+    assert!(said.iter().any(|t| t.starts_with(&format!("camadas: added {} PDF layers (", ids.len()))), "{said:?}");
+    // As one picture, when asked; anything but true or false is refused.
+    let r = t.run("layer.addData", &json!({"path": path, "pdfLayers": false})).unwrap();
+    assert_eq!((r["bands"].as_u64(), r.get("group")), (Some(3), None));
+    assert!(t.run("layer.addData", &json!({"path": path, "pdfLayers": "no"})).unwrap_err().contains("pdfLayers"));
+    // Saved and opened again: the same layers, where they were.
+    let rgis = dir.join("camadas.rgis");
+    t.run("project.saveAs", &json!({"path": rgis.display().to_string()})).unwrap();
+    let mut u = Session::new(Project::default());
+    u.run("project.open", &json!({"path": rgis.display().to_string()})).unwrap();
+    for before in &layers {
+        let l = u.map().layers.iter().find(|l| l.name == before.0).unwrap_or_else(|| panic!("no {}", before.0));
+        assert_eq!(&kept(l), before);
+    }
+    // Without coordinates, on an empty map: every layer laid over the same part of the view.
+    let plain = dir.join("sem_coordenadas.pdf");
+    s.run("layout.export", &json!({"path": plain, "dpi": 36, "georeference": false})).unwrap();
+    let mut v = Session::new(Project::default());
+    let mark = v.notice_mark();
+    let r = v.run("layer.addData", &json!({"path": plain})).unwrap();
+    // Said once, for the PDF, not for each of its layers.
+    let said: Vec<String> = v.notices_since(mark).iter().map(|n| n.text.clone()).filter(|t| t.contains("no coordinates")).collect();
+    assert!(said.len() == 1 && said[0].starts_with("sem_coordenadas: "), "{said:?}");
+    let boxes: Vec<Option<[f64; 4]>> = r["layers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|id| v.map().layer(id.as_u64().unwrap() as u32).unwrap().raster.as_ref().unwrap().placement)
+        .collect();
+    assert!(boxes.len() > 2 && boxes[0].is_some() && boxes.iter().all(|b| *b == boxes[0]), "{boxes:?}");
+    // Cancel while its layers are drawn: the read stops there, with nothing added, and the page
+    // isn't read again as one picture (which would look at Cancel only after reading the file).
+    struct Stopped(u32, std::sync::atomic::AtomicU32);
+    impl rustgis_data::progress::Probe for Stopped {
+        fn cancelled(&self) -> bool {
+            self.1.fetch_add(1, std::sync::atomic::Ordering::Relaxed) >= self.0
+        }
+        fn begin(&self, _: u64) {}
+        fn advance(&self, _: u64) {}
+    }
+    for after in [2, 4] {
+        let mut w = Session::new(Project::default());
+        let probe = std::sync::Arc::new(Stopped(after, 0.into()));
+        let stopped = rustgis_data::progress::install(Some(probe.clone()));
+        let e = w.run("layer.addData", &json!({"path": path})).unwrap_err();
+        drop(stopped);
+        assert!(e.contains("cancel") && !e.contains("one picture"), "after {after}: {e}");
+        assert!(w.map().layers.is_empty() && w.map().groups.is_empty(), "after {after}");
+        // Looked at once more than it took to stop: not again by a picture's read.
+        assert_eq!(probe.1.load(std::sync::atomic::Ordering::Relaxed), after + 1, "after {after}");
+    }
+    // Cancel once the last layer is drawn (the probe's count reaches the layers counted): seen
+    // after the drawing, so nothing is added.
+    struct AtTheEnd(std::sync::atomic::AtomicU64, std::sync::atomic::AtomicU64);
+    impl rustgis_data::progress::Probe for AtTheEnd {
+        fn cancelled(&self) -> bool {
+            self.1.load(std::sync::atomic::Ordering::Relaxed) >= self.0.load(std::sync::atomic::Ordering::Relaxed)
+        }
+        fn begin(&self, total: u64) {
+            self.0.store(total, std::sync::atomic::Ordering::Relaxed);
+            self.1.store(0, std::sync::atomic::Ordering::Relaxed);
+        }
+        fn advance(&self, n: u64) {
+            self.1.fetch_add(n, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+    let mut w = Session::new(Project::default());
+    let probe = std::sync::Arc::new(AtTheEnd(u64::MAX.into(), 0.into()));
+    let stopped = rustgis_data::progress::install(Some(probe));
+    let e = w.run("layer.addData", &json!({"path": path})).unwrap_err();
+    drop(stopped);
+    assert!(e.contains("cancel"), "{e}");
+    assert!(w.map().layers.is_empty() && w.map().groups.is_empty());
+    // A PDF without layers is read and opened once: Cancel is looked at as often as when it is
+    // asked for as one picture, not again by a second read of the file.
+    let picture = dir.join("sem_camadas.pdf");
+    s.run("layout.export", &json!({"path": picture, "dpi": 36, "pdf": {"layers": false}})).unwrap();
+    let looks = |p: Value| {
+        let mut w = Session::new(Project::default());
+        let probe = std::sync::Arc::new(Stopped(u32::MAX, 0.into()));
+        let counting = rustgis_data::progress::install(Some(probe.clone()));
+        let r = w.run("layer.addData", &p).unwrap();
+        drop(counting);
+        assert_eq!(r["bands"].as_u64(), Some(3), "{r}");
+        probe.1.load(std::sync::atomic::Ordering::Relaxed)
+    };
+    assert_eq!(looks(json!({"path": picture})), looks(json!({"path": picture, "pdfLayers": false})));
+    // A group's name past MAX_LAYER_NAME characters is cut, and said; one of that many is kept whole.
+    let most = crate::cmd::layer::MAX_LAYER_NAME;
+    let mut w = Session::new(Project::default());
+    let mark = w.notice_mark();
+    let r = w.run("layer.addData", &json!({"path": path, "name": "h".repeat(most)})).unwrap();
+    let group = w.map().groups.iter().find(|g| Some(u64::from(g.id)) == r["group"].as_u64()).unwrap();
+    assert_eq!(group.name, "h".repeat(most));
+    let said: Vec<String> = w.notices_since(mark).iter().map(|n| n.text.clone()).collect();
+    assert!(!said.iter().any(|t| t.contains("name is cut")), "{said:?}");
+    let mut w = Session::new(Project::default());
+    let mark = w.notice_mark();
+    let r = w.run("layer.addData", &json!({"path": path, "name": "g".repeat(most + 50)})).unwrap();
+    let group = w.map().groups.iter().find(|g| Some(u64::from(g.id)) == r["group"].as_u64()).unwrap();
+    assert_eq!(group.name.chars().count(), most, "{}", group.name);
+    assert!(group.name.ends_with('\u{2026}') && group.name.starts_with("ggg"), "{}", group.name);
+    let said: Vec<String> = w.notices_since(mark).iter().map(|n| n.text.clone()).collect();
+    assert!(said.iter().any(|t| t.contains(&format!("the group's name is cut to {most} characters"))), "{said:?}");
+    // What the options given don't apply to is said with the group's notices, as for one picture.
+    let mut w = Session::new(Project::default());
+    let mark = w.notice_mark();
+    crate::cmd::raster::add_pdf(&mut w, path.to_str().unwrap(), None, None, Some("the \"crs\" given is ignored".into())).unwrap();
+    let said: Vec<String> = w.notices_since(mark).iter().map(|n| n.text.clone()).collect();
+    assert!(said.iter().any(|t| t.starts_with("camadas") && t.contains("the \"crs\" given is ignored")), "{said:?}");
+    // Nothing ignored, nothing said of it.
+    let mut w = Session::new(Project::default());
+    let mark = w.notice_mark();
+    crate::cmd::raster::add_pdf(&mut w, path.to_str().unwrap(), None, None, None).unwrap();
+    let said: Vec<String> = w.notices_since(mark).iter().map(|n| n.text.clone()).collect();
+    assert!(!said.iter().any(|t| t.contains("ignored")), "{said:?}");
 }
 
 /// A frame drawn over another (an inset on the main map) is cut out of the other's viewport, so

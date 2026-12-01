@@ -3650,11 +3650,11 @@ fn a_selected_element_is_formatted_in_its_pane() {
     assert_eq!(h.state().layout.selected, ids.get(1).copied());
     h.state_mut().run("ui.pane.format", json!({})).unwrap();
     h.run_steps(2);
-    // The layout out of sight, under the Model Builder or for the map: nothing to edit.
+    // The layout out of sight, under Model Designer or for the map: nothing to edit.
     let hint = |h: &egui_kittest::Harness<'_, RustGisApp>| h.query_by_label("Select an element to format it.").is_some();
     (h.state_mut().mb.open, h.state_mut().mb.active) = (true, true);
     h.run_steps(2);
-    assert!(hint(&h), "under the Model Builder");
+    assert!(hint(&h), "under Model Designer");
     (h.state_mut().mb.open, h.state_mut().mb.active) = (false, false);
     h.run_steps(2);
     assert!(!hint(&h));
@@ -4378,6 +4378,28 @@ fn a_legends_column_breaks_disable_columns_and_the_fits_that_add_them() {
     assert_eq!(h.state().session.undo_depth(), depth, "showing them sends nothing");
     h.state_mut().run("layout.update", json!({"element": legend, "columnBreaks": []})).unwrap();
     assert_eq!(disabled(&mut h), (false, [false; 4]), "the breaks taken off");
+}
+
+/// One row takes off the columns and the fit that adds them in the one step, and disables Columns,
+/// those fits and the layers' column checks, as the command refuses them (#3487).
+#[test]
+fn a_legends_one_row_check_takes_its_columns_and_disables_them() {
+    use egui::accesskit::Role;
+    use egui_kittest::kittest::{NodeT, Queryable};
+    use rustgis_engine::map::layout::{ElementKind, LegendFit};
+    let (mut h, li, legend, drawn) = a_legend_to_break(0);
+    h.state_mut().run("layout.update", json!({"element": legend, "columns": 3, "fit": "adjustColumns"})).unwrap();
+    h.run_steps(3);
+    let depth = h.state().session.undo_depth();
+    h.get_by_role_and_label(Role::CheckBox, "One row").click();
+    h.run_steps(3);
+    let kind = h.state().session.project.layouts[li].element(legend).unwrap().kind.clone();
+    let ElementKind::Legend { one_row, columns, fit, .. } = kind else { panic!("a legend") };
+    assert_eq!((one_row, columns, fit), (true, 1, LegendFit::Manual));
+    assert_eq!(h.state().session.undo_depth(), depth + 1);
+    assert!(h.get_by_role_and_label(Role::SpinButton, "Columns").accesskit_node().is_disabled());
+    let check = format!("{} starts a column", drawn[1]);
+    assert!(h.get_by_role_and_label(Role::CheckBox, &check).accesskit_node().is_disabled());
 }
 
 /// The sample's layers, as a legend draws them, with `more` copies of the first to reach past the
