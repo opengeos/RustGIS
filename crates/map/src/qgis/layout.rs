@@ -149,6 +149,8 @@ pub(super) struct Tally {
     /// Line edges whose box is narrower than an element can be across or down (a slanted edge
     /// nearly flat or upright, or a very short one), widened to it.
     thin_edges: usize,
+    /// Items other than lines narrower than an element can be across or down, widened to it.
+    tiny: usize,
 }
 
 /// `text` written into a label as it reads: its braces as parentheses, as a brace starts one of
@@ -555,10 +557,14 @@ fn read_item(
     let pixels = item.attribute("position").is_some_and(|p| p.ends_with(",px"));
     // A layout's elements are at most 5 m a side: a larger one is cut to it.
     let oversized = place.w > MAX_SIDE || place.h > MAX_SIDE;
+    // Narrower than an element can be across or down: widened to it (a line's edges are counted
+    // as they are drawn).
+    let tiny = !matches!(kind, POLYLINE | POLYGON) && (place.w < crate::layout::MIN_ELEMENT_MM || place.h < crate::layout::MIN_ELEMENT_MM);
     let counts = [
         (id_cut, &mut tally.cut_names, "pictures' ids longer than 100 characters, cut to fit"),
         (pixels, &mut tally.pixels, "picture positions in pixels, read at the layout's print resolution"),
         (oversized, &mut tally.oversized, "pictures larger than 5 m a side, cut to it"),
+        (tiny, &mut tally.tiny, "pictures less than 0.05 mm across or down, widened to it"),
         (blended, &mut tally.blended, "pictures' blending modes, drawn normally"),
         (data_defined, &mut tally.data_defined, "pictures with settings set by expressions, drawn as set"),
         (opacity < 1.0 && matches!(kind, MAP | PICTURE), &mut tally.translucent, "translucent pictures, drawn opaque"),
@@ -1274,6 +1280,7 @@ impl Tally {
             ),
             (self.cut_lines, &format!("lines and polygons of more than {MAX_NODES} vertices, cut there (a polygon left open)")),
             (self.cut_texts, &format!("labels longer than {MAX_TEXT} characters, cut there")),
+            (self.tiny, &format!("items less than {} mm across or down, widened to it", crate::layout::MIN_ELEMENT_MM)),
             (
                 self.thin_edges,
                 &format!("edges of lines and polygons less than {} mm across or down, widened to it", crate::layout::MIN_ELEMENT_MM),

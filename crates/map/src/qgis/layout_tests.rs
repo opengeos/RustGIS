@@ -690,6 +690,20 @@ fn arrowheads_go_on_the_edges_drawn() {
     assert_eq!(heads, vec![LineHead::Both]);
 }
 
+/// An item narrower than an element can be is widened to it, and said; one of a usual size isn't.
+#[test]
+fn tiny_items_are_said() {
+    for (w, said) in [("0", true), ("20", false)] {
+        let qgs = format!(
+            r#"<qgis><Layouts><Layout name="A"><LayoutItem type="65641" labelText="x" position="1,1,mm" size="{w},5,mm"/></Layout></Layouts></qgis>"#
+        );
+        let mut report = Report::default();
+        read(&qgs, &mut report);
+        let noted = report.notes.iter().any(|n| n.text.contains("items less than 0.05 mm across or down, widened to it (1)"));
+        assert_eq!(noted, said, "{w}: {:?}", report.notes);
+    }
+}
+
 /// A slanted edge whose box is thinner than an element can be is widened to it, and said; a
 /// clean line says nothing.
 #[test]

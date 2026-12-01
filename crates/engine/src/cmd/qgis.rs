@@ -1513,35 +1513,25 @@ fn layout_picture(pictures: &mut Pictures, picture: &str, dir: Option<&str>) -> 
     let read = match cached {
         Some(read) => read.clone(),
         None => {
-            let read = match checked_annotation_picture(picture, dir) {
-                Err(why) => Err(format!("{}: {why}", qgis::picture_named(picture))),
+            // The image, and the bytes reading it takes (a file's, or the inline text's).
+            let (read, tried) = match checked_annotation_picture(picture, dir) {
+                Err(why) => (Err(format!("{}: {why}", qgis::picture_named(picture))), 0),
                 Ok(qgis::ImageSource::Base64) => {
-                    super::graphics::picture(&json!({"image": picture.strip_prefix("base64:").unwrap_or_default()}))
+                    (super::graphics::picture(&json!({"image": picture.strip_prefix("base64:").unwrap_or_default()})), picture.len())
                 }
                 Ok(qgis::ImageSource::File(path)) => {
+                    let len = std::fs::metadata(&path).ok().map(|m| usize::try_from(m.len()).unwrap_or(usize::MAX));
                     // Its size first, from its length (base64 is 4 bytes for 3): one that can't fit isn't read.
-                    let size =
-                        std::fs::metadata(&path).ok().map(|m| usize::try_from(m.len()).unwrap_or(usize::MAX).div_ceil(3).saturating_mul(4));
-                    if size.is_some_and(|size| size > left) {
+                    if len.is_some_and(|len| len.div_ceil(3).saturating_mul(4) > left) {
                         pictures.over.insert(picture.to_string());
                         return None;
                     }
-                    super::graphics::picture(&json!({"path": path}))
+                    (super::graphics::picture(&json!({"path": path})), len.unwrap_or(0))
                 }
             };
             // Only a failure is kept for the next use: an image read is held by its element, and
             // read again for another (a second copy here would outlive the import's budget).
             if read.is_err() {
-                // What the failed read took: the file's bytes, or the inline text's.
-                let tried = if inline {
-                    picture.len()
-                } else {
-                    let path = match checked_annotation_picture(picture, dir) {
-                        Ok(qgis::ImageSource::File(path)) => std::fs::metadata(path).ok().map(|m| m.len()),
-                        _ => None,
-                    };
-                    path.map_or(0, |n| usize::try_from(n).unwrap_or(usize::MAX))
-                };
                 pictures.failed = pictures.failed.saturating_add(tried);
                 if !inline {
                     pictures.read.insert(picture.to_string(), read.clone());
