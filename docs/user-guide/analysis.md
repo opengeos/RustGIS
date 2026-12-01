@@ -1908,7 +1908,8 @@ values, the cursor at the first (`map.goToXY {"lon": , "lat": }`), or empty with
 when every key may be left out; a command with no parameters gets none, and a line that has
 parameters keeps them. While you type a command's parameters (the cursor inside its `{…}`), the same
 help shows beside the Script pane, level with the line, so the script stays in view (with no room on
-either side, by the cursor); Escape closes it. A quote that starts a key in a command's braces opens the list of its keys not
+either side, by the cursor); Escape closes it. A quote that starts a key in a command's braces opens
+the list of its keys not
 given yet, beside the highlighted key's description; accepting one closes it with its colon
 (`"size": `). The same goes in a key's own object, or in each object of its list, for the keys the
 command's description gives it (`topology.rules {"add": {"rule": …}}`). In a `gp.run` line, a

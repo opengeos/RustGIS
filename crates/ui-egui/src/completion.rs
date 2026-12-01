@@ -262,10 +262,9 @@ impl<K: Clone + PartialEq> Tip<K> {
 
     /// After the box (`out`): the help `found` for the cursor at char `at` (None: no cursor, or
     /// none to show it by, such as a list open over it), as what it's about and the char where
-    /// that starts, drawn by `draw`
-    /// (given the width it takes), `rows` monospace lines high at first guess; beside `pane`
-    /// (the panel the box is in) with room there, else on side `side` of the cursor's line when it
-    /// fits there. Not with the cursor out of the box's view
+    /// that starts, drawn by `draw` (given the width it takes), `rows` monospace lines high at
+    /// first guess; beside `pane` (the panel the box is in) with room there, else on side `side`
+    /// of the cursor's line when it fits there. Not with the cursor out of the box's view
     /// (`visible`) or what Escape closed.
     pub fn show(
         &mut self,
@@ -304,8 +303,9 @@ impl<K: Clone + PartialEq> Tip<K> {
         let width = (screen.width() - FRAME).clamp(0.0, HELP_WIDTH);
         let size = self.size.unwrap_or(egui::vec2(width + FRAME, row * rows as f32));
         // Beside the pane it's level with the line `start` is on, which stays put as the cursor
-        // moves down a wrapped line.
-        let (corner, width, room) = pane.and_then(|pane| beside(pane, start, size, screen)).unwrap_or_else(|| {
+        // moves down a wrapped line; with that line scrolled out over the box, with the box's top.
+        let level = start.translate(egui::vec2(0.0, (visible.top() - start.top()).max(0.0)));
+        let (corner, width, room) = pane.and_then(|pane| beside(pane, level, size, screen)).unwrap_or_else(|| {
             let (corner, room) = place(anchor, size, screen, row * 3.0, side);
             (corner, width, room)
         });

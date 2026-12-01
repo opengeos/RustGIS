@@ -2901,6 +2901,25 @@ mod tests {
         }
     }
 
+    /// A line wrapped over more rows than the box shows, its `{` scrolled out: the help beside the
+    /// pane is level with the box's top, not with a line above it.
+    #[test]
+    fn the_help_beside_the_pane_stays_by_a_scrolled_script() {
+        use egui_kittest::kittest::Queryable;
+        // Short enough to scroll a long line; `map.goToXY`'s help still fits below the box's top.
+        let long = format!("map.goToXY {{\"name\": \"{}", "word ".repeat(900));
+        let mut h = docked(false, &long);
+        // A cursor key scrolls the box to its cursor, over the next frames.
+        h.key_press(egui::Key::ArrowLeft);
+        h.run_steps(60);
+        let help = super::help(&h.state().session, "map.goToXY").unwrap();
+        let sig = h.get_by_label(&format!("{}{}", help.id, help.keys)).rect();
+        let script = h.get_by_role(egui::accesskit::Role::MultilineTextInput).rect();
+        let hint = h.get_by_label_contains("One command per line").rect();
+        assert!(script.min.y < hint.max.y, "the line's start scrolled out of the box: {script:?} {hint:?}");
+        assert!(sig.min.y > hint.max.y, "level with the box, not over what's above it: {sig:?} {hint:?}");
+    }
+
     /// A function's signature goes where its command's help does.
     #[test]
     fn a_calls_signature_goes_beside_the_script_pane() {
