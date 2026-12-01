@@ -6800,7 +6800,7 @@ fn render_frame(
                             let pole = |clip: bool| area_labels::pole(ctx, ringed(clip)?.clone(), bw / bh, shown);
                             // The place a search found, in the view shown, and whether it searched
                             // the part in view: what the places further inside are counted from.
-                            let mut from = None;
+                            let mut search_origin = None;
                             // Where it goes first, when that isn't its label point: locked there,
                             // the map place it was locked at (not what a search finds now, as along
                             // a flat stretch many places are as good); not locked, the pole, when a
@@ -6824,7 +6824,7 @@ fn render_frame(
                                         .map(|found| (found, false))
                                         .or_else(|| if own_seen { None } else { pole(true).map(|found| (found, true)) });
                                     // (With none in view, the whole one's: places near it may be.)
-                                    from = inside.or(whole.map(|found| (found, false))).map(|((_, there), clip)| (there, clip));
+                                    search_origin = inside.or(whole.map(|found| (found, false))).map(|((_, there), clip)| (there, clip));
                                     inside.map(|((here, _), _)| here)
                                 }
                             };
@@ -6910,7 +6910,7 @@ fn render_frame(
                                         let there = place_at((along(x, left, right), along(y, top, bottom)), p);
                                         slot(Some(there).filter(|&(x, y)| on_shown((f64::from(x), f64::from(y)))))
                                     }));
-                                } else if let Some(((x0, y0), clip)) = from
+                                } else if let Some(((x0, y0), clip)) = search_origin
                                     && let Some(rings) = ringed(clip)
                                 {
                                     let holds = area_labels::holds(rings.clone(), (w, h));

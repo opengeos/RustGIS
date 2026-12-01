@@ -1035,10 +1035,10 @@ fn half(m: &mut Map, v: &View) -> (f32, f32) {
 }
 
 /// Whether the box `half` round `(x, y)` is in view and inside what `under` says the polygon is.
-fn whole(rings: &[Vec<Coord>], (hw, hh): (f32, f32), (x, y): (f32, f32), under: impl Fn((f32, f32)) -> Coord) -> bool {
+fn whole(v: &View, rings: &[Vec<Coord>], (hw, hh): (f32, f32), (x, y): (f32, f32), under: impl Fn((f32, f32)) -> Coord) -> bool {
     [(x - hw, y - hh), (x + hw, y - hh), (x - hw, y + hh), (x + hw, y + hh)]
         .into_iter()
-        .all(|(x, y)| (0.0..=800.0).contains(&x) && (0.0..=600.0).contains(&y) && depth(rings, under((x, y))) > 0.0)
+        .all(|(x, y)| (0.0..=v.width as f32).contains(&x) && (0.0..=v.height as f32).contains(&y) && depth(rings, under((x, y))) > 0.0)
 }
 
 /// With both places inside taken, a name that fits goes to places a box away from the first, in
@@ -1065,7 +1065,7 @@ fn with_both_places_inside_taken_a_name_that_fits_goes_to_more_places_inside() {
         let mut further = 0;
         for &p in taken[1..].iter().filter(|&&p| !near(p, label_point)) {
             assert!(next.any(|&w| near(p, w)), "turned {bearing}, tilted {pitch}: {p:?} out of order in {wanted:?}");
-            assert!(whole(&wide(), (hw, hh), p, |p| at(&v, p)), "turned {bearing}, tilted {pitch}: {p:?}");
+            assert!(whole(&v, &wide(), (hw, hh), p, |p| at(&v, p)), "turned {bearing}, tilted {pitch}: {p:?}");
             further += 1;
         }
         let least = if pitch == 0.0 { 16 } else { 10 };
@@ -1107,7 +1107,7 @@ fn places_inside_keep_out_of_holes_and_in_the_labelled_part() {
         let taken = every_place(&mut m, &v);
         assert!(taken.len() > 4, "{taken:?}");
         for &p in &taken[2..] {
-            assert!(whole(&rings, size, p, |p| at(&v, p)), "{p:?}");
+            assert!(whole(&v, &rings, size, p, |p| at(&v, p)), "{p:?}");
         }
     }
 }
@@ -1122,7 +1122,7 @@ fn places_off_the_view_are_not_tried_inside() {
     let taken = every_place(&mut m, &v);
     assert!(taken.len() > 2 && taken.len() < 17, "{taken:?}");
     for &p in &taken[1..] {
-        assert!(whole(&wide(), size, p, |p| at(&v, p)), "{p:?}");
+        assert!(whole(&v, &wide(), size, p, |p| at(&v, p)), "{p:?}");
     }
 }
 
@@ -1134,7 +1134,7 @@ fn with_its_label_point_out_of_view_the_places_inside_are_in_the_visible_part() 
     let taken = every_place(&mut m, &v);
     assert!(taken.len() > 4, "{taken:?}");
     for &p in &taken {
-        assert!(whole(&big(), size, p, |p| at(&v, p)), "{p:?}");
+        assert!(whole(&v, &big(), size, p, |p| at(&v, p)), "{p:?}");
     }
 }
 
@@ -1152,7 +1152,7 @@ fn on_the_globe_the_places_inside_stay_in_the_visible_part() {
     }
     assert!(taken.len() > 2, "{taken:?}");
     for &p in &taken[2..] {
-        assert!(whole(&rings, size, p, |p| globe_under(&v, p)), "{p:?}");
+        assert!(whole(&v, &rings, size, p, |p| globe_under(&v, p)), "{p:?}");
     }
 }
 
