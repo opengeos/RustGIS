@@ -388,3 +388,27 @@ fn numbers_in_a_chain_of_near_places_are_one_row() {
     // A row that doesn't fit leaves the group where it was.
     assert_eq!(set_apart(&chain, size, |at| at.0 >= 100.0 && at.0 <= 101.0), chain);
 }
+
+/// A row that would land on a number outside its group isn't used: the group keeps its places.
+#[test]
+fn a_row_is_not_laid_on_a_number_outside_its_group() {
+    let size = 13.3;
+    // Two on one place, a third 1.2 sizes away: not near them, but where the row's right place falls.
+    let places = [(100.0, 50.0), (100.0, 50.0), (100.0 + 1.2 * size, 50.0)];
+    assert_eq!(set_apart(&places, size, |_| true), places);
+    // The same two with the third well away still get their row.
+    let away = [(100.0, 50.0), (100.0, 50.0), (300.0, 50.0)];
+    let apart = set_apart(&away, size, |_| true);
+    assert!(apart[1].0 - apart[0].0 >= size && apart[2] == away[2], "{apart:?}");
+}
+
+/// A number whose own centre is off the frame takes no place in the row of the others.
+#[test]
+fn a_number_with_its_centre_off_the_frame_takes_no_place_in_the_row() {
+    // The overview shows about 72° either side; the third outline's centre (80°) is off it.
+    let l = page_at(&[((0.0, 0.0), 2e7), ((0.0, 0.0), 5e7), ((80.0, 0.0), 8e7)], true, &COLORS);
+    let drawn = written(&l, Map::new("Over"), &COLORS);
+    assert_eq!(said(&drawn), [("1", COLORS[0]), ("2", COLORS[1])]);
+    let middle = (drawn[0].2.0 + drawn[1].2.0) / 2.0;
+    assert!(drawn[1].2.0 - drawn[0].2.0 >= 10.0 && (middle - on_page(0.0, 0.0).0).abs() < 8.0, "{drawn:?}");
+}
