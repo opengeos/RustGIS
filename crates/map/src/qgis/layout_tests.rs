@@ -708,9 +708,11 @@ fn tiny_items_are_said() {
 /// said; margins that leave room say nothing.
 #[test]
 fn labels_filled_by_their_margins_are_said() {
-    for (margin, said) in [("10", true), ("9.99", true), ("2", false)] {
+    // A label too narrow itself, filled down by its margins, says both.
+    for (margin, size, said) in [("10", "20,5", true), ("9.99", "20,5", true), ("2", "20,5", false), ("0\" marginY=\"10", "0.04,20", true)]
+    {
         let qgs = format!(
-            r#"<qgis><Layouts><Layout name="A"><LayoutItem type="65641" labelText="x" marginX="{margin}" position="1,1,mm" size="20,5,mm"/></Layout></Layouts></qgis>"#
+            r#"<qgis><Layouts><Layout name="A"><LayoutItem type="65641" labelText="x" marginX="{margin}" position="1,1,mm" size="{size},mm"/></Layout></Layouts></qgis>"#
         );
         let mut report = Report::default();
         read(&qgs, &mut report);
@@ -719,7 +721,8 @@ fn labels_filled_by_their_margins_are_said() {
             .iter()
             .any(|n| n.text.contains("labels whose margins leave their text less than 0.05 mm across or down, its box widened to it (1)"));
         assert_eq!(noted, said, "{margin}: {:?}", report.notes);
-        assert!(!report.notes.iter().any(|n| n.text.contains("items less than")), "{margin}: {:?}", report.notes);
+        let small = report.notes.iter().any(|n| n.text.contains("items less than"));
+        assert_eq!(small, size.starts_with("0.04"), "{margin}: {:?}", report.notes);
     }
 }
 
@@ -830,14 +833,15 @@ fn the_project_title_without_a_map_is_written_out() {
     let qgs = format!(
         r#"<qgis><title>Valley</title><Layouts><Layout name="T">{pages}
         <LayoutItem type="65639" position="10,10,mm" size="100,100,mm"><Extent xmin="0" ymin="0" xmax="1" ymax="1"/></LayoutItem>
-        <LayoutItem type="65641" labelText="[% @project_title %]" position="10,120,mm" size="50,10,mm"/>
-        <LayoutItem type="65641" labelText="Cover: [% @project_title %]" position="10,320,mm" size="50,10,mm"/>
+        <LayoutItem type="65641" labelText="[% @project_title %] [% @project_title %]" position="10,120,mm" size="50,10,mm"/>
+        <LayoutItem type="65641" labelText="Cover: [% @project_title %] [% @project_title %]" position="10,320,mm" size="50,10,mm"/>
         </Layout></Layouts></qgis>"#
     );
     let mut report = Report::default();
     let p = read(&qgs, &mut report);
-    text_of(&p.layouts[0], "{map}");
-    text_of(&p.layouts[1], "Cover: Valley");
+    text_of(&p.layouts[0], "{map} {map}");
+    text_of(&p.layouts[1], "Cover: Valley Valley");
+    // Counted per label, not per time it shows the title.
     assert!(said(&report, "labels showing the project's title, which show the name of the map the import makes (1)"), "{:?}", report.notes);
 }
 

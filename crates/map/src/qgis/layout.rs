@@ -308,7 +308,7 @@ fn read_layout(node: Node, dir: &str, title: &Title, room: usize, tally: &mut Ta
         }
         let Some(e) = l.layout.element_mut(element) else { continue };
         let ElementKind::Text { text, .. } = &mut e.kind else { continue };
-        tally.project_title = tally.project_title.saturating_sub(n);
+        tally.project_title = tally.project_title.saturating_sub(1);
         // The title's bytes this label writes out (no more than a text holds).
         let cost = n.saturating_mul(title.text.len()).min(4 * MAX_TEXT);
         if tally.title_bytes.saturating_add(cost) > MAX_TITLE_TEXT {
@@ -734,6 +734,8 @@ fn label_item(
     tally.stopped = false;
     let text = tokens(&plain, tally, (place.number, place.pages), layout);
     let (titles, stopped) = (tally.project_title - titles, tally.stopped);
+    // Counted once per label, however many times it shows the title.
+    tally.project_title -= titles.saturating_sub(1);
     // A label showing the title is cut (and said) once its page is known to have a map or not.
     let cut: String = text.chars().take(MAX_TEXT).collect();
     let whole = if titles > 0 {
@@ -815,9 +817,9 @@ fn label_item(
     let (px, py) = if turned && backdrop.is_some() { (mx.min(my), mx.min(my)) } else { (mx, my) };
     tally.turned_backgrounds += usize::from(turned && backdrop.is_some() && (mx - my).abs() > 1e-9);
     let (tw, th) = (place.w - 2.0 * mx, place.h - 2.0 * my);
-    // A label too small itself is counted with the other items.
+    // Per side: a side too small itself is counted with the other items.
     let min = crate::layout::MIN_ELEMENT_MM;
-    tally.tiny_text += usize::from((tw < min || th < min) && place.w >= min && place.h >= min);
+    tally.tiny_text += usize::from((tw < min && place.w >= min) || (th < min && place.h >= min));
     let element = target.layout.add(name, (place.x + mx, place.y + my, tw, th), kind);
     tally.label_sizes += usize::from(kept != size);
     if titles > 0 {
