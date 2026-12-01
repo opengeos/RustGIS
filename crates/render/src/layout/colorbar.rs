@@ -66,14 +66,15 @@ pub(super) struct ColorbarPlan {
     /// centred on it (else from its left).
     pub(super) labels: Vec<(String, [(f32, f32); 2], (f32, f32), bool)>,
     /// Labels left out because they would spill out of the element (#2638), not those thinned
-    /// for clearing the one before: a short or narrow element, or one with no room for a bar.
+    /// so none touch: a short or narrow element, or one with no room for a bar.
     pub(super) spilled: usize,
 }
 
 /// A colorbar in `r` at `ppp` (#2638): its title's lines that fit over the bar's own room
 /// ([`colorbar_title_drawn`]), the bar, leaving room for the labels on their side and for the end
-/// labels to stand past its ends, and each label drawn only if it clears the one before and stays
-/// inside the element.
+/// labels to stand past its ends, and the labels that stay inside the element, thinned evenly where
+/// they would touch, as a scale bar's are ([`scale_bar_kept`], #3501): the ends always, unless they
+/// would touch each other, and then only the one at the bar's start.
 pub(super) fn colorbar_plan(r: Rect, scale: &ColorScale, bar: &Bar, ppp: f32) -> ColorbarPlan {
     let px = label_px(bar.text_pt, ppp);
     let width = |s: &str| text::measure(s, px / 1.33, false);
@@ -158,16 +159,14 @@ pub(super) fn colorbar_plan(r: Rect, scale: &ColorScale, bar: &Bar, ppp: f32) ->
     // A label (and its tick) is left out where it would spill out of a short or narrow element.
     let inside =
         |x: f32, y: f32, w: f32, h: f32| x >= r.x() - 1.0 && y >= r.y() - 1.0 && x + w <= r.right() + 1.0 && y + h <= r.bottom() + 1.0;
-    // Labels in order along the bar, each drawn only if it clears the one before.
-    let mut last_end = f32::NEG_INFINITY;
     let mut ordered: Vec<(f32, String)> = labels.into_iter().map(|(t, s)| (along(t.clamp(0.0, 1.0)), s)).collect();
     ordered.sort_by(|a, b| a.0.total_cmp(&b.0));
+    // Each label that stays inside the element, with the room it takes along the bar. One left out
+    // takes none, so it doesn't thin the others.
+    let (mut spans, mut placed) = (Vec::new(), Vec::new());
     for (d, label) in ordered {
         let lw = width(&label);
         let extent = if vertical { px } else { lw };
-        if d - extent / 2.0 < last_end + gap {
-            continue;
-        }
         let (tick_ends, at, centred, fits) = if vertical {
             let (y, x0) = (by + d, if bar.side == TickSide::Start { bx } else { bx + bw });
             let x1 = if bar.side == TickSide::Start { x0 - tick } else { x0 + tick };
@@ -179,14 +178,17 @@ pub(super) fn colorbar_plan(r: Rect, scale: &ColorScale, bar: &Bar, ppp: f32) ->
             let ly = if bar.side == TickSide::Start { y1 - gap - px * 0.5 } else { y1 + gap + px * 0.5 };
             ([(x, y0), (x, y1)], (x, ly), true, inside(x - lw / 2.0, ly - px / 2.0, lw, px))
         };
-        // Only a label drawn takes room: one left out doesn't thin the next.
         if fits {
-            last_end = d + extent / 2.0;
-            plan.labels.push((label, tick_ends, at, centred));
+            spans.push((d - extent / 2.0, d + extent / 2.0));
+            placed.push((label, tick_ends, at, centred));
         } else {
             plan.spilled += 1;
         }
     }
+    // Where even the two ends would touch, only the first is drawn: never one label over another.
+    let ends_touch = matches!((spans.first(), spans.last()), (Some(a), Some(b)) if spans.len() > 1 && a.1 + gap > b.0);
+    let kept = if ends_touch { vec![0] } else { scale_bar_kept(&spans, 0, gap) };
+    plan.labels = placed.into_iter().enumerate().filter(|(i, _)| kept.contains(i)).map(|(_, l)| l).collect();
     plan
 }
 

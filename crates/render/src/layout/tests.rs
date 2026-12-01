@@ -1,5 +1,6 @@
 use super::*;
 
+mod colorbar_labels;
 mod legend_breaks;
 mod scale_bar_labels;
 
