@@ -785,7 +785,9 @@ fn command_uses_legend_patch_size(id: &str, params: &Value) -> bool {
 /// or its notebooks. Parsed only when the text names a key, either way it is written, may hide it
 /// ([`may_hide_a_key`]), or holds a step's base64 `data` ([`names_data`]).
 fn text_gives_legend_patch_size(text: &str) -> bool {
-    (["patch_width", "patch_height"].iter().any(|key| text.contains(key)) || may_hide_a_key(text) || names_data(text))
+    (["patch_width", "patchWidth", "patch_height", "patchHeight"].iter().any(|key| text.contains(key))
+        || may_hide_a_key(text)
+        || names_data(text))
         && inline_project_requires(text, "layout-legend-patch-size") == Some(true)
 }
 
@@ -2083,6 +2085,21 @@ mod tests {
             assert_eq!(nothing, Some(std::io::ErrorKind::WouldBlock), "the raster was read");
             std::thread::sleep(std::time::Duration::from_millis(50)); // test-wait: a read that must not happen signals nothing, so a stray one gets time to arrive
         }
+    }
+
+    /// A project's saved step that sets a legend's patch size needs the capability, whichever way
+    /// it spells the key; one that sets the default doesn't.
+    #[test]
+    fn a_saved_step_that_sets_a_patch_size_is_found_in_text_a_project_opens() {
+        let opens = |params: Value| {
+            let mut project = serde_json::to_value(Project::default()).unwrap();
+            project["tasks"] = json!([{"name": "Size", "steps": [{"title": "Size", "command": "layout.update", "params": params}]}]);
+            command_uses_legend_patch_size("project.openText", &json!({"text": project.to_string()}))
+        };
+        assert!(opens(json!({"element": 1, "patchWidth": 20})));
+        assert!(opens(json!({"element": 1, "patchHeight": 12})));
+        assert!(!opens(json!({"element": 1, "patchWidth": 16, "patchHeight": 9})));
+        assert!(!opens(json!({"element": 1, "subtitle": "a"})));
     }
 
     /// A session holding what `check` asks for, when `wanted`, beside a raster read in place
