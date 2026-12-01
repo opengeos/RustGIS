@@ -233,7 +233,8 @@ fn explicit_string(n: &Node) -> bool {
     name == "string" && n.lookup_namespace_uri(prefix) == Some("http://www.w3.org/2001/XMLSchema")
 }
 
-/// Index local schema declarations so a field's type follows its own SchemaData reference.
+/// The (schema id, field name) pairs the file's own schemas declare `string`. A value is looked up by the
+/// schema its SchemaData names; one found makes its column text for the whole layer it is in.
 fn schema_strings<'a>(root: Node<'a, '_>) -> HashSet<(&'a str, &'a str)> {
     let mut strings = HashSet::new();
     for schema in root.descendants().filter(|n| local(n) == "Schema") {
@@ -263,6 +264,19 @@ fn raw_text_of(n: &Node) -> String {
 /// The text of an element (its text and CDATA children joined), trimmed.
 fn text_of(n: &Node) -> String {
     raw_text_of(n).trim().to_string()
+}
+
+/// The text of a field declared `string`, padding and all, without the line breaks and indentation an
+/// indented file puts around it.
+fn string_text(n: &Node) -> String {
+    let raw = raw_text_of(n);
+    let (start, end) = (raw.trim_start(), raw.trim_end());
+    let lead = raw.len() - start.len();
+    let trail = raw.len() - end.len();
+    let broken = |edge: Option<&str>| edge.is_some_and(|s| s.contains('\n'));
+    let from = if broken(raw.get(..lead)) { lead } else { 0 };
+    let to = if broken(raw.get(end.len()..)) { raw.len() - trail } else { raw.len() };
+    raw.get(from..to).unwrap_or_default().to_string()
 }
 
 fn data_text(n: &Node, key: &str) -> String {
@@ -661,7 +675,7 @@ impl Reader {
                             .and_then(|parent| parent.attribute("schemaUrl"))
                             .and_then(|url| url.strip_prefix('#'))
                             .is_some_and(|id| strings.contains(&(id, k)));
-                        let text = if string { raw_text_of(&d) } else { data_text(&d, k) };
+                        let text = if string && k != "description" { string_text(&d) } else { data_text(&d, k) };
                         (k.to_string(), text, string)
                     }),
                     _ => None,
@@ -1177,6 +1191,29 @@ mod tests {
         let lines = &layers[1].dataset;
         assert_eq!(lines.value(0, lines.field_index("House").unwrap()), &Value::Int(42));
         assert!(layers.iter().all(|layer| layer.report.messages.is_empty()));
+    }
+
+    /// An indented file's line breaks around a value aren't in it, and a value of one layer declared
+    /// `string` makes the layer's column text.
+    #[test]
+    fn local_kml_schema_strings_leave_out_the_files_indentation() {
+        let place = |schema: &str, house: &str| {
+            format!(
+                "<Placemark><ExtendedData><SchemaData schemaUrl=\"#{schema}\"><SimpleData name=\"House\">{house}</SimpleData></SchemaData></ExtendedData><Point><coordinates>1,2</coordinates></Point></Placemark>"
+            )
+        };
+        let values = ["\n            012\n          ", " 12 ", "\n ", "a\nb", "\n  12 "];
+        let places: String = values.iter().map(|v| place("permits", v)).collect();
+        let xml = format!(
+            "<kml><Document><Schema id=\"permits\"><SimpleField name=\"House\" type=\"string\"/></Schema><Schema id=\"other\"><SimpleField name=\"House\" type=\"int\"/></Schema>{places}{}</Document></kml>",
+            place("other", "7")
+        );
+        let layers = read("permits.kml", xml.as_bytes()).unwrap();
+        let ds = &layers[0].dataset;
+        let house = ds.field_index("House").unwrap();
+        assert_eq!(ds.fields[house].ty, FieldType::Text);
+        let read: Vec<String> = (0..6).map(|r| ds.value(r, house).to_string()).collect();
+        assert_eq!(read, ["012", " 12 ", "", "a\nb", "12 ", "7"]);
     }
 
     #[test]
