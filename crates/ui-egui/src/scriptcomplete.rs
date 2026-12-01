@@ -422,7 +422,11 @@ fn line_of<'a>(script: &'a str, h: &Hint) -> Option<&'a str> {
 /// The keys of the parameters `desc` describes, entry by entry, each with its alternatives
 /// (`"lon" | "x"`), and the entry's text as described.
 fn entries(desc: &str) -> Vec<(Vec<String>, String)> {
-    let params = rustgis_engine::param_list(desc).unwrap_or_default();
+    keyed(&rustgis_engine::param_list(desc).unwrap_or_default())
+}
+
+/// `entries`, of a description already split into its `params`.
+fn keyed(params: &[rustgis_engine::Param]) -> Vec<(Vec<String>, String)> {
     params
         .iter()
         .map(|p| {
@@ -1260,7 +1264,7 @@ pub fn help(session: &rustgis_engine::Session, id: &str) -> Option<Help> {
     };
     let params = rustgis_engine::param_list(&desc).unwrap_or_default();
     let keys = signature(params.iter().map(|p| (p.key, p.optional)));
-    Some(Help { id: id.to_string(), keys, label, about, params: entries(&desc), location })
+    Some(Help { id: id.to_string(), keys, label, about, params: keyed(&params), location })
 }
 
 /// The keys after an id in a help's signature, each with `?` when it may be left out
@@ -1341,15 +1345,22 @@ fn coloured(id: Option<&str>, text: &str, palette: crate::scriptcolor::Palette, 
     job
 }
 
+/// How a command's help is written: the script's colours, its monospace font for the signature,
+/// and a smaller one for the parameters.
+fn help_style(ui: &Ui) -> (crate::scriptcolor::Palette, egui::FontId, egui::FontId) {
+    let palette = crate::scriptcolor::Palette::of(&crate::theme::Tokens::get(ui.ctx()));
+    let mono = egui::TextStyle::Monospace.resolve(ui.style());
+    let small = egui::FontId::monospace(mono.size * 0.85);
+    (palette, mono, small)
+}
+
 /// The most rows the short form of a help gives the signature, and the parameter's line.
 const SHORT_SIGNATURE_ROWS: usize = 2;
 const SHORT_PARAM_ROWS: usize = 6;
 
 /// Draws the short form of `help`: its signature, and the line of parameter `param`.
 fn draw_short(ui: &mut Ui, help: &Help, param: Option<usize>, width: f32) {
-    let palette = crate::scriptcolor::Palette::of(&crate::theme::Tokens::get(ui.ctx()));
-    let mono = egui::TextStyle::Monospace.resolve(ui.style());
-    let small = egui::FontId::monospace(mono.size * 0.85);
+    let (palette, mono, small) = help_style(ui);
     ui.vertical(|ui| {
         ui.set_max_width(width);
         // Cut off past a few rows: some commands take over a hundred keys.
@@ -1367,9 +1378,7 @@ fn draw_short(ui: &mut Ui, help: &Help, param: Option<usize>, width: f32) {
 /// Draws `help` beside the list: the signature and parameters coloured as the script is, in its
 /// monospace font (smaller for the parameters).
 fn draw_help(ui: &mut Ui, help: &Help, width: f32) {
-    let palette = crate::scriptcolor::Palette::of(&crate::theme::Tokens::get(ui.ctx()));
-    let mono = egui::TextStyle::Monospace.resolve(ui.style());
-    let small = egui::FontId::monospace(mono.size * 0.85);
+    let (palette, mono, small) = help_style(ui);
     ui.vertical(|ui| {
         ui.set_max_width(width);
         ui.label(coloured(Some(&help.id), &help.keys, palette, &mono, width));
