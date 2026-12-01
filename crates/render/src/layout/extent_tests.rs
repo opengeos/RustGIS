@@ -352,9 +352,10 @@ fn a_clear_outline_with_the_same_centre_takes_no_place_in_the_row() {
     assert!(drawn[1].2.0 - drawn[0].2.0 >= 10.0 && (middle - on_page(0.0, 0.0).0).abs() < 8.0, "{drawn:?}");
 }
 
-/// A row never costs a number its place: one the row would push off the frame stays at its centre.
+/// A row never costs a number its place: on a frame too narrow for the row, the group keeps its
+/// places and each number is drawn at the one centre.
 #[test]
-fn a_number_the_row_would_push_off_the_frame_stays_at_its_centre() {
+fn a_row_too_wide_for_the_frame_keeps_each_number_at_its_centre() {
     // A frame narrower than the row: each number's own centre is on it, the row's places are not.
     let mut l = page_at(&[((0.0, 0.0), 2e7), ((0.0, 0.0), 5e7)], true, &COLORS);
     let overview = l.elements.last_mut().unwrap();
