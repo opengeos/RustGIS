@@ -124,7 +124,6 @@ fn icon_of(kind: &str) -> &'static str {
         "database" => "database",
         "zarr" => "cube",
         "stac" => "search",
-        "sample" => "map",
         "s3" => "bucket",
         _ => "add_data",
     }
@@ -207,7 +206,8 @@ pub fn open(app: &mut RustGisApp, s: &Source) -> Result<(), String> {
 fn row(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens, s: &Source, list: Option<&str>) {
     ui.horizontal(|ui| {
         let (r, _) = ui.allocate_exact_size(vec2(16.0, 16.0), Sense::hover());
-        icons::paint(ui.painter(), r, icon_of(&s.kind), t.icon, t.accent);
+        let icon = if s.kind == "sample" { crate::ribbon::sample_icon(&s.address) } else { icon_of(&s.kind) };
+        icons::paint(ui.painter(), r, icon, t.icon, t.accent);
         let resp = ui.link(&s.name).on_hover_text(&s.address);
         if resp.clicked()
             && let Err(e) = open(app, s)

@@ -744,16 +744,23 @@ fn web_data_menu(ui: &mut Ui, app: &mut RustGisApp) {
     });
 }
 
+/// The icon of sample layer `name`: its geometry's.
+pub(crate) fn sample_icon(name: &str) -> &'static str {
+    match name {
+        "countries" | "lakes" => "polygon_layer",
+        "cities" => "point_layer",
+        "rivers" => "line_layer",
+        _ => "map",
+    }
+}
+
 /// The sample layers, each with its geometry's icon: in the Add Data menu and the Add Sample dialog.
 pub(crate) fn sample_data_gallery(ui: &mut Ui, app: &mut RustGisApp) {
     ui.label(egui::RichText::new(tl!("Sample data (Natural Earth)")).small().weak());
-    for (name, icon, label) in [
-        ("countries", "polygon_layer", "World Countries"),
-        ("cities", "point_layer", "Populated Places"),
-        ("rivers", "line_layer", "Major Rivers"),
-        ("lakes", "polygon_layer", "Major Lakes"),
-    ] {
-        menu_item(ui, app, icon, label, "layer.addSample", json!({"name": name}));
+    for (name, label) in
+        [("countries", "World Countries"), ("cities", "Populated Places"), ("rivers", "Major Rivers"), ("lakes", "Major Lakes")]
+    {
+        menu_item(ui, app, sample_icon(name), label, "layer.addSample", json!({"name": name}));
     }
 }
 
@@ -1760,7 +1767,6 @@ pub fn quick_icon(id: &str) -> &'static str {
         "map.zoomFull" => "zoom_full",
         "select.clear" => "clear_sel",
         "ui.pane.geoprocessing" => "toolbox",
-        "ui.commandSearch" => "command",
         _ => "search",
     }
 }
@@ -4538,7 +4544,7 @@ fn help_tab(app: &mut RustGisApp, ui: &mut Ui) {
                 false,
             );
         }
-        big(ui, app, "command", "Command\nSearch", "Find any command by name (Ctrl+K).", "ui.commandSearch", Value::Null, false, false);
+        big(ui, app, "search", "Command\nSearch", "Find any command by name (Ctrl+K).", "ui.commandSearch", Value::Null, false, false);
         big(ui, app, "keyboard", "Shortcuts", "Keyboard shortcuts.", "ui.shortcuts", Value::Null, false, false);
     });
 }
