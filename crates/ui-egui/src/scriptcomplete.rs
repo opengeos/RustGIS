@@ -1341,6 +1341,10 @@ fn coloured(id: Option<&str>, text: &str, palette: crate::scriptcolor::Palette, 
     job
 }
 
+/// The most rows the short form of a help gives the signature, and the parameter's line.
+const SHORT_SIGNATURE_ROWS: usize = 2;
+const SHORT_PARAM_ROWS: usize = 6;
+
 /// Draws the short form of `help`: its signature, and the line of parameter `param`.
 fn draw_short(ui: &mut Ui, help: &Help, param: Option<usize>, width: f32) {
     let palette = crate::scriptcolor::Palette::of(&crate::theme::Tokens::get(ui.ctx()));
@@ -1348,9 +1352,14 @@ fn draw_short(ui: &mut Ui, help: &Help, param: Option<usize>, width: f32) {
     let small = egui::FontId::monospace(mono.size * 0.85);
     ui.vertical(|ui| {
         ui.set_max_width(width);
-        ui.label(coloured(Some(&help.id), &help.keys, palette, &mono, width));
+        // Cut off past a few rows: some commands take over a hundred keys.
+        let cut = |mut job: egui::text::LayoutJob, rows| {
+            job.wrap.max_rows = rows;
+            job
+        };
+        ui.label(cut(coloured(Some(&help.id), &help.keys, palette, &mono, width), SHORT_SIGNATURE_ROWS));
         if let Some((_, text)) = param.and_then(|i| help.params.get(i)) {
-            ui.label(coloured(None, text, palette, &small, width));
+            ui.label(cut(coloured(None, text, palette, &small, width), SHORT_PARAM_ROWS));
         }
     });
 }
@@ -3052,6 +3061,24 @@ mod tests {
         }
         h.get_by_label(&lat);
         assert!(h.query_by_label(&scale).is_none());
+    }
+
+    /// A command with a very long signature, or a parameter with a very long line, is cut off in
+    /// the short help, which stays small; More shows it whole.
+    #[test]
+    fn a_long_signature_is_cut_off_in_the_short_help() {
+        use egui_kittest::kittest::Queryable;
+        let mut h = pane();
+        let help = super::help(&h.state().session, "layout.addElement").unwrap();
+        let sig = format!("{}{}", help.id, help.keys);
+        let kind = entry(&h, "layout.addElement", "kind");
+        type_in(&mut h, r#"layout.addElement {"kind": "#);
+        let row = h.get_by_label(&sig).rect().height();
+        let line = h.get_by_label(&kind).rect().height();
+        assert!(row < 50.0, "two lines of signature: {row}");
+        assert!(line < 110.0, "six lines of parameter: {line}");
+        press(&mut h, "More");
+        assert!(h.get_by_label(&sig).rect().height() > 100.0, "whole");
     }
 
     /// In a second-level object the line is its top-level key's, not that of a key of the same
