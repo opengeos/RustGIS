@@ -164,6 +164,8 @@ pub(super) struct Tally {
     /// Overviews of a map another overview of the same item already outlines, kept once.
     overviews_twice: usize,
     bar_text_styles: usize,
+    /// Scale bars drawn with a symbol of several layers, patterned, dashed or of another kind.
+    bar_symbols: usize,
     linked: Vec<surround::Linked>,
     /// Scale bars and north arrows whose map isn't on their page, left out; overviews of a map
     /// not on theirs, not drawn.
@@ -1345,6 +1347,10 @@ impl Tally {
             (self.true_north, "north arrows to true north or offset from the map's, pointing to the map's north"),
             (self.overview_fills, "map overviews' fills, drawn as their outlines"),
             (self.overview_ways, "map overviews inverted, centring their map, blended or dashed, drawn as plain outlines"),
+            (
+                self.bar_symbols,
+                "scale bars drawn with symbols of several layers, patterned, dashed, outlined or of another kind, in a plain colour",
+            ),
             (self.bar_text_styles, "scale bars' text bold, italic, underlined, buffered or shadowed, drawn plain"),
             (self.numeric_formats, "numeric scale bars, printing the scale in RustGIS's format (1:25,000)"),
             (self.numeric_sizes, "numeric scale bars' text sizes outside 1 to 400 pt, drawn at the nearest"),

@@ -73,6 +73,7 @@ counts!(
     bar_layout,
     bar_text_sizes,
     bar_text_styles,
+    bar_symbols,
     cut_texts,
     braces,
     overview_fills,
@@ -313,6 +314,11 @@ pub(super) fn scale_bar_item(
     let color = if drawn.a() == 0 { text_color } else { drawn };
     // Its ticks' (a line's divisions' and subdivisions') colours too.
     let ticks = ["divisionLineSymbol", "subdivisionLineSymbol"].iter().filter_map(|t| symbol_color(item, t)).any(|c| line && c != color);
+    // The symbols it draws with (a box's fills and outline, a line's line and ticks): one of several
+    // layers, patterned, dashed, outlined or of another kind, drawn in a plain colour.
+    let drawn_with: &[&str] =
+        if line { &["lineSymbol", "divisionLineSymbol", "subdivisionLineSymbol"] } else { &["lineSymbol", "fillSymbol1", "fillSymbol2"] };
+    counts.bar_symbols += usize::from(drawn_with.iter().any(|t| symbol_not_plain(item, t)));
     counts.bar_colors += usize::from(drawn.a() == 0 || text_color != color || (!line && stroke != color) || ticks);
     let (units, abbr) = match item.attribute("unitType").map(str::trim).unwrap_or("meters") {
         "meters" | "m" => (ScaleUnits::Meters, Some("m")),
@@ -341,7 +347,8 @@ pub(super) fn scale_bar_item(
     let (divisions, more) = count("numSegments", MAX_SCALE_DIVISIONS, 1);
     let (before, more_before) = count("numSegmentsLeft", MAX_SCALE_BEFORE_ZERO, 0);
     counts.bar_divisions += usize::from(more || more_before);
-    // Subdivisions of its divisions (drawn by QGIS's line styles): left out, said.
+    // Subdivisions of its divisions: QGIS draws them on its line styles only (a box bar's are
+    // drawn as none, as QGIS 4.4 does); left out, said.
     counts.bar_subdivisions += usize::from(line && num(item, "numSubdivisions").is_some_and(|n| n > 1.0));
     // Its division values: QGIS's fixed (`segmentSizeMode` 0) or fitted between its bar's least and
     // most widths (1); RustGIS picks its own to fill the bar's box, said for every bar.
@@ -426,6 +433,23 @@ fn symbol_number(item: Node, tag: &str, key: &str) -> Option<f64> {
 /// A symbol's first layer switched on (`enabled` other than 0), as the symbol reader takes them.
 fn first_enabled<'a, 'i>(symbol: Node<'a, 'i>) -> Option<Node<'a, 'i>> {
     symbol.children().find(|c| c.has_tag_name("layer") && c.attribute("enabled") != Some("0"))
+}
+
+/// Whether a symbol held under `tag` is more than a plain colour: several layers switched on, or
+/// its layer not a simple fill or line, or patterned or dashed (a `style` or `line_style` other
+/// than solid or none, a dash of its own), or a fill with an outline of its own.
+fn symbol_not_plain(item: Node, tag: &str) -> bool {
+    let Some(symbol) = child(item, tag).and_then(|t| t.descendants().find(|d| d.has_tag_name("symbol"))) else { return false };
+    let mut on = symbol.children().filter(|c| c.has_tag_name("layer") && c.attribute("enabled") != Some("0"));
+    let Some(layer) = on.next() else { return false };
+    if on.next().is_some() || !matches!(layer.attribute("class"), Some("SimpleFill" | "SimpleLine") | None) {
+        return true;
+    }
+    let props = super::super::props(layer);
+    let prop = |k: &str| super::super::prop(&props, k).map(str::trim);
+    ["style", "line_style"].iter().any(|k| prop(k).is_some_and(|v| !matches!(v, "solid" | "no")))
+        || prop("use_custom_dash") == Some("1")
+        || (layer.attribute("class") == Some("SimpleFill") && prop("outline_style").is_some_and(|v| v != "no"))
 }
 
 /// The colour of a symbol held under `tag` (its first layer's fill or line colour, of those

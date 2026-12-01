@@ -533,3 +533,37 @@ fn a_switched_off_symbol_layer_gives_no_colour() {
     );
     assert!(matches!(bars(&p.layouts[0].layout)[0].kind, ElementKind::ScaleBar { fill, .. } if fill.a() == 0));
 }
+
+/// A scale bar drawn with a symbol of several layers, or a patterned one, is said; a plain one
+/// isn't.
+#[test]
+fn scale_bars_symbols_beyond_a_plain_colour_are_said() {
+    let fill = |tag: &str, layers: &str| format!(r#"<{tag}><symbol type="fill" name="">{layers}</symbol></{tag}>"#);
+    let layer = |c: &str, style: &str| {
+        format!(
+            r#"<layer class="SimpleFill" enabled="1"><Option type="Map"><Option name="color" type="QString" value="{c}"/><Option name="style" type="QString" value="{style}"/></Option></layer>"#
+        )
+    };
+    let one = |children: &str| {
+        let mut report = Report::default();
+        read(&layout(PAGE, &(map("{m}", 10.0, 0, "") + &bar("{m}", r#"style="Single Box" segmentSizeMode="1""#, children))), &mut report);
+        said(
+            &report,
+            "scale bars drawn with symbols of several layers, patterned, dashed, outlined or of another kind, in a plain colour (1)",
+        )
+    };
+    assert!(one(&fill("fillSymbol2", &(layer("255,255,255,255", "solid") + &layer("255,0,0,255", "solid")))));
+    assert!(one(&fill("fillSymbol2", &layer("255,255,255,255", "horizontal"))));
+    assert!(!one(&fill("fillSymbol2", &layer("255,255,255,255", "solid"))));
+    // A fill outlined of its own; a second layer switched off stays plain.
+    let outlined = layer("255,255,255,255", "solid")
+        .replace("</Option></layer>", r#"<Option name="outline_style" type="QString" value="solid"/></Option></layer>"#);
+    assert!(one(&fill("fillSymbol2", &outlined)));
+    let off = layer("255,0,0,255", "solid").replace(r#"enabled="1""#, r#"enabled="0""#);
+    assert!(!one(&fill("fillSymbol2", &(layer("255,255,255,255", "solid") + &off))));
+    // A line style's tick dashed of its own.
+    let tick = r#"<divisionLineSymbol><symbol type="line" name=""><layer class="SimpleLine" enabled="1"><Option type="Map"><Option name="line_color" type="QString" value="0,0,0,255"/><Option name="line_style" type="QString" value="solid"/><Option name="use_custom_dash" type="QString" value="1"/></Option></layer></symbol></divisionLineSymbol>"#;
+    let mut report = Report::default();
+    read(&layout(PAGE, &(map("{m}", 10.0, 0, "") + &bar("{m}", r#"style="Line Ticks Up" segmentSizeMode="1""#, tick))), &mut report);
+    assert!(said(&report, "in a plain colour (1)"), "{:?}", report.notes);
+}
