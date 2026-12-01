@@ -782,8 +782,8 @@ pub(super) const LEGEND_LABEL_PT: f32 = 8.5;
 pub(super) const LEGEND_TITLE_ROWS: f32 = 1.3;
 pub(super) const LEGEND_INDENT: f32 = 6.0;
 pub(super) const LEGEND_LABEL_INDENT: f32 = 12.0;
-/// A legend swatch's width, in points, and a line or polygon patch's height: what a legend draws
-/// them at unless it is given others ([`Patch`]).
+/// A line or polygon patch's width, in points at the default text size: what a legend draws it at
+/// unless it is given another ([`Patch`]). Its height is [`LEGEND_PATCH_HEIGHT`].
 pub(super) const LEGEND_SWATCH: f32 = rustgis_map::layout::LEGEND_PATCH_WIDTH_PT as f32;
 pub(super) const LEGEND_PATCH_HEIGHT: f32 = rustgis_map::layout::LEGEND_PATCH_HEIGHT_PT as f32;
 

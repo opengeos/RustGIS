@@ -66,7 +66,7 @@ fn a_patch_follows_the_legends_text_size_with_the_rest() {
 }
 
 #[test]
-fn a_line_patch_takes_the_patchs_width_and_bends_within_its_height() {
+fn a_line_patch_takes_the_patch_width_and_bends_within_its_height() {
     let blue = Rgba::rgb(0, 0, 255);
     let line = rustgis_map::Symbol { stroke: blue, stroke_width: 1.0, ..rustgis_map::Symbol::default_for(GeometryType::Polyline, 0) };
     let map = shape_legend_map(GeometryType::Polyline, |l| l.renderer = rustgis_map::Renderer::Single(line));
