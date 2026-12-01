@@ -147,8 +147,9 @@ impl Drop for Drawing {
         // What it met is still to be heard: the wizard goes in many places, none with the app at
         // hand, so its answer is kept for [`land_left`].
         let made = std::mem::replace(&mut self.made, channel().1);
-        // Not there while the thread itself is ending, with the app.
-        let _ = LEFT.try_with(|left| left.borrow_mut().push(made));
+        // Not kept while the thread itself is ending, with the app, or while the list is being
+        // read: a destructor never panics.
+        let _ = LEFT.try_with(|left| left.try_borrow_mut().map(|mut left| left.push(made)));
     }
 }
 
@@ -838,6 +839,18 @@ mod tests {
         click(&mut h, "Cancel");
         assert!(!land(&mut h));
         assert_eq!(times_said(&h, &said), 1);
+    }
+
+    /// A destructor never panics, so one met while the left drawings are being read gives up its
+    /// answer instead.
+    #[test]
+    fn a_drawing_dropped_while_the_left_ones_are_read_does_not_panic() {
+        let (_send, made) = channel();
+        let drawing = Drawing { made, control: Control::stoppable(), frames: Default::default() };
+        LEFT.with(|left| {
+            let _reading = left.borrow_mut();
+            drop(drawing);
+        });
     }
 
     #[test]
