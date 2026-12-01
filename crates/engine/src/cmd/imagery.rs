@@ -2018,6 +2018,7 @@ fn resample_whole(r: &super::workflows::Input, factor: u32, out: String) -> Resu
     let nodata = r.nodata.or(Some(NODATA as f64));
     let color = if matches!(r.color, ColorHint::Palette(_)) { ColorHint::Gray } else { r.color.clone() };
     let mut out = Raster::new(out, w, h, bands, gt, r.crs, nodata, color, r.data_type.clone()).map_err(|e| e.to_string())?;
+    out.white_is_zero = r.white_is_zero;
     // A block's mean is of the same band: its name and wavelength are the input's.
     out.bands.iter_mut().zip(&r.bands).for_each(|(o, i)| {
         o.name = i.name.clone();
@@ -2110,6 +2111,7 @@ fn resample_in_blocks(
         let t = first.ok_or_else(|| format!("{}: it has no pixels", reading.layer()))?;
         let mut res =
             Raster::new(out, w, h, res, t.transform, t.crs, t.nodata, t.color.clone(), t.data_type.clone()).map_err(|e| e.to_string())?;
+        res.white_is_zero = t.white_is_zero;
         res.bands.iter_mut().zip(&t.bands).for_each(|(o, i)| {
             o.name.clone_from(&i.name);
             o.wavelength = i.wavelength;
@@ -2279,6 +2281,7 @@ fn resampled_as(read: &rustgis_data::raster::PartRead, k: u32, out: &str) -> Res
         o.name.clone_from(&i.name);
         o.wavelength = i.wavelength;
     });
+    t.white_is_zero = r.white_is_zero;
     Ok(t)
 }
 
@@ -2513,6 +2516,7 @@ impl Tiles {
             o.wavelength = i.wavelength;
         });
         out.copyright = first.copyright.clone();
+        out.white_is_zero = first.white_is_zero;
         // The first input's metadata accompanies its pixels; report other credits rather than
         // silently dropping them or attributing every input to the first one's owner.
         let credits = rs
@@ -2646,7 +2650,17 @@ pub(crate) fn mosaic_rasters_work(s: &Session, p: &Value) -> Result<super::workf
     }))
 }
 
-/// Whether `r` can join a mosaic on `first`'s grid: one coordinate system, cell size and band count.
+/// Why two rasters don't join a mosaic: one's values say 0 is white, the other's that it is black.
+fn other_way_round(a: &Raster, b: &Raster) -> String {
+    let (white, black) = if a.white_is_zero { (a, b) } else { (b, a) };
+    format!(
+        "{}'s values take 0 as white and {}'s as black, so one mosaic can't hold both: invert one first (Raster Calculator, such as 255 - the raster)",
+        white.name, black.name
+    )
+}
+
+/// Whether `r` can join a mosaic on `first`'s grid: one coordinate system, cell size and band count,
+/// and 0 the same way round.
 fn mosaic_matches(first: &Raster, r: &Raster) -> Result<(), String> {
     first.require_coordinates()?;
     r.require_coordinates()?;
@@ -2671,6 +2685,9 @@ fn mosaic_matches(first: &Raster, r: &Raster) -> Result<(), String> {
             pw,
             ph.abs()
         ));
+    }
+    if r.white_is_zero != first.white_is_zero {
+        return Err(other_way_round(first, r));
     }
     if r.band_count() != first.band_count() {
         return Err(format!("{} has {} bands, {} {}", r.name, r.band_count(), first.name, first.band_count()));
@@ -2738,6 +2755,7 @@ fn clip_window(
         band.name = r.bands.get(i).map_or_else(|| "Alpha".to_string(), |b| b.name.clone());
         band.wavelength = r.bands.get(i).and_then(|b| b.wavelength);
     }
+    out.white_is_zero = r.white_is_zero;
     // Some of the values rounded when the file was read may be in the window: how many isn't known.
     out.keep_rounded_mark(r);
     // What reading the input left out was said, with its code, when the input was read: a clip,
@@ -2912,6 +2930,7 @@ fn edit_pixels(s: &mut Session, p: &Value) -> CmdResult {
         o.name = i.name.clone();
         o.wavelength = i.wavelength;
     });
+    out.white_is_zero = r.white_is_zero;
     // The edit may have overwritten some of the values rounded when the file was read.
     out.keep_rounded_mark(&r);
     replace(s, &layer, out)?;
@@ -3303,6 +3322,9 @@ pub(crate) fn mosaic_work(s: &Session, p: &Value) -> Result<super::workflows::Wo
             return Err("RGBA images cannot share a mosaic's fourth band with data bands: use images with matching band roles".into());
         }
         let color = if matches!(nb, 3 | 4) && all_rgb { ColorHint::Rgb { alpha: nb == 4 && all_alpha } } else { ColorHint::Gray };
+        if let Some(other) = imgs.first().and_then(|a| imgs.iter().find(|b| b.white_is_zero != a.white_is_zero).map(|b| (a, b))) {
+            return Err(other_way_round(other.0, other.1));
+        }
         let all_u8 = imgs.iter().all(|r| r.data_type == "UInt8");
         let dt = if matches!(color, ColorHint::Rgb { .. }) && all_u8 { "UInt8" } else { "Float32" };
         if dt == "UInt8" {
@@ -3315,6 +3337,7 @@ pub(crate) fn mosaic_work(s: &Session, p: &Value) -> Result<super::workflows::Wo
         let mut out = Raster::new(format!("{} {suffix}", w.name), cols as u32, rows as u32, bands, gt, crs, Some(NODATA as f64), color, dt)
             .map_err(|e| e.to_string())?;
         out.bands.iter_mut().zip(&wavelengths).for_each(|(band, w)| band.wavelength = *w);
+        out.white_is_zero = imgs.iter().all(|r| r.white_is_zero);
         // What the result says is said in the app too.
         let name = w.name.clone();
         let then: Option<super::workflows::Then> = (!messages.is_empty()).then(|| {

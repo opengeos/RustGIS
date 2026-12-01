@@ -106,9 +106,10 @@ pub struct RasterLayer {
     /// what the pixels lost.
     #[serde(skip)]
     look_lost: Option<String>,
-    /// Whether [`RasterLayer::say_stored_values`] has been asked since the layer was made or opened.
+    /// Whether its style has been checked by [`RasterLayer::say_stored_values`] since the layer was
+    /// opened with a project (one made this session has nothing to check).
     #[serde(skip)]
-    values_said: bool,
+    values_checked: bool,
     /// Settings of the tile layer this one was opened from that a raster layer hasn't (see
     /// [`RasterLayer::dropped_unsaid`]).
     #[serde(skip)]
@@ -329,7 +330,7 @@ impl RasterLayer {
         // An SRTM tile or DTED file takes no subdataset or coordinate system: the ones the layer
         // had were said to be ignored as it was read, and aren't kept.
         let elevation = rustgis_data::raster::is_elevation_name(path);
-        Ok(RasterLayer {
+        let mut layer = RasterLayer {
             path: Some(path.into()),
             in_place: false,
             tiled,
@@ -355,11 +356,16 @@ impl RasterLayer {
             failures: 0,
             lost_said: false,
             look_lost: None,
-            values_said: true,
+            // One opened with its file missing is checked now, with the file found.
+            values_checked: self.values_checked,
             dropped: Vec::new(),
             written: None,
             anonymous: false,
-        })
+        };
+        if let Some(data) = layer.data.clone() {
+            layer.say_stored_values(&data);
+        }
+        Ok(layer)
     }
 
     /// Checks a fresh candidate without changing the configured renderer or its palette.
@@ -408,7 +414,7 @@ impl RasterLayer {
             failures: 0,
             lost_said: false,
             look_lost: None,
-            values_said: true,
+            values_checked: true,
             dropped: Vec::new(),
             written: None,
             anonymous: false,
@@ -467,7 +473,7 @@ impl RasterLayer {
             failures: 0,
             lost_said: false,
             look_lost: None,
-            values_said: true,
+            values_checked: true,
             dropped: Vec::new(),
             written: None,
             anonymous: false,
@@ -514,7 +520,7 @@ impl RasterLayer {
             failures: 0,
             lost_said: false,
             look_lost: None,
-            values_said: true,
+            values_checked: true,
             dropped: Vec::new(),
             written: None,
             anonymous: false,
@@ -857,9 +863,9 @@ impl RasterLayer {
     /// whose 0 is white: RustGIS read such values inverted before 0.10, and a project doesn't say
     /// which its style's are. A stretch worked out from the pixels draws as it did.
     fn say_stored_values(&mut self, r: &Raster) {
-        if !std::mem::replace(&mut self.values_said, true) && r.white_is_zero && self.style.names_values() {
-            let said = "its file says 0 is white: its values are now read as the file stores them, where RustGIS before 0.10 inverted them, \
-                        so set its ranges, classes or mask again if they were set then";
+        if !std::mem::replace(&mut self.values_checked, true) && r.white_is_zero && self.style.names_values() {
+            let said = "its file says 0 is white: RustGIS before 0.10 inverted its values, and they are now read as stored. If its ranges, \
+                        classes or mask were set before 0.10, set them again";
             self.look_lost = Some(self.look_lost.take().map_or_else(|| said.to_string(), |l| format!("{l}; {said}")));
         }
     }
@@ -983,7 +989,7 @@ impl RasterLayer {
             failures: _,
             lost_said: _,
             look_lost: _,
-            values_said: _,
+            values_checked: _,
             dropped: _,
             written: _,
             anonymous: _,
@@ -3082,7 +3088,7 @@ impl RasterLayer {
             failures: _,
             lost_said: _,
             look_lost: _,
-            values_said: _,
+            values_checked: _,
             dropped: _,
             written: _,
             anonymous: _,
@@ -3483,6 +3489,25 @@ mod tests {
         assert!(rl.lost_unsaid().is_empty());
     }
 
+    /// A layer opened with its file missing is checked when the file is found: its style's values are
+    /// said once, and not again by another repair (#2761).
+    #[test]
+    fn a_repaired_layer_says_its_values_are_stored() {
+        let mut r = dem();
+        r.white_is_zero = true;
+        let path = std::env::temp_dir().join(format!("rustgis-repaired-white-{}.tif", std::process::id()));
+        std::fs::write(&path, rustgis_data::raster::geotiff::write(&r, 0).unwrap()).unwrap();
+        let mut rl = RasterLayer::from_path(r, "gone.tif");
+        rl.style.stretch = Stretch::custom(1.0, 2.0);
+        // As a project opens it, its file missing.
+        (rl.values_checked, rl.data) = (false, None);
+        let said = |rl: &mut RasterLayer| rl.lost_unsaid().iter().any(|n| format!("{n:?}").contains("0 is white"));
+        let mut found = rl.relinked(path.to_str().unwrap(), None).unwrap();
+        assert!(said(&mut found));
+        assert!(!said(&mut found.relinked(path.to_str().unwrap(), None).unwrap()));
+        std::fs::remove_file(&path).unwrap();
+    }
+
     /// A file whose 0 is white draws its lowest value white, its legend the same way round, and an
     /// inverted ramp the other way; a saved style that names values is said to need a look, one
     /// worked out from the pixels isn't (#2761).
@@ -3515,7 +3540,7 @@ mod tests {
                 rl.data = None;
                 rl.look_lost = None;
                 // As a project opens it.
-                rl.values_said = false;
+                rl.values_checked = false;
                 rl.land(Ok(Arc::new(raster.clone())));
                 assert_eq!(rl.lost_unsaid().iter().any(|n| format!("{n:?}").contains("0 is white")), said && white);
                 // Read again this session: not said again.

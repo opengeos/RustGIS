@@ -131,8 +131,7 @@ struct Plan {
     palette: Option<Vec<[u8; 4]>>,
     /// Classes (a palette's, or few whole numbers): overviews take a pixel, never an average.
     categorical: bool,
-    /// Grey with 0 as white ([`Raster::white_is_zero`]). A stream's values aren't its template's:
-    /// never for one.
+    /// Grey with 0 as white ([`Raster::white_is_zero`]).
     white_is_zero: bool,
 }
 
@@ -1222,7 +1221,7 @@ impl<'a, W: Write + Seek> TileStream<'a, W> {
                 Self::most_bands()
             )));
         }
-        let plan = stream_plan(bytes, template.nodata, n, &template.color);
+        let plan = stream_plan(bytes, template.nodata, n, &template.color, template.white_is_zero);
         // With alpha, alpha says which pixels have a value, as [`write_to`] writes it: no no-data
         // value is written, a pixel with none is see-through, its colours what they are (a black
         // one stays black), and an integer template's alpha is held on a float's scale, opaque
@@ -1575,6 +1574,7 @@ impl<'a, W: Write + Seek> TileStream<'a, W> {
         if level > 0 {
             r.overview = Some((full.w, full.h));
         }
+        r.white_is_zero = self.plan.white_is_zero;
         for (b, tb) in r.bands.iter_mut().zip(&t.bands) {
             b.name.clone_from(&tb.name);
             b.wavelength = tb.wavelength;
@@ -1586,8 +1586,8 @@ impl<'a, W: Write + Seek> TileStream<'a, W> {
 /// What a [`TileStream`] writes: `n` bands of 32-bit floats, or with `bytes` one band of bytes
 /// whose no-data value is `nodata`, averaged in its overviews; red, green and blue first for an
 /// RGB `color` of three bands or more (the fourth alpha when it says so), grey and alpha first for
-/// grey and alpha, else grey, the further bands nothing in particular.
-fn stream_plan(bytes: bool, nodata: Option<f64>, n: usize, color: &ColorHint) -> Plan {
+/// grey and alpha, else grey (0 as white with `white_is_zero`), the further bands nothing in particular.
+fn stream_plan(bytes: bool, nodata: Option<f64>, n: usize, color: &ColorHint, white_is_zero: bool) -> Plan {
     let (sample, nodata_int) = match bytes {
         true => (Sample::Byte, nodata.filter(|d| (0.0..=255.0).contains(d)).map(|d| d as u16)),
         false => (Sample::Float, None),
@@ -1597,7 +1597,7 @@ fn stream_plan(bytes: bool, nodata: Option<f64>, n: usize, color: &ColorHint) ->
         ColorHint::GrayAlpha if n >= 2 => (false, Some(1)),
         _ => (false, None),
     };
-    Plan { bands: (0..n).collect(), sample, rgb, alpha, nodata_int, palette: None, categorical: false, white_is_zero: false }
+    Plan { bands: (0..n).collect(), sample, rgb, alpha, nodata_int, palette: None, categorical: false, white_is_zero }
 }
 
 /// How a [`TileStream`] holds a pixel's value in its file: `given` (the template's no-data, or

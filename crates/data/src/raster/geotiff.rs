@@ -814,8 +814,8 @@ const MAX_ENTRIES: u64 = 4096;
 /// samples past the colour ones (which the decoder would leave out, or refuse), walking the IFD
 /// chain (classic and BigTIFF). A file it can't walk has none: the decoder reports what's wrong.
 /// Each SampleFormat value of 4 (undefined) is patched to 1 too, in the entry or in the array it
-/// points to (#2593). Returns the patches, whether the first image is a palette image, and whether
-/// it is such an RGB image.
+/// points to (#2593). Returns the patches, whether the first image is a palette image, whether it is
+/// such an RGB image, and whether it is grey with 0 as white.
 fn palette_patches<R: Read + Seek>(r: &mut R) -> (Vec<(u64, [u8; 2])>, bool, bool, bool) {
     use std::io::SeekFrom;
     let mut patches = Vec::new();

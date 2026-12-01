@@ -54581,6 +54581,21 @@ fn a_white_is_zero_raster_stays_one() {
         let w = data(&s, "Window");
         assert_eq!((w.white_is_zero, w.value(0, 10, 5), w.transform.origin_y), (true, Some(15.0), 1.0), "reopened: {reopened}");
     }
+    // What keeps its values keeps it too; a mosaic doesn't mix the two ways round.
+    s.run("raster.process", &json!({"layer": "Window", "operation": "clip", "extent": [0.1, 0.1, 0.9, 0.9], "name": "Clip"})).unwrap();
+    s.run("raster.process", &json!({"layer": "Window", "operation": "resample", "factor": 4, "name": "Coarse"})).unwrap();
+    s.run("raster.project", &json!({"layer": "Window", "crs": 3857, "name": "Warped"})).unwrap();
+    s.run("raster.mosaic", &json!({"inputs": ["Window", "Clip"], "name": "Both"})).unwrap();
+    let box_ = json!([[0.1, 0.1], [0.2, 0.1], [0.2, 0.2], [0.1, 0.2]]);
+    s.run("raster.editPixels", &json!({"layer": "Window", "polygon": box_, "value": 9})).unwrap();
+    for name in ["Clip", "Coarse", "Warped", "Both", "Window"] {
+        assert!(data(&s, name).white_is_zero, "{name}");
+    }
+    let mut black = (*data(&s, "Clip")).clone();
+    black.white_is_zero = false;
+    s.map_mut().add_raster("Black", rustgis_map::RasterLayer::from_path(black, "black.tif"));
+    let e = s.run("raster.mosaic", &json!({"inputs": ["Window", "Black"], "name": "Mixed"})).unwrap_err();
+    assert!(e.contains("0 as white") && e.contains("as black"), "{e}");
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
