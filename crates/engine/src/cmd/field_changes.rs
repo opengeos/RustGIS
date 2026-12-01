@@ -53,7 +53,7 @@ const LAYERS: &str = "layers.json";
 const LAYERS_V2: &str = "layers.v2.json";
 
 /// Whether a copy keeps a layer held in its own system in that system ([`BaseLayer::crs`]), so its
-/// list of changes is of version 2: on from the release after v0.9.0, the first that reads
+/// list of changes is of version 2: on from the release after v0.9.0, which was the first to read
 /// version 2 (`docs/maintaining.md`: a new version is read a release before anything writes it).
 /// A test keeps copies as a release up to v0.9.0 did, in longitude/latitude
 /// ([`test_bases::as_an_older_release`]).

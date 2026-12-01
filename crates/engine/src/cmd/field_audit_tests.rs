@@ -654,8 +654,8 @@ fn a_returned_package_opened_elsewhere_keeps_no_rows_as_given() {
     assert!(refused.contains("already"), "{refused}");
 }
 
-/// A layer held in another system than longitude/latitude keeps its rows as given in
-/// longitude/latitude, as they are compared on sending: unedited, none is listed.
+/// A layer held in another system than longitude/latitude keeps its rows as given in that system,
+/// as they are compared on sending: unedited, none is listed.
 #[test]
 fn rows_held_in_another_system_are_kept_and_compared_alike() {
     let temp = Temp::new("held-elsewhere");
@@ -677,7 +677,7 @@ fn rows_held_in_another_system_are_kept_and_compared_alike() {
 }
 
 /// A layer home holds in its own system (Web Mercator) goes out held there and is kept as given in
-/// longitude/latitude. Unedited rows aren't listed; one edit and one deletion come back, and home's
+/// it. Unedited rows aren't listed; one edit and one deletion come back, and home's
 /// places stay as stored.
 #[test]
 fn a_layer_held_in_its_own_system_comes_back_with_only_its_changes() {
