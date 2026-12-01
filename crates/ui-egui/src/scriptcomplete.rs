@@ -1197,9 +1197,11 @@ fn help_at(session: &rustgis_engine::Session, script: &str, at: usize, h: &Hint)
 fn param_here(script: &str, at: usize, h: &Hint, help: &Help) -> Option<usize> {
     let (from, to) = (byte_at(script, h.brace)?, byte_at(script, at)?);
     let mut read = scan(script.get(from..to)?);
-    // With the cursor in a key, the key whole: read on to its closing quote on the line.
+    // With the cursor in a key, the key whole: read on to its closing quote, when that comes on
+    // the line before what ends a key left unclosed (another entry's quote isn't its own).
+    let rest = script.get(to..)?.split('\n').next()?;
     if read.start.is_some()
-        && let Some(end) = script.get(to..)?.split('\n').next()?.find('"')
+        && let Some(end) = rest.find(['"', ',', ':', '}']).filter(|&i| rest.get(i..).is_some_and(|r| r.starts_with('"')))
     {
         read = scan(script.get(from..=to + end)?);
     }
@@ -3158,6 +3160,20 @@ mod tests {
                 let param = super::param_here(script, at, &h, &help).map(|i| &help.params[i].0);
                 assert!(param.is_some_and(|keys| keys.iter().any(|k| k == key)), "{key} at {at}: {param:?}");
             }
+        }
+    }
+
+    /// A key with no closing quote is read up to the cursor: another entry's quote doesn't close
+    /// it.
+    #[test]
+    fn the_short_helps_parameter_in_an_unclosed_key_before_another() {
+        let app = crate::RustGisApp::with_sample();
+        for script in [r#"map.goToXY {"lat, "scale": 3}"#, r#"map.goToXY {"lat: 5, "scale": 3}"#, r#"map.goToXY {"lat} "x""#] {
+            let at = script.find("lat").unwrap() + "lat".len();
+            let h = super::hint_at(script, at).unwrap();
+            let help = super::help_at(&app.session, script, at, &h).unwrap();
+            let param = super::param_here(script, at, &h, &help).map(|i| &help.params[i].0);
+            assert!(param.is_some_and(|keys| keys.iter().any(|k| k == "lat")), "{script}: {param:?}");
         }
     }
 
