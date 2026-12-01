@@ -2815,12 +2815,15 @@ struct Obstacle {
 struct Gathered {
     candidates: Vec<Candidate>,
     obstacles: Vec<Obstacle>,
+    /// A tilted view's standing-up markers, where they stand in that view already: not moved by
+    /// it again, nor lifted onto its ground, as `obstacles` are.
+    raised: Vec<Obstacle>,
 }
 
 impl From<Vec<Candidate>> for Gathered {
     /// Labels with nothing to keep off but each other.
     fn from(candidates: Vec<Candidate>) -> Gathered {
-        Gathered { candidates, obstacles: Vec::new() }
+        Gathered { candidates, ..Default::default() }
     }
 }
 
@@ -3079,7 +3082,9 @@ fn render_tilted(
     }
     drop(kept);
     extrusions_tilted(map, view, pm.pixels(), env)?;
-    markers_tilted(map, view, &mut pm, env);
+    let markers = upright_markers_with(map, view, 0.0, env);
+    markers_tilted(map, &markers, view, &mut pm);
+    gathered.raised = upright_obstacles(map, view, &markers);
     let placed = place_tilted_labels(map, view, gathered, ground.as_ref());
     for l in &placed.labels {
         if let Some(icon) = &l.icon {
@@ -3679,6 +3684,8 @@ fn gpu_turned(
     if !plain {
         return None;
     }
+    let markers = upright_markers_with(map, view, 0.0, env);
+    gathered.raised = upright_obstacles(map, view, &markers);
     let placed = place_tilted_labels(map, view, gathered, None);
     if placed.labels.iter().any(|l| l.icon.is_some()) {
         return None;
@@ -3691,10 +3698,8 @@ fn gpu_turned(
         clips.push(CmdClip::ALL);
     }
     let ppp = view.pixels_per_point as f32;
-    let instances: Vec<gpu_scene::PointInstance> = upright_markers_with(map, view, 0.0, env)
-        .iter()
-        .flat_map(|m| mesh::marker_instances(m.at, origin, &m.symbol, ppp, m.selected.then_some(SELECTION)))
-        .collect();
+    let instances: Vec<gpu_scene::PointInstance> =
+        markers.iter().flat_map(|m| mesh::marker_instances(m.at, origin, &m.symbol, ppp, m.selected.then_some(SELECTION))).collect();
     if !instances.is_empty() {
         cmds.push(DrawCmd::Points { origin, instances: std::sync::Arc::new(instances) });
         clips.push(CmdClip { upright: true, ..CmdClip::ALL });
@@ -3723,7 +3728,7 @@ fn gpu_turned(
 /// text and where they land, to a few points. Extruded
 /// features' labels go up onto their roofs, and on terrain every label onto the ground's relief.
 fn place_tilted_labels(map: &Map, view: &View, gathered: impl Into<Gathered>, ground: Option<&terrain::Ground>) -> Placement {
-    let Gathered { mut candidates, mut obstacles } = gathered.into();
+    let Gathered { mut candidates, mut obstacles, raised } = gathered.into();
     let mut seen = std::collections::HashSet::new();
     let mut seen_tile = std::collections::HashSet::new();
     let mut seen_repeat = std::collections::HashSet::new();
@@ -3742,6 +3747,7 @@ fn place_tilted_labels(map: &Map, view: &View, gathered: impl Into<Gathered>, gr
         lift_labels(view, g, &mut candidates);
         lift_obstacles(view, g, &mut obstacles);
     }
+    obstacles.extend(raised);
     // Group bands under one candidate slot, retaining their near-first order. A nearer
     // band's failed places must not suppress a later band's usable ones.
     let mut groups: Vec<Candidate> = Vec::new();
@@ -4129,6 +4135,8 @@ fn stands_up(map: &Map, layer: &rustgis_map::Layer) -> bool {
 pub struct UprightMarker {
     /// The owning layer, shared by its markers for loss notices during the tilted pass.
     layer: std::sync::Arc<str>,
+    /// Its layer's id and its feature's, as a label's key names them (#3526).
+    owner: (u32, u64),
     /// Where it stands (the camera's coordinates).
     pub at: Coord,
     /// The ground's height under it (map units), on terrain; 0 without.
@@ -4194,6 +4202,22 @@ pub fn marker_outline(marker: Marker, x: f32, y: f32, r: f32) -> Vec<(f32, f32)>
             })
             .collect(),
     }
+}
+
+/// The obstacles the markers a tilted `view` of `map` stands upright make for labels (#3526): each
+/// where and as large as it is drawn there, those of layers with an obstacle weight, merged as
+/// obstacles are where they are gathered. Bounded as the markers are ([`MAX_UPRIGHT_POINTS`]).
+fn upright_obstacles(map: &Map, view: &View, markers: &[UprightMarker]) -> Vec<Obstacle> {
+    let mut out = Vec::new();
+    let mut merges: std::collections::HashMap<u32, ObstacleMerge> = Default::default();
+    for m in markers {
+        let Some(weight) = map.layer(m.owner.0).map(|l| l.labels.obstacle_weight).filter(|w| *w > 0) else { continue };
+        let Some((x, y, k, _)) = m.place(&view.camera, view.width, view.height) else { continue };
+        let Some(reach) = marker_obstacle_reach(&m.symbol, &[]) else { continue };
+        let o = Obstacle { owner: m.owner, x: x as f32, y: y as f32, r: reach * k as f32, weight };
+        merges.entry(m.owner.0).or_default().add(&mut out, o);
+    }
+    out
 }
 
 /// The point markers a tilted `view` of `map` stands upright ([`stands_up`]), bottom layer
@@ -4301,7 +4325,8 @@ fn upright_markers_with(map: &mut Map, view: &View, margin: f64, env: &Env) -> V
                 }
                 // On terrain, standing on the ground (its height in map units there).
                 let height = ground.as_ref().and_then(|g| g.height(*c).map(|m| (m / g.per_unit(*c)).clamp(-1e9, 1e9))).unwrap_or(0.0);
-                here.push((k, UprightMarker { layer: name.clone(), at: *c, height, symbol, opacity, selected }));
+                let owner = (layer.id, layer.dataset.features.get(row).map_or(row as u64, |f| f.id));
+                here.push((k, UprightMarker { layer: name.clone(), owner, at: *c, height, symbol, opacity, selected }));
             }
         }
         here.sort_by(|a, b| a.0.total_cmp(&b.0));
@@ -4366,13 +4391,13 @@ fn foggy_picture_marker(
 }
 
 /// The point markers of a tilted view, stood up over its ground and extrusions.
-fn markers_tilted(map: &mut Map, view: &View, pm: &mut Canvas, env: &Env) {
+fn markers_tilted(map: &Map, markers: &[UprightMarker], view: &View, pm: &mut Canvas) {
     let (_, fog) = tilt_sky(map);
     let ppp = (f64::from(pm.width()) / view.width.max(1e-9)) as f32;
     let (pw, ph) = (pm.width() as f32, pm.height() as f32);
     let mut active_layer = None;
     let mut active_name: Option<std::sync::Arc<str>> = None;
-    for m in upright_markers_with(map, view, 0.0, env) {
+    for m in markers {
         let Some((x, y, k, t)) = m.place(&view.camera, view.width, view.height) else { continue };
         let s = m.look(k, fog, t);
         let (x, y) = (x as f32 * ppp, y as f32 * ppp);
@@ -5719,8 +5744,8 @@ fn render_frame(
         // Copied only while the frame's copies stay within what a view keeps.
         let room = frame_cache::MAX_LABEL_BYTES.saturating_sub(layer_label_bytes);
         let mut gave_labels: Option<Gathered> = None;
-        // Where its obstacles are, by the point of the screen, for all of a streamed layer's chunks.
-        let mut obstacle_cells: std::collections::HashMap<(i32, i32), usize> = Default::default();
+        // Where its obstacles are, for all of a streamed layer's chunks.
+        let mut obstacle_cells = ObstacleMerge::default();
         // Whether the picture being drawn held anything before this layer: a layer drawn as a
         // picture of its own (`gpu_own`) leaves it so.
         let dirty_before = cpu_dirty;
@@ -6275,10 +6300,8 @@ fn render_frame(
             let (first_label, first_obstacle) = (label_candidates.len(), label_obstacles.len());
             // Its points as obstacles for labels (#3526), whether or not it labels them: those
             // drawn, as far as their markers reach. (Clusters and heat maps draw no points.)
-            if labels.obstacle_weight > 0 && !display.paused && layer.aggregation.is_none() {
-                // At the size its markers are drawn: standing up over a tilted view, the view's;
-                // else the frame's (a band's).
-                let size_factor = if upright.contains(&lid) { layer.size_factor(label_scale) } else { size_factor };
+            // (A layer standing up over a tilted view has them from the markers drawn there.)
+            if labels.obstacle_weight > 0 && !display.paused && layer.aggregation.is_none() && !upright.contains(&lid) {
                 // Only those near enough the frame to reach a label, so they cost what is in view.
                 let near = f64::from(LabelGrid::MARGIN);
                 let (right, bottom) = (ctx.view.width + near, ctx.view.height + near);
@@ -6299,41 +6322,10 @@ fn render_frame(
                         continue;
                     }
                     let (sym, strokes) = styler.style(row);
-                    let marks = styler.marks(row, strokes);
-                    // A marker's own shape, with half its outline outside it; an image has none.
-                    let picture = matches!(sym.marker, Marker::Picture(_));
-                    let outline = if !picture && sym.stroke.a() > 0 { sym.stroke_width.max(0.0) } else { 0.0 };
-                    // (One with nothing visible is in no label's way.)
-                    if marks.is_empty() && !picture && sym.fill.a() == 0 && outline == 0.0 {
-                        continue;
-                    }
-                    let reach = if marks.is_empty() {
-                        sym.size.max(1.0) * marker_reach(sym.marker) + outline / 2.0
-                    } else {
-                        point_marks::reach(&sym, &marks)
-                    };
-                    let (owner, weight) = ((lid, label_id(row)), labels.obstacle_weight);
-                    let r = reach * size_factor;
+                    let Some(reach) = marker_obstacle_reach(&sym, &styler.marks(row, strokes)) else { continue };
+                    let (owner, weight, r) = ((lid, label_id(row)), labels.obstacle_weight, reach * size_factor);
                     for (x, y) in here {
-                        let (x, y) = (x as f32, y as f32);
-                        // One for each point of the screen, so what a frame holds follows its
-                        // size, not the layer's rows. With more than one feature there, it is none's
-                        // own, at the point's centre.
-                        let (cx, cy) = (x.round(), y.round());
-                        match obstacle_cells.entry((cx as i32, cy as i32)) {
-                            std::collections::hash_map::Entry::Vacant(cell) => {
-                                cell.insert(label_obstacles.len());
-                                label_obstacles.push(Obstacle { owner, x, y, r, weight });
-                            }
-                            std::collections::hash_map::Entry::Occupied(cell) => {
-                                if let Some(o) = label_obstacles.get_mut(*cell.get()) {
-                                    o.r = o.r.max(r);
-                                    if o.owner != owner {
-                                        (o.owner, o.x, o.y) = ((lid, u64::MAX), cx, cy);
-                                    }
-                                }
-                            }
-                        }
+                        obstacle_cells.add(&mut label_obstacles, Obstacle { owner, x: x as f32, y: y as f32, r, weight });
                     }
                 }
             }
@@ -7207,7 +7199,7 @@ fn render_frame(
                 && let (Some(candidates), Some(obstacles)) = (label_candidates.get(first_label..), label_obstacles.get(first_obstacle..))
                 && Gathered::bytes(candidates, obstacles) <= room
             {
-                gave_labels = Some(Gathered { candidates: candidates.to_vec(), obstacles: obstacles.to_vec() });
+                gave_labels = Some(Gathered { candidates: candidates.to_vec(), obstacles: obstacles.to_vec(), ..Default::default() });
             }
             if complete_source && matches!(labels_to, Labels::Own | Labels::Turned(_)) {
                 compact_label_candidates(&mut label_candidates);
@@ -7612,17 +7604,10 @@ fn render_frame(
         for c in fixed.chain(label_candidates) {
             out.candidates.extend(tilt_candidate(c, &at));
         }
+        // Markers on the ground, as large as their band is shown (those standing up are the view's).
         out.obstacles.extend(label_obstacles.into_iter().filter_map(|o| {
             let (x, y) = at(o.x, o.y)?;
-            // As far as its marker reaches there: one standing up is drawn smaller as it recedes,
-            // one on the ground as large as its band is shown.
-            let r = if upright.contains(&o.owner.0) {
-                let m = from.camera.to_map(f64::from(o.x), f64::from(o.y), from.width, from.height);
-                o.r * to.camera.depth_scale(m, th)?.clamp(UPRIGHT_SCALE.0, UPRIGHT_SCALE.1) as f32
-            } else {
-                shown_reach(&at, (o.x, o.y), o.r)
-            };
-            Some(Obstacle { x, y, r, ..o })
+            Some(Obstacle { x, y, r: shown_reach(&at, (o.x, o.y), o.r), ..o })
         }));
         label_candidates = Vec::new();
         label_obstacles = Vec::new();
@@ -9160,7 +9145,8 @@ fn place_labels_with_previews(
                 && !locked
                 && !has_icon
                 && has_text
-                && text.iter().any(taken)
+                // Crowded by labels (and by obstacles, unless it is drawn over them whatever is there).
+                && text.iter().any(|b| grid.hits(b) || (!collide.text_allow_overlap && obstacles.hits(b, weight, (key.0, key.1), marked)))
                 && searches > 0
                 // A duplicate where it is goes rather than moving away from its twin: no search spent.
                 && !duplicate(&l)
@@ -9424,11 +9410,68 @@ impl LabelGrid {
 }
 
 /// How far a marker on the ground, `r` points from its centre in its band, reaches in the view the
-/// band is shown in (`at`: a place of the band there, if it shows): from its east point, else its
-/// west, else as large as in its band, so one point that doesn't show doesn't drop the obstacle.
+/// band is shown in (`at`: a place of the band there, if it shows): the larger of its reach across
+/// the screen and up and down it, each from its first point that shows (east or west, south or
+/// north), else as large as in its band, so a point that doesn't show doesn't drop the obstacle.
 fn shown_reach(at: &impl Fn(f32, f32) -> Option<(f32, f32)>, (x, y): (f32, f32), r: f32) -> f32 {
     let Some((sx, sy)) = at(x, y) else { return r };
-    [r, -r].into_iter().find_map(|d| at(x + d, y)).map_or(r, |(ex, ey)| (ex - sx).hypot(ey - sy))
+    let along =
+        |dx: f32, dy: f32| [1.0, -1.0].into_iter().find_map(|d| at(x + d * dx, y + d * dy)).map(|(ex, ey)| (ex - sx).hypot(ey - sy));
+    match (along(r, 0.0), along(0.0, r)) {
+        (Some(a), Some(b)) => a.max(b),
+        (a, b) => a.or(b).unwrap_or(r),
+    }
+}
+
+/// The feature an obstacle merged from points of more than one feature of its layer belongs to:
+/// none's, so no label of the layer is exempt from it.
+const NO_OWNER: u64 = u64::MAX;
+
+/// How near a label's own point an obstacle is for it to be that point, in points.
+const SAME_PLACE: f32 = 1.0;
+
+/// How far a marker reaches from its point, in points at its own size, as it is drawn: to its
+/// outline for a plain marker (an image that draws has none, and one that doesn't falls back to
+/// the circle, which does), by its marks when it has some. None where it shows nothing, so is in
+/// no label's way.
+fn marker_obstacle_reach(sym: &Symbol, marks: &[LineStroke]) -> Option<f32> {
+    if !marks.is_empty() {
+        return Some(point_marks::reach(sym, marks));
+    }
+    let image = matches!(sym.marker, Marker::Picture(p) if picture::marker_aspect(p).is_some());
+    let outline = if !image && sym.stroke.a() > 0 { sym.stroke_width.max(0.0) } else { 0.0 };
+    (image || sym.fill.a() > 0 || outline > 0.0).then(|| sym.size.max(1.0) * marker_reach(sym.marker) + outline / 2.0)
+}
+
+/// Obstacles of one layer, merged as they are gathered so what a frame holds follows its size, not
+/// the layer's rows or its markers' size: points within half a marker of each other (in cells a
+/// power of two across, bigger for bigger markers) are one obstacle, grown to cover them. Where
+/// they are of more than one feature, no feature's label is exempt from it.
+#[derive(Default)]
+struct ObstacleMerge(std::collections::HashMap<(u8, i32, i32), usize>);
+
+impl ObstacleMerge {
+    /// Adds `o` to `list`, or merges it into the obstacle already in its cell.
+    fn add(&mut self, list: &mut Vec<Obstacle>, o: Obstacle) {
+        // A cell half a marker across, its side a power of two (1 point for a marker of 2 or less).
+        let level = (o.r / 2.0).max(1.0).log2().ceil().clamp(0.0, 14.0) as u8;
+        let side = f32::from(1u16 << level);
+        let key = (level, (o.x / side).round() as i32, (o.y / side).round() as i32);
+        match self.0.entry(key) {
+            std::collections::hash_map::Entry::Vacant(cell) => {
+                cell.insert(list.len());
+                list.push(o);
+            }
+            std::collections::hash_map::Entry::Occupied(cell) => {
+                if let Some(held) = list.get_mut(*cell.get()) {
+                    held.r = held.r.max(o.r + (held.x - o.x).hypot(held.y - o.y));
+                    if held.owner != o.owner {
+                        held.owner = (o.owner.0, NO_OWNER);
+                    }
+                }
+            }
+        }
+    }
 }
 
 /// The points labels keep off ([`Obstacle`]), their boxes in a grid of their own.
@@ -9458,6 +9501,12 @@ impl Obstacles {
         out
     }
 
+    /// How many cell entries the grid holds, for a test of how much a frame's obstacles take.
+    #[cfg(test)]
+    fn references(&self) -> usize {
+        self.grid.as_ref().map_or(0, |g| g.cells.iter().map(Vec::len).sum())
+    }
+
     /// Whether a label of `weight` of the feature `owner`, marking the point at `marked` if its
     /// feature is one, keeps off a point in the box: one weighing at least as much, of another
     /// feature, and not where the label's own point is (within the point of the screen obstacles
@@ -9467,7 +9516,7 @@ impl Obstacles {
             && self.grid.as_ref().is_some_and(|grid| {
                 grid.hits_where(b, |i| {
                     self.who.get(i).is_some_and(|&(o, w, [x, y])| {
-                        w >= weight && o != owner && marked.is_none_or(|[mx, my]| (x - mx).hypot(y - my) >= 1.0)
+                        w >= weight && o != owner && marked.is_none_or(|[mx, my]| (x - mx).hypot(y - my) >= SAME_PLACE)
                     })
                 })
             })
@@ -12959,7 +13008,10 @@ mod tests {
         assert_eq!(upright_markers(&mut map, &view, 0.0).len(), 2);
         approximations::layer(Some("Outer"));
         let mut image = Pixmap::new(120, 80).unwrap();
-        crate::canvas::with_canvas(&mut image, |canvas| markers_tilted(&mut map, &view, canvas, &Env::default()));
+        crate::canvas::with_canvas(&mut image, |canvas| {
+            let markers = upright_markers_with(&mut map, &view, 0.0, &Env::default());
+            markers_tilted(&map, &markers, &view, canvas)
+        });
         approximations::missing_glyphs(['\u{10fffe}']);
         approximations::layer(None);
         let notices = approximations::take();
@@ -12983,7 +13035,10 @@ mod tests {
         m.layer_mut(id).unwrap().transparency = transparency;
         m.layer_mut(id).unwrap().selection = if selected { vec![0] } else { vec![] };
         let mut image = Pixmap::new(view.width as u32, view.height as u32).unwrap();
-        crate::canvas::with_canvas(&mut image, |canvas| markers_tilted(&mut m, view, canvas, &Env::default()));
+        crate::canvas::with_canvas(&mut image, |canvas| {
+            let markers = upright_markers_with(&mut m, view, 0.0, &Env::default());
+            markers_tilted(&m, &markers, view, canvas)
+        });
         (image, m)
     }
 

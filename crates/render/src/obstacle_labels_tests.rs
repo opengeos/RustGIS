@@ -273,7 +273,22 @@ fn many_obstacles_are_placed_quickly() {
 fn gathered(m: &mut Map, band: &View, shown: View) -> Gathered {
     let mut out = Gathered::default();
     render_frame(m, band, false, Backend::Cpu, Labels::Tilted(&shown, &mut out), false, &mut None, &Env::default()).unwrap();
+    // The markers standing up are the view's own, as a tilted view hands them over.
+    let markers = upright_markers_with(m, &shown, 0.0, &Env::default());
+    out.raised = upright_obstacles(m, &shown, &markers);
     out
+}
+
+/// The view tilted 30 degrees.
+fn tilted() -> View {
+    let mut v = view();
+    v.camera.pitch = 30.0;
+    v
+}
+
+/// Every obstacle of a tilted view: those of its bands and those of its markers standing up.
+fn held(g: &Gathered) -> Vec<Obstacle> {
+    g.obstacles.iter().chain(&g.raised).copied().collect()
 }
 
 /// In a tilted view an obstacle reaches as far as its marker does on the screen: one standing up
@@ -295,14 +310,14 @@ fn a_tilted_views_obstacles_reach_as_far_as_their_markers() {
         let mut m = Map::new("Map");
         let id = obstacle(&mut m, rustgis_geom::merc_to_lonlat(far), 5);
         m.layer_mut(id).unwrap().reference_scale = reference;
-        let r = gathered(&mut m, &band, shown).obstacles[0].r;
+        let r = held(&gathered(&mut m, &band, shown))[0].r;
         assert!((r - 9.6 * k as f32).abs() < 0.5, "upright, {reference:?}: {r}, k {k}");
         // Blended, its markers lie on the ground, drawn on the band.
         let mut m = Map::new("Map");
         let id = obstacle(&mut m, Coord::new(0.0, 0.0), 5);
         let l = m.layer_mut(id).unwrap();
         (l.reference_scale, l.blend) = (reference, rustgis_map::effects::Blend::Multiply);
-        let r = gathered(&mut m, &band, shown).obstacles[0].r;
+        let r = held(&gathered(&mut m, &band, shown))[0].r;
         // Its band's marker, held to the reference scale, is half the size.
         let on_band = if reference.is_some() { 4.8 } else { 9.6 };
         let o = shown.camera.to_screen(Coord::new(0.0, 0.0), shown.width, shown.height);
@@ -321,7 +336,7 @@ fn points_far_off_the_view_are_not_gathered() {
     m.layer_mut(id).unwrap().labels.obstacle_weight = 5;
     let mut shown = view();
     shown.camera.pitch = 30.0;
-    assert_eq!(gathered(&mut m, &view(), shown).obstacles.len(), 1);
+    assert_eq!(held(&gathered(&mut m, &view(), shown)).len(), 1);
 }
 
 /// A marker sized under a point is drawn at one point, and takes that room.
@@ -331,7 +346,7 @@ fn a_marker_of_no_size_reaches_as_far_as_it_is_drawn() {
     let id = obstacle(&mut m, Coord::new(0.0, 0.0), 5);
     let l = m.layer_mut(id).unwrap();
     l.renderer = rustgis_map::Renderer::Single(rustgis_map::Symbol { size: 0.0, ..l.symbol(0) });
-    let r = gathered(&mut m, &view(), view()).obstacles[0].r;
+    let r = held(&gathered(&mut m, &view(), tilted()))[0].r;
     assert!((r - 0.6).abs() < 0.01, "{r}");
 }
 
@@ -346,7 +361,7 @@ fn points_in_one_point_of_the_screen_are_one_obstacle() {
     let mut m = Map::new("Map");
     let id = points(&mut m, "hospitals", &[crowd, vec![(at_screen(410.0, 300.0), None)]].concat());
     m.layer_mut(id).unwrap().labels.obstacle_weight = 5;
-    let held = gathered(&mut m, &v, v).obstacles;
+    let held = held(&gathered(&mut m, &v, v));
     assert_eq!(held.len(), 2, "{held:?}");
 
     // Two features in one place, labelled on their points: it is the point each marks.
@@ -405,7 +420,7 @@ fn a_markers_outline_reaches_as_far_as_it_is_drawn() {
     let id = obstacle(&mut m, Coord::new(0.0, 0.0), 5);
     let l = m.layer_mut(id).unwrap();
     l.renderer = rustgis_map::Renderer::Single(rustgis_map::Symbol { size: 2.0, stroke_width: 20.0, ..l.symbol(0) });
-    let r = gathered(&mut m, &view(), view()).obstacles[0].r;
+    let r = held(&gathered(&mut m, &view(), tilted()))[0].r;
     assert!((r - 11.2).abs() < 0.01, "{r}");
 }
 
@@ -455,4 +470,101 @@ fn no_obstacles_make_no_grid() {
     assert!(Obstacles::new(Vec::new(), 400.0, 300.0).grid.is_none());
     let far = Obstacle { owner: (1, 1), x: 1e9, y: 0.0, r: 2.0, weight: 5 };
     assert!(Obstacles::new(vec![far], 400.0, 300.0).grid.is_none(), "none kept");
+}
+
+/// A tilted view's standing-up obstacles are the markers it draws: a layer out of scale range at
+/// the view's centre draws none there, however far bands with another scale gather it.
+#[test]
+fn a_tilted_views_upright_obstacles_follow_the_markers_drawn() {
+    let mut shown = view();
+    shown.camera.pitch = 60.0;
+    let far = shown.camera.to_map(400.0, 150.0, shown.width, shown.height);
+    let mut m = Map::new("Map");
+    let id = points(&mut m, "towns", &[(rustgis_geom::merc_to_lonlat(far), Some("Town"))]);
+    let l = m.layer_mut(id).unwrap();
+    l.labels.enabled = true;
+    l.labels.default.field = "name".into();
+    let here = placed(&mut m, &shown).expect("a town in the far part of the view");
+    let centre = m.ground_res_at(&shown.camera) / rustgis_geom::PIXEL_M;
+    let hospitals = obstacle(
+        &mut m,
+        rustgis_geom::merc_to_lonlat(shown.camera.to_map(f64::from(here.0), f64::from(here.1), shown.width, shown.height)),
+        10,
+    );
+    assert!(placed(&mut m, &shown).is_none(), "in range everywhere, its marker is in the way");
+    // Out of range at the centre, in range at the far bands: no marker is drawn, none is in the way.
+    m.layer_mut(hospitals).unwrap().max_scale = Some(centre * 1.2);
+    assert!(placed(&mut m, &shown).is_some_and(|p| near(p, here)));
+}
+
+/// A picture marker that doesn't draw falls back to a circle, and is an obstacle as that circle:
+/// as far as it reaches with its outline, and none with nothing visible.
+#[test]
+fn a_picture_marker_drawn_as_a_circle_is_an_obstacle_as_the_circle() {
+    let reach_of = |fill: Rgba, stroke: Rgba, size: f32, stroke_width: f32| {
+        let mut m = Map::new("Map");
+        let id = obstacle(&mut m, Coord::new(0.0, 0.0), 5);
+        let l = m.layer_mut(id).unwrap();
+        let marker = Marker::Picture(rustgis_map::Picture::default());
+        l.renderer = rustgis_map::Renderer::Single(rustgis_map::Symbol { fill, stroke, size, stroke_width, marker });
+        held(&gathered(&mut m, &view(), tilted())).first().map(|o| o.r)
+    };
+    let (none, red) = (Rgba::new(0, 0, 0, 0), Rgba::new(200, 0, 0, 255));
+    assert_eq!(reach_of(none, none, 8.0, 1.0), None, "nothing visible");
+    let r = reach_of(red, red, 2.0, 20.0).unwrap();
+    assert!((r - 11.2).abs() < 0.01, "{r}");
+}
+
+/// A Show All label stays over an obstacle: no callout search starts for a crowd of obstacles
+/// alone, though it still does for one of labels.
+#[test]
+fn a_show_all_label_with_callouts_stays_over_an_obstacle() {
+    let v = view();
+    let (mut m, id) = town();
+    let l = m.layer_mut(id).unwrap();
+    (l.labels.default.show_all, l.labels.default.callout) = (true, Some(60.0));
+    let here = free(&m, &v);
+    obstacle(&mut m, at(&v, here), 10);
+    let r = render(&mut m, &v).unwrap();
+    let label = label_of(&r).expect("shown");
+    assert!(near((label.x, label.y), here) && label.collide.callout.is_none(), "{label:?}");
+}
+
+/// On the ground of a tilted view a marker reaches farther up and down the screen than across
+/// it: the larger reach is the obstacle's.
+#[test]
+fn a_ground_obstacles_reach_takes_the_larger_way() {
+    let taller = |x: f32, y: f32| Some((2.0 * x, 3.0 * y));
+    assert_eq!(shown_reach(&taller, (50.0, 50.0), 5.0), 15.0);
+    let wider = |x: f32, y: f32| Some((3.0 * x, 2.0 * y));
+    assert_eq!(shown_reach(&wider, (50.0, 50.0), 5.0), 15.0);
+}
+
+/// What a frame holds of an obstacle layer follows the frame, whatever its markers' size: points
+/// within half a marker of each other are one, grown to cover them, and a big marker spans few
+/// cells of the grid.
+#[test]
+fn big_markers_keep_the_obstacles_and_their_grid_small() {
+    let mut merged = Vec::new();
+    let mut cells = ObstacleMerge::default();
+    // 200,000 points over a 2000 × 1500 frame, each of a marker 2,000 points across.
+    for i in 0..200_000u64 {
+        let (x, y) = ((i * 7919 % 2000) as f32, (i * 104_729 % 1500) as f32);
+        cells.add(&mut merged, Obstacle { owner: (1, i), x, y, r: 1000.0, weight: 5 });
+    }
+    assert!(merged.len() < 100, "{}", merged.len());
+    let obstacles = Obstacles::new(merged, 2000.0, 1500.0);
+    assert!(obstacles.references() < 100 * 130 * 130, "{}", obstacles.references());
+    // Each point's marker is still covered by the one it was merged into.
+    let mut merged = Vec::new();
+    let mut cells = ObstacleMerge::default();
+    let points = [(100.0, 100.0), (101.0, 100.5)];
+    for (i, (x, y)) in points.into_iter().enumerate() {
+        cells.add(&mut merged, Obstacle { owner: (1, i as u64), x, y, r: 6.0, weight: 5 });
+    }
+    assert_eq!(merged.len(), 1);
+    let o = merged[0];
+    for (x, y) in points {
+        assert!((o.x - x).hypot(o.y - y) + 6.0 <= o.r + 1e-3, "{o:?} covers ({x}, {y})");
+    }
 }
