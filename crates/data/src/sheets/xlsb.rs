@@ -22,6 +22,7 @@ pub(super) fn check(entries: &[(String, Vec<u8>)]) -> Result<()> {
     for (name, data) in entries {
         crate::progress::check()?;
         if !exact_names.insert(name.as_str()) {
+            let name = crate::io::cut(name, 160);
             return Err(DataError::Unsupported(format!(
                 "repeated XLSB package part {name:?}; save a copy of the workbook as XLSX and open that copy"
             )));
@@ -58,10 +59,11 @@ pub(super) fn check(entries: &[(String, Vec<u8>)]) -> Result<()> {
         }
         let path = part_name(&format!("xl/{target}"));
         let (name, data) = parts.get(&path).ok_or_else(|| DataError::Format("an XLSB sheet part is missing".into()))?;
+        let shown = crate::io::cut(name, 160);
         check_sheet(data).map_err(|e| match e {
             DataError::Cancelled => e,
-            DataError::Unsupported(reason) => DataError::Unsupported(format!("spreadsheet part '{name}': {reason}")),
-            _ => DataError::Format(format!("spreadsheet part '{name}': {e}")),
+            DataError::Unsupported(reason) => DataError::Unsupported(format!("spreadsheet part {shown:?}: {reason}")),
+            _ => DataError::Format(format!("spreadsheet part {shown:?}: {e}")),
         })?;
     }
     Ok(())
