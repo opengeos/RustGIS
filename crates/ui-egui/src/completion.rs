@@ -398,19 +398,19 @@ impl<K: Clone + PartialEq> Tip<K> {
         // moves down a wrapped line; with that line scrolled out over the box, with the box's top.
         let level = start.translate(egui::vec2(0.0, (visible.top() - start.top()).max(0.0)));
         let placed = pane.and_then(|pane| beside(pane, level, size, screen));
-        let short = short && placed.is_none();
-        let whole = !short || self.expanded.as_ref() == Some(&k);
+        let shortened = short && placed.is_none();
+        let whole = !shortened || self.expanded.as_ref() == Some(&k);
         let (corner, width, room) = placed.unwrap_or_else(|| {
             let (corner, room) = place(anchor, size, screen, row * 3.0, side);
             (corner, width, room)
         });
         let mut pressed = false;
-        let footer = short.then_some(|ui: &mut Ui| {
+        let footer = shortened.then_some(|ui: &mut Ui| {
             let label = if whole { tl!("Less") } else { tl!("More") };
             pressed = ui.button(label).on_hover_text(tl!("Ctrl+Shift+Space")).clicked();
         });
         let (rect, drawn) = footed(ui, id, corner, room, |ui| draw(ui, width, whole), footer);
-        match at.filter(|_| short) {
+        match at.filter(|_| shortened) {
             Some(at) => {
                 let on = ui.input(|i| i.pointer.interact_pos().is_some_and(|p| rect.contains(p)));
                 self.press.give_back(ui, on, out.response.response.id);
