@@ -295,7 +295,7 @@ fn a_saved_import_step_is_checked_against_the_layout_its_command_reads() {
     assert!(!step_requires_wrap("layout.import", json!({"data": data(&wrapped)})));
     assert!(step_requires_wrap("layout.import", json!({"text": wrapped})));
     assert!(step_requires_wrap("report.existingTemplate", json!({"text": plain, "data": data(&wrapped)})));
-    assert!(!step_requires_wrap("report.existingTemplate", json!({"layout": "L", "text": wrapped})));
+    assert!(!step_requires_wrap("report.existingTemplate", json!({"layout": s.project.layouts[0].name, "text": wrapped})));
 
     // The same step in a script line and as an inline model step.
     assert!(step_requires_wrap("script.run", json!({"script": format!("layout.import {mixed}")})));

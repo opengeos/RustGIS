@@ -1365,8 +1365,8 @@ fn imported_layout_uses(id: &str, params: &Value, keys: &[&str], uses: fn(&rustg
 fn imported_layout(id: &str, params: &Value, keys: &[&str]) -> Option<rustgis_map::layout::Layout> {
     let text = match id {
         "layout.import" => crate::cmd::ps(params, "text").map(std::borrow::Cow::Borrowed),
-        _ if crate::cmd::ps(params, "layout").is_some() => None,
-        _ => crate::cmd::items::inline_text(params).ok().flatten(),
+        "report.existingTemplate" if crate::cmd::ps(params, "layout").is_none() => crate::cmd::items::inline_text(params).ok().flatten(),
+        _ => None,
     };
     text.filter(|t| keys.iter().any(|key| t.contains(key)) || may_hide_a_key(t))
         .and_then(|t| serde_json::from_str::<rustgis_map::layout::Layout>(&t).ok())
