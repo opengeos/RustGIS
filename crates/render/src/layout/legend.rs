@@ -198,7 +198,7 @@ pub(super) struct Counts<'a> {
 /// (unless `names`), and layers by name; the labels it shows for layers instead of their names; the
 /// scale denominator whose legend pictures a WMS or WMTS layer shows; its text size in points, and
 /// how many times its default size its rows are drawn at ([`legend_size`]): that of `text_size`,
-/// until [`fit_legend`] picks another.
+/// until [`fit_legend_patched`] picks another.
 #[derive(Clone, Copy)]
 pub(super) struct LegendOptions<'a> {
     pub(super) hide_other: bool,
@@ -661,7 +661,7 @@ pub(crate) fn legend_budget() -> LegendBudget {
 
 /// A legend under a fit other than manual that the page drew still wider or taller than the room
 /// its title leaves in its box ([`unfitted_legends`]): the columns and verdict of the very fit
-/// ([`fit_legend`]) its rows were drawn by.
+/// ([`fit_legend_patched`]) its rows were drawn by.
 #[derive(Clone, Debug, PartialEq)]
 pub struct UnfittedLegend {
     /// The legend element's id.
@@ -826,7 +826,7 @@ pub(super) const LEGEND_COLUMN_GAP: f32 = 10.0;
 /// The step a fit that shrinks a legend's text takes it down by, in points.
 pub(super) const LEGEND_FIT_STEP_PT: f64 = 0.25;
 
-/// The columns and text size [`fit_legend`] draws a legend's rows at, and whether its rows are
+/// The columns and text size [`fit_legend_patched`] draws a legend's rows at, and whether its rows are
 /// still wider or taller than its room there.
 #[derive(Clone, Debug, PartialEq)]
 pub(super) struct Fitted {
@@ -914,7 +914,7 @@ pub(super) fn fit_legend(
     fit_legend_patched(rows, Patch::default(), (columns, fit), (room_w, room_h), (scale, text_size))
 }
 
-/// [`fit_legend`] of `rows` beside their point symbols' `sides` ([`symbol_sides`]), and the rows'
+/// [`fit_legend_patched`] of `rows` beside their point symbols' `sides` ([`symbol_sides`]), and the rows'
 /// measures at the size it picks, which the drawing lays them out by.
 fn fit_measured(
     rows: &[LegendRow],
@@ -1326,7 +1326,7 @@ fn counted_name(name: &str, count: Option<u64>) -> std::borrow::Cow<'_, str> {
 /// less, each is filled in turn and the last rows are left out. In a box too narrow they close up,
 /// so that none is left out for it: long labels run into the next, and the last column's past the
 /// box, as a long label does in one column. A `fit` other than manual first picks the columns and
-/// text size its rows are drawn at in the room the title leaves ([`fit_legend`]); the title keeps
+/// text size its rows are drawn at in the room the title leaves ([`fit_legend_patched`]); the title keeps
 /// the legend's own size, and the rows are then drawn as a manual legend of those. Either way its
 /// rows' point symbols are measured once, and their heights and texts once a size.
 ///
@@ -1739,7 +1739,7 @@ fn measure_mm(m: Measured, columns: usize) -> (f64, f64) {
 /// The columns and text size the legend `asked` of `map` at the renderer's scale denominator
 /// `scale` is drawn at under its `fit` from its `columns`, in a room of `room_mm` (its box less its
 /// title, as [`legend_title_mm`] gives it), and whether it is still wider or taller than that: the
-/// drawing's own rule ([`fit_legend`]). `None` when a listed layer's complete source can't be read.
+/// drawing's own rule ([`fit_legend_patched`]). `None` when a listed layer's complete source can't be read.
 pub fn legend_fitted_mm(
     map: &mut Map,
     scale: f64,

@@ -149,7 +149,7 @@ pub(super) fn swatch_box((x, y, w, h): (f32, f32, f32, f32), (across, tall): Pat
     Rect::from_xywh(x, y + (h - tall) / 2.0, w, tall)
 }
 
-/// A line or polygon swatch of the symbol `s` alone, `across` pixels, its widths at `wppp`.
+/// A line or polygon swatch of the symbol `s` alone, in the box `cell`, drawn at the patch size and the widths' scale `at`.
 pub(super) fn flat_swatch(pm: &mut Canvas, cell: (f32, f32, f32, f32), gt: GeometryType, s: &rustgis_map::Symbol, at: (PatchSize, f32)) {
     let Some((p, stroke)) = flat_swatch_outline(cell, gt, s, at) else { return };
     if gt != GeometryType::Polyline {

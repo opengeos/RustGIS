@@ -568,9 +568,9 @@ Layouts open as tabs next to the maps; while one is open, its groups lead the Pu
     keep the size the map draws them at, and the block is never split between columns. Class rows
     stay as rows.
   - **Patch size** (`"patchWidth"` 4 to 100 and `"patchHeight"` 3 to 100, in points at the default
-    text size; 16 and 9 unless set): how wide and how tall the patch of a line or polygon row is.
+    text size; 16 and 9 unless set): how wide and how tall the patch of a line or polygon row, or of a classified raster's class, is.
     They grow and shrink with the legend's text size, as its rows do. A taller patch makes the
-    rows of lines and polygons taller (a row is never shorter than the default's), and a wider one
+    rows of lines, polygons and raster classes taller (a row is never shorter than the default's), and a wider one
     widens the column of patches, so the labels stay lined up. A point symbol keeps the size the
     map draws it at, and its column is as wide as the wider of it and the patch; a layer's name,
     a web layer's legend picture and nested sizes don't change. `null` leaves each as it is.
