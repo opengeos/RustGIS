@@ -111,6 +111,25 @@ fn a_patch_sets_the_height_of_line_and_polygon_rows_only() {
 }
 
 #[test]
+fn a_patch_sets_the_height_of_a_classified_rasters_class_rows() {
+    let map = classes_map(5);
+    let heights = |patch: Patch| {
+        let rows = legend_rows(&map, None, &LegendOptions { patch, ..opts(true) });
+        let sides = symbol_sides(&rows, 1e6);
+        let sizes = RowSizes::of(&rows, &sides, 1.0, patch);
+        Measured::new(&rows, &sides, &sizes).heights.to_vec()
+    };
+    let default = heights(patch(16.0, 9.0));
+    let tall = heights(patch(16.0, 18.0));
+    assert_eq!(default.len(), tall.len());
+    // Each of the five classes grows by what the patch does; the layer's name row, with no patch, doesn't.
+    let grown: Vec<f32> = default.iter().zip(&tall).map(|(d, t)| t - d).collect();
+    assert_eq!(grown.iter().filter(|g| **g == 9.0).count(), 5, "{grown:?}");
+    assert!(grown.iter().all(|g| *g == 0.0 || *g == 9.0), "{grown:?}");
+    assert!(tall.iter().filter(|h| **h == LEGEND_ROW + 9.0).count() >= 5, "{tall:?}");
+}
+
+#[test]
 fn a_wider_patch_widens_the_column_and_a_point_symbol_keeps_its_own_size() {
     let column = |patch: Patch, size: f32, sides: &[f32]| swatch_column(sides.iter().copied(), (patch, size));
     assert_eq!(column(Patch::default(), 1.0, &[]), LEGEND_SWATCH);
