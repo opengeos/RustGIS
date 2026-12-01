@@ -2232,6 +2232,8 @@ const PREPARE_ERASE_MASKS: usize = 32;
 const PREPARE_ERASE_COORDS: std::ops::RangeInclusive<usize> = 128..=16_384;
 /// Budget space for the projected validity check, R-tree, cached edges and graph clone per vertex.
 const PREPARE_ERASE_BYTES_PER_COORD: usize = 256;
+/// The work a vertex allows the validity check before preparing: one that needs more isn't prepared.
+const PREPARE_ERASE_CHECK_WORK: u64 = 256;
 
 /// Peak per-feature overlay storage, estimated from the masks it may actually meet: converted
 /// and dissolved input, the masks' union and output. Overlapping masks can each retain the
@@ -2819,7 +2821,7 @@ fn polygon_zone_hits<'a>(near: Vec<&'a Zone>, whole: &geo::Geometry<f64>, polygo
     let coords = polygons.coords_count();
     if near.len() >= PREPARE_ERASE_MASKS
         && PREPARE_ERASE_COORDS.contains(&coords)
-        && crate::validity::check(Some(&in_plane(polygons)), coords as u64 * PREPARE_ERASE_BYTES_PER_COORD as u64).problems.is_empty()
+        && crate::validity::check(Some(&in_plane(polygons)), coords as u64 * PREPARE_ERASE_CHECK_WORK).problems.is_empty()
     {
         let prepared = PreparedGeometry::from(whole);
         near.into_iter().filter(|z| polygon_zone_cuts(z, &prepared)).collect()
@@ -15311,6 +15313,37 @@ mod tests {
         let out = layer(finishes(move || crate::run("erase", &m, &serde_json::json!({"input": "input", "erase": "zones"})).unwrap()));
         assert_eq!(out.features.len(), 1);
         assert_eq!(out.features.geometry(0), Some(&g));
+    }
+
+    /// The masks picked for a prepared feature are the ones picked for it unprepared: ones that cut it,
+    /// touch it along an edge or at a corner, cover it, or lie in its hole, in order.
+    #[test]
+    fn a_prepared_feature_is_cut_by_the_same_masks() {
+        let ring = |r: f64| {
+            (0..=256)
+                .map(|i| (f64::from(i % 256) * std::f64::consts::TAU / 256.0).sin_cos())
+                .map(|(y, x)| Coord::new(x * r, y * r))
+                .collect::<Vec<_>>()
+        };
+        let whole = to_multipolygon(&Geometry::Polygon(vec![vec![ring(1.0), ring(0.3).into_iter().rev().collect()]])).unwrap();
+        let mut zones: Vec<Geometry> = (0..64).map(|i| sq(0.85, 0.85 + f64::from(i) * 1e-4, 0.1)).collect();
+        zones.extend([
+            sq(0.5, 0.0, 0.2),
+            sq(1.0, 0.0, 0.5),
+            sq(0.9, -0.2, 0.4),
+            sq(-2.0, -2.0, 4.0),
+            sq(-0.1, -0.1, 0.2),
+            sq(-0.1, 0.9, 0.2),
+        ]);
+        let side: Vec<Coord> = ring(1.0)[..2].to_vec();
+        zones.push(Geometry::Polygon(vec![vec![vec![side[0], Coord::new(1.5, 0.0), side[1], side[0]]]]));
+        let zones: Vec<Zone> = zones.iter().map(|g| Zone { row: 0, ext: g.extent(), poly: to_multipolygon(g).unwrap() }).collect();
+        let geo_whole = geo::Geometry::MultiPolygon(whole.clone());
+        let at = |hits: Vec<&Zone>| hits.iter().map(|h| zones.iter().position(|z| std::ptr::eq(z, *h)).unwrap()).collect::<Vec<_>>();
+        let picked = at(polygon_zone_hits(zones.iter().collect(), &geo_whole, &whole));
+        let unprepared = at(zones.iter().filter(|z| polygon_zone_cuts(z, &geo_whole)).collect());
+        assert_eq!(picked, unprepared);
+        assert_eq!(picked, [64, 66, 67, 69]);
     }
 
     #[test]
