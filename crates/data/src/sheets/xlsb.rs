@@ -27,14 +27,15 @@ pub(super) fn check(entries: &[(String, Vec<u8>)]) -> Result<()> {
     Ok(())
 }
 
-/// Reads a bounded base-128 integer, refusing a truncated or overlong record header.
+/// Reads the bounded base-128 type or size field. The final byte contributes only its low seven
+/// bits; the size field's fourth-byte high bit is ignored (MS-XLSB 2.1.4), not a fifth-byte marker.
 fn number(data: &mut &[u8], most: usize) -> Result<usize> {
     let mut value = 0;
     for i in 0..most {
         let (&byte, rest) = data.split_first().ok_or_else(damaged)?;
         *data = rest;
         value |= usize::from(byte & 0x7f) << (i * 7);
-        if byte & 0x80 == 0 {
+        if byte & 0x80 == 0 || i + 1 == most {
             return Ok(value);
         }
     }
@@ -54,6 +55,8 @@ fn check_sheet(mut data: &[u8]) -> Result<()> {
         if kind == 146 {
             return Ok(());
         }
+        // calamine 0.38 skips these short-cell encodings without yielding their values.
+        // Refuse this unsupported layout even when the workbook itself is valid.
         if (0x0c..=0x12).contains(&kind) {
             return Err(DataError::Unsupported(
                 "unsupported XLSB short-cell records; no data was imported. Save the workbook as XLSX and open that copy".into(),
@@ -68,7 +71,26 @@ fn check_sheet(mut data: &[u8]) -> Result<()> {
 mod tests {
     use super::*;
 
-    /// Reserved short-cell IDs are refused at record boundaries, never by matching payload bytes.
+    /// MS-XLSB 2.1.4 ignores the last size byte's high bit; both encodings retain the workbook.
+    #[test]
+    fn four_byte_record_sizes_ignore_the_last_high_bit() {
+        let clean = include_bytes!("../../../engine/testdata/reading-losses/book-clean.xlsb");
+        for last in [0, 0x80] {
+            let mut entries = crate::zip::read(clean).unwrap();
+            let sheet = &mut entries.iter_mut().find(|(name, _)| name == "xl/worksheets/sheet1.bin").unwrap().1;
+            let at = sheet.windows(3).position(|b| b == [0x91, 0x01, 0]).unwrap();
+            sheet.splice(at + 2..at + 3, [0x80, 0x80, 0x80, last]);
+            let bytes = crate::zip::write(&entries).unwrap();
+            let (ds, report) = crate::sheets::read(&bytes, "a", None, &Default::default()).unwrap();
+            assert_eq!(ds.fields, [crate::Field::new("id", crate::FieldType::Integer), crate::Field::new("note", crate::FieldType::Text)]);
+            assert_eq!(ds.features.len(), 1);
+            assert_eq!(ds.features[0].attrs, [crate::Value::Int(7), crate::Value::Null]);
+            assert_eq!(ds.features[0].geometry, Some(crate::Geometry::Point(rustgis_geom::Coord::new(1.0, 2.0))));
+            assert!(report.messages.is_empty());
+        }
+    }
+
+    /// Unsupported short-cell IDs are refused at record boundaries, never by matching payload bytes.
     #[test]
     fn framing_does_not_scan_payloads_and_refuses_truncated_headers() {
         for kind in 0x0c..=0x12 {

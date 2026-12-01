@@ -658,19 +658,23 @@ fn plain_text(s: &str) -> String {
     out.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
+/// Reads a coordinate selected by the entity's representation, counting an unreadable supplied
+/// height only when its XY point is usable. An omitted optional Z is the format's zero, not a loss.
+fn used_point(g: &G, x: i32, loss: &mut PathLoss) -> Option<P3> {
+    let point = g.pt(x)?;
+    loss.unreadable_z += u64::from(g.s(x + 20).is_some() && g.f(x + 20).is_none());
+    Some(point)
+}
+
 /// Reads one record as an entity (POLYLINE with its VERTEX records). `None` when it can't be read.
 /// Cancellation also stops the Option-based builders; the caller checks and propagates it.
 fn entity(kind: &'static str, g: &G, vertices: &[Record], loss: &mut PathLoss) -> Option<Shape> {
     let ocs = Xf::ocs(g.extrusion());
-    if !(kind == "POLYLINE" && g.i(70).unwrap_or(0) & (8 | 64) != 0) {
-        loss.unreadable_z +=
-            g.p.iter().filter(|(c, v)| (if kind == "INSERT" { *c == 30 } else { (30..=38).contains(c) }) && num(v).is_none()).count()
-                as u64;
-    }
     Some(match kind {
-        "POINT" => Shape::Point(g.pt(10)?),
-        "LINE" => Shape::line(vec![g.pt(10)?, g.pt(11)?]),
+        "POINT" => Shape::Point(used_point(g, 10, loss)?),
+        "LINE" => Shape::line(vec![used_point(g, 10, loss)?, used_point(g, 11, loss)?]),
         "LWPOLYLINE" => {
+            loss.unreadable_z += u64::from(g.s(38).is_some() && g.f(38).is_none());
             let z = g.f(38).unwrap_or(0.0);
             let mut vs: Vec<(P3, f64)> = Vec::new();
             let mut tail = false;
@@ -712,7 +716,7 @@ fn entity(kind: &'static str, g: &G, vertices: &[Record], loss: &mut PathLoss) -
                 return None;
             }
             let three_d = flags & 8 != 0;
-            let z = g.pt(10).map(|p| p[2]).unwrap_or(0.0);
+            let z = if three_d { 0.0 } else { used_point(g, 10, loss).map(|p| p[2]).unwrap_or(0.0) };
             let curved = flags & 6 != 0;
             let mut vs = Vec::new();
             for (index, v) in vertices.iter().enumerate() {
@@ -747,11 +751,11 @@ fn entity(kind: &'static str, g: &G, vertices: &[Record], loss: &mut PathLoss) -
             Shape::line(if three_d { pts } else { pts.into_iter().map(|p| ocs.apply(p)).collect() })
         }
         "CIRCLE" => {
-            let (c, r) = (g.pt(10)?, g.f(40)?);
+            let (c, r) = (used_point(g, 10, loss)?, g.f(40)?);
             Shape::line(arc([c[0], c[1]], r, 0.0, TAU, c[2]).into_iter().map(|p| ocs.apply(p)).collect())
         }
         "ARC" => {
-            let (c, r) = (g.pt(10)?, g.f(40)?);
+            let (c, r) = (used_point(g, 10, loss)?, g.f(40)?);
             let (s, e) = (g.f(50).unwrap_or(0.0), g.f(51).unwrap_or(360.0));
             Shape::line(
                 arc([c[0], c[1]], r, s.rem_euclid(360.0).to_radians(), sweep(s, e, 360.0).to_radians(), c[2])
@@ -761,7 +765,7 @@ fn entity(kind: &'static str, g: &G, vertices: &[Record], loss: &mut PathLoss) -
             )
         }
         "ELLIPSE" => {
-            let (c, major) = (g.pt(10)?, g.pt(11)?);
+            let (c, major) = (used_point(g, 10, loss)?, used_point(g, 11, loss)?);
             let ratio = g.f(40).unwrap_or(1.0);
             let minor = cross(unit(g.extrusion()), major).map(|v| v * ratio);
             let s = g.f(41).unwrap_or(0.0).rem_euclid(TAU);
@@ -838,7 +842,9 @@ fn entity(kind: &'static str, g: &G, vertices: &[Record], loss: &mut PathLoss) -
                         Some((20, y)) => num(y)?,
                         _ => return None,
                     };
-                    let z = it.clone().nth(1).filter(|(c, _)| *c == 30).and_then(|(_, z)| num(z)).unwrap_or(0.0);
+                    let supplied = it.clone().nth(1).filter(|(c, _)| *c == 30).map(|(_, z)| z);
+                    loss.unreadable_z += u64::from(supplied.is_some_and(|z| num(z).is_none()));
+                    let z = supplied.and_then(|z| num(z)).unwrap_or(0.0);
                     pts.push([x, y, z]);
                 }
             }
@@ -850,15 +856,15 @@ fn entity(kind: &'static str, g: &G, vertices: &[Record], loss: &mut PathLoss) -
             // length).
             let vertical = if kind == "TEXT" { g.i(73) } else { g.i(74) };
             let justified = g.i(72).unwrap_or(0) != 0 || vertical.unwrap_or(0) != 0;
-            let p = if justified { g.pt(11).or_else(|| g.pt(10))? } else { g.pt(10)? };
+            let p = if justified { used_point(g, 11, loss).or_else(|| used_point(g, 10, loss))? } else { used_point(g, 10, loss)? };
             Shape::Point(ocs.apply(p))
         }
-        "MTEXT" => Shape::Point(g.pt(10)?),
+        "MTEXT" => Shape::Point(used_point(g, 10, loss)?),
         "SOLID" | "TRACE" => {
-            let (a, b, c) = (g.pt(10)?, g.pt(11)?, g.pt(12)?);
+            let (a, b, c) = (used_point(g, 10, loss)?, used_point(g, 11, loss)?, used_point(g, 12, loss)?);
             // A solid's corners zigzag: 1, 2, then 4 and 3.
             let mut ring = vec![a, b];
-            match g.pt(13) {
+            match used_point(g, 13, loss) {
                 Some(d) if d != c => ring.extend([d, c]),
                 _ => ring.push(c),
             }
@@ -866,9 +872,9 @@ fn entity(kind: &'static str, g: &G, vertices: &[Record], loss: &mut PathLoss) -
             Shape::Polygon(ring.into_iter().map(|p| ocs.apply(p)).collect())
         }
         "3DFACE" => {
-            let (a, b, c) = (g.pt(10)?, g.pt(11)?, g.pt(12)?);
+            let (a, b, c) = (used_point(g, 10, loss)?, used_point(g, 11, loss)?, used_point(g, 12, loss)?);
             let mut ring = vec![a, b, c];
-            if let Some(d) = g.pt(13).filter(|d| *d != c) {
+            if let Some(d) = used_point(g, 13, loss).filter(|d| *d != c) {
                 ring.push(d);
             }
             ring.push(a);
@@ -880,7 +886,7 @@ fn entity(kind: &'static str, g: &G, vertices: &[Record], loss: &mut PathLoss) -
         },
         "INSERT" => Shape::Insert(Insert {
             block: g.s(2)?.trim().to_string(),
-            at: g.pt(10).unwrap_or([0.0; 3]),
+            at: used_point(g, 10, loss).unwrap_or([0.0; 3]),
             scale: [g.f(41).unwrap_or(1.0), g.f(42).unwrap_or(1.0), g.f(43).unwrap_or(1.0)],
             rotation: g.f(50).unwrap_or(0.0),
             extrusion: g.extrusion(),
@@ -893,7 +899,7 @@ fn entity(kind: &'static str, g: &G, vertices: &[Record], loss: &mut PathLoss) -
         }),
         // A dimension draws its (anonymous) block, already placed in the drawing's coordinates.
         "DIMENSION" => {
-            let (fallback, fallback_text) = dimension(g);
+            let (fallback, fallback_text) = dimension(g, loss);
             Shape::Insert(Insert {
                 block: g.s(2).map(str::trim).unwrap_or("").to_string(),
                 at: [0.0; 3],
@@ -919,7 +925,9 @@ fn entity(kind: &'static str, g: &G, vertices: &[Record], loss: &mut PathLoss) -
                         Some((21, y)) => num(y)?,
                         _ => return None,
                     };
-                    let z = it.clone().nth(1).filter(|(c, _)| *c == 31).and_then(|(_, z)| num(z)).unwrap_or(0.0);
+                    let supplied = it.clone().nth(1).filter(|(c, _)| *c == 31).map(|(_, z)| z);
+                    loss.unreadable_z += u64::from(supplied.is_some_and(|z| num(z).is_none()));
+                    let z = supplied.and_then(|z| num(z)).unwrap_or(0.0);
                     pts.push([x, y, z]);
                 }
             }
@@ -937,9 +945,11 @@ fn entity(kind: &'static str, g: &G, vertices: &[Record], loss: &mut PathLoss) -
 /// What a linear dimension (rotated or aligned, types 0 and 1) draws: its dimension line through
 /// point 10, extension lines from the measured points 13 and 14, and its text at point 11 (the
 /// text given, else the length measured). Other dimensions draw nothing without their block.
-fn dimension(g: &G) -> (Vec<Shape>, Option<String>) {
+fn dimension(g: &G, loss: &mut PathLoss) -> (Vec<Shape>, Option<String>) {
     let kind = g.i(70).unwrap_or(0) & 7;
-    let (Some(p10), Some(p13), Some(p14)) = (g.pt(10), g.pt(13), g.pt(14)) else { return (Vec::new(), None) };
+    let (Some(p10), Some(p13), Some(p14)) = (used_point(g, 10, loss), used_point(g, 13, loss), used_point(g, 14, loss)) else {
+        return (Vec::new(), None);
+    };
     if kind > 1 {
         return (Vec::new(), None);
     }
@@ -967,7 +977,7 @@ fn dimension(g: &G) -> (Vec<Shape>, Option<String>) {
         _ => measure(length),
     };
     let mut shapes = vec![Shape::line(vec![a, b]), Shape::line(vec![p13, a]), Shape::line(vec![p14, b])];
-    if let Some(t) = g.pt(11) {
+    if let Some(t) = used_point(g, 11, loss) {
         shapes.push(Shape::Point(t));
     }
     (shapes, Some(text))
@@ -1062,7 +1072,7 @@ impl Cursor<'_, '_> {
 /// A HATCH's boundary paths as rings (polyline paths with bulges, or edges: lines, arcs, elliptic
 /// arcs and splines), in its object coordinates at its elevation.
 fn hatch(g: &G, loss: &mut PathLoss) -> Option<Vec<Vec<P3>>> {
-    let z = g.pt(10).map(|p| p[2]).unwrap_or(0.0);
+    let z = used_point(g, 10, loss).map(|p| p[2]).unwrap_or(0.0);
     let mut cur = Cursor { p: g.p, at: 0 };
     let paths = cur.count(91)?;
     let mut rings: Vec<Vec<P3>> = Vec::new();
@@ -1620,11 +1630,6 @@ fn emit(
         let preserves_z = xf.0[2][0] == 0.0 && xf.0[2][1] == 0.0;
         let tr = |ps: &[P3]| -> Vec<P3> { ps.iter().map(|p| xf.apply(*p)).collect() };
         let mut loss = e.loss;
-        if from.invalid_z {
-            return Err(DataError::Format(
-                "a placed block has an unreadable supplied Z value; correct its base or insertion height before importing".into(),
-            ));
-        }
         let (geometry, first, target, varying_z) = match &e.shape {
             Shape::Point(p) => {
                 let p = xf.apply(*p);
@@ -1682,6 +1687,11 @@ fn emit(
             out.cut += 1;
             continue;
         };
+        if from.invalid_z {
+            return Err(DataError::Format(
+                "a placed block has an unreadable supplied Z value; correct its base or insertion height before importing".into(),
+            ));
+        }
         let attrs = vec![
             Value::Text(layer.to_string()),
             Value::Text(e.kind.to_string()),
@@ -2244,6 +2254,59 @@ mod tests {
             if bad {
                 assert_eq!(notes[0].text, "1 unreadable supplied Z value could not be kept");
             }
+        }
+    }
+
+    /// Unused alignment coordinates are not losses; selected unreadable heights still are.
+    #[test]
+    fn selected_text_heights_only_report_consumed_values() {
+        for kind in ["TEXT", "ATTRIB", "ATTDEF"] {
+            for (alignment, first_z, second_z, lost) in
+                [("0", "0", "bad", false), ("1", "bad", "0", false), ("0", "bad", "0", true), ("1", "0", "bad", true)]
+            {
+                let bytes = dxf(&[
+                    (0, "SECTION"),
+                    (2, "ENTITIES"),
+                    (0, kind),
+                    (70, "2"),
+                    (1, "a"),
+                    (72, alignment),
+                    (10, "1"),
+                    (20, "2"),
+                    (30, first_z),
+                    (11, "3"),
+                    (21, "4"),
+                    (31, second_z),
+                    (0, "ENDSEC"),
+                    (0, "EOF"),
+                ]);
+                let got = read("a.dxf", &bytes, &Options { crs: Some(Crs::LonLat), ..Options::default() }).unwrap();
+                let point = if alignment == "0" { Coord::new(1.0, 2.0) } else { Coord::new(3.0, 4.0) };
+                assert_eq!(got[0].0.features[0].geometry, Some(Geometry::Point(point)), "{kind}");
+                assert_eq!(got[0].0.value(0, 8), &Value::Float(0.0));
+                let notes: Vec<_> = got[0].1.messages.iter().filter(|n| n.loss == Some(crate::loss::LossCode::DroppedZm)).collect();
+                assert_eq!(notes.len(), usize::from(lost), "{kind} {alignment} {first_z} {second_z}");
+                if lost {
+                    assert_eq!(notes[0].text, "1 unreadable supplied Z value could not be kept");
+                }
+            }
+        }
+    }
+
+    /// A rejected child must not turn its unused block height into a drawing-wide refusal.
+    #[test]
+    fn rejected_block_children_do_not_validate_unused_heights() {
+        for z in ["0", "bad"] {
+            let text = format!(
+                "0 SECTION 2 BLOCKS 0 BLOCK 2 b 10 0 20 0 30 {z} 0 LEADER 8 0 10 0 20 0 0 ENDBLK 0 ENDSEC 0 SECTION 2 ENTITIES 0 POINT 8 safe 10 2 20 2 0 INSERT 8 placed 2 b 10 0 20 0 0 ENDSEC 0 EOF"
+            );
+            let bytes = text.split_whitespace().collect::<Vec<_>>().join("\n") + "\n";
+            let got = read("a.dxf", bytes.as_bytes(), &Options { crs: Some(Crs::LonLat), ..Options::default() }).unwrap();
+            assert_eq!(got.len(), 1);
+            assert_eq!(got[0].0.features.len(), 1);
+            assert_eq!(got[0].0.features[0].geometry, Some(Geometry::Point(Coord::new(2.0, 2.0))));
+            assert_eq!(got[0].1.skipped, 1);
+            assert!(!got[0].1.messages.iter().any(|n| n.loss == Some(crate::loss::LossCode::DroppedZm)));
         }
     }
 
