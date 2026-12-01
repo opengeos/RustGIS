@@ -54,6 +54,8 @@ fn cfg(provider: &str) -> Config {
         client_id: String::new(),
         session: String::new(),
         reasoning: None,
+        effort: String::new(),
+        efforts: Vec::new(),
         openrouter_private: true,
         tool_output_token_limit: crate::tools::DEFAULT_OUTPUT_TOKENS,
     }
@@ -2500,6 +2502,95 @@ fn incomplete_responses_never_execute_or_replay_calls() {
         let Step::Send(next) = agent.ask("continue", &session) else { panic!("request") };
         assert!(!body(&next)["input"].as_array().unwrap().iter().any(|v| v["type"] == "function_call" || v["type"] == "reasoning"));
     }
+}
+
+#[test]
+fn the_effort_chosen_is_sent_where_the_model_takes_it() {
+    let response = HttpResponse {
+        status: 200,
+        headers: vec![],
+        body: json!({"models": [
+            {"slug":"both", "visibility":"list", "supported_reasoning_levels":[{"effort":"low"}, {"effort":"medium"}, "high", {"x":1}, 3]},
+            {"slug":"high-only", "visibility":"list", "supported_reasoning_levels":["high"]},
+            {"slug":"unsaid", "visibility":"list"}
+        ]})
+        .to_string()
+        .into_bytes(),
+    };
+    let models = parse_catalog(&response).unwrap();
+    assert_eq!(models[0].efforts, ["low", "medium", "high"]);
+    let sent = |model: &str, effort: &str| {
+        let mut cfg = Config { model: model.into(), effort: effort.into(), ..chatgpt_cfg() };
+        use_catalog(&mut cfg, &models, true);
+        body(&chat_request(&cfg, "hello", &[], &[]))["reasoning"]["effort"].as_str().unwrap().to_string()
+    };
+    assert_eq!([sent("both", ""), sent("both", "high"), sent("both", "gone")], ["medium", "high", "medium"]);
+    assert_eq!([sent("high-only", ""), sent("high-only", "low")], ["high", "high"]);
+    assert_eq!([sent("unsaid", ""), sent("unsaid", "typo")], ["medium", "medium"]);
+}
+
+#[test]
+fn every_api_says_its_tokens_streamed_or_not() {
+    let http = |text: String| HttpResponse { status: 200, headers: vec![], body: text.into_bytes() };
+    let stream = |events: &[Value]| http(events.iter().map(|e| format!("data: {e}\n\n")).collect());
+    let usage = |api, r: HttpResponse| parse_reply(api, &r).unwrap().usage;
+    let want = Some(Usage { input: 120, output: 30 });
+
+    let counts = json!({"prompt_tokens": 120, "completion_tokens": 30, "total_tokens": 150});
+    let mut plain = say("hi");
+    assert_eq!(usage(Api::OpenAi, http(plain.to_string())), None);
+    plain["usage"] = counts.clone();
+    assert_eq!(usage(Api::OpenAi, http(plain.to_string())), want);
+    let chunk = json!({"choices": [{"delta": {"content": "hi"}, "finish_reason": "stop"}], "usage": null});
+    assert_eq!(usage(Api::OpenAi, stream(&[chunk.clone(), json!({"choices": [], "usage": counts})])), want);
+    assert_eq!(usage(Api::OpenAi, stream(&[chunk])), None);
+
+    let start = json!({"type": "message_start", "message": {"usage": {"input_tokens": 20, "cache_read_input_tokens": 90, "cache_creation_input_tokens": 10, "output_tokens": 1}}});
+    let block = json!({"type": "content_block_start", "index": 0, "content_block": {"type": "text", "text": "hi"}});
+    let end = json!({"type": "message_delta", "delta": {"stop_reason": "end_turn"}, "usage": {"output_tokens": 30}});
+    assert_eq!(usage(Api::Anthropic, stream(&[start, block, end, json!({"type": "message_stop"})])), want);
+
+    let gemini = json!({"candidates": [{"content": {"parts": [{"text": "hi"}]}, "finishReason": "STOP"}],
+        "usageMetadata": {"promptTokenCount": 120, "candidatesTokenCount": 10, "thoughtsTokenCount": 20}});
+    assert_eq!(usage(Api::Gemini, stream(&[gemini])), want);
+
+    let done = json!({"type": "response.completed", "response": {"status": "completed", "output": [], "usage": {"input_tokens": 120, "output_tokens": 30}}});
+    assert_eq!(usage(Api::Responses, stream(&[done])), want);
+
+    // Nonsense counts are none.
+    for bad in [json!(3), json!([]), json!({"prompt_tokens": -1, "completion_tokens": "many"})] {
+        plain["usage"] = bad;
+        assert_eq!(usage(Api::OpenAi, http(plain.to_string())), None);
+    }
+    // Only OpenAI itself is asked for them.
+    let asks = |c: &Config| body(&chat_request(c, "s", &[], &[])).get("stream_options").is_some();
+    let elsewhere = Config { base_url: "https://proxy.example/v1".into(), ..cfg("openai") };
+    assert!(asks(&cfg("openai")) && !asks(&elsewhere) && !asks(&cfg("mistral")) && !asks(&cfg("custom")));
+}
+
+#[test]
+fn a_messages_tokens_add_up_with_its_subagents() {
+    let mut s = sample();
+    let mut a = Agent::new(cfg("openai"), &s);
+    let with = |mut reply: Value, input: u64| {
+        reply["usage"] = json!({"prompt_tokens": input, "completion_tokens": 1});
+        ok(reply)
+    };
+    a.ask("look", &s);
+    assert_eq!(a.usage(), None);
+    a.receive(a.generation(), with(call("1", "delegate", json!({"task": "look"})), 10), &mut s);
+    a.receive(a.generation(), with(call("2", "list_layers", json!({})), 200), &mut s);
+    assert_eq!(a.usage(), Some(Usage { input: 210, output: 2 }), "a subagent still at work counts");
+    a.receive(a.generation(), with(say("seen"), 300), &mut s);
+    a.receive(a.generation(), with(say("done"), 4000), &mut s);
+    assert_eq!(a.usage(), Some(Usage { input: 4510, output: 4 }));
+    a.ask("again", &s);
+    assert_eq!(a.usage(), None, "counted by message");
+    // A stop keeps what the subagent had taken.
+    a.receive(a.generation(), with(call("3", "delegate", json!({"task": "look"})), 10), &mut s);
+    a.receive(a.generation(), with(call("4", "list_layers", json!({})), 200), &mut s);
+    a.stop();
+    assert_eq!(a.usage(), Some(Usage { input: 210, output: 2 }));
 }
 
 #[test]

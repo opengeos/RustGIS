@@ -143,6 +143,21 @@ impl AssistantState {
         self.agent.as_ref().map_or(&[], |a| a.transcript.as_slice())
     }
 
+    /// The tokens the last message took so far, in words; `None` when the provider doesn't say.
+    pub fn usage_line(&self) -> Option<String> {
+        let usage = self.agent.as_ref().and_then(Agent::usage)?;
+        // Digits in threes, apart by a space, which reads the same in every language.
+        let count = |n: u64| {
+            let digits = n.to_string();
+            let threes: Vec<String> = digits.as_bytes().rchunks(3).rev().map(|c| String::from_utf8_lossy(c).into_owned()).collect();
+            threes.join(" ")
+        };
+        Some(crate::i18n::fmt(
+            "Tokens for this message: {input} in, {output} out",
+            &[("input", &count(usage.input)), ("output", &count(usage.output))],
+        ))
+    }
+
     /// The text so far of a reply still streaming in.
     pub fn preview(&self) -> Option<&str> {
         self.agent.as_ref().and_then(Agent::preview)
@@ -269,6 +284,9 @@ fn load_config(app: &mut RustGisApp, provider: &str, ctx: &egui::Context) -> Con
     }
     if provider == "openrouter" {
         c.openrouter_private = pref(app, provider::OPENROUTER_PRIVATE_PREF).as_deref() != Some("off");
+    }
+    if let Some(effort) = pref(app, &format!("assistant_effort_{provider}")).filter(|_| c.login()) {
+        c.effort = effort;
     }
     if !c.login() {
         let legacy = pref(app, &format!("assistant_key_{provider}"));
@@ -513,6 +531,11 @@ pub(crate) fn save_config(app: &mut RustGisApp, c: &Config, ctx: &egui::Context)
     // A key from the environment stays there; a sign-in's tokens live in their own file.
     let from_env = Config::from_env(&c.provider).key;
     if c.login() {
+        let name = format!("assistant_effort_{}", c.provider);
+        // The environment's choice stays there, unless another was made here.
+        if c.effort != Config::from_env(&c.provider).effort || pref(app, &name).is_some() {
+            save_pref(app, &name, &c.effort);
+        }
         return;
     }
     let pref_key = format!("assistant_key_{}", c.provider);

@@ -219,6 +219,22 @@ fn provider_settings(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens, cfg: &mut Co
             });
         });
         ui.end_row();
+        if cfg.login() && !signed_out && cfg.reasoning != Some(false) && !cfg.efforts.is_empty() {
+            let effort_label = ui.label(tl!("Effort"));
+            egui::ComboBox::from_id_salt("assistant_effort")
+                .selected_text(cfg.effort_sent().to_string())
+                .show_ui(ui, |ui| {
+                    for effort in cfg.efforts.clone() {
+                        if ui.selectable_label(cfg.effort_sent() == effort, &effort).clicked() {
+                            cfg.effort = effort;
+                        }
+                    }
+                })
+                .response
+                .labelled_by(effort_label.id)
+                .on_hover_text(tl!("How much the model thinks before it answers. More is slower and uses more of your plan."));
+            ui.end_row();
+        }
         let preset = provider::preset(&cfg.provider);
         if !cfg.login() {
             let address_label = ui.label(tl!("Address"));
@@ -828,6 +844,11 @@ fn transcript(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens, ctx: &egui::Context
                 ui.label(RichText::new(crate::i18n::note(n)).small().italics().color(t.text_dim));
             }
         }
+    }
+    if !app.assistant.busy()
+        && let Some(line) = app.assistant.usage_line()
+    {
+        ui.label(RichText::new(line).small().color(t.text_dim));
     }
     if app.assistant.waiting() {
         // The reply so far, as it streams in.
@@ -1769,6 +1790,8 @@ pub(crate) mod tests {
                 client_id: String::new(),
                 session: String::new(),
                 reasoning: None,
+                effort: String::new(),
+                efforts: Vec::new(),
                 openrouter_private: true,
                 tool_output_token_limit: rustgis_assistant::tools::DEFAULT_OUTPUT_TOKENS,
             };
@@ -2253,6 +2276,8 @@ pub(crate) mod tests {
             client_id: String::new(),
             session: String::new(),
             reasoning: None,
+            effort: String::new(),
+            efforts: Vec::new(),
             openrouter_private: true,
             tool_output_token_limit: rustgis_assistant::tools::DEFAULT_OUTPUT_TOKENS,
         };
@@ -2275,6 +2300,8 @@ pub(crate) mod tests {
             client_id: String::new(),
             session: String::new(),
             reasoning: None,
+            effort: String::new(),
+            efforts: Vec::new(),
             openrouter_private: true,
             tool_output_token_limit: rustgis_assistant::tools::DEFAULT_OUTPUT_TOKENS,
         };

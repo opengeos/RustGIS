@@ -166,6 +166,8 @@ pub struct Agent {
     allowed: Vec<String>,
     /// The agents on this computer the model may delegate to ([`acp`]).
     harnesses: Vec<&'static acp::AgentSpec>,
+    /// The tokens this message's requests took, subagents' included ([`Agent::usage`]).
+    usage: provider::Usage,
     /// Model requests left for this message (a subagent shares its parent's budget).
     max_steps: u32,
     /// Agent threads on this computer, working or waiting for a follow-up.
@@ -248,6 +250,7 @@ impl Agent {
             threads_started: 0,
             delegations: Vec::new(),
             reports: Vec::new(),
+            usage: provider::Usage::default(),
             max_steps: MAX_STEPS,
         }
     }
@@ -336,6 +339,7 @@ impl Agent {
                 _ => a.turns.push(Turn::User(message, Vec::new())),
             }
             a.steps = 0;
+            a.usage = provider::Usage::default();
             a.retries = 0;
             a.overflow_compacted = false;
             a.send()
@@ -465,6 +469,16 @@ impl Agent {
         Scope::assistant(self.conversation, self.live.clone())
     }
 
+    /// The tokens the last message's requests took so far, as the provider counts them. `None` when
+    /// it doesn't say.
+    pub fn usage(&self) -> Option<provider::Usage> {
+        let mut usage = self.usage;
+        if let Some(child) = &self.child {
+            usage.add(child.usage);
+        }
+        (usage != provider::Usage::default()).then_some(usage)
+    }
+
     /// Changes in the generation tell a caller its response is stale.
     pub fn generation(&self) -> u64 {
         self.generation
@@ -477,6 +491,7 @@ impl Agent {
         self.turns.clear();
         self.transcript.clear();
         self.state = State::Idle;
+        self.usage = provider::Usage::default();
         self.steps = 0;
         self.last_context.clear();
         self.always.clear();
@@ -578,6 +593,7 @@ impl Agent {
             _ => self.turns.push(Turn::User(message, pictures)),
         }
         self.steps = 0;
+        self.usage = provider::Usage::default();
         self.retries = 0;
         self.overflow_compacted = false;
         self.send()
@@ -842,6 +858,7 @@ impl Agent {
         }
         self.retries = 0;
         if let Ok(reply) = &parsed {
+            self.usage.add(reply.usage.unwrap_or_default());
             self.transcript.extend(reply.notes.iter().cloned().map(Entry::Note));
         }
         if let State::Compacting { upto, resume } = self.state {
@@ -1118,6 +1135,7 @@ impl Agent {
         let Some(child) = self.child.take() else { return Step::Done };
         // Its steps count against this message's budget; its "always" approvals stay.
         self.steps = self.steps.saturating_add(child.steps);
+        self.usage.add(child.usage);
         for key in &child.always {
             if self.always.contains(key) {
                 continue;
@@ -1233,7 +1251,9 @@ impl Agent {
         if let Some(child) = self.child.as_mut() {
             child.stop();
             self.show_child();
-            self.child = None;
+            if let Some(child) = self.child.take() {
+                self.usage.add(child.usage);
+            }
         }
         self.halt(Entry::Note(Note::new("Stopped.")), "Stopped by the user.", "Stopped by the user.");
     }
@@ -1283,7 +1303,9 @@ impl Agent {
     fn halt(&mut self, why: Entry, queued: &str, interrupted: &str) {
         self.live.0.store(false, Ordering::SeqCst);
         self.pending_policy = None;
-        self.child = None;
+        if let Some(child) = self.child.take() {
+            self.usage.add(child.usage);
+        }
         self.retrying_summary = None;
         self.retries = 0;
         self.preview = None;
