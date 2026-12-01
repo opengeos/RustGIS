@@ -77,6 +77,8 @@ pub const MAP_TOOLS: &[(&str, &str)] = &[
 const UI_LABELS: &[(&str, &str)] = &[
     ("ui.commandSearch", "Command Search"),
     ("ui.convertShape", "Convert Polygon to Shape…"),
+    ("ui.modelBuilder", "Model Designer"),
+    ("ui.modelDesigner", "Model Designer"),
     ("ui.open", "Open Project…"),
     ("ui.save", "Save Project"),
     ("ui.saveAs", "Save Project As…"),

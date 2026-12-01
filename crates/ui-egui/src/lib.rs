@@ -79,7 +79,7 @@ mod markerpick;
 pub use markerpick::{MarkerImage, marker_file_too_large};
 mod matchcount;
 mod measure_units;
-mod modelbuilder;
+mod modeldesigner;
 mod navui;
 mod nldiui;
 mod opendataui;
@@ -257,7 +257,7 @@ pub const PROJECT_EXTS: &[&str] = &["rgis", "rgisx", "rgispkg", "rgisfield", "qg
 pub const GEOLIBRE_EXTS: &[&str] = &["geolibre", "json"];
 
 /// Extensions offered when opening a project item in the browser (`purpose == "item"`), kept in
-/// sync with [`OPEN_ITEMS`], `ui.reportLayoutFile`, and ModelBuilder's import picker.
+/// sync with [`OPEN_ITEMS`], `ui.reportLayoutFile`, and Model Designer's import picker.
 pub const ITEM_EXTS: &[&str] = &[
     "rgismap",
     "rgismpk",
@@ -1640,8 +1640,8 @@ pub struct RustGisApp {
     /// Which layers hold edits their file lacks, for the Layers pane.
     #[cfg(not(target_arch = "wasm32"))]
     syncmark: syncmark::Marks,
-    /// ModelBuilder's view: the model on its canvas.
-    pub mb: modelbuilder::ModelBuilder,
+    /// Model Designer's view: the model on its canvas.
+    pub mb: modeldesigner::ModelDesigner,
     pub ws: workspacepanes::WorkspaceState,
     /// The time slider bar.
     pub time: timebar::TimeBarState,
@@ -2007,7 +2007,7 @@ impl RustGisApp {
             diskwatch: diskwatch::Watch::default(),
             #[cfg(not(target_arch = "wasm32"))]
             syncmark: syncmark::Marks::default(),
-            mb: modelbuilder::ModelBuilder::default(),
+            mb: modeldesigner::ModelDesigner::default(),
             ws: workspacepanes::WorkspaceState::default(),
             time: timebar::TimeBarState::default(),
             plugins: pluginsui::PluginsState::default(),
@@ -2961,11 +2961,11 @@ impl RustGisApp {
             }
             let r = self.run_by_user(cmd, p);
             self.map.invalidate();
-            // A model file opens in ModelBuilder.
+            // A model file opens in Model Designer.
             if cmd == "model.import"
                 && let Ok(v) = &r
             {
-                modelbuilder::imported(self, v);
+                modeldesigner::imported(self, v);
             }
             return r;
         }
@@ -5826,8 +5826,9 @@ impl RustGisApp {
                     return self.run("presentation.export", json!({"presentation": i, "path": path}));
                 }
             }
-            "ui.modelBuilder" => modelbuilder::command(self, p)?,
-            "ui.importModel" => modelbuilder::import(self),
+            // `ui.modelBuilder` is its old id, which scripts may still call.
+            "ui.modelDesigner" | "ui.modelBuilder" => modeldesigner::command(self, p)?,
+            "ui.importModel" => modeldesigner::import(self),
             "ui.catalogView" => self.ws.catalog_view = p.get("on").and_then(Value::as_bool).unwrap_or(!self.ws.catalog_view),
             "ui.itemPopups" => self.ws.item_popups = p.get("on").and_then(Value::as_bool).unwrap_or(!self.ws.item_popups),
             "ui.linkCursors" => self.ws.link_cursors = p.get("on").and_then(Value::as_bool).unwrap_or(!self.ws.link_cursors),
@@ -11402,7 +11403,7 @@ mod peer_output_tests {
                 _ => {}
             }
         }
-        for ext in std::iter::once(&"rgislayout").chain(modelbuilder::MODEL_EXTS.iter()) {
+        for ext in std::iter::once(&"rgislayout").chain(modeldesigner::MODEL_EXTS.iter()) {
             assert!(ITEM_EXTS.contains(ext), "ITEM_EXTS is missing .{ext}");
         }
     }
