@@ -2007,10 +2007,6 @@ mod tests {
     use super::*;
     use serde_json::{Value, json};
 
-    /// A coordinate system saved with its WKT requires `crs-wkt` only when its PROJ definition,
-    /// which an older release reads, doesn't place points as the WKT does: one in grads (NTF
-    /// (Paris), EPSG:4807 as GDAL writes it) does; the fixture's, whose definition does, doesn't,
-    /// so an older release still opens it.
     /// The one-row check of a step that opens an inline project asks only what that project
     /// needs: a raster it names, read in place from a server, is never asked for.
     #[test]
@@ -2034,6 +2030,10 @@ mod tests {
         }
     }
 
+    /// A coordinate system saved with its WKT requires `crs-wkt` only when its PROJ definition,
+    /// which an older release reads, doesn't place points as the WKT does: one in grads (NTF
+    /// (Paris), EPSG:4807 as GDAL writes it) does; the fixture's, whose definition does, doesn't,
+    /// so an older release still opens it.
     #[test]
     fn a_system_only_its_wkt_places_requires_crs_wkt() {
         let mut p = Project::from_json(include_str!("../../../schema/fixtures/crs_with_wkt.rgis")).unwrap();
