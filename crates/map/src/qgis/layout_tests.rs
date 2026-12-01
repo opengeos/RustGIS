@@ -1005,3 +1005,22 @@ fn a_label_read_short_is_said_cut() {
     read(&qgs("TT"), &mut report);
     assert!(said(&report, "labels longer than 5000 characters, cut there (1)"), "{:?}", report.notes);
 }
+
+/// A page's fill takes its first layer switched on: one switched off gives no colour.
+#[test]
+fn a_pages_switched_off_fill_layer_gives_no_paper() {
+    let layer = |enabled: &str, c: &str| {
+        format!(
+            r#"<layer class="SimpleFill" enabled="{enabled}"><Option type="Map"><Option name="color" type="QString" value="{c}"/></Option></layer>"#
+        )
+    };
+    let qgs = |layers: &str| {
+        format!(
+            r#"<qgis><Layouts><Layout name="P"><PageCollection><LayoutItem type="65638" position="0,0,mm" size="210,297,mm"><symbol type="fill" name="">{layers}</symbol></LayoutItem></PageCollection></Layout></Layouts></qgis>"#
+        )
+    };
+    let p = read(&qgs(&(layer("0", "0,0,255,255") + &layer("1", "255,255,200,255"))), &mut Report::default());
+    assert_eq!(p.layouts[0].layout.paper, Some(Rgba::rgb(255, 255, 200)));
+    let p = read(&qgs(&layer("0", "0,0,255,255")), &mut Report::default());
+    assert_eq!(p.layouts[0].layout.paper, None);
+}

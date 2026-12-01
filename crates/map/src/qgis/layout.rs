@@ -382,13 +382,13 @@ fn read_layout(node: Node, dir: &str, title: &Title, room: usize, tally: &mut Ta
     layouts
 }
 
-/// The paper a fill symbol under `node` gives: `None` with no symbol, `Some(None)` for white (or a
-/// colour that doesn't read).
+/// The paper a fill symbol under `node` gives (its first layer switched on): `None` with no
+/// symbol, `Some(None)` for white (or a colour that doesn't read, or no layer switched on).
 fn paper_of(node: Node) -> Option<Option<Rgba>> {
     let s = node.children().find(|c| c.has_tag_name("symbol"))?;
     Some(
-        s.descendants()
-            .find(|d| d.has_tag_name("layer"))
+        s.children()
+            .find(|d| d.has_tag_name("layer") && d.attribute("enabled") != Some("0"))
             .and_then(|l| super::prop(&super::props(l), "color").and_then(color))
             .filter(|c| *c != Rgba::rgb(255, 255, 255)),
     )
@@ -1363,7 +1363,7 @@ impl Tally {
                     crate::layout::MAX_SCALE_BEFORE_ZERO
                 ),
             ),
-            (self.bar_values, "scale bars' fixed values of a division, chosen anew to fit their box"),
+            (self.bar_values, "scale bars' division values, chosen anew to fit their box"),
             (
                 self.bar_layout,
                 "scale bars' heights, line widths, alignment in their box or labels over their divisions' middles, as RustGIS draws them",

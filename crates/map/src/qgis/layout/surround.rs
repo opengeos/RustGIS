@@ -8,8 +8,8 @@ use crate::layout::{
 };
 use crate::layout::{ScaleBarFit, ScaleBarStyle, ScaleLabelPosition, ScaleUnits};
 
-/// The width (points) an overview's hairline outline (QGIS's outline of no width, a pixel on
-/// screen) is drawn at: a pixel at 96 dpi, as a layout point is.
+/// The width an overview's hairline outline (QGIS's outline of no width, a pixel on screen) is
+/// drawn at, in layout points (1/96 inch, not the typographic 1/72): a pixel at 96 dpi.
 pub(super) const HAIRLINE_PT: f64 = 1.0;
 
 /// What an element links to its map item as.
@@ -343,8 +343,9 @@ pub(super) fn scale_bar_item(
     counts.bar_divisions += usize::from(more || more_before);
     // Subdivisions of its divisions (drawn by QGIS's line styles): left out, said.
     counts.bar_subdivisions += usize::from(line && num(item, "numSubdivisions").is_some_and(|n| n > 1.0));
-    // A fixed value a division (`segmentSizeMode` 0): RustGIS picks its own to fit the bar's box.
-    counts.bar_values += usize::from(num(item, "segmentSizeMode").is_none_or(|m| m == 0.0));
+    // Its division values: QGIS's fixed (`segmentSizeMode` 0) or fitted between its bar's least and
+    // most widths (1); RustGIS picks its own to fill the bar's box, said for every bar.
+    counts.bar_values += 1;
     // Its labels over the middle of their division (1), its bar in the middle or right of its box,
     // its height and its lines' width other than RustGIS's (3 mm, 0.3 mm): drawn as RustGIS draws
     // a bar.
@@ -417,15 +418,22 @@ fn text_style(item: Node, counts: &mut Counts) -> (f64, Rgba, Option<String>) {
 
 /// A number of a symbol held under `tag` (its first layer's property `key`).
 fn symbol_number(item: Node, tag: &str, key: &str) -> Option<f64> {
-    let layer = child(item, tag)?.descendants().find(|d| d.has_tag_name("layer"))?;
+    let symbol = child(item, tag)?.descendants().find(|d| d.has_tag_name("symbol"))?;
+    let layer = first_enabled(symbol)?;
     super::super::prop(&super::super::props(layer), key)?.trim().parse::<f64>().ok().filter(|v| v.is_finite())
 }
 
-/// The colour of a symbol held under `tag` (its first layer's fill or line colour), faded by the
-/// symbol's own opacity (`alpha`).
+/// A symbol's first layer switched on (`enabled` other than 0), as the symbol reader takes them.
+fn first_enabled<'a, 'i>(symbol: Node<'a, 'i>) -> Option<Node<'a, 'i>> {
+    symbol.children().find(|c| c.has_tag_name("layer") && c.attribute("enabled") != Some("0"))
+}
+
+/// The colour of a symbol held under `tag` (its first layer's fill or line colour, of those
+/// switched on), faded by the symbol's own opacity (`alpha`); a symbol with none switched on draws
+/// nothing: transparent.
 fn symbol_color(item: Node, tag: &str) -> Option<Rgba> {
     let symbol = child(item, tag)?.descendants().find(|d| d.has_tag_name("symbol"))?;
-    let layer = symbol.descendants().find(|d| d.has_tag_name("layer"))?;
+    let Some(layer) = first_enabled(symbol) else { return Some(Rgba::new(0, 0, 0, 0)) };
     let props = super::super::props(layer);
     let c = super::super::prop(&props, "color").or_else(|| super::super::prop(&props, "line_color")).and_then(color)?;
     // A fill or line switched off (`style`, `line_style` "no") draws nothing: transparent.

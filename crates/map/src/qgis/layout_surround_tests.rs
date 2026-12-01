@@ -78,7 +78,9 @@ fn a_scale_bar_comes_in_showing_its_maps_frame() {
     assert!((text_size - 9.0).abs() < 1e-9);
     assert_eq!(font_name.as_deref(), Some("DejaVu Sans"));
     assert_eq!((*color, *fill), (Rgba::rgb(0, 0, 0), Rgba::rgb(255, 255, 255)));
-    assert!(report.notes.is_empty(), "{:?}", report.notes);
+    // Only its division values, RustGIS's own (QGIS fits them within its bar's widths).
+    let texts: Vec<&str> = report.notes.iter().map(|n| n.text.as_str()).collect();
+    assert_eq!(texts, ["its print layouts' scale bars' division values, chosen anew to fit their box (1)"]);
 }
 
 /// QGIS's styles as RustGIS's nearest: a single box, ticks up and a stepped line as they are; a
@@ -128,7 +130,8 @@ fn scale_bar_units_and_divisions_are_kept_or_said() {
     };
     let (kind, report) = one(r#"style="Single Box" segmentSizeMode="1" unitType="km" unitLabelString="Kilometres""#);
     assert!(matches!(kind, ElementKind::ScaleBar { units: ScaleUnits::Kilometers, unit_label: Some(ref l), .. } if l == "Kilometres"));
-    assert!(report.notes.is_empty(), "{:?}", report.notes);
+    let texts: Vec<&str> = report.notes.iter().map(|n| n.text.as_str()).collect();
+    assert_eq!(texts, ["its print layouts' scale bars' division values, chosen anew to fit their box (1)"]);
     let (kind, report) = one(r#"style="Single Box" segmentSizeMode="1" unitType="nautical miles" unitLabelString="NM""#);
     assert!(matches!(kind, ElementKind::ScaleBar { units: ScaleUnits::Auto, .. }));
     assert!(said(&report, "in RustGIS's choice of units (1)"), "{:?}", report.notes);
@@ -136,7 +139,7 @@ fn scale_bar_units_and_divisions_are_kept_or_said() {
     assert!(matches!(kind, ElementKind::ScaleBar { divisions: 10, divisions_before_zero: 2, .. }));
     assert!(said(&report, "scale bars' divisions brought within RustGIS's (1 to 10, 2 before zero) (1)"), "{:?}", report.notes);
     assert!(said(&report, "scale bars' subdivisions (1)"), "{:?}", report.notes);
-    assert!(said(&report, "scale bars' fixed values of a division, chosen anew to fit their box (1)"), "{:?}", report.notes);
+    assert!(said(&report, "scale bars' division values, chosen anew to fit their box (1)"), "{:?}", report.notes);
 }
 
 /// A scale bar whose lines, labels and dark divisions differ in colour is drawn in its dark
@@ -336,13 +339,15 @@ fn the_corpus_surrounds_show_the_main_map() {
     let shown = overview.kind.extent_indicators();
     assert_eq!(shown.len(), 1);
     assert_eq!((shown[0].of, shown[0].color), (main.id, Rgba::rgb(200, 0, 0)));
-    // What it says: the north arrow and the numeric scale's format, nothing more.
+    // What it says: the north arrow, the numeric scale's format and the bars' division values,
+    // nothing more.
     let texts: Vec<&str> = report.notes.iter().map(|n| n.text.as_str()).collect();
     assert_eq!(
         texts,
         [
             "its print layouts' north arrows (pictures turned with a map), drawn as RustGIS's arrow (1)",
-            "its print layouts' numeric scale bars, printing the scale in RustGIS's format (1:25,000) (1)"
+            "its print layouts' numeric scale bars, printing the scale in RustGIS's format (1:25,000) (1)",
+            "its print layouts' scale bars' division values, chosen anew to fit their box (3)"
         ]
     );
 }
@@ -515,4 +520,16 @@ fn overviews_past_a_frames_are_said() {
     assert_eq!(shown.len(), 16, "each frame outlined once");
     assert!(said(&report, "map overviews past the 16 a frame outlines (2)"), "{:?}", report.notes);
     assert!(said(&report, "map overviews of a map their map item already outlines (kept once) (1)"), "{:?}", report.notes);
+}
+
+/// A symbol layer switched off (`enabled="0"`) gives no colour: a light division fill switched off
+/// is transparent.
+#[test]
+fn a_switched_off_symbol_layer_gives_no_colour() {
+    let light = r#"<fillSymbol2><symbol type="fill" name=""><layer class="SimpleFill" enabled="0"><Option type="Map"><Option name="color" type="QString" value="255,255,255,255"/><Option name="style" type="QString" value="solid"/></Option></layer></symbol></fillSymbol2>"#;
+    let p = read(
+        &layout(PAGE, &(map("{m}", 10.0, 0, "") + &bar("{m}", r#"style="Single Box" segmentSizeMode="1""#, light))),
+        &mut Report::default(),
+    );
+    assert!(matches!(bars(&p.layouts[0].layout)[0].kind, ElementKind::ScaleBar { fill, .. } if fill.a() == 0));
 }

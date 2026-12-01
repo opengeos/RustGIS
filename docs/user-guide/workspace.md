@@ -444,8 +444,8 @@ lines along their edges, with arrowheads. Scale bars, north arrows and map overv
 frame of the map item they follow, on their page: a scale bar in RustGIS's nearest style (a single
 box, ticks or a stepped line), with its label placement and, within what RustGIS takes, its
 units (metres, kilometres, feet or miles; others RustGIS's choice, with its own abbreviation),
-divisions, text size and unit label, its division values chosen to fit its box (each change
-noted, and fixed values in QGIS too); a numeric scale bar as a text printing `{scale}`, the scale
+divisions, text size and unit label, each change noted; its division values chosen anew to fit
+its box, noted; a numeric scale bar as a text printing `{scale}`, the scale
 of the layout's first map (noted when it follows another); a north arrow (QGIS's is a picture) as
 RustGIS's arrow, noted; an overview as an extent indicator in its outline's colour, its fill
 noted. One whose map
