@@ -2447,9 +2447,7 @@ fn a_tables_sort_looks_at_cancel_between_rows() {
 fn a_charts_read_looks_at_cancel_between_rows() {
     let layer = ten_thousand();
     for group in [None, Some("t")] {
-        let chart: ElementKind = serde_json::from_value(serde_json::json!({"Chart":{"frame":1, "layer":"t", "field":"n", "label":null,
-            "group":group, "statistic":"sum", "order":"layer", "bars":3, "other":false}}))
-        .unwrap();
+        let chart = chart(serde_json::json!({"field":"n", "label":null, "group":group, "statistic":"sum", "order":"layer"}));
         let (data, looked) = cancelled_from(usize::MAX, || chart.chart_data(&layer.dataset));
         assert_eq!((data.is_some(), looked), (true, 3), "group {group:?}");
         for from in 1..=3 {

@@ -515,7 +515,7 @@ fn lowered(text: &str) -> impl Iterator<Item = char> + '_ {
 
 impl Sorted<'_> {
     /// The same, ready to be compared many times.
-    fn kept(mut self) -> Self {
+    fn with_lowered(mut self) -> Self {
         if let rustgis_data::Value::Text(text) = self.value {
             self.lowered = Some(lowered(text).collect());
         }
@@ -604,11 +604,11 @@ impl TableListing<'_> {
             }
             let next = Sorted { value: ds.value(row, field), lowered: None, row, descending };
             if best.len() < limit {
-                best.push(next.kept());
+                best.push(next.with_lowered());
             } else if let Some(mut last) = best.peek_mut()
                 && next < *last
             {
-                *last = next.kept();
+                *last = next.with_lowered();
             }
             Some(())
         };
