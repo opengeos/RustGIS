@@ -1840,7 +1840,7 @@ pub fn read(file_name: &str, bytes: &[u8], opts: &Options) -> Result<Vec<(Datase
         report.messages.push(crate::loss::Note::loss(
             crate::loss::LossCode::DroppedFeature,
             format!(
-                "{skipped} entities couldn't be read or placed (missing blocks, blocks nested too deep or in a cycle) and were left out"
+                "{skipped} entities couldn't be read or placed (unreadable coordinates or polyface faces, missing blocks, blocks nested too deep or in a cycle) and were left out"
             ),
         ));
     }
@@ -2588,6 +2588,7 @@ mod tests {
             "0 SPLINE 71 3 11 0 21 0 11 1",
             "0 POLYLINE 70 8 0 VERTEX 10 0 20 0 30 bad 0 VERTEX 10 1 20 1 0 SEQEND",
             "0 HATCH 91 1 92 2 72 0 73 1 93 2 10 0 20 0 10 1 20 1",
+            "0 POLYLINE 70 64 0 VERTEX 70 64 10 0 20 0 0 VERTEX 70 64 10 1 20 0 0 VERTEX 70 64 10 0 20 1 0 VERTEX 70 128 71 1 72 2 73 99 0 SEQEND",
         ] {
             let text =
                 format!("0 SECTION 2 ENTITIES 0 POINT 10 0 20 0 {body} 0 ENDSEC 0 EOF").split_whitespace().collect::<Vec<_>>().join("\n");
@@ -2596,7 +2597,9 @@ mod tests {
             assert_eq!(layers[0].1.skipped, 1);
             assert_eq!(
                 layers[0].1.messages.texts().collect::<Vec<_>>(),
-                ["1 entities couldn't be read or placed (missing blocks, blocks nested too deep or in a cycle) and were left out"]
+                [
+                    "1 entities couldn't be read or placed (unreadable coordinates or polyface faces, missing blocks, blocks nested too deep or in a cycle) and were left out"
+                ]
             );
             assert_eq!(layers[0].1.messages[0].loss, Some(crate::loss::LossCode::DroppedFeature));
         }

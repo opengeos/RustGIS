@@ -5,8 +5,9 @@
 use crate::{DataError, Result};
 
 /// Checks binary worksheet streams before any workbook entry point can omit their cells.
-/// A worksheet starts with BrtBeginSheet (129). Inspecting the framing, rather than content-type
-/// declarations, also covers a workbook whose declarations are absent or name a different type.
+/// calamine 0.38 accepts worksheet targets only in `xl/worksheets/` (Xlsb::read_workbook).
+/// Other targets are refused before any cells are read. Match that boundary, independently of
+/// content-type declarations, so unrelated binary parts are never mistaken for worksheets.
 /// This uses existing ZIP buffers, skips payloads without copying and looks at Cancel per record.
 /// All worksheet streams are checked, including ones a caller did not select.
 pub(super) fn check(entries: &[(String, Vec<u8>)]) -> Result<()> {
@@ -15,7 +16,9 @@ pub(super) fn check(entries: &[(String, Vec<u8>)]) -> Result<()> {
     }
     for (name, data) in entries {
         crate::progress::check()?;
-        if !data.starts_with(&[0x81, 0x01]) {
+        if !name.get(..14).is_some_and(|prefix| prefix.replace('\\', "/").eq_ignore_ascii_case("xl/worksheets/"))
+            || !data.starts_with(&[0x81, 0x01])
+        {
             continue;
         }
         check_sheet(data).map_err(|e| match e {
@@ -70,6 +73,59 @@ fn check_sheet(mut data: &[u8]) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Unrelated binary parts are not worksheets; renamed supported sheets still get checked.
+    #[test]
+    fn worksheet_guard_matches_the_readers_supported_paths() {
+        for short in [false, true] {
+            let original: &[u8] = if short {
+                include_bytes!("../../../engine/testdata/reading-losses/book-short.xlsb")
+            } else {
+                include_bytes!("../../../engine/testdata/reading-losses/book-clean.xlsb")
+            };
+            for folder in ["worksheets", "elsewhere"] {
+                let mut entries = crate::zip::read(original).unwrap();
+                let target = format!("{folder}/renamed.bin");
+                let sheet = entries.iter_mut().find(|(name, _)| name == "xl/worksheets/sheet1.bin").unwrap();
+                sheet.0 = format!("xl/{target}");
+                let rels = &mut entries.iter_mut().find(|(name, _)| name == "xl/_rels/workbook.bin.rels").unwrap().1;
+                *rels = String::from_utf8(rels.clone()).unwrap().replace("worksheets/sheet1.bin", &target).into_bytes();
+                let types = &mut entries.iter_mut().find(|(name, _)| name == "[Content_Types].xml").unwrap().1;
+                *types = String::from_utf8(types.clone())
+                    .unwrap()
+                    .replace("/xl/worksheets/sheet1.bin", &format!("/xl/{target}"))
+                    .replace(
+                        "</Types>",
+                        "<Override PartName=\"/xl/embeddings/object1.bin\" ContentType=\"application/octet-stream\"/></Types>",
+                    )
+                    .into_bytes();
+                // An opaque unused part can have these bytes without being an XLSB record stream.
+                entries.push(("xl/embeddings/object1.bin".into(), vec![0x81, 0x01, 0x80]));
+                let bytes = crate::zip::write(&entries).unwrap();
+                let result = crate::sheets::read(&bytes, "a", None, &Default::default());
+                if folder != "worksheets" {
+                    // calamine 0.38 refuses this path before reading cells; no attributes can slip by.
+                    let error = result.unwrap_err().to_string();
+                    assert!(error.contains("Cannot detect file format"), "{error}");
+                    let direct = calamine::open_workbook_from_rs::<calamine::Xlsb<_>, _>(std::io::Cursor::new(bytes.as_slice()));
+                    let error = direct.err().unwrap().to_string();
+                    assert!(error.contains("BoundSheet8:dt"), "{error}");
+                } else if short {
+                    assert!(result.unwrap_err().to_string().contains("unsupported XLSB short-cell records"));
+                } else {
+                    let (ds, report) = result.unwrap();
+                    assert_eq!(
+                        ds.fields,
+                        [crate::Field::new("id", crate::FieldType::Integer), crate::Field::new("note", crate::FieldType::Text)]
+                    );
+                    assert_eq!(ds.features.len(), 1);
+                    assert_eq!(ds.features[0].attrs, [crate::Value::Int(7), crate::Value::Null]);
+                    assert_eq!(ds.features[0].geometry, Some(crate::Geometry::Point(rustgis_geom::Coord::new(1.0, 2.0))));
+                    assert!(report.messages.is_empty());
+                }
+            }
+        }
+    }
 
     /// MS-XLSB 2.1.4 ignores the last size byte's high bit; both encodings retain the workbook.
     #[test]
