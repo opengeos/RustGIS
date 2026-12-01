@@ -1074,6 +1074,25 @@ fn with_both_places_inside_taken_a_name_that_fits_goes_to_more_places_inside() {
     }
 }
 
+/// The class's position and offset move each place further inside as they move the first.
+#[test]
+fn the_places_further_inside_move_with_the_classs_position_and_offset() {
+    let v = view();
+    let plain = every_place(&mut roomy(wide(), true).0, &v);
+    for (placement, offset) in [(LabelPlacement::Auto, [9.0, -6.0]), (LabelPlacement::Above, [0.0, 0.0])] {
+        let (mut m, id) = roomy(wide(), true);
+        let class = &mut m.layer_mut(id).unwrap().labels.default;
+        (class.placement, class.offset) = (placement, offset);
+        let moved = every_place(&mut m, &v);
+        assert_eq!(moved.len(), plain.len(), "{placement:?}: {moved:?}");
+        let by = (moved[0].0 - plain[0].0, moved[0].1 - plain[0].1);
+        assert!(by.1 < -5.0, "{placement:?}: {by:?}");
+        for (&a, &b) in plain.iter().zip(&moved) {
+            assert!(near((a.0 + by.0, a.1 + by.1), b), "{placement:?}: {a:?} {b:?} {by:?}");
+        }
+    }
+}
+
 #[test]
 fn off_a_name_that_fits_has_one_place() {
     assert_eq!(every_place(&mut roomy(wide(), false).0, &view()).len(), 1);
