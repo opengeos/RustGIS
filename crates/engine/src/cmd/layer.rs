@@ -2618,8 +2618,11 @@ fn link_choice(path: &str, tables: &[String]) -> Option<Value> {
             rustgis_data::progress::check().ok()?;
             let src = rustgis_data::source::open_path(Path::new(path), table).ok()?;
             // One table read in place links them all, so those after it aren't opened.
-            // A Parquet file with no geometry column is a table, always read whole (#3539).
-            if src.info().format != rustgis_data::source::parquet::TABLE_FORMAT && streams_by_count(src.info().count) {
+            // A Parquet file with no geometry column is a table, always read whole: nothing to ask (#3539).
+            if src.info().format == rustgis_data::source::parquet::TABLE_FORMAT {
+                return None;
+            }
+            if streams_by_count(src.info().count) {
                 linked = true;
                 break;
             }
@@ -9395,5 +9398,25 @@ mod geodatabase_tests {
         for path in ["a.geojson", "A.SHP"] {
             assert!(super::asks_link(path) && super::link_choice(path, &[]).is_some(), "{path:?}");
         }
+    }
+
+    /// A Parquet file with no geometry column is a table, always read whole (#3539): Add Data asks
+    /// nothing about it, however many rows it has, as an answer of Link would go unheard.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn link_choice_asks_nothing_about_a_parquet_table() {
+        use rustgis_data::{Dataset, Feature, Field, FieldType, GeometryType, Value};
+        let mut ds = Dataset::new("t", GeometryType::None, vec![Field::new("n", FieldType::Integer)]);
+        let rows = rustgis_map::source::STREAM_ABOVE + 1;
+        ds.features = (1..=rows).map(|id| Feature { id, geometry: None, attrs: vec![Value::Int(id as i64)] }).collect();
+        let dir = std::env::temp_dir().join(format!("rustgis-link-parquet-table-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("t.parquet");
+        std::fs::write(&path, rustgis_data::source::parquet::write(&ds).unwrap()).unwrap();
+        let path = path.to_str().unwrap();
+        // The tables as Add Data's listing gives them: the file's one layer.
+        let tables = ["t".to_string()];
+        assert!(super::asks_link(path) && super::link_choice(path, &tables).is_none(), "{:?}", super::link_choice(path, &tables));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
