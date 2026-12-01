@@ -138,7 +138,7 @@ pub(super) type PatchSize = (f32, f32);
 pub(super) fn swatch_line((x, y, w, h): (f32, f32, f32, f32), (across, tall): PatchSize) -> [(f32, f32); 3] {
     let (x, w) = swatch_across(x, w, across);
     let cy = y + h / 2.0;
-    // A third of the box's height either way, as the default box's (9 of a row's 15) always was.
+    // A third of the patch's height either way: 3 points at the default 9, the 3 a row of 15 always had.
     let bend = tall / 3.0;
     [(x, cy + bend), (x + w * 0.4, cy - bend), (x + w, cy + bend / 2.0)]
 }
