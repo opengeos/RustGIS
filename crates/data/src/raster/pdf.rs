@@ -169,8 +169,8 @@ struct Group {
     /// The groups it is nested in, in `/Order`, the outermost first: drawn on with it, as content
     /// nested in theirs shows only when they are on.
     ancestors: Vec<ObjectIdentifier>,
-    /// Whether the groups it is nested in are all on as the PDF opens.
-    under_on: bool,
+    /// Those of `ancestors` on as the PDF opens.
+    on_ancestors: Vec<ObjectIdentifier>,
 }
 
 /// A group named in [`groups`]: its id, its full name, whether that was cut, and its ancestors.
@@ -214,11 +214,11 @@ fn groups(pdf: &Pdf) -> (Vec<Group>, usize) {
             name = format!("{first} ({n})");
         }
         next.insert(first, n);
-        groups.push(Group { id, name, on: false, ancestors, under_on: true });
+        groups.push(Group { id, name, on: false, ancestors, on_ancestors: Vec::new() });
     }
     let own = |id: &ObjectIdentifier| !off.contains(id) && (base || on.contains(id));
     for g in &mut groups {
-        (g.on, g.under_on) = (own(&g.id), g.ancestors.iter().all(own));
+        (g.on, g.on_ancestors) = (own(&g.id), g.ancestors.iter().copied().filter(own).collect());
     }
     (groups, cut)
 }
@@ -380,16 +380,25 @@ fn layers_limited(bytes: PdfData, page: Option<&str>, place: bool, max: usize, o
     };
     let none = draw_with(&[])?;
     // A nested group is drawn with the groups it is in on, and kept where it changes their drawing.
-    // Their drawing is drawn again for each group rather than kept, so at most three drawings of
-    // the page are held at once beside the layers: the one with no group on, the group's, theirs.
+    // Theirs is kept while the next group (a sibling, listed next to it) is in the same ones: one
+    // drawing of them at a time, drawn once for each run of siblings.
+    let mut under: Option<(Vec<ObjectIdentifier>, Pixmap)> = None;
     for g in picked {
+        if !g.ancestors.is_empty() && under.as_ref().is_none_or(|(chain, _)| *chain != g.ancestors) {
+            under = Some((g.ancestors.clone(), draw_with(&g.ancestors)?));
+        }
+        let base = under.as_ref().filter(|(chain, _)| !g.ancestors.is_empty() && *chain == g.ancestors).map_or(&none, |(_, b)| b);
         let on: Vec<ObjectIdentifier> = g.ancestors.iter().copied().chain([g.id]).collect();
-        let base = if g.ancestors.is_empty() { None } else { Some(draw_with(&g.ancestors)?) };
-        let layer = rgba(&draw_with(&on)?, Some(base.as_ref().unwrap_or(&none)), &g.name)?;
-        drop(base);
+        let layer = rgba(&draw_with(&on)?, Some(base), &g.name)?;
         // Shown as a reader shows it: when on, and the groups it is listed under are too, or it
-        // draws something outside their content (`/Order` only lists, the content nests).
-        let visible = g.on && (g.under_on || draw_with(&[g.id])?.data_as_u8_slice() != none.data_as_u8_slice());
+        // changes the page drawn with those of them that are on (`/Order` only lists; what hides
+        // content is the group whose content it is drawn in).
+        let visible = g.on
+            && (g.on_ancestors.len() == g.ancestors.len() || {
+                let with: Vec<ObjectIdentifier> = g.on_ancestors.iter().copied().chain([g.id]).collect();
+                let without = if g.on_ancestors.is_empty() { None } else { Some(draw_with(&g.on_ancestors)?) };
+                draw_with(&with)?.data_as_u8_slice() != without.as_ref().unwrap_or(&none).data_as_u8_slice()
+            });
         add(&mut out, &g.name, visible, layer);
     }
     if only.is_none_or(str::is_empty) {
@@ -1074,6 +1083,13 @@ mod tests {
         let all = read_layers(layered(SQUARES, "<< /Order [5 0 R [6 0 R]] /OFF [5 0 R] >>").into(), None, true).unwrap();
         let shown: Vec<(&str, bool)> = all.layers.iter().take(2).map(|l| (l.name.as_str(), l.visible)).collect();
         assert_eq!(shown, [("Relevo / Água", true), ("Relevo", false)]);
+        // Three deep, the outermost off: Quadro's content is in Água's, which is on and drawn outside
+        // Relevo's, so a reader shows both.
+        let three = "/OC /a BDC 0 1 0 rg 20 0 10 10 re f EMC \
+                     /OC /b BDC 0 0 1 rg 40 0 10 10 re f /OC /c BDC 1 1 0 rg 60 0 10 10 re f EMC EMC";
+        let all = read_layers(layered(three, "<< /Order [5 0 R [6 0 R [7 0 R]]] /OFF [5 0 R] >>").into(), None, true).unwrap();
+        let shown: Vec<(&str, bool)> = all.layers.iter().take(3).map(|l| (l.name.as_str(), l.visible)).collect();
+        assert_eq!(shown, [("Relevo / Água / Quadro", true), ("Relevo / Água", true), ("Relevo", false)]);
     }
 
     #[test]
