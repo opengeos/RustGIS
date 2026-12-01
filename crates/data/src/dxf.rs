@@ -428,7 +428,7 @@ struct PathLoss {
     missing_y: u64,
     invalid_z: u64,
     short_rings: u64,
-    missing_faces: u64,
+    unreadable_faces: u64,
     unreadable_z: u64,
 }
 
@@ -439,7 +439,7 @@ impl PathLoss {
         self.missing_y = self.missing_y.saturating_add(other.missing_y);
         self.invalid_z = self.invalid_z.saturating_add(other.invalid_z);
         self.short_rings = self.short_rings.saturating_add(other.short_rings);
-        self.missing_faces = self.missing_faces.saturating_add(other.missing_faces);
+        self.unreadable_faces = self.unreadable_faces.saturating_add(other.unreadable_faces);
         self.unreadable_z = self.unreadable_z.saturating_add(other.unreadable_z);
     }
 }
@@ -1048,8 +1048,8 @@ fn polyface(vertices: &[Record], loss: &mut PathLoss) -> Option<Shape> {
                     None => missing = true,
                 }
             }
-            if missing {
-                loss.missing_faces += 1;
+            if missing || ring.len() < 3 {
+                loss.unreadable_faces += 1;
                 continue;
             }
             if ring.len() >= 3 {
@@ -1738,9 +1738,10 @@ fn emit(
             continue;
         };
         if from.invalid_placement {
-            return Err(DataError::Format(
-                "a placed block has an unreadable supplied coordinate; correct its base or insertion point before importing".into(),
-            ));
+            return Err(DataError::Format(format!(
+                "cannot place block {:?}: its placement path has an unreadable supplied coordinate; correct the block base or insertion point before importing",
+                from.block.unwrap_or("unknown")
+            )));
         }
         let attrs = vec![
             Value::Text(layer.to_string()),
@@ -1948,9 +1949,9 @@ pub fn read(file_name: &str, bytes: &[u8], opts: &Options) -> Result<Vec<(Datase
         use crate::loss::LossCode::{DroppedGeometry, DroppedOverLimit, DroppedRing};
         for (count, single, plural, reason, code) in [
             (
-                recovered.missing_faces,
-                "polyface face with a missing vertex was",
-                "polyface faces with missing vertices were",
+                recovered.unreadable_faces,
+                "polyface face with missing or too few vertices was",
+                "polyface faces with missing or too few vertices were",
                 "left out",
                 DroppedRing,
             ),
@@ -2205,7 +2206,7 @@ mod tests {
     /// A missing face reference must not turn a four-vertex face into a different triangle.
     #[test]
     fn loss_coverage_polyface_missing_vertex() {
-        for bad in [false, true] {
+        for (third, fourth, bad) in [("3", "0", false), ("0", "0", true), ("3", "99", true)] {
             let bytes = dxf(&[
                 (0, "SECTION"),
                 (2, "ENTITIES"),
@@ -2232,8 +2233,8 @@ mod tests {
                 (70, "128"),
                 (71, "1"),
                 (72, "2"),
-                (73, "3"),
-                (74, if bad { "99" } else { "0" }),
+                (73, third),
+                (74, fourth),
                 (0, "SEQEND"),
                 (0, "ENDSEC"),
                 (0, "EOF"),
@@ -2244,7 +2245,7 @@ mod tests {
             let notes: Vec<_> = layers[0].1.messages.iter().filter(|n| n.loss == Some(crate::loss::LossCode::DroppedRing)).collect();
             assert_eq!(notes.len(), usize::from(bad));
             if bad {
-                assert_eq!(notes[0].text, "1 polyface face with a missing vertex was left out");
+                assert_eq!(notes[0].text, "1 polyface face with missing or too few vertices was left out");
             }
         }
     }
@@ -2451,7 +2452,7 @@ mod tests {
                 assert_eq!(unreadable[0].text, "1 unreadable supplied Z value could not be kept");
                 assert_eq!(
                     rings[0].text,
-                    "1 polyface face with a missing vertex was left out; 1 short HATCH boundary ring was left out of polygons"
+                    "1 polyface face with missing or too few vertices was left out; 1 short HATCH boundary ring was left out of polygons"
                 );
             }
         }
@@ -2552,7 +2553,8 @@ mod tests {
             );
             let bytes = text.split_whitespace().collect::<Vec<_>>().join("\n") + "\n";
             let opts = Options { crs: Some(Crs::LonLat), ..Options::default() };
-            assert!(read("a.dxf", bytes.as_bytes(), &opts).unwrap_err().to_string().contains("unreadable supplied coordinate"));
+            let error = read("a.dxf", bytes.as_bytes(), &opts).unwrap_err().to_string();
+            assert!(error.contains("unreadable supplied coordinate") && error.contains("block \"b\""), "{error}");
             assert!(layers("a.dxf", bytes.as_bytes()).is_ok());
             assert!(read("a.dxf", bytes.as_bytes(), &Options { blocks: false, ..opts }).is_ok());
             assert!(read("a.dxf", bytes.as_bytes(), &Options { layer: Some("safe"), ..opts }).is_ok());
