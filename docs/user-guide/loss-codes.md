@@ -50,11 +50,11 @@ A date-time was written to a date field, which keeps only the day, so the time o
 
 ### `dropped.column` { #dropped.column }
 
-A column was left out because its type cannot be held, or because only one geometry column is read.
+A column was left out because its type cannot be held, its name repeats an earlier column's, or only one geometry column is read.
 
-**Where you see it:** reading FileGDB, GeoPackage, FlatGeobuf or GeoParquet data, or a SQL Server geodatabase table.
+**Where you see it:** reading FileGDB, GeoPackage, FlatGeobuf, GeoParquet or feature-service PBF data, or a SQL Server geodatabase table.
 
-**What to do:** Keep the source file. Convert unsupported columns to supported types or use a reader that supports them. Export additional geometry columns as separate layers before importing them.
+**What to do:** Keep the source file. Convert unsupported columns to supported types or use a reader that supports them. Give repeated columns distinct names. Export additional geometry columns as separate layers before importing them.
 
 ### `dropped.copyright` { #dropped.copyright }
 

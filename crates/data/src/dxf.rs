@@ -227,6 +227,9 @@ fn records(text: &str) -> Result<(Vec<Record<'_>>, Option<String>)> {
             let said = format!("line {}: '{}' isn't a DXF group code: the drawing is read up to it", line - 1, crate::io::cut(code, 40));
             return Ok((out, Some(said)));
         };
+        if code == 999 {
+            continue; // DXF comments do not interrupt coordinate groups or record boundaries.
+        }
         if code == 0 {
             let kind = value.trim();
             if kind == "EOF" {
@@ -384,7 +387,7 @@ impl Shape {
 struct Insert {
     block: String,
     /// Insertion point, scale, rotation (degrees) and extrusion, in the insert's object coordinates.
-    at: P3,
+    at: Option<P3>,
     scale: P3,
     rotation: f64,
     extrusion: P3,
@@ -895,7 +898,7 @@ fn entity(kind: &'static str, g: &G, vertices: &[Record], loss: &mut PathLoss) -
         },
         "INSERT" => Shape::Insert(Insert {
             block: g.s(2)?.trim().to_string(),
-            at: placement_point(g, loss)?,
+            at: placement_point(g, loss),
             scale: [g.f(41).unwrap_or(1.0), g.f(42).unwrap_or(1.0), g.f(43).unwrap_or(1.0)],
             rotation: g.f(50).unwrap_or(0.0),
             extrusion: g.extrusion(),
@@ -911,7 +914,7 @@ fn entity(kind: &'static str, g: &G, vertices: &[Record], loss: &mut PathLoss) -
             let (fallback, fallback_text) = dimension(g, loss);
             Shape::Insert(Insert {
                 block: g.s(2).map(str::trim).unwrap_or("").to_string(),
-                at: [0.0; 3],
+                at: Some([0.0; 3]),
                 scale: [1.0; 3],
                 rotation: 0.0,
                 extrusion: [0.0, 0.0, 1.0],
@@ -1002,6 +1005,7 @@ fn measure(v: f64) -> String {
 fn polyface(vertices: &[Record], loss: &mut PathLoss) -> Option<Shape> {
     let mut pos: Vec<P3> = Vec::new();
     let mut faces: Vec<Vec<P3>> = Vec::new();
+    let mut unreadable_z = Vec::new();
     for (index, v) in vertices.iter().take(MAX_VERTICES).enumerate() {
         if index % 1024 == 0 {
             crate::progress::check().ok()?;
@@ -1009,20 +1013,24 @@ fn polyface(vertices: &[Record], loss: &mut PathLoss) -> Option<Shape> {
         let g = G { p: &v.groups };
         let flags = g.i(70).unwrap_or(0);
         if flags & 64 != 0 {
-            loss.unreadable_z += g.p.iter().filter(|(c, v)| *c == 30 && num(v).is_none()).count() as u64;
             pos.push(g.pt(10)?);
+            unreadable_z.push(g.s(30).is_some() && g.f(30).is_none());
         } else if flags & 128 != 0 {
             let mut ring = Vec::new();
             let mut missing = false;
+            let mut referenced = Vec::new();
             for c in [71, 72, 73, 74] {
                 if g.s(c).is_some() && g.i(c).is_none() {
                     missing = true;
                     continue;
                 }
                 let Some(i) = g.i(c).filter(|i| *i != 0) else { continue };
-                let point = usize::try_from(i.unsigned_abs()).ok().and_then(|i| pos.get(i.checked_sub(1)?));
-                match point {
-                    Some(p) => ring.push(*p),
+                let index = usize::try_from(i.unsigned_abs()).ok().and_then(|i| i.checked_sub(1));
+                match index.and_then(|i| pos.get(i).map(|p| (i, p))) {
+                    Some((index, p)) => {
+                        ring.push(*p);
+                        referenced.push(index);
+                    }
                     None => missing = true,
                 }
             }
@@ -1031,6 +1039,14 @@ fn polyface(vertices: &[Record], loss: &mut PathLoss) -> Option<Shape> {
                 continue;
             }
             if ring.len() >= 3 {
+                for index in referenced {
+                    if let Some(bad) = unreadable_z.get_mut(index)
+                        && *bad
+                    {
+                        loss.unreadable_z += 1;
+                        *bad = false;
+                    }
+                }
                 let mut r = ring;
                 if let Some(f) = r.first().copied() {
                     r.push(f);
@@ -1386,6 +1402,8 @@ struct Inherit<'a> {
     block: Option<&'a str>,
     /// An unreadable base/insertion coordinate on the path; ignored for unselected or undrawn content.
     invalid_placement: bool,
+    /// A supplied unreadable INSERT XY; count selected children rather than drawing at the origin.
+    rejected: bool,
     paper: bool,
 }
 
@@ -1593,7 +1611,7 @@ fn emit(
             for r in 0..rows {
                 for c in 0..cols {
                     let local = Xf::ocs(ins.extrusion)
-                        .then(&Xf::translate(ins.at))
+                        .then(&Xf::translate(ins.at.unwrap_or([0.0; 3])))
                         .then(&Xf::rotate_z(ins.rotation))
                         .then(&Xf::translate([c as f64 * ins.col_space, r as f64 * ins.row_space, 0.0]))
                         .then(&Xf::scale(ins.scale))
@@ -1605,8 +1623,11 @@ fn emit(
                         linetype: linetype().or(from.linetype),
                         block: Some(ins.block.as_str()),
                         invalid_placement: from.invalid_placement || *invalid_placement || (e.kind == "INSERT" && e.loss.unreadable_z > 0),
+                        rejected: from.rejected || ins.at.is_none(),
                         paper: from.paper || e.paper,
                     };
+                    // INSERT's own bad Z is carried by the placement flag, then refused only
+                    // when a selected child uses it; charging e.loss again would duplicate it.
                     let lost = stack.last().and_then(|k| d.block_lost.get(k));
                     emit(d, inner, lost, &xf.then(&local), inner_from, depth + 1, stack, opts, out)?;
                     if out.capped || out.overworked || out.vertex_capped {
@@ -1623,6 +1644,10 @@ fn emit(
         if let Some(want) = opts.layer
             && !layer.eq_ignore_ascii_case(want)
         {
+            continue;
+        }
+        if from.rejected {
+            out.bad += 1;
             continue;
         }
         // Every coordinate placed is charged before it is built: a large polyline in a block
@@ -1771,7 +1796,16 @@ pub fn read(file_name: &str, bytes: &[u8], opts: &Options) -> Result<Vec<(Datase
         unread: BTreeMap::new(),
         bad: 0,
     };
-    let none = Inherit { layer: None, layer_key: None, color: None, linetype: None, block: None, invalid_placement: false, paper: false };
+    let none = Inherit {
+        layer: None,
+        layer_key: None,
+        color: None,
+        linetype: None,
+        block: None,
+        invalid_placement: false,
+        rejected: false,
+        paper: false,
+    };
     emit(&d, &d.entities, Some(&d.lost), &Xf::ID, none, 0, &mut Vec::new(), opts, &mut out)?;
 
     let mut report = ReadReport::default();
@@ -2197,6 +2231,99 @@ mod tests {
             assert_eq!(notes.len(), usize::from(bad));
             if bad {
                 assert_eq!(notes[0].text, "1 polyface face with a missing vertex was left out");
+            }
+        }
+    }
+
+    /// Group 999 never separates coordinate axes or hides the supplied LEADER/MLINE height.
+    #[test]
+    fn leader_and_mline_ignore_comments_between_axes() {
+        for (kind, x, y, z) in [("LEADER", 10, 20, 30), ("MLINE", 11, 21, 31)] {
+            for height in ["5", "bad"] {
+                let text = format!(
+                    "0 SECTION 2 ENTITIES 0 {kind} {x} 0 999 between {y} 0 999 height {z} {height}
+                     {x} 1 999 between {y} 1 999 height {z} {height} 0 ENDSEC 0 EOF"
+                );
+                let bytes = text.split_whitespace().collect::<Vec<_>>().join("\n") + "\n";
+                let got = read("a.dxf", bytes.as_bytes(), &Options { crs: Some(Crs::LonLat), ..Options::default() }).unwrap();
+                assert_eq!(got[0].0.features[0].geometry, Some(Geometry::Line(vec![vec![Coord::new(0.0, 0.0), Coord::new(1.0, 1.0)]])));
+                assert_eq!(got[0].0.value(0, 8), &Value::Float(if height == "bad" { 0.0 } else { 5.0 }));
+                let notes = &got[0].1.messages;
+                assert_eq!(notes.len(), usize::from(height == "bad"));
+                if height == "bad" {
+                    assert_eq!(notes[0].loss, Some(crate::loss::LossCode::DroppedUnreadableZ));
+                    assert_eq!(notes[0].text, "2 unreadable supplied Z values could not be kept");
+                }
+            }
+        }
+    }
+
+    /// Rejected placements keep their selected child-layer context through nesting and arrays.
+    #[test]
+    fn rejected_inserts_count_selected_children() {
+        for bad in [false, true] {
+            for layer in ["roads", "water", "safe"] {
+                let x = if bad { "bad" } else { "10" };
+                let text = format!(
+                    "0 SECTION 2 BLOCKS
+                     0 BLOCK 2 child 0 POINT 8 roads 10 1 20 2 0 POINT 8 water 10 3 20 4 0 ENDBLK
+                     0 BLOCK 2 parent 0 INSERT 2 child 0 ENDBLK 0 ENDSEC
+                     0 SECTION 2 ENTITIES 0 POINT 8 roads 10 9 20 9 0 POINT 8 water 10 9 20 9 0 POINT 8 safe 10 9 20 9
+                     0 INSERT 2 parent 10 {x} 20 0 70 2 44 5 0 ENDSEC 0 EOF"
+                );
+                let bytes = text.split_whitespace().collect::<Vec<_>>().join("\n") + "\n";
+                let got =
+                    read("a.dxf", bytes.as_bytes(), &Options { layer: Some(layer), crs: Some(Crs::LonLat), ..Options::default() }).unwrap();
+                assert_eq!(got.len(), 1);
+                let (ds, report) = &got[0];
+                let affected = layer != "safe";
+                assert_eq!(ds.features.len(), if !bad && affected { 3 } else { 1 });
+                assert_eq!(report.skipped, if bad && affected { 2 } else { 0 });
+                assert_eq!(report.messages.len(), usize::from(bad && affected));
+                if bad && affected {
+                    assert_eq!(report.messages[0].loss, Some(crate::loss::LossCode::DroppedFeature));
+                    assert!(report.messages[0].text.starts_with("2 entities couldn't be read or placed"));
+                }
+                assert_eq!(ds.features[0].geometry, Some(Geometry::Point(Coord::new(9.0, 9.0))));
+                if !bad && affected {
+                    let (x, y) = if layer == "roads" { (11.0, 2.0) } else { (13.0, 4.0) };
+                    assert_eq!(ds.features[1].geometry, Some(Geometry::Point(Coord::new(x, y))));
+                    assert_eq!(ds.features[2].geometry, Some(Geometry::Point(Coord::new(x + 5.0, y))));
+                }
+            }
+        }
+    }
+
+    /// An unreadable polyface height counts once, only when a retained face references its vertex.
+    #[test]
+    fn polyface_height_counts_only_referenced_vertices() {
+        for height in ["0", "bad"] {
+            for mode in ["unused", "dropped", "used"] {
+                let extra = match mode {
+                    "dropped" => "0 VERTEX 70 128 71 1 72 4 73 99",
+                    "used" => "0 VERTEX 70 128 71 1 72 2 73 4 0 VERTEX 70 128 71 1 72 3 73 4",
+                    _ => "",
+                };
+                let text = format!(
+                    "0 SECTION 2 ENTITIES 0 POLYLINE 70 64
+                     0 VERTEX 70 64 10 0 20 0 0 VERTEX 70 64 10 1 20 0 0 VERTEX 70 64 10 0 20 1
+                     0 VERTEX 70 64 10 1 20 1 30 {height} 0 VERTEX 70 128 71 1 72 2 73 3 {extra}
+                     0 SEQEND 0 ENDSEC 0 EOF"
+                );
+                let bytes = text.split_whitespace().collect::<Vec<_>>().join("\n") + "\n";
+                let got = read("a.dxf", bytes.as_bytes(), &Options { crs: Some(Crs::LonLat), ..Options::default() }).unwrap();
+                let Some(Geometry::Polygon(polys)) = &got[0].0.features[0].geometry else { panic!("polygon") };
+                assert_eq!(polys.iter().map(Vec::len).sum::<usize>(), if mode == "used" { 3 } else { 1 });
+                let notes: Vec<_> =
+                    got[0].1.messages.iter().filter(|n| n.loss == Some(crate::loss::LossCode::DroppedUnreadableZ)).collect();
+                assert_eq!(notes.len(), usize::from(height == "bad" && mode == "used"));
+                if !notes.is_empty() {
+                    assert_eq!(notes[0].text, "1 unreadable supplied Z value could not be kept");
+                }
+                assert_eq!(
+                    got[0].1.messages.iter().filter(|n| n.loss == Some(crate::loss::LossCode::DroppedRing)).count(),
+                    usize::from(mode == "dropped")
+                );
             }
         }
     }

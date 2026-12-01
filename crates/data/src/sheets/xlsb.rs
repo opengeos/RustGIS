@@ -16,9 +16,11 @@ pub(super) fn check(entries: &[(String, Vec<u8>)]) -> Result<()> {
     }
     for (name, data) in entries {
         crate::progress::check()?;
-        if !name.get(..14).is_some_and(|prefix| prefix.replace('\\', "/").eq_ignore_ascii_case("xl/worksheets/"))
-            || !data.starts_with(&[0x81, 0x01])
-        {
+        let path = name.replace('\\', "/").to_ascii_lowercase();
+        // Relationship metadata lives beside worksheet streams but is XML, not cell records.
+        let relationship =
+            path.rsplit_once('/').is_some_and(|(dir, leaf)| dir.rsplit('/').next() == Some("_rels") && leaf.ends_with(".rels"));
+        if !path.starts_with("xl/worksheets/") || relationship {
             continue;
         }
         check_sheet(data).map_err(|e| match e {
@@ -74,6 +76,33 @@ fn check_sheet(mut data: &[u8]) -> Result<()> {
 mod tests {
     use super::*;
 
+    /// Record framing, rather than one byte spelling, decides which worksheet data is refused.
+    #[test]
+    fn worksheet_headers_do_not_bypass_short_cell_checks() {
+        for short in [false, true] {
+            let original: &[u8] = if short {
+                include_bytes!("../../../engine/testdata/reading-losses/book-short.xlsb")
+            } else {
+                include_bytes!("../../../engine/testdata/reading-losses/book-clean.xlsb")
+            };
+            for prefix in [[0x81, 0x01], [0x81, 0x81], [0x93, 0x01]] {
+                let mut entries = crate::zip::read(original).unwrap();
+                let sheet = &mut entries.iter_mut().find(|(name, _)| name == "xl/worksheets/sheet1.bin").unwrap().1;
+                sheet.get_mut(..2).unwrap().copy_from_slice(&prefix);
+                let bytes = crate::zip::write(&entries).unwrap();
+                let result = crate::sheets::read(&bytes, "a", None, &Default::default());
+                if short {
+                    assert!(result.unwrap_err().to_string().contains("unsupported XLSB short-cell records"), "{prefix:?}");
+                } else {
+                    let (ds, report) = result.unwrap();
+                    assert_eq!(ds.fields.len(), 2);
+                    assert_eq!(ds.features[0].attrs, [crate::Value::Int(7), crate::Value::Null]);
+                    assert!(report.messages.is_empty());
+                }
+            }
+        }
+    }
+
     /// Unrelated binary parts are not worksheets; renamed supported sheets still get checked.
     #[test]
     fn worksheet_guard_matches_the_readers_supported_paths() {
@@ -83,7 +112,7 @@ mod tests {
             } else {
                 include_bytes!("../../../engine/testdata/reading-losses/book-clean.xlsb")
             };
-            for folder in ["worksheets", "elsewhere"] {
+            for folder in ["worksheets", "worksheets/nested", "elsewhere"] {
                 let mut entries = crate::zip::read(original).unwrap();
                 let target = format!("{folder}/renamed.bin");
                 let sheet = entries.iter_mut().find(|(name, _)| name == "xl/worksheets/sheet1.bin").unwrap();
@@ -101,9 +130,13 @@ mod tests {
                     .into_bytes();
                 // An opaque unused part can have these bytes without being an XLSB record stream.
                 entries.push(("xl/embeddings/object1.bin".into(), vec![0x81, 0x01, 0x80]));
+                entries.push((
+                    format!("xl/{folder}/_rels/renamed.bin.rels"),
+                    br#"<?xml version="1.0"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/hyperlink" Target="https://example.com/" TargetMode="External"/></Relationships>"#.to_vec(),
+                ));
                 let bytes = crate::zip::write(&entries).unwrap();
                 let result = crate::sheets::read(&bytes, "a", None, &Default::default());
-                if folder != "worksheets" {
+                if folder == "elsewhere" {
                     // calamine 0.38 refuses this path before reading cells; no attributes can slip by.
                     let error = result.unwrap_err().to_string();
                     assert!(error.contains("Cannot detect file format"), "{error}");
