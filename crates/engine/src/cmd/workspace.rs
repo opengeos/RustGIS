@@ -714,10 +714,11 @@ pub fn diagnostics(s: &Session) -> Value {
 }
 
 fn infographic(s: &mut Session, p: &Value) -> CmdResult {
-    // A layer's id reads as its name (#3509); a name the map lacks still gives no cards.
-    let only = match p.get("layer") {
-        Some(Value::Number(_)) => super::given_layer(s.map(), p, "layer").transpose()?.map(|l| l.name.clone()),
-        _ => ps(p, "layer").map(str::to_string),
+    // A layer's id, or its id as text, reads as its name (#3509); a name the map lacks still
+    // gives no cards.
+    let only = match (super::given_layer(s.map(), p, "layer"), ps(p, "layer")) {
+        (Some(Err(_)), Some(name)) => Some(name.to_string()),
+        (found, _) => found.transpose()?.map(|l| l.name.clone()),
     };
     Ok(infographic_of(s, only.as_deref()))
 }

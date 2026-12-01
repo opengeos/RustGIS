@@ -78,3 +78,15 @@ fn an_unknown_id_is_said_as_such() {
         assert!(error.contains("no layer with id 9999"), "{command}: {error}");
     }
 }
+
+#[test]
+fn an_infographic_takes_its_layer_by_id_or_id_as_text() {
+    let (mut s, _) = with_dem();
+    let id = countries(&s, 0);
+    let named = s.run("info.infographic", &json!({"layer": "Countries"})).unwrap();
+    assert_eq!(named["layers"].as_array().map(Vec::len), Some(1), "{named}");
+    assert_eq!(s.run("info.infographic", &json!({"layer": id})).unwrap(), named);
+    assert_eq!(s.run("info.infographic", &json!({"layer": id.to_string()})).unwrap(), named);
+    // A name the map lacks still gives no cards.
+    assert_eq!(s.run("info.infographic", &json!({"layer": "Nowhere"})).unwrap()["layers"], json!([]));
+}
