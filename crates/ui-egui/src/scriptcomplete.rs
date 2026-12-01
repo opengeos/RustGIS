@@ -1508,6 +1508,11 @@ pub fn close(ui: &Ui, box_id: Id) {
 /// dropped, not acted on: its word could be elsewhere now.
 pub fn keys(ui: &Ui, box_id: Id, script: &str) -> Option<(Offer, String)> {
     let mut state = load(ui, box_id);
+    // The short help's More and Less, before Ctrl+Space, which would take the key.
+    if !state.list.is_open() && state.hint.tip.toggle_keys(ui, box_id) {
+        store(ui, box_id, state);
+        return None;
+    }
     if state.asked.keys(ui, box_id, script) {
         state.list.reopen();
         store(ui, box_id, state);
@@ -3139,6 +3144,28 @@ mod tests {
         h.run();
         type_in(&mut h, "\nmap.goToXY {");
         assert!(button(&h, "More"), "short");
+    }
+
+    /// Ctrl+Shift+Space does what More and Less do, from the keyboard (#3535); Ctrl+Space still
+    /// asks for the list.
+    #[test]
+    fn ctrl_shift_space_shows_the_whole_help_and_the_short_one() {
+        use egui::accesskit::Role;
+        use egui_kittest::kittest::Queryable;
+        let mut h = pane();
+        let help = super::help(&h.state().session, "map.goToXY").unwrap();
+        type_in(&mut h, "map.goToXY {");
+        for whole in [true, false] {
+            h.key_press_modifiers(egui::Modifiers::CTRL | egui::Modifiers::SHIFT, egui::Key::Space);
+            h.run();
+            assert_eq!(h.query_by_label(&help.label).is_some(), whole);
+            assert!(button(&h, if whole { "Less" } else { "More" }), "no list in its place");
+            assert!(h.get_by_role(Role::MultilineTextInput).is_focused());
+        }
+        assert_eq!(h.state().workflow.script, "map.goToXY {", "nothing typed");
+        h.key_press_modifiers(egui::Modifiers::CTRL, egui::Key::Space);
+        h.run();
+        assert!(h.query_by_label(&help.label).is_none() && !button(&h, "Less"), "Ctrl+Space alone leaves it short");
     }
 
     /// A command with no parameters has nothing to leave out: its help whole, with no button.

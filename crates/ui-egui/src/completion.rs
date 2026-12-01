@@ -250,8 +250,8 @@ impl Press {
 /// box stays in view; else by the cursor's line, which it doesn't cover, and anchored sideways at
 /// where that starts, so it doesn't slide with each key typed. Escape closes it until the cursor
 /// leaves what it was about (its key, `K`). Help with a short form, with no room beside the
-/// panel, shows that one, with More under it for the whole help and Less to go back, until the
-/// cursor leaves what it was about.
+/// panel, shows that one, with More under it for the whole help and Less to go back (or
+/// Ctrl+Shift+Space for either), until the cursor leaves what it was about.
 #[derive(Clone)]
 pub(crate) struct Tip<K> {
     /// What it shows the help about: what Escape acts on.
@@ -288,6 +288,23 @@ impl<K: Clone + PartialEq> Tip<K> {
             let pressed = i.pointer.any_pressed() && i.pointer.interact_pos().is_some_and(|p| rect.contains(p));
             (i.focused && (self.press.0 || pressed)).then_some(at)
         })
+    }
+
+    /// Before the box (its id `id`) sees the keys, with More or Less shown and the box focused:
+    /// Ctrl+Shift+Space does what that button does. Whether it did. Read before Ctrl+Space
+    /// (`Asked::keys`), which takes the key with Shift down too.
+    pub fn toggle_keys(&mut self, ui: &Ui, id: Id) -> bool {
+        let shortcut = Modifiers::CTRL | Modifiers::SHIFT;
+        if self.button.is_none() || !ui.memory(|m| m.has_focus(id)) || !ui.input_mut(|i| i.consume_key(shortcut, Key::Space)) {
+            return false;
+        }
+        self.toggle();
+        true
+    }
+
+    /// The whole help shown, or the short one again.
+    fn toggle(&mut self) {
+        self.expanded = if self.expanded == self.shown { None } else { self.shown.clone() };
     }
 
     /// Nothing shown: where it goes and its button start over.
@@ -385,7 +402,7 @@ impl<K: Clone + PartialEq> Tip<K> {
         let mut pressed = false;
         let footer = short.then_some(|ui: &mut Ui| {
             let label = if whole { tl!("Less") } else { tl!("More") };
-            pressed = ui.button(label).clicked();
+            pressed = ui.button(label).on_hover_text(tl!("Ctrl+Shift+Space")).clicked();
         });
         let (rect, drawn) = footed(ui, id, corner, room, |ui| draw(ui, width, whole), footer);
         match at.filter(|_| short) {
@@ -399,10 +416,7 @@ impl<K: Clone + PartialEq> Tip<K> {
                 self.press = Press::default();
             }
         }
-        if pressed {
-            self.expanded = (!whole).then(|| k.clone());
-            ui.ctx().request_repaint();
-        }
+
         // Placed by a guess or by other help's size: over the line, its bottom edge would sit
         // off the line until something repaints, so place it again by what it holds now.
         if drawn != size {
@@ -410,6 +424,10 @@ impl<K: Clone + PartialEq> Tip<K> {
         }
         self.shown = Some(k);
         self.size = Some(drawn);
+        if pressed {
+            self.toggle();
+            ui.ctx().request_repaint();
+        }
     }
 }
 
