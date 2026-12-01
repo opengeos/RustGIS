@@ -2312,10 +2312,10 @@ impl MaskCache {
 }
 
 /// [`clip`] on `threads` threads (by the number of items in each step, and the memory each
-/// takes, when `None`): the masks are unioned, and each input feature clipped, on their own
+/// takes, when `None`): the masks are checked, those that aren't valid unioned, and each input feature clipped, on their own
 /// (#1252), in batches of [`CLIP_BATCH`] features a thread, and the rows come back in input
 /// order, as on one thread. A thread's work in progress takes about twice the largest mask's
-/// coordinates while the masks are unioned, then twice the largest input feature's, a list of
+/// coordinates while the masks are unioned (and what checking one takes), then twice the largest input feature's, a list of
 /// the masks (or the index's references to them), and the larger of the largest mask and the
 /// largest size of the masks one feature meets, together (found for each batch first, standing
 /// for their union); as many threads run as fit, at that much work each, in half the scratch
@@ -2340,20 +2340,22 @@ fn clip_on(inp: &dyn Inputs, p: &Json, threads: Option<usize>, cache_bytes: Opti
         rows.iter().filter_map(|&r| ds.features.get(r)?.geometry.as_ref()).map(coord_bytes).max().unwrap_or(0)
     };
     let largest_mask = largest(clip_ds, &mask_rows);
-    // Each mask is a union: Cancel is looked at, and progress counted, before each. A thread
-    // holds a mask's polygons and their union.
+    // Each mask is checked, and unioned unless it is valid: Cancel is looked at, and progress counted,
+    // before each. A thread holds a mask's polygons and their union, and for one small enough to be
+    // checked, a copy in the plane and about 100 bytes a coordinate ([`KEEP_WHOLE_COORDS`]).
+    let checked = largest_mask.min(KEEP_WHOLE_COORDS * std::mem::size_of::<Coord>()).saturating_mul(8);
     crate::control::begin(mask_rows.len());
     let made = crate::parallel::try_map_on(
         &mask_rows,
-        threads_for(mask_rows.len(), largest_mask.saturating_mul(2)),
+        threads_for(mask_rows.len(), largest_mask.saturating_mul(2).saturating_add(checked)),
         || (),
         |_, _, &r| {
             let Some(m) = clip_ds.features.get(r).and_then(|f| f.geometry.as_ref()).and_then(polygon_of) else {
                 return Ok::<_, String>(ClipMask::NoPolygon);
             };
             let ext = merc_extent(&m);
-            // A valid mask's edges stay exactly where they are, so it meets its neighbours along those
-            // they share: a union would round each mask to a grid of its own. Any other is unioned,
+            // A valid mask's edges stay exactly where they are, so masks that share one leave no gap along
+            // it: a union would round each to a grid of its own. Any other is unioned,
             // even one polygon: collapsed rings have no filled area. Keep the original bounds too:
             // rounding an edge must not hide a line the boolean overlay clips to it.
             let valid = geo::CoordsIter::coords_count(&m) <= KEEP_WHOLE_COORDS
