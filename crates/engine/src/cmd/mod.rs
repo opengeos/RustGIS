@@ -624,6 +624,17 @@ pub(crate) fn given_layer<'a>(map: &'a rustgis_map::Map, p: &Value, key: &str) -
         _ => return None,
     })
 }
+/// The name of the layer `p[key]` gives, for a command that looks a layer up by name: an id, or
+/// an id as text, reads as that layer's name (#3509); other text is passed on as given.
+pub(crate) fn given_layer_name<'a>(map: &'a rustgis_map::Map, p: &'a Value, key: &str) -> Result<Option<&'a str>, String> {
+    match p.get(key) {
+        Some(Value::String(s)) if map.layer_by_name(s).is_none() => {
+            Ok(Some(s.parse::<u32>().ok().and_then(|id| map.layer(id)).map_or(s.as_str(), |l| l.name.as_str())))
+        }
+        Some(Value::String(s)) => Ok(Some(s)),
+        _ => given_layer(map, p, key).transpose().map(|l| l.map(|l| l.name.as_str())),
+    }
+}
 /// Only scalar choices a pure owner transition can model without running a handler.
 #[derive(Clone, Copy)]
 pub(crate) struct Selection {
