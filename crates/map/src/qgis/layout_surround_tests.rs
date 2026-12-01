@@ -254,7 +254,7 @@ fn a_scale_bar_in_other_units_prints_rustgis_abbreviation() {
     let mut report = Report::default();
     read(&layout(PAGE, &(map("{m}", 10.0, 0, "") + &styled)), &mut report);
     assert!(said(&report, "scale bars' text bold, italic, underlined, buffered or shadowed, drawn plain (1)"), "{:?}", report.notes);
-    assert!(said(&report, "scale bars' heights, line widths,"), "{:?}", report.notes);
+    assert!(said(&report, "scale bars' heights, line widths, spacing,"), "{:?}", report.notes);
 }
 
 /// A map overview is an extent indicator of its map's frame, in its outline's colour and width;
@@ -583,7 +583,7 @@ fn a_bar_line_width_is_read_in_its_unit() {
             &layout(PAGE, &(map("{m}", 10.0, 0, "") + &bar("{m}", r#"style="Line Ticks Up" segmentSizeMode="1""#, children))),
             &mut report,
         );
-        said(&report, "scale bars' heights, line widths,")
+        said(&report, "scale bars' heights, line widths, spacing,")
     };
     assert!(said_width(&line("0.3", "Point")));
     assert!(!said_width(&line("0.3", "MM")));
@@ -593,4 +593,18 @@ fn a_bar_line_width_is_read_in_its_unit() {
     assert!(!said_width(&line(&(0.3 / 25.4).to_string(), "Inch")));
     assert!(!said_width(&line("0.3", "mm")));
     assert!(!said_width(&line("0.3", "")));
+}
+
+/// A bar's spacing (between its labels and its bar, inside its box) other than QGIS's default is
+/// said; the default isn't.
+#[test]
+fn a_bars_spacing_of_its_own_is_said() {
+    let spaced = |attrs: &str| {
+        let mut report = Report::default();
+        read(&layout(PAGE, &(map("{m}", 10.0, 0, "") + &bar("{m}", attrs, BAR_COLOURS))), &mut report);
+        said(&report, "scale bars' heights, line widths, spacing,")
+    };
+    assert!(!spaced(r#"style="Single Box" segmentSizeMode="1" labelBarSpace="3" boxContentSpace="1""#));
+    assert!(spaced(r#"style="Single Box" segmentSizeMode="1" labelBarSpace="6""#));
+    assert!(spaced(r#"style="Single Box" segmentSizeMode="1" boxContentSpace="2.5""#));
 }

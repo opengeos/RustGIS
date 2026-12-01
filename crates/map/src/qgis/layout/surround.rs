@@ -354,8 +354,8 @@ pub(super) fn scale_bar_item(
     // most widths (1); RustGIS picks its own to fill the bar's box, said for every bar.
     counts.bar_values += 1;
     // Its labels over the middle of their division (1), its bar in the middle or right of its box,
-    // its height and its lines' width other than RustGIS's (3 mm, 0.3 mm): drawn as RustGIS draws
-    // a bar.
+    // its height, its lines' width and its spacing other than RustGIS's (3 mm, 0.3 mm): drawn as
+    // RustGIS draws a bar.
     // A width in millimetres, points, pixels (at 96 dpi) or inches; in map units it can't be
     // compared, and is said.
     let width = match symbol_number(item, "lineSymbol", "line_width") {
@@ -374,6 +374,9 @@ pub(super) fn scale_bar_item(
         num(item, "labelHorizontalPlacement").is_some_and(|p| p != 0.0)
             || num(item, "alignment").is_some_and(|a| a != 0.0)
             || num(item, "height").is_some_and(|h| (h - 3.0).abs() > 1e-9)
+            // The room between its labels and its bar (3 mm) and inside its box (1 mm).
+            || num(item, "labelBarSpace").is_some_and(|v| (v - 3.0).abs() > 1e-9)
+            || num(item, "boxContentSpace").is_some_and(|v| (v - 1.0).abs() > 1e-9)
             || width.is_some_and(|w| w.is_nan() || (w - 0.3).abs() > 1e-9),
     );
     let mut kind = ElementKind::scale_bar(0);

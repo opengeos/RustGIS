@@ -1390,7 +1390,7 @@ impl Tally {
             (self.bar_values, "scale bars' division values, chosen anew to fit their box"),
             (
                 self.bar_layout,
-                "scale bars' heights, line widths, alignment in their box or labels over their divisions' middles, as RustGIS draws them",
+                "scale bars' heights, line widths, spacing, alignment in their box or labels over their divisions' middles, as RustGIS draws them",
             ),
             (self.bar_text_sizes, "scale bars' text sizes outside 4 to 100 pt, drawn at the nearest"),
             (self.map_backgrounds, "map items' background colours, drawn as the map's own"),
