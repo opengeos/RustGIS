@@ -761,3 +761,52 @@ fn a_frame_with_few_obstacles_asks_nothing_of_the_system() {
     render(&mut m, &v).unwrap();
     assert_eq!(OBSTACLE_ASKED.with(std::cell::Cell::get), 0);
 }
+
+/// The bands of a tilted view share one list of obstacles: bands that overlap, a point within the
+/// margin of two of them, make it once, and what the frame may hold is for all of them.
+#[test]
+fn a_tilted_views_bands_share_their_obstacles_and_their_limit() {
+    let v = view();
+    let mut shown = view();
+    shown.camera.pitch = 30.0;
+    let mut m = Map::new("Map");
+    let places: Vec<_> = (0..10).map(|i| (at(&v, (100.0 + 40.0 * i as f32, 300.0)), None)).collect();
+    let id = points(&mut m, "hospitals", &places);
+    let l = m.layer_mut(id).unwrap();
+    // Blended, its markers lie on the ground: its obstacles come from the bands.
+    (l.labels.obstacle_weight, l.blend) = (5, rustgis_map::effects::Blend::Multiply);
+    let two_bands = |m: &mut Map| {
+        let mut out = Gathered::default();
+        for _ in 0..2 {
+            render_frame(m, &v, false, Backend::Cpu, Labels::Tilted(&shown, &mut out), false, &mut None, &Env::default()).unwrap();
+        }
+        out.obstacles.len()
+    };
+    let one = {
+        let mut out = Gathered::default();
+        render_frame(&mut m, &v, false, Backend::Cpu, Labels::Tilted(&shown, &mut out), false, &mut None, &Env::default()).unwrap();
+        out.obstacles.len()
+    };
+    assert!(one >= 5, "{one}");
+    assert_eq!(two_bands(&mut m), one, "the same points in two bands are made once");
+    OBSTACLE_LIMIT.with(|l| l.set(Some(4)));
+    let limited = two_bands(&mut m);
+    OBSTACLE_LIMIT.with(|l| l.set(None));
+    assert!(limited <= 4, "{limited}");
+}
+
+/// A ground marker shown near the camera counts as no more than the limit, as on the flat map.
+#[test]
+fn a_ground_obstacle_shown_larger_counts_no_more_than_the_limit() {
+    let mut shown = view();
+    shown.camera.pitch = 45.0;
+    let low = shown.camera.to_map(400.0, 500.0, shown.width, shown.height);
+    let mut m = Map::new("Map");
+    let id = obstacle(&mut m, rustgis_geom::merc_to_lonlat(low), 5);
+    let l = m.layer_mut(id).unwrap();
+    l.renderer = rustgis_map::Renderer::Single(rustgis_map::Symbol { size: 50.0, ..l.symbol(0) });
+    l.blend = rustgis_map::effects::Blend::Multiply;
+    let all = held(&gathered(&mut m, &view(), shown));
+    assert_eq!(all.len(), 1, "{all:?}");
+    assert!(all[0].r <= MAX_OBSTACLE_REACH + 0.01, "{}", all[0].r);
+}

@@ -2818,6 +2818,9 @@ struct Gathered {
     /// A tilted view's standing-up markers, where they stand in that view already: not moved by
     /// it again, nor lifted onto its ground, as `obstacles` are.
     raised: Vec<Obstacle>,
+    /// Where each layer's `obstacles` are in the view, as its bands add to them (a tilted view's
+    /// bands overlap, and share what the frame may hold).
+    merges: std::collections::HashMap<u32, ObstacleMerge>,
 }
 
 impl From<Vec<Candidate>> for Gathered {
@@ -3728,7 +3731,7 @@ fn gpu_turned(
 /// text and where they land, to a few points. Extruded
 /// features' labels go up onto their roofs, and on terrain every label onto the ground's relief.
 fn place_tilted_labels(map: &Map, view: &View, gathered: impl Into<Gathered>, ground: Option<&terrain::Ground>) -> Placement {
-    let Gathered { mut candidates, mut obstacles, raised } = gathered.into();
+    let Gathered { mut candidates, mut obstacles, raised, merges: _ } = gathered.into();
     let mut seen = std::collections::HashSet::new();
     let mut seen_tile = std::collections::HashSet::new();
     let mut seen_repeat = std::collections::HashSet::new();
@@ -7636,11 +7639,15 @@ fn render_frame(
         for c in fixed.chain(label_candidates) {
             out.candidates.extend(tilt_candidate(c, &at));
         }
-        // Markers on the ground, as large as their band is shown (those standing up are the view's).
-        out.obstacles.extend(label_obstacles.into_iter().filter_map(|o| {
-            let (x, y) = at(o.x, o.y)?;
-            Some(Obstacle { x, y, r: shown_reach(&at, (o.x, o.y), o.r), ..o })
-        }));
+        // Markers on the ground, as large as their band is shown (those standing up are the view's),
+        // merged with the other bands' by the point of the view, within what the frame may hold.
+        let held = out.obstacles.len() + label_obstacles.len();
+        let limit = if held < obstacle_check_from() { usize::MAX } else { *obstacle_room.get_or_insert_with(obstacle_limit) };
+        for o in std::mem::take(&mut label_obstacles) {
+            let Some((x, y)) = at(o.x, o.y) else { continue };
+            let o = Obstacle { x, y, r: shown_reach(&at, (o.x, o.y), o.r), ..o };
+            out.merges.entry(o.owner.0).or_default().add(&mut out.obstacles, o, limit);
+        }
         label_candidates = Vec::new();
         label_obstacles = Vec::new();
         fixed_labels = Vec::new();
@@ -9534,7 +9541,7 @@ const MAX_OBSTACLE_REACH: f32 = 32.0;
 /// grown to cover them. Where they are of more than one feature, no feature's label is exempt from
 /// it by its owner; a label over its own point is exempt where it is within [`SAME_PLACE`] of it,
 /// which the centre of the point of the screen is for each of its points.
-#[derive(Default)]
+#[derive(Clone, Debug, Default)]
 struct ObstacleMerge(std::collections::HashMap<(i32, i32), (usize, bool)>);
 
 impl ObstacleMerge {
