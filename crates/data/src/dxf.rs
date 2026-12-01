@@ -1017,6 +1017,7 @@ fn measure(v: f64) -> String {
 
 /// A polyface mesh's faces as polygons (its VERTEX records: positions, then faces by index).
 fn polyface(vertices: &[Record], loss: &mut PathLoss) -> Option<Shape> {
+    loss.capped += vertices.len().saturating_sub(MAX_VERTICES) as u64;
     let mut pos: Vec<P3> = Vec::new();
     let mut faces: Vec<Vec<P3>> = Vec::new();
     let mut unreadable_z = Vec::new();
@@ -1052,24 +1053,22 @@ fn polyface(vertices: &[Record], loss: &mut PathLoss) -> Option<Shape> {
                 loss.unreadable_faces += 1;
                 continue;
             }
-            if ring.len() >= 3 {
-                for index in referenced {
-                    if let Some(bad) = unreadable_z.get_mut(index)
-                        && *bad
-                    {
-                        loss.unreadable_z += 1;
-                        *bad = false;
-                    }
+            for index in referenced {
+                if let Some(bad) = unreadable_z.get_mut(index)
+                    && *bad
+                {
+                    loss.unreadable_z += 1;
+                    *bad = false;
                 }
-                let mut r = ring;
-                if let Some(f) = r.first().copied() {
-                    r.push(f);
-                }
-                faces.push(r);
             }
+            let mut r = ring;
+            if let Some(f) = r.first().copied() {
+                r.push(f);
+            }
+            faces.push(r);
         }
     }
-    (!faces.is_empty()).then_some(Shape::Rings { rings: faces, constant_z: false })
+    (!faces.is_empty() || loss.capped > 0).then_some(Shape::Rings { rings: faces, constant_z: false })
 }
 
 /// A cursor over a record's groups, read in order (HATCH boundary paths).
@@ -1432,6 +1431,8 @@ struct Out {
     /// Sparse recovery metadata, indexed before CRS filtering in each geometry layer.
     losses: [Vec<(usize, PathLoss)>; 3],
     capped: bool,
+    /// Capped records of selected polyfaces which yielded no geometry.
+    discarded_cap: u64,
     cut: usize,
     /// Entity placements visited so far ([`MAX_STEPS`]), and whether the budget ran out.
     steps: usize,
@@ -1734,6 +1735,7 @@ fn emit(
             Shape::Insert(_) => continue,
         };
         let Some(geometry) = geometry else {
+            out.discarded_cap = out.discarded_cap.saturating_add(loss.capped);
             out.cut += 1;
             continue;
         };
@@ -1799,6 +1801,7 @@ pub fn read(file_name: &str, bytes: &[u8], opts: &Options) -> Result<Vec<(Datase
         varying_z: Default::default(),
         losses: Default::default(),
         capped: false,
+        discarded_cap: 0,
         cut: 0,
         steps: 0,
         overworked: false,
@@ -1899,7 +1902,7 @@ pub fn read(file_name: &str, bytes: &[u8], opts: &Options) -> Result<Vec<(Datase
     };
     let mut layers: Vec<(Dataset, ReadReport)> = Vec::new();
     let mut varying_count = 0usize;
-    let mut recovered = PathLoss::default();
+    let mut recovered = PathLoss { capped: out.discarded_cap, ..PathLoss::default() };
     for ((mut ds, flags), losses) in [out.points, out.lines, out.polygons].into_iter().zip(out.varying_z).zip(out.losses) {
         if ds.features.is_empty() {
             continue;
@@ -1957,8 +1960,8 @@ pub fn read(file_name: &str, bytes: &[u8], opts: &Options) -> Result<Vec<(Datase
             ),
             (
                 recovered.capped,
-                "polyline path coordinate was",
-                "polyline path coordinates were",
+                "DXF vertex record or generated coordinate was",
+                "DXF vertex records or generated coordinates were",
                 "left out at the per-entity vertex limit",
                 DroppedOverLimit,
             ),
@@ -2172,7 +2175,10 @@ mod tests {
         assert_eq!(layers[0].1.skipped, 0);
         assert_eq!(
             layers[0].1.messages.texts().collect::<Vec<_>>(),
-            [format!("{} polyline path coordinates were left out at the per-entity vertex limit", (vertices - kept_segments) * 36,)]
+            [format!(
+                "{} DXF vertex records or generated coordinates were left out at the per-entity vertex limit",
+                (vertices - kept_segments) * 36,
+            )]
         );
     }
 
@@ -2200,6 +2206,38 @@ mod tests {
                 assert_eq!(layers[0].1.messages[0].loss, Some(crate::loss::LossCode::DroppedGeometry));
                 assert_eq!(layers[0].1.skipped, 0);
             }
+        }
+    }
+
+    /// A generated boundary fixture exercises the real cap without keeping a large asset.
+    #[test]
+    fn polyface_vertex_record_cap_is_counted() {
+        let opts = Options { crs: Some(Crs::LonLat), ..Options::default() };
+        for (over, retained_face) in [(false, true), (true, true), (true, false)] {
+            let mut text = String::from("0\nSECTION\n2\nENTITIES\n0\nPOINT\n10\n3\n20\n3\n0\nPOLYLINE\n70\n64\n");
+            text.push_str("0\nVERTEX\n70\n64\n10\n0\n20\n0\n0\nVERTEX\n70\n64\n10\n1\n20\n0\n0\nVERTEX\n70\n64\n10\n0\n20\n1\n");
+            let face = "0\nVERTEX\n70\n128\n71\n1\n72\n2\n73\n3\n";
+            if retained_face {
+                text.push_str(face);
+            }
+            for _ in 3 + usize::from(retained_face)..MAX_VERTICES {
+                text.push_str("0\nVERTEX\n70\n64\n10\n0\n20\n0\n");
+            }
+            if over {
+                text.push_str(if retained_face { "0\nVERTEX\n70\n64\n10\n0\n20\n0\n" } else { face });
+            }
+            text.push_str("0\nSEQEND\n0\nENDSEC\n0\nEOF\n");
+            let layers = read("a.dxf", text.as_bytes(), &opts).unwrap();
+            let notices: Vec<_> = layers
+                .iter()
+                .flat_map(|(_, r)| r.messages.iter())
+                .filter(|n| n.loss == Some(crate::loss::LossCode::DroppedOverLimit))
+                .collect();
+            assert_eq!(notices.len(), usize::from(over));
+            if over {
+                assert!(notices[0].text.starts_with("1 ") && notices[0].text.contains("per-entity vertex limit"));
+            }
+            assert_eq!(layers.iter().map(|(d, _)| d.features.len()).sum::<usize>(), 1 + usize::from(retained_face));
         }
     }
 
@@ -2777,9 +2815,9 @@ mod tests {
                     assert_eq!(
                         layers[0].1.messages.texts().collect::<Vec<_>>(),
                         [format!(
-                            "{} polyline path {} left out at the per-entity vertex limit",
+                            "{} DXF vertex {} left out at the per-entity vertex limit",
                             total - held,
-                            if total - held == 1 { "coordinate was" } else { "coordinates were" }
+                            if total - held == 1 { "record or generated coordinate was" } else { "records or generated coordinates were" }
                         )]
                     );
                     assert_eq!(layers[0].1.skipped, 0);

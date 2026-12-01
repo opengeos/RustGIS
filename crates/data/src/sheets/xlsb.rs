@@ -2,7 +2,7 @@
 //! Record framing follows [MS-XLSB] §2.1.4 (not the undocumented short-cell payloads):
 //! <https://learn.microsoft.com/en-us/openspecs/office_file_formats/ms-xlsb/7bf1de78-9cda-4002-8411-086f79cd4b60>.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use crate::{DataError, Result};
 
@@ -16,8 +16,16 @@ pub(super) fn check(entries: &[(String, Vec<u8>)]) -> Result<()> {
         return Ok(());
     }
     let mut parts = HashMap::new();
+    // Duplicate exact names change the unique-name ordering used by calamine's ZIP cache.
+    // Refuse that ambiguity rather than check a different payload from the reader.
+    let mut exact_names = HashSet::new();
     for (name, data) in entries {
         crate::progress::check()?;
+        if !exact_names.insert(name.as_str()) {
+            return Err(DataError::Unsupported(format!(
+                "repeated XLSB package part {name:?}; save a copy of the workbook as XLSX and open that copy"
+            )));
+        }
         parts.insert(part_name(name), (name.as_str(), data.as_slice()));
     }
     let Some((_, mut workbook)) = parts.get("xl/workbook.bin").copied() else { return Ok(()) };
@@ -264,6 +272,33 @@ mod tests {
                     assert_eq!(ds.features[0].geometry, Some(crate::Geometry::Point(rustgis_geom::Coord::new(1.0, 2.0))));
                     assert!(report.messages.is_empty());
                 }
+            }
+        }
+    }
+
+    /// Ordinary case aliases follow the reader; repeated exact names must not reorder that lookup.
+    #[test]
+    fn binary_aliases_and_duplicate_names_cannot_bypass_preflight() {
+        let clean = crate::zip::read(include_bytes!("../../../engine/testdata/reading-losses/book-clean.xlsb")).unwrap();
+        let short = crate::zip::read(include_bytes!("../../../engine/testdata/reading-losses/book-short.xlsb")).unwrap();
+        let clean_sheet = &clean.iter().find(|(name, _)| name == "xl/worksheets/sheet1.bin").unwrap().1;
+        let short_sheet = &short.iter().find(|(name, _)| name == "xl/worksheets/sheet1.bin").unwrap().1;
+        for (alias_short, duplicate) in [(false, false), (true, false), (true, true)] {
+            let mut entries = short.clone();
+            entries.push(("XL/Worksheets/Sheet1.bin".into(), if alias_short { short_sheet.clone() } else { clean_sheet.clone() }));
+            if duplicate {
+                entries.push(("xl/worksheets/sheet1.bin".into(), clean_sheet.clone()));
+            }
+            let bytes = crate::zip::write(&entries).unwrap();
+            let result = crate::sheets::read(&bytes, "a", None, &Default::default());
+            if duplicate {
+                assert!(result.unwrap_err().to_string().contains("repeated XLSB package part"));
+            } else if alias_short {
+                assert!(result.unwrap_err().to_string().contains("unsupported XLSB short-cell records"));
+            } else {
+                let (ds, report) = result.unwrap();
+                assert_eq!(ds.features[0].attrs, [crate::Value::Int(7), crate::Value::Null]);
+                assert!(report.messages.is_empty());
             }
         }
     }
