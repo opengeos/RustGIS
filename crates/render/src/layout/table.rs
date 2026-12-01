@@ -71,32 +71,46 @@ impl TableCut {
 /// The tables of `layout` drawn at `dpi` whose boxes don't hold the rows and columns they are
 /// asked to show (#3416), or whose sort field is gone (#3409). A hidden table, one with none of
 /// its box on the page and one drawn as a placeholder (no frame, map or layer, or a series page
-/// that can't be read) show nothing to count.
+/// that can't be read) show nothing to count. Each table's layer has its definition query read
+/// over it, once a call, besides the read that draws it: what an export or a report pays to say
+/// them (#3478).
 pub fn tables_cut(layout: &Layout, maps: &[Map], dpi: f64) -> Vec<TableCut> {
+    layout.elements.iter().filter_map(|e| cut_of(layout, e, maps, dpi)).collect()
+}
+
+/// [`tables_cut`] of the element `id` alone, reading no other table's layer: what a change to one
+/// table says.
+pub fn table_cut(layout: &Layout, id: u32, maps: &[Map], dpi: f64) -> Option<TableCut> {
+    cut_of(layout, layout.element(id)?, maps, dpi)
+}
+
+/// What [`tables_cut`] says of the element `e` of `layout`; none when it isn't a table or has
+/// nothing to say.
+fn cut_of(layout: &Layout, e: &rustgis_map::layout::Element, maps: &[Map], dpi: f64) -> Option<TableCut> {
+    if !e.visible || !on_page(layout, e) {
+        return None;
+    }
+    let ElementKind::Table { frame, layer, rows, fields, text_size, header, sort, descending, selected_only, .. } = &e.kind else {
+        return None;
+    };
     let k = page_geometry(layout, dpi).2;
     let ppp = (k / PT_PER_MM) as f32;
-    let cut = layout.elements.iter().filter(|e| e.visible && on_page(layout, e)).filter_map(|e| {
-        let ElementKind::Table { frame, layer, rows, fields, text_size, header, sort, descending, selected_only, .. } = &e.kind else {
-            return None;
-        };
-        let (map, env) = frame_page_env(layout, maps, *frame).ok()??;
-        let shown = map.layer_by_name(layer)?;
-        let ds = &shown.dataset;
-        // At least a pixel each way, as the page draws it.
-        let r = Rect::from_xywh((e.x * k) as f32, (e.y * k) as f32, ((e.w * k) as f32).max(1.0), ((e.h * k) as f32).max(1.0))?;
-        let listed = TableRows { sort: sort.as_deref(), descending: *descending, selected_only: *selected_only };
-        let look = TableLook { rows: *rows, fields, text_size: *text_size, header: *header, listed };
-        let listable = table_listing(shown, listed, &env).count();
-        let fit = table_fit(r, look, ds.fields.len(), listable, ppp);
-        let asked = asked_columns(look, ds.fields.len());
-        let shown_rows = (fit.rows, (*rows).min(listable));
-        let shown_cols = (fit.cols.min(asked), asked);
-        // Spelled as stored, as the rows are ordered.
-        let lost_sort = sort.as_ref().filter(|name| ds.fields.iter().all(|f| f.name != **name)).cloned();
-        let table = TableCut { id: e.id, name: e.name.clone(), layout: None, rows: shown_rows, cols: shown_cols, lost_sort };
-        (table.is_cut() || table.lost_sort.is_some()).then_some(table)
-    });
-    cut.collect()
+    let (map, env) = frame_page_env(layout, maps, *frame).ok()??;
+    let shown = map.layer_by_name(layer)?;
+    let ds = &shown.dataset;
+    // At least a pixel each way, as the page draws it.
+    let r = Rect::from_xywh((e.x * k) as f32, (e.y * k) as f32, ((e.w * k) as f32).max(1.0), ((e.h * k) as f32).max(1.0))?;
+    let listed = TableRows { sort: sort.as_deref(), descending: *descending, selected_only: *selected_only };
+    let look = TableLook { rows: *rows, fields, text_size: *text_size, header: *header, listed };
+    let listable = table_listing(shown, listed, &env).count();
+    let fit = table_fit(r, look, ds.fields.len(), listable, ppp);
+    let asked = asked_columns(look, ds.fields.len());
+    let shown_rows = (fit.rows, (*rows).min(listable));
+    let shown_cols = (fit.cols.min(asked), asked);
+    // Spelled as stored, as the rows are ordered.
+    let lost_sort = sort.as_ref().filter(|name| ds.fields.iter().all(|f| f.name != **name)).cloned();
+    let table = TableCut { id: e.id, name: e.name.clone(), layout: None, rows: shown_rows, cols: shown_cols, lost_sort };
+    (table.is_cut() || table.lost_sort.is_some()).then_some(table)
 }
 
 /// A table as a notice names it: by name and id, and in a report by its layout.

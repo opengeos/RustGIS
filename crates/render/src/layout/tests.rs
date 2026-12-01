@@ -43,6 +43,11 @@ fn measure_at(rows: &[LegendRow], columns: usize, at: (f64, f32)) -> (f32, f32) 
     measured(rows, at, |m| measure(m, columns))
 }
 
+/// The bars `kind` draws of a layer holding `ds`.
+fn bars_of(kind: &ElementKind, ds: &rustgis_data::Dataset) -> Option<rustgis_map::layout::ChartData> {
+    kind.chart_data_of(&rustgis_map::Layer::new(1, ds.clone()), &Default::default())
+}
+
 /// A chart element of layer "t" on frame 1, with `extra` keys (its field among them).
 fn chart_kind(extra: serde_json::Value) -> ElementKind {
     let mut chart = serde_json::json!({"frame": 1, "layer": "t"});
@@ -120,7 +125,7 @@ fn a_chart_saved_before_draws_to_the_same_pixels() {
         };
         let before = draw(&|c| chart_before(c, r, ds, "n", label, INK, ppp));
         let kind = chart_kind(serde_json::json!({"field": "n", "label": label}));
-        let now = draw(&|c| match kind.chart_data(ds) {
+        let now = draw(&|c| match bars_of(&kind, ds) {
             Some(data) => chart(c, r, &data, &ChartLook::default(), INK, ppp, false),
             None => placeholder(c, r, "Chart", ppp),
         });
@@ -136,7 +141,7 @@ fn a_chart_with_a_negative_value_draws_from_a_zero_line() {
     for n in [3.0, -1.0] {
         ds.push(Some(Geometry::Point(Coord::new(0.0, 0.0))), vec![Value::Float(n)]);
     }
-    let data = chart_kind(serde_json::json!({"field": "n"})).chart_data(&ds).unwrap();
+    let data = bars_of(&chart_kind(serde_json::json!({"field": "n"})), &ds).unwrap();
     let mut c = Canvas::new(200, 120).unwrap();
     let r = Rect::from_xywh(0.0, 0.0, 200.0, 120.0).unwrap();
     chart(&mut c, r, &data, &ChartLook::default(), INK, 1.0, false);
@@ -162,7 +167,7 @@ fn chart_drawn(vals: &[(f64, &str)], extra: serde_json::Value) -> Canvas {
         k.extend(e.clone());
     }
     let kind = chart_kind(keys);
-    let data = kind.chart_data(&ds).unwrap();
+    let data = bars_of(&kind, &ds).unwrap();
     let mut c = Canvas::new(200, 120).unwrap();
     let r = Rect::from_xywh(0.0, 0.0, 200.0, 120.0).unwrap();
     chart(&mut c, r, &data, &kind.chart_look().unwrap(), INK, 1.0, false);
@@ -772,7 +777,7 @@ fn an_ink_colours_legends_colorbars_tables_and_charts() {
         assert_eq!(reddish(&legend), expected, "legend {ink:?}");
         assert_eq!(reddish(&draw(&|c| colorbar(c, r, &grey, &bar(ink), 1.0))), expected, "colorbar {ink:?}");
         // Its bars keep their blue.
-        let data = chart_kind(serde_json::json!({"field": "n", "label": "name"})).chart_data(&ds).unwrap();
+        let data = bars_of(&chart_kind(serde_json::json!({"field": "n", "label": "name"})), &ds).unwrap();
         assert_eq!(reddish(&draw(&|c| chart(c, r, &data, &ChartLook::default(), ink, 1.0, false))), expected, "chart {ink:?}");
     }
     // Two columns 90 px wide, a header and two rows 17 px high: (175, 25) is in the first
@@ -843,6 +848,32 @@ fn a_table_draws_its_fields_at_its_size_headed_or_not() {
     };
     assert_eq!(ends(&draw(&short, &["n"], 8.0, true)).1, 52, "a header and two rows");
     assert_eq!(ends(&draw(&short, &["n"], 8.0, false)).1, 35, "two rows");
+}
+
+/// A change to one table counts it alone, as the whole page's count says it (#3478).
+#[test]
+fn one_tables_cut_is_its_own_of_the_pages() {
+    use rustgis_data::{Dataset, Field, FieldType, Geometry, Value};
+    let mut ds = Dataset::new("t", GeometryType::Point, vec![Field::new("n", FieldType::Integer)]);
+    for n in 0..40 {
+        ds.push(Some(Geometry::Point(Coord::new(0.0, 0.0))), vec![Value::Int(n)]);
+    }
+    let mut map = Map::new("m");
+    map.add_dataset(ds);
+    let mut layout = Layout::new("Page", 120.0, 90.0);
+    let frame = serde_json::json!({"MapFrame": {"map": "m", "center": {"x": 0, "y": 0}, "scale": 2000000}});
+    let frame = layout.add("Frame", (0.0, 0.0, 50.0, 50.0), serde_json::from_value(frame).unwrap());
+    let table = |rows| serde_json::from_value(serde_json::json!({"Table": {"frame": frame, "layer": "t", "rows": rows}})).unwrap();
+    let cut = layout.add("Cut", (60.0, 0.0, 40.0, 11.0), table(30));
+    let also = layout.add("Also", (60.0, 30.0, 40.0, 11.0), table(20));
+    let fits = layout.add("Fits", (60.0, 60.0, 40.0, 30.0), table(1));
+    let maps = [map];
+    let all = tables_cut(&layout, &maps, 96.0);
+    assert_eq!(all.iter().map(|t| t.id).collect::<Vec<_>>(), [cut, also]);
+    assert_eq!(table_cut(&layout, also, &maps, 96.0).as_ref(), all.get(1));
+    for none in [fits, frame, 999] {
+        assert_eq!(table_cut(&layout, none, &maps, 96.0), None, "{none}");
+    }
 }
 
 /// A table sorted, or of the selected features alone, draws those rows in that order, striped by

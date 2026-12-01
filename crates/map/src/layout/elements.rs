@@ -332,7 +332,7 @@ pub enum ElementKind {
         selected_only: bool,
     },
     /// A bar chart of a numeric field of a layer in a frame's map: one bar per feature, or one
-    /// per value of a `group` field ([`ElementKind::chart_data`], #2487).
+    /// per value of a `group` field ([`ElementKind::chart_data_of`], #2487).
     Chart {
         frame: u32,
         layer: String,
@@ -1005,12 +1005,18 @@ impl ElementKind {
             if group.is_some() || *statistic != StatKind::default() || *order != ChartOrder::default() || *bars != CHART_BARS || *other)
     }
 
-    /// The bars a chart draws from `ds`, its layer's features (#2487); `None` for another kind, or
-    /// when its field or group field isn't in `ds`. Ungrouped, a bar per feature with a number in
-    /// its field; grouped, a bar per value of the group field ([`CHART_BLANK`] for none), its
-    /// statistic of the field over that value's features. Ordered, then cut to its limit, the
-    /// bars past it left out or gathered in a last [`CHART_OTHER`] bar, the statistic over their
-    /// features (their sum, ungrouped), whatever the order.
+    /// [`ElementKind::chart_data_of`]'s bars of every row of `ds`, without colours, for tests.
+    #[cfg(test)]
+    pub(super) fn chart_data(&self, ds: &rustgis_data::Dataset) -> Option<ChartData> {
+        self.chart_data_with(ds, None, None)
+    }
+
+    /// The bars a chart draws of `layer`'s features (#2487); `None` for another kind, or when its field
+    /// or group field isn't in `layer`. Ungrouped, a bar per feature with a number in its field;
+    /// grouped, a bar per value of the group field ([`CHART_BLANK`] for none), its statistic of the
+    /// field over that value's features. Ordered, then cut to its limit, the bars past it left out or
+    /// gathered in a last [`CHART_OTHER`] bar, the statistic over their features (their sum,
+    /// ungrouped), whatever the order.
     ///
     /// It holds a value and an index per feature with a number (16 bytes) ungrouped. Grouped, it
     /// holds a 48-byte tally and an index per value, with the value's name once: at most the
@@ -1023,20 +1029,13 @@ impl ElementKind {
     /// It looks at Cancel every few thousand features, and a cancelled read is no data. Ordering
     /// the bars once they are read is one step, without a look.
     ///
-    /// It reads every row of `ds` and no colours ([`ChartData::colors`] stays empty): a layer's
-    /// chart is [`ElementKind::chart_data_of`], which keeps to the definition query and reads the
-    /// colours of a chart coloured by classes.
-    pub fn chart_data(&self, ds: &rustgis_data::Dataset) -> Option<ChartData> {
-        self.chart_data_with(ds, None, None)
-    }
-
-    /// [`ElementKind::chart_data`] of the features of `layer` its definition query keeps in `env`
-    /// (#3478), the frame's scale and the series page, as the map frame draws them; the query's answer
-    /// is held while they are read, a byte a feature, and reading it is one step, without a look at
-    /// Cancel. A chart coloured by classes reads each feature's colour as the frame draws it
-    /// ([`crate::Layer::styler_with`]), by the feature's own geometry, the layer's where it has none
-    /// ([`crate::symbology::Symbol::shown_colour`]). A feature its symbol draws nothing of, in a hidden
-    /// class, has none. The layer's transparency isn't read: a bar is drawn whole.
+    /// The features are those its definition query keeps in `env` (#3478), the frame's scale and the
+    /// series page, as the map frame draws them; the query's answer is held while they are read, a
+    /// byte a feature, and reading it is one step, without a look at Cancel. A chart coloured by
+    /// classes reads each feature's colour as the frame draws it ([`crate::Layer::styler_with`]), by
+    /// the feature's own geometry, the layer's where it has none
+    /// ([`crate::symbology::Symbol::shown_colour`]). A feature its symbol draws nothing of, in a
+    /// hidden class, has none. The layer's transparency isn't read: a bar is drawn whole.
     pub fn chart_data_of(&self, layer: &crate::Layer, env: &rustgis_data::query::Env) -> Option<ChartData> {
         let ds = &layer.dataset;
         let kept = layer.query_rows_with(ds, env);
@@ -1052,13 +1051,13 @@ impl ElementKind {
         self.chart_data_with(ds, kept, Some(&colour))
     }
 
-    /// [`ElementKind::chart_data`] of the rows `kept` marks (all of them without it), each bar coloured
-    /// by `colour` (a feature row's colour, none for a feature drawn with nothing) when given: a bar
-    /// per feature its row's, a grouped bar the colour all the features its statistic reads share (a
-    /// count's every feature, another's those with a number), those drawn with nothing aside. A bar
-    /// without one keeps the chart's. Grouped, it holds a colour (5 bytes) per value besides, and reads
-    /// no more colours of a value once its features have two; each colour read is the feature's symbol,
-    /// as drawing the map reads it.
+    /// [`ElementKind::chart_data_of`] of the rows `kept` marks of `ds` (all of them without it), each
+    /// bar coloured by `colour` (a feature row's colour, none for a feature drawn with nothing) when
+    /// given: a bar per feature its row's, a grouped bar the colour all the features its statistic
+    /// reads share (a count's every feature, another's those with a number), those drawn with nothing
+    /// aside. A bar without one keeps the chart's. Grouped, it holds a colour (5 bytes) per value
+    /// besides, and reads no more colours of a value once its features have two; each colour read is
+    /// the feature's symbol, as drawing the map reads it.
     ///
     /// Stacked ([`ElementKind::chart_stack`]), the colours go to the values of the stack field
     /// instead: each one takes the colour all its features on the bars shown share, else its
