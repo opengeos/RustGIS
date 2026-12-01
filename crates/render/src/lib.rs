@@ -4217,6 +4217,7 @@ fn upright_obstacles(map: &Map, view: &View, markers: &[UprightMarker]) -> Vec<O
             continue;
         }
         let Some((x, y, k, _)) = m.place(&view.camera, view.width, view.height) else { continue };
+        // (A marker standing up has no marks: `stands_up` leaves out a layer with strokes.)
         let Some(reach) = marker_obstacle_reach(&m.symbol, &[], k as f32 * view.pixels_per_point as f32) else { continue };
         let o = Obstacle { owner: m.owner, x: x as f32, y: y as f32, r: reach * k as f32, weight };
         merges.entry(m.owner.0).or_default().add(&mut out, o, usize::MAX);
@@ -6307,14 +6308,16 @@ fn render_frame(
             // Its points as obstacles for labels (#3526), whether or not it labels them: those
             // drawn, as far as their markers reach. (Clusters and heat maps draw no points.)
             // (A layer standing up over a tilted view has them from the markers drawn there.)
-            if labels.obstacle_weight > 0 && !display.paused && layer.aggregation.is_none() && !upright.contains(&lid) {
+            // (A graphics layer's points are its text and images, no obstacle: its symbols draw none.)
+            if labels.obstacle_weight > 0 && !display.paused && layer.aggregation.is_none() && !layer.graphics && !upright.contains(&lid) {
                 // Only those near enough the frame to reach a label, so they cost what is in view.
                 let near = f64::from(LabelGrid::MARGIN);
                 let (right, bottom) = (ctx.view.width + near, ctx.view.height + near);
                 // The same, on the map, by each feature's extent as the drawing skips them, so a
                 // layer's rows far from the view cost a look at their extent, not a projection.
                 let reach_cull = ctx.cull.padded(0.0, near * map_per_px);
-                let limit = *obstacle_room.get_or_insert_with(obstacle_limit);
+                // The system is asked for the memory left only by a frame with that many obstacles.
+                let ask_from = obstacle_check_from();
                 let mut left_out = 0usize;
                 for (row, g) in geoms.iter().enumerate() {
                     let Some(g) = g else { continue };
@@ -6342,10 +6345,13 @@ fn render_frame(
                     let plain = globe.is_none()
                         && marks.is_empty()
                         && !matches!(sym.marker, Marker::Picture(p) if picture::marker_aspect(p).is_some());
-                    let drawn_cull = if gpu { &mesh_cull } else { &ctx.cull };
+                    // A layer the GPU drew is culled with its meshes' margin; one it handed to the CPU, with the CPU's.
+                    let drawn_cull = if gpu_done { &mesh_cull } else { &ctx.cull };
                     let (owner, weight, r) = ((lid, label_id(row)), labels.obstacle_weight, reach * size_factor);
                     for (_, (x, y)) in here.filter(|(c, _)| !plain || drawn_cull.contains(*c)) {
                         let o = Obstacle { owner, x: x as f32, y: y as f32, r, weight };
+                        let limit =
+                            if label_obstacles.len() < ask_from { usize::MAX } else { *obstacle_room.get_or_insert_with(obstacle_limit) };
                         if !obstacle_cells.add(&mut label_obstacles, o, limit) {
                             left_out += 1;
                         }
@@ -9487,9 +9493,21 @@ const OBSTACLE_BYTES: u64 = 256;
 /// of a few thousand points makes.
 const OBSTACLES_FLOOR: usize = 250_000;
 
+/// How many obstacles a frame holds before it asks the system what memory is left: the fewest it
+/// may hold. (A test sets it with its limit.)
+fn obstacle_check_from() -> usize {
+    #[cfg(test)]
+    if let Some(n) = OBSTACLE_LIMIT.with(std::cell::Cell::get) {
+        return n;
+    }
+    OBSTACLES_FLOOR
+}
+
 /// How many obstacles a frame may hold, as the memory left allows ([`rustgis_data::memory::planned`]):
 /// past it a layer's points aren't kept off by labels, and the layer says so.
 fn obstacle_limit() -> usize {
+    #[cfg(test)]
+    OBSTACLE_ASKED.with(|c| c.set(c.get() + 1));
     #[cfg(test)]
     if let Some(n) = OBSTACLE_LIMIT.with(std::cell::Cell::get) {
         return n;
@@ -9503,6 +9521,8 @@ thread_local! {
     static OBSTACLE_LIMIT: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
     /// The rows of an obstacle layer that reached their projection, for a test.
     static OBSTACLE_ROWS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// How many times a frame asked the system for the obstacles memory allows, for a test.
+    static OBSTACLE_ASKED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// The most a marker counts as reaching from its point, in points, as an obstacle: a bigger one

@@ -717,3 +717,47 @@ fn rows_far_from_the_view_are_skipped_before_they_are_projected() {
     render(&mut m, &v).unwrap();
     assert_eq!(OBSTACLE_ROWS.with(std::cell::Cell::get), 1);
 }
+
+/// In a GPU frame, a layer the GPU doesn't draw (a blended one) is drawn on the CPU, so its plain
+/// markers count where the CPU's cull has their point, not the wider one of the GPU's meshes.
+#[test]
+fn a_gpu_frames_cpu_layer_is_culled_as_the_cpu_does() {
+    let v = view();
+    let mut m = Map::new("Map");
+    let id = points(&mut m, "towns", &[(at(&v, (0.0, 300.0)), Some("Town"))]);
+    let l = m.layer_mut(id).unwrap();
+    l.labels.enabled = true;
+    l.labels.default.field = "name".into();
+    l.labels.default.placement = LabelPlacement::Center;
+    let id = obstacle(&mut m, at(&v, (-42.0, 300.0)), 10);
+    let l = m.layer_mut(id).unwrap();
+    l.renderer = rustgis_map::Renderer::Single(rustgis_map::Symbol { size: 60.0, ..l.symbol(0) });
+    l.blend = rustgis_map::effects::Blend::Multiply;
+    let Some(RenderOutput::Gpu(scene)) = render_backend(&mut m, &v, Backend::Gpu) else { panic!("a gpu scene") };
+    assert!(scene.labels.iter().any(|l| l.text == "Town"), "{:?}", scene.labels);
+}
+
+/// The points of a graphics layer (its text and images) are no obstacle, as the guide says.
+#[test]
+fn a_graphics_layers_points_are_no_obstacle() {
+    let v = view();
+    let (mut m, _) = town();
+    let here = free(&m, &v);
+    let id = obstacle(&mut m, at(&v, here), 10);
+    assert_eq!(placed(&mut m.clone(), &v), None, "an ordinary layer's point is in the way");
+    m.layer_mut(id).unwrap().graphics = true;
+    assert!(placed(&mut m, &v).is_some_and(|p| near(p, here)));
+}
+
+/// A frame with few obstacles doesn't ask the system for the memory left: a tilted view makes a
+/// frame for each of its bands.
+#[test]
+fn a_frame_with_few_obstacles_asks_nothing_of_the_system() {
+    let v = view();
+    let (mut m, _) = town();
+    let here = free(&m, &v);
+    obstacle(&mut m, at(&v, here), 5);
+    OBSTACLE_ASKED.with(|c| c.set(0));
+    render(&mut m, &v).unwrap();
+    assert_eq!(OBSTACLE_ASKED.with(std::cell::Cell::get), 0);
+}
