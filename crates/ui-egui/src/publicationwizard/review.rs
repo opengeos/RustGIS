@@ -197,7 +197,7 @@ fn draw(ctx: &egui::Context, s: &Session, d: &Draft, off_frame: bool) -> Shown {
     let spawned = std::thread::Builder::new().name("Layout preview".into()).spawn(move || {
         let _frames = rustgis_engine::render::cancel::install(stop_frames);
         let drawn = rustgis_engine::analysis::run_under("Layout preview", &stop, work);
-        // Nothing waits for a dropped one.
+        // A dropped one's answer is read by [`land_left`].
         let _ = send.send(drawn);
         repaint.request_repaint();
     });
@@ -215,8 +215,8 @@ pub(crate) fn land_left(app: &mut RustGisApp) -> bool {
         let mut left = left.borrow_mut();
         left.retain(|made| match made.try_recv() {
             Err(TryRecvError::Empty) => true,
-            made => {
-                if let Some(bug) = made.ok().and_then(bug_met) {
+            answer => {
+                if let Some(bug) = answer.ok().and_then(bug_met) {
                     app.session.warn(bug);
                 }
                 false
