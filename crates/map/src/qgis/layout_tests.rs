@@ -704,6 +704,25 @@ fn tiny_items_are_said() {
     }
 }
 
+/// A label whose margins fill its box has its text box widened to an element's least size, and
+/// said; margins that leave room say nothing.
+#[test]
+fn labels_filled_by_their_margins_are_said() {
+    for (margin, said) in [("10", true), ("9.99", true), ("2", false)] {
+        let qgs = format!(
+            r#"<qgis><Layouts><Layout name="A"><LayoutItem type="65641" labelText="x" marginX="{margin}" position="1,1,mm" size="20,5,mm"/></Layout></Layouts></qgis>"#
+        );
+        let mut report = Report::default();
+        read(&qgs, &mut report);
+        let noted = report
+            .notes
+            .iter()
+            .any(|n| n.text.contains("labels whose margins leave their text less than 0.05 mm across or down, its box widened to it (1)"));
+        assert_eq!(noted, said, "{margin}: {:?}", report.notes);
+        assert!(!report.notes.iter().any(|n| n.text.contains("items less than")), "{margin}: {:?}", report.notes);
+    }
+}
+
 /// A slanted edge whose box is thinner than an element can be is widened to it, and said; a
 /// clean line says nothing.
 #[test]

@@ -151,6 +151,9 @@ pub(super) struct Tally {
     thin_edges: usize,
     /// Items other than lines narrower than an element can be across or down, widened to it.
     tiny: usize,
+    /// Labels whose margins leave their text less than an element can be across or down, its box
+    /// widened to it.
+    tiny_text: usize,
 }
 
 /// `text` written into a label as it reads: its braces as parentheses, as a brace starts one of
@@ -811,7 +814,11 @@ fn label_item(
     }
     let (px, py) = if turned && backdrop.is_some() { (mx.min(my), mx.min(my)) } else { (mx, my) };
     tally.turned_backgrounds += usize::from(turned && backdrop.is_some() && (mx - my).abs() > 1e-9);
-    let element = target.layout.add(name, (place.x + mx, place.y + my, place.w - 2.0 * mx, place.h - 2.0 * my), kind);
+    let (tw, th) = (place.w - 2.0 * mx, place.h - 2.0 * my);
+    // A label too small itself is counted with the other items.
+    let min = crate::layout::MIN_ELEMENT_MM;
+    tally.tiny_text += usize::from((tw < min || th < min) && place.w >= min && place.h >= min);
+    let element = target.layout.add(name, (place.x + mx, place.y + my, tw, th), kind);
     tally.label_sizes += usize::from(kept != size);
     if titles > 0 {
         tally.titled.push((place.page, element, titles, whole.unwrap_or_default(), stopped));
@@ -1281,6 +1288,13 @@ impl Tally {
             (self.cut_lines, &format!("lines and polygons of more than {MAX_NODES} vertices, cut there (a polygon left open)")),
             (self.cut_texts, &format!("labels longer than {MAX_TEXT} characters, cut there")),
             (self.tiny, &format!("items less than {} mm across or down, widened to it", crate::layout::MIN_ELEMENT_MM)),
+            (
+                self.tiny_text,
+                &format!(
+                    "labels whose margins leave their text less than {} mm across or down, its box widened to it",
+                    crate::layout::MIN_ELEMENT_MM
+                ),
+            ),
             (
                 self.thin_edges,
                 &format!("edges of lines and polygons less than {} mm across or down, widened to it", crate::layout::MIN_ELEMENT_MM),
