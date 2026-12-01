@@ -2,6 +2,7 @@ use super::*;
 
 mod legend_breaks;
 mod legend_row;
+mod scale_bar_labels;
 
 thread_local! {
     /// How often [`LegendRow::symbol_side`] measured a row on this thread, and
@@ -6762,20 +6763,21 @@ fn pictures_draw_as_before() {
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
-/// How [`scale_bars_without_details_draw_as_before`]'s bars drew before scale bars had details,
-/// their labels in the built-in face.
+/// How [`scale_bars_without_details_draw_as_pinned`]'s bars draw, their labels in the built-in
+/// face: as before scale bars had details, but for those too close for all their labels, thinned
+/// evenly (#3490).
 #[cfg(not(target_arch = "wasm32"))]
-const PINNED: u64 = 0x3975_8d68_da45_882b;
+const PINNED: u64 = 0xd4dc_54da_fba7_13eb;
 
-/// A bar with none of the details draws exactly as main drew it: every style, unit, division
+/// A bar with none of the details draws as pinned ([`PINNED`]): every style, unit, division
 /// count, ground resolution, density and decimal mark. Its labels are drawn in the built-in
 /// face, whatever fonts the machine has: in a process of its own, told so before any text.
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
-fn scale_bars_without_details_draw_as_before() {
+fn scale_bars_without_details_draw_as_pinned() {
     if std::env::var_os("RUSTGIS_SCALE_BAR_PIN_CHILD").is_none() {
         let output = std::process::Command::new(std::env::current_exe().unwrap())
-            .args(["--exact", "layout::tests::scale_bars_without_details_draw_as_before", "--nocapture"])
+            .args(["--exact", "layout::tests::scale_bars_without_details_draw_as_pinned", "--nocapture"])
             .env("RUSTGIS_SCALE_BAR_PIN_CHILD", "1")
             .env("RUSTGIS_BUILTIN_FONTS", "1")
             .output()
@@ -7002,6 +7004,73 @@ fn a_scale_bar_draws_the_same_in_its_narrowest_element() {
     // Miles count in other lengths: the box still draws the same bar.
     let w = scale_bar_width_pt(100.0, 300.0, (ScaleUnits::Miles, 4, SCALE_BAR_TEXT_PT), false, 4.0).unwrap();
     assert!(w <= 300.0 && bar_plan(100.0, w, ScaleUnits::Miles) == bar_plan(100.0, 300.0, ScaleUnits::Miles));
+}
+
+/// A bar's labels in another face (#3468) are drawn in it and measured with it: the box that
+/// holds a wider face is no narrower, and its bar still fits it.
+#[test]
+fn a_scale_bars_labels_are_drawn_and_measured_in_its_face() {
+    if !crate::fonts::serif_available() {
+        return;
+    }
+    let mut serif = ElementKind::scale_bar(0);
+    if let ElementKind::ScaleBar { font, text_size, .. } = &mut serif {
+        (*font, *text_size) = (rustgis_map::layout::FontFamily::Serif, 20.0);
+    }
+    let mut sans = serif.clone();
+    if let ElementKind::ScaleBar { font, .. } = &mut sans {
+        *font = rustgis_map::layout::FontFamily::Sans;
+    }
+    let (a, b) = (BarOptions::of(&sans).unwrap(), BarOptions::of(&serif).unwrap());
+    assert_ne!(draw_bar(&a, 300).data(), draw_bar(&b, 300).data());
+    let r = Rect::from_xywh(0.0, 0.0, 300.0, 60.0).unwrap();
+    let placed = |bar: &BarOptions<'_>| bar_layout(r, 100.0, bar, 1.0, false).unwrap();
+    let last = |p: &BarLayout, face| p.labels.last().map(|(x, s)| x + text::measure_in(s, p.px / 1.33, face) / 2.0).unwrap();
+    let right = placed(&b);
+    assert!(right.right >= last(&right, b.face) - 0.01, "the ink the box counts is the face's");
+    for kind in [&sans, &serif] {
+        let w = scale_bar_box_width_pt(100.0, 300.0, kind, false, 4.0).unwrap();
+        let bar = BarOptions::of(kind).unwrap();
+        let narrow = Rect::from_xywh(0.0, 0.0, w as f32, 60.0).unwrap();
+        let p = bar_layout(narrow, 100.0, &bar, 1.0, false).unwrap();
+        assert!(!p.cramped && last(&p, bar.face) <= w as f32 + 0.01, "{w} points");
+    }
+}
+
+/// A label off the page is judged in the bar's own face (#3468): said once the page ends inside
+/// the ink drawn, and not with the page just past it.
+#[test]
+fn a_scale_bars_label_off_the_page_is_judged_in_its_face() {
+    if !crate::fonts::serif_available() {
+        return;
+    }
+    let maps = vec![Map::new("m")];
+    let mut l = Layout::new("Page", 120.0, 90.0);
+    let frame = l.add(
+        "Frame",
+        (10.0, 30.0, 100.0, 50.0),
+        serde_json::from_value(serde_json::json!({"MapFrame":{"map":"m", "center":{"x":0,"y":0}, "scale":1000000}})).unwrap(),
+    );
+    let mut kind = ElementKind::scale_bar(frame);
+    if let ElementKind::ScaleBar { font, text_size, units, unit_label, unit_label_position, .. } = &mut kind {
+        (*font, *text_size, *units) = (rustgis_map::layout::FontFamily::Serif, 20.0, ScaleUnits::Kilometers);
+        (*unit_label, *unit_label_position) = (Some("Kilometres".into()), UnitLabelPosition::AfterBar);
+    }
+    let id = l.add("Scale Bar", (0.0, 0.0, 100.0, 20.0), kind);
+    let e = l.element(id).unwrap();
+    // Clear of the page's other edges, which a first label can pass in some faces.
+    let r = Rect::from_xywh(40.0, 10.0, 400.0, 80.0).unwrap();
+    let Some(ElementKind::MapFrame { center, scale, .. }) = l.element(frame).map(|e| &e.kind) else { panic!("a frame") };
+    let ground = maps[0].ground_res_at(&frame_camera(&maps[0], *center, *scale, 0.0, 0.0));
+    let mut pm = Pixmap::new(600, 100).unwrap();
+    pm.fill(tiny_skia::Color::WHITE);
+    let bar = BarOptions::of(&e.kind).unwrap();
+    crate::canvas::with_canvas(&mut pm, |c| scale_bar(c, r, ground, &bar, DEFAULT_COLORS, 1.0, false));
+    let marked = |x: &u32| (0..pm.height()).any(|y| pm.pixel(*x, y).is_some_and(|p| p.red() < 250));
+    let right = (0..pm.width()).rev().find(marked).expect("ink") as f32 + 1.0;
+    let off = |w: f32| bar_labels_cut(&l, &maps, e, r, 1.0, (w, 100.0)).expect("a bar").0;
+    assert!(off(right - 2.0), "the page ends inside the ink, {right} px");
+    assert!(!off(right + 2.0), "the page ends past the ink, {right} px");
 }
 
 #[test]

@@ -438,15 +438,20 @@ Layouts open as tabs next to the maps; while one is open, its groups lead the Pu
   or an installed family's name, with `"fallback"` if wanted). A scale bar's pick its
   **Style** (alternating bar, stepped line or single line), its **Units** (metres or kilometres
   to suit the scale, or kilometres, metres, miles or feet), its **Divisions** (1 to 10), each
-  labelled where there is room, its **Color** (the lines, the dark divisions and the labels), its
-  **Fill** (the alternating bar's light divisions) and its **Text size** (`"textSize"`, 4 to 100
+  labelled where there is room (the ends always are; where labels would touch, those between
+  are thinned evenly from zero, every second or third one and so on as the divisions after zero
+  allow, so a bar of seven divisions then labels only its ends), its **Color** (the lines, the
+  dark divisions and the labels), its **Fill** (the alternating bar's light divisions) and its
+  **Text size** (`"textSize"`, 4 to 100
   points, 8 by default; the room over the bar and between the labels follows, the bar keeps its
   length and height and moves down, and right, in its box to make room for larger labels, which
   reach no further past its top and left than the default size's, and `null` gives the default
-  back) (`"style":"line","units":"miles","divisions":2,"color":"#1F4E79","textSize":12`). A box too
+  back) and the **Font** of its numbers and unit (sans-serif by default), with its **Fallback**,
+  both chosen as a text's are; its labels are measured in it, a wider family taking more room
+  (`"style":"line","units":"miles","divisions":2,"color":"#1F4E79","textSize":12,"font":"serif"`). A box too
   small for its labels and bar (too short, which draws the bar below it, too narrow for its last
   label, or so narrow that a larger last label runs into the first), or a label that runs off the
-  page, is said when its place, size, text size, units, divisions or details change or its frame is
+  page, is said when its place, size, text size, units, divisions, details or font change or its frame is
   drawn at another scale, and an export reports it as cut off, as it does a text. A locked scale bar
   refuses a new text size, `null` included. It also takes the details printed maps commonly use: **Subdivisions** (0 to 10: the first
   division after zero cut into unlabelled parts), **Divisions before zero** (0 to 2, counted toward the ten in all, labelled with
