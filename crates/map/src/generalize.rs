@@ -105,17 +105,17 @@ pub fn smoothed(r: &Raster, band: usize, mask: &RasterMask, metres: f64, stop: &
 /// reading its smoothed heights: the smoothing's ([`smoothing_bytes`]), and each trace's own copy
 /// of the heights (4 bytes a cell) and its grid (1).
 pub fn traced_bytes(r: &Raster, metres: f64, traces: usize) -> usize {
-    let cells = r.width as usize * r.height as usize;
+    let cells = (r.width as usize).saturating_mul(r.height as usize);
     smoothing_bytes(r, metres).saturating_add(traces.max(1).saturating_mul(5).saturating_mul(cells))
 }
 
-/// Whether `traces` more traces of `r` fit the memory planned, beside smoothed heights already held
-/// (a grid that reads another's smoothing): each trace's own copy of the heights and its grid.
-pub fn traces_fit(r: &Raster, traces: usize) -> Result<(), Unlit> {
+/// Whether `traces` traces of `r` smoothed over `metres`, reading one smoothing together (a grid
+/// that reads another's), fit the memory planned: [`traced_bytes`] for them all.
+pub fn traces_fit(r: &Raster, metres: f64, traces: usize) -> Result<(), Unlit> {
     let limit = rustgis_data::memory::planned(SMOOTHED_FLOOR, usize::MAX, 1);
     #[cfg(test)]
     let limit = tests_hooks::limit(&r.name).unwrap_or(limit);
-    let bytes = traces.saturating_mul(5).saturating_mul(r.width as usize * r.height as usize);
+    let bytes = traced_bytes(r, metres, traces);
     if bytes > limit { Err(Unlit::TraceTooLarge { bytes, limit }) } else { Ok(()) }
 }
 
@@ -172,7 +172,7 @@ fn line_cells(cols: i64, rows: i64) -> usize {
 /// the smoothed band (4 a cell), and the filter's line with its two copies (24 a cell of it).
 pub fn smoothing_bytes(r: &Raster, metres: f64) -> usize {
     let (cols, rows, _) = blocks_of(r, metres);
-    let cells = r.width as usize * r.height as usize;
+    let cells = (r.width as usize).saturating_mul(r.height as usize);
     (8 * (cols * rows) as usize).saturating_add(16 * cols as usize).saturating_add(4 * cells).saturating_add(24 * line_cells(cols, rows))
 }
 
@@ -374,12 +374,13 @@ mod tests {
     fn a_grid_reading_shared_heights_plans_its_own_trace() {
         let gt = GeoTransform { origin_x: 0.0, origin_y: 100.0 * 30.0, pixel_width: 30.0, pixel_height: -30.0 };
         let r = Raster::new("joins", 100, 100, vec![vec![250.0; 10_000]], gt, Crs::WebMercator, None, ColorHint::Gray, "Float32").unwrap();
-        limit_for("joins", 5 * 10_000 - 1);
-        assert_eq!(traces_fit(&r, 1).err(), Some(Unlit::TraceTooLarge { bytes: 5 * 10_000, limit: 5 * 10_000 - 1 }));
+        let two = traced_bytes(&r, 90.0, 2);
+        limit_for("joins", two - 1);
+        assert_eq!(traces_fit(&r, 90.0, 2).err(), Some(Unlit::TraceTooLarge { bytes: two, limit: two - 1 }));
         let ok =
             Raster::new("joins fits", 100, 100, vec![vec![250.0; 10_000]], gt, Crs::WebMercator, None, ColorHint::Gray, "Float32").unwrap();
-        limit_for("joins fits", 5 * 10_000);
-        assert!(traces_fit(&ok, 1).is_ok());
+        limit_for("joins fits", two);
+        assert!(traces_fit(&ok, 90.0, 2).is_ok());
     }
 
     /// A grid whose smoothing would hold more than the memory planned for it is refused, saying
