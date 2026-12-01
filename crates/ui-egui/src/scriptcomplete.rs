@@ -1205,7 +1205,8 @@ fn param_here(script: &str, at: usize, h: &Hint, help: &Help) -> Option<usize> {
     {
         read = scan(script.get(from..=to + end)?);
     }
-    let key = if help.id == h.id { read.entry } else { read.inner }?;
+    // As the key's string reads (`"s\u0069ze"` is `size`); an unfinished escape names nothing.
+    let key = text_of(&(if help.id == h.id { read.entry } else { read.inner })?)?;
     help.params.iter().position(|(keys, _)| keys.contains(&key))
 }
 
@@ -3175,6 +3176,23 @@ mod tests {
             let param = super::param_here(script, at, &h, &help).map(|i| &help.params[i].0);
             assert!(param.is_some_and(|keys| keys.iter().any(|k| k == "lat")), "{script}: {param:?}");
         }
+    }
+
+    /// A key written with a JSON escape names what the escape reads as (`"s\u0069ze"` is `size`).
+    #[test]
+    fn the_short_helps_parameter_reads_the_escapes_of_a_key() {
+        let app = crate::RustGisApp::with_sample();
+        let script = r#"labels.style {"s\u0069ze": 12"#;
+        let at = script.chars().count();
+        let h = super::hint_at(script, at).unwrap();
+        let help = super::help_at(&app.session, script, at, &h).unwrap();
+        let param = super::param_here(script, at, &h, &help).map(|i| &help.params[i].0);
+        assert!(param.is_some_and(|keys| keys.iter().any(|k| k == "size")), "{param:?}");
+        // An escape left unfinished names nothing, and doesn't panic.
+        let script = r#"labels.style {"s\u00": 12"#;
+        let h = super::hint_at(script, script.chars().count()).unwrap();
+        let help = super::help_at(&app.session, script, script.chars().count(), &h).unwrap();
+        assert!(super::param_here(script, script.chars().count(), &h, &help).is_none());
     }
 
     /// More shows the whole help and Less the short one again, the script keeping the focus; it
