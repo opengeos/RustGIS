@@ -25,15 +25,26 @@ pub(super) fn publication_panels(p: &Value) -> Result<Option<Vec<Extent>>, Strin
 }
 
 /// The box around every panel with a tenth of it more on each side: the key map's extent when none
-/// is given.
-pub(super) fn panels_extent(panels: &[Extent]) -> Extent {
+/// is given. On the globe, whose far side is hidden, its longitudes are the shortest run holding
+/// every panel, which may go on past 180°.
+pub(super) fn panels_extent(panels: &[Extent], globe: bool) -> Extent {
     let mut all = Extent::EMPTY;
     for e in panels {
         all.expand(Coord::new(e.min_x, e.min_y));
         all.expand(Coord::new(e.max_x, e.max_y));
     }
-    let (x, y) = (all.width() / 10.0, all.height() / 10.0);
-    Extent::new((all.min_x - x).max(-180.0), (all.min_y - y).max(-90.0), (all.max_x + x).min(180.0), (all.max_y + y).min(90.0))
+    // A run starting at a panel's west edge, those west of it taken a turn of the globe on.
+    let run = |from: f64| {
+        let east = panels.iter().map(|e| if e.min_x < from { e.max_x + 360.0 } else { e.max_x }).fold(from, f64::max);
+        (from, east)
+    };
+    let across = panels.iter().map(|e| run(e.min_x)).min_by(|a, b| (a.1 - a.0).total_cmp(&(b.1 - b.0)));
+    let (west, east, limit) = match across {
+        Some((west, east)) if globe && east - west < all.width() => (west, east, 360.0),
+        _ => (all.min_x, all.max_x, 180.0),
+    };
+    let (x, y) = ((east - west) / 10.0, all.height() / 10.0);
+    Extent::new((west - x).max(-limit), (all.min_y - y).max(-90.0), (east + x).min(limit), (all.max_y + y).min(90.0))
 }
 
 /// A rectangle on the page: x, y, width and height in millimetres.
@@ -125,7 +136,7 @@ pub(super) fn add_panels(l: &mut Layout, map: &str, key: u32, cells: &[Cell], vi
 }
 
 /// The warning naming the panels that lie wholly outside what the key map shows at `center` and
-/// `scale`, `size` mm large: their outlines aren't on it. On the globe the view's box is the whole
+/// `scale`, `size` mm large. On the globe the view's box is the whole
 /// world, so none is said there.
 pub(super) fn panels_off_the_key_map(
     map: &rustgis_map::Map,
@@ -152,7 +163,7 @@ pub(super) fn panels_off_the_key_map(
     let named = out.join(", ");
     match out.len() {
         0 => None,
-        1 => Some(format!("1 panel lies outside the key map's extent, its outline unseen: panel {named}")),
-        n => Some(format!("{n} panels lie outside the key map's extent, their outlines unseen: panels {named}")),
+        1 => Some(format!("1 panel's extent lies outside what the key map shows: panel {named}")),
+        n => Some(format!("{n} panels' extents lie outside what the key map shows: panels {named}")),
     }
 }

@@ -180,7 +180,7 @@ fn panels_stay_in_degrees_beside_an_extent_in_the_maps_system() {
     // Web Mercator metres around the three panels.
     let (s, r) = sheet(json!({"crs": "EPSG:3857", "extent": [-5_300_000, -1_400_000, -4_200_000, -100_000]}));
     assert_outlines(&s, 3);
-    assert!(!warnings(&r).iter().any(|w| w.contains("key map's extent")), "{r}");
+    assert!(!warnings(&r).iter().any(|w| w.contains("what the key map shows")), "{r}");
     let (degrees, _) = sheet(json!({}));
     for (a, b) in panels(&s, 3).into_iter().zip(panels(&degrees, 3)) {
         assert_eq!(scale_of(a), scale_of(b));
@@ -190,7 +190,7 @@ fn panels_stay_in_degrees_beside_an_extent_in_the_maps_system() {
 #[test]
 fn without_an_extent_the_key_map_holds_every_panel() {
     let (s, r) = sheet(json!({}));
-    assert!(!warnings(&r).iter().any(|w| w.contains("key map's extent")), "{r}");
+    assert!(!warnings(&r).iter().any(|w| w.contains("what the key map shows")), "{r}");
     let guide = find(&s, "Map Frame");
     let union = rustgis_geom::Extent::new(-46.0, -11.0, -39.0, -2.0);
     let (_, fitted) = rustgis_map::layout::fit_scale(s.map(), &union, guide.w, guide.h).unwrap();
@@ -202,16 +202,16 @@ fn a_panel_outside_the_extent_given_is_warned_about() {
     let far = [20.0, 10.0, 23.0, 13.0];
     let (s, r) = sheet(json!({"extent": [-47, -12, -38, -1], "panels": [PANELS[0], far]}));
     assert_outlines(&s, 2);
-    let said: Vec<_> = warnings(&r).into_iter().filter(|w| w.contains("key map's extent")).collect();
-    assert_eq!(said, ["1 panel lies outside the key map's extent, its outline unseen: panel 2"]);
+    let said: Vec<_> = warnings(&r).into_iter().filter(|w| w.contains("what the key map shows")).collect();
+    assert_eq!(said, ["1 panel's extent lies outside what the key map shows: panel 2"]);
 }
 
 #[test]
 fn the_panels_outside_the_extent_given_are_warned_about_once() {
     let (far, further) = ([20.0, 10.0, 23.0, 13.0], [60.0, 10.0, 63.0, 13.0]);
     let (_, r) = sheet(json!({"extent": [-47, -12, -38, -1], "panels": [far, PANELS[0], further]}));
-    let said: Vec<_> = warnings(&r).into_iter().filter(|w| w.contains("key map's extent")).collect();
-    assert_eq!(said, ["2 panels lie outside the key map's extent, their outlines unseen: panels 1, 3"]);
+    let said: Vec<_> = warnings(&r).into_iter().filter(|w| w.contains("what the key map shows")).collect();
+    assert_eq!(said, ["2 panels' extents lie outside what the key map shows: panels 1, 3"]);
 }
 
 #[test]
@@ -298,5 +298,21 @@ fn every_row_of_panels_reaches_the_end_of_their_area() {
                 assert!((reaches - end).abs() < 1e-6, "{profile} {n}: {reaches} {end}");
             }
         }
+    }
+}
+
+#[test]
+fn on_the_globe_panels_on_both_sides_of_180_are_on_the_side_the_key_map_faces() {
+    let mut s = world();
+    s.run("map.projection", &json!({"type": "globe"})).unwrap();
+    // Together, then with a third that makes the shortest run start west of the seam.
+    for (panels, middle) in [
+        (json!([[178, -1, 179, 1], [-179, -1, -178, 1]]), 180.0),
+        (json!([[-179, -1, -178, 1], [150, -1, 152, 1], [178, -1, 179, 1]]), 166.0),
+    ] {
+        publish(&mut s, json!({"panels": panels})).unwrap();
+        let ElementKind::MapFrame { center, .. } = &find(&s, "Map Frame").kind else { panic!("no frame") };
+        let off = (center.x - middle + 180.0_f64).rem_euclid(360.0) - 180.0;
+        assert!(off.abs() < 1.0, "{panels}: {center:?}");
     }
 }

@@ -93,7 +93,8 @@ pub(in crate::cmd::layout) fn publication(s: &mut Session, p: &Value) -> CmdResu
     let whole_globe = shows_whole_globe(s.map(), p);
     // Its error is raised once the style is known: another style is told panels isn't for it.
     let panels = publication_panels(p);
-    let around_panels = panels.as_ref().ok().and_then(|p| p.as_deref()).map(panels_extent);
+    let globe = s.map().projection.is_globe();
+    let around_panels = panels.as_ref().ok().and_then(|p| p.as_deref()).map(|p| panels_extent(p, globe));
     // An extent in the map's own system (#3322): `plane` is that rectangle, framed as it is, and
     // `extent` only says how large it is in degrees.
     let in_own = match crate::cmd::imagery::crs_param(s, p, "crs")? {
