@@ -291,8 +291,8 @@ Layouts open as tabs next to the maps; while one is open, its groups lead the Pu
     detail maps sit in rows in the rest, each fitted at a round scale, with no grid. Each is
     numbered in its top left corner, and the key map outlines it with the same number (see
     **Extent indicators**). Without `"extent"` the key map holds every panel with a little room
-    around them; a panel wholly outside what the key map shows is named in a warning (not on the
-    globe). Panels stay in degrees where `"extent"` is given with `"crs"`.
+    around them; the panels wholly outside what the key map shows are named in one warning (not
+    on the globe). Panels stay in degrees where `"extent"` is given with `"crs"`.
 
     ```
     layout.publication={"profile": "a4-landscape", "style": "mosaic", "title": "Three study areas",
