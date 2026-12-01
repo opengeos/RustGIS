@@ -692,6 +692,31 @@ pub fn extent_number_mm(
     ((0.0..w).contains(&x) && (0.0..h).contains(&y)).then_some((x, y))
 }
 
+/// The places of numbers of `size` pixels (their font size), with the ones that fall on one
+/// another (within `size` of the first of them, each way) spread in a row across that point, in
+/// list order, 1.3 × `size` apart (room for two digits, as many as 16 outlines need), centred
+/// where they fall. Numbers nowhere near another keep their place (#3528).
+pub(super) fn set_apart(places: &[(f32, f32)], size: f32) -> Vec<(f32, f32)> {
+    let mut out = places.to_vec();
+    let mut placed = vec![false; places.len()];
+    for first in 0..places.len() {
+        if placed[first] {
+            continue;
+        }
+        let (fx, fy) = places[first];
+        let on_it: Vec<usize> =
+            (first..places.len()).filter(|&i| !placed[i] && (places[i].0 - fx).abs() < size && (places[i].1 - fy).abs() < size).collect();
+        let middle = on_it.iter().map(|&i| places[i].0).sum::<f32>() / on_it.len() as f32;
+        for (k, &i) in on_it.iter().enumerate() {
+            placed[i] = true;
+            if on_it.len() > 1 {
+                out[i].0 = middle + (k as f32 - (on_it.len() - 1) as f32 / 2.0) * size * 1.3;
+            }
+        }
+    }
+    out
+}
+
 /// Where a frame's map shows `c` (longitude, latitude), the middle of the frame outlined by
 /// `ring`, in pixels of its drawing: moved and cut as [`outline_lonlat`] moves and cuts that ring,
 /// so it falls with the outline, on the piece holding it. `None` where the map can't show it.
