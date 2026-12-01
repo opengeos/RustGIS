@@ -1361,6 +1361,8 @@ fn imported_layout_uses(id: &str, params: &Value, keys: &[&str], uses: fn(&rustg
 /// escapes, which could hide one). One the command refuses is no layout.
 fn imported_layout(id: &str, params: &Value, keys: &[&str]) -> Option<rustgis_map::layout::Layout> {
     imported_layout_text(id, params)
+        // Both commands refuse a larger layout file, so it needs nothing.
+        .filter(|t| t.len() as u64 <= crate::cmd::layout::MAX_LAYOUT)
         .filter(|t| keys.iter().any(|key| t.contains(key)) || may_hide_a_key(t))
         .and_then(|t| serde_json::from_str::<rustgis_map::layout::Layout>(&t).ok())
 }
@@ -1370,8 +1372,8 @@ fn imported_layout(id: &str, params: &Value, keys: &[&str]) -> Option<rustgis_ma
 /// a save.
 fn imported_layout_text<'a>(id: &str, params: &'a Value) -> Option<Cow<'a, str>> {
     match id {
-        // Import Layout reads `text`, or a file this doesn't open; never `data`.
-        "layout.import" => crate::cmd::ps(params, "text").filter(|t| t.len() as u64 <= super::max_bytes()).map(Cow::Borrowed),
+        // Import Layout reads `text` only, never `data`; a `path` names a file this doesn't open.
+        "layout.import" => crate::cmd::ps(params, "text").map(Cow::Borrowed),
         // Existing Template adds a layout it is given by name, reading no file.
         "report.existingTemplate" if crate::cmd::ps(params, "layout").is_some() => None,
         _ => crate::cmd::items::inline_text(params).ok().flatten(),

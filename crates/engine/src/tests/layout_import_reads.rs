@@ -24,6 +24,8 @@ fn a_saved_import_step_requires_what_its_command_reads() {
     let base64 = |t: &str| base64::engine::general_purpose::STANDARD.encode(t);
     let line = |params: &Value| json!({"script": format!("layout.import {params}")});
     let ignored_data = json!({"data": base64(&plain), "text": broken});
+    // Over the 64 MiB a layout file may take: both commands refuse it.
+    let too_large = format!("{broken}{}", " ".repeat(64 << 20));
     let mut wrong = Vec::new();
     for (row, (id, params, required)) in [
         ("layout.import", json!({"text": broken}), true),
@@ -37,6 +39,8 @@ fn a_saved_import_step_requires_what_its_command_reads() {
         ("report.existingTemplate", json!({"data": base64(&plain), "text": broken}), false),
         ("report.existingTemplate", json!({"layout": "Layout", "text": broken}), false),
         ("script.run", line(&ignored_data), true),
+        ("layout.import", json!({"text": too_large}), false),
+        ("report.existingTemplate", json!({"text": too_large}), false),
     ]
     .into_iter()
     .enumerate()
