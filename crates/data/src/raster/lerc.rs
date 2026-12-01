@@ -57,6 +57,19 @@ impl Table {
             _ => Err(err("no such chunk")),
         }
     }
+
+    /// Whether the file leaves chunk `index` of the decoder's current image out (a sparse file's:
+    /// it has neither an offset nor bytes): all no-data, whatever the compression. A count of 0
+    /// alone doesn't say so: some writers leave the counts of uncompressed chunks out.
+    pub(crate) fn absent<R: Read + Seek>(&mut self, dec: &mut Decoder<R>, index: u32) -> bool {
+        let tiled = dec.find_tag(Tag::TileWidth).ok().flatten().is_some();
+        matches!(self.get(dec, tiled, index), Ok((0, 0)))
+    }
+
+    /// Whether the file leaves out any chunk of the decoder's current image.
+    pub(crate) fn any_absent<R: Read + Seek>(&mut self, dec: &mut Decoder<R>) -> bool {
+        self.absent(dec, 0) || self.offsets.iter().zip(&self.counts).any(|chunk| chunk == (&0, &0))
+    }
 }
 
 /// A decoded chunk: its samples, cropped to the image as `Decoder::read_chunk` returns them, and
