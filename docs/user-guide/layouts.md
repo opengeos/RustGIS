@@ -945,7 +945,7 @@ Layouts open as tabs next to the maps; while one is open, its groups lead the Pu
   numbers by value, dates by instant, text ignoring case (then by case), equal values in the
   layer's order; in a field holding several kinds of value, yes or no come first, then numbers,
   dates and text. **Descending** turns it round. **Selected only** lists the layer's selected
-  features, and no rows while none is selected. From a command:
+  features that the query keeps, and no rows while none is selected. From a command:
   `layout.update={"element":6,"sort":"POP","descending":true,"selectedOnly":false}`, `"sort":null`
   returning to the layer's order; another layer without a sort of its own drops it. A sort field
   removed or renamed afterwards is kept by name and its rows come in the layer's order; a change

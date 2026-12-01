@@ -490,7 +490,7 @@ fn is_kept(kept: Option<&[bool]>, row: usize) -> bool {
 pub struct TableListing<'a> {
     layer: &'a crate::Layer,
     look: TableRows<'a>,
-    /// The definition query's answer, a byte a row; none when it keeps every row.
+    /// The definition query's answer, a byte a row; none when no query filters the rows.
     kept: Option<Vec<bool>>,
     /// The selected rows it keeps, each once, in the layer's order; none when not only those are
     /// listed.
@@ -498,9 +498,11 @@ pub struct TableListing<'a> {
 }
 
 /// What a table showing `look` lists from in `layer`, its definition query read in `env`, the
-/// map frame's scale and the series page (#3478). Reading the query over the layer's rows is one
-/// step, without a look at Cancel, as the map frame reads it. A query that doesn't read keeps every
-/// row, as the map draws it; `layer.definitionQuery` refuses to set one.
+/// map frame's scale and the series page (#3478). Each call reads the query over every row of the
+/// layer, in one step without a look at Cancel, as drawing the map frame reads a layer it draws:
+/// every draw of the table and every count of its cut pays it, and nothing is kept between them. A
+/// query that doesn't read keeps every row, as the map draws it; `layer.definitionQuery` refuses to
+/// set one.
 pub fn table_listing<'a>(layer: &'a crate::Layer, look: TableRows<'a>, env: &rustgis_data::query::Env) -> TableListing<'a> {
     let kept = layer.query_rows_with(&layer.dataset, env);
     let selected = look.selected_only.then(|| {

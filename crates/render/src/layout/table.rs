@@ -70,10 +70,10 @@ impl TableCut {
 
 /// The tables of `layout` drawn at `dpi` whose boxes don't hold the rows and columns they are
 /// asked to show (#3416), or whose sort field is gone (#3409). A hidden table, one with none of
-/// its box on the page and one drawn as a placeholder (no frame, map or layer, or a series page
-/// that can't be read) show nothing to count. Each table's layer has its definition query read
-/// over it, once a call, besides the read that draws it: what an export or a report pays to say
-/// them (#3478).
+/// its box on the page and one drawn as a placeholder (no frame, map or layer) show nothing to
+/// count, and no table is counted while the series index can't be read, as the page isn't drawn
+/// then. Each table's layer has its definition query read over it, once a call, besides the read
+/// that draws it: what an export or a report pays to say them (#3478).
 pub fn tables_cut(layout: &Layout, maps: &[Map], dpi: f64) -> Vec<TableCut> {
     layout.elements.iter().filter_map(|e| cut_of(layout, e, maps, dpi)).collect()
 }
@@ -177,10 +177,11 @@ fn table_cut_notice(found: &[TableCut]) -> Option<String> {
     }
 }
 
-/// The rows of a table, with as many columns as fit: on white cells in dark grey, or
-/// with an `ink` (#2257) in it on no paper of its own, its header and stripes a tint of the ink, so
-/// it reads on whatever is behind it (a dark page, or the element's background). A column whose
-/// field the layer hasn't (removed or renamed since) keeps its name, its cells a dash.
+/// The rows of a table, those its layer's definition query keeps in `env`, with as many columns as fit:
+/// on white cells in dark grey, or with an `ink` (#2257) in it on no paper of its own, its header and
+/// stripes a tint of the ink, so it reads on whatever is behind it (a dark page, or the element's
+/// background). A column whose field the layer hasn't (removed or renamed since) keeps its name, its
+/// cells a dash.
 pub(super) fn table(pm: &mut Canvas, r: Rect, (layer, env): (&rustgis_map::Layer, &Env), look: TableLook, ink: Option<Rgba>, ppp: f64) {
     let ppp = ppp as f32;
     let ds = &layer.dataset;
