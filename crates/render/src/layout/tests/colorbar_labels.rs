@@ -6,7 +6,7 @@ const PT: f64 = 16.0;
 
 /// A colorbar of `scale` in a `w` by `h` element at one pixel per point of its own: the indices,
 /// low to high, of the labels it draws among all of its labels, how many it has, and how many
-/// spilled. Panics if two drawn labels touch.
+/// spilled. Panics if two drawn labels stand closer than the plan's gap.
 fn kept(scale: &ColorScale, ticks: usize, orientation: Orientation, reverse: bool, w: f32, h: f32) -> (Vec<usize>, usize, usize) {
     let bar = Bar { title: "", orientation, ticks, side: TickSide::End, reverse, comma: false, ink: INK, text_pt: PT, decimals: Some(2) };
     let plan = |w, h| colorbar_plan(Rect::from_xywh(0.0, 0.0, w, h).unwrap(), scale, &bar, 1.0);
@@ -25,7 +25,7 @@ fn kept(scale: &ColorScale, ticks: usize, orientation: Orientation, reverse: boo
             (middle - extent / 2.0, middle + extent / 2.0)
         })
         .collect();
-    assert!(spans.windows(2).all(|p| p[0].1 <= p[1].0), "{w}x{h}: labels touch: {spans:?}");
+    assert!(spans.windows(2).all(|p| p[0].1 + GAP_PX <= p[1].0), "{w}x{h}: labels touch: {spans:?}");
     let mut indices: Vec<usize> = drawn.labels.iter().map(|l| all.iter().position(|s| *s == l.0).unwrap()).collect();
     indices.sort_unstable();
     (indices, all.len(), drawn.spilled)

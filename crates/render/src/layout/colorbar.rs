@@ -7,7 +7,7 @@ const LABEL_LINE: f32 = 1.2;
 /// A tick's length past the bar, in pixels at 96 dpi.
 const TICK_PX: f32 = 2.5;
 /// The gap between a tick and its label, in pixels at 96 dpi.
-const GAP_PX: f32 = 1.5;
+pub(super) const GAP_PX: f32 = 1.5;
 /// The thinnest horizontal bar drawn with its labels, in pixels at 96 dpi.
 const MIN_BAR_PX: f32 = 3.0;
 
@@ -73,8 +73,8 @@ pub(super) struct ColorbarPlan {
 /// A colorbar in `r` at `ppp` (#2638): its title's lines that fit over the bar's own room
 /// ([`colorbar_title_drawn`]), the bar, leaving room for the labels on their side and for the end
 /// labels to stand past its ends, and the labels that stay inside the element, thinned evenly where
-/// they would touch, as a scale bar's are ([`scale_bar_kept`], #3501): the ends always, unless they
-/// would touch each other, and then only the one at the bar's start.
+/// they would touch, as a scale bar's are ([`scale_bar_kept`], #3501): the first and last of those
+/// always, unless the two would touch, and then only the first along the bar.
 pub(super) fn colorbar_plan(r: Rect, scale: &ColorScale, bar: &Bar, ppp: f32) -> ColorbarPlan {
     let px = label_px(bar.text_pt, ppp);
     let width = |s: &str| text::measure(s, px / 1.33, false);
@@ -185,7 +185,7 @@ pub(super) fn colorbar_plan(r: Rect, scale: &ColorScale, bar: &Bar, ppp: f32) ->
             plan.spilled += 1;
         }
     }
-    // Where even the two ends would touch, only the first is drawn: never one label over another.
+    // Where even the first and last would touch, only the first is drawn: never one label over another.
     let ends_touch = matches!((spans.first(), spans.last()), (Some(a), Some(b)) if spans.len() > 1 && a.1 + gap > b.0);
     let kept = if ends_touch { vec![0] } else { scale_bar_kept(&spans, 0, gap) };
     plan.labels = placed.into_iter().enumerate().filter(|(i, _)| kept.contains(i)).map(|(_, l)| l).collect();
