@@ -619,6 +619,8 @@ fn editable_gpkg_reload_observes_wal_refuses_every_dirty_kind_and_discards_only_
         .unwrap();
         let mut s = session();
         let id = s.run("gpkg.addLayer", &json!({"path": path, "table": "b"})).unwrap()["layer"].as_u64().unwrap() as u32;
+        s.map_mut().layer_mut(id).unwrap().dataset.fields.iter_mut().find(|f| f.name == "name").unwrap().alias = Some("Saved name".into());
+        let alias = |s: &Session| s.map().layer(id).unwrap().dataset.fields.iter().find(|f| f.name == "name").unwrap().alias.clone();
         match kind {
             "insert" => {
                 s.run("edit.addFeature", &json!({"layer": id, "geometry": {"type": "Point", "coordinates": [3.0, 49.0]}, "attributes": {"name": "local insert"}})).unwrap();
@@ -644,6 +646,7 @@ fn editable_gpkg_reload_observes_wal_refuses_every_dirty_kind_and_discards_only_
         assert_eq!(s.map().layer(id).unwrap().dataset, dirty);
         let result = s.run("layer.reloadData", &json!({"layer": id, "discardEdits": true})).unwrap();
         assert_eq!(result, json!({"layer": id, "path": path, "table": "b"}));
+        assert_eq!(alias(&s).as_deref(), Some("Saved name"));
         let fresh = &s.map().layer(id).unwrap().dataset;
         assert_eq!(fresh.features.len(), 2);
         assert_eq!(fresh.value(0, fresh.field_index("name").unwrap()), &Value::Text("external".into()));
@@ -661,6 +664,9 @@ fn editable_gpkg_reload_observes_wal_refuses_every_dirty_kind_and_discards_only_
         s.run("gpkg.saveEdits", &json!({"layer": id})).unwrap();
         let disk: String = c.query_row("SELECT name FROM b WHERE fid = 1", [], |r| r.get(0)).unwrap();
         assert_eq!(disk, "saved after reload", "saving must use the refreshed optimistic baseline");
+        s.run("edit.setValue", &json!({"layer": id, "row": 0, "field": "name", "value": "to discard"})).unwrap();
+        s.run("gpkg.discardEdits", &json!({"layer": id})).unwrap();
+        assert_eq!(alias(&s).as_deref(), Some("Saved name"));
         let untouched: i64 = c.query_row("SELECT count(*) FROM a", [], |r| r.get(0)).unwrap();
         assert_eq!(untouched, 1, "the selected table must not drift to the first table");
     }

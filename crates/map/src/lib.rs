@@ -621,6 +621,15 @@ impl Layer {
         Self::removed_fields_note(&self.dataset.fields, fresh)
     }
 
+    /// Gives `fresh` fields, read anew, the aliases the layer's own fields of those names have.
+    pub fn keep_aliases(&self, fresh: &mut [rustgis_data::Field]) {
+        for field in fresh {
+            if let Some(alias) = self.dataset.fields.iter().find(|saved| saved.name == field.name).and_then(|saved| saved.alias.clone()) {
+                field.alias = Some(alias);
+            }
+        }
+    }
+
     fn removed_fields_note(saved: &[rustgis_data::Field], fresh: &[rustgis_data::Field]) -> Option<String> {
         let removed: Vec<_> = saved.iter().filter(|saved| !fresh.iter().any(|field| field.name == saved.name)).collect();
         if removed.is_empty() {

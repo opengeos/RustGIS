@@ -396,6 +396,7 @@ fn install(s: &mut Session, prepared: Prepared) -> Result<(), String> {
             compatible(l, dataset.geometry_type, &dataset.fields, &input.path)?;
             let l = s.map_mut().layer_mut(id).ok_or("the layer no longer exists")?;
             notes.extend(l.removed_source_fields_note(&dataset.fields).map(rustgis_data::loss::Note::plain));
+            l.keep_aliases(&mut dataset.fields);
             let moved = l.labels.in_order().map(|class| class.moved.len()).sum();
             l.labels.default.moved.clear();
             l.labels.classes.iter_mut().for_each(|class| class.moved.clear());
