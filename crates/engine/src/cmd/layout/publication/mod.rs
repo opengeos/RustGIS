@@ -1768,6 +1768,8 @@ pub(in crate::cmd::layout) fn publication(s: &mut Session, p: &Value) -> CmdResu
     // and size, each surround's place, the ones moved, and the area (mm²) of those moved and of what
     // still covers the drawing.
     type Laid = (Option<(usize, f64, f64)>, Vec<(Surround, Rect)>, Vec<&'static str>, (f64, f64));
+    // Where a mosaic's key map numbers its panels: taken before any surround is placed.
+    let numbers = number_zones(s.map(), center, scale, (fx, fy, fw, fh), &cells, &panel_views);
     let lay_out = |homes: Homes, legend: (f64, f64)| -> Laid {
         let corner_of = |what: Surround| {
             surrounds.iter().find(|(kind, ..)| *kind == what).map(|&(kind, w, h)| {
@@ -1793,7 +1795,7 @@ pub(in crate::cmd::layout) fn publication(s: &mut Session, p: &Value) -> CmdResu
         let mut order: Vec<usize> = (0..spots.len()).collect();
         order.sort_by(|&a, &b| (spots[b].1.2 * spots[b].1.3).total_cmp(&(spots[a].1.2 * spots[a].1.3)));
         let mut moved: Vec<&'static str> = Vec::new();
-        let mut settled: Vec<Rect> = Vec::new();
+        let mut settled: Vec<Rect> = numbers.iter().map(|n| n.1).collect();
         for i in order {
             let (kind, home) = spots[i];
             let here = covered(home);
@@ -1823,7 +1825,9 @@ pub(in crate::cmd::layout) fn publication(s: &mut Session, p: &Value) -> CmdResu
         let cut = if lost > 1.0 { fw * fh / 2.0 + 10.0 * lost } else { 0.0 };
         // Surrounds left over each other (nowhere clear for one a larger one's corner took) cost ten
         // times their overlap, so an arrangement that keeps them apart wins.
-        let clash = 10.0 * overlap_area(&spots.iter().map(|(_, r)| *r).collect::<Vec<_>>());
+        // A panel's number left under one costs the same.
+        let hidden: f64 = numbers.iter().flat_map(|n| spots.iter().map(|(_, r)| overlap_area(&[n.1, *r]))).sum();
+        let clash = 10.0 * (overlap_area(&spots.iter().map(|(_, r)| *r).collect::<Vec<_>>()) + hidden);
         (legend_at, spots, moved, (shifted + dropped + cut + clash, over))
     };
     // Each arrangement tried laid out, and one picked ([`pick_arrangement`]): the least area moved
@@ -1940,6 +1944,14 @@ pub(in crate::cmd::layout) fn publication(s: &mut Session, p: &Value) -> CmdResu
             }
         }
         l.add("Extent Outline", (x0, y0, x1 - x0, y1 - y0), pub_card(Rgba::new(0, 0, 0, 0), Rgba::rgb(0x2B, 0x26, 0x20), 0.8, 0.0));
+    }
+    // A surround with nowhere else to go may still hide one: said.
+    for (n, zone) in &numbers {
+        for (kind, r) in &spots {
+            if overlap_area(&[*zone, *r]) > 0.0 {
+                warnings.push(format!("the {} covers panel {n}'s number on the key map: it found no other place", named(*kind)));
+            }
+        }
     }
     if surrounds.iter().any(|x| x.0 == Surround::Legend) && !spots.iter().any(|(kind, _)| *kind == Surround::Legend) {
         warnings.push(

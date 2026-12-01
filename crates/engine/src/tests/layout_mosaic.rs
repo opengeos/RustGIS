@@ -316,3 +316,35 @@ fn on_the_globe_panels_on_both_sides_of_180_are_on_the_side_the_key_map_faces() 
         assert!(off.abs() < 1.0, "{panels}: {center:?}");
     }
 }
+
+#[test]
+fn no_surround_covers_a_panels_number_on_the_key_map() {
+    // Open sea: with nothing to cover, each surround stays in its home corner.
+    let base = json!({"extent": [-30, -30, -20, -22], "northArrow": "always", "panels": [[-25.5, -26.5, -24.5, -25.5]]});
+    let (plain, _) = sheet(base.clone());
+    let guide = find(&plain, "Map Frame");
+    let ElementKind::MapFrame { center, scale, .. } = &guide.kind else { panic!("no frame") };
+    let cam = rustgis_map::layout::frame_camera(plain.map(), *center, *scale, 0.0, 0.0);
+    let pt = rustgis_map::layout::PT_PER_MM;
+    let names = ["Locator", "North Arrow", "Legend Box", "Scale Box"];
+    for home in names {
+        // A panel around the place the surround takes with none there.
+        let r = find(&plain, home);
+        let (x, y) = (r.x + r.w / 2.0 - guide.x, r.y + r.h / 2.0 - guide.y);
+        let at = plain.map().to_lonlat(cam.to_map(x * pt, y * pt, guide.w * pt, guide.h * pt)).unwrap();
+        let mut parts = base.clone();
+        parts["panels"] = json!([[at.x - 0.2, at.y - 0.2, at.x + 0.2, at.y + 0.2]]);
+        let (s, r) = sheet(parts);
+        let (px, py) = (guide.x + x, guide.y + y);
+        for name in names {
+            let Some(e) = elements(&s).iter().find(|e| e.name == name) else { continue };
+            let covers = px > e.x - 2.0 && px < e.x + e.w + 2.0 && py > e.y - 2.0 && py < e.y + e.h + 2.0;
+            assert!(!covers, "{home}: {name} covers the number at {px} {py}: {e:?} {r}");
+        }
+        assert!(has_all(&s, &names), "{home}: a surround is left out: {r}");
+    }
+}
+
+fn has_all(s: &Session, names: &[&str]) -> bool {
+    names.iter().all(|n| elements(s).iter().any(|e| e.name == *n))
+}

@@ -135,6 +135,32 @@ pub(super) fn add_panels(l: &mut Layout, map: &str, key: u32, cells: &[Cell], vi
     }
 }
 
+/// The side (mm) of the square a number on the key map takes: two digits of its 10 points, with
+/// their halo.
+const NUMBER_ZONE_MM: f64 = 6.0;
+
+/// The square around each panel's number on the key map, in page millimetres, with the panel's
+/// number: no surround goes there. The key map is at `center` and `scale`, in `key` on the page.
+pub(super) fn number_zones(
+    map: &rustgis_map::Map,
+    center: Coord,
+    scale: f64,
+    (x, y, w, h): Cell,
+    cells: &[Cell],
+    views: &[(Coord, f64)],
+) -> Vec<(usize, Cell)> {
+    cells
+        .iter()
+        .zip(views)
+        .enumerate()
+        .filter_map(|(i, (&(.., cw, ch), &(at, of)))| {
+            let (nx, ny) = crate::render::layout::extent_number_mm(map, center, scale, (w, h), (at, of, (cw, ch)))?;
+            let half = NUMBER_ZONE_MM / 2.0;
+            Some((i + 1, (x + nx - half, y + ny - half, NUMBER_ZONE_MM, NUMBER_ZONE_MM)))
+        })
+        .collect()
+}
+
 /// The warning naming the panels that lie wholly outside what the key map shows at `center` and
 /// `scale`, `size` mm large. On the globe the view's box is the whole
 /// world, so none is said there.
