@@ -2352,9 +2352,13 @@ fn clip_on(inp: &dyn Inputs, p: &Json, threads: Option<usize>, cache_bytes: Opti
                 return Ok::<_, String>(ClipMask::NoPolygon);
             };
             let ext = merc_extent(&m);
-            // Union even one polygon: collapsed rings have no filled area. Keep the original
-            // bounds too: rounding an edge must not hide a line the boolean overlay clips to it.
-            let mask = union_all(m.0.iter());
+            // A valid mask's edges stay exactly where they are, so it meets its neighbours along those
+            // they share: a union would round each mask to a grid of its own. Any other is unioned,
+            // even one polygon: collapsed rings have no filled area. Keep the original bounds too:
+            // rounding an edge must not hide a line the boolean overlay clips to it.
+            let valid = geo::CoordsIter::coords_count(&m) <= KEEP_WHOLE_COORDS
+                && crate::validity::check(Some(&in_plane(&m)), crate::validity::MAX_WORK).problems.is_empty();
+            let mask = if valid { m.orient(Direction::Default) } else { union_all(m.0.iter()) };
             let ext = ext.union(&merc_extent(&mask));
             Ok(if mask.0.is_empty() { ClipMask::NoArea } else { ClipMask::Mask(mask, ext) })
         },
@@ -14500,12 +14504,16 @@ mod tests {
                 .filter_map(|r| masks.features[*r].geometry.as_ref().and_then(to_multipolygon))
                 .collect();
             let whole = union_all(polys.iter().flat_map(|m| m.0.iter()));
+            let as_they_are = MultiPolygon::new(polys.iter().flat_map(|m| m.0.clone()).collect());
             let features = &inp.0.0["features"];
             let expected: Vec<_> = rows(&inp, &p, "input", features)
                 .into_iter()
                 .filter_map(|r| {
                     let f = &features.features[r];
-                    let g = part(&dissolved(f.geometry.as_ref()?), &whole, true)?;
+                    let g = f.geometry.as_ref()?;
+                    // A point on a mask's edge is in it, where the union's grid can move the edge off it.
+                    let mask = if matches!(g, Geometry::Point(_) | Geometry::MultiPoint(_)) { &as_they_are } else { &whole };
+                    let g = part(&dissolved(g), mask, true)?;
                     Some((f.attrs.clone(), g))
                 })
                 .collect();
@@ -14808,7 +14816,7 @@ mod tests {
         for y in [-1e-12, -0.01] {
             lines.push(Some(Geometry::Line(vec![vec![Coord::new(0.1, y), Coord::new(0.9, y)]])), vec![]);
         }
-        let whole = union_all(to_multipolygon(masks.features[0].geometry.as_ref().unwrap()).unwrap().0.iter());
+        let whole = to_multipolygon(masks.features[0].geometry.as_ref().unwrap()).unwrap();
         let expected: Vec<_> = lines.features.iter().filter_map(|f| part(f.geometry.as_ref().unwrap(), &whole, true)).collect();
         // The integer overlay snaps the near line onto the edge, but leaves the far line out.
         assert_eq!(expected.len(), 1);
@@ -16109,7 +16117,35 @@ mod tests {
         }
     }
 
-    /// A shared diagonal becomes a small positive-area overlap when the mask is normalized.
+    /// Masks that share an edge leave no gap along it: a triangle over one comes out in one part (#2573).
+    #[test]
+    fn clip_leaves_no_gap_between_masks_that_share_an_edge() {
+        let poly = |pts: &[(f64, f64)]| Geometry::Polygon(vec![vec![pts.iter().map(|&(x, y)| Coord::new(x, y)).collect()]]);
+        for (feature, one, other) in [
+            (
+                poly(&[(43.0, 72.28125), (43.2109375, 72.0), (43.0, 72.0), (43.0, 72.28125)]),
+                poly(&[(43.046875, 72.421875), (43.046875, 72.140625), (42.8359375, 72.140625), (43.046875, 72.421875)]),
+                poly(&[(42.8359375, 72.140625), (43.375, 72.140625), (42.8359375, 71.859375), (42.8359375, 72.140625)]),
+            ),
+            (
+                poly(&[(-99.5, 33.5), (-99.0, 33.5), (-99.0, 34.0), (-99.5, 33.5)]),
+                poly(&[(-99.75, 33.71875), (-99.25, 33.71875), (-99.25, 34.21875), (-99.75, 33.71875)]),
+                poly(&[(-99.25, 34.21875), (-99.25, 33.28125), (-98.75, 34.21875), (-99.25, 34.21875)]),
+            ),
+        ] {
+            let mut input = Dataset::new("input", GeometryType::Polygon, vec![]);
+            input.push(Some(feature), vec![]);
+            let mut masks = Dataset::new("masks", GeometryType::Polygon, vec![]);
+            masks.push(Some(one), vec![]);
+            masks.push(Some(other), vec![]);
+            let m = Map(HashMap::from([("input".into(), input), ("masks".into(), masks)]));
+            let out = layer(crate::run("clip", &m, &serde_json::json!({"input": "input", "clip": "masks"})).unwrap());
+            let Some(Geometry::Polygon(parts)) = &out.features[0].geometry else { panic!("a polygon") };
+            assert_eq!(parts.len(), 1, "{parts:?}");
+        }
+    }
+
+    /// A sliver of an overlap along a diagonal is kept and said; a diagonal only shared is no overlap.
     /// Count kept features once, across workers, without changing their geometry; an ordinary
     /// partial clip needs no notice.
     #[test]
@@ -16119,7 +16155,16 @@ mod tests {
         let (x, y, d) = (-89.7, 35.05, 0.01);
         let tract = poly(&[(x, y), (x + d, y + d), (x - d, y + d), (x, y)]);
         let town = poly(&[(x, y), (x + d, y + d), (x + 6.0 * d, y - 0.3 * d), (x, y)]);
-        let mask = union_all(to_multipolygon(&town).unwrap().0.iter());
+        let mut touching = Dataset::new("touching", GeometryType::Polygon, vec![]);
+        touching.push(Some(tract.clone()), vec![]);
+        let mut beside = Dataset::new("beside", GeometryType::Polygon, vec![]);
+        beside.push(Some(town), vec![]);
+        let m = Map(HashMap::from([("touching".into(), touching), ("beside".into(), beside)]));
+        let r = clip_on(&m, &serde_json::json!({"input": "touching", "clip": "beside"}), Some(1), None).unwrap();
+        assert_eq!(r.messages, ["Clip: 0 features kept"]);
+        let e = 2e-9;
+        let town = poly(&[(x - e, y), (x + d - e, y + d), (x + 6.0 * d, y - 0.3 * d), (x - e, y)]);
+        let mask = to_multipolygon(&town).unwrap().orient(Direction::Default);
         // The old part path keeps this sliver: exactly-zero checks miss it. Keep its coordinates
         // bit for bit, and count the two output features rather than dropped boundary contacts.
         let expected = part(&tract, &mask, true).unwrap();
