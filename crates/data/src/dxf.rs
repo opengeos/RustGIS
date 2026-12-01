@@ -669,6 +669,12 @@ fn used_point(g: &G, x: i32, loss: &mut PathLoss) -> Option<P3> {
     Some(point)
 }
 
+/// An optional point may be absent. Once any of its axes is supplied, its XY must be readable;
+/// the outer Option rejects malformed input, while the inner one preserves the format's omission.
+fn optional_used_point(g: &G, x: i32, loss: &mut PathLoss) -> Option<Option<P3>> {
+    if [x, x + 10, x + 20].into_iter().all(|code| g.s(code).is_none()) { Some(None) } else { used_point(g, x, loss).map(Some) }
+}
+
 /// A block base or insertion point defaults missing axes to zero, but rejects supplied unreadable
 /// XY. An unreadable Z is counted and validated when a selected child actually uses the placement.
 fn placement_point(g: &G, loss: &mut PathLoss) -> Option<P3> {
@@ -868,7 +874,14 @@ fn entity(kind: &'static str, g: &G, vertices: &[Record], loss: &mut PathLoss) -
             // length).
             let vertical = if kind == "TEXT" { g.i(73) } else { g.i(74) };
             let justified = g.i(72).unwrap_or(0) != 0 || vertical.unwrap_or(0) != 0;
-            let p = if justified { used_point(g, 11, loss).or_else(|| used_point(g, 10, loss))? } else { used_point(g, 10, loss)? };
+            let p = if justified {
+                match optional_used_point(g, 11, loss)? {
+                    Some(point) => point,
+                    None => used_point(g, 10, loss)?,
+                }
+            } else {
+                used_point(g, 10, loss)?
+            };
             Shape::Point(ocs.apply(p))
         }
         "MTEXT" => Shape::Point(used_point(g, 10, loss)?),
@@ -876,7 +889,7 @@ fn entity(kind: &'static str, g: &G, vertices: &[Record], loss: &mut PathLoss) -
             let (a, b, c) = (used_point(g, 10, loss)?, used_point(g, 11, loss)?, used_point(g, 12, loss)?);
             // A solid's corners zigzag: 1, 2, then 4 and 3.
             let mut ring = vec![a, b];
-            match used_point(g, 13, loss) {
+            match optional_used_point(g, 13, loss)? {
                 Some(d) if d != c => ring.extend([d, c]),
                 _ => ring.push(c),
             }
@@ -886,7 +899,7 @@ fn entity(kind: &'static str, g: &G, vertices: &[Record], loss: &mut PathLoss) -
         "3DFACE" => {
             let (a, b, c) = (used_point(g, 10, loss)?, used_point(g, 11, loss)?, used_point(g, 12, loss)?);
             let mut ring = vec![a, b, c];
-            if let Some(d) = used_point(g, 13, loss).filter(|d| *d != c) {
+            if let Some(d) = optional_used_point(g, 13, loss)?.filter(|d| *d != c) {
                 ring.push(d);
             }
             ring.push(a);
@@ -2231,6 +2244,78 @@ mod tests {
             assert_eq!(notes.len(), usize::from(bad));
             if bad {
                 assert_eq!(notes[0].text, "1 polyface face with a missing vertex was left out");
+            }
+        }
+    }
+
+    /// Omitted or repeated fourth corners make triangles; supplied malformed ones omit the face.
+    #[test]
+    fn optional_face_corners_distinguish_omitted_from_unreadable() {
+        for kind in ["SOLID", "TRACE", "3DFACE"] {
+            let c = if kind == "3DFACE" { Coord::new(2.0, 2.0) } else { Coord::new(0.0, 2.0) };
+            let fourth = if kind == "3DFACE" { "13 0 23 2" } else { "13 2 23 2" };
+            let duplicate = if kind == "3DFACE" { "13 2 23 2" } else { "13 0 23 2" };
+            for (point, bad, quad) in [
+                ("", false, false),
+                (fourth, false, true),
+                (duplicate, false, false),
+                ("13 bad 23 2", true, false),
+                ("13 2 23 bad", true, false),
+                ("23 2", true, false),
+            ] {
+                let text = format!(
+                    "0 SECTION 2 ENTITIES 0 POINT 10 9 20 9 0 {kind} 10 0 20 0 11 2 21 0 12 {} 22 {} {point} 0 ENDSEC 0 EOF",
+                    c.x, c.y
+                );
+                let bytes = text.split_whitespace().collect::<Vec<_>>().join("\n") + "\n";
+                let got = read("a.dxf", bytes.as_bytes(), &Options { crs: Some(Crs::LonLat), ..Options::default() }).unwrap();
+                let polygons: Vec<_> = got
+                    .iter()
+                    .flat_map(|(ds, _)| ds.features.iter())
+                    .filter_map(|f| match &f.geometry {
+                        Some(Geometry::Polygon(p)) => Some(p),
+                        _ => None,
+                    })
+                    .collect();
+                assert_eq!(polygons.len(), usize::from(!bad), "{kind} {point}");
+                assert_eq!(got[0].1.skipped, usize::from(bad));
+                assert_eq!(got[0].1.messages.len(), usize::from(bad));
+                if bad {
+                    assert_eq!(got[0].1.messages[0].loss, Some(crate::loss::LossCode::DroppedFeature));
+                } else {
+                    let corners = if quad {
+                        vec![Coord::new(0.0, 0.0), Coord::new(2.0, 0.0), Coord::new(2.0, 2.0), Coord::new(0.0, 2.0), Coord::new(0.0, 0.0)]
+                    } else {
+                        vec![Coord::new(0.0, 0.0), Coord::new(2.0, 0.0), c, Coord::new(0.0, 0.0)]
+                    };
+                    assert_eq!(polygons[0], &vec![vec![corners]]);
+                }
+            }
+        }
+    }
+
+    /// Only an absent alignment point falls back; unselected alignment data remains unused.
+    #[test]
+    fn text_alignment_distinguishes_omitted_from_unreadable() {
+        for kind in ["TEXT", "ATTRIB", "ATTDEF"] {
+            for justified in [false, true] {
+                for (point, bad) in [("", false), ("11 2 21 3", false), ("11 bad 21 3", true), ("11 2 21 bad", true), ("21 3", true)] {
+                    let align = usize::from(justified);
+                    let text =
+                        format!("0 SECTION 2 ENTITIES 0 POINT 10 9 20 9 0 {kind} 70 2 1 a 72 {align} 10 5 20 6 {point} 0 ENDSEC 0 EOF");
+                    let bytes = text.split_whitespace().collect::<Vec<_>>().join("\n") + "\n";
+                    let got = read("a.dxf", bytes.as_bytes(), &Options { crs: Some(Crs::LonLat), ..Options::default() }).unwrap();
+                    let skipped = justified && bad;
+                    assert_eq!(got[0].0.features.len(), if skipped { 1 } else { 2 }, "{kind} {justified} {point}");
+                    assert_eq!(got[0].1.skipped, usize::from(skipped));
+                    assert_eq!(got[0].1.messages.len(), usize::from(skipped));
+                    if skipped {
+                        assert_eq!(got[0].1.messages[0].loss, Some(crate::loss::LossCode::DroppedFeature));
+                    } else {
+                        let expected = if justified && !point.is_empty() { Coord::new(2.0, 3.0) } else { Coord::new(5.0, 6.0) };
+                        assert_eq!(got[0].0.features[1].geometry, Some(Geometry::Point(expected)));
+                    }
+                }
             }
         }
     }
