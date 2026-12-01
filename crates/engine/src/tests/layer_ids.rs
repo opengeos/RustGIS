@@ -151,3 +151,49 @@ fn an_unknown_raster_id_is_said_as_such() {
         assert!(error.contains("no layer with id 9999"), "{command}: {error}");
     }
 }
+
+/// The sample world and dem with a second layer added, then renamed to `name`: the map then has
+/// two layers of that name. Gives the session, the layer a name finds and the other one's id.
+fn twice_named(name: &str, data: Value) -> (Session, u32, u32) {
+    let (mut s, _) = with_dem();
+    let added = s.run("layer.addDataBytes", &data).unwrap();
+    let id = added["layer"].as_u64().unwrap() as u32;
+    s.run("layer.rename", &json!({"layer": id, "name": name})).unwrap();
+    let found = s.map().layer_by_name(name).unwrap().id;
+    let other =
+        s.map().layers.iter().map(|l| l.id).find(|i| *i != found && s.map().layer(*i).unwrap().name.eq_ignore_ascii_case(name)).unwrap();
+    (s, found, other)
+}
+
+#[test]
+fn an_id_whose_name_another_layer_has_is_refused_where_the_name_is_looked_up() {
+    let (mut s, found, other) = twice_named("dem", json!({"fileName": "dem.tif", "data": dem_b64()}));
+    let square = json!([[10.005, 45.005], [10.015, 45.005], [10.015, 45.015], [10.005, 45.015]]);
+    for layer in [json!(other), json!(other.to_string())] {
+        let error = s.run("raster.editPixels", &json!({"layer": layer, "polygon": square, "value": 1})).unwrap_err();
+        assert!(error.contains("two layers are named 'dem'"), "{error}");
+    }
+    // The layer the name finds is the one the id gives.
+    s.run("raster.editPixels", &json!({"layer": found, "polygon": square, "value": 1})).unwrap();
+}
+
+#[test]
+fn a_layout_series_and_a_report_refuse_an_id_whose_name_another_layer_has() {
+    use base64::Engine as _;
+    let square = json!([[[10.0, 45.0], [10.01, 45.0], [10.01, 45.01], [10.0, 45.01], [10.0, 45.0]]]);
+    let places = json!({"type": "FeatureCollection", "features": [
+        {"type": "Feature", "properties": {"name": "a"}, "geometry": {"type": "Polygon", "coordinates": square}},
+    ]});
+    let data = base64::engine::general_purpose::STANDARD.encode(places.to_string());
+    let (mut s, found, other) = twice_named("Countries", json!({"fileName": "places.geojson", "data": data}));
+    s.run("layout.new", &json!({"page": "a4", "template": "map"})).unwrap();
+    for (command, params) in [("layout.series", json!({"nameField": "name"})), ("report.new", json!({"name": "A", "fields": ["name"]}))] {
+        let mut by_other = params.clone();
+        by_other["layer"] = json!(other);
+        let error = s.run(command, &by_other).unwrap_err();
+        assert!(error.contains("two layers are named 'Countries'"), "{command}: {error}");
+        let mut by_found = params;
+        by_found["layer"] = json!(found);
+        s.run(command, &by_found).unwrap();
+    }
+}
