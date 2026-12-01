@@ -774,9 +774,19 @@ fn command_uses_legend_patch_size(id: &str, params: &Value) -> bool {
         "layout.import" | "report.existingTemplate" => {
             imported_layout_uses(id, params, &["\"patch_width\"", "\"patch_height\""], legend_patch_features)
         }
+        // It opens its `text` only, whatever else the step holds.
+        "project.openText" => params.get("text").and_then(Value::as_str).is_some_and(text_gives_legend_patch_size),
         "script.run" => params.get("script").and_then(Value::as_str).is_some_and(|s| script_uses(s, command_uses_legend_patch_size)),
         _ => false,
     }
+}
+
+/// Whether a project's saved text requires `layout-legend-patch-size`: for its layouts, its steps
+/// or its notebooks. Parsed only when the text names a key, either way it is written, may hide it
+/// ([`may_hide_a_key`]), or holds a step's base64 `data` ([`names_data`]).
+fn text_gives_legend_patch_size(text: &str) -> bool {
+    (["patch_width", "patch_height"].iter().any(|key| text.contains(key)) || may_hide_a_key(text) || names_data(text))
+        && inline_project_requires(text, "layout-legend-patch-size") == Some(true)
 }
 
 /// Whether a layout element is a legend whose patches aren't at the default size.
@@ -2093,6 +2103,11 @@ mod tests {
                 let frame = element(&s, "mapFrame");
                 s.run("layout.update", &json!({"element": frame, "extentNumbers": true})).unwrap();
             }
+            "layout-legend-patch-size" if wanted => {
+                s.run("layout.new", &json!({"template": "map"})).unwrap();
+                let legend = s.project.layouts[0].elements.iter().find(|e| e.kind.code() == "legend").unwrap().id;
+                s.run("layout.update", &json!({"element": legend, "patchWidth": 20})).unwrap();
+            }
             "layout-north-arrow-font" if wanted => {
                 s.run("layout.addElement", &json!({"kind": "northArrow", "font": "serif"})).unwrap();
             }
@@ -2108,8 +2123,9 @@ mod tests {
     /// as saved, without its header, from a script and from a step of a step (#3530).
     #[test]
     fn the_checks_of_an_inline_project_read_nothing_it_names() {
-        let checks: [(&str, CommandCheck); 4] = [
+        let checks: [(&str, CommandCheck); 5] = [
             ("shaded-relief-generalize", command_sets_generalize),
+            ("layout-legend-patch-size", command_uses_legend_patch_size),
             ("layout-extent-numbers", command_numbers_extents),
             ("layout-north-arrow-font", command_uses_north_arrow_font),
             ("layout-scale-bar-font", command_uses_scale_bar_font),

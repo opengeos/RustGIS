@@ -819,6 +819,7 @@ impl Patch {
         (self.width * size * ppp, self.height * size * ppp)
     }
 }
+
 /// The room between a legend's columns, in points.
 pub(super) const LEGEND_COLUMN_GAP: f32 = 10.0;
 
