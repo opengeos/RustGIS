@@ -666,6 +666,15 @@ fn used_point(g: &G, x: i32, loss: &mut PathLoss) -> Option<P3> {
     Some(point)
 }
 
+/// A block base or insertion point defaults missing axes to zero, but rejects supplied unreadable
+/// XY. An unreadable Z is counted and validated when a selected child actually uses the placement.
+fn placement_point(g: &G, loss: &mut PathLoss) -> Option<P3> {
+    let x = g.s(10).map_or(Some(0.0), num)?;
+    let y = g.s(20).map_or(Some(0.0), num)?;
+    loss.unreadable_z += u64::from(g.s(30).is_some() && g.f(30).is_none());
+    Some([x, y, g.f(30).unwrap_or(0.0)])
+}
+
 /// Reads one record as an entity (POLYLINE with its VERTEX records). `None` when it can't be read.
 /// Cancellation also stops the Option-based builders; the caller checks and propagates it.
 fn entity(kind: &'static str, g: &G, vertices: &[Record], loss: &mut PathLoss) -> Option<Shape> {
@@ -886,7 +895,7 @@ fn entity(kind: &'static str, g: &G, vertices: &[Record], loss: &mut PathLoss) -
         },
         "INSERT" => Shape::Insert(Insert {
             block: g.s(2)?.trim().to_string(),
-            at: used_point(g, 10, loss).unwrap_or([0.0; 3]),
+            at: placement_point(g, loss)?,
             scale: [g.f(41).unwrap_or(1.0), g.f(42).unwrap_or(1.0), g.f(43).unwrap_or(1.0)],
             rotation: g.f(50).unwrap_or(0.0),
             extrusion: g.extrusion(),
@@ -1191,11 +1200,11 @@ fn append(ring: &mut Vec<P3>, mut piece: Vec<P3>) {
     ring.extend(piece);
 }
 
-/// A block's placement and entities; an unreadable supplied base height is checked only if used.
+/// A block's placement and entities; an unreadable supplied base coordinate is checked only if used.
 struct Block {
     base: P3,
     entities: Vec<Ent>,
-    invalid_z: bool,
+    invalid_placement: bool,
 }
 
 /// A drawing's layers (name → colour, linetype) and blocks (name → base point and entities).
@@ -1260,12 +1269,14 @@ fn drawing(records: &[Record]) -> Result<Drawing> {
                 if section == "BLOCKS" {
                     if r.kind == "BLOCK" {
                         let name = g.s(2).map(str::trim).unwrap_or("").to_string();
+                        let mut loss = PathLoss::default();
+                        let base = placement_point(&g, &mut loss);
                         block = Some((
                             name,
                             Block {
-                                base: g.pt(10).unwrap_or([0.0; 3]),
+                                base: base.unwrap_or([0.0; 3]),
                                 entities: Vec::new(),
-                                invalid_z: g.s(30).is_some() && g.f(30).is_none(),
+                                invalid_placement: base.is_none() || loss.unreadable_z > 0,
                             },
                         ));
                         block_lost = LostCounts::new();
@@ -1373,8 +1384,8 @@ struct Inherit<'a> {
     color: Option<i64>,
     linetype: Option<&'a str>,
     block: Option<&'a str>,
-    /// An unreadable base/insertion height on the path; ignored for unselected or undrawn content.
-    invalid_z: bool,
+    /// An unreadable base/insertion coordinate on the path; ignored for unselected or undrawn content.
+    invalid_placement: bool,
     paper: bool,
 }
 
@@ -1541,7 +1552,7 @@ fn emit(
                 out.cut += 1;
                 continue;
             }
-            let Some(Block { base, entities: inner, invalid_z }) = d.blocks.get(&key) else {
+            let Some(Block { base, entities: inner, invalid_placement }) = d.blocks.get(&key) else {
                 // A dimension without its block: the lines and text it describes.
                 if !ins.fallback.is_empty() {
                     let drawn: Vec<Ent> = ins
@@ -1593,7 +1604,7 @@ fn emit(
                         color: Some(color),
                         linetype: linetype().or(from.linetype),
                         block: Some(ins.block.as_str()),
-                        invalid_z: from.invalid_z || *invalid_z || (e.kind == "INSERT" && e.loss.unreadable_z > 0),
+                        invalid_placement: from.invalid_placement || *invalid_placement || (e.kind == "INSERT" && e.loss.unreadable_z > 0),
                         paper: from.paper || e.paper,
                     };
                     let lost = stack.last().and_then(|k| d.block_lost.get(k));
@@ -1687,9 +1698,9 @@ fn emit(
             out.cut += 1;
             continue;
         };
-        if from.invalid_z {
+        if from.invalid_placement {
             return Err(DataError::Format(
-                "a placed block has an unreadable supplied Z value; correct its base or insertion height before importing".into(),
+                "a placed block has an unreadable supplied coordinate; correct its base or insertion point before importing".into(),
             ));
         }
         let attrs = vec![
@@ -1760,7 +1771,7 @@ pub fn read(file_name: &str, bytes: &[u8], opts: &Options) -> Result<Vec<(Datase
         unread: BTreeMap::new(),
         bad: 0,
     };
-    let none = Inherit { layer: None, layer_key: None, color: None, linetype: None, block: None, invalid_z: false, paper: false };
+    let none = Inherit { layer: None, layer_key: None, color: None, linetype: None, block: None, invalid_placement: false, paper: false };
     emit(&d, &d.entities, Some(&d.lost), &Xf::ID, none, 0, &mut Vec::new(), opts, &mut out)?;
 
     let mut report = ReadReport::default();
@@ -2233,6 +2244,50 @@ mod tests {
         }
     }
 
+    /// Missing placement axes default to zero; supplied unreadable axes never place a block there.
+    #[test]
+    fn unreadable_placement_xy_never_draws_at_origin() {
+        for base in [false, true] {
+            for (point, inserted, based) in [
+                ("", Some([1.0, 2.0]), Some([1.0, 2.0])),
+                ("10 0 20 0", Some([1.0, 2.0]), Some([1.0, 2.0])),
+                ("10 3 20 4", Some([4.0, 6.0]), Some([-2.0, -2.0])),
+                ("10 bad 20 0", None, None),
+                ("10 0 20 bad", None, None),
+                ("20 bad", None, None),
+                ("10 3", Some([4.0, 2.0]), Some([-2.0, 2.0])),
+                ("20 4", Some([1.0, 6.0]), Some([1.0, -2.0])),
+            ] {
+                let (base_point, insert_point) = if base { (point, "") } else { ("", point) };
+                let text = format!(
+                    "0 SECTION 2 BLOCKS 0 BLOCK 2 b {base_point} 0 POINT 10 1 20 2 0 ENDBLK 0 ENDSEC
+                     0 SECTION 2 ENTITIES 0 POINT 8 safe 10 9 20 9 0 INSERT 8 placed 2 b {insert_point} 0 ENDSEC 0 EOF"
+                );
+                let bytes = text.split_whitespace().collect::<Vec<_>>().join("\n") + "\n";
+                let result = read("a.dxf", bytes.as_bytes(), &Options { crs: Some(Crs::LonLat), ..Options::default() });
+                if base && based.is_none() {
+                    assert!(result.unwrap_err().to_string().contains("unreadable supplied coordinate"), "{point}");
+                    continue;
+                }
+                let layers = result.unwrap();
+                assert_eq!(layers.len(), 1);
+                let (ds, report) = &layers[0];
+                let mut expected = vec![Some(Geometry::Point(Coord::new(9.0, 9.0)))];
+                if let Some([x, y]) = if base { based } else { inserted } {
+                    expected.push(Some(Geometry::Point(Coord::new(x, y))));
+                }
+                assert_eq!(ds.features.iter().map(|f| f.geometry.clone()).collect::<Vec<_>>(), expected, "base={base} {point}");
+                let skipped = usize::from(inserted.is_none());
+                assert_eq!(report.skipped, skipped);
+                assert_eq!(report.messages.len(), skipped);
+                if skipped > 0 {
+                    assert_eq!(report.messages[0].loss, Some(crate::loss::LossCode::DroppedFeature));
+                    assert!(report.messages[0].text.starts_with("1 entities couldn't be read or placed"));
+                }
+            }
+        }
+    }
+
     /// A supplied unreadable height is distinct from an omitted optional height.
     #[test]
     fn loss_coverage_unreadable_entity_height() {
@@ -2284,7 +2339,7 @@ mod tests {
             );
             let bytes = text.split_whitespace().collect::<Vec<_>>().join("\n") + "\n";
             let opts = Options { crs: Some(Crs::LonLat), ..Options::default() };
-            assert!(read("a.dxf", bytes.as_bytes(), &opts).unwrap_err().to_string().contains("unreadable supplied Z value"));
+            assert!(read("a.dxf", bytes.as_bytes(), &opts).unwrap_err().to_string().contains("unreadable supplied coordinate"));
             assert!(layers("a.dxf", bytes.as_bytes()).is_ok());
             assert!(read("a.dxf", bytes.as_bytes(), &Options { blocks: false, ..opts }).is_ok());
             assert!(read("a.dxf", bytes.as_bytes(), &Options { layer: Some("safe"), ..opts }).is_ok());
