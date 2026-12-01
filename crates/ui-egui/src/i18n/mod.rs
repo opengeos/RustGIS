@@ -386,6 +386,10 @@ pub fn tr(lang: Lang, s: &str) -> &str {
         return t;
     }
     if lang == Lang::EN {
+        #[cfg(all(test, target_os = "linux"))]
+        if pseudo::on() {
+            return pseudo::pad(s);
+        }
         return s;
     }
     plugin_tr(lang, s).unwrap_or(s)
@@ -745,5 +749,7 @@ macro_rules! tl_raw {
 
 #[cfg(test)]
 mod boundary_tests;
+#[cfg(all(test, target_os = "linux"))]
+pub(crate) mod pseudo;
 #[cfg(test)]
 mod tests;

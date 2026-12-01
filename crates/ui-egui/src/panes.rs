@@ -3541,7 +3541,7 @@ pub(crate) fn poll_geolibre_install(app: &mut RustGisApp, ctx: &egui::Context) {
                     save("geolibre_runner", &path);
                 }
                 app.gp.install_error = None;
-                let count = rustgis_engine::cmd::gp::geolibre_status()["tools"].as_u64().unwrap_or(0);
+                let count = geolibre_status()["tools"].as_u64().unwrap_or(0);
                 let key = if count == 1 { "GeoLibre tool installed: {count} tool" } else { "GeoLibre tools installed: {count} tools" };
                 app.session.notify(crate::i18n::fmt(key, &[("count", &count.to_string())]), false);
             }
@@ -3579,7 +3579,7 @@ fn geolibre_install_progress(ui: &mut Ui, install: &std::sync::Mutex<Install>) {
 fn geolibre_card(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
     // Read directly, not through Session::run: a command each frame would bump the session's
     // revision and make the views redraw. The status itself is cached in the runner module.
-    let status = rustgis_engine::cmd::gp::geolibre_status();
+    let status = geolibre_status();
     if status["supported"] != true {
         // A phone's build leaves the suite out (its runner is a program, which a phone's apps
         // can't start): said where the card would be, so the tools aren't simply missing (#1902).
@@ -3708,7 +3708,7 @@ fn geolibre_passed_over(app: &RustGisApp, ui: &mut Ui, t: &Tokens, shown_below: 
 /// put in place (not one of the user's own, found with Locate… or on the `PATH`); in the
 /// browser, the loaded tools, which then stop loading at startup.
 fn geolibre_uninstall(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
-    let status = rustgis_engine::cmd::gp::geolibre_status();
+    let status = geolibre_status();
     let web = status["web"] == true;
     if !web && status["installed"] != true {
         return;
@@ -5368,6 +5368,16 @@ fn transparency_drag(app: &mut RustGisApp, ui: &Ui, r: &egui::Response, l: &Laye
             let _ = app.run("layer.transparency", json!({"value": x}));
         },
     );
+}
+
+/// The GeoLibre runner's status, as `gp::geolibre_status` gives it. The layout tests see none
+/// installed on every machine, as most people first do.
+fn geolibre_status() -> Value {
+    #[cfg(all(test, target_os = "linux"))]
+    if crate::i18n::pseudo::on() {
+        return json!({"supported": true, "web": false, "available": false, "installed": false, "tools": 0});
+    }
+    rustgis_engine::cmd::gp::geolibre_status()
 }
 
 /// The classification methods in alphabetical order of their names in the interface language.
