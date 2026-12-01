@@ -7926,7 +7926,8 @@ impl RustGisApp {
         inuse::follow(self, &ctx);
         chrome::shortcuts(self, &ctx);
         panes::follow_layer_filter(self);
-        // A Zarr summary or point series, a trend, a workflow, an export or a read running on its thread lands
+        // A Zarr summary or point series, a trend, a workflow, an export, a read or a preview the Layout
+        // Wizard left, running on its thread, lands
         // whatever is in view, the File menu's backstage too, so a project saved there holds it
         // (all are looked at: `|`, not `||`), and the frames go on while one runs so it's taken
         // when it ends.
@@ -7937,6 +7938,7 @@ impl RustGisApp {
             | analysispane::land_job(self)
             | exportjob::land(self)
             | readjob::land(self)
+            | publicationwizard::land_left(self)
         {
             ctx.request_repaint_after(std::time::Duration::from_millis(200));
         }
