@@ -21,7 +21,8 @@ pub(super) fn check(entries: &[(String, Vec<u8>)]) -> Result<()> {
         parts.insert(part_name(name), (name.as_str(), data.as_slice()));
     }
     let Some((_, mut workbook)) = parts.get("xl/workbook.bin").copied() else { return Ok(()) };
-    let targets = match parts.get("xl/_rels/workbook.bin.rels") {
+    // Unlike binary parts, calamine opens workbook relationships by their exact ZIP name.
+    let targets = match entries.iter().rev().find(|(name, _)| name == "xl/_rels/workbook.bin.rels") {
         Some((_, data)) => relationships(data)?,
         None => HashMap::new(),
     };
@@ -42,8 +43,8 @@ pub(super) fn check(entries: &[(String, Vec<u8>)]) -> Result<()> {
         let end = (length as usize).checked_mul(2).and_then(|n| n.checked_add(12)).ok_or_else(damaged)?;
         let id = encoding_rs::UTF_16LE.decode(payload.get(12..end).ok_or_else(damaged)?).0;
         let target = targets.get(id.as_ref()).ok_or_else(|| DataError::Format("an XLSB sheet has no workbook relationship".into()))?;
-        // These are the three sheet directories the pinned reader accepts. Other targets are
-        // refused by it before reading cells; chart/dialog paths can still contain cell records.
+        // Only these three first path segments pass the pinned reader's sheet-type check.
+        // It refuses every other target before cells are read, including leading / or ./ paths.
         if !matches!(target.split('/').next(), Some("worksheets" | "chartsheets" | "dialogsheets")) {
             continue;
         }
@@ -66,7 +67,7 @@ fn part_name(name: &str) -> String {
 /// Resolves workbook relationship IDs with the existing streaming XML reader. No namespace
 /// tree or recursion is built; target strings are decoded without interpreting them as URLs.
 fn relationships(data: &[u8]) -> Result<HashMap<String, String>> {
-    use quick_xml::{XmlVersion, events::Event};
+    use quick_xml::{escape::unescape, events::Event};
     let mut reader = quick_xml::Reader::from_reader(data);
     let mut targets = HashMap::new();
     loop {
@@ -78,16 +79,15 @@ fn relationships(data: &[u8]) -> Result<HashMap<String, String>> {
                 let mut target = None;
                 for attribute in element.attributes() {
                     let attribute = attribute.map_err(|e| DataError::Format(format!("XLSB workbook relationships: {e}")))?;
-                    if matches!(attribute.key.as_ref(), "Id" | "Target") {
-                        let value = attribute
-                            .normalized_value(XmlVersion::Implicit1_0)
-                            .map_err(|e| DataError::Format(format!("XLSB workbook relationships: {e}")))?
-                            .into_owned();
-                        if attribute.key.as_ref() == "Id" {
-                            id = Some(value);
-                        } else {
-                            target = Some(value);
-                        }
+                    if attribute.key.as_ref() == "Id" {
+                        // calamine compares the raw ID with the workbook's UTF-16 key.
+                        id = Some(attribute.value.into_owned());
+                    } else if attribute.key.as_ref() == "Target" {
+                        target = Some(
+                            unescape(&attribute.value)
+                                .map_err(|e| DataError::Format(format!("XLSB workbook relationships: {e}")))?
+                                .into_owned(),
+                        );
                     }
                 }
                 if let (Some(id), Some(target)) = (id, target) {
@@ -135,14 +135,30 @@ fn damaged() -> DataError {
 
 /// Only record boundaries are interpreted; bytes resembling a record inside cell data are ignored.
 fn check_sheet(mut data: &[u8]) -> Result<()> {
-    let mut in_data = false;
+    let (mut dimensions, mut in_data) = (false, false);
+    let mut skip_until = None;
     while let Some((kind, _)) = record(&mut data)? {
         crate::progress::check()?;
-        if kind == 145 {
-            // BrtBeginSheetData
-            in_data = true;
-        } else if kind == 146 && in_data {
-            // BrtEndSheetData
+        // Match XlsbCellsReader's search: dimensions first, then data after view/AC/column
+        // blocks. Markers skipped in either search cannot terminate the later cell stream.
+        if !dimensions {
+            dimensions = kind == 0x94;
+        } else if !in_data {
+            if let Some(end) = skip_until {
+                if kind == end {
+                    skip_until = None;
+                }
+            } else if kind == 0x91 {
+                in_data = true;
+            } else {
+                skip_until = match kind {
+                    0x85 => Some(0x86),
+                    0x25 => Some(0x26),
+                    0x186 => Some(0x187),
+                    _ => None,
+                };
+            }
+        } else if kind == 0x92 {
             return Ok(());
         }
         // calamine 0.38 skips these short-cell encodings without yielding their values.
@@ -252,7 +268,74 @@ mod tests {
         }
     }
 
-    /// An end marker before sheet data cannot hide cells the workbook reader still consumes.
+    /// Case aliases of relationship parts cannot redirect preflight from the reader's exact part.
+    #[test]
+    fn relationship_part_lookup_matches_the_reader() {
+        let clean = crate::zip::read(include_bytes!("../../../engine/testdata/reading-losses/book-clean.xlsb")).unwrap();
+        let clean_sheet = &clean.iter().find(|(name, _)| name == "xl/worksheets/sheet1.bin").unwrap().1;
+        for short in [false, true] {
+            let original: &[u8] = if short {
+                include_bytes!("../../../engine/testdata/reading-losses/book-short.xlsb")
+            } else {
+                include_bytes!("../../../engine/testdata/reading-losses/book-clean.xlsb")
+            };
+            for variant_last in [false, true] {
+                let mut entries = crate::zip::read(original).unwrap();
+                let rels = &entries.iter().find(|(name, _)| name == "xl/_rels/workbook.bin.rels").unwrap().1;
+                let variant = (
+                    "XL/_RELS/WORKBOOK.BIN.RELS".into(),
+                    String::from_utf8(rels.clone()).unwrap().replace("sheet1.bin", "other.bin").into_bytes(),
+                );
+                if variant_last {
+                    entries.push(variant);
+                } else {
+                    entries.insert(0, variant);
+                }
+                entries.push(("xl/worksheets/other.bin".into(), clean_sheet.clone()));
+                let bytes = crate::zip::write(&entries).unwrap();
+                let result = crate::sheets::read(&bytes, "a", None, &Default::default());
+                if short {
+                    assert!(result.unwrap_err().to_string().contains("unsupported XLSB short-cell records"));
+                } else {
+                    let (ds, report) = result.unwrap();
+                    assert_eq!(ds.features[0].attrs, [crate::Value::Int(7), crate::Value::Null]);
+                    assert!(report.messages.is_empty());
+                }
+            }
+        }
+    }
+
+    /// Escaped relationship IDs remain distinct, as they do in the workbook reader's raw lookup.
+    #[test]
+    fn relationship_ids_match_the_readers_raw_keys() {
+        let clean = crate::zip::read(include_bytes!("../../../engine/testdata/reading-losses/book-clean.xlsb")).unwrap();
+        let clean_sheet = &clean.iter().find(|(name, _)| name == "xl/worksheets/sheet1.bin").unwrap().1;
+        for short in [false, true] {
+            let original: &[u8] = if short {
+                include_bytes!("../../../engine/testdata/reading-losses/book-short.xlsb")
+            } else {
+                include_bytes!("../../../engine/testdata/reading-losses/book-clean.xlsb")
+            };
+            let mut entries = crate::zip::read(original).unwrap();
+            let rels = &mut entries.iter_mut().find(|(name, _)| name == "xl/_rels/workbook.bin.rels").unwrap().1;
+            *rels = String::from_utf8(rels.clone())
+                .unwrap()
+                .replace("</Relationships>", r#"<Relationship Id="rId&#49;" Target="worksheets/other.bin"/></Relationships>"#)
+                .into_bytes();
+            entries.push(("xl/worksheets/other.bin".into(), clean_sheet.clone()));
+            let bytes = crate::zip::write(&entries).unwrap();
+            let result = crate::sheets::read(&bytes, "a", None, &Default::default());
+            if short {
+                assert!(result.unwrap_err().to_string().contains("unsupported XLSB short-cell records"));
+            } else {
+                let (ds, report) = result.unwrap();
+                assert_eq!(ds.features[0].attrs, [crate::Value::Int(7), crate::Value::Null]);
+                assert!(report.messages.is_empty());
+            }
+        }
+    }
+
+    /// Markers before dimensions or inside skipped metadata cannot hide cells the reader consumes.
     #[test]
     fn early_end_marker_does_not_bypass_short_cell_checks() {
         for short in [false, true] {
@@ -261,18 +344,27 @@ mod tests {
             } else {
                 include_bytes!("../../../engine/testdata/reading-losses/book-clean.xlsb")
             };
-            let mut entries = crate::zip::read(original).unwrap();
-            let sheet = &mut entries.iter_mut().find(|(name, _)| name == "xl/worksheets/sheet1.bin").unwrap().1;
-            sheet.splice(..0, [0x92, 0x01, 0]);
-            let bytes = crate::zip::write(&entries).unwrap();
-            let result = crate::sheets::read(&bytes, "a", None, &Default::default());
-            if short {
-                assert!(result.unwrap_err().to_string().contains("unsupported XLSB short-cell records"));
-            } else {
-                let (ds, report) = result.unwrap();
-                assert_eq!(ds.fields.len(), 2);
-                assert_eq!(ds.features[0].attrs, [crate::Value::Int(7), crate::Value::Null]);
-                assert!(report.messages.is_empty());
+            for (before_dimensions, prefix) in [
+                (true, &[0x92, 0x01, 0][..]),
+                (true, &[0x91, 0x01, 0, 0x92, 0x01, 0][..]),
+                (false, &[0x85, 0x01, 0, 0x91, 0x01, 0, 0x92, 0x01, 0, 0x86, 0x01, 0][..]),
+                (false, &[0x25, 0, 0x91, 0x01, 0, 0x92, 0x01, 0, 0x26, 0][..]),
+                (false, &[0x86, 0x03, 0, 0x91, 0x01, 0, 0x92, 0x01, 0, 0x87, 0x03, 0][..]),
+            ] {
+                let mut entries = crate::zip::read(original).unwrap();
+                let sheet = &mut entries.iter_mut().find(|(name, _)| name == "xl/worksheets/sheet1.bin").unwrap().1;
+                let at = if before_dimensions { 0 } else { sheet.windows(3).position(|b| b == [0x91, 0x01, 0]).unwrap() };
+                sheet.splice(at..at, prefix.iter().copied());
+                let bytes = crate::zip::write(&entries).unwrap();
+                let result = crate::sheets::read(&bytes, "a", None, &Default::default());
+                if short {
+                    assert!(result.unwrap_err().to_string().contains("unsupported XLSB short-cell records"));
+                } else {
+                    let (ds, report) = result.unwrap();
+                    assert_eq!(ds.fields.len(), 2);
+                    assert_eq!(ds.features[0].attrs, [crate::Value::Int(7), crate::Value::Null]);
+                    assert!(report.messages.is_empty());
+                }
             }
         }
     }
@@ -303,7 +395,7 @@ mod tests {
             assert!(check_sheet(&[kind, 0]).unwrap_err().to_string().contains("short-cell"));
             check_sheet(&[6, 2, kind, 0]).unwrap();
         }
-        check_sheet(&[0x91, 0x01, 0, 0x92, 0x01, 0, 6, 0xff]).unwrap();
+        check_sheet(&[0x94, 0x01, 0, 0x91, 0x01, 0, 0x92, 0x01, 0, 6, 0xff]).unwrap();
         for bytes in [&[0x81][..], &[0x81, 0x80], &[6, 0x80], &[6, 2, 0], &[6, 0xff, 0xff, 0xff, 0xff]] {
             assert!(check_sheet(bytes).unwrap_err().to_string().contains("cut short"));
         }

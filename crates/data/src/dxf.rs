@@ -386,7 +386,8 @@ impl Shape {
 #[derive(Clone, Debug)]
 struct Insert {
     block: String,
-    /// Insertion point, scale, rotation (degrees) and extrusion, in the insert's object coordinates.
+    /// Insertion point in object coordinates; None rejects this placement and counts its children.
+    /// Scale, rotation (degrees) and extrusion also use the insert's object coordinates.
     at: Option<P3>,
     scale: P3,
     rotation: f64,
