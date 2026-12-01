@@ -149,8 +149,8 @@ pub(super) fn attribution_mask_scale((w, h): (f32, f32)) -> f32 {
 /// every one of the `labels`, against the right end of its room there. One that no row holds so
 /// is centred on the widest room clear of them (of rows with none, on the widest inside the
 /// shape), the lowest of those as wide; on a shape lower than the credit everywhere, which has
-/// no such row, it lies across the shape's middle. Also whether it is cut off: no row of the shape,
-/// clear of the labels or not, is as long as it.
+/// no such row, it lies across the shape's middle. Also whether it is cut off: the room it is
+/// centred on is shorter than it.
 pub(super) fn attribution_in_shape((w, h): (f32, f32), tw: f32, shape: &FrameShape, labels: &[(Edge, [f32; 4])]) -> ((f32, f32), bool) {
     let size = crate::ATTRIBUTION_SIZE;
     // The shape at a cell a point (fewer on a huge frame), cut as the frame's drawing is
@@ -172,9 +172,6 @@ pub(super) fn attribution_in_shape((w, h): (f32, f32), tw: f32, shape: &FrameSha
     let middle = path.bounds();
     let across = ((middle.left() + middle.right()) / 2.0 * scale, (middle.top() + middle.bottom()) / 2.0 * scale + band as f32 / 2.0);
     let (mut lowest, mut widest) = (None, ((0u32, 0u32), across.0, across.1));
-    // The longest run of columns inside the shape, labels or not, on any row the credit's height
-    // fits: if it is shorter than the credit, no place in the shape holds it.
-    let mut longest = 0u32;
     for (y, line) in mask.data().chunks_exact(cols as usize).enumerate() {
         for (n, &a) in inside.iter_mut().zip(line) {
             // Wholly inside: a cell half covered would let the credit past the edge by half a cell.
@@ -197,7 +194,6 @@ pub(super) fn attribution_in_shape((w, h): (f32, f32), tw: f32, shape: &FrameSha
             let full = n >= band;
             let x = x as f32;
             run = if full { run + 1 } else { 0 };
-            longest = longest.max(run);
             free = if full && !in_row.iter().any(|b| x < b[2] && b[0] < x + 1.0) { free + 1 } else { 0 };
             let found = (free, if free == 0 { run } else { 0 });
             if run > 0 && (found > widest.0 || (found == widest.0 && foot > widest.2)) {
@@ -216,9 +212,11 @@ pub(super) fn attribution_in_shape((w, h): (f32, f32), tw: f32, shape: &FrameSha
         None => (widest.1 / scale, widest.2),
     };
     let cy = (foot - band as f32 / 2.0) / scale;
-    // Cut off when no row of the shape is as long as it (a label over the rows that are only
-    // overlaps it, which isn't cutting it).
-    let cut = (longest as f32) < tw * scale;
+    // Cut off when the room it is centred on, where it is placed (the widest clear of the labels
+    // when no row holds it so), is shorter than it: a verdict of the placement itself, so the two
+    // can't disagree.
+    let room_there = widest.0.0.max(widest.0.1) as f32;
+    let cut = lowest.is_none() && room_there < tw * scale;
     ((h - size * 0.9 - cy, w - cx - tw.min(w) / 2.0 - margin), cut)
 }
 

@@ -6454,20 +6454,31 @@ fn a_frame_says_when_its_attribution_is_cut_off() {
     assert!(!credit_is_cut((227.0, 227.0), &one, Some(&down)));
 }
 
-/// A label over the rows of a shape that hold the credit leaves the credit over it, not cut off:
-/// only a shape with no row as long as the credit cuts it (#3474).
+/// The verdict is the placement's: a credit is said cut when the room it is centred on is shorter
+/// than it, however long a run under a label is (#3474). A label across the middle of a circle
+/// leaves it clear segments shorter than the credit on its widest rows, so it overhangs the shape;
+/// a label that leaves a clear segment as long as the credit doesn't cut it.
 #[test]
-fn a_label_over_the_rows_that_hold_the_credit_isnt_a_cut() {
+fn a_credit_centred_on_a_room_shorter_than_it_is_said_cut() {
     let one = vec!["© OpenStreetMap contributors".to_string()];
     let tw = crate::attribution_text(&one).unwrap().1;
     // A circle just wide enough for the credit across its middle rows only.
     let side = (tw + 12.0).ceil();
-    let band = [(Edge::Bottom, [0.0, side * 0.3, side, side * 0.7])];
-    let (_, cut) = attribution_in_shape((side, side), tw, &FrameShape::Circle, &band);
-    assert!(!cut, "the middle rows hold it, under the label");
+    // A label across its middle: the rows that hold the credit are under it.
+    let across = [(Edge::Bottom, [0.0, side * 0.3, side, side * 0.7])];
+    let (_, cut) = attribution_in_shape((side, side), tw, &FrameShape::Circle, &across);
+    assert!(cut, "clear of the label, no room holds it");
+    // A label over the middle's right part only: the left part is clear but shorter than the credit.
+    let part = [(Edge::Right, [side * 0.45, side * 0.3, side, side * 0.7])];
+    let (_, cut) = attribution_in_shape((side, side), tw, &FrameShape::Circle, &part);
+    assert!(cut, "the clear room left of the label is shorter than the credit");
+    // No label, or one off the rows that hold it: whole.
     let (_, cut) = attribution_in_shape((side, side), tw, &FrameShape::Circle, &[]);
     assert!(!cut);
-    let (_, cut) = attribution_in_shape((tw - 10.0, tw - 10.0), tw, &FrameShape::Circle, &band);
+    let high = [(Edge::Right, [0.0, 0.0, side, side * 0.1])];
+    let (_, cut) = attribution_in_shape((side, side), tw, &FrameShape::Circle, &high);
+    assert!(!cut, "a label above the credit's rows doesn't move it");
+    let (_, cut) = attribution_in_shape((tw - 10.0, tw - 10.0), tw, &FrameShape::Circle, &[]);
     assert!(cut, "no row holds it");
 }
 
