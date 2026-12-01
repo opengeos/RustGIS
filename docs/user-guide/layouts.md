@@ -348,9 +348,10 @@ Layouts open as tabs next to the maps; while one is open, its groups lead the Pu
   removes them all. **Number them**, in the same section, draws 1, 2, 3… in their order at the
   centre of each outline, in its colour, so a key map points to numbered detail maps; the numbers of
   outlines that would fall on one another (one centre, or close ones) go side by side in a row
-  there. Removing one renumbers the rest, and an outline centred off the frame has no number
-  (`layout.update` with `"extentNumbers": true`). The frame keeps the setting when all its
-  indicators are removed, so the next one added is numbered. An outline breaks where the other
+  there (where the whole row fits the frame; otherwise they stay on one point). Removing one
+  renumbers the rest, and an outline centred off the frame has no number (`layout.update` with
+  `"extentNumbers": true`). The frame keeps the setting when all its indicators are removed, so
+  the next one added is numbered. An outline breaks where the other
   frame's edge leaves the Earth (off a globe's disc, or past the edge of its projection's world)
   and runs up to it there, and where the overview's own projection can't show
   the place. An outline across the overview map's edge (on a world projection, the meridian
