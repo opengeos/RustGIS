@@ -116,3 +116,27 @@ fn a_report_names_the_layout_whose_frame_cuts_its_credit() {
     let name = &s.project.layouts.last().unwrap().element(id as u32).unwrap().name;
     assert_eq!(said, [format!("The report: Map frame \"{name}\" ({id}) in \"Credits\": {ADVICE}")]);
 }
+
+#[test]
+fn a_presentation_slide_narrower_than_its_credit_says_so() {
+    let dir = Dir::new("slides");
+    let mut s = credited(&dir);
+    s.run("presentation.new", &json!({"name": "Slides"})).unwrap();
+    s.run("presentation.mapPage", &json!({"title": "Map"})).unwrap();
+    let exported = |s: &mut Session, ext: &str| {
+        let mark = s.notice_mark();
+        s.run("presentation.export", &json!({"path": dir.0.join(format!("slides.{ext}")), "dpi": 36})).unwrap();
+        s.notices_since(mark).iter().map(|n| n.text.clone()).filter(|t| t.contains("tile credits")).collect::<Vec<_>>()
+    };
+    // A slide of the usual size holds the credit.
+    assert_eq!(exported(&mut s, "pdf"), Vec::<String>::new());
+    // One 60 mm wide doesn't.
+    s.project.presentations[0].width = 60.0;
+    // A PNG is the first page, the title page `presentation.new` starts with: no map on it.
+    assert_eq!(exported(&mut s, "png"), Vec::<String>::new());
+    for ext in ["pdf", "html"] {
+        let said = exported(&mut s, ext);
+        assert_eq!(said.len(), 1, "{ext}: {said:?}");
+        assert!(said[0].starts_with("Map frame \"Map\" (") && said[0].ends_with(ADVICE), "{ext}: {said:?}");
+    }
+}

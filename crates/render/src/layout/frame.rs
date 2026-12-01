@@ -215,8 +215,11 @@ pub(super) fn attribution_in_shape((w, h): (f32, f32), tw: f32, shape: &FrameSha
     // Cut off when the room it is centred on, where it is placed (the widest clear of the labels
     // when no row holds it so), is shorter than it: a verdict of the placement itself, so the two
     // can't disagree.
+    // The mask counts only the cells wholly inside the shape, so a room is up to a cell short at
+    // each end, and more points a cell on a frame searched at a coarser scale: two cells of
+    // slack, not to say cut a credit that fits.
     let room_there = widest.0.0.max(widest.0.1) as f32;
-    let cut = lowest.is_none() && room_there < tw * scale;
+    let cut = lowest.is_none() && room_there + 2.0 < tw * scale;
     ((h - size * 0.9 - cy, w - cx - tw.min(w) / 2.0 - margin), cut)
 }
 

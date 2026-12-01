@@ -530,8 +530,14 @@ fn export_within(s: &mut Session, i: usize, format: &str, dpi: f64, out: super::
         }))
     };
     let before = revision(s);
-    let result = super::share::saying_shadows(s, "The presentation", |s| export_bytes_inner(s, i, format, dpi, out));
+    // The frames whose tile credits the pages cut off, for the notice a layout's export says.
+    let (result, credits) = rustgis_render::layout::cut_credits(|| {
+        super::share::saying_shadows(s, "The presentation", |s| export_bytes_inner(s, i, format, dpi, out))
+    });
     let (bytes, pages) = before.finish_revision(revision(s), Some(result), "could not draw the presentation")??;
+    if let Some(note) = rustgis_render::layout::credit_notice(&credits) {
+        s.warn(note);
+    }
     // With what a PDF or a slideshow holds around its pages.
     out.check(bytes.len())?;
     Ok((bytes, pages))

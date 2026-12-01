@@ -6482,6 +6482,22 @@ fn a_credit_centred_on_a_room_shorter_than_it_is_said_cut() {
     assert!(cut, "no row holds it");
 }
 
+/// A shape that holds the credit by a fraction of a point isn't said to cut it: the search counts
+/// only the cells wholly inside the shape (#3474).
+#[test]
+fn a_shape_that_barely_holds_the_credit_isnt_a_cut() {
+    let one = vec!["© OpenStreetMap contributors".to_string()];
+    let tw = crate::attribution_text(&one).unwrap().1;
+    let square = FrameShape::Polygon(vec![(0.0, 0.0), (1.0, 0.0), (1.0, 1.0), (0.0, 1.0)]);
+    for extra in [0.2, 0.5, 0.9, 1.5] {
+        let side = tw + extra;
+        let (_, cut) = attribution_in_shape((side, side), tw, &square, &[]);
+        assert!(!cut, "{side} points hold {tw}");
+    }
+    let (_, cut) = attribution_in_shape((tw - 6.0, tw - 6.0), tw, &square, &[]);
+    assert!(cut, "narrower than the credit");
+}
+
 /// A credit that fits the frame within its right margin is drawn whole, nudged into the margin,
 /// where it was cut by the margin's width (#3474); one wider than the frame is centred on it.
 #[test]
