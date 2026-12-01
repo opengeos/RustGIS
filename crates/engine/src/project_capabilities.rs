@@ -2030,7 +2030,7 @@ mod tests {
         assert!(command_uses_legend_one_row("project.openText", &json!({"text": text})));
         for _ in 0..20 {
             assert_eq!(listener.accept().map(|_| ()).unwrap_err().kind(), std::io::ErrorKind::WouldBlock, "the raster was read");
-            std::thread::sleep(std::time::Duration::from_millis(50));
+            std::thread::sleep(std::time::Duration::from_millis(50)); // test-wait: a read that must not happen signals nothing, so a stray one gets time to arrive
         }
     }
 
