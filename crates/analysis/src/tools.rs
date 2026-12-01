@@ -2589,11 +2589,16 @@ struct Zone {
     poly: MultiPolygon<f64>,
 }
 
-/// A feature's polygons as a mask for the overlay: parts of one feature may overlap, which the
-/// overlay can't take as they are, so several are unioned unless they are valid together; those, and
-/// one polygon, are only oriented, so their edges stay exactly where they are.
+/// Polygons as a mask for the overlay: they may overlap, which the overlay can't take as they are, so
+/// several are unioned; one polygon is only oriented, so its edges stay exactly where they are.
 fn mask_of(poly: MultiPolygon<f64>) -> MultiPolygon<f64> {
-    if poly.0.len() > 1 && !keeps_its_edges(&poly) { union_all(poly.0.iter()) } else { poly.orient(Direction::Default) }
+    if poly.0.len() > 1 { union_all(poly.0.iter()) } else { poly.orient(Direction::Default) }
+}
+
+/// One feature's polygons as a zone: as [`mask_of`] gives them, but for several that are valid together,
+/// which keep their edges too ([`keeps_its_edges`]).
+fn zone_of(poly: MultiPolygon<f64>) -> MultiPolygon<f64> {
+    if poly.0.len() > 1 && keeps_its_edges(&poly) { poly.orient(Direction::Default) } else { mask_of(poly) }
 }
 
 /// Whether the overlay can take a mask's polygons as they are: valid, and few enough to look at
@@ -2666,7 +2671,7 @@ fn overlay_zones_on<'a>(
             let Some((g, poly)) = ov.features.get(row).and_then(|f| f.geometry.as_ref()).and_then(|g| Some((g, polygon_of(g)?))) else {
                 return Ok::<_, String>(ZoneMade::NoPolygon);
             };
-            let poly = mask_of(poly);
+            let poly = zone_of(poly);
             if poly.0.is_empty() && use_ != ZoneUse::AsIs {
                 return Ok(ZoneMade::NoArea);
             }
