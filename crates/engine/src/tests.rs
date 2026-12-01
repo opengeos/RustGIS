@@ -56671,6 +56671,42 @@ fn a_pdf_with_layers_is_added_as_a_group_of_them() {
         // Looked at once more than it took to stop: not again by a picture's read.
         assert_eq!(probe.1.load(std::sync::atomic::Ordering::Relaxed), after + 1, "after {after}");
     }
+    // Cancel once the last layer is drawn (the probe's count reaches the layers counted): seen
+    // after the drawing, so nothing is added.
+    struct AtTheEnd(std::sync::atomic::AtomicU64, std::sync::atomic::AtomicU64);
+    impl rustgis_data::progress::Probe for AtTheEnd {
+        fn cancelled(&self) -> bool {
+            self.1.load(std::sync::atomic::Ordering::Relaxed) >= self.0.load(std::sync::atomic::Ordering::Relaxed)
+        }
+        fn begin(&self, total: u64) {
+            self.0.store(total, std::sync::atomic::Ordering::Relaxed);
+            self.1.store(0, std::sync::atomic::Ordering::Relaxed);
+        }
+        fn advance(&self, n: u64) {
+            self.1.fetch_add(n, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+    let mut w = Session::new(Project::default());
+    let probe = std::sync::Arc::new(AtTheEnd(u64::MAX.into(), 0.into()));
+    let stopped = rustgis_data::progress::install(Some(probe));
+    let e = w.run("layer.addData", &json!({"path": path})).unwrap_err();
+    drop(stopped);
+    assert!(e.contains("cancel"), "{e}");
+    assert!(w.map().layers.is_empty() && w.map().groups.is_empty());
+    // A PDF without layers is read and opened once: Cancel is looked at as often as when it is
+    // asked for as one picture, not again by a second read of the file.
+    let picture = dir.join("sem_camadas.pdf");
+    s.run("layout.export", &json!({"path": picture, "dpi": 36, "pdf": {"layers": false}})).unwrap();
+    let looks = |p: Value| {
+        let mut w = Session::new(Project::default());
+        let probe = std::sync::Arc::new(Stopped(u32::MAX, 0.into()));
+        let counting = rustgis_data::progress::install(Some(probe.clone()));
+        let r = w.run("layer.addData", &p).unwrap();
+        drop(counting);
+        assert_eq!(r["bands"].as_u64(), Some(3), "{r}");
+        probe.1.load(std::sync::atomic::Ordering::Relaxed)
+    };
+    assert_eq!(looks(json!({"path": picture})), looks(json!({"path": picture, "pdfLayers": false})));
     let _ = std::fs::remove_dir_all(&dir);
 }
 

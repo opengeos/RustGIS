@@ -654,9 +654,11 @@ pub(crate) fn read_pdf(path: &str, page: Option<&str>) -> PdfRead {
     let layers = raster::read_pdf_layers(Path::new(path), page);
     // Cancel ends the read: the page isn't read again as one picture.
     let cancelled = matches!(layers, Err(rustgis_data::DataError::Cancelled));
-    let layers = layers.map_err(|e| e.to_string());
+    let mut layers = layers.map_err(|e| e.to_string());
+    // A page without layers comes as one picture from the same read of the file.
+    let picture = layers.as_mut().ok().and_then(|l| l.picture.take()).map(|r| Ok((r, false)));
     let drawn = cancelled || layers.as_ref().is_ok_and(|l| !l.layers.is_empty());
-    let picture = (!drawn).then(|| read_raster_as(path, page, false));
+    let picture = picture.or_else(|| (!drawn).then(|| read_raster_as(path, page, false)));
     (layers, picture)
 }
 

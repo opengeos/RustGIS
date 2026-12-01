@@ -208,6 +208,9 @@ pub struct PdfLayer {
 pub struct PdfLayers {
     pub layers: Vec<PdfLayer>,
     pub lost: crate::loss::Notes,
+    /// The page as one picture, drawn from the same read of the file, when it has no layers or
+    /// none could be drawn.
+    pub picture: Option<Raster>,
 }
 
 /// Page `page` of the PDF at `path` as its PDF layers, placed by its coordinates: none when it
