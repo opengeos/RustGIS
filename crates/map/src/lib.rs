@@ -603,8 +603,7 @@ impl Layer {
                 self.renderer = Renderer::Single(Symbol::default_for(info.geometry_type, seed));
             }
             self.dataset.geometry_type = info.geometry_type;
-            self.dataset.fields =
-                if info.format == "GeoJSON" { Self::replacement_fields(&self.dataset.fields, &info.fields) } else { info.fields.clone() };
+            self.dataset.fields = Self::replacement_fields(&self.dataset.fields, &info.fields);
             self.dataset.crs = info.coordinate_system();
             // The new source's Z and M, which reading it drops (see `Dataset::zm_dropped`).
             self.dataset.zm_dropped = info.zm_dropped;
@@ -630,7 +629,7 @@ impl Layer {
         let moved: usize = std::iter::once(&self.labels.default).chain(&self.labels.classes).map(|class| class.moved.len()).sum();
         self.labels.default.moved.clear();
         self.labels.classes.iter_mut().for_each(|class| class.moved.clear());
-        let reopened = source.reopen();
+        let reopened = source.reopen(&self.dataset.fields);
         if moved > 0 {
             source.saw_read_notes(&[format!("{moved} saved label move(s) reset: replacement data may reuse feature ids").into()]);
         }

@@ -227,6 +227,39 @@ fn first_point(ds: &Dataset) -> Coord {
     }
 }
 
+/// Repair follows the replacement header order and keeps aliases only for unchanged fields.
+#[test]
+fn vector_replacement_keeps_aliases_by_name_and_type() {
+    for ext in ["shp", "fgb"] {
+        let f = Fixture::new("replacement-aliases");
+        let path = f.file(&format!("points.{ext}"));
+        let replacement = f.file(&format!("moved.{ext}"));
+        let original = points(&["stable", "changed"], Some(2.0));
+        io::write_path(&original, &path).unwrap();
+        let mut s = session();
+        let id = add_stream(&mut s, &path, None);
+        let fields = &mut s.map_mut().layer_mut(id).unwrap().dataset.fields;
+        for field in fields {
+            field.alias = Some(format!("Saved {}", field.name));
+        }
+        let mut fresh = Dataset::new(
+            "Replacement",
+            GeometryType::Point,
+            vec![Field::new("changed", FieldType::Text), Field::new("stable", FieldType::Integer)],
+        );
+        fresh.push(Some(Geometry::Point(Coord::new(2.0, 48.0))), vec![Value::Text("new".into()), Value::Int(42)]);
+        io::write_path(&fresh, &replacement).unwrap();
+        s.run("layer.repairSource", &json!({"layer": id, "path": replacement})).unwrap();
+        let ds = loaded(&s, id);
+        assert_eq!(ds.fields.iter().map(|field| field.name.as_str()).collect::<Vec<_>>(), ["changed", "stable"], "{ext}");
+        assert_eq!(ds.fields[0].ty, FieldType::Text, "{ext}");
+        assert_eq!(ds.fields[0].alias, None, "{ext}");
+        assert_eq!(ds.fields[1].alias.as_deref(), Some("Saved stable"), "{ext}");
+        assert_eq!(ds.value(0, 0), &Value::Text("new".into()), "{ext}");
+        assert_eq!(ds.value(0, 1), &Value::Int(42), "{ext}");
+    }
+}
+
 fn reject_reload(s: &mut Session, id: u32, expected: &str) {
     let source = s.map().layer(id).unwrap().source.clone();
     let before = serde_json::to_value(s.map().layer(id).unwrap()).unwrap();

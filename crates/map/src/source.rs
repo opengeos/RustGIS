@@ -1540,8 +1540,8 @@ impl SourceLayer {
         }
     }
 
-    /// Opens the source again (after a project loads). Web addresses and native FlatGeobuf date
-    /// scans open off the frame: `Ok` while pending, open once a later call installs the result.
+    /// Opens a standalone source in its inferred or declared field order. Web addresses and
+    /// native FlatGeobuf date scans open off the frame and return `Ok` while pending.
     pub fn open(&mut self) -> Result<(), String> {
         self.open_for_fields(&[])
     }
@@ -1998,8 +1998,9 @@ impl SourceLayer {
 
     /// Opens the source afresh, forgetting a failed or never-started open (and the window read
     /// from the old one): a source by its web address read again once what signs it has changed
-    /// (its address, or the login behind it). Its symbology and place in the project stay.
-    pub fn reopen(&mut self) -> Result<(), String> {
+    /// (its address, or the login behind it). Pass the owning layer's current fields so a
+    /// name-based reader keeps their order, even after the layer's schema has changed.
+    pub fn reopen(&mut self, fields: &[rustgis_data::Field]) -> Result<(), String> {
         self.handle = None;
         self.opening = None;
         self.pending = None;
@@ -2017,7 +2018,7 @@ impl SourceLayer {
         self.not_utf8_said = false;
         self.forget_read_notes();
         self.reset();
-        self.open()
+        self.open_for_fields(fields)
     }
 
     /// Leaves a read under way to the layer this one was copied from, which takes it when it
