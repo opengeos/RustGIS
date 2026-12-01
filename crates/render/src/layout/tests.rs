@@ -6264,7 +6264,7 @@ fn a_frames_attribution_keeps_clear_of_its_grid_labels() {
         recorded: None,
         label_layers: Vec::new(),
     };
-    let framed = finish_frame(img, ppp, Some((&map, &view, &all, false)), &[], None);
+    let framed = finish_frame(img, ppp, Some((&map, &view, &all, false)), &[], None).0;
     let (a, b) = (labels_pm.pixmap(), framed.pixmap());
     assert_ne!(a.data(), b.data(), "the credit is drawn");
     for (_, [x0, y0, x1, y1]) in &labels {
@@ -6295,7 +6295,7 @@ fn credit_pixels((w, h): (f32, f32), credit: &str, shape: &FrameShape) -> Vec<(u
         recorded: None,
         label_layers: Vec::new(),
     };
-    let framed = finish_frame(img, f64::from(ppp), None, &[], Some(shape));
+    let framed = finish_frame(img, f64::from(ppp), None, &[], Some(shape)).0;
     let pm = framed.pixmap();
     let mut mask = Mask::new(pm.width(), pm.height()).unwrap();
     let path = shape_path(shape, Rect::from_xywh(0.0, 0.0, w * ppp, h * ppp).unwrap()).unwrap();
@@ -6338,7 +6338,7 @@ fn a_shaped_frames_attribution_stays_inside_its_shape() {
 fn a_shaped_frames_attribution_takes_the_lowest_row_that_holds_it() {
     let size = crate::ATTRIBUTION_SIZE;
     let place = |(w, h): (f32, f32), tw: f32, shape: &FrameShape, labels: &[(Edge, [f32; 4])]| {
-        let (bottom, right) = attribution_in_shape((w, h), tw, shape, labels);
+        let ((bottom, right), _) = attribution_in_shape((w, h), tw, shape, labels);
         (crate::attribution_center(w, tw, right), h - bottom - size * 0.9)
     };
     let (_, circle) = place((142.0, 142.0), 100.0, &FrameShape::Circle, &[]);
@@ -6392,7 +6392,7 @@ fn a_huge_shaped_frames_attribution_is_placed_within_the_cell_budget() {
     assert!((side * scale).ceil().powi(2) <= 1.01 * ATTRIBUTION_MASK_CELLS, "{scale}");
     assert_eq!(attribution_mask_scale((227.0, 227.0)), 1.0, "a point a cell on an ordinary frame");
     let (tw, size) = (175.0, crate::ATTRIBUTION_SIZE);
-    let (bottom, right) = attribution_in_shape((side, side), tw, &FrameShape::Circle, &[]);
+    let ((bottom, right), _) = attribution_in_shape((side, side), tw, &FrameShape::Circle, &[]);
     let (cx, cy) = (crate::attribution_center(side, tw, right), side - bottom - size * 0.9);
     let r = side / 2.0;
     for (dx, dy) in [(-0.5, -0.8), (0.5, -0.8), (-0.5, 0.8), (0.5, 0.8)] {
@@ -6400,6 +6400,110 @@ fn a_huge_shaped_frames_attribution_is_placed_within_the_cell_budget() {
         assert!((x - r).hypot(y - r) <= r, "({x}, {y}) leaves the circle");
     }
     assert!(cy > side * 0.95, "near the circle's foot: {cy}");
+}
+
+/// Whether finishing a `w` × `h` point frame in `shape` (a rectangle for none) says its `credit`
+/// is cut off (#3474).
+fn credit_is_cut((w, h): (f32, f32), credit: &[String], shape: Option<&FrameShape>) -> bool {
+    let ppp = 2.0f32;
+    let mut pm = Pixmap::new((w * ppp) as u32, (h * ppp) as u32).unwrap();
+    pm.fill(tiny_skia::Color::WHITE);
+    let img = crate::Rendered {
+        pixmap: pm,
+        labels: Vec::new(),
+        unplaced: Vec::new(),
+        attribution: credit.to_vec(),
+        tiles_pending: false,
+        data_pending: false,
+        tile_errors: Vec::new(),
+        absent: Vec::new(),
+        partial: Vec::new(),
+        pending_in_place: Vec::new(),
+        recorded: None,
+        label_layers: Vec::new(),
+    };
+    finish_frame(img, f64::from(ppp), None, &[], shape).1
+}
+
+/// A frame says its credit is cut off exactly when no place in it holds all of it (#3474): a
+/// rectangle narrower than the credit, a shape with no row as wide; never one that holds it, nor
+/// one with no credit.
+#[test]
+fn a_frame_says_when_its_attribution_is_cut_off() {
+    let one = vec!["© OpenStreetMap contributors".to_string()];
+    let tw = crate::attribution_text(&one).unwrap().1;
+    let two = vec![one[0].clone(), "Instituto Brasileiro de Geografia e Estatística".to_string()];
+    // A rectangle: wider than the frame is cut; as wide as it, or with the margin to spare, is not.
+    assert!(credit_is_cut((tw - 10.0, 100.0), &one, None));
+    assert!(credit_is_cut((tw - 1.0, 100.0), &one, None));
+    assert!(!credit_is_cut((tw.ceil(), 100.0), &one, None));
+    assert!(!credit_is_cut((tw + 2.0, 100.0), &one, None));
+    assert!(!credit_is_cut((tw + 50.0, 100.0), &one, Some(&FrameShape::Rectangle)));
+    // Two credits side by side in a frame that holds one.
+    assert!(credit_is_cut((tw + 50.0, 100.0), &two, None));
+    // No credit, nothing to cut.
+    assert!(!credit_is_cut((20.0, 20.0), &[], None));
+    // A shape: a circle that holds it on its widest rows, and one too small for any.
+    assert!(!credit_is_cut((227.0, 227.0), &one, Some(&FrameShape::Circle)));
+    assert!(credit_is_cut((60.0, 60.0), &one, Some(&FrameShape::Circle)));
+    assert!(credit_is_cut((227.0, 227.0), &two, Some(&FrameShape::Circle)));
+    // A shape lower than the credit everywhere.
+    assert!(credit_is_cut((300.0, 4.0), &one, Some(&FrameShape::Ellipse)));
+    // A triangle pointing down: the credit sits up the map, where it fits.
+    let down = FrameShape::Polygon(vec![(0.0, 0.0), (1.0, 0.0), (0.5, 1.0)]);
+    assert!(!credit_is_cut((227.0, 227.0), &one, Some(&down)));
+}
+
+/// A credit that fits the frame within its right margin is drawn whole, nudged into the margin,
+/// where it was cut by the margin's width (#3474); one wider than the frame is centred on it.
+#[test]
+fn a_credit_within_a_margin_of_the_frames_width_is_drawn_whole() {
+    let half = |tw: f32| tw / 2.0;
+    for (w, tw) in [(100.0, 98.0), (100.0, 96.0), (100.0, 100.0), (100.0, 60.0)] {
+        let centre = crate::attribution_center(w, tw, 0.0);
+        assert!(centre - half(tw) >= -1e-3 && centre + half(tw) <= w + 1e-3, "w {w}, tw {tw}: centred at {centre}");
+    }
+    // With room, it keeps its margin.
+    assert!((crate::attribution_center(100.0, 60.0, 0.0) - (100.0 - 4.0 - 30.0)).abs() < 1e-3);
+    // Wider than the frame: centred, running past both edges alike.
+    assert!((crate::attribution_center(100.0, 140.0, 0.0) - 50.0).abs() < 1e-3);
+}
+
+/// `cut_credits` lists each frame once, in the order first drawn; a call inside another lists
+/// nothing and leaves its frames to the outer one; nothing is kept outside one.
+#[test]
+fn cut_credits_lists_each_frame_once() {
+    credit_cut(9, "Outside");
+    let ((), found) = cut_credits(|| {
+        credit_cut(3, "North");
+        credit_cut(5, "South");
+        credit_cut(3, "North");
+        let ((), inner) = cut_credits(|| credit_cut(7, "East"));
+        assert!(inner.is_empty());
+    });
+    let ids: Vec<_> = found.iter().map(|c| c.id).collect();
+    assert_eq!(ids, [3, 5, 7]);
+    let ((), after) = cut_credits(|| ());
+    assert!(after.is_empty(), "{after:?}");
+}
+
+/// What an export says of the frames whose credits are cut: one notice, each named, the first ten
+/// and how many more (#3474).
+#[test]
+fn the_notice_names_the_frames_whose_credits_are_cut() {
+    let frame = |id: u32, layout: Option<&str>| CutCredit { id, name: format!("Map {id}"), layout: layout.map(str::to_string) };
+    assert_eq!(credit_notice(&[]), None);
+    assert_eq!(
+        credit_notice(&[frame(3, None)]).unwrap(),
+        "Map frame \"Map 3\" (3): its tile credits don't fit in it, so their ends are cut off; make it larger, or show fewer tile layers in it"
+    );
+    let two = credit_notice(&[frame(3, Some("Atlas")), frame(4, Some("Atlas"))]).unwrap();
+    assert!(two.starts_with("2 map frames don't hold their tile credits"), "{two}");
+    assert!(two.contains("\"Map 3\" (3) in \"Atlas\"; \"Map 4\" (4) in \"Atlas\""), "{two}");
+    let many: Vec<_> = (1..=12).map(|i| frame(i, None)).collect();
+    let note = credit_notice(&many).unwrap();
+    assert!(note.starts_with("12 map frames") && note.contains("\"Map 10\" (10); and 2 more"), "{note}");
+    assert!(!note.contains("(11)"), "{note}");
 }
 
 /// The credit stays in the corner with nothing under it, goes up above a bottom label and left
