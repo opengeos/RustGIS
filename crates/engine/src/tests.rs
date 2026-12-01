@@ -9044,6 +9044,9 @@ fn hostile_junk() -> Vec<Value> {
         json!({"kind": "legend", "element": 1, "classLabels": {"Countries": {"Africa": f64::MAX}}}),
         json!({"kind": "legend", "element": 1, "showCounts": [{"x": f64::MAX}]}),
         json!({"kind": "legend", "element": 1, "sizes": [{"x": f64::MAX}]}),
+        // A legend's patch: junk of the wrong type, and numbers far past its range.
+        json!({"kind": "legend", "element": 1, "patchWidth": [{"x": f64::MAX}], "patchHeight": "x".repeat(5000)}),
+        json!({"kind": "legend", "element": 1, "patchWidth": -1e308, "patchHeight": 1e308}),
         json!({"kind": "legend", "element": 1, "layerOrder": vec!["x".repeat(64); 1001]}),
         json!({"kind": "legend", "element": 1, "layerOrder": [{"Countries": [null]}, f64::MAX]}),
         json!({"kind": "legend", "element": 1, "layerOrder": f64::MAX}),
