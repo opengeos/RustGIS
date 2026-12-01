@@ -83,6 +83,8 @@ pub struct AssistantState {
     pub(crate) history_pos: Option<usize>,
     /// "Allow for this conversation" in the approval card.
     pub(crate) always: bool,
+    /// The approval [`Self::always`] was ticked for.
+    pub(crate) always_for: Option<rustgis_assistant::Asking>,
     pub(crate) loaded: bool,
     /// Settings changed and not yet saved: they are saved once no settings field is being typed in.
     pub(crate) unsaved: bool,
@@ -1074,6 +1076,65 @@ fn send_from(app: &mut RustGisApp, text: String, from_box: bool, ctx: &egui::Con
         app.assistant.sent = app.assistant.sent.wrapping_add(1);
     }
     follow(app, step, ctx);
+}
+
+/// A tool call in plain words: the command's name and the layer it is given, or what the tool does.
+/// In logical order: the caller puts the line it goes into in display form once.
+pub fn plain_call(app: &RustGisApp, name: &str, summary: &str) -> String {
+    use crate::i18n::fmt_raw;
+    use serde_json::Value;
+    const LONGEST: usize = 60;
+    // A subagent's calls are marked as its.
+    let (mark, summary) = match summary.strip_prefix("↳ ") {
+        Some(rest) => ("↳ ", rest),
+        None => ("", summary),
+    };
+    let first = summary.split_whitespace().next().unwrap_or_default();
+    // The summary's parameters, unless they were too long for it.
+    let args: Value = summary.split_once(' ').and_then(|(_, json)| serde_json::from_str(json).ok()).unwrap_or_default();
+    let arg = |path: &str| {
+        let text = args.pointer(path).and_then(Value::as_str).map(str::trim).filter(|t| !t.is_empty());
+        text.map(|t| rustgis_assistant::tools::clip(t, LONGEST))
+    };
+    let words = match name {
+        "run_command" => {
+            let label = match app.session.registry.get(first) {
+                // Without the dots of a label that opens a dialog: here it ran.
+                Some(spec) => tl_raw!(spec.label).trim_end_matches('…').to_string(),
+                None => first.to_string(),
+            };
+            match arg("/layer") {
+                Some(layer) => format!("{label} · {layer}"),
+                None => label,
+            }
+        }
+        "run_tool" => match arg("/tool") {
+            Some(tool) => fmt_raw("Ran the tool {tool}", &[("tool", &tool)]),
+            None => tl_raw!("Ran a tool").to_string(),
+        },
+        "list_layers" => tl_raw!("Looked at the layers").to_string(),
+        "view_map" => tl_raw!("Looked at the map").to_string(),
+        "search_commands" => tl_raw!("Looked for a command").to_string(),
+        "search_tools" => tl_raw!("Looked for a tool").to_string(),
+        "describe_tool" => tl_raw!("Read about a tool").to_string(),
+        "read_features" => match arg("/layer").or_else(|| arg("/table")) {
+            Some(layer) => fmt_raw("Read features of {layer}", &[("layer", &layer)]),
+            None => tl_raw!("Read features").to_string(),
+        },
+        "search_docs" | "read_doc" => tl_raw!("Read the user guide").to_string(),
+        "load_skill" => tl_raw!("Loaded a skill").to_string(),
+        "delegate" => tl_raw!("Handed a task to a subagent").to_string(),
+        _ => rustgis_assistant::tools::clip(summary, LONGEST),
+    };
+    let query = if matches!(name, "search_commands" | "search_tools" | "search_docs") {
+        arg("/query")
+    } else {
+        arg("/tool").filter(|_| name == "describe_tool")
+    };
+    match query {
+        Some(query) => format!("{mark}{words}: {query}"),
+        None => format!("{mark}{words}"),
+    }
 }
 
 /// An action waiting for the user's approval.
