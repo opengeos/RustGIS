@@ -1,0 +1,260 @@
+//! `layout.publication`'s mosaic style (#3513): a key map and detail frames numbered on it.
+
+use super::*;
+use rustgis_map::layout::{Element, ElementKind};
+
+const PANELS: [[f64; 4]; 3] = [[-46.0, -11.0, -43.0, -8.0], [-42.0, -8.0, -39.0, -5.0], [-45.0, -5.0, -42.0, -2.0]];
+
+fn publish(s: &mut Session, parts: Value) -> Result<Value, String> {
+    let mut p = json!({"profile": "a4-portrait", "style": "mosaic", "panels": PANELS});
+    p.as_object_mut().unwrap().extend(parts.as_object().unwrap().clone());
+    p.as_object_mut().unwrap().retain(|_, v| !v.is_null());
+    s.run("layout.publication", &p).map_err(|e| e.to_string())
+}
+
+fn sheet(parts: Value) -> (Session, Value) {
+    let mut s = world();
+    let r = publish(&mut s, parts).unwrap();
+    (s, r)
+}
+
+fn elements(s: &Session) -> &[Element] {
+    &s.project.layouts.last().unwrap().elements
+}
+
+fn find<'a>(s: &'a Session, name: &str) -> &'a Element {
+    elements(s).iter().find(|e| e.name == name).unwrap_or_else(|| panic!("no {name}"))
+}
+
+fn panel_names(s: &Session) -> Vec<&str> {
+    elements(s).iter().filter(|e| e.name.starts_with("Panel ")).map(|e| e.name.as_str()).collect()
+}
+
+/// The panels' frames, in order.
+fn panels(s: &Session, n: usize) -> Vec<&Element> {
+    (1..=n).map(|i| find(s, &format!("Panel {i}"))).collect()
+}
+
+fn apart(a: &Element, b: &Element) -> bool {
+    a.x + a.w <= b.x + 1e-6 || b.x + b.w <= a.x + 1e-6 || a.y + a.h <= b.y + 1e-6 || b.y + b.h <= a.y + 1e-6
+}
+
+fn inside(a: &Element, b: &Element) -> bool {
+    a.x >= b.x - 1e-6 && a.y >= b.y - 1e-6 && a.x + a.w <= b.x + b.w + 1e-6 && a.y + a.h <= b.y + b.h + 1e-6
+}
+
+fn scale_of(e: &Element) -> f64 {
+    match &e.kind {
+        ElementKind::MapFrame { scale, .. } => *scale,
+        k => panic!("{k:?}"),
+    }
+}
+
+fn warnings(r: &Value) -> Vec<String> {
+    r["warnings"].as_array().unwrap().iter().map(|w| w.as_str().unwrap().to_string()).collect()
+}
+
+/// The guide outlines the panels in order, numbered.
+fn assert_outlines(s: &Session, n: usize) {
+    let guide = &find(s, "Map Frame").kind;
+    let outlined: Vec<u32> = guide.extent_indicators().iter().map(|i| i.of).collect();
+    assert_eq!(outlined, panels(s, n).iter().map(|p| p.id).collect::<Vec<_>>());
+    assert!(guide.numbers_extents());
+}
+
+#[test]
+fn a_mosaic_has_a_key_map_outlining_its_numbered_panels() {
+    let (s, r) = sheet(json!({}));
+    assert_eq!(r["style"], "mosaic", "{r}");
+    assert_eq!(
+        panel_names(&s),
+        [
+            "Panel 1",
+            "Panel 2",
+            "Panel 3",
+            "Panel 1 Box",
+            "Panel 1 Number",
+            "Panel 2 Box",
+            "Panel 2 Number",
+            "Panel 3 Box",
+            "Panel 3 Number"
+        ]
+    );
+    assert_outlines(&s, 3);
+    for (i, panel) in panels(&s, 3).into_iter().enumerate() {
+        let (plate, number) = (find(&s, &format!("Panel {} Box", i + 1)), find(&s, &format!("Panel {} Number", i + 1)));
+        assert!(inside(plate, panel) && inside(number, plate), "{plate:?} {panel:?}");
+        assert!(plate.x - panel.x < panel.w / 4.0 && plate.y - panel.y < panel.h / 4.0, "{plate:?} {panel:?}");
+        assert!(matches!(&number.kind, ElementKind::Text { text, .. } if *text == (i + 1).to_string()), "{number:?}");
+        assert!(matches!(&panel.kind, ElementKind::MapFrame { grid: None, .. }), "{panel:?}");
+    }
+}
+
+#[test]
+fn one_panel_is_enough() {
+    let (s, _) = sheet(json!({"panels": [PANELS[0]]}));
+    assert_outlines(&s, 1);
+    assert!(apart(find(&s, "Map Frame"), find(&s, "Panel 1")));
+}
+
+#[test]
+fn six_panels_lie_apart_on_the_map_area() {
+    for profile in ["a5-portrait", "a4-portrait", "a4-landscape", "a0-landscape"] {
+        let six = [PANELS[0], PANELS[1], PANELS[2], PANELS[0], PANELS[1], PANELS[2]];
+        let (s, _) = sheet(json!({"profile": profile, "panels": six}));
+        assert_outlines(&s, 6);
+        let layout = s.project.layouts.last().unwrap();
+        let mut frames = panels(&s, 6);
+        frames.push(find(&s, "Map Frame"));
+        for (i, a) in frames.iter().enumerate() {
+            assert!(a.x >= 0.0 && a.y >= 0.0 && a.x + a.w <= layout.width && a.y + a.h <= layout.height, "{profile}: {a:?}");
+            assert!(a.w > 0.0 && a.h > 0.0, "{profile}: {a:?}");
+            for b in &frames[i + 1..] {
+                assert!(apart(a, b), "{profile}: {a:?} {b:?}");
+            }
+        }
+    }
+}
+
+#[test]
+fn a_mosaic_takes_one_to_six_panels() {
+    for panels in [json!(null), json!([]), json!(vec![PANELS[0]; 7]), json!("all"), json!({})] {
+        let err = publish(&mut world(), json!({"panels": panels})).unwrap_err();
+        assert!(err.contains("1 to 6"), "{panels}: {err}");
+    }
+}
+
+#[test]
+fn a_malformed_panel_is_named() {
+    let bad = [
+        json!([1, 2, 3]),
+        json!([3, 0, 3, 1]),
+        json!([0, 1, 1, 0]),
+        json!([0, 0, 1, 91]),
+        json!([-181, 0, 1, 1]),
+        json!("here"),
+        json!(null),
+    ];
+    for panel in bad {
+        let mut s = world();
+        let err = publish(&mut s, json!({"panels": [PANELS[0], panel]})).unwrap_err();
+        assert!(err.contains("panels[1] is [west, south, east, north] in degrees"), "{panel}: {err}");
+        assert!(s.project.layouts.is_empty());
+    }
+}
+
+#[test]
+fn panels_are_for_a_mosaic_sheet() {
+    for parts in [json!({"style": null}), json!({"style": "classic"}), json!({"style": "panel"}), json!({"profile": "figure-1col"})] {
+        let mut s = world();
+        let err = publish(&mut s, parts.clone()).unwrap_err();
+        assert!(err.contains("panels is for a sheet with \"style\": \"mosaic\""), "{parts}: {err}");
+        assert!(s.project.layouts.is_empty());
+    }
+}
+
+#[test]
+fn without_an_extent_the_key_map_holds_every_panel() {
+    let (s, r) = sheet(json!({}));
+    assert!(!warnings(&r).iter().any(|w| w.contains("key map's extent")), "{r}");
+    let guide = find(&s, "Map Frame");
+    let union = rustgis_geom::Extent::new(-46.0, -11.0, -39.0, -2.0);
+    let (_, fitted) = rustgis_map::layout::fit_scale(s.map(), &union, guide.w, guide.h).unwrap();
+    assert!(scale_of(guide) >= fitted, "{} {fitted}", scale_of(guide));
+}
+
+#[test]
+fn a_panel_outside_the_extent_given_is_warned_about() {
+    let far = [20.0, 10.0, 23.0, 13.0];
+    let (s, r) = sheet(json!({"extent": [-47, -12, -38, -1], "panels": [PANELS[0], far]}));
+    assert_outlines(&s, 2);
+    let said: Vec<_> = warnings(&r).into_iter().filter(|w| w.contains("key map's extent")).collect();
+    assert_eq!(said, ["panel 2 lies outside the key map's extent: its outline isn't seen"]);
+}
+
+#[test]
+fn the_panels_sit_under_the_key_map_on_a_tall_sheet_and_beside_it_on_a_wide_one() {
+    let (tall, _) = sheet(json!({}));
+    let guide = find(&tall, "Map Frame");
+    for p in panels(&tall, 3) {
+        assert!(p.y >= guide.y + guide.h && guide.h > p.h, "{guide:?} {p:?}");
+    }
+    let (wide, _) = sheet(json!({"profile": "a3-landscape"}));
+    let guide = find(&wide, "Map Frame");
+    for p in panels(&wide, 3) {
+        assert!(p.x >= guide.x + guide.w && guide.w > p.w, "{guide:?} {p:?}");
+    }
+}
+
+#[test]
+fn each_panel_fits_its_extent_at_a_round_scale() {
+    let (s, _) = sheet(json!({}));
+    for ([w, so, e, n], panel) in PANELS.into_iter().zip(panels(&s, 3)) {
+        let (_, fitted) = rustgis_map::layout::fit_scale(s.map(), &rustgis_geom::Extent::new(w, so, e, n), panel.w, panel.h).unwrap();
+        assert_eq!(scale_of(panel), crate::cmd::layout::round_scale(fitted));
+    }
+}
+
+#[test]
+fn the_surrounds_sit_on_the_key_map() {
+    let (s, _) = sheet(json!({"northArrow": "always"}));
+    let guide = find(&s, "Map Frame");
+    for name in ["Legend Box", "Scale Box", "North Arrow", "Locator"] {
+        assert!(inside(find(&s, name), guide), "{name}: {:?} {guide:?}", find(&s, name));
+    }
+}
+
+#[test]
+fn texts_that_leave_the_map_no_room_are_refused() {
+    let err = publish(&mut world(), json!({"profile": "a5-portrait", "title": "word ".repeat(380)})).unwrap_err();
+    assert!(err.contains("the texts leave the map no room"), "{err}");
+}
+
+#[test]
+fn one_undo_removes_the_whole_mosaic() {
+    let (mut s, _) = sheet(json!({}));
+    s.run("edit.undo", &Value::Null).unwrap();
+    assert!(s.project.layouts.is_empty());
+}
+
+#[test]
+fn a_saved_mosaic_opens_with_its_numbered_outlines() {
+    let (s, _) = sheet(json!({}));
+    let text = serde_json::to_string(&s.project).unwrap();
+    let opened = crate::Project::from_json(&text).unwrap();
+    assert_eq!(serde_json::to_value(&opened.layouts).unwrap(), serde_json::to_value(&s.project.layouts).unwrap());
+    let requires = opened.required_capabilities();
+    assert!(requires.contains(&"layout-extent-numbers") && requires.contains(&"layout-extent-indicators"), "{requires:?}");
+}
+
+#[test]
+fn on_the_globe_the_key_map_shows_its_panels_not_the_whole_earth() {
+    let mut s = world();
+    s.run("map.projection", &json!({"type": "globe"})).unwrap();
+    let (whole, r) = {
+        let mut other = world();
+        other.run("map.projection", &json!({"type": "globe"})).unwrap();
+        let r = other.run("layout.publication", &json!({"profile": "a4-portrait"})).unwrap();
+        (scale_of(find(&other, "Map Frame")), r)
+    };
+    assert!(r["locator"].is_null(), "{r}");
+    let r = publish(&mut s, json!({})).unwrap();
+    assert!(scale_of(find(&s, "Map Frame")) < whole / 2.0, "{r}");
+    assert!(r["locator"].is_string(), "{r}");
+}
+
+#[test]
+fn every_row_of_panels_reaches_the_end_of_their_area() {
+    for profile in ["a4-portrait", "a3-landscape"] {
+        for n in 1..=6 {
+            let some: Vec<[f64; 4]> = PANELS.into_iter().cycle().take(n).collect();
+            let (s, _) = sheet(json!({"profile": profile, "panels": some}));
+            let frames = panels(&s, n);
+            let end = frames.iter().map(|p| p.x + p.w).fold(0.0, f64::max);
+            for row in &frames {
+                let reaches = frames.iter().filter(|p| (p.y - row.y).abs() < 1e-6).map(|p| p.x + p.w).fold(0.0, f64::max);
+                assert!((reaches - end).abs() < 1e-6, "{profile} {n}: {reaches} {end}");
+            }
+        }
+    }
+}

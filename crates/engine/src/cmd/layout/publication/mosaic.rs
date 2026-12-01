@@ -1,0 +1,157 @@
+//! A mosaic sheet (#3513): its map area split into a key map and a grid of detail frames, each
+//! numbered as the key map numbers its outline.
+
+use super::*;
+use rustgis_map::layout::ExtentIndicator;
+
+/// The most panels a mosaic takes: past six, A4's cells are too small to read.
+const MAX_PANELS: usize = 6;
+
+/// The share of the map area's longer side the key map takes.
+const KEY_MAP_SHARE: f64 = 0.55;
+
+/// What a mosaic sheet given no list of panels, or one of the wrong length, is told.
+pub(super) const PANELS_WANTED: &str = "a mosaic sheet takes panels: a list of 1 to 6 extents, each [west, south, east, north] in degrees";
+
+/// The `"panels"` of a mosaic sheet; `None` when not given.
+pub(super) fn publication_panels(p: &Value) -> Result<Option<Vec<Extent>>, String> {
+    let Some(v) = p.get("panels").filter(|v| !v.is_null()) else { return Ok(None) };
+    let list = v.as_array().filter(|a| (1..=MAX_PANELS).contains(&a.len())).ok_or(PANELS_WANTED)?;
+    list.iter()
+        .enumerate()
+        .map(|(i, v)| degrees_extent(v).ok_or_else(|| format!("panels[{i}] is [west, south, east, north] in degrees")))
+        .collect::<Result<_, _>>()
+        .map(Some)
+}
+
+/// The box around every panel with a tenth of it more on each side: the key map's extent when none
+/// is given.
+pub(super) fn panels_extent(panels: &[Extent]) -> Extent {
+    let mut all = Extent::EMPTY;
+    for e in panels {
+        all.expand(Coord::new(e.min_x, e.min_y));
+        all.expand(Coord::new(e.max_x, e.max_y));
+    }
+    let (x, y) = (all.width() / 10.0, all.height() / 10.0);
+    Extent::new((all.min_x - x).max(-180.0), (all.min_y - y).max(-90.0), (all.max_x + x).min(180.0), (all.max_y + y).min(90.0))
+}
+
+/// A rectangle on the page: x, y, width and height in millimetres.
+type Cell = (f64, f64, f64, f64);
+
+/// The map area split for `n` panels, `gap` mm apart: the key map at its left on a wide area, at its
+/// top on a tall one, and the panels in the rest, in rows. The grid is the one whose cells are the
+/// nearest to square, weighed by the cells it would leave empty; a last row with fewer panels shares
+/// its width among them, so none of the area is left blank.
+pub(super) fn mosaic_cells((x, y, w, h): Cell, n: usize, gap: f64) -> (Cell, Vec<Cell>) {
+    let (key, (rx, ry, rw, rh)) = if w >= h {
+        let kw = KEY_MAP_SHARE * w;
+        ((x, y, kw, h), (x + kw + gap, y, w - kw - gap, h))
+    } else {
+        let kh = KEY_MAP_SHARE * h;
+        ((x, y, w, kh), (x, y + kh + gap, w, h - kh - gap))
+    };
+    let width = |cols: usize| (rw - gap * (cols - 1) as f64) / cols as f64;
+    let height = |cols: usize| {
+        let rows = n.div_ceil(cols);
+        (rh - gap * (rows - 1) as f64) / rows as f64
+    };
+    // How far from square (the longer side over the shorter), by the grid's cells per panel.
+    let cost = |cols: usize| {
+        let (w, h) = (width(cols), height(cols));
+        let oblong = if w > 0.0 && h > 0.0 { (w / h).max(h / w) } else { f64::INFINITY };
+        oblong * (cols * n.div_ceil(cols)) as f64 / n as f64
+    };
+    let cols = (1..=n.max(1)).min_by(|&a, &b| cost(a).total_cmp(&cost(b))).unwrap_or(1);
+    let ch = height(cols);
+    let cells = (0..n)
+        .map(|i| {
+            let in_row = cols.min(n - i / cols * cols);
+            let cw = width(in_row);
+            (rx + (i % cols) as f64 * (cw + gap), ry + (i / cols) as f64 * (ch + gap), cw, ch)
+        })
+        .collect();
+    (key, cells)
+}
+
+/// Adds each panel's frame in its cell at its view, numbers it in its top left corner on a white
+/// plate, and has the key map `key` outline them all, numbered in the same order.
+pub(super) fn add_panels(l: &mut Layout, map: &str, key: u32, cells: &[Cell], views: &[(Coord, f64)], k: f64, ink: Rgba) {
+    let outlined: Vec<ExtentIndicator> = cells
+        .iter()
+        .zip(views)
+        .enumerate()
+        .map(|(i, (&cell, &(center, scale)))| {
+            let of = l.add(
+                format!("Panel {}", i + 1),
+                cell,
+                ElementKind::MapFrame {
+                    map: map.to_string(),
+                    center,
+                    scale,
+                    shape: FrameShape::Rectangle,
+                    grid: None,
+                    sections: Vec::new(),
+                    extent_of: None,
+                    extent_color: rustgis_map::layout::INDICATOR_COLOR,
+                    extent_width: rustgis_map::layout::INDICATOR_WIDTH,
+                    more_extents: Vec::new(),
+                    extent_numbers: false,
+                    border_color: rustgis_map::layout::FRAME_BORDER_COLOR,
+                    border_width: rustgis_map::layout::FRAME_BORDER_WIDTH,
+                    bearing: 0.0,
+                    pitch: 0.0,
+                },
+            );
+            ExtentIndicator { of, color: rustgis_map::layout::INDICATOR_COLOR, width: rustgis_map::layout::INDICATOR_WIDTH }
+        })
+        .collect();
+    let pt = 10.0 * k;
+    let (white, clear) = (Rgba::rgb(0xFF, 0xFF, 0xFF), Rgba::new(0, 0, 0, 0));
+    let line = crate::render::layout::line_pitch_mm(pt);
+    let (w, h) = (6.0 * k, line + k);
+    for (i, &(x, y, ..)) in cells.iter().enumerate() {
+        let (x, y, n) = (x + 1.5 * k, y + 1.5 * k, i + 1);
+        l.add(format!("Panel {n} Box"), (x, y, w, h), pub_box(white, clear, 0.0));
+        let number = pub_text(Broken::from(vec![n.to_string()]), pt, ink, true, TextAlign::Center);
+        l.add(format!("Panel {n} Number"), (x, y + 0.5 * k, w, line), number);
+    }
+    if let Some(e) = l.element_mut(key) {
+        e.kind.set_extent_indicators(outlined);
+        if let ElementKind::MapFrame { extent_numbers, .. } = &mut e.kind {
+            *extent_numbers = true;
+        }
+    }
+}
+
+/// A warning for each panel that lies wholly outside what the key map shows at `center` and
+/// `scale`, `size` mm large: its outline isn't on it. On the globe the view's box is the whole
+/// world, so none is said there.
+pub(super) fn panels_off_the_key_map(
+    map: &rustgis_map::Map,
+    center: Coord,
+    scale: f64,
+    (w, h): (f64, f64),
+    panels: &[Extent],
+) -> Vec<String> {
+    let view = crate::render::View {
+        width: w * rustgis_map::layout::PT_PER_MM,
+        height: h * rustgis_map::layout::PT_PER_MM,
+        pixels_per_point: 1.0,
+        camera: rustgis_map::layout::frame_camera(map, center, scale, 0.0, 0.0),
+        sky: false,
+    };
+    let seen = crate::render::view_lonlat(map, &view);
+    // A view across the antimeridian runs past ±180°: a panel counts a turn of the globe either way.
+    let meets = |e: &Extent| {
+        e.min_y <= seen.max_y
+            && e.max_y >= seen.min_y
+            && [-360.0, 0.0, 360.0].iter().any(|turn| e.min_x + turn <= seen.max_x && e.max_x + turn >= seen.min_x)
+    };
+    panels
+        .iter()
+        .enumerate()
+        .filter(|(_, e)| !meets(e))
+        .map(|(i, _)| format!("panel {} lies outside the key map's extent: its outline isn't seen", i + 1))
+        .collect()
+}
