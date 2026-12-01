@@ -5942,8 +5942,9 @@ fn dbf_names(fields: &[Field]) -> Vec<String> {
 }
 
 /// Decimal places for each field, using only rows the Shapefile writes. A Double gets as many
-/// as fit in 24 characters beside its largest whole part, up to 15. `check` is asked before each row:
-/// the writer's looks at Cancel, and the notices', counted once the file is in place, doesn't.
+/// as fit in 24 characters beside its largest whole part, up to 15. `check` runs before each row.
+/// The writer passes one that looks at Cancel; the notices are counted once the file is in place, and
+/// pass one that doesn't.
 fn shapefile_decimals(ds: &Dataset, check: fn() -> Result<()>) -> Result<Vec<usize>> {
     let mut decimals = vec![0; ds.fields.len()];
     let mut maxima: Vec<_> =
@@ -5951,8 +5952,11 @@ fn shapefile_decimals(ds: &Dataset, check: fn() -> Result<()>) -> Result<Vec<usi
     if maxima.is_empty() {
         return Ok(decimals);
     }
-    for row in ds.features.iter().filter(|f| shapefile_keeps(f.geometry.as_ref(), ds.geometry_type)) {
+    for row in &ds.features {
         check()?;
+        if !shapefile_keeps(row.geometry.as_ref(), ds.geometry_type) {
+            continue;
+        }
         for (k, max) in &mut maxima {
             if let Some(v) = row.attrs.get(*k).and_then(Value::as_f64).filter(|v| v.is_finite()) {
                 *max = max.max(v.abs());
