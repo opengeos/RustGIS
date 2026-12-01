@@ -4212,6 +4212,10 @@ fn upright_obstacles(map: &Map, view: &View, markers: &[UprightMarker]) -> Vec<O
     let mut merges: std::collections::HashMap<u32, ObstacleMerge> = Default::default();
     for m in markers {
         let Some(weight) = map.layer(m.owner.0).map(|l| l.labels.obstacle_weight).filter(|w| *w > 0) else { continue };
+        // An image takes its layer's opacity in drawing (a shape has it in its colours).
+        if m.opacity <= 0.0 {
+            continue;
+        }
         let Some((x, y, k, _)) = m.place(&view.camera, view.width, view.height) else { continue };
         let Some(reach) = marker_obstacle_reach(&m.symbol, &[]) else { continue };
         let o = Obstacle { owner: m.owner, x: x as f32, y: y as f32, r: reach * k as f32, weight };
@@ -4325,7 +4329,7 @@ fn upright_markers_with(map: &mut Map, view: &View, margin: f64, env: &Env) -> V
                 }
                 // On terrain, standing on the ground (its height in map units there).
                 let height = ground.as_ref().and_then(|g| g.height(*c).map(|m| (m / g.per_unit(*c)).clamp(-1e9, 1e9))).unwrap_or(0.0);
-                let owner = (layer.id, layer.dataset.features.get(row).map_or(row as u64, |f| f.id));
+                let owner = (layer.id, layer.dataset.features.row(row).map_or(row as u64, |r| r.id()));
                 here.push((k, UprightMarker { layer: name.clone(), owner, at: *c, height, symbol, opacity, selected }));
             }
         }
@@ -6315,16 +6319,23 @@ fn render_frame(
                     if rows.get(row) != Some(&true) {
                         continue;
                     }
-                    let near_frame = |&(x, y): &(f64, f64)| x >= -near && y >= -near && x <= right && y <= bottom;
-                    let mut here = points.iter().filter_map(|&c| ctx.screen(c)).filter(near_frame).peekable();
+                    let near_frame = |&(_, (x, y)): &(Coord, (f64, f64))| x >= -near && y >= -near && x <= right && y <= bottom;
+                    let mut here = points.iter().filter_map(|&c| ctx.screen(c).map(|xy| (c, xy))).filter(near_frame).peekable();
                     // Styled only with a point in reach, as the drawing styles only what is in view.
                     if here.peek().is_none() {
                         continue;
                     }
                     let (sym, strokes) = styler.style(row);
-                    let Some(reach) = marker_obstacle_reach(&sym, &styler.marks(row, strokes)) else { continue };
+                    let marks = styler.marks(row, strokes);
+                    let Some(reach) = marker_obstacle_reach(&sym, &marks) else { continue };
+                    // A plain marker is drawn only where its point is in the cull, as the drawing has
+                    // it (images and marks reach in from further out, which the margin above holds).
+                    let plain = globe.is_none()
+                        && marks.is_empty()
+                        && !matches!(sym.marker, Marker::Picture(p) if picture::marker_aspect(p).is_some());
+                    let drawn_cull = if gpu { &mesh_cull } else { &ctx.cull };
                     let (owner, weight, r) = ((lid, label_id(row)), labels.obstacle_weight, reach * size_factor);
-                    for (x, y) in here {
+                    for (_, (x, y)) in here.filter(|(c, _)| !plain || drawn_cull.contains(*c)) {
                         obstacle_cells.add(&mut label_obstacles, Obstacle { owner, x: x as f32, y: y as f32, r, weight });
                     }
                 }
@@ -9438,33 +9449,47 @@ fn marker_obstacle_reach(sym: &Symbol, marks: &[LineStroke]) -> Option<f32> {
     if !marks.is_empty() {
         return Some(point_marks::reach(sym, marks));
     }
+    // A space has no shape: the drawing makes it nothing.
+    if matches!(sym.marker, Marker::Char(g) if g.ch.is_whitespace() && glyphs::shape(g).is_none()) {
+        return None;
+    }
     let image = matches!(sym.marker, Marker::Picture(p) if picture::marker_aspect(p).is_some());
     let outline = if !image && sym.stroke.a() > 0 { sym.stroke_width.max(0.0) } else { 0.0 };
     (image || sym.fill.a() > 0 || outline > 0.0).then(|| sym.size.max(1.0) * marker_reach(sym.marker) + outline / 2.0)
 }
 
+/// The most a marker counts as reaching from its point, in points, as an obstacle: a bigger one
+/// (a size by field can be hundreds of points) spans no more of the placement grid than this.
+const MAX_OBSTACLE_REACH: f32 = 32.0;
+
 /// Obstacles of one layer, merged as they are gathered so what a frame holds follows its size, not
-/// the layer's rows or its markers' size: points within half a marker of each other (in cells a
-/// power of two across, bigger for bigger markers) are one obstacle, grown to cover them. Where
-/// they are of more than one feature, no feature's label is exempt from it.
+/// the layer's rows: points in one point of the screen are one obstacle, at that point's centre and
+/// grown to cover them. Where they are of more than one feature, no feature's label is exempt from
+/// it by its owner; a label over its own point is exempt where it is within [`SAME_PLACE`] of it,
+/// which the centre of the point of the screen is for each of its points.
 #[derive(Default)]
-struct ObstacleMerge(std::collections::HashMap<(u8, i32, i32), usize>);
+struct ObstacleMerge(std::collections::HashMap<(i32, i32), (usize, bool)>);
 
 impl ObstacleMerge {
-    /// Adds `o` to `list`, or merges it into the obstacle already in its cell.
+    /// Adds `o`, its reach held to [`MAX_OBSTACLE_REACH`], to `list`, or merges it into the obstacle
+    /// already in its point of the screen.
     fn add(&mut self, list: &mut Vec<Obstacle>, o: Obstacle) {
-        // A cell half a marker across, its side a power of two (1 point for a marker of 2 or less).
-        let level = (o.r / 2.0).max(1.0).log2().ceil().clamp(0.0, 14.0) as u8;
-        let side = f32::from(1u16 << level);
-        let key = (level, (o.x / side).round() as i32, (o.y / side).round() as i32);
+        let o = Obstacle { r: o.r.min(MAX_OBSTACLE_REACH), ..o };
+        let key = (o.x.round() as i32, o.y.round() as i32);
         match self.0.entry(key) {
             std::collections::hash_map::Entry::Vacant(cell) => {
-                cell.insert(list.len());
+                cell.insert((list.len(), false));
                 list.push(o);
             }
-            std::collections::hash_map::Entry::Occupied(cell) => {
-                if let Some(held) = list.get_mut(*cell.get()) {
-                    held.r = held.r.max(o.r + (held.x - o.x).hypot(held.y - o.y));
+            std::collections::hash_map::Entry::Occupied(mut cell) => {
+                let (at, merged) = *cell.get();
+                if let Some(held) = list.get_mut(at) {
+                    // Each point is within half a diagonal of the point's centre: the first merge
+                    // grows the obstacle by that, the next ones hold what it covers.
+                    let half = std::f32::consts::FRAC_1_SQRT_2;
+                    held.r = if merged { held.r.max(o.r + half) } else { held.r.max(o.r) + half };
+                    cell.get_mut().1 = true;
+                    (held.x, held.y) = (key.0 as f32, key.1 as f32);
                     if held.owner != o.owner {
                         held.owner = (o.owner.0, NO_OWNER);
                     }

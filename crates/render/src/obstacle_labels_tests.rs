@@ -541,8 +541,8 @@ fn a_ground_obstacles_reach_takes_the_larger_way() {
 }
 
 /// What a frame holds of an obstacle layer follows the frame, whatever its markers' size: points
-/// within half a marker of each other are one, grown to cover them, and a big marker spans few
-/// cells of the grid.
+/// in one point of the screen are one obstacle, and a marker counts as no more than
+/// [`MAX_OBSTACLE_REACH`] from its centre, so it spans few cells of the placement grid.
 #[test]
 fn big_markers_keep_the_obstacles_and_their_grid_small() {
     let mut merged = Vec::new();
@@ -552,19 +552,103 @@ fn big_markers_keep_the_obstacles_and_their_grid_small() {
         let (x, y) = ((i * 7919 % 2000) as f32, (i * 104_729 % 1500) as f32);
         cells.add(&mut merged, Obstacle { owner: (1, i), x, y, r: 1000.0, weight: 5 });
     }
-    assert!(merged.len() < 100, "{}", merged.len());
+    assert!(merged.iter().all(|o| o.r <= MAX_OBSTACLE_REACH + 1.0), "no marker counts beyond its limit, merged ones apart");
     let obstacles = Obstacles::new(merged, 2000.0, 1500.0);
-    assert!(obstacles.references() < 100 * 130 * 130, "{}", obstacles.references());
-    // Each point's marker is still covered by the one it was merged into.
+    // A box 64 points across spans at most 3 × 3 of the grid's cells of 32 points or more.
+    assert!(obstacles.references() <= 200_000 * 9, "{}", obstacles.references());
+}
+
+/// Two points in one point of the screen merge into one obstacle covering both, and each
+/// feature's label still goes over its own point; a point 3 points off is another obstacle, so
+/// one label's point is never what lets it over another's.
+#[test]
+fn merged_points_keep_each_features_exemption() {
+    let v = view();
+    // Two towns in one point of the screen, both labelled on their points, with an obstacle
+    // weight that would keep them off each other: they are one obstacle at the point's centre.
+    let (a, b) = (at(&v, (400.0, 300.0)), at(&v, (400.3, 300.2)));
+    let mut m = Map::new("Map");
+    let id = points(&mut m, "towns", &[(a, Some("Town")), (b, Some("Other"))]);
+    let l = m.layer_mut(id).unwrap();
+    l.labels.enabled = true;
+    l.labels.default.field = "name".into();
+    l.labels.default.placement = LabelPlacement::Center;
+    l.labels.obstacle_weight = 5;
+    let labels = render(&mut m, &v).unwrap().labels;
+    assert!(labels.iter().any(|l| l.text == "Town") || labels.iter().any(|l| l.text == "Other"), "{labels:?}");
+    // A neighbour 3 points away is in the way of the label over the point beside it.
+    let mut m = Map::new("Map");
+    let id = points(&mut m, "towns", &[(a, Some("Town")), (at(&v, (403.0, 300.0)), None)]);
+    let l = m.layer_mut(id).unwrap();
+    l.labels.enabled = true;
+    l.labels.default.field = "name".into();
+    l.labels.default.placement = LabelPlacement::Center;
+    l.labels.obstacle_weight = 5;
+    assert_eq!(placed(&mut m, &v), None);
+}
+
+/// The merged obstacle covers each point it took.
+#[test]
+fn a_merged_obstacle_still_covers_each_of_its_points() {
     let mut merged = Vec::new();
     let mut cells = ObstacleMerge::default();
-    let points = [(100.0, 100.0), (101.0, 100.5)];
+    let points = [(100.0, 100.0), (100.4, 100.4)];
     for (i, (x, y)) in points.into_iter().enumerate() {
         cells.add(&mut merged, Obstacle { owner: (1, i as u64), x, y, r: 6.0, weight: 5 });
     }
     assert_eq!(merged.len(), 1);
     let o = merged[0];
+    assert_eq!(o.owner, (1, NO_OWNER), "of more than one feature, none's own");
     for (x, y) in points {
         assert!((o.x - x).hypot(o.y - y) + 6.0 <= o.r + 1e-3, "{o:?} covers ({x}, {y})");
     }
+}
+
+/// A plain marker the drawing doesn't reach, centred past its cull, is no obstacle.
+#[test]
+fn a_plain_marker_the_drawing_culls_is_no_obstacle() {
+    let v = view();
+    let mut m = Map::new("Map");
+    let id = points(&mut m, "towns", &[(at(&v, (0.0, 300.0)), Some("Town"))]);
+    let l = m.layer_mut(id).unwrap();
+    l.labels.enabled = true;
+    l.labels.default.field = "name".into();
+    l.labels.default.placement = LabelPlacement::Center;
+    // A marker 60 points across centred 42 past the left edge: its disc reaches x = -10, but the
+    // map draws nothing centred past 5% of the view's width.
+    let id = obstacle(&mut m, at(&v, (-42.0, 300.0)), 10);
+    let l = m.layer_mut(id).unwrap();
+    l.renderer = rustgis_map::Renderer::Single(rustgis_map::Symbol { size: 60.0, ..l.symbol(0) });
+    assert!(placed(&mut m, &v).is_some());
+}
+
+/// A marker that draws nothing, a space, is no obstacle.
+#[test]
+fn a_blank_character_marker_is_no_obstacle() {
+    let mut m = Map::new("Map");
+    let id = obstacle(&mut m, Coord::new(0.0, 0.0), 5);
+    let l = m.layer_mut(id).unwrap();
+    let marker = Marker::Char(rustgis_map::symbology::Glyph::new(' ', ""));
+    l.renderer = rustgis_map::Renderer::Single(rustgis_map::Symbol { marker, ..l.symbol(0) });
+    assert!(held(&gathered(&mut m, &view(), tilted())).is_empty());
+}
+
+/// An image marker of a wholly transparent layer standing up in a tilted view is no obstacle,
+/// where one with some opacity is.
+#[test]
+fn a_transparent_images_upright_obstacle_is_none() {
+    use base64::Engine;
+    let mut red = tiny_skia::Pixmap::new(4, 4).unwrap();
+    red.fill(tiny_skia::Color::from_rgba8(255, 0, 0, 255));
+    let png = base64::engine::general_purpose::STANDARD.encode(red.encode_png().unwrap());
+    let on = |transparency: f32| {
+        let mut m = Map::new("Map");
+        let id = obstacle(&mut m, Coord::new(0.0, 0.0), 5);
+        let l = m.layer_mut(id).unwrap();
+        let marker = Marker::Picture(rustgis_map::Picture::new(&png));
+        l.renderer = rustgis_map::Renderer::Single(rustgis_map::Symbol { marker, size: 12.0, ..l.symbol(0) });
+        l.transparency = transparency;
+        held(&gathered(&mut m, &view(), tilted())).len()
+    };
+    assert_eq!((on(0.0), on(100.0)), (1, 0));
 }

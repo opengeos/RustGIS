@@ -701,11 +701,12 @@ Turn labels on per layer (Labeling › Labels › **Label**), then:
   annotation goes over the point it came from); it keeps off the other points, of its layer too.
   Only the points drawn count (a clustered or heat map layer draws none), whether or not their
   layer's labels are on; vector tile labels keep off them too. Points that show nothing (a wholly
-  transparent layer or symbol) are none. Points closer than half a marker's size count as one, so
-  a dense layer takes room as the view does, not as its rows do. The points of a graphics layer
-  (its text and images) are no obstacle. A label moved by hand, one with Show all labels and
-  locked labels are drawn where they go, over them or not. Layers with points only for now, set
-  by command (`labels.placement={"layer": "Hospitals", "obstacleWeight": 5}`; a fraction is
+  transparent layer or symbol) are none. Points in one point of the screen count as one, so a
+  dense layer takes room as the view does, not as its rows do, and a marker counts as no more
+  than 32 points from its centre. Points a layer mask hides still count. The points of a graphics
+  layer (its text and images) are no obstacle. A label moved by hand, one with Show all labels
+  and locked labels are drawn where they go, over them or not. Layers with points only for now,
+  set by command (`labels.placement={"layer": "Hospitals", "obstacleWeight": 5}`; a fraction is
   rounded and a number past 0 or 10 brought to it, with a notice; `0` or `null` turns it off).
 - **Clearance** (Labeling pane › Position): the room, in points, a class's labels keep free of
   other labels (0 to 100, 2 to start with, the room every label kept before). Two labels keep
