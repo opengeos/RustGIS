@@ -762,8 +762,8 @@ fn command_uses_legend_subtitle(id: &str, params: &Value) -> bool {
 }
 
 /// A layout command that gives a legend patches of another size than the default (#3559): an older
-/// reader ignores `patchWidth` and `patchHeight`, and a legend saved with them, drawing the
-/// patches at the default. The defaults and `null` ask for what it draws.
+/// reader ignores `patchWidth` and `patchHeight`, and saves the legend again without them,
+/// drawing the patches at the default. The defaults and `null` ask for what it draws.
 fn command_uses_legend_patch_size(id: &str, params: &Value) -> bool {
     let (width, height) = (crate::cmd::layout::legend_patch_width_param(params), crate::cmd::layout::legend_patch_height_param(params));
     match id {

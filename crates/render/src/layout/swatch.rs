@@ -18,7 +18,7 @@ pub(super) fn swatch(
     (s, strokes, fills): (&rustgis_map::Symbol, &[rustgis_map::LineStroke], &[rustgis_map::fills::FillLayer]),
     opacity: f32,
     scale: f64,
-    (ppp, across, (lead, gap)): (f32, Across, (f32, f32)),
+    (ppp, across, (lead, gap)): (f32, PatchSize, (f32, f32)),
 ) {
     let gt = l.geometry_type();
     let k = l.size_factor(scale);
@@ -61,7 +61,7 @@ pub(super) fn swatch_ink(
     cell: (f32, f32, f32, f32),
     gt: GeometryType,
     (s, strokes, fills): (&rustgis_map::Symbol, &[rustgis_map::LineStroke], &[rustgis_map::fills::FillLayer]),
-    (across, wppp): (Across, f32),
+    (across, wppp): (PatchSize, f32),
 ) -> Option<Rect> {
     let line = gt == GeometryType::Polyline;
     if (line && strokes.is_empty()) || (!line && fills.is_empty()) {
@@ -100,7 +100,7 @@ pub(super) fn swatch_ink(
 }
 
 /// A line swatch's zigzag ([`swatch_line`]) as a path.
-pub(super) fn swatch_line_path(cell: (f32, f32, f32, f32), across: Across) -> Option<tiny_skia::Path> {
+pub(super) fn swatch_line_path(cell: (f32, f32, f32, f32), across: PatchSize) -> Option<tiny_skia::Path> {
     let [a, b, c] = swatch_line(cell, across);
     let mut pb = PathBuilder::new();
     pb.move_to(a.0, a.1);
@@ -115,7 +115,7 @@ pub(super) fn flat_swatch_outline(
     cell: (f32, f32, f32, f32),
     gt: GeometryType,
     s: &rustgis_map::Symbol,
-    (across, wppp): (Across, f32),
+    (across, wppp): (PatchSize, f32),
 ) -> Option<(tiny_skia::Path, Stroke)> {
     if gt == GeometryType::Polyline {
         Some((swatch_line_path(cell, across)?, Stroke { width: s.stroke_width.max(1.0) * wppp, ..Stroke::default() }))
@@ -130,12 +130,12 @@ pub(super) fn swatch_across(x: f32, w: f32, across: f32) -> (f32, f32) {
     (x + (w - across) / 2.0, across)
 }
 
-/// How wide and how tall a line or polygon swatch is, in pixels (#3559): its box's sides, a line's
+/// How wide and how tall a line or polygon swatch is, in pixels, as `(width, height)` (#3559): its box's sides, a line's
 /// zigzag as wide and its bends within the same height.
-pub(super) type Across = (f32, f32);
+pub(super) type PatchSize = (f32, f32);
 
 /// The three points of a line swatch `across` pixels in the box, in pixels.
-pub(super) fn swatch_line((x, y, w, h): (f32, f32, f32, f32), (across, tall): Across) -> [(f32, f32); 3] {
+pub(super) fn swatch_line((x, y, w, h): (f32, f32, f32, f32), (across, tall): PatchSize) -> [(f32, f32); 3] {
     let (x, w) = swatch_across(x, w, across);
     let cy = y + h / 2.0;
     // A third of the box's height either way, as the default box's (9 of a row's 15) always was.
@@ -144,13 +144,13 @@ pub(super) fn swatch_line((x, y, w, h): (f32, f32, f32, f32), (across, tall): Ac
 }
 
 /// A polygon swatch's box, `across` pixels, in the box, in pixels.
-pub(super) fn swatch_box((x, y, w, h): (f32, f32, f32, f32), (across, tall): Across) -> Option<Rect> {
+pub(super) fn swatch_box((x, y, w, h): (f32, f32, f32, f32), (across, tall): PatchSize) -> Option<Rect> {
     let (x, w) = swatch_across(x, w, across);
     Rect::from_xywh(x, y + (h - tall) / 2.0, w, tall)
 }
 
 /// A line or polygon swatch of the symbol `s` alone, `across` pixels, its widths at `wppp`.
-pub(super) fn flat_swatch(pm: &mut Canvas, cell: (f32, f32, f32, f32), gt: GeometryType, s: &rustgis_map::Symbol, at: (Across, f32)) {
+pub(super) fn flat_swatch(pm: &mut Canvas, cell: (f32, f32, f32, f32), gt: GeometryType, s: &rustgis_map::Symbol, at: (PatchSize, f32)) {
     let Some((p, stroke)) = flat_swatch_outline(cell, gt, s, at) else { return };
     if gt != GeometryType::Polyline {
         pm.fill_rect(p.bounds(), &paint(s.fill, 1.0), Transform::identity(), None);
@@ -167,7 +167,7 @@ pub(super) fn stacked_swatch(
     cell: (f32, f32, f32, f32),
     l: &rustgis_map::Layer,
     (s, strokes, fills): (&rustgis_map::Symbol, &[rustgis_map::LineStroke], &[rustgis_map::fills::FillLayer]),
-    (ppp, across): (f32, Across),
+    (ppp, across): (f32, PatchSize),
     k: f32,
 ) {
     let (w, h) = (f64::from(pm.width()) / f64::from(ppp), f64::from(pm.height()) / f64::from(ppp));
