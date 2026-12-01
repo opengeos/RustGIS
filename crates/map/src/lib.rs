@@ -615,6 +615,24 @@ impl Layer {
         moved
     }
 
+    /// Names the first few saved fields a replaced source's `fresh` ones don't have, which go, with the
+    /// names a person gave them.
+    pub fn removed_source_fields_note(&self, fresh: &[rustgis_data::Field]) -> Option<String> {
+        Self::removed_fields_note(&self.dataset.fields, fresh)
+    }
+
+    fn removed_fields_note(saved: &[rustgis_data::Field], fresh: &[rustgis_data::Field]) -> Option<String> {
+        let removed: Vec<_> = saved.iter().filter(|saved| !fresh.iter().any(|field| field.name == saved.name)).collect();
+        if removed.is_empty() {
+            return None;
+        }
+        let count = removed.len();
+        let columns = if count == 1 { "column" } else { "columns" };
+        let names = removed.iter().take(5).map(|field| format!("'{}'", field.name.escape_debug())).collect::<Vec<_>>().join(", ");
+        let more = if count > 5 { format!(" and {} more", count - 5) } else { String::new() };
+        Some(format!("the replaced source no longer has {count} saved {columns}: {names}{more}"))
+    }
+
     /// The replacement reader's fields, in the order it decodes them: the saved one where the name and
     /// type are the same, and the saved alias, the name a person gave it, where only the type changed.
     fn replacement_fields(saved: &[rustgis_data::Field], fresh: &[rustgis_data::Field]) -> Vec<rustgis_data::Field> {
@@ -645,23 +663,13 @@ impl Layer {
             return Err(error);
         }
         if let Some(info) = source.info() {
-            let removed: Vec<_> = self
-                .dataset
-                .fields
-                .iter()
-                .filter(|saved| !info.fields.iter().any(|fresh| fresh.name == saved.name))
-                .map(|field| field.name.clone())
-                .collect();
+            let removed = Self::removed_fields_note(&self.dataset.fields, &info.fields);
             self.dataset.fields = Self::replacement_fields(&self.dataset.fields, &info.fields);
             self.dataset.geometry_type = info.geometry_type;
             self.dataset.crs = info.coordinate_system();
             self.dataset.zm_dropped = info.zm_dropped;
-            if !removed.is_empty() {
-                let count = removed.len();
-                let columns = if count == 1 { "column" } else { "columns" };
-                let names = removed.iter().take(5).map(|name| format!("'{}'", name.escape_debug())).collect::<Vec<_>>().join(", ");
-                let more = if count > 5 { format!(" and {} more", count - 5) } else { String::new() };
-                source.saw_read_notes(&[format!("the replaced source no longer has {count} saved {columns}: {names}{more}").into()]);
+            if let Some(removed) = removed {
+                source.saw_read_notes(&[removed.into()]);
             }
         }
         self.touch_replacement();
@@ -1049,7 +1057,7 @@ impl Layer {
             return None;
         }
         let count = fields.len() - saved;
-        let names = fields.iter().skip(saved).take(5).map(|f| format!("'{}'", f.name)).collect::<Vec<_>>().join(", ");
+        let names = fields.iter().skip(saved).take(5).map(|f| format!("'{}'", f.name.escape_debug())).collect::<Vec<_>>().join(", ");
         let more = if count > 5 { format!(" and {} more", count - 5) } else { String::new() };
         Some(format!("the source has {count} field(s) not listed in the saved layer, read with: {names}{more}").into())
     }

@@ -36,6 +36,34 @@ fn loaded(s: &Session, id: u32) -> Dataset {
     s.map().layer(id).unwrap().load_all().unwrap()
 }
 
+/// Layers that all gained properties are said in one notice when their project opens.
+#[test]
+fn linked_geojson_layers_that_gained_properties_are_one_notice() {
+    let f = Fixture::new("linked-geojson-one-notice");
+    let project = f.file("points.rgis");
+    let write = |name: &str, properties: &str| {
+        let geometry = r#"{"type":"Point","coordinates":[2,48]}"#;
+        let feature = format!(r#"{{"type":"Feature","properties":{properties},"geometry":{geometry}}}"#);
+        std::fs::write(f.file(name), format!(r#"{{"type":"FeatureCollection","features":[{feature}]}}"#)).unwrap();
+    };
+    let names: Vec<String> = (0..7).map(|i| format!("layer{i}.geojson")).collect();
+    let mut s = session();
+    for name in &names {
+        write(name, r#"{"b":20}"#);
+        add_stream(&mut s, &f.file(name), None);
+    }
+    s.run("project.saveAs", &json!({"path": project})).unwrap();
+    for name in &names {
+        write(name, r#"{"a":10,"b":20}"#);
+    }
+    let mut s = session();
+    s.run("project.open", &json!({"path": project})).unwrap();
+    let said = s.notices_since(0);
+    let said: Vec<_> = said.iter().filter(|n| n.text.contains("not listed in the saved layer")).collect();
+    assert_eq!(said.len(), 1, "{said:?}");
+    assert!(said[0].text.matches("read with: 'a'").count() == 5 && said[0].text.ends_with("; and 2 more layer(s)"), "{said:?}");
+}
+
 /// A linked GeoJSON discovers properties by name, even when they sort between saved columns.
 /// A window, a whole read and a streamed export must assign each value to the same name.
 #[test]
@@ -234,7 +262,7 @@ fn vector_replacement_keeps_aliases_by_name() {
         let f = Fixture::new("replacement-aliases");
         let path = f.file(&format!("points.{ext}"));
         let replacement = f.file(&format!("moved.{ext}"));
-        let original = points(&["stable", "changed"], Some(2.0));
+        let original = points(&["stable", "changed", "gone"], Some(2.0));
         io::write_path(&original, &path).unwrap();
         let mut s = session();
         let id = add_stream(&mut s, &path, None);
@@ -249,7 +277,17 @@ fn vector_replacement_keeps_aliases_by_name() {
         );
         fresh.push(Some(Geometry::Point(Coord::new(2.0, 48.0))), vec![Value::Text("new".into()), Value::Int(42)]);
         io::write_path(&fresh, &replacement).unwrap();
+        // A field the replacement doesn't have goes, with its alias, and is said; nothing is when none does.
+        let gone = |s: &Session, mark| {
+            let said = s.notices_since(mark);
+            said.iter().filter(|n| n.text.contains("no longer has 1 saved column: 'gone'")).count()
+        };
+        let mark = s.notice_mark();
         s.run("layer.repairSource", &json!({"layer": id, "path": replacement})).unwrap();
+        assert_eq!(gone(&s, mark), 1, "{ext}");
+        let mark = s.notice_mark();
+        s.run("layer.reloadData", &json!({"layer": id})).unwrap();
+        assert!(!s.notices_since(mark).iter().any(|n| n.text.contains("no longer has")), "{ext}");
         let ds = loaded(&s, id);
         assert_eq!(ds.fields.iter().map(|field| field.name.as_str()).collect::<Vec<_>>(), ["changed", "stable"], "{ext}");
         assert_eq!(ds.fields[0].ty, FieldType::Text, "{ext}");
