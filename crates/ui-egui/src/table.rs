@@ -1177,10 +1177,11 @@ mod tests {
             ds.push(None, vec![v.clone()]);
         }
         let mut cache = None;
-        let rows = RowOrder::displayed(&mut cache, &ds, Some((0, ascending)), filter, selection).unwrap_or_default();
+        let rows = RowOrder::displayed(&mut cache, &ds, Some((0, ascending)), filter, selection).unwrap();
         rows.iter().map(|&r| format!("{:?}", ds.value(r, 0))).collect()
     }
 
+    /// Values as their debug text, so that NaN, which doesn't equal itself, can be compared.
     fn shown(values: &[V]) -> Vec<String> {
         values.iter().map(|v| format!("{v:?}")).collect()
     }
