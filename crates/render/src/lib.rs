@@ -7620,8 +7620,7 @@ fn render_frame(
                 let m = from.camera.to_map(f64::from(o.x), f64::from(o.y), from.width, from.height);
                 o.r * to.camera.depth_scale(m, th)?.clamp(UPRIGHT_SCALE.0, UPRIGHT_SCALE.1) as f32
             } else {
-                let (ex, ey) = at(o.x + o.r, o.y)?;
-                (ex - x).hypot(ey - y)
+                shown_reach(&at, (o.x, o.y), o.r)
             };
             Some(Obstacle { x, y, r, ..o })
         }));
@@ -9424,9 +9423,18 @@ impl LabelGrid {
     }
 }
 
+/// How far a marker on the ground, `r` points from its centre in its band, reaches in the view the
+/// band is shown in (`at`: a place of the band there, if it shows): from its east point, else its
+/// west, else as large as in its band, so one point that doesn't show doesn't drop the obstacle.
+fn shown_reach(at: &impl Fn(f32, f32) -> Option<(f32, f32)>, (x, y): (f32, f32), r: f32) -> f32 {
+    let Some((sx, sy)) = at(x, y) else { return r };
+    [r, -r].into_iter().find_map(|d| at(x + d, y)).map_or(r, |(ex, ey)| (ex - sx).hypot(ey - sy))
+}
+
 /// The points labels keep off ([`Obstacle`]), their boxes in a grid of their own.
 struct Obstacles {
-    grid: LabelGrid,
+    /// Made with the first point kept: a frame with none makes none.
+    grid: Option<LabelGrid>,
     /// Each point's owner, weight and place, in the grid's order.
     who: Vec<((u32, u64), u8, [f32; 2])>,
     /// The heaviest: a label above it has nothing to look for.
@@ -9435,7 +9443,7 @@ struct Obstacles {
 
 impl Obstacles {
     fn new(obstacles: Vec<Obstacle>, w: f32, h: f32) -> Obstacles {
-        let mut out = Obstacles { grid: LabelGrid::new(w, h), who: Vec::with_capacity(obstacles.len()), heaviest: 0 };
+        let mut out = Obstacles { grid: None, who: Vec::new(), heaviest: 0 };
         let reach = LabelGrid::MARGIN;
         for o in obstacles {
             let b = [o.x - o.r, o.y - o.r, o.x + o.r, o.y + o.r];
@@ -9443,7 +9451,7 @@ impl Obstacles {
             if !b.iter().all(|v| v.is_finite()) || b[2] < -reach || b[3] < -reach || b[0] > w + reach || b[1] > h + reach {
                 continue;
             }
-            out.grid.insert(b);
+            out.grid.get_or_insert_with(|| LabelGrid::new(w, h)).insert(b);
             out.who.push((o.owner, o.weight, [o.x, o.y]));
             out.heaviest = out.heaviest.max(o.weight);
         }
@@ -9456,10 +9464,12 @@ impl Obstacles {
     /// are merged by).
     fn hits(&self, b: &[f32; 4], weight: u8, owner: (u32, u64), marked: Option<[f32; 2]>) -> bool {
         weight <= self.heaviest
-            && self.grid.hits_where(b, |i| {
-                self.who
-                    .get(i)
-                    .is_some_and(|&(o, w, [x, y])| w >= weight && o != owner && marked.is_none_or(|[mx, my]| (x - mx).hypot(y - my) >= 1.0))
+            && self.grid.as_ref().is_some_and(|grid| {
+                grid.hits_where(b, |i| {
+                    self.who.get(i).is_some_and(|&(o, w, [x, y])| {
+                        w >= weight && o != owner && marked.is_none_or(|[mx, my]| (x - mx).hypot(y - my) >= 1.0)
+                    })
+                })
             })
     }
 }

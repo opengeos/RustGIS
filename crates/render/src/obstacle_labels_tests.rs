@@ -436,3 +436,23 @@ fn a_label_goes_over_the_point_it_marks_in_any_layer() {
     obstacle(&mut m, Coord::new(0.0, 0.0), 10);
     assert!(placed(&mut m, &v).is_none());
 }
+
+/// An obstacle on the ground reaches as far as its band's marker does there: from its east point,
+/// else its west, else as large as its band, never dropped for one point that doesn't project.
+#[test]
+fn a_ground_obstacles_reach_does_not_depend_on_one_point_showing() {
+    let near_the_edge = |x: f32, y: f32| (x < 100.0).then_some((2.0 * x, 2.0 * y));
+    assert_eq!(shown_reach(&near_the_edge, (50.0, 50.0), 5.0), 10.0, "east shows");
+    // The east point past the edge: the west one measures it.
+    assert_eq!(shown_reach(&near_the_edge, (98.0, 50.0), 5.0), 10.0);
+    let nowhere_else = |x: f32, y: f32| ((x - 98.0).abs() < 1e-3).then_some((x, y));
+    assert_eq!(shown_reach(&nowhere_else, (98.0, 50.0), 5.0), 5.0, "else its band's size");
+}
+
+/// With no obstacle the placement makes no grid for them.
+#[test]
+fn no_obstacles_make_no_grid() {
+    assert!(Obstacles::new(Vec::new(), 400.0, 300.0).grid.is_none());
+    let far = Obstacle { owner: (1, 1), x: 1e9, y: 0.0, r: 2.0, weight: 5 };
+    assert!(Obstacles::new(vec![far], 400.0, 300.0).grid.is_none(), "none kept");
+}
