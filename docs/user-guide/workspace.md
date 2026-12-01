@@ -442,10 +442,13 @@ isn't read, noted: save it as a file beside the project and point the item at it
 and ellipses with their fill, outline and rounded corners; and lines and polygons as straight
 lines along their edges, with arrowheads. Scale bars, north arrows and map overviews show the
 frame of the map item they follow, on their page: a scale bar in RustGIS's nearest style (a single
-box, ticks or a stepped line), with its units, divisions, label placement, text size and unit
-label, and its division values chosen to fit its box (noted when QGIS's were fixed); a numeric
-scale bar as a text printing `{scale}`; a north arrow (QGIS's is a picture) as RustGIS's arrow,
-noted; an overview as an extent indicator in its outline's colour, its fill noted. One whose map
+box, ticks or a stepped line), with its label placement and, within what RustGIS takes, its
+units (metres, kilometres, feet or miles; others RustGIS's choice, with its own abbreviation),
+divisions, text size and unit label, its division values chosen to fit its box (each change
+noted, and fixed values in QGIS too); a numeric scale bar as a text printing `{scale}`, the scale
+of the layout's first map (noted when it follows another); a north arrow (QGIS's is a picture) as
+RustGIS's arrow, noted; an overview as an extent indicator in its outline's colour, its fill
+noted. One whose map
 isn't on its page is left out, noted. Labels' and pictures' backgrounds and frames, a map's
 frame, hidden items and locked ones carry over. What a layout can't hold is
 noted: legends, tables, HTML and other items, map grids and

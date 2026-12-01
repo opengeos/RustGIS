@@ -29,11 +29,12 @@ pub(super) struct Linked {
 /// The QGIS layout's map items that will come in, by (uuid, layout): those with an id, an extent
 /// and a place, looked at before its items are read, so that a surround whose map isn't on its
 /// page is left out (said) before anything else of it is counted.
-pub(super) fn known_maps(items: &[(f64, usize, Node)], pages: &Pages, dpi: f64) -> Vec<(String, usize)> {
+pub(super) fn known_maps(items: &[(f64, usize, Node)], pages: &Pages, dpi: f64) -> std::collections::HashSet<(String, usize)> {
     items
         .iter()
         .map(|(_, _, n)| *n)
-        .filter(|n| n.attribute("type") == Some(MAP) && child(*n, "Extent").is_some())
+        // As `map_item` reads it: one whose extent doesn't read doesn't come in.
+        .filter(|n| n.attribute("type") == Some(MAP) && map_extent(*n).is_some())
         .filter_map(|n| {
             let uuid = n.attribute("uuid").map(str::trim).filter(|u| !u.is_empty())?;
             // Where it lands, counted nowhere: its own reading counts it.
@@ -45,7 +46,7 @@ pub(super) fn known_maps(items: &[(f64, usize, Node)], pages: &Pages, dpi: f64) 
 
 /// Whether map item `uuid` comes in on layout `page`.
 fn on_page(tally: &Tally, uuid: &str, page: usize) -> bool {
-    !uuid.is_empty() && tally.known.iter().any(|(u, p)| u == uuid && *p == page)
+    !uuid.is_empty() && tally.known.contains(&(uuid.to_string(), page))
 }
 
 /// Links each element of the QGIS layout just read to the frame its map item became on its page
@@ -54,7 +55,7 @@ pub(super) fn link(layouts: &mut [ProjectLayout], tally: &mut Tally) {
     let maps = std::mem::take(&mut tally.maps);
     for l in std::mem::take(&mut tally.linked) {
         let Some(target) = layouts.get_mut(l.page) else { continue };
-        let frame = (!l.map.is_empty()).then(|| maps.iter().find(|(m, page, _)| *m == l.map && *page == l.page)).flatten().map(|m| m.2);
+        let frame = maps.get(&(l.map, l.page)).copied();
         match (l.link, frame) {
             (Link::Overview { color, width }, Some(of)) if of != l.element => {
                 if let Some(e) = target.layout.element_mut(l.element) {
@@ -93,7 +94,12 @@ pub(super) fn link(layouts: &mut [ProjectLayout], tally: &mut Tally) {
 /// no outline, its fill's colour opaque.
 pub(super) fn overviews(item: Node, page: usize, element: u32, tally: &mut Tally) {
     let own = item.attribute("uuid").map(str::trim).unwrap_or_default();
-    for o in item.children().filter(|c| c.has_tag_name("ComposerMapOverview") && c.attribute("show") != Some("0")) {
+    for o in item.children().filter(|c| c.has_tag_name("ComposerMapOverview")) {
+        // Switched off, QGIS draws it not; said, as an indicator can't be kept switched off.
+        if o.attribute("show") == Some("0") {
+            tally.overviews_off += 1;
+            continue;
+        }
         let map = o.attribute("frameMap").map(str::trim).unwrap_or_default().to_string();
         // Of its own map, or of one not on its page: not drawn, said, and nothing else of it.
         if map == own || !on_page(tally, &map, page) {
@@ -173,7 +179,9 @@ pub(super) fn scale_bar_item(
     let name = name_or(id, "Scale bar");
     let bounds = (place.x, place.y, place.w, place.h);
     if style == "Numeric" {
-        let mut kind = ElementKind::text("{scale}", size, fade(text_color), false);
+        let kept = size.clamp(1.0, 400.0);
+        tally.numeric_sizes += usize::from(kept != size);
+        let mut kind = ElementKind::text("{scale}", kept, fade(text_color), false);
         if let ElementKind::Text { align, valign, font_name, rotation, .. } = &mut kind {
             // Across: left 0, centre 1, right 2; QGIS centres it down its box.
             *align = match num(item, "alignment").map_or(0, |a| a as i64) {
@@ -298,6 +306,8 @@ fn text_style(item: Node, tally: &mut Tally) -> (f64, Rgba, Option<String>) {
     let (bold, italic) = labels::bold_italic(s);
     let styled = bold
         || italic
+        || s.attribute("forcedBold") == Some("1")
+        || s.attribute("forcedItalic") == Some("1")
         || s.attribute("fontUnderline") == Some("1")
         || s.attribute("fontStrikeout") == Some("1")
         || child(s, "text-buffer").is_some_and(|n| n.attribute("bufferDraw") == Some("1"))

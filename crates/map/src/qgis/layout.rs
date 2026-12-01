@@ -152,11 +152,11 @@ pub(super) struct Tally {
     /// Labels whose margins leave their text less than an element can be across or down, its box
     /// widened to it.
     tiny_text: usize,
-    /// The QGIS layout being read's map items, as (uuid, layout, element), and the elements
+    /// The QGIS layout being read's map items, by (uuid, layout) to their elements, and the elements
     /// waiting for one's frame ([`surround::link`]).
-    maps: Vec<(String, usize, u32)>,
+    maps: std::collections::HashMap<(String, usize), u32>,
     /// The map items that will come in, by (uuid, layout) ([`surround::known_maps`]).
-    known: Vec<(String, usize)>,
+    known: std::collections::HashSet<(String, usize)>,
     /// Overviews past what a frame outlines, and scale bars' text bold, italic, underlined,
     /// buffered or shadowed.
     overviews_past: usize,
@@ -175,6 +175,10 @@ pub(super) struct Tally {
     numeric_other: usize,
     /// Numeric scale bars, printing the scale in RustGIS's format.
     numeric_formats: usize,
+    /// Numeric scale bars' text sizes outside what a text takes (1 to 400 pt), and overviews
+    /// switched off.
+    numeric_sizes: usize,
+    overviews_off: usize,
     /// Scale bars as RustGIS's nearest: their style, colours, units, divisions (past RustGIS's),
     /// subdivisions, fixed division values, placement, and text sizes (past a layout's).
     bar_styles: usize,
@@ -687,22 +691,33 @@ fn name_or(id: Option<String>, kind: &str) -> String {
     id.unwrap_or_else(|| kind.to_string())
 }
 
+/// A map item's extent (`Extent`), [xmin, ymin, xmax, ymax]: `None` where it doesn't read or is
+/// empty, and the item then doesn't come in.
+fn map_extent(item: Node) -> Option<[f64; 4]> {
+    let e = child(item, "Extent")?;
+    let v = |k: &str| num(e, k);
+    let x = [v("xmin")?, v("ymin")?, v("xmax")?, v("ymax")?];
+    (x[0] < x[2] && x[1] < x[3]).then_some(x)
+}
+
 fn map_item(item: Node, place: &Placed, id: Option<String>, target: &mut ProjectLayout, tally: &mut Tally) {
     if place.turn.rem_euclid(360.0) != 0.0 {
         tally.turned_items += 1;
     }
-    let extent = child(item, "Extent").and_then(|e| {
-        let v = |k: &str| num(e, k);
-        let x = [v("xmin")?, v("ymin")?, v("xmax")?, v("ymax")?];
-        (x[0] < x[2] && x[1] < x[3]).then_some(x)
-    });
-    let Some(extent) = extent else {
+    let Some(extent) = map_extent(item) else {
         tally.unplaced += 1;
         return;
     };
     let crs = child(item, "crs").and_then(super::crs_of);
     tally.own_crs += usize::from(crs.is_some());
-    tally.grids += item.children().filter(|c| c.has_tag_name("ComposerMapGrid") && c.attribute("show") != Some("0")).count();
+    for g in item.children().filter(|c| c.has_tag_name("ComposerMapGrid")) {
+        // A grid switched off is said as one, as an overview switched off is.
+        if g.attribute("show") == Some("0") {
+            tally.overviews_off += 1;
+        } else {
+            tally.grids += 1;
+        }
+    }
     if item.attribute("keepLayerSet") == Some("true") || item.attribute("followPreset") == Some("true") {
         tally.locked_layers += 1;
     }
@@ -742,7 +757,7 @@ fn map_item(item: Node, place: &Placed, id: Option<String>, target: &mut Project
     target.frames.push(LayoutFrame { element, extent, crs });
     // The surrounds and overviews of its map find its frame by its id.
     if let Some(uuid) = item.attribute("uuid").map(str::trim).filter(|u| !u.is_empty()) {
-        tally.maps.push((uuid.to_string(), place.page, element));
+        tally.maps.entry((uuid.to_string(), place.page)).or_insert(element);
     }
     surround::overviews(item, place.page, element, tally);
 }
@@ -1257,7 +1272,8 @@ impl Tally {
         let skipped = [
             (self.legends, "legends"),
             (self.unlinked, "scale bars and north arrows whose map isn't on their page, or is left out"),
-            (self.overviews_unlinked, "map overviews of their own map or of a map not on their page"),
+            (self.overviews_unlinked, "map overviews of their own map, or of a map not on their page or left out"),
+            (self.overviews_off, "map overviews and grids switched off"),
             (self.overviews_past, &format!("map overviews past the {} a frame outlines", crate::layout::MAX_EXTENT_INDICATORS)),
             (self.bar_subdivisions, "scale bars' subdivisions"),
             (self.tables, "attribute tables"),
@@ -1313,6 +1329,7 @@ impl Tally {
             (self.overview_ways, "map overviews inverted, centring their map, blended or dashed, drawn as plain outlines"),
             (self.bar_text_styles, "scale bars' text bold, italic, underlined, buffered or shadowed, drawn plain"),
             (self.numeric_formats, "numeric scale bars, printing the scale in RustGIS's format (1:25,000)"),
+            (self.numeric_sizes, "numeric scale bars' text sizes outside 1 to 400 pt, drawn at the nearest"),
             (self.numeric_other, "numeric scale bars of a map other than their layout's first, printing the first's scale"),
             (self.bar_styles, "scale bars of a double box, hollow, ticks down or across, or another style, in RustGIS's nearest"),
             (self.bar_colors, "scale bars whose lines, labels and dark divisions differ in colour, drawn in one"),

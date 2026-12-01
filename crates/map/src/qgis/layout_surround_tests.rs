@@ -289,7 +289,7 @@ fn a_map_overview_outlines_its_maps_frame() {
     let mut report = Report::default();
     read(&layout(TWO_PAGES, &items), &mut report);
     assert!(said(&report, "map overviews' fills, drawn as their outlines (1)"), "{:?}", report.notes);
-    assert!(said(&report, "map overviews of their own map or of a map not on their page (1)"), "{:?}", report.notes);
+    assert!(said(&report, "map overviews of their own map, or of a map not on their page or left out (1)"), "{:?}", report.notes);
 }
 
 /// A scale bar past a full layout is counted with the elements it leaves out.
@@ -345,4 +345,48 @@ fn the_corpus_surrounds_show_the_main_map() {
             "its print layouts' numeric scale bars, printing the scale in RustGIS's format (1:25,000) (1)"
         ]
     );
+}
+
+/// A map whose extent doesn't read doesn't come in, so its scale bar is left out, said as only
+/// that.
+#[test]
+fn a_surround_of_a_map_that_doesnt_come_in_says_only_that() {
+    let broken = r#"<LayoutItem type="65639" uuid="{m}" position="10,10,mm" size="150,100,mm"><Extent xmin="5" ymin="0" xmax="5" ymax="1"/></LayoutItem>"#;
+    let items = format!("{broken}{}", bar("{m}", r#"style="Double Box" unitType="yd""#, BAR_COLOURS));
+    let mut report = Report::default();
+    let p = read(&layout(PAGE, &items), &mut report);
+    assert!(bars(&p.layouts[0].layout).is_empty());
+    let texts: Vec<&str> = report.notes.iter().map(|n| n.text.as_str()).collect();
+    assert_eq!(
+        texts,
+        [
+            "its print layouts' scale bars and north arrows whose map isn't on their page, or is left out (1)",
+            "its print layouts' items whose place or shape doesn't read (1)"
+        ]
+    );
+}
+
+/// A numeric scale's text size past what a text takes is drawn at the nearest, said; forced bold
+/// on a bar's text is said; an overview and a grid switched off are said.
+#[test]
+fn numeric_sizes_forced_bold_and_switched_off_overviews_are_said() {
+    let numeric = r#"<LayoutItem type="65646" mapUuid="{m}" style="Numeric" position="10,180,mm" size="40,10,mm"><text-style fontSize="500" fontSizeUnit="Point" textColor="0,0,0,255"/></LayoutItem>"#;
+    let forced = bar("{m}", r#"style="Single Box" segmentSizeMode="1""#, BAR_COLOURS)
+        .replace(r#"textColor="0,0,0,255"/>"#, r#"textColor="0,0,0,255" forcedBold="1"/>"#);
+    let off = r#"<ComposerMapOverview show="0" frameMap="{m}"/><ComposerMapGrid show="0"/>"#;
+    let items = format!("{}{}{numeric}{forced}", map("{m}", 10.0, 0, ""), map("{o}", 115.0, 0, off));
+    let mut report = Report::default();
+    let p = read(&layout(PAGE, &items), &mut report);
+    let size = p.layouts[0].layout.elements.iter().find_map(|e| match e.kind {
+        ElementKind::Text { size, .. } => Some(size),
+        _ => None,
+    });
+    assert_eq!(size, Some(400.0));
+    for part in [
+        "numeric scale bars' text sizes outside 1 to 400 pt, drawn at the nearest (1)",
+        "scale bars' text bold, italic, underlined, buffered or shadowed, drawn plain (1)",
+        "map overviews and grids switched off (2)",
+    ] {
+        assert!(said(&report, part), "{part}: {:?}", report.notes);
+    }
 }
