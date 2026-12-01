@@ -603,7 +603,8 @@ impl Layer {
                 self.renderer = Renderer::Single(Symbol::default_for(info.geometry_type, seed));
             }
             self.dataset.geometry_type = info.geometry_type;
-            self.dataset.fields = info.fields.clone();
+            self.dataset.fields =
+                if info.format == "GeoJSON" { Self::replacement_fields(&self.dataset.fields, &info.fields) } else { info.fields.clone() };
             self.dataset.crs = info.coordinate_system();
             // The new source's Z and M, which reading it drops (see `Dataset::zm_dropped`).
             self.dataset.zm_dropped = info.zm_dropped;
@@ -613,6 +614,11 @@ impl Layer {
         self.touch_replacement();
         self.install(Vec::new());
         moved
+    }
+
+    /// Keeps aliases for exact names and types, in the order the replacement reader decodes.
+    fn replacement_fields(saved: &[rustgis_data::Field], fresh: &[rustgis_data::Field]) -> Vec<rustgis_data::Field> {
+        fresh.iter().map(|field| saved.iter().find(|old| old.name == field.name && old.ty == field.ty).unwrap_or(field).clone()).collect()
     }
 
     /// Reopens a source whose contents a command deliberately replaced. Its new header is
@@ -641,18 +647,7 @@ impl Layer {
                 .filter(|saved| !info.fields.iter().any(|fresh| fresh.name == saved.name))
                 .map(|field| field.name.clone())
                 .collect();
-            self.dataset.fields = info
-                .fields
-                .iter()
-                .map(|fresh| {
-                    self.dataset
-                        .fields
-                        .iter()
-                        .find(|saved| saved.name == fresh.name && saved.ty == fresh.ty)
-                        .cloned()
-                        .unwrap_or_else(|| fresh.clone())
-                })
-                .collect();
+            self.dataset.fields = Self::replacement_fields(&self.dataset.fields, &info.fields);
             self.dataset.geometry_type = info.geometry_type;
             self.dataset.crs = info.coordinate_system();
             self.dataset.zm_dropped = info.zm_dropped;

@@ -1146,6 +1146,11 @@ impl SourceLayer {
 
     /// Opens a replacement with fresh handles, windows, caches and selection.
     pub fn relinked(&self, path: &str, table: Option<&str>) -> Result<SourceLayer, String> {
+        self.relinked_for_fields(path, table, &[])
+    }
+
+    /// Opens a replacement, decoding linked GeoJSON properties in the layer's saved order.
+    pub fn relinked_for_fields(&self, path: &str, table: Option<&str>, fields: &[rustgis_data::Field]) -> Result<SourceLayer, String> {
         use rustgis_data::loss::{Counted, Finder, Note, Tally};
         if self.embedded.is_some() || self.postgis.is_some() || self.mysql.is_some() || self.sqlserver.is_some() {
             return Err("the layer reads a database or data kept in the project: there's no file to repair".into());
@@ -1256,7 +1261,7 @@ impl SourceLayer {
                     rustgis_data::source::open_path(std::path::Path::new(path), new.table.as_deref()).map_err(|e| named(&e.to_string()))?,
                 ));
             } else {
-                new.open().map_err(|e| named(&e))?;
+                new.open_for_fields(fields).map_err(|e| named(&e))?;
             }
         }
         // Opening a header alone doesn't establish that its payload is readable. Probe the

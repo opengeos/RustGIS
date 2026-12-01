@@ -120,7 +120,10 @@ struct Input {
 
 #[cfg(not(target_arch = "wasm32"))]
 enum Snapshot {
-    Vector(Box<rustgis_map::source::SourceLayer>),
+    Vector {
+        source: Box<rustgis_map::source::SourceLayer>,
+        fields: Vec<rustgis_data::Field>,
+    },
     Raster(Box<rustgis_map::RasterLayer>),
     Editable {
         name: String,
@@ -170,7 +173,7 @@ fn reload_input(s: &Session, p: &Value) -> Result<Input, String> {
     capture(s, id, path, table, discard)
 }
 
-/// Capture only what reading and stale validation consume, never vector presentation.
+/// Capture the source and schema needed to prepare and validate a replacement.
 #[cfg(not(target_arch = "wasm32"))]
 fn capture(s: &Session, id: u32, path: String, table: Option<String>, discard: bool) -> Result<Input, String> {
     let l = s.map().layer(id).ok_or("the layer no longer exists")?;
@@ -185,7 +188,10 @@ fn capture(s: &Session, id: u32, path: String, table: Option<String>, discard: b
     } else if let Some(raster) = &l.raster {
         Snapshot::Raster(Box::new(raster.clone()))
     } else {
-        Snapshot::Vector(Box::new(l.source.as_ref().ok_or("the layer has no linked source")?.clone()))
+        Snapshot::Vector {
+            source: Box::new(l.source.as_ref().ok_or("the layer has no linked source")?.clone()),
+            fields: l.dataset.fields.clone(),
+        }
     };
     Ok(Input {
         id,
@@ -242,7 +248,9 @@ fn prepare(input: Input) -> Result<Prepared, String> {
             };
             Candidate::Raster(Box::new(new))
         }
-        Snapshot::Vector(source) => Candidate::Vector(Box::new(source.relinked(&input.path, input.table.as_deref())?)),
+        Snapshot::Vector { source, fields } => {
+            Candidate::Vector(Box::new(source.relinked_for_fields(&input.path, input.table.as_deref(), fields)?))
+        }
     };
     Ok(Prepared { input, candidate })
 }
@@ -342,7 +350,7 @@ fn install(s: &mut Session, prepared: Prepared) -> Result<(), String> {
             l.touch_geometry();
         }
         Candidate::Vector(new) => {
-            let (Some(current), Snapshot::Vector(prior)) = (&l.source, &input.source) else { return Err(stale()) };
+            let (Some(current), Snapshot::Vector { source: prior, fields }) = (&l.source, &input.source) else { return Err(stale()) };
             if l.gpkg.is_some()
                 || !current.same_opening(prior)
                 || current.path != prior.path
@@ -359,6 +367,9 @@ fn install(s: &mut Session, prepared: Prepared) -> Result<(), String> {
                 return Err(stale());
             }
             let info = new.info().ok_or_else(|| format!("{}: the source did not open", input.path))?;
+            if info.format == "GeoJSON" && l.dataset.fields != *fields {
+                return Err(stale());
+            }
             compatible(l, info.geometry_type, &info.fields, &input.path)?;
             let notes = info.notes.clone();
             let moved = s.map_mut().layer_mut(id).ok_or("the layer no longer exists")?.replace_source(*new);
