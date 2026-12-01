@@ -65,8 +65,9 @@ pub(super) struct ColorbarPlan {
     /// The labels drawn: each one's text, its tick's two ends, where it is drawn, and whether
     /// centred on it (else from its left).
     pub(super) labels: Vec<(String, [(f32, f32); 2], (f32, f32), bool)>,
-    /// Labels left out because they would spill out of the element (#2638), not those thinned
-    /// so none touch: a short or narrow element, or one with no room for a bar.
+    /// Labels left out because they would spill out of the element (#2638), and the other end
+    /// where the first and last would touch (#3501), not those thinned between them: a short or
+    /// narrow element, or one with no room for a bar.
     pub(super) spilled: usize,
 }
 
@@ -74,7 +75,8 @@ pub(super) struct ColorbarPlan {
 /// ([`colorbar_title_drawn`]), the bar, leaving room for the labels on their side and for the end
 /// labels to stand past its ends, and the labels that stay inside the element, thinned evenly where
 /// they would touch, as a scale bar's are ([`scale_bar_kept`], #3501): the first and last of those
-/// always, unless the two would touch, and then only the first along the bar.
+/// always, unless the two would touch, and then only the first along the bar, the last counted
+/// in `spilled`.
 pub(super) fn colorbar_plan(r: Rect, scale: &ColorScale, bar: &Bar, ppp: f32) -> ColorbarPlan {
     let px = label_px(bar.text_pt, ppp);
     let width = |s: &str| text::measure(s, px / 1.33, false);
@@ -185,9 +187,15 @@ pub(super) fn colorbar_plan(r: Rect, scale: &ColorScale, bar: &Bar, ppp: f32) ->
             plan.spilled += 1;
         }
     }
-    // Where even the first and last would touch, only the first is drawn: never one label over another.
+    // Where even the first and last would touch, only the first is drawn, never one label over
+    // another, and the last is said with the labels that don't fit.
     let ends_touch = matches!((spans.first(), spans.last()), (Some(a), Some(b)) if spans.len() > 1 && a.1 + gap > b.0);
-    let kept = if ends_touch { vec![0] } else { scale_bar_kept(&spans, 0, gap) };
+    let kept = if ends_touch {
+        plan.spilled += 1;
+        vec![0]
+    } else {
+        scale_bar_kept(&spans, 0, gap)
+    };
     plan.labels = placed.into_iter().enumerate().filter(|(i, _)| kept.contains(i)).map(|(_, l)| l).collect();
     plan
 }
@@ -286,7 +294,7 @@ pub(super) fn colorbar_title_drawn(lines: usize, top: f32, limit: f32, px: f32) 
 }
 
 /// A colorbar's labels' size in pixels at `ppp`, `pt` points brought into range as a file's is.
-fn label_px(pt: f64, ppp: f32) -> f32 {
+pub(super) fn label_px(pt: f64, ppp: f32) -> f32 {
     layout_text_in_range(pt, COLORBAR_TEXT_PT) as f32 * 1.33 * ppp
 }
 
