@@ -91,21 +91,23 @@ pub(in crate::cmd::layout) fn publication(s: &mut Session, p: &Value) -> CmdResu
     let (auto, profile) = publication_profile(p)?;
     let (sheet, page_w, page_h) = (profile.sheet, profile.width, profile.height);
     let whole_globe = shows_whole_globe(s.map(), p);
-    let panels = publication_panels(p)?;
+    // Its error is raised once the style is known: another style is told panels isn't for it.
+    let panels = publication_panels(p);
+    let around_panels = panels.as_ref().ok().and_then(|p| p.as_deref()).map(panels_extent);
     // An extent in the map's own system (#3322): `plane` is that rectangle, framed as it is, and
     // `extent` only says how large it is in degrees.
     let in_own = match crate::cmd::imagery::crs_param(s, p, "crs")? {
         Some(crs) => Some(in_map_system(s, p.get("extent"), crs)?),
         None => None,
     };
-    let extent = match (in_own, p.get("extent").filter(|v| !v.is_null())) {
-        (Some((size, _)), _) => size,
+    let extent = match (in_own, p.get("extent").filter(|v| !v.is_null()), around_panels) {
+        (Some((size, _)), ..) => size,
         // A mosaic's key map: all its panels.
-        (None, None) if panels.is_some() => panels.as_deref().map_or(Extent::EMPTY, panels_extent),
+        (None, None, Some(around)) => around,
         // The view; on a globe the whole Earth, as geoprocessing takes it (the globe camera's flat
         // extent means nothing there).
-        (None, None) if whole_globe => Extent::new(-180.0, -90.0, 180.0, 90.0),
-        (None, None) => {
+        (None, None, None) if whole_globe => Extent::new(-180.0, -90.0, 180.0, 90.0),
+        (None, None, None) => {
             let e = crate::cmd::workspace::view_extent(s);
             let e = Extent::new(e.min_x.max(-180.0), e.min_y.max(-90.0), e.max_x.min(180.0), e.max_y.min(90.0));
             if !(e.width() > 0.0 && e.height() > 0.0) {
@@ -113,7 +115,7 @@ pub(in crate::cmd::layout) fn publication(s: &mut Session, p: &Value) -> CmdResu
             }
             e
         }
-        (None, Some(v)) => degrees_extent(v).ok_or("extent is [west, south, east, north] in degrees")?,
+        (None, Some(v), _) => degrees_extent(v).ok_or("extent is [west, south, east, north] in degrees")?,
     };
     let rectangle = in_own.map(|(_, plane)| plane);
     // Where the area lies on the map's projection, which shapes the page and the veil: the rectangle
@@ -169,12 +171,13 @@ pub(in crate::cmd::layout) fn publication(s: &mut Session, p: &Value) -> CmdResu
         return Err("figures is for a sheet with \"style\": \"edge\" or \"panel\"".into());
     }
     let mosaic = sheet && style == Style::Mosaic;
-    match &panels {
-        Some(_) if !mosaic => return Err("panels is for a sheet with \"style\": \"mosaic\"".into()),
-        None if mosaic => return Err(PANELS_WANTED.into()),
-        _ => {}
+    if !mosaic && given("panels") {
+        return Err("panels is for a sheet with \"style\": \"mosaic\"".into());
     }
-    let panels = panels.unwrap_or_default();
+    let panels = match panels? {
+        None if mosaic => return Err(PANELS_WANTED.into()),
+        panels => panels.unwrap_or_default(),
+    };
     // White is the page's own colour, kept as none, as `layout.page` keeps it.
     let page_colour = crate::cmd::opaque_color(p, "paper")?.flatten().filter(|c| *c != Rgba::rgb(0xFF, 0xFF, 0xFF));
     let kicker = one("kicker")?;

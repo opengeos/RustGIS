@@ -151,6 +151,30 @@ fn panels_are_for_a_mosaic_sheet() {
         assert!(err.contains("panels is for a sheet with \"style\": \"mosaic\""), "{parts}: {err}");
         assert!(s.project.layouts.is_empty());
     }
+    // Whatever their shape: the style is what is wrong.
+    for panels in [json!([]), json!("all"), json!([[1, 2, 3]])] {
+        let err = publish(&mut world(), json!({"style": "classic", "panels": panels})).unwrap_err();
+        assert!(err.contains("panels is for a sheet with \"style\": \"mosaic\""), "{panels}: {err}");
+    }
+}
+
+#[test]
+fn a_figure_leaves_the_mosaic_to_its_caption() {
+    let (s, r) = sheet(json!({"profile": "figure-1col", "panels": null}));
+    assert!(warnings(&r).iter().any(|w| w.starts_with("style \"mosaic\" arranges a sheet's texts")), "{r}");
+    assert!(panel_names(&s).is_empty());
+}
+
+#[test]
+fn panels_stay_in_degrees_beside_an_extent_in_the_maps_system() {
+    // Web Mercator metres around the three panels.
+    let (s, r) = sheet(json!({"crs": "EPSG:3857", "extent": [-5_300_000, -1_400_000, -4_200_000, -100_000]}));
+    assert_outlines(&s, 3);
+    assert!(!warnings(&r).iter().any(|w| w.contains("key map's extent")), "{r}");
+    let (degrees, _) = sheet(json!({}));
+    for (a, b) in panels(&s, 3).into_iter().zip(panels(&degrees, 3)) {
+        assert_eq!(scale_of(a), scale_of(b));
+    }
 }
 
 #[test]
