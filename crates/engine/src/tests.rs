@@ -56650,6 +56650,27 @@ fn a_pdf_with_layers_is_added_as_a_group_of_them() {
         .map(|id| v.map().layer(id.as_u64().unwrap() as u32).unwrap().raster.as_ref().unwrap().placement)
         .collect();
     assert!(boxes.len() > 2 && boxes[0].is_some() && boxes.iter().all(|b| *b == boxes[0]), "{boxes:?}");
+    // Cancel while its layers are drawn: the read stops there, with nothing added, and the page
+    // isn't read again as one picture (which would look at Cancel only after reading the file).
+    struct Stopped(u32, std::sync::atomic::AtomicU32);
+    impl rustgis_data::progress::Probe for Stopped {
+        fn cancelled(&self) -> bool {
+            self.1.fetch_add(1, std::sync::atomic::Ordering::Relaxed) >= self.0
+        }
+        fn begin(&self, _: u64) {}
+        fn advance(&self, _: u64) {}
+    }
+    for after in [2, 4] {
+        let mut w = Session::new(Project::default());
+        let probe = std::sync::Arc::new(Stopped(after, 0.into()));
+        let stopped = rustgis_data::progress::install(Some(probe.clone()));
+        let e = w.run("layer.addData", &json!({"path": path})).unwrap_err();
+        drop(stopped);
+        assert!(e.contains("cancel") && !e.contains("one picture"), "after {after}: {e}");
+        assert!(w.map().layers.is_empty() && w.map().groups.is_empty(), "after {after}");
+        // Looked at once more than it took to stop: not again by a picture's read.
+        assert_eq!(probe.1.load(std::sync::atomic::Ordering::Relaxed), after + 1, "after {after}");
+    }
     let _ = std::fs::remove_dir_all(&dir);
 }
 

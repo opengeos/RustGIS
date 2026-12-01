@@ -381,8 +381,11 @@ fn layers_limited(bytes: PdfData, page: Option<&str>, place: bool, max: usize, o
     let none = draw_with(&[])?;
     // A nested group is drawn with the groups it is in on, and kept where it changes their drawing.
     // Theirs is kept while the next group (a sibling, listed next to it) is in the same ones: one
-    // drawing of them at a time, drawn once for each run of siblings.
+    // drawing of them at a time, drawn once for each run of siblings; and so is the drawing of
+    // those of them on as the PDF opens, for the check below. With the one of no group on and the
+    // group's, at most four drawings of the page are held at once.
     let mut under: Option<(Vec<ObjectIdentifier>, Pixmap)> = None;
+    let mut on_under: Option<(Vec<ObjectIdentifier>, Pixmap)> = None;
     for g in picked {
         if !g.ancestors.is_empty() && under.as_ref().is_none_or(|(chain, _)| *chain != g.ancestors) {
             under = Some((g.ancestors.clone(), draw_with(&g.ancestors)?));
@@ -395,9 +398,13 @@ fn layers_limited(bytes: PdfData, page: Option<&str>, place: bool, max: usize, o
         // content is the group whose content it is drawn in).
         let visible = g.on
             && (g.on_ancestors.len() == g.ancestors.len() || {
+                if !g.on_ancestors.is_empty() && on_under.as_ref().is_none_or(|(chain, _)| *chain != g.on_ancestors) {
+                    on_under = Some((g.on_ancestors.clone(), draw_with(&g.on_ancestors)?));
+                }
+                let without =
+                    on_under.as_ref().filter(|(chain, _)| !g.on_ancestors.is_empty() && *chain == g.on_ancestors).map_or(&none, |(_, b)| b);
                 let with: Vec<ObjectIdentifier> = g.on_ancestors.iter().copied().chain([g.id]).collect();
-                let without = if g.on_ancestors.is_empty() { None } else { Some(draw_with(&g.on_ancestors)?) };
-                draw_with(&with)?.data_as_u8_slice() != without.as_ref().unwrap_or(&none).data_as_u8_slice()
+                draw_with(&with)?.data_as_u8_slice() != without.data_as_u8_slice()
             });
         add(&mut out, &g.name, visible, layer);
     }
