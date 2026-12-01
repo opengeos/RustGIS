@@ -113,6 +113,12 @@ loss_codes! {
         "Z (height) or M (measure) values were not kept. RustGIS keeps x and y only.",
         "Keep the source file where heights or measures matter: RustGIS keeps x and y only."
     ),
+    DroppedUnreadableZ => (
+        "dropped.unreadable-z",
+        Dropped,
+        "A supplied height could not be read and was replaced with zero. This differs from a readable height dropped when keeping only XY coordinates.",
+        "Correct the unreadable height in the source drawing, or remove it if zero is intended."
+    ),
     DroppedCrsName => (
         "dropped.crs-name",
         Dropped,

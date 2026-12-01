@@ -88,6 +88,14 @@ Z (height) or M (measure) values were not kept. RustGIS keeps x and y only.
 
 **What to do:** Keep the source file where heights or measures matter: RustGIS keeps x and y only.
 
+### `dropped.unreadable-z` { #dropped.unreadable-z }
+
+A supplied height could not be read and was replaced with zero. This differs from a readable height dropped when keeping only XY coordinates.
+
+**Where you see it:** reading DXF.
+
+**What to do:** Correct the unreadable height in the source drawing, or remove it if zero is intended.
+
 ### `dropped.crs-name` { #dropped.crs-name }
 
 A coordinate system's name or definition could not be written with the data, so the file holds the coordinates without it.

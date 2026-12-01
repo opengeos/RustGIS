@@ -537,7 +537,7 @@ pub(super) fn cases(fixture_dir: &std::path::Path) -> Vec<Case> {
         case("DXF: an unreadable supplied height", "a.dxf",
             dxf(&["0 LINE 10 0 20 0 30 0 11 1 21 1"]),
             dxf(&["0 LINE 10 0 20 0 30 bad 11 1 21 1"]),
-            Expect::Classified(LossCode::DroppedZm, "1 unreadable supplied Z value could not be kept")),
+            Expect::Classified(LossCode::DroppedUnreadableZ, "1 unreadable supplied Z value could not be kept")),
         case("DXF: a polyface face with a missing vertex", "a.dxf",
             dxf(&["0 POLYLINE 70 64 0 VERTEX 70 64 10 0 20 0 0 VERTEX 70 64 10 1 20 0 0 VERTEX 70 64 10 0 20 1 0 VERTEX 70 128 71 1 72 2 73 3 0 VERTEX 70 128 71 1 72 2 73 3 74 0 0 SEQEND"]),
             dxf(&["0 POLYLINE 70 64 0 VERTEX 70 64 10 0 20 0 0 VERTEX 70 64 10 1 20 0 0 VERTEX 70 64 10 0 20 1 0 VERTEX 70 128 71 1 72 2 73 3 0 VERTEX 70 128 71 1 72 2 73 3 74 99 0 SEQEND"]),
@@ -1336,5 +1336,6 @@ fn zip_layer_pick_keeps_unreadable_z_notice() {
     assert!(matches!(s.map().layers[0].dataset.features[0].geometry, Some(rustgis_engine::data::Geometry::Polygon(_))));
     let notes: Vec<_> = s.notices_since(mark).iter().filter(|n| n.text.contains("unreadable supplied Z")).collect();
     assert_eq!(notes.len(), 1);
-    assert_eq!(notes[0].loss(), Some(LossCode::DroppedZm));
+    assert_eq!(notes[0].loss(), Some(LossCode::DroppedUnreadableZ));
+    assert!(!s.notices_since(mark).iter().any(|n| n.loss() == Some(LossCode::DroppedZm)));
 }

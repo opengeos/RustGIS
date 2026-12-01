@@ -1933,14 +1933,12 @@ pub fn read(file_name: &str, bytes: &[u8], opts: &Options) -> Result<Vec<(Datase
             format!("{varying_count} {subject} lost varying Z coordinates; only the elevation attribute is kept"),
         ));
     }
-    // ZIP layer selection removes the first DroppedZm as the layer's own varying-Z note.
-    // Keep the drawing-wide unreadable-Z diagnostic after it, so picking another layer keeps it.
     if recovered.unreadable_z > 0
         && let Some((_, report)) = layers.first_mut()
     {
         let what = if recovered.unreadable_z == 1 { "value" } else { "values" };
         report.messages.push(crate::loss::Note::loss(
-            crate::loss::LossCode::DroppedZm,
+            crate::loss::LossCode::DroppedUnreadableZ,
             format!("{} unreadable supplied Z {what} could not be kept", recovered.unreadable_z),
         ));
     }
@@ -1966,6 +1964,22 @@ pub fn read(file_name: &str, bytes: &[u8], opts: &Options) -> Result<Vec<(Datase
             ),
             None => format!("{file_name}: nothing RustGIS draws"),
         }));
+    }
+    // DXF diagnostics count each cause in their own units. Keep those counts together when
+    // several causes share a code, instead of issuing several notices of the same kind.
+    for (_, report) in &mut layers {
+        let mut grouped: Vec<crate::loss::Note> = Vec::new();
+        for note in std::mem::take(&mut report.messages) {
+            if let Some(code) = note.loss
+                && let Some(previous) = grouped.iter_mut().find(|n| n.loss == Some(code))
+            {
+                previous.text.push_str("; ");
+                previous.text.push_str(&note.text);
+            } else {
+                grouped.push(note);
+            }
+        }
+        report.messages = grouped.into();
     }
     Ok(layers)
 }
@@ -2176,6 +2190,49 @@ mod tests {
         }
     }
 
+    /// Mixed causes keep their own counts, with one notice per loss code and distinct height causes.
+    #[test]
+    fn mixed_losses_are_grouped_by_code() {
+        for bad in [false, true] {
+            let height = if bad { "bad" } else { "0" };
+            let face = if bad { "99" } else { "0" };
+            let short = if bad { "2 10 0 20 0 10 2 20 0" } else { "3 10 0 20 0 10 2 20 0 10 0 20 2" };
+            let text = format!(
+                "0 SECTION 2 ENTITIES
+                 0 LINE 10 0 20 0 30 1 11 1 21 1 31 2
+                 0 3DFACE 10 0 20 0 30 {height} 11 1 21 0 12 0 22 1
+                 0 POLYLINE 70 64
+                 0 VERTEX 70 64 10 0 20 0 0 VERTEX 70 64 10 1 20 0 0 VERTEX 70 64 10 0 20 1
+                 0 VERTEX 70 128 71 1 72 2 73 3
+                 0 VERTEX 70 128 71 1 72 2 73 3 74 {face} 0 SEQEND
+                 0 HATCH 91 2 92 2 72 0 73 1 93 3 10 0 20 0 10 2 20 0 10 0 20 2
+                 92 2 72 0 73 1 93 {short}
+                 0 ENDSEC 0 EOF"
+            );
+            let bytes = text.split_whitespace().collect::<Vec<_>>().join("\n") + "\n";
+            let layers = read("a.dxf", bytes.as_bytes(), &Options { crs: Some(Crs::LonLat), ..Options::default() }).unwrap();
+            let notes = &layers[0].1.messages;
+            assert_eq!(notes.len(), if bad { 3 } else { 1 });
+            for code in crate::loss::LossCode::ALL {
+                assert!(notes.iter().filter(|n| n.loss == Some(*code)).count() <= 1, "{code:?}: {notes:?}");
+            }
+            let varying: Vec<_> = notes.iter().filter(|n| n.loss == Some(crate::loss::LossCode::DroppedZm)).collect();
+            assert_eq!(varying.len(), 1);
+            assert!(varying[0].text.contains("1 feature lost varying Z"));
+            let unreadable: Vec<_> = notes.iter().filter(|n| n.loss == Some(crate::loss::LossCode::DroppedUnreadableZ)).collect();
+            let rings: Vec<_> = notes.iter().filter(|n| n.loss == Some(crate::loss::LossCode::DroppedRing)).collect();
+            assert_eq!(unreadable.len(), usize::from(bad));
+            assert_eq!(rings.len(), usize::from(bad));
+            if bad {
+                assert_eq!(unreadable[0].text, "1 unreadable supplied Z value could not be kept");
+                assert_eq!(
+                    rings[0].text,
+                    "1 polyface face with a missing vertex was left out; 1 short HATCH boundary ring was left out of polygons"
+                );
+            }
+        }
+    }
+
     /// A supplied unreadable height is distinct from an omitted optional height.
     #[test]
     fn loss_coverage_unreadable_entity_height() {
@@ -2187,7 +2244,7 @@ mod tests {
             pairs.extend([(0, "ENDSEC"), (0, "EOF")]);
             let layers = read("a.dxf", &dxf(&pairs), &Options { crs: Some(Crs::LonLat), ..Options::default() }).unwrap();
             assert_eq!(layers[0].0.features[0].geometry, Some(Geometry::Line(vec![vec![Coord::new(0., 0.), Coord::new(1., 1.)]])));
-            let notes: Vec<_> = layers[0].1.messages.iter().filter(|n| n.loss == Some(crate::loss::LossCode::DroppedZm)).collect();
+            let notes: Vec<_> = layers[0].1.messages.iter().filter(|n| n.loss == Some(crate::loss::LossCode::DroppedUnreadableZ)).collect();
             assert_eq!(notes.len(), usize::from(z == Some("bad")));
             if z == Some("bad") {
                 assert_eq!(notes[0].text, "1 unreadable supplied Z value could not be kept");
@@ -2284,7 +2341,8 @@ mod tests {
                 let point = if alignment == "0" { Coord::new(1.0, 2.0) } else { Coord::new(3.0, 4.0) };
                 assert_eq!(got[0].0.features[0].geometry, Some(Geometry::Point(point)), "{kind}");
                 assert_eq!(got[0].0.value(0, 8), &Value::Float(0.0));
-                let notes: Vec<_> = got[0].1.messages.iter().filter(|n| n.loss == Some(crate::loss::LossCode::DroppedZm)).collect();
+                let notes: Vec<_> =
+                    got[0].1.messages.iter().filter(|n| n.loss == Some(crate::loss::LossCode::DroppedUnreadableZ)).collect();
                 assert_eq!(notes.len(), usize::from(lost), "{kind} {alignment} {first_z} {second_z}");
                 if lost {
                     assert_eq!(notes[0].text, "1 unreadable supplied Z value could not be kept");
@@ -2306,7 +2364,13 @@ mod tests {
             assert_eq!(got[0].0.features.len(), 1);
             assert_eq!(got[0].0.features[0].geometry, Some(Geometry::Point(Coord::new(2.0, 2.0))));
             assert_eq!(got[0].1.skipped, 1);
-            assert!(!got[0].1.messages.iter().any(|n| n.loss == Some(crate::loss::LossCode::DroppedZm)));
+            assert!(
+                !got[0]
+                    .1
+                    .messages
+                    .iter()
+                    .any(|n| matches!(n.loss, Some(crate::loss::LossCode::DroppedZm | crate::loss::LossCode::DroppedUnreadableZ)))
+            );
         }
     }
 

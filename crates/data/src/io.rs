@@ -7324,7 +7324,7 @@ mod tests {
             assert!(export_losses_notes(&ds, ext, None, "a").unwrap().is_empty());
             ds.fields[0].name = "=x".into();
             ds.features[0].attrs[0] = Value::Text("=SUM(A1)".into());
-            ds.fields.push(Field::new("\'=x", FieldType::Text));
+            ds.fields.push(Field::new("'=x", FieldType::Text));
             ds.features[0].attrs.push(Value::Text("safe".into()));
             let notes = export_losses_notes(&ds, ext, None, "a").unwrap();
             assert_eq!(notes.len(), 2);
