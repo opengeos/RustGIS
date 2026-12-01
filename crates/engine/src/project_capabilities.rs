@@ -418,15 +418,15 @@ fn text_keeps_class_order(text: &str) -> bool {
 
 /// Whether saved JSON text holds a layer that is an obstacle for labels (#3526). Read only when
 /// the text names `obstacle`, or could hide it ([`may_hide_a_key`], a step's base64 `data` or a
-/// notebook). A project is read as one and requires what it would saved, its steps' and
-/// notebooks' included.
+/// notebook). A project is read as one ([`inline_project_requires`]), its steps' and notebooks'
+/// included.
 fn text_sets_obstacles(text: &str) -> bool {
     let hidden = text.contains("obstacle") || may_hide_a_key(text) || names_data(text) || text.contains("\"notebooks\"");
     let Some(v) = hidden.then(|| serde_json::from_str::<Value>(text).ok()).flatten() else { return false };
     if v.get("maps").is_some()
-        && let Ok(project) = Project::from_json(text)
+        && let Some(requires) = inline_project_requires(text, "label-obstacles")
     {
-        return project.required_capabilities().contains(&"label-obstacles");
+        return requires;
     }
     holds_obstacles(&v)
 }
@@ -2124,7 +2124,7 @@ mod tests {
             Project::default()
         };
         let mut s = crate::Session::new(base);
-        s.project.name = r"font generalize extent_numbers one_row \u0041".to_string();
+        s.project.name = r"font generalize extent_numbers one_row obstacle_weight \u0041".to_string();
         s.map_mut().add_raster("Scene".to_string(), rustgis_map::raster::RasterLayer::unread_in_place(scene.to_string()));
         s.run("layout.new", &json!({"template": "map"})).unwrap();
         let element = |s: &crate::Session, code: &str| s.project.layouts[0].elements.iter().find(|e| e.kind.code() == code).unwrap().id;
@@ -2139,6 +2139,11 @@ mod tests {
             "layout-scale-bar-font" if wanted => {
                 s.run("layout.addElement", &json!({"kind": "scaleBar", "font": "serif"})).unwrap();
             }
+            "label-obstacles" if wanted => {
+                let points = rustgis_data::Dataset::new("pts", rustgis_data::GeometryType::Point, Vec::new());
+                let id = s.map_mut().add_dataset(points);
+                s.run("labels.placement", &json!({"layer": id, "obstacleWeight": 6})).unwrap();
+            }
             _ => {}
         }
         s.project
@@ -2148,7 +2153,8 @@ mod tests {
     /// as saved, without its header, from a script and from a step of a step (#3530).
     #[test]
     fn the_checks_of_an_inline_project_read_nothing_it_names() {
-        let checks: [(&str, CommandCheck); 4] = [
+        let checks: [(&str, CommandCheck); 5] = [
+            ("label-obstacles", command_sets_obstacles),
             ("shaded-relief-generalize", command_sets_generalize),
             ("layout-extent-numbers", command_numbers_extents),
             ("layout-north-arrow-font", command_uses_north_arrow_font),
