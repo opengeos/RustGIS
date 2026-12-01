@@ -765,9 +765,10 @@ fn command_uses_legend_subtitle(id: &str, params: &Value) -> bool {
 /// reader ignores `patchWidth` and `patchHeight`, and saves the legend again without them,
 /// drawing the patches at the default. The defaults and `null` ask for what it draws.
 fn command_uses_legend_patch_size(id: &str, params: &Value) -> bool {
-    let (width, height) = (crate::cmd::layout::legend_patch_width_param(params), crate::cmd::layout::legend_patch_height_param(params));
     match id {
         "layout.addElement" | "layout.update" => {
+            let (width, height) =
+                (crate::cmd::layout::legend_patch_width_param(params), crate::cmd::layout::legend_patch_height_param(params));
             width.is_ok_and(|w| w.is_some_and(|w| w != rustgis_map::layout::LEGEND_PATCH_WIDTH_PT))
                 || height.is_ok_and(|h| h.is_some_and(|h| h != rustgis_map::layout::LEGEND_PATCH_HEIGHT_PT))
         }
