@@ -235,7 +235,7 @@ fn quick_access(ui: &mut Ui, app: &mut RustGisApp, right: f32, separate_search: 
         (id.as_str(), crate::ribbon::quick_icon(id), label)
     }));
     if !separate_search && !pinned.iter().any(|id| id == "ui.commandSearch") {
-        items.push(("ui.commandSearch", "search", "Command Search"));
+        items.push(("ui.commandSearch", "command", "Command Search"));
     }
     let spacing = ui.spacing().item_spacing.x;
     let width = crate::widgets::SMALL_ICON_BUTTON_WIDTH + spacing;
