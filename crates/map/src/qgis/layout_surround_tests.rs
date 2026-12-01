@@ -1,0 +1,348 @@
+//! A QGIS layout's surrounds tied to a map (piece 12b of #882): scale bars, north arrows and map
+//! overviews, each showing the frame its map item became, written in the shapes QGIS writes them.
+
+use super::*;
+use crate::layout::{ElementKind, ExtentIndicator, ScaleBarFit, ScaleBarStyle, ScaleLabelPosition, ScaleUnits, TextAlign};
+
+fn read(text: &str, report: &mut Report) -> Project {
+    super::read_project(text, "/data/proj", &mut |_, _| Err((super::IMAGE_UNOPENED, false)), report).unwrap()
+}
+
+fn said(report: &Report, part: &str) -> bool {
+    report.notes.iter().any(|n| n.text.contains(part))
+}
+
+const PAGE: &str = r#"<PageCollection><LayoutItem type="65638" position="0,0,mm" size="297,210,mm"/></PageCollection>"#;
+const TWO_PAGES: &str = r#"<PageCollection><LayoutItem type="65638" position="0,0,mm" size="297,210,mm"/><LayoutItem type="65638" position="0,220,mm" size="297,210,mm"/></PageCollection>"#;
+
+/// A map item of `uuid` at `y` down the layout.
+fn map(uuid: &str, y: f64, z: u32, more: &str) -> String {
+    format!(
+        r#"<LayoutItem type="65639" uuid="{uuid}" position="10,{y},mm" size="150,100,mm" zValue="{z}"><Extent xmin="2696300" ymin="1261200" xmax="2698000" ymax="1262475"/>{more}</LayoutItem>"#
+    )
+}
+
+/// A scale bar of `map` with these attributes and children.
+fn bar(map: &str, attrs: &str, children: &str) -> String {
+    format!(
+        r#"<LayoutItem type="65646" mapUuid="{map}" position="10,180,mm" size="60,12,mm" zValue="1" {attrs}><text-style fontFamily="DejaVu Sans" fontSize="9" fontSizeUnit="Point" textColor="0,0,0,255"/>{children}</LayoutItem>"#
+    )
+}
+
+fn layout(pages: &str, items: &str) -> String {
+    format!(
+        r#"<qgis version="4.4.0"><title>T</title><projectCrs><spatialrefsys><authid>EPSG:2056</authid></spatialrefsys></projectCrs><Layouts><Layout name="S">{pages}{items}</Layout></Layouts></qgis>"#
+    )
+}
+
+/// The colours of a QGIS 4 scale bar's lines and divisions.
+const BAR_COLOURS: &str = r#"<fillColor red="0" green="0" blue="0" alpha="255"/><fillColor2 red="255" green="255" blue="255" alpha="255"/><strokeColor red="0" green="0" blue="0" alpha="255"/>"#;
+
+fn bars(l: &crate::layout::Layout) -> Vec<&crate::layout::Element> {
+    l.elements.iter().filter(|e| matches!(e.kind, ElementKind::ScaleBar { .. })).collect()
+}
+
+/// A scale bar fitted to its box comes in as RustGIS's, showing its map's frame (drawn above it
+/// in QGIS's order, so read after it), with nothing said.
+#[test]
+fn a_scale_bar_comes_in_showing_its_maps_frame() {
+    let attrs = r#"style="Single Box" unitType="km" unitLabelString="km" numSegments="3" numSegmentsLeft="1" numSubdivisions="1" segmentSizeMode="1" labelVerticalPlacement="1" alignment="0" height="3""#;
+    let qgs = layout(PAGE, &format!("{}{}", bar("{m}", attrs, BAR_COLOURS), map("{m}", 10.0, 2, "")));
+    let mut report = Report::default();
+    let p = read(&qgs, &mut report);
+    let l = &p.layouts[0].layout;
+    let frame = l.first_frame().unwrap();
+    let b = bars(l);
+    assert_eq!(b.len(), 1);
+    let ElementKind::ScaleBar {
+        frame: f,
+        units,
+        divisions,
+        style,
+        divisions_before_zero,
+        label_position,
+        unit_label,
+        text_size,
+        fit,
+        font_name,
+        color,
+        fill,
+        ..
+    } = &b[0].kind
+    else {
+        panic!("not a scale bar")
+    };
+    assert_eq!(*f, frame);
+    assert_eq!((*units, *divisions, *style, *divisions_before_zero), (ScaleUnits::Kilometers, 3, ScaleBarStyle::Alternating, 1));
+    assert_eq!((*label_position, unit_label.clone(), *fit), (ScaleLabelPosition::Below, None, ScaleBarFit::AdjustDivisionValue));
+    assert!((text_size - 9.0).abs() < 1e-9);
+    assert_eq!(font_name.as_deref(), Some("DejaVu Sans"));
+    assert_eq!((*color, *fill), (Rgba::rgb(0, 0, 0), Rgba::rgb(255, 255, 255)));
+    assert!(report.notes.is_empty(), "{:?}", report.notes);
+}
+
+/// QGIS's styles as RustGIS's nearest: a single box, ticks up and a stepped line as they are; a
+/// double box, a hollow bar, ticks down or across and another style said.
+#[test]
+fn scale_bar_styles_are_rustgis_nearest() {
+    let styles = [
+        ("Single Box", ScaleBarStyle::Alternating),
+        ("Line Ticks Up", ScaleBarStyle::Line),
+        ("stepped", ScaleBarStyle::Stepped),
+        ("Double Box", ScaleBarStyle::Alternating),
+        ("hollow", ScaleBarStyle::Alternating),
+        ("Line Ticks Middle", ScaleBarStyle::Line),
+        ("Line Ticks Down", ScaleBarStyle::Line),
+        ("Fancy", ScaleBarStyle::Alternating),
+    ];
+    let items: String = styles.iter().map(|(s, _)| bar("{m}", &format!(r#"style="{s}" segmentSizeMode="1""#), BAR_COLOURS)).collect();
+    let mut report = Report::default();
+    let p = read(&layout(PAGE, &(map("{m}", 10.0, 0, "") + &items)), &mut report);
+    // Of the same height, QGIS draws them last listed first.
+    let got: Vec<ScaleBarStyle> = bars(&p.layouts[0].layout)
+        .into_iter()
+        .rev()
+        .map(|e| match e.kind {
+            ElementKind::ScaleBar { style, .. } => style,
+            _ => ScaleBarStyle::Alternating,
+        })
+        .collect();
+    assert_eq!(got, styles.map(|(_, s)| s));
+    assert!(
+        said(&report, "scale bars of a double box, hollow, ticks down or across, or another style, in RustGIS's nearest (5)"),
+        "{:?}",
+        report.notes
+    );
+}
+
+/// Units RustGIS counts in come in as they are, their label kept where it isn't RustGIS's
+/// abbreviation; others are RustGIS's choice, said; divisions past RustGIS's, a fixed value a
+/// division and subdivisions are said.
+#[test]
+fn scale_bar_units_and_divisions_are_kept_or_said() {
+    let one = |attrs: &str| {
+        let mut report = Report::default();
+        let p = read(&layout(PAGE, &(map("{m}", 10.0, 0, "") + &bar("{m}", attrs, BAR_COLOURS))), &mut report);
+        let kind = bars(&p.layouts[0].layout)[0].kind.clone();
+        (kind, report)
+    };
+    let (kind, report) = one(r#"style="Single Box" segmentSizeMode="1" unitType="km" unitLabelString="Kilometres""#);
+    assert!(matches!(kind, ElementKind::ScaleBar { units: ScaleUnits::Kilometers, unit_label: Some(ref l), .. } if l == "Kilometres"));
+    assert!(report.notes.is_empty(), "{:?}", report.notes);
+    let (kind, report) = one(r#"style="Single Box" segmentSizeMode="1" unitType="nautical miles" unitLabelString="NM""#);
+    assert!(matches!(kind, ElementKind::ScaleBar { units: ScaleUnits::Auto, .. }));
+    assert!(said(&report, "in RustGIS's choice of units (1)"), "{:?}", report.notes);
+    let (kind, report) = one(r#"style="Line Ticks Up" numSegments="20" numSegmentsLeft="4" numSubdivisions="3""#);
+    assert!(matches!(kind, ElementKind::ScaleBar { divisions: 10, divisions_before_zero: 2, .. }));
+    assert!(said(&report, "scale bars' divisions brought within RustGIS's (1 to 10, 2 before zero) (1)"), "{:?}", report.notes);
+    assert!(said(&report, "scale bars' subdivisions (1)"), "{:?}", report.notes);
+    assert!(said(&report, "scale bars' fixed values of a division, chosen anew to fit their box (1)"), "{:?}", report.notes);
+}
+
+/// A scale bar whose lines, labels and dark divisions differ in colour is drawn in its dark
+/// divisions', said.
+#[test]
+fn a_scale_bar_of_several_colours_is_said() {
+    let colours = r#"<fillColor red="200" green="0" blue="0" alpha="255"/><fillColor2 red="255" green="255" blue="255" alpha="255"/><strokeColor red="0" green="0" blue="0" alpha="255"/>"#;
+    let mut report = Report::default();
+    let p =
+        read(&layout(PAGE, &(map("{m}", 10.0, 0, "") + &bar("{m}", r#"style="Single Box" segmentSizeMode="1""#, colours))), &mut report);
+    assert!(matches!(bars(&p.layouts[0].layout)[0].kind, ElementKind::ScaleBar { color, .. } if color == Rgba::rgb(200, 0, 0)));
+    assert!(said(&report, "scale bars whose lines, labels and dark divisions differ in colour, drawn in one (1)"), "{:?}", report.notes);
+}
+
+/// A numeric scale bar is a text printing the scale; one of a map other than the layout's first
+/// prints the first's, said.
+#[test]
+fn a_numeric_scale_bar_prints_the_scale() {
+    // `a` drawn first (lowest): the layout's first frame.
+    let items = format!("{}{}{}", map("{a}", 10.0, 0, ""), map("{b}", 115.0, 1, ""), bar("{a}", r#"style="Numeric" alignment="1""#, ""));
+    let mut report = Report::default();
+    let p = read(&layout(PAGE, &items), &mut report);
+    let text = p.layouts[0].layout.elements.iter().find_map(|e| match &e.kind {
+        ElementKind::Text { text, align, .. } => Some((text.clone(), *align)),
+        _ => None,
+    });
+    assert_eq!(text, Some(("{scale}".to_string(), TextAlign::Center)));
+    assert!(said(&report, "numeric scale bars, printing the scale in RustGIS's format (1:25,000) (1)"), "{:?}", report.notes);
+    assert!(!said(&report, "numeric scale bars of a map other"), "{:?}", report.notes);
+    let items = format!("{}{}{}", map("{a}", 10.0, 0, ""), map("{b}", 115.0, 1, ""), bar("{b}", r#"style="Numeric""#, ""));
+    let mut report = Report::default();
+    read(&layout(PAGE, &items), &mut report);
+    assert!(
+        said(&report, "numeric scale bars of a map other than their layout's first, printing the first's scale (1)"),
+        "{:?}",
+        report.notes
+    );
+}
+
+/// A picture following a map's north comes in as a north arrow showing that map's frame, said as
+/// RustGIS's arrow; one to true north or offset is said too.
+#[test]
+fn a_north_arrow_shows_its_maps_frame() {
+    let arrow = |attrs: &str| {
+        format!(
+            r#"<LayoutItem type="65640" file=":/images/north_arrows/layout_default_north_arrow.svg" mapUuid="{{m}}" {attrs} position="170,70,mm" size="20,20,mm"/>"#
+        )
+    };
+    let mut report = Report::default();
+    let p = read(&layout(PAGE, &(map("{m}", 10.0, 0, "") + &arrow(r#"northMode="0" northOffset="0""#))), &mut report);
+    let l = &p.layouts[0].layout;
+    let frame = l.first_frame().unwrap();
+    assert!(l.elements.iter().any(|e| matches!(e.kind, ElementKind::NorthArrow { frame: f, .. } if f == frame)));
+    assert!(said(&report, "north arrows (pictures turned with a map), drawn as RustGIS's arrow (1)"), "{:?}", report.notes);
+    assert!(!said(&report, "true north"), "{:?}", report.notes);
+    let mut report = Report::default();
+    read(&layout(PAGE, &(map("{m}", 10.0, 0, "") + &arrow(r#"northMode="1" northOffset="5""#))), &mut report);
+    assert!(said(&report, "north arrows to true north or offset from the map's, pointing to the map's north (1)"), "{:?}", report.notes);
+}
+
+/// A scale bar or north arrow whose map is on another page, or names none, is left out, said as
+/// only that (nothing else of it).
+#[test]
+fn a_surround_without_its_map_on_its_page_is_left_out() {
+    let arrow = r#"<LayoutItem type="65640" file="a.svg" mapUuid="{m}" northMode="1" opacity="0.5" position="170,70,mm" size="20,20,mm"/>"#;
+    let items = format!(
+        "{}{}{}{arrow}",
+        map("{m}", 230.0, 0, ""),
+        bar("{m}", r#"style="Double Box" unitType="yd""#, BAR_COLOURS),
+        bar("", r#"style="Single Box""#, BAR_COLOURS)
+    );
+    let mut report = Report::default();
+    let p = read(&layout(TWO_PAGES, &items), &mut report);
+    assert!(p.layouts.iter().all(|l| bars(&l.layout).is_empty()));
+    assert!(p.layouts.iter().flat_map(|l| &l.layout.elements).all(|e| !matches!(e.kind, ElementKind::NorthArrow { .. })));
+    let texts: Vec<&str> =
+        report.notes.iter().filter(|n| !n.text.starts_with("print layouts of several pages")).map(|n| n.text.as_str()).collect();
+    assert_eq!(texts, ["its print layouts' scale bars and north arrows whose map isn't on their page, or is left out (3)"]);
+}
+
+/// A north arrow's own settings are said as a north arrow's, not given to a picture: a hidden,
+/// translucent one is kept hidden and drawn faded; a turned scale bar and arrow are said upright,
+/// and a turned numeric scale turns.
+#[test]
+fn a_north_arrows_settings_are_its_own() {
+    let arrow = r#"<LayoutItem type="65640" file="a.svg" mapUuid="{m}" northMode="0" opacity="0.5" visibility="0" itemRotation="15" position="170,70,mm" size="20,20,mm"/>"#;
+    let numeric = r#"<LayoutItem type="65646" mapUuid="{m}" style="Numeric" itemRotation="90" position="10,180,mm" size="40,10,mm"/>"#;
+    let items = format!("{}{arrow}{numeric}", map("{m}", 10.0, 0, ""));
+    let mut report = Report::default();
+    let p = read(&layout(PAGE, &items), &mut report);
+    let l = &p.layouts[0];
+    assert!(l.pictures.is_empty());
+    let a = l.layout.elements.iter().find(|e| matches!(e.kind, ElementKind::NorthArrow { .. })).unwrap();
+    assert!(!a.visible);
+    assert!(matches!(a.kind, ElementKind::NorthArrow { fill, .. } if fill.a() < 200));
+    let n = l.layout.elements.iter().find(|e| matches!(e.kind, ElementKind::Text { .. })).unwrap();
+    assert!(matches!(n.kind, ElementKind::Text { rotation, .. } if rotation.abs() > 1.0));
+    assert!(said(&report, "turned maps, shapes, scale bars and north arrows, drawn upright (1)"), "{:?}", report.notes);
+    assert!(!said(&report, "translucent"), "{:?}", report.notes);
+}
+
+/// A scale bar in units RustGIS doesn't count in prints RustGIS's abbreviation, not QGIS's label;
+/// its text's bold or buffer, and line widths of its own, are said.
+#[test]
+fn a_scale_bar_in_other_units_prints_rustgis_abbreviation() {
+    let attrs = r#"style="Single Box" segmentSizeMode="1" unitType="nautical miles" unitLabelString="NM""#;
+    let mut report = Report::default();
+    let p = read(&layout(PAGE, &(map("{m}", 10.0, 0, "") + &bar("{m}", attrs, BAR_COLOURS))), &mut report);
+    assert!(matches!(bars(&p.layouts[0].layout)[0].kind, ElementKind::ScaleBar { units: ScaleUnits::Auto, unit_label: None, .. }));
+    let styled = bar("{m}", r#"style="Single Box" segmentSizeMode="1" outlineWidth="1.2""#, BAR_COLOURS)
+        .replace(r#"textColor="0,0,0,255"/>"#, r#"textColor="0,0,0,255" fontWeight="700"><text-buffer bufferDraw="1"/></text-style>"#);
+    let mut report = Report::default();
+    read(&layout(PAGE, &(map("{m}", 10.0, 0, "") + &styled)), &mut report);
+    assert!(said(&report, "scale bars' text bold, italic, underlined, buffered or shadowed, drawn plain (1)"), "{:?}", report.notes);
+    assert!(said(&report, "scale bars' heights, line widths,"), "{:?}", report.notes);
+}
+
+/// A map overview is an extent indicator of its map's frame, in its outline's colour and width;
+/// its fill, and an overview of a map not on its page, said.
+#[test]
+fn a_map_overview_outlines_its_maps_frame() {
+    let symbol = |fill: &str| {
+        format!(
+            r#"<symbol type="fill" name=""><layer class="SimpleFill"><Option type="Map"><Option name="color" type="QString" value="{fill}"/><Option name="outline_color" type="QString" value="0,0,200,255"/><Option name="outline_width" type="QString" value="0.5"/><Option name="outline_style" type="QString" value="solid"/><Option name="style" type="QString" value="solid"/></Option></layer></symbol>"#
+        )
+    };
+    let overview = |of: &str, fill: &str| {
+        format!(r#"<ComposerMapOverview show="1" frameMap="{of}" inverted="0" centered="0">{}</ComposerMapOverview>"#, symbol(fill))
+    };
+    let items = format!("{}{}", map("{main}", 10.0, 1, ""), map("{ov}", 115.0, 0, &overview("{main}", "255,0,0,0")));
+    let mut report = Report::default();
+    let p = read(&layout(PAGE, &items), &mut report);
+    let l = &p.layouts[0].layout;
+    // The overview map drawn first (lowest), the main map over it.
+    let frames: Vec<&crate::layout::Element> = l.elements.iter().filter(|e| matches!(e.kind, ElementKind::MapFrame { .. })).collect();
+    let shown = frames[0].kind.extent_indicators();
+    assert_eq!(shown.len(), 1);
+    assert!(frames[1].kind.extent_indicators().is_empty());
+    let ExtentIndicator { of, color, width } = shown[0];
+    assert_eq!((of, color), (frames[1].id, Rgba::rgb(0, 0, 200)));
+    assert!(width > 0.0);
+    assert!(report.notes.is_empty(), "{:?}", report.notes);
+    // A filled overview, and one of a map on another page.
+    let items = format!(
+        "{}{}{}",
+        map("{main}", 10.0, 0, ""),
+        map("{ov}", 115.0, 0, &(overview("{main}", "255,0,0,80") + &overview("{far}", "255,0,0,0"))),
+        map("{far}", 230.0, 0, "")
+    );
+    let mut report = Report::default();
+    read(&layout(TWO_PAGES, &items), &mut report);
+    assert!(said(&report, "map overviews' fills, drawn as their outlines (1)"), "{:?}", report.notes);
+    assert!(said(&report, "map overviews of their own map or of a map not on their page (1)"), "{:?}", report.notes);
+}
+
+/// A scale bar past a full layout is counted with the elements it leaves out.
+#[test]
+fn a_scale_bar_past_a_full_layout_is_counted() {
+    let mut items = map("{m}", 10.0, 0, "");
+    for i in 0..499 {
+        items.push_str(&format!(r#"<LayoutItem type="65641" labelText="L{i}" zValue="1" position="1,1,mm" size="5,5,mm"/>"#));
+    }
+    items
+        .push_str(&bar("{m}", r#"style="Single Box" segmentSizeMode="1" zValue="5""#, BAR_COLOURS).replace(r#"zValue="1" style"#, "style"));
+    let mut report = Report::default();
+    let p = read(&layout(PAGE, &items), &mut report);
+    assert!(bars(&p.layouts[0].layout).is_empty());
+    assert!(said(&report, "elements past the 500 a layout keeps (1)"), "{:?}", report.notes);
+}
+
+/// The corpus's sheet of surrounds, as QGIS 4.4 wrote it: its scale bars, numeric scale and north
+/// arrow show the main map's frame, its overview map outlines it.
+#[test]
+fn the_corpus_surrounds_show_the_main_map() {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("testdata/qgis/generated/qgs");
+    let text = std::fs::read_to_string(root.join("layout-surrounds.qgs")).unwrap();
+    let mut report = Report::default();
+    let p = super::read_project(&text, &root.to_string_lossy(), &mut |_, _| Err((super::IMAGE_UNOPENED, false)), &mut report).unwrap();
+    let l = &p.layouts[0].layout;
+    let frames: Vec<&crate::layout::Element> = l.elements.iter().filter(|e| matches!(e.kind, ElementKind::MapFrame { .. })).collect();
+    assert_eq!(frames.len(), 2);
+    // The main map is the larger.
+    let (main, overview) = if frames[0].w > frames[1].w { (frames[0], frames[1]) } else { (frames[1], frames[0]) };
+    let styles: Vec<ScaleBarStyle> = bars(l)
+        .iter()
+        .filter_map(|e| match e.kind {
+            ElementKind::ScaleBar { frame, style, units: ScaleUnits::Meters, divisions: 4, .. } if frame == main.id => Some(style),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(styles.len(), 3, "{:?}", l.elements);
+    for s in [ScaleBarStyle::Alternating, ScaleBarStyle::Line, ScaleBarStyle::Stepped] {
+        assert!(styles.contains(&s));
+    }
+    assert!(l.elements.iter().any(|e| matches!(e.kind, ElementKind::NorthArrow { frame, .. } if frame == main.id)));
+    assert!(l.elements.iter().any(|e| matches!(&e.kind, ElementKind::Text { text, .. } if text == "{scale}")));
+    let shown = overview.kind.extent_indicators();
+    assert_eq!(shown.len(), 1);
+    assert_eq!((shown[0].of, shown[0].color), (main.id, Rgba::rgb(200, 0, 0)));
+    // What it says: the north arrow and the numeric scale's format, nothing more.
+    let texts: Vec<&str> = report.notes.iter().map(|n| n.text.as_str()).collect();
+    assert_eq!(
+        texts,
+        [
+            "its print layouts' north arrows (pictures turned with a map), drawn as RustGIS's arrow (1)",
+            "its print layouts' numeric scale bars, printing the scale in RustGIS's format (1:25,000) (1)"
+        ]
+    );
+}

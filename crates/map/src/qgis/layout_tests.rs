@@ -126,10 +126,14 @@ fn qgis_layout_items_without_a_place_are_noted() {
     let mut report = Report::default();
     let p = super::read_project(&text, &root.to_string_lossy(), &mut |_, _| Err((super::IMAGE_UNOPENED, false)), &mut report).unwrap();
     assert_eq!(p.layouts.len(), 1);
+    // Its scale bar and north arrow come in, showing its map's frame.
+    let l = &p.layouts[0].layout;
+    let frame = l.first_frame().unwrap();
+    assert!(l.elements.iter().any(|e| matches!(e.kind, ElementKind::ScaleBar { frame: f, .. } if f == frame)));
+    assert!(l.elements.iter().any(|e| matches!(e.kind, ElementKind::NorthArrow { frame: f, .. } if f == frame)));
     for part in [
         "legends (1)",
-        "scale bars (1)",
-        "north arrows (pictures turned with a map) (1)",
+        "north arrows (pictures turned with a map), drawn as RustGIS's arrow (1)",
         "attribute tables (1)",
         "HTML frames (1)",
         "marker items (1)",
@@ -529,9 +533,8 @@ fn merged_notes_keep_their_count_past_the_cap() {
     assert_eq!((closing.count, closing.text.as_str()), (4, "4 more note(s) not listed"), "{closing:?}");
 }
 
-/// Pictures that never come in as elements (north arrows, SVGs, no file, a path that doesn't
-/// check) aren't counted past a full layout: they are said as what they are; a picture that
-/// would come in is.
+/// Pictures that never come in as elements (SVGs, no file, a path that doesn't check) aren't
+/// counted past a full layout: they are said as what they are; a picture that would come in is.
 #[test]
 fn a_full_layout_counts_only_pictures_that_would_come_in() {
     let mut items = String::new();
@@ -552,8 +555,9 @@ fn a_full_layout_counts_only_pictures_that_would_come_in() {
     let qgs = format!(r#"<qgis><Layouts><Layout name="F">{page}{items}</Layout></Layouts></qgis>"#);
     let mut report = Report::default();
     read(&qgs, &mut report);
+    // The north arrows' map isn't in the layout: they are said as that, not counted past it.
     assert!(!said(&report, "elements past the 500"), "{:?}", report.notes);
-    assert!(said(&report, "north arrows (pictures turned with a map) (3)"), "{:?}", report.notes);
+    assert!(said(&report, "scale bars and north arrows whose map isn't on their page, or is left out (3)"), "{:?}", report.notes);
     assert!(said(&report, "pictures that can't be read (1;"), "{:?}", report.notes);
     // What doesn't come in isn't said as drawn otherwise.
     assert!(!said(&report, "blending modes"), "{:?}", report.notes);
