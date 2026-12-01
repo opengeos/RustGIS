@@ -164,6 +164,8 @@ pub(super) struct Tally {
     /// Overviews of a map another overview of the same item already outlines, kept once.
     overviews_twice: usize,
     bar_text_styles: usize,
+    /// Pages whose fill is more than a colour (several layers, a pattern, another kind).
+    papers: usize,
     /// Scale bars drawn with a symbol of several layers, patterned, dashed or of another kind.
     bar_symbols: usize,
     linked: Vec<surround::Linked>,
@@ -267,7 +269,7 @@ fn read_layout(node: Node, dir: &str, title: &Title, room: usize, tally: &mut Ta
     // the first [`MAX_PAGES`] and reads.
     let collection = child(node, "PageCollection");
     // The paper: a page's fill symbol's colour (when not white), else its collection's.
-    let paper = collection.and_then(paper_of).flatten();
+    let collection_paper = collection.and_then(paper_of).unwrap_or((None, false));
     let entries =
         collection.map_or(0, |pc| pc.children().filter(|c| c.has_tag_name("LayoutItem") && c.attribute("type") == Some(PAGE)).count());
     tally.pages_left += entries.saturating_sub(MAX_PAGE_NODES);
@@ -277,11 +279,15 @@ fn read_layout(node: Node, dir: &str, title: &Title, room: usize, tally: &mut Ta
                 .filter(|c| c.has_tag_name("LayoutItem") && c.attribute("type") == Some(PAGE))
                 .take(MAX_PAGE_NODES)
                 .enumerate()
-                .map(|(i, p)| Slot {
-                    top: p.attribute("position").and_then(|v| pair(v, dpi)).map(|(_, y)| y),
-                    page: if i < MAX_PAGES { Page::read(p, dpi) } else { None },
-                    paper: paper_of(p).unwrap_or(paper),
-                    layout: None,
+                .map(|(i, p)| {
+                    let (paper, paper_rough) = paper_of(p).unwrap_or(collection_paper);
+                    Slot {
+                        top: p.attribute("position").and_then(|v| pair(v, dpi)).map(|(_, y)| y),
+                        page: if i < MAX_PAGES { Page::read(p, dpi) } else { None },
+                        paper,
+                        paper_rough,
+                        layout: None,
+                    }
                 })
                 .collect()
         })
@@ -291,7 +297,8 @@ fn read_layout(node: Node, dir: &str, title: &Title, room: usize, tally: &mut Ta
         // A layout with no page QGIS can read: A4 portrait, as QGIS starts one, said (the pages
         // that don't read counted above).
         tally.no_pages += 1;
-        pages = vec![Slot { top: Some(0.0), page: Some(Page { top: 0.0, w: 210.0, h: 297.0 }), paper, layout: None }];
+        let (paper, paper_rough) = collection_paper;
+        pages = vec![Slot { top: Some(0.0), page: Some(Page { top: 0.0, w: 210.0, h: 297.0 }), paper, paper_rough, layout: None }];
     }
     if child(node, "Atlas").is_some_and(|a| a.attribute("enabled") == Some("1")) {
         tally.atlases += 1;
@@ -316,6 +323,7 @@ fn read_layout(node: Node, dir: &str, title: &Title, room: usize, tally: &mut Ta
         };
         let mut layout = Layout::new(name, p.w, p.h);
         layout.paper = slot.paper;
+        tally.papers += usize::from(slot.paper_rough);
         slot.layout = Some(n);
         layouts.push(ProjectLayout { layout, frames: Vec::new(), pictures: Vec::new() });
     }
@@ -385,15 +393,22 @@ fn read_layout(node: Node, dir: &str, title: &Title, room: usize, tally: &mut Ta
 }
 
 /// The paper a fill symbol under `node` gives (its first layer switched on): `None` with no
-/// symbol, `Some(None)` for white (or a colour that doesn't read, or no layer switched on).
-fn paper_of(node: Node) -> Option<Option<Rgba>> {
+/// symbol; else its colour, none for white (or a colour that doesn't read, a fill switched off
+/// or no layer switched on), and whether the fill is more than that colour (several layers, a
+/// pattern, an outline, another kind), drawn as that colour alone.
+fn paper_of(node: Node) -> Option<(Option<Rgba>, bool)> {
     let s = node.children().find(|c| c.has_tag_name("symbol"))?;
-    Some(
-        s.children()
-            .find(|d| d.has_tag_name("layer") && d.attribute("enabled") != Some("0"))
-            .and_then(|l| super::prop(&super::props(l), "color").and_then(color))
-            .filter(|c| *c != Rgba::rgb(255, 255, 255)),
-    )
+    let mut on = s.children().filter(|d| d.has_tag_name("layer") && d.attribute("enabled") != Some("0"));
+    let Some(layer) = on.next() else { return Some((None, false)) };
+    let props = super::props(layer);
+    let style = super::prop(&props, "style").map(str::trim);
+    let rough = on.next().is_some()
+        || !matches!(layer.attribute("class"), Some("SimpleFill") | None)
+        || style.is_some_and(|v| !matches!(v, "solid" | "no"))
+        || super::prop(&props, "outline_style").is_some_and(|v| v.trim() != "no");
+    let paper =
+        (style != Some("no")).then(|| super::prop(&props, "color").and_then(color)).flatten().filter(|c| *c != Rgba::rgb(255, 255, 255));
+    Some((paper, rough))
 }
 
 /// A layout's pages, with where each starts in order (for finding an item's page by halving)
@@ -449,6 +464,8 @@ struct Slot {
     top: Option<f64>,
     page: Option<Page>,
     paper: Option<Rgba>,
+    /// Its fill more than a colour, drawn as one.
+    paper_rough: bool,
     layout: Option<usize>,
 }
 
@@ -1351,6 +1368,7 @@ impl Tally {
                 self.bar_symbols,
                 "scale bars drawn with symbols of several layers, patterned, dashed, outlined or of another kind, in a plain colour",
             ),
+            (self.papers, "pages whose fill has several layers, a pattern, an outline or is of another kind, drawn as a plain colour"),
             (self.bar_text_styles, "scale bars' text bold, italic, underlined, buffered or shadowed, drawn plain"),
             (self.numeric_formats, "numeric scale bars, printing the scale in RustGIS's format (1:25,000)"),
             (self.numeric_sizes, "numeric scale bars' text sizes outside 1 to 400 pt, drawn at the nearest"),

@@ -1024,3 +1024,34 @@ fn a_pages_switched_off_fill_layer_gives_no_paper() {
     let p = read(&qgs(&layer("0", "0,0,255,255")), &mut Report::default());
     assert_eq!(p.layouts[0].layout.paper, None);
 }
+
+/// A page's fill switched off gives no paper; one of several layers or a pattern is said as drawn
+/// in a plain colour; a plain one isn't.
+#[test]
+fn a_pages_fill_beyond_a_colour_is_said() {
+    let layer = |c: &str, style: &str| {
+        format!(
+            r#"<layer class="SimpleFill" enabled="1"><Option type="Map"><Option name="color" type="QString" value="{c}"/><Option name="style" type="QString" value="{style}"/></Option></layer>"#
+        )
+    };
+    let page = |layers: &str| {
+        let qgs = format!(
+            r#"<qgis><Layouts><Layout name="P"><PageCollection><LayoutItem type="65638" position="0,0,mm" size="210,297,mm"><symbol type="fill" name="">{layers}</symbol></LayoutItem></PageCollection></Layout></Layouts></qgis>"#
+        );
+        let mut report = Report::default();
+        let p = read(&qgs, &mut report);
+        (
+            p.layouts[0].layout.paper,
+            said(&report, "pages whose fill has several layers, a pattern, an outline or is of another kind, drawn as a plain colour (1)"),
+        )
+    };
+    assert_eq!(page(&layer("0,0,255,255", "no")), (None, false));
+    assert_eq!(page(&layer("0,0,255,255", "solid")), (Some(Rgba::rgb(0, 0, 255)), false));
+    assert_eq!(page(&layer("0,0,255,255", "dense3")), (Some(Rgba::rgb(0, 0, 255)), true));
+    assert_eq!(page(&(layer("0,0,255,255", "solid") + &layer("255,0,0,255", "solid"))), (Some(Rgba::rgb(0, 0, 255)), true));
+    let outlined = layer("0,0,255,255", "solid")
+        .replace("</Option></layer>", r#"<Option name="outline_style" type="QString" value="solid"/></Option></layer>"#);
+    assert_eq!(page(&outlined), (Some(Rgba::rgb(0, 0, 255)), true));
+    let gradient = layer("0,0,255,255", "solid").replace(r#"class="SimpleFill""#, r#"class="GradientFill""#);
+    assert_eq!(page(&gradient), (Some(Rgba::rgb(0, 0, 255)), true));
+}

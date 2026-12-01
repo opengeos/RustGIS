@@ -356,12 +356,25 @@ pub(super) fn scale_bar_item(
     // Its labels over the middle of their division (1), its bar in the middle or right of its box,
     // its height and its lines' width other than RustGIS's (3 mm, 0.3 mm): drawn as RustGIS draws
     // a bar.
-    let width = symbol_number(item, "lineSymbol", "line_width").or_else(|| num(item, "outlineWidth"));
+    // A width in millimetres, points, pixels (at 96 dpi) or inches; in map units it can't be
+    // compared, and is said.
+    let width = match symbol_number(item, "lineSymbol", "line_width") {
+        Some(w) => match symbol_prop(item, "lineSymbol", "line_width_unit").unwrap_or_default().to_ascii_lowercase().as_str() {
+            // As QGIS reads a unit: any case, none or empty millimetres.
+            "mm" | "" => Some(w),
+            "point" => Some(w * 25.4 / 72.0),
+            "pixel" => Some(w * 25.4 / 96.0),
+            "inch" => Some(w * 25.4),
+            _ => Some(f64::NAN),
+        },
+        // QGIS's older bars: their outline width, in millimetres.
+        None => num(item, "outlineWidth"),
+    };
     counts.bar_layout += usize::from(
         num(item, "labelHorizontalPlacement").is_some_and(|p| p != 0.0)
             || num(item, "alignment").is_some_and(|a| a != 0.0)
             || num(item, "height").is_some_and(|h| (h - 3.0).abs() > 1e-9)
-            || width.is_some_and(|w| (w - 0.3).abs() > 1e-9),
+            || width.is_some_and(|w| w.is_nan() || (w - 0.3).abs() > 1e-9),
     );
     let mut kind = ElementKind::scale_bar(0);
     if let ElementKind::ScaleBar {
@@ -423,11 +436,16 @@ fn text_style(item: Node, counts: &mut Counts) -> (f64, Rgba, Option<String>) {
     (size, c, font)
 }
 
-/// A number of a symbol held under `tag` (its first layer's property `key`).
-fn symbol_number(item: Node, tag: &str, key: &str) -> Option<f64> {
+/// A property of a symbol held under `tag` (its first layer switched on's `key`).
+fn symbol_prop(item: Node, tag: &str, key: &str) -> Option<String> {
     let symbol = child(item, tag)?.descendants().find(|d| d.has_tag_name("symbol"))?;
     let layer = first_enabled(symbol)?;
-    super::super::prop(&super::super::props(layer), key)?.trim().parse::<f64>().ok().filter(|v| v.is_finite())
+    super::super::prop(&super::super::props(layer), key).map(|v| v.trim().to_string())
+}
+
+/// A number of a symbol held under `tag` (its first layer switched on's property `key`).
+fn symbol_number(item: Node, tag: &str, key: &str) -> Option<f64> {
+    symbol_prop(item, tag, key)?.parse::<f64>().ok().filter(|v| v.is_finite())
 }
 
 /// A symbol's first layer switched on (`enabled` other than 0), as the symbol reader takes them.

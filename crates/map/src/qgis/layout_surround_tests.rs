@@ -567,3 +567,30 @@ fn scale_bars_symbols_beyond_a_plain_colour_are_said() {
     read(&layout(PAGE, &(map("{m}", 10.0, 0, "") + &bar("{m}", r#"style="Line Ticks Up" segmentSizeMode="1""#, tick))), &mut report);
     assert!(said(&report, "in a plain colour (1)"), "{:?}", report.notes);
 }
+
+/// A bar's line width is compared in millimetres whatever its unit: 0.3 pt is not RustGIS's
+/// 0.3 mm, said; 0.3 mm isn't; one in map units is said.
+#[test]
+fn a_bar_line_width_is_read_in_its_unit() {
+    let line = |w: &str, unit: &str| {
+        format!(
+            r#"<lineSymbol><symbol type="line" name=""><layer class="SimpleLine" enabled="1"><Option type="Map"><Option name="line_color" type="QString" value="0,0,0,255"/><Option name="line_style" type="QString" value="solid"/><Option name="line_width" type="QString" value="{w}"/><Option name="line_width_unit" type="QString" value="{unit}"/></Option></layer></symbol></lineSymbol>"#
+        )
+    };
+    let said_width = |children: &str| {
+        let mut report = Report::default();
+        read(
+            &layout(PAGE, &(map("{m}", 10.0, 0, "") + &bar("{m}", r#"style="Line Ticks Up" segmentSizeMode="1""#, children))),
+            &mut report,
+        );
+        said(&report, "scale bars' heights, line widths,")
+    };
+    assert!(said_width(&line("0.3", "Point")));
+    assert!(!said_width(&line("0.3", "MM")));
+    assert!(said_width(&line("0.3", "MapUnit")));
+    // Pixels at 96 dpi and inches converted; a unit in any case, or none, as QGIS reads it.
+    assert!(!said_width(&line(&(0.3 * 96.0 / 25.4).to_string(), "Pixel")));
+    assert!(!said_width(&line(&(0.3 / 25.4).to_string(), "Inch")));
+    assert!(!said_width(&line("0.3", "mm")));
+    assert!(!said_width(&line("0.3", "")));
+}
