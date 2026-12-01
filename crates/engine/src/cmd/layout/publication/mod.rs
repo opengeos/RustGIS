@@ -1946,13 +1946,8 @@ pub(in crate::cmd::layout) fn publication(s: &mut Session, p: &Value) -> CmdResu
         l.add("Extent Outline", (x0, y0, x1 - x0, y1 - y0), pub_card(Rgba::new(0, 0, 0, 0), Rgba::rgb(0x2B, 0x26, 0x20), 0.8, 0.0));
     }
     // A surround with nowhere else to go may still hide one: said.
-    for (n, zone) in &numbers {
-        for (kind, r) in &spots {
-            if overlap_area(&[*zone, *r]) > 0.0 {
-                warnings.push(format!("the {} covers panel {n}'s number on the key map: it found no other place", named(*kind)));
-            }
-        }
-    }
+    let covers: Vec<(&str, Rect)> = spots.iter().map(|(kind, r)| (named(*kind), *r)).collect();
+    warnings.extend(covered_numbers_warning(&numbers, &covers));
     if surrounds.iter().any(|x| x.0 == Surround::Legend) && !spots.iter().any(|(kind, _)| *kind == Surround::Legend) {
         warnings.push(
             "the frame leaves the legend no room beside the locator, so it is left out: give the map more room, or set \"locator\": \"none\""

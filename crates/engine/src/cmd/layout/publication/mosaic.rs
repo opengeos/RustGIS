@@ -135,8 +135,8 @@ pub(super) fn add_panels(l: &mut Layout, map: &str, key: u32, cells: &[Cell], vi
     }
 }
 
-/// The side (mm) of the square a number on the key map takes: two digits of its 10 points, with
-/// their halo.
+/// The side (mm) of the square a number on the key map takes: a mosaic's one digit, drawn bold at
+/// about 13 points, with its halo.
 const NUMBER_ZONE_MM: f64 = 6.0;
 
 /// The square around each panel's number on the key map, in page millimetres, with the panel's
@@ -159,6 +159,21 @@ pub(super) fn number_zones(
             Some((i + 1, (x + nx - half, y + ny - half, NUMBER_ZONE_MM, NUMBER_ZONE_MM)))
         })
         .collect()
+}
+
+/// The warning for the numbers a surround still covers, having found no other place: one, naming
+/// their panels and what covers them. `covers` are the surrounds, by name and place.
+pub(super) fn covered_numbers_warning(numbers: &[(usize, Cell)], covers: &[(&str, Cell)]) -> Option<String> {
+    let over = |zone: Cell| covers.iter().filter(move |(_, r)| overlap_area(&[zone, *r]) > 0.0);
+    let hidden: Vec<String> = numbers.iter().filter(|n| over(n.1).next().is_some()).map(|n| n.0.to_string()).collect();
+    let by: Vec<&str> =
+        covers.iter().filter(|(_, r)| numbers.iter().any(|n| overlap_area(&[n.1, *r]) > 0.0)).map(|(name, _)| *name).collect();
+    let (by, named) = (by.join(" and the "), hidden.join(", "));
+    match hidden.len() {
+        0 => None,
+        1 => Some(format!("1 panel number on the key map is covered by the {by}, which found no other place: panel {named}")),
+        n => Some(format!("{n} panel numbers on the key map are covered by the {by}, which found no other place: panels {named}")),
+    }
 }
 
 /// The warning naming the panels that lie wholly outside what the key map shows at `center` and
@@ -191,5 +206,26 @@ pub(super) fn panels_off_the_key_map(
         0 => None,
         1 => Some(format!("1 panel's extent lies outside what the key map shows: panel {named}")),
         n => Some(format!("{n} panels' extents lie outside what the key map shows: panels {named}")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::covered_numbers_warning;
+
+    #[test]
+    fn the_covered_numbers_share_one_counted_warning() {
+        let numbers = [(1, (0.0, 0.0, 6.0, 6.0)), (2, (20.0, 0.0, 6.0, 6.0)), (3, (60.0, 0.0, 6.0, 6.0))];
+        let said = |covers: &[(&str, (f64, f64, f64, f64))]| covered_numbers_warning(&numbers, covers);
+        assert_eq!(said(&[("legend", (40.0, 0.0, 10.0, 10.0))]), None);
+        assert_eq!(
+            said(&[("legend", (22.0, 2.0, 10.0, 10.0))]).as_deref(),
+            Some("1 panel number on the key map is covered by the legend, which found no other place: panel 2")
+        );
+        // Two surrounds, one of them over two numbers, the other over one of those again.
+        assert_eq!(
+            said(&[("legend", (0.0, 0.0, 30.0, 10.0)), ("scale bar", (1.0, 1.0, 2.0, 2.0))]).as_deref(),
+            Some("2 panel numbers on the key map are covered by the legend and the scale bar, which found no other place: panels 1, 2")
+        );
     }
 }
