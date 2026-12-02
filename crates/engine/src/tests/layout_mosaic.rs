@@ -665,3 +665,13 @@ fn a_labels_layer_statistic_is_measured_as_the_figure_it_draws() {
     assert_eq!(text_of(&s, "Panel 1 Number"), format!("1 · {label}"));
     assert!(!warnings(&r).iter().any(|w| w.contains("panels[0]")), "{r}");
 }
+
+#[test]
+fn a_cut_label_never_ends_in_half_a_token() {
+    // Every cut of this label that the panel's width allows could land inside a "{center}".
+    for label in ["{center} {center} {center}", "ab{center}cd{center}{center}", "{count:Countries}{center}{center}"] {
+        let (s, _) = sheet(json!({"panels": [{"extent": PANELS[0], "label": label}, PANELS[1], PANELS[2]]}));
+        let text = text_of(&s, "Panel 1 Number");
+        assert_eq!(text.matches('{').count(), text.matches('}').count(), "{label}: {text}");
+    }
+}

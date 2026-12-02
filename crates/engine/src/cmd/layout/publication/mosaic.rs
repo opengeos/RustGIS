@@ -79,11 +79,11 @@ fn bookmark_extent(s: &Session, i: usize, name: &Value) -> Result<Extent, String
         return Err(format!("panels[{i}]: the map has no bookmark \"{name}\"; it has {has}"));
     };
     let all = crate::cmd::workspace::camera_extent(map, &mark.camera, s.view_size);
-    let (w, so, e, n) = (all.min_x.max(-180.0), all.min_y.max(-90.0), all.max_x.min(180.0), all.max_y.min(90.0));
-    if !(w < e && so < n) {
+    let (west, south, east, north) = (all.min_x.max(-180.0), all.min_y.max(-90.0), all.max_x.min(180.0), all.max_y.min(90.0));
+    if !(west < east && south < north) {
         return Err(format!("panels[{i}]: the bookmark \"{name}\" shows no place on the Earth"));
     }
-    Ok(Extent::new(w, so, e, n))
+    Ok(Extent::new(west, south, east, north))
 }
 
 /// The box around every panel with a tenth of it more on each side: the key map's extent when none
@@ -150,7 +150,7 @@ pub(super) fn mosaic_cells((x, y, w, h): Cell, n: usize, gap: f64) -> (Cell, Vec
 
 /// Adds each panel's frame in its cell at its view, numbers it in its top left corner on a white
 /// plate (widened to read "1 · label" for a panel with one), and has the key map `key` outline them
-/// all, numbered in the same order. The warnings are those of the labels it had to cut.
+/// all, numbered in the same order. The warnings are those of the labels it had to cut or leave out.
 pub(super) fn add_panels(
     l: &mut Layout,
     map: &str,
@@ -265,10 +265,14 @@ fn fit_label(text: &str, room: f64, pt: f64, pad: f64, drawn: &dyn Fn(&str) -> S
     if one_line(text, wide) {
         return Some((text.to_string(), narrowest(text) + 2.0 * pad, false));
     }
-    // Cut: the most characters that, with the ellipsis, still fit.
+    // Cut: the most characters that, with the ellipsis, still fit, never ending in half a `{token}`.
     let chars: Vec<char> = text.chars().collect();
     (1..chars.len()).rev().find_map(|n| {
-        let cut = format!("{}…", chars[..n].iter().collect::<String>().trim_end());
+        let kept: String = chars[..n].iter().collect();
+        if kept.matches('{').count() > kept.matches('}').count() {
+            return None;
+        }
+        let cut = format!("{}…", kept.trim_end());
         one_line(&cut, wide).then(|| (cut.clone(), narrowest(&cut) + 2.0 * pad, true))
     })
 }
