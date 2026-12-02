@@ -186,7 +186,11 @@ pub(super) fn panels_step(ui: &mut egui::Ui, s: &Session, d: &mut Draft) {
                 }
             });
             if let Origin::Bookmark { map, name } = &mut p.origin {
-                let list = egui::ComboBox::from_id_salt("panel_bookmark").selected_text(name.as_str()).show_ui(ui, |ui| {
+                let list = egui::ComboBox::from_id_salt("panel_bookmark")
+                    .selected_text(name.as_str())
+                    .width(ui.available_width().min(180.0))
+                    .truncate();
+                let list = list.show_ui(ui, |ui| {
                     for mark in &marks {
                         // Picked from the list of the map in view: it is that map's now.
                         if ui.selectable_label(name == mark, *mark).clicked() {
@@ -695,9 +699,10 @@ mod tests {
         const GONE: &str = "The bookmark is no longer in the map (deleted or renamed): pick another.";
         const SWITCHED: &str = "The map was switched or renamed since the bookmark was picked: pick it again.";
         type Change = fn(&mut RustGisApp);
-        let cases: [(&str, Change, &str); 4] = [
+        let cases: [(&str, Change, &str); 5] = [
             ("deleted", |a| a.run("bookmark.remove", json!({"name": "Old town"})).map(drop).unwrap(), GONE),
             ("renamed", |a| a.run("bookmark.rename", json!({"name": "Old town", "newName": "Centre"})).map(drop).unwrap(), GONE),
+            ("the map in view renamed", |a| a.run("map.rename", json!({"name": "Renamed"})).map(drop).unwrap(), SWITCHED),
             (
                 "another project with a bookmark of that name",
                 |a| {
@@ -784,6 +789,23 @@ mod tests {
         add_marks(&mut app, &["Old town"]);
         let p = PanelDraft { coords: [5.0, 0.0, 3.0, 1.0].into(), ..on_mark(&app, "Old town") };
         assert_eq!(panels_held(&app.session, &[p]), Ok(()));
+    }
+
+    /// A bookmark's name at its longest is cut in the list's box, which stays one line inside the
+    /// window, as the Map step's layer list.
+    #[test]
+    fn a_long_bookmark_name_is_cut_in_its_list() {
+        let list = |name: &str| {
+            let h = wizard_on(Step::Panels, |a| {
+                add_marks(a, &[name]);
+                let p = on_mark(a, name);
+                a.dialogs.publication.as_mut().unwrap().panels = vec![p];
+            });
+            h.get_by_role_and_label(Role::ComboBox, "Panel 1: Bookmark").rect()
+        };
+        let (short, long) = (list("Old town"), list("Old town of the harbour ".repeat(5).trim()));
+        assert_eq!(long.height(), short.height(), "{long:?}");
+        assert!(long.width() <= 181.0, "{long:?}");
     }
 
     /// Create makes the mosaic with a frame for a panel on a bookmark too.
