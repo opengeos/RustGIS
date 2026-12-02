@@ -797,7 +797,8 @@ fn map_item(item: Node, place: &Placed, id: Option<String>, target: &mut Project
     // millimetre being its extent's width over its own.
     let map_crs = child(item, "crs").and_then(grid::readable_crs).or_else(|| tally.project_crs.clone());
     let per_mm = (place.w > 0.0).then(|| (extent[2] - extent[0]) / place.w).filter(|v| v.is_finite() && *v > 0.0);
-    let grid = grid::map_grid(item, map_crs.as_deref(), extent, per_mm, tally);
+    let turn = num(item, "mapRotation").filter(|r| r.is_finite()).unwrap_or(0.0);
+    let grid = grid::map_grid(item, map_crs.as_deref(), extent, per_mm, turn, tally);
     if item.attribute("keepLayerSet") == Some("true") || item.attribute("followPreset") == Some("true") {
         tally.locked_layers += 1;
     }

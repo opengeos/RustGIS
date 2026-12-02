@@ -145,17 +145,23 @@ fn a_graticule_in_another_datum_is_said() {
 }
 
 /// A step in millimetres or centimetres on the page is its map's units at its scale; one in
-/// another system than its map's, or fitted to the page, is RustGIS's own, said.
+/// another system than its map's, or fitted to the page, is RustGIS's own, said. QGIS draws one
+/// on the page from the map's corner, labelled with the page's distance from there: said.
 #[test]
 fn a_step_on_the_page_converts_to_map_units() {
+    let paper = "its print layouts' map grids spaced in millimetres or centimetres on the page, their lines at round map coordinates and labelled with them rather than from the map's corner on the page (1)";
     // 1,700 m across 150 mm: 15 mm is 170 m, 3 cm 340 m.
     for (unit, interval, want) in [("1", "15", 170.0), ("2", "3", 340.0)] {
         let mut report = Report::default();
         let p =
             read(&project("EPSG:2056", &plain(&format!(r#"unit="{unit}" intervalX="{interval}" intervalY="{interval}""#))), &mut report);
         assert!((grid_of(&p).unwrap().step - want).abs() < 1e-9);
-        assert!(texts(&report).is_empty(), "{:?}", texts(&report));
+        assert_eq!(texts(&report), [paper]);
     }
+    // In map units, nothing is said.
+    let mut report = Report::default();
+    read(&project("EPSG:2056", &plain(r#"unit="0" intervalX="170" intervalY="170""#)), &mut report);
+    assert!(texts(&report).is_empty(), "{:?}", texts(&report));
     let fitted = "its print layouts' map grids fitted to the page, or spaced on it in a coordinate system other than their map's, given a step of RustGIS's to fit (1)";
     let utm = r#"<spatialrefsys><authid>EPSG:32632</authid></spatialrefsys>"#;
     for g in
@@ -170,7 +176,7 @@ fn a_step_on_the_page_converts_to_map_units() {
     let mut report = Report::default();
     let p = read(&project("EPSG:2056", &plain(r#"unit="1" intervalX="10" intervalY="10""#)), &mut report);
     assert!((grid_of(&p).unwrap().step - 1700.0 / 15.0).abs() < 1e-9);
-    assert_eq!(texts(&report), ["its print layouts' map grids' annotations' decimals, as many as the step needs (1)"]);
+    assert_eq!(texts(&report), ["its print layouts' map grids' annotations' decimals, as many as the step needs (1)", paper]);
 }
 
 /// A grid of no step (a new grid's) draws nothing in QGIS: it isn't carried over, nothing said,
@@ -504,7 +510,8 @@ fn a_custom_geographic_systems_datum() {
     }
 }
 
-/// A project in a custom system reads by its PROJ string: a page step converts, nothing said.
+/// A project in a custom system reads by its PROJ string: a page step converts, said only as one
+/// on the page.
 #[test]
 fn a_custom_project_system_reads() {
     let text = project("EPSG:2056", &plain(r#"unit="1" intervalX="15" intervalY="15""#)).replace(
@@ -516,7 +523,86 @@ fn a_custom_project_system_reads() {
     let g = grid_of(&p).unwrap();
     assert_eq!((g.kind, g.step), (GridKind::Measured, 170.0));
     assert!(g.crs.as_deref().is_some_and(|c| c.starts_with("+proj=somerc")), "{:?}", g.crs);
-    assert!(texts(&report).is_empty(), "{:?}", texts(&report));
+    assert_eq!(texts(&report).len(), 1, "{:?}", texts(&report));
+    assert!(texts(&report)[0].contains("spaced in millimetres or centimetres on the page"), "{:?}", texts(&report));
+}
+
+const STEPS: &str =
+    "its print layouts' map grids with different steps across and up, or lines one way only, drawn at one step both ways (1)";
+
+/// A step one way only draws that way's lines in QGIS: the grid is read at that step both ways,
+/// said, and isn't passed over for the next one.
+#[test]
+fn a_step_one_way_only_is_read() {
+    for (x, y) in [("0", "400"), ("400", "0"), ("-1", "400")] {
+        let grids = format!("{}{}", plain(&format!(r#"intervalX="{x}" intervalY="{y}""#)), plain(r#"intervalX="250" intervalY="250""#));
+        let mut report = Report::default();
+        let p = read(&project("EPSG:2056", &grids), &mut report);
+        assert_eq!(grid_of(&p).unwrap().step, 400.0, "{x} {y}");
+        assert_eq!(
+            texts(&report),
+            ["its print layouts' map grids past the first one shown on a map item, which a frame draws (1)", STEPS],
+            "{x} {y}"
+        );
+    }
+}
+
+/// A grid whose map's system doesn't read is drawn by its map's extent as it is: how fine it
+/// draws is told from that; one in a system of its own that the extent can't be converted to
+/// says it went unchecked.
+#[test]
+fn fineness_with_a_system_that_doesnt_read() {
+    let fine = "map grids finer than RustGIS draws";
+    let unchecked = "map grids whose map's extent doesn't convert to their coordinate system, how fine they draw unchecked";
+    for (step, said) in [("10", true), ("20", false)] {
+        let mut report = Report::default();
+        read(&project("USER:999999", &plain(&format!(r#"intervalX="{step}" intervalY="{step}""#))), &mut report);
+        let t = texts(&report);
+        assert_eq!(t.iter().any(|t| t.contains(fine)), said, "{step}: {t:?}");
+        assert!(!t.iter().any(|t| t.contains(unchecked)), "{step}: {t:?}");
+    }
+    let utm = r#"<spatialrefsys><authid>EPSG:32632</authid></spatialrefsys>"#;
+    let g = grid(r#"intervalX="10" intervalY="10""#, &format!("{}{TEXT}{utm}", line("0.3", "MM", "solid")));
+    let mut report = Report::default();
+    read(&project("USER:999999", &g), &mut report);
+    let t = texts(&report);
+    assert!(t.iter().any(|t| t.contains(unchecked)), "{t:?}");
+    assert!(!t.iter().any(|t| t.contains(fine)), "{t:?}");
+    // Its map's reading, nothing of the kind is said.
+    let mut report = Report::default();
+    read(&project("EPSG:2056", &g), &mut report);
+    assert!(!texts(&report).iter().any(|t| t.contains(unchecked)), "{:?}", texts(&report));
+}
+
+/// A map turned a quarter shows latitudes (northings) along its top and bottom: a side's
+/// latitudes or longitudes only follow them; turned otherwise, a side of one kind shows both,
+/// said; facing south, as facing north.
+#[test]
+fn annotation_sides_on_a_turned_map() {
+    let attrs = r#"topAnnotationDisplay="1" bottomAnnotationDisplay="3" leftAnnotationDisplay="3" rightAnnotationDisplay="2""#;
+    let turned = |turn: &str, report: &mut Report| {
+        let text = project("EPSG:2056", &plain(attrs)).replace(r#"zValue="1""#, &format!(r#"zValue="1" mapRotation="{turn}""#));
+        grid_of(&read(&text, report)).unwrap().edges
+    };
+    let kinds = "its print layouts' map grids' annotations on a turned map's sides set to latitudes or longitudes only, showing both (1)";
+    for (turn, want, said) in [
+        ("0", GridEdges { top: false, bottom: false, left: false, right: false }, false),
+        ("180", GridEdges { top: false, bottom: false, left: false, right: false }, false),
+        ("90", GridEdges { top: true, bottom: false, left: false, right: true }, false),
+        ("-90", GridEdges { top: true, bottom: false, left: false, right: true }, false),
+        ("270", GridEdges { top: true, bottom: false, left: false, right: true }, false),
+        ("89.9999999", GridEdges { top: true, bottom: false, left: false, right: true }, false),
+        ("30", GridEdges { top: true, bottom: false, left: false, right: true }, true),
+    ] {
+        let mut report = Report::default();
+        assert_eq!(turned(turn, &mut report), want, "{turn}");
+        assert_eq!(texts(&report).contains(&kinds), said, "{turn}: {:?}", texts(&report));
+    }
+    // Every side showing both kinds is said at no angle.
+    let mut report = Report::default();
+    let text = project("EPSG:2056", &plain("")).replace(r#"zValue="1""#, r#"zValue="1" mapRotation="30""#);
+    assert_eq!(grid_of(&read(&text, &mut report)).unwrap().edges, GridEdges { top: true, bottom: true, left: true, right: true });
+    assert!(!texts(&report).contains(&kinds), "{:?}", texts(&report));
 }
 
 /// No step up is drawn at the step across, said; a setting past QGIS's is said once, as one
@@ -525,7 +611,7 @@ fn a_custom_project_system_reads() {
 fn a_missing_step_up_and_odd_settings_are_said_once() {
     let mut report = Report::default();
     read(&project("EPSG:2056", &plain(r#"intervalY="0""#)), &mut report);
-    assert_eq!(texts(&report), ["its print layouts' map grids with different steps across and up, drawn at the step across (1)"]);
+    assert_eq!(texts(&report), [STEPS]);
     let mut report = Report::default();
     read(&project("EPSG:2056", &plain(r#"leftAnnotationPosition="5" topAnnotationDirection="40""#)), &mut report);
     assert_eq!(texts(&report), ["its print layouts' map grids' settings that don't read, drawn as RustGIS's (1)"]);

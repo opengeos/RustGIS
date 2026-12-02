@@ -34,6 +34,9 @@ pub(super) struct Counts {
     datum: usize,
     unread_crs: usize,
     fine: usize,
+    unchecked: usize,
+    paper: usize,
+    kinds: usize,
     odd: usize,
     /// What reading its labels' size noted.
     notes: Report,
@@ -67,7 +70,11 @@ impl Counts {
             (self.decimals, "map grids' annotations' decimals, as many as the step needs"),
             (self.fonts, "map grids' annotations in a font, colour or style of their own, in RustGIS's grid labels' font and colour"),
             (self.sizes, "map grids' annotation sizes outside 4 to 100 pt, drawn at the nearest"),
-            (self.steps, "map grids with different steps across and up, drawn at the step across"),
+            (self.steps, "map grids with different steps across and up, or lines one way only, drawn at one step both ways"),
+            (
+                self.paper,
+                "map grids spaced in millimetres or centimetres on the page, their lines at round map coordinates and labelled with them rather than from the map's corner on the page",
+            ),
             (self.offsets, "map grids' offsets, their lines drawn from zero"),
             (
                 self.fitted,
@@ -86,6 +93,8 @@ impl Counts {
                 self.fine,
                 "map grids finer than RustGIS draws (more than 100 lines across a measured grid, 200 latitudes or longitudes, or less than 0.001° apart), drawn wider or cut there",
             ),
+            (self.unchecked, "map grids whose map's extent doesn't convert to their coordinate system, how fine they draw unchecked"),
+            (self.kinds, "map grids' annotations on a turned map's sides set to latitudes or longitudes only, showing both"),
             (self.odd, "map grids' settings that don't read, drawn as RustGIS's"),
         ];
         for (n, what) in approximated {
@@ -99,20 +108,30 @@ impl Counts {
 
 /// The map item's frame's grid: its first grid shown (`show` other than 0). Those switched off,
 /// and those past the first, are counted. `map_crs` is the system the map item shows its extent
-/// in (its own, else the project's), `per_mm` its map units a millimetre across the page.
-pub(super) fn map_grid(item: Node, map_crs: Option<&str>, extent: [f64; 4], per_mm: Option<f64>, tally: &mut Tally) -> Option<Grid> {
+/// in (its own, else the project's), `per_mm` its map units a millimetre across the page, `turn`
+/// the map's rotation in degrees (QGIS's `mapRotation`).
+pub(super) fn map_grid(
+    item: Node,
+    map_crs: Option<&str>,
+    extent: [f64; 4],
+    per_mm: Option<f64>,
+    turn: f64,
+    tally: &mut Tally,
+) -> Option<Grid> {
     let mut grid = None;
     for g in item.children().filter(|c| c.has_tag_name("ComposerMapGrid")) {
         // A grid switched off is said as one, as an overview switched off is.
+        let step = |k: &str| num(g, k).is_some_and(|i| i > 0.0);
         if g.attribute("show") == Some("0") {
             tally.overviews_off += 1;
-        } else if int(g, "unit") != Some(3) && num(g, "intervalX").is_none_or(|i| i <= 0.0) {
-            // A step of none (a new grid's) draws nothing in QGIS: nothing to carry over.
+        } else if int(g, "unit") != Some(3) && !step("intervalX") && !step("intervalY") {
+            // A step of none either way (a new grid's) draws nothing in QGIS: nothing to carry
+            // over. (A step one way only draws that way's lines.)
             continue;
         } else if grid.is_some() {
             tally.grid.past += 1;
         } else {
-            grid = Some(read_grid(g, map_crs, extent, per_mm, &mut tally.grid));
+            grid = Some(read_grid(g, map_crs, extent, per_mm, turn, &mut tally.grid));
         }
     }
     grid
@@ -123,7 +142,7 @@ fn int(n: Node, k: &str) -> Option<i64> {
     num(n, k).filter(|v| v.fract() == 0.0 && v.abs() < 1e9).map(|v| v as i64)
 }
 
-fn read_grid(g: Node, map_crs: Option<&str>, extent: [f64; 4], per_mm: Option<f64>, counts: &mut Counts) -> Grid {
+fn read_grid(g: Node, map_crs: Option<&str>, extent: [f64; 4], per_mm: Option<f64>, turn: f64, counts: &mut Counts) -> Grid {
     use rustgis_data::raster::Crs;
     // Its coordinate system: its own, else its map's (each read by its code, else its PROJ
     // string, as a custom system's code doesn't read). One that doesn't read, or longer than a
@@ -167,17 +186,24 @@ fn read_grid(g: Node, map_crs: Option<&str>, extent: [f64; 4], per_mm: Option<f6
         2 => Some(10.0),
         _ => None,
     };
-    // (A grid of no step in map units or on the page draws nothing, and isn't read.)
+    // (A grid of no step either way in map units or on the page draws nothing, and isn't read;
+    // one of a step one way only draws that way's lines, here at that step both ways.)
+    let given = if ix > 0.0 { ix } else { iy };
     let step = match (unit, page_mm, per_mm) {
-        (0, ..) if ix > 0.0 => ix,
-        (_, Some(mm), Some(per_mm)) if ix > 0.0 && same_system => ix * mm * per_mm,
+        (0, ..) if given > 0.0 => given,
+        (_, Some(mm), Some(per_mm)) if given > 0.0 && same_system => {
+            // QGIS draws it from the map's lower left corner on the page, labelled with the
+            // page's distance from there: RustGIS's lines are at round map coordinates.
+            counts.paper += 1;
+            given * mm * per_mm
+        }
         _ => {
             counts.fitted += 1;
             0.0
         }
     };
-    // A step up other than across, or none (drawn at the step across).
-    counts.steps += usize::from(unit != 3 && (iy <= 0.0 || (ix - iy).abs() > 1e-9 * ix.abs().max(iy.abs())));
+    // A step up other than across, or none either way (drawn at the one given both ways).
+    counts.steps += usize::from(unit != 3 && (ix <= 0.0 || iy <= 0.0 || (ix - iy).abs() > 1e-9 * ix.abs().max(iy.abs())));
     counts.offsets += usize::from(num(g, "offsetX").is_some_and(|v| v != 0.0) || num(g, "offsetY").is_some_and(|v| v != 0.0));
     let kept = match kind {
         GridKind::Graticule => step.min(MAX_GRATICULE_STEP),
@@ -189,20 +215,23 @@ fn read_grid(g: Node, map_crs: Option<&str>, extent: [f64; 4], per_mm: Option<f6
     // Finer than RustGIS draws, over its map's extent in its own system: a measured grid widened
     // past 100 lines across, a graticule drawn from 0.001° apart and cut at 200 longitudes, 400
     // lines in all.
-    let span = match kind {
-        GridKind::Measured => extent_in(extent, map_read, crs),
-        GridKind::Graticule => extent_in(extent, map_read, None),
+    // (Neither system reading, the grid is drawn by its extent as it is.)
+    let span = match (kind, map_read, own_read) {
+        (_, None, None) => Some(extent),
+        (GridKind::Measured, ..) => extent_in(extent, map_read, crs),
+        (GridKind::Graticule, ..) => extent_in(extent, map_read, None),
     };
-    counts.fine += usize::from(
-        step > 0.0
-            && match kind {
-                GridKind::Measured => span.is_some_and(|e| (e[2] - e[0]).max(e[3] - e[1]) / step > 100.0),
-                GridKind::Graticule => {
-                    let lines = |a: f64, b: f64| (b / step.max(0.001)).floor() - (a / step.max(0.001)).floor() + 1.0;
-                    step < 0.001 || span.is_some_and(|e| lines(e[0], e[2]) > 200.0 || lines(e[0], e[2]) + lines(e[1], e[3]) > 400.0)
-                }
-            },
-    );
+    let fine = step > 0.0
+        && match kind {
+            GridKind::Measured => span.is_some_and(|e| (e[2] - e[0]).max(e[3] - e[1]) / step > 100.0),
+            GridKind::Graticule => {
+                let lines = |a: f64, b: f64| (b / step.max(0.001)).floor() - (a / step.max(0.001)).floor() + 1.0;
+                step < 0.001 || span.is_some_and(|e| lines(e[0], e[2]) > 200.0 || lines(e[0], e[2]) + lines(e[1], e[3]) > 400.0)
+            }
+        };
+    counts.fine += usize::from(fine);
+    // Its map's extent not converting to its system, how fine it draws can't be told: said.
+    counts.unchecked += usize::from(step > 0.0 && !fine && span.is_none());
 
     // Its frame: ticks inside (2), outside (3) or across (4) the map's edge, which RustGIS draws
     // inside; a zebra, a line border or nautical (1, 5 to 7), left out.
@@ -286,21 +315,32 @@ fn read_grid(g: Node, map_crs: Option<&str>, extent: [f64; 4], per_mm: Option<f6
         ..Grid::default()
     };
     if grid.labels {
-        annotations(g, &mut grid, counts);
+        annotations(g, &mut grid, turn, counts);
     }
     grid
 }
 
 /// A grid's annotations: the sides showing them, their direction, format and size.
-fn annotations(g: Node, grid: &mut Grid, counts: &mut Counts) {
+fn annotations(g: Node, grid: &mut Grid, turn: f64, counts: &mut Counts) {
     // Each side's display: all (0), latitudes only (1), longitudes only (2) or none (3). RustGIS
-    // labels longitudes (eastings) along the top and bottom, latitudes (northings) left and right,
-    // as QGIS shows them on a map facing north.
+    // labels the lines crossing each side of the frame: longitudes (eastings) the top and bottom,
+    // latitudes (northings) the left and right on a map facing north or south, the other way
+    // round on one turned a quarter. On a map turned otherwise both cross every side, so a side of
+    // one kind only shows both, said.
     let side = |s: &str, k: &str| int(g, &format!("{s}Annotation{k}"));
     let display = |s: &str| side(s, "Display").unwrap_or(0);
     let across = |s: &str| matches!(display(s), 0 | 2);
     let along = |s: &str| matches!(display(s), 0 | 1);
-    grid.edges = GridEdges { top: across("top"), bottom: across("bottom"), left: along("left"), right: along("right") };
+    let quarter = turn.rem_euclid(180.0);
+    grid.edges = if quarter < 1e-6 || 180.0 - quarter < 1e-6 {
+        GridEdges { top: across("top"), bottom: across("bottom"), left: along("left"), right: along("right") }
+    } else if (quarter - 90.0).abs() < 1e-6 {
+        GridEdges { top: along("top"), bottom: along("bottom"), left: across("left"), right: across("right") }
+    } else {
+        let any = |s: &str| matches!(display(s), 0..=2);
+        counts.kinds += usize::from(["top", "bottom", "left", "right"].iter().any(|s| matches!(display(s), 1 | 2)));
+        GridEdges { top: any("top"), bottom: any("bottom"), left: any("left"), right: any("right") }
+    };
     let shown: Vec<&str> = [("left", grid.edges.left), ("right", grid.edges.right), ("bottom", grid.edges.bottom), ("top", grid.edges.top)]
         .into_iter()
         .filter_map(|(s, on)| on.then_some(s))
