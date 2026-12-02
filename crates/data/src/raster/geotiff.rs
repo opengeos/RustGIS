@@ -775,13 +775,14 @@ fn unpack_bits<R: Read + Seek>(dec: &mut Decoder<R>, buf: DecodingResult, row: u
     // A missing BitsPerSample is 1, the TIFF default.
     let bits = dec.find_tag_unsigned_vec::<u16>(Tag::BitsPerSample).ok().flatten().and_then(|v| v.into_iter().max()).unwrap_or(1);
     let bits = usize::from(bits);
-    let DecodingResult::U8(packed) = buf else { return Ok(buf) };
     if !matches!(bits, 1 | 2 | 4) {
-        return Ok(DecodingResult::U8(packed));
+        return Ok(buf);
     }
+    // The decoder gives signed ones packed in `I8`s: refused, not read as either.
     if dec.find_tag_unsigned::<u16>(Tag::SampleFormat).ok().flatten() == Some(2) {
         return Err(err(format!("signed samples of {bits} bits aren't supported")));
     }
+    let DecodingResult::U8(packed) = buf else { return Ok(buf) };
     // Packed samples taken a byte each would be wrong values, not some.
     if row == 0 {
         return Err(err("a strip or tile's width can't be read"));
@@ -5209,6 +5210,17 @@ mod tests {
                     assert_eq!(r.value(0, i64::from(x / k), i64::from(y / k)), Some(f32::from(pixel(x, y))), "{bits} bits, every {k}");
                 }
             }
+            // Signed ones are refused (the FillOrder entry taken for a SampleFormat of 2).
+            let mut signed = packed_tiff(37, 21, bits, (5, None), false, false, pixel);
+            let ifd = u32::from_le_bytes(signed[4..8].try_into().unwrap()) as usize;
+            for e in (0..u16::from_le_bytes([signed[ifd], signed[ifd + 1]]) as usize).map(|i| ifd + 2 + 12 * i) {
+                if signed[e..e + 2] == 266u16.to_le_bytes() {
+                    signed[e..e + 2].copy_from_slice(&339u16.to_le_bytes());
+                    signed[e + 8..e + 10].copy_from_slice(&2u16.to_le_bytes());
+                }
+            }
+            let e = read(std::io::Cursor::new(&signed), "signed").unwrap_err();
+            assert!(e.to_string().contains(&format!("signed samples of {bits} bits")), "{bits} bits: {e}");
             // A sparse file opens, its missing strip read as an 8-bit file's is.
             let mut holes = packed_tiff(37, 21, bits, (5, None), false, false, pixel);
             let at32 = |b: &[u8], at: usize| u32::from_le_bytes(b[at..at + 4].try_into().unwrap()) as usize;
