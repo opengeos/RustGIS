@@ -3089,7 +3089,7 @@ fn render_tilted(
     extrusions_tilted(map, view, pm.pixels(), env)?;
     let markers = upright_markers_with(map, view, 0.0, env);
     markers_tilted(map, &markers, view, &mut pm);
-    gathered.raised = upright_obstacles(map, view, &markers);
+    gathered.raised = upright_obstacles(map, view, &markers, gathered.obstacles.len());
     let placed = place_tilted_labels(map, view, gathered, ground.as_ref());
     for l in &placed.labels {
         if let Some(icon) = &l.icon {
@@ -3689,8 +3689,12 @@ fn gpu_turned(
     if !plain {
         return None;
     }
+    // An icon label is drawn on the CPU: its view isn't made twice (markers and obstacles) to find out.
+    if gathered.candidates.iter().any(|c| c.label.icon.is_some()) {
+        return None;
+    }
     let markers = upright_markers_with(map, view, 0.0, env);
-    gathered.raised = upright_obstacles(map, view, &markers);
+    gathered.raised = upright_obstacles(map, view, &markers, gathered.obstacles.len());
     let placed = place_tilted_labels(map, view, gathered, None);
     if placed.labels.iter().any(|l| l.icon.is_some()) {
         return None;
@@ -4211,9 +4215,15 @@ pub fn marker_outline(marker: Marker, x: f32, y: f32, r: f32) -> Vec<(f32, f32)>
 
 /// The obstacles the markers a tilted `view` of `map` stands upright make for labels (#3526): each
 /// where and as large as it is drawn there, those of layers with an obstacle weight, merged as
-/// obstacles are where they are gathered. Bounded as the markers are ([`MAX_UPRIGHT_POINTS`]).
-fn upright_obstacles(map: &Map, view: &View, markers: &[UprightMarker]) -> Vec<Obstacle> {
+/// obstacles are where they are gathered, within what the frame may hold beside the `held` ground
+/// obstacles it has (none while labels are paused, as on a flat map).
+fn upright_obstacles(map: &Map, view: &View, markers: &[UprightMarker], held: usize) -> Vec<Obstacle> {
     let mut out = Vec::new();
+    if map.label_display.paused {
+        return out;
+    }
+    let limit = if held.saturating_add(markers.len()) < obstacle_check_from() { usize::MAX } else { obstacle_limit().saturating_sub(held) };
+    let mut left_out = std::collections::BTreeMap::<u32, usize>::new();
     let mut merges: std::collections::HashMap<u32, ObstacleMerge> = Default::default();
     for m in markers {
         let Some(weight) = map.layer(m.owner.0).map(|l| l.labels.obstacle_weight).filter(|w| *w > 0) else { continue };
@@ -4225,7 +4235,14 @@ fn upright_obstacles(map: &Map, view: &View, markers: &[UprightMarker]) -> Vec<O
         // (A marker standing up has no marks: `stands_up` leaves out a layer with strokes.)
         let Some(reach) = marker_obstacle_reach(&m.symbol, &[], k as f32 * view.pixels_per_point as f32) else { continue };
         let o = Obstacle { owner: m.owner, x: x as f32, y: y as f32, r: reach * k as f32, weight };
-        merges.entry(m.owner.0).or_default().add(&mut out, o, usize::MAX);
+        if !merges.entry(m.owner.0).or_default().add(&mut out, o, limit) {
+            *left_out.entry(m.owner.0).or_insert(0) += 1;
+        }
+    }
+    for layer in map.layers.iter() {
+        if let Some(n) = left_out.get(&layer.id) {
+            approximations::obstacles_left_out(&layer.name, *n);
+        }
     }
     out
 }
@@ -6323,7 +6340,7 @@ fn render_frame(
                 let reach_cull = ctx.cull.padded(0.0, near * map_per_px);
                 // The system is asked for the memory left only by a frame with that many obstacles.
                 let ask_from = obstacle_check_from();
-                let mut left_out = false;
+                let mut left_out = 0usize;
                 for (row, g) in geoms.iter().enumerate() {
                     let Some(g) = g else { continue };
                     let points = match g {
@@ -6358,12 +6375,12 @@ fn render_frame(
                         let limit =
                             if label_obstacles.len() < ask_from { usize::MAX } else { *obstacle_room.get_or_insert_with(obstacle_limit) };
                         if !obstacle_cells.add(&mut label_obstacles, o, limit) {
-                            left_out = true;
+                            left_out += 1;
                         }
                     }
                 }
-                if left_out {
-                    approximations::obstacles_left_out(&layer.name);
+                if left_out > 0 {
+                    approximations::obstacles_left_out(&layer.name, left_out);
                 }
             }
             // Each label class labels every feature its clause takes, as in ArcGIS Pro (#732), when
@@ -7645,18 +7662,20 @@ fn render_frame(
         // merged with the other bands' by the point of the view, within what the frame may hold.
         let held = out.obstacles.len() + label_obstacles.len();
         let limit = if held < obstacle_check_from() { usize::MAX } else { *obstacle_room.get_or_insert_with(obstacle_limit) };
-        let mut left_out = std::collections::BTreeSet::new();
+        let mut left_out = std::collections::BTreeMap::<u32, usize>::new();
         for o in std::mem::take(&mut label_obstacles) {
             let Some((x, y)) = at(o.x, o.y) else { continue };
             let o = Obstacle { x, y, r: shown_reach(&at, (o.x, o.y), o.r), ..o };
             let layer = o.owner.0;
             if !out.merges.entry(layer).or_default().add(&mut out.obstacles, o, limit) {
-                left_out.insert(layer);
+                *left_out.entry(layer).or_insert(0) += 1;
             }
         }
         // Said as a flat frame says it: this merge crosses the bands, which each only see their own.
-        for layer in map.layers.iter().filter(|l| left_out.contains(&l.id)) {
-            approximations::obstacles_left_out(&layer.name);
+        for layer in map.layers.iter() {
+            if let Some(n) = left_out.get(&layer.id) {
+                approximations::obstacles_left_out(&layer.name, *n);
+            }
         }
         label_candidates = Vec::new();
         label_obstacles = Vec::new();

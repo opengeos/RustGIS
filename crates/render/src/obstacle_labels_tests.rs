@@ -275,7 +275,7 @@ fn gathered(m: &mut Map, band: &View, shown: View) -> Gathered {
     render_frame(m, band, false, Backend::Cpu, Labels::Tilted(&shown, &mut out), false, &mut None, &Env::default()).unwrap();
     // The markers standing up are the view's own, as a tilted view hands them over.
     let markers = upright_markers_with(m, &shown, 0.0, &Env::default());
-    out.raised = upright_obstacles(m, &shown, &markers);
+    out.raised = upright_obstacles(m, &shown, &markers, out.obstacles.len());
     out
 }
 
@@ -700,9 +700,7 @@ fn obstacles_past_the_limit_are_left_out_and_said() {
     let said = approximations::take();
     OBSTACLE_LIMIT.with(|l| l.set(None));
     assert_eq!(made, 3);
-    // Said once, with no count: a streamed layer's chunks and a tilted view's bands each leave some
-    // out, and a notice keeps only its first text.
-    assert!(said.iter().any(|t| t.starts_with("hospitals: some points in view aren't kept off by labels")), "{said:?}");
+    assert!(said.iter().any(|t| t.starts_with("hospitals: 7 points in view aren't kept off by labels")), "{said:?}");
 }
 
 /// A layer's points far from the view aren't projected: its rows are skipped by their extent,
@@ -857,5 +855,43 @@ fn bands_that_pass_the_limit_together_say_what_they_left_out() {
     let said = approximations::take();
     OBSTACLE_LIMIT.with(|l| l.set(None));
     assert!(out.obstacles.len() <= one + 2, "{}", out.obstacles.len());
-    assert!(said.iter().any(|t| t.starts_with("clinics: some points in view aren't kept off by labels")), "{said:?}");
+    let lost = format!("clinics: {} points in view aren't kept off by labels", one - 2);
+    assert!(said.iter().any(|t| t.starts_with(&lost)), "{lost}: {said:?}");
+}
+
+/// What a layer's chunks, or a tilted view's bands, each leave out is said as one total.
+#[test]
+fn what_is_left_out_is_said_as_one_total() {
+    approximations::take();
+    approximations::obstacles_left_out("hospitals", 3);
+    approximations::obstacles_left_out("hospitals", 4);
+    approximations::obstacles_left_out("clinics", 1);
+    let said = approximations::take();
+    assert!(said.iter().any(|t| t.starts_with("hospitals: 7 points in view")), "{said:?}");
+    assert!(said.iter().any(|t| t.starts_with("clinics: 1 points in view")), "{said:?}");
+    assert!(approximations::take().is_empty(), "said once, then forgotten");
+}
+
+/// The markers standing up in a tilted view are held to the frame's limit as the ground ones are,
+/// and say what they leave out; none while labels are paused.
+#[test]
+fn standing_markers_share_the_frames_limit_and_are_none_when_paused() {
+    let shown = tilted();
+    let v = view();
+    let mut m = Map::new("Map");
+    let places: Vec<_> = (0..10).map(|i| (at(&v, (100.0 + 40.0 * i as f32, 300.0)), None)).collect();
+    let id = points(&mut m, "hospitals", &places);
+    m.layer_mut(id).unwrap().labels.obstacle_weight = 5;
+    let markers = upright_markers_with(&mut m, &shown, 0.0, &Env::default());
+    let all = upright_obstacles(&m, &shown, &markers, 0);
+    assert!(all.len() >= 5, "{}", all.len());
+    OBSTACLE_LIMIT.with(|l| l.set(Some(all.len() + 2)));
+    approximations::take();
+    let rest = upright_obstacles(&m, &shown, &markers, all.len());
+    let said = approximations::take();
+    OBSTACLE_LIMIT.with(|l| l.set(None));
+    assert!(rest.len() <= 2, "{}", rest.len());
+    assert!(said.iter().any(|t| t.starts_with("hospitals: ") && t.contains("points in view")), "{said:?}");
+    m.label_display.paused = true;
+    assert!(upright_obstacles(&m, &shown, &markers, 0).is_empty());
 }
