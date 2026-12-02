@@ -1167,8 +1167,9 @@ pub fn resume(app: &mut RustGisApp, never: bool, ctx: &egui::Context) {
     }
 }
 
-/// The steps after which the provider's runs pause, as a settings form changes it; `None` for
-/// never.
+/// The steps after which the provider's runs pause, as the user changes it in a settings form;
+/// `None` for never. Called on an edit, not each time the form is drawn: a choice that matches the
+/// default by billing becomes the default.
 pub fn pause_choice(cfg: &mut Config, after: Option<u32>) {
     // The default chosen again stays the default, which follows the provider's billing.
     if after == cfg.metered().then_some(provider::METERED_STEPS) {

@@ -291,8 +291,11 @@ fn pause_row(ui: &mut Ui, cfg: &mut Config) {
         );
         let mut steps = after.unwrap_or(provider::METERED_STEPS);
         let label = ui.checkbox(&mut on, tl!("Pause long runs, after this many steps:")).on_hover_text(hint);
-        ui.add_enabled(on, egui::DragValue::new(&mut steps).range(1..=provider::MAX_PAUSE)).labelled_by(label.id);
-        assistant::pause_choice(cfg, on.then_some(steps));
+        let number = ui.add_enabled(on, egui::DragValue::new(&mut steps).range(1..=provider::MAX_PAUSE)).labelled_by(label.id);
+        // Only an edit changes the choice: drawing it leaves one made explicitly as it is.
+        if label.changed() || number.changed() {
+            assistant::pause_choice(cfg, on.then_some(steps));
+        }
         if cfg.pause != provider::Pause::ByBilling && ui.small_button(tl!("Default")).on_hover_text(hint).clicked() {
             cfg.pause = provider::Pause::ByBilling;
         }
@@ -1360,6 +1363,30 @@ pub(crate) mod tests {
             },
             app,
         )
+    }
+
+    /// A pause chosen in so many words stays chosen while the settings are drawn, even when it is
+    /// the default's number: it doesn't turn back into the default.
+    #[test]
+    fn an_explicit_pause_survives_the_settings_being_drawn() {
+        let mut app = plan_app();
+        let cfg = Config {
+            model: "m".into(),
+            base_url: "https://llm.example/v1".into(),
+            pause: provider::Pause::After(provider::METERED_STEPS),
+            ..Config::from_env("custom")
+        };
+        app.assistant.agent = Some(Agent::new(cfg, &app.session));
+        let mut h = egui_kittest::Harness::builder().with_size(vec2(1400.0, 860.0)).build_ui_state(
+            |ui, app: &mut RustGisApp| {
+                let ctx = ui.ctx().clone();
+                app.logic(&ctx);
+                app.ui(ui);
+            },
+            app,
+        );
+        h.run_steps(4);
+        assert_eq!(h.state().assistant.config().map(|c| c.pause), Some(provider::Pause::After(provider::METERED_STEPS)));
     }
 
     /// The actual Remember checkbox goes through the deferred save path and deletes the stored key.

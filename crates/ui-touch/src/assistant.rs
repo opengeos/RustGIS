@@ -686,13 +686,14 @@ fn settings_form(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens, state: &mut Chat
         steps.dedup();
         let mut list = vec![("off".to_string(), tl!("Never").to_string())];
         list.extend(steps.iter().map(|n| (n.to_string(), n.to_string())));
-        let mut chosen = after.map_or("off".to_string(), |n| n.to_string());
+        let shown = after.map_or("off".to_string(), |n| n.to_string());
+        let mut chosen = shown.clone();
         super::chips(ui, t, "touch_assistant_pause", &list, &mut chosen);
         // A tap on the one chosen gives an empty value: the default, which follows the
         // provider's billing.
         if chosen.is_empty() {
             cfg.pause = provider::Pause::ByBilling;
-        } else {
+        } else if chosen != shown {
             assistant::pause_choice(&mut cfg, chosen.parse().ok());
         }
         if let Some(why) = cfg.missing() {
