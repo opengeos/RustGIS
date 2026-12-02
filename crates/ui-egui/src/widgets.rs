@@ -585,10 +585,8 @@ fn big_split_menu_with(
     if primary.clicked() {
         let _ = app.run_by_user(id, params);
     }
-    egui::Popup::menu(&arrow).close_behavior(close).show(|ui| {
-        ui.set_min_width(MENU_MIN_W);
-        menu(ui, app);
-    });
+    let below = arrow.rect.bottom();
+    egui::Popup::menu(&arrow).close_behavior(close).show(|ui| menu_body(ui, below, |ui| menu(ui, app)));
     (primary, arrow)
 }
 
@@ -660,20 +658,18 @@ fn small_button(
 /// A large button that opens a menu.
 pub fn big_menu(ui: &mut Ui, app: &mut RustGisApp, icon: &str, label: &str, desc: &str, menu: impl FnOnce(&mut Ui, &mut RustGisApp)) {
     let resp = big(ui, app, icon, label, desc, "ui.menu", Value::Null, false, true);
-    egui::Popup::menu(&resp).show(|ui| {
-        ui.set_min_width(MENU_MIN_W);
-        menu(ui, app);
-    });
+    let below = resp.rect.bottom();
+    egui::Popup::menu(&resp).show(|ui| menu_body(ui, below, |ui| menu(ui, app)));
 }
 
 /// A large button that opens a menu with editable controls (text boxes, checkboxes, sliders).
 /// Clicks inside keep it open; action buttons close it themselves (`ui.close()`).
 pub fn big_form_menu(ui: &mut Ui, app: &mut RustGisApp, icon: &str, label: &str, desc: &str, menu: impl FnOnce(&mut Ui, &mut RustGisApp)) {
     let resp = big(ui, app, icon, label, desc, "ui.menu", Value::Null, false, true);
-    egui::Popup::menu(&resp).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside).show(|ui| {
-        ui.set_min_width(MENU_MIN_W);
-        menu(ui, app);
-    });
+    let below = resp.rect.bottom();
+    egui::Popup::menu(&resp)
+        .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+        .show(|ui| menu_body(ui, below, |ui| menu(ui, app)));
 }
 
 /// A small button that opens a menu.
@@ -718,10 +714,29 @@ fn small_menu_with(
     let on_list = crate::completion::pressed_over_menu(ui.ctx());
     let close =
         if on_list && close == egui::PopupCloseBehavior::CloseOnClickOutside { egui::PopupCloseBehavior::IgnoreClicks } else { close };
-    egui::Popup::menu(&resp).close_behavior(close).show(|ui| {
-        ui.set_min_width(MENU_MIN_W);
-        menu(ui, app);
-    });
+    let below = resp.rect.bottom();
+    egui::Popup::menu(&resp).close_behavior(close).show(|ui| menu_body(ui, below, |ui| menu(ui, app)));
+}
+
+/// A ribbon menu's body, opened from a button whose bottom is at `below`: where it was taller than
+/// the window has room for under the button, it scrolls, so it opens there with its last rows in
+/// reach in a short window or a long language. A menu that fits is laid out as it always was.
+fn menu_body<R>(ui: &mut Ui, below: f32, add: impl FnOnce(&mut Ui) -> R) -> R {
+    ui.set_min_width(MENU_MIN_W);
+    // Less the menu's frame, above and below, and a gap from the window's edge.
+    let room = (ui.ctx().content_rect().bottom() - below - 24.0).max(120.0);
+    // Its height last frame, kept by the menu's own id.
+    let tall = ui.scope_id().with("menu_body_height");
+    if ui.data(|d| d.get_temp::<f32>(tall)).is_some_and(|h| h > room) {
+        let scroll = egui::ScrollArea::vertical().max_height(room).show(ui, add);
+        ui.data_mut(|d| d.insert_temp(tall, scroll.content_size.y));
+        return scroll.inner;
+    }
+    let top = ui.cursor().min.y;
+    let inner = add(ui);
+    let height = ui.min_rect().max.y - top;
+    ui.data_mut(|d| d.insert_temp(tall, height));
+    inner
 }
 
 /// A frameless button as a row of a menu or list. Such a button paints nothing behind its text,
