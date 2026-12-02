@@ -669,9 +669,11 @@ fn a_labels_layer_statistic_is_measured_as_the_figure_it_draws() {
 #[test]
 fn a_cut_label_never_ends_in_half_a_token() {
     // Every cut of this label that the panel's width allows could land inside a "{center}".
-    for label in ["{center} {center} {center}", "ab{center}cd{center}{center}", "{count:Countries}{center}{center}"] {
+    for label in ["{center} {center} {center}", "ab{center}cd{center}{center}", "{count:Countries}{center}{center}", "a} {center} {center}"]
+    {
         let (s, _) = sheet(json!({"panels": [{"extent": PANELS[0], "label": label}, PANELS[1], PANELS[2]]}));
         let text = text_of(&s, "Panel 1 Number");
-        assert_eq!(text.matches('{').count(), text.matches('}').count(), "{label}: {text}");
+        // No `{` is left open: the last brace of the displayed text isn't an opening one.
+        assert!(text.rfind('{') <= text.rfind('}'), "{label}: {text}");
     }
 }

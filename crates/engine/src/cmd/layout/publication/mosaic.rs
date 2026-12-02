@@ -269,7 +269,7 @@ fn fit_label(text: &str, room: f64, pt: f64, pad: f64, drawn: &dyn Fn(&str) -> S
     let chars: Vec<char> = text.chars().collect();
     (1..chars.len()).rev().find_map(|n| {
         let kept: String = chars[..n].iter().collect();
-        if kept.matches('{').count() > kept.matches('}').count() {
+        if kept.rfind('{') > kept.rfind('}') {
             return None;
         }
         let cut = format!("{}…", kept.trim_end());
