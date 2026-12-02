@@ -772,13 +772,22 @@ fn samples_in_chunk<R: Read + Seek>(dec: &mut Decoder<R>) -> usize {
 /// each start on a byte, as the decoder gives them: each in a byte of its own. Others are as they
 /// are. A FillOrder of 2 (the first sample in a byte's lowest bits) is read as such.
 fn unpack_bits<R: Read + Seek>(dec: &mut Decoder<R>, buf: DecodingResult, row: usize) -> Result<DecodingResult> {
-    let bits = usize::from(bits(dec));
+    // A missing BitsPerSample is 1, the TIFF default.
+    let bits = dec.find_tag_unsigned_vec::<u16>(Tag::BitsPerSample).ok().flatten().and_then(|v| v.into_iter().max()).unwrap_or(1);
+    let bits = usize::from(bits);
     let DecodingResult::U8(packed) = buf else { return Ok(buf) };
-    if !matches!(bits, 1 | 2 | 4) || row == 0 {
+    if !matches!(bits, 1 | 2 | 4) {
         return Ok(DecodingResult::U8(packed));
     }
+    if dec.find_tag_unsigned::<u16>(Tag::SampleFormat).ok().flatten() == Some(2) {
+        return Err(err(format!("signed samples of {bits} bits aren't supported")));
+    }
+    // Packed samples taken a byte each would be wrong values, not some.
+    if row == 0 {
+        return Err(err("a strip or tile's width can't be read"));
+    }
     let lsb_first = dec.find_tag_unsigned::<u16>(Tag::FillOrder).ok().flatten() == Some(2);
-    let row_bytes = (row * bits).div_ceil(8);
+    let row_bytes = row.checked_mul(bits).map(|b| b.div_ceil(8)).ok_or_else(|| err("a strip or tile is too large to read"))?;
     let rows = packed.len() / row_bytes;
     let n = rows.checked_mul(row).filter(|n| *n <= decoding_limit()).ok_or_else(|| err("a strip or tile is too large to read"))?;
     let mut out = Vec::new();
@@ -5200,6 +5209,18 @@ mod tests {
                     assert_eq!(r.value(0, i64::from(x / k), i64::from(y / k)), Some(f32::from(pixel(x, y))), "{bits} bits, every {k}");
                 }
             }
+            // A sparse file opens, its missing strip read as an 8-bit file's is.
+            let mut holes = packed_tiff(37, 21, bits, (5, None), false, false, pixel);
+            let at32 = |b: &[u8], at: usize| u32::from_le_bytes(b[at..at + 4].try_into().unwrap()) as usize;
+            let ifd = at32(&holes, 4);
+            for e in (0..u16::from_le_bytes([holes[ifd], holes[ifd + 1]]) as usize).map(|i| ifd + 2 + 12 * i) {
+                if [273u16, 279].contains(&u16::from_le_bytes([holes[e], holes[e + 1]])) {
+                    let table = at32(&holes, e + 8);
+                    holes[table + 4..table + 8].fill(0);
+                }
+            }
+            let r = read(std::io::Cursor::new(&holes), "holes").unwrap();
+            assert_eq!((r.value(0, 3, 2), r.value(0, 3, 6)), (Some(f32::from(pixel(3, 2))), None), "{bits} bits, sparse");
             // A tile at a time, as a file read in place is.
             let tiled = packed_tiff(37, 21, bits, (1, Some(16)), false, false, pixel);
             let mut dec = Decoder::new(reader(std::io::Cursor::new(&tiled)).unwrap()).unwrap();

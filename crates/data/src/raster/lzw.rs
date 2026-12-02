@@ -90,9 +90,14 @@ pub(crate) fn chunk<R: Read + Seek>(dec: &mut Decoder<R>, index: u32) -> Result<
         if predictor != 1 {
             return Err(err(format!("predictor {predictor} isn't supported for {bps}-bit samples")));
         }
+        if format == 2 {
+            return Err(err(format!("signed samples of {bps} bits aren't supported")));
+        }
         let lsb_first = tag(dec, Tag::FillOrder) == Some(2);
         let (bits, mask) = (usize::from(bps), (1u8 << bps) - 1);
-        let mut out = Vec::with_capacity(dw * dh * samples);
+        let n = dw.checked_mul(dh).and_then(|n| n.checked_mul(samples)).filter(|n| *n <= MAX_CHUNK_BYTES);
+        let mut out = Vec::new();
+        out.try_reserve_exact(n.ok_or_else(|| err("a chunk is too large"))?).map_err(|_| err("a chunk is too large"))?;
         for row in decoded.chunks(row_bytes).take(dh) {
             for i in 0..dw * samples {
                 let at = i * bits;
