@@ -1922,7 +1922,12 @@ pub(crate) mod shared_files {
 
     pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<Layer>, D::Error> {
         let mut layers = Vec::<Layer>::deserialize(d)?;
-        let files: HashMap<u32, Arc<Vec<u8>>> = layers.iter().filter_map(|l| Some((l.id, l.raster.as_ref()?.embedded.clone()?))).collect();
+        // The first layer of an id with a file, as written: a later one of the same id (a hand edit)
+        // doesn't take its place.
+        let mut files: HashMap<u32, Arc<Vec<u8>>> = HashMap::new();
+        for (id, file) in layers.iter().filter_map(|l| Some((l.id, l.raster.as_ref()?.embedded.as_ref()?))) {
+            files.entry(id).or_insert_with(|| file.clone());
+        }
         for r in layers.iter_mut().filter_map(|l| l.raster.as_mut()) {
             // One naming a layer without a file (a hand edit) is left without data, as a corrupt
             // embedded file is.
@@ -3490,6 +3495,23 @@ mod tests {
         let gt = GeoTransform { origin_x: 0.0, origin_y: 4.0, pixel_width: 1.0, pixel_height: -1.0 };
         let data: Vec<f32> = (0..16).map(|i| (i % 4 + i / 4) as f32).collect();
         Raster::new("dem", 4, 4, vec![data], gt, Crs::LonLat, None, ColorHint::Gray, "Float32").unwrap()
+    }
+
+    /// A layer sharing an earlier one's file gets that file back when read, though another layer
+    /// after it has the same id (a project edited by hand or corrupted): the first's, as written.
+    #[test]
+    fn a_shared_file_is_read_back_from_the_first_layer_of_its_id() {
+        #[derive(Serialize, Deserialize)]
+        struct Saved {
+            #[serde(with = "shared_files")]
+            layers: Vec<crate::Layer>,
+        }
+        let (a, b) = (Arc::new(b"first".to_vec()), Arc::new(b"second".to_vec()));
+        let layer = |id, file: &Arc<Vec<u8>>| crate::Layer::new_raster(id, "pdf", RasterLayer::from_shared(dem(), "a.pdf", file.clone()));
+        let text = serde_json::to_string(&Saved { layers: vec![layer(1, &a), layer(1, &b), layer(2, &a)] }).unwrap();
+        let read: Saved = serde_json::from_str(&text).unwrap();
+        let files: Vec<&[u8]> = read.layers.iter().map(|l| l.raster.as_ref().unwrap().embedded.as_ref().unwrap().as_slice()).collect();
+        assert_eq!(files, [b"first".as_slice(), b"second", b"first"]);
     }
 
     /// What reading the pixels lost is said once; a look applied after that (bands the file
