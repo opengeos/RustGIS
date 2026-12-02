@@ -6216,6 +6216,10 @@ fn download_parts(
 /// Adds a FlatGeobuf or GeoParquet by its address as a layer read in place: a view's features at
 /// a time, by range. The project keeps the address.
 fn add_remote(s: &mut Session, p: &Value, url: &str, src: Box<dyn rustgis_data::source::FeatureSource>) -> CmdResult {
+    // A layer read in place reads all its columns: "fields" is for a Parquet table (#3539).
+    if fields_given(p).is_some() {
+        return Err(format!("{}: {ONLY_PARQUET_TABLES}", crate::sources::address_in_message(url)));
+    }
     let info = src.info().clone();
     let name = ps(p, "name").map(str::trim).filter(|n| !n.is_empty()).map(str::to_string).unwrap_or_else(|| info.name.clone());
     let empty_before = super::map_is_empty(s);
