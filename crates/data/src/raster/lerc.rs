@@ -145,12 +145,13 @@ pub(crate) fn chunk<R: Read + Seek>(dec: &mut Decoder<R>, index: u32, table: &mu
     let (offset, count) = table.get(dec, tiled, index)?;
     if count == 0 {
         // A chunk with no bytes (a sparse file's): its no-data value, or 0 where it has none, as
-        // GDAL writes and reads one.
+        // GDAL writes and reads one. With one, every sample is marked no data too: a value the
+        // samples' type can't hold (NaN in bytes) would be read as one.
         let mut out = empty(format, bps, n)?;
         for _ in 0..n {
             push(&mut out, None, nodata.unwrap_or(0.0));
         }
-        return Ok(Chunk { samples: out, gaps: None });
+        return Ok(Chunk { samples: out, gaps: nodata.map(|_| vec![true; n]) });
     }
     let count = usize::try_from(count).ok().filter(|n| *n <= MAX_CHUNK_BYTES).ok_or_else(|| err("a chunk is too large"))?;
     // Read as far as the file goes, not allocated from the claim.
