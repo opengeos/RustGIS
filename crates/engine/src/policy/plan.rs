@@ -77,8 +77,8 @@ pub struct Review {
     pub explanation: (&'static str, Vec<(&'static str, String)>),
     /// Script line numbers and command ids needing review, for translated reason prefixes.
     pub lines: Vec<(usize, String)>,
-    /// The SQL shown has secrets taken out (a key, a `CREATE SECRET`'s options), which the query
-    /// still runs with: a card shows it, so the text isn't taken for all of it.
+    /// What is shown has secrets taken out (a key, a password, a `CREATE SECRET`'s options), which
+    /// the request still runs with: a card says so, so the text isn't taken for all of it.
     pub sql_hidden: bool,
 }
 pub(super) const MAX_NODES: usize = 1_000;
@@ -1398,7 +1398,9 @@ impl Plan {
             };
             (active.as_ref().map(name), selection.iter().map(name).collect())
         });
-        let what = format!("{} {}", self.root.id(), shown_params(&self.root)?.0);
+        let (shown_root, root_hidden) = shown_params(&self.root)?;
+        sql_hidden |= root_hidden;
+        let what = format!("{} {}", self.root.id(), shown_root);
         /// Finds the strongest reason across all frozen steps, including nested tools.
         fn all_effects(n: &Node) -> Effects {
             n.children.iter().fold(n.effects, |e, c| e.union(all_effects(c)))
@@ -1527,17 +1529,30 @@ pub(super) fn tool_effect_node(name: &str, params: &Value) -> Result<Effects, St
     Ok(e)
 }
 
-/// A node's parameters as a review shows them, and whether a query among them had secrets taken
-/// out. A query is shown with what the SQL secret remover takes out too (a `SET … TO` key), and
-/// said to be when the text shown differs from it in more than layout.
+/// A node's parameters as a review shows them, and whether anything was taken out of them for
+/// showing (a key, a password, a credential in an address or a query). A query is shown with what
+/// the SQL secret remover takes out too (a `SET … TO` key). Laying JSON in the text out again
+/// isn't taking anything out.
 fn shown_params(n: &Node) -> Result<(Value, bool), String> {
-    let query = matches!(n.id(), "sql.query" | "layer.addSql").then(|| n.params.get("sql").and_then(Value::as_str)).flatten();
-    let Some(raw) = query else { return Ok((crate::project_log::review_params(&n.params)?, false)) };
     let mut params = n.params.clone();
-    params["sql"] = Value::String(crate::roles::sql_secrets_removed(raw));
+    if matches!(n.id(), "sql.query" | "layer.addSql")
+        && let Some(raw) = n.params.get("sql").and_then(Value::as_str)
+    {
+        params["sql"] = Value::String(crate::roles::sql_secrets_removed(raw));
+    }
     let reviewed = crate::project_log::review_params(&params)?;
-    let hidden = reviewed.get("sql").and_then(Value::as_str) != Some(laid_out(raw).as_str());
+    let hidden = reviewed != laid_out_value(&n.params);
     Ok((reviewed, hidden))
+}
+
+/// [`laid_out`] for each text in `v`.
+fn laid_out_value(v: &Value) -> Value {
+    match v {
+        Value::String(t) => Value::String(laid_out(t)),
+        Value::Array(a) => Value::Array(a.iter().map(laid_out_value).collect()),
+        Value::Object(o) => Value::Object(o.iter().map(|(k, v)| (k.clone(), laid_out_value(v))).collect()),
+        other => other.clone(),
+    }
 }
 
 /// `text` with the JSON in it laid out as a review shows it, nothing taken out: what a review's

@@ -1213,6 +1213,7 @@ pub fn new_conversation(app: &mut RustGisApp) {
     if let Some(a) = app.assistant.agent.as_mut() {
         a.clear();
     }
+    app.assistant.always = false;
     app.assistant.hold();
     drop_request(&mut app.assistant);
     end_threads(app);

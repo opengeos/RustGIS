@@ -1012,6 +1012,15 @@ fn an_sql_approval_says_when_its_text_has_secrets_taken_out() {
     assert_eq!(hidden("SET s3_secret_access_key TO 'hunter2-secret'"), Some(true));
     assert_eq!(hidden("CREATE SECRET s (TYPE s3, KEY_ID 'a', SECRET 'b')"), Some(true));
     assert_eq!(hidden("SELECT name FROM 'cities.parquet' WHERE name = ''"), Some(false));
+    // A secret in a script's query is said too.
+    {
+        let mut a = Agent::new(cfg("openai"), &s);
+        a.ask("script", &s);
+        let script = "sql.query {\"sql\": \"CREATE SECRET s (TYPE s3, KEY_ID 'a', SECRET 'hunter2-secret')\"}";
+        assert_eq!(a.receive(a.generation(), ok(call("r", "run", json!({"script": script}))), &mut s), Step::Confirm);
+        let review = a.pending_review().unwrap();
+        assert!(review.sql_hidden && !review.what.contains("hunter2") && !review.steps.join(" ").contains("hunter2"));
+    }
     // Text laid out again for showing isn't a secret taken out.
     assert_eq!(hidden("SELECT json_extract('{\"a\": 1}', '$.a')"), Some(false));
     assert_eq!(hidden("SELECT json_extract('{\"password\": \"hunter2-secret\"}', '$.password')"), Some(true));

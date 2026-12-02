@@ -58,8 +58,8 @@ pub(crate) fn show(ui: &mut Ui, registry: &Registry, review: &Review) {
         }
         // Secrets are left out of what is shown (a CREATE SECRET's options, a key): said, so the
         // text isn't taken for the whole query.
-        if !queries.is_empty() && review.sql_hidden {
-            ui.label(RichText::new(tl!("Secret values in this query are hidden here, but the query runs with them.")).small().italics());
+        if review.sql_hidden {
+            ui.label(RichText::new(tl!("Secret values are hidden here, but the request runs with them.")).small().italics());
         }
         for detail in &review.details {
             let name = operation(registry, &detail.operation);
