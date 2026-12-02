@@ -250,6 +250,7 @@ pub(in crate::cmd::layout) fn publication(s: &mut Session, p: &Value) -> CmdResu
             .filter_map(|t| t.as_deref())
             .chain(sources.iter().chain(&reference).chain(&headings).map(String::as_str))
             .chain(headlines.iter().flat_map(|(value, label)| [Some(value), label.as_ref()]).flatten().map(String::as_str))
+            .chain(panels.iter().filter_map(|panel| panel.label.as_deref()))
             .collect();
         crate::render::layout::statistic_figures(s.map(), comma, &texts)
     };
@@ -1106,7 +1107,7 @@ pub(in crate::cmd::layout) fn publication(s: &mut Session, p: &Value) -> CmdResu
     let mut panel_views = Vec::with_capacity(panels.len());
     let mut too_small = Vec::new();
     for (i, (panel, &(.., w, h))) in panels.iter().zip(&cells).enumerate() {
-        let (center, fitted) = fit_frame(s.map(), &panel.extent, None, false, (w, h))
+        let (panel_center, fitted) = fit_frame(s.map(), &panel.extent, None, false, (w, h))
             .ok_or_else(|| format!("panels[{i}] can't be drawn on the map's projection"))?;
         // A scale given is kept, and said where it shows less than the panel's extent: nothing is
         // cut without a word (#3579).
@@ -1118,7 +1119,7 @@ pub(in crate::cmd::layout) fn publication(s: &mut Session, p: &Value) -> CmdResu
                 too_small.push(format!("panels[{i}] at 1:{scale} (1:{fitted:.0} does)"));
             }
         }
-        panel_views.push((center, panel.scale.unwrap_or(fitted)));
+        panel_views.push((panel_center, panel.scale.unwrap_or(fitted)));
     }
     warnings.extend(panels_warning(
         &too_small,

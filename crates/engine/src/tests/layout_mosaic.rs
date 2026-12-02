@@ -656,3 +656,12 @@ fn a_labels_tokens_are_measured_as_they_draw() {
     assert_eq!(text_of(&s, "Panel 1 Number"), "1 · {center}");
     assert!(!warnings(&r).iter().any(|w| w.contains("panels[0]")), "{r}");
 }
+
+#[test]
+fn a_labels_layer_statistic_is_measured_as_the_figure_it_draws() {
+    // Three statistics are fifty-odd characters as typed and a few digits each as drawn.
+    let label = "{count:Countries} {count:Countries} {count:Countries}";
+    let (s, r) = sheet(json!({"panels": [{"extent": PANELS[0], "label": label}, PANELS[1], PANELS[2]]}));
+    assert_eq!(text_of(&s, "Panel 1 Number"), format!("1 · {label}"));
+    assert!(!warnings(&r).iter().any(|w| w.contains("panels[0]")), "{r}");
+}
