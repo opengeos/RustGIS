@@ -1178,6 +1178,7 @@ pub fn stop(app: &mut RustGisApp) {
     if let Some(a) = app.assistant.agent.as_mut() {
         a.stop();
     }
+    app.assistant.always = false;
     drop_request(&mut app.assistant);
     app.assistant.hold();
 }

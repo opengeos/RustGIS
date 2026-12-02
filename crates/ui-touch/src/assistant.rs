@@ -323,7 +323,7 @@ fn heading(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens, state: &mut Chat, set_
                 state.settings = !settings;
             }
         }
-        if has_chat && !settings && icon_button(ui, t, "delete", tl!("New conversation")) {
+        if has_chat && !settings && icon_button(ui, t, "new", tl!("New conversation")) {
             assistant::new_conversation(app);
         }
     });

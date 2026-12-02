@@ -454,7 +454,6 @@ fn local_agents_setting(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
         tl!("No agents that speak ACP (Claude Code, Codex, Gemini CLI, GitHub Copilot CLI, Cursor, OpenCode, goose) were found on this computer.").to_string()
     } else {
         let names: Vec<&str> = found.iter().map(|(spec, _)| spec.label).collect();
-        // "It asks you" isn't said beside the switch that turns asking off, when that is on.
         let names = names.join(", ");
         let names = [("names", names.as_str())];
         // "It asks you" isn't said beside the switch that turns asking off, when that is on.
@@ -1345,6 +1344,25 @@ pub(crate) mod tests {
             },
             app,
         )
+    }
+
+    /// Steps in words: the command's name and its layer, what a search was for, a subagent's
+    /// mark, and the call itself where its parameters were cut.
+    #[test]
+    fn steps_are_said_in_words() {
+        let app = RustGisApp::with_sample();
+        let said = |name: &str, summary: &str| assistant::plain_call(&app, name, summary);
+        assert_eq!(said("run_command", r#"layer.visibility {"layer":"Rivers","visible":false}"#), "Visibility · Rivers");
+        assert_eq!(said("run_command", "map.zoomIn {}"), "Fixed Zoom In");
+        assert_eq!(said("run_command", "no.such {}"), "no.such");
+        assert_eq!(said("read_features", r#"read_features {"layer":"Countries","limit":5}"#), "Read features of Countries");
+        assert_eq!(said("read_features", r#"read_features {"table":"Stats"}"#), "Read features of Stats");
+        assert_eq!(said("search_tools", r#"search_tools {"query":"buffer"}"#), "Looked for a tool: buffer");
+        assert_eq!(said("describe_tool", r#"describe_tool {"tool":"clip"}"#), "Read about a tool: clip");
+        assert_eq!(said("run_tool", r#"gp.run {"params":{},"tool":"buffer"}"#), "Ran the tool buffer");
+        assert_eq!(said("list_layers", "↳ list_layers {}"), "↳ Looked at the layers");
+        // Parameters cut short by the summary leave the name alone.
+        assert_eq!(said("read_features", r#"read_features {"layer":"Count…"#), "Read features");
     }
 
     /// An approval to remember is one action's: the box starts unticked for the next one. A query's
