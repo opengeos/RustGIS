@@ -99,7 +99,6 @@ fn what_needs_nothing_requires_nothing() {
 /// the process, and nothing catches it.
 #[test]
 fn the_deepest_chain_of_opened_projects_fits_a_small_stack() {
-    use base64::Engine;
     let (_, innermost, _) = fixtures().into_iter().find(|(n, _, _)| n == "layout_extent_indicators.rgis").unwrap();
     let mut text = innermost;
     for _ in 0..33 {
