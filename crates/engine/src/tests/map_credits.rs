@@ -150,11 +150,12 @@ fn the_notice_says_how_far_the_credit_overruns() {
     assert!((i64::from(narrow) - i64::from(wide) - 50).abs() <= 1, "{narrow} and {wide}");
 }
 
-/// A credit with line breaks is drawn as one line: tile sources collapse every run of white space
-/// to one space (`plain_text`), so its width is that of the whole credit, and the notice says so
-/// when that whole doesn't fit (#3581).
+/// A tile source's credit with line breaks is drawn as one line: tile sources collapse every run of
+/// white space to one space (`plain_text`), so its width is that of the whole credit, and the notice
+/// says so when that whole doesn't fit. (One typed on a layer keeps its breaks: see the render
+/// test `a_credit_with_line_breaks_is_as_wide_as_its_widest_line`.)
 #[test]
-fn a_credit_with_line_breaks_is_one_line() {
+fn a_tile_sources_credit_with_line_breaks_is_one_line() {
     let line = "© A provider whose credit has lines";
     let dir = Dir::new("map-lines");
     let mut s = credited_with(&dir, &[line; 8].join("\n"));

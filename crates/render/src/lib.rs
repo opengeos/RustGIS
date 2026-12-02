@@ -10114,14 +10114,15 @@ pub(crate) const ATTRIBUTION_SIZE: f32 = 9.0;
 /// How far in from the right edge they end, in points.
 pub(crate) const ATTRIBUTION_MARGIN: f32 = 4.0;
 
-/// The tile layers' credits as [`draw_attribution`] writes them, and their whole width in points;
-/// none when there are none.
+/// The tile layers' credits as [`draw_attribution`] writes them, and their width in points: that of
+/// the widest of their lines, as `text::draw` lays them out (a credit typed with line breaks is not
+/// one long run); none when there are none.
 pub(crate) fn attribution_text(attribution: &[String]) -> Option<(String, f32)> {
     if attribution.is_empty() {
         return None;
     }
     let text = attribution.join(" | ");
-    let tw = text::measure(&text, ATTRIBUTION_SIZE, false);
+    let tw = text::lines(&text).map(|line| text::measure(line, ATTRIBUTION_SIZE, false)).fold(0.0, f32::max);
     Some((text, tw))
 }
 

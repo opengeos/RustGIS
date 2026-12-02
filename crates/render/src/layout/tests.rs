@@ -6585,6 +6585,16 @@ fn a_credit_is_cut_off_only_when_wider_than_the_canvas() {
     assert!(crate::credit_cut_off(100.0, 100.5));
 }
 
+/// A credit with line breaks is as wide as its widest line, as `text::draw` lays it out (a layer
+/// added with `tiles.add` keeps its credit as typed), not as one long run (#3581).
+#[test]
+fn a_credit_with_line_breaks_is_as_wide_as_its_widest_line() {
+    let wide = "a much longer first line of a credit";
+    let width = |t: &str| crate::attribution_text(&[t.to_string()]).unwrap().1;
+    assert!((width(&format!("{wide}\nshort")) - width(wide)).abs() < 1e-3);
+    assert!(width(&format!("{wide}\n{wide}")) < width(&format!("{wide} {wide}")));
+}
+
 /// `cut_credits` lists each frame once, in the order first drawn; a call inside another lists
 /// nothing and leaves its frames to the outer one; nothing is kept outside one.
 #[test]
