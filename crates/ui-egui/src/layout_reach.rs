@@ -408,7 +408,8 @@ fn problems(h: &mut Harness, surface: &str, bare: &Bare) -> Vec<String> {
             if now.cut().max_elem() > SLACK {
                 found.push(format!("{at}: cut off {}{more}", c.name()));
             }
-            for o in on.iter().filter(|o| whole_window || !unmoved(bare, o)) {
+            // Against the window's unmoved controls too: what is scrolled to is the surface's.
+            for o in &on {
                 note(&now, o);
             }
         }
@@ -853,6 +854,26 @@ fn problems_are_seen() {
     h.state_mut().ui.backstage = true;
     h.run_steps(3);
     assert_eq!(problems(&mut h, "pane test", &bare), ["pane test at 300: overlap Button \"Window's\" and Button \"Surface's\""]);
+    // And one it lies on only once scrolled to: a control of the window over the middle of a list.
+    let mut h: Harness = egui_kittest::Harness::builder().with_size(vec2(300.0, 400.0)).build_ui_state(
+        |ui, on: &mut RustGisApp| {
+            let top = ui.cursor().min;
+            if on.ui.backstage {
+                egui::ScrollArea::vertical().max_height(200.0).show(ui, |ui| {
+                    ui.add_space(400.0);
+                    let _ = ui.add_sized(vec2(120.0, 30.0), egui::Button::new("Deep"));
+                    ui.add_space(400.0);
+                });
+            }
+            ui.put(Rect::from_min_size(top + vec2(0.0, 85.0), vec2(120.0, 30.0)), egui::Button::new("Window's"));
+        },
+        RustGisApp::with_sample(),
+    );
+    h.run_steps(3);
+    let bare = controls(&h).iter().map(|c| (c.id, (c.rect, c.seen))).collect();
+    h.state_mut().ui.backstage = true;
+    h.run_steps(3);
+    assert_eq!(problems(&mut h, "pane test", &bare), ["pane test at 300: overlap Button \"Deep\" and Button \"Window's\""]);
     // A command that succeeds without showing what it should.
     let mut h = harness();
     let unopened: Surface = ("pane Tools".into(), vec![("ui.tab", json!({"tab": "Data"}))], Box::new(|a| a.ui.right.is_some()));
