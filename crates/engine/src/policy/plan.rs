@@ -309,6 +309,7 @@ pub(crate) struct Node {
     pub(super) effects: Effects,
     pub(super) targets: Vec<Target>,
     pub(super) places: Vec<Value>,
+    pub(super) file_places: Vec<String>,
     pub(super) display: ReviewDetail,
     pub(super) children: Vec<Node>,
     pub(super) item: Option<(&'static str, String, bool, Value)>,
@@ -614,6 +615,7 @@ impl<'a> Builder<'a> {
             effects,
             targets: Vec::new(),
             places: Vec::new(),
+            file_places: Vec::new(),
             display: ReviewDetail { operation: String::new(), targets: Vec::new(), places: Vec::new() },
             children: Vec::new(),
             item: None,
@@ -878,7 +880,7 @@ impl<'a> Builder<'a> {
                 self.charge(&(&inputs.layers, &inputs.maps, &inputs.tables, &inputs.future_layers))?;
                 self.charge(&inputs.state)?;
                 n.places.push(inputs.state);
-                n.display.places.extend(inputs.review_places);
+                n.file_places.extend(inputs.review_places);
                 let uses_default = inputs.uses_default;
                 for name in inputs.future_layers {
                     if let Some(target) = self.symbol(&name) {
@@ -1058,6 +1060,7 @@ impl<'a> Builder<'a> {
                 _ => {}
             }
         }
+        n.display.places.splice(0..0, n.file_places.iter().cloned());
         for value in n.display.targets.iter_mut().chain(n.display.places.iter_mut()) {
             *value = rustgis_data::diagnostics::Redacted::new(value).into_string();
         }
@@ -1410,7 +1413,9 @@ impl Plan {
         // Files, the internet, scripts and plugins don't ask at full access, so they aren't why.
         let explanation = match full_access {
             true if all.contains(Effect::Replaces) => (decide::reason(Effects::NONE.with(Effect::Replaces)), vec![]),
-            true => ("it changes plugins, connections, sign-ins, saved credentials or app settings", vec![]),
+            true => {
+                ("it uses a protected file or needs approval for plugins, connections, sign-ins, saved credentials or app settings", vec![])
+            }
             false => self.root.explanation(all),
         };
         let mut why = explanation.0.to_string();

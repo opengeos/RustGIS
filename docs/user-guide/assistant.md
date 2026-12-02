@@ -55,15 +55,15 @@ From the command line, `rustgis-cli ask` sends one request (see
 | Level | Runs without asking | Still asks |
 | --- | --- | --- |
 | **Ask** | Project edits | Files, the internet, SQL, scripts, tasks, notebooks, models, plugins and replacing the project |
-| **Full access, for this session** | Also files, the internet, SQL, scripts, tasks, notebooks, models and installed plugins, and saving edits to a GeoPackage or PostGIS | Installing, enabling or removing plugins and the GeoLibre tools; connections, sign-ins and saved credentials; listing S3 buckets with a connection; extensions, the session log and other app settings; replacing the project |
+| **Full access, for this session** | Also files, the internet, SQL, scripts, tasks, notebooks, models and installed plugins, and saving edits to a GeoPackage or PostGIS | Installing, enabling or removing plugins and the GeoLibre tools; connections, sign-ins and saved credentials; listing S3 buckets with a connection; extensions, the session log and other app settings; access to the app’s or installed plugins’ files; replacing the project |
 
 Full access is never saved: RustGIS always starts at **Ask**, and turning the assistant off also
 returns to it. While it is on, a warning above the message box and **Assistant: full access** in
 the status bar say so; **Back to Ask**, or a click on the status bar, ends it, from the
 assistant's next action on. Subagents work at the same level.
 
-With full access nothing waits for you, so a layer or web page written to mislead the model can
-have it overwrite files you can write to or send data out. Use it with data and models you trust,
+With full access, a layer or web page written to mislead the model can have it overwrite data files
+or send data out without asking. Use it with data and models you trust,
 and check what the conversation says it ran. What no level allows stays refused: external runners
 RustGIS hasn't reviewed, and anything but project edits from a task, notebook or model that came
 from a file or was made by an assistant, agent or plugin.

@@ -9,6 +9,8 @@ pub use downloads::WINDOW_KEYS;
 mod effects;
 pub mod handler;
 mod plan;
+#[cfg(not(target_arch = "wasm32"))]
+mod protected_files;
 mod provenance;
 mod scope;
 

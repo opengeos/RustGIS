@@ -2274,6 +2274,8 @@ fn permission_policy_assistant_full_access_still_asks() {
         ("plugin.prepare", json!({"id":"somebody/plugin"})),
         ("gp.installGeolibre", Value::Null),
         ("gp.setGeolibre", json!({"path":"geolibre"})),
+        ("connection.list", Value::Null),
+        ("connection.readSde", json!({"path":"office.sde"})),
         ("connection.new", json!({"kind":"wms","address":"https://example.com/wms"})),
         ("connection.login", json!({"id":"office","password":"hunter2"})),
         ("connection.forgetPassword", json!({"id":"office"})),
@@ -2284,7 +2286,11 @@ fn permission_policy_assistant_full_access_still_asks() {
         ("s3.list", json!({"connection":"mine","bucket":"data"})),
         ("pg.connect", json!({"database":"host=localhost dbname=gis"})),
         ("extension.disable", json!({"id":"assistant"})),
+        ("project.log", Value::Null),
+        ("project.exportLog", json!({"path":"session.csv"})),
         ("project.logCommands", json!({"on":false})),
+        ("raster.setDefaultStyle", json!({"reset":true})),
+        ("sources.save", json!({"kind":"file","address":"cities.csv"})),
         ("project.new", Value::Null),
         ("project.open", json!({"path":"other.rgis"})),
     ];
@@ -2345,4 +2351,70 @@ fn permission_policy_assistant_full_access_reserved_commands() {
     );
     s.registry.commands.push(crate::CommandSpec::new("test.unreviewed", "Unreviewed", "Test", |_, _| Ok(Value::Null)));
     assert!(matches!(s.review(&full, &Call::command("test.unreviewed", Value::Null)), Outcome::Refused(_)));
+}
+
+/// The upload destination is the data store, not the caller's source path. Full access must still
+/// ask before a copy can put a file in the directory RustGIS loads plugins from.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn permission_policy_assistant_full_access_protects_plugin_files() {
+    if isolate_process_test("tests::permission_policy::permission_policy_assistant_full_access_protects_plugin_files") {
+        return;
+    }
+    let mut s = world();
+    let dir = rustgis_plugins::store::dir().unwrap();
+    let source_dir = dir.parent().unwrap().join(format!("rustgis-policy-copy-{}", std::process::id()));
+    let ordinary = source_dir.join("outputs");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::create_dir_all(&ordinary).unwrap();
+    let source = source_dir.join("fixture.rgplugin");
+    std::fs::write(&source, b"fixture").unwrap();
+    s.run("share.dataStore", &json!({"name":"ordinary","path":ordinary})).unwrap();
+    s.run("share.dataStore", &json!({"name":"protected","path":dir})).unwrap();
+    let (full, _) = full_and_ask(35684);
+    let allowed = Call::command("share.upload", json!({"path":source,"store":"ordinary"}));
+    assert!(matches!(s.review(&full, &allowed), Outcome::Allowed));
+    s.run_scoped(full.clone(), &allowed).unwrap();
+    assert_eq!(std::fs::read(ordinary.join("fixture.rgplugin")).unwrap(), b"fixture");
+
+    let dest = dir.join("fixture.rgplugin");
+    let protected = Call::command("share.upload", json!({"path":source,"store":"protected"}));
+    let approval = pending(&s, &full, &protected);
+    assert!(!approval.review().remember);
+    assert!(s.run_scoped(full.clone(), &protected).is_err());
+    assert!(!dest.exists());
+    s.run_permitted(full.clone(), approval.allow(), &protected).unwrap();
+    assert_eq!(std::fs::read(dest).unwrap(), b"fixture");
+
+    let development = source_dir.join("development");
+    std::fs::create_dir(&development).unwrap();
+    std::fs::write(dir.join("state.json"), json!({"folders":[development]}).to_string()).unwrap();
+    let development_export = Call::command("share.exportLayer", json!({"layer":"Cities","path":development.join("map.geojson")}));
+    pending(&s, &full, &development_export);
+    assert!(s.run_scoped(full.clone(), &development_export).is_err());
+
+    let path = dir.join("map.geojson");
+    let protected_export = Call::command("share.exportLayer", json!({"layer":"Cities","path":path}));
+    pending(&s, &full, &protected_export);
+    assert!(s.run_scoped(full.clone(), &protected_export).is_err());
+
+    #[cfg(unix)]
+    {
+        let external = ordinary.join("external.geojson");
+        std::fs::write(&external, b"fixture").unwrap();
+        std::os::unix::fs::symlink(&external, dir.join("external.rgplugin")).unwrap();
+        let linked_package = Call::command("share.exportLayer", json!({"layer":"Cities","path":external}));
+        pending(&s, &full, &linked_package);
+        assert!(s.run_scoped(full.clone(), &linked_package).is_err());
+        assert_eq!(std::fs::read(&external).unwrap(), b"fixture");
+
+        let alias = ordinary.join("alias");
+        std::os::unix::fs::symlink(&dir, &alias).unwrap();
+        let alias_export = Call::command("share.exportLayer", json!({"layer":"Cities","path":alias.join("map.geojson")}));
+        pending(&s, &full, &alias_export);
+        assert!(s.run_scoped(full, &alias_export).is_err());
+    }
+    assert!(!path.exists());
+    std::fs::remove_dir_all(source_dir).unwrap();
+    std::fs::remove_dir_all(dir).unwrap();
 }

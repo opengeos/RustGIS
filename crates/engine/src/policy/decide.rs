@@ -39,11 +39,23 @@ fn kind(s: &Session, k: &Kind, node: &Node) -> Decision {
         }
         Kind::Assistant(access) => {
             let full = *access == AssistantAccess::Full;
+            if full && node.id().starts_with("connection.") && !node.effects.contains(Unreviewed) {
+                return Ask;
+            }
+            #[cfg(not(target_arch = "wasm32"))]
+            if full
+                && node.effects.contains(Files)
+                && !node.effects.contains(Unreviewed)
+                && super::protected_files::uses_protected_files(node)
+            {
+                return Ask;
+            }
             node.effects
                 .iter()
                 .map(|e| match e {
                     Edits | History => Allow,
-                    Files | Network | Plugin | Automation if full => Allow,
+                    Files | Network | Plugin | Automation if full && !full_access_asks(node.id()) => Allow,
+                    Files | Network if full => Ask,
                     Reserved if full && full_access_runs(node.id()) => Allow,
                     Files | Network => Remember,
                     Plugin | Automation | Reserved | Replaces => Ask,
@@ -195,6 +207,11 @@ fn refusal(s: &Session, k: &Kind, n: &Node) -> String {
             reason(n.effects)
         ),
     }
+}
+
+/// Commands with file effects whose target is the session log or application settings.
+fn full_access_asks(id: &str) -> bool {
+    matches!(id, "project.log" | "project.exportLog" | "sources.save" | "sources.favourite" | "sources.remove")
 }
 
 /// The `Reserved` commands the assistant's Full access runs without asking: they work with data,
