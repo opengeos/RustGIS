@@ -111,6 +111,9 @@ pub(super) fn panels_step(ui: &mut egui::Ui, s: &Session, d: &mut Draft) {
         // Its own id, so the fields of one panel are not the fields of another.
         ui.push_id(p.id, |ui| {
             let n = (at + 1).to_string();
+            // What a screen reader says of each of the panel's fields, as the Remove button does.
+            let panel = i18n::fmt("Panel {n}", &[("n", &n)]);
+            let named = |field: &str| i18n::fmt("{owner}: {field}", &[("owner", &panel), ("field", field)]);
             ui.horizontal_wrapped(|ui| {
                 ui.label(egui::RichText::new(i18n::fmt("Panel {n}", &[("n", &n)])).strong());
                 let button = egui::Button::new(tl!("Remove"));
@@ -121,7 +124,7 @@ pub(super) fn panels_step(ui: &mut egui::Ui, s: &Session, d: &mut Draft) {
                     remove = Some(at);
                 }
             });
-            coordinate_fields(ui, &mut p.coords, "", 1.0);
+            coordinate_fields(ui, &mut p.coords, "", 1.0, Some(&panel));
             if !ordered(p.coords.sides) {
                 ui.add(
                     egui::Label::new(
@@ -133,8 +136,15 @@ pub(super) fn panels_step(ui: &mut egui::Ui, s: &Session, d: &mut Draft) {
             }
             egui::Grid::new("publication_wizard_panel_texts").num_columns(2).spacing(egui::vec2(8.0, 4.0)).show(ui, |ui| {
                 let label = ui.label(tl!("Label"));
-                ui.add(egui::TextEdit::singleline(&mut p.label).char_limit(PUBLICATION_MAX_PANEL_LABEL).desired_width(field_width(ui)))
-                    .labelled_by(label.id);
+                let name = named(tl!("Label"));
+                label.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, true, &name));
+                ui.add(
+                    egui::TextEdit::singleline(&mut p.label)
+                        .id_salt("panel_label")
+                        .char_limit(PUBLICATION_MAX_PANEL_LABEL)
+                        .desired_width(field_width(ui)),
+                )
+                .labelled_by(label.id);
                 ui.end_row();
                 // The field refuses what is past its limit without a word, so it says it as the
                 // Texts step does, once the limit is reached.
@@ -147,21 +157,25 @@ pub(super) fn panels_step(ui: &mut egui::Ui, s: &Session, d: &mut Draft) {
                 }
                 ui.label("");
                 ui.horizontal(|ui| {
-                    ui.checkbox(&mut p.scale_on, tl!("Scale"));
+                    let on = ui.checkbox(&mut p.scale_on, tl!("Scale"));
+                    let name = named(tl!("Scale"));
+                    let selected = p.scale_on;
+                    on.widget_info(|| egui::WidgetInfo::selected(egui::Role::CheckBox, true, selected, &name));
                     ui.add_enabled_ui(p.scale_on, |ui| {
-                        let r = ui.add(
-                            egui::DragValue::new(&mut p.scale)
-                                .prefix("1:")
-                                .range(MIN_FRAME_SCALE..=MAX_FRAME_SCALE)
-                                .speed(100.0)
-                                .max_decimals(0),
-                        );
+                        let r = ui
+                            .add(
+                                egui::DragValue::new(&mut p.scale)
+                                    .prefix("1:")
+                                    .range(MIN_FRAME_SCALE..=MAX_FRAME_SCALE)
+                                    .speed(100.0)
+                                    .max_decimals(0),
+                            )
+                            .labelled_by(on.id);
                         // Dragging rounds the value, typing doesn't: whole denominators, as the field shows them and the
                         // review and the command take them.
                         if r.changed() {
                             p.scale = p.scale.round();
                         }
-                        r.widget_info(|| egui::WidgetInfo::labeled(egui::Role::SpinButton, r.enabled(), tl!("Scale denominator")));
                     });
                 });
                 ui.end_row();
@@ -275,6 +289,29 @@ mod tests {
         assert!(!before.contains(&after[2]), "a new panel takes an id no panel had: {after:?}");
     }
 
+    /// What egui keeps of a label (its undo history) follows its panel when a panel above is
+    /// removed: Undo takes back what was typed in it, not nothing, and not another panel's text.
+    #[test]
+    fn a_labels_undo_follows_its_panel_when_one_above_is_removed() {
+        let mut h = wizard_on(Step::Panels, |_| {});
+        taller(&mut h);
+        h.get_by_role_and_label(Role::Button, "Add panel").click();
+        h.run_steps(4);
+        h.get_by_role_and_label(Role::TextInput, "Panel 2: Label").click();
+        h.run_steps(4);
+        h.event(egui::Event::Text("abc".into()));
+        h.run_steps(12);
+        assert_eq!(panels_of(&h)[1].label, "abc");
+        h.get_by_role_and_label(Role::Button, "Remove panel 1").click();
+        h.run_steps(4);
+        let only = h.get_by_role_and_label(Role::TextInput, "Panel 1: Label");
+        only.click();
+        h.run_steps(4);
+        h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::Z);
+        h.run_steps(4);
+        assert_eq!(panels_of(&h)[0].label, "", "Undo takes back what was typed in this label");
+    }
+
     /// What is sent: `panels` on a mosaic only, each panel an `extent`, a label with its spaces
     /// joined and a scale when they are set; a draft that keeps panels sends none on another style.
     #[test]
@@ -331,10 +368,10 @@ mod tests {
     fn the_step_has_each_panels_fields_and_adds_and_removes_panels() {
         let mut h = wizard_on(Step::Panels, |_| {});
         for field in ["West", "East", "South", "North"] {
-            h.get_by_role_and_label(Role::SpinButton, field);
+            h.get_by_role_and_label(Role::SpinButton, &format!("Panel 1: {field}"));
         }
-        h.get_by_role_and_label(Role::TextInput, "Label");
-        h.get_by_role_and_label(Role::CheckBox, "Scale");
+        h.get_by_role_and_label(Role::TextInput, "Panel 1: Label");
+        h.get_by_role_and_label(Role::CheckBox, "Panel 1: Scale");
         taller(&mut h);
         assert!(h.get_by_role_and_label(Role::Button, "Remove panel 1").accesskit_node().is_disabled(), "the only one stays");
         for n in 2..=PUBLICATION_MAX_PANELS {
@@ -343,7 +380,9 @@ mod tests {
             assert_eq!(panels_of(&h).len(), n);
         }
         assert!(h.get_by_role_and_label(Role::Button, "Add panel").accesskit_node().is_disabled(), "six at most");
-        assert_eq!(h.get_all_by_role_and_label(Role::SpinButton, "West").count(), 6);
+        for n in 1..=PUBLICATION_MAX_PANELS {
+            h.get_by_role_and_label(Role::SpinButton, &format!("Panel {n}: West"));
+        }
         h.get_by_role_and_label(Role::Button, "Remove panel 1").click();
         h.run_steps(4);
         assert_eq!(panels_of(&h).len(), 5);
@@ -356,10 +395,11 @@ mod tests {
         let mut h = wizard_on(Step::Panels, |a| {
             let d = a.dialogs.publication.as_mut().unwrap();
             d.panels = vec![panel([0.0, 0.0, 1.0, 1.0]), panel([2.0, 2.0, 3.0, 3.0])];
+            d.panels[1].id = 1;
+            d.next_panel = 2;
         });
         taller(&mut h);
-        let second = h.get_all_by_role_and_label(Role::TextInput, "Label").nth(1).unwrap();
-        second.click();
+        h.get_by_role_and_label(Role::TextInput, "Panel 2: Label").click();
         h.run_steps(4);
         h.event(egui::Event::Text("Harbour".into()));
         h.run_steps(4);
@@ -395,7 +435,7 @@ mod tests {
     #[test]
     fn a_scale_typed_with_a_fraction_is_kept_whole() {
         let mut h = wizard_on(Step::Panels, |a| a.dialogs.publication.as_mut().unwrap().panels[0].scale_on = true);
-        h.get_by_role_and_label(Role::SpinButton, "Scale denominator").click();
+        h.get_by_role_and_label(Role::SpinButton, "Panel 1: Scale").click();
         h.run_steps(4);
         h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::A);
         h.event(egui::Event::Text("25000.5".into()));
@@ -410,17 +450,17 @@ mod tests {
     #[test]
     fn the_label_and_the_scale_stay_within_what_the_command_takes() {
         let mut h = wizard_on(Step::Panels, |_| {});
-        let label = h.get_by_role_and_label(Role::TextInput, "Label");
+        let label = h.get_by_role_and_label(Role::TextInput, "Panel 1: Label");
         label.click();
         h.run_steps(4);
         h.event(egui::Event::Text("x".repeat(PUBLICATION_MAX_PANEL_LABEL + 20)));
         h.run_steps(4);
         assert_eq!(panels_of(&h)[0].label.chars().count(), PUBLICATION_MAX_PANEL_LABEL);
         assert!(!panels_of(&h)[0].scale_on);
-        h.get_by_role_and_label(Role::CheckBox, "Scale").click();
+        h.get_by_role_and_label(Role::CheckBox, "Panel 1: Scale").click();
         h.run_steps(4);
         assert!(panels_of(&h)[0].scale_on && (MIN_FRAME_SCALE..=MAX_FRAME_SCALE).contains(&panels_of(&h)[0].scale));
-        h.get_by_role_and_label(Role::SpinButton, "Scale denominator").click();
+        h.get_by_role_and_label(Role::SpinButton, "Panel 1: Scale").click();
         h.run_steps(4);
         h.event(egui::Event::Text("999999999999999".into()));
         h.run_steps(4);

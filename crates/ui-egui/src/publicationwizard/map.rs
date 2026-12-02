@@ -243,11 +243,16 @@ fn number(text: &str) -> Option<f64> {
 
 /// The four fields of the coordinates, written to the draft as they change: no command runs, so a
 /// value holds even when Next is pressed while it is being typed.
-pub(super) fn coordinate_fields(ui: &mut egui::Ui, coords: &mut Coords, unit: &'static str, res: f64) {
+pub(super) fn coordinate_fields(ui: &mut egui::Ui, coords: &mut Coords, unit: &'static str, res: f64, owner: Option<&str>) {
     let projected = coords.crs.is_some();
     egui::Grid::new("publication_wizard_coordinates").num_columns(2).spacing(egui::vec2(8.0, 4.0)).show(ui, |ui| {
         for (text, at, most) in [(tl!("West"), 0, 180.0), (tl!("East"), 2, 180.0), (tl!("South"), 1, 90.0), (tl!("North"), 3, 90.0)] {
             let label = ui.label(text);
+            // Fields of the same name in several places (a mosaic's panels) say whose they are.
+            if let Some(owner) = owner {
+                let name = i18n::fmt("{owner}: {field}", &[("owner", owner), ("field", text)]);
+                label.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, true, &name));
+            }
             if let Some(v) = coords.sides.get_mut(at) {
                 // A decimal comma too, which egui's own parser reads as no number. Finite numbers
                 // only: the range would take NaN as a limit.
@@ -384,7 +389,7 @@ pub(super) fn map_step(ui: &mut egui::Ui, s: &Session, d: &mut Draft) -> Vec<&'s
                     };
                 }
                 let unit = system.as_ref().map_or("", |s| crate::coordreadout::unit_of(s.1));
-                coordinate_fields(ui, coords, unit, map.camera.res);
+                coordinate_fields(ui, coords, unit, map.camera.res, None);
                 if let Some((crs, _)) = &system {
                     let line = match unit {
                         "" => i18n::fmt("Easting and northing in {crs}", &[("crs", crs)]),
