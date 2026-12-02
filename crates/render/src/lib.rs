@@ -6422,7 +6422,8 @@ fn render_frame(
                         };
                         match &ctx.globe {
                             // On a globe, along the arcs it is drawn in, a part at a time: a stopped
-                            // frame goes no further, and one part's arcs are held at once.
+                            // frame goes no further, and one part's arcs are held at once. (A part
+                            // is bent whole, with no Cancel check, as the drawing bends it.)
                             Some(g) => {
                                 for part in parts {
                                     if cancel::requested() {
@@ -9688,8 +9689,9 @@ fn sample_line(
                 // Liang-Barsky: the part of a to b inside `rect`, as fractions of it.
                 let (dx, dy) = (b.0 - a.0, b.1 - a.1);
                 let (mut t0, mut t1) = (0.0f64, 1.0f64);
-                let clipped =
-                    [(-dx, a.0 - rect[0]), (dx, rect[2] - a.0), (-dy, a.1 - rect[1]), (dy, rect[3] - a.1)].into_iter().all(|(p, q)| {
+                // (Ends too far apart to measure between show no stretch.)
+                let clipped = (dx.is_finite() && dy.is_finite())
+                    && [(-dx, a.0 - rect[0]), (dx, rect[2] - a.0), (-dy, a.1 - rect[1]), (dy, rect[3] - a.1)].into_iter().all(|(p, q)| {
                         if p == 0.0 {
                             return q >= 0.0;
                         }

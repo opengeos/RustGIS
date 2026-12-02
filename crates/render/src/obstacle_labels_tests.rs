@@ -1126,7 +1126,7 @@ fn a_layer_of_many_long_lines_is_gathered_within_the_limit() {
     assert!(said.iter().any(|t| t.starts_with("roads: ") && t.contains("points or lines")), "{said:?}");
 }
 
-/// A line of no width is drawn half a point wide, so it is an obstacle as that line.
+/// A line of no width is drawn half a pixel wide, so it is an obstacle as that line.
 #[test]
 fn a_line_of_no_width_is_drawn_as_a_hairline_and_is_an_obstacle() {
     let (mut m, _) = town();
@@ -1141,8 +1141,8 @@ fn a_line_of_no_width_is_drawn_as_a_hairline_and_is_an_obstacle() {
 #[test]
 fn another_line_of_its_own_layer_is_an_obstacle() {
     let v = view();
-    let (m, _) = town();
-    let here = free(&m, &v);
+    let (alone, _) = town();
+    let here = free(&alone, &v);
     // The town's layer has a line through where its name would go.
     let mut m = Map::new("Map");
     let mut d = Dataset::new("towns", GeometryType::Point, vec![Field::new("name", FieldType::Text)]);
@@ -1311,4 +1311,16 @@ fn a_stretch_with_ends_far_off_is_sampled_no_more_than_the_view_holds() {
     });
     // The diagonal of the rectangle, a sample a point.
     assert!(count <= 2_582, "{count}");
+}
+
+/// Ends so far apart that the stretch between them overflows give no sample that isn't a place.
+#[test]
+fn a_stretch_too_long_to_measure_gives_no_place_that_is_not_a_number() {
+    let part = vec![Coord::new(-f64::MAX, 100.0), Coord::new(f64::MAX, 100.0)];
+    let mut bad = 0usize;
+    sample_line(&[part], &|c| Some((c.x, c.y)), 1.0, [-512.0, -512.0, 1312.0, 1112.0], &mut |x, y| {
+        bad += usize::from(!x.is_finite() || !y.is_finite());
+        true
+    });
+    assert_eq!(bad, 0);
 }
