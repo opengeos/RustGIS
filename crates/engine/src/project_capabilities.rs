@@ -213,7 +213,8 @@ impl OpenedReads {
 /// The most bytes of texts a walk reads before a step that opens one requires everything. The same
 /// on every computer, since what a project requires is saved in it, and small enough to bound the
 /// time a save spends on it (about 4 ms per MB with real structure, so a quarter of a second at the
-/// limit), which no legitimate template comes near.
+/// limit). A project opening a larger text is rare, and then an older release refuses it instead of
+/// opening it and dropping what it can't see.
 const OPENED_BYTES: u64 = 64 << 20;
 
 /// How many projects deep a saved step's opened project is read for what it requires.
@@ -2356,6 +2357,21 @@ mod tests {
         };
         assert_eq!(at(None), ["layout-extent-indicators"]);
         assert_eq!(at(Some(text.len() as u64)), ["layout-extent-indicators"]);
+    }
+
+    /// A zip is inflated only within the budget, not up to the 1 GiB a package may hold: a template
+    /// that inflates past it is refused as it is read, which the walk takes as one it can't decode.
+    #[test]
+    fn a_zipped_template_is_inflated_only_within_the_budget() {
+        use base64::Engine;
+        let mut project = Project { name: "x".repeat(200_000), ..Project::default() };
+        let (text, _) = project.saved_text(None).unwrap();
+        let zip = rustgis_data::zip::write(&[("p.rgis".to_string(), text.clone().into_bytes())]).unwrap();
+        let params = json!({"data": base64::engine::general_purpose::STANDARD.encode(zip)});
+        assert!(params["data"].as_str().unwrap().len() < 10_000, "it is small zipped");
+        let within = |limit: u64| crate::cmd::items::inline_text_within(&params, limit).map(|t| t.map(|t| t.len()));
+        assert_eq!(within(1 << 30), Ok(Some(text.len())));
+        assert!(within(100_000).is_err(), "it inflates past the budget");
     }
 
     /// A walk reads as many bytes of opened texts as its budget and no more: past that a step that

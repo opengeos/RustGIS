@@ -486,7 +486,13 @@ pub(crate) fn read_text(p: &Value) -> Result<String, String> {
 
 /// The project JSON inside a package.
 pub fn package_text(bytes: &[u8]) -> Result<String, String> {
-    let entries = rustgis_data::zip::read_matching(bytes, |n| crate::project::is_project_file(n) || n.ends_with(".rgismap"))?;
+    package_text_within(bytes, rustgis_data::zip::MAX_TOTAL)
+}
+
+/// [`package_text`] inflating at most `budget` bytes (and never more than [`rustgis_data::zip::MAX_TOTAL`]).
+pub fn package_text_within(bytes: &[u8], budget: usize) -> Result<String, String> {
+    let entries =
+        rustgis_data::zip::read_matching_within(bytes, |n| crate::project::is_project_file(n) || n.ends_with(".rgismap"), budget)?;
     let (_, data) = entries
         .into_iter()
         .find(|(n, _)| crate::project::is_project_file(n) || n.ends_with(".rgismap"))
@@ -2154,8 +2160,9 @@ pub(crate) fn inline_text(p: &Value) -> Result<Option<Cow<'_, str>>, String> {
     inline_text_within(p, max_file())
 }
 
-/// [`inline_text`] with the largest file it takes given: the limit of this computer for a file, or
-/// another that doesn't follow the computer's memory.
+/// [`inline_text`] with the most it takes given: the limit of this computer for a file, or another
+/// that doesn't follow the computer's memory. It bounds the base64 and, for a package, what is
+/// inflated from it.
 pub(crate) fn inline_text_within(p: &Value, limit: u64) -> Result<Option<Cow<'_, str>>, String> {
     if let Some(d) = ps(p, "data") {
         use base64::Engine;
@@ -2164,7 +2171,8 @@ pub(crate) fn inline_text_within(p: &Value, limit: u64) -> Result<Option<Cow<'_,
         }
         let bytes = base64::engine::general_purpose::STANDARD.decode(d.trim()).map_err(|_| "data must be base64".to_string())?;
         if bytes.starts_with(b"PK") {
-            return package_text(&bytes).map(|t| Some(t.into()));
+            let inflated = usize::try_from(limit).unwrap_or(usize::MAX).min(rustgis_data::zip::MAX_TOTAL);
+            return package_text_within(&bytes, inflated).map(|t| Some(t.into()));
         }
         return String::from_utf8(bytes).map(|t| Some(t.into())).map_err(|_| "not a RustGIS file".to_string());
     }
