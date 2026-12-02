@@ -1558,11 +1558,8 @@ fn say_report_charts(s: &mut Session, kept: &[(usize, rustgis_render::layout::Dr
 /// Says the map frames whose tile credits [`keep_drawn`] kept as cut off, each named with its
 /// layout, as a layout's export says its own: one notice however many layouts have one.
 fn say_report_credits(s: &mut Session, kept: &[(usize, rustgis_render::layout::CutCredit)]) {
-    let found: Vec<_> = kept
-        .iter()
-        .map(|(li, c)| rustgis_render::layout::CutCredit { layout: s.project.layouts.get(*li).map(|l| l.name.clone()), ..c.clone() })
-        .collect();
-    if let Some(note) = rustgis_render::layout::credit_notice(&found) {
+    let found: Vec<_> = kept.iter().map(|(_, c)| c.clone()).collect();
+    if let Some(note) = rustgis_render::layout::credit_notice(&found, true) {
         s.warn(format!("The report: {note}"));
     }
 }

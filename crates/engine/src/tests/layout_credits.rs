@@ -137,6 +137,13 @@ fn a_presentation_slide_narrower_than_its_credit_says_so() {
     for ext in ["pdf", "html"] {
         let said = exported(&mut s, ext);
         assert_eq!(said.len(), 1, "{ext}: {said:?}");
-        assert!(said[0].starts_with("Map frame \"Map\" (") && said[0].ends_with(ADVICE), "{ext}: {said:?}");
+        assert!(said[0].starts_with("The presentation: Map frame \"Map\" (") && said[0].ends_with(ADVICE), "{ext}: {said:?}");
+        assert!(said[0].contains(" in \"Map\""), "{ext}: named by its page: {said:?}");
     }
+    // Two map pages: each slide is a layout of its own, its frame numbered like the other's, and
+    // both are said.
+    s.run("presentation.mapPage", &json!({"title": "Second"})).unwrap();
+    let said = exported(&mut s, "pdf");
+    assert_eq!(said.len(), 1, "{said:?}");
+    assert!(said[0].contains("2 map frames") && said[0].contains(" in \"Map\"") && said[0].contains(" in \"Second\""), "{said:?}");
 }

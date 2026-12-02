@@ -500,7 +500,7 @@ fn draw_page(
                 }
                 // Its tile credits' ends cut off, for an export to say ([`cut_credits`]).
                 if cut_here {
-                    credit_cut(e.id, &e.name);
+                    credit_cut(e.id, &e.name, &layout.name);
                 }
                 // The extent indicators, in order, a later one over an earlier one.
                 let mut numbers = Vec::new();

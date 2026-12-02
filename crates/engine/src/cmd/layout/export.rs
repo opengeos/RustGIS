@@ -135,7 +135,7 @@ pub(super) fn layout_page(
     for note in chart_notice_lines(&layout, &charts) {
         s.warn(note);
     }
-    if let Some(note) = rustgis_render::layout::credit_notice(&credits) {
+    if let Some(note) = rustgis_render::layout::credit_notice(&credits, false) {
         s.warn(note);
     }
     if let Some(note) = rustgis_render::layout::sections_notice(&gaps, 1) {
@@ -376,7 +376,7 @@ pub(in crate::cmd::layout) fn layout_bytes_inner(
     for note in chart_notice_lines(&saved, &charts) {
         s.warn(note);
     }
-    if let Some(note) = rustgis_render::layout::credit_notice(&credits) {
+    if let Some(note) = rustgis_render::layout::credit_notice(&credits, false) {
         s.warn(note);
     }
     pictured_notices(s, &frames_pictured, &pages_pictured);
@@ -639,7 +639,7 @@ fn layout_svg(s: &mut Session, li: usize, dpi: f64, download: Option<(crate::cmd
     for note in chart_notes {
         s.warn(note);
     }
-    if let Some(note) = rustgis_render::layout::credit_notice(&credits) {
+    if let Some(note) = rustgis_render::layout::credit_notice(&credits, false) {
         s.warn(note);
     }
     pictured_notices(s, &pictured, &[]);

@@ -535,8 +535,9 @@ fn export_within(s: &mut Session, i: usize, format: &str, dpi: f64, out: super::
         super::share::saying_shadows(s, "The presentation", |s| export_bytes_inner(s, i, format, dpi, out))
     });
     let (bytes, pages) = before.finish_revision(revision(s), Some(result), "could not draw the presentation")??;
-    if let Some(note) = rustgis_render::layout::credit_notice(&credits) {
-        s.warn(note);
+    // Each page is a layout of its own, its elements numbered from 1: named by their pages.
+    if let Some(note) = rustgis_render::layout::credit_notice(&credits, true) {
+        s.warn(format!("The presentation: {note}"));
     }
     // With what a PDF or a slideshow holds around its pages.
     out.check(bytes.len())?;

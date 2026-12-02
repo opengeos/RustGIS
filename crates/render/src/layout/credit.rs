@@ -3,12 +3,13 @@
 use super::*;
 
 /// A map frame a page drew whose tile credits don't fit in it ([`cut_credits`]): its element's id
-/// and name, and in a report its layout's name.
+/// and name, and the name of the layout it is in (a report or a presentation draws several, whose
+/// elements number from 1 each).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CutCredit {
     pub id: u32,
     pub name: String,
-    /// Its layout's name, said with it: set by a report, whose pages draw several.
+    /// Its layout's name.
     pub layout: Option<String>,
 }
 
@@ -48,34 +49,36 @@ pub fn cut_credits<T>(f: impl FnOnce() -> T) -> (T, Vec<CutCredit>) {
     (out, listed)
 }
 
-/// Lists the frame `id` named `name` as drawn with its credits cut, while [`cut_credits`] runs.
-pub(super) fn credit_cut(id: u32, name: &str) {
+/// Lists the frame `id` named `name` of the layout `layout` as drawn with its credits cut, while
+/// [`cut_credits`] runs: once for each element of each layout.
+pub(super) fn credit_cut(id: u32, name: &str, layout: &str) {
     CUT.with_borrow_mut(|c| {
         if let Some(listed) = c
-            && !listed.iter().any(|l| l.id == id)
+            && !listed.iter().any(|l| l.id == id && l.layout.as_deref() == Some(layout))
         {
-            listed.push(CutCredit { id, name: name.to_string(), layout: None });
+            listed.push(CutCredit { id, name: name.to_string(), layout: Some(layout.to_string()) });
         }
     });
 }
 
-/// A frame as a notice names it: by name and id, and in a report by its layout.
-fn named(c: &CutCredit) -> String {
-    let layout = c.layout.as_ref().map(|l| format!(" in \"{}\"", notice_cut(l))).unwrap_or_default();
+/// A frame as a notice names it: by name and id, and by its layout when `with_layout`.
+fn named(c: &CutCredit, with_layout: bool) -> String {
+    let layout = c.layout.as_ref().filter(|_| with_layout).map(|l| format!(" in \"{}\"", notice_cut(l))).unwrap_or_default();
     format!("\"{}\" ({}){layout}", notice_cut(&c.name), c.id)
 }
 
 /// What to say of the frames [`cut_credits`] found: one notice, each frame by name and id (the
-/// first ten, and how many more). `None` when there are none.
-pub fn credit_notice(found: &[CutCredit]) -> Option<String> {
+/// first ten, and how many more), with its layout when `with_layouts`, as a report or a
+/// presentation says them: their layouts' elements number alike. `None` when there are none.
+pub fn credit_notice(found: &[CutCredit], with_layouts: bool) -> Option<String> {
     match found {
         [] => None,
         [c] => Some(format!(
             "Map frame {}: its tile credits don't fit in it, so their ends are cut off; make it larger, or show fewer tile layers in it",
-            named(c)
+            named(c, with_layouts)
         )),
         _ => {
-            let mut each = found.iter().take(10).map(named).collect::<Vec<_>>().join("; ");
+            let mut each = found.iter().take(10).map(|c| named(c, with_layouts)).collect::<Vec<_>>().join("; ");
             if found.len() > 10 {
                 each.push_str(&format!("; and {} more", found.len() - 10));
             }

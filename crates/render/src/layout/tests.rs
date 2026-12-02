@@ -6553,16 +6553,18 @@ fn a_credit_within_a_margin_of_the_frames_width_is_drawn_whole() {
 /// nothing and leaves its frames to the outer one; nothing is kept outside one.
 #[test]
 fn cut_credits_lists_each_frame_once() {
-    credit_cut(9, "Outside");
+    credit_cut(9, "Outside", "L");
     let ((), found) = cut_credits(|| {
-        credit_cut(3, "North");
-        credit_cut(5, "South");
-        credit_cut(3, "North");
-        let ((), inner) = cut_credits(|| credit_cut(7, "East"));
+        credit_cut(3, "North", "L");
+        credit_cut(5, "South", "L");
+        credit_cut(3, "North", "L");
+        // The same id in another layout is another frame.
+        credit_cut(3, "North", "M");
+        let ((), inner) = cut_credits(|| credit_cut(7, "East", "L"));
         assert!(inner.is_empty());
     });
     let ids: Vec<_> = found.iter().map(|c| c.id).collect();
-    assert_eq!(ids, [3, 5, 7]);
+    assert_eq!(ids, [3, 5, 3, 7]);
     let ((), after) = cut_credits(|| ());
     assert!(after.is_empty(), "{after:?}");
 }
@@ -6572,16 +6574,16 @@ fn cut_credits_lists_each_frame_once() {
 #[test]
 fn the_notice_names_the_frames_whose_credits_are_cut() {
     let frame = |id: u32, layout: Option<&str>| CutCredit { id, name: format!("Map {id}"), layout: layout.map(str::to_string) };
-    assert_eq!(credit_notice(&[]), None);
+    assert_eq!(credit_notice(&[], false), None);
     assert_eq!(
-        credit_notice(&[frame(3, None)]).unwrap(),
+        credit_notice(&[frame(3, Some("Atlas"))], false).unwrap(),
         "Map frame \"Map 3\" (3): its tile credits don't fit in it, so their ends are cut off; make it larger, or show fewer tile layers in it"
     );
-    let two = credit_notice(&[frame(3, Some("Atlas")), frame(4, Some("Atlas"))]).unwrap();
+    let two = credit_notice(&[frame(3, Some("Atlas")), frame(4, Some("Atlas"))], true).unwrap();
     assert!(two.starts_with("2 map frames don't hold their tile credits"), "{two}");
     assert!(two.contains("\"Map 3\" (3) in \"Atlas\"; \"Map 4\" (4) in \"Atlas\""), "{two}");
     let many: Vec<_> = (1..=12).map(|i| frame(i, None)).collect();
-    let note = credit_notice(&many).unwrap();
+    let note = credit_notice(&many, false).unwrap();
     assert!(note.starts_with("12 map frames") && note.contains("\"Map 10\" (10); and 2 more"), "{note}");
     assert!(!note.contains("(11)"), "{note}");
 }
