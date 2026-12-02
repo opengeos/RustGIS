@@ -919,24 +919,47 @@ pub struct Usage {
 impl Usage {
     /// The counts in a reply, in whichever API's form it has them. `None` when it has none.
     fn of(reply: &Value) -> Option<Usage> {
-        let sum = |v: &Value, keys: &[&str]| {
-            let found: Vec<u64> = keys.iter().filter_map(|k| v.get(k).and_then(Value::as_u64)).collect();
-            found.iter().copied().reduce(u64::saturating_add)
+        // A count given but unreadable makes the total short, as one not given does.
+        let mut unread = false;
+        let mut count = |v: &Value, key: &str| match v.get(key) {
+            None | Some(Value::Null) => None,
+            Some(n) => {
+                let n = n.as_u64();
+                unread |= n.is_none();
+                n
+            }
         };
         let (input, output) = match (reply.get("usage"), reply.get("usageMetadata")) {
-            (Some(u), _) if u.is_object() => (
-                // Anthropic's input_tokens leaves out what the cache read and wrote.
-                sum(u, &["input_tokens", "cache_read_input_tokens", "cache_creation_input_tokens", "prompt_tokens"]),
-                sum(u, &["output_tokens", "completion_tokens"]),
-            ),
-            (_, Some(u)) => (sum(u, &["promptTokenCount"]), sum(u, &["candidatesTokenCount", "thoughtsTokenCount"])),
+            (Some(u), _) if u.is_object() => {
+                // One spelling a side, never two added: Anthropic's input_tokens leaves out what
+                // the cache read and wrote, which are added to it; else OpenAI's prompt_tokens.
+                let input = match count(u, "input_tokens") {
+                    Some(n) => Some(
+                        ["cache_read_input_tokens", "cache_creation_input_tokens"]
+                            .iter()
+                            .filter_map(|k| count(u, k))
+                            .fold(n, u64::saturating_add),
+                    ),
+                    None => count(u, "prompt_tokens"),
+                };
+                let output = count(u, "output_tokens").or_else(|| count(u, "completion_tokens"));
+                (input, output)
+            }
+            (_, Some(u)) => {
+                let input = count(u, "promptTokenCount");
+                let output = match (count(u, "candidatesTokenCount"), count(u, "thoughtsTokenCount")) {
+                    (None, None) => None,
+                    (a, b) => Some(a.unwrap_or(0).saturating_add(b.unwrap_or(0))),
+                };
+                (input, output)
+            }
             _ => return None,
         };
         // One count without the other is a total that is short, not a zero.
         (input.is_some() || output.is_some()).then(|| Usage {
             input: input.unwrap_or(0),
             output: output.unwrap_or(0),
-            partial: input.is_none() || output.is_none(),
+            partial: input.is_none() || output.is_none() || unread,
         })
     }
 

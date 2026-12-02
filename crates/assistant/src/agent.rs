@@ -1398,6 +1398,8 @@ impl Agent {
                     .map(|s| s.to_string())
                     .or_else(|| payload.downcast_ref::<String>().cloned())
                     .unwrap_or_default();
+                // What the reply took may not have been counted before it failed.
+                self.usage.partial = true;
                 self.halt(
                     Entry::Error(INTERNAL_ERROR.into()),
                     "Not run: RustGIS ran into an internal error before this call.",

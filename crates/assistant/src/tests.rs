@@ -2712,6 +2712,14 @@ fn every_api_says_its_tokens_streamed_or_not() {
     let mut half = say("hi");
     half["usage"] = json!({"prompt_tokens": 120});
     assert_eq!(usage(Api::OpenAi, http(half.to_string())), Some(Usage { input: 120, output: 0, partial: true }));
+    // Both spellings of a count in one reply are counted once.
+    let mut both = say("hi");
+    both["usage"] = json!({"prompt_tokens": 120, "input_tokens": 120, "completion_tokens": 30, "output_tokens": 30});
+    assert_eq!(usage(Api::OpenAi, http(both.to_string())), Some(Usage { input: 120, output: 30, partial: false }));
+    // A count given but unreadable makes it short.
+    let mut odd = say("hi");
+    odd["usage"] = json!({"prompt_tokens": 120, "completion_tokens": "many"});
+    assert_eq!(usage(Api::OpenAi, http(odd.to_string())), Some(Usage { input: 120, output: 0, partial: true }));
     // Nonsense counts are none.
     for bad in [json!(3), json!([]), json!({"prompt_tokens": -1, "completion_tokens": "many"})] {
         plain["usage"] = bad;
