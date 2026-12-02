@@ -175,6 +175,9 @@ mod layout_legend_subtitle;
 #[path = "tests/layout_import_reads.rs"]
 mod layout_import_reads;
 
+#[path = "tests/layout_legend_patch.rs"]
+mod layout_legend_patch;
+
 #[path = "tests/layout_legend_sizes.rs"]
 mod layout_legend_sizes;
 
@@ -9047,6 +9050,9 @@ fn hostile_junk() -> Vec<Value> {
         json!({"kind": "legend", "element": 1, "classLabels": {"Countries": {"Africa": f64::MAX}}}),
         json!({"kind": "legend", "element": 1, "showCounts": [{"x": f64::MAX}]}),
         json!({"kind": "legend", "element": 1, "sizes": [{"x": f64::MAX}]}),
+        // A legend's patch: junk of the wrong type, and numbers far past its range.
+        json!({"kind": "legend", "element": 1, "patchWidth": [{"x": f64::MAX}], "patchHeight": "x".repeat(5000)}),
+        json!({"kind": "legend", "element": 1, "patchWidth": -1e308, "patchHeight": 1e308}),
         json!({"kind": "legend", "element": 1, "layerOrder": vec!["x".repeat(64); 1001]}),
         json!({"kind": "legend", "element": 1, "layerOrder": [{"Countries": [null]}, f64::MAX]}),
         json!({"kind": "legend", "element": 1, "layerOrder": f64::MAX}),
@@ -14397,6 +14403,7 @@ fn a_manual_legend_that_overflows_still_warns_and_a_fitted_one_does_not() {
         class_labels: &NO_CLASS_LABELS,
         show_counts: false,
         sizes: Default::default(),
+        patch: (16.0, 9.0),
     };
     // A box as wide as its rows at 9 points, and half-way between their heights at 9 and at 4.
     let (big, small) = (legend_sizes(&mut s, frame, &at(9.0))[0], legend_sizes(&mut s, frame, &at(4.0))[0]);
@@ -14453,6 +14460,7 @@ fn a_fit_that_cannot_make_a_legend_fit_says_so() {
         class_labels: &NO_CLASS_LABELS,
         show_counts: false,
         sizes: Default::default(),
+        patch: (16.0, 9.0),
     };
     let (big, small) = (legend_sizes(&mut s, frame, &at(9.0)), legend_sizes(&mut s, frame, &at(4.0)));
     // A box less than half as tall as its rows in six columns at 4 points: no fit makes them fit.
@@ -14536,6 +14544,7 @@ fn a_report_says_the_fitted_legends_on_its_layouts_that_no_longer_fit() {
         class_labels: &NO_CLASS_LABELS,
         show_counts: false,
         sizes: Default::default(),
+        patch: (16.0, 9.0),
     };
     let point = r#"{"type":"FeatureCollection","features":[{"type":"Feature","properties":{},"geometry":{"type":"Point","coordinates":[2.35,48.85]}}]}"#;
     let added = json!({"fileName": "extra.geojson", "text": point, "name": "Extra"});
@@ -14605,6 +14614,7 @@ fn a_fitted_legend_that_no_longer_fits_says_so_at_export() {
         class_labels: &NO_CLASS_LABELS,
         show_counts: false,
         sizes: Default::default(),
+        patch: (16.0, 9.0),
     };
     let point = r#"{"type":"FeatureCollection","features":[{"type":"Feature","properties":{},"geometry":{"type":"Point","coordinates":[2.35,48.85]}}]}"#;
     let added = json!({"fileName": "extra.geojson", "text": point, "name": "Extra"});
@@ -67275,4 +67285,66 @@ fn gp_batch_says_special_files_in_a_folder_apart_from_unreadable_entries() {
     assert!(said.iter().any(|n| n.contains("1 special file(s) (not regular files) skipped")), "{said:?}");
     assert!(!said.iter().any(|n| n.contains("unreadable")), "{said:?}");
     let _ = std::fs::remove_dir_all(&root);
+}
+
+/// `layer.addData` adds a Parquet file without a geometry column as a standalone table, with its
+/// columns' types and every row, and a GeoParquet still as a layer (#3539).
+#[test]
+fn parquet_without_geometry_is_added_as_a_standalone_table() {
+    use rustgis_data::{Dataset, Feature, Field, FieldType, Geometry, GeometryType, Value as Cell};
+    let fields = vec![
+        Field::new("CO_MUN_RES", FieldType::Integer),
+        Field::new("rate", FieldType::Double),
+        Field::new("name", FieldType::Text),
+        Field::new("open", FieldType::Boolean),
+        Field::new("day", FieldType::Date),
+        Field::new("at", FieldType::DateTime),
+    ];
+    let mut ds = Dataset::new("srag", GeometryType::None, fields.clone());
+    for i in 0..4i64 {
+        let attrs = vec![
+            Cell::Int(3_106_200 + i),
+            Cell::Float(0.25 * i as f64),
+            Cell::Text(format!("m{i}")),
+            Cell::Bool(i % 2 == 1),
+            Cell::Date(rustgis_data::Date::from_days(20_727 + i).unwrap()),
+            Cell::DateTime(rustgis_data::DateTime::local(1_790_856_000_000_000 + i).unwrap()),
+        ];
+        ds.features.push(Feature { id: i as u64 + 1, geometry: None, attrs });
+    }
+    let dir = std::env::temp_dir().join(format!("rustgis-parquet-table-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("INFLUD26.parquet");
+    std::fs::write(&path, rustgis_data::source::parquet::write(&ds).unwrap()).unwrap();
+    let mut s = Session::new(Project::default());
+    let r = s.run("layer.addData", &json!({"path": path})).unwrap();
+    assert_eq!(r["table"], "INFLUD26", "{r}");
+    let id = r["id"].as_u64().and_then(|i| u32::try_from(i).ok()).expect("a table id");
+    assert!(r.get("layer").is_none() && s.map().layers.is_empty(), "{r}");
+    let table = &s.project.table(id).expect("the table").dataset;
+    assert_eq!(table.geometry_type, GeometryType::None);
+    assert_eq!(table.fields, fields);
+    let rows: Vec<&Vec<Cell>> = table.features.iter().map(|f| &f.attrs).collect();
+    assert_eq!(rows, ds.features.iter().map(|f| &f.attrs).collect::<Vec<_>>());
+    // Its file is kept, which a tool's output may not write over.
+    assert_eq!(table.source.as_deref(), Some(path.to_str().unwrap()));
+
+    // The desktop app reads the table ahead, on a thread of its own, and lands it as the command.
+    let mut app = Session::new(Project::default());
+    let p = json!({"path": path.display().to_string()});
+    let ahead = crate::cmd::reads::read_ahead(&mut app, "layer.addData", &p).unwrap();
+    assert!(ahead.reads(), "read ahead");
+    let read = ahead.run(&rustgis_analysis::control::Control::new()).unwrap();
+    let r = crate::cmd::reads::read_land(&mut app, read).unwrap();
+    let id = r["id"].as_u64().and_then(|i| u32::try_from(i).ok()).expect("a table id");
+    assert_eq!(app.project.table(id).expect("the table").dataset.features.len(), 4, "{r}");
+    assert!(app.read_ahead.is_none() && app.map().layers.is_empty(), "{r}");
+
+    let mut points = Dataset::new("pts", GeometryType::Point, vec![Field::new("n", FieldType::Integer)]);
+    points.features.push(Feature { id: 1, geometry: Some(Geometry::Point(rustgis_geom::Coord::new(1.0, 2.0))), attrs: vec![Cell::Int(7)] });
+    let geo = dir.join("pts.parquet");
+    std::fs::write(&geo, rustgis_data::source::parquet::write(&points).unwrap()).unwrap();
+    let r = s.run("layer.addData", &json!({"path": geo})).unwrap();
+    assert!(r.get("layer").is_some() && r.get("table").is_none(), "{r}");
+    std::fs::remove_dir_all(&dir).ok();
 }
