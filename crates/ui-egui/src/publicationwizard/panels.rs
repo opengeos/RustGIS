@@ -186,20 +186,20 @@ pub(super) fn panels_step(ui: &mut egui::Ui, s: &Session, d: &mut Draft) {
                 }
             });
             if let Origin::Bookmark { map, name } = &mut p.origin {
-                let list = egui::ComboBox::from_id_salt("panel_bookmark")
-                    .selected_text(name.as_str())
-                    .width(ui.available_width().min(180.0))
-                    .truncate();
-                let list = list.show_ui(ui, |ui| {
-                    for mark in &marks {
-                        // Picked from the list of the map in view: it is that map's now.
-                        if ui.selectable_label(name == mark, *mark).clicked() {
-                            (*map, *name) = (MapOwner::of(s), (*mark).to_string());
+                // The box cuts its text at the width of its row, so the row is held to the box's width.
+                let list = ui.horizontal(|ui| {
+                    ui.set_max_width(ui.available_width().min(180.0));
+                    egui::ComboBox::from_id_salt("panel_bookmark").selected_text(name.as_str()).truncate().show_ui(ui, |ui| {
+                        for mark in &marks {
+                            // Picked from the list of the map in view: it is that map's now.
+                            if ui.selectable_label(name == mark, *mark).clicked() {
+                                (*map, *name) = (MapOwner::of(s), (*mark).to_string());
+                            }
                         }
-                    }
+                    })
                 });
                 let label = named(tl!("Bookmark"));
-                list.response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::ComboBox, true, &label));
+                list.inner.response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::ComboBox, true, &label));
             } else {
                 coordinate_fields(ui, &mut p.coords, "", 1.0, Some(&panel));
             }
