@@ -755,5 +755,14 @@ macro_rules! tl_raw {
 mod boundary_tests;
 #[cfg(all(test, target_os = "linux"))]
 pub(crate) mod pseudo;
+
+/// Whether the layout tests' long English is on, on this thread; never outside them.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn pseudo_on() -> bool {
+    #[cfg(all(test, target_os = "linux"))]
+    return pseudo::on();
+    #[cfg(not(all(test, target_os = "linux")))]
+    false
+}
 #[cfg(test)]
 mod tests;

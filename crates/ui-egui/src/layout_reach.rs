@@ -423,7 +423,13 @@ fn problems(h: &mut Harness, surface: &str, bare: &Bare) -> Vec<String> {
     for c in sideways {
         probe(h, c, "", &mut found);
     }
-    for (furthest, tallest, n) in clips.into_values() {
+    // In the order drawn: each scroll leaves its area where it stopped, so the order must not
+    // change from run to run.
+    let mut clips: Vec<_> = clips.into_values().collect();
+    clips.sort_by(|a, b| {
+        (a.0.rect.min.y, a.0.rect.min.x).partial_cmp(&(b.0.rect.min.y, b.0.rect.min.x)).unwrap_or(std::cmp::Ordering::Equal)
+    });
+    for (furthest, tallest, n) in clips {
         // How many it cuts: an area that cuts off one more is a new problem.
         let more = if n > 1 { format!(" and {} more", n - 1) } else { String::new() };
         probe(h, furthest, &more, &mut found);

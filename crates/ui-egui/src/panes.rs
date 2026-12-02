@@ -3696,6 +3696,11 @@ fn geolibre_card(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
 /// and, while another runner is in use, under the tools' heading. Once: on the card
 /// (`shown_below`), not when the Locate… error drawn below it already says it.
 fn geolibre_passed_over(app: &RustGisApp, ui: &mut Ui, t: &Tokens, shown_below: bool) {
+    // None under the layout tests, as `geolibre_status` says: what a machine has installed differs.
+    #[cfg(all(test, target_os = "linux"))]
+    if crate::i18n::pseudo::on() {
+        return;
+    }
     let Some(note) = rustgis_engine::cmd::gp::geolibre_passed_over() else { return };
     if shown_below && app.gp.install_error.as_deref() == Some(note.as_str()) {
         return;
@@ -4067,7 +4072,9 @@ fn geoprocessing(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
                 #[cfg(not(target_arch = "wasm32"))]
                 if let Some(e) = &app.gp.language_error {
                     ui.label(egui::RichText::new(e).size(11.0).color(t.red));
-                } else if let Some(e) = rustgis_engine::cmd::gp::geolibre_language_error(crate::i18n::current().code()) {
+                } else if let Some(e) =
+                    rustgis_engine::cmd::gp::geolibre_language_error(crate::i18n::current().code()).filter(|_| !crate::i18n::pseudo_on())
+                {
                     let e = crate::i18n::fmt("The kept tool translations can't be read: {error}", &[("error", &e)]);
                     ui.label(egui::RichText::new(e).size(11.0).color(t.red));
                 }
