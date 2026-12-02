@@ -208,8 +208,10 @@ const MAX_OPENED_DEPTH: usize = 32;
 /// project escapes it, so is longer than it and only so much nests; a `data` template (base64, a
 /// zip) isn't, hence the depth. A step that opens a text at that depth requires everything a release
 /// knows ([`CAPABILITIES`](super::CAPABILITIES)), so an older one refuses it instead of dropping what
-/// it can't see; nothing real nests that deep. The same goes past the bytes a project may hold in all the texts a walk reads. It bounds this walk only: the checks that read a
-/// style, layer or map given inline still start again from the top when that text is a project.
+/// it can't see; nothing real nests that deep. The same goes once the texts a walk has read add up
+/// to more than a project may hold, and then a text is not even decoded. It bounds this walk only:
+/// the checks that read a style, layer or map given inline still start again from the top when that
+/// text is a project.
 /// Always `false`, so that whatever walks the commands ([`command_uses`], a script's
 /// lines, a model's graph) visits every one of them. Text that isn't a project requires nothing,
 /// except at that depth, where a step that opens any text requires everything.
@@ -240,12 +242,19 @@ fn collect_opened_project(found: &RefCell<Vec<&'static str>>, seen: &Seen, depth
         // Asked before `found` is borrowed: the project's own walk never touches this cell.
         let cached = seen.read.borrow().get(&depth).and_then(|digests| digests.get(&digest)).cloned();
         names = cached.unwrap_or_else(|| {
-            let text = if tag == "data" { crate::cmd::items::inline_text(params).ok().flatten() } else { Some(Cow::Borrowed(source)) };
-            // What a walk reads is no more than a project may hold: past that, as at the depth limit,
-            // the text is not read and an older release must not open it.
+            // What a walk reads is no more than a project may hold: once that is spent, as at the
+            // depth limit, a text is not decoded or read and an older release must not open it.
+            let text = if seen.bytes.get() >= crate::project::max_bytes() {
+                None
+            } else if tag == "data" {
+                crate::cmd::items::inline_text(params).ok().flatten()
+            } else {
+                Some(Cow::Borrowed(source))
+            };
+            let spent = seen.bytes.get() >= crate::project::max_bytes();
             let bytes = seen.bytes.get().saturating_add(text.as_ref().map_or(0, |t| t.len() as u64));
             seen.bytes.set(bytes);
-            let names = if bytes > crate::project::max_bytes() {
+            let names = if spent || bytes > crate::project::max_bytes() {
                 super::CAPABILITIES.to_vec()
             } else {
                 #[cfg(test)]
@@ -2288,6 +2297,26 @@ mod tests {
             let mut known = crate::project::CAPABILITIES.to_vec();
             known.sort_unstable();
             assert_eq!(all, known, "past it");
+        });
+    }
+
+    /// Once the budget of bytes is spent, a `data` template isn't inflated at all: it requires
+    /// everything without being decoded, which an undecodable one shows (it requires nothing when
+    /// it is decoded and fails).
+    #[test]
+    fn a_walk_that_has_spent_its_bytes_decodes_no_more() {
+        let (first, _) =
+            Project::from_json(include_str!("../../../schema/fixtures/layout_extent_indicators.rgis")).unwrap().saved_text(None).unwrap();
+        crate::project::with_max_bytes(first.len() as u64, || {
+            let (seen, found) = (Seen::default(), RefCell::new(Vec::new()));
+            collect_opened_project(&found, &seen, 0, "project.openText", &json!({"text": first}));
+            assert_eq!(found.take(), ["layout-extent-indicators"], "within the budget");
+            collect_opened_project(&found, &seen, 0, "project.fromTemplate", &json!({"data": "not base64!"}));
+            let mut all = found.take();
+            all.sort_unstable();
+            let mut known = crate::project::CAPABILITIES.to_vec();
+            known.sort_unstable();
+            assert_eq!(all, known, "the budget is spent before it is decoded");
         });
     }
 
