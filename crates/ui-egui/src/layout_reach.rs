@@ -351,11 +351,13 @@ fn problems(h: &mut Harness, surface: &str, bare: &Bare) -> Vec<String> {
     // own surfaces, not again on each of the rest, unless this surface moves or narrows it.
     let whole_window = surface.starts_with("ribbon ") || surface.starts_with("start ");
     let here: Vec<&Control> = all.iter().filter(|c| whole_window || !unmoved(bare, c)).collect();
-    let mut overlaps = BTreeSet::new();
+    // Each pair once, by its controls: two pairs of the same names are two problems.
+    let mut overlaps: HashMap<(u64, u64), String> = HashMap::new();
     let mut note = |a: &Control, b: &Control| {
         // Named in the order drawn, so one pair is one line however it was found.
         let (a, b) = if (a.rect.min.y, a.rect.min.x) <= (b.rect.min.y, b.rect.min.x) { (a, b) } else { (b, a) };
-        overlaps.insert(format!("{at}: overlap {} and {}", a.name(), b.name()));
+        let ids = (a.id.value().min(b.id.value()), a.id.value().max(b.id.value()));
+        overlaps.entry(ids).or_insert_with(|| format!("{at}: overlap {} and {}", a.name(), b.name()));
     };
     // The window's own controls, left where they are, aren't checked again, but nothing of this
     // surface may lie on them.
@@ -429,6 +431,8 @@ fn problems(h: &mut Harness, surface: &str, bare: &Bare) -> Vec<String> {
             probe(h, tallest, "", &mut found);
         }
     }
+    let mut overlaps: Vec<String> = overlaps.into_values().collect();
+    overlaps.sort();
     found.extend(overlaps);
     // Two controls of one name can't share a line.
     let mut seen: HashMap<String, usize> = HashMap::new();
@@ -782,6 +786,20 @@ fn problems_are_seen() {
         ui.put(Rect::from_min_size(egui::pos2(20.0, 80.0), vec2(120.0, 30.0)), egui::Button::new("Wide"));
         ui.put(Rect::from_min_size(egui::pos2(40.0, 86.0), vec2(16.0, 16.0)), egui::Button::new("x"));
     };
+    // Two pairs of the same names: two lines.
+    let twice = |ui: &mut egui::Ui| {
+        for y in [20.0, 80.0] {
+            ui.put(Rect::from_min_size(egui::pos2(20.0, y), vec2(120.0, 30.0)), egui::Button::new("Delete"));
+            ui.put(Rect::from_min_size(egui::pos2(90.0, y), vec2(120.0, 30.0)), egui::Button::new("Rename"));
+        }
+    };
+    assert_eq!(
+        draw(twice),
+        [
+            "start test at 300: overlap Button \"Delete\" and Button \"Rename\"",
+            "start test at 300: overlap Button \"Delete\" and Button \"Rename\" (2)"
+        ]
+    );
     // Named as a tab and its close button, but not one on the other's end: still on each other.
     let named = |ui: &mut egui::Ui| {
         ui.put(Rect::from_min_size(egui::pos2(20.0, 20.0), vec2(120.0, 30.0)), egui::Button::new("Project"));

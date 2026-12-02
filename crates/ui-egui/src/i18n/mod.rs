@@ -421,6 +421,10 @@ pub fn tr_raw(lang: Lang, s: &str) -> &str {
         return t;
     }
     if lang == Lang::EN {
+        #[cfg(all(test, target_os = "linux"))]
+        if pseudo::on() {
+            return pseudo::pad(s);
+        }
         return s;
     }
     plugin_tr_raw(lang, s).unwrap_or(s)
