@@ -67598,6 +67598,41 @@ fn fields_is_refused_where_it_isnt_read_and_null_is_left_out() {
     assert_eq!(s.map().layers.len(), 1);
 }
 
+/// A Parquet table by its web address is read by range: its footer, then only the chunks of the
+/// columns "fields" names, so a large column left out is never fetched; without "fields", every
+/// column (#3539).
+#[test]
+fn a_parquet_table_by_address_fetches_only_the_columns_named() {
+    use rustgis_data::{Dataset, Feature, Field, FieldType, GeometryType, Value as Cell};
+    let fields = vec![Field::new("a", FieldType::Integer), Field::new("big", FieldType::Text)];
+    let mut ds = Dataset::new("t", GeometryType::None, fields);
+    let mut seed = 7u64;
+    for i in 1..=40_000u64 {
+        // Text that doesn't compress, so the column left out is most of the file.
+        let big: String = (0..64)
+            .map(|_| {
+                seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
+                char::from(b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"[(seed >> 58) as usize])
+            })
+            .collect();
+        ds.features.push(Feature { id: i, geometry: None, attrs: vec![Cell::Int(i as i64), Cell::Text(big)] });
+    }
+    let file = rustgis_data::source::parquet::write(&ds).unwrap();
+    let size = file.len();
+    let (base, sent) = serve_ranges(file);
+    let mut s = Session::new(Project::default());
+    s.run("layer.addUrl", &json!({"url": format!("{base}/chosen.parquet"), "fields": ["a"]})).unwrap();
+    let fetched = sent.load(std::sync::atomic::Ordering::Relaxed);
+    assert!(fetched < size / 3, "{fetched} of {size} bytes fetched");
+    let t = s.project.tables.iter().find(|t| t.name == "chosen").expect("a table");
+    let names: Vec<&str> = t.fields.iter().map(|f| f.name.as_str()).collect();
+    assert_eq!((names, t.features.len()), (vec!["a"], 40_000));
+    s.run("layer.addUrl", &json!({"url": format!("{base}/all.parquet")})).unwrap();
+    let t = s.project.tables.iter().find(|t| t.name == "all").expect("a table");
+    assert_eq!((t.fields.len(), t.features.len()), (2, 40_000));
+    assert!(s.map().layers.is_empty());
+}
+
 /// A GeoParquet layer by its web address, read in place, is refused with "fields" rather than read
 /// with every column; text sent to layer.addDataText says it ignores "fields" (#3539).
 #[test]

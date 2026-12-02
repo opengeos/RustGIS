@@ -5601,6 +5601,19 @@ fn add_url_as_given(s: &mut Session, p: &Value) -> CmdResult {
         let opened = rustgis_data::source::open_url_blocking(&crate::service_logins::fetch_url(anonymous, url));
         match opened {
             Ok(src) => return add_remote(s, p, url, src),
+            // A Parquet table: by range, only the chunks of its columns read (#3539). In the
+            // browser, and in the app (which downloads what it can't read in place), downloaded.
+            #[cfg(not(target_arch = "wasm32"))]
+            Err(e) if e.to_string().contains(rustgis_data::source::parquet::TABLE_BY_ADDRESS) => {
+                let address = crate::service_logins::fetch_url(anonymous, url);
+                let read = rustgis_data::source::read_table_url_blocking(&address, chosen_fields(p)?).map_err(|e| {
+                    let e = e.to_string();
+                    if e.starts_with(url) { e } else { format!("{url}: {e}") }
+                })?;
+                if let Some(read) = read {
+                    return add_read(s, p, read, b(p, "zoom"));
+                }
+            }
             Err(e) if e.to_string().contains(rustgis_data::source::remote::READ_WHOLE) => {}
             Err(e) => {
                 let e = e.to_string();
