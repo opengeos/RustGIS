@@ -741,10 +741,57 @@ pub(crate) fn read_chunk<R: Read + Seek>(
         return Ok((c.samples, c.gaps));
     }
     match dec.read_chunk(index) {
-        Ok(v) => Ok((v, None)),
+        Ok(v) => {
+            // Several samples a byte: unpacked, a byte each, the chunk's rows as wide as its data.
+            let row = chunk_columns(dec, index).saturating_mul(samples_in_chunk(dec));
+            Ok((unpack_bits(dec, v, row)?, None))
+        }
         Err(e) if lzw(dec) => super::lzw::chunk(dec, index).map(|v| (v, None)).map_err(|_| err(e)),
         Err(e) => Err(err(e)),
     }
+}
+
+/// The columns chunk `index` (counting through every plane) of the current image holds: a strip's,
+/// the image's width; a tile's, its width cut at the image's right edge, as the decoder gives them.
+fn chunk_columns<R: Read + Seek>(dec: &mut Decoder<R>, index: u32) -> usize {
+    let Ok((w, h)) = dec.dimensions() else { return 0 };
+    let Some(tw) = dec.find_tag_unsigned::<u32>(Tag::TileWidth).ok().flatten().filter(|t| *t > 0) else { return w as usize };
+    let th = dec.find_tag_unsigned::<u32>(Tag::TileLength).ok().flatten().filter(|t| *t > 0).unwrap_or(tw);
+    let across = w.div_ceil(tw).max(1);
+    let per_plane = across.saturating_mul(h.div_ceil(th)).max(1);
+    let x0 = u64::from((index % per_plane) % across) * u64::from(tw);
+    u64::from(tw).min(u64::from(w).saturating_sub(x0)) as usize
+}
+
+/// Samples a pixel of one of the current image's chunks: one when its bands are stored apart.
+fn samples_in_chunk<R: Read + Seek>(dec: &mut Decoder<R>) -> usize {
+    if dec.find_tag_unsigned::<u16>(Tag::PlanarConfiguration).ok().flatten() == Some(2) { 1 } else { samples(dec) }
+}
+
+/// Samples of fewer than 8 bits (1, 2 or 4), packed several to a byte in rows of `row` samples that
+/// each start on a byte, as the decoder gives them: each in a byte of its own. Others are as they
+/// are. A FillOrder of 2 (the first sample in a byte's lowest bits) is read as such.
+fn unpack_bits<R: Read + Seek>(dec: &mut Decoder<R>, buf: DecodingResult, row: usize) -> Result<DecodingResult> {
+    let bits = usize::from(bits(dec));
+    let DecodingResult::U8(packed) = buf else { return Ok(buf) };
+    if !matches!(bits, 1 | 2 | 4) || row == 0 {
+        return Ok(DecodingResult::U8(packed));
+    }
+    let lsb_first = dec.find_tag_unsigned::<u16>(Tag::FillOrder).ok().flatten() == Some(2);
+    let row_bytes = (row * bits).div_ceil(8);
+    let rows = packed.len() / row_bytes;
+    let n = rows.checked_mul(row).filter(|n| *n <= decoding_limit()).ok_or_else(|| err("a strip or tile is too large to read"))?;
+    let mut out = Vec::new();
+    out.try_reserve_exact(n).map_err(|_| err("a strip or tile is too large to read"))?;
+    let mask = (1u8 << bits) - 1;
+    for line in packed.chunks_exact(row_bytes) {
+        for i in 0..row {
+            let at = i * bits;
+            let byte = line.get(at / 8).map_or(0, |b| if lsb_first { b.reverse_bits() } else { *b });
+            out.push((byte >> (8 - bits - at % 8)) & mask);
+        }
+    }
+    Ok(DecodingResult::U8(out))
 }
 
 /// Turns a JPEG-compressed image's three YCbCr bands into red, green and blue in place, with the
@@ -2012,9 +2059,9 @@ fn read_image(
     if planar && nbands > 1 && tiled && !planar_tiles && decimate_by == 1 && padded {
         return Err(err("tiled bands stored apart at fewer than 8 bits a sample aren't supported"));
     }
-    // A large image, from a file, is read a chunk at a time on several threads (not one of
-    // fewer than 8 bits a sample, whose chunks pack several pixels to a byte).
-    let chunked = open.is_some() && n >= 1 << 20 && bits(&mut dec) >= 8;
+    // A large image, from a file, is read a chunk at a time on several threads ([`read_chunk`]
+    // unpacks samples of fewer than 8 bits).
+    let chunked = open.is_some() && n >= 1 << 20;
     // The decoder has no LERC codec: such an image is read a chunk at a time, every chunk decoded
     // by [`super::lerc`] (#1818).
     let lerc = super::lerc::is_lerc(&mut dec);
@@ -2023,9 +2070,6 @@ fn read_image(
     let by_chunk = decimate_by > 1 || extra_samples || planar_tiles || chunked || lerc || span.is_some();
     let (chunk_count, absent) = super::lerc::Table::default().chunks(&mut dec);
     let sparse = !by_chunk && absent > 0;
-    if absent > 0 && bits(&mut dec) < 8 {
-        return Err(err("a sparse file of fewer than 8 bits a sample isn't supported"));
-    }
     let whole = if by_chunk || sparse {
         None
     } else {
@@ -2034,7 +2078,7 @@ fn read_image(
             Ok(_) => Some(buf),
             // An LZW image the decoder fails on is read a chunk at a time, the chunks it fails on
             // decoded by [`read_chunk`] (issue #350).
-            Err(_) if lzw(&mut dec) && bits(&mut dec) >= 8 => None,
+            Err(_) if lzw(&mut dec) => None,
             Err(e) => return Err(err(e)),
         }
     };
@@ -2051,6 +2095,9 @@ fn read_image(
                 }
             }
         }
+        // Samples of fewer than 8 bits come packed, each row starting on a byte (a band's rows
+        // after another's, when they are stored apart).
+        let buf = unpack_bits(&mut dec, buf, ow as usize * if planar { 1 } else { nbands })?;
         let (values, dt) = to_f32(buf, (ow as usize, oh as usize))?;
         if values.len() < n.saturating_mul(nbands) {
             return Err(err("couldn't read every band"));
@@ -5034,6 +5081,139 @@ mod tests {
                         }
                     }
                 }
+            }
+        }
+    }
+
+    /// A little-endian TIFF of one band of `bits` a sample (1, 2 or 4), `w` × `h`, uncompressed or (with
+    /// `lzw`) LZW-compressed: in
+    /// strips of `rows` rows, or in tiles of `tile` a side, each row of a chunk starting on a byte,
+    /// pixel (x, y) being `pixel(x, y)`; with `lsb_first`, FillOrder 2.
+    fn packed_tiff(
+        w: u32,
+        h: u32,
+        bits: u32,
+        (rows, tile): (u32, Option<u32>),
+        lsb_first: bool,
+        lzw: bool,
+        pixel: impl Fn(u32, u32) -> u8,
+    ) -> Vec<u8> {
+        let (cw, ch) = tile.map_or((w, rows), |t| (t, t));
+        let (across, down) = (w.div_ceil(cw), h.div_ceil(ch));
+        let mut out = vec![b'I', b'I', 42, 0, 0, 0, 0, 0];
+        let (mut offsets, mut counts) = (Vec::new(), Vec::new());
+        for c in 0..across * down {
+            let (x0, y0) = ((c % across) * cw, (c / across) * ch);
+            // A tile holds its padding; a strip only the image's rows, and its columns to the edge.
+            let (cols, lines) = if tile.is_some() { (cw, ch) } else { (w, ch.min(h - y0)) };
+            let (start, mut raw) = (out.len(), Vec::new());
+            for y in y0..y0 + lines {
+                let mut line = vec![0u8; (cols * bits).div_ceil(8) as usize];
+                for x in 0..cols {
+                    let v = if x0 + x < w && y < h { pixel(x0 + x, y) } else { 0 };
+                    let at = x * bits;
+                    line[(at / 8) as usize] |= v << (8 - bits - at % 8);
+                }
+                if lsb_first {
+                    line.iter_mut().for_each(|b| *b = b.reverse_bits());
+                }
+                raw.extend(line);
+            }
+            if lzw {
+                raw = weezl::encode::Encoder::with_tiff_size_switch(weezl::BitOrder::Msb, 8).encode(&raw).unwrap();
+            }
+            out.extend(raw);
+            offsets.push(start as u32);
+            counts.push((out.len() - start) as u32);
+        }
+        let shorts = |v: u16| v.to_le_bytes().to_vec();
+        let longs = |v: &[u32]| v.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>();
+        let (at, count) = if tile.is_some() { (324u16, 325u16) } else { (273, 279) };
+        let mut e: Vec<(u16, u16, u32, Vec<u8>)> = vec![
+            (256, 4, 1, longs(&[w])),
+            (257, 4, 1, longs(&[h])),
+            (258, 3, 1, shorts(bits as u16)),
+            (259, 3, 1, shorts(if lzw { 5 } else { 1 })),
+            (262, 3, 1, shorts(1)),
+            (266, 3, 1, shorts(if lsb_first { 2 } else { 1 })),
+            (277, 3, 1, shorts(1)),
+            (284, 3, 1, shorts(1)),
+        ];
+        match tile {
+            Some(t) => e.extend([(322, 4, 1, longs(&[t])), (323, 4, 1, longs(&[t]))]),
+            None => e.push((278, 4, 1, longs(&[rows]))),
+        }
+        e.push((at, 4, offsets.len() as u32, longs(&offsets)));
+        e.push((count, 4, counts.len() as u32, longs(&counts)));
+        e.sort_by_key(|x| x.0);
+        out.resize(out.len().next_multiple_of(2), 0);
+        let ifd = out.len();
+        out[4..8].copy_from_slice(&(ifd as u32).to_le_bytes());
+        let mut data_at = ifd + 2 + 12 * e.len() + 4;
+        let (mut table, mut data): (Vec<u8>, Vec<u8>) = (Vec::new(), Vec::new());
+        for (tag, ty, n, bytes) in &e {
+            table.extend(tag.to_le_bytes());
+            table.extend(ty.to_le_bytes());
+            table.extend(n.to_le_bytes());
+            if bytes.len() > 4 {
+                table.extend((data_at as u32).to_le_bytes());
+                data_at += bytes.len();
+                data.extend(bytes);
+            } else {
+                let mut b = bytes.clone();
+                b.resize(4, 0);
+                table.extend(b);
+            }
+        }
+        out.extend((e.len() as u16).to_le_bytes());
+        out.extend(table);
+        out.extend([0; 4]);
+        out.extend(data);
+        out
+    }
+
+    /// Samples of 1, 2 and 4 bits are read, each a byte, in strips and tiles, either bit order, on
+    /// one thread or several, every pixel or every other, and a tile at a time in place.
+    #[test]
+    fn samples_of_fewer_than_8_bits_are_read() {
+        for bits in [1u32, 2, 4] {
+            let top = (1u32 << bits) - 1;
+            let pixel = move |x: u32, y: u32| ((x * 7 + y * 3) % (top + 1)) as u8;
+            for layout in [(5, None), (64, None), (1, Some(32))] {
+                for lsb_first in [false, true] {
+                    // 37 columns: rows that don't end on a byte.
+                    let bytes = packed_tiff(37, 21, bits, layout, lsb_first, false, pixel);
+                    let r = read(std::io::Cursor::new(&bytes), "packed").unwrap();
+                    let at = format!("{bits} bits, {layout:?}, lsb first {lsb_first}");
+                    assert_eq!((r.width, r.height, r.data_type.as_str()), (37, 21, "UInt8"), "{at}");
+                    for (x, y) in [(0, 0), (1, 0), (8, 3), (36, 0), (36, 20), (17, 11)] {
+                        assert_eq!(r.value(0, i64::from(x), i64::from(y)), Some(f32::from(pixel(x, y))), "{at}: {x}, {y}");
+                    }
+                }
+            }
+            // A million pixels, on several threads, then every other.
+            let big = packed_tiff(1100, 1000, bits, (16, None), false, false, pixel);
+            for (max, k) in [(usize::MAX, 1u32), (300_000, 2)] {
+                let r = read_threaded(&big, max).unwrap();
+                for (x, y) in [(0, 0), (1099, 999), (513, 77)] {
+                    let (x, y) = (x / k * k, y / k * k);
+                    assert_eq!(r.value(0, i64::from(x / k), i64::from(y / k)), Some(f32::from(pixel(x, y))), "{bits} bits, every {k}");
+                }
+            }
+            // A tile at a time, as a file read in place is.
+            let tiled = packed_tiff(37, 21, bits, (1, Some(16)), false, false, pixel);
+            let mut dec = Decoder::new(reader(std::io::Cursor::new(&tiled)).unwrap()).unwrap();
+            let (chunk, _) = read_chunk(&mut dec, 2, &mut super::super::lerc::Table::default()).unwrap();
+            let DecodingResult::U8(edge) = chunk else { panic!("not bytes") };
+            assert_eq!((edge.len(), edge[0], edge[4]), (5 * 16, pixel(32, 0), pixel(36, 0)), "{bits} bits, the right edge tile");
+            // LZW, by our decoder (which the decoder's failures fall back to) as by the crate's.
+            for lsb_first in [false, true] {
+                let packed = packed_tiff(37, 21, bits, (1, Some(16)), lsb_first, true, pixel);
+                let mut dec = Decoder::new(reader(std::io::Cursor::new(&packed)).unwrap()).unwrap();
+                let DecodingResult::U8(ours) = super::super::lzw::chunk(&mut dec, 2).unwrap() else { panic!("not bytes") };
+                assert_eq!(ours, edge, "{bits} bits, lsb first {lsb_first}");
+                let r = read(std::io::Cursor::new(&packed), "lzw").unwrap();
+                assert_eq!(r.value(0, 36, 20), Some(f32::from(pixel(36, 20))), "{bits} bits, lsb first {lsb_first}");
             }
         }
     }

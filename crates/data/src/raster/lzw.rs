@@ -36,7 +36,7 @@ pub(crate) fn chunk<R: Read + Seek>(dec: &mut Decoder<R>, index: u32) -> Result<
     }
     let bits = dec.find_tag_unsigned_vec::<u16>(Tag::BitsPerSample).ok().flatten().unwrap_or_else(|| vec![1]);
     let bps = *bits.first().unwrap_or(&1);
-    if bits.iter().any(|b| *b != bps) || !matches!(bps, 8 | 16 | 32 | 64) {
+    if bits.iter().any(|b| *b != bps) || !matches!(bps, 1 | 2 | 4 | 8 | 16 | 32 | 64) {
         return Err(err(format!("{bps}-bit LZW samples aren't supported")));
     }
     let format = dec.find_tag_unsigned_vec::<u16>(Tag::SampleFormat).ok().flatten().and_then(|v| v.first().copied()).unwrap_or(1);
@@ -53,7 +53,12 @@ pub(crate) fn chunk<R: Read + Seek>(dec: &mut Decoder<R>, index: u32) -> Result<
     let dw = if tiled { cw.min(w.saturating_sub(x0)) } else { w } as usize;
     let dh = ch.min(h.saturating_sub(y0)) as usize;
     let size = usize::from(bps / 8);
-    let row_bytes = (cw as usize).checked_mul(samples).and_then(|n| n.checked_mul(size)).ok_or_else(|| err("a chunk is too large"))?;
+    // Of fewer than 8 bits, a row's samples are packed and the row ends on a byte.
+    let row_bytes = (cw as usize)
+        .checked_mul(samples)
+        .and_then(|n| n.checked_mul(usize::from(bps)))
+        .map(|bits| bits.div_ceil(8))
+        .ok_or_else(|| err("a chunk is too large"))?;
     // A tile holds every row, padded; a strip holds only the image's.
     let rows = if tiled { ch as usize } else { dh };
     let need = row_bytes.checked_mul(rows).filter(|n| *n <= MAX_CHUNK_BYTES).ok_or_else(|| err("a chunk is too large"))?;
@@ -77,6 +82,25 @@ pub(crate) fn chunk<R: Read + Seek>(dec: &mut Decoder<R>, index: u32) -> Result<
     // Every image row must be there; a tile's padding rows may be left out.
     if decoded.len() < row_bytes.saturating_mul(dh) {
         return Err(err("an LZW chunk is shorter than its strip or tile"));
+    }
+
+    // Packed samples, unpacked a byte each (as `geotiff::read_chunk` unpacks the decoder's), the
+    // rows cut to the image's columns. No predictor applies to them.
+    if bps < 8 {
+        if predictor != 1 {
+            return Err(err(format!("predictor {predictor} isn't supported for {bps}-bit samples")));
+        }
+        let lsb_first = tag(dec, Tag::FillOrder) == Some(2);
+        let (bits, mask) = (usize::from(bps), (1u8 << bps) - 1);
+        let mut out = Vec::with_capacity(dw * dh * samples);
+        for row in decoded.chunks(row_bytes).take(dh) {
+            for i in 0..dw * samples {
+                let at = i * bits;
+                let byte = row.get(at / 8).map_or(0, |b| if lsb_first { b.reverse_bits() } else { *b });
+                out.push((byte >> (8 - bits - at % 8)) & mask);
+            }
+        }
+        return Ok(DecodingResult::U8(out));
     }
 
     let little = matches!(dec.byte_order(), ByteOrder::LittleEndian);
