@@ -2520,9 +2520,12 @@ fn render_pass(
         // Owner synchronization has already run. Repeating it on the copy could consume a
         // shared pending result before its owner installs it, even for a plain chunk source.
         let mut output = if backend.is_gpu() {
-            gpu_turned(&mut snapshot, &view, full_res_rasters, true, failed_source, env)
-                .map(RenderOutput::Gpu)
-                .or_else(|| render_tilted(&mut snapshot, &view, full_res_rasters, true, failed_source, env).map(RenderOutput::Cpu))
+            let counted = approximations::obstacles_counted();
+            gpu_turned(&mut snapshot, &view, full_res_rasters, true, failed_source, env).map(RenderOutput::Gpu).or_else(|| {
+                // The bands are drawn again: what the attempt left out is counted once.
+                approximations::obstacles_uncount(counted);
+                render_tilted(&mut snapshot, &view, full_res_rasters, true, failed_source, env).map(RenderOutput::Cpu)
+            })
         } else {
             render_tilted(&mut snapshot, &view, full_res_rasters, true, failed_source, env).map(RenderOutput::Cpu)
         };
@@ -2542,12 +2545,15 @@ fn render_pass(
     }
     {
         let view = View { camera, ..*view };
+        let counted = approximations::obstacles_counted();
         if backend.is_gpu()
             && (camera.pitch != 0.0 || camera.bearing != 0.0)
             && let Some(scene) = gpu_turned(map, &view, full_res_rasters, false, failed_source, env)
         {
             return Some(RenderOutput::Gpu(scene));
         }
+        // A frame gone to the CPU draws its bands again: what the GPU's attempt left out is counted once.
+        approximations::obstacles_uncount(counted);
         if camera.pitch != 0.0 {
             return render_tilted(map, &view, full_res_rasters, false, failed_source, env).map(RenderOutput::Cpu);
         }
@@ -9594,7 +9600,7 @@ impl ObstacleMerge {
                     // Each point is within half a diagonal of the point's centre: the first merge
                     // grows the obstacle by that, the next ones hold what it covers.
                     let half = std::f32::consts::FRAC_1_SQRT_2;
-                    held.r = if merged { held.r.max(o.r + half) } else { held.r.max(o.r) + half };
+                    held.r = (if merged { held.r.max(o.r + half) } else { held.r.max(o.r) + half }).min(MAX_OBSTACLE_REACH);
                     cell.get_mut().1 = true;
                     (held.x, held.y) = (key.0 as f32, key.1 as f32);
                     if held.owner != o.owner {

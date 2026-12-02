@@ -895,3 +895,31 @@ fn standing_markers_share_the_frames_limit_and_are_none_when_paused() {
     m.label_display.paused = true;
     assert!(upright_obstacles(&m, &shown, &markers, 0).is_empty());
 }
+
+/// A view drawn on the GPU that falls back to the CPU draws its bands again: what the first
+/// attempt counted as left out is put back as it was, not counted twice.
+#[test]
+fn a_fallback_does_not_count_what_it_left_out_twice() {
+    approximations::take();
+    approximations::obstacles_left_out("hospitals", 4);
+    let before = approximations::obstacles_counted();
+    approximations::obstacles_left_out("hospitals", 4);
+    approximations::obstacles_left_out("clinics", 2);
+    approximations::obstacles_uncount(before);
+    approximations::obstacles_left_out("hospitals", 4);
+    let said = approximations::take();
+    assert!(said.iter().any(|t| t.starts_with("hospitals: 8 points in view")), "{said:?}");
+    assert!(!said.iter().any(|t| t.starts_with("clinics")), "{said:?}");
+}
+
+/// A merged obstacle still reaches no more than the limit the guide says.
+#[test]
+fn merged_obstacles_reach_no_more_than_the_limit() {
+    let mut list = Vec::new();
+    let mut merge = ObstacleMerge::default();
+    for i in 0..5 {
+        merge.add(&mut list, Obstacle { owner: (2, i), x: 10.2, y: 10.1, r: MAX_OBSTACLE_REACH, weight: 5 }, usize::MAX);
+    }
+    assert_eq!(list.len(), 1);
+    assert!(list[0].r <= MAX_OBSTACLE_REACH, "{}", list[0].r);
+}
