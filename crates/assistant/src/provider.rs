@@ -1213,7 +1213,8 @@ fn anthropic_assembled(events: &[Value]) -> Value {
                     message[k] = v.clone();
                 }
                 // The counts at the end replace those of the start, kind by kind.
-                for (k, v) in e.get("usage").and_then(Value::as_object).into_iter().flatten().filter(|(_, v)| v.is_u64()) {
+                // Unreadable ones too, so the reading of them says the total is short.
+                for (k, v) in e.get("usage").and_then(Value::as_object).into_iter().flatten() {
                     if !message["usage"].is_object() {
                         message["usage"] = json!({});
                     }

@@ -2701,6 +2701,12 @@ fn every_api_says_its_tokens_streamed_or_not() {
     let end = json!({"type": "message_delta", "delta": {"stop_reason": "end_turn"}, "usage": {"output_tokens": 30}});
     assert_eq!(usage(Api::Anthropic, stream(&[start, block, end, json!({"type": "message_stop"})])), want);
 
+    let start = json!({"type": "message_start", "message": {"usage": {"input_tokens": 120, "output_tokens": 1}}});
+    let block = json!({"type": "content_block_start", "index": 0, "content_block": {"type": "text", "text": "hi"}});
+    let odd = json!({"type": "message_delta", "delta": {"stop_reason": "end_turn"}, "usage": {"output_tokens": "many"}});
+    let got = usage(Api::Anthropic, stream(&[start, block, odd, json!({"type": "message_stop"})]));
+    assert!(got.is_some_and(|u| u.partial && u.input == 120), "an unreadable final count is short: {got:?}");
+
     let gemini = json!({"candidates": [{"content": {"parts": [{"text": "hi"}]}, "finishReason": "STOP"}],
         "usageMetadata": {"promptTokenCount": 120, "candidatesTokenCount": 10, "thoughtsTokenCount": 20}});
     assert_eq!(usage(Api::Gemini, stream(&[gemini])), want);

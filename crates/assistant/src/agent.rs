@@ -899,6 +899,11 @@ impl Agent {
         }
         // A model that doesn't read images refuses them every time (some servers with a 500):
         // asked again at once without them, not retried as an outage.
+        // Counted before any retry: a reply retried may still have been charged for. One that
+        // doesn't say is noted, so the total isn't taken for the whole.
+        if let Ok(reply) = &parsed {
+            self.usage.add(reply.usage.unwrap_or(provider::Usage { partial: true, ..Default::default() }));
+        }
         let images_refused = matches!(&parsed, Err(e) if self.sent_images_to.as_ref().is_some_and(|to| !self.no_images.contains(to))
             && provider::refuses_images(e));
         if self.retries < MAX_RETRIES
@@ -923,8 +928,6 @@ impl Agent {
         }
         self.retries = 0;
         if let Ok(reply) = &parsed {
-            // A request that doesn't say is noted, so the total isn't taken for the whole.
-            self.usage.add(reply.usage.unwrap_or(provider::Usage { partial: true, ..Default::default() }));
             self.transcript.extend(reply.notes.iter().cloned().map(Entry::Note));
         }
         if let State::Compacting { upto, resume } = self.state {
