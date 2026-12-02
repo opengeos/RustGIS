@@ -196,6 +196,20 @@ fn a_grid_of_no_step_draws_nothing() {
     assert!(texts(&report).is_empty(), "{:?}", texts(&report));
 }
 
+/// QGIS still draws a zebra or line border frame for a grid of no step: said as left out; one
+/// of ticks (drawn at lines it hasn't) isn't.
+#[test]
+fn a_grid_of_no_step_keeps_its_frame_said() {
+    let frames = "its print layouts' map grids' zebra, line border and nautical frames (1)";
+    for (style, said) in [("1", true), ("5", true), ("6", true), ("7", true), ("0", false), ("2", false)] {
+        let mut report = Report::default();
+        let p = read(&project("EPSG:2056", &plain(&format!(r#"intervalX="0" intervalY="0" gridFrameStyle="{style}""#))), &mut report);
+        assert_eq!(grid_of(&p), None);
+        let want: &[&str] = if said { &[frames] } else { &[] };
+        assert_eq!(texts(&report), want, "{style}");
+    }
+}
+
 /// QGIS's plain decimals print no degree sign, and its minutes and seconds are unpadded and
 /// always written: all said; decimals with a suffix are written alike.
 #[test]
@@ -634,7 +648,7 @@ fn a_page_step_converts_in_its_maps_system_however_spelled() {
 /// or lines straight across, nothing.
 #[test]
 fn sides_of_one_kind_on_askew_lines_are_said() {
-    let askew = "map grids' annotations on sides set to latitudes or longitudes only, on a map their lines cross askew, showing both kinds on the sides they cross";
+    let askew = "map grids' annotations on sides set to latitudes or longitudes only, on a map their lines cross askew, labelled as if straight: a side kept shows both kinds, one left off neither";
     let wgs84 = r#"<spatialrefsys><authid>EPSG:4326</authid></spatialrefsys>"#;
     let utm = r#"<spatialrefsys><authid>EPSG:32632</authid></spatialrefsys>"#;
     let sides = r#"topAnnotationDisplay="2" leftAnnotationDisplay="1" annotationFormat="3" annotationPrecision="2" intervalX="0.01" intervalY="0.01""#;
@@ -683,6 +697,30 @@ fn sides_of_one_kind_on_askew_lines_are_said() {
         assert_eq!(grid_of(&p).unwrap().edges, GridEdges { top: true, bottom: true, left: true, right: true });
         assert_eq!(texts(&report).iter().any(|t| t.contains(askew)), said, "{crs} {g}: {:?}", texts(&report));
     }
+}
+
+/// On askew lines, a top side of latitudes only is left off, as on straight ones, though parallels
+/// cross it: said.
+#[test]
+fn a_side_left_off_on_askew_lines_is_said() {
+    let wgs84 = r#"<spatialrefsys><authid>EPSG:4326</authid></spatialrefsys>"#;
+    let attrs = r#"topAnnotationDisplay="1" annotationFormat="3" annotationPrecision="2" intervalX="0.01" intervalY="0.01""#;
+    let g = grid(attrs, &format!("{}{TEXT}{wgs84}", line("0.3", "MM", "solid")));
+    let mut report = Report::default();
+    let p = read(&project_at("EPSG:2056", [2696300.0, 1261200.0, 2698000.0, 1262475.0], &g), &mut report);
+    assert_eq!(grid_of(&p).unwrap().edges, GridEdges { top: false, bottom: true, left: true, right: true });
+    assert!(
+        texts(&report)
+            .iter()
+            .any(|t| t.contains("cross askew, labelled as if straight: a side kept shows both kinds, one left off neither")),
+        "{:?}",
+        texts(&report)
+    );
+    // On a map in degrees, its lines straight: nothing said.
+    let mut report = Report::default();
+    let p = read(&project_at("EPSG:4326", DEGREES, &g.replace("0.01", "0.5")), &mut report);
+    assert_eq!(grid_of(&p).unwrap().edges, GridEdges { top: false, bottom: true, left: true, right: true });
+    assert!(!texts(&report).iter().any(|t| t.contains("cross askew")), "{:?}", texts(&report));
 }
 
 /// A Web Mercator map spelled as its PROJ string draws a graticule straight: nothing said.

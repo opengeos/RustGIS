@@ -98,7 +98,7 @@ impl Counts {
             (self.kinds, "map grids' annotations on a turned map's sides set to latitudes or longitudes only, showing both"),
             (
                 self.askew,
-                "map grids' annotations on sides set to latitudes or longitudes only, on a map their lines cross askew, showing both kinds on the sides they cross",
+                "map grids' annotations on sides set to latitudes or longitudes only, on a map their lines cross askew, labelled as if straight: a side kept shows both kinds, one left off neither",
             ),
             (self.odd, "map grids' settings that don't read, drawn as RustGIS's"),
         ];
@@ -130,8 +130,10 @@ pub(super) fn map_grid(
         if g.attribute("show") == Some("0") {
             tally.overviews_off += 1;
         } else if int(g, "unit") != Some(3) && !step("intervalX") && !step("intervalY") {
-            // A step of none either way (a new grid's) draws nothing in QGIS: nothing to carry
-            // over. (A step one way only draws that way's lines.)
+            // A step of none either way (a new grid's) draws no lines in QGIS: nothing to carry
+            // over. (A step one way only draws that way's lines.) Its zebra or line border frame
+            // is still drawn, a band along the map's edge: said as left out.
+            tally.grid.frames += usize::from(matches!(int(g, "gridFrameStyle"), Some(1 | 5..=7)));
             continue;
         } else if grid.is_some() {
             tally.grid.past += 1;
