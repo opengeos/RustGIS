@@ -2534,7 +2534,7 @@ fn every_api_says_its_tokens_streamed_or_not() {
     let http = |text: String| HttpResponse { status: 200, headers: vec![], body: text.into_bytes() };
     let stream = |events: &[Value]| http(events.iter().map(|e| format!("data: {e}\n\n")).collect());
     let usage = |api, r: HttpResponse| parse_reply(api, &r).unwrap().usage;
-    let want = Some(Usage { input: 120, output: 30 });
+    let want = Some(Usage { input: 120, output: 30, partial: false });
 
     let counts = json!({"prompt_tokens": 120, "completion_tokens": 30, "total_tokens": 150});
     let mut plain = say("hi");
@@ -2580,17 +2580,22 @@ fn a_messages_tokens_add_up_with_its_subagents() {
     assert_eq!(a.usage(), None);
     a.receive(a.generation(), with(call("1", "delegate", json!({"task": "look"})), 10), &mut s);
     a.receive(a.generation(), with(call("2", "list_layers", json!({})), 200), &mut s);
-    assert_eq!(a.usage(), Some(Usage { input: 210, output: 2 }), "a subagent still at work counts");
+    assert_eq!(a.usage(), Some(Usage { input: 210, output: 2, partial: false }), "a subagent still at work counts");
     a.receive(a.generation(), with(say("seen"), 300), &mut s);
     a.receive(a.generation(), with(say("done"), 4000), &mut s);
-    assert_eq!(a.usage(), Some(Usage { input: 4510, output: 4 }));
+    assert_eq!(a.usage(), Some(Usage { input: 4510, output: 4, partial: false }));
     a.ask("again", &s);
     assert_eq!(a.usage(), None, "counted by message");
+    // A request that doesn't say makes the total a lower bound.
+    a.receive(a.generation(), with(call("q", "list_layers", json!({})), 50), &mut s);
+    a.receive(a.generation(), ok(say("done")), &mut s);
+    assert_eq!(a.usage(), Some(Usage { input: 50, output: 1, partial: true }));
+    a.ask("again", &s);
     // A stop keeps what the subagent had taken.
     a.receive(a.generation(), with(call("3", "delegate", json!({"task": "look"})), 10), &mut s);
     a.receive(a.generation(), with(call("4", "list_layers", json!({})), 200), &mut s);
     a.stop();
-    assert_eq!(a.usage(), Some(Usage { input: 210, output: 2 }));
+    assert_eq!(a.usage(), Some(Usage { input: 210, output: 2, partial: false }));
 }
 
 #[test]

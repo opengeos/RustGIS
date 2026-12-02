@@ -145,10 +145,12 @@ small local models may stop early or skip steps.
 After each message, the pane shows the tokens its requests took, subagents' included, as the
 provider counts them. Tokens in are counted for every request, so a long run counts the
 conversation many times, though providers usually charge less for what they had cached. Nothing
-is shown for a server that doesn't report them.
+is shown for a server that doesn't report them, and "at least" when some of a message's requests
+didn't. **Show the tokens each message uses** in the settings turns the line off.
 
 With a ChatGPT sign-in, **Effort** sets how much the model thinks before it answers, where the
-model offers a choice (`medium` unless you choose). `RUSTGIS_ASSISTANT_EFFORT` sets it on the
+model offers a choice: `medium` unless you choose, or the model's first level when it has no
+`medium`. `RUSTGIS_ASSISTANT_EFFORT` sets it on the
 command line.
 
 ### OpenRouter private routing

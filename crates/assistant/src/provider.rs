@@ -832,6 +832,8 @@ pub struct Usage {
     pub input: u64,
     /// What came back, reasoning included.
     pub output: u64,
+    /// Some of the requests counted didn't say what they took: the counts are less than it was.
+    pub partial: bool,
 }
 
 impl Usage {
@@ -850,12 +852,13 @@ impl Usage {
             (_, Some(u)) => (sum(u, &["promptTokenCount"]), sum(u, &["candidatesTokenCount", "thoughtsTokenCount"])),
             _ => return None,
         };
-        (input.is_some() || output.is_some()).then(|| Usage { input: input.unwrap_or(0), output: output.unwrap_or(0) })
+        (input.is_some() || output.is_some()).then(|| Usage { input: input.unwrap_or(0), output: output.unwrap_or(0), partial: false })
     }
 
     pub(crate) fn add(&mut self, more: Usage) {
         self.input = self.input.saturating_add(more.input);
         self.output = self.output.saturating_add(more.output);
+        self.partial |= more.partial;
     }
 }
 

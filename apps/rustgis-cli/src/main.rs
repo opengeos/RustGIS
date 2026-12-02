@@ -720,7 +720,8 @@ fn ask(s: &mut Session, args: &[String], saved: Option<&Saved>, env: &Environmen
     });
     show(&a);
     if let Some(u) = a.usage() {
-        eprintln!("(tokens: {} in, {} out)", u.input, u.output);
+        let least = if u.partial { "at least " } else { "" };
+        eprintln!("(tokens: {least}{} in, {} out)", u.input, u.output);
     }
     if a.transcript.iter().any(|e| matches!(e, Entry::Error(_))) {
         return Err("the assistant couldn't finish".into());

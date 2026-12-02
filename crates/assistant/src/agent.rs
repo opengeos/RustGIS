@@ -476,7 +476,7 @@ impl Agent {
         if let Some(child) = &self.child {
             usage.add(child.usage);
         }
-        (usage != provider::Usage::default()).then_some(usage)
+        (usage.input > 0 || usage.output > 0).then_some(usage)
     }
 
     /// Changes in the generation tell a caller its response is stale.
@@ -858,7 +858,8 @@ impl Agent {
         }
         self.retries = 0;
         if let Ok(reply) = &parsed {
-            self.usage.add(reply.usage.unwrap_or_default());
+            // A request that doesn't say is noted, so the total isn't taken for the whole.
+            self.usage.add(reply.usage.unwrap_or(provider::Usage { partial: true, ..Default::default() }));
             self.transcript.extend(reply.notes.iter().cloned().map(Entry::Note));
         }
         if let State::Compacting { upto, resume } = self.state {

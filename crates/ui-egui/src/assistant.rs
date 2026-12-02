@@ -108,6 +108,8 @@ pub struct AssistantState {
     pub(crate) retry: Option<(u64, web_time::Instant)>,
     /// The user lets the assistant hand tasks to local agents (Claude Code, Codex).
     pub(crate) local_agents: bool,
+    /// The tokens a message took are left out of the conversation (shown unless the user says).
+    pub(crate) hide_tokens: bool,
     /// Agent threads on this computer: their processes, windows and requests (desktop).
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) threads: crate::agentthreads::Threads,
@@ -143,8 +145,12 @@ impl AssistantState {
         self.agent.as_ref().map_or(&[], |a| a.transcript.as_slice())
     }
 
-    /// The tokens the last message took so far, in words; `None` when the provider doesn't say.
+    /// A line of the tokens the last message took so far, "at least" when some of its requests
+    /// didn't say; `None` when none did, or when the user turned the line off.
     pub fn usage_line(&self) -> Option<String> {
+        if self.hide_tokens {
+            return None;
+        }
         let usage = self.agent.as_ref().and_then(Agent::usage)?;
         // Digits in threes, apart by a space, which reads the same in every language.
         let count = |n: u64| {
@@ -152,10 +158,13 @@ impl AssistantState {
             let threes: Vec<String> = digits.as_bytes().rchunks(3).rev().map(|c| String::from_utf8_lossy(c).into_owned()).collect();
             threes.join(" ")
         };
-        Some(crate::i18n::fmt(
-            "Tokens for this message: {input} in, {output} out",
-            &[("input", &count(usage.input)), ("output", &count(usage.output))],
-        ))
+        let counts = [("input", count(usage.input)), ("output", count(usage.output))];
+        let counts = counts.each_ref().map(|(k, v)| (*k, v.as_str()));
+        Some(if usage.partial {
+            crate::i18n::fmt("Tokens for this message: at least {input} in, {output} out (some requests didn't say)", &counts)
+        } else {
+            crate::i18n::fmt("Tokens for this message: {input} in, {output} out", &counts)
+        })
     }
 
     /// The text so far of a reply still streaming in.
@@ -266,6 +275,20 @@ pub(crate) fn pref(app: &RustGisApp, key: &str) -> Option<String> {
     app.services.load_pref.as_ref().and_then(|l| l(key)).filter(|v| !v.is_empty())
 }
 
+/// The preference that hides the tokens a message took ("off"), shown otherwise.
+const TOKENS_PREF: &str = "assistant_show_tokens";
+
+/// Shows or hides the tokens each message took, and remembers it.
+pub fn show_tokens(app: &mut RustGisApp, show: bool) {
+    app.assistant.hide_tokens = !show;
+    save_pref(app, TOKENS_PREF, if show { "on" } else { "off" });
+}
+
+/// Whether the tokens each message took are shown.
+pub fn showing_tokens(app: &RustGisApp) -> bool {
+    !app.assistant.hide_tokens
+}
+
 /// Saves a preference through the platform hook.
 pub(crate) fn save_pref(app: &RustGisApp, key: &str, value: &str) {
     if let Some(s) = &app.services.save_pref {
@@ -346,6 +369,7 @@ pub(crate) fn ensure_loaded(app: &mut RustGisApp, ctx: &egui::Context) {
     }
     let mut agent = Agent::new(cfg, &app.session);
     app.assistant.local_agents = pref(app, "assistant_local_agents").as_deref() == Some("on");
+    app.assistant.hide_tokens = pref(app, TOKENS_PREF).as_deref() == Some("off");
     #[cfg(not(target_arch = "wasm32"))]
     {
         app.assistant.agents_auto = pref(app, "assistant_agents_auto").as_deref() == Some("on");

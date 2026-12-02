@@ -672,6 +672,10 @@ fn settings_form(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens, state: &mut Chat
                 }
             }
         }
+        let tokens = assistant::showing_tokens(app);
+        if toggle_chip(ui, t, tl!("Show the tokens each message uses"), ui.available_width(), tokens) {
+            assistant::show_tokens(app, !tokens);
+        }
         if let Some(why) = cfg.missing() {
             ui.label(RichText::new(tl!(why)).size(14.0).color(t.amber));
         } else if action(ui, t, if started { tl!("Done") } else { tl!("Start") }, ui.available_width(), true, true) {

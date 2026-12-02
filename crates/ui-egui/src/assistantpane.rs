@@ -122,6 +122,14 @@ fn settings(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
     {
         ui.label(RichText::new(tl!(why)).small().color(t.amber));
     }
+    let mut tokens = assistant::showing_tokens(app);
+    if ui
+        .checkbox(&mut tokens, tl!("Show the tokens each message uses"))
+        .on_hover_text(tl!("As the provider counts them, under the last reply. Some servers don't say."))
+        .changed()
+    {
+        assistant::show_tokens(app, tokens);
+    }
     #[cfg(not(target_arch = "wasm32"))]
     local_agents_setting(app, ui, t);
     #[cfg(not(target_arch = "wasm32"))]
@@ -1340,6 +1348,38 @@ pub(crate) mod tests {
             },
             app,
         )
+    }
+
+    /// The tokens a message took show under it, until the setting turns them off, which is kept.
+    #[test]
+    fn the_tokens_line_follows_its_setting() {
+        use egui_kittest::kittest::Queryable;
+        use std::sync::{Arc, Mutex};
+        let mut app = plan_app();
+        let saved = Arc::new(Mutex::new(Vec::new()));
+        let keep = saved.clone();
+        app.services.save_pref = Some(Box::new(move |k, v| keep.lock().unwrap().push((k.to_string(), v.to_string()))));
+        let mut agent = Agent::new(Config { model: "m".into(), ..Config::from_env("custom") }, &app.session);
+        agent.ask("hi", &app.session);
+        let body = serde_json::json!({"choices": [{"message": {"role": "assistant", "content": "Hello."}, "finish_reason": "stop"}],
+            "usage": {"prompt_tokens": 1234, "completion_tokens": 5}});
+        let body = body.to_string().into_bytes();
+        agent.receive(agent.generation(), Ok(HttpResponse { status: 200, body, headers: vec![] }), &mut app.session);
+        app.assistant.agent = Some(agent);
+        let mut h = egui_kittest::Harness::builder().with_size(vec2(1400.0, 860.0)).build_ui_state(
+            |ui, app: &mut RustGisApp| {
+                let ctx = ui.ctx().clone();
+                app.logic(&ctx);
+                app.ui(ui);
+            },
+            app,
+        );
+        h.run_steps(4);
+        h.get_by_label("Tokens for this message: 1 234 in, 5 out");
+        h.get_by_label("Show the tokens each message uses").click();
+        h.run_steps(4);
+        assert!(h.query_by_label("Tokens for this message: 1 234 in, 5 out").is_none());
+        assert!(saved.lock().unwrap().contains(&("assistant_show_tokens".into(), "off".into())));
     }
 
     /// The actual Remember checkbox goes through the deferred save path and deletes the stored key.
