@@ -6329,7 +6329,10 @@ fn render_frame(
             if let Some(c) = taken.take() {
                 gave_labels = (Gathered::bytes(&c.candidates, &c.obstacles) <= room).then(|| c.clone());
                 label_candidates.extend(c.candidates);
-                label_obstacles.extend(c.obstacles);
+                // (A layer wholly transparent shows no points to keep off, nor takes the room of those that do.)
+                if opacity > 0.0 {
+                    label_obstacles.extend(c.obstacles);
+                }
                 return Ok(());
             }
             let (first_label, first_obstacle) = (label_candidates.len(), label_obstacles.len());
@@ -6337,7 +6340,16 @@ fn render_frame(
             // drawn, as far as their markers reach. (Clusters and heat maps draw no points.)
             // (A layer standing up over a tilted view has them from the markers drawn there.)
             // (A graphics layer's points are its text and images, no obstacle: its symbols draw none.)
-            if labels.obstacle_weight > 0 && !display.paused && layer.aggregation.is_none() && !layer.graphics && !upright.contains(&lid) {
+            // A layer wholly transparent shows no points to keep off, and takes none of the room of those that do:
+            // not gathered, nor kept, so that a kept frame gathers them when it shows again.
+            let unseen = opacity <= 0.0;
+            if labels.obstacle_weight > 0
+                && !unseen
+                && !display.paused
+                && layer.aggregation.is_none()
+                && !layer.graphics
+                && !upright.contains(&lid)
+            {
                 // Only those near enough the frame to reach a label, so they cost what is in view.
                 let near = f64::from(LabelGrid::MARGIN);
                 let (right, bottom) = (ctx.view.width + near, ctx.view.height + near);
@@ -7256,6 +7268,7 @@ fn render_frame(
                 }
             }
             if keeps_labels
+                && !(unseen && labels.obstacle_weight > 0)
                 && let (Some(candidates), Some(obstacles)) = (label_candidates.get(first_label..), label_obstacles.get(first_obstacle..))
                 && Gathered::bytes(candidates, obstacles) <= room
             {

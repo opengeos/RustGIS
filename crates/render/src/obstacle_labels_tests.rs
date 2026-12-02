@@ -923,3 +923,26 @@ fn merged_obstacles_reach_no_more_than_the_limit() {
     assert_eq!(list.len(), 1);
     assert!(list[0].r <= MAX_OBSTACLE_REACH, "{}", list[0].r);
 }
+
+/// A layer wholly transparent takes none of the frame's room: the points of a visible layer after
+/// it are all kept, and nothing is said of them.
+#[test]
+fn a_transparent_layer_takes_none_of_the_frames_room() {
+    let v = view();
+    let mut m = Map::new("Map");
+    for (name, y, transparency) in [("ghosts", 300.0, 100.0), ("clinics", 400.0, 0.0)] {
+        let places: Vec<_> = (0..10).map(|i| (at(&v, (100.0 + 40.0 * i as f32, y)), None)).collect();
+        let id = points(&mut m, name, &places);
+        let l = m.layer_mut(id).unwrap();
+        (l.labels.obstacle_weight, l.blend, l.transparency) = (5, rustgis_map::effects::Blend::Multiply, transparency);
+    }
+    let all = held(&gathered(&mut m, &v, tilted())).len();
+    OBSTACLE_LIMIT.with(|l| l.set(Some(12)));
+    approximations::take();
+    let made = held(&gathered(&mut m, &v, tilted())).len();
+    let said = approximations::take();
+    OBSTACLE_LIMIT.with(|l| l.set(None));
+    assert!(all >= 5, "{all}");
+    assert_eq!(made, all, "the visible layer's points are all kept: {said:?}");
+    assert!(said.is_empty(), "{said:?}");
+}
