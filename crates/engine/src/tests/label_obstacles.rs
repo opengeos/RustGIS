@@ -63,6 +63,18 @@ fn only_a_layer_with_points_is_an_obstacle() {
     assert_eq!(weight(&s, rivers), 0);
     // Off is taken anywhere.
     s.run("labels.placement", &json!({"layer": "Rivers", "obstacleWeight": 0})).unwrap();
+    // A graphics layer's points are its text and images, a cluster's or heat map's aren't drawn:
+    // no obstacle either, so it isn't taken only to do nothing.
+    let cities = s.map().layer_by_name("Cities").unwrap().id;
+    let layer = s.map_mut().layer_mut(cities).unwrap();
+    layer.graphics = true;
+    let err = s.run("labels.placement", &json!({"layer": "Cities", "obstacleWeight": 5})).unwrap_err();
+    assert!(err.to_string().contains("graphics"), "{err}");
+    s.map_mut().layer_mut(cities).unwrap().graphics = false;
+    s.map_mut().layer_mut(cities).unwrap().aggregation = Some(rustgis_map::effects::Aggregation { hexagons: true, size: 20.0 });
+    let err = s.run("labels.placement", &json!({"layer": "Cities", "obstacleWeight": 5})).unwrap_err();
+    assert!(err.to_string().contains("cluster"), "{err}");
+    assert_eq!(weight(&s, cities), 0);
 }
 
 #[test]

@@ -569,9 +569,9 @@ fn command_sets_obstacles(id: &str, params: &Value) -> bool {
         "labels.placement" => {
             params.get("obstacleWeight").and_then(crate::cmd::labels::number).is_some_and(|w| rustgis_map::symbology::label_weight(w) > 0)
         }
-        // A style, layer, map or project given inline (`text` or `data`) that holds one; one read
-        // from a `"path"` is a file, whose header requires what it uses.
-        "style.add" | "style.import" | "layer.addLayerFile" | "map.import" => {
+        // A style, layer, map, project or template given inline (`text` or `data`) that holds one; one
+        // read from a `"path"` is a file, whose header requires what it uses.
+        "style.add" | "style.import" | "layer.addLayerFile" | "map.import" | "project.fromTemplate" => {
             crate::cmd::items::inline_text(params).ok().flatten().is_some_and(|t| text_sets_obstacles(&t))
         }
         // It opens its `text` only, whatever else the step holds.
@@ -2618,6 +2618,8 @@ mod tests {
             (&["dggs-system"], "a5Aggregate", json!({"system": "S2"})),
             (&["label-weight"], "labels.placement", json!({"weight": 9})),
             (&["label-obstacles"], "labels.placement", json!({"obstacleWeight": 9})),
+            // A template opened from text holds a project too.
+            (&["label-obstacles"], "project.fromTemplate", json!({"text": include_str!("../../../schema/fixtures/label_obstacles.rgis")})),
             (&["unique-keep-order"], "style.add", json!({"text": kept_order_style()})),
             (&["label-clearance"], "labels.placement", json!({"clearance": 9})),
             (&["label-duplicates"], "labels.placement", json!({"removeDuplicates": 20})),

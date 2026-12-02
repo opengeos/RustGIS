@@ -290,6 +290,16 @@ pub fn commands() -> Vec<C> {
             if obstacle.is_some_and(|w| w > 0) && !points {
                 return Err("obstacleWeight is for layers with points: lines and polygons aren't obstacles yet".into());
             }
+            if obstacle.is_some_and(|w| w > 0)
+                && let Some(layer) = s.map().layer(id)
+            {
+                if layer.graphics {
+                    return Err("obstacleWeight isn't for a graphics layer: its points are text and images, which draw no obstacle".into());
+                }
+                if layer.aggregation.is_some() {
+                    return Err("obstacleWeight isn't for a cluster or heat map layer: it draws no points".into());
+                }
+            }
             let guide = label_guide(s, p, s.map().layer(id).ok_or("no such layer")?)?;
             // A repeat or line offset given where it does nothing (not along a line), kept for
             // when the class is placed along one, and said (#2639).

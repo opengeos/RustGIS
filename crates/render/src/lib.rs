@@ -5348,6 +5348,11 @@ fn render_frame(
     let mut label_obstacles: Vec<Obstacle> = Vec::new();
     // How many obstacles a frame may hold, asked of the system once a frame, when a layer needs it.
     let mut obstacle_room: Option<usize> = None;
+    // What the bands before this one in a tilted view left in its list: this band's room is the rest.
+    let obstacles_before = match &labels_to {
+        Labels::Tilted(_, out) => out.obstacles.len(),
+        _ => 0,
+    };
     let display = map.label_display;
     if !display.locked {
         map.label_lock = None;
@@ -6390,8 +6395,11 @@ fn render_frame(
                     let (owner, weight, r) = ((lid, label_id(row)), labels.obstacle_weight, reach * size_factor);
                     for (_, (x, y)) in here.filter(|(c, _)| !plain || drawn_cull.contains(*c)) {
                         let o = Obstacle { owner, x: x as f32, y: y as f32, r, weight };
-                        let limit =
-                            if label_obstacles.len() < ask_from { usize::MAX } else { *obstacle_room.get_or_insert_with(obstacle_limit) };
+                        let limit = if obstacles_before + label_obstacles.len() < ask_from {
+                            usize::MAX
+                        } else {
+                            obstacle_room.get_or_insert_with(obstacle_limit).saturating_sub(obstacles_before)
+                        };
                         if !obstacle_cells.add(&mut label_obstacles, o, limit) {
                             left_out += 1;
                         }
