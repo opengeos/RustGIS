@@ -171,11 +171,11 @@ pub(crate) fn task_capabilities(steps: &[super::TaskStep]) -> Vec<&'static str> 
     if steps.iter().any(|s| command_uses_table_export_order(&s.command, &s.params)) {
         required.push("table-export-order");
     }
-    let (opened, seen) = (RefCell::new(Vec::new()), OpenedReads::default());
+    let (opened, reads) = (RefCell::new(Vec::new()), OpenedReads::default());
     for step in steps {
         command_uses(
             &|id: &str, params: &Value| {
-                collect_opened_project(&opened, &seen, 0, id, params);
+                collect_opened_project(&opened, &reads, 0, id, params);
                 false
             },
             &step.command,
@@ -237,7 +237,8 @@ const MAX_OPENED_DEPTH: usize = 32;
 ///
 /// Returns nothing: it is called from a walk over saved commands ([`command_uses`], a script's
 /// lines, a model's graph) as `|id, params| { collect_opened_project(..); false }`, so that the
-/// walk visits every command.
+/// walk visits every command. It has no Cancel check: a walk parses at most [`OPENED_BYTES`] of
+/// opened texts (about a quarter of a second at the limit), on each save that calls it.
 fn collect_opened_project(found: &RefCell<Vec<&'static str>>, reads: &OpenedReads, depth: usize, id: &str, params: &Value) {
     // What the step opens, as the command reads it: `project.openText` its `text` only, whatever
     // else the step holds; `project.fromTemplate` its `data` before its `text`.
@@ -1578,9 +1579,9 @@ fn imported_layout_text<'a>(id: &str, params: &'a Value) -> Option<Cow<'a, str>>
 pub(crate) fn model_capabilities(steps: &[ModelStep], graph: Option<&ModelGraph>) -> Vec<&'static str> {
     let mut required: Vec<&'static str> =
         COMMAND_CAPABILITIES.iter().filter_map(|&(name, uses)| model_uses(steps, graph, &uses).then_some(name)).collect();
-    let (opened, seen) = (RefCell::new(Vec::new()), OpenedReads::default());
+    let (opened, reads) = (RefCell::new(Vec::new()), OpenedReads::default());
     model_uses(steps, graph, &|id: &str, params: &Value| {
-        collect_opened_project(&opened, &seen, 0, id, params);
+        collect_opened_project(&opened, &reads, 0, id, params);
         false
     });
     merge_opened(&mut required, opened);
