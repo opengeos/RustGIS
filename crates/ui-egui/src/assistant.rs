@@ -1332,8 +1332,10 @@ pub fn apply_settings(app: &mut RustGisApp, mut cfg: Config, before: (Config, bo
     if (cfg.clone(), app.assistant.remember_key) == before {
         return;
     }
-    // Another model, or another level, that leaves the one chosen unsent is said.
-    if (cfg.model != before.0.model || cfg.effort != before.0.effort) && !before.0.effort_dropped() {
+    // Another model, or another level, that leaves the one chosen unsent is said, and so is
+    // another level used in its place.
+    let changed = cfg.model != before.0.model || cfg.effort != before.0.effort;
+    if changed && (!before.0.effort_dropped() || before.0.effort_sent() != cfg.effort_sent()) {
         say_dropped_effort(app, &cfg);
     }
     if app.assistant.remember_key != before.1 {

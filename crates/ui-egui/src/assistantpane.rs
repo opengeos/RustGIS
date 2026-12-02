@@ -1415,6 +1415,17 @@ pub(crate) mod tests {
         let before = (app.assistant.config().cloned().unwrap(), app.assistant.remember_key());
         assistant::apply_settings(&mut app, Config { model: "low".into(), ..cfg }, before, &ctx);
         assert_eq!(said(&app), 1, "high isn't, on low");
+        // Another model leaving it out with the same level in its place says nothing again.
+        app.assistant.catalog.push(provider::Model {
+            id: "low2".into(),
+            name: "Low 2".into(),
+            reasoning: Some(true),
+            efforts: vec!["low".into()],
+        });
+        let cfg = app.assistant.config().cloned().unwrap();
+        let before = (cfg.clone(), app.assistant.remember_key());
+        assistant::apply_settings(&mut app, Config { model: "low2".into(), ..cfg }, before, &ctx);
+        assert_eq!(said(&app), 1);
     }
 
     /// The tokens a message took show under it, until the setting turns them off, which is kept.
