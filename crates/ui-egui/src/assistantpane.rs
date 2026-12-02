@@ -1365,6 +1365,30 @@ pub(crate) mod tests {
         )
     }
 
+    /// A choice made is kept as made, even where it matches the default, and a pause a newer
+    /// RustGIS saved, which this one doesn't read, isn't written over by saving the settings.
+    #[test]
+    fn pause_choices_stay_as_made_and_an_unread_one_is_kept() {
+        use std::sync::{Arc, Mutex};
+        let metered = Config { model: "m".into(), base_url: "https://llm.example/v1".into(), ..Config::from_env("custom") };
+        let mut cfg = metered.clone();
+        assistant::pause_choice(&mut cfg, Some(provider::METERED_STEPS));
+        assert_eq!(cfg.pause, provider::Pause::After(provider::METERED_STEPS));
+        let mut local = Config { base_url: "http://localhost:1234/v1".into(), ..metered.clone() };
+        assistant::pause_choice(&mut local, None);
+        assert_eq!(local.pause, provider::Pause::Never);
+        let mut app = RustGisApp::with_sample();
+        let prefs = Arc::new(Mutex::new(vec![("assistant_pause_custom".to_string(), "by-cost:5".to_string())]));
+        let (read, write) = (prefs.clone(), prefs.clone());
+        app.services.load_pref = Some(Box::new(move |k| read.lock().unwrap().iter().find(|(n, _)| n == k).map(|(_, v)| v.clone())));
+        app.services.save_pref = Some(Box::new(move |k, v| write.lock().unwrap().push((k.to_string(), v.to_string()))));
+        let ctx = egui::Context::default();
+        assistant::save_config(&mut app, &metered, &ctx);
+        assert!(!prefs.lock().unwrap().iter().any(|(k, v)| k == "assistant_pause_custom" && v != "by-cost:5"), "kept as it was");
+        assistant::save_config(&mut app, &Config { pause: provider::Pause::Never, ..metered }, &ctx);
+        assert!(prefs.lock().unwrap().contains(&("assistant_pause_custom".into(), "off".into())), "another choice is saved");
+    }
+
     /// A pause chosen in so many words stays chosen while the settings are drawn, even when it is
     /// the default's number: it doesn't turn back into the default.
     #[test]

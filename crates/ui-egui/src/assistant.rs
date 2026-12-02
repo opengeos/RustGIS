@@ -532,7 +532,11 @@ pub(crate) fn save_config(app: &mut RustGisApp, c: &Config, ctx: &egui::Context)
         save_pref(app, provider::OPENROUTER_PRIVATE_PREF, provider::remember_key_value(c.openrouter_private));
     }
     // The environment's choice stays there, unless another was made here.
-    if c.pause != Config::from_env(&c.provider).pause || pref(app, &pause_pref(&c.provider)).is_some() {
+    // A value this RustGIS doesn't read (a newer one's) stays as it is unless another is chosen.
+    let stored = pref(app, &pause_pref(&c.provider));
+    let unread = stored.as_deref().is_some_and(|v| !provider::Pause::understood(v));
+    let keep = unread && c.pause == provider::Pause::ByBilling;
+    if !keep && (c.pause != Config::from_env(&c.provider).pause || stored.is_some()) {
         save_pref(app, &pause_pref(&c.provider), &c.pause.to_pref());
     }
     // A key from the environment stays there; a sign-in's tokens live in their own file.
@@ -1168,17 +1172,10 @@ pub fn resume(app: &mut RustGisApp, never: bool, ctx: &egui::Context) {
 }
 
 /// The steps after which the provider's runs pause, as the user changes it in a settings form;
-/// `None` for never. Called on an edit, not each time the form is drawn: a choice that matches the
-/// default by billing becomes the default.
+/// `None` for never. Called on an edit, not each time the form is drawn. The choice is kept as
+/// made, even where it matches the default: only Default goes back to pausing by billing.
 pub fn pause_choice(cfg: &mut Config, after: Option<u32>) {
-    // The default chosen again stays the default, which follows the provider's billing.
-    if after == cfg.metered().then_some(provider::METERED_STEPS) {
-        cfg.pause = provider::Pause::ByBilling;
-        return;
-    }
-    if cfg.pause_after() != after {
-        cfg.pause = after.map_or(provider::Pause::Never, provider::Pause::After);
-    }
+    cfg.pause = after.map_or(provider::Pause::Never, provider::Pause::After);
 }
 
 /// Puts a message that isn't being sent into the input box: as the draft when the box is empty
