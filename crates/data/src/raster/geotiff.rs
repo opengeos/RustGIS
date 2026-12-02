@@ -1318,8 +1318,8 @@ impl Chunks {
     }
 
     /// Sets the pixels of chunk `c` of `plane` that [`Chunks::place`] would copy to each band's
-    /// fill (see [`Chunks::fill_value`]): a chunk the file leaves out (a sparse file's: no offset,
-    /// no bytes) holds the file's no-data value or 0, as GDAL writes a sparse file without the
+    /// fill (see [`Chunks::fill_value`]): a chunk the file leaves out (a sparse file's: no bytes,
+    /// and no offset where it is uncompressed, see [`super::lerc::Table::absent`]) holds the file's no-data value or 0, as GDAL writes a sparse file without the
     /// blocks all that value and reads them back as it. Nothing the size of the chunk is held.
     fn fill(&self, bands: &mut [Vec<f32>], fill: &[f32], plane: usize, c: u32, k: u32, span: Span) {
         let c = c % self.per_plane.max(1);
@@ -5624,13 +5624,14 @@ mod tests {
     /// the image keeps its type (#2761).
     #[test]
     fn a_sparse_files_missing_chunks_are_0_or_no_data() {
-        // The byte counts of chunks `gone` set to 0, and their offsets.
-        let sparse = |mut b: Vec<u8>, gone: &[usize]| {
+        // The byte counts of chunks `gone` set to 0, and their offsets unless `keep_offsets`.
+        let left_out = |mut b: Vec<u8>, gone: &[usize], keep_offsets: bool| {
             let at32 = |b: &[u8], at: usize| u32::from_le_bytes(b[at..at + 4].try_into().unwrap()) as usize;
             let ifd = at32(&b, 4);
             for i in 0..u16::from_le_bytes([b[ifd], b[ifd + 1]]) as usize {
                 let e = ifd + 2 + 12 * i;
-                if [273, 279, 324, 325].contains(&u16::from_le_bytes([b[e], b[e + 1]])) {
+                let tags: &[u16] = if keep_offsets { &[279, 325] } else { &[273, 279, 324, 325] };
+                if tags.contains(&u16::from_le_bytes([b[e], b[e + 1]])) {
                     let size = if b[e + 2] == 3 { 2 } else { 4 };
                     let table = if at32(&b, e + 4) * size <= 4 { e + 8 } else { at32(&b, e + 8) };
                     gone.iter().for_each(|c| b[table + c * size..table + (c + 1) * size].fill(0));
@@ -5638,6 +5639,7 @@ mod tests {
             }
             b
         };
+        let sparse = |b: Vec<u8>, gone: &[usize]| left_out(b, gone, false);
         // Strips of 4 rows, uncompressed: the second and the last one gone.
         let data: Vec<u8> = (0..40 * 16).map(|i| (i % 251 + 1) as u8).collect();
         let bytes = sparse(grey8(40, 16, &data, None), &[1, 3]);
@@ -5667,6 +5669,9 @@ mod tests {
         let r = read(std::io::Cursor::new(&sparse(ycbcr_jpeg_tiff(&[(64, 64, 32)], colors, true), &[1])), "jpeg").unwrap();
         assert_eq!((0..3).map(|b| r.value(b, 10, 40)).collect::<Vec<_>>(), [Some(0.0); 3]);
         assert!((r.value(0, 10, 10).unwrap() - 200.0).abs() <= 4.0, "the strip there is read");
+        // A compressed chunk with no bytes is left out whatever its offset, as GDAL reads it.
+        let r = read(std::io::Cursor::new(&left_out(ycbcr_jpeg_tiff(&[(64, 64, 32)], colors, true), &[1], true)), "count").unwrap();
+        assert_eq!((0..3).map(|b| r.value(b, 10, 40)).collect::<Vec<_>>(), [Some(0.0); 3]);
         // A no-data value no byte can hold stays itself through the colours: no data, not 0.
         let jpeg = sparse(ycbcr_jpeg_tiff(&[(64, 64, 32)], colors, true), &[1]);
         let r = read_with_nodata(std::io::Cursor::new(&jpeg), "jpeg", Some(-9999.0)).unwrap();
