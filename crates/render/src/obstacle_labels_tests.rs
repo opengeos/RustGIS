@@ -946,3 +946,25 @@ fn a_transparent_layer_takes_none_of_the_frames_room() {
     assert_eq!(made, all, "the visible layer's points are all kept: {said:?}");
     assert!(said.is_empty(), "{said:?}");
 }
+
+/// A stopped frame stops gathering a layer's obstacles part-way, as it stops drawing it.
+#[test]
+fn a_stopped_frame_stops_gathering_obstacles() {
+    let v = view();
+    let mut m = Map::new("Map");
+    let places: Vec<_> = (0..5000).map(|i| (at(&v, (10.0 + (i % 700) as f32, 10.0 + (i / 700) as f32 * 20.0)), None)).collect();
+    let id = points(&mut m, "hospitals", &places);
+    m.layer_mut(id).unwrap().labels.obstacle_weight = 5;
+    let rows = |stopped: bool| {
+        let flag = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let _guard = crate::cancel::install(flag.clone());
+        OBSTACLE_ROWS.with(|c| c.set(0));
+        OBSTACLE_STOP.with(|s| *s.borrow_mut() = stopped.then_some((100, flag)));
+        let _ = render_frame(&mut m.clone(), &v, false, Backend::Cpu, Labels::Own, false, &mut None, &Env::default());
+        OBSTACLE_STOP.with(|s| *s.borrow_mut() = None);
+        OBSTACLE_ROWS.with(std::cell::Cell::get)
+    };
+    assert_eq!(rows(false), 5000);
+    let stopped = rows(true);
+    assert!(stopped <= crate::cancel::EVERY, "{stopped} rows gathered after a stop");
+}

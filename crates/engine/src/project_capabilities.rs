@@ -331,7 +331,7 @@ fn command_sets_generalize(id: &str, params: &Value) -> bool {
         }
         // A style, layer, map or project given inline (`text` or `data`) that holds one (#3425
         // review); one read from a `"path"` is a file, whose header requires what it uses.
-        "style.add" | "style.import" | "layer.addLayerFile" | "map.import" => {
+        "style.add" | "style.import" | "layer.addLayerFile" | "map.import" | "project.fromTemplate" => {
             crate::cmd::items::inline_text(params).ok().flatten().is_some_and(|t| text_generalizes(&t))
         }
         // It opens its `text` only, whatever else the step holds.
@@ -388,7 +388,7 @@ fn command_masks_by_raster(id: &str, params: &Value) -> bool {
 /// `keep_order` (or escapes, which could hide it).
 fn command_adds_kept_class_order(id: &str, params: &Value) -> bool {
     match id {
-        "style.add" | "style.import" | "layer.addLayerFile" | "map.import" => {
+        "style.add" | "style.import" | "layer.addLayerFile" | "map.import" | "project.fromTemplate" => {
             crate::cmd::items::inline_text(params).ok().flatten().is_some_and(|t| text_keeps_class_order(&t))
         }
         // It opens its `text` only, whatever else the step holds.
@@ -761,6 +761,7 @@ fn command_uses_legend_one_row(id: &str, params: &Value) -> bool {
         "layout.import" | "report.existingTemplate" => imported_layout_uses(id, params, &["\"one_row\""], legend_in_one_row),
         // It opens its `text` only, whatever else the step holds.
         "project.openText" => params.get("text").and_then(Value::as_str).is_some_and(text_lays_a_legend_in_one_row),
+        "project.fromTemplate" => crate::cmd::items::inline_text(params).ok().flatten().is_some_and(|t| text_lays_a_legend_in_one_row(&t)),
         "script.run" => params.get("script").and_then(Value::as_str).is_some_and(|s| script_uses(s, command_uses_legend_one_row)),
         _ => false,
     }
@@ -832,6 +833,7 @@ fn command_uses_legend_patch_size(id: &str, params: &Value) -> bool {
         }
         // It opens its `text` only, whatever else the step holds.
         "project.openText" => params.get("text").and_then(Value::as_str).is_some_and(text_gives_legend_patch_size),
+        "project.fromTemplate" => crate::cmd::items::inline_text(params).ok().flatten().is_some_and(|t| text_gives_legend_patch_size(&t)),
         "script.run" => params.get("script").and_then(Value::as_str).is_some_and(|s| script_uses(s, command_uses_legend_patch_size)),
         _ => false,
     }
@@ -882,6 +884,7 @@ fn command_numbers_extents(id: &str, params: &Value) -> bool {
         "layout.import" | "report.existingTemplate" => imported_layout_uses(id, params, &["\"extent_numbers\""], extent_numbers_features),
         // It opens its `text` only, whatever else the step holds.
         "project.openText" => params.get("text").and_then(Value::as_str).is_some_and(text_numbers_extents),
+        "project.fromTemplate" => crate::cmd::items::inline_text(params).ok().flatten().is_some_and(|t| text_numbers_extents(&t)),
         "script.run" => params.get("script").and_then(Value::as_str).is_some_and(|s| script_uses(s, command_numbers_extents)),
         _ => false,
     }
@@ -1402,6 +1405,9 @@ fn command_uses_north_arrow_font(id: &str, params: &Value) -> bool {
         "layout.import" | "report.existingTemplate" => imported_layout_uses(id, params, &["\"font"], north_arrows_with_font),
         // It opens its `text` only, whatever else the step holds.
         "project.openText" => params.get("text").and_then(Value::as_str).is_some_and(|t| text_gives_font(t, "layout-north-arrow-font")),
+        "project.fromTemplate" => {
+            crate::cmd::items::inline_text(params).ok().flatten().is_some_and(|t| text_gives_font(&t, "layout-north-arrow-font"))
+        }
         "script.run" => params.get("script").and_then(Value::as_str).is_some_and(|s| script_uses(s, command_uses_north_arrow_font)),
         _ => false,
     }
@@ -1425,6 +1431,9 @@ fn command_uses_scale_bar_font(id: &str, params: &Value) -> bool {
         "layout.addElement" => adds_with_font(params, "scaleBar"),
         "layout.import" | "report.existingTemplate" => imported_layout_uses(id, params, &["\"font"], scale_bars_with_font),
         "project.openText" => params.get("text").and_then(Value::as_str).is_some_and(|t| text_gives_font(t, "layout-scale-bar-font")),
+        "project.fromTemplate" => {
+            crate::cmd::items::inline_text(params).ok().flatten().is_some_and(|t| text_gives_font(&t, "layout-scale-bar-font"))
+        }
         "script.run" => params.get("script").and_then(Value::as_str).is_some_and(|s| script_uses(s, command_uses_scale_bar_font)),
         _ => false,
     }
@@ -2155,6 +2164,7 @@ mod tests {
         s.wait_in_place_reads();
         while listener.accept().is_ok() {}
         assert!(command_uses_legend_one_row("project.openText", &json!({"text": text})));
+        assert!(command_uses_legend_one_row("project.fromTemplate", &json!({"text": text})));
         for _ in 0..20 {
             let nothing = listener.accept().err().map(|e| e.kind());
             assert_eq!(nothing, Some(std::io::ErrorKind::WouldBlock), "the raster was read");
@@ -2246,6 +2256,7 @@ mod tests {
                 while listener.accept().is_ok() {}
                 for text in [saved.clone(), headerless.to_string(), outer.to_string()] {
                     assert_eq!(check("project.openText", &json!({"text": text})), wanted, "{capability}");
+                    assert_eq!(check("project.fromTemplate", &json!({"text": text})), wanted, "{capability} in a template");
                     let script = format!("project.openText {}", json!({"text": text}));
                     assert_eq!(check("script.run", &json!({"script": script})), wanted, "{capability} in a script");
                 }
@@ -2827,6 +2838,7 @@ mod tests {
             ("map.import", &map),
             ("map.import", text),
             ("project.openText", text),
+            ("project.fromTemplate", text),
         ];
         for (tool, text) in imports {
             assert_eq!(needs(tool, text), ["unique-keep-order"], "{tool} {}", &text[..40]);

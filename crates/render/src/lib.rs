@@ -6365,6 +6365,10 @@ fn render_frame(
                 let ask_from = obstacle_check_from();
                 let mut left_out = 0usize;
                 for (row, g) in geoms.iter().enumerate() {
+                    // A stopped frame goes no further, as the drawing loop below does (see `cancel`).
+                    if row % cancel::EVERY == 0 && row > 0 && cancel::requested() {
+                        break;
+                    }
                     let Some(g) = g else { continue };
                     let points = match g {
                         Geometry::Point(c) => std::slice::from_ref(c),
@@ -6375,7 +6379,17 @@ fn render_frame(
                         continue;
                     }
                     #[cfg(test)]
-                    OBSTACLE_ROWS.with(|c| c.set(c.get() + 1));
+                    {
+                        OBSTACLE_ROWS.with(|c| c.set(c.get() + 1));
+                        // A test's stop, asked for when this many rows have been gathered.
+                        OBSTACLE_STOP.with(|s| {
+                            if let Some((at, flag)) = s.borrow().as_ref()
+                                && OBSTACLE_ROWS.with(std::cell::Cell::get) == *at
+                            {
+                                flag.store(true, std::sync::atomic::Ordering::Relaxed);
+                            }
+                        });
+                    }
                     let near_frame = |&(_, (x, y)): &(Coord, (f64, f64))| x >= -near && y >= -near && x <= right && y <= bottom;
                     let mut here = points.iter().filter_map(|&c| ctx.screen(c).map(|xy| (c, xy))).filter(near_frame).peekable();
                     // Styled only with a point in reach, as the drawing styles only what is in view.
@@ -9584,6 +9598,8 @@ thread_local! {
     static OBSTACLE_LIMIT: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
     /// The rows of an obstacle layer that reached their projection, for a test.
     static OBSTACLE_ROWS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// A flag a test has the gather set once it has gathered that many rows, to stop part-way.
+    static OBSTACLE_STOP: std::cell::RefCell<Option<(usize, std::sync::Arc<std::sync::atomic::AtomicBool>)>> = const { std::cell::RefCell::new(None) };
     /// How many times a frame asked the system for the obstacles memory allows, for a test.
     static OBSTACLE_ASKED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
