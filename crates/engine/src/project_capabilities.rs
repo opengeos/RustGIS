@@ -206,7 +206,8 @@ const MAX_OPENED_DEPTH: usize = 32;
 /// it can't see; nothing real nests that deep. It bounds this walk only: the checks that read a
 /// style, layer or map given inline still start again from the top when that text is a project.
 /// Always `false`, so that whatever walks the commands ([`command_uses`], a script's
-/// lines, a model's graph) visits every one of them. Text that isn't a project requires nothing.
+/// lines, a model's graph) visits every one of them. Text that isn't a project requires nothing,
+/// except at that depth, where a step that opens any text requires everything.
 fn collect_opened_project(found: &RefCell<Vec<&'static str>>, seen: &Seen, depth: usize, id: &str, params: &Value) -> bool {
     // What the step opens, as the command reads it: `project.openText` its `text` only, whatever
     // else the step holds; `project.fromTemplate` its `data` before its `text`.
@@ -230,7 +231,7 @@ fn collect_opened_project(found: &RefCell<Vec<&'static str>>, seen: &Seen, depth
         // Not read: whatever is in it can't be told, so an older release must not open it.
         names.extend_from_slice(super::CAPABILITIES);
     } else {
-        let digest = rustgis_plugins::package::sha256_hex(format!("{tag}:{source}").as_bytes());
+        let digest = format!("{tag}:{}", rustgis_plugins::package::sha256_hex(source.as_bytes()));
         // Asked before `found` is borrowed: the project's own walk never touches this cell.
         let cached = seen.borrow().get(&depth).and_then(|digests| digests.get(&digest)).cloned();
         names = cached.unwrap_or_else(|| {
@@ -2263,9 +2264,10 @@ mod tests {
         let seen = Seen::default();
         let found = RefCell::new(Vec::new());
         collect_opened_project(&found, &seen, 0, "project.openText", &json!({"text": text}));
-        let kept: Vec<(usize, usize)> =
-            seen.borrow().iter().flat_map(|(depth, texts)| texts.keys().map(move |k| (*depth, k.len()))).collect();
-        assert_eq!(kept, [(0, 64)], "one entry, a SHA-256 in hex");
+        let kept: Vec<(usize, String)> =
+            seen.borrow().iter().flat_map(|(depth, texts)| texts.keys().map(move |k| (*depth, k.clone()))).collect();
+        let digest = rustgis_plugins::package::sha256_hex(text.as_bytes());
+        assert_eq!(kept, [(0, format!("text:{digest}"))], "one entry: where the text came from and its SHA-256, not the text");
     }
 
     /// The text of an empty project holding `tasks`.
