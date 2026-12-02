@@ -84,26 +84,17 @@ pub(crate) fn chunk<R: Read + Seek>(dec: &mut Decoder<R>, index: u32) -> Result<
         return Err(err("an LZW chunk is shorter than its strip or tile"));
     }
 
-    // Packed samples, unpacked a byte each (as `geotiff::read_chunk` unpacks the decoder's), the
-    // rows cut to the image's columns. No predictor applies to them.
+    // Packed samples, the rows cut to the image's columns and each ending on a byte, as the
+    // decoder gives them: `geotiff::read_chunk` unpacks them. No predictor applies to them.
     if bps < 8 {
         if predictor != 1 {
             return Err(err(format!("predictor {predictor} isn't supported for {bps}-bit samples")));
         }
-        if format == 2 {
-            return Err(err(format!("signed samples of {bps} bits aren't supported")));
-        }
-        let lsb_first = tag(dec, Tag::FillOrder) == Some(2);
-        let (bits, mask) = (usize::from(bps), (1u8 << bps) - 1);
-        let n = dw.checked_mul(dh).and_then(|n| n.checked_mul(samples)).filter(|n| *n <= MAX_CHUNK_BYTES);
+        let keep = dw.checked_mul(samples).and_then(|n| n.checked_mul(usize::from(bps))).map_or(row_bytes, |b| b.div_ceil(8));
         let mut out = Vec::new();
-        out.try_reserve_exact(n.ok_or_else(|| err("a chunk is too large"))?).map_err(|_| err("a chunk is too large"))?;
+        out.try_reserve_exact(keep.saturating_mul(dh)).map_err(|_| err("a chunk is too large"))?;
         for row in decoded.chunks(row_bytes).take(dh) {
-            for i in 0..dw * samples {
-                let at = i * bits;
-                let byte = row.get(at / 8).map_or(0, |b| if lsb_first { b.reverse_bits() } else { *b });
-                out.push((byte >> (8 - bits - at % 8)) & mask);
-            }
+            out.extend_from_slice(row.get(..keep).unwrap_or(row));
         }
         return Ok(DecodingResult::U8(out));
     }
