@@ -42,7 +42,22 @@ fn edit_inputs(input: &super::InputContext<'_>, p: &Value) -> Result<super::Inpu
     let mut inputs = super::Inputs::layers([(input.map(), layer)]);
     inputs.review_places.push(edit.path.clone());
     inputs.state = json!({"path": edit.path, "table": edit.table});
+    inputs.file_places = Some(file_places(std::path::Path::new(&edit.path)));
     Ok(inputs)
+}
+
+/// SQLite can open companion files next to the database, including at the target of a link.
+pub(super) fn file_places(path: &std::path::Path) -> Vec<std::path::PathBuf> {
+    let mut paths = vec![path.to_path_buf()];
+    let resolved = path.canonicalize().ok().filter(|resolved| resolved != path);
+    for database in std::iter::once(path).chain(resolved.as_deref()) {
+        for suffix in ["-journal", "-wal", "-shm"] {
+            let mut file = database.as_os_str().to_os_string();
+            file.push(suffix);
+            paths.push(file.into());
+        }
+    }
+    paths
 }
 
 fn gpkg_layer(s: &Session, p: &Value) -> Result<(u32, String, rustgis_map::source::GpkgEdit), String> {

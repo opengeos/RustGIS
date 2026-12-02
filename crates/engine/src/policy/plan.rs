@@ -339,7 +339,7 @@ pub(crate) struct Node {
     pub(super) effects: Effects,
     pub(super) targets: Vec<Target>,
     pub(super) places: Vec<Value>,
-    pub(super) file_places: Vec<String>,
+    pub(super) file_places: Option<Vec<std::path::PathBuf>>,
     pub(super) display: ReviewDetail,
     pub(super) children: Vec<Node>,
     pub(super) item: Option<(&'static str, String, bool, Value)>,
@@ -648,7 +648,7 @@ impl<'a> Builder<'a> {
             effects,
             targets: Vec::new(),
             places: Vec::new(),
-            file_places: Vec::new(),
+            file_places: None,
             display: ReviewDetail { operation: String::new(), targets: Vec::new(), places: Vec::new() },
             children: Vec::new(),
             item: None,
@@ -916,7 +916,13 @@ impl<'a> Builder<'a> {
                 self.charge(&(&inputs.layers, &inputs.maps, &inputs.tables, &inputs.future_layers))?;
                 self.charge(&inputs.state)?;
                 n.places.push(inputs.state);
-                n.file_places.extend(inputs.review_places);
+                n.display.places.extend(inputs.review_places);
+                if !inputs.unresolved && n.wires.is_empty() {
+                    for path in inputs.file_places.iter().flatten() {
+                        self.charge(&path.to_string_lossy())?;
+                    }
+                    n.file_places = inputs.file_places;
+                }
                 let uses_default = inputs.uses_default;
                 for name in inputs.future_layers {
                     if let Some(target) = self.symbol(&name) {
@@ -1096,7 +1102,6 @@ impl<'a> Builder<'a> {
                 _ => {}
             }
         }
-        n.display.places.splice(0..0, n.file_places.iter().cloned());
         for value in n.display.targets.iter_mut().chain(n.display.places.iter_mut()) {
             *value = rustgis_data::diagnostics::Redacted::new(value).into_string();
         }

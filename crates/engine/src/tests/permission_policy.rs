@@ -2309,13 +2309,74 @@ fn permission_policy_assistant_full_access_refuses_generated_imports() {
 
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
-fn permission_policy_assistant_full_access_asks_about_unidentified_file_paths() {
-    let mut s = world();
-    let (full, _) = full_and_ask(35687);
-    let call = Call::command("layout.publication", json!({"coverage":"coverage.png"}));
-    let approval = pending(&s, &full, &call);
-    assert!(!approval.review().remember);
-    assert!(s.run_scoped(full, &call).unwrap_err().contains("approval"));
+fn permission_policy_full_access_binds_relative_publication_coverage() {
+    if isolate_process_test("tests::permission_policy::permission_policy_full_access_binds_relative_publication_coverage") {
+        return;
+    }
+    let root = std::env::temp_dir().join(format!("rustgis-policy-coverage-{}", std::process::id()));
+    std::fs::create_dir_all(root.join("plugins")).unwrap();
+    let s = world();
+    rustgis_plugins::store::set_dir(Some(root.join("plugins")));
+    let cwd = std::env::current_dir().unwrap();
+    std::env::set_current_dir(&root).unwrap();
+    let (full, _) = full_and_ask(36281);
+    let publication = |coverage| Call::command("layout.publication", json!({"coverage": coverage, "title": "/tmp/report"}));
+    let protected = s.review(&full, &publication("plugins/coverage.png"));
+    let ordinary = s.review(&full, &publication("coverage.png"));
+    std::env::set_current_dir(cwd).unwrap();
+    std::fs::remove_dir_all(root).unwrap();
+    match protected {
+        Outcome::NeedsApproval(approval) => {
+            assert!(!approval.review().remember);
+            assert!(approval.review().details.iter().any(|step| step.places.iter().any(|path| path == "plugins/coverage.png")));
+        }
+        Outcome::Allowed => panic!("the relative coverage destination needs approval"),
+        Outcome::Refused(error) => panic!("refused instead of approving the relative coverage destination: {error}"),
+    }
+    assert!(matches!(ordinary, Outcome::Allowed));
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn permission_policy_full_access_checks_reopened_export_sources() {
+    if isolate_process_test("tests::permission_policy::permission_policy_full_access_checks_reopened_export_sources") {
+        return;
+    }
+    let root = std::env::temp_dir().join(format!("rustgis-policy-reopened-{}", std::process::id()));
+    let plugins = root.join("plugins");
+    std::fs::create_dir_all(&plugins).unwrap();
+    rustgis_plugins::store::set_dir(Some(plugins.clone()));
+    let mut s = Session::new(Project::default());
+    let ordinary = grid_fgb("policy-reopened", 2);
+    let protected = plugins.join("sites.fgb");
+    std::fs::copy(&ordinary, &protected).unwrap();
+    for (name, path) in [("Ordinary", &ordinary), ("Protected", &protected)] {
+        s.run("layer.addData", &json!({"path":path,"name":name,"stream":true})).unwrap();
+        assert!(s.map().layer_by_name(name).unwrap().is_streamed());
+    }
+    let (full, _) = full_and_ask(36282);
+    let dest = root.join("out.geojson");
+    let export = |layer| Call::command("share.exportLayer", json!({"layer": layer, "path": dest}));
+    let protected_call = export("Protected");
+    assert!(!pending(&s, &full, &protected_call).review().remember);
+    assert!(s.run_scoped(full.clone(), &protected_call).is_err());
+    assert!(!dest.exists());
+    let allowed = export("Ordinary");
+    assert!(matches!(s.review(&full, &allowed), Outcome::Allowed));
+    s.run_scoped(full.clone(), &allowed).unwrap();
+    assert!(std::fs::metadata(&dest).unwrap().len() > 0);
+    std::fs::remove_file(&dest).unwrap();
+
+    // Loading all retains file provenance as a record, but a later export uses resident rows.
+    s.run("layer.loadAll", &json!({"layer":"Protected"})).unwrap();
+    let held = s.map().layer_by_name("Protected").unwrap();
+    assert!(!held.is_streamed());
+    assert!(held.dataset.source.is_some());
+    std::fs::remove_file(protected).unwrap();
+    assert!(matches!(s.review(&full, &protected_call), Outcome::Allowed));
+    s.run_scoped(full, &protected_call).unwrap();
+    std::fs::remove_file(ordinary).unwrap();
+    std::fs::remove_dir_all(root).unwrap();
 }
 
 /// What full access still asks about, never remembered: installs, sign-ins and saved credentials,
@@ -2422,7 +2483,7 @@ fn permission_policy_assistant_full_access_reserved_commands() {
 
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
-fn permission_policy_assistant_full_access_checks_path_leaves() {
+fn permission_policy_assistant_full_access_asks_about_unbound_file_operations() {
     let mut s = world();
     s.registry.commands.push(
         crate::CommandSpec::new("test.fileLeaves", "File leaves", "Test", |_, _| Ok(Value::Null))
@@ -2431,13 +2492,11 @@ fn permission_policy_assistant_full_access_checks_path_leaves() {
     );
     let (full, _) = full_and_ask(35688);
     let ordinary = std::env::temp_dir().join("rustgis-policy-fixture.png");
-    let protected = rustgis_plugins::store::dir().unwrap().join("rustgis-policy-fixture.png");
-    for params in [json!({"coverage":protected}), json!({"paths":[ordinary, protected]})] {
+    for params in [Value::Null, json!({"path":ordinary,"title":"/tmp/report"})] {
         let call = Call::command("test.fileLeaves", params);
         assert!(!pending(&s, &full, &call).review().remember);
         assert!(s.run_scoped(full.clone(), &call).is_err());
     }
-    assert!(matches!(s.review(&full, &Call::command("test.fileLeaves", json!({"paths":[ordinary]}))), Outcome::Allowed));
 }
 
 #[cfg(unix)]

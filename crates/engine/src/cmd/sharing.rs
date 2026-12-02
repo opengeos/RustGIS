@@ -589,6 +589,8 @@ fn upload_inputs(input: &super::InputContext<'_>, p: &Value) -> Result<super::In
     let mut inputs = super::Inputs::layers(std::iter::empty());
     inputs.review_places.push(dest.display().to_string());
     inputs.state = json!({"path": dest, "store": name});
+    let src = ps(p, "path").ok_or("path is required")?;
+    inputs.file_places = Some(vec![src.into(), dest]);
     Ok(inputs)
 }
 

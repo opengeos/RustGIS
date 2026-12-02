@@ -1239,7 +1239,7 @@ impl Session {
             effects,
             targets: Vec::new(),
             places: Vec::new(),
-            file_places: Vec::new(),
+            file_places: None,
             display: Default::default(),
             children: Vec::new(),
             item: None,

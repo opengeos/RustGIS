@@ -1,23 +1,13 @@
 //! Full access still asks before accessing app-managed files or files used to load a plugin.
 
-use super::{effects::PLACE_KEYS, plan::Node};
-use serde_json::Value;
+use super::plan::Node;
 use std::io::ErrorKind;
 use std::path::{Component, Path, PathBuf};
 
 pub(super) fn uses_protected_files(node: &Node, roots: &std::cell::OnceCell<Option<Vec<PathBuf>>>) -> bool {
-    let mut paths = node.file_places.iter().map(String::as_str).filter(|path| !path.trim().is_empty()).collect::<Vec<_>>();
-    if !parameters(&node.params, &mut paths, false, 0) || !paths.iter().any(|path| !path.contains("://")) {
-        return true;
-    }
-
+    let Some(paths) = &node.file_places else { return true };
     let Some(roots) = roots.get_or_init(protected_roots) else { return true };
-    paths.into_iter().any(|path| {
-        let trimmed = path.trim();
-        touches_root(Path::new(path), roots)
-            || (trimmed != path && touches_root(Path::new(trimmed), roots))
-            || trimmed.strip_prefix("file://").is_some_and(|path| touches_root(Path::new(path), roots))
-    })
+    paths.iter().any(|path| path.as_os_str().is_empty() || touches_root(path, roots))
 }
 
 fn protected_roots() -> Option<Vec<PathBuf>> {
@@ -48,25 +38,6 @@ fn touches_root(path: &Path, roots: &[PathBuf]) -> bool {
     }
     let Some(place) = resolved(&absolute) else { return true };
     under_root(&place) || absolute.ancestors().skip(1).filter_map(|parent| parent.canonicalize().ok()).any(|parent| under_root(&parent))
-}
-
-fn parameters<'a>(params: &'a Value, paths: &mut Vec<&'a str>, named: bool, depth: usize) -> bool {
-    match params {
-        Value::Object(object) if depth < 16 => object.iter().all(|(key, value)| {
-            let named = PLACE_KEYS.iter().any(|place| place.eq_ignore_ascii_case(key))
-                && !["url", "uri", "connection"].iter().any(|remote| remote.eq_ignore_ascii_case(key));
-            parameters(value, paths, named, depth + 1)
-        }),
-        Value::Array(array) if depth < 16 => array.iter().all(|value| parameters(value, paths, named, depth + 1)),
-        Value::Object(_) | Value::Array(_) => false,
-        Value::String(path) => {
-            if !path.trim().is_empty() && (named || crate::cmd::items::looks_like_path(path)) {
-                paths.push(path);
-            }
-            true
-        }
-        _ => true,
-    }
 }
 
 /// Resolves existing ancestors and links. A dangling link, an unreadable path, or a missing
