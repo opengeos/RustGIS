@@ -1361,6 +1361,8 @@ pub(crate) mod tests {
         assert_eq!(said("describe_tool", r#"describe_tool {"tool":"clip"}"#), "Read about a tool: clip");
         assert_eq!(said("run_tool", r#"gp.run {"params":{},"tool":"buffer"}"#), "Ran the tool buffer");
         assert_eq!(said("list_layers", "↳ list_layers {}"), "↳ Looked at the layers");
+        let script = serde_json::json!({"script": "# two\nmap.zoomIn {}\nlayer.visibility {\"layer\": \"Rivers\"}"});
+        assert_eq!(said("run", &format!("run {script}")), "Ran Fixed Zoom In, Visibility");
         // Parameters cut short by the summary leave the name alone.
         assert_eq!(said("read_features", r#"read_features {"layer":"Count…"#), "Read features");
     }

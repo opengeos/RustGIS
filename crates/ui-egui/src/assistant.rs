@@ -1112,6 +1112,19 @@ pub fn plain_call(app: &RustGisApp, name: &str, summary: &str) -> String {
             Some(tool) => fmt_raw("Ran the tool {tool}", &[("tool", &tool)]),
             None => tl_raw!("Ran a tool").to_string(),
         },
+        "run" => {
+            // The commands of each line, by name, as far as the summary goes.
+            let script = arg("/script").unwrap_or_default();
+            let named: Vec<String> = script
+                .lines()
+                .filter_map(|l| l.split_whitespace().next().filter(|w| !w.starts_with('#')))
+                .map(|id| app.session.registry.get(id).map_or(id.to_string(), |s| tl_raw!(s.label).trim_end_matches('…').to_string()))
+                .collect();
+            match named.as_slice() {
+                [] => tl_raw!("Ran several commands").to_string(),
+                names => fmt_raw("Ran {commands}", &[("commands", &rustgis_assistant::tools::clip(&names.join(", "), LONGEST))]),
+            }
+        }
         "list_layers" => tl_raw!("Looked at the layers").to_string(),
         "view_map" => tl_raw!("Looked at the map").to_string(),
         "search_commands" => tl_raw!("Looked for a command").to_string(),
