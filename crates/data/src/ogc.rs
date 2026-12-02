@@ -3522,9 +3522,11 @@ fn is_true(text: &str, key: &str) -> bool {
 
 /// Whether an address is one whose features RustGIS can read page by page past one answer: an
 /// ArcGIS layer's query that doesn't ask for a window of its own (`resultOffset`,
-/// `resultRecordCount`), a WFS 2.0 `GetFeature` request or an OGC API `items` address.
+/// `resultRecordCount`), a WFS 2.0 `GetFeature` request for GeoJSON or an OGC API `items`
+/// address.
 pub fn pageable(url: &str) -> bool {
-    (is_arcgis_query(url) && !asks_window(url)) || is_wfs_query(url) || ends_with_items(base(url))
+    let json = || query_value(url, "OUTPUTFORMAT").is_some_and(|f| f.to_ascii_lowercase().contains("json"));
+    (is_arcgis_query(url) && !asks_window(url)) || (is_wfs_query(url) && json()) || ends_with_items(base(url))
 }
 
 /// Whether an ArcGIS query asks for a window of its own, which is read as asked.
@@ -7077,7 +7079,9 @@ mod tests {
     #[test]
     fn addresses_read_page_by_page_say_when_an_answer_added_as_it_came_is_cut() {
         let arcgis = "https://x.org/arcgis/rest/services/A/FeatureServer/2/query?where=1%3D1&f=geojson";
-        let wfs = "https://x.org/wfs?SERVICE=WFS&REQUEST=GetFeature&VERSION=2.0.0&TYPENAMES=a";
+        let wfs = "https://x.org/wfs?SERVICE=WFS&REQUEST=GetFeature&VERSION=2.0.0&TYPENAMES=a&outputFormat=application%2Fjson";
+        // Its default format, GML, isn't read in pages.
+        let gml = "https://x.org/wfs?SERVICE=WFS&REQUEST=GetFeature&VERSION=2.0.0&TYPENAMES=a";
         let legacy = "https://x.org/wfs?SERVICE=WFS&REQUEST=GetFeature&VERSION=1.1.0&TYPENAME=a";
         let items = "https://x.org/collections/a/items?f=json";
         for url in [arcgis, wfs, items] {
@@ -7086,9 +7090,16 @@ mod tests {
         // Neither a query asking for a window of its own, which is read as asked, nor WFS 1.x,
         // which has no offset pages, is offered more than it would read.
         let windowed = format!("{arcgis}&resultRecordCount=2");
-        for url in
-            ["https://x.org/a.geojson", "https://x.org/a.csv", "", "not an address", "https://x.org/query?f=geojson", &windowed, legacy]
-        {
+        for url in [
+            "https://x.org/a.geojson",
+            "https://x.org/a.csv",
+            "",
+            "not an address",
+            "https://x.org/query?f=geojson",
+            &windowed,
+            legacy,
+            gml,
+        ] {
             assert!(!pageable(url), "{url}");
         }
         let cut = br#"{"type":"FeatureCollection","features":[],"properties":{"exceededTransferLimit":true}}"#;
