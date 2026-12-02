@@ -1130,7 +1130,8 @@ pub fn plain_call(app: &RustGisApp, name: &str, summary: &str) -> String {
         "search_commands" => tl_raw!("Looked for a command").to_string(),
         "search_tools" => tl_raw!("Looked for a tool").to_string(),
         "describe_tool" => tl_raw!("Read about a tool").to_string(),
-        "read_features" => match arg("/layer").or_else(|| arg("/table")) {
+        // A table, when given, is what is read (as read_features takes it).
+        "read_features" => match arg("/table").or_else(|| arg("/layer")) {
             Some(layer) => fmt_raw("Read features of {layer}", &[("layer", &layer)]),
             None => tl_raw!("Read features").to_string(),
         },
