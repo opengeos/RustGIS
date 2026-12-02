@@ -7202,6 +7202,18 @@ mod tests {
         }
     }
 
+    /// The Mosaic description names the most panels a mosaic takes in words, as a `tl!` literal
+    /// can't take the constant: it fails when the limit changes, saying where to edit.
+    #[test]
+    fn the_mosaic_description_names_the_panel_limit() {
+        use rustgis_engine::cmd::layout::PUBLICATION_MAX_PANELS;
+        let word = match PUBLICATION_MAX_PANELS {
+            6 => "six",
+            n => panic!("a mosaic takes {n} panels now: edit the Mosaic description in `publication_style`, and this test"),
+        };
+        assert!(publication_style("mosaic").unwrap().1.contains(word));
+    }
+
     /// Publish › Text › Dynamic Text › Layer statistic adds a text holding the token picked, from
     /// the layers of the first frame's map (#3036); a layout with no frame has no such section.
     #[test]

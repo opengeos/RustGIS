@@ -47,20 +47,20 @@ impl PanelDraft {
     /// The panel's line in the review, the number counted from 1; none when its sides are out of
     /// order, which the command refuses.
     pub(super) fn line(&self, n: usize) -> String {
+        let number = n.to_string();
         if !ordered(self.coords.sides) {
-            return format!("{n}. {}", tl!("(none)"));
+            return i18n::fmt("{n}. {none}", &[("n", &number), ("none", tl!("(none)"))]);
         }
         let [west, south, east, north] = self.coords.sides.map(|v| v.to_string());
-        let number = n.to_string();
         let mut line = i18n::fmt(
             "{n}. West {west}, South {south}, East {east}, North {north}",
             &[("n", &number), ("west", &west), ("south", &south), ("east", &east), ("north", &north)],
         );
         if let Some(label) = self.label_sent() {
-            line.push_str(&format!(" · {label}"));
+            line = i18n::fmt("{line} · {label}", &[("line", &line), ("label", &label)]);
         }
         if self.scale_on {
-            line.push_str(&format!(" · 1:{}", self.scale.round()));
+            line = i18n::fmt("{line} · 1:{scale}", &[("line", &line), ("scale", &self.scale.round().to_string())]);
         }
         line
     }
@@ -103,7 +103,7 @@ pub(super) fn panels_step(ui: &mut egui::Ui, s: &Session, d: &mut Draft) {
         // Its own id, so the fields of one panel are not the fields of another.
         ui.push_id(at, |ui| {
             let n = (at + 1).to_string();
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 ui.label(egui::RichText::new(i18n::fmt("Panel {n}", &[("n", &n)])).strong());
                 let button = egui::Button::new(tl!("Remove"));
                 let name = i18n::fmt("Remove panel {n}", &[("n", &n)]);
