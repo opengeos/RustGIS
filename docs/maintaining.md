@@ -211,6 +211,11 @@ Likewise a label class keeping other than 2 points free round its labels (`label
 step: an older reader would place the labels 2 points apart and save them again without the
 clearances, or run the step without it.
 
+A layer whose points are obstacles for labels (`labels.placement` with an `obstacleWeight` other
+than 0) requires `label-obstacles`, in a layer, a saved style or a saved `labels.placement` step:
+an older reader would place the labels over the points and save the layer again without the weight,
+or run the step without it.
+
 A label class removing duplicates (`labels.placement` with a `removeDuplicates` distance) requires
 `label-duplicates`, in a layer, a saved style or a saved `labels.placement` step: an older reader
 would place and save every label, or run the step without it.
@@ -393,6 +398,15 @@ Projects with a legend that has a subtitle (`subtitle` on a legend element) requ
 `layout-legend-subtitle`, so an older reader refuses them instead of drawing no subtitle and
 saving the legend again without it (#3324). Saved `layout.addElement` and `layout.update` commands
 whose `subtitle` is text require it too; `""` and `null` need nothing. A saved `layout.import` or
+`report.existingTemplate` carrying such a legend requires it as well, and a layout file
+(`.rgislayout`) with one lists it in its header.
+
+Projects with a legend whose line and polygon patches aren't at their default size
+(`patch_width` other than 16 or `patch_height` other than 9 on a legend element) require
+`layout-legend-patch-size`, so an older reader refuses them instead of drawing the patches at the
+default and saving the legend again without the size (#3559). Saved `layout.addElement` and
+`layout.update` commands whose `patchWidth` or `patchHeight` is a number other than the default
+require it too; `null` and the defaults need nothing. A saved `layout.import` or
 `report.existingTemplate` carrying such a legend requires it as well, and a layout file
 (`.rgislayout`) with one lists it in its header.
 

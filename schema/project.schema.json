@@ -1301,6 +1301,7 @@
           "layout-legend-class-labels",
           "layout-legend-counts",
           "layout-legend-subtitle",
+          "layout-legend-patch-size",
           "layout-legend-nested-sizes",
           "layout-extent-indicators",
           "layout-extent-numbers",
@@ -1329,7 +1330,8 @@
           "shaded-relief-flats",
           "layout-publication-crs",
           "shaded-relief-generalize",
-          "project-open-layout"
+          "project-open-layout",
+          "label-obstacles"
         ],
         "type": "string"
       },
@@ -1449,6 +1451,7 @@
     "layout-legend-class-labels",
     "layout-legend-counts",
     "layout-legend-subtitle",
+    "layout-legend-patch-size",
     "layout-legend-nested-sizes",
     "layout-extent-indicators",
     "layout-extent-numbers",
@@ -1477,7 +1480,8 @@
     "shaded-relief-flats",
     "layout-publication-crs",
     "shaded-relief-generalize",
-    "project-open-layout"
+    "project-open-layout",
+    "label-obstacles"
   ],
   "x-rustgis-reads-format": 2,
   "x-rustgis-writes-format": 2
