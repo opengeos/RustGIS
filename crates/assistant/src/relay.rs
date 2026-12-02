@@ -1196,14 +1196,24 @@ fn asks_for_skills(line: &str) -> bool {
 /// The most characters of a client's name kept.
 const MAX_CLIENT_NAME: usize = 60;
 
-/// What an `initialize` message calls its client: one line, without control characters, cut to
+/// What an `initialize` message calls its client: one line, without control or invisible formatting characters, cut to
 /// [`MAX_CLIENT_NAME`].
 fn client_name(msg: &Value) -> Option<String> {
     if msg.get("method").and_then(Value::as_str) != Some("initialize") {
         return None;
     }
     let name = msg.pointer("/params/clientInfo/name").and_then(Value::as_str)?;
-    let name: String = name.chars().filter(|c| !c.is_control()).take(MAX_CLIENT_NAME).collect();
+    let name: String = name
+        .chars()
+        .filter(|c| {
+            !c.is_control()
+                && !matches!(
+                    c,
+                    '\u{AD}' | '\u{061C}' | '\u{200B}'..='\u{200F}' | '\u{2028}'..='\u{202E}' | '\u{2060}'..='\u{2069}' | '\u{FEFF}'
+                )
+        })
+        .take(MAX_CLIENT_NAME)
+        .collect();
     Some(name.trim().to_string()).filter(|n| !n.is_empty())
 }
 
@@ -2716,7 +2726,7 @@ mod tests {
         attach(&mut client, &relay, false);
         wait_until("the attach", || relay.attached_clients() == 1);
         assert!(relay.client_names().is_empty(), "no name before initialize");
-        let name = format!("claude-code\n\u{7}{}", "x".repeat(200));
+        let name = format!("claude-code\n\u{7}\u{061C}\u{200B}\u{200D}\u{2028}\u{202E}\u{2066}\u{2069}\u{FEFF}{}", "x".repeat(200));
         let hello = json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"clientInfo": {"name": name}}});
         writeln!(client, "{hello}").unwrap();
         // The app answers it, and the connection reads on.

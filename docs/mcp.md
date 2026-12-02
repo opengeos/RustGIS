@@ -86,9 +86,9 @@ this. The agent's own shell, files and web access follow that agent's permission
 controls only what it does through RustGIS.
 
 The view also shows who is connected (the name each agent gives itself) and the last call an agent
-made. **Test connection** starts `rustgis-cli mcp --attach` as an agent would and asks the open
-app for an answer. A test that passes shows RustGIS's side works; it can't check that your agent
-was given the configuration.
+made. **Test connection** runs the `rustgis-cli` installed beside RustGIS and pings the open
+app on its active relay port. A passed test confirms that RustGIS answers through the CLI.
+Give the copied configuration to your agent to connect it.
 
 While it's ticked, attached agents may also read and
 write files and use the network, without `--yes`. RustGIS remembers the choice and starts the

@@ -6,7 +6,7 @@
 //!
 //! Threads end with a new conversation, when the user closes them, or after half an hour idle.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use egui::{Align, Layout, RichText, Ui, vec2};
@@ -101,10 +101,17 @@ impl Drop for Threads {
     }
 }
 
-/// `rustgis-cli` beside the app.
-fn cli() -> Option<PathBuf> {
-    let name = if cfg!(windows) { "rustgis-cli.exe" } else { "rustgis-cli" };
-    std::env::current_exe().ok().map(|p| p.with_file_name(name)).filter(|p| p.is_file())
+pub(crate) const CLI_NAME: &str = if cfg!(windows) { "rustgis-cli.exe" } else { "rustgis-cli" };
+
+/// The CLI shipped beside the app.
+pub(crate) fn cli_beside(app_exe: &Path) -> Option<PathBuf> {
+    let cli = app_exe.with_file_name(CLI_NAME);
+    cli.is_file().then_some(cli)
+}
+
+/// The CLI shipped beside the running app.
+pub(crate) fn cli() -> Option<PathBuf> {
+    std::env::current_exe().ok().as_deref().and_then(cli_beside)
 }
 
 /// Starts the tasks the assistant handed out, passes on what threads did, asked and reported,

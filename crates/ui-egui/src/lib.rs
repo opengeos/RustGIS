@@ -5761,7 +5761,11 @@ impl RustGisApp {
             // `{"ask": text}` opens the pane and sends the text.
             "ui.pane.assistant" => {
                 let ask = p.get("ask").and_then(Value::as_str).map(str::trim).filter(|t| !t.is_empty());
-                let connect = p.get("connect").and_then(Value::as_bool).unwrap_or(false);
+                let connect = match p.get("connect") {
+                    None | Some(Value::Bool(false)) => false,
+                    Some(Value::Bool(true)) => true,
+                    Some(_) => return Err(tl!("ui.pane.assistant's connect is true or false").to_string()),
+                };
                 match ask {
                     Some(_) if connect => return Err(tl!("ui.pane.assistant takes ask or connect, not both").to_string()),
                     Some(text) => {

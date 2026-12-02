@@ -6,11 +6,13 @@
 //! to connect. The choice is remembered: the relay starts with the app. An empty conversation
 //! offers the view once when an agent is installed here; nothing is turned on for the user.
 
+use std::path::Path;
 use std::time::Duration;
 
 use egui::RichText;
 use serde_json::{Value, json};
 
+use crate::agentthreads::{self, CLI_NAME};
 use crate::assistant::{pref, save_pref};
 use crate::theme::{Tokens, semibold};
 use crate::{RustGisApp, Slot};
@@ -53,8 +55,8 @@ pub struct ConnectState {
     test: Option<Test>,
     /// The agents installed here, by name, looked for once, for the offer.
     pub(crate) detected: Option<Vec<&'static str>>,
-    /// The offer was answered (kept in the preferences too, where there are any).
-    offer_answered: bool,
+    /// The answer to the offer, read from preferences on first use.
+    offer_answered: Option<bool>,
 }
 
 /// Whether the user lets agents control RustGIS.
@@ -207,19 +209,14 @@ fn shell_arg(text: &str) -> String {
 
 /// `rustgis-cli` beside the app, or its name (for a PATH lookup) when it isn't there.
 fn cli() -> String {
-    let name = if cfg!(windows) { "rustgis-cli.exe" } else { "rustgis-cli" };
-    std::env::current_exe()
-        .ok()
-        .map(|p| p.with_file_name(name))
-        .filter(|p| p.is_file())
-        .map_or(name.to_string(), |p| p.display().to_string())
+    agentthreads::cli().map_or_else(|| CLI_NAME.to_string(), |p| p.display().to_string())
 }
 
 /// A line to copy: shown in monospace, with a Copy button.
-fn copyable(ui: &mut egui::Ui, text: &str) {
+fn copyable(ui: &mut egui::Ui, text: &str, name: &str) {
     // The button first, at the right, so long text wraps in the room left instead of pushing it out.
     ui.with_layout(egui::Layout::right_to_left(egui::Align::Min), |ui| {
-        if ui.small_button(tl!("Copy")).clicked() {
+        if ui.small_button(tl!("Copy")).accessible_name(name).clicked() {
             ui.ctx().copy_text(text.to_string());
         }
         ui.with_layout(egui::Layout::left_to_right(egui::Align::Min), |ui| {
@@ -267,20 +264,26 @@ fn installed_agents() -> Vec<&'static str> {
 
 /// Records that the offer was answered, so it isn't made again.
 fn answer_offer(app: &mut RustGisApp) {
-    app.connect.offer_answered = true;
+    app.connect.offer_answered = Some(true);
     save_pref(app, OFFER_PREF, "answered");
 }
 
 /// In an empty conversation: when an agent is installed here, offers to connect it alongside the
 /// built-in assistant, until that is answered. Never once agents can already connect.
 pub(crate) fn offer(app: &mut RustGisApp, ui: &mut egui::Ui, t: &Tokens) {
-    if app.connect.offer_answered || enabled(app) || app.relay.is_some() || pref(app, OFFER_PREF).is_some() {
+    if enabled(app) || app.relay.is_some() {
         return;
     }
-    let names = app.connect.detected.get_or_insert_with(installed_agents).join(", ");
+    let answered = app.connect.offer_answered.unwrap_or_else(|| pref(app, OFFER_PREF).is_some());
+    app.connect.offer_answered = Some(answered);
+    if answered {
+        return;
+    }
+    let names = app.connect.detected.get_or_insert_with(installed_agents);
     if names.is_empty() {
         return;
     }
+    let names = names.join(", ");
     egui::Frame::group(ui.style()).show(ui, |ui| {
         let said = crate::i18n::fmt(
             "Found on this computer: {names}. You can connect one to work on this map with its own sign-in, alongside the assistant here.",
@@ -462,9 +465,8 @@ fn status(app: &mut RustGisApp, ui: &mut egui::Ui, t: &Tokens) {
 fn start_test(app: &mut RustGisApp, port: u16, ctx: &egui::Context) {
     let outcome: Slot<Result<(), String>> = Default::default();
     let (slot, ctx) = (outcome.clone(), ctx.clone());
-    let (program, args) = (cli(), attach_args(port));
     let spawned = std::thread::Builder::new().name("rustgis-connect-test".into()).spawn(move || {
-        let went = ping(&program, &args, TEST_WAIT);
+        let went = ping_relay(std::env::current_exe().ok().as_deref(), port);
         if let Ok(mut slot) = slot.lock() {
             *slot = Some(went);
         }
@@ -480,7 +482,7 @@ fn start_test(app: &mut RustGisApp, port: u16, ctx: &egui::Context) {
 
 /// Runs `program` with `args` (an MCP server on its standard input and output), sends it
 /// [`PING`] and says whether the answer came back before it ended, within `wait`.
-fn ping(program: &str, args: &[String], wait: Duration) -> Result<(), String> {
+fn ping(program: &Path, args: &[String], wait: Duration) -> Result<(), String> {
     use std::io::Write;
     use std::process::Stdio;
     let mut command = std::process::Command::new(program);
@@ -488,14 +490,15 @@ fn ping(program: &str, args: &[String], wait: Duration) -> Result<(), String> {
     // No console window flashing up on Windows.
     #[cfg(windows)]
     std::os::windows::process::CommandExt::creation_flags(&mut command, 0x0800_0000);
-    let mut child = command.spawn().map_err(|e| format!("{program}: {e}"))?;
+    let failed = |e| format!("{}: {e}", program.display());
+    let mut child = command.spawn().map_err(failed)?;
     // Closing its input after the message ends it once it has answered. A program that ended
     // already says why on its error output, so a write that fails is not the report.
     if let Some(mut input) = child.stdin.take() {
         let _ = writeln!(input, "{PING}");
     }
     let end = web_time::Instant::now() + wait;
-    while child.try_wait().map_err(|e| format!("{program}: {e}"))?.is_none() {
+    while child.try_wait().map_err(failed)?.is_none() {
         if web_time::Instant::now() >= end {
             let _ = child.kill();
             let _ = child.wait();
@@ -503,7 +506,7 @@ fn ping(program: &str, args: &[String], wait: Duration) -> Result<(), String> {
         }
         std::thread::sleep(Duration::from_millis(20));
     }
-    let output = child.wait_with_output().map_err(|e| format!("{program}: {e}"))?;
+    let output = child.wait_with_output().map_err(failed)?;
     let reply: Value =
         String::from_utf8_lossy(&output.stdout).lines().next().and_then(|l| serde_json::from_str(l).ok()).unwrap_or(Value::Null);
     if reply.get("id") == Some(&json!(1)) && reply.get("result").is_some() {
@@ -520,8 +523,23 @@ fn ping(program: &str, args: &[String], wait: Duration) -> Result<(), String> {
 }
 
 /// The arguments of `rustgis-cli` that attach an agent to the relay on `port`.
-fn attach_args(port: u16) -> Vec<String> {
-    vec!["mcp".to_string(), "--attach".to_string(), port.to_string()]
+fn attach_args(port: Option<u16>) -> Vec<String> {
+    let mut args = vec!["mcp".to_string(), "--attach".to_string()];
+    if let Some(port) = port {
+        args.push(port.to_string());
+    }
+    args
+}
+
+/// The connection test always uses the CLI beside the app and the current relay's exact port.
+fn ping_relay(app_exe: Option<&Path>, port: u16) -> Result<(), String> {
+    let program = app_exe.and_then(agentthreads::cli_beside).ok_or_else(|| tl!("rustgis-cli isn't beside RustGIS").to_string())?;
+    ping(&program, &attach_args(Some(port)), TEST_WAIT)
+}
+
+/// A copied configuration follows the CLI's default when the relay uses the standard port.
+fn copied_attach_args(port: u16) -> Vec<String> {
+    attach_args((port != rustgis_assistant::relay::DEFAULT_PORT).then_some(port))
 }
 
 /// The lines that add RustGIS to Claude Code and to Codex, with `cli` and its `args`.
@@ -539,9 +557,9 @@ fn instructions(app: &RustGisApp, ui: &mut egui::Ui) {
         if let Some(bridge) = &app.file_bridge {
             let (command, result) = (bridge.command_path().display().to_string(), bridge.result_path().display().to_string());
             ui.label(RichText::new(tl!("Agents without MCP can write a script (one command per line) to:")).small());
-            copyable(ui, &command);
+            copyable(ui, &command, tl!("Copy script path"));
             ui.label(RichText::new(tl!("RustGIS runs it and writes the outcome to:")).small());
-            copyable(ui, &result);
+            copyable(ui, &result, tl!("Copy result path"));
         }
     };
     let Some(port) = app.relay.as_ref().map(|r| r.port()) else {
@@ -550,7 +568,7 @@ fn instructions(app: &RustGisApp, ui: &mut egui::Ui) {
     };
     // What an agent needs: RustGIS's MCP server, attached to this app.
     let cli = cli();
-    let args = attach_args(port);
+    let args = copied_attach_args(port);
     let config = serde_json::to_string_pretty(&json!({"mcpServers": {"rustgis-app": {"command": cli, "args": args}}})).unwrap_or_default();
     let hint = if cfg!(windows) {
         tl!("Or run in PowerShell, for Claude Code or Codex:")
@@ -558,11 +576,11 @@ fn instructions(app: &RustGisApp, ui: &mut egui::Ui) {
         tl!("Or run in a POSIX shell, for Claude Code or Codex:")
     };
     ui.label(RichText::new(tl!("Add this MCP server to your agent:")).small());
-    copyable(ui, &config);
+    copyable(ui, &config, tl!("Copy MCP configuration"));
     ui.label(RichText::new(hint).small());
-    for command in register_commands(&cli, &args) {
-        copyable(ui, &command);
-    }
+    let [claude, codex] = register_commands(&cli, &args);
+    copyable(ui, &claude, tl!("Copy Claude Code command"));
+    copyable(ui, &codex, tl!("Copy Codex command"));
     // Clients that speak MCP over HTTP: registered with the stable token, kept off the screen.
     if let Some(http) = app.relay.as_ref().and_then(|r| r.http_port()) {
         let text = crate::i18n::fmt("Or, for agents that use MCP over HTTP (port {port}):", &[("port", &http.to_string())]);
@@ -574,7 +592,7 @@ fn instructions(app: &RustGisApp, ui: &mut egui::Ui) {
         if http != rustgis_assistant::relay::HTTP_PORT {
             register.push_str(&format!(" --port {http}"));
         }
-        copyable(ui, &register);
+        copyable(ui, &register, tl!("Copy HTTP registration command"));
     }
     bridge(ui);
 }
@@ -740,12 +758,11 @@ mod tests {
         h.run_steps(3);
         h.get_by_label("No agent is connected.");
         let port = h.state().relay.as_ref().unwrap().port();
-        let expected = register_commands(&cli(), &attach_args(port));
+        let expected = register_commands(&cli(), &copied_attach_args(port));
         assert!(expected[0].starts_with("claude mcp add rustgis-app -- "), "{expected:?}");
         assert!(expected[0].ends_with(&format!(" mcp --attach {port}")), "{expected:?}");
-        // The Copy buttons, top down: the configuration, Claude Code's line, Codex's.
-        for (button, line) in [(1, &expected[0]), (2, &expected[1])] {
-            h.get_all_by_label("Copy").nth(button).unwrap().click();
+        for (button, line) in [("Copy Claude Code command", &expected[0]), ("Copy Codex command", &expected[1])] {
+            h.get_by_label(button).click();
             h.step();
             let copied = h.output().platform_output.commands.iter().any(|c| matches!(c, egui::OutputCommand::CopyText(t) if t == line));
             assert!(copied, "button {button} didn't copy {line}");
@@ -762,6 +779,11 @@ mod tests {
         let mut app = RustGisApp::with_sample();
         assert!(app.run("ui.pane.assistant", json!({"connect": true, "ask": "hello"})).is_err());
         assert!(!app.connect.view && app.assistant.asked.is_empty());
+        for bad in [json!("yes"), json!(null), json!(1), json!({}), json!([])] {
+            let error = app.run("ui.pane.assistant", json!({"connect": bad})).unwrap_err();
+            assert_eq!(error, "ui.pane.assistant's connect is true or false");
+            assert!(app.ui.right.is_none() && !app.connect.view);
+        }
         app.run("ui.pane.assistant", json!({"connect": true})).unwrap();
         app.run("ui.pane.assistant", json!({"connect": true})).unwrap();
         assert!(app.connect.view && app.ui.right == Some(crate::RightPane::Assistant), "opened, not toggled");
@@ -777,10 +799,17 @@ mod tests {
         use std::collections::HashMap;
         use std::sync::{Arc, Mutex};
         let prefs: Arc<Mutex<HashMap<String, String>>> = Arc::default();
+        let reads = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let app_with = |found: Vec<&'static str>| {
             let mut app = RustGisApp::with_sample();
             let read = prefs.clone();
-            app.services.load_pref = Some(Box::new(move |k: &str| read.lock().unwrap().get(k).cloned()));
+            let reads = reads.clone();
+            app.services.load_pref = Some(Box::new(move |k: &str| {
+                if k == OFFER_PREF {
+                    reads.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                }
+                read.lock().unwrap().get(k).cloned()
+            }));
             let write = prefs.clone();
             app.services.save_pref = Some(Box::new(move |k: &str, v: &str| {
                 write.lock().unwrap().insert(k.into(), v.into());
@@ -791,8 +820,11 @@ mod tests {
         };
         const OFFER: &str = "Found on this computer: Claude Code, Codex.";
         assert!(app_with(Vec::new()).query_by_label("Not now").is_none(), "no agent, no offer");
-        let h = app_with(vec!["Claude Code", "Codex"]);
+        let before = reads.load(std::sync::atomic::Ordering::Relaxed);
+        let mut h = app_with(vec!["Claude Code", "Codex"]);
+        h.run_steps(3);
         h.get_by_label_contains(OFFER);
+        assert_eq!(reads.load(std::sync::atomic::Ordering::Relaxed), before + 1);
         // Unanswered, it is made again.
         let mut h = app_with(vec!["Claude Code", "Codex"]);
         h.get_by_label("Not now").click();
@@ -821,7 +853,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn the_connection_test_reports_the_answer_or_why_there_is_none() {
-        let run = |script: &str, wait: Duration| ping("/bin/sh", &["-c".to_string(), script.to_string()], wait);
+        let run = |script: &str, wait: Duration| ping(Path::new("/bin/sh"), &["-c".to_string(), script.to_string()], wait);
         let long = Duration::from_secs(30);
         // The stand-in answers only when it reads the ping itself.
         let answers = format!(r#"read line; [ "$line" = '{PING}' ] && echo '{{"jsonrpc":"2.0","id":1,"result":{{}}}}'"#);
@@ -832,8 +864,37 @@ mod tests {
         assert_eq!(nothing, Err("nothing is listening".to_string()));
         let hung = run("exec sleep 30", Duration::from_millis(200)).unwrap_err();
         assert!(hung.starts_with("no answer after"), "{hung}");
-        let missing = ping("/nonexistent/rustgis-cli", &[], long).unwrap_err();
+        let missing = ping(Path::new("/nonexistent/rustgis-cli"), &[], long).unwrap_err();
         assert!(missing.starts_with("/nonexistent/rustgis-cli: "), "{missing}");
+    }
+
+    #[test]
+    fn copied_attach_omits_the_default_port() {
+        let default_port = rustgis_assistant::relay::DEFAULT_PORT;
+        assert_eq!(copied_attach_args(default_port), ["mcp", "--attach"]);
+        assert_eq!(copied_attach_args(9000), ["mcp", "--attach", "9000"]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_connection_test_only_uses_the_cli_beside_the_app() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let app_exe = dir.path().join("rustgis");
+        let port = rustgis_assistant::relay::DEFAULT_PORT;
+        assert_eq!(ping_relay(Some(&app_exe), port), Err("rustgis-cli isn't beside RustGIS".to_string()));
+
+        // The sibling replies only to a ping aimed at the exact port, even for the default.
+        let cli = dir.path().join(CLI_NAME);
+        let script = format!(
+            r#"#!/bin/sh
+read line
+[ "$*" = 'mcp --attach {port}' ] && [ "$line" = '{PING}' ] && echo '{{"jsonrpc":"2.0","id":1,"result":{{}}}}'
+"#
+        );
+        std::fs::write(&cli, script).unwrap();
+        std::fs::set_permissions(&cli, std::fs::Permissions::from_mode(0o700)).unwrap();
+        assert_eq!(ping_relay(Some(&app_exe), port), Ok(()));
     }
 
     #[test]
