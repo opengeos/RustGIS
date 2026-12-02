@@ -64,14 +64,15 @@ pub(crate) fn unpadded(padded: &str) -> String {
 /// `text` with each `from` that isn't next to a letter or digit replaced by `to`.
 fn replace_words(text: &str, from: &str, to: &str) -> String {
     let word = |c: Option<char>| c.is_some_and(char::is_alphanumeric);
-    let (mut out, mut rest) = (String::new(), text);
-    while let Some(at) = rest.find(from) {
-        let (before, after) = (rest[..at].chars().next_back(), rest[at + from.len()..].chars().next());
-        out.push_str(&rest[..at]);
+    let (mut out, mut last) = (String::new(), 0);
+    // The letters either side come from the whole text, so a match beside a kept one still sees them.
+    for (at, _) in text.match_indices(from) {
+        let (before, after) = (text[..at].chars().next_back(), text[at + from.len()..].chars().next());
+        out.push_str(&text[last..at]);
         out.push_str(if word(before) || word(after) { from } else { to });
-        rest = &rest[at + from.len()..];
+        last = at + from.len();
     }
-    out + rest
+    out + &text[last..]
 }
 
 #[cfg(test)]
@@ -82,5 +83,6 @@ mod tests {
         let (long, short) = (super::pad("Goodbye"), super::pad("Go"));
         assert_eq!(super::unpadded(long), "Goodbye");
         assert_eq!(super::unpadded(&format!("{short} {long}")), "Go Goodbye");
+        assert_eq!(super::replace_words("GooGoo", "Goo", "Go"), "GooGoo");
     }
 }
