@@ -3239,14 +3239,39 @@ mod tests {
     #[test]
     fn a_moved_help_comes_back_when_the_window_widens() {
         let mut h = docked(false, "map.goToXY {");
+        let start = signature(&h, "map.goToXY");
         drag_grip(&mut h, egui::vec2(300.0, 0.0));
-        let left = signature(&h, "map.goToXY").min;
+        let left = signature(&h, "map.goToXY");
+        // Moved the whole way, and short of the screen's right edge, so it was left where the
+        // pointer put it and not where the edge holds it.
+        assert!(((left.min - start.min) - egui::vec2(300.0, 0.0)).length() < 1.5, "moved: {start:?} {left:?}");
+        assert!(left.max.x < 1200.0 - 8.0, "short of the edge: {left:?}");
         h.set_size(egui::vec2(800.0, 700.0));
         h.run();
-        assert!(signature(&h, "map.goToXY").max.x <= 800.5, "inside the narrow window");
+        let narrow = signature(&h, "map.goToXY");
+        assert!(narrow.max.x <= 800.5 && narrow.min.x < left.min.x - 50.0, "held inside the narrow window: {narrow:?}");
         h.set_size(egui::vec2(1200.0, 700.0));
         h.run();
-        assert!((signature(&h, "map.goToXY").min - left).length() < 1.5, "back where it was left");
+        assert!((signature(&h, "map.goToXY").min - left.min).length() < 1.5, "back where it was left");
+    }
+
+    /// A press on the body of the whole help (not on its grip or a button) keeps it open and gives
+    /// the focus back to the script box, as it does for the short help's buttons: with the grip,
+    /// every help is pressed to be dragged (#3569).
+    #[test]
+    fn a_press_on_the_whole_help_keeps_it_and_the_focus() {
+        let mut h = docked(false, "map.goToXY {");
+        let at = signature(&h, "map.goToXY").center();
+        h.event(egui::Event::PointerMoved(at));
+        h.run();
+        for pressed in [true, false] {
+            h.event(egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() });
+            h.run();
+        }
+        signature(&h, "map.goToXY");
+        type_in(&mut h, r#""lon": 2"#);
+        assert!(h.state().workflow.script.ends_with(r#""lon": 2"#), "the box got the focus back: {:?}", h.state().workflow.script);
+        signature(&h, "map.goToXY");
     }
 
     /// The expression boxes outside the Script pane have no grip: their help is not moved.
