@@ -3,12 +3,19 @@
 use super::layout_credits::{Dir, credited};
 use super::*;
 
-const SAID: &str =
-    "the tile credits are wider than the picture, so their ends are cut off; fewer tile layers, or a wider picture, would show them whole";
+/// The notice, with the points the credit overruns by as `N` ([`credits_said`] writes it so).
+const SAID: &str = "the tile credits are N points wider than the picture, so their ends are cut off; fewer tile layers, or a wider picture, would show them whole";
 
-/// What the notices since `mark` say of the tile credits.
+/// What the notices since `mark` say of the tile credits, each with its overrun written as `N`.
 fn credits_said(s: &Session, mark: u64) -> Vec<String> {
-    s.notices_since(mark).iter().map(|n| n.text.clone()).filter(|t| t.ends_with(SAID)).collect()
+    s.notices_since(mark).iter().filter_map(|n| overrun(&n.text).map(|(said, _)| said)).collect()
+}
+
+/// A tile-credit notice with its overrun in points written as `N`, and that overrun.
+fn overrun(text: &str) -> Option<(String, u32)> {
+    let at = text.find("the tile credits are ")? + "the tile credits are ".len();
+    let (points, tail) = text.get(at..)?.split_once(' ')?;
+    Some((format!("{}N {tail}", &text[..at]), points.parse().ok()?))
 }
 
 /// What `share.exportMap` to `name` at a view `width` points wide and `dpi` says of the tile credits.
@@ -37,13 +44,22 @@ fn an_export_that_holds_its_credit_says_nothing() {
     assert_eq!(exported(&mut s, &dir, "m.png", 800.0), Vec::<String>::new());
 }
 
-/// The canvas is measured in points, however many pixels a point has.
+/// The canvas is measured in points, however many pixels a point has: the same view says the same
+/// overrun at 72 and at 144 DPI, and one that fits in points doesn't say it at a DPI whose pixels
+/// alone would be more than the credit.
 #[test]
 fn the_credit_is_measured_in_points_at_any_dpi() {
     let dir = Dir::new("map-dpi");
     let mut s = credited(&dir);
-    assert_eq!(exported_at(&mut s, &dir, "narrow.png", 100.0, 144.0).len(), 1);
-    assert_eq!(exported_at(&mut s, &dir, "wide.png", 800.0, 144.0), Vec::<String>::new());
+    let points = |s: &mut Session, name: &str, width: f64, dpi: f64| {
+        let mark = s.notice_mark();
+        s.run("share.exportMap", &json!({"path": dir.0.join(name), "width": width, "height": 100, "dpi": dpi})).unwrap();
+        s.notices_since(mark).iter().find_map(|n| overrun(&n.text).map(|(_, p)| p))
+    };
+    let low = points(&mut s, "low.png", 100.0, 72.0);
+    assert!(low.is_some());
+    assert_eq!(points(&mut s, "high.png", 100.0, 144.0), low);
+    assert_eq!(points(&mut s, "wide.png", 800.0, 300.0), None);
 }
 
 #[test]
@@ -116,4 +132,20 @@ fn the_project_thumbnail_says_it_too() {
     let mark = s.notice_mark();
     s.run("project.thumbnail", &json!({"create": true})).unwrap();
     assert_eq!(credits_said(&s, mark), [format!("The map image: {SAID}")]);
+}
+
+/// The notice says by how many points the credit is wider than the picture: 50 points less width,
+/// 50 points more overrun (each rounded to a point).
+#[test]
+fn the_notice_says_how_far_the_credit_overruns() {
+    let dir = Dir::new("map-overrun");
+    let mut s = credited(&dir);
+    let points = |s: &mut Session, name: &str, width: f64| {
+        let mark = s.notice_mark();
+        s.run("share.exportMap", &json!({"path": dir.0.join(name), "width": width, "height": 100, "dpi": 72})).unwrap();
+        s.notices_since(mark).iter().find_map(|n| overrun(&n.text).map(|(_, p)| p)).unwrap()
+    };
+    let (narrow, wide) = (points(&mut s, "narrow.png", 100.0), points(&mut s, "wide.png", 150.0));
+    assert!(narrow > 50, "{narrow}");
+    assert!((i64::from(narrow) - i64::from(wide) - 50).abs() <= 1, "{narrow} and {wide}");
 }

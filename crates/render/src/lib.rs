@@ -10140,15 +10140,20 @@ pub(crate) fn credit_cut_off(w: f32, tw: f32) -> bool {
     tw > w
 }
 
-/// [`draw_attribution`] on a map drawn for an export, which says when the credit is cut off: a
-/// map's export has no frame to enlarge, so it says to widen the map (#3581). Said here, not in
-/// [`draw_attribution`], which a layout's frame draws with a notice of its own.
+/// [`draw_attribution`] on a map drawn for an export, which says when the credit is cut off, and by
+/// how many points it is wider than the picture (#3581). Said here, not in [`draw_attribution`],
+/// which a layout's frame draws with a notice of its own.
 fn draw_export_attribution(pm: &mut Canvas, attribution: &[String], ppp: f32) {
     let w = pm.width() as f32 / ppp;
-    if attribution_text(attribution).is_some_and(|(_, tw)| credit_cut_off(w, tw)) {
+    if let Some((_, tw)) = attribution_text(attribution)
+        && credit_cut_off(w, tw)
+    {
         approximations::note(
             "\0credits cut".to_string(),
-            "the tile credits are wider than the picture, so their ends are cut off; fewer tile layers, or a wider picture, would show them whole".to_string(),
+            format!(
+                "the tile credits are {:.0} points wider than the picture, so their ends are cut off; fewer tile layers, or a wider picture, would show them whole",
+                (tw - w).ceil()
+            ),
         );
     }
     draw_attribution(pm, attribution, ppp, (0.0, 0.0));
