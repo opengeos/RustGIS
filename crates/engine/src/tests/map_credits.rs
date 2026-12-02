@@ -3,7 +3,8 @@
 use super::layout_credits::{Dir, credited};
 use super::*;
 
-const SAID: &str = "the tile credits are wider than the picture, so their ends are cut off; show fewer tile layers, or draw it wider";
+const SAID: &str =
+    "the tile credits are wider than the picture, so their ends are cut off; fewer tile layers, or a wider picture, would show them whole";
 
 /// What the notices since `mark` say of the tile credits.
 fn credits_said(s: &Session, mark: u64) -> Vec<String> {

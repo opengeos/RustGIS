@@ -10148,7 +10148,7 @@ fn draw_export_attribution(pm: &mut Canvas, attribution: &[String], ppp: f32) {
     if attribution_text(attribution).is_some_and(|(_, tw)| credit_cut_off(w, tw)) {
         approximations::note(
             "\0credits cut".to_string(),
-            "the tile credits are wider than the picture, so their ends are cut off; show fewer tile layers, or draw it wider".to_string(),
+            "the tile credits are wider than the picture, so their ends are cut off; fewer tile layers, or a wider picture, would show them whole".to_string(),
         );
     }
     draw_attribution(pm, attribution, ppp, (0.0, 0.0));
