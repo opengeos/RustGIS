@@ -775,12 +775,6 @@ fn sample_bytes<R: Read + Seek>(dec: &mut Decoder<R>) -> usize {
     (bits(dec) as usize).div_ceil(8).max(1)
 }
 
-/// What a file says that gives no no-data value and leaves `absent` of an image's `chunks` out:
-/// taking them as no data is an assumption (they read as 0 elsewhere).
-pub(super) fn absent_note(absent: usize, chunks: usize) -> String {
-    format!("{absent} of its {chunks} tiles or strips aren't in the file, and it gives no no-data value: they are read as no data")
-}
-
 /// The type the current image's header gives its samples, as [`to_f32`] names them: an image with
 /// no chunk decoded (a sparse file's) has it too.
 fn declared_type<R: Read + Seek>(dec: &mut Decoder<R>) -> &'static str {
@@ -1370,6 +1364,8 @@ fn decimate<R: Read + Seek>(
         return Err(err(format!("a strip or tile of {cols} × {rows} pixels is too large to read ({} MB)", bytes >> 20)));
     }
     let mut bands = (0..nbands).map(|_| super::filled(ow, oh, f32::NAN)).collect::<Result<Vec<_>>>()?;
+    // What the chunks the file leaves out hold (a sparse file's), as GDAL writes and reads them.
+    let fill = super::lerc::nodata_tag(dec).map_or(0.0, |v| v as f32);
     // The chunks' places, read once and shared by the threads.
     let mut table = super::lerc::Table::default();
     table.chunks(dec);
@@ -1384,7 +1380,7 @@ fn decimate<R: Read + Seek>(
         let chunk_count = usize::try_from(examined).unwrap_or(usize::MAX);
         let threads = crate::threads::max().min(affordable.max(crate::threads::default_max())).min(chunk_count);
         if threads > 1 {
-            return decimate_parallel(chunks, bands, declared_type(dec), k, span, nodata, threads, open, image, limits, &table);
+            return decimate_parallel(chunks, bands, declared_type(dec), k, span, nodata, threads, open, image, limits, &table, fill);
         }
     }
     let _ = open;
@@ -1394,8 +1390,10 @@ fn decimate<R: Read + Seek>(
     for p in 0..examined {
         crate::progress::check()?;
         if let Some((plane, index)) = chunks.nth(p, span, k).and_then(|i| chunks.wanted(i, k, span)) {
-            // One the file leaves out stays no-data.
+            // One the file leaves out holds its no-data value, or 0 (see [`absent_chunk`]).
             if table.absent(dec, index) {
+                let values = absent_chunk(&chunks, index, fill)?;
+                chunks.place(&mut bands, &values, None, &mut rounded, plane, index, k, span)?;
                 crate::progress::step(1)?;
                 continue;
             }
@@ -1412,6 +1410,17 @@ fn decimate<R: Read + Seek>(
     Ok((bands, data_type, rounded))
 }
 
+/// The samples of chunk `c` (counting through every plane) where the file leaves it out (a sparse
+/// file's: no offset, no bytes): each `fill`, the file's no-data value or 0, as GDAL writes a
+/// sparse file without the blocks all that value and reads them back as it. As many as a chunk of
+/// the image's own size decodes to ([`Chunks::place`] takes them so).
+fn absent_chunk(chunks: &Chunks, c: u32, fill: f32) -> Result<Vec<f32>> {
+    let (_, _, cols, rows) = chunks.span(c % chunks.per_plane.max(1));
+    let n = (cols as usize).checked_mul(rows as usize).and_then(|n| n.checked_mul(chunks.samples.max(1)));
+    let n = n.filter(|n| *n <= decoding_limit()).ok_or_else(|| err("a chunk is too large"))?;
+    Ok(vec![fill; n])
+}
+
 /// [`decimate`] on `threads` threads, each with its own decoder taking the next chunk in turn.
 #[cfg(not(target_arch = "wasm32"))]
 fn decimate_parallel(
@@ -1426,6 +1435,7 @@ fn decimate_parallel(
     image: usize,
     limits: Limits,
     table: &super::lerc::Table,
+    fill: f32,
 ) -> Result<(Vec<Vec<f32>>, &'static str, Vec<u64>)> {
     use std::sync::Mutex;
     use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -1470,9 +1480,16 @@ fn decimate_parallel(
                 }
                 continue;
             };
-            // One the file leaves out stays no-data.
+            // One the file leaves out holds its no-data value, or 0 (see [`absent_chunk`]).
             if table.absent(&mut dec, index) {
-                if let Err(e) = crate::progress::step(1) {
+                let placed = absent_chunk(&chunks, index, fill).and_then(|values| match out.lock() {
+                    Ok(mut o) => {
+                        let (bands, _, rounded) = &mut *o;
+                        chunks.place(bands, &values, None, rounded, plane, index, k, span)
+                    }
+                    Err(_) => Err(err("a chunk couldn't be decoded")),
+                });
+                if let Err(e) = placed.and_then(|()| crate::progress::step(1)) {
                     return fail(e);
                 }
                 continue;
@@ -2019,9 +2036,10 @@ fn read_image(
     // by [`super::lerc`] (#1818).
     let lerc = super::lerc::is_lerc(&mut dec);
     // A sparse file's chunks aren't there to decode: the decoder fails on them, or reads another
-    // part of the file. Read a chunk at a time, they are no-data (#2761), as they are in place.
+    // part of the file. Read a chunk at a time, they hold the file's no-data value, or 0, as they
+    // do in place and as GDAL reads them.
     let by_chunk = decimate_by > 1 || extra_samples || planar_tiles || chunked || lerc || span.is_some();
-    let (chunk_count, absent) = super::lerc::Table::default().chunks(&mut dec);
+    let (_, absent) = super::lerc::Table::default().chunks(&mut dec);
     let sparse = !by_chunk && absent > 0;
     if absent > 0 && bits(&mut dec) < 8 {
         return Err(err("a sparse file of fewer than 8 bits a sample isn't supported"));
@@ -2110,9 +2128,6 @@ fn read_image(
         super::mask::Found::Unscanned(why) => mask_lost = Some(why),
         super::mask::Found::None => {}
     }
-    // Said for a whole image, not for each part read of it: the layer it is a part of said so.
-    let absent_said =
-        (absent > 0 && span.is_none() && geo.nodata.is_none() && sidecar_nodata.is_none()).then(|| absent_note(absent, chunk_count));
     let mask_lost = mask_lost.map(|why| format!("its transparency mask isn't applied ({why}): masked pixels draw as stored"));
     // A scan keeps a stand-in transform, sized to the pixels read.
     if !geo.referenced {
@@ -2126,7 +2141,6 @@ fn read_image(
         r.lost.extend(copyright_lost);
         r.lost.extend(table_lost);
         r.lost.extend(mask_lost);
-        r.lost.extend(absent_said);
         if let Some(p) = &described {
             r.apply_pam(p, super::pam::GDAL_METADATA);
         }
@@ -2227,7 +2241,6 @@ fn read_image(
     r.lost.extend(turned);
     r.lost.extend(table_lost);
     r.lost.extend(mask_lost);
-    r.lost.extend(absent_said);
     if let Some(p) = &described {
         r.apply_pam(p, super::pam::GDAL_METADATA);
     }
@@ -2768,6 +2781,7 @@ mod tests {
                             0,
                             Limits::default(),
                             &super::super::lerc::Table::default(),
+                            0.0,
                         )
                     } else {
                         decimate(&mut dec, 16, 16, 1, false, k, None, Uncounted::new(None, None), None)
@@ -5545,10 +5559,11 @@ mod tests {
         assert!(!read(std::io::Cursor::new(&grey8(40, 16, &data, None)), "b").unwrap().white_is_zero);
     }
 
-    /// The chunks a sparse file leaves out are no-data read whole, with one thread or several,
-    /// whole or every k-th pixel, compressed or not, and the image keeps its type (#2761).
+    /// The chunks a sparse file leaves out hold 0, or the file's no-data value, read whole, with one
+    /// thread or several, whole or every k-th pixel, compressed or not, as GDAL reads them, and
+    /// the image keeps its type (#2761).
     #[test]
-    fn a_sparse_files_missing_chunks_are_no_data() {
+    fn a_sparse_files_missing_chunks_are_0_or_no_data() {
         // The byte counts of chunks `gone` set to 0, and their offsets.
         let sparse = |mut b: Vec<u8>, gone: &[usize]| {
             let at32 = |b: &[u8], at: usize| u32::from_le_bytes(b[at..at + 4].try_into().unwrap()) as usize;
@@ -5568,21 +5583,28 @@ mod tests {
         let bytes = sparse(grey8(40, 16, &data, None), &[1, 3]);
         let r = read(std::io::Cursor::new(&bytes), "holes").unwrap();
         assert_eq!(r.data_type, "UInt8");
-        let said = "2 of its 4 tiles or strips aren't in the file, and it gives no no-data value: they are read as no data";
-        assert!(r.lost.iter().any(|n| *n == said), "{:?}", r.lost);
-        let whole = read(std::io::Cursor::new(&grey8(40, 16, &data, None)), "whole").unwrap();
-        assert!(whole.lost.is_empty(), "{:?}", whole.lost);
-        let declared = read_with_nodata(std::io::Cursor::new(&bytes), "declared", Some(255.0)).unwrap();
-        assert!(!declared.lost.iter().any(|n| *n == said), "{:?}", declared.lost);
+        assert!(r.lost.is_empty(), "nothing is assumed: {:?}", r.lost);
         for y in 0..16i64 {
             for x in 0..40i64 {
-                let want = (y / 4 % 2 == 0).then(|| f32::from(data[(y * 40 + x) as usize]));
-                assert_eq!(r.value(0, x, y), want, "{x}, {y}");
+                let want = if y / 4 % 2 == 0 { f32::from(data[(y * 40 + x) as usize]) } else { 0.0 };
+                assert_eq!(r.value(0, x, y), Some(want), "{x}, {y}");
             }
         }
+        // With a no-data value, they are no data.
+        let mut with_nodata = std::io::Cursor::new(Vec::new());
+        {
+            use tiff::encoder::{TiffEncoder, colortype};
+            let mut enc = TiffEncoder::new(&mut with_nodata).unwrap();
+            let mut img = enc.new_image::<colortype::Gray8>(40, 16).unwrap();
+            img.encoder().write_tag(Tag::Unknown(42113), "255").unwrap();
+            img.rows_per_strip(4).unwrap();
+            img.write_data(&data).unwrap();
+        }
+        let r = read(std::io::Cursor::new(&sparse(with_nodata.into_inner(), &[3])), "nd").unwrap();
+        assert_eq!((r.nodata, r.value(0, 0, 0), r.value(0, 39, 15)), (Some(255.0), Some(f32::from(data[0])), None));
         // Every strip gone: all no-data, still bytes.
         let r = read(std::io::Cursor::new(&sparse(grey8(40, 16, &data, None), &[0, 1, 2, 3])), "none").unwrap();
-        assert_eq!((r.data_type.as_str(), r.value(0, 0, 0)), ("UInt8", None));
+        assert_eq!((r.data_type.as_str(), r.value(0, 0, 0)), ("UInt8", Some(0.0)));
         // No byte counts, but offsets: chunks some writers store uncompressed, read as they were.
         let mut bytes = grey8(40, 16, &data, None);
         let at32 = |b: &[u8], at: usize| u32::from_le_bytes(b[at..at + 4].try_into().unwrap()) as usize;
@@ -5603,7 +5625,7 @@ mod tests {
             assert_eq!(i64::from(r.width), (1100 + k - 1) / k);
             for (x, y) in [(4, 4), (126, 126), (128, 0), (0, 128), (520, 130), (1098, 998)] {
                 let tile = y / 128 * 9 + x / 128;
-                let want = (tile != 0 && tile != 13).then(|| pixel(x as u32, y as u32));
+                let want = Some(if tile != 0 && tile != 13 { pixel(x as u32, y as u32) } else { 0.0 });
                 assert_eq!(r.value(0, x / k, y / k), want, "every {k}: {x}, {y}");
             }
         }

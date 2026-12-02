@@ -74,6 +74,15 @@ impl Table {
     }
 }
 
+/// The no-data value the current image's GDAL_NODATA tag gives, if it gives a number.
+pub(crate) fn nodata_tag<R: Read + Seek>(dec: &mut Decoder<R>) -> Option<f64> {
+    dec.find_tag(Tag::Unknown(42113))
+        .ok()
+        .flatten()
+        .and_then(|v| v.into_string().ok())
+        .and_then(|s| s.trim_matches(char::from(0)).trim().parse::<f64>().ok())
+}
+
 /// A decoded chunk: its samples, cropped to the image as `Decoder::read_chunk` returns them, and
 /// which of them the chunk's validity masks mark invalid (`None` when none is).
 pub(crate) struct Chunk {
@@ -112,12 +121,7 @@ pub(crate) fn chunk<R: Read + Seek>(dec: &mut Decoder<R>, index: u32, table: &mu
         && bps == 8
         && format == 1
         && dec.find_tag_unsigned_vec::<u16>(Tag::ExtraSamples).ok().flatten().and_then(|v| v.last().copied()) == Some(2);
-    let nodata = dec
-        .find_tag(Tag::Unknown(42113))
-        .ok()
-        .flatten()
-        .and_then(|v| v.into_string().ok())
-        .and_then(|s| s.trim_matches(char::from(0)).trim().parse::<f64>().ok());
+    let nodata = nodata_tag(dec);
 
     // Where the chunk is in its plane, and how much of it is image.
     let across = w.div_ceil(cw);
@@ -140,12 +144,13 @@ pub(crate) fn chunk<R: Read + Seek>(dec: &mut Decoder<R>, index: u32, table: &mu
     let expected = data_type(format, bps)?;
     let (offset, count) = table.get(dec, tiled, index)?;
     if count == 0 {
-        // A chunk with no bytes (a sparse file's): all no-data, as GDAL reads it.
+        // A chunk with no bytes (a sparse file's): its no-data value, or 0 where it has none, as
+        // GDAL writes and reads one.
         let mut out = empty(format, bps, n)?;
         for _ in 0..n {
-            push(&mut out, None, fill);
+            push(&mut out, None, nodata.unwrap_or(0.0));
         }
-        return Ok(Chunk { samples: out, gaps: Some(vec![true; n]) });
+        return Ok(Chunk { samples: out, gaps: None });
     }
     let count = usize::try_from(count).ok().filter(|n| *n <= MAX_CHUNK_BYTES).ok_or_else(|| err("a chunk is too large"))?;
     // Read as far as the file goes, not allocated from the claim.
@@ -626,7 +631,7 @@ mod tests {
     }
 
     #[test]
-    fn a_chunk_with_no_bytes_is_no_data() {
+    fn a_chunk_with_no_bytes_is_0_where_the_file_gives_no_no_data_value() {
         // The first tile's byte count set to 0, as a sparse file has it.
         let path = format!("{}/tests/data/lerc/lerc_zstd_f64.tif", env!("CARGO_MANIFEST_DIR"));
         let mut b = std::fs::read(path).unwrap();
@@ -639,8 +644,9 @@ mod tests {
         let first = u32_at(&b, counts + 8);
         b[first..first + size].fill(0);
         let r = geotiff::read(Cursor::new(b), "sparse").unwrap();
-        assert_eq!(r.value(0, 0, 0), None);
-        assert_eq!(r.value(0, 15, 15), None);
+        assert_eq!(r.nodata, None);
+        assert_eq!(r.value(0, 0, 0), Some(0.0));
+        assert_eq!(r.value(0, 15, 15), Some(0.0));
         assert_eq!(r.value(0, 16, 0), Some(4.0), "the next tile reads");
         assert_eq!(r.value(0, 0, 16), Some(-24.0));
     }
