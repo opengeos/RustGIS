@@ -208,9 +208,9 @@ fn problems(h: &mut Harness, surface: &str, bare: &Bare) -> Vec<String> {
     let mut clips: HashMap<(LayerId, [i32; 4]), (&Control, &Control, usize)> = HashMap::new();
     // The controls each edge cuts: in one scrolled area, so they are compared whole.
     let mut members: HashMap<(LayerId, [i32; 4]), Vec<&Control>> = HashMap::new();
-    // A text box of several lines that is taller than its view scrolls its own text: cut off at
-    // the top or bottom with a few lines in view is how it is used.
-    let scrolls_itself = |c: &Control| c.role == Role::MultilineTextInput && c.seen.height() >= 3.0 * 16.0;
+    // The Script pane's box scrolls its own text inside a view the pane sizes: cut off at the top
+    // or bottom, with a few lines in view, is how it is used. Only it is let through.
+    let scrolls_itself = |c: &Control| c.id == egui::Id::unique("script_text") && c.seen.height() >= 3.0 * 16.0;
     for c in here.iter().filter(|c| c.cut().x <= SLACK && c.cut().y > SLACK && !scrolls_itself(c)) {
         let past = |e: f32, v: f32, sign: f32| if (v - e) * sign > SLACK { e.round() as i32 } else { i32::MIN };
         let edges = [
