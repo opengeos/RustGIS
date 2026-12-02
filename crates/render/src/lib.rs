@@ -1503,7 +1503,7 @@ impl Ctx<'_> {
         }
         let (stroke, width, fill) = match g {
             Geometry::Point(_) | Geometry::MultiPoint(_) => return false,
-            Geometry::Line(_) => (s.stroke, (s.stroke_width * self.ppp).max(0.5), None),
+            Geometry::Line(_) => (s.stroke, (s.stroke_width * self.ppp).max(MIN_STROKE_PX), None),
             Geometry::Polygon(_) if self.wireframe => (s.stroke.with_alpha(255), s.stroke_width.max(1.0) * self.ppp, None),
             Geometry::Polygon(_) => (s.stroke, if s.stroke.a() > 0 { s.stroke_width.max(0.0) * self.ppp } else { 0.0 }, Some(s.fill)),
         };
@@ -6425,7 +6425,8 @@ fn render_frame(
                             // On a globe, along the arcs it is drawn in, a part at a time: a stopped
                             // frame goes no further, and one part's arcs are held at once. (A part
                             // is bent whole, with no Cancel check, as the drawing bends it.)
-                            Some(onto) => {
+                            // (A full frame's line is only counted: not worth bending for that.)
+                            Some(onto) if !full => {
                                 for part in parts {
                                     if cancel::requested() {
                                         break;
@@ -6439,7 +6440,7 @@ fn render_frame(
                                     }
                                 }
                             }
-                            None => {
+                            _ => {
                                 sample_line(parts, &|c| ctx.screen(c), f64::from(step), rect, &mut take);
                             }
                         }
@@ -9616,7 +9617,7 @@ fn marker_obstacle_reach(sym: &Symbol, marks: &[LineStroke], px_per_point: f32) 
 }
 
 /// The least a line is drawn wide, in pixels (`Ctx::line`).
-const MIN_STROKE_PX: f32 = 0.5;
+pub(crate) const MIN_STROKE_PX: f32 = 0.5;
 
 /// How far a line's stroke reaches from its centre line, in points, as it is drawn: half the
 /// widest of its stacked strokes' width, shifted by their offsets (a mark as far as its corners). None

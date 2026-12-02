@@ -1027,7 +1027,7 @@ fn crowding(app: &mut RustGisApp, ui: &mut Ui, l: &Layer, c: &Class) {
         // The layer's points or lines as obstacles (#3526, #3613), for the layers the engine takes it for, whatever
         // the class shown; 0 is none.
         if l.takes_obstacle_weight() {
-            let input_label = ui.label(tl!("Labels keep off these points or lines: weight"));
+            let input_label = ui.label(tl!("Labels keep off this layer: weight"));
             // As the weight: scoped to its layer, written when let go.
             ui.push_id(("label_obstacle_weight", l.instance_id()), |ui| {
                 let mut v = f64::from(l.labels.obstacle_weight);
@@ -1852,7 +1852,7 @@ mod tests {
     #[test]
     fn an_obstacle_weight_is_set_in_the_pane() {
         use egui::accesskit::Role;
-        const LABEL: &str = "Labels keep off these points or lines: weight";
+        const LABEL: &str = "Labels keep off this layer: weight";
         let mut h = harness(with_cities());
         h.run();
         let cities = layer_id(h.state(), "Cities");

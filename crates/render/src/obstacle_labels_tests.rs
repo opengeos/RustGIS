@@ -1300,7 +1300,7 @@ fn a_long_line_on_a_globe_is_kept_off_along_the_arc_it_draws() {
 }
 
 /// A segment with ends far past any view is sampled no more than the view's diagonal holds: the
-/// rounding of where it is cut grows with its length (this one was cut to 5,394 samples).
+/// rounding of where it is cut grows with its length (this one was cut to 5,395 samples).
 #[test]
 fn a_stretch_with_ends_far_off_is_sampled_no_more_than_the_view_holds() {
     let part = vec![Coord::new(1.82138025360104e19, 1.6849219897048633e19), Coord::new(-1.2442822639079865e20, -1.1510603256586877e20)];
@@ -1309,8 +1309,8 @@ fn a_stretch_with_ends_far_off_is_sampled_no_more_than_the_view_holds() {
         count += 1;
         true
     });
-    // The diagonal of the rectangle, a sample a point.
-    assert!(count <= 2_582, "{count}");
+    // The diagonal of the rectangle (1,824 by 1,624 points) at a sample a point, and its end.
+    assert!(count <= 2_444, "{count}");
 }
 
 /// Ends so far apart that the stretch between them overflows give no sample that isn't a place.
