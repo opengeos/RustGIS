@@ -3538,7 +3538,7 @@ fn asks_window(url: &str) -> bool {
 /// the service holds, with how to read every page when the address is [`pageable`]. A protocol
 /// buffer answer's cut is already said by its reader: only how is added.
 pub fn unread_pages(url: &str, bytes: &[u8]) -> Option<String> {
-    const HOW: &str = "to read every page, add the address with layer.addUrl with \"allPages\": true (Add Data From URL › Advanced)";
+    const HOW: &str = "to read every page: Add Data From URL › Advanced › Read every page, or layer.addUrl with \"allPages\": true";
     let pages = pageable(url);
     if !(pages || is_arcgis_query(url) || is_legacy_wfs_query(url)) {
         return None;
