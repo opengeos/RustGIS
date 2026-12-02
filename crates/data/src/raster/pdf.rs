@@ -410,12 +410,19 @@ fn layers_limited(name: &str, bytes: PdfData, page: Option<&str>, place: bool, m
     // Theirs is kept while the next group (a sibling, listed next to it) is in the same ones: one
     // drawing of them at a time, drawn once for each run of siblings; and so is the drawing of
     // those of them on as the PDF opens, for the check below. With the one of no group on and the
-    // group's, at most four drawings of the page are held at once.
+    // group's, and the page as the PDF opens it (for the check below, when all are read), at most
+    // five drawings of the page are held at once.
     let mut under: Option<(Vec<ObjectIdentifier>, Pixmap)> = None;
     let mut on_under: Option<(Vec<ObjectIdentifier>, Pixmap)> = None;
-    // The layer shown on top where one changes the page (its place in `names`, from 1; 0 where
-    // none does), for the check below against the page as it opens.
-    let (mut top, mut names): (Vec<u8>, Vec<&str>) = (Vec::new(), Vec::new());
+    // The layers shown, stacked over the content in none, against the page as the PDF opens it:
+    // content shown only when several groups are on (an OCMD's `/AllOn`) is in no layer, and a
+    // layer drawn with a group it is in on can show content of it the PDF hides (one flag a layer).
+    // Where a layer shown changes the page, and each one's pixels the page as it opens hides.
+    let opened = only.is_none().then(|| render(page, scale, TRANSPARENT));
+    let (opened_px, none_px) =
+        (opened.as_ref().map(|o| o.data_as_u8_slice().as_chunks::<4>().0), none.data_as_u8_slice().as_chunks::<4>().0);
+    let hides = |i: usize| opened_px.is_some_and(|o| o.get(i) == none_px.get(i));
+    let (mut shown, mut showing): (Vec<bool>, Vec<String>) = (Vec::new(), Vec::new());
     // Each layer drawn is counted, for the progress, and Cancel is looked at after each.
     if !picked.is_empty() {
         crate::progress::begin(picked.len());
@@ -440,13 +447,17 @@ fn layers_limited(name: &str, bytes: PdfData, page: Option<&str>, place: bool, m
                 let with: Vec<ObjectIdentifier> = g.on_ancestors.iter().copied().chain([g.id]).collect();
                 draw_with(&with)?.data_as_u8_slice() != without.data_as_u8_slice()
             });
-        if visible && only.is_none() {
-            // Layers come top first, so a pixel keeps the first that changes it.
+        if visible && opened.is_some() {
             let alpha = layer.0.bands.get(3).map(|b| b.data.as_slice()).unwrap_or_default();
-            names.push(&g.name);
-            let n = u8::try_from(names.len()).unwrap_or(u8::MAX);
-            top.resize(alpha.len(), 0);
-            top.iter_mut().zip(alpha).filter(|(t, a)| **t == 0 && **a > 0.0).for_each(|(t, _)| *t = n);
+            shown.resize(alpha.len(), false);
+            let mut hidden = false;
+            for (i, (s, _)) in shown.iter_mut().zip(alpha).enumerate().filter(|(_, (_, a))| **a > 0.0) {
+                *s = true;
+                hidden |= hides(i);
+            }
+            if hidden {
+                showing.push(format!("'{}'", g.name));
+            }
         }
         add(&mut out, &g.name, visible, layer);
         crate::progress::step(1)?;
@@ -455,20 +466,13 @@ fn layers_limited(name: &str, bytes: PdfData, page: Option<&str>, place: bool, m
     crate::progress::check()?;
     drop((draw_with, under, on_under));
     drop(copy);
-    // The layers shown, stacked over the content in none, against the page as the PDF opens it:
-    // content shown only when several groups are on (an OCMD's `/AllOn`) is in no layer, and a
-    // layer drawn with a group it is in on can show content of it the PDF hides (one flag a layer).
-    if only.is_none() {
-        let opened = render(page, scale, TRANSPARENT);
-        let (opened, none) = (opened.data_as_u8_slice().as_chunks::<4>().0, none.data_as_u8_slice().as_chunks::<4>().0);
-        // Pixels in no layer shown, and pixels each layer shows that the page hides.
-        let (mut missing, mut hidden) = (0, vec![0; names.len() + 1]);
-        for (i, (o, n)) in opened.iter().zip(none).enumerate() {
-            let on_top = usize::from(top.get(i).copied().unwrap_or(0));
-            missing += usize::from(o != n && on_top == 0);
-            if let Some(h) = hidden.get_mut(on_top).filter(|_| o == n && on_top > 0) {
-                *h += 1;
-            }
+    if let Some(opened) = opened_px {
+        // Pixels in no layer shown, and pixels a layer shown has that the page hides.
+        let (mut missing, mut hidden) = (0, 0);
+        for (i, (o, n)) in opened.iter().zip(none_px).enumerate() {
+            let layered = shown.get(i).copied().unwrap_or(false);
+            missing += usize::from(o != n && !layered);
+            hidden += usize::from(o == n && layered);
         }
         let share = |n: usize| match 100.0 * n as f64 / opened.len().max(1) as f64 {
             p if p < 0.1 => "less than 0.1%".to_string(),
@@ -480,9 +484,7 @@ fn layers_limited(name: &str, bytes: PdfData, page: Option<&str>, place: bool, m
                 "{missing} of the page as the PDF opens is in none of its PDF layers shown (such as content shown only when several are on)"
             ));
         }
-        let showing: Vec<String> =
-            names.iter().zip(hidden.iter().skip(1)).filter(|(_, h)| **h > 0).map(|(n, _)| format!("'{n}'")).collect();
-        let on = share(hidden.iter().sum());
+        let on = share(hidden);
         let why = "(in a group that is off, where the layer has content outside it too)";
         if let [one] = showing.as_slice() {
             out.lost.push(format!("its PDF layer {one} shows content the PDF hides as it opens, on {on} of the page {why}"));
@@ -495,8 +497,6 @@ fn layers_limited(name: &str, bytes: PdfData, page: Option<&str>, place: bool, m
                 showing.len()
             ));
         }
-        // Cancel while the page was drawn again: nothing is given back.
-        crate::progress::check()?;
     }
     if only.is_none_or(str::is_empty) {
         add(&mut out, "", true, rgba(&none, None, OUTSIDE)?);
@@ -1380,6 +1380,15 @@ mod tests {
         let layer = said(&all, hidden).unwrap_or_else(|| panic!("{:?}", all.lost));
         assert!(layer.starts_with("its PDF layer 'Relevo / Água' shows content the PDF hides as it opens, on "), "{layer}");
         assert!(said(&all, missing).is_none(), "{:?}", all.lost);
+        // Quadro, nested in Relevo too, hides Água's square at 40 points under its own there, and
+        // has one at 0 outside Relevo: both layers show content the PDF hides, and both are named.
+        let two = "/OC /a BDC 0 1 0 rg 20 0 10 10 re f /OC /b BDC 0 0 1 rg 40 0 10 10 re f EMC \
+                   /OC /c BDC 1 1 0 rg 40 0 10 10 re f EMC EMC /OC /b BDC 0 0 1 rg 60 0 10 10 re f EMC \
+                   /OC /c BDC 1 1 0 rg 0 0 10 10 re f EMC";
+        let all = read_layers("m", layered(two, "<< /Order [5 0 R [7 0 R 6 0 R]] /OFF [5 0 R] >>").into(), None, true).unwrap();
+        let layers = said(&all, hidden).unwrap_or_else(|| panic!("{:?}", all.lost));
+        let both = "2 of its PDF layers show content the PDF hides as it opens: 'Relevo / Quadro', 'Relevo / Água', on ";
+        assert!(layers.starts_with(both), "{layers}");
         // Layers that stack up to the page as it opens say neither.
         let all = read_layers("m", layered(SQUARES, "<< /Order [5 0 R [6 0 R]] /OFF [5 0 R] >>").into(), None, true).unwrap();
         assert!(said(&all, hidden).is_none() && said(&all, missing).is_none(), "{:?}", all.lost);
