@@ -15,9 +15,10 @@ RustGIS commands and geoprocessing tools for you:
 - "Switch to a dark basemap and hide the rivers."
 
 Each step it takes shows in the conversation (click one to see its parameters and result).
-Project edits use the usual undo history, so Ctrl+Z takes them back; undo does not remove
-exported files or reverse actions outside the project. Check the tool results and map rather
-than relying only on the model's reply. Commands that would read or write files, connect to
+It can run several commands in one step, which one Ctrl+Z takes back together. Project edits use
+the usual undo history, so Ctrl+Z takes them back; undo does not remove exported files or reverse
+actions outside the project. Check the tool results and map rather than relying only on the
+model's reply. Commands that would read or write files, connect to
 an address on the internet, run a plugin, script, task or model, or replace the project wait
 for you: **Allow** or **Decline**. SQL queries also ask, because SQL can access files and the
 network. **Allow such actions for this conversation** remembers the exact command and all
@@ -139,6 +140,20 @@ only when you choose that provider. Saved settings win over the environment. The
 field changes the endpoint for providers other than ChatGPT; use the OpenAI-compatible API
 path (usually `/v1`) for local servers. Models that call tools well give the best results;
 small local models may stop early or skip steps.
+
+### Long runs
+
+A step is one reply of the model's that uses tools. Where the provider bills each request, a run
+pauses after 50 steps, with **Continue** and **Continue and don't pause again**. On a ChatGPT plan,
+or with a model on this computer or its network, it goes on until it finishes or you press
+**Stop**. **Pause long runs** in the settings changes this for each provider, and **Default** goes back to
+pausing by billing. A subagent's steps
+count as the assistant's. Any run also pauses when the same call, with the same arguments, fails
+three times without working in between. Declining one isn't a failure.
+
+On the command line, a run that pauses ends there. `RUSTGIS_ASSISTANT_PAUSE_AFTER` sets the number
+of steps (1 to 10,000), `off` or `default`, for every provider; in the app, a choice in the settings
+wins. A value that isn't one of these is said, and the default is used.
 
 ### OpenRouter private routing
 

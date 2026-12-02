@@ -132,6 +132,7 @@ pub const CAPABILITIES: &[&str] = &[
     "layout-legend-class-labels",
     "layout-legend-counts",
     "layout-legend-subtitle",
+    "layout-legend-patch-size",
     "layout-legend-nested-sizes",
     "layout-extent-indicators",
     "layout-extent-numbers",
@@ -161,6 +162,7 @@ pub const CAPABILITIES: &[&str] = &[
     "layout-publication-crs",
     "shaded-relief-generalize",
     PROJECT_OPEN_LAYOUT,
+    "label-obstacles",
 ];
 /// An offline area keeping the versions that lost a sync or a Bring Back
 /// (`OfflineArea::conflicts`, #2468): an older reader would save it again without them.
