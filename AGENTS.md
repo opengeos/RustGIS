@@ -193,7 +193,8 @@ at nothing. A literal that isn't a command goes in its `EXEMPT` list with a reas
 ending in a `NOT_IDS` word need none), and an `EXEMPT` entry the source no longer
 holds fails it too.
 The tests `every_control_can_be_reached_*` (`crates/ui-egui/src/layout_reach.rs`, Linux) show each ribbon tab, Workflows section
-and listed pane, dialog and main view with English labels 40% longer (pseudo-localized), at 1280×720 and the smallest window,
+and listed pane, dialog and main view with English labels 40% longer (labels that hold a placeholder, and text
+that isn't drawn through `tl!`, keep their length), at 1280×720 and the smallest window,
 and fail on a control that lies on another or that scrolling doesn't bring into view: let the row wrap, scroll or
 shrink rather than listing it. `KNOWN` holds the problems there are; take lines out, don't add them. A new pane,
 dialog or main view goes in the test's lists, with how to tell it is shown.

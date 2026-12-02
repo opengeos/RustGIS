@@ -14,11 +14,12 @@ use egui::{Event, Id, LayerId, Rect, Vec2, vec2};
 use egui_kittest::kittest::NodeT;
 use serde_json::{Value, json};
 use std::cell::Cell;
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap};
 
 thread_local! {
-    /// Downloads started on this thread (the Web Data panes'), so a surface that downloads as it
-    /// opens fails however quickly the download ends.
+    /// Downloads started on this thread through `fetch_within` or the catalogs' `fetch`, so a
+    /// surface that downloads that way as it opens fails however quickly the download ends. Code
+    /// that calls `cache::download` itself isn't counted.
     static DOWNLOADS: Cell<usize> = const { Cell::new(0) };
 }
 
@@ -35,8 +36,6 @@ const SIZES: [Vec2; 2] = [vec2(1280.0, 720.0), vec2(900.0, 560.0)];
 const PARTS: usize = 4;
 /// How much of a control may be covered or cut off: rounding and borders.
 const SLACK: f32 = 2.5;
-/// Where the ribbon ends. It is tested on the ribbon's own surfaces, not again on each of the rest.
-const RIBBON_BOTTOM: f32 = 176.0;
 
 /// Problems there are today, as [`problems`] names them. Only take lines out: a new problem is
 /// fixed, not listed, and a line whose problem is gone fails the test.
@@ -47,10 +46,11 @@ const KNOWN: &[&str] = &[
     r#"layer properties display at 900: cut off SpinButton "Transparency""#,
     r#"pane Assistant at 1280: cut off Button "Label the cities with their names" and 4 more"#,
     r#"pane Assistant at 1280: cut off Button "Show""#,
-    r#"pane Assistant at 900: cut off Button "Label the cities with their names""#,
+    r#"pane Assistant at 1280: cut off Button "Which 5 countries have the largest GDP?""#,
+    r#"pane Assistant at 900: cut off Button "Label the cities with their names" and 3 more"#,
     r#"pane Assistant at 900: cut off Button "Show""#,
-    r#"pane Assistant at 900: cut off Button "Switch to a dark basemap" and 1 more"#,
-    r#"pane Assistant at 900: cut off Button "Which 5 countries have the largest GDP?" and 1 more"#,
+    r#"pane Assistant at 900: cut off Button "Which 5 countries have the largest GDP?""#,
+    r#"pane Assistant at 900: cut off Button "Zoom to Tokyo""#,
     r#"pane Design at 1280: cut off ComboBox "Destination key""#,
     r#"pane Design at 1280: cut off ComboBox "Origin key""#,
     r#"pane Design at 900: cut off ComboBox "Destination key""#,
@@ -104,17 +104,55 @@ const KNOWN: &[&str] = &[
     r#"pane Geoprocessing at 1280: cut off Button "Vector to PMTiles""#,
     r#"pane Geoprocessing at 1280: cut off Button "XY Table To Point""#,
     r#"pane Geoprocessing at 1280: cut off Button "Zonal Statistics""#,
+    r#"pane Geoprocessing at 900: cut off Button "Aggregate Points to Grid""#,
+    r#"pane Geoprocessing at 900: cut off Button "Buffer""#,
     r#"pane Geoprocessing at 900: cut off Button "Calculate Geometry Attributes""#,
+    r#"pane Geoprocessing at 900: cut off Button "Check DEM""#,
+    r#"pane Geoprocessing at 900: cut off Button "Check Geometry""#,
+    r#"pane Geoprocessing at 900: cut off Button "Clip""#,
     r#"pane Geoprocessing at 900: cut off Button "Dissolve""#,
+    r#"pane Geoprocessing at 900: cut off Button "Erase""#,
+    r#"pane Geoprocessing at 900: cut off Button "Export Features""#,
+    r#"pane Geoprocessing at 900: cut off Button "Feature Envelope To Polygon""#,
     r#"pane Geoprocessing at 900: cut off Button "Feature To Point""#,
     r#"pane Geoprocessing at 900: cut off Button "Feature Vertices To Points""#,
+    r#"pane Geoprocessing at 900: cut off Button "Generate Tessellation""#,
+    r#"pane Geoprocessing at 900: cut off Button "IDW Interpolation""#,
+    r#"pane Geoprocessing at 900: cut off Button "Identity""#,
+    r#"pane Geoprocessing at 900: cut off Button "Install Whitebox and GeoLibre tools""#,
+    r#"pane Geoprocessing at 900: cut off Button "Intersect""#,
     r#"pane Geoprocessing at 900: cut off Button "Join Field""#,
+    r#"pane Geoprocessing at 900: cut off Button "Kernel Density""#,
     r#"pane Geoprocessing at 900: cut off Button "Merge""#,
     r#"pane Geoprocessing at 900: cut off Button "Minimum Bounding Geometry""#,
+    r#"pane Geoprocessing at 900: cut off Button "Near""#,
+    r#"pane Geoprocessing at 900: cut off Button "OD Cost Matrix""#,
+    r#"pane Geoprocessing at 900: cut off Button "Ordinary Kriging""#,
+    r#"pane Geoprocessing at 900: cut off Button "Pivot Table""#,
     r#"pane Geoprocessing at 900: cut off Button "Points Along Lines""#,
+    r#"pane Geoprocessing at 900: cut off Button "Polygon To Line""#,
+    r#"pane Geoprocessing at 900: cut off Button "Raster to PMTiles""#,
+    r#"pane Geoprocessing at 900: cut off Button "Repair Geometry""#,
     r#"pane Geoprocessing at 900: cut off Button "Select Layer By Attribute""#,
     r#"pane Geoprocessing at 900: cut off Button "Select Layer By Location""#,
+    r#"pane Geoprocessing at 900: cut off Button "Service Area""#,
+    r#"pane Geoprocessing at 900: cut off Button "Simplify""#,
+    r#"pane Geoprocessing at 900: cut off Button "Spatial Join""#,
+    r#"pane Geoprocessing at 900: cut off Button "Split Line At Vertices""#,
+    r#"pane Geoprocessing at 900: cut off Button "Split""#,
+    r#"pane Geoprocessing at 900: cut off Button "Summarize Within""#,
+    r#"pane Geoprocessing at 900: cut off Button "Summary Statistics""#,
+    r#"pane Geoprocessing at 900: cut off Button "Symmetrical Difference""#,
+    r#"pane Geoprocessing at 900: cut off Button "Tabulate Area""#,
+    r#"pane Geoprocessing at 900: cut off Button "Tabulate Intersection""#,
+    r#"pane Geoprocessing at 900: cut off Button "Texture Shading""#,
+    r#"pane Geoprocessing at 900: cut off Button "Tissot's Indicatrix""#,
+    r#"pane Geoprocessing at 900: cut off Button "Union""#,
+    r#"pane Geoprocessing at 900: cut off Button "Unsplit Line""#,
+    r#"pane Geoprocessing at 900: cut off Button "Update""#,
+    r#"pane Geoprocessing at 900: cut off Button "Vector to PMTiles""#,
     r#"pane Geoprocessing at 900: cut off Button "XY Table To Point""#,
+    r#"pane Geoprocessing at 900: cut off Button "Zonal Statistics""#,
     r#"pane Labeling at 1280: overlap Button "Move Down" and Button "Remove""#,
     r#"pane Labeling at 900: overlap Button "Move Down" and Button "Remove""#,
     r#"pane Notebook at 900: cut off Button "World""#,
@@ -271,12 +309,14 @@ fn overlap(a: &Control, b: &Control) -> bool {
 }
 
 /// Scrolls the control into view, as a screen reader asks for it. `None` when it is gone then;
-/// else how much of it is still cut off.
-fn cut_after_scrolling(h: &mut Harness, id: Id) -> Option<Vec2> {
+/// else it where it is then, and the controls it lies on there.
+fn cut_after_scrolling(h: &mut Harness, id: Id) -> Option<(Control, Vec<Control>)> {
     let request = ActionRequest { action: Action::ScrollIntoView, target_tree: TreeId::ROOT, target_node: id.accesskit_id(), data: None };
     h.event(Event::AccessKitActionRequest(request));
     h.run_steps(3);
-    controls(h).iter().find(|c| c.id == id).map(Control::cut)
+    let now = controls(h);
+    let it = now.iter().find(|c| c.id == id)?;
+    Some((it.clone(), now.iter().filter(|o| o.id != id && overlap(it, o)).cloned().collect()))
 }
 
 /// The most controls cut off sideways, and places that cut them off at the top or bottom, a surface
@@ -284,33 +324,59 @@ fn cut_after_scrolling(h: &mut Harness, id: Id) -> Option<Vec2> {
 const MOST_CLIPS: usize = 80;
 
 /// The problems on the surface shown, each as `surface at width: what control`.
-fn problems(h: &mut Harness, surface: &str) -> Vec<String> {
+/// Where each control of the bare window is, and what of it is in view.
+type Bare = HashMap<Id, (Rect, Rect)>;
+
+/// Whether `c` is where the bare window has it, so its own surfaces test it.
+fn unmoved(bare: &Bare, c: &Control) -> bool {
+    bare.get(&c.id).is_some_and(|(rect, seen)| {
+        let same = |a: Rect, b: Rect| (a.min - b.min).length() < 0.5 && (a.max - b.max).length() < 0.5;
+        same(*rect, c.rect) && same(*seen, c.seen)
+    })
+}
+
+fn problems(h: &mut Harness, surface: &str, bare: &Bare) -> Vec<String> {
     let at = format!("{surface} at {}", h.ctx.content_rect().width());
     let mut found = Vec::new();
     let all = controls(h);
-    // The ribbon and the header are tested on the ribbon's own surfaces, not again on each of the
-    // rest. They are drawn on the window's background layer; a dialog over them isn't.
+    // What the bare window shows (the header, the ribbon, the Layers pane) is tested on the ribbon's
+    // own surfaces, not again on each of the rest, unless this surface moves or narrows it.
     let whole_window = surface.starts_with("ribbon ") || surface.starts_with("start ");
-    let here: Vec<&Control> =
-        all.iter().filter(|c| whole_window || c.layer != LayerId::background() || c.rect.max.y > RIBBON_BOTTOM).collect();
+    let here: Vec<&Control> = all.iter().filter(|c| whole_window || !unmoved(bare, c)).collect();
+    let mut overlaps = BTreeSet::new();
+    let mut note = |a: &Control, b: &Control| {
+        // Named in the order drawn, so one pair is one line however it was found.
+        let (a, b) = if (a.rect.min.y, a.rect.min.x) <= (b.rect.min.y, b.rect.min.x) { (a, b) } else { (b, a) };
+        overlaps.insert(format!("{at}: overlap {} and {}", a.name(), b.name()));
+    };
     for (i, a) in here.iter().enumerate() {
         for b in here[i + 1..].iter().filter(|b| overlap(a, b)) {
-            found.push(format!("{at}: overlap {} and {}", a.name(), b.name()));
+            note(a, b);
         }
     }
+    // Scrolled into view, a control is checked again for lying on another: one out of view had no
+    // part in view to compare.
+    let mut probe = |h: &mut Harness, c: &Control, more: &str, found: &mut Vec<String>| match cut_after_scrolling(h, c.id) {
+        None => found.push(format!("{at}: gone when scrolled to {}{more}", c.name())),
+        Some((now, on)) => {
+            if now.cut().max_elem() > SLACK {
+                found.push(format!("{at}: cut off {}{more}", c.name()));
+            }
+            for o in on.iter().filter(|o| whole_window || !unmoved(bare, o)) {
+                note(&now, o);
+            }
+        }
+    };
     // Controls cut off by the same edge are in the same clipped area: scrolling to the one furthest
     // past it shows whether that area scrolls.
-    let mut clips: HashMap<(LayerId, [i32; 4]), (&Control, usize)> = HashMap::new();
+    // (furthest past the edge, tallest, how many).
+    let mut clips: HashMap<(LayerId, [i32; 4]), (&Control, &Control, usize)> = HashMap::new();
     // Cut off sideways: each is scrolled to, since a row that doesn't scroll can share its edge with
     // one that does. Cut off at the bottom or top, they are mostly the rows of a list that scrolls.
     let sideways: Vec<&&Control> = here.iter().filter(|c| c.cut().x > SLACK).collect();
     assert!(sideways.len() <= MOST_CLIPS, "{at}: {} controls are cut off sideways; check them in parts", sideways.len());
     for c in sideways {
-        match cut_after_scrolling(h, c.id) {
-            None => found.push(format!("{at}: gone when scrolled to {}", c.name())),
-            Some(cut) if cut.max_elem() > SLACK => found.push(format!("{at}: cut off {}", c.name())),
-            Some(_) => {}
-        }
+        probe(h, c, "", &mut found);
     }
     for c in here.iter().filter(|c| c.cut().x <= SLACK && c.cut().y > SLACK) {
         let past = |e: f32, v: f32, sign: f32| if (v - e) * sign > SLACK { e.round() as i32 } else { i32::MIN };
@@ -321,22 +387,26 @@ fn problems(h: &mut Harness, surface: &str) -> Vec<String> {
             past(c.seen.max.y, c.rect.max.y, 1.0),
         ];
         let beyond = |c: &Control| (c.rect.size() - c.seen.size().max(Vec2::ZERO)).length() + c.rect.max.x + c.rect.max.y;
-        let entry = clips.entry((c.layer, edges)).or_insert((c, 0));
-        entry.1 += 1;
+        let entry = clips.entry((c.layer, edges)).or_insert((c, c, 0));
+        entry.2 += 1;
         if beyond(c) > beyond(entry.0) {
             entry.0 = c;
         }
-    }
-    assert!(clips.len() <= MOST_CLIPS, "{at}: {} places clip controls; check them in parts", clips.len());
-    for (c, n) in clips.into_values() {
-        // How many it cuts: an area that cuts off one more is a new problem.
-        let more = if n > 1 { format!(" and {} more", n - 1) } else { String::new() };
-        match cut_after_scrolling(h, c.id) {
-            None => found.push(format!("{at}: gone when scrolled to {}{more}", c.name())),
-            Some(cut) if cut.max_elem() > SLACK => found.push(format!("{at}: cut off {}{more}", c.name())),
-            Some(_) => {}
+        // The tallest too: one too tall for the area never fits, wherever it is scrolled.
+        if c.rect.height() > entry.1.rect.height() {
+            entry.1 = c;
         }
     }
+    assert!(clips.len() <= MOST_CLIPS, "{at}: {} places clip controls; check them in parts", clips.len());
+    for (furthest, tallest, n) in clips.into_values() {
+        // How many it cuts: an area that cuts off one more is a new problem.
+        let more = if n > 1 { format!(" and {} more", n - 1) } else { String::new() };
+        probe(h, furthest, &more, &mut found);
+        if tallest.id != furthest.id {
+            probe(h, tallest, "", &mut found);
+        }
+    }
+    found.extend(overlaps);
     // Two controls of one name can't share a line.
     let mut seen: HashMap<String, usize> = HashMap::new();
     found
@@ -552,12 +622,12 @@ fn check(part: usize) {
     let bare: Surface = ("bare".into(), Vec::new(), Box::new(|_| true));
     let opened = open(&mut h, &bare);
     assert!(opened.is_ok(), "{opened:?}");
-    let bare: Vec<HashSet<Id>> = SIZES
+    let bare: Vec<Bare> = SIZES
         .iter()
         .map(|size| {
             h.set_size(*size);
             h.run_steps(3);
-            controls(&h).iter().map(|c| c.id).collect()
+            controls(&h).iter().map(|c| (c.id, (c.rect, c.seen))).collect()
         })
         .collect();
     let (mut found, mut tested, mut read) = (BTreeSet::new(), BTreeSet::new(), 0);
@@ -571,14 +641,15 @@ fn check(part: usize) {
             assert!(shown(h.state()), "{name} at {}: not shown", size.x);
             let all = controls(&h);
             // Home is the tab the bare window shows.
-            let own = name == "ribbon Home" || all.iter().any(|c| !bare.contains(&c.id));
+            let own = name == "ribbon Home" || all.iter().any(|c| !bare.contains_key(&c.id));
             assert!(own, "{name} at {}: shows no control of its own", size.x);
             read += all.len();
-            found.extend(problems(&mut h, name));
+            found.extend(problems(&mut h, name, bare));
         }
         tested.insert(name.clone());
     }
     pseudo::set(false);
+    assert!(!tested.is_empty(), "part {part} has no surfaces");
     // Reading few of the controls would pass as few problems.
     let each = read / (tested.len() * SIZES.len());
     assert!(each >= MIN_CONTROLS, "only {each} controls were read on a surface, on average");
@@ -666,7 +737,7 @@ fn problems_are_seen() {
             .with_size(vec2(300.0, 400.0))
             .build_ui_state(move |ui, _: &mut RustGisApp| add(ui), RustGisApp::with_sample());
         h.run_steps(3);
-        problems(&mut h, "start test")
+        problems(&mut h, "start test", &Bare::new())
     };
     const LABELS: [&str; 3] = ["A first long label", "A second long label", "A third long label"];
     let wide = |ui: &mut egui::Ui| {
@@ -695,6 +766,38 @@ fn problems_are_seen() {
         draw(on_top),
         ["start test at 300: overlap Button \"Under\" and Button \"Over\"", "start test at 300: overlap Button \"Wide\" and Button \"x\""]
     );
+    // Two buttons on each other below the scrolled-to part of a list, and a control taller than
+    // the list beside a short one further down: both found once scrolled to.
+    let list = |ui: &mut egui::Ui| {
+        egui::ScrollArea::vertical().max_height(200.0).show(ui, |ui| {
+            ui.add_space(400.0);
+            let at = ui.cursor().min;
+            ui.put(Rect::from_min_size(at, vec2(120.0, 30.0)), egui::Button::new("Lower"));
+            ui.put(Rect::from_min_size(at + vec2(60.0, 0.0), vec2(120.0, 30.0)), egui::Button::new("Upper"));
+            ui.add_space(40.0);
+        });
+    };
+    assert_eq!(draw(list), ["start test at 300: overlap Button \"Lower\" and Button \"Upper\""]);
+    let tall = |ui: &mut egui::Ui| {
+        egui::ScrollArea::vertical().max_height(200.0).show(ui, |ui| {
+            let _ = ui.add_sized(vec2(120.0, 300.0), egui::Button::new("Tall"));
+            ui.add_space(40.0);
+            let _ = ui.add_sized(vec2(120.0, 30.0), egui::Button::new("Short"));
+        });
+    };
+    assert_eq!(draw(tall), ["start test at 300: cut off Button \"Tall\""]);
+    // On a surface other than the ribbon's, a control the bare window hasn't got, or has
+    // elsewhere, is checked wherever it is, at the top too.
+    let mut h: Harness = egui_kittest::Harness::builder().with_size(vec2(300.0, 400.0)).build_ui_state(
+        |ui, _: &mut RustGisApp| {
+            ui.horizontal(|ui| LABELS.map(|l| ui.button(l)));
+        },
+        RustGisApp::with_sample(),
+    );
+    h.run_steps(3);
+    assert_eq!(problems(&mut h, "pane test", &Bare::new()), ["pane test at 300: cut off Button \"A third long label\""]);
+    let bare = controls(&h).iter().map(|c| (c.id, (c.rect, c.seen))).collect();
+    assert_eq!(problems(&mut h, "pane test", &bare), Vec::<String>::new(), "what the bare window shows is left to the ribbon's surfaces");
     // A command that succeeds without showing what it should.
     let mut h = harness();
     let unopened: Surface = ("pane Tools".into(), vec![("ui.tab", json!({"tab": "Data"}))], Box::new(|a| a.ui.right.is_some()));

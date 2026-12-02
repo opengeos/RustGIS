@@ -4043,7 +4043,7 @@ fn geoprocessing(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
         // The GeoLibre suite: a thousand tools, so its toolboxes stay closed until opened (or,
         // without the runner, a card says where to get it). Above the built-in tools when
         // browsing, so it isn't lost below them; after them when searching.
-        let external = rustgis_engine::cmd::gp::geolibre_tools();
+        let external = geolibre_tools();
         let geolibre_section = |app: &mut RustGisApp, ui: &mut Ui| {
             if external.is_empty() {
                 if q.is_empty() {
@@ -5378,6 +5378,16 @@ fn geolibre_status() -> Value {
         return json!({"supported": true, "web": false, "available": false, "installed": false, "tools": 0});
     }
     rustgis_engine::cmd::gp::geolibre_status()
+}
+
+/// The GeoLibre runner's tools, as `gp::geolibre_tools` gives them: none under the layout tests,
+/// as [`geolibre_status`] says.
+pub(crate) fn geolibre_tools() -> &'static [rustgis_engine::analysis::ToolSpec] {
+    #[cfg(all(test, target_os = "linux"))]
+    if crate::i18n::pseudo::on() {
+        return &[];
+    }
+    rustgis_engine::cmd::gp::geolibre_tools()
 }
 
 /// The classification methods in alphabetical order of their names in the interface language.

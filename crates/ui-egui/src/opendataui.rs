@@ -186,8 +186,6 @@ impl State {
 /// Starts fetching `url` off the frame, within `ceiling`: the reach of the answer that named it
 /// (`Reach::Local` for the portal the user picked).
 fn fetch(url: &str, ceiling: Reach) -> Read {
-    #[cfg(all(test, target_os = "linux"))]
-    crate::layout_reach::downloaded();
     crate::fetch_within(url, cache::MAX_DOWNLOAD, None, ceiling)
 }
 

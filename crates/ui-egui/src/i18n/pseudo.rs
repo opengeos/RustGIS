@@ -38,7 +38,8 @@ pub(crate) fn pad(s: &str) -> &'static str {
     })
 }
 
-/// The English `padded` was made from, and text around padded words (`▶ Run`) with them unpadded.
+/// `padded` with each padded string in it put back as it was: a whole label, or one built around
+/// padded words, such as `▶ Run`.
 pub(crate) fn unpadded(padded: &str) -> String {
     // An accessible name joins a label's lines with a space.
     let mut text = padded.replace('\n', " ");
