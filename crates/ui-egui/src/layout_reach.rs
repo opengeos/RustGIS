@@ -44,13 +44,11 @@ const KNOWN: &[&str] = &[
     r#"dialog sourcecoop at 900: cut off Button "List Products""#,
     r#"layer properties display at 1280: cut off SpinButton "Transparency""#,
     r#"layer properties display at 900: cut off SpinButton "Transparency""#,
-    r#"pane Assistant at 1280: cut off Button "Label the cities with their names" and 4 more"#,
     r#"pane Assistant at 1280: cut off Button "Show""#,
-    r#"pane Assistant at 1280: cut off Button "Which 5 countries have the largest GDP?""#,
-    r#"pane Assistant at 900: cut off Button "Label the cities with their names" and 3 more"#,
+    r#"pane Assistant at 1280: cut off Button "Which 5 countries have the largest GDP?" and 4 more"#,
     r#"pane Assistant at 900: cut off Button "Show""#,
     r#"pane Assistant at 900: cut off Button "Which 5 countries have the largest GDP?""#,
-    r#"pane Assistant at 900: cut off Button "Zoom to Tokyo""#,
+    r#"pane Assistant at 900: cut off Button "Zoom to Tokyo" and 3 more"#,
     r#"pane Design at 1280: cut off ComboBox "Destination key""#,
     r#"pane Design at 1280: cut off ComboBox "Origin key""#,
     r#"pane Design at 900: cut off ComboBox "Destination key""#,
@@ -287,7 +285,17 @@ fn controls(h: &Harness) -> Vec<Control> {
 
 /// Whether `a` and `b` lie on each other where they shouldn't.
 fn overlap(a: &Control, b: &Control) -> bool {
-    let both = a.seen.intersect(b.seen);
+    lie_on(a, b, a.seen.intersect(b.seen))
+}
+
+/// Whether `a` and `b`, in the same scrolled area, lie on each other wherever it is scrolled: their
+/// whole rectangles, in view or not.
+fn overlap_whole(a: &Control, b: &Control) -> bool {
+    lie_on(a, b, a.rect.intersect(b.rect))
+}
+
+/// Whether `a` and `b` lie on each other over `both` where they shouldn't.
+fn lie_on(a: &Control, b: &Control, both: Rect) -> bool {
     if a.layer != b.layer || a.parent == b.id || b.parent == a.id || both.width() <= SLACK || both.height() <= SLACK {
         return false;
     }
@@ -323,7 +331,6 @@ fn cut_after_scrolling(h: &mut Harness, id: Id) -> Option<(Control, Vec<Control>
 /// may have. Each costs a scroll; a surface with more fails rather than leaving some unchecked.
 const MOST_CLIPS: usize = 80;
 
-/// The problems on the surface shown, each as `surface at width: what control`.
 /// Where each control of the bare window is, and what of it is in view.
 type Bare = HashMap<Id, (Rect, Rect)>;
 
@@ -335,6 +342,7 @@ fn unmoved(bare: &Bare, c: &Control) -> bool {
     })
 }
 
+/// The problems on the surface shown, each as `surface at width: what control`.
 fn problems(h: &mut Harness, surface: &str, bare: &Bare) -> Vec<String> {
     let at = format!("{surface} at {}", h.ctx.content_rect().width());
     let mut found = Vec::new();
@@ -349,9 +357,47 @@ fn problems(h: &mut Harness, surface: &str, bare: &Bare) -> Vec<String> {
         let (a, b) = if (a.rect.min.y, a.rect.min.x) <= (b.rect.min.y, b.rect.min.x) { (a, b) } else { (b, a) };
         overlaps.insert(format!("{at}: overlap {} and {}", a.name(), b.name()));
     };
+    // The window's own controls, left where they are, aren't checked again, but nothing of this
+    // surface may lie on them.
+    let kept: Vec<&Control> = all.iter().filter(|c| !whole_window && unmoved(bare, c)).collect();
     for (i, a) in here.iter().enumerate() {
-        for b in here[i + 1..].iter().filter(|b| overlap(a, b)) {
+        for b in here[i + 1..].iter().chain(&kept).filter(|b| overlap(a, b)) {
             note(a, b);
+        }
+    }
+    // Controls cut off by the same edge are in the same clipped area: scrolling to the one furthest
+    // past it shows whether that area scrolls.
+    // (furthest past the edge, tallest, how many).
+    let mut clips: HashMap<(LayerId, [i32; 4]), (&Control, &Control, usize)> = HashMap::new();
+    // The controls each edge cuts: in one scrolled area, so they are compared whole.
+    let mut members: HashMap<(LayerId, [i32; 4]), Vec<&Control>> = HashMap::new();
+    for c in here.iter().filter(|c| c.cut().x <= SLACK && c.cut().y > SLACK) {
+        let past = |e: f32, v: f32, sign: f32| if (v - e) * sign > SLACK { e.round() as i32 } else { i32::MIN };
+        let edges = [
+            past(c.seen.min.x, c.rect.min.x, -1.0),
+            past(c.seen.max.x, c.rect.max.x, 1.0),
+            past(c.seen.min.y, c.rect.min.y, -1.0),
+            past(c.seen.max.y, c.rect.max.y, 1.0),
+        ];
+        // How far past the edge: these are cut on one axis, so their cut is that distance.
+        let beyond = |c: &Control| c.cut().length();
+        members.entry((c.layer, edges)).or_default().push(c);
+        let entry = clips.entry((c.layer, edges)).or_insert((c, c, 0));
+        entry.2 += 1;
+        if beyond(c) > beyond(entry.0) {
+            entry.0 = c;
+        }
+        // The tallest too: one too tall for the area never fits, wherever it is scrolled.
+        if c.rect.height() > entry.1.rect.height() {
+            entry.1 = c;
+        }
+    }
+    assert!(clips.len() <= MOST_CLIPS, "{at}: {} places clip controls; check them in parts", clips.len());
+    for group in members.values() {
+        for (i, a) in group.iter().enumerate() {
+            for b in group[i + 1..].iter().filter(|b| overlap_whole(a, b)) {
+                note(a, b);
+            }
         }
     }
     // Scrolled into view, a control is checked again for lying on another: one out of view had no
@@ -367,10 +413,6 @@ fn problems(h: &mut Harness, surface: &str, bare: &Bare) -> Vec<String> {
             }
         }
     };
-    // Controls cut off by the same edge are in the same clipped area: scrolling to the one furthest
-    // past it shows whether that area scrolls.
-    // (furthest past the edge, tallest, how many).
-    let mut clips: HashMap<(LayerId, [i32; 4]), (&Control, &Control, usize)> = HashMap::new();
     // Cut off sideways: each is scrolled to, since a row that doesn't scroll can share its edge with
     // one that does. Cut off at the bottom or top, they are mostly the rows of a list that scrolls.
     let sideways: Vec<&&Control> = here.iter().filter(|c| c.cut().x > SLACK).collect();
@@ -378,26 +420,6 @@ fn problems(h: &mut Harness, surface: &str, bare: &Bare) -> Vec<String> {
     for c in sideways {
         probe(h, c, "", &mut found);
     }
-    for c in here.iter().filter(|c| c.cut().x <= SLACK && c.cut().y > SLACK) {
-        let past = |e: f32, v: f32, sign: f32| if (v - e) * sign > SLACK { e.round() as i32 } else { i32::MIN };
-        let edges = [
-            past(c.seen.min.x, c.rect.min.x, -1.0),
-            past(c.seen.max.x, c.rect.max.x, 1.0),
-            past(c.seen.min.y, c.rect.min.y, -1.0),
-            past(c.seen.max.y, c.rect.max.y, 1.0),
-        ];
-        let beyond = |c: &Control| (c.rect.size() - c.seen.size().max(Vec2::ZERO)).length() + c.rect.max.x + c.rect.max.y;
-        let entry = clips.entry((c.layer, edges)).or_insert((c, c, 0));
-        entry.2 += 1;
-        if beyond(c) > beyond(entry.0) {
-            entry.0 = c;
-        }
-        // The tallest too: one too tall for the area never fits, wherever it is scrolled.
-        if c.rect.height() > entry.1.rect.height() {
-            entry.1 = c;
-        }
-    }
-    assert!(clips.len() <= MOST_CLIPS, "{at}: {} places clip controls; check them in parts", clips.len());
     for (furthest, tallest, n) in clips.into_values() {
         // How many it cuts: an area that cuts off one more is a new problem.
         let more = if n > 1 { format!(" and {} more", n - 1) } else { String::new() };
@@ -520,6 +542,9 @@ const DIALOGS: &[&str] = &[
 ];
 
 /// A surface: its name, the commands that show it, and how to tell it is shown.
+/// The start page's pages tested.
+const START_PAGES: [&str; 2] = ["open", "about"];
+
 type Surface = (String, Vec<(&'static str, Value)>, Box<dyn Fn(&RustGisApp) -> bool>);
 
 /// Every surface tested: its name and the commands that show it.
@@ -580,7 +605,7 @@ fn surfaces() -> Vec<Surface> {
     ));
     all.push(("view designer".into(), vec![designer.clone()], Box::new(|a| a.mb.shown())));
     all.push(("view designer, pane".into(), vec![designer, cities, symbology], Box::new(move |a| a.mb.shown() && with_pane(a))));
-    for page in ["open", "about"] {
+    for page in START_PAGES {
         all.push((
             format!("start {page}"),
             vec![("ui.backstage", json!({"open": true}))],
@@ -604,7 +629,7 @@ fn open(h: &mut Harness, (surface, commands, shown): &Surface) -> Result<(), Str
     for (id, params) in commands {
         h.state_mut().run(id, params.clone()).map_err(|e| format!("{surface}: {id}: {e}"))?;
     }
-    if let Some(page) = ["open", "about"].into_iter().find(|p| *surface == format!("start {p}")) {
+    if let Some(page) = START_PAGES.into_iter().find(|p| *surface == format!("start {p}")) {
         h.state_mut().ui.backstage_page = page;
     }
     h.run_steps(4);
@@ -641,7 +666,7 @@ fn check(part: usize) {
             assert!(shown(h.state()), "{name} at {}: not shown", size.x);
             let all = controls(&h);
             // Home is the tab the bare window shows.
-            let own = name == "ribbon Home" || all.iter().any(|c| !bare.contains_key(&c.id));
+            let own = *name == format!("ribbon {}", crate::ribbon::TABS[0]) || all.iter().any(|c| !bare.contains_key(&c.id));
             assert!(own, "{name} at {}: shows no control of its own", size.x);
             read += all.len();
             found.extend(problems(&mut h, name, bare));
@@ -685,7 +710,7 @@ const MIN_CONTROLS: usize = 60;
 fn app(surface: &str) -> RustGisApp {
     let mut app = RustGisApp::with_sample();
     // Drawing the map is half the time, and no control is in it. Infographics reads the layers shown.
-    if surface != "pane Infographics" {
+    if surface != format!("pane {:?}", RightPane::Infographics) {
         for layer in &mut app.session.map_mut().layers {
             layer.visible = false;
         }
@@ -778,6 +803,21 @@ fn problems_are_seen() {
         });
     };
     assert_eq!(draw(list), ["start test at 300: overlap Button \"Lower\" and Button \"Upper\""]);
+    // Two on each other between other rows below the visible part, which are the ones scrolled to.
+    let middle = |ui: &mut egui::Ui| {
+        egui::ScrollArea::vertical().max_height(200.0).show(ui, |ui| {
+            ui.add_space(300.0);
+            let at = ui.cursor().min;
+            ui.put(Rect::from_min_size(at, vec2(120.0, 30.0)), egui::Button::new("First"));
+            ui.put(Rect::from_min_size(at + vec2(60.0, 0.0), vec2(120.0, 30.0)), egui::Button::new("Second"));
+            ui.add_space(40.0);
+            let _ = ui.add_sized(vec2(120.0, 60.0), egui::Button::new("Tallest"));
+            for _ in 0..3 {
+                let _ = ui.button("Row");
+            }
+        });
+    };
+    assert_eq!(draw(middle), ["start test at 300: overlap Button \"First\" and Button \"Second\""]);
     let tall = |ui: &mut egui::Ui| {
         egui::ScrollArea::vertical().max_height(200.0).show(ui, |ui| {
             let _ = ui.add_sized(vec2(120.0, 300.0), egui::Button::new("Tall"));
@@ -785,7 +825,7 @@ fn problems_are_seen() {
             let _ = ui.add_sized(vec2(120.0, 30.0), egui::Button::new("Short"));
         });
     };
-    assert_eq!(draw(tall), ["start test at 300: cut off Button \"Tall\""]);
+    assert_eq!(draw(tall), ["start test at 300: cut off Button \"Tall\" and 1 more"]);
     // On a surface other than the ribbon's, a control the bare window hasn't got, or has
     // elsewhere, is checked wherever it is, at the top too.
     let mut h: Harness = egui_kittest::Harness::builder().with_size(vec2(300.0, 400.0)).build_ui_state(
@@ -798,6 +838,21 @@ fn problems_are_seen() {
     assert_eq!(problems(&mut h, "pane test", &Bare::new()), ["pane test at 300: cut off Button \"A third long label\""]);
     let bare = controls(&h).iter().map(|c| (c.id, (c.rect, c.seen))).collect();
     assert_eq!(problems(&mut h, "pane test", &bare), Vec::<String>::new(), "what the bare window shows is left to the ribbon's surfaces");
+    // A control of the surface on one of the window's, which stays where it was, is on it.
+    let mut h: Harness = egui_kittest::Harness::builder().with_size(vec2(300.0, 400.0)).build_ui_state(
+        |ui, on: &mut RustGisApp| {
+            ui.put(Rect::from_min_size(egui::pos2(20.0, 20.0), vec2(120.0, 30.0)), egui::Button::new("Window's"));
+            if on.ui.backstage {
+                ui.put(Rect::from_min_size(egui::pos2(90.0, 20.0), vec2(120.0, 30.0)), egui::Button::new("Surface's"));
+            }
+        },
+        RustGisApp::with_sample(),
+    );
+    h.run_steps(3);
+    let bare = controls(&h).iter().map(|c| (c.id, (c.rect, c.seen))).collect();
+    h.state_mut().ui.backstage = true;
+    h.run_steps(3);
+    assert_eq!(problems(&mut h, "pane test", &bare), ["pane test at 300: overlap Button \"Window's\" and Button \"Surface's\""]);
     // A command that succeeds without showing what it should.
     let mut h = harness();
     let unopened: Surface = ("pane Tools".into(), vec![("ui.tab", json!({"tab": "Data"}))], Box::new(|a| a.ui.right.is_some()));
