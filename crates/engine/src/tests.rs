@@ -58,6 +58,9 @@ mod cube_strips;
 #[path = "tests/plugin_summaries.rs"]
 mod plugin_summaries;
 
+#[path = "tests/label_obstacles.rs"]
+mod label_obstacles;
+
 #[path = "tests/permission_policy.rs"]
 mod permission_policy;
 
@@ -145,6 +148,9 @@ mod layout_panel_cut;
 
 #[path = "tests/layout_chart_notices.rs"]
 mod layout_chart_notices;
+
+#[path = "tests/layout_credits.rs"]
+mod layout_credits;
 
 #[path = "tests/layout_publication_parts.rs"]
 mod layout_publication_parts;
