@@ -97,7 +97,7 @@ fn layer_names(app: &RustGisApp, pred: impl Fn(&rustgis_engine::map::Layer) -> b
 fn combo(ui: &mut Ui, id: &str, name: &str, value: &mut String, options: &[String]) {
     egui::ComboBox::from_id_salt(id)
         .selected_text(value.as_str())
-        .width(170.0)
+        .width(crate::widgets::fit(ui, 170.0))
         .show_ui(ui, |ui| {
             for o in options {
                 ui.selectable_value(value, o.clone(), o.as_str());
@@ -610,13 +610,18 @@ pub fn design(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
         app.session.map().layer_by_name(n).map(|l| l.dataset.fields.iter().map(|f| f.name.clone()).collect()).unwrap_or_default()
     };
     let (of, df) = (fields_of(app, &app.forms.rel_origin), fields_of(app, &app.forms.rel_dest));
+    // A row each: two boxes side by side don't fit a narrow pane.
     egui::Grid::new("rel").num_columns(2).spacing(vec2(6.0, 4.0)).show(ui, |ui| {
-        combo(ui, "rel_o", "Origin", &mut app.forms.rel_origin, &layers);
-        combo(ui, "rel_ok", "Origin key", &mut app.forms.rel_origin_key, &of);
-        ui.end_row();
-        combo(ui, "rel_d", "Destination", &mut app.forms.rel_dest, &layers);
-        combo(ui, "rel_dk", "Destination key", &mut app.forms.rel_dest_key, &df);
-        ui.end_row();
+        for (id, name, value, options) in [
+            ("rel_o", "Origin", &mut app.forms.rel_origin, &layers),
+            ("rel_ok", "Origin key", &mut app.forms.rel_origin_key, &of),
+            ("rel_d", "Destination", &mut app.forms.rel_dest, &layers),
+            ("rel_dk", "Destination key", &mut app.forms.rel_dest_key, &df),
+        ] {
+            ui.label(tl!(name));
+            combo(ui, id, name, value, options);
+            ui.end_row();
+        }
     });
     ui.add(egui::TextEdit::singleline(&mut app.forms.rel_name).hint_text(tl!("Relationship name")).desired_width(180.0));
     if ui.button(tl!("Relate")).clicked() {

@@ -1828,10 +1828,9 @@ fn trend(app: &mut RustGisApp, ui: &mut Ui, rasters: &[String]) {
         });
     } else {
         let was_stack = f.stack;
-        ui.horizontal(|ui| {
-            ui.radio_value(&mut f.stack, true, tl!("Layers, a date each"));
-            ui.radio_value(&mut f.stack, false, tl!("One layer: a Zarr variable or a raster's bands"));
-        });
+        // One under the other: the second is too long to share a line in a narrow pane.
+        ui.radio_value(&mut f.stack, true, tl!("Layers, a date each"));
+        ui.radio_value(&mut f.stack, false, tl!("One layer: a Zarr variable or a raster's bands"));
         // Dates typed for one kind of series don't carry over to the other.
         if f.stack != was_stack {
             f.dates.clear();
@@ -1871,7 +1870,7 @@ fn trend(app: &mut RustGisApp, ui: &mut Ui, rasters: &[String]) {
         // A catalog's cube takes its dates from its items or its store.
         if f.cube.is_none() {
             let input_label = ui.label(tl!("Dates"));
-            ui.add(egui::TextEdit::singleline(&mut f.dates).hint_text(tl!("from the names")).desired_width(240.0))
+            ui.add(egui::TextEdit::singleline(&mut f.dates).hint_text(tl!("from the names")).desired_width(crate::widgets::fit(ui, 240.0)))
                 .labelled_by(input_label.id);
             ui.end_row();
         }
@@ -1885,7 +1884,8 @@ fn trend(app: &mut RustGisApp, ui: &mut Ui, rasters: &[String]) {
         let shown = tests.iter().find(|t| t.0 == f.test).map_or("", |t| t.1);
         egui::ComboBox::from_id_salt("trend_test")
             .selected_text(tl!(shown))
-            .width(240.0)
+            .width(crate::widgets::fit(ui, 240.0))
+            .truncate()
             .show_ui(ui, |ui| {
                 for (code, label) in tests {
                     ui.selectable_value(&mut f.test, code.to_string(), tl!(label));
@@ -2579,7 +2579,7 @@ fn script(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens, fit: bool) {
                 .on_hover_text(tl!("The cursor's line and column, and how many characters are selected"));
         }
     });
-    ui.horizontal(|ui| {
+    ui.horizontal_wrapped(|ui| {
         // As egui reads the keys: ⌘ on a Mac, the browser's too (from its user agent).
         let mac = ui.ctx().os().is_mac();
         let shortcut = if mac { "⌘+Enter" } else { "Ctrl+Enter" };
