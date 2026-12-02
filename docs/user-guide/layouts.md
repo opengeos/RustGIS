@@ -294,10 +294,18 @@ Layouts open as tabs next to the maps; while one is open, its groups lead the Pu
     **Extent indicators**). Without `"extent"` the key map holds every panel with a little room
     around them; the panels whose middle lies outside what the key map shows, which it can't
     number, are named in one warning. Panels stay in degrees where `"extent"` is given with `"crs"`.
+    A panel may also be an object: `{"extent": [w, s, e, n]}` or `{"bookmark": "name"}` (what that
+    bookmark of the map covers, as a map view of the app's size shows it: the sheet can differ
+    where the view's size does), with a `"label"` and a `"scale"` if it
+    has them. A label widens the number's plate to read "1 · Name" (cut with "…", and said, where
+    the panel has no room for it all), and a scale puts the panel at 1:N, centred on its extent
+    (kept, and said, where it doesn't show the whole extent). A bad one is an error naming
+    `panels[i]`.
 
     ```
     layout.publication={"profile": "a4-landscape", "style": "mosaic", "title": "Three study areas",
-      "panels": [[-46, -11, -43, -8], [-42, -8, -39, -5], [-45, -5, -42, -2]]}
+      "panels": [[-46, -11, -43, -8], {"extent": [-42, -8, -39, -5], "label": "Delta"},
+        {"bookmark": "Port", "scale": 5000000}]}
     ```
   - Every element is an ordinary one, to move or restyle afterwards. The command returns element
     IDs for `layout.update`, and `warnings`. Running it again with another `profile` makes
@@ -347,12 +355,14 @@ Layouts open as tabs next to the maps; while one is open, its groups lead the Pu
   `layout.update` with `"extentIndicator": {"color": "#555555", "width": 1}`. With several
   indicators, `of` says which: `{"of": 3, "width": 1}`, or `{"of": 3, "remove": true}`; `false`
   removes them all. **Number them**, in the same section, draws 1, 2, 3… in their order at the
-  centre of each outline, in its colour, so a key map points to numbered detail maps; removing one
-  renumbers the rest, and an outline centred off the frame has no number (`layout.update` with
-  `"extentNumbers": true`). The frame keeps the setting when all its indicators are removed, so
-  the next one added is numbered. An outline breaks
-  where the other frame's edge leaves the Earth (off a globe's disc, or past the edge of its
-  projection's world) and runs up to it there, and where the overview's own projection can't show
+  centre of each outline, in its colour, so a key map points to numbered detail maps; the numbers of
+  outlines that would fall on one another (one centre, or close ones) go side by side in a row
+  there (where the whole row fits the frame and clears the other numbers; otherwise they keep
+  their places). Removing one renumbers the rest, and an outline centred off the frame has no
+  number (`layout.update` with `"extentNumbers": true`). The frame keeps the setting when all its
+  indicators are removed, so the next one added is numbered. An outline breaks where the other
+  frame's edge leaves the Earth (off a globe's disc, or past the edge of its projection's world)
+  and runs up to it there, and where the overview's own projection can't show
   the place. An outline across the overview map's edge (on a world projection, the meridian
   opposite its central one) is cut there, each piece on its side of the map, and so is a frame on
   the globe around a pole outlined on Web Mercator, at ±180°.
