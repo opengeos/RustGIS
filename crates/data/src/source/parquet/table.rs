@@ -76,14 +76,14 @@ impl FeatureSource for ParquetTable {
     fn keep_fields(&mut self, names: &[String]) -> Result<bool> {
         let (mut fields, mut cols) = (Vec::new(), Vec::new());
         for name in names {
-            let Some(i) = self.info.fields.iter().position(|f| &f.name == name) else {
+            let Some((field, &col)) = self.info.fields.iter().zip(&self.field_cols).find(|(f, _)| &f.name == name) else {
                 let have: Vec<&str> = self.info.fields.iter().map(|f| f.name.as_str()).collect();
                 let name_of = &self.info.name;
                 return Err(DataError::Format(format!("{name_of}: no column '{name}' to read; its columns are {}", have.join(", "))));
             };
-            if !cols.contains(&self.field_cols[i]) {
-                fields.push(self.info.fields[i].clone());
-                cols.push(self.field_cols[i]);
+            if !cols.contains(&col) {
+                fields.push(field.clone());
+                cols.push(col);
             }
         }
         if fields.is_empty() {

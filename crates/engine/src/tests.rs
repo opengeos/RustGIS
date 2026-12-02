@@ -67576,5 +67576,12 @@ fn a_linked_geoparquet_that_lost_its_geometry_is_not_reopened() {
     std::fs::write(&path, rustgis_data::source::parquet::write(&table).unwrap()).unwrap();
     let e = saved.open().unwrap_err();
     assert!(e.contains("no geometry column any more") && e.contains("Add Data"), "{e}");
+    // By its web address, from a server without byte ranges: not opened either, saying why.
+    let (base, _) = serve_file(std::fs::read(&path).unwrap(), false);
+    let mut linked: rustgis_map::source::SourceLayer = serde_json::from_value(json!({"path": format!("{base}/pts.parquet")})).unwrap();
+    let _ = linked.open();
+    linked.wait_open(std::time::Duration::from_secs(10));
+    let e = linked.error.clone().unwrap_or_default();
+    assert!(!linked.is_open() && e.contains("no geometry column"), "{e}");
     std::fs::remove_dir_all(&dir).ok();
 }
