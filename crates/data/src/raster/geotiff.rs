@@ -835,7 +835,10 @@ fn refuse_sub_byte<R: Read + Seek>(dec: &mut Decoder<R>) -> Result<()> {
     if extra.iter().any(|e| matches!(e, 1 | 2)) {
         return Err(err(format!("an alpha band of {bits} bits isn't supported")));
     }
-    if fill_order_2(dec) && dec.find_tag_unsigned::<u16>(Tag::Compression).ok().flatten().unwrap_or(1) != 1 {
+    // Tags that can't be read are errors here, not their defaults: they may say otherwise.
+    let fill_order = dec.find_tag_unsigned::<u16>(Tag::FillOrder).map_err(err)?;
+    let compression = dec.find_tag_unsigned::<u16>(Tag::Compression).map_err(err)?.unwrap_or(1);
+    if fill_order == Some(2) && compression != 1 {
         return Err(err(format!("compressed {bits}-bit samples with a FillOrder of 2 aren't supported")));
     }
     Ok(())
