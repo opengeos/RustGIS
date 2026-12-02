@@ -1353,7 +1353,10 @@ impl Plan {
             }
             if n.effects.iter().any(|e| !matches!(e, Effect::Edits | Effect::History)) {
                 let reviewed = crate::project_log::review_params(&n.params)?;
-                *sql_hidden |= ["sql", "query"].iter().any(|k| n.params.get(k).is_some_and(|raw| reviewed.get(k) != Some(raw)));
+                // What the secret remover takes out of a query's text, not other changes made for
+                // showing it (JSON in the text laid out again, say).
+                *sql_hidden |= matches!(n.id(), "sql.query" | "layer.addSql")
+                    && n.params.get("sql").and_then(Value::as_str).is_some_and(|raw| crate::roles::sql_secrets_removed(raw) != raw);
                 let mut line = format!("{} {}", n.id(), reviewed);
                 if let Op::Plugin(_, p) = &n.op {
                     line.push_str(&format!(

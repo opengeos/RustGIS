@@ -1008,6 +1008,8 @@ fn an_sql_approval_says_when_its_text_has_secrets_taken_out() {
     assert_eq!(hidden("SET s3_secret_access_key = 'hunter2-secret'"), Some(true));
     assert_eq!(hidden("CREATE SECRET s (TYPE s3, KEY_ID 'a', SECRET 'b')"), Some(true));
     assert_eq!(hidden("SELECT name FROM 'cities.parquet' WHERE name = ''"), Some(false));
+    // Text laid out again for showing isn't a secret taken out.
+    assert_eq!(hidden("SELECT json_extract('{\"a\": 1}', '$.a')"), Some(false));
 }
 
 #[test]
