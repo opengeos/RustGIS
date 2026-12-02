@@ -681,7 +681,8 @@ fn composer(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens, busy: bool, ctx: &egu
                         let allow = crate::widgets::primary_button(ui, tl!("Allow"), true, vec2(70.0, 26.0)).clicked();
                         let deny = ui.button(tl!("Decline")).clicked();
                         if allow || deny {
-                            let always = app.assistant.always;
+                            // Answered either way, the tick is gone with its approval.
+                            let always = std::mem::take(&mut app.assistant.always);
                             assistant::decide(app, asked, allow, always, ctx);
                         }
                     });

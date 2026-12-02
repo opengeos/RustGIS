@@ -1352,11 +1352,8 @@ impl Plan {
                 details.push(n.display.clone());
             }
             if n.effects.iter().any(|e| !matches!(e, Effect::Edits | Effect::History)) {
-                let reviewed = crate::project_log::review_params(&n.params)?;
-                // What the secret remover takes out of a query's text, not other changes made for
-                // showing it (JSON in the text laid out again, say).
-                *sql_hidden |= matches!(n.id(), "sql.query" | "layer.addSql")
-                    && n.params.get("sql").and_then(Value::as_str).is_some_and(|raw| crate::roles::sql_secrets_removed(raw) != raw);
+                let (reviewed, hidden) = shown_params(n)?;
+                *sql_hidden |= hidden;
                 let mut line = format!("{} {}", n.id(), reviewed);
                 if let Op::Plugin(_, p) = &n.op {
                     line.push_str(&format!(
@@ -1401,7 +1398,7 @@ impl Plan {
             };
             (active.as_ref().map(name), selection.iter().map(name).collect())
         });
-        let what = format!("{} {}", self.root.id(), crate::project_log::review_params(&self.root.params)?);
+        let what = format!("{} {}", self.root.id(), shown_params(&self.root)?.0);
         /// Finds the strongest reason across all frozen steps, including nested tools.
         fn all_effects(n: &Node) -> Effects {
             n.children.iter().fold(n.effects, |e, c| e.union(all_effects(c)))
@@ -1528,6 +1525,44 @@ pub(super) fn tool_effect_node(name: &str, params: &Value) -> Result<Effects, St
         e = e.with(Effect::Unreviewed);
     }
     Ok(e)
+}
+
+/// A node's parameters as a review shows them, and whether a query among them had secrets taken
+/// out. A query is shown with what the SQL secret remover takes out too (a `SET … TO` key), and
+/// said to be when the text shown differs from it in more than layout.
+fn shown_params(n: &Node) -> Result<(Value, bool), String> {
+    let query = matches!(n.id(), "sql.query" | "layer.addSql").then(|| n.params.get("sql").and_then(Value::as_str)).flatten();
+    let Some(raw) = query else { return Ok((crate::project_log::review_params(&n.params)?, false)) };
+    let mut params = n.params.clone();
+    params["sql"] = Value::String(crate::roles::sql_secrets_removed(raw));
+    let reviewed = crate::project_log::review_params(&params)?;
+    let hidden = reviewed.get("sql").and_then(Value::as_str) != Some(laid_out(raw).as_str());
+    Ok((reviewed, hidden))
+}
+
+/// `text` with the JSON in it laid out as a review shows it, nothing taken out: what a review's
+/// text is compared with to tell secrets removed from layout.
+fn laid_out(text: &str) -> String {
+    let mut out = String::new();
+    let mut rest = text;
+    while let Some(at) = rest.find(['{', '[']) {
+        let (before, from) = rest.split_at(at);
+        out.push_str(before);
+        let mut values = serde_json::Deserializer::from_str(from).into_iter::<Value>();
+        match values.next() {
+            Some(Ok(value @ (Value::Object(_) | Value::Array(_)))) => {
+                out.push_str(&value.to_string());
+                rest = from.get(values.byte_offset()..).unwrap_or("");
+            }
+            _ => {
+                let Some(first) = from.chars().next() else { break };
+                out.push(first);
+                rest = from.get(first.len_utf8()..).unwrap_or("");
+            }
+        }
+    }
+    out.push_str(rest);
+    out
 }
 
 impl Node {

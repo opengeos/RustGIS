@@ -1101,7 +1101,7 @@ pub fn plain_call(app: &RustGisApp, name: &str, summary: &str) -> String {
             let label = match app.session.registry.get(first) {
                 // Without the dots of a label that opens a dialog: here it ran.
                 Some(spec) => tl_raw!(spec.label).trim_end_matches('…').to_string(),
-                None => first.to_string(),
+                None => rustgis_assistant::tools::clip(first, LONGEST),
             };
             match arg("/layer") {
                 Some(layer) => format!("{label} · {layer}"),

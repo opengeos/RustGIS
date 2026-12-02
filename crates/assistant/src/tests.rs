@@ -998,18 +998,25 @@ fn steps_are_bounded_and_stop_works() {
 #[test]
 fn an_sql_approval_says_when_its_text_has_secrets_taken_out() {
     let mut s = sample();
+    let mut shown = Vec::new();
     let mut hidden = |sql: &str| {
         let mut a = Agent::new(cfg("openai"), &s);
         a.ask("query", &s);
         let query = call("q", "run_command", json!({"command": "sql.query", "params": {"sql": sql}}));
         assert_eq!(a.receive(a.generation(), ok(query), &mut s), Step::Confirm, "{sql}");
-        a.pending_review().map(|r| r.sql_hidden)
+        let review = a.pending_review()?;
+        shown.push(format!("{}\n{}", review.what, review.steps.join("\n")));
+        Some(review.sql_hidden)
     };
     assert_eq!(hidden("SET s3_secret_access_key = 'hunter2-secret'"), Some(true));
+    assert_eq!(hidden("SET s3_secret_access_key TO 'hunter2-secret'"), Some(true));
     assert_eq!(hidden("CREATE SECRET s (TYPE s3, KEY_ID 'a', SECRET 'b')"), Some(true));
     assert_eq!(hidden("SELECT name FROM 'cities.parquet' WHERE name = ''"), Some(false));
     // Text laid out again for showing isn't a secret taken out.
     assert_eq!(hidden("SELECT json_extract('{\"a\": 1}', '$.a')"), Some(false));
+    assert_eq!(hidden("SELECT json_extract('{\"password\": \"hunter2-secret\"}', '$.password')"), Some(true));
+    // What is shown never holds the secret.
+    assert!(shown.iter().all(|step| !step.contains("hunter2")), "{shown:?}");
 }
 
 #[test]
