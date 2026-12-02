@@ -2423,6 +2423,9 @@ impl Tiles {
             ));
         }
         let first = self.rs.first().unwrap_or(&r);
+        if r.white_is_zero != first.white_is_zero {
+            return Err(other_way_round((first, 1), (&r, self.rs.len() + 1)));
+        }
         mosaic_matches(first, &r)?;
         // Snapped to whole cells only when it is already within a hundredth of one.
         let (c, rr) = first.transform.to_pixel(r.transform.to_world(0.0, 0.0));
@@ -2650,18 +2653,18 @@ pub(crate) fn mosaic_rasters_work(s: &Session, p: &Value) -> Result<super::workf
     }))
 }
 
-/// Why two rasters don't join a mosaic: one's values say 0 is white, the other's that it is black.
-fn other_way_round(a: &Raster, b: &Raster) -> String {
-    let (white, black) = if a.white_is_zero { (a, b) } else { (b, a) };
+/// Why inputs `a` and `b` (their places among the inputs, from 1) don't join a mosaic: one's values
+/// say 0 is white, the other's that it is black.
+fn other_way_round((a, at): (&Raster, usize), (b, bt): (&Raster, usize)) -> String {
+    let ((white, w), (black, k)) = if a.white_is_zero { ((a, at), (b, bt)) } else { ((b, bt), (a, at)) };
     format!(
-        "{0}'s values take 0 as white and {1}'s as black, so one mosaic can't hold both: invert {0} first, taking its values from the \
-         most they can be in Raster Calculator (255 - the raster for 8-bit values, 65535 - the raster for 16-bit, for floats the top of the scale both share - the raster)",
+        "{}'s values (input {w}) take 0 as white and {}'s (input {k}) as black, so one mosaic can't hold both: invert input {w} \
+         first, subtracting its values from the top of their scale in Raster Calculator (255 for 8-bit values)",
         white.name, black.name
     )
 }
 
-/// Whether `r` can join a mosaic on `first`'s grid: one coordinate system, cell size and band count,
-/// and 0 the same way round.
+/// Whether `r` can join a mosaic on `first`'s grid: one coordinate system, cell size and band count.
 fn mosaic_matches(first: &Raster, r: &Raster) -> Result<(), String> {
     first.require_coordinates()?;
     r.require_coordinates()?;
@@ -2686,9 +2689,6 @@ fn mosaic_matches(first: &Raster, r: &Raster) -> Result<(), String> {
             pw,
             ph.abs()
         ));
-    }
-    if r.white_is_zero != first.white_is_zero {
-        return Err(other_way_round(first, r));
     }
     if r.band_count() != first.band_count() {
         return Err(format!("{} has {} bands, {} {}", r.name, r.band_count(), first.name, first.band_count()));
@@ -3313,8 +3313,10 @@ pub(crate) fn mosaic_work(s: &Session, p: &Value) -> Result<super::workflows::Wo
         extra["messages"] = json!(messages);
     }
     Ok(Box::new(move || {
-        if let Some(other) = imgs.first().and_then(|a| imgs.iter().find(|b| b.white_is_zero != a.white_is_zero).map(|b| (a, b))) {
-            return Err(other_way_round(other.0, other.1));
+        if let Some(first) = imgs.first()
+            && let Some((at, other)) = imgs.iter().enumerate().find(|(_, b)| b.white_is_zero != first.white_is_zero)
+        {
+            return Err(other_way_round((first, 1), (other, at + 1)));
         }
         let refs: Vec<&Raster> = imgs.iter().map(|r| &**r).collect();
         let mut bands = rasterops::mosaic(&refs, &e, cell, (cols, rows), nb, w.method == "mean", crs)?;

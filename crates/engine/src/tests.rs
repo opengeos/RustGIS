@@ -54612,7 +54612,7 @@ fn a_white_is_zero_raster_stays_one() {
     black.white_is_zero = false;
     s.map_mut().add_raster("Black", rustgis_map::RasterLayer::from_path(black, "black.tif"));
     let e = s.run("raster.mosaic", &json!({"inputs": ["Window", "Black"], "name": "Mixed"})).unwrap_err();
-    assert!(e.contains("invert scene.tif first") && e.contains("0 as white") && e.contains("as black"), "{e}");
+    assert!(e.contains("invert input 1 first") && e.contains("(input 2)") && e.contains("0 as white") && e.contains("as black"), "{e}");
 }
 
 /// A window's read needs no session: on a thread, as the app reads it, then added when it lands
