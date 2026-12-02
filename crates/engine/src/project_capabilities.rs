@@ -193,6 +193,7 @@ const COMMAND_CAPABILITIES: &[(&str, CommandCheck)] = &[
     ("layout-legend-class-labels", command_uses_legend_class_labels),
     ("layout-legend-counts", command_uses_legend_counts),
     ("layout-legend-subtitle", command_uses_legend_subtitle),
+    ("layout-legend-patch-size", command_uses_legend_patch_size),
     ("layout-legend-nested-sizes", command_uses_legend_nested_sizes),
     ("layout-extent-indicators", command_uses_extent_indicators),
     ("layout-extent-numbers", command_numbers_extents),
@@ -813,6 +814,42 @@ fn command_uses_legend_subtitle(id: &str, params: &Value) -> bool {
         "script.run" => params.get("script").and_then(Value::as_str).is_some_and(|s| script_uses(s, command_uses_legend_subtitle)),
         _ => false,
     }
+}
+
+/// A layout command that gives a legend patches of another size than the default (#3559): an older
+/// reader ignores `patchWidth` and `patchHeight`, and saves the legend again without them,
+/// drawing the patches at the default. The defaults and `null` ask for what it draws.
+fn command_uses_legend_patch_size(id: &str, params: &Value) -> bool {
+    match id {
+        "layout.addElement" | "layout.update" => {
+            let (width, height) =
+                (crate::cmd::layout::legend_patch_width_param(params), crate::cmd::layout::legend_patch_height_param(params));
+            width.is_ok_and(|w| w.is_some_and(|w| w != rustgis_map::layout::LEGEND_PATCH_WIDTH_PT))
+                || height.is_ok_and(|h| h.is_some_and(|h| h != rustgis_map::layout::LEGEND_PATCH_HEIGHT_PT))
+        }
+        "layout.import" | "report.existingTemplate" => {
+            imported_layout_uses(id, params, &["\"patch_width\"", "\"patch_height\""], legend_patch_features)
+        }
+        // It opens its `text` only, whatever else the step holds.
+        "project.openText" => params.get("text").and_then(Value::as_str).is_some_and(text_gives_legend_patch_size),
+        "script.run" => params.get("script").and_then(Value::as_str).is_some_and(|s| script_uses(s, command_uses_legend_patch_size)),
+        _ => false,
+    }
+}
+
+/// Whether a project's saved text requires `layout-legend-patch-size`: for its layouts, its steps
+/// or its notebooks. Parsed only when the text names a key, either way it is written, may hide it
+/// ([`may_hide_a_key`]), or holds a step's base64 `data` ([`names_data`]).
+fn text_gives_legend_patch_size(text: &str) -> bool {
+    (["patch_width", "patchWidth", "patch_height", "patchHeight"].iter().any(|key| text.contains(key))
+        || may_hide_a_key(text)
+        || names_data(text))
+        && inline_project_requires(text, "layout-legend-patch-size") == Some(true)
+}
+
+/// Whether a layout element is a legend whose patches aren't at the default size.
+fn legend_patch_features(e: &rustgis_map::layout::Element) -> bool {
+    e.kind.legend_patch_features()
 }
 
 /// A layout command that may give a frame more than one extent indicator, or names one of
@@ -1729,6 +1766,13 @@ fn keeps_class_order(renderer: &rustgis_map::Renderer) -> bool {
     matches!(renderer, rustgis_map::Renderer::Unique { keep_order: true, .. })
 }
 
+/// Whether two of a map's rasters share one embedded file (the layers of an uploaded PDF, #3442),
+/// which is written once: an older reader would leave the others without it, and save them so.
+fn shares_embedded_files(map: &Map) -> bool {
+    let mut seen = std::collections::HashSet::new();
+    map.layers.iter().filter_map(|l| l.raster.as_ref()?.embedded.as_ref()).any(|f| !seen.insert(std::sync::Arc::as_ptr(f)))
+}
+
 /// The capabilities a layer needs, in [`map_capabilities`]'s order.
 fn layer_capabilities(layer: &Layer) -> Vec<&'static str> {
     [
@@ -1776,7 +1820,7 @@ fn map_capabilities<'a>(maps: impl IntoIterator<Item = &'a Map>) -> Vec<&'static
         mut on_top,
         mut grid_color,
     ) = (false, false, false, false, false, false, false, false, false, false, false, false, false, false, false);
-    let (mut polygon, mut svg, mut raster_mask, mut class_order) = (false, false, false, false);
+    let (mut polygon, mut svg, mut raster_mask, mut class_order, mut shared) = (false, false, false, false, false);
     let (mut offline_area_id, mut paper, mut native, mut guided, mut weighed, mut cleared, mut deduped) =
         (false, false, false, false, false, false, false);
     let mut obstructing = false;
@@ -1831,6 +1875,7 @@ fn map_capabilities<'a>(maps: impl IntoIterator<Item = &'a Map>) -> Vec<&'static
         native |= map.layers.iter().any(|layer| held_natively(&layer.dataset));
         raster_mask |= map.layers.iter().any(|layer| layer.raster_mask.is_some());
         class_order |= map.layers.iter().any(|layer| keeps_class_order(&layer.renderer));
+        shared |= shares_embedded_files(map);
         legends |= map.tiles.iter().any(|tile| {
             tile.legends.iter().any(|legend| rustgis_data::login_address::inner(&legend.url).len() > rustgis_map::tiles::MAX_LEGEND_URL)
         });
@@ -1871,6 +1916,7 @@ fn map_capabilities<'a>(maps: impl IntoIterator<Item = &'a Map>) -> Vec<&'static
         (mgrs, "graticule-mgrs"),
         (on_top, "graticule-on-top"),
         (grid_color, "graticule-color"),
+        (shared, "raster-shared-files"),
     ]
     .into_iter()
     .filter_map(|(used, name)| used.then_some(name))
@@ -2014,6 +2060,7 @@ fn layout_capabilities(layouts: &[rustgis_map::layout::Layout]) -> Vec<&'static 
         (elements().any(legend_labels_classes), "layout-legend-class-labels"),
         (elements().any(legend_counts_features), "layout-legend-counts"),
         (elements().any(legend_subtitle_features), "layout-legend-subtitle"),
+        (elements().any(legend_patch_features), "layout-legend-patch-size"),
         (elements().any(legend_nested_sizes_features), "layout-legend-nested-sizes"),
         (elements().any(extent_indicators_features), "layout-extent-indicators"),
         (elements().any(extent_numbers_features), "layout-extent-numbers"),
@@ -2115,6 +2162,21 @@ mod tests {
         }
     }
 
+    /// A project's saved step that sets a legend's patch size needs the capability, whichever way
+    /// it spells the key; one that sets the default doesn't.
+    #[test]
+    fn a_saved_step_that_sets_a_patch_size_is_found_in_text_a_project_opens() {
+        let opens = |params: Value| {
+            let mut project = serde_json::to_value(Project::default()).unwrap();
+            project["tasks"] = json!([{"name": "Size", "steps": [{"title": "Size", "command": "layout.update", "params": params}]}]);
+            command_uses_legend_patch_size("project.openText", &json!({"text": project.to_string()}))
+        };
+        assert!(opens(json!({"element": 1, "patchWidth": 20})));
+        assert!(opens(json!({"element": 1, "patchHeight": 12})));
+        assert!(!opens(json!({"element": 1, "patchWidth": 16, "patchHeight": 9})));
+        assert!(!opens(json!({"element": 1, "subtitle": "a"})));
+    }
+
     /// A session holding what `check` asks for, when `wanted`, beside a raster read in place
     /// from `scene`. Its name passes every check's text pre-filter, so each one loads it.
     fn inline_project_with(capability: &str, wanted: bool, scene: &str) -> Project {
@@ -2132,6 +2194,11 @@ mod tests {
             "layout-extent-numbers" if wanted => {
                 let frame = element(&s, "mapFrame");
                 s.run("layout.update", &json!({"element": frame, "extentNumbers": true})).unwrap();
+            }
+            "layout-legend-patch-size" if wanted => {
+                s.run("layout.new", &json!({"template": "map"})).unwrap();
+                let legend = s.project.layouts[0].elements.iter().find(|e| e.kind.code() == "legend").unwrap().id;
+                s.run("layout.update", &json!({"element": legend, "patchWidth": 20})).unwrap();
             }
             "layout-north-arrow-font" if wanted => {
                 s.run("layout.addElement", &json!({"kind": "northArrow", "font": "serif"})).unwrap();
@@ -2153,9 +2220,10 @@ mod tests {
     /// as saved, without its header, from a script and from a step of a step (#3530).
     #[test]
     fn the_checks_of_an_inline_project_read_nothing_it_names() {
-        let checks: [(&str, CommandCheck); 5] = [
+        let checks: [(&str, CommandCheck); 6] = [
             ("label-obstacles", command_sets_obstacles),
             ("shaded-relief-generalize", command_sets_generalize),
+            ("layout-legend-patch-size", command_uses_legend_patch_size),
             ("layout-extent-numbers", command_numbers_extents),
             ("layout-north-arrow-font", command_uses_north_arrow_font),
             ("layout-scale-bar-font", command_uses_scale_bar_font),
@@ -2541,6 +2609,7 @@ mod tests {
             (&["layout-extent-indicators"], "layout.addElement", json!({"kind": "extentIndicator", "frame": 1, "of": 2})),
             (&["layout-extent-numbers"], "layout.update", json!({"element": 1, "extentNumbers": true})),
             (&["layout-legend-subtitle"], "layout.update", json!({"element": 1, "subtitle": "a"})),
+            (&["layout-legend-patch-size"], "layout.update", json!({"element": 1, "patchWidth": 20})),
             (&["layout-legend-order"], "layout.update", json!({"element": 1, "layerOrder": ["a"]})),
             (&["layout-legend-column-breaks"], "layout.update", json!({"element": 1, "columnBreaks": ["a"]})),
             (&["layout-legend-one-row"], "layout.update", json!({"element": 1, "oneRow": true})),

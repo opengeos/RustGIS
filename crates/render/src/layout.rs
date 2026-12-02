@@ -51,7 +51,7 @@ pub use scale_bar::*;
 pub use section::*;
 use swatch::*;
 use table::*;
-pub use table::{TableCut, table_notices, tables_cut};
+pub use table::{TableCut, table_cut, table_notices, tables_cut};
 pub use textbox::*;
 
 /// Page values for dynamic text.
@@ -612,6 +612,8 @@ fn draw_page(
                 show_counts,
                 subtitle,
                 sizes,
+                patch_width,
+                patch_height,
             } => {
                 if let Some(&(_, mi, cam, ..)) = frame(*f)
                     && let Some(map) = maps.get(mi)
@@ -652,6 +654,7 @@ fn draw_page(
                         size,
                         text_size: *text_size,
                         sizes: *sizes,
+                        patch: Patch::new(*patch_width, *patch_height),
                     };
                     // Whether a picture was still on its way when the rows were made: the very lookup
                     // that drew the legend, not an earlier one a retry or an eviction could outdate.
@@ -746,11 +749,16 @@ fn draw_page(
                 None => draw_picture_box(&mut pm, r, source.as_deref(), ppp),
             },
             ElementKind::Table { frame: f, layer, rows, color, fields, text_size, header, sort, descending, selected_only } => {
-                match frame(*f).and_then(|fr| maps.get(fr.1)).and_then(|m| m.layer_by_name(layer)) {
-                    Some(shown) => {
+                // Its rows are read at the frame's scale and on this page, as the frame draws them.
+                let shown = frame(*f).and_then(|&(_, mi, cam, _, _)| {
+                    let m = maps.get(mi)?;
+                    Some((m.layer_by_name(layer)?, frame_style_env(m, &cam, env)))
+                });
+                match shown {
+                    Some((shown, on_frame)) => {
                         let listed = TableRows { sort: sort.as_deref(), descending: *descending, selected_only: *selected_only };
                         let look = TableLook { rows: *rows, fields, text_size: *text_size, header: *header, listed };
-                        table(&mut pm, r, shown, look, *color, ppp)
+                        table(&mut pm, r, (shown, &on_frame), look, *color, ppp)
                     }
                     None => placeholder(&mut pm, r, "Table", ppp),
                 }
@@ -1132,6 +1140,8 @@ pub(crate) fn legend_pin_pages() -> Vec<(Layout, Vec<Map>)> {
             show_counts: Default::default(),
             subtitle: Default::default(),
             sizes: Default::default(),
+            patch_width: rustgis_map::layout::LEGEND_PATCH_WIDTH_PT,
+            patch_height: rustgis_map::layout::LEGEND_PATCH_HEIGHT_PT,
         };
         f(&mut kind);
         l.add("Legend", at, kind);
