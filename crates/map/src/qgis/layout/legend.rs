@@ -68,8 +68,11 @@ pub(super) fn project_layers(layers: &[super::super::ProjectLayer], annotations:
             out.distinct.push((l.name.to_ascii_lowercase(), i));
         }
         named.push(i);
-        (out.hidden, out.several) = (out.hidden || !l.visible, out.several || several);
-        (out.with_other, out.without_other) = (out.with_other || other == Some(true), out.without_other || other == Some(false));
+        // What a legend shows of it: only a layer the map shows (RustGIS's legend lists no other).
+        let on = l.visible;
+        (out.hidden, out.several) = (out.hidden || !on, out.several || (on && several));
+        (out.with_other, out.without_other) =
+            (out.with_other || (on && other == Some(true)), out.without_other || (on && other == Some(false)));
         out.layers.push(LegendLayer { name: l.name.clone(), shown: l.visible, other, several });
     }
     out
@@ -204,12 +207,13 @@ pub(super) fn legend_item(
     // What it lists, from its own list, or for the project's layers from what the import read of
     // them once: one hidden, with all other values or without, of several rows.
     let (any_hidden, with_other, without_other, several) = if own {
-        let kinds: Vec<bool> = listed.iter().filter_map(|i| layer(i).and_then(|l| l.other)).collect();
+        // Of those the map shows, as RustGIS's legend lists them.
+        let kinds: Vec<bool> = listed.iter().filter_map(|i| layer(i).filter(|l| l.shown).and_then(|l| l.other)).collect();
         (
             listed.iter().any(|i| layer(i).is_some_and(|l| !l.shown)),
             kinds.contains(&true),
             kinds.contains(&false),
-            listed.iter().any(|i| layer(i).is_some_and(|l| l.several)),
+            listed.iter().any(|i| layer(i).is_some_and(|l| l.shown && l.several)),
         )
     } else {
         (project.hidden, project.with_other, project.without_other, project.several)
@@ -242,7 +246,7 @@ pub(super) fn legend_item(
         .filter(|a| !project.by_name.contains_key(&a.to_ascii_lowercase()))
         .filter(|a| !listed_names.contains_key(&a.to_ascii_lowercase()));
     let left_out = if own { project.by_name.len().saturating_sub(listed_names.len()) } else { 0 } + usize::from(annotations.is_some());
-    let names = left_out.min(MAX_LEGEND_EXCLUDED) + listed.len().min(MAX_LEGEND_EXCLUDED) + labels_of.len();
+    let names = left_out.min(MAX_LEGEND_EXCLUDED) + listed_names.len().min(MAX_LEGEND_EXCLUDED) + labels_of.len();
     if tally.legend_names_kept.saturating_add(names) > MAX_LEGEND_NAMES {
         tally.legends_past += 1;
         return;
@@ -268,8 +272,17 @@ pub(super) fn legend_item(
     }
     counts.legend_cut += usize::from(exclude.len() > MAX_LEGEND_EXCLUDED || listed.len() > MAX_LEGEND_EXCLUDED);
     let exclude: Vec<String> = exclude.into_iter().take(MAX_LEGEND_EXCLUDED).collect();
+    // Its order by name, each once (RustGIS's legend orders a name once, any ASCII case; two
+    // layers of one name are one to it, said above).
+    let mut ordered = std::collections::HashSet::new();
     let layer_order: Vec<String> = if own {
-        listed.iter().filter_map(|i| project.layers.get(*i)).take(MAX_LEGEND_EXCLUDED).map(|l| l.name.clone()).collect()
+        listed
+            .iter()
+            .filter_map(|i| project.layers.get(*i))
+            .filter(|l| ordered.insert(l.name.to_ascii_lowercase()))
+            .take(MAX_LEGEND_EXCLUDED)
+            .map(|l| l.name.clone())
+            .collect()
     } else {
         Vec::new()
     };

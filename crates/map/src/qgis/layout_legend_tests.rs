@@ -527,3 +527,50 @@ fn a_plain_name_first_keeps_its_text() {
     assert!(labels.is_empty(), "{labels:?}");
     assert!(said(&report, "the first kept (1)"), "{:?}", report.notes);
 }
+
+/// A legend listing two layers of one name orders it once: nothing cut by the layout, only the
+/// shared name said.
+#[test]
+fn two_layers_of_one_name_are_ordered_once() {
+    let tree = r#"<layer-tree-group><layer-tree-layer id="roads_1" name="Roads"/><layer-tree-layer id="parks_1" name="Roads"/></layer-tree-group>"#;
+    let text = project(false, &legend("", &(styles(12.0, "0,0,0,255") + tree)))
+        .replace("<layername>Parks</layername>", "<layername>Roads</layername>");
+    let mut report = Report::default();
+    let mut p = read(&text, &mut report);
+    let ElementKind::Legend { layer_order, .. } = &legend_of(&p).unwrap().0.kind else { panic!("not a legend") };
+    assert_eq!(layer_order, &["Roads"]);
+    assert_eq!(
+        layout_notes(&report),
+        ["its print layouts' legends' own names for a layer sharing its name with another they name, the first kept (1)"]
+    );
+    // The layout keeps it as it is: nothing to cut.
+    let repairs = p.layouts[0].layout.clamp();
+    assert_eq!(repairs.elements_cut, 0);
+}
+
+/// A layer the map hides decides nothing of what a legend shows: its category for all other
+/// values doesn't show the row for the layers shown.
+#[test]
+fn a_hidden_layers_catch_all_shows_no_row() {
+    let ml = |id: &str, name: &str, cats: &str| {
+        format!(
+            r#"<maplayer type="vector" geometry="Point"><id>{id}</id><layername>{name}</layername><datasource>Point?crs=EPSG:2056&amp;field=kind:string</datasource><provider>memory</provider><renderer-v2 type="categorizedSymbol" attr="kind"><categories>{cats}</categories>{SYMBOLS}</renderer-v2></maplayer>"#
+        )
+    };
+    let shown = ml("c1", "Kinds", r#"<category value="a" label="a" symbol="0" render="true"/>"#);
+    let hidden = ml(
+        "c2",
+        "Hidden",
+        r#"<category value="a" label="a" symbol="0" render="true"/><category value="" label="rest" symbol="1" render="true"/>"#,
+    );
+    let text = project(false, &legend(r#"syncMode="AllProjectLayers" legendFilterByMap="1""#, &styles(12.0, "0,0,0,255")))
+        .replace("<projectlayers>", &format!("<projectlayers>{shown}{hidden}"))
+        .replace(
+            "</layer-tree-group>",
+            r#"<layer-tree-layer id="c1" checked="Qt::Checked"/><layer-tree-layer id="c2" checked="Qt::Unchecked"/></layer-tree-group>"#,
+        );
+    let mut report = Report::default();
+    let p = read(&text, &mut report);
+    assert!(matches!(legend_of(&p).unwrap().0.kind, ElementKind::Legend { hide_other: true, .. }));
+    assert!(!said(&report, "all other values"), "{:?}", report.notes);
+}
