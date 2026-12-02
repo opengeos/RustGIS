@@ -56,10 +56,12 @@ impl PanelDraft {
             return i18n::fmt("{n}. {none}", &[("n", &number), ("none", tl!("(none)"))]);
         }
         let [west, south, east, north] = self.coords.sides.map(|v| v.to_string());
-        let mut line = i18n::fmt(
-            "{n}. West {west}, South {south}, East {east}, North {north}",
-            &[("n", &number), ("west", &west), ("south", &south), ("east", &east), ("north", &north)],
+        // The sides as the Map step's review says them: one catalogue key for both.
+        let sides = i18n::fmt(
+            "West {west}, South {south}, East {east}, North {north}",
+            &[("west", &west), ("south", &south), ("east", &east), ("north", &north)],
         );
+        let mut line = i18n::fmt("{n}. {sides}", &[("n", &number), ("sides", &sides)]);
         if let Some(label) = self.label_sent() {
             line = i18n::fmt("{line} · {label}", &[("line", &line), ("label", &label)]);
         }
