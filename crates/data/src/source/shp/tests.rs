@@ -971,12 +971,30 @@ fn a_shapefile_says_whether_it_is_as_it_was_opened() {
     cache::with_index_dir(tmp.path().join("cache"), || {
         let s = ShpSource::open_path(&path, "pts").unwrap();
         assert!(s.same_as_opened().unwrap(), "as opened");
-        // The same size, its time set back: the change time still moves.
+        // The same size, its time set back: the change time still moves. It moves with the
+        // system's coarse clock, so a write in the tick the file was opened in leaves it as it
+        // was: written again until it has moved (a few milliseconds).
         let dbf = path.with_extension("dbf");
         let modified = std::fs::metadata(&dbf).unwrap().modified().unwrap();
         let bytes = std::fs::read(&dbf).unwrap();
-        std::fs::write(&dbf, &bytes).unwrap();
-        std::fs::File::options().write(true).open(&dbf).unwrap().set_modified(modified).unwrap();
+        #[cfg(unix)]
+        let changed_at = |p: &std::path::Path| {
+            use std::os::unix::fs::MetadataExt;
+            let m = std::fs::metadata(p).unwrap();
+            (m.ctime(), m.ctime_nsec())
+        };
+        #[cfg(unix)]
+        let opened_at = changed_at(&dbf);
+        for _ in 0..1_000_000 {
+            std::fs::write(&dbf, &bytes).unwrap();
+            std::fs::File::options().write(true).open(&dbf).unwrap().set_modified(modified).unwrap();
+            #[cfg(unix)]
+            if changed_at(&dbf) != opened_at {
+                break;
+            }
+            #[cfg(not(unix))]
+            break;
+        }
         #[cfg(unix)]
         assert!(!s.same_as_opened().unwrap(), "written again at the same size and time");
         let s = ShpSource::open_path(&path, "pts").unwrap();
