@@ -6365,7 +6365,8 @@ fn render_frame(
                 // The system is asked for the memory left only by a frame with that many obstacles.
                 let ask_from = obstacle_check_from();
                 let mut left_out = 0usize;
-                // Whether the frame took all it may hold: the lines left aren't walked.
+                // Whether the frame took all it may hold: a line left is only checked for a stretch near
+                // the view, to count it.
                 let mut full = false;
                 // Adds an obstacle within what a frame may hold.
                 let mut add = |o: Obstacle| {
@@ -6406,36 +6407,44 @@ fn render_frame(
                     if let Some(parts) = line {
                         // A line's stretches near the view, as far as its stroke reaches. Once the frame is
                         // full, a line is only checked for a stretch near the view, to count it.
-                        // (On a globe, along the arcs it is drawn in, already on the screen.)
-                        let arcs: Option<Vec<Vec<Coord>>> = ctx.globe.as_ref().map(|g| {
-                            let runs = parts.iter().flat_map(|p| globe_runs(g, p));
-                            runs.map(|r| r.into_iter().map(|(x, y)| Coord::new(f64::from(x), f64::from(y))).collect()).collect()
-                        });
                         let (sym, strokes) = styler.style(row);
                         let Some(reach) = line_obstacle_reach(&sym, strokes, ctx.ppp) else { continue };
-                        let parts = arcs.as_ref().unwrap_or(parts);
-                        let screen = |c: Coord| if arcs.is_some() { Some((c.x, c.y)) } else { ctx.screen(c) };
-                        let rect = [-near, -near, right, bottom];
-                        if full {
-                            // Walked no further than its first stretch near the frame, to count it.
-                            let mut shows = false;
-                            sample_line(parts, &screen, f64::from(MAX_OBSTACLE_REACH), rect, &mut |_, _| {
-                                shows = true;
-                                false
-                            });
-                            left_out += usize::from(shows);
-                            continue;
-                        }
                         let (owner, weight, r) = ((lid, label_id(row)), labels.obstacle_weight, reach * size_factor);
+                        let rect = [-near, -near, right, bottom];
                         // As close as the obstacles are wide: they count as reaching no more than the cap.
-                        sample_line(parts, &screen, f64::from(r.clamp(1.0, MAX_OBSTACLE_REACH)), rect, &mut |x, y| {
-                            let kept = add(Obstacle { owner, x, y, r, weight });
-                            if !kept {
-                                left_out += 1;
-                                full = true;
+                        let step = if full { MAX_OBSTACLE_REACH } else { r.clamp(1.0, MAX_OBSTACLE_REACH) };
+                        let (mut kept_all, mut shows) = (true, false);
+                        let mut take = |x: f32, y: f32| {
+                            shows = true;
+                            // A full frame's line is walked no further than its first stretch near the view.
+                            kept_all = !full && add(Obstacle { owner, x, y, r, weight });
+                            kept_all
+                        };
+                        match &ctx.globe {
+                            // On a globe, along the arcs it is drawn in, a part at a time: a stopped
+                            // frame goes no further, and one part's arcs are held at once.
+                            Some(g) => {
+                                for part in parts {
+                                    if cancel::requested() {
+                                        break;
+                                    }
+                                    let arcs: Vec<Vec<Coord>> = globe_runs(g, part)
+                                        .into_iter()
+                                        .map(|r| r.into_iter().map(|(x, y)| Coord::new(f64::from(x), f64::from(y))).collect())
+                                        .collect();
+                                    if !sample_line(&arcs, &|c| Some((c.x, c.y)), f64::from(step), rect, &mut take) {
+                                        break;
+                                    }
+                                }
                             }
-                            kept
-                        });
+                            None => {
+                                sample_line(parts, &|c| ctx.screen(c), f64::from(step), rect, &mut take);
+                            }
+                        }
+                        if shows && !kept_all {
+                            left_out += 1;
+                            full = true;
+                        }
                         continue;
                     }
                     let near_frame = |&(_, (x, y)): &(Coord, (f64, f64))| x >= -near && y >= -near && x <= right && y <= bottom;
@@ -9641,7 +9650,7 @@ fn line_obstacle_reach(sym: &Symbol, strokes: &[LineStroke], px_per_point: f32) 
 /// Calls `emit` with points along `parts` (lines in map coordinates, put on the screen by
 /// `screen`), `step` points apart, those within `rect` (left, top, right, bottom) only: a segment
 /// is cut to it first, so a line crossing the view from far off costs what shows. `emit` says
-/// whether to go on. A stopped frame (see `cancel`) stops it, checked every few thousand vertices:
+/// whether to go on, and this answers whether it did to the end. A stopped frame (see `cancel`) stops it, checked every few thousand vertices:
 /// a line may have millions.
 fn sample_line(
     parts: &[Vec<Coord>],
@@ -9649,7 +9658,7 @@ fn sample_line(
     step: f64,
     rect: [f64; 4],
     emit: &mut impl FnMut(f32, f32) -> bool,
-) {
+) -> bool {
     let inside = |(x, y): (f64, f64)| x >= rect[0] && y >= rect[1] && x <= rect[2] && y <= rect[3];
     let mut walked = 0usize;
     for part in parts {
@@ -9657,12 +9666,12 @@ fn sample_line(
         if let [only] = part.as_slice() {
             walked += 1;
             if walked.is_multiple_of(cancel::EVERY) && cancel::requested() {
-                return;
+                return false;
             }
             if let Some(b) = screen(*only).filter(|&b| b.0.is_finite() && b.1.is_finite() && inside(b))
                 && !emit(b.0 as f32, b.1 as f32)
             {
-                return;
+                return false;
             }
             continue;
         }
@@ -9672,7 +9681,7 @@ fn sample_line(
         for &c in part {
             walked += 1;
             if walked.is_multiple_of(cancel::EVERY) && cancel::requested() {
-                return;
+                return false;
             }
             let here = screen(c).filter(|(x, y)| x.is_finite() && y.is_finite());
             if let (Some(a), Some(b)) = (before, here) {
@@ -9693,11 +9702,14 @@ fn sample_line(
                         t0 <= t1
                     });
                 if clipped {
-                    let n = (dx.hypot(dy) * (t1 - t0) / step).ceil().max(1.0);
+                    // What shows is no longer than the rectangle's diagonal, whatever the rounding of
+                    // where a segment with far ends was cut says.
+                    let longest = ((rect[2] - rect[0]).hypot(rect[3] - rect[1]) / step).ceil();
+                    let n = (dx.hypot(dy) * (t1 - t0) / step).ceil().min(longest).max(1.0);
                     for i in u64::from(sampled && t0 == 0.0)..=(n as u64) {
                         let t = t0 + (t1 - t0) * i as f64 / n;
                         if !emit((a.0 + dx * t) as f32, (a.1 + dy * t) as f32) {
-                            return;
+                            return false;
                         }
                     }
                 }
@@ -9708,6 +9720,7 @@ fn sample_line(
             before = here;
         }
     }
+    true
 }
 
 /// What a frame's obstacles take, in bytes each, with the copies kept beside them (a checkpoint, a

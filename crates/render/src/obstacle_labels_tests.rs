@@ -1080,11 +1080,8 @@ fn a_line_longer_than_the_view_is_still_an_obstacle_where_it_crosses_it() {
 
 #[test]
 fn a_label_of_the_line_is_not_kept_off_its_own_line() {
-    let (mut m, id) = town();
+    let mut m = Map::new("Map");
     let v = view();
-    // The town layer's own point at the centre, labelled at its centre, on a line layer.
-    let l = m.layer_mut(id).unwrap();
-    l.labels.obstacle_weight = 10;
     let mut d = Dataset::new("roads", GeometryType::Polyline, vec![Field::new("name", FieldType::Text)]);
     d.push(Some(Geometry::Line(vec![vec![at(&v, (100.0, 300.0)), at(&v, (700.0, 300.0))]])), vec![Value::Text("Road".into())]);
     let road_id = m.add_dataset(d);
@@ -1093,6 +1090,7 @@ fn a_label_of_the_line_is_not_kept_off_its_own_line() {
     l.labels.default.field = "name".into();
     l.labels.obstacle_weight = 10;
     let r = render(&mut m, &v).unwrap();
+    // The name lies on the line, which is as heavy as it: placed by the exemption alone.
     assert!(r.labels.iter().any(|l| l.text == "Road"), "{:?}", r.labels.iter().map(|l| &l.text).collect::<Vec<_>>());
 }
 
@@ -1271,13 +1269,13 @@ fn a_line_that_misses_the_frame_is_not_counted_as_left_out() {
 
 #[test]
 fn a_vertex_two_stretches_share_is_sampled_once() {
-    let mut at = Vec::new();
+    let mut xs = Vec::new();
     let part = [(0.0, 0.0), (10.0, 0.0), (20.0, 0.0)].map(|(x, y)| Coord::new(x, y)).to_vec();
     sample_line(&[part], &|c| Some((c.x, c.y)), 5.0, [-100.0, -100.0, 100.0, 100.0], &mut |x, _| {
-        at.push(x);
+        xs.push(x);
         true
     });
-    assert_eq!(at, [0.0, 5.0, 10.0, 15.0, 20.0]);
+    assert_eq!(xs, [0.0, 5.0, 10.0, 15.0, 20.0]);
 }
 
 /// On a globe a long edge is drawn along its great circle, and its obstacles lie on that arc, not
@@ -1299,4 +1297,18 @@ fn a_long_line_on_a_globe_is_kept_off_along_the_arc_it_draws() {
     let l = m.layer_mut(roads).unwrap();
     l.renderer = rustgis_map::Renderer::Single(rustgis_map::Symbol { stroke_width: 60.0, ..l.symbol(0) });
     assert_eq!(placed(&mut m, &v), None);
+}
+
+/// A segment with ends far past any view is sampled no more than the view's diagonal holds: the
+/// rounding of where it is cut grows with its length (this one was cut to 5,394 samples).
+#[test]
+fn a_stretch_with_ends_far_off_is_sampled_no_more_than_the_view_holds() {
+    let part = vec![Coord::new(1.82138025360104e19, 1.6849219897048633e19), Coord::new(-1.2442822639079865e20, -1.1510603256586877e20)];
+    let mut count = 0usize;
+    sample_line(&[part], &|c| Some((c.x, c.y)), 1.0, [-512.0, -512.0, 1312.0, 1112.0], &mut |_, _| {
+        count += 1;
+        true
+    });
+    // The diagonal of the rectangle, a sample a point.
+    assert!(count <= 2_582, "{count}");
 }
