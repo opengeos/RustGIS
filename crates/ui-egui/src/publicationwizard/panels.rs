@@ -142,6 +142,7 @@ pub(super) fn panels_step(ui: &mut egui::Ui, s: &Session, d: &mut Draft) {
         d.next_panel += 1;
     }
     ui.add_space(4.0);
+    let marks: Vec<&str> = s.map().bookmarks.iter().map(|b| b.name.as_str()).collect();
     let count = d.panels.len();
     let mut remove = None;
     for (at, p) in d.panels.iter_mut().enumerate() {
@@ -161,7 +162,6 @@ pub(super) fn panels_step(ui: &mut egui::Ui, s: &Session, d: &mut Draft) {
                     remove = Some(at);
                 }
             });
-            let marks: Vec<&str> = s.map().bookmarks.iter().map(|b| b.name.as_str()).collect();
             let on_mark = matches!(p.origin, Origin::Bookmark { .. });
             ui.horizontal_wrapped(|ui| {
                 let coordinates = ui.radio(!on_mark, tl!("Coordinates"));
