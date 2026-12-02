@@ -740,6 +740,8 @@ pub(crate) fn read_chunk<R: Read + Seek>(
         let c = super::lerc::chunk(dec, index, table)?;
         return Ok((c.samples, c.gaps));
     }
+    // Refused before decoding, which may fail first with a less telling error (read in place).
+    refuse_sub_byte(dec)?;
     let v = match dec.read_chunk(index) {
         Ok(v) => v,
         Err(e) if lzw(dec) => super::lzw::chunk(dec, index).map_err(|l| err(format!("{e}; {l}")))?,
@@ -809,7 +811,8 @@ fn unpack_bits<R: Read + Seek>(
 }
 
 /// Samples of fewer than 8 bits [`unpack_bits`] can't read, refused: signed ones, in any sample
-/// (the decoder gives them packed in `I8`s, which aren't read as either), and compressed ones with
+/// (the decoder gives them packed in `I8`s, which aren't read as either), floating-point ones
+/// (which no float of so few bits is), and compressed ones with
 /// a FillOrder of 2, whose compressed bytes are reversed, which the decoders don't undo (GDAL
 /// reads them). Said before a read too, which a sparse file may finish without decoding a chunk.
 fn refuse_sub_byte<R: Read + Seek>(dec: &mut Decoder<R>) -> Result<()> {
@@ -820,6 +823,9 @@ fn refuse_sub_byte<R: Read + Seek>(dec: &mut Decoder<R>) -> Result<()> {
     let formats = dec.find_tag_unsigned_vec::<u16>(Tag::SampleFormat).ok().flatten().unwrap_or_default();
     if formats.contains(&2) {
         return Err(err(format!("signed samples of {bits} bits aren't supported")));
+    }
+    if formats.contains(&3) {
+        return Err(err(format!("floating-point samples of {bits} bits aren't supported")));
     }
     if fill_order_2(dec) && dec.find_tag_unsigned::<u16>(Tag::Compression).ok().flatten().unwrap_or(1) != 1 {
         return Err(err(format!("compressed {bits}-bit samples with a FillOrder of 2 aren't supported")));
@@ -5264,6 +5270,40 @@ mod tests {
             }
             let e = read(std::io::Cursor::new(&signed), "signed").unwrap_err();
             assert!(e.to_string().contains(&format!("signed samples of {bits} bits")), "{bits} bits: {e}");
+            // Floating-point ones too, LZW-compressed as well.
+            for lzw in [false, true] {
+                let mut float = packed_tiff(37, 21, bits, (5, None), false, lzw, pixel);
+                let ifd = u32::from_le_bytes(float[4..8].try_into().unwrap()) as usize;
+                for e in (0..u16::from_le_bytes([float[ifd], float[ifd + 1]]) as usize).map(|i| ifd + 2 + 12 * i) {
+                    if float[e..e + 2] == 266u16.to_le_bytes() {
+                        float[e..e + 2].copy_from_slice(&339u16.to_le_bytes());
+                        float[e + 8..e + 10].copy_from_slice(&3u16.to_le_bytes());
+                    }
+                }
+                let e = read(std::io::Cursor::new(&float), "float").unwrap_err();
+                assert!(e.to_string().contains(&format!("floating-point samples of {bits} bits")), "{bits} bits, LZW {lzw}: {e}");
+            }
+            // Without BitsPerSample, a sample is 1 bit, the TIFF default the decoder reads too: read
+            // as such whole and a tile at a time, and refused signed.
+            if bits == 1 {
+                let untagged = |b: &[u8]| {
+                    let mut b = b.to_vec();
+                    let ifd = u32::from_le_bytes(b[4..8].try_into().unwrap()) as usize;
+                    let n = u16::from_le_bytes([b[ifd], b[ifd + 1]]) as usize;
+                    let e = (0..n).map(|i| ifd + 2 + 12 * i).find(|e| b[*e..*e + 2] == 258u16.to_le_bytes()).unwrap();
+                    b.copy_within(e + 12..ifd + 2 + 12 * n + 4, e);
+                    b[ifd..ifd + 2].copy_from_slice(&((n - 1) as u16).to_le_bytes());
+                    b
+                };
+                for layout in [(5, None), (1, Some(16))] {
+                    let r = read(std::io::Cursor::new(untagged(&packed_tiff(37, 21, 1, layout, false, false, pixel))), "untagged").unwrap();
+                    for (x, y) in [(0, 0), (1, 0), (36, 20), (17, 11)] {
+                        assert_eq!(r.value(0, i64::from(x), i64::from(y)), Some(f32::from(pixel(x, y))), "{layout:?}: {x}, {y}");
+                    }
+                }
+                let e = read(std::io::Cursor::new(untagged(&signed)), "untagged signed").unwrap_err();
+                assert!(e.to_string().contains("signed samples of 1 bits"), "{e}");
+            }
             // A sparse file opens, its missing strip read as an 8-bit file's is.
             let mut holes = packed_tiff(37, 21, bits, (5, None), false, false, pixel);
             let at32 = |b: &[u8], at: usize| u32::from_le_bytes(b[at..at + 4].try_into().unwrap()) as usize;
@@ -5290,9 +5330,14 @@ mod tests {
             assert_eq!(ours, edge, "{bits} bits");
             let r = read(std::io::Cursor::new(&packed), "lzw").unwrap();
             assert_eq!(r.value(0, 36, 20), Some(f32::from(pixel(36, 20))), "{bits} bits");
-            // Compressed with a FillOrder of 2: refused, not read with its compressed bytes reversed.
-            let e = read(std::io::Cursor::new(&packed_tiff(37, 21, bits, (1, Some(16)), true, true, pixel)), "lsb").unwrap_err();
+            // Compressed with a FillOrder of 2: refused, not read with its compressed bytes reversed,
+            // whole and a tile at a time (as in place).
+            let lsb = packed_tiff(37, 21, bits, (1, Some(16)), true, true, pixel);
+            let e = read(std::io::Cursor::new(&lsb), "lsb").unwrap_err();
             assert!(e.to_string().contains("FillOrder of 2"), "{bits} bits: {e}");
+            let mut dec = Decoder::new(reader(std::io::Cursor::new(&lsb)).unwrap()).unwrap();
+            let e = read_chunk(&mut dec, 2, &mut super::super::lerc::Table::default()).unwrap_err();
+            assert!(e.to_string().contains("FillOrder of 2"), "{bits} bits, a tile: {e}");
         }
     }
 
