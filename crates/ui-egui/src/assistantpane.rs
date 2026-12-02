@@ -79,8 +79,9 @@ pub fn show(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
             .id_salt("assistant_settings_scroll")
             .auto_shrink([false, true])
             .min_scrolled_height(0.0)
-            // The conversation keeps room for a few lines below, where it scrolls.
-            .max_height((ui.available_height() - 8.0 - CONVERSATION_ROOM).max(0.0))
+            // The conversation keeps room for a few lines below, where it scrolls; in a short pane,
+            // less, so the settings keep most of it.
+            .max_height((ui.available_height() - 8.0 - CONVERSATION_ROOM.min(ui.available_height() * 0.3)).max(0.0))
             .show(ui, |ui| {
                 egui::Frame::NONE.inner_margin(egui::Margin::symmetric(12, 4)).show(ui, |ui| settings(app, ui, t));
             });
@@ -96,7 +97,7 @@ pub fn show(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
     });
 }
 
-/// The height the conversation keeps under open settings.
+/// The height the conversation keeps under open settings, at most: never over 30% of the pane.
 const CONVERSATION_ROOM: f32 = 96.0;
 
 fn composer_panel(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens, busy: bool, ctx: &egui::Context) {
