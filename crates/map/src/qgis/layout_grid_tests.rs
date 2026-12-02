@@ -605,6 +605,100 @@ fn annotation_sides_on_a_turned_map() {
     assert!(!texts(&report).contains(&kinds), "{:?}", texts(&report));
 }
 
+/// The same system spelled by its code and by its PROJ string is one: a page step converts.
+#[test]
+fn a_page_step_converts_in_its_maps_system_however_spelled() {
+    let utm = "+proj=utm +zone=32 +datum=WGS84 +units=m +no_defs";
+    let by_code = r#"<spatialrefsys><authid>EPSG:32632</authid></spatialrefsys>"#;
+    let spelled = r#"<spatialrefsys><authid>USER:100001</authid><proj4>+proj=utm  +zone=32 +datum=WGS84 +units=m +no_defs +type=crs</proj4></spatialrefsys>"#;
+    let extent = [470000.0, 5250000.0, 471700.0, 5251275.0];
+    let in_map = |own: &str, report: &mut Report| {
+        let g = grid(r#"unit="1" intervalX="15" intervalY="15""#, &format!("{}{TEXT}{own}", line("0.3", "MM", "solid")));
+        let text = project_at("EPSG:2056", extent, &g)
+            .replace("<authid>EPSG:2056</authid>", &format!("<authid>USER:100002</authid><proj4>{utm}</proj4>"));
+        grid_of(&read(&text, report)).unwrap().step
+    };
+    for own in [by_code, spelled] {
+        let mut report = Report::default();
+        assert!((in_map(own, &mut report) - 170.0).abs() < 1e-9, "{own}");
+        assert!(!texts(&report).iter().any(|t| t.contains("fitted to the page")), "{own}: {:?}", texts(&report));
+    }
+    // Another system is still another.
+    let mut report = Report::default();
+    assert_eq!(in_map(r#"<spatialrefsys><authid>EPSG:32631</authid></spatialrefsys>"#, &mut report), 0.0);
+    assert!(texts(&report).iter().any(|t| t.contains("fitted to the page")), "{:?}", texts(&report));
+}
+
+/// Lines askew across the frame (a graticule on a projected map, a measured grid in another
+/// system) may cross a side of the other kind: a side of one kind only is said; all sides of all,
+/// or lines straight across, nothing.
+#[test]
+fn sides_of_one_kind_on_askew_lines_are_said() {
+    let askew = "map grids' annotations on sides set to latitudes or longitudes only, on a map their lines cross askew, showing both kinds on the sides they cross";
+    let wgs84 = r#"<spatialrefsys><authid>EPSG:4326</authid></spatialrefsys>"#;
+    let utm = r#"<spatialrefsys><authid>EPSG:32632</authid></spatialrefsys>"#;
+    let sides = r#"topAnnotationDisplay="2" leftAnnotationDisplay="1" annotationFormat="3" annotationPrecision="2" intervalX="0.01" intervalY="0.01""#;
+    let with = |attrs: &str, srs: &str| grid(attrs, &format!("{}{TEXT}{srs}", line("0.3", "MM", "solid")));
+    for (crs, extent, g, said) in [
+        ("EPSG:2056", [2696300.0, 1261200.0, 2698000.0, 1262475.0], with(sides, wgs84), true),
+        (
+            "EPSG:2056",
+            [2696300.0, 1261200.0, 2698000.0, 1262475.0],
+            with(r#"annotationFormat="3" annotationPrecision="2" intervalX="0.01" intervalY="0.01""#, wgs84),
+            false,
+        ),
+        (
+            "EPSG:4326",
+            DEGREES,
+            with(
+                r#"topAnnotationDisplay="2" leftAnnotationDisplay="1" annotationFormat="3" annotationPrecision="1" intervalX="0.5" intervalY="0.5""#,
+                wgs84,
+            ),
+            false,
+        ),
+        (
+            "EPSG:2056",
+            [2696300.0, 1261200.0, 2698000.0, 1262475.0],
+            with(r#"topAnnotationDisplay="2" leftAnnotationDisplay="1""#, utm),
+            true,
+        ),
+        ("EPSG:2056", [2696300.0, 1261200.0, 2698000.0, 1262475.0], plain(r#"topAnnotationDisplay="2" leftAnnotationDisplay="1""#), false),
+        // Mercator's graticules (Web Mercator's, however spelled, the world's) run straight.
+        ("EPSG:3857", [890000.0, 5940000.0, 1060000.0, 6100000.0], with(sides, wgs84), false),
+        ("EPSG:3395", [890000.0, 5900000.0, 1060000.0, 6060000.0], with(sides, wgs84), false),
+        // The map's own system spelled otherwise is no other.
+        (
+            "EPSG:32632",
+            [470000.0, 5250000.0, 471700.0, 5251275.0],
+            with(
+                r#"topAnnotationDisplay="2" leftAnnotationDisplay="1""#,
+                r#"<spatialrefsys><authid>USER:100001</authid><proj4>+proj=utm +zone=32 +datum=WGS84 +units=m +no_defs</proj4></spatialrefsys>"#,
+            ),
+            false,
+        ),
+    ] {
+        let mut report = Report::default();
+        let p = read(&project_at(crs, extent, &g), &mut report);
+        // Labelled as straight lines are, by the side's kind.
+        assert_eq!(grid_of(&p).unwrap().edges, GridEdges { top: true, bottom: true, left: true, right: true });
+        assert_eq!(texts(&report).iter().any(|t| t.contains(askew)), said, "{crs} {g}: {:?}", texts(&report));
+    }
+}
+
+/// A Web Mercator map spelled as its PROJ string draws a graticule straight: nothing said.
+#[test]
+fn a_graticule_on_a_mercator_map_spelled_as_proj_is_straight() {
+    let wgs84 = r#"<spatialrefsys><authid>EPSG:4326</authid></spatialrefsys>"#;
+    let sides = r#"topAnnotationDisplay="2" leftAnnotationDisplay="1" annotationFormat="3" annotationPrecision="2" intervalX="0.01" intervalY="0.01""#;
+    let g = grid(sides, &format!("{}{TEXT}{wgs84}", line("0.3", "MM", "solid")));
+    let merc = "+proj=merc +a=6378137 +b=6378137 +lat_ts=0 +lon_0=0 +x_0=0 +y_0=0 +k=1 +units=m +nadgrids=@null +no_defs";
+    let text = project_at("EPSG:2056", [890000.0, 5940000.0, 1060000.0, 6100000.0], &g)
+        .replace("<authid>EPSG:2056</authid>", &format!("<authid>USER:100003</authid><proj4>{merc}</proj4>"));
+    let mut report = Report::default();
+    read(&text, &mut report);
+    assert!(!texts(&report).iter().any(|t| t.contains("cross askew")), "{:?}", texts(&report));
+}
+
 /// No step up is drawn at the step across, said; a setting past QGIS's is said once, as one
 /// that doesn't read, and annotations' settings only when it shows them.
 #[test]

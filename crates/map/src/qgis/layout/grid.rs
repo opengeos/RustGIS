@@ -37,6 +37,7 @@ pub(super) struct Counts {
     unchecked: usize,
     paper: usize,
     kinds: usize,
+    askew: usize,
     odd: usize,
     /// What reading its labels' size noted.
     notes: Report,
@@ -95,6 +96,10 @@ impl Counts {
             ),
             (self.unchecked, "map grids whose map's extent doesn't convert to their coordinate system, how fine they draw unchecked"),
             (self.kinds, "map grids' annotations on a turned map's sides set to latitudes or longitudes only, showing both"),
+            (
+                self.askew,
+                "map grids' annotations on sides set to latitudes or longitudes only, on a map their lines cross askew, showing both kinds on the sides they cross",
+            ),
             (self.odd, "map grids' settings that don't read, drawn as RustGIS's"),
         ];
         for (n, what) in approximated {
@@ -157,8 +162,10 @@ fn read_grid(g: Node, map_crs: Option<&str>, extent: [f64; 4], per_mm: Option<f6
         Some(c) => (own.clone(), Some(c)),
         None => (map_crs.map(str::to_string), map_read),
     };
-    // Its map's own when it names none, or the same: a step on the page converts to its units.
-    let same_system = own_read.is_none() || own.as_deref() == map_crs;
+    // Its map's own when it names none, or the same system however each spells it (one putting
+    // the map's extent where the other does): a step on the page converts to its units.
+    let same_system =
+        own_read.is_none() || own_read == map_read || matches!((own_read, map_read), (Some(o), Some(m)) if same_at(extent, m, o));
     // A system that doesn't read (or none at all) is taken from the extent: degrees when it fits
     // the Earth's.
     let in_degrees = match crs {
@@ -176,6 +183,15 @@ fn read_grid(g: Node, map_crs: Option<&str>, extent: [f64; 4], per_mm: Option<f6
     // A measured grid names its system, so it draws in it whatever the map's is; a graticule is
     // WGS 84's latitudes and longitudes.
     let grid_crs = code.filter(|_| kind == GridKind::Measured && crs.is_some());
+    // Its lines run askew across the frame when the map's edges aren't its lines (a graticule on
+    // a conic map, a measured grid in a system turned from its map's): parallels and meridians,
+    // or northings and eastings, may then cross any side. Neither can be told when its map's
+    // system doesn't read, nor is converted.
+    let askew = match (kind, map_read) {
+        (GridKind::Graticule, Some(m)) => !m.is_geographic() && !aligned(extent, m, None),
+        (GridKind::Measured, Some(m)) => !same_system && !aligned(extent, m, crs),
+        (_, None) => false,
+    };
 
     // Its step: in its system's units (0), or in millimetres (1) or centimetres (2) on the page,
     // converted when its system is its map's; fitted to the page (3), RustGIS's own.
@@ -315,30 +331,34 @@ fn read_grid(g: Node, map_crs: Option<&str>, extent: [f64; 4], per_mm: Option<f6
         ..Grid::default()
     };
     if grid.labels {
-        annotations(g, &mut grid, turn, counts);
+        annotations(g, &mut grid, turn, askew, counts);
     }
     grid
 }
 
 /// A grid's annotations: the sides showing them, their direction, format and size.
-fn annotations(g: Node, grid: &mut Grid, turn: f64, counts: &mut Counts) {
+fn annotations(g: Node, grid: &mut Grid, turn: f64, askew: bool, counts: &mut Counts) {
     // Each side's display: all (0), latitudes only (1), longitudes only (2) or none (3). RustGIS
     // labels the lines crossing each side of the frame: longitudes (eastings) the top and bottom,
     // latitudes (northings) the left and right on a map facing north or south, the other way
     // round on one turned a quarter. On a map turned otherwise both cross every side, so a side of
-    // one kind only shows both, said.
+    // one kind only shows both, said. Lines askew may cross a side of the other kind too: a side
+    // of one kind only is said there, labelled as its lines are straight.
     let side = |s: &str, k: &str| int(g, &format!("{s}Annotation{k}"));
     let display = |s: &str| side(s, "Display").unwrap_or(0);
     let across = |s: &str| matches!(display(s), 0 | 2);
     let along = |s: &str| matches!(display(s), 0 | 1);
     let quarter = turn.rem_euclid(180.0);
+    let one_kind = ["top", "bottom", "left", "right"].iter().any(|s| matches!(display(s), 1 | 2));
+    let straight = quarter < 1e-6 || 180.0 - quarter < 1e-6 || (quarter - 90.0).abs() < 1e-6;
+    counts.askew += usize::from(askew && straight && one_kind);
     grid.edges = if quarter < 1e-6 || 180.0 - quarter < 1e-6 {
         GridEdges { top: across("top"), bottom: across("bottom"), left: along("left"), right: along("right") }
     } else if (quarter - 90.0).abs() < 1e-6 {
         GridEdges { top: along("top"), bottom: along("bottom"), left: across("left"), right: across("right") }
     } else {
         let any = |s: &str| matches!(display(s), 0..=2);
-        counts.kinds += usize::from(["top", "bottom", "left", "right"].iter().any(|s| matches!(display(s), 1 | 2)));
+        counts.kinds += usize::from(one_kind);
         GridEdges { top: any("top"), bottom: any("bottom"), left: any("left"), right: any("right") }
     };
     let shown: Vec<&str> = [("left", grid.edges.left), ("right", grid.edges.right), ("bottom", grid.edges.bottom), ("top", grid.edges.top)]
@@ -464,6 +484,55 @@ pub(super) fn readable_crs(node: Node) -> Option<String> {
     let text = |tag: &str| child(srs, tag).and_then(|n| n.text()).map(str::trim).filter(|t| !t.is_empty());
     let named: Vec<&str> = [text("authid").filter(|a| a.contains(':')), text("proj4")].into_iter().flatten().collect();
     named.iter().find(|c| c.chars().count() <= MAX_GRID_CRS && Crs::parse(c).is_ok()).or(named.first()).map(|c| c.to_string())
+}
+
+/// Whether `extent`'s edges (in `from`'s system) run along `to`'s lines (longitude/latitude when
+/// none): its left and right edges each at one x, its top and bottom each at one y, within a
+/// millionth of its size there. One that doesn't convert is taken as aligned, not to say a loss
+/// that can't be told.
+fn aligned(extent: [f64; 4], from: rustgis_data::raster::Crs, to: Option<rustgis_data::raster::Crs>) -> bool {
+    let Ok(from) = from.transformer() else { return true };
+    let to = match to.map(|c| c.transformer()) {
+        Some(Ok(t)) => Some(t),
+        Some(Err(_)) => return true,
+        None => None,
+    };
+    let [x0, y0, x1, y1] = extent;
+    let (xm, ym) = ((x0 + x1) / 2.0, (y0 + y1) / 2.0);
+    let at = |x: f64, y: f64| {
+        from.to_lonlat(rustgis_geom::Coord::new(x, y)).and_then(|ll| match &to {
+            Some(t) => t.from_lonlat(ll),
+            None => Some(ll),
+        })
+    };
+    let points: Option<Vec<_>> = [(x0, y0), (x0, ym), (x0, y1), (x1, y0), (x1, ym), (x1, y1), (xm, y0), (xm, y1)]
+        .into_iter()
+        .map(|(x, y)| at(x, y).filter(|c| c.x.is_finite() && c.y.is_finite()))
+        .collect();
+    let Some([l0, lm, l1, r0, rm, r1, b, t]) = points.as_deref().and_then(|p| <[_; 8]>::try_from(p).ok()) else { return true };
+    let size = (r0.x - l0.x).abs().max((l1.y - l0.y).abs());
+    let near = |a: f64, b: f64| (a - b).abs() <= size * 1e-6;
+    near(l0.x, lm.x)
+        && near(l0.x, l1.x)
+        && near(r0.x, rm.x)
+        && near(r0.x, r1.x)
+        && near(l0.y, b.y)
+        && near(l0.y, r0.y)
+        && near(l1.y, t.y)
+        && near(l1.y, r1.y)
+}
+
+/// Whether `a` and `b` put `extent` (in `a`'s system) in the same place: its corners and centre
+/// converted from `a` to `b` land within a millionth of its size of where they are.
+fn same_at(extent: [f64; 4], a: rustgis_data::raster::Crs, b: rustgis_data::raster::Crs) -> bool {
+    let (Ok(a), Ok(b)) = (a.transformer(), b.transformer()) else { return false };
+    let [x0, y0, x1, y1] = extent;
+    let tolerance = (x1 - x0).abs().max((y1 - y0).abs()) * 1e-6;
+    [(x0, y0), (x1, y0), (x0, y1), (x1, y1), ((x0 + x1) / 2.0, (y0 + y1) / 2.0)].into_iter().all(|(x, y)| {
+        a.to_lonlat(rustgis_geom::Coord::new(x, y))
+            .and_then(|ll| b.from_lonlat(ll))
+            .is_some_and(|c| (c.x - x).abs() <= tolerance && (c.y - y).abs() <= tolerance)
+    })
 }
 
 /// `extent` in `from`'s system as an extent in `to`'s (longitude/latitude when none), through
