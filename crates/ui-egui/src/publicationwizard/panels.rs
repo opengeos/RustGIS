@@ -12,6 +12,10 @@ const START_SCALE: f64 = 25_000.0;
 /// at when `scale_on`. `coords` is the map step's own type, with no system: the fields are shared.
 #[derive(Clone, Debug, PartialEq)]
 pub struct PanelDraft {
+    /// Its identity while the wizard is open: the widgets of a panel are scoped by it, not by its
+    /// place, so what egui keeps for them (a label's undo history) doesn't pass to the next panel
+    /// when one above is removed.
+    pub id: u64,
     pub coords: Coords,
     pub label: String,
     pub scale_on: bool,
@@ -21,10 +25,10 @@ pub struct PanelDraft {
 impl PanelDraft {
     /// A panel on the view, in degrees, rounded outward as the map step's fields start; the whole
     /// Earth where the view has no box to frame (the globe's view means nothing in degrees).
-    pub fn from_view(s: &Session) -> Self {
+    pub fn from_view(s: &Session, id: u64) -> Self {
         let whole = [-180.0, -90.0, 180.0, 90.0];
         let sides = if s.map().projection.is_globe() { whole } else { framed(view_extent(s)).map_or(whole, in_degrees) };
-        PanelDraft { coords: sides.into(), label: String::new(), scale_on: false, scale: START_SCALE }
+        PanelDraft { id, coords: sides.into(), label: String::new(), scale_on: false, scale: START_SCALE }
     }
 
     /// The label as the command keeps it: its white space, line breaks included, as one space.
@@ -70,7 +74,10 @@ impl PanelDraft {
 pub(super) fn panels_held(panels: &[PanelDraft]) -> Result<(), String> {
     match panels.iter().position(|p| !ordered(p.coords.sides)) {
         None => Ok(()),
-        Some(at) => Err(i18n::fmt("Panel {n}: West must be less than East, and South less than North.", &[("n", &(at + 1).to_string())])),
+        Some(at) => Err(i18n::fmt(
+            "Panel {n}: {reason}",
+            &[("n", &(at + 1).to_string()), ("reason", tl!("West must be less than East, and South less than North."))],
+        )),
     }
 }
 
@@ -94,14 +101,15 @@ pub(super) fn panels_step(ui: &mut egui::Ui, s: &Session, d: &mut Draft) {
         .add_enabled(!full, egui::Button::new(tl!("Add panel")))
         .on_disabled_hover_text(i18n::fmt("A mosaic takes at most {max} panels.", &[("max", &PUBLICATION_MAX_PANELS.to_string())]));
     if add.clicked() {
-        d.panels.push(PanelDraft::from_view(s));
+        d.panels.push(PanelDraft::from_view(s, d.next_panel));
+        d.next_panel += 1;
     }
     ui.add_space(4.0);
     let count = d.panels.len();
     let mut remove = None;
     for (at, p) in d.panels.iter_mut().enumerate() {
         // Its own id, so the fields of one panel are not the fields of another.
-        ui.push_id(at, |ui| {
+        ui.push_id(p.id, |ui| {
             let n = (at + 1).to_string();
             ui.horizontal_wrapped(|ui| {
                 ui.label(egui::RichText::new(i18n::fmt("Panel {n}", &[("n", &n)])).strong());
@@ -210,7 +218,7 @@ mod tests {
     }
 
     fn panel(sides: [f64; 4]) -> PanelDraft {
-        PanelDraft { coords: sides.into(), label: String::new(), scale_on: false, scale: 25_000.0 }
+        PanelDraft { id: 0, coords: sides.into(), label: String::new(), scale_on: false, scale: 25_000.0 }
     }
 
     /// The panels step comes after the style step on a mosaic sheet only, and a figure never has it.
@@ -226,6 +234,45 @@ mod tests {
         assert_eq!(steps.len(), 10);
         d.size = "figure-1col".into();
         assert!(!d.steps().contains(&Step::Panels), "a figure takes no style");
+    }
+
+    /// Next and Back go Style → Panels → Elements and back on a mosaic sheet.
+    #[test]
+    fn next_and_back_walk_through_the_panels_step() {
+        let mut h = wizard_on(Step::Style, |_| {});
+        for want in [Step::Panels, Step::Elements] {
+            click(&mut h, "Next");
+            assert_eq!(step(&h), want);
+        }
+        for want in [Step::Panels, Step::Style] {
+            click(&mut h, "Back");
+            assert_eq!(step(&h), want);
+        }
+    }
+
+    /// A panel keeps its own identity as others are added and removed, so what egui keeps for its
+    /// widgets (the label's undo history) stays with it: the ids are distinct, and a panel that
+    /// survives a removal above it keeps its id.
+    #[test]
+    fn a_panel_keeps_its_id_as_others_come_and_go() {
+        let mut h = wizard_on(Step::Panels, |_| {});
+        taller(&mut h);
+        for _ in 0..2 {
+            h.get_by_role_and_label(Role::Button, "Add panel").click();
+            h.run_steps(4);
+        }
+        let ids = |h: &Wizard| panels_of(h).iter().map(|p| p.id).collect::<Vec<_>>();
+        let before = ids(&h);
+        assert_eq!(before.len(), 3);
+        assert!(before.iter().enumerate().all(|(at, id)| !before[..at].contains(id)), "{before:?}");
+        h.get_by_role_and_label(Role::Button, "Remove panel 1").click();
+        h.run_steps(4);
+        assert_eq!(ids(&h), before[1..], "the survivors keep theirs");
+        h.get_by_role_and_label(Role::Button, "Add panel").click();
+        h.run_steps(4);
+        let after = ids(&h);
+        assert_eq!(after.len(), 3);
+        assert!(!before.contains(&after[2]), "a new panel takes an id no panel had: {after:?}");
     }
 
     /// What is sent: `panels` on a mosaic only, each panel an `extent`, a label with its spaces

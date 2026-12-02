@@ -125,6 +125,8 @@ pub struct Draft {
     pub style: String,
     /// A mosaic sheet's detail maps, from 1 to [`PUBLICATION_MAX_PANELS`]; sent only with the mosaic style.
     pub panels: Vec<PanelDraft>,
+    /// The identity the next panel added takes ([`PanelDraft::id`]).
+    pub next_panel: u64,
     pub title: String,
     /// Whether the title was typed; until then it is the active map's name, as the menu's.
     pub title_typed: bool,
@@ -182,7 +184,8 @@ impl Draft {
             coords: None,
             name: String::new(),
             style: "classic".into(),
-            panels: vec![PanelDraft::from_view(s)],
+            panels: vec![PanelDraft::from_view(s, 0)],
+            next_panel: 1,
             title: s.map().name.clone(),
             title_typed: false,
             kicker: String::new(),
