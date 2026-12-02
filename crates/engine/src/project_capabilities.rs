@@ -181,9 +181,11 @@ thread_local! {
     static PARSED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
-/// What each text a walk has read required, by its depth and then the text: one opened by several
-/// steps at the same depth (a zip of the same template stored once and opened many times) is read
-/// once. Looked up borrowed, so a hit copies nothing.
+/// What each text a walk has read required, by its depth and then a digest of where it came from
+/// (its `text` or its base64 `data`, as the step gives it): one opened by several steps at the same
+/// depth (a zip of the same template stored once and opened many times) is read once, and what is
+/// kept is 64 bytes, never the decoded text, which can be a gigabyte. A SHA-256 of the source is
+/// looked up before anything is decoded, so a hit decodes nothing either.
 type Seen = RefCell<std::collections::HashMap<usize, std::collections::HashMap<String, Vec<&'static str>>>>;
 
 /// How many projects deep a saved step's opened project is read for what it requires.
@@ -197,41 +199,52 @@ const MAX_OPENED_DEPTH: usize = 32;
 /// counts. The checks of single capabilities no longer read these two commands' text: each read the
 /// project again, so the cost of a project that opens a project that opens one grew at every level.
 /// A project opened by a step of a project opened by a step, and so on, is read by this down to
-/// [`MAX_OPENED_DEPTH`] levels, each text once at each depth ([`Seen`]); deeper isn't read. A `text` that holds a project
-/// escapes it, so is longer than it and only so much nests; a `data` template (base64, a zip) isn't,
-/// hence the depth. It bounds this walk only: the checks that read a style, layer or map given
-/// inline still start again from the top when that text is a project.
+/// [`MAX_OPENED_DEPTH`] levels, each text once at each depth ([`Seen`]). A `text` that holds a
+/// project escapes it, so is longer than it and only so much nests; a `data` template (base64, a
+/// zip) isn't, hence the depth. A step that opens a text at that depth requires everything a release
+/// knows ([`CAPABILITIES`](super::CAPABILITIES)), so an older one refuses it instead of dropping what
+/// it can't see; nothing real nests that deep. It bounds this walk only: the checks that read a
+/// style, layer or map given inline still start again from the top when that text is a project.
 /// Always `false`, so that whatever walks the commands ([`command_uses`], a script's
 /// lines, a model's graph) visits every one of them. Text that isn't a project requires nothing.
 fn collect_opened_project(found: &RefCell<Vec<&'static str>>, seen: &Seen, depth: usize, id: &str, params: &Value) -> bool {
-    // Nothing real holds a project this deep, and a chain of base64 zips (`data`) can be made of
-    // texts that don't get shorter, so the stack is what bounds it otherwise.
-    if depth >= MAX_OPENED_DEPTH {
-        return false;
-    }
-    let text = match id {
-        // It opens its `text` only, whatever else the step holds.
-        "project.openText" => params.get("text").and_then(Value::as_str).map(Cow::Borrowed),
-        "project.fromTemplate" => crate::cmd::items::inline_text(params).ok().flatten(),
+    // What the step opens, as the command reads it: `project.openText` its `text` only, whatever
+    // else the step holds; `project.fromTemplate` its `data` before its `text`.
+    let (tag, source) = match id {
+        "project.openText" => ("text", crate::cmd::ps(params, "text")),
+        "project.fromTemplate" => match crate::cmd::ps(params, "data") {
+            Some(data) => ("data", Some(data)),
+            None => ("text", crate::cmd::ps(params, "text")),
+        },
         "script.run" => {
             if let Some(script) = params.get("script").and_then(Value::as_str) {
                 script_uses(script, |id, params| collect_opened_project(found, seen, depth, id, params));
             }
-            None
+            return false;
         }
-        _ => None,
+        _ => return false,
     };
-    let Some(text) = text else { return false };
-    // Keyed by the text itself, compared whole: a digest of it could collide.
-    // Asked before `found` is borrowed: the project's own walk never touches this cell.
-    let cached = seen.borrow().get(&depth).and_then(|texts| texts.get(&*text)).cloned();
-    let names = cached.unwrap_or_else(|| {
-        #[cfg(test)]
-        PARSED.with(|n| n.set(n.get() + 1));
-        let names = Project::from_peer_raw(&text).ok().map(|p| p.required_capabilities_at(depth + 1, seen)).unwrap_or_default();
-        seen.borrow_mut().entry(depth).or_default().insert(text.into_owned(), names.clone());
-        names
-    });
+    let Some(source) = source else { return false };
+    let mut names: Vec<&'static str> = Vec::new();
+    if depth >= MAX_OPENED_DEPTH {
+        // Not read: whatever is in it can't be told, so an older release must not open it.
+        names.extend_from_slice(super::CAPABILITIES);
+    } else {
+        let digest = rustgis_plugins::package::sha256_hex(format!("{tag}:{source}").as_bytes());
+        // Asked before `found` is borrowed: the project's own walk never touches this cell.
+        let cached = seen.borrow().get(&depth).and_then(|digests| digests.get(&digest)).cloned();
+        names = cached.unwrap_or_else(|| {
+            let text = if tag == "data" { crate::cmd::items::inline_text(params).ok().flatten() } else { Some(Cow::Borrowed(source)) };
+            #[cfg(test)]
+            PARSED.with(|n| n.set(n.get() + 1));
+            let names = text
+                .and_then(|text| Project::from_peer_raw(&text).ok())
+                .map(|project| project.required_capabilities_at(depth + 1, seen))
+                .unwrap_or_default();
+            seen.borrow_mut().entry(depth).or_default().insert(digest, names.clone());
+            names
+        });
+    }
     let mut found = found.borrow_mut();
     for name in names {
         if !found.contains(&name) {
@@ -2211,23 +2224,48 @@ mod tests {
         assert_eq!(PARSED.with(std::cell::Cell::get), 2);
     }
 
-    /// The walk of these two commands reads a project down to [`MAX_OPENED_DEPTH`] levels and
-    /// nothing at that depth or deeper. Called at a chosen depth: a chain of `text` projects can't
-    /// be built that deep (each level escapes the one inside it), and one of base64 zips is the
-    /// case the limit is for.
+    /// The walk of these two commands reads a project down to [`MAX_OPENED_DEPTH`] levels; at that
+    /// depth a step that opens a text requires everything a release knows, so an older one refuses
+    /// it rather than drop what it can't see, and a step that opens nothing requires nothing.
+    /// Called at a chosen depth: a chain of `text` projects can't be built that deep (each level
+    /// escapes the one inside it), and one of base64 zips is the case the limit is for.
     #[test]
-    fn the_walk_of_opened_projects_stops_at_its_depth() {
+    fn the_walk_of_opened_projects_requires_everything_at_its_depth() {
         let (text, _) =
             Project::from_json(include_str!("../../../schema/fixtures/layout_extent_indicators.rgis")).unwrap().saved_text(None).unwrap();
-        let params = json!({"text": text});
-        let at = |depth: usize| {
+        let at = |depth: usize, id: &str, params: &Value| {
             let found = RefCell::new(Vec::new());
-            assert!(!collect_opened_project(&found, &Seen::default(), depth, "project.openText", &params), "it never answers");
+            assert!(!collect_opened_project(&found, &Seen::default(), depth, id, params), "it never answers");
             found.into_inner()
         };
-        assert_eq!(at(0), ["layout-extent-indicators"]);
-        assert_eq!(at(MAX_OPENED_DEPTH - 1), ["layout-extent-indicators"]);
-        assert!(at(MAX_OPENED_DEPTH).is_empty());
+        let opens = json!({"text": text});
+        assert_eq!(at(0, "project.openText", &opens), ["layout-extent-indicators"]);
+        assert_eq!(at(MAX_OPENED_DEPTH - 1, "project.openText", &opens), ["layout-extent-indicators"]);
+        for (id, params) in
+            [("project.openText", &opens), ("project.fromTemplate", &opens), ("project.openText", &json!({"text": "not a project"}))]
+        {
+            let mut all = at(MAX_OPENED_DEPTH, id, params);
+            all.sort_unstable();
+            let mut known = crate::project::CAPABILITIES.to_vec();
+            known.sort_unstable();
+            assert_eq!(all, known, "{id}");
+        }
+        assert!(at(MAX_OPENED_DEPTH, "project.openText", &json!({})).is_empty(), "no text, nothing opened");
+        assert!(at(MAX_OPENED_DEPTH, "layer.remove", &opens).is_empty(), "another command");
+    }
+
+    /// What a walk keeps of the texts it has read is a digest of where each came from, never the
+    /// decoded text: a template that inflates to a gigabyte would be held until the walk ends.
+    #[test]
+    fn a_walk_keeps_no_text_it_has_read() {
+        let (text, _) =
+            Project::from_json(include_str!("../../../schema/fixtures/layout_extent_indicators.rgis")).unwrap().saved_text(None).unwrap();
+        let seen = Seen::default();
+        let found = RefCell::new(Vec::new());
+        collect_opened_project(&found, &seen, 0, "project.openText", &json!({"text": text}));
+        let kept: Vec<(usize, usize)> =
+            seen.borrow().iter().flat_map(|(depth, texts)| texts.keys().map(move |k| (*depth, k.len()))).collect();
+        assert_eq!(kept, [(0, 64)], "one entry, a SHA-256 in hex");
     }
 
     /// The text of an empty project holding `tasks`.
