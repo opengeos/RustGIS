@@ -733,6 +733,7 @@ fn access_row(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
     let held = assistant::access(app);
     let mut chosen = held;
     let mine = tl!("For the assistant in this pane. Connected agents and agent windows keep their own settings.");
+    let explain = |level| crate::i18n::fmt("{access}\n{scope}", &[("access", assistant::access_explanation(level)), ("scope", mine)]);
     ui.horizontal(|ui| {
         let label = ui.label(RichText::new(tl!("Access")).small().color(t.text_dim)).on_hover_text(mine);
         let name = assistant::access_choices().into_iter().find(|(a, _)| *a == held).map_or("", |(_, name)| name);
@@ -742,13 +743,12 @@ fn access_row(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
             .truncate()
             .show_ui(ui, |ui| {
                 for (level, name) in assistant::access_choices() {
-                    let explained = format!("{}\n{mine}", assistant::access_explanation(level));
-                    ui.selectable_value(&mut chosen, level, name).on_hover_text(explained);
+                    ui.selectable_value(&mut chosen, level, name).on_hover_text(explain(level));
                 }
             })
             .response
             .labelled_by(label.id)
-            .on_hover_text(format!("{}\n{mine}", assistant::access_explanation(held)));
+            .on_hover_text(explain(held));
     });
     if held == AssistantAccess::Full {
         egui::Frame::NONE.fill(t.red.gamma_multiply(0.12)).corner_radius(6).inner_margin(6).stroke(egui::Stroke::new(1.0, t.red)).show(

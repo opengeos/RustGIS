@@ -206,9 +206,9 @@ impl Pending {
     pub fn remember(&self) -> Option<Remembered> {
         self.review.remember.then(|| Remembered { plan: self.plan.clone() })
     }
-    /// Compares the complete raw plan, independently of the queued request id.
+    /// Reuses an exact remembered plan only when this review still offers remembered consent.
     pub fn covered_by(&self, remembered: &Remembered) -> bool {
-        self.plan == remembered.plan
+        self.review.remember && self.plan == remembered.plan
     }
 }
 /// Engine-owned authority for an already authorized operation. Never reconstructed from JSON.

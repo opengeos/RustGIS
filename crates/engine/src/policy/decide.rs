@@ -12,11 +12,29 @@ pub(super) enum Decision {
     Ask,
     Deny,
 }
+/// Lazily resolves protected roots once for all nodes checked in this decision.
+#[derive(Default)]
+pub(super) struct DecisionContext {
+    #[cfg(not(target_arch = "wasm32"))]
+    protected_roots: std::cell::OnceCell<Option<Vec<std::path::PathBuf>>>,
+}
+
+impl DecisionContext {
+    fn file_access_needs_approval(&self, _node: &Node) -> bool {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            super::protected_files::uses_protected_files(_node, &self.protected_roots)
+        }
+        #[cfg(target_arch = "wasm32")]
+        false
+    }
+}
+
 /// The one permission table. A new effect requires an explicit disposition here.
-pub(super) fn decide(s: &Session, scope: &Scope, node: &Node) -> Result<Decision, String> {
+pub(super) fn decide(s: &Session, scope: &Scope, node: &Node, context: &DecisionContext) -> Result<Decision, String> {
     // Base access refusal supplies actionable guidance even for an attached read-only caller.
     // An admitted operation still checks live settings and its captured load before any work.
-    let d = kind(s, &scope.kind, node);
+    let d = kind(s, &scope.kind, node, context);
     if d == Decision::Deny {
         return Err(refusal(s, &scope.kind, node));
     }
@@ -25,7 +43,7 @@ pub(super) fn decide(s: &Session, scope: &Scope, node: &Node) -> Result<Decision
     Ok(d)
 }
 /// Applies one table to the current principal and its narrowing intersections.
-fn kind(s: &Session, k: &Kind, node: &Node) -> Decision {
+fn kind(s: &Session, k: &Kind, node: &Node, context: &DecisionContext) -> Decision {
     use Decision::*;
     use Effect::*;
     match k {
@@ -42,12 +60,7 @@ fn kind(s: &Session, k: &Kind, node: &Node) -> Decision {
             if full && node.id().starts_with("connection.") && !node.effects.contains(Unreviewed) {
                 return Ask;
             }
-            #[cfg(not(target_arch = "wasm32"))]
-            if full
-                && node.effects.contains(Files)
-                && !node.effects.contains(Unreviewed)
-                && super::protected_files::uses_protected_files(node)
-            {
+            if full && node.effects.contains(Files) && !node.effects.contains(Unreviewed) && context.file_access_needs_approval(node) {
                 return Ask;
             }
             node.effects
@@ -103,7 +116,7 @@ fn kind(s: &Session, k: &Kind, node: &Node) -> Decision {
                     Op::Tool(pin) => super::effects::imported("gp.run", &serde_json::json!({"tool":pin.spec().id,"params":node.params})),
                     _ => super::effects::imported(node.id(), &node.params),
                 };
-            if own { Deny } else { kind(s, within, node) }
+            if own { Deny } else { kind(s, within, node, context) }
         }
         Kind::Plugin { pin, within } => {
             if is_plugin_blocked_database_command(node.id()) {
@@ -126,14 +139,14 @@ fn kind(s: &Session, k: &Kind, node: &Node) -> Decision {
             // Approval of this plugin admits its manifest's host requests. Item restrictions
             // remain an intersection; the outer caller cannot grant an imported item authority.
             /// Retains imported-item restrictions inside an approved plugin manifest.
-            fn item(s: &Session, k: &Kind, n: &Node) -> Decision {
+            fn item(s: &Session, k: &Kind, n: &Node, context: &DecisionContext) -> Decision {
                 match k {
-                    Kind::Item { .. } => kind(s, k, n),
-                    Kind::Plugin { within, .. } => item(s, within, n),
+                    Kind::Item { .. } => kind(s, k, n, context),
+                    Kind::Plugin { within, .. } => item(s, within, n, context),
                     _ => Allow,
                 }
             }
-            item(s, within, node)
+            item(s, within, node, context)
         }
     }
 }
@@ -209,9 +222,13 @@ fn refusal(s: &Session, k: &Kind, n: &Node) -> String {
     }
 }
 
-/// Commands with file effects whose target is the session log or application settings.
+/// File effects targeting the log or settings, or SQL whose sources cannot be inferred from
+/// a database parameter.
 fn full_access_asks(id: &str) -> bool {
-    matches!(id, "project.log" | "project.exportLog" | "sources.save" | "sources.favourite" | "sources.remove")
+    matches!(
+        id,
+        "project.log" | "project.exportLog" | "sources.save" | "sources.favourite" | "sources.remove" | "sql.query" | "layer.addSql"
+    )
 }
 
 /// The `Reserved` commands the assistant's Full access runs without asking: they work with data,
@@ -227,8 +244,6 @@ fn full_access_runs(id: &str) -> bool {
             | "layer.addDownload"
             | "model.new"
             | "model.save"
-            | "project.importGeolibre"
-            | "project.importQgis"
             | "plugin.list"
             | "plugin.registry"
             | "plugin.panel"

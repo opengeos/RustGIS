@@ -18,11 +18,10 @@ Each step it takes shows in the conversation (click one to see its parameters an
 It can run several commands in one step, which one Ctrl+Z takes back together. Project edits use
 the usual undo history, so Ctrl+Z takes them back; undo does not remove exported files or reverse
 actions outside the project. Check the tool results and map rather than relying only on the
-model's reply. At **Ask** access (the default, see [below](#access)), commands that would read or
-write files, connect to
-an address on the internet, run a plugin, script, task or model, or replace the project wait
-for you: **Allow** or **Decline**. SQL queries also ask, because SQL can access files and the
-network. **Don't ask again for exactly this action** remembers the exact command and all
+model's reply. At the default [**Ask** access level](#access), choose **Allow** or **Decline**
+when a command would read or write files, connect to an address on the internet, run a plugin,
+script, task or model, or replace the project. SQL queries also ask because SQL can access files
+and the network. **Don't ask again for exactly this action** remembers the exact command and all
 its parameters, not general access to a file or server. Plugin commands and tools, user automation and
 project replacement ask every time.
 
@@ -54,19 +53,25 @@ From the command line, `rustgis-cli ask` sends one request (see
 
 | Level | Runs without asking | Still asks |
 | --- | --- | --- |
-| **Ask** | Project edits | Files, the internet, SQL, scripts, tasks, notebooks, models, plugins and replacing the project |
-| **Full access, for this session** | Also files, the internet, SQL, scripts, tasks, notebooks, models and installed plugins, and saving edits to a GeoPackage or PostGIS | Installing, enabling or removing plugins and the GeoLibre tools; connections, sign-ins and saved credentials; listing S3 buckets with a connection; extensions, the session log and other app settings; access to the app’s or installed plugins’ files; replacing the project |
+| **Ask** | Project edits | Files, the internet, SQL, scripts, tasks, notebooks, models, plugins, app settings and replacing the project |
+| **Full access, for this session** | Also ordinary files, the internet, scripts, tasks, notebooks, models, installed plugins and saving edits to ordinary GeoPackage files | Protected or unidentified file paths, SQL queries, and changes to plugins, the GeoLibre tools, connections, sign-ins, saved credentials or app settings. The session log, S3 bucket listings that use a connection, and replacing the project also require approval. |
 
 Full access is never saved: RustGIS always starts at **Ask**, and turning the assistant off also
 returns to it. While it is on, a warning above the message box and **Assistant: full access** in
 the status bar say so; **Back to Ask**, or a click on the status bar, ends it, from the
-assistant's next action on. Subagents work at the same level.
+assistant's next action on. On a phone, a warning and **Back to Ask** also appear above the bar
+when the assistant is idle and its sheet is closed. Subagents work at the same level.
 
-With full access, a layer or web page written to mislead the model can have it overwrite data files
-or send data out without asking. Use it with data and models you trust,
-and check what the conversation says it ran. What no level allows stays refused: external runners
-RustGIS hasn't reviewed, and anything but project edits from a task, notebook or model that came
-from a file or was made by an assistant, agent or plugin.
+Both levels ask before changing the default raster style (`raster.setDefaultStyle`), which is an
+app setting. When an operation still asks at Full access, it needs fresh approval even if you
+previously approved it in Ask. Import QGIS and GeoLibre projects yourself because the files and
+web addresses they name cannot be reviewed before opening them.
+
+With full access, a layer or web page written to mislead the model can have it overwrite data
+files or send data out without asking. Use it with data and models you trust, and check what the
+conversation says it ran. RustGIS refuses external runners it hasn't reviewed. A task, notebook
+or model that came from a file or was made by an assistant, agent or plugin can only edit the
+project.
 
 In the browser there are no files on disk to read or write: exports download, and full access
 lasts until you close or reload the page.
@@ -85,9 +90,9 @@ dictation), then **Send**. The sheet stands half up, to see the map with the con
 for reading and typing: the arrow beside its **×** switches, and a swipe up or down on its heading
 moves it a step. Lowered while the assistant works, a strip over the bar says what it is doing and
 has **Stop**; tap its words to raise the sheet again. Approvals are a card with **Allow** and
-**Decline**. [Access](#access) is the two buttons over the message box; with full access, the
-sheet says so under its heading, with **Back to Ask**. The gear in the sheet's heading opens the settings again. Signing in with ChatGPT is
-set up in the desktop interface.
+**Decline**. The two [Access](#access) buttons are above the message box. With Full access, the
+sheet shows a warning and **Back to Ask**. The gear in the heading opens settings. Set up ChatGPT
+sign-in in the desktop interface.
 
 ## Turning the assistant off
 
@@ -408,8 +413,8 @@ For a self-contained task, the assistant can use `delegate` to start a fresh con
 with the same provider and model, acting on the same project. The subagent receives the task,
 not the whole conversation, and returns a short report. Its tool calls appear in the main
 transcript, and what the [access level](#access) asks about still needs approval. It inherits the
-level and the conversation's exact-command approvals. This works without installing a local coding agent;
-it is distinct from the background threads below.
+level and the conversation's exact-command approvals. The assistant can delegate this way
+without a local coding agent. Background threads use the agents described below.
 
 ## Agents on this computer
 

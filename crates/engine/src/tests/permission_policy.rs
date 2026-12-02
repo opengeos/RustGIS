@@ -2211,7 +2211,7 @@ fn full_and_ask(id: u64) -> (Scope, Scope) {
     (ask.clone().with_access(AssistantAccess::Full), ask)
 }
 
-/// Full access runs files, the internet, SQL, scripts, tasks and installed plugins without a
+/// Full access runs ordinary file and web operations, scripts, tasks and installed plugins without a
 /// review; the default still asks for each, and remembers only files and the internet.
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
@@ -2231,7 +2231,6 @@ fn permission_policy_assistant_full_access_runs_what_ask_waits_for() {
     let calls = [
         (Call::command("share.exportLayer", json!({"layer":"Cities","path":path})), true),
         (Call::command("map.addTiles", json!({"url":"https://example.com/{z}/{x}/{y}.png"})), true),
-        (Call::command("sql.query", json!({"sql":"SELECT 1"})), true),
         (Call::command("script.run", json!({"script":"select.clear"})), false),
         (Call::command("task.run", json!({"task":"Export cities"})), false),
         (Call::command("plugin:policy-full-plugin/h", Value::Null), false),
@@ -2245,7 +2244,7 @@ fn permission_policy_assistant_full_access_runs_what_ask_waits_for() {
     s.run_scoped(full.clone(), &calls[0].0).unwrap();
     assert!(std::fs::metadata(&path).unwrap().len() > 0);
     std::fs::remove_file(&path).unwrap();
-    s.run_scoped(full.clone(), &calls[4].0).unwrap();
+    s.run_scoped(full.clone(), &calls[3].0).unwrap();
     assert!(std::fs::metadata(&path).unwrap().len() > 0, "a task of the user's own runs through");
     // A task from a file keeps to project edits at any level.
     s.run("task.new", &json!({"name":"From a file","imported":true,"steps":[step]})).unwrap();
@@ -2258,6 +2257,65 @@ fn permission_policy_assistant_full_access_runs_what_ask_waits_for() {
         assert!(matches!(s.review(&other, &calls[0].0), Outcome::Refused(_)));
     }
     rustgis_plugins::unload("policy-full-plugin");
+}
+
+#[test]
+fn permission_policy_assistant_full_access_refuses_unplannable_task_before_its_first_step() {
+    let mut s = world();
+    s.run(
+        "task.new",
+        &json!({"name":"Two steps","steps":[
+            {"title":"Rename","command":"layer.rename","params":{"layer":"Cities","name":"Renamed"}},
+            {"title":"Run task","command":"task.run","params":{}}
+        ]}),
+    )
+    .unwrap();
+    let (full, ask) = full_and_ask(35685);
+    let call = Call::command("task.run", json!({"task":"Two steps"}));
+    for scope in [full.clone(), ask] {
+        let Outcome::Refused(why) = s.review(&scope, &call) else { panic!("the task must be refused before execution") };
+        assert!(why.contains("step 2 would run another task"), "{why}");
+    }
+    assert!(s.run_scoped(full, &call).unwrap_err().contains("step 2 would run another task"));
+    assert!(s.map().layer_by_name("Cities").is_some());
+    assert!(s.map().layer_by_name("Renamed").is_none());
+}
+
+#[test]
+fn permission_policy_assistant_full_access_can_run_an_oversized_plan_step_by_step() {
+    let mut s = world();
+    let (full, ask) = full_and_ask(35690);
+    let script = format!("# {}\nlayer.rename {{\"layer\":\"Cities\",\"name\":\"Renamed\"}}", "a".repeat(70 * 1024));
+    let call = Call::command("script.run", json!({"script":script}));
+    assert!(matches!(s.review(&ask, &call), Outcome::Refused(why) if why.contains("too large to freeze")));
+    assert!(matches!(s.review(&full, &call), Outcome::Allowed));
+    s.run_scoped(full, &call).unwrap();
+    assert!(s.map().layer_by_name("Renamed").is_some());
+}
+
+#[test]
+fn permission_policy_assistant_full_access_refuses_generated_imports() {
+    let mut s = world();
+    let (full, ask) = full_and_ask(35686);
+    for (id, params) in [("project.importQgis", json!({"text":"<qgis/>"})), ("project.importGeolibre", json!({"text":"{}"}))] {
+        let call = Call::command(id, params);
+        for scope in [&full, &ask] {
+            let Outcome::Refused(why) = s.review(scope, &call) else { panic!("{id} must be imported by the user") };
+            assert!(why.contains("import it yourself"), "{why}");
+        }
+        assert!(s.run_scoped(full.clone(), &call).unwrap_err().contains("approval"), "{id}");
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn permission_policy_assistant_full_access_asks_about_unidentified_file_paths() {
+    let mut s = world();
+    let (full, _) = full_and_ask(35687);
+    let call = Call::command("layout.publication", json!({"coverage":"coverage.png"}));
+    let approval = pending(&s, &full, &call);
+    assert!(!approval.review().remember);
+    assert!(s.run_scoped(full, &call).unwrap_err().contains("approval"));
 }
 
 /// What full access still asks about, never remembered: installs, sign-ins and saved credentials,
@@ -2286,6 +2344,8 @@ fn permission_policy_assistant_full_access_still_asks() {
         ("s3.list", json!({"connection":"mine","bucket":"data"})),
         ("pg.connect", json!({"database":"host=localhost dbname=gis"})),
         ("extension.disable", json!({"id":"assistant"})),
+        ("sql.query", json!({"sql":"SELECT 1"})),
+        ("layer.addSql", json!({"sql":"SELECT 1", "database":"ordinary.duckdb"})),
         ("project.log", Value::Null),
         ("project.exportLog", json!({"path":"session.csv"})),
         ("project.logCommands", json!({"on":false})),
@@ -2302,7 +2362,11 @@ fn permission_policy_assistant_full_access_still_asks() {
         for call in [direct, Call::script(&line), in_script] {
             let asked = pending(&s, &full, &call);
             assert!(!asked.review().remember, "{id}");
-            let why = if id.starts_with("project.new") || id == "project.open" { "replaces the open project" } else { "sign-ins" };
+            let why = if id.starts_with("project.new") || id == "project.open" {
+                "replaces the open project"
+            } else {
+                "needs approval at Full access"
+            };
             assert!(asked.review().why.contains(why), "{id}: {}", asked.review().why);
             assert!(s.run_scoped(full.clone(), &call).is_err(), "{id} ran without its approval");
         }
@@ -2337,20 +2401,67 @@ fn permission_policy_assistant_full_access_reserved_commands() {
     assert_eq!(
         runs,
         [
+            #[cfg(target_arch = "wasm32")]
             "gpkg.saveEdits",
+            #[cfg(target_arch = "wasm32")]
             "layer.addDownload",
+            #[cfg(target_arch = "wasm32")]
             "model.new",
             "model.save",
+            #[cfg(target_arch = "wasm32")]
             "pg.saveEdits",
             "plugin.list",
             "plugin.panel",
+            #[cfg(target_arch = "wasm32")]
             "plugin.registry",
-            "project.importGeolibre",
-            "project.importQgis",
         ]
     );
     s.registry.commands.push(crate::CommandSpec::new("test.unreviewed", "Unreviewed", "Test", |_, _| Ok(Value::Null)));
     assert!(matches!(s.review(&full, &Call::command("test.unreviewed", Value::Null)), Outcome::Refused(_)));
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn permission_policy_assistant_full_access_checks_path_leaves() {
+    let mut s = world();
+    s.registry.commands.push(
+        crate::CommandSpec::new("test.fileLeaves", "File leaves", "Test", |_, _| Ok(Value::Null))
+            .effects(crate::policy::Effects::NONE.with(crate::policy::Effect::Files))
+            .view(),
+    );
+    let (full, _) = full_and_ask(35688);
+    let ordinary = std::env::temp_dir().join("rustgis-policy-fixture.png");
+    let protected = rustgis_plugins::store::dir().unwrap().join("rustgis-policy-fixture.png");
+    for params in [json!({"coverage":protected}), json!({"paths":[ordinary, protected]})] {
+        let call = Call::command("test.fileLeaves", params);
+        assert!(!pending(&s, &full, &call).review().remember);
+        assert!(s.run_scoped(full.clone(), &call).is_err());
+    }
+    assert!(matches!(s.review(&full, &Call::command("test.fileLeaves", json!({"paths":[ordinary]}))), Outcome::Allowed));
+}
+
+#[cfg(unix)]
+#[test]
+fn permission_policy_assistant_full_access_checks_protected_path_ancestors() {
+    if isolate_process_test("tests::permission_policy::permission_policy_assistant_full_access_checks_protected_path_ancestors") {
+        return;
+    }
+    let s = world();
+    let protected = rustgis_plugins::store::dir().unwrap();
+    let ordinary = std::env::temp_dir().join(format!("rustgis-policy-ordinary-{}", std::process::id()));
+    std::fs::create_dir_all(&protected).unwrap();
+    std::fs::create_dir_all(ordinary.join("maps")).unwrap();
+    std::os::unix::fs::symlink(&ordinary, protected.join("assets")).unwrap();
+    let (full, _) = full_and_ask(35689);
+    let export = |path| Call::command("share.exportLayer", json!({"layer":"Cities","path":path}));
+    let inside = export(protected.join("assets/maps/output.geojson"));
+    let outside = export(ordinary.join("maps/output.geojson"));
+    let decision = s.review(&full, &inside);
+    let ordinary_decision = s.review(&full, &outside);
+    std::fs::remove_dir_all(protected).unwrap();
+    std::fs::remove_dir_all(ordinary).unwrap();
+    assert!(matches!(decision, Outcome::NeedsApproval(_)));
+    assert!(matches!(ordinary_decision, Outcome::Allowed));
 }
 
 /// The upload destination is the data store, not the caller's source path. Full access must still
@@ -2371,7 +2482,7 @@ fn permission_policy_assistant_full_access_protects_plugin_files() {
     std::fs::write(&source, b"fixture").unwrap();
     s.run("share.dataStore", &json!({"name":"ordinary","path":ordinary})).unwrap();
     s.run("share.dataStore", &json!({"name":"protected","path":dir})).unwrap();
-    let (full, _) = full_and_ask(35684);
+    let (full, ask) = full_and_ask(35684);
     let allowed = Call::command("share.upload", json!({"path":source,"store":"ordinary"}));
     assert!(matches!(s.review(&full, &allowed), Outcome::Allowed));
     s.run_scoped(full.clone(), &allowed).unwrap();
@@ -2386,6 +2497,19 @@ fn permission_policy_assistant_full_access_protects_plugin_files() {
     s.run_permitted(full.clone(), approval.allow(), &protected).unwrap();
     assert_eq!(std::fs::read(dest).unwrap(), b"fixture");
 
+    for (folder, name) in [(&ordinary, "Ordinary"), (&dir, "Protected")] {
+        let path = folder.join("cities.gpkg");
+        s.run("share.exportLayer", &json!({"layer":"Cities","path":path})).unwrap();
+        s.run("gpkg.addLayer", &json!({"path":path,"name":name})).unwrap();
+    }
+    for id in ["gpkg.saveEdits", "gpkg.discardEdits"] {
+        let ordinary = Call::command(id, json!({"layer":"Ordinary"}));
+        assert!(matches!(s.review(&full, &ordinary), Outcome::Allowed), "{id}");
+        let protected = Call::command(id, json!({"layer":"Protected"}));
+        pending(&s, &full, &protected);
+        assert!(s.run_scoped(full.clone(), &protected).is_err(), "{id}");
+    }
+
     let development = source_dir.join("development");
     std::fs::create_dir(&development).unwrap();
     std::fs::write(dir.join("state.json"), json!({"folders":[development]}).to_string()).unwrap();
@@ -2395,7 +2519,10 @@ fn permission_policy_assistant_full_access_protects_plugin_files() {
 
     let path = dir.join("map.geojson");
     let protected_export = Call::command("share.exportLayer", json!({"layer":"Cities","path":path}));
-    pending(&s, &full, &protected_export);
+    let remembered = pending(&s, &ask, &protected_export).remember().unwrap();
+    assert!(pending(&s, &ask, &protected_export).covered_by(&remembered));
+    assert!(!pending(&s, &full, &protected_export).covered_by(&remembered));
+    assert!(s.run_remembered(full.clone(), &remembered, &protected_export).is_err());
     assert!(s.run_scoped(full.clone(), &protected_export).is_err());
 
     #[cfg(unix)]

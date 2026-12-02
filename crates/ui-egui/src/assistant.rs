@@ -304,7 +304,7 @@ pub fn access_explanation(access: AssistantAccess) -> &'static str {
         }
         #[cfg(not(target_arch = "wasm32"))]
         AssistantAccess::Full => tl!(
-            "Files, the internet, SQL, scripts and installed plugins run without asking. It still asks before installing plugins, changing connections, sign-ins, saved credentials or app settings, and replacing the project. It lasts until RustGIS closes."
+            "The assistant can use files, the internet, scripts and installed plugins without asking. It still asks about protected or unidentified file paths, SQL queries, plugin installs, connections, sign-ins, saved credentials, app settings and replacing the project. It lasts until RustGIS closes."
         ),
         #[cfg(target_arch = "wasm32")]
         AssistantAccess::Full => tl!(
