@@ -183,7 +183,8 @@ struct Group {
 }
 
 /// A group listed in [`groups`]: its id, the labels it is listed under ("Mapa / "), and its
-/// ancestors. Only the first [`MAX_LAYERS`] are named.
+/// ancestors. Only the first [`MAX_LAYERS`] are named (a parent's name is read for its
+/// children's, wherever it is).
 type Listed = (ObjectIdentifier, String, Vec<ObjectIdentifier>);
 
 /// The PDF's layers, in the order a reader lists them (the top first), with their names.
@@ -412,8 +413,9 @@ fn layers_limited(name: &str, bytes: PdfData, page: Option<&str>, place: bool, m
     // group's, at most four drawings of the page are held at once.
     let mut under: Option<(Vec<ObjectIdentifier>, Pixmap)> = None;
     let mut on_under: Option<(Vec<ObjectIdentifier>, Pixmap)> = None;
-    // Where a layer shown changes the page, for the check below against the page as it opens.
-    let mut shown: Vec<bool> = Vec::new();
+    // The layer shown on top where one changes the page (its place in `names`, from 1; 0 where
+    // none does), for the check below against the page as it opens.
+    let (mut top, mut names): (Vec<u8>, Vec<&str>) = (Vec::new(), Vec::new());
     // Each layer drawn is counted, for the progress, and Cancel is looked at after each.
     if !picked.is_empty() {
         crate::progress::begin(picked.len());
@@ -439,9 +441,12 @@ fn layers_limited(name: &str, bytes: PdfData, page: Option<&str>, place: bool, m
                 draw_with(&with)?.data_as_u8_slice() != without.data_as_u8_slice()
             });
         if visible && only.is_none() {
+            // Layers come top first, so a pixel keeps the first that changes it.
             let alpha = layer.0.bands.get(3).map(|b| b.data.as_slice()).unwrap_or_default();
-            shown.resize(alpha.len(), false);
-            shown.iter_mut().zip(alpha).for_each(|(s, a)| *s |= *a > 0.0);
+            names.push(&g.name);
+            let n = u8::try_from(names.len()).unwrap_or(u8::MAX);
+            top.resize(alpha.len(), 0);
+            top.iter_mut().zip(alpha).filter(|(t, a)| **t == 0 && **a > 0.0).for_each(|(t, _)| *t = n);
         }
         add(&mut out, &g.name, visible, layer);
         crate::progress::step(1)?;
@@ -456,20 +461,42 @@ fn layers_limited(name: &str, bytes: PdfData, page: Option<&str>, place: bool, m
     if only.is_none() {
         let opened = render(page, scale, TRANSPARENT);
         let (opened, none) = (opened.data_as_u8_slice().as_chunks::<4>().0, none.data_as_u8_slice().as_chunks::<4>().0);
-        let (mut missing, mut hidden) = (false, false);
+        // Pixels in no layer shown, and pixels each layer shows that the page hides.
+        let (mut missing, mut hidden) = (0, vec![0; names.len() + 1]);
         for (i, (o, n)) in opened.iter().zip(none).enumerate() {
-            let layered = shown.get(i).copied().unwrap_or(false);
-            missing |= o != n && !layered;
-            hidden |= o == n && layered;
+            let on_top = usize::from(top.get(i).copied().unwrap_or(0));
+            missing += usize::from(o != n && on_top == 0);
+            if let Some(h) = hidden.get_mut(on_top).filter(|_| o == n && on_top > 0) {
+                *h += 1;
+            }
         }
-        if missing {
-            out.lost.push("part of the page as the PDF opens is in none of its PDF layers (content shown only when several are on)");
+        let share = |n: usize| match 100.0 * n as f64 / opened.len().max(1) as f64 {
+            p if p < 0.1 => "less than 0.1%".to_string(),
+            p => format!("{p:.1}%"),
+        };
+        if missing > 0 {
+            let missing = share(missing);
+            out.lost.push(format!(
+                "{missing} of the page as the PDF opens is in none of its PDF layers shown (such as content shown only when several are on)"
+            ));
         }
-        if hidden {
-            out.lost.push(
-                "a PDF layer shown has content the PDF hides as it opens (in a group that is off, where the layer has content outside it too)",
-            );
+        let showing: Vec<String> =
+            names.iter().zip(hidden.iter().skip(1)).filter(|(_, h)| **h > 0).map(|(n, _)| format!("'{n}'")).collect();
+        let on = share(hidden.iter().sum());
+        let why = "(in a group that is off, where the layer has content outside it too)";
+        if let [one] = showing.as_slice() {
+            out.lost.push(format!("its PDF layer {one} shows content the PDF hides as it opens, on {on} of the page {why}"));
+        } else if showing.len() > 1 {
+            let more = showing.len().saturating_sub(NAMED_PAGES);
+            let tail = if more > 0 { format!(", and {more} more") } else { String::new() };
+            let named = showing.iter().take(NAMED_PAGES).cloned().collect::<Vec<_>>().join(", ");
+            out.lost.push(format!(
+                "{} of its PDF layers show content the PDF hides as it opens: {named}{tail}, on {on} of the page {why}",
+                showing.len()
+            ));
         }
+        // Cancel while the page was drawn again: nothing is given back.
+        crate::progress::check()?;
     }
     if only.is_none_or(str::is_empty) {
         add(&mut out, "", true, rgba(&none, None, OUTSIDE)?);
@@ -1338,20 +1365,24 @@ mod tests {
         objects[2] = objects[2].replace("/c 7 0 R", "/c 7 0 R /m 9 0 R");
         objects.push("<< /Type /OCMD /OCGs [5 0 R 6 0 R] /P /AllOn >>".into());
         let all = read_layers("m", build(&objects).into(), None, true).unwrap();
-        let missing = "part of the page as the PDF opens is in none of its PDF layers (content shown only when several are on)";
-        assert!(all.lost.says(missing), "{:?}", all.lost);
+        // How much of the page, and which layers, are said.
+        let said = |all: &PdfLayers, end: &str| all.lost.texts().find(|t| t.ends_with(end)).map(str::to_string);
+        let missing = " of the page as the PDF opens is in none of its PDF layers shown (such as content shown only when several are on)";
+        let share = said(&all, missing).unwrap_or_else(|| panic!("{:?}", all.lost));
+        assert!(share.starts_with(|c: char| c.is_ascii_digit()) && share.contains("% of"), "{share}");
         // Água's square at 40 points is in Relevo's content, its square at 60 outside: with Relevo
         // off, the PDF shows only the one at 60, but Água's layer, shown, has both.
         let content = "/OC /a BDC 0 1 0 rg 20 0 10 10 re f /OC /b BDC 0 0 1 rg 40 0 10 10 re f EMC EMC \
                        /OC /b BDC 0 0 1 rg 60 0 10 10 re f EMC";
         let all = read_layers("m", layered(content, "<< /Order [5 0 R [6 0 R]] /OFF [5 0 R] >>").into(), None, true).unwrap();
         assert_eq!((all.layers[0].name.as_str(), all.layers[0].visible), ("Relevo / Água", true));
-        let hidden =
-            "a PDF layer shown has content the PDF hides as it opens (in a group that is off, where the layer has content outside it too)";
-        assert!(all.lost.says(hidden) && !all.lost.says(missing), "{:?}", all.lost);
+        let hidden = " of the page (in a group that is off, where the layer has content outside it too)";
+        let layer = said(&all, hidden).unwrap_or_else(|| panic!("{:?}", all.lost));
+        assert!(layer.starts_with("its PDF layer 'Relevo / Água' shows content the PDF hides as it opens, on "), "{layer}");
+        assert!(said(&all, missing).is_none(), "{:?}", all.lost);
         // Layers that stack up to the page as it opens say neither.
         let all = read_layers("m", layered(SQUARES, "<< /Order [5 0 R [6 0 R]] /OFF [5 0 R] >>").into(), None, true).unwrap();
-        assert!(!all.lost.says(hidden) && !all.lost.says(missing), "{:?}", all.lost);
+        assert!(said(&all, hidden).is_none() && said(&all, missing).is_none(), "{:?}", all.lost);
     }
 
     /// Each drawing of a layer rewrites the update at the end of one copy of the file: the file
