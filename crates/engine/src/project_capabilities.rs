@@ -6,6 +6,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::borrow::Cow;
 use std::cell::RefCell;
+use std::collections::HashMap;
 
 use super::{FORMAT, ModelGraph, ModelNodeKind, ModelStep, Project};
 use crate::cmd::exports::Output;
@@ -189,11 +190,26 @@ pub(crate) fn task_capabilities(steps: &[super::TaskStep]) -> Vec<&'static str> 
 /// then a digest of where it came from (its `text` or its base64 `data`, as the step gives it), so one
 /// opened by several steps at the same depth is read once, and what is kept is 64 bytes, never the
 /// decoded text, which can be a gigabyte. The digest is looked up before anything is decoded. It also
-/// counts the bytes read.
-#[derive(Default)]
+/// counts the bytes read, up to a budget.
 struct OpenedReads {
-    read: RefCell<std::collections::HashMap<usize, std::collections::HashMap<String, Vec<&'static str>>>>,
+    read: RefCell<HashMap<usize, HashMap<String, Vec<&'static str>>>>,
     bytes: std::cell::Cell<u64>,
+    /// The most bytes of texts a walk reads. The same on every computer, since what a project
+    /// requires is saved in it: [`BYTES_FLOOR`](crate::project::BYTES_FLOOR), the least a project
+    /// may hold anywhere.
+    budget: u64,
+}
+
+impl Default for OpenedReads {
+    fn default() -> Self {
+        OpenedReads::with_budget(crate::project::BYTES_FLOOR)
+    }
+}
+
+impl OpenedReads {
+    fn with_budget(budget: u64) -> Self {
+        OpenedReads { read: RefCell::default(), bytes: std::cell::Cell::new(0), budget }
+    }
 }
 
 /// How many projects deep a saved step's opened project is read for what it requires.
@@ -205,8 +221,8 @@ const MAX_OPENED_DEPTH: usize = 32;
 /// counts, and so on down the projects its own steps open, `script.run` lines included. Text that
 /// isn't a project requires nothing.
 ///
-/// Two limits keep the walk small: [`MAX_OPENED_DEPTH`] levels, and the bytes a project may hold
-/// ([`crate::project::max_bytes`]) in all the texts read. A `text` that holds a project escapes it,
+/// Two limits keep the walk small: [`MAX_OPENED_DEPTH`] levels, and a budget of bytes
+/// ([`OpenedReads::budget`]) in all the texts read. A `text` that holds a project escapes it,
 /// so only so much nests; a `data` template (base64, a zip) doesn't get longer. Past either limit a
 /// step that opens a text requires every capability a release knows, so an older one refuses it
 /// instead of dropping what it can't see, and the text isn't decoded. This bounds this walk only: the
@@ -244,7 +260,7 @@ fn collect_opened_project(found: &RefCell<Vec<&'static str>>, reads: &OpenedRead
         // Asked before `found` is borrowed: the project's own walk never touches this cell.
         let cached = reads.read.borrow().get(&depth).and_then(|digests| digests.get(&digest)).cloned();
         cached.unwrap_or_else(|| {
-            let budget = crate::project::max_bytes();
+            let budget = reads.budget;
             let spent = reads.bytes.get() >= budget;
             let text = if spent {
                 None
@@ -2278,8 +2294,33 @@ mod tests {
         assert!(at(MAX_OPENED_DEPTH, "layer.remove", &opens).is_empty(), "another command");
     }
 
-    /// A walk reads as many bytes of opened texts as a project may hold ([`crate::project::max_bytes`])
-    /// and no more: past that a step that opens a text requires everything, as at the depth
+    /// What a saved project requires is a function of the project alone: the same on a computer
+    /// with a small memory as on one with a large one, so the bytes a walk may read can't follow
+    /// [`crate::project::max_bytes`].
+    #[test]
+    fn what_a_walk_requires_does_not_follow_the_memory_of_the_computer() {
+        let project = |name: &str| {
+            let mut project = Project::from_json(include_str!("../../../schema/fixtures/layout_extent_indicators.rgis")).unwrap();
+            project.name = name.into();
+            project.saved_text(None).unwrap().0
+        };
+        let (first, second) = (project("first"), project("second"));
+        let step = |text: &String| crate::project::TaskStep {
+            title: "Open".into(),
+            instructions: String::new(),
+            command: "project.openText".into(),
+            params: json!({"text": text}),
+        };
+        let tasks =
+            vec![crate::project::Task { name: "Open".into(), description: String::new(), steps: vec![step(&first), step(&second)] }];
+        let outer = Project { tasks, ..Project::default() };
+        // A computer whose projects may hold hardly more than the first text: both are read all the same.
+        let small = crate::project::with_max_bytes(first.len() as u64 + 10, || outer.required_capabilities());
+        assert_eq!(small, outer.required_capabilities());
+        assert_eq!(small, ["layout-extent-indicators"]);
+    }
+
+    /// A walk reads as many bytes of opened texts as its budget and no more: past that a step that opens a text requires everything, as at the depth
     /// limit, so a chain of templates that each inflate to a gigabyte can't make a save read them all.
     #[test]
     fn a_walk_reads_only_so_many_bytes() {
@@ -2289,8 +2330,8 @@ mod tests {
             project.saved_text(None).unwrap().0
         };
         let (first, second) = (project("first"), project("second"));
-        crate::project::with_max_bytes(first.len() as u64 + 10, || {
-            let (seen, found) = (OpenedReads::default(), RefCell::new(Vec::new()));
+        {
+            let (seen, found) = (OpenedReads::with_budget(first.len() as u64 + 10), RefCell::new(Vec::new()));
             collect_opened_project(&found, &seen, 0, "project.openText", &json!({"text": first}));
             assert_eq!(found.take(), ["layout-extent-indicators"], "within the budget");
             collect_opened_project(&found, &seen, 0, "project.openText", &json!({"text": second}));
@@ -2299,7 +2340,7 @@ mod tests {
             let mut known = crate::project::CAPABILITIES.to_vec();
             known.sort_unstable();
             assert_eq!(all, known, "past it");
-        });
+        }
     }
 
     /// Once the budget of bytes is spent, a `data` template isn't inflated at all: it requires
@@ -2309,8 +2350,8 @@ mod tests {
     fn a_walk_that_has_spent_its_bytes_decodes_no_more() {
         let (first, _) =
             Project::from_json(include_str!("../../../schema/fixtures/layout_extent_indicators.rgis")).unwrap().saved_text(None).unwrap();
-        crate::project::with_max_bytes(first.len() as u64, || {
-            let (seen, found) = (OpenedReads::default(), RefCell::new(Vec::new()));
+        {
+            let (seen, found) = (OpenedReads::with_budget(first.len() as u64), RefCell::new(Vec::new()));
             collect_opened_project(&found, &seen, 0, "project.openText", &json!({"text": first}));
             assert_eq!(found.take(), ["layout-extent-indicators"], "within the budget");
             collect_opened_project(&found, &seen, 0, "project.fromTemplate", &json!({"data": "not base64!"}));
@@ -2319,7 +2360,7 @@ mod tests {
             let mut known = crate::project::CAPABILITIES.to_vec();
             known.sort_unstable();
             assert_eq!(all, known, "the budget is spent before it is decoded");
-        });
+        }
     }
 
     /// What a walk keeps of the texts it has read is a digest of where each came from, never the
