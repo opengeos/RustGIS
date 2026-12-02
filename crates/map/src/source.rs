@@ -1680,6 +1680,14 @@ impl SourceLayer {
         } else {
             return Err("the layer has no source".into());
         };
+        // A Parquet file that lost its geometry column since the layer was saved opens as a
+        // standalone table, whose rows have no place on the map (#3539).
+        let src = src.and_then(|s| match s.info().format {
+            rustgis_data::source::parquet::TABLE_FORMAT => Err(rustgis_data::DataError::Format(
+                "the file has no geometry column any more, so it is a table: add it again with Add Data".into(),
+            )),
+            _ => Ok(s),
+        });
         match src {
             Ok(s) => {
                 self.conversion_info = None;
