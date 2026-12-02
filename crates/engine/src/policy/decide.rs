@@ -1,7 +1,7 @@
 use super::{
     Effect, Effects,
     plan::{Node, Op},
-    scope::{AgentAccess, Kind, Scope},
+    scope::{AgentAccess, AssistantAccess, Kind, Scope},
 };
 use crate::Session;
 use rustgis_plugins::manifest::Permission;
@@ -37,17 +37,21 @@ fn kind(s: &Session, k: &Kind, node: &Node) -> Decision {
                 Deny
             }
         }
-        Kind::Assistant => node
-            .effects
-            .iter()
-            .map(|e| match e {
-                Edits | History => Allow,
-                Files | Network => Remember,
-                Plugin | Automation | Reserved | Replaces => Ask,
-                Unreviewed => Deny,
-            })
-            .max()
-            .unwrap_or(Allow),
+        Kind::Assistant(access) => {
+            let full = *access == AssistantAccess::Full;
+            node.effects
+                .iter()
+                .map(|e| match e {
+                    Edits | History => Allow,
+                    Files | Network | Plugin | Automation if full => Allow,
+                    Reserved if full && full_access_runs(node.id()) => Allow,
+                    Files | Network => Remember,
+                    Plugin | Automation | Reserved | Replaces => Ask,
+                    Unreviewed => Deny,
+                })
+                .max()
+                .unwrap_or(Allow)
+        }
         Kind::Agent { access: AgentAccess::Full, .. } => Allow,
         Kind::Agent { access, users_project, actor } => node
             .effects
@@ -191,6 +195,27 @@ fn refusal(s: &Session, k: &Kind, n: &Node) -> String {
             reason(n.effects)
         ),
     }
+}
+
+/// The `Reserved` commands the assistant's Full access runs without asking: they work with data,
+/// models and plugins already there. Every other one asks: installing, enabling or removing
+/// plugins and the GeoLibre runner, sign-ins, connections and their saved credentials, S3 listings
+/// that use a connection, extensions, the command log and other app settings. A new `Reserved`
+/// command asks until it is listed here.
+fn full_access_runs(id: &str) -> bool {
+    matches!(
+        id,
+        "gpkg.saveEdits"
+            | "pg.saveEdits"
+            | "layer.addDownload"
+            | "model.new"
+            | "model.save"
+            | "project.importGeolibre"
+            | "project.importQgis"
+            | "plugin.list"
+            | "plugin.registry"
+            | "plugin.panel"
+    )
 }
 
 /// Direct database and SQL commands are excluded from plugins even when a plugin holds `files`

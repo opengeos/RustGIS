@@ -1,6 +1,6 @@
 use super::plan::OutputRef;
 use super::{
-    Call, Node, Outcome, Pending, Permit, PluginPin, Remembered, Scope, ToolPin,
+    AssistantAccess, Call, Node, Outcome, Pending, Permit, PluginPin, Remembered, Scope, ToolPin,
     decide::{self, Decision},
     plan::{CallKind, LayerKey, Op, Plan, Target},
     scope::{Continuation, Kind, Narrow},
@@ -383,7 +383,7 @@ impl Session {
     pub(crate) fn policy_allows_reserved(&self) -> bool {
         match &self.scope().kind {
             Kind::User | Kind::Agent { access: super::AgentAccess::Full, .. } => true,
-            Kind::Assistant => self.policy.nodes.last().is_some_and(|n| n.effects.contains(super::Effect::Reserved)),
+            Kind::Assistant(_) => self.policy.nodes.last().is_some_and(|n| n.effects.contains(super::Effect::Reserved)),
             Kind::Peer | Kind::Agent { .. } | Kind::Item { .. } | Kind::Plugin { .. } => false,
         }
     }
@@ -440,7 +440,15 @@ impl Session {
         let result = (|| {
             let node = self.call_node(scope, call)?;
             if node.decision(self, scope)? == Decision::Allow {
-                return Ok(Outcome::Allowed);
+                // A script, task, notebook or model that runs as a whole may hold a step that still
+                // asks: planned to find it, so it's shown now rather than refused partway. One too
+                // large to plan runs, and each of its steps is checked as it comes.
+                let step_asks = matches!(scope.kind, Kind::Assistant(_))
+                    && node.effects.contains(super::Effect::Automation)
+                    && self.plan(scope, call).and_then(|p| p.decision(self, scope)).is_ok_and(|d| d != Decision::Allow);
+                if !step_asks {
+                    return Ok(Outcome::Allowed);
+                }
             }
             let plan = self.plan(scope, call)?;
             let decision = plan.decision(self, scope)?;
@@ -461,7 +469,8 @@ impl Session {
                     }
                 ));
             }
-            let review = plan.review(decision == Decision::Remember)?;
+            let full_access = matches!(scope.kind, Kind::Assistant(AssistantAccess::Full));
+            let review = plan.review(decision == Decision::Remember, full_access)?;
             Ok(Outcome::NeedsApproval(Pending { plan: Arc::new(plan), review: Box::new(review), request: call.request.clone() }))
         })();
         result.unwrap_or_else(Outcome::Refused)

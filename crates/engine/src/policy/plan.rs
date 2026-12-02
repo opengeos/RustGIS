@@ -1331,8 +1331,9 @@ impl Plan {
     pub(super) fn decision(&self, s: &Session, scope: &Scope) -> Result<Decision, String> {
         self.root.decision(s, scope)
     }
-    /// Produces a bounded sanitized display copy; raw equality data remains private.
-    pub(super) fn review(&self, remember: bool) -> Result<Review, String> {
+    /// Produces a bounded sanitized display copy; raw equality data remains private. At the
+    /// assistant's full access (`full_access`) the reason is one of the few that still ask there.
+    pub(super) fn review(&self, remember: bool, full_access: bool) -> Result<Review, String> {
         /// Refuses parameters too large to present before constructing an approval card.
         fn raw_size(n: &Node) -> usize {
             n.params.to_string().len().saturating_add(n.children.iter().map(raw_size).sum::<usize>())
@@ -1405,7 +1406,13 @@ impl Plan {
         fn all_effects(n: &Node) -> Effects {
             n.children.iter().fold(n.effects, |e, c| e.union(all_effects(c)))
         }
-        let explanation = self.root.explanation(all_effects(&self.root));
+        let all = all_effects(&self.root);
+        // Files, the internet, scripts and plugins don't ask at full access, so they aren't why.
+        let explanation = match full_access {
+            true if all.contains(Effect::Replaces) => (decide::reason(Effects::NONE.with(Effect::Replaces)), vec![]),
+            true => ("it changes plugins, connections, sign-ins, saved credentials or app settings", vec![]),
+            false => self.root.explanation(all),
+        };
         let mut why = explanation.0.to_string();
         for (key, value) in &explanation.1 {
             why = why.replace(&format!("{{{key}}}"), value);

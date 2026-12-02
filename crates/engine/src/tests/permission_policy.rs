@@ -1,7 +1,7 @@
 //! Public dispatch, frozen consent and owned late work share the engine's permission outcome.
 #![expect(clippy::disallowed_methods, reason = "a thread the system refuses fails the test, as it should")]
 use super::*;
-use crate::policy::{Call, Effects, Outcome, Pending, Revocation, Scope};
+use crate::policy::{AssistantAccess, Call, Effects, Outcome, Pending, Revocation, Scope};
 use std::sync::{
     Arc,
     atomic::{AtomicBool, Ordering},
@@ -2203,4 +2203,146 @@ fn permission_policy_a_called_script_gives_the_project_its_system() {
     assert_eq!(s.project.coordinate_system, Some(rustgis_data::raster::Crs::Epsg(2056)));
     assert_eq!(s.map().projection.code(), "EPSG:2056");
     std::fs::remove_dir_all(&dir).ok();
+}
+
+/// The assistant at full access, and at the default.
+fn full_and_ask(id: u64) -> (Scope, Scope) {
+    let (ask, _) = assistant(id);
+    (ask.clone().with_access(AssistantAccess::Full), ask)
+}
+
+/// Full access runs files, the internet, SQL, scripts, tasks and installed plugins without a
+/// review; the default still asks for each, and remembers only files and the internet.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn permission_policy_assistant_full_access_runs_what_ask_waits_for() {
+    if isolate_process_test("tests::permission_policy::permission_policy_assistant_full_access_runs_what_ask_waits_for") {
+        return;
+    }
+    let path = std::env::temp_dir().join(format!("rustgis-engine-full-access-{}.geojson", std::process::id()));
+    let _ = std::fs::remove_file(&path);
+    let path = path.to_string_lossy().into_owned();
+    let mut s = world();
+    s.leave_downloads = true;
+    plugin("policy-full-plugin", &["edit"]);
+    let step = json!({"title":"Export","command":"share.exportLayer","params":{"layer":"Cities","path":path}});
+    s.run("task.new", &json!({"name":"Export cities","steps":[step]})).unwrap();
+    let (full, ask) = full_and_ask(35681);
+    let calls = [
+        (Call::command("share.exportLayer", json!({"layer":"Cities","path":path})), true),
+        (Call::command("map.addTiles", json!({"url":"https://example.com/{z}/{x}/{y}.png"})), true),
+        (Call::command("sql.query", json!({"sql":"SELECT 1"})), true),
+        (Call::command("script.run", json!({"script":"select.clear"})), false),
+        (Call::command("task.run", json!({"task":"Export cities"})), false),
+        (Call::command("plugin:policy-full-plugin/h", Value::Null), false),
+        (Call::tool("plugin:policy-full-plugin/x", json!({"input":"Cities"})), false),
+    ];
+    for (call, remembered) in &calls {
+        let asked = pending(&s, &ask, call);
+        assert_eq!(asked.review().remember, *remembered, "{}", asked.review().what);
+        assert!(matches!(s.review(&full, call), Outcome::Allowed), "{}", asked.review().what);
+    }
+    s.run_scoped(full.clone(), &calls[0].0).unwrap();
+    assert!(std::fs::metadata(&path).unwrap().len() > 0);
+    std::fs::remove_file(&path).unwrap();
+    s.run_scoped(full.clone(), &calls[4].0).unwrap();
+    assert!(std::fs::metadata(&path).unwrap().len() > 0, "a task of the user's own runs through");
+    // A task from a file keeps to project edits at any level.
+    s.run("task.new", &json!({"name":"From a file","imported":true,"steps":[step]})).unwrap();
+    std::fs::remove_file(&path).unwrap();
+    assert!(s.run_scoped(full.clone(), &Call::command("task.run", json!({"task":"From a file"}))).is_err());
+    assert!(!std::path::Path::new(&path).exists());
+    // Another caller's scope isn't widened by it.
+    let refused = Scope::agent(crate::policy::AgentAccess::Refuse, false, "not-the-assistant", None, Arc::new(Live(AtomicBool::new(true))));
+    for other in [refused.with_access(AssistantAccess::Full), Scope::peer().with_access(AssistantAccess::Full)] {
+        assert!(matches!(s.review(&other, &calls[0].0), Outcome::Refused(_)));
+    }
+    rustgis_plugins::unload("policy-full-plugin");
+}
+
+/// What full access still asks about, never remembered: installs, sign-ins and saved credentials,
+/// app settings and replacing the project, also as a line of a script or a step of a task.
+#[test]
+fn permission_policy_assistant_full_access_still_asks() {
+    let mut s = world();
+    let (full, _) = full_and_ask(35682);
+    let calls = [
+        ("plugin.install", json!({"path":"plugin.zip"})),
+        ("plugin.installFromRegistry", json!({"id":"somebody/plugin"})),
+        ("plugin.enable", json!({"id":"somebody/plugin"})),
+        ("plugin.uninstall", json!({"id":"somebody/plugin"})),
+        ("plugin.prepare", json!({"id":"somebody/plugin"})),
+        ("gp.installGeolibre", Value::Null),
+        ("gp.setGeolibre", json!({"path":"geolibre"})),
+        ("connection.new", json!({"kind":"wms","address":"https://example.com/wms"})),
+        ("connection.login", json!({"id":"office","password":"hunter2"})),
+        ("connection.forgetPassword", json!({"id":"office"})),
+        ("arcgis.signOut", Value::Null),
+        ("earthdata.login", json!({"token":"abc","remember":true})),
+        ("copernicus.logout", Value::Null),
+        ("s3.connect", json!({"name":"mine"})),
+        ("s3.list", json!({"connection":"mine","bucket":"data"})),
+        ("pg.connect", json!({"database":"host=localhost dbname=gis"})),
+        ("extension.disable", json!({"id":"assistant"})),
+        ("project.logCommands", json!({"on":false})),
+        ("project.new", Value::Null),
+        ("project.open", json!({"path":"other.rgis"})),
+    ];
+    let steps = s.undo_depth();
+    for (id, params) in calls {
+        let direct = Call::command(id, params.clone());
+        let line = if params.is_null() { id.to_string() } else { format!("{id} {params}") };
+        let in_script = Call::command("script.run", json!({ "script": line }));
+        for call in [direct, Call::script(&line), in_script] {
+            let asked = pending(&s, &full, &call);
+            assert!(!asked.review().remember, "{id}");
+            let why = if id.starts_with("project.new") || id == "project.open" { "replaces the open project" } else { "sign-ins" };
+            assert!(asked.review().why.contains(why), "{id}: {}", asked.review().why);
+            assert!(s.run_scoped(full.clone(), &call).is_err(), "{id} ran without its approval");
+        }
+    }
+    s.run("task.new", &json!({"name":"Sign out","steps":[{"title":"Out","command":"arcgis.signOut","params":{}}]})).unwrap();
+    pending(&s, &full, &Call::command("task.run", json!({"task":"Sign out"})));
+    assert_eq!(s.undo_depth(), steps + 1, "only the task's own creation");
+}
+
+/// Every `Reserved` command asks under full access unless it is one of these, so a new one asks
+/// until someone decides otherwise. External runners nobody reviewed stay refused.
+#[test]
+fn permission_policy_assistant_full_access_reserved_commands() {
+    let mut s = world();
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        s.leave_downloads = true;
+    }
+    let (full, ask) = full_and_ask(35683);
+    let mut runs = Vec::new();
+    for spec in crate::cmd::all() {
+        if !spec.effects.contains(crate::policy::Effect::Reserved) {
+            continue;
+        }
+        let call = Call::command(spec.id, Value::Null);
+        assert!(!matches!(s.review(&ask, &call), Outcome::Allowed), "{}", spec.id);
+        if matches!(s.review(&full, &call), Outcome::Allowed) {
+            runs.push(spec.id);
+        }
+    }
+    runs.sort_unstable();
+    assert_eq!(
+        runs,
+        [
+            "gpkg.saveEdits",
+            "layer.addDownload",
+            "model.new",
+            "model.save",
+            "pg.saveEdits",
+            "plugin.list",
+            "plugin.panel",
+            "plugin.registry",
+            "project.importGeolibre",
+            "project.importQgis",
+        ]
+    );
+    s.registry.commands.push(crate::CommandSpec::new("test.unreviewed", "Unreviewed", "Test", |_, _| Ok(Value::Null)));
+    assert!(matches!(s.review(&full, &Call::command("test.unreviewed", Value::Null)), Outcome::Refused(_)));
 }

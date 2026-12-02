@@ -8,7 +8,7 @@
 //! until a provider is set up (a row in More sets one up), nor at all with the extension off.
 
 use egui::{Align, Layout, RichText, Sense, Stroke, Ui, Vec2};
-use rustgis_ui_egui::rustgis_assistant::{Asking, Entry, PRESETS, provider};
+use rustgis_ui_egui::rustgis_assistant::{Asking, AssistantAccess, Entry, PRESETS, provider};
 use rustgis_ui_egui::rustgis_engine::platform::{TextEntry, TextKind, Typed};
 use rustgis_ui_egui::theme::Tokens;
 use rustgis_ui_egui::{RustGisApp, assistant, i18n, tl, tl_raw};
@@ -238,7 +238,11 @@ pub(crate) fn strip(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
                 assistant::stop(app);
             }
             let (rect, response) = ui.allocate_exact_size(Vec2::new(ui.available_width(), TARGET), Sense::click());
-            let mut job = egui::text::LayoutJob::simple_singleline(doing(app), egui::FontId::proportional(14.0), t.text);
+            let (doing, ink) = match assistant::access(app) {
+                AssistantAccess::Full => (i18n::fmt("Full access · {step}", &[("step", &doing(app))]), t.red),
+                AssistantAccess::Ask => (doing(app), t.text),
+            };
+            let mut job = egui::text::LayoutJob::simple_singleline(doing, egui::FontId::proportional(14.0), ink);
             job.wrap = egui::text::TextWrapping::truncate_at_width(rect.width().max(0.0));
             let galley = ui.painter().layout_job(job);
             ui.painter().galley(egui::pos2(rect.min.x, rect.center().y - galley.size().y / 2.0), galley, t.text);
@@ -289,6 +293,10 @@ pub(crate) fn show(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
     }
     let settings = state.settings;
     heading(app, ui, t, &mut state, set_up, settings);
+    // In sight over the conversation, an approval and the settings alike.
+    if set_up != Setup::Off && assistant::access(app) == AssistantAccess::Full {
+        full_access(app, ui, t);
+    }
     match set_up {
         Setup::Off => {}
         Setup::Reading => {
@@ -335,6 +343,40 @@ fn heading(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens, state: &mut Chat, set_
     }
 }
 
+/// While the assistant has full access: saying so, with the way back.
+fn full_access(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
+    ui.horizontal(|ui| {
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            if action(ui, t, tl!("Back to Ask"), 120.0, false, true) {
+                assistant::set_access(app, AssistantAccess::Ask);
+            }
+            ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                let said = RichText::new(tl!("Full access: the assistant acts without asking.")).size(13.0).color(t.red);
+                ui.add(egui::Label::new(said).wrap());
+            });
+        });
+    });
+}
+
+/// What the assistant runs without asking, as two chips over the message box.
+fn access_chips(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
+    let held = assistant::access(app);
+    let choices = assistant::access_choices();
+    ui.horizontal(|ui| {
+        let gaps = ui.spacing().item_spacing.x * (choices.len() - 1) as f32;
+        let width = (ui.available_width() - gaps) / choices.len() as f32;
+        for (level, name) in choices {
+            let on = held == level;
+            let text = RichText::new(name).size(13.0).color(if on { t.accent_text } else { t.text });
+            // Wrapped in its share of the row, so a long name never pushes the sheet wider.
+            let chip = egui::Button::new(text).fill(if on { t.checked } else { t.input }).wrap();
+            if ui.add_sized(Vec2::new(width, TARGET), chip).clicked() && !on {
+                assistant::set_access(app, level);
+            }
+        }
+    });
+}
+
 /// The conversation, with the approval waiting or the typing bar under it.
 fn conversation(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens, state: &mut Chat) {
     let approval = assistant::pending(app);
@@ -351,11 +393,13 @@ fn conversation(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens, state: &mut Chat)
         ui.ctx().request_repaint();
     }
     // The foot first, so the messages take what is left above it.
-    egui::Panel::bottom("touch_assistant_foot").frame(egui::Frame::NONE.inner_margin(egui::Margin::symmetric(0, 4))).show(ui, |ui| {
-        match &approval {
-            Some(approval) => card(app, ui, t, state, approval, room),
-            None => typing(app, ui, t, state),
-        }
+    // Its first frame is already as tall as the typing bar with the access chips over it, so
+    // Send is in sight at once.
+    let typing_height = 2.0 * TARGET + ui.spacing().item_spacing.y + 8.0;
+    let foot = egui::Panel::bottom("touch_assistant_foot").frame(egui::Frame::NONE.inner_margin(egui::Margin::symmetric(0, 4)));
+    foot.default_size(typing_height).show(ui, |ui| match &approval {
+        Some(approval) => card(app, ui, t, state, approval, room),
+        None => typing(app, ui, t, state),
     });
     egui::ScrollArea::vertical().id_salt("touch_assistant_messages").auto_shrink([false, false]).stick_to_bottom(true).show(ui, |ui| {
         ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Wrap);
@@ -539,6 +583,7 @@ fn typing(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens, state: &mut Chat) {
     if app.assistant.sending_when_ready() {
         ui.label(RichText::new(tl!("It is sent once the key and any picture are read.")).size(13.0).color(t.text_dim));
     }
+    access_chips(app, ui, t);
     let id = egui::Id::unique("touch_assistant_input");
     let mut send = false;
     ui.horizontal(|ui| {
@@ -1460,5 +1505,42 @@ mod tests {
         held.touch(&[full, full + Vec2::new(0.0, 60.0), full + Vec2::new(0.0, 120.0)]);
         held.frame(Vec::new());
         assert_eq!((sheet(&held.ctx), height(&held.ctx)), (Sheet::Assistant, Height::Half));
+    }
+
+    /// The phone's choice of access: two chips over the message box, and while it is full a line
+    /// under the heading with the way back. An export that would ask runs at full access.
+    #[test]
+    fn full_access_is_chosen_in_the_sheet_said_and_left_there() {
+        let mut held = Held::new();
+        provider(&mut held, "custom", "test");
+        let path = std::env::temp_dir().join(format!("rustgis-touch-full-access-{}.png", std::process::id()));
+        let export = command("c0", "share.exportMap", json!({"path": path}));
+        answering(&mut held, vec![export, say("Exported.")]);
+        raise(&held.ctx, Height::Full);
+        held.frame(Vec::new());
+        const SAID: &str = "Full access: the assistant acts without asking.";
+        assert_eq!(assistant::access(&held.app), AssistantAccess::Ask);
+        assert!(held.find(SAID).is_none() && held.find("Back to Ask").is_none());
+        let chip = held.find("Full access, for this session").expect("the chip");
+        let send = held.find("Send").expect("Send");
+        assert!(chip.max.x <= held.screen.x && send.max.x <= held.screen.x, "the chips fit: {chip:?}, {send:?}");
+        let full = chip.center();
+        held.touch(&[full]);
+        held.frame(Vec::new());
+        assert_eq!(assistant::access(&held.app), AssistantAccess::Full);
+        assert!(held.find(SAID).is_some());
+        held.app.assistant.input = "Export the map".into();
+        let send = held.find("Send").unwrap().center();
+        held.touch(&[send]);
+        held.frame(Vec::new());
+        assert!(assistant::pending(&held.app).is_none(), "nothing asks");
+        assert!(held.find("Exported.").is_some());
+        assert!(path.is_file());
+        std::fs::remove_file(&path).unwrap();
+        let back = held.find("Back to Ask").expect("the way back").center();
+        held.touch(&[back]);
+        held.frame(Vec::new());
+        assert_eq!(assistant::access(&held.app), AssistantAccess::Ask);
+        assert!(held.find(SAID).is_none());
     }
 }

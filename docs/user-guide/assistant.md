@@ -18,7 +18,8 @@ Each step it takes shows in the conversation (click one to see its parameters an
 It can run several commands in one step, which one Ctrl+Z takes back together. Project edits use
 the usual undo history, so Ctrl+Z takes them back; undo does not remove exported files or reverse
 actions outside the project. Check the tool results and map rather than relying only on the
-model's reply. Commands that would read or write files, connect to
+model's reply. At **Ask** access (the default, see [below](#access)), commands that would read or
+write files, connect to
 an address on the internet, run a plugin, script, task or model, or replace the project wait
 for you: **Allow** or **Decline**. SQL queries also ask, because SQL can access files and the
 network. **Don't ask again for exactly this action** remembers the exact command and all
@@ -47,6 +48,33 @@ controls.
 From the command line, `rustgis-cli ask` sends one request (see
 [Command Line](../cli.md#asking-the-ai-assistant)).
 
+## Access
+
+**Access**, above the message box, says what the assistant runs without asking.
+
+| Level | Runs without asking | Still asks |
+| --- | --- | --- |
+| **Ask** | Project edits | Files, the internet, SQL, scripts, tasks, notebooks, models, plugins and replacing the project |
+| **Full access, for this session** | Also files, the internet, SQL, scripts, tasks, notebooks, models and installed plugins, and saving edits to a GeoPackage or PostGIS | Installing, enabling or removing plugins and the GeoLibre tools; connections, sign-ins and saved credentials; listing S3 buckets with a connection; extensions, the session log and other app settings; replacing the project |
+
+Full access is never saved: RustGIS always starts at **Ask**, and turning the assistant off also
+returns to it. While it is on, a warning above the message box and **Assistant: full access** in
+the status bar say so; **Back to Ask**, or a click on the status bar, ends it, from the
+assistant's next action on. Subagents work at the same level.
+
+With full access nothing waits for you, so a layer or web page written to mislead the model can
+have it overwrite files you can write to or send data out. Use it with data and models you trust,
+and check what the conversation says it ran. What no level allows stays refused: external runners
+RustGIS hasn't reviewed, and anything but project edits from a task, notebook or model that came
+from a file or was made by an assistant, agent or plugin.
+
+In the browser there are no files on disk to read or write: exports download, and full access
+lasts until you close or reload the page.
+
+The choice covers only the assistant built into RustGIS. [Connected agents](../mcp.md) keep their
+own settings, and so do [agents on this computer](#agents-on-this-computer) that the assistant
+hands tasks to; handing one a task still asks unless you turned that off for them.
+
 ## On a phone
 
 In the [touch interface](field-work.md#the-touch-interface) nothing of the assistant shows until
@@ -57,7 +85,8 @@ dictation), then **Send**. The sheet stands half up, to see the map with the con
 for reading and typing: the arrow beside its **×** switches, and a swipe up or down on its heading
 moves it a step. Lowered while the assistant works, a strip over the bar says what it is doing and
 has **Stop**; tap its words to raise the sheet again. Approvals are a card with **Allow** and
-**Decline**. The gear in the sheet's heading opens the settings again. Signing in with ChatGPT is
+**Decline**. [Access](#access) is the two buttons over the message box; with full access, the
+sheet says so under its heading, with **Back to Ask**. The gear in the sheet's heading opens the settings again. Signing in with ChatGPT is
 set up in the desktop interface.
 
 ## Turning the assistant off
@@ -378,8 +407,8 @@ rename phase can leave earlier skills installed; the error names those completed
 For a self-contained task, the assistant can use `delegate` to start a fresh conversation
 with the same provider and model, acting on the same project. The subagent receives the task,
 not the whole conversation, and returns a short report. Its tool calls appear in the main
-transcript, and file, network and other gated actions still need approval. It inherits the
-conversation's exact-command approvals. This works without installing a local coding agent;
+transcript, and what the [access level](#access) asks about still needs approval. It inherits the
+level and the conversation's exact-command approvals. This works without installing a local coding agent;
 it is distinct from the background threads below.
 
 ## Agents on this computer
