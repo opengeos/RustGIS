@@ -258,6 +258,11 @@ pub(crate) fn save_pref(app: &RustGisApp, key: &str, value: &str) {
     }
 }
 
+/// The preference that keeps when a provider's runs pause.
+fn pause_pref(provider: &str) -> String {
+    format!("assistant_pause_{provider}")
+}
+
 /// A provider's settings: its defaults and the environment, then what the user saved.
 fn load_config(app: &mut RustGisApp, provider: &str, ctx: &egui::Context) -> Config {
     let mut c = Config::from_env(provider);
@@ -269,6 +274,9 @@ fn load_config(app: &mut RustGisApp, provider: &str, ctx: &egui::Context) -> Con
     }
     if provider == "openrouter" {
         c.openrouter_private = pref(app, provider::OPENROUTER_PRIVATE_PREF).as_deref() != Some("off");
+    }
+    if let Some(pause) = pref(app, &pause_pref(provider)) {
+        c.pause = provider::Pause::from_pref(Some(&pause));
     }
     if !c.login() {
         let legacy = pref(app, &format!("assistant_key_{provider}"));
@@ -509,6 +517,10 @@ pub(crate) fn save_config(app: &mut RustGisApp, c: &Config, ctx: &egui::Context)
     save_pref(app, &provider::url_pref(&c.provider), c.base_url.trim());
     if c.provider == "openrouter" {
         save_pref(app, provider::OPENROUTER_PRIVATE_PREF, provider::remember_key_value(c.openrouter_private));
+    }
+    // The environment's choice stays there, unless another was made here.
+    if c.pause != Config::from_env(&c.provider).pause || pref(app, &pause_pref(&c.provider)).is_some() {
+        save_pref(app, &pause_pref(&c.provider), &c.pause.to_pref());
     }
     // A key from the environment stays there; a sign-in's tokens live in their own file.
     let from_env = Config::from_env(&c.provider).key;
@@ -1119,6 +1131,35 @@ pub fn stop(app: &mut RustGisApp) {
     }
     drop_request(&mut app.assistant);
     app.assistant.hold();
+}
+
+/// Whether the run paused and [`resume`] goes on with it.
+pub fn can_continue(app: &RustGisApp) -> bool {
+    app.assistant.agent.as_ref().is_some_and(Agent::can_continue) && !key_loading(app)
+}
+
+/// Goes on with a paused run. With `never`, the provider's runs no longer pause by their steps,
+/// which is remembered. A message being written stays in the box.
+pub fn resume(app: &mut RustGisApp, never: bool, ctx: &egui::Context) {
+    if !can_continue(app) {
+        return;
+    }
+    if never && let Some(agent) = app.assistant.agent.as_mut() {
+        agent.config.pause = provider::Pause::Never;
+        let name = pause_pref(&agent.config.provider);
+        save_pref(app, &name, &provider::Pause::Never.to_pref());
+    }
+    if let Some(step) = with_agent(app, |a, s| a.resume(s)) {
+        follow(app, step, ctx);
+    }
+}
+
+/// The steps after which the provider's runs pause, as a settings form changes it; `None` for
+/// never.
+pub fn pause_choice(cfg: &mut Config, after: Option<u32>) {
+    if cfg.pause_after() != after {
+        cfg.pause = after.map_or(provider::Pause::Never, provider::Pause::After);
+    }
 }
 
 /// Puts a message that isn't being sent into the input box: as the draft when the box is empty

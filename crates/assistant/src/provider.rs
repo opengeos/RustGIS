@@ -236,6 +236,46 @@ pub struct Config {
     pub openrouter_private: bool,
     /// Requested tool output token estimate (default 10,000); the 24,000-token hard limit still applies.
     pub tool_output_token_limit: usize,
+    /// When a run pauses to ask whether to go on ([`Config::pause_after`]).
+    pub pause: Pause,
+}
+
+/// The steps (replies that call tools) after which a run pauses when each request is billed.
+pub const METERED_STEPS: u32 = 50;
+
+/// The most steps a pause may be set to.
+pub const MAX_PAUSE: u32 = 10_000;
+
+/// When a run pauses to ask whether to go on.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Pause {
+    /// After [`METERED_STEPS`] where requests are billed, never on a plan or a local model.
+    #[default]
+    ByBilling,
+    Never,
+    /// After this many steps.
+    After(u32),
+}
+
+impl Pause {
+    /// The choice as the preferences keep it, and as `RUSTGIS_ASSISTANT_PAUSE_AFTER` gives it: a
+    /// number of steps or `off`. Anything else is the default.
+    pub fn from_pref(text: Option<&str>) -> Pause {
+        match text.map(str::trim) {
+            Some("off") => Pause::Never,
+            Some(n) => n.parse().ok().filter(|n| (1..=MAX_PAUSE).contains(n)).map_or(Pause::ByBilling, Pause::After),
+            None => Pause::ByBilling,
+        }
+    }
+
+    /// The choice in the form the preferences keep.
+    pub fn to_pref(self) -> String {
+        match self {
+            Pause::ByBilling => String::new(),
+            Pause::Never => "off".into(),
+            Pause::After(n) => n.to_string(),
+        }
+    }
 }
 
 impl std::fmt::Debug for Config {
@@ -271,6 +311,22 @@ impl Config {
                 .and_then(|s| s.parse().ok())
                 .filter(|n| *n > 0)
                 .unwrap_or(crate::tools::DEFAULT_OUTPUT_TOKENS),
+            pause: Pause::from_pref(env("RUSTGIS_ASSISTANT_PAUSE_AFTER").as_deref()),
+        }
+    }
+
+    /// Whether each request is billed: not those on a ChatGPT plan, nor to a server on this
+    /// computer or its network.
+    pub fn metered(&self) -> bool {
+        !self.login() && !local_url(&self.base_url)
+    }
+
+    /// The steps after which a run pauses to ask whether to go on; `None` for never.
+    pub fn pause_after(&self) -> Option<u32> {
+        match self.pause {
+            Pause::ByBilling => self.metered().then_some(METERED_STEPS),
+            Pause::Never => None,
+            Pause::After(n) => Some(n.max(1)),
         }
     }
 
@@ -589,9 +645,18 @@ pub fn allowed_url(url: &str) -> bool {
     if authority.is_empty() || authority.contains('@') {
         return false;
     }
-    if https {
-        return true;
-    }
+    https || local_authority(authority)
+}
+
+/// Whether `url` is a server on this computer or the local network.
+fn local_url(url: &str) -> bool {
+    let url = url.trim();
+    let rest = url.strip_prefix("https://").or_else(|| url.strip_prefix("http://"));
+    rest.and_then(|r| r.split(['/', '?', '#']).next()).is_some_and(|a| !a.contains('@') && local_authority(a))
+}
+
+/// Whether an address's host (and port) is this computer or the local network.
+fn local_authority(authority: &str) -> bool {
     let host = if let Some(v6) = authority.strip_prefix('[') {
         v6.split(']').next().unwrap_or("")
     } else {
@@ -771,7 +836,8 @@ pub const NOTE_TEMPLATES: &[&str] = &[
     "Pictures you attached don't go to {agent}: it gets the task's text only.",
     "{name}: the picture can't be encoded ({why})",
     "{name}: the picture is too heavy to send, even drawn small",
-    "Stopped after {steps} steps; say \"continue\" to go on.",
+    "Paused after {steps} steps.",
+    "Paused: the same action failed {n} times ({action}).",
     "Stopped.",
 ];
 

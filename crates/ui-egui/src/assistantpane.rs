@@ -244,6 +244,7 @@ fn provider_settings(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens, cfg: &mut Co
         }
         ui.end_row();
     });
+    pause_row(ui, cfg);
     let preset = provider::preset(&cfg.provider);
     if cfg.provider == "openrouter" {
         ui.checkbox(&mut cfg.openrouter_private, tl!("Private routing"))
@@ -278,6 +279,42 @@ fn provider_settings(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens, cfg: &mut Co
     if let Some(e) = &app.assistant.login_error {
         show_error(ui, e, t);
     }
+}
+
+/// After how many steps a run pauses, if it does.
+fn pause_row(ui: &mut Ui, cfg: &mut Config) {
+    ui.horizontal_wrapped(|ui| {
+        let after = cfg.pause_after();
+        let mut on = after.is_some();
+        let hint = tl!(
+            "A step is one reply of the model's that uses tools. By default, runs pause only where the provider bills each request, not on a ChatGPT plan or a model on this computer or its network."
+        );
+        let mut steps = after.unwrap_or(provider::METERED_STEPS);
+        let label = ui.checkbox(&mut on, tl!("Pause long runs, after this many steps:")).on_hover_text(hint);
+        ui.add_enabled(on, egui::DragValue::new(&mut steps).range(1..=provider::MAX_PAUSE)).labelled_by(label.id);
+        assistant::pause_choice(cfg, on.then_some(steps));
+    });
+}
+
+/// The way on from a paused run.
+fn paused(app: &mut RustGisApp, ui: &mut Ui, ctx: &egui::Context) {
+    if !assistant::can_continue(app) {
+        return;
+    }
+    let limited = app.assistant.config().is_some_and(|c| c.pause_after().is_some());
+    ui.horizontal_wrapped(|ui| {
+        if crate::widgets::primary_button(ui, tl!("Continue"), true, vec2(84.0, 26.0)).clicked() {
+            assistant::resume(app, false, ctx);
+        }
+        if limited
+            && ui
+                .button(tl!("Continue and don't pause again"))
+                .on_hover_text(tl!("Runs with this provider no longer pause by their steps. The settings turn it back on."))
+                .clicked()
+        {
+            assistant::resume(app, true, ctx);
+        }
+    });
 }
 
 /// Where the ChatGPT sign-in is kept, as truthfully as is known.
@@ -829,6 +866,7 @@ fn transcript(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens, ctx: &egui::Context
             }
         }
     }
+    paused(app, ui, ctx);
     if app.assistant.waiting() {
         // The reply so far, as it streams in.
         if let Some(text) = app.assistant.preview() {
@@ -1771,6 +1809,7 @@ pub(crate) mod tests {
                 reasoning: None,
                 openrouter_private: true,
                 tool_output_token_limit: rustgis_assistant::tools::DEFAULT_OUTPUT_TOKENS,
+                pause: rustgis_assistant::provider::Pause::ByBilling,
             };
             let mut agent = Agent::new(config, &app.session);
             assert!(matches!(agent.ask("Review only", &app.session), Step::Send(_)));
@@ -2255,6 +2294,7 @@ pub(crate) mod tests {
             reasoning: None,
             openrouter_private: true,
             tool_output_token_limit: rustgis_assistant::tools::DEFAULT_OUTPUT_TOKENS,
+            pause: rustgis_assistant::provider::Pause::ByBilling,
         };
         app.assistant.agent = Some(Agent::new(cfg.clone(), &app.session));
         let c = chatgpt::Credentials { access_token: "synthetic-chatgpt-token".into(), ..Default::default() };
@@ -2277,6 +2317,7 @@ pub(crate) mod tests {
             reasoning: None,
             openrouter_private: true,
             tool_output_token_limit: rustgis_assistant::tools::DEFAULT_OUTPUT_TOKENS,
+            pause: rustgis_assistant::provider::Pause::ByBilling,
         };
         let mut agent = Agent::new(cfg.clone(), &app.session);
         assert!(matches!(agent.ask("hello", &app.session), Step::Send(_)));

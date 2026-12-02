@@ -140,6 +140,18 @@ field changes the endpoint for providers other than ChatGPT; use the OpenAI-comp
 path (usually `/v1`) for local servers. Models that call tools well give the best results;
 small local models may stop early or skip steps.
 
+### Long runs
+
+A step is one reply of the model's that uses tools. Where the provider bills each request, a run
+pauses after 50 steps, with **Continue** and **Continue and don't pause again**. On a ChatGPT plan,
+or with a model on this computer or its network, it goes on until it finishes or you press
+**Stop**. **Pause long runs** in the settings changes this for each provider. A subagent's steps
+count as the assistant's. Any run also pauses when the same action fails three times without
+working in between.
+
+On the command line, a run that pauses ends there. `RUSTGIS_ASSISTANT_PAUSE_AFTER` sets the number
+of steps (1 to 10,000), or `off`, for every provider; in the app, a choice in the settings wins.
+
 ### OpenRouter private routing
 
 **Private routing** is on by default for OpenRouter. Every chat request, including summaries
