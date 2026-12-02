@@ -245,6 +245,7 @@ fn rebuild(r: &Raster, transform: GeoTransform, crs: Crs, bands: Vec<Vec<f32>>) 
         o.wavelength = i.wavelength;
     }
     out.white_is_zero = r.white_is_zero;
+    out.sample_bits = r.sample_bits;
     Ok(out)
 }
 
@@ -2019,6 +2020,7 @@ fn resample_whole(r: &super::workflows::Input, factor: u32, out: String) -> Resu
     let color = if matches!(r.color, ColorHint::Palette(_)) { ColorHint::Gray } else { r.color.clone() };
     let mut out = Raster::new(out, w, h, bands, gt, r.crs, nodata, color, r.data_type.clone()).map_err(|e| e.to_string())?;
     out.white_is_zero = r.white_is_zero;
+    out.sample_bits = r.sample_bits;
     // A block's mean is of the same band: its name and wavelength are the input's.
     out.bands.iter_mut().zip(&r.bands).for_each(|(o, i)| {
         o.name = i.name.clone();
@@ -2112,6 +2114,7 @@ fn resample_in_blocks(
         let mut res =
             Raster::new(out, w, h, res, t.transform, t.crs, t.nodata, t.color.clone(), t.data_type.clone()).map_err(|e| e.to_string())?;
         res.white_is_zero = t.white_is_zero;
+        res.sample_bits = t.sample_bits;
         res.bands.iter_mut().zip(&t.bands).for_each(|(o, i)| {
             o.name.clone_from(&i.name);
             o.wavelength = i.wavelength;
@@ -2282,6 +2285,7 @@ fn resampled_as(read: &rustgis_data::raster::PartRead, k: u32, out: &str) -> Res
         o.wavelength = i.wavelength;
     });
     t.white_is_zero = r.white_is_zero;
+    t.sample_bits = r.sample_bits;
     Ok(t)
 }
 
@@ -2520,6 +2524,7 @@ impl Tiles {
         });
         out.copyright = first.copyright.clone();
         out.white_is_zero = first.white_is_zero;
+        out.sample_bits = first.sample_bits.filter(|bits| rs.iter().all(|r| r.sample_bits == Some(*bits)));
         // The first input's metadata accompanies its pixels; report other credits rather than
         // silently dropping them or attributing every input to the first one's owner.
         let credits = rs
@@ -2761,6 +2766,7 @@ fn clip_window(
         band.wavelength = r.bands.get(i).and_then(|b| b.wavelength);
     }
     out.white_is_zero = r.white_is_zero;
+    out.sample_bits = r.sample_bits;
     // Some of the values rounded when the file was read may be in the window: how many isn't known.
     out.keep_rounded_mark(r);
     // What reading the input left out was said, with its code, when the input was read: a clip,
@@ -2936,6 +2942,7 @@ fn edit_pixels(s: &mut Session, p: &Value) -> CmdResult {
         o.wavelength = i.wavelength;
     });
     out.white_is_zero = r.white_is_zero;
+    out.sample_bits = r.sample_bits;
     // The edit may have overwritten some of the values rounded when the file was read.
     out.keep_rounded_mark(&r);
     replace(s, &layer, out)?;
@@ -3345,6 +3352,7 @@ pub(crate) fn mosaic_work(s: &Session, p: &Value) -> Result<super::workflows::Wo
             .map_err(|e| e.to_string())?;
         out.bands.iter_mut().zip(&wavelengths).for_each(|(band, w)| band.wavelength = *w);
         out.white_is_zero = imgs.iter().all(|r| r.white_is_zero);
+        out.sample_bits = imgs.first().and_then(|first| first.sample_bits).filter(|bits| imgs.iter().all(|r| r.sample_bits == Some(*bits)));
         // What the result says is said in the app too.
         let name = w.name.clone();
         let then: Option<super::workflows::Then> = (!messages.is_empty()).then(|| {

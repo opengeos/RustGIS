@@ -869,7 +869,9 @@ pub struct Raster {
     pub white_is_zero: bool,
     /// The bits a sample holds in the file, when fewer than 8 (a TIFF's 1, 2 or 4): a scan or a
     /// mask, whose default look is a grey picture of them, as other GIS show them, rather than
-    /// classes. A raster made from it may keep it; the look follows its values (lowest to highest).
+    /// classes. Reprojecting, clipping and imagery commands that keep its grey keep this too;
+    /// the look follows its values (lowest to highest). Exporting to GeoTIFF writes 8 bits a
+    /// sample, not sub-byte samples, so that copy reopens as an 8-bit raster without this mark.
     pub sample_bits: Option<u8>,
     transformer: Transformer,
     extent: Extent,
