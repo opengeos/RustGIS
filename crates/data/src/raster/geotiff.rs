@@ -775,17 +775,11 @@ fn unpack_bits<R: Read + Seek>(
     buf: DecodingResult,
     row: impl FnOnce(&mut Decoder<R>) -> usize,
 ) -> Result<DecodingResult> {
-    // A missing BitsPerSample is 1, the TIFF default.
-    let bits = dec.find_tag_unsigned_vec::<u16>(Tag::BitsPerSample).ok().flatten().and_then(|v| v.into_iter().max()).unwrap_or(1);
-    let bits = usize::from(bits);
+    let bits = usize::from(bits(dec));
     if !matches!(bits, 1 | 2 | 4) {
         return Ok(buf);
     }
-    // The decoder gives signed ones packed in `I8`s: refused, not read as either.
-    let formats = dec.find_tag_unsigned_vec::<u16>(Tag::SampleFormat).ok().flatten().unwrap_or_default();
-    if formats.contains(&2) {
-        return Err(err(format!("signed samples of {bits} bits aren't supported")));
-    }
+    refuse_signed_sub_byte(dec)?;
     let DecodingResult::U8(packed) = buf else { return Ok(buf) };
     // Packed samples taken a byte each would be wrong values, not some.
     let row = row(dec);
@@ -809,6 +803,18 @@ fn unpack_bits<R: Read + Seek>(
     Ok(DecodingResult::U8(out))
 }
 
+/// Signed samples of fewer than 8 bits, in any sample, refused: the decoder gives them packed in
+/// `I8`s, which aren't read as either. Said before a read too, which a sparse file may finish
+/// without decoding a chunk.
+fn refuse_signed_sub_byte<R: Read + Seek>(dec: &mut Decoder<R>) -> Result<()> {
+    let bits = bits(dec);
+    let formats = dec.find_tag_unsigned_vec::<u16>(Tag::SampleFormat).ok().flatten().unwrap_or_default();
+    if matches!(bits, 1 | 2 | 4) && formats.contains(&2) {
+        return Err(err(format!("signed samples of {bits} bits aren't supported")));
+    }
+    Ok(())
+}
+
 /// Turns a JPEG-compressed image's three YCbCr bands into red, green and blue in place, with the
 /// JFIF (full-range) coefficients JPEG-in-TIFF files use.
 pub(super) fn ycbcr_to_rgb(bands: &mut [Vec<f32>]) {
@@ -829,7 +835,8 @@ pub(super) fn is_ycbcr_jpeg<R: Read + Seek>(dec: &mut Decoder<R>) -> bool {
 
 /// Bits per sample of the current image (the most of any sample).
 fn bits<R: Read + Seek>(dec: &mut Decoder<R>) -> u16 {
-    dec.find_tag_unsigned_vec::<u16>(Tag::BitsPerSample).ok().flatten().and_then(|v| v.into_iter().max()).unwrap_or(8)
+    // A missing BitsPerSample is 1, the TIFF default, as the decoder reads it.
+    dec.find_tag_unsigned_vec::<u16>(Tag::BitsPerSample).ok().flatten().and_then(|v| v.into_iter().max()).unwrap_or(1)
 }
 
 /// Bytes per sample of the current image (from its bits per sample).
@@ -1417,11 +1424,12 @@ fn decimate<R: Read + Seek>(
     // by fuzzing, #1952). LERC chunks go to its reader only, which holds 8 bytes a sample with a
     // tile's padding; LZW ones to the tiff crate, then to our reader, which keeps the padding too;
     // the rest to the tiff crate only, which holds a chunk cropped to the image.
+    refuse_signed_sub_byte(dec)?;
     let sample_bits = bits(dec);
     // Samples of fewer than 8 bits are unpacked to a byte each: sized as such.
     let (cropped, padded) = chunks.first_bytes(if matches!(sample_bits, 1 | 2 | 4) { 8 } else { sample_bits });
-    // The LZW reader takes 8- to 64-bit samples only.
-    let lzw_reads = lzw(dec) && matches!(sample_bits, 8 | 16 | 32 | 64);
+    // The LZW reader takes 1- to 64-bit samples, those below 8 unpacked by `read_chunk`.
+    let lzw_reads = lzw(dec) && matches!(sample_bits, 1 | 2 | 4 | 8 | 16 | 32 | 64);
     let refused = if super::lerc::is_lerc(dec) {
         let lerc = chunks.first_bytes(64).1;
         (lerc > super::lerc::MAX_CHUNK_BYTES as u64).then_some(((chunks.cw, chunks.ch), lerc))
@@ -5303,6 +5311,15 @@ mod tests {
             }
         }
         let e = read(std::io::Cursor::new(&signed), "signed").unwrap_err();
+        assert!(e.to_string().contains("signed samples of 4 bits"), "{e}");
+        // Every tile left out, with none to decode: refused all the same.
+        for e in (0..u16::from_le_bytes([signed[ifd], signed[ifd + 1]]) as usize).map(|i| ifd + 2 + 12 * i) {
+            if [324u16, 325].contains(&u16::from_le_bytes([signed[e], signed[e + 1]])) {
+                let (n, table) = (at32(&signed, e + 4), at32(&signed, e + 8));
+                signed[table..table + 4 * n].fill(0);
+            }
+        }
+        let e = read(std::io::Cursor::new(&signed), "sparse signed").unwrap_err();
         assert!(e.to_string().contains("signed samples of 4 bits"), "{e}");
     }
 
