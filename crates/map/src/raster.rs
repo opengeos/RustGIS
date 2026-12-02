@@ -2521,17 +2521,24 @@ impl RasterStyle {
     /// stretch.
     pub fn default_with(r: &Raster, d: &RasterDefaults) -> RasterStyle {
         let byte_rgb = r.data_type == "UInt8";
-        let (renderer, stretch) = match &r.color {
-            ColorHint::Palette(_) => (RasterRenderer::Colormap, Stretch::None),
-            ColorHint::Rgb { .. } if r.band_count() >= 3 => {
+        let (renderer, stretch) = match (&r.color, r.sample_bits) {
+            (ColorHint::Palette(_), _) => (RasterRenderer::Colormap, Stretch::None),
+            (ColorHint::Rgb { .. }, _) if r.band_count() >= 3 => {
                 (RasterRenderer::Rgb { red: 0, green: 1, blue: 2 }, if byte_rgb { Stretch::None } else { Stretch::default() })
             }
-            ColorHint::Gray if r.band_count() == 3 => (RasterRenderer::Rgb { red: 0, green: 1, blue: 2 }, Stretch::default()),
+            (ColorHint::Gray, _) if r.band_count() == 3 => (RasterRenderer::Rgb { red: 0, green: 1, blue: 2 }, Stretch::default()),
             // Lowest to highest, so 1 bit is black and white (white and black where 0 is white,
-            // see [`Normalizer::drawn`]). Worked out from the pixels, not fixed bounds, so a saved
-            // layer of a file whose 0 is white isn't told to set its ranges again.
-            ColorHint::Gray if r.band_count() == 1 && r.sample_bits.is_some() => {
-                (RasterRenderer::Stretch { band: 0, ramp: Ramp::gray(), invert: false }, Stretch::MinMax)
+            // see [`Normalizer::drawn`]). Work out bounds from the pixels so a saved layer of a
+            // file whose 0 is white isn't told to set its ranges again. Constant or non-finite
+            // statistics need the full sample range instead, so a blank page isn't mid grey.
+            (ColorHint::Gray, Some(bits @ (1 | 2 | 4))) if r.band_count() == 1 => {
+                let stretch =
+                    if r.bands.first().is_some_and(|b| b.stats.min.is_finite() && b.stats.max.is_finite() && b.stats.min != b.stats.max) {
+                        Stretch::MinMax
+                    } else {
+                        Stretch::Custom { min: 0.0, max: ((1u32 << bits) - 1) as f64, bands: None }
+                    };
+                (RasterRenderer::Stretch { band: 0, ramp: Ramp::gray(), invert: false }, stretch)
             }
             _ => match r.bands.first().and_then(|b| b.stats.categories.as_ref()).filter(|c| c.len() <= 16 && r.data_type.contains("Int")) {
                 Some(_) => (unique_values(r, 0, Ramp::Harbour), Stretch::None),
@@ -3709,6 +3716,18 @@ mod tests {
         assert_eq!(drawn(&r), [[0, 0, 0, 255], [255, 255, 255, 255]]);
         r.white_is_zero = true;
         assert_eq!(drawn(&r), [[255, 255, 255, 255], [0, 0, 0, 255]]);
+        for value in [0.0, 1.0] {
+            let mut constant =
+                Raster::new("blank scan", 2, 2, vec![vec![value; 4]], gt, Crs::LonLat, None, ColorHint::Gray, "UInt8").unwrap();
+            constant.sample_bits = Some(1);
+            for white_is_zero in [false, true] {
+                constant.white_is_zero = white_is_zero;
+                let style = RasterStyle::default_for(&constant);
+                let c = Colorizer::new(&style, &constant, None);
+                let expected = if (value == 1.0) != white_is_zero { 255 } else { 0 };
+                assert_eq!(c.color(&[value], None), Some([expected, expected, expected, 255]));
+            }
+        }
         // A palette file keeps its colours.
         r.color = ColorHint::Palette(vec![[200, 0, 0, 255], [0, 0, 200, 255]]);
         assert_eq!(RasterStyle::default_for(&r).renderer, RasterRenderer::Colormap);
