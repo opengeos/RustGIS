@@ -234,49 +234,55 @@ enum Opened {
 ///   cut still counts;
 /// - a model or web tool that `model.import` takes ([`crate::model::check_file`]): what the
 ///   `model.new` it runs requires for that graph or those steps;
-/// - a notebook whose code cells are commands: what their lines require. The lines are parsed
-///   once, not once for each check.
+/// - a notebook whose code cells are commands: what their lines require.
 fn opened_capabilities(kind: Opened, text: &str, depth: usize, reads: &OpenedReads) -> Vec<&'static str> {
-    let commands: Vec<(String, Value)> = match kind {
-        Opened::Project => {
-            return Project::from_peer_raw(text).map(|project| project.required_capabilities_at(depth, reads)).unwrap_or_default();
-        }
+    match kind {
+        Opened::Project => Project::from_peer_raw(text).map(|project| project.required_capabilities_at(depth, reads)).unwrap_or_default(),
+        // The whole file stands for `model.new`'s params: `check_file` refuses one holding both a
+        // `graph` and `steps`, so it is read for the one the command would pass.
         Opened::Model => serde_json::from_str::<Value>(text)
             .ok()
             .filter(|file| crate::model::check_file(file).is_ok())
-            .map(|file| ("model.new".to_string(), file))
-            .into_iter()
-            .collect(),
+            .map(|file| commands_capabilities(std::iter::once(("model.new".to_string(), file)), depth, reads))
+            .unwrap_or_default(),
         Opened::Notebook => crate::cmd::notebook::parse(text, "Notebook")
             .ok()
             .filter(|notebook| notebook.language().is_none())
             .map(|notebook| {
-                notebook
+                let lines = notebook
                     .cells
                     .iter()
                     .filter(|cell| cell.kind == crate::cmd::notebook::CellKind::Code)
                     .flat_map(|cell| cell.source.lines().take(crate::cmd::workflows::MAX_SCRIPT_LINES))
-                    .filter_map(|line| crate::script_line(line)?.ok())
-                    .collect()
+                    .filter_map(|line| crate::script_line(line)?.ok());
+                commands_capabilities(lines, depth, reads)
             })
             .unwrap_or_default(),
-    };
-    let mut required: Vec<&'static str> = COMMAND_CAPABILITIES
-        .iter()
-        .filter_map(|&(name, uses)| commands.iter().any(|(id, params)| command_uses(&uses, id, params)).then_some(name))
-        .collect();
-    if commands.iter().any(|(id, params)| command_uses_table_export_order(id, params)) {
-        required.push("table-export-order");
     }
+}
+
+/// What `commands` require, with what the documents they open require, `depth` levels down. One
+/// command is held at a time and parsed once, not once for each check, and a capability already
+/// found isn't asked for again.
+fn commands_capabilities(commands: impl Iterator<Item = (String, Value)>, depth: usize, reads: &OpenedReads) -> Vec<&'static str> {
+    let mut required: Vec<&'static str> = Vec::new();
     let opened = RefCell::new(Vec::new());
-    for (id, params) in &commands {
+    for (id, params) in commands {
+        for &(name, uses) in COMMAND_CAPABILITIES {
+            if !required.contains(&name) && command_uses(&uses, &id, &params) {
+                required.push(name);
+            }
+        }
+        if !required.contains(&"table-export-order") && command_uses_table_export_order(&id, &params) {
+            required.push("table-export-order");
+        }
         command_uses(
             &|id: &str, params: &Value| {
                 collect_opened_project(&opened, reads, depth, id, params);
                 false
             },
-            id,
-            params,
+            &id,
+            &params,
         );
     }
     merge_opened(&mut required, opened);
