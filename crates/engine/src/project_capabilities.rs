@@ -32,12 +32,12 @@ impl<'de> Deserialize<'de> for Project {
 impl Project {
     /// Required features of all saved maps, snapshots and replayable commands/scripts.
     pub(crate) fn required_capabilities(&self) -> Vec<&'static str> {
-        self.required_capabilities_at(0)
+        self.required_capabilities_at(0, &Seen::default())
     }
 
     /// [`Project::required_capabilities`] of a project opened `depth` levels down by saved steps
     /// ([`collect_opened_project`]).
-    fn required_capabilities_at(&self, depth: usize) -> Vec<&'static str> {
+    fn required_capabilities_at(&self, depth: usize, seen: &Seen) -> Vec<&'static str> {
         let mut required = map_capabilities(self.maps.iter().chain(self.offline_areas.iter().map(|a| &a.data)));
         if !self.origin_id.is_empty() || self.field_origin.is_some() || self.offline_areas.iter().any(|area| !area.id.is_empty()) {
             required.push("field-origin");
@@ -105,7 +105,7 @@ impl Project {
         required.extend(commands.into_iter().filter(|name| !required.contains(name)).collect::<Vec<_>>());
         // And what a project that a saved step opens from its text requires (#3462, #3476).
         let opened = RefCell::new(Vec::new());
-        self.uses_commands(&|id: &str, params: &Value| collect_opened_project(&opened, depth, id, params));
+        self.uses_commands(&|id: &str, params: &Value| collect_opened_project(&opened, seen, depth, id, params));
         merge_opened(&mut required, opened);
         if self.tasks.iter().any(|task| task.steps.iter().any(|step| command_uses_table_export_order(&step.command, &step.params)))
             || self.gp_history.iter().any(|record| {
@@ -167,13 +167,23 @@ pub(crate) fn task_capabilities(steps: &[super::TaskStep]) -> Vec<&'static str> 
     if steps.iter().any(|s| command_uses_table_export_order(&s.command, &s.params)) {
         required.push("table-export-order");
     }
-    let opened = RefCell::new(Vec::new());
+    let (opened, seen) = (RefCell::new(Vec::new()), Seen::default());
     for step in steps {
-        command_uses(&|id: &str, params: &Value| collect_opened_project(&opened, 0, id, params), &step.command, &step.params);
+        command_uses(&|id: &str, params: &Value| collect_opened_project(&opened, &seen, 0, id, params), &step.command, &step.params);
     }
     merge_opened(&mut required, opened);
     required
 }
+
+// The projects read by `collect_opened_project` on this thread, for the tests.
+#[cfg(test)]
+thread_local! {
+    static PARSED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// What each text a walk has read required, by its depth, length and hash: a text opened by several
+/// steps (a zip of the same template stored once and opened many times) is read once.
+type Seen = RefCell<std::collections::HashMap<(usize, usize, u64), Vec<&'static str>>>;
 
 /// How many projects deep a saved step's opened project is read for what it requires.
 const MAX_OPENED_DEPTH: usize = 32;
@@ -186,13 +196,13 @@ const MAX_OPENED_DEPTH: usize = 32;
 /// counts. The checks of single capabilities no longer read these two commands' text: each read the
 /// project again, so the cost of a project that opens a project that opens one grew at every level.
 /// A project opened by a step of a project opened by a step, and so on, is read by this down to
-/// [`MAX_OPENED_DEPTH`] levels, each once; deeper isn't read. A `text` that holds a project
+/// [`MAX_OPENED_DEPTH`] levels, each distinct text once ([`Seen`]); deeper isn't read. A `text` that holds a project
 /// escapes it, so is longer than it and only so much nests; a `data` template (base64, a zip) isn't,
 /// hence the depth. It bounds this walk only: the checks that read a style, layer or map given
 /// inline still start again from the top when that text is a project.
 /// Always `false`, so that whatever walks the commands ([`command_uses`], a script's
 /// lines, a model's graph) visits every one of them. Text that isn't a project requires nothing.
-fn collect_opened_project(found: &RefCell<Vec<&'static str>>, depth: usize, id: &str, params: &Value) -> bool {
+fn collect_opened_project(found: &RefCell<Vec<&'static str>>, seen: &Seen, depth: usize, id: &str, params: &Value) -> bool {
     // Nothing real holds a project this deep, and a chain of base64 zips (`data`) can be made of
     // texts that don't get shorter, so the stack is what bounds it otherwise.
     if depth >= MAX_OPENED_DEPTH {
@@ -204,20 +214,32 @@ fn collect_opened_project(found: &RefCell<Vec<&'static str>>, depth: usize, id: 
         "project.fromTemplate" => crate::cmd::items::inline_text(params).ok().flatten(),
         "script.run" => {
             if let Some(script) = params.get("script").and_then(Value::as_str) {
-                script_uses(script, |id, params| collect_opened_project(found, depth, id, params));
+                script_uses(script, |id, params| collect_opened_project(found, seen, depth, id, params));
             }
             None
         }
         _ => None,
     };
-    if let Some(project) = text.and_then(|t| Project::from_peer_raw(&t).ok()) {
-        // Asked before `found` is borrowed: the project's own walk never touches this cell.
-        let names = project.required_capabilities_at(depth + 1);
-        let mut found = found.borrow_mut();
-        for name in names {
-            if !found.contains(&name) {
-                found.push(name);
-            }
+    let Some(text) = text else { return false };
+    let key = {
+        use std::hash::{Hash, Hasher};
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        text.hash(&mut hasher);
+        (depth, text.len(), hasher.finish())
+    };
+    // Asked before `found` is borrowed: the project's own walk never touches this cell.
+    let cached = seen.borrow().get(&key).cloned();
+    let names = cached.unwrap_or_else(|| {
+        #[cfg(test)]
+        PARSED.with(|n| n.set(n.get() + 1));
+        let names = Project::from_peer_raw(&text).ok().map(|p| p.required_capabilities_at(depth + 1, seen)).unwrap_or_default();
+        seen.borrow_mut().insert(key, names.clone());
+        names
+    });
+    let mut found = found.borrow_mut();
+    for name in names {
+        if !found.contains(&name) {
+            found.push(name);
         }
     }
     false
@@ -1501,8 +1523,8 @@ fn imported_layout_text<'a>(id: &str, params: &'a Value) -> Option<Cow<'a, str>>
 pub(crate) fn model_capabilities(steps: &[ModelStep], graph: Option<&ModelGraph>) -> Vec<&'static str> {
     let mut required: Vec<&'static str> =
         COMMAND_CAPABILITIES.iter().filter_map(|&(name, uses)| model_uses(steps, graph, &uses).then_some(name)).collect();
-    let opened = RefCell::new(Vec::new());
-    model_uses(steps, graph, &|id: &str, params: &Value| collect_opened_project(&opened, 0, id, params));
+    let (opened, seen) = (RefCell::new(Vec::new()), Seen::default());
+    model_uses(steps, graph, &|id: &str, params: &Value| collect_opened_project(&opened, &seen, 0, id, params));
     merge_opened(&mut required, opened);
     required
 }
@@ -2173,6 +2195,26 @@ mod tests {
         model_capabilities(&[ModelStep { tool: id.into(), params }], None).contains(&capability)
     }
 
+    /// The same text opened by several steps is read once, however many steps open it and however
+    /// deep: a zip of the same template repeated costs next to nothing to store, so a few steps
+    /// opening it at each level would otherwise be read once per way down.
+    #[test]
+    fn a_text_opened_by_several_steps_is_read_once() {
+        let (text, _) =
+            Project::from_json(include_str!("../../../schema/fixtures/layout_extent_indicators.rgis")).unwrap().saved_text(None).unwrap();
+        let step = |id: &str| json!({"title": "Open", "command": id, "params": {"text": text}});
+        let mut inner = serde_json::to_value(Project::default()).unwrap();
+        inner["tasks"] = json!([{"name": "Twice", "steps": [step("project.openText"), step("project.fromTemplate")]}]);
+        let mut outer = serde_json::to_value(Project::default()).unwrap();
+        let open = |text: &Value| json!({"title": "Open", "command": "project.openText", "params": {"text": text.to_string()}});
+        outer["tasks"] = json!([{"name": "Again", "steps": [open(&inner), open(&inner), open(&inner)]}]);
+        let outer = Project::from_peer_raw(&outer.to_string()).unwrap();
+        PARSED.with(|n| n.set(0));
+        assert_eq!(outer.required_capabilities(), ["layout-extent-indicators"]);
+        // The inner project once, and the template once inside it.
+        assert_eq!(PARSED.with(std::cell::Cell::get), 2);
+    }
+
     /// A project opened by a project opened by a step, and so on, is read by the walk of these two
     /// commands down to [`MAX_OPENED_DEPTH`] levels and no deeper: a chain of base64 zips doesn't get shorter at
     /// each level, so the text can't bound it, and a chain of `text` projects can't be built
@@ -2184,7 +2226,7 @@ mod tests {
         let params = json!({"text": text});
         let at = |depth: usize| {
             let found = RefCell::new(Vec::new());
-            assert!(!collect_opened_project(&found, depth, "project.openText", &params), "it never answers");
+            assert!(!collect_opened_project(&found, &Seen::default(), depth, "project.openText", &params), "it never answers");
             found.into_inner()
         };
         assert_eq!(at(0), ["layout-extent-indicators"]);
