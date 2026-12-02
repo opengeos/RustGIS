@@ -1015,13 +1015,12 @@ fn canvas_ui(app: &mut RustGisApp, ui: &mut Ui, rect: Rect, t: &Tokens, problems
         }
     }
     if app.mb.graph.nodes.is_empty() {
-        painter.text(
-            rect.center(),
-            Align2::CENTER_CENTER,
-            tl!("Drag a tool from the palette to start building, or add an input layer."),
-            regular(13.0),
-            t.text_dim,
-        );
+        // Wrapped to the canvas, so a long language keeps it off the palette beside it.
+        let hint = tl!("Drag a tool from the palette to start building, or add an input layer.");
+        let mut job = egui::text::LayoutJob::simple(hint.to_string(), regular(13.0), t.text_dim, (rect.width() - 40.0).max(80.0));
+        job.halign = egui::Align::Center;
+        let galley = painter.layout_job(job);
+        painter.galley(rect.center() - vec2(0.0, galley.size().y / 2.0), galley, t.text_dim);
     }
     let z = view.zoom;
     let node_of = |g: &ModelGraph, id: &str| g.nodes.iter().position(|n| n.id == id);

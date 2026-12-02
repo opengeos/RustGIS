@@ -217,7 +217,7 @@ const MOST_CLIPS: usize = 80;
 #[derive(Default)]
 struct Bare {
     controls: HashMap<Id, (Rect, Rect)>,
-    texts: HashSet<(String, [i32; 4])>,
+    texts: HashSet<(LayerId, String, [i32; 4])>,
     /// Layers left out altogether: under a menu, what the surface shows.
     under: HashSet<LayerId>,
 }
@@ -226,7 +226,7 @@ impl Bare {
     /// What the harness shows now.
     fn of(h: &dyn Window) -> Self {
         let controls = controls(h).iter().map(|c| (c.id, (c.rect, c.seen))).collect();
-        let texts = PAINTED.with_borrow(|p| p.iter().map(|t| (t.text.clone(), corners(t.rect))).collect());
+        let texts = PAINTED.with_borrow(|p| p.iter().map(|t| (t.layer, t.text.clone(), corners(t.rect))).collect());
         Bare { controls, texts, under: HashSet::new() }
     }
 }
@@ -242,6 +242,30 @@ fn unmoved(bare: &Bare, c: &Control) -> bool {
         let same = |a: Rect, b: Rect| (a.min - b.min).length() < 0.5 && (a.max - b.max).length() < 0.5;
         same(*rect, c.rect) && same(*seen, c.seen)
     })
+}
+
+/// Text painted on other text in the last frame, in the part of each in view: a caption over a
+/// caption, a label run past its control's edge onto the next. Text the bare window shows where it
+/// shows it is left to the surfaces of the whole window, as its controls are.
+fn text_on_text(at: &str, whole_window: bool, bare: &Bare) -> BTreeSet<String> {
+    let texts: Vec<Painted> = PAINTED.with_borrow(|p| p.iter().filter(|t| !bare.under.contains(&t.layer)).cloned().collect());
+    let window = |t: &Painted| !whole_window && bare.texts.contains(&(t.layer, t.text.clone(), corners(t.rect)));
+    let mut found = BTreeSet::new();
+    for (i, a) in texts.iter().enumerate() {
+        for b in &texts[i + 1..] {
+            let both = a.rect.intersect(b.rect);
+            // A halo or shadow is the same text again, a pixel or two off; the same text in the same
+            // place is two captions drawn on each other.
+            let apart = (a.rect.center() - b.rect.center()).length();
+            let halo = a.text == b.text && apart > 0.1 && apart < 3.0;
+            if a.layer != b.layer || both.width() <= SLACK || both.height() <= SLACK || halo || (window(a) && window(b)) {
+                continue;
+            }
+            let (a, b) = if (a.rect.min.y, a.rect.min.x) <= (b.rect.min.y, b.rect.min.x) { (a, b) } else { (b, a) };
+            found.insert(format!("{at}: text \"{}\" on text \"{}\"", pseudo::unpadded(&a.text), pseudo::unpadded(&b.text)));
+        }
+    }
+    found
 }
 
 /// The problems on the surface shown, each as `surface at width: what control`.
@@ -306,24 +330,10 @@ fn problems(h: &mut dyn Window, surface: &str, whole_window: bool, bare: &Bare) 
             }
         }
     }
-    // Text painted on other text, in the part of each in view: a caption over a caption, a label
-    // run past its control's edge onto the next.
-    let texts: Vec<Painted> = PAINTED.with_borrow(|p| p.iter().filter(|t| !bare.under.contains(&t.layer)).cloned().collect());
-    let window = |t: &Painted| !whole_window && bare.texts.contains(&(t.text.clone(), corners(t.rect)));
-    let mut on_text = BTreeSet::new();
-    for (i, a) in texts.iter().enumerate() {
-        for b in &texts[i + 1..] {
-            let both = a.rect.intersect(b.rect);
-            // A halo or shadow is the same text again, a pixel or two off.
-            let halo = a.text == b.text && (a.rect.center() - b.rect.center()).length() < 3.0;
-            if a.layer != b.layer || both.width() <= SLACK || both.height() <= SLACK || halo || (window(a) && window(b)) {
-                continue;
-            }
-            let (a, b) = if (a.rect.min.y, a.rect.min.x) <= (b.rect.min.y, b.rect.min.x) { (a, b) } else { (b, a) };
-            on_text.insert(format!("{at}: text \"{}\" on text \"{}\"", pseudo::unpadded(&a.text), pseudo::unpadded(&b.text)));
-        }
-    }
-    found.extend(on_text);
+    // Text painted on other text: before the probes, and again after them for rows they scrolled
+    // into view.
+    let on_text = text_on_text(&at, whole_window, bare);
+    found.extend(on_text.iter().cloned());
     // Scrolled into view, a control is checked again for lying on another: one out of view had no
     // part in view to compare.
     let mut probe = |h: &mut dyn Window, c: &Control, more: &str, found: &mut Vec<String>| match cut_after_scrolling(h, c.id) {
@@ -361,6 +371,7 @@ fn problems(h: &mut dyn Window, surface: &str, whole_window: bool, bare: &Bare) 
             probe(h, tallest, "", &mut found);
         }
     }
+    found.extend(text_on_text(&at, whole_window, bare).difference(&on_text).cloned());
     let mut overlaps: Vec<String> = overlaps.into_values().collect();
     overlaps.sort();
     found.extend(overlaps);
@@ -424,7 +435,8 @@ fn menus(h: &mut dyn Window, surface: &str, whole_window: bool, bare: &Bare) -> 
             h.run_steps(4);
         }
         let menu = format!("{at}: in the menu of {}: ", c.name());
-        if drawn(h).is_subset(&layers) {
+        // Its own popup, open and drawn: a click that opened another's isn't this menu.
+        if !egui::Popup::is_id_open(h.ctx(), popup) || drawn(h).is_subset(&layers) {
             found.push(format!("{menu}it doesn't open"));
         } else {
             // Only the menu's own controls and text: what was shown before is the surface's.
@@ -452,7 +464,8 @@ pub struct Surface {
     /// It is the whole window (a ribbon tab, the start page): what the bare window shows is tested
     /// on it, rather than left to the surfaces that are.
     pub whole: bool,
-    /// It is the bare window itself, so it shows nothing of its own.
+    /// It shows the window as it is with nothing opened (the first ribbon tab, the phone's map),
+    /// so it needn't show a control the bare window hasn't got.
     pub bare: bool,
 }
 
@@ -527,7 +540,21 @@ fn open(h: &mut dyn Window, suite: &Suite, surface: &Surface) -> Result<(), Stri
 
 /// Shows each surface in `window` at each of the suite's sizes, in a stand-in for a long language,
 /// and compares the problems found, on it and in its menus, with those the suite knows.
+///
+/// # Panics
+///
+/// On a problem found that the suite doesn't know, on one it knows that is gone, and on a surface
+/// that doesn't open: it is a test's body.
 pub fn run(window: &mut dyn Window, suite: &Suite, surfaces: Vec<Surface>) {
+    assert!(!suite.sizes.is_empty(), "a suite shows its surfaces at one size at least");
+    // Back as it was however this ends, a failed check included.
+    struct Restore(bool);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            pseudo::set(self.0);
+        }
+    }
+    let _restore = Restore(pseudo::on());
     pseudo::set(true);
     let h = window;
     // The window with nothing opened: a surface shows controls it hasn't got.
@@ -561,11 +588,10 @@ pub fn run(window: &mut dyn Window, suite: &Suite, surfaces: Vec<Surface>) {
         }
         tested.insert(name.clone());
     }
-    pseudo::set(false);
     assert!(!tested.is_empty(), "no surfaces to test");
     assert_eq!(tested.len(), surfaces.len(), "two surfaces share a name");
     // Reading few of the controls would pass as few problems.
-    let each = read / (tested.len() * suite.sizes.len().max(1));
+    let each = read / (tested.len() * suite.sizes.len());
     assert!(each >= suite.min_controls, "only {each} controls were read on a surface, on average");
     let known: BTreeSet<String> =
         suite.known.iter().filter(|k| tested.iter().any(|s| k.starts_with(&format!("{s} at ")))).map(|k| k.to_string()).collect();

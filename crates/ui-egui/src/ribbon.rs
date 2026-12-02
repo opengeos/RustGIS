@@ -1690,8 +1690,7 @@ fn graphics_and_text_group(app: &mut RustGisApp, ui: &mut Ui) {
             text_tool && dynamic,
             true,
         );
-        egui::Popup::menu(&resp).show(|ui| {
-            ui.set_min_width(crate::widgets::MENU_MIN_W);
+        crate::widgets::show_menu(&resp, egui::PopupCloseBehavior::CloseOnClick, |ui| {
             for &(token, what) in rustgis_engine::map::graphics::TOKENS {
                 if ui.button(format!("{}  {token}", tl!(what))).clicked() {
                     app.map.cancel_sketch();

@@ -29,17 +29,26 @@ pub(crate) fn pad(s: &str) -> &'static str {
             return *done;
         }
         // Each word grows, as in a language whose words run long: a label cut to its first word
-        // grows too.
-        let word = |w: &str| match w.chars().any(char::is_alphabetic) {
-            true => format!("{w}{}", "o".repeat((w.chars().count() * 2).div_ceil(5))),
+        // grows too. Each word padded is kept as well, so a row wrapped mid-label is put back a
+        // word at a time.
+        let mut words: Vec<(String, String)> = Vec::new();
+        let mut word = |w: &str| match w.chars().any(char::is_alphabetic) {
+            true => {
+                let padded = format!("{w}{}", "o".repeat((w.chars().count() * 2).div_ceil(5)));
+                words.push((w.to_string(), padded.clone()));
+                padded
+            }
             false => w.to_string(),
         };
         let line = |l: &str| match l.trim().is_empty() || l.contains('{') {
             true => l.to_string(),
-            false => l.split(' ').map(word).collect::<Vec<_>>().join(" "),
+            false => l.split(' ').map(&mut word).collect::<Vec<_>>().join(" "),
         };
         let padded: &'static str = Box::leak(s.split('\n').map(line).collect::<Vec<_>>().join("\n").into_boxed_str());
         seen.insert(s.to_string(), padded);
+        for (w, p) in words {
+            seen.entry(w).or_insert_with(|| Box::leak(p.into_boxed_str()));
+        }
         padded
     })
 }
@@ -90,5 +99,9 @@ mod tests {
         assert_eq!(super::unpadded(long), "Goodbye");
         assert_eq!(super::unpadded(&format!("{short} {long}")), "Go Goodbye");
         assert_eq!(super::replace_words("GooGoo", "Goo", "Go"), "GooGoo");
+        // A row of a wrapped label holds some of its words: each is put back.
+        let words = super::pad("Single Symbol");
+        let first = words.split(' ').next().unwrap_or_default();
+        assert_eq!(super::unpadded(first), "Single");
     }
 }

@@ -585,8 +585,7 @@ fn big_split_menu_with(
     if primary.clicked() {
         let _ = app.run_by_user(id, params);
     }
-    let below = arrow.rect.bottom();
-    egui::Popup::menu(&arrow).close_behavior(close).show(|ui| menu_body(ui, below, |ui| menu(ui, app)));
+    show_menu(&arrow, close, |ui| menu(ui, app));
     (primary, arrow)
 }
 
@@ -658,18 +657,14 @@ fn small_button(
 /// A large button that opens a menu.
 pub fn big_menu(ui: &mut Ui, app: &mut RustGisApp, icon: &str, label: &str, desc: &str, menu: impl FnOnce(&mut Ui, &mut RustGisApp)) {
     let resp = big(ui, app, icon, label, desc, "ui.menu", Value::Null, false, true);
-    let below = resp.rect.bottom();
-    egui::Popup::menu(&resp).show(|ui| menu_body(ui, below, |ui| menu(ui, app)));
+    show_menu(&resp, egui::PopupCloseBehavior::CloseOnClick, |ui| menu(ui, app));
 }
 
 /// A large button that opens a menu with editable controls (text boxes, checkboxes, sliders).
 /// Clicks inside keep it open; action buttons close it themselves (`ui.close()`).
 pub fn big_form_menu(ui: &mut Ui, app: &mut RustGisApp, icon: &str, label: &str, desc: &str, menu: impl FnOnce(&mut Ui, &mut RustGisApp)) {
     let resp = big(ui, app, icon, label, desc, "ui.menu", Value::Null, false, true);
-    let below = resp.rect.bottom();
-    egui::Popup::menu(&resp)
-        .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
-        .show(|ui| menu_body(ui, below, |ui| menu(ui, app)));
+    show_menu(&resp, egui::PopupCloseBehavior::CloseOnClickOutside, |ui| menu(ui, app));
 }
 
 /// A small button that opens a menu.
@@ -714,29 +709,41 @@ fn small_menu_with(
     let on_list = crate::completion::pressed_over_menu(ui.ctx());
     let close =
         if on_list && close == egui::PopupCloseBehavior::CloseOnClickOutside { egui::PopupCloseBehavior::IgnoreClicks } else { close };
-    let below = resp.rect.bottom();
-    egui::Popup::menu(&resp).close_behavior(close).show(|ui| menu_body(ui, below, |ui| menu(ui, app)));
+    show_menu(&resp, close, |ui| menu(ui, app));
 }
 
-/// A ribbon menu's body, opened from a button whose bottom is at `below`: where it was taller than
-/// the window has room for under the button, it scrolls, so it opens there with its last rows in
-/// reach in a short window or a long language. A menu that fits is laid out as it always was.
-fn menu_body<R>(ui: &mut Ui, below: f32, add: impl FnOnce(&mut Ui) -> R) -> R {
-    ui.set_min_width(MENU_MIN_W);
+/// Shows the menu `opener` opens, closed as `close` says. Where the menu was taller than the
+/// window has room for under `opener`, its body scrolls, so it opens there with its last rows in
+/// reach in a short window or a long language; a menu that fits is laid out as it always was. A
+/// scrolling menu that closes on a click closes on one in its rows, not on its scroll bar.
+pub(crate) fn show_menu<R>(opener: &Response, close: egui::PopupCloseBehavior, add: impl FnOnce(&mut Ui) -> R) -> Option<R> {
+    let ctx = opener.ctx.clone();
     // Less the menu's frame, above and below, and a gap from the window's edge.
-    let room = (ui.ctx().content_rect().bottom() - below - 24.0).max(120.0);
-    // Its height last frame, kept by the menu's own id.
-    let tall = ui.scope_id().with("menu_body_height");
-    if ui.data(|d| d.get_temp::<f32>(tall)).is_some_and(|h| h > room) {
-        let scroll = egui::ScrollArea::vertical().max_height(room).show(ui, add);
-        ui.data_mut(|d| d.insert_temp(tall, scroll.content_size.y));
-        return scroll.inner;
-    }
-    let top = ui.cursor().min.y;
-    let inner = add(ui);
-    let height = ui.min_rect().max.y - top;
-    ui.data_mut(|d| d.insert_temp(tall, height));
-    inner
+    let room = (ctx.content_rect().bottom() - opener.rect.bottom() - 24.0).max(120.0);
+    // The menu's height last frame.
+    let tall = opener.id.with("menu_body_height");
+    let scrolls = ctx.data(|d| d.get_temp::<f32>(tall)).is_some_and(|h| h > room);
+    let rows_close = scrolls && close == egui::PopupCloseBehavior::CloseOnClick;
+    let behavior = if rows_close { egui::PopupCloseBehavior::CloseOnClickOutside } else { close };
+    let shown = egui::Popup::menu(opener).close_behavior(behavior).show(|ui| {
+        ui.set_min_width(MENU_MIN_W);
+        if scrolls {
+            let scroll = egui::ScrollArea::vertical().max_height(room).show(ui, add);
+            ctx.data_mut(|d| d.insert_temp(tall, scroll.content_size.y));
+            let in_rows =
+                |i: &egui::InputState| i.pointer.any_click() && i.pointer.press_origin().is_some_and(|p| scroll.inner_rect.contains(p));
+            if rows_close && ui.input(in_rows) {
+                ui.close();
+            }
+            return scroll.inner;
+        }
+        let top = ui.cursor().min.y;
+        let inner = add(ui);
+        let height = ui.min_rect().max.y - top;
+        ctx.data_mut(|d| d.insert_temp(tall, height));
+        inner
+    });
+    shown.map(|r| r.inner)
 }
 
 /// A frameless button as a row of a menu or list. Such a button paints nothing behind its text,

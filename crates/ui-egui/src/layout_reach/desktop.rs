@@ -438,7 +438,11 @@ fn problems_are_seen() {
     let bare = Bare::of(&h);
     h.state_mut().ui.backstage = true;
     h.run_steps(3);
-    assert_eq!(problems(&mut h, "pane test", false, &bare), ["pane test at 300: overlap Button \"Deep\" and Button \"Window's\""]);
+    assert_eq!(
+        problems(&mut h, "pane test", false, &bare),
+        ["pane test at 300: text \"Window's\" on text \"Deep\"", "pane test at 300: overlap Button \"Deep\" and Button \"Window's\""],
+        "their labels too, once scrolled to"
+    );
     // Text painted on text, with no control: a caption run into the next.
     let painted = |ui: &mut egui::Ui| {
         let font = egui::FontId::proportional(14.0);
