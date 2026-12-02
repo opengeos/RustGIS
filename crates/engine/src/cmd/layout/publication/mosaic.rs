@@ -56,7 +56,12 @@ fn panel_of(s: &Session, i: usize, v: &Value) -> Result<Panel, String> {
     let scale = match given("scale") {
         None => None,
         Some(x) => {
-            Some(x.as_f64().filter(|x| x.is_finite() && *x > 0.0).ok_or_else(|| format!("panels[{i}].scale is a number above 0 (1:N)"))?)
+            let (low, high) = (rustgis_map::layout::MIN_FRAME_SCALE, rustgis_map::layout::MAX_FRAME_SCALE);
+            Some(
+                x.as_f64()
+                    .filter(|x| (low..=high).contains(x))
+                    .ok_or_else(|| format!("panels[{i}].scale is a number from {low} to {high} (1:N)"))?,
+            )
         }
     };
     Ok(Panel { extent, label, scale })
@@ -190,20 +195,20 @@ pub(super) fn add_panels(
     let (white, clear) = (Rgba::rgb(0xFF, 0xFF, 0xFF), Rgba::new(0, 0, 0, 0));
     let line = crate::render::layout::line_pitch_mm(pt);
     let (w, h) = (6.0 * k, line + k);
-    let mut warnings = Vec::new();
+    let (mut cut, mut left_out) = (Vec::new(), Vec::new());
     for (i, &(x, y, cw, _)) in cells.iter().enumerate() {
         let (x, y, n) = (x + 1.5 * k, y + 1.5 * k, i + 1);
         // A label widens the plate to the text, as far as the cell leaves room (1.5 k each side).
         let label = labels.get(i).and_then(|l| l.as_deref());
         let (text, plate, align) = match label.map(|l| fit_label(&format!("{n} · {l}"), cw - 3.0 * k, pt, 0.75 * k)) {
-            Some(Some((text, width, cut))) => {
-                if cut {
-                    warnings.push(format!("panels[{i}]'s label is cut to fit its panel: \"{text}\""));
+            Some(Some((text, width, was_cut))) => {
+                if was_cut {
+                    cut.push(format!("panels[{i}] \"{text}\""));
                 }
                 (text, width.max(w), TextAlign::Left)
             }
             Some(None) => {
-                warnings.push(format!("panels[{i}]'s label doesn't fit its panel and is left out"));
+                left_out.push(format!("panels[{i}]"));
                 (n.to_string(), w, TextAlign::Center)
             }
             None => (n.to_string(), w, TextAlign::Center),
@@ -219,7 +224,22 @@ pub(super) fn add_panels(
             *extent_numbers = true;
         }
     }
-    warnings
+    [
+        panels_warning(&cut, "has its label cut to fit it", "have their labels cut to fit them"),
+        panels_warning(&left_out, "has a label that doesn't fit it, left out", "have labels that don't fit them, left out"),
+    ]
+    .into_iter()
+    .flatten()
+    .collect()
+}
+
+/// One warning for the panels of one kind: how many, what is said of them, and which.
+pub(super) fn panels_warning(who: &[String], one: &str, many: &str) -> Option<String> {
+    match who {
+        [] => None,
+        [only] => Some(format!("1 panel {one}: {only}")),
+        _ => Some(format!("{} panels {many}: {}", who.len(), who.join(", "))),
+    }
 }
 
 /// The plate text for `text` in bold `pt` points on one line within `room` mm (less `pad` each

@@ -295,7 +295,8 @@ Layouts open as tabs next to the maps; while one is open, its groups lead the Pu
     around them; the panels whose middle lies outside what the key map shows, which it can't
     number, are named in one warning. Panels stay in degrees where `"extent"` is given with `"crs"`.
     A panel may also be an object: `{"extent": [w, s, e, n]}` or `{"bookmark": "name"}` (what that
-    bookmark of the map covers, as the map view shows it), with a `"label"` and a `"scale"` if it
+    bookmark of the map covers, as a map view of the app's size shows it: the sheet can differ
+    where the view's size does), with a `"label"` and a `"scale"` if it
     has them. A label widens the number's plate to read "1 · Name" (cut with "…", and said, where
     the panel has no room for it all), and a scale puts the panel at 1:N, centred on its extent
     (kept, and said, where it doesn't show the whole extent). A bad one is an error naming

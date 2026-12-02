@@ -1104,6 +1104,7 @@ pub(in crate::cmd::layout) fn publication(s: &mut Session, p: &Value) -> CmdResu
     let (center, scale) = fit_frame(s.map(), &extent, rectangle.as_ref(), whole_globe, (inner_w, inner_h))
         .ok_or("the extent can't be drawn on the map's projection")?;
     let mut panel_views = Vec::with_capacity(panels.len());
+    let mut too_small = Vec::new();
     for (i, (panel, &(.., w, h))) in panels.iter().zip(&cells).enumerate() {
         let (center, fitted) = fit_frame(s.map(), &panel.extent, None, false, (w, h))
             .ok_or_else(|| format!("panels[{i}] can't be drawn on the map's projection"))?;
@@ -1112,11 +1113,16 @@ pub(in crate::cmd::layout) fn publication(s: &mut Session, p: &Value) -> CmdResu
         if let Some(scale) = panel.scale {
             let holds = fit_scale(s.map(), &panel.extent, w, h).is_none_or(|(_, whole)| scale >= whole * (1.0 - 1e-9));
             if !holds {
-                warnings.push(format!("panels[{i}] at 1:{scale:.0} doesn't show its whole extent: 1:{fitted:.0} does"));
+                too_small.push(format!("panels[{i}] at 1:{scale:.0} (1:{fitted:.0} does)"));
             }
         }
         panel_views.push((center, panel.scale.unwrap_or(fitted)));
     }
+    warnings.extend(panels_warning(
+        &too_small,
+        "is at a scale that doesn't show its whole extent",
+        "are at scales that don't show their whole extents",
+    ));
     // A name given past the limit is refused, as layout.new refuses it, not cut (#2639).
     let given = crate::cmd::within("name", "a layout's name", ps(p, "name").unwrap_or(PUBLICATION_NAME).trim(), crate::cmd::MAX_NAME)?;
     let (name, name_cut) = unique_name(s, "New Publication Layout", "the name given", &given);

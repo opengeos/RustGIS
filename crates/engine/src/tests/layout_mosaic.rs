@@ -511,9 +511,11 @@ fn a_bad_panel_object_is_named() {
     let bad = [
         (json!({"label": "no place"}), "takes an \"extent\" or a \"bookmark\""),
         (json!({"extent": PANELS[1], "bookmark": "Home"}), "not both"),
-        (json!({"extent": PANELS[1], "scale": 0}), "scale is a number above 0"),
-        (json!({"extent": PANELS[1], "scale": -5}), "scale is a number above 0"),
-        (json!({"extent": PANELS[1], "scale": "big"}), "scale is a number above 0"),
+        (json!({"extent": PANELS[1], "scale": 0}), "scale is a number from 0.5 to"),
+        (json!({"extent": PANELS[1], "scale": -5}), "scale is a number from 0.5 to"),
+        (json!({"extent": PANELS[1], "scale": "big"}), "scale is a number from 0.5 to"),
+        (json!({"extent": PANELS[1], "scale": 0.1}), "scale is a number from 0.5 to"),
+        (json!({"extent": PANELS[1], "scale": 1e20}), "scale is a number from 0.5 to"),
         (json!({"extent": PANELS[1], "label": 5}), "label is text"),
         (json!({"extent": PANELS[1], "label": "x".repeat(81)}), "81 characters"),
         (json!({"extent": [0, 0, 0, 1]}), "is [west, south, east, north] in degrees"),
@@ -590,4 +592,29 @@ fn lists_objects_and_bookmarks_mix_in_order() {
 fn objects_in_panels_of_another_style_get_the_error_of_a_list() {
     let err = publish(&mut world(), json!({"style": "classic", "panels": [{"extent": PANELS[0]}]})).unwrap_err();
     assert!(err.contains("panels is for a sheet with \"style\": \"mosaic\""), "{err}");
+}
+
+#[test]
+fn panels_with_a_cut_label_are_one_warning() {
+    let long = "A very long place name ".repeat(3);
+    let (_, r) = sheet(json!({"panels": [{"extent": PANELS[0], "label": long}, {"extent": PANELS[1], "label": long}, PANELS[2]]}));
+    let cut: Vec<String> = warnings(&r).into_iter().filter(|w| w.contains("label")).collect();
+    assert_eq!(cut.len(), 1, "{r}");
+    assert!(
+        cut[0].starts_with("2 panels have their labels cut") && cut[0].contains("panels[0]") && cut[0].contains("panels[1]"),
+        "{cut:?}"
+    );
+}
+
+#[test]
+fn panels_at_a_scale_that_does_not_hold_are_one_warning() {
+    let (_, r) = sheet(json!({"panels": [{"extent": PANELS[0], "scale": 100_000}, PANELS[1], {"extent": PANELS[2], "scale": 200_000}]}));
+    let said: Vec<String> = warnings(&r).into_iter().filter(|w| w.contains("whole extent")).collect();
+    assert_eq!(said.len(), 1, "{r}");
+    assert!(
+        said[0].starts_with("2 panels are at scales")
+            && said[0].contains("panels[0] at 1:100000")
+            && said[0].contains("panels[2] at 1:200000"),
+        "{said:?}"
+    );
 }
