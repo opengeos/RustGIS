@@ -1022,10 +1022,13 @@ fn an_sql_approval_says_when_its_text_has_secrets_taken_out() {
     {
         let mut a = Agent::new(cfg("openai"), &s);
         a.ask("script", &s);
-        let script = "sql.query {\"sql\": \"CREATE SECRET s (TYPE s3, KEY_ID 'a', SECRET 'hunter2-secret')\"}";
-        assert_eq!(a.receive(a.generation(), ok(call("r", "run", json!({"script": script}))), &mut s), Step::Confirm);
-        let review = a.pending_review().unwrap();
-        assert!(review.sql_hidden && !review.what.contains("hunter2") && !review.steps.join(" ").contains("hunter2"));
+        for query in ["CREATE SECRET s (TYPE s3, KEY_ID 'a', SECRET 'hunter2-secret')", "SET s3_secret_access_key = 'hunter2-secret'"] {
+            let script = format!("# a query\nsql.query {}", json!({"sql": query}));
+            assert_eq!(a.receive(a.generation(), ok(call("r", "run", json!({"script": script}))), &mut s), Step::Confirm, "{query}");
+            let review = a.pending_review().unwrap();
+            assert!(review.sql_hidden && !review.what.contains("hunter2") && !review.steps.join(" ").contains("hunter2"), "{query}");
+            assert!(matches!(answer(&mut a, false, false, &mut s), Step::Send(_)));
+        }
     }
 }
 

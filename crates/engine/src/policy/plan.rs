@@ -1540,6 +1540,22 @@ fn shown_params(n: &Node) -> Result<(Value, bool), String> {
     {
         params["sql"] = Value::String(crate::roles::sql_secrets_removed(raw));
     }
+    // A script's queries likewise, line by line: the script's text is what the card heads with.
+    if let Some(script) = n.params.get("script").and_then(Value::as_str)
+        && let Ok(lines) = crate::cmd::workflows::script_commands(script)
+    {
+        let mut text: Vec<String> = script.lines().map(str::to_string).collect();
+        for (line, id, mut line_params) in lines {
+            if matches!(id.as_str(), "sql.query" | "layer.addSql")
+                && let Some(raw) = line_params.get("sql").and_then(Value::as_str)
+                && let Some(slot) = text.get_mut(line.saturating_sub(1))
+            {
+                line_params["sql"] = Value::String(crate::roles::sql_secrets_removed(raw));
+                *slot = format!("{id} {line_params}");
+            }
+        }
+        params["script"] = Value::String(text.join("\n"));
+    }
     let reviewed = crate::project_log::review_params(&params)?;
     let hidden = reviewed != laid_out_value(&n.params);
     Ok((reviewed, hidden))
