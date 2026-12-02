@@ -21,7 +21,7 @@ actions outside the project. Check the tool results and map rather than relying 
 model's reply. Commands that would read or write files, connect to
 an address on the internet, run a plugin, script, task or model, or replace the project wait
 for you: **Allow** or **Decline**. SQL queries also ask, because SQL can access files and the
-network. **Allow such actions for this conversation** remembers the exact command and all
+network. **Don't ask again for exactly this action** remembers the exact command and all
 its parameters, not general access to a file or server. Plugin commands and tools, user automation and
 project replacement ask every time.
 
@@ -154,6 +154,21 @@ three times without working in between. Declining one isn't a failure.
 On the command line, a run that pauses ends there. `RUSTGIS_ASSISTANT_PAUSE_AFTER` sets the number
 of steps (1 to 10,000), `off` or `default`, for every provider; in the app, a choice in the settings
 wins. A value that isn't one of these is said, and the default is used.
+
+### Tokens and effort
+
+After each message, the pane shows the tokens its requests took, subagents' included (agent
+threads on this computer bill their own and aren't counted), as the
+provider counts them. Tokens in are counted for every request, so a long run counts the
+conversation many times, though providers usually charge less for what they had cached. Nothing
+is shown for a server that doesn't report them, and "at least" when some of a message's requests
+didn't. **Show the tokens each message uses** in the settings turns the line off. A message sent while an earlier one
+was never answered, or after Compact, goes with it and is counted with it.
+
+With a ChatGPT sign-in, **Effort** sets how much the model thinks before it answers, where the
+model offers a choice: `medium` unless you choose, or the model's first level when it has no
+`medium` (and `medium` when the catalog lists none). `RUSTGIS_ASSISTANT_EFFORT` sets it for the app and the command line until one is chosen
+in the settings; a level the model doesn't list isn't sent, and the command line says so.
 
 ### OpenRouter private routing
 
