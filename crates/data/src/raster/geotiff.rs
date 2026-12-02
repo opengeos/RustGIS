@@ -820,7 +820,8 @@ fn refuse_sub_byte<R: Read + Seek>(dec: &mut Decoder<R>) -> Result<()> {
     if !matches!(bits, 1 | 2 | 4) {
         return Ok(());
     }
-    let formats = dec.find_tag_unsigned_vec::<u16>(Tag::SampleFormat).ok().flatten().unwrap_or_default();
+    // A SampleFormat that can't be read is an error, not unsigned: it may say signed.
+    let formats = dec.find_tag_unsigned_vec::<u16>(Tag::SampleFormat).map_err(err)?.unwrap_or_default();
     if formats.contains(&2) {
         return Err(err(format!("signed samples of {bits} bits aren't supported")));
     }
@@ -1228,7 +1229,8 @@ impl Chunks {
 
     /// The bytes the first chunk decodes to at `bits` a sample, each row padded to whole bytes: as
     /// the tiff crate holds it, cropped to the image, then with a tile's padding, as the LZW and
-    /// LERC readers hold it. The first chunk is the largest (only the last strip and the edge tiles are
+    /// LERC readers hold it (the LZW reader keeps only the image's columns below 8 bits a sample,
+    /// so for those the second is an upper bound). The first chunk is the largest (only the last strip and the edge tiles are
     /// smaller), and one always read, since it holds the image's first pixel.
     fn first_bytes(&self, bits: u16) -> (u64, u64) {
         let size = |cols: u32, rows: u32| {
@@ -1487,7 +1489,8 @@ fn decimate<R: Read + Seek>(
     // A chunk larger than its decoder takes can't be read: said before the bands are set aside,
     // which can be gigabytes for a header claiming a vast image (a few hundred bytes of file, found
     // by fuzzing, #1952). LERC chunks go to its reader only, which holds 8 bytes a sample with a
-    // tile's padding; LZW ones to the tiff crate, then to our reader, which keeps the padding too;
+    // tile's padding; LZW ones to the tiff crate, then to our reader, which keeps the padding too
+    // (below 8 bits it keeps the image's columns only, so this is an upper bound for those);
     // the rest to the tiff crate only, which holds a chunk cropped to the image.
     refuse_sub_byte(dec)?;
     let sample_bits = bits(dec);

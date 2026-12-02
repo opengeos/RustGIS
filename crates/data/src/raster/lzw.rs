@@ -4,7 +4,8 @@
 //! the input already used up ("no lzw end code found", issue #350). That depends on the data:
 //! about one tile in forty of an elevation model, none in another. GDAL reads such files without a
 //! complaint. A chunk the crate fails on is decoded whole here: LZW, then the byte order and the
-//! predictor, as the crate would have.
+//! predictor, as the crate would have. Samples of fewer than 8 bits come back packed, each row cut
+//! to the image's columns, for `geotiff::read_chunk` to unpack.
 
 use std::io::{Read, Seek, SeekFrom};
 
