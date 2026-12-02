@@ -450,6 +450,19 @@ fn problems_are_seen() {
         ui.painter().text(egui::pos2(70.0, 22.0), egui::Align2::LEFT_TOP, "Second caption", font, egui::Color32::WHITE);
     };
     assert_eq!(draw(painted), ["start test at 300: text \"First caption\" on text \"Second caption\""]);
+    // Captions on each other in a row of a list out of view, which no probe scrolls to: compared
+    // whole, as they are in the same scrolled area.
+    let hidden = |ui: &mut egui::Ui| {
+        egui::ScrollArea::vertical().max_height(200.0).show(ui, |ui| {
+            ui.add_space(300.0);
+            let at = ui.cursor().min;
+            let font = egui::FontId::proportional(14.0);
+            ui.painter().text(at, egui::Align2::LEFT_TOP, "Hidden first", font.clone(), egui::Color32::WHITE);
+            ui.painter().text(at + vec2(40.0, 2.0), egui::Align2::LEFT_TOP, "Hidden second", font, egui::Color32::WHITE);
+            ui.add_space(300.0);
+        });
+    };
+    assert_eq!(draw(hidden), ["start test at 300: text \"Hidden first\" on text \"Hidden second\""]);
     // A menu longer than the window, and a context menu with two items on each other: each found
     // once it is opened.
     let menu = |add: fn(&mut egui::Ui)| {

@@ -50,8 +50,12 @@ pub trait Window {
 struct Painted {
     layer: LayerId,
     text: String,
-    /// Where it is, cut to its clip rectangle.
+    /// Where it is, cut to its clip rectangle: empty when it is out of view.
     rect: Rect,
+    /// All of it, in view or not.
+    full: Rect,
+    /// What clips it: two lines clipped alike are in the same scrolled area.
+    clip: Rect,
 }
 
 /// Keeps what the check reads of this frame: the text painted, and each widget's role and name.
@@ -92,9 +96,10 @@ fn text_rows(layer: LayerId, clip: Rect, shape: &egui::Shape, out: &mut Vec<Pain
             for row in &t.galley.rows {
                 let text: String = row.row.glyphs.iter().map(|g| g.chr).collect();
                 // Spaces before a label leave room for its icon, painted there.
-                let rect = row.rect_without_leading_space().translate(t.pos.to_vec2()).intersect(clip);
-                if !text.trim().is_empty() && rect.width() > SLACK && rect.height() > SLACK {
-                    out.push(Painted { layer, text, rect });
+                let full = row.rect_without_leading_space().translate(t.pos.to_vec2());
+                let rect = full.intersect(clip);
+                if !text.trim().is_empty() && full.width() > SLACK && full.height() > SLACK {
+                    out.push(Painted { layer, text, rect, full, clip });
                 }
             }
         }
@@ -217,7 +222,8 @@ const MOST_CLIPS: usize = 80;
 #[derive(Default)]
 struct Bare {
     controls: HashMap<Id, (Rect, Rect)>,
-    texts: HashSet<(LayerId, String, [i32; 4])>,
+    /// Each caption, by layer, text and place, with how many times it is painted there.
+    texts: HashMap<(LayerId, String, [i32; 4]), usize>,
     /// Layers left out altogether: under a menu, what the surface shows.
     under: HashSet<LayerId>,
 }
@@ -226,7 +232,8 @@ impl Bare {
     /// What the harness shows now.
     fn of(h: &dyn Window) -> Self {
         let controls = controls(h).iter().map(|c| (c.id, (c.rect, c.seen))).collect();
-        let texts = PAINTED.with_borrow(|p| p.iter().map(|t| (t.layer, t.text.clone(), corners(t.rect))).collect());
+        let mut texts = HashMap::new();
+        PAINTED.with_borrow(|p| p.iter().for_each(|t| *texts.entry((t.layer, t.text.clone(), corners(t.full))).or_default() += 1));
         Bare { controls, texts, under: HashSet::new() }
     }
 }
@@ -249,19 +256,28 @@ fn unmoved(bare: &Bare, c: &Control) -> bool {
 /// shows it is left to the surfaces of the whole window, as its controls are.
 fn text_on_text(at: &str, whole_window: bool, bare: &Bare) -> BTreeSet<String> {
     let texts: Vec<Painted> = PAINTED.with_borrow(|p| p.iter().filter(|t| !bare.under.contains(&t.layer)).cloned().collect());
-    let window = |t: &Painted| !whole_window && bare.texts.contains(&(t.layer, t.text.clone(), corners(t.rect)));
+    // Which are the bare window's, each of its captions matched once: one more like it is new.
+    let mut left = bare.texts.clone();
+    let window: Vec<bool> = texts
+        .iter()
+        .map(|t| {
+            let n = left.get_mut(&(t.layer, t.text.clone(), corners(t.full)));
+            !whole_window && n.is_some_and(|n| std::mem::replace(n, n.saturating_sub(1)) > 0)
+        })
+        .collect();
     let mut found = BTreeSet::new();
     for (i, a) in texts.iter().enumerate() {
-        for b in &texts[i + 1..] {
-            let both = a.rect.intersect(b.rect);
+        for (j, b) in texts.iter().enumerate().skip(i + 1) {
+            // In the same scrolled area, whole, wherever it is scrolled: a row out of view counts.
+            let both = if a.clip == b.clip { a.full.intersect(b.full) } else { a.rect.intersect(b.rect) };
             // A halo or shadow is the same text again, a pixel or two off; the same text in the same
             // place is two captions drawn on each other.
-            let apart = (a.rect.center() - b.rect.center()).length();
+            let apart = (a.full.center() - b.full.center()).length();
             let halo = a.text == b.text && apart > 0.1 && apart < 3.0;
-            if a.layer != b.layer || both.width() <= SLACK || both.height() <= SLACK || halo || (window(a) && window(b)) {
+            if a.layer != b.layer || both.width() <= SLACK || both.height() <= SLACK || halo || (window[i] && window[j]) {
                 continue;
             }
-            let (a, b) = if (a.rect.min.y, a.rect.min.x) <= (b.rect.min.y, b.rect.min.x) { (a, b) } else { (b, a) };
+            let (a, b) = if (a.full.min.y, a.full.min.x) <= (b.full.min.y, b.full.min.x) { (a, b) } else { (b, a) };
             found.insert(format!("{at}: text \"{}\" on text \"{}\"", pseudo::unpadded(&a.text), pseudo::unpadded(&b.text)));
         }
     }
@@ -330,15 +346,18 @@ fn problems(h: &mut dyn Window, surface: &str, whole_window: bool, bare: &Bare) 
             }
         }
     }
-    // Text painted on other text: before the probes, and again after them for rows they scrolled
-    // into view.
+    // Text painted on other text: before the probes, and after each for rows it scrolled into
+    // view.
     let on_text = text_on_text(&at, whole_window, bare);
     found.extend(on_text.iter().cloned());
     // Scrolled into view, a control is checked again for lying on another: one out of view had no
     // part in view to compare.
+    // Text on text each probe brings into view, before the next scrolls it away again.
+    let mut scrolled = BTreeSet::new();
     let mut probe = |h: &mut dyn Window, c: &Control, more: &str, found: &mut Vec<String>| match cut_after_scrolling(h, c.id) {
         None => found.push(format!("{at}: gone when scrolled to {}{more}", c.name())),
         Some((now, on)) => {
+            scrolled.extend(text_on_text(&at, whole_window, bare));
             if now.cut().max_elem() > SLACK {
                 found.push(format!("{at}: cut off {}{more}", c.name()));
             }
@@ -371,7 +390,7 @@ fn problems(h: &mut dyn Window, surface: &str, whole_window: bool, bare: &Bare) 
             probe(h, tallest, "", &mut found);
         }
     }
-    found.extend(text_on_text(&at, whole_window, bare).difference(&on_text).cloned());
+    found.extend(scrolled.difference(&on_text).cloned());
     let mut overlaps: Vec<String> = overlaps.into_values().collect();
     overlaps.sort();
     found.extend(overlaps);

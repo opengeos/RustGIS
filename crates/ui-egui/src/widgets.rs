@@ -714,8 +714,9 @@ fn small_menu_with(
 
 /// Shows the menu `opener` opens, closed as `close` says. Where the menu was taller than the
 /// window has room for under `opener`, its body scrolls, so it opens there with its last rows in
-/// reach in a short window or a long language; a menu that fits is laid out as it always was. A
-/// scrolling menu that closes on a click closes on one in its rows, not on its scroll bar.
+/// reach in a short window or a long language; a menu that fits is laid out as it always was. It
+/// scrolls by the wheel, a drag and Tab, without a scroll bar: a click on a bar inside the menu
+/// would be a click that closes it.
 pub(crate) fn show_menu<R>(opener: &Response, close: egui::PopupCloseBehavior, add: impl FnOnce(&mut Ui) -> R) -> Option<R> {
     let ctx = opener.ctx.clone();
     // Less the menu's frame, above and below, and a gap from the window's edge.
@@ -723,18 +724,14 @@ pub(crate) fn show_menu<R>(opener: &Response, close: egui::PopupCloseBehavior, a
     // The menu's height last frame.
     let tall = opener.id.with("menu_body_height");
     let scrolls = ctx.data(|d| d.get_temp::<f32>(tall)).is_some_and(|h| h > room);
-    let rows_close = scrolls && close == egui::PopupCloseBehavior::CloseOnClick;
-    let behavior = if rows_close { egui::PopupCloseBehavior::CloseOnClickOutside } else { close };
-    let shown = egui::Popup::menu(opener).close_behavior(behavior).show(|ui| {
+    let shown = egui::Popup::menu(opener).close_behavior(close).show(|ui| {
         ui.set_min_width(MENU_MIN_W);
         if scrolls {
-            let scroll = egui::ScrollArea::vertical().max_height(room).show(ui, add);
+            let scroll = egui::ScrollArea::vertical()
+                .max_height(room)
+                .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
+                .show(ui, add);
             ctx.data_mut(|d| d.insert_temp(tall, scroll.content_size.y));
-            let in_rows =
-                |i: &egui::InputState| i.pointer.any_click() && i.pointer.press_origin().is_some_and(|p| scroll.inner_rect.contains(p));
-            if rows_close && ui.input(in_rows) {
-                ui.close();
-            }
             return scroll.inner;
         }
         let top = ui.cursor().min.y;
@@ -1137,6 +1134,56 @@ pub fn picked_colour(hsva: egui::ecolor::Hsva, before: egui::ecolor::Hsva, old: 
 #[cfg(test)]
 mod tests {
     use egui_kittest::kittest::Queryable;
+
+    /// A menu taller than the room under its button scrolls, and still closes as a menu does: not as
+    /// it scrolls, but on a click in a row that doesn't close it itself, and on a click outside.
+    #[test]
+    fn a_menu_that_scrolls_closes_as_a_menu_does() {
+        let mut h = egui_kittest::Harness::builder().with_size(egui::vec2(300.0, 300.0)).build_ui(|ui| {
+            let opener = ui.button("Open");
+            super::show_menu(&opener, egui::PopupCloseBehavior::CloseOnClick, |ui| {
+                for i in 0..30 {
+                    let _ = ui.button(format!("Row {i}"));
+                }
+            });
+        });
+        let open = |h: &mut egui_kittest::Harness<'_>| {
+            h.get_by_label("Open").click();
+            // Laid out once to measure it, then scrolled.
+            h.run_steps(4);
+            assert!(h.query_by_label("Row 1").is_some(), "the menu opens");
+        };
+        open(&mut h);
+        let top = h.get_by_label("Row 1").rect().min.y;
+        h.hover_at(h.get_by_label("Row 1").rect().center());
+        h.event(egui::Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Point,
+            delta: egui::vec2(0.0, -60.0),
+            modifiers: egui::Modifiers::NONE,
+            phase: egui::TouchPhase::Move,
+            source: egui::MouseWheelSource::Wheel,
+        });
+        h.run_steps(3);
+        assert!(h.query_by_label("Row 1").is_some_and(|row| row.rect().min.y < top), "it scrolls and stays open");
+        h.get_by_label("Row 3").click();
+        h.run_steps(3);
+        assert!(h.query_by_label("Row 3").is_none(), "a click in a row closes it");
+        open(&mut h);
+        let outside = egui::pos2(295.0, 295.0);
+        h.event(egui::Event::PointerMoved(outside));
+        h.run();
+        for pressed in [true, false] {
+            h.event(egui::Event::PointerButton {
+                pos: outside,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: egui::Modifiers::NONE,
+            });
+            h.run();
+        }
+        h.run_steps(2);
+        assert!(h.query_by_label("Row 1").is_none(), "a click outside closes it");
+    }
 
     /// A toolbar control reached with Tab past the row's visible part is scrolled into view, so
     /// Enter doesn't press a button out of sight.
