@@ -1,4 +1,5 @@
-//! A saved step that opens a project, a model or a notebook from its text requires what that
+//! A saved step that opens a project, a model, a task or a notebook from its text requires
+//! what that
 //! document requires (#3462, #3476).
 
 use super::*;
@@ -205,10 +206,36 @@ fn a_notebook_open_that_runs_no_command_requires_nothing() {
     }
 }
 
+/// A task file with one step.
+fn task_file(command: &str, params: Value) -> String {
+    json!({"name": "T", "description": "", "steps": [{"title": "S", "instructions": "", "command": command, "params": params}]}).to_string()
+}
+
+/// #3476: importing a task from its text requires what its steps require, and what the documents
+/// they open require.
+#[test]
+fn a_saved_task_import_requires_what_its_steps_require() {
+    let text = task_file("raster.function", percent_slope());
+    assert_all_need("task.import", json!({"text": text}), "slope-percent");
+    assert_all_need("task.import", json!({"data": encoded(&text)}), "slope-percent");
+    let nested = task_file("script.run", json!({"script": format!("model.import {}", json!({"text": model_file(percent_slope())}))}));
+    assert_all_need("task.import", json!({"text": nested}), "slope-percent");
+}
+
+/// A text `task.import` refuses, and a `path`, require nothing.
+#[test]
+fn a_task_import_that_imports_nothing_requires_nothing() {
+    let mut newer: Value = serde_json::from_str(&task_file("raster.function", percent_slope())).unwrap();
+    newer["format"] = json!(999_999);
+    for params in [json!({"text": "not a task"}), json!({"text": newer.to_string()}), json!({"path": "t.rgistask"})] {
+        assert_none_needs("task.import", params);
+    }
+}
+
 /// A `data` that can't be decoded requires everything, as a template's does.
 #[test]
 fn a_document_that_cannot_be_decoded_requires_everything() {
-    for id in ["model.import", "notebook.open"] {
+    for id in ["model.import", "notebook.open", "task.import"] {
         for found in needs(id, json!({"data": "not base64!"})) {
             assert!(crate::project::CAPABILITIES.iter().all(|c| found.iter().any(|f| f == c)), "{id}: {found:?}");
         }

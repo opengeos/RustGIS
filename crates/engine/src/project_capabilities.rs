@@ -104,7 +104,7 @@ impl Project {
         let commands: Vec<&'static str> =
             COMMAND_CAPABILITIES.iter().filter_map(|&(name, uses)| self.uses_commands(&uses).then_some(name)).collect();
         required.extend(commands.into_iter().filter(|name| !required.contains(name)).collect::<Vec<_>>());
-        // And what a project, model or notebook that a saved step opens from its text requires
+        // And what a project, model, task or notebook that a saved step opens from its text requires
         // (#3462, #3476).
         let opened = RefCell::new(Vec::new());
         self.uses_commands(&|id: &str, params: &Value| {
@@ -226,6 +226,7 @@ const MAX_OPENED_DEPTH: usize = 32;
 enum Opened {
     Project,
     Model,
+    Task,
     Notebook,
 }
 
@@ -234,6 +235,7 @@ enum Opened {
 ///   cut still counts;
 /// - a model or web tool that `model.import` takes ([`crate::model::check_file`]): what the
 ///   `model.new` it runs requires for that graph or those steps;
+/// - a task that `task.import` reads ([`crate::project::check_format`]): what its steps require;
 /// - a notebook whose code cells are commands: what their lines require.
 fn opened_capabilities(kind: Opened, text: &str, depth: usize, reads: &OpenedReads) -> Vec<&'static str> {
     match kind {
@@ -244,6 +246,10 @@ fn opened_capabilities(kind: Opened, text: &str, depth: usize, reads: &OpenedRea
             .ok()
             .filter(|file| crate::model::check_file(file).is_ok())
             .map(|file| commands_capabilities(std::iter::once(("model.new".to_string(), file)), depth, reads))
+            .unwrap_or_default(),
+        Opened::Task => crate::project::check_format(text, "task")
+            .and_then(|()| serde_json::from_str::<super::Task>(text).map_err(|e| e.to_string()))
+            .map(|task| commands_capabilities(task.steps.into_iter().map(|step| (step.command, step.params)), depth, reads))
             .unwrap_or_default(),
         Opened::Notebook => crate::cmd::notebook::parse(text, "Notebook")
             .ok()
@@ -291,7 +297,7 @@ fn commands_capabilities(commands: impl Iterator<Item = (String, Value)>, depth:
 
 /// Adds to `found` what the document that a step opens from its text requires (#3462, #3476): the
 /// text of `project.openText`, or the `data` else the `text` of `project.fromTemplate`,
-/// `model.import` and `notebook.open`, as those commands read it ([`opened_capabilities`]), and so
+/// `model.import`, `task.import` and `notebook.open`, as those commands read it ([`opened_capabilities`]), and so
 /// on down the documents its own steps open, `script.run` lines included. Text that isn't what the
 /// command reads requires nothing.
 ///
@@ -321,6 +327,7 @@ fn collect_opened_project(found: &RefCell<Vec<&'static str>>, reads: &OpenedRead
         "project.openText" => (Opened::Project, ("text", crate::cmd::ps(params, "text"))),
         "project.fromTemplate" => (Opened::Project, data_else_text()),
         "model.import" => (Opened::Model, data_else_text()),
+        "task.import" => (Opened::Task, data_else_text()),
         "notebook.open" => (Opened::Notebook, data_else_text()),
         "script.run" => {
             if let Some(script) = params.get("script").and_then(Value::as_str) {
@@ -2381,7 +2388,7 @@ mod tests {
         assert!(at(MAX_OPENED_DEPTH, "layer.remove", &opens).is_empty(), "another command");
     }
 
-    /// A model or a notebook counts a level as a project does: at the depth limit, or past the
+    /// A model, a task or a notebook counts a level as a project does: at the depth limit, or past the
     /// budget, a step that gives one requires everything, without reading it.
     #[test]
     fn the_walk_of_opened_models_and_notebooks_shares_the_limits() {
@@ -2394,7 +2401,7 @@ mod tests {
             found.sort_unstable();
             assert_eq!(found, known, "{id}");
         };
-        for id in ["model.import", "notebook.open"] {
+        for id in ["model.import", "task.import", "notebook.open"] {
             everything(MAX_OPENED_DEPTH, &OpenedReads::default(), id);
             let reads = OpenedReads::with_budget(1);
             everything(0, &reads, id);
