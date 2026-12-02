@@ -181,9 +181,9 @@ thread_local! {
     static PARSED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
-/// What each text a walk has read required, by its depth, length and hash: a text opened by several
-/// steps (a zip of the same template stored once and opened many times) is read once.
-type Seen = RefCell<std::collections::HashMap<(usize, usize, u64), Vec<&'static str>>>;
+/// What each text a walk has read required, by its depth and the text: one opened by several steps
+/// (a zip of the same template stored once and opened many times) is read once.
+type Seen = RefCell<std::collections::HashMap<(usize, String), Vec<&'static str>>>;
 
 /// How many projects deep a saved step's opened project is read for what it requires.
 const MAX_OPENED_DEPTH: usize = 32;
@@ -221,18 +221,14 @@ fn collect_opened_project(found: &RefCell<Vec<&'static str>>, seen: &Seen, depth
         _ => None,
     };
     let Some(text) = text else { return false };
-    let key = {
-        use std::hash::{Hash, Hasher};
-        let mut hasher = std::collections::hash_map::DefaultHasher::new();
-        text.hash(&mut hasher);
-        (depth, text.len(), hasher.finish())
-    };
+    // Keyed by the text itself, compared whole: a digest of it could collide.
+    let key = (depth, text.into_owned());
     // Asked before `found` is borrowed: the project's own walk never touches this cell.
     let cached = seen.borrow().get(&key).cloned();
     let names = cached.unwrap_or_else(|| {
         #[cfg(test)]
         PARSED.with(|n| n.set(n.get() + 1));
-        let names = Project::from_peer_raw(&text).ok().map(|p| p.required_capabilities_at(depth + 1, seen)).unwrap_or_default();
+        let names = Project::from_peer_raw(&key.1).ok().map(|p| p.required_capabilities_at(depth + 1, seen)).unwrap_or_default();
         seen.borrow_mut().insert(key, names.clone());
         names
     });
@@ -2215,12 +2211,12 @@ mod tests {
         assert_eq!(PARSED.with(std::cell::Cell::get), 2);
     }
 
-    /// A project opened by a project opened by a step, and so on, is read by the walk of these two
-    /// commands down to [`MAX_OPENED_DEPTH`] levels and no deeper: a chain of base64 zips doesn't get shorter at
-    /// each level, so the text can't bound it, and a chain of `text` projects can't be built
-    /// that deep (each level escapes the one inside it).
+    /// The walk of these two commands reads a project down to [`MAX_OPENED_DEPTH`] levels and
+    /// nothing at that depth or deeper. Called at a chosen depth: a chain of `text` projects can't
+    /// be built that deep (each level escapes the one inside it), and one of base64 zips is the
+    /// case the limit is for.
     #[test]
-    fn opened_projects_are_read_only_so_deep() {
+    fn the_walk_of_opened_projects_stops_at_its_depth() {
         let (text, _) =
             Project::from_json(include_str!("../../../schema/fixtures/layout_extent_indicators.rgis")).unwrap().saved_text(None).unwrap();
         let params = json!({"text": text});
