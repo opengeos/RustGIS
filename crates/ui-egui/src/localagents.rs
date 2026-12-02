@@ -687,6 +687,7 @@ mod tests {
             efforts: Vec::new(),
             openrouter_private: true,
             tool_output_token_limit: rustgis_assistant::tools::DEFAULT_OUTPUT_TOKENS,
+            pause: rustgis_assistant::provider::Pause::ByBilling,
         };
         let app = h.state_mut();
         let mut a = Agent::new(config, &app.session);
