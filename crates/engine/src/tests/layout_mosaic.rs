@@ -631,3 +631,28 @@ fn a_scale_below_one_is_written_as_it_is() {
     let (_, r) = sheet(json!({"panels": [{"extent": PANELS[0], "scale": 0.5}, PANELS[1]]}));
     assert!(warnings(&r).iter().any(|w| w.contains("panels[0] at 1:0.5 (")), "{r}");
 }
+
+#[test]
+fn a_scale_that_shows_the_extent_with_no_spare_is_not_said_not_to() {
+    let (first, _) = sheet(json!({}));
+    let cell = find(&first, "Panel 1");
+    let [w, so, e, n] = PANELS[0];
+    let (_, fit) = rustgis_map::layout::fit_scale(first.map(), &rustgis_geom::Extent::new(w, so, e, n), cell.w, cell.h).unwrap();
+    // fit_scale keeps a tenth of spare: a scale a little under it still shows the extent whole.
+    let scale = (fit * 0.95).floor();
+    let (s, r) = sheet(json!({"panels": [{"extent": PANELS[0], "scale": scale}, PANELS[1], PANELS[2]]}));
+    assert_eq!(scale_of(find(&s, "Panel 1")), scale);
+    assert!(!warnings(&r).iter().any(|w| w.contains("panels[0]")), "{scale} shows the whole extent: {r}");
+}
+
+#[test]
+fn a_labels_tokens_are_measured_as_they_draw() {
+    // "{center}" is eight characters and draws nineteen: two of them are too wide for the panel.
+    let (s, r) = sheet(json!({"panels": [{"extent": PANELS[0], "label": "{center} {center}"}, PANELS[1], PANELS[2]]}));
+    assert!(warnings(&r).iter().any(|w| w.contains("panels[0]") && w.contains("cut")), "{r}");
+    assert!(inside(find(&s, "Panel 1 Box"), find(&s, "Panel 1")));
+    // Short enough as it draws: kept as typed.
+    let (s, r) = sheet(json!({"panels": [{"extent": PANELS[0], "label": "{center}"}, PANELS[1], PANELS[2]]}));
+    assert_eq!(text_of(&s, "Panel 1 Number"), "1 · {center}");
+    assert!(!warnings(&r).iter().any(|w| w.contains("panels[0]")), "{r}");
+}

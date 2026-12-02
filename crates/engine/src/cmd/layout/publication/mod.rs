@@ -1111,7 +1111,9 @@ pub(in crate::cmd::layout) fn publication(s: &mut Session, p: &Value) -> CmdResu
         // A scale given is kept, and said where it shows less than the panel's extent: nothing is
         // cut without a word (#3579).
         if let Some(scale) = panel.scale {
-            let holds = fit_scale(s.map(), &panel.extent, w, h).is_none_or(|(_, whole)| scale >= whole * (1.0 - 1e-9));
+            // `fit_scale` keeps a tenth of spare: a scale that shows the extent edge to edge holds it.
+            let holds = fit_scale(s.map(), &panel.extent, w, h)
+                .is_none_or(|(_, whole)| scale >= whole / rustgis_map::layout::FIT_MARGIN * (1.0 - 1e-9));
             if !holds {
                 too_small.push(format!("panels[{i}] at 1:{scale} (1:{fitted:.0} does)"));
             }
@@ -1159,7 +1161,7 @@ pub(in crate::cmd::layout) fn publication(s: &mut Session, p: &Value) -> CmdResu
     );
     if mosaic {
         let labels: Vec<Option<String>> = panels.iter().map(|panel| panel.label.clone()).collect();
-        warnings.extend(add_panels(&mut l, &s.map().name, frame, &cells, &panel_views, &labels, k, ink));
+        warnings.extend(add_panels(&mut l, &s.map().name, frame, &cells, &panel_views, &labels, &drawn, k, ink));
     }
     // Over the map, clear of the grid's labels (drawn inside the frame along its labelled
     // edges): the north arrow, the legend sized to what it lists, the scale bar with the numeric

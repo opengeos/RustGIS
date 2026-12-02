@@ -78,10 +78,7 @@ fn bookmark_extent(s: &Session, i: usize, name: &Value) -> Result<Extent, String
         let has = if there.is_empty() { "none".to_string() } else { there.join(", ") };
         return Err(format!("panels[{i}]: the map has no bookmark \"{name}\"; it has {has}"));
     };
-    let mut all = Extent::EMPTY;
-    for c in crate::cmd::workspace::places_in(map, mark.camera.extent(s.view_size.0, s.view_size.1), 8) {
-        all.expand(c);
-    }
+    let all = crate::cmd::workspace::camera_extent(map, &mark.camera, s.view_size);
     let (w, so, e, n) = (all.min_x.max(-180.0), all.min_y.max(-90.0), all.max_x.min(180.0), all.max_y.min(90.0));
     if !(w < e && so < n) {
         return Err(format!("panels[{i}]: the bookmark \"{name}\" shows no place on the Earth"));
@@ -161,6 +158,7 @@ pub(super) fn add_panels(
     cells: &[Cell],
     views: &[(Coord, f64)],
     labels: &[Option<String>],
+    drawn: &dyn Fn(&str) -> String,
     k: f64,
     ink: Rgba,
 ) -> Vec<String> {
@@ -202,7 +200,7 @@ pub(super) fn add_panels(
         let (x, y, n) = (x + 1.5 * k, y + 1.5 * k, i + 1);
         // A label widens the plate to the text, as far as the cell leaves room (1.5 k each side).
         let label = labels.get(i).and_then(|l| l.as_deref());
-        let (text, plate, align) = match label.map(|l| fit_label(&format!("{n} · {l}"), cw - 3.0 * k, pt, 0.75 * k)) {
+        let (text, plate, align) = match label.map(|l| fit_label(&format!("{n} · {l}"), cw - 3.0 * k, pt, 0.75 * k, drawn)) {
             Some(Some((text, width, was_cut))) => {
                 if was_cut {
                     cut.push(format!("panels[{i}] \"{text}\""));
@@ -244,13 +242,13 @@ pub(super) fn panels_warning(who: &[String], one: &str, many: &str) -> Option<St
     }
 }
 
-/// The plate text for `text` in bold `pt` points on one line within `room` mm (less `pad` each
-/// side), with the width it takes and whether it was cut with "…"; `None` where not even its first
+/// The plate text for `text` (measured as its tokens draw, by `drawn`) in bold `pt` points on one line
+/// within `room` mm (less `pad` each side), with the width it takes and whether it was cut with "…"; `None` where not even its first
 /// characters fit.
-fn fit_label(text: &str, room: f64, pt: f64, pad: f64) -> Option<(String, f64, bool)> {
+fn fit_label(text: &str, room: f64, pt: f64, pad: f64, drawn: &dyn Fn(&str) -> String) -> Option<(String, f64, bool)> {
     let wide = room - 2.0 * pad;
     let one_line = |s: &str, width: f64| {
-        crate::render::layout::wrapped_lines(s, width, pt, true, rustgis_map::layout::FontFamily::Sans, TextAlign::Left).len() <= 1
+        crate::render::layout::wrapped_lines(&drawn(s), width, pt, true, rustgis_map::layout::FontFamily::Sans, TextAlign::Left).len() <= 1
     };
     // The narrowest width holding the text on one line, to a tenth of a millimetre.
     let narrowest = |s: &str| {
