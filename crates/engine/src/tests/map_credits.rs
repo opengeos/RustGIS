@@ -1,6 +1,6 @@
 //! A map export whose view is narrower than its tile credits says so (#3581).
 
-use super::layout_credits::{Dir, credited};
+use super::layout_credits::{Dir, credited, credited_with};
 use super::*;
 
 /// The notice, with the points the credit overruns by as `N` ([`credits_said`] writes it so).
@@ -148,4 +148,17 @@ fn the_notice_says_how_far_the_credit_overruns() {
     let (narrow, wide) = (points(&mut s, "narrow.png", 100.0), points(&mut s, "wide.png", 150.0));
     assert!(narrow > 50, "{narrow}");
     assert!((i64::from(narrow) - i64::from(wide) - 50).abs() <= 1, "{narrow} and {wide}");
+}
+
+/// A credit with line breaks is drawn as one line: tile sources collapse every run of white space
+/// to one space (`plain_text`), so its width is that of the whole credit, and the notice says so
+/// when that whole doesn't fit (#3581).
+#[test]
+fn a_credit_with_line_breaks_is_one_line() {
+    let line = "© A provider whose credit has lines";
+    let dir = Dir::new("map-lines");
+    let mut s = credited_with(&dir, &[line; 8].join("\n"));
+    // Each line fits 300 points; the eight of them, drawn as one line, don't.
+    assert_eq!(exported(&mut s, &dir, "cut.png", 300.0).len(), 1);
+    assert_eq!(exported(&mut s, &dir, "whole.png", 2000.0), Vec::<String>::new());
 }
