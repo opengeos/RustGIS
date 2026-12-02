@@ -2379,14 +2379,18 @@ mod tests {
             .stack_size(1 << 20)
             .spawn(move || {
                 let reads = OpenedReads::with_budget(u64::MAX);
-                let required = outer.required_capabilities_at(0, &reads).len();
+                let required = outer.required_capabilities_at(0, &reads);
                 (required, reads.read.borrow().len())
             })
             .unwrap()
             .join()
             .unwrap();
         assert_eq!(depths, MAX_OPENED_DEPTH, "a text read at each depth, down to the limit");
-        assert!(required > 50, "past the depth limit a step requires everything: {required}");
+        let mut required = required;
+        required.sort_unstable();
+        let mut known = crate::project::CAPABILITIES.to_vec();
+        known.sort_unstable();
+        assert_eq!(required, known, "past the depth limit a step requires everything");
     }
 
     /// What the walk asks of a zip doesn't change what the other readers of `inline_text` take: a
@@ -2563,8 +2567,8 @@ mod tests {
         s.project
     }
 
-    /// What a step that opens an inline project requires is asked without reading anything that project names,
-    /// as saved, without its header, from a script and from a step of a step (#3530).
+    /// What a step that opens an inline project requires is asked without reading anything that
+    /// project names, as saved, without its header, from a script and from a step of a step (#3530).
     #[test]
     fn asking_what_an_inline_project_needs_reads_nothing_it_names() {
         let checks = [
