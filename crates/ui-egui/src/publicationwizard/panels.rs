@@ -63,7 +63,8 @@ impl PanelDraft {
     }
 
     /// Why the panel isn't one `layout.publication` takes now: sides out of order, or a bookmark
-    /// that is gone or of another map. It reads no places, as it runs every frame.
+    /// that is gone or of another map. It scans the map's bookmark names but resolves no area, as
+    /// it runs every frame.
     fn held(&self, s: &Session) -> Result<(), &'static str> {
         match &self.origin {
             Origin::Coordinates if ordered(self.coords.sides) => Ok(()),
