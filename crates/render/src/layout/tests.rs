@@ -6595,6 +6595,30 @@ fn a_credit_with_line_breaks_is_as_wide_as_its_widest_line() {
     assert!(width(&format!("{wide}\n{wide}")) < width(&format!("{wide} {wide}")));
 }
 
+/// A layout frame judges a credit typed with line breaks by its widest line too (#3581): a frame
+/// that holds each line isn't said to cut it, though its lines side by side wouldn't fit.
+#[test]
+fn a_frame_holding_each_line_of_a_credit_does_not_cut_it() {
+    let line = "© A provider whose credit has lines";
+    let credit = [line; 8].join("\n");
+    let (_, tw) = crate::attribution_text(std::slice::from_ref(&credit)).unwrap();
+    let one_run = crate::text::measure(&credit.replace('\n', " "), crate::ATTRIBUTION_SIZE, false);
+    let w = tw + 40.0;
+    assert!(one_run > w, "the eight lines in one run ({one_run}) must not fit {w}");
+    assert!(!credit_leaves_frame((w, 100.0), tw, (0.0, 0.0), None));
+    assert!(credit_leaves_frame((tw - 1.0, 100.0), tw, (0.0, 0.0), None));
+}
+
+/// The notice names the overrun in whole points, rounded up, in the singular for one (#3581).
+#[test]
+fn the_cut_credit_notice_counts_its_points() {
+    let said = |over: f32| crate::credit_overrun_notice(over);
+    assert!(said(214.2).starts_with("the tile credits are 215 points wider than the picture"), "{}", said(214.2));
+    assert!(said(0.3).starts_with("the tile credits are 1 point wider than the picture"), "{}", said(0.3));
+    assert!(said(1.0).starts_with("the tile credits are 1 point wider than the picture"), "{}", said(1.0));
+    assert!(said(1.01).starts_with("the tile credits are 2 points wider than the picture"), "{}", said(1.01));
+}
+
 /// `cut_credits` lists each frame once, in the order first drawn; a call inside another lists
 /// nothing and leaves its frames to the outer one; nothing is kept outside one.
 #[test]

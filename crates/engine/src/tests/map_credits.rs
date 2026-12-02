@@ -15,6 +15,7 @@ fn credits_said(s: &Session, mark: u64) -> Vec<String> {
 fn overrun(text: &str) -> Option<(String, u32)> {
     let at = text.find("the tile credits are ")? + "the tile credits are ".len();
     let (points, tail) = text.get(at..)?.split_once(' ')?;
+    let tail = tail.replacen("point wider", "points wider", 1);
     Some((format!("{}N {tail}", &text[..at]), points.parse().ok()?))
 }
 

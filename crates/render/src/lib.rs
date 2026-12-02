@@ -10141,6 +10141,16 @@ pub(crate) fn credit_cut_off(w: f32, tw: f32) -> bool {
     tw > w
 }
 
+/// What an export says of a credit `over` points wider than the picture: by how many whole points
+/// (rounded up, so a small overrun never reads 0), and what would show it whole.
+pub(crate) fn credit_overrun_notice(over: f32) -> String {
+    let points = over.ceil().max(1.0) as u32;
+    let unit = if points == 1 { "point" } else { "points" };
+    format!(
+        "the tile credits are {points} {unit} wider than the picture, so their ends are cut off; fewer tile layers, or a wider picture, would show them whole"
+    )
+}
+
 /// [`draw_attribution`] on a map drawn for an export, which says when the credit is cut off, and by
 /// how many points it is wider than the picture (#3581). Said here, not in [`draw_attribution`],
 /// which a layout's frame draws with a notice of its own.
@@ -10149,13 +10159,7 @@ fn draw_export_attribution(pm: &mut Canvas, attribution: &[String], ppp: f32) {
     if let Some((_, tw)) = attribution_text(attribution)
         && credit_cut_off(w, tw)
     {
-        approximations::note(
-            "\0credits cut".to_string(),
-            format!(
-                "the tile credits are {:.0} points wider than the picture, so their ends are cut off; fewer tile layers, or a wider picture, would show them whole",
-                (tw - w).ceil()
-            ),
-        );
+        approximations::note("\0credits cut".to_string(), credit_overrun_notice(tw - w));
     }
     draw_attribution(pm, attribution, ppp, (0.0, 0.0));
 }
