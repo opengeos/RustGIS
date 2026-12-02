@@ -1105,7 +1105,7 @@ fn a_line_layer_takes_an_obstacle_weight() {
 /// A layer of many lines costs what a layer of as many points does, not its vertices: its frame
 /// holds no more obstacles than the limit and says what it left out.
 #[test]
-fn a_layer_of_many_long_lines_is_gathered_within_the_limit() {
+fn a_layer_of_many_long_lines_says_what_the_limit_left_out() {
     let (mut m, _) = town();
     let v = view();
     let mut d = Dataset::new("roads", GeometryType::Polyline, vec![Field::new("name", FieldType::Text)]);
@@ -1323,4 +1323,21 @@ fn a_stretch_too_long_to_measure_gives_no_place_that_is_not_a_number() {
         true
     });
     assert_eq!(bad, 0);
+}
+
+/// Marks drawn in a clear colour without an outline show nothing, so keep nothing off; an outline
+/// shows, and reaches past the mark by half the stroke.
+#[test]
+fn a_marked_stroke_reaches_only_as_it_shows() {
+    let (mut m, _) = town();
+    let id = road(&mut m, Coord::new(0.0, 0.0), Coord::new(0.1, 0.0), 5);
+    let sym = rustgis_map::Symbol { stroke: Rgba::new(0, 0, 0, 0), stroke_width: 4.0, ..m.layer(id).unwrap().symbol(0) };
+    let mut marked: rustgis_map::LineStroke = serde_json::from_value(serde_json::json!({"markers": {"size": 20.0}})).unwrap();
+    assert_eq!(line_obstacle_reach(&sym, std::slice::from_ref(&marked), 1.0), None);
+    let bare = {
+        let sym = rustgis_map::Symbol { stroke: Rgba::new(0, 0, 0, 255), ..sym };
+        line_obstacle_reach(&sym, std::slice::from_ref(&marked), 1.0).unwrap()
+    };
+    marked.markers.as_mut().unwrap().outline = Some(Rgba::new(0, 0, 0, 255));
+    assert_eq!(line_obstacle_reach(&sym, &[marked], 1.0), Some(bare + 2.0));
 }

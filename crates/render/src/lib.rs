@@ -6411,7 +6411,8 @@ fn render_frame(
                         let Some(reach) = line_obstacle_reach(&sym, strokes, ctx.ppp) else { continue };
                         let (owner, weight, r) = ((lid, label_id(row)), labels.obstacle_weight, reach * size_factor);
                         let rect = [-near, -near, right, bottom];
-                        // As close as the obstacles are wide: they count as reaching no more than the cap.
+                        // As far apart as an obstacle reaches, which is no more than the cap, and at least
+                        // a point: obstacles in one point of the screen are one.
                         let step = if full { MAX_OBSTACLE_REACH } else { r.clamp(1.0, MAX_OBSTACLE_REACH) };
                         let (mut kept_all, mut shows) = (true, false);
                         let mut take = |x: f32, y: f32| {
@@ -6424,14 +6425,14 @@ fn render_frame(
                             // On a globe, along the arcs it is drawn in, a part at a time: a stopped
                             // frame goes no further, and one part's arcs are held at once. (A part
                             // is bent whole, with no Cancel check, as the drawing bends it.)
-                            Some(g) => {
+                            Some(onto) => {
                                 for part in parts {
                                     if cancel::requested() {
                                         break;
                                     }
-                                    let arcs: Vec<Vec<Coord>> = globe_runs(g, part)
+                                    let arcs: Vec<Vec<Coord>> = globe_runs(onto, part)
                                         .into_iter()
-                                        .map(|r| r.into_iter().map(|(x, y)| Coord::new(f64::from(x), f64::from(y))).collect())
+                                        .map(|run| run.into_iter().map(|(x, y)| Coord::new(f64::from(x), f64::from(y))).collect())
                                         .collect();
                                     if !sample_line(&arcs, &|c| Some((c.x, c.y)), f64::from(step), rect, &mut take) {
                                         break;
@@ -9630,14 +9631,22 @@ fn line_obstacle_reach(sym: &Symbol, strokes: &[LineStroke], px_per_point: f32) 
         strokes
             .iter()
             .filter_map(|s| match s.markers {
-                // A mark as far as its corners however it's turned (as `line_markers::reach`).
-                Some(m) => Some(
-                    s.offset.abs()
-                        + match m.mark {
-                            LineMark::Marker(shape) => m.size.max(1.0) * marker_reach(shape).max(point_marks::turned_reach(shape)),
-                            LineMark::Hash => m.size.max(0.0) / 2.0,
-                        },
-                ),
+                // A mark as far as its corners however it's turned (as `line_markers::reach`), and
+                // its outline half the stroke past them; one that shows nothing (as
+                // `line_markers::draw` has it) is none.
+                Some(m) => {
+                    let width = s.width.unwrap_or(sym.stroke_width).max(0.0);
+                    let color = s.color.unwrap_or(sym.stroke).a() > 0;
+                    let outline = m.outline.is_some_and(|c| c.a() > 0) && width > 0.0;
+                    let (shows, past) = match m.mark {
+                        LineMark::Marker(shape) => {
+                            let past = m.size.max(1.0) * marker_reach(shape).max(point_marks::turned_reach(shape));
+                            (color || outline, past + if outline { width / 2.0 } else { 0.0 })
+                        }
+                        LineMark::Hash => (color && width > 0.0, m.size.max(0.0) / 2.0 + width / 2.0),
+                    };
+                    (shows || line_markers::drawn_picture(&m).is_some()).then(|| s.offset.abs() + past)
+                }
                 None => {
                     let drawn = s.color.map_or(sym.stroke.a() > 0, |c| c.a() > 0);
                     drawn.then(|| s.offset.abs() + half(s.width.unwrap_or(sym.stroke_width)))
