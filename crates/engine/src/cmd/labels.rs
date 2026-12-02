@@ -213,7 +213,7 @@ pub fn commands() -> Vec<C> {
             };
             let weight_asked = weight.filter(|w| w.fract() != 0.0 || !rustgis_map::symbology::LABEL_WEIGHT.contains(w));
             let weight = weight.map(rustgis_map::symbology::label_weight);
-            // How much labels keep off the layer's points (#3526): 0 to 10, null back to 0. A
+            // How much labels keep off the layer's points or lines (#3526, #3613): 0 to 10, null back to 0. A
             // number out of range or a fraction is held to a whole one, and says so.
             let obstacle = match p.get("obstacleWeight") {
                 None => None,
@@ -287,15 +287,15 @@ pub fn commands() -> Vec<C> {
             let layer = s.map().layer(id).ok_or("no such layer")?;
             let held = held_geometries(layer);
             let (points, lines, _) = held;
-            // On a layer whose points aren't obstacles it would do nothing; off is taken anywhere.
+            // On a layer whose points or lines aren't obstacles it would do nothing; off is taken anywhere.
             // The rule is the layer's, shared with the Labeling pane's row.
             if obstacle.is_some_and(|w| w > 0) && !layer.takes_obstacle_weight() {
-                return Err(if !points {
-                    "obstacleWeight is for layers with points: lines and polygons aren't obstacles yet"
+                return Err(if !points && !lines {
+                    "obstacleWeight is for layers with points or lines: polygons aren't obstacles yet"
                 } else if layer.graphics {
                     "obstacleWeight isn't for a graphics layer: its points are text and images, which draw no obstacle"
                 } else {
-                    "obstacleWeight isn't for a cluster or heat map layer: it draws no points"
+                    "obstacleWeight isn't for a cluster or heat map layer: it draws no points or lines"
                 }
                 .into());
             }

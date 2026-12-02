@@ -407,7 +407,7 @@ use rustgis_data::{Dataset, Geometry, GeometryType};
 use rustgis_geom::{Coord, Extent, extent_to_merc, lonlat_to_merc};
 use rustgis_map::globe::{V3, densify};
 use rustgis_map::layout::TextAlign;
-use rustgis_map::{Camera, Globe, LabelPlacement, LineStroke, Map, Marker, Rgba, Symbol};
+use rustgis_map::{Camera, Globe, LabelPlacement, LineMark, LineStroke, Map, Marker, Rgba, Symbol};
 pub use text::{covers_quietly, halo_reach};
 /// The image type pages and maps are drawn into.
 pub use tiny_skia::Pixmap;
@@ -1267,7 +1267,8 @@ impl Ctx<'_> {
             self.ring_path(&mut pb, part, false);
         }
         let Some(path) = pb.finish() else { return };
-        let st = Stroke { width: (w * self.ppp).max(0.5), line_cap: LineCap::Round, line_join: LineJoin::Round, ..Stroke::default() };
+        let st =
+            Stroke { width: (w * self.ppp).max(MIN_STROKE_PX), line_cap: LineCap::Round, line_join: LineJoin::Round, ..Stroke::default() };
         pm.stroke_path(&path, p, &st, Transform::identity(), None);
     }
 
@@ -2805,7 +2806,7 @@ impl Candidate {
 }
 
 /// A point labels keep off (#3526): a feature of a layer with an obstacle weight, where its
-/// marker is drawn. Whatever moves the labels on their way to the screen moves it too.
+/// marker is drawn, or a sample along its line (#3613). Whatever moves the labels on their way to the screen moves it too.
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct Obstacle {
     /// Its layer and feature, as a label's key names them: its own label may go over it.
@@ -6364,15 +6365,27 @@ fn render_frame(
                 // The system is asked for the memory left only by a frame with that many obstacles.
                 let ask_from = obstacle_check_from();
                 let mut left_out = 0usize;
+                // Whether the frame took all it may hold: the lines left aren't walked.
+                let mut full = false;
+                // Adds an obstacle within what a frame may hold.
+                let mut add = |o: Obstacle| {
+                    let limit = if obstacles_before + label_obstacles.len() < ask_from {
+                        usize::MAX
+                    } else {
+                        obstacle_room.get_or_insert_with(obstacle_limit).saturating_sub(obstacles_before)
+                    };
+                    obstacle_cells.add(&mut label_obstacles, o, limit)
+                };
                 for (row, g) in geoms.iter().enumerate() {
                     // A stopped frame goes no further, as the drawing loop below does (see `cancel`).
                     if row % cancel::EVERY == 0 && row > 0 && cancel::requested() {
                         break;
                     }
                     let Some(g) = g else { continue };
-                    let points = match g {
-                        Geometry::Point(c) => std::slice::from_ref(c),
-                        Geometry::MultiPoint(v) => v.as_slice(),
+                    let (points, line) = match g {
+                        Geometry::Point(c) => (std::slice::from_ref(c), None),
+                        Geometry::MultiPoint(v) => (v.as_slice(), None),
+                        Geometry::Line(parts) => (&[][..], Some(parts)),
                         _ => continue,
                     };
                     if rows.get(row) != Some(&true) || (globe.is_none() && extents.get(row).is_some_and(|e| !e.intersects(&reach_cull))) {
@@ -6389,6 +6402,41 @@ fn render_frame(
                                 flag.store(true, std::sync::atomic::Ordering::Relaxed);
                             }
                         });
+                    }
+                    if let Some(parts) = line {
+                        // A line's stretches near the view, as far as its stroke reaches. Once the frame is
+                        // full, a line is only checked for a stretch near the view, to count it.
+                        // (On a globe, along the arcs it is drawn in, already on the screen.)
+                        let arcs: Option<Vec<Vec<Coord>>> = ctx.globe.as_ref().map(|g| {
+                            let runs = parts.iter().flat_map(|p| globe_runs(g, p));
+                            runs.map(|r| r.into_iter().map(|(x, y)| Coord::new(f64::from(x), f64::from(y))).collect()).collect()
+                        });
+                        let (sym, strokes) = styler.style(row);
+                        let Some(reach) = line_obstacle_reach(&sym, strokes, ctx.ppp) else { continue };
+                        let parts = arcs.as_ref().unwrap_or(parts);
+                        let screen = |c: Coord| if arcs.is_some() { Some((c.x, c.y)) } else { ctx.screen(c) };
+                        let rect = [-near, -near, right, bottom];
+                        if full {
+                            // Walked no further than its first stretch near the frame, to count it.
+                            let mut shows = false;
+                            sample_line(parts, &screen, f64::from(MAX_OBSTACLE_REACH), rect, &mut |_, _| {
+                                shows = true;
+                                false
+                            });
+                            left_out += usize::from(shows);
+                            continue;
+                        }
+                        let (owner, weight, r) = ((lid, label_id(row)), labels.obstacle_weight, reach * size_factor);
+                        // As close as the obstacles are wide: they count as reaching no more than the cap.
+                        sample_line(parts, &screen, f64::from(r.clamp(1.0, MAX_OBSTACLE_REACH)), rect, &mut |x, y| {
+                            let kept = add(Obstacle { owner, x, y, r, weight });
+                            if !kept {
+                                left_out += 1;
+                                full = true;
+                            }
+                            kept
+                        });
+                        continue;
                     }
                     let near_frame = |&(_, (x, y)): &(Coord, (f64, f64))| x >= -near && y >= -near && x <= right && y <= bottom;
                     let mut here = points.iter().filter_map(|&c| ctx.screen(c).map(|xy| (c, xy))).filter(near_frame).peekable();
@@ -6408,14 +6456,9 @@ fn render_frame(
                     let drawn_cull = if gpu_done { &mesh_cull } else { &ctx.cull };
                     let (owner, weight, r) = ((lid, label_id(row)), labels.obstacle_weight, reach * size_factor);
                     for (_, (x, y)) in here.filter(|(c, _)| !plain || drawn_cull.contains(*c)) {
-                        let o = Obstacle { owner, x: x as f32, y: y as f32, r, weight };
-                        let limit = if obstacles_before + label_obstacles.len() < ask_from {
-                            usize::MAX
-                        } else {
-                            obstacle_room.get_or_insert_with(obstacle_limit).saturating_sub(obstacles_before)
-                        };
-                        if !obstacle_cells.add(&mut label_obstacles, o, limit) {
+                        if !add(Obstacle { owner, x: x as f32, y: y as f32, r, weight }) {
                             left_out += 1;
+                            full = true;
                         }
                     }
                 }
@@ -9561,6 +9604,112 @@ fn marker_obstacle_reach(sym: &Symbol, marks: &[LineStroke], px_per_point: f32) 
     (image || sym.fill.a() > 0 || outline > 0.0).then(|| sym.size.max(1.0) * marker_reach(sym.marker) + outline / 2.0)
 }
 
+/// The least a line is drawn wide, in pixels (`Ctx::line`).
+const MIN_STROKE_PX: f32 = 0.5;
+
+/// How far a line's stroke reaches from its centre line, in points, as it is drawn: half the
+/// widest of its stacked strokes' width, shifted by their offsets (a mark as far as its corners). None
+/// where it shows nothing (a clear colour), so is in no label's way. Like a marker's, it counts as
+/// no more than [`MAX_OBSTACLE_REACH`] from the line.
+fn line_obstacle_reach(sym: &Symbol, strokes: &[LineStroke], px_per_point: f32) -> Option<f32> {
+    // (A stroke is drawn at least half a pixel wide, as `Ctx::line` has it.)
+    let half = |w: f32| w.max(MIN_STROKE_PX / px_per_point) / 2.0;
+    let reach = if strokes.is_empty() {
+        (sym.stroke.a() > 0).then(|| half(sym.stroke_width))
+    } else {
+        strokes
+            .iter()
+            .filter_map(|s| match s.markers {
+                // A mark as far as its corners however it's turned (as `line_markers::reach`).
+                Some(m) => Some(
+                    s.offset.abs()
+                        + match m.mark {
+                            LineMark::Marker(shape) => m.size.max(1.0) * marker_reach(shape).max(point_marks::turned_reach(shape)),
+                            LineMark::Hash => m.size.max(0.0) / 2.0,
+                        },
+                ),
+                None => {
+                    let drawn = s.color.map_or(sym.stroke.a() > 0, |c| c.a() > 0);
+                    drawn.then(|| s.offset.abs() + half(s.width.unwrap_or(sym.stroke_width)))
+                }
+            })
+            .reduce(f32::max)
+    };
+    reach.filter(|r| *r > 0.0 && r.is_finite())
+}
+
+/// Calls `emit` with points along `parts` (lines in map coordinates, put on the screen by
+/// `screen`), `step` points apart, those within `rect` (left, top, right, bottom) only: a segment
+/// is cut to it first, so a line crossing the view from far off costs what shows. `emit` says
+/// whether to go on. A stopped frame (see `cancel`) stops it, checked every few thousand vertices:
+/// a line may have millions.
+fn sample_line(
+    parts: &[Vec<Coord>],
+    screen: &impl Fn(Coord) -> Option<(f64, f64)>,
+    step: f64,
+    rect: [f64; 4],
+    emit: &mut impl FnMut(f32, f32) -> bool,
+) {
+    let inside = |(x, y): (f64, f64)| x >= rect[0] && y >= rect[1] && x <= rect[2] && y <= rect[3];
+    let mut walked = 0usize;
+    for part in parts {
+        // A part of one vertex is a point where it shows.
+        if let [only] = part.as_slice() {
+            walked += 1;
+            if walked.is_multiple_of(cancel::EVERY) && cancel::requested() {
+                return;
+            }
+            if let Some(b) = screen(*only).filter(|&b| b.0.is_finite() && b.1.is_finite() && inside(b))
+                && !emit(b.0 as f32, b.1 as f32)
+            {
+                return;
+            }
+            continue;
+        }
+        let mut before: Option<(f64, f64)> = None;
+        // Whether the segment before sampled its end, the vertex the next one starts at.
+        let mut sampled = false;
+        for &c in part {
+            walked += 1;
+            if walked.is_multiple_of(cancel::EVERY) && cancel::requested() {
+                return;
+            }
+            let here = screen(c).filter(|(x, y)| x.is_finite() && y.is_finite());
+            if let (Some(a), Some(b)) = (before, here) {
+                // Liang-Barsky: the part of a to b inside `rect`, as fractions of it.
+                let (dx, dy) = (b.0 - a.0, b.1 - a.1);
+                let (mut t0, mut t1) = (0.0f64, 1.0f64);
+                let clipped =
+                    [(-dx, a.0 - rect[0]), (dx, rect[2] - a.0), (-dy, a.1 - rect[1]), (dy, rect[3] - a.1)].into_iter().all(|(p, q)| {
+                        if p == 0.0 {
+                            return q >= 0.0;
+                        }
+                        let t = q / p;
+                        if p < 0.0 {
+                            t0 = t0.max(t);
+                        } else {
+                            t1 = t1.min(t);
+                        }
+                        t0 <= t1
+                    });
+                if clipped {
+                    let n = (dx.hypot(dy) * (t1 - t0) / step).ceil().max(1.0);
+                    for i in u64::from(sampled && t0 == 0.0)..=(n as u64) {
+                        let t = t0 + (t1 - t0) * i as f64 / n;
+                        if !emit((a.0 + dx * t) as f32, (a.1 + dy * t) as f32) {
+                            return;
+                        }
+                    }
+                }
+                sampled = clipped && t1 == 1.0;
+            } else {
+                sampled = false;
+            }
+            before = here;
+        }
+    }
+}
+
 /// What a frame's obstacles take, in bytes each, with the copies kept beside them (a checkpoint, a
 /// layer kept alone), the merge map, the placement's index and its grid: the list's 32 and about
 /// 220 more, measured at the worst case of one in every point of a frame (#3526).
@@ -9650,7 +9799,8 @@ impl ObstacleMerge {
     }
 }
 
-/// The points labels keep off ([`Obstacle`]), their boxes in a grid of their own.
+/// The points, and samples of lines, labels keep off ([`Obstacle`]), their boxes in a grid of
+/// their own.
 struct Obstacles {
     /// Made with the first point kept: a frame with none makes none.
     grid: Option<LabelGrid>,
