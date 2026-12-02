@@ -1121,9 +1121,14 @@ pub fn plain_call(app: &RustGisApp, name: &str, summary: &str) -> String {
     let first = summary.split_whitespace().next().unwrap_or_default();
     // The summary's parameters, unless they were too long for it.
     let args: Value = summary.split_once(' ').and_then(|(_, json)| serde_json::from_str(json).ok()).unwrap_or_default();
+    // A text, or a number (a table's id), as it was given.
     let arg = |path: &str| {
-        let text = args.pointer(path).and_then(Value::as_str).map(str::trim).filter(|t| !t.is_empty());
-        text.map(|t| rustgis_assistant::tools::clip(t, LONGEST))
+        let text = match args.pointer(path) {
+            Some(Value::String(t)) => Some(t.trim().to_string()),
+            Some(Value::Number(n)) => Some(n.to_string()),
+            _ => None,
+        };
+        text.filter(|t| !t.is_empty()).map(|t| rustgis_assistant::tools::clip(&t, LONGEST))
     };
     let words = match name {
         "run_command" => {

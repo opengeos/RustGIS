@@ -1403,6 +1403,7 @@ pub(crate) mod tests {
         assert_eq!(said("read_features", r#"read_features {"layer":"Countries","limit":5}"#), "Read features of Countries");
         assert_eq!(said("read_features", r#"read_features {"table":"Stats"}"#), "Read features of Stats");
         assert_eq!(said("read_features", r#"read_features {"layer":"Countries","table":"Stats"}"#), "Read features of Stats");
+        assert_eq!(said("read_features", r#"read_features {"layer":"Countries","table":7}"#), "Read features of 7");
         assert_eq!(said("search_tools", r#"search_tools {"query":"buffer"}"#), "Looked for a tool: buffer");
         assert_eq!(said("describe_tool", r#"describe_tool {"tool":"clip"}"#), "Read about a tool: clip");
         assert_eq!(said("run_tool", r#"gp.run {"params":{},"tool":"buffer"}"#), "Ran the tool buffer");
