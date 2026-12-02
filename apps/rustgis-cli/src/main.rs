@@ -678,12 +678,14 @@ fn ask(s: &mut Session, args: &[String], saved: Option<&Saved>, env: &Environmen
     eprintln!("[{} · {}]", cfg.provider, cfg.model);
     // A level asked for that the model doesn't take isn't sent: said.
     if cfg.login() && cfg.reasoning != Some(false) && !cfg.effort.trim().is_empty() && cfg.effort.trim() != cfg.effort_sent() {
-        eprintln!(
-            "rustgis-cli: the effort {:?} isn't among those listed for {}; {} is used",
-            cfg.effort.trim(),
-            cfg.model,
-            cfg.effort_sent()
+        let mark = s.notice_mark();
+        s.notify(
+            format!("the effort {:?} isn't among those listed for {}; {} is used", cfg.effort.trim(), cfg.model, cfg.effort_sent()),
+            false,
         );
+        for n in s.notices_since(mark) {
+            eprintln!("rustgis-cli: {}", n.text);
+        }
     }
     let yes = args.iter().any(|a| a == "--yes");
     let trace_key = cfg.key.clone();

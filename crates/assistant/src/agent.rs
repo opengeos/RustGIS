@@ -166,7 +166,8 @@ pub struct Agent {
     allowed: Vec<String>,
     /// The agents on this computer the model may delegate to ([`acp`]).
     harnesses: Vec<&'static acp::AgentSpec>,
-    /// The tokens this message's requests took, subagents' included ([`Agent::usage`]).
+    /// The tokens this message's requests took, subagents' included; agent threads on this
+    /// computer bill their own ([`Agent::usage`]).
     usage: provider::Usage,
     /// Model requests left for this message (a subagent shares its parent's budget).
     max_steps: u32,
@@ -593,10 +594,13 @@ impl Agent {
                     )));
                 }
             }
-            _ => self.turns.push(Turn::User(message, pictures)),
+            _ => {
+                self.turns.push(Turn::User(message, pictures));
+                // A turn of its own counts afresh; joining one still waiting adds to its count.
+                self.usage = provider::Usage::default();
+            }
         }
         self.steps = 0;
-        self.usage = provider::Usage::default();
         self.retries = 0;
         self.overflow_compacted = false;
         self.send()

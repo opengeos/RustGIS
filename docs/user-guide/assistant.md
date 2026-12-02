@@ -143,7 +143,8 @@ small local models may stop early or skip steps.
 
 ### Tokens and effort
 
-After each message, the pane shows the tokens its requests took, subagents' included, as the
+After each message, the pane shows the tokens its requests took, subagents' included (agent
+threads on this computer bill their own and aren't counted), as the
 provider counts them. Tokens in are counted for every request, so a long run counts the
 conversation many times, though providers usually charge less for what they had cached. Nothing
 is shown for a server that doesn't report them, and "at least" when some of a message's requests

@@ -2623,6 +2623,13 @@ fn a_messages_tokens_add_up_with_its_subagents() {
     a.receive(a.generation(), ok(say("done")), &mut s);
     assert_eq!(a.usage(), Some(Usage { input: 50, output: 1, partial: true }));
     a.ask("again", &s);
+    // A message joining the turn a compaction left adds to the summary's count.
+    a.stop();
+    assert!(matches!(a.compact(), Step::Send(_)));
+    a.receive(a.generation(), with(say("Summary: looked at the layers."), 40), &mut s);
+    a.ask("go on", &s);
+    assert!(a.usage().is_some_and(|u| u.input == 40), "{:?}", a.usage());
+    a.stop();
     // A request that fails makes the total a lower bound too.
     a.ask("again", &s);
     a.receive(a.generation(), with(call("f", "list_layers", json!({})), 70), &mut s);
