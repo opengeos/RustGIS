@@ -31,7 +31,15 @@ pub(super) struct ProjectLayers {
     layers: Vec<LegendLayer>,
     by_id: std::collections::HashMap<String, usize>,
     by_name: std::collections::HashMap<String, Vec<usize>>,
+    /// Each name's first layer, by its name in ASCII lowercase, in the project's order.
+    distinct: Vec<(String, usize)>,
     annotations: Option<String>,
+    /// Over all its layers, once (what a legend of the project's layers lists): one hidden, one
+    /// with all other values and one without, one of several rows.
+    hidden: bool,
+    with_other: bool,
+    without_other: bool,
+    several: bool,
 }
 
 /// The most layer names (left out, in order, labelled) all of an import's legends keep: past it
@@ -55,7 +63,13 @@ pub(super) fn project_layers(layers: &[super::super::ProjectLayer], annotations:
         };
         let i = out.layers.len();
         out.by_id.entry(l.id.clone()).or_insert(i);
-        out.by_name.entry(l.name.to_ascii_lowercase()).or_default().push(i);
+        let named = out.by_name.entry(l.name.to_ascii_lowercase()).or_default();
+        if named.is_empty() {
+            out.distinct.push((l.name.to_ascii_lowercase(), i));
+        }
+        named.push(i);
+        (out.hidden, out.several) = (out.hidden || !l.visible, out.several || several);
+        (out.with_other, out.without_other) = (out.with_other || other == Some(true), out.without_other || other == Some(false));
         out.layers.push(LegendLayer { name: l.name.clone(), shown: l.visible, other, several });
     }
     out
@@ -185,56 +199,81 @@ pub(super) fn legend_item(
         counts.legend_groups += usize::from(groups > 0);
         counts.legend_class_labels += usize::from(classes > 0);
         counts.legend_rows += usize::from(own_rows > 0);
-    } else {
-        listed = (0..project.layers.len()).collect();
-        on_list = listed.iter().copied().collect();
     }
     let layer = |i: &usize| project.layers.get(*i);
+    // What it lists, from its own list, or for the project's layers from what the import read of
+    // them once: one hidden, with all other values or without, of several rows.
+    let (any_hidden, with_other, without_other, several) = if own {
+        let kinds: Vec<bool> = listed.iter().filter_map(|i| layer(i).and_then(|l| l.other)).collect();
+        (
+            listed.iter().any(|i| layer(i).is_some_and(|l| !l.shown)),
+            kinds.contains(&true),
+            kinds.contains(&false),
+            listed.iter().any(|i| layer(i).is_some_and(|l| l.several)),
+        )
+    } else {
+        (project.hidden, project.with_other, project.without_other, project.several)
+    };
     // QGIS lists a layer the map hides, unless filtered by its map or listing the map's visible
     // layers; RustGIS's legend lists what the map shows, said.
     let filtered = item.attribute("legendFilterByMap") == Some("1") && !map.is_empty() && !far;
     let unfiltered_list = item.attribute("legendFilterByMap") != Some("1") && item.attribute("syncMode") != Some("VisibleLayers");
-    counts.legend_hidden += usize::from(unfiltered_list && listed.iter().any(|i| layer(i).is_some_and(|l| !l.shown)));
+    counts.legend_hidden += usize::from(unfiltered_list && any_hidden);
     // QGIS draws a row for all other values only where a layer has one; RustGIS's legend shows
     // that row for all its Unique Values layers or none: none unless one has it, and where some
     // have it and others don't, all, said.
-    let kinds: Vec<bool> = listed.iter().filter_map(|i| layer(i).and_then(|l| l.other)).collect();
-    let hide_other = !kinds.contains(&true);
-    counts.legend_other += usize::from(kinds.contains(&true) && kinds.contains(&false));
+    let hide_other = !with_other;
+    counts.legend_other += usize::from(with_other && without_other);
     // RustGIS names a legend's layers, in any ASCII case: two of one name are one to it. One
-    // listed beside another of its name left out lists both, said.
-    // Listed layers by name (ASCII lowercase), counted once.
+    // listed beside another of its name left out lists both, said. Its listed layers by name,
+    // counted once (its own list's; the project's lists every name).
     let mut listed_names: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
     for l in listed.iter().filter_map(&layer) {
         *listed_names.entry(l.name.to_ascii_lowercase()).or_default() += 1;
     }
     let all_of = |key: &str| project.by_name.get(key).map_or(0, Vec::len);
     counts.legend_names += usize::from(own && listed_names.iter().any(|(key, n)| *n < all_of(key)));
+    // The names it keeps (left out, in order, labelled), counted before any list is made: within
+    // what all legends keep, else left out, said, and nothing else of it counted (so a file of
+    // many legends costs little past it).
+    let annotations = project
+        .annotations
+        .as_ref()
+        .filter(|a| !project.by_name.contains_key(&a.to_ascii_lowercase()))
+        .filter(|a| !listed_names.contains_key(&a.to_ascii_lowercase()));
+    let left_out = if own { project.by_name.len().saturating_sub(listed_names.len()) } else { 0 } + usize::from(annotations.is_some());
+    let names = left_out.min(MAX_LEGEND_EXCLUDED) + listed.len().min(MAX_LEGEND_EXCLUDED) + labels_of.len();
+    if tally.legend_names_kept.saturating_add(names) > MAX_LEGEND_NAMES {
+        tally.legends_past += 1;
+        return;
+    }
+    tally.legend_names_kept += names;
+    let project = &tally.layers;
     // Those it leaves out, by name, as a RustGIS legend leaves them out (a name a listed layer
     // has is listed); the main annotation layer, which a QGIS legend never lists, always.
     let mut exclude: Vec<String> = Vec::new();
-    let mut excluded = std::collections::HashSet::new();
     if own {
-        for (i, l) in project.layers.iter().enumerate() {
-            let key = l.name.to_ascii_lowercase();
-            if !on_list.contains(&i) && !listed_names.contains_key(&key) && excluded.insert(key) {
+        // Each name none of whose layers it lists, by its first layer's spelling: as many steps
+        // as the names it keeps.
+        for (key, first) in &project.distinct {
+            if !listed_names.contains_key(key)
+                && let Some(l) = project.layers.get(*first)
+            {
                 exclude.push(l.name.clone());
             }
         }
     }
-    if let Some(a) = &project.annotations
-        && !project.by_name.contains_key(&a.to_ascii_lowercase())
-        && excluded.insert(a.to_ascii_lowercase())
-    {
+    if let Some(a) = annotations {
         exclude.push(a.clone());
     }
     counts.legend_cut += usize::from(exclude.len() > MAX_LEGEND_EXCLUDED || listed.len() > MAX_LEGEND_EXCLUDED);
     let exclude: Vec<String> = exclude.into_iter().take(MAX_LEGEND_EXCLUDED).collect();
-    let layer_order: Vec<String> =
-        if own { listed.iter().filter_map(&layer).take(MAX_LEGEND_EXCLUDED).map(|l| l.name.clone()).collect() } else { Vec::new() };
-    let rows = listed.len();
-    // A layer of several rows, which a column could split.
-    let several = listed.iter().any(|i| layer(i).is_some_and(|l| l.several));
+    let layer_order: Vec<String> = if own {
+        listed.iter().filter_map(|i| project.layers.get(*i)).take(MAX_LEGEND_EXCLUDED).map(|l| l.name.clone()).collect()
+    } else {
+        Vec::new()
+    };
+    let rows = if own { listed.len() } else { project.layers.len() };
     // Its columns, within RustGIS's.
     let wanted = num(item, "columnCount").map_or(1.0, f64::trunc);
     let columns = wanted.clamp(1.0, MAX_LEGEND_COLUMNS as f64) as usize;
@@ -268,7 +307,6 @@ pub(super) fn legend_item(
     counts.legend_layout += usize::from(other("legendFilterByAtlas", 0.0));
     let title = item.attribute("title").unwrap_or_default();
     counts.legend_long += usize::from(title.chars().nth(MAX_LEGEND_LABEL_CHARS).is_some());
-    let (exclude_len, order_len, labels_len) = (exclude.len(), layer_order.len(), labels_of.len());
     let kind = ElementKind::Legend {
         frame: 0,
         title: title.chars().take(MAX_LEGEND_LABEL_CHARS).collect(),
@@ -304,13 +342,6 @@ pub(super) fn legend_item(
     } else {
         (place.w, place.h)
     };
-    // Within the names all legends keep; past it left out, said, and nothing else of it counted.
-    let names = exclude_len + order_len + labels_len;
-    if tally.legend_names_kept.saturating_add(names) > MAX_LEGEND_NAMES {
-        tally.legends_past += 1;
-        return;
-    }
-    tally.legend_names_kept += names;
     let element = target.layout.add(name_or(id, "Legend"), (place.x, place.y, w, h), kind);
     if let Some(e) = target.layout.element_mut(element) {
         e.background = backdrop(item, true, place.dpi, &fade);
