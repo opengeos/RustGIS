@@ -293,6 +293,9 @@ fn pause_row(ui: &mut Ui, cfg: &mut Config) {
         let label = ui.checkbox(&mut on, tl!("Pause long runs, after this many steps:")).on_hover_text(hint);
         ui.add_enabled(on, egui::DragValue::new(&mut steps).range(1..=provider::MAX_PAUSE)).labelled_by(label.id);
         assistant::pause_choice(cfg, on.then_some(steps));
+        if cfg.pause != provider::Pause::ByBilling && ui.small_button(tl!("Default")).on_hover_text(hint).clicked() {
+            cfg.pause = provider::Pause::ByBilling;
+        }
     });
 }
 

@@ -1157,6 +1157,11 @@ pub fn resume(app: &mut RustGisApp, never: bool, ctx: &egui::Context) {
 /// The steps after which the provider's runs pause, as a settings form changes it; `None` for
 /// never.
 pub fn pause_choice(cfg: &mut Config, after: Option<u32>) {
+    // The default chosen again stays the default, which follows the provider's billing.
+    if after == (Config { pause: provider::Pause::ByBilling, ..cfg.clone() }).pause_after() {
+        cfg.pause = provider::Pause::ByBilling;
+        return;
+    }
     if cfg.pause_after() != after {
         cfg.pause = after.map_or(provider::Pause::Never, provider::Pause::After);
     }

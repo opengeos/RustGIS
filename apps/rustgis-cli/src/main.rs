@@ -676,6 +676,14 @@ fn ask(s: &mut Session, args: &[String], saved: Option<&Saved>, env: &Environmen
     }
     let pictures = ask_pictures(args)?;
     eprintln!("[{} · {}]", cfg.provider, cfg.model);
+    if let Ok(asked) = std::env::var("RUSTGIS_ASSISTANT_PAUSE_AFTER")
+        && !asked.trim().is_empty()
+        && provider::Pause::from_pref(Some(&asked)) == provider::Pause::ByBilling
+    {
+        eprintln!(
+            "rustgis-cli: RUSTGIS_ASSISTANT_PAUSE_AFTER is {asked:?}, not a number of steps (1 to 10000) or off: the default is used"
+        );
+    }
     let yes = args.iter().any(|a| a == "--yes");
     let trace_key = cfg.key.clone();
     let mut a = Agent::new(cfg, s);

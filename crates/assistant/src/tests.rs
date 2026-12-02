@@ -1066,9 +1066,11 @@ fn a_paused_run_continues_from_its_results_and_a_subagent_shares_its_steps() {
     for id in ["7", "8"] {
         next(&mut a, step(id), &mut s);
     }
-    // A message instead of Continue starts afresh, and so does a stop.
-    assert!(a.can_continue() && matches!(a.ask("something else", &s), Step::Send(_)));
+    // A stop ends a paused run, and so does a message instead of Continue.
+    assert!(a.can_continue());
     a.stop();
+    assert!(!a.can_continue() && a.resume(&s) == Step::Done);
+    a.ask("something else", &s);
     assert!(!a.can_continue());
 }
 
@@ -1093,6 +1095,13 @@ fn a_run_without_a_limit_pauses_when_the_same_call_keeps_failing() {
     // Continue gives it as many tries again.
     assert!(matches!(a.resume(&s), Step::Send(_)));
     assert!(matches!(next(&mut a, bad("again", "none"), &mut s), Step::Send(_)));
+    // Declining isn't failing.
+    a.ask("export it", &s);
+    let export = || ok(call("x", "run_command", json!({"command": "share.exportMap", "params": {"path": "no-dir/declined.png"}})));
+    for _ in 0..SAME_FAILURES {
+        assert_eq!(next(&mut a, export(), &mut s), Step::Confirm);
+        assert!(matches!(answer(&mut a, false, false, &mut s), Step::Send(_)), "declined calls don't pause the run");
+    }
 }
 
 #[test]

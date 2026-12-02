@@ -1062,7 +1062,15 @@ impl Agent {
             ("The user declined this action. Don't retry it; ask what they'd like instead.".to_string(), true, Vec::new())
         };
         let shown = if allow { content.clone() } else { "Declined".to_string() };
+        let key = (call.name.clone(), call.args.to_string());
         self.record(call, content, shown, error, images);
+        // The user declining it isn't the call failing.
+        if !allow && let Some(n) = self.failures.get_mut(&key) {
+            *n = n.saturating_sub(1);
+            if *n == 0 {
+                self.failures.remove(&key);
+            }
+        }
         // A call that turned the AI Assistant off ends its reply: the calls after it aren't run.
         if was_on && !s.extensions().is_on(rustgis_engine::extensions::ASSISTANT.id) {
             let why = "Not run: an earlier call turned the AI Assistant off.";
@@ -1313,6 +1321,8 @@ impl Agent {
     pub fn stop(&mut self) {
         self.live.0.store(false, Ordering::SeqCst);
         self.pending_policy = None;
+        // A paused run is ended too: Continue doesn't come back for it.
+        self.paused = false;
         if !self.busy() {
             return;
         }
