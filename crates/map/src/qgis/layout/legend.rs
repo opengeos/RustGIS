@@ -8,7 +8,7 @@ use super::surround::{Counts, Link, Linked};
 use super::*;
 use crate::layout::{
     LAYOUT_TEXT_SIZE, LEGEND_PATCH_HEIGHT_RANGE, LEGEND_PATCH_WIDTH_RANGE, LEGEND_TEXT_PT, LayerNames, LegendFit, MAX_LEGEND_COLUMNS,
-    MAX_LEGEND_EXCLUDED, MAX_LEGEND_LABEL_CHARS, MAX_LEGEND_LABELS,
+    MAX_LEGEND_EXCLUDED, MAX_LEGEND_LABEL_CHARS,
 };
 
 /// A layer of the import, as a legend lists it.
@@ -33,6 +33,10 @@ pub(super) struct ProjectLayers {
     by_name: std::collections::HashMap<String, Vec<usize>>,
     annotations: Option<String>,
 }
+
+/// The most layer names (left out, in order, labelled) all of an import's legends keep: past it
+/// a legend is left out, said, so a file of many legends can't hold a name list each.
+pub(super) const MAX_LEGEND_NAMES: usize = 100_000;
 
 /// The most entries of a legend's own list walked: as many as the layer tree reader takes.
 const MAX_ENTRIES: usize = super::super::MAX_LAYERS * 4;
@@ -118,6 +122,9 @@ pub(super) fn legend_item(
     let mut listed: Vec<usize> = Vec::new();
     let mut on_list = std::collections::HashSet::new();
     let mut labels_of = std::collections::BTreeMap::new();
+    // What each name (as RustGIS's legend matches one, any ASCII case) shows: its first listed
+    // layer's own name for it, or its name. RustGIS shows one text a name.
+    let mut shows: std::collections::HashMap<String, String> = std::collections::HashMap::new();
     if own && let Some(tree) = tree {
         let (mut groups, mut classes, mut own_rows) = (0usize, 0usize, 0usize);
         // Its entries in order, its groups' flattened (said); no more than the tree reader takes,
@@ -150,9 +157,17 @@ pub(super) fn legend_item(
             // Its own name for it: a title label, else its entry's name where not the layer's.
             let label =
                 option("legend/title-label").and_then(|o| o.attribute("value")).or(c.attribute("name")).map(str::trim).unwrap_or_default();
-            if !label.is_empty() && label != layer.name && labels_of.len() < MAX_LEGEND_LABELS {
-                counts.legend_long += usize::from(label.chars().nth(MAX_LEGEND_LABEL_CHARS).is_some());
-                labels_of.insert(layer.name.clone(), label.chars().take(MAX_LEGEND_LABEL_CHARS).collect::<String>());
+            let text = if label.is_empty() { layer.name.as_str() } else { label };
+            match shows.get(&layer.name.to_ascii_lowercase()) {
+                // A second of its name showing other text: the first's shown, said.
+                Some(first) => counts.legend_labels_dropped += usize::from(first != text),
+                None => {
+                    shows.insert(layer.name.to_ascii_lowercase(), text.to_string());
+                    if text != layer.name {
+                        counts.legend_long += usize::from(text.chars().nth(MAX_LEGEND_LABEL_CHARS).is_some());
+                        labels_of.insert(layer.name.clone(), text.chars().take(MAX_LEGEND_LABEL_CHARS).collect::<String>());
+                    }
+                }
             }
             // Its classes' own labels (`legend/label-N`): RustGIS's, said.
             classes += usize::from(
@@ -253,6 +268,7 @@ pub(super) fn legend_item(
     counts.legend_layout += usize::from(other("legendFilterByAtlas", 0.0));
     let title = item.attribute("title").unwrap_or_default();
     counts.legend_long += usize::from(title.chars().nth(MAX_LEGEND_LABEL_CHARS).is_some());
+    let (exclude_len, order_len, labels_len) = (exclude.len(), layer_order.len(), labels_of.len());
     let kind = ElementKind::Legend {
         frame: 0,
         title: title.chars().take(MAX_LEGEND_LABEL_CHARS).collect(),
@@ -288,6 +304,13 @@ pub(super) fn legend_item(
     } else {
         (place.w, place.h)
     };
+    // Within the names all legends keep; past it left out, said, and nothing else of it counted.
+    let names = exclude_len + order_len + labels_len;
+    if tally.legend_names_kept.saturating_add(names) > MAX_LEGEND_NAMES {
+        tally.legends_past += 1;
+        return;
+    }
+    tally.legend_names_kept += names;
     let element = target.layout.add(name_or(id, "Legend"), (place.x, place.y, w, h), kind);
     if let Some(e) = target.layout.element_mut(element) {
         e.background = backdrop(item, true, place.dpi, &fade);

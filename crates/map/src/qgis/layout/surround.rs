@@ -92,6 +92,7 @@ counts!(
     legend_names,
     legend_far,
     legend_long,
+    legend_labels_dropped,
     cut_texts,
     braces,
     overview_fills,
@@ -116,7 +117,9 @@ pub(super) fn known_maps(items: &[(f64, usize, Node)], pages: &Pages, dpi: f64) 
         // As `map_item` reads it: one whose extent doesn't read doesn't come in.
         .filter(|n| n.attribute("type") == Some(MAP) && map_extent(*n).is_some())
         .filter_map(|n| {
-            let uuid = n.attribute("uuid").map(str::trim).filter(|u| !u.is_empty())?;
+            // One without an id is known too (a legend naming no map shows it), and no surround
+            // names it.
+            let uuid = n.attribute("uuid").map(str::trim).unwrap_or_default();
             // Where it lands, counted nowhere: its own reading counts it.
             let place = placed(n, pages, dpi, &mut Tally::default())?;
             Some((uuid.to_string(), place.page))
@@ -180,6 +183,22 @@ pub(super) fn link(layouts: &mut [ProjectLayout], tally: &mut Tally) {
                     tally.unlinked += 1;
                 }
             },
+            // A legend whose map a full layout left out: its page's first map instead, every class
+            // listed, said (QGIS lists the legend's layers still).
+            (Link::Surround, None)
+                if target.layout.element_mut(l.element).is_some_and(|e| matches!(e.kind, ElementKind::Legend { .. }))
+                    && target.layout.first_frame().is_some() =>
+            {
+                let first = target.layout.first_frame();
+                if let Some(e) = target.layout.element_mut(l.element)
+                    && let (ElementKind::Legend { frame, all_classes, .. }, Some(of)) = (&mut e.kind, first)
+                {
+                    (*frame, *all_classes) = (of, true);
+                }
+                let mut counts = counts;
+                counts.legend_far += 1;
+                counts.add_to(tally);
+            }
             (Link::Surround | Link::Numeric, None) => {
                 target.layout.remove(l.element);
                 tally.unlinked += 1;

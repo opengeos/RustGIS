@@ -189,6 +189,12 @@ pub(super) struct Tally {
     legend_far: usize,
     /// Legends' titles and layer labels past a label's characters, cut.
     legend_long: usize,
+    /// Legends' own names for a layer sharing its name with another labelled one, the first kept.
+    legend_labels_dropped: usize,
+    /// The layer names all legends keep so far, and the legends left out past
+    /// [`legend::MAX_LEGEND_NAMES`].
+    legend_names_kept: usize,
+    legends_past: usize,
     /// The import's layers, as a legend lists them.
     layers: legend::ProjectLayers,
     /// Pages whose fill is more than a colour (several layers, a pattern, another kind).
@@ -1345,6 +1351,7 @@ impl Tally {
     pub(super) fn say(&self, report: &mut Report) {
         let skipped = [
             (self.unlinked, "scale bars, north arrows and legends whose map isn't on their page, or is left out"),
+            (self.legends_past, &format!("legends past the {} layer names an import's legends keep", legend::MAX_LEGEND_NAMES)),
             (self.legend_groups, "legends' groups, their layers listed on their own"),
             (self.legend_class_labels, "legends' own labels for their layers' classes, showing the layers'"),
             (self.legend_hidden, "legends listing layers the map hides, which a RustGIS legend leaves out"),
@@ -1441,6 +1448,7 @@ impl Tally {
                 self.legend_long,
                 &format!("legends' titles and layer labels longer than {} characters, cut there", crate::layout::MAX_LEGEND_LABEL_CHARS),
             ),
+            (self.legend_labels_dropped, "legends' own names for a layer sharing its name with another they name, the first kept"),
             (self.legend_far, "legends of a map not on their page (or not read), showing their page's first map"),
             (self.legend_sized, "legends sized to their content that QGIS hasn't sized yet, given room for a row a layer"),
             (self.bar_text_styles, "scale bars' text bold, italic, underlined, buffered or shadowed, drawn plain"),
@@ -1573,4 +1581,10 @@ fn unit_mm(unit: &str, dpi: f64) -> Option<f64> {
 #[cfg(test)]
 pub(super) fn surround_hairline() -> f64 {
     surround::HAIRLINE_PT
+}
+
+/// The layer names all of an import's legends keep, for tests.
+#[cfg(test)]
+pub(super) fn legend_names_limit() -> usize {
+    legend::MAX_LEGEND_NAMES
 }

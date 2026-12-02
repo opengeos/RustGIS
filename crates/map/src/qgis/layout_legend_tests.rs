@@ -445,3 +445,85 @@ fn a_transparent_or_switched_off_catch_all_keeps_its_row() {
         assert!(matches!(legend_of(&p).unwrap().0.kind, ElementKind::Legend { hide_other: false, .. }), "{category}");
     }
 }
+
+/// Two listed layers of one name can't both keep their own names in a RustGIS legend: the first
+/// kept, said.
+#[test]
+fn two_labels_for_one_name_keep_the_first() {
+    let tree =
+        r#"<layer-tree-group><layer-tree-layer id="roads_1" name="Main"/><layer-tree-layer id="parks_1" name="Other"/></layer-tree-group>"#;
+    let text = project(false, &legend("", &(styles(12.0, "0,0,0,255") + tree)))
+        .replace("<layername>Parks</layername>", "<layername>Roads</layername>");
+    let mut report = Report::default();
+    let p = read(&text, &mut report);
+    let ElementKind::Legend { labels, .. } = &legend_of(&p).unwrap().0.kind else { panic!("not a legend") };
+    assert_eq!(labels.get("Roads").map(String::as_str), Some("Main"));
+    assert!(
+        said(&report, "legends' own names for a layer sharing its name with another they name, the first kept (1)"),
+        "{:?}",
+        report.notes
+    );
+}
+
+/// A legend naming no map on a page whose map has no id shows that map.
+#[test]
+fn a_mapless_legend_finds_a_map_without_an_id() {
+    let item = legend(r#"syncMode="AllProjectLayers""#, &styles(12.0, "0,0,0,255")).replace(r#"map_uuid="{m}""#, r#"map_uuid="""#);
+    let text = project(false, &item).replace(r#"uuid="{m}""#, "");
+    let mut report = Report::default();
+    let p = read(&text, &mut report);
+    let (e, frame) = legend_of(&p).unwrap();
+    assert!(matches!(e.kind, ElementKind::Legend { frame: f, .. } if f == frame));
+}
+
+/// A legend whose map a full layout leaves out shows its page's first map, every class listed,
+/// said.
+#[test]
+fn a_legend_whose_map_is_left_out_shows_the_first() {
+    let mut items = String::new();
+    for i in 0..498 {
+        items.push_str(&format!(r#"<LayoutItem type="65641" labelText="L{i}" zValue="1" position="1,1,mm" size="5,5,mm"/>"#));
+    }
+    let named = legend(r#"syncMode="AllProjectLayers" legendFilterByMap="1" zValue="3""#, &styles(12.0, "0,0,0,255"))
+        .replace(r#"map_uuid="{m}""#, r#"map_uuid="{b}""#);
+    items.push_str(&named);
+    items.push_str(r#"<LayoutItem type="65639" uuid="{b}" zValue="4" position="170,100,mm" size="50,50,mm"><Extent xmin="0" ymin="0" xmax="1" ymax="1"/></LayoutItem>"#);
+    let mut report = Report::default();
+    let p = read(&project(false, &items), &mut report);
+    let (e, frame) = legend_of(&p).unwrap();
+    assert!(matches!(e.kind, ElementKind::Legend { frame: f, all_classes: true, .. } if f == frame));
+    assert!(said(&report, "legends of a map not on their page (or not read), showing their page's first map (1)"), "{:?}", report.notes);
+    assert!(said(&report, "elements past the 500 a layout keeps (1)"), "{:?}", report.notes);
+}
+
+/// The layer names all of an import's legends keep are bounded: legends past it are left out,
+/// said as only that.
+#[test]
+fn legends_past_the_names_an_import_keeps_are_left_out() {
+    let layers: String = (0..300).map(|i| format!(r#"<maplayer type="vector" geometry="Point"><id>l{i}</id><layername>L{i}</layername><datasource>Point?crs=EPSG:2056</datasource><provider>memory</provider></maplayer>"#)).collect();
+    let tree = r#"<layer-tree-group><layer-tree-layer id="roads_1" name="Roads"/></layer-tree-group>"#;
+    let one = legend("", &(styles(12.0, "0,0,0,255") + tree));
+    let items = one.repeat(400);
+    let text = project(false, &items).replace("<projectlayers>", &format!("<projectlayers>{layers}"));
+    let mut report = Report::default();
+    let p = read(&text, &mut report);
+    let kept = p.layouts[0].layout.elements.iter().filter(|e| matches!(e.kind, ElementKind::Legend { .. })).count();
+    // Each keeps 303 names (302 left out, 1 in order).
+    assert_eq!(kept, super::layout::legend_names_limit() / 303);
+    assert!(said(&report, &format!("legends past the 100000 layer names an import's legends keep ({})", 400 - kept)), "{:?}", report.notes);
+}
+
+/// A layer of a name shown under that name, then another of it with its own: the first's text is
+/// what RustGIS shows for both, the second's said.
+#[test]
+fn a_plain_name_first_keeps_its_text() {
+    let tree =
+        r#"<layer-tree-group><layer-tree-layer id="roads_1" name="Roads"/><layer-tree-layer id="parks_1" name="Main"/></layer-tree-group>"#;
+    let text = project(false, &legend("", &(styles(12.0, "0,0,0,255") + tree)))
+        .replace("<layername>Parks</layername>", "<layername>Roads</layername>");
+    let mut report = Report::default();
+    let p = read(&text, &mut report);
+    let ElementKind::Legend { labels, .. } = &legend_of(&p).unwrap().0.kind else { panic!("not a legend") };
+    assert!(labels.is_empty(), "{labels:?}");
+    assert!(said(&report, "the first kept (1)"), "{:?}", report.notes);
+}
