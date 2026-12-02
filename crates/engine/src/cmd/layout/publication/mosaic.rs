@@ -11,17 +11,75 @@ const MAX_PANELS: usize = 6;
 pub(super) const KEY_MAP_SHARE: f64 = 0.55;
 
 /// What a mosaic sheet given no list of panels, or one of the wrong length, is told.
-pub(super) const PANELS_WANTED: &str = "a mosaic sheet takes panels: a list of 1 to 6 extents, each [west, south, east, north] in degrees";
+pub(super) const PANELS_WANTED: &str = "a mosaic sheet takes panels: a list of 1 to 6 extents, each [west, south, east, north] in degrees, or an object with an \"extent\" or a \"bookmark\"";
 
-/// The `"panels"` of a mosaic sheet; `None` when not given.
-pub(super) fn publication_panels(p: &Value) -> Result<Option<Vec<Extent>>, String> {
+/// The most characters a panel's label takes.
+const MAX_LABEL: usize = 80;
+
+/// One detail map of a mosaic: what it shows, its label, and the scale it is drawn at when given
+/// (#3579).
+pub(super) struct Panel {
+    pub(super) extent: Extent,
+    pub(super) label: Option<String>,
+    pub(super) scale: Option<f64>,
+}
+
+/// The `"panels"` of a mosaic sheet; `None` when not given. Each is an extent `[west, south, east,
+/// north]`, or an object with an `"extent"` or a `"bookmark"` (of the map), and a `"label"` and a
+/// `"scale"` if it has them.
+pub(super) fn publication_panels(s: &Session, p: &Value) -> Result<Option<Vec<Panel>>, String> {
     let Some(v) = p.get("panels").filter(|v| !v.is_null()) else { return Ok(None) };
     let list = v.as_array().filter(|a| (1..=MAX_PANELS).contains(&a.len())).ok_or(PANELS_WANTED)?;
-    list.iter()
-        .enumerate()
-        .map(|(i, v)| degrees_extent(v).ok_or_else(|| format!("panels[{i}] is [west, south, east, north] in degrees")))
-        .collect::<Result<_, _>>()
-        .map(Some)
+    list.iter().enumerate().map(|(i, v)| panel_of(s, i, v)).collect::<Result<_, _>>().map(Some)
+}
+
+fn panel_of(s: &Session, i: usize, v: &Value) -> Result<Panel, String> {
+    let bad_extent = || format!("panels[{i}] is [west, south, east, north] in degrees");
+    let Some(o) = v.as_object() else {
+        return Ok(Panel { extent: degrees_extent(v).ok_or_else(bad_extent)?, label: None, scale: None });
+    };
+    let given = |key: &str| o.get(key).filter(|v| !v.is_null());
+    let extent = match (given("extent"), given("bookmark")) {
+        (Some(e), None) => degrees_extent(e).ok_or_else(bad_extent)?,
+        (None, Some(b)) => bookmark_extent(s, i, b)?,
+        (None, None) => return Err(format!("panels[{i}] takes an \"extent\" or a \"bookmark\"")),
+        (Some(_), Some(_)) => return Err(format!("panels[{i}] takes an \"extent\" or a \"bookmark\", not both")),
+    };
+    let label = match given("label") {
+        None => None,
+        Some(l) => {
+            let text = l.as_str().ok_or_else(|| format!("panels[{i}].label is text"))?.trim();
+            let text = crate::cmd::within(&format!("panels[{i}].label"), "a panel's label", text, MAX_LABEL)?;
+            (!text.is_empty()).then_some(text)
+        }
+    };
+    let scale = match given("scale") {
+        None => None,
+        Some(x) => {
+            Some(x.as_f64().filter(|x| x.is_finite() && *x > 0.0).ok_or_else(|| format!("panels[{i}].scale is a number above 0 (1:N)"))?)
+        }
+    };
+    Ok(Panel { extent, label, scale })
+}
+
+/// What the map's bookmark `name` covers, in degrees: its camera seen at the map view's size.
+fn bookmark_extent(s: &Session, i: usize, name: &Value) -> Result<Extent, String> {
+    let name = name.as_str().ok_or_else(|| format!("panels[{i}].bookmark is a bookmark's name"))?;
+    let map = s.map();
+    let Some(mark) = map.bookmarks.iter().find(|b| b.name == name) else {
+        let there: Vec<&str> = map.bookmarks.iter().map(|b| b.name.as_str()).collect();
+        let has = if there.is_empty() { "none".to_string() } else { there.join(", ") };
+        return Err(format!("panels[{i}]: the map has no bookmark \"{name}\"; it has {has}"));
+    };
+    let mut all = Extent::EMPTY;
+    for c in crate::cmd::workspace::places_in(map, mark.camera.extent(s.view_size.0, s.view_size.1), 8) {
+        all.expand(c);
+    }
+    let (w, so, e, n) = (all.min_x.max(-180.0), all.min_y.max(-90.0), all.max_x.min(180.0), all.max_y.min(90.0));
+    if !(w < e && so < n) {
+        return Err(format!("panels[{i}]: the bookmark \"{name}\" shows no place on the Earth"));
+    }
+    Ok(Extent::new(w, so, e, n))
 }
 
 /// The box around every panel with a tenth of it more on each side: the key map's extent when none
@@ -87,8 +145,18 @@ pub(super) fn mosaic_cells((x, y, w, h): Cell, n: usize, gap: f64) -> (Cell, Vec
 }
 
 /// Adds each panel's frame in its cell at its view, numbers it in its top left corner on a white
-/// plate, and has the key map `key` outline them all, numbered in the same order.
-pub(super) fn add_panels(l: &mut Layout, map: &str, key: u32, cells: &[Cell], views: &[(Coord, f64)], k: f64, ink: Rgba) {
+/// plate (widened to read "1 · label" for a panel with one), and has the key map `key` outline them
+/// all, numbered in the same order. The warnings are those of the labels it had to cut.
+pub(super) fn add_panels(
+    l: &mut Layout,
+    map: &str,
+    key: u32,
+    cells: &[Cell],
+    views: &[(Coord, f64)],
+    labels: &[Option<String>],
+    k: f64,
+    ink: Rgba,
+) -> Vec<String> {
     let outlined: Vec<ExtentIndicator> = cells
         .iter()
         .zip(views)
@@ -122,11 +190,28 @@ pub(super) fn add_panels(l: &mut Layout, map: &str, key: u32, cells: &[Cell], vi
     let (white, clear) = (Rgba::rgb(0xFF, 0xFF, 0xFF), Rgba::new(0, 0, 0, 0));
     let line = crate::render::layout::line_pitch_mm(pt);
     let (w, h) = (6.0 * k, line + k);
-    for (i, &(x, y, ..)) in cells.iter().enumerate() {
+    let mut warnings = Vec::new();
+    for (i, &(x, y, cw, _)) in cells.iter().enumerate() {
         let (x, y, n) = (x + 1.5 * k, y + 1.5 * k, i + 1);
-        l.add(format!("Panel {n} Box"), (x, y, w, h), pub_box(white, clear, 0.0));
-        let number = pub_text(Broken::from(vec![n.to_string()]), pt, ink, true, TextAlign::Center);
-        l.add(format!("Panel {n} Number"), (x, y + 0.5 * k, w, line), number);
+        // A label widens the plate to the text, as far as the cell leaves room (1.5 k each side).
+        let label = labels.get(i).and_then(|l| l.as_deref());
+        let (text, plate, align) = match label.map(|l| fit_label(&format!("{n} · {l}"), cw - 3.0 * k, pt, 0.75 * k)) {
+            Some(Some((text, width, cut))) => {
+                if cut {
+                    warnings.push(format!("panels[{i}]'s label is cut to fit its panel: \"{text}\""));
+                }
+                (text, width.max(w), TextAlign::Left)
+            }
+            Some(None) => {
+                warnings.push(format!("panels[{i}]'s label doesn't fit its panel and is left out"));
+                (n.to_string(), w, TextAlign::Center)
+            }
+            None => (n.to_string(), w, TextAlign::Center),
+        };
+        l.add(format!("Panel {n} Box"), (x, y, plate, h), pub_box(white, clear, 0.0));
+        let number = pub_text(Broken::from(vec![text]), pt, ink, true, align);
+        let pad = if align == TextAlign::Left { 0.75 * k } else { 0.0 };
+        l.add(format!("Panel {n} Number"), (x + pad, y + 0.5 * k, plate - 2.0 * pad, line), number);
     }
     if let Some(e) = l.element_mut(key) {
         e.kind.set_extent_indicators(outlined);
@@ -134,6 +219,38 @@ pub(super) fn add_panels(l: &mut Layout, map: &str, key: u32, cells: &[Cell], vi
             *extent_numbers = true;
         }
     }
+    warnings
+}
+
+/// The plate text for `text` in bold `pt` points on one line within `room` mm (less `pad` each
+/// side), with the width it takes and whether it was cut with "…"; `None` where not even its first
+/// characters fit.
+fn fit_label(text: &str, room: f64, pt: f64, pad: f64) -> Option<(String, f64, bool)> {
+    let wide = room - 2.0 * pad;
+    let one_line = |s: &str, width: f64| {
+        crate::render::layout::wrapped_lines(s, width, pt, true, rustgis_map::layout::FontFamily::Sans, TextAlign::Left).len() <= 1
+    };
+    // The narrowest width holding the text on one line, to a tenth of a millimetre.
+    let narrowest = |s: &str| {
+        let (mut low, mut high) = (0.0, wide);
+        while high - low > 0.1 {
+            let mid = (low + high) / 2.0;
+            if one_line(s, mid) { high = mid } else { low = mid }
+        }
+        high
+    };
+    if wide <= 0.0 {
+        return None;
+    }
+    if one_line(text, wide) {
+        return Some((text.to_string(), narrowest(text) + 2.0 * pad, false));
+    }
+    // Cut: the most characters that, with the ellipsis, still fit.
+    let chars: Vec<char> = text.chars().collect();
+    (1..chars.len()).rev().find_map(|n| {
+        let cut = format!("{}…", chars[..n].iter().collect::<String>().trim_end());
+        one_line(&cut, wide).then(|| (cut.clone(), narrowest(&cut) + 2.0 * pad, true))
+    })
 }
 
 /// The side (mm) of the square a number on the key map takes: a mosaic's one digit, drawn bold at
