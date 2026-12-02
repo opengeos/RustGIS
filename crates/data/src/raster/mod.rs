@@ -867,6 +867,10 @@ pub struct Raster {
     /// The file says 0 is white (a TIFF's MinIsWhite): the values are as stored, and a stretch of
     /// them is drawn the other way round. A raster with other values made from it starts without.
     pub white_is_zero: bool,
+    /// The bits a sample holds in the file, when fewer than 8 (a TIFF's 1, 2 or 4): a scan or a
+    /// mask, whose default look is a grey picture of them, as other GIS show them, rather than
+    /// classes. A raster made from it may keep it; the look follows its values (lowest to highest).
+    pub sample_bits: Option<u8>,
     transformer: Transformer,
     extent: Extent,
 }
@@ -1057,6 +1061,7 @@ impl Raster {
             rounded_some: Vec::new(),
             copyright: None,
             white_is_zero: false,
+            sample_bits: None,
             transformer,
             extent: Extent::EMPTY,
         };
@@ -1333,6 +1338,7 @@ impl Raster {
             r.step = if exact { self.step } else { 1 };
             (r.source, r.lost, r.copyright) = (self.source, self.lost, self.copyright);
             r.white_is_zero = self.white_is_zero;
+            r.sample_bits = self.sample_bits;
             (r.rounded, r.rounded_some) = (self.rounded, self.rounded_some);
             r
         };

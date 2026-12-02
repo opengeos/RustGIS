@@ -2509,9 +2509,10 @@ impl RasterStyle {
 
     /// The default look, as the file's PhotometricInterpretation says: the file's colours, RGB for
     /// colour images and for grey ones of exactly three bands (most remote sensing images are
-    /// grey, whatever their bands: three are taken as red, green and blue), unique values for a
-    /// few categories, otherwise a grey stretch of the first band (an image of more bands is
-    /// combined as the user picks).
+    /// grey, whatever their bands: three are taken as red, green and blue), a grey picture of a
+    /// single band of fewer than 8 bits a sample (a scan or a mask: black and white at 1 bit),
+    /// unique values for a few categories, otherwise a grey stretch of the first band (an image of
+    /// more bands is combined as the user picks).
     pub fn default_for(r: &Raster) -> RasterStyle {
         RasterStyle::default_with(r, &RasterDefaults::default())
     }
@@ -2526,6 +2527,12 @@ impl RasterStyle {
                 (RasterRenderer::Rgb { red: 0, green: 1, blue: 2 }, if byte_rgb { Stretch::None } else { Stretch::default() })
             }
             ColorHint::Gray if r.band_count() == 3 => (RasterRenderer::Rgb { red: 0, green: 1, blue: 2 }, Stretch::default()),
+            // Lowest to highest, so 1 bit is black and white (white and black where 0 is white,
+            // see [`Normalizer::drawn`]). Worked out from the pixels, not fixed bounds, so a saved
+            // layer of a file whose 0 is white isn't told to set its ranges again.
+            ColorHint::Gray if r.band_count() == 1 && r.sample_bits.is_some() => {
+                (RasterRenderer::Stretch { band: 0, ramp: Ramp::gray(), invert: false }, Stretch::MinMax)
+            }
             _ => match r.bands.first().and_then(|b| b.stats.categories.as_ref()).filter(|c| c.len() <= 16 && r.data_type.contains("Int")) {
                 Some(_) => (unique_values(r, 0, Ramp::Harbour), Stretch::None),
                 None => (RasterRenderer::Stretch { band: 0, ramp: d.ramp.clone(), invert: d.invert }, d.stretch),
@@ -3683,6 +3690,28 @@ mod tests {
         assert!(said(&mut found));
         assert!(!said(&mut found.relinked(path.to_str().unwrap(), None).unwrap()));
         std::fs::remove_file(&path).unwrap();
+    }
+
+    /// A single grey band of fewer than 8 bits a sample is a grey picture by default: 1 bit black
+    /// and white (white and black where 0 is white), where other values this few are classes.
+    #[test]
+    fn a_one_bit_scan_is_black_and_white() {
+        let gt = GeoTransform { origin_x: 0.0, origin_y: 2.0, pixel_width: 1.0, pixel_height: -1.0 };
+        let mut r = Raster::new("scan", 2, 2, vec![vec![0.0, 1.0, 1.0, 0.0]], gt, Crs::LonLat, None, ColorHint::Gray, "UInt8").unwrap();
+        assert!(matches!(RasterStyle::default_for(&r).renderer, RasterRenderer::UniqueValues { .. }), "classes, from no file");
+        r.sample_bits = Some(1);
+        let style = RasterStyle::default_for(&r);
+        assert!(matches!(style.renderer, RasterRenderer::Stretch { .. }) && style.stretch == Stretch::MinMax, "{style:?}");
+        let drawn = |r: &Raster| {
+            let c = Colorizer::new(&style, r, None);
+            [0.0, 1.0].map(|v| c.color(&[v], None).unwrap())
+        };
+        assert_eq!(drawn(&r), [[0, 0, 0, 255], [255, 255, 255, 255]]);
+        r.white_is_zero = true;
+        assert_eq!(drawn(&r), [[255, 255, 255, 255], [0, 0, 0, 255]]);
+        // A palette file keeps its colours.
+        r.color = ColorHint::Palette(vec![[200, 0, 0, 255], [0, 0, 200, 255]]);
+        assert_eq!(RasterStyle::default_for(&r).renderer, RasterRenderer::Colormap);
     }
 
     /// A file whose 0 is white draws its lowest value white, its legend the same way round, and an
