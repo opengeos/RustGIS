@@ -679,10 +679,7 @@ fn ask(s: &mut Session, args: &[String], saved: Option<&Saved>, env: &Environmen
     // A level asked for that the model doesn't take isn't sent: said.
     if cfg.effort_dropped() {
         let mark = s.notice_mark();
-        s.notify(
-            format!("the effort {:?} isn't among those listed for {}; {} is used", cfg.effort.trim(), cfg.model, cfg.effort_sent()),
-            false,
-        );
+        s.notify(format!("the effort {:?} isn't offered for {}; {} is used", cfg.effort.trim(), cfg.model, cfg.effort_sent()), false);
         for n in s.notices_since(mark) {
             eprintln!("rustgis-cli: {}", n.text);
         }

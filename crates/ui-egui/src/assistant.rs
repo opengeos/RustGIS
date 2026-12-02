@@ -1010,18 +1010,14 @@ pub(crate) fn poll(app: &mut RustGisApp, ctx: &egui::Context) {
                 if catalog.is_empty() {
                     return Err("No models are available for this account.".into());
                 }
+                let mut dropped = None;
                 if let Some(a) = app.assistant.agent.as_mut() {
                     provider::use_catalog(&mut a.config, &catalog, false);
                     app.assistant.unsaved = true;
-                    // Once the catalog says which levels the model takes, one asked for that it
-                    // doesn't is said, as the command line says it.
-                    if a.config.effort_dropped() {
-                        let text = crate::i18n::fmt(
-                            "The effort {effort} isn't among those listed for {model}; {used} is used.",
-                            &[("effort", a.config.effort.trim()), ("model", &a.config.model), ("used", a.config.effort_sent())],
-                        );
-                        app.session.notify(text, false);
-                    }
+                    dropped = Some(a.config.clone());
+                }
+                if let Some(cfg) = dropped {
+                    say_dropped_effort(app, &cfg);
                 }
                 let ids = catalog.iter().map(|m| m.id.clone()).collect();
                 app.assistant.catalog = catalog;
@@ -1315,6 +1311,18 @@ pub fn choose_provider(app: &mut RustGisApp, cfg: &mut Config, id: &str, ctx: &e
     }
 }
 
+/// Says that the effort chosen isn't sent, because the model doesn't list it, and which is, as
+/// the command line says it. Nothing when it is sent.
+fn say_dropped_effort(app: &mut RustGisApp, cfg: &Config) {
+    if cfg.effort_dropped() {
+        let text = crate::i18n::fmt(
+            "The effort {effort} isn't offered for {model}; {used} is used.",
+            &[("effort", cfg.effort.trim()), ("model", &cfg.model), ("used", cfg.effort_sent())],
+        );
+        app.session.notify(text, false);
+    }
+}
+
 /// Applies what a settings form made of the provider's settings and of "Remember the key"; `before`
 /// is what the form started from. Nothing changes when they are the same.
 pub fn apply_settings(app: &mut RustGisApp, mut cfg: Config, before: (Config, bool), ctx: &egui::Context) {
@@ -1323,6 +1331,10 @@ pub fn apply_settings(app: &mut RustGisApp, mut cfg: Config, before: (Config, bo
     }
     if (cfg.clone(), app.assistant.remember_key) == before {
         return;
+    }
+    // Another model, or another level, that leaves the one chosen unsent is said.
+    if (cfg.model != before.0.model || cfg.effort != before.0.effort) && !before.0.effort_dropped() {
+        say_dropped_effort(app, &cfg);
     }
     if app.assistant.remember_key != before.1 {
         save_pref(app, provider::REMEMBER_KEY_PREF, provider::remember_key_value(app.assistant.remember_key));

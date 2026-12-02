@@ -1394,6 +1394,29 @@ pub(crate) mod tests {
         )
     }
 
+    /// A model chosen that doesn't offer the effort asked for is said, once, and one that does
+    /// isn't.
+    #[test]
+    fn an_effort_the_model_doesnt_offer_is_said() {
+        let mut app = plan_app();
+        app.assistant.catalog = vec![
+            provider::Model { id: "both".into(), name: "Both".into(), reasoning: Some(true), efforts: vec!["low".into(), "high".into()] },
+            provider::Model { id: "low".into(), name: "Low".into(), reasoning: Some(true), efforts: vec!["low".into()] },
+        ];
+        let ctx = egui::Context::default();
+        let said = |app: &RustGisApp| app.session.notices.iter().filter(|n| n.text.contains("isn't offered")).count();
+        let mut cfg = app.assistant.config().cloned().unwrap();
+        cfg.key = "token".into();
+        cfg.model = "both".into();
+        cfg.effort = "high".into();
+        let before = (app.assistant.config().cloned().unwrap(), app.assistant.remember_key());
+        assistant::apply_settings(&mut app, cfg.clone(), before, &ctx);
+        assert_eq!(said(&app), 0, "high is offered");
+        let before = (app.assistant.config().cloned().unwrap(), app.assistant.remember_key());
+        assistant::apply_settings(&mut app, Config { model: "low".into(), ..cfg }, before, &ctx);
+        assert_eq!(said(&app), 1, "high isn't, on low");
+    }
+
     /// The tokens a message took show under it, until the setting turns them off, which is kept.
     #[test]
     fn the_tokens_line_follows_its_setting() {
