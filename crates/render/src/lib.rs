@@ -6344,18 +6344,13 @@ fn render_frame(
             let (first_label, first_obstacle) = (label_candidates.len(), label_obstacles.len());
             // Its points as obstacles for labels (#3526), whether or not it labels them: those
             // drawn, as far as their markers reach. (Clusters and heat maps draw no points.)
-            // (A layer standing up over a tilted view has them from the markers drawn there.)
             // (A graphics layer's points are its text and images, no obstacle: its symbols draw none.)
             // A layer wholly transparent shows no points to keep off, and takes none of the room of those that do:
             // not gathered, nor kept, so that a kept frame gathers them when it shows again.
             let unseen = opacity <= 0.0;
-            if labels.obstacle_weight > 0
-                && !unseen
-                && !display.paused
-                && layer.aggregation.is_none()
-                && !layer.graphics
-                && !upright.contains(&lid)
-            {
+            if labels.obstacle_weight > 0 && !unseen && !display.paused && layer.aggregation.is_none() && !layer.graphics {
+                // (A layer standing up over a tilted view has its points from the markers drawn there.)
+                let stands = upright.contains(&lid);
                 // Only those near enough the frame to reach a label, so they cost what is in view.
                 let near = f64::from(LabelGrid::MARGIN);
                 let (right, bottom) = (ctx.view.width + near, ctx.view.height + near);
@@ -6384,8 +6379,8 @@ fn render_frame(
                     }
                     let Some(g) = g else { continue };
                     let (points, line) = match g {
-                        Geometry::Point(c) => (std::slice::from_ref(c), None),
-                        Geometry::MultiPoint(v) => (v.as_slice(), None),
+                        Geometry::Point(c) if !stands => (std::slice::from_ref(c), None),
+                        Geometry::MultiPoint(v) if !stands => (v.as_slice(), None),
                         Geometry::Line(parts) => (&[][..], Some(parts)),
                         _ => continue,
                     };
@@ -9662,7 +9657,8 @@ fn line_obstacle_reach(sym: &Symbol, strokes: &[LineStroke], px_per_point: f32) 
 /// `screen`), `step` points apart, those within `rect` (left, top, right, bottom) only: a segment
 /// is cut to it first, so a line crossing the view from far off costs what shows. `emit` says
 /// whether to go on, and this answers whether it did to the end. A stopped frame (see `cancel`) stops it, checked every few thousand vertices:
-/// a line may have millions.
+/// a line may have millions. (On a globe a part is bent into its arcs before this, whole and with
+/// no check, as the drawing bends it.)
 fn sample_line(
     parts: &[Vec<Coord>],
     screen: &impl Fn(Coord) -> Option<(f64, f64)>,

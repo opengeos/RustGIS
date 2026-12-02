@@ -1341,3 +1341,22 @@ fn a_marked_stroke_reaches_only_as_it_shows() {
     marked.markers.as_mut().unwrap().outline = Some(Rgba::new(0, 0, 0, 255));
     assert_eq!(line_obstacle_reach(&sym, &[marked], 1.0), Some(bare + 2.0));
 }
+
+/// A layer of points that stands up over a tilted view has lines too: its markers are gathered
+/// where they stand, and its lines on the ground, as another layer's are.
+#[test]
+fn the_lines_of_a_layer_standing_up_in_a_tilted_view_are_obstacles() {
+    let (mut m, _) = town();
+    let mut v = view();
+    v.camera.pitch = 30.0;
+    let here = free(&m, &v);
+    let mut d = Dataset::new("mixed", GeometryType::Point, vec![Field::new("name", FieldType::Text)]);
+    d.push(Some(Geometry::Point(at(&v, (20.0, 580.0)))), vec![Value::Null]);
+    d.push(Some(Geometry::Line(vec![vec![at(&v, (here.0 - 300.0, here.1)), at(&v, (here.0 + 300.0, here.1))]])), vec![Value::Null]);
+    let id = m.add_dataset(d);
+    let l = m.layer_mut(id).unwrap();
+    l.renderer = rustgis_map::Renderer::Single(rustgis_map::Symbol { stroke_width: 8.0, ..l.symbol(0) });
+    l.labels.enabled = false;
+    l.labels.obstacle_weight = 5;
+    assert_eq!(placed(&mut m, &v), None);
+}
