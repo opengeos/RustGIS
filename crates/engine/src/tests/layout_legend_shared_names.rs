@@ -46,6 +46,8 @@ fn every_legend_list_binds_all_the_layers_of_a_name() {
         json!({"labels": {"Rivers": "Water"}}),
         json!({"classLabels": {"Rivers": null}}),
         json!({"exclude": ["RIVERS"]}),
+        // Two lists that name them bind each once.
+        json!({"exclude": ["Rivers"], "labels": {"rivers": "Water"}}),
     ] {
         for (id, p) in calls(legend, &given) {
             assert_eq!(bound(&s, id, &p), both, "{id} {p}");
