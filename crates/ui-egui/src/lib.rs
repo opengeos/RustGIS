@@ -6410,6 +6410,8 @@ impl RustGisApp {
     /// reserved map or discarding failed reservations even when another map is active.
     /// A native dialog or an engine-issued deferred request. The claim rides outside JSON.
     fn add_url(&mut self, p: &Value, request: Option<&rustgis_engine::UrlRequest>, existing: Option<u64>) -> Result<Value, String> {
+        let paged = rustgis_engine::cmd::layer::paged_params(p);
+        let p = paged.as_ref();
         let claim = match request {
             Some(request) => Some(self.session.download_started_for(request)?),
             None => existing,

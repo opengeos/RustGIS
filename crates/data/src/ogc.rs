@@ -3520,6 +3520,29 @@ fn is_true(text: &str, key: &str) -> bool {
     })
 }
 
+/// Whether an address is one whose features RustGIS can read page by page past one answer: an
+/// ArcGIS layer's query, a WFS `GetFeature` request or an OGC API `items` address.
+pub fn pageable(url: &str) -> bool {
+    is_arcgis_query(url) || is_wfs_query(url) || is_legacy_wfs_query(url) || ends_with_items(base(url))
+}
+
+/// What to say beside a [`pageable`] address's answer added as it came, when it is only part of
+/// what the service holds, with how to read every page unless the address asks for a window of
+/// its own. A protocol buffer answer's cut is already said by its reader: only how is added.
+pub fn unread_pages(url: &str, bytes: &[u8]) -> Option<String> {
+    const HOW: &str = "to read every page, add the address with \"allPages\": true (Add Data From URL › Advanced)";
+    if !pageable(url) {
+        return None;
+    }
+    let windowed = is_arcgis_query(url) && ["resultOffset", "resultRecordCount"].iter().any(|k| query_value(url, k).is_some());
+    if crate::esripbf::is_esripbf(bytes) {
+        // No feature is decoded to learn that the answer was cut.
+        let cut = !windowed && crate::esripbf::read_page_within(bytes, "", 0).is_ok_and(|p| p.exceeded_transfer_limit);
+        return cut.then(|| HOW.to_string());
+    }
+    partial_note(bytes).map(|note| if windowed { note } else { format!("{note}; {HOW}") })
+}
+
 /// A note when a service's GeoJSON answer is only part of what it holds: an ArcGIS layer past its
 /// record limit (`exceededTransferLimit`), or an OGC API or WFS 2.0 page (`numberMatched` above
 /// `numberReturned`, or a `next` link).
@@ -7043,6 +7066,31 @@ mod tests {
         assert_eq!((bbox("a"), bbox("b"), bbox("c")), (hamburg, hamburg, hamburg));
         // A box in another system, or of neither four nor six numbers: no bounds.
         assert_eq!((bbox("d"), bbox("e")), (Some(None), Some(None)));
+    }
+
+    #[test]
+    fn addresses_read_page_by_page_say_when_an_answer_added_as_it_came_is_cut() {
+        let arcgis = "https://x.org/arcgis/rest/services/A/FeatureServer/2/query?where=1%3D1&f=geojson";
+        let wfs = "https://x.org/wfs?SERVICE=WFS&REQUEST=GetFeature&VERSION=2.0.0&TYPENAMES=a";
+        let legacy = "https://x.org/wfs?SERVICE=WFS&REQUEST=GetFeature&VERSION=1.1.0&TYPENAME=a";
+        let items = "https://x.org/collections/a/items?f=json";
+        for url in [arcgis, wfs, legacy, items] {
+            assert!(pageable(url), "{url}");
+        }
+        for url in ["https://x.org/a.geojson", "https://x.org/a.csv", "", "not an address", "https://x.org/query?f=geojson"] {
+            assert!(!pageable(url), "{url}");
+        }
+        let cut = br#"{"type":"FeatureCollection","features":[],"properties":{"exceededTransferLimit":true}}"#;
+        let whole = br#"{"type":"FeatureCollection","features":[]}"#;
+        let said = unread_pages(arcgis, cut).unwrap();
+        assert!(said.contains("record limit") && said.contains("\"allPages\": true"), "{said}");
+        assert_eq!(unread_pages(arcgis, whole), None);
+        // An address that can't be paged says nothing, as before.
+        assert_eq!(unread_pages("https://x.org/a.geojson", cut), None);
+        // A query with a window of its own is read as asked: the cut is said, with no way to
+        // read more that it wouldn't follow.
+        let said = unread_pages(&format!("{arcgis}&resultRecordCount=2"), cut).unwrap();
+        assert!(said.contains("record limit") && !said.contains("allPages"), "{said}");
     }
 
     #[test]
