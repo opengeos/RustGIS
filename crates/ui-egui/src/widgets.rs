@@ -69,22 +69,25 @@ pub(crate) fn fit(ui: &Ui, want: f32) -> f32 {
 /// fixed height, which can't wrap. Its scroll bar is a thin one under the row, not over the
 /// buttons, and a control reached with Tab is scrolled into view.
 pub(crate) fn scrolling_row<R>(ui: &mut Ui, id: &str, add: impl FnOnce(&mut Ui) -> R) -> R {
-    ui.spacing_mut().scroll =
-        egui::style::ScrollStyle { bar_width: 3.0, bar_inner_margin: 1.0, bar_outer_margin: 0.0, ..egui::style::ScrollStyle::solid() };
-    egui::ScrollArea::horizontal()
-        .id_salt(id)
-        .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::VisibleWhenNeeded)
-        .show(ui, |ui| {
-            let out = ui.horizontal_centered(add).inner;
-            if let Some(focused) = ui.memory(|m| m.focused()).and_then(|id| ui.ctx().read_response(id))
-                && focused.gained_focus()
-                && ui.max_rect().intersects(focused.rect)
-            {
-                focused.scroll_to_me(None);
-            }
-            out
-        })
-        .inner
+    ui.scope(|ui| {
+        ui.spacing_mut().scroll =
+            egui::style::ScrollStyle { bar_width: 3.0, bar_inner_margin: 1.0, bar_outer_margin: 0.0, ..egui::style::ScrollStyle::solid() };
+        egui::ScrollArea::horizontal()
+            .id_salt(id)
+            .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::VisibleWhenNeeded)
+            .show(ui, |ui| {
+                let out = ui.horizontal_centered(add).inner;
+                if let Some(focused) = ui.memory(|m| m.focused()).and_then(|id| ui.ctx().read_response(id))
+                    && focused.gained_focus()
+                    && ui.max_rect().intersects(focused.rect)
+                {
+                    focused.scroll_to_me(None);
+                }
+                out
+            })
+            .inner
+    })
+    .inner
 }
 
 /// What a row that can be dragged to another place (`reorder`) senses (#2958): clicks, and drags
@@ -916,7 +919,8 @@ pub fn primary_button(ui: &mut Ui, label: &str, enabled: bool, min_size: egui::V
     let room = ui.available_width().max(min_size.x);
     let wrapped = ui.painter().layout(label.to_string(), font.clone(), egui::Color32::WHITE, (room - 28.0).max(40.0));
     let lines = wrapped.rows.len();
-    let size = vec2(min_size.x.max((wrapped.size().x + 28.0).min(room)), min_size.y.max(28.0).max(wrapped.size().y + 12.0));
+    let tall = if lines > 1 { wrapped.size().y + 12.0 } else { 0.0 };
+    let size = vec2(min_size.x.max((wrapped.size().x + 28.0).min(room)), min_size.y.max(28.0).max(tall));
     let (r, resp) = ui.allocate_exact_size(size, if enabled { Sense::click() } else { Sense::hover() });
     // Screen readers (and UI tests) find it by its label.
     resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, enabled, label));

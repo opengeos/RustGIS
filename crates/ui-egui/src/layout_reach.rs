@@ -208,7 +208,10 @@ fn problems(h: &mut Harness, surface: &str, bare: &Bare) -> Vec<String> {
     let mut clips: HashMap<(LayerId, [i32; 4]), (&Control, &Control, usize)> = HashMap::new();
     // The controls each edge cuts: in one scrolled area, so they are compared whole.
     let mut members: HashMap<(LayerId, [i32; 4]), Vec<&Control>> = HashMap::new();
-    for c in here.iter().filter(|c| c.cut().x <= SLACK && c.cut().y > SLACK) {
+    // A text box of several lines that is taller than its view scrolls its own text: cut off at
+    // the top or bottom with a few lines in view is how it is used.
+    let scrolls_itself = |c: &Control| c.role == Role::MultilineTextInput && c.seen.height() >= 3.0 * 16.0;
+    for c in here.iter().filter(|c| c.cut().x <= SLACK && c.cut().y > SLACK && !scrolls_itself(c)) {
         let past = |e: f32, v: f32, sign: f32| if (v - e) * sign > SLACK { e.round() as i32 } else { i32::MIN };
         let edges = [
             past(c.seen.min.x, c.rect.min.x, -1.0),
@@ -437,6 +440,12 @@ fn surfaces() -> Vec<Surface> {
     let designer = ("ui.modelDesigner", Value::Null);
     let symbology = ("ui.pane.symbology", Value::Null);
     let with_pane = |a: &RustGisApp| a.ui.right.is_some();
+    // A script longer than the pane: the box grows to the buttons, which must stay in reach.
+    all.push((
+        "pane Script, long script".into(),
+        vec![("ui.pane.script", Value::Null)],
+        Box::new(|a| a.ui.right == Some(RightPane::Script)),
+    ));
     all.push(("left catalog".into(), vec![("ui.pane.catalog", Value::Null)], Box::new(|a| a.ui.left == Some(LeftPane::Catalog))));
     all.push(("left sources".into(), vec![("ui.pane.sources", Value::Null)], Box::new(|a| a.ui.left == Some(LeftPane::Sources))));
     all.push(("view table".into(), vec![table.clone()], Box::new(|a| a.session.table_layer.is_some())));
@@ -565,6 +574,9 @@ fn app(surface: &str) -> RustGisApp {
         app.session.map_mut().basemap = Default::default();
     }
     app.assistant.agents_found = Some(Default::default());
+    if surface == "pane Script, long script" {
+        app.workflow.script = (0..80).map(|i| format!("map.zoomIn {{\"step\": {i}}}\n")).collect();
+    }
     app.ui.left = Some(LeftPane::Contents);
     app.ui.language = "en".into();
     app

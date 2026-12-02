@@ -94,7 +94,8 @@ fn layer_names(app: &RustGisApp, pred: impl Fn(&rustgis_engine::map::Layer) -> b
     app.session.map().layers.iter().filter(|l| pred(l)).map(|l| l.name.clone()).collect()
 }
 
-fn combo(ui: &mut Ui, id: &str, name: &str, value: &mut String, options: &[String]) {
+/// A box choosing `value` from `options`, named `name` for its tooltip and screen readers.
+fn combo(ui: &mut Ui, id: &str, name: &str, value: &mut String, options: &[String]) -> egui::Response {
     egui::ComboBox::from_id_salt(id)
         .selected_text(value.as_str())
         .width(crate::widgets::fit(ui, 170.0))
@@ -104,7 +105,7 @@ fn combo(ui: &mut Ui, id: &str, name: &str, value: &mut String, options: &[Strin
             }
         })
         .response
-        .on_hover_text(tl!(name));
+        .on_hover_text(tl!(name))
 }
 
 pub fn editing(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
@@ -618,8 +619,8 @@ pub fn design(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
             ("rel_d", "Destination", &mut app.forms.rel_dest, &layers),
             ("rel_dk", "Destination key", &mut app.forms.rel_dest_key, &df),
         ] {
-            ui.label(tl!(name));
-            combo(ui, id, name, value, options);
+            let label = ui.label(tl!(name));
+            combo(ui, id, name, value, options).labelled_by(label.id);
             ui.end_row();
         }
     });

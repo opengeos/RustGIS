@@ -4179,8 +4179,13 @@ fn settings_tab(app: &mut RustGisApp, ui: &mut Ui) {
                 )
             };
             // On one line: the column is as narrow as its widest row, so a wrapped label is a letter a line.
-            ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Extend);
-            let resp = ui.checkbox(&mut on, tl!("Download Datum Grids")).on_hover_text(tip);
+            let resp = ui
+                .scope(|ui| {
+                    ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Extend);
+                    ui.checkbox(&mut on, tl!("Download Datum Grids"))
+                })
+                .inner
+                .on_hover_text(tip);
             if resp.clicked() {
                 let _ = app.run("ui.datumGrids", json!({"on": on}));
             }

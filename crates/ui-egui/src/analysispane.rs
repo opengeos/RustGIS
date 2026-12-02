@@ -2307,7 +2307,14 @@ fn script_below(app: &RustGisApp, ui: &Ui) -> f32 {
     let results = if app.workflow.script_out.is_empty() { 0.0 } else { script_out_height(ui) + gap };
     // The row that says where the cursor is (#2831).
     let cursor = script_cursor_height(ui) + gap;
-    ui.spacing().interact_size.y + gap * 3.0 + cursor + last + results
+    // The buttons' row: as tall as it was last drawn, which is more than a row where it wraps.
+    let actions = ui.data(|d| d.get_temp::<f32>(script_actions_key())).unwrap_or(0.0).max(ui.spacing().interact_size.y);
+    actions + gap * 3.0 + cursor + last + results
+}
+
+/// Where the Script pane keeps how tall its buttons' row was last drawn.
+fn script_actions_key() -> egui::Id {
+    egui::Id::unique("script_actions_height")
 }
 
 /// Runs the Script pane's `script`: on the desktop its tools on a thread of their own first, the
@@ -2579,7 +2586,7 @@ fn script(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens, fit: bool) {
                 .on_hover_text(tl!("The cursor's line and column, and how many characters are selected"));
         }
     });
-    ui.horizontal_wrapped(|ui| {
+    let actions = ui.horizontal_wrapped(|ui| {
         // As egui reads the keys: ⌘ on a Mac, the browser's too (from its user agent).
         let mac = ui.ctx().os().is_mac();
         let shortcut = if mac { "⌘+Enter" } else { "Ctrl+Enter" };
@@ -2615,6 +2622,8 @@ fn script(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens, fit: bool) {
             clear_keeping_undo(app, ui, box_id);
         }
     });
+    // How tall the buttons' row was: it wraps in a narrow pane, and the box leaves it room.
+    ui.data_mut(|d| d.insert_temp(script_actions_key(), actions.response.rect.height()));
     // Above the results' scroll, so it stays in view: its number and how long it took, and on
     // the right when it started, as the Geoprocessing History tells it (UTC: the app has no time
     // zone).
