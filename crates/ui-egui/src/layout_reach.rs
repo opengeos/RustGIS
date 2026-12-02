@@ -418,7 +418,9 @@ fn problems(h: &mut Harness, surface: &str, bare: &Bare) -> Vec<String> {
     };
     // Cut off sideways: each is scrolled to, since a row that doesn't scroll can share its edge with
     // one that does. Cut off at the bottom or top, they are mostly the rows of a list that scrolls.
-    let sideways: Vec<&&Control> = here.iter().filter(|c| c.cut().x > SLACK).collect();
+    let mut sideways: Vec<&&Control> = here.iter().filter(|c| c.cut().x > SLACK).collect();
+    // In the order drawn, as the clipped areas below.
+    sideways.sort_by(|a, b| (a.rect.min.y, a.rect.min.x).partial_cmp(&(b.rect.min.y, b.rect.min.x)).unwrap_or(std::cmp::Ordering::Equal));
     assert!(sideways.len() <= MOST_CLIPS, "{at}: {} controls are cut off sideways; check them in parts", sideways.len());
     for c in sideways {
         probe(h, c, "", &mut found);

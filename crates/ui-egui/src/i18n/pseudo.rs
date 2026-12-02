@@ -48,11 +48,39 @@ pub(crate) fn unpadded(padded: &str) -> String {
             seen.iter().filter(|(s, p)| s.as_str() != **p).map(|(s, p)| (p.replace('\n', " "), s.replace('\n', " "))).collect();
         // The longest first, so a padded phrase isn't undone a word at a time.
         pairs.sort_by_key(|(p, _)| std::cmp::Reverse(p.len()));
+        // A whole label first; else the padded words in it, where they aren't part of a longer word
+        // (so `Goo` isn't undone inside `Goodbye`).
+        if let Some((_, s)) = pairs.iter().find(|(p, _)| *p == text) {
+            text = s.clone();
+            return;
+        }
         for (p, s) in pairs {
-            if text.contains(&p) {
-                text = text.replace(&p, &s);
-            }
+            text = replace_words(&text, &p, &s);
         }
     });
     text
+}
+
+/// `text` with each `from` that isn't next to a letter or digit replaced by `to`.
+fn replace_words(text: &str, from: &str, to: &str) -> String {
+    let word = |c: Option<char>| c.is_some_and(char::is_alphanumeric);
+    let (mut out, mut rest) = (String::new(), text);
+    while let Some(at) = rest.find(from) {
+        let (before, after) = (rest[..at].chars().next_back(), rest[at + from.len()..].chars().next());
+        out.push_str(&rest[..at]);
+        out.push_str(if word(before) || word(after) { from } else { to });
+        rest = &rest[at + from.len()..];
+    }
+    out + rest
+}
+
+#[cfg(test)]
+mod tests {
+    /// A padded word isn't undone inside a longer one.
+    #[test]
+    fn unpadding_keeps_to_whole_words() {
+        let (long, short) = (super::pad("Goodbye"), super::pad("Go"));
+        assert_eq!(super::unpadded(long), "Goodbye");
+        assert_eq!(super::unpadded(&format!("{short} {long}")), "Go Goodbye");
+    }
 }
