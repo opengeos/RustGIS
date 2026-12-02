@@ -8,6 +8,9 @@ use rustgis_engine::map::layout::{MAX_FRAME_SCALE, MIN_FRAME_SCALE};
 /// What a panel's scale starts on once checked, in the denominator of 1:N.
 const START_SCALE: f64 = 25_000.0;
 
+/// The widest a panel's bookmark list is drawn: a longer name is cut in its box.
+const BOOKMARK_LIST_WIDTH: f32 = 180.0;
+
 /// Where a panel's area comes from: the sides typed, or a bookmark of the map (by name: a bookmark
 /// has no other identity), tied to the map it was picked in as the map step ties a layer.
 #[derive(Clone, Debug, PartialEq)]
@@ -190,7 +193,7 @@ pub(super) fn panels_step(ui: &mut egui::Ui, s: &Session, d: &mut Draft) {
             if let Origin::Bookmark { map, name } = &mut p.origin {
                 // The box cuts its text at the width of its row, so the row is held to the box's width.
                 let list = ui.horizontal(|ui| {
-                    ui.set_max_width(ui.available_width().min(180.0));
+                    ui.set_max_width(ui.available_width().min(BOOKMARK_LIST_WIDTH));
                     egui::ComboBox::from_id_salt("panel_bookmark").selected_text(name.as_str()).truncate().show_ui(ui, |ui| {
                         for mark in &marks {
                             // Picked from the list of the map in view: it is that map's now.
@@ -807,7 +810,7 @@ mod tests {
         };
         let (short, long) = (list("Old town"), list("Old town of the harbour ".repeat(5).trim()));
         assert_eq!(long.height(), short.height(), "{long:?}");
-        assert!(long.width() <= 181.0, "{long:?}");
+        assert!(long.width() <= BOOKMARK_LIST_WIDTH, "{long:?}");
     }
 
     /// Create makes the mosaic with a frame for a panel on a bookmark too.
