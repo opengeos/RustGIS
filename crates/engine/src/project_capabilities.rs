@@ -185,8 +185,13 @@ thread_local! {
 /// (its `text` or its base64 `data`, as the step gives it): one opened by several steps at the same
 /// depth (a zip of the same template stored once and opened many times) is read once, and what is
 /// kept is 64 bytes, never the decoded text, which can be a gigabyte. A SHA-256 of the source is
-/// looked up before anything is decoded, so a hit decodes nothing either.
-type Seen = RefCell<std::collections::HashMap<usize, std::collections::HashMap<String, Vec<&'static str>>>>;
+/// looked up before anything is decoded, so a hit decodes nothing either. It also counts the bytes
+/// of the texts read, which can't go past what a project may hold ([`crate::project::max_bytes`]).
+#[derive(Default)]
+struct Seen {
+    read: RefCell<std::collections::HashMap<usize, std::collections::HashMap<String, Vec<&'static str>>>>,
+    bytes: std::cell::Cell<u64>,
+}
 
 /// How many projects deep a saved step's opened project is read for what it requires.
 const MAX_OPENED_DEPTH: usize = 32;
@@ -203,7 +208,7 @@ const MAX_OPENED_DEPTH: usize = 32;
 /// project escapes it, so is longer than it and only so much nests; a `data` template (base64, a
 /// zip) isn't, hence the depth. A step that opens a text at that depth requires everything a release
 /// knows ([`CAPABILITIES`](super::CAPABILITIES)), so an older one refuses it instead of dropping what
-/// it can't see; nothing real nests that deep. It bounds this walk only: the checks that read a
+/// it can't see; nothing real nests that deep. The same goes past the bytes a project may hold in all the texts a walk reads. It bounds this walk only: the checks that read a
 /// style, layer or map given inline still start again from the top when that text is a project.
 /// Always `false`, so that whatever walks the commands ([`command_uses`], a script's
 /// lines, a model's graph) visits every one of them. Text that isn't a project requires nothing,
@@ -233,16 +238,23 @@ fn collect_opened_project(found: &RefCell<Vec<&'static str>>, seen: &Seen, depth
     } else {
         let digest = format!("{tag}:{}", rustgis_plugins::package::sha256_hex(source.as_bytes()));
         // Asked before `found` is borrowed: the project's own walk never touches this cell.
-        let cached = seen.borrow().get(&depth).and_then(|digests| digests.get(&digest)).cloned();
+        let cached = seen.read.borrow().get(&depth).and_then(|digests| digests.get(&digest)).cloned();
         names = cached.unwrap_or_else(|| {
             let text = if tag == "data" { crate::cmd::items::inline_text(params).ok().flatten() } else { Some(Cow::Borrowed(source)) };
-            #[cfg(test)]
-            PARSED.with(|n| n.set(n.get() + 1));
-            let names = text
-                .and_then(|text| Project::from_peer_raw(&text).ok())
-                .map(|project| project.required_capabilities_at(depth + 1, seen))
-                .unwrap_or_default();
-            seen.borrow_mut().entry(depth).or_default().insert(digest, names.clone());
+            // What a walk reads is no more than a project may hold: past that, as at the depth limit,
+            // the text is not read and an older release must not open it.
+            let bytes = seen.bytes.get().saturating_add(text.as_ref().map_or(0, |t| t.len() as u64));
+            seen.bytes.set(bytes);
+            let names = if bytes > crate::project::max_bytes() {
+                super::CAPABILITIES.to_vec()
+            } else {
+                #[cfg(test)]
+                PARSED.with(|n| n.set(n.get() + 1));
+                text.and_then(|text| Project::from_peer_raw(&text).ok())
+                    .map(|project| project.required_capabilities_at(depth + 1, seen))
+                    .unwrap_or_default()
+            };
+            seen.read.borrow_mut().entry(depth).or_default().insert(digest, names.clone());
             names
         });
     }
@@ -2255,6 +2267,30 @@ mod tests {
         assert!(at(MAX_OPENED_DEPTH, "layer.remove", &opens).is_empty(), "another command");
     }
 
+    /// A walk reads as many bytes of opened texts as a project may hold ([`crate::project::max_bytes`])
+    /// and no more: past that a step that opens a text requires everything, as at the depth
+    /// limit, so a chain of templates that each inflate to a gigabyte can't make a save read them all.
+    #[test]
+    fn a_walk_reads_only_so_many_bytes() {
+        let project = |name: &str| {
+            let mut project = Project::from_json(include_str!("../../../schema/fixtures/layout_extent_indicators.rgis")).unwrap();
+            project.name = name.into();
+            project.saved_text(None).unwrap().0
+        };
+        let (first, second) = (project("first"), project("second"));
+        crate::project::with_max_bytes(first.len() as u64 + 10, || {
+            let (seen, found) = (Seen::default(), RefCell::new(Vec::new()));
+            collect_opened_project(&found, &seen, 0, "project.openText", &json!({"text": first}));
+            assert_eq!(found.take(), ["layout-extent-indicators"], "within the budget");
+            collect_opened_project(&found, &seen, 0, "project.openText", &json!({"text": second}));
+            let mut all = found.take();
+            all.sort_unstable();
+            let mut known = crate::project::CAPABILITIES.to_vec();
+            known.sort_unstable();
+            assert_eq!(all, known, "past it");
+        });
+    }
+
     /// What a walk keeps of the texts it has read is a digest of where each came from, never the
     /// decoded text: a template that inflates to a gigabyte would be held until the walk ends.
     #[test]
@@ -2265,7 +2301,7 @@ mod tests {
         let found = RefCell::new(Vec::new());
         collect_opened_project(&found, &seen, 0, "project.openText", &json!({"text": text}));
         let kept: Vec<(usize, String)> =
-            seen.borrow().iter().flat_map(|(depth, texts)| texts.keys().map(move |k| (*depth, k.clone()))).collect();
+            seen.read.borrow().iter().flat_map(|(depth, texts)| texts.keys().map(move |k| (*depth, k.clone()))).collect();
         let digest = rustgis_plugins::package::sha256_hex(text.as_bytes());
         assert_eq!(kept, [(0, format!("text:{digest}"))], "one entry: where the text came from and its SHA-256, not the text");
     }
