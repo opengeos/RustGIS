@@ -2555,6 +2555,16 @@ fn the_effort_chosen_is_sent_where_the_model_takes_it() {
     assert_eq!([sent("both", ""), sent("both", "high"), sent("both", "gone")], ["medium", "high", "medium"]);
     assert_eq!([sent("high-only", ""), sent("high-only", "low")], ["high", "high"]);
     assert_eq!([sent("unsaid", ""), sent("unsaid", "typo")], ["medium", "medium"]);
+    // Asking for one that isn't sent is told; asking for nothing, or one sent, isn't.
+    let dropped = |model: &str, effort: &str| {
+        let mut cfg = Config { model: model.into(), effort: effort.into(), ..chatgpt_cfg() };
+        use_catalog(&mut cfg, &models, true);
+        cfg.effort_dropped()
+    };
+    assert_eq!(
+        [dropped("both", "high"), dropped("both", ""), dropped("both", "gone"), dropped("high-only", "low")],
+        [false, false, true, true]
+    );
 }
 
 #[test]
@@ -2623,12 +2633,13 @@ fn a_messages_tokens_add_up_with_its_subagents() {
     a.receive(a.generation(), ok(say("done")), &mut s);
     assert_eq!(a.usage(), Some(Usage { input: 50, output: 1, partial: true }));
     a.ask("again", &s);
-    // A message joining the turn a compaction left adds to the summary's count.
+    // A compaction starts the count afresh: the next message carries the summary's, not the
+    // answer before it.
     a.stop();
     assert!(matches!(a.compact(), Step::Send(_)));
     a.receive(a.generation(), with(say("Summary: looked at the layers."), 40), &mut s);
     a.ask("go on", &s);
-    assert!(a.usage().is_some_and(|u| u.input == 40), "{:?}", a.usage());
+    assert!(a.usage().is_some_and(|u| u.input == 40 && !u.partial), "{:?}", a.usage());
     a.clear();
     // A request that fails makes the total a lower bound too.
     a.ask("again", &s);

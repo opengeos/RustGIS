@@ -677,7 +677,7 @@ fn ask(s: &mut Session, args: &[String], saved: Option<&Saved>, env: &Environmen
     let pictures = ask_pictures(args)?;
     eprintln!("[{} · {}]", cfg.provider, cfg.model);
     // A level asked for that the model doesn't take isn't sent: said.
-    if cfg.login() && cfg.reasoning != Some(false) && !cfg.effort.trim().is_empty() && cfg.effort.trim() != cfg.effort_sent() {
+    if cfg.effort_dropped() {
         let mark = s.notice_mark();
         s.notify(
             format!("the effort {:?} isn't among those listed for {}; {} is used", cfg.effort.trim(), cfg.model, cfg.effort_sent()),

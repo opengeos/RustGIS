@@ -706,6 +706,8 @@ impl Agent {
                 return Step::Done;
             }
             a.retries = 0;
+            // What came before is summarised: the next message's count starts with the summary's.
+            a.usage = provider::Usage::default();
             a.summarise(a.turns.len(), false)
         })
     }

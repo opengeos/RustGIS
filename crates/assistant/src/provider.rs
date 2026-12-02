@@ -264,6 +264,11 @@ impl Config {
         }
     }
 
+    /// Whether an effort was asked for that isn't sent, because the model doesn't list it.
+    pub fn effort_dropped(&self) -> bool {
+        self.login() && self.reasoning != Some(false) && !self.effort.trim().is_empty() && self.effort.trim() != self.effort_sent()
+    }
+
     /// The preset's defaults, with a key and base URL from the environment where set. A sign-in
     /// provider's account is not read here: its tokens are in the system keychain, which may block
     /// (`chatgpt::load_any`, then [`Config::sign_in`]).
