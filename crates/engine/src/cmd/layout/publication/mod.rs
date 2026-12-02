@@ -1113,7 +1113,7 @@ pub(in crate::cmd::layout) fn publication(s: &mut Session, p: &Value) -> CmdResu
         if let Some(scale) = panel.scale {
             let holds = fit_scale(s.map(), &panel.extent, w, h).is_none_or(|(_, whole)| scale >= whole * (1.0 - 1e-9));
             if !holds {
-                too_small.push(format!("panels[{i}] at 1:{scale:.0} (1:{fitted:.0} does)"));
+                too_small.push(format!("panels[{i}] at 1:{scale} (1:{fitted:.0} does)"));
             }
         }
         panel_views.push((center, panel.scale.unwrap_or(fitted)));

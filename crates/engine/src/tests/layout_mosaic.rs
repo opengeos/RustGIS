@@ -618,3 +618,16 @@ fn panels_at_a_scale_that_does_not_hold_are_one_warning() {
         "{said:?}"
     );
 }
+
+#[test]
+fn a_label_with_a_line_break_is_one_line() {
+    let (s, r) = sheet(json!({"panels": [{"extent": PANELS[0], "label": "Ab\n  cd"}, PANELS[1]]}));
+    assert_eq!(text_of(&s, "Panel 1 Number"), "1 · Ab cd");
+    assert!(warnings(&r).iter().all(|w| !w.contains("panels[0]")), "{r}");
+}
+
+#[test]
+fn a_scale_below_one_is_written_as_it_is() {
+    let (_, r) = sheet(json!({"panels": [{"extent": PANELS[0], "scale": 0.5}, PANELS[1]]}));
+    assert!(warnings(&r).iter().any(|w| w.contains("panels[0] at 1:0.5 (")), "{r}");
+}

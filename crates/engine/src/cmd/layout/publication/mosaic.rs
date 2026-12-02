@@ -48,8 +48,10 @@ fn panel_of(s: &Session, i: usize, v: &Value) -> Result<Panel, String> {
     let label = match given("label") {
         None => None,
         Some(l) => {
-            let text = l.as_str().ok_or_else(|| format!("panels[{i}].label is text"))?.trim();
-            let text = crate::cmd::within(&format!("panels[{i}].label"), "a panel's label", text, MAX_LABEL)?;
+            let text = l.as_str().ok_or_else(|| format!("panels[{i}].label is text"))?;
+            // Whitespace, line breaks included, is one space: a break would make the label two lines.
+            let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
+            let text = crate::cmd::within(&format!("panels[{i}].label"), "a panel's label", &text, MAX_LABEL)?;
             (!text.is_empty()).then_some(text)
         }
     };
