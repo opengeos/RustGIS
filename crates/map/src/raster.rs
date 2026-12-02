@@ -2509,8 +2509,8 @@ impl RasterStyle {
 
     /// The default look, as the file's PhotometricInterpretation says: the file's colours, RGB for
     /// colour images and for grey ones of exactly three bands (most remote sensing images are
-    /// grey, whatever their bands: three are taken as red, green and blue), a grey picture of a
-    /// single band of fewer than 8 bits a sample (a scan or a mask: black and white at 1 bit),
+    /// grey, whatever their bands: three are taken as red, green and blue), black and white for
+    /// one-bit grey (with or without alpha),
     /// unique values for a few categories, otherwise a grey stretch of the first band (an image of
     /// more bands is combined as the user picks).
     pub fn default_for(r: &Raster) -> RasterStyle {
@@ -2527,18 +2527,13 @@ impl RasterStyle {
                 (RasterRenderer::Rgb { red: 0, green: 1, blue: 2 }, if byte_rgb { Stretch::None } else { Stretch::default() })
             }
             (ColorHint::Gray, _) if r.band_count() == 3 => (RasterRenderer::Rgb { red: 0, green: 1, blue: 2 }, Stretch::default()),
-            // Lowest to highest, so 1 bit is black and white (white and black where 0 is white,
-            // see [`Normalizer::drawn`]). Work out bounds from the pixels so a saved layer of a
-            // file whose 0 is white isn't told to set its ranges again. Constant or non-finite
-            // statistics need the full sample range instead, so a blank page isn't mid grey.
-            (ColorHint::Gray, Some(bits @ (1 | 2 | 4))) if r.band_count() == 1 => {
-                let stretch =
-                    if r.bands.first().is_some_and(|b| b.stats.min.is_finite() && b.stats.max.is_finite() && b.stats.min != b.stats.max) {
-                        Stretch::MinMax
-                    } else {
-                        Stretch::Custom { min: 0.0, max: ((1u32 << bits) - 1) as f64, bands: None }
-                    };
-                (RasterRenderer::Stretch { band: 0, ramp: Ramp::gray(), invert: false }, stretch)
+            // One-bit grey is black and white, including a scan warped with alpha. Two- and
+            // four-bit grey can be classifications, so they keep the usual default below.
+            (ColorHint::Gray, Some(1)) if r.band_count() == 1 => {
+                (RasterRenderer::Stretch { band: 0, ramp: Ramp::gray(), invert: false }, Stretch::MinMax)
+            }
+            (ColorHint::GrayAlpha, Some(1)) if r.band_count() == 2 => {
+                (RasterRenderer::Stretch { band: 0, ramp: Ramp::gray(), invert: false }, Stretch::MinMax)
             }
             _ => match r.bands.first().and_then(|b| b.stats.categories.as_ref()).filter(|c| c.len() <= 16 && r.data_type.contains("Int")) {
                 Some(_) => (unique_values(r, 0, Ramp::Harbour), Stretch::None),
@@ -2684,10 +2679,18 @@ impl Normalizer {
     /// what isn't alike at both ends, so it draws as it would the values mirrored: a percent clip's
     /// low end is the dark one, and equalization counts from the top.
     pub fn drawn(style: &RasterStyle, r: &Raster, channel: usize, s: &BandStats) -> Normalizer {
-        if !r.white_is_zero || !matches!(style.renderer, RasterRenderer::Stretch { .. }) {
-            return Normalizer::for_channel(style.stretch, channel, s, &r.data_type);
-        }
         let mut n = Normalizer::for_channel(style.stretch, channel, s, &r.data_type);
+        // A blank low-bit picture still reaches black or white. Keep MinMax in its saved style
+        // so reopening a MinIsWhite file doesn't mistake the default for pre-0.10 custom bounds.
+        if style.stretch == Stretch::MinMax
+            && (s.min == s.max || !s.min.is_finite() || !s.max.is_finite())
+            && let Some(bits @ (1 | 2 | 4)) = r.sample_bits
+        {
+            (n.lo, n.hi) = (0.0, f64::from((1u32 << bits) - 1));
+        }
+        if !r.white_is_zero || !matches!(style.renderer, RasterRenderer::Stretch { .. }) {
+            return n;
+        }
         if matches!(style.stretch, Stretch::PercentClip { .. }) {
             // From the statistics of the values mirrored about 0: a percentile counts up from the
             // low end, so one counted down isn't another percentage counted up where values tie.
@@ -3699,13 +3702,17 @@ mod tests {
         std::fs::remove_file(&path).unwrap();
     }
 
-    /// A single grey band of fewer than 8 bits a sample is a grey picture by default: 1 bit black
-    /// and white (white and black where 0 is white), where other values this few are classes.
+    /// A 1-bit grey picture opens black and white, including a warped scan with alpha;
+    /// grey files of 2 or 4 bits with few values still open as classes.
     #[test]
     fn a_one_bit_scan_is_black_and_white() {
         let gt = GeoTransform { origin_x: 0.0, origin_y: 2.0, pixel_width: 1.0, pixel_height: -1.0 };
         let mut r = Raster::new("scan", 2, 2, vec![vec![0.0, 1.0, 1.0, 0.0]], gt, Crs::LonLat, None, ColorHint::Gray, "UInt8").unwrap();
         assert!(matches!(RasterStyle::default_for(&r).renderer, RasterRenderer::UniqueValues { .. }), "classes, from no file");
+        for bits in [2, 4] {
+            r.sample_bits = Some(bits);
+            assert!(matches!(RasterStyle::default_for(&r).renderer, RasterRenderer::UniqueValues { .. }), "{bits}-bit classes");
+        }
         r.sample_bits = Some(1);
         let style = RasterStyle::default_for(&r);
         assert!(matches!(style.renderer, RasterRenderer::Stretch { .. }) && style.stretch == Stretch::MinMax, "{style:?}");
@@ -3723,6 +3730,7 @@ mod tests {
             for white_is_zero in [false, true] {
                 constant.white_is_zero = white_is_zero;
                 let style = RasterStyle::default_for(&constant);
+                assert_eq!(style.stretch, Stretch::MinMax);
                 let c = Colorizer::new(&style, &constant, None);
                 let expected = if (value == 1.0) != white_is_zero { 255 } else { 0 };
                 assert_eq!(c.color(&[value], None), Some([expected, expected, expected, 255]));
@@ -3731,6 +3739,47 @@ mod tests {
         // A palette file keeps its colours.
         r.color = ColorHint::Palette(vec![[200, 0, 0, 255], [0, 0, 200, 255]]);
         assert_eq!(RasterStyle::default_for(&r).renderer, RasterRenderer::Colormap);
+    }
+
+    #[test]
+    fn a_one_bit_scan_with_alpha_is_black_and_white() {
+        let gt = GeoTransform { origin_x: 0.0, origin_y: 2.0, pixel_width: 1.0, pixel_height: -1.0 };
+        let mut with_alpha = Raster::new(
+            "warped scan",
+            2,
+            2,
+            vec![vec![0.0, 1.0, 1.0, 0.0], vec![255.0, 255.0, 0.0, 0.0]],
+            gt,
+            Crs::LonLat,
+            None,
+            ColorHint::GrayAlpha,
+            "UInt8",
+        )
+        .unwrap();
+        with_alpha.sample_bits = Some(1);
+        let style = RasterStyle::default_for(&with_alpha);
+        assert!(matches!(style.renderer, RasterRenderer::Stretch { band: 0, .. }) && style.stretch == Stretch::MinMax, "{style:?}");
+        let c = Colorizer::new(&style, &with_alpha, None);
+        assert_eq!([0.0, 1.0].map(|v| c.color(&[v], None).unwrap()), [[0, 0, 0, 255], [255, 255, 255, 255]]);
+    }
+
+    #[test]
+    fn a_constant_one_bit_white_is_zero_scan_needs_no_range_warning() {
+        let gt = GeoTransform { origin_x: 0.0, origin_y: 2.0, pixel_width: 1.0, pixel_height: -1.0 };
+        let mut r = Raster::new("blank", 2, 2, vec![vec![1.0; 4]], gt, Crs::LonLat, None, ColorHint::Gray, "UInt8").unwrap();
+        r.sample_bits = Some(1);
+        r.white_is_zero = true;
+        let mut layer = RasterLayer::from_path(r.clone(), "blank.tif");
+        assert_eq!(layer.style.stretch, Stretch::MinMax);
+        assert!(layer.lost_unsaid().is_empty());
+        // As a saved layer's pixels land: computed bounds are safe, custom bounds still need a look.
+        for (stretch, said) in [(Stretch::MinMax, false), (Stretch::custom(0.0, 1.0), true), (Stretch::custom(0.0, 2.0), true)] {
+            layer.style.stretch = stretch;
+            layer.data = None;
+            layer.values_checked = false;
+            layer.land(Ok(Arc::new(r.clone())));
+            assert_eq!(layer.lost_unsaid().iter().any(|n| format!("{n:?}").contains("0 is white")), said);
+        }
     }
 
     /// A file whose 0 is white draws its lowest value white, its legend the same way round, and an

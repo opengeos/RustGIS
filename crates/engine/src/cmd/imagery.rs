@@ -3783,3 +3783,28 @@ fn a_resampled_pixel_with_alpha_is_weighted_by_it() {
     let grey = Raster::new("grey", 4, 1, vec![vec![0.0, 4.0, 8.0, 0.0]], gt, Crs::LonLat, Some(0.0), ColorHint::Gray, "UInt8").unwrap();
     assert_eq!(resample_mean(&grey, 0, alpha_band(&grey), all(), -1.0), 6.0, "no alpha: no-data left out");
 }
+
+/// The overview used to style a file-backed resample keeps the scan's bit depth; the float
+/// file itself has no sub-byte samples when reopened independently.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn a_written_resample_overview_keeps_one_bit_style() {
+    use rustgis_data::raster::cogwrite::{Samples, TileStream};
+    use rustgis_map::raster::Colorizer;
+    use rustgis_map::{RasterRenderer, RasterStyle, Stretch};
+    let gt = GeoTransform { origin_x: 10.0, origin_y: 46.0, pixel_width: 0.001, pixel_height: -0.001 };
+    let mut template = Raster::new("scan", 2, 1, vec![vec![0.0, 1.0]], gt, Crs::LonLat, None, ColorHint::Gray, "UInt8").unwrap();
+    template.sample_bits = Some(1);
+    let mut file = std::io::Cursor::new(Vec::new());
+    let mut stream = TileStream::new(&template, 2, 1, Samples::Floats, &mut file).unwrap().keeping(2);
+    stream.put(&[0.0, 1.0]).unwrap();
+    let (_, overview) = stream.finish().unwrap();
+    let overview = overview.unwrap();
+    assert_eq!(overview.sample_bits, Some(1));
+    let style = RasterStyle::default_for(&overview);
+    assert!(matches!(style.renderer, RasterRenderer::Stretch { band: 0, .. }) && style.stretch == Stretch::MinMax, "{style:?}");
+    let c = Colorizer::new(&style, &overview, None);
+    assert_eq!([0.0, 1.0].map(|v| c.color(&[v], None).unwrap()), [[0, 0, 0, 255], [255, 255, 255, 255]]);
+    let reopened = raster::geotiff::read(std::io::Cursor::new(file.into_inner()), "reopened").unwrap();
+    assert_eq!((reopened.data_type.as_str(), reopened.sample_bits), ("Float32", None));
+}
