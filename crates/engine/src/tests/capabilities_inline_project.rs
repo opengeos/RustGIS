@@ -1,6 +1,5 @@
 //! A saved step that opens a project, a model, a task or a notebook from its text requires
-//! what that
-//! document requires (#3462, #3476).
+//! what that document requires (#3462, #3476).
 
 use super::*;
 use crate::project::{ModelStep, TaskStep, model_capabilities, task_capabilities};

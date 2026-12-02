@@ -297,9 +297,9 @@ fn commands_capabilities(commands: impl Iterator<Item = (String, Value)>, depth:
 
 /// Adds to `found` what the document that a step opens from its text requires (#3462, #3476): the
 /// text of `project.openText`, or the `data` else the `text` of `project.fromTemplate`,
-/// `model.import`, `task.import` and `notebook.open`, as those commands read it ([`opened_capabilities`]), and so
-/// on down the documents its own steps open, `script.run` lines included. Text that isn't what the
-/// command reads requires nothing.
+/// `model.import`, `task.import` and `notebook.open`, as those commands read it
+/// ([`opened_capabilities`]), and so on down the documents its own steps open, `script.run` lines
+/// included. Text that isn't what the command reads requires nothing.
 ///
 /// Two limits keep the walk small: [`MAX_OPENED_DEPTH`] levels, and a budget of bytes
 /// ([`OpenedReads::budget`]) in all the texts read. A `text` that holds a project escapes it, so
