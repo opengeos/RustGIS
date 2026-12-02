@@ -187,6 +187,7 @@ pub(crate) fn stopped(app: &mut RustGisApp) {
     // Agents turned on again start without full access.
     app.connect.full = false;
     app.connect.error = None;
+    app.connect.test = None;
     if let Some(bridge) = app.file_bridge.take() {
         bridge.stop();
     }
@@ -520,11 +521,7 @@ fn ping(program: &str, args: &[String], wait: Duration) -> Result<(), String> {
 
 /// The arguments of `rustgis-cli` that attach an agent to the relay on `port`.
 fn attach_args(port: u16) -> Vec<String> {
-    let mut args = vec!["mcp".to_string(), "--attach".to_string()];
-    if port != rustgis_assistant::relay::DEFAULT_PORT {
-        args.push(port.to_string());
-    }
-    args
+    vec!["mcp".to_string(), "--attach".to_string(), port.to_string()]
 }
 
 /// The lines that add RustGIS to Claude Code and to Codex, with `cli` and its `args`.
@@ -697,10 +694,13 @@ mod tests {
         let bridge_dir = tempfile::tempdir().unwrap();
         app.connect.bridge_dir = Some(bridge_dir.path().to_path_buf());
         resume_on(&mut app, 0);
-        assert!(app.relay.is_some());
+        let port = app.relay.as_ref().unwrap().port();
         assert!(enabled(&app));
+        let outcome = Arc::new(Mutex::new(Some(Ok(()))));
+        app.connect.test = Some(Test { port, outcome });
         app.run("ui.mcpRelay", json!({"stop":true})).unwrap();
         assert!(app.relay.is_none());
+        assert!(app.connect.test.is_none(), "the result can't outlive its relay");
         assert!(!enabled(&app));
         assert_eq!(*saved.lock().unwrap(), "off");
     }

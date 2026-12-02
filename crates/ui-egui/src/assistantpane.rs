@@ -127,11 +127,11 @@ pub fn show(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
 #[cfg(not(target_arch = "wasm32"))]
 const SHORT_PANE: f32 = 400.0;
 
-/// What the rows of an approval card and the message box under it take besides the card's
-/// details; the least and the most those details get; and what they keep, where the pane has it,
-/// when settings are open above (an SQL query shows without scrolling).
+/// Below this height, show the compact approval note while another view is open above it.
+const COMPACT_APPROVAL_ROOM: f32 = 312.0;
+/// The space reserved for the card's controls and the message box before sizing the details.
 const CARD_AND_BOX: f32 = 220.0;
-const CARD_DETAILS_LEAST: f32 = 48.0;
+const CARD_DETAILS_LEAST: f32 = 56.0;
 const CARD_DETAILS_MOST: f32 = 280.0;
 const CARD_DETAILS_KEPT: f32 = 140.0;
 
@@ -787,12 +787,12 @@ fn waiting_note(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens, asked: &rustgis_a
             ui.push_id(("assistant_waiting_buttons", asked), |ui| {
                 ui.horizontal(|ui| {
                     if crate::widgets::primary_button(ui, tl!("Review it"), true, vec2(70.0, 26.0)).clicked() {
-                        if app.assistant.settings {
-                            assistant::toggle_settings(app);
-                        }
                         #[cfg(not(target_arch = "wasm32"))]
                         {
                             app.connect.view = false;
+                        }
+                        if app.assistant.settings {
+                            assistant::toggle_settings(app);
                         }
                     }
                     if ui.button(tl!("Decline")).clicked() {
@@ -814,7 +814,7 @@ fn composer(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens, busy: bool, ctx: &egu
     let free = room - CARD_AND_BOX;
     let covered = covered(app);
     let waiting = assistant::pending(app);
-    if let Some(approval) = waiting.as_ref().filter(|_| covered && free < CARD_DETAILS_KEPT - CARD_DETAILS_LEAST) {
+    if let Some(approval) = waiting.as_ref().filter(|_| covered && room < COMPACT_APPROVAL_ROOM) {
         waiting_note(app, ui, t, &approval.asked, ctx);
         ui.add_space(6.0);
     } else if let Some(approval) = waiting {
@@ -2918,6 +2918,13 @@ pub(crate) mod tests {
         h.run_steps(8);
         assert!(!h.state().assistant.settings);
         assert!(in_window(&h, "Allow") && in_window(&h, "Decline") && input_in_window(&h));
+        assert!(
+            h.output().shapes.iter().any(|shape| {
+                matches!(&shape.shape, egui::Shape::Text(text)
+                    if text.galley.text() == "SELECT name FROM Cities" && shape.clip_rect.contains_rect(text.visual_bounding_rect()))
+            }),
+            "the query fits in the visible part of the approval card"
+        );
     }
 
     /// The right pane's width with `entries` in the conversation and `model` as the model's name.
