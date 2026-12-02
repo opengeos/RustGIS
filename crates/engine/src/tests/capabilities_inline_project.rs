@@ -83,7 +83,7 @@ fn an_opened_project_with_several_extent_indicators_requires_them() {
 
 /// A project with nothing new in it, and text that is no project, ask for nothing.
 #[test]
-fn what_needs_nothing_requires_nothing() {
+fn a_project_with_nothing_new_requires_nothing() {
     let plain = Project::default().saved_text(None).unwrap().0;
     for text in [plain.as_str(), "not a project", "{\"maps\": 1}", ""] {
         for id in ["project.openText", "project.fromTemplate"] {

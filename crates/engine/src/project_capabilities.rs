@@ -5,7 +5,7 @@ use rustgis_map::{Layer, Map, raster::RasterRenderer};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::borrow::Cow;
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 
 use super::{FORMAT, ModelGraph, ModelNodeKind, ModelStep, Project};
@@ -38,7 +38,7 @@ impl Project {
 
     /// [`Project::required_capabilities`] of a project opened `depth` levels down by saved steps
     /// ([`collect_opened_project`]).
-    fn required_capabilities_at(&self, depth: usize, seen: &OpenedReads) -> Vec<&'static str> {
+    fn required_capabilities_at(&self, depth: usize, reads: &OpenedReads) -> Vec<&'static str> {
         let mut required = map_capabilities(self.maps.iter().chain(self.offline_areas.iter().map(|a| &a.data)));
         if !self.origin_id.is_empty() || self.field_origin.is_some() || self.offline_areas.iter().any(|area| !area.id.is_empty()) {
             required.push("field-origin");
@@ -107,7 +107,7 @@ impl Project {
         // And what a project that a saved step opens from its text requires (#3462, #3476).
         let opened = RefCell::new(Vec::new());
         self.uses_commands(&|id: &str, params: &Value| {
-            collect_opened_project(&opened, seen, depth, id, params);
+            collect_opened_project(&opened, reads, depth, id, params);
             false
         });
         merge_opened(&mut required, opened);
@@ -186,31 +186,35 @@ pub(crate) fn task_capabilities(steps: &[super::TaskStep]) -> Vec<&'static str> 
     required
 }
 
-/// What a walk has read of the projects that saved steps open: what each text required, by depth and
-/// then a digest of where it came from (its `text` or its base64 `data`, as the step gives it), so one
-/// opened by several steps at the same depth is read once, and what is kept is 64 bytes, never the
-/// decoded text, which can be a gigabyte. The digest is looked up before anything is decoded. It also
-/// counts the bytes read, up to a budget.
+/// What a walk has read of the projects that saved steps open: what each text required, by depth
+/// and then a digest of where it came from (its `text` or its base64 `data`, as the step gives it),
+/// so one opened by several steps at the same depth is read once, and what is kept is 64 bytes,
+/// never the decoded text, which can be a gigabyte. The digest is looked up before anything is
+/// decoded. It also counts the bytes read, up to a budget.
 struct OpenedReads {
     read: RefCell<HashMap<usize, HashMap<String, Vec<&'static str>>>>,
-    bytes: std::cell::Cell<u64>,
-    /// The most bytes of texts a walk reads. The same on every computer, since what a project
-    /// requires is saved in it: [`BYTES_FLOOR`](crate::project::BYTES_FLOOR), the least a project
-    /// may hold anywhere.
+    bytes: Cell<u64>,
+    /// The most bytes of texts a walk reads: [`OPENED_BYTES`], or less in a test.
     budget: u64,
 }
 
 impl Default for OpenedReads {
     fn default() -> Self {
-        OpenedReads::with_budget(crate::project::BYTES_FLOOR)
+        OpenedReads::with_budget(OPENED_BYTES)
     }
 }
 
 impl OpenedReads {
     fn with_budget(budget: u64) -> Self {
-        OpenedReads { read: RefCell::default(), bytes: std::cell::Cell::new(0), budget }
+        OpenedReads { read: RefCell::default(), bytes: Cell::new(0), budget }
     }
 }
+
+/// The most bytes of texts a walk reads before a step that opens one requires everything. The same
+/// on every computer, since what a project requires is saved in it, and small enough to bound the
+/// time a save spends on it (about 4 ms per MB with real structure, so a quarter of a second at the
+/// limit), which no legitimate template comes near.
+const OPENED_BYTES: u64 = 64 << 20;
 
 /// How many projects deep a saved step's opened project is read for what it requires.
 const MAX_OPENED_DEPTH: usize = 32;
@@ -222,16 +226,17 @@ const MAX_OPENED_DEPTH: usize = 32;
 /// isn't a project requires nothing.
 ///
 /// Two limits keep the walk small: [`MAX_OPENED_DEPTH`] levels, and a budget of bytes
-/// ([`OpenedReads::budget`]) in all the texts read. A `text` that holds a project escapes it,
-/// so only so much nests; a `data` template (base64, a zip) doesn't get longer. Past either limit a
+/// ([`OpenedReads::budget`]) in all the texts read. A `text` that holds a project escapes it, so
+/// only so much nests; a `data` template (base64, a zip) doesn't get longer. Past either limit a
 /// step that opens a text requires every capability a release knows, so an older one refuses it
-/// instead of dropping what it can't see, and the text isn't decoded; so does a `data` template that can't be decoded, as what a computer's limits say of it can't change what a project requires. This bounds this walk only: the
-/// checks that read a style, layer or map given inline still start again from the top when that text
-/// is a project.
+/// instead of dropping what it can't see, and the text isn't decoded; so does a `data` template
+/// that can't be decoded, as what a computer's limits say of it can't change what a project
+/// requires. This bounds this walk only: the checks that read a style, layer or map given inline
+/// still start again from the top when that text is a project.
 ///
-/// Returns nothing: it is called from a walk over saved commands ([`command_uses`], a script's lines,
-/// a model's graph) as `|id, params| { collect_opened_project(..); false }`, so that the walk visits
-/// every command.
+/// Returns nothing: it is called from a walk over saved commands ([`command_uses`], a script's
+/// lines, a model's graph) as `|id, params| { collect_opened_project(..); false }`, so that the
+/// walk visits every command.
 fn collect_opened_project(found: &RefCell<Vec<&'static str>>, reads: &OpenedReads, depth: usize, id: &str, params: &Value) {
     // What the step opens, as the command reads it: `project.openText` its `text` only, whatever
     // else the step holds; `project.fromTemplate` its `data` before its `text`.
@@ -2353,8 +2358,9 @@ mod tests {
         assert_eq!(at(Some(text.len() as u64)), ["layout-extent-indicators"]);
     }
 
-    /// A walk reads as many bytes of opened texts as its budget and no more: past that a step that opens a text requires everything, as at the depth
-    /// limit, so a chain of templates that each inflate to a gigabyte can't make a save read them all.
+    /// A walk reads as many bytes of opened texts as its budget and no more: past that a step that
+    /// opens a text requires everything, as at the depth limit, so a chain of templates that each
+    /// inflate to a gigabyte can't make a save read them all.
     #[test]
     fn a_walk_reads_only_so_many_bytes() {
         let project = |name: &str| {
@@ -2363,37 +2369,36 @@ mod tests {
             project.saved_text(None).unwrap().0
         };
         let (first, second) = (project("first"), project("second"));
-        {
-            let (seen, found) = (OpenedReads::with_budget(first.len() as u64 + 10), RefCell::new(Vec::new()));
-            collect_opened_project(&found, &seen, 0, "project.openText", &json!({"text": first}));
-            assert_eq!(found.take(), ["layout-extent-indicators"], "within the budget");
-            collect_opened_project(&found, &seen, 0, "project.openText", &json!({"text": second}));
-            let mut all = found.take();
-            all.sort_unstable();
-            let mut known = crate::project::CAPABILITIES.to_vec();
-            known.sort_unstable();
-            assert_eq!(all, known, "past it");
-        }
+        let (seen, found) = (OpenedReads::with_budget(first.len() as u64 + 10), RefCell::new(Vec::new()));
+        collect_opened_project(&found, &seen, 0, "project.openText", &json!({"text": first}));
+        assert_eq!(found.take(), ["layout-extent-indicators"], "within the budget");
+        collect_opened_project(&found, &seen, 0, "project.openText", &json!({"text": second}));
+        let mut all = found.take();
+        all.sort_unstable();
+        let mut known = crate::project::CAPABILITIES.to_vec();
+        known.sort_unstable();
+        assert_eq!(all, known, "past it");
     }
 
-    /// Once the budget of bytes is spent, a `data` template isn't inflated at all: it requires
-    /// everything without being decoded, which an undecodable one shows (it requires nothing when
-    /// it is decoded and fails).
+    /// Once the budget of bytes is spent, a `data` template isn't decoded at all: the count of bytes
+    /// read stays where it was, and the step requires everything.
     #[test]
     fn a_walk_that_has_spent_its_bytes_decodes_no_more() {
+        use base64::Engine;
         let (first, _) =
             Project::from_json(include_str!("../../../schema/fixtures/layout_extent_indicators.rgis")).unwrap().saved_text(None).unwrap();
-        {
-            let (seen, found) = (OpenedReads::with_budget(first.len() as u64), RefCell::new(Vec::new()));
-            collect_opened_project(&found, &seen, 0, "project.openText", &json!({"text": first}));
-            assert_eq!(found.take(), ["layout-extent-indicators"], "within the budget");
-            collect_opened_project(&found, &seen, 0, "project.fromTemplate", &json!({"data": "not base64!"}));
-            let mut all = found.take();
-            all.sort_unstable();
-            let mut known = crate::project::CAPABILITIES.to_vec();
-            known.sort_unstable();
-            assert_eq!(all, known, "the budget is spent before it is decoded");
-        }
+        let (seen, found) = (OpenedReads::with_budget(first.len() as u64), RefCell::new(Vec::new()));
+        collect_opened_project(&found, &seen, 0, "project.openText", &json!({"text": first}));
+        assert_eq!(found.take(), ["layout-extent-indicators"], "within the budget");
+        let spent = seen.bytes.get();
+        let data = base64::engine::general_purpose::STANDARD.encode(&first);
+        collect_opened_project(&found, &seen, 0, "project.fromTemplate", &json!({"data": data}));
+        let mut all = found.take();
+        all.sort_unstable();
+        let mut known = crate::project::CAPABILITIES.to_vec();
+        known.sort_unstable();
+        assert_eq!(all, known, "the step requires everything");
+        assert_eq!(seen.bytes.get(), spent, "and nothing was decoded");
     }
 
     /// What a walk keeps of the texts it has read is a digest of where each came from, never the
