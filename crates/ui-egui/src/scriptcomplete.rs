@@ -3268,13 +3268,39 @@ mod tests {
             h.event(egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() });
             h.run();
         }
-        signature(&h, "map.goToXY");
+        assert!(signature(&h, "map.goToXY").width() > 0.0, "the help is still there");
         type_in(&mut h, r#""lon": 2"#);
         assert!(h.state().workflow.script.ends_with(r#""lon": 2"#), "the box got the focus back: {:?}", h.state().workflow.script);
-        signature(&h, "map.goToXY");
+        assert!(signature(&h, "map.goToXY").width() > 0.0, "and it stays");
     }
 
-    /// The expression boxes outside the Script pane have no grip: their help is not moved.
+    /// A help placed beside a narrow pane is narrower than a moved one (which takes the width the
+    /// window gives it): the first frames of a drag are held on the screen for the width it is
+    /// drawn at now, not for last frame's, so it never overhangs the edge.
+    #[test]
+    fn a_help_moved_from_beside_a_narrow_pane_never_overhangs() {
+        let mut h = docked(false, "map.goToXY {");
+        h.set_size(egui::vec2(700.0, 700.0));
+        h.run();
+        let from = grip(&h).center();
+        h.event(egui::Event::PointerMoved(from));
+        h.run();
+        h.event(egui::Event::PointerButton {
+            pos: from,
+            button: egui::PointerButton::Primary,
+            pressed: true,
+            modifiers: Default::default(),
+        });
+        h.run();
+        for step in 1..=6 {
+            h.event(egui::Event::PointerMoved(from + egui::vec2(60.0 * step as f32, 0.0)));
+            h.step();
+            let sig = signature(&h, "map.goToXY");
+            assert!(sig.max.x <= 700.5, "step {step}: inside the window: {sig:?}");
+        }
+    }
+
+    /// With nothing in a command's braces there is no help in the Script box, so no grip.
     #[test]
     fn no_grip_without_a_script_help() {
         use egui_kittest::kittest::Queryable;
