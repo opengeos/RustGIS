@@ -798,7 +798,16 @@ fn with_both_places_inside_taken_it_goes_round_its_polygon_corners_first() {
         (v.camera.bearing, v.camera.pitch) = (bearing, pitch);
         let (mut m, id) = islet(around.clone(), true);
         m.layer_mut(id).unwrap().labels.default.spacing = 25.0;
-        let taken = every_place(&mut m, &v);
+        let mut taken = Vec::new();
+        while let Some(&here) = places(&mut m, &v).first() {
+            assert!(taken.len() < 24, "{taken:?}");
+            taken.push(here);
+            block(&mut m, &v, &[here]);
+            // Cover this place, not its neighbours: at a tilt the inside label point can be
+            // close enough to the bottom edge that a normal-size blocker also hides the last
+            // outside place with some fonts (Segoe UI and the built-in Ubuntu Light).
+            m.layers.last_mut().unwrap().labels.default.size = 2.0;
+        }
         let bounds = screen_box(&v, &around);
         let sides: Vec<_> = taken.iter().map(|&p| side(bounds, p)).filter(|&s| s != INSIDE).collect();
         assert_eq!(sides, ROUND, "turned {bearing}, tilted {pitch}: {taken:?} round {bounds:?}");
