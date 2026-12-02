@@ -344,7 +344,7 @@ impl Agent {
                 }
                 _ => a.turns.push(Turn::User(message, Vec::new())),
             }
-            a.begin_run();
+            // A report goes on with the run it belongs to: its steps and failures still count.
             a.retries = 0;
             a.overflow_compacted = false;
             a.send()
@@ -1589,6 +1589,26 @@ mod tests {
         let mut c = Config::from_env("openai");
         c.key = "k".into();
         c
+    }
+
+    /// An agent thread's report goes on with the run it belongs to, so a chain of reports and
+    /// follow-ups still pauses where the run's steps run out.
+    #[test]
+    fn a_report_counts_toward_the_runs_steps() {
+        let mut s = Session::new(Project::default());
+        let mut a = Agent::new(Config { pause: provider::Pause::After(2), ..test_cfg() }, &s);
+        let call = json!({"choices": [{"message": {"role": "assistant", "content": null, "tool_calls": [{"id": "c", "type": "function",
+            "function": {"name": "list_layers", "arguments": "{}"}}]}}]});
+        let reply = |v: &serde_json::Value| Ok(HttpResponse { status: 200, body: v.to_string().into_bytes(), headers: vec![] });
+        assert!(matches!(a.ask("look", &s), Step::Send(_)));
+        assert!(matches!(a.receive(a.generation(), reply(&call), &mut s), Step::Send(_)));
+        let done = json!({"choices": [{"message": {"role": "assistant", "content": "Asked goose to look."}}]});
+        assert_eq!(a.receive(a.generation(), reply(&done), &mut s), Step::Done);
+        a.threads.push(Thread { id: "goose-1".into(), agent: acp::AgentSpec::from_id("goose").unwrap(), working: true });
+        a.thread_report("goose-1", "Looked.".into(), false);
+        assert!(matches!(a.deliver(&s), Some(Step::Send(_))));
+        assert_eq!(a.receive(a.generation(), reply(&call), &mut s), Step::Done, "the run's second step pauses it");
+        assert!(a.can_continue());
     }
 
     #[test]
