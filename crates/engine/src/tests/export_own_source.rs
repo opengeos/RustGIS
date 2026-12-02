@@ -62,9 +62,17 @@ fn export_layer_refuses_its_own_geojson_and_writes_another() {
     assert_eq!(written["features"].as_array().unwrap().len(), 1);
 }
 
-/// A table added to the GeoPackage a layer was read from leaves that layer's table alone.
+/// The rows of `table` in GeoPackage `path`, read apart from the session.
+fn rows(path: &std::path::Path, table: &str) -> i64 {
+    let db = rusqlite::Connection::open(path).unwrap();
+    db.query_row(&format!("SELECT count(*) FROM \"{table}\""), [], |r| r.get(0)).unwrap()
+}
+
+/// In a GeoPackage a layer was read from, a new file and the layer's own table replaced are
+/// refused; a table added beside it, or another table replaced, leaves its rows alone. A layer
+/// read whole doesn't keep its table's name: any table it replaces there is refused.
 #[test]
-fn export_layer_adds_a_table_to_its_own_geopackage() {
+fn export_layer_into_its_own_geopackage_keeps_its_table() {
     let d = dir("gpkg");
     let geojson = d.0.join("pontos.geojson");
     std::fs::write(&geojson, POINTS).unwrap();
@@ -72,9 +80,58 @@ fn export_layer_adds_a_table_to_its_own_geopackage() {
     let mut s = Session::new(Project::default());
     s.run("layer.addData", &json!({"path": geojson})).unwrap();
     s.run("share.exportLayer", &json!({"layer": "pontos", "path": source})).unwrap();
-    s.run("layer.addData", &json!({"path": source, "name": "Stored"})).unwrap();
+    s.run("layer.addData", &json!({"path": source, "name": "Whole"})).unwrap();
+    s.run("layer.addData", &json!({"path": source, "layer": "pontos", "stream": true, "name": "Streamed"})).unwrap();
+    for layer in ["Whole", "Streamed"] {
+        s.run("layer.definitionQuery", &json!({"layer": layer, "where": "n = 1"})).unwrap();
+    }
 
     let error = s.run("share.exportLayer", &json!({"layer": "pontos", "path": source})).unwrap_err();
-    assert!(error.contains("destination is the source of layer 'Stored'"), "{error}");
+    assert!(error.contains("destination is the source of layer"), "{error}");
+    for layer in ["Whole", "Streamed"] {
+        let own = json!({"layer": layer, "path": source, "mode": "replaceTable", "tableName": "pontos"});
+        let error = s.run("share.exportLayer", &own).unwrap_err();
+        assert!(error.contains(&format!("destination is the source of layer '{layer}'")), "{error}");
+    }
+    assert_eq!(rows(&source, "pontos"), 2);
+
     s.run("share.exportLayer", &json!({"layer": "pontos", "path": source, "mode": "addTable", "tableName": "copia"})).unwrap();
+    assert_eq!((rows(&source, "pontos"), rows(&source, "copia")), (2, 2));
+    let other = json!({"layer": "Whole", "path": source, "mode": "replaceTable", "tableName": "copia"});
+    assert!(s.run("share.exportLayer", &other).unwrap_err().contains("source of layer 'Whole'"));
+    s.run("share.exportLayer", &json!({"layer": "Streamed", "path": source, "mode": "replaceTable", "tableName": "copia"})).unwrap();
+    assert_eq!((rows(&source, "pontos"), rows(&source, "copia")), (2, 1));
+}
+
+/// A Shapefile export writes its `.dbf` beside the `.shp`: data read from that `.dbf`, as the
+/// Shapefile's layer or as a table on its own, refuses it.
+#[test]
+fn export_layer_to_a_shapefile_beside_a_loaded_dbf_is_refused() {
+    let d = dir("shp");
+    let geojson = d.0.join("pontos.geojson");
+    std::fs::write(&geojson, POINTS).unwrap();
+    let shp = d.0.join("roads.shp");
+    let dbf = shp.with_extension("dbf");
+    for alone in [false, true] {
+        let mut s = Session::new(Project::default());
+        s.run("layer.addData", &json!({"path": geojson})).unwrap();
+        s.run("share.exportLayer", &json!({"layer": "pontos", "path": shp})).unwrap();
+        if alone {
+            for ext in ["shp", "shx", "prj", "cpg"] {
+                let _ = std::fs::remove_file(shp.with_extension(ext));
+            }
+        }
+        let before = std::fs::read(&dbf).unwrap();
+        let added = s.run("layer.addData", &json!({"path": dbf})).unwrap();
+        let (kind, name) = match added["table"].as_str() {
+            Some(table) => ("table", table.to_string()),
+            None => ("layer", s.map().layer(added["layer"].as_u64().unwrap_or_else(|| panic!("{added}")) as u32).unwrap().name.clone()),
+        };
+        assert_eq!(kind, if alone { "table" } else { "layer" }, "{added}");
+        s.run("layer.definitionQuery", &json!({"layer": "pontos", "where": "n = 1"})).unwrap();
+
+        let error = s.run("share.exportLayer", &json!({"layer": "pontos", "path": shp})).unwrap_err();
+        assert!(error.contains(&format!("destination is the source of {kind} '{name}'")), "{error}");
+        assert_eq!(std::fs::read(&dbf).unwrap(), before);
+    }
 }
