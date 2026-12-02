@@ -1304,6 +1304,48 @@ impl Chunks {
         }
         Ok(())
     }
+
+    /// The value band sample `b` of a pixel of `plane` takes where the file leaves its chunk out:
+    /// `fill`'s for the sample, or the plane's where the bands are stored apart (or its one value
+    /// for each).
+    fn fill_value(&self, fill: &[f32], plane: usize, b: usize) -> f32 {
+        let v = match fill.len() {
+            n if self.planar && n > 1 => fill.get(plane),
+            n if n == self.samples.max(1) => fill.get(b),
+            _ => fill.first(),
+        };
+        v.copied().unwrap_or(0.0)
+    }
+
+    /// Sets the pixels of chunk `c` of `plane` that [`Chunks::place`] would copy to each band's
+    /// fill (see [`Chunks::fill_value`]): a chunk the file leaves out (a sparse file's: no offset,
+    /// no bytes) holds the file's no-data value or 0, as GDAL writes a sparse file without the
+    /// blocks all that value and reads them back as it. Nothing the size of the chunk is held.
+    fn fill(&self, bands: &mut [Vec<f32>], fill: &[f32], plane: usize, c: u32, k: u32, span: Span) {
+        let c = c % self.per_plane.max(1);
+        let ow = span.width();
+        let (x0, y0, cols, rows) = self.span(c);
+        let k = u64::from(k.max(1));
+        let ((xs, xe), (ys, ye)) = (span.kept(span.cols, x0, cols, k), span.kept(span.rows, y0, rows, k));
+        let (sc, sr) = (u64::from(span.cols.0), u64::from(span.rows.0));
+        for b in 0..self.samples.max(1) {
+            let band = if self.planar { plane } else { b };
+            let v = self.fill_value(fill, plane, b);
+            let Some(out) = bands.get_mut(band) else { continue };
+            let mut y = ys;
+            while y < ye {
+                let row = (y / k - sr) as usize * ow;
+                let mut x = xs;
+                while x < xe {
+                    if let Some(slot) = out.get_mut(row + (x / k - sc) as usize) {
+                        *slot = v;
+                    }
+                    x += k;
+                }
+                y += k;
+            }
+        }
+    }
 }
 
 /// The most bytes the tiff crate decodes one chunk to, or a whole image to: the sample limit as
@@ -1394,10 +1436,9 @@ fn decimate<R: Read + Seek>(
     for p in 0..examined {
         crate::progress::check()?;
         if let Some((plane, index)) = chunks.nth(p, span, k).and_then(|i| chunks.wanted(i, k, span)) {
-            // One the file leaves out holds its no-data value, or 0 (see [`absent_chunk`]).
+            // One the file leaves out holds its no-data value, or 0 (see [`Chunks::fill`]).
             if table.absent(dec, index) {
-                let values = absent_chunk(&chunks, index, fill)?;
-                chunks.place(&mut bands, &values, None, &mut rounded, plane, index, k, span)?;
+                chunks.fill(&mut bands, fill, plane, index, k, span);
                 crate::progress::step(1)?;
                 continue;
             }
@@ -1412,28 +1453,6 @@ fn decimate<R: Read + Seek>(
     }
     crate::progress::check()?;
     Ok((bands, data_type, rounded))
-}
-
-/// The samples of chunk `c` (counting through every plane) where the file leaves it out (a sparse
-/// file's: no offset, no bytes): `fill`'s, a pixel's samples in turn, or the plane's where the
-/// bands are stored apart (or its one value for each),
-/// the file's no-data value or 0, as GDAL writes a sparse file without the blocks all that value
-/// and reads them back as it. As many as a chunk of the image's own size decodes to
-/// ([`Chunks::place`] takes them so), held within [`decoding_limit`]'s bytes.
-fn absent_chunk(chunks: &Chunks, c: u32, fill: &[f32]) -> Result<Vec<f32>> {
-    let (_, _, cols, rows) = chunks.span(c % chunks.per_plane.max(1));
-    let samples = chunks.samples.max(1);
-    let n = (cols as usize).checked_mul(rows as usize).and_then(|n| n.checked_mul(samples));
-    let n = n.filter(|n| n.saturating_mul(4) <= decoding_limit()).ok_or_else(|| err("a chunk is too large"))?;
-    let plane = (c / chunks.per_plane.max(1)) as usize;
-    let each = |i: usize| match fill.len() {
-        n if chunks.planar && n > 1 => fill.get(plane),
-        n if n == samples => fill.get(i % samples),
-        _ => fill.first(),
-    };
-    let mut v = super::room(n, cols as usize, rows as usize)?;
-    v.extend((0..n).map(|i| each(i).copied().unwrap_or(0.0)));
-    Ok(v)
 }
 
 /// [`decimate`] on `threads` threads, each with its own decoder taking the next chunk in turn.
@@ -1495,15 +1514,15 @@ fn decimate_parallel(
                 }
                 continue;
             };
-            // One the file leaves out holds its no-data value, or 0 (see [`absent_chunk`]).
+            // One the file leaves out holds its no-data value, or 0 (see [`Chunks::fill`]).
             if table.absent(&mut dec, index) {
-                let placed = absent_chunk(&chunks, index, fill).and_then(|values| match out.lock() {
+                let placed = match out.lock() {
                     Ok(mut o) => {
-                        let (bands, _, rounded) = &mut *o;
-                        chunks.place(bands, &values, None, rounded, plane, index, k, span)
+                        chunks.fill(&mut o.0, fill, plane, index, k, span);
+                        Ok(())
                     }
                     Err(_) => Err(err("a chunk couldn't be decoded")),
-                });
+                };
                 if let Err(e) = placed.and_then(|()| crate::progress::step(1)) {
                     return fail(e);
                 }
@@ -5595,11 +5614,9 @@ mod tests {
             planar,
         };
         let ycbcr = [0.0, 128.0, 128.0];
-        assert_eq!(absent_chunk(&chunks(false), 0, &ycbcr).unwrap(), [ycbcr; 4].concat());
-        for plane in 0..3u32 {
-            assert_eq!(absent_chunk(&chunks(true), plane, &ycbcr).unwrap(), [ycbcr[plane as usize]; 4]);
-        }
-        assert_eq!(absent_chunk(&chunks(true), 1, &[7.0]).unwrap(), [7.0; 4]);
+        assert_eq!((0..3).map(|b| chunks(false).fill_value(&ycbcr, 0, b)).collect::<Vec<_>>(), ycbcr);
+        assert_eq!((0..3).map(|plane| chunks(true).fill_value(&ycbcr, plane, 0)).collect::<Vec<_>>(), ycbcr);
+        assert_eq!(chunks(true).fill_value(&[7.0], 1, 0), 7.0);
     }
 
     /// The chunks a sparse file leaves out hold 0, or the file's no-data value, read whole, with one
