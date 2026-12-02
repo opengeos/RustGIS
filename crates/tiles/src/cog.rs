@@ -2089,7 +2089,7 @@ fn read_strips(
     // file has a no-data value.
     let left_out = |c: u32| l.counts.get(c as usize) == Some(&0);
     let fill = info.layout.absent_value();
-    if !fill.is_nan() {
+    if !fill.is_nan() && wanted.keys().any(|&c| left_out(c)) {
         let blank: cog::Tile = vec![vec![fill; l.tile_width.max(1) as usize * th as usize]; info.layout.chunk_bands()].into();
         for (&c, places) in wanted.iter().filter(|(c, _)| left_out(**c)) {
             let strip = c % l.tiles().max(1);

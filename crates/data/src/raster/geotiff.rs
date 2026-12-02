@@ -2134,12 +2134,12 @@ fn read_image(
     } else {
         let (iw, ih) = if decimate_by > 1 { (full_w, full_h) } else { (w, h) };
         let open = open.map(|o| (o, image, limits));
-        // Already one vector per band.
         // What the chunks the file leaves out (a sparse file's) hold, as GDAL reads them: the
         // no-data value, the file's or its sidecar's, else 0.
         // A JPEG's YCbCr is turned into colours after: its fill is that value's grey in YCbCr.
         let fill = geo.nodata.or(sidecar_nodata).map_or(0.0, |v| v as f32);
         let fill = if ycbcr { vec![fill, 128.0, 128.0] } else { vec![fill] };
+        // Already one vector per band.
         decimate(&mut dec, iw, ih, nbands, planar, decimate_by, span, uncounted, &fill, open)?
     };
     let rounded = if rounded.iter().any(|n| *n > 0) { rounded } else { Vec::new() };
