@@ -2639,7 +2639,8 @@ fn a_messages_tokens_add_up_with_its_subagents() {
     a.receive(a.generation(), with(call("3", "delegate", json!({"task": "look"})), 10), &mut s);
     a.receive(a.generation(), with(call("4", "list_layers", json!({})), 200), &mut s);
     a.stop();
-    assert_eq!(a.usage(), Some(Usage { input: 210, output: 2, partial: false }));
+    // Its request still out when stopped, the total is a lower bound.
+    assert_eq!(a.usage(), Some(Usage { input: 210, output: 2, partial: true }));
 }
 
 #[test]
