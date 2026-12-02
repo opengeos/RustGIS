@@ -528,8 +528,8 @@ fn a_plain_name_first_keeps_its_text() {
     assert!(said(&report, "the first kept (1)"), "{:?}", report.notes);
 }
 
-/// A legend listing two layers of one name orders it once: nothing cut by the layout, only the
-/// shared name said.
+/// A legend listing two layers of one name, both under that name, orders it once: nothing cut by
+/// the layout, nothing said.
 #[test]
 fn two_layers_of_one_name_are_ordered_once() {
     let tree = r#"<layer-tree-group><layer-tree-layer id="roads_1" name="Roads"/><layer-tree-layer id="parks_1" name="Roads"/></layer-tree-group>"#;
@@ -539,10 +539,8 @@ fn two_layers_of_one_name_are_ordered_once() {
     let mut p = read(&text, &mut report);
     let ElementKind::Legend { layer_order, .. } = &legend_of(&p).unwrap().0.kind else { panic!("not a legend") };
     assert_eq!(layer_order, &["Roads"]);
-    assert_eq!(
-        layout_notes(&report),
-        ["its print layouts' legends' own names for a layer sharing its name with another they name, the first kept (1)"]
-    );
+    // Both shown under their name, as QGIS shows them: nothing to say.
+    assert!(layout_notes(&report).is_empty(), "{:?}", report.notes);
     // The layout keeps it as it is: nothing to cut.
     let repairs = p.layouts[0].layout.clamp();
     assert_eq!(repairs.elements_cut, 0);
