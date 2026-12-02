@@ -796,7 +796,9 @@ fn unpack_bits<R: Read + Seek>(
     let lsb_first = fill_order_2(dec);
     let row_bytes = row.checked_mul(bits).map(|b| b.div_ceil(8)).ok_or_else(|| err("a strip or tile is too large to read"))?;
     let rows = packed.len() / row_bytes;
-    let n = rows.checked_mul(row).filter(|n| *n <= decoding_limit()).ok_or_else(|| err("a strip or tile is too large to read"))?;
+    // Every caller sizes such a chunk at a byte a sample or more before reading it (`decimate`'s
+    // check, the in-place reader's tile budget), so no limit is asked for here, chunk by chunk.
+    let n = rows.checked_mul(row).ok_or_else(|| err("a strip or tile is too large to read"))?;
     let mut out = Vec::new();
     out.try_reserve_exact(n).map_err(|_| err("a strip or tile is too large to read"))?;
     let mask = (1u8 << bits) - 1;
@@ -812,7 +814,8 @@ fn unpack_bits<R: Read + Seek>(
 
 /// Samples of fewer than 8 bits [`unpack_bits`] can't read, refused: signed ones, in any sample
 /// (the decoder gives them packed in `I8`s, which aren't read as either), floating-point ones
-/// (which no float of so few bits is), and compressed ones with
+/// (which no float of so few bits is), those with an alpha band (whose opacity would be read out
+/// of 255, not of the samples' own range), and compressed ones with
 /// a FillOrder of 2, whose compressed bytes are reversed, which the decoders don't undo (GDAL
 /// reads them). Said before a read too, which a sparse file may finish without decoding a chunk.
 fn refuse_sub_byte<R: Read + Seek>(dec: &mut Decoder<R>) -> Result<()> {
@@ -827,6 +830,10 @@ fn refuse_sub_byte<R: Read + Seek>(dec: &mut Decoder<R>) -> Result<()> {
     }
     if formats.contains(&3) {
         return Err(err(format!("floating-point samples of {bits} bits aren't supported")));
+    }
+    let extra = dec.find_tag_unsigned_vec::<u16>(Tag::ExtraSamples).map_err(err)?.unwrap_or_default();
+    if extra.iter().any(|e| matches!(e, 1 | 2)) {
+        return Err(err(format!("an alpha band of {bits} bits isn't supported")));
     }
     if fill_order_2(dec) && dec.find_tag_unsigned::<u16>(Tag::Compression).ok().flatten().unwrap_or(1) != 1 {
         return Err(err(format!("compressed {bits}-bit samples with a FillOrder of 2 aren't supported")));
@@ -1496,8 +1503,9 @@ fn decimate<R: Read + Seek>(
     let sample_bits = bits(dec);
     // Samples of fewer than 8 bits are unpacked to a byte each: sized as such.
     let (cropped, padded) = chunks.first_bytes(if matches!(sample_bits, 1 | 2 | 4) { 8 } else { sample_bits });
-    // The LZW reader takes 1- to 64-bit samples, those below 8 unpacked by `read_chunk`.
-    let lzw_reads = lzw(dec) && matches!(sample_bits, 1 | 2 | 4 | 8 | 16 | 32 | 64);
+    // The LZW reader's own allowance covers samples held as read; those below 8 bits are unpacked
+    // to a byte each, so they are held to the decoding limit as other codecs' are.
+    let lzw_reads = lzw(dec) && matches!(sample_bits, 8 | 16 | 32 | 64);
     let refused = if super::lerc::is_lerc(dec) {
         let lerc = chunks.first_bytes(64).1;
         (lerc > super::lerc::MAX_CHUNK_BYTES as u64).then_some(((chunks.cw, chunks.ch), lerc))
@@ -5432,6 +5440,16 @@ mod tests {
         }
         let e = read(std::io::Cursor::new(&signed), "signed").unwrap_err();
         assert!(e.to_string().contains("signed samples of 4 bits"), "{e}");
+        // With an alpha band: refused, not read as opacity out of 255.
+        let mut alpha = planar_tiled(40, 24, (16, 16), 4, |_, _, _| 0);
+        let ifd = at32(&alpha, 4);
+        for e in (0..u16::from_le_bytes([alpha[ifd], alpha[ifd + 1]]) as usize).map(|i| ifd + 2 + 12 * i) {
+            if alpha[e..e + 2] == 338u16.to_le_bytes() {
+                alpha[e + 8..e + 10].copy_from_slice(&2u16.to_le_bytes());
+            }
+        }
+        let e = read(std::io::Cursor::new(&alpha), "alpha").unwrap_err();
+        assert!(e.to_string().contains("alpha band of 4 bits"), "{e}");
         // Every tile left out, with none to decode: refused all the same.
         for e in (0..u16::from_le_bytes([signed[ifd], signed[ifd + 1]]) as usize).map(|i| ifd + 2 + 12 * i) {
             if [324u16, 325].contains(&u16::from_le_bytes([signed[e], signed[e + 1]])) {
