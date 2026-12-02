@@ -7645,10 +7645,18 @@ fn render_frame(
         // merged with the other bands' by the point of the view, within what the frame may hold.
         let held = out.obstacles.len() + label_obstacles.len();
         let limit = if held < obstacle_check_from() { usize::MAX } else { *obstacle_room.get_or_insert_with(obstacle_limit) };
+        let mut left_out = std::collections::BTreeSet::new();
         for o in std::mem::take(&mut label_obstacles) {
             let Some((x, y)) = at(o.x, o.y) else { continue };
             let o = Obstacle { x, y, r: shown_reach(&at, (o.x, o.y), o.r), ..o };
-            out.merges.entry(o.owner.0).or_default().add(&mut out.obstacles, o, limit);
+            let layer = o.owner.0;
+            if !out.merges.entry(layer).or_default().add(&mut out.obstacles, o, limit) {
+                left_out.insert(layer);
+            }
+        }
+        // Said as a flat frame says it: this merge crosses the bands, which each only see their own.
+        for layer in map.layers.iter().filter(|l| left_out.contains(&l.id)) {
+            approximations::obstacles_left_out(&layer.name);
         }
         label_candidates = Vec::new();
         label_obstacles = Vec::new();

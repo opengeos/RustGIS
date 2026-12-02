@@ -827,3 +827,35 @@ fn an_obstacle_only_point_layer_still_reads_its_view_only() {
     labelled.labels.enabled = true;
     assert!(!draws_in_view_only(&labelled, true, false));
 }
+
+/// Bands that each fit the limit but not together leave points out at the sink they share, and
+/// say so, as a flat frame does.
+#[test]
+fn bands_that_pass_the_limit_together_say_what_they_left_out() {
+    let v = view();
+    let mut shown = view();
+    shown.camera.pitch = 30.0;
+    let layer = |name: &str, y: f32| {
+        let mut m = Map::new("Map");
+        let places: Vec<_> = (0..10).map(|i| (at(&v, (100.0 + 40.0 * i as f32, y)), None)).collect();
+        let id = points(&mut m, name, &places);
+        let l = m.layer_mut(id).unwrap();
+        (l.labels.obstacle_weight, l.blend) = (5, rustgis_map::effects::Blend::Multiply);
+        m
+    };
+    let (mut a, mut b) = (layer("hospitals", 300.0), layer("clinics", 400.0));
+    let mut out = Gathered::default();
+    let band = |m: &mut Map, out: &mut Gathered| {
+        render_frame(m, &v, false, Backend::Cpu, Labels::Tilted(&shown, out), false, &mut None, &Env::default()).unwrap();
+        out.obstacles.len()
+    };
+    let one = band(&mut a, &mut out);
+    assert!(one >= 5, "{one}");
+    OBSTACLE_LIMIT.with(|l| l.set(Some(one + 2)));
+    approximations::take();
+    band(&mut b, &mut out);
+    let said = approximations::take();
+    OBSTACLE_LIMIT.with(|l| l.set(None));
+    assert!(out.obstacles.len() <= one + 2, "{}", out.obstacles.len());
+    assert!(said.iter().any(|t| t.starts_with("clinics: some points in view aren't kept off by labels")), "{said:?}");
+}
