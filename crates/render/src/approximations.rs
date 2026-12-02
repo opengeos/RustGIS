@@ -341,7 +341,8 @@ pub(crate) fn obstacles_left_out(name: &str, n: usize) {
 }
 
 /// What [`obstacles_left_out`] has counted so far, to put back with [`obstacles_uncount`] when a
-/// frame drawn again forgets the attempt before it.
+/// frame drawn again forgets the attempt before it (nothing may take what frames approximated in
+/// between, as [`keep`] does).
 pub(crate) fn obstacles_counted() -> std::collections::BTreeMap<String, usize> {
     OBSTACLES_LEFT.with(|m| m.borrow().clone())
 }
