@@ -77,6 +77,9 @@ pub struct Review {
     pub explanation: (&'static str, Vec<(&'static str, String)>),
     /// Script line numbers and command ids needing review, for translated reason prefixes.
     pub lines: Vec<(usize, String)>,
+    /// The SQL shown has secrets taken out (a key, a `CREATE SECRET`'s options), which the query
+    /// still runs with: a card shows it, so the text isn't taken for all of it.
+    pub sql_hidden: bool,
 }
 pub(super) const MAX_NODES: usize = 1_000;
 const MAX_DEPTH: usize = 4;
@@ -1338,12 +1341,20 @@ impl Plan {
             return Err("too long to show in full; run it yourself or ask for a smaller request".into());
         }
         /// Lists every asking node and counts project-only edits without exposing private bindings.
-        fn shown(n: &Node, steps: &mut Vec<String>, edits: &mut usize, details: &mut Vec<ReviewDetail>) -> Result<(), String> {
+        fn shown(
+            n: &Node,
+            steps: &mut Vec<String>,
+            edits: &mut usize,
+            details: &mut Vec<ReviewDetail>,
+            sql_hidden: &mut bool,
+        ) -> Result<(), String> {
             if !n.display.targets.is_empty() || !n.display.places.is_empty() {
                 details.push(n.display.clone());
             }
             if n.effects.iter().any(|e| !matches!(e, Effect::Edits | Effect::History)) {
-                let mut line = format!("{} {}", n.id(), crate::project_log::review_params(&n.params)?);
+                let reviewed = crate::project_log::review_params(&n.params)?;
+                *sql_hidden |= ["sql", "query"].iter().any(|k| n.params.get(k).is_some_and(|raw| reviewed.get(k) != Some(raw)));
+                let mut line = format!("{} {}", n.id(), reviewed);
                 if let Op::Plugin(_, p) = &n.op {
                     line.push_str(&format!(
                         " — {} {:?}, SHA-256 {}, permissions {:?}",
@@ -1369,14 +1380,15 @@ impl Plan {
                 *edits += 1;
             }
             for c in &n.children {
-                shown(c, steps, edits, details)?;
+                shown(c, steps, edits, details, sql_hidden)?;
             }
             Ok(())
         }
         let mut steps = Vec::new();
         let mut edits = 0;
         let mut details = Vec::new();
-        shown(&self.root, &mut steps, &mut edits, &mut details)?;
+        let mut sql_hidden = false;
+        shown(&self.root, &mut steps, &mut edits, &mut details, &mut sql_hidden)?;
         let defaults = self.picked.as_ref().map(|(active, selection)| {
             let name = |id: &u32| {
                 rustgis_data::diagnostics::Redacted::new(
@@ -1414,7 +1426,7 @@ impl Plan {
         if bounded_size(&(&what, &why, &steps, &details, &defaults, &explanation, &lines), MAX_REVIEW).is_err() {
             return Err("too long to show in full; run it yourself or ask for a smaller request".into());
         }
-        Ok(Review { what, why, steps, remember, edits, defaults, explanation, details, lines })
+        Ok(Review { what, why, steps, remember, edits, defaults, explanation, details, lines, sql_hidden })
     }
 }
 

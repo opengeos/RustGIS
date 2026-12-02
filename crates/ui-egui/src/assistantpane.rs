@@ -1405,6 +1405,7 @@ pub(crate) mod tests {
         );
         h.run_steps(3);
         h.get_by_label("SELECT 1 AS first");
+        assert!(h.query_by_label_contains("are hidden here").is_none(), "a query without secrets says nothing");
         h.get_by_label("Don't ask again for exactly this action").click();
         h.run_steps(3);
         assert!(h.state().assistant.always);

@@ -993,6 +993,23 @@ fn steps_are_bounded_and_stop_works() {
     assert!(!a.transcript.iter().any(|e| matches!(e, Entry::Assistant(t) if t == "late")));
 }
 
+/// An approval says when the SQL it shows has secrets taken out, which a marker in the text
+/// doesn't always show (a secret setting is emptied to ''), and doesn't when it hasn't.
+#[test]
+fn an_sql_approval_says_when_its_text_has_secrets_taken_out() {
+    let mut s = sample();
+    let mut hidden = |sql: &str| {
+        let mut a = Agent::new(cfg("openai"), &s);
+        a.ask("query", &s);
+        let query = call("q", "run_command", json!({"command": "sql.query", "params": {"sql": sql}}));
+        assert_eq!(a.receive(a.generation(), ok(query), &mut s), Step::Confirm, "{sql}");
+        a.pending_review().map(|r| r.sql_hidden)
+    };
+    assert_eq!(hidden("SET s3_secret_access_key = 'hunter2-secret'"), Some(true));
+    assert_eq!(hidden("CREATE SECRET s (TYPE s3, KEY_ID 'a', SECRET 'b')"), Some(true));
+    assert_eq!(hidden("SELECT name FROM 'cities.parquet' WHERE name = ''"), Some(false));
+}
+
 #[test]
 fn missing_settings_are_reported() {
     let s = sample();

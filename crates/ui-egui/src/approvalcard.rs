@@ -55,13 +55,11 @@ pub(crate) fn show(ui: &mut Ui, registry: &Registry, review: &Review) {
         // What a query does is its text, so it isn't left under Details.
         for (_, query) in &queries {
             ui.add(egui::Label::new(RichText::new(query).monospace().small()).wrap().selectable(true));
-            // Secrets are left out of what is shown (a CREATE SECRET's options, a key): said, so
-            // it isn't taken for the whole query.
-            if query.contains("(…") || query.contains("[REDACTED]") {
-                ui.label(
-                    RichText::new(tl!("Secret values in this query are hidden here, but the query runs with them.")).small().italics(),
-                );
-            }
+        }
+        // Secrets are left out of what is shown (a CREATE SECRET's options, a key): said, so the
+        // text isn't taken for the whole query.
+        if !queries.is_empty() && review.sql_hidden {
+            ui.label(RichText::new(tl!("Secret values in this query are hidden here, but the query runs with them.")).small().italics());
         }
         for detail in &review.details {
             let name = operation(registry, &detail.operation);
