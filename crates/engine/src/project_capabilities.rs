@@ -260,7 +260,10 @@ fn collect_opened_project(found: &RefCell<Vec<&'static str>>, reads: &OpenedRead
         _ => return,
     };
     let Some(source) = source else { return };
-    let names: Vec<&'static str> = if depth >= MAX_OPENED_DEPTH {
+    // A source longer than the whole budget (as base64, a third more for a `data`) is known to
+    // require everything, and isn't hashed.
+    let longest = if tag == "data" { (reads.budget / 3).saturating_mul(4) } else { reads.budget };
+    let names: Vec<&'static str> = if depth >= MAX_OPENED_DEPTH || source.len() as u64 > longest {
         super::CAPABILITIES.to_vec()
     } else {
         let digest = format!("{tag}:{}", rustgis_plugins::package::sha256_hex(source.as_bytes()));
@@ -2444,6 +2447,23 @@ mod tests {
         let mut known = crate::project::CAPABILITIES.to_vec();
         known.sort_unstable();
         assert_eq!(all, known, "past it");
+    }
+
+    /// A text longer than the whole budget requires everything without being hashed, or read, or
+    /// kept: its answer is known, and a hash of a gigabyte would cost more than the walk is meant to.
+    #[test]
+    fn a_text_longer_than_the_budget_is_not_even_hashed() {
+        let (text, _) =
+            Project::from_json(include_str!("../../../schema/fixtures/layout_extent_indicators.rgis")).unwrap().saved_text(None).unwrap();
+        let (reads, found) = (OpenedReads::with_budget(text.len() as u64 - 1), RefCell::new(Vec::new()));
+        collect_opened_project(&found, &reads, 0, "project.openText", &json!({"text": text}));
+        let mut all = found.take();
+        all.sort_unstable();
+        let mut known = crate::project::CAPABILITIES.to_vec();
+        known.sort_unstable();
+        assert_eq!(all, known, "it requires everything");
+        assert!(reads.read.borrow().is_empty(), "and nothing was hashed or kept");
+        assert_eq!(reads.bytes.get(), 0, "nor counted");
     }
 
     /// Once the budget of bytes is spent, a `data` template isn't decoded at all: the count of bytes
