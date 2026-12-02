@@ -67557,6 +67557,38 @@ fn a_parquet_table_reads_only_the_fields_named() {
     std::fs::remove_dir_all(&dir).ok();
 }
 
+/// `"fields"` is refused by an address that isn't a Parquet file (a cloud-optimised GeoTIFF, read
+/// in place), rather than left unheard; `"fields": null` is as if left out (#3539).
+#[test]
+fn fields_is_refused_where_it_isnt_read_and_null_is_left_out() {
+    let mut s = Session::new(Project::default());
+    let dir = std::env::temp_dir().join(format!("rustgis-fields-null-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let csv = dir.join("t.csv");
+    std::fs::write(
+        &csv, "a,b
+1,2
+",
+    )
+    .unwrap();
+    s.run("layer.addData", &json!({"path": csv, "fields": null})).unwrap();
+    let mut ds = rustgis_data::Dataset::new(
+        "t",
+        rustgis_data::GeometryType::None,
+        vec![rustgis_data::Field::new("n", rustgis_data::FieldType::Integer)],
+    );
+    ds.features.push(rustgis_data::Feature { id: 1, geometry: None, attrs: vec![rustgis_data::Value::Int(7)] });
+    let table = dir.join("t.parquet");
+    std::fs::write(&table, rustgis_data::source::parquet::write(&ds).unwrap()).unwrap();
+    s.run("layer.addData", &json!({"path": table, "fields": null})).unwrap();
+    assert_eq!(s.project.tables.len(), 2);
+    std::fs::remove_dir_all(&dir).ok();
+    let (base, _) = serve_ranges(rustgis_data::raster::cog::example(512, 256));
+    let e = s.run("layer.addUrl", &json!({"url": format!("{base}/scene.tif"), "fields": ["a"]})).unwrap_err();
+    assert!(e.contains("\"fields\" reads chosen columns of a Parquet file with no geometry column only"), "{e}");
+    assert!(s.map().layers.is_empty());
+}
+
 /// A GeoParquet layer read in place whose file has since lost its geometry column isn't reopened as
 /// rows without places: it says so, and how to add the file now (#3539).
 #[test]

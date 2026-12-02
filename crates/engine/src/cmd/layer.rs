@@ -2052,7 +2052,7 @@ fn add_geodatabase(s: &mut Session, p: &Value, path: &str) -> CmdResult {
 /// DBF picks with geometry follow the full Shapefile import path.
 fn add_data(s: &mut Session, p: &Value) -> CmdResult {
     let path = s_req(p, "path")?;
-    if p.get("fields").is_some() && !is_parquet_name(path) {
+    if fields_given(p).is_some() && !is_parquet_name(path) {
         return Err(format!("{path}: {ONLY_PARQUET_TABLES}"));
     }
     #[cfg(not(target_arch = "wasm32"))]
@@ -2685,9 +2685,14 @@ pub(super) fn is_parquet_name(path: &str) -> bool {
 /// Why `"fields"` is refused for a file of another kind, which is read whole (#3539).
 pub(super) const ONLY_PARQUET_TABLES: &str = "\"fields\" reads chosen columns of a Parquet file with no geometry column only";
 
+/// `"fields"` when given: `null` is as if left out.
+pub(super) fn fields_given(p: &Value) -> Option<&Value> {
+    p.get("fields").filter(|v| !v.is_null())
+}
+
 /// The columns `layer.addData`'s `"fields"` names, to read only those of a Parquet table (#3539).
 fn chosen_fields(p: &Value) -> Result<Option<Vec<String>>, String> {
-    let Some(v) = p.get("fields") else { return Ok(None) };
+    let Some(v) = fields_given(p) else { return Ok(None) };
     let names: Option<Vec<String>> = v.as_array().and_then(|a| a.iter().map(|n| n.as_str().map(str::to_string)).collect());
     names.map(Some).ok_or_else(|| "\"fields\" is a list of column names".to_string())
 }
@@ -5418,6 +5423,11 @@ fn add_url_as_given(s: &mut Session, p: &Value) -> CmdResult {
         return Err("\"document\" is internal to service.add: leave it out".into());
     }
     let url = ps(p, "url").map(str::trim).filter(|u| !u.is_empty()).ok_or("url is required")?;
+    // Only a Parquet file reads chosen columns; any other address would leave "fields" unheard.
+    let file = url.split(['?', '#']).next().unwrap_or(url).rsplit('/').next().unwrap_or_default();
+    if fields_given(p).is_some() && !is_parquet_name(file) {
+        return Err(format!("{}: {ONLY_PARQUET_TABLES}", crate::sources::address_in_message(url)));
+    }
     // A plugin command run again once the download it left to the app was added (#1202): what
     // adding it answered, as often as the run asks for it (the app downloaded and added it once).
     // Answering it changes nothing (the layer is its own undo step).

@@ -1101,7 +1101,7 @@ pub(crate) fn add_named_bytes_read(
     asked: Option<rustgis_data::raster::Crs>,
 ) -> CmdResult {
     // A downloaded file of another kind would be read whole, its "fields" unheard (#3539).
-    if p.get("fields").is_some() && !super::layer::is_parquet_name(&name) {
+    if super::layer::fields_given(p).is_some() && !super::layer::is_parquet_name(&name) {
         return Err(format!("{name}: {}", super::layer::ONLY_PARQUET_TABLES));
     }
     // A geotagged photo (an upload, a drop): a point in the photo layer, so several uploads
