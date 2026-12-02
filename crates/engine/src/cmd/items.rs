@@ -2160,9 +2160,10 @@ pub(crate) fn inline_text(p: &Value) -> Result<Option<Cow<'_, str>>, String> {
     inline_text_within(p, max_file(), rustgis_data::zip::MAX_TOTAL)
 }
 
-/// [`inline_text`] with the most it takes given: `limit` for the text or the base64, the limit of this
-/// computer for a file or another that doesn't follow the computer's memory, and `inflated` for what
-/// is inflated from a package (at most [`rustgis_data::zip::MAX_TOTAL`]).
+/// [`inline_text`] with the sizes given: `limit` for the text, or for the base64 of `data`, and
+/// `inflated` for what a package inflates to (at most [`rustgis_data::zip::MAX_TOTAL`]).
+/// [`inline_text`] passes this computer's file limit and the zip limit; the project walk passes its
+/// own budget for both.
 pub(crate) fn inline_text_within(p: &Value, limit: u64, inflated: usize) -> Result<Option<Cow<'_, str>>, String> {
     if let Some(d) = ps(p, "data") {
         use base64::Engine;
