@@ -985,15 +985,17 @@ fn a_shapefile_says_whether_it_is_as_it_was_opened() {
         };
         #[cfg(unix)]
         let opened_at = changed_at(&dbf);
-        for _ in 0..1_000_000 {
+        let rewrite = || {
             std::fs::write(&dbf, &bytes).unwrap();
             std::fs::File::options().write(true).open(&dbf).unwrap().set_modified(modified).unwrap();
-            #[cfg(unix)]
-            if changed_at(&dbf) != opened_at {
-                break;
+        };
+        rewrite();
+        #[cfg(unix)]
+        {
+            let give_up = std::time::Instant::now() + std::time::Duration::from_secs(2); // test-wait: the change time moves with the system's clock tick, which no signal announces; two seconds cover a file system that keeps whole seconds.
+            while changed_at(&dbf) == opened_at && std::time::Instant::now() < give_up {
+                rewrite();
             }
-            #[cfg(not(unix))]
-            break;
         }
         #[cfg(unix)]
         assert!(!s.same_as_opened().unwrap(), "written again at the same size and time");
