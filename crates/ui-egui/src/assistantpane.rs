@@ -1486,6 +1486,10 @@ pub(crate) mod tests {
         );
         h.run_steps(4);
         h.get_by_label("Tokens for this message: 1 234 in, 5 out");
+        // Below the provider's settings, which leave the conversation its room: folded, they make
+        // room for it.
+        h.get_by_label("AI provider").click();
+        h.run_steps(4);
         h.get_by_label("Show the tokens each message uses").click();
         h.run_steps(4);
         assert!(h.query_by_label("Tokens for this message: 1 234 in, 5 out").is_none());
