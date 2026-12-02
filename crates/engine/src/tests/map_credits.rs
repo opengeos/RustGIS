@@ -107,3 +107,13 @@ fn an_animation_says_it_once() {
     s.run("animation.export", &json!({"path": dir.0.join("a.zip"), "fps": 5, "width": 100, "height": 100})).unwrap();
     assert_eq!(credits_said(&s, mark), [format!("The animation: {SAID}")]);
 }
+
+/// The project thumbnail is a fixed 240 × 160 picture the credit can't fit, and says so.
+#[test]
+fn the_project_thumbnail_says_it_too() {
+    let dir = Dir::new("map-thumbnail");
+    let mut s = credited(&dir);
+    let mark = s.notice_mark();
+    s.run("project.thumbnail", &json!({"create": true})).unwrap();
+    assert_eq!(credits_said(&s, mark), [format!("The map image: {SAID}")]);
+}
