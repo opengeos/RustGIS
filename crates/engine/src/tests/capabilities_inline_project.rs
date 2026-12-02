@@ -93,22 +93,3 @@ fn a_project_with_nothing_new_requires_nothing() {
         }
     }
 }
-
-/// A chain of projects each opening the next from base64 `data`, as deep as the walk goes and one
-/// more, is read on a thread with the stack of Windows' main one (1 MiB): a stack overflow aborts
-/// the process, and nothing catches it.
-#[test]
-fn the_deepest_chain_of_opened_projects_fits_a_small_stack() {
-    let (_, innermost, _) = fixtures().into_iter().find(|(n, _, _)| n == "layout_extent_indicators.rgis").unwrap();
-    let mut text = innermost;
-    for _ in 0..33 {
-        let data = base64::engine::general_purpose::STANDARD.encode(&text);
-        let step = json!({"title": "Open", "command": "project.fromTemplate", "params": {"data": data}});
-        let mut project = serde_json::to_value(Project::default()).unwrap();
-        project["tasks"] = json!([{"name": "Open", "steps": [step]}]);
-        text = project.to_string();
-    }
-    let outer = Project::from_peer_raw(&text).unwrap();
-    let found = std::thread::Builder::new().stack_size(1 << 20).spawn(move || outer.required_capabilities()).unwrap().join().unwrap();
-    assert!(found.len() > 50, "past the depth limit a step requires everything: {}", found.len());
-}

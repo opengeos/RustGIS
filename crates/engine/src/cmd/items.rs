@@ -2157,22 +2157,21 @@ pub(crate) fn durable_bytes_with<T: crate::durable::Durable>(
 /// Decodes the same data-before-text choice without opening a path. `text` is lent, not copied:
 /// every save asks each capability check about it.
 pub(crate) fn inline_text(p: &Value) -> Result<Option<Cow<'_, str>>, String> {
-    inline_text_within(p, max_file())
+    inline_text_within(p, max_file(), rustgis_data::zip::MAX_TOTAL)
 }
 
-/// [`inline_text`] with the most it takes given: the limit of this computer for a file, or another
-/// that doesn't follow the computer's memory. It bounds the base64 and, for a package, what is
-/// inflated from it.
-pub(crate) fn inline_text_within(p: &Value, limit: u64) -> Result<Option<Cow<'_, str>>, String> {
+/// [`inline_text`] with the most it takes given: `limit` for the text or the base64, the limit of this
+/// computer for a file or another that doesn't follow the computer's memory, and `inflated` for what
+/// is inflated from a package (at most [`rustgis_data::zip::MAX_TOTAL`]).
+pub(crate) fn inline_text_within(p: &Value, limit: u64, inflated: usize) -> Result<Option<Cow<'_, str>>, String> {
     if let Some(d) = ps(p, "data") {
         use base64::Engine;
-        if d.len() as u64 > limit / 3 * 4 {
+        if d.len() as u64 > (limit / 3).saturating_mul(4) {
             return Err(too_large());
         }
         let bytes = base64::engine::general_purpose::STANDARD.decode(d.trim()).map_err(|_| "data must be base64".to_string())?;
         if bytes.starts_with(b"PK") {
-            let inflated = usize::try_from(limit).unwrap_or(usize::MAX).min(rustgis_data::zip::MAX_TOTAL);
-            return package_text_within(&bytes, inflated).map(|t| Some(t.into()));
+            return package_text_within(&bytes, inflated.min(rustgis_data::zip::MAX_TOTAL)).map(|t| Some(t.into()));
         }
         return String::from_utf8(bytes).map(|t| Some(t.into())).map_err(|_| "not a RustGIS file".to_string());
     }

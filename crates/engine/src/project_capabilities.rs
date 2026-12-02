@@ -274,7 +274,7 @@ fn collect_opened_project(found: &RefCell<Vec<&'static str>>, reads: &OpenedRead
             let text = if spent {
                 None
             } else if tag == "data" {
-                crate::cmd::items::inline_text_within(params, budget).ok().flatten()
+                crate::cmd::items::inline_text_within(params, budget, usize::try_from(budget).unwrap_or(usize::MAX)).ok().flatten()
             } else {
                 Some(Cow::Borrowed(source))
             };
@@ -2359,6 +2359,49 @@ mod tests {
         assert_eq!(at(Some(text.len() as u64)), ["layout-extent-indicators"]);
     }
 
+    /// A chain of projects each opening the next from base64 `data`, one more than the walk reads,
+    /// is read down to the depth limit on a thread with the stack of Windows' main one (1 MiB): a
+    /// stack overflow aborts the process, and nothing catches it. The walk has a budget no chain
+    /// reaches, so that it is the depth that stops it (a chain this long is more bytes than the
+    /// fixed budget).
+    #[test]
+    fn the_deepest_chain_of_opened_projects_fits_a_small_stack() {
+        use base64::Engine;
+        let (mut text, _) =
+            Project::from_json(include_str!("../../../schema/fixtures/layout_extent_indicators.rgis")).unwrap().saved_text(None).unwrap();
+        for _ in 0..=MAX_OPENED_DEPTH {
+            let data = base64::engine::general_purpose::STANDARD.encode(&text);
+            let step = json!({"title": "Open", "command": "project.fromTemplate", "params": {"data": data}});
+            text = with_tasks(json!([{"name": "Open", "steps": [step]}]));
+        }
+        let outer = Project::from_peer_raw(&text).unwrap();
+        let (required, depths) = std::thread::Builder::new()
+            .stack_size(1 << 20)
+            .spawn(move || {
+                let reads = OpenedReads::with_budget(u64::MAX);
+                let required = outer.required_capabilities_at(0, &reads).len();
+                (required, reads.read.borrow().len())
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+        assert_eq!(depths, MAX_OPENED_DEPTH, "a text read at each depth, down to the limit");
+        assert!(required > 50, "past the depth limit a step requires everything: {required}");
+    }
+
+    /// What the walk asks of a zip doesn't change what the other readers of `inline_text` take: a
+    /// package inflates up to `zip::MAX_TOTAL` whatever the limit of this computer for a file.
+    #[test]
+    fn inline_text_still_inflates_a_package_up_to_the_zip_limit() {
+        use base64::Engine;
+        let project = Project { name: "x".repeat(200_000), ..Project::default() };
+        let (text, _) = project.clone().saved_text(None).unwrap();
+        let zip = rustgis_data::zip::write(&[("p.rgis".to_string(), text.clone().into_bytes())]).unwrap();
+        let params = json!({"data": base64::engine::general_purpose::STANDARD.encode(zip)});
+        let read = crate::project::with_max_bytes(100_000, || crate::cmd::items::inline_text(&params).map(|t| t.map(|t| t.len())));
+        assert_eq!(read, Ok(Some(text.len())));
+    }
+
     /// A zip is inflated only within the budget, not up to the 1 GiB a package may hold: a template
     /// that inflates past it is refused as it is read, which the walk takes as one it can't decode.
     #[test]
@@ -2369,7 +2412,9 @@ mod tests {
         let zip = rustgis_data::zip::write(&[("p.rgis".to_string(), text.clone().into_bytes())]).unwrap();
         let params = json!({"data": base64::engine::general_purpose::STANDARD.encode(zip)});
         assert!(params["data"].as_str().unwrap().len() < 10_000, "it is small zipped");
-        let within = |limit: u64| crate::cmd::items::inline_text_within(&params, limit).map(|t| t.map(|t| t.len()));
+        let within = |limit: u64| {
+            crate::cmd::items::inline_text_within(&params, limit, usize::try_from(limit).unwrap_or(usize::MAX)).map(|t| t.map(|t| t.len()))
+        };
         assert_eq!(within(1 << 30), Ok(Some(text.len())));
         assert!(within(100_000).is_err(), "it inflates past the budget");
     }
