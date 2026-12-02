@@ -65,6 +65,20 @@ pub fn gpkg_table(p: &Value, ext: &str) -> Result<GpkgTable, String> {
     Ok(GpkgTable { mode, name })
 }
 
+/// Refuses an export written at `path` (not downloaded) over a file the session reads, before
+/// anything is read or written: a row limit or a definition query would cut the source itself. A
+/// table added to a GeoPackage, or one replaced by name, leaves the others alone and is asked for
+/// by name, so it isn't refused (a layer read from the replaced table is refreshed).
+fn refuse_own_source(s: &Session, path: &str, gpkg: &GpkgTable, downloaded: bool) -> Result<(), String> {
+    #[cfg(not(target_arch = "wasm32"))]
+    if !downloaded && gpkg.mode == GpkgMode::NewFile {
+        super::gp::refuse_own_source(s, Path::new(path))?;
+    }
+    #[cfg(target_arch = "wasm32")]
+    let _ = (s, path, gpkg, downloaded);
+    Ok(())
+}
+
 /// A committed overwrite's declaration changes. File and column names stay literal when
 /// the front end formats the notice.
 fn declaration_change_note(path: &str, table: Option<&str>, changes: &DeclarationChanges) -> Option<NoticeText> {
@@ -721,6 +735,7 @@ pub(crate) fn layer_work(s: &Session, p: &Value) -> Result<Work, String> {
     let (boxes, map) = (s.constructions.clone(), s.map().instance_id());
     let project = s.project.coordinate_system;
     let download = s.download_room()?;
+    refuse_own_source(s, &path, &gpkg, download.is_some())?;
     Ok(Box::new(move || {
         let note = boxes.export_notes(map, &l)?;
         let mut wrote = write_layer(&l, &path, asked, project, gpkg, download)?;

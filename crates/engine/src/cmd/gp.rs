@@ -4090,6 +4090,15 @@ struct Ran {
 
 #[cfg(not(target_arch = "wasm32"))]
 fn write_file_output(s: &Session, path: &std::path::Path, bytes: &[u8]) -> Result<(), String> {
+    refuse_own_source(s, path)?;
+    rustgis_data::io::write_atomic(path, bytes).map_err(|error| error.to_string())
+}
+
+/// Refuses a destination that holds what the session reads: the open project's file, the source
+/// of a layer or a table, or a local tile archive ([`names_file`]). Tool outputs and the feature
+/// and table exports check it before they read or write anything.
+#[cfg(not(target_arch = "wasm32"))]
+pub(in crate::cmd) fn refuse_own_source(s: &Session, path: &std::path::Path) -> Result<(), String> {
     // A new file has no canonical path yet: resolve its folder, so a file created inside a loaded
     // source directory is refused as well as one replaced there.
     let resolved = path.canonicalize().or_else(|error| {
@@ -4125,7 +4134,7 @@ fn write_file_output(s: &Session, path: &std::path::Path, bytes: &[u8]) -> Resul
             }
         }
     }
-    rustgis_data::io::write_atomic(path, bytes).map_err(|error| error.to_string())
+    Ok(())
 }
 
 /// Whether a loaded source reads `destination`: the file itself, a directory's contents, the
