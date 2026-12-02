@@ -67,6 +67,7 @@ pub fn gpkg_table(p: &Value, ext: &str) -> Result<GpkgTable, String> {
 
 /// What an export reads its rows from: a layer's or table's name, the files it was read from, and
 /// the GeoPackage table, when it says.
+#[cfg(not(target_arch = "wasm32"))]
 pub(super) struct Own<'a> {
     pub(super) kind: &'static str,
     pub(super) name: &'a str,
@@ -79,8 +80,8 @@ pub(super) struct Own<'a> {
 /// Shapefile's companion files count too. A table added to a GeoPackage leaves the others alone,
 /// and a table replaced by name is refused only when it is the one `own` reads (a layer read from
 /// another replaced table is refreshed).
+#[cfg(not(target_arch = "wasm32"))]
 fn refuse_own_source(s: &Session, path: &str, gpkg: &GpkgTable, downloaded: bool, own: &Own) -> Result<(), String> {
-    #[cfg(not(target_arch = "wasm32"))]
     if !downloaded {
         let path = Path::new(path);
         match gpkg.mode {
@@ -103,8 +104,6 @@ fn refuse_own_source(s: &Session, path: &str, gpkg: &GpkgTable, downloaded: bool
             }
         }
     }
-    #[cfg(target_arch = "wasm32")]
-    let _ = (s, path, gpkg, downloaded, own);
     Ok(())
 }
 
@@ -764,13 +763,17 @@ pub(crate) fn layer_work(s: &Session, p: &Value) -> Result<Work, String> {
     let (boxes, map) = (s.constructions.clone(), s.map().instance_id());
     let project = s.project.coordinate_system;
     let download = s.download_room()?;
-    let own = Own {
-        kind: "layer",
-        name: &l.name,
-        files: [l.gpkg.as_ref().map(|g| g.path.as_str()), l.linked_file(), l.dataset.source.as_deref()].into_iter().flatten().collect(),
-        table: l.gpkg.as_ref().map(|g| g.table.as_str()).or_else(|| l.linked_table()),
-    };
-    refuse_own_source(s, &path, &gpkg, download.is_some(), &own)?;
+    // The browser downloads the file: nothing is written over a source.
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let own = Own {
+            kind: "layer",
+            name: &l.name,
+            files: [l.gpkg.as_ref().map(|g| g.path.as_str()), l.linked_file(), l.dataset.source.as_deref()].into_iter().flatten().collect(),
+            table: l.gpkg.as_ref().map(|g| g.table.as_str()).or_else(|| l.linked_table()),
+        };
+        refuse_own_source(s, &path, &gpkg, download.is_some(), &own)?;
+    }
     Ok(Box::new(move || {
         let note = boxes.export_notes(map, &l)?;
         let mut wrote = write_layer(&l, &path, asked, project, gpkg, download)?;
