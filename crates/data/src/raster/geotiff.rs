@@ -748,11 +748,16 @@ pub(crate) fn read_chunk<R: Read + Seek>(
 }
 
 /// Turns a JPEG-compressed image's three YCbCr bands into red, green and blue in place, with the
-/// JFIF (full-range) coefficients JPEG-in-TIFF files use.
+/// JFIF (full-range) coefficients JPEG-in-TIFF files use. A grey (neutral chroma) is its luma in
+/// each band, unclamped, so a missing chunk's no-data value outside 0 to 255 stays no data.
 pub(super) fn ycbcr_to_rgb(bands: &mut [Vec<f32>]) {
     let [y, cb, cr] = bands else { return };
     for ((y, cb), cr) in y.iter_mut().zip(cb.iter_mut()).zip(cr.iter_mut()) {
         let (luma, blue, red) = (*y, *cb - 128.0, *cr - 128.0);
+        if blue == 0.0 && red == 0.0 {
+            (*cb, *cr) = (luma, luma);
+            continue;
+        }
         *y = (luma + 1.402 * red).round().clamp(0.0, 255.0);
         *cb = (luma - 0.344_136 * blue - 0.714_136 * red).round().clamp(0.0, 255.0);
         *cr = (luma + 1.772 * blue).round().clamp(0.0, 255.0);
@@ -1426,7 +1431,9 @@ fn absent_chunk(chunks: &Chunks, c: u32, fill: &[f32]) -> Result<Vec<f32>> {
         n if n == samples => fill.get(i % samples),
         _ => fill.first(),
     };
-    Ok((0..n).map(|i| each(i).copied().unwrap_or(0.0)).collect())
+    let mut v = super::room(n, cols as usize, rows as usize)?;
+    v.extend((0..n).map(|i| each(i).copied().unwrap_or(0.0)));
+    Ok(v)
 }
 
 /// [`decimate`] on `threads` threads, each with its own decoder taking the next chunk in turn.
@@ -5643,6 +5650,10 @@ mod tests {
         let r = read(std::io::Cursor::new(&sparse(ycbcr_jpeg_tiff(&[(64, 64, 32)], colors, true), &[1])), "jpeg").unwrap();
         assert_eq!((0..3).map(|b| r.value(b, 10, 40)).collect::<Vec<_>>(), [Some(0.0); 3]);
         assert!((r.value(0, 10, 10).unwrap() - 200.0).abs() <= 4.0, "the strip there is read");
+        // A no-data value no byte can hold stays itself through the colours: no data, not 0.
+        let jpeg = sparse(ycbcr_jpeg_tiff(&[(64, 64, 32)], colors, true), &[1]);
+        let r = read_with_nodata(std::io::Cursor::new(&jpeg), "jpeg", Some(-9999.0)).unwrap();
+        assert_eq!((0..3).map(|b| r.value(b, 10, 40)).collect::<Vec<_>>(), [Some(-9999.0); 3]);
         // A no-data value its .aux.xml sidecar gives counts too: they hold it, which makes them no
         // data once the sidecar is applied to the raster.
         let r = read_with_nodata(std::io::Cursor::new(&sparse(grey8(40, 16, &data, None), &[3])), "sidecar", Some(5.0)).unwrap();
