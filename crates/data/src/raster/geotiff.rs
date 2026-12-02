@@ -769,7 +769,9 @@ fn samples_in_chunk<R: Read + Seek>(dec: &mut Decoder<R>) -> usize {
 
 /// Samples of fewer than 8 bits (1, 2 or 4), packed several to a byte in rows of `row` samples that
 /// each start on a byte, as the decoder gives them: each in a byte of its own. Others are as they
-/// are. A FillOrder of 2 (the first sample in a byte's lowest bits) is read as such.
+/// are. A FillOrder of 2 (the first sample in a byte's lowest bits) is read as such. One step that
+/// doesn't look at Cancel: a chunk's, whose caller looks between chunks, or a whole image's, of a
+/// file small enough to be read whole.
 fn unpack_bits<R: Read + Seek>(
     dec: &mut Decoder<R>,
     buf: DecodingResult,
@@ -779,14 +781,17 @@ fn unpack_bits<R: Read + Seek>(
     if !matches!(bits, 1 | 2 | 4) {
         return Ok(buf);
     }
-    refuse_signed_sub_byte(dec)?;
-    let DecodingResult::U8(packed) = buf else { return Ok(buf) };
+    refuse_sub_byte(dec)?;
+    let DecodingResult::U8(packed) = buf else {
+        return Err(err(format!("{bits}-bit samples came in a type this reader doesn't unpack")));
+    };
     // Packed samples taken a byte each would be wrong values, not some.
     let row = row(dec);
     if row == 0 {
         return Err(err("a strip or tile's width can't be read"));
     }
-    let lsb_first = dec.find_tag_unsigned::<u16>(Tag::FillOrder).ok().flatten() == Some(2);
+    // Only uncompressed samples come here with a FillOrder of 2 (see [`refuse_sub_byte`]).
+    let lsb_first = fill_order_2(dec);
     let row_bytes = row.checked_mul(bits).map(|b| b.div_ceil(8)).ok_or_else(|| err("a strip or tile is too large to read"))?;
     let rows = packed.len() / row_bytes;
     let n = rows.checked_mul(row).filter(|n| *n <= decoding_limit()).ok_or_else(|| err("a strip or tile is too large to read"))?;
@@ -803,16 +808,28 @@ fn unpack_bits<R: Read + Seek>(
     Ok(DecodingResult::U8(out))
 }
 
-/// Signed samples of fewer than 8 bits, in any sample, refused: the decoder gives them packed in
-/// `I8`s, which aren't read as either. Said before a read too, which a sparse file may finish
-/// without decoding a chunk.
-fn refuse_signed_sub_byte<R: Read + Seek>(dec: &mut Decoder<R>) -> Result<()> {
+/// Samples of fewer than 8 bits [`unpack_bits`] can't read, refused: signed ones, in any sample
+/// (the decoder gives them packed in `I8`s, which aren't read as either), and compressed ones with
+/// a FillOrder of 2, whose compressed bytes are reversed, which the decoders don't undo (GDAL
+/// reads them). Said before a read too, which a sparse file may finish without decoding a chunk.
+fn refuse_sub_byte<R: Read + Seek>(dec: &mut Decoder<R>) -> Result<()> {
     let bits = bits(dec);
+    if !matches!(bits, 1 | 2 | 4) {
+        return Ok(());
+    }
     let formats = dec.find_tag_unsigned_vec::<u16>(Tag::SampleFormat).ok().flatten().unwrap_or_default();
-    if matches!(bits, 1 | 2 | 4) && formats.contains(&2) {
+    if formats.contains(&2) {
         return Err(err(format!("signed samples of {bits} bits aren't supported")));
     }
+    if fill_order_2(dec) && dec.find_tag_unsigned::<u16>(Tag::Compression).ok().flatten().unwrap_or(1) != 1 {
+        return Err(err(format!("compressed {bits}-bit samples with a FillOrder of 2 aren't supported")));
+    }
     Ok(())
+}
+
+/// Whether the current image's bits are in a byte lowest first (a FillOrder of 2).
+fn fill_order_2<R: Read + Seek>(dec: &mut Decoder<R>) -> bool {
+    dec.find_tag_unsigned::<u16>(Tag::FillOrder).ok().flatten() == Some(2)
 }
 
 /// Turns a JPEG-compressed image's three YCbCr bands into red, green and blue in place, with the
@@ -1424,7 +1441,7 @@ fn decimate<R: Read + Seek>(
     // by fuzzing, #1952). LERC chunks go to its reader only, which holds 8 bytes a sample with a
     // tile's padding; LZW ones to the tiff crate, then to our reader, which keeps the padding too;
     // the rest to the tiff crate only, which holds a chunk cropped to the image.
-    refuse_signed_sub_byte(dec)?;
+    refuse_sub_byte(dec)?;
     let sample_bits = bits(dec);
     // Samples of fewer than 8 bits are unpacked to a byte each: sized as such.
     let (cropped, padded) = chunks.first_bytes(if matches!(sample_bits, 1 | 2 | 4) { 8 } else { sample_bits });
@@ -2085,6 +2102,7 @@ fn read_image(
     // A sparse file's chunks aren't there to decode: the decoder fails on them, or reads another
     // part of the file. Read a chunk at a time, they are no-data (#2761), as they are in place.
     let by_chunk = decimate_by > 1 || extra_samples || planar_tiles || chunked || lerc || span.is_some();
+    refuse_sub_byte(&mut dec)?;
     let (chunk_count, absent) = super::lerc::Table::default().chunks(&mut dec);
     let sparse = !by_chunk && absent > 0;
     let whole = if by_chunk || sparse {
@@ -5265,15 +5283,16 @@ mod tests {
             let DecodingResult::U8(edge) = chunk else { panic!("not bytes") };
             assert_eq!((edge.len(), edge[0], edge[4]), (5 * 16, pixel(32, 0), pixel(36, 0)), "{bits} bits, the right edge tile");
             // LZW, by our decoder (which the decoder's failures fall back to) as by the crate's.
-            for lsb_first in [false, true] {
-                let packed = packed_tiff(37, 21, bits, (1, Some(16)), lsb_first, true, pixel);
-                let mut dec = Decoder::new(reader(std::io::Cursor::new(&packed)).unwrap()).unwrap();
-                let packed_chunk = super::super::lzw::chunk(&mut dec, 2).unwrap();
-                let DecodingResult::U8(ours) = unpack_bits(&mut dec, packed_chunk, |_| 5).unwrap() else { panic!("not bytes") };
-                assert_eq!(ours, edge, "{bits} bits, lsb first {lsb_first}");
-                let r = read(std::io::Cursor::new(&packed), "lzw").unwrap();
-                assert_eq!(r.value(0, 36, 20), Some(f32::from(pixel(36, 20))), "{bits} bits, lsb first {lsb_first}");
-            }
+            let packed = packed_tiff(37, 21, bits, (1, Some(16)), false, true, pixel);
+            let mut dec = Decoder::new(reader(std::io::Cursor::new(&packed)).unwrap()).unwrap();
+            let packed_chunk = super::super::lzw::chunk(&mut dec, 2).unwrap();
+            let DecodingResult::U8(ours) = unpack_bits(&mut dec, packed_chunk, |_| 5).unwrap() else { panic!("not bytes") };
+            assert_eq!(ours, edge, "{bits} bits");
+            let r = read(std::io::Cursor::new(&packed), "lzw").unwrap();
+            assert_eq!(r.value(0, 36, 20), Some(f32::from(pixel(36, 20))), "{bits} bits");
+            // Compressed with a FillOrder of 2: refused, not read with its compressed bytes reversed.
+            let e = read(std::io::Cursor::new(&packed_tiff(37, 21, bits, (1, Some(16)), true, true, pixel)), "lsb").unwrap_err();
+            assert!(e.to_string().contains("FillOrder of 2"), "{bits} bits: {e}");
         }
     }
 
