@@ -1013,14 +1013,6 @@ fn an_sql_approval_says_when_its_text_has_secrets_taken_out() {
     assert_eq!(hidden("SET s3_secret_access_key TO 'hunter2-secret'"), Some(true));
     assert_eq!(hidden("CREATE SECRET s (TYPE s3, KEY_ID 'a', SECRET 'b')"), Some(true));
     assert_eq!(hidden("SELECT name FROM 'cities.parquet' WHERE name = ''"), Some(false));
-    // A clean script ending in a newline, or in Windows' line endings, says nothing.
-    for script in ["# look\nmap.zoomIn {}\n", "# look\r\nsql.query {\"sql\": \"SELECT 1\"}\r\n"] {
-        let mut a = Agent::new(cfg("openai"), &s);
-        a.ask("script", &s);
-        if a.receive(a.generation(), ok(call("c", "run", json!({"script": script}))), &mut s) == Step::Confirm {
-            assert!(!a.pending_review().unwrap().sql_hidden, "{script:?}");
-        }
-    }
     // Text laid out again for showing isn't a secret taken out.
     assert_eq!(hidden("SELECT json_extract('{\"a\": 1}', '$.a')"), Some(false));
     assert_eq!(hidden("SELECT json_extract('{\"password\": \"hunter2-secret\"}', '$.password')"), Some(true));
@@ -1036,6 +1028,14 @@ fn an_sql_approval_says_when_its_text_has_secrets_taken_out() {
             let review = a.pending_review().unwrap();
             assert!(review.sql_hidden && !review.what.contains("hunter2") && !review.steps.join(" ").contains("hunter2"), "{query}");
             assert!(matches!(answer(&mut a, false, false, &mut s), Step::Send(_)));
+        }
+    }
+    // A clean script ending in a newline, or in Windows' line endings, says nothing.
+    for script in ["# look\nmap.zoomIn {}\n", "# look\r\nsql.query {\"sql\": \"SELECT 1\"}\r\n"] {
+        let mut a = Agent::new(cfg("openai"), &s);
+        a.ask("script", &s);
+        if a.receive(a.generation(), ok(call("c", "run", json!({"script": script}))), &mut s) == Step::Confirm {
+            assert!(!a.pending_review().unwrap().sql_hidden, "{script:?}");
         }
     }
 }
