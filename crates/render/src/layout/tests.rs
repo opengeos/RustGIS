@@ -6577,6 +6577,14 @@ fn a_credit_within_a_margin_of_the_frames_width_is_drawn_whole() {
     assert!((crate::attribution_center(100.0, 140.0, 0.0) - 50.0).abs() < 1e-3);
 }
 
+/// A credit is cut off only when wider than the canvas: one exactly as wide is drawn whole (#3581).
+#[test]
+fn a_credit_is_cut_off_only_when_wider_than_the_canvas() {
+    assert!(!crate::credit_cut_off(100.0, 100.0));
+    assert!(!crate::credit_cut_off(100.0, 60.0));
+    assert!(crate::credit_cut_off(100.0, 100.5));
+}
+
 /// `cut_credits` lists each frame once, in the order first drawn; a call inside another lists
 /// nothing and leaves its frames to the outer one; nothing is kept outside one.
 #[test]

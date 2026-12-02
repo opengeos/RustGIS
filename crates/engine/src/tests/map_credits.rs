@@ -1,0 +1,108 @@
+//! A map export whose view is narrower than its tile credits says so (#3581).
+
+use super::layout_credits::{Dir, credited};
+use super::*;
+
+const SAID: &str = "the tile credits are wider than the picture, so their ends are cut off; show fewer tile layers, or draw it wider";
+
+/// What the notices since `mark` say of the tile credits.
+fn credits_said(s: &Session, mark: u64) -> Vec<String> {
+    s.notices_since(mark).iter().map(|n| n.text.clone()).filter(|t| t.ends_with(SAID)).collect()
+}
+
+/// What `share.exportMap` to `name` at a view `width` points wide and `dpi` says of the tile credits.
+fn exported_at(s: &mut Session, dir: &Dir, name: &str, width: f64, dpi: f64) -> Vec<String> {
+    let mark = s.notice_mark();
+    s.run("share.exportMap", &json!({"path": dir.0.join(name), "width": width, "height": 100, "dpi": dpi})).unwrap();
+    credits_said(s, mark)
+}
+
+fn exported(s: &mut Session, dir: &Dir, name: &str, width: f64) -> Vec<String> {
+    exported_at(s, dir, name, width, 72.0)
+}
+
+#[test]
+fn an_export_narrower_than_its_credit_says_so() {
+    let dir = Dir::new("map-narrow");
+    let mut s = credited(&dir);
+    let said = exported(&mut s, &dir, "m.png", 100.0);
+    assert_eq!(said, [format!("{}: {SAID}", dir.0.join("m.png").display())]);
+}
+
+#[test]
+fn an_export_that_holds_its_credit_says_nothing() {
+    let dir = Dir::new("map-whole");
+    let mut s = credited(&dir);
+    assert_eq!(exported(&mut s, &dir, "m.png", 800.0), Vec::<String>::new());
+}
+
+/// The canvas is measured in points, however many pixels a point has.
+#[test]
+fn the_credit_is_measured_in_points_at_any_dpi() {
+    let dir = Dir::new("map-dpi");
+    let mut s = credited(&dir);
+    assert_eq!(exported_at(&mut s, &dir, "narrow.png", 100.0, 144.0).len(), 1);
+    assert_eq!(exported_at(&mut s, &dir, "wide.png", 800.0, 144.0), Vec::<String>::new());
+}
+
+#[test]
+fn the_map_pdf_that_holds_its_credit_says_nothing() {
+    let dir = Dir::new("map-pdf-whole");
+    let mut s = credited(&dir);
+    s.view_size = (800.0, 100.0);
+    let mark = s.notice_mark();
+    crate::cmd::share::map_pdf(&mut s, 96.0).unwrap();
+    assert_eq!(credits_said(&s, mark), Vec::<String>::new());
+}
+
+#[test]
+fn an_export_without_tile_layers_says_nothing() {
+    let dir = Dir::new("map-plain");
+    let mut s = world();
+    assert_eq!(exported(&mut s, &dir, "m.png", 100.0), Vec::<String>::new());
+}
+
+#[test]
+fn the_map_pdf_narrower_than_its_credit_says_so() {
+    let dir = Dir::new("map-pdf");
+    let mut s = credited(&dir);
+    s.view_size = (100.0, 100.0);
+    let mark = s.notice_mark();
+    crate::cmd::share::map_pdf(&mut s, 96.0).unwrap();
+    assert_eq!(credits_said(&s, mark), [format!("The map PDF: {SAID}")]);
+}
+
+#[test]
+fn the_map_image_narrower_than_its_credit_says_so() {
+    let dir = Dir::new("map-image");
+    let mut s = credited(&dir);
+    let mark = s.notice_mark();
+    crate::cmd::share::map_png(&mut s, Some(100.0), Some(100.0), None).unwrap();
+    assert_eq!(credits_said(&s, mark), [format!("The map image: {SAID}")]);
+}
+
+#[test]
+fn many_frames_say_it_once() {
+    let dir = Dir::new("map-frames");
+    let mut s = credited(&dir);
+    let view = rustgis_render::View { width: 100.0, height: 100.0, pixels_per_point: 1.0, camera: s.map().camera, sky: false };
+    let (_, said) = rustgis_render::shadows_said(|| {
+        for _ in 0..3 {
+            rustgis_render::render_png(s.map_mut(), &view).unwrap();
+        }
+    });
+    assert_eq!(said.notices.iter().filter(|n| n.contains("tile credits")).count(), 1, "{:?}", said.notices);
+}
+
+/// An animation draws a frame for each step of each move, and says it once, not once a frame.
+#[test]
+fn an_animation_says_it_once() {
+    let dir = Dir::new("map-animation");
+    let mut s = credited(&dir);
+    s.run("animation.add", &Value::Null).unwrap();
+    s.run("map.goToXY", &json!({"lon": 2.35, "lat": 48.85, "scale": 4_000_000})).unwrap();
+    s.run("animation.add", &json!({"seconds": 1})).unwrap();
+    let mark = s.notice_mark();
+    s.run("animation.export", &json!({"path": dir.0.join("a.zip"), "fps": 5, "width": 100, "height": 100})).unwrap();
+    assert_eq!(credits_said(&s, mark), [format!("The animation: {SAID}")]);
+}

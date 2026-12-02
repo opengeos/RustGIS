@@ -9956,7 +9956,7 @@ fn render_drawing_inner(map: &mut Map, view: &View, failed_source: &mut Option<u
     };
     draw_labels(&mut pm, (&r.unplaced, &r.labels, &r.label_layers), view.pixels_per_point as f32);
     text::scale_bar(&mut pm, view, map.ground_res_at(&view.camera));
-    draw_attribution(&mut pm, &r.attribution, view.pixels_per_point as f32, (0.0, 0.0));
+    draw_export_attribution(&mut pm, &r.attribution, view.pixels_per_point as f32);
     pm.into_drawing()
 }
 
@@ -10026,7 +10026,7 @@ fn exported_pixmap(map: &mut Map, view: &View) -> Result<Pixmap, String> {
         text::draw(&mut pm, l, view.pixels_per_point as f32);
     }
     text::scale_bar(&mut pm, view, map.ground_res_at(&view.camera));
-    draw_attribution(&mut pm, &r.attribution, view.pixels_per_point as f32, (0.0, 0.0));
+    draw_export_attribution(&mut pm, &r.attribution, view.pixels_per_point as f32);
     Ok(pm.into_pixmap())
 }
 
@@ -10132,6 +10132,26 @@ pub(crate) fn attribution_text(attribution: &[String]) -> Option<(String, f32)> 
 pub(crate) fn attribution_center(w: f32, tw: f32, right: f32) -> f32 {
     let half = tw.min(w) / 2.0;
     (w - right - half - ATTRIBUTION_MARGIN).max(half)
+}
+
+/// Whether a credit `tw` points wide runs past the edges of a canvas `w` points wide, so that its
+/// ends are cut off ([`attribution_center`] keeps one that fits inside).
+pub(crate) fn credit_cut_off(w: f32, tw: f32) -> bool {
+    tw > w
+}
+
+/// [`draw_attribution`] on a map drawn for an export, which says when the credit is cut off: a
+/// map's export has no frame to enlarge, so it says to widen the map (#3581). Said here, not in
+/// [`draw_attribution`], which a layout's frame draws with a notice of its own.
+fn draw_export_attribution(pm: &mut Canvas, attribution: &[String], ppp: f32) {
+    let w = pm.width() as f32 / ppp;
+    if attribution_text(attribution).is_some_and(|(_, tw)| credit_cut_off(w, tw)) {
+        approximations::note(
+            "\0credits cut".to_string(),
+            "the tile credits are wider than the picture, so their ends are cut off; show fewer tile layers, or draw it wider".to_string(),
+        );
+    }
+    draw_attribution(pm, attribution, ppp, (0.0, 0.0));
 }
 
 /// The tile layers' credits, small, in the bottom-right corner: `inset` points further in (up
