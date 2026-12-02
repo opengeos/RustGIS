@@ -1653,8 +1653,9 @@ pub fn hint(ui: &Ui, box_id: Id, out: &TextEditOutput, visible: egui::Rect, scri
     let mut state = load(ui, box_id);
     let focused = out.response.response.has_focus() && ui.input(|i| i.focused);
     let cursor = out.cursor_range.filter(|r| focused && !state.list.is_open() && r.is_empty()).map(|r| r.primary.index.0);
-    // While More or Less is pressed, the cursor it was shown for.
-    let at = state.hint.tip.held(ui).or(cursor);
+    // While More, Less or a grip is pressed, the cursor the help was shown for (a command's or a
+    // function's: only one of them is shown).
+    let at = state.hint.tip.held(ui).or_else(|| state.hint.call.held(ui)).or(cursor);
     // Its own hash of the script, not the list's: it mustn't depend on how `show` ran this frame.
     let text = egui::util::hash(script);
     // The help is translated, a plugin's command comes and goes with its plugin, and an
@@ -3279,7 +3280,7 @@ mod tests {
     /// drawn at now, not for last frame's, so it never overhangs the edge.
     #[test]
     fn a_help_moved_from_beside_a_narrow_pane_never_overhangs() {
-        let mut h = docked(false, "map.goToXY {");
+        let mut h = docked(true, "map.goToXY {");
         h.set_size(egui::vec2(700.0, 700.0));
         h.run();
         let from = grip(&h).center();
@@ -3298,6 +3299,34 @@ mod tests {
             let sig = signature(&h, "map.goToXY");
             assert!(sig.max.x <= 700.5, "step {step}: inside the window: {sig:?}");
         }
+    }
+
+    /// A function's signature has the grip too, and a click or a double-click on it keeps the
+    /// signature open and the script's focus, as for a command's help: the box gives the focus up
+    /// on the press, and the signature is kept by its own tip (#3569).
+    #[test]
+    fn a_calls_signature_keeps_its_help_when_its_grip_is_clicked() {
+        use egui_kittest::kittest::Queryable;
+        let mut h = docked_stepping(false, r#"select.byAttributes {"layer": "Countries", "where": "round(pop_est, "#, 0.05);
+        let sig = |h: &egui_kittest::Harness<'static, crate::RustGisApp>| {
+            h.get_by_role_and_label(egui::accesskit::Role::Label, "round(x[, places])").rect()
+        };
+        sig(&h);
+        press(&mut h, GRIP_LABEL);
+        sig(&h);
+        type_in(&mut h, "2");
+        assert!(h.state().workflow.script.ends_with("pop_est, 2"), "the box got the focus back: {:?}", h.state().workflow.script);
+        sig(&h);
+        // A double-click: the help goes back to where it goes by itself, and stays.
+        let at = grip(&h).center();
+        for pressed in [true, false, true, false] {
+            h.event(egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() });
+            h.step();
+        }
+        h.run();
+        sig(&h);
+        type_in(&mut h, "3");
+        assert!(h.state().workflow.script.ends_with("pop_est, 23"), "and still typing: {:?}", h.state().workflow.script);
     }
 
     /// With nothing in a command's braces there is no help in the Script box, so no grip.

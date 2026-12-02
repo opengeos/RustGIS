@@ -297,8 +297,8 @@ impl<K: Clone + PartialEq> Tip<K> {
         self.shown.is_some()
     }
 
-    /// The cursor the help is kept for while its More or Less is pressed: the box may have no
-    /// focus then, nor a cursor of its own.
+    /// The cursor the help is kept for while its More, Less or grip is pressed: the box may have
+    /// no focus then, nor a cursor of its own.
     pub fn held(&self, ui: &Ui) -> Option<usize> {
         let (rect, at) = self.popup?;
         ui.input(|i| {
@@ -428,11 +428,15 @@ impl<K: Clone + PartialEq> Tip<K> {
         // takes anywhere, and the room under its corner.
         let (corner, width, room) = match moved.as_deref().copied().flatten() {
             Some(left) => {
+                // Held on the screen for the width it is drawn at now, not last frame's: a help that
+                // was beside a narrow pane was narrower than a moved one is.
+                let moved_width = (screen.width() - FRAME).clamp(0.0, HELP_WIDTH);
+                let size = egui::vec2(size.x.max(moved_width + FRAME), size.y);
                 let kept = egui::pos2(
                     left.x.min(screen.right() - size.x).max(screen.left()),
                     left.y.min(screen.bottom() - size.y).max(screen.top()),
                 );
-                (kept, (screen.width() - FRAME).clamp(0.0, HELP_WIDTH), (screen.bottom() - kept.y - FRAME).max(row * 3.0))
+                (kept, moved_width, (screen.bottom() - kept.y - FRAME).max(row * 3.0))
             }
             None => (corner, width, room),
         };
