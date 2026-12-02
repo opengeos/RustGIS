@@ -3,6 +3,9 @@ use serde_json::{Value, json};
 
 use crate::{Project, Session, sample};
 
+#[cfg(not(target_arch = "wasm32"))]
+#[path = "tests/export_own_source.rs"]
+mod export_own_source;
 #[path = "tests/formats_out.rs"]
 mod formats_out;
 #[path = "tests/graphics_frames.rs"]
@@ -5565,7 +5568,7 @@ fn qgis_import_codes_only_the_notes_that_lose_data() {
     // A memory layer opens empty, so its Z values and curves held no data: plain.
     assert_eq!(json_loss("Heights", "Z and M"), Some(None));
     assert_eq!(json_loss("Arcs", "curves read as lines"), Some(None));
-    assert_eq!(json_loss("", "print layouts' legends"), Some(None), "a layout is drawing, not data: no code");
+    assert_eq!(json_loss("", "legends whose map isn't on their page"), Some(None), "a layout is drawing, not data: no code");
     let said = s.notices_since(mark);
     let with = |code| said.iter().filter(|n| n.loss() == Some(code)).collect::<Vec<_>>();
     assert!(with(LossCode::DroppedFeature)[0].text.contains("Unsupported"), "{said:?}");
@@ -33194,8 +33197,9 @@ fn dropped_z_values_are_said_on_import_and_export() {
 #[test]
 fn exporting_a_table_says_its_dropped_z_values() {
     let dir = std::env::temp_dir().join(format!("rustgis-engine-table-zm-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
-    let src = dir.join("wells.geojson");
+    // The source apart from the exports: an export over the table's own file is refused.
+    std::fs::create_dir_all(dir.join("source")).unwrap();
+    let src = dir.join("source").join("wells.geojson");
     std::fs::write(
         &src,
         r#"{"type":"FeatureCollection","features":[{"type":"Feature","properties":{"depth":30},"geometry":{"type":"Point","coordinates":[1,2,30]}}]}"#,
@@ -33242,11 +33246,11 @@ fn exporting_a_table_says_its_dropped_z_values() {
     assert!(said(&s, mark).is_empty(), "{:?}", s.notices_since(mark));
     // A table read without Z: no notice.
     std::fs::write(
-        dir.join("flat.geojson"),
+        dir.join("source").join("flat.geojson"),
         r#"{"type":"FeatureCollection","features":[{"type":"Feature","properties":{"depth":30},"geometry":{"type":"Point","coordinates":[1,2]}}]}"#,
     )
     .unwrap();
-    let (flat, _) = rustgis_data::io::read_path(&dir.join("flat.geojson")).unwrap();
+    let (flat, _) = rustgis_data::io::read_path(&dir.join("source").join("flat.geojson")).unwrap();
     assert!(!flat.zm_dropped, "premise");
     s.project.add_table(flat);
     for ext in ["geojson", "shp"] {
@@ -36266,7 +36270,7 @@ fn a_generalised_relief_read_in_place_has_no_step_at_the_views_edges() {
 /// is whole at once and asks for nothing more, and an export of the view over it is written rather
 /// than refused after waiting for the tile.
 #[test]
-fn a_tile_a_sparse_file_leaves_out_is_empty_not_waited_for() {
+fn a_tile_a_sparse_file_leaves_out_is_0_and_not_waited_for() {
     use crate::render::rustgis_tiles::cog::raster::window;
     use rustgis_data::raster::cog::{Example, example_with};
     use std::sync::atomic::Ordering;
@@ -36276,15 +36280,14 @@ fn a_tile_a_sparse_file_leaves_out_is_empty_not_waited_for() {
     // Its overview is level 1 (1024 pixels a side); level 0's first tile has no bytes.
     let r = s.run("layer.addUrl", &json!({"url": url.clone(), "name": "Scene"})).unwrap();
     assert_eq!(r["width"], 1024, "{r}");
-    // The file gives no no-data value, so reading the tile as no data is said (#2761).
-    let said = "1 of its 64 tiles or strips aren't in the file, and it gives no no-data value: they are read as no data";
-    assert!(s.notices_since(0).iter().any(|n| n.text.contains(said)), "{:?}", s.notices_since(0));
+    // Nothing is assumed of it: it is what GDAL reads (#2761).
+    assert!(!s.notices_since(0).iter().any(|n| n.text.contains("tiles or strips")), "{:?}", s.notices_since(0));
     let before = sent.load(Ordering::Relaxed);
     let gray = rustgis_data::raster::ColorHint::Gray;
     for _ in 0..2 {
         let w = window(&url, 0, (0, 64), (0, 64), &[0], gray.clone()).unwrap();
         assert!(!w.pending, "an empty tile isn't waited for");
-        assert!(w.raster.unwrap().bands[0].data.iter().all(|v| v.is_nan()), "empty");
+        assert!(w.raster.unwrap().bands[0].data.iter().all(|v| *v == 0.0), "0, as the file gives no no-data value");
     }
     assert_eq!(sent.load(Ordering::Relaxed), before, "nothing is fetched for it");
     // The view over it (the image's north-west corner), zoomed in past the overview: written.

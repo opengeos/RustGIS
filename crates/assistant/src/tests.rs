@@ -54,6 +54,8 @@ fn cfg(provider: &str) -> Config {
         client_id: String::new(),
         session: String::new(),
         reasoning: None,
+        effort: String::new(),
+        efforts: Vec::new(),
         openrouter_private: true,
         tool_output_token_limit: crate::tools::DEFAULT_OUTPUT_TOKENS,
         pause: Pause::ByBilling,
@@ -992,6 +994,52 @@ fn steps_are_bounded_and_stop_works() {
     a.stop();
     assert_eq!(a.receive(g, ok(say("late")), &mut s), Step::Done);
     assert!(!a.transcript.iter().any(|e| matches!(e, Entry::Assistant(t) if t == "late")));
+}
+
+/// An approval says when the SQL it shows has secrets taken out, which a marker in the text
+/// doesn't always show (a secret setting is emptied to ''), and doesn't when it hasn't.
+#[test]
+fn an_sql_approval_says_when_its_text_has_secrets_taken_out() {
+    let mut s = sample();
+    let mut shown = Vec::new();
+    let mut hidden = |sql: &str| {
+        let mut a = Agent::new(cfg("openai"), &s);
+        a.ask("query", &s);
+        let query = call("q", "run_command", json!({"command": "sql.query", "params": {"sql": sql}}));
+        assert_eq!(a.receive(a.generation(), ok(query), &mut s), Step::Confirm, "{sql}");
+        let review = a.pending_review()?;
+        shown.push(format!("{}\n{}", review.what, review.steps.join("\n")));
+        Some(review.sql_hidden)
+    };
+    assert_eq!(hidden("SET s3_secret_access_key = 'hunter2-secret'"), Some(true));
+    assert_eq!(hidden("SET s3_secret_access_key TO 'hunter2-secret'"), Some(true));
+    assert_eq!(hidden("CREATE SECRET s (TYPE s3, KEY_ID 'a', SECRET 'b')"), Some(true));
+    assert_eq!(hidden("SELECT name FROM 'cities.parquet' WHERE name = ''"), Some(false));
+    // Text laid out again for showing isn't a secret taken out.
+    assert_eq!(hidden("SELECT json_extract('{\"a\": 1}', '$.a')"), Some(false));
+    assert_eq!(hidden("SELECT json_extract('{\"password\": \"hunter2-secret\"}', '$.password')"), Some(true));
+    // What is shown never holds the secret.
+    assert!(shown.iter().all(|step| !step.contains("hunter2")), "{shown:?}");
+    // A secret in a script's query is said too.
+    {
+        let mut a = Agent::new(cfg("openai"), &s);
+        a.ask("script", &s);
+        for query in ["CREATE SECRET s (TYPE s3, KEY_ID 'a', SECRET 'hunter2-secret')", "SET s3_secret_access_key = 'hunter2-secret'"] {
+            let script = format!("# a query\nsql.query {}", json!({"sql": query}));
+            assert_eq!(a.receive(a.generation(), ok(call("r", "run", json!({"script": script}))), &mut s), Step::Confirm, "{query}");
+            let review = a.pending_review().unwrap();
+            assert!(review.sql_hidden && !review.what.contains("hunter2") && !review.steps.join(" ").contains("hunter2"), "{query}");
+            assert!(matches!(answer(&mut a, false, false, &mut s), Step::Send(_)));
+        }
+    }
+    // A clean script ending in a newline, or in Windows' line endings, says nothing.
+    for script in ["# look\nmap.zoomIn {}\n", "# look\r\nsql.query {\"sql\": \"SELECT 1\"}\r\n"] {
+        let mut a = Agent::new(cfg("openai"), &s);
+        a.ask("script", &s);
+        if a.receive(a.generation(), ok(call("c", "run", json!({"script": script}))), &mut s) == Step::Confirm {
+            assert!(!a.pending_review().unwrap().sql_hidden, "{script:?}");
+        }
+    }
 }
 
 #[test]
@@ -2641,6 +2689,149 @@ fn incomplete_responses_never_execute_or_replay_calls() {
         let Step::Send(next) = agent.ask("continue", &session) else { panic!("request") };
         assert!(!body(&next)["input"].as_array().unwrap().iter().any(|v| v["type"] == "function_call" || v["type"] == "reasoning"));
     }
+}
+
+#[test]
+fn the_effort_chosen_is_sent_where_the_model_takes_it() {
+    let response = HttpResponse {
+        status: 200,
+        headers: vec![],
+        body: json!({"models": [
+            {"slug":"both", "visibility":"list", "supported_reasoning_levels":[{"effort":"low"}, {"effort":"medium"}, "high", {"x":1}, 3]},
+            {"slug":"high-only", "visibility":"list", "supported_reasoning_levels":["high"]},
+            {"slug":"unsaid", "visibility":"list"}
+        ]})
+        .to_string()
+        .into_bytes(),
+    };
+    let models = parse_catalog(&response).unwrap();
+    assert_eq!(models[0].efforts, ["low", "medium", "high"]);
+    let sent = |model: &str, effort: &str| {
+        let mut cfg = Config { model: model.into(), effort: effort.into(), ..chatgpt_cfg() };
+        use_catalog(&mut cfg, &models, true);
+        body(&chat_request(&cfg, "hello", &[], &[]))["reasoning"]["effort"].as_str().unwrap().to_string()
+    };
+    assert_eq!([sent("both", ""), sent("both", "high"), sent("both", "gone")], ["medium", "high", "medium"]);
+    assert_eq!([sent("high-only", ""), sent("high-only", "low")], ["high", "high"]);
+    assert_eq!([sent("unsaid", ""), sent("unsaid", "typo")], ["medium", "medium"]);
+    // Asking for one that isn't sent is told; asking for nothing, or one sent, isn't.
+    let dropped = |model: &str, effort: &str| {
+        let mut cfg = Config { model: model.into(), effort: effort.into(), ..chatgpt_cfg() };
+        use_catalog(&mut cfg, &models, true);
+        cfg.effort_dropped()
+    };
+    assert_eq!(
+        [dropped("both", "high"), dropped("both", ""), dropped("both", "gone"), dropped("high-only", "low")],
+        [false, false, true, true]
+    );
+}
+
+#[test]
+fn every_api_says_its_tokens_streamed_or_not() {
+    let http = |text: String| HttpResponse { status: 200, headers: vec![], body: text.into_bytes() };
+    let stream = |events: &[Value]| http(events.iter().map(|e| format!("data: {e}\n\n")).collect());
+    let usage = |api, r: HttpResponse| parse_reply(api, &r).unwrap().usage;
+    let want = Some(Usage { input: 120, output: 30, partial: false });
+
+    let counts = json!({"prompt_tokens": 120, "completion_tokens": 30, "total_tokens": 150});
+    let mut plain = say("hi");
+    assert_eq!(usage(Api::OpenAi, http(plain.to_string())), None);
+    plain["usage"] = counts.clone();
+    assert_eq!(usage(Api::OpenAi, http(plain.to_string())), want);
+    let chunk = json!({"choices": [{"delta": {"content": "hi"}, "finish_reason": "stop"}], "usage": null});
+    assert_eq!(usage(Api::OpenAi, stream(&[chunk.clone(), json!({"choices": [], "usage": counts})])), want);
+    assert_eq!(usage(Api::OpenAi, stream(&[chunk])), None);
+
+    let start = json!({"type": "message_start", "message": {"usage": {"input_tokens": 20, "cache_read_input_tokens": 90, "cache_creation_input_tokens": 10, "output_tokens": 1}}});
+    let block = json!({"type": "content_block_start", "index": 0, "content_block": {"type": "text", "text": "hi"}});
+    let end = json!({"type": "message_delta", "delta": {"stop_reason": "end_turn"}, "usage": {"output_tokens": 30}});
+    assert_eq!(usage(Api::Anthropic, stream(&[start, block, end, json!({"type": "message_stop"})])), want);
+
+    let start = json!({"type": "message_start", "message": {"usage": {"input_tokens": 120, "output_tokens": 1}}});
+    let block = json!({"type": "content_block_start", "index": 0, "content_block": {"type": "text", "text": "hi"}});
+    let odd = json!({"type": "message_delta", "delta": {"stop_reason": "end_turn"}, "usage": {"output_tokens": "many"}});
+    let got = usage(Api::Anthropic, stream(&[start, block, odd, json!({"type": "message_stop"})]));
+    assert!(got.is_some_and(|u| u.partial && u.input == 120), "an unreadable final count is short: {got:?}");
+
+    let gemini = json!({"candidates": [{"content": {"parts": [{"text": "hi"}]}, "finishReason": "STOP"}],
+        "usageMetadata": {"promptTokenCount": 120, "candidatesTokenCount": 10, "thoughtsTokenCount": 20}});
+    assert_eq!(usage(Api::Gemini, stream(&[gemini])), want);
+
+    let done = json!({"type": "response.completed", "response": {"status": "completed", "output": [], "usage": {"input_tokens": 120, "output_tokens": 30}}});
+    assert_eq!(usage(Api::Responses, stream(&[done])), want);
+
+    // One count without the other is short, not zero.
+    let mut half = say("hi");
+    half["usage"] = json!({"prompt_tokens": 120});
+    assert_eq!(usage(Api::OpenAi, http(half.to_string())), Some(Usage { input: 120, output: 0, partial: true }));
+    // Both spellings of a count in one reply are counted once.
+    let mut both = say("hi");
+    both["usage"] = json!({"prompt_tokens": 120, "input_tokens": 120, "completion_tokens": 30, "output_tokens": 30});
+    assert_eq!(usage(Api::OpenAi, http(both.to_string())), Some(Usage { input: 120, output: 30, partial: false }));
+    // A count given but unreadable makes it short.
+    let mut odd = say("hi");
+    odd["usage"] = json!({"prompt_tokens": 120, "completion_tokens": "many"});
+    assert_eq!(usage(Api::OpenAi, http(odd.to_string())), Some(Usage { input: 120, output: 0, partial: true }));
+    // Nonsense counts are none.
+    for bad in [json!(3), json!([]), json!({"prompt_tokens": -1, "completion_tokens": "many"})] {
+        plain["usage"] = bad;
+        assert_eq!(usage(Api::OpenAi, http(plain.to_string())), None);
+    }
+    // Only OpenAI itself is asked for them.
+    let asks = |c: &Config| body(&chat_request(c, "s", &[], &[])).get("stream_options").is_some();
+    let elsewhere = Config { base_url: "https://proxy.example/v1".into(), ..cfg("openai") };
+    assert!(asks(&cfg("openai")) && !asks(&elsewhere) && !asks(&cfg("mistral")) && !asks(&cfg("custom")));
+}
+
+#[test]
+fn a_messages_tokens_add_up_with_its_subagents() {
+    let mut s = sample();
+    let mut a = Agent::new(cfg("openai"), &s);
+    let with = |mut reply: Value, input: u64| {
+        reply["usage"] = json!({"prompt_tokens": input, "completion_tokens": 1});
+        ok(reply)
+    };
+    a.ask("look", &s);
+    assert_eq!(a.usage(), None);
+    a.receive(a.generation(), with(call("1", "delegate", json!({"task": "look"})), 10), &mut s);
+    a.receive(a.generation(), with(call("2", "list_layers", json!({})), 200), &mut s);
+    assert_eq!(a.usage(), Some(Usage { input: 210, output: 2, partial: false }), "a subagent still at work counts");
+    a.receive(a.generation(), with(say("seen"), 300), &mut s);
+    a.receive(a.generation(), with(say("done"), 4000), &mut s);
+    assert_eq!(a.usage(), Some(Usage { input: 4510, output: 4, partial: false }));
+    a.ask("again", &s);
+    assert_eq!(a.usage(), None, "counted by message");
+    // A request that doesn't say makes the total a lower bound.
+    a.receive(a.generation(), with(call("q", "list_layers", json!({})), 50), &mut s);
+    a.receive(a.generation(), ok(say("done")), &mut s);
+    assert_eq!(a.usage(), Some(Usage { input: 50, output: 1, partial: true }));
+    a.ask("again", &s);
+    // A compaction starts the count afresh: the next message carries the summary's, not the
+    // answer before it.
+    a.stop();
+    assert!(matches!(a.compact(), Step::Send(_)));
+    a.receive(a.generation(), with(say("Summary: looked at the layers."), 40), &mut s);
+    a.ask("go on", &s);
+    assert!(a.usage().is_some_and(|u| u.input == 40 && !u.partial), "{:?}", a.usage());
+    a.clear();
+    // A request that fails makes the total a lower bound too.
+    a.ask("again", &s);
+    a.receive(a.generation(), with(call("f", "list_layers", json!({})), 70), &mut s);
+    a.receive(a.generation(), Err("the connection closed".into()), &mut s);
+    assert!(a.usage().is_some_and(|u| u.partial && u.input == 70));
+    a.stop();
+    a.ask("once more", &s);
+    // A request stopped on its way makes it a lower bound.
+    a.receive(a.generation(), with(call("g", "list_layers", json!({})), 30), &mut s);
+    a.stop();
+    assert!(a.usage().is_some_and(|u| u.partial && u.input == 30));
+    a.ask("and again", &s);
+    // A stop keeps what the subagent had taken.
+    a.receive(a.generation(), with(call("3", "delegate", json!({"task": "look"})), 10), &mut s);
+    a.receive(a.generation(), with(call("4", "list_layers", json!({})), 200), &mut s);
+    a.stop();
+    // Its request still out when stopped, the total is a lower bound.
+    assert_eq!(a.usage(), Some(Usage { input: 210, output: 2, partial: true }));
 }
 
 #[test]
