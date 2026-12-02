@@ -5,6 +5,7 @@ use rustgis_map::{Layer, Map, raster::RasterRenderer};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::borrow::Cow;
+use std::cell::RefCell;
 
 use super::{FORMAT, ModelGraph, ModelNodeKind, ModelStep, Project};
 use crate::cmd::exports::Output;
@@ -31,6 +32,12 @@ impl<'de> Deserialize<'de> for Project {
 impl Project {
     /// Required features of all saved maps, snapshots and replayable commands/scripts.
     pub(crate) fn required_capabilities(&self) -> Vec<&'static str> {
+        self.required_capabilities_at(0)
+    }
+
+    /// [`Project::required_capabilities`] of a project opened `depth` levels down by saved steps
+    /// ([`collect_opened_project`]).
+    fn required_capabilities_at(&self, depth: usize) -> Vec<&'static str> {
         let mut required = map_capabilities(self.maps.iter().chain(self.offline_areas.iter().map(|a| &a.data)));
         if !self.origin_id.is_empty() || self.field_origin.is_some() || self.offline_areas.iter().any(|area| !area.id.is_empty()) {
             required.push("field-origin");
@@ -94,8 +101,12 @@ impl Project {
             required.push("label-duplicates");
         }
         let commands: Vec<&'static str> =
-            COMMAND_CAPABILITIES.iter().filter_map(|&(name, uses)| self.uses_commands(uses).then_some(name)).collect();
+            COMMAND_CAPABILITIES.iter().filter_map(|&(name, uses)| self.uses_commands(&uses).then_some(name)).collect();
         required.extend(commands.into_iter().filter(|name| !required.contains(name)).collect::<Vec<_>>());
+        // And what a project that a saved step opens from its text requires (#3462, #3476).
+        let opened = RefCell::new(Vec::new());
+        self.uses_commands(&|id: &str, params: &Value| collect_opened_project(&opened, depth, id, params));
+        merge_opened(&mut required, opened);
         if self.tasks.iter().any(|task| task.steps.iter().any(|step| command_uses_table_export_order(&step.command, &step.params)))
             || self.gp_history.iter().any(|record| {
                 command_uses_table_export_order(&record.id, &record.params)
@@ -132,12 +143,12 @@ impl Project {
     }
 
     /// Apply the same capability predicate to every replayable project container.
-    fn uses_commands(&self, uses: CommandCheck) -> bool {
+    fn uses_commands(&self, uses: &impl Fn(&str, &Value) -> bool) -> bool {
         self.models.iter().any(|m| model_uses(&m.steps, m.graph.as_ref(), uses))
-            || self.tasks.iter().any(|t| t.steps.iter().any(|s| command_uses(&uses, &s.command, &s.params)))
+            || self.tasks.iter().any(|t| t.steps.iter().any(|s| command_uses(uses, &s.command, &s.params)))
             || self.gp_history.iter().any(|h| {
-                command_uses(&uses, if h.id.is_empty() { &h.tool } else { &h.id }, &h.params)
-                    || h.command.as_ref().is_some_and(|(id, params)| command_uses(&uses, id, params))
+                command_uses(uses, if h.id.is_empty() { &h.tool } else { &h.id }, &h.params)
+                    || h.command.as_ref().is_some_and(|(id, params)| command_uses(uses, id, params))
             })
             || self.notebooks.iter().any(|n| {
                 n.language().is_none()
@@ -156,7 +167,69 @@ pub(crate) fn task_capabilities(steps: &[super::TaskStep]) -> Vec<&'static str> 
     if steps.iter().any(|s| command_uses_table_export_order(&s.command, &s.params)) {
         required.push("table-export-order");
     }
+    let opened = RefCell::new(Vec::new());
+    for step in steps {
+        command_uses(&|id: &str, params: &Value| collect_opened_project(&opened, 0, id, params), &step.command, &step.params);
+    }
+    merge_opened(&mut required, opened);
     required
+}
+
+/// How many projects deep a saved step's opened project is read for what it requires.
+const MAX_OPENED_DEPTH: usize = 32;
+
+/// What a step that opens a project from its text requires: the project's own capabilities,
+/// layout ones included (#3462, #3476). A saved step is checked one capability at a time, and
+/// most of those checks read nothing of the text, so an older reader opened a project, dropped
+/// what it didn't know and saved the rest without a word. The text is read once, as the project
+/// is read without repair ([`Project::from_peer_raw`]), so what loading it would cut still
+/// counts. The checks of single capabilities no longer read these two commands' text: each read the
+/// project again, so the cost of a project that opens a project that opens one grew at every level.
+/// A project opened by a step of a project opened by a step, and so on, is read by this down to
+/// [`MAX_OPENED_DEPTH`] levels, each once; deeper isn't read. A `text` that holds a project
+/// escapes it, so is longer than it and only so much nests; a `data` template (base64, a zip) isn't,
+/// hence the depth. It bounds this walk only: the checks that read a style, layer or map given
+/// inline still start again from the top when that text is a project.
+/// Always `false`, so that whatever walks the commands ([`command_uses`], a script's
+/// lines, a model's graph) visits every one of them. Text that isn't a project requires nothing.
+fn collect_opened_project(found: &RefCell<Vec<&'static str>>, depth: usize, id: &str, params: &Value) -> bool {
+    // Nothing real holds a project this deep, and a chain of base64 zips (`data`) can be made of
+    // texts that don't get shorter, so the stack is what bounds it otherwise.
+    if depth >= MAX_OPENED_DEPTH {
+        return false;
+    }
+    let text = match id {
+        // It opens its `text` only, whatever else the step holds.
+        "project.openText" => params.get("text").and_then(Value::as_str).map(Cow::Borrowed),
+        "project.fromTemplate" => crate::cmd::items::inline_text(params).ok().flatten(),
+        "script.run" => {
+            if let Some(script) = params.get("script").and_then(Value::as_str) {
+                script_uses(script, |id, params| collect_opened_project(found, depth, id, params));
+            }
+            None
+        }
+        _ => None,
+    };
+    if let Some(project) = text.and_then(|t| Project::from_peer_raw(&t).ok()) {
+        // Asked before `found` is borrowed: the project's own walk never touches this cell.
+        let names = project.required_capabilities_at(depth + 1);
+        let mut found = found.borrow_mut();
+        for name in names {
+            if !found.contains(&name) {
+                found.push(name);
+            }
+        }
+    }
+    false
+}
+
+/// `opened`, a walk's findings ([`collect_opened_project`]), added to `required` after what it has.
+fn merge_opened(required: &mut Vec<&'static str>, opened: RefCell<Vec<&'static str>>) {
+    for name in opened.into_inner() {
+        if !required.contains(&name) {
+            required.push(name);
+        }
+    }
 }
 
 type CommandCheck = fn(&str, &Value) -> bool;
@@ -329,13 +402,11 @@ fn command_sets_generalize(id: &str, params: &Value) -> bool {
                 && crate::cmd::f(params, "generalize")
                     .is_some_and(|v| crate::cmd::raster::relief_generalize(Some(v)).is_ok_and(|g| g > 0.0))
         }
-        // A style, layer, map or project given inline (`text` or `data`) that holds one (#3425
-        // review); one read from a `"path"` is a file, whose header requires what it uses.
-        "style.add" | "style.import" | "layer.addLayerFile" | "map.import" | "project.fromTemplate" => {
+        // A style, layer or map given inline (`text` or `data`) that holds one (#3425 review); one
+        // read from a `"path"` is a file, whose header requires what it uses.
+        "style.add" | "style.import" | "layer.addLayerFile" | "map.import" => {
             crate::cmd::items::inline_text(params).ok().flatten().is_some_and(|t| text_generalizes(&t))
         }
-        // It opens its `text` only, whatever else the step holds.
-        "project.openText" => params.get("text").and_then(Value::as_str).is_some_and(text_generalizes),
         "script.run" => params.get("script").and_then(Value::as_str).is_some_and(|s| script_uses(s, command_sets_generalize)),
         _ => false,
     }
@@ -381,18 +452,16 @@ fn command_masks_by_raster(id: &str, params: &Value) -> bool {
     }
 }
 
-/// A saved `style.add`, `style.import`, `layer.addLayerFile`, `map.import` or `project.openText`
-/// whose inline style, layer, map or project (`text` or `data`) keeps Unique Values classes in
+/// A saved `style.add`, `style.import`, `layer.addLayerFile` or `map.import` whose inline style,
+/// layer or map (`text` or `data`) keeps Unique Values classes in
 /// their order (#3319): an older reader would take the renderer with the classes sorted. One read
 /// from a `"path"` is a file, whose header requires what it uses. Read only when the text names
 /// `keep_order` (or escapes, which could hide it).
 fn command_adds_kept_class_order(id: &str, params: &Value) -> bool {
     match id {
-        "style.add" | "style.import" | "layer.addLayerFile" | "map.import" | "project.fromTemplate" => {
+        "style.add" | "style.import" | "layer.addLayerFile" | "map.import" => {
             crate::cmd::items::inline_text(params).ok().flatten().is_some_and(|t| text_keeps_class_order(&t))
         }
-        // It opens its `text` only, whatever else the step holds.
-        "project.openText" => params.get("text").and_then(Value::as_str).is_some_and(text_keeps_class_order),
         "script.run" => params.get("script").and_then(Value::as_str).is_some_and(|s| script_uses(s, command_adds_kept_class_order)),
         _ => false,
     }
@@ -569,13 +638,11 @@ fn command_sets_obstacles(id: &str, params: &Value) -> bool {
         "labels.placement" => {
             params.get("obstacleWeight").and_then(crate::cmd::labels::number).is_some_and(|w| rustgis_map::symbology::label_weight(w) > 0)
         }
-        // A style, layer, map, project or template given inline (`text` or `data`) that holds one; one
-        // read from a `"path"` is a file, whose header requires what it uses.
-        "style.add" | "style.import" | "layer.addLayerFile" | "map.import" | "project.fromTemplate" => {
+        // A style, layer or map given inline (`text` or `data`) that holds one; one read from a
+        // `"path"` is a file, whose header requires what it uses.
+        "style.add" | "style.import" | "layer.addLayerFile" | "map.import" => {
             crate::cmd::items::inline_text(params).ok().flatten().is_some_and(|t| text_sets_obstacles(&t))
         }
-        // It opens its `text` only, whatever else the step holds.
-        "project.openText" => params.get("text").and_then(Value::as_str).is_some_and(text_sets_obstacles),
         "script.run" => params.get("script").and_then(Value::as_str).is_some_and(|s| script_uses(s, command_sets_obstacles)),
         _ => false,
     }
@@ -759,20 +826,9 @@ fn command_uses_legend_one_row(id: &str, params: &Value) -> bool {
     match id {
         "layout.addElement" | "layout.update" => matches!(crate::cmd::layout::legend_one_row_param(params), Ok(Some(true))),
         "layout.import" | "report.existingTemplate" => imported_layout_uses(id, params, &["\"one_row\""], legend_in_one_row),
-        // It opens its `text` only, whatever else the step holds.
-        "project.openText" => params.get("text").and_then(Value::as_str).is_some_and(text_lays_a_legend_in_one_row),
-        "project.fromTemplate" => crate::cmd::items::inline_text(params).ok().flatten().is_some_and(|t| text_lays_a_legend_in_one_row(&t)),
         "script.run" => params.get("script").and_then(Value::as_str).is_some_and(|s| script_uses(s, command_uses_legend_one_row)),
         _ => false,
     }
-}
-
-/// Whether a project's saved text requires `layout-legend-one-row`: for its layouts, its steps
-/// or its notebooks. Parsed only when the text names the key, either way it
-/// is written, may hide it ([`may_hide_a_key`]), or holds a step's base64 `data` ([`names_data`]).
-fn text_lays_a_legend_in_one_row(text: &str) -> bool {
-    (["one_row", "oneRow"].iter().any(|key| text.contains(key)) || may_hide_a_key(text) || names_data(text))
-        && inline_project_requires(text, "layout-legend-one-row") == Some(true)
 }
 
 /// Whether a project given as text requires `capability` for what it holds as written; `None`
@@ -831,22 +887,9 @@ fn command_uses_legend_patch_size(id: &str, params: &Value) -> bool {
         "layout.import" | "report.existingTemplate" => {
             imported_layout_uses(id, params, &["\"patch_width\"", "\"patch_height\""], legend_patch_features)
         }
-        // It opens its `text` only, whatever else the step holds.
-        "project.openText" => params.get("text").and_then(Value::as_str).is_some_and(text_gives_legend_patch_size),
-        "project.fromTemplate" => crate::cmd::items::inline_text(params).ok().flatten().is_some_and(|t| text_gives_legend_patch_size(&t)),
         "script.run" => params.get("script").and_then(Value::as_str).is_some_and(|s| script_uses(s, command_uses_legend_patch_size)),
         _ => false,
     }
-}
-
-/// Whether a project's saved text requires `layout-legend-patch-size`: for its layouts, its steps
-/// or its notebooks. Parsed only when the text names a key, either way it is written, may hide it
-/// ([`may_hide_a_key`]), or holds a step's base64 `data` ([`names_data`]).
-fn text_gives_legend_patch_size(text: &str) -> bool {
-    (["patch_width", "patchWidth", "patch_height", "patchHeight"].iter().any(|key| text.contains(key))
-        || may_hide_a_key(text)
-        || names_data(text))
-        && inline_project_requires(text, "layout-legend-patch-size") == Some(true)
 }
 
 /// Whether a layout element is a legend whose patches aren't at the default size.
@@ -882,20 +925,9 @@ fn command_numbers_extents(id: &str, params: &Value) -> bool {
     match id {
         "layout.update" => params.get("extentNumbers") == Some(&Value::Bool(true)),
         "layout.import" | "report.existingTemplate" => imported_layout_uses(id, params, &["\"extent_numbers\""], extent_numbers_features),
-        // It opens its `text` only, whatever else the step holds.
-        "project.openText" => params.get("text").and_then(Value::as_str).is_some_and(text_numbers_extents),
-        "project.fromTemplate" => crate::cmd::items::inline_text(params).ok().flatten().is_some_and(|t| text_numbers_extents(&t)),
         "script.run" => params.get("script").and_then(Value::as_str).is_some_and(|s| script_uses(s, command_numbers_extents)),
         _ => false,
     }
-}
-
-/// Whether a project's saved text requires `layout-extent-numbers`: for its frames, its steps
-/// or its notebooks. Parsed only when the text names the key, either way it
-/// is written, may hide it ([`may_hide_a_key`]), or holds a step's base64 `data` ([`names_data`]).
-fn text_numbers_extents(text: &str) -> bool {
-    (["extent_numbers", "extentNumbers"].iter().any(|key| text.contains(key)) || may_hide_a_key(text) || names_data(text))
-        && inline_project_requires(text, "layout-extent-numbers") == Some(true)
 }
 
 /// Whether a layout element is a map frame that numbers its extent indicators.
@@ -1403,21 +1435,9 @@ fn command_uses_north_arrow_font(id: &str, params: &Value) -> bool {
     match id {
         "layout.addElement" => adds_with_font(params, "northArrow"),
         "layout.import" | "report.existingTemplate" => imported_layout_uses(id, params, &["\"font"], north_arrows_with_font),
-        // It opens its `text` only, whatever else the step holds.
-        "project.openText" => params.get("text").and_then(Value::as_str).is_some_and(|t| text_gives_font(t, "layout-north-arrow-font")),
-        "project.fromTemplate" => {
-            crate::cmd::items::inline_text(params).ok().flatten().is_some_and(|t| text_gives_font(&t, "layout-north-arrow-font"))
-        }
         "script.run" => params.get("script").and_then(Value::as_str).is_some_and(|s| script_uses(s, command_uses_north_arrow_font)),
         _ => false,
     }
-}
-
-/// Whether a project's saved text requires the font `capability`: for its elements, its steps
-/// or its notebooks. Parsed only when the text may name a font, may
-/// hide the key ([`may_hide_a_key`]) or holds a step's base64 `data` ([`names_data`]).
-fn text_gives_font(text: &str, capability: &str) -> bool {
-    (text.contains("font") || may_hide_a_key(text) || names_data(text)) && inline_project_requires(text, capability) == Some(true)
 }
 
 fn scale_bars_with_font(e: &rustgis_map::layout::Element) -> bool {
@@ -1430,10 +1450,6 @@ fn command_uses_scale_bar_font(id: &str, params: &Value) -> bool {
     match id {
         "layout.addElement" => adds_with_font(params, "scaleBar"),
         "layout.import" | "report.existingTemplate" => imported_layout_uses(id, params, &["\"font"], scale_bars_with_font),
-        "project.openText" => params.get("text").and_then(Value::as_str).is_some_and(|t| text_gives_font(t, "layout-scale-bar-font")),
-        "project.fromTemplate" => {
-            crate::cmd::items::inline_text(params).ok().flatten().is_some_and(|t| text_gives_font(&t, "layout-scale-bar-font"))
-        }
         "script.run" => params.get("script").and_then(Value::as_str).is_some_and(|s| script_uses(s, command_uses_scale_bar_font)),
         _ => false,
     }
@@ -1483,11 +1499,16 @@ fn imported_layout_text<'a>(id: &str, params: &'a Value) -> Option<Cow<'a, str>>
 
 /// Require only executable payloads being saved: graph files omit steps, web tools omit graphs.
 pub(crate) fn model_capabilities(steps: &[ModelStep], graph: Option<&ModelGraph>) -> Vec<&'static str> {
-    COMMAND_CAPABILITIES.iter().filter_map(|&(name, uses)| model_uses(steps, graph, uses).then_some(name)).collect()
+    let mut required: Vec<&'static str> =
+        COMMAND_CAPABILITIES.iter().filter_map(|&(name, uses)| model_uses(steps, graph, &uses).then_some(name)).collect();
+    let opened = RefCell::new(Vec::new());
+    model_uses(steps, graph, &|id: &str, params: &Value| collect_opened_project(&opened, 0, id, params));
+    merge_opened(&mut required, opened);
+    required
 }
 
 /// Traverse executable model nodes with the same predicate used for project commands.
-fn model_uses(steps: &[ModelStep], graph: Option<&ModelGraph>, uses: CommandCheck) -> bool {
+fn model_uses(steps: &[ModelStep], graph: Option<&ModelGraph>, uses: &impl Fn(&str, &Value) -> bool) -> bool {
     steps.iter().any(|s| uses(&s.tool, &s.params))
         || graph.is_some_and(|g| g.nodes.iter().any(|n| n.kind == ModelNodeKind::Tool && uses(n.tool.as_deref().unwrap_or(""), &n.params)))
 }
@@ -2147,6 +2168,37 @@ mod tests {
     use super::*;
     use serde_json::{Value, json};
 
+    /// Whether a saved step `id` with `params` requires `capability`, as a saved model's step does.
+    fn requires(capability: &str, id: &str, params: Value) -> bool {
+        model_capabilities(&[ModelStep { tool: id.into(), params }], None).contains(&capability)
+    }
+
+    /// A project opened by a project opened by a step, and so on, is read by the walk of these two
+    /// commands down to [`MAX_OPENED_DEPTH`] levels and no deeper: a chain of base64 zips doesn't get shorter at
+    /// each level, so the text can't bound it, and a chain of `text` projects can't be built
+    /// that deep (each level escapes the one inside it).
+    #[test]
+    fn opened_projects_are_read_only_so_deep() {
+        let (text, _) =
+            Project::from_json(include_str!("../../../schema/fixtures/layout_extent_indicators.rgis")).unwrap().saved_text(None).unwrap();
+        let params = json!({"text": text});
+        let at = |depth: usize| {
+            let found = RefCell::new(Vec::new());
+            assert!(!collect_opened_project(&found, depth, "project.openText", &params), "it never answers");
+            found.into_inner()
+        };
+        assert_eq!(at(0), ["layout-extent-indicators"]);
+        assert_eq!(at(MAX_OPENED_DEPTH - 1), ["layout-extent-indicators"]);
+        assert!(at(MAX_OPENED_DEPTH).is_empty());
+    }
+
+    /// The text of an empty project holding `tasks`.
+    fn with_tasks(tasks: Value) -> String {
+        let mut project = serde_json::to_value(Project::default()).unwrap();
+        project["tasks"] = tasks;
+        project.to_string()
+    }
+
     /// The one-row check of a step that opens an inline project asks only what that project
     /// needs: a raster it names, read in place from a server, is never asked for.
     #[test]
@@ -2163,8 +2215,8 @@ mod tests {
         crate::render::rustgis_tiles::cache::allow_named(&scene);
         s.wait_in_place_reads();
         while listener.accept().is_ok() {}
-        assert!(command_uses_legend_one_row("project.openText", &json!({"text": text})));
-        assert!(command_uses_legend_one_row("project.fromTemplate", &json!({"text": text})));
+        assert!(requires("layout-legend-one-row", "project.openText", json!({"text": text})));
+        assert!(requires("layout-legend-one-row", "project.fromTemplate", json!({"text": text})));
         for _ in 0..20 {
             let nothing = listener.accept().err().map(|e| e.kind());
             assert_eq!(nothing, Some(std::io::ErrorKind::WouldBlock), "the raster was read");
@@ -2179,7 +2231,7 @@ mod tests {
         let opens = |params: Value| {
             let mut project = serde_json::to_value(Project::default()).unwrap();
             project["tasks"] = json!([{"name": "Size", "steps": [{"title": "Size", "command": "layout.update", "params": params}]}]);
-            command_uses_legend_patch_size("project.openText", &json!({"text": project.to_string()}))
+            requires("layout-legend-patch-size", "project.openText", json!({"text": project.to_string()}))
         };
         assert!(opens(json!({"element": 1, "patchWidth": 20})));
         assert!(opens(json!({"element": 1, "patchHeight": 12})));
@@ -2226,20 +2278,20 @@ mod tests {
         s.project
     }
 
-    /// Asking what a step that opens an inline project needs reads nothing that project names,
+    /// What a step that opens an inline project requires is asked without reading anything that project names,
     /// as saved, without its header, from a script and from a step of a step (#3530).
     #[test]
-    fn the_checks_of_an_inline_project_read_nothing_it_names() {
-        let checks: [(&str, CommandCheck); 6] = [
-            ("label-obstacles", command_sets_obstacles),
-            ("shaded-relief-generalize", command_sets_generalize),
-            ("layout-legend-patch-size", command_uses_legend_patch_size),
-            ("layout-extent-numbers", command_numbers_extents),
-            ("layout-north-arrow-font", command_uses_north_arrow_font),
-            ("layout-scale-bar-font", command_uses_scale_bar_font),
+    fn asking_what_an_inline_project_needs_reads_nothing_it_names() {
+        let checks = [
+            "label-obstacles",
+            "shaded-relief-generalize",
+            "layout-legend-patch-size",
+            "layout-extent-numbers",
+            "layout-north-arrow-font",
+            "layout-scale-bar-font",
         ];
         let mut listeners = Vec::new();
-        for (capability, check) in checks {
+        for capability in checks {
             for wanted in [true, false] {
                 let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
                 listener.set_nonblocking(true).unwrap();
@@ -2255,12 +2307,12 @@ mod tests {
                 crate::Session::new(project).wait_in_place_reads();
                 while listener.accept().is_ok() {}
                 for text in [saved.clone(), headerless.to_string(), outer.to_string()] {
-                    assert_eq!(check("project.openText", &json!({"text": text})), wanted, "{capability}");
-                    assert_eq!(check("project.fromTemplate", &json!({"text": text})), wanted, "{capability} in a template");
+                    assert_eq!(requires(capability, "project.openText", json!({"text": text})), wanted, "{capability}");
+                    assert_eq!(requires(capability, "project.fromTemplate", json!({"text": text})), wanted, "{capability} in a template");
                     let script = format!("project.openText {}", json!({"text": text}));
-                    assert_eq!(check("script.run", &json!({"script": script})), wanted, "{capability} in a script");
+                    assert_eq!(requires(capability, "script.run", json!({"script": script})), wanted, "{capability} in a script");
                 }
-                assert!(!check("project.openText", &json!({"text": "{\"maps\": \"font generalize extent_numbers\""})));
+                assert!(!requires(capability, "project.openText", json!({"text": "{\"maps\": \"font generalize extent_numbers\""})));
                 listeners.push((capability, wanted, listener));
             }
         }
@@ -2286,7 +2338,7 @@ mod tests {
         layouts.push(with_font);
         text["layouts"] = Value::Array(layouts);
         assert_eq!(Project::from_json(&text.to_string()).unwrap().layouts.len(), crate::project::MAX_LAYOUTS, "loading cuts it");
-        assert!(command_uses_north_arrow_font("project.openText", &json!({"text": text.to_string()})));
+        assert!(requires("layout-north-arrow-font", "project.openText", json!({"text": text.to_string()})));
     }
 
     /// A coordinate system saved with its WKT requires `crs-wkt` only when its PROJ definition,
@@ -2629,8 +2681,6 @@ mod tests {
             (&["dggs-system"], "a5Aggregate", json!({"system": "S2"})),
             (&["label-weight"], "labels.placement", json!({"weight": 9})),
             (&["label-obstacles"], "labels.placement", json!({"obstacleWeight": 9})),
-            // A template opened from text holds a project too.
-            (&["label-obstacles"], "project.fromTemplate", json!({"text": include_str!("../../../schema/fixtures/label_obstacles.rgis")})),
             (&["unique-keep-order"], "style.add", json!({"text": kept_order_style()})),
             (&["label-clearance"], "labels.placement", json!({"clearance": 9})),
             (&["label-duplicates"], "labels.placement", json!({"removeDuplicates": 20})),
@@ -2704,7 +2754,7 @@ mod tests {
         for (capability, id, params) in samples {
             let step = [ModelStep { tool: id.into(), params: params.clone() }];
             let names: Vec<&str> =
-                COMMAND_CAPABILITIES.iter().filter_map(|&(name, uses)| model_uses(&step, None, uses).then_some(name)).collect();
+                COMMAND_CAPABILITIES.iter().filter_map(|&(name, uses)| model_uses(&step, None, &uses).then_some(name)).collect();
             assert_eq!(names, capability, "the sample {id} {params} requires exactly its own capability");
             covered.extend(capability.iter().copied());
             for (index, saved) in saved_requires_of_inline_graph(&graph_of_one_tool(id, params.clone())).into_iter().enumerate() {
@@ -2799,20 +2849,18 @@ mod tests {
         use base64::Engine;
         let data = base64::engine::general_purpose::STANDARD.encode(kept_order_style());
         let step = json!({"title": "C:\\styles", "command": "style.add", "params": {"data": data}});
-        let text = json!({"tasks": [{"name": "Add", "steps": [step]}]}).to_string();
+        let text = with_tasks(json!([{"name": "Add", "steps": [step]}]));
         assert!(!text.contains("keep_order") && !may_hide_a_key(&text), "{text}");
         let needs = |text: &str| model_capabilities(&[ModelStep { tool: "project.openText".into(), params: json!({"text": text}) }], None);
         assert_eq!(needs(&text), ["unique-keep-order"]);
         // Nested as a string inside another project's step, its `data` key is escaped.
         let outer =
-            json!({"tasks": [{"name": "Open", "steps": [{"title": "Open", "command": "project.openText", "params": {"text": text}}]}]})
-                .to_string();
+            with_tasks(json!([{"name": "Open", "steps": [{"title": "Open", "command": "project.openText", "params": {"text": text}}]}]));
         assert!(!outer.contains("keep_order"), "{outer}");
         assert_eq!(needs(&outer), ["unique-keep-order"]);
         // Two levels deeper still, its `data` key is escaped seven backslashes deep.
         let open = |text: &str| {
-            json!({"tasks": [{"name": "Open", "steps": [{"title": "Open", "command": "project.openText", "params": {"text": text}}]}]})
-                .to_string()
+            with_tasks(json!([{"name": "Open", "steps": [{"title": "Open", "command": "project.openText", "params": {"text": text}}]}]))
         };
         let deepest = open(&open(&outer));
         assert!(!deepest.contains("keep_order") && !deepest.contains("data\\\\\\\"") && names_data(&deepest), "{deepest}");
