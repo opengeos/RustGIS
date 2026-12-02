@@ -426,3 +426,19 @@ fn a_row_is_not_laid_on_another_row() {
         assert!((apart[a].0 - apart[b].0).abs() >= size, "numbers of two groups within a size of each other: {apart:?}");
     }
 }
+
+/// The row is checked against a shaped frame's mask: two outlines with one centre a little inside a
+/// circle's edge would have their row's outer place outside it, so the group keeps its place.
+#[test]
+fn a_row_reaching_past_a_shaped_frames_edge_is_not_used() {
+    // The circle's edge is at about 30 mm: 52° east is some 29 mm out, and a row is 4 mm wide.
+    let mut l = page_at(&[((52.0, 0.0), 2e7), ((52.0, 0.0), 5e7)], true, &COLORS);
+    let drawn = written(&l, Map::new("Over"), &COLORS);
+    assert!(drawn[1].2.0 - drawn[0].2.0 >= 10.0, "on the rectangle the row is used: {drawn:?}");
+    if let Some(ElementKind::MapFrame { shape, .. }) = l.elements.last_mut().map(|e| &mut e.kind) {
+        *shape = FrameShape::Circle;
+    }
+    let drawn = written(&l, Map::new("Over"), &COLORS);
+    assert_eq!(said(&drawn), [("1", COLORS[0]), ("2", COLORS[1])]);
+    assert_eq!(drawn[0].2, drawn[1].2, "on the circle the row doesn't fit: {drawn:?}");
+}
