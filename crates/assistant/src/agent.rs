@@ -336,10 +336,13 @@ impl Agent {
                     }
                     waiting.push_str(&message)
                 }
-                _ => a.turns.push(Turn::User(message, Vec::new())),
+                _ => {
+                    a.turns.push(Turn::User(message, Vec::new()));
+                    // A turn of its own counts afresh; joining a message still waiting adds to it.
+                    a.usage = provider::Usage::default();
+                }
             }
             a.steps = 0;
-            a.usage = provider::Usage::default();
             a.retries = 0;
             a.overflow_compacted = false;
             a.send()
@@ -1263,6 +1266,10 @@ impl Agent {
         self.pending_policy = None;
         if !self.busy() {
             return;
+        }
+        // A request stopped on its way may have been charged for without saying.
+        if matches!(self.state, State::Waiting | State::Compacting { .. }) {
+            self.usage.partial = true;
         }
         if let Some(child) = self.child.as_mut() {
             child.stop();

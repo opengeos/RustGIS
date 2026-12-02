@@ -2630,6 +2630,11 @@ fn a_messages_tokens_add_up_with_its_subagents() {
     assert!(a.usage().is_some_and(|u| u.partial && u.input == 70));
     a.stop();
     a.ask("once more", &s);
+    // A request stopped on its way makes it a lower bound.
+    a.receive(a.generation(), with(call("g", "list_layers", json!({})), 30), &mut s);
+    a.stop();
+    assert!(a.usage().is_some_and(|u| u.partial && u.input == 30));
+    a.ask("and again", &s);
     // A stop keeps what the subagent had taken.
     a.receive(a.generation(), with(call("3", "delegate", json!({"task": "look"})), 10), &mut s);
     a.receive(a.generation(), with(call("4", "list_layers", json!({})), 200), &mut s);
