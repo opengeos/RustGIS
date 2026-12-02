@@ -2629,7 +2629,7 @@ fn a_messages_tokens_add_up_with_its_subagents() {
     a.receive(a.generation(), with(say("Summary: looked at the layers."), 40), &mut s);
     a.ask("go on", &s);
     assert!(a.usage().is_some_and(|u| u.input == 40), "{:?}", a.usage());
-    a.stop();
+    a.clear();
     // A request that fails makes the total a lower bound too.
     a.ask("again", &s);
     a.receive(a.generation(), with(call("f", "list_layers", json!({})), 70), &mut s);
