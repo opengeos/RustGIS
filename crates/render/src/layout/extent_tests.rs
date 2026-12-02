@@ -390,14 +390,10 @@ fn numbers_in_a_chain_of_near_places_are_one_row() {
     assert_eq!(set_apart(&chain, size, |at| at.0 >= 100.0 && at.0 <= 101.0), chain);
 }
 
-/// A row that would land on a number outside its group isn't used: the group keeps its places.
+/// A number well away from a group keeps its place beside the group's row.
 #[test]
-fn a_row_is_not_laid_on_a_number_outside_its_group() {
+fn a_number_far_from_a_group_keeps_its_place_beside_its_row() {
     let size = 13.3;
-    // Two on one place, a third 1.2 sizes away: not near them, but where the row's right place falls.
-    let places = [(100.0, 50.0), (100.0, 50.0), (100.0 + 1.2 * size, 50.0)];
-    assert_eq!(set_apart(&places, size, |_| true), places);
-    // The same two with the third well away still get their row.
     let away = [(100.0, 50.0), (100.0, 50.0), (300.0, 50.0)];
     let apart = set_apart(&away, size, |_| true);
     assert!(apart[1].0 - apart[0].0 >= size && apart[2] == away[2], "{apart:?}");
@@ -441,4 +437,29 @@ fn a_row_reaching_past_a_shaped_frames_edge_is_not_used() {
     let drawn = written(&l, Map::new("Over"), &COLORS);
     assert_eq!(said(&drawn), [("1", COLORS[0]), ("2", COLORS[1])]);
     assert_eq!(drawn[0].2, drawn[1].2, "on the circle the row doesn't fit: {drawn:?}");
+}
+
+/// A number a row would land on joins the row instead of stopping it: two coincident outlines and a
+/// third about one size away are three numbers in a row.
+#[test]
+fn a_number_near_a_group_joins_its_row() {
+    let size = 13.3;
+    let places = [(100.0, 50.0), (100.0, 50.0), (100.0 + size, 50.0)];
+    let apart = set_apart(&places, size, |_| true);
+    let mut xs: Vec<f32> = apart.iter().map(|p| p.0).collect();
+    xs.sort_by(f32::total_cmp);
+    assert!(xs.windows(2).all(|w| w[1] - w[0] >= size), "{apart:?}");
+    // A row that then doesn't fit leaves all three where they were.
+    assert_eq!(set_apart(&places, size, |at| at.0 < 100.0 + size), places);
+}
+
+/// A row is checked with its numbers' width: one whose centre is on the frame with its glyphs past
+/// the edge isn't used, the numbers staying at the one centre.
+#[test]
+fn a_row_whose_numbers_would_be_clipped_at_the_frames_edge_is_not_used() {
+    // 67° west is about 10 px from the overview's left edge: the two centres of a row are 1 and 19.
+    let l = page_at(&[((-67.0, 0.0), 2e7), ((-67.0, 0.0), 5e7)], true, &COLORS);
+    let drawn = written(&l, Map::new("Over"), &COLORS);
+    assert_eq!(said(&drawn), [("1", COLORS[0]), ("2", COLORS[1])]);
+    assert_eq!(drawn[0].2, drawn[1].2, "both stay at the one centre: {drawn:?}");
 }

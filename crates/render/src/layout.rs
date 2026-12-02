@@ -544,7 +544,9 @@ fn draw_page(
                 // off the frame (inside its shape), has no number and no place in a row.
                 let on = |at| on_frame(mask.as_ref(), (cw, ch), at);
                 let drawn: Vec<_> = numbers.into_iter().filter(|&(_, color, was)| color.a() > 0 && on(was)).collect();
-                let apart = set_apart(&drawn.iter().map(|n| n.2).collect::<Vec<_>>(), size, on);
+                // A row place fits where the number's whole width is on the frame, not only its centre.
+                let fits = |(x, y): (f32, f32)| on((x, y)) && on((x - 0.6 * size, y)) && on((x + 0.6 * size, y));
+                let apart = set_apart(&drawn.iter().map(|n| n.2).collect::<Vec<_>>(), size, fits);
                 for ((n, color, _), (nx, ny)) in drawn.into_iter().zip(apart) {
                     text::text_at(&mut frame_pm, &n.to_string(), nx, ny, size, color, true, text::Align::Center, true);
                 }
