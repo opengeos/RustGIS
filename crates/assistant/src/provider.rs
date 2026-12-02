@@ -243,6 +243,9 @@ pub struct Config {
 /// The steps (replies that call tools) after which a run pauses when each request is billed.
 pub const METERED_STEPS: u32 = 50;
 
+/// The environment variable that sets when runs pause.
+pub const PAUSE_ENV: &str = "RUSTGIS_ASSISTANT_PAUSE_AFTER";
+
 /// The most steps a pause may be set to.
 pub const MAX_PAUSE: u32 = 10_000;
 
@@ -259,7 +262,7 @@ pub enum Pause {
 
 impl Pause {
     /// The choice as the preferences keep it, and as `RUSTGIS_ASSISTANT_PAUSE_AFTER` gives it: a
-    /// number of steps or `off`. Anything else is the default.
+    /// number of steps, `off` or `default`. Anything else is the default too.
     pub fn from_pref(text: Option<&str>) -> Pause {
         match text.map(str::trim) {
             Some("off") => Pause::Never,
@@ -268,10 +271,16 @@ impl Pause {
         }
     }
 
+    /// Whether `text` is a choice [`Pause::from_pref`] reads, not one it falls back from.
+    pub fn understood(text: &str) -> bool {
+        matches!(text.trim(), "off" | "default") || Pause::from_pref(Some(text)) != Pause::ByBilling
+    }
+
     /// The choice in the form the preferences keep.
     pub fn to_pref(self) -> String {
         match self {
-            Pause::ByBilling => String::new(),
+            // Not empty: an empty preference counts as unset, so the environment's would win.
+            Pause::ByBilling => "default".into(),
             Pause::Never => "off".into(),
             Pause::After(n) => n.to_string(),
         }
@@ -311,7 +320,7 @@ impl Config {
                 .and_then(|s| s.parse().ok())
                 .filter(|n| *n > 0)
                 .unwrap_or(crate::tools::DEFAULT_OUTPUT_TOKENS),
-            pause: Pause::from_pref(env("RUSTGIS_ASSISTANT_PAUSE_AFTER").as_deref()),
+            pause: Pause::from_pref(env(PAUSE_ENV).as_deref()),
         }
     }
 

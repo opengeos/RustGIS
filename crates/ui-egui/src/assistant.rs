@@ -336,6 +336,19 @@ pub(crate) fn ensure_loaded(app: &mut RustGisApp, ctx: &egui::Context) {
     }
     let mut agent = Agent::new(cfg, &app.session);
     app.assistant.local_agents = pref(app, "assistant_local_agents").as_deref() == Some("on");
+    // A pause set in the environment that isn't one is said, as the command line says it.
+    if let Ok(asked) = std::env::var(provider::PAUSE_ENV)
+        && !asked.trim().is_empty()
+        && !provider::Pause::understood(&asked)
+    {
+        app.session.notify(
+            crate::i18n::fmt(
+                "{name} is {value}, not a number of steps or off: the default is used.",
+                &[("name", provider::PAUSE_ENV), ("value", &asked)],
+            ),
+            true,
+        );
+    }
     #[cfg(not(target_arch = "wasm32"))]
     {
         app.assistant.agents_auto = pref(app, "assistant_agents_auto").as_deref() == Some("on");
@@ -1158,7 +1171,7 @@ pub fn resume(app: &mut RustGisApp, never: bool, ctx: &egui::Context) {
 /// never.
 pub fn pause_choice(cfg: &mut Config, after: Option<u32>) {
     // The default chosen again stays the default, which follows the provider's billing.
-    if after == (Config { pause: provider::Pause::ByBilling, ..cfg.clone() }).pause_after() {
+    if after == cfg.metered().then_some(provider::METERED_STEPS) {
         cfg.pause = provider::Pause::ByBilling;
         return;
     }

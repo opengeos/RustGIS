@@ -1016,7 +1016,9 @@ fn runs_pause_by_steps_only_where_requests_are_billed_unless_set() {
     assert_eq!((set("off"), set("7")), (None, Some(7)));
     // What isn't a choice leaves the default.
     assert_eq!((set(""), set("0"), set("-1"), set("10001"), set("soon")), (billed, billed, billed, billed, billed));
+    assert!(Pause::understood("default") && Pause::understood(" 9 ") && !Pause::understood("soon") && !Pause::understood("0"));
     for p in [Pause::ByBilling, Pause::Never, Pause::After(12)] {
+        assert!(!p.to_pref().is_empty(), "an empty preference would be taken for unset");
         assert_eq!(Pause::from_pref(Some(&p.to_pref())), p);
     }
 }
@@ -1091,7 +1093,7 @@ fn a_run_without_a_limit_pauses_when_the_same_call_keeps_failing() {
         assert!(matches!(next(&mut a, ok(call(&format!("l{i}"), "list_layers", json!({}))), &mut s), Step::Send(_)));
     }
     assert_eq!(next(&mut a, bad("last", "none"), &mut s), Step::Done);
-    assert!(matches!(a.transcript.last(), Some(Entry::Note(n)) if n.to_string().contains("failed 3 times")));
+    assert!(matches!(a.transcript.last(), Some(Entry::Note(n)) if n.to_string().contains("failed 3 times (read_features ")));
     // Continue gives it as many tries again.
     assert!(matches!(a.resume(&s), Step::Send(_)));
     assert!(matches!(next(&mut a, bad("again", "none"), &mut s), Step::Send(_)));

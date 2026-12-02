@@ -152,7 +152,8 @@ count as the assistant's. Any run also pauses when the same call, with the same 
 three times without working in between. Declining one isn't a failure.
 
 On the command line, a run that pauses ends there. `RUSTGIS_ASSISTANT_PAUSE_AFTER` sets the number
-of steps (1 to 10,000), or `off`, for every provider; in the app, a choice in the settings wins.
+of steps (1 to 10,000), `off` or `default`, for every provider; in the app, a choice in the settings
+wins. A value that isn't one of these is said, and the default is used.
 
 ### OpenRouter private routing
 

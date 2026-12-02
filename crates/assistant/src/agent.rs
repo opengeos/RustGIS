@@ -1025,10 +1025,10 @@ impl Agent {
         let State::Calls(_, results) = std::mem::replace(&mut self.state, State::Idle) else { return Step::Done };
         self.turns.push(Turn::Results(results));
         self.steps += 1;
-        if let Some(((_, call), n)) = self.failures.iter().find(|(_, n)| **n >= SAME_FAILURES) {
+        if let Some(((name, args), n)) = self.failures.iter().find(|(_, n)| **n >= SAME_FAILURES) {
             let note = Note::with(
                 "Paused: the same action failed {n} times ({action}).",
-                [("n", n.to_string()), ("action", tools::clip(call, 80))],
+                [("n", n.to_string()), ("action", tools::clip(&format!("{name} {args}"), 80))],
             );
             self.transcript.push(Entry::Note(note));
             self.paused = true;
@@ -1249,7 +1249,7 @@ impl Agent {
     fn report(&self) -> (String, bool) {
         if self.paused {
             let why = match self.failures.iter().find(|(_, n)| **n >= SAME_FAILURES) {
-                Some(((_, call), n)) => format!("the same call failed {n} times: {}", tools::clip(call, 200)),
+                Some(((name, args), n)) => format!("the same call failed {n} times: {}", tools::clip(&format!("{name} {args}"), 200)),
                 None => "this message's steps ran out".to_string(),
             };
             return (format!("The subagent stopped before it finished ({why}). What it had done stays."), true);
