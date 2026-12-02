@@ -280,7 +280,7 @@ pub(crate) struct Tip<K> {
     /// With More, Less or the grip shown: where the whole popup was drawn and the cursor it was
     /// for, to keep it while a press anywhere on it takes the focus from the box.
     popup: Option<(egui::Rect, usize)>,
-    /// Whether More or Less is shown (the short form, with no room beside the pane).
+    /// Whether the short form is shown (with no room beside the pane), so More or Less with it.
     shortened: bool,
     press: Press,
 }

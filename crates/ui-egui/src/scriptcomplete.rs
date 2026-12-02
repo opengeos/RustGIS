@@ -3268,10 +3268,10 @@ mod tests {
             h.event(egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() });
             h.run();
         }
-        assert!(signature(&h, "map.goToXY").width() > 0.0, "the help is still there");
+        assert!(grip(&h).height() > 0.0, "the help, with its grip, is still there");
         type_in(&mut h, r#""lon": 2"#);
         assert!(h.state().workflow.script.ends_with(r#""lon": 2"#), "the box got the focus back: {:?}", h.state().workflow.script);
-        assert!(signature(&h, "map.goToXY").width() > 0.0, "and it stays");
+        assert!(grip(&h).height() > 0.0, "and it stays");
     }
 
     /// A help placed beside a narrow pane is narrower than a moved one (which takes the width the
