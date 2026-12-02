@@ -1360,3 +1360,28 @@ fn the_lines_of_a_layer_standing_up_in_a_tilted_view_are_obstacles() {
     l.labels.obstacle_weight = 5;
     assert_eq!(placed(&mut m, &v), None);
 }
+
+/// A plain line the drawing culls, off the view but near enough a label's reach, is no obstacle.
+#[test]
+fn a_plain_line_the_drawing_culls_is_no_obstacle() {
+    let (mut m, _) = town();
+    let v = view();
+    road(&mut m, at(&v, (100.0, -400.0)), at(&v, (700.0, -400.0)), 5);
+    // A frame that may hold none says so of anything it gathers.
+    OBSTACLE_LIMIT.with(|l| l.set(Some(0)));
+    approximations::take();
+    render(&mut m, &v).unwrap();
+    let said = approximations::take();
+    OBSTACLE_LIMIT.with(|l| l.set(None));
+    assert!(!said.iter().any(|t| t.starts_with("roads: ")), "{said:?}");
+}
+
+/// A stacked stroke of no width isn't drawn, unlike a plain line of none: no obstacle.
+#[test]
+fn a_stacked_stroke_of_no_width_is_no_obstacle() {
+    let (mut m, _) = town();
+    let id = road(&mut m, Coord::new(0.0, 0.0), Coord::new(0.1, 0.0), 5);
+    let sym = rustgis_map::Symbol { stroke: Rgba::new(0, 0, 0, 255), ..m.layer(id).unwrap().symbol(0) };
+    let flat: rustgis_map::LineStroke = serde_json::from_value(serde_json::json!({"width": 0.0})).unwrap();
+    assert_eq!(line_obstacle_reach(&sym, &[flat], 1.0), None);
+}

@@ -6404,6 +6404,17 @@ fn render_frame(
                         // full, a line is only checked for a stretch near the view, to count it.
                         let (sym, strokes) = styler.style(row);
                         let Some(reach) = line_obstacle_reach(&sym, strokes, ctx.ppp) else { continue };
+                        // Only a line the drawing takes: by its extent, grown by how far its stacked
+                        // strokes reach, in the cull of whoever drew the layer.
+                        let drawn_cull = if gpu_done { &mesh_cull } else { &ctx.cull };
+                        let stacked = if strokes.is_empty() { 0.0 } else { line_markers::reach(strokes, sym.stroke_width) };
+                        let grown = f64::from(stacked * ctx.ppp) * map_per_px;
+                        let culled = |e: &Extent| {
+                            !Extent::new(e.min_x - grown, e.min_y - grown, e.max_x + grown, e.max_y + grown).intersects(drawn_cull)
+                        };
+                        if globe.is_none() && extents.get(row).is_some_and(culled) {
+                            continue;
+                        }
                         let (owner, weight, r) = ((lid, label_id(row)), labels.obstacle_weight, reach * size_factor);
                         let rect = [-near, -near, right, bottom];
                         // As far apart as an obstacle reaches, which is no more than the cap, and at least
@@ -9644,8 +9655,9 @@ fn line_obstacle_reach(sym: &Symbol, strokes: &[LineStroke], px_per_point: f32) 
                     (shows || line_markers::drawn_picture(&m).is_some()).then(|| s.offset.abs() + past)
                 }
                 None => {
-                    let drawn = s.color.map_or(sym.stroke.a() > 0, |c| c.a() > 0);
-                    drawn.then(|| s.offset.abs() + half(s.width.unwrap_or(sym.stroke_width)))
+                    // As `stacked_path` has it: none of no width or a clear colour.
+                    let (color, width) = s.resolve(sym);
+                    (color.a() > 0 && width > 0.0).then(|| s.offset.abs() + half(width))
                 }
             })
             .reduce(f32::max)
