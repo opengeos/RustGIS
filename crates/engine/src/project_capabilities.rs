@@ -225,7 +225,7 @@ const MAX_OPENED_DEPTH: usize = 32;
 /// ([`OpenedReads::budget`]) in all the texts read. A `text` that holds a project escapes it,
 /// so only so much nests; a `data` template (base64, a zip) doesn't get longer. Past either limit a
 /// step that opens a text requires every capability a release knows, so an older one refuses it
-/// instead of dropping what it can't see, and the text isn't decoded. This bounds this walk only: the
+/// instead of dropping what it can't see, and the text isn't decoded; so does a `data` template that can't be decoded, as what a computer's limits say of it can't change what a project requires. This bounds this walk only: the
 /// checks that read a style, layer or map given inline still start again from the top when that text
 /// is a project.
 ///
@@ -262,16 +262,20 @@ fn collect_opened_project(found: &RefCell<Vec<&'static str>>, reads: &OpenedRead
         cached.unwrap_or_else(|| {
             let budget = reads.budget;
             let spent = reads.bytes.get() >= budget;
+            // A template that can't be decoded (too large for the budget, not base64, a zip this
+            // build refuses) is not told apart by what the computer would say: it requires
+            // everything, as past the budget. What a project requires can't depend on the computer.
             let text = if spent {
                 None
             } else if tag == "data" {
-                crate::cmd::items::inline_text(params).ok().flatten()
+                crate::cmd::items::inline_text_within(params, budget).ok().flatten()
             } else {
                 Some(Cow::Borrowed(source))
             };
+            let undecoded = !spent && tag == "data" && text.is_none();
             let bytes = reads.bytes.get().saturating_add(text.as_ref().map_or(0, |t| t.len() as u64));
             reads.bytes.set(bytes);
-            let names = if spent || bytes > budget {
+            let names = if spent || undecoded || bytes > budget {
                 super::CAPABILITIES.to_vec()
             } else {
                 text.and_then(|text| Project::from_peer_raw(&text).ok())
@@ -2318,6 +2322,35 @@ mod tests {
         let small = crate::project::with_max_bytes(first.len() as u64 + 10, || outer.required_capabilities());
         assert_eq!(small, outer.required_capabilities());
         assert_eq!(small, ["layout-extent-indicators"]);
+    }
+
+    /// A template that this computer's limit for a file ([`crate::project::max_bytes`]) refuses is
+    /// still read: what a project requires can't depend on the computer that saves it, so the limit
+    /// of a walk is its own budget.
+    #[test]
+    fn a_template_over_the_limit_of_this_computer_is_read_all_the_same() {
+        use base64::Engine;
+        // A text whose length isn't a multiple of 3, so that its base64 is longer than three
+        // quarters of a limit the size of the text.
+        let (text, _) = (0..4)
+            .map(|pad| {
+                let mut project = Project::from_json(include_str!("../../../schema/fixtures/layout_extent_indicators.rgis")).unwrap();
+                project.name = "p".repeat(pad + 1);
+                project.saved_text(None).unwrap()
+            })
+            .find(|(text, _)| text.len() % 3 != 0)
+            .unwrap();
+        let data = base64::engine::general_purpose::STANDARD.encode(&text);
+        let at = |max: Option<u64>| {
+            let read = || {
+                let found = RefCell::new(Vec::new());
+                collect_opened_project(&found, &OpenedReads::default(), 0, "project.fromTemplate", &json!({"data": data}));
+                found.into_inner()
+            };
+            max.map_or_else(read, |max| crate::project::with_max_bytes(max, read))
+        };
+        assert_eq!(at(None), ["layout-extent-indicators"]);
+        assert_eq!(at(Some(text.len() as u64)), ["layout-extent-indicators"]);
     }
 
     /// A walk reads as many bytes of opened texts as its budget and no more: past that a step that opens a text requires everything, as at the depth

@@ -2151,9 +2151,15 @@ pub(crate) fn durable_bytes_with<T: crate::durable::Durable>(
 /// Decodes the same data-before-text choice without opening a path. `text` is lent, not copied:
 /// every save asks each capability check about it.
 pub(crate) fn inline_text(p: &Value) -> Result<Option<Cow<'_, str>>, String> {
+    inline_text_within(p, max_file())
+}
+
+/// [`inline_text`] with the largest file it takes given: the limit of this computer for a file, or
+/// another that doesn't follow the computer's memory.
+pub(crate) fn inline_text_within(p: &Value, limit: u64) -> Result<Option<Cow<'_, str>>, String> {
     if let Some(d) = ps(p, "data") {
         use base64::Engine;
-        if d.len() as u64 > max_file() / 3 * 4 {
+        if d.len() as u64 > limit / 3 * 4 {
             return Err(too_large());
         }
         let bytes = base64::engine::general_purpose::STANDARD.decode(d.trim()).map_err(|_| "data must be base64".to_string())?;
@@ -2163,7 +2169,7 @@ pub(crate) fn inline_text(p: &Value) -> Result<Option<Cow<'_, str>>, String> {
         return String::from_utf8(bytes).map(|t| Some(t.into())).map_err(|_| "not a RustGIS file".to_string());
     }
     match ps(p, "text") {
-        Some(t) if t.len() as u64 <= max_file() => Ok(Some(t.into())),
+        Some(t) if t.len() as u64 <= limit => Ok(Some(t.into())),
         Some(_) => Err(too_large()),
         None => Ok(None),
     }
