@@ -782,7 +782,8 @@ fn unpack_bits<R: Read + Seek>(
         return Ok(buf);
     }
     // The decoder gives signed ones packed in `I8`s: refused, not read as either.
-    if dec.find_tag_unsigned::<u16>(Tag::SampleFormat).ok().flatten() == Some(2) {
+    let formats = dec.find_tag_unsigned_vec::<u16>(Tag::SampleFormat).ok().flatten().unwrap_or_default();
+    if formats.contains(&2) {
         return Err(err(format!("signed samples of {bits} bits aren't supported")));
     }
     let DecodingResult::U8(packed) = buf else { return Ok(buf) };
@@ -1417,7 +1418,8 @@ fn decimate<R: Read + Seek>(
     // tile's padding; LZW ones to the tiff crate, then to our reader, which keeps the padding too;
     // the rest to the tiff crate only, which holds a chunk cropped to the image.
     let sample_bits = bits(dec);
-    let (cropped, padded) = chunks.first_bytes(sample_bits);
+    // Samples of fewer than 8 bits are unpacked to a byte each: sized as such.
+    let (cropped, padded) = chunks.first_bytes(if matches!(sample_bits, 1 | 2 | 4) { 8 } else { sample_bits });
     // The LZW reader takes 8- to 64-bit samples only.
     let lzw_reads = lzw(dec) && matches!(sample_bits, 8 | 16 | 32 | 64);
     let refused = if super::lerc::is_lerc(dec) {
@@ -5290,6 +5292,18 @@ mod tests {
                 }
             }
         }
+        // Signed, said for each sample (ExtraSamples' entry made a SampleFormat of [2, 2]): refused.
+        let mut signed = planar_tiled(40, 24, (16, 16), 4, |_, _, _| 0);
+        let at32 = |b: &[u8], at: usize| u32::from_le_bytes(b[at..at + 4].try_into().unwrap()) as usize;
+        let ifd = at32(&signed, 4);
+        for e in (0..u16::from_le_bytes([signed[ifd], signed[ifd + 1]]) as usize).map(|i| ifd + 2 + 12 * i) {
+            if signed[e..e + 2] == 338u16.to_le_bytes() {
+                signed[e..e + 2].copy_from_slice(&339u16.to_le_bytes());
+                signed[e + 8..e + 12].copy_from_slice(&[2, 0, 2, 0]);
+            }
+        }
+        let e = read(std::io::Cursor::new(&signed), "signed").unwrap_err();
+        assert!(e.to_string().contains("signed samples of 4 bits"), "{e}");
     }
 
     #[test]
