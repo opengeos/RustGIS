@@ -1147,8 +1147,8 @@ pub fn plain_call(app: &RustGisApp, name: &str, summary: &str) -> String {
             None => tl_raw!("Ran a tool").to_string(),
         },
         "run" => {
-            // The commands of each line, by name, as far as the summary goes.
-            let script = arg("/script").unwrap_or_default();
+            // The commands of each line, by name, from the whole script; the line is cut after.
+            let script = args.pointer("/script").and_then(Value::as_str).unwrap_or_default();
             let named: Vec<String> = script
                 .lines()
                 .filter_map(|l| l.split_whitespace().next().filter(|w| !w.starts_with('#')))

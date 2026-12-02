@@ -1410,6 +1410,9 @@ pub(crate) mod tests {
         assert_eq!(said("list_layers", "↳ list_layers {}"), "↳ Looked at the layers");
         let script = serde_json::json!({"script": "# two\nmap.zoomIn {}\nlayer.visibility {\"layer\": \"Rivers\"}"});
         assert_eq!(said("run", &format!("run {script}")), "Ran Fixed Zoom In, Visibility");
+        // A script longer than a line is named from all of it.
+        let long = serde_json::json!({"script": format!("# {}\nmap.zoomIn {{}}", "x".repeat(80))});
+        assert_eq!(said("run", &format!("run {long}")), "Ran Fixed Zoom In");
         // Parameters cut short by the summary leave the name alone.
         assert_eq!(said("read_features", r#"read_features {"layer":"Count…"#), "Read features");
     }

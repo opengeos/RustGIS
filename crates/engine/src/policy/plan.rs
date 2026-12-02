@@ -1544,17 +1544,25 @@ fn shown_params(n: &Node) -> Result<(Value, bool), String> {
     if let Some(script) = n.params.get("script").and_then(Value::as_str)
         && let Ok(lines) = crate::cmd::workflows::script_commands(script)
     {
-        let mut text: Vec<String> = script.lines().map(str::to_string).collect();
+        // Each line keeps its own ending, and only a line with something taken out is written
+        // again: the rest stay as they were.
+        let mut text: Vec<String> = script.split_inclusive('\n').map(str::to_string).collect();
         for (line, id, mut line_params) in lines {
-            if matches!(id.as_str(), "sql.query" | "layer.addSql")
-                && let Some(raw) = line_params.get("sql").and_then(Value::as_str)
+            let Some(raw) = line_params.get("sql").and_then(Value::as_str).filter(|_| matches!(id.as_str(), "sql.query" | "layer.addSql"))
+            else {
+                continue;
+            };
+            let clean = crate::roles::sql_secrets_removed(raw);
+            if clean != raw
                 && let Some(slot) = text.get_mut(line.saturating_sub(1))
             {
-                line_params["sql"] = Value::String(crate::roles::sql_secrets_removed(raw));
-                *slot = format!("{id} {line_params}");
+                let ending = &slot[slot.trim_end_matches(['\r', '\n']).len()..];
+                let ending = ending.to_string();
+                line_params["sql"] = Value::String(clean);
+                *slot = format!("{id} {line_params}{ending}");
             }
         }
-        params["script"] = Value::String(text.join("\n"));
+        params["script"] = Value::String(text.concat());
     }
     let reviewed = crate::project_log::review_params(&params)?;
     let hidden = reviewed != laid_out_value(&n.params);
