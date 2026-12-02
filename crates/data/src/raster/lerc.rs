@@ -60,18 +60,27 @@ impl Table {
     }
 
     /// Whether the file leaves chunk `index` of the decoder's current image out (a sparse file's:
-    /// it has neither an offset nor bytes): all no-data, whatever the compression. A count of 0
-    /// alone doesn't say so: some writers leave the counts of uncompressed chunks out.
+    /// it has neither an offset nor bytes). A count of 0 alone says so of a compressed chunk, which
+    /// can't be decoded from nothing, but not of an uncompressed one: some writers leave the
+    /// counts of uncompressed chunks out.
     pub(crate) fn absent<R: Read + Seek>(&mut self, dec: &mut Decoder<R>, index: u32) -> bool {
         let tiled = dec.find_tag(Tag::TileWidth).ok().flatten().is_some();
-        matches!(self.get(dec, tiled, index), Ok((0, 0)))
+        let compressed = compressed(dec);
+        matches!(self.get(dec, tiled, index), Ok((offset, 0)) if offset == 0 || compressed)
     }
 
     /// How many chunks the decoder's current image has, and how many of them the file leaves out.
     pub(crate) fn chunks<R: Read + Seek>(&mut self, dec: &mut Decoder<R>) -> (usize, usize) {
         self.absent(dec, 0);
-        (self.offsets.len(), self.offsets.iter().zip(self.counts.iter()).filter(|chunk| *chunk == (&0, &0)).count())
+        let compressed = compressed(dec);
+        let left_out = |(offset, count): (&u64, &u64)| *count == 0 && (*offset == 0 || compressed);
+        (self.offsets.len(), self.offsets.iter().zip(self.counts.iter()).filter(|chunk| left_out(*chunk)).count())
     }
+}
+
+/// Whether the current image's chunks are compressed (a Compression other than 1, none).
+fn compressed<R: Read + Seek>(dec: &mut Decoder<R>) -> bool {
+    dec.find_tag_unsigned::<u16>(Tag::Compression).ok().flatten().unwrap_or(1) != 1
 }
 
 /// The no-data value the current image's GDAL_NODATA tag gives, if it gives a number.
@@ -644,12 +653,16 @@ mod tests {
         let size = if u16_at(&b, counts + 2) == 3 { 2 } else { 4 };
         let first = u32_at(&b, counts + 8);
         b[first..first + size].fill(0);
-        let r = geotiff::read(Cursor::new(b), "sparse").unwrap();
+        let r = geotiff::read(Cursor::new(b.clone()), "sparse").unwrap();
         assert_eq!(r.nodata, None);
         assert_eq!(r.value(0, 0, 0), Some(0.0));
         assert_eq!(r.value(0, 15, 15), Some(0.0));
         assert_eq!(r.value(0, 16, 0), Some(4.0), "the next tile reads");
         assert_eq!(r.value(0, 0, 16), Some(-24.0));
+        // Its offset kept, the count of 0 says it is left out of a LERC file: it takes a sidecar's
+        // no-data value as one left out with no offset does.
+        let r = geotiff::read_with_nodata(Cursor::new(b), "sidecar", Some(-9999.0)).unwrap();
+        assert_eq!((r.value(0, 0, 0), r.value(0, 16, 0)), (Some(-9999.0), Some(4.0)));
     }
 }
 
