@@ -75,13 +75,22 @@ Then ask, for example:
 ## Managing the open desktop app
 
 By default each agent gets its own project in memory. To drive the project that is open in the
-desktop app instead, open **Analyze › AI Assistant**, click the **Assistant settings** (gear)
-icon in the pane's header, and tick **Let your Agents Control RustGIS** below **Skills**.
-These are the AI Assistant's settings, separate from the main **Settings** ribbon tab, and are
-there while the [AI Assistant extension](user-guide/assistant.md#turning-the-assistant-off) is on
-(the MCP Relay command runs either way). Ticking it
+desktop app instead, open **Analyze › AI Assistant**, click **Connect my agent** under the
+model's name, and tick **Let your Agents Control RustGIS**. The view is part of the AI Assistant
+pane, so it's there while the
+[AI Assistant extension](user-guide/assistant.md#turning-the-assistant-off) is on
+(the MCP Relay command runs either way). Ticking the box
 starts the relay and shows what an agent needs to connect: the MCP server configuration, and the
-`claude mcp add` / `codex mcp add` commands. While it's ticked, attached agents may also read and
+`claude mcp add` / `codex mcp add` commands. You need no model or API key set up in RustGIS for
+this. The agent's own shell, files and web access follow that agent's permissions; RustGIS
+controls only what it does through RustGIS.
+
+The view also shows who is connected (the name each agent gives itself) and the last call an agent
+made. **Test connection** starts `rustgis-cli mcp --attach` as an agent would and asks the open
+app for an answer. A test that passes shows RustGIS's side works; it can't check that your agent
+was given the configuration.
+
+While it's ticked, attached agents may also read and
 write files and use the network, without `--yes`. RustGIS remembers the choice and starts the
 relay with the app. The **MCP Relay** command (Help menu, or Command Search with Ctrl+K) starts the
 relay too, without that: attached agents then have the access their `--yes` asks for.
@@ -189,7 +198,7 @@ name in the undo history, and the token lasts across launches where the relay's 
 
 `rustgis-cli mcp-register --client claude` registers it with Claude Code (`claude mcp add
 --transport http rustgis-live http://127.0.0.1:8768/mcp --header "Authorization: Bearer …"`), and
-the settings section shows that command. Without `--client` it prints the configuration for any
+the **Connect my agent** view shows that command. Without `--client` it prints the configuration for any
 HTTP client. `--name` and `--port` change the registration's name and port. Either way the token
 leaves its file: `claude mcp add` takes it as an argument (other users of the computer can see a
 running program's arguments for the moment it runs), and the printed configuration shows it, so
@@ -212,7 +221,7 @@ couldn't start: agents then stay on, and the status bar says only the file bridg
 
 1. Write a script to `bridge-command.txt` in the relay's private folder
    (`$XDG_RUNTIME_DIR/rustgis` on Linux, a `rustgis-mcp-<user>` folder in the temporary folder
-   elsewhere). The settings section shows the full path. The script is in the `script.run` format:
+   elsewhere). The **Connect my agent** view shows the full path. The script is in the `script.run` format:
    one `command-id {json}` per line, `#` for comments.
 2. Once the file has stopped changing for half a second, RustGIS runs it on the open project. (To be
    sure a half-written script never runs, write it to another file in the folder and rename it to

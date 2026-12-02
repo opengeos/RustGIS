@@ -47,6 +47,21 @@ controls.
 From the command line, `rustgis-cli ask` sends one request (see
 [Command Line](../cli.md#asking-the-ai-assistant)).
 
+## Connect my agent
+
+If you already use Claude Code, Codex, Cursor or another agent that speaks MCP, you can keep
+using it in its own terminal or app, with its own sign-in, and have it work on the map you have
+open. On the desktop, click **Connect my agent** under the model's name in the pane. The view
+there has the switch that lets agents in (off until you tick it), the commands to copy, a
+connection test, and who is connected. See
+[Managing the open desktop app](../mcp.md#managing-the-open-desktop-app).
+
+When one of these agents is installed on your computer, an empty conversation offers to show you
+how to connect it. Nothing is turned on for you, and **Not now** keeps the offer from coming back.
+
+The entry isn't in the web app or the phone's touch interface: a web page can't be reached by an
+agent on your computer, and the agents don't run on a phone.
+
 ## On a phone
 
 In the [touch interface](field-work.md#the-touch-interface) nothing of the assistant shows until

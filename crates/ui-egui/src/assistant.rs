@@ -438,6 +438,12 @@ pub(crate) fn toggle_settings(app: &mut RustGisApp) {
     #[cfg(not(target_arch = "wasm32"))]
     {
         app.assistant.settings_pending = None;
+        // Asked for from the connect view: the settings show, whether or not they were open
+        // under it.
+        if std::mem::take(&mut app.connect.view) {
+            app.assistant.settings = true;
+            return;
+        }
     }
     app.assistant.settings = !app.assistant.settings;
 }
@@ -1435,6 +1441,10 @@ fn to_box(state: &mut AssistantState, text: &str) {
 /// be sent ([`AssistantState::sending_when_ready`]) isn't sent into the new one: it stays in the
 /// box.
 pub fn new_conversation(app: &mut RustGisApp) {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        app.connect.view = false;
+    }
     if let Some(a) = app.assistant.agent.as_mut() {
         a.clear();
     }

@@ -1,17 +1,38 @@
-//! "Let your Agents Control RustGIS" (desktop), in the AI Assistant settings. Ticking it turns
-//! on the MCP relay ([`rustgis_assistant::relay`]): AI agents on this computer that connect
-//! (Claude Code, Codex, Cursor…) work on the map open here, with file and network access, no
-//! `--yes` needed. While it's on, the section shows what an agent needs to connect, and nothing
-//! else. The choice is remembered: the relay starts with the app.
+//! "Connect my agent" (desktop), a view of the AI Assistant pane for using an agent the user
+//! already has. Ticking "Let your Agents Control RustGIS" turns on the MCP relay
+//! ([`rustgis_assistant::relay`]): AI agents on this computer that connect (Claude Code, Codex,
+//! Cursor…) work on the map open here, with file and network access, no `--yes` needed. While the
+//! relay runs, the view shows who is connected, tests the connection and gives what an agent needs
+//! to connect. The choice is remembered: the relay starts with the app. An empty conversation
+//! offers the view once when an agent is installed here; nothing is turned on for the user.
+
+use std::time::Duration;
 
 use egui::RichText;
-use serde_json::json;
+use serde_json::{Value, json};
 
-use crate::RustGisApp;
-use crate::theme::Tokens;
+use crate::assistant::{pref, save_pref};
+use crate::theme::{Tokens, semibold};
+use crate::{RustGisApp, Slot};
 
 /// The preference that remembers the choice.
 pub const PREF: &str = "agents_control";
+
+/// The preference that remembers that the offer to connect an agent was answered.
+const OFFER_PREF: &str = "agents_offer";
+
+/// The connection test's message: MCP's ping, which every connection may send and which changes
+/// nothing.
+const PING: &str = r#"{"jsonrpc":"2.0","id":1,"method":"ping"}"#;
+
+/// How long a connection test waits for `rustgis-cli` to answer and end.
+const TEST_WAIT: Duration = Duration::from_secs(15);
+
+/// A connection test: the port of the relay it asks, and how it went once it has.
+struct Test {
+    port: u16,
+    outcome: Slot<Result<(), String>>,
+}
 
 #[derive(Default)]
 pub struct ConnectState {
@@ -26,6 +47,14 @@ pub struct ConnectState {
     bridge_dir: Option<std::path::PathBuf>,
     /// Full access: ticked for this session only, never remembered, so each launch asks afresh.
     full: bool,
+    /// The assistant pane shows the view.
+    pub(crate) view: bool,
+    /// The connection test under way or last made.
+    test: Option<Test>,
+    /// The agents installed here, by name, looked for once, for the offer.
+    pub(crate) detected: Option<Vec<&'static str>>,
+    /// The offer was answered (kept in the preferences too, where there are any).
+    offer_answered: bool,
 }
 
 /// Whether the user lets agents control RustGIS.
@@ -198,24 +227,124 @@ fn copyable(ui: &mut egui::Ui, text: &str) {
     });
 }
 
-/// The section in the assistant settings: the switch in a header that folds away the access
-/// switch and the connection details (folded until agents are turned on).
-pub fn section(app: &mut RustGisApp, ui: &mut egui::Ui, t: &Tokens) {
+/// Shows the view in the assistant pane (opening the pane is the caller's).
+pub(crate) fn open_view(app: &mut RustGisApp) {
+    app.connect.view = true;
+}
+
+/// The pane's way into the view, under the model's name, with whether agents can connect or are.
+pub(crate) fn entry(app: &mut RustGisApp, ui: &mut egui::Ui, t: &Tokens) {
+    ui.horizontal(|ui| {
+        let hint = tl!("Use Claude Code, Codex or another agent you already have on this map");
+        let button = egui::Button::new(RichText::new(tl!("Connect my agent")).small()).selected(app.connect.view);
+        if ui.add(button).on_hover_text(hint).clicked() {
+            app.connect.view = !app.connect.view;
+        }
+        let said = match &app.relay {
+            Some(relay) => match relay.attached_clients() {
+                0 => Some(tl!("MCP relay on").to_string()),
+                n => Some(crate::i18n::fmt("{n} connected", &[("n", &n.to_string())])),
+            },
+            None => app.file_bridge.is_some().then(|| tl!("File bridge only").to_string()),
+        };
+        if let Some(said) = said {
+            ui.add(egui::Label::new(RichText::new(said).small().color(t.text_dim)).truncate());
+        }
+    });
+}
+
+/// The agents installed on this computer, by name: those the assistant could start, and those
+/// whose ACP adapter would need Node.js (connecting over MCP needs neither).
+fn installed_agents() -> Vec<&'static str> {
+    let (ready, need_node) = rustgis_assistant::acp::installed();
+    rustgis_assistant::acp::AGENTS
+        .iter()
+        .filter(|a| ready.iter().any(|(r, _)| r.id == a.id) || need_node.iter().any(|n| n.id == a.id))
+        .map(|a| a.label)
+        .collect()
+}
+
+/// Records that the offer was answered, so it isn't made again.
+fn answer_offer(app: &mut RustGisApp) {
+    app.connect.offer_answered = true;
+    save_pref(app, OFFER_PREF, "answered");
+}
+
+/// In an empty conversation: when an agent is installed here, offers to connect it alongside the
+/// built-in assistant, until that is answered. Never once agents can already connect.
+pub(crate) fn offer(app: &mut RustGisApp, ui: &mut egui::Ui, t: &Tokens) {
+    if app.connect.offer_answered || enabled(app) || app.relay.is_some() || pref(app, OFFER_PREF).is_some() {
+        return;
+    }
+    let names = app.connect.detected.get_or_insert_with(installed_agents).join(", ");
+    if names.is_empty() {
+        return;
+    }
+    egui::Frame::group(ui.style()).show(ui, |ui| {
+        let said = crate::i18n::fmt(
+            "Found on this computer: {names}. You can connect one to work on this map with its own sign-in, alongside the assistant here.",
+            &[("names", &names)],
+        );
+        ui.label(RichText::new(said).small().color(t.text));
+        ui.horizontal_wrapped(|ui| {
+            if ui.button(tl!("Show how to connect")).clicked() {
+                answer_offer(app);
+                open_view(app);
+            }
+            if ui.button(tl!("Not now")).clicked() {
+                answer_offer(app);
+            }
+        });
+    });
+    ui.add_space(8.0);
+}
+
+/// The view: what connecting an agent means, the switch that lets agents in, and while they can
+/// connect, who is connected, the connection test and what to give an agent.
+pub(crate) fn view(app: &mut RustGisApp, ui: &mut egui::Ui, t: &Tokens) {
+    if ui.button(tl!("Back to the conversation")).clicked() {
+        app.connect.view = false;
+    }
+    ui.add_space(4.0);
+    ui.label(RichText::new(tl!("Connect my agent")).font(semibold(14.0)));
+    ui.label(
+        RichText::new(tl!(
+            "Keep using Claude Code, Codex, Cursor or another agent in its own terminal or app, with its own sign-in. It works on the map open here with RustGIS's tools."
+        ))
+        .small(),
+    );
+    ui.label(
+        RichText::new(tl!(
+            "The agent's own shell, files and web access follow that agent's permissions. RustGIS controls only what it does through RustGIS."
+        ))
+        .small()
+        .color(t.text_dim),
+    );
+    ui.add_space(4.0);
+    switch(app, ui, t);
+    if let Some(e) = &app.connect.error {
+        ui.label(RichText::new(e).small().color(t.red));
+    }
+    // Also while the relay runs by the MCP Relay command alone.
+    if app.relay.is_none() && app.file_bridge.is_none() {
+        return;
+    }
+    status(app, ui, t);
+    instructions(app, ui);
+}
+
+/// "Let your Agents Control RustGIS", and under it full access while ticked.
+fn switch(app: &mut RustGisApp, ui: &mut egui::Ui, t: &Tokens) {
     let mut on = enabled(app);
     let hint = tl!(
         "Agents on this computer that connect (Claude Code, Codex, Cursor and others) work on the map open here, with RustGIS's tools: they can open and save files and use the web. So can a script any program of yours writes to the file bridge shown below. Scripts and plugin management stay off. The choice is remembered across launches."
     );
-    let id = ui.make_persistent_id("connect_agents_section");
-    let mut changed = false;
-    let mut header = egui::collapsing_header::CollapsingState::load_with_default_open(ui.ctx(), id, false)
-        .show_header(ui, |ui| changed = ui.checkbox(&mut on, tl!("Let your Agents Control RustGIS")).on_hover_text(hint).changed());
-    if changed {
+    if ui.checkbox(&mut on, tl!("Let your Agents Control RustGIS")).on_hover_text(hint).changed() {
         app.connect.on = Some(on);
         app.connect.error = None;
-        if let Some(save) = &app.services.save_pref {
-            save(PREF, if on { "on" } else { "off" });
-        }
+        save_pref(app, PREF, if on { "on" } else { "off" });
         if on {
+            answer_offer(app);
             // The relay not started (the port is taken, say): with the file bridge agents stay
             // on; without, the box and the remembered choice go back off.
             let bridge = start_bridge(app);
@@ -234,23 +363,18 @@ pub fn section(app: &mut RustGisApp, ui: &mut egui::Ui, t: &Tokens) {
             relay.set_allow_access(on);
             relay.set_full_access(full_access(app));
         }
-        // Turned on: show what to give the agents.
-        header.set_open(on);
     }
-    header.body(|ui| {
-        if on {
-            details(app, ui);
-        } else {
-            ui.label(RichText::new(hint).small().color(t.text_dim));
+    if !on {
+        ui.label(RichText::new(hint).small().color(t.text_dim));
+        if app.relay.is_some() {
+            ui.label(
+                RichText::new(tl!("The MCP Relay command is running: agents have only the access their --yes asks for."))
+                    .small()
+                    .color(t.amber),
+            );
         }
-    });
-    if let Some(e) = &app.connect.error {
-        ui.label(RichText::new(e).small().color(t.red));
+        return;
     }
-}
-
-/// The open section's body: full access and how agents connect.
-fn details(app: &mut RustGisApp, ui: &mut egui::Ui) {
     let mut full = full_access(app);
     let hint = tl!(
         "Agents may also run scripts, tasks and models, and install, remove and run plugins: anything you could do yourself. Turn it on only for an agent you trust with your computer. It lasts until RustGIS closes or agents are turned off."
@@ -268,37 +392,179 @@ fn details(app: &mut RustGisApp, ui: &mut egui::Ui) {
         ui.label(
             RichText::new(tl!("Connected agents can now run scripts, tasks, models and plugins, and install plugins, without asking you."))
                 .small()
-                .color(Tokens::get(ui.ctx()).red),
+                .color(t.red),
         );
     }
     ui.label(RichText::new(tl!("This is for agents you connect. It doesn't change what the assistant in this pane asks about.")).small());
-    // Agents that can't use MCP: a script written to a file.
-    if let Some(bridge) = &app.file_bridge {
-        let (command, result) = (bridge.command_path().display().to_string(), bridge.result_path().display().to_string());
-        ui.label(RichText::new(tl!("Agents without MCP can write a script (one command per line) to:")).small());
-        copyable(ui, &command);
-        ui.label(RichText::new(tl!("RustGIS runs it and writes the outcome to:")).small());
-        copyable(ui, &result);
+}
+
+/// Who is connected, what an agent did last, and the connection test.
+fn status(app: &mut RustGisApp, ui: &mut egui::Ui, t: &Tokens) {
+    let Some(relay) = app.relay.clone() else { return };
+    ui.separator();
+    ui.label(RichText::new(tl!("Connection")).font(semibold(12.5)));
+    // A test of a relay since stopped or moved says nothing about this one.
+    if app.connect.test.as_ref().is_some_and(|test| test.port != relay.port()) {
+        app.connect.test = None;
     }
-    let Some(port) = app.relay.as_ref().map(|r| r.port()) else { return };
-    // What an agent needs: RustGIS's MCP server, attached to this app.
-    let cli = cli();
+    let outcome = app.connect.test.as_ref().map(|test| test.outcome.lock().ok().and_then(|o| o.clone()));
+    let testing = matches!(outcome, Some(None));
+    let names = relay.client_names();
+    // The test's own connection isn't an agent's.
+    let n = relay.attached_clients().saturating_sub(usize::from(testing)).max(names.len());
+    let count = n.to_string();
+    let said = if n == 0 {
+        tl!("No agent is connected.").to_string()
+    } else if names.is_empty() {
+        crate::i18n::fmt("Connected agents: {n}", &[("n", &count)])
+    } else {
+        crate::i18n::fmt("Connected agents: {n} ({names})", &[("n", &count), ("names", &names.join(", "))])
+    };
+    ui.label(RichText::new(said).small().color(if n > 0 { t.green } else { t.text }));
+    if let Some(last) = relay.last_action() {
+        let said = if last.ok { "Last agent call: {call} ({secs} s ago)" } else { "Last agent call failed: {call} ({secs} s ago)" };
+        let text = crate::i18n::fmt(said, &[("call", &last.detail), ("secs", &last.at.elapsed().as_secs().to_string())]);
+        ui.label(RichText::new(text).small().color(if last.ok { t.text_dim } else { t.red }));
+        // The age counts while it is shown.
+        ui.ctx().request_repaint_after(Duration::from_secs(1));
+    } else if n == 0 {
+        ui.label(
+            RichText::new(tl!(
+                "An agent connects when it starts, once RustGIS is added to it. One that uses HTTP doesn't stay connected: only its calls show here."
+            ))
+            .small()
+            .color(t.text_dim),
+        );
+    }
+    ui.horizontal_wrapped(|ui| {
+        let hint = tl!("Starts rustgis-cli as your agent would and asks this app for an answer. It doesn't check the agent's own setup.");
+        if ui.add_enabled(!testing, egui::Button::new(tl!("Test connection"))).on_hover_text(hint).clicked() {
+            start_test(app, relay.port(), ui.ctx());
+        }
+        if testing {
+            ui.spinner();
+        }
+    });
+    match outcome.flatten() {
+        Some(Ok(())) => {
+            ui.label(RichText::new(tl!("Test passed: rustgis-cli reached this app.")).small().color(t.green));
+        }
+        Some(Err(e)) => {
+            let text = crate::i18n::fmt("Test failed: {error}", &[("error", &e)]);
+            ui.label(RichText::new(text).small().color(t.red));
+        }
+        None => {}
+    }
+}
+
+/// Tests the relay on `port` off the frame, as an agent would reach it: through `rustgis-cli`.
+fn start_test(app: &mut RustGisApp, port: u16, ctx: &egui::Context) {
+    let outcome: Slot<Result<(), String>> = Default::default();
+    let (slot, ctx) = (outcome.clone(), ctx.clone());
+    let (program, args) = (cli(), attach_args(port));
+    let spawned = std::thread::Builder::new().name("rustgis-connect-test".into()).spawn(move || {
+        let went = ping(&program, &args, TEST_WAIT);
+        if let Ok(mut slot) = slot.lock() {
+            *slot = Some(went);
+        }
+        ctx.request_repaint();
+    });
+    if let Err(e) = spawned
+        && let Ok(mut slot) = outcome.lock()
+    {
+        *slot = Some(Err(e.to_string()));
+    }
+    app.connect.test = Some(Test { port, outcome });
+}
+
+/// Runs `program` with `args` (an MCP server on its standard input and output), sends it
+/// [`PING`] and says whether the answer came back before it ended, within `wait`.
+fn ping(program: &str, args: &[String], wait: Duration) -> Result<(), String> {
+    use std::io::Write;
+    use std::process::Stdio;
+    let mut command = std::process::Command::new(program);
+    command.args(args).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
+    // No console window flashing up on Windows.
+    #[cfg(windows)]
+    std::os::windows::process::CommandExt::creation_flags(&mut command, 0x0800_0000);
+    let mut child = command.spawn().map_err(|e| format!("{program}: {e}"))?;
+    // Closing its input after the message ends it once it has answered. A program that ended
+    // already says why on its error output, so a write that fails is not the report.
+    if let Some(mut input) = child.stdin.take() {
+        let _ = writeln!(input, "{PING}");
+    }
+    let end = web_time::Instant::now() + wait;
+    while child.try_wait().map_err(|e| format!("{program}: {e}"))?.is_none() {
+        if web_time::Instant::now() >= end {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(crate::i18n::fmt("no answer after {secs} seconds", &[("secs", &wait.as_secs().to_string())]));
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let output = child.wait_with_output().map_err(|e| format!("{program}: {e}"))?;
+    let reply: Value =
+        String::from_utf8_lossy(&output.stdout).lines().next().and_then(|l| serde_json::from_str(l).ok()).unwrap_or(Value::Null);
+    if reply.get("id") == Some(&json!(1)) && reply.get("result").is_some() {
+        return Ok(());
+    }
+    // The app's error reply, else the last thing the program said.
+    let errors = String::from_utf8_lossy(&output.stderr);
+    let why = reply
+        .pointer("/error/message")
+        .and_then(Value::as_str)
+        .or_else(|| errors.lines().rev().find(|l| !l.trim().is_empty()))
+        .map_or_else(|| output.status.to_string(), |why| rustgis_assistant::tools::clip(why.trim(), 300));
+    Err(why)
+}
+
+/// The arguments of `rustgis-cli` that attach an agent to the relay on `port`.
+fn attach_args(port: u16) -> Vec<String> {
     let mut args = vec!["mcp".to_string(), "--attach".to_string()];
     if port != rustgis_assistant::relay::DEFAULT_PORT {
         args.push(port.to_string());
     }
+    args
+}
+
+/// The lines that add RustGIS to Claude Code and to Codex, with `cli` and its `args`.
+fn register_commands(cli: &str, args: &[String]) -> [String; 2] {
+    let quoted = shell_arg(cli);
+    ["claude", "codex"].map(|agent| format!("{agent} mcp add rustgis-app -- {quoted} {}", args.join(" ")))
+}
+
+/// What an agent needs to connect: the file bridge's files, the MCP server's configuration and
+/// the lines that register it.
+fn instructions(app: &RustGisApp, ui: &mut egui::Ui) {
+    ui.separator();
+    // Agents that can't use MCP: a script written to a file.
+    let bridge = |ui: &mut egui::Ui| {
+        if let Some(bridge) = &app.file_bridge {
+            let (command, result) = (bridge.command_path().display().to_string(), bridge.result_path().display().to_string());
+            ui.label(RichText::new(tl!("Agents without MCP can write a script (one command per line) to:")).small());
+            copyable(ui, &command);
+            ui.label(RichText::new(tl!("RustGIS runs it and writes the outcome to:")).small());
+            copyable(ui, &result);
+        }
+    };
+    let Some(port) = app.relay.as_ref().map(|r| r.port()) else {
+        bridge(ui);
+        return;
+    };
+    // What an agent needs: RustGIS's MCP server, attached to this app.
+    let cli = cli();
+    let args = attach_args(port);
     let config = serde_json::to_string_pretty(&json!({"mcpServers": {"rustgis-app": {"command": cli, "args": args}}})).unwrap_or_default();
-    ui.label(RichText::new(tl!("Add this MCP server to your agent:")).small());
-    copyable(ui, &config);
     let hint = if cfg!(windows) {
         tl!("Or run in PowerShell, for Claude Code or Codex:")
     } else {
         tl!("Or run in a POSIX shell, for Claude Code or Codex:")
     };
+    ui.label(RichText::new(tl!("Add this MCP server to your agent:")).small());
+    copyable(ui, &config);
     ui.label(RichText::new(hint).small());
-    let quoted = shell_arg(&cli);
-    for agent in ["claude", "codex"] {
-        copyable(ui, &format!("{agent} mcp add rustgis-app -- {quoted} {}", args.join(" ")));
+    for command in register_commands(&cli, &args) {
+        copyable(ui, &command);
     }
     // Clients that speak MCP over HTTP: registered with the stable token, kept off the screen.
     if let Some(http) = app.relay.as_ref().and_then(|r| r.http_port()) {
@@ -306,12 +572,14 @@ fn details(app: &mut RustGisApp, ui: &mut egui::Ui) {
         ui.label(RichText::new(text).small());
         // PowerShell runs a quoted program only through its call operator.
         let call = if cfg!(windows) { "& " } else { "" };
+        let quoted = shell_arg(&cli);
         let mut register = format!("{call}{quoted} mcp-register --client claude");
         if http != rustgis_assistant::relay::HTTP_PORT {
             register.push_str(&format!(" --port {http}"));
         }
         copyable(ui, &register);
     }
+    bridge(ui);
 }
 
 #[cfg(test)]
@@ -435,6 +703,137 @@ mod tests {
         assert!(app.relay.is_none());
         assert!(!enabled(&app));
         assert_eq!(*saved.lock().unwrap(), "off");
+    }
+
+    /// The whole window, tall enough to lay out the view to its end.
+    fn window(mut app: RustGisApp) -> egui_kittest::Harness<'static, RustGisApp> {
+        app.assistant.agent = Some(rustgis_assistant::Agent::new(rustgis_assistant::Config::from_env("custom"), &app.session));
+        app.assistant.loaded = true;
+        let mut h = egui_kittest::Harness::builder().with_size(egui::vec2(1400.0, 2000.0)).build_ui_state(
+            |ui, app: &mut RustGisApp| {
+                let ctx = ui.ctx().clone();
+                app.logic(&ctx);
+                app.ui(ui);
+            },
+            app,
+        );
+        h.run_steps(3);
+        h
+    }
+
+    /// The pane's "Connect my agent" shows without opening the settings, opens the view, and the
+    /// lines the view copies are the ones that register RustGIS with its relay.
+    #[test]
+    fn the_pane_leads_to_the_commands_to_copy() {
+        use egui_kittest::kittest::Queryable;
+        let mut app = RustGisApp::with_sample();
+        app.connect.detected = Some(Vec::new());
+        app.run("ui.pane.assistant", serde_json::Value::Null).unwrap();
+        let mut h = window(app);
+        assert!(!h.state().assistant.settings);
+        h.get_by_label("Connect my agent").click();
+        h.run_steps(3);
+        assert!(h.query_by_label("Let your Agents Control RustGIS").is_some());
+        assert!(h.query_by_label("Test connection").is_none(), "nothing to test while nothing listens");
+        assert!(h.state().relay.is_none(), "opening the view turns nothing on");
+        h.state_mut().run("ui.mcpRelay", json!({"port": 0})).unwrap();
+        h.run_steps(3);
+        h.get_by_label("No agent is connected.");
+        let port = h.state().relay.as_ref().unwrap().port();
+        let expected = register_commands(&cli(), &attach_args(port));
+        assert!(expected[0].starts_with("claude mcp add rustgis-app -- "), "{expected:?}");
+        assert!(expected[0].ends_with(&format!(" mcp --attach {port}")), "{expected:?}");
+        // The Copy buttons, top down: the configuration, Claude Code's line, Codex's.
+        for (button, line) in [(1, &expected[0]), (2, &expected[1])] {
+            h.get_all_by_label("Copy").nth(button).unwrap().click();
+            h.step();
+            let copied = h.output().platform_output.commands.iter().any(|c| matches!(c, egui::OutputCommand::CopyText(t) if t == line));
+            assert!(copied, "button {button} didn't copy {line}");
+        }
+        h.get_by_label("Back to the conversation").click();
+        h.run_steps(3);
+        assert!(!h.state().connect.view);
+        assert!(h.query_by_label("Let your Agents Control RustGIS").is_none());
+    }
+
+    /// The command that opens the view refuses a message to send with it.
+    #[test]
+    fn the_view_opens_by_command_without_a_message() {
+        let mut app = RustGisApp::with_sample();
+        assert!(app.run("ui.pane.assistant", json!({"connect": true, "ask": "hello"})).is_err());
+        assert!(!app.connect.view && app.assistant.asked.is_empty());
+        app.run("ui.pane.assistant", json!({"connect": true})).unwrap();
+        app.run("ui.pane.assistant", json!({"connect": true})).unwrap();
+        assert!(app.connect.view && app.ui.right == Some(crate::RightPane::Assistant), "opened, not toggled");
+        app.run("ui.pane.assistant", json!({"ask": "Zoom to Tokyo"})).unwrap();
+        assert!(!app.connect.view, "a message is sent where the conversation shows");
+    }
+
+    /// The offer to connect an installed agent is made until it is answered, and stays answered;
+    /// it is never made with none installed or agents already on, and never turns anything on.
+    #[test]
+    fn an_installed_agent_is_offered_until_answered() {
+        use egui_kittest::kittest::Queryable;
+        use std::collections::HashMap;
+        use std::sync::{Arc, Mutex};
+        let prefs: Arc<Mutex<HashMap<String, String>>> = Arc::default();
+        let app_with = |found: Vec<&'static str>| {
+            let mut app = RustGisApp::with_sample();
+            let read = prefs.clone();
+            app.services.load_pref = Some(Box::new(move |k: &str| read.lock().unwrap().get(k).cloned()));
+            let write = prefs.clone();
+            app.services.save_pref = Some(Box::new(move |k: &str, v: &str| {
+                write.lock().unwrap().insert(k.into(), v.into());
+            }));
+            app.connect.detected = Some(found);
+            app.run("ui.pane.assistant", serde_json::Value::Null).unwrap();
+            window(app)
+        };
+        const OFFER: &str = "Found on this computer: Claude Code, Codex.";
+        assert!(app_with(Vec::new()).query_by_label("Not now").is_none(), "no agent, no offer");
+        let h = app_with(vec!["Claude Code", "Codex"]);
+        h.get_by_label_contains(OFFER);
+        // Unanswered, it is made again.
+        let mut h = app_with(vec!["Claude Code", "Codex"]);
+        h.get_by_label("Not now").click();
+        h.run_steps(3);
+        assert!(h.query_by_label_contains(OFFER).is_none());
+        assert!(h.state().relay.is_none() && !enabled(h.state()));
+        assert!(!prefs.lock().unwrap().contains_key(PREF));
+        assert!(app_with(vec!["Claude Code", "Codex"]).query_by_label_contains(OFFER).is_none(), "remembered");
+        // Accepting shows the view, with agents still off, and answers it too.
+        prefs.lock().unwrap().clear();
+        let mut h = app_with(vec!["Claude Code", "Codex"]);
+        h.get_by_label("Show how to connect").click();
+        h.run_steps(3);
+        assert!(h.state().connect.view && !enabled(h.state()) && h.state().relay.is_none());
+        assert!(app_with(vec!["Claude Code", "Codex"]).query_by_label_contains(OFFER).is_none());
+        // Agents already on.
+        prefs.lock().unwrap().clear();
+        let mut h = app_with(Vec::new());
+        h.state_mut().connect.on = Some(true);
+        h.state_mut().connect.detected = Some(vec!["Claude Code", "Codex"]);
+        h.run_steps(3);
+        assert!(h.query_by_label_contains(OFFER).is_none());
+    }
+
+    /// The connection test passes only on the app's answer to its ping, and says why otherwise.
+    #[cfg(unix)]
+    #[test]
+    fn the_connection_test_reports_the_answer_or_why_there_is_none() {
+        let run = |script: &str, wait: Duration| ping("/bin/sh", &["-c".to_string(), script.to_string()], wait);
+        let long = Duration::from_secs(30);
+        // The stand-in answers only when it reads the ping itself.
+        let answers = format!(r#"read line; [ "$line" = '{PING}' ] && echo '{{"jsonrpc":"2.0","id":1,"result":{{}}}}'"#);
+        assert_eq!(run(&answers, long), Ok(()));
+        let refused = r#"echo '{"jsonrpc":"2.0","id":1,"error":{"code":-32001,"message":"the app is busy"}}'"#;
+        assert_eq!(run(refused, long), Err("the app is busy".to_string()));
+        let nothing = run("echo ready >&2; echo 'nothing is listening' >&2; exit 1", long);
+        assert_eq!(nothing, Err("nothing is listening".to_string()));
+        let hung = run("exec sleep 30", Duration::from_millis(200)).unwrap_err();
+        assert!(hung.starts_with("no answer after"), "{hung}");
+        let missing = ping("/nonexistent/rustgis-cli", &[], long).unwrap_err();
+        assert!(missing.starts_with("/nonexistent/rustgis-cli: "), "{missing}");
     }
 
     #[test]

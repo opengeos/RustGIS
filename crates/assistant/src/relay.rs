@@ -16,7 +16,7 @@
 //! token is checked, and every read and write wait are bounded. A command whose reply does not
 //! come in time is cancelled before the app can run it. Stopping the relay, or dropping its last
 //! owner, closes the listener and every client and removes the token file.
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::io::{Read, Write};
 use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
 use std::path::PathBuf;
@@ -159,6 +159,8 @@ struct Shared {
     preauth: AtomicUsize,
     /// Authenticated connections.
     attached: AtomicUsize,
+    /// What the attached clients call themselves (MCP's `clientInfo.name`), by connection id.
+    clients: Mutex<BTreeMap<u64, String>>,
     /// How long a request waits for the app before it is cancelled, unless its client asked for
     /// another time.
     reply_wait: Duration,
@@ -589,6 +591,7 @@ impl Relay {
             next_id: AtomicU64::new(0),
             preauth: AtomicUsize::new(0),
             attached: AtomicUsize::new(0),
+            clients: Mutex::new(BTreeMap::new()),
             reply_wait,
             busy_after,
             last_poll: Mutex::new(Instant::now()),
@@ -631,6 +634,13 @@ impl Relay {
     /// not counted.
     pub fn attached_clients(&self) -> usize {
         self.owner.shared.attached.load(SeqCst)
+    }
+
+    /// The names the attached clients gave in their `initialize`, oldest connection first. One
+    /// that hasn't sent it isn't listed. A client's own word, for the user to read, never to
+    /// decide anything by.
+    pub fn client_names(&self) -> Vec<String> {
+        lock(&self.owner.shared.clients).values().cloned().collect()
     }
 
     /// Writes a request and how it went to the audit log, if there is one.
@@ -1183,6 +1193,20 @@ fn asks_for_skills(line: &str) -> bool {
     }
 }
 
+/// The most characters of a client's name kept.
+const MAX_CLIENT_NAME: usize = 60;
+
+/// What an `initialize` message calls its client: one line, without control characters, cut to
+/// [`MAX_CLIENT_NAME`].
+fn client_name(msg: &Value) -> Option<String> {
+    if msg.get("method").and_then(Value::as_str) != Some("initialize") {
+        return None;
+    }
+    let name = msg.pointer("/params/clientInfo/name").and_then(Value::as_str)?;
+    let name: String = name.chars().filter(|c| !c.is_control()).take(MAX_CLIENT_NAME).collect();
+    Some(name.trim().to_string()).filter(|n| !n.is_empty())
+}
+
 /// Accepts connections until the relay is stopped, then closes the listener.
 fn accept_loop(listener: TcpListener, shared: Arc<Shared>) {
     while !shared.stopped.load(SeqCst) {
@@ -1212,6 +1236,7 @@ impl Drop for Slot {
     fn drop(&mut self) {
         lock(&self.shared.streams).remove(&self.id);
         lock(&self.shared.granted).remove(&self.id);
+        lock(&self.shared.clients).remove(&self.id);
         if self.preauth {
             self.shared.preauth.fetch_sub(1, SeqCst);
         }
@@ -1375,6 +1400,9 @@ fn connection(stream: TcpStream, slot: &mut Slot) {
         // A revoked grant ends the connection.
         if shared.access(&token, asked).is_none() {
             return;
+        }
+        if let Some(name) = msg.as_ref().and_then(client_name) {
+            lock(&shared.clients).insert(slot.id, name);
         }
         let expects = expects_reply(&line);
         let id = msg.as_ref().map_or(Value::Null, request_id);
@@ -2677,6 +2705,26 @@ mod tests {
         // The app's frame now finds the queue: the cancelled command must not run.
         assert_eq!(relay.poll(&mut s), 0, "a cancelled command ran");
         assert_eq!(s.map().layers.len(), layers, "a cancelled command changed the session");
+        relay.stop();
+    }
+
+    /// An attached client is named by its `initialize`, in one clipped line, until it leaves.
+    #[test]
+    fn relay_names_its_clients_while_they_stay() {
+        let relay = Relay::start(0).unwrap();
+        let mut client = TcpStream::connect(("127.0.0.1", relay.port())).unwrap();
+        attach(&mut client, &relay, false);
+        wait_until("the attach", || relay.attached_clients() == 1);
+        assert!(relay.client_names().is_empty(), "no name before initialize");
+        let name = format!("claude-code\n\u{7}{}", "x".repeat(200));
+        let hello = json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"clientInfo": {"name": name}}});
+        writeln!(client, "{hello}").unwrap();
+        // The app answers it, and the connection reads on.
+        settle(&relay, &mut Session::new(Project::default()));
+        assert_eq!(relay.client_names(), vec![format!("claude-code{}", "x".repeat(49))]);
+        drop(client);
+        wait_until("the disconnect", || relay.attached_clients() == 0);
+        assert!(relay.client_names().is_empty());
         relay.stop();
     }
 

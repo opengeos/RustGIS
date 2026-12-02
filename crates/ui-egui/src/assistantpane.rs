@@ -25,6 +25,8 @@ pub fn show(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
     assistant::open(app, ui.ctx());
     let ctx = ui.ctx().clone();
     let busy = app.assistant.busy();
+    #[cfg(not(target_arch = "wasm32"))]
+    let short = ui.available_height() < SHORT_PANE;
     // The model and settings, at the top.
     egui::Frame::NONE.inner_margin(egui::Margin::symmetric(10, 6)).show(ui, |ui| {
         ui.horizontal(|ui| {
@@ -66,7 +68,25 @@ pub fn show(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
                 });
             });
         });
+        // Using an agent the user already has (desktop), outside the settings. While an action
+        // waits for approval, a short pane or open settings take its row.
+        #[cfg(not(target_arch = "wasm32"))]
+        if assistant::pending(app).is_none() || !(short || app.assistant.settings) {
+            crate::connectui::entry(app, ui, t);
+        }
     });
+    // Its view takes the pane. The message box stays only while the assistant here works or
+    // waits: an approval is never out of sight.
+    #[cfg(not(target_arch = "wasm32"))]
+    if app.connect.view {
+        if busy || app.assistant.sending_when_ready() {
+            composer_panel(app, ui, t, busy, &ctx);
+        }
+        egui::ScrollArea::vertical().id_salt("assistant_connect_scroll").auto_shrink([false, false]).show(ui, |ui| {
+            egui::Frame::NONE.inner_margin(egui::Margin::symmetric(12, 8)).show(ui, |ui| crate::connectui::view(app, ui, t));
+        });
+        return;
+    }
     // The composer first, so tall settings scroll above it instead of running under it.
     composer_panel(app, ui, t, busy, &ctx);
     // Closed settings look for the agents again when they next open.
@@ -75,20 +95,26 @@ pub fn show(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
         app.assistant.agents_found = None;
     }
     if app.assistant.settings {
+        // The conversation keeps room for a few lines below, where it scrolls; in a short pane,
+        // less, so the settings keep most of it. An action waiting for approval is already
+        // below, so then they take the rest.
+        let room = ui.available_height();
+        let conversation = if assistant::pending(app).is_some() { 0.0 } else { CONVERSATION_ROOM.min(room * 0.3) };
         egui::ScrollArea::vertical()
             .id_salt("assistant_settings_scroll")
             .auto_shrink([false, true])
             .min_scrolled_height(0.0)
-            // The conversation keeps room for a few lines below, where it scrolls; in a short pane,
-            // less, so the settings keep most of it.
-            .max_height((ui.available_height() - 8.0 - CONVERSATION_ROOM.min(ui.available_height() * 0.3)).max(0.0))
+            .max_height((room - 8.0 - conversation).max(0.0))
             .show(ui, |ui| {
                 egui::Frame::NONE.inner_margin(egui::Margin::symmetric(12, 4)).show(ui, |ui| settings(app, ui, t));
             });
         ui.separator();
     }
     // The conversation in between.
-    egui::ScrollArea::vertical().auto_shrink([false, false]).stick_to_bottom(true).min_scrolled_height(0.0).show(ui, |ui| {
+    // An empty conversation reads from its top; one with messages follows its newest.
+    let empty = app.assistant.messages().is_empty();
+    let area = egui::ScrollArea::vertical().id_salt(("assistant_transcript", empty)).stick_to_bottom(!empty);
+    area.auto_shrink([false, false]).min_scrolled_height(0.0).show(ui, |ui| {
         egui::Frame::NONE.inner_margin(egui::Margin::symmetric(12, 8)).show(ui, |ui| {
             // Text in a row (a list item, a quote, the user's message) wraps too, instead of widening the pane.
             ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Wrap);
@@ -97,13 +123,27 @@ pub fn show(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
     });
 }
 
+/// A pane under this height is short.
+#[cfg(not(target_arch = "wasm32"))]
+const SHORT_PANE: f32 = 400.0;
+
+/// What the rows of an approval card and the message box under it take besides the card's
+/// details; the least and the most those details get; and what they keep, where the pane has it,
+/// when settings are open above (an SQL query shows without scrolling).
+const CARD_AND_BOX: f32 = 220.0;
+const CARD_DETAILS_LEAST: f32 = 48.0;
+const CARD_DETAILS_MOST: f32 = 280.0;
+const CARD_DETAILS_KEPT: f32 = 140.0;
+
 /// The height the conversation keeps under open settings, at most: never over 30% of the pane.
 const CONVERSATION_ROOM: f32 = 96.0;
 
 fn composer_panel(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens, busy: bool, ctx: &egui::Context) {
+    // What the pane has under its heading, before the panel takes its part.
+    let room = ui.available_height();
     egui::Panel::bottom("assistant_composer")
         .frame(egui::Frame::NONE.fill(t.pane).inner_margin(egui::Margin::symmetric(10, 8)))
-        .show(ui, |ui| composer(app, ui, t, busy, ctx));
+        .show(ui, |ui| composer(app, ui, t, busy, ctx, room));
 }
 
 /// Edits provider settings and invalidates pending key reads as soon as a key changes.
@@ -145,9 +185,6 @@ fn settings(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
     local_agents_setting(app, ui, t);
     #[cfg(not(target_arch = "wasm32"))]
     skills_setting(app, ui, t);
-    // Agents on this computer working on this map through the MCP relay (desktop).
-    #[cfg(not(target_arch = "wasm32"))]
-    crate::connectui::section(app, ui, t);
     assistant::apply_settings(app, cfg, before, ui.ctx());
 }
 
@@ -731,25 +768,77 @@ fn account_row(_app: &mut RustGisApp, ui: &mut Ui, t: &Tokens, _cfg: &mut Config
 const INPUT_HEIGHT: f32 = 44.0;
 const INPUT_GROWS: f32 = 160.0;
 
-fn composer(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens, busy: bool, ctx: &egui::Context) {
+/// Whether something is open over the conversation: the settings, or the connect view.
+fn covered(app: &RustGisApp) -> bool {
+    #[cfg(not(target_arch = "wasm32"))]
+    if app.connect.view {
+        return true;
+    }
+    app.assistant.settings
+}
+
+/// In a pane too short for a whole approval card and what is open over the conversation: that an
+/// action waits, a way back to it, and Decline. It is never allowed unseen.
+fn waiting_note(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens, asked: &rustgis_assistant::Asking, ctx: &egui::Context) {
+    egui::Frame::NONE.fill(t.amber.gamma_multiply(0.15)).corner_radius(6).inner_margin(8).stroke(egui::Stroke::new(1.0, t.amber)).show(
+        ui,
+        |ui| {
+            ui.label(RichText::new(tl!("An action is waiting for your approval.")).font(semibold(12.5)));
+            ui.push_id(("assistant_waiting_buttons", asked), |ui| {
+                ui.horizontal(|ui| {
+                    if crate::widgets::primary_button(ui, tl!("Review it"), true, vec2(70.0, 26.0)).clicked() {
+                        if app.assistant.settings {
+                            assistant::toggle_settings(app);
+                        }
+                        #[cfg(not(target_arch = "wasm32"))]
+                        {
+                            app.connect.view = false;
+                        }
+                    }
+                    if ui.button(tl!("Decline")).clicked() {
+                        app.assistant.always = false;
+                        assistant::decide(app, asked, false, false, ctx);
+                    }
+                });
+            });
+        },
+    );
+}
+
+fn composer(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens, busy: bool, ctx: &egui::Context, room: f32) {
     // Agent threads on this computer, working or waiting for a follow-up.
     #[cfg(not(target_arch = "wasm32"))]
     crate::agentthreads::list(app, ui, t);
-    // An action waiting for approval comes first.
-    if let Some(approval) = assistant::pending(app) {
+    // The card's details scroll in what the pane has, so its buttons and the message box stay
+    // in it.
+    let free = room - CARD_AND_BOX;
+    let covered = covered(app);
+    let waiting = assistant::pending(app);
+    if let Some(approval) = waiting.as_ref().filter(|_| covered && free < CARD_DETAILS_KEPT - CARD_DETAILS_LEAST) {
+        waiting_note(app, ui, t, &approval.asked, ctx);
+        ui.add_space(6.0);
+    } else if let Some(approval) = waiting {
+        // An action waiting for approval comes first.
         let Approval { what, why, can_always, asked, .. } = &approval;
         // The tick is this approval's: another's, answered or not, isn't carried over to it.
         if app.assistant.always_for.as_ref() != Some(asked) {
             app.assistant.always = false;
             app.assistant.always_for = Some(asked.clone());
         }
+        // With something open above, they keep no more than they need to be read.
+        let details = if covered { free.min(CARD_DETAILS_KEPT) } else { free };
+        let details = details.clamp(CARD_DETAILS_LEAST, CARD_DETAILS_MOST);
         egui::Frame::NONE.fill(t.amber.gamma_multiply(0.15)).corner_radius(6).inner_margin(8).stroke(egui::Stroke::new(1.0, t.amber)).show(
             ui,
             |ui| {
                 ui.label(RichText::new(tl!("Allow this action?")).font(semibold(12.5)));
-                egui::ScrollArea::vertical().max_height(280.0).id_salt(("assistant_approval", what, why)).show(ui, |ui| {
-                    approval_details(ui, app, &approval);
-                });
+                egui::ScrollArea::vertical()
+                    .max_height(details)
+                    .min_scrolled_height(details)
+                    .id_salt(("assistant_approval", what, why))
+                    .show(ui, |ui| {
+                        approval_details(ui, app, &approval);
+                    });
                 // Plugin commands, scripts and replacing the project are asked about every time.
                 if *can_always {
                     ui.checkbox(&mut app.assistant.always, tl!("Don't ask again for exactly this action"));
@@ -937,6 +1026,9 @@ fn transcript(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens, ctx: &egui::Context
         return;
     }
     if app.assistant.messages().is_empty() {
+        // First, so a short pane shows it.
+        #[cfg(not(target_arch = "wasm32"))]
+        crate::connectui::offer(app, ui, t);
         ui.label(RichText::new(tl!("Ask a question about your data, or describe what to do with the map. The assistant runs RustGIS commands for you. Changes to the project can be undone; files it writes can't.")).color(t.text_dim));
         ui.add_space(8.0);
         let mut chosen = None;
@@ -1685,7 +1777,8 @@ pub(crate) mod tests {
                     return;
                 }
                 let ctx = ui.ctx().clone();
-                composer(app, ui, &Tokens::light(), true, &ctx);
+                let room = ui.available_height();
+                composer(app, ui, &Tokens::light(), true, &ctx, room);
             },
             app,
         );
@@ -1980,7 +2073,8 @@ pub(crate) mod tests {
             |ui, app: &mut RustGisApp| {
                 let ctx = ui.ctx().clone();
                 let busy = app.assistant.agent.as_ref().is_some_and(Agent::busy);
-                composer(app, ui, &Tokens::light(), busy, &ctx);
+                let room = ui.available_height();
+                composer(app, ui, &Tokens::light(), busy, &ctx, room);
             },
             app,
         );
@@ -2228,7 +2322,8 @@ pub(crate) mod tests {
                         return;
                     }
                     let ctx = ui.ctx().clone();
-                    composer(app, ui, &Tokens::light(), true, &ctx);
+                    let room = ui.available_height();
+                    composer(app, ui, &Tokens::light(), true, &ctx, room);
                 },
                 app,
             );
@@ -2744,6 +2839,85 @@ pub(crate) mod tests {
         assert!(!agent.busy());
         assert_ne!(agent.generation(), generation);
         assert!(app.assistant.inflight.is_none());
+    }
+
+    /// The window at `size` with the assistant open, its settings too, and an SQL query waiting
+    /// for approval when `waiting`.
+    fn settings_open(size: egui::Vec2, waiting: bool) -> egui_kittest::Harness<'static, RustGisApp> {
+        let mut app = RustGisApp::with_sample();
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            app.connect.detected = Some(Vec::new());
+        }
+        let mut config = Config::from_env("custom");
+        config.base_url = "https://provider.invalid/v1".into();
+        config.model = "synthetic".into();
+        let mut agent = Agent::new(config, &app.session);
+        if waiting {
+            assert!(matches!(agent.ask("Review only", &app.session), Step::Send(_)));
+            let args = serde_json::json!({"command": "layer.addSql", "params": {"sql": "SELECT name FROM Cities"}});
+            let body = serde_json::json!({"choices":[{"message":{"role":"assistant","content":null,"tool_calls":[{
+                "id":"c","type":"function","function":{"name":"run_command","arguments":args.to_string()}
+            }]},"finish_reason":"tool_calls"}]})
+            .to_string()
+            .into_bytes();
+            let step = agent.receive(agent.generation(), Ok(HttpResponse { status: 200, body, headers: vec![] }), &mut app.session);
+            assert_eq!(step, Step::Confirm);
+        } else {
+            agent.transcript = vec![Entry::Assistant("The newest reply.".into())];
+        }
+        app.assistant.agent = Some(agent);
+        app.assistant.loaded = true;
+        app.run("ui.pane.assistant", serde_json::Value::Null).unwrap();
+        app.assistant.settings = true;
+        let mut h = egui_kittest::Harness::builder().with_size(size).build_ui_state(
+            |ui, app: &mut RustGisApp| {
+                let ctx = ui.ctx().clone();
+                app.logic(&ctx);
+                app.ui(ui);
+            },
+            app,
+        );
+        h.run_steps(8);
+        h
+    }
+
+    /// Whether the control named `label` lies whole in the window, over the status bar.
+    fn in_window(h: &egui_kittest::Harness<'_, RustGisApp>, label: &str) -> bool {
+        use egui_kittest::kittest::Queryable;
+        let rect = h.get_by_label(label).rect();
+        rect.min.y >= 0.0 && rect.max.y <= h.ctx.content_rect().max.y - 26.0
+    }
+
+    /// Open settings leave the conversation, an action waiting for approval and the message box
+    /// in view, down to the smallest window.
+    #[test]
+    fn open_settings_leave_the_conversation_and_the_approval_in_view() {
+        use egui_kittest::kittest::Queryable;
+        let input_in_window = |h: &egui_kittest::Harness<'_, RustGisApp>| {
+            h.get_by_role(egui::accesskit::Role::MultilineTextInput).rect().max.y <= h.ctx.content_rect().max.y - 26.0
+        };
+        // With nothing waiting, the newest reply shows under the settings.
+        let h = settings_open(vec2(1280.0, 720.0), false);
+        h.get_by_label("Provider");
+        assert!(in_window(&h, "The newest reply.") && input_in_window(&h));
+        let reply = h.get_by_label("The newest reply.").rect();
+        assert!(reply.min.y > h.get_by_label("Provider").rect().max.y);
+
+        // A laptop's window has room for the whole card under the settings.
+        let h = settings_open(vec2(1280.0, 720.0), true);
+        h.get_by_label("Provider");
+        assert!(in_window(&h, "Allow") && in_window(&h, "Decline") && input_in_window(&h));
+
+        // The smallest window says an action waits, and shows it on request.
+        let mut h = settings_open(vec2(900.0, 560.0), true);
+        h.get_by_label("Provider");
+        assert!(h.query_by_label("Allow").is_none(), "never allowed unseen");
+        assert!(in_window(&h, "Review it") && in_window(&h, "Decline") && input_in_window(&h));
+        h.get_by_label("Review it").click();
+        h.run_steps(8);
+        assert!(!h.state().assistant.settings);
+        assert!(in_window(&h, "Allow") && in_window(&h, "Decline") && input_in_window(&h));
     }
 
     /// The right pane's width with `entries` in the conversation and `model` as the model's name.

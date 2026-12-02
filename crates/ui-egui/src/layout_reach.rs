@@ -446,6 +446,18 @@ fn surfaces() -> Vec<Surface> {
         vec![("ui.pane.script", Value::Null)],
         Box::new(|a| a.ui.right == Some(RightPane::Script)),
     ));
+    // The assistant pane's "Connect my agent".
+    all.push((
+        "assistant connect".into(),
+        vec![("ui.pane.assistant", json!({"connect": true}))],
+        Box::new(|a| a.ui.right == Some(RightPane::Assistant) && a.connect.view),
+    ));
+    // The welcome's offer to connect an agent found on this computer.
+    all.push((
+        "assistant offer".into(),
+        vec![("ui.pane.assistant", Value::Null)],
+        Box::new(|a| a.ui.right == Some(RightPane::Assistant) && a.connect.detected.as_ref().is_some_and(|d| !d.is_empty())),
+    ));
     all.push(("left catalog".into(), vec![("ui.pane.catalog", Value::Null)], Box::new(|a| a.ui.left == Some(LeftPane::Catalog))));
     all.push(("left sources".into(), vec![("ui.pane.sources", Value::Null)], Box::new(|a| a.ui.left == Some(LeftPane::Sources))));
     all.push(("view table".into(), vec![table.clone()], Box::new(|a| a.session.table_layer.is_some())));
@@ -576,6 +588,14 @@ fn app(surface: &str) -> RustGisApp {
     app.assistant.agents_found = Some(Default::default());
     if surface == "pane Script, long script" {
         app.workflow.script = (0..80).map(|i| format!("map.zoomIn {{\"step\": {i}}}\n")).collect();
+    }
+    let found = if surface == "assistant offer" { vec!["Claude Code", "Codex"] } else { Vec::new() };
+    app.connect.detected = Some(found);
+    // A provider that is set up, so no settings open over the welcome and its offer.
+    if surface == "assistant offer" {
+        let config = rustgis_assistant::Config { model: "m".into(), ..rustgis_assistant::Config::from_env("custom") };
+        app.assistant.agent = Some(rustgis_assistant::Agent::new(config, &app.session));
+        app.assistant.loaded = true;
     }
     app.ui.left = Some(LeftPane::Contents);
     app.ui.language = "en".into();
