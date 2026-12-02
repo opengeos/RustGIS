@@ -1013,6 +1013,15 @@ pub(crate) fn poll(app: &mut RustGisApp, ctx: &egui::Context) {
                 if let Some(a) = app.assistant.agent.as_mut() {
                     provider::use_catalog(&mut a.config, &catalog, false);
                     app.assistant.unsaved = true;
+                    // Once the catalog says which levels the model takes, one asked for that it
+                    // doesn't is said, as the command line says it.
+                    if a.config.effort_dropped() {
+                        let text = crate::i18n::fmt(
+                            "The effort {effort} isn't among those listed for {model}; {used} is used.",
+                            &[("effort", a.config.effort.trim()), ("model", &a.config.model), ("used", a.config.effort_sent())],
+                        );
+                        app.session.notify(text, false);
+                    }
                 }
                 let ids = catalog.iter().map(|m| m.id.clone()).collect();
                 app.assistant.catalog = catalog;
