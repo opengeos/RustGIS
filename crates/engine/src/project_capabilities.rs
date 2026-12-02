@@ -181,9 +181,10 @@ thread_local! {
     static PARSED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
-/// What each text a walk has read required, by its depth and the text: one opened by several steps
-/// (a zip of the same template stored once and opened many times) is read once.
-type Seen = RefCell<std::collections::HashMap<(usize, String), Vec<&'static str>>>;
+/// What each text a walk has read required, by its depth and then the text: one opened by several
+/// steps at the same depth (a zip of the same template stored once and opened many times) is read
+/// once. Looked up borrowed, so a hit copies nothing.
+type Seen = RefCell<std::collections::HashMap<usize, std::collections::HashMap<String, Vec<&'static str>>>>;
 
 /// How many projects deep a saved step's opened project is read for what it requires.
 const MAX_OPENED_DEPTH: usize = 32;
@@ -196,7 +197,7 @@ const MAX_OPENED_DEPTH: usize = 32;
 /// counts. The checks of single capabilities no longer read these two commands' text: each read the
 /// project again, so the cost of a project that opens a project that opens one grew at every level.
 /// A project opened by a step of a project opened by a step, and so on, is read by this down to
-/// [`MAX_OPENED_DEPTH`] levels, each distinct text once ([`Seen`]); deeper isn't read. A `text` that holds a project
+/// [`MAX_OPENED_DEPTH`] levels, each text once at each depth ([`Seen`]); deeper isn't read. A `text` that holds a project
 /// escapes it, so is longer than it and only so much nests; a `data` template (base64, a zip) isn't,
 /// hence the depth. It bounds this walk only: the checks that read a style, layer or map given
 /// inline still start again from the top when that text is a project.
@@ -222,14 +223,13 @@ fn collect_opened_project(found: &RefCell<Vec<&'static str>>, seen: &Seen, depth
     };
     let Some(text) = text else { return false };
     // Keyed by the text itself, compared whole: a digest of it could collide.
-    let key = (depth, text.into_owned());
     // Asked before `found` is borrowed: the project's own walk never touches this cell.
-    let cached = seen.borrow().get(&key).cloned();
+    let cached = seen.borrow().get(&depth).and_then(|texts| texts.get(&*text)).cloned();
     let names = cached.unwrap_or_else(|| {
         #[cfg(test)]
         PARSED.with(|n| n.set(n.get() + 1));
-        let names = Project::from_peer_raw(&key.1).ok().map(|p| p.required_capabilities_at(depth + 1, seen)).unwrap_or_default();
-        seen.borrow_mut().insert(key, names.clone());
+        let names = Project::from_peer_raw(&text).ok().map(|p| p.required_capabilities_at(depth + 1, seen)).unwrap_or_default();
+        seen.borrow_mut().entry(depth).or_default().insert(text.into_owned(), names.clone());
         names
     });
     let mut found = found.borrow_mut();
@@ -2191,9 +2191,9 @@ mod tests {
         model_capabilities(&[ModelStep { tool: id.into(), params }], None).contains(&capability)
     }
 
-    /// The same text opened by several steps is read once, however many steps open it and however
-    /// deep: a zip of the same template repeated costs next to nothing to store, so a few steps
-    /// opening it at each level would otherwise be read once per way down.
+    /// The same text opened by several steps at one depth is read once, however many steps open it:
+    /// a zip of the same template repeated costs next to nothing to store, so a few steps opening
+    /// it at each level would otherwise be read once per way down.
     #[test]
     fn a_text_opened_by_several_steps_is_read_once() {
         let (text, _) =
