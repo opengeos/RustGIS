@@ -110,6 +110,10 @@ const CREDIT_SAMPLES: f32 = 4.0;
 /// a point goes unsaid at most, at any resolution. A rectangle's credit is cut when it is wider
 /// than the frame; `attribution_center` keeps it inside otherwise.
 pub(super) fn credit_leaves_frame((w, h): (f32, f32), tw: f32, (bottom, right): (f32, f32), shape: Option<&FrameShape>) -> bool {
+    // A credit with no width (empty texts) can't be cut.
+    if tw <= 0.0 {
+        return false;
+    }
     if tw > w {
         return true;
     }

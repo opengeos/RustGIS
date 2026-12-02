@@ -6441,7 +6441,8 @@ fn a_frame_says_when_its_attribution_is_cut_off() {
     assert!(!credit_is_cut((tw + 50.0, 100.0), &one, Some(&FrameShape::Rectangle)));
     // Two credits side by side in a frame that holds one.
     assert!(credit_is_cut((tw + 50.0, 100.0), &two, None));
-    // No credit, nothing to cut.
+    // No credit, or one with no width (empty texts), nothing to cut.
+    assert!(!credit_is_cut((227.0, 227.0), &[String::new()], Some(&FrameShape::Circle)));
     assert!(!credit_is_cut((20.0, 20.0), &[], None));
     // A shape: a circle that holds it on its widest rows, and one too small for any.
     assert!(!credit_is_cut((227.0, 227.0), &one, Some(&FrameShape::Circle)));
