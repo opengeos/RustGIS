@@ -1410,7 +1410,8 @@ fn decimate<R: Read + Seek>(
 }
 
 /// The samples of chunk `c` (counting through every plane) where the file leaves it out (a sparse
-/// file's: no offset, no bytes): `fill`'s, a pixel's samples in turn (or its one value for each),
+/// file's: no offset, no bytes): `fill`'s, a pixel's samples in turn, or the plane's where the
+/// bands are stored apart (or its one value for each),
 /// the file's no-data value or 0, as GDAL writes a sparse file without the blocks all that value
 /// and reads them back as it. As many as a chunk of the image's own size decodes to
 /// ([`Chunks::place`] takes them so), held within [`decoding_limit`]'s bytes.
@@ -1419,7 +1420,12 @@ fn absent_chunk(chunks: &Chunks, c: u32, fill: &[f32]) -> Result<Vec<f32>> {
     let samples = chunks.samples.max(1);
     let n = (cols as usize).checked_mul(rows as usize).and_then(|n| n.checked_mul(samples));
     let n = n.filter(|n| n.saturating_mul(4) <= decoding_limit()).ok_or_else(|| err("a chunk is too large"))?;
-    let each = |i: usize| if fill.len() == samples { fill.get(i % samples) } else { fill.first() };
+    let plane = (c / chunks.per_plane.max(1)) as usize;
+    let each = |i: usize| match fill.len() {
+        n if chunks.planar && n > 1 => fill.get(plane),
+        n if n == samples => fill.get(i % samples),
+        _ => fill.first(),
+    };
     Ok((0..n).map(|i| each(i).copied().unwrap_or(0.0)).collect())
 }
 
@@ -2107,7 +2113,7 @@ fn read_image(
         // no-data value, the file's or its sidecar's, else 0.
         // A JPEG's YCbCr is turned into colours after: its fill is that value's grey in YCbCr.
         let fill = geo.nodata.or(sidecar_nodata).map_or(0.0, |v| v as f32);
-        let fill = if ycbcr && !planar { vec![fill, 128.0, 128.0] } else { vec![fill] };
+        let fill = if ycbcr { vec![fill, 128.0, 128.0] } else { vec![fill] };
         decimate(&mut dec, iw, ih, nbands, planar, decimate_by, span, uncounted, &fill, open)?
     };
     let rounded = if rounded.iter().any(|n| *n > 0) { rounded } else { Vec::new() };
@@ -5564,6 +5570,29 @@ mod tests {
         }
         // 0 as black says nothing.
         assert!(!read(std::io::Cursor::new(&grey8(40, 16, &data, None)), "b").unwrap().white_is_zero);
+    }
+
+    /// A missing chunk's samples are the fill's: a pixel's in turn where its bands are together,
+    /// the plane's where they are stored apart (a JPEG's YCbCr either way).
+    #[test]
+    fn a_missing_chunk_takes_each_band_its_fill() {
+        let chunks = |planar: bool| Chunks {
+            w: 2,
+            h: 2,
+            cw: 2,
+            ch: 2,
+            across: 1,
+            per_plane: 1,
+            planes: if planar { 3 } else { 1 },
+            samples: if planar { 1 } else { 3 },
+            planar,
+        };
+        let ycbcr = [0.0, 128.0, 128.0];
+        assert_eq!(absent_chunk(&chunks(false), 0, &ycbcr).unwrap(), [ycbcr; 4].concat());
+        for plane in 0..3u32 {
+            assert_eq!(absent_chunk(&chunks(true), plane, &ycbcr).unwrap(), [ycbcr[plane as usize]; 4]);
+        }
+        assert_eq!(absent_chunk(&chunks(true), 1, &[7.0]).unwrap(), [7.0; 4]);
     }
 
     /// The chunks a sparse file leaves out hold 0, or the file's no-data value, read whole, with one
