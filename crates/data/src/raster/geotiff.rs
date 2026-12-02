@@ -1436,7 +1436,7 @@ fn decimate<R: Read + Seek>(
     for p in 0..examined {
         crate::progress::check()?;
         if let Some((plane, index)) = chunks.nth(p, span, k).and_then(|i| chunks.wanted(i, k, span)) {
-            // One the file leaves out holds its no-data value, or 0 (see [`Chunks::fill`]).
+            // A chunk the file leaves out holds its no-data value, or 0 (see [`Chunks::fill`]).
             if table.absent(dec, index) {
                 chunks.fill(&mut bands, fill, plane, index, k, span);
                 crate::progress::step(1)?;
@@ -1514,7 +1514,7 @@ fn decimate_parallel(
                 }
                 continue;
             };
-            // One the file leaves out holds its no-data value, or 0 (see [`Chunks::fill`]).
+            // A chunk the file leaves out holds its no-data value, or 0 (see [`Chunks::fill`]).
             if table.absent(&mut dec, index) {
                 let placed = match out.lock() {
                     Ok(mut o) => {

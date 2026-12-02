@@ -2085,8 +2085,9 @@ fn read_strips(
             wanted.entry(c).or_default().push((i, at));
         }
     }
-    // Those the file leaves out are in no run: 0, or no data where the file has a no-data value.
-    let left_out = |c: u32| l.offsets.get(c as usize) == Some(&0) && l.counts.get(c as usize) == Some(&0);
+    // Those the file leaves out (no bytes, as a tile is) are in no run: 0, or no data where the
+    // file has a no-data value.
+    let left_out = |c: u32| l.counts.get(c as usize) == Some(&0);
     let fill = info.layout.absent_value();
     if !fill.is_nan() {
         let blank: cog::Tile = vec![vec![fill; l.tile_width.max(1) as usize * th as usize]; info.layout.chunk_bands()].into();
