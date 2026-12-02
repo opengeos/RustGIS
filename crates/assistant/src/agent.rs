@@ -828,6 +828,10 @@ impl Agent {
         }
         self.preview = None;
         let parsed = resp.as_ref().map_err(Clone::clone).and_then(|r| provider::parse_reply(self.config.api(), r));
+        // A request that failed may still have been charged for, without saying how much.
+        if parsed.is_err() {
+            self.usage.partial = true;
+        }
         if self.config.provider == "openrouter"
             && matches!(&parsed, Err(e) if e.status == Some(404) && {
                 let detail = e.detail.to_ascii_lowercase();

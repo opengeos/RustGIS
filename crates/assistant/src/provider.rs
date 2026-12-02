@@ -852,7 +852,12 @@ impl Usage {
             (_, Some(u)) => (sum(u, &["promptTokenCount"]), sum(u, &["candidatesTokenCount", "thoughtsTokenCount"])),
             _ => return None,
         };
-        (input.is_some() || output.is_some()).then(|| Usage { input: input.unwrap_or(0), output: output.unwrap_or(0), partial: false })
+        // One count without the other is a total that is short, not a zero.
+        (input.is_some() || output.is_some()).then(|| Usage {
+            input: input.unwrap_or(0),
+            output: output.unwrap_or(0),
+            partial: input.is_none() || output.is_none(),
+        })
     }
 
     pub(crate) fn add(&mut self, more: Usage) {

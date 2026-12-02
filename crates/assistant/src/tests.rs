@@ -2585,6 +2585,10 @@ fn every_api_says_its_tokens_streamed_or_not() {
     let done = json!({"type": "response.completed", "response": {"status": "completed", "output": [], "usage": {"input_tokens": 120, "output_tokens": 30}}});
     assert_eq!(usage(Api::Responses, stream(&[done])), want);
 
+    // One count without the other is short, not zero.
+    let mut half = say("hi");
+    half["usage"] = json!({"prompt_tokens": 120});
+    assert_eq!(usage(Api::OpenAi, http(half.to_string())), Some(Usage { input: 120, output: 0, partial: true }));
     // Nonsense counts are none.
     for bad in [json!(3), json!([]), json!({"prompt_tokens": -1, "completion_tokens": "many"})] {
         plain["usage"] = bad;
@@ -2619,6 +2623,13 @@ fn a_messages_tokens_add_up_with_its_subagents() {
     a.receive(a.generation(), ok(say("done")), &mut s);
     assert_eq!(a.usage(), Some(Usage { input: 50, output: 1, partial: true }));
     a.ask("again", &s);
+    // A request that fails makes the total a lower bound too.
+    a.ask("again", &s);
+    a.receive(a.generation(), with(call("f", "list_layers", json!({})), 70), &mut s);
+    a.receive(a.generation(), Err("the connection closed".into()), &mut s);
+    assert!(a.usage().is_some_and(|u| u.partial && u.input == 70));
+    a.stop();
+    a.ask("once more", &s);
     // A stop keeps what the subagent had taken.
     a.receive(a.generation(), with(call("3", "delegate", json!({"task": "look"})), 10), &mut s);
     a.receive(a.generation(), with(call("4", "list_layers", json!({})), 200), &mut s);

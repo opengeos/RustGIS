@@ -676,6 +676,10 @@ fn ask(s: &mut Session, args: &[String], saved: Option<&Saved>, env: &Environmen
     }
     let pictures = ask_pictures(args)?;
     eprintln!("[{} · {}]", cfg.provider, cfg.model);
+    // A level asked for that the model doesn't take isn't sent: said.
+    if cfg.login() && cfg.reasoning != Some(false) && !cfg.effort.trim().is_empty() && cfg.effort.trim() != cfg.effort_sent() {
+        eprintln!("rustgis-cli: {} doesn't offer the effort {:?}; {} is used", cfg.model, cfg.effort.trim(), cfg.effort_sent());
+    }
     let yes = args.iter().any(|a| a == "--yes");
     let trace_key = cfg.key.clone();
     let mut a = Agent::new(cfg, s);

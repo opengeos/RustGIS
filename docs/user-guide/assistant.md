@@ -151,8 +151,8 @@ didn't. **Show the tokens each message uses** in the settings turns the line off
 
 With a ChatGPT sign-in, **Effort** sets how much the model thinks before it answers, where the
 model offers a choice: `medium` unless you choose, or the model's first level when it has no
-`medium`. `RUSTGIS_ASSISTANT_EFFORT` sets it on the
-command line.
+`medium`. `RUSTGIS_ASSISTANT_EFFORT` sets it for the app and the command line until one is chosen
+in the settings; a level the model doesn't list isn't sent, and the command line says so.
 
 ### OpenRouter private routing
 
