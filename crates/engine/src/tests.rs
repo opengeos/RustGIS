@@ -67586,7 +67586,13 @@ fn fields_is_refused_where_it_isnt_read_and_null_is_left_out() {
     let (base, _) = serve_ranges(rustgis_data::raster::cog::example(512, 256));
     let e = s.run("layer.addUrl", &json!({"url": format!("{base}/scene.tif"), "fields": ["a"]})).unwrap_err();
     assert!(e.contains("\"fields\" reads chosen columns of a Parquet file with no geometry column only"), "{e}");
+    // Named as Parquet but read as a GeoTIFF ("cog"): refused too; without "fields", added.
+    let cog = json!({"url": format!("{base}/scene.parquet"), "cog": true, "fields": ["a"]});
+    let e = s.run("layer.addUrl", &cog).unwrap_err();
+    assert!(e.contains("\"fields\" reads chosen columns of a Parquet file with no geometry column only"), "{e}");
     assert!(s.map().layers.is_empty());
+    s.run("layer.addUrl", &json!({"url": format!("{base}/scene.parquet"), "cog": true, "fields": null})).unwrap();
+    assert_eq!(s.map().layers.len(), 1);
 }
 
 /// A GeoParquet layer read in place whose file has since lost its geometry column isn't reopened as
