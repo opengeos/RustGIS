@@ -1269,8 +1269,8 @@ fn spread_halo(pm: &mut Canvas, bounds: [f32; 4], px: f32, r: f32, color: Rgba, 
 }
 
 /// The halo [`styled_at`] is drawn over, for a layout element's text (#3633): `color` reaching
-/// `width` points beyond the letters, `ppp` pixels a logical point (a point is 1.33); kept as text on a recording, as a
-/// label's is.
+/// `width` points beyond the letters, `ppp` pixels a logical point (a point is 1.33); kept as
+/// text on a recording, as a label's is.
 #[expect(clippy::too_many_arguments, reason = "the text's place, size, face and spacing, and its halo")]
 pub fn styled_halo_at(
     pm: &mut Canvas,
