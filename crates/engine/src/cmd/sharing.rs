@@ -1140,6 +1140,15 @@ fn web_layer_zip(
     parts.zip()
 }
 
+/// Where a row's locator entries point (see `locator`).
+enum Place {
+    /// No coordinates to point at.
+    None,
+    /// Coordinates its layer's system can't give in longitude/latitude.
+    Unconverted,
+    At(Coord),
+}
+
 /// A locator: searchable place names and where they are.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Locator {
@@ -1168,23 +1177,41 @@ fn locator(
         return Err("pick the fields to search (the layer has no text fields)".into());
     }
     let lonlat = ds.lonlat_conversion()?;
+    // Where a row's entries point: a point's place, or the centre of a line's or polygon's extent,
+    // in longitude/latitude, the entries' system. An empty extent (no coordinates, or a point with
+    // a NaN one) has none. The identity keeps the place as it is; a place another system can't
+    // convert is left out, and counted, as a NaN entry would make the locator unreadable.
+    let place = |g: &Geometry| {
+        let e = g.extent();
+        if e.is_empty() {
+            return Place::None;
+        }
+        let c = match g {
+            Geometry::Point(p) => *p,
+            _ => e.center(),
+        };
+        match if lonlat.is_identity() { Some(c) } else { lonlat.point(c) } {
+            Some(c) => Place::At(c),
+            None => Place::Unconverted,
+        }
+    };
     let mut entries = Vec::new();
     // The entries' text so far, less than the file they make comes to.
     let mut held = 0usize;
     let mut taken = 0usize;
     for (row, ft) in ds.features.iter().enumerate() {
         if taken >= feature_limit {
-            // A row without a place (no geometry, or an empty extent, as a point with a NaN
-            // coordinate has) or a search term has no locator entry to omit, as below. Like the
-            // rest of share.locator, this pass runs on the UI thread (not in
-            // exports::IN_BACKGROUND) and has no Cancel check.
+            // A row without a place (`place`, as below) or a search term has no locator entry to
+            // omit. Each row is looked at as the rows before the limit were, so the count is what
+            // the limit cut. Like the rest of share.locator, this pass runs on the UI thread (not
+            // in exports::IN_BACKGROUND) and has no Cancel check.
             *limited = ds
                 .features
                 .rows()
                 .enumerate()
                 .skip(row)
                 .filter(|(i, ft)| {
-                    ft.geometry().is_some_and(|g| !g.extent().is_empty())
+                    ft.geometry().is_some_and(|g| matches!(place(g), Place::At(_)))
                         && fis.iter().any(|&fi| match ds.value(*i, fi) {
                             rustgis_data::Value::Null => false,
                             rustgis_data::Value::Text(text) => !text.trim().is_empty(),
@@ -1195,20 +1222,13 @@ fn locator(
             break;
         }
         let Some(g) = &ft.geometry else { continue };
-        let e = g.extent();
-        if e.is_empty() {
-            continue;
-        }
-        let c = match g {
-            Geometry::Point(p) => *p,
-            _ => e.center(),
-        };
-        // In longitude/latitude, the entries' system. The identity keeps the place as it is, as
-        // before; a place another system can't convert is left out, and counted, as a NaN entry
-        // would make the locator unreadable.
-        let Some(c) = (if lonlat.is_identity() { Some(c) } else { lonlat.point(c) }) else {
-            unplaced.add(&l.name, 1);
-            continue;
+        let c = match place(g) {
+            Place::None => continue,
+            Place::Unconverted => {
+                unplaced.add(&l.name, 1);
+                continue;
+            }
+            Place::At(c) => c,
         };
         taken += 1;
         for &fi in &fis {

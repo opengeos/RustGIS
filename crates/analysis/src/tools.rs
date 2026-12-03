@@ -6315,14 +6315,12 @@ fn kernel_density_tool(inp: &dyn Inputs, p: &Json) -> Result<ToolResult, String>
     } else {
         format!("Kernel Density: {} × {} cells from {} points (bandwidth: {:.2})", r.width, r.height, pts.len(), bandwidth)
     };
+    // As IDW and Kriging: points left out are coded; `skipped` stays in the summary, as it also
+    // counts features whose weight isn't positive, which add nothing to a density by design.
     Ok(ToolResult {
-        losses: Vec::new(),
+        losses: beyond_note.into_iter().chain(non_finite_note).map(projection_point_loss).chain(raster_losses(&r)).collect(),
         output: Output::Layers(vec![OutputLayer::Raster { file_name: format!("{name}.tif"), name, bytes }]),
-        messages: std::iter::once(msg)
-            .chain(beyond_note)
-            .chain(non_finite_note)
-            .chain(crs_note.map(|note| format!("Kernel Density: its coordinate system: {note}")))
-            .collect(),
+        messages: std::iter::once(msg).chain(crs_note.map(|note| format!("Kernel Density: its coordinate system: {note}"))).collect(),
     })
 }
 
@@ -13483,7 +13481,13 @@ mod tests {
         let params = serde_json::json!({"input": "pts", "crs": "EPSG:3857", "radius": 5000.0, "pixelSize": 1000.0});
         let res = crate::run("kernelDensity", &m, &params).unwrap();
         assert!(res.messages.iter().any(|m| m.contains("from 3 points (bandwidth")), "{:?}", res.messages);
-        assert!(res.messages.iter().any(|m| m.starts_with("4 point(s) beyond what") && m.contains("85.05°")), "{:?}", res.messages);
+        assert!(
+            res.losses.iter().any(|l| l.code == rustgis_data::loss::LossCode::DroppedGeometry
+                && l.text.starts_with("4 point(s) beyond what")
+                && l.text.contains("85.05°")),
+            "{:?}",
+            res.losses
+        );
         // With none it can hold, the error says why.
         let mut far = Dataset::new("far", GeometryType::Point, vec![]);
         far.push(Some(Geometry::Point(Coord::new(0.0, 87.0))), vec![]);
@@ -13496,7 +13500,8 @@ mod tests {
         near.push(Some(Geometry::Point(Coord::new(0.0, 60.0))), vec![]);
         let m = Map(HashMap::from([("near".to_string(), near)]));
         let params = serde_json::json!({"input": "near", "crs": "EPSG:3857", "radius": 5000.0, "pixelSize": 1000.0});
-        assert!(crate::run("kernelDensity", &m, &params).unwrap().messages.iter().all(|m| !m.contains("beyond")));
+        let r = crate::run("kernelDensity", &m, &params).unwrap();
+        assert!(r.messages.iter().chain(r.losses.iter().map(|l| &l.text)).all(|m| !m.contains("beyond")));
         // In another system the note names it, not Web Mercator's limit: UTM zone 18N can't hold a
         // point a quarter of the way round the equator from its central meridian (75°W).
         let mut off = Dataset::new("off", GeometryType::Point, vec![]);
@@ -13506,8 +13511,10 @@ mod tests {
         let m = Map(HashMap::from([("off".to_string(), off)]));
         let params = serde_json::json!({"input": "off", "crs": "EPSG:32618", "radius": 5000.0, "pixelSize": 1000.0});
         let res = crate::run("kernelDensity", &m, &params).unwrap();
-        let note = res.messages.iter().find(|m| m.contains("beyond what")).cloned().unwrap_or_default();
-        assert!(note.starts_with("1 point(s) beyond what") && !note.contains("85.05°"), "{:?}", res.messages);
+        // Coded, as IDW's and Kriging's are.
+        let note = res.losses.iter().find(|l| l.text.contains("beyond what")).unwrap_or_else(|| panic!("{:?}", res.losses));
+        assert_eq!(note.code, rustgis_data::loss::LossCode::DroppedGeometry);
+        assert!(note.text.starts_with("1 point(s) beyond what") && !note.text.contains("85.05°"), "{:?}", res.losses);
     }
 
     /// Kernel Density skips a multipoint with no finite member; one wholly past 85.05° counts its
@@ -13523,7 +13530,8 @@ mod tests {
             }
             let m = Map(HashMap::from([("pts".to_string(), pts)]));
             let params = serde_json::json!({"input": "pts", "crs": "EPSG:3857", "radius": 5000.0, "pixelSize": 1000.0});
-            crate::run("kernelDensity", &m, &params).unwrap_or_else(|e| panic!("{e}")).messages
+            let r = crate::run("kernelDensity", &m, &params).unwrap_or_else(|e| panic!("{e}"));
+            r.messages.into_iter().chain(r.losses.into_iter().map(|l| l.text)).collect::<Vec<_>>()
         };
         let (gap, inf) = (Coord::new(f64::NAN, 60.0), Coord::new(0.0, f64::INFINITY));
         let messages = run(vec![vec![Coord::new(0.02, 60.0), gap, inf], vec![gap], vec![Coord::new(0.0, 87.0), Coord::new(1.0, 88.0)]]);
@@ -13552,7 +13560,12 @@ mod tests {
             pts.push(Some(Geometry::MultiPoint(members)), vec![]);
             let m = Map(HashMap::from([("pts".to_string(), pts)]));
             let params = serde_json::json!({"input": "pts", "crs": "EPSG:3857", "radius": 5000.0, "pixelSize": 1000.0});
-            crate::run("kernelDensity", &m, &params).map(|r| r.messages).unwrap_or_else(|e| vec![e])
+            crate::run("kernelDensity", &m, &params)
+                .map(|r| {
+                    assert!(r.losses.iter().all(|l| l.code == rustgis_data::loss::LossCode::DroppedGeometry), "{:?}", r.losses);
+                    r.messages.into_iter().chain(r.losses.into_iter().map(|l| l.text)).collect::<Vec<_>>()
+                })
+                .unwrap_or_else(|e| vec![e])
         };
         let lossy = run(vec![Coord::new(0.01, 60.0), Coord::new(f64::NAN, 60.0), Coord::new(0.0, f64::INFINITY)]);
         assert!(lossy.iter().any(|m| m.contains("from 2 points (bandwidth")), "{lossy:?}");
