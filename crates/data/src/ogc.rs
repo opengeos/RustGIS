@@ -3551,7 +3551,36 @@ pub fn unread_pages(url: &str, bytes: &[u8]) -> Option<String> {
         let cut = pages && crate::esripbf::read_page_within(bytes, "", 0).is_ok_and(|p| p.exceeded_transfer_limit);
         return cut.then(|| HOW.to_string());
     }
-    partial_note(bytes).map(|note| if pages { format!("{note}; {HOW}") } else { note })
+    let note = partial_note(bytes).or_else(|| {
+        // Parsed only for a `GetFeature` answer that may show it.
+        let (head, tail) = edges(bytes);
+        let total = ["totalFeatures", "numberMatched"].iter().any(|k| head.contains(k) || tail.contains(k));
+        if !is_get_feature(url) || !(total || query_value(url, "MAXFEATURES").is_some()) {
+            return None;
+        }
+        let (doc, features) = split_page(bytes).ok()??;
+        wfs_short_note(url, &doc, features.len())
+    });
+    note.map(|note| if pages { format!("{note}; {HOW}") } else { note })
+}
+
+/// A note when a WFS answer of `read` features may be short of what the service holds, by its
+/// total (`totalFeatures`, or `numberMatched`), or, for WFS 1.x with no total, by reaching the
+/// `MAXFEATURES` it asked for.
+fn wfs_short_note(url: &str, doc: &serde_json::Value, read: usize) -> Option<String> {
+    match ["totalFeatures", "numberMatched"].iter().find_map(|k| doc.get(k).and_then(serde_json::Value::as_u64)) {
+        Some(total) => (total > read as u64).then(|| {
+            format!("{read} of {total} WFS features read: the server reported more features than it returned; the read may be incomplete")
+        }),
+        None => query_value(url, "MAXFEATURES")
+            .and_then(|s| s.parse::<usize>().ok())
+            .filter(|&limit| is_legacy_wfs_query(url) && limit > 0 && read >= limit)
+            .map(|limit| {
+                format!(
+                    "{read} WFS features read: the requested limit of {limit} was reached without a next link; the read may be incomplete"
+                )
+            }),
+    }
 }
 
 /// A note when a service's GeoJSON answer is only part of what it holds: an ArcGIS layer past its
@@ -4362,23 +4391,7 @@ fn read_first(url: &str, first: Vec<u8>, max: usize, paging: Option<ArcgisPaging
     } else if wfs {
         (wfs_page_url(url, None, 0, None), Phase::WfsHits)
     } else {
-        let read = features.len();
-        let note =
-            if legacy_wfs && let Some(total) = doc.get("totalFeatures").and_then(serde_json::Value::as_u64).filter(|n| *n > read as u64) {
-                Some(format!(
-                    "{read} of {total} WFS features read: the server reported more features than it returned; the read may be incomplete"
-                ))
-            } else if legacy_wfs
-                && doc.get("totalFeatures").and_then(serde_json::Value::as_u64).is_none()
-                && let Some(limit) = query_value(url, "MAXFEATURES").and_then(|s| s.parse::<usize>().ok()).filter(|n| *n > 0)
-                && read >= limit
-            {
-                Some(format!(
-                    "{read} WFS features read: the requested limit of {limit} was reached without a next link; the read may be incomplete"
-                ))
-            } else {
-                None
-            };
+        let note = if legacy_wfs { wfs_short_note(url, &doc, features.len()) } else { None };
         return Step::Done(first, note);
     };
     let pages = Pages {
@@ -7128,6 +7141,31 @@ mod tests {
             let said = unread_pages(url, cut).unwrap();
             assert!(said.contains("record limit") && !said.contains("allPages"), "{url}: {said}");
         }
+    }
+
+    #[test]
+    fn a_wfs_answer_added_as_it_came_says_a_shortfall_only_its_total_shows() {
+        let wfs = "https://x.org/wfs?SERVICE=WFS&REQUEST=GetFeature&VERSION=2.0.0&TYPENAMES=a&outputFormat=json";
+        let counted = format!("{wfs}&COUNT=2");
+        let legacy = "https://x.org/wfs?SERVICE=WFS&REQUEST=GetFeature&VERSION=1.1.0&TYPENAME=a&MAXFEATURES=2";
+        let of = |total: &str| format!(r#"{{"type":"FeatureCollection",{total}"features":[{{"id":1}},{{"id":2}}]}}"#).into_bytes();
+        for total in [r#""totalFeatures":3,"#, r#""numberMatched":3,"#] {
+            for url in [wfs, &counted, legacy] {
+                let said = unread_pages(url, &of(total)).unwrap_or_else(|| panic!("{url} {total}"));
+                assert!(said.contains("2 of 3 WFS features read"), "{url}: {said}");
+                assert_eq!(said.contains("allPages"), url == wfs, "{url}: {said}");
+            }
+        }
+        // As many as the total, or a total that isn't a number, is whole.
+        for total in [r#""totalFeatures":2,"#, r#""totalFeatures":"unknown","#, ""] {
+            assert_eq!(unread_pages(&counted, &of(total)), None, "{total}");
+        }
+        // WFS 1.x with no total, as many as it asked for at most: it may be cut, as the paged
+        // reader says.
+        let said = unread_pages(legacy, &of("")).unwrap();
+        assert!(said.contains("requested limit of 2 was reached"), "{said}");
+        // Another service's total isn't judged by this rule.
+        assert_eq!(unread_pages("https://x.org/collections/a/items", &of(r#""totalFeatures":3,"#)), None);
     }
 
     #[test]
