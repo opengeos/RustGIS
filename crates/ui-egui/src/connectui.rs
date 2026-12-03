@@ -426,8 +426,13 @@ fn status(app: &mut RustGisApp, ui: &mut egui::Ui, t: &Tokens) {
     };
     ui.label(RichText::new(said).small().color(if n > 0 { t.green } else { t.text }));
     if let Some(last) = relay.last_action() {
-        let said = if last.ok { "Last agent call: {call} ({secs} s ago)" } else { "Last agent call failed: {call} ({secs} s ago)" };
-        let text = crate::i18n::fmt(said, &[("call", &last.detail), ("secs", &last.at.elapsed().as_secs().to_string())]);
+        let secs = last.at.elapsed().as_secs().to_string();
+        let args = [("call", last.detail.as_str()), ("secs", secs.as_str())];
+        let text = if last.ok {
+            crate::i18n::fmt("Last agent call: {call} ({secs} s ago)", &args)
+        } else {
+            crate::i18n::fmt("Last agent call failed: {call} ({secs} s ago)", &args)
+        };
         ui.label(RichText::new(text).small().color(if last.ok { t.text_dim } else { t.red }));
         // The age counts while it is shown.
         ui.ctx().request_repaint_after(Duration::from_secs(1));
@@ -490,7 +495,9 @@ fn ping(program: &Path, args: &[String], wait: Duration) -> Result<(), String> {
     // No console window flashing up on Windows.
     #[cfg(windows)]
     std::os::windows::process::CommandExt::creation_flags(&mut command, 0x0800_0000);
-    let failed = |e| format!("{}: {e}", program.display());
+    let failed = |e: std::io::Error| {
+        crate::i18n::fmt("{program}: {error}", &[("program", &program.display().to_string()), ("error", &e.to_string())])
+    };
     let mut child = command.spawn().map_err(failed)?;
     // Closing its input after the message ends it once it has answered. A program that ended
     // already says why on its error output, so a write that fails is not the report.
