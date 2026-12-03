@@ -4653,24 +4653,7 @@ fn a_legend_takes_its_patch_size_in_the_format_pane() {
     use egui::accesskit::Role;
     use egui_kittest::kittest::Queryable;
     use rustgis_engine::map::layout::ElementKind;
-    let mut app = RustGisApp::with_sample();
-    app.run("layout.new", json!({"name": "Patched", "template": "map"})).unwrap();
-    let legend = app.run("layout.addElement", json!({"kind": "legend"})).unwrap()["element"].as_u64().unwrap() as u32;
-    let li = app.session.active_layout.unwrap();
-    app.layout.selected = Some(legend);
-    let mut fonts = false;
-    let mut h = egui_kittest::Harness::builder().with_size(vec2(1200.0, 900.0)).build_ui_state(
-        move |ui, app: &mut RustGisApp| {
-            if !fonts {
-                crate::theme::install_fonts(ui.ctx(), &[], None);
-                fonts = true;
-                return;
-            }
-            with_format(app, ui);
-        },
-        app,
-    );
-    h.run_steps(3);
+    let (mut h, li, legend) = legend_format(vec2(1200.0, 900.0));
     let patch = |h: &egui_kittest::Harness<'_, RustGisApp>| match &h.state().session.project.layouts[li].element(legend).unwrap().kind {
         ElementKind::Legend { patch_width, patch_height, .. } => (*patch_width, *patch_height),
         _ => panic!("a legend"),
