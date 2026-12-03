@@ -2100,3 +2100,16 @@ fn the_edges_a_big_polygons_path_is_cut_by_are_no_obstacle() {
     let kept = held(&gathered(&mut m, &v, v));
     assert!(kept.is_empty(), "{} obstacles, as {:?}", kept.len(), kept.first());
 }
+
+/// Nor does an aggregation take a line layer's lines away: they draw as lines.
+#[test]
+fn a_line_layer_carrying_an_aggregation_still_keeps_off_its_lines() {
+    let (mut m, _) = town();
+    let v = view();
+    let here = free(&m, &v);
+    let id = road_through(&mut m, &v, here, 5);
+    let l = m.layer_mut(id).unwrap();
+    l.aggregation = Some(rustgis_map::effects::Aggregation { hexagons: true, size: 20.0 });
+    assert!(l.takes_obstacle_weight());
+    assert!(placed(&mut m, &v).is_none_or(|p| !near(p, here)));
+}

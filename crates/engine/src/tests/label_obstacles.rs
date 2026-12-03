@@ -65,6 +65,10 @@ fn only_a_layer_that_draws_its_features_is_an_obstacle() {
         assert_eq!(serde_json::to_value(&s.project).unwrap()["requires"], json!(["label-obstacles"]), "{name}");
         s.run("edit.undo", &json!({})).unwrap();
         assert_eq!(weight(&s, id), 0, "{name}");
+        // And off again.
+        s.run("labels.placement", &json!({"layer": name, "obstacleWeight": 5})).unwrap();
+        s.run("labels.placement", &json!({"layer": name, "obstacleWeight": 0})).unwrap();
+        assert_eq!(weight(&s, id), 0, "{name}");
     }
     // A graphics layer's points are its text and images, a cluster's or heat map's aren't drawn:
     // no obstacle either, so it isn't taken only to do nothing.
@@ -77,6 +81,8 @@ fn only_a_layer_that_draws_its_features_is_an_obstacle() {
     s.map_mut().layer_mut(cities).unwrap().aggregation = Some(rustgis_map::effects::Aggregation { hexagons: true, size: 20.0 });
     let err = s.run("labels.placement", &json!({"layer": "Cities", "obstacleWeight": 5})).unwrap_err();
     assert!(err.to_string().contains("cluster"), "{err}");
+    // Off is taken anywhere, where a weight is refused too.
+    s.run("labels.placement", &json!({"layer": "Cities", "obstacleWeight": 0})).unwrap();
     assert_eq!(weight(&s, cities), 0);
 }
 
