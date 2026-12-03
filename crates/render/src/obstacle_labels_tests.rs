@@ -1829,14 +1829,69 @@ fn an_outline_nobody_sees_is_no_obstacle() {
     }
 }
 
-#[test]
-fn an_extruded_layers_outlines_are_no_obstacle() {
+/// A parcel's edge through where the town's name goes, extruded `height` metres (the view is 100 m
+/// a point), and whether the name still goes there.
+fn stays_by_an_extruded_edge(height: f64, pitch: f64, clear: bool) -> bool {
     let (mut m, _) = town();
-    let v = view();
+    let mut v = view();
+    v.camera.pitch = pitch;
     let here = free(&m, &v);
     let id = edge_through(&mut m, &v, here, 10);
-    m.layer_mut(id).unwrap().extrusion = Some(rustgis_map::effects::Extrusion::default());
-    assert!(near(placed(&mut m, &v).unwrap(), here));
+    let l = m.layer_mut(id).unwrap();
+    l.extrusion = Some(rustgis_map::effects::Extrusion { height, ..Default::default() });
+    if clear {
+        l.renderer = rustgis_map::Renderer::Single(rustgis_map::Symbol { stroke: Rgba::new(0, 0, 0, 0), ..l.symbol(0) });
+    }
+    placed(&mut m, &v).is_some_and(|p| near(p, here))
+}
+
+#[test]
+fn a_raised_roof_leaves_no_outline_on_the_ground() {
+    assert!(stays_by_an_extruded_edge(3000.0, 0.0, false));
+}
+
+/// With no height, or one that raises the roof less than its outline reaches, the outline shows
+/// where the polygon is.
+#[test]
+fn an_extruded_outline_that_isnt_raised_past_itself_is_an_obstacle() {
+    for height in [0.0, 50.0] {
+        assert!(!stays_by_an_extruded_edge(height, 0.0, false), "{height} m");
+    }
+    assert!(stays_by_an_extruded_edge(0.0, 0.0, true), "a clear outline");
+}
+
+#[test]
+fn a_tilted_views_flat_roof_edge_is_an_obstacle_and_a_raised_one_isnt() {
+    let (m, _) = town();
+    let mut v = view();
+    v.camera.pitch = 30.0;
+    for (height, blocked) in [(0.0, true), (3000.0, false)] {
+        let mut m = m.clone();
+        let here = free(&m, &v);
+        let id = edge_through(&mut m, &v, here, 10);
+        m.layer_mut(id).unwrap().extrusion = Some(rustgis_map::effects::Extrusion { height, ..Default::default() });
+        let held = held(&gathered(&mut m, &v, v));
+        assert_eq!(!held.is_empty(), blocked, "{height} m: {} obstacles", held.len());
+    }
+}
+
+/// A mask that shows only the middle of a small outlined polygon hides all of its outline.
+#[test]
+fn a_masked_small_polygon_with_its_outline_hidden_is_no_obstacle() {
+    let v = view();
+    let mut m = Map::new("Map");
+    let mut d = Dataset::new("area", GeometryType::Polygon, vec![Field::new("name", FieldType::Text)]);
+    let ring = square((400.0, 300.0), 1.0);
+    d.push(Some(Geometry::Polygon(vec![vec![ring.iter().chain(ring.first()).map(|&p| at(&v, p)).collect()]])), vec![Value::Null]);
+    let area = m.add_dataset(d);
+    m.layer_mut(area).unwrap().visible = false;
+    let id = parcels(&mut m, &v, &[square((400.0, 300.0), 3.5)], 5);
+    let l = m.layer_mut(id).unwrap();
+    l.renderer = rustgis_map::Renderer::Single(rustgis_map::Symbol { stroke_width: 1.0, ..l.symbol(0) });
+    assert_eq!(held(&gathered(&mut m, &v, v)).len(), 1, "unmasked");
+    m.layer_mut(id).unwrap().mask = Some("area".into());
+    let kept = held(&gathered(&mut m, &v, v));
+    assert!(kept.is_empty(), "{kept:?}");
 }
 
 #[test]
@@ -1993,17 +2048,15 @@ fn an_outline_keeps_off_at_two_pixels_a_point() {
     assert!(label_of(&r).is_none(), "{:?}", label_of(&r));
 }
 
-/// In a turned view a small polygon's one obstacle still reaches its corners as they show.
+/// A turned view gathers its obstacles north up and turns their places afterwards, so a small
+/// polygon's one obstacle reaches its corners however it is turned.
 #[test]
-fn a_small_polygons_obstacle_covers_it_turned() {
-    let north = view();
+fn a_small_polygons_obstacle_covers_it_however_it_is_turned() {
+    let v = view();
     let mut m = Map::new("Map");
-    parcels(&mut m, &north, &[square((400.0, 300.0), 3.5)], 5);
-    let mut v = north;
-    v.camera.bearing = 45.0;
-    let g = gathered(&mut m, &v, v);
-    let kept = held(&g);
-    // A corner of the 7 point square, on the diagonal now upright, and half the 4 point outline.
+    parcels(&mut m, &v, &[square((400.0, 300.0), 3.5)], 5);
+    let kept = held(&gathered(&mut m, &v, v));
+    // Half the 7 point square's diagonal, and half the 4 point outline.
     assert!(kept.len() == 1 && kept[0].r >= 3.5 * std::f32::consts::SQRT_2 + 2.0 - 0.01, "{kept:?}");
 }
 

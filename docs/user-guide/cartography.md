@@ -706,8 +706,10 @@ Turn labels on per layer (Labeling › Labels › **Label**), then:
   outline, every ring of it, as wide as the outline is drawn: one with a clear outline or none of
   any width is no obstacle (a wireframe view outlines them all). Labels still go inside a polygon,
   filled or not, unless it is under 8 points across: that one counts as one obstacle over all of
-  it. Extruded polygons aren't obstacles, except on the globe, which draws them flat. A label never
-  keeps off its own feature's point, line or outline (a border it shares with a neighbour is the
+  it. An extruded polygon counts by its roof's edge only while the roof isn't raised further than
+  that edge reaches (no height, or a scale at which it hardly shows): raised past it, it is no
+  obstacle. The globe, and a tilted view while it moves, draw polygons flat. A label never keeps
+  off its own feature's point, line or outline (a border it shares with a neighbour is the
   neighbour's too, so it keeps off that), nor, for a point's label, a point in the same place on
   the screen in any layer (an annotation goes over the point it came from); it keeps off the other
   features, of its layer too. Only the features drawn count (a clustered or heat map layer draws
