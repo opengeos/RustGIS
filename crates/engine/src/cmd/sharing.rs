@@ -1205,20 +1205,31 @@ fn locator(
             // omit. Each row is looked at as the rows before the limit were, so the count is what
             // the limit cut. Like the rest of share.locator, this pass runs on the UI thread (not
             // in exports::IN_BACKGROUND) and has no Cancel check.
+            let mut unconverted = 0;
             *limited = ds
                 .features
                 .rows()
                 .enumerate()
                 .skip(row)
                 .filter(|(i, ft)| {
-                    ft.geometry().is_some_and(|g| matches!(place(g), Place::At(_)))
-                        && fis.iter().any(|&fi| match ds.value(*i, fi) {
-                            rustgis_data::Value::Null => false,
-                            rustgis_data::Value::Text(text) => !text.trim().is_empty(),
-                            _ => true,
-                        })
+                    ft.geometry().is_some_and(|g| match place(g) {
+                        Place::At(_) => true,
+                        // Counted as unplaced, as it is before the limit.
+                        Place::Unconverted => {
+                            unconverted += 1;
+                            false
+                        }
+                        Place::None => false,
+                    }) && fis.iter().any(|&fi| match ds.value(*i, fi) {
+                        rustgis_data::Value::Null => false,
+                        rustgis_data::Value::Text(text) => !text.trim().is_empty(),
+                        _ => true,
+                    })
                 })
                 .count();
+            if unconverted > 0 {
+                unplaced.add(&l.name, unconverted);
+            }
             break;
         }
         let Some(g) = &ft.geometry else { continue };

@@ -145,13 +145,17 @@ impl Placed {
             );
         }
         let (polygons, rasters) = self.unmasked.split_at(self.unmasked.len().saturating_sub(self.raster_unmasked));
-        for (kind, layers) in [("polygon", polygons), ("raster", rasters)] {
-            let text = match layers {
-                [] => continue,
-                [one] => format!("{one} lost its mask: {map} has no {kind} layer by that name"),
-                many => format!("{} lost their masks: {map} has no {kind} layers by those names", many.join(", ")),
-            };
-            s.notify_loss(LossCode::DroppedMask, text.into());
+        // One notice for the kind, polygon and raster masks together.
+        let lost: Vec<String> = [("polygon", polygons), ("raster", rasters)]
+            .into_iter()
+            .filter_map(|(kind, layers)| match layers {
+                [] => None,
+                [one] => Some(format!("{one} lost its mask: {map} has no {kind} layer by that name")),
+                many => Some(format!("{} lost their masks: {map} has no {kind} layers by those names", many.join(", "))),
+            })
+            .collect();
+        if !lost.is_empty() {
+            s.notify_loss(LossCode::DroppedMask, lost.join("; ").into());
         }
     }
 }

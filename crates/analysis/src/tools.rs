@@ -6175,13 +6175,15 @@ fn kernel_density_tool(inp: &dyn Inputs, p: &Json) -> Result<ToolResult, String>
     };
 
     let mut pts: Vec<(Coord, f64)> = Vec::new();
-    let mut skipped: usize = 0;
+    // Features left out whole (no point geometry, no finite coordinate), a loss; and those whose
+    // weight isn't positive, which add nothing to a density by design.
+    let (mut dropped, mut unweighted): (usize, usize) = (0, 0);
     // A point the system can't hold is left out, and counted, as one past 85.05° in Web Mercator,
     // which would land on the map's edge rather than where it is (#1033): its latitude doesn't
     // come back.
     let mut beyond: usize = 0;
     // A multipoint's members with non-finite coordinates, in the features with finite ones (a
-    // feature with none is counted in `skipped`).
+    // feature with none is counted in `dropped`).
     let (mut non_finite, mut non_finite_features) = (0usize, 0usize);
     // And a point the layer's own system can't give in longitude/latitude, counted apart.
     let mut unplaced = 0usize;
@@ -6198,14 +6200,14 @@ fn kernel_density_tool(inp: &dyn Inputs, p: &Json) -> Result<ToolResult, String>
     };
     for r in rows(inp, p, "input", ds) {
         let Some(g) = ds.features.get(r).and_then(|f| f.geometry.as_ref()) else {
-            skipped += 1;
+            dropped += 1;
             continue;
         };
         let w = match fi {
             Some(idx) => match ds.value(r, idx).as_f64() {
                 Some(v) if v.is_finite() && v > 0.0 => v,
                 _ => {
-                    skipped += 1;
+                    unweighted += 1;
                     continue;
                 }
             },
@@ -6215,7 +6217,7 @@ fn kernel_density_tool(inp: &dyn Inputs, p: &Json) -> Result<ToolResult, String>
         match g {
             Geometry::Point(c) => {
                 if !c.is_finite() {
-                    skipped += 1;
+                    dropped += 1;
                 } else if let Some(p_proj) = project(*c, &mut beyond) {
                     pts.push((p_proj, w));
                 }
@@ -6226,7 +6228,7 @@ fn kernel_density_tool(inp: &dyn Inputs, p: &Json) -> Result<ToolResult, String>
                 // feature with finite ones is left out and counted on its own.
                 let bad = cs.iter().filter(|c| !c.is_finite()).count();
                 if bad == cs.len() {
-                    skipped += 1;
+                    dropped += 1;
                     continue;
                 }
                 for c in cs.iter().filter(|c| c.is_finite()) {
@@ -6240,11 +6242,12 @@ fn kernel_density_tool(inp: &dyn Inputs, p: &Json) -> Result<ToolResult, String>
                 }
             }
             _ => {
-                skipped += 1;
+                dropped += 1;
             }
         }
     }
 
+    let skipped = dropped + unweighted;
     let beyond_note = left_out_note(inp.work_crs(), crs, unplaced, beyond);
     let non_finite_note = (non_finite > 0).then(|| {
         format!("{non_finite} point(s) with non-finite coordinates were left out of {non_finite_features} multipoint feature(s) that have other points")
@@ -6315,10 +6318,18 @@ fn kernel_density_tool(inp: &dyn Inputs, p: &Json) -> Result<ToolResult, String>
     } else {
         format!("Kernel Density: {} × {} cells from {} points (bandwidth: {:.2})", r.width, r.height, pts.len(), bandwidth)
     };
-    // As IDW and Kriging: points left out are coded; `skipped` stays in the summary, as it also
-    // counts features whose weight isn't positive, which add nothing to a density by design.
+    // As IDW and Kriging: features and points left out are coded; those whose weight isn't
+    // positive are counted in the summary's skipped only.
+    let dropped_loss = (dropped > 0).then(|| rustgis_data::loss::LossMessage {
+        code: rustgis_data::loss::LossCode::DroppedFeature,
+        text: format!("Kernel Density: {dropped} feature(s) left out: no point geometry, or no finite coordinate"),
+    });
     Ok(ToolResult {
-        losses: beyond_note.into_iter().chain(non_finite_note).map(projection_point_loss).chain(raster_losses(&r)).collect(),
+        losses: dropped_loss
+            .into_iter()
+            .chain(beyond_note.into_iter().chain(non_finite_note).map(projection_point_loss))
+            .chain(raster_losses(&r))
+            .collect(),
         output: Output::Layers(vec![OutputLayer::Raster { file_name: format!("{name}.tif"), name, bytes }]),
         messages: std::iter::once(msg).chain(crs_note.map(|note| format!("Kernel Density: its coordinate system: {note}"))).collect(),
     })
@@ -13550,6 +13561,35 @@ mod tests {
         assert!(err.contains("1 point(s) beyond what") && err.contains("1 point(s) with non-finite coordinates were left out"), "{err}");
     }
 
+    /// Kernel Density codes the features it leaves out whole (a line, no geometry); a feature whose
+    /// weight isn't positive adds nothing by design and is only counted as skipped; a clean point
+    /// layer gives no loss.
+    #[test]
+    fn kernel_density_codes_the_features_it_leaves_out() {
+        use rustgis_data::loss::LossCode;
+        let run = |extra: Vec<(Option<Geometry>, f64)>| {
+            let mut pts = Dataset::new("pts", GeometryType::Point, vec![Field::new("w", FieldType::Double)]);
+            for c in [Coord::new(0.0, 60.0), Coord::new(0.01, 60.0)] {
+                pts.push(Some(Geometry::Point(c)), vec![Value::Float(1.0)]);
+            }
+            for (g, w) in extra {
+                pts.push(g, vec![Value::Float(w)]);
+            }
+            let m = Map(HashMap::from([("pts".to_string(), pts)]));
+            let params = serde_json::json!({"input": "pts", "field": "w", "crs": "EPSG:3857", "radius": 5000.0, "pixelSize": 1000.0});
+            crate::run("kernelDensity", &m, &params).unwrap()
+        };
+        let line = Geometry::Line(vec![vec![Coord::new(0.0, 60.0), Coord::new(0.1, 60.0)]]);
+        let lossy = run(vec![(Some(line), 1.0), (None, 1.0), (Some(Geometry::Point(Coord::new(0.02, 60.0))), 0.0)]);
+        let coded: Vec<_> = lossy.losses.iter().filter(|l| l.code == LossCode::DroppedFeature).map(|l| l.text.as_str()).collect();
+        assert_eq!(coded, ["Kernel Density: 2 feature(s) left out: no point geometry, or no finite coordinate"], "{:?}", lossy.losses);
+        assert!(lossy.messages.iter().any(|m| m.contains("(3 skipped")), "{:?}", lossy.messages);
+        let weightless = run(vec![(Some(Geometry::Point(Coord::new(0.02, 60.0))), 0.0)]);
+        assert!(weightless.losses.iter().all(|l| l.code != LossCode::DroppedFeature), "{:?}", weightless.losses);
+        let clean = run(vec![]);
+        assert!(clean.losses.iter().all(|l| l.code != LossCode::DroppedFeature), "{:?}", clean.losses);
+    }
+
     /// A multipoint's non-finite members are left out and counted when its other members are
     /// used; a clean multipoint says nothing of the kind.
     #[test]
@@ -13562,7 +13602,8 @@ mod tests {
             let params = serde_json::json!({"input": "pts", "crs": "EPSG:3857", "radius": 5000.0, "pixelSize": 1000.0});
             crate::run("kernelDensity", &m, &params)
                 .map(|r| {
-                    assert!(r.losses.iter().all(|l| l.code == rustgis_data::loss::LossCode::DroppedGeometry), "{:?}", r.losses);
+                    use rustgis_data::loss::LossCode::{DroppedFeature, DroppedGeometry};
+                    assert!(r.losses.iter().all(|l| [DroppedGeometry, DroppedFeature].contains(&l.code)), "{:?}", r.losses);
                     r.messages.into_iter().chain(r.losses.into_iter().map(|l| l.text)).collect::<Vec<_>>()
                 })
                 .unwrap_or_else(|e| vec![e])
