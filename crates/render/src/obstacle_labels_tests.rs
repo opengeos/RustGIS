@@ -2055,12 +2055,16 @@ fn a_small_polygons_obstacle_covers_it_however_it_is_turned() {
     let v = view();
     let mut m = Map::new("Map");
     parcels(&mut m, &v, &[square((400.0, 300.0), 3.5)], 5);
-    let kept = held(&gathered(&mut m, &v, v));
-    // Half the 7 point square's diagonal, and half the 4 point outline.
-    assert!(kept.len() == 1 && kept[0].r >= 3.5 * std::f32::consts::SQRT_2 + 2.0 - 0.01, "{kept:?}");
+    let mut turned = v;
+    turned.camera.bearing = 45.0;
+    let kept = held(&gathered(&mut m, &v, turned));
+    let obstacles = Obstacles::new(kept, v.width as f32, v.height as f32);
+    // Just inside the turned corner's 4 point outline, which stands to the side of the middle.
+    assert!(obstacles.hits(&[406.0, 299.8, 406.4, 300.2], 5, (9, 9), None));
 }
 
-/// A small polygon's one obstacle is a square box, so half its side reaches its corners.
+/// A small polygon's one obstacle is a square box of half its diagonal and its outline's reach,
+/// so it reaches its corners.
 #[test]
 fn a_small_polygons_obstacle_reaches_its_corners() {
     let v = view();
@@ -2084,4 +2088,15 @@ fn a_polygon_layer_carrying_an_aggregation_still_keeps_off_its_outlines() {
     l.aggregation = Some(rustgis_map::effects::Aggregation { hexagons: true, size: 20.0 });
     assert!(l.takes_obstacle_weight());
     assert!(placed(&mut m, &v).is_none_or(|p| !near(p, here)));
+}
+
+/// A polygon far bigger than the view is cut round the picture to be pathed: the cut's own edges
+/// are no outline.
+#[test]
+fn the_edges_a_big_polygons_path_is_cut_by_are_no_obstacle() {
+    let v = view();
+    let mut m = Map::new("Map");
+    parcels(&mut m, &v, &[square((400.0, 300.0), 50_000.0)], 5);
+    let kept = held(&gathered(&mut m, &v, v));
+    assert!(kept.is_empty(), "{} obstacles, as {:?}", kept.len(), kept.first());
 }

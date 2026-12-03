@@ -6536,22 +6536,29 @@ fn render_frame(
                                             extents.get(row).map_or(0.0, |e| e.width().hypot(e.height()) / 2.0 / ctx.view.camera.res);
                                         take(x as f32, y as f32, half as f32 + reach * size_factor);
                                     } else {
-                                        // Along its rings as the drawing paths them: cut to the picture,
-                                        // and on a globe to what faces the viewer. (One polygon's path
-                                        // is built whole, with no Cancel check, as the drawing builds
-                                        // it; the walk along it checks.)
+                                        // Along its rings as the drawing paths them: cut to a box well
+                                        // round the picture, and on a globe to what faces the viewer.
+                                        // (One polygon's path is built whole, with no Cancel check, as
+                                        // the drawing builds it; the walk along it checks.)
                                         let r = reach * size_factor;
                                         let step = f64::from(if full { MAX_OBSTACLE_REACH } else { r.clamp(1.0, MAX_OBSTACLE_REACH) });
                                         // (The oblique extrusion draws each part's outer ring alone.)
-                                        let outer: Vec<Vec<Vec<Coord>>>;
-                                        let polys = if raised.is_some() && !tilted_roofs {
-                                            outer = polys.iter().filter_map(|p| p.first()).map(|r| vec![r.clone()]).collect();
-                                            &outer
+                                        let path = if raised.is_some() && !tilted_roofs {
+                                            let mut pb = PathBuilder::new();
+                                            for ring in polys.iter().filter_map(|p| p.first()) {
+                                                ctx.ring_path(&mut pb, ring, true);
+                                            }
+                                            pb.finish()
                                         } else {
-                                            polys
+                                            ctx.polygon_path(polys)
                                         };
-                                        if let Some(path) = ctx.polygon_path(polys) {
+                                        if let Some(path) = path {
                                             let rings = path_rings(&path, ctx.view.pixels_per_point);
+                                            // Short of the box the path is cut by, whose edges are no
+                                            // outline: nearer than `near` in a small view.
+                                            let short = near.min(-ctx.clip_box().min_x / ctx.view.pixels_per_point - 1.0);
+                                            let (w, h) = (ctx.view.width + short, ctx.view.height + short);
+                                            let rect = [-short, -short, w, h];
                                             sample_line(&rings, &|c| Some((c.x, c.y)), step, rect, &mut |x, y| take(x, y, r));
                                         }
                                     }
