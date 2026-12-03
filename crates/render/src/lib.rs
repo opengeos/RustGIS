@@ -578,7 +578,7 @@ pub struct Rendered {
     pub labels: Vec<PlacedLabel>,
     /// Labels that didn't fit, when the map shows unplaced labels (drawn in red).
     pub unplaced: Vec<PlacedLabel>,
-    /// The credits the map's tile layers ask for.
+    /// The credits the map's tile layers ask for, and its other layers drawn give (`Layer::credit_shown`).
     pub attribution: Vec<String>,
     /// Tiles are still on their way: drawing again later shows more.
     pub tiles_pending: bool,
@@ -8006,7 +8006,13 @@ fn render_frame(
             }
         }
     }
-    let attribution = tile_out.attribution;
+    // The credits of the map's tile layers, then those of its other layers drawn at this scale.
+    let mut attribution = tile_out.attribution;
+    for credit in map.layers.iter().filter(|l| map.draws_at(l, scale)).filter_map(rustgis_map::Layer::credit_shown) {
+        if !attribution.iter().any(|a| a == credit) {
+            attribution.push(credit.to_string());
+        }
+    }
     let tiles_pending = tile_out.pending;
     let absent = tile_out.absent;
     let tile_errors: Vec<String> = tile_out.errors.into_iter().chain(absent.iter().cloned()).collect();
@@ -10364,7 +10370,7 @@ fn exported_pixmap(map: &mut Map, view: &View) -> Result<Pixmap, String> {
 pub struct Placed {
     /// The pixels, premultiplied as tiny-skia keeps them.
     pub pixmap: Pixmap,
-    /// The credits the map's tile layers ask for, for the file to keep.
+    /// The map's credits (its tile layers' and its other layers'), for the file to keep.
     pub credits: Vec<String>,
     /// Why parts of it may be empty: tiles or streamed data still on their way when the wait
     /// ran out, tile layers that couldn't be drawn. In a picture placed on the ground a gap looks
@@ -10436,12 +10442,12 @@ fn render_exported(map: &mut Map, view: &View) -> Result<Rendered, String> {
     Ok(r)
 }
 
-/// The size of the tile layers' credits, in points.
+/// The size of the map's credits, in points.
 pub(crate) const ATTRIBUTION_SIZE: f32 = 9.0;
 /// How far in from the right edge they end, in points.
 pub(crate) const ATTRIBUTION_MARGIN: f32 = 4.0;
 
-/// The tile layers' credits as [`draw_attribution`] writes them, and their width in points: that of
+/// The map's credits as [`draw_attribution`] writes them, and their width in points: that of
 /// the widest of their lines, as `text::draw` lays them out (a credit typed with line breaks is not
 /// one long run); none when there are none.
 pub(crate) fn attribution_text(attribution: &[String]) -> Option<(String, f32)> {
@@ -10474,7 +10480,7 @@ pub(crate) fn credit_overrun_notice(over: f32) -> String {
     let points = over.ceil().max(1.0) as u32;
     let unit = if points == 1 { "point" } else { "points" };
     format!(
-        "the tile credits are {points} {unit} wider than the picture, so their ends are cut off; fewer tile layers, or a wider picture, would show them whole"
+        "the map's credits are {points} {unit} wider than the picture, so their ends are cut off; fewer credited layers, or a wider picture, would show them whole"
     )
 }
 
@@ -10491,7 +10497,7 @@ fn draw_export_attribution(pm: &mut Canvas, attribution: &[String], ppp: f32) {
     draw_attribution(pm, attribution, ppp, (0.0, 0.0));
 }
 
-/// The tile layers' credits, small, in the bottom-right corner: `inset` points further in (up
+/// The map's credits, small, in the bottom-right corner: `inset` points further in (up
 /// from the bottom, in from the right), to keep clear of what sits along those edges.
 pub(crate) fn draw_attribution(pm: &mut Canvas, attribution: &[String], ppp: f32, (bottom, right): (f32, f32)) {
     let (w, h) = (pm.width() as f32 / ppp, pm.height() as f32 / ppp);

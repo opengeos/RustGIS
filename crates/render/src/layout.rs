@@ -499,7 +499,7 @@ fn draw_page(
                         list.push((e.id, e.name.clone()));
                     }
                 }
-                // Its tile credits' ends cut off, for an export to say ([`cut_credits`]).
+                // Its credits' ends cut off, for an export to say ([`cut_credits`]).
                 if cut_here {
                     credit_cut(e.id, &e.name, &layout.name);
                 }

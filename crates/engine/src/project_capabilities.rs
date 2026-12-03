@@ -1972,6 +1972,8 @@ fn layer_capabilities(layer: &Layer) -> Vec<&'static str> {
         (zarr_window(layer), "zarr-window"),
         // Masked by a raster's values (#3147): an older reader would draw it whole and save it so.
         (layer.raster_mask.is_some(), "layer-raster-mask"),
+        // A credit of its own: an older reader would show the file's, or none, and save it so.
+        (layer.credit.is_some(), "layer-credit"),
         (keeps_class_order(&layer.renderer), UNIQUE_KEEP_ORDER),
         (label_guide(layer), "label-guide"),
         (label_weight(layer), "label-weight"),
@@ -2004,7 +2006,7 @@ fn map_capabilities<'a>(maps: impl IntoIterator<Item = &'a Map>) -> Vec<&'static
         mut on_top,
         mut grid_color,
     ) = (false, false, false, false, false, false, false, false, false, false, false, false, false, false, false);
-    let (mut polygon, mut svg, mut raster_mask, mut class_order, mut shared) = (false, false, false, false, false);
+    let (mut polygon, mut svg, mut raster_mask, mut class_order, mut shared, mut credit) = (false, false, false, false, false, false);
     let (mut offline_area_id, mut paper, mut native, mut guided, mut weighed, mut cleared, mut deduped) =
         (false, false, false, false, false, false, false);
     let mut obstructing = false;
@@ -2062,6 +2064,7 @@ fn map_capabilities<'a>(maps: impl IntoIterator<Item = &'a Map>) -> Vec<&'static
         zarr |= map.layers.iter().any(zarr_window);
         native |= map.layers.iter().any(|layer| held_natively(&layer.dataset));
         raster_mask |= map.layers.iter().any(|layer| layer.raster_mask.is_some());
+        credit |= map.layers.iter().any(|layer| layer.credit.is_some());
         class_order |= map.layers.iter().any(|layer| keeps_class_order(&layer.renderer));
         shared |= shares_embedded_files(map);
         legends |= map.tiles.iter().any(|tile| {
@@ -2091,6 +2094,7 @@ fn map_capabilities<'a>(maps: impl IntoIterator<Item = &'a Map>) -> Vec<&'static
         (svg, "svg-markers"),
         (zarr, "zarr-window"),
         (raster_mask, "layer-raster-mask"),
+        (credit, "layer-credit"),
         (class_order, UNIQUE_KEEP_ORDER),
         (guided, "label-guide"),
         (weighed, "label-weight"),

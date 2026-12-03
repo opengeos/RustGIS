@@ -6680,10 +6680,10 @@ fn a_frame_holding_each_line_of_a_credit_does_not_cut_it() {
 #[test]
 fn the_cut_credit_notice_counts_its_points() {
     let said = |over: f32| crate::credit_overrun_notice(over);
-    assert!(said(214.2).starts_with("the tile credits are 215 points wider than the picture"), "{}", said(214.2));
-    assert!(said(0.3).starts_with("the tile credits are 1 point wider than the picture"), "{}", said(0.3));
-    assert!(said(1.0).starts_with("the tile credits are 1 point wider than the picture"), "{}", said(1.0));
-    assert!(said(1.01).starts_with("the tile credits are 2 points wider than the picture"), "{}", said(1.01));
+    assert!(said(214.2).starts_with("the map's credits are 215 points wider than the picture"), "{}", said(214.2));
+    assert!(said(0.3).starts_with("the map's credits are 1 point wider than the picture"), "{}", said(0.3));
+    assert!(said(1.0).starts_with("the map's credits are 1 point wider than the picture"), "{}", said(1.0));
+    assert!(said(1.01).starts_with("the map's credits are 2 points wider than the picture"), "{}", said(1.01));
 }
 
 /// `cut_credits` lists each frame once, in the order first drawn; a call inside another lists
@@ -6714,10 +6714,10 @@ fn the_notice_names_the_frames_whose_credits_are_cut() {
     assert_eq!(credit_notice(&[], false), None);
     assert_eq!(
         credit_notice(&[frame(3, Some("Atlas"))], false).unwrap(),
-        "Map frame \"Map 3\" (3): its tile credits don't fit in it, so their ends are cut off; make it larger, or show fewer tile layers in it"
+        "Map frame \"Map 3\" (3): its credits don't fit in it, so their ends are cut off; make it larger, or show fewer credited layers in it"
     );
     let two = credit_notice(&[frame(3, Some("Atlas")), frame(4, Some("Atlas"))], true).unwrap();
-    assert!(two.starts_with("2 map frames don't hold their tile credits"), "{two}");
+    assert!(two.starts_with("2 map frames don't hold their credits"), "{two}");
     assert!(two.contains("\"Map 3\" (3) in \"Atlas\"; \"Map 4\" (4) in \"Atlas\""), "{two}");
     let many: Vec<_> = (1..=12).map(|i| frame(i, None)).collect();
     let note = credit_notice(&many, false).unwrap();

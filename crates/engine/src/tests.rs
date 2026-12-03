@@ -152,6 +152,8 @@ mod layout_panel_cut;
 #[path = "tests/layout_chart_notices.rs"]
 mod layout_chart_notices;
 
+#[path = "tests/layer_credit.rs"]
+mod layer_credit;
 #[path = "tests/layout_credits.rs"]
 mod layout_credits;
 #[path = "tests/map_credits.rs"]

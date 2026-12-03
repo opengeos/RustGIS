@@ -30,7 +30,7 @@ pub(super) struct FrameOver<'a> {
 /// frame can be kept as vectors (flat, north up, without view effects), else its pixels; with
 /// what goes `over` it drawn on it under the attribution.
 /// `pending` is set when some of its tiles, or a read of its streamed layers or rasters, were
-/// still on their way (in the browser, which doesn't wait for them); `cut` when its tile credits
+/// still on their way (in the browser, which doesn't wait for them); `cut` when its credits
 /// don't fit in it ([`finish_frame`]).
 pub(super) fn frame_canvas(
     map: &mut Map,
