@@ -1427,7 +1427,7 @@ fn spectral(s: &mut Session, p: &Value) -> CmdResult {
         .get("profiles")
         .and_then(Value::as_array)
         .map_or(1, |profiles| profiles.iter().filter(|profile| profile.get("pixel").is_some_and(|pixel| !pixel.is_null())).count());
-    if count > 0 && s.map().layer(s.layer_id(p)?).is_some_and(|l| l.raster.as_ref().is_some_and(|r| r.reads_in_place())) {
+    if count > 0 && r.overview.is_some() {
         let kind = if zone.is_some() { "spectral zone" } else { "spectral point" };
         s.notify_loss(
             rustgis_data::loss::LossCode::ApproximatedOverview,

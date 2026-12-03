@@ -162,9 +162,9 @@ pub(crate) fn apply_with<B: Borrow<Feature>>(s: &mut Session, id: u32, changes: 
         _ => None,
     };
     let overview_surface = match &elevation {
-        Elevation::Surface(name) if !new_rows.is_empty() => {
-            surface_layer(s, name).filter(|l| l.raster.as_ref().is_some_and(|r| r.reads_in_place())).map(|l| l.name.clone())
-        }
+        Elevation::Surface(name) if !new_rows.is_empty() => surface_layer(s, name)
+            .filter(|l| l.raster.as_ref().and_then(|r| r.data.as_ref()).is_some_and(|r| r.overview.is_some()))
+            .map(|l| l.name.clone()),
         _ => None,
     };
     let z_of = |s: &Session, g: &Geometry| -> Result<Option<f64>, String> {

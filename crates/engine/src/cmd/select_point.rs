@@ -179,7 +179,7 @@ mod tests {
         )
         .map_err(|e| e.to_string())?;
         std::fs::write(&file.0, cogwrite::write(&full, 0).map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;
-        let overview = Raster::new(
+        let mut overview = Raster::new(
             "overview",
             2,
             2,
@@ -191,6 +191,7 @@ mod tests {
             "Float32",
         )
         .map_err(|e| e.to_string())?;
+        overview.overview = Some((full.width, full.height));
         let mut layer = RasterLayer::from_path(overview, file.0.display().to_string());
         layer.in_place = true;
         let mut s = Session::new(crate::Project::default());
@@ -317,10 +318,12 @@ mod tests {
         assert!(crate::cmd::reads::read_land(&mut s, done).is_err());
     }
     #[test]
-    fn spectral_overview_notices_are_counted_and_absent_for_whole_layers() {
+    fn spectral_overview_notices_follow_the_sampled_resolution() {
         let (mut s, id, _file) = fixture().unwrap();
-        for in_place in [true, false] {
-            s.map_mut().layer_mut(id).unwrap().raster.as_mut().unwrap().in_place = in_place;
+        for (in_place, reduced) in [(true, true), (true, false), (false, true), (false, false)] {
+            let layer = s.map_mut().layer_mut(id).unwrap().raster.as_mut().unwrap();
+            layer.in_place = in_place;
+            std::sync::Arc::make_mut(layer.data.as_mut().unwrap()).overview = reduced.then_some((4, 4));
             for (params, count) in [
                 (json!({"layer":id,"lon":10.005,"lat":45.995}), 1),
                 (json!({"layer":id,"points":[[10.005,45.995],[10.015,45.995],[10.035,45.995]]}), 3),
@@ -330,8 +333,8 @@ mod tests {
                 s.run("raster.spectral", &params).unwrap();
                 let notices: Vec<_> =
                     s.notices_since(mark).iter().filter(|n| n.loss() == Some(rustgis_data::loss::LossCode::ApproximatedOverview)).collect();
-                assert_eq!(notices.len(), usize::from(in_place));
-                if in_place {
+                assert_eq!(notices.len(), usize::from(reduced));
+                if reduced {
                     assert!(notices[0].text.contains(&format!("image: {count} spectral point read")), "{}", notices[0].text);
                 }
             }
@@ -343,20 +346,22 @@ mod tests {
 
     #[test]
     fn spectral_zone_and_surface_elevation_say_when_they_use_overviews() {
-        for in_place in [true, false] {
+        for (in_place, reduced) in [(true, true), (true, false), (false, true), (false, false)] {
             let (mut s, id, _file) = fixture().unwrap();
-            s.map_mut().layer_mut(id).unwrap().raster.as_mut().unwrap().in_place = in_place;
+            let layer = s.map_mut().layer_mut(id).unwrap().raster.as_mut().unwrap();
+            layer.in_place = in_place;
+            std::sync::Arc::make_mut(layer.data.as_mut().unwrap()).overview = reduced.then_some((4, 4));
             s.run("layer.template", &json!({"template":"polygons","name":"zone"})).unwrap();
             s.run("edit.addFeature", &json!({"layer":"zone","geometry":{"type":"Polygon","coordinates":[[[10.,46.],[10.04,46.],[10.04,45.96],[10.,45.96],[10.,46.]]]}})).unwrap();
             let mark = s.notice_mark();
             s.run("raster.spectral", &json!({"layer":id,"zone":"zone"})).unwrap();
             let notices: Vec<_> = s.notices_since(mark).iter().filter(|n| n.text.contains("overview's values")).collect();
-            assert_eq!(notices.len(), usize::from(in_place));
+            assert_eq!(notices.len(), usize::from(reduced));
             assert_eq!(
                 s.notices_since(mark).iter().filter(|n| n.loss() == Some(rustgis_data::loss::LossCode::ApproximatedOverview)).count(),
-                usize::from(in_place)
+                usize::from(reduced)
             );
-            if in_place {
+            if reduced {
                 assert!(notices[0].text.contains("image: 1 spectral zone read"));
             }
             s.run("layer.template", &json!({"template":"points","name":"points"})).unwrap();
@@ -364,12 +369,12 @@ mod tests {
             let mark = s.notice_mark();
             s.run("edit.addFeature", &json!({"layer":"points","geometry":{"type":"Point","coordinates":[10.005,45.995]}})).unwrap();
             let notices: Vec<_> = s.notices_since(mark).iter().filter(|n| n.text.contains("overview's values")).collect();
-            assert_eq!(notices.len(), usize::from(in_place));
+            assert_eq!(notices.len(), usize::from(reduced));
             assert_eq!(
                 s.notices_since(mark).iter().filter(|n| n.loss() == Some(rustgis_data::loss::LossCode::ApproximatedOverview)).count(),
-                usize::from(in_place)
+                usize::from(reduced)
             );
-            if in_place {
+            if reduced {
                 assert!(notices[0].text.contains("image: surface elevation for 1 added features"));
             }
             let points = s.map().layer_by_name("points").unwrap();
