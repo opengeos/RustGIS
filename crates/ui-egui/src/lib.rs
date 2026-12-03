@@ -10480,10 +10480,10 @@ mod record_tests {
             output.textures_delta.clear();
         };
         frame(&mut app);
-        assert!(bridge.pending().is_some(), "replacing the project needs approval");
+        let (approval, _) = bridge.pending().expect("replacing the project needs approval");
         assert_eq!(app.session.opened, opened);
         assert_eq!(app.ui.table_reads.len(), 1);
-        bridge.decide(true);
+        bridge.decide(approval, true);
         frame(&mut app);
         assert_ne!(app.session.opened, opened);
         assert!(app.ui.table_reads.is_empty());

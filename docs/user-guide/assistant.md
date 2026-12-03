@@ -104,7 +104,8 @@ open. On the desktop, if settings opened, click the **Assistant settings** gear 
 the pane to close them. Then click **Connect my agent** under the model name. The view
 has the switch that lets agents in (off until you tick it), the commands to copy, a
 connection test, and who is connected. **Connected agent access** uses the same Ask, Project
-folder and Full access levels as the built-in assistant, and remembers your choice. The app
+folder and Full access levels as the built-in assistant. It remembers Ask or Project folder;
+Full access lasts until RustGIS closes or you turn agents off. The app
 shows approvals for connected agents and file bridge scripts in a separate window. See
 [Managing the open desktop app](../mcp.md#managing-the-open-desktop-app).
 

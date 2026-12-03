@@ -245,7 +245,7 @@ fn harness() -> Harness<'static> {
             app.ui(ui);
             if let Some(review) = ctx.data(|d| d.get_temp::<rustgis_engine::policy::Review>(Id::unique("connected_agent_approval_fixture")))
             {
-                crate::connectui::show_approval(&ctx, &app.session.registry, &[review], 1, None);
+                crate::connectui::show_approval(&ctx, &app.session.registry, &[review], 1, egui::IdSalt::new(("bridge", 0)));
             }
             keep_frame(&ctx);
         },

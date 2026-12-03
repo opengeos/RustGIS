@@ -56,6 +56,8 @@ struct Inner {
     full_access: AtomicBool,
     access: Mutex<Option<AssistantAccess>>,
     approval: Mutex<Option<Approval>>,
+    /// Numbers each approval, so an answer reaches only the review it was given on.
+    approvals: std::sync::atomic::AtomicU64,
     /// The audit log's folder, if scripts are logged ([`FileBridge::set_audit_dir`]).
     audit: Mutex<Option<PathBuf>>,
     /// The layer scripts act on when they name none, once a script chose one (as an agent on the
@@ -68,6 +70,7 @@ struct Inner {
 }
 
 struct Approval {
+    id: u64,
     stamp: Stamp,
     pending: Pending,
     answer: Option<bool>,
@@ -160,6 +163,7 @@ impl FileBridge {
             full_access: AtomicBool::new(false),
             access: Mutex::new(None),
             approval: Mutex::new(None),
+            approvals: std::sync::atomic::AtomicU64::new(0),
             audit: Mutex::new(None),
             active: Mutex::new(None),
             wake: Mutex::new(None),
@@ -246,12 +250,14 @@ impl FileBridge {
         *lock(&self.inner.access) = Some(level);
     }
 
-    pub fn pending(&self) -> Option<Review> {
-        lock(&self.inner.approval).as_ref().filter(|a| a.answer.is_none()).map(|a| a.pending.review().clone())
+    /// The script waiting for an answer: its approval's number and its review.
+    pub fn pending(&self) -> Option<(u64, Review)> {
+        lock(&self.inner.approval).as_ref().filter(|a| a.answer.is_none()).map(|a| (a.id, a.pending.review().clone()))
     }
 
-    pub fn decide(&self, allow: bool) {
-        if let Some(approval) = lock(&self.inner.approval).as_mut() {
+    /// Answers approval `id`; an answer given on a review since replaced by another is dropped.
+    pub fn decide(&self, id: u64, allow: bool) {
+        if let Some(approval) = lock(&self.inner.approval).as_mut().filter(|a| a.id == id) {
             approval.answer.get_or_insert(allow);
         }
     }
@@ -353,7 +359,8 @@ impl FileBridge {
                             && let rustgis_engine::policy::Outcome::NeedsApproval(pending) =
                                 s.review(&scope, &Call::script(&script).with_request(&request))
                         {
-                            *lock(&self.inner.approval) = Some(Approval { stamp, pending, answer: None });
+                            let id = self.inner.approvals.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+                            *lock(&self.inner.approval) = Some(Approval { id, stamp, pending, answer: None });
                             s.actor = None;
                             s.active_layer = users;
                             return None;
@@ -593,17 +600,21 @@ mod tests {
         b.set_access(AssistantAccess::Ask);
         publish_script(&b, &text);
         assert!(b.poll(&mut s).is_none());
-        assert!(b.pending().is_some());
+        let (id, _) = b.pending().unwrap();
         assert!(!output.exists());
-        b.decide(true);
+        b.decide(id + 1, true);
+        assert!(b.poll(&mut s).is_none(), "an answer on another review is dropped");
+        assert!(!output.exists());
+        b.decide(id, true);
         assert!(b.poll(&mut s).unwrap().success);
         assert!(output.is_file());
 
         b.set_access(AssistantAccess::Full);
         publish_script(&b, r#"sql.query {"sql":"SELECT 1"}"#);
         assert!(b.poll(&mut s).is_none());
-        assert!(b.pending().unwrap().steps.iter().any(|step| step.contains("SELECT 1")));
-        b.decide(false);
+        let (id, review) = b.pending().unwrap();
+        assert!(review.steps.iter().any(|step| step.contains("SELECT 1")));
+        b.decide(id, false);
         assert!(b.poll(&mut s).unwrap().error.unwrap().contains("declined"));
     }
 

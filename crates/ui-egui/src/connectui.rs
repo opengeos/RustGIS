@@ -195,6 +195,9 @@ pub(crate) fn stopped(app: &mut RustGisApp) {
     app.connect.on = Some(false);
     app.connect.error = None;
     app.connect.test = None;
+    // Full access ends with the agents it was given to: turned on again, they start at the
+    // remembered level.
+    app.connect.access = None;
     if let Some(bridge) = app.file_bridge.take() {
         bridge.stop();
     }
@@ -406,16 +409,17 @@ pub(crate) fn approval_window(app: &RustGisApp, ctx: &egui::Context) {
     let bridge = app.file_bridge.as_ref().and_then(|bridge| bridge.pending());
     let waiting = pending.len() + usize::from(bridge.is_some());
     if let Some(p) = pending.first() {
-        if let Some(allow) = show_approval(ctx, &app.session.registry, &p.reviews, waiting, Some(p.id))
+        if let Some(allow) = show_approval(ctx, &app.session.registry, &p.reviews, waiting, egui::IdSalt::new(("relay", p.id)))
             && let Some(relay) = &app.relay
         {
             relay.decide_connected(p.id, allow);
         }
-    } else if let Some(review) = bridge
-        && let Some(allow) = show_approval(ctx, &app.session.registry, &[review], waiting, None)
+    } else if let Some((id, review)) = bridge
+        // Keyed by the approval, so a press begun on one review can't land on its replacement.
+        && let Some(allow) = show_approval(ctx, &app.session.registry, &[review], waiting, egui::IdSalt::new(("bridge", id)))
         && let Some(bridge) = &app.file_bridge
     {
-        bridge.decide(allow);
+        bridge.decide(id, allow);
         ctx.request_repaint();
     }
 }
@@ -425,13 +429,13 @@ pub(crate) fn show_approval(
     registry: &rustgis_engine::Registry,
     reviews: &[rustgis_engine::policy::Review],
     waiting: usize,
-    request: Option<u64>,
+    key: egui::IdSalt,
 ) -> Option<bool> {
     egui::Window::new(tl!("Connected agent approval"))
         .id(egui::Id::unique("connected_agent_approval"))
         .collapsible(false)
         .default_width(420.0)
-        .show(ctx, |ui| ui.push_id(request, |ui| crate::approvalcard::agent_request(ui, registry, reviews, waiting)).inner)
+        .show(ctx, |ui| ui.push_id(key, |ui| crate::approvalcard::agent_request(ui, registry, reviews, waiting)).inner)
         .and_then(|window| window.inner.flatten())
 }
 
@@ -811,6 +815,15 @@ mod tests {
         assert_eq!(access(&app), AssistantAccess::Ask);
         app.services.load_pref = Some(Box::new(|key: &str| (key == ACCESS_PREF).then(|| "full".into())));
         assert_eq!(access(&app), AssistantAccess::Ask, "a launch never restores full access");
+    }
+
+    #[test]
+    fn turning_agents_off_ends_full_access() {
+        let mut app = RustGisApp::with_sample();
+        app.services.load_pref = Some(Box::new(|key: &str| (key == ACCESS_PREF).then(|| "project".into())));
+        app.connect.access = Some(AssistantAccess::Full);
+        stopped(&mut app);
+        assert_eq!(access(&app), AssistantAccess::ProjectFolder);
     }
 
     #[test]
