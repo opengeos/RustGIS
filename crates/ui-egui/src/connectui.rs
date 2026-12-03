@@ -524,29 +524,54 @@ fn ping(program: &Path, args: &[String], wait: Duration) -> Result<(), String> {
     if let Some(mut input) = child.stdin.take() {
         let _ = writeln!(input, "{PING}");
     }
+    // Both outputs are read while it runs: a program that filled a pipe nobody read would wait on
+    // it until the time ran out, and the test would report that instead of what it said.
+    let stdout = drain(child.stdout.take()).map_err(failed)?;
+    let stderr = drain(child.stderr.take()).map_err(failed)?;
     let end = web_time::Instant::now() + wait;
-    while child.try_wait().map_err(failed)?.is_none() {
+    let status = loop {
+        if let Some(status) = child.try_wait().map_err(failed)? {
+            break status;
+        }
         if web_time::Instant::now() >= end {
             let _ = child.kill();
             let _ = child.wait();
             return Err(crate::i18n::fmt("no answer after {secs} seconds", &[("secs", &wait.as_secs().to_string())]));
         }
         std::thread::sleep(Duration::from_millis(20));
-    }
-    let output = child.wait_with_output().map_err(failed)?;
-    let reply: Value =
-        String::from_utf8_lossy(&output.stdout).lines().next().and_then(|l| serde_json::from_str(l).ok()).unwrap_or(Value::Null);
+    };
+    let (stdout, stderr) = (stdout.join().unwrap_or_default(), stderr.join().unwrap_or_default());
+    let reply: Value = String::from_utf8_lossy(&stdout).lines().next().and_then(|l| serde_json::from_str(l).ok()).unwrap_or(Value::Null);
     if reply.get("id") == Some(&json!(1)) && reply.get("result").is_some() {
         return Ok(());
     }
     // The app's error reply, else the last thing the program said.
-    let errors = String::from_utf8_lossy(&output.stderr);
+    let errors = String::from_utf8_lossy(&stderr);
     let why = reply
         .pointer("/error/message")
         .and_then(Value::as_str)
         .or_else(|| errors.lines().rev().find(|l| !l.trim().is_empty()))
-        .map_or_else(|| output.status.to_string(), |why| rustgis_assistant::tools::clip(why.trim(), 300));
+        .map_or_else(|| status.to_string(), |why| rustgis_assistant::tools::clip(why.trim(), 300));
     Err(why)
+}
+
+/// Reads one of a child's outputs to its end on a thread of its own, keeping the last 64 KiB.
+fn drain(from: Option<impl std::io::Read + Send + 'static>) -> std::io::Result<std::thread::JoinHandle<Vec<u8>>> {
+    const KEEP: usize = 64 * 1024;
+    std::thread::Builder::new().name("connection test output".into()).spawn(move || {
+        let mut kept = Vec::new();
+        if let Some(mut from) = from {
+            let mut chunk = [0u8; 8192];
+            while let Ok(n) = from.read(&mut chunk) {
+                let Some(read) = chunk.get(..n).filter(|r| !r.is_empty()) else { break };
+                kept.extend_from_slice(read);
+                if kept.len() > KEEP {
+                    kept.drain(..kept.len() - KEEP);
+                }
+            }
+        }
+        kept
+    })
 }
 
 /// The arguments of `rustgis-cli` that attach an agent to the relay on `port`.
