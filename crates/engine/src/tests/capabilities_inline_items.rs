@@ -68,8 +68,9 @@ fn group_file(layer: &Layer) -> String {
 /// A file's text without its header, so what a step requires comes from what it holds.
 fn headless(text: &str) -> String {
     let mut file: Value = serde_json::from_str(text).unwrap();
-    // A group file is told apart by its `requires`.
-    if file.get("groups").is_some() && file.get("layers").is_some() && file.get("maps").is_none() && file.get("name").is_none() {
+    // A group file is told apart by requiring `layer-group`, so that name stays.
+    let group = file["requires"].as_array().is_some_and(|r| r.iter().any(|n| n == "layer-group"));
+    if group && file.get("groups").is_some() && file.get("name").is_none() {
         file["requires"] = json!(["layer-group"]);
     } else if let Some(o) = file.as_object_mut() {
         o.remove("requires");

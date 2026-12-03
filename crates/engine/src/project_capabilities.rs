@@ -353,8 +353,10 @@ fn commands_capabilities(commands: impl Iterator<Item = (String, Value)>, depth:
 /// lines, a model's graph) as `|id, params| { collect_opened_project(..); false }`, so that the
 /// walk visits every command. It has no Cancel check: a walk parses at most [`OPENED_BYTES`] of
 /// opened texts (about a quarter of a second at the limit for a project's structure), on each save
-/// that calls it. A notebook full of command lines costs more, as every check is asked of every
-/// line: 19 MB of them took 1.5 s in an unoptimized build (a project holding the same cells, 10 s).
+/// that calls it. A map or style file's text is tried as each kind its command takes before it is
+/// read as a project, up to a third longer than a project's. A notebook full of command lines
+/// costs more, as every check is asked of every line: 19 MB of them took 1.5 s in an unoptimized
+/// build (a project holding the same cells, 10 s).
 fn collect_opened_project(found: &RefCell<Vec<&'static str>>, reads: &OpenedReads, depth: usize, id: &str, params: &Value) {
     // What the step opens, as the command reads it: `project.openText` its `text` only, whatever
     // else the step holds; the others their `data` before their `text`.
