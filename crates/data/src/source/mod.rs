@@ -862,8 +862,9 @@ fn table_work(url: &str, fields: Option<Vec<String>>) -> (std::sync::Arc<remote:
     (
         file,
         std::sync::Arc::new(move || {
-            // Run on a fetch thread no command's catch reaches: a bug must not leave its read waiting
-            // forever, so it ends the read with the bug's message.
+            // Caught wherever a round runs (the read's thread, a fetch's, or the page in the browser's
+            // first round): a bug must not leave its read waiting forever, so it ends the read with
+            // the bug's message.
             std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| parquet::read_table_now(&f, &name, fields.as_deref())))
                 .unwrap_or_else(|payload| Err(crate::DataError::Format(crate::incident::bug("Reading the table", payload.as_ref()))))
         }),
