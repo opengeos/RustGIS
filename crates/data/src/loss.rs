@@ -143,11 +143,23 @@ loss_codes! {
         "A feature's geometry could not be read or written. The feature was kept without its place, or the place was left out.",
         "Correct the geometry in the source; when the notice names a coordinate system, give the one its coordinates are in."
     ),
+    DroppedMask => (
+        "dropped.mask",
+        Dropped,
+        "A layer's mask was cleared because the destination map has no compatible mask layer by that name.",
+        "Copy or add the mask layer with the layer it masks."
+    ),
     DroppedOverLimit => (
         "dropped.over-limit",
         Dropped,
-        "RustGIS read only part of the data because it is past a size limit.",
-        "Read less at once, such as by filtering or clipping the source first, or keep fewer fields (columns) in it."
+        "RustGIS included only part of the data because it is past a size limit.",
+        "Use less data at once, such as by filtering or clipping the source first, or keep fewer fields (columns) in it."
+    ),
+    DroppedGlyph => (
+        "dropped.glyph",
+        Dropped,
+        "Text characters were left out of a drawing because the fonts available to RustGIS do not have glyphs for them.",
+        "Make a font that covers those characters available to RustGIS and draw or export again. For Japanese, Chinese or Korean, try Noto Sans CJK.",
     ),
     ChangedCsvGuard => (
         "changed.csv-guard",
@@ -183,7 +195,7 @@ loss_codes! {
         "changed.encoding",
         Changed,
         "Text could not be represented in its source or destination encoding, so replacement characters or equivalent ASCII text were used.",
-        "Give the source's encoding in a form RustGIS reads: a .cpg beside a Shapefile or dBASE file, a DXF saved as UTF-8 or with its $DWGCODEPAGE, or a service that sends UTF-8. TIFF copyright tags hold ASCII only; keep the original credits with the exported file."
+        "For a Shapefile or dBASE table, set the encoding Add Data parameter or provide a matching .cpg file. Save a DXF as UTF-8 or with its $DWGCODEPAGE, or use a service that sends UTF-8. TIFF copyright tags hold ASCII only. Keep the original credits with the exported file."
     ),
     ChangedRounded => (
         "changed.rounded",
@@ -215,6 +227,12 @@ loss_codes! {
         "An in-place raster's overview values were used instead of full-resolution samples.",
         "Load the whole raster before reading spectral zones or assigning surface elevations when full-resolution values matter."
     ),
+    ApproximatedResolution => (
+        "approximated.resolution",
+        Approximated,
+        "A page was drawn at a lower resolution than asked, because a page holds at most 12,000 pixels a side and 60 million pixels in all (25 million in the browser).",
+        "Export a smaller page to keep the resolution asked. When the notice gives 36 dpi or more, you can also ask for that dpi; a lower request is raised to 36 dpi, so the notice comes back."
+    ),
     AssumedNullMarker => (
         "assumed.null-marker",
         Assumed,
@@ -231,7 +249,7 @@ loss_codes! {
         "assumed.encoding",
         Assumed,
         "The file does not name its text encoding, or names one RustGIS does not read, so RustGIS assumed one (UTF-8, or Latin-1 for a DXF).",
-        "Give the file's encoding in a form RustGIS reads: a .cpg beside a Shapefile or dBASE file naming UTF-8 or its Windows code page, or a DXF saved as UTF-8."
+        "For a Shapefile or dBASE table, set the encoding Add Data parameter or provide a matching .cpg file. Save a DXF as UTF-8."
     ),
 }
 

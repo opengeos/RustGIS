@@ -473,11 +473,8 @@ pub fn not_utf8_note(fields: &[crate::Field], counts: &[usize], encoding: &str) 
         return None;
     }
     // A GeoPackage's text is UTF-8 by its standard: no file chooses another.
-    let (encoding, cause) = if encoding == GEOPACKAGE_TEXT {
-        ("UTF-8", "a GeoPackage holds its text in UTF-8".to_string())
-    } else {
-        (encoding, crate::dbf::cause(encoding))
-    };
+    let (encoding, cause) =
+        if encoding == GEOPACKAGE_TEXT { ("UTF-8", "a GeoPackage holds its text in UTF-8") } else { (encoding, crate::dbf::ENCODING_HINT) };
     let what = if total == 1 {
         format!("1 text value isn't valid {encoding} and was")
     } else {
@@ -853,13 +850,40 @@ pub fn open_url_blocking(url: &str) -> Result<Box<dyn FeatureSource>> {
     remote::drive_blocking(file, std::sync::Arc::new(move || open_file_now(f.clone())))
 }
 
-/// A Parquet table by its web address, read by range with only the columns `fields` names, waiting
-/// for it ([`parquet::read_table_now`], #3539): `None` for a file with a geometry column.
-#[cfg(not(target_arch = "wasm32"))]
-pub fn read_table_url_blocking(url: &str, fields: Option<Vec<String>>) -> Result<Option<(Dataset, ReadReport)>> {
+/// What reads a Parquet table by its web address, by range with only the columns `fields` names
+/// ([`parquet::read_table_now`], #3539), and the file it reads.
+type TableWork = std::sync::Arc<dyn Fn() -> Result<Option<(Dataset, ReadReport)>> + Send + Sync>;
+fn table_work(url: &str, fields: Option<Vec<String>>) -> (std::sync::Arc<remote::Remote>, TableWork) {
     let file = remote::file(url);
     let (f, name) = (file.clone(), url_name(file.url()));
-    remote::drive_blocking(file, std::sync::Arc::new(move || parquet::read_table_now(&f, &name, fields.as_deref())))
+    (
+        file,
+        std::sync::Arc::new(move || {
+            // Caught on the desktop wherever a round runs (the read's thread, or a fetch's): a bug must
+            // not leave its read waiting forever, so it ends the read with the bug's message. A round
+            // that asked for parts before it panicked has those fetched first, and a later round
+            // ends the read. The browser's build aborts on a panic, so nothing is caught there.
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| parquet::read_table_now(&f, &name, fields.as_deref())))
+                .unwrap_or_else(|payload| Err(crate::DataError::Format(crate::incident::bug("Reading the table", payload.as_ref()))))
+        }),
+    )
+}
+
+/// A Parquet table by its web address, read by range with only the columns `fields` names
+/// ([`parquet::read_table_now`], #3539). As [`remote::drive`] runs it, the first read (parts
+/// already fetched decoded) is on the caller's thread, and the reads after it as the fetches land.
+/// A read's decode runs to its end once started: a `remote::Still` stops only the fetches between
+/// reads. `done` gets `None` for a file with a geometry column.
+pub fn read_table_url(url: &str, fields: Option<Vec<String>>, done: Box<dyn FnOnce(Result<Option<(Dataset, ReadReport)>>) + Send>) {
+    let (file, work) = table_work(url, fields);
+    remote::drive(file, work, done);
+}
+
+/// [`read_table_url`], waiting for it: `None` for a file with a geometry column.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn read_table_url_blocking(url: &str, fields: Option<Vec<String>>) -> Result<Option<(Dataset, ReadReport)>> {
+    let (file, work) = table_work(url, fields);
+    remote::drive_blocking(file, work)
 }
 
 /// What a [`query_url`] read: the fields (the file's, then the nested columns asked for) and the

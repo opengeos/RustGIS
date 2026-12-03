@@ -2121,7 +2121,7 @@ fn say_approximations(app: &mut RustGisApp) {
     let relays = [&app.map.tilt_settle.relay, &app.map.motion_frame.relay, &app.map.tilt_drape.relay];
     for (kind, e) in rustgis_engine::render::take_approximations(&relays) {
         if app.map.tile_errors.insert(rustgis_engine::render::notice_key(&kind)) {
-            app.session.warn(e);
+            app.session.say_warning(e);
         }
     }
 }
@@ -6037,6 +6037,51 @@ mod tests {
         layer.in_place = true;
         app.session.map_mut().add_raster("pixel", layer);
         app
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn generic_desktop_identify_opens_popup_and_lands_full_resolution() {
+        let mut app = pixel_app();
+        let raster = app.session.map().layers[0].raster.as_ref().unwrap().data.as_ref().unwrap().as_ref().clone();
+        let full = rustgis_engine::data::raster::Raster::new(
+            "full",
+            1,
+            1,
+            vec![vec![19.25]],
+            raster.transform,
+            raster.crs.clone(),
+            None,
+            rustgis_engine::data::raster::ColorHint::Gray,
+            "Float32",
+        )
+        .unwrap();
+        let bytes = rustgis_engine::data::raster::cogwrite::write(&full, 0).unwrap();
+        let file = tempfile::Builder::new().suffix(".tif").tempfile().unwrap();
+        std::fs::write(file.path(), bytes).unwrap();
+        let mut layer = rustgis_engine::map::raster::RasterLayer::from_path(raster, file.path().to_str().unwrap());
+        layer.in_place = true;
+        app.session.map_mut().layers[0].raster = Some(layer);
+        app.reads_off_frame = true;
+        let answer = app.run("identify", json!({"lon":10.5,"lat":45.5})).unwrap();
+        assert_eq!(answer["pixelState"], "pending");
+        let slot = app.map.popup.as_ref().expect("generic Identify opens its popup").pixel_read.clone().unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while slot.lock().unwrap().is_none() {
+            assert!(std::time::Instant::now() < deadline, "pixel read did not finish");
+            std::thread::yield_now();
+        }
+        let mut h = egui_kittest::Harness::builder().with_size(vec2(1000., 700.)).build_ui_state(
+            |ui, app: &mut RustGisApp| {
+                app.logic(ui.ctx());
+            },
+            app,
+        );
+        h.run_steps(2);
+        let popup = h.state().map.popup.as_ref().unwrap();
+        assert!(popup.pixel_read.is_none());
+        assert_eq!(popup.info["pixelState"], "value", "{}", popup.info);
+        assert_eq!(popup.info["attributes"]["Band 1"], "19.25");
     }
 
     #[test]

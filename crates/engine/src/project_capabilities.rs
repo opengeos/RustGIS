@@ -63,6 +63,9 @@ impl Project {
         if !required.contains(&super::NATIVE_COORDINATES) && self.tables.iter().any(|t| held_natively(&t.dataset)) {
             required.push(super::NATIVE_COORDINATES);
         }
+        if !required.contains(&super::DBF_ENCODING) && self.tables.iter().any(|t| t.dataset.dbf_encoding.is_some()) {
+            required.push(super::DBF_ENCODING);
+        }
         if self.coordinate_system.is_some() || self.crs_from_first_layer {
             required.push(super::PROJECT_CRS);
         }
@@ -464,6 +467,7 @@ const COMMAND_CAPABILITIES: &[(&str, CommandCheck)] = &[
     ("layout-north-arrow-font", command_uses_north_arrow_font),
     ("layout-scale-bar-font", command_uses_scale_bar_font),
     ("layout-scale-bar-halo", command_uses_scale_bar_halo),
+    ("layout-north-arrow-halo", command_uses_north_arrow_halo),
     ("blank-paper", command_uses_blank_paper),
     ("layout-frame-border", command_uses_frame_border),
     ("layout-section", command_uses_section),
@@ -474,6 +478,7 @@ const COMMAND_CAPABILITIES: &[(&str, CommandCheck)] = &[
     ("layout-legend-counts", command_uses_legend_counts),
     ("layout-legend-subtitle", command_uses_legend_subtitle),
     ("layout-legend-patch-size", command_uses_legend_patch_size),
+    ("layout-legend-font", command_uses_legend_font),
     ("layout-legend-nested-sizes", command_uses_legend_nested_sizes),
     ("layout-extent-indicators", command_uses_extent_indicators),
     ("layout-extent-numbers", command_numbers_extents),
@@ -481,6 +486,7 @@ const COMMAND_CAPABILITIES: &[(&str, CommandCheck)] = &[
     ("layout-legend-column-breaks", command_uses_legend_column_breaks),
     ("layout-legend-one-row", command_uses_legend_one_row),
     ("layout-picture-source", command_uses_picture_source),
+    (super::DBF_ENCODING, command_uses_dbf_encoding),
     ("layout-scale-bar-details", command_uses_scale_bar_details),
     ("dggs-system", command_uses_dggs_system),
     ("label-weight", command_weighs_labels),
@@ -489,6 +495,7 @@ const COMMAND_CAPABILITIES: &[(&str, CommandCheck)] = &[
     ("label-duplicates", command_removes_duplicate_labels),
     ("layer-raster-mask", command_masks_by_raster),
     ("tile-resampling", command_resamples_tiles),
+    ("tile-style-file", command_adds_style_file),
     ("layout-page-color", command_colours_the_page),
     ("layout-text-statistics", command_uses_text_statistics),
     ("layout-publication-parts", command_sets_publication_parts),
@@ -640,6 +647,18 @@ fn command_removes_duplicate_labels(id: &str, params: &Value) -> bool {
     match id {
         "labels.placement" => params.get("removeDuplicates").and_then(crate::cmd::labels::number).is_some(),
         "script.run" => params.get("script").and_then(Value::as_str).is_some_and(|s| script_uses(s, command_removes_duplicate_labels)),
+        _ => false,
+    }
+}
+
+/// An older reader cannot keep a local style added directly. Inline imports use the shared
+/// bounded walk in [`collect_opened_project`], without restarting it here.
+fn command_adds_style_file(id: &str, params: &Value) -> bool {
+    match id {
+        "map.addTiles" => params.get("url").and_then(Value::as_str).map(str::trim).is_some_and(|url| {
+            rustgis_map::tiles::is_local_style(url) && crate::cmd::tiles::add_kind(params, url) == Ok(rustgis_map::tiles::TileKind::Style)
+        }),
+        "script.run" => params.get("script").and_then(Value::as_str).is_some_and(|s| script_uses(s, command_adds_style_file)),
         _ => false,
     }
 }
@@ -1549,6 +1568,21 @@ fn command_uses_scale_bar_font(id: &str, params: &Value) -> bool {
     }
 }
 
+fn legends_with_font(e: &rustgis_map::layout::Element) -> bool {
+    e.kind.legend_uses_font()
+}
+
+/// A layout command that gives a legend a font (#3639), read as
+/// [`command_uses_north_arrow_font`] reads a north arrow's.
+fn command_uses_legend_font(id: &str, params: &Value) -> bool {
+    match id {
+        "layout.addElement" => adds_with_font(params, "legend"),
+        "layout.import" | "report.existingTemplate" => imported_layout_uses(id, params, &["\"font"], legends_with_font),
+        "script.run" => params.get("script").and_then(Value::as_str).is_some_and(|s| script_uses(s, command_uses_legend_font)),
+        _ => false,
+    }
+}
+
 fn scale_bars_with_halo(e: &rustgis_map::layout::Element) -> bool {
     e.kind.scale_bar_uses_halo()
 }
@@ -1557,14 +1591,32 @@ fn scale_bars_with_halo(e: &rustgis_map::layout::Element) -> bool {
 /// [`command_uses_north_arrow_font`] reads a north arrow's font.
 fn command_uses_scale_bar_halo(id: &str, params: &Value) -> bool {
     match id {
-        "layout.addElement" => {
-            params.get("kind").and_then(Value::as_str).is_some_and(|k| k.trim().eq_ignore_ascii_case("scaleBar"))
-                && params.get("halo").and_then(Value::as_bool) == Some(true)
-        }
+        "layout.addElement" => adds_with_halo(params, "scaleBar"),
         "layout.import" | "report.existingTemplate" => imported_layout_uses(id, params, &["\"halo"], scale_bars_with_halo),
         "script.run" => params.get("script").and_then(Value::as_str).is_some_and(|s| script_uses(s, command_uses_scale_bar_halo)),
         _ => false,
     }
+}
+
+fn north_arrows_with_halo(e: &rustgis_map::layout::Element) -> bool {
+    e.kind.north_arrow_uses_halo()
+}
+
+/// A layout command that turns a north arrow's halo on (#3645), read as
+/// [`command_uses_north_arrow_font`] reads its font.
+fn command_uses_north_arrow_halo(id: &str, params: &Value) -> bool {
+    match id {
+        "layout.addElement" => adds_with_halo(params, "northArrow"),
+        "layout.import" | "report.existingTemplate" => imported_layout_uses(id, params, &["\"halo"], north_arrows_with_halo),
+        "script.run" => params.get("script").and_then(Value::as_str).is_some_and(|s| script_uses(s, command_uses_north_arrow_halo)),
+        _ => false,
+    }
+}
+
+/// Whether a `layout.addElement` of a `kind` element turns its halo on.
+fn adds_with_halo(params: &Value, kind: &str) -> bool {
+    params.get("kind").and_then(Value::as_str).is_some_and(|k| k.trim().eq_ignore_ascii_case(kind))
+        && params.get("halo").and_then(Value::as_bool) == Some(true)
 }
 
 /// Whether a `layout.addElement` of a `kind` element gives it a family other than the sans.
@@ -1860,7 +1912,7 @@ fn label_guide(layer: &Layer) -> bool {
     layer.labels.in_order().any(|c| c.guide.is_some())
 }
 
-/// Whether a layer's points are obstacles for labels (#3526): an older reader would drop the
+/// Whether a layer's points or lines are obstacles for labels (#3526, #3613): an older reader would drop the
 /// weight, and place and save the labels as without it.
 fn label_obstacle(layer: &Layer) -> bool {
     layer.labels.obstacle_weight > 0
@@ -1900,6 +1952,10 @@ fn shares_embedded_files(map: &Map) -> bool {
     map.layers.iter().filter_map(|l| l.raster.as_ref()?.embedded.as_ref()).any(|f| !seen.insert(std::sync::Arc::as_ptr(f)))
 }
 
+fn has_dbf_encoding(layer: &Layer) -> bool {
+    layer.dataset.dbf_encoding.is_some() || layer.source.as_ref().is_some_and(|s| s.dbf_encoding.is_some())
+}
+
 /// The capabilities a layer needs, in [`map_capabilities`]'s order.
 fn layer_capabilities(layer: &Layer) -> Vec<&'static str> {
     [
@@ -1923,6 +1979,7 @@ fn layer_capabilities(layer: &Layer) -> Vec<&'static str> {
         (label_clearance(layer), "label-clearance"),
         (removes_duplicate_labels(layer), "label-duplicates"),
         (held_natively(&layer.dataset), super::NATIVE_COORDINATES),
+        (has_dbf_encoding(layer), super::DBF_ENCODING),
     ]
     .into_iter()
     .filter_map(|(used, name)| used.then_some(name))
@@ -1951,9 +2008,12 @@ fn map_capabilities<'a>(maps: impl IntoIterator<Item = &'a Map>) -> Vec<&'static
     let (mut offline_area_id, mut paper, mut native, mut guided, mut weighed, mut cleared, mut deduped) =
         (false, false, false, false, false, false, false);
     let mut obstructing = false;
+    let mut dbf_encoding = false;
     let (mut crisp, mut bed, mut walls_top, mut soft, mut aerial, mut terrain_type, mut flats, mut generalize) =
         (false, false, false, false, false, false, false, false);
+    let mut style_file = false;
     for map in maps {
+        style_file |= map.tiles.iter().any(|t| t.kind == rustgis_map::tiles::TileKind::Style && t.local_file().is_some());
         offline_area_id |= map.offline_area_id.is_some();
         // A blank basemap's paper colour (#2532), which an older reader would draw and save white.
         paper |= map.paper.is_some();
@@ -1962,6 +2022,7 @@ fn map_capabilities<'a>(maps: impl IntoIterator<Item = &'a Map>) -> Vec<&'static
         obstructing |= map.layers.iter().any(label_obstacle);
         cleared |= map.layers.iter().any(label_clearance);
         deduped |= map.layers.iter().any(removes_duplicate_labels);
+        dbf_encoding |= map.layers.iter().any(has_dbf_encoding);
         // A tile layer drawn nearest (#2804), which an older reader would draw and save blended.
         crisp |= map.tiles.iter().any(|t| t.resampling != rustgis_map::raster::Resampling::Bilinear);
         // An older reader doesn't know the MGRS graticule (#1042 piece 8): it refuses the
@@ -2037,9 +2098,11 @@ fn map_capabilities<'a>(maps: impl IntoIterator<Item = &'a Map>) -> Vec<&'static
         (cleared, "label-clearance"),
         (deduped, "label-duplicates"),
         (crisp, "tile-resampling"),
+        (style_file, "tile-style-file"),
         (offline_area_id, "offline-map-area-id"),
         (paper, "blank-paper"),
         (native, super::NATIVE_COORDINATES),
+        (dbf_encoding, super::DBF_ENCODING),
         (mgrs, "graticule-mgrs"),
         (on_top, "graticule-on-top"),
         (grid_color, "graticule-color"),
@@ -2185,6 +2248,7 @@ fn layout_capabilities(layouts: &[rustgis_map::layout::Layout]) -> Vec<&'static 
         (elements().any(north_arrows_with_font), "layout-north-arrow-font"),
         (elements().any(scale_bars_with_font), "layout-scale-bar-font"),
         (elements().any(scale_bars_with_halo), "layout-scale-bar-halo"),
+        (elements().any(north_arrows_with_halo), "layout-north-arrow-halo"),
         (elements().any(|e| e.kind.has_custom_border()), "layout-frame-border"),
         (elements().any(|e| e.kind.has_sections()), "layout-section"),
         (elements().any(|e| e.kind.is_profile()), "layout-profile"),
@@ -2194,6 +2258,7 @@ fn layout_capabilities(layouts: &[rustgis_map::layout::Layout]) -> Vec<&'static 
         (elements().any(legend_counts_features), "layout-legend-counts"),
         (elements().any(legend_subtitle_features), "layout-legend-subtitle"),
         (elements().any(legend_patch_features), "layout-legend-patch-size"),
+        (elements().any(legends_with_font), "layout-legend-font"),
         (elements().any(legend_nested_sizes_features), "layout-legend-nested-sizes"),
         (elements().any(extent_indicators_features), "layout-extent-indicators"),
         (elements().any(extent_numbers_features), "layout-extent-numbers"),
@@ -2256,6 +2321,20 @@ fn group_file_requires(layers: &[Layer]) -> Vec<&'static str> {
         }
     }
     requires
+}
+
+fn command_uses_dbf_encoding(id: &str, params: &Value) -> bool {
+    use crate::cmd::layer::{dbf_encoding, takes_dbf_encoding, url_may_take_dbf_encoding};
+    let text = |key| params.get(key).and_then(Value::as_str);
+    match id {
+        "script.run" => return text("script").is_some_and(|s| script_uses(s, command_uses_dbf_encoding)),
+        "layer.addData" if text("path").is_some_and(takes_dbf_encoding) => {}
+        "layer.addDataBytes" if text("fileName").and_then(crate::cmd::raster::bytes_file_name).is_some_and(takes_dbf_encoding) => {}
+        "layer.addUrl" if text("url").is_some_and(url_may_take_dbf_encoding) => {}
+        "layer.addDownload" if url_may_take_dbf_encoding(text("url").unwrap_or("data")) => {}
+        _ => return false,
+    }
+    dbf_encoding(params).is_ok_and(|encoding| encoding.is_some())
 }
 
 /// Only executable export options require the capability, not fields in unrelated data.
@@ -2656,6 +2735,9 @@ mod tests {
                 let legend = s.project.layouts[0].elements.iter().find(|e| e.kind.code() == "legend").unwrap().id;
                 s.run("layout.update", &json!({"element": legend, "patchWidth": 20})).unwrap();
             }
+            "layout-legend-font" if wanted => {
+                s.run("layout.addElement", &json!({"kind": "legend", "font": "serif"})).unwrap();
+            }
             "layout-north-arrow-font" if wanted => {
                 s.run("layout.addElement", &json!({"kind": "northArrow", "font": "serif"})).unwrap();
             }
@@ -2664,6 +2746,9 @@ mod tests {
             }
             "layout-scale-bar-halo" if wanted => {
                 s.run("layout.addElement", &json!({"kind": "scaleBar", "halo": true})).unwrap();
+            }
+            "layout-north-arrow-halo" if wanted => {
+                s.run("layout.addElement", &json!({"kind": "northArrow", "halo": true})).unwrap();
             }
             "label-obstacles" if wanted => {
                 let points = rustgis_data::Dataset::new("pts", rustgis_data::GeometryType::Point, Vec::new());
@@ -2683,10 +2768,12 @@ mod tests {
             "label-obstacles",
             "shaded-relief-generalize",
             "layout-legend-patch-size",
+            "layout-legend-font",
             "layout-extent-numbers",
             "layout-north-arrow-font",
             "layout-scale-bar-font",
             "layout-scale-bar-halo",
+            "layout-north-arrow-halo",
         ];
         let mut listeners = Vec::new();
         for capability in checks {
@@ -2763,6 +2850,71 @@ mod tests {
 
     fn json_bytes(bytes: &[u8]) -> Value {
         serde_json::from_slice(bytes).unwrap()
+    }
+
+    /// A local style needs a capable reader; a web style remains readable by older versions.
+    #[test]
+    fn local_style_fixture_requires_a_reader_that_keeps_its_layer() {
+        let fixture = Project::from_json(include_str!("../../../schema/fixtures/tile_style_file.rgis")).unwrap();
+        let saved = serde_json::to_value(&fixture).unwrap();
+        assert_eq!(saved["requires"], json!(["tile-style-file"]));
+        let reopened = Project::from_json(&saved.to_string()).unwrap();
+        assert_eq!(reopened.maps[0].tiles[0].url, "/data/maps/style.json");
+        let mut plain = fixture;
+        plain.maps[0].tiles[0].url = "https://example.test/style.json".into();
+        assert!(serde_json::to_value(&plain).unwrap().get("requires").is_none());
+        assert!(command_adds_style_file("map.addTiles", &json!({"url": "/data/maps/style.json"})));
+        assert!(!command_adds_style_file("map.addTiles", &json!({"url": "/data/maps/archive.pmtiles"})));
+        for kind in ["Style", "maplibre"] {
+            assert!(command_adds_style_file("map.addTiles", &json!({"url": " /data/maps/style.json ", "kind": kind})));
+        }
+        let mut relative = saved;
+        relative["maps"][0]["tiles"][0]["url"] = json!("styles/topo.json");
+        let opened = Project::from_json(&relative.to_string()).unwrap();
+        assert_eq!(opened.maps[0].tiles.len(), 1);
+        assert!(opened.maps[0].tiles[0].error.as_ref().is_some_and(|e| e.contains("folder")));
+        assert_eq!(serde_json::to_value(&opened).unwrap()["maps"][0]["tiles"][0]["url"], "styles/topo.json");
+    }
+
+    /// The outer saved task protects headerless inline documents, including base64 imports and
+    /// a project whose own task opens another project. Web-only styles need no new capability.
+    #[test]
+    fn saved_inline_local_styles_require_a_reader_that_keeps_them() {
+        use base64::Engine;
+        let mut local: Value = serde_json::from_str(include_str!("../../../schema/fixtures/tile_style_file.rgis")).unwrap();
+        local.as_object_mut().unwrap().remove("requires");
+        let mut web = local.clone();
+        web["maps"][0]["tiles"][0]["url"] = json!("https://example.test/style.json");
+        let needs = |id: &str, params: Value| {
+            let mut outer = serde_json::to_value(Project::default()).unwrap();
+            outer["tasks"] = json!([{"name":"Open", "steps":[{"title":"Open", "command":id, "params":params}]}]);
+            let project = Project::from_json(&outer.to_string()).unwrap();
+            serde_json::to_value(project).unwrap().get("requires").cloned().unwrap_or(json!([]))
+        };
+        for (id, local, web) in [
+            ("project.openText", local.to_string(), web.to_string()),
+            ("map.import", local["maps"][0].to_string(), web["maps"][0].to_string()),
+            ("map.import", local.to_string(), web.to_string()),
+            ("project.fromTemplate", local.to_string(), web.to_string()),
+        ] {
+            assert_eq!(needs(id, json!({"text":local})), json!(["tile-style-file"]), "{id}");
+            assert_eq!(needs(id, json!({"text":web})), json!([]), "{id}");
+            let (local_data, web_data) =
+                (base64::engine::general_purpose::STANDARD.encode(&local), base64::engine::general_purpose::STANDARD.encode(&web));
+            let text_wins = id == "project.openText";
+            assert_eq!(needs(id, json!({"text":local,"data":web_data})), if text_wins { json!(["tile-style-file"]) } else { json!([]) });
+            assert_eq!(needs(id, json!({"text":web,"data":local_data})), if text_wins { json!([]) } else { json!(["tile-style-file"]) });
+        }
+        let mut nested = web;
+        nested["tasks"] =
+            json!([{"name":"Inner", "steps":[{"title":"Open", "command":"project.openText", "params":{"text":local.to_string()}}]}]);
+        assert_eq!(needs("project.openText", json!({"text":nested.to_string()})), json!(["tile-style-file"]));
+        // The shared file walk checks the whole project before map import selects its maps.
+        assert_eq!(needs("map.import", json!({"text":nested.to_string()})), json!(["tile-style-file"]));
+        assert_eq!(
+            needs("script.run", json!({"script":format!("project.openText {}", json!({"text":local.to_string()}))})),
+            json!(["tile-style-file"])
+        );
     }
 
     /// A tile layer drawn nearest (#2804) reads back as it was and saving names `tile-resampling`;
@@ -3011,6 +3163,25 @@ mod tests {
         }
     }
 
+    #[test]
+    fn dbf_encoding_capability_follows_saved_imports() {
+        for (command, params, needs) in [
+            ("layer.addData", json!({"path": "places.geojson", "encoding": 932}), false),
+            ("layer.addData", json!({"path": "places.dbf", "encoding": true}), false),
+            ("layer.addDataBytes", json!({"fileName": "places.PNG", "encoding": 932}), false),
+            ("layer.addDataBytes", json!({"fileName": " places.ZIP ", "encoding": 932}), true),
+            ("layer.addDownload", json!({"url": "https://example.org/places.parquet", "encoding": 932}), false),
+            ("layer.addDownload", json!({"url": "https://example.org/download", "encoding": 932}), true),
+            ("layer.addUrl", json!({"url": "https://example.org/places.DBF?file=other.csv", "encoding": 932}), true),
+            ("layer.addUrl", json!({"url": "https://example.org/map.tif", "encoding": 932}), false),
+        ] {
+            let requires = needs.then(|| json!([crate::project::DBF_ENCODING]));
+            for saved in saved_requires_of_inline(command, &params) {
+                assert_eq!(saved, requires, "{command} {params}");
+            }
+        }
+    }
+
     /// A node of an inline graph is checked as a step of a saved model is, by every capability: one
     /// sample for each entry of `COMMAND_CAPABILITIES`, each requiring exactly its own name, so an
     /// entry added later without a sample fails here. The walk takes a node's id and parameters as
@@ -3071,10 +3242,12 @@ mod tests {
             (&["layout-extent-numbers"], "layout.update", json!({"element": 1, "extentNumbers": true})),
             (&["layout-legend-subtitle"], "layout.update", json!({"element": 1, "subtitle": "a"})),
             (&["layout-legend-patch-size"], "layout.update", json!({"element": 1, "patchWidth": 20})),
+            (&["layout-legend-font"], "layout.addElement", json!({"kind": "legend", "font": "serif"})),
             (&["layout-legend-order"], "layout.update", json!({"element": 1, "layerOrder": ["a"]})),
             (&["layout-legend-column-breaks"], "layout.update", json!({"element": 1, "columnBreaks": ["a"]})),
             (&["layout-legend-one-row"], "layout.update", json!({"element": 1, "oneRow": true})),
             (&["layout-picture-source"], "layout.update", json!({"element": 1, "path": "logo.png"})),
+            (&[crate::project::DBF_ENCODING], "layer.addData", json!({"path": "places.shp", "encoding": 932})),
             (&["dggs-system"], "a5Grid", json!({"system": "H3"})),
             (&["dggs-system"], "a5Aggregate", json!({"system": "S2"})),
             (&["label-weight"], "labels.placement", json!({"weight": 9})),
@@ -3083,6 +3256,7 @@ mod tests {
             (&["label-clearance"], "labels.placement", json!({"clearance": 9})),
             (&["label-duplicates"], "labels.placement", json!({"removeDuplicates": 20})),
             (&["tile-resampling"], "map.addTiles", json!({"resampling": "nearest"})),
+            (&["tile-style-file"], "map.addTiles", json!({"url": "/data/maps/style.json"})),
             (&["layout-page-color"], "layout.page", json!({"color": "#0B1B2B"})),
             (&["layout-text-statistics"], "layout.addElement", json!({"kind": "text", "text": "{count:Cities}"})),
             (&["layout-publication-parts"], "layout.publication", json!({"grid": "none"})),
@@ -3148,6 +3322,7 @@ mod tests {
             (&["layout-north-arrow-font"], "layout.addElement", json!({"kind": "northArrow", "font": "serif"})),
             (&["layout-scale-bar-font"], "layout.addElement", json!({"kind": "scaleBar", "font": "serif"})),
             (&["layout-scale-bar-halo"], "layout.addElement", json!({"kind": "scaleBar", "halo": true})),
+            (&["layout-north-arrow-halo"], "layout.addElement", json!({"kind": "northArrow", "halo": true})),
         ];
         let mut covered = std::collections::BTreeSet::new();
         for (capability, id, params) in samples {
@@ -3444,6 +3619,8 @@ mod tests {
             "layout-north-arrow-font",
             "layout-scale-bar-font",
             "layout-scale-bar-halo",
+            "layout-legend-font",
+            "layout-north-arrow-halo",
             "layout-frame-border",
             "layout-text-size",
             "layout-scale-bar-details",
@@ -4738,6 +4915,35 @@ mod tests {
             document["tasks"] = json!([{"name": "Task", "steps": [{"title": "Bar", "command": id, "params": params}]}]);
             let kept = serde_json::to_value(Project::from_json(&document.to_string()).unwrap()).unwrap();
             let has = kept["requires"].as_array().is_some_and(|r| r.contains(&json!("layout-scale-bar-halo")));
+            assert_eq!(has, required, "{id} {params}");
+        }
+    }
+
+    /// A north arrow's halo (#3645) requires `layout-north-arrow-halo` only while it is on.
+    #[test]
+    fn north_arrow_halo_capability_follows_saved_layouts() {
+        use rustgis_map::layout::ElementKind;
+        let fixture = Project::from_json(include_str!("../../../schema/fixtures/layout_north_arrow_halo.rgis")).unwrap();
+        let saved = serde_json::to_value(&fixture).unwrap();
+        assert_eq!(saved["requires"], json!(["layout-north-arrow-halo"]));
+        let mut off = fixture;
+        for e in &mut off.layouts[0].elements {
+            if let ElementKind::NorthArrow { halo, .. } = &mut e.kind {
+                halo.on = false;
+            }
+        }
+        assert!(serde_json::to_value(&off).unwrap().get("requires").is_none());
+        let mut headerless = saved;
+        headerless.as_object_mut().unwrap().remove("requires");
+        for (id, params, required) in [
+            ("project.openText", json!({"text": headerless.to_string()}), true),
+            ("project.openText", json!({"text": serde_json::to_value(&off).unwrap().to_string()}), false),
+            ("layout.import", json!({"text": headerless["layouts"][0].to_string()}), true),
+        ] {
+            let mut document = serde_json::to_value(&off).unwrap();
+            document["tasks"] = json!([{"name": "Task", "steps": [{"title": "Arrow", "command": id, "params": params}]}]);
+            let kept = serde_json::to_value(Project::from_json(&document.to_string()).unwrap()).unwrap();
+            let has = kept["requires"].as_array().is_some_and(|r| r.contains(&json!("layout-north-arrow-halo")));
             assert_eq!(has, required, "{id} {params}");
         }
     }

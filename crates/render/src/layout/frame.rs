@@ -10,9 +10,11 @@ pub fn frame_map(map: &mut Map, camera: rustgis_map::Camera, w: f64, h: f64, ppp
     let mut failed_source = None;
     let view = View { width: w, height: h, pixels_per_point: ppp, camera, sky: false };
     let over = FrameOver::default();
-    let result =
-        frame_canvas(map, &view, false, (&mut false, &mut false), over, &mut failed_source, &Env::default()).map(Canvas::into_pixmap);
-    revisions.finish(map, failed_source, result, "could not draw the map frame")
+    let result = frame_canvas(map, &view, false, (&mut false, &mut false), over, &mut failed_source, &Env::default());
+    match result {
+        Ok(canvas) => revisions.finish(map, failed_source, canvas.map(Canvas::into_pixmap), "could not draw the map frame"),
+        Err(why) => revisions.finish(map, failed_source, None, &why),
+    }
 }
 
 /// What a page draws over a map frame's map, under its attribution.
@@ -31,7 +33,8 @@ pub(super) struct FrameOver<'a> {
 /// what goes `over` it drawn on it under the attribution.
 /// `pending` is set when some of its tiles, or a read of its streamed layers or rasters, were
 /// still on their way (in the browser, which doesn't wait for them); `cut` when its tile credits
-/// don't fit in it ([`finish_frame`]).
+/// don't fit in it ([`finish_frame`]). Exports refuse incomplete in-place rasters;
+/// previews retain their drawing notices and pending status.
 pub(super) fn frame_canvas(
     map: &mut Map,
     view: &View,
@@ -40,16 +43,24 @@ pub(super) fn frame_canvas(
     over: FrameOver,
     failed_source: &mut Option<u64>,
     env: &Env,
-) -> Option<Canvas> {
+) -> Result<Option<Canvas>, String> {
     // Why its layers were drawn without their cast shadows is kept for the page's caller (see
     // `crate::shadows_said`).
     let (img, shadows) = crate::frame_with_shadows_to_come(|| crate::complete(map, view, record, failed_source, env));
-    let img = img?;
+    let Some(img) = img else { return Ok(None) };
+    if !crate::NO_SHADOW_WAIT.with(std::cell::Cell::get) {
+        if let Some((_, why)) = img.partial.first() {
+            return Err(format!("{why}, so the map frame isn't written"));
+        }
+        if let Some(l) = img.pending_in_place.first().and_then(|id| map.layers.iter().find(|l| l.id == *id)) {
+            return Err(format!("{}: its tiles are still on their way: export again once the map has drawn it", l.name));
+        }
+    }
     *pending |= img.tiles_pending || img.data_pending || shadows;
     let grid = over.grid.map(|(g, comma)| (&*map, view, g, comma));
-    let (canvas, cut_here) = finish_frame(img, view.pixels_per_point, grid, over.sections, over.shape);
+    let (canvas, cut_here) = finish_frame(img, map, view.pixels_per_point, grid, over.sections, over.shape);
     *cut |= cut_here;
-    Some(canvas)
+    Ok(Some(canvas))
 }
 
 /// [`frame_map`] without waiting for tiles still on their way, for a preview drawn while the
@@ -62,7 +73,7 @@ pub fn frame_map_preview(map: &mut Map, camera: rustgis_map::Camera, w: f64, h: 
 /// Map preview during a layout pan, using the same expression context as its page.
 pub fn frame_map_preview_with(map: &mut Map, camera: rustgis_map::Camera, w: f64, h: f64, ppp: f64, env: &Env) -> Option<Pixmap> {
     let view = View { width: w, height: h, pixels_per_point: ppp, camera, sky: false };
-    crate::render_cpu(map, &view, false, false, &mut None, env).map(|img| finish_frame(img, ppp, None, &[], None).0.into_pixmap())
+    crate::render_cpu(map, &view, false, false, &mut None, env).map(|img| finish_frame(img, map, ppp, None, &[], None).0.into_pixmap())
 }
 
 /// A rendered frame map with its labels, its `grid` (drawn on `map` in `view`, with a decimal
@@ -71,6 +82,7 @@ pub fn frame_map_preview_with(map: &mut Map, camera: rustgis_map::Camera, w: f64
 /// names. Also whether the attribution doesn't fit in the frame, so that its ends are cut off.
 pub(super) fn finish_frame(
     img: crate::Rendered,
+    map: &Map,
     ppp: f64,
     grid: Option<(&Map, &View, &Grid, bool)>,
     sections: &[(&Section, SectionEnds)],
@@ -78,7 +90,7 @@ pub(super) fn finish_frame(
 ) -> (Canvas, bool) {
     let crate::Rendered { pixmap, recorded, labels, unplaced, label_layers, attribution, .. } = img;
     let mut pm = recorded.unwrap_or_else(|| Canvas::from_pixmap(pixmap));
-    crate::draw_labels(&mut pm, (&unplaced, &labels, &label_layers), ppp as f32);
+    crate::draw_labels(&mut pm, (&unplaced, &labels, &label_layers), map, ppp as f32);
     // The grid is a layer of its own (#1815).
     pm.layer(grid.is_some().then_some("Grid"));
     let mut kept_clear = grid.map(|(map, view, g, comma)| draw_grid(&mut pm, map, view, g, comma)).unwrap_or_default();

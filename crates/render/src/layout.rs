@@ -302,11 +302,37 @@ fn render_drawing_inner(
 
 /// Page pixel dimensions and the shared millimetre scale, capped to the renderer's budget.
 pub(crate) fn page_geometry(layout: &Layout, dpi: f64) -> (u32, u32, f64) {
-    let ppp = (if dpi.is_finite() { dpi } else { 96.0 } / 96.0).clamp(0.25, 8.0);
-    let k = PT_PER_MM * ppp;
+    let k = asked_scale(dpi);
     let k = k.min((MAX_PIXELS / (layout.width * layout.height).max(1.0)).sqrt());
     let (w, h) = ((layout.width * k).clamp(1.0, MAX_SIDE), (layout.height * k).clamp(1.0, MAX_SIDE));
     (w as u32, h as u32, k.min(w / layout.width).min(h / layout.height))
+}
+
+/// The pixels a millimetre `dpi` asks for, as a page is drawn at it before its budget cuts it.
+fn asked_scale(dpi: f64) -> f64 {
+    PT_PER_MM * (if dpi.is_finite() { dpi } else { 96.0 } / 96.0).clamp(0.25, 8.0)
+}
+
+/// What a page's budget ([`MAX_SIDE`], `MAX_PIXELS`) does to an export of `format` ("PNG", "PDF" or
+/// "SVG") at `dpi` (#3463): `None` when the page is drawn at the resolution asked, else the
+/// notice that it is drawn at a lower one, with that dpi. A page that can't be drawn at all is an
+/// error where it is drawn, so it has none.
+pub fn page_scale_notice(layout: &Layout, dpi: f64, format: &str) -> Option<String> {
+    let asked = asked_scale(dpi);
+    let (w, h, k) = page_geometry(layout, dpi);
+    // Not `k < asked`: the side limits give `k` back an ulp short on every ordinary page.
+    if !(k.is_finite() && k > 0.0 && k < asked * (1.0 - 1e-6)) {
+        return None;
+    }
+    let dpi_of = |k: f64| k * 96.0 / PT_PER_MM;
+    // The dpi drawn at is floored, as Capture To Clipboard says it; the one asked is rounded.
+    let (drawn, wanted) = (dpi_of(k).floor(), dpi_of(asked).round());
+    let limits = format!("a page holds at most {MAX_SIDE:.0} pixels a side and {:.0} million pixels in all", MAX_PIXELS / 1e6);
+    Some(if format == "PNG" {
+        format!("The PNG is drawn at {drawn} dpi, not the {wanted} dpi asked: {limits}, so it is {w} × {h} pixels")
+    } else {
+        format!("The {format}'s pictures and the detail of its vectors are drawn at {drawn} dpi, not the {wanted} dpi asked: {limits}")
+    })
 }
 
 /// One element on transparency, allocating only its on-page pixel bounds.
@@ -446,6 +472,7 @@ fn draw_page(
         }
     }
     for e in layout.elements.iter().filter(visible) {
+        let _glyph_element = crate::approximations::GlyphElement::new(layout, e);
         // Each element is a layer of the recording, named after it (#1815) and identified by its
         // id: the same layer on every page of a series, whatever other elements draw there.
         pm.layer_with_id(if e.name.trim().is_empty() { e.kind.code() } else { &e.name }, u64::from(e.id));
@@ -475,9 +502,22 @@ fn draw_page(
                 let over = FrameOver { grid, sections: &sections, shape: Some(shape) };
                 let mut failed_source = None;
                 let mut cut_here = false;
-                let Some(mut frame_pm) =
-                    frame_canvas(map, &view, pm.is_recording(), (&mut pending.frames, &mut cut_here), over, &mut failed_source, env)
-                else {
+                let drawn = match frame_canvas(
+                    map,
+                    &view,
+                    pm.is_recording(),
+                    (&mut pending.frames, &mut cut_here),
+                    over,
+                    &mut failed_source,
+                    env,
+                ) {
+                    Ok(drawn) => drawn,
+                    Err(why) => {
+                        *source_error = Some(why);
+                        return None;
+                    }
+                };
+                let Some(mut frame_pm) = drawn else {
                     if frame_requires_complete(map, &view) {
                         *source_error = failed_source_error(map, failed_source);
                         return None;
@@ -489,13 +529,19 @@ fn draw_page(
                 // drawn as a picture instead.
                 let too_large =
                     frame_pm.overflowed() || pm.recorded_cost().saturating_add(frame_pm.recorded_cost()) > crate::vector::max_cost();
-                if frame_pm.is_recording()
-                    && too_large
-                    && let Some(pixels) = frame_canvas(map, &view, false, (&mut pending.frames, &mut cut_here), over, &mut None, env)
-                {
-                    frame_pm = pixels;
-                    if let Some(list) = record.as_deref_mut() {
-                        list.push((e.id, e.name.clone()));
+                if frame_pm.is_recording() && too_large {
+                    match frame_canvas(map, &view, false, (&mut pending.frames, &mut cut_here), over, &mut None, env) {
+                        Ok(Some(pixels)) => {
+                            frame_pm = pixels;
+                            if let Some(list) = record.as_deref_mut() {
+                                list.push((e.id, e.name.clone()));
+                            }
+                        }
+                        Ok(None) => {}
+                        Err(why) => {
+                            *source_error = Some(why);
+                            return None;
+                        }
                     }
                 }
                 // Its tile credits' ends cut off, for an export to say ([`cut_credits`]).
@@ -593,11 +639,11 @@ fn draw_page(
                     );
                 }
             }
-            ElementKind::NorthArrow { frame: f, style, fill, outline, font, font_name } => {
+            ElementKind::NorthArrow { frame: f, style, fill, outline, font, font_name, halo } => {
                 // Turned with its frame's map.
                 let bearing = frame(*f).map_or(0.0, |fr| fr.2.bearing);
                 let face = text_style(true, false, *font, font_name.as_deref(), TextAlign::Center, 0.0).face;
-                north_arrow(&mut pm, r, *style, *fill, *outline, face, ppp, bearing)
+                north_arrow(&mut pm, r, *style, *fill, *outline, face, *halo, ppp, bearing)
             }
             ElementKind::ScaleBar { frame: f, color, fill, .. } => {
                 if let Some(&(_, mi, cam, _, _)) = frame(*f)
@@ -629,6 +675,8 @@ fn draw_page(
                 sizes,
                 patch_width,
                 patch_height,
+                font,
+                font_name,
             } => {
                 if let Some(&(_, mi, cam, ..)) = frame(*f)
                     && let Some(map) = maps.get(mi)
@@ -670,6 +718,7 @@ fn draw_page(
                         text_size: *text_size,
                         sizes: *sizes,
                         patch: Patch::new(*patch_width, *patch_height),
+                        face: legend_face(*font, font_name.as_deref()),
                     };
                     // Whether a picture was still on its way when the rows were made: the very lookup
                     // that drew the legend, not an earlier one a retry or an eviction could outdate.
@@ -1157,6 +1206,8 @@ pub(crate) fn legend_pin_pages() -> Vec<(Layout, Vec<Map>)> {
             sizes: Default::default(),
             patch_width: rustgis_map::layout::LEGEND_PATCH_WIDTH_PT,
             patch_height: rustgis_map::layout::LEGEND_PATCH_HEIGHT_PT,
+            font: Default::default(),
+            font_name: None,
         };
         f(&mut kind);
         l.add("Legend", at, kind);
@@ -1337,3 +1388,7 @@ mod tests;
 #[cfg(test)]
 #[path = "layout/extent_tests.rs"]
 mod extent_tests;
+
+#[cfg(test)]
+#[path = "layout/page_scale_tests.rs"]
+mod page_scale_tests;

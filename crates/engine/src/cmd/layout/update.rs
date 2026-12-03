@@ -39,8 +39,8 @@ fn changed_indicators(kind: &ElementKind, v: &Value) -> Result<Vec<ExtentIndicat
 /// or when `p` has none. A bad value is an error, leaving nothing changed.
 pub(in crate::cmd::layout) fn restyle(kind: &ElementKind, p: &Value) -> Result<Option<ElementKind>, String> {
     match kind {
-        ElementKind::NorthArrow { frame, style, fill, outline, font, font_name } => {
-            if ["style", "fill", "outline", "font", "fallback"].iter().all(|k| p.get(k).is_none()) {
+        ElementKind::NorthArrow { frame, style, fill, outline, font, font_name, halo } => {
+            if ["style", "fill", "outline", "font", "fallback"].iter().chain(HALO_KEYS.iter()).all(|k| p.get(k).is_none()) {
                 return Ok(None);
             }
             let style = match given_name(p, "style", "classic, compass, triangle or star")? {
@@ -49,6 +49,7 @@ pub(in crate::cmd::layout) fn restyle(kind: &ElementKind, p: &Value) -> Result<O
                 None => *style,
             };
             let (font, font_name) = text_font(p, (*font, font_name.clone()))?;
+            let halo = text_halo(p, *halo)?;
             Ok(Some(ElementKind::NorthArrow {
                 frame: *frame,
                 style,
@@ -56,6 +57,7 @@ pub(in crate::cmd::layout) fn restyle(kind: &ElementKind, p: &Value) -> Result<O
                 outline: color(p, "outline", *outline)?,
                 font,
                 font_name,
+                halo,
             }))
         }
         ElementKind::ScaleBar {
@@ -410,13 +412,18 @@ pub(in crate::cmd::layout) fn update(s: &mut Session, p: &Value) -> CmdResult {
     }
     // A colour that isn't text is refused, as `color` does when adding.
     let col = given_color(p, "color")?;
+    // A legend's font, checked before anything changes.
+    let new_legend_font = match s.project.layouts.get(li).and_then(|l| l.element(id)).map(|e| &e.kind) {
+        Some(ElementKind::Legend { font, font_name, .. }) if gives_font(p) => Some(text_font(p, (*font, font_name.clone()))?),
+        _ => None,
+    };
     // A text element's italic, alignment and spacing, checked before anything changes.
     let new_text_style = match s.project.layouts.get(li).and_then(|l| l.element(id)).map(|e| &e.kind) {
         Some(ElementKind::Text { italic, align, letter_spacing, font, font_name, .. }) => {
             Some((text_style(p, *italic, *align, *letter_spacing)?, text_font(p, (*font, font_name.clone()))?))
         }
-        // A north arrow's and a scale bar's are read with their look, by `restyle`.
-        Some(ElementKind::NorthArrow { .. } | ElementKind::ScaleBar { .. }) => None,
+        // A north arrow's and a scale bar's are read with their look, by `restyle`, a legend's below.
+        Some(ElementKind::NorthArrow { .. } | ElementKind::ScaleBar { .. } | ElementKind::Legend { .. }) => None,
         _ if gives_font(p) => return Err(ONLY_TEXT_FONT.into()),
         _ => None,
     };
@@ -434,7 +441,7 @@ pub(in crate::cmd::layout) fn update(s: &mut Session, p: &Value) -> CmdResult {
         _ if gives_text_block(p) => return Err(ONLY_TEXT_BLOCK.into()),
         _ => None,
     };
-    if !bar && HALO_KEYS.iter().any(|k| gives(p, k)) {
+    if !bar && !matches!(kind_now, Some(ElementKind::NorthArrow { .. })) && HALO_KEYS.iter().any(|k| gives(p, k)) {
         return Err(ONLY_HALO.into());
     }
     // "unitLabel": null too, since it means something on a scale bar.
@@ -455,9 +462,11 @@ pub(in crate::cmd::layout) fn update(s: &mut Session, p: &Value) -> CmdResult {
         (None, Some(ElementKind::ScaleBar { font, font_name, .. })) => Some((*font, font_name.as_deref(), (false, false))),
         _ => None,
     };
-    let font_told = asked
-        .filter(|_| gives_font(p))
-        .and_then(|(f, n, style)| font_warning(f, n, p.get("fallback").is_some_and(|v| !v.is_null()), style));
+    let fallback_given = p.get("fallback").is_some_and(|v| !v.is_null());
+    let font_told = match &new_legend_font {
+        Some((f, n)) => legend_font_warning(*f, n.as_deref(), fallback_given),
+        None => asked.filter(|_| gives_font(p)).and_then(|(f, n, style)| font_warning(f, n, fallback_given, style)),
+    };
     if p.get("radius").is_some_and(|v| !v.is_null())
         && !matches!(s.project.layouts.get(li).and_then(|l| l.element(id)).map(|e| &e.kind), Some(ElementKind::Rectangle { .. }))
     {
@@ -763,8 +772,13 @@ pub(in crate::cmd::layout) fn update(s: &mut Session, p: &Value) -> CmdResult {
             sizes,
             patch_width,
             patch_height,
+            font,
+            font_name,
             ..
         } => {
+            if let Some((family, name)) = &new_legend_font {
+                (*font, *font_name) = (*family, name.clone());
+            }
             if let Some(new) = new_sizes {
                 *sizes = new;
             }
@@ -1028,7 +1042,12 @@ pub(in crate::cmd::layout) fn update(s: &mut Session, p: &Value) -> CmdResult {
     }
     // After the scale box is refitted: a text is measured in the box it is saved with, and a text
     // or scale bar moved, whose ink can then run off the page, too.
-    if shown || TEXT_FIT_KEYS.iter().any(|k| p.get(*k).is_some_and(|v| !v.is_null())) || BAR_FIT_KEYS.iter().any(|k| p.get(*k).is_some()) {
+    // A legend's title or subtitle too: its lines may not fit the box they are wrapped to (#3129).
+    if shown
+        || TEXT_FIT_KEYS.iter().any(|k| p.get(*k).is_some_and(|v| !v.is_null()))
+        || BAR_FIT_KEYS.iter().any(|k| p.get(*k).is_some())
+        || given(&["title", "subtitle"])
+    {
         say_text_fit(s, li, id, true);
     } else if given(&["x", "y", "rotation", "valign"]) {
         // A move, a turn or a block alignment changes no line a text breaks into, but can take its
