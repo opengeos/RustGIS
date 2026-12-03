@@ -872,6 +872,13 @@
           "default": false,
           "type": "boolean"
         },
+        "dbf_encoding": {
+          "default": null,
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "features": {
           "items": {
             "$ref": "#/$defs/Feature"
@@ -1310,6 +1317,7 @@
           "layout-legend-column-breaks",
           "layout-legend-one-row",
           "layout-picture-source",
+          "dbf-encoding",
           "layout-scale-bar-details",
           "label-guide",
           "label-weight",
@@ -1461,6 +1469,7 @@
     "layout-legend-column-breaks",
     "layout-legend-one-row",
     "layout-picture-source",
+    "dbf-encoding",
     "layout-scale-bar-details",
     "label-guide",
     "label-weight",

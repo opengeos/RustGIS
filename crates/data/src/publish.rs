@@ -261,7 +261,10 @@ pub fn shapefile(ds: &Dataset, path: &Path, synced: &Synced) -> Result<Published
     let mut encoding_notes = crate::loss::Notes::new();
     let ldid = original.dbf.get(29).copied().unwrap_or(0);
     let style = DbfStyle {
-        encoding: crate::dbf::encoding(original.cpg.as_ref().map(|(_, b)| b.as_slice()), ldid, &mut encoding_notes),
+        encoding: match ds.dbf_encoding.as_deref() {
+            Some(label) => crate::dbf::DbfEncoding::parse(label)?,
+            None => crate::dbf::encoding(original.cpg.as_ref().map(|(_, b)| b.as_slice()), ldid, &mut encoding_notes),
+        },
         ldid,
         columns: table.columns.clone(),
     };
@@ -273,12 +276,12 @@ pub fn shapefile(ds: &Dataset, path: &Path, synced: &Synced) -> Result<Published
 
     // 1. It reads as the layer was read: in the layer's system, and in the file's own
     // coordinates (the system taken for longitude/latitude, which converts nothing).
-    let (as_read, _) = crate::io::read_shapefile_parts(original.parts(), &name, ds.crs)?;
+    let (as_read, _) = crate::io::read_shapefile_parts_with_encoding(original.parts(), &name, ds.crs, ds.dbf_encoding.as_deref())?;
     if synced.digest_of(&as_read)? != synced.digest() {
         // Define Projection changes the layer's CRS, which is part of its digest. The
         // unedited file must still reproduce the saved baseline in its own CRS. Keep the
         // current-CRS read above for imports with an override and native-coordinate reuse.
-        let (baseline, _) = crate::io::read_shapefile_parts(original.parts(), &name, None)?;
+        let (baseline, _) = crate::io::read_shapefile_parts_with_encoding(original.parts(), &name, None, ds.dbf_encoding.as_deref())?;
         if synced.digest_of(&baseline)? != synced.digest() {
             return Err(refused(
                 path,
@@ -287,7 +290,9 @@ pub fn shapefile(ds: &Dataset, path: &Path, synced: &Synced) -> Result<Published
         }
     }
     let raw = match crs {
-        Some(_) => Some(crate::io::read_shapefile_parts(original.parts(), &name, Some(Crs::LonLat))?.0),
+        Some(_) => {
+            Some(crate::io::read_shapefile_parts_with_encoding(original.parts(), &name, Some(Crs::LonLat), ds.dbf_encoding.as_deref())?.0)
+        }
         None => None,
     };
     let as_held = raw.as_ref().map(|raw| (&as_read, raw));
@@ -328,7 +333,7 @@ pub fn shapefile(ds: &Dataset, path: &Path, synced: &Synced) -> Result<Published
         prj: None,
         cpg: original.cpg.as_ref().map(|(_, b)| b.clone()),
     };
-    let (read_back, _) = crate::io::read_shapefile_parts(back, &name, crs)?;
+    let (read_back, _) = crate::io::read_shapefile_parts_with_encoding(back, &name, crs, ds.dbf_encoding.as_deref())?;
     // Compared as they are when the layer holds its coordinates in the system the file is read
     // back in (its own): written unconverted, they read back exactly. Otherwise both in
     // longitude/latitude, so compared alike whatever systems the two hold them in.
