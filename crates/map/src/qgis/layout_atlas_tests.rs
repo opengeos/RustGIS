@@ -217,3 +217,22 @@ fn an_atlas_exporting_a_pdf_a_feature_is_said() {
         assert_eq!(layout_notes(&report).contains(&note), said, "{with}: {:?}", report.notes);
     }
 }
+
+/// A map following an atlas with its view turned fits each feature as if it weren't, said; upright (the
+/// corpus's, above) or upside down, which fits alike, nothing.
+#[test]
+fn an_atlas_map_turned_is_said() {
+    let (text, _) = corpus();
+    let map = text.split("<LayoutItem").find(|i| i.contains(r#"atlasDriven="1""#)).unwrap();
+    let (map, _) = map.split_once("</LayoutItem>").unwrap();
+    assert!(map.contains(r#"mapRotation="0""#));
+    let note = "its print layouts' maps following an atlas with their view turned, each feature fitted as if it weren't (parts of it may fall outside) (1)";
+    for (turn, said) in [("45", true), ("-90", true), ("180", false), ("360", false)] {
+        let turned = text.replacen(map, &map.replace(r#"mapRotation="0""#, &format!(r#"mapRotation="{turn}""#)), 1);
+        assert_ne!(turned, text);
+        let mut report = Report::default();
+        let p = read(&turned, &mut report);
+        assert!(p.layouts[0].series.is_some());
+        assert_eq!(layout_notes(&report).contains(&note), said, "{turn}: {:?}", report.notes);
+    }
+}

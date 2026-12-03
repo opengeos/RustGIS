@@ -51,6 +51,8 @@ pub(super) struct Counts {
     margins: usize,
     clipped: usize,
     past: usize,
+    /// With their view turned (other than upside down), their feature fitted as if it weren't.
+    turned: usize,
     /// Texts printing the atlas's page on a page without its map, kept as written, and on a page
     /// whose map didn't come in (a full layout), printing a first page.
     pub(super) texts: usize,
@@ -82,6 +84,10 @@ impl Counts {
             ),
             (self.clipped, "maps clipped to their atlas's feature, drawn whole"),
             (self.past, "maps following an atlas past the first on their page, at their own extent"),
+            (
+                self.turned,
+                "maps following an atlas with their view turned, each feature fitted as if it weren't (parts of it may fall outside)",
+            ),
             (self.texts, "texts printing an atlas's page on a page without a map following it, kept as written"),
             (self.unshown, ATLAS_TEXTS_LEFT),
         ];
@@ -183,6 +189,9 @@ pub(super) fn drive(item: Node, element: u32, target: &mut ProjectLayout, tally:
     let read = settings.and_then(|s| num(s, "margin")).filter(|m| m.is_finite());
     let (margin, brought) = series_margin(read.unwrap_or(0.1));
     c.margins += usize::from(brought || (given && read.is_none()));
+    // A series fits the feature's box upright: turned half a turn it fits alike, otherwise not.
+    let turn = crate::layout::rotation(num(item, "mapRotation").unwrap_or(0.0)).abs();
+    c.turned += usize::from(turn > 1e-9 && (turn - 180.0).abs() > 1e-9);
     c.clipped += usize::from(child(item, "atlasClippingSettings").is_some_and(|s| s.attribute("enabled") == Some("1")));
     // Its first page is marked once all are read ([`finish`]).
     target.series = Some(LayoutSeries { frame: element, layer: atlas.layer, name: atlas.name.clone(), margin, first: false });
