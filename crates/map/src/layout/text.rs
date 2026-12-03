@@ -53,6 +53,38 @@ pub(super) fn de_text_halo<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Tex
     Ok(crate::symbology::lenient::<D, TextHalo>(d)?.unwrap_or_default())
 }
 
+/// How one level of a legend's texts is drawn (#3676); unset, as that level always has been.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct LegendLevel {
+    /// None keeps the level's own weight: bold for the title and the names over classes.
+    #[serde(default, deserialize_with = "crate::symbology::lenient", skip_serializing_if = "Option::is_none")]
+    pub bold: Option<bool>,
+    /// None draws it in the legend's ink.
+    #[serde(default, deserialize_with = "crate::symbology::de_halo_color", skip_serializing_if = "Option::is_none")]
+    pub color: Option<Rgba>,
+}
+
+/// A legend's levels of text (#3676): its title, its layers' names and its classes' labels.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct LegendStyles {
+    #[serde(default, deserialize_with = "de_legend_level", skip_serializing_if = "is_default")]
+    pub title: LegendLevel,
+    #[serde(default, deserialize_with = "de_legend_level", skip_serializing_if = "is_default")]
+    pub layer: LegendLevel,
+    #[serde(default, deserialize_with = "de_legend_level", skip_serializing_if = "is_default")]
+    pub label: LegendLevel,
+}
+
+/// A level that can't be read (a damaged file's) is unset, so the project opens.
+fn de_legend_level<'de, D: serde::Deserializer<'de>>(d: D) -> Result<LegendLevel, D::Error> {
+    Ok(crate::symbology::lenient::<D, LegendLevel>(d)?.unwrap_or_default())
+}
+
+/// A legend's levels, read as [`de_legend_level`] reads one.
+pub(super) fn de_legend_styles<'de, D: serde::Deserializer<'de>>(d: D) -> Result<LegendStyles, D::Error> {
+    Ok(crate::symbology::lenient::<D, LegendStyles>(d)?.unwrap_or_default())
+}
+
 /// Where a text element's lines sit across it.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum TextAlign {

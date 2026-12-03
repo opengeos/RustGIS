@@ -1,0 +1,207 @@
+//! The weight and colour of each level of a layout legend's texts (#3676).
+
+use super::*;
+
+/// A world layout and its legend.
+fn laid_out() -> (Session, u64) {
+    let mut s = world();
+    s.run("layout.new", &json!({"template": "map"})).unwrap();
+    let legend = s.project.layouts[0].elements.iter().find(|e| e.kind.code() == "legend").unwrap().id.into();
+    (s, legend)
+}
+
+/// The levels as the legend `id` saves them.
+fn styles(s: &Session, id: u64) -> Value {
+    let e = s.project.layouts[0].element(id as u32).unwrap();
+    serde_json::to_value(&e.kind).unwrap()["Legend"]["styles"].clone()
+}
+
+fn update(s: &mut Session, id: u64, mut params: Value) -> Result<Value, String> {
+    params["element"] = json!(id);
+    s.run("layout.update", &params)
+}
+
+fn requires_styles(saved: Value) -> bool {
+    saved["requires"].as_array().is_some_and(|r| r.contains(&json!("layout-legend-level-style")))
+}
+
+fn svg(s: &mut Session) -> String {
+    rustgis_render::svg::layout_svg(&s.project.layouts[0], &mut s.project.maps, 72.0, &Default::default()).unwrap().0
+}
+
+const KEYS: [&str; 6] = ["titleBold", "titleColor", "layerNameBold", "layerNameColor", "labelBold", "labelColor"];
+
+#[test]
+fn a_legend_with_no_level_styled_saves_none() {
+    let (mut s, legend) = laid_out();
+    for key in KEYS {
+        update(&mut s, legend, json!({key: null})).unwrap();
+        assert_eq!(styles(&s, legend), Value::Null, "{key}");
+    }
+    update(&mut s, legend, json!({"labelColor": ""})).unwrap();
+    assert_eq!(styles(&s, legend), Value::Null);
+    assert!(!requires_styles(serde_json::to_value(&s.project).unwrap()));
+}
+
+#[test]
+fn each_key_sets_its_own_and_leaves_the_rest() {
+    let (mut s, legend) = laid_out();
+    let plain = svg(&mut s);
+    let depth = s.undo_depth();
+    update(&mut s, legend, json!({"titleColor": "#DD0000"})).unwrap();
+    assert_eq!(s.undo_depth(), depth + 1);
+    assert_ne!(svg(&mut s), plain);
+    let title = styles(&s, legend)["title"].clone();
+    update(&mut s, legend, json!({"titleBold": false, "layerNameBold": true, "labelColor": "#0000DD"})).unwrap();
+    assert_eq!(styles(&s, legend)["title"]["color"], title["color"]);
+    assert_eq!(styles(&s, legend)["title"]["bold"], json!(false));
+    assert_eq!(styles(&s, legend)["layer"], json!({"bold": true}));
+    assert!(styles(&s, legend)["label"]["bold"].is_null() && !styles(&s, legend)["label"]["color"].is_null());
+    assert!(requires_styles(serde_json::to_value(&s.project).unwrap()));
+    // Another change keeps them.
+    update(&mut s, legend, json!({"title": "Key"})).unwrap();
+    assert_eq!(styles(&s, legend)["layer"], json!({"bold": true}));
+    // `null` gives each back, and the last one leaves nothing.
+    update(&mut s, legend, json!({"titleBold": null, "titleColor": null, "layerNameBold": null, "labelColor": null})).unwrap();
+    assert_eq!(styles(&s, legend), Value::Null);
+    for _ in 0..4 {
+        s.run("edit.undo", &Value::Null).unwrap();
+    }
+    assert_eq!(styles(&s, legend), Value::Null);
+    assert_eq!(svg(&mut s), plain);
+}
+
+#[test]
+fn a_legend_is_added_with_its_levels_styled_by_a_command_or_a_script() {
+    let (mut s, legend) = laid_out();
+    let added = s.run("layout.addElement", &json!({"kind": "legend", "layerNameColor": "#DD0000", "labelBold": true})).unwrap();
+    let added = added["element"].as_u64().unwrap();
+    assert_eq!(styles(&s, added)["label"], json!({"bold": true}));
+    assert!(!styles(&s, added)["layer"]["color"].is_null());
+    let back: rustgis_map::layout::Layout = serde_json::from_str(&serde_json::to_string(&s.project.layouts[0]).unwrap()).unwrap();
+    assert_eq!(back, s.project.layouts[0]);
+    s.run("script.run", &json!({"script": format!("layout.update {}", json!({"element": legend, "labelBold": true}))})).unwrap();
+    assert_eq!(styles(&s, legend), json!({"label": {"bold": true}}));
+}
+
+#[test]
+fn a_bad_value_or_another_kind_of_element_is_refused() {
+    let (mut s, legend) = laid_out();
+    let text = s.run("layout.addElement", &json!({"kind": "text", "text": "a"})).unwrap()["element"].as_u64().unwrap();
+    let before = serde_json::to_value(&s.project).unwrap();
+    for (key, bad, said) in [
+        ("titleBold", json!("yes"), "titleBold is true or false"),
+        ("layerNameBold", json!(1), "layerNameBold is true or false"),
+        ("labelColor", json!("red"), "labelColor must be #RRGGBB or #RRGGBBAA"),
+        ("titleColor", json!(7), "titleColor must be #RRGGBB or #RRGGBBAA"),
+    ] {
+        for err in
+            [update(&mut s, legend, json!({key: bad.clone()})), s.run("layout.addElement", &json!({"kind": "legend", key: bad.clone()}))]
+        {
+            let err = err.expect_err(key);
+            assert!(err.contains(said), "{key}: {err}");
+        }
+    }
+    for key in KEYS {
+        let value = if key.ends_with("Bold") { json!(true) } else { json!("#DD0000") };
+        for err in [
+            update(&mut s, text, json!({key: value.clone()})),
+            s.run("layout.addElement", &json!({"kind": "text", "text": "b", key: value.clone()})),
+        ] {
+            let err = err.expect_err(key);
+            assert!(err.contains("only legends take"), "{key}: {err}");
+        }
+    }
+    assert_eq!(serde_json::to_value(&s.project).unwrap(), before);
+}
+
+#[test]
+fn a_styled_level_requires_its_capability_wherever_it_is_saved() {
+    let (mut s, legend) = laid_out();
+    let plain = serde_json::to_string(&s.project.layouts[0]).unwrap();
+    update(&mut s, legend, json!({"labelBold": true})).unwrap();
+    let text = serde_json::to_string(&s.project).unwrap();
+    let again: Project = serde_json::from_str(&text).unwrap();
+    assert_eq!(serde_json::to_string(&again).unwrap(), text);
+    let styled = serde_json::to_string(&s.project.layouts[0]).unwrap();
+    let requires = |id: &str, params: Value| {
+        let mut p = Project::default();
+        p.tasks.push(
+            serde_json::from_value(json!({"name": "t", "title": "t", "steps": [{"title": "s", "command": id, "params": params}]})).unwrap(),
+        );
+        requires_styles(serde_json::to_value(&p).unwrap())
+    };
+    for (id, params, required) in [
+        ("layout.addElement", json!({"kind": "legend", "titleColor": "#DD0000"}), true),
+        ("layout.update", json!({"element": 3, "layerNameBold": false}), true),
+        ("layout.update", json!({"element": 3, "layerNameBold": null, "labelColor": null}), false),
+        ("layout.import", json!({"text": styled}), true),
+        ("layout.import", json!({"text": plain}), false),
+        ("report.existingTemplate", json!({"text": styled}), true),
+        ("script.run", json!({"script": format!("layout.update {}", json!({"element": 3, "labelBold": true}))}), true),
+    ] {
+        assert_eq!(requires(id, params.clone()), required, "{id} {params}");
+    }
+}
+
+/// A damaged file's value is unset, so the project opens; the rest of the level stays.
+#[test]
+fn a_files_bad_level_value_is_unset() {
+    let (s, legend) = laid_out();
+    let read = |value: Value| {
+        let mut layout = serde_json::to_value(&s.project.layouts[0]).unwrap();
+        let e = layout["elements"].as_array_mut().unwrap().iter_mut().find(|e| e["id"] == json!(legend)).unwrap();
+        e["kind"]["Legend"]["styles"] = value;
+        let layout: rustgis_map::layout::Layout = serde_json::from_value(layout).unwrap();
+        serde_json::to_value(&layout.element(legend as u32).unwrap().kind).unwrap()["Legend"]["styles"].clone()
+    };
+    for bad in [json!(7), json!("x"), Value::Null, json!({"title": 3}), json!({"label": {"bold": "yes", "color": 4}})] {
+        assert_eq!(read(bad.clone()), Value::Null, "{bad}");
+    }
+    assert_eq!(read(json!({"label": {"bold": true, "color": "nope"}, "title": []})), json!({"label": {"bold": true}}));
+}
+
+#[test]
+fn a_levels_weight_is_checked_for_the_legends_fit() {
+    let (mut s, legend) = laid_out();
+    // A box too short for its rows, so whatever checks the fit says so.
+    update(&mut s, legend, json!({"w": 90, "h": 8})).unwrap();
+    for params in [json!({"labelBold": true}), json!({"layerNameBold": null})] {
+        s.notices.clear();
+        update(&mut s, legend, params.clone()).unwrap();
+        assert!(s.notices.iter().any(|n| n.text.starts_with("the legend")), "{params}");
+    }
+}
+
+const LONG: &str = "A very long legend title that is much wider than the box it has to fit in";
+
+/// A title drawn without ink loses no line, whether the ink is its own or the legend's (#3129).
+#[test]
+fn only_a_title_drawn_with_ink_loses_lines() {
+    let (mut s, legend) = laid_out();
+    update(&mut s, legend, json!({"title": LONG, "w": 30, "h": 6})).unwrap();
+    let cut = |s: &Session| {
+        let losses = crate::render::layout::text_losses(&s.project.layouts[0], &s.project.maps, 96.0, &Default::default());
+        losses.iter().any(|l| u64::from(l.id) == legend)
+    };
+    assert!(cut(&s));
+    for (ink, title, expected) in
+        [(json!(null), json!("#00000000"), false), (json!("#00000000"), json!("#112233"), true), (json!("#00000000"), json!(null), false)]
+    {
+        update(&mut s, legend, json!({"color": ink.clone(), "titleColor": title.clone()})).unwrap();
+        assert_eq!(cut(&s), expected, "{ink} {title}");
+    }
+}
+
+/// A title's weight changes the lines it wraps to, so it says what the box has no height for.
+#[test]
+fn a_titles_weight_says_the_lines_it_loses() {
+    let (mut s, legend) = laid_out();
+    update(&mut s, legend, json!({"title": LONG, "w": 30, "h": 6})).unwrap();
+    for params in [json!({"titleBold": false}), json!({"titleBold": null})] {
+        let mark = s.notice_mark();
+        update(&mut s, legend, params.clone()).unwrap();
+        let said: Vec<&str> = s.notices_since(mark).iter().map(|n| n.text.as_str()).collect();
+        assert!(said.iter().any(|t| !t.starts_with("the legend")), "{params}: {said:?}");
+    }
+}
