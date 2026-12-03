@@ -199,7 +199,7 @@ pub fn frame_plain_under(
     // The labels are drawn apart from the features, as the frame draws them over its map.
     let crate::Rendered { pixmap, labels, unplaced, label_layers, .. } = img;
     let mut canvas = Canvas::from_pixmap(pixmap);
-    crate::draw_labels(&mut canvas, (&unplaced, &labels, &label_layers), ppp as f32);
+    crate::draw_labels(&mut canvas, (&unplaced, &labels, &label_layers), map, ppp as f32);
     let pm = canvas.into_pixmap();
     let (gw, gh) = (pm.width() as usize, pm.height() as usize);
     // Every cell the rectangle touches, partly too.

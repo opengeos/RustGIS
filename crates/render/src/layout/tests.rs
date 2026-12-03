@@ -6290,9 +6290,9 @@ fn a_frames_attribution_keeps_clear_of_its_grid_labels() {
         partial: Vec::new(),
         pending_in_place: Vec::new(),
         recorded: None,
-        label_layers: Vec::new(),
+        label_layers: Default::default(),
     };
-    let framed = finish_frame(img, ppp, Some((&map, &view, &all, false)), &[], None).0;
+    let framed = finish_frame(img, &map, ppp, Some((&map, &view, &all, false)), &[], None).0;
     let (a, b) = (labels_pm.pixmap(), framed.pixmap());
     assert_ne!(a.data(), b.data(), "the credit is drawn");
     for (_, [x0, y0, x1, y1]) in &labels {
@@ -6321,9 +6321,9 @@ fn credit_pixels((w, h): (f32, f32), credit: &str, shape: &FrameShape) -> Vec<(u
         partial: Vec::new(),
         pending_in_place: Vec::new(),
         recorded: None,
-        label_layers: Vec::new(),
+        label_layers: Default::default(),
     };
-    let framed = finish_frame(img, f64::from(ppp), None, &[], Some(shape)).0;
+    let framed = finish_frame(img, &Map::new("Map"), f64::from(ppp), None, &[], Some(shape)).0;
     let pm = framed.pixmap();
     let mut mask = Mask::new(pm.width(), pm.height()).unwrap();
     let path = shape_path(shape, Rect::from_xywh(0.0, 0.0, w * ppp, h * ppp).unwrap()).unwrap();
@@ -6448,9 +6448,9 @@ fn credit_is_cut((w, h): (f32, f32), credit: &[String], shape: Option<&FrameShap
         partial: Vec::new(),
         pending_in_place: Vec::new(),
         recorded: None,
-        label_layers: Vec::new(),
+        label_layers: Default::default(),
     };
-    finish_frame(img, f64::from(ppp), None, &[], shape).1
+    finish_frame(img, &Map::new("Map"), f64::from(ppp), None, &[], shape).1
 }
 
 /// A frame says its credit is cut off exactly when no place in it holds all of it (#3474): a
