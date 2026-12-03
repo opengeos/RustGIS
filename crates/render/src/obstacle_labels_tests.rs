@@ -1546,3 +1546,54 @@ fn a_strip_of_a_wide_stroke_a_mask_shows_is_found() {
     assert!(shown(31..32), "a strip near its edge");
     assert!(!shown(75..80), "past its reach");
 }
+
+/// Samples a mask hides cost the frame's walk as the ones it shows do.
+#[test]
+fn masked_off_samples_count_against_the_frames_walk() {
+    let (mut m, _) = town();
+    let v = view();
+    let mut d = Dataset::new("area", GeometryType::Polygon, vec![Field::new("name", FieldType::Text)]);
+    let ring: Vec<Coord> = [(0.0, 500.0), (10.0, 500.0), (10.0, 510.0), (0.0, 500.0)].map(|p| at(&v, p)).to_vec();
+    d.push(Some(Geometry::Polygon(vec![vec![ring]])), vec![Value::Null]);
+    let area = m.add_dataset(d);
+    m.layer_mut(area).unwrap().visible = false;
+    let id = road(&mut m, at(&v, (100.0, 100.0)), at(&v, (700.0, 100.0)), 5);
+    m.layer_mut(id).unwrap().mask = Some("area".into());
+    LINE_SAMPLES.with(|l| l.set(Some(10)));
+    approximations::take();
+    render(&mut m, &v).unwrap();
+    let said = approximations::take();
+    LINE_SAMPLES.with(|l| l.set(None));
+    assert!(said.iter().any(|t| t.starts_with("roads: 1 points or lines")), "{said:?}");
+}
+
+/// A shifted stroke of marks under a reference scale keeps labels off where its marks are drawn:
+/// shifted by its offset at that scale's size, once.
+#[test]
+fn shifted_marks_at_a_reference_scale_are_where_they_are_drawn() {
+    let v = view();
+    let (base, _) = town();
+    let here = free(&base, &v);
+    let scale = base.ground_res_at(&v.camera) / rustgis_geom::PIXEL_M;
+    // Drawn twice as large: the line 40 points above the label, its marks 20 points under it at 1.
+    for (shift, blocked) in [(20.0, true), (40.0, false)] {
+        let mut m = base.clone();
+        let y = here.1 - shift;
+        let id = marked_road(&mut m, &v, (here.0 - 300.0, y), (here.0, y), serde_json::json!({"size": 8.0, "at": ["last"]}));
+        let l = m.layer_mut(id).unwrap();
+        l.line_strokes[0].offset = 10.0;
+        l.reference_scale = Some(2.0 * scale);
+        let stays = placed(&mut m, &v).is_some_and(|p| near(p, here));
+        assert_eq!(!stays, blocked, "a line {shift} points above");
+    }
+}
+
+/// Marks off the picture don't use up the marks a stroke may draw before those in it.
+#[test]
+fn marks_off_the_picture_leave_room_for_those_in_it() {
+    let marks: rustgis_map::LineStroke = serde_json::from_value(serde_json::json!({"markers": {"size": 2.0, "at": ["first"]}})).unwrap();
+    let mut runs: Vec<line_markers::Run> = (0..20_000).filter_map(|_| line_markers::Run::new([(-100.0, 100.0), (-99.0, 100.0)])).collect();
+    runs.extend(line_markers::Run::new([(100.0, 100.0), (110.0, 100.0)]));
+    let got = line_markers::mark_places(&runs, &marks.markers.unwrap(), 1.0, 0.0, 1.0, (800.0, 600.0));
+    assert_eq!(got, [(100.0, 100.0)]);
+}

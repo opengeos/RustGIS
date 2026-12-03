@@ -6439,13 +6439,19 @@ fn render_frame(
                         let px_per_point = ctx.view.pixels_per_point;
                         let (mut kept_all, mut shows) = (true, false);
                         let mut take = |x: f32, y: f32, r: f32| {
+                            // Every sample walked counts, shown or not.
+                            line_samples += 1;
+                            if line_samples > max_line_samples() {
+                                // The frame walks no more of this line: said, whatever the rest shows.
+                                (shows, kept_all) = (true, false);
+                                return false;
+                            }
                             if mask.is_some_and(|m| !mask_shows(m, x, y, r, px_per_point)) {
                                 return true;
                             }
                             shows = true;
-                            line_samples += 1;
                             // A full frame's line is walked no further than its first stretch near the view.
-                            kept_all = !full && line_samples <= max_line_samples() && add(Obstacle { owner, x, y, r, weight });
+                            kept_all = !full && add(Obstacle { owner, x, y, r, weight });
                             kept_all
                         };
                         // Its marks, where each is drawn.
@@ -6456,8 +6462,11 @@ fn render_frame(
                             let runs = runs.get_or_insert_with(|| ctx.marker_runs(parts));
                             let r = reach * size_factor;
                             let ppp = ctx.view.pixels_per_point as f32;
-                            let window = rect.map(|v| v * f64::from(ppp));
-                            for (x, y) in line_markers::mark_places(runs, &m, stroke.offset * size_factor, ppp * size_factor, window) {
+                            // At the size the layer is drawn at, on a picture the size of the view.
+                            let picture = (ctx.view.width * f64::from(ppp), ctx.view.height * f64::from(ppp));
+                            let (_, width) = stroke.resolve(&sym);
+                            let width = if width.is_nan() { 0.0 } else { width };
+                            for (x, y) in line_markers::mark_places(runs, &m, width, stroke.offset, ppp * size_factor, picture) {
                                 if !take((x / f64::from(ppp)) as f32, (y / f64::from(ppp)) as f32, r) {
                                     break;
                                 }
