@@ -92,7 +92,11 @@ pub(super) fn de_legend_styles<'de, D: serde::Deserializer<'de>>(d: D) -> Result
         _ => return Ok(LegendStyles { damaged: true, ..styles }),
     };
     let LegendStyles { title, layer, label, damaged } = &mut styles;
-    for (key, level) in [("title", title), ("layer", layer), ("label", label)] {
+    let named = [("title", title), ("layer", layer), ("label", label)];
+    // A key not read here, at either depth, is a value left out too: the file's own count of
+    // unknown keys doesn't look under a value read as this one is.
+    *damaged |= levels.keys().any(|k| named.iter().all(|(key, _)| key != k));
+    for (key, level) in named {
         let mut values = match levels.get(key) {
             None | Some(Value::Null) => continue,
             Some(Value::Object(values)) => values.clone(),
@@ -110,6 +114,7 @@ pub(super) fn de_legend_styles<'de, D: serde::Deserializer<'de>>(d: D) -> Result
             level.color = serde_json::from_value(color).ok();
             *damaged |= level.color.is_none();
         }
+        *damaged |= !values.is_empty();
     }
     Ok(styles)
 }
