@@ -6064,6 +6064,16 @@ mod tests {
         }
     }
 
+    #[test]
+    fn generic_browser_identify_accepts_numeric_coordinate_strings() {
+        let mut app = pixel_app();
+        let answer = app.browser_identify("identify", &json!({"lon":" 10.5 ","lat":"45.5"})).unwrap().unwrap();
+        assert_eq!(answer["pixelState"], "pending");
+        let popup = app.map.popup.as_ref().expect("numeric coordinate strings still start the read");
+        assert_eq!(popup.at, Coord::new(10.5, 45.5));
+        assert!(popup.pixel_read.is_some());
+    }
+
     #[cfg(not(target_arch = "wasm32"))]
     #[test]
     fn full_resolution_pixel_completion_keeps_later_wms_answers() {
