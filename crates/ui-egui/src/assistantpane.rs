@@ -2931,7 +2931,10 @@ pub(crate) mod tests {
         h.run_steps(4);
         assert_eq!(assistant::access(h.state()), AssistantAccess::Ask);
         assert_eq!(saved.lock().unwrap().get("assistant_access").map(String::as_str), Some("websites"));
-        // Choosing Ask, the level already shown, is still a choice, and replaces it.
+        // Choosing Ask, the level already shown, is still a choice, and replaces it. The notice that
+        // full access ended can still be up on a slow machine, over the list: it goes first.
+        h.state_mut().map.toasts.clear();
+        h.run_steps(2);
         h.get_by_role_and_label(egui::accesskit::Role::ComboBox, "Access").click();
         h.run_steps(4);
         h.get_all_by_label("Ask").last().unwrap().click();
