@@ -758,6 +758,31 @@ mod tests {
         assert!(x0 <= first && last < x0 + pm.width(), "{x0}+{} holds {first}..={last}", pm.width());
     }
 
+    /// The margin a picture is drawn with doubles while ink reaches into its outer half, up to the
+    /// page: ink a little past it never takes a canvas the size of the page (#3673).
+    #[test]
+    fn a_pictures_margin_grows_with_its_ink() {
+        use tiny_skia::IntRect;
+        let own = IntRect::from_xywh(1000, 1000, 10, 10).unwrap();
+        // The widths of the areas drawn, and the ink's, for ink reaching `past` the box's right side.
+        let drawn = |past: i32| {
+            let mut widths = Vec::new();
+            let ((), area, ink) = crate::layout::with_room(own, (10_000, 10_000), 100, |area| {
+                widths.push(area.width());
+                let right = (own.right() + past).min(area.right());
+                Some(((), IntRect::from_ltrb(own.left(), own.top(), right, own.bottom())?))
+            })
+            .unwrap();
+            assert!(area.left() <= ink.left() && ink.right() <= area.right(), "{area:?} {ink:?}");
+            (widths, ink.width())
+        };
+        assert_eq!(drawn(0), (vec![210], 10));
+        assert_eq!(drawn(150), (vec![210, 410, 810], 160));
+        // To the page's edge, and no further.
+        let (widths, ink) = drawn(20_000);
+        assert_eq!((widths.last(), ink), (Some(&10_000), 9_000));
+    }
+
     #[test]
     fn cropped_images_use_their_actual_pixel_bounds() {
         let (mut layout, mut maps, _) = page();
