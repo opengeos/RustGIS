@@ -1847,8 +1847,8 @@ mod tests {
         assert_eq!(h.state().session.undo_depth(), steps, "nothing to undo");
     }
 
-    /// A point or line layer's obstacle weight (#3526, #3613) is shown and set in Position, under
-    /// Weight: typed, a fraction rounded; a layer of polygons has it too (#3675).
+    /// A layer's obstacle weight (#3526, #3613, #3675) is shown and set in Position, under
+    /// Weight: typed, a fraction rounded.
     #[test]
     fn an_obstacle_weight_is_set_in_the_pane() {
         use egui::accesskit::Role;
