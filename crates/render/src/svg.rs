@@ -204,10 +204,10 @@ fn elements(
                 };
                 // Its halo, as a PDF page keeps it (#1815): the text again under itself, filled and
                 // stroked in the halo's colour, in one coat at its alpha, and not read twice.
-                if let Some((halo, width)) = halo.drawn(*color) {
-                    let opaque = halo.with_alpha(255);
+                if let Some((behind, width)) = halo.drawn(*color) {
+                    let opaque = behind.with_alpha(255);
                     let reach = f64::from(crate::text::halo_reach(width as f32)) * 1.33 / PT_PER_MM;
-                    let _ = writeln!(s, r#"<g aria-hidden="true" opacity="{}">"#, num(f64::from(halo.a()) / 255.0));
+                    let _ = writeln!(s, r#"<g aria-hidden="true" opacity="{}">"#, num(f64::from(behind.a()) / 255.0));
                     let stroked = format!(
                         r#"{}{} stroke-width="{}" stroke-linejoin="round""#,
                         paint("fill", opaque),
