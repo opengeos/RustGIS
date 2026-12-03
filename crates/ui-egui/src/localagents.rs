@@ -40,6 +40,22 @@ pub struct Run {
     _grant: rustgis_assistant::relay::Grant,
 }
 
+/// A process that has not received its MCP details or been sent a prompt yet.
+pub(crate) struct PreparedRun {
+    ready: SyncSender<()>,
+    run: Run,
+    init: String,
+}
+
+impl PreparedRun {
+    pub(crate) fn begin(self, access: AssistantAccess) -> Result<Run, String> {
+        self.run.set_access(access);
+        send(&self.run.stdin, &self.init)?;
+        self.ready.try_send(()).map_err(|_| crate::tl!("The agent stopped before it could start.").to_string())?;
+        Ok(self.run)
+    }
+}
+
 /// Queue one bounded line without ever waiting for the agent's pipe.
 fn send(stdin: &SyncSender<String>, line: &str) -> Result<(), String> {
     if u64::try_from(line.len()).unwrap_or(u64::MAX) > MAX_LINE {
@@ -124,6 +140,22 @@ impl Run {
         access: AssistantAccess,
         ctx: egui::Context,
     ) -> Result<Run, String> {
+        Self::prepare(spec, command, task, relay, cli, work, access, ctx, acp::Conversation::Delegated)?.begin(access)
+    }
+
+    /// Starts the process off-frame. Only the caller that still owns the conversation may
+    /// start the ACP exchange, under the access level in force when it accepts the run.
+    pub(crate) fn prepare(
+        spec: &'static acp::AgentSpec,
+        command: &[String],
+        task: &str,
+        relay: &rustgis_assistant::relay::Relay,
+        cli: &std::path::Path,
+        work: PathBuf,
+        access: AssistantAccess,
+        ctx: egui::Context,
+        conversation: acp::Conversation,
+    ) -> Result<PreparedRun, String> {
         // Its own token: what it may do on the map is this run's, whatever other agents may.
         let grant = relay.grant_with_access(access)?;
         let auto = access == AssistantAccess::Full;
@@ -135,7 +167,7 @@ impl Run {
             "--token-file".into(),
             grant.token_file().display().to_string(),
         ];
-        let (session, init) = acp::Session::new(spec.label, task, &work.display().to_string(), mcp, auto);
+        let (session, init) = acp::Session::new_for(spec.label, task, &work.display().to_string(), mcp, auto, conversation);
         let (program, args) = command.split_first().ok_or("no command")?;
         let mut cmd = Command::new(program);
         cmd.args(args).current_dir(&work).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
@@ -182,7 +214,6 @@ impl Run {
                 }
             })
             .map_err(refused)?;
-        send(&run.stdin, &init)?;
         // Its last bytes of errors, decoded once it ends (a character split across reads stays whole).
         let errors: Arc<Mutex<Vec<u8>>> = Arc::default();
         if let Some(mut stderr) = stderr {
@@ -207,9 +238,13 @@ impl Run {
                 .map_err(refused)?;
         }
         let (events, session, stdin, child) = (run.events.clone(), run.session.clone(), run.stdin.clone(), run.child.clone());
+        let (ready, start) = sync_channel(1);
         std::thread::Builder::new()
             .name("rustgis-agent-output".into())
             .spawn(move || {
+                if start.recv().is_err() {
+                    return;
+                }
                 let push = |new: Vec<acp::Event>| {
                     if !new.is_empty() {
                         if let Ok(mut e) = events.lock() {
@@ -260,7 +295,7 @@ impl Run {
                 push(new);
             })
             .map_err(refused)?;
-        Ok(run)
+        Ok(PreparedRun { ready, run, init })
     }
 
     /// What it did and asked since last asked, including an unanswered mode-change timeout.
@@ -427,6 +462,9 @@ fn stop_process(pid: u32, child: Arc<Mutex<Option<Child>>>, session: Arc<Mutex<a
 }
 
 #[cfg(test)]
+pub(crate) use tests::fixture_command;
+
+#[cfg(test)]
 mod tests {
     //! A fake ACP agent, played by this test binary: the run's processes, lines, follow-ups,
     //! permission answers and Stop, for real.
@@ -441,6 +479,17 @@ mod tests {
     /// The argument that makes this binary the fake agent (also a test filter matching nothing).
     const CHILD_MARK: &str = "rustgis-acp-child-mode";
     const HELD_MODES: &str = "rustgis-acp-held-modes";
+
+    pub(crate) fn fixture_command(exe: &std::path::Path) -> Vec<String> {
+        vec![
+            exe.display().to_string(),
+            "localagents::tests::fake_acp_agent".into(),
+            CHILD_MARK.into(),
+            "--exact".into(),
+            "--nocapture".into(),
+            "--test-threads=1".into(),
+        ]
+    }
 
     /// The fake agent: ACP over standard input and output. A task with ASK asks for permission
     /// first; one with HANG works until it's cancelled; any other is done at once.
@@ -734,17 +783,7 @@ mod tests {
     fn an_agent_thread_works_takes_follow_ups_asks_and_stops() {
         let relay = rustgis_assistant::relay::Relay::start(0).unwrap();
         let exe = std::env::current_exe().unwrap();
-        let command: Vec<String> = [
-            exe.display().to_string().as_str(),
-            "localagents::tests::fake_acp_agent",
-            CHILD_MARK,
-            "--exact",
-            "--nocapture",
-            "--test-threads=1",
-        ]
-        .iter()
-        .map(|s| s.to_string())
-        .collect();
+        let command = fixture_command(&exe);
         let work = std::env::temp_dir().join(format!("rustgis-acp-test-{}", std::process::id()));
         std::fs::create_dir_all(&work).unwrap();
         let spec = AgentSpec::from_id("goose").unwrap();

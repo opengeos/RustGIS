@@ -12,11 +12,11 @@ use std::time::Duration;
 use egui::{Align, Layout, RichText, Ui, vec2};
 use rustgis_assistant::{
     AssistantAccess,
-    acp::{Choice, Event, Permission},
+    acp::{self, AgentSpec, Choice, Event, Permission},
 };
 
 use crate::RustGisApp;
-use crate::localagents::Run;
+use crate::localagents::{PreparedRun, Run};
 use crate::theme::{Tokens, semibold};
 
 /// How long a thread may wait for a follow-up before it's closed.
@@ -29,27 +29,86 @@ enum Feed {
     Said(String),
     Tool(String),
     Plan(String),
+    Status(String),
 }
 
 struct ThreadRun {
     id: String,
     label: &'static str,
     run: Run,
-    feed: Vec<Feed>,
-    requests: Vec<Permission>,
-    working: bool,
-    /// When the task started, or when it went idle.
-    since: web_time::Instant,
+    chat: Chat,
     window: bool,
     /// The newest of its RustGIS actions seen waiting (their ids only grow): the window opens when
     /// a newer one waits, so Hide still works while the same ones wait.
     map_seen: Option<u64>,
 }
 
-/// The most entries a thread's window keeps (the oldest go first).
+/// The most entries a chat keeps (the oldest go first).
 const MAX_FEED: usize = 500;
 
-impl ThreadRun {
+/// Transcript and approval UI shared by a delegated window and a direct chat.
+struct Chat {
+    feed: Vec<Feed>,
+    requests: Vec<Permission>,
+    working: bool,
+    /// When the task started, or when it went idle.
+    since: web_time::Instant,
+}
+
+impl Default for Chat {
+    fn default() -> Self {
+        Self { feed: Vec::new(), requests: Vec::new(), working: false, since: web_time::Instant::now() }
+    }
+}
+
+impl Chat {
+    fn task(&mut self, task: String) {
+        self.working = true;
+        self.since = web_time::Instant::now();
+        self.feed(Feed::Task(task));
+    }
+
+    fn ended(&mut self) {
+        self.working = false;
+        self.requests.clear();
+        self.since = web_time::Instant::now();
+    }
+
+    fn poll(&mut self, run: &Run, auto: bool) -> (Option<(String, bool)>, bool) {
+        // Automatic approval allows once; requests without a once-only option wait for
+        // the user's decision.
+        if auto {
+            self.requests.retain(|p| {
+                if p.can_once {
+                    run.answer(p, Choice::Allow);
+                    false
+                } else {
+                    true
+                }
+            });
+        }
+        let mut done = None;
+        let mut asked = false;
+        for event in run.events() {
+            match event {
+                Event::Permission(p) if auto && p.can_once => run.answer(&p, Choice::Allow),
+                Event::Permission(p) => {
+                    self.requests.push(p);
+                    asked = true;
+                }
+                Event::Text(s) => self.feed(Feed::Said(s)),
+                Event::Tool(s) => self.feed(Feed::Tool(s)),
+                Event::Plan(p) => self.feed(Feed::Plan(p.join(" · "))),
+                Event::Done { report, error } => {
+                    self.ended();
+                    done = Some((report, error));
+                }
+                Event::Closed => self.ended(),
+            }
+        }
+        (done, asked)
+    }
+
     fn feed(&mut self, f: Feed) {
         if self.feed.len() >= MAX_FEED {
             self.feed.remove(0);
@@ -63,18 +122,25 @@ impl ThreadRun {
 pub struct Threads {
     runs: Vec<ThreadRun>,
     relay_ours: bool,
+    pane: Option<Pane>,
+    /// A stopped startup has no receiver. Join its worker at shutdown so it can reap any
+    /// process that started after the receiver was dropped.
+    starting_jobs: Vec<std::thread::JoinHandle<()>>,
 }
 
 impl Threads {
     /// How many threads there are, working or waiting for a follow-up.
     pub(crate) fn count(&self) -> usize {
-        self.runs.len()
+        self.runs.len() + usize::from(self.pane.as_ref().is_some_and(Pane::live))
     }
 
     /// Publish the shared approval setting synchronously to every live ACP session.
     pub(crate) fn set_access(&self, access: AssistantAccess) {
         for t in &self.runs {
             t.run.set_access(access);
+        }
+        if let Some(run) = self.pane.as_ref().and_then(|p| p.run.as_ref()) {
+            run.set_access(access);
         }
     }
 }
@@ -86,10 +152,7 @@ pub(crate) fn insert_test_run(app: &mut RustGisApp, run: Run) {
         id: "goose-1".into(),
         label: "goose",
         run,
-        feed: Vec::new(),
-        requests: Vec::new(),
-        working: true,
-        since: web_time::Instant::now(),
+        chat: Chat { working: true, ..Chat::default() },
         window: false,
         map_seen: None,
     });
@@ -100,6 +163,10 @@ impl Drop for Threads {
         // Ordinary Close/New conversation clears runs without blocking. Actual application
         // shutdown also waits for cleanup workers, so no child is abandoned on process exit.
         self.runs.clear();
+        self.pane = None;
+        for job in self.starting_jobs.drain(..) {
+            let _ = job.join();
+        }
         crate::localagents::finish_stops();
     }
 }
@@ -129,6 +196,7 @@ pub fn poll(app: &mut RustGisApp, ctx: &egui::Context) {
     for d in delegations {
         start(app, d, ctx);
     }
+    poll_pane(app, ctx);
     let (mut reports, mut closed) = (Vec::new(), Vec::new());
     for t in &mut app.assistant.threads.runs {
         let newest = t.run.map_approvals().iter().map(|a| a.id).max();
@@ -136,36 +204,14 @@ pub fn poll(app: &mut RustGisApp, ctx: &egui::Context) {
             t.window = true;
             t.map_seen = newest;
         }
-        // Automatic approval allows once; a request without a once-only option waits for the
-        // user (Always allow or Decline) instead of being cancelled.
-        if auto {
-            let (once, other): (Vec<_>, Vec<_>) = std::mem::take(&mut t.requests).into_iter().partition(|p| p.can_once);
-            for p in once {
-                t.run.answer(&p, Choice::Allow);
-            }
-            t.requests = other;
+        let (done, asked) = t.chat.poll(&t.run, auto);
+        if let Some((report, error)) = done {
+            t.window = !t.chat.requests.is_empty() || !t.run.map_approvals().is_empty();
+            reports.push((t.id.clone(), format!("{report}\n\n(Its files: {})", t.run.work.display()), error));
+        } else if asked {
+            t.window = true;
         }
-        for e in t.run.events() {
-            match e {
-                Event::Permission(p) if auto && p.can_once => t.run.answer(&p, Choice::Allow),
-                Event::Permission(p) => {
-                    t.requests.push(p);
-                    t.window = true;
-                }
-                Event::Text(s) => t.feed(Feed::Said(s)),
-                Event::Tool(s) => t.feed(Feed::Tool(s)),
-                Event::Plan(p) => t.feed(Feed::Plan(p.join(" · "))),
-                Event::Done { report, error } => {
-                    t.working = false;
-                    t.window = !t.run.map_approvals().is_empty();
-                    t.requests.clear();
-                    t.since = web_time::Instant::now();
-                    reports.push((t.id.clone(), format!("{report}\n\n(Its files: {})", t.run.work.display()), error));
-                }
-                Event::Closed => closed.push(t.id.clone()),
-            }
-        }
-        if !t.working && (t.run.finished() || t.since.elapsed() > IDLE_LIMIT) {
+        if !t.chat.working && (t.run.finished() || t.chat.since.elapsed() > IDLE_LIMIT) {
             closed.push(t.id.clone());
         }
     }
@@ -177,7 +223,10 @@ pub fn poll(app: &mut RustGisApp, ctx: &egui::Context) {
     for id in closed {
         close(app, &id);
     }
-    deliver(app, ctx);
+    // Keep a report that could start a built-in turn until its chat is visible again.
+    if app.assistant.threads.pane.is_none() {
+        deliver(app, ctx);
+    }
 }
 
 /// The threads' reports, to the assistant once it's free.
@@ -196,12 +245,10 @@ fn start(app: &mut RustGisApp, d: rustgis_assistant::agent::Delegation, ctx: &eg
     if d.follow_up {
         let access = app.assistant.agents_access;
         let sent = app.assistant.threads.runs.iter_mut().find(|t| t.id == d.thread).is_some_and(|t| {
-            let sent = !t.working && t.run.follow_up(&d.task, access);
+            let sent = !t.chat.working && t.run.follow_up(&d.task, access);
             if sent {
-                t.working = true;
                 t.window = true;
-                t.since = web_time::Instant::now();
-                t.feed(Feed::Task(d.task.clone()));
+                t.chat.task(d.task.clone());
             }
             sent
         });
@@ -210,35 +257,48 @@ fn start(app: &mut RustGisApp, d: rustgis_assistant::agent::Delegation, ctx: &eg
         }
         return;
     }
-    // The agent reaches the map through the app's MCP relay, started for it if it's off.
-    if app.relay.is_none() {
-        app.assistant.threads.relay_ours = app.run("ui.mcpRelay", serde_json::json!({})).is_ok() && app.relay.is_some();
-    }
-    let access = app.assistant.agents_access;
-    let started = match (app.relay.as_ref(), rustgis_assistant::acp::command(d.agent), cli()) {
-        (Some(relay), Some(command), Some(cli)) => crate::localagents::work_folder(d.agent.id)
-            .and_then(|work| Run::start(d.agent, &command, &d.task, relay, &cli, work, access, ctx.clone())),
-        (None, _, _) => Err("the MCP relay couldn't start".to_string()),
-        (_, None, _) => Err(format!("{} can't be started here (it, or Node.js for its ACP adapter, wasn't found)", d.agent.label)),
-        (_, _, None) if cfg!(target_os = "macos") => {
-            Err(tl!("rustgis-cli isn't beside RustGIS or where the macOS installs put it").to_string())
-        }
-        (_, _, None) => Err(tl!("rustgis-cli isn't beside RustGIS").to_string()),
-    };
+    let started = ensure_relay(app).and_then(|relay| {
+        let (command, cli, work) = launch_details(d.agent)?;
+        Run::start(d.agent, &command, &d.task, &relay, &cli, work, app.assistant.agents_access, ctx.clone())
+    });
     match started {
         Ok(run) => app.assistant.threads.runs.push(ThreadRun {
             id: d.thread,
             label: d.agent.label,
             run,
-            feed: vec![Feed::Task(d.task)],
-            requests: Vec::new(),
-            working: true,
-            since: web_time::Instant::now(),
+            chat: Chat { feed: vec![Feed::Task(d.task)], working: true, ..Chat::default() },
             window: true,
             map_seen: None,
         }),
         Err(e) => fail(app, &d.thread, e),
     }
+}
+
+/// Agent windows and the pane share the same listener and its lifetime.
+fn ensure_relay(app: &mut RustGisApp) -> Result<rustgis_assistant::relay::Relay, String> {
+    if app.relay.is_none() {
+        app.run("ui.mcpRelay", serde_json::json!({}))?;
+        app.assistant.threads.relay_ours = app.relay.is_some();
+    }
+    app.relay.clone().ok_or_else(|| tl!("The MCP relay couldn't start.").into())
+}
+
+fn launch_details(spec: &AgentSpec) -> Result<(Vec<String>, PathBuf, PathBuf), String> {
+    let command = acp::command(spec).ok_or_else(|| {
+        let message = if spec.adapter.is_some() {
+            "{agent} or the Node.js needed for its ACP adapter wasn't found. Install it and try again."
+        } else {
+            "{agent} wasn't found. Install it and try again."
+        };
+        crate::i18n::fmt(message, &[("agent", spec.label)])
+    })?;
+    let cli = cli().ok_or(if cfg!(target_os = "macos") {
+        tl!("rustgis-cli isn't beside RustGIS or where the macOS installs put it")
+    } else {
+        tl!("rustgis-cli isn't beside RustGIS")
+    })?;
+    let work = crate::localagents::work_folder(spec.id)?;
+    Ok((command, cli, work))
 }
 
 /// A thread that couldn't do its task: the assistant hears why, and the thread is gone.
@@ -261,7 +321,7 @@ fn close(app: &mut RustGisApp, id: &str) {
 /// Stops a working thread at the user's word: the assistant hears that, and the thread ends.
 fn stop(app: &mut RustGisApp, id: &str) {
     let label = app.assistant.threads.runs.iter().find(|t| t.id == id).map(|t| t.label).unwrap_or_default();
-    let working = app.assistant.threads.runs.iter().any(|t| t.id == id && t.working);
+    let working = app.assistant.threads.runs.iter().any(|t| t.id == id && t.chat.working);
     if working && let Some(agent) = app.assistant.agent.as_mut() {
         agent.thread_report(id, crate::i18n::fmt("{agent} was stopped by you.", &[("agent", label)]), true);
     }
@@ -269,7 +329,7 @@ fn stop(app: &mut RustGisApp, id: &str) {
 }
 
 fn stop_relay_if_unused(app: &mut RustGisApp) {
-    if app.assistant.threads.runs.is_empty() && std::mem::take(&mut app.assistant.threads.relay_ours) && !crate::connectui::enabled(app) {
+    if app.assistant.threads.count() == 0 && std::mem::take(&mut app.assistant.threads.relay_ours) && !crate::connectui::enabled(app) {
         let _ = app.run("ui.mcpRelay", serde_json::json!({"stop": true}));
     }
 }
@@ -277,7 +337,7 @@ fn stop_relay_if_unused(app: &mut RustGisApp) {
 /// Ends every thread (a new conversation).
 pub fn end_all(app: &mut RustGisApp) {
     app.assistant.threads.runs.clear();
-    stop_relay_if_unused(app);
+    use_builtin(app);
 }
 
 fn clock(since: web_time::Instant) -> String {
@@ -294,10 +354,10 @@ pub fn list(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
     ui.label(RichText::new(tl!("Agent threads")).small().strong());
     for th in &mut app.assistant.threads.runs {
         ui.horizontal(|ui| {
-            let (state, color) = if !th.requests.is_empty() || !th.run.map_approvals().is_empty() {
+            let (state, color) = if !th.chat.requests.is_empty() || !th.run.map_approvals().is_empty() {
                 (tl!("Waiting for your answer").to_string(), t.amber)
-            } else if th.working {
-                (format!("{} {}", tl!("Working"), clock(th.since)), t.accent_text)
+            } else if th.chat.working {
+                (format!("{} {}", tl!("Working"), clock(th.chat.since)), t.accent_text)
             } else {
                 (tl!("Idle").to_string(), t.text_dim)
             };
@@ -307,7 +367,7 @@ pub fn list(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
                 if ui.small_button("×").on_hover_text(tl!("Close thread")).clicked() {
                     close_id = Some(th.id.clone());
                 }
-                if th.working || !th.requests.is_empty() || !th.run.map_approvals().is_empty() {
+                if th.chat.working || !th.chat.requests.is_empty() || !th.run.map_approvals().is_empty() {
                     let label = if th.window { tl!("Hide") } else { tl!("Show") };
                     if ui.small_button(label).clicked() {
                         th.window = !th.window;
@@ -320,7 +380,7 @@ pub fn list(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
     if let Some(id) = close_id {
         stop(app, &id);
     }
-    if app.assistant.threads.runs.iter().any(|th| th.working || !th.run.map_approvals().is_empty()) {
+    if app.assistant.threads.runs.iter().any(|th| th.chat.working || !th.run.map_approvals().is_empty()) {
         ui.ctx().request_repaint_after(Duration::from_millis(500));
     }
 }
@@ -333,9 +393,8 @@ pub fn windows(app: &mut RustGisApp, ctx: &egui::Context) {
     let t = Tokens::get(ctx);
     let screen = ctx.content_rect();
     let mut stop_id = None;
-    let mut answers = Vec::new();
     for (i, th) in app.assistant.threads.runs.iter_mut().enumerate() {
-        if !th.window || !(th.working || !th.requests.is_empty() || !th.run.map_approvals().is_empty()) {
+        if !th.window || !(th.chat.working || !th.chat.requests.is_empty() || !th.run.map_approvals().is_empty()) {
             continue;
         }
         let offset = 28.0 * i as f32;
@@ -350,7 +409,7 @@ pub fn windows(app: &mut RustGisApp, ctx: &egui::Context) {
             .show(ctx, |ui| {
                 ui.horizontal(|ui| {
                     ui.spinner();
-                    ui.label(RichText::new(clock(th.since)).small().color(t.text_dim));
+                    ui.label(RichText::new(clock(th.chat.since)).small().color(t.text_dim));
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         if ui.button(tl!("Stop")).clicked() {
                             stop_id = Some(th.id.clone());
@@ -360,78 +419,13 @@ pub fn windows(app: &mut RustGisApp, ctx: &egui::Context) {
                         }
                     });
                 });
-                let pending = th.run.map_approvals();
-                if let Some(p) = pending.first() {
-                    egui::Frame::NONE.fill(t.amber.gamma_multiply(0.15)).corner_radius(6).inner_margin(8).show(ui, |ui| {
-                        ui.push_id(p.id, |ui| {
-                            if let Some(allow) = crate::approvalcard::agent_request(ui, &app.session.registry, &p.reviews, pending.len()) {
-                                th.run.answer_map(p.id, allow);
-                            }
-                        });
-                    });
-                }
-                if let Some(p) = th.requests.first() {
-                    egui::Frame::NONE
-                        .fill(t.amber.gamma_multiply(0.15))
-                        .corner_radius(6)
-                        .inner_margin(8)
-                        .stroke(egui::Stroke::new(1.0, t.amber))
-                        .show(ui, |ui| {
-                            ui.label(RichText::new(tl!("An agent on this computer asks to:")).font(semibold(12.5)));
-                            ui.label(RichText::new(&p.title).small());
-                            if !p.detail.is_empty() {
-                                // The whole input (up to 4 KB), scrolled rather than cut.
-                                egui::ScrollArea::vertical().max_height(160.0).id_salt(("acp_permission", i)).show(ui, |ui| {
-                                    ui.label(RichText::new(&p.detail).monospace().small());
-                                });
-                            }
-                            if !p.can_once {
-                                ui.label(tl!("This request has no one-time allow option."));
-                            }
-                            ui.horizontal(|ui| {
-                                if crate::widgets::primary_button(ui, tl!("Allow"), p.can_once && p.complete, vec2(70.0, 26.0)).clicked() {
-                                    answers.push((i, Choice::Allow));
-                                }
-                                if p.can_always && ui.add_enabled(p.complete, egui::Button::new(tl!("Always allow"))).clicked() {
-                                    answers.push((i, Choice::AllowAlways));
-                                }
-                                if ui.button(tl!("Decline")).clicked() {
-                                    answers.push((i, Choice::Reject));
-                                }
-                            });
-                        });
-                }
+                th.chat.approvals(ui, &t, &app.session.registry, &th.run);
                 ui.separator();
-                egui::ScrollArea::vertical().stick_to_bottom(true).auto_shrink([false, false]).show(ui, |ui| {
-                    for f in &th.feed {
-                        match f {
-                            Feed::Task(s) => {
-                                ui.label(RichText::new(s).small().strong());
-                            }
-                            Feed::Said(s) => {
-                                ui.label(RichText::new(s).small());
-                            }
-                            Feed::Tool(s) => {
-                                ui.label(RichText::new(format!("• {s}")).small().color(t.text_dim));
-                            }
-                            Feed::Plan(s) => {
-                                ui.label(RichText::new(s).small().italics().color(t.text_dim));
-                            }
-                        }
-                    }
-                });
+                egui::ScrollArea::vertical().stick_to_bottom(true).auto_shrink([false, false]).show(ui, |ui| th.chat.transcript(ui, &t));
             });
         // Closing the window hides it; the thread goes on (Show brings it back).
         if !open {
             th.window = false;
-        }
-    }
-    for (i, choice) in answers {
-        if let Some(th) = app.assistant.threads.runs.get_mut(i)
-            && !th.requests.is_empty()
-        {
-            let p = th.requests.remove(0);
-            th.run.answer(&p, choice);
         }
     }
     if let Some(id) = stop_id {
@@ -439,4 +433,422 @@ pub fn windows(app: &mut RustGisApp, ctx: &egui::Context) {
     }
     // Clocks and feeds move without input.
     ctx.request_repaint_after(Duration::from_millis(500));
+}
+
+impl Chat {
+    fn approvals(&mut self, ui: &mut Ui, t: &Tokens, registry: &rustgis_engine::Registry, run: &Run) {
+        let frame = egui::Frame::NONE.fill(t.amber.gamma_multiply(0.15)).corner_radius(6).inner_margin(8);
+        let pending = run.map_approvals();
+        if let Some(p) = pending.first() {
+            frame.show(ui, |ui| {
+                ui.push_id(p.id, |ui| {
+                    if let Some(allow) = crate::approvalcard::agent_request(ui, registry, &p.reviews, pending.len()) {
+                        run.answer_map(p.id, allow);
+                    }
+                });
+            });
+        }
+        if let Some(p) = self.requests.first() {
+            let answer = ui
+                .push_id(&p.id, |ui| {
+                    frame
+                        .stroke(egui::Stroke::new(1.0, t.amber))
+                        .show(ui, |ui| {
+                            ui.label(RichText::new(tl!("An agent on this computer asks to:")).font(semibold(12.5)));
+                            ui.label(RichText::new(&p.title).small());
+                            if !p.detail.is_empty() {
+                                // The whole input (up to 4 KB), scrolled rather than cut.
+                                egui::ScrollArea::vertical().max_height(160.0).show(ui, |ui| {
+                                    ui.label(RichText::new(&p.detail).monospace().small());
+                                });
+                            }
+                            if !p.can_once {
+                                ui.label(tl!("This request has no one-time allow option."));
+                            }
+                            ui.horizontal_wrapped(|ui| {
+                                let mut choice = None;
+                                if crate::widgets::primary_button(ui, tl!("Allow"), p.can_once && p.complete, vec2(70.0, 26.0)).clicked() {
+                                    choice = Some(Choice::Allow);
+                                }
+                                if p.can_always && ui.add_enabled(p.complete, egui::Button::new(tl!("Always allow"))).clicked() {
+                                    choice = Some(Choice::AllowAlways);
+                                }
+                                if ui.button(tl!("Decline")).clicked() {
+                                    choice = Some(Choice::Reject);
+                                }
+                                choice
+                            })
+                            .inner
+                        })
+                        .inner
+                })
+                .inner;
+            if let Some(choice) = answer {
+                run.answer(p, choice);
+                self.requests.remove(0);
+            }
+        }
+    }
+
+    fn transcript(&self, ui: &mut Ui, t: &Tokens) {
+        for line in &self.feed {
+            let text = match line {
+                Feed::Task(s) => RichText::new(s).strong(),
+                Feed::Said(s) => RichText::new(s),
+                Feed::Tool(s) => RichText::new(format!("• {s}")).color(t.text_dim),
+                Feed::Plan(s) => RichText::new(s).italics().color(t.text_dim),
+                Feed::Status(s) => RichText::new(s).color(t.text_dim),
+            };
+            ui.label(text.small());
+        }
+    }
+}
+
+struct Pane {
+    spec: &'static AgentSpec,
+    opened: u64,
+    input: String,
+    chat: Chat,
+    run: Option<Run>,
+    starting: Option<std::sync::mpsc::Receiver<Result<PreparedRun, String>>>,
+}
+
+impl Pane {
+    fn new(spec: &'static AgentSpec, opened: u64) -> Self {
+        Self { spec, opened, input: String::new(), chat: Chat::default(), run: None, starting: None }
+    }
+
+    fn live(&self) -> bool {
+        self.run.is_some() || self.starting.is_some()
+    }
+
+    fn end(&mut self, message: impl Into<String>) {
+        self.starting = None;
+        self.run = None;
+        self.chat.ended();
+        self.chat.feed(Feed::Status(message.into()));
+    }
+}
+
+/// Leaving this responder revokes its grant. The built-in chat, drafts and settings are preserved.
+pub(crate) fn use_builtin(app: &mut RustGisApp) {
+    app.assistant.threads.pane = None;
+    stop_relay_if_unused(app);
+}
+
+/// Revoke the pane's grant before the relay can run another call on a replacement project
+/// or deliver a request to a pane that can no longer show its approvals.
+pub(crate) fn stop_unavailable_pane(app: &mut RustGisApp) {
+    let Some(pane) = &mut app.assistant.threads.pane else { return };
+    if pane.live()
+        && (pane.opened != app.session.opened
+            || app.ui.right != Some(crate::RightPane::Assistant)
+            || app.ui.backstage
+            || app.relay.is_none())
+    {
+        pane.end(tl!("Agent stopped. Send a message to start a new session."));
+        stop_relay_if_unused(app);
+    }
+}
+
+fn poll_pane(app: &mut RustGisApp, ctx: &egui::Context) {
+    use std::sync::mpsc::TryRecvError;
+
+    let Some(pane) = &mut app.assistant.threads.pane else { return };
+    if !pane.live() {
+        return;
+    }
+    let access = app.assistant.agents_access;
+    if let Some(starting) = &pane.starting {
+        let landed = match starting.try_recv() {
+            Ok(result) => Some(result),
+            Err(TryRecvError::Empty) => None,
+            Err(TryRecvError::Disconnected) => Some(Err(tl!("The agent couldn't start. Try again.").into())),
+        };
+        if let Some(result) = landed {
+            pane.starting = None;
+            match result.and_then(|prepared| prepared.begin(access)) {
+                Ok(run) => pane.run = Some(run),
+                Err(why) => pane.end(why),
+            }
+        }
+    }
+    if let Some(run) = &pane.run {
+        let (done, _) = pane.chat.poll(run, access == AssistantAccess::Full);
+        if !pane.chat.working && run.finished() {
+            let message = done.map_or_else(|| tl!("The agent exited. Send a message to start a new session.").into(), |(report, _)| report);
+            pane.end(message);
+        } else if let Some((report, error)) = done
+            && (error || !matches!(pane.chat.feed.last(), Some(Feed::Said(text)) if *text == report))
+        {
+            pane.chat.feed(if error { Feed::Status(report) } else { Feed::Said(report) });
+        } else if !pane.chat.working && pane.chat.since.elapsed() > IDLE_LIMIT {
+            pane.end(tl!("The agent session closed after being idle. Send a message to start a new session."));
+        }
+    }
+    if pane.live() {
+        // The worker and relay wake on events. Also give startup and idle deadlines a frame.
+        ctx.request_repaint_after(Duration::from_millis(500));
+    } else {
+        stop_relay_if_unused(app);
+    }
+}
+
+fn send_to_pane(app: &mut RustGisApp, ctx: &egui::Context) {
+    let access = app.assistant.agents_access;
+    let Some(pane) = &mut app.assistant.threads.pane else { return };
+    let task = pane.input.trim().to_owned();
+    if task.is_empty() || pane.chat.working {
+        return;
+    }
+    if let Some(run) = &pane.run {
+        if run.follow_up(&task, access) {
+            pane.input.clear();
+            pane.chat.task(task);
+        } else {
+            pane.end(tl!("The agent couldn't take the message. Send it again to start a new session."));
+            stop_relay_if_unused(app);
+        }
+        return;
+    }
+
+    let spec = pane.spec;
+    crate::assistant::notice_agent_access_upgrade(app);
+    let relay = ensure_relay(app);
+    let Some(pane) = &mut app.assistant.threads.pane else { return };
+    let relay = match relay {
+        Ok(relay) => relay,
+        Err(why) => {
+            pane.end(why);
+            return;
+        }
+    };
+    let (sender, receiver) = std::sync::mpsc::sync_channel(1);
+    let wake = ctx.clone();
+    let starting = std::thread::Builder::new().name("rustgis-agent-start".into()).spawn(move || {
+        let result = launch_details(spec).and_then(|(command, cli, work)| {
+            // The frame applies the current level when it accepts this startup.
+            Run::prepare(spec, &command, &task, &relay, &cli, work, AssistantAccess::Ask, wake.clone(), acp::Conversation::Direct)
+        });
+        let _ = sender.try_send(result);
+        wake.request_repaint();
+    });
+    match starting {
+        Ok(job) => {
+            pane.opened = app.session.opened;
+            pane.chat.task(std::mem::take(&mut pane.input));
+            pane.starting = Some(receiver);
+            let jobs = &mut app.assistant.threads.starting_jobs;
+            jobs.retain(|j| !j.is_finished());
+            jobs.push(job);
+        }
+        Err(why) => {
+            pane.end(crate::thread_refused(&why));
+            stop_relay_if_unused(app);
+        }
+    }
+}
+
+/// Chooses from the same catalog as the agent windows. Availability is checked when the user
+/// sends a message, so an installation or PATH change can be retried without resetting the chat.
+pub(crate) fn responder_picker(app: &mut RustGisApp, ui: &mut Ui) {
+    let enabled = !app.assistant.busy() && !app.assistant.waiting_to_send();
+    ui.add_enabled_ui(enabled, |ui| {
+        egui::ComboBox::from_id_salt("assistant_responder")
+            .selected_text(tl!("Built-in assistant"))
+            .height(260.0)
+            .show_ui(ui, |ui| {
+                if ui.selectable_label(true, tl!("Built-in assistant")).clicked() {
+                    ui.close();
+                }
+                for spec in acp::AGENTS {
+                    if ui.selectable_label(false, spec.label).clicked() {
+                        app.connect.view = false;
+                        app.assistant.threads.pane = Some(Pane::new(spec, app.session.opened));
+                        ui.close();
+                    }
+                }
+            })
+            .response
+            .accessible_name(tl!("Who answers"));
+    });
+}
+
+/// Draws the selected local agent's conversation in place of the built-in one.
+pub(crate) fn show_pane(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) -> bool {
+    let Some(pane) = &app.assistant.threads.pane else { return false };
+    let (mut back, mut send, mut stop) = (false, false, false);
+    let mut access = None;
+    let label = pane.spec.label;
+    let busy = pane.chat.working;
+    let frame = egui::Frame::NONE.inner_margin(egui::Margin::symmetric(10, 6));
+    frame.show(ui, |ui| {
+        ui.horizontal_wrapped(|ui| {
+            ui.label(RichText::new(label).strong());
+            back = ui.small_button(tl!("Built-in assistant")).on_hover_text(tl!("Switch back to the built-in assistant")).clicked();
+            if busy {
+                stop = ui.button(tl!("Stop")).clicked();
+            }
+        });
+        ui.label(RichText::new(tl!("Uses its own sign-in, limits and costs.")).small().color(t.text_dim));
+        access = crate::assistant::outside_access_picker(ui, tl!("Agent window access"), app.assistant.agents_access);
+        if app.assistant.agents_access == AssistantAccess::Full {
+            ui.label(
+                RichText::new(tl!("The agent's requests that offer a one-time approval are allowed automatically.")).small().color(t.red),
+            );
+        }
+    });
+    if back {
+        use_builtin(app);
+        ui.ctx().request_repaint();
+        return true;
+    }
+    if let Some(access) = access {
+        crate::assistant::set_agent_window_access(app, access);
+    }
+    let Some(pane) = &mut app.assistant.threads.pane else { return false };
+    egui::Panel::bottom("agent_chat_composer").frame(frame.fill(t.pane)).show(ui, |ui| {
+        let id = ui.make_persistent_id("agent_chat_message");
+        if !busy && ui.memory(|m| m.has_focus(id)) {
+            send = ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Enter));
+        }
+        egui::ScrollArea::vertical().max_height(68.0).show(ui, |ui| {
+            ui.add(
+                egui::TextEdit::multiline(&mut pane.input)
+                    .id(id)
+                    .desired_width(f32::INFINITY)
+                    .desired_rows(2)
+                    .hint_text(tl!("Ask about the map, or tell it what to do…")),
+            )
+            .accessible_name(tl!("Message to the agent"));
+        });
+        ui.horizontal_wrapped(|ui| {
+            if busy {
+                ui.spinner();
+                ui.label(if pane.starting.is_some() { tl!("Starting agent…") } else { tl!("Working") });
+            } else {
+                send |= crate::widgets::primary_button(ui, tl!("Send"), !pane.input.trim().is_empty(), vec2(64.0, 26.0)).clicked();
+            }
+        });
+    });
+    egui::ScrollArea::vertical().id_salt("agent_chat").stick_to_bottom(true).auto_shrink([false, false]).min_scrolled_height(0.0).show(
+        ui,
+        |ui| {
+            frame.show(ui, |ui| {
+                ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Wrap);
+                pane.chat.transcript(ui, t);
+                if let Some(run) = &pane.run {
+                    pane.chat.approvals(ui, t, &app.session.registry, run);
+                }
+            });
+        },
+    );
+    if stop {
+        pane.end(tl!("Agent stopped. Send a message to start a new session."));
+        stop_relay_if_unused(app);
+    } else if send {
+        send_to_pane(app, ui.ctx());
+    }
+    true
+}
+
+#[cfg(test)]
+pub(crate) fn pane_fixture(app: &mut RustGisApp) {
+    if let Some(spec) = AgentSpec::from_id("goose") {
+        let mut pane = Pane::new(spec, app.session.opened);
+        pane.chat.feed(Feed::Task("Which layers are visible?".into()));
+        pane.chat.feed(Feed::Tool("List layers".into()));
+        pane.chat.feed(Feed::Said("Countries and Cities are visible.".into()));
+        app.assistant.threads.pane = Some(pane);
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn in_pane(app: &RustGisApp) -> bool {
+    app.assistant.threads.pane.is_some()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use egui_kittest::{Harness, kittest::Queryable};
+    use serde_json::Value;
+
+    fn wait_for(h: &mut Harness<'_, RustGisApp>, label: &str) {
+        let until = std::time::Instant::now() + Duration::from_secs(10);
+        loop {
+            h.step();
+            if h.query_by_label(label).is_some() {
+                return;
+            }
+            assert!(std::time::Instant::now() < until, "Agent pane did not show {label}");
+            std::thread::sleep(Duration::from_millis(10)); // test-wait: process output wakes the app, but the harness steps manually
+        }
+    }
+
+    #[test]
+    fn agent_pane_asks_stops_and_returns_to_the_builtin_draft() {
+        let relay = rustgis_assistant::relay::Relay::start(0).unwrap();
+        let mut app = RustGisApp::with_sample();
+        app.connect.detected = Some(Vec::new());
+        app.assistant.input = "Keep this draft".into();
+        app.relay = Some(relay.clone());
+        app.run("ui.pane.assistant", Value::Null).unwrap();
+        let mut h = Harness::builder().with_size(vec2(1400.0, 860.0)).build_ui_state(
+            |ui, app: &mut RustGisApp| {
+                let ctx = ui.ctx().clone();
+                app.logic(&ctx);
+                app.ui(ui);
+            },
+            app,
+        );
+        h.run_steps(3);
+        h.get_by_label("Who answers").click();
+        h.run_steps(3);
+        h.get_by_label("goose").click();
+        h.run_steps(3);
+        assert!(in_pane(h.state()));
+        h.get_by_label("Agent window access");
+        assert!(h.query_by_label("Assistant settings").is_none());
+
+        // Submit a prepared child in place of a user's installed executable. The pane must
+        // activate it at Ask, even if the worker started with a now-stale Full setting.
+        let work = tempfile::tempdir().unwrap();
+        let exe = std::env::current_exe().unwrap();
+        let ctx = h.ctx.clone();
+        let pane = h.state_mut().assistant.threads.pane.as_mut().unwrap();
+        let prepared = Run::prepare(
+            pane.spec,
+            &crate::localagents::fixture_command(&exe),
+            "ASK",
+            &relay,
+            &exe,
+            work.path().to_path_buf(),
+            AssistantAccess::Full,
+            ctx,
+            acp::Conversation::Direct,
+        )
+        .unwrap();
+        let (sender, receiver) = std::sync::mpsc::sync_channel(1);
+        assert!(sender.try_send(Ok(prepared)).is_ok());
+        pane.chat.task("ASK".into());
+        pane.starting = Some(receiver);
+
+        wait_for(&mut h, "An agent on this computer asks to:");
+        h.get_by_label("Decline").click();
+        wait_for(&mut h, "Declined.");
+        h.state_mut().assistant.threads.pane.as_mut().unwrap().input = "HANG".into();
+        h.step();
+        h.get_by_label("Send").click();
+        wait_for(&mut h, "• Working forever");
+        h.get_by_label("Stop").click();
+        h.run_steps(3);
+        assert!(!h.state().assistant.threads.pane.as_ref().unwrap().live());
+        h.get_by_label("Agent stopped. Send a message to start a new session.");
+        h.get_by_label("Built-in assistant").click();
+        h.run_steps(3);
+        assert!(!in_pane(h.state()));
+        assert_eq!(h.state().assistant.input, "Keep this draft");
+        h.get_by_label("Assistant settings");
+    }
 }

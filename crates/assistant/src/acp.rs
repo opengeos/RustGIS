@@ -77,6 +77,13 @@ message is all the assistant sees.\n\nTask: ";
 /// What a follow-up task is introduced with.
 const FOLLOW_UP: &str = "Follow-up task from RustGIS's assistant (the same map; end with a short report again):\n\n";
 
+/// Who is talking to the ACP agent.
+#[derive(Clone, Copy, Debug)]
+pub enum Conversation {
+    Delegated,
+    Direct,
+}
+
 /// Something the agent did or asked, for the app to show or answer.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Event {
@@ -178,6 +185,8 @@ struct Negotiation {
 pub struct Session {
     label: String,
     task: String,
+    conversation: Conversation,
+    started: web_time::Instant,
     cwd: String,
     mcp: Vec<String>,
     phase: Phase,
@@ -240,9 +249,16 @@ impl Session {
     /// (program and arguments), and the first line to send (`initialize`).
     /// `auto`: the user lets agents act without asking (their full-access mode).
     pub fn new(label: &str, task: &str, cwd: &str, mcp: Vec<String>, auto: bool) -> (Session, String) {
+        Self::new_for(label, task, cwd, mcp, auto, Conversation::Delegated)
+    }
+
+    /// Like [Self::new], with instructions that match who is sending the messages.
+    pub fn new_for(label: &str, task: &str, cwd: &str, mcp: Vec<String>, auto: bool, conversation: Conversation) -> (Session, String) {
         let s = Session {
             label: label.into(),
             task: task.into(),
+            conversation,
+            started: web_time::Instant::now(),
             cwd: cwd.into(),
             mcp,
             phase: Phase::Initializing,
@@ -384,10 +400,16 @@ impl Session {
                     .and_then(|modes| modes.iter().map(|m| m.get("id")?.as_str().map(str::to_string)).collect::<Option<Vec<_>>>())
                     .unwrap_or_default();
                 self.mode = result.pointer("/modes/currentModeId").and_then(Value::as_str).map(str::to_string);
+                let brief = match self.conversation {
+                    Conversation::Delegated => BRIEF,
+                    Conversation::Direct => {
+                        "You are chatting with the user in RustGIS. Use the rustgis MCP server to work on the open map. The user sees your replies and can approve your requests in the chat pane.\n\n"
+                    }
+                };
                 let prompt = rpc(
                     PROMPT,
                     "session/prompt",
-                    json!({"sessionId": sid, "prompt": [{"type": "text", "text": format!("{BRIEF}{}", self.task)}]}),
+                    json!({"sessionId": sid, "prompt": [{"type": "text", "text": format!("{brief}{}", self.task)}]}),
                 );
                 self.queued = Some(prompt);
                 out.extend(self.release_prompt(true, events));
@@ -544,9 +566,15 @@ impl Session {
         (out, events)
     }
 
-    /// Retire a session after an unanswered negotiation. A timed-out request can still
+    /// Retire a session after an unanswered startup or mode negotiation. A timed-out request can still
     /// change the agent's mode later, so this session must never receive another task.
     pub fn poll(&mut self) -> Vec<Event> {
+        if matches!(self.phase, Phase::Initializing | Phase::Starting) && self.started.elapsed() >= web_time::Duration::from_secs(120) {
+            return self.finish_with(
+                format!("{} did not finish starting. Check that it can run in a terminal, then try again.", self.label),
+                true,
+            );
+        }
         if !self.asked_mode.as_ref().is_some_and(|a| a.started.elapsed() >= web_time::Duration::from_secs(60)) {
             return Vec::new();
         }
@@ -671,11 +699,11 @@ impl Session {
         self.phase = Phase::Working;
         self.prompt_id = id;
         self.last.clear();
-        let prompt = rpc(
-            self.prompt_id,
-            "session/prompt",
-            json!({"sessionId": sid, "prompt": [{"type": "text", "text": format!("{FOLLOW_UP}{task}")}]}),
-        );
+        let message = match self.conversation {
+            Conversation::Delegated => format!("{FOLLOW_UP}{task}"),
+            Conversation::Direct => task.to_string(),
+        };
+        let prompt = rpc(self.prompt_id, "session/prompt", json!({"sessionId": sid, "prompt": [{"type": "text", "text": message}]}));
         self.queued = Some(prompt);
         let mut events = Vec::new();
         let out = self.release_prompt(true, &mut events);

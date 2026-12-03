@@ -22,10 +22,13 @@ const SUGGESTIONS: &[&str] = &[
 
 /// Draws the Assistant pane, loading its provider on first use.
 pub fn show(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
+    #[cfg(not(target_arch = "wasm32"))]
+    if crate::agentthreads::show_pane(app, ui, t) {
+        return;
+    }
     assistant::open(app, ui.ctx());
     let ctx = ui.ctx().clone();
     let busy = app.assistant.busy();
-    #[cfg(not(target_arch = "wasm32"))]
     let short = ui.available_height() < SHORT_PANE;
     // The model and settings, at the top.
     egui::Frame::NONE.inner_margin(egui::Margin::symmetric(10, 6)).show(ui, |ui| {
@@ -68,6 +71,17 @@ pub fn show(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
                 });
             });
         });
+        // In a short pane, open settings or a pending approval need this room for the composer.
+        if !short || (!app.assistant.settings && assistant::pending(app).is_none()) {
+            #[cfg(not(target_arch = "wasm32"))]
+            if app.touch.is_none() && !cfg!(any(target_os = "android", target_os = "ios")) {
+                crate::agentthreads::responder_picker(app, ui);
+            } else {
+                ui.label(RichText::new(tl!("Built-in assistant")).small().color(t.text_dim));
+            }
+            #[cfg(target_arch = "wasm32")]
+            ui.label(RichText::new(tl!("Built-in assistant")).small().color(t.text_dim));
+        }
         // Connection setup starts from the conversation. Settings and a pending approval in a
         // short pane need that row for the composer.
         #[cfg(not(target_arch = "wasm32"))]
@@ -124,7 +138,6 @@ pub fn show(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
 }
 
 /// A pane under this height is short.
-#[cfg(not(target_arch = "wasm32"))]
 const SHORT_PANE: f32 = 400.0;
 
 /// Below this height, show the compact approval note while another view is open above it.
@@ -617,12 +630,7 @@ fn local_agents_setting(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
     }
     if app.assistant.local_agents {
         if let Some(level) = assistant::outside_access_picker(ui, tl!("Agent window access"), app.assistant.agents_access) {
-            app.assistant.agents_access = level;
-            app.assistant.threads.set_access(level);
-            assistant::save_outside_access(app, assistant::AGENT_WINDOWS_ACCESS, level);
-            if let Some(a) = app.assistant.agent.as_mut() {
-                a.set_agents_auto(level == AssistantAccess::Full);
-            }
+            assistant::set_agent_window_access(app, level);
         }
         ui.label(
             RichText::new(tl!("An agent's own shell, files and web access follow that agent's permissions.")).small().color(t.text_dim),

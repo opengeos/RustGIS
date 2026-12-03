@@ -96,6 +96,21 @@ The choice covers only the assistant built into RustGIS. [Connected agents](#con
 keep their own settings, as do the [agents on this computer](#agents-on-this-computer) that the
 assistant hands tasks to. Handing one a task still asks unless you turned that off for them.
 
+## Chat with an installed agent
+
+On a computer, open **Built-in assistant** at the top of the chat pane and choose an
+agent. Send a message to start it. Install the agent and sign in through its own app
+or terminal first. It uses its own account, limits and costs. Claude Code and Codex
+use the same ACP adapters as agent windows.
+
+The chat shows the agent's steps and asks for approvals there. **Agent window access**
+applies both here and in agent windows. The agent's own shell, files and web access
+follow its permissions. You can undo project edits made through RustGIS commands.
+
+**Stop** ends the agent session. The next message starts a fresh session. Closing the
+pane or opening another project also ends the session. Click **Built-in assistant**
+to return to the built-in conversation. The browser and phone use the built-in assistant.
+
 ## Connect my agent
 
 If you already use Claude Code, Codex, Cursor or another agent that speaks MCP, you can keep
