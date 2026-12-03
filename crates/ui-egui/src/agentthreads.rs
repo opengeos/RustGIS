@@ -215,7 +215,10 @@ fn start(app: &mut RustGisApp, d: rustgis_assistant::agent::Delegation, ctx: &eg
             .and_then(|work| Run::start(d.agent, &command, &d.task, relay, &cli, work, auto, ctx.clone())),
         (None, _, _) => Err("the MCP relay couldn't start".to_string()),
         (_, None, _) => Err(format!("{} can't be started here (it, or Node.js for its ACP adapter, wasn't found)", d.agent.label)),
-        (_, _, None) => Err(tl!("rustgis-cli isn't beside RustGIS or where the macOS installs put it").to_string()),
+        (_, _, None) if cfg!(target_os = "macos") => {
+            Err(tl!("rustgis-cli isn't beside RustGIS or where the macOS installs put it").to_string())
+        }
+        (_, _, None) => Err(tl!("rustgis-cli isn't beside RustGIS").to_string()),
     };
     match started {
         Ok(run) => app.assistant.threads.runs.push(ThreadRun {

@@ -531,7 +531,7 @@ fn ping(program: &Path, args: &[String], wait: Duration) -> Result<(), String> {
         let _ = child.kill();
         let _ = child.wait();
     };
-    let outputs = drain(child.stdout.take()).and_then(|out| Ok((out, drain(child.stderr.take())?)));
+    let outputs = drain(child.stdout.take(), false).and_then(|out| Ok((out, drain(child.stderr.take(), true)?)));
     let (stdout, stderr) = match outputs {
         Ok(outputs) => outputs,
         Err(e) => {
@@ -576,9 +576,10 @@ fn ping(program: &Path, args: &[String], wait: Duration) -> Result<(), String> {
     Err(why)
 }
 
-/// Reads one of a child's outputs to its end on a thread of its own, keeping the last 64 KiB, and
-/// sends what it kept when the output ends.
-fn drain(from: Option<impl std::io::Read + Send + 'static>) -> std::io::Result<std::sync::mpsc::Receiver<Vec<u8>>> {
+/// Reads one of a child's outputs to its end on a thread of its own, and sends what it kept when
+/// the output ends: its first 64 KiB, where the reply is, or with `tail`, its last, where an error
+/// is. The rest is read and dropped, so the program never waits on a full pipe.
+fn drain(from: Option<impl std::io::Read + Send + 'static>, tail: bool) -> std::io::Result<std::sync::mpsc::Receiver<Vec<u8>>> {
     const KEEP: usize = 64 * 1024;
     let (send, read) = std::sync::mpsc::channel();
     std::thread::Builder::new().name("connection test output".into()).spawn(move || {
@@ -587,11 +588,19 @@ fn drain(from: Option<impl std::io::Read + Send + 'static>) -> std::io::Result<s
             let mut chunk = [0u8; 8192];
             while let Ok(n) = from.read(&mut chunk) {
                 let Some(read) = chunk.get(..n).filter(|r| !r.is_empty()) else { break };
-                kept.extend_from_slice(read);
-                if kept.len() > KEEP {
-                    kept.drain(..kept.len() - KEEP);
+                if tail {
+                    kept.extend_from_slice(read);
+                    // Trimmed once it holds twice what it keeps, so each byte moves at most once.
+                    if kept.len() > 2 * KEEP {
+                        kept.drain(..kept.len() - KEEP);
+                    }
+                } else if let Some(room) = KEEP.checked_sub(kept.len()) {
+                    kept.extend_from_slice(read.get(..room.min(read.len())).unwrap_or_default());
                 }
             }
+        }
+        if kept.len() > KEEP && tail {
+            kept.drain(..kept.len() - KEEP);
         }
         let _ = send.send(kept);
     })?;
