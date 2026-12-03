@@ -9943,10 +9943,13 @@ mod record_tests {
             progress: Default::default(),
             reach: Default::default(),
         });
+        // The read waits for its turn while this test holds it, so it can't land before it is looked at.
+        let reading = crate::WINDOW_TURN.lock().unwrap_or_else(|e| e.into_inner());
         app.poll_data_downloads();
         assert_eq!(app.ui.page_reads.len(), 1, "read off the frame");
         let tables = |app: &RustGisApp| app.session.project.tables.iter().filter(|t| t.dataset.name == "t").count();
         assert_eq!(tables(&app), 0);
+        drop(reading);
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
         while !app.ui.page_reads.is_empty() {
             assert!(std::time::Instant::now() < deadline, "the table wasn't read");

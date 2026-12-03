@@ -965,6 +965,10 @@ mod tests {
         assert_eq!(app.session.project.tables.iter().map(|t| t.name.as_str()).collect::<Vec<_>>(), ["table"]);
         let points = app.session.map().layer_by_name("points").expect("the GeoParquet is added");
         assert_eq!(points.dataset.features.len(), 3);
+        // A scan asked of one is refused at once, with nothing read.
+        let p = json!({"fileName": "scan.parquet", "data": encoded(GeometryType::None), "as": "scan"});
+        let e = app.run("layer.addDataBytes", p).unwrap_err();
+        assert!(e.contains("\"as\": \"scan\"") && app.reads.job.is_none(), "{e}");
         // A read whose thread can't start isn't decoded on the frame instead: it is refused, to retry.
         app.reads.fail_spawn = true;
         let e = app.run("layer.addDataBytes", json!({"fileName": "again.parquet", "data": encoded(GeometryType::None)})).unwrap_err();

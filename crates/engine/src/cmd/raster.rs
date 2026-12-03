@@ -1079,7 +1079,8 @@ fn bytes_key(name: &str) -> String {
 pub(crate) fn add_bytes_ahead(p: &Value) -> Option<super::reads::ReadWork> {
     let name = bytes_file_name(ps(p, "fileName")?)?.to_string();
     let data = ps(p, "data")?;
-    if !super::layer::is_parquet_name(&name) || decoded_len(data) > MAX_UPLOAD_BYTES {
+    // A scan asked of a Parquet file is refused by the command at once, with nothing read.
+    if !super::layer::is_parquet_name(&name) || decoded_len(data) > MAX_UPLOAD_BYTES || wants_scan(p, &name).is_err() {
         return None;
     }
     let fields = super::layer::chosen_fields(p).ok()?;
@@ -1094,9 +1095,9 @@ pub(crate) fn add_bytes_ahead(p: &Value) -> Option<super::reads::ReadWork> {
 }
 
 /// Whether the desktop app reads `layer.addDataBytes` with `p` ahead, on a thread of its own: a
-/// Parquet file's contents ([`add_bytes_ahead`]).
+/// Parquet file's contents ([`add_bytes_ahead`]), unless the command refuses them at once (a scan).
 pub fn reads_bytes_ahead(p: &Value) -> bool {
-    ps(p, "fileName").and_then(bytes_file_name).is_some_and(super::layer::is_parquet_name)
+    ps(p, "fileName").and_then(bytes_file_name).is_some_and(|name| super::layer::is_parquet_name(name) && wants_scan(p, name).is_ok())
 }
 
 /// Without threads, `layer.addDataBytes` reads where it runs.
