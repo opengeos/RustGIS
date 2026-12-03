@@ -3138,8 +3138,9 @@ fn render_tilted(
             draw_icon(&mut pm, icon, view.pixels_per_point as f32);
         }
     }
-    // Upright markers draw at the view's centre scale, not a band's: their layers' credits too.
-    add_layer_credits(&mut attribution, map, map.ground_res_at(&view.camera) / rustgis_geom::PIXEL_M, |l| stands_up(map, l));
+    // Upright markers and extrusions draw at the view's centre scale, not a band's: the credits of
+    // the layers drawn at that scale too.
+    add_layer_credits(&mut attribution, map, map.ground_res_at(&view.camera) / rustgis_geom::PIXEL_M, |_| true);
     let label_layers = LabelLayers::of(&placed, full_res_rasters);
     let unplaced = if map.label_display.show_unplaced { placed.unplaced } else { Vec::new() };
     let absent = absences.finish();
@@ -3758,8 +3759,9 @@ fn gpu_turned(
         cmds.push(DrawCmd::Points { origin, instances: std::sync::Arc::new(instances) });
         clips.push(CmdClip { upright: true, ..CmdClip::ALL });
     }
-    // Upright markers draw at the view's centre scale, not a band's: their layers' credits too.
-    add_layer_credits(&mut attribution, map, map.ground_res_at(&view.camera) / rustgis_geom::PIXEL_M, |l| stands_up(map, l));
+    // Upright markers and extrusions draw at the view's centre scale, not a band's: the credits of
+    // the layers drawn at that scale too.
+    add_layer_credits(&mut attribution, map, map.ground_res_at(&view.camera) / rustgis_geom::PIXEL_M, |_| true);
     let unplaced = if map.label_display.show_unplaced { placed.unplaced } else { Vec::new() };
     Some(GpuScene {
         clear,
