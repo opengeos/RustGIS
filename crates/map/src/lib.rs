@@ -1415,8 +1415,8 @@ impl Layer {
     }
 
     /// Whether the layer's points, lines or polygon outlines can be obstacles for labels (#3526,
-    /// #3613, #3675): it has some, draws them (not a graphics, cluster or heat map layer), so an obstacle weight above 0
-    /// means something.
+    /// #3613, #3675): it has some, draws them (not a graphics, cluster or heat map layer), so an
+    /// obstacle weight above 0 means something.
     /// The one rule for `labels.placement`'s `obstacleWeight` and the Labeling pane's row.
     pub fn takes_obstacle_weight(&self) -> bool {
         !self.graphics
