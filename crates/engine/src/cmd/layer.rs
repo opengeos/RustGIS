@@ -2083,7 +2083,11 @@ pub(crate) fn dbf_encoding(p: &Value) -> Result<Option<std::borrow::Cow<'_, str>
             let label = label.trim();
             Ok((!label.is_empty()).then_some(std::borrow::Cow::Borrowed(label)))
         }
-        Some(Value::Number(page)) => Ok(Some(std::borrow::Cow::Owned(page.to_string()))),
+        // A code page given as a whole number written as a decimal (932.0) is that code page.
+        Some(Value::Number(page)) => Ok(Some(std::borrow::Cow::Owned(match page.as_f64() {
+            Some(n) if page.as_u64().is_none() && n.fract() == 0.0 && (0.0..=f64::from(u16::MAX)).contains(&n) => format!("{n:.0}"),
+            _ => page.to_string(),
+        }))),
         Some(_) => Err("\"encoding\" must be a string or number"),
     }
 }

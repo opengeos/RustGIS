@@ -67850,7 +67850,10 @@ fn dbf_encoding_override_is_kept_across_add_data_routes() {
 
     let (base, _) = serve_file(dbf, false);
     let mark = s.notice_mark();
-    let added = s.run("layer.addUrl", &json!({"url": format!("{base}/remote.DBF?download=1"), "encoding": 932})).unwrap();
+    // A code page written as a decimal is the same code page; a fraction is no code page.
+    let error = s.run("layer.addUrl", &json!({"url": format!("{base}/remote.DBF?download=1"), "encoding": 932.5})).unwrap_err();
+    assert!(error.contains("unsupported dBASE encoding"), "{error}");
+    let added = s.run("layer.addUrl", &json!({"url": format!("{base}/remote.DBF?download=1"), "encoding": 932.0})).unwrap();
     let table = s.project.table(added["id"].as_u64().unwrap() as u32).unwrap();
     assert_eq!(table.dataset.value(0, 0), &expected);
     assert!(s.notices_since(mark).iter().all(|n| n.loss().is_none() && !n.text.contains("encoding was ignored")));
