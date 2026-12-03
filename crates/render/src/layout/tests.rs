@@ -1742,6 +1742,45 @@ fn frame_plain_under_counts_everything_drawn_but_the_background() {
 }
 
 #[test]
+fn legend_probe_preserves_pending_glyphs_and_leaves_its_own_for_the_layout_draw() {
+    use crate::approximations;
+    use rustgis_data::loss::LossCode;
+    use rustgis_data::{Dataset, Field, FieldType, Geometry, Value};
+
+    let mut map = Map::new("Places map");
+    (map.basemap, map.graticule) = (rustgis_map::Basemap::Blank, false);
+    let center = Coord::new(0.0, 0.0);
+    let mut places = Dataset::new("Places", GeometryType::Point, vec![Field::new("name", FieldType::Text)]);
+    places.push(Some(Geometry::Point(center)), vec![Value::Text("A\u{10fffd}".into())]);
+    let id = map.add_dataset(places);
+    let labels = &mut map.layer_mut(id).unwrap().labels;
+    labels.enabled = true;
+    labels.default.field = "name".into();
+
+    let mut layout = Layout::new("Page", 100.0, 100.0);
+    let frame = layout.add(
+        "Map",
+        (0.0, 0.0, 100.0, 100.0),
+        serde_json::from_value(serde_json::json!({"MapFrame":{"map":map.name,"center":center,"scale":1_000_000.0}})).unwrap(),
+    );
+    let legend_rect = (2.0, 70.0, 25.0, 25.0);
+    layout.add("Legend", legend_rect, serde_json::from_value(serde_json::json!({"Legend":{"frame":frame,"title":"Places"}})).unwrap());
+
+    let (page, said) = crate::shadows_said(|| {
+        approximations::missing_glyphs(['\u{10fffe}']);
+        assert!(frame_plain_under(&mut map, center, 1_000_000.0, (100.0, 100.0), legend_rect, 128));
+        render(&layout, std::slice::from_mut(&mut map), 96.0, &PageInfo::default()).unwrap()
+    });
+    let losses: Vec<_> = said.notices.iter().filter(|n| n.loss == Some(LossCode::DroppedGlyph)).collect();
+    assert_eq!(losses.len(), 2, "{losses:?}");
+    assert!(losses.iter().any(|n| n.starts_with("Text outside any layer: 1 distinct characters") && n.contains("U+10FFFE")), "{losses:?}");
+    assert!(losses.iter().any(|n| n.starts_with("Places: 1 distinct characters") && n.contains("U+10FFFD")), "{losses:?}");
+
+    let (without_probe, _) = crate::shadows_said(|| render(&layout, &mut [map], 96.0, &PageInfo::default()).unwrap());
+    assert!(page.data() == without_probe.data(), "the probe changed the layout pixels");
+}
+
+#[test]
 fn plain_dark_basemaps_keep_the_legend_paper_while_light_ones_clear_it() {
     for body in ["earth", "mars"] {
         for basemap in [rustgis_map::Basemap::Midnight, rustgis_map::Basemap::Paper, rustgis_map::Basemap::Ocean] {

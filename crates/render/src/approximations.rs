@@ -17,9 +17,10 @@ use std::collections::BTreeSet;
 
 use rustgis_data::loss::{LossCode, Note};
 
-/// The most notices a thread (or the relay) keeps unread: a thread whose frames nobody reads (a
-/// pass drawn and thrown away) never holds more.
+/// The most individual notices a thread (or the relay) keeps unread. Glyph losses from further
+/// subjects share one extra notice so a full store still reports their loss code.
 const KEPT: usize = 64;
+const EXTRA_GLYPHS: &str = "\0more-missing-glyphs";
 
 /// One thing approximated: its kind (the layer and what), and what to say of it.
 type Entry = (String, Detail);
@@ -83,10 +84,10 @@ thread_local! {
     static LAYER: RefCell<Option<String>> = const { RefCell::new(None) };
     /// How many dashed lines of [`LAYER`] were drawn solid ([`dashes_drawn_solid`]).
     static SOLID_DASHES: Cell<u32> = const { Cell::new(0) };
-    /// Distinct glyphs actually omitted while drawing, not characters merely measured.
-    static MISSING_GLYPHS: RefCell<MissingGlyphs> = const { RefCell::new(MissingGlyphs {
+    /// Distinct glyphs omitted while drawing. `None` while a layout probe draws.
+    static MISSING_GLYPHS: RefCell<Option<MissingGlyphs>> = const { RefCell::new(Some(MissingGlyphs {
         chars: BTreeSet::new(), more: false, label_left_out: false,
-    }) };
+    })) };
     /// The layout element responsible for text drawn outside a map layer.
     static ELEMENT: RefCell<Option<String>> = const { RefCell::new(None) };
     /// How many points of each layer (by name) a frame left out of the obstacles for labels, since
@@ -131,8 +132,8 @@ impl Relay {
     }
 }
 
-/// Adds `entry` to `to`, unless its kind is there already; `false` when `to` holds [`KEPT`] and
-/// the kind is turned away.
+/// Adds or merges an entry. Past [`KEPT`] subjects, glyph losses share a coded summary at the
+/// end of `to`; other entries are turned away (returns `false`).
 fn add(to: &mut Vec<Entry>, entry: Entry) -> bool {
     if let Some((_, detail)) = to.iter_mut().find(|(k, _)| *k == entry.0) {
         if let (Detail::Glyphs { missing, .. }, Detail::Glyphs { missing: other, .. }) = (detail, entry.1) {
@@ -140,10 +141,20 @@ fn add(to: &mut Vec<Entry>, entry: Entry) -> bool {
         }
         return true;
     }
-    if to.len() >= KEPT {
-        return false;
+    let has_summary = to.last().is_some_and(|(key, _)| key == EXTRA_GLYPHS);
+    let kept = to.len() - usize::from(has_summary);
+    if kept < KEPT && entry.0 != EXTRA_GLYPHS {
+        to.insert(kept, entry);
+        return true;
     }
-    to.push(entry);
+    let Detail::Glyphs { missing, .. } = entry.1 else {
+        return false;
+    };
+    if let Some((_, Detail::Glyphs { missing: total, .. })) = to.last_mut().filter(|(key, _)| key == EXTRA_GLYPHS) {
+        total.merge(missing);
+    } else {
+        to.push((EXTRA_GLYPHS.to_string(), Detail::Glyphs { subject: "Additional drawing text".to_string(), missing }));
+    }
     true
 }
 
@@ -281,13 +292,36 @@ fn flush_stray_dashes() {
 /// Counts distinct unavailable glyphs actually omitted from text or replaced by a marker's
 /// fallback shape. Deduplication also prevents halos and repeated painting from inflating counts.
 pub(crate) fn missing_glyphs(chars: impl IntoIterator<Item = char>) {
-    MISSING_GLYPHS.with(|missing| missing.borrow_mut().add(chars));
+    MISSING_GLYPHS.with(|pending| {
+        if let Some(missing) = pending.borrow_mut().as_mut() {
+            missing.add(chars);
+        }
+    });
 }
 
 /// Records that unsupported text was filtered before tile placement, without counting duplicate
 /// copies of the same label from adjacent tiles.
 pub(crate) fn missing_label_line() {
-    MISSING_GLYPHS.with(|missing| missing.borrow_mut().label_left_out = true);
+    MISSING_GLYPHS.with(|pending| {
+        if let Some(missing) = pending.borrow_mut().as_mut() {
+            missing.label_left_out = true;
+        }
+    });
+}
+
+/// Suspends glyph collection for trial drawings, saving the caller's pending characters.
+pub(crate) struct IgnoreMissingGlyphs(Option<MissingGlyphs>);
+
+impl IgnoreMissingGlyphs {
+    pub(crate) fn start() -> Self {
+        Self(MISSING_GLYPHS.with(|pending| pending.replace(None)))
+    }
+}
+
+impl Drop for IgnoreMissingGlyphs {
+    fn drop(&mut self) {
+        MISSING_GLYPHS.with(|pending| pending.replace(self.0.take()));
+    }
 }
 
 /// Attributes text outside nested map layers to the layout element actually drawn.
@@ -312,7 +346,9 @@ impl Drop for GlyphElement {
 /// Records characters under the layer or element that drew them. Later runs of the same layer's
 /// labels, or later pages with the same element, add distinct characters to the same notice.
 fn flush_missing_glyphs() {
-    let missing = MISSING_GLYPHS.with(|c| std::mem::take(&mut *c.borrow_mut()));
+    let Some(missing) = MISSING_GLYPHS.with(|pending| pending.borrow_mut().as_mut().map(std::mem::take)) else {
+        return;
+    };
     if missing.chars.is_empty() {
         return;
     }
@@ -331,7 +367,11 @@ fn flush_missing_glyphs() {
 /// Forgets the layer being drawn and what it approximated so far, unsaid: a frame stopped
 /// part-way (an error, a cancel) leaves it for no one ([`LayerScope`]).
 fn discard() {
-    MISSING_GLYPHS.with(|c| *c.borrow_mut() = MissingGlyphs::default());
+    MISSING_GLYPHS.with(|pending| {
+        if let Some(missing) = pending.borrow_mut().as_mut() {
+            *missing = MissingGlyphs::default();
+        }
+    });
     SOLID_DASHES.with(|c| c.set(0));
     LAYER.with(|l| *l.borrow_mut() = None);
 }
@@ -681,6 +721,26 @@ mod tests {
 #[cfg(test)]
 mod missing_font_tests {
     use super::*;
+
+    #[test]
+    fn glyph_loss_survives_a_store_full_of_wall_notices() {
+        let (_, said) = crate::shadows_said(|| {
+            for i in 0..KEPT {
+                walls_left_plain(&format!("Layer {i}"), 1);
+            }
+            layer(Some("First labels"));
+            missing_glyphs(['\u{10fffd}', '\u{10fffd}']);
+            layer(Some("Second labels"));
+            missing_glyphs(['\u{10fffd}', '\u{10fffe}']);
+            layer(None);
+        });
+        let losses: Vec<_> = said.notices.iter().filter(|n| n.loss == Some(LossCode::DroppedGlyph)).collect();
+        assert_eq!(losses.len(), 1, "{:?}", said.notices);
+        assert!(losses[0].contains("2 distinct characters"), "{losses:?}");
+        assert!(losses[0].contains("U+10FFFD") && losses[0].contains("U+10FFFE"), "{losses:?}");
+        assert!(losses[0].contains(LossCode::DroppedGlyph.spec().action), "{losses:?}");
+        assert_eq!(said.notices.len(), KEPT + 1, "{:?}", said.notices);
+    }
 
     #[test]
     fn missing_glyph_notices_count_distinct_characters_in_their_layer() {
