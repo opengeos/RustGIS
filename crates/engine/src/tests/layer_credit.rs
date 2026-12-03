@@ -118,6 +118,8 @@ fn a_credit_too_long_for_the_line_is_kept_and_left_out_with_a_notice() {
     let said: Vec<_> = again.notices_since(mark).iter().map(|n| n.text.clone()).filter(|t| t.contains("credit line")).collect();
     assert_eq!(said.len(), 1, "{said:?}");
     assert!(said[0].contains("1 of the map's credits left out of its credit line, which holds 500 characters"), "{said:?}");
+    let coded = again.notices_since(mark).iter().filter(|n| n.text.contains("credit line")).filter_map(|n| n.loss()).collect::<Vec<_>>();
+    assert_eq!(coded, [rustgis_data::loss::LossCode::DroppedCopyright]);
     // A credit that fits says nothing.
     again.run("layer.credit", &json!({"layer": "Grid", "credit": "Example Agency"})).unwrap();
     let mark = again.notice_mark();

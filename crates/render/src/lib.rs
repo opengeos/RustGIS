@@ -10517,7 +10517,11 @@ fn draw_export_attribution(pm: &mut Canvas, attribution: &[String], ppp: f32) {
             approximations::note("\0credits cut".to_string(), credit_overrun_notice(tw - w));
         }
         if left_out > 0 {
-            approximations::note("\0credits left out".to_string(), credits_left_out_notice(left_out));
+            approximations::note_loss(
+                "\0credits left out".to_string(),
+                rustgis_data::loss::LossCode::DroppedCopyright,
+                credits_left_out_notice(left_out),
+            );
         }
     }
     draw_attribution(pm, attribution, ppp, (0.0, 0.0));

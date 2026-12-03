@@ -316,10 +316,10 @@ fn credit_row(app: &mut RustGisApp, ui: &mut Ui, l: &Layer) {
 /// What the layer is read from, and the actions on its source: those the layer's menu has, each
 /// where the menu shows it, and Define Projection…, which is here only (#1803).
 fn source(app: &mut RustGisApp, ui: &mut Ui, l: &Layer, t: &Tokens) {
+    credit_row(app, ui, l);
+    ui.add_space(8.0);
     crate::panes::source_details(ui, l, t);
     ui.add_space(8.0);
-    credit_row(app, ui, l);
-    ui.add_space(4.0);
     ui.horizontal_wrapped(|ui| {
         if l.is_streamed() && ui.button(tl!("Load All Features")).clicked() {
             // Read on a thread of its own in the desktop app (see `readjob`).
