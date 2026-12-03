@@ -193,16 +193,19 @@ fn only_a_title_drawn_with_ink_loses_lines() {
     }
 }
 
-/// A title's weight changes the lines it wraps to, so it says what the box has no height for.
+/// A title's weight changes the lines it wraps to, and `null` gives a title without ink its legend's
+/// back, so each says what the box has no height for.
 #[test]
 fn a_titles_weight_says_the_lines_it_loses() {
     let (mut s, legend) = laid_out();
     update(&mut s, legend, json!({"title": LONG, "w": 30, "h": 6})).unwrap();
-    for params in [json!({"titleBold": false}), json!({"titleBold": null})] {
+    for params in [json!({"titleBold": false}), json!({"titleBold": null}), json!({"titleColor": "#00000000"}), json!({"titleColor": null})]
+    {
         let mark = s.notice_mark();
         update(&mut s, legend, params.clone()).unwrap();
         let said: Vec<&str> = s.notices_since(mark).iter().map(|n| n.text.as_str()).collect();
-        assert!(said.iter().any(|t| !t.starts_with("the legend")), "{params}: {said:?}");
+        let drawn = params["titleColor"] != json!("#00000000");
+        assert_eq!(said.iter().any(|t| !t.starts_with("the legend")), drawn, "{params}: {said:?}");
     }
 }
 

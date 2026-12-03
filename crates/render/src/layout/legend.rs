@@ -351,8 +351,8 @@ impl LegendRow<'_> {
         }
     }
 
-    /// How wide its name or label is in a legend `size` times the default whose texts are in
-    /// `face`, in points; 0 for a picture, which has none.
+    /// How wide its name or label is in a legend `size` times the default drawn as `look`, in
+    /// points; 0 for a picture, which has none.
     pub(super) fn text_width(&self, size: f32, look: Look) -> f32 {
         let Look { face, styles, .. } = look;
         let (shown, pt, face) = match self {

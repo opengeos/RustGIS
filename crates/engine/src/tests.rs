@@ -194,6 +194,7 @@ mod layout_legend_font;
 
 #[path = "tests/layout_legend_levels.rs"]
 mod layout_legend_levels;
+
 #[path = "tests/layout_legend_patch.rs"]
 mod layout_legend_patch;
 
