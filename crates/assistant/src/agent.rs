@@ -1136,7 +1136,7 @@ impl Agent {
             let answer = completion.finish_with_budget(s, answer, a.config.tool_output_token_limit);
             let (content, error) = match answer {
                 Ok(text) => (text, false),
-                Err(text) => (text, true),
+                Err(text) => (tools::bounded_json(&serde_json::json!({"error": text}), a.config.tool_output_token_limit), true),
             };
             a.record(call, content.clone(), content, error, Vec::new());
             a.drain(s)
@@ -1971,6 +1971,34 @@ mod tests {
         assert!(*error);
         assert!(result.len() <= 400, "{} bytes: {result}", result.len());
         assert!(result.contains("error"));
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn identify_completion_errors_obey_the_tool_output_budget() {
+        let mut s = identify_session();
+        let mut a = Agent::new(test_cfg(), &s);
+        a.config.tool_output_token_limit = 10;
+        let call = ToolCall {
+            id: "changed-source".into(),
+            name: "run_command".into(),
+            args: json!({"command":"identify","params":{"lon":10.5,"lat":45.5}}),
+        };
+        let engine = tools::policy_call(&call).unwrap().unwrap();
+        let rustgis_engine::policy::Outcome::NeedsApproval(pending) = s.review(&a.scope(), &engine) else {
+            panic!("expected file approval")
+        };
+        a.pending_policy = Some(pending);
+        a.state = State::Calls(std::collections::VecDeque::from([call]), vec![]);
+        a.run_front(&mut s, true);
+        let ahead = a.take_read().unwrap();
+        let answer = ahead.run(&rustgis_engine::analysis::control::Control::new());
+        s.map_mut().layers[0].raster.as_mut().unwrap().path = Some("/changed-source.tif".into());
+        a.finish_read(a.generation(), answer, &mut s);
+        let Entry::Tool { result, error, .. } = a.transcript.last().unwrap() else { panic!("missing error result") };
+        assert!(*error);
+        assert!(result.len() <= 40, "{} bytes: {result}", result.len());
+        assert!(serde_json::from_str::<serde_json::Value>(result).is_ok(), "{result}");
     }
 
     /// An agent thread's report goes on with the run it belongs to, so a chain of reports and
