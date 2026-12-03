@@ -6415,7 +6415,7 @@ fn render_frame(
                         break;
                     }
                     let Some(g) = g else { continue };
-                    let (points, path) = match g {
+                    let (points, outlined) = match g {
                         Geometry::Point(c) => (std::slice::from_ref(c), false),
                         Geometry::MultiPoint(v) => (v.as_slice(), false),
                         // An extruded layer's polygons stand up from their outlines, off the globe:
@@ -6442,7 +6442,7 @@ fn render_frame(
                             }
                         });
                     }
-                    if path {
+                    if outlined {
                         // What the drawing strokes: the view's thinned copy where it uses one, so a line
                         // or outline costs here what it costs there, and an obstacle follows what shows.
                         let Some(Some(shape)) = drawn.get(row) else { continue };
@@ -6515,7 +6515,8 @@ fn render_frame(
                                     {
                                         // A small one is one obstacle over all of it: a dense layer of
                                         // them would otherwise be a sample in nearly every point.
-                                        // Half the side of the screen's box round its own box, turned with the view.
+                                        // Half the side of the screen's box round its own box, turned with the view
+                                        // (an obstacle is a square box, so that reaches its corners).
                                         let (sin, cos) = ctx.view.camera.bearing.to_radians().sin_cos();
                                         let half = extents.get(row).map_or(0.0, |e| {
                                             let (w, h) = (e.width() / ctx.view.camera.res, e.height() / ctx.view.camera.res);

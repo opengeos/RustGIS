@@ -2006,3 +2006,16 @@ fn a_small_polygons_obstacle_covers_it_turned() {
     // A corner of the 7 point square, on the diagonal now upright, and half the 4 point outline.
     assert!(kept.len() == 1 && kept[0].r >= 3.5 * std::f32::consts::SQRT_2 + 2.0 - 0.01, "{kept:?}");
 }
+
+/// A small polygon's one obstacle is a square box, so half its side reaches its corners.
+#[test]
+fn a_small_polygons_obstacle_reaches_its_corners() {
+    let v = view();
+    let mut m = Map::new("Map");
+    parcels(&mut m, &v, &[square((400.0, 300.0), 3.5)], 5);
+    let kept = held(&gathered(&mut m, &v, v));
+    let obstacles = Obstacles::new(kept, v.width as f32, v.height as f32);
+    // Just past the 4 point outline's outer corner, along the diagonal.
+    let corner = [404.8, 304.8, 405.3, 305.3];
+    assert!(obstacles.hits(&corner, 5, (9, 9), None));
+}
