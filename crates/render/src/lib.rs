@@ -6518,7 +6518,9 @@ fn render_frame(
                                         take(x as f32, y as f32, size as f32 / 2.0 + reach * size_factor);
                                     } else {
                                         // Along its rings as the drawing paths them: cut to the picture,
-                                        // and on a globe to what faces the viewer.
+                                        // and on a globe to what faces the viewer. (One polygon's path
+                                        // is built whole, with no Cancel check, as the drawing builds
+                                        // it; the walk along it checks.)
                                         let r = reach * size_factor;
                                         let step = f64::from(if full { MAX_OBSTACLE_REACH } else { r.clamp(1.0, MAX_OBSTACLE_REACH) });
                                         if let Some(path) = ctx.polygon_path(polys) {

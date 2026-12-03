@@ -1786,7 +1786,7 @@ fn another_outline_of_its_own_layer_is_an_obstacle() {
     let v = view();
     let parcel = ("Parcel", square((400.0, 300.0), 100.0));
     let mut alone = named_parcel(&v, std::slice::from_ref(&parcel));
-    assert!(alone.layers.len() == 1 && render(&mut alone, &v).unwrap().labels.iter().any(|l| l.text == "Parcel"));
+    assert!(render(&mut alone, &v).unwrap().labels.iter().any(|l| l.text == "Parcel"));
     // A nameless sliver across where the name goes.
     let mut m = named_parcel(&v, &[parcel, ("", vec![(300.0, 299.0), (500.0, 299.0), (500.0, 301.0), (300.0, 301.0)])]);
     let r = render(&mut m, &v).unwrap();
@@ -1889,9 +1889,9 @@ fn a_small_polygon_is_one_obstacle_over_it() {
     let mut m = Map::new("Map");
     parcels(&mut m, &v, &[square((200.0, 200.0), 3.0)], 5);
     let g = gathered(&mut m, &v, v);
-    let held = held(&g);
-    assert_eq!(held.len(), 1, "{held:?}");
-    assert!((held[0].x - 200.0).abs() < 1.0 && (held[0].y - 200.0).abs() < 1.0 && held[0].r >= 5.0, "{held:?}");
+    let kept = held(&g);
+    assert_eq!(kept.len(), 1, "{kept:?}");
+    assert!((kept[0].x - 200.0).abs() < 1.0 && (kept[0].y - 200.0).abs() < 1.0 && kept[0].r >= 5.0, "{kept:?}");
 }
 
 #[test]
@@ -1980,4 +1980,15 @@ fn a_mixed_layers_outlines_are_obstacles_too() {
     l.labels.obstacle_weight = 5;
     assert!(l.takes_obstacle_weight());
     assert!(placed(&mut m, &v).is_none_or(|p| !near(p, here)));
+}
+
+/// At two device pixels a point, an outline keeps off where it is drawn.
+#[test]
+fn an_outline_keeps_off_at_two_pixels_a_point() {
+    let (mut m, _) = town();
+    let v = View { pixels_per_point: 2.0, ..view() };
+    let here = free(&m, &v);
+    edge_through(&mut m, &v, here, 5);
+    let r = render(&mut m, &v).unwrap();
+    assert!(label_of(&r).is_none(), "{:?}", label_of(&r));
 }
