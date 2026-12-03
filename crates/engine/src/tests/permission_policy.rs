@@ -2397,8 +2397,8 @@ fn permission_policy_full_access_checks_reopened_export_sources() {
     assert!(!dest.exists());
     let view = Call::adapter("view_map", Effects::NONE, json!({}));
     let snapshot = Call::adapter("snapshot", Effects::NONE.with(crate::policy::Effect::Files), json!({"save_path":dest}));
-    pending(&s, &outside, &view);
-    pending(&s, &outside, &snapshot);
+    assert!(matches!(s.review(&outside, &view), Outcome::Allowed));
+    assert!(matches!(s.review(&outside, &snapshot), Outcome::Allowed));
     let allowed = export("Ordinary");
     assert!(matches!(s.review(&full, &allowed), Outcome::Allowed));
     s.run_scoped(full.clone(), &allowed).unwrap();
@@ -2413,53 +2413,82 @@ fn permission_policy_full_access_checks_reopened_export_sources() {
     std::fs::remove_file(protected).unwrap();
     assert!(matches!(s.review(&full, &protected_call), Outcome::Allowed));
     s.run_scoped(full, &protected_call).unwrap();
-    s.run("layer.loadAll", &json!({"layer":"Ordinary"})).unwrap();
-    assert!(matches!(s.review(&outside, &view), Outcome::Allowed));
-    assert!(matches!(s.review(&outside, &snapshot), Outcome::Allowed));
     std::fs::remove_file(ordinary).unwrap();
     std::fs::remove_dir_all(root).unwrap();
 }
 
-/// Looking at already-open local data stays available to the built-in assistant, while
-/// protected paths still need approval.
-#[cfg(not(target_arch = "wasm32"))]
+/// Pictures have the same layer reach as Export Map, even when drawing a window reads its source.
 #[test]
-fn permission_policy_assistant_view_map_binds_local_raster_reads() {
-    if isolate_process_test("tests::permission_policy::permission_policy_assistant_view_map_binds_local_raster_reads") {
-        return;
-    }
+fn permission_policy_images_of_open_layers_do_not_ask() {
+    use rustgis_map::source::{GdalOrigin, PostgisOrigin, SourceLayer};
+
     let mut s = world();
     let (full, ask) = full_and_ask(3671);
     let view = Call::adapter("view_map", Effects::NONE, json!({}));
-    for scope in [&full, &ask] {
-        assert!(matches!(s.review(scope, &view), Outcome::Allowed), "the World Atlas sample");
-    }
+    let snapshot = Call::adapter("snapshot", Effects::NONE, json!({}));
+    let connected = outside_agent(AssistantAccess::Ask);
+    let allows_pictures = |s: &Session, what: &str| {
+        for (scope, level) in [(&full, "Full access"), (&ask, "Ask"), (&connected, "connected Ask")] {
+            for call in [&view, &snapshot] {
+                assert!(matches!(s.review(scope, call), Outcome::Allowed), "{what} at {level}");
+            }
+        }
+    };
+    allows_pictures(&s, "the World Atlas sample");
 
-    let root = std::env::temp_dir().join(format!("rustgis-policy-raster-view-{}", std::process::id()));
-    let plugins = root.join("plugins");
+    // Only the planner is exercised. Source descriptors model the reads without a database,
+    // external driver or remote server.
+    let cities = s.map().layer_by_name("Cities").unwrap().id;
+    let mut source = SourceLayer::default();
+    source.postgis = Some(PostgisOrigin { database: "policy-db".into(), table: "public.cities".into(), crs: None, family: None });
+    s.map_mut().layer_mut(cities).unwrap().source = Some(source);
+    allows_pictures(&s, "a streamed database layer");
+
+    let mut source = SourceLayer::default();
+    source.gdal = Some(GdalOrigin { path: "cities.gdb".into(), layer: "cities".into(), crs: None, family: None });
+    s.map_mut().layer_mut(cities).unwrap().source = Some(source);
+    allows_pictures(&s, "a GDAL-read layer");
+    s.map_mut().layer_mut(cities).unwrap().source = None;
+
+    s.run("layer.addDataBytes", &json!({"fileName":"scene.tif","data":two_class_b64()})).unwrap();
+    let scene = s.map().layer_by_name("scene").unwrap().id;
+    let raster = s.map_mut().layer_mut(scene).unwrap().raster.as_mut().unwrap();
+    raster.tiled = true;
+    raster.path = Some("scene.tif".into());
+    allows_pictures(&s, "a local in-place raster");
+
+    let raster = s.map_mut().layer_mut(scene).unwrap().raster.as_mut().unwrap();
+    raster.tiled = false;
+    raster.in_place = true;
+    raster.path = Some("https://example.invalid/scene.tif".into());
+    allows_pictures(&s, "a remote in-place raster");
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn permission_policy_snapshot_checks_the_save_destination() {
+    use rustgis_map::{TileKind, TileLayer};
+
+    if isolate_process_test("tests::permission_policy::permission_policy_snapshot_checks_the_save_destination") {
+        return;
+    }
+    let (mut s, root) = saved_in_a_folder("snapshot");
+    let plugins = root.join("project/plugins");
     std::fs::create_dir_all(&plugins).unwrap();
     rustgis_plugins::store::set_dir(Some(plugins.clone()));
-    s.run("project.saveAs", &json!({"path":root.join("atlas.rgis")})).unwrap();
-    let path = root.join("scene.tif");
-    std::fs::write(&path, rustgis_data::raster::cog::example(512, 128)).unwrap();
-    let id = s.run("layer.addData", &json!({"path":path,"name":"Scene"})).unwrap()["layer"].as_u64().unwrap() as u32;
-    // Model the large-raster opening, using the small fixture's resident raster as its overview.
-    s.map_mut().layer_mut(id).unwrap().raster.as_mut().unwrap().tiled = true;
-    for scope in [&full, &ask] {
-        assert!(matches!(s.review(scope, &view), Outcome::Allowed), "an ordinary tiled raster");
-    }
-    let outside = outside_agent(AssistantAccess::Ask);
-    let snapshot = Call::adapter("snapshot", Effects::NONE, json!({}));
-    assert!(pending(&s, &outside, &snapshot).review().why.contains("reads files"));
-    let folder = outside_agent(AssistantAccess::ProjectFolder);
-    assert!(matches!(s.review(&folder, &view), Outcome::Allowed));
+    let (full, ask) = full_and_ask(3671);
+    let folder = ask.with_access(AssistantAccess::ProjectFolder);
+    let snapshot = |path: &std::path::Path| Call::adapter("snapshot", Effects::NONE, json!({"save_path":path}));
+    let protected = snapshot(&plugins.join("snapshot.png"));
+    assert!(!pending(&s, &full, &protected).review().remember);
 
-    let protected = plugins.join("scene.tif");
-    std::fs::rename(&path, &protected).unwrap();
-    s.map_mut().layer_mut(id).unwrap().raster.as_mut().unwrap().path = Some(protected.display().to_string());
-    for scope in [&full, &ask, &folder] {
-        assert!(!pending(&s, scope, &view).review().remember, "a protected raster needs one-time approval");
-    }
+    let outside = snapshot(&root.join("snapshot.png"));
+    pending(&s, &folder, &outside);
+    assert!(matches!(s.review(&full, &outside), Outcome::Allowed));
+
+    // Binding the destination must not hide a tile file whose reach is unbound.
+    s.map_mut().tiles.push(TileLayer::new("Local tiles", TileKind::MbTiles, "tiles.mbtiles"));
+    assert!(!pending(&s, &full, &outside).review().remember);
     std::fs::remove_dir_all(root).unwrap();
 }
 

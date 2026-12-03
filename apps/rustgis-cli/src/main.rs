@@ -865,8 +865,8 @@ fn attach_port(args: &[String]) -> Result<Option<u16>, String> {
 
 /// `mcp --attach [PORT]`: the same MCP server, on the desktop app that is already open. The
 /// app's session runs the calls (its MCP Relay command started the listener on 127.0.0.1); this
-/// process relays the protocol only. `--yes` goes along with the connection, so the app applies
-/// the same file and network refusals as the private server does here.
+/// process relays the protocol only. The desktop app applies its configured access level.
+/// The attach flag is sent for compatibility with legacy relays.
 fn attach(port: u16, allow_access: bool, token_file: Option<&str>, timeout: Option<f64>) -> Result<(), String> {
     // The relay wrote the run's token where only this user can read it; carrying it in the
     // attach message is what proves this is the user's own client, so nothing is pasted. An
@@ -882,7 +882,10 @@ fn attach(port: u16, allow_access: bool, token_file: Option<&str>, timeout: Opti
     if let (Some(secs), Some(params)) = (timeout, hello.get_mut("params").and_then(Value::as_object_mut)) {
         params.insert("timeout_s".into(), json!(secs));
     }
-    writeln!(stream, "{hello}").map_err(|e| format!("telling the app what --yes allows: {e}"))?;
+    writeln!(stream, "{hello}").map_err(|e| format!("sending the attach request to the relay: {e}"))?;
+    if allow_access {
+        eprintln!("rustgis-cli: --yes applies only to legacy relays. The desktop app uses its Connected agent access setting.");
+    }
     eprintln!("rustgis-cli: MCP server ready (the open RustGIS app at 127.0.0.1:{port})");
     let mut input = std::io::BufReader::new(stream.try_clone().map_err(|e| format!("opening the app's replies: {e}"))?);
     let mut stdin = std::io::stdin().lock();

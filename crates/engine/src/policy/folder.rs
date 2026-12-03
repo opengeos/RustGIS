@@ -83,17 +83,6 @@ pub(super) fn stays_inside(s: &Session, node: &Node, folder: &Path) -> bool {
     // Use the owner's binding, including inputs an export reopens.
     let Some(bound) = &node.file_places else { return false };
     let Some(saved_folder) = s.path.as_deref().and_then(Path::parent) else { return false };
-    if matches!(node.op, Op::Adapter("view_map" | "snapshot")) && super::snapshot_save_path(&node.params).is_none() {
-        // The image planner binds only supported readers, including any known companions.
-        return !bound.is_empty()
-            && bound.iter().all(|path| {
-                let Some((parent, name)) = local_path(saved_folder, folder, path) else { return false };
-                match std::fs::symlink_metadata(path) {
-                    Ok(metadata) => visible_file(&metadata) && siblings_allow(&parent, name, Use::Read),
-                    Err(error) => error.kind() == std::io::ErrorKind::NotFound,
-                }
-            });
-    }
     let Op::Command(spec) = &node.op else { return false };
     let Some((how, extensions)) = file_command(spec.id) else { return false };
     let Some(params) = node.params.as_object() else { return false };

@@ -799,7 +799,7 @@ impl<'a> Builder<'a> {
         n.display.operation = n.id().to_string();
         Ok(n)
     }
-    /// Binds the maps the picture actually draws, as well as any local source reads and output.
+    /// Binds the maps the picture draws and applies the same render reach as Export Map.
     fn image_inputs(&self, n: &mut Node, params: &Value) -> Result<crate::cmd::Inputs, String> {
         let context = self.context();
         let mut inputs = if n.id() == "view_map" {
@@ -807,45 +807,22 @@ impl<'a> Builder<'a> {
         } else {
             crate::cmd::tiles::render_inputs(context.map())
         };
-        let mut files = Some(Vec::new());
-        for map in inputs.maps.iter().filter_map(|id| context.project.maps.iter().find(|m| m.instance_id() == *id)) {
-            let tiles = crate::cmd::tiles::render_reach(map);
-            n.effects = n.effects.union(tiles);
-            if tiles.contains(Effect::Files) {
-                // Local tile styles can refer to other files. Tile reads keep their existing policy.
-                files = None;
-            }
-            for layer in &map.layers {
-                if let Some(source) = &layer.source {
-                    let reach = super::effects::source_reach(source);
-                    n.effects = n.effects.union(reach);
-                    if reach.contains(Effect::Files) {
-                        files = files.zip(crate::cmd::whole::file_places(layer)).map(|(mut files, paths)| {
-                            files.extend(paths);
-                            files
-                        });
-                    }
-                }
-                // Zarr slices already hold their pixels. Only advancing time reads their store.
-                if let Some(path) = layer.raster.as_ref().filter(|r| r.reads_in_place()).and_then(|r| r.path.as_deref()) {
-                    let local = rustgis_render::rustgis_tiles::cog::is_local_file(path);
-                    n.effects = n.effects.with(if local { Effect::Files } else { Effect::Network });
-                    if local && let Some(files) = &mut files {
-                        files.push(path.into());
-                    }
-                }
-            }
-        }
+        let render = inputs
+            .maps
+            .iter()
+            .filter_map(|id| context.project.maps.iter().find(|m| m.instance_id() == *id))
+            .fold(Effects::NONE, |reach, map| reach.union(crate::cmd::tiles::render_reach(map)));
+        n.effects = n.effects.union(render);
         if n.id() == "snapshot"
             && let Some(path) = super::snapshot_save_path(params)
         {
             n.effects = n.effects.with(Effect::Files);
             inputs.review_places.push(crate::sources::redact(path));
-            if let Some(files) = &mut files {
-                files.push(path.into());
+            // The destination is known, but tile reads have no complete file binding.
+            if !render.contains(Effect::Files) {
+                inputs.file_places = Some(vec![path.into()]);
             }
         }
-        inputs.file_places = files.filter(|paths| !paths.is_empty());
         Ok(inputs)
     }
 

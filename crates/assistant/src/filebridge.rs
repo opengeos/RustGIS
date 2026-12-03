@@ -47,7 +47,7 @@ pub struct Outcome {
 struct Inner {
     dir: PathBuf,
     stopped: AtomicBool,
-    /// The command file changed since it was last run.
+    /// Whether a settled stamp waits to be polled. Updates are paired with `seen` under its lock.
     changed: AtomicBool,
     /// The command file's [`Stamp`] when last seen.
     seen: Mutex<Option<Stamp>>,
@@ -195,8 +195,8 @@ impl FileBridge {
                     }
                     settling = None;
                     *seen = now;
-                    drop(seen);
                     watch.changed.store(true, SeqCst);
+                    drop(seen);
                     if let Some(wake) = lock(&watch.wake).as_ref() {
                         wake();
                     }
@@ -270,6 +270,10 @@ impl FileBridge {
     /// Runs the command file on `s` if it changed since it was last run, and writes the result
     /// file. `None` when there was nothing to run.
     pub fn poll(&self, s: &mut Session) -> Option<Outcome> {
+        self.poll_with_stamp(s, stamp)
+    }
+
+    fn poll_with_stamp(&self, s: &mut Session, current_stamp: impl FnOnce(&Path) -> Option<Stamp>) -> Option<Outcome> {
         if self.inner.stopped.load(SeqCst) {
             return None;
         }
@@ -277,8 +281,13 @@ impl FileBridge {
             return None;
         }
         let command = self.command_path();
-        let settled = *lock(&self.inner.seen);
-        let current = stamp(&command);
+        // Take the notification and its stamp together. A later publication must remain queued
+        // even when it changes the file before this poll can read it.
+        let (changed, settled) = {
+            let seen = lock(&self.inner.seen);
+            (self.inner.changed.swap(false, SeqCst), *seen)
+        };
+        let current = current_stamp(&command);
         let approval = {
             let mut held = lock(&self.inner.approval);
             if held.as_ref().is_some_and(|a| current == Some(a.stamp) && a.answer.is_none()) {
@@ -288,7 +297,7 @@ impl FileBridge {
         };
         // A notification can arrive while a writer is still replacing the file. Only read the
         // version the watcher saw settle, and check it again after the read.
-        if (!self.inner.changed.swap(false, SeqCst) && approval.is_none()) || current != settled {
+        if (!changed && approval.is_none()) || current != settled {
             return None;
         }
         let script = read_script(&command);
@@ -505,6 +514,14 @@ mod tests {
         }
     }
 
+    /// Publishes a settled script without waiting for the watcher.
+    fn publish_script(b: &FileBridge, script: &str) {
+        write_command(b, script);
+        let mut seen = lock(&b.inner.seen);
+        *seen = stamp(&b.command_path());
+        b.inner.changed.store(true, SeqCst);
+    }
+
     /// A script written to the command file runs on the session as one undo step, and its
     /// outcome lands in the result file; the marker says where the files are while it runs.
     #[test]
@@ -551,19 +568,30 @@ mod tests {
     }
 
     #[test]
+    fn publication_during_the_stamp_check_runs_once_on_the_next_poll() {
+        let mut s = sample();
+        let dir = tempfile::tempdir().unwrap();
+        let b = FileBridge::start_in(dir.path().to_path_buf()).unwrap();
+        publish_script(&b, r#"layer.rename {"layer":"Cities","name":"Earlier"}"#);
+        let skipped = b.poll_with_stamp(&mut s, |path| {
+            publish_script(&b, r#"layer.rename {"layer":"Cities","name":"Latest"}"#);
+            stamp(path)
+        });
+        assert!(skipped.is_none());
+        assert!(b.poll(&mut s).unwrap().success, "the latest publication is still queued");
+        assert!(s.map().layer_by_name("Latest").is_some());
+        assert!(b.poll(&mut s).is_none(), "the same publication does not run again");
+    }
+
+    #[test]
     fn connected_level_applies_before_a_bridge_script_changes_files() {
         let folder = tempfile::tempdir().unwrap();
         let b = FileBridge::start_in(folder.path().into()).unwrap();
         let mut s = sample();
         let output = folder.path().join("cities.geojson");
         let text = format!("share.exportLayer {}", json!({"layer":"Cities","path":output}));
-        let settle_script = |script: &str| {
-            write_command(&b, script);
-            *lock(&b.inner.seen) = stamp(&b.command_path());
-            b.inner.changed.store(true, SeqCst);
-        };
         b.set_access(AssistantAccess::Ask);
-        settle_script(&text);
+        publish_script(&b, &text);
         assert!(b.poll(&mut s).is_none());
         assert!(b.pending().is_some());
         assert!(!output.exists());
@@ -572,7 +600,7 @@ mod tests {
         assert!(output.is_file());
 
         b.set_access(AssistantAccess::Full);
-        settle_script(r#"sql.query {"sql":"SELECT 1"}"#);
+        publish_script(&b, r#"sql.query {"sql":"SELECT 1"}"#);
         assert!(b.poll(&mut s).is_none());
         assert!(b.pending().unwrap().steps.iter().any(|step| step.contains("SELECT 1")));
         b.decide(false);

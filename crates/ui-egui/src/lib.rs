@@ -7646,6 +7646,7 @@ impl RustGisApp {
             // command started later binds it instead of meeting it mid-run (#1626). This runs every
             // frame; after the first call it returns at once.
             earthaccessui::restore(self, ctx);
+            let opened = self.session.opened;
             if let Some(relay) = self.relay.clone() {
                 // A relay started before the first frame has no wake yet; now there is a context
                 // to ask for repaints with.
@@ -7701,6 +7702,10 @@ impl RustGisApp {
                     }
                     None => {}
                 }
+            }
+            if self.session.opened != opened {
+                self.reset_replaced_project();
+                self.sync_after_session_change();
             }
         }
         // A project an agent or a script opened, before the frame draws the old one's fields.
@@ -10394,6 +10399,45 @@ mod record_tests {
         assert_eq!(app.ui.table_reads.len(), 1, "{:?}", app.session.notices);
         // Its held fetches are let go, so its read ends with the test.
         fetches.lock().unwrap().drain(..).for_each(|done| done(Err("the test ended".into())));
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_bridge_project_replacement_retires_pending_table_reads() {
+        let mut app = RustGisApp::with_sample();
+        let url = "https://example.invalid/old.parquet".to_string();
+        let id = app.session.download_started();
+        let params = json!({"url": url});
+        app.ui.table_reads.push(crate::TableRead { id, url, probe: params.clone(), params, slot: Default::default() });
+        let held = std::sync::Arc::downgrade(&app.ui.table_reads[0].slot);
+        let opened = app.session.opened;
+
+        let folder = tempfile::tempdir().unwrap();
+        let bridge = rustgis_assistant::filebridge::FileBridge::start_in(folder.path().into()).unwrap();
+        bridge.set_access(rustgis_assistant::AssistantAccess::Ask);
+        let (wake, changed) = std::sync::mpsc::channel();
+        bridge.set_wake(Box::new(move || {
+            let _ = wake.send(());
+        }));
+        std::fs::write(bridge.command_path(), "project.new {}").unwrap();
+        changed.recv_timeout(std::time::Duration::from_secs(5)).expect("the bridge published the settled script");
+        app.file_bridge = Some(bridge.clone());
+
+        let ctx = egui::Context::default();
+        let frame = |app: &mut RustGisApp| {
+            let mut output = ctx.run_ui(egui::RawInput::default(), |ui| app.logic(ui.ctx()));
+            output.textures_delta.clear();
+        };
+        frame(&mut app);
+        assert!(bridge.pending().is_some(), "replacing the project needs approval");
+        assert_eq!(app.session.opened, opened);
+        assert_eq!(app.ui.table_reads.len(), 1);
+        bridge.decide(true);
+        frame(&mut app);
+        assert_ne!(app.session.opened, opened);
+        assert!(app.ui.table_reads.is_empty());
+        assert!(held.upgrade().is_none(), "the old project's read is no longer wanted");
+        assert!(!app.session.download_is_pending(id));
     }
 
     /// Two probes of one address that found different things each go their own way: the one that

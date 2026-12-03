@@ -55,15 +55,6 @@ fn kind(s: &Session, k: &Kind, node: &Node, context: &DecisionContext) -> Decisi
                 Deny
             }
         }
-        Kind::Assistant(_)
-            if node.effects == Effects::NONE.with(Files)
-                && matches!(node.op, Op::Adapter("view_map" | "snapshot"))
-                && super::snapshot_save_path(&node.params).is_none() =>
-        {
-            // Looking at a map can read an already-open layer without prompting. A protected
-            // or unresolved read still needs approval, as does saving the picture.
-            if context.file_access_needs_approval(node) { Ask } else { Allow }
-        }
         Kind::Assistant(access) => at_level(s, *access, node, context, false),
         Kind::Agent { access: AgentAccess::Level(access), users_project, actor } => {
             if node.effects.contains(History) && !owns_history(s, node, *users_project, actor.as_deref()) {

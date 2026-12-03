@@ -230,7 +230,8 @@ start a new project or load the sample in its own session at any level.
 
 To use the already-open desktop project instead, enable its MCP Relay and register
 `rustgis-cli mcp --attach`. Do not combine `--attach` with `--sample`, `--project` or `--data`.
-Attached commands follow the desktop app's **Connected agent access** setting.
+Attached commands follow the desktop app's **Connected agent access** setting. With
+`--attach`, `--yes` applies only to legacy relays.
 
 `mcp-register --client claude` registers the open desktop app's MCP over HTTP with Claude Code,
 for when agents are turned on in the app. Without `--client`, it prints the configuration;
