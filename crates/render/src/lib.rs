@@ -1335,7 +1335,7 @@ impl Ctx<'_> {
                 o => shifted.iter().find(|(x, _)| *x == o).and_then(|(_, p)| p.as_ref()),
             };
             let Some(drawn) = drawn else { continue };
-            let stroke = line_stroke(st, (w * self.ppp).max(0.5));
+            let stroke = line_stroke(st, (w * self.ppp).max(MIN_STROKE_PX));
             let steps = st.dash.and_then(|d| self.dash(&d, drawn));
             solid |= st.dash.is_some() && steps.is_none();
             let period: f32 = steps.iter().flatten().sum();
@@ -1368,6 +1368,7 @@ impl Ctx<'_> {
 
     /// A line's parts in device pixels, for markers along it: each broken where the projection
     /// can't show a point, as the line is drawn.
+    /// (Made whole for a line's parts, with no Cancel check.)
     fn marker_runs(&self, parts: &[Vec<Coord>]) -> Vec<line_markers::Run> {
         let ppp = self.view.pixels_per_point;
         let mut runs = Vec::new();
@@ -6350,7 +6351,7 @@ fn render_frame(
                 return Ok(());
             }
             let (first_label, first_obstacle) = (label_candidates.len(), label_obstacles.len());
-            // Its points as obstacles for labels (#3526), whether or not it labels them: those
+            // Its points and lines as obstacles for labels (#3526, #3613), whether or not it labels them: those
             // drawn, as far as their markers reach. (Clusters and heat maps draw no points.)
             // (A graphics layer's points are its text and images, no obstacle: its symbols draw none.)
             // A layer wholly transparent shows no points to keep off, and takes none of the room of those that do:
@@ -6420,8 +6421,8 @@ fn render_frame(
                         // A line's stretches near the view, as far as its stroke reaches. Once the frame is
                         // full, a line is only checked for a stretch near the view, to count it.
                         let (sym, strokes) = styler.style(row);
-                        let solid = line_obstacle_reach(&sym, strokes, ctx.ppp);
-                        if solid.is_none() && !strokes.iter().any(|s| mark_obstacle_reach(&sym, s).is_some()) {
+                        let lanes = line_obstacle_lanes(&sym, strokes, ctx.ppp);
+                        if lanes.is_empty() && !strokes.iter().any(|s| mark_obstacle_reach(&sym, s).is_some()) {
                             continue;
                         }
                         // Only a line the drawing takes: by its extent, grown by how far its stacked
@@ -6457,8 +6458,13 @@ fn render_frame(
                                 (shows, kept_all) = (true, false);
                                 return false;
                             }
-                            if mask.is_some_and(|m| !mask_shows(m, x, y, r, px_per_point)) {
-                                return true;
+                            if let Some(m) = mask {
+                                // Reading a mask round a wide sample costs by what it reads.
+                                let (shown, read) = mask_shows(m, x, y, r, px_per_point);
+                                line_samples = line_samples.saturating_add(read / MASK_PIXELS_A_SAMPLE);
+                                if !shown {
+                                    return true;
+                                }
                             }
                             shows = true;
                             // A full frame's line is walked no further than its first stretch near the view.
@@ -6483,38 +6489,44 @@ fn render_frame(
                                 }
                             }
                         }
-                        let Some(reach) = solid else {
-                            if shows && !kept_all {
-                                left_out += 1;
-                                full = true;
-                            }
-                            continue;
-                        };
-                        let r = reach * size_factor;
-                        // As far apart as an obstacle reaches, which is no more than the cap, and at least
-                        // a point: obstacles in one point of the screen are one.
-                        let step = if full { MAX_OBSTACLE_REACH } else { r.clamp(1.0, MAX_OBSTACLE_REACH) };
-                        let mut take = |x: f32, y: f32| take(x, y, r);
-                        match &ctx.globe {
-                            // On a globe, along the arcs it is drawn in, a part at a time: a stopped
-                            // frame goes no further, and one part's arcs are held at once. (A part
-                            // is bent whole, with no Cancel check, as the drawing bends it.)
-                            Some(onto) => {
+                        // Its solid strokes, each along where it is drawn.
+                        for &(offset, reach) in &lanes {
+                            let (offset, r) = (offset * size_factor, reach * size_factor);
+                            // As far apart as an obstacle reaches, which is no more than the cap, and at
+                            // least a point: obstacles in one point of the screen are one.
+                            let step = f64::from(if full { MAX_OBSTACLE_REACH } else { r.clamp(1.0, MAX_OBSTACLE_REACH) });
+                            let mut take = |x: f32, y: f32| take(x, y, r);
+                            let on_screen = |c: Coord| Some((c.x, c.y));
+                            // On a globe, along the arcs it is drawn in, and a shifted stroke along its
+                            // shifted line, both a part at a time: a stopped frame goes no further, and
+                            // one part's copy is held at once. (A part is bent or shifted whole, with no
+                            // Cancel check, as the drawing has it.)
+                            if ctx.globe.is_none() && offset == 0.0 {
+                                sample_line(parts, &|c| ctx.screen(c), step, rect, &mut take);
+                            } else {
                                 for part in parts {
                                     if cancel::requested() {
                                         break;
                                     }
-                                    let arcs: Vec<Vec<Coord>> = globe_runs(onto, part)
+                                    let runs = match &ctx.globe {
+                                        Some(onto) => globe_runs(onto, part),
+                                        None => part
+                                            .iter()
+                                            .map(|&c| ctx.screen(c).map(|(x, y)| (x as f32, y as f32)))
+                                            .collect::<Vec<_>>()
+                                            .split(Option::is_none)
+                                            .map(|run| run.iter().flatten().copied().collect())
+                                            .collect(),
+                                    };
+                                    let drawn_at: Vec<Vec<Coord>> = runs
                                         .into_iter()
+                                        .map(|run| if offset == 0.0 { run } else { offset_polyline(&run, offset) })
                                         .map(|run| run.into_iter().map(|(x, y)| Coord::new(f64::from(x), f64::from(y))).collect())
                                         .collect();
-                                    if !sample_line(&arcs, &|c| Some((c.x, c.y)), f64::from(step), rect, &mut take) {
+                                    if !sample_line(&drawn_at, &on_screen, step, rect, &mut take) {
                                         break;
                                     }
                                 }
-                            }
-                            _ => {
-                                sample_line(parts, &|c| ctx.screen(c), f64::from(step), rect, &mut take);
                             }
                         }
                         if shows && !kept_all {
@@ -9716,28 +9728,32 @@ fn mark_obstacle_reach(sym: &Symbol, stroke: &LineStroke) -> Option<f32> {
 /// The least a line is drawn wide, in pixels (`Ctx::line`).
 pub(crate) const MIN_STROKE_PX: f32 = 0.5;
 
-/// How far a line's stroke reaches from its centre line, in points, as it is drawn: half the
-/// widest of its stacked strokes' width, shifted by their offsets (its marks are gathered where each
-/// is drawn, [`mark_obstacle_reach`]). None
-/// where it shows nothing (a clear colour), so is in no label's way. Like a marker's, it counts as
-/// no more than [`MAX_OBSTACLE_REACH`] from the line.
-fn line_obstacle_reach(sym: &Symbol, strokes: &[LineStroke], px_per_point: f32) -> Option<f32> {
+/// The solid strokes a line is drawn with, as obstacles: each one's shift from the line (points,
+/// to the right of its direction) and how far it reaches from there, half its width. Strokes of
+/// one shift are one, the widest; marks are gathered where each is drawn
+/// ([`mark_obstacle_reach`]). Empty where nothing solid shows (a clear colour). Like a marker's, a
+/// reach counts as no more than [`MAX_OBSTACLE_REACH`].
+fn line_obstacle_lanes(sym: &Symbol, strokes: &[LineStroke], px_per_point: f32) -> Vec<(f32, f32)> {
     // (A stroke is drawn at least half a pixel wide, as `Ctx::line` has it.)
     let half = |w: f32| w.max(MIN_STROKE_PX / px_per_point) / 2.0;
-    let reach = if strokes.is_empty() {
-        (sym.stroke.a() > 0).then(|| half(sym.stroke_width))
-    } else {
-        strokes
-            .iter()
-            .filter(|s| s.markers.is_none())
-            .filter_map(|s| {
-                // As `stacked_path` has it: none of no width or a clear colour.
-                let (color, width) = s.resolve(sym);
-                (color.a() > 0 && width > 0.0).then(|| s.offset.abs() + half(width))
-            })
-            .reduce(f32::max)
-    };
-    reach.filter(|r| *r > 0.0 && r.is_finite())
+    let usable = |(offset, reach): (f32, f32)| (offset.is_finite() && reach.is_finite() && reach > 0.0).then_some((offset, reach));
+    if strokes.is_empty() {
+        return (sym.stroke.a() > 0).then(|| (0.0, half(sym.stroke_width))).and_then(usable).into_iter().collect();
+    }
+    let mut lanes: Vec<(f32, f32)> = Vec::new();
+    for s in strokes.iter().filter(|s| s.markers.is_none()) {
+        // As `stacked_path` has it: none of no width or a clear colour.
+        let (color, width) = s.resolve(sym);
+        if color.a() == 0 || width.is_nan() || width <= 0.0 {
+            continue;
+        }
+        let Some((offset, reach)) = usable((s.offset, half(width))) else { continue };
+        match lanes.iter_mut().find(|(o, _)| *o == offset) {
+            Some((_, r)) => *r = r.max(reach),
+            None => lanes.push((offset, reach)),
+        }
+    }
+    lanes
 }
 
 /// Calls `emit` with points along `parts` (lines in map coordinates, put on the screen by
@@ -9831,10 +9847,13 @@ fn max_line_samples() -> usize {
     MAX_LINE_SAMPLES
 }
 
+/// The pixels of a mask read that cost the frame's walk as much as a sample.
+const MASK_PIXELS_A_SAMPLE: usize = 64;
+
 /// Whether `mask`, of a frame's device pixels, shows anything of an obstacle at (`x`, `y`) points
-/// reaching `r`: any pixel of the box round it. (A reach is at most [`MAX_OBSTACLE_REACH`] and
-/// samples lie that far apart, so a line costs about the pixels its stroke covers.)
-fn mask_shows(mask: &tiny_skia::Mask, x: f32, y: f32, r: f32, px_per_point: f64) -> bool {
+/// reaching `r` (any pixel of the box round it, the reach at most [`MAX_OBSTACLE_REACH`]), and the
+/// pixels read to tell.
+fn mask_shows(mask: &tiny_skia::Mask, x: f32, y: f32, r: f32, px_per_point: f64) -> (bool, usize) {
     let r = r.min(MAX_OBSTACLE_REACH);
     let (w, h) = (mask.width() as usize, mask.height() as usize);
     // The pixels from `lo` to `hi` points, within the `n` there are; empty off the picture.
@@ -9843,9 +9862,12 @@ fn mask_shows(mask: &tiny_skia::Mask, x: f32, y: f32, r: f32, px_per_point: f64)
         (px(lo).floor().max(0.0) as usize).min(n)..(px(hi).floor() + 1.0).clamp(0.0, n as f64) as usize
     };
     let across = span(x - r, x + r, w);
-    span(y - r, y + r, h).any(|row| {
+    let mut read = 0;
+    let shown = span(y - r, y + r, h).any(|row| {
+        read += across.len();
         mask.data().get(row * w..(row + 1) * w).and_then(|line| line.get(across.clone())).is_some_and(|px| px.iter().any(|v| *v > 0))
-    })
+    });
+    (shown, read)
 }
 
 /// The fewest obstacles a frame may hold, whatever memory is free: about 60 MB, more than any view

@@ -1241,7 +1241,7 @@ fn a_lines_reach_covers_its_markers_and_its_hairline() {
     let id = road(&mut m, Coord::new(0.0, 0.0), Coord::new(0.1, 0.0), 5);
     let sym = rustgis_map::Symbol { stroke_width: 0.0, ..m.layer(id).unwrap().symbol(0) };
     // Half a pixel, whatever the points in it.
-    assert_eq!(line_obstacle_reach(&sym, &[], 2.0), Some(0.125));
+    assert_eq!(line_obstacle_lanes(&sym, &[], 2.0), [(0.0, 0.125)]);
     let marked: rustgis_map::LineStroke = serde_json::from_value(serde_json::json!({"markers": {"size": 20.0}})).unwrap();
     assert!(mark_obstacle_reach(&sym, &marked).unwrap() >= 12.0, "a 20 point circle reaches past half its size");
 }
@@ -1395,7 +1395,7 @@ fn a_stacked_stroke_of_no_width_is_no_obstacle() {
     let id = road(&mut m, Coord::new(0.0, 0.0), Coord::new(0.1, 0.0), 5);
     let sym = rustgis_map::Symbol { stroke: Rgba::new(0, 0, 0, 255), ..m.layer(id).unwrap().symbol(0) };
     let flat: rustgis_map::LineStroke = serde_json::from_value(serde_json::json!({"width": 0.0})).unwrap();
-    assert_eq!(line_obstacle_reach(&sym, &[flat], 1.0), None);
+    assert!(line_obstacle_lanes(&sym, &[flat], 1.0).is_empty());
 }
 
 /// Marks that are a blank character draw nothing along a line, so keep nothing off.
@@ -1540,7 +1540,7 @@ fn a_strip_of_a_wide_stroke_a_mask_shows_is_found() {
         for row in rows {
             mask.data_mut()[row * 100..(row + 1) * 100].fill(255);
         }
-        mask_shows(&mask, 50.0, 50.0, 20.0, 1.0)
+        mask_shows(&mask, 50.0, 50.0, 20.0, 1.0).0
     };
     assert!(shown(59..61), "a strip below its centre");
     assert!(shown(31..32), "a strip near its edge");
@@ -1644,5 +1644,47 @@ fn a_refused_mark_stays_said_when_a_later_one_merges() {
     render(&mut m, &v).unwrap();
     let said = approximations::take();
     OBSTACLE_LIMIT.with(|l| l.set(None));
+    assert!(said.iter().any(|t| t.starts_with("roads: 1 points or lines")), "{said:?}");
+}
+
+/// A stroke shifted further than an obstacle reaches keeps labels off where it is drawn, on its
+/// side of the line only.
+#[test]
+fn a_far_shifted_stroke_keeps_labels_off_where_it_is_drawn() {
+    let v = view();
+    let (base, _) = town();
+    let here = free(&base, &v);
+    // Eastward, a positive shift is below the line on the screen.
+    for (shift, blocked) in [(60.0_f32, true), (-60.0, false)] {
+        let mut m = base.clone();
+        let id = road(&mut m, at(&v, (here.0 - 300.0, here.1 - 60.0)), at(&v, (here.0 + 300.0, here.1 - 60.0)), 5);
+        let stroke: rustgis_map::LineStroke =
+            serde_json::from_value(serde_json::json!({"color": [0, 0, 0, 255], "width": 4.0, "offset": shift})).unwrap();
+        m.layer_mut(id).unwrap().line_strokes = vec![stroke];
+        let stays = placed(&mut m, &v).is_some_and(|p| near(p, here));
+        assert_eq!(!stays, blocked, "shifted {shift}");
+    }
+}
+
+/// Reading a mask round a wide stroke's samples costs the frame's walk by what it reads.
+#[test]
+fn reading_a_mask_round_wide_samples_counts_against_the_walk() {
+    let (mut m, _) = town();
+    let v = view();
+    let mut d = Dataset::new("area", GeometryType::Polygon, vec![Field::new("name", FieldType::Text)]);
+    let ring: Vec<Coord> = [(0.0, 500.0), (10.0, 500.0), (10.0, 510.0), (0.0, 500.0)].map(|p| at(&v, p)).to_vec();
+    d.push(Some(Geometry::Polygon(vec![vec![ring]])), vec![Value::Null]);
+    let area = m.add_dataset(d);
+    m.layer_mut(area).unwrap().visible = false;
+    let id = road(&mut m, at(&v, (100.0, 100.0)), at(&v, (700.0, 100.0)), 5);
+    let l = m.layer_mut(id).unwrap();
+    l.mask = Some("area".into());
+    l.renderer = rustgis_map::Renderer::Single(rustgis_map::Symbol { stroke_width: 60.0, ..l.symbol(0) });
+    // Far more than its samples, far less than the pixels read round them.
+    LINE_SAMPLES.with(|l| l.set(Some(300)));
+    approximations::take();
+    render(&mut m, &v).unwrap();
+    let said = approximations::take();
+    LINE_SAMPLES.with(|l| l.set(None));
     assert!(said.iter().any(|t| t.starts_with("roads: 1 points or lines")), "{said:?}");
 }

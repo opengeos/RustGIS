@@ -290,10 +290,10 @@ pub fn commands() -> Vec<C> {
             // On a layer whose points or lines aren't obstacles it would do nothing; off is taken anywhere.
             // The rule is the layer's, shared with the Labeling pane's row.
             if obstacle.is_some_and(|w| w > 0) && !layer.takes_obstacle_weight() {
-                return Err(if !points && !lines {
-                    "obstacleWeight is for layers with points or lines: polygons aren't obstacles yet"
-                } else if layer.graphics {
+                return Err(if layer.graphics {
                     "obstacleWeight isn't for a graphics layer: its elements are no obstacle"
+                } else if !points && !lines {
+                    "obstacleWeight is for layers with points or lines: polygons aren't obstacles yet"
                 } else {
                     "obstacleWeight isn't for a cluster or heat map layer: it draws no points or lines"
                 }

@@ -267,7 +267,7 @@ pub(crate) fn draw(pm: &mut Canvas, runs: &[Run], m: &LineMarkers, color: Rgba, 
         }
     };
     let Some(shape) = shape else { return };
-    let stroke = Stroke { width: (width * ppp).max(0.5), line_cap: LineCap::Butt, ..Stroke::default() };
+    let stroke = Stroke { width: (width * ppp).max(crate::MIN_STROKE_PX), line_cap: LineCap::Butt, ..Stroke::default() };
     let offset = f64::from(offset * ppp);
     let near = draw_window(m, width, (offset / f64::from(ppp)) as f32, ppp, (f64::from(pm.width()), f64::from(pm.height())));
     let mut room = MAX_MARKS;
