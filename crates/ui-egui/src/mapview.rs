@@ -213,7 +213,6 @@ pub(crate) fn start_pixel_read(app: &mut RustGisApp, params: &Value) {
     #[cfg(target_arch = "wasm32")]
     ahead.run_async(Box::new(move |answer| {
         *out.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(answer);
-        cache::notify();
     }));
     popup.pixel_read = Some(slot);
 }
