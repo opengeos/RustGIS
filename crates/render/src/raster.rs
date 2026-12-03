@@ -434,7 +434,22 @@ fn draw_in_place_region(
     // Until those can be shared across clipped windows, refuse an oversized window
     // rather than changing the relief at band boundaries.
     if let Some(band) = band.filter(|_| generalisation(&style.renderer).is_none()) {
-        let Some(clipped) = in_view_rows(r, view, place, pm.width(), pm.height(), full_res, band.rows) else { return Ok(false) };
+        // A sparse grid can miss a narrow visible part of a curved projection.
+        // Keep the whole read selection when clipping is uncertain; draw_region
+        // still clips the output rows, and an oversized read is refused normally.
+        let clipped = if let Some(clipped) = in_view_rows(r, view, place, pm.width(), pm.height(), full_res, band.rows) {
+            clipped
+        } else {
+            // Only the projected bounds used by drawing can prove these rows empty.
+            let direct = direct_of(r, place);
+            let Some(((_, ay), (_, by))) = screen_bounds(r, view, place, direct.as_ref()) else { return Ok(false) };
+            let top = (ay.min(by) * view.pixels_per_point).floor();
+            let bottom = (ay.max(by) * view.pixels_per_point).ceil();
+            if top >= band.rows.1 as f64 || bottom <= band.rows.0 as f64 {
+                return Ok(false);
+            }
+            whole_view
+        };
         // Pick the level with the whole view; only its read window is clipped.
         want = InView { per_px: want.per_px, ..clipped };
     }
@@ -1909,6 +1924,40 @@ mod tests {
         }
     }
 
+    /// Near a globe's horizon only one grid column can hit the disc, while pixels still draw.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn output_bands_keep_the_globes_narrow_cap() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("globe.tif");
+        let mut r = crate::testing::grid(Crs::LonLat, (-180.0, 90.0), 360.0 / 2048.0, (2048, 2048), |_, _| 128.0).unwrap();
+        r.transform.pixel_height = -180.0 / 2048.0;
+        rustgis_data::raster::cogwrite::write_file(&r, 0, &path).unwrap();
+        let address = path.to_str().unwrap();
+        let r = rustgis_tiles::cog::raster::overview_blocking(address).unwrap();
+        assert_eq!(r.width, 1024);
+        let view = View {
+            width: 1024.0,
+            height: 512.0,
+            pixels_per_point: 1.0,
+            camera: Camera::new(Coord::new(0.0, 0.0), rustgis_geom::MERCATOR_R * 5.0 / (35.0_f64.sqrt() * 140.0)),
+            sky: false,
+        };
+        let globe = Globe::new(&view.camera, view.width, view.height);
+        let place = Place::Globe(&globe);
+        assert!((globe.disc_radius() - 140.0).abs() < 1e-6);
+        assert!(in_view(&r, &view, place, 1024, 512, true).is_some());
+        assert!(in_view_rows(&r, &view, place, 1024, 512, true, (0, 128)).is_none());
+        let style = RasterStyle { dra: false, ..RasterStyle::default_for(&r) };
+        let mut bands = Pixmap::new(1024, 512).unwrap();
+        export_in_place(&mut bands, address, &r, &style, None, &view, 1.0, place, Lights::default()).unwrap();
+        let mut whole = Pixmap::new(1024, 512).unwrap();
+        assert!(!draw_in_place(&mut whole, address, &r, &style, None, &view, 1.0, true, place, Lights::default()).unwrap());
+        assert!(whole.pixel(512, 124).unwrap().alpha() > 0, "the reference must draw the cap");
+        assert!(bands.pixel(512, 124).unwrap().alpha() > 0, "output bands lost the globe cap");
+        assert!(bands.data() == whole.data(), "output bands changed the globe");
+    }
+
     /// Before output bands, exports used the same grid as a 1× interactive draw.
     #[cfg(not(target_arch = "wasm32"))]
     #[test]
@@ -2058,6 +2107,15 @@ mod tests {
         let mut bands = Pixmap::new(1024, 1024).unwrap();
         assert!(!export_in_place(&mut bands, address, &r, &style, None, &view, 1.0, place, Lights::default()).unwrap());
         assert!(bands.pixels().iter().any(|p| p.alpha() > 0));
+        // Empty output bands must not ask for the oversized whole read window.
+        let mut margin = View { width: 1024.0, height: 2048.0, pixels_per_point: 1.0, camera: view.camera, sky: false };
+        let ((_, top), _) = screen_bounds(&r, &margin, place, None).unwrap();
+        margin.camera.center.y += (300.0 - top) * margin.camera.res;
+        let mut offset = Pixmap::new(1024, 2048).unwrap();
+        export_in_place(&mut offset, address, &r, &style, None, &margin, 1.0, place, Lights::default())
+            .expect("off-raster bands must not require the oversized whole window");
+        assert!(offset.pixels().iter().take(128 * 1024).all(|p| p.alpha() == 0));
+        assert!(offset.pixels().iter().skip(256 * 1024).any(|p| p.alpha() > 0));
         // The same in-place file at a size whose whole read fits, with a
         // nonlinear stretch so separately adjusted bands would differ.
         let fit = View { width: 512.0, height: 512.0, pixels_per_point: 1.0, camera: view.camera, sky: false };
