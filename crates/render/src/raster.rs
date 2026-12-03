@@ -219,7 +219,7 @@ impl ViewStats {
 }
 
 /// Completes each native export band before asking for the next one's tiles. A
-/// band that exceeds the window budget is split, never read from a coarser level.
+/// clipped band that exceeds the window budget is split, never read from a coarser level.
 /// One tile read or one band's sampling can run between cancellation checks.
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn export_in_place(
@@ -280,7 +280,7 @@ fn export_bands(
                 let generation = rustgis_tiles::cache::generation();
                 match draw(pm, &fixed, stats, &band) {
                     Ok(false) => break,
-                    Err(e) if (e == TOO_LARGE || e == GENERALISE_CUT) && end - first > 1 => {
+                    Err(e) if (e == TOO_LARGE || e == GENERALISE_CUT) && generalisation(&style.renderer).is_none() && end - first > 1 => {
                         end = first + (end - first).div_ceil(2);
                         continue;
                     }
@@ -460,7 +460,7 @@ fn draw_in_place_region(
     // (#3143), or a generalised relief smooths (#3145), so the part's edge is drawn as the whole
     // image's.
     let (least, band_halo) = match style.renderer {
-        RasterRenderer::ShadedRelief { flats: Some(f), .. } if f.amount > 0.0 => (f.size.min(Flats::MAX_SIZE) + 1, false),
+        RasterRenderer::ShadedRelief { flats: Some(f), .. } if f.amount > 0.0 && f.size > 0 => (f.size.min(Flats::MAX_SIZE) + 1, false),
         RasterRenderer::ShadedRelief { .. } if band.is_some() && generalisation(&style.renderer).is_none() => (2, true),
         _ => (1, false),
     };
@@ -555,7 +555,9 @@ fn draw_in_place_region(
                 parts.extend(w.raster);
             }
             Err(e) => {
-                whole(pm);
+                if band.is_none() {
+                    whole(pm);
+                }
                 return Err(e);
             }
         }
@@ -2275,18 +2277,20 @@ mod tests {
             sky: false,
         };
         let place = Place::Flat(&Flat::Mercator, "EPSG:3857");
-        let style = RasterStyle {
-            renderer: grey_relief(315.0, 45.0, 100.0, 0.0, 0.0),
-            resampling: Resampling::Bilinear,
-            ..RasterStyle::default_for(&r)
-        };
-        let mut bands = Pixmap::new(317, 389).unwrap();
-        export_in_place(&mut bands, address, &r, &style, None, &view, 1.0, place, Lights::default()).unwrap();
-        let mut whole = Pixmap::new(317, 389).unwrap();
-        assert!(!draw_in_place(&mut whole, address, &r, &style, None, &view, 1.0, true, place, Lights::default()).unwrap());
-        let max = whole.data().iter().zip(bands.data()).map(|(a, b)| a.abs_diff(*b)).max().unwrap();
-        assert_eq!(max, 0);
-        assert!(bands.pixels().iter().any(|p| p.alpha() > 0));
+        for flats in [None, Some(Flats { amount: 1.0, size: 0 })] {
+            let mut renderer = grey_relief(315.0, 45.0, 100.0, 0.0, 0.0);
+            if let RasterRenderer::ShadedRelief { flats: detail, .. } = &mut renderer {
+                *detail = flats;
+            }
+            let style = RasterStyle { renderer, resampling: Resampling::Bilinear, ..RasterStyle::default_for(&r) };
+            let mut bands = Pixmap::new(317, 389).unwrap();
+            export_in_place(&mut bands, address, &r, &style, None, &view, 1.0, place, Lights::default()).unwrap();
+            let mut whole = Pixmap::new(317, 389).unwrap();
+            assert!(!draw_in_place(&mut whole, address, &r, &style, None, &view, 1.0, true, place, Lights::default()).unwrap());
+            let max = whole.data().iter().zip(bands.data()).map(|(a, b)| a.abs_diff(*b)).max().unwrap();
+            assert_eq!(max, 0, "flat-ground detail {flats:?}");
+            assert!(bands.pixels().iter().any(|p| p.alpha() > 0));
+        }
         rustgis_tiles::cog::forget_local_file(address);
     }
 
