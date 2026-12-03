@@ -238,11 +238,12 @@ fn follow_pixels(app: &mut RustGisApp, ctx: &egui::Context) {
     };
     let answer = slot.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take();
     let Some(answer) = answer else {
-        ctx.request_repaint();
+        ctx.request_repaint_after(web_time::Duration::from_millis(100));
         return;
     };
     popup.pixel_read = None;
     if popup.opened != app.session.opened || popup.map != app.session.project.active_map {
+        app.map.popup = None;
         return;
     }
     let answer = answer.and_then(|read| rustgis_engine::cmd::reads::read_land(&mut app.session, read));
@@ -6021,8 +6022,7 @@ mod tests {
     use super::*;
 
     #[cfg(not(target_arch = "wasm32"))]
-    #[test]
-    fn full_resolution_pixel_completion_keeps_later_wms_answers() {
+    fn pixel_app() -> RustGisApp {
         use rustgis_engine::data::raster::{ColorHint, Crs, GeoTransform, Raster};
         let mut app = RustGisApp::new(rustgis_engine::Session::new(rustgis_engine::Project::default()));
         let raster = Raster::new(
@@ -6040,6 +6040,13 @@ mod tests {
         let mut layer = rustgis_engine::map::raster::RasterLayer::from_path(raster, "/nonexistent-rustgis-point/pixel.tif");
         layer.in_place = true;
         app.session.map_mut().add_raster("pixel", layer);
+        app
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn full_resolution_pixel_completion_keeps_later_wms_answers() {
+        let mut app = pixel_app();
         let params = json!({"lon":10.5,"lat":45.5});
         let pending = app.session.run("identify", &json!({"lon":10.5,"lat":45.5,"defer":true})).unwrap();
         assert_eq!(pending["pixelState"], "pending");
@@ -6061,6 +6068,26 @@ mod tests {
         assert_eq!(info["results"][1], remote);
         assert_eq!(info["results"].as_array().unwrap().len(), 2);
         assert!(info.get("attributes").is_none());
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn identify_stale_project_closes_pending_pixel_popup() {
+        let mut app = pixel_app();
+        let id = app.session.map().layers[0].id;
+        let mut popup = Popup::new(
+            json!({"pixelState":"pending","layerId":id}),
+            Coord::new(0., 0.),
+            app.session.project.active_map,
+            app.session.opened,
+        );
+        let slot = crate::Slot::default();
+        *slot.lock().unwrap() = Some(Err("late read".into()));
+        popup.pixel_read = Some(slot);
+        app.map.popup = Some(popup);
+        app.session.opened += 1;
+        follow_pixels(&mut app, &egui::Context::default());
+        assert!(app.map.popup.is_none());
     }
 
     /// The graphics card running out of memory doesn't close the app (#1777): it's noted, and

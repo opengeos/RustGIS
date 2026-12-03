@@ -113,6 +113,14 @@ pub struct Asking {
     child: Option<Box<Asking>>,
 }
 
+struct PendingRead {
+    call: ToolCall,
+    ahead: Option<rustgis_engine::cmd::reads::ReadAhead>,
+    completion: tools::CommandCompletion,
+    opened: u64,
+    map: u64,
+}
+
 pub struct Agent {
     pub config: Config,
     turns: Vec<Turn>,
@@ -129,7 +137,7 @@ pub struct Agent {
     /// Exact operations approved for the rest of this conversation and project generation.
     always: Vec<Remembered>,
     pending_policy: Option<Pending>,
-    pending_read: Option<(ToolCall, Option<rustgis_engine::cmd::reads::ReadAhead>)>,
+    pending_read: Option<PendingRead>,
     conversation: u64,
     live: Arc<tools::Live>,
     system: String,
@@ -1102,7 +1110,7 @@ impl Agent {
         if let Some(child) = &mut self.child {
             return child.take_read();
         }
-        self.pending_read.as_mut()?.1.take()
+        self.pending_read.as_mut()?.ahead.take()
     }
 
     /// Completes only this run's pending call, then resumes its batch. Stopped conversations
@@ -1112,14 +1120,18 @@ impl Agent {
             if generation != a.generation {
                 return Step::Done;
             }
+            if a.read_owner().is_some_and(|(opened, map)| opened != s.opened || map != s.map().instance_id()) {
+                a.interrupt_read_batch();
+                return Step::Done;
+            }
             if let Some(child) = &mut a.child {
                 let step = child.finish_read(child.generation(), read, s);
                 return a.after_child(step, s);
             }
-            let Some((call, _)) = a.pending_read.take() else {
+            let Some(PendingRead { call, mut completion, .. }) = a.pending_read.take() else {
                 return Step::Done;
             };
-            let completion = tools::CommandCompletion::capture(s);
+            completion.resume(s);
             let answer = read.and_then(|read| rustgis_engine::cmd::reads::read_land(s, read));
             let answer = completion.finish_with_budget(s, answer, a.config.tool_output_token_limit);
             let (content, error) = match answer {
@@ -1129,6 +1141,28 @@ impl Agent {
             a.record(call, content.clone(), content, error, Vec::new());
             a.drain(s)
         })
+    }
+
+    fn read_owner(&self) -> Option<(u64, u64)> {
+        self.child
+            .as_ref()
+            .and_then(|child| child.read_owner())
+            .or_else(|| self.pending_read.as_ref().map(|pending| (pending.opened, pending.map)))
+    }
+
+    fn interrupt_read_batch(&mut self) {
+        let why = "Interrupted: the project or active map changed while Identify was reading.";
+        if let Some(child) = &mut self.child {
+            child.interrupt_read_batch();
+        }
+        self.show_child();
+        if let Some(pending) = self.pending_read.take() {
+            self.record(pending.call, why.into(), why.into(), true, Vec::new());
+        }
+        while matches!(&self.state, State::Calls(q, _) if !q.is_empty()) {
+            self.record_front(why.into(), why.into(), true);
+        }
+        self.halt(Entry::Note(Note::new(why)), why, why);
     }
 
     /// Runs (or declines) the first waiting call and records its result.
@@ -1143,15 +1177,26 @@ impl Agent {
         if allow
             && call.name == "run_command"
             && call.args.get("command").and_then(serde_json::Value::as_str).map(str::trim) == Some("identify")
-            && call.args.get("params").and_then(|p| p.get("defer")).and_then(serde_json::Value::as_bool) != Some(true)
+            && call.args.get("params").and_then(|p| p.get("defer")).and_then(rustgis_engine::cmd::bool_value) != Some(true)
             && s.map().layers.iter().any(|l| l.raster.as_ref().is_some_and(|r| r.reads_in_place()))
         {
+            let mut completion = tools::CommandCompletion::capture(s);
             let ahead = tools::policy_call(&call)
                 .and_then(|c| c.ok_or_else(|| "missing identify call".to_string()))
                 .and_then(|engine| s.start_scoped_archive_read(self.scope(), &engine, permit));
             match ahead {
-                Ok(ahead) => self.pending_read = Some((call, Some(ahead))),
-                Err(error) => self.record(call, error.clone(), error, true, Vec::new()),
+                Ok(ahead) => {
+                    if ahead.reads() {
+                        completion.prepared(s);
+                    }
+                    self.pending_read =
+                        Some(PendingRead { call, ahead: Some(ahead), completion, opened: s.opened, map: s.map().instance_id() });
+                }
+                Err(error) => {
+                    let error = completion.finish_with_budget(s, Err(error), tokens).unwrap_or_else(|error| error);
+                    let content = tools::bounded_json(&serde_json::json!({"error": error}), tokens);
+                    self.record(call, content.clone(), content, true, Vec::new());
+                }
             }
             return;
         }
@@ -1717,67 +1762,215 @@ mod tests {
     #[cfg(not(target_arch = "wasm32"))]
     #[test]
     fn identify_waits_for_its_admitted_read_before_running_the_batch_suffix() {
-        use rustgis_engine::data::raster::{ColorHint, Crs, GeoTransform, Raster};
-        for stop in [false, true] {
-            let mut s = Session::new(Project::default());
-            let raster = Raster::new(
-                "pixel",
-                1,
-                1,
-                vec![vec![7.]],
-                GeoTransform { origin_x: 10., origin_y: 46., pixel_width: 1., pixel_height: -1. },
-                Crs::LonLat,
-                None,
-                ColorHint::Gray,
-                "Float32",
-            )
-            .unwrap();
-            let mut layer = rustgis_engine::map::raster::RasterLayer::from_path(raster, "/nonexistent-rustgis-point/pixel.tif");
-            layer.in_place = true;
-            s.map_mut().add_raster("pixel", layer);
-            let mut a = Agent::new(test_cfg(), &s);
-            assert!(matches!(a.ask("identify", &s), Step::Send(_)));
-            let tool = |id: &str, name: &str, args: serde_json::Value| json!({"id":id,"type":"function","function":{"name":name,"arguments":args.to_string()}});
-            let response = json!({"choices":[{"message":{"role":"assistant","content":null,"tool_calls":[
-                tool("pixel","run_command",json!({"command":"identify","params":{"lon":10.5,"lat":45.5}})),
-                tool("suffix","list_layers",json!({}))
-            ]}}]});
-            let step = a.receive(
-                a.generation(),
-                Ok(HttpResponse { status: 200, body: response.to_string().into_bytes(), headers: vec![] }),
-                &mut s,
+        identify_batch("finish");
+        identify_batch("stop");
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn identify_interrupts_batch_after_map_or_project_change() {
+        identify_batch("map");
+        identify_batch("project");
+        identify_batch("child-map");
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn identify_batch(change: &str) {
+        let mut s = identify_session();
+        if change == "finish" {
+            add_refused_wms(&mut s);
+        }
+        let mut a = Agent::new(test_cfg(), &s);
+        assert!(matches!(a.ask("identify", &s), Step::Send(_)));
+        let tool = |id: &str, name: &str, args: serde_json::Value| json!({"id":id,"type":"function","function":{"name":name,"arguments":args.to_string()}});
+        let response = json!({"choices":[{"message":{"role":"assistant","content":null,"tool_calls":[
+            tool("pixel","run_command",json!({"command":"identify","params":{"lon":10.5,"lat":45.5,"mode":"visible"}})),
+            tool("suffix","list_layers",json!({}))
+        ]}}]});
+        let step =
+            a.receive(a.generation(), Ok(HttpResponse { status: 200, body: response.to_string().into_bytes(), headers: vec![] }), &mut s);
+        assert_eq!(step, Step::Confirm, "a source read needs the original file approval");
+        let asked = a.asking().unwrap();
+        let mark = s.notice_mark();
+        assert_eq!(a.decide(&asked, true, false, &mut s), Some(Step::Read));
+        assert!(!a.transcript.iter().any(|entry| matches!(entry, Entry::Tool { .. })));
+        let preparation: Vec<_> = s.notices_since(mark).iter().map(|n| n.text.clone()).collect();
+        if change == "finish" {
+            assert_eq!(preparation.len(), 1, "one WMS reach refusal");
+        }
+        s.notify("unrelated while reading", false);
+        if change == "finish" {
+            let mut unrelated = rustgis_engine::map::Layer::new(
+                0,
+                rustgis_engine::data::Dataset::new("unrelated layer", rustgis_engine::data::GeometryType::Point, vec![]),
             );
-            assert_eq!(step, Step::Confirm, "a source read needs the original file approval");
-            let asked = a.asking().unwrap();
-            assert_eq!(a.decide(&asked, true, false, &mut s), Some(Step::Read));
-            assert!(!a.transcript.iter().any(|entry| matches!(entry, Entry::Tool { .. })));
-            let ahead = a.take_read().unwrap();
-            if stop {
-                a.stop();
+            unrelated.visible = false;
+            s.map_mut().add_layer(unrelated);
+        }
+        if change == "child-map" {
+            let mut parent = Agent::new(test_cfg(), &s);
+            parent.state = State::Calls(
+                std::collections::VecDeque::from([ToolCall { id: "parent-suffix".into(), name: "list_layers".into(), args: json!({}) }]),
+                vec![],
+            );
+            parent.child = Some(Box::new(a));
+            a = parent;
+        }
+        let ahead = a.take_read().unwrap();
+        if change == "stop" {
+            a.stop();
+        }
+        if matches!(change, "map" | "child-map") {
+            s.project.maps.push(rustgis_engine::map::Map::new("other"));
+            s.project.active_map = 1;
+        }
+        if change == "project" {
+            s.opened += 1;
+        }
+        let answer = ahead.run(&rustgis_engine::analysis::control::Control::new());
+        let step = a.finish_read(a.generation(), answer, &mut s);
+        if change != "finish" {
+            assert_eq!(step, Step::Done);
+            if change != "stop" {
+                assert!(a.transcript.iter().any(|entry| matches!(entry, Entry::Tool { name, result, error, .. } if name == "list_layers" && *error && result.contains("Interrupted"))));
             }
-            let answer = ahead.run(&rustgis_engine::analysis::control::Control::new());
-            let step = a.finish_read(a.generation(), answer, &mut s);
-            if stop {
-                assert_eq!(step, Step::Done);
-                assert!(
+            assert!(
                     !a.transcript
                         .iter()
-                        .any(|entry| matches!(entry,Entry::Tool { name,result,.. } if name=="list_layers" && !result.contains("Stopped")))
+                        .any(|entry| matches!(entry,Entry::Tool { name,result,.. } if name=="list_layers" && !result.contains("Stopped") && !result.contains("Interrupted")))
                 );
-            } else {
-                assert!(matches!(step, Step::Send(_)));
-                let tools: Vec<_> = a
-                    .transcript
-                    .iter()
-                    .filter_map(|entry| match entry {
-                        Entry::Tool { name, result, .. } => Some((name.as_str(), result.as_str())),
-                        _ => None,
-                    })
-                    .collect();
-                assert_eq!(tools.iter().map(|(name, _)| *name).collect::<Vec<_>>(), ["run_command", "list_layers"]);
-                assert!(tools[0].1.contains("pixelState") && tools[0].1.contains("failed"));
-            }
+        } else {
+            assert!(matches!(step, Step::Send(_)));
+            let tools: Vec<_> = a
+                .transcript
+                .iter()
+                .filter_map(|entry| match entry {
+                    Entry::Tool { name, result, .. } => Some((name.as_str(), result.as_str())),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(tools.iter().map(|(name, _)| *name).collect::<Vec<_>>(), ["run_command", "list_layers"]);
+            assert!(!tools[0].1.contains("unrelated while reading"));
+            assert!(!tools[0].1.contains("layersAdded"));
+            assert!(tools[0].1.contains(&preparation[0]), "{}", tools[0].1);
+            assert!(tools[0].1.contains("pixelState") && tools[0].1.contains("failed"));
         }
+    }
+
+    fn add_refused_wms(s: &mut Session) {
+        let mut wms = rustgis_engine::map::tiles::TileLayer::new(
+            "refused WMS",
+            rustgis_engine::map::tiles::TileKind::Raster,
+            "https://point-reader.example/wms",
+        );
+        wms.feature_info = Some(rustgis_engine::data::ogc::FeatureInfo {
+            url: "http://127.0.0.1:9/wms".into(),
+            layer: "refused".into(),
+            formats: vec!["application/json".into()].into(),
+            ..Default::default()
+        });
+        wms.feature_info_public = true;
+        s.map_mut().tiles.push(wms);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn identify_without_pixel_io_reports_preparation_refusals_once() {
+        let mut s = identify_session();
+        add_refused_wms(&mut s);
+        let mut a = Agent::new(test_cfg(), &s);
+        assert!(matches!(a.ask("identify", &s), Step::Send(_)));
+        let response = json!({"choices":[{"message":{"role":"assistant","content":null,"tool_calls":[
+            {"id":"outside","type":"function","function":{"name":"run_command","arguments":json!({"command":"identify","params":{"lon":0,"lat":0,"mode":"visible"}}).to_string()}}
+        ]}}]});
+        assert_eq!(
+            a.receive(a.generation(), Ok(HttpResponse { status: 200, body: response.to_string().into_bytes(), headers: vec![] }), &mut s),
+            Step::Read
+        );
+        let ahead = a.take_read().unwrap();
+        assert!(!ahead.reads(), "the click is outside the raster");
+        let answer = ahead.run(&rustgis_engine::analysis::control::Control::new());
+        a.finish_read(a.generation(), answer, &mut s);
+        let result = a
+            .transcript
+            .iter()
+            .find_map(|entry| match entry {
+                Entry::Tool { result, error: false, .. } => Some(result),
+                _ => None,
+            })
+            .unwrap();
+        let result: serde_json::Value = serde_json::from_str(result).unwrap();
+        let notices = result["notices"].as_array().unwrap();
+        assert_eq!(notices.len(), 1, "{result}");
+        let text = notices[0].as_str().unwrap();
+        assert!(text.contains("refused WMS wasn't asked what is here:") && text.contains("127.0.0.1"), "{text}");
+    }
+
+    fn identify_session() -> Session {
+        use rustgis_engine::data::raster::{ColorHint, Crs, GeoTransform, Raster};
+        let mut s = Session::new(Project::default());
+        let raster = Raster::new(
+            "pixel",
+            1,
+            1,
+            vec![vec![7.]],
+            GeoTransform { origin_x: 10., origin_y: 46., pixel_width: 1., pixel_height: -1. },
+            Crs::LonLat,
+            None,
+            ColorHint::Gray,
+            "Float32",
+        )
+        .unwrap();
+        let mut layer = rustgis_engine::map::raster::RasterLayer::from_path(raster, "/nonexistent-rustgis-point/pixel.tif");
+        layer.in_place = true;
+        s.map_mut().add_raster("pixel", layer);
+        s
+    }
+
+    #[test]
+    fn identify_deferred_boolean_aliases_stay_synchronous() {
+        let mut s = identify_session();
+        for defer in [json!(true), json!("true"), json!("yes"), json!("on"), json!("1"), json!(1)] {
+            let mut a = Agent::new(test_cfg(), &s);
+            a.state = State::Calls(
+                std::collections::VecDeque::from([ToolCall {
+                    id: "defer".into(),
+                    name: "run_command".into(),
+                    args: json!({"command":"identify","params":{"lon":10.5,"lat":45.5,"defer":defer}}),
+                }]),
+                vec![],
+            );
+            a.run_front(&mut s, true);
+            assert!(a.pending_read.is_none(), "{defer}");
+            assert!(
+                matches!(a.transcript.last(), Some(Entry::Tool { result, error:false, .. }) if result.contains("pending")),
+                "{defer}: {:?}",
+                a.transcript
+            );
+        }
+    }
+
+    #[test]
+    fn identify_setup_errors_obey_the_tool_output_budget() {
+        let mut s = identify_session();
+        let mut a = Agent::new(test_cfg(), &s);
+        a.config.tool_output_token_limit = 100;
+        let call = ToolCall {
+            id: "bad-mode".into(),
+            name: "run_command".into(),
+            args: json!({"command":"identify","params":{"lon":10.5,"lat":45.5,"mode":"x".repeat(1000)}}),
+        };
+        let engine = tools::policy_call(&call).unwrap().unwrap();
+        let rustgis_engine::policy::Outcome::NeedsApproval(pending) = s.review(&a.scope(), &engine) else {
+            panic!("expected file approval")
+        };
+        a.pending_policy = Some(pending);
+        a.state = State::Calls(std::collections::VecDeque::from([call]), vec![]);
+        a.run_front(&mut s, true);
+        let Entry::Tool { result, error, .. } = a.transcript.last().unwrap() else { panic!("missing error result") };
+        assert!(*error);
+        assert!(result.len() <= 400, "{} bytes: {result}", result.len());
+        assert!(result.contains("error"));
     }
 
     /// An agent thread's report goes on with the run it belongs to, so a chain of reports and

@@ -1030,7 +1030,7 @@ pub(crate) fn poll(app: &mut RustGisApp, ctx: &egui::Context) {
                 follow(app, step, ctx);
             }
         } else {
-            ctx.request_repaint();
+            ctx.request_repaint_after(web_time::Duration::from_millis(100));
         }
     }
     // The reply's text so far, as it streams in.
@@ -1742,4 +1742,23 @@ pub(crate) fn peer_replaced(app: &mut RustGisApp) {
     // Not sent into the peer's project: it stays in the box.
     app.assistant.hold();
     app.assistant.always = false;
+}
+
+#[cfg(test)]
+mod point_read_tests {
+    use super::*;
+
+    #[test]
+    fn identify_pending_point_read_uses_bounded_polling() {
+        let mut app = RustGisApp::new(rustgis_engine::Session::new(rustgis_engine::Project::default()));
+        app.assistant.point_read = Some((0, crate::Slot::default(), rustgis_engine::analysis::control::Control::stoppable()));
+        let ctx = egui::Context::default();
+        let mut delay = std::time::Duration::ZERO;
+        for _ in 0..3 {
+            let mut output = ctx.run_ui(egui::RawInput::default(), |ui| poll(&mut app, ui.ctx()));
+            output.textures_delta.clear();
+            delay = output.viewport_output[&egui::ViewportId::ROOT].repaint_delay;
+        }
+        assert!(delay >= std::time::Duration::from_millis(50) && delay <= std::time::Duration::from_millis(100), "{delay:?}");
+    }
 }

@@ -1052,7 +1052,8 @@ pub struct Point {
 
 /// Opens a point's source and reads it without blocking the caller, including in the browser.
 pub fn point_from_file(file: String, lonlat: Coord, then: Box<dyn FnOnce(Result<Option<Point>, String>) + Send>) {
-    let path = file.clone();
+    let path = split(&file).0.to_string();
+    ask_again_if_dropped(&path);
     with_any_info(
         &path,
         Box::new(move |answer| match answer {
@@ -1104,6 +1105,8 @@ pub fn read_point(info: Arc<Info>, file: String, lonlat: Coord, then: Box<dyn Fn
     let index = (row % th) as usize * tw as usize + (col % tw) as usize;
     let bands = (0..info.layout.bands.max(1)).collect();
     let nodata = info.layout.nodata.map(|v| v as f32);
+    #[cfg(not(target_arch = "wasm32"))]
+    let revision = is_local_file(split(&file).0).then(|| (split(&file).0.to_string(), info.revision.get().cloned()));
     fetch_bands(
         info,
         split(&file).0.to_string(),
@@ -1112,6 +1115,19 @@ pub fn read_point(info: Arc<Info>, file: String, lonlat: Coord, then: Box<dyn Fn
         bands,
         Box::new(move |answer| {
             then(answer.and_then(|picked| {
+                #[cfg(not(target_arch = "wasm32"))]
+                if let Some((path, before)) = revision {
+                    let now = rustgis_data::raster::FileRevision::of(std::path::Path::new(&path));
+                    match (before, now) {
+                        (Some(before), Some(now)) if before == now => {}
+                        (Some(_), Some(_)) => return Err(format!("{path}: the file changed while its pixel was read: identify again")),
+                        _ => {
+                            return Err(format!(
+                                "{path}: its modification details can't be read, so its pixel can't be checked: identify again"
+                            ));
+                        }
+                    }
+                }
                 let picked = picked.first().ok_or("the point's tile was not read")?;
                 let mut values = Vec::with_capacity(picked.len());
                 let mut rounded = Vec::with_capacity(picked.len());
@@ -2374,6 +2390,70 @@ mod tests {
         assert_eq!(clean.rounded, vec![false]);
         forget_file(url);
         crate::cache::clear_fetcher();
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn point_identify_retries_only_dropped_headers() {
+        let _turn = crate::cache::turn();
+        let asked = Arc::new(AtomicU64::new(0));
+        let n = asked.clone();
+        let bytes = cog::example(32, 16);
+        crate::cache::set_fetcher(move |url, done| {
+            n.fetch_add(1, Ordering::SeqCst);
+            let (a, b) = crate::cache::split_range(&url).1.unwrap();
+            done(Ok(bytes[a as usize..((b + 1) as usize).min(bytes.len())].to_vec()));
+        });
+        let file = "https://point-reader.example/retry.tif";
+        let dropped = crate::failure::with_drops("io: Peer disconnected", 5);
+        for (why, retries) in [("http status: 503 (retry after 20 s)", false), (dropped.as_str(), true)] {
+            forget_file(file);
+            infos().lock().unwrap().insert(file.into(), State::Failed(why.into(), Instant::now(), crate::cache::ceiling_for(file)));
+            let answer = point_from_file_blocking(file.into(), Coord::new(0., 0.));
+            assert_eq!(answer.is_ok(), retries, "{answer:?}");
+            assert_eq!(asked.load(Ordering::SeqCst) > 0, retries);
+        }
+        forget_file(file);
+        crate::cache::clear_fetcher();
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn point_identify_strips_local_cube_look() {
+        let _turn = crate::cache::turn();
+        let path = std::env::temp_dir().join(format!("rustgis-point-cube-{}.tif", std::process::id()));
+        std::fs::write(&path, cog::example(32, 16)).unwrap();
+        let url = path.display().to_string();
+        let info = info_blocking(&url).unwrap();
+        let at = info.transformer.to_lonlat(info.layout.transform.to_world(1.5, 0.5)).unwrap();
+        let expected = point_from_file_blocking(url.clone(), at).unwrap().unwrap();
+        forget_file(&url);
+        let actual = point_from_file_blocking(format!("{url}#cube=1"), at);
+        forget_file(&url);
+        std::fs::remove_file(path).unwrap();
+        assert_eq!(actual.unwrap().unwrap(), expected);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn point_identify_rejects_rewritten_local_file() {
+        let _turn = crate::cache::turn();
+        for cached in [false, true] {
+            let path = std::env::temp_dir().join(format!("rustgis-point-rewrite-{}-{cached}.tif", std::process::id()));
+            std::fs::write(&path, cog::example(32, 16)).unwrap();
+            let url = path.display().to_string();
+            let info = info_blocking(&url).unwrap();
+            let at = info.transformer.to_lonlat(info.layout.transform.to_world(1.5, 0.5)).unwrap();
+            if cached {
+                assert_eq!(read_point_blocking(info.clone(), url.clone(), at).unwrap().unwrap().values, [Some(1.)]);
+            }
+            std::fs::remove_file(&path).unwrap();
+            std::fs::write(&path, cog::example(64, 16)).unwrap();
+            let answer = read_point_blocking(info, url.clone(), at);
+            forget_file(&url);
+            std::fs::remove_file(path).unwrap();
+            assert!(answer.is_err_and(|e| e.contains("changed")), "stale header, cached tile: {cached}");
+        }
     }
 
     /// Serves `file` by range to the reads of this test, counting the bytes and requests served;
