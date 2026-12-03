@@ -18,9 +18,14 @@ Before picking work, read [ROADMAP.md](ROADMAP.md) (check Underway) and
 ## Never silent
 - A reader, writer, tool or command that drops, truncates or approximates data says what, how
   much and where: Z values dropped, field names cut, a CRS assumed, features skipped.
-- Report through `Session::notify` (app, CLI, Python `take_notices`) or `ToolResult::messages`,
-  one notice per kind with a count; `eprintln!` alone doesn't count. Unusable results are errors.
-- Test both ways: lossy input gives the notice, clean input none. Existing silent losses are bugs.
+- Report a loss with its code from `rustgis_data::loss::LossCode` (`Session::notify_loss` or
+  `notify_counted` in the engine, `Note::loss` in readers and writers, `LossMessage` in a tool's
+  `ToolResult::losses`), so `--strict`, Python's `DataLossWarning` and MCP's `losses` see it. Plain
+  `Session::notify` is for what isn't a loss: an ignored parameter, a policy, a "may". A loss no
+  code fits gets a new code and its entry in `docs/user-guide/loss-codes.md`. One notice per kind
+  with a count; `eprintln!` alone doesn't count. Unusable results are errors.
+- Test both ways: lossy input gives the notice and its code, clean input none. Existing silent
+  losses are bugs.
 - A file or setting from a newer RustGIS is refused or kept unchanged, never saved again without
   what this version couldn't read; a reader checks the version it is given
   ([saved files](docs/maintaining.md#saved-files-and-settings)).
