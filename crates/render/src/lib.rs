@@ -3003,6 +3003,18 @@ enum Labels<'a> {
 /// Labels farther than this (as a fraction of the centre's scale) are left out of a tilted view.
 const LABEL_MIN_DEPTH_SCALE: f64 = 0.3;
 
+/// Adds to `attribution` the credits (`Layer::credit_shown`) of `map`'s layers that `which` takes
+/// and draw at `scale`, each once and on one line: a credit typed or read with line breaks is
+/// drawn as its words.
+fn add_layer_credits(attribution: &mut Vec<String>, map: &Map, scale: f64, which: impl Fn(&rustgis_map::Layer) -> bool) {
+    for credit in map.layers.iter().filter(|l| which(l) && map.draws_at(l, scale)).filter_map(rustgis_map::Layer::credit_shown) {
+        let credit = credit.split_whitespace().collect::<Vec<_>>().join(" ");
+        if !attribution.contains(&credit) {
+            attribution.push(credit);
+        }
+    }
+}
+
 /// A tilted view, on the CPU: the ground it shows is drawn flat in bands
 /// ([`Camera::tilt_bands`]), sharp near and coarser toward the horizon (so far tiles come at
 /// lower zoom), then each screen pixel takes its colour from the band under it, fading into fog
@@ -3126,6 +3138,8 @@ fn render_tilted(
             draw_icon(&mut pm, icon, view.pixels_per_point as f32);
         }
     }
+    // Upright markers draw at the view's centre scale, not a band's: their layers' credits too.
+    add_layer_credits(&mut attribution, map, map.ground_res_at(&view.camera) / rustgis_geom::PIXEL_M, |l| stands_up(map, l));
     let label_layers = LabelLayers::of(&placed, full_res_rasters);
     let unplaced = if map.label_display.show_unplaced { placed.unplaced } else { Vec::new() };
     let absent = absences.finish();
@@ -3744,6 +3758,8 @@ fn gpu_turned(
         cmds.push(DrawCmd::Points { origin, instances: std::sync::Arc::new(instances) });
         clips.push(CmdClip { upright: true, ..CmdClip::ALL });
     }
+    // Upright markers draw at the view's centre scale, not a band's: their layers' credits too.
+    add_layer_credits(&mut attribution, map, map.ground_res_at(&view.camera) / rustgis_geom::PIXEL_M, |l| stands_up(map, l));
     let unplaced = if map.label_display.show_unplaced { placed.unplaced } else { Vec::new() };
     Some(GpuScene {
         clear,
@@ -8008,13 +8024,7 @@ fn render_frame(
     }
     // The credits of the map's tile layers, then those of its other layers drawn at this scale.
     let mut attribution = tile_out.attribution;
-    for credit in map.layers.iter().filter(|l| map.draws_at(l, scale)).filter_map(rustgis_map::Layer::credit_shown) {
-        // One line: a credit typed or read with line breaks is drawn as its words.
-        let credit = credit.split_whitespace().collect::<Vec<_>>().join(" ");
-        if !attribution.contains(&credit) {
-            attribution.push(credit);
-        }
-    }
+    add_layer_credits(&mut attribution, map, scale, |_| true);
     let tiles_pending = tile_out.pending;
     let absent = tile_out.absent;
     let tile_errors: Vec<String> = tile_out.errors.into_iter().chain(absent.iter().cloned()).collect();

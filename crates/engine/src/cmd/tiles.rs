@@ -785,11 +785,12 @@ pub(crate) fn cog_tiles_to_rasters(m: &mut rustgis_map::Map) {
             // anonymous plugin command added takes no saved login, as before.
             l.connection = t.connection.clone();
             l.anonymous = t.anonymous;
-            // Its credit, the layer's own: it stands in for the file's. `TileLayer::repair` has
-            // already cut it to the 500 characters a credit holds and said so; `take` only keeps that.
-            let credit: String = t.attribution.trim().chars().take(rustgis_map::MAX_CREDIT).collect();
+            // Its credit, the layer's own and whole: it stands in for the file's. A layer keeps a
+            // credit of any length it is given by a file, as a project keeps a hand-edited one; one
+            // too long for the credit line is left out of it and said there.
+            let credit = t.attribution.trim();
             if !credit.is_empty() {
-                l.credit = Some(credit);
+                l.credit = Some(credit.to_string());
             }
         }
         // Just over the layer it was drawn over, in its group; under them all without one.
