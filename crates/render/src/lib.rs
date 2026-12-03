@@ -5615,23 +5615,34 @@ fn render_frame(
                 let mut draw_it = |pm: &mut Pixmap, opacity: f32| match address.as_deref() {
                     // Drawn from less than the view needs (a coarser level, tiles that couldn't be
                     // read): shown, and said with the tile errors.
-                    Some(a) => match raster::draw_in_place(pm, a, data, &rl.style, stats, view, opacity, full_res_rasters, place, light) {
-                        Ok(pending) => {
-                            tile_out.pending |= pending;
-                            if pending && !tile_out.pending_in_place.contains(&layer.id) {
-                                tile_out.pending_in_place.push(layer.id);
+                    Some(a) => {
+                        #[cfg(not(target_arch = "wasm32"))]
+                        let result =
+                            if full_res_rasters && !NO_TILE_WAIT.with(std::cell::Cell::get) && !NO_SHADOW_WAIT.with(std::cell::Cell::get) {
+                                raster::export_in_place(pm, a, data, &rl.style, stats, view, opacity, place, light)
+                            } else {
+                                raster::draw_in_place(pm, a, data, &rl.style, stats, view, opacity, full_res_rasters, place, light)
+                            };
+                        #[cfg(target_arch = "wasm32")]
+                        let result = raster::draw_in_place(pm, a, data, &rl.style, stats, view, opacity, full_res_rasters, place, light);
+                        match result {
+                            Ok(pending) => {
+                                tile_out.pending |= pending;
+                                if pending && !tile_out.pending_in_place.contains(&layer.id) {
+                                    tile_out.pending_in_place.push(layer.id);
+                                }
+                            }
+                            Err(e) => {
+                                let e = format!("{}: {e}", layer.name);
+                                if !tile_out.errors.contains(&e) {
+                                    tile_out.errors.push(e.clone());
+                                }
+                                if !tile_out.partial.iter().any(|(id, _)| *id == layer.id) {
+                                    tile_out.partial.push((layer.id, e));
+                                }
                             }
                         }
-                        Err(e) => {
-                            let e = format!("{}: {e}", layer.name);
-                            if !tile_out.errors.contains(&e) {
-                                tile_out.errors.push(e.clone());
-                            }
-                            if !tile_out.partial.iter().any(|(id, _)| *id == layer.id) {
-                                tile_out.partial.push((layer.id, e));
-                            }
-                        }
-                    },
+                    }
                     None => raster::draw(pm, data, &rl.style, stats, view, opacity, full_res_rasters, place, light),
                 };
                 if offscreen {

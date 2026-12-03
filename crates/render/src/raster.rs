@@ -135,6 +135,157 @@ pub(crate) fn draw(
     draw_with(pm, r, style, stats, view, opacity, full_res, place, threads, light);
 }
 
+/// One output band, in the whole output's coordinates. Statistics passes retain only
+/// their accumulators; the sampled values belong to this band alone.
+struct OutputBand<'a> {
+    rows: (usize, usize),
+    samples: Option<&'a std::cell::RefCell<ViewStats>>,
+}
+
+/// Two bounded passes over the sampled view: range and sums, then histogram. Sums
+/// follow screen order, as `BandStats::from_values` does for a whole draw.
+#[derive(Default)]
+struct ViewStats {
+    bands: Vec<BandStats>,
+    sums: Vec<(f64, f64)>,
+    histogram: bool,
+}
+
+impl ViewStats {
+    fn add(&mut self, values: &[f32], nb: usize) {
+        if self.bands.is_empty() {
+            self.bands =
+                vec![BandStats { min: f64::INFINITY, max: f64::NEG_INFINITY, categories: Some(Vec::new()), ..BandStats::default() }; nb];
+            self.sums = vec![(0.0, 0.0); nb];
+        }
+        for row in values.chunks_exact(nb) {
+            for ((s, sum), &v) in self.bands.iter_mut().zip(&mut self.sums).zip(row) {
+                if !v.is_finite() {
+                    continue;
+                }
+                let x = f64::from(v);
+                if self.histogram {
+                    let span = s.max - s.min;
+                    let last = rustgis_data::raster::HISTOGRAM_BINS - 1;
+                    let k = last as f64 / if span > 0.0 { span } else { 1.0 };
+                    let bin = rustgis_data::raster::round_positive((x - s.min) * k) as usize;
+                    if let Some(n) = s.histogram.get_mut(bin.min(last)) {
+                        *n += 1;
+                    }
+                } else {
+                    s.count += 1;
+                    if x < s.min {
+                        s.min = x;
+                    }
+                    if x > s.max {
+                        s.max = x;
+                    }
+                    sum.0 += x;
+                    sum.1 += x * x;
+                    if x.fract() != 0.0 {
+                        s.categories = None;
+                    }
+                    if let Some(c) = &mut s.categories {
+                        let category = x as i64 as f64;
+                        if let Err(i) = c.binary_search_by(|v| v.total_cmp(&category)) {
+                            c.insert(i, category);
+                        }
+                        if c.len() > 256 {
+                            s.categories = None;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[cfg(any(test, not(target_arch = "wasm32")))]
+    fn histogram(&mut self) {
+        for (s, sum) in self.bands.iter_mut().zip(&self.sums) {
+            if s.count == 0 {
+                *s = BandStats::default();
+                continue;
+            }
+            s.mean = sum.0 / s.count as f64;
+            s.std_dev = (sum.1 / s.count as f64 - s.mean * s.mean).max(0.0).sqrt();
+            s.histogram = vec![0; rustgis_data::raster::HISTOGRAM_BINS];
+            if let Some(c) = &mut s.categories {
+                c.sort_by(f64::total_cmp);
+            }
+        }
+        self.histogram = true;
+    }
+}
+
+/// Completes each native export band before asking for the next one's tiles. A
+/// band that exceeds the window budget is split, never read from a coarser level.
+/// One tile read or one band's sampling can run between cancellation checks.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn export_in_place(
+    pm: &mut Pixmap,
+    address: &str,
+    r: &Raster,
+    style: &RasterStyle,
+    stats: Option<&[BandStats]>,
+    view: &View,
+    opacity: f32,
+    place: Place,
+    light: Lights,
+) -> Result<bool, String> {
+    let deadline = web_time::Instant::now() + rustgis_data::raster::IN_PLACE_WAIT;
+    let samples = std::cell::RefCell::new(ViewStats::default());
+    let mut fixed = style.clone();
+    fixed.dra = false;
+    let passes = if style.dra { 3 } else { 1 };
+    let height = pm.height() as usize;
+    rustgis_data::progress::begin(height * passes);
+    for pass in 0..passes {
+        let collect = style.dra && pass < 2;
+        let final_stats = samples.borrow().bands.clone();
+        let stats = if style.dra && !collect { Some(final_stats.as_slice()) } else { stats };
+        let mut first = 0;
+        while first < height {
+            let mut end = (first + 128).min(height);
+            let mut idle = 0;
+            loop {
+                rustgis_data::progress::check().map_err(|e| e.to_string())?;
+                if crate::cancel::requested() {
+                    return Err(rustgis_data::DataError::Cancelled.to_string());
+                }
+                let band = OutputBand { rows: (first, end), samples: collect.then_some(&samples) };
+                let generation = rustgis_tiles::cache::generation();
+                match draw_in_place_region(pm, address, r, &fixed, stats, view, opacity, true, place, light, Some(&band)) {
+                    Ok(false) => break,
+                    Err(e) if (e == TOO_LARGE || e == GENERALISE_CUT) && end - first > 1 => {
+                        end = first + (end - first).div_ceil(2);
+                        continue;
+                    }
+                    Err(e) => return Err(e),
+                    Ok(true) => {}
+                }
+                let left = deadline.saturating_duration_since(web_time::Instant::now());
+                if left.is_zero() || idle >= 6 {
+                    return Err("its tiles didn't all arrive before the export stopped waiting".into());
+                }
+                rustgis_tiles::cache::wait_for_news_unless(generation, left.min(web_time::Duration::from_secs(30)), || {
+                    crate::cancel::requested() || rustgis_data::progress::check().is_err()
+                });
+                if generation == rustgis_tiles::cache::generation() {
+                    idle += 1;
+                } else {
+                    idle = 0;
+                }
+            }
+            rustgis_data::progress::step(end - first).map_err(|e| e.to_string())?;
+            first = end;
+        }
+        if collect && pass == 0 {
+            samples.borrow_mut().histogram();
+        }
+    }
+    Ok(false)
+}
+
 /// Screen points a side sampled to find the part of a raster read in place that is in view, and
 /// how finely.
 const WINDOW_GRID: usize = 17;
@@ -177,6 +328,22 @@ pub(crate) fn draw_in_place(
     place: Place,
     light: Lights,
 ) -> Result<bool, String> {
+    draw_in_place_region(pm, address, r, style, stats, view, opacity, full_res, place, light, None)
+}
+
+fn draw_in_place_region(
+    pm: &mut Pixmap,
+    address: &str,
+    r: &Raster,
+    style: &RasterStyle,
+    stats: Option<&[BandStats]>,
+    view: &View,
+    opacity: f32,
+    full_res: bool,
+    place: Place,
+    light: Lights,
+    band: Option<&OutputBand<'_>>,
+) -> Result<bool, String> {
     let bands = style.renderer.bands();
     let own: Vec<BandStats> = match stats {
         Some(_) => Vec::new(),
@@ -185,7 +352,21 @@ pub(crate) fn draw_in_place(
     let stats = stats.unwrap_or(&own);
     // Its cast shadows are only worked out when the overview is the whole image (see
     // `RasterLayer::cast_shadows`), so only it is drawn with them.
-    let whole = |pm: &mut Pixmap| draw(pm, r, style, Some(stats), view, opacity, full_res, place, light);
+    let whole = |pm: &mut Pixmap| {
+        draw_region(
+            pm,
+            r,
+            style,
+            Some(stats),
+            view,
+            opacity,
+            full_res,
+            place,
+            threads_for(pm.width() as usize * pm.height() as usize),
+            light,
+            band,
+        )
+    };
     let full = r.overview.unwrap_or((r.width, r.height));
     if full.0 <= r.width {
         whole(pm);
@@ -202,18 +383,27 @@ pub(crate) fn draw_in_place(
     let info = match rustgis_tiles::cog::info(address) {
         Ok(Some(info)) => info,
         Ok(None) => {
-            whole(pm);
+            if band.is_none() {
+                whole(pm);
+            }
             return Ok(true);
         }
         Err(e) => {
-            whole(pm);
+            if band.is_none() {
+                whole(pm);
+            }
             return Err(e);
         }
     };
-    let Some(want) = in_view(r, view, place, pm.width(), pm.height(), full_res) else {
+    let Some(mut want) = in_view(r, view, place, pm.width(), pm.height(), full_res) else {
         whole(pm);
         return Ok(false);
     };
+    if let Some(band) = band {
+        let Some(clipped) = in_view_rows(r, view, place, pm.width(), pm.height(), full_res, band.rows) else { return Ok(false) };
+        // Pick the level with the whole view; only its read window is clipped.
+        want = InView { per_px: want.per_px, ..clipped };
+    }
     // The coarsest level at least as fine as the view (within a quarter); zoomed in past the full
     // image, the full image.
     let levels = &info.layout.levels;
@@ -265,6 +455,10 @@ pub(crate) fn draw_in_place(
             window = Some((level, cols, rows));
             break;
         }
+        // An export splits again before giving up any of the required padding.
+        if band.is_some() {
+            return Err(if full > least && part(least).is_some() { GENERALISE_CUT } else { TOO_LARGE }.into());
+        }
         // A generalisation reaching farther past the view than the tiles kept hold at the level
         // the view needs (#3145) is read there with as much of its reach as fits, the most that
         // does, rather than the view from a coarser level: said.
@@ -284,7 +478,9 @@ pub(crate) fn draw_in_place(
         level += 1;
     }
     let Some((level, cols, rows)) = window else {
-        whole(pm);
+        if band.is_none() {
+            whole(pm);
+        }
         return Err(TOO_LARGE.into());
     };
     // The image at the overview's level is the overview: reached from a finer level the view
@@ -315,8 +511,18 @@ pub(crate) fn draw_in_place(
             }
         }
     }
+    if band.is_some() {
+        if pending {
+            return Ok(true);
+        }
+        if failed {
+            return Err("some of its tiles couldn't be read".into());
+        }
+    }
     if parts.is_empty() {
-        whole(pm);
+        if band.is_none() {
+            whole(pm);
+        }
         return Ok(pending);
     }
     let mut own_style = style.clone();
@@ -344,7 +550,19 @@ pub(crate) fn draw_in_place(
         }
     } else {
         for part in &parts {
-            draw(pm, part, &own_style, Some(stats), view, opacity, full_res, place, Lights::default());
+            draw_region(
+                pm,
+                part,
+                &own_style,
+                Some(stats),
+                view,
+                opacity,
+                full_res,
+                place,
+                threads_for(pm.width() as usize * pm.height() as usize),
+                Lights::default(),
+                band,
+            );
         }
     }
     match (pending, failed) {
@@ -388,12 +606,17 @@ struct InView {
 /// [`InView`] of a raster drawn into a `width × height` pixmap, from a grid of screen points;
 /// `None` when it isn't in view.
 fn in_view(r: &Raster, view: &View, place: Place, width: u32, height: u32, full_res: bool) -> Option<InView> {
+    in_view_rows(r, view, place, width, height, full_res, (0, height as usize))
+}
+
+fn in_view_rows(r: &Raster, view: &View, place: Place, width: u32, height: u32, full_res: bool, rows: (usize, usize)) -> Option<InView> {
     let k = if view.pixels_per_point >= 1.5 && !full_res { view.pixels_per_point } else { 1.0 };
-    let (vw, vh) = (f64::from(width) / k, f64::from(height) / k);
+    let (vw, vh) = (f64::from(width) / k, (rows.1.min(height as usize) - rows.0) as f64 / k);
     let n = WINDOW_GRID;
     let direct = direct_of(r, place);
-    let at =
-        |i: usize, j: usize| source(r, view, place, direct.as_ref(), k, vw * i as f64 / (n - 1) as f64, vh * j as f64 / (n - 1) as f64);
+    let at = |i: usize, j: usize| {
+        source(r, view, place, direct.as_ref(), k, vw * i as f64 / (n - 1) as f64, rows.0 as f64 / k + vh * j as f64 / (n - 1) as f64)
+    };
     let grid: Vec<Option<(f64, f64)>> = (0..n * n).map(|p| at(p % n, p / n)).collect();
     let (mut c0, mut c1, mut r0, mut r1) = (f64::INFINITY, f64::NEG_INFINITY, f64::INFINITY, f64::NEG_INFINITY);
     let (rw, rh) = (f64::from(r.width), f64::from(r.height));
@@ -456,6 +679,22 @@ fn draw_with(
     place: Place,
     threads: usize,
     light: Lights,
+) {
+    draw_region(pm, r, style, stats, view, opacity, full_res, place, threads, light, None);
+}
+
+fn draw_region(
+    pm: &mut Pixmap,
+    r: &Raster,
+    style: &RasterStyle,
+    stats: Option<&[BandStats]>,
+    view: &View,
+    opacity: f32,
+    full_res: bool,
+    place: Place,
+    threads: usize,
+    light: Lights,
+    band: Option<&OutputBand<'_>>,
 ) {
     // On high-density screens, compute at logical-pixel resolution and scale up (unless asked
     // for full resolution, as exports are): a quarter of the work at 2×.
@@ -525,6 +764,7 @@ fn draw_with(
             clip((ay.max(by) * ppp).ceil(), h) as usize,
         )
     };
+    let (y0, y1) = band.map_or((y0, y1), |b| (y0.max(b.rows.0), y1.min(b.rows.1)));
     if x0 >= x1 || y0 >= y1 {
         return;
     }
@@ -533,7 +773,10 @@ fn draw_with(
     // Exact source positions on a coarse grid, its rows spread over the threads (a projected
     // raster's transformation is most of a frame's work on one, #1792): each position is worked
     // out alone, so the grid is the same on any number.
-    let (gw, gh) = (bw / STEP + 2, bh / STEP + 2);
+    // Exports anchor their interpolation grid to the output, including when a
+    // read window or an output band starts between its grid lines.
+    let (gx0, gy0) = if full_res { (x0 / STEP * STEP, y0 / STEP * STEP) } else { (x0, y0) };
+    let (gw, gh) = ((x1 - gx0) / STEP + 2, (y1 - gy0) / STEP + 2);
     let mut grid = vec![None; gw * gh];
     // (A few points aren't worth a thread.)
     let grid_threads = if gw * gh < 1024 { 1 } else { threads.clamp(1, gh) };
@@ -541,7 +784,7 @@ fn draw_with(
     each_chunk(grid_threads, grid.chunks_mut(grid_rows * gw).enumerate(), |(i, chunk)| {
         for (j, cell) in chunk.iter_mut().enumerate() {
             let (gx, gy) = (j % gw, i * grid_rows + j / gw);
-            *cell = source(r, view, place, direct.as_ref(), k, (x0 + gx * STEP) as f64, (y0 + gy * STEP) as f64);
+            *cell = source(r, view, place, direct.as_ref(), k, (gx0 + gx * STEP) as f64, (gy0 + gy * STEP) as f64);
         }
     });
 
@@ -592,7 +835,8 @@ fn draw_with(
         k,
         rotated: rotated.then_some((centre, sin, cos)),
         x0,
-        y0,
+        y0: gy0,
+        gx0,
         bw,
         grid: &grid,
         gw,
@@ -623,7 +867,7 @@ fn draw_with(
                         let (dx, dy) = (x - centre.0, y - centre.1);
                         source(r, view, place, direct.as_ref(), k, centre.0 + dx * cos - dy * sin, centre.1 + dx * sin + dy * cos)
                     };
-                    (0..gw * gh).map(|i| back(((x0 + i % gw * STEP) as f64, (y0 + i / gw * STEP) as f64))).collect()
+                    (0..gw * gh).map(|i| back(((gx0 + i % gw * STEP) as f64, (gy0 + i / gw * STEP) as f64))).collect()
                 } else {
                     Vec::new()
                 };
@@ -658,6 +902,11 @@ fn draw_with(
             .enumerate(),
         |(i, (((((v, sh), al), am), fl), ro))| pass1.rows(y0 + i * rows, v, sh, al, am, fl, ro),
     );
+
+    if let Some(samples) = band.and_then(|b| b.samples) {
+        samples.borrow_mut().add(&vals, nb);
+        return;
+    }
 
     // Dynamic range adjustment: statistics of the values in view.
     let view_stats: Option<Vec<BandStats>> =
@@ -1151,6 +1400,7 @@ struct Pass1<'a> {
     /// A rotated raster's centre on screen and the sine and cosine of its back-rotation.
     rotated: Option<((f64, f64), f64, f64)>,
     x0: usize,
+    gx0: usize,
     y0: usize,
     bw: usize,
     /// Exact source positions every `STEP` pixels, `gw` to a row.
@@ -1247,7 +1497,7 @@ impl Pass1<'_> {
                         )
                     }
                     None => {
-                        let u = dx as f64 + 0.5;
+                        let u = (px - self.gx0) as f64 + 0.5;
                         let gx = (u / STEP as f64) as usize;
                         let fx = u / STEP as f64 - gx as f64;
                         match (cols.get(gx).copied().flatten(), cols.get(gx + 1).copied().flatten()) {
@@ -1556,6 +1806,152 @@ mod tests {
     use rustgis_map::raster::RasterStyle;
 
     use super::*;
+
+    #[test]
+    fn output_bands_statistics_match_whole_view_statistics() {
+        let values: Vec<f32> =
+            (0..1517).flat_map(|i| [if i % 17 == 0 { f32::NAN } else { (i % 311) as f32 * 0.17 }, (i % 23) as f32]).collect();
+        let mut got = ViewStats::default();
+        for band in values.chunks(182) {
+            got.add(band, 2);
+        }
+        got.histogram();
+        for band in values.chunks(182) {
+            got.add(band, 2);
+        }
+        for (b, s) in got.bands.iter().enumerate() {
+            let whole = BandStats::from_values(&values.iter().skip(b).step_by(2).copied().collect::<Vec<_>>());
+            assert_eq!(*s, whole);
+        }
+    }
+
+    /// Both DRA passes use all screen rows, including the last, short band. The
+    /// changing range makes a stretch computed separately in each band fail.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn output_bands_match_a_whole_draw_with_and_without_dra() {
+        use rustgis_map::raster::Stretch;
+        let r =
+            crate::testing::grid(Crs::WebMercator, (-700.0, 500.0), 2.0, (700, 500), |x, y| (x * 0.13 + y * 0.7).sin() * 50.0 + y).unwrap();
+        let view =
+            View { width: 617.0, height: 389.0, pixels_per_point: 1.0, camera: Camera::new(Coord::new(17.3, 23.7), 2.3), sky: false };
+        let place = Place::Flat(&Flat::Mercator, "EPSG:3857");
+        for dra in [false, true] {
+            for stretch in [Stretch::MinMax, Stretch::HistogramEqualize, Stretch::StandardDeviation { n: 2.0 }] {
+                let style = RasterStyle { dra, stretch, resampling: Resampling::Bilinear, ..RasterStyle::default_for(&r) };
+                let mut whole = Pixmap::new(617, 389).unwrap();
+                let mut bands = whole.clone();
+                draw(&mut whole, &r, &style, None, &view, 0.7, true, place, Lights::default());
+                assert!(!export_in_place(&mut bands, "unused", &r, &style, None, &view, 0.7, place, Lights::default()).unwrap());
+                let max = whole.data().iter().zip(bands.data()).map(|(a, b)| a.abs_diff(*b)).max().unwrap();
+                assert_eq!(max, 0, "DRA {dra}, {stretch:?}");
+                assert!(bands.pixels().iter().any(|p| p.alpha() > 0));
+            }
+        }
+    }
+
+    /// More decoded samples than one window allows, even though the output is
+    /// small. Interleaved unused bands count against the same tile budget.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn output_bands_complete_an_image_too_large_for_one_window() {
+        use rustgis_data::raster::cog::{self, Example};
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("many.tif");
+        std::fs::write(&path, cog::example_with(&Example { size: 1024, tile: 256, bands: 33, ..Example::default() })).unwrap();
+        let address = path.to_str().unwrap();
+        let r = rustgis_tiles::cog::raster::overview_blocking(address).unwrap();
+        assert!(r.width < 1024);
+        let center = lonlat_to_merc(Coord::new(10.5, 45.5));
+        let west = lonlat_to_merc(Coord::new(10.0, 45.5));
+        let view = View {
+            width: 1024.0,
+            height: 1024.0,
+            pixels_per_point: 1.0,
+            camera: Camera::new(center, (center.x - west.x) * 2.0 / 1024.0),
+            sky: false,
+        };
+        let style = RasterStyle::default_for(&r);
+        let place = Place::Flat(&Flat::Mercator, "EPSG:3857");
+        let mut whole = Pixmap::new(1024, 1024).unwrap();
+        let mut refused = false;
+        for _ in 0..20 {
+            let generation = rustgis_tiles::cache::generation();
+            match draw_in_place(&mut whole, address, &r, &style, None, &view, 1.0, true, place, Lights::default()) {
+                Err(e) => {
+                    assert_eq!(e, TOO_LARGE);
+                    refused = true;
+                    break;
+                }
+                Ok(false) => panic!("the whole window should exceed the budget"),
+                Ok(true) => {
+                    // test-wait: completion of the legacy draw's requested local tiles.
+                    rustgis_tiles::cache::wait_for_news_unless(generation, web_time::Duration::from_secs(5), || false);
+                }
+            }
+        }
+        assert!(refused);
+        let mut bands = Pixmap::new(1024, 1024).unwrap();
+        assert!(!export_in_place(&mut bands, address, &r, &style, None, &view, 1.0, place, Lights::default()).unwrap());
+        assert!(bands.pixels().iter().any(|p| p.alpha() > 0));
+        // The same in-place file at a size whose whole read fits, with a
+        // nonlinear stretch so separately adjusted bands would differ.
+        let fit = View { width: 512.0, height: 512.0, pixels_per_point: 1.0, camera: view.camera, sky: false };
+        for dra in [false, true] {
+            let mut style = style.clone();
+            style.dra = dra;
+            style.stretch = rustgis_map::raster::Stretch::HistogramEqualize;
+            let mut bands = Pixmap::new(512, 512).unwrap();
+            export_in_place(&mut bands, address, &r, &style, None, &fit, 1.0, place, Lights::default()).unwrap();
+            let mut whole = Pixmap::new(512, 512).unwrap();
+            assert!(!draw_in_place(&mut whole, address, &r, &style, None, &fit, 1.0, true, place, Lights::default()).unwrap());
+            let max = whole.data().iter().zip(bands.data()).map(|(a, b)| a.abs_diff(*b)).max().unwrap();
+            assert_eq!(max, 0, "in-place DRA {dra}");
+        }
+        rustgis_tiles::cog::forget_local_file(address);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn output_bands_stop_when_the_export_is_cancelled() {
+        use std::sync::{
+            Arc,
+            atomic::{AtomicU64, Ordering},
+        };
+        struct AfterBand(AtomicU64);
+        impl rustgis_data::progress::Probe for AfterBand {
+            fn cancelled(&self) -> bool {
+                self.0.load(Ordering::Relaxed) >= 128
+            }
+            fn begin(&self, _: u64) {
+                self.0.store(0, Ordering::Relaxed);
+            }
+            fn advance(&self, n: u64) {
+                self.0.fetch_add(n, Ordering::Relaxed);
+            }
+        }
+        let probe = Arc::new(AfterBand(AtomicU64::new(0)));
+        let _installed = rustgis_data::progress::install(Some(probe.clone()));
+        let r = crate::testing::grid(Crs::WebMercator, (-150.0, 150.0), 10.0, (30, 30), |_, _| 50.0).unwrap();
+        let style = RasterStyle::default_for(&r);
+        let view = View { width: 300.0, height: 300.0, pixels_per_point: 1.0, camera: Camera::new(Coord::new(0.0, 0.0), 1.0), sky: false };
+        let mut image = Pixmap::new(300, 300).unwrap();
+        let result = export_in_place(
+            &mut image,
+            "unused",
+            &r,
+            &style,
+            None,
+            &view,
+            1.0,
+            Place::Flat(&Flat::Mercator, "EPSG:3857"),
+            Lights::default(),
+        );
+        assert_eq!(result, Err(rustgis_data::DataError::Cancelled.to_string()));
+        assert_eq!(probe.0.load(Ordering::Relaxed), 128);
+        assert!(image.pixels().iter().take(128 * 300).any(|p| p.alpha() > 0));
+        assert!(image.pixels().iter().skip(128 * 300).all(|p| p.alpha() == 0));
+    }
 
     /// A Shaded Relief without a ramp or rock, lit from `azimuth` and `altitude`.
     fn grey_relief(azimuth: f64, altitude: f64, z_factor: f64, shadow: f64, sky: f64) -> RasterRenderer {
