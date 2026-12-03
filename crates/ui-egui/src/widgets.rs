@@ -723,36 +723,34 @@ pub(crate) fn show_menu<R>(opener: &Response, close: egui::PopupCloseBehavior, a
     // The menu's height last frame.
     let tall = opener.id.with("menu_body_height");
     let scrolls = ctx.data(|d| d.get_temp::<f32>(tall)).is_some_and(|h| h > room);
-    // egui closes a menu on any click in it, its scroll bar's included. A menu that scrolls closes
-    // on a click outside it instead, and closes itself on a click that was pressed on its rows.
-    let rows_close = scrolls && close == egui::PopupCloseBehavior::CloseOnClick;
-    let behavior = if rows_close { egui::PopupCloseBehavior::CloseOnClickOutside } else { close };
-    // Whether the press of the click under way was on the rows: egui forgets where a press was by
-    // the time it reports the click.
-    let pressed_on_rows = opener.id.with("menu_pressed_on_rows");
-    let shown = egui::Popup::menu(opener).close_behavior(behavior).show(|ui| {
+    // Whether the press under way began on the scroll bar: egui forgets where a press was by the
+    // time it reports the click.
+    let on_bar = opener.id.with("menu_press_on_bar");
+    let shown = egui::Popup::menu(opener).close_behavior(close).show(|ui| {
         ui.set_min_width(MENU_MIN_W);
         if scrolls {
             // Beside the rows, not floating over them, so a press on it is told from one on a row.
             ui.spacing_mut().scroll = egui::style::ScrollStyle::solid();
             let scroll = egui::ScrollArea::vertical().max_height(room).show(ui, add);
             ctx.data_mut(|d| d.insert_temp(tall, scroll.content_size.y));
-            if rows_close {
-                // Where the press was, from its own event: by the frame's end the pointer may have
-                // moved on, off the scroll bar onto a row.
-                let press = |e: &egui::Event| match e {
+            // egui closes a menu on a click pressed while it was open, one on its scroll bar
+            // included; it reads that the press was so after drawing the menu. A press on the bar is
+            // forgotten as it is let go, so it only scrolls. Any other click closes the menu, and its
+            // submenus, as egui does. The press let go is settled before a new one this frame.
+            let (rows, menu) = (scroll.inner_rect, ui.min_rect());
+            let (pressed_at, released) = ui.input(|i| {
+                let pressed_at = i.events.iter().find_map(|e| match e {
                     egui::Event::PointerButton { pos, pressed: true, .. } => Some(*pos),
                     _ => None,
-                };
-                let (pressed_at, clicked) = ui.input(|i| (i.events.iter().find_map(press), i.pointer.any_click()));
-                if let Some(at) = pressed_at {
-                    ctx.data_mut(|d| d.insert_temp(pressed_on_rows, scroll.inner_rect.contains(at)));
-                }
-                // As egui's own close on a click: not while a submenu a row opened is open.
-                let deepest = egui::containers::menu::MenuState::is_deepest_open_sub_menu(&ctx, egui::Popup::default_response_id(opener));
-                if clicked && deepest && ctx.data(|d| d.get_temp::<bool>(pressed_on_rows)).unwrap_or(false) {
-                    ui.close();
-                }
+                });
+                (pressed_at, i.events.iter().any(|e| matches!(e, egui::Event::PointerButton { pressed: false, .. })))
+            });
+            if released && ctx.data(|d| d.get_temp::<bool>(on_bar)).unwrap_or(false) {
+                let pressed_while_open = egui::Popup::default_response_id(opener).with("press_started_while_open");
+                ctx.data_mut(|d| d.remove::<bool>(pressed_while_open));
+            }
+            if let Some(at) = pressed_at {
+                ctx.data_mut(|d| d.insert_temp(on_bar, menu.contains(at) && !rows.contains(at)));
             }
             return scroll.inner;
         }
@@ -762,9 +760,8 @@ pub(crate) fn show_menu<R>(opener: &Response, close: egui::PopupCloseBehavior, a
         ctx.data_mut(|d| d.insert_temp(tall, height));
         inner
     });
-    // A press from before the menu opened, or from its last opening, isn't one on its rows.
-    if shown.is_none() || ctx.input(|i| i.pointer.any_click()) {
-        ctx.data_mut(|d| d.remove::<bool>(pressed_on_rows));
+    if shown.is_none() {
+        ctx.data_mut(|d| d.remove::<bool>(on_bar));
     }
     shown.map(|r| r.inner)
 }
