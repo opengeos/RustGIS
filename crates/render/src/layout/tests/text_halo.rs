@@ -71,7 +71,7 @@ fn a_texts_halo_follows_its_spacing_alignment_and_turn() {
         }
     };
     let bounds = |align, spacing, turn| halo_at(&page("IIII", at, true, set(align, spacing, turn))).unwrap().0;
-    let [l, t, r, b] = bounds(TextAlign::Left, 0.0, 0.0);
+    let [l, _, r, _] = bounds(TextAlign::Left, 0.0, 0.0);
     let [sl, _, sr, _] = bounds(TextAlign::Left, 12.0, 0.0);
     // Three gaps of 12 points, a pixel a point at 72 dpi.
     let wider = (sr - sl) as i32 - (r - l) as i32;
@@ -94,9 +94,10 @@ fn a_texts_halo_follows_its_spacing_alignment_and_turn() {
 #[test]
 fn a_texts_halo_leaves_out_the_lines_the_box_does() {
     let at = (10.0, 5.0, 80.0, 8.0);
-    let one = halo_at(&page("HH", at, true, |_| {})).unwrap().0;
-    let many = halo_at(&page("HH\nHH\nHH\nHH\nHH\nHH", at, true, |_| {})).unwrap().0;
-    assert!(many[3] <= one[3] + 40, "{one:?} {many:?}");
+    // The box draws its first line and the one just past it; the rest add nothing.
+    let two = halo_at(&page("HH\nHH", at, true, |_| {})).unwrap();
+    let many = halo_at(&page("HH\nHH\nHH\nHH\nHH\nHH", at, true, |_| {})).unwrap();
+    assert_eq!(many, two);
 }
 
 /// A vector export keeps the halo as copies of the glyphs, one a line, before the text's runs.
