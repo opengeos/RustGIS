@@ -56,7 +56,8 @@ pub(super) fn de_text_halo<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Tex
 /// How one level of a legend's texts is drawn (#3676); unset, as that level always has been.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct LegendLevel {
-    /// None keeps the level's own weight: bold for the title and the names over classes.
+    /// None keeps the level's own weight: bold for the title and the names over classes, regular
+    /// for a one-symbol layer's name and for the class labels.
     #[serde(default, deserialize_with = "crate::symbology::lenient", skip_serializing_if = "Option::is_none")]
     pub bold: Option<bool>,
     /// None draws it in the legend's ink.
