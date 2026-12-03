@@ -10,8 +10,8 @@ use rustgis_geom::{Coord, Extent};
 use rustgis_map::layout::{
     ArrowStyle, COLORBAR_TEXT_PT, ChartLook, ColorScale, ElementKind, FrameShape, GRID_LABEL_PT, Grid, GridKind, INK, LAYOUT_TEXT_SIZE,
     LEGEND_TEXT_PT, Layout, LegendFit, LineHead, MAX_LEGEND_COLUMNS, Orientation, PT_PER_MM, SCALE_BAR_TEXT_PT, ScaleBarFit, ScaleBarStyle,
-    ScaleLabelPosition, ScaleUnits, Section, SectionLine, TableRows, TextAlign, TextCase, TextVAlign, TickSide, UnitLabelPosition,
-    frame_camera, layout_text_in_range, layout_text_scale, legend_columns_in_range,
+    ScaleLabelPosition, ScaleUnits, Section, SectionLine, TableRows, TextAlign, TextCase, TextHalo, TextVAlign, TickSide,
+    UnitLabelPosition, frame_camera, layout_text_in_range, layout_text_scale, legend_columns_in_range,
 };
 use rustgis_map::symbology::LegendEntry;
 use rustgis_map::{Map, Rgba};
@@ -446,6 +446,7 @@ fn draw_page(
         }
     }
     for e in layout.elements.iter().filter(visible) {
+        let _glyph_element = crate::approximations::GlyphElement::new(layout, e);
         // Each element is a layer of the recording, named after it (#1815) and identified by its
         // id: the same layer on every page of a series, whatever other elements draw there.
         pm.layer_with_id(if e.name.trim().is_empty() { e.kind.code() } else { &e.name }, u64::from(e.id));
@@ -593,11 +594,11 @@ fn draw_page(
                     );
                 }
             }
-            ElementKind::NorthArrow { frame: f, style, fill, outline, font, font_name } => {
+            ElementKind::NorthArrow { frame: f, style, fill, outline, font, font_name, halo } => {
                 // Turned with its frame's map.
                 let bearing = frame(*f).map_or(0.0, |fr| fr.2.bearing);
                 let face = text_style(true, false, *font, font_name.as_deref(), TextAlign::Center, 0.0).face;
-                north_arrow(&mut pm, r, *style, *fill, *outline, face, ppp, bearing)
+                north_arrow(&mut pm, r, *style, *fill, *outline, face, *halo, ppp, bearing)
             }
             ElementKind::ScaleBar { frame: f, color, fill, .. } => {
                 if let Some(&(_, mi, cam, _, _)) = frame(*f)
@@ -629,6 +630,8 @@ fn draw_page(
                 sizes,
                 patch_width,
                 patch_height,
+                font,
+                font_name,
             } => {
                 if let Some(&(_, mi, cam, ..)) = frame(*f)
                     && let Some(map) = maps.get(mi)
@@ -670,6 +673,7 @@ fn draw_page(
                         text_size: *text_size,
                         sizes: *sizes,
                         patch: Patch::new(*patch_width, *patch_height),
+                        face: legend_face(*font, font_name.as_deref()),
                     };
                     // Whether a picture was still on its way when the rows were made: the very lookup
                     // that drew the legend, not an earlier one a retry or an eviction could outdate.
@@ -1157,6 +1161,8 @@ pub(crate) fn legend_pin_pages() -> Vec<(Layout, Vec<Map>)> {
             sizes: Default::default(),
             patch_width: rustgis_map::layout::LEGEND_PATCH_WIDTH_PT,
             patch_height: rustgis_map::layout::LEGEND_PATCH_HEIGHT_PT,
+            font: Default::default(),
+            font_name: None,
         };
         f(&mut kind);
         l.add("Legend", at, kind);

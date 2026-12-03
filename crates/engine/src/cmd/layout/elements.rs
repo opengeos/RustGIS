@@ -424,7 +424,7 @@ pub(in crate::cmd::layout) fn add_element(s: &mut Session, p: &Value) -> CmdResu
     }
     // A family is a text's: refused elsewhere, as a legend's left-out layers are, so a script
     // doesn't take it as applied.
-    if !matches!(kind, "text" | "dynamicText" | "northArrow" | "scaleBar") && gives_font(p) {
+    if !matches!(kind, "text" | "dynamicText" | "northArrow" | "scaleBar" | "legend") && gives_font(p) {
         return Err(ONLY_TEXT_FONT.into());
     }
     if kind != "rectangle" && p.get("radius").is_some_and(|v| !v.is_null()) {
@@ -542,6 +542,7 @@ pub(in crate::cmd::layout) fn add_element(s: &mut Session, p: &Value) -> CmdResu
             let patch_height = legend_patch_height_param(p)?.unwrap_or(rustgis_map::layout::LEGEND_PATCH_HEIGHT_PT);
             let one_row = legend_one_row_param(p)?.unwrap_or(false);
             columns_set_elsewhere(one_row, (&column_breaks, true), (columns, true), (fit, true))?;
+            let (font, font_name) = text_font(p, (rustgis_map::layout::FontFamily::Sans, None))?;
             (
                 "Legend",
                 place(p, l, (pw - 70.0, 45.0, 60.0, 80.0))?,
@@ -567,6 +568,8 @@ pub(in crate::cmd::layout) fn add_element(s: &mut Session, p: &Value) -> CmdResu
                     sizes,
                     patch_width,
                     patch_height,
+                    font,
+                    font_name,
                 },
             )
         }
@@ -846,6 +849,9 @@ pub(in crate::cmd::layout) fn add_element(s: &mut Session, p: &Value) -> CmdResu
         }
         ElementKind::ScaleBar { font, font_name, .. } if gives_font(p) => {
             font_warning(*font, font_name.as_deref(), p.get("fallback").is_some_and(|v| !v.is_null()), (false, false))
+        }
+        ElementKind::Legend { font, font_name, .. } if gives_font(p) => {
+            legend_font_warning(*font, font_name.as_deref(), p.get("fallback").is_some_and(|v| !v.is_null()))
         }
         _ => None,
     };
@@ -1152,8 +1158,24 @@ pub fn add_element_reads_frame(kind: &str) -> bool {
 }
 
 /// Keys read by `layout.addElement` for a north arrow (#3074).
-const ADD_NORTH_ARROW_KEYS: &[&str] =
-    &["layout", "kind", "frame", "x", "y", "w", "h", "background", "style", "fill", "outline", "font", "fallback"];
+const ADD_NORTH_ARROW_KEYS: &[&str] = &[
+    "layout",
+    "kind",
+    "frame",
+    "x",
+    "y",
+    "w",
+    "h",
+    "background",
+    "style",
+    "fill",
+    "outline",
+    "font",
+    "fallback",
+    "halo",
+    "haloColor",
+    "haloWidth",
+];
 
 /// Keys read by `layout.addElement` for a scale bar (#3074).
 const ADD_SCALE_BAR_KEYS: &[&str] = &[
@@ -1180,6 +1202,9 @@ const ADD_SCALE_BAR_KEYS: &[&str] = &[
     "fill",
     "font",
     "fallback",
+    "halo",
+    "haloColor",
+    "haloWidth",
 ];
 
 /// Keys read by `layout.addElement` for a legend (#3074).
@@ -1211,6 +1236,8 @@ const ADD_LEGEND_KEYS: &[&str] = &[
     "sizes",
     "patchWidth",
     "patchHeight",
+    "font",
+    "fallback",
     "color",
 ];
 
@@ -1665,7 +1692,7 @@ mod tests {
         let err = s.run("layout.addElement", &json!({"kind": "northArrow", "bold": true})).unwrap_err();
         assert_eq!(
             err,
-            "layout.addElement: a north arrow takes no \"bold\" (it reads layout, kind, frame, x, y, w, h, background, style, fill, outline, font, fallback)"
+            "layout.addElement: a north arrow takes no \"bold\" (it reads layout, kind, frame, x, y, w, h, background, style, fill, outline, font, fallback, halo, haloColor, haloWidth)"
         );
 
         let err = s.run("layout.addElement", &json!({"kind": "rectangle", "angle": 30})).unwrap_err();

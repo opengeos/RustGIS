@@ -13,8 +13,9 @@ use rustgis_map::layout::{
     MAX_CHART_DECIMALS, MAX_CHART_OUTLINE_WIDTH, MAX_COLORBAR_DECIMALS, MAX_COLORBAR_TICKS, MAX_GRID_WIDTH, MAX_GUIDES, MAX_LEGEND_COLUMNS,
     MAX_LEGEND_LABEL_CHARS, MAX_LEGEND_LABELS, MAX_LINE_SPACING, MAX_SCALE_BEFORE_ZERO, MAX_SCALE_DECIMALS, MAX_SCALE_DIVISIONS,
     MAX_SCALE_SUBDIVISIONS, MAX_SECTIONS, MAX_TICK_MM, MAX_UNIT_LABEL_CHARS, MIN_ELEMENT_MM, MIN_LINE_SPACING, MapSeries, Orientation,
-    PAGES, SCALE_BAR_TEXT_PT, ScaleBarFit, ScaleBarStyle, ScaleLabelPosition, ScaleUnits, Section, SectionLine, TABLE_TEXT_PT, TextAlign,
-    TextCase, TextVAlign, TickSide, UnitLabelPosition, fit_scale, line_angle, line_at_angle, line_length,
+    PAGES, SCALE_BAR_TEXT_PT, ScaleBarFit, ScaleBarStyle, ScaleLabelPosition, ScaleUnits, Section, SectionLine, TABLE_TEXT_PT,
+    TEXT_HALO_PT, TextAlign, TextCase, TextHalo, TextVAlign, TickSide, UnitLabelPosition, fit_scale, line_angle, line_at_angle,
+    line_length,
 };
 use rustgis_map::report::StatKind;
 use rustgis_map::symbology::{Dash, MAX_DASH_STEP, MAX_DASH_STEPS};
@@ -211,10 +212,11 @@ pub fn commands() -> Vec<C> {
                 r##""letterSpacing"?: points, -5 to 50 (text, dynamicText), "##,
                 r##""rotation"?: degrees clockwise about the box's centre, 90 reading top to bottom and -90 bottom to top, kept within -180 to 180 (text, dynamicText; refused for other kinds), "##,
                 r##""wrap"?: bool (text, dynamicText: broken into lines at spaces to fit the box's width when drawn, after its dynamic text is filled in, a word wider than the box broken across lines; default false, lines breaking only at the text's own line breaks; refused for other kinds), "##,
+                r##""halo"?: bool (scaleBar: a halo behind its numbers and unit; northArrow: behind its N; kept as text in PDF and SVG; default false), "haloColor"?: "#RRGGBB"|"#RRGGBBAA"|""|null (scaleBar, northArrow; ""/null: white or dark, whichever stands out from a bar's "color" or an arrow's "outline"), "haloWidth"?: points 0-10|null (scaleBar, northArrow: how far it reaches beyond the letters; default and null 1; held to its range; refused for other kinds), "##,
                 r##""valign"?: "top"|"middle"|"bottom" (text, dynamicText: where its block of lines sits down its box; default top; a block taller than its box is drawn from the top, its last lines left out, which a warning says; refused for other kinds), "##,
                 r##""lineSpacing"?: 0.5 to 3 (text, dynamicText: the distance between its lines, a multiple of the usual; default 1; refused outside that range, and for other kinds), "##,
                 r##""case"?: "none"|"upper"|"lower" (text, dynamicText: drawn in upper or lower case once its dynamic text is filled in, its text kept as typed; default none; refused for other kinds), "##,
-                r##""font"?: "sans"|"serif"|an installed font family's name, as labels.fonts lists them (text, dynamicText, a northArrow's N and a scaleBar's labels; a family not installed here is drawn in its fallback, and a serif where none is installed in the sans, with a warning; refused for other kinds), "##,
+                r##""font"?: "sans"|"serif"|an installed font family's name, as labels.fonts lists them (text, dynamicText, a northArrow's N, a scaleBar's labels and a legend's texts; a family not installed here is drawn in its fallback, and a serif where none is installed in the sans, with a warning; refused for other kinds), "##,
                 r##""fallback"?: "sans"|"serif" (a named font's, where it isn't installed; default its own class, else sans), "##,
                 r##""title"?: legend title (default "Legend"); chart: its own title ("" for none; default: its field, or the statistic of its field by the group); profile: written over its curve ("" for none; default its layer's name), "##,
                 r##""subtitle"?: text (legend: one line under its title, at the rows' text size, up to 200 characters; "" for none, the default; refused for other kinds), "##,
@@ -333,11 +335,12 @@ pub fn commands() -> Vec<C> {
                 r##""letterSpacing"?, "##,
                 r##""rotation"?: degrees clockwise (text, as in layout.addElement; refused for other elements), "##,
                 r##""wrap"?: bool (text, as in layout.addElement; refused for other elements), "##,
+                r##""halo"?: bool, "haloColor"?, "haloWidth"? (scaleBar, northArrow, as in layout.addElement; turned off, its colour and width are kept; refused for other elements), "##,
                 r##""valign"?, "##,
                 r##""lineSpacing"?, "##,
                 r##""case"? (text, as in layout.addElement; null leaves each as it is; refused for other elements), "##,
-                r##""font"?: "sans"|"serif"|an installed font family's name (text, dynamicText, a northArrow's N, a scaleBar's labels), "##,
-                r##""fallback"?: "sans"|"serif" (text, dynamicText, a northArrow's N, a scaleBar's labels, as in layout.addElement; refused for other elements), "##,
+                r##""font"?: "sans"|"serif"|an installed font family's name (text, dynamicText, a northArrow's N, a scaleBar's labels, a legend's texts), "##,
+                r##""fallback"?: "sans"|"serif" (text, dynamicText, a northArrow's N, a scaleBar's labels, a legend's texts, as in layout.addElement; refused for other elements), "##,
                 r##""title"? (legend, colorbar; chart: its own title ("" for none; null giving it the title it is given again)), "##,
                 r##""subtitle"?: text (legend, as in layout.addElement; "" takes it away, null leaves it as it is), "##,
                 r##""allClasses"?: bool (legend), "##,
@@ -675,6 +678,8 @@ pub(crate) fn new_layout(s: &mut Session, p: &Value) -> CmdResult {
                     sizes: Default::default(),
                     patch_width: rustgis_map::layout::LEGEND_PATCH_WIDTH_PT,
                     patch_height: rustgis_map::layout::LEGEND_PATCH_HEIGHT_PT,
+                    font: Default::default(),
+                    font_name: None,
                 },
             );
             l.add("North Arrow", (side + sw / 2.0 - 8.0, m + 16.0 + fh * 0.62, 16.0, 24.0), ElementKind::north_arrow(frame));

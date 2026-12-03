@@ -67,6 +67,10 @@ pub enum ElementKind {
         /// An installed family for the `N`, as a text's `font_name`.
         #[serde(default, deserialize_with = "crate::symbology::de_font", skip_serializing_if = "Option::is_none")]
         font_name: Option<String>,
+        /// The halo behind the `N` (#3645); left out until one is set, so layouts saved before
+        /// keep their bytes.
+        #[serde(default, deserialize_with = "de_text_halo", skip_serializing_if = "is_default")]
+        halo: TextHalo,
     },
     ScaleBar {
         frame: u32,
@@ -118,6 +122,10 @@ pub enum ElementKind {
         /// An installed family for them, as a text's `font_name`.
         #[serde(default, deserialize_with = "crate::symbology::de_font", skip_serializing_if = "Option::is_none")]
         font_name: Option<String>,
+        /// The halo behind the numbers and unit (#3633); left out until one is set, so layouts
+        /// saved before keep their bytes.
+        #[serde(default, deserialize_with = "de_text_halo", skip_serializing_if = "is_default")]
+        halo: TextHalo,
     },
     Legend {
         frame: u32,
@@ -210,6 +218,13 @@ pub enum ElementKind {
         patch_width: f64,
         #[serde(default = "legend_patch_height", skip_serializing_if = "is_legend_patch_height")]
         patch_height: f64,
+        /// The family of all its texts (#3639), as a text's `font`; left out when sans, so layouts
+        /// saved before keep their bytes.
+        #[serde(default, skip_serializing_if = "is_sans")]
+        font: FontFamily,
+        /// An installed family for them, as a text's `font_name`.
+        #[serde(default, deserialize_with = "crate::symbology::de_font", skip_serializing_if = "Option::is_none")]
+        font_name: Option<String>,
     },
     /// The colour scale of a raster layer in a frame's map: a gradient bar for a stretch, steps
     /// for classes, a block per value for unique values and colour tables (#326).
@@ -695,6 +710,7 @@ impl ElementKind {
             outline: ink(),
             font: FontFamily::Sans,
             font_name: None,
+            halo: TextHalo::default(),
         }
     }
 
@@ -717,6 +733,7 @@ impl ElementKind {
             fit: ScaleBarFit::default(),
             font: FontFamily::Sans,
             font_name: None,
+            halo: TextHalo::default(),
         }
     }
 
@@ -865,8 +882,9 @@ impl ElementKind {
     /// Whether `key` given as null changes an element of this kind, giving it back its default:
     /// an ink's `color`, a chart's `title` (the title it is given), `barColor`, `max` (its bars'
     /// own scale) and `barOutline` (none), a legend's, scale bar's or table's `textSize` (#2581), a
-    /// scale bar's `unitLabel` (its unit's abbreviation), a table's `sort` (none), and a profile's
-    /// `fill` (none), `min` and `max` (its samples' own).
+    /// scale bar's `unitLabel` (its unit's abbreviation), a north arrow's or scale bar's
+    /// `haloColor` (automatic) and `haloWidth`, a table's `sort` (none), and a profile's `fill`
+    /// (none), `min` and `max` (its samples' own).
     pub fn null_resets(&self, key: &str) -> bool {
         (self.takes_ink() && key == "color")
             || (matches!(self, ElementKind::Chart { .. }) && matches!(key, "title" | "barColor" | "max" | "barOutline"))
@@ -875,6 +893,7 @@ impl ElementKind {
                 ElementKind::Legend { .. } | ElementKind::ScaleBar { .. } | ElementKind::Table { .. } | ElementKind::Colorbar { .. }
             ) && key == "textSize")
             || (matches!(self, ElementKind::ScaleBar { .. }) && key == "unitLabel")
+            || (matches!(self, ElementKind::NorthArrow { .. } | ElementKind::ScaleBar { .. }) && matches!(key, "haloColor" | "haloWidth"))
             || (matches!(self, ElementKind::Table { .. }) && key == "sort")
             || (self.is_profile() && matches!(key, "fill" | "min" | "max"))
     }
@@ -974,6 +993,18 @@ impl ElementKind {
         }
     }
 
+    /// Whether this is a north arrow with its halo on (#3645): an older reader would draw it
+    /// without and save it again without.
+    pub fn north_arrow_uses_halo(&self) -> bool {
+        matches!(self, ElementKind::NorthArrow { halo, .. } if halo.on)
+    }
+
+    /// Whether this is a scale bar with its halo on (#3633): an older reader would draw it
+    /// without and save it again without.
+    pub fn scale_bar_uses_halo(&self) -> bool {
+        matches!(self, ElementKind::ScaleBar { halo, .. } if halo.on)
+    }
+
     /// Whether this is a table with its fields chosen, its text sized or its header left off
     /// (#3409): an older reader would draw it without and save it again without.
     pub fn table_uses_look(&self) -> bool {
@@ -994,12 +1025,14 @@ impl ElementKind {
         matches!(self, ElementKind::Colorbar { text_size, decimals, .. } if !is_colorbar_text_pt(text_size) || decimals.is_some())
     }
 
-    /// The installed family a text, a north arrow's `N` or a scale bar's labels are set in by name.
+    /// The installed family a text, a north arrow's `N`, a scale bar's labels or a legend's texts
+    /// are set in by name.
     pub fn named_font(&self) -> Option<&str> {
         match self {
-            ElementKind::Text { font_name, .. } | ElementKind::NorthArrow { font_name, .. } | ElementKind::ScaleBar { font_name, .. } => {
-                font_name.as_deref()
-            }
+            ElementKind::Text { font_name, .. }
+            | ElementKind::NorthArrow { font_name, .. }
+            | ElementKind::ScaleBar { font_name, .. }
+            | ElementKind::Legend { font_name, .. } => font_name.as_deref(),
             _ => None,
         }
     }
@@ -1014,6 +1047,12 @@ impl ElementKind {
     /// labels in the sans and save it again without.
     pub fn scale_bar_uses_font(&self) -> bool {
         matches!(self, ElementKind::ScaleBar { font, font_name, .. } if !is_sans(font) || font_name.is_some())
+    }
+
+    /// Whether this is a legend with a font of its own (#3639): an older reader would draw its
+    /// texts in the sans and save it again without.
+    pub fn legend_uses_font(&self) -> bool {
+        matches!(self, ElementKind::Legend { font, font_name, .. } if !is_sans(font) || font_name.is_some())
     }
 
     /// Whether a chart uses what a chart had none of before (grouping, its statistic, its order,

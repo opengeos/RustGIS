@@ -391,6 +391,11 @@ pub fn status_bar(app: &mut RustGisApp, ui: &mut Ui) {
         .show(ui, |ui| {
             let r = ui.max_rect();
             ui.painter().line_segment([pos2(r.min.x - 10.0, r.min.y), pos2(r.max.x + 10.0, r.min.y)], Stroke::new(1.0, t.border));
+            // Changing readouts never resize the map: layout and paint stay inside the fixed
+            // strip even when a system font or a coordinate needs more room.
+            let mut content = ui.new_child(egui::UiBuilder::new().max_rect(r));
+            content.shrink_clip_rect(r);
+            let ui = &mut content;
             ui.horizontal_centered(|ui| {
                 ui.spacing_mut().item_spacing = vec2(10.0, 0.0);
                 // The readouts take the room the right-hand group leaves (as wide as it was last
@@ -399,7 +404,7 @@ pub fn status_bar(app: &mut RustGisApp, ui: &mut Ui) {
                 let room = ui.available_width() - ui.data(|d| d.get_temp::<f32>(right)).unwrap_or(0.0) - 10.0;
                 let size = vec2(room.max(0.0), ui.available_height());
                 ui.allocate_ui_with_layout(size, egui::Layout::left_to_right(egui::Align::Center), |ui| {
-                    crate::widgets::scrolling_row(ui, "status_readouts", |ui| readouts(app, ui, &t));
+                    crate::widgets::floating_scrolling_row(ui, "status_readouts", |ui| readouts(app, ui, &t));
                 });
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     // The CPU/GPU backend toggle, then the frame rate (live while the map moves,
@@ -477,6 +482,18 @@ pub fn status_bar(app: &mut RustGisApp, ui: &mut Ui) {
                             }
                             sep(ui, &t);
                         }
+                    }
+                    // The assistant's full access, shown with its pane closed too; a click ends it.
+                    if crate::assistant::access(app) == rustgis_assistant::AssistantAccess::Full
+                        && app.session.extensions().is_on(rustgis_engine::extensions::ASSISTANT.id)
+                    {
+                        let text = egui::RichText::new(tl!("Assistant: full access")).size(11.5).color(t.red);
+                        let resp = ui.add(egui::Label::new(text).sense(Sense::click()));
+                        let hover = tl!("The assistant runs files, the internet, scripts and plugins without asking. Click to go back to Ask");
+                        if resp.on_hover_text(hover).clicked() {
+                            crate::assistant::set_access(app, rustgis_assistant::AssistantAccess::Ask);
+                        }
+                        sep(ui, &t);
                     }
                     if ui.small_button(tl!("Messages")).on_hover_text(tl!("Review messages and failed network requests")).clicked() {
                         app.ui.open_right(crate::RightPane::DiagnosticLog);
@@ -652,7 +669,7 @@ fn readouts(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
     summaries_status(app, ui, t);
     crate::geocodeui::status(app, ui);
     // Downloads and windows being read off the frame, each with its Cancel.
-    if !app.ui.downloads.is_empty() || window_reads_under_way(app) {
+    if !app.ui.downloads.is_empty() || reads_under_way(app) {
         sep(ui, t);
         downloads_status(app, ui, t);
     }
@@ -773,7 +790,7 @@ pub(crate) fn background_busy(app: &RustGisApp) -> bool {
     if app.export_job.is_some() || crate::readjob::showing(app) || sources_opening(app) || !app.session.plugin_summaries().is_empty() {
         return true;
     }
-    !app.ui.downloads.is_empty() || window_reads_under_way(app)
+    !app.ui.downloads.is_empty() || reads_under_way(app)
 }
 
 /// That work's progress and Cancel, as the status bar draws them, for a shell without one.
@@ -791,7 +808,7 @@ pub(crate) fn background_status(app: &mut RustGisApp, ui: &mut Ui) {
     source_open_status(app, ui, &t);
     #[cfg(not(target_arch = "wasm32"))]
     summaries_status(app, ui, &t);
-    if !app.ui.downloads.is_empty() || window_reads_under_way(app) {
+    if !app.ui.downloads.is_empty() || reads_under_way(app) {
         downloads_status(app, ui, &t);
     }
 }
@@ -802,15 +819,16 @@ fn sources_opening(app: &RustGisApp) -> bool {
     app.session.project.maps.iter().flat_map(|m| &m.layers).filter_map(|l| l.source.as_ref()).any(|s| s.opening_progress().is_some())
 }
 
-/// Whether windows or PDF pages are being read off the frame (none in the browser).
-fn window_reads_under_way(app: &RustGisApp) -> bool {
+/// Whether Parquet tables are being read by range, or windows or PDF pages off the frame (none
+/// in the browser).
+fn reads_under_way(app: &RustGisApp) -> bool {
+    if !app.ui.table_reads.is_empty() {
+        return true;
+    }
     #[cfg(not(target_arch = "wasm32"))]
     return !app.ui.window_reads.is_empty() || !app.ui.page_reads.is_empty() || !app.ui.page_queue.is_empty();
     #[cfg(target_arch = "wasm32")]
-    {
-        let _ = app;
-        false
-    }
+    false
 }
 
 /// The downloads under way in the status bar, each with how far it has come and its Cancel
@@ -2643,6 +2661,30 @@ mod tests {
         ] {
             assert_eq!(parse_scale(text), None, "{text}");
         }
+    }
+
+    #[test]
+    fn scrolling_status_readouts_keep_the_map_height() {
+        let mut h = egui_kittest::Harness::builder().with_size(vec2(975.0, 550.0)).build_ui_state(
+            |ui, app: &mut RustGisApp| {
+                let ctx = ui.ctx().clone();
+                app.logic(&ctx);
+                // A taller font reproduces the system-font metrics on Windows.
+                ui.style_mut().text_styles.insert(egui::TextStyle::Body, crate::theme::regular(18.0));
+                app.ui(ui);
+            },
+            RustGisApp::with_sample(),
+        );
+        for _ in 0..10 {
+            h.step();
+        }
+        let before = h.state().map.view_rect.expect("map").0;
+        h.input_mut().events.push(egui::Event::PointerMoved(before.center()));
+        for _ in 0..10 {
+            h.step();
+            assert_eq!(h.state().map.view_rect.expect("map").0, before, "a readout must not resize the map");
+        }
+        assert!(h.state().map.pointer_lonlat.is_some(), "the pointer reached the map");
     }
 
     /// Runs the real toolbar and advances queued history steps on the following frames.

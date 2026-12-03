@@ -18,10 +18,10 @@ Each step it takes shows in the conversation (click one to see its parameters an
 It can run several commands in one step, which one Ctrl+Z takes back together. Project edits use
 the usual undo history, so Ctrl+Z takes them back; undo does not remove exported files or reverse
 actions outside the project. Check the tool results and map rather than relying only on the
-model's reply. Commands that would read or write files, connect to
-an address on the internet, run a plugin, script, task or model, or replace the project wait
-for you: **Allow** or **Decline**. SQL queries also ask, because SQL can access files and the
-network. **Don't ask again for exactly this action** remembers the exact command and all
+model's reply. At the default [**Ask** access level](#access), choose **Allow** or **Decline**
+when a command would read or write files, connect to an address on the internet, run a plugin,
+script, task or model, or replace the project. SQL queries also ask because SQL can access files
+and the network. **Don't ask again for exactly this action** remembers the exact command and all
 its parameters, not general access to a file or server. Plugin commands and tools, user automation and
 project replacement ask every time.
 
@@ -47,6 +47,72 @@ controls.
 From the command line, `rustgis-cli ask` sends one request (see
 [Command Line](../cli.md#asking-the-ai-assistant)).
 
+## Access
+
+**Access**, above the message box, says what the assistant runs without asking.
+
+| Level | Runs without asking | Still asks |
+| --- | --- | --- |
+| **Ask** | Project edits | Files, the internet, SQL, scripts, tasks, notebooks, models, plugins, app settings and replacing the project |
+| **Project folder** | Also Add Data (and listing a file's layers or columns) for files in the saved project's folder, and Export Map, Export Features and Export Table to new files there | Everything else Ask asks about: overwriting a file, files elsewhere, hidden or linked ones, every other file command, the internet, SQL, scripts and plugins |
+| **Full access, for this session** | Also file operations with known, ordinary inputs and destinations, the internet, scripts, tasks, notebooks, models and installed plugins | Protected file paths, operations whose file inputs or destinations RustGIS cannot fully identify in advance, SQL queries, and changes to plugins, the GeoLibre tools, connections, sign-ins, saved credentials or app settings. The session log, S3 bucket listings that use a connection, and replacing the project also require approval. |
+
+**Project folder** needs a saved project: it works in the folder holding the `.rgis` file, and the
+assistant is told that folder's path. An unsaved project (or one opened from a package) has no
+folder, and one saved in your home folder or above it is too broad: the level then asks as **Ask**
+does, and says so under the choice. Use full paths inside that folder tree, without parent
+traversals, hidden names or links. An export needs an unused basename. Every file the operation
+might open, including a linked layer's source that an export reopens, must be identified and
+inside the tree. Protected app files and paths that cannot be identified need fresh approval.
+
+Add Data runs without approval for CSV, TSV, TXT, DAT, XLSX, GeoJSON, JSON, GPX, GeoPackage,
+FlatGeobuf and Parquet files within the folder. Formats with unresolved companion files or
+external references, such as Shapefile, GeoTIFF and KML, still ask. Saving a project directly in
+Documents makes the whole Documents tree available for these operations. Checks are made just
+before the command runs. They exclude hard-linked files on Unix, and cannot prevent concurrent
+changes to files or links after the check. Ask is the default, and RustGIS remembers Project
+folder if you choose it. The browser has no project folder to offer.
+
+Full access is never saved: a launch returns to the remembered level, and turning the assistant off ends it. While it is on, a warning above the message box and **Assistant: full access** in
+the status bar say so; **Back to Ask**, or a click on the status bar, ends it, from the
+assistant's next action on. On a phone, a warning and **Back to Ask** also appear above the bar
+when the assistant is idle and its sheet is closed. Subagents work at the same level.
+
+All levels ask before changing the default raster style (`raster.setDefaultStyle`), which is an
+app setting. When an operation still asks at Full access, it needs fresh approval even if you
+previously approved it in Ask. Import QGIS and GeoLibre projects yourself because the files and
+web addresses they name cannot be reviewed before opening them.
+
+With full access, a layer or web page written to mislead the model can have it overwrite data
+files or send data out without asking. Use it with data and models you trust, and check what the
+conversation says it ran. RustGIS refuses external runners it hasn't reviewed. A task, notebook
+or model that came from a file or was made by an assistant, agent or plugin can only edit the
+project.
+
+In the browser there are no files on disk to read or write: exports download, and full access
+lasts until you close or reload the page.
+
+The choice covers only the assistant built into RustGIS. [Connected agents](#connect-my-agent)
+keep their own settings, as do the [agents on this computer](#agents-on-this-computer) that the
+assistant hands tasks to. Handing one a task still asks unless you turned that off for them.
+
+## Connect my agent
+
+If you already use Claude Code, Codex, Cursor or another agent that speaks MCP, you can keep
+using it in its own terminal or app, with its own sign-in, and have it work on the map you have
+open. On the desktop, if settings opened, click the **Assistant settings** gear at the top of
+the pane to close them. Then click **Connect my agent** under the model name. The view
+has the switch that lets agents in (off until you tick it), the commands to copy, a
+connection test, and who is connected. **Full access for connected agents** applies to these
+agents. The built-in assistant uses its own [**Access** choice](#access). See
+[Managing the open desktop app](../mcp.md#managing-the-open-desktop-app).
+
+When one of these agents is installed on your computer, an empty conversation offers to show you
+how to connect it. Nothing is turned on for you, and **Not now** keeps the offer from coming back.
+
+The entry isn't in the web app or the phone's touch interface: a web page can't be reached by an
+agent on your computer, and the agents don't run on a phone.
+
 ## On a phone
 
 In the [touch interface](field-work.md#the-touch-interface) nothing of the assistant shows until
@@ -57,8 +123,9 @@ dictation), then **Send**. The sheet stands half up, to see the map with the con
 for reading and typing: the arrow beside its **×** switches, and a swipe up or down on its heading
 moves it a step. Lowered while the assistant works, a strip over the bar says what it is doing and
 has **Stop**; tap its words to raise the sheet again. Approvals are a card with **Allow** and
-**Decline**. The gear in the sheet's heading opens the settings again. Signing in with ChatGPT is
-set up in the desktop interface.
+**Decline**. The [Access](#access) buttons are above the message box. With Full access, the
+sheet shows a warning and **Back to Ask**. The gear in the heading opens settings. Set up ChatGPT
+sign-in in the desktop interface.
 
 ## Turning the assistant off
 
@@ -378,9 +445,9 @@ rename phase can leave earlier skills installed; the error names those completed
 For a self-contained task, the assistant can use `delegate` to start a fresh conversation
 with the same provider and model, acting on the same project. The subagent receives the task,
 not the whole conversation, and returns a short report. Its tool calls appear in the main
-transcript, and file, network and other gated actions still need approval. It inherits the
-conversation's exact-command approvals. This works without installing a local coding agent;
-it is distinct from the background threads below.
+transcript, and what the [access level](#access) asks about still needs approval. It inherits the
+level and the conversation's exact-command approvals. The assistant can delegate this way
+without a local coding agent. Background threads use the agents described below.
 
 ## Agents on this computer
 

@@ -2,12 +2,20 @@
 //! columns with the types the GeoParquet reader gives attribute columns, and every row, within the
 //! limits of a GeoParquet's row groups.
 
-use super::{Budget, ColumnValues, FileReader, column_kind, err, field_type, max_decoded_bytes, read_values, whole_group};
+use super::{
+    Budget, ColumnValues, FileReader, chunks_size, column_kind, err, field_type, max_decoded_bytes, read_values, rounded_decimals_note,
+    want_chunks, whole_group,
+};
+use crate::source::remote::{self, Remote};
 use crate::source::{Batch, FeatureSource, MAX_READ_BYTES, Request, SourceInfo, clamp_limit};
 use crate::{DataError, Feature, Field, GeometryType, Result};
 use rustgis_geom::Extent;
 use std::collections::HashSet;
 use std::sync::Arc;
+
+/// What a read by web address says when its columns are more than one read takes
+/// ([`remote::READ_BUDGET`]): the app downloads such a file whole instead.
+pub const OVER_BUDGET: &str = "more than one read takes";
 
 /// The format a [`ParquetTable`]'s [`SourceInfo`] gives, which tells it from a GeoParquet.
 pub const TABLE_FORMAT: &str = "Parquet";
@@ -22,6 +30,8 @@ pub struct ParquetTable {
     field_cols: Vec<usize>,
     /// Most bytes the rows read may hold, across all row groups: [`MAX_READ_BYTES`], lowered by tests.
     read_bytes: u64,
+    /// A file by its web address: a read fetches the chunks of the columns kept, and no others.
+    remote: Option<Arc<Remote>>,
 }
 
 impl ParquetTable {
@@ -63,7 +73,15 @@ impl ParquetTable {
             &left_out,
             ["of a type RustGIS has no field for was left out", "of types RustGIS has no field for were left out"],
         );
-        ParquetTable { path: path.map(std::path::Path::to_path_buf), info, reader, field_cols, read_bytes: MAX_READ_BYTES }
+        if let Some(note) = rounded_decimals_note(md, &info.fields, &field_cols) {
+            info.notes.push(note);
+        }
+        ParquetTable { path: path.map(std::path::Path::to_path_buf), info, reader, field_cols, read_bytes: MAX_READ_BYTES, remote: None }
+    }
+
+    /// A file by its web address, from its footer ([`super::read_table_now`]).
+    pub(super) fn by_address(reader: Arc<dyn FileReader>, name: &str, file: Arc<Remote>) -> Self {
+        ParquetTable { remote: Some(file), ..ParquetTable::new(reader, name, None) }
     }
 }
 
@@ -79,6 +97,12 @@ impl FeatureSource for ParquetTable {
             let Some((field, &col)) = self.info.fields.iter().zip(&self.field_cols).find(|(f, _)| &f.name == name) else {
                 let have: Vec<&str> = self.info.fields.iter().map(|f| f.name.as_str()).collect();
                 let name_of = &self.info.name;
+                // A column the file has, left out for its type (said as the table opened).
+                let schema = self.reader.metadata().file_metadata().schema_descr();
+                if let Some(t) = schema.root_schema().get_fields().iter().find(|t| t.name() == name) {
+                    let kind = column_kind(t);
+                    return Err(DataError::Format(format!("{name_of}: column '{name}' is of a type RustGIS has no field for ({kind})")));
+                }
                 return Err(DataError::Format(format!("{name_of}: no column '{name}' to read; its columns are {}", have.join(", "))));
             };
             if !cols.contains(&col) {
@@ -89,7 +113,13 @@ impl FeatureSource for ParquetTable {
         if fields.is_empty() {
             return Err(DataError::Format(format!("{}: \"fields\" names no column to read", self.info.name)));
         }
+        // Only the columns kept may be rounded.
+        let said = rounded_decimals_note(self.reader.metadata(), &self.info.fields, &self.field_cols);
+        self.info.notes.retain(|n| Some(n) != said.as_ref());
         (self.info.fields, self.field_cols) = (fields, cols);
+        if let Some(note) = rounded_decimals_note(self.reader.metadata(), &self.info.fields, &self.field_cols) {
+            self.info.notes.push(note);
+        }
         Ok(true)
     }
 
@@ -105,6 +135,28 @@ impl FeatureSource for ParquetTable {
         }
         let limit = clamp_limit(req.limit);
         let md = self.reader.metadata();
+        // By its web address: the kept columns' chunks of the row groups read, fetched first.
+        if let Some(file) = &self.remote {
+            let (mut left, mut used) = (limit, Vec::new());
+            for g in 0..md.num_row_groups() {
+                if left == 0 {
+                    break;
+                }
+                used.push(g);
+                left = left.saturating_sub(usize::try_from(md.row_group(g).num_rows()).unwrap_or(usize::MAX));
+            }
+            let cost: u64 = used.iter().map(|&g| chunks_size(md, g, &self.field_cols)).sum();
+            if cost > remote::READ_BUDGET {
+                return Err(DataError::Format(format!(
+                    "{}: the columns read are {} MB of the file, {OVER_BUDGET}: name fewer in \"fields\", or download the file",
+                    self.info.name,
+                    cost >> 20
+                )));
+            }
+            if !want_chunks(file, md, &used, &self.field_cols)? {
+                return Err(remote::need());
+            }
+        }
         let (mut base, mut held) = (0u64, 0u64);
         for g in 0..md.num_row_groups() {
             crate::progress::check()?;
@@ -232,6 +284,74 @@ mod tests {
         let notes: Vec<&str> = t.info().notes.iter().map(|n| n.text.as_str()).collect();
         assert_eq!(notes, ["1 column of a type RustGIS has no field for was left out: blob (binary)"]);
         assert_eq!(t.info().fields, [Field::new("n", FieldType::Integer)]);
+        // Asked for by name, it is said to be left out for its type, not missing.
+        let error = ParquetTable::new(t.reader.clone(), "t", None).keep_fields(&["blob".into()]).unwrap_err().to_string();
+        assert_eq!(error, "t: column 'blob' is of a type RustGIS has no field for (binary)");
         assert!(abc().info().notes.is_empty(), "{:?}", abc().info().notes);
+    }
+
+    /// By its web address, a file whose GeoParquet metadata names a geometry column it hasn't is
+    /// no table: its error is given, as when it is opened as a layer.
+    #[test]
+    fn a_broken_declaration_by_address_says_its_error() {
+        use parquet::data_type::Int64Type;
+        use parquet::file::metadata::KeyValue;
+        let schema = parquet::schema::parser::parse_message_type("message m { REQUIRED INT64 n; }").unwrap();
+        let mut w = parquet::file::writer::SerializedFileWriter::new(Vec::new(), Arc::new(schema), Arc::default()).unwrap();
+        let mut rg = w.next_row_group().unwrap();
+        let mut col = rg.next_column().unwrap().unwrap();
+        col.typed::<Int64Type>().write_batch(&[1], None, None).unwrap();
+        col.close().unwrap();
+        rg.close().unwrap();
+        let geo = r#"{"version": "1.1.0", "primary_column": "geom", "columns": {"geom": {"encoding": "WKB"}}}"#;
+        w.append_key_value_metadata(KeyValue::new("geo".to_string(), geo.to_string()));
+        let url = "https://test.example/broken-declaration.parquet";
+        remote::testing::serve(url, w.into_inner().unwrap());
+        let file = remote::file(url);
+        let f = file.clone();
+        let read = remote::drive_blocking(file, Arc::new(move || super::super::read_table_now(&f, "t", None).map(|r| r.is_some())));
+        let error = read.unwrap_err().to_string();
+        assert!(error.contains("no column 'geom'"), "{error}");
+    }
+
+    /// A decimal column stored as 64-bit integers is said to be read rounded when its values pass
+    /// 2^53 before the scale, or may (no statistics, more than 15 digits); one within, or left out
+    /// by "fields", says nothing (#3539).
+    #[test]
+    fn decimals_a_number_field_may_round_are_said() {
+        use parquet::data_type::{Int32Type, Int64Type};
+        use parquet::file::properties::{EnabledStatistics, WriterProperties};
+        use parquet::schema::types::ColumnPath;
+        let schema = parquet::schema::parser::parse_message_type(
+            "message m { REQUIRED INT64 big (DECIMAL(18,2)); REQUIRED INT64 small (DECIMAL(18,2)); \
+             REQUIRED INT64 bare (DECIMAL(18,2)); REQUIRED INT64 short (DECIMAL(12,2)); REQUIRED INT32 d (DECIMAL(9,2)); }",
+        )
+        .unwrap();
+        let off = |p: WriterProperties, c: &str| -> WriterProperties {
+            p.into_builder().set_column_statistics_enabled(ColumnPath::from(c), EnabledStatistics::None).build()
+        };
+        let props = off(off(WriterProperties::builder().build(), "bare"), "short");
+        let mut w = parquet::file::writer::SerializedFileWriter::new(Vec::new(), Arc::new(schema), Arc::new(props)).unwrap();
+        let mut rg = w.next_row_group().unwrap();
+        for values in [[(1i64 << 53) + 1, 5], [12_345, -50], [1, 2], [1, 2]] {
+            let mut col = rg.next_column().unwrap().unwrap();
+            col.typed::<Int64Type>().write_batch(&values, None, None).unwrap();
+            col.close().unwrap();
+        }
+        let mut col = rg.next_column().unwrap().unwrap();
+        col.typed::<Int32Type>().write_batch(&[1, 2], None, None).unwrap();
+        col.close().unwrap();
+        rg.close().unwrap();
+        let reader: Arc<dyn FileReader> = Arc::new(SerializedFileReader::new(bytes::Bytes::from(w.into_inner().unwrap())).unwrap());
+        let said = |t: &ParquetTable| -> Vec<String> { t.info().notes.iter().map(|n| n.text.clone()).collect() };
+        let rule = "a number field holds whole numbers exactly only up to 2^53 (9007199254740992), before the decimal point is placed";
+        let t = ParquetTable::new(reader.clone(), "t", None);
+        assert_eq!(said(&t), [format!("2 decimal columns may be read rounded ('big', 'bare'): {rule}")]);
+        let mut t = ParquetTable::new(reader.clone(), "t", None);
+        t.keep_fields(&["small".into(), "short".into(), "d".into()]).unwrap();
+        assert_eq!(said(&t), Vec::<String>::new());
+        let mut t = ParquetTable::new(reader, "t", None);
+        t.keep_fields(&["big".into(), "small".into()]).unwrap();
+        assert_eq!(said(&t), [format!("1 decimal column may be read rounded ('big'): {rule}")]);
     }
 }
