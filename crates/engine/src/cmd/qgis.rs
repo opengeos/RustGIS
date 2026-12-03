@@ -1297,6 +1297,7 @@ fn add_layouts(
     let mut repairs = rustgis_map::layout::LayoutRepairs::default();
     let (mut scaled, mut cut_names) = (0usize, 0usize);
     let mut tables = Tables::default();
+    let mut series = Series::default();
     // What the pictures that came in are drawn as otherwise than QGIS draws them, kind by kind.
     let mut picture_notes: Vec<(&'static str, usize)> = Vec::new();
     let mut first_error: Option<String> = None;
@@ -1376,6 +1377,10 @@ fn add_layouts(
             }
         }
         land_tables(s.map(), &mut layout, &read.tables, came_in, &mut tables)?;
+        if let Some(r) = &read.series {
+            let name = project.layers.get(r.layer).map_or("", |l| l.name.as_str());
+            land_series(s.map(), &mut layout, (r, name), came_in, &mut series);
+        }
         if number {
             let (named, cut) = layout_named(&layout.name, |n| s.project.layouts.iter().any(|l| l.name.eq_ignore_ascii_case(n)));
             layout.name = named;
@@ -1387,6 +1392,7 @@ fn add_layouts(
         repairs.elements_cut += r.elements_cut;
         repairs.elements_removed += r.elements_removed;
         repairs.page_adjusted += r.page_adjusted;
+        repairs.series_removed += r.series_removed;
         names.push(layout.name.clone());
         s.project.layouts.push(layout);
     }
@@ -1421,6 +1427,7 @@ fn add_layouts(
         report.skipped("", format!("its print layouts past the {} a project holds ({too_many})", crate::project::MAX_LAYOUTS));
     }
     tables.say(report);
+    series.say(report);
     if cut_names > 0 {
         report.approximated("", names_cut(cut_names));
     }
@@ -1434,6 +1441,9 @@ fn add_layouts(
         if n > 0 {
             report.approximated("", format!("its print layouts' {what} ({n})"));
         }
+    }
+    if repairs.series_removed > 0 {
+        report.skipped("", format!("its print layouts' map series whose map frame was left out ({})", repairs.series_removed));
     }
     if repairs.elements_removed > 0 {
         report.skipped("", format!("its print layouts' elements past what a layout holds ({})", repairs.elements_removed));
@@ -1582,6 +1592,114 @@ fn land_tables(
         }
     }
     Ok(())
+}
+
+/// What landing the layouts' map series on the map's layers left out or approximated
+/// ([`land_series`]).
+#[derive(Default)]
+struct Series {
+    /// Of a layer that didn't come in as a feature layer, read in place, or with no feature:
+    /// left out.
+    unlayered: usize,
+    in_place: usize,
+    empty: usize,
+    /// Pages named by what isn't a field of the layer: by their numbers.
+    names: usize,
+    /// Of points: zoomed to an area around each.
+    points: usize,
+    /// Texts printing the page of an atlas left out, printing a first page.
+    texts: usize,
+}
+
+impl Series {
+    fn say(&self, report: &mut Report) {
+        let skipped = [
+            (self.unlayered, "atlases whose coverage layer didn't come in as a feature layer"),
+            (self.in_place, "atlases whose coverage layer is read in place, which a map series can't step through"),
+            (self.empty, "atlases whose coverage layer has no features"),
+        ];
+        for (n, what) in skipped {
+            if n > 0 {
+                report.skipped("", format!("its print layouts' {what} ({n})"));
+            }
+        }
+        let approximated = [
+            (self.names, "atlases naming their pages by an expression or a field their layer hasn't, named by their numbers"),
+            (self.points, "atlases of points, zoomed to an area around each where QGIS keeps its map's scale"),
+            (self.texts, qgis::ATLAS_TEXTS_LEFT),
+        ];
+        for (n, what) in approximated {
+            if n > 0 {
+                report.approximated("", format!("its print layouts' {what} ({n})"));
+            }
+        }
+    }
+}
+
+/// The QGIS layout's atlas as the layout's map series, `name` the project's name for its coverage
+/// layer: stepping through that layer as it came in (as it is drawn, the topmost of its name), its
+/// pages named by the field the atlas's page name expression names, its frame shown on its first
+/// page as a series shows it. Left out when the layer didn't come in as a feature layer, is read
+/// in place or has no feature, its texts printing its page counted. An atlas (its pages' series
+/// alike: the same layer and page names) is counted in `series` on its first page.
+fn land_series(
+    map: &rustgis_map::Map,
+    layout: &mut rustgis_map::layout::Layout,
+    (read, name): (&qgis::LayoutSeries, &str),
+    came_in: &[CameIn],
+    series: &mut Series,
+) {
+    use rustgis_map::layout::ElementKind;
+    let once = usize::from(read.first);
+    // Left out: its texts printing its page print a first page of one, unnamed.
+    let left = |series: &mut Series, layout: &rustgis_map::layout::Layout| series.texts += qgis::atlas_texts(layout);
+    // As `land_tables` finds a table's layer.
+    let from = came_in.iter().find(|c| c.index == read.layer);
+    let added = || from.into_iter().flat_map(|c| c.ids.iter()).filter_map(|i| map.layer(*i)).filter(|l| !l.is_raster());
+    let came = added().find(|l| l.name == name).or_else(|| added().next());
+    let Some(shown) = came.and_then(|c| map.layer_by_name(&c.name)).filter(|l| !l.is_raster()) else {
+        series.unlayered += once;
+        left(series, layout);
+        return;
+    };
+    if rustgis_map::layout::require_series_index(shown).is_err() {
+        series.in_place += once;
+        left(series, layout);
+        return;
+    }
+    if shown.dataset.features.is_empty() {
+        series.empty += once;
+        left(series, layout);
+        return;
+    }
+    let ds = &shown.dataset;
+    // A field of that name, spelled exactly, else in any ASCII case, else one named in double quotes.
+    let named = |n: &str| {
+        ds.fields.iter().find(|f| f.name == n).or_else(|| ds.fields.iter().find(|f| f.name.eq_ignore_ascii_case(n))).map(|f| f.name.clone())
+    };
+    let name_field = if read.name.is_empty() {
+        String::new()
+    } else {
+        named(&read.name).or_else(|| qgis::unquoted_field(&read.name).and_then(|n| named(&n))).unwrap_or_else(|| {
+            series.names += once;
+            String::new()
+        })
+    };
+    series.points += once * usize::from(shown.geometry_type() == rustgis_data::geometry::GeometryType::Point);
+    // Its first page's feature with the margin, as `layout.seriesPage` frames it (one without
+    // geometry leaves the frame where it is). A series whose frame is gone is removed by the
+    // layout's clamp, said there.
+    if let Some(e) = layout.element_mut(read.frame) {
+        let extent = shown.rows_extent([0]);
+        let padded = rustgis_map::layout::series_extent(&extent, read.margin);
+        let fit = (!extent.is_empty()).then(|| rustgis_map::layout::fit_scale(map, &padded, e.w, e.h)).flatten();
+        if let (ElementKind::MapFrame { center, scale, .. }, Some((c, sc))) = (&mut e.kind, fit) {
+            *center = c;
+            *scale = sc;
+        }
+    }
+    layout.series =
+        Some(rustgis_map::layout::MapSeries { frame: read.frame, layer: shown.name.clone(), name_field, margin: read.margin, page: 0 });
 }
 
 /// `name` numbered as [`super::numbered`] numbers a name `taken` (`Plan 2`), a page's number kept
@@ -3063,7 +3181,7 @@ mod tests {
             );
             list.push(qgis::LayoutPicture { element, source: path.display().to_string(), notes: Vec::new() });
         }
-        project.layouts.push(qgis::ProjectLayout { layout, frames: Vec::new(), pictures: list, tables: Vec::new() });
+        project.layouts.push(qgis::ProjectLayout { layout, frames: Vec::new(), pictures: list, tables: Vec::new(), series: None });
         let mut s = Session::new(crate::Project::default());
         let mut report = Report::default();
         add_layouts(&mut s, &mut project, None, &[], &mut pictures, &mut report, true).unwrap();
@@ -3111,6 +3229,7 @@ mod tests {
                 frames: Vec::new(),
                 pictures: vec![qgis::LayoutPicture { element, source, notes: vec![turned] }],
                 tables: Vec::new(),
+                series: None,
             });
             let mut s = Session::new(crate::Project::default());
             let mut report = Report::default();
@@ -3138,6 +3257,7 @@ mod tests {
                 frames: Vec::new(),
                 pictures: Vec::new(),
                 tables: Vec::new(),
+                series: None,
             });
         }
         let mut report = Report::default();
@@ -3153,6 +3273,7 @@ mod tests {
             frames: Vec::new(),
             pictures: Vec::new(),
             tables: Vec::new(),
+            series: None,
         });
         let mut s = Session::new(crate::Project::default());
         s.project.layouts =
