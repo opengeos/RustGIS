@@ -18,8 +18,8 @@ use crate::{CmdResult, Session};
 
 /// A prepared value accessible only while its original admitted command runs.
 pub(crate) struct Ready {
-    key: String,
-    value: Box<dyn Any + Send>,
+    pub(super) key: String,
+    pub(super) value: Box<dyn Any + Send>,
 }
 
 /// What a read gave, together with the command and authority that alone may consume it.
@@ -78,6 +78,8 @@ pub struct ReadAhead {
     owner: Continuation,
     source: Option<rustgis_map::source::SourceLayer>,
     work: Option<ReadWork>,
+    // Candidates prepared without I/O land without repeating their hit tests or notices.
+    ready: Option<Ready>,
     identify: Option<Value>,
     capture_inputs: bool,
     /// A table write retains its admitted project and table identity across queue waits.
@@ -193,13 +195,13 @@ impl ReadAhead {
     /// returns the same owned read record as `run`; landing still validates its original owner.
     #[cfg(target_arch = "wasm32")]
     pub fn run_async(self, then: Box<dyn FnOnce(Result<Read, String>) + Send>) {
-        let ReadAhead { op, owner, source, work, room, reservation, .. } = self;
+        let ReadAhead { op, owner, source, work, ready, room, reservation, .. } = self;
         if let Err(error) = owner.check() {
             then(Err(error));
             return;
         }
         let Some(ReadWork { key, work, .. }) = work else {
-            then(Ok(Read { op, owner, source, ready: None, inputs: Vec::new(), room, reservation }));
+            then(Ok(Read { op, owner, source, ready, inputs: Vec::new(), room, reservation }));
             return;
         };
         let Work::Async(work) = work else {
@@ -221,15 +223,17 @@ impl ReadAhead {
     /// says it as it would have; only a cancelled run (or a bug in a reader) is an error here.
     pub fn run(self, control: &std::sync::Arc<rustgis_analysis::control::Control>) -> Result<Read, String> {
         let inputs = self.capture_inputs.then(rustgis_data::provenance::Capture::start);
-        let ReadAhead { name, op, owner, source, work, room, reservation, .. } = self;
+        let ReadAhead { name, op, owner, source, work, mut ready, room, reservation, .. } = self;
         owner.check()?;
         let current = owner.clone();
         let still = std::sync::Arc::new(move || current.check().is_ok());
-        let mut ready = None;
         // A bug in a reader must not take the app down.
         let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             crate::render::rustgis_tiles::cache::with_still(still, || {
                 rustgis_analysis::run_under(name, control, || {
+                    if work.is_none() {
+                        return Ok(());
+                    }
                     ready = work
                         .map(|ReadWork { key, work, .. }| {
                             // History set aside for this edit is freed just before it copies.
@@ -353,11 +357,13 @@ pub(crate) fn prepare(s: &mut Session, op: Authorized<CommandOp>, owner: Continu
     let CommandOp::Registered { spec, params } = op.op() else { return Err("not a registered read command".into()) };
     let name = in_background(spec.id).ok_or_else(|| not_in_background(spec.id))?;
     let mut identify = None;
+    let mut ready = None;
     let (work, source) = match spec.id {
         "identify" => {
-            let (work, info) = super::select::identify_ahead(s, params)?;
-            identify = info;
-            (work, None)
+            let plan = super::select::identify_ahead(s, params)?;
+            identify = plan.info;
+            ready = plan.ready;
+            (plan.work, None)
         }
         "service.layers" => {
             #[cfg(not(target_arch = "wasm32"))]
@@ -456,6 +462,7 @@ pub(crate) fn prepare(s: &mut Session, op: Authorized<CommandOp>, owner: Continu
         owner,
         source,
         work,
+        ready,
         identify,
         table,
         preview: None,

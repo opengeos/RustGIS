@@ -367,6 +367,14 @@ mod tests {
             }
             let points = s.map().layer_by_name("points").unwrap();
             assert_eq!(points.dataset.value(0, points.dataset.field_index("z").unwrap()).as_f64(), Some(7.));
+            for geometry in [json!({"type":"Point","coordinates":[0.,0.]}), json!({"type":"Point","coordinates":[10.025,45.995]})] {
+                let mark = s.notice_mark();
+                s.run("edit.addFeature", &json!({"layer":"points","geometry":geometry})).unwrap();
+                assert!(
+                    s.notices_since(mark).iter().all(|n| n.loss() != Some(rustgis_data::loss::LossCode::ApproximatedOverview)),
+                    "a feature without a surface value does not use the overview"
+                );
+            }
         }
     }
     #[test]

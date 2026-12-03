@@ -7457,6 +7457,7 @@ impl RustGisApp {
 
     /// Per-frame work that doesn't draw (theme, fonts, files that arrived).
     pub fn logic(&mut self, ctx: &egui::Context) {
+        mapview::follow_pixels(self, ctx);
         if ctx.plugin_opt::<i18n::LogicalOutput>().is_none() {
             ctx.add_plugin(i18n::LogicalOutput);
         }

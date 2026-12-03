@@ -396,23 +396,34 @@ fn identify(s: &mut Session, p: &Value) -> CmdResult {
     prepared.land(s)
 }
 
-pub(crate) fn identify_ahead(s: &mut Session, p: &Value) -> Result<(Option<super::reads::ReadWork>, Option<Value>), String> {
+pub(super) struct IdentifyAhead {
+    pub(super) work: Option<super::reads::ReadWork>,
+    pub(super) info: Option<Value>,
+    pub(super) ready: Option<super::reads::Ready>,
+}
+
+pub(super) fn identify_ahead(s: &mut Session, p: &Value) -> Result<IdentifyAhead, String> {
     if super::b(p, "defer") == Some(true) {
-        return Ok((None, None));
+        return Ok(IdentifyAhead { work: None, info: None, ready: None });
     }
     let plan = point::prepare(s, p)?;
     let info = Some(plan.prepared.info.clone());
     if !plan.needs_read() {
-        return Ok((None, info));
+        let ready = super::reads::Ready { key: point::key(p), value: Box::new(Ok::<_, String>(plan.prepared)) };
+        return Ok(IdentifyAhead { work: None, info, ready: Some(ready) });
     }
     let key = point::key(p);
     #[cfg(not(target_arch = "wasm32"))]
     {
-        Ok((Some(super::reads::ahead("Read Full-resolution Pixels", key, move || plan.read())), info))
+        Ok(IdentifyAhead { work: Some(super::reads::ahead("Read Full-resolution Pixels", key, move || plan.read())), info, ready: None })
     }
     #[cfg(target_arch = "wasm32")]
     {
-        Ok((Some(super::reads::ahead_async("Read Full-resolution Pixels", key, move |done| plan.read_async(done))), info))
+        Ok(IdentifyAhead {
+            work: Some(super::reads::ahead_async("Read Full-resolution Pixels", key, move |done| plan.read_async(done))),
+            info,
+            ready: None,
+        })
     }
 }
 

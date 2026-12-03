@@ -222,7 +222,7 @@ fn fail_pixels(info: &mut Value, error: &str) {
     }
 }
 
-fn follow_pixels(app: &mut RustGisApp, ctx: &egui::Context) {
+pub(crate) fn follow_pixels(app: &mut RustGisApp, ctx: &egui::Context) {
     let Some(popup) = &mut app.map.popup else {
         return;
     };
@@ -3718,8 +3718,9 @@ fn interact(app: &mut RustGisApp, ui: &mut Ui, resp: &egui::Response, rect: Rect
                         None
                     }
                 };
-                if let Ok(ahead) = ahead {
-                    start_pixel_read(app, ahead);
+                match ahead {
+                    Ok(ahead) => start_pixel_read(app, ahead),
+                    Err(error) => app.session.notify(error, true),
                 }
             }
             Tool::Select => {
@@ -4641,7 +4642,6 @@ fn follow_asks(app: &mut RustGisApp, ctx: &egui::Context) {
 }
 
 fn popup(app: &mut RustGisApp, ui: &mut Ui, rect: Rect) {
-    follow_pixels(app, ui.ctx());
     follow_asks(app, ui.ctx());
     follow_popup(app);
     let Some(pp) = &app.map.popup else { return };
@@ -6105,6 +6105,7 @@ mod tests {
                     return;
                 }
                 let rect = ui.max_rect();
+                app.logic(ui.ctx());
                 super::popup(app, ui, rect);
             },
             app,
@@ -6117,6 +6118,36 @@ mod tests {
         assert_eq!(info["results"][1], remote);
         assert_eq!(info["results"].as_array().unwrap().len(), 2);
         assert!(info.get("attributes").is_none());
+    }
+
+    #[test]
+    fn pixel_completion_lands_with_overlays_hidden_or_backstage_open() {
+        for backstage in [false, true] {
+            let mut app = pixel_app();
+            app.ui.backstage = backstage;
+            let mut popup =
+                Popup::new(json!({"pixelState":"pending"}), Coord::new(10.5, 45.5), app.session.project.active_map, app.session.opened);
+            let slot = crate::Slot::default();
+            popup.pixel_read = Some(slot.clone());
+            app.map.popup = Some(popup);
+            let mut h = egui_kittest::Harness::builder().with_size(vec2(1000., 700.)).build_ui_state(
+                move |ui, app: &mut RustGisApp| {
+                    app.logic(ui.ctx());
+                    app.map.hide_overlays = !backstage;
+                    app.ui(ui);
+                },
+                app,
+            );
+            h.run_steps(2);
+            assert!(h.state().map.drawing(), "an unfinished read keeps the frame unsettled");
+            *slot.lock().unwrap() = Some(Err("pixel read completed".into()));
+            h.run_steps(2);
+            assert!(!h.state().map.drawing(), "hidden popups must still consume completed reads");
+            let popup = h.state().map.popup.as_ref().unwrap();
+            assert!(popup.pixel_read.is_none());
+            assert_eq!(popup.info["pixelState"], "failed");
+            assert_eq!(popup.info["pixelError"], "pixel read completed");
+        }
     }
 
     #[cfg(not(target_arch = "wasm32"))]
@@ -7326,6 +7357,19 @@ mod tests {
         h.state_mut().1 = false;
         h.run();
         assert!(h.query_by_label("Radius").is_some(), "normal selection keeps its editor");
+    }
+
+    #[test]
+    fn explore_identify_preparation_failure_is_reported_once() {
+        let mut h = selection_harness();
+        h.state_mut().run("tool.set", json!({"tool":"explore"})).unwrap();
+        h.state_mut().session.registry.commands.retain(|c| c.id != "identify");
+        let mark = h.state().session.notice_mark();
+        selection_click(&mut h, [0.5, 0.5]);
+        let errors: Vec<_> = h.state().session.notices_since(mark).iter().filter(|n| n.error).collect();
+        assert_eq!(errors.len(), 1, "an Explore preparation failure must produce one error notice");
+        assert!(errors[0].text.contains("identify"), "the notice names the refused command");
+        assert!(h.state().map.popup.is_none());
     }
 
     /// A command refused after UI validation is reported once by the app dispatcher.

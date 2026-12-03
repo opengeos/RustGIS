@@ -1206,9 +1206,7 @@ impl Agent {
                 .and_then(|engine| s.start_scoped_archive_read(self.scope(), &engine, permit));
             match ahead {
                 Ok(ahead) => {
-                    if ahead.reads() {
-                        completion.prepared(s);
-                    }
+                    completion.prepared(s);
                     self.pending_read =
                         Some(PendingRead { call, ahead: Some(ahead), completion, opened: s.opened, map: s.map().instance_id() });
                 }
@@ -1907,6 +1905,7 @@ mod tests {
             a.receive(a.generation(), Ok(HttpResponse { status: 200, body: response.to_string().into_bytes(), headers: vec![] }), &mut s),
             Step::Read
         );
+        let mark = s.notice_mark();
         let ahead = a.take_read().unwrap();
         assert!(!ahead.reads(), "the click is outside the raster");
         let answer = ahead.run(&rustgis_engine::analysis::control::Control::new());
@@ -1924,6 +1923,11 @@ mod tests {
         assert_eq!(notices.len(), 1, "{result}");
         let text = notices[0].as_str().unwrap();
         assert!(text.contains("refused WMS wasn't asked what is here:") && text.contains("127.0.0.1"), "{text}");
+        assert_eq!(
+            s.notices_since(mark).iter().filter(|n| n.text.contains("refused WMS wasn't asked what is here:")).count(),
+            0,
+            "landing must not repeat the preparation notice"
+        );
     }
 
     fn identify_session() -> Session {

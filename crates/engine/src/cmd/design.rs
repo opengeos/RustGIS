@@ -316,12 +316,15 @@ pub(crate) fn apply_with<B: Borrow<Feature>>(s: &mut Session, id: u32, changes: 
             archive.drain(..drop);
         }
     }
-    if let Some(name) = overview_surface {
+    let approximated = zs.iter().filter(|(_, z)| z.is_some()).count();
+    if let Some(name) = overview_surface
+        && approximated > 0
+    {
         s.notify_loss(
             rustgis_data::loss::LossCode::ApproximatedOverview,
             crate::notice_text::NoticeText::format(
                 "{layer}: surface elevation for {count} added features uses the overview's values, not full-resolution samples",
-                [("layer", name.into()), ("count", zs.len().to_string().into())],
+                [("layer", name.into()), ("count", approximated.to_string().into())],
             ),
         );
     }
