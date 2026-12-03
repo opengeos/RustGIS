@@ -53,6 +53,11 @@ pub(super) fn de_text_halo<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Tex
     Ok(crate::symbology::lenient::<D, TextHalo>(d)?.unwrap_or_default())
 }
 
+/// A family that can't be read (a damaged file's) is the sans, so the project opens.
+pub(super) fn de_font_family<'de, D: serde::Deserializer<'de>>(d: D) -> Result<FontFamily, D::Error> {
+    Ok(crate::symbology::lenient::<D, FontFamily>(d)?.unwrap_or_default())
+}
+
 /// Where a text element's lines sit across it.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum TextAlign {
