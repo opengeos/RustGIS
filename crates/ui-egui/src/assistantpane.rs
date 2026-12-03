@@ -1057,10 +1057,10 @@ pub fn approval_details(ui: &mut Ui, app: &RustGisApp, approval: &Approval) {
     }
 }
 
-/// A reply of the assistant's, its Markdown laid out (headings, lists, quotes, code, tables).
-pub fn reply(ui: &mut Ui, text: &str, t: &Tokens) {
-    let id = ui.scope_id().with("assistant_reply");
-    markdown(ui, text, t, id);
+/// A reply of the assistant's, its Markdown laid out (headings, lists, quotes, code, tables); `i`
+/// is its place in the conversation (for one on its way, the place it will take).
+pub fn reply(ui: &mut Ui, text: &str, t: &Tokens, i: usize) {
+    markdown(ui, text, t, ui.scope_id().with(("assistant_md", i)));
 }
 
 /// An error of the assistant's: what went wrong, a way out where there is one, and its diagnostics.
