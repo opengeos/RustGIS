@@ -156,6 +156,8 @@ mod layout_chart_notices;
 mod layer_credit;
 #[path = "tests/layout_credits.rs"]
 mod layout_credits;
+#[path = "tests/layout_page_scale.rs"]
+mod layout_page_scale;
 #[path = "tests/map_credits.rs"]
 mod map_credits;
 
@@ -14443,6 +14445,77 @@ fn legend_sizes(s: &mut Session, frame: u32, asked: &crate::render::layout::Lege
 /// What a legend says about its box since `mark`, its notices only.
 fn legend_said(s: &Session, mark: u64) -> Vec<String> {
     s.notices_since(mark).iter().map(|n| n.text.clone()).filter(|n| n.starts_with("the legend")).collect()
+}
+
+/// A title that wraps to a legend's box takes the rows' room (#3129): the legend whose box held
+/// its rows under a title of one line says what it loses when its title is made long, as it would
+/// when its rows grew, and says nothing for a title that fits in a line.
+#[test]
+fn a_legend_titled_past_its_box_says_the_rows_the_wrapped_title_takes() {
+    use std::collections::BTreeMap;
+    let mut s = world();
+    s.run("layout.new", &json!({"page": "a4", "orientation": "landscape", "template": "map"})).unwrap();
+    let frame = s.project.layouts[0].first_frame().unwrap();
+    let labels = BTreeMap::new();
+    let asked = crate::render::layout::LegendAsked {
+        all_classes: true,
+        hide_other: false,
+        show_no_data: false,
+        layer_names: true,
+        text_size: 9.0,
+        exclude: &[],
+        layer_order: &[],
+        column_breaks: &[],
+        labels: &labels,
+        class_labels: &NO_CLASS_LABELS,
+        show_counts: false,
+        one_row: false,
+        patch: (16.0, 9.0),
+        sizes: Default::default(),
+        font: Default::default(),
+    };
+    let rows = legend_sizes(&mut s, frame, &asked)[0];
+    let title = crate::render::layout::legend_title_mm(9.0);
+    let mark = s.notice_mark();
+    let added = json!({"kind": "legend", "allClasses": true, "columns": 1, "title": "Key", "x": 10, "y": 10, "w": rows.0 + 5.0, "h": title + rows.1 + 0.5});
+    let id = s.run("layout.addElement", &added).unwrap()["element"].clone();
+    assert_eq!(legend_said(&s, mark), Vec::<String>::new());
+    let long = "A very long legend title that is much wider than the legend itself";
+    let mark = s.notice_mark();
+    s.run("layout.update", &json!({"element": id, "title": long})).unwrap();
+    assert_eq!(legend_said(&s, mark), ["the legend lists more than fits its box: its last rows or the ends of long labels are left out"]);
+    // Back to a title of one line, it fits again; and a box that is taller holds the long one.
+    let mark = s.notice_mark();
+    s.run("layout.update", &json!({"element": id, "title": "Key"})).unwrap();
+    assert_eq!(legend_said(&s, mark), Vec::<String>::new());
+    let mark = s.notice_mark();
+    s.run("layout.update", &json!({"element": id, "title": long, "h": 200.0})).unwrap();
+    assert_eq!(legend_said(&s, mark), Vec::<String>::new());
+}
+
+/// A legend title whose wrapped lines its box has no height for says how many are left out, when
+/// the legend is added and when its title is set; a title that fits its box says nothing (#3129).
+#[test]
+fn a_legend_title_whose_lines_leave_its_box_is_said() {
+    let said = |s: &Session, mark: u64| -> Vec<String> {
+        s.notices_since(mark).iter().map(|n| n.text.clone()).filter(|n| n.contains("of the text")).collect()
+    };
+    let mut s = world();
+    s.run("layout.new", &json!({"page": "a4", "orientation": "landscape", "template": "map"})).unwrap();
+    // A box as tall as one line of title, so the lines a long title wraps to past its first are left out.
+    let h = crate::render::layout::legend_title_mm(9.0) + 0.5;
+    let long = "A very long legend title that is much wider than the legend itself";
+    let mark = s.notice_mark();
+    let added = json!({"kind": "legend", "allClasses": true, "columns": 1, "title": long, "x": 10, "y": 10, "w": 30.0, "h": h});
+    let id = s.run("layout.addElement", &added).unwrap()["element"].clone();
+    assert_eq!(said(&s, mark).len(), 1, "{:?}", said(&s, mark));
+    assert!(said(&s, mark)[0].contains("drawn; make the box taller"), "{:?}", said(&s, mark));
+    let mark = s.notice_mark();
+    s.run("layout.update", &json!({"element": id, "title": "Key"})).unwrap();
+    assert_eq!(said(&s, mark), Vec::<String>::new());
+    let mark = s.notice_mark();
+    s.run("layout.update", &json!({"element": id, "title": long})).unwrap();
+    assert_eq!(said(&s, mark).len(), 1, "{:?}", said(&s, mark));
 }
 
 /// A manual legend that overflows its box says so as it always has; the same legend set to a fit
@@ -48337,6 +48410,76 @@ fn project_info_describes_the_whole_project() {
     assert_eq!(layers.len(), 1, "{some}");
     assert_eq!(layers[0]["name"], "Cities");
     assert!(layers[0].get("fields").is_none(), "{some}");
+}
+
+/// A layer with a definition query lists `shown` and `shownExtent` (what the map draws and Zoom To
+/// Layer frames) beside the table's own `features` and `extent` (#3386); without one, neither key.
+#[test]
+fn project_info_gives_a_filtered_layers_shown_count_and_extent() {
+    let mut s = world();
+    let layer = |s: &mut Session| {
+        let info = s.run("info.project", &json!({"nameFilter": "Countries", "includeFields": false})).unwrap();
+        info["layers"][0].clone()
+    };
+    let whole = layer(&mut s);
+    assert!(whole.get("shown").is_none() && whole.get("shownExtent").is_none() && whole.get("shownOf").is_none(), "{whole}");
+    let query = "continent = 'South America'";
+    s.run("layer.definitionQuery", &json!({"layer": "Countries", "where": query})).unwrap();
+    let l = layer(&mut s);
+    // The table's totals stay the whole table's.
+    assert_eq!((&l["features"], &l["extent"]), (&whole["features"], &whole["extent"]), "{l}");
+    let id = s.map().layers.iter().find(|l| l.name == "Countries").map(|l| l.id).unwrap();
+    let kept = s.map().layer(id).unwrap().visible_rows().iter().filter(|v| **v).count();
+    assert!(kept > 0 && (kept as u64) < whole["features"].as_u64().unwrap(), "{kept}");
+    assert_eq!(l["shown"], json!(kept), "{l}");
+    let expected = crate::cmd::project::bbox(s.map().layer(id).unwrap().shown_extent());
+    assert_eq!(l["shownExtent"], expected, "{l}");
+    let (shown, all) = (l["shownExtent"].as_array().unwrap(), whole["extent"].as_array().unwrap());
+    assert!(shown[0].as_f64() > all[0].as_f64() && shown[2].as_f64() < all[2].as_f64(), "{l}");
+    assert!(l.get("shownOf").is_none(), "a layer held in memory counts them all: {l}");
+    // Zoom To Layer frames that box: the view covers it and is narrower than the whole layer.
+    s.view_size = (1000.0, 600.0);
+    s.run("layer.zoomTo", &json!({"layer": "Countries"})).unwrap();
+    let view = s.run("info.project", &json!({"nameFilter": "Countries"})).unwrap()["extent"].clone();
+    let side = |v: &Value, i: usize| v[i].as_f64().unwrap();
+    assert!(side(&view, 0) <= side(&l["shownExtent"], 0) && side(&view, 1) <= side(&l["shownExtent"], 1), "{view} {l}");
+    assert!(side(&view, 2) >= side(&l["shownExtent"], 2) && side(&view, 3) >= side(&l["shownExtent"], 3), "{view} {l}");
+    assert!(side(&view, 2) - side(&view, 0) < side(&whole["extent"], 2) - side(&whole["extent"], 0), "{view} {whole}");
+    // A query that matches nothing, and one that doesn't read (it hides nothing).
+    s.run("layer.definitionQuery", &json!({"layer": "Countries", "where": "continent = 'Atlantis'"})).unwrap();
+    let none = layer(&mut s);
+    assert_eq!((&none["shown"], &none["shownExtent"]), (&json!(0), &Value::Null), "{none}");
+    if let Some(l) = s.map_mut().layers.iter_mut().find(|l| l.id == id) {
+        l.definition_query = Some("continent = = 'x'".into());
+    }
+    let bad = layer(&mut s);
+    assert_eq!((&bad["shown"], &bad["shownExtent"]), (&whole["features"], &whole["extent"]), "{bad}");
+    // Cleared, the keys go.
+    s.run("layer.definitionQuery", &json!({"layer": "Countries", "where": ""})).unwrap();
+    let cleared = layer(&mut s);
+    assert!(cleared.get("shown").is_none() && cleared.get("shownExtent").is_none(), "{cleared}");
+}
+
+/// A layer read in place counts only the features loaded, and says so (#3386).
+#[test]
+fn project_info_counts_a_filtered_streamed_layer_by_what_is_loaded() {
+    isolate_plugins();
+    let dir = std::env::temp_dir().join(format!("rustgis-shown-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let pts: Vec<(f64, f64, f64, u8)> = (0..200).map(|i| (10.0 + f64::from(i) / 200.0, 50.5, 300.0, 2)).collect();
+    let path = dir.join("scan.las");
+    std::fs::write(&path, las_bytes(&pts)).unwrap();
+    let mut s = Session::new(Project::default());
+    s.run("layer.addData", &json!({"path": path.display().to_string()})).unwrap();
+    s.run("layer.definitionQuery", &json!({"layer": "scan", "where": "z > 100"})).unwrap();
+    let info = s.run("info.project", &json!({"nameFilter": "scan"})).unwrap();
+    let scan = &info["layers"][0];
+    assert_eq!((&scan["features"], &scan["streamed"]), (&json!(200), &json!(true)), "{scan}");
+    // Nothing is loaded yet, so counting the loaded rows differs from counting the file's.
+    assert!(scan["loaded"].as_u64() < scan["features"].as_u64(), "{scan}");
+    assert_eq!((&scan["shown"], &scan["shownOf"]), (&scan["loaded"], &json!("loaded")), "{scan}");
+    assert!(scan.get("shownExtent").is_some(), "{scan}");
+    let _ = std::fs::remove_dir_all(dir);
 }
 
 /// A script refuses scripts, notebooks and `ui.*` commands, by the one rule the Script pane marks
