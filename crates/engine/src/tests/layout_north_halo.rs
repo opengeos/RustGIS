@@ -75,7 +75,7 @@ fn a_halo_turned_on_is_automatic_and_a_point_wide() {
     assert_eq!(halos(&drawn), 1, "a copy of the N's glyphs in its colour, as a PDF keeps text");
     s.run("edit.undo", &json!({})).unwrap();
     s.run("edit.undo", &json!({})).unwrap();
-    assert_eq!(halo(&s, id), Value::Null, "one step");
+    assert_eq!(halo(&s, id), Value::Null, "each change one step");
     assert_eq!(svg(&mut s), plain);
 }
 
