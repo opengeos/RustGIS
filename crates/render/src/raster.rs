@@ -139,6 +139,7 @@ pub(crate) fn draw(
 /// their accumulators; the sampled values belong to this band alone.
 struct OutputBand<'a> {
     rows: (usize, usize),
+    origin: Option<(usize, usize)>,
     samples: Option<&'a std::cell::RefCell<ViewStats>>,
 }
 
@@ -232,8 +233,18 @@ pub(crate) fn export_in_place(
     place: Place,
     light: Lights,
 ) -> Result<bool, String> {
+    let direct = direct_of(r, place);
+    let origin = screen_bounds(r, view, place, direct.as_ref()).map(|((ax, ay), (bx, by))| {
+        if style.rotation.rem_euclid(360.0).abs() > 1e-6 && place_is_flat(&place) {
+            return (0, 0);
+        }
+        let pixel =
+            |v: f64, max: u32| if v.is_finite() { (v * view.pixels_per_point).floor().clamp(0.0, f64::from(max)) as usize } else { 0 };
+        (pixel(ax.min(bx), pm.width()), pixel(ay.min(by), pm.height()))
+    });
     export_bands(pm, style, stats, rustgis_data::raster::IN_PLACE_WAIT, |pm, style, stats, band| {
-        draw_in_place_region(pm, address, r, style, stats, view, opacity, true, place, light, Some(band))
+        let band = OutputBand { origin, ..*band };
+        draw_in_place_region(pm, address, r, style, stats, view, opacity, true, place, light, Some(&band))
     })
 }
 
@@ -253,8 +264,8 @@ fn export_bands(
     rustgis_data::progress::begin(height * passes);
     for pass in 0..passes {
         let collect = style.dra && pass < 2;
-        let final_stats = samples.borrow().bands.clone();
-        let stats = if style.dra && !collect { Some(final_stats.as_slice()) } else { stats };
+        let final_stats = (style.dra && !collect).then(|| samples.borrow());
+        let stats = final_stats.as_ref().map_or(stats, |s| Some(s.bands.as_slice()));
         let mut first = 0;
         while first < height {
             let mut end = (first + 128).min(height);
@@ -265,7 +276,7 @@ fn export_bands(
                 if crate::cancel::requested() {
                     return Err(rustgis_data::DataError::Cancelled.to_string());
                 }
-                let band = OutputBand { rows: (first, end), samples: collect.then_some(&samples) };
+                let band = OutputBand { rows: (first, end), origin: None, samples: collect.then_some(&samples) };
                 let generation = rustgis_tiles::cache::generation();
                 match draw(pm, &fixed, stats, &band) {
                     Ok(false) => break,
@@ -417,6 +428,7 @@ fn draw_in_place_region(
         whole(pm);
         return Ok(false);
     };
+    let whole_view = want;
     // Generalised relief retains the whole read window: its smoothing lattice,
     // block size and read stride depend on that window and the whole sampling grid.
     // Until those can be shared across clipped windows, refuse an oversized window
@@ -447,10 +459,10 @@ fn draw_in_place_region(
     // A pixel past each side for bilinear sampling, or the cells flat ground's detail averages
     // (#3143), or a generalised relief smooths (#3145), so the part's edge is drawn as the whole
     // image's.
-    let least = match style.renderer {
-        RasterRenderer::ShadedRelief { flats: Some(f), .. } if f.amount > 0.0 => f.size.min(Flats::MAX_SIZE) + 1,
-        RasterRenderer::ShadedRelief { .. } if generalisation(&style.renderer).is_none() => 2,
-        _ => 1,
+    let (least, band_halo) = match style.renderer {
+        RasterRenderer::ShadedRelief { flats: Some(f), .. } if f.amount > 0.0 => (f.size.min(Flats::MAX_SIZE) + 1, false),
+        RasterRenderer::ShadedRelief { .. } if band.is_some() && generalisation(&style.renderer).is_none() => (2, true),
+        _ => (1, false),
     };
     let pad = |l: &rustgis_data::raster::cog::Level| {
         let Some(generalize) = generalisation(&style.renderer) else { return least };
@@ -468,9 +480,23 @@ fn draw_in_place_region(
         let (sx, sy) = (f64::from(l.width) / f64::from(r.width.max(1)), f64::from(l.height) / f64::from(r.height.max(1)));
         let edge = |v: f64, k: f64, max: u32| ((v * k).floor() as i64).clamp(0, i64::from(max)) as u32;
         let part = |pad: u32| {
-            let cols: Vec<(u32, u32)> =
+            let mut cols: Vec<(u32, u32)> =
                 strips.iter().map(|c| padded((edge(c.0, sx, l.width), edge(c.1, sx, l.width)), pad, l.width)).collect();
-            let rows = padded((edge(want.rows.0, sy, l.height), edge(want.rows.1, sy, l.height)), pad, l.height);
+            let mut rows = padded((edge(want.rows.0, sy, l.height), edge(want.rows.1, sy, l.height)), pad, l.height);
+            if band_halo {
+                // Extra neighbours belong at internal band edges. At the whole view's
+                // boundary, retain its original one-cell window and lighting fallback.
+                let whole_rows = padded((edge(whole_view.rows.0, sy, l.height), edge(whole_view.rows.1, sy, l.height)), 1, l.height);
+                rows = (rows.0.max(whole_rows.0), rows.1.min(whole_rows.1));
+                for cols in &mut cols {
+                    let whole_cols = std::iter::once(whole_view.cols)
+                        .chain(whole_view.cols2)
+                        .map(|c| padded((edge(c.0, sx, l.width), edge(c.1, sx, l.width)), 1, l.width))
+                        .find(|c| cols.0 < c.1 && cols.1 > c.0)
+                        .unwrap_or((cols.0, cols.0));
+                    *cols = (cols.0.max(whole_cols.0), cols.1.min(whole_cols.1));
+                }
+            }
             cols.iter().all(|cols| rustgis_tiles::cog::raster::fits(address, level, *cols, rows, &read)).then_some((cols, rows))
         };
         let full = pad(l);
@@ -616,7 +642,7 @@ fn renumbered(renderer: &RasterRenderer) -> RasterRenderer {
 
 /// The part of a raster in view: its columns and rows (half-open, in its own pixels, possibly
 /// fractional), and how many of its pixels a pixel drawn spans.
-#[derive(Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 struct InView {
     cols: (f64, f64),
     /// A second run of columns: a geographic grid stored from 0 to 360° seen across its seam has
@@ -634,7 +660,7 @@ fn in_view(r: &Raster, view: &View, place: Place, width: u32, height: u32, full_
 
 fn in_view_rows(r: &Raster, view: &View, place: Place, width: u32, height: u32, full_res: bool, rows: (usize, usize)) -> Option<InView> {
     let k = if view.pixels_per_point >= 1.5 && !full_res { view.pixels_per_point } else { 1.0 };
-    let (vw, vh) = (f64::from(width) / k, (rows.1.min(height as usize) - rows.0) as f64 / k);
+    let (vw, vh) = (f64::from(width) / k, rows.1.min(height as usize).saturating_sub(rows.0) as f64 / k);
     let n = WINDOW_GRID;
     let direct = direct_of(r, place);
     let at = |i: usize, j: usize| {
@@ -706,6 +732,54 @@ fn draw_with(
     draw_region(pm, r, style, stats, view, opacity, full_res, place, threads, light, None);
 }
 
+fn screen_bounds(r: &Raster, view: &View, place: Place, direct: Option<&Reprojection>) -> Option<((f64, f64), (f64, f64))> {
+    Some(match place {
+        // On the globe: the box around the visible part of a grid of points over the extent.
+        Place::Globe(g) => {
+            let e = r.extent();
+            let mut b = Extent::EMPTY;
+            for i in 0..=24 {
+                for j in 0..=24 {
+                    let c = Coord::new(e.min_x + e.width() * i as f64 / 24.0, e.min_y + e.height() * j as f64 / 24.0);
+                    if let Some((x, y)) = g.forward(c) {
+                        b.expand(Coord::new(x, y));
+                    }
+                }
+            }
+            // A raster under the centre of view may reach past every sample point: take the disc.
+            if e.contains(view.camera.center_lonlat()) {
+                let (cx, cy) = g.center();
+                let (rx, ry) = (g.disc_radius(), g.disc_height());
+                ((cx - rx, cy - ry), (cx + rx, cy + ry))
+            } else if b.is_empty() {
+                return None;
+            } else {
+                // A margin for the parts between the sample points.
+                let m = (b.width().max(b.height()) / 24.0).max(2.0);
+                ((b.min_x - m, b.min_y - m), (b.max_x + m, b.max_y + m))
+            }
+        }
+        Place::Flat(Flat::Mercator, _) => {
+            let e = extent_to_merc(&r.extent());
+            (view.to_screen(Coord::new(e.min_x, e.max_y)), view.to_screen(Coord::new(e.max_x, e.min_y)))
+        }
+        Place::Flat(flat, _) => {
+            // Its place through WGS 84, and by the direct operation where it is drawn by one: a
+            // pixel on the edge is drawn wherever either puts it.
+            let mut e = flat.extent(&r.extent());
+            if let Some(to) = direct.and_then(|_| r.crs.to(flat.direct_system()?).ok()) {
+                let t = r.transform;
+                let own = Extent::from_points(t.to_world(0.0, 0.0), t.to_world(f64::from(r.width), f64::from(r.height)));
+                e = e.union(&to.extent(&own));
+            }
+            if e.is_empty() {
+                return None;
+            }
+            (view.to_screen(Coord::new(e.min_x, e.max_y)), view.to_screen(Coord::new(e.max_x, e.min_y)))
+        }
+    })
+}
+
 fn draw_region(
     pm: &mut Pixmap,
     r: &Raster,
@@ -725,52 +799,7 @@ fn draw_region(
     let (w, h) = ((pm.width() as f64 / k).ceil(), (pm.height() as f64 / k).ceil());
     let direct = direct_of(r, place);
     let ppp = view.pixels_per_point / k;
-    // The raster's bounds on screen, clipped to the view.
-    let ((ax, ay), (bx, by)) = match place {
-        // On the globe: the box around the visible part of a grid of points over the extent.
-        Place::Globe(g) => {
-            let e = r.extent();
-            let mut b = Extent::EMPTY;
-            for i in 0..=24 {
-                for j in 0..=24 {
-                    let c = Coord::new(e.min_x + e.width() * i as f64 / 24.0, e.min_y + e.height() * j as f64 / 24.0);
-                    if let Some((x, y)) = g.forward(c) {
-                        b.expand(Coord::new(x, y));
-                    }
-                }
-            }
-            // A raster under the centre of view may reach past every sample point: take the disc.
-            if e.contains(view.camera.center_lonlat()) {
-                let (cx, cy) = g.center();
-                let (rx, ry) = (g.disc_radius(), g.disc_height());
-                ((cx - rx, cy - ry), (cx + rx, cy + ry))
-            } else if b.is_empty() {
-                return;
-            } else {
-                // A margin for the parts between the sample points.
-                let m = (b.width().max(b.height()) / 24.0).max(2.0);
-                ((b.min_x - m, b.min_y - m), (b.max_x + m, b.max_y + m))
-            }
-        }
-        Place::Flat(Flat::Mercator, _) => {
-            let e = extent_to_merc(&r.extent());
-            (view.to_screen(Coord::new(e.min_x, e.max_y)), view.to_screen(Coord::new(e.max_x, e.min_y)))
-        }
-        Place::Flat(flat, _) => {
-            // Its place through WGS 84, and by the direct operation where it is drawn by one: a
-            // pixel on the edge is drawn wherever either puts it.
-            let mut e = flat.extent(&r.extent());
-            if let Some(to) = direct.as_ref().and_then(|_| r.crs.to(flat.direct_system()?).ok()) {
-                let t = r.transform;
-                let own = Extent::from_points(t.to_world(0.0, 0.0), t.to_world(f64::from(r.width), f64::from(r.height)));
-                e = e.union(&to.extent(&own));
-            }
-            if e.is_empty() {
-                return;
-            }
-            (view.to_screen(Coord::new(e.min_x, e.max_y)), view.to_screen(Coord::new(e.max_x, e.min_y)))
-        }
-    };
+    let Some(((ax, ay), (bx, by))) = screen_bounds(r, view, place, direct.as_ref()) else { return };
     let clip = |v: f64, max: f64| if v.is_finite() { v.clamp(0.0, max) } else { 0.0 };
     // A rotated raster turns about its centre: its pixels may land anywhere in view.
     let rot = style.rotation.rem_euclid(360.0);
@@ -787,6 +816,8 @@ fn draw_region(
             clip((ay.max(by) * ppp).ceil(), h) as usize,
         )
     };
+    // A clipped extent's projected margin can start before the whole raster's.
+    let (x0, y0) = band.and_then(|b| b.origin).map_or((x0, y0), |(ox, oy)| (x0.max(ox), y0.max(oy)));
     let whole_rows = (y0, y1);
     let (y0, y1) = band.map_or(whole_rows, |b| (y0.max(b.rows.0), y1.min(b.rows.1)));
     if x0 >= x1 || y0 >= y1 {
@@ -797,11 +828,11 @@ fn draw_region(
     // Exact source positions on a coarse grid, its rows spread over the threads (a projected
     // raster's transformation is most of a frame's work on one, #1792): each position is worked
     // out alone, so the grid is the same on any number.
-    // Exports anchor their interpolation grid to the output, including when a
-    // read window or an output band starts between its grid lines.
+    // Export parts retain the whole raster's first screen pixel as their grid origin.
     // Smoothing chooses its block size and sampling stride from the whole grid.
     let (grid_y0, grid_y1) = if generalisation(&style.renderer).is_some() { whole_rows } else { (y0, y1) };
-    let (gx0, gy0) = if full_res { (x0 / STEP * STEP, grid_y0 / STEP * STEP) } else { (x0, grid_y0) };
+    let (ox, oy) = band.and_then(|b| b.origin).unwrap_or((x0, whole_rows.0));
+    let (gx0, gy0) = (ox + x0.saturating_sub(ox) / STEP * STEP, oy + grid_y0.saturating_sub(oy) / STEP * STEP);
     let (gw, gh) = ((x1 - gx0) / STEP + 2, (grid_y1 - gy0) / STEP + 2);
     let mut grid = vec![None; gw * gh];
     // (A few points aren't worth a thread.)
@@ -1874,6 +1905,111 @@ mod tests {
                 assert!(bands.pixels().iter().any(|p| p.alpha() > 0));
             }
         }
+    }
+
+    /// Before output bands, exports used the same grid as a 1× interactive draw.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn output_bands_keep_the_pre_band_grid_at_an_unaligned_raster_edge() {
+        use rustgis_data::raster::cog::{self, Example};
+        let r = crate::testing::grid(Crs::LonLat, (-12.0, 62.0), 0.1, (180, 140), |x, y| (x * 1.7 + y * 2.3).sin() * 80.0 + y).unwrap();
+        let view = View {
+            width: 617.0,
+            height: 389.0,
+            pixels_per_point: 1.0,
+            camera: Camera::new(lonlat_to_merc(Coord::new(-2.0, 55.0)), 12000.0),
+            sky: false,
+        };
+        let place = Place::Flat(&Flat::Mercator, "EPSG:3857");
+        let ((ax, ay), (bx, by)) = screen_bounds(&r, &view, place, None).unwrap();
+        let origin = (ax.min(bx).floor().max(0.0) as usize, ay.min(by).floor().max(0.0) as usize);
+        assert_ne!(origin.0 % STEP, 0);
+        assert_ne!(origin.1 % STEP, 0);
+        let style = RasterStyle { dra: false, resampling: Resampling::Bilinear, ..RasterStyle::default_for(&r) };
+        let mut legacy = Pixmap::new(617, 389).unwrap();
+        draw(&mut legacy, &r, &style, None, &view, 1.0, false, place, Lights::default());
+        let mut whole = Pixmap::new(617, 389).unwrap();
+        draw(&mut whole, &r, &style, None, &view, 1.0, true, place, Lights::default());
+        assert!(whole.data() == legacy.data(), "whole export changed the pre-band grid");
+        let mut bands = Pixmap::new(617, 389).unwrap();
+        export_in_place(&mut bands, "unused", &r, &style, None, &view, 1.0, place, Lights::default()).unwrap();
+        assert!(bands.data() == legacy.data(), "bands changed the pre-band grid");
+        assert!(legacy.pixels().iter().any(|p| p.alpha() > 0));
+
+        // Real clipped COG reads keep that grid too.
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("unaligned.tif");
+        std::fs::write(&path, cog::example_with(&Example { size: 1024, bands: 3, photometric: 2, ..Example::default() })).unwrap();
+        let address = path.to_str().unwrap();
+        let r = rustgis_tiles::cog::raster::overview_blocking(address).unwrap();
+        assert!(r.width < 1024);
+        let nw = lonlat_to_merc(Coord::new(10.0, 46.0));
+        let view = View {
+            width: 617.0,
+            height: 389.0,
+            pixels_per_point: 1.0,
+            camera: Camera::new(Coord::new(nw.x + (617.0 / 2.0 - 17.3) * 25.0, nw.y - (389.0 / 2.0 - 23.7) * 25.0), 25.0),
+            sky: false,
+        };
+        let ((ax, ay), _) = screen_bounds(&r, &view, place, None).unwrap();
+        assert_ne!(ax.floor() as usize % STEP, 0);
+        assert_ne!(ay.floor() as usize % STEP, 0);
+        let style = RasterStyle { dra: false, resampling: Resampling::Bilinear, ..RasterStyle::default_for(&r) };
+        let mut bands = Pixmap::new(617, 389).unwrap();
+        export_in_place(&mut bands, address, &r, &style, None, &view, 1.0, place, Lights::default()).unwrap();
+        let mut legacy = Pixmap::new(617, 389).unwrap();
+        assert!(!draw_in_place(&mut legacy, address, &r, &style, None, &view, 1.0, false, place, Lights::default()).unwrap());
+        let mut whole = Pixmap::new(617, 389).unwrap();
+        assert!(!draw_in_place(&mut whole, address, &r, &style, None, &view, 1.0, true, place, Lights::default()).unwrap());
+        assert!(whole.data() == legacy.data(), "whole in-place export changed the pre-band grid");
+        assert!(bands.data() == legacy.data(), "in-place bands changed the pre-band grid");
+        assert!(legacy.pixels().iter().any(|p| p.alpha() > 0));
+        rustgis_tiles::cog::forget_local_file(address);
+    }
+
+    /// One halo cell fits twelve tiles; a second crosses into sixteen and forces a coarser level.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn output_bands_do_not_enlarge_the_interactive_relief_window() {
+        use rustgis_data::raster::cog::{self, Example};
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("relief-window.tif");
+        std::fs::write(&path, cog::example_with(&Example { size: 1024, tile: 256, bands: 33, ..Example::default() })).unwrap();
+        let address = path.to_str().unwrap();
+        let r = rustgis_tiles::cog::raster::overview_blocking(address).unwrap();
+        assert!(rustgis_tiles::cog::raster::fits(address, 0, (256, 1024), (0, 1024), &[0]));
+        assert!(!rustgis_tiles::cog::raster::fits(address, 0, (255, 1024), (0, 1024), &[0]));
+        let nw = lonlat_to_merc(Coord::new(10.0 + 257.2 / 1024.0, 46.0 - 1.2 / 1024.0));
+        let se = lonlat_to_merc(Coord::new(10.0 + 1022.2 / 1024.0, 46.0 - 1022.2 / 1024.0));
+        let resolution = (se.x - nw.x) / 765.0;
+        let view = View {
+            width: 765.0,
+            height: (nw.y - se.y) / resolution,
+            pixels_per_point: 1.0,
+            camera: Camera::new(Coord::new((nw.x + se.x) / 2.0, (nw.y + se.y) / 2.0), resolution),
+            sky: false,
+        };
+        let style = RasterStyle { renderer: grey_relief(315.0, 45.0, 100.0, 0.0, 0.0), ..RasterStyle::default_for(&r) };
+        let place = Place::Flat(&Flat::Mercator, "EPSG:3857");
+        let mut pm = Pixmap::new(765, view.height.ceil() as u32).unwrap();
+        let mut complete = false;
+        for _ in 0..20 {
+            let generation = rustgis_tiles::cache::generation();
+            match draw_in_place(&mut pm, address, &r, &style, None, &view, 1.0, false, place, Lights::default()) {
+                Ok(false) => {
+                    complete = true;
+                    break;
+                }
+                Ok(true) => {
+                    // test-wait: completion of the interactive draw's local tiles.
+                    rustgis_tiles::cache::wait_for_news_unless(generation, web_time::Duration::from_secs(5), || false);
+                }
+                Err(e) => panic!("interactive relief fell back from its fitting level: {e}"),
+            }
+        }
+        assert!(complete);
+        assert!(pm.pixels().iter().any(|p| p.alpha() > 0));
+        rustgis_tiles::cog::forget_local_file(address);
     }
 
     /// More decoded samples than one window allows, even though the output is
