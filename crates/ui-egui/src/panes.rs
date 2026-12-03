@@ -607,7 +607,11 @@ pub fn patch(p: &egui::Painter, r: Rect, s: &Symbol, g: GeometryType, stack: Sta
 fn size_rows_scale(l: &Layer, sized: &[LegendEntry]) -> f32 {
     let across = |e: &LegendEntry| {
         let marks = Stack::of(l, &e.strokes, &e.fills).strokes;
-        if marks.is_empty() { 2.0 * e.symbol.size * upright_reach(e.symbol.marker) } else { 2.0 * marks_reach(marks, &e.symbol) }
+        if marks.is_empty() {
+            2.0 * (e.symbol.size * upright_reach(e.symbol.marker) + plain_outline(&e.symbol) / 2.0)
+        } else {
+            2.0 * marks_reach(marks, &e.symbol)
+        }
     };
     let top = sized.iter().map(across).fold(0.0, f32::max);
     if top > 14.0 { 14.0 / top } else { 1.0 }
@@ -634,10 +638,15 @@ fn patch_sized(p: &egui::Painter, r: Rect, s: &Symbol, g: GeometryType, k: Optio
         }
         GeometryType::Polygon if !stack.fills.is_empty() => crate::fill_editor::preview(p, r.shrink(2.0), stack.fills, s),
         GeometryType::Point => {
-            // At most 14 points tall, as far as its shape reaches (a star's top point past its size).
-            let size = if k.is_none() { size.min(7.0 / upright_reach(s.marker)) } else { size };
-            let outline = Stroke::new(s.stroke_width.min(2.0), c32(s.stroke));
-            paint_marker(p, r.center(), s.marker, size, 0.0, (c32(s.fill), Some(outline)), glyph_px);
+            // At most 14 points tall (less in a shorter patch), as far as its shape and half its
+            // outline reach (a star's top point past its size). A shape is cut to the patch, as the
+            // marks are, for its outline's joins at sharp corners.
+            let w = plain_outline(s);
+            let fit = ((half.min(7.0) - w / 2.0) / upright_reach(s.marker)).max(1.0);
+            let size = if k.is_none() { size.min(fit) } else { size };
+            let outline = Stroke::new(w, c32(s.stroke));
+            let p = if matches!(s.marker, Marker::Char(_)) { p.clone() } else { p.with_clip_rect(r) };
+            paint_marker(&p, r.center(), s.marker, size, 0.0, (c32(s.fill), Some(outline)), glyph_px);
         }
         GeometryType::Polyline => {
             let a = pos2(r.min.x + 2.0, r.center().y + 3.0);
@@ -6513,6 +6522,12 @@ fn marker_reach(marker: Marker, angle: f32) -> f32 {
     }
 }
 
+/// The width of the outline a plain point symbol `s`'s patch draws: its stroke's, at most 2
+/// points, or none without a colour.
+fn plain_outline(s: &Symbol) -> f32 {
+    if s.stroke.a() > 0 { s.stroke_width.clamp(0.0, 2.0) } else { 0.0 }
+}
+
 /// How far `marker` drawn 1 point in size and not turned reaches above or below its middle: a
 /// shape to its highest or lowest corner (a star's top point past its half size), anything
 /// else half its size.
@@ -8644,6 +8659,32 @@ pub(crate) mod tests {
                 .collect();
             assert!(!points.is_empty(), "{shape:?}");
             assert!(points.iter().all(|p| r.expand(1e-3).contains(*p)), "{shape:?}: {points:?} outside {r:?}");
+        }
+        // With the widest outline, the outline's half width fits too, and its joins are cut to the patch.
+        for shape in [Marker::Star, Marker::Diamond, Marker::Triangle, Marker::Square, Marker::Circle] {
+            let base = Symbol {
+                marker: shape,
+                size: 14.0,
+                stroke: rustgis_engine::map::Rgba::rgb(0, 0, 0),
+                stroke_width: 2.0,
+                ..Symbol::default_for(GeometryType::Point, 0)
+            };
+            let r = Rect::from_min_size(pos2(0.0, 0.0), vec2(18.0, 14.0));
+            let mut out = egui::Context::default()
+                .run_ui(egui::RawInput::default(), |ui| patch_sized(ui.painter(), r, &base, GeometryType::Point, None, Stack::default()));
+            out.textures_delta.clear();
+            assert!(!out.shapes.is_empty(), "{shape:?}");
+            assert!(out.shapes.iter().all(|c| r.contains_rect(c.clip_rect)), "{shape:?}: cut to the patch");
+            let inside = r.shrink(1.0 - 1e-3);
+            for c in &out.shapes {
+                let fits = match &c.shape {
+                    egui::Shape::Path(p) => p.points.iter().all(|q| inside.contains(*q)),
+                    egui::Shape::Mesh(m) => m.vertices.iter().all(|v| inside.contains(v.pos)),
+                    egui::Shape::Circle(dot) => inside.contains_rect(Rect::from_center_size(dot.center, vec2(2.0, 2.0) * dot.radius)),
+                    _ => true,
+                };
+                assert!(fits, "{shape:?}: {:?} reaches past {inside:?}", c.shape);
+            }
         }
     }
 
