@@ -3761,8 +3761,7 @@ impl RustGisApp {
         // A probe still under way is for an address added to the old project: dropped, so
         // its layer never lands in the new one, and said, as a download landing late is. A plugin
         // command waiting for it went with the old project's waits.
-        self.ui.reads_opened = self.session.opened;
-        self.retire_cog_probes();
+        self.retire_reads_of_replaced_project();
     }
 
     /// Retires the off-frame reads ([`Self::retire_cog_probes`]) of a project an agent or a script
@@ -3770,9 +3769,14 @@ impl RustGisApp {
     /// [`Self::reset_replaced_project`].
     fn follow_project_reads(&mut self) {
         if self.ui.reads_opened != self.session.opened {
-            self.ui.reads_opened = self.session.opened;
-            self.retire_cog_probes();
+            self.retire_reads_of_replaced_project();
         }
+    }
+
+    /// Retires the off-frame reads of the project just replaced, noting the one now open.
+    fn retire_reads_of_replaced_project(&mut self) {
+        self.ui.reads_opened = self.session.opened;
+        self.retire_cog_probes();
     }
 
     /// Reports pending header reads, and Parquet tables being read by range, retired by either
