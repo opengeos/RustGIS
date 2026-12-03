@@ -57,9 +57,15 @@ fn a_rows_text_is_measured_in_the_face() {
     }
     let map = classes_map(3);
     let rows = legend_rows(&map, None, &opts(true));
+    // Each row is held to the face's own measure rather than to differing from the sans: a text
+    // can be as wide in both, as digits are in some families.
     for row in &rows {
-        let (sans, serif) = (row.text_width(1.0, text::Face::default()), row.text_width(1.0, SERIF));
-        assert_ne!(sans, serif);
+        let (label, pt, bold) = match row {
+            LegendRow::Head(name) => (name.as_ref(), LEGEND_NAME_PT, true),
+            LegendRow::Class(_, entry) => (entry.label.as_str(), LEGEND_LABEL_PT, false),
+            _ => panic!("a raster drawn by classes lists its name and its classes"),
+        };
+        assert_eq!(row.text_width(1.0, SERIF), text::measure_in(label, pt, text::Face { bold, ..SERIF }), "{label}");
     }
     // The measures the fit and the drawing lay rows out by take it.
     let sides = symbol_sides(&rows, 1e6);
