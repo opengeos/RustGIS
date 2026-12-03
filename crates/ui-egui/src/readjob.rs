@@ -940,6 +940,35 @@ mod tests {
         }
     }
 
+    /// A Parquet file's contents added in the app are decoded, opened and read on the read thread,
+    /// not on the frame: a standalone table and a GeoParquet land as the command adds them (#3539).
+    #[test]
+    fn parquet_contents_are_read_off_the_frame() {
+        use base64::Engine;
+        use rustgis_engine::data::{Dataset, Feature, Field, FieldType, Geometry, GeometryType, Value as V};
+        let encoded = |geometry: GeometryType| {
+            let mut ds = Dataset::new("t", geometry, vec![Field::new("n", FieldType::Integer)]);
+            for i in 0..3u32 {
+                let at = (geometry == GeometryType::Point).then(|| Geometry::Point(rustgis_engine::geom::Coord::new(f64::from(i), 1.0)));
+                ds.features.push(Feature { id: u64::from(i) + 1, geometry: at, attrs: vec![V::Int(i64::from(i))] });
+            }
+            base64::engine::general_purpose::STANDARD.encode(rustgis_engine::data::source::parquet::write(&ds).unwrap())
+        };
+        let mut app = RustGisApp::new(rustgis_engine::Session::new(rustgis_engine::Project::default()));
+        app.reads_off_frame = true;
+        app.run("layer.addDataBytes", json!({"fileName": "table.parquet", "data": encoded(GeometryType::None), "fields": ["n"]})).unwrap();
+        app.run("layer.addDataBytes", json!({"fileName": "points.parquet", "data": encoded(GeometryType::Point)})).unwrap();
+        assert!(app.reads.job.is_some(), "read on a thread of its own");
+        assert!(app.session.map().layer_by_name("points").is_none() && app.session.project.tables.is_empty());
+        landed(&mut app, 60);
+        assert_eq!(app.session.project.tables.iter().map(|t| t.name.as_str()).collect::<Vec<_>>(), ["table"]);
+        let points = app.session.map().layer_by_name("points").expect("the GeoParquet is added");
+        assert_eq!(points.dataset.features.len(), 3);
+        // Other files' contents are added where the command runs, as before.
+        app.run("layer.addDataBytes", json!({"fileName": "a.csv", "data": "bgoxCg=="})).unwrap();
+        assert!(app.reads.job.is_none());
+    }
+
     #[test]
     fn a_read_without_a_name_is_called_by_its_own_command() {
         assert_eq!(called("model.run", "Flood"), "Flood");

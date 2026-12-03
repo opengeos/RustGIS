@@ -1229,6 +1229,10 @@ pub struct UiState {
     /// closed). They take their turns with the windows' reads, and count against their limit.
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) page_reads: Vec<(serviceui::Landed, PageRead, std::sync::Arc<std::sync::atomic::AtomicBool>)>,
+    /// Windows and pages cancelled while their threads were still reading or drawing: each takes a
+    /// place under [`MAX_WINDOW_READS`] until its thread ends (and lets its slot go).
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) windows_ending: Vec<std::sync::Weak<dyn std::any::Any + Send + Sync>>,
     /// PDF downloads waiting for a place among [`UiState::page_reads`] (past
     /// [`MAX_WINDOW_READS`] reads under way), oldest first: the download, its bytes, and its page
     /// to draw ([`rustgis_engine::cmd::raster::download_page`]).
@@ -1455,6 +1459,8 @@ impl Default for UiState {
             window_reads: Vec::new(),
             #[cfg(not(target_arch = "wasm32"))]
             page_reads: Vec::new(),
+            #[cfg(not(target_arch = "wasm32"))]
+            windows_ending: Vec::new(),
             #[cfg(not(target_arch = "wasm32"))]
             page_queue: Vec::new(),
             service_pages: Vec::new(),
@@ -3830,6 +3836,10 @@ impl RustGisApp {
             }
             if id == "layer.repairSource" {
                 return readjob::run(self, "layer.repairSource", params);
+            }
+            // A Parquet file's contents are decoded, opened and read on a thread of its own (#3539).
+            if id == "layer.addDataBytes" && rustgis_engine::cmd::raster::reads_bytes_ahead(&params) {
+                return readjob::run(self, "layer.addDataBytes", params);
             }
             let archive = match id {
                 "map.reloadTiles" => Some("map.reloadTiles"),
@@ -6954,7 +6964,7 @@ impl RustGisApp {
                 self.landed_failed(landed.id, &landed.url, &landed.params, why.to_string());
             }
             // Those waiting take the places freed, oldest first.
-            while !self.ui.page_queue.is_empty() && self.ui.page_reads.len() + self.ui.window_reads.len() < MAX_WINDOW_READS {
+            while !self.ui.page_queue.is_empty() && self.windows_held() < MAX_WINDOW_READS {
                 let (landed, bytes, page) = self.ui.page_queue.remove(0);
                 // Not started (no thread to be had): it waits at the front for a later frame.
                 if !self.draw_page(landed, bytes, page) {
@@ -7030,8 +7040,9 @@ impl RustGisApp {
         #[cfg(not(target_arch = "wasm32"))]
         let cancelled = cancelled.or_else(|| {
             let i = self.ui.window_reads.iter().position(|d| d.0 == id)?;
-            let (_, url, p, _, left, _) = self.ui.window_reads.remove(i);
+            let (_, url, p, slot, left, _) = self.ui.window_reads.remove(i);
             left.store(true, std::sync::atomic::Ordering::Relaxed);
+            self.ui.windows_ending.push(std::sync::Arc::downgrade(&slot) as std::sync::Weak<dyn std::any::Any + Send + Sync>);
             Some((url, p))
         });
         // A PDF page or GRIB file waiting for its turn gives it up; a GRIB file being read stops
@@ -7040,8 +7051,9 @@ impl RustGisApp {
         #[cfg(not(target_arch = "wasm32"))]
         let cancelled = cancelled.or_else(|| {
             let i = self.ui.page_reads.iter().position(|(l, ..)| l.id == id)?;
-            let (landed, _, left) = self.ui.page_reads.remove(i);
+            let (landed, slot, left) = self.ui.page_reads.remove(i);
             left.store(true, std::sync::atomic::Ordering::Relaxed);
+            self.ui.windows_ending.push(std::sync::Arc::downgrade(&slot) as std::sync::Weak<dyn std::any::Any + Send + Sync>);
             Some((landed.url, landed.params))
         });
         #[cfg(not(target_arch = "wasm32"))]
@@ -7141,6 +7153,14 @@ impl RustGisApp {
         }
     }
 
+    /// The places taken under [`MAX_WINDOW_READS`]: windows being read, pages being drawn, and
+    /// those cancelled whose threads haven't ended yet (those that have give their places back).
+    #[cfg(not(target_arch = "wasm32"))]
+    fn windows_held(&mut self) -> usize {
+        self.ui.windows_ending.retain(|read| read.strong_count() > 0);
+        self.ui.window_reads.len() + self.ui.page_reads.len() + self.ui.windows_ending.len()
+    }
+
     /// Says why a download or a window's read failed, and answers the command waiting for it.
     fn landed_failed(&mut self, id: u64, url: &str, p: &Value, e: String) {
         self.session.request_failed(p, &e);
@@ -7164,9 +7184,10 @@ impl RustGisApp {
         claim: Option<u64>,
         seen: Option<[f64; 4]>,
     ) -> Result<Value, String> {
+        let held = self.windows_held();
         let asked = rustgis_engine::cmd::layer::window_asked_in(&self.session, p, seen).and_then(|asked| {
-            // PDF pages being drawn take places too.
-            if self.ui.window_reads.len() + self.ui.page_reads.len() >= MAX_WINDOW_READS {
+            // PDF pages being drawn take places too, as do cancelled ones whose threads go on.
+            if held >= MAX_WINDOW_READS {
                 return Err(i18n::fmt(
                     "{url}: {count} windows are being read already: ask again once one has been added",
                     &[("url", &rustgis_engine::sources::address_in_message(&url)), ("count", &MAX_WINDOW_READS.to_string())],
@@ -7280,7 +7301,7 @@ impl RustGisApp {
         bytes: Vec<u8>,
         (name, page, place, layers): (String, Option<String>, bool, bool),
     ) -> bool {
-        if self.ui.page_reads.len() + self.ui.window_reads.len() >= MAX_WINDOW_READS {
+        if self.windows_held() >= MAX_WINDOW_READS {
             self.ui.page_queue.push((landed, bytes, (name, page, place, layers)));
             return false;
         }
@@ -9701,6 +9722,37 @@ mod record_tests {
         assert_eq!(app.ui.window_reads.len(), crate::MAX_WINDOW_READS);
     }
 
+    /// A window or page cancelled while its thread goes on keeps its place until the thread ends
+    /// (#3539): Cancel doesn't let more threads run than the limit.
+    #[test]
+    #[cfg(not(target_arch = "wasm32"))]
+    fn a_cancelled_window_holds_its_place_until_its_thread_ends() {
+        let mut app = RustGisApp::with_sample();
+        for _ in 0..crate::MAX_WINDOW_READS - 2 {
+            app.ui.window_reads.push((0, String::new(), serde_json::Value::Null, Default::default(), Default::default(), None));
+        }
+        // Each thread holds its slot until it ends.
+        let (window, page) = (app.session.download_started(), app.session.download_started());
+        let window_slot: crate::Slot<Result<rustgis_engine::cmd::layer::CogWindow, String>> = Default::default();
+        let window_thread = window_slot.clone();
+        app.ui.window_reads.push((window, "https://x.org/b.tif".into(), serde_json::Value::Null, window_slot, Default::default(), None));
+        let page_slot: crate::PageRead = Default::default();
+        let page_thread = page_slot.clone();
+        let landed =
+            crate::serviceui::Landed { id: page, url: "https://x.org/c.pdf".into(), params: serde_json::Value::Null, origin: None };
+        app.ui.page_reads.push((landed, page_slot, Default::default()));
+        app.cancel_download(window);
+        app.cancel_download(page);
+        assert_eq!((app.ui.window_reads.len(), app.ui.page_reads.len()), (crate::MAX_WINDOW_READS - 2, 0));
+        let e = app.run("ui.addUrl", json!({"url": "https://x.org/a.tif", "bbox": [1, 2, 3, 4]})).unwrap_err();
+        assert!(e.contains("16 windows"), "{e}");
+        // Their threads end: their places are given back.
+        drop(window_thread);
+        assert_eq!(app.windows_held(), crate::MAX_WINDOW_READS - 1);
+        drop(page_thread);
+        assert_eq!(app.windows_held(), crate::MAX_WINDOW_READS - 2);
+    }
+
     /// A window still waiting for its turn when its project closes gives up its place at once, and
     /// isn't read (#1330).
     #[test]
@@ -10661,6 +10713,34 @@ mod record_tests {
         assert_eq!(origin, Some(&json!("Open Data")));
         assert!(app.ui.table_reads.is_empty());
         assert_eq!(held.lock().unwrap().len(), 1, "its download asked for the file");
+    }
+
+    /// A table read by range that fails, or whose whole download can't start, says so, and the
+    /// connection it came from goes no further: the next file added isn't named under it (#3539).
+    #[test]
+    fn a_failed_table_read_leaves_its_connection_behind() {
+        let mut app = RustGisApp::with_sample();
+        let url = "https://example.com/t.parquet".to_string();
+        let failed = app.session.download_started();
+        let params = json!({"url": url, "fields": ["a"], "_origin": "Open Data"});
+        let read = |id, probe: serde_json::Value, error: &str| crate::TableRead {
+            id,
+            url: url.clone(),
+            probe,
+            params: params.clone(),
+            slot: std::sync::Arc::new(std::sync::Mutex::new(Some(Err(error.to_string())))),
+        };
+        app.ui.table_reads.push(read(failed, params.clone(), "t: the file is broken"));
+        // Past the read's budget, its whole download is asked for with an address that is refused.
+        let refused = app.session.download_started();
+        let over = format!("t: the columns read are 300 MB of the file, {}", rustgis_engine::data::source::parquet::OVER_BUDGET);
+        app.ui.table_reads.push(read(refused, json!({"url": "ftp://example.com/t.parquet"}), &over));
+        app.poll_data_downloads();
+        let errors: Vec<&str> = app.session.notices.iter().filter(|n| n.error).map(|n| n.text.as_str()).collect();
+        assert!(errors.iter().any(|e| e.contains("t: the file is broken")), "{errors:?}");
+        assert_eq!(errors.len(), 2, "{errors:?}");
+        assert!(app.ui.table_reads.is_empty() && app.ui.downloads.is_empty());
+        assert_eq!(crate::connectiontree::take_origin(&mut app), None);
     }
 
     /// A table read by range is shown in the status bar with its Cancel, as a download is (#3539).

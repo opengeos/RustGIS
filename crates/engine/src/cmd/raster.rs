@@ -1019,12 +1019,72 @@ fn add_bytes<const LIMIT: usize>(s: &mut Session, p: &Value) -> CmdResult {
     let name = bytes_file_name(raw_name).ok_or("fileName is required")?.to_string();
     let data = ps(p, "data").ok_or("data is required")?;
     // Base64 is 4 characters per 3 bytes; refuse files past the upload limit before decoding.
-    let padding = if data.ends_with("==") { 2 } else { usize::from(data.ends_with('=')) };
-    if (data.len() / 4 * 3).saturating_sub(padding) > LIMIT {
+    if decoded_len(data) > LIMIT {
         return Err(rustgis_data::io::file_size_error(&name, LIMIT as u64));
+    }
+    // A Parquet file the desktop app read ahead (#3539): its bytes, its opening and its rows.
+    #[cfg(not(target_arch = "wasm32"))]
+    if let Some(read) = super::reads::take::<ParquetBytes>(s, &bytes_key(&name)) {
+        let (bytes, opened) = read?;
+        super::layer::dbf_encoding_ignored(s, encoding.as_deref());
+        wants_scan(p, &name)?;
+        let (source, whole) = opened?;
+        return super::layer::add_source_read(s, p, super::layer::Origin::Bytes(&name, bytes), Some(source), whole, b(p, "zoom"));
     }
     let bytes = base64::engine::general_purpose::STANDARD.decode(data.as_bytes()).map_err(|e| format!("data: {e}"))?;
     add_named_bytes_read(s, p, name, bytes, b(p, "zoom"), ByteRead { encoding: encoding.as_deref(), ..Default::default() })
+}
+
+/// The bytes base64 `data` decodes to, from its length (4 characters per 3 bytes, less padding).
+fn decoded_len(data: &str) -> usize {
+    let padding = if data.ends_with("==") { 2 } else { usize::from(data.ends_with('=')) };
+    (data.len() / 4 * 3).saturating_sub(padding)
+}
+
+/// What `layer.addDataBytes` reads of a Parquet file ahead ([`add_bytes_ahead`]): its bytes (or
+/// the decoding's error), then its opening (or its error) and its rows when they are read whole.
+#[cfg(not(target_arch = "wasm32"))]
+type ParquetBytes = Result<(Arc<Vec<u8>>, Result<super::layer::OpenedRead, String>), String>;
+
+/// The key of `layer.addDataBytes`'s read of `name` made ahead (see [`super::reads`]).
+#[cfg(not(target_arch = "wasm32"))]
+fn bytes_key(name: &str) -> String {
+    format!("bytes:{name}")
+}
+
+/// `layer.addDataBytes`'s read of a Parquet file, made ahead on a thread of its own in the desktop
+/// app (#3539): its contents decoded and opened, and read whole when they are a standalone table
+/// or a GeoParquet the command loads rather than reads in place. Other files, files past the
+/// upload limit and a "fields" that isn't a list are left to the command, which reads or refuses
+/// them as it runs (the command line, Python and the browser read where the command runs too).
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn add_bytes_ahead(p: &Value) -> Option<super::reads::ReadWork> {
+    let name = bytes_file_name(ps(p, "fileName")?)?.to_string();
+    let data = ps(p, "data")?;
+    if !super::layer::is_parquet_name(&name) || decoded_len(data) > MAX_UPLOAD_BYTES {
+        return None;
+    }
+    let fields = super::layer::chosen_fields(p).ok()?;
+    let (data, stream, key) = (data.to_string(), b(p, "stream"), bytes_key(&name));
+    Some(super::reads::ahead("Add Data", key, move || -> ParquetBytes {
+        use base64::Engine;
+        let bytes = Arc::new(base64::engine::general_purpose::STANDARD.decode(data.as_bytes()).map_err(|e| format!("data: {e}"))?);
+        drop(data);
+        let opened = super::layer::open_read(&name, bytes.clone(), fields.as_deref(), stream).map_err(|e| format!("{name}: {e}"));
+        Ok((bytes, opened))
+    }))
+}
+
+/// Whether the desktop app reads `layer.addDataBytes` with `p` ahead, on a thread of its own: a
+/// Parquet file's contents ([`add_bytes_ahead`]).
+pub fn reads_bytes_ahead(p: &Value) -> bool {
+    ps(p, "fileName").and_then(bytes_file_name).is_some_and(super::layer::is_parquet_name)
+}
+
+/// Without threads, `layer.addDataBytes` reads where it runs.
+#[cfg(target_arch = "wasm32")]
+pub(crate) fn add_bytes_ahead(_: &Value) -> Option<super::reads::ReadWork> {
+    None
 }
 
 /// The system a WCS coverage was asked for in, for an answer that doesn't say its own: the one
