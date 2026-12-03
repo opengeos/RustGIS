@@ -793,7 +793,7 @@ pub fn download_page(url: &str, p: &Value, bytes: &[u8]) -> Option<(String, Opti
     }
     let name = super::layer::url_file_name(url, bytes)
         .ok()
-        .filter(|n| (raster::PDF_PAGES && raster::is_pdf_name(n)) || raster::grib::is_grib_name(n))?;
+        .filter(|n| (raster::PDF_PAGES && raster::is_pdf_name(n)) || raster::grib::is_grib_name(n) || super::layer::is_parquet_name(n))?;
     let page = pdf_page(&name, p).ok()?;
     let scan = wants_scan(p, &name).ok()?;
     let layers = wants_pdf_layers(&name, p, page.as_deref(), scan).ok()?;
@@ -801,10 +801,28 @@ pub fn download_page(url: &str, p: &Value, bytes: &[u8]) -> Option<(String, Opti
 }
 
 /// A downloaded file read off the frame ([`read_download_shared_page`]): a page as one picture
-/// (or a GRIB file's field), or a PDF page's layers (#3442).
+/// (or a GRIB file's field), or a PDF page's layers (#3442); or a Parquet file's rows
+/// ([`read_download_rows`], #3539), `None` for a GeoParquet read in place.
 pub enum DownloadRead {
     Page(Raster),
     Layers(raster::PdfLayers),
+    Rows(Option<Box<rustgis_data::Result<(rustgis_data::Dataset, rustgis_data::ReadReport)>>>),
+}
+
+/// Whether a download named `name` is read off the frame by [`read_download_rows`] rather than
+/// [`read_download_shared_page`]: a Parquet file.
+pub fn reads_rows(name: &str) -> bool {
+    super::layer::is_parquet_name(name)
+}
+
+/// A downloaded Parquet file's rows, read off the frame as `layer.addDownload` with `p` would read
+/// them (#3539): a standalone table whole, with its "fields"; a GeoParquet whole unless it is read
+/// in place. Its opening is let go, so the command opens it again from the bytes (its footer).
+#[cfg(not(target_arch = "wasm32"))]
+pub fn read_download_rows(name: &str, bytes: std::sync::Arc<Vec<u8>>, p: &Value) -> Result<DownloadRead, String> {
+    let fields = super::layer::chosen_fields(p)?;
+    let (_, whole) = super::layer::open_read(name, bytes, fields.as_deref(), b(p, "stream")).map_err(|e| format!("{name}: {e}"))?;
+    Ok(DownloadRead::Rows(whole.map(Box::new)))
 }
 
 /// Draws a downloaded PDF's page (as its PDF layers when `layers`), or reads a downloaded GRIB
@@ -1204,7 +1222,7 @@ pub(crate) fn add_named_bytes_read(
                 return add_pdf_layers(s, PdfFile::Bytes(&name, &bytes), title, all, ignored, zoom);
             }
             Some(DownloadRead::Page(r)) => Some(r),
-            None => None,
+            Some(DownloadRead::Rows(_)) | None => None,
         };
         let mut r = match drawn {
             Some(r) => r,
@@ -1244,6 +1262,11 @@ pub(crate) fn add_named_bytes_read(
     // Files of several layers: zipped Shapefiles, KML/KMZ, GPX, GeoRSS, LandXML, CityJSON, CityGML.
     if rustgis_data::io::is_multi_layer_name(&name) {
         return super::layer::add_layers(s, p, &name, &bytes, zoom, false, encoding);
+    }
+    // A downloaded Parquet file read off the frame (#3539): added with its rows.
+    if let Some(DownloadRead::Rows(whole)) = drawn {
+        let whole = whole.map(|w| *w);
+        return super::layer::add_source_read(s, p, super::layer::Origin::Bytes(&name, std::sync::Arc::new(bytes)), None, whole, zoom);
     }
     // GeoParquet and FlatGeobuf uploads (binary vector files).
     if rustgis_data::source::is_source_name(&name) {

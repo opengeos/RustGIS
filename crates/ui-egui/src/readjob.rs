@@ -577,6 +577,7 @@ fn start(app: &mut RustGisApp, mut asked: Asked, p: Value) -> Result<Value, Stri
                 | "layer.sizeBy"
                 | "data.similar"
                 | "topology.validate"
+                | "layer.addDataBytes"
         ) || rustgis_engine::cmd::edit::table_edit_in_background(asked.command).is_some()
         {
             let why = crate::i18n::fmt("The background worker could not start ({error}). Retry the command.", &[("error", &e.to_string())]);
@@ -964,6 +965,12 @@ mod tests {
         assert_eq!(app.session.project.tables.iter().map(|t| t.name.as_str()).collect::<Vec<_>>(), ["table"]);
         let points = app.session.map().layer_by_name("points").expect("the GeoParquet is added");
         assert_eq!(points.dataset.features.len(), 3);
+        // A read whose thread can't start isn't decoded on the frame instead: it is refused, to retry.
+        app.reads.fail_spawn = true;
+        let e = app.run("layer.addDataBytes", json!({"fileName": "again.parquet", "data": encoded(GeometryType::None)})).unwrap_err();
+        assert!(e.contains("worker could not start") && app.reads.job.is_none(), "{e}");
+        assert_eq!(app.session.project.tables.len(), 1, "nothing added");
+        app.reads.fail_spawn = false;
         // Other files' contents are added where the command runs, as before.
         app.run("layer.addDataBytes", json!({"fileName": "a.csv", "data": "bgoxCg=="})).unwrap();
         assert!(app.reads.job.is_none());

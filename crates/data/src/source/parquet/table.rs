@@ -25,7 +25,7 @@ const READ_FLOOR: usize = 256 << 20;
 
 /// Most bytes a table's read may hold now: what [`crate::memory::planned`] leaves of
 /// [`MAX_READ_BYTES`] (#2431), from [`READ_FLOOR`] up, and never more than `most`.
-fn read_bytes(most: u64) -> u64 {
+fn planned_read_bytes(most: u64) -> u64 {
     let ceiling = usize::try_from(MAX_READ_BYTES).unwrap_or(usize::MAX);
     u64::try_from(crate::memory::planned(READ_FLOOR, ceiling, 1)).unwrap_or(u64::MAX).min(most)
 }
@@ -46,7 +46,7 @@ pub struct ParquetTable {
     /// Leaf column index of each field, in `info.fields` order.
     field_cols: Vec<usize>,
     /// Most bytes the rows read may hold, across all row groups: [`MAX_READ_BYTES`], lowered by tests.
-    /// A read holds less once RustGIS holds much of the memory ([`read_bytes`]).
+    /// A read holds less once RustGIS holds much of the memory ([`planned_read_bytes`]).
     read_bytes: u64,
     /// A file by its web address: a read fetches the chunks of the columns kept, and no others.
     remote: Option<Arc<Remote>>,
@@ -142,7 +142,7 @@ impl FeatureSource for ParquetTable {
     }
 
     /// The first rows up to the request's limit, in the file's order; a read by place meets none.
-    /// A table whose rows would hold more than [`read_bytes`] is refused: before a row group's
+    /// A table whose rows would hold more than [`planned_read_bytes`] is refused: before a row group's
     /// columns are decoded when its rows' slots alone pass it, else as its rows pass it. Cancel
     /// is looked at between row groups, between columns, and every [`super::BATCH`] values or rows.
     fn read(&self, req: &Request) -> Result<Batch> {
@@ -177,7 +177,7 @@ impl FeatureSource for ParquetTable {
                 return Err(remote::need());
             }
         }
-        let most = read_bytes(self.read_bytes);
+        let most = planned_read_bytes(self.read_bytes);
         let too_much = || {
             DataError::Format(format!(
                 "{}: the table holds more than the {} MiB read at once: add a file with fewer rows or columns",
@@ -192,7 +192,7 @@ impl FeatureSource for ParquetTable {
             batch.matched = batch.matched.saturating_add(rows as u64);
             let wanted = rows.min(limit.saturating_sub(batch.features.len()));
             // The rows' slots are known before their values are decoded: a group they pass is refused then.
-            if held.saturating_add(least_row_bytes(self.field_cols.len()).saturating_mul(wanted as u64)) > most {
+            if wanted > 0 && held.saturating_add(least_row_bytes(self.field_cols.len()).saturating_mul(wanted as u64)) > most {
                 return Err(too_much());
             }
             if wanted > 0 {

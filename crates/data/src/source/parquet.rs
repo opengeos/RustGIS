@@ -2267,6 +2267,8 @@ fn read_column_with<T: PqType>(
         i = j;
         if !on {
             while left > 0 {
+                // One call may pass over a whole run (#2913): Cancel is looked at before each.
+                crate::progress::check()?;
                 let asked = pace.skip(left);
                 #[cfg(test)]
                 LARGEST_SKIP.with(|largest| largest.set(largest.get().max(asked)));

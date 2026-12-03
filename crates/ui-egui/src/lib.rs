@@ -481,7 +481,8 @@ fn window_turn(left: &std::sync::atomic::AtomicBool) -> Option<std::sync::MutexG
     }
 }
 
-/// Reads a downloaded PDF's page or GRIB file ([`read_download_shared_page`]) on the calling thread, with
+/// Reads a downloaded PDF's page or GRIB file ([`read_download_shared_page`]), or a Parquet file's
+/// rows as `layer.addDownload` with `p` reads them ([`read_download_rows`]), on the calling thread, with
 /// `left` as its Cancel: the reader's progress checks look at it there, between messages and
 /// before each band is laid out, so a GRIB file's read stops once the message or band under way
 /// is done (one message's decode, of at most `max_samples` values, isn't stopped) and gives up
@@ -489,16 +490,22 @@ fn window_turn(left: &std::sync::atomic::AtomicBool) -> Option<std::sync::MutexG
 /// thread (no command's catch reaches it).
 ///
 /// [`read_download_shared_page`]: rustgis_engine::cmd::raster::read_download_shared_page
+/// [`read_download_rows`]: rustgis_engine::cmd::raster::read_download_rows
 #[cfg(not(target_arch = "wasm32"))]
 fn read_download(
     name: &str,
     bytes: &std::sync::Arc<Vec<u8>>,
     (page, place, layers): (Option<&str>, bool, bool),
+    p: &Value,
     left: &std::sync::Arc<std::sync::atomic::AtomicBool>,
 ) -> Result<rustgis_engine::cmd::raster::DownloadRead, String> {
+    use rustgis_engine::cmd::raster;
     let _probe = rustgis_engine::data::progress::install(Some(std::sync::Arc::new(syncmark::Stop(left.clone()))));
     std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        rustgis_engine::cmd::raster::read_download_shared_page(name, bytes.clone(), page, place, layers)
+        if raster::reads_rows(name) {
+            return raster::read_download_rows(name, bytes.clone(), p);
+        }
+        raster::read_download_shared_page(name, bytes.clone(), page, place, layers)
     }))
     .unwrap_or_else(|payload| Err(crate::bug(tl!("Reading the download"), payload.as_ref())))
 }
@@ -7310,6 +7317,8 @@ impl RustGisApp {
         let land = slot.clone();
         let left = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let leaving = left.clone();
+        // A Parquet file's rows are read as its add asks ("fields", "stream").
+        let params = landed.params.clone();
         // Kept here too, so a thread the OS refuses doesn't take the download with it.
         let bytes = std::sync::Arc::new(bytes);
         let mine = bytes.clone();
@@ -7317,7 +7326,7 @@ impl RustGisApp {
             let turn = window_turn(&leaving);
             let read = match turn {
                 // On a thread no command's catch reaches: a bug must not leave it running forever.
-                Some(_) => read_download(&name, &bytes, (page.as_deref(), place, layers), &leaving),
+                Some(_) => read_download(&name, &bytes, (page.as_deref(), place, layers), &params, &leaving),
                 None => Err(tl!("given up before it was read: it was cancelled, or its project was closed").to_string()),
             };
             let bytes = std::sync::Arc::try_unwrap(bytes).unwrap_or_else(|shared| (*shared).clone());
@@ -9906,11 +9915,47 @@ mod record_tests {
         bytes.resize(64, 0);
         let bytes = std::sync::Arc::new(bytes);
         let left = std::sync::Arc::new(AtomicBool::new(false));
-        let read = crate::read_download("t.grb", &bytes, (None, true, false), &left).err().unwrap();
+        let read = crate::read_download("t.grb", &bytes, (None, true, false), &serde_json::Value::Null, &left).err().unwrap();
         assert!(!read.contains("cancel"), "{read}");
         left.store(true, Ordering::Relaxed);
-        let cancelled = crate::read_download("t.grb", &bytes, (None, true, false), &left).err().unwrap();
+        let cancelled = crate::read_download("t.grb", &bytes, (None, true, false), &serde_json::Value::Null, &left).err().unwrap();
         assert!(cancelled.to_lowercase().contains("cancel"), "{cancelled}");
+    }
+
+    /// A downloaded Parquet file is read on a thread before it is added, as a PDF's page is drawn
+    /// (#3539): its table lands with the columns its add asked for.
+    #[test]
+    #[cfg(not(target_arch = "wasm32"))]
+    fn a_downloaded_parquet_table_is_read_off_the_frame() {
+        use rustgis_engine::data::{Dataset, Feature, Field, FieldType, GeometryType, Value as V};
+        let mut ds = Dataset::new("t", GeometryType::None, vec![Field::new("a", FieldType::Integer), Field::new("b", FieldType::Text)]);
+        for i in 0..3u64 {
+            ds.features.push(Feature { id: i + 1, geometry: None, attrs: vec![V::Int(i as i64), V::Text("x".into())] });
+        }
+        let bytes = rustgis_engine::data::source::parquet::write(&ds).unwrap();
+        let mut app = RustGisApp::with_sample();
+        let (id, url) = (app.session.download_started(), "https://x.org/t.parquet");
+        app.ui.downloads.push(crate::Download {
+            id,
+            url: url.into(),
+            params: json!({"url": url, "fields": ["a"]}),
+            slot: std::sync::Arc::new(std::sync::Mutex::new(Some(Ok(bytes)))),
+            progress: Default::default(),
+            reach: Default::default(),
+        });
+        app.poll_data_downloads();
+        assert_eq!(app.ui.page_reads.len(), 1, "read off the frame");
+        let tables = |app: &RustGisApp| app.session.project.tables.iter().filter(|t| t.dataset.name == "t").count();
+        assert_eq!(tables(&app), 0);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while !app.ui.page_reads.is_empty() {
+            assert!(std::time::Instant::now() < deadline, "the table wasn't read");
+            app.poll_data_downloads();
+            std::thread::sleep(std::time::Duration::from_millis(20)); // test-wait: the read's thread result, which has no signal of its own
+        }
+        let table = app.session.project.tables.iter().find(|t| t.dataset.name == "t").expect("the table is added");
+        let fields: Vec<&str> = table.dataset.fields.iter().map(|f| f.name.as_str()).collect();
+        assert_eq!((fields, table.dataset.features.len()), (vec!["a"], 3));
     }
 
     /// A PDF download's page waiting for its turn to be drawn is cancelled like a download: taken
@@ -10348,6 +10393,13 @@ mod record_tests {
         cache::wait(std::time::Duration::from_secs(5));
         app.poll_data_downloads();
         reply.join().unwrap();
+        // Read on a thread first, as a PDF's page is drawn (#3539).
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while !app.ui.page_reads.is_empty() {
+            assert!(std::time::Instant::now() < deadline, "the table wasn't read");
+            app.poll_data_downloads();
+            std::thread::sleep(std::time::Duration::from_millis(20)); // test-wait: the read's thread result, which has no signal of its own
+        }
         let table = app.session.project.tables.iter().find(|t| t.name == "kept").expect("the table");
         let names: Vec<&str> = table.fields.iter().map(|f| f.name.as_str()).collect();
         assert_eq!(names, ["b"]);
