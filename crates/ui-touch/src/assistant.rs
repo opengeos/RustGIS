@@ -382,7 +382,8 @@ fn access_chips(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
             let text = RichText::new(name).size(13.0).color(if on { t.accent_text } else { t.text });
             // Wrapped in its share of the row, so a long name never pushes the sheet wider.
             let chip = egui::Button::new(text).fill(if on { t.checked } else { t.input }).wrap();
-            if ui.add_sized(Vec2::new(width, TARGET), chip).clicked() && !on {
+            // A tap saves even the level shown: Ask stands in for a value this version doesn't know.
+            if ui.add_sized(Vec2::new(width, TARGET), chip).clicked() {
                 assistant::set_access(app, level);
             }
         }

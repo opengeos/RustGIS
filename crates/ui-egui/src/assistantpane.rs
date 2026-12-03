@@ -732,6 +732,8 @@ fn account_row(_app: &mut RustGisApp, ui: &mut Ui, t: &Tokens, _cfg: &mut Config
 fn access_row(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
     let held = assistant::access(app);
     let mut chosen = held;
+    // A pick saves even the level shown: Ask stands in for a saved value this version doesn't know.
+    let mut picked = false;
     let mine = tl!("For the assistant in this pane. Connected agents and agent windows keep their own settings.");
     let explain = |level| crate::i18n::fmt("{access}\n{scope}", &[("access", assistant::access_explanation(level)), ("scope", mine)]);
     ui.horizontal(|ui| {
@@ -743,7 +745,7 @@ fn access_row(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
             .truncate()
             .show_ui(ui, |ui| {
                 for (level, name) in assistant::access_choices() {
-                    ui.selectable_value(&mut chosen, level, name).on_hover_text(explain(level));
+                    picked |= ui.selectable_value(&mut chosen, level, name).on_hover_text(explain(level)).clicked();
                 }
             })
             .response
@@ -767,7 +769,7 @@ fn access_row(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
             },
         );
     }
-    if chosen != held {
+    if picked || chosen != held {
         assistant::set_access(app, chosen);
     }
 }
@@ -2929,6 +2931,12 @@ pub(crate) mod tests {
         h.run_steps(4);
         assert_eq!(assistant::access(h.state()), AssistantAccess::Ask);
         assert_eq!(saved.lock().unwrap().get("assistant_access").map(String::as_str), Some("websites"));
+        // Choosing Ask, the level already shown, is still a choice, and replaces it.
+        h.get_by_role_and_label(egui::accesskit::Role::ComboBox, "Access").click();
+        h.run_steps(4);
+        h.get_all_by_label("Ask").last().unwrap().click();
+        h.run_steps(4);
+        assert_eq!(saved.lock().unwrap().get("assistant_access").map(String::as_str), Some("ask"));
     }
 
     /// #307: a reply wider than the pane pushed its edge off the window, so the map covered the
