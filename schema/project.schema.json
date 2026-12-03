@@ -872,6 +872,13 @@
           "default": false,
           "type": "boolean"
         },
+        "dbf_encoding": {
+          "default": null,
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "features": {
           "items": {
             "$ref": "#/$defs/Feature"
@@ -1287,6 +1294,7 @@
           "layout-north-arrow-font",
           "layout-scale-bar-font",
           "layout-scale-bar-halo",
+          "layout-north-arrow-halo",
           "field-generation",
           "field-package",
           "field-conflicts",
@@ -1312,6 +1320,7 @@
           "layout-legend-column-breaks",
           "layout-legend-one-row",
           "layout-picture-source",
+          "dbf-encoding",
           "layout-scale-bar-details",
           "label-guide",
           "label-weight",
@@ -1440,6 +1449,7 @@
     "layout-north-arrow-font",
     "layout-scale-bar-font",
     "layout-scale-bar-halo",
+    "layout-north-arrow-halo",
     "field-generation",
     "field-package",
     "field-conflicts",
@@ -1465,6 +1475,7 @@
     "layout-legend-column-breaks",
     "layout-legend-one-row",
     "layout-picture-source",
+    "dbf-encoding",
     "layout-scale-bar-details",
     "label-guide",
     "label-weight",

@@ -875,7 +875,11 @@ pub(in crate::cmd::layout) fn add_element(s: &mut Session, p: &Value) -> CmdResu
         say_chart_losses(s, i, id);
     }
     say_table_cut(s, i, id);
-    say_text_fit(s, i, id, true);
+    // A legend's title lines its box has no height for are said when it is given a title or a
+    // subtitle (#3129), as `layout.update` does; a legend given neither says nothing, as before.
+    if kind != "legend" || ["title", "subtitle"].iter().any(|k| p.get(*k).is_some_and(|v| !v.is_null())) {
+        say_text_fit(s, i, id, true);
+    }
     say_text_statistics(s, i, id);
     if let Some(said) = empty_colorbar {
         s.warn(said);
@@ -1158,8 +1162,24 @@ pub fn add_element_reads_frame(kind: &str) -> bool {
 }
 
 /// Keys read by `layout.addElement` for a north arrow (#3074).
-const ADD_NORTH_ARROW_KEYS: &[&str] =
-    &["layout", "kind", "frame", "x", "y", "w", "h", "background", "style", "fill", "outline", "font", "fallback"];
+const ADD_NORTH_ARROW_KEYS: &[&str] = &[
+    "layout",
+    "kind",
+    "frame",
+    "x",
+    "y",
+    "w",
+    "h",
+    "background",
+    "style",
+    "fill",
+    "outline",
+    "font",
+    "fallback",
+    "halo",
+    "haloColor",
+    "haloWidth",
+];
 
 /// Keys read by `layout.addElement` for a scale bar (#3074).
 const ADD_SCALE_BAR_KEYS: &[&str] = &[
@@ -1676,7 +1696,7 @@ mod tests {
         let err = s.run("layout.addElement", &json!({"kind": "northArrow", "bold": true})).unwrap_err();
         assert_eq!(
             err,
-            "layout.addElement: a north arrow takes no \"bold\" (it reads layout, kind, frame, x, y, w, h, background, style, fill, outline, font, fallback)"
+            "layout.addElement: a north arrow takes no \"bold\" (it reads layout, kind, frame, x, y, w, h, background, style, fill, outline, font, fallback, halo, haloColor, haloWidth)"
         );
 
         let err = s.run("layout.addElement", &json!({"kind": "rectangle", "angle": 30})).unwrap_err();

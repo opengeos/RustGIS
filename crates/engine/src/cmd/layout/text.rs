@@ -150,10 +150,11 @@ pub(in crate::cmd::layout) const ONLY_LAYOUT_TEXT_SIZE: &str = "only legends, sc
 /// layout view and an export count them: on the series' current page, measured at 300 dpi as a
 /// wrapped text is broken, and, a notice of its own, that its ink runs off the page (#2703). A
 /// `lines` of false (a move or a turn, which change no line) says only the edge. For a scale bar
-/// `id`, whether its box is too short for its labels or one runs off the page (#2581).
+/// `id`, whether its box is too short for its labels or one runs off the page (#2581). A legend's
+/// title is said as a text's lines are, its wrapped lines that its box has no height for (#3129).
 pub(in crate::cmd::layout) fn say_text_fit(s: &mut Session, li: usize, id: u32, lines: bool) {
     let bar = match s.project.layouts.get(li).and_then(|l| l.element(id)).map(|e| &e.kind) {
-        Some(ElementKind::Text { .. }) => false,
+        Some(ElementKind::Text { .. } | ElementKind::Legend { .. }) => false,
         Some(ElementKind::ScaleBar { .. }) => true,
         _ => return,
     };
@@ -349,11 +350,11 @@ pub(crate) fn text_block_settings(p: &Value, current: (TextVAlign, f64, TextCase
     Ok((valign, spacing, case))
 }
 
-/// The keys a scale bar's halo is given by (#3633).
+/// The keys a scale bar's (#3633) or north arrow's (#3645) halo is given by.
 pub(in crate::cmd::layout) const HALO_KEYS: [&str; 3] = ["halo", "haloColor", "haloWidth"];
 
 /// What halo keys given for an element that takes none are told.
-pub(in crate::cmd::layout) const ONLY_HALO: &str = "only scale bars take a halo";
+pub(in crate::cmd::layout) const ONLY_HALO: &str = "only scale bars and north arrows take a halo";
 
 /// An element's halo from [`HALO_KEYS`] in `p` over `current`, its colour and width read as
 /// `labels.style` reads a label's: ""/null the automatic colour, a width held to its range and

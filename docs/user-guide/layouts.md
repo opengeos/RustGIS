@@ -473,7 +473,12 @@ Layouts open as tabs next to the maps; while one is open, its groups lead the Pu
   properties pick its **Style** (classic arrow, compass rose, triangle or star) and its **Fill**
   and **Outline** colours (`"style":"compass","fill":"#B91C1C"`), and the **Font** of its N
   (sans-serif by default), with its **Fallback**, both chosen as a text's are (`"font":"serif"`,
-  or an installed family's name, with `"fallback"` if wanted). A scale bar's pick its
+  or an installed family's name, with `"fallback"` if wanted). Over a dark or busy map, tick
+  **Halo** to draw one behind the N (not the arrow): its **Halo color** is automatic (white behind
+  a dark N, dark behind a light one) unless picked, and its **Halo width** is how far it reaches
+  beyond the letter (0 to 10 points, 1 by default). From a command, `"halo":true`, `"haloColor"`
+  and `"haloWidth"`; turned off, the colour and width are kept. PDF and SVG keep the halo as text.
+  A scale bar's pick its
   **Style** (alternating bar, stepped line or single line), its **Units** (metres or kilometres
   to suit the scale, or kilometres, metres, miles or feet), its **Divisions** (1 to 10), each
   labelled where there is room (the ends always are; where labels would touch, those between
@@ -556,13 +561,18 @@ Layouts open as tabs next to the maps; while one is open, its groups lead the Pu
     short fills each column in turn and leaves out the last rows (a **Fit**, below, can change
     that).
     A legend says when its box loses rows or closes its columns up when it is given `"columns"`,
-    `"textSize"` (`null` included), `"showNoData"`, `"labels"`, `"classLabels"`, `"fit"`, `"showLayerNames"`, `"showCounts"`, `"subtitle"`, `"sizes"`, `"patchWidth"`, `"patchHeight"`, `"font"` or `"fallback"`, and,
+    `"textSize"` (`null` included), `"showNoData"`, `"labels"`, `"classLabels"`, `"fit"`, `"showLayerNames"`, `"showCounts"`, `"title"`, `"subtitle"`, `"sizes"`, `"patchWidth"`, `"patchHeight"`, `"font"` or `"fallback"`, and,
     in columns, at a text size of its own or with a fit, when its box, the order of its layers or
     what it lists changes. A legend in one column at the default size and with no fit is told so
     only when given one of those. A manual legend is checked when it is added or changed, as it always has been, not again
     when the map's layers change later. A legend with a fit is checked then too, and again by every
     export, which says, in the same words, when its fit no longer makes it fit (a layer added to the
     map, the frame's scale changed); the drawing itself fits again on every draw, as below.
+  - **Title** (`"title"`): a title wider than the legend's box wraps to it, as a colorbar's does,
+    and the rows start under its last line, so a long title leaves them less room (said as above).
+    Lines that don't fit the box's height are left out, and the cut-off notice counts the legend. The
+    lines that don't fit are the ones past the first: a box shorter than one line still draws the first.
+    A publication's legend says them too, when its box has no height for the title's lines.
   - **Fit** (`"fit"`): what gives way when the rows don't fit the box. **Manual** (`"manual"`, the
     default) keeps the text's size and the columns and leaves out the last rows, as legends always
     have. **Shrink the text** (`"adjustSize"`) draws the rows' text a quarter point smaller at a
@@ -581,7 +591,7 @@ Layouts open as tabs next to the maps; while one is open, its groups lead the Pu
   - **Subtitle** (`"subtitle"`, none by default; up to 200 characters): one line under the title,
     not bold, at the rows' text size and in the legend's ink; without a title it is the first
     line. The rows start under it, so a box holds one row less, which the fit and its warnings
-    count; a fit shrinks the rows, not the subtitle. Like the title, a line wider than the box
+    count; a fit shrinks the rows, not the subtitle. A line wider than the box
     runs past it. `""` takes it away.
   - **Sizes** (`"sizes"`, picked in the Format pane or set with a command): how the legend draws the rows that show a point
     layer's marker sizes, those of Proportional Symbols and those a layer sized by a field lists
@@ -602,11 +612,12 @@ Layouts open as tabs next to the maps; while one is open, its groups lead the Pu
     markers and labels move with the widened column. The column is as wide as the patch even for a
     legend of point layers only, which draws no patch: the width is the legend's, so it leaves that
     room before the labels. `null` leaves each as it is.
-  - **Font** (`"font"` and `"fallback"`, sans-serif by default): the family of all its texts, the
-    title, subtitle, layer names, class labels and counts, chosen as a text's is (`"font":"serif"`,
-    or a family's name, kept and drawn in its `"fallback"` where it isn't installed). The columns, a **Fit** and the
-    warnings about a legend that doesn't fit measure in it, so a wider family takes more room. A
-    web layer's legend picture and a publication's legend don't change.
+  - **Font** (`"font"` and `"fallback"`, sans-serif by default; **Font** and **Fallback** in the
+    Format pane): the family of all its texts, the title, subtitle, layer names, class labels and
+    counts, chosen as a text's is (`"font":"serif"`, or a family's name, kept and drawn in its
+    `"fallback"` where it isn't installed). The columns, a **Fit** and the warnings about a legend
+    that doesn't fit measure in it, so a wider family takes more room. A web layer's legend picture
+    and a publication's legend don't change.
   - **Layer names** (`"showLayerNames"`, on by default): off, the name over each layer's classes,
     and over a web layer's legend picture, is left off. A layer drawn in one symbol keeps its name
     beside its swatch, since that is what labels it; classes that carry no label of their own
@@ -787,14 +798,16 @@ Layouts open as tabs next to the maps; while one is open, its groups lead the Pu
   `layout.addElement={"kind":"arrow","angle":30,"length":60}`, or
   `layout.update={"element":7,"angle":-90}` to turn one.
 - **Text clipping**: the layout view and PNG, PDF and SVG exports warn when a text element or
-  legend title runs off the page, or a text element has more lines than its height allows.
+  legend title runs off the page or loses lines to its box, or a text element has more lines than
+  its height allows.
   The notice counts and names the affected elements with their IDs. Exporting a report that draws
   a layout as a page says the same of that page's texts, in a notice for each such layout that
   names it. A line may extend beyond its element's width while remaining on the page; that alone
   is not clipped. Reduce the size, add line breaks, turn on **Wrap to the box**, or resize or move
   the element to keep all its text;
-  when every text it names is already wrapped, the notice suggests only the size and the box, and
-  a legend's title, which has no wrap, is told to add line breaks. Lines left out below a text's
+  when every text it names is already wrapped (a legend's and a colorbar's titles always are), the
+  notice suggests only the size and the box, and for colorbars alone a larger colorbar or a
+  shorter title. Lines left out below a text's
   box are said as soon as they are: `layout.addElement` and `layout.update` warn how many lines
   don't fit when they set a text, its size, font or fallback font, bold, italic, alignment,
   spacing, line spacing, case, wrap or box, or show it, and the Format pane shows the count under
