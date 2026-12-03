@@ -3521,13 +3521,17 @@ fn is_true(text: &str, key: &str) -> bool {
 }
 
 /// Whether an address is one whose features RustGIS can read page by page past one answer: an
-/// ArcGIS layer's query that doesn't ask for a window of its own (`resultOffset`,
-/// `resultRecordCount`), a WFS 2.0 `GetFeature` request for GeoJSON or an OGC API `items`
-/// address that doesn't ask for another format (`f`).
+/// ArcGIS layer's query for JSON, GeoJSON or protocol buffers (`f`) that doesn't ask for a window
+/// of its own (`resultOffset`, `resultRecordCount`), a WFS 2.0 `GetFeature` request for GeoJSON or
+/// an OGC API `items` address that doesn't ask for another format (`f`).
 pub fn pageable(url: &str) -> bool {
-    let json = || query_value(url, "OUTPUTFORMAT").is_some_and(|f| f.to_ascii_lowercase().contains("json"));
-    let items = || ends_with_items(base(url)) && query_value(url, "f").is_none_or(|f| f.to_ascii_lowercase().contains("json"));
-    (is_arcgis_query(url) && !asks_window(url)) || (is_wfs_query(url) && json()) || items()
+    let format = |key| query_value(url, key).map(|f| f.to_ascii_lowercase());
+    let arcgis = || {
+        is_arcgis_query(url) && !asks_window(url) && format("f").is_some_and(|f| ["json", "pjson", "geojson", "pbf"].contains(&f.as_str()))
+    };
+    let wfs = || is_wfs_query(url) && format("OUTPUTFORMAT").is_some_and(|f| f.contains("json"));
+    let items = || ends_with_items(base(url)) && format("f").is_none_or(|f| f.contains("json"));
+    arcgis() || wfs() || items()
 }
 
 /// Whether an ArcGIS query asks for a window of its own, which is read as asked.
@@ -3551,24 +3555,78 @@ pub fn unread_pages(url: &str, bytes: &[u8]) -> Option<String> {
         let cut = pages && crate::esripbf::read_page_within(bytes, "", 0).is_ok_and(|p| p.exceeded_transfer_limit);
         return cut.then(|| HOW.to_string());
     }
-    let note = partial_note(bytes).or_else(|| {
-        // Parsed only for a `GetFeature` answer that may show it.
-        let (head, tail) = edges(bytes);
-        let total = ["totalFeatures", "numberMatched"].iter().any(|k| head.contains(k) || tail.contains(k));
-        if !is_get_feature(url) || !(total || query_value(url, "MAXFEATURES").is_some()) {
-            return None;
-        }
-        let (doc, features) = split_page(bytes).ok()??;
-        wfs_short_note(url, &doc, features.len())
-    });
+    let note = cut_note(url, bytes);
     note.map(|note| if pages { format!("{note}; {HOW}") } else { note })
+}
+
+/// The members of a feature answer that can say it is cut.
+#[derive(Deserialize)]
+struct CutMembers<'a> {
+    #[serde(rename = "exceededTransferLimit")]
+    exceeded: Option<serde_json::Value>,
+    #[serde(borrow)]
+    properties: Option<&'a RawValue>,
+    #[serde(rename = "numberMatched")]
+    matched: Option<serde_json::Value>,
+    #[serde(rename = "numberReturned")]
+    returned: Option<serde_json::Value>,
+    #[serde(rename = "totalFeatures")]
+    total: Option<serde_json::Value>,
+    links: Option<serde_json::Value>,
+    features: Option<Count>,
+}
+
+/// How many items an array holds, none of them kept.
+struct Count(usize);
+
+impl<'de> Deserialize<'de> for Count {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> std::result::Result<Self, D::Error> {
+        struct Items;
+        impl<'de> serde::de::Visitor<'de> for Items {
+            type Value = Count;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("an array")
+            }
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut items: A) -> std::result::Result<Count, A::Error> {
+                let mut n = 0;
+                while items.next_element::<serde::de::IgnoredAny>()?.is_some() {
+                    n += 1;
+                }
+                Ok(Count(n))
+            }
+        }
+        d.deserialize_seq(Items)
+    }
+}
+
+/// [`partial_note`] and [`wfs_short_note`] for an answer added as it came, judged by its own
+/// top-level members wherever they sit, in one pass that keeps no feature: a feature's attributes
+/// of those names say nothing. None for an answer that isn't a JSON object.
+fn cut_note(url: &str, bytes: &[u8]) -> Option<String> {
+    let answer: CutMembers = serde_json::from_slice(bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(bytes)).ok()?;
+    let properties = answer.properties.and_then(|p| serde_json::from_str::<serde_json::Value>(p.get()).ok());
+    let flagged = |v: Option<&serde_json::Value>| v.and_then(serde_json::Value::as_bool) == Some(true);
+    if flagged(answer.exceeded.as_ref()) || flagged(properties.as_ref().and_then(|p| p.get("exceededTransferLimit"))) {
+        return Some(RECORD_LIMIT.into());
+    }
+    let number = |v: &Option<serde_json::Value>| v.as_ref().and_then(serde_json::Value::as_u64);
+    if let (Some(matched), Some(returned)) = (number(&answer.matched), number(&answer.returned))
+        && matched > returned
+    {
+        return Some(one_page_of(returned, matched));
+    }
+    if answer.links.is_some_and(|links| next_page(url, &serde_json::json!({ "links": links })).is_some()) {
+        return Some(ONE_PAGE.into());
+    }
+    let total = number(&answer.total).or_else(|| number(&answer.matched));
+    answer.features.filter(|_| is_get_feature(url)).and_then(|Count(read)| wfs_short_note(url, total, read))
 }
 
 /// A note when a WFS answer of `read` features may be short of what the service holds, by its
 /// total (`totalFeatures`, or `numberMatched`), or, for WFS 1.x with no total, by reaching the
 /// `MAXFEATURES` it asked for.
-fn wfs_short_note(url: &str, doc: &serde_json::Value, read: usize) -> Option<String> {
-    match ["totalFeatures", "numberMatched"].iter().find_map(|k| doc.get(k).and_then(serde_json::Value::as_u64)) {
+fn wfs_short_note(url: &str, total: Option<u64>, read: usize) -> Option<String> {
+    match total {
         Some(total) => (total > read as u64).then(|| {
             format!("{read} of {total} WFS features read: the server reported more features than it returned; the read may be incomplete")
         }),
@@ -3589,16 +3647,23 @@ fn wfs_short_note(url: &str, doc: &serde_json::Value, read: usize) -> Option<Str
 pub fn partial_note(bytes: &[u8]) -> Option<String> {
     let (head, tail) = edges(bytes);
     if is_true(&head, "exceededTransferLimit") || is_true(&tail, "exceededTransferLimit") {
-        return Some("the server sent its first features only (its record limit); the rest aren't read".into());
+        return Some(RECORD_LIMIT.into());
     }
     let n = |k: &str| number_after(&head, k).or_else(|| number_after(&tail, k));
     if let (Some(matched), Some(returned)) = (n("numberMatched"), n("numberReturned"))
         && matched > returned
     {
-        return Some(format!("the server sent {returned} of its {matched} features (one page); the rest aren't read"));
+        return Some(one_page_of(returned, matched));
     }
     let next = |t: &str| t.contains("\"rel\":\"next\"") || t.contains("\"rel\": \"next\"");
-    (next(&head) || next(&tail)).then(|| "the server sent one page of its features; the rest aren't read".into())
+    (next(&head) || next(&tail)).then(|| ONE_PAGE.into())
+}
+
+const RECORD_LIMIT: &str = "the server sent its first features only (its record limit); the rest aren't read";
+const ONE_PAGE: &str = "the server sent one page of its features; the rest aren't read";
+
+fn one_page_of(returned: u64, matched: u64) -> String {
+    format!("the server sent {returned} of its {matched} features (one page); the rest aren't read")
 }
 
 /// The fewest features [`max_paged_features`] allows, and its limit in the browser.
@@ -4331,7 +4396,7 @@ pub fn begin_with_pbf(url: &str, max: usize) -> Step {
 /// [`begin`], reading an ArcGIS layer in protocol buffer pages when `pbf` and it lists them.
 fn start(url: &str, max: usize, pbf: bool) -> Step {
     // A query that asks for a window of its own is read as asked.
-    let paged = is_arcgis_query(url) && ["resultOffset", "resultRecordCount"].iter().all(|k| query_value(url, k).is_none());
+    let paged = is_arcgis_query(url) && !asks_window(url);
     let (next, phase) =
         if paged { (arcgis_layer_url(url), Phase::Describe { pbf }) } else { (url.to_string(), Phase::First { paging: None }) };
     Step::Fetch(Box::new(Pages {
@@ -4391,7 +4456,8 @@ fn read_first(url: &str, first: Vec<u8>, max: usize, paging: Option<ArcgisPaging
     } else if wfs {
         (wfs_page_url(url, None, 0, None), Phase::WfsHits)
     } else {
-        let note = if legacy_wfs { wfs_short_note(url, &doc, features.len()) } else { None };
+        let total = || ["totalFeatures", "numberMatched"].iter().find_map(|k| doc.get(k).and_then(serde_json::Value::as_u64));
+        let note = if legacy_wfs { wfs_short_note(url, total(), features.len()) } else { None };
         return Step::Done(first, note);
     };
     let pages = Pages {
@@ -7166,6 +7232,50 @@ mod tests {
         assert!(said.contains("requested limit of 2 was reached"), "{said}");
         // Another service's total isn't judged by this rule.
         assert_eq!(unread_pages("https://x.org/collections/a/items", &of(r#""totalFeatures":3,"#)), None);
+    }
+
+    #[test]
+    fn a_cut_answer_is_judged_by_its_top_level_members() {
+        let arcgis = "https://x.org/arcgis/rest/services/A/FeatureServer/2/query?where=1%3D1&f=json";
+        let counted = "https://x.org/wfs?SERVICE=WFS&REQUEST=GetFeature&VERSION=2.0.0&TYPENAMES=a&outputFormat=json&COUNT=2";
+        let items = "https://x.org/collections/a/items";
+        let pad = "x".repeat(70 * 1024);
+        let rows = r#""features":[{"id":1},{"id":2}]"#;
+        let said = |url: &str, members: String| unread_pages(url, format!("{{{members}}}").as_bytes());
+        // Totals count wherever they sit, between large members too.
+        for total in [r#""totalFeatures":3"#, r#""numberMatched":3"#] {
+            let note = said(counted, format!(r#""a":"{pad}",{total},"b":"{pad}",{rows}"#)).unwrap_or_else(|| panic!("{total}"));
+            assert!(note.contains("2 of 3 WFS features read"), "{note}");
+        }
+        assert_eq!(said(counted, format!(r#""a":"{pad}","totalFeatures":2,"b":"{pad}",{rows}"#)), None);
+        // An ArcGIS flag after a large member, and a next link however it is spaced.
+        let note = said(arcgis, format!(r#""fields":"{pad}","exceededTransferLimit":true,"features":["{pad}"]"#)).unwrap();
+        assert!(note.contains("record limit") && note.contains("allPages"), "{note}");
+        let note =
+            said(items, format!(r#""links" : [ {{ "rel" : "next", "href" : "https://x.org/collections/a/items?offset=2" }} ], {rows}"#))
+                .unwrap();
+        assert!(note.contains("one page") && note.contains("allPages"), "{note}");
+        // A feature's own attributes of those names say nothing of the answer.
+        for attributes in [
+            r#""exceededTransferLimit":true"#,
+            r#""numberMatched":9,"numberReturned":1,"totalFeatures":9"#,
+            r#""links":[{"rel":"next","href":"https://x.org/n"}]"#,
+        ] {
+            for url in [arcgis, counted, items] {
+                let one = format!(r#""features":[{{"type":"Feature","properties":{{{attributes}}}}}]"#);
+                assert_eq!(said(url, one), None, "{url} {attributes}");
+            }
+        }
+        // An ArcGIS query is offered pages only in a format they can be read in.
+        let query = "https://x.org/arcgis/rest/services/A/FeatureServer/2/query?where=1%3D1";
+        for f in ["json", "pjson", "geojson", "pbf", "GeoJSON"] {
+            assert!(pageable(&format!("{query}&f={f}")), "{f}");
+        }
+        for url in [query.to_string(), format!("{query}&f=html"), format!("{query}&f=kmz")] {
+            assert!(!pageable(&url), "{url}");
+            let note = unread_pages(&url, br#"{"exceededTransferLimit":true,"features":[]}"#).unwrap();
+            assert!(!note.contains("allPages"), "{note}");
+        }
     }
 
     #[test]

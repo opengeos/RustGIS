@@ -30232,6 +30232,20 @@ fn a_query_added_by_address_reads_every_page_when_asked_and_says_so_when_not() {
     assert!(s.download_landed(id, arcgis_page(&[0, 1], true).into_bytes()));
     s.run("layer.addDownload", &json!({"id": id, "url": url, "name": "Landed"})).unwrap();
     assert!(cut(&s).len() == 1 && cut(&s)[0].contains("allPages"), "{:?}", cut(&s));
+    // The app's finished download is judged the same way: a total between large members is said,
+    // a whole answer isn't.
+    let wfs = "https://x.org/wfs?SERVICE=WFS&REQUEST=GetFeature&VERSION=2.0.0&TYPENAMES=a&outputFormat=json&COUNT=1";
+    for (total, cut_said) in [(2, true), (1, false)] {
+        s.notices.clear();
+        let pad = "x".repeat(70 * 1024);
+        let answer = format!(
+            r#"{{"type":"FeatureCollection","a":"{pad}","totalFeatures":{total},"b":"{pad}","features":[{{"type":"Feature","properties":{{}},"geometry":{{"type":"Point","coordinates":[0,0]}}}}]}}"#
+        );
+        let id = s.download_started();
+        assert!(s.download_landed(id, answer.into_bytes()));
+        s.run("layer.addDownload", &json!({"id": id, "url": wfs, "name": format!("Total {total}")})).unwrap();
+        assert_eq!(s.notices.iter().any(|n| n.text.contains("1 of 2 WFS features read")), cut_said, "{:?}", s.notices);
+    }
     // A value that isn't true or false is read as off, and named.
     s.notices.clear();
     s.run("layer.addUrl", &json!({"url": url, "name": "Typo", "allPages": "yes please"})).unwrap();

@@ -97,8 +97,8 @@ GDAL](data.md#formats-through-gdal).
 uploaded file. Native formats include GeoJSON, delimited text, GeoParquet, FlatGeobuf, GeoPackage,
 zipped Shapefiles, KML/KMZ, GPX, spreadsheets, GeoRSS, GML, DXF, TopoJSON, CityJSON, CityGML, LiDAR and rasters.
 
-A web service's features come a limited number at a time. For an ArcGIS layer's query (one without
-its own `resultOffset` or `resultRecordCount`), a WFS 2.0 `GetFeature` request for GeoJSON or an OGC
+A web service's features come a limited number at a time. For an ArcGIS layer's query (`f=json`,
+`geojson` or `pbf`, without its own `resultOffset` or `resultRecordCount`), a WFS 2.0 `GetFeature` request for GeoJSON or an OGC
 API Features `items` address, tick **Advanced › Read every page (up to the limit)** in the dialog
 (`"allPages": true` in `layer.addUrl`; `"service": true` is its older name) to read the rest page by
 page. Without it only the first answer is added, and a notice says when the service cut it.
