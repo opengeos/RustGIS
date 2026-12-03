@@ -738,10 +738,15 @@ pub(crate) fn show_menu<R>(opener: &Response, close: egui::PopupCloseBehavior, a
             let scroll = egui::ScrollArea::vertical().max_height(room).show(ui, add);
             ctx.data_mut(|d| d.insert_temp(tall, scroll.content_size.y));
             if rows_close {
-                let (pressed, clicked, at) = ui.input(|i| (i.pointer.any_pressed(), i.pointer.any_click(), i.pointer.interact_pos()));
-                if pressed {
-                    let on_rows = at.is_some_and(|p| scroll.inner_rect.contains(p));
-                    ctx.data_mut(|d| d.insert_temp(pressed_on_rows, on_rows));
+                // Where the press was, from its own event: by the frame's end the pointer may have
+                // moved on, off the scroll bar onto a row.
+                let press = |e: &egui::Event| match e {
+                    egui::Event::PointerButton { pos, pressed: true, .. } => Some(*pos),
+                    _ => None,
+                };
+                let (pressed_at, clicked) = ui.input(|i| (i.events.iter().find_map(press), i.pointer.any_click()));
+                if let Some(at) = pressed_at {
+                    ctx.data_mut(|d| d.insert_temp(pressed_on_rows, scroll.inner_rect.contains(at)));
                 }
                 // As egui's own close on a click: not while a submenu a row opened is open.
                 let deepest = egui::containers::menu::MenuState::is_deepest_open_sub_menu(&ctx, egui::Popup::default_response_id(opener));
