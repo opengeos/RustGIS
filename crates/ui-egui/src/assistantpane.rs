@@ -750,6 +750,9 @@ fn access_row(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
             .labelled_by(label.id)
             .on_hover_text(explain(held));
     });
+    if let Some(note) = assistant::access_note(app) {
+        ui.add(egui::Label::new(RichText::new(note).small().color(t.amber)).wrap());
+    }
     if held == AssistantAccess::Full {
         egui::Frame::NONE.fill(t.red.gamma_multiply(0.12)).corner_radius(6).inner_margin(6).stroke(egui::Stroke::new(1.0, t.red)).show(
             ui,
@@ -2876,7 +2879,56 @@ pub(crate) mod tests {
         h.run_steps(4);
         assert_eq!(level(&h), (AssistantAccess::Ask, AssistantAccess::Ask));
         assert!(h.state().session.notices_since(mark).iter().any(|n| n.text.contains("full access ended")));
-        assert!(!saved.lock().unwrap().iter().any(|(k, _)| k.contains("access")), "never saved");
+        assert!(saved.lock().unwrap().iter().all(|(k, v)| !k.contains("access") || v == "ask"), "full access is never saved");
+    }
+
+    /// Project folder is chosen like the others, remembered for the next launch, says why it asks
+    /// while the project has no file, and is what full access returns to when it ends.
+    #[test]
+    fn project_folder_access_is_remembered_and_says_when_it_asks() {
+        use egui_kittest::kittest::Queryable;
+        use rustgis_assistant::AssistantAccess;
+        use std::sync::{Arc, Mutex};
+        let mut h = chat(Vec::new(), "m");
+        let saved = Arc::new(Mutex::new(std::collections::HashMap::<String, String>::new()));
+        let (read, write) = (saved.clone(), saved.clone());
+        let app = h.state_mut();
+        app.services.load_pref = Some(Box::new(move |k| read.lock().unwrap().get(k).cloned()));
+        app.services.save_pref = Some(Box::new(move |k, v| {
+            write.lock().unwrap().insert(k.to_string(), v.to_string());
+        }));
+        h.get_by_role_and_label(egui::accesskit::Role::ComboBox, "Access").click();
+        h.run_steps(4);
+        h.get_by_label("Project folder").click();
+        h.run_steps(4);
+        assert_eq!(assistant::access(h.state()), AssistantAccess::ProjectFolder);
+        assert_eq!(saved.lock().unwrap().get("assistant_access").map(String::as_str), Some("project"));
+        const UNSAVED: &str = "This project isn't saved, so it has no folder: the assistant asks, as at Ask.";
+        h.get_by_label(UNSAVED);
+        let dir = tempfile::tempdir().unwrap();
+        h.state_mut().session.run("project.saveAs", &serde_json::json!({"path": dir.path().join("atlas.rgis")})).unwrap();
+        h.run_steps(4);
+        assert!(h.query_by_label(UNSAVED).is_none());
+        // The next launch starts there.
+        h.state_mut().assistant.loaded = false;
+        h.state_mut().assistant.agent = None;
+        h.run_steps(4);
+        assert_eq!(h.state().assistant.agent.as_ref().unwrap().access(), AssistantAccess::ProjectFolder);
+        // Full access isn't remembered, and ending it with the extension goes back to the folder.
+        assistant::set_access(h.state_mut(), AssistantAccess::Full);
+        assert_eq!(saved.lock().unwrap().get("assistant_access").map(String::as_str), Some("project"));
+        h.state_mut().session.run("extension.disable", &serde_json::json!({"id": "assistant"})).unwrap();
+        h.run_steps(4);
+        assert_eq!(assistant::access(h.state()), AssistantAccess::ProjectFolder);
+        // A level a newer RustGIS saved asks, and is left as it was.
+        saved.lock().unwrap().insert("assistant_access".into(), "websites".into());
+        h.state_mut().session.run("extension.enable", &serde_json::json!({"id": "assistant"})).unwrap();
+        h.state_mut().assistant.loaded = false;
+        h.state_mut().assistant.agent = None;
+        h.state_mut().run("ui.pane.assistant", serde_json::Value::Null).unwrap();
+        h.run_steps(4);
+        assert_eq!(assistant::access(h.state()), AssistantAccess::Ask);
+        assert_eq!(saved.lock().unwrap().get("assistant_access").map(String::as_str), Some("websites"));
     }
 
     /// #307: a reply wider than the pane pushed its edge off the window, so the map covered the
