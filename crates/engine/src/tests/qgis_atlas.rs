@@ -134,8 +134,8 @@ fn an_atlas_of_a_layer_not_in_or_empty_is_left_out() {
     assert!(notes.iter().any(|n| n.ends_with("atlases whose coverage layer has no features (1)")), "{notes:?}");
 }
 
-/// An atlas over two pages, each with a map following it, gives each page's layout a series; one
-/// left out is said once, its texts on each page counted.
+/// An atlas over two pages, each with a map following it, gives each page's layout a series,
+/// said as they step apart; one left out is said once, its texts on each page counted.
 #[test]
 fn an_atlas_over_two_pages_is_a_series_a_page_and_said_once() {
     let (text, _) = corpus();
@@ -150,12 +150,17 @@ fn an_atlas_over_two_pages_is_a_series_a_page_and_said_once() {
     let (s, notes) = import(&two);
     let series: Vec<_> = s.project.layouts.iter().map(|l| l.series.as_ref().map(|r| r.layer.clone())).collect();
     assert_eq!(series, [Some("polygons".to_string()), Some("polygons".to_string())]);
-    assert!(!notes.iter().any(|n| n.contains("atlas")), "{notes:?}");
+    // Each page's series steps on its own, where QGIS draws both for the same feature: said once.
+    let paged = "atlases over several pages, a map series on each page stepping through their features on its own (1)";
+    let atlas: Vec<_> = notes.iter().filter(|n| n.contains("atlas")).collect();
+    assert!(atlas.len() == 1 && atlas[0].ends_with(paged), "{notes:?}");
     let gone = two.replace("../data/sample.gpkg|layername=polygons", "../data/missing.gpkg|layername=polygons");
     let (s, notes) = import(&gone);
     assert!(s.project.layouts.iter().all(|l| l.series.is_none()));
     assert!(notes.iter().any(|n| n.ends_with("atlases whose coverage layer didn't come in as a feature layer (1)")), "{notes:?}");
     assert!(notes.iter().any(|n| n.ends_with(&format!("{} (2)", rustgis_map::qgis::ATLAS_TEXTS_LEFT))), "{notes:?}");
+    // No series landed, so none steps apart.
+    assert!(!notes.iter().any(|n| n.contains("atlases over several pages")), "{notes:?}");
 }
 
 /// A series page frames its feature with its margin alone, however small, as the import does;
@@ -202,6 +207,37 @@ fn an_atlas_of_a_feature_too_small_for_its_frame_is_said() {
             .iter()
             .any(|n| n
                 .ends_with("maps following an atlas whose first feature is too small for a frame's largest scale (2:1), shown at 2:1 (1)")),
+        "{notes:?}"
+    );
+}
+
+/// A first feature without geometry leaves the map at its extent in QGIS, said; the corpus's
+/// first feature, with one, says nothing (above).
+#[test]
+fn an_atlas_whose_first_feature_has_no_geometry_is_said() {
+    let (text, _) = corpus();
+    let dir = std::env::temp_dir().join(format!("rustgis-qgis-atlas-unplaced-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("unplaced.geojson");
+    let ring = "[[7.44,46.95],[7.45,46.95],[7.45,46.96],[7.44,46.96],[7.44,46.95]]";
+    let geojson = format!(
+        r#"{{"type":"FeatureCollection","features":[{{"type":"Feature","properties":{{"name":"None"}},"geometry":null}},{{"type":"Feature","properties":{{"name":"Some"}},"geometry":{{"type":"Polygon","coordinates":[{ring}]}}}}]}}"#
+    );
+    std::fs::write(&path, geojson).unwrap();
+    let unplaced = text.replace("../data/sample.gpkg|layername=polygons", &path.display().to_string());
+    assert_ne!(unplaced, text);
+    let (s, notes) = import(&unplaced);
+    let _ = std::fs::remove_dir_all(&dir);
+    let frame = s.project.layouts[0].series.as_ref().unwrap().frame;
+    // Kept where QGIS's map shows, not at the second feature.
+    let second = s.map().layer_by_name("polygons").unwrap().rows_extent([1]);
+    let (w, h) = s.project.layouts[0].element(frame).map(|e| (e.w, e.h)).unwrap();
+    let at_second = rustgis_map::layout::fit_scale(s.map(), &second, w, h).unwrap();
+    assert_ne!(shown(&s, frame).0, at_second.0);
+    assert!(
+        notes
+            .iter()
+            .any(|n| n.ends_with("atlases whose first feature has no geometry, or none the map can place, their map at its extent in QGIS until a page with one (1)")),
         "{notes:?}"
     );
 }

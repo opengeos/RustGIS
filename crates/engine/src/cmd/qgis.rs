@@ -1298,6 +1298,8 @@ fn add_layouts(
     let (mut scaled, mut cut_names) = (0usize, 0usize);
     let mut tables = Tables::default();
     let mut series = Series::default();
+    // Whether the atlas of the last first page with a series landed, its next page's not yet.
+    let mut stepping = false;
     // What the pictures that came in are drawn as otherwise than QGIS draws them, kind by kind.
     let mut picture_notes: Vec<(&'static str, usize)> = Vec::new();
     let mut first_error: Option<String> = None;
@@ -1379,7 +1381,15 @@ fn add_layouts(
         land_tables(s.map(), &mut layout, &read.tables, came_in, &mut tables)?;
         if let Some(r) = &read.series {
             let name = project.layers.get(r.layer).map_or("", |l| l.name.as_str());
-            land_series(s.map(), &mut layout, (r, name), came_in, &mut series);
+            let landed = land_series(s.map(), &mut layout, (r, name), came_in, &mut series);
+            // An atlas's pages land one after another, its first first: a second page's series
+            // landing after it steps on its own.
+            if r.first {
+                stepping = landed;
+            } else if landed && stepping {
+                series.paged += 1;
+                stepping = false;
+            }
         }
         if number {
             let (named, cut) = layout_named(&layout.name, |n| s.project.layouts.iter().any(|l| l.name.eq_ignore_ascii_case(n)));
@@ -1613,6 +1623,12 @@ struct Series {
     /// shows at its largest scale: shown at that scale. Counted for each map (each page's frame
     /// fits it to its own size), as the reader counts maps following an atlas.
     small: usize,
+    /// Whose first feature has no geometry, or none the map can place: its map kept at QGIS's
+    /// saved extent.
+    unplaced: usize,
+    /// Landed over several pages, each page's series stepping on its own where QGIS draws every
+    /// page for the same feature.
+    paged: usize,
 }
 
 impl Series {
@@ -1632,6 +1648,11 @@ impl Series {
             (self.points, "atlases of points, zoomed to an area around each where QGIS keeps its map's scale"),
             (self.texts, qgis::ATLAS_TEXTS_LEFT),
             (self.small, "maps following an atlas whose first feature is too small for a frame's largest scale (2:1), shown at 2:1"),
+            (
+                self.unplaced,
+                "atlases whose first feature has no geometry, or none the map can place, their map at its extent in QGIS until a page with one",
+            ),
+            (self.paged, "atlases over several pages, a map series on each page stepping through their features on its own"),
         ];
         for (n, what) in approximated {
             if n > 0 {
@@ -1646,14 +1667,15 @@ impl Series {
 /// pages named by the field the atlas's page name expression names, its frame shown on its first
 /// page as a series shows it. Left out when the layer didn't come in as a feature layer, is read
 /// in place or has no feature, its texts printing its page counted. An atlas (its pages' series
-/// alike: the same layer and page names) is counted in `series` on its first page.
+/// alike: the same layer and page names) is counted in `series` on its first page. Whether it
+/// landed.
 fn land_series(
     map: &rustgis_map::Map,
     layout: &mut rustgis_map::layout::Layout,
     (read, name): (&qgis::LayoutSeries, &str),
     came_in: &[CameIn],
     series: &mut Series,
-) {
+) -> bool {
     use rustgis_map::layout::ElementKind;
     let once = usize::from(read.first);
     // Left out: its texts printing its page print a first page of one, unnamed.
@@ -1665,17 +1687,17 @@ fn land_series(
     let Some(shown) = came.and_then(|c| map.layer_by_name(&c.name)).filter(|l| !l.is_raster()) else {
         series.unlayered += once;
         left(series, layout);
-        return;
+        return false;
     };
     if rustgis_map::layout::require_series_index(shown).is_err() {
         series.in_place += once;
         left(series, layout);
-        return;
+        return false;
     }
     if shown.dataset.features.is_empty() {
         series.empty += once;
         left(series, layout);
-        return;
+        return false;
     }
     let ds = &shown.dataset;
     // A field of that name, spelled exactly, else in any ASCII case, else one named in double quotes.
@@ -1698,6 +1720,7 @@ fn land_series(
         let extent = shown.rows_extent([0]);
         let padded = rustgis_map::layout::series_extent(&extent, read.margin);
         let fit = (!extent.is_empty()).then(|| rustgis_map::layout::fit_scale(map, &padded, e.w, e.h)).flatten();
+        series.unplaced += once * usize::from(fit.is_none());
         if let (ElementKind::MapFrame { center, scale, .. }, Some((c, sc))) = (&mut e.kind, fit) {
             *center = c;
             *scale = sc;
@@ -1707,6 +1730,7 @@ fn land_series(
     }
     layout.series =
         Some(rustgis_map::layout::MapSeries { frame: read.frame, layer: shown.name.clone(), name_field, margin: read.margin, page: 0 });
+    true
 }
 
 /// `name` numbered as [`super::numbered`] numbers a name `taken` (`Plan 2`), a page's number kept
