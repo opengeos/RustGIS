@@ -2829,12 +2829,18 @@ pub(crate) fn apply_style_beside(s: &mut Session, beside: StyleBeside, layers: &
         }
         // A raster the style doesn't fit is left as it was: its note says so, the notice doesn't
         // name it as styled.
-        if let Ok(styled) = apply_style(s, id, &name, style.clone(), &mut own) {
-            if styled {
-                applied.push(name);
+        match apply_style(s, id, &name, &style, &mut own) {
+            Ok(true) => applied.push(name),
+            Ok(false) => {}
+            Err(e) => {
+                let text = crate::notice_text::NoticeText::format(
+                    "The QGIS style beside the file ({file}) wasn't applied to {layer}: {error}",
+                    [("file", file.clone().into()), ("layer", name.into()), ("error", e.into())],
+                );
+                s.notify_text(text, true);
             }
-            report.notes.append(&mut own.notes);
         }
+        report.notes.append(&mut own.notes);
     }
     if !applied.is_empty() {
         let text = crate::notice_text::NoticeText::format(
@@ -3198,7 +3204,7 @@ fn import_style(s: &mut Session, p: &Value) -> CmdResult {
         Some(_) => return Err("the layer was renamed while its style was read: import it again".into()),
         None => read_style_file(p, &name)?,
     };
-    apply_style(s, id, &name, style, &mut report)?;
+    apply_style(s, id, &name, &style, &mut report)?;
     notify_report(s, &report);
     Ok(json!({"notes": report.notes.iter().map(note_json).collect::<Vec<_>>()}))
 }
@@ -3206,7 +3212,7 @@ fn import_style(s: &mut Session, p: &Value) -> CmdResult {
 /// Applies a QGIS style read for the layer `id` (called `name`), noting in `report` what it
 /// couldn't carry over to that layer: a raster's colouring onto a raster, symbols, labels and
 /// the rest onto a feature layer, each layer's opacity and scale range onto either.
-fn apply_style(s: &mut Session, id: u32, name: &str, style: qgis::Style, report: &mut Report) -> Result<bool, String> {
+fn apply_style(s: &mut Session, id: u32, name: &str, style: &qgis::Style, report: &mut Report) -> Result<bool, String> {
     let l = s.map_mut().layer_mut(id).ok_or("no such layer")?;
     if l.raster.is_some() {
         // A style that doesn't fit leaves the raster as it was, its opacity and scale range too.

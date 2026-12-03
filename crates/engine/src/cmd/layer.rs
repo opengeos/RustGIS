@@ -2079,6 +2079,12 @@ fn add_data_inputs(_: &super::InputContext<'_>, p: &Value) -> Result<super::Inpu
         } else {
             super::whole::direct_file_places(path)
         };
+        // A QGIS style beside the file is read too (`add_data`), and the pictures it names may be
+        // anywhere: the files read can't all be listed.
+        #[cfg(not(target_arch = "wasm32"))]
+        if b(p, "qgisStyle") != Some(false) && super::qgis::style_beside(&path.to_string_lossy()).is_some() {
+            inputs.file_places = None;
+        }
     }
     Ok(inputs)
 }
@@ -9213,6 +9219,27 @@ pub(crate) fn external_dataset_selector(command: &str) -> bool {
 mod tests {
     use crate::Session;
     use serde_json::json;
+
+    /// A file with a QGIS style beside it reads more than its own files (the style and the
+    /// pictures it names), so Add Data doesn't bind it to a list of them; one without, or with the
+    /// style turned off, keeps its list.
+    #[test]
+    fn a_style_beside_a_file_leaves_add_datas_files_unlisted() {
+        use crate::cmd::InputSource;
+        let dir = std::env::temp_dir().join(format!("rustgis-style-beside-places-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("sites.geojson");
+        std::fs::write(&file, r#"{"type":"FeatureCollection","features":[]}"#).unwrap();
+        let s = Session::new(crate::Project::default());
+        let path = file.display().to_string();
+        let places = |p: serde_json::Value| super::add_data_inputs(&s.input_context(), &p).unwrap().file_places;
+        assert_eq!(places(json!({"path": path})), Some(vec![file.clone()]));
+        std::fs::write(dir.join("sites.qml"), "<qgis/>").unwrap();
+        assert_eq!(places(json!({"path": path})), None);
+        assert_eq!(places(json!({"path": path, "qgisStyle": false})), Some(vec![file.clone()]));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     /// A GDAL conversion's parts say their Z or M values once for each kind: a part alone in a
     /// fresh conversion's words, several counted together; parts without any say nothing.
