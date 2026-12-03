@@ -2144,7 +2144,9 @@ fn add_data(s: &mut Session, p: &Value) -> CmdResult {
         if b(p, "qgisStyle") == Some(false) {
             return add_data_file(s, p);
         }
-        let ahead = super::reads::take_beside::<Option<super::qgis::StyleBeside>>(s);
+        // A style read placed for another file (never expected) is read again for this one.
+        let ahead = super::reads::take_beside::<Option<super::qgis::StyleBeside>>(s)
+            .filter(|beside| beside.as_ref().is_none_or(|b| ps(p, "path").is_some_and(|path| b.is_beside(path))));
         let before: std::collections::HashSet<u32> = s.map().layers.iter().map(|l| l.id).collect();
         let mut result = add_data_file(s, p)?;
         let added: Vec<u32> = s.map().layers.iter().map(|l| l.id).filter(|id| !before.contains(id)).collect();

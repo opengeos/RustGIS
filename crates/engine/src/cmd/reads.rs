@@ -71,7 +71,10 @@ impl ReadWork {
     }
 
     /// Makes a second read on the same thread after this one (Add Data's style beside its file),
-    /// for the command to take with [`take_beside`]; its own read is taken as before.
+    /// for the command to take with [`take_beside`]; its own read is taken as before. `beside`
+    /// takes no Cancel of its own: it runs once the first read is done, and what it reads is
+    /// bounded (a style file and the pictures it names, each within its read budget); a read
+    /// cancelled meanwhile is dropped when it lands, with both reads in it.
     pub(crate) fn with_beside<B: Send + 'static>(self, beside: impl FnOnce() -> B + Send + 'static) -> Self {
         let ReadWork { name, key, work } = self;
         let work = Box::new(move || Box::new(Beside { inner: work(), beside: Box::new(beside()) }) as Box<dyn Any + Send>);

@@ -2763,21 +2763,31 @@ fn ahead_key(id: u32) -> String {
     format!("style.importQgis:{id}")
 }
 
-#[cfg(not(target_arch = "wasm32"))]
 /// A QGIS style file found beside a data file and read (`roads.qml` beside `roads.shp`), which Add
 /// Data applies to the layers it adds from that file, as QGIS applies it when it opens the file
 /// (#882 piece 15). Its notes name the file's base name until they are given each layer's.
+#[cfg(not(target_arch = "wasm32"))]
 pub(crate) struct StyleBeside {
+    /// The data file it was found beside, as Add Data was given it.
+    source: String,
     file: String,
     stem: String,
     read: StyleRead,
 }
 
 #[cfg(not(target_arch = "wasm32"))]
+impl StyleBeside {
+    /// Whether it was read beside `path`: a read placed for another file isn't applied.
+    pub(crate) fn is_beside(&self, path: &str) -> bool {
+        self.source == path
+    }
+}
+
 /// The `.qml` of `path`'s base name beside it (`landuse.tif` → `landuse.qml`), when there is one,
 /// as QGIS looks for it. Not for a folder (a File Geodatabase) or an archive of files (a ZIP or
 /// KMZ, whose members QGIS would look for inside it), nor for files that are styles or projects
 /// themselves.
+#[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn style_beside(path: &str) -> Option<std::path::PathBuf> {
     let path = std::path::Path::new(path);
     let ext = path.extension()?.to_str()?.to_ascii_lowercase();
@@ -2788,23 +2798,23 @@ pub(crate) fn style_beside(path: &str) -> Option<std::path::PathBuf> {
     (std::fs::metadata(path).is_ok_and(|m| m.is_file()) && std::fs::metadata(&qml).is_ok_and(|m| m.is_file())).then_some(qml)
 }
 
-#[cfg(not(target_arch = "wasm32"))]
 /// Reads the style beside `path` ([`style_beside`]), when there is one.
+#[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn read_style_beside(path: &str) -> Option<StyleBeside> {
     let qml = style_beside(path)?;
     let stem = std::path::Path::new(path).file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
     let file = qml.display().to_string();
     let read = read_style_file(&json!({"path": &file}), &stem);
-    Some(StyleBeside { file, stem, read })
+    Some(StyleBeside { source: path.to_string(), file, stem, read })
 }
 
-#[cfg(not(target_arch = "wasm32"))]
 /// Applies a style read beside a file ([`read_style_beside`]) to each of `layers`, the layers Add
 /// Data made from that file, as Import QGIS Style applies it to one, and says so; one that can't
 /// be read is said instead, leaving the layers as they were added. Gives what goes in Add Data's
 /// answer: the style file and its notes, layer by layer.
+#[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn apply_style_beside(s: &mut Session, beside: StyleBeside, layers: &[u32]) -> Value {
-    let StyleBeside { file, stem, read } = beside;
+    let StyleBeside { file, stem, read, .. } = beside;
     let (style, read_report) = match read {
         Ok(read) => read,
         Err(e) => {
@@ -2818,6 +2828,7 @@ pub(crate) fn apply_style_beside(s: &mut Session, beside: StyleBeside, layers: &
     };
     let mut report = Report::default();
     let mut applied = Vec::new();
+    let mut failed: Vec<(String, String)> = Vec::new();
     for &id in layers {
         let Some(name) = s.map().layer(id).map(|l| l.name.clone()) else { continue };
         // The notes made as it was read name the file's base name: each layer's own name here.
@@ -2832,15 +2843,23 @@ pub(crate) fn apply_style_beside(s: &mut Session, beside: StyleBeside, layers: &
         match apply_style(s, id, &name, &style, &mut own) {
             Ok(true) => applied.push(name),
             Ok(false) => {}
-            Err(e) => {
-                let text = crate::notice_text::NoticeText::format(
-                    "The QGIS style beside the file ({file}) wasn't applied to {layer}: {error}",
-                    [("file", file.clone().into()), ("layer", name.into()), ("error", e.into())],
-                );
-                s.notify_text(text, true);
-            }
+            Err(e) => failed.push((name, e)),
         }
         report.notes.append(&mut own.notes);
+    }
+    // Said once for all the layers it failed on, with the first reason.
+    if let Some((_, error)) = failed.first() {
+        let names: Vec<&str> = failed.iter().map(|(name, _)| name.as_str()).collect();
+        let text = crate::notice_text::NoticeText::format(
+            "The QGIS style beside the file ({file}) wasn't applied to {count} layers ({layers}): {error}",
+            [
+                ("file", file.clone().into()),
+                ("count", failed.len().to_string().into()),
+                ("layers", names.join(", ").into()),
+                ("error", error.clone().into()),
+            ],
+        );
+        s.notify_text(text, true);
     }
     if !applied.is_empty() {
         let text = crate::notice_text::NoticeText::format(
