@@ -3,7 +3,7 @@
 //! conversation and what can be done with it are in [`crate::assistant`].
 
 use egui::{Align, Layout, RichText, Ui, vec2};
-use rustgis_assistant::{Config, Entry, PRESETS, chatgpt, provider};
+use rustgis_assistant::{AssistantAccess, Config, Entry, PRESETS, chatgpt, provider};
 
 #[cfg(not(target_arch = "wasm32"))]
 use crate::assistant::pref;
@@ -68,10 +68,10 @@ pub fn show(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
                 });
             });
         });
-        // Using an agent the user already has (desktop), outside the settings. While an action
-        // waits for approval, a short pane or open settings take its row.
+        // Connection setup starts from the conversation. Settings and a pending approval in a
+        // short pane need that row for the composer.
         #[cfg(not(target_arch = "wasm32"))]
-        if assistant::pending(app).is_none() || !(short || app.assistant.settings) {
+        if !app.assistant.settings && (!short || assistant::pending(app).is_none()) {
             crate::connectui::entry(app, ui, t);
         }
     });
@@ -778,6 +778,48 @@ fn account_row(_app: &mut RustGisApp, ui: &mut Ui, t: &Tokens, _cfg: &mut Config
     ui.label(RichText::new(tl!("Signing in with ChatGPT works in the desktop app.")).small().color(t.text_dim));
 }
 
+/// What the assistant runs without asking, above the message box, and while it has full access, a
+/// warning with the way back.
+fn access_row(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
+    let held = assistant::access(app);
+    let mut chosen = held;
+    let mine = tl!("For the assistant in this pane. Connected agents and agent windows keep their own settings.");
+    let explain = |level| crate::i18n::fmt("{access}\n{scope}", &[("access", assistant::access_explanation(level)), ("scope", mine)]);
+    ui.horizontal(|ui| {
+        let label = ui.label(RichText::new(tl!("Access")).small().color(t.text_dim)).on_hover_text(mine);
+        let name = assistant::access_choices().into_iter().find(|(a, _)| *a == held).map_or("", |(_, name)| name);
+        egui::ComboBox::from_id_salt("assistant_access")
+            .selected_text(RichText::new(name).small())
+            .width((ui.available_width() - ui.spacing().button_padding.x * 2.0).clamp(0.0, 200.0))
+            .truncate()
+            .show_ui(ui, |ui| {
+                for (level, name) in assistant::access_choices() {
+                    ui.selectable_value(&mut chosen, level, name).on_hover_text(explain(level));
+                }
+            })
+            .response
+            .labelled_by(label.id)
+            .on_hover_text(explain(held));
+    });
+    if held == AssistantAccess::Full {
+        egui::Frame::NONE.fill(t.red.gamma_multiply(0.12)).corner_radius(6).inner_margin(6).stroke(egui::Stroke::new(1.0, t.red)).show(
+            ui,
+            |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(RichText::new(tl!("Built-in assistant has full access")).small().color(t.red))
+                        .on_hover_text(assistant::access_explanation(held));
+                    if ui.small_button(tl!("Back to Ask")).clicked() {
+                        chosen = AssistantAccess::Ask;
+                    }
+                });
+            },
+        );
+    }
+    if chosen != held {
+        assistant::set_access(app, chosen);
+    }
+}
+
 /// The input box's least height (two lines), and how tall it grows with text before it scrolls.
 const INPUT_HEIGHT: f32 = 44.0;
 const INPUT_GROWS: f32 = 160.0;
@@ -852,9 +894,9 @@ fn composer(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens, busy: bool, ctx: &egu
         let input_extra = app.assistant.input_height.clamp(INPUT_HEIGHT, most) - INPUT_HEIGHT;
         let free = room - CARD_AND_BOX - input_extra;
         let limit = if covered { CARD_DETAILS_KEPT } else { CARD_DETAILS_MOST };
-        // In the tightest panes the optional checkbox scrolls with the details, leaving
-        // the title and answer buttons in view.
-        let tight = room < CARD_AND_BOX;
+        // A short pane or tall message box needs the checkbox to scroll with the details,
+        // leaving room for the answer buttons and composer controls.
+        let tight = free < 0.0;
         let controls_room = if tight { CARD_CONTROLS_ROOM - 28.0 } else { CARD_CONTROLS_ROOM };
         let details = free.clamp(CARD_DETAILS_LEAST, limit).min((room - controls_room).max(24.0));
         let remember = |ui: &mut Ui, always: &mut bool| {
@@ -902,6 +944,7 @@ fn composer(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens, busy: bool, ctx: &egu
     if app.assistant.config().is_some_and(|c| c.login() && !c.key.is_empty()) {
         plan_line(ui, t);
     }
+    access_row(app, ui, t);
     let id = egui::Id::unique("assistant_input");
     // Enter sends; Shift+Enter starts a new line.
     let focused = ui.memory(|m| m.has_focus(id));
@@ -2501,7 +2544,8 @@ pub(crate) mod tests {
                 app,
             );
             h.run();
-            assert!(h.get_by_label("Send").rect().max.y <= height - 26.0);
+            let send = h.get_by_label("Send").rect();
+            assert!(send.max.y <= height - 26.0, "Send at {send:?} is outside the pane at {width} × {height}");
             let input_top = h.get_by_role(egui::accesskit::Role::MultilineTextInput).rect().min.y;
             for shape in &h.output().shapes {
                 if let egui::epaint::Shape::Text(text) = &shape.shape
@@ -2885,8 +2929,8 @@ pub(crate) mod tests {
     }
 
     /// The window at `size` with the assistant open, its settings too, and an SQL query waiting
-    /// for approval when `waiting`.
-    fn settings_open(size: egui::Vec2, waiting: bool) -> egui_kittest::Harness<'static, RustGisApp> {
+    /// for approval at the given access level, or the newest reply when `access` is `None`.
+    fn settings_open(size: egui::Vec2, access: Option<AssistantAccess>) -> egui_kittest::Harness<'static, RustGisApp> {
         let mut app = RustGisApp::with_sample();
         #[cfg(not(target_arch = "wasm32"))]
         {
@@ -2896,7 +2940,9 @@ pub(crate) mod tests {
         config.base_url = "https://provider.invalid/v1".into();
         config.model = "synthetic".into();
         let mut agent = Agent::new(config, &app.session);
-        if waiting {
+        if let Some(access) = access {
+            assistant::set_access(&mut app, access);
+            agent.set_access(access);
             assert!(matches!(agent.ask("Review only", &app.session), Step::Send(_)));
             let args = serde_json::json!({"command": "layer.addSql", "params": {"sql": "SELECT name FROM Cities"}});
             let body = serde_json::json!({"choices":[{"message":{"role":"assistant","content":null,"tool_calls":[{
@@ -2941,40 +2987,53 @@ pub(crate) mod tests {
             h.get_by_role(egui::accesskit::Role::MultilineTextInput).rect().max.y <= h.ctx.content_rect().max.y - 26.0
         };
         // With nothing waiting, the newest reply shows under the settings.
-        let h = settings_open(vec2(1280.0, 720.0), false);
+        let h = settings_open(vec2(1280.0, 720.0), None);
         h.get_by_label("Provider");
         assert!(in_window(&h, "The newest reply.") && input_in_window(&h));
         let reply = h.get_by_label("The newest reply.").rect();
         assert!(reply.min.y > h.get_by_label("Provider").rect().max.y);
 
-        // A laptop's window has room for the whole card under the settings.
-        let h = settings_open(vec2(1280.0, 720.0), true);
-        h.get_by_label("Provider");
-        assert!(in_window(&h, "Allow") && in_window(&h, "Decline") && input_in_window(&h));
+        let access_in_window = |h: &egui_kittest::Harness<'_, RustGisApp>, access| {
+            if access == AssistantAccess::Full {
+                assert!(in_window(h, "Built-in assistant has full access"));
+                assert!(in_window(h, "Back to Ask"));
+            } else {
+                assert!(h.query_by_label("Back to Ask").is_none());
+            }
+        };
+        for access in [AssistantAccess::Ask, AssistantAccess::Full] {
+            // A laptop's window has room for the whole card under the settings.
+            let h = settings_open(vec2(1280.0, 720.0), Some(access));
+            h.get_by_label("Provider");
+            access_in_window(&h, access);
+            assert!(in_window(&h, "Allow") && in_window(&h, "Decline") && input_in_window(&h));
 
-        // The smallest window says an action waits, and shows it on request.
-        let mut h = settings_open(vec2(900.0, 560.0), true);
-        h.get_by_label("Provider");
-        assert!(h.query_by_label("Allow").is_none(), "never allowed unseen");
-        assert!(in_window(&h, "Review it") && in_window(&h, "Decline") && input_in_window(&h));
-        h.get_by_label("Review it").click();
-        h.run_steps(8);
-        assert!(!h.state().assistant.settings);
-        assert!(in_window(&h, "Allow") && in_window(&h, "Decline") && input_in_window(&h));
-        assert!(
-            h.output().shapes.iter().any(|shape| {
-                matches!(&shape.shape, egui::Shape::Text(text)
-                    if text.galley.text() == "SELECT name FROM Cities" && shape.clip_rect.contains_rect(text.visual_bounding_rect()))
-            }),
-            "the query fits in the visible part of the approval card"
-        );
+            // The smallest window says an action waits, and shows it on request.
+            let mut h = settings_open(vec2(900.0, 560.0), Some(access));
+            h.get_by_label("Provider");
+            access_in_window(&h, access);
+            assert!(h.query_by_label("Allow").is_none(), "never allowed unseen");
+            assert!(in_window(&h, "Review it") && in_window(&h, "Decline") && input_in_window(&h));
+            h.get_by_label("Review it").click();
+            h.run_steps(8);
+            assert!(!h.state().assistant.settings);
+            assert!(in_window(&h, "Allow") && in_window(&h, "Decline") && input_in_window(&h), "{access:?} after Review it");
+            access_in_window(&h, access);
+            assert!(
+                h.output().shapes.iter().any(|shape| {
+                    matches!(&shape.shape, egui::Shape::Text(text)
+                        if text.galley.text() == "SELECT name FROM Cities" && shape.clip_rect.contains_rect(text.visual_bounding_rect()))
+                }),
+                "the query fits in the visible part of the approval card"
+            );
+        }
     }
 
     #[test]
     fn a_short_pane_keeps_the_approval_buttons_in_view() {
         use egui_kittest::kittest::Queryable;
         for (window_height, input_height, has_footer_room) in [(400.0, INPUT_HEIGHT, false), (400.0, 200.0, false), (560.0, 280.0, true)] {
-            let mut h = settings_open(vec2(900.0, window_height), true);
+            let mut h = settings_open(vec2(900.0, window_height), Some(AssistantAccess::Ask));
             h.state_mut().assistant.settings = false;
             h.state_mut().assistant.input_height = input_height;
             h.run_steps(8);
@@ -3026,6 +3085,61 @@ pub(crate) mod tests {
             h.step();
         }
         h
+    }
+
+    /// Full access is picked by the message box, shown there and in the status bar, left by one
+    /// click on either, ended with the extension, and neither saved nor restored.
+    #[test]
+    fn full_access_is_chosen_shown_and_never_restored() {
+        use egui_kittest::kittest::Queryable;
+        use rustgis_assistant::AssistantAccess;
+        use std::sync::{Arc, Mutex};
+        let mut h = chat(Vec::new(), "m");
+        let saved = Arc::new(Mutex::new(Vec::new()));
+        let keep = saved.clone();
+        let app = h.state_mut();
+        app.services.load_pref = Some(Box::new(|key: &str| key.contains("access").then(|| "full".to_string())));
+        app.services.save_pref = Some(Box::new(move |k, v| keep.lock().unwrap().push((k.to_string(), v.to_string()))));
+        app.assistant.loaded = false;
+        app.assistant.agent = None;
+        h.run_steps(4);
+        let level = |h: &egui_kittest::Harness<'_, RustGisApp>| {
+            let app = h.state();
+            (assistant::access(app), app.assistant.agent.as_ref().unwrap().access())
+        };
+        assert_eq!(level(&h), (AssistantAccess::Ask, AssistantAccess::Ask), "a launch never restores full access");
+        const SAID: &str = "Built-in assistant has full access";
+        assert!(h.query_by_label(SAID).is_none() && h.query_by_label("Assistant: full access").is_none());
+        let choose = |h: &mut egui_kittest::Harness<'_, RustGisApp>| {
+            h.get_by_role_and_label(egui::accesskit::Role::ComboBox, "Access").click();
+            h.run_steps(4);
+            h.get_by_label("Full access, for this session").click();
+            h.run_steps(4);
+        };
+        choose(&mut h);
+        assert_eq!(level(&h), (AssistantAccess::Full, AssistantAccess::Full));
+        h.get_by_label(SAID);
+        h.get_by_label("Back to Ask").click();
+        h.run_steps(4);
+        assert_eq!(level(&h), (AssistantAccess::Ask, AssistantAccess::Ask));
+        assert!(h.query_by_label(SAID).is_none());
+        // The status bar says it with the pane closed, and ends it.
+        choose(&mut h);
+        h.state_mut().run("ui.pane.assistant", serde_json::Value::Null).unwrap();
+        h.run_steps(4);
+        assert!(h.query_by_label(SAID).is_none(), "the pane is closed");
+        h.get_by_label("Assistant: full access").click();
+        h.run_steps(4);
+        assert_eq!(level(&h), (AssistantAccess::Ask, AssistantAccess::Ask));
+        assert!(h.query_by_label("Assistant: full access").is_none());
+        // Turning the extension off ends it, and says so.
+        assistant::set_access(h.state_mut(), AssistantAccess::Full);
+        let mark = h.state().session.notice_mark();
+        h.state_mut().session.run("extension.disable", &serde_json::json!({"id": "assistant"})).unwrap();
+        h.run_steps(4);
+        assert_eq!(level(&h), (AssistantAccess::Ask, AssistantAccess::Ask));
+        assert!(h.state().session.notices_since(mark).iter().any(|n| n.text.contains("full access ended")));
+        assert!(!saved.lock().unwrap().iter().any(|(k, _)| k.contains("access")), "never saved");
     }
 
     /// #307: a reply wider than the pane pushed its edge off the window, so the map covered the

@@ -101,10 +101,11 @@ hovering shows `Stop MCP relay` and the last call with its parameters, and click
 relay. Agents attached through the relay are told, when they connect, that this is the project you
 have open and that you watch the map change as they work.
 
-Under it, **Full access** (off unless you tick it, for this session only) lifts every refusal for
-agents attached with the relay's own token. They may then also run scripts, tasks and models, and
-install, remove and run plugins: what you could do yourself in RustGIS. It isn't remembered: it's
-off again at the next launch, and when agents are turned off. While it's on, the status bar reads
+Under it, **Full access for connected agents** (off unless you tick it, for this session only)
+lifts every refusal for agents attached with the relay's own token. They may then also run
+scripts, tasks and models, and install, remove and run plugins: what you could do yourself in
+RustGIS. It isn't remembered: it's off again at the next launch, and when agents are turned off.
+While it's on, the status bar reads
 `MCP relay · full access · n attached` in red. Full access also lifts the project-replacement
 and undo-ownership refusals described below; it is not just file and network access.
 Agents the app starts itself keep their own grants' rules.
@@ -151,6 +152,8 @@ existing synchronous execution contract; this does not move their child commands
 Notebook cells, task steps and Script pane scripts validate reload and repair inline on the window
 thread, without reload status or cancellation during validation.
 File and network commands need `--yes`, unless **Let your Agents Control RustGIS** is ticked.
+The default raster style (`raster.setDefaultStyle`) is an app-wide setting. Changing it requires
+the attached agent to use the relay's own token with **Full access** enabled.
 
 Without **Full access**, an attached agent cannot replace the open project:
 `project.new`, `project.open`, `project.openText`, `project.sample` and `project.fromTemplate`

@@ -383,7 +383,7 @@ fn switch(app: &mut RustGisApp, ui: &mut egui::Ui, t: &Tokens) {
     let hint = tl!(
         "Agents may also run scripts, tasks and models, and install, remove and run plugins: anything you could do yourself. Turn it on only for an agent you trust with your computer. It lasts until RustGIS closes or agents are turned off."
     );
-    if ui.checkbox(&mut full, tl!("Full access")).on_hover_text(hint).changed() {
+    if ui.checkbox(&mut full, tl!("Full access for connected agents")).on_hover_text(hint).changed() {
         app.connect.full = full;
         if let Some(relay) = &app.relay {
             relay.set_full_access(full);
@@ -399,7 +399,7 @@ fn switch(app: &mut RustGisApp, ui: &mut egui::Ui, t: &Tokens) {
                 .color(t.red),
         );
     }
-    ui.label(RichText::new(tl!("This is for agents you connect. It doesn't change what the assistant in this pane asks about.")).small());
+    ui.label(RichText::new(tl!("The built-in assistant has its own Access choice above its message box.")).small());
 }
 
 /// Who is connected, what an agent did last, and the connection test.

@@ -296,10 +296,12 @@ Layouts open as tabs next to the maps; while one is open, its groups lead the Pu
     around them; the panels whose middle lies outside what the key map shows, which it can't
     number, are named in one warning. Panels stay in degrees where `"extent"` is given with `"crs"`.
     The Layout Wizard offers it as the eighth style, with a **Panels** step after it: 1 to 6 panels,
-    each its west, south, east and north in degrees (on any map), an optional label and an optional
-    scale. On a mosaic its Map step's first choice reads **Around the panels**, and the review lists
-    the panels; one whose sides are out of order is said in its step, and Create says which and makes
-    nothing.
+    each its west, south, east and north in degrees (on any map) or a bookmark of the map, an
+    optional label and an optional scale. A bookmark is followed by its name, as `layout.publication`
+    takes it: one updated, or made again under that name, moves the panel. On a mosaic its Map
+    step's first choice reads **Around the panels**, and the review lists the panels; one whose
+    sides are out of order, or whose bookmark was deleted or renamed, or was picked in a map or
+    project since switched or renamed, is said in its step, and Create says which and makes nothing.
     A panel may also be an object: `{"extent": [w, s, e, n]}` or `{"bookmark": "name"}` (what that
     bookmark of the map covers, as a map view of the app's size shows it: the sheet can differ
     where the view's size does), with a `"label"` and a `"scale"` if it
@@ -483,7 +485,12 @@ Layouts open as tabs next to the maps; while one is open, its groups lead the Pu
   length and height and moves down, and right, in its box to make room for larger labels, which
   reach no further past its top and left than the default size's, and `null` gives the default
   back) and the **Font** of its numbers and unit (sans-serif by default), with its **Fallback**,
-  both chosen as a text's are; its labels are measured in it, a wider family taking more room
+  both chosen as a text's are; its labels are measured in it, a wider family taking more room.
+  Over a dark or busy map, tick **Halo** to draw one behind the numbers and unit (not the bar): its
+  **Halo color** is automatic (white behind dark text, dark behind light) unless picked, and its
+  **Halo width** is how far it reaches beyond the letters (0 to 10 points, 1 by default). From a
+  command, `"halo":true`, `"haloColor"` and `"haloWidth"`, as `labels.style` takes them; turned
+  off, the colour and width are kept. PDF and SVG keep the halo as text
   (`"style":"line","units":"miles","divisions":2,"color":"#1F4E79","textSize":12,"font":"serif"`). A box too
   small for its labels and bar (too short, which draws the bar below it, too narrow for its last
   label, or so narrow that a larger last label runs into the first), or a label that runs off the
