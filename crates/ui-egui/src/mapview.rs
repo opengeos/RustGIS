@@ -6050,7 +6050,7 @@ mod tests {
             1,
             vec![vec![19.25]],
             raster.transform,
-            raster.crs.clone(),
+            raster.crs,
             None,
             rustgis_engine::data::raster::ColorHint::Gray,
             "Float32",
