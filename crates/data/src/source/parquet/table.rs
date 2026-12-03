@@ -24,10 +24,17 @@ pub const TABLE_FORMAT: &str = "Parquet";
 const READ_FLOOR: usize = 256 << 20;
 
 /// Most bytes a table's read may hold now: what [`crate::memory::planned`] leaves of
-/// [`MAX_READ_BYTES`] (#2431), from [`READ_FLOOR`] up, and never more than `most`.
+/// [`MAX_READ_BYTES`] (#2431), from [`READ_FLOOR`] up, and never more than `most`. Where the
+/// computer's memory isn't known (the browser), [`MAX_READ_BYTES`] as before.
 fn planned_read_bytes(most: u64) -> u64 {
     let ceiling = usize::try_from(MAX_READ_BYTES).unwrap_or(usize::MAX);
-    u64::try_from(crate::memory::planned(READ_FLOOR, ceiling, 1)).unwrap_or(u64::MAX).min(most)
+    let planned = crate::memory::physical().map(|_| crate::memory::planned(READ_FLOOR, ceiling, 1));
+    read_budget(planned.map(|n| u64::try_from(n).unwrap_or(u64::MAX)), most)
+}
+
+/// A read's budget from what is `planned` for it (`None`: the memory isn't known), within `most`.
+fn read_budget(planned: Option<u64>, most: u64) -> u64 {
+    planned.unwrap_or(MAX_READ_BYTES).min(most)
 }
 
 /// The least memory a row of `columns` values holds, as [`crate::source::memory::feature_bytes`]
@@ -265,6 +272,15 @@ mod tests {
         probe.cancel.store(true, std::sync::atomic::Ordering::Relaxed);
         let _g = crate::progress::install(Some(probe));
         assert!(matches!(table.read(&Request::all()), Err(DataError::Cancelled)));
+    }
+
+    /// Where the memory isn't known (the browser), a read keeps the whole budget it had before
+    /// rather than the floor; where it is, it takes what is planned.
+    #[test]
+    fn a_read_where_memory_isnt_known_keeps_the_whole_budget() {
+        assert_eq!(read_budget(None, u64::MAX), MAX_READ_BYTES);
+        assert_eq!(read_budget(Some(READ_FLOOR as u64), u64::MAX), READ_FLOOR as u64);
+        assert_eq!(read_budget(None, 10), 10, "a test's lower budget still holds");
     }
 
     /// A table of `rows` integers, in one row group.

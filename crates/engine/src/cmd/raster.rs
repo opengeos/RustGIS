@@ -1094,8 +1094,10 @@ pub(crate) fn add_bytes_ahead(p: &Value) -> Option<super::reads::ReadWork> {
     }))
 }
 
-/// Whether the desktop app reads `layer.addDataBytes` with `p` ahead, on a thread of its own: a
-/// Parquet file's contents ([`add_bytes_ahead`]), unless the command refuses them at once (a scan).
+/// Whether the desktop app sends `layer.addDataBytes` with `p` to its read queue: a Parquet
+/// file's contents, unless the command refuses them at once (a scan). The queue reads them ahead
+/// ([`add_bytes_ahead`]) unless they pass the upload limit or "fields" isn't a list, which the
+/// command then refuses as it runs.
 pub fn reads_bytes_ahead(p: &Value) -> bool {
     ps(p, "fileName").and_then(bytes_file_name).is_some_and(|name| super::layer::is_parquet_name(name) && wants_scan(p, name).is_ok())
 }
