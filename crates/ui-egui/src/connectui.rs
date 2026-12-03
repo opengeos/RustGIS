@@ -388,16 +388,14 @@ fn switch(app: &mut RustGisApp, ui: &mut egui::Ui) {
             app.connect.error = Some(e);
         }
     }
-    if on {
-        if let Some(level) = crate::assistant::outside_access_picker(ui, tl!("Connected agent access"), access(app)) {
-            app.connect.access = Some(level);
-            crate::assistant::save_outside_access(app, ACCESS_PREF, level);
-            if let Some(relay) = &app.relay {
-                relay.set_connected_access(level);
-            }
-            if let Some(bridge) = &app.file_bridge {
-                bridge.set_access(level);
-            }
+    if on && let Some(level) = crate::assistant::outside_access_picker(ui, tl!("Connected agent access"), access(app)) {
+        app.connect.access = Some(level);
+        crate::assistant::save_outside_access(app, ACCESS_PREF, level);
+        if let Some(relay) = &app.relay {
+            relay.set_connected_access(level);
+        }
+        if let Some(bridge) = &app.file_bridge {
+            bridge.set_access(level);
         }
     }
 }
