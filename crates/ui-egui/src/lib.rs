@@ -2009,6 +2009,8 @@ impl RustGisApp {
             keymap: keymap::Keymap::new(&s.registry),
             layout_favourite_saved: s.layout_favourite.clone(),
             layout_arrangements_saved: s.layout_arrangements.clone(),
+            // The project open now: reads registered before the first frame are for it.
+            reads_opened: s.opened,
             ..UiState::default()
         };
         RustGisApp {
@@ -10447,6 +10449,22 @@ mod record_tests {
         assert!(app.ui.table_reads.is_empty());
         let said = "https://example.com/old.parquet: its project was closed while it was read, so it wasn't added";
         assert!(app.session.notices.iter().any(|n| n.text == said), "{said:?} in {:?}", app.session.notices);
+    }
+
+    /// An app started on a session whose project was replaced before (as a sample's is) keeps a
+    /// read registered before its first frame (#3539).
+    #[test]
+    fn reads_registered_before_the_first_frame_are_kept() {
+        let mut session = rustgis_engine::Session::new(rustgis_engine::Project::default());
+        session.run("project.new", &json!({})).unwrap();
+        assert!(session.opened > 0);
+        let mut app = RustGisApp::new(session);
+        let url = "https://example.com/early.parquet".to_string();
+        let params = json!({"url": url});
+        let id = app.session.download_started();
+        app.ui.table_reads.push(crate::TableRead { id, url, probe: params.clone(), params, slot: Default::default() });
+        app.follow_project_reads();
+        assert_eq!(app.ui.table_reads.len(), 1, "{:?}", app.session.notices);
     }
 
     /// Two probes of one address that found different things each go their own way: the one that
