@@ -214,7 +214,7 @@ fn cli() -> String {
 
 /// Checks the app's sibling and the fixed macOS installation paths. Only the copied instructions
 /// can fall back to a program name.
-fn installed_cli(app_exe: Option<&Path>) -> Option<PathBuf> {
+pub(crate) fn installed_cli(app_exe: Option<&Path>) -> Option<PathBuf> {
     let beside = app_exe.and_then(agentthreads::cli_beside);
     #[cfg(target_os = "macos")]
     let beside = beside.or_else(|| {
@@ -526,21 +526,42 @@ fn ping(program: &Path, args: &[String], wait: Duration) -> Result<(), String> {
     }
     // Both outputs are read while it runs: a program that filled a pipe nobody read would wait on
     // it until the time ran out, and the test would report that instead of what it said.
-    let stdout = drain(child.stdout.take()).map_err(failed)?;
-    let stderr = drain(child.stderr.take()).map_err(failed)?;
+    // Whatever ends the test early ends the program with it.
+    let stop = |child: &mut std::process::Child| {
+        let _ = child.kill();
+        let _ = child.wait();
+    };
+    let outputs = drain(child.stdout.take()).and_then(|out| Ok((out, drain(child.stderr.take())?)));
+    let (stdout, stderr) = match outputs {
+        Ok(outputs) => outputs,
+        Err(e) => {
+            stop(&mut child);
+            return Err(failed(e));
+        }
+    };
     let end = web_time::Instant::now() + wait;
+    let no_answer = || crate::i18n::fmt("no answer after {secs} seconds", &[("secs", &wait.as_secs().to_string())]);
     let status = loop {
-        if let Some(status) = child.try_wait().map_err(failed)? {
-            break status;
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) => {}
+            Err(e) => {
+                stop(&mut child);
+                return Err(failed(e));
+            }
         }
         if web_time::Instant::now() >= end {
-            let _ = child.kill();
-            let _ = child.wait();
-            return Err(crate::i18n::fmt("no answer after {secs} seconds", &[("secs", &wait.as_secs().to_string())]));
+            stop(&mut child);
+            return Err(no_answer());
         }
         std::thread::sleep(Duration::from_millis(20));
     };
-    let (stdout, stderr) = (stdout.join().unwrap_or_default(), stderr.join().unwrap_or_default());
+    // Something the program started can hold its outputs open after it ends: the readers get what
+    // is left of the same time, not a wait without end.
+    let left = || end.saturating_duration_since(web_time::Instant::now());
+    let (Ok(stdout), Ok(stderr)) = (stdout.recv_timeout(left()), stderr.recv_timeout(left())) else {
+        return Err(no_answer());
+    };
     let reply: Value = String::from_utf8_lossy(&stdout).lines().next().and_then(|l| serde_json::from_str(l).ok()).unwrap_or(Value::Null);
     if reply.get("id") == Some(&json!(1)) && reply.get("result").is_some() {
         return Ok(());
@@ -555,9 +576,11 @@ fn ping(program: &Path, args: &[String], wait: Duration) -> Result<(), String> {
     Err(why)
 }
 
-/// Reads one of a child's outputs to its end on a thread of its own, keeping the last 64 KiB.
-fn drain(from: Option<impl std::io::Read + Send + 'static>) -> std::io::Result<std::thread::JoinHandle<Vec<u8>>> {
+/// Reads one of a child's outputs to its end on a thread of its own, keeping the last 64 KiB, and
+/// sends what it kept when the output ends.
+fn drain(from: Option<impl std::io::Read + Send + 'static>) -> std::io::Result<std::sync::mpsc::Receiver<Vec<u8>>> {
     const KEEP: usize = 64 * 1024;
+    let (send, read) = std::sync::mpsc::channel();
     std::thread::Builder::new().name("connection test output".into()).spawn(move || {
         let mut kept = Vec::new();
         if let Some(mut from) = from {
@@ -570,8 +593,9 @@ fn drain(from: Option<impl std::io::Read + Send + 'static>) -> std::io::Result<s
                 }
             }
         }
-        kept
-    })
+        let _ = send.send(kept);
+    })?;
+    Ok(read)
 }
 
 /// The arguments of `rustgis-cli` that attach an agent to the relay on `port`.

@@ -109,9 +109,10 @@ pub(crate) fn cli_beside(app_exe: &Path) -> Option<PathBuf> {
     cli.is_file().then_some(cli)
 }
 
-/// The CLI shipped beside the running app.
+/// The CLI of the running app: beside it, or where the macOS installs put it (the same lookup as
+/// the connection test's, so the two never disagree).
 pub(crate) fn cli() -> Option<PathBuf> {
-    std::env::current_exe().ok().as_deref().and_then(cli_beside)
+    crate::connectui::installed_cli(std::env::current_exe().ok().as_deref())
 }
 
 /// Starts the tasks the assistant handed out, passes on what threads did, asked and reported,
@@ -214,7 +215,7 @@ fn start(app: &mut RustGisApp, d: rustgis_assistant::agent::Delegation, ctx: &eg
             .and_then(|work| Run::start(d.agent, &command, &d.task, relay, &cli, work, auto, ctx.clone())),
         (None, _, _) => Err("the MCP relay couldn't start".to_string()),
         (_, None, _) => Err(format!("{} can't be started here (it, or Node.js for its ACP adapter, wasn't found)", d.agent.label)),
-        (_, _, None) => Err("rustgis-cli wasn't found beside RustGIS".to_string()),
+        (_, _, None) => Err(tl!("rustgis-cli isn't beside RustGIS or where the macOS installs put it").to_string()),
     };
     match started {
         Ok(run) => app.assistant.threads.runs.push(ThreadRun {
