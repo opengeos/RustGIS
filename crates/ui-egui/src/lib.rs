@@ -6499,6 +6499,9 @@ impl RustGisApp {
     /// reserved map or discarding failed reservations even when another map is active.
     /// A native dialog or an engine-issued deferred request. The claim rides outside JSON.
     fn add_url(&mut self, p: &Value, request: Option<&rustgis_engine::UrlRequest>, existing: Option<u64>) -> Result<Value, String> {
+        // A project replaced past the app since the last frame retires its reads first: the lists
+        // hold only the open project's reads, so the next frame keeps what this one starts.
+        self.follow_project_reads();
         let claim = match request {
             Some(request) => Some(self.session.download_started_for(request)?),
             None => existing,
@@ -10465,6 +10468,32 @@ mod record_tests {
         app.ui.table_reads.push(crate::TableRead { id, url, probe: params.clone(), params, slot: Default::default() });
         app.follow_project_reads();
         assert_eq!(app.ui.table_reads.len(), 1, "{:?}", app.session.notices);
+    }
+
+    /// A read asked for right after a project replaced past the app, before the next frame,
+    /// belongs to the new project: only the old project's reads are retired (#3539).
+    #[test]
+    fn a_read_asked_for_right_after_a_replacement_is_kept() {
+        let _turn = crate::fetching::turn();
+        // Its probe's fetches are held: nothing connects.
+        let fetches = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let hold = fetches.clone();
+        rustgis_engine::render::rustgis_tiles::cache::set_fetcher(move |_, done| hold.lock().unwrap().push(done));
+        let mut app = RustGisApp::with_sample();
+        let url = "https://example.com/old.parquet".to_string();
+        let params = json!({"url": url});
+        let id = app.session.download_started();
+        app.ui.table_reads.push(crate::TableRead { id, url, probe: params.clone(), params, slot: Default::default() });
+        app.session.run("project.new", &json!({})).unwrap();
+        app.run("ui.addUrl", json!({"url": "https://example.com/new.tif"})).unwrap();
+        app.follow_project_reads();
+        assert!(app.ui.table_reads.is_empty(), "the old project's read is retired");
+        let probes: Vec<&serde_json::Value> = app.ui.cog_probes.iter().map(|(p, ..)| &p["url"]).collect();
+        assert_eq!(probes, [&json!("https://example.com/new.tif")], "{:?}", app.session.notices);
+        let closed: Vec<&str> =
+            app.session.notices.iter().filter(|n| n.text.contains("its project was closed")).map(|n| n.text.as_str()).collect();
+        assert_eq!(closed, ["https://example.com/old.parquet: its project was closed while it was read, so it wasn't added"]);
+        fetches.lock().unwrap().drain(..).for_each(|done| done(Err("the test ended".into())));
     }
 
     /// Two probes of one address that found different things each go their own way: the one that
