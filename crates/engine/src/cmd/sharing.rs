@@ -1140,17 +1140,6 @@ fn web_layer_zip(
     parts.zip()
 }
 
-/// Whether `g` has no coordinates at all (an empty extent), found from its parts without reading
-/// every vertex.
-fn geometry_is_empty(g: &Geometry) -> bool {
-    match g {
-        Geometry::Point(_) => false,
-        Geometry::MultiPoint(points) => points.is_empty(),
-        Geometry::Line(parts) => parts.iter().all(Vec::is_empty),
-        Geometry::Polygon(polygons) => polygons.iter().all(|rings| rings.iter().all(Vec::is_empty)),
-    }
-}
-
 /// A locator: searchable place names and where they are.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Locator {
@@ -1185,8 +1174,8 @@ fn locator(
     let mut taken = 0usize;
     for (row, ft) in ds.features.iter().enumerate() {
         if taken >= feature_limit {
-            // A row without coordinates or a search term has no locator entry to omit. Inspect
-            // geometry by its parts and skip formatting attributes in this count. Like the
+            // A row without a place (no geometry, or an empty extent, as a point with a NaN
+            // coordinate has) or a search term has no locator entry to omit, as below. Like the
             // rest of share.locator, this pass runs on the UI thread (not in
             // exports::IN_BACKGROUND) and has no Cancel check.
             *limited = ds
@@ -1195,7 +1184,7 @@ fn locator(
                 .enumerate()
                 .skip(row)
                 .filter(|(i, ft)| {
-                    ft.geometry().is_some_and(|g| !geometry_is_empty(g))
+                    ft.geometry().is_some_and(|g| !g.extent().is_empty())
                         && fis.iter().any(|&fi| match ds.value(*i, fi) {
                             rustgis_data::Value::Null => false,
                             rustgis_data::Value::Text(text) => !text.trim().is_empty(),
