@@ -9691,6 +9691,9 @@ fn sample_line(
     let inside = |(x, y): (f64, f64)| x >= rect[0] && y >= rect[1] && x <= rect[2] && y <= rect[3];
     let mut walked = 0usize;
     for part in parts {
+        // The last sample of this part: the next is taken half a step or more from it, so a line of
+        // many vertices costs by its length on the screen.
+        let mut last: Option<(f64, f64)> = None;
         // A part of one vertex is a point where it shows.
         if let [only] = part.as_slice() {
             walked += 1;
@@ -9738,7 +9741,12 @@ fn sample_line(
                     let n = (dx.hypot(dy) * (t1 - t0) / step).ceil().min(longest).max(1.0);
                     for i in u64::from(sampled && t0 == 0.0)..=(n as u64) {
                         let t = t0 + (t1 - t0) * i as f64 / n;
-                        if !emit((a.0 + dx * t) as f32, (a.1 + dy * t) as f32) {
+                        let at = (a.0 + dx * t, a.1 + dy * t);
+                        if last.is_some_and(|(x, y)| (at.0 - x).hypot(at.1 - y) < step / 2.0) {
+                            continue;
+                        }
+                        last = Some(at);
+                        if !emit(at.0 as f32, at.1 as f32) {
                             return false;
                         }
                     }

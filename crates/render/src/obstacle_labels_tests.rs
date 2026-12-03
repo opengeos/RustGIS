@@ -1411,3 +1411,19 @@ fn blank_character_marks_along_a_line_are_no_obstacle() {
     marked.markers.as_mut().unwrap().mark = letter('A');
     assert!(line_obstacle_reach(&sym, &[marked], 1.0).is_some());
 }
+
+/// A line of many vertices close together on the screen is sampled by its length there, not once
+/// a vertex: each sample is at least half a step from the one before.
+#[test]
+fn a_line_of_many_vertices_is_sampled_by_its_length_on_the_screen() {
+    let part: Vec<Coord> = (0..=10_000).map(|i| Coord::new(f64::from(i) * 0.01, 0.0)).collect();
+    let mut xs: Vec<f32> = Vec::new();
+    sample_line(&[part], &|c| Some((c.x, c.y)), 5.0, [-512.0, -512.0, 1312.0, 1112.0], &mut |x, _| {
+        xs.push(x);
+        true
+    });
+    assert!(xs.len() <= 41, "{}", xs.len());
+    // And leaves no gap of more than a step and a half along it.
+    assert!(xs.windows(2).all(|w| w[1] - w[0] <= 7.5), "{xs:?}");
+    assert!(xs.first().is_some_and(|x| *x == 0.0) && xs.last().is_some_and(|x| *x >= 97.5), "{xs:?}");
+}
