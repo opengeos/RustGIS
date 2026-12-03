@@ -586,7 +586,13 @@ fn drain(from: Option<impl std::io::Read + Send + 'static>, tail: bool) -> std::
         let mut kept = Vec::new();
         if let Some(mut from) = from {
             let mut chunk = [0u8; 8192];
-            while let Ok(n) = from.read(&mut chunk) {
+            loop {
+                let n = match from.read(&mut chunk) {
+                    Ok(n) => n,
+                    // A signal during the read: read again, not end there.
+                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(_) => break,
+                };
                 let Some(read) = chunk.get(..n).filter(|r| !r.is_empty()) else { break };
                 if tail {
                     kept.extend_from_slice(read);
