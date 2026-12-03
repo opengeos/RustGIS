@@ -2346,6 +2346,9 @@ fn permission_policy_full_access_binds_relative_publication_coverage() {
     let outside = outside_agent(AssistantAccess::Full);
     pending(&s, &outside, &publication("plugins/coverage.png"));
     assert!(matches!(s.review(&outside, &publication("coverage.png")), Outcome::Allowed));
+    let cli_yes = Scope::agent(AgentAccess::CliYes, false, "cli", None, Arc::new(Live(AtomicBool::new(true))));
+    pending(&s, &cli_yes, &publication("plugins/coverage.png"));
+    assert!(matches!(s.review(&cli_yes, &publication("coverage.png")), Outcome::Allowed));
     let snapshot = |save_path| Call::adapter("snapshot", Effects::NONE.with(crate::policy::Effect::Files), json!({"save_path":save_path}));
     pending(&s, &outside, &snapshot(" plugins/snapshot.png "));
     assert!(matches!(s.review(&outside, &snapshot("snapshot.png")), Outcome::Allowed));

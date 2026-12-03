@@ -72,11 +72,7 @@ fn kind(s: &Session, k: &Kind, node: &Node, context: &DecisionContext) -> Decisi
                 Files | Network | Plugin => match access {
                     AgentAccess::Refuse => Deny,
                     AgentAccess::Review => Ask,
-                    AgentAccess::Allow
-                        if !users_project && (full_access_asks(node.id()) || e == Files && context.file_access_needs_approval(node)) =>
-                    {
-                        Ask
-                    }
+                    AgentAccess::CliYes if full_access_asks(node.id()) || e == Files && context.file_access_needs_approval(node) => Ask,
                     AgentAccess::Allow | AgentAccess::CliYes | AgentAccess::Full => Allow,
                     AgentAccess::Level(level) => at_level(s, *level, node, context),
                 },
