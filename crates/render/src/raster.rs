@@ -232,7 +232,19 @@ pub(crate) fn export_in_place(
     place: Place,
     light: Lights,
 ) -> Result<bool, String> {
-    let deadline = web_time::Instant::now() + rustgis_data::raster::IN_PLACE_WAIT;
+    export_bands(pm, style, stats, rustgis_data::raster::IN_PLACE_WAIT, |pm, style, stats, band| {
+        draw_in_place_region(pm, address, r, style, stats, view, opacity, true, place, light, Some(band))
+    })
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn export_bands(
+    pm: &mut Pixmap,
+    style: &RasterStyle,
+    stats: Option<&[BandStats]>,
+    wait_budget: web_time::Duration,
+    mut draw: impl FnMut(&mut Pixmap, &RasterStyle, Option<&[BandStats]>, &OutputBand<'_>) -> Result<bool, String>,
+) -> Result<bool, String> {
     let samples = std::cell::RefCell::new(ViewStats::default());
     let mut fixed = style.clone();
     fixed.dra = false;
@@ -247,6 +259,7 @@ pub(crate) fn export_in_place(
         while first < height {
             let mut end = (first + 128).min(height);
             let mut idle = 0;
+            let mut wait_left = wait_budget;
             loop {
                 rustgis_data::progress::check().map_err(|e| e.to_string())?;
                 if crate::cancel::requested() {
@@ -254,7 +267,7 @@ pub(crate) fn export_in_place(
                 }
                 let band = OutputBand { rows: (first, end), samples: collect.then_some(&samples) };
                 let generation = rustgis_tiles::cache::generation();
-                match draw_in_place_region(pm, address, r, &fixed, stats, view, opacity, true, place, light, Some(&band)) {
+                match draw(pm, &fixed, stats, &band) {
                     Ok(false) => break,
                     Err(e) if (e == TOO_LARGE || e == GENERALISE_CUT) && end - first > 1 => {
                         end = first + (end - first).div_ceil(2);
@@ -263,13 +276,14 @@ pub(crate) fn export_in_place(
                     Err(e) => return Err(e),
                     Ok(true) => {}
                 }
-                let left = deadline.saturating_duration_since(web_time::Instant::now());
-                if left.is_zero() || idle >= 6 {
+                if wait_left.is_zero() || idle >= 6 {
                     return Err("its tiles didn't all arrive before the export stopped waiting".into());
                 }
-                rustgis_tiles::cache::wait_for_news_unless(generation, left.min(web_time::Duration::from_secs(30)), || {
+                let waiting = web_time::Instant::now();
+                rustgis_tiles::cache::wait_for_news_unless(generation, wait_left.min(web_time::Duration::from_secs(30)), || {
                     crate::cancel::requested() || rustgis_data::progress::check().is_err()
                 });
+                wait_left = wait_left.saturating_sub(waiting.elapsed());
                 if generation == rustgis_tiles::cache::generation() {
                     idle += 1;
                 } else {
@@ -399,7 +413,11 @@ fn draw_in_place_region(
         whole(pm);
         return Ok(false);
     };
-    if let Some(band) = band {
+    // Generalised relief retains the whole read window: its smoothing lattice,
+    // block size and read stride depend on that window and the whole sampling grid.
+    // Until those can be shared across clipped windows, refuse an oversized window
+    // rather than changing the relief at band boundaries.
+    if let Some(band) = band.filter(|_| generalisation(&style.renderer).is_none()) {
         let Some(clipped) = in_view_rows(r, view, place, pm.width(), pm.height(), full_res, band.rows) else { return Ok(false) };
         // Pick the level with the whole view; only its read window is clipped.
         want = InView { per_px: want.per_px, ..clipped };
@@ -764,7 +782,8 @@ fn draw_region(
             clip((ay.max(by) * ppp).ceil(), h) as usize,
         )
     };
-    let (y0, y1) = band.map_or((y0, y1), |b| (y0.max(b.rows.0), y1.min(b.rows.1)));
+    let whole_rows = (y0, y1);
+    let (y0, y1) = band.map_or(whole_rows, |b| (y0.max(b.rows.0), y1.min(b.rows.1)));
     if x0 >= x1 || y0 >= y1 {
         return;
     }
@@ -775,8 +794,10 @@ fn draw_region(
     // out alone, so the grid is the same on any number.
     // Exports anchor their interpolation grid to the output, including when a
     // read window or an output band starts between its grid lines.
-    let (gx0, gy0) = if full_res { (x0 / STEP * STEP, y0 / STEP * STEP) } else { (x0, y0) };
-    let (gw, gh) = ((x1 - gx0) / STEP + 2, (y1 - gy0) / STEP + 2);
+    // Smoothing chooses its block size and sampling stride from the whole grid.
+    let (grid_y0, grid_y1) = if generalisation(&style.renderer).is_some() { whole_rows } else { (y0, y1) };
+    let (gx0, gy0) = if full_res { (x0 / STEP * STEP, grid_y0 / STEP * STEP) } else { (x0, grid_y0) };
+    let (gw, gh) = ((x1 - gx0) / STEP + 2, (grid_y1 - gy0) / STEP + 2);
     let mut grid = vec![None; gw * gh];
     // (A few points aren't worth a thread.)
     let grid_threads = if gw * gh < 1024 { 1 } else { threads.clamp(1, gh) };
@@ -1951,6 +1972,116 @@ mod tests {
         assert_eq!(probe.0.load(Ordering::Relaxed), 128);
         assert!(image.pixels().iter().take(128 * 300).any(|p| p.alpha() > 0));
         assert!(image.pixels().iter().skip(128 * 300).all(|p| p.alpha() == 0));
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn output_bands_keep_the_whole_generalised_relief() {
+        let r =
+            crate::testing::grid(Crs::WebMercator, (-2300.0, 2100.0), 2.0, (2300, 2100), |x, y| (x * 0.03 + y * 0.07).sin() * 500.0 + y)
+                .unwrap();
+        let view =
+            View { width: 317.0, height: 389.0, pixels_per_point: 1.0, camera: Camera::new(Coord::new(17.3, 23.7), 16.3), sky: false };
+        let place = Place::Flat(&Flat::Mercator, "EPSG:3857");
+        for metres in [8.0, 600.0] {
+            let mut renderer = grey_relief(315.0, 45.0, 1.0, 0.0, 0.0);
+            if let RasterRenderer::ShadedRelief { generalize, .. } = &mut renderer {
+                *generalize = metres;
+            }
+            let style = RasterStyle { renderer, ..RasterStyle::default_for(&r) };
+            let mut whole = Pixmap::new(317, 389).unwrap();
+            let mut bands = whole.clone();
+            draw(&mut whole, &r, &style, None, &view, 1.0, true, place, Lights::default());
+            export_in_place(&mut bands, "unused", &r, &style, None, &view, 1.0, place, Lights::default()).unwrap();
+            let max = whole.data().iter().zip(bands.data()).map(|(a, b)| a.abs_diff(*b)).max().unwrap();
+            assert_eq!(max, 0, "generalisation {metres}");
+            assert!(bands.pixels().iter().any(|p| p.alpha() > 0));
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn output_bands_keep_in_place_generalised_relief() {
+        use rustgis_data::raster::cog::{self, Example};
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("relief.tif");
+        std::fs::write(&path, cog::example_with(&Example { size: 4096, tile: 128, ..Example::default() })).unwrap();
+        let address = path.to_str().unwrap();
+        let r = rustgis_tiles::cog::raster::overview_blocking(address).unwrap();
+        let view = View {
+            width: 317.0,
+            height: 389.0,
+            pixels_per_point: 1.0,
+            camera: Camera::new(lonlat_to_merc(Coord::new(10.47, 45.4)), 60.0),
+            sky: false,
+        };
+        let place = Place::Flat(&Flat::Mercator, "EPSG:3857");
+        // Make a shifted lattice visible even after smoothing the byte-valued fixture.
+        let mut renderer = grey_relief(315.0, 45.0, 100_000.0, 0.0, 0.0);
+        if let RasterRenderer::ShadedRelief { generalize, .. } = &mut renderer {
+            *generalize = 8_000.0;
+        }
+        let style = RasterStyle { renderer, ..RasterStyle::default_for(&r) };
+        let mut bands = Pixmap::new(317, 389).unwrap();
+        export_in_place(&mut bands, address, &r, &style, None, &view, 1.0, place, Lights::default()).unwrap();
+        let mut whole = Pixmap::new(317, 389).unwrap();
+        assert!(!draw_in_place(&mut whole, address, &r, &style, None, &view, 1.0, true, place, Lights::default()).unwrap());
+        let max = whole.data().iter().zip(bands.data()).map(|(a, b)| a.abs_diff(*b)).max().unwrap();
+        assert_eq!(max, 0);
+        assert!(bands.pixels().iter().any(|p| p.alpha() > 0));
+        rustgis_tiles::cog::forget_local_file(address);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn output_bands_give_later_tiles_their_own_wait_budget() {
+        use std::sync::{
+            Arc,
+            atomic::{AtomicBool, Ordering},
+        };
+        struct SlowDraw(AtomicBool);
+        impl rustgis_data::progress::Probe for SlowDraw {
+            fn cancelled(&self) -> bool {
+                false
+            }
+            fn begin(&self, _: u64) {}
+            fn advance(&self, _: u64) {
+                if !self.0.swap(true, Ordering::Relaxed) {
+                    std::thread::sleep(web_time::Duration::from_millis(40)); // test-wait: simulate a slow draw
+                }
+            }
+        }
+        let r = crate::testing::grid(Crs::WebMercator, (-150.0, 150.0), 10.0, (30, 30), |_, _| 50.0).unwrap();
+        let view = View { width: 300.0, height: 300.0, pixels_per_point: 1.0, camera: Camera::new(Coord::new(0.0, 0.0), 1.0), sky: false };
+        let probe = Arc::new(SlowDraw(AtomicBool::new(false)));
+        let _installed = rustgis_data::progress::install(Some(probe.clone()));
+        let mut image = Pixmap::new(300, 300).unwrap();
+        let mut pending = false;
+        export_bands(&mut image, &RasterStyle::default_for(&r), None, web_time::Duration::from_millis(20), |pm, style, stats, band| {
+            // A later band's first read is pending; its retry completes. The real
+            // export loop must allow it to wait even though the first band was slow.
+            if band.rows.0 == 128 && !pending {
+                pending = true;
+                return Ok(true);
+            }
+            draw_in_place_region(
+                pm,
+                "unused",
+                &r,
+                style,
+                stats,
+                &view,
+                1.0,
+                true,
+                Place::Flat(&Flat::Mercator, "EPSG:3857"),
+                Lights::default(),
+                Some(band),
+            )
+        })
+        .unwrap();
+        assert!(pending);
+        assert!(probe.0.load(Ordering::Relaxed));
+        assert!(image.pixels().iter().skip(256 * 300).any(|p| p.alpha() > 0));
     }
 
     /// A Shaded Relief without a ramp or rock, lit from `azimuth` and `altitude`.

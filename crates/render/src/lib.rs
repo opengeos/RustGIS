@@ -9956,6 +9956,10 @@ pub fn render_drawing(map: &mut Map, view: &View) -> Result<vector::Drawing, Str
 /// Completes the recording, retaining a fatal source's identity through the pixel fallback.
 fn render_drawing_inner(map: &mut Map, view: &View, failed_source: &mut Option<u64>) -> Option<vector::Drawing> {
     let r = render_complete_recorded(map, view, failed_source)?;
+    rustgis_data::progress::check().ok()?;
+    if cancel::requested() {
+        return None;
+    }
     let mut pm = match r.recorded {
         Some(c) => c,
         None => {
@@ -10231,6 +10235,40 @@ mod tests {
             glyphs: Vec::new(),
             background: None,
         }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn output_bands_cancelled_vector_export_returns_no_drawing() {
+        use std::sync::{
+            Arc,
+            atomic::{AtomicU64, Ordering},
+        };
+        struct AfterBand(AtomicU64);
+        impl rustgis_data::progress::Probe for AfterBand {
+            fn cancelled(&self) -> bool {
+                self.0.load(Ordering::Relaxed) >= 128
+            }
+            fn begin(&self, _: u64) {
+                self.0.store(0, Ordering::Relaxed);
+            }
+            fn advance(&self, n: u64) {
+                self.0.fetch_add(n, Ordering::Relaxed);
+            }
+        }
+        let r = crate::testing::grid(rustgis_data::raster::Crs::WebMercator, (-150.0, 150.0), 10.0, (30, 30), |_, _| 50.0).unwrap();
+        let mut layer = rustgis_map::RasterLayer::from_path(r, "unused.tif");
+        layer.in_place = true;
+        let mut map = Map::new("Map");
+        map.basemap = rustgis_map::Basemap::Blank;
+        map.add_raster("raster", layer);
+        let view = View { width: 300.0, height: 300.0, pixels_per_point: 1.0, camera: Camera::new(Coord::new(0.0, 0.0), 1.0), sky: false };
+        // The same real vector-export entry point succeeds before cancellation is installed.
+        assert!(render_drawing(&mut map, &view).is_ok());
+        let probe = Arc::new(AfterBand(AtomicU64::new(0)));
+        let _installed = rustgis_data::progress::install(Some(probe.clone()));
+        assert!(render_drawing(&mut map, &view).is_err());
+        assert_eq!(probe.0.load(Ordering::Relaxed), 128);
     }
 
     /// Labels of two map layers that overlap (a class that shows all, a pinned label) are
