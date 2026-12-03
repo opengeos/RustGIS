@@ -3757,7 +3757,7 @@ impl RustGisApp {
         #[cfg(not(target_arch = "wasm32"))]
         self.session.statistics_need_read_ahead(self.reads_off_frame);
         #[cfg(not(target_arch = "wasm32"))]
-        if id == "identify" && self.reads_off_frame && params.get("defer").and_then(Value::as_bool) != Some(true) {
+        if id == "identify" && self.reads_off_frame && params.get("defer").and_then(rustgis_engine::cmd::bool_value) != Some(true) {
             return readjob::run(self, "identify", params);
         }
         #[cfg(not(target_arch = "wasm32"))]
@@ -4964,13 +4964,12 @@ impl RustGisApp {
                 // The engine checks the coordinates; the popup reuses them.
                 let (lon, lat) = (p.get("lon").cloned().unwrap_or(Value::Null), p.get("lat").cloned().unwrap_or(Value::Null));
                 let params = json!({"lon": lon, "lat": lat, "tolerancePx": 5});
-                let mut deferred = params.clone();
-                deferred["defer"] = json!(true);
-                let v = self.session.run("identify", &deferred)?;
+                let ahead = rustgis_engine::cmd::reads::read_ahead(&mut self.session, "identify", &params)?;
+                let v = ahead.identify_candidates().cloned().unwrap_or(Value::Null);
                 if let (false, Some(lon), Some(lat)) = (v.is_null(), lon.as_f64(), lat.as_f64()) {
                     let map = self.session.project.active_map;
                     self.map.popup = Some(mapview::Popup::new(v, rustgis_engine::geom::Coord::new(lon, lat), map, self.session.opened));
-                    mapview::start_pixel_read(self, &params);
+                    mapview::start_pixel_read(self, ahead);
                 } else {
                     self.map.popup = None;
                 }

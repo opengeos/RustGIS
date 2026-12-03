@@ -185,7 +185,7 @@ impl Drop for Popup {
     }
 }
 
-pub(crate) fn start_pixel_read(app: &mut RustGisApp, params: &Value) {
+pub(crate) fn start_pixel_read(app: &mut RustGisApp, ahead: rustgis_engine::cmd::reads::ReadAhead) {
     let Some(popup) = &mut app.map.popup else {
         return;
     };
@@ -194,13 +194,6 @@ pub(crate) fn start_pixel_read(app: &mut RustGisApp, params: &Value) {
     }
     let slot = crate::Slot::default();
     let out = slot.clone();
-    let ahead = match rustgis_engine::cmd::reads::read_ahead(&mut app.session, "identify", params) {
-        Ok(ahead) => ahead,
-        Err(error) => {
-            fail_pixels(&mut popup.info, &error);
-            return;
-        }
-    };
     #[cfg(not(target_arch = "wasm32"))]
     {
         let control = popup.pixel_control.clone();
@@ -701,9 +694,9 @@ impl MapView {
     }
 
     /// Whether an exact frame is being composed off the UI thread, or the frame shown waits for
-    /// tile pictures still to be drawn.
+    /// tile pictures or full-resolution popup values still to arrive.
     pub fn drawing(&self) -> bool {
-        self.tilt_settle.busy() || self.motion_frame.busy() || self.filling
+        self.tilt_settle.busy() || self.motion_frame.busy() || self.filling || self.popup.as_ref().is_some_and(|p| p.pixel_read.is_some())
     }
 
     /// egui's wgpu render state from the host (`frame.wgpu_render_state()`), for the GPU map
@@ -3713,9 +3706,8 @@ fn interact(app: &mut RustGisApp, ui: &mut Ui, resp: &egui::Response, rect: Rect
             }
             Tool::Explore => {
                 let params = json!({"lon": c.x, "lat": c.y, "tolerancePx": 5});
-                let mut deferred = params.clone();
-                deferred["defer"] = json!(true);
-                let r = app.session.run("identify", &deferred);
+                let ahead = rustgis_engine::cmd::reads::read_ahead(&mut app.session, "identify", &params);
+                let r = ahead.as_ref().map(|a| a.identify_candidates().cloned().unwrap_or(Value::Null));
                 app.map.popup = match r {
                     Ok(v) if !v.is_null() => {
                         select_first_found(app, &v);
@@ -3726,7 +3718,9 @@ fn interact(app: &mut RustGisApp, ui: &mut Ui, resp: &egui::Response, rect: Rect
                         None
                     }
                 };
-                start_pixel_read(app, &params);
+                if let Ok(ahead) = ahead {
+                    start_pixel_read(app, ahead);
+                }
             }
             Tool::Select => {
                 let mode = ui.input(|i| {
@@ -6024,7 +6018,6 @@ fn clear_selection_quietly(app: &mut RustGisApp) {
 mod tests {
     use super::*;
 
-    #[cfg(not(target_arch = "wasm32"))]
     fn pixel_app() -> RustGisApp {
         use rustgis_engine::data::raster::{ColorHint, Crs, GeoTransform, Raster};
         let mut app = RustGisApp::new(rustgis_engine::Session::new(rustgis_engine::Project::default()));
@@ -6050,6 +6043,9 @@ mod tests {
     #[test]
     fn full_resolution_pixel_completion_keeps_later_wms_answers() {
         let mut app = pixel_app();
+        app.session
+            .run("map.addTiles", &json!({"url":"https://pixel-completion.example/{z}/{x}/{y}.png","name":"remote","overlay":true}))
+            .unwrap();
         let params = json!({"lon":10.5,"lat":45.5});
         let pending = app.session.run("identify", &json!({"lon":10.5,"lat":45.5,"defer":true})).unwrap();
         assert_eq!(pending["pixelState"], "pending");
@@ -6064,8 +6060,23 @@ mod tests {
         *slot.lock().unwrap() = Some(answer);
         popup.pixel_read = Some(slot);
         app.map.popup = Some(popup);
-        follow_pixels(&mut app, &egui::Context::default());
-        let info = &app.map.popup.as_ref().unwrap().info;
+        assert!(app.map.drawing(), "a ready pixel answer still needs to land before a screenshot");
+        let mut fonts = false;
+        let mut h = egui_kittest::Harness::builder().with_size(vec2(1000., 700.)).build_ui_state(
+            move |ui, app: &mut RustGisApp| {
+                if !fonts {
+                    crate::theme::install_fonts(ui.ctx(), &[], None);
+                    fonts = true;
+                    return;
+                }
+                let rect = ui.max_rect();
+                super::popup(app, ui, rect);
+            },
+            app,
+        );
+        h.run_steps(2);
+        assert!(!h.state().map.drawing(), "the popup frame lands its pixel answer before settling");
+        let info = &h.state().map.popup.as_ref().unwrap().info;
         assert_eq!(info["pixelState"], "failed");
         assert_eq!(info["results"][0]["pixelState"], "failed");
         assert_eq!(info["results"][1], remote);
@@ -6324,21 +6335,26 @@ mod tests {
             let origin = Origin::with_observed_reach(cache::split_download_limit(&url).0, ceiling).unwrap();
             done(Ok(cache::Fetched { bytes: CAPS.as_bytes().to_vec(), origin }));
         });
-        let mut s = rustgis_engine::Session::new(rustgis_engine::Project::default());
+        let mut s = pixel_app().session;
         let template = "https://identify-refused.example/wms?SERVICE=WMS&VERSION=1.3.0&REQUEST=GetMap&LAYERS=over&STYLES=&CRS=EPSG:3857&BBOX={bbox-epsg-3857}&WIDTH=256&HEIGHT=256&FORMAT=image%2Fpng";
         s.run("map.addTiles", &json!({"url": template, "name": "Over", "overlay": true})).unwrap();
         // Listed by a document read from the internet.
         cache::restrict_to_public(template);
-        s.run("map.goToXY", &json!({"lon": 8.6, "lat": 46.65, "scale": 10000})).unwrap();
+        s.run("map.goToXY", &json!({"lon": 10.5, "lat": 45.5, "scale": 10000})).unwrap();
         let caps = rustgis_engine::data::ogc::wms_layer_of(template).unwrap().0;
         let (map, opened) = (s.project.active_map, s.opened);
         let mut app = RustGisApp::new(s);
         let info = json!({"featureInfo": [{"tileLayer": "Over", "capabilities": caps, "public": true}]});
-        app.map.popup = Some(Popup::new(info, Coord::new(8.6, 46.65), map, opened));
+        app.map.popup = Some(Popup::new(info, Coord::new(10.5, 45.5), map, opened));
         let mark = app.session.notice_mark();
         follow_asks(&mut app, &egui::Context::default());
         let told: Vec<_> = app.session.notices_since(mark).iter().map(|n| n.text.clone()).collect();
         assert!(told.iter().any(|t| t.contains("http://192.168.7.5/info") && t.contains("local network")), "{told:?}");
+        let mark = app.session.notice_mark();
+        app.run("ui.identify", json!({"lon":10.5,"lat":45.5})).unwrap();
+        let refused = app.session.notices_since(mark).iter().filter(|n| n.text.contains("wasn't asked what is here")).count();
+        assert_eq!(refused, 1, "popup preparation must hit-test and report its WMS refusal only once");
+        assert!(app.map.drawing(), "the pixel read has not landed yet");
     }
 
     /// Layers sharing capabilities have them asked once, within the narrowest of their reaches: one

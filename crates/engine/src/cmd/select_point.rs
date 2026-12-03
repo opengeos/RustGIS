@@ -8,7 +8,7 @@ pub(super) fn key(p: &Value) -> String {
 }
 
 pub(super) struct Prepared {
-    info: Value,
+    pub(super) info: Value,
     sources: Vec<Source>,
 }
 struct Pick {
@@ -17,7 +17,7 @@ struct Pick {
     names: Vec<String>,
 }
 pub(super) struct Plan {
-    prepared: Prepared,
+    pub(super) prepared: Prepared,
     picks: Vec<Pick>,
     at: Coord,
 }
@@ -198,6 +198,43 @@ mod tests {
         Ok((s, id, file))
     }
     #[test]
+    fn identify_preserves_infinities_in_full_resolution_and_held_rasters() {
+        let (mut s, id, file) = fixture().unwrap();
+        let full = Raster::new(
+            "nonfinite",
+            2,
+            2,
+            vec![vec![f32::INFINITY, f32::NEG_INFINITY, f32::NAN, -999.]],
+            GeoTransform { origin_x: 10., origin_y: 46., pixel_width: 0.01, pixel_height: -0.01 },
+            Crs::LonLat,
+            Some(-999.),
+            ColorHint::Gray,
+            "Float32",
+        )
+        .unwrap();
+        // The COG writer masks infinities; this writer keeps the stored float samples.
+        std::fs::write(&file.0, rustgis_data::raster::geotiff::write_all(&full).unwrap()).unwrap();
+        for (lon, lat, text) in [(10.005, 45.995, "inf"), (10.015, 45.995, "-inf")] {
+            let mark = s.notice_mark();
+            let answer = s.run("identify", &json!({"lon":lon,"lat":lat})).unwrap();
+            assert_eq!(answer["pixelState"], "value");
+            assert_eq!(answer["attributes"]["Band 1"], text);
+            assert!(s.notices_since(mark).iter().all(|n| n.loss().is_none()));
+        }
+        for lon in [10.005, 10.015] {
+            let missing = s.run("identify", &json!({"lon":lon,"lat":45.985})).unwrap();
+            assert_eq!(missing["pixelState"], "no-data");
+        }
+        let raster = s.map_mut().layer_mut(id).unwrap().raster.as_mut().unwrap();
+        raster.in_place = false;
+        let held = std::sync::Arc::make_mut(raster.data.as_mut().unwrap());
+        held.bands[0].data[0] = f32::INFINITY;
+        held.bands[1].data[0] = f32::NEG_INFINITY;
+        let answer = s.run("identify", &json!({"lon":10.005,"lat":45.995})).unwrap();
+        assert_eq!(answer["attributes"]["Band 1"], "inf");
+        assert_eq!(answer["attributes"]["Band 2"], "-inf");
+    }
+    #[test]
     fn full_resolution_identify_ignores_the_overviews_values_and_holes() {
         let (mut s, id, _file) = fixture().unwrap();
         let depth = s.undo_depth();
@@ -288,6 +325,10 @@ mod tests {
             s.run("raster.spectral", &json!({"layer":id,"lon":10.005,"lat":45.995})).unwrap();
             let notices: Vec<_> = s.notices_since(mark).iter().filter(|n| n.text.contains("overview's values")).collect();
             assert_eq!(notices.len(), usize::from(in_place));
+            assert_eq!(
+                s.notices_since(mark).iter().filter(|n| n.loss() == Some(rustgis_data::loss::LossCode::ApproximatedOverview)).count(),
+                usize::from(in_place)
+            );
             if in_place {
                 assert!(notices[0].text.contains("image: 1 spectral point read"));
             }
@@ -304,6 +345,10 @@ mod tests {
             s.run("raster.spectral", &json!({"layer":id,"zone":"zone"})).unwrap();
             let notices: Vec<_> = s.notices_since(mark).iter().filter(|n| n.text.contains("overview's values")).collect();
             assert_eq!(notices.len(), usize::from(in_place));
+            assert_eq!(
+                s.notices_since(mark).iter().filter(|n| n.loss() == Some(rustgis_data::loss::LossCode::ApproximatedOverview)).count(),
+                usize::from(in_place)
+            );
             if in_place {
                 assert!(notices[0].text.contains("image: 1 spectral zone read"));
             }
@@ -313,6 +358,10 @@ mod tests {
             s.run("edit.addFeature", &json!({"layer":"points","geometry":{"type":"Point","coordinates":[10.005,45.995]}})).unwrap();
             let notices: Vec<_> = s.notices_since(mark).iter().filter(|n| n.text.contains("overview's values")).collect();
             assert_eq!(notices.len(), usize::from(in_place));
+            assert_eq!(
+                s.notices_since(mark).iter().filter(|n| n.loss() == Some(rustgis_data::loss::LossCode::ApproximatedOverview)).count(),
+                usize::from(in_place)
+            );
             if in_place {
                 assert!(notices[0].text.contains("image: surface elevation for 1 added features"));
             }

@@ -396,22 +396,23 @@ fn identify(s: &mut Session, p: &Value) -> CmdResult {
     prepared.land(s)
 }
 
-pub(crate) fn identify_ahead(s: &mut Session, p: &Value) -> Result<Option<super::reads::ReadWork>, String> {
+pub(crate) fn identify_ahead(s: &mut Session, p: &Value) -> Result<(Option<super::reads::ReadWork>, Option<Value>), String> {
     if super::b(p, "defer") == Some(true) {
-        return Ok(None);
+        return Ok((None, None));
     }
     let plan = point::prepare(s, p)?;
+    let info = Some(plan.prepared.info.clone());
     if !plan.needs_read() {
-        return Ok(None);
+        return Ok((None, info));
     }
     let key = point::key(p);
     #[cfg(not(target_arch = "wasm32"))]
     {
-        Ok(Some(super::reads::ahead("Read Full-resolution Pixels", key, move || plan.read())))
+        Ok((Some(super::reads::ahead("Read Full-resolution Pixels", key, move || plan.read())), info))
     }
     #[cfg(target_arch = "wasm32")]
     {
-        Ok(Some(super::reads::ahead_async("Read Full-resolution Pixels", key, move |done| plan.read_async(done))))
+        Ok((Some(super::reads::ahead_async("Read Full-resolution Pixels", key, move |done| plan.read_async(done))), info))
     }
 }
 

@@ -1425,7 +1425,8 @@ fn spectral(s: &mut Session, p: &Value) -> CmdResult {
     let v = spectral_read(s, p, &r, zone)?;
     if s.map().layer(s.layer_id(p)?).is_some_and(|l| l.raster.as_ref().is_some_and(|r| r.reads_in_place())) {
         let kind = if zone.is_some() { "spectral zone" } else { "spectral point" };
-        s.notify_text(
+        s.notify_loss(
+            rustgis_data::loss::LossCode::ApproximatedOverview,
             crate::notice_text::NoticeText::format(
                 "{layer}: 1 {kind} read uses the overview's values, not full-resolution samples",
                 [
@@ -1433,7 +1434,6 @@ fn spectral(s: &mut Session, p: &Value) -> CmdResult {
                     ("kind", crate::notice_text::NoticeText::term(kind)),
                 ],
             ),
-            false,
         );
     }
     if let Some(what) = left_out {

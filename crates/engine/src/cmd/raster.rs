@@ -1929,7 +1929,16 @@ pub fn pixels_at(s: &Session, lon: f64, lat: f64, keep: impl Fn(&rustgis_map::La
         if l.raster.as_ref().is_some_and(|r| r.reads_in_place()) {
             return Some((i, json!({"layer": l.name, "layerId": l.id, "raster": true, "pixelState": "pending"})));
         }
-        let vals: Vec<Option<f32>> = (0..r.band_count()).map(|b| r.value(b, col, row)).collect();
+        let vals: Vec<Option<f32>> = r
+            .bands
+            .iter()
+            .map(|b| {
+                b.data
+                    .get(row as usize * r.width as usize + col as usize)
+                    .copied()
+                    .filter(|v| !v.is_nan() && r.nodata.is_none_or(|d| *v != d as f32))
+            })
+            .collect();
         if vals.iter().all(Option::is_none) {
             return None;
         }

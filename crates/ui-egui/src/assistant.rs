@@ -23,9 +23,9 @@ use crate::{RustGisApp, Slot};
 /// The desktop pane's pieces another interface draws the conversation with.
 pub use crate::assistantpane::{approval_details, error, reply};
 
-/// Where a response lands.
 type PointRead = (u64, Slot<Result<rustgis_engine::cmd::reads::Read, String>>, std::sync::Arc<rustgis_engine::analysis::control::Control>);
 
+/// Where a response lands.
 pub(crate) type Reply = Slot<Result<HttpResponse, rustgis_assistant::Error>>;
 /// A streamed reply's pieces, as they arrive.
 pub(crate) type Chunks = std::sync::Arc<std::sync::Mutex<Vec<u8>>>;

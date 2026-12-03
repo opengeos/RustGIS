@@ -78,6 +78,7 @@ pub struct ReadAhead {
     owner: Continuation,
     source: Option<rustgis_map::source::SourceLayer>,
     work: Option<ReadWork>,
+    identify: Option<Value>,
     capture_inputs: bool,
     /// A table write retains its admitted project and table identity across queue waits.
     table: Option<(u64, u32, u64)>,
@@ -97,6 +98,11 @@ impl ReadAhead {
             _ => None,
         }
     }
+    /// Identify candidates prepared by this admitted read, before pixel values arrive.
+    pub fn identify_candidates(&self) -> Option<&Value> {
+        self.identify.as_ref()
+    }
+
     /// Whether this command has a read to make before it lands; otherwise landing runs it inline.
     pub fn reads(&self) -> bool {
         self.work.is_some()
@@ -346,8 +352,13 @@ pub(crate) fn not_in_background(command: &str) -> String {
 pub(crate) fn prepare(s: &mut Session, op: Authorized<CommandOp>, owner: Continuation) -> Result<ReadAhead, String> {
     let CommandOp::Registered { spec, params } = op.op() else { return Err("not a registered read command".into()) };
     let name = in_background(spec.id).ok_or_else(|| not_in_background(spec.id))?;
+    let mut identify = None;
     let (work, source) = match spec.id {
-        "identify" => (super::select::identify_ahead(s, params)?, None),
+        "identify" => {
+            let (work, info) = super::select::identify_ahead(s, params)?;
+            identify = info;
+            (work, None)
+        }
         "service.layers" => {
             #[cfg(not(target_arch = "wasm32"))]
             let work = super::service::listing_ahead(s, params)?;
@@ -439,7 +450,20 @@ pub(crate) fn prepare(s: &mut Session, op: Authorized<CommandOp>, owner: Continu
     let rows = (work.is_some() && table.is_none() && spec.mutates && crate::edits_features(spec.id))
         .then(|| s.layer_id(params).ok().and_then(|id| s.map().layer(id)).map(|l| l.dataset.features.allocation_key()))
         .flatten();
-    Ok(ReadAhead { name, op, owner, source, work, table, preview: None, capture_inputs: s.log.on(), room: None, reservation: None, rows })
+    Ok(ReadAhead {
+        name,
+        op,
+        owner,
+        source,
+        work,
+        identify,
+        table,
+        preview: None,
+        capture_inputs: s.log.on(),
+        room: None,
+        reservation: None,
+        rows,
+    })
 }
 
 /// Consumes a completed read under its initiating owner, with ordinary command history and undo.

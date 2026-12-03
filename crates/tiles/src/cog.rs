@@ -1138,7 +1138,7 @@ pub fn read_point(info: Arc<Info>, file: String, lonlat: Coord, then: Box<dyn Fn
                             "the point has a sample outside f32 range or masked by rounding onto no-data; its value cannot be shown".into(),
                         );
                     }
-                    values.push((value.is_finite() && Some(value) != nodata).then_some(value));
+                    values.push((!value.is_nan() && Some(value) != nodata).then_some(value));
                     rounded.push(chunk.rounded_at(*band, index));
                 }
                 Ok(Some(Point { col, row, values, rounded }))
