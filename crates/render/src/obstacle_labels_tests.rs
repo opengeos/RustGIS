@@ -1530,3 +1530,19 @@ fn a_full_globe_frame_counts_a_line_cut_at_the_horizon() {
     OBSTACLE_LIMIT.with(|l| l.set(None));
     assert!(said.iter().any(|t| t.starts_with("roads: 2 points or lines")), "{said:?}");
 }
+
+/// A mask showing any of a wide stroke, a strip off its centre between its sides too, keeps the
+/// obstacle there; one showing nothing within its reach drops it.
+#[test]
+fn a_strip_of_a_wide_stroke_a_mask_shows_is_found() {
+    let shown = |rows: std::ops::Range<usize>| {
+        let mut mask = tiny_skia::Mask::new(100, 100).unwrap();
+        for row in rows {
+            mask.data_mut()[row * 100..(row + 1) * 100].fill(255);
+        }
+        mask_shows(&mask, 50.0, 50.0, 20.0, 1.0)
+    };
+    assert!(shown(59..61), "a strip below its centre");
+    assert!(shown(31..32), "a strip near its edge");
+    assert!(!shown(75..80), "past its reach");
+}

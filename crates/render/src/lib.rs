@@ -9811,15 +9811,19 @@ fn max_line_samples() -> usize {
 }
 
 /// Whether `mask`, of a frame's device pixels, shows anything of an obstacle at (`x`, `y`) points
-/// reaching `r`: at its centre or a side.
+/// reaching `r`: any pixel of the box round it. (A reach is at most [`MAX_OBSTACLE_REACH`] and
+/// samples lie that far apart, so a line costs about the pixels its stroke covers.)
 fn mask_shows(mask: &tiny_skia::Mask, x: f32, y: f32, r: f32, px_per_point: f64) -> bool {
-    [(0.0, 0.0), (-r, 0.0), (r, 0.0), (0.0, -r), (0.0, r)].into_iter().any(|(dx, dy)| {
-        let (x, y) = (f64::from(x + dx) * px_per_point, f64::from(y + dy) * px_per_point);
-        x >= 0.0
-            && y >= 0.0
-            && x < f64::from(mask.width())
-            && y < f64::from(mask.height())
-            && mask.data().get(y as usize * mask.width() as usize + x as usize).is_some_and(|v| *v > 0)
+    let r = r.min(MAX_OBSTACLE_REACH);
+    let (w, h) = (mask.width() as usize, mask.height() as usize);
+    // The pixels from `lo` to `hi` points, within the `n` there are; empty off the picture.
+    let span = |lo: f32, hi: f32, n: usize| {
+        let px = |v: f32| f64::from(v) * px_per_point;
+        (px(lo).floor().max(0.0) as usize).min(n)..(px(hi).floor() + 1.0).clamp(0.0, n as f64) as usize
+    };
+    let across = span(x - r, x + r, w);
+    span(y - r, y + r, h).any(|row| {
+        mask.data().get(row * w..(row + 1) * w).and_then(|line| line.get(across.clone())).is_some_and(|px| px.iter().any(|v| *v > 0))
     })
 }
 
