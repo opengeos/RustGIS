@@ -1057,9 +1057,10 @@ pub fn approval_details(ui: &mut Ui, app: &RustGisApp, approval: &Approval) {
     }
 }
 
-/// A reply of the assistant's, its Markdown laid out (headings, lists, quotes, code, tables as text).
+/// A reply of the assistant's, its Markdown laid out (headings, lists, quotes, code, tables).
 pub fn reply(ui: &mut Ui, text: &str, t: &Tokens) {
-    markdown(ui, text, t);
+    let id = ui.scope_id().with("assistant_reply");
+    markdown(ui, text, t, id);
 }
 
 /// An error of the assistant's: what went wrong, a way out where there is one, and its diagnostics.
@@ -1083,7 +1084,7 @@ fn entry(app: &RustGisApp, ui: &mut Ui, t: &Tokens, i: usize, e: &Entry) {
             ui.add_space(4.0);
         }
         Entry::Assistant(text) => {
-            markdown(ui, text, t);
+            markdown(ui, text, t, ui.scope_id().with(("assistant_md", i)));
             ui.add_space(4.0);
         }
         Entry::Tool { name, summary, result, error } => {
@@ -1162,7 +1163,8 @@ fn transcript(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens, ctx: &egui::Context
     if app.assistant.waiting() {
         // The reply so far, as it streams in.
         if let Some(text) = app.assistant.preview() {
-            markdown(ui, text, t);
+            // The place the reply takes once it is in, so its tables keep their scroll as it streams.
+            markdown(ui, text, t, ui.scope_id().with(("assistant_md", app.assistant.messages().len())));
             ui.spinner();
             return;
         }
@@ -1178,24 +1180,27 @@ fn transcript(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens, ctx: &egui::Context
 // **bold**, *italic*, `code`, links (shown as text) and common TeX symbols such as `$\rightarrow$`.
 // Model output is text, never markup to run.
 
-fn markdown(ui: &mut Ui, text: &str, t: &Tokens) {
+/// `id` stays the same while a reply streams in, so the scroll of its tables does too.
+fn markdown(ui: &mut Ui, text: &str, t: &Tokens, id: egui::Id) {
     let mut code: Option<Vec<&str>> = None;
     // A table's rows are gathered and drawn together, so its columns line up.
-    let mut rows: Vec<Vec<&str>> = Vec::new();
+    let mut rows: Vec<Vec<String>> = Vec::new();
     let mut header = false;
-    // Each table's place in the reply, so two alike keep scroll positions of their own.
+    // Each table's place in the reply, so two keep scroll positions of their own.
     let mut tables = 0;
     for line in text.lines() {
         if code.is_none() && line.trim_start().starts_with('|') {
-            match table_cells(line.trim()) {
-                Some(cells) => rows.push(cells),
-                // The divider under the first row makes that row the header.
-                None => header |= rows.len() == 1,
+            // The divider under the first row makes that row the header; a row of dashes later
+            // (`| - |`) is data.
+            if rows.len() == 1 && !header && is_divider(line.trim()) {
+                header = true;
+            } else {
+                rows.push(table_cells(line.trim()));
             }
             continue;
         }
         if !rows.is_empty() {
-            table(ui, &std::mem::take(&mut rows), header, tables, t);
+            table(ui, &std::mem::take(&mut rows), header, id.with(("table", tables)), t);
             header = false;
             tables += 1;
         }
@@ -1235,7 +1240,7 @@ fn markdown(ui: &mut Ui, text: &str, t: &Tokens) {
         }
     }
     if !rows.is_empty() {
-        table(ui, &rows, header, tables, t);
+        table(ui, &rows, header, id.with(("table", tables)), t);
     }
     if let Some(lines) = code {
         code_block(ui, &lines.join("\n"), t);
@@ -1249,19 +1254,41 @@ fn is_rule(s: &str) -> bool {
     matches!(first, Some('-' | '*' | '_')) && marks.clone().count() >= 2 && marks.all(|c| Some(c) == first)
 }
 
-/// A table row's cells, or None for the divider row (`|---|:-:|`).
-fn table_cells(s: &str) -> Option<Vec<&str>> {
-    if s.contains('-') && s.chars().all(|c| matches!(c, '|' | '-' | ':' | ' ')) {
-        return None;
+/// A table row's cells. One `|` at each end is the row's edge, so `||x|` is an empty cell and `x`;
+/// a `\|` is a `|` in its cell.
+fn table_cells(s: &str) -> Vec<String> {
+    let s = s.trim();
+    let s = s.strip_prefix('|').unwrap_or(s);
+    let s = if s.ends_with("\\|") { s } else { s.strip_suffix('|').unwrap_or(s) };
+    let mut cells = vec![String::new()];
+    let mut chars = s.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '|' {
+            cells.push(String::new());
+            continue;
+        }
+        let c = if c == '\\' && chars.peek() == Some(&'|') { chars.next().unwrap_or(c) } else { c };
+        if let Some(cell) = cells.last_mut() {
+            cell.push(c);
+        }
     }
-    Some(s.trim().trim_matches('|').split('|').map(str::trim).collect())
+    cells.iter().map(|c| c.trim().to_string()).collect()
+}
+
+/// The divider row under a table's header: each cell dashes, a `:` at either end allowed (`|---|:-:|`).
+fn is_divider(s: &str) -> bool {
+    table_cells(s).iter().all(|cell| {
+        let dashes = cell.strip_prefix(':').unwrap_or(cell);
+        let dashes = dashes.strip_suffix(':').unwrap_or(dashes);
+        !dashes.is_empty() && dashes.chars().all(|c| c == '-')
+    })
 }
 
 /// A cell's room beside its text, each side.
 const CELL_PAD: f32 = 6.0;
 
 /// A table in columns, its lines drawn; a cell's text wraps when the table is wider than the pane.
-fn table(ui: &mut Ui, rows: &[Vec<&str>], header: bool, index: usize, t: &Tokens) {
+fn table(ui: &mut Ui, rows: &[Vec<String>], header: bool, id: egui::Id, t: &Tokens) {
     let cols = rows.iter().map(Vec::len).max().unwrap_or(0);
     if cols == 0 {
         return;
@@ -1269,11 +1296,12 @@ fn table(ui: &mut Ui, rows: &[Vec<&str>], header: bool, index: usize, t: &Tokens
     // Each column's width with its text on one line.
     let natural: Vec<f32> = (0..cols)
         .map(|c| {
-            let widest = rows.iter().enumerate().filter_map(|(r, row)| row.get(c).map(|text| (r, *text))).fold(0.0, |w: f32, (r, text)| {
-                let mut job = inline(ui, text, t, 13.0, header && r == 0);
-                job.wrap.max_width = f32::INFINITY;
-                w.max(ui.fonts_mut(|f| f.layout_job(job)).size().x)
-            });
+            let widest =
+                rows.iter().enumerate().filter_map(|(r, row)| row.get(c).map(|text| (r, text.as_str()))).fold(0.0, |w: f32, (r, text)| {
+                    let mut job = inline(ui, text, t, 13.0, header && r == 0);
+                    job.wrap.max_width = f32::INFINITY;
+                    w.max(ui.fonts_mut(|f| f.layout_job(job)).size().x)
+                });
             widest + 2.0 * CELL_PAD
         })
         .collect();
@@ -1284,13 +1312,13 @@ fn table(ui: &mut Ui, rows: &[Vec<&str>], header: bool, index: usize, t: &Tokens
     // pane) and scroll sideways, rather than wrap a few characters a line or widen the pane.
     if widths.iter().sum::<f32>() > room {
         let widths: Vec<f32> = natural.iter().map(|w| w.min(room)).collect();
-        egui::ScrollArea::horizontal().id_salt(("assistant_table", index, rows)).show(ui, |ui| table_grid(ui, rows, header, &widths, t));
+        egui::ScrollArea::horizontal().id_salt(id).show(ui, |ui| table_grid(ui, rows, header, &widths, t));
     } else {
         table_grid(ui, rows, header, &widths, t);
     }
 }
 
-fn table_grid(ui: &mut Ui, rows: &[Vec<&str>], header: bool, widths: &[f32], t: &Tokens) {
+fn table_grid(ui: &mut Ui, rows: &[Vec<String>], header: bool, widths: &[f32], t: &Tokens) {
     let cols = widths.len();
     let line = egui::Stroke::new(1.0, t.border);
     egui::Frame::NONE.stroke(line).show(ui, |ui| {
@@ -1300,10 +1328,10 @@ fn table_grid(ui: &mut Ui, rows: &[Vec<&str>], header: bool, widths: &[f32], t: 
             let rect = ui
                 .horizontal_top(|ui| {
                     for (c, w) in widths.iter().enumerate() {
-                        let text = row.get(c).copied().unwrap_or("");
+                        let text = row.get(c).map_or("", String::as_str);
                         let fill = if head { t.input } else { egui::Color32::TRANSPARENT };
                         egui::Frame::NONE.fill(fill).inner_margin(egui::Margin::symmetric(CELL_PAD as i8, 3)).show(ui, |ui| {
-                            ui.set_width(w - 2.0 * CELL_PAD);
+                            ui.set_width((w - 2.0 * CELL_PAD).max(0.0));
                             ui.label(inline(ui, text, t, 13.0, head));
                         });
                     }
@@ -1354,7 +1382,7 @@ fn tex_symbols(s: &str) -> Option<String> {
     let mut rest = s;
     while let Some(c) = rest.chars().next() {
         if c == '\\' {
-            let name: String = rest[1..].chars().take_while(char::is_ascii_alphabetic).collect();
+            let name: String = rest.get(1..).unwrap_or("").chars().take_while(char::is_ascii_alphabetic).collect();
             let symbol = match name.as_str() {
                 "rightarrow" | "to" => "→",
                 "leftarrow" | "gets" => "←",
@@ -1378,10 +1406,10 @@ fn tex_symbols(s: &str) -> Option<String> {
             };
             out.push_str(symbol);
             any = true;
-            rest = &rest[1 + name.len()..];
+            rest = rest.get(1 + name.len()..).unwrap_or("");
         } else {
             out.push(c);
-            rest = &rest[c.len_utf8()..];
+            rest = rest.get(c.len_utf8()..).unwrap_or("");
         }
     }
     any.then(|| out.trim().to_string())
@@ -1431,41 +1459,40 @@ fn inline(ui: &Ui, text: &str, t: &Tokens, size: f32, heading: bool) -> egui::te
     };
     let (mut bold, mut italic) = (false, false);
     let mut buf = String::new();
-    let flush = |job: &mut LayoutJob, buf: &mut String, bold: bool, italic: bool| {
+    // The line's pieces, each with its format; the colour squares go in once all are known.
+    let mut runs: Vec<(String, TextFormat)> = Vec::new();
+    let flush = |runs: &mut Vec<(String, TextFormat)>, buf: &mut String, bold: bool, italic: bool| {
         if !buf.is_empty() {
-            append_with_swatches(job, buf, base(bold, italic, false));
-            buf.clear();
+            runs.push((std::mem::take(buf), base(bold, italic, false)));
         }
     };
     let mut rest = text;
     while let Some(c) = rest.chars().next() {
         if let Some(r) = rest.strip_prefix("**").or_else(|| rest.strip_prefix("__")) {
-            flush(&mut job, &mut buf, bold, italic);
+            flush(&mut runs, &mut buf, bold, italic);
             bold = !bold;
             rest = r;
         } else if c == '`'
             && let Some(end) = rest.get(1..).and_then(|r| r.find('`'))
         {
-            let mut code = rest.get(1..1 + end).unwrap_or("").to_string();
-            // A reply's own `■` before a colour in code (`■ `#D9CD86``) is that colour's square.
-            if find_color(&code).is_some_and(|(at, ..)| at == 0)
-                && let Some(head) = buf.trim_end().strip_suffix('■')
-            {
-                code.insert_str(0, buf.get(head.len()..).unwrap_or(""));
-                buf.truncate(head.len());
-            }
-            flush(&mut job, &mut buf, bold, italic);
-            append_with_swatches(&mut job, &code, base(bold, italic, true));
+            flush(&mut runs, &mut buf, bold, italic);
+            runs.push((rest.get(1..1 + end).unwrap_or("").to_string(), base(bold, italic, true)));
             rest = rest.get(end + 2..).unwrap_or("");
         } else if c == '$'
             && let Some(end) = rest.get(1..).and_then(|r| r.find('$'))
-            && let Some(symbols) = rest.get(1..1 + end).and_then(tex_symbols)
+            && let Some(tex) = rest.get(1..1 + end)
+            // As in Pandoc: no space just inside either `$`, no digit just after the closing one,
+            // so `$5 \times 3 and $10` is money, not TeX.
+            && !tex.starts_with(char::is_whitespace)
+            && !tex.ends_with(char::is_whitespace)
+            && !rest.get(end + 2..).is_some_and(|r| r.starts_with(|c: char| c.is_ascii_digit()))
+            && let Some(symbols) = tex_symbols(tex)
         {
             buf.push_str(&symbols);
             rest = rest.get(end + 2..).unwrap_or("");
         } else if c == '*' && (italic || rest.get(1..).is_some_and(|r| !r.starts_with(' '))) {
             // An opening `*` comes before a word; a closing one may come before a space (`*x* |`).
-            flush(&mut job, &mut buf, bold, italic);
+            flush(&mut runs, &mut buf, bold, italic);
             italic = !italic;
             rest = rest.get(1..).unwrap_or("");
         } else if c == '['
@@ -1479,42 +1506,61 @@ fn inline(ui: &Ui, text: &str, t: &Tokens, size: f32, heading: bool) -> egui::te
             rest = rest.get(c.len_utf8()..).unwrap_or("");
         }
     }
-    flush(&mut job, &mut buf, bold, italic);
+    flush(&mut runs, &mut buf, bold, italic);
+    append_with_swatches(&mut job, runs);
     job
 }
 
-/// Appends `text` with a square of each `#RRGGBB` or `#RRGGBBAA` colour in it, before the colour.
-/// A `■` the text already has there takes the colour, rather than a second square being added.
-fn append_with_swatches(job: &mut egui::text::LayoutJob, text: &str, format: egui::text::TextFormat) {
-    // One square's size in prose and in code: the monospace face's, as in code.
-    let size = if format.font_id.family == egui::FontFamily::Monospace { format.font_id.size } else { format.font_id.size - 1.0 };
-    let swatch = |color| egui::text::TextFormat {
-        color,
-        font_id: egui::FontId::monospace(size),
-        background: egui::Color32::TRANSPARENT,
-        ..format.clone()
-    };
-    let mut push = |text: &str, format: egui::text::TextFormat| {
-        if !text.is_empty() {
-            job.append(text, 0.0, format);
+/// Appends `runs` with a square of each `#RRGGBB` or `#RRGGBBAA` colour in them, before the colour.
+/// A `■` already just before it (spaces between, in any run: `■ **#D9CD86**`) takes the colour,
+/// rather than a second square being added.
+fn append_with_swatches(job: &mut egui::text::LayoutJob, runs: Vec<(String, egui::text::TextFormat)>) {
+    let mut out: Vec<(String, egui::text::TextFormat)> = Vec::new();
+    for (text, format) in runs {
+        let mut rest = text.as_str();
+        while let Some((at, color, len)) = find_color(rest) {
+            out.push((rest.get(..at).unwrap_or("").to_string(), format.clone()));
+            if !recolor_square(&mut out, color) {
+                out.push(("■ ".to_string(), swatch(&format, color)));
+            }
+            out.push((rest.get(at..at + len).unwrap_or("").to_string(), format.clone()));
+            rest = rest.get(at + len..).unwrap_or("");
         }
-    };
-    let mut rest = text;
-    while let Some((at, color, len)) = find_color(rest) {
-        let before = rest.get(..at).unwrap_or("");
-        let lead = before.trim_end();
-        if let Some(head) = lead.strip_suffix('■') {
-            push(head, format.clone());
-            push("■", swatch(color));
-            push(before.get(lead.len()..).unwrap_or(""), format.clone());
-        } else {
-            push(before, format.clone());
-            push("■ ", swatch(color));
-        }
-        push(rest.get(at..at + len).unwrap_or(""), format.clone());
-        rest = rest.get(at + len..).unwrap_or("");
+        out.push((rest.to_string(), format));
     }
-    push(rest, format);
+    for (text, format) in out {
+        if !text.is_empty() {
+            job.append(&text, 0.0, format);
+        }
+    }
+}
+
+/// Gives `color` to a `■` at the end of `out` (only spaces after it), and says whether there was one.
+fn recolor_square(out: &mut Vec<(String, egui::text::TextFormat)>, color: egui::Color32) -> bool {
+    for i in (0..out.len()).rev() {
+        let (text, format) = &out[i];
+        let lead = text.trim_end();
+        if lead.is_empty() {
+            continue;
+        }
+        let Some(head) = lead.strip_suffix('■') else {
+            return false;
+        };
+        let pieces = [
+            (head.to_string(), format.clone()),
+            ("■".to_string(), swatch(format, color)),
+            (text.get(lead.len()..).unwrap_or("").to_string(), format.clone()),
+        ];
+        out.splice(i..=i, pieces);
+        return true;
+    }
+    false
+}
+
+/// A colour's square beside text in `format`: the size of the monospace face, in prose as in code.
+fn swatch(format: &egui::text::TextFormat, color: egui::Color32) -> egui::text::TextFormat {
+    let size = if format.font_id.family == egui::FontFamily::Monospace { format.font_id.size } else { format.font_id.size - 1.0 };
+    egui::text::TextFormat { color, font_id: egui::FontId::monospace(size), background: egui::Color32::TRANSPARENT, ..format.clone() }
 }
 
 /// The first `#RRGGBB` or `#RRGGBBAA` in `s` that stands alone, with no ASCII letter or digit either
@@ -3623,12 +3669,38 @@ pub(crate) mod tests {
         }
     }
 
-    /// A reply's `■` before a colour in code is that colour's square, not one of two.
+    /// A reply's `■` before a colour in code, bold or italic is that colour's square, not one of two.
     #[test]
     fn a_square_before_a_coloured_code_span_is_not_doubled() {
         use egui_kittest::kittest::Queryable;
-        let h = chat(vec![Entry::Assistant("圖例：■ `#4A90D9` 藍、`#E07B39` 橘".into())], "m");
-        assert!(h.query_by_label_contains("圖例：■ #4A90D9 藍、■ #E07B39 橘").is_some(), "one square each");
+        let h = chat(vec![Entry::Assistant("圖例：■ `#4A90D9` 藍、`#E07B39` 橘、■ **#D9CD86** 米、■ *#00FF00* 綠".into())], "m");
+        assert!(h.query_by_label_contains("圖例：■ #4A90D9 藍、■ #E07B39 橘、■ #D9CD86 米、■ #00FF00 綠").is_some(), "one square each");
+    }
+
+    /// Dollars that are money stay as written; a `$…$` with a symbol in it is the symbol.
+    #[test]
+    fn money_stays_as_written_beside_tex() {
+        use egui_kittest::kittest::Queryable;
+        let h = chat(vec![Entry::Assistant("價格 $5 \\times 3 and $10，箭頭 $\\to$ 下一步".into())], "m");
+        assert!(h.query_by_label_contains("價格 $5 \\times 3 and $10，箭頭 → 下一步").is_some(), "money kept, TeX read");
+    }
+
+    /// A row of dashes after the divider is data, `||x|` is an empty first cell and `\|` a `|` in
+    /// its cell: each cell stays in its column.
+    #[test]
+    fn dash_rows_empty_cells_and_escaped_bars_stay_in_their_columns() {
+        use egui_kittest::kittest::Queryable;
+        let reply = "| 名稱 | 數量 |\n|---|---|\n| - | - |\n|| 乙 |\n| 甲 \\| 丙 | 3 |";
+        let h = chat(vec![Entry::Assistant(reply.into())], "m");
+        let left = |label: &str| h.get_by_label(label).rect().left();
+        let (first, second) = (left("名稱"), left("數量"));
+        let mut dashes: Vec<f32> = h.query_all_by_label("-").map(|n| n.rect().left()).collect();
+        dashes.sort_by(f32::total_cmp);
+        assert_eq!(dashes.len(), 2, "the row of dashes is shown");
+        assert!((dashes[0] - first).abs() < 0.5 && (dashes[1] - second).abs() < 0.5, "dashes at {dashes:?}");
+        assert!((left("乙") - second).abs() < 0.5, "乙 in the second column");
+        assert!((left("甲 | 丙") - first).abs() < 0.5, "an escaped bar stays in its cell");
+        assert!((left("3") - second).abs() < 0.5, "3 in the second column");
     }
 
     /// `|` lines in a code block stay in the block, not a table.
@@ -3642,9 +3714,9 @@ pub(crate) mod tests {
     /// A colour's square takes the colour: the reply's own `■` before it, or one added.
     #[test]
     fn colours_get_a_square_of_their_colour() {
-        let squares = |text: &str| {
+        let squares = |runs: &[&str]| {
             let mut job = egui::text::LayoutJob::default();
-            append_with_swatches(&mut job, text, egui::text::TextFormat::default());
+            append_with_swatches(&mut job, runs.iter().map(|r| (r.to_string(), egui::text::TextFormat::default())).collect());
             let colored = job
                 .sections
                 .iter()
@@ -3654,9 +3726,14 @@ pub(crate) mod tests {
             (job.text, colored)
         };
         let beige = egui::Color32::from_rgb(0xD9, 0xCD, 0x86);
-        assert_eq!(squares("■ #D9CD86 (米黃)"), ("■ #D9CD86 (米黃)".into(), vec![("■".into(), beige)]));
-        assert_eq!(squares("米黃 #D9CD86"), ("米黃 ■ #D9CD86".into(), vec![("■ ".into(), beige)]));
-        assert_eq!(squares("issue #3671"), ("issue #3671".into(), vec![]));
+        assert_eq!(squares(&["■ #D9CD86 (米黃)"]), ("■ #D9CD86 (米黃)".into(), vec![("■".into(), beige)]));
+        assert_eq!(squares(&["米黃 #D9CD86"]), ("米黃 ■ #D9CD86".into(), vec![("■ ".into(), beige)]));
+        assert_eq!(squares(&["issue #3671"]), ("issue #3671".into(), vec![]));
+        // The `■` in one run, the colour in the next (`■ **#D9CD86**`).
+        assert_eq!(squares(&["■ ", "", "#D9CD86"]), ("■ #D9CD86".into(), vec![("■".into(), beige)]));
+        // A colour after another's square gets one of its own.
+        let red = egui::Color32::from_rgb(0xFF, 0, 0);
+        assert_eq!(squares(&["■ #D9CD86", " #FF0000"]), ("■ #D9CD86 ■ #FF0000".into(), vec![("■".into(), beige), ("■ ".into(), red)]));
     }
 
     #[test]
@@ -3667,10 +3744,19 @@ pub(crate) mod tests {
         for not_rule in ["--", "-*-", "- item", "**bold**", "--- x"] {
             assert!(!is_rule(not_rule), "{not_rule}");
         }
-        assert_eq!(table_cells("| a | **b** |"), Some(vec!["a", "**b**"]));
-        assert_eq!(table_cells("|---|:-:|"), None);
-        // A row of empty cells is a row, not the divider.
-        assert_eq!(table_cells("| |"), Some(vec![""]));
+        assert_eq!(table_cells("| a | **b** |"), vec!["a", "**b**"]);
+        // One bar at each end is the edge: an empty first cell is kept; `\|` is a bar in its cell.
+        assert_eq!(table_cells("||x|"), vec!["", "x"]);
+        assert_eq!(table_cells("| a \\| b | c |"), vec!["a | b", "c"]);
+        assert_eq!(table_cells("| a \\|"), vec!["a |"]);
+        assert_eq!(table_cells("| |"), vec![""]);
+        for divider in ["|---|:-:|", "| - |", "|:--|--:|"] {
+            assert!(is_divider(divider), "{divider}");
+        }
+        // A row of empty cells, or of words, is a row, not the divider.
+        for row in ["| |", "| a |", "| : |", "| - | x |"] {
+            assert!(!is_divider(row), "{row}");
+        }
         // A table that fits keeps its widths; a wide one shares the room, narrow columns kept whole.
         assert_eq!(share_widths(&[50.0, 80.0], 200.0), vec![50.0, 80.0]);
         assert_eq!(share_widths(&[50.0, 400.0, 300.0], 350.0), vec![50.0, 150.0, 150.0]);
