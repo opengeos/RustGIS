@@ -549,6 +549,19 @@ impl Session {
         .map_err(String::from)
     }
 }
+/// Agent images render the current view. Like Export Map, they can reopen sources for
+/// streamed layers and in-place rasters; the renderer does not bind all their file inputs.
+fn image_reach(map: &rustgis_map::Map) -> Effects {
+    let reach = crate::cmd::tiles::render_reach(map);
+    if map.layers.iter().any(|layer| {
+        layer.is_streamed() || layer.raster.as_ref().is_some_and(|raster| raster.reads_in_place() || raster.time_zarr.is_some())
+    }) {
+        reach.with(Effect::Files)
+    } else {
+        reach
+    }
+}
+
 impl<'a> Builder<'a> {
     /// Borrows live project data with only previously planned scalar map transitions applied.
     fn context(&self) -> crate::cmd::InputContext<'a> {
@@ -605,11 +618,11 @@ impl<'a> Builder<'a> {
                             .maps
                             .iter()
                             .filter_map(|id| context.project.maps.iter().find(|m| m.instance_id() == *id))
-                            .fold(*effects, |reach, map| reach.union(crate::cmd::tiles::render_reach(map))),
+                            .fold(*effects, |reach, map| reach.union(image_reach(map))),
                         // An unknown layout reaches nothing: a strict plan refuses it with the
                         // inputs below, and view_map itself otherwise.
                         Some(Err(_)) => *effects,
-                        None => effects.union(crate::cmd::tiles::render_reach(context.map())),
+                        None => effects.union(image_reach(context.map())),
                     }
                 } else {
                     *effects
@@ -900,7 +913,17 @@ impl<'a> Builder<'a> {
                     crate::cmd::layout::view_inputs(&self.context(), params)
                         .unwrap_or_else(|| Ok(crate::cmd::tiles::render_inputs(self.context().map()))),
                 ),
-                Op::Adapter("snapshot") => Some(Ok(crate::cmd::tiles::render_inputs(self.context().map()))),
+                Op::Adapter("snapshot") => {
+                    let map = self.context().map();
+                    let mut inputs = crate::cmd::tiles::render_inputs(map);
+                    if let Some(path) = super::snapshot_save_path(params) {
+                        inputs.review_places.push(crate::sources::redact(path));
+                        if !image_reach(map).contains(Effect::Files) {
+                            inputs.file_places = Some(vec![path.into()]);
+                        }
+                    }
+                    Some(Ok(inputs))
+                }
                 _ => None,
             };
             let owner_selected = selected.is_some();

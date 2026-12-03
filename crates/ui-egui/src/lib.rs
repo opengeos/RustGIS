@@ -4914,12 +4914,8 @@ impl RustGisApp {
                     if let Err(e) = relay.publish_endpoint() {
                         log::warn!("MCP relay: could not publish its endpoint file: {e}");
                     }
-                    // With agents turned on in the assistant settings, they may use files and the
-                    // network without asking (--yes); otherwise what each asks for decides.
-                    relay.set_allow_access(connectui::enabled(self));
-                    // What agents do to the user's project is kept, for review.
+                    relay.set_connected_access(connectui::relay_access(self));
                     relay.set_audit_dir(rustgis_assistant::audit::dir());
-                    relay.set_full_access(connectui::full_access(self));
                     // The relay only queues; the frame runs the messages, so a queued message
                     // asks for the frame that will run it. Before the first frame there is no
                     // context yet; `logic` gives the relay its wake once one exists.
@@ -8028,7 +8024,10 @@ impl RustGisApp {
         chrome::about(self, &ctx);
         problemreport::show(self, &ctx);
         #[cfg(not(target_arch = "wasm32"))]
-        agentthreads::windows(self, &ctx);
+        {
+            agentthreads::windows(self, &ctx);
+            connectui::approval_window(self, &ctx);
+        }
         // The keys that follow a click of this frame, now that the panes have taken it and the
         // dialogs it opened are up. Before the notices, which a key that can't run adds to.
         chrome::late_keys(self, &ctx);

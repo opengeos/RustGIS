@@ -16,6 +16,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use rustgis_engine::Session;
+use rustgis_engine::policy::{AgentAccess, AssistantAccess, Call, Pending, Review, Scope};
 use serde_json::{Value, json};
 
 use crate::mcp::Server;
@@ -53,6 +54,8 @@ struct Inner {
     allow_access: AtomicBool,
     /// Scripts may run any command ([`FileBridge::set_full_access`]).
     full_access: AtomicBool,
+    access: Mutex<Option<AssistantAccess>>,
+    approval: Mutex<Option<Approval>>,
     /// The audit log's folder, if scripts are logged ([`FileBridge::set_audit_dir`]).
     audit: Mutex<Option<PathBuf>>,
     /// The layer scripts act on when they name none, once a script chose one (as an agent on the
@@ -62,6 +65,12 @@ struct Inner {
     /// The locked [`LOCK`] file, held until the bridge stops (the system releases it if the app
     /// ends any other way).
     lock: Mutex<Option<std::fs::File>>,
+}
+
+struct Approval {
+    stamp: Stamp,
+    pending: Pending,
+    answer: Option<bool>,
 }
 
 /// A running file bridge. Dropping the last clone stops it and removes the marker.
@@ -149,6 +158,8 @@ impl FileBridge {
             changed: AtomicBool::new(false),
             allow_access: AtomicBool::new(false),
             full_access: AtomicBool::new(false),
+            access: Mutex::new(None),
+            approval: Mutex::new(None),
             audit: Mutex::new(None),
             active: Mutex::new(None),
             wake: Mutex::new(None),
@@ -230,6 +241,21 @@ impl FileBridge {
         self.inner.full_access.store(on, SeqCst);
     }
 
+    /// Uses the desktop's connected-agent access level.
+    pub fn set_access(&self, level: AssistantAccess) {
+        *lock(&self.inner.access) = Some(level);
+    }
+
+    pub fn pending(&self) -> Option<Review> {
+        lock(&self.inner.approval).as_ref().filter(|a| a.answer.is_none()).map(|a| a.pending.review().clone())
+    }
+
+    pub fn decide(&self, allow: bool) {
+        if let Some(approval) = lock(&self.inner.approval).as_mut() {
+            approval.answer.get_or_insert(allow);
+        }
+    }
+
     /// Writes each script run to the audit log in `dir` ([`crate::audit`], source `file`), or to
     /// none.
     pub fn set_audit_dir(&self, dir: Option<PathBuf>) {
@@ -244,14 +270,23 @@ impl FileBridge {
     /// Runs the command file on `s` if it changed since it was last run, and writes the result
     /// file. `None` when there was nothing to run.
     pub fn poll(&self, s: &mut Session) -> Option<Outcome> {
-        if self.inner.stopped.load(SeqCst) || !self.inner.changed.swap(false, SeqCst) {
+        if self.inner.stopped.load(SeqCst) {
             return None;
         }
-        // The file the watcher saw settle, and no other: one replaced meanwhile (or while it's
-        // read) is left for the watcher to settle and run once whole.
+        if !self.inner.changed.load(SeqCst) && lock(&self.inner.approval).is_none() {
+            return None;
+        }
         let command = self.command_path();
         let settled = *lock(&self.inner.seen);
-        if stamp(&command) != settled {
+        let current = stamp(&command);
+        let approval = {
+            let mut held = lock(&self.inner.approval);
+            if held.as_ref().is_some_and(|a| current == Some(a.stamp) && a.answer.is_none()) {
+                return None;
+            }
+            held.take().filter(|a| current == Some(a.stamp))
+        };
+        if (!self.inner.changed.swap(false, SeqCst) && approval.is_none()) || current != settled {
             return None;
         }
         let script = read_script(&command);
@@ -281,24 +316,45 @@ impl FileBridge {
                 }
                 let entered = s.active_layer;
                 s.actor = Some(BRIDGE_ACTOR.to_string());
-                let access = if server.full_access {
-                    rustgis_engine::policy::AgentAccess::Full
-                } else if server.allow_access {
-                    rustgis_engine::policy::AgentAccess::Allow
-                } else {
-                    rustgis_engine::policy::AgentAccess::Refuse
+                let level = *lock(&self.inner.access);
+                let access = match level {
+                    Some(level) => AgentAccess::Level(level),
+                    None if server.full_access => AgentAccess::Full,
+                    None if server.allow_access => AgentAccess::Allow,
+                    None => AgentAccess::Refuse,
                 };
-                let scope = rustgis_engine::policy::Scope::agent(
+                let scope = Scope::agent(
                     access,
                     true,
                     BRIDGE_ACTOR,
                     Some(BRIDGE_ACTOR.into()),
-                    Arc::new(BridgeLive(Arc::downgrade(&self.inner))),
+                    Arc::new(BridgeLive(Arc::downgrade(&self.inner), level)),
                 );
-                let text =
-                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| server.handle_scoped(s, &call, scope, Vec::new(), "bridge")))
-                        .ok()
-                        .flatten();
+                let request = crate::mcp::request_key("bridge", 0);
+                let text = if approval.as_ref().is_some_and(|a| a.answer == Some(false)) {
+                    Some(json!({"error": {"message": "The user declined this file bridge script."}}).to_string())
+                } else {
+                    let permit = if let Some(approval) = approval {
+                        Some((request, approval.pending.allow()))
+                    } else {
+                        if let Some(stamp) = settled
+                            && level.is_some()
+                            && let rustgis_engine::policy::Outcome::NeedsApproval(pending) =
+                                s.review(&scope, &Call::script(&script).with_request(&request))
+                        {
+                            *lock(&self.inner.approval) = Some(Approval { stamp, pending, answer: None });
+                            s.actor = None;
+                            s.active_layer = users;
+                            return None;
+                        }
+                        None
+                    };
+                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        server.handle_scoped(s, &call, scope, permit.into_iter().collect(), "bridge")
+                    }))
+                    .ok()
+                    .flatten()
+                };
                 s.actor = None;
                 if s.active_layer != entered || (crate::relay::selects_layer(&call) && crate::relay::reply_ok(text.as_deref())) {
                     *lock(&self.inner.active) = s.active_layer;
@@ -389,7 +445,7 @@ fn write_atomic(dir: &Path, name: &str, text: &str) -> Result<(), String> {
     })
 }
 
-struct BridgeLive(std::sync::Weak<Inner>);
+struct BridgeLive(std::sync::Weak<Inner>, Option<AssistantAccess>);
 impl rustgis_engine::policy::Revocation for BridgeLive {
     fn allows(&self, e: rustgis_engine::policy::Effects) -> bool {
         use rustgis_engine::policy::Effect;
@@ -398,6 +454,10 @@ impl rustgis_engine::policy::Revocation for BridgeLive {
         };
         if inner.stopped.load(SeqCst) {
             return false;
+        }
+        let current = *lock(&inner.access);
+        if self.1.is_some() || current.is_some() {
+            return self.1 == current;
         }
         if e.contains(Effect::Reserved) || e.contains(Effect::Automation) || e.contains(Effect::Replaces) {
             return inner.full_access.load(SeqCst);
@@ -490,6 +550,35 @@ mod tests {
 
     /// The bridge follows the relay's policy: files and the network only when the app allows
     /// them, and never replacing the user's project.
+    #[test]
+    fn connected_level_applies_before_a_bridge_script_changes_files() {
+        let folder = tempfile::tempdir().unwrap();
+        let b = FileBridge::start_in(folder.path().into()).unwrap();
+        let mut s = sample();
+        let output = folder.path().join("cities.geojson");
+        let text = format!("share.exportLayer {}", json!({"layer":"Cities","path":output}));
+        let settle_script = |script: &str| {
+            write_command(&b, script);
+            *lock(&b.inner.seen) = stamp(&b.command_path());
+            b.inner.changed.store(true, SeqCst);
+        };
+        b.set_access(AssistantAccess::Ask);
+        settle_script(&text);
+        assert!(b.poll(&mut s).is_none());
+        assert!(b.pending().is_some());
+        assert!(!output.exists());
+        b.decide(true);
+        assert!(b.poll(&mut s).unwrap().success);
+        assert!(output.is_file());
+
+        b.set_access(AssistantAccess::Full);
+        settle_script(r#"sql.query {"sql":"SELECT 1"}"#);
+        assert!(b.poll(&mut s).is_none());
+        assert!(b.pending().unwrap().steps.iter().any(|step| step.contains("SELECT 1")));
+        b.decide(false);
+        assert!(b.poll(&mut s).unwrap().error.unwrap().contains("declined"));
+    }
+
     #[test]
     fn scripts_follow_the_relays_refusals() {
         let dir = tempfile::tempdir().unwrap();

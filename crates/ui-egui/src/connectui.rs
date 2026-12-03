@@ -1,7 +1,7 @@
 //! "Connect my agent" (desktop), a view of the AI Assistant pane for using an agent the user
 //! already has. Ticking "Let your Agents Control RustGIS" turns on the MCP relay
 //! ([`rustgis_assistant::relay`]): AI agents on this computer that connect (Claude Code, Codex,
-//! Cursor…) work on the map open here, with file and network access, no `--yes` needed. While the
+//! Cursor…) work on the open map using the access level the user chose. While the
 //! relay runs, the view shows who is connected, tests the connection and gives what an agent needs
 //! to connect. The choice is remembered: the relay starts with the app. An empty conversation
 //! offers the view once when an agent is installed here; nothing is turned on for the user.
@@ -10,6 +10,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use egui::RichText;
+use rustgis_assistant::AssistantAccess;
 use serde_json::{Value, json};
 
 use crate::agentthreads::{self, CLI_NAME};
@@ -19,6 +20,7 @@ use crate::{RustGisApp, Slot};
 
 /// The preference that remembers the choice.
 pub const PREF: &str = "agents_control";
+const ACCESS_PREF: &str = "connected_agent_access";
 
 /// The preference that remembers that the offer to connect an agent was answered.
 const OFFER_PREF: &str = "agents_offer";
@@ -47,8 +49,7 @@ pub struct ConnectState {
     /// The folder the file bridge uses instead of the relay's private one (tests).
     #[cfg(test)]
     bridge_dir: Option<std::path::PathBuf>,
-    /// Full access: ticked for this session only, never remembered, so each launch asks afresh.
-    full: bool,
+    access: Option<AssistantAccess>,
     /// The assistant pane shows the view.
     pub(crate) view: bool,
     /// The connection test under way or last made.
@@ -64,10 +65,14 @@ pub fn enabled(app: &RustGisApp) -> bool {
     app.connect.on.unwrap_or_else(|| app.services.load_pref.as_ref().and_then(|l| l(PREF)).as_deref() == Some("on"))
 }
 
-/// Whether agents have full access: no command refused, scripts, tasks, models and plugins
-/// included. Only while agents are on, and only once ticked in this session.
-pub fn full_access(app: &RustGisApp) -> bool {
-    enabled(app) && app.connect.full
+/// Connected agents and the file bridge have one choice; agent windows have their own.
+pub fn access(app: &RustGisApp) -> AssistantAccess {
+    app.connect.access.unwrap_or_else(|| crate::assistant::outside_access(app, ACCESS_PREF, "agents_full_access"))
+}
+
+/// A relay started for an agent window or by itself defaults to Ask.
+pub(crate) fn relay_access(app: &RustGisApp) -> AssistantAccess {
+    if enabled(app) { access(app) } else { AssistantAccess::Ask }
 }
 
 /// At launch, starts the relay when the user had agents turned on.
@@ -104,6 +109,9 @@ fn resume_with(app: &mut RustGisApp, port: Result<u16, String>) {
         Err(e) => Err(e),
     };
     started(app, relay, bridge);
+    if let Some(relay) = &app.relay {
+        relay.set_connected_access(access(app));
+    }
     start_http(app);
 }
 
@@ -174,8 +182,7 @@ fn start_bridge(app: &mut RustGisApp) -> Result<(), String> {
     #[cfg(not(test))]
     let started = rustgis_assistant::filebridge::FileBridge::start();
     let bridge = started?;
-    bridge.set_allow_access(true);
-    bridge.set_full_access(full_access(app));
+    bridge.set_access(access(app));
     // What scripts do to the user's project is kept, as agents' calls are.
     bridge.set_audit_dir(rustgis_assistant::audit::dir());
     app.file_bridge = Some(bridge);
@@ -186,8 +193,6 @@ fn start_bridge(app: &mut RustGisApp) -> Result<(), String> {
 pub(crate) fn stopped(app: &mut RustGisApp) {
     let changed = app.connect.on != Some(false);
     app.connect.on = Some(false);
-    // Agents turned on again start without full access.
-    app.connect.full = false;
     app.connect.error = None;
     app.connect.test = None;
     if let Some(bridge) = app.file_bridge.take() {
@@ -345,7 +350,7 @@ pub(crate) fn view(app: &mut RustGisApp, ui: &mut egui::Ui, t: &Tokens) {
         .color(t.text_dim),
     );
     ui.add_space(4.0);
-    switch(app, ui, t);
+    switch(app, ui);
     if let Some(e) = &app.connect.error {
         ui.label(RichText::new(e).small().color(t.red));
     }
@@ -358,10 +363,10 @@ pub(crate) fn view(app: &mut RustGisApp, ui: &mut egui::Ui, t: &Tokens) {
 }
 
 /// "Let your Agents Control RustGIS", and under it full access while ticked.
-fn switch(app: &mut RustGisApp, ui: &mut egui::Ui, t: &Tokens) {
+fn switch(app: &mut RustGisApp, ui: &mut egui::Ui) {
     let mut on = enabled(app);
     let hint = tl!(
-        "Agents on this computer that connect (Claude Code, Codex, Cursor and others) work on the map open here, with RustGIS's tools: they can open and save files and use the web. So can a script any program of yours writes to the file bridge shown below. Scripts and plugin management stay off. The choice is remembered across launches."
+        "Connected agents and scripts sent through the file bridge can work on the open map. The choice is remembered across launches."
     );
     if ui.checkbox(&mut on, tl!("Let your Agents Control RustGIS")).on_hover_text(hint).changed() {
         app.connect.on = Some(on);
@@ -373,53 +378,63 @@ fn switch(app: &mut RustGisApp, ui: &mut egui::Ui, t: &Tokens) {
             // on; without, the box and the remembered choice go back off.
             let bridge = start_bridge(app);
             let relay = app.run("ui.mcpRelay", json!({})).map(|_| ());
-            // Access as the box says before HTTP opens, as for the relay.
-            if let Some(relay) = &app.relay {
-                relay.set_allow_access(true);
-            }
             started(app, relay, bridge);
+            if let Some(relay) = &app.relay {
+                relay.set_connected_access(access(app));
+            }
             start_http(app);
             on = enabled(app);
         } else if let Err(e) = app.run("ui.mcpRelay", json!({"stop": true})) {
             app.connect.error = Some(e);
         }
-        if let Some(relay) = &app.relay {
-            relay.set_allow_access(on);
-            relay.set_full_access(full_access(app));
+    }
+    if on {
+        if let Some(level) = crate::assistant::outside_access_picker(ui, tl!("Connected agent access"), access(app)) {
+            app.connect.access = Some(level);
+            crate::assistant::save_outside_access(app, ACCESS_PREF, level);
+            if let Some(relay) = &app.relay {
+                relay.set_connected_access(level);
+            }
+            if let Some(bridge) = &app.file_bridge {
+                bridge.set_access(level);
+            }
         }
     }
-    if !on {
-        ui.label(RichText::new(hint).small().color(t.text_dim));
-        if app.relay.is_some() {
-            ui.label(
-                RichText::new(tl!("The MCP Relay command is running: agents have only the access their --yes asks for."))
-                    .small()
-                    .color(t.amber),
-            );
+}
+
+/// Shows requests even when the Assistant pane is closed. Each answer goes to its own ingress.
+pub(crate) fn approval_window(app: &RustGisApp, ctx: &egui::Context) {
+    let pending = app.relay.as_ref().map(|relay| relay.connected_approvals()).unwrap_or_default();
+    let bridge = app.file_bridge.as_ref().and_then(|bridge| bridge.pending());
+    let waiting = pending.len() + usize::from(bridge.is_some());
+    if let Some(p) = pending.first() {
+        if let Some(allow) = show_approval(ctx, &app.session.registry, &p.reviews, waiting, Some(p.id))
+            && let Some(relay) = &app.relay
+        {
+            relay.decide_connected(p.id, allow);
         }
-        return;
+    } else if let Some(review) = bridge
+        && let Some(allow) = show_approval(ctx, &app.session.registry, &[review], waiting, None)
+        && let Some(bridge) = &app.file_bridge
+    {
+        bridge.decide(allow);
+        ctx.request_repaint();
     }
-    let mut full = full_access(app);
-    let hint = tl!(
-        "Agents may also run scripts, tasks and models, and install, remove and run plugins: anything you could do yourself. Turn it on only for an agent you trust with your computer. It lasts until RustGIS closes or agents are turned off."
-    );
-    if ui.checkbox(&mut full, tl!("Full access for connected agents")).on_hover_text(hint).changed() {
-        app.connect.full = full;
-        if let Some(relay) = &app.relay {
-            relay.set_full_access(full);
-        }
-        if let Some(bridge) = &app.file_bridge {
-            bridge.set_full_access(full);
-        }
-    }
-    if full {
-        ui.label(
-            RichText::new(tl!("Connected agents can now run scripts, tasks, models and plugins, and install plugins, without asking you."))
-                .small()
-                .color(t.red),
-        );
-    }
-    ui.label(RichText::new(tl!("The built-in assistant has its own Access choice above its message box.")).small());
+}
+
+pub(crate) fn show_approval(
+    ctx: &egui::Context,
+    registry: &rustgis_engine::Registry,
+    reviews: &[rustgis_engine::policy::Review],
+    waiting: usize,
+    request: Option<u64>,
+) -> Option<bool> {
+    egui::Window::new(tl!("Connected agent approval"))
+        .id(egui::Id::unique("connected_agent_approval"))
+        .collapsible(false)
+        .default_width(420.0)
+        .show(ctx, |ui| ui.push_id(request, |ui| crate::approvalcard::agent_request(ui, registry, reviews, waiting)).inner)
+        .and_then(|window| window.inner.flatten())
 }
 
 /// Who is connected, what an agent did last, and the connection test.
@@ -790,21 +805,18 @@ mod tests {
         assert_eq!(app.session.map().layers.len(), layers + 1);
     }
 
-    /// Full access counts only while agents are on, is never read from the preferences, and goes
-    /// when agents are turned off.
     #[test]
-    fn full_access_needs_agents_on_and_a_fresh_opt_in() {
+    fn connected_access_restores_legacy_full_and_preserves_an_unknown_level() {
         let mut app = RustGisApp::with_sample();
-        app.services.load_pref = Some(Box::new(|key: &str| (key == PREF || key == "agents_full_access").then(|| "on".to_string())));
-        assert!(enabled(&app) && !full_access(&app), "a launch never restores full access");
-        app.connect.full = true;
-        assert!(full_access(&app));
-        app.connect.on = Some(false);
-        assert!(!full_access(&app), "agents are off");
-        app.connect.on = Some(true);
-        stopped(&mut app);
-        app.connect.on = Some(true);
-        assert!(!full_access(&app), "turning agents off ends full access");
+        assert_eq!(access(&app), AssistantAccess::Ask);
+        app.services.load_pref = Some(Box::new(|key: &str| (key == "agents_full_access").then(|| "on".into())));
+        assert_eq!(access(&app), AssistantAccess::Full);
+        app.services.load_pref = Some(Box::new(|key: &str| match key {
+            ACCESS_PREF => Some("future".into()),
+            "agents_full_access" => Some("on".into()),
+            _ => None,
+        }));
+        assert_eq!(access(&app), AssistantAccess::Ask);
     }
 
     #[test]

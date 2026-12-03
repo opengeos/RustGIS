@@ -573,7 +573,7 @@ fn waiting_for_browser(ui: &mut Ui, t: &Tokens, url: &str) -> (bool, bool) {
 #[cfg(not(target_arch = "wasm32"))]
 fn local_agents_setting(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
     if let Some(a) = app.assistant.agent.as_mut() {
-        a.set_agents_auto(app.assistant.agents_auto);
+        a.set_agents_auto(app.assistant.agents_access == AssistantAccess::Full);
     }
     if ui.checkbox(&mut app.assistant.local_agents, tl!("Let the assistant hand tasks to agents on this computer")).changed() {
         app.assistant.agents_found = None;
@@ -592,18 +592,7 @@ fn local_agents_setting(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
         let names: Vec<&str> = found.iter().map(|(spec, _)| spec.label).collect();
         let names = names.join(", ");
         let names = [("names", names.as_str())];
-        // "It asks you" isn't said beside the switch that turns asking off, when that is on.
-        if app.assistant.agents_auto {
-            crate::i18n::fmt(
-                "Found: {names}. An agent works on this map through RustGIS's tools and with its own (web, scripts, files) in a folder of its own, kept in Documents › RustGIS › Agent work.",
-                &names,
-            )
-        } else {
-            crate::i18n::fmt(
-                "Found: {names}. An agent works on this map through RustGIS's tools and with its own (web, scripts, files) in a folder of its own, kept in Documents › RustGIS › Agent work. It asks you before each action.",
-                &names,
-            )
-        }
+        crate::i18n::fmt("Found: {names}. Agent work is kept in Documents › RustGIS › Agent work.", &names)
     };
     ui.label(RichText::new(note).small().color(t.text_dim));
     if found.iter().any(|(spec, command)| {
@@ -625,21 +614,25 @@ fn local_agents_setting(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
                 .color(t.amber),
         );
     }
-    if app.assistant.local_agents && ui.checkbox(&mut app.assistant.agents_auto, tl!("Approve agents' actions without asking")).changed() {
-        // Publish the change before returning from the widget: a held ACP reply can arrive
-        // before the next frame polls threads.
-        app.assistant.threads.set_auto(app.assistant.agents_auto);
-        save_pref(app, "assistant_agents_auto", if app.assistant.agents_auto { "on" } else { "off" });
-        if let Some(a) = app.assistant.agent.as_mut() {
-            a.set_agents_auto(app.assistant.agents_auto);
+    if app.assistant.local_agents {
+        if let Some(level) = assistant::outside_access_picker(ui, tl!("Agent window access"), app.assistant.agents_access) {
+            app.assistant.agents_access = level;
+            app.assistant.threads.set_access(level);
+            assistant::save_outside_access(app, assistant::AGENT_WINDOWS_ACCESS, level);
+            if let Some(a) = app.assistant.agent.as_mut() {
+                a.set_agents_auto(level == AssistantAccess::Full);
+            }
         }
-    }
-    if app.assistant.local_agents && app.assistant.agents_auto {
         ui.label(
-            RichText::new(tl!("Agents then run commands, change files and use the web on this computer without asking you."))
-                .small()
-                .color(t.red),
+            RichText::new(tl!("An agent's own shell, files and web access follow that agent's permissions.")).small().color(t.text_dim),
         );
+        if app.assistant.agents_access == AssistantAccess::Full {
+            ui.label(
+                RichText::new(tl!("Agent windows also automatically allow requests from the agent that offer a one-time approval."))
+                    .small()
+                    .color(t.red),
+            );
+        }
     }
 }
 
@@ -1634,7 +1627,7 @@ pub(crate) mod tests {
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn local_agents_harness(mut app: RustGisApp) -> egui_kittest::Harness<'static, RustGisApp> {
         app.assistant.local_agents = true;
-        app.assistant.agents_auto = true;
+        app.assistant.agents_access = AssistantAccess::Full;
         app.assistant.agents_found = Some((Vec::new(), Vec::new()));
         let mut fonts = false;
         egui_kittest::Harness::builder().with_size(vec2(700.0, 350.0)).build_ui_state(
