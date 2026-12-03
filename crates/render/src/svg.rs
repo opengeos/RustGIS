@@ -730,32 +730,41 @@ mod tests {
         assert!(leaks.is_empty(), "inked pixels outside the element's picture: {leaks:?}");
     }
 
-    /// Ink further from its box than the margin a picture is first drawn with is kept too (#3673).
+    /// Ink further from its box than the margin a picture is first drawn with is kept too (#3673),
+    /// also where nothing joins it to the rest: a compass's `N` over a tall box turned with its map
+    /// stands clear of the rose.
     #[test]
     fn a_picture_keeps_ink_far_from_its_box() {
-        let (mut layout, mut maps, frame) = page();
-        layout.width = 300.0;
-        layout.height = 300.0;
-        let map = layout.element_mut(frame).unwrap();
-        map.visible = false;
-        if let ElementKind::MapFrame { bearing, .. } = &mut map.kind {
-            *bearing = 90.0;
+        use rustgis_map::layout::ArrowStyle;
+        for (style, rect) in [(ArrowStyle::Classic, (149.0, 30.0, 2.0, 240.0)), (ArrowStyle::Compass, (140.0, 30.0, 20.0, 240.0))] {
+            let (mut layout, mut maps, frame) = page();
+            layout.width = 300.0;
+            layout.height = 300.0;
+            let map = layout.element_mut(frame).unwrap();
+            map.visible = false;
+            if let ElementKind::MapFrame { bearing, .. } = &mut map.kind {
+                *bearing = 90.0;
+            }
+            let mut arrow = ElementKind::north_arrow(frame);
+            if let ElementKind::NorthArrow { style: s, .. } = &mut arrow {
+                *s = style;
+            }
+            // 240 mm tall, turned: it reaches some 110 mm either side of its box.
+            let id = layout.add("N", rect, arrow);
+            let info = PageInfo::default();
+            let full = crate::layout::render(&layout, &mut maps, 36.0, &info).unwrap();
+            let (pm, [x, ..]) = render_element(&layout, id, &mut maps, 36.0, (&info, &Default::default()), &mut None).unwrap().unwrap();
+            let k = PT_PER_MM * 36.0 / 96.0;
+            let x0 = (x * k).round() as u32;
+            let inked: Vec<u32> = (0..full.height())
+                .flat_map(|py| (0..full.width()).map(move |px| (px, py)))
+                .filter(|&(px, py)| full.pixel(px, py).is_some_and(|p| p.red() < 250))
+                .map(|(px, _)| px)
+                .collect();
+            let (first, last) = (*inked.iter().min().unwrap(), *inked.iter().max().unwrap());
+            assert!(f64::from(first) / k < rect.0 - 50.0, "{style:?}: past the margin: {}", f64::from(first) / k);
+            assert!(x0 <= first && last < x0 + pm.width(), "{style:?}: {x0}+{} holds {first}..={last}", pm.width());
         }
-        // 240 mm tall and 2 mm wide, turned: it reaches 120 mm either side of its box.
-        let id = layout.add("N", (149.0, 30.0, 2.0, 240.0), ElementKind::north_arrow(frame));
-        let info = PageInfo::default();
-        let full = crate::layout::render(&layout, &mut maps, 36.0, &info).unwrap();
-        let (pm, [x, ..]) = render_element(&layout, id, &mut maps, 36.0, (&info, &Default::default()), &mut None).unwrap().unwrap();
-        let k = PT_PER_MM * 36.0 / 96.0;
-        let x0 = (x * k).round() as u32;
-        let inked: Vec<u32> = (0..full.height())
-            .flat_map(|py| (0..full.width()).map(move |px| (px, py)))
-            .filter(|&(px, py)| full.pixel(px, py).is_some_and(|p| p.red() < 250))
-            .map(|(px, _)| px)
-            .collect();
-        let (first, last) = (*inked.iter().min().unwrap(), *inked.iter().max().unwrap());
-        assert!(f64::from(first) / k < 149.0 - 50.0, "past the margin: {}", f64::from(first) / k);
-        assert!(x0 <= first && last < x0 + pm.width(), "{x0}+{} holds {first}..={last}", pm.width());
     }
 
     /// The margin a picture is drawn with doubles while ink reaches into its outer half, up to the

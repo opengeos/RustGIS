@@ -336,13 +336,16 @@ pub fn page_scale_notice(layout: &Layout, dpi: f64, format: &str) -> Option<Stri
 }
 
 /// How far beyond its box, in millimetres, an element is first drawn for a picture
-/// ([`render_element`]): past where labels and halos reach, so one drawing is enough for most.
+/// ([`render_element`]), besides half its longer side: past where labels and halos reach, so one
+/// drawing is enough for most.
 const PICTURE_MARGIN_MM: f64 = 50.0;
 
 /// One element on transparency, cut to the on-page pixel bounds of its box and of whatever it
 /// draws past it (a turned north arrow, a halo, labels wider than their box), so the picture can be
-/// larger than the box (#3673). It is drawn with [`PICTURE_MARGIN_MM`] round its box, and again
-/// with more while it draws far into that margin ([`with_room`]).
+/// larger than the box (#3673). It is drawn with a margin round its box, and again with more while
+/// it draws far into that margin ([`with_room`]). The first margin is [`PICTURE_MARGIN_MM`] plus
+/// half the box's longer side, which holds whatever is turned about the box's middle, joined to the
+/// rest or not (a compass's `N` over a tall box stands clear of its rose).
 /// Outer `None` means rendering failed; inner `None` means the element's box is off the page.
 /// A fatal source error is retained for the composed SVG's revision check and error report.
 pub(crate) fn render_element(
@@ -355,7 +358,8 @@ pub(crate) fn render_element(
 ) -> Option<Option<(Pixmap, [f64; 4])>> {
     let Some((own, k, _)) = element_bounds(layout, id, dpi)? else { return Some(None) };
     let (w, h, _) = page_geometry(layout, dpi);
-    let margin = (PICTURE_MARGIN_MM * k).ceil() as i32;
+    let longer = layout.element(id).map_or(0.0, |e| e.w.max(e.h));
+    let margin = ((PICTURE_MARGIN_MM + longer / 2.0) * k).ceil() as i32;
     let (pm, area, ink) = with_room(own, (w as i32, h as i32), margin, |area| {
         let pm = draw_page(layout, maps, page, k, area, Some(id), None, (&mut PagePending::default(), true), source_error)?.into_pixmap();
         let box_on_area = tiny_skia::IntRect::from_xywh(own.x() - area.x(), own.y() - area.y(), own.width(), own.height())?;
