@@ -446,6 +446,7 @@ fn draw_page(
         }
     }
     for e in layout.elements.iter().filter(visible) {
+        let _glyph_element = crate::approximations::GlyphElement::new(layout, e);
         // Each element is a layer of the recording, named after it (#1815) and identified by its
         // id: the same layer on every page of a series, whatever other elements draw there.
         pm.layer_with_id(if e.name.trim().is_empty() { e.kind.code() } else { &e.name }, u64::from(e.id));
@@ -629,6 +630,8 @@ fn draw_page(
                 sizes,
                 patch_width,
                 patch_height,
+                font,
+                font_name,
             } => {
                 if let Some(&(_, mi, cam, ..)) = frame(*f)
                     && let Some(map) = maps.get(mi)
@@ -670,6 +673,7 @@ fn draw_page(
                         text_size: *text_size,
                         sizes: *sizes,
                         patch: Patch::new(*patch_width, *patch_height),
+                        face: legend_face(*font, font_name.as_deref()),
                     };
                     // Whether a picture was still on its way when the rows were made: the very lookup
                     // that drew the legend, not an earlier one a retry or an eviction could outdate.
@@ -1157,6 +1161,8 @@ pub(crate) fn legend_pin_pages() -> Vec<(Layout, Vec<Map>)> {
             sizes: Default::default(),
             patch_width: rustgis_map::layout::LEGEND_PATCH_WIDTH_PT,
             patch_height: rustgis_map::layout::LEGEND_PATCH_HEIGHT_PT,
+            font: Default::default(),
+            font_name: None,
         };
         f(&mut kind);
         l.add("Legend", at, kind);
