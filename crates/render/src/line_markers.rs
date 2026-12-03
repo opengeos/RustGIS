@@ -207,6 +207,21 @@ fn places(run: &Run, m: &LineMarkers, ppp: f64, near: Window, room: usize) -> Ve
     out
 }
 
+/// Where along `runs` (device pixels) the marks `m` of a stroke shifted `offset` points are
+/// drawn, those within `near` (left, top, right, bottom, in device pixels), in turn, at most
+/// as many as [`draw`] draws.
+pub(crate) fn mark_places(runs: &[Run], m: &LineMarkers, offset: f32, ppp: f32, near: [f64; 4]) -> Vec<(f64, f64)> {
+    let near = Window { x0: near[0], y0: near[1], x1: near[2], y1: near[3] };
+    let offset = f64::from(offset * ppp);
+    let mut out = Vec::new();
+    for run in runs {
+        for ((x, y), (dx, dy)) in places(run, m, f64::from(ppp), near, MAX_MARKS.saturating_sub(out.len())) {
+            out.push((x - dy * offset, y + dx * offset));
+        }
+    }
+    out
+}
+
 /// Which of a line's two drawings its strokes are: a selected line's halo, under it, or the line.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum Pass {

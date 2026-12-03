@@ -407,7 +407,7 @@ use rustgis_data::{Dataset, Geometry, GeometryType};
 use rustgis_geom::{Coord, Extent, extent_to_merc, lonlat_to_merc};
 use rustgis_map::globe::{V3, densify};
 use rustgis_map::layout::TextAlign;
-use rustgis_map::{Camera, Globe, LabelPlacement, LineMark, LineStroke, Map, Marker, Placements, Rgba, Symbol};
+use rustgis_map::{Camera, Globe, LabelPlacement, LineMark, LineStroke, Map, Marker, Rgba, Symbol};
 pub use text::{covers_quietly, halo_reach};
 /// The image type pages and maps are drawn into.
 pub use tiny_skia::Pixmap;
@@ -5349,6 +5349,8 @@ fn render_frame(
     let mut label_obstacles: Vec<Obstacle> = Vec::new();
     // How many obstacles a frame may hold, asked of the system once a frame, when a layer needs it.
     let mut obstacle_room: Option<usize> = None;
+    // The samples this frame walked of its obstacle layers' lines (`max_line_samples`).
+    let mut line_samples = 0usize;
     // What the bands before this one in a tilted view left in its list: this band's room is the rest.
     let obstacles_before = match &labels_to {
         Labels::Tilted(_, out) => out.obstacles.len(),
@@ -6412,7 +6414,10 @@ fn render_frame(
                         // A line's stretches near the view, as far as its stroke reaches. Once the frame is
                         // full, a line is only checked for a stretch near the view, to count it.
                         let (sym, strokes) = styler.style(row);
-                        let Some(reach) = line_obstacle_reach(&sym, strokes, ctx.ppp) else { continue };
+                        let solid = line_obstacle_reach(&sym, strokes, ctx.ppp);
+                        if solid.is_none() && !strokes.iter().any(|s| mark_obstacle_reach(&sym, s).is_some()) {
+                            continue;
+                        }
                         // Only a line the drawing takes: by its extent, grown by how far its stacked
                         // strokes reach, in the cull of whoever drew the layer.
                         let drawn_cull = if gpu_done { &mesh_cull } else { &ctx.cull };
@@ -6428,24 +6433,53 @@ fn render_frame(
                         if globe.is_some() && !visible(&g.extent()) {
                             continue;
                         }
-                        let (owner, weight, r) = ((lid, label_id(row)), labels.obstacle_weight, reach * size_factor);
+                        let (owner, weight) = ((lid, label_id(row)), labels.obstacle_weight);
                         let rect = [-near, -near, right, bottom];
+                        // Where a mask (or the swipe divider) hides the line, it keeps nothing off.
+                        let px_per_point = ctx.view.pixels_per_point;
+                        let (mut kept_all, mut shows) = (true, false);
+                        let mut take = |x: f32, y: f32, r: f32| {
+                            if mask.is_some_and(|m| !mask_shows(m, x, y, r, px_per_point)) {
+                                return true;
+                            }
+                            shows = true;
+                            line_samples += 1;
+                            // A full frame's line is walked no further than its first stretch near the view.
+                            kept_all = !full && line_samples <= max_line_samples() && add(Obstacle { owner, x, y, r, weight });
+                            kept_all
+                        };
+                        // Its marks, where each is drawn.
+                        let mut runs = None;
+                        for stroke in strokes {
+                            let Some(reach) = mark_obstacle_reach(&sym, stroke) else { continue };
+                            let Some(m) = stroke.markers else { continue };
+                            let runs = runs.get_or_insert_with(|| ctx.marker_runs(parts));
+                            let r = reach * size_factor;
+                            let ppp = ctx.view.pixels_per_point as f32;
+                            let window = rect.map(|v| v * f64::from(ppp));
+                            for (x, y) in line_markers::mark_places(runs, &m, stroke.offset * size_factor, ppp * size_factor, window) {
+                                if !take((x / f64::from(ppp)) as f32, (y / f64::from(ppp)) as f32, r) {
+                                    break;
+                                }
+                            }
+                        }
+                        let Some(reach) = solid else {
+                            if shows && !kept_all {
+                                left_out += 1;
+                                full = true;
+                            }
+                            continue;
+                        };
+                        let r = reach * size_factor;
                         // As far apart as an obstacle reaches, which is no more than the cap, and at least
                         // a point: obstacles in one point of the screen are one.
                         let step = if full { MAX_OBSTACLE_REACH } else { r.clamp(1.0, MAX_OBSTACLE_REACH) };
-                        let (mut kept_all, mut shows) = (true, false);
-                        let mut take = |x: f32, y: f32| {
-                            shows = true;
-                            // A full frame's line is walked no further than its first stretch near the view.
-                            kept_all = !full && add(Obstacle { owner, x, y, r, weight });
-                            kept_all
-                        };
+                        let mut take = |x: f32, y: f32| take(x, y, r);
                         match &ctx.globe {
                             // On a globe, along the arcs it is drawn in, a part at a time: a stopped
                             // frame goes no further, and one part's arcs are held at once. (A part
                             // is bent whole, with no Cancel check, as the drawing bends it.)
-                            // (A full frame's line is only counted: not worth bending for that.)
-                            Some(onto) if !full => {
+                            Some(onto) => {
                                 for part in parts {
                                     if cancel::requested() {
                                         break;
@@ -9639,11 +9673,31 @@ fn marker_obstacle_reach(sym: &Symbol, marks: &[LineStroke], px_per_point: f32) 
     (image || sym.fill.a() > 0 || outline > 0.0).then(|| sym.size.max(1.0) * marker_reach(sym.marker) + outline / 2.0)
 }
 
+/// How far each mark of a stroke of markers reaches from where it is drawn, in points, as far as
+/// its corners however it's turned, its outline half the stroke past them. None where it shows
+/// nothing (as `line_markers::draw` has it), or the stroke has no marks.
+fn mark_obstacle_reach(sym: &Symbol, stroke: &LineStroke) -> Option<f32> {
+    let m = stroke.markers?;
+    let (color, width) = stroke.resolve(sym);
+    let width = if width.is_nan() { 0.0 } else { width.max(0.0) };
+    let color = color.a() > 0;
+    let outline = m.outline.is_some_and(|c| c.a() > 0) && width > 0.0;
+    let (shows, past) = match m.mark {
+        LineMark::Marker(shape) => {
+            let past = m.size.max(1.0) * marker_reach(shape).max(point_marks::turned_reach(shape));
+            ((color || outline) && !blank_marker(shape), past + if outline { width / 2.0 } else { 0.0 })
+        }
+        LineMark::Hash => (color && width > 0.0, m.size.max(0.0) / 2.0 + width / 2.0),
+    };
+    (shows || line_markers::drawn_picture(&m).is_some()).then_some(past).filter(|r| *r > 0.0 && r.is_finite())
+}
+
 /// The least a line is drawn wide, in pixels (`Ctx::line`).
 pub(crate) const MIN_STROKE_PX: f32 = 0.5;
 
 /// How far a line's stroke reaches from its centre line, in points, as it is drawn: half the
-/// widest of its stacked strokes' width, shifted by their offsets (a mark as far as its corners). None
+/// widest of its stacked strokes' width, shifted by their offsets (its marks are gathered where each
+/// is drawn, [`mark_obstacle_reach`]). None
 /// where it shows nothing (a clear colour), so is in no label's way. Like a marker's, it counts as
 /// no more than [`MAX_OBSTACLE_REACH`] from the line.
 fn line_obstacle_reach(sym: &Symbol, strokes: &[LineStroke], px_per_point: f32) -> Option<f32> {
@@ -9654,30 +9708,11 @@ fn line_obstacle_reach(sym: &Symbol, strokes: &[LineStroke], px_per_point: f32) 
     } else {
         strokes
             .iter()
-            .filter_map(|s| match s.markers {
-                // A mark as far as its corners however it's turned (as `line_markers::reach`), and
-                // its outline half the stroke past them; one that shows nothing (as
-                // `line_markers::draw` has it) is none.
-                // (Marks only at places of it, its ends or its vertices, leave the rest bare.)
-                Some(m) if !m.at.has(Placements::INTERVAL) => None,
-                Some(m) => {
-                    let width = s.width.unwrap_or(sym.stroke_width).max(0.0);
-                    let color = s.color.unwrap_or(sym.stroke).a() > 0;
-                    let outline = m.outline.is_some_and(|c| c.a() > 0) && width > 0.0;
-                    let (shows, past) = match m.mark {
-                        LineMark::Marker(shape) => {
-                            let past = m.size.max(1.0) * marker_reach(shape).max(point_marks::turned_reach(shape));
-                            ((color || outline) && !blank_marker(shape), past + if outline { width / 2.0 } else { 0.0 })
-                        }
-                        LineMark::Hash => (color && width > 0.0, m.size.max(0.0) / 2.0 + width / 2.0),
-                    };
-                    (shows || line_markers::drawn_picture(&m).is_some()).then(|| s.offset.abs() + past)
-                }
-                None => {
-                    // As `stacked_path` has it: none of no width or a clear colour.
-                    let (color, width) = s.resolve(sym);
-                    (color.a() > 0 && width > 0.0).then(|| s.offset.abs() + half(width))
-                }
+            .filter(|s| s.markers.is_none())
+            .filter_map(|s| {
+                // As `stacked_path` has it: none of no width or a clear colour.
+                let (color, width) = s.resolve(sym);
+                (color.a() > 0 && width > 0.0).then(|| s.offset.abs() + half(width))
             })
             .reduce(f32::max)
     };
@@ -9761,6 +9796,33 @@ fn sample_line(
 /// 220 more, measured at the worst case of one in every point of a frame (#3526).
 const OBSTACLE_BYTES: u64 = 256;
 
+/// The most samples a frame walks of its lines for obstacles: merged ones count too, so lines over
+/// one another can't make a frame walk without end. About four times what covers a large screen
+/// at a sample a point.
+const MAX_LINE_SAMPLES: usize = 8_000_000;
+
+/// [`MAX_LINE_SAMPLES`]. (A test sets its own.)
+fn max_line_samples() -> usize {
+    #[cfg(test)]
+    if let Some(n) = LINE_SAMPLES.with(std::cell::Cell::get) {
+        return n;
+    }
+    MAX_LINE_SAMPLES
+}
+
+/// Whether `mask`, of a frame's device pixels, shows anything of an obstacle at (`x`, `y`) points
+/// reaching `r`: at its centre or a side.
+fn mask_shows(mask: &tiny_skia::Mask, x: f32, y: f32, r: f32, px_per_point: f64) -> bool {
+    [(0.0, 0.0), (-r, 0.0), (r, 0.0), (0.0, -r), (0.0, r)].into_iter().any(|(dx, dy)| {
+        let (x, y) = (f64::from(x + dx) * px_per_point, f64::from(y + dy) * px_per_point);
+        x >= 0.0
+            && y >= 0.0
+            && x < f64::from(mask.width())
+            && y < f64::from(mask.height())
+            && mask.data().get(y as usize * mask.width() as usize + x as usize).is_some_and(|v| *v > 0)
+    })
+}
+
 /// The fewest obstacles a frame may hold, whatever memory is free: about 60 MB, more than any view
 /// of a few thousand points makes.
 const OBSTACLES_FLOOR: usize = 250_000;
@@ -9789,6 +9851,8 @@ fn obstacle_limit() -> usize {
 
 #[cfg(test)]
 thread_local! {
+    /// The samples a frame walks of its lines, set for a test.
+    static LINE_SAMPLES: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
     /// A limit set for a test, in place of the memory's.
     static OBSTACLE_LIMIT: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
     /// The rows of an obstacle layer that reached their projection, for a test.
