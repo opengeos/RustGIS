@@ -103,7 +103,8 @@ request for GeoJSON (without its own `STARTINDEX` or `RESULTTYPE=hits`, and with
 `COUNT=50000`) or an OGC API Features `items` address (asking for JSON or no format), tick
 **Advanced › Read every page (up to the limit)** in the dialog (`"allPages": true` in
 `layer.addUrl`; `"service": true` is its older name) to read the rest page by page. Without it only
-the first answer is added, and a notice says when the service cut it.
+the first answer is added, and a notice says when that answer shows it was cut (a record-limit flag,
+totals above the features it holds, or a `next` link; a GML answer isn't checked).
 
 A Shapefile published as loose files, one address per part, is added by its `.shp` address: the
 `.dbf` beside it (same name and folder) is fetched too, and the `.shx`, `.prj` and `.cpg` when they

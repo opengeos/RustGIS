@@ -3547,7 +3547,8 @@ pub fn unread_pages(url: &str, bytes: &[u8]) -> Option<String> {
     let pages = pageable(url);
     // Any `GetFeature` request says its cut, also one paging leaves as asked (WFS 1.x, its own
     // `COUNT` or `STARTINDEX`).
-    if !(pages || is_arcgis_query(url) || is_get_feature(url)) {
+    let hits = || is_get_feature(url) && query_value(url, "RESULTTYPE").is_some_and(|v| v.eq_ignore_ascii_case("hits"));
+    if !(pages || is_arcgis_query(url) || is_get_feature(url)) || hits() {
         return None;
     }
     if crate::esripbf::is_esripbf(bytes) {
@@ -3555,8 +3556,7 @@ pub fn unread_pages(url: &str, bytes: &[u8]) -> Option<String> {
         let cut = pages && crate::esripbf::read_page_within(bytes, "", 0).is_ok_and(|p| p.exceeded_transfer_limit);
         return cut.then(|| HOW.to_string());
     }
-    let note = cut_note(url, bytes);
-    note.map(|note| if pages { format!("{note}; {HOW}") } else { note })
+    cut_note(url, bytes).map(|(note, read_on)| if pages && read_on { format!("{note}; {HOW}") } else { note })
 }
 
 /// The members of a feature answer that can say it is cut.
@@ -3601,28 +3601,31 @@ impl<'de> Deserialize<'de> for Count {
 
 /// [`partial_note`] and [`wfs_short_note`] for an answer added as it came, judged by its own
 /// top-level members wherever they sit, in one pass that keeps no feature: a feature's attributes
-/// of those names say nothing. None for an answer that isn't a JSON object.
-fn cut_note(url: &str, bytes: &[u8]) -> Option<String> {
+/// of those names say nothing. With the note, whether paging reads on from this answer: an OGC API
+/// one only by a `next` link it follows. None for an answer that isn't a JSON object.
+fn cut_note(url: &str, bytes: &[u8]) -> Option<(String, bool)> {
     let answer: CutMembers = serde_json::from_slice(bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(bytes)).ok()?;
     let properties = answer.properties.and_then(|p| serde_json::from_str::<serde_json::Value>(p.get()).ok());
     let flagged = |v: Option<&serde_json::Value>| v.and_then(serde_json::Value::as_bool) == Some(true);
     if flagged(answer.exceeded.as_ref()) || flagged(properties.as_ref().and_then(|p| p.get("exceededTransferLimit"))) {
-        return Some(RECORD_LIMIT.into());
+        return Some((RECORD_LIMIT.into(), true));
     }
+    let followed = answer.links.as_ref().is_some_and(|links| next_page(url, &serde_json::json!({ "links": links })).is_some());
+    let read_on = followed || !ends_with_items(base(url));
     let number = |v: &Option<serde_json::Value>| v.as_ref().and_then(serde_json::Value::as_u64);
     // OGC API Features may leave `numberReturned` out: its features say it.
     let counted = || answer.features.as_ref().filter(|_| ends_with_items(base(url))).map(|count| count.0 as u64);
     if let (Some(matched), Some(returned)) = (number(&answer.matched), number(&answer.returned).or_else(counted))
         && matched > returned
     {
-        return Some(one_page_of(returned, matched));
+        return Some((one_page_of(returned, matched), read_on));
     }
     let next = |link: &serde_json::Value| link.get("rel").and_then(serde_json::Value::as_str) == Some("next");
     if answer.links.as_ref().and_then(serde_json::Value::as_array).is_some_and(|links| links.iter().any(next)) {
-        return Some(ONE_PAGE.into());
+        return Some((ONE_PAGE.into(), read_on));
     }
     let total = number(&answer.total).or_else(|| number(&answer.matched));
-    answer.features.filter(|_| is_get_feature(url)).and_then(|Count(read)| wfs_short_note(url, total, read))
+    answer.features.filter(|_| is_get_feature(url)).and_then(|Count(read)| wfs_short_note(url, total, read)).map(|note| (note, true))
 }
 
 /// A note when a WFS answer of `read` features may be short of what the service holds, by its
@@ -7283,11 +7286,12 @@ mod tests {
 
     #[test]
     fn any_next_link_says_a_cut_and_the_wfs_1_reader_counts_as_it_did() {
-        // A next link paging wouldn't follow (another format, no address) still says more is there.
+        // A next link paging wouldn't follow (another format, no address) still says more is there,
+        // with no way to read it advised.
         for link in [r#"{"rel":"next","type":"text/html","href":"https://x.org/n"}"#, r#"{"rel":"next"}"#] {
             let answer = format!(r#"{{"links":[{link}],"features":[]}}"#);
             let said = unread_pages("https://x.org/collections/a/items", answer.as_bytes()).unwrap_or_else(|| panic!("{link}"));
-            assert!(said.contains("one page"), "{said}");
+            assert!(said.contains("one page") && !said.contains("allPages"), "{said}");
         }
         // The service path's WFS 1.x reader judges by `totalFeatures` and `MAXFEATURES` only.
         let url = "https://x.org/wfs?SERVICE=WFS&REQUEST=GetFeature&VERSION=1.1.0&TYPENAME=a&MAXFEATURES=1";
@@ -7299,8 +7303,14 @@ mod tests {
     #[test]
     fn an_items_answer_short_of_its_matched_count_says_so_without_number_returned() {
         let items = "https://x.org/collections/a/items?f=json";
+        // With no next link, paging reads no more than this answer: none is advised.
         let said = unread_pages(items, br#"{"numberMatched":3,"features":[{"id":1},{"id":2}]}"#).unwrap();
-        assert!(said.contains("2 of its 3 features") && said.contains("allPages"), "{said}");
+        assert!(said.contains("2 of its 3 features") && !said.contains("allPages"), "{said}");
+        let linked = br#"{"numberMatched":3,"links":[{"rel":"next","href":"https://x.org/collections/a/items?offset=2"}],"features":[{"id":1},{"id":2}]}"#;
+        assert!(unread_pages(items, linked).unwrap().contains("allPages"));
+        // A WFS count asked for is no cut.
+        let hits = "https://x.org/wfs?SERVICE=WFS&REQUEST=GetFeature&VERSION=2.0.0&TYPENAMES=a&outputFormat=json&RESULTTYPE=hits";
+        assert_eq!(unread_pages(hits, br#"{"numberMatched":5,"numberReturned":0,"features":[]}"#), None);
         assert_eq!(unread_pages(items, br#"{"numberMatched":2,"features":[{"id":1},{"id":2}]}"#), None);
         // With no features to count, nothing is claimed.
         assert_eq!(unread_pages(items, br#"{"numberMatched":3}"#), None);
