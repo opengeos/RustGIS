@@ -1423,15 +1423,24 @@ fn spectral(s: &mut Session, p: &Value) -> CmdResult {
         (false, false) => None,
     };
     let v = spectral_read(s, p, &r, zone)?;
-    if s.map().layer(s.layer_id(p)?).is_some_and(|l| l.raster.as_ref().is_some_and(|r| r.reads_in_place())) {
+    let count = v
+        .get("profiles")
+        .and_then(Value::as_array)
+        .map_or(1, |profiles| profiles.iter().filter(|profile| profile.get("pixel").is_some_and(|pixel| !pixel.is_null())).count());
+    if count > 0 && s.map().layer(s.layer_id(p)?).is_some_and(|l| l.raster.as_ref().is_some_and(|r| r.reads_in_place())) {
         let kind = if zone.is_some() { "spectral zone" } else { "spectral point" };
         s.notify_loss(
             rustgis_data::loss::LossCode::ApproximatedOverview,
             crate::notice_text::NoticeText::format(
-                "{layer}: 1 {kind} read uses the overview's values, not full-resolution samples",
+                if count == 1 {
+                    "{layer}: {count} {kind} read uses the overview's values, not full-resolution samples"
+                } else {
+                    "{layer}: {count} {kind} reads use the overview's values, not full-resolution samples"
+                },
                 [
                     ("layer", s.map().layer(s.layer_id(p)?).map(|l| l.name.clone()).unwrap_or_else(|| r.name.clone()).into()),
                     ("kind", crate::notice_text::NoticeText::term(kind)),
+                    ("count", count.to_string().into()),
                 ],
             ),
         );

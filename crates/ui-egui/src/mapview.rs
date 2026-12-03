@@ -6040,9 +6040,7 @@ mod tests {
     }
 
     #[cfg(not(target_arch = "wasm32"))]
-    #[test]
-    fn generic_desktop_identify_opens_popup_and_lands_full_resolution() {
-        let mut app = pixel_app();
+    fn successful_pixel_source(app: &mut RustGisApp) -> tempfile::NamedTempFile {
         let raster = app.session.map().layers[0].raster.as_ref().unwrap().data.as_ref().unwrap().as_ref().clone();
         let full = rustgis_engine::data::raster::Raster::new(
             "full",
@@ -6062,6 +6060,14 @@ mod tests {
         let mut layer = rustgis_engine::map::raster::RasterLayer::from_path(raster, file.path().to_str().unwrap());
         layer.in_place = true;
         app.session.map_mut().layers[0].raster = Some(layer);
+        file
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn generic_desktop_identify_opens_popup_and_lands_full_resolution() {
+        let mut app = pixel_app();
+        let _file = successful_pixel_source(&mut app);
         app.reads_off_frame = true;
         let answer = app.run("identify", json!({"lon":10.5,"lat":45.5})).unwrap();
         assert_eq!(answer["pixelState"], "pending");
@@ -6107,6 +6113,16 @@ mod tests {
             assert_eq!(popup.info, answer);
             assert!(popup.pixel_read.is_some(), "the popup owns asynchronous completion");
         }
+    }
+
+    #[test]
+    fn generic_identify_preparation_errors_are_reported_once() {
+        let mut app = pixel_app();
+        let mark = app.session.notice_mark();
+        let error = app.identify_in_popup(&json!({})).unwrap_err();
+        assert_eq!(app.session.notices_since(mark).iter().filter(|n| n.error).count(), 1);
+        app.command_failed("ui.identify", &error, mark);
+        assert_eq!(app.session.notices_since(mark).iter().filter(|n| n.error).count(), 1);
     }
 
     #[test]
@@ -6163,6 +6179,45 @@ mod tests {
         assert_eq!(info["results"][1], remote);
         assert_eq!(info["results"].as_array().unwrap().len(), 2);
         assert!(info.get("attributes").is_none());
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn successful_pixel_completion_keeps_wms_answers_in_both_orders() {
+        for pixel_first in [true, false] {
+            let mut app = pixel_app();
+            let _file = successful_pixel_source(&mut app);
+            app.session
+                .run("map.addTiles", &json!({"url":"https://pixel-completion.example/{z}/{x}/{y}.png","name":"remote","overlay":true}))
+                .unwrap();
+            let params = json!({"lon":10.5,"lat":45.5});
+            let pending = app.session.run("identify", &json!({"lon":10.5,"lat":45.5,"defer":true})).unwrap();
+            let ahead = rustgis_engine::cmd::reads::read_ahead(&mut app.session, "identify", &params).unwrap();
+            let answer = ahead.run(&rustgis_engine::analysis::control::Control::new());
+            let remote = json!({"tileLayer":"remote","attributes":{"name":"Later answer"}});
+            let mut info = pending.clone();
+            info["results"] = if pixel_first { json!([pending, remote]) } else { json!([remote, pending]) };
+            let mut popup = Popup::new(info, Coord::new(10.5, 45.5), app.session.project.active_map, app.session.opened);
+            let slot = crate::Slot::default();
+            *slot.lock().unwrap() = Some(answer);
+            popup.pixel_read = Some(slot);
+            app.map.popup = Some(popup);
+            let mut h = egui_kittest::Harness::builder().with_size(vec2(1000., 700.)).build_ui_state(
+                |ui, app: &mut RustGisApp| {
+                    app.logic(ui.ctx());
+                },
+                app,
+            );
+            h.run_steps(2);
+            let info = &h.state().map.popup.as_ref().unwrap().info;
+            let results = info["results"].as_array().unwrap();
+            assert_eq!(results.len(), 2);
+            let pixel = &results[usize::from(!pixel_first)];
+            assert_eq!(pixel["pixelState"], "value");
+            assert_eq!(pixel["attributes"]["Band 1"], "19.25");
+            assert!(results.iter().all(|r| r["pixelState"] != "pending"));
+            assert_eq!(results[usize::from(pixel_first)], remote);
+        }
     }
 
     #[test]

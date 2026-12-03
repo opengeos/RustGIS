@@ -321,19 +321,26 @@ mod tests {
         let (mut s, id, _file) = fixture().unwrap();
         for in_place in [true, false] {
             s.map_mut().layer_mut(id).unwrap().raster.as_mut().unwrap().in_place = in_place;
-            let mark = s.notice_mark();
-            s.run("raster.spectral", &json!({"layer":id,"lon":10.005,"lat":45.995})).unwrap();
-            let notices: Vec<_> = s.notices_since(mark).iter().filter(|n| n.text.contains("overview's values")).collect();
-            assert_eq!(notices.len(), usize::from(in_place));
-            assert_eq!(
-                s.notices_since(mark).iter().filter(|n| n.loss() == Some(rustgis_data::loss::LossCode::ApproximatedOverview)).count(),
-                usize::from(in_place)
-            );
-            if in_place {
-                assert!(notices[0].text.contains("image: 1 spectral point read"));
+            for (params, count) in [
+                (json!({"layer":id,"lon":10.005,"lat":45.995}), 1),
+                (json!({"layer":id,"points":[[10.005,45.995],[10.015,45.995],[10.035,45.995]]}), 3),
+                (json!({"layer":id,"points":[[10.005,45.995],[0.,0.]]}), 1),
+            ] {
+                let mark = s.notice_mark();
+                s.run("raster.spectral", &params).unwrap();
+                let notices: Vec<_> =
+                    s.notices_since(mark).iter().filter(|n| n.loss() == Some(rustgis_data::loss::LossCode::ApproximatedOverview)).collect();
+                assert_eq!(notices.len(), usize::from(in_place));
+                if in_place {
+                    assert!(notices[0].text.contains(&format!("image: {count} spectral point read")), "{}", notices[0].text);
+                }
             }
+            let mark = s.notice_mark();
+            assert!(s.run("raster.spectral", &json!({"layer":id,"points":[[0.,0.],[1.,1.]]})).is_err());
+            assert!(s.notices_since(mark).iter().all(|n| n.loss() != Some(rustgis_data::loss::LossCode::ApproximatedOverview)));
         }
     }
+
     #[test]
     fn spectral_zone_and_surface_elevation_say_when_they_use_overviews() {
         for in_place in [true, false] {

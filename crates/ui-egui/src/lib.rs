@@ -3941,7 +3941,9 @@ impl RustGisApp {
     }
 
     fn identify_in_popup(&mut self, params: &Value) -> Result<Value, String> {
-        let ahead = rustgis_engine::cmd::reads::read_ahead(&mut self.session, "identify", params)?;
+        let mark = self.session.notice_mark();
+        let ahead = rustgis_engine::cmd::reads::read_ahead(&mut self.session, "identify", params)
+            .inspect_err(|error| self.command_failed("identify", error, mark))?;
         let info = ahead.identify_candidates().cloned().unwrap_or(Value::Null);
         let coord = |key| params.get(key).and_then(|v| v.as_f64().or_else(|| v.as_str().and_then(|s| s.trim().parse().ok())));
         if let (false, Some(lon), Some(lat)) = (info.is_null(), coord("lon"), coord("lat")) {
