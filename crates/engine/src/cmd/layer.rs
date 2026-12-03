@@ -5271,10 +5271,14 @@ pub fn paged_params(p: &Value) -> std::borrow::Cow<'_, Value> {
 
 /// The notice for an answer added as it came that is only part of what the service holds
 /// ([`unread_pages`](rustgis_data::ogc::unread_pages)), by the layer's name.
-fn unread_pages_note(p: &Value, url: &str, bytes: &[u8]) -> Option<String> {
+fn unread_pages_note(p: &Value, url: &str, bytes: &[u8]) -> Option<rustgis_data::loss::Note> {
+    use rustgis_data::loss::{LossCode, Note};
     let note = rustgis_data::ogc::unread_pages(url, bytes)?;
     let label = ps(p, "name").map(str::to_string).unwrap_or_else(|| crate::sources::address_in_message(url));
-    Some(format!("{label}: {note}"))
+    let text = format!("{label}: {note}");
+    // A protocol buffer answer's reader says the loss itself: this only adds how to read on.
+    let said = rustgis_data::esripbf::is_esripbf(bytes);
+    Some(if said { Note::plain(text) } else { Note::loss(LossCode::DroppedOverLimit, text) })
 }
 
 /// Identifies a bounded data download using the same filename and companion rules as its reader.
@@ -5727,8 +5731,11 @@ fn add_url_as_given(s: &mut Session, p: &Value) -> CmdResult {
         // A WCS coverage's own system it was asked for in, for an answer that doesn't say it.
         let asked = if b(p, "coverage") == Some(true) { super::raster::coverage_system(s, p, url) } else { None };
         let r = super::raster::add_named_bytes_read(s, p, name, bytes, b(p, "zoom"), None, asked).map_err(named)?;
-        for note in [left_out, cut, unread].into_iter().flatten() {
+        for note in [left_out, cut].into_iter().flatten() {
             s.notify(note, false);
+        }
+        if let Some(note) = unread {
+            s.say(note);
         }
         Ok(r)
     }
@@ -7450,8 +7457,11 @@ fn add_download(s: &mut Session, p: &Value) -> CmdResult {
     // A service's answer said so already ([`features_answer`](super::service::features_answer)).
     let unread = if service || coverage { None } else { unread_pages_note(p, &url, &bytes) };
     let r = super::raster::add_named_bytes_read(s, p, name, bytes, b(p, "zoom"), drawn, asked)?;
-    for note in [left_out, cut, unread].into_iter().flatten() {
+    for note in [left_out, cut].into_iter().flatten() {
         s.notify(note, false);
+    }
+    if let Some(note) = unread {
+        s.say(note);
     }
     added_download(s, p, r, service || coverage, &url)
 }

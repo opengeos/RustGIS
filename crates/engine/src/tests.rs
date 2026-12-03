@@ -30226,6 +30226,9 @@ fn a_query_added_by_address_reads_every_page_when_asked_and_says_so_when_not() {
     assert!(cut(&s).is_empty(), "{:?}", cut(&s));
     let recent = &s.run("sources.list", &Value::Null).unwrap()["recent"][0];
     assert_eq!(recent["addWith"], "layer.addUrl {url, service: true}");
+    // Said as a loss, with its code, so a strict run sees it.
+    let code = Some(rustgis_data::loss::LossCode::DroppedOverLimit);
+    assert!(s.notices.iter().filter(|n| n.text.contains("record limit")).all(|n| n.loss() == code), "{:?}", s.notices);
     // The app's finished download of a plain add says so too.
     s.notices.clear();
     let id = s.download_started();
