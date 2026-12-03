@@ -21,6 +21,8 @@ mod layout_legend_tests;
 #[cfg(test)]
 mod layout_surround_tests;
 #[cfg(test)]
+mod layout_table_tests;
+#[cfg(test)]
 mod layout_tests;
 mod raster;
 mod renderer;

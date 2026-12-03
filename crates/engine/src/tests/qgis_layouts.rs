@@ -316,3 +316,160 @@ fn a_layouts_grids_come_in_on_their_frames() {
     exported.unwrap();
     assert!(written > 0);
 }
+
+/// The corpus's attribute tables come in listing the imported points, showing their page's map
+/// frame: QGIS's default table without the GeoPackage's fid, which RustGIS doesn't read as a
+/// field; one of its own without its expression column, sorted largest first, five rows. A table
+/// on a page without a map, a frame past a table's first, a heading of its own and the columns
+/// left out are said, and the layout exports.
+#[test]
+fn a_layouts_tables_list_the_imported_layer() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../map/testdata/qgis/generated/qgs/layout-tables.qgs");
+    let mut s = Session::new(Project::default());
+    let answer = s.run("project.importQgis", &json!({"path": path.display().to_string()})).unwrap();
+    let l = s.project.layouts.iter().find(|l| l.name == "Tables").unwrap();
+    let frame = l.first_frame().unwrap();
+    let column = rustgis_map::layout::table_column_mm(8.0);
+    let mut tables: Vec<(f64, String, Vec<String>, usize, Option<String>, bool)> = l
+        .elements
+        .iter()
+        .filter_map(|e| match &e.kind {
+            ElementKind::Table { frame: f, layer, fields, rows, sort, descending, .. } => {
+                assert_eq!(*f, frame);
+                // Widened from QGIS's frame, sized to its text, to hold its columns as RustGIS
+                // draws them.
+                assert!(e.w >= column * fields.len() as f64 && e.w < column * (fields.len() as f64 + 0.1), "{} {fields:?}", e.w);
+                Some((e.y, layer.clone(), fields.clone(), *rows, sort.clone(), *descending))
+            }
+            _ => None,
+        })
+        .collect();
+    tables.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let fields = |f: &[&str]| f.iter().map(|f| f.to_string()).collect::<Vec<_>>();
+    let got: Vec<_> = tables.into_iter().map(|(_, layer, fields, rows, sort, d)| (layer, fields, rows, sort, d)).collect();
+    assert_eq!(
+        got,
+        [
+            ("points".to_string(), fields(&["id", "name", "kind", "value", "angle", "day"]), 30, None, false),
+            ("points".to_string(), fields(&["name", "value"]), 5, Some("value".to_string()), true),
+        ]
+    );
+    // Its second page has no map: it comes in without its table.
+    let second = s.project.layouts.iter().find(|l| l.name == "Tables (page 2)").unwrap();
+    assert!(second.elements.iter().all(|e| !matches!(e.kind, ElementKind::Table { .. })));
+    let notes: Vec<&str> = answer["notes"].as_array().unwrap().iter().filter_map(|n| n["text"].as_str()).collect();
+    for part in [
+        "attribute tables on a page without a map (a RustGIS table lists a layer of a map frame's map) (1)",
+        "attribute tables' frames past their first, their rows left out (1)",
+        "attribute tables' columns headed in words of their own, headed by their fields' names (2)",
+        "attribute tables' columns of an expression, of a field their layer hasn't (such as a GeoPackage's fid) or of a field shown again (2)",
+        "attribute tables widened to hold their columns as RustGIS draws them (QGIS sizes a table's columns to their text) (2)",
+    ] {
+        assert!(notes.iter().any(|n| n.contains(part)), "{part}: {notes:?}");
+    }
+    let dir = std::env::temp_dir().join(format!("rustgis-qgis-tables-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let png = dir.join("tables.png");
+    let exported = s.run("layout.export", &json!({"layout": "Tables", "path": png.display().to_string(), "dpi": 36}));
+    let written = std::fs::metadata(&png).map(|m| m.len()).unwrap_or(0);
+    let _ = std::fs::remove_dir_all(&dir);
+    exported.unwrap();
+    assert!(written > 0);
+}
+
+/// A table whose columns are all fields of its layer, as RustGIS reads them, says nothing of its
+/// columns; one sorted by an expression lists in its layer's order, said; one already as wide as
+/// its columns says nothing of its width; one of no field left is left out, said; one of a layer
+/// whose file doesn't read (so it doesn't come in) is left out, said.
+#[test]
+fn a_tables_columns_are_landed_on_its_layers_fields() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../map/testdata/qgis/generated/qgs/layout-tables.qgs");
+    let text = std::fs::read_to_string(&path).unwrap();
+    let dir = path.parent().unwrap().display().to_string();
+    let import = |text: &str| {
+        let mut s = Session::new(Project::default());
+        let answer = s.run("project.importQgis", &json!({"text": text, "dir": dir})).unwrap();
+        let tables: Vec<(Vec<String>, Option<String>)> = s
+            .project
+            .layouts
+            .iter()
+            .flat_map(|l| &l.elements)
+            .filter_map(|e| match &e.kind {
+                ElementKind::Table { fields, sort, .. } => Some((fields.clone(), sort.clone())),
+                _ => None,
+            })
+            .collect();
+        let notes: Vec<String> = answer["notes"].as_array().unwrap().iter().filter_map(|n| n["text"].as_str().map(String::from)).collect();
+        (tables, notes)
+    };
+    // Without the fid and the expression column, nothing said of columns.
+    let fid = |t: &str| t.replace(r#"<column attribute="fid""#, r#"<column attribute="id""#);
+    let clean = text.replace("&quot;value&quot; * 2", "kind");
+    let clean = clean.split(r#"<column attribute="fid""#).enumerate().fold(String::new(), |mut out, (i, part)| {
+        // Each fid column up to its end left out.
+        out.push_str(if i == 0 { part } else { part.split_once("</column>").map_or(part, |(_, rest)| rest) });
+        out
+    });
+    let (tables, notes) = import(&clean);
+    assert_eq!(tables.len(), 2);
+    assert_eq!(tables[0].0, ["id", "name", "kind", "value", "angle", "day"]);
+    assert!(!notes.iter().any(|n| n.contains("attribute tables' columns of")), "{notes:?}");
+    // The id shown twice: once, said.
+    let (tables, notes) = import(&fid(&text));
+    assert_eq!(tables[0].0, ["id", "name", "kind", "value", "angle", "day"]);
+    assert!(notes.iter().any(|n| n.contains("or of a field shown again (2)")), "{notes:?}");
+    // Sorted by an expression: in the layer's order.
+    let sorted = clean.replacen(
+        r#"<column attribute="value" hAlignment="1" heading="" "#,
+        r#"<column attribute="&quot;value&quot; + 1" hAlignment="1" heading="" "#,
+        1,
+    );
+    assert_ne!(sorted, clean);
+    let (tables, notes) = import(&sorted);
+    assert!(tables.iter().all(|(_, sort)| sort.is_none()), "{tables:?}");
+    assert!(
+        notes
+            .iter()
+            .any(|n| n.contains("attribute tables sorted by an expression or a field their layer hasn't, in their layer's order (1)")),
+        "{notes:?}"
+    );
+    // Near its page's right edge: widened to it, and the columns that fit shown, said.
+    let edge = clean.replace(r#"position="140,10,mm""#, r#"position="200,10,mm""#);
+    assert_ne!(edge, clean);
+    let mut s = Session::new(Project::default());
+    let answer = s.run("project.importQgis", &json!({"text": edge, "dir": dir})).unwrap();
+    let l = s.project.layouts.iter().find(|l| l.name == "Tables").unwrap();
+    let wide = l.elements.iter().find(|e| e.x == 200.0 && matches!(e.kind, ElementKind::Table { .. })).unwrap();
+    assert!((wide.x + wide.w - l.width).abs() < 1e-9, "{} {}", wide.x, wide.w);
+    let notes: Vec<&str> = answer["notes"].as_array().unwrap().iter().filter_map(|n| n["text"].as_str()).collect();
+    assert!(
+        notes.iter().any(|n| n.contains("attribute tables wider than their page holds, showing the columns that fit (1)")),
+        "{notes:?}"
+    );
+    assert!(notes.iter().any(|n| n.contains("attribute tables widened to hold their columns") && n.ends_with("(2)")), "{notes:?}");
+    let (_, notes) = import(&clean);
+    assert!(!notes.iter().any(|n| n.contains("wider than their page")), "{notes:?}");
+    // Already as wide as its columns: nothing said of its width.
+    let wide = clean.replace(r#"size="75.7241,90,mm""#, r#"size="150,90,mm""#).replace(r#"size="36.8449,30,mm""#, r#"size="80,30,mm""#);
+    let (_, notes) = import(&wide);
+    assert!(!notes.iter().any(|n| n.contains("widened")), "{notes:?}");
+    // Of a layer that doesn't come in: left out.
+    let id = text.split("<id>polygons").nth(1).and_then(|r| r.split("</id>").next()).unwrap();
+    let gone = clean
+        .replacen(r#"vectorLayer="points_"#, &format!(r#"vectorLayer="polygons{id}" was=""#), 1)
+        .replace("layername=polygons", "layername=nowhere");
+    let (tables, notes) = import(&gone);
+    assert_eq!(tables.len(), 1, "{tables:?}");
+    assert!(notes.iter().any(|n| n.contains("attribute tables of a layer that didn't come in as a feature layer (1)")), "{notes:?}");
+    let (_, notes) = import(&clean);
+    assert!(!notes.iter().any(|n| n.contains("didn't come in")), "{notes:?}");
+    // Of no field of its layer: left out.
+    let none = text.replace(r#"attribute="name""#, r#"attribute="nothing""#).replace(r#"attribute="value""#, r#"attribute="nothing2""#);
+    let (tables, notes) = import(&none);
+    assert_eq!(tables.len(), 1, "{tables:?}");
+    assert!(notes.iter().any(|n| n.contains("attribute tables with no column of a field of their layer (1)")), "{notes:?}");
+    // The table left out isn't said again for its columns (those said are the kept table's: its
+    // fid and the two fields renamed there) or its sort.
+    assert!(notes.iter().any(|n| n.contains("or of a field shown again (3)")), "{notes:?}");
+    assert!(!notes.iter().any(|n| n.contains("sorted by an expression")), "{notes:?}");
+}
