@@ -75,11 +75,14 @@ commands are skipped.
 ## Never silent
 
 When a reader, writer, tool or command can't represent something, approximates it or drops it, it
-says so in a notice: what was lost, how much and where. Notices go through `Session::notify`,
-which the app shows, the CLI prints and Python returns from `take_notices`. Commands pass on the
-notes readers return, and geoprocessing tools report theirs in `ToolResult::messages`. A result
-that would be unusable is an error instead. Older code doesn't yet report every loss; each one
-found is treated as a bug.
+says so in a notice: what was lost, how much and where, with a loss code
+([Data loss codes](user-guide/loss-codes.md)). Readers and writers return coded notes
+(`Note::loss`), commands pass them on with `Session::notify_loss` or `notify_counted`, and
+geoprocessing tools report theirs in `ToolResult::losses`. The app shows the notices, the CLI
+prints them and Python returns them from `take_notices`; the code is what `--strict`, Python's
+`DataLossWarning` and MCP's `losses` act on. Plain `Session::notify` carries notices that aren't
+a loss. A result that would be unusable is an error instead. Older code doesn't yet report every
+loss, or reports some without a code; each one found is treated as a bug.
 
 ## Pure Rust
 
