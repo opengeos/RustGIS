@@ -628,6 +628,7 @@ pub(in crate::cmd::layout) fn add_element(s: &mut Session, p: &Value) -> CmdResu
                 valign,
                 line_spacing,
                 case,
+                halo: text_halo(p, TextHalo::default())?,
             };
             (if kind == "text" { "Text" } else { "Dynamic Text" }, place(p, l, (15.0, 12.0, 120.0, (size * 0.5).max(8.0)))?, k)
         }
@@ -1289,6 +1290,9 @@ const ADD_TEXT_KEYS: &[&str] = &[
     "valign",
     "lineSpacing",
     "case",
+    "halo",
+    "haloColor",
+    "haloWidth",
 ];
 
 /// Keys read by `layout.addElement` for a picture (#3074).
