@@ -69,12 +69,20 @@ pub(super) fn first_frame(item: Node, of: &str, tally: &mut Tally) -> bool {
 pub(super) const MAX_TABLE_FIELDS: usize = 100_000;
 
 /// A column's field, as QGIS names one: a name, or a name in double quotes.
-fn field_of(attribute: &str) -> &str {
+fn field_of(attribute: &str) -> std::borrow::Cow<'_, str> {
     let a = attribute.trim();
-    match a.strip_prefix('"').and_then(|a| a.strip_suffix('"')) {
-        Some(inner) if !inner.contains('"') => inner,
-        _ => a,
+    unquoted_field(a).map_or(std::borrow::Cow::Borrowed(a), std::borrow::Cow::Owned)
+}
+
+/// The name inside `"…"` (a column naming a field in an expression's quotes), when it is one: a
+/// quote in the name is written doubled (`"a""b"` names `a"b`); any other quote inside makes it
+/// an expression, `None`.
+pub fn unquoted_field(name: &str) -> Option<String> {
+    let inner = name.strip_prefix('"').and_then(|n| n.strip_suffix('"')).filter(|n| !n.is_empty())?;
+    if inner.replace("\"\"", "").contains('"') {
+        return None;
     }
+    Some(inner.replace("\"\"", "\""))
 }
 
 /// The attribute table `table` shown in its frame `item`, of the layer it names, linked to its
@@ -129,7 +137,7 @@ pub(super) fn table_item(
         }
         // Its own heading (QGIS 3.16 writes none for a column headed by its field).
         let heading = c.attribute("heading").map(str::trim).unwrap_or_default();
-        counts.table_headings += usize::from(!heading.is_empty() && heading != field && heading != attribute.trim());
+        counts.table_headings += usize::from(!heading.is_empty() && heading != field.as_ref() && heading != attribute.trim());
         counts.table_layout += usize::from(
             num(*c, "width").is_some_and(|w| w > 0.0)
                 || num(*c, "hAlignment").is_some_and(|a| a != 1.0)

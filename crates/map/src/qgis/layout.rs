@@ -285,6 +285,7 @@ mod grid;
 mod legend;
 mod surround;
 mod table;
+pub use table::unquoted_field;
 
 /// The most columns of an attribute table read ([`table::MAX_TABLE_COLUMNS`]), for the tests.
 #[cfg(test)]

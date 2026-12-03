@@ -658,3 +658,31 @@ fn rows_not_shown_are_said_with_their_code() {
         assert_eq!(note.loss, Some(rustgis_data::loss::LossCode::DroppedFeature), "{part}");
     }
 }
+
+/// A column naming a field with a quote in it, doubled in its quotes, headed by that field's
+/// name, says nothing of its heading.
+#[test]
+fn a_quote_in_a_fields_name_is_read_doubled() {
+    let mut report = Report::default();
+    let children = format!("<displayColumns>{}</displayColumns>", column("&quot;a&quot;&quot;b&quot;", "a&quot;b", ""));
+    let p = read(&project(&table(&[], &children, &["170,10"])), &mut report);
+    let ElementKind::Table { fields, .. } = &tables(&p).0[0].kind else { panic!("a table") };
+    assert_eq!(fields, &[r#""a""b""#]);
+    assert!(!said(&report, "headed in words of their own"), "{:?}", layout_notes(&report));
+}
+
+/// A field in quotes, its quotes doubled within; an expression isn't one.
+#[test]
+fn a_quoted_name_is_read_with_its_doubled_quotes() {
+    for (written, name) in [
+        (r#""value""#, Some("value")),
+        (r#""a""b""#, Some(r#"a"b"#)),
+        (r#""""""#, Some(r#"""#)),
+        (r#""value" * 2"#, None),
+        (r#""a" || "b""#, None),
+        (r#""""#, None),
+        ("value", None),
+    ] {
+        assert_eq!(super::unquoted_field(written).as_deref(), name, "{written}");
+    }
+}

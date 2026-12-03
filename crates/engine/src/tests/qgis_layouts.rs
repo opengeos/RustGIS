@@ -508,7 +508,7 @@ fn a_tables_columns_are_landed_on_its_layers_fields() {
 /// with the quotes themselves, which QGIS lists first.
 #[test]
 fn a_column_in_quotes_lists_the_field_of_that_name_first() {
-    let import = |fields: &str| {
+    let import_as = |fields: &str, column: &str| {
         let text = format!(
             r#"<qgis version="4.4.0"><title>T</title><projectCrs><spatialrefsys><authid>EPSG:2056</authid></spatialrefsys></projectCrs>
             <layer-tree-group><layer-tree-layer id="places_1" name="Places" checked="Qt::Checked"/></layer-tree-group>
@@ -516,7 +516,7 @@ fn a_column_in_quotes_lists_the_field_of_that_name_first() {
             <Layouts><Layout name="L"><PageCollection><LayoutItem type="65638" position="0,0,mm" size="297,210,mm"/></PageCollection>
             <LayoutItem type="65639" uuid="{{m}}" position="10,10,mm" size="150,100,mm"><Extent xmin="2696300" ymin="1261200" xmax="2698000" ymax="1262475"/></LayoutItem>
             <LayoutMultiFrame type="65649" uuid="{{t}}" vectorLayer="places_1" source="0" showGrid="0"><childFrame uuid="{{f}}"/>
-            <displayColumns><column attribute="&quot;value&quot;" heading=""/></displayColumns><sortColumns><column attribute="&quot;value&quot;" sortOrder="1"/></sortColumns></LayoutMultiFrame>
+            <displayColumns><column attribute="{column}" heading=""/></displayColumns><sortColumns><column attribute="{column}" sortOrder="1"/></sortColumns></LayoutMultiFrame>
             <LayoutItem type="65647" uuid="{{f}}" multiFrame="{{t}}" position="170,10,mm" size="80,40,mm"/></Layout></Layouts></qgis>"#
         );
         let mut s = Session::new(Project::default());
@@ -531,8 +531,12 @@ fn a_column_in_quotes_lists_the_field_of_that_name_first() {
             })
             .expect("a table")
     };
+    let import = |fields: &str| import_as(fields, "&quot;value&quot;");
     let both = import("&amp;field=%22value%22:string&amp;field=value:integer");
     assert_eq!(both, (vec!["\"value\"".to_string()], Some("\"value\"".to_string())));
     let plain = import("&amp;field=value:integer");
     assert_eq!(plain, (vec!["value".to_string()], Some("value".to_string())));
+    // A quote in a field's name, doubled in its quotes: that field.
+    let quoted = import_as("&amp;field=a%22b:string", "&quot;a&quot;&quot;b&quot;");
+    assert_eq!(quoted, (vec!["a\"b".to_string()], Some("a\"b".to_string())));
 }

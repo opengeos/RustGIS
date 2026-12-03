@@ -1539,7 +1539,7 @@ fn land_tables(
         }
         let named = |name: &str| exact.get(name).or_else(|| any_case.get(&name.to_ascii_lowercase())).and_then(|i| ds.fields.get(*i));
         // A column as QGIS wrote it: a field of that name, else one named in double quotes.
-        let field = |name: &str| named(name).or_else(|| unquoted(name).and_then(named));
+        let field = |name: &str| named(name).or_else(|| qgis::unquoted_field(name).and_then(|n| named(&n)));
         let mut kept: Vec<String> = Vec::new();
         let mut shown = std::collections::HashSet::new();
         let mut dropped = 0usize;
@@ -1582,11 +1582,6 @@ fn land_tables(
         }
     }
     Ok(())
-}
-
-/// The name inside `"…"` (a column naming a field in an expression's quotes), when it is one.
-fn unquoted(name: &str) -> Option<&str> {
-    name.strip_prefix('"').and_then(|n| n.strip_suffix('"')).filter(|n| !n.is_empty() && !n.contains('"'))
 }
 
 /// `name` numbered as [`super::numbered`] numbers a name `taken` (`Plan 2`), a page's number kept
