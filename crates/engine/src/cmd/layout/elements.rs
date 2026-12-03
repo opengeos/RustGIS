@@ -1152,8 +1152,24 @@ pub fn add_element_reads_frame(kind: &str) -> bool {
 }
 
 /// Keys read by `layout.addElement` for a north arrow (#3074).
-const ADD_NORTH_ARROW_KEYS: &[&str] =
-    &["layout", "kind", "frame", "x", "y", "w", "h", "background", "style", "fill", "outline", "font", "fallback"];
+const ADD_NORTH_ARROW_KEYS: &[&str] = &[
+    "layout",
+    "kind",
+    "frame",
+    "x",
+    "y",
+    "w",
+    "h",
+    "background",
+    "style",
+    "fill",
+    "outline",
+    "font",
+    "fallback",
+    "halo",
+    "haloColor",
+    "haloWidth",
+];
 
 /// Keys read by `layout.addElement` for a scale bar (#3074).
 const ADD_SCALE_BAR_KEYS: &[&str] = &[
