@@ -509,20 +509,22 @@ impl From<&str> for Failure {
 
 /// Adapter-owned presentation state for one already-admitted archive command. Execution
 /// authority stays in the engine's ReadAhead/Read, never in this result formatter.
-#[cfg(not(target_arch = "wasm32"))]
 pub(crate) struct CommandCompletion {
     before: Vec<(String, Vec<u32>)>,
     said: Said,
 }
-#[cfg(not(target_arch = "wasm32"))]
 impl CommandCompletion {
     pub(crate) fn capture(s: &Session) -> Self {
         Self { before: layer_snap(s), said: Said::now(s) }
     }
+    #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn finish(self, s: &mut Session, result: Result<Value, String>) -> Result<String, String> {
+        self.finish_with_budget(s, result, DEFAULT_OUTPUT_TOKENS)
+    }
+    pub(crate) fn finish_with_budget(self, s: &mut Session, result: Result<Value, String>, tokens: usize) -> Result<String, String> {
         result
-            .map(|value| command_result(s, value, &self.before, &self.said, DEFAULT_OUTPUT_TOKENS))
-            .map_err(|e| error_with_notices(e, s, &self.said, DEFAULT_OUTPUT_TOKENS))
+            .map(|value| command_result(s, value, &self.before, &self.said, tokens))
+            .map_err(|e| error_with_notices(e, s, &self.said, tokens))
     }
 }
 

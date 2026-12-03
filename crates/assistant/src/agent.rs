@@ -52,6 +52,8 @@ pub enum Step {
     Confirm,
     /// Wait this long, then call [`Agent::retry`]: the request failed in a way worth trying again.
     Retry(core::time::Duration),
+    /// Run the admitted read from `Agent::take_read`, then call `Agent::finish_read`.
+    Read,
     /// Nothing until the user writes again.
     Done,
 }
@@ -127,6 +129,7 @@ pub struct Agent {
     /// Exact operations approved for the rest of this conversation and project generation.
     always: Vec<Remembered>,
     pending_policy: Option<Pending>,
+    pending_read: Option<(ToolCall, Option<rustgis_engine::cmd::reads::ReadAhead>)>,
     conversation: u64,
     live: Arc<tools::Live>,
     system: String,
@@ -236,6 +239,7 @@ impl Agent {
             replies: 0,
             always: Vec::new(),
             pending_policy: None,
+            pending_read: None,
             conversation: CONVERSATIONS.fetch_add(1, Ordering::Relaxed),
             live: Arc::new(tools::Live::default()),
             system: base_system.clone() + &skills::catalog(&skills),
@@ -431,6 +435,9 @@ impl Agent {
     /// The call waiting for the user's approval: (summary, reason, whether it may be allowed for
     /// the rest of the conversation).
     pub fn pending(&self, s: &Session) -> Option<(String, String, bool)> {
+        if self.pending_read.is_some() {
+            return None;
+        }
         if let Some(child) = &self.child {
             return child.pending(s).map(|(what, why, always)| (format!("Subagent: {what}"), why, always));
         }
@@ -466,6 +473,9 @@ impl Agent {
     /// answer given to an approval no longer waiting (a second tap, a card drawn frames before)
     /// is refused.
     pub fn asking(&self) -> Option<Asking> {
+        if self.pending_read.is_some() {
+            return None;
+        }
         let State::Calls(q, done) = &self.state else { return None };
         let call = q.front()?;
         let child = match &self.child {
@@ -550,6 +560,7 @@ impl Agent {
         self.last_context.clear();
         self.always.clear();
         self.pending_policy = None;
+        self.pending_read = None;
         self.live.0.store(false, Ordering::SeqCst);
         self.live = Arc::new(tools::Live::default());
         self.conversation = CONVERSATIONS.fetch_add(1, Ordering::Relaxed);
@@ -1024,6 +1035,9 @@ impl Agent {
     /// Runs the waiting calls until one needs approval or none are left.
     fn drain(&mut self, s: &mut Session) -> Step {
         loop {
+            if self.pending_read.is_some() {
+                return Step::Read;
+            }
             let State::Calls(q, _) = &self.state else { return Step::Done };
             let Some(call) = q.front().cloned() else { break };
             // Before anything is asked of the user: a call this subagent may not make is refused.
@@ -1083,6 +1097,40 @@ impl Agent {
         self.send()
     }
 
+    /// Takes the current call's admitted read once, including a delegated child's read.
+    pub fn take_read(&mut self) -> Option<rustgis_engine::cmd::reads::ReadAhead> {
+        if let Some(child) = &mut self.child {
+            return child.take_read();
+        }
+        self.pending_read.as_mut()?.1.take()
+    }
+
+    /// Completes only this run's pending call, then resumes its batch. Stopped conversations
+    /// discard late reads before landing; the engine rechecks the original ingress owner.
+    pub fn finish_read(&mut self, generation: u64, read: Result<rustgis_engine::cmd::reads::Read, String>, s: &mut Session) -> Step {
+        self.guard(|a| {
+            if generation != a.generation {
+                return Step::Done;
+            }
+            if let Some(child) = &mut a.child {
+                let step = child.finish_read(child.generation(), read, s);
+                return a.after_child(step, s);
+            }
+            let Some((call, _)) = a.pending_read.take() else {
+                return Step::Done;
+            };
+            let completion = tools::CommandCompletion::capture(s);
+            let answer = read.and_then(|read| rustgis_engine::cmd::reads::read_land(s, read));
+            let answer = completion.finish_with_budget(s, answer, a.config.tool_output_token_limit);
+            let (content, error) = match answer {
+                Ok(text) => (text, false),
+                Err(text) => (text, true),
+            };
+            a.record(call, content.clone(), content, error, Vec::new());
+            a.drain(s)
+        })
+    }
+
     /// Runs (or declines) the first waiting call and records its result.
     fn run_front(&mut self, s: &mut Session, allow: bool) {
         let tokens = self.config.tool_output_token_limit;
@@ -1090,6 +1138,23 @@ impl Agent {
         let State::Calls(q, _) = &mut self.state else { return };
         let Some(call) = q.pop_front() else { return };
         let permit = self.pending_policy.take().filter(|_| allow).map(Pending::allow);
+        // Identify's source reads retain this exact scope and permit. The adapter waits for
+        // their real completion; neither the model nor the UI receives a pending pixel as data.
+        if allow
+            && call.name == "run_command"
+            && call.args.get("command").and_then(serde_json::Value::as_str).map(str::trim) == Some("identify")
+            && call.args.get("params").and_then(|p| p.get("defer")).and_then(serde_json::Value::as_bool) != Some(true)
+            && s.map().layers.iter().any(|l| l.raster.as_ref().is_some_and(|r| r.reads_in_place()))
+        {
+            let ahead = tools::policy_call(&call)
+                .and_then(|c| c.ok_or_else(|| "missing identify call".to_string()))
+                .and_then(|engine| s.start_scoped_archive_read(self.scope(), &engine, permit));
+            match ahead {
+                Ok(ahead) => self.pending_read = Some((call, Some(ahead))),
+                Err(error) => self.record(call, error.clone(), error, true, Vec::new()),
+            }
+            return;
+        }
         let was_on = s.extensions().is_on(rustgis_engine::extensions::ASSISTANT.id);
         let (content, error, images) = if allow {
             match self.run_tool(s, &call, tokens, permit) {
@@ -1360,6 +1425,7 @@ impl Agent {
     pub fn stop(&mut self) {
         self.live.0.store(false, Ordering::SeqCst);
         self.pending_policy = None;
+        self.pending_read = None;
         // A paused run is ended too: Continue doesn't come back for it.
         self.paused = false;
         if !self.busy() {
@@ -1426,6 +1492,7 @@ impl Agent {
     fn halt(&mut self, why: Entry, queued: &str, interrupted: &str) {
         self.live.0.store(false, Ordering::SeqCst);
         self.pending_policy = None;
+        self.pending_read = None;
         if let Some(child) = self.child.take() {
             self.usage.add(child.usage);
         }
@@ -1605,6 +1672,13 @@ pub fn run_blocking_with<E: Into<crate::Error>>(
                 let r = send(&req);
                 agent.receive_result(g, r.map_err(Into::into), s)
             }
+            Step::Read => {
+                let result = agent
+                    .take_read()
+                    .ok_or_else(|| "the read was already taken".to_string())
+                    .and_then(|read| read.run(&rustgis_engine::analysis::control::Control::new()));
+                agent.finish_read(agent.generation(), result, s)
+            }
             Step::Confirm => {
                 let allow = agent.pending(s).is_some_and(|(what, why, access)| confirm(&what, &why, access));
                 match agent.asking() {
@@ -1638,6 +1712,72 @@ mod tests {
         let mut c = Config::from_env("openai");
         c.key = "k".into();
         c
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn identify_waits_for_its_admitted_read_before_running_the_batch_suffix() {
+        use rustgis_engine::data::raster::{ColorHint, Crs, GeoTransform, Raster};
+        for stop in [false, true] {
+            let mut s = Session::new(Project::default());
+            let raster = Raster::new(
+                "pixel",
+                1,
+                1,
+                vec![vec![7.]],
+                GeoTransform { origin_x: 10., origin_y: 46., pixel_width: 1., pixel_height: -1. },
+                Crs::LonLat,
+                None,
+                ColorHint::Gray,
+                "Float32",
+            )
+            .unwrap();
+            let mut layer = rustgis_engine::map::raster::RasterLayer::from_path(raster, "/nonexistent-rustgis-point/pixel.tif");
+            layer.in_place = true;
+            s.map_mut().add_raster("pixel", layer);
+            let mut a = Agent::new(test_cfg(), &s);
+            assert!(matches!(a.ask("identify", &s), Step::Send(_)));
+            let tool = |id: &str, name: &str, args: serde_json::Value| json!({"id":id,"type":"function","function":{"name":name,"arguments":args.to_string()}});
+            let response = json!({"choices":[{"message":{"role":"assistant","content":null,"tool_calls":[
+                tool("pixel","run_command",json!({"command":"identify","params":{"lon":10.5,"lat":45.5}})),
+                tool("suffix","list_layers",json!({}))
+            ]}}]});
+            let step = a.receive(
+                a.generation(),
+                Ok(HttpResponse { status: 200, body: response.to_string().into_bytes(), headers: vec![] }),
+                &mut s,
+            );
+            assert_eq!(step, Step::Confirm, "a source read needs the original file approval");
+            let asked = a.asking().unwrap();
+            assert_eq!(a.decide(&asked, true, false, &mut s), Some(Step::Read));
+            assert!(!a.transcript.iter().any(|entry| matches!(entry, Entry::Tool { .. })));
+            let ahead = a.take_read().unwrap();
+            if stop {
+                a.stop();
+            }
+            let answer = ahead.run(&rustgis_engine::analysis::control::Control::new());
+            let step = a.finish_read(a.generation(), answer, &mut s);
+            if stop {
+                assert_eq!(step, Step::Done);
+                assert!(
+                    !a.transcript
+                        .iter()
+                        .any(|entry| matches!(entry,Entry::Tool { name,result,.. } if name=="list_layers" && !result.contains("Stopped")))
+                );
+            } else {
+                assert!(matches!(step, Step::Send(_)));
+                let tools: Vec<_> = a
+                    .transcript
+                    .iter()
+                    .filter_map(|entry| match entry {
+                        Entry::Tool { name, result, .. } => Some((name.as_str(), result.as_str())),
+                        _ => None,
+                    })
+                    .collect();
+                assert_eq!(tools.iter().map(|(name, _)| *name).collect::<Vec<_>>(), ["run_command", "list_layers"]);
+                assert!(tools[0].1.contains("pixelState") && tools[0].1.contains("failed"));
+            }
+        }
     }
 
     /// An agent thread's report goes on with the run it belongs to, so a chain of reports and

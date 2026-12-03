@@ -94,6 +94,8 @@ pub struct Popup {
     pub asks: Vec<Ask>,
     /// When it opened: it waits for the WMS layers' answers up to [`ASK_WAIT`] from then.
     since: web_time::Instant,
+    pixel_read: Option<crate::Slot<Result<rustgis_engine::cmd::reads::Read, String>>>,
+    pixel_control: std::sync::Arc<rustgis_engine::analysis::control::Control>,
 }
 
 /// How long a pop-up waits for the WMS layers asked before it shows what was found: then their
@@ -156,7 +158,17 @@ impl Popup {
             let request = Some(url.to_string());
             asks.push(Ask { layer, also: Vec::new(), capabilities, request, slot });
         }
-        Popup { info, at, index: 0, map, opened, asks, since: web_time::Instant::now() }
+        Popup {
+            info,
+            at,
+            index: 0,
+            map,
+            opened,
+            asks,
+            since: web_time::Instant::now(),
+            pixel_read: None,
+            pixel_control: rustgis_engine::analysis::control::Control::stoppable(),
+        }
     }
 
     /// Whether it waits for the WMS layers asked, to show their answers and what was found
@@ -164,6 +176,105 @@ impl Popup {
     /// place.
     fn asking(&self) -> bool {
         !self.asks.is_empty() && self.since.elapsed() < ASK_WAIT
+    }
+}
+
+impl Drop for Popup {
+    fn drop(&mut self) {
+        self.pixel_control.cancel();
+    }
+}
+
+pub(crate) fn start_pixel_read(app: &mut RustGisApp, params: &Value) {
+    let Some(popup) = &mut app.map.popup else {
+        return;
+    };
+    if !results_of(&popup.info).iter().any(|v| v["pixelState"] == "pending") {
+        return;
+    }
+    let slot = crate::Slot::default();
+    let out = slot.clone();
+    let ahead = match rustgis_engine::cmd::reads::read_ahead(&mut app.session, "identify", params) {
+        Ok(ahead) => ahead,
+        Err(error) => {
+            fail_pixels(&mut popup.info, &error);
+            return;
+        }
+    };
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let control = popup.pixel_control.clone();
+        let diagnostics = app.session.diagnostics.capture();
+        crate::work_off_frame("identify-pixels", &slot, move || {
+            let _diagnostics = diagnostics.enter();
+            *out.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(ahead.run(&control));
+        });
+    }
+    #[cfg(target_arch = "wasm32")]
+    ahead.run_async(Box::new(move |answer| {
+        *out.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(answer);
+        cache::notify();
+    }));
+    popup.pixel_read = Some(slot);
+}
+
+fn fail_pixels(info: &mut Value, error: &str) {
+    if info["pixelState"] == "pending" {
+        info["pixelState"] = json!("failed");
+        info["pixelError"] = json!(error);
+    }
+    if let Some(results) = info.get_mut("results").and_then(Value::as_array_mut) {
+        for value in results {
+            fail_pixels(value, error);
+        }
+    }
+}
+
+fn follow_pixels(app: &mut RustGisApp, ctx: &egui::Context) {
+    let Some(popup) = &mut app.map.popup else {
+        return;
+    };
+    let Some(slot) = &popup.pixel_read else {
+        return;
+    };
+    let answer = slot.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take();
+    let Some(answer) = answer else {
+        ctx.request_repaint();
+        return;
+    };
+    popup.pixel_read = None;
+    if popup.opened != app.session.opened || popup.map != app.session.project.active_map {
+        return;
+    }
+    let answer = answer.and_then(|read| rustgis_engine::cmd::reads::read_land(&mut app.session, read));
+    match answer {
+        Ok(info) => {
+            // WMS answers may have arrived while the pixels were read. Replace only the
+            // placeholders, preserving those answers and their ordering.
+            let values = info.get("results").and_then(Value::as_array).map(Vec::as_slice).unwrap_or_else(|| std::slice::from_ref(&info));
+            let replace = |value: &mut Value| {
+                if value["pixelState"] == "pending"
+                    && let Some(answer) = values.iter().find(|v| v["layerId"] == value["layerId"])
+                {
+                    let results = value.as_object_mut().and_then(|o| o.remove("results"));
+                    let asks = value.as_object_mut().and_then(|o| o.remove("featureInfo"));
+                    *value = answer.clone();
+                    if let Some(results) = results {
+                        value["results"] = results;
+                    }
+                    if let Some(asks) = asks {
+                        value["featureInfo"] = asks;
+                    }
+                }
+            };
+            replace(&mut popup.info);
+            if let Some(results) = popup.info.get_mut("results").and_then(Value::as_array_mut) {
+                for value in results {
+                    replace(value);
+                }
+            }
+        }
+        Err(error) => fail_pixels(&mut popup.info, &error),
     }
 }
 
@@ -3601,7 +3712,10 @@ fn interact(app: &mut RustGisApp, ui: &mut Ui, resp: &egui::Response, rect: Rect
                 }
             }
             Tool::Explore => {
-                let r = app.session.run("identify", &json!({"lon": c.x, "lat": c.y, "tolerancePx": 5}));
+                let params = json!({"lon": c.x, "lat": c.y, "tolerancePx": 5});
+                let mut deferred = params.clone();
+                deferred["defer"] = json!(true);
+                let r = app.session.run("identify", &deferred);
                 app.map.popup = match r {
                     Ok(v) if !v.is_null() => {
                         select_first_found(app, &v);
@@ -3612,6 +3726,7 @@ fn interact(app: &mut RustGisApp, ui: &mut Ui, resp: &egui::Response, rect: Rect
                         None
                     }
                 };
+                start_pixel_read(app, &params);
             }
             Tool::Select => {
                 let mode = ui.input(|i| {
@@ -4523,6 +4638,7 @@ fn follow_asks(app: &mut RustGisApp, ctx: &egui::Context) {
 }
 
 fn popup(app: &mut RustGisApp, ui: &mut Ui, rect: Rect) {
+    follow_pixels(app, ui.ctx());
     follow_asks(app, ui.ctx());
     follow_popup(app);
     let Some(pp) = &app.map.popup else { return };
@@ -4534,6 +4650,8 @@ fn popup(app: &mut RustGisApp, ui: &mut Ui, rect: Rect) {
     }
     // Waiting for the WMS layers' answers, it shows none of the results yet.
     let asking = pp.asking();
+    #[cfg(not(target_arch = "wasm32"))]
+    let pixel_control = pp.pixel_read.is_some().then(|| pp.pixel_control.clone());
     let results = if asking { 0 } else { pp.info["results"].as_array().map_or(0, Vec::len) };
     let index = pp.index.min(results.saturating_sub(1));
     let info = if asking {
@@ -4558,6 +4676,21 @@ fn popup(app: &mut RustGisApp, ui: &mut Ui, rect: Rect) {
         info["layer"].as_str().unwrap_or("").to_string()
     };
     let mut attrs = info["attributes"].as_object().cloned().unwrap_or_default();
+    match info["pixelState"].as_str() {
+        Some("pending") => {
+            attrs.insert(tl!("Status").into(), json!(tl!("Reading full-resolution pixel…")));
+        }
+        Some("failed") => {
+            attrs.insert(tl!("Read failed").into(), json!(info["pixelError"].as_str().unwrap_or(tl!("The pixel could not be read"))));
+        }
+        Some("no-data") => {
+            attrs.insert(tl!("Status").into(), json!(tl!("NoData at full resolution")));
+        }
+        _ => {}
+    }
+    if info["rounded"].as_u64().unwrap_or(0) > 0 {
+        attrs.insert(tl!("Precision").into(), json!(tl!("Values rounded to f32")));
+    }
     // A picture value (a photo's thumbnail) shows as the picture, not as its text.
     let picture_key = attrs.iter().find(|(_, v)| v.as_str().is_some_and(is_picture)).map(|(k, _)| k.clone());
     let picture = picture_key.and_then(|k| attrs.remove(&k)).and_then(|v| v.as_str().map(|s| picture_texture(app, ui.ctx(), s)));
@@ -4627,6 +4760,12 @@ fn popup(app: &mut RustGisApp, ui: &mut Ui, rect: Rect) {
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Min), |ui| {
                             if ui.add(egui::Button::new(tl!("×")).frame(false)).clicked() {
                                 close = true;
+                            }
+                            #[cfg(not(target_arch = "wasm32"))]
+                            if let Some(control) = &pixel_control
+                                && ui.button(tl!("Cancel")).clicked()
+                            {
+                                control.cancel();
                             }
                             // A pixel of several bands: add it to the spectral profile.
                             if spectral.is_some() {
@@ -5881,6 +6020,49 @@ fn clear_selection_quietly(app: &mut RustGisApp) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn full_resolution_pixel_completion_keeps_later_wms_answers() {
+        use rustgis_engine::data::raster::{ColorHint, Crs, GeoTransform, Raster};
+        let mut app = RustGisApp::new(rustgis_engine::Session::new(rustgis_engine::Project::default()));
+        let raster = Raster::new(
+            "pixel",
+            1,
+            1,
+            vec![vec![7.]],
+            GeoTransform { origin_x: 10., origin_y: 46., pixel_width: 1., pixel_height: -1. },
+            Crs::LonLat,
+            None,
+            ColorHint::Gray,
+            "Float32",
+        )
+        .unwrap();
+        let mut layer = rustgis_engine::map::raster::RasterLayer::from_path(raster, "/nonexistent-rustgis-point/pixel.tif");
+        layer.in_place = true;
+        app.session.map_mut().add_raster("pixel", layer);
+        let params = json!({"lon":10.5,"lat":45.5});
+        let pending = app.session.run("identify", &json!({"lon":10.5,"lat":45.5,"defer":true})).unwrap();
+        assert_eq!(pending["pixelState"], "pending");
+        assert!(pending.get("attributes").is_none());
+        let ahead = rustgis_engine::cmd::reads::read_ahead(&mut app.session, "identify", &params).unwrap();
+        let answer = ahead.run(&rustgis_engine::analysis::control::Control::new());
+        let remote = json!({"tileLayer":"remote","attributes":{"name":"Later answer"}});
+        let mut info = pending.clone();
+        info["results"] = json!([pending, remote]);
+        let mut popup = Popup::new(info, Coord::new(10.5, 45.5), app.session.project.active_map, app.session.opened);
+        let slot = crate::Slot::default();
+        *slot.lock().unwrap() = Some(answer);
+        popup.pixel_read = Some(slot);
+        app.map.popup = Some(popup);
+        follow_pixels(&mut app, &egui::Context::default());
+        let info = &app.map.popup.as_ref().unwrap().info;
+        assert_eq!(info["pixelState"], "failed");
+        assert_eq!(info["results"][0]["pixelState"], "failed");
+        assert_eq!(info["results"][1], remote);
+        assert_eq!(info["results"].as_array().unwrap().len(), 2);
+        assert!(info.get("attributes").is_none());
+    }
 
     /// The graphics card running out of memory doesn't close the app (#1777): it's noted, and
     /// the map then leaves the GPU for the CPU with a notice, its GPU resources let go. Once:

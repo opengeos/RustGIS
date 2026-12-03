@@ -141,6 +141,20 @@ pub(super) fn command(s: &crate::cmd::InputContext<'_>, spec: &CommandSpec, para
             }
         }
     }
+    if spec.id == "identify"
+        && params.get("defer").and_then(Value::as_bool) != Some(true)
+        && let Some(select) = spec.inputs
+        && let Ok(inputs) = select(s, params)
+    {
+        for (map, id) in inputs.layers {
+            if let Some(layer) = s.project.maps.iter().find(|m| m.instance_id() == map).and_then(|m| m.layer(id))
+                && layer.raster.as_ref().is_some_and(|r| r.reads_in_place())
+                && let Some(path) = layer.raster.as_ref().and_then(|r| r.path.as_deref())
+            {
+                effects = effects.with(if rustgis_data::source::is_remote_name(path) { Effect::Network } else { Effect::Files });
+            }
+        }
+    }
     if spec.id == "layer.loadAll"
         && let Some(source) = layer.and_then(|layer| layer.source.as_ref())
     {

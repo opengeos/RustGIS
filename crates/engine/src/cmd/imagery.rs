@@ -1423,6 +1423,19 @@ fn spectral(s: &mut Session, p: &Value) -> CmdResult {
         (false, false) => None,
     };
     let v = spectral_read(s, p, &r, zone)?;
+    if s.map().layer(s.layer_id(p)?).is_some_and(|l| l.raster.as_ref().is_some_and(|r| r.reads_in_place())) {
+        let kind = if zone.is_some() { "spectral zone" } else { "spectral point" };
+        s.notify_text(
+            crate::notice_text::NoticeText::format(
+                "{layer}: 1 {kind} read uses the overview's values, not full-resolution samples",
+                [
+                    ("layer", s.map().layer(s.layer_id(p)?).map(|l| l.name.clone()).unwrap_or_else(|| r.name.clone()).into()),
+                    ("kind", crate::notice_text::NoticeText::term(kind)),
+                ],
+            ),
+            false,
+        );
+    }
     if let Some(what) = left_out {
         let read = if zone.is_some() { "the zone's mean is read" } else { "points are read" };
         s.notify(format!("{}: {what} left out: {read}", r.name), false);
