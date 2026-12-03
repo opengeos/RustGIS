@@ -1490,7 +1490,11 @@ fn inline(ui: &Ui, text: &str, t: &Tokens, size: f32, heading: bool) -> egui::te
         {
             buf.push_str(&symbols);
             rest = rest.get(end + 2..).unwrap_or("");
-        } else if c == '*' && (italic || rest.get(1..).is_some_and(|r| !r.starts_with(' '))) {
+        } else if c == '*'
+            && (rest.get(1..).is_some_and(|r| !r.starts_with(' '))
+                // An open italic closes at a `*` after text, whatever follows; `5 * 3` keeps its `*`.
+                || italic && !text.get(..text.len() - rest.len()).unwrap_or("").ends_with(char::is_whitespace))
+        {
             // An opening `*` comes before a word; a closing one may come before a space (`*x* |`).
             flush(&mut runs, &mut buf, bold, italic);
             italic = !italic;
@@ -3645,17 +3649,18 @@ pub(crate) mod tests {
     #[test]
     fn a_reply_shows_table_markup_rules_and_tex_arrows_laid_out() {
         use egui_kittest::kittest::Queryable;
-        let reply = "| 類別 | 顏色 | 縣市 |\n\
+        let reply = "| Class | Colour | County |\n\
                      |---|---|---|\n\
-                     | **2-2** | `■ #D9CD86` (米黃) | **新北市、苗栗縣** |\n\
-                     | 1-3 | *幼年低、高齡高* | 基隆市 |\n\
+                     | **2-2** | `■ #D9CD86` (beige) | **Shelby, Tipton** |\n\
+                     | 1-3 | *young low, old high* | Fayette |\n\
                      \n\
                      ---\n\
                      \n\
-                     1. 綠色系軸向（X 軸）：自左向右（1 $\\rightarrow$ 3），幼年人口比例越高。";
+                     1. Green axis (X): left to right (1 $\\rightarrow$ 3), more young people.";
         let h = chat(vec![Entry::Assistant(reply.into())], "m");
         // Each cell is a label of its own, its markup laid out (an italic ends before a space).
-        let columns = [["類別", "2-2", "1-3"], ["顏色", "■ #D9CD86 (米黃)", "幼年低、高齡高"], ["縣市", "新北市、苗栗縣", "基隆市"]];
+        let columns =
+            [["Class", "2-2", "1-3"], ["Colour", "■ #D9CD86 (beige)", "young low, old high"], ["County", "Shelby, Tipton", "Fayette"]];
         let mut lefts = Vec::new();
         for column in columns {
             let x: Vec<f32> = column.iter().map(|cell| h.get_by_label(cell).rect().left()).collect();
@@ -3663,7 +3668,7 @@ pub(crate) mod tests {
             lefts.push(x[0]);
         }
         assert!(lefts.windows(2).all(|w| w[0] < w[1]), "columns left to right: {lefts:?}");
-        assert!(h.query_by_label_contains("（1 → 3）").is_some(), "the TeX arrow as a character");
+        assert!(h.query_by_label_contains("(1 → 3)").is_some(), "the TeX arrow as a character");
         for markup in ["**", "`■", "$\\rightarrow", "---", "│", "|---"] {
             assert!(h.query_by_label_contains(markup).is_none(), "{markup} is shown as written");
         }
@@ -3673,16 +3678,28 @@ pub(crate) mod tests {
     #[test]
     fn a_square_before_a_coloured_code_span_is_not_doubled() {
         use egui_kittest::kittest::Queryable;
-        let h = chat(vec![Entry::Assistant("圖例：■ `#4A90D9` 藍、`#E07B39` 橘、■ **#D9CD86** 米、■ *#00FF00* 綠".into())], "m");
-        assert!(h.query_by_label_contains("圖例：■ #4A90D9 藍、■ #E07B39 橘、■ #D9CD86 米、■ #00FF00 綠").is_some(), "one square each");
+        let h =
+            chat(vec![Entry::Assistant("Legend: ■ `#4A90D9` blue, `#E07B39` orange, ■ **#D9CD86** beige, ■ *#00FF00* green".into())], "m");
+        assert!(
+            h.query_by_label_contains("Legend: ■ #4A90D9 blue, ■ #E07B39 orange, ■ #D9CD86 beige, ■ #00FF00 green").is_some(),
+            "one square each"
+        );
     }
 
     /// Dollars that are money stay as written; a `$…$` with a symbol in it is the symbol.
     #[test]
     fn money_stays_as_written_beside_tex() {
         use egui_kittest::kittest::Queryable;
-        let h = chat(vec![Entry::Assistant("價格 $5 \\times 3 and $10，箭頭 $\\to$ 下一步".into())], "m");
-        assert!(h.query_by_label_contains("價格 $5 \\times 3 and $10，箭頭 → 下一步").is_some(), "money kept, TeX read");
+        let h = chat(vec![Entry::Assistant("Price $5 \\times 3 and $10, arrow $\\to$ next".into())], "m");
+        assert!(h.query_by_label_contains("Price $5 \\times 3 and $10, arrow → next").is_some(), "money kept, TeX read");
+    }
+
+    /// A `*` after a space inside an italic is a literal one; the italic closes at the last.
+    #[test]
+    fn a_spaced_star_inside_an_italic_is_kept() {
+        use egui_kittest::kittest::Queryable;
+        let h = chat(vec![Entry::Assistant("*5 * 3* and *x* | y".into())], "m");
+        assert!(h.query_by_label_contains("5 * 3 and x | y").is_some(), "the middle star is shown");
     }
 
     /// A row of dashes after the divider is data, `||x|` is an empty first cell and `\|` a `|` in
@@ -3690,16 +3707,16 @@ pub(crate) mod tests {
     #[test]
     fn dash_rows_empty_cells_and_escaped_bars_stay_in_their_columns() {
         use egui_kittest::kittest::Queryable;
-        let reply = "| 名稱 | 數量 |\n|---|---|\n| - | - |\n|| 乙 |\n| 甲 \\| 丙 | 3 |";
+        let reply = "| Name | Count |\n|---|---|\n| - | - |\n|| beta |\n| alpha \\| gamma | 3 |";
         let h = chat(vec![Entry::Assistant(reply.into())], "m");
         let left = |label: &str| h.get_by_label(label).rect().left();
-        let (first, second) = (left("名稱"), left("數量"));
+        let (first, second) = (left("Name"), left("Count"));
         let mut dashes: Vec<f32> = h.query_all_by_label("-").map(|n| n.rect().left()).collect();
         dashes.sort_by(f32::total_cmp);
         assert_eq!(dashes.len(), 2, "the row of dashes is shown");
         assert!((dashes[0] - first).abs() < 0.5 && (dashes[1] - second).abs() < 0.5, "dashes at {dashes:?}");
-        assert!((left("乙") - second).abs() < 0.5, "乙 in the second column");
-        assert!((left("甲 | 丙") - first).abs() < 0.5, "an escaped bar stays in its cell");
+        assert!((left("beta") - second).abs() < 0.5, "beta in the second column");
+        assert!((left("alpha | gamma") - first).abs() < 0.5, "an escaped bar stays in its cell");
         assert!((left("3") - second).abs() < 0.5, "3 in the second column");
     }
 
