@@ -1794,8 +1794,8 @@ pub fn legend_fitted_mm(
     })
 }
 
-/// The width in mm [`legend`] draws `title` in, in a legend whose text is `text_size` points
-/// (#3095).
+/// The width in mm [`legend`] draws `title` in, in a publication's legend whose text is
+/// `text_size` points (#3095): it takes no font of its own, so this measures in the sans.
 pub fn legend_title_width_mm(title: &str, text_size: f64) -> f64 {
     f64::from(text::measure(title, LEGEND_TITLE_PT * legend_size(text_size), true)) / PT_PER_MM
 }

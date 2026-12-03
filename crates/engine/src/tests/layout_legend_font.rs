@@ -145,17 +145,24 @@ fn a_legends_font_requires_its_capability_wherever_it_is_saved() {
     }
 }
 
+/// A file's `font` is read as a text's, north arrow's and scale bar's: one that isn't a family
+/// is refused rather than drawn in the sans and saved without, and a name that isn't text is none.
 #[test]
-fn a_files_unreadable_font_is_read_as_the_sans() {
+fn a_files_font_is_read_as_a_scale_bars() {
     let (s, legend) = laid_out();
-    for (family, name) in [(json!("Wingdings"), Value::Null), (json!(7), json!(["x"])), (Value::Null, json!(4))] {
+    let read = |key: &str, value: Value| {
         let mut layout = serde_json::to_value(&s.project.layouts[0]).unwrap();
         let e = layout["elements"].as_array_mut().unwrap().iter_mut().find(|e| e["id"] == json!(legend)).unwrap();
-        e["kind"]["Legend"]["font"] = family.clone();
-        e["kind"]["Legend"]["font_name"] = name.clone();
-        let read: rustgis_map::layout::Layout = serde_json::from_value(layout).unwrap_or_else(|e| panic!("{family} {name}: {e}"));
-        assert_eq!(read, s.project.layouts[0], "{family} {name}");
+        e["kind"]["Legend"][key] = value;
+        serde_json::from_value::<rustgis_map::layout::Layout>(layout)
+    };
+    for family in [json!("Wingdings"), json!(7), Value::Null] {
+        assert!(read("font", family.clone()).is_err(), "{family}");
     }
+    for name in [json!(4), json!(["x"]), Value::Null] {
+        assert_eq!(read("font_name", name.clone()).unwrap(), s.project.layouts[0], "{name}");
+    }
+    assert_eq!(read("font", json!("sans")).unwrap(), s.project.layouts[0]);
 }
 
 #[test]

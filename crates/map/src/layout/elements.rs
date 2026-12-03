@@ -215,8 +215,8 @@ pub enum ElementKind {
         #[serde(default = "legend_patch_height", skip_serializing_if = "is_legend_patch_height")]
         patch_height: f64,
         /// The family of all its texts (#3639), as a text's `font`; left out when sans, so layouts
-        /// saved before keep their bytes. A file's unknown one is read as the sans.
-        #[serde(default, deserialize_with = "de_font_family", skip_serializing_if = "is_sans")]
+        /// saved before keep their bytes.
+        #[serde(default, skip_serializing_if = "is_sans")]
         font: FontFamily,
         /// An installed family for them, as a text's `font_name`.
         #[serde(default, deserialize_with = "crate::symbology::de_font", skip_serializing_if = "Option::is_none")]
