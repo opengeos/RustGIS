@@ -61,7 +61,7 @@ pub(crate) fn run_add_url(app: &mut RustGisApp, params: Value, origin: Option<&s
     with_origin(app, origin, |app| app.run("ui.addUrl", params))
 }
 
-/// Runs `add` (a `ui.addUrl` the app runs itself) for a dataset of the connection named `origin`.
+/// Runs `add` (a `ui.addUrl` via `run_add_url`, or an `add_url` call) for a dataset of the connection named `origin`.
 pub(crate) fn with_origin<T>(app: &mut RustGisApp, origin: Option<&str>, add: impl FnOnce(&mut RustGisApp) -> T) -> T {
     app.ui.connection_tree.origin = origin.map(str::to_string);
     let r = add(app);
