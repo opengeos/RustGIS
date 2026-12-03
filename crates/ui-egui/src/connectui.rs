@@ -6,7 +6,7 @@
 //! to connect. The choice is remembered: the relay starts with the app. An empty conversation
 //! offers the view once when an agent is installed here; nothing is turned on for the user.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use egui::RichText;
@@ -207,9 +207,29 @@ fn shell_arg(text: &str) -> String {
     format!("'{escaped}'")
 }
 
-/// `rustgis-cli` beside the app, or its name (for a PATH lookup) when it isn't there.
+/// The installed CLI, or its name for the agent to look up in its environment.
 fn cli() -> String {
-    agentthreads::cli().map_or_else(|| CLI_NAME.to_string(), |p| p.display().to_string())
+    installed_cli(std::env::current_exe().ok().as_deref()).map_or_else(|| CLI_NAME.to_string(), |p| p.display().to_string())
+}
+
+/// Checks the app's sibling and the fixed macOS installation paths. Only the copied instructions
+/// can fall back to a program name.
+fn installed_cli(app_exe: Option<&Path>) -> Option<PathBuf> {
+    let beside = app_exe.and_then(agentthreads::cli_beside);
+    #[cfg(target_os = "macos")]
+    let beside = beside.or_else(|| {
+        let brew = if cfg!(target_arch = "aarch64") { "/opt/homebrew" } else { "/usr/local" };
+        macos_cli(std::env::home_dir().as_deref(), Path::new(brew))
+    });
+    beside
+}
+
+#[cfg(any(target_os = "macos", all(test, unix)))]
+fn macos_cli(home: Option<&Path>, brew_prefix: &Path) -> Option<PathBuf> {
+    // The standalone archive install and Homebrew's version-independent formula path.
+    let manual = home.filter(|path| path.is_absolute()).map(|home| home.join(".local/bin/rustgis-cli"));
+    let brew = brew_prefix.join("opt/rustgis-cli/bin/rustgis-cli");
+    manual.into_iter().chain([brew]).find(|path| path.is_file())
 }
 
 /// A line to copy: shown in monospace, with a Copy button.
@@ -414,8 +434,7 @@ fn status(app: &mut RustGisApp, ui: &mut egui::Ui, t: &Tokens) {
     let outcome = app.connect.test.as_ref().map(|test| test.outcome.lock().ok().and_then(|o| o.clone()));
     let testing = matches!(outcome, Some(None));
     let names = relay.client_names();
-    // The test's own connection isn't an agent's.
-    let n = relay.attached_clients().saturating_sub(usize::from(testing)).max(names.len());
+    let n = relay.attached_clients().max(names.len());
     let count = n.to_string();
     let said = if n == 0 {
         tl!("No agent is connected.").to_string()
@@ -448,7 +467,7 @@ fn status(app: &mut RustGisApp, ui: &mut egui::Ui, t: &Tokens) {
     ui.horizontal_wrapped(|ui| {
         let hint = tl!("Starts rustgis-cli as your agent would and asks this app for an answer. It doesn't check the agent's own setup.");
         if ui.add_enabled(!testing, egui::Button::new(tl!("Test connection"))).on_hover_text(hint).clicked() {
-            start_test(app, relay.port(), ui.ctx());
+            start_test(app, relay, ui.ctx());
         }
         if testing {
             ui.spinner();
@@ -467,11 +486,12 @@ fn status(app: &mut RustGisApp, ui: &mut egui::Ui, t: &Tokens) {
 }
 
 /// Tests the relay on `port` off the frame, as an agent would reach it: through `rustgis-cli`.
-fn start_test(app: &mut RustGisApp, port: u16, ctx: &egui::Context) {
+fn start_test(app: &mut RustGisApp, relay: rustgis_assistant::relay::Relay, ctx: &egui::Context) {
+    let port = relay.port();
     let outcome: Slot<Result<(), String>> = Default::default();
     let (slot, ctx) = (outcome.clone(), ctx.clone());
     let spawned = std::thread::Builder::new().name("rustgis-connect-test".into()).spawn(move || {
-        let went = ping_relay(std::env::current_exe().ok().as_deref(), port);
+        let went = ping_relay(std::env::current_exe().ok().as_deref(), &relay);
         if let Ok(mut slot) = slot.lock() {
             *slot = Some(went);
         }
@@ -538,10 +558,23 @@ fn attach_args(port: Option<u16>) -> Vec<String> {
     args
 }
 
-/// The connection test always uses the CLI beside the app and the current relay's exact port.
-fn ping_relay(app_exe: Option<&Path>, port: u16) -> Result<(), String> {
-    let program = app_exe.and_then(agentthreads::cli_beside).ok_or_else(|| tl!("rustgis-cli isn't beside RustGIS").to_string())?;
-    ping(&program, &attach_args(Some(port)), TEST_WAIT)
+/// The connection test targets this relay's exact port with a ping-only grant.
+fn ping_relay(app_exe: Option<&Path>, relay: &rustgis_assistant::relay::Relay) -> Result<(), String> {
+    let program = installed_cli(app_exe).ok_or_else(|| {
+        #[cfg(target_os = "macos")]
+        let message = tl!(
+            "Install rustgis-cli with brew install opengeos/rustgis/rustgis-cli in the standard Homebrew location, or place the release's rustgis-cli in ~/.local/bin."
+        );
+        #[cfg(not(target_os = "macos"))]
+        let message = tl!("rustgis-cli isn't beside RustGIS");
+        message.to_string()
+    })?;
+    let grant = relay.grant_probe()?;
+    let token_file =
+        grant.token_file().to_str().ok_or_else(|| tl!("The connection test's token file path isn't valid text").to_string())?;
+    let mut args = attach_args(Some(relay.port()));
+    args.extend(["--token-file".to_string(), token_file.to_string()]);
+    ping(&program, &args, TEST_WAIT)
 }
 
 /// A copied configuration follows the CLI's default when the relay uses the standard port.
@@ -588,6 +621,13 @@ fn instructions(app: &RustGisApp, ui: &mut egui::Ui) {
     let [claude, codex] = register_commands(&cli, &args);
     copyable(ui, &claude, tl!("Copy Claude Code command"));
     copyable(ui, &codex, tl!("Copy Codex command"));
+    if port == rustgis_assistant::relay::DEFAULT_PORT {
+        let note = crate::i18n::fmt(
+            "If your agent sets RUSTGIS_MCP_PORT to another port, add {port} after --attach to connect here.",
+            &[("port", &port.to_string())],
+        );
+        ui.label(RichText::new(note).small());
+    }
     // Clients that speak MCP over HTTP: registered with the stable token, kept off the screen.
     if let Some(http) = app.relay.as_ref().and_then(|r| r.http_port()) {
         let text = crate::i18n::fmt("Or, for agents that use MCP over HTTP (port {port}):", &[("port", &http.to_string())]);
@@ -884,24 +924,49 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn the_connection_test_only_uses_the_cli_beside_the_app() {
+    fn the_connection_test_attaches_with_its_own_temporary_token() {
         use std::os::unix::fs::PermissionsExt;
         let dir = tempfile::tempdir().unwrap();
         let app_exe = dir.path().join("rustgis");
-        let port = rustgis_assistant::relay::DEFAULT_PORT;
-        assert_eq!(ping_relay(Some(&app_exe), port), Err("rustgis-cli isn't beside RustGIS".to_string()));
+        let relay = rustgis_assistant::relay::Relay::start(0).unwrap();
+        let port = relay.port();
+        #[cfg(not(target_os = "macos"))]
+        assert_eq!(ping_relay(Some(&app_exe), &relay), Err("rustgis-cli isn't beside RustGIS".to_string()));
 
-        // The sibling replies only to a ping aimed at the exact port, even for the default.
+        // The sibling replies only to a ping aimed at this relay with a readable grant file.
+        let used_grant = dir.path().join("used-grant-path");
         let cli = dir.path().join(CLI_NAME);
         let script = format!(
             r#"#!/bin/sh
 read line
-[ "$*" = 'mcp --attach {port}' ] && [ "$line" = '{PING}' ] && echo '{{"jsonrpc":"2.0","id":1,"result":{{}}}}'
-"#
+[ "$1 $2 $3 $4" = 'mcp --attach {port} --token-file' ] && [ -r "$5" ] && [ "$line" = '{PING}' ] || exit 1
+printf '%s' "$5" >{}
+echo '{{"jsonrpc":"2.0","id":1,"result":{{}}}}'
+"#,
+            shell_arg(&used_grant.display().to_string())
         );
         std::fs::write(&cli, script).unwrap();
         std::fs::set_permissions(&cli, std::fs::Permissions::from_mode(0o700)).unwrap();
-        assert_eq!(ping_relay(Some(&app_exe), port), Ok(()));
+        assert_eq!(ping_relay(Some(&app_exe), &relay), Ok(()));
+        let used_grant = std::fs::read_to_string(used_grant).unwrap();
+        assert!(!Path::new(&used_grant).exists(), "the probe grant is cleaned up");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn macos_cli_uses_the_documented_archive_and_homebrew_locations() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("home");
+        let brew = dir.path().join("brew");
+        let manual = home.join(".local/bin/rustgis-cli");
+        let formula = brew.join("opt/rustgis-cli/bin/rustgis-cli");
+        assert_eq!(macos_cli(Some(&home), &brew), None);
+        std::fs::create_dir_all(formula.parent().unwrap()).unwrap();
+        std::fs::write(&formula, "").unwrap();
+        assert_eq!(macos_cli(Some(&home), &brew), Some(formula));
+        std::fs::create_dir_all(manual.parent().unwrap()).unwrap();
+        std::fs::write(&manual, "").unwrap();
+        assert_eq!(macos_cli(Some(&home), &brew), Some(manual));
     }
 
     #[test]

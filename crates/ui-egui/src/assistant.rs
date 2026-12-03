@@ -85,6 +85,8 @@ pub struct AssistantState {
     pub(crate) always: bool,
     /// The approval [`Self::always`] was ticked for.
     pub(crate) always_for: Option<rustgis_assistant::Asking>,
+    /// Show the start of the details when Review it opens the full approval card.
+    pub(crate) reset_approval_scroll: bool,
     pub(crate) loaded: bool,
     /// Settings changed and not yet saved: they are saved once no settings field is being typed in.
     pub(crate) unsaved: bool,

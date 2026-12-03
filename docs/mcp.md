@@ -75,8 +75,9 @@ Then ask, for example:
 ## Managing the open desktop app
 
 By default each agent gets its own project in memory. To drive the project that is open in the
-desktop app instead, open **Analyze › AI Assistant**, click **Connect my agent** under the
-model's name, and tick **Let your Agents Control RustGIS**. The view is part of the AI Assistant
+desktop app instead, open **Analyze › AI Assistant**. If settings opened, click the **Assistant
+settings** gear at the top of the pane to close them. Then click **Connect my agent** under the
+model name and tick **Let your Agents Control RustGIS**. The view is part of the AI Assistant
 pane, so it's there while the
 [AI Assistant extension](user-guide/assistant.md#turning-the-assistant-off) is on
 (the MCP Relay command runs either way). Ticking the box
@@ -86,16 +87,19 @@ this. The agent's own shell, files and web access follow that agent's permission
 controls only what it does through RustGIS.
 
 The view also shows who is connected (the name each agent gives itself) and the last call an agent
-made. **Test connection** runs the `rustgis-cli` installed beside RustGIS and pings the open
-app on its active relay port. A passed test confirms that RustGIS answers through the CLI.
-Give the copied configuration to your agent to connect it.
+made. **Test connection** runs the installed `rustgis-cli` and pings the open app on its active
+relay port. It looks beside RustGIS, and on macOS it also checks `~/.local/bin` and the
+standard Homebrew installation of `rustgis-cli`. See [Installation](installation.md) for the CLI.
+A passed test confirms that RustGIS answers through the CLI. Give the copied configuration
+to your agent to connect it.
 
 While it's ticked, attached agents may also read and
 write files and use the network, without `--yes`. RustGIS remembers the choice and starts the
 relay with the app. The **MCP Relay** command (Help menu, or Command Search with Ctrl+K) starts the
 relay too, without that: attached agents then have the access their `--yes` asks for.
 The relay is off until the box is ticked or that command runs. While it runs, the status bar shows `MCP relay · n attached`,
-where n is the number of authenticated clients. For ten seconds after an attached agent runs a
+where n is the number of authenticated agents. The connection test is excluded from that count.
+For ten seconds after an attached agent runs a
 tool, the label also names it (`MCP relay · 1 attached · layer.addSample`, in red when it failed);
 hovering shows `Stop MCP relay` and the last call with its parameters, and clicking it stops the
 relay. Agents attached through the relay are told, when they connect, that this is the project you
@@ -118,8 +122,10 @@ rustgis-cli mcp --attach --timeout 300   # wait up to 5 minutes for each call (5
 
 The port is 8767 unless the `RUSTGIS_MCP_PORT` environment variable names another, for the app
 and for `--attach` alike (a second copy of RustGIS, or a port another program holds). When the
-port is taken, the relay's error says so and names that variable; a value that isn't a port number
-is an error too, not a quiet fall back to 8767. While the relay runs, the app
+app uses 8767, the copied configuration leaves the port out. If the agent's environment sets
+`RUSTGIS_MCP_PORT` to another port, put `8767` immediately after `--attach` in its command or
+arguments to connect to this app. When the port is taken, the relay's error names that variable.
+A value that isn't a port number is also an error. While the relay runs, the app
 publishes `endpoint.json` in the relay's private folder: `schema`, `host`, `port`, `url`, `pid`,
 `started_at`, the app `version`, the `token_file` path (not the token), the `attach` command, and
 once MCP over HTTP runs, its `http_url` and `http_token_file`.

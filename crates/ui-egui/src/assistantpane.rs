@@ -149,8 +149,12 @@ fn composer_panel(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens, busy: bool, ctx
             // If even the smallest card and composer can't both fit, start at the card and let
             // the user scroll to the message box. A new approval starts at the top again.
             let height = (room - frame.total_margin().sum().y).max(0.0);
+            let salt = ("assistant_composer_scroll", &asked, covered(app));
+            if app.assistant.reset_approval_scroll {
+                reset_scroll(ui, salt);
+            }
             egui::ScrollArea::vertical()
-                .id_salt(("assistant_composer_scroll", asked, covered(app)))
+                .id_salt(salt)
                 .max_height(height)
                 .min_scrolled_height(height)
                 .show(ui, |ui| composer(app, ui, t, busy, ctx, room));
@@ -833,6 +837,12 @@ fn covered(app: &RustGisApp) -> bool {
     app.assistant.settings
 }
 
+/// Start at the top and discard any momentum saved by the old scroll area.
+fn reset_scroll(ui: &Ui, salt: impl egui::AsIdSalt) {
+    let id = ui.make_persistent_id(egui::IdSalt::new(salt));
+    ui.data_mut(|d| d.remove::<egui::scroll_area::State>(id));
+}
+
 /// In a pane too short for a whole approval card and what is open over the conversation: that an
 /// action waits, a way back to it, and Decline. It is never allowed unseen.
 fn waiting_note(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens, asked: &rustgis_assistant::Asking, ctx: &egui::Context) {
@@ -850,6 +860,7 @@ fn waiting_note(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens, asked: &rustgis_a
                         if app.assistant.settings {
                             assistant::toggle_settings(app);
                         }
+                        app.assistant.reset_approval_scroll = true;
                     }
                     if ui.button(tl!("Decline")).clicked() {
                         app.assistant.always = false;
@@ -863,6 +874,7 @@ fn waiting_note(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens, asked: &rustgis_a
 
 fn composer(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens, busy: bool, ctx: &egui::Context, room: f32) {
     let waiting = assistant::pending(app);
+    let reset_approval_scroll = std::mem::take(&mut app.assistant.reset_approval_scroll);
     let approving = waiting.is_some();
     // A long list of agent threads must leave room for the pending approval.
     #[cfg(not(target_arch = "wasm32"))]
@@ -912,16 +924,16 @@ fn composer(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens, busy: bool, ctx: &egu
             ui,
             |ui| {
                 ui.label(RichText::new(tl!("Allow this action?")).font(semibold(12.5)));
-                egui::ScrollArea::vertical()
-                    .max_height(details)
-                    .min_scrolled_height(details)
-                    .id_salt(("assistant_approval", what, why))
-                    .show(ui, |ui| {
-                        approval_details(ui, app, &approval);
-                        if tight {
-                            remember(ui, &mut app.assistant.always);
-                        }
-                    });
+                let salt = ("assistant_approval", what, why);
+                if reset_approval_scroll {
+                    reset_scroll(ui, salt);
+                }
+                egui::ScrollArea::vertical().max_height(details).min_scrolled_height(details).id_salt(salt).show(ui, |ui| {
+                    approval_details(ui, app, &approval);
+                    if tight {
+                        remember(ui, &mut app.assistant.always);
+                    }
+                });
                 if !tight {
                     remember(ui, &mut app.assistant.always);
                 }
@@ -2931,6 +2943,10 @@ pub(crate) mod tests {
     /// The window at `size` with the assistant open, its settings too, and an SQL query waiting
     /// for approval at the given access level, or the newest reply when `access` is `None`.
     fn settings_open(size: egui::Vec2, access: Option<AssistantAccess>) -> egui_kittest::Harness<'static, RustGisApp> {
+        settings_open_with_sql(size, access, "SELECT name FROM Cities")
+    }
+
+    fn settings_open_with_sql(size: egui::Vec2, access: Option<AssistantAccess>, sql: &str) -> egui_kittest::Harness<'static, RustGisApp> {
         let mut app = RustGisApp::with_sample();
         #[cfg(not(target_arch = "wasm32"))]
         {
@@ -2944,7 +2960,7 @@ pub(crate) mod tests {
             assistant::set_access(&mut app, access);
             agent.set_access(access);
             assert!(matches!(agent.ask("Review only", &app.session), Step::Send(_)));
-            let args = serde_json::json!({"command": "layer.addSql", "params": {"sql": "SELECT name FROM Cities"}});
+            let args = serde_json::json!({"command": "layer.addSql", "params": {"sql": sql}});
             let body = serde_json::json!({"choices":[{"message":{"role":"assistant","content":null,"tool_calls":[{
                 "id":"c","type":"function","function":{"name":"run_command","arguments":args.to_string()}
             }]},"finish_reason":"tool_calls"}]})
@@ -3027,6 +3043,43 @@ pub(crate) mod tests {
                 "the query fits in the visible part of the approval card"
             );
         }
+    }
+
+    #[test]
+    fn review_it_reopens_a_scrolled_approval_at_the_start_of_the_query() {
+        use egui_kittest::kittest::Queryable;
+        let sql = format!("SELECT name FROM Cities\n{}ORDER BY name", "UNION ALL SELECT name FROM Cities\n".repeat(20));
+        let mut h = settings_open_with_sql(vec2(900.0, 560.0), Some(AssistantAccess::Ask), &sql);
+        let first_line = |h: &egui_kittest::Harness<'_, RustGisApp>| {
+            h.output().shapes.iter().find_map(|shape| {
+                let egui::Shape::Text(text) = &shape.shape else { return None };
+                if !text.galley.text().starts_with("SELECT name FROM Cities") {
+                    return None;
+                }
+                let point = text.pos + vec2(6.0, 4.0);
+                shape.clip_rect.contains(point).then_some(point)
+            })
+        };
+        h.get_by_label("Review it").click();
+        h.run_steps(8);
+        let top = first_line(&h).expect("start of SQL is visible on first open");
+        h.event(egui::Event::PointerMoved(top));
+        h.event(egui::Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Point,
+            delta: vec2(0.0, -200.0),
+            modifiers: egui::Modifiers::NONE,
+            phase: egui::TouchPhase::Move,
+            source: egui::MouseWheelSource::Wheel,
+        });
+        h.run_steps(8);
+        assert!(first_line(&h).is_none(), "scrolling hides the start of the SQL");
+
+        h.get_by_label("Assistant settings").click();
+        h.run_steps(8);
+        h.get_by_label("Review it").click();
+        h.run_steps(8);
+        assert!(first_line(&h).is_some(), "Review it brings the start of the SQL back into view");
+        assert!(in_window(&h, "Allow") && in_window(&h, "Decline"));
     }
 
     #[test]
