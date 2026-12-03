@@ -516,6 +516,18 @@ fn dos_support_preserves_other_encodings_and_lossy_utf8_fallback() {
 
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
+fn dbf_encoding_override_survives_reading_a_zip_by_path() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("places.zip");
+    let files = parts(b"\x93\x8c\x8b\x9e", 0, Some(b"UTF-8"));
+    std::fs::write(&path, rustgis_data::zip::write(&files).unwrap()).unwrap();
+    let (ds, report) = io::read_path_with_encoding(&path, Some("CP932")).unwrap();
+    assert_eq!(ds.value(0, 0), &Value::Text("東京".into()));
+    assert!(report.messages.iter().all(|note| note.loss.is_none()), "{:?}", report.messages);
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
 fn utf8_metadata_preserves_leading_bom_in_fields_and_values() {
     use rustgis_data::source::{FeatureSource, Request};
     for (cpg, ldid) in [(None, 0), (None, 0xf0), (Some(b"UTF-8".as_slice()), 0x03), (Some(b"65001".as_slice()), 0x03)] {

@@ -1014,6 +1014,7 @@ pub(crate) fn bytes_is_jpeg2000(p: &Value) -> bool {
 /// Imports base64 file contents, applying the platform's upload cap before decoding.
 fn add_bytes<const LIMIT: usize>(s: &mut Session, p: &Value) -> CmdResult {
     use base64::Engine;
+    let encoding = super::layer::dbf_encoding(p)?;
     let raw_name = ps(p, "fileName").ok_or("fileName is required")?;
     let name = bytes_file_name(raw_name).ok_or("fileName is required")?.to_string();
     let data = ps(p, "data").ok_or("data is required")?;
@@ -1023,14 +1024,7 @@ fn add_bytes<const LIMIT: usize>(s: &mut Session, p: &Value) -> CmdResult {
         return Err(rustgis_data::io::file_size_error(&name, LIMIT as u64));
     }
     let bytes = base64::engine::general_purpose::STANDARD.decode(data.as_bytes()).map_err(|e| format!("data: {e}"))?;
-    add_named_bytes_read(
-        s,
-        p,
-        name,
-        bytes,
-        b(p, "zoom"),
-        ByteRead { encoding: super::layer::dbf_encoding(p).as_deref(), ..Default::default() },
-    )
+    add_named_bytes_read(s, p, name, bytes, b(p, "zoom"), ByteRead { encoding: encoding.as_deref(), ..Default::default() })
 }
 
 /// The system a WCS coverage was asked for in, for an answer that doesn't say its own: the one

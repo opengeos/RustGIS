@@ -310,7 +310,9 @@ parameter also works for standalone dBASE tables and Shapefiles or dBASE tables 
 For example, add a Japanese Shapefile without encoding metadata using
 `layer.addData {"path":"places.shp","encoding":932}` or Python
 `project.add_data("places.shp", encoding="Shift_JIS")`. For a browser upload, pass `encoding`
-to `layer.addDataBytes` with the dBASE file or zipped Shapefile. Saved projects keep the choice.
+to `layer.addDataBytes` with the dBASE file or zipped Shapefile. For a web address, use
+`layer.addUrl {"url":"https://example.org/places.dbf","encoding":932}`. An app completing a
+download can pass the same option to `layer.addDownload`. Saved projects keep the choice.
 
 Without an override, Shapefile text uses a supported `.cpg` encoding, otherwise the `.dbf` code page, with UTF-8 as
 the fallback. Keep the sidecar files together. RustGIS does not decode using `.cst`. When neither

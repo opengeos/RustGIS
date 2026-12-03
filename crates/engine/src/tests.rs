@@ -67842,11 +67842,26 @@ fn dbf_encoding_override_is_kept_across_add_data_routes() {
     )
     .unwrap();
     let id = s.download_started();
-    assert!(s.download_landed(id, dbf));
+    assert!(s.download_landed(id, dbf.clone()));
     s.run("layer.addDownload", &json!({"id": id, "url": "https://example.org/places.dbf", "encoding": 932})).unwrap();
     assert_eq!(s.map().layers[0].dataset.value(0, 0), &expected);
     assert_eq!(s.project.tables[0].dataset.value(0, 0), &expected);
     assert!(s.notices_since(mark).iter().all(|n| n.loss().is_none()));
+
+    let (base, _) = serve_file(dbf, false);
+    let mark = s.notice_mark();
+    let added = s.run("layer.addUrl", &json!({"url": format!("{base}/remote.DBF?download=1"), "encoding": 932})).unwrap();
+    let table = s.project.table(added["id"].as_u64().unwrap() as u32).unwrap();
+    assert_eq!(table.dataset.value(0, 0), &expected);
+    assert!(s.notices_since(mark).iter().all(|n| n.loss().is_none() && !n.text.contains("encoding was ignored")));
+
+    let (base, _) = serve_file(br#"{"type":"Point","coordinates":[1,2]}"#.to_vec(), false);
+    let mark = s.notice_mark();
+    s.run("layer.addUrl", &json!({"url": format!("{base}/point.geojson"), "encoding": "unknown"})).unwrap();
+    let ignored: Vec<_> =
+        s.notices_since(mark).iter().filter(|n| n.text == "encoding was ignored because the data has no Shapefile or dBASE text").collect();
+    assert_eq!(ignored.len(), 1);
+    assert_eq!(ignored[0].loss(), None);
 
     let mark = s.notice_mark();
     s.run("layer.addDataBytes", &json!({"fileName": "point.geojson", "data": base64::engine::general_purpose::STANDARD.encode(br#"{"type":"Point","coordinates":[1,2]}"#), "encoding": "unknown"})).unwrap();
@@ -67867,4 +67882,13 @@ fn dbf_encoding_override_is_kept_across_add_data_routes() {
     let (decoded, report) = source.read_all().unwrap();
     assert_eq!(decoded.value(0, 0), &expected);
     assert!(report.messages.iter().all(|note| note.loss.is_none()));
+}
+
+#[test]
+fn dbf_encoding_rejects_values_of_the_wrong_type() {
+    let mut s = Session::new(Project::default());
+    for encoding in [json!(true), json!([]), json!({})] {
+        let error = s.run("layer.addDataBytes", &json!({"fileName": "places.dbf", "data": "", "encoding": encoding})).unwrap_err();
+        assert!(error.contains("\"encoding\" must be a string or number"), "{encoding}: {error}");
+    }
 }

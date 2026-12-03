@@ -9,6 +9,7 @@ use std::path::Path;
 
 use rustgis_data::capped::Limit;
 use rustgis_data::io::{DeclarationChanges, GpkgMode, GpkgTable, GpkgWritten, PathWritten};
+use rustgis_data::loss::Note;
 use rustgis_data::raster::Crs;
 use rustgis_render::View;
 use serde_json::{Value, json};
@@ -30,18 +31,24 @@ fn map_inputs(s: &super::InputContext<'_>, p: &Value) -> Result<super::Inputs, S
 /// Binds the streamed input and the output files used by the feature export.
 fn layer_inputs(s: &super::InputContext<'_>, p: &Value) -> Result<super::Inputs, String> {
     let mut inputs = super::whole::read_inputs(s, p)?;
-    let path = Path::new(ps(p, "path").ok_or("path is required")?);
-    inputs.file_places = inputs.file_places.and_then(|mut places| {
-        let ext = path.extension().and_then(|ext| ext.to_str()).unwrap_or("").to_ascii_lowercase();
-        match ext.as_str() {
-            "gpkg" => places.extend(super::gpkg::file_places(path)),
-            // The declaration comparison also reads existing sidecars with case variants.
-            "shp" => return None,
-            _ => places.push(path.to_path_buf()),
-        }
-        Some(places)
+    ps(p, "path").ok_or("path is required")?;
+    inputs.file_places = inputs.file_places.zip(export_file_places(p)).map(|(mut source, dest)| {
+        source.extend(dest);
+        source
     });
     Ok(inputs)
+}
+
+/// The writer's local destinations, including possible GeoPackage companions.
+pub(crate) fn export_file_places(p: &Value) -> Option<Vec<std::path::PathBuf>> {
+    let path = Path::new(ps(p, "path")?);
+    let ext = path.extension().and_then(|ext| ext.to_str()).unwrap_or("").to_ascii_lowercase();
+    match ext.as_str() {
+        "gpkg" => Some(super::gpkg::file_places(path)),
+        // The declaration comparison also reads existing sidecars with case variants.
+        "shp" => None,
+        _ => Some(vec![path.to_path_buf()]),
+    }
 }
 
 pub fn commands() -> Vec<C> {
@@ -325,8 +332,8 @@ pub(super) fn map_png_unsaid(s: &mut Session, width: Option<f64>, height: Option
 pub(crate) fn saying_shadows<T>(s: &mut Session, what: &str, draw: impl FnOnce(&mut Session) -> Result<T, String>) -> Result<T, String> {
     let (drawn, said) = rustgis_render::shadows_said(|| draw(s));
     if drawn.is_ok() {
-        for w in shadow_warnings(what, &said) {
-            s.warn(w);
+        for w in shadow_warnings(what, said) {
+            s.say_warning(w);
         }
     }
     drawn
@@ -336,12 +343,12 @@ pub(crate) fn saying_shadows<T>(s: &mut Session, what: &str, draw: impl FnOnce(&
 /// and, drawn on the interface's thread (which doesn't wait for them: an image, a print, or a
 /// file exported there, by a script or while a style's view loads), that some were still being
 /// worked out. What was drawn is written all the same.
-pub(crate) fn shadow_warnings(what: &str, said: &rustgis_render::ShadowsSaid) -> Vec<String> {
-    let mut out: Vec<String> = said.notices.iter().map(|e| format!("{what}: {e}")).collect();
+pub(crate) fn shadow_warnings(what: &str, said: rustgis_render::ShadowsSaid) -> Vec<Note> {
+    let mut out: Vec<_> = said.notices.into_iter().map(|note| note.prefixed(what)).collect();
     if said.to_come {
         out.push(format!(
             "{what}: made without the cast shadows or sky visibility still being worked out, as the window doesn't wait for them: once the map shows them, draw or export it again"
-        ));
+        ).into());
     }
     out
 }
@@ -564,7 +571,7 @@ pub(crate) fn map_work(s: &Session, p: &Value) -> Result<Work, String> {
                 })
             });
             let png = png?;
-            shadows = shadow_warnings(&path, &said);
+            shadows = shadow_warnings(&path, said);
             rustgis_data::progress::check().map_err(|e| e.to_string())?;
             let bytes = png.len();
             held = super::exports::place(download.is_some(), &path, png)?;
@@ -572,13 +579,9 @@ pub(crate) fn map_work(s: &Session, p: &Value) -> Result<Work, String> {
         })();
         // What the size limit did, and layers drawn without their cast shadows, are said of a
         // file written.
-        let sized = if written.is_ok() {
-            let warn = rustgis_data::diagnostics::Severity::Warning;
-            sized.into_iter().chain(shadows.into_iter().map(|e| (warn, e))).collect()
-        } else {
-            Vec::new()
-        };
-        super::exports::drawn(std::slice::from_ref(&map), sized, written, path).map(|wrote| Wrote { download: held, ..wrote })
+        let sized = if written.is_ok() { sized } else { Vec::new() };
+        super::exports::drawn_with_notes(std::slice::from_ref(&map), sized, shadows, written, path)
+            .map(|wrote| Wrote { download: held, ..wrote })
     }))
 }
 
@@ -629,14 +632,13 @@ fn geotiff_work(
     let download = s.download_room()?;
     Ok(Box::new(move || {
         let mut notices = notices;
+        let mut gaps = Vec::new();
         let mut held = None;
         let mut copyright_loss = None;
         let written = (|| {
             let placed = rustgis_render::render_placed(&mut map, &view)?;
             rustgis_data::progress::check().map_err(|e| e.to_string())?;
-            for gap in &placed.gaps {
-                notices.push((rustgis_data::diagnostics::Severity::Warning, format!("{path}: {gap}")));
-            }
+            gaps = placed.gaps.into_iter().map(|note| note.prefixed(&path)).collect();
             let credits = placed.credits;
             // The drawn picture is dropped once its bands are made, before the raster's
             // statistics and the file's encoding.
@@ -683,7 +685,7 @@ fn geotiff_work(
         if written.is_ok() {
             notices.splice(0..0, sized);
         }
-        super::exports::drawn(std::slice::from_ref(&map), notices, written, path).map(|mut wrote| {
+        super::exports::drawn_with_notes(std::slice::from_ref(&map), notices, gaps, written, path).map(|mut wrote| {
             if let Some(note) = copyright_loss {
                 wrote.notes.insert(0, note);
             }
