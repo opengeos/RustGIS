@@ -205,3 +205,18 @@ fn a_titles_weight_says_the_lines_it_loses() {
         assert!(said.iter().any(|t| !t.starts_with("the legend")), "{params}: {said:?}");
     }
 }
+
+/// A legend drawn without ink loses no subtitle off the page, though its title has its own.
+#[test]
+fn a_subtitle_without_ink_loses_nothing_off_the_page() {
+    let (mut s, legend) = laid_out();
+    let x = s.project.layouts[0].width - 20.0;
+    update(&mut s, legend, json!({"title": "T", "titleColor": "#112233", "subtitle": LONG, "x": x, "w": 20, "h": 60})).unwrap();
+    let cut = |s: &Session| {
+        let losses = crate::render::layout::text_losses(&s.project.layouts[0], &s.project.maps, 96.0, &Default::default());
+        losses.iter().any(|l| u64::from(l.id) == legend)
+    };
+    assert!(cut(&s));
+    update(&mut s, legend, json!({"color": "#00000000"})).unwrap();
+    assert!(!cut(&s));
+}
