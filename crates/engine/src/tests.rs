@@ -30218,6 +30218,8 @@ fn a_query_added_by_address_reads_every_page_when_asked_and_says_so_when_not() {
         assert_eq!(s.map().layer_by_name(name).unwrap().dataset.features.len(), 2);
         let said = cut(&s);
         assert!(said.len() == 1 && said[0].starts_with(&format!("{name}: ")) && said[0].contains("\"allPages\": true"), "{said:?}");
+        let code = Some(rustgis_data::loss::LossCode::DroppedOverLimit);
+        assert!(s.notices.iter().any(|n| n.text == said[0] && n.loss() == code), "{:?}", s.notices);
     }
     s.notices.clear();
     s.run("layer.addUrl", &json!({"url": url, "name": "All", "allPages": true})).unwrap();
@@ -30226,15 +30228,15 @@ fn a_query_added_by_address_reads_every_page_when_asked_and_says_so_when_not() {
     assert!(cut(&s).is_empty(), "{:?}", cut(&s));
     let recent = &s.run("sources.list", &Value::Null).unwrap()["recent"][0];
     assert_eq!(recent["addWith"], "layer.addUrl {url, service: true}");
-    // Said as a loss, with its code, so a strict run sees it.
-    let code = Some(rustgis_data::loss::LossCode::DroppedOverLimit);
-    assert!(s.notices.iter().filter(|n| n.text.contains("record limit")).all(|n| n.loss() == code), "{:?}", s.notices);
     // The app's finished download of a plain add says so too.
     s.notices.clear();
     let id = s.download_started();
     assert!(s.download_landed(id, arcgis_page(&[0, 1], true).into_bytes()));
     s.run("layer.addDownload", &json!({"id": id, "url": url, "name": "Landed"})).unwrap();
     assert!(cut(&s).len() == 1 && cut(&s)[0].contains("allPages"), "{:?}", cut(&s));
+    // Said as a loss, with its code, so a strict run sees it.
+    let code = Some(rustgis_data::loss::LossCode::DroppedOverLimit);
+    assert!(s.notices.iter().any(|n| n.text.starts_with("Landed: ") && n.loss() == code), "{:?}", s.notices);
     // The app's finished download is judged the same way: a total between large members is said,
     // a whole answer isn't.
     let wfs = "https://x.org/wfs?SERVICE=WFS&REQUEST=GetFeature&VERSION=2.0.0&TYPENAMES=a&outputFormat=json&COUNT=1";
