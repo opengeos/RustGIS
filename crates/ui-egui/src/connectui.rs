@@ -366,7 +366,7 @@ pub(crate) fn view(app: &mut RustGisApp, ui: &mut egui::Ui, t: &Tokens) {
 fn switch(app: &mut RustGisApp, ui: &mut egui::Ui) {
     let mut on = enabled(app);
     let hint = tl!(
-        "Connected agents and scripts sent through the file bridge can work on the open map. The choice is remembered across launches."
+        "Connected agents and scripts sent through the file bridge can work on the open map. The choice is remembered across launches; Full access lasts until RustGIS closes."
     );
     if ui.checkbox(&mut on, tl!("Let your Agents Control RustGIS")).on_hover_text(hint).changed() {
         app.connect.on = Some(on);
@@ -809,6 +809,20 @@ mod tests {
         assert_eq!(access(&app), AssistantAccess::Ask);
         app.services.load_pref = Some(Box::new(|key: &str| (key == ACCESS_PREF).then(|| "future".into())));
         assert_eq!(access(&app), AssistantAccess::Ask);
+        app.services.load_pref = Some(Box::new(|key: &str| (key == ACCESS_PREF).then(|| "full".into())));
+        assert_eq!(access(&app), AssistantAccess::Ask, "a launch never restores full access");
+    }
+
+    #[test]
+    fn full_access_for_connected_agents_is_never_remembered() {
+        use std::sync::{Arc, Mutex};
+        let mut app = RustGisApp::with_sample();
+        let saved = Arc::new(Mutex::new(Vec::new()));
+        let keep = saved.clone();
+        app.services.save_pref = Some(Box::new(move |k, v| keep.lock().unwrap().push((k.to_string(), v.to_string()))));
+        crate::assistant::save_outside_access(&app, ACCESS_PREF, AssistantAccess::ProjectFolder);
+        crate::assistant::save_outside_access(&app, ACCESS_PREF, AssistantAccess::Full);
+        assert_eq!(*saved.lock().unwrap(), vec![(ACCESS_PREF.to_string(), "project".to_string())]);
     }
 
     #[test]

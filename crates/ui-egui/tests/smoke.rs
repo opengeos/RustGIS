@@ -4889,7 +4889,7 @@ fn agents_on_this_computer_switches_tick_and_stick() {
     h.step();
     let s = saved.lock().unwrap().clone();
     assert!(s.iter().any(|(k, v)| k == "assistant_local_agents" && v == "on"), "{s:?}");
-    assert!(s.iter().any(|(k, v)| k == "assistant_agent_windows_access" && v == "full"), "the override didn't take: {s:?}");
+    assert!(!s.iter().any(|(k, _)| k == "assistant_agent_windows_access"), "full access lasts until RustGIS closes: {s:?}");
     assert!(h.query_by_label("Agent windows also automatically allow requests from the agent that offer a one-time approval.").is_some());
 }
 

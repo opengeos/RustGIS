@@ -338,28 +338,29 @@ pub(crate) const AGENT_WINDOWS_ACCESS: &str = "assistant_agent_windows_access";
 #[cfg(not(target_arch = "wasm32"))]
 const LEGACY_AGENTS_AUTO: &str = "assistant_agents_auto";
 
-/// Unknown or missing levels act as Ask.
+/// The remembered level: Ask or Project folder. Unknown or missing levels act as Ask, and Full
+/// access is never restored, as for the built-in assistant.
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn outside_access(app: &RustGisApp, key: &str) -> AssistantAccess {
     match pref(app, key).as_deref() {
         Some("project") => AssistantAccess::ProjectFolder,
-        Some("full") => AssistantAccess::Full,
         _ => AssistantAccess::Ask,
     }
 }
 
+/// Remembers Ask or Project folder. Full access lasts until RustGIS closes, so it leaves the
+/// remembered level as it was.
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn save_outside_access(app: &RustGisApp, key: &str, level: AssistantAccess) {
-    let value = match level {
-        AssistantAccess::Ask => "ask",
-        AssistantAccess::ProjectFolder => "project",
-        AssistantAccess::Full => "full",
-    };
     if key == AGENT_WINDOWS_ACCESS {
         // The old switch meant a different grant. A downgrade must not revive it.
         save_pref(app, LEGACY_AGENTS_AUTO, "off");
     }
-    save_pref(app, key, value);
+    match level {
+        AssistantAccess::Ask => save_pref(app, key, "ask"),
+        AssistantAccess::ProjectFolder => save_pref(app, key, "project"),
+        AssistantAccess::Full => {}
+    }
 }
 
 /// Tells users about the retired automatic-approval switch when they reach agent windows.
@@ -381,8 +382,9 @@ pub(crate) fn notice_agent_access_upgrade(app: &mut RustGisApp) {
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn outside_access_picker(ui: &mut egui::Ui, label: &str, level: AssistantAccess) -> Option<AssistantAccess> {
     let folder_hint = tl!("Also opens supported files and creates new exports in the saved project's folder.");
-    let full_hint =
-        tl!("Also uses files, the internet, scripts and installed plugins. Protected files, SQL and changes to app settings still ask.");
+    let full_hint = tl!(
+        "Also uses files, the internet, scripts and installed plugins until RustGIS closes. Protected files, SQL and changes to app settings still ask."
+    );
     ui.horizontal_wrapped(|ui| {
         ui.label(label);
         let mut picked = None;

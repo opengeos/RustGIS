@@ -1036,6 +1036,9 @@ fn mcp(s: &mut Session, args: &[String]) -> Result<(), String> {
         s.map().layers.len(),
         level.unwrap_or(if allow_access { "--yes" } else { "ask" })
     );
+    if level == Some("project") && s.assistant_project_folder().is_err() {
+        eprintln!("rustgis-cli: the project has no saved folder of its own, so files and the internet ask (and are refused here)");
+    }
     // The longest message read (a project's JSON can be large); longer lines are refused.
     let mut stdin = std::io::stdin().lock();
     let mut stdout = std::io::stdout().lock();
