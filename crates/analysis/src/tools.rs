@@ -6204,8 +6204,13 @@ fn kernel_density_tool(inp: &dyn Inputs, p: &Json) -> Result<ToolResult, String>
         let w = match fi {
             Some(idx) => match ds.value(r, idx).as_f64() {
                 Some(v) if v.is_finite() && v > 0.0 => v,
-                _ => {
+                Some(v) if v.is_finite() => {
                     unweighted += 1;
+                    continue;
+                }
+                // No number (null, text, or not finite): left out, as IDW leaves out a row with no value.
+                _ => {
+                    dropped += 1;
                     continue;
                 }
             },
@@ -6324,7 +6329,7 @@ fn kernel_density_tool(inp: &dyn Inputs, p: &Json) -> Result<ToolResult, String>
     // positive are counted in the summary's skipped only.
     let dropped_loss = (dropped > 0).then(|| rustgis_data::loss::LossMessage {
         code: rustgis_data::loss::LossCode::DroppedFeature,
-        text: format!("Kernel Density: {dropped} feature(s) left out: no point geometry, or no finite coordinate"),
+        text: format!("Kernel Density: {dropped} feature(s) left out: no point geometry, no finite coordinate, or no weight"),
     });
     Ok(ToolResult {
         losses: dropped_loss
@@ -13582,10 +13587,20 @@ mod tests {
             crate::run("kernelDensity", &m, &params).unwrap()
         };
         let line = Geometry::Line(vec![vec![Coord::new(0.0, 60.0), Coord::new(0.1, 60.0)]]);
-        let lossy = run(vec![(Some(line), 1.0), (None, 1.0), (Some(Geometry::Point(Coord::new(0.02, 60.0))), 0.0)]);
+        let lossy = run(vec![
+            (Some(line), 1.0),
+            (None, 1.0),
+            (Some(Geometry::Point(Coord::new(0.02, 60.0))), 0.0),
+            (Some(Geometry::Point(Coord::new(0.03, 60.0))), f64::NAN),
+        ]);
         let coded: Vec<_> = lossy.losses.iter().filter(|l| l.code == LossCode::DroppedFeature).map(|l| l.text.as_str()).collect();
-        assert_eq!(coded, ["Kernel Density: 2 feature(s) left out: no point geometry, or no finite coordinate"], "{:?}", lossy.losses);
-        assert!(lossy.messages.iter().any(|m| m.contains("(3 skipped")), "{:?}", lossy.messages);
+        assert_eq!(
+            coded,
+            ["Kernel Density: 3 feature(s) left out: no point geometry, no finite coordinate, or no weight"],
+            "{:?}",
+            lossy.losses
+        );
+        assert!(lossy.messages.iter().any(|m| m.contains("(4 skipped")), "{:?}", lossy.messages);
         let weightless = run(vec![(Some(Geometry::Point(Coord::new(0.02, 60.0))), 0.0)]);
         assert!(weightless.losses.iter().all(|l| l.code != LossCode::DroppedFeature), "{:?}", weightless.losses);
         let clean = run(vec![]);
