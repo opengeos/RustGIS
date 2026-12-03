@@ -297,6 +297,16 @@ pub(in crate::cmd::layout) const BAR_FIT_KEYS: [&str; 12] = [
     "fallback",
 ];
 
+/// What a legend given a font is told when it isn't drawn as asked: its labels are regular, and
+/// its title and the names over its classes bold, so both faces are looked at.
+pub(in crate::cmd::layout) fn legend_font_warning(
+    font: rustgis_map::layout::FontFamily,
+    name: Option<&str>,
+    fallback_given: bool,
+) -> Option<String> {
+    [false, true].into_iter().find_map(|bold| super::text::font_warning(font, name, fallback_given, (bold, false)))
+}
+
 /// The `"columns"` a legend is given, refused outside 1 to [`MAX_LEGEND_COLUMNS`]: the one reader
 /// the commands and the `layout-legend-fit` capability check share.
 pub(crate) fn legend_columns_param(p: &Value) -> Result<Option<usize>, String> {

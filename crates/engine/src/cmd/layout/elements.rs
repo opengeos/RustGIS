@@ -847,8 +847,11 @@ pub(in crate::cmd::layout) fn add_element(s: &mut Session, p: &Value) -> CmdResu
         ElementKind::NorthArrow { font, font_name, .. } if gives_font(p) => {
             font_warning(*font, font_name.as_deref(), p.get("fallback").is_some_and(|v| !v.is_null()), (true, false))
         }
-        ElementKind::ScaleBar { font, font_name, .. } | ElementKind::Legend { font, font_name, .. } if gives_font(p) => {
+        ElementKind::ScaleBar { font, font_name, .. } if gives_font(p) => {
             font_warning(*font, font_name.as_deref(), p.get("fallback").is_some_and(|v| !v.is_null()), (false, false))
+        }
+        ElementKind::Legend { font, font_name, .. } if gives_font(p) => {
+            legend_font_warning(*font, font_name.as_deref(), p.get("fallback").is_some_and(|v| !v.is_null()))
         }
         _ => None,
     };

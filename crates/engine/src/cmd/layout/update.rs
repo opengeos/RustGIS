@@ -453,17 +453,18 @@ pub(in crate::cmd::layout) fn update(s: &mut Session, p: &Value) -> CmdResult {
         Some(ElementKind::Text { bold, .. }) => b(p, "bold").unwrap_or(*bold),
         _ => false,
     };
-    // The family asked for: a text's, a north arrow's, whose `N` is bold, a scale bar's or a
-    // legend's.
+    // The family asked for: a text's, a north arrow's, whose `N` is bold, or a scale bar's.
     let asked = match (&new_text_style, &restyled) {
         (Some(((italic, _, _), (f, n))), _) => Some((*f, n.as_deref(), (bold_now, *italic))),
         (None, Some(ElementKind::NorthArrow { font, font_name, .. })) => Some((*font, font_name.as_deref(), (true, false))),
         (None, Some(ElementKind::ScaleBar { font, font_name, .. })) => Some((*font, font_name.as_deref(), (false, false))),
-        _ => new_legend_font.as_ref().map(|(f, n)| (*f, n.as_deref(), (false, false))),
+        _ => None,
     };
-    let font_told = asked
-        .filter(|_| gives_font(p))
-        .and_then(|(f, n, style)| font_warning(f, n, p.get("fallback").is_some_and(|v| !v.is_null()), style));
+    let fallback_given = p.get("fallback").is_some_and(|v| !v.is_null());
+    let font_told = match &new_legend_font {
+        Some((f, n)) => legend_font_warning(*f, n.as_deref(), fallback_given),
+        None => asked.filter(|_| gives_font(p)).and_then(|(f, n, style)| font_warning(f, n, fallback_given, style)),
+    };
     if p.get("radius").is_some_and(|v| !v.is_null())
         && !matches!(s.project.layouts.get(li).and_then(|l| l.element(id)).map(|e| &e.kind), Some(ElementKind::Rectangle { .. }))
     {

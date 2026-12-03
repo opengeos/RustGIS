@@ -22,7 +22,7 @@ fn update(s: &mut Session, id: u64, mut params: Value) -> Result<Value, String> 
     s.run("layout.update", &params)
 }
 
-fn lists(saved: Value) -> bool {
+fn requires_font(saved: Value) -> bool {
     saved["requires"].as_array().is_some_and(|r| r.contains(&json!("layout-legend-font")))
 }
 
@@ -46,7 +46,7 @@ fn a_legend_without_a_font_saves_none() {
     for params in [json!({"font": null, "fallback": null}), json!({"font": "sans"}), json!({"font": "sans-serif"})] {
         update(&mut s, legend, params.clone()).unwrap();
         assert_eq!(font(&s, legend), (Value::Null, Value::Null), "{params}");
-        assert!(!lists(serde_json::to_value(&s.project).unwrap()), "{params}");
+        assert!(!requires_font(serde_json::to_value(&s.project).unwrap()), "{params}");
     }
 }
 
@@ -58,7 +58,7 @@ fn a_legend_takes_the_serif_in_one_step_and_draws_in_it() {
     let out = update(&mut s, legend, json!({"font": "serif"})).unwrap();
     assert_eq!(s.undo_depth(), depth + 1);
     assert_eq!(font(&s, legend), (json!("Serif"), Value::Null));
-    assert!(lists(serde_json::to_value(&s.project).unwrap()));
+    assert!(requires_font(serde_json::to_value(&s.project).unwrap()));
     let serif = rustgis_render::fonts::serif_available();
     assert_eq!(out.get("warning").is_some(), !serif, "{out}");
     if serif {
@@ -80,7 +80,7 @@ fn a_legends_family_not_installed_is_kept_drawn_in_its_fallback_and_said() {
     assert!(out["warning"].as_str().is_some_and(|w| w.starts_with("No Such Family 3639 is not installed")), "{out}");
     let added = out["element"].as_u64().unwrap();
     assert_eq!(font(&s, added), (Value::Null, json!("No Such Family 3639")));
-    assert!(lists(serde_json::to_value(&s.project).unwrap()));
+    assert!(requires_font(serde_json::to_value(&s.project).unwrap()));
     let out = update(&mut s, added, json!({"fallback": "serif"})).unwrap();
     assert!(out["warning"].as_str().is_some_and(|w| w.starts_with("No Such Family 3639")), "{out}");
     assert_eq!(font(&s, added), (json!("Serif"), json!("No Such Family 3639")));
@@ -126,7 +126,7 @@ fn a_legends_font_requires_its_capability_wherever_it_is_saved() {
         p.tasks.push(
             serde_json::from_value(json!({"name": "t", "title": "t", "steps": [{"title": "s", "command": id, "params": params}]})).unwrap(),
         );
-        lists(serde_json::to_value(&p).unwrap())
+        requires_font(serde_json::to_value(&p).unwrap())
     };
     for (id, params, required) in [
         ("layout.addElement", json!({"kind": "legend", "font": "serif"}), true),
