@@ -55,12 +55,21 @@ fn kind(s: &Session, k: &Kind, node: &Node, context: &DecisionContext) -> Decisi
                 Deny
             }
         }
-        Kind::Assistant(access) => at_level(s, *access, node, context),
+        Kind::Assistant(_)
+            if node.effects == Effects::NONE.with(Files)
+                && matches!(node.op, Op::Adapter("view_map" | "snapshot"))
+                && super::snapshot_save_path(&node.params).is_none() =>
+        {
+            // Looking at a map can read an already-open layer without prompting. A protected
+            // or unresolved read still needs approval, as does saving the picture.
+            if context.file_access_needs_approval(node) { Ask } else { Allow }
+        }
+        Kind::Assistant(access) => at_level(s, *access, node, context, false),
         Kind::Agent { access: AgentAccess::Level(access), users_project, actor } => {
             if node.effects.contains(History) && !owns_history(s, node, *users_project, actor.as_deref()) {
                 Deny
             } else {
-                at_level(s, *access, node, context)
+                at_level(s, *access, node, context, !users_project)
             }
         }
         Kind::Agent { access: AgentAccess::Full, .. } => Allow,
@@ -74,7 +83,7 @@ fn kind(s: &Session, k: &Kind, node: &Node, context: &DecisionContext) -> Decisi
                     AgentAccess::Review => Ask,
                     AgentAccess::CliYes if full_access_asks(node.id()) || e == Files && context.file_access_needs_approval(node) => Ask,
                     AgentAccess::Allow | AgentAccess::CliYes | AgentAccess::Full => Allow,
-                    AgentAccess::Level(level) => at_level(s, *level, node, context),
+                    AgentAccess::Level(level) => at_level(s, *level, node, context, !users_project),
                 },
                 Automation | Reserved | Unreviewed => Deny,
                 Replaces => {
@@ -139,7 +148,7 @@ fn owns_history(s: &Session, node: &Node, users_project: bool, actor: Option<&st
 }
 
 /// The same dispositions apply wherever the user chooses an access level.
-fn at_level(s: &Session, access: AssistantAccess, node: &Node, context: &DecisionContext) -> Decision {
+fn at_level(s: &Session, access: AssistantAccess, node: &Node, context: &DecisionContext, private_project: bool) -> Decision {
     use Decision::*;
     use Effect::*;
     let full = access == AssistantAccess::Full;
@@ -168,6 +177,7 @@ fn at_level(s: &Session, access: AssistantAccess, node: &Node, context: &Decisio
             Files | Network if full => Ask,
             Reserved if full && full_access_runs(node.id()) => Allow,
             Files | Network => Remember,
+            Replaces if private_project => Allow,
             Plugin | Automation | Reserved | Replaces => Ask,
             Unreviewed => Deny,
         })

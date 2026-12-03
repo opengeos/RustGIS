@@ -2420,6 +2420,49 @@ fn permission_policy_full_access_checks_reopened_export_sources() {
     std::fs::remove_dir_all(root).unwrap();
 }
 
+/// Looking at already-open local data stays available to the built-in assistant, while
+/// protected paths still need approval.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn permission_policy_assistant_view_map_binds_local_raster_reads() {
+    if isolate_process_test("tests::permission_policy::permission_policy_assistant_view_map_binds_local_raster_reads") {
+        return;
+    }
+    let mut s = world();
+    let (full, ask) = full_and_ask(3671);
+    let view = Call::adapter("view_map", Effects::NONE, json!({}));
+    for scope in [&full, &ask] {
+        assert!(matches!(s.review(scope, &view), Outcome::Allowed), "the World Atlas sample");
+    }
+
+    let root = std::env::temp_dir().join(format!("rustgis-policy-raster-view-{}", std::process::id()));
+    let plugins = root.join("plugins");
+    std::fs::create_dir_all(&plugins).unwrap();
+    rustgis_plugins::store::set_dir(Some(plugins.clone()));
+    s.run("project.saveAs", &json!({"path":root.join("atlas.rgis")})).unwrap();
+    let path = root.join("scene.tif");
+    std::fs::write(&path, rustgis_data::raster::cog::example(512, 128)).unwrap();
+    let id = s.run("layer.addData", &json!({"path":path,"name":"Scene"})).unwrap()["layer"].as_u64().unwrap() as u32;
+    // Model the large-raster opening, using the small fixture's resident raster as its overview.
+    s.map_mut().layer_mut(id).unwrap().raster.as_mut().unwrap().tiled = true;
+    for scope in [&full, &ask] {
+        assert!(matches!(s.review(scope, &view), Outcome::Allowed), "an ordinary tiled raster");
+    }
+    let outside = outside_agent(AssistantAccess::Ask);
+    let snapshot = Call::adapter("snapshot", Effects::NONE, json!({}));
+    assert!(pending(&s, &outside, &snapshot).review().why.contains("reads files"));
+    let folder = outside_agent(AssistantAccess::ProjectFolder);
+    assert!(matches!(s.review(&folder, &view), Outcome::Allowed));
+
+    let protected = plugins.join("scene.tif");
+    std::fs::rename(&path, &protected).unwrap();
+    s.map_mut().layer_mut(id).unwrap().raster.as_mut().unwrap().path = Some(protected.display().to_string());
+    for scope in [&full, &ask, &folder] {
+        assert!(!pending(&s, scope, &view).review().remember, "a protected raster needs one-time approval");
+    }
+    std::fs::remove_dir_all(root).unwrap();
+}
+
 /// What full access still asks about, never remembered: installs, sign-ins and saved credentials,
 /// app settings and replacing the project, also as a line of a script or a step of a task.
 #[test]

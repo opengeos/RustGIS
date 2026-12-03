@@ -134,7 +134,6 @@ impl Run {
             relay.port().to_string(),
             "--token-file".into(),
             grant.token_file().display().to_string(),
-            "--yes".into(),
         ];
         let (session, init) = acp::Session::new(spec.label, task, &work.display().to_string(), mcp, auto);
         let (program, args) = command.split_first().ok_or("no command")?;

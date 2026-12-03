@@ -165,7 +165,7 @@ pub(crate) fn load_into(l: &mut Layer) -> Result<Unread, String> {
 
 /// Local files a whole read can open. Only bound readers can run without asking under Full access.
 /// An in-memory layer can retain an original filename as provenance without reading it again.
-pub(super) fn file_places(l: &Layer) -> Option<Vec<std::path::PathBuf>> {
+pub(crate) fn file_places(l: &Layer) -> Option<Vec<std::path::PathBuf>> {
     let Some(source) = &l.source else { return Some(Vec::new()) };
     if source.gdal.is_some() || source.duckdb.is_some() {
         return None;

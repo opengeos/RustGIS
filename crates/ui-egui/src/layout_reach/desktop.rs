@@ -183,10 +183,9 @@ fn surfaces() -> Vec<Surface> {
             }
             let scope = Scope::assistant(1, std::sync::Arc::new(Live));
             let call = Call::command("share.exportLayer", json!({"layer":"Cities","path":"output.geojson"}));
-            let Outcome::NeedsApproval(pending) = app.session.review(&scope, &call) else {
-                panic!("expected to review the export");
-            };
-            ctx.data_mut(|d| d.insert_temp(Id::unique("connected_agent_approval_fixture"), pending.review().clone()));
+            if let Outcome::NeedsApproval(pending) = app.session.review(&scope, &call) {
+                ctx.data_mut(|d| d.insert_temp(Id::unique("connected_agent_approval_fixture"), pending.review().clone()));
+            }
         }),
     );
     all.push(Surface::new("assistant offer", vec![("ui.pane.assistant", Value::Null)], |a, _| {

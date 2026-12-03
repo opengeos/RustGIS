@@ -258,10 +258,9 @@ also keeps its own active layer.
   must be a regular file owned by the current user, without group or other access. A file
   that is a symlink is refused. `rustgis-cli mcp --attach` reads it with `read_token(port)`.
   The token never appears on a command line. The file is removed when the relay stops.
-- **App-granted access.** `Relay::set_allow_access(true)` lets connections attached with the relay's
-  own token use files and the network whether or not they asked; the desktop app sets it while
-  **Let your Agents Control RustGIS** is ticked. This includes any process running as the same
-  user that can read that token, not just agents launched by RustGIS. It is checked for every call.
+- **App-granted access.** **Let your Agents Control RustGIS** starts the relay and file bridge.
+  Each request using the desktop relay's own token follows **Connected agent access**. Any process
+  running as the same user that can read that token uses the same level.
   Turning the setting off stops the relay and disconnects its clients, including a relay started
   manually. If the relay fails but the file bridge starts, the saved setting stays on and the
   app reports the relay error; if both fail, the setting is cleared.
@@ -273,8 +272,8 @@ also keeps its own active layer.
 - **Attach first.** A connection's first non-empty line must be a `rustgis/attach` message
   carrying the token. It must arrive within 5 seconds, measured from connection, and be at most
   4096 bytes including its newline. The token is compared without early exit. A connection that fails
-  this is closed. The `access` flag sets what that connection may do; the per-call refusal
-  policy still applies. A repeat attach may change `access`.
+  this is closed. The desktop relay uses its access level for every call. The legacy `access` flag
+  applies only to relays embedded without an access level, where a repeat attach may change it.
 - **Handshake and idle limits.** Attached clients that send nothing for 300 seconds are closed.
   A reply write that takes longer than 10 seconds closes the connection.
 - **Connection caps.** At most 16 open connections, and at most 4 that have not attached. A
@@ -378,7 +377,8 @@ per result. Read large documentation results in sections or continue with `next_
 The standalone stdio server starts at **Ask**. Choose a level with `--access ask`,
 `--access project` or `--access full`. Start it with `--project path/to/atlas.rgis` to give
 Project folder a saved project. The standalone server returns an error wherever the level
-requires interactive approval. Use the desktop relay to approve such requests in RustGIS.
+requires interactive approval. It can start a new project or load the sample in its own session at
+any level. Use the desktop relay to approve requests to replace the open desktop project.
 
 The existing standalone `--yes` option still grants file, network and plugin access in a
 private session, subject to the protected-path and SQL checks. It keeps the original restrictions

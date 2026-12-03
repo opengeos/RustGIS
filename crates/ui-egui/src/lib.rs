@@ -4946,12 +4946,11 @@ impl RustGisApp {
                             i18n::fmt("ui.mcpRelay: port {port} is not a port number (0 to 65535)", &[("port", &v.to_string())])
                         })?,
                     };
-                    let relay = rustgis_assistant::relay::Relay::start(port)?;
+                    let relay = rustgis_assistant::relay::Relay::start_connected(port, connectui::relay_access(self))?;
                     // Where it is, for clients and setup scripts; the relay works without it.
                     if let Err(e) = relay.publish_endpoint() {
                         log::warn!("MCP relay: could not publish its endpoint file: {e}");
                     }
-                    relay.set_connected_access(connectui::relay_access(self));
                     relay.set_audit_dir(rustgis_assistant::audit::dir());
                     // The relay only queues; the frame runs the messages, so a queued message
                     // asks for the frame that will run it. Before the first frame there is no

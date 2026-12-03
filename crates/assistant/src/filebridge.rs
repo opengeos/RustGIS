@@ -286,6 +286,8 @@ impl FileBridge {
             }
             held.take().filter(|a| current == Some(a.stamp))
         };
+        // A notification can arrive while a writer is still replacing the file. Only read the
+        // version the watcher saw settle, and check it again after the read.
         if (!self.inner.changed.swap(false, SeqCst) && approval.is_none()) || current != settled {
             return None;
         }
@@ -548,8 +550,6 @@ mod tests {
         assert!(!dir.path().join(READY).exists(), "the marker goes when the bridge stops");
     }
 
-    /// The bridge follows the relay's policy: files and the network only when the app allows
-    /// them, and never replacing the user's project.
     #[test]
     fn connected_level_applies_before_a_bridge_script_changes_files() {
         let folder = tempfile::tempdir().unwrap();
@@ -579,6 +579,8 @@ mod tests {
         assert!(b.poll(&mut s).unwrap().error.unwrap().contains("declined"));
     }
 
+    /// The bridge follows the relay's policy: files and the network only when the app allows
+    /// them, and never replacing the user's project.
     #[test]
     fn scripts_follow_the_relays_refusals() {
         let dir = tempfile::tempdir().unwrap();

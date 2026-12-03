@@ -572,6 +572,7 @@ fn waiting_for_browser(ui: &mut Ui, t: &Tokens, url: &str) -> (bool, bool) {
 /// the user's approval, unless they choose otherwise.
 #[cfg(not(target_arch = "wasm32"))]
 fn local_agents_setting(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
+    assistant::notice_agent_access_upgrade(app);
     if let Some(a) = app.assistant.agent.as_mut() {
         a.set_agents_auto(app.assistant.agents_access == AssistantAccess::Full);
     }
@@ -1642,6 +1643,38 @@ pub(crate) mod tests {
             },
             app,
         )
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn agent_window_settings_retire_legacy_auto_approval_once() {
+        use std::sync::{Arc, Mutex};
+
+        let saved = Arc::new(Mutex::new(std::collections::HashMap::from([("assistant_agents_auto".to_string(), "on".to_string())])));
+        let mut app = plan_app();
+        let read = saved.clone();
+        app.services.load_pref = Some(Box::new(move |key| read.lock().unwrap().get(key).cloned()));
+        let write = saved.clone();
+        app.services.save_pref = Some(Box::new(move |key, value| {
+            write.lock().unwrap().insert(key.to_string(), value.to_string());
+        }));
+        let level = assistant::outside_access(&app, assistant::AGENT_WINDOWS_ACCESS);
+        assert_eq!(level, AssistantAccess::Ask);
+        let mut h = local_agents_harness(app);
+        h.state_mut().assistant.agents_access = level;
+        h.run();
+        let said = |app: &RustGisApp| app.session.notices.iter().filter(|n| n.text.contains("Agent windows now start at Ask")).count();
+        assert_eq!(said(h.state()), 1);
+        assert_eq!(saved.lock().unwrap().get("assistant_agents_auto").map(String::as_str), Some("off"));
+        h.run();
+        assert_eq!(said(h.state()), 1);
+
+        // The old switch is cleared even when a saved level already supersedes it.
+        saved.lock().unwrap().insert("assistant_agents_auto".into(), "on".into());
+        assistant::save_outside_access(h.state(), assistant::AGENT_WINDOWS_ACCESS, AssistantAccess::ProjectFolder);
+        let saved = saved.lock().unwrap();
+        assert_eq!(saved.get("assistant_agents_auto").map(String::as_str), Some("off"));
+        assert_eq!(saved.get(assistant::AGENT_WINDOWS_ACCESS).map(String::as_str), Some("project"));
     }
 
     /// A model chosen that doesn't offer the effort asked for is said, once, and one that does

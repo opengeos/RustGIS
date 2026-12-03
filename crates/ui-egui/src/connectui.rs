@@ -67,7 +67,7 @@ pub fn enabled(app: &RustGisApp) -> bool {
 
 /// Connected agents and the file bridge have one choice; agent windows have their own.
 pub fn access(app: &RustGisApp) -> AssistantAccess {
-    app.connect.access.unwrap_or_else(|| crate::assistant::outside_access(app, ACCESS_PREF, "agents_full_access"))
+    app.connect.access.unwrap_or_else(|| crate::assistant::outside_access(app, ACCESS_PREF))
 }
 
 /// A relay started for an agent window or by itself defaults to Ask.
@@ -804,16 +804,10 @@ mod tests {
     }
 
     #[test]
-    fn connected_access_restores_legacy_full_and_preserves_an_unknown_level() {
+    fn connected_access_defaults_to_ask_without_a_recognized_level() {
         let mut app = RustGisApp::with_sample();
         assert_eq!(access(&app), AssistantAccess::Ask);
-        app.services.load_pref = Some(Box::new(|key: &str| (key == "agents_full_access").then(|| "on".into())));
-        assert_eq!(access(&app), AssistantAccess::Full);
-        app.services.load_pref = Some(Box::new(|key: &str| match key {
-            ACCESS_PREF => Some("future".into()),
-            "agents_full_access" => Some("on".into()),
-            _ => None,
-        }));
+        app.services.load_pref = Some(Box::new(|key: &str| (key == ACCESS_PREF).then(|| "future".into())));
         assert_eq!(access(&app), AssistantAccess::Ask);
     }
 

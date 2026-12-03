@@ -549,19 +549,6 @@ impl Session {
         .map_err(String::from)
     }
 }
-/// Agent images render the current view. Like Export Map, they can reopen sources for
-/// streamed layers and in-place rasters; the renderer does not bind all their file inputs.
-fn image_reach(map: &rustgis_map::Map) -> Effects {
-    let reach = crate::cmd::tiles::render_reach(map);
-    if map.layers.iter().any(|layer| {
-        layer.is_streamed() || layer.raster.as_ref().is_some_and(|raster| raster.reads_in_place() || raster.time_zarr.is_some())
-    }) {
-        reach.with(Effect::Files)
-    } else {
-        reach
-    }
-}
-
 impl<'a> Builder<'a> {
     /// Borrows live project data with only previously planned scalar map transitions applied.
     fn context(&self) -> crate::cmd::InputContext<'a> {
@@ -610,24 +597,7 @@ impl<'a> Builder<'a> {
             }
             CallKind::Adapter { what, effects, params } => {
                 self.charge(params)?;
-                let effects = if matches!(*what, "snapshot" | "view_map") {
-                    // A layout's look reaches what its frames' maps do, as exporting it does.
-                    let context = self.context();
-                    match (*what == "view_map").then(|| crate::cmd::layout::view_inputs(&context, params)).flatten() {
-                        Some(Ok(inputs)) => inputs
-                            .maps
-                            .iter()
-                            .filter_map(|id| context.project.maps.iter().find(|m| m.instance_id() == *id))
-                            .fold(*effects, |reach, map| reach.union(image_reach(map))),
-                        // An unknown layout reaches nothing: a strict plan refuses it with the
-                        // inputs below, and view_map itself otherwise.
-                        Some(Err(_)) => *effects,
-                        None => effects.union(image_reach(context.map())),
-                    }
-                } else {
-                    *effects
-                };
-                let mut node = self.adapter(what, effects, params.clone());
+                let mut node = self.adapter(what, *effects, params.clone());
                 self.bind(&mut node, params, None)?;
                 node
             }
@@ -829,8 +799,59 @@ impl<'a> Builder<'a> {
         n.display.operation = n.id().to_string();
         Ok(n)
     }
+    /// Binds the maps the picture actually draws, as well as any local source reads and output.
+    fn image_inputs(&self, n: &mut Node, params: &Value) -> Result<crate::cmd::Inputs, String> {
+        let context = self.context();
+        let mut inputs = if n.id() == "view_map" {
+            crate::cmd::layout::view_inputs(&context, params).unwrap_or_else(|| Ok(crate::cmd::tiles::render_inputs(context.map())))?
+        } else {
+            crate::cmd::tiles::render_inputs(context.map())
+        };
+        let mut files = Some(Vec::new());
+        for map in inputs.maps.iter().filter_map(|id| context.project.maps.iter().find(|m| m.instance_id() == *id)) {
+            let tiles = crate::cmd::tiles::render_reach(map);
+            n.effects = n.effects.union(tiles);
+            if tiles.contains(Effect::Files) {
+                // Local tile styles can refer to other files. Tile reads keep their existing policy.
+                files = None;
+            }
+            for layer in &map.layers {
+                if let Some(source) = &layer.source {
+                    let reach = super::effects::source_reach(source);
+                    n.effects = n.effects.union(reach);
+                    if reach.contains(Effect::Files) {
+                        files = files.zip(crate::cmd::whole::file_places(layer)).map(|(mut files, paths)| {
+                            files.extend(paths);
+                            files
+                        });
+                    }
+                }
+                // Zarr slices already hold their pixels. Only advancing time reads their store.
+                if let Some(path) = layer.raster.as_ref().filter(|r| r.reads_in_place()).and_then(|r| r.path.as_deref()) {
+                    let local = rustgis_render::rustgis_tiles::cog::is_local_file(path);
+                    n.effects = n.effects.with(if local { Effect::Files } else { Effect::Network });
+                    if local && let Some(files) = &mut files {
+                        files.push(path.into());
+                    }
+                }
+            }
+        }
+        if n.id() == "snapshot"
+            && let Some(path) = super::snapshot_save_path(params)
+        {
+            n.effects = n.effects.with(Effect::Files);
+            inputs.review_places.push(crate::sources::redact(path));
+            if let Some(files) = &mut files {
+                files.push(path.into());
+            }
+        }
+        inputs.file_places = files.filter(|paths| !paths.is_empty());
+        Ok(inputs)
+    }
+
     /// Binds dataset identities through executor resolvers and keeps private places separate from review.
     fn bind(&mut self, n: &mut Node, params: &Value, tool: Option<&rustgis_analysis::ToolSpec>) -> Result<(), PlanError> {
+        let image = matches!(n.op, Op::Adapter("view_map" | "snapshot")).then(|| self.image_inputs(n, params));
         let reads = n.effects.iter().any(|e| matches!(e, Effect::Files | Effect::Network | Effect::Plugin));
         let session = self.s;
         if reads {
@@ -909,21 +930,7 @@ impl<'a> Builder<'a> {
             // Their caller-supplied effects can add reach, but cannot remove these owner inputs.
             let selected = match &n.op {
                 Op::Command(spec) => spec.inputs.map(|select| select(&self.context(), params)),
-                Op::Adapter("view_map") => Some(
-                    crate::cmd::layout::view_inputs(&self.context(), params)
-                        .unwrap_or_else(|| Ok(crate::cmd::tiles::render_inputs(self.context().map()))),
-                ),
-                Op::Adapter("snapshot") => {
-                    let map = self.context().map();
-                    let mut inputs = crate::cmd::tiles::render_inputs(map);
-                    if let Some(path) = super::snapshot_save_path(params) {
-                        inputs.review_places.push(crate::sources::redact(path));
-                        if !image_reach(map).contains(Effect::Files) {
-                            inputs.file_places = Some(vec![path.into()]);
-                        }
-                    }
-                    Some(Ok(inputs))
-                }
+                Op::Adapter("view_map" | "snapshot") => image,
                 _ => None,
             };
             let owner_selected = selected.is_some();
@@ -1703,7 +1710,10 @@ impl Node {
                 ),
                 None => ("it runs an SQL query, which can read files on this computer and addresses on the internet", vec![]),
             },
-            "snapshot" if effects.contains(Effect::Files) => ("it writes a file on this computer", vec![]),
+            "snapshot" if super::snapshot_save_path(&self.params).is_some() => ("it writes a file on this computer", vec![]),
+            "snapshot" if effects.contains(Effect::Files) && !effects.contains(Effect::Network) => {
+                ("it reads files on this computer", vec![])
+            }
             "project.importGeolibre" => ("it adds the files and web addresses a GeoLibre project names", vec![]),
             "project.importQgis" => ("it adds the files and web addresses a QGIS project names", vec![]),
             "layer.addDownload" => ("it completes a download that may import a project and its referenced sources", vec![]),

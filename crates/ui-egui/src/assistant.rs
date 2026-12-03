@@ -128,6 +128,8 @@ pub struct AssistantState {
     /// The user lets agents' requests through without asking (off unless chosen).
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) agents_access: AssistantAccess,
+    #[cfg(not(target_arch = "wasm32"))]
+    agents_auto_notice_shown: bool,
     /// The saved ChatGPT registrations, read once (the file is locked across processes) and
     /// again after a sign-in, sign-out or selection.
     #[cfg(not(target_arch = "wasm32"))]
@@ -333,13 +335,15 @@ pub fn access_choices() -> Vec<(AssistantAccess, &'static str)> {
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) const AGENT_WINDOWS_ACCESS: &str = "assistant_agent_windows_access";
 
-/// Read the older switch only if the new preference was never set. Unknown levels act as Ask.
 #[cfg(not(target_arch = "wasm32"))]
-pub(crate) fn outside_access(app: &RustGisApp, key: &str, legacy: &str) -> AssistantAccess {
+const LEGACY_AGENTS_AUTO: &str = "assistant_agents_auto";
+
+/// Unknown or missing levels act as Ask.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn outside_access(app: &RustGisApp, key: &str) -> AssistantAccess {
     match pref(app, key).as_deref() {
         Some("project") => AssistantAccess::ProjectFolder,
         Some("full") => AssistantAccess::Full,
-        None if pref(app, legacy).as_deref() == Some("on") => AssistantAccess::Full,
         _ => AssistantAccess::Ask,
     }
 }
@@ -351,18 +355,42 @@ pub(crate) fn save_outside_access(app: &RustGisApp, key: &str, level: AssistantA
         AssistantAccess::ProjectFolder => "project",
         AssistantAccess::Full => "full",
     };
+    if key == AGENT_WINDOWS_ACCESS {
+        // The old switch meant a different grant. A downgrade must not revive it.
+        save_pref(app, LEGACY_AGENTS_AUTO, "off");
+    }
     save_pref(app, key, value);
+}
+
+/// Tells users about the retired automatic-approval switch when they reach agent windows.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn notice_agent_access_upgrade(app: &mut RustGisApp) {
+    if app.assistant.agents_auto_notice_shown
+        || pref(app, AGENT_WINDOWS_ACCESS).is_some()
+        || pref(app, LEGACY_AGENTS_AUTO).as_deref() != Some("on")
+    {
+        return;
+    }
+    app.assistant.agents_auto_notice_shown = true;
+    app.session.notify(
+        tl!("Agent windows now start at Ask. To use automatic approval, choose Full access under Agent window access in the Assistant settings."),
+        false,
+    );
+    save_pref(app, LEGACY_AGENTS_AUTO, "off");
 }
 
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn outside_access_picker(ui: &mut egui::Ui, label: &str, level: AssistantAccess) -> Option<AssistantAccess> {
+    let folder_hint = tl!("Also opens supported files and creates new exports in the saved project's folder.");
+    let full_hint =
+        tl!("Also uses files, the internet, scripts and installed plugins. Protected files, SQL and changes to app settings still ask.");
     ui.horizontal_wrapped(|ui| {
         ui.label(label);
         let mut picked = None;
         for (value, name, hint) in [
             (AssistantAccess::Ask, tl!("Ask"), tl!("Project edits run. Files, the internet, SQL, scripts and plugins ask.")),
-            (AssistantAccess::ProjectFolder, tl!("Project folder"), tl!("Also opens supported files and creates new exports in the saved project's folder.")),
-            (AssistantAccess::Full, tl!("Full access"), tl!("Also uses files, the internet, scripts and installed plugins. Protected files, SQL and changes to app settings still ask.")),
+            (AssistantAccess::ProjectFolder, tl!("Project folder"), folder_hint),
+            (AssistantAccess::Full, tl!("Full access"), full_hint),
         ] {
             let response = ui.selectable_label(level == value, name).on_hover_text(hint);
             if response.clicked() {
@@ -370,7 +398,8 @@ pub(crate) fn outside_access_picker(ui: &mut egui::Ui, label: &str, level: Assis
             }
         }
         picked
-    }).inner
+    })
+    .inner
 }
 
 /// Why the chosen level acts as Ask just now, if it does: Project folder without a folder.
@@ -549,7 +578,7 @@ pub(crate) fn ensure_loaded(app: &mut RustGisApp, ctx: &egui::Context) {
     }
     #[cfg(not(target_arch = "wasm32"))]
     {
-        app.assistant.agents_access = outside_access(app, AGENT_WINDOWS_ACCESS, "assistant_agents_auto");
+        app.assistant.agents_access = outside_access(app, AGENT_WINDOWS_ACCESS);
     }
     // The skills switched on (the plugins' too), and the local agents the user allows (desktop).
     agent.set_skills(rustgis_assistant::skills::installed());

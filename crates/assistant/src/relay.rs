@@ -182,6 +182,7 @@ struct Shared {
     /// Access policies on agent-window grants, separate from the ordinary relay token.
     run_access: Mutex<HashMap<String, AgentAccess>>,
     /// The desktop app's connected-agent level, separate from ACP run grants.
+    /// Only a relay started for a legacy library caller has no level.
     connected_access: Mutex<Option<AssistantAccess>>,
     approvals: Mutex<Vec<Approval>>,
     /// The connections attached with a grant, by connection id, so revoking it closes them.
@@ -595,7 +596,7 @@ impl Relay {
     /// Binds `addr`. Anything but a loopback address is refused before a socket is opened, so a
     /// relay can never be reached from another computer.
     pub fn bind(addr: SocketAddr) -> Result<Self, String> {
-        Self::bind_with(addr, REPLY_WAIT, BUSY_AFTER)
+        Self::bind_with(addr, REPLY_WAIT, BUSY_AFTER, None)
     }
 
     /// Binds 127.0.0.1:`port`; 0 asks the system for a free port.
@@ -603,8 +604,17 @@ impl Relay {
         Self::bind(SocketAddr::from(([127, 0, 0, 1], port)))
     }
 
-    /// [`Relay::bind`] with the time a request waits for the app before it is cancelled.
-    fn bind_with(addr: SocketAddr, reply_wait: Duration, busy_after: Duration) -> Result<Self, String> {
+    /// Starts the desktop relay with its policy in place before its token can be used.
+    pub fn start_connected(port: u16, level: AssistantAccess) -> Result<Self, String> {
+        Self::bind_with(SocketAddr::from(([127, 0, 0, 1], port)), REPLY_WAIT, BUSY_AFTER, Some(level))
+    }
+
+    fn bind_with(
+        addr: SocketAddr,
+        reply_wait: Duration,
+        busy_after: Duration,
+        connected_access: Option<AssistantAccess>,
+    ) -> Result<Self, String> {
         if !addr.ip().is_loopback() {
             return Err(format!("{addr}: the MCP relay listens on the loopback interface only"));
         }
@@ -641,7 +651,7 @@ impl Relay {
             full_access: AtomicBool::new(false),
             grants: Mutex::new(HashMap::new()),
             run_access: Mutex::new(HashMap::new()),
-            connected_access: Mutex::new(None),
+            connected_access: Mutex::new(connected_access),
             approvals: Mutex::new(Vec::new()),
             granted: Mutex::new(HashMap::new()),
             grant_ids: AtomicU64::new(0),
@@ -864,8 +874,8 @@ impl Relay {
     }
 
     /// Lets agents attached with the relay's own token use files and the network without asking
-    /// (`--yes`), or goes back to what each asked. The desktop app allows it while the user has
-    /// agents turned on. It applies to their next call.
+    /// (`--yes`), or goes back to what each asked. It applies to the next call on a legacy
+    /// relay started without a connected-agent access level.
     pub fn set_allow_access(&self, allow: bool) {
         self.owner.shared.allow_access.store(allow, SeqCst);
     }
@@ -1596,9 +1606,6 @@ fn wait_or_busy(
     }
 }
 
-/// Waits up to `wait` for a request's reply, checking every [`STOP_POLL`] whether the relay
-/// stopped: a stop ends the wait at once as `Disconnected`, even while the app is still running
-/// the request, so no connection thread outlives a stop by more than that.
 /// A held request gives the user the same bounded approval window over either transport.
 fn wait_for_approval(
     mut answer: Result<Option<String>, RecvTimeoutError>,
@@ -1619,6 +1626,9 @@ fn wait_for_approval(
     answer
 }
 
+/// Waits up to `wait` for a request's reply, checking every [`STOP_POLL`] whether the relay
+/// stopped: a stop ends the wait at once as `Disconnected`, even while the app is still running
+/// the request, so no connection thread outlives a stop by more than that.
 fn wait_reply(rx: &Receiver<Option<String>>, shared: &Shared, wait: Duration) -> Result<Option<String>, RecvTimeoutError> {
     let deadline = Instant::now() + wait;
     loop {
@@ -2126,8 +2136,7 @@ mod tests {
 
     #[test]
     fn connected_levels_hold_batches_and_follow_the_saved_project() {
-        let relay = Relay::start(0).unwrap();
-        relay.set_connected_access(AssistantAccess::Ask);
+        let relay = Relay::start_connected(0, AssistantAccess::Ask).unwrap();
         let temp = tempfile::tempdir().unwrap();
         let mut s = sample();
         s.run("project.saveAs", &json!({"path":temp.path().join("atlas.rgis")})).unwrap();
@@ -2345,7 +2354,8 @@ mod tests {
     /// well before its timeout, and never runs; an app that was merely idle before is not busy.
     #[test]
     fn relay_says_the_app_is_busy_early() {
-        let relay = Relay::bind_with(SocketAddr::from(([127, 0, 0, 1], 0)), Duration::from_secs(30), Duration::from_millis(1500)).unwrap();
+        let relay =
+            Relay::bind_with(SocketAddr::from(([127, 0, 0, 1], 0)), Duration::from_secs(30), Duration::from_millis(1500), None).unwrap();
         let mut s = sample();
         let layers = s.map().layers.len();
         // Idle before the request: the request wakes the app, which runs it.
@@ -2377,7 +2387,8 @@ mod tests {
     /// A client's `timeout_s` sets how long its requests wait for the app, within the limits.
     #[test]
     fn relay_waits_as_long_as_the_client_asks() {
-        let relay = Relay::bind_with(SocketAddr::from(([127, 0, 0, 1], 0)), Duration::from_secs(60), Duration::from_secs(60)).unwrap();
+        let relay =
+            Relay::bind_with(SocketAddr::from(([127, 0, 0, 1], 0)), Duration::from_secs(60), Duration::from_secs(60), None).unwrap();
         let mut client = TcpStream::connect(("127.0.0.1", relay.port())).unwrap();
         let hello =
             json!({"jsonrpc": "2.0", "method": "rustgis/attach", "params": {"access": false, "token": token(&relay), "timeout_s": 1}});
@@ -2788,7 +2799,7 @@ mod tests {
     fn approval_held_requests_wait_for_the_user() {
         // Once allowed, the export runs on this thread while the client waits at most two reply
         // waits: render once first (fonts load on the first render), and give the run a second.
-        let relay = Relay::bind_with(SocketAddr::from(([127, 0, 0, 1], 0)), Duration::from_secs(1), BUSY_AFTER).unwrap();
+        let relay = Relay::bind_with(SocketAddr::from(([127, 0, 0, 1], 0)), Duration::from_secs(1), BUSY_AFTER, None).unwrap();
         let grant = relay.grant_reviewed(false).unwrap();
         let root = tempfile::tempdir().unwrap();
         let out = root.path().join("held.png");
@@ -2821,7 +2832,7 @@ mod tests {
     /// next frame does not run it.
     #[test]
     fn relay_cancels_a_timed_out_command_so_it_never_runs() {
-        let relay = Relay::bind_with(SocketAddr::from(([127, 0, 0, 1], 0)), Duration::from_millis(100), BUSY_AFTER).unwrap();
+        let relay = Relay::bind_with(SocketAddr::from(([127, 0, 0, 1], 0)), Duration::from_millis(100), BUSY_AFTER, None).unwrap();
         let mut s = sample();
         let layers = s.map().layers.len();
         let mut client = TcpStream::connect(("127.0.0.1", relay.port())).unwrap();
@@ -3065,7 +3076,7 @@ mod tests {
     /// cancelled, and the wait still ends.
     #[test]
     fn relay_reports_a_running_command_past_its_wait_as_unknown() {
-        let relay = Relay::bind_with(SocketAddr::from(([127, 0, 0, 1], 0)), Duration::from_secs(1), BUSY_AFTER).unwrap();
+        let relay = Relay::bind_with(SocketAddr::from(([127, 0, 0, 1], 0)), Duration::from_secs(1), BUSY_AFTER, None).unwrap();
         let mut client = TcpStream::connect(("127.0.0.1", relay.port())).unwrap();
         attach(&mut client, &relay, false);
         writeln!(client, "{}", add_sample_call(5)).unwrap();

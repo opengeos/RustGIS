@@ -192,6 +192,7 @@ fn deliver(app: &mut RustGisApp, ctx: &egui::Context) {
 
 /// Starts a thread on a task, or sends a follow-up to one.
 fn start(app: &mut RustGisApp, d: rustgis_assistant::agent::Delegation, ctx: &egui::Context) {
+    crate::assistant::notice_agent_access_upgrade(app);
     if d.follow_up {
         let access = app.assistant.agents_access;
         let sent = app.assistant.threads.runs.iter_mut().find(|t| t.id == d.thread).is_some_and(|t| {
