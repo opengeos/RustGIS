@@ -95,8 +95,15 @@ pub(super) fn finish_frame(
         _ => attribution_inset((w, h), tw, &kept_clear),
     });
     crate::draw_attribution(&mut pm, &attribution, ppp as f32, inset);
-    // Cut off at its edges, or credits left out of the line.
-    let cut = tw.is_some_and(|tw| credit_leaves_frame((w, h), tw, inset, shape)) || credits.is_some_and(|(_, _, left_out)| left_out > 0);
+    let cut = tw.is_some_and(|tw| credit_leaves_frame((w, h), tw, inset, shape));
+    // A credit left out of the line whole is a loss of its own, said as a map export says it.
+    if let Some((_, _, left_out)) = credits.filter(|(_, _, n)| *n > 0) {
+        crate::approximations::note_loss(
+            "\0credits left out".to_string(),
+            rustgis_data::loss::LossCode::DroppedCopyright,
+            crate::credits_left_out_notice(left_out),
+        );
+    }
     (pm, cut)
 }
 

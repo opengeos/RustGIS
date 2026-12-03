@@ -444,6 +444,7 @@ fn merge_opened(required: &mut Vec<&'static str>, opened: RefCell<Vec<&'static s
 type CommandCheck = fn(&str, &Value) -> bool;
 const COMMAND_CAPABILITIES: &[(&str, CommandCheck)] = &[
     ("slope-percent", command_uses_percent_slope),
+    ("layer-credit", command_sets_layer_credit),
     ("tabulate-intersection-unit", command_uses_tabulate_unit),
     ("tabulate-intersection-empty-zones", command_uses_tabulate_empty_zones),
     ("layout-element-background", command_uses_element_background),
@@ -615,6 +616,16 @@ fn command_sets_generalize(id: &str, params: &Value) -> bool {
                     .is_some_and(|v| crate::cmd::raster::relief_generalize(Some(v)).is_ok_and(|g| g > 0.0))
         }
         "script.run" => params.get("script").and_then(Value::as_str).is_some_and(|s| script_uses(s, command_sets_generalize)),
+        _ => false,
+    }
+}
+
+/// A saved `layer.credit` step, whatever it sets (text, none or the file's): an older reader has no
+/// such command, so the step would fail where it runs.
+fn command_sets_layer_credit(id: &str, params: &Value) -> bool {
+    match id {
+        "layer.credit" => true,
+        "script.run" => params.get("script").and_then(Value::as_str).is_some_and(|s| script_uses(s, command_sets_layer_credit)),
         _ => false,
     }
 }
@@ -3318,6 +3329,9 @@ mod tests {
             (&["layer-raster-mask"], "layer.mask", json!({"mask": {"raster": "Slope", "min": 25}})),
             (&[], "layer.mask", json!({"mask": "Countries"})),
             (&[], "layer.mask", json!({"mask": null})),
+            (&["layer-credit"], "layer.credit", json!({"credit": "Example Agency"})),
+            (&["layer-credit"], "layer.credit", json!({"credit": ""})),
+            (&["layer-credit"], "layer.credit", json!({"credit": null})),
             // An SVG image is a picture marker as well, in a node as in a saved command.
             (&["picture-markers", "svg-markers"], "layer.marker", json!({"image": svg})),
             (&[], "buffer", json!({"input": "Cities", "distance": 1})),

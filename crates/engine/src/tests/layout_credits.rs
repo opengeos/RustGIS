@@ -168,3 +168,25 @@ fn a_presentation_slide_narrower_than_its_credit_says_so() {
         "{said:?}"
     );
 }
+
+/// A layer credit too long for a frame's credit line is left out of it whole and said as
+/// `dropped.copyright` on every page format, not as a credit whose ends are cut off.
+#[test]
+fn a_frame_says_a_credit_left_out_of_its_line() {
+    let dir = Dir::new("left-out");
+    let mut s = credited(&dir);
+    let long = "z".repeat(rustgis_map::MAX_CREDIT + 10);
+    let countries = s.map().layers.iter().position(|l| l.name == "Countries").unwrap();
+    s.map_mut().layers[countries].credit = Some(long);
+    frame(&mut s, 10.0, 200.0);
+    for ext in ["png", "svg", "pdf"] {
+        let mark = s.notice_mark();
+        s.run("layout.export", &json!({"path": dir.0.join(format!("long.{ext}")), "dpi": 36})).unwrap();
+        let said: Vec<_> =
+            s.notices_since(mark).iter().filter(|n| n.text.contains("credit line")).map(|n| (n.text.clone(), n.loss())).collect();
+        assert_eq!(said.len(), 1, "{ext}: {said:?}");
+        assert!(said[0].0.contains("1 of the map's credits left out of its credit line"), "{ext}: {said:?}");
+        assert_eq!(said[0].1, Some(rustgis_data::loss::LossCode::DroppedCopyright), "{ext}");
+        assert_eq!(exported(&mut s, &dir, ext), Vec::<String>::new(), "{ext}: not said as cut off");
+    }
+}
