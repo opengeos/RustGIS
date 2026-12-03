@@ -6199,10 +6199,8 @@ fn kernel_density_tool(inp: &dyn Inputs, p: &Json) -> Result<ToolResult, String>
         }
     };
     for r in rows(inp, p, "input", ds) {
-        let Some(g) = ds.features.get(r).and_then(|f| f.geometry.as_ref()) else {
-            dropped += 1;
-            continue;
-        };
+        // The weight first: a feature whose weight isn't positive adds nothing, whatever its
+        // geometry, so it isn't a loss.
         let w = match fi {
             Some(idx) => match ds.value(r, idx).as_f64() {
                 Some(v) if v.is_finite() && v > 0.0 => v,
@@ -6212,6 +6210,10 @@ fn kernel_density_tool(inp: &dyn Inputs, p: &Json) -> Result<ToolResult, String>
                 }
             },
             None => 1.0,
+        };
+        let Some(g) = ds.features.get(r).and_then(|f| f.geometry.as_ref()) else {
+            dropped += 1;
+            continue;
         };
 
         match g {
