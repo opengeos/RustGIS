@@ -620,13 +620,49 @@ fn query(app: &mut RustGisApp, ui: &mut Ui, l: &Layer, t: &Tokens) {
     }
     crate::dialogs::field_chips(ui, &l.dataset.fields, &mut text);
     let clause = text.trim();
-    let invalid = if clause.is_empty() { None } else { rustgis_engine::data::query::parse(clause, &l.dataset).err() };
-    // Not said while a word is still being chosen from the list (`pop_`, with `pop_est` offered):
-    // Apply still looks at it.
-    if let Some(e) = invalid.as_ref().filter(|_| !crate::exprcomplete::offering(ui, id)) {
-        ui.label(RichText::new(crate::i18n::fmt("Invalid: {error}", &[("error", e)])).small().color(t.red));
+    use crate::matchcount::Shown;
+    let offering = crate::exprcomplete::offering(ui, id);
+    let windowed = l.dataset.windowed;
+    // In-place reads may already have applied the previous query and may use source row numbers.
+    // Counting that window would give the wrong total for a replacement query.
+    let shown = if clause.is_empty() {
+        app.definition_query_count = None;
+        None
+    } else if offering || windowed {
+        app.definition_query_count = None;
+        rustgis_engine::data::query::parse_fields(clause, &l.dataset).err().map(Shown::Invalid)
+    } else {
+        let pass = ui.ctx().cumulative_pass_nr();
+        let (last_pass, count) = app.definition_query_count.get_or_insert_with(|| (pass, Default::default()));
+        *last_pass = pass;
+        Some(count.of(ui.ctx(), clause, &l.name, &l.dataset, !cfg!(target_arch = "wasm32")))
+    };
+    if !offering {
+        match &shown {
+            Some(Shown::Rows(n)) => {
+                let total = l.dataset.features.len().to_string();
+                ui.label(
+                    RichText::new(crate::i18n::fmt("{n} of {total} features match", &[("n", &n.to_string()), ("total", &total)]))
+                        .small()
+                        .color(t.green),
+                );
+            }
+            Some(Shown::Invalid(e)) => {
+                ui.label(RichText::new(crate::i18n::fmt("Invalid: {error}", &[("error", e)])).small().color(t.red));
+            }
+            Some(Shown::Failed(e)) => {
+                ui.label(RichText::new(e).small().color(t.red));
+            }
+            Some(Shown::Counting) => {
+                ui.label(RichText::new(tl!("Counting matching rows…")).small().weak());
+            }
+            None if windowed && !clause.is_empty() => {
+                ui.label(RichText::new(tl!("Use Load All Features to preview the match count.")).small().weak());
+            }
+            None => {}
+        }
     }
-    let can_apply = invalid.is_none() && clause != current;
+    let can_apply = clause != current && !matches!(shown, Some(Shown::Invalid(_)));
     let ctrl_enter = r.has_focus() && ui.input(|i| crate::sqlpane::run_pressed(&i.events));
     let mut done = false;
     ui.add_space(4.0);
@@ -1036,6 +1072,28 @@ mod tests {
         h.state_mut().session.run("layer.select", &json!({"layer": cities})).unwrap();
         h.run_steps(2);
         assert!(h.query_by_role_and_label(Role::CheckBox, "Bound to the time slider").is_some(), "Time in view again");
+    }
+
+    #[test]
+    fn the_query_tab_counts_matches_before_applying() {
+        let app = RustGisApp::with_sample();
+        let id = layer_id(&app, "Countries");
+        let total = app.session.map().layer(id).unwrap().dataset.features.len();
+        let mut app = app;
+        app.run("ui.pane.layerProperties", json!({"layer": id, "tab": "query"})).unwrap();
+        let mut h = harness(app);
+        h.run();
+        type_query(&mut h, "pop_est > 100000000");
+        let finished = format!("14 of {total} features match");
+        for _ in 0..400 {
+            if h.query_by_label("Counting matching rows…").is_none() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5)); // test-wait: the count runs off the frame
+            h.step();
+        }
+        assert!(h.query_by_label(&finished).is_some(), "the preview shows the matches and total");
+        assert!(h.state().session.map().layer(id).unwrap().definition_query.is_none(), "typing leaves the layer alone");
     }
 
     /// Apply sets the clause typed, Clear removes it, each a step of its own; a clause the layer
