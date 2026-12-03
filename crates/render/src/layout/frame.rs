@@ -99,9 +99,9 @@ pub(super) fn finish_frame(
     // A credit left out of the line whole is a loss of its own, said as a map export says it.
     if credits.is_some_and(|(_, _, n)| n > 0) {
         crate::approximations::note_loss(
-            "\0credits left out".to_string(),
+            "\0credits left out of a frame".to_string(),
             rustgis_data::loss::LossCode::DroppedCopyright,
-            crate::CREDITS_LEFT_OUT_OF_A_FRAME.to_string(),
+            crate::credits_left_out_of_a_frame_notice(),
         );
     }
     (pm, cut)

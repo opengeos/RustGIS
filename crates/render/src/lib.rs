@@ -10478,8 +10478,11 @@ pub(crate) fn attribution_text(attribution: &[String]) -> Option<(String, f32, u
 
 /// What a layout frame says of credits its credit line leaves out: without a count, as the frames
 /// of one export are said together and often leave out the same credits.
-pub(crate) const CREDITS_LEFT_OUT_OF_A_FRAME: &str =
-    "credits left out of a map frame's credit line, which holds 500 characters; fewer credited layers, or shorter credits, would show them";
+pub(crate) fn credits_left_out_of_a_frame_notice() -> String {
+    format!(
+        "credits left out of a map frame's credit line, which holds {ATTRIBUTION_CHARS} characters; fewer credited layers, or shorter credits, would show them"
+    )
+}
 
 /// What an export says of `n` credits the credit line leaves out.
 pub(crate) fn credits_left_out_notice(n: usize) -> String {
