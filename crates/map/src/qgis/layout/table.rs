@@ -116,7 +116,7 @@ pub(super) fn table_item(
     // and its own heading, width and alignment.
     let columns: Vec<Node> =
         child(table, "displayColumns").map(|d| d.children().filter(|c| c.has_tag_name("column")).collect()).unwrap_or_default();
-    counts.table_columns += usize::from(columns.len() > MAX_TABLE_COLUMNS);
+    counts.table_columns += columns.len().saturating_sub(MAX_TABLE_COLUMNS);
     let mut fields = Vec::new();
     // A column's own background (QGIS writes one, transparent, for each).
     let mut backgrounds = false;
@@ -136,7 +136,9 @@ pub(super) fn table_item(
                 || num(*c, "vAlignment").is_some_and(|a| a != 128.0),
         );
         backgrounds |= child(*c, "backgroundColor").is_some_and(|b| num(b, "alpha").is_some_and(|a| a > 0.0));
-        fields.push(field.to_string());
+        // As written: a field may be named in double quotes itself, which the engine looks for
+        // before the name inside them.
+        fields.push(attribute.trim().to_string());
     }
     // A table showing none lists no field in QGIS; a RustGIS table of no fields lists them all.
     if fields.is_empty() {
@@ -174,12 +176,14 @@ pub(super) fn table_item(
     // Several, sorted by the first alone (one unsorted, its first left out, is said so).
     counts.table_sorts += usize::from(first.is_some() && sorting.len() > 1);
     let (sort, descending) = first.map_or((None, false), |c| {
-        (Some(field_of(c.attribute("attribute").unwrap_or_default()).to_string()), num(*c, "sortOrder") == Some(1.0))
+        (Some(c.attribute("attribute").unwrap_or_default().trim().to_string()), num(*c, "sortOrder") == Some(1.0))
     });
     // Its most rows (QGIS's `maxFeatures`, 30 by default), within RustGIS's.
     let wanted = num(table, "maxFeatures").map_or(30.0, f64::trunc);
     let rows = wanted.clamp(1.0, MAX_TABLE_ROWS);
-    counts.table_rows += usize::from(rows != wanted);
+    // Past RustGIS's most, rows not listed; fewer than one, one listed.
+    counts.table_rows += usize::from(wanted > rows);
+    counts.table_rows_raised += usize::from(wanted < rows);
     // Its header: on the first frame or on every frame (the same on one frame), or none.
     let header = num(table, "headerMode") != Some(2.0);
     // Its cells' text: its size and colour; the header's and any face or font of its own, said.

@@ -110,6 +110,7 @@ counts!(
     table_headings,
     table_sorts,
     table_rows,
+    table_rows_raised,
     table_text_sizes,
     table_styles,
     table_grid,

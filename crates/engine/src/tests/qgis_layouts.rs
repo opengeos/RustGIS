@@ -433,7 +433,7 @@ fn a_tables_columns_are_landed_on_its_layers_fields() {
             .any(|n| n.contains("attribute tables sorted by an expression or a field their layer hasn't, in their layer's order (1)")),
         "{notes:?}"
     );
-    // Near its page's right edge: widened to it, and the columns that fit shown, said.
+    // Near its page's right edge: widened to it, and the columns past it said as not drawn.
     let edge = clean.replace(r#"position="140,10,mm""#, r#"position="200,10,mm""#);
     assert_ne!(edge, clean);
     let mut s = Session::new(Project::default());
@@ -442,13 +442,15 @@ fn a_tables_columns_are_landed_on_its_layers_fields() {
     let wide = l.elements.iter().find(|e| e.x == 200.0 && matches!(e.kind, ElementKind::Table { .. })).unwrap();
     assert!((wide.x + wide.w - l.width).abs() < 1e-9, "{} {}", wide.x, wide.w);
     let notes: Vec<&str> = answer["notes"].as_array().unwrap().iter().filter_map(|n| n["text"].as_str()).collect();
-    assert!(
-        notes.iter().any(|n| n.contains("attribute tables wider than their page holds, showing the columns that fit (1)")),
-        "{notes:?}"
-    );
+    let ElementKind::Table { fields, text_size, .. } = &wide.kind else { panic!("a table") };
+    let fit = (wide.w / rustgis_map::layout::table_column_mm(*text_size)).floor() as usize;
+    assert!(fit < fields.len(), "{fit} of {fields:?}");
+    let unfitted = format!("attribute tables' columns past what their page holds, not drawn ({})", fields.len() - fit);
+    let note = answer["notes"].as_array().unwrap().iter().find(|n| n["text"].as_str().is_some_and(|t| t.contains(&unfitted)));
+    assert_eq!(note.map(|n| n["loss"].clone()), Some(json!("dropped.column")), "{notes:?}");
     assert!(notes.iter().any(|n| n.contains("attribute tables widened to hold their columns") && n.ends_with("(2)")), "{notes:?}");
     let (_, notes) = import(&clean);
-    assert!(!notes.iter().any(|n| n.contains("wider than their page")), "{notes:?}");
+    assert!(!notes.iter().any(|n| n.contains("past what their page holds")), "{notes:?}");
     // Already as wide as its columns: nothing said of its width.
     let wide = clean.replace(r#"size="75.7241,90,mm""#, r#"size="150,90,mm""#).replace(r#"size="36.8449,30,mm""#, r#"size="80,30,mm""#);
     let (_, notes) = import(&wide);
@@ -500,4 +502,37 @@ fn a_tables_columns_are_landed_on_its_layers_fields() {
     // fid and the two fields renamed there) or its sort.
     assert!(notes.iter().any(|n| n.contains("or of a field shown again (3)")), "{notes:?}");
     assert!(!notes.iter().any(|n| n.contains("sorted by an expression")), "{notes:?}");
+}
+
+/// A column naming a field in double quotes lists that field, unless the layer has a field named
+/// with the quotes themselves, which QGIS lists first.
+#[test]
+fn a_column_in_quotes_lists_the_field_of_that_name_first() {
+    let import = |fields: &str| {
+        let text = format!(
+            r#"<qgis version="4.4.0"><title>T</title><projectCrs><spatialrefsys><authid>EPSG:2056</authid></spatialrefsys></projectCrs>
+            <layer-tree-group><layer-tree-layer id="places_1" name="Places" checked="Qt::Checked"/></layer-tree-group>
+            <projectlayers><maplayer type="vector" geometry="Point"><id>places_1</id><layername>Places</layername><datasource>Point?crs=EPSG:2056{fields}</datasource><provider>memory</provider></maplayer></projectlayers>
+            <Layouts><Layout name="L"><PageCollection><LayoutItem type="65638" position="0,0,mm" size="297,210,mm"/></PageCollection>
+            <LayoutItem type="65639" uuid="{{m}}" position="10,10,mm" size="150,100,mm"><Extent xmin="2696300" ymin="1261200" xmax="2698000" ymax="1262475"/></LayoutItem>
+            <LayoutMultiFrame type="65649" uuid="{{t}}" vectorLayer="places_1" source="0" showGrid="0"><childFrame uuid="{{f}}"/>
+            <displayColumns><column attribute="&quot;value&quot;" heading=""/></displayColumns><sortColumns><column attribute="&quot;value&quot;" sortOrder="1"/></sortColumns></LayoutMultiFrame>
+            <LayoutItem type="65647" uuid="{{f}}" multiFrame="{{t}}" position="170,10,mm" size="80,40,mm"/></Layout></Layouts></qgis>"#
+        );
+        let mut s = Session::new(Project::default());
+        s.run("project.importQgis", &json!({"text": text, "dir": "/data"})).unwrap();
+        s.project
+            .layouts
+            .iter()
+            .flat_map(|l| &l.elements)
+            .find_map(|e| match &e.kind {
+                ElementKind::Table { fields, sort, .. } => Some((fields.clone(), sort.clone())),
+                _ => None,
+            })
+            .expect("a table")
+    };
+    let both = import("&amp;field=%22value%22:string&amp;field=value:integer");
+    assert_eq!(both, (vec!["\"value\"".to_string()], Some("\"value\"".to_string())));
+    let plain = import("&amp;field=value:integer");
+    assert_eq!(plain, (vec!["value".to_string()], Some("value".to_string())));
 }

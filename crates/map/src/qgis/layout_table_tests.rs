@@ -169,7 +169,8 @@ fn a_table_comes_in_listing_its_layer() {
     assert!(layout_notes(&report).is_empty(), "{:?}", layout_notes(&report));
 }
 
-/// A column named in quotes is its field; one headed in words of its own is headed by its field,
+/// A column comes in as written (the engine finds its field, in quotes or not); one headed in
+/// words of its own is headed by its field,
 /// said; an expression is kept for the engine to leave out once it knows the layer's fields.
 #[test]
 fn columns_come_in_as_their_fields() {
@@ -184,7 +185,8 @@ fn columns_come_in_as_their_fields() {
     let p = read(&project(&table(&[], &children, &["170,10"])), &mut report);
     let (found, _) = tables(&p);
     let ElementKind::Table { fields, .. } = &found[0].kind else { panic!("a table") };
-    assert_eq!(fields, &["name", "value", "\"value\" * 2"]);
+    // As written, the engine finding each field.
+    assert_eq!(fields, &["\"name\"", "value", "\"value\" * 2"]);
     assert!(said(&report, "columns headed in words of their own, headed by their fields' names (2)"), "{:?}", layout_notes(&report));
 }
 
@@ -231,15 +233,26 @@ fn a_table_is_sorted_by_its_first_sort_column() {
     assert!(!said(&report, "sorted by several columns"));
 }
 
-/// Its most rows within RustGIS's, the rest said; its header off when QGIS shows none.
+/// Its most rows within RustGIS's, those past 500 said as left out and none as one; its header
+/// off when QGIS shows none.
 #[test]
 fn rows_and_header() {
-    for (max, rows, noted) in [("30", 30, false), ("500", 500, false), ("1000", 500, true), ("0", 1, true), ("12.7", 12, false)] {
+    for (max, rows, past, raised) in [
+        ("30", 30, false, false),
+        ("500", 500, false, false),
+        ("1000", 500, true, false),
+        ("0", 1, false, true),
+        ("12.7", 12, false, false),
+    ] {
         let mut report = Report::default();
         let p = read(&project(&table(&[("maxFeatures", max), ("headerMode", "2")], &plain_children(""), &["170,10"])), &mut report);
         let ElementKind::Table { rows: r, header, .. } = &tables(&p).0[0].kind else { panic!("a table") };
         assert_eq!((*r, *header), (rows, false), "{max}");
-        assert_eq!(said(&report, "attribute tables' most rows brought within RustGIS's (1 to 500) (1)"), noted, "{max}");
+        assert_eq!(said(&report, "attribute tables' rows past the 500 RustGIS's table lists (1)"), past, "{max}");
+        let one = report.notes.iter().find(|n| n.text.contains("attribute tables showing no row, showing one (1)"));
+        assert_eq!(one.is_some(), raised, "{max}");
+        // Showing more than asked isn't a loss.
+        assert!(one.is_none_or(|n| n.loss.is_none()), "{max}");
     }
     // On every frame is the same on its one frame.
     let p = read(&project(&table(&[("headerMode", "1")], &plain_children(""), &["170,10"])), &mut Report::default());
@@ -410,7 +423,7 @@ fn a_hostile_table_is_held_within_bounds() {
     assert_eq!(fields.len(), super::layout::table_columns_read());
     assert_eq!((*rows, *header), (30, true));
     assert!(
-        said(&report, "attribute tables' columns past the first 1000, naming nothing, or longer than a field's name (1)"),
+        said(&report, "attribute tables' columns past the first 1000, naming nothing, or longer than a field's name (7)"),
         "{:?}",
         layout_notes(&report)
     );
@@ -629,4 +642,19 @@ fn a_table_records_its_layer_and_codes_its_losses() {
     read(&project(&table(&[], &children, &["170,10"])), &mut report);
     let columns = report.notes.iter().find(|n| n.text.contains("naming nothing")).expect("the column said");
     assert_eq!(columns.loss, Some(rustgis_data::loss::LossCode::DroppedColumn));
+}
+
+/// Rows a table doesn't show, past RustGIS's most or in frames added as they need them, are said
+/// with their code.
+#[test]
+fn rows_not_shown_are_said_with_their_code() {
+    for (changes, part) in [
+        (&[("maxFeatures", "900")][..], "rows past the 500 RustGIS's table lists"),
+        (&[("resizeMode", "1")][..], "adding frames as their rows need them"),
+    ] {
+        let mut report = Report::default();
+        read(&project(&table(changes, &plain_children(""), &["170,10"])), &mut report);
+        let note = report.notes.iter().find(|n| n.text.contains(part)).expect(part);
+        assert_eq!(note.loss, Some(rustgis_data::loss::LossCode::DroppedFeature), "{part}");
+    }
 }

@@ -1453,10 +1453,10 @@ struct Tables {
     fieldless: usize,
     /// Tables sorted by what isn't a field of their layer: in their layer's order.
     sorts: usize,
-    /// Tables widened to hold their columns as RustGIS draws them, and those their page can't
-    /// hold all of.
+    /// Tables widened to hold their columns as RustGIS draws them.
     widened: usize,
-    narrow: usize,
+    /// Columns past what their table's page holds: listed, but not drawn.
+    unfitted: usize,
 }
 
 impl Tables {
@@ -1470,6 +1470,7 @@ impl Tables {
                 "attribute tables' columns of an expression, of a field their layer hasn't (such as a GeoPackage's fid) or of a field shown again",
             ),
             (self.fieldless, LossCode::DroppedFeature, "attribute tables with no column of a field of their layer"),
+            (self.unfitted, LossCode::DroppedColumn, "attribute tables' columns past what their page holds, not drawn"),
         ];
         for (n, code, what) in skipped {
             if n > 0 {
@@ -1482,7 +1483,6 @@ impl Tables {
                 self.widened,
                 "attribute tables widened to hold their columns as RustGIS draws them (QGIS sizes a table's columns to their text)",
             ),
-            (self.narrow, "attribute tables wider than their page holds, showing the columns that fit"),
         ];
         for (n, what) in approximated {
             if n > 0 {
@@ -1537,7 +1537,9 @@ fn land_tables(
             exact.entry(f.name.as_str()).or_insert(i);
             any_case.entry(f.name.to_ascii_lowercase()).or_insert(i);
         }
-        let field = |name: &str| exact.get(name).or_else(|| any_case.get(&name.to_ascii_lowercase())).and_then(|i| ds.fields.get(*i));
+        let named = |name: &str| exact.get(name).or_else(|| any_case.get(&name.to_ascii_lowercase())).and_then(|i| ds.fields.get(*i));
+        // A column as QGIS wrote it: a field of that name, else one named in double quotes.
+        let field = |name: &str| named(name).or_else(|| unquoted(name).and_then(named));
         let mut kept: Vec<String> = Vec::new();
         let mut shown = std::collections::HashSet::new();
         let mut dropped = 0usize;
@@ -1564,17 +1566,27 @@ fn land_tables(
             }
         }
         // A hair over, so the columns' count isn't lost to rounding where it is drawn.
-        let need = rustgis_map::layout::table_column_mm(*text_size) * kept.len() as f64 * 1.001;
+        let column = rustgis_map::layout::table_column_mm(*text_size) * 1.001;
+        let need = column * kept.len() as f64;
+        let count = kept.len();
         *fields = kept;
         if w + 1e-6 < need {
-            // Up to the page's right edge (no narrower than it is).
+            // Up to the page's right edge (no narrower than it is): the columns past it are listed
+            // but not drawn (the renderer draws those that fit, at least one).
             let room = (page - x).max(w);
             tables.widened += usize::from(room > w + 1e-6);
-            tables.narrow += usize::from(room + 1e-6 < need);
+            // As the renderer fits them: by a column's own width (the hair over is for `need`).
+            let fit = ((room + 1e-6) / rustgis_map::layout::table_column_mm(*text_size)).floor().max(1.0) as usize;
+            tables.unfitted += count.saturating_sub(fit);
             e.w = need.min(room);
         }
     }
     Ok(())
+}
+
+/// The name inside `"…"` (a column naming a field in an expression's quotes), when it is one.
+fn unquoted(name: &str) -> Option<&str> {
+    name.strip_prefix('"').and_then(|n| n.strip_suffix('"')).filter(|n| !n.is_empty() && !n.contains('"'))
 }
 
 /// `name` numbered as [`super::numbered`] numbers a name `taken` (`Plan 2`), a page's number kept

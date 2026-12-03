@@ -237,6 +237,7 @@ pub(super) struct Tally {
     table_columns: usize,
     table_headings: usize,
     table_sorts: usize,
+    table_rows_raised: usize,
     table_rows: usize,
     table_text_sizes: usize,
     table_styles: usize,
@@ -1490,6 +1491,12 @@ impl Tally {
             ),
             (self.table_frames, LossCode::DroppedFeature, "attribute tables' frames past their first, their rows left out"),
             (
+                self.table_grow,
+                LossCode::DroppedFeature,
+                "attribute tables adding frames as their rows need them, showing what their first frame holds",
+            ),
+            (self.table_rows, LossCode::DroppedFeature, "attribute tables' rows past the 500 RustGIS's table lists"),
+            (
                 self.table_columns,
                 LossCode::DroppedColumn,
                 &format!(
@@ -1533,9 +1540,9 @@ impl Tally {
             (self.papers, "pages whose fill has several layers, a pattern, an outline or is of another kind, drawn as a plain colour"),
             (self.legend_text_sizes, "legends' text sizes outside 4 to 100 pt, drawn at the nearest"),
             (self.table_names, "attribute tables of one of two layers of a name, listing the first"),
+            (self.table_rows_raised, "attribute tables showing no row, showing one"),
             (self.table_headings, "attribute tables' columns headed in words of their own, headed by their fields' names"),
             (self.table_sorts, "attribute tables sorted by several columns, by the first alone"),
-            (self.table_rows, "attribute tables' most rows brought within RustGIS's (1 to 500)"),
             (self.table_text_sizes, "attribute tables' text sizes outside 4 to 100 pt, drawn at the nearest"),
             (
                 self.table_styles,
@@ -1551,7 +1558,6 @@ impl Tally {
                 "attribute tables filtered by an expression, their map's view, the atlas's feature or to unique rows, listing all their layer's features",
             ),
             (self.table_no_text, "attribute tables whose text format doesn't read, drawn at 10 pt in black"),
-            (self.table_grow, "attribute tables adding frames as their rows need them, showing what their first frame holds"),
             (
                 self.legend_styles,
                 "legends' title, group and layer texts in sizes, faces or fonts of their own, in RustGIS's proportion to their rows",
