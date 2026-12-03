@@ -604,7 +604,7 @@ Layouts open as tabs next to the maps; while one is open, its groups lead the Pu
     room before the labels. `null` leaves each as it is.
   - **Font** (`"font"` and `"fallback"`, sans-serif by default): the family of all its texts, the
     title, subtitle, layer names, class labels and counts, chosen as a text's is (`"font":"serif"`,
-    or an installed family's name, with `"fallback"` if wanted). The columns, a **Fit** and the
+    or a family's name, kept and drawn in its `"fallback"` where it isn't installed). The columns, a **Fit** and the
     warnings about a legend that doesn't fit measure in it, so a wider family takes more room. A
     web layer's legend picture and a publication's legend don't change.
   - **Layer names** (`"showLayerNames"`, on by default): off, the name over each layer's classes,
