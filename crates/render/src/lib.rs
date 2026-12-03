@@ -1368,7 +1368,8 @@ impl Ctx<'_> {
 
     /// A line's parts in device pixels, for markers along it: each broken where the projection
     /// can't show a point, as the line is drawn.
-    /// (Made whole for a line's parts, with no Cancel check.)
+    /// The runs of every part are built whole, with no Cancel check, however many vertices they
+    /// have.
     fn marker_runs(&self, parts: &[Vec<Coord>]) -> Vec<line_markers::Run> {
         let ppp = self.view.pixels_per_point;
         let mut runs = Vec::new();
