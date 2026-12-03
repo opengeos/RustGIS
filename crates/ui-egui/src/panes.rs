@@ -607,7 +607,7 @@ pub fn patch(p: &egui::Painter, r: Rect, s: &Symbol, g: GeometryType, stack: Sta
 fn size_rows_scale(l: &Layer, sized: &[LegendEntry]) -> f32 {
     let across = |e: &LegendEntry| {
         let marks = Stack::of(l, &e.strokes, &e.fills).strokes;
-        if marks.is_empty() { e.symbol.size } else { 2.0 * marks_reach(marks, &e.symbol) }
+        if marks.is_empty() { 2.0 * e.symbol.size * upright_reach(e.symbol.marker) } else { 2.0 * marks_reach(marks, &e.symbol) }
     };
     let top = sized.iter().map(across).fold(0.0, f32::max);
     if top > 14.0 { 14.0 / top } else { 1.0 }
@@ -634,6 +634,8 @@ fn patch_sized(p: &egui::Painter, r: Rect, s: &Symbol, g: GeometryType, k: Optio
         }
         GeometryType::Polygon if !stack.fills.is_empty() => crate::fill_editor::preview(p, r.shrink(2.0), stack.fills, s),
         GeometryType::Point => {
+            // At most 14 points tall, as far as its shape reaches (a star's top point past its size).
+            let size = if k.is_none() { size.min(7.0 / upright_reach(s.marker)) } else { size };
             let outline = Stroke::new(s.stroke_width.min(2.0), c32(s.stroke));
             paint_marker(p, r.center(), s.marker, size, 0.0, (c32(s.fill), Some(outline)), glyph_px);
         }
@@ -6497,18 +6499,42 @@ fn symbol_mark(s: &Symbol) -> LineStroke {
     LineStroke { markers: Some(m), ..LineStroke::default() }
 }
 
-/// How far stroke `st`'s marker reaches from its middle, in points, however it's turned: as far
-/// as its shape's farthest corner (a star's points past its half size), and half its outline's
-/// width when it draws one (the stroke's width, else `base`'s).
-fn mark_reach(st: &LineStroke, m: &LineMarkers, base: &Symbol) -> f32 {
-    let outline = if m.outline.is_some_and(|o| o.a() > 0) { st.resolve(base).1.max(0.0) } else { 0.0 };
-    let corners = match m.mark {
-        LineMark::Marker(shape @ (Marker::Square | Marker::Triangle | Marker::Diamond | Marker::Star)) => {
-            rustgis_engine::render::marker_outline(shape, 0.0, 0.0, 0.5).iter().map(|(x, y)| x.hypot(*y)).fold(0.5, f32::max)
+/// How far `marker` drawn 1 point in size reaches from its middle when turned `angle` degrees:
+/// a shape to its farthest corner, however it's turned (a star's points past its half size); a
+/// character or picture, which fills a square of its size, to that square's corner when it is
+/// turned off its axes; a circle half its size.
+fn marker_reach(marker: Marker, angle: f32) -> f32 {
+    match marker {
+        Marker::Square | Marker::Triangle | Marker::Diamond | Marker::Star => {
+            rustgis_engine::render::marker_outline(marker, 0.0, 0.0, 0.5).iter().map(|(x, y)| x.hypot(*y)).fold(0.5, f32::max)
+        }
+        Marker::Char(_) | Marker::Picture(_) if angle.rem_euclid(90.0) != 0.0 => std::f32::consts::FRAC_1_SQRT_2,
+        _ => 0.5,
+    }
+}
+
+/// How far `marker` drawn 1 point in size and not turned reaches above or below its middle: a
+/// shape to its highest or lowest corner (a star's top point past its half size), anything
+/// else half its size.
+fn upright_reach(marker: Marker) -> f32 {
+    match marker {
+        Marker::Square | Marker::Triangle | Marker::Diamond | Marker::Star => {
+            rustgis_engine::render::marker_outline(marker, 0.0, 0.0, 0.5).iter().map(|(_, y)| y.abs()).fold(0.0, f32::max)
         }
         _ => 0.5,
+    }
+}
+
+/// How far stroke `st`'s marker reaches from its middle, in points, as it's turned
+/// ([`marker_reach`]), and half its outline's width when it draws one (the stroke's width, else
+/// `base`'s).
+fn mark_reach(st: &LineStroke, m: &LineMarkers, base: &Symbol) -> f32 {
+    let outline = if m.outline.is_some_and(|o| o.a() > 0) { st.resolve(base).1.max(0.0) } else { 0.0 };
+    let reach = match m.mark {
+        LineMark::Marker(marker) => marker_reach(marker, m.angle),
+        LineMark::Hash => 0.5,
     };
-    m.size * corners + outline / 2.0
+    m.size * reach + outline / 2.0
 }
 
 /// How far a point's marks reach from it, in points (at least 1): their offsets and
@@ -8588,6 +8614,36 @@ pub(crate) mod tests {
                 shapes.iter().filter_map(|s| if let egui::Shape::Path(p) = s { Some(p.points.clone()) } else { None }).collect();
             assert_eq!(drawn.len(), 1, "{shape:?}");
             assert!(same_outline(&drawn[0], &map_outline(shape, r.center(), 10.0, 0.0)), "{shape:?}: {:?}", drawn[0]);
+        }
+    }
+
+    /// A picture or character turned off its axes is given room for its corners, and a plain
+    /// symbol's shape at the largest size stays inside its patch, a star's top point too.
+    #[test]
+    fn turned_and_pointed_marks_fit_their_patches() {
+        let base = Symbol::default_for(GeometryType::Point, 0);
+        let glyph = rustgis_engine::map::Glyph { ch: 'A', font: Default::default() };
+        for marker in [Marker::Picture(rustgis_engine::map::Picture::default()), Marker::Char(glyph)] {
+            let reach = |angle: f32| {
+                let m = LineMarkers { mark: LineMark::Marker(marker), size: 14.0, angle, ..LineMarkers::default() };
+                mark_reach(&LineStroke { markers: Some(m), ..LineStroke::default() }, &m, &base)
+            };
+            assert!((reach(0.0) - 7.0).abs() < 1e-4 && (reach(90.0) - 7.0).abs() < 1e-4, "{:?}", (reach(0.0), reach(90.0)));
+            assert!((reach(45.0) - 7.0 * std::f32::consts::SQRT_2).abs() < 1e-4, "{}", reach(45.0));
+        }
+        for shape in [Marker::Star, Marker::Diamond, Marker::Triangle, Marker::Square] {
+            let base = Symbol { marker: shape, size: 14.0, ..Symbol::default_for(GeometryType::Point, 0) };
+            let (shapes, r) = marks_shapes(&[], &base);
+            let points: Vec<egui::Pos2> = shapes
+                .iter()
+                .flat_map(|s| match s {
+                    egui::Shape::Path(p) => p.points.clone(),
+                    egui::Shape::Mesh(m) => m.vertices.iter().map(|v| v.pos).collect(),
+                    _ => Vec::new(),
+                })
+                .collect();
+            assert!(!points.is_empty(), "{shape:?}");
+            assert!(points.iter().all(|p| r.expand(1e-3).contains(*p)), "{shape:?}: {points:?} outside {r:?}");
         }
     }
 
