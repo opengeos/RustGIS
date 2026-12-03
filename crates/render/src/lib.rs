@@ -8009,8 +8009,10 @@ fn render_frame(
     // The credits of the map's tile layers, then those of its other layers drawn at this scale.
     let mut attribution = tile_out.attribution;
     for credit in map.layers.iter().filter(|l| map.draws_at(l, scale)).filter_map(rustgis_map::Layer::credit_shown) {
-        if !attribution.iter().any(|a| a == credit) {
-            attribution.push(credit.to_string());
+        // One line: a credit typed or read with line breaks is drawn as its words.
+        let credit = credit.split_whitespace().collect::<Vec<_>>().join(" ");
+        if !attribution.contains(&credit) {
+            attribution.push(credit);
         }
     }
     let tiles_pending = tile_out.pending;
@@ -10447,16 +10449,37 @@ pub(crate) const ATTRIBUTION_SIZE: f32 = 9.0;
 /// How far in from the right edge they end, in points.
 pub(crate) const ATTRIBUTION_MARGIN: f32 = 4.0;
 
-/// The map's credits as [`draw_attribution`] writes them, and their width in points: that of
-/// the widest of their lines, as `text::draw` lays them out (a credit typed with line breaks is not
-/// one long run); none when there are none.
-pub(crate) fn attribution_text(attribution: &[String]) -> Option<(String, f32)> {
-    if attribution.is_empty() {
+/// The most characters a line of the credit line holds: what one line of text draws
+/// (`text::shape`).
+pub(crate) const ATTRIBUTION_CHARS: usize = 500;
+
+/// The map's credits as [`draw_attribution`] writes them, their width in points (that of the widest
+/// of their lines, as `text::draw` lays them out: a credit typed with line breaks is not one long
+/// run), and how many credits are left out: whole credits are kept, in order, while their line
+/// holds [`ATTRIBUTION_CHARS`], so none is cut partway. None when there are none.
+pub(crate) fn attribution_text(attribution: &[String]) -> Option<(String, f32, usize)> {
+    let mut text = String::new();
+    let mut left_out = 0;
+    for credit in attribution {
+        let joined = if text.is_empty() { credit.clone() } else { format!("{text} | {credit}") };
+        if text::lines(&joined).any(|line| line.chars().nth(ATTRIBUTION_CHARS).is_some()) {
+            left_out += 1;
+        } else {
+            text = joined;
+        }
+    }
+    if text.is_empty() && left_out == 0 {
         return None;
     }
-    let text = attribution.join(" | ");
     let tw = text::lines(&text).map(|line| text::measure(line, ATTRIBUTION_SIZE, false)).fold(0.0, f32::max);
-    Some((text, tw))
+    Some((text, tw, left_out))
+}
+
+/// What an export says of `n` credits the credit line leaves out.
+pub(crate) fn credits_left_out_notice(n: usize) -> String {
+    format!(
+        "{n} of the map's credits left out of its credit line, which holds {ATTRIBUTION_CHARS} characters; fewer credited layers, or shorter credits, would show them"
+    )
 }
 
 /// Where [`draw_attribution`] centres a credit `tw` points wide across a canvas `w` points wide,
@@ -10489,10 +10512,13 @@ pub(crate) fn credit_overrun_notice(over: f32) -> String {
 /// which a layout's frame draws with a notice of its own.
 fn draw_export_attribution(pm: &mut Canvas, attribution: &[String], ppp: f32) {
     let w = pm.width() as f32 / ppp;
-    if let Some((_, tw)) = attribution_text(attribution)
-        && credit_cut_off(w, tw)
-    {
-        approximations::note("\0credits cut".to_string(), credit_overrun_notice(tw - w));
+    if let Some((_, tw, left_out)) = attribution_text(attribution) {
+        if credit_cut_off(w, tw) {
+            approximations::note("\0credits cut".to_string(), credit_overrun_notice(tw - w));
+        }
+        if left_out > 0 {
+            approximations::note("\0credits left out".to_string(), credits_left_out_notice(left_out));
+        }
     }
     draw_attribution(pm, attribution, ppp, (0.0, 0.0));
 }
@@ -10501,7 +10527,7 @@ fn draw_export_attribution(pm: &mut Canvas, attribution: &[String], ppp: f32) {
 /// from the bottom, in from the right), to keep clear of what sits along those edges.
 pub(crate) fn draw_attribution(pm: &mut Canvas, attribution: &[String], ppp: f32, (bottom, right): (f32, f32)) {
     let (w, h) = (pm.width() as f32 / ppp, pm.height() as f32 / ppp);
-    let Some((text, tw)) = attribution_text(attribution) else { return };
+    let Some((text, tw, _)) = attribution_text(attribution) else { return };
     let size = ATTRIBUTION_SIZE;
     let label = PlacedLabel {
         text,

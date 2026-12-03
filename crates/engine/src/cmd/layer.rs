@@ -487,7 +487,7 @@ pub fn commands() -> Vec<C> {
             Ok(json!({"credit": l.credit_shown()}))
         }).roles(&[]).effects(crate::policy::Effects::NONE)
         .when(need_layer)
-        .params(r#"{"layer"?, "credit": text (at most 500 characters: who the data is from, shown in the map's credit line, map exports and a publication layout's sources) | "" (none) | null (what the file says, such as a GeoTIFF's copyright)} → the credit the layer now shows"#),
+        .params(r#"{"layer"?, "credit": text (at most 500 characters: who the data is from, shown in the map's credit line, map exports and layout map frames) | "" (none) | null (what the file says, such as a GeoTIFF's copyright)} → the credit the layer now shows"#),
         C::new("layer.scaleRange", "Visibility Range", "Style › Visibility Range", |s, p| {
             let min = f(p, "min").filter(|v| *v > 0.0);
             let max = f(p, "max").filter(|v| *v > 0.0);
@@ -7186,6 +7186,8 @@ pub(crate) fn read_window_raster(asked: &WindowAsked, stop: &std::sync::atomic::
             .map_err(|e| named(e.to_string()))?;
     r.white_is_zero = layout.white_is_zero;
     r.sample_bits = layout.sample_bits;
+    // Its credit, as when the file is read whole.
+    r.copyright.clone_from(&layout.copyright);
     if rounded.iter().any(|n| *n > 0) {
         r.rounded = rounded;
     }

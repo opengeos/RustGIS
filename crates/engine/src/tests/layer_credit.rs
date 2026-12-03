@@ -33,6 +33,12 @@ fn a_geotiffs_copyright_is_the_layers_credit_until_one_is_set() {
     let out = s.run("layer.credit", &json!({"layer": "Grid", "credit": "  Data: Example Agency  "})).unwrap();
     assert_eq!(out["credit"], "Data: Example Agency");
     assert_eq!(exported(&mut s, &dir, "own.tif"), "Data: Example Agency");
+    // The file keeps it in its Copyright tag, not only the answer.
+    let written = geotiff::read(std::io::Cursor::new(std::fs::read(dir.0.join("own.tif")).unwrap()), "own").unwrap();
+    assert_eq!(written.copyright.as_deref(), Some("Data: Example Agency"));
+    // A credit typed over lines is one line of words in the credit line.
+    s.run("layer.credit", &json!({"layer": "Grid", "credit": "Data:\n Example   Agency"})).unwrap();
+    assert_eq!(exported(&mut s, &dir, "lines.tif"), "Data: Example Agency");
     // Empty shows none; null goes back to the file's.
     assert_eq!(s.run("layer.credit", &json!({"layer": "Grid", "credit": ""})).unwrap()["credit"], Value::Null);
     assert_eq!(exported(&mut s, &dir, "none.tif"), Value::Null);
@@ -90,20 +96,47 @@ fn a_saved_credit_requires_layer_credit_and_opens_again() {
     assert!(requires(&s).as_array().is_some_and(|r| r.contains(&json!("layer-credit"))), "{}", requires(&s));
 }
 
+/// A credit longer than `layer.credit` takes (a hand edit, a file's long copyright) is kept as it
+/// is, saved again unchanged, and left out of the credit line, which holds 500 characters, whole
+/// and said, rather than cut partway.
 #[test]
-fn a_hand_edited_credit_past_the_limit_is_cut_and_said() {
+fn a_credit_too_long_for_the_line_is_kept_and_left_out_with_a_notice() {
+    let dir = Dir::new("credit-long");
     let mut s = gridded(None);
     s.run("layer.credit", &json!({"layer": "Grid", "credit": "Example Agency"})).unwrap();
     let mut saved = serde_json::to_value(&s.project).unwrap();
     let long = "y".repeat(rustgis_map::MAX_CREDIT + 20);
     saved["maps"][0]["layers"][0]["credit"] = json!(long);
     let mut again = Session::new(Project::default());
-    let mark = again.notice_mark();
     again.run("project.openText", &json!({"text": saved.to_string()})).unwrap();
-    assert_eq!(again.map().layers[0].credit.as_deref().map(|c| c.chars().count()), Some(rustgis_map::MAX_CREDIT));
-    let said: Vec<_> = again.notices_since(mark).iter().map(|n| n.text.clone()).filter(|t| t.contains("credit(s) cut")).collect();
+    assert_eq!(again.map().layers[0].credit.as_deref(), Some(long.as_str()), "kept whole");
+    assert_eq!(serde_json::to_value(&again.project).unwrap()["maps"][0]["layers"][0]["credit"], json!(long), "saved unchanged");
+    again.view_size = (300.0, 200.0);
+    again.run("map.goToXY", &json!({"lon": 11.0, "lat": 41.0, "scale": 5_000_000})).unwrap();
+    let mark = again.notice_mark();
+    again.run("share.exportMap", &json!({"path": dir.0.join("long.png").display().to_string(), "width": 4000, "height": 100})).unwrap();
+    let said: Vec<_> = again.notices_since(mark).iter().map(|n| n.text.clone()).filter(|t| t.contains("credit line")).collect();
     assert_eq!(said.len(), 1, "{said:?}");
-    assert!(said[0].contains("1 layer credit(s) cut to 500 characters"), "{said:?}");
+    assert!(said[0].contains("1 of the map's credits left out of its credit line, which holds 500 characters"), "{said:?}");
+    // A credit that fits says nothing.
+    again.run("layer.credit", &json!({"layer": "Grid", "credit": "Example Agency"})).unwrap();
+    let mark = again.notice_mark();
+    again.run("share.exportMap", &json!({"path": dir.0.join("short.png").display().to_string(), "width": 4000, "height": 100})).unwrap();
+    assert!(again.notices_since(mark).iter().all(|n| !n.text.contains("credit line")), "{:?}", again.notices_since(mark));
+}
+
+/// A window of a cloud-optimised GeoTIFF read by range (`layer.addUrl` with `bbox`) keeps the
+/// file's copyright as its credit, as the whole file read does.
+#[test]
+fn a_cog_window_keeps_the_files_credit() {
+    let gt = GeoTransform { origin_x: 10.0, origin_y: 46.0, pixel_width: 1.0 / 512.0, pixel_height: -1.0 / 512.0 };
+    let mut r = Raster::new("Scene", 512, 512, vec![vec![1.0; 512 * 512]], gt, Crs::LonLat, None, ColorHint::Gray, "Float32").unwrap();
+    r.copyright = Some("Survey Office".into());
+    let (base, _) = super::serve_ranges(rustgis_data::raster::cogwrite::write(&r, 0).unwrap());
+    let mut s = world();
+    s.run("layer.addUrl", &json!({"url": format!("{base}/scene.tif"), "bbox": [10.25, 45.5, 10.5, 45.75], "name": "Window"})).unwrap();
+    let window = s.map().layer_by_name("Window").unwrap();
+    assert_eq!(window.credit_shown(), Some("Survey Office"));
 }
 
 #[test]

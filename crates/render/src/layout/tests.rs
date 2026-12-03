@@ -6668,7 +6668,7 @@ fn a_credit_with_line_breaks_is_as_wide_as_its_widest_line() {
 fn a_frame_holding_each_line_of_a_credit_does_not_cut_it() {
     let line = "© A provider whose credit has lines";
     let credit = [line; 8].join("\n");
-    let (_, tw) = crate::attribution_text(std::slice::from_ref(&credit)).unwrap();
+    let (_, tw, _) = crate::attribution_text(std::slice::from_ref(&credit)).unwrap();
     let one_run = crate::text::measure(&credit.replace('\n', " "), crate::ATTRIBUTION_SIZE, false);
     let w = tw + 40.0;
     assert!(one_run > w, "the eight lines in one run ({one_run}) must not fit {w}");

@@ -88,13 +88,15 @@ pub(super) fn finish_frame(
     kept_clear.extend(draw_sections(&mut pm, sections, ppp));
     pm.layer(None);
     let (w, h) = (pm.width() as f32 / ppp as f32, pm.height() as f32 / ppp as f32);
-    let tw = crate::attribution_text(&attribution).map(|(_, tw)| tw);
+    let credits = crate::attribution_text(&attribution);
+    let tw = credits.as_ref().map(|(_, tw, _)| *tw);
     let inset = tw.map_or((0.0, 0.0), |tw| match shape {
         Some(s) if !matches!(s, FrameShape::Rectangle) => attribution_in_shape((w, h), tw, s, &kept_clear),
         _ => attribution_inset((w, h), tw, &kept_clear),
     });
     crate::draw_attribution(&mut pm, &attribution, ppp as f32, inset);
-    let cut = tw.is_some_and(|tw| credit_leaves_frame((w, h), tw, inset, shape));
+    // Cut off at its edges, or credits left out of the line.
+    let cut = tw.is_some_and(|tw| credit_leaves_frame((w, h), tw, inset, shape)) || credits.is_some_and(|(_, _, left_out)| left_out > 0);
     (pm, cut)
 }
 

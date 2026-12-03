@@ -1877,13 +1877,6 @@ impl Project {
                         }
                     }
                 }
-                // RustGIS saves at most this much of a credit: more is a hand edit.
-                if let Some(credit) = &mut l.credit
-                    && credit.chars().nth(rustgis_map::MAX_CREDIT).is_some()
-                {
-                    *credit = credit.chars().take(rustgis_map::MAX_CREDIT).collect();
-                    done.credits_cut.add(1, &l.name);
-                }
                 l.normalize_selection();
                 let fields = l.dataset.fields.len();
                 let extra = l.dataset.features.iter().filter(|f| f.attrs.len() > fields).count();
@@ -2706,7 +2699,6 @@ struct Repaired {
     tiles_removed: Tally,
     tiles_over_limit: Tally,
     values_cut: Tally,
-    credits_cut: Tally,
 }
 
 impl Repaired {
@@ -2867,16 +2859,6 @@ impl Repaired {
                 "{n} feature(s) with more attribute values than their layer has fields lost the extra values {when} (in {places})",
                 t,
                 vec![],
-            ),
-        );
-        let t = &self.credits_cut;
-        say(
-            ReadPart::Maps,
-            t,
-            message(
-                "{n} layer credit(s) cut to {limit} characters {when} (in {places})",
-                t,
-                vec![("limit", rustgis_map::MAX_CREDIT.to_string().into())],
             ),
         );
         notices

@@ -754,9 +754,6 @@ pub(crate) fn cog_tiles_to_rasters(m: &mut rustgis_map::Map) {
         // `Session::notice_landed_rasters`).
         let plain = rustgis_map::TileLayer::new(&t.name, TileKind::Cog, file);
         let mut dropped = Vec::new();
-        if !t.attribution.trim().is_empty() {
-            dropped.push("attribution");
-        }
         if !t.legends.is_empty() {
             dropped.push("legend");
         }
@@ -788,6 +785,11 @@ pub(crate) fn cog_tiles_to_rasters(m: &mut rustgis_map::Map) {
             // anonymous plugin command added takes no saved login, as before.
             l.connection = t.connection.clone();
             l.anonymous = t.anonymous;
+            // Its credit, the layer's own: it stands in for the file's.
+            let credit: String = t.attribution.trim().chars().take(rustgis_map::MAX_CREDIT).collect();
+            if !credit.is_empty() {
+                l.credit = Some(credit);
+            }
         }
         // Just over the layer it was drawn over, in its group; under them all without one.
         let group = t.over.and_then(|o| m.group_of(o).map(|g| g.id));
