@@ -527,3 +527,106 @@ fn a_frame_naming_no_multi_frame_is_read_as_its_table() {
     let p = read(&project(&t), &mut report);
     assert_eq!(tables(&p).0.len(), 1, "{:?}", layout_notes(&report));
 }
+
+/// A sort column naming nothing is left out, said, and with it the table's sort when it is the
+/// first: the table isn't sorted by the one after it. Several sorted by the first are said.
+#[test]
+fn a_sort_column_naming_nothing_is_said() {
+    let sorted = |first: &str, second: &str| {
+        let mut report = Report::default();
+        let sorts = format!(r#"<sortColumns>{}{}</sortColumns>"#, column(first, "", ""), column(second, "", ""));
+        let p = read(&project(&table(&[], &plain_children("").replace("<sortColumns/>", &sorts), &["170,10"])), &mut report);
+        let ElementKind::Table { sort, .. } = &tables(&p).0[0].kind else { panic!("a table") };
+        (sort.clone(), report)
+    };
+    let (sort, report) = sorted("", "value");
+    assert_eq!(sort, None);
+    assert!(said(&report, "naming nothing, or longer than a field's name (1)"), "{:?}", layout_notes(&report));
+    assert!(!said(&report, "sorted by several columns"), "{:?}", layout_notes(&report));
+    let (sort, report) = sorted("value", "");
+    assert_eq!(sort.as_deref(), Some("value"));
+    assert!(said(&report, "naming nothing, or longer than a field's name (1)"), "{:?}", layout_notes(&report));
+    assert!(said(&report, "sorted by several columns, by the first alone (1)"), "{:?}", layout_notes(&report));
+    // Two usable: several said, nothing left out.
+    let (_, report) = sorted("value", "name");
+    assert!(!said(&report, "naming nothing"), "{:?}", layout_notes(&report));
+}
+
+/// A table's columns that name nothing don't count against the columns all tables keep: only
+/// those it keeps do.
+#[test]
+fn only_the_columns_kept_count_against_the_budget() {
+    let mut report = Report::default();
+    let children =
+        format!("<displayColumns>{}{}{}</displayColumns>", column("name", "name", ""), column("", "", ""), column("value", "value", ""));
+    let p = read(&project(&table(&[], &children, &["170,10"])), &mut report);
+    let ElementKind::Table { fields, .. } = &tables(&p).0[0].kind else { panic!("a table") };
+    assert_eq!(fields, &["name", "value"]);
+    // A table of nothing but such columns is left out without using any.
+    let per = super::layout::table_columns_read();
+    let n = super::layout::table_fields_kept_read() / per + 1;
+    let empty: String = (0..per).map(|_| r#"<column attribute=""/>"#).collect();
+    let mut items: String = (0..n)
+        .map(|i| {
+            table(&[], &format!("<displayColumns>{empty}</displayColumns>"), &["170,10"])
+                .replace("{t}", &format!("{{t{i}}}"))
+                .replace("{f0}", &format!("{{f{i}}}"))
+        })
+        .collect();
+    items.push_str(&table(&[], &plain_children(""), &["170,10"]).replace("{t}", "{kept}").replace("{f0}", "{kept_frame}"));
+    let mut report = Report::default();
+    let p = read(&project(&items), &mut report);
+    assert_eq!(tables(&p).0.len(), 1, "{:?}", layout_notes(&report));
+    assert!(!said(&report, "columns an import's tables keep"), "{:?}", layout_notes(&report));
+}
+
+/// A header and cells of one colour but not one opacity are said as of a colour of its own; of
+/// one opacity, not.
+#[test]
+fn a_headers_opacity_is_compared() {
+    let with = |header: &str, cells: &str| {
+        let mut report = Report::default();
+        let children = format!(
+            "<headerTextFormat>{}</headerTextFormat><contentTextFormat>{}</contentTextFormat><displayColumns>{}</displayColumns>",
+            text(header),
+            text(cells),
+            column("name", "name", "")
+        );
+        read(&project(&table(&[], &children, &["170,10"])), &mut report);
+        said(&report, "attribute tables' text bold")
+    };
+    assert!(with(r#"textOpacity="1""#, r#"textOpacity="0.5""#));
+    assert!(!with(r#"textOpacity="0.5""#, r#"textOpacity="0.5""#));
+}
+
+/// A column's own background is said; transparent, as QGIS writes it by default, not.
+#[test]
+fn a_columns_own_background_is_said() {
+    for (alpha, noted) in [("0", false), ("255", true)] {
+        let mut report = Report::default();
+        let c = column("name", "name", "").replace(r#"alpha="0" red="0""#, &format!(r#"alpha="{alpha}" red="255""#));
+        read(&project(&table(&[], &format!("<displayColumns>{c}</displayColumns>"), &["170,10"])), &mut report);
+        assert_eq!(said(&report, "attribute tables' background colours and cell styles (1)"), noted, "{alpha}");
+    }
+}
+
+/// A table records the project's layer it lists, by its index, for the engine to list it as it
+/// came in; its losses are said with their codes.
+#[test]
+fn a_table_records_its_layer_and_codes_its_losses() {
+    let mut report = Report::default();
+    let p = read(&project(&table(&[("vectorLayer", "roads_1")], &plain_children(""), &["170,10", "170,60"])), &mut report);
+    let element = tables(&p).0[0].id;
+    let recorded = &p.layouts[0].tables;
+    assert_eq!(recorded.len(), 1);
+    assert_eq!(recorded[0].element, element);
+    assert_eq!(p.layers[recorded[0].layer].id, "roads_1");
+    let frames = report.notes.iter().find(|n| n.text.contains("frames past their first")).expect("its frames said");
+    assert_eq!(frames.loss, Some(rustgis_data::loss::LossCode::DroppedFeature));
+    // A column naming nothing: a dropped column.
+    let mut report = Report::default();
+    let children = format!("<displayColumns>{}{}</displayColumns>", column("name", "name", ""), column("", "", ""));
+    read(&project(&table(&[], &children, &["170,10"])), &mut report);
+    let columns = report.notes.iter().find(|n| n.text.contains("naming nothing")).expect("the column said");
+    assert_eq!(columns.loss, Some(rustgis_data::loss::LossCode::DroppedColumn));
+}

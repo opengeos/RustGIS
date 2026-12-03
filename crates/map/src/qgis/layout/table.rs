@@ -103,14 +103,6 @@ pub(super) fn table_item(
         return;
     };
     let layer = layer.to_string();
-    // Its columns kept, within what all tables keep.
-    let wanted_columns =
-        child(table, "displayColumns").map_or(0, |d| d.children().filter(|c| c.has_tag_name("column")).take(MAX_TABLE_COLUMNS).count());
-    if tally.table_fields_kept.saturating_add(wanted_columns) > MAX_TABLE_FIELDS {
-        tally.tables_past += 1;
-        return;
-    }
-    tally.table_fields_kept += wanted_columns;
     let layers = &tally.layers;
     let mut counts = Counts::default();
     // Its frames past the one it comes in by, their rows left out.
@@ -126,6 +118,8 @@ pub(super) fn table_item(
         child(table, "displayColumns").map(|d| d.children().filter(|c| c.has_tag_name("column")).collect()).unwrap_or_default();
     counts.table_columns += usize::from(columns.len() > MAX_TABLE_COLUMNS);
     let mut fields = Vec::new();
+    // A column's own background (QGIS writes one, transparent, for each).
+    let mut backgrounds = false;
     for c in columns.iter().take(MAX_TABLE_COLUMNS) {
         let attribute = c.attribute("attribute").unwrap_or_default();
         let field = field_of(attribute);
@@ -141,6 +135,7 @@ pub(super) fn table_item(
                 || num(*c, "hAlignment").is_some_and(|a| a != 1.0)
                 || num(*c, "vAlignment").is_some_and(|a| a != 128.0),
         );
+        backgrounds |= child(*c, "backgroundColor").is_some_and(|b| num(b, "alpha").is_some_and(|a| a > 0.0));
         fields.push(field.to_string());
     }
     // A table showing none lists no field in QGIS; a RustGIS table of no fields lists them all.
@@ -148,6 +143,12 @@ pub(super) fn table_item(
         tally.table_empty += 1;
         return;
     }
+    // Its columns kept, within what all tables keep.
+    if tally.table_fields_kept.saturating_add(fields.len()) > MAX_TABLE_FIELDS {
+        tally.tables_past += 1;
+        return;
+    }
+    tally.table_fields_kept += fields.len();
     // Its sort columns: QGIS 3.16's own list, else the columns ranked for sorting before it.
     let listed: Vec<Node> =
         child(table, "sortColumns").map(|d| d.children().filter(|c| c.has_tag_name("column")).collect()).unwrap_or_default();
@@ -159,14 +160,19 @@ pub(super) fn table_item(
         ranked.sort_by(|a, b| a.0.total_cmp(&b.0));
         ranked.into_iter().map(|(_, c)| c).collect()
     };
-    // Those naming something no longer than a field's name: the first sorts it.
-    let usable = |c: &&Node| {
+    // The first sorts it, when it names something no longer than a field's name; one naming
+    // nothing or longer is left out, said (a column of the list's own: one ranked among its
+    // columns is said with them), and the table is in its layer's order.
+    let usable = |c: &Node| {
         let f = field_of(c.attribute("attribute").unwrap_or_default());
         !f.is_empty() && f.chars().nth(MAX_COLUMN_CHARS).is_none()
     };
-    let mut sorts = sorting.iter().filter(usable);
-    let first = sorts.next();
-    counts.table_sorts += usize::from(sorts.next().is_some());
+    if child(table, "sortColumns").is_some() {
+        counts.table_columns += sorting.iter().filter(|c| !usable(c)).count();
+    }
+    let first = sorting.first().filter(|c| usable(c));
+    // Several, sorted by the first alone (one unsorted, its first left out, is said so).
+    counts.table_sorts += usize::from(first.is_some() && sorting.len() > 1);
     let (sort, descending) = first.map_or((None, false), |c| {
         (Some(field_of(c.attribute("attribute").unwrap_or_default()).to_string()), num(*c, "sortOrder") == Some(1.0))
     });
@@ -207,7 +213,8 @@ pub(super) fn table_item(
             "",
             &mut Report::default(),
         );
-        (size, t.attribute("textColor").and_then(color))
+        let opacity = num(t, "textOpacity").unwrap_or(1.0).clamp(0.0, 1.0);
+        (size, t.attribute("textColor").and_then(color).map(|c| c.with_alpha((f64::from(c.a()) * opacity).round() as u8)))
     };
     counts.table_styles += usize::from(
         text.is_some_and(styled)
@@ -231,6 +238,7 @@ pub(super) fn table_item(
     let background = table.attribute("backgroundColor").and_then(color);
     counts.table_cells += usize::from(
         background.is_some_and(|b| b.a() > 0 && b != Rgba::rgb(255, 255, 255))
+            || backgrounds
             || table.attribute("useConditionalStyling").is_some_and(|v| v.trim() == "1")
             || child(table, "cellStyles").is_some_and(|s| s.descendants().any(|d| d.attribute("enabled") == Some("1"))),
     );
@@ -271,5 +279,6 @@ pub(super) fn table_item(
     if let Some(e) = target.layout.element_mut(element) {
         e.background = backdrop(item, true, place.dpi, &fade);
     }
+    target.tables.push(LayoutTable { element, layer: i });
     tally.linked.push(Linked { page: place.page, element, map: String::new(), link: Link::FirstFrame, counts });
 }

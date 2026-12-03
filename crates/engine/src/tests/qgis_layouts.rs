@@ -461,13 +461,41 @@ fn a_tables_columns_are_landed_on_its_layers_fields() {
     let (tables, notes) = import(&gone);
     assert_eq!(tables.len(), 1, "{tables:?}");
     assert!(notes.iter().any(|n| n.contains("attribute tables of a layer that didn't come in as a feature layer (1)")), "{notes:?}");
+    // Named as one that does: left out still, not listing that one.
+    let named =
+        gone.replace("<layername>polygons</layername>", "<layername>points</layername>").replace(r#"name="polygons""#, r#"name="points""#);
+    let (tables, notes) = import(&named);
+    assert_eq!(tables.len(), 1, "{tables:?}");
+    assert!(notes.iter().any(|n| n.contains("attribute tables of a layer that didn't come in as a feature layer (1)")), "{notes:?}");
     let (_, notes) = import(&clean);
     assert!(!notes.iter().any(|n| n.contains("didn't come in")), "{notes:?}");
+    // A table of one of two layers of a name that both come in lists the one drawn (the topmost),
+    // its columns checked against that layer's fields.
+    let both =
+        clean.replace("<layername>polygons</layername>", "<layername>points</layername>").replace(r#"name="polygons""#, r#"name="points""#);
+    let mut s = Session::new(Project::default());
+    let answer = s.run("project.importQgis", &json!({"text": both, "dir": dir})).unwrap();
+    let notes = answer["notes"].to_string();
+    assert!(notes.contains("of one of two layers of a name, listing the first"), "{notes}");
+    for e in s.project.layouts.iter().flat_map(|l| &l.elements) {
+        let ElementKind::Table { layer, fields, .. } = &e.kind else { continue };
+        let drawn = s.map().layer_by_name(layer).expect("its layer");
+        for f in fields {
+            assert!(drawn.dataset.fields.iter().any(|d| d.name == *f), "{f} of {layer}: {notes}");
+        }
+    }
     // Of no field of its layer: left out.
     let none = text.replace(r#"attribute="name""#, r#"attribute="nothing""#).replace(r#"attribute="value""#, r#"attribute="nothing2""#);
     let (tables, notes) = import(&none);
     assert_eq!(tables.len(), 1, "{tables:?}");
     assert!(notes.iter().any(|n| n.contains("attribute tables with no column of a field of their layer (1)")), "{notes:?}");
+    let mut s = Session::new(Project::default());
+    let answer = s.run("project.importQgis", &json!({"text": none, "dir": dir})).unwrap();
+    let code = |part: &str| {
+        answer["notes"].as_array().unwrap().iter().find(|n| n["text"].as_str().is_some_and(|t| t.contains(part))).map(|n| n["loss"].clone())
+    };
+    assert_eq!(code("with no column of a field"), Some(json!("dropped.feature")));
+    assert_eq!(code("or of a field shown again"), Some(json!("dropped.column")));
     // The table left out isn't said again for its columns (those said are the kept table's: its
     // fid and the two fields renamed there) or its sort.
     assert!(notes.iter().any(|n| n.contains("or of a field shown again (3)")), "{notes:?}");

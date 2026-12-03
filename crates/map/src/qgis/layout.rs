@@ -14,11 +14,12 @@
 
 use roxmltree::Node;
 
-use super::{Report, annotation, child, color, labels, listed, symbol};
+use super::{NoteKind, Report, annotation, child, color, labels, listed, symbol};
 use crate::Rgba;
 use crate::layout::{
     Background, ElementKind, FRAME_BORDER_COLOR, INDICATOR_COLOR, INDICATOR_WIDTH, Layout, LineDir, LineHead, TextAlign, TextVAlign,
 };
+use rustgis_data::loss::LossCode;
 
 /// The most layouts an import reads; those past it are noted.
 pub const MAX_LAYOUTS: usize = 200;
@@ -47,6 +48,18 @@ pub struct ProjectLayout {
     pub layout: Layout,
     pub frames: Vec<LayoutFrame>,
     pub pictures: Vec<LayoutPicture>,
+    /// Its attribute tables and the layers they list.
+    pub tables: Vec<LayoutTable>,
+}
+
+/// An attribute table of a [`ProjectLayout`] and the project's layer it lists: the engine lists
+/// that layer as it came in, and leaves the table out when it didn't.
+#[derive(Clone, Debug, PartialEq)]
+pub struct LayoutTable {
+    /// The element: a table naming its layer as QGIS names it.
+    pub element: u32,
+    /// The layer, by its index in [`super::Project::layers`].
+    pub layer: usize,
 }
 
 /// A map frame of a [`ProjectLayout`] and the extent its QGIS map item shows.
@@ -416,7 +429,7 @@ fn read_layout(node: Node, dir: &str, title: &Title, room: usize, tally: &mut Ta
         layout.paper = slot.paper;
         tally.papers += usize::from(slot.paper_rough);
         slot.layout = Some(n);
-        layouts.push(ProjectLayout { layout, frames: Vec::new(), pictures: Vec::new() });
+        layouts.push(ProjectLayout { layout, frames: Vec::new(), pictures: Vec::new(), tables: Vec::new() });
     }
     // The items bottom first, as QGIS draws them (by `zValue`, ties in the file's order, which
     // lists them top first).
@@ -1432,19 +1445,6 @@ impl Tally {
             (self.overviews_twice, "map overviews of a map their map item already outlines (kept once)"),
             (self.overviews_past, &format!("map overviews past the {} a frame outlines", crate::layout::MAX_EXTENT_INDICATORS)),
             (self.bar_subdivisions, "scale bars' subdivisions"),
-            (self.tables_mapless, "attribute tables on a page without a map (a RustGIS table lists a layer of a map frame's map)"),
-            (self.table_sources, "attribute tables of the atlas's feature or of a relation's children"),
-            (self.table_layers, "attribute tables of a layer that didn't come in"),
-            (self.table_empty, "attribute tables showing no column"),
-            (self.tables_past, &format!("attribute tables past the {} columns an import's tables keep", table::MAX_TABLE_FIELDS)),
-            (self.table_frames, "attribute tables' frames past their first, their rows left out"),
-            (
-                self.table_columns,
-                &format!(
-                    "attribute tables' columns past the first {}, naming nothing, or longer than a field's name",
-                    table::MAX_TABLE_COLUMNS
-                ),
-            ),
             (self.table_cells, "attribute tables' background colours and cell styles"),
             (self.html, "HTML frames"),
             (self.markers, "marker items"),
@@ -1472,6 +1472,37 @@ impl Tally {
                 ),
             ),
         ];
+        // Tables left out, their frames' rows and their columns: what they list of their layers'
+        // data, said with its code.
+        let lost = [
+            (
+                self.tables_mapless,
+                LossCode::DroppedFeature,
+                "attribute tables on a page without a map (a RustGIS table lists a layer of a map frame's map)",
+            ),
+            (self.table_sources, LossCode::DroppedFeature, "attribute tables of the atlas's feature or of a relation's children"),
+            (self.table_layers, LossCode::DroppedFeature, "attribute tables of a layer that didn't come in"),
+            (self.table_empty, LossCode::DroppedFeature, "attribute tables showing no column"),
+            (
+                self.tables_past,
+                LossCode::DroppedFeature,
+                &format!("attribute tables past the {} columns an import's tables keep", table::MAX_TABLE_FIELDS),
+            ),
+            (self.table_frames, LossCode::DroppedFeature, "attribute tables' frames past their first, their rows left out"),
+            (
+                self.table_columns,
+                LossCode::DroppedColumn,
+                &format!(
+                    "attribute tables' columns past the first {}, naming nothing, or longer than a field's name",
+                    table::MAX_TABLE_COLUMNS
+                ),
+            ),
+        ];
+        for (n, code, what) in lost {
+            if n > 0 {
+                report.lost("", NoteKind::Skipped, code, format!("its print layouts' {what} ({n})"));
+            }
+        }
         for (n, what) in skipped {
             if n > 0 {
                 report.skipped("", format!("its print layouts' {what} ({n})"));
