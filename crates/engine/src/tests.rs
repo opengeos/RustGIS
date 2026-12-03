@@ -68613,3 +68613,28 @@ fn a_qgis_style_beside_a_file_is_applied_when_it_is_added() {
     assert!(r.get("qgisStyle").is_none(), "{r}");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// A raster style beside a raster that it doesn't fit (a band the raster hasn't) leaves the raster
+/// as it was: noted, and the notice doesn't name it as styled.
+#[test]
+fn a_qgis_style_beside_a_raster_it_doesnt_fit_is_noted_not_applied() {
+    let dir = std::env::temp_dir().join(format!("rustgis-style-beside-misfit-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let file = dir.join("grid.asc");
+    std::fs::write(&file, "ncols 2\nnrows 2\nxllcorner 0\nyllcorner 0\ncellsize 1\nNODATA_value -9999\n1 2\n3 4\n").unwrap();
+    std::fs::write(
+        dir.join("grid.qml"),
+        r#"<qgis version="4.2.3" layerType="Raster"><pipe><rasterrenderer type="singlebandgray" grayBand="5"/></pipe><layerOpacity>0.2</layerOpacity></qgis>"#,
+    )
+    .unwrap();
+    let mut s = Session::new(crate::Project::default());
+    let mark = s.notice_mark();
+    let r = s.run("layer.addData", &json!({"path": file.display().to_string()})).unwrap();
+    let l = s.map().layers.iter().find(|l| l.raster.is_some()).unwrap();
+    assert_eq!(l.transparency, 0.0, "the raster is left as it was, its opacity too");
+    assert!(serde_json::to_string(&r["qgisStyle"]["notes"]).unwrap().contains("band 5 of a raster with 1"), "{r}");
+    let said: Vec<_> = s.notices_since(mark).iter().map(|n| n.text.clone()).collect();
+    assert!(!said.iter().any(|t| t.contains("Applied the QGIS style beside the file")), "{said:?}");
+    let _ = std::fs::remove_dir_all(&dir);
+}

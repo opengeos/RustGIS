@@ -2134,11 +2134,11 @@ fn add_data(s: &mut Session, p: &Value) -> CmdResult {
     let ahead = super::reads::take_beside::<Option<super::qgis::StyleBeside>>(s);
     #[cfg(target_arch = "wasm32")]
     let ahead: Option<Option<super::qgis::StyleBeside>> = None;
+    if !wanted {
+        return add_data_file(s, p);
+    }
     let before: std::collections::HashSet<u32> = s.map().layers.iter().map(|l| l.id).collect();
     let mut result = add_data_file(s, p)?;
-    if !wanted {
-        return Ok(result);
-    }
     let added: Vec<u32> = s.map().layers.iter().map(|l| l.id).filter(|id| !before.contains(id)).collect();
     if added.is_empty() {
         return Ok(result);

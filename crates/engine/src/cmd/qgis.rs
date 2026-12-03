@@ -2823,8 +2823,12 @@ pub(crate) fn apply_style_beside(s: &mut Session, beside: StyleBeside, layers: &
                 note.layer.clone_from(&name);
             }
         }
-        if apply_style(s, id, &name, style.clone(), &mut own).is_ok() {
-            applied.push(name);
+        // A raster the style doesn't fit is left as it was: its note says so, the notice doesn't
+        // name it as styled.
+        if let Ok(styled) = apply_style(s, id, &name, style.clone(), &mut own) {
+            if styled {
+                applied.push(name);
+            }
             report.notes.append(&mut own.notes);
         }
     }
@@ -3198,12 +3202,13 @@ fn import_style(s: &mut Session, p: &Value) -> CmdResult {
 /// Applies a QGIS style read for the layer `id` (called `name`), noting in `report` what it
 /// couldn't carry over to that layer: a raster's colouring onto a raster, symbols, labels and
 /// the rest onto a feature layer, each layer's opacity and scale range onto either.
-fn apply_style(s: &mut Session, id: u32, name: &str, style: qgis::Style, report: &mut Report) -> Result<(), String> {
+fn apply_style(s: &mut Session, id: u32, name: &str, style: qgis::Style, report: &mut Report) -> Result<bool, String> {
     let l = s.map_mut().layer_mut(id).ok_or("no such layer")?;
     if l.raster.is_some() {
         // A style that doesn't fit leaves the raster as it was, its opacity and scale range too.
         if let Some(why) = l.raster.as_ref().and_then(|r| style.raster_misfit(r)) {
             report.skipped(name, why);
+            return Ok(false);
         } else {
             // Pixels still on their way (a remote raster) can't be checked: the style is applied,
             // and a band it reads that the file hasn't is drawn from the file's last band.
@@ -3242,7 +3247,7 @@ fn apply_style(s: &mut Session, id: u32, name: &str, style: qgis::Style, report:
             s.notify(notice, false);
         }
     }
-    Ok(())
+    Ok(true)
 }
 
 #[cfg(test)]
