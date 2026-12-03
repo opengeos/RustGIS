@@ -1915,6 +1915,8 @@ pub fn identify(s: &Session, lon: f64, lat: f64) -> Option<Value> {
 /// a value there, with the raster's index in the map's layers, the one drawn on top first (the
 /// map's drawing order, a higher depth priority above whatever the order); with `first`, the
 /// topmost raster's alone. Identify ranks them with the features by that order (#2488).
+/// Identify reports what the file holds, including infinities as text; spectral reads use
+/// `Raster::value` and exclude non-finite measurements from their numeric results.
 pub fn pixels_at(s: &Session, lon: f64, lat: f64, keep: impl Fn(&rustgis_map::Layer) -> bool, first: bool) -> Vec<(usize, Value)> {
     let scale = s.scale();
     let c = rustgis_geom::Coord::new(lon, lat);

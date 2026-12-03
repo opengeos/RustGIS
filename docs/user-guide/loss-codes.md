@@ -228,7 +228,7 @@ Curves, circles, rotated boxes or edges that follow the Earth's curve were read,
 
 An in-place raster's overview values were used instead of full-resolution samples.
 
-**Where you see it:** reading spectral zones or assigning surface elevations from an in-place raster.
+**Where you see it:** reading spectral points, spectral zones or surface elevations from an in-place raster.
 
 **What to do:** Load the whole raster before reading spectral zones or assigning surface elevations when full-resolution values matter.
 

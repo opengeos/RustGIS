@@ -6039,6 +6039,31 @@ mod tests {
         app
     }
 
+    #[test]
+    fn generic_browser_identify_starts_pixel_read_unless_deferred() {
+        let mut app = pixel_app();
+        let params = json!({"lon":10.5,"lat":45.5,"mode":"visible"});
+        assert!(app.browser_identify("select.point", &params).is_none());
+        for defer in [json!(true), json!("true"), json!(1)] {
+            let mut deferred = params.clone();
+            deferred["defer"] = defer;
+            assert!(app.browser_identify("identify", &deferred).is_none());
+        }
+        assert!(app.map.popup.is_none());
+        for defer in [Value::Null, json!(false), json!("false"), json!(0)] {
+            let mut params = params.clone();
+            if !defer.is_null() {
+                params["defer"] = defer;
+            }
+            let answer = app.browser_identify("identify", &params).unwrap().unwrap();
+            assert_eq!(answer["pixelState"], "pending");
+            assert!(answer.get("attributes").is_none(), "the overview must not answer the point read");
+            let popup = app.map.popup.as_ref().unwrap();
+            assert_eq!(popup.info, answer);
+            assert!(popup.pixel_read.is_some(), "the popup owns asynchronous completion");
+        }
+    }
+
     #[cfg(not(target_arch = "wasm32"))]
     #[test]
     fn full_resolution_pixel_completion_keeps_later_wms_answers() {
