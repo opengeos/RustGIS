@@ -1255,18 +1255,26 @@ mod tests {
             }
         }
         let _restore = Restore(dir.clone());
+        // Emptied first: a run cut short may have left this process id's folder with packages in it.
+        let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("mob-restart.rgplugin"), rustgis_plugins::testing::package("mob-restart", &[])).unwrap();
         std::fs::write(dir.join("mob-broken.rgplugin"), b"not a package").unwrap();
         rustgis_plugins::store::set_dir(Some(dir.clone()));
         rustgis_plugins::unload("mob-restart");
         let app = front_end(None, None);
-        assert!(rustgis_plugins::get("mob-restart").is_some_and(|p| p.enabled), "the installed plugin is loaded");
         // A load error names its package's path: the broken package is the only one said.
         let folder = dir.display().to_string();
         let said: Vec<_> = app.session.notices_since(0).iter().map(|n| n.text.clone()).filter(|t| t.contains(&folder)).collect();
-        assert_eq!(said.len(), 1, "{said:?}");
-        assert!(said[0].contains("mob-broken"), "{said:?}");
+        if rustgis_engine::plugins::INSTALLS {
+            assert!(rustgis_plugins::get("mob-restart").is_some_and(|p| p.enabled), "the installed plugin is loaded");
+            assert_eq!(said.len(), 1, "{said:?}");
+            assert!(said[0].contains("mob-broken"), "{said:?}");
+        } else {
+            // Where none can be installed (iOS), none is loaded, and nothing is said about the folder.
+            assert!(rustgis_plugins::get("mob-restart").is_none());
+            assert!(said.is_empty(), "{said:?}");
+        }
     }
 
     #[test]
