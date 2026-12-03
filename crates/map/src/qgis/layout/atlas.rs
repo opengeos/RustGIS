@@ -41,6 +41,8 @@ pub(super) struct Counts {
     sorts: usize,
     hidden: usize,
     files: usize,
+    /// Exporting a PDF for each feature (the layout's `singleFile` off).
+    separate: usize,
     /// Of one of two layers of a name.
     names: usize,
     /// Maps following them at a fixed or predefined scale, at a margin a series doesn't take,
@@ -71,6 +73,7 @@ impl Counts {
             (self.sorts, "atlases' sort orders, a map series' pages in their layer's order"),
             (self.hidden, "atlases hiding their coverage layer, shown"),
             (self.files, "atlases' file name patterns, as a map series exports as one PDF"),
+            (self.separate, "atlases exporting a PDF for each feature, as a map series exports one PDF of all"),
             (self.names, "atlases of one of two layers of a name, following the one drawn on top"),
             (self.scales, "maps following an atlas at a fixed or predefined scale, zoomed to each feature with their margin"),
             (
@@ -123,10 +126,27 @@ pub(super) fn read(node: Node, items: &[(f64, usize, Node)], pages: &Pages, dpi:
     c.sorts += usize::from(on("sortFeatures") && a.attribute("sortKey").is_some_and(|k| !k.trim().is_empty()));
     c.hidden += usize::from(on("hideCoverage"));
     c.files += usize::from(a.attribute("filenamePattern").is_some_and(|f| !f.trim().is_empty() && f.trim() != DEFAULT_FILENAME));
+    c.separate += usize::from(single_file(node) == Some(false));
     let name = tally.layers.layer_name(layer).unwrap_or_default();
     tally.atlas.names += usize::from(tally.layers.named(name) > 1);
     let name = a.attribute("pageNameExpression").map(str::trim).unwrap_or_default().to_string();
     Some(Atlas { layer, name, pages })
+}
+
+/// The QGIS layout `node`'s `singleFile` custom property, whether its atlas exports as one PDF:
+/// QGIS 3.x writes it as an `Option`, older projects as a `property`.
+fn single_file(node: Node) -> Option<bool> {
+    let custom = child(node, "customproperties")?;
+    let value = custom.descendants().find_map(|d| {
+        let named = (d.has_tag_name("Option") && d.attribute("name") == Some("singleFile"))
+            || (d.has_tag_name("property") && d.attribute("key") == Some("singleFile"));
+        named.then(|| d.attribute("value")).flatten()
+    })?;
+    match value.trim() {
+        v if v.eq_ignore_ascii_case("true") || v == "1" => Some(true),
+        v if v.eq_ignore_ascii_case("false") || v == "0" => Some(false),
+        _ => None,
+    }
 }
 
 /// The map series' margin for a QGIS atlas map's `margin`: QGIS grows the feature's box by it

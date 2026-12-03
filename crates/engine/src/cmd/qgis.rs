@@ -1609,6 +1609,10 @@ struct Series {
     points: usize,
     /// Texts printing the page of an atlas left out, printing a first page.
     texts: usize,
+    /// Maps following an atlas whose first feature, with its margin, is smaller than a frame
+    /// shows at its largest scale: shown at that scale. Counted for each map (each page's frame
+    /// fits it to its own size), as the reader counts maps following an atlas.
+    small: usize,
 }
 
 impl Series {
@@ -1627,6 +1631,7 @@ impl Series {
             (self.names, "atlases naming their pages by an expression or a field their layer hasn't, named by their numbers"),
             (self.points, "atlases of points, zoomed to an area around each where QGIS keeps its map's scale"),
             (self.texts, qgis::ATLAS_TEXTS_LEFT),
+            (self.small, "maps following an atlas whose first feature is too small for a frame's largest scale (2:1), shown at 2:1"),
         ];
         for (n, what) in approximated {
             if n > 0 {
@@ -1696,6 +1701,8 @@ fn land_series(
         if let (ElementKind::MapFrame { center, scale, .. }, Some((c, sc))) = (&mut e.kind, fit) {
             *center = c;
             *scale = sc;
+            // Brought up to a frame's largest scale (one fitting it exactly is said alike).
+            series.small += usize::from(sc <= rustgis_map::layout::MIN_FRAME_SCALE);
         }
     }
     layout.series =

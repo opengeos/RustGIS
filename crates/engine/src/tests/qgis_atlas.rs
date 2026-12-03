@@ -176,3 +176,32 @@ fn a_series_page_frames_a_small_feature_with_its_margin_alone() {
         assert!((got.0.x - c.x).abs() < 1e-12 && (got.0.y - c.y).abs() < 1e-12 && (got.1 - scale).abs() < 1e-6, "{layer}");
     }
 }
+
+/// A first feature too small for a frame's largest scale is shown at that scale, said; the
+/// corpus's, larger, says nothing (above).
+#[test]
+fn an_atlas_of_a_feature_too_small_for_its_frame_is_said() {
+    let (text, _) = corpus();
+    let dir = std::env::temp_dir().join(format!("rustgis-qgis-atlas-small-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    // A centimetre across, near Bern.
+    let path = dir.join("tiny.geojson");
+    let ring = "[[7.44,46.95],[7.4400001,46.95],[7.4400001,46.9500001],[7.44,46.9500001],[7.44,46.95]]";
+    let geojson = format!(
+        r#"{{"type":"FeatureCollection","features":[{{"type":"Feature","properties":{{"name":"Tiny"}},"geometry":{{"type":"Polygon","coordinates":[{ring}]}}}}]}}"#
+    );
+    std::fs::write(&path, geojson).unwrap();
+    let tiny = text.replace("../data/sample.gpkg|layername=polygons", &path.display().to_string());
+    assert_ne!(tiny, text);
+    let (s, notes) = import(&tiny);
+    let _ = std::fs::remove_dir_all(&dir);
+    let series = s.project.layouts[0].series.clone().unwrap();
+    assert_eq!(shown(&s, series.frame).1, rustgis_map::layout::MIN_FRAME_SCALE);
+    assert!(
+        notes
+            .iter()
+            .any(|n| n
+                .ends_with("maps following an atlas whose first feature is too small for a frame's largest scale (2:1), shown at 2:1 (1)")),
+        "{notes:?}"
+    );
+}

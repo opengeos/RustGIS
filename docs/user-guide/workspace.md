@@ -486,10 +486,11 @@ came in, a page a feature, at the atlas map's margin, its pages named by the fie
 expression names (one by another expression, or a field the layer hasn't, named by their numbers);
 `@atlas_pagename`, `@atlas_featurenumber` and `@atlas_totalfeatures` print its page there, and
 `@layout_page` the layout's own page. Its filter and sort (a page for each feature, in the layer's
-order), a hidden coverage layer (shown), a file name pattern, a fixed or predefined scale or an
-atlas of points (zoomed to an area around each feature), a margin a map series doesn't take,
-clipping to the feature, further maps following it on a page (kept at their extent) and its page
-printed on a page without its map (kept as written) are noted. One of a layer that isn't the
+order), a hidden coverage layer (shown), a file name pattern or a PDF for each feature (one PDF
+of all), a fixed or predefined scale or an atlas of points (zoomed to an area around each
+feature), a margin a map series doesn't take, a first feature too small for a frame's largest
+scale (shown at 2:1), clipping to the feature, further maps following it on a page (kept at
+their extent) and its page printed on a page without its map (kept as written) are noted. One of a layer that isn't the
 project's or didn't come in as a feature layer, that has no features or is read in place, or with
 no map following it, is left out, noted. Labels' and pictures' backgrounds and frames, a map's
 frame, hidden items and locked ones carry over. What a layout can't hold is noted: HTML and other

@@ -197,3 +197,23 @@ fn an_atlas_over_two_pages_marks_its_first() {
     let first: Vec<bool> = p.layouts.iter().map(|l| l.series.as_ref().unwrap().first).collect();
     assert_eq!(first, [true, false]);
 }
+
+/// An atlas exporting a PDF for each feature is said, as a series exports one; QGIS's one PDF
+/// (the corpus's, above) and a project of an older QGIS writing it as a `property` alike.
+#[test]
+fn an_atlas_exporting_a_pdf_a_feature_is_said() {
+    let (text, _) = corpus();
+    const SINGLE: &str = r#"<Option name="singleFile" type="bool" value="true"/>"#;
+    assert!(text.contains(SINGLE));
+    let note = "its print layouts' atlases exporting a PDF for each feature, as a map series exports one PDF of all (1)";
+    for (with, said) in [
+        (r#"<Option name="singleFile" type="bool" value="false"/>"#, true),
+        (r#"<property key="singleFile" value="false"/>"#, true),
+        (r#"<property key="singleFile" value="true"/>"#, false),
+    ] {
+        let mut report = Report::default();
+        let p = read(&text.replace(SINGLE, with), &mut report);
+        assert!(p.layouts[0].series.is_some());
+        assert_eq!(layout_notes(&report).contains(&note), said, "{with}: {:?}", report.notes);
+    }
+}
