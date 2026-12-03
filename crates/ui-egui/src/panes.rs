@@ -605,16 +605,18 @@ pub fn patch(p: &egui::Painter, r: Rect, s: &Symbol, g: GeometryType, stack: Sta
 /// The one scale layer `l`'s size rows `sized` share, so the largest symbol, or its marks with
 /// their offsets, fills a patch's box (14 points) and the rows keep comparing.
 fn size_rows_scale(l: &Layer, sized: &[LegendEntry]) -> f32 {
-    let across = |e: &LegendEntry| {
+    // The scale that fits each row in half the box: marks scale whole, outlines included, while
+    // a plain symbol's outline keeps its width, so only its shape takes the scale.
+    let fits = |e: &LegendEntry| {
         let marks = Stack::of(l, &e.strokes, &e.fills).strokes;
         if marks.is_empty() {
-            2.0 * (e.symbol.size * upright_reach(e.symbol.marker) + plain_outline(&e.symbol) / 2.0)
+            (7.0 - plain_outline(&e.symbol) / 2.0) / (e.symbol.size * upright_reach(e.symbol.marker))
         } else {
-            2.0 * marks_reach(marks, &e.symbol)
+            7.0 / marks_reach(marks, &e.symbol)
         }
     };
-    let top = sized.iter().map(across).fold(0.0, f32::max);
-    if top > 14.0 { 14.0 / top } else { 1.0 }
+    // A row of no size, or of a size no file should hold (negative, not a number), sets no scale.
+    sized.iter().map(fits).filter(|k| *k > 0.0).fold(1.0, f32::min)
 }
 
 /// [`patch`], its point scaled by `k` for rows whose sizes compare (size legends), else drawn
@@ -8746,6 +8748,36 @@ pub(crate) mod tests {
         };
         assert_eq!(size_rows_scale(cities, &[row(10.0, 4.0), row(20.0, 7.0)]), 1.0, "marks that fit as drawn");
         assert_eq!(size_rows_scale(cities, &[row(10.0, 14.0), row(20.0, 28.0)]), 0.5, "the largest marks, not the symbol");
+
+        // A plain symbol's outline keeps its width at the rows' scale: the largest circle, ringed
+        // 2 points wide, is scaled to leave room for it, and is drawn inside its box.
+        let plain = {
+            let mut l = cities.clone();
+            l.line_strokes.clear();
+            l
+        };
+        let ringed = |size: f32| LegendEntry {
+            symbol: Symbol {
+                marker: Marker::Circle,
+                size,
+                stroke: rustgis_engine::map::Rgba::rgb(0, 0, 0),
+                stroke_width: 2.0,
+                ..symbol("Cities")
+            },
+            strokes: Vec::new(),
+            ..row(size, 0.0)
+        };
+        let k = size_rows_scale(&plain, &[ringed(14.0), ringed(28.0)]);
+        assert!((k - 12.0 / 28.0).abs() < 1e-6, "{k}");
+        for odd in [0.0, -28.0, f32::NAN, f32::INFINITY] {
+            assert_eq!(size_rows_scale(&plain, &[ringed(odd), ringed(10.0)]), 1.0, "a row {odd} in size sets no scale");
+        }
+        let mut out = egui::Context::default().run_ui(egui::RawInput::default(), |ui| {
+            patch_sized(ui.painter(), r, &ringed(28.0).symbol, GeometryType::Point, Some(k), Stack::default())
+        });
+        out.textures_delta.clear();
+        let bounds = out.shapes.iter().map(|c| c.shape.visual_bounding_rect()).fold(Rect::NOTHING, |a, b| a.union(b));
+        assert!(r.expand(1e-3).contains_rect(bounds), "{bounds:?} outside {r:?}");
 
         // As the map: an outline-only mark shows its outline, and a line of no width isn't drawn.
         let blue = egui::Color32::from_rgb(0, 0, 255);
