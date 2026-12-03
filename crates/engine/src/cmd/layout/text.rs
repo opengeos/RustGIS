@@ -345,10 +345,10 @@ pub(crate) fn text_block_settings(p: &Value, current: (TextVAlign, f64, TextCase
     Ok((valign, spacing, case))
 }
 
-/// What a `font` given for an element that draws no text of a chosen family is told.
 /// The keys a scale bar's halo is given by (#3633).
 pub(in crate::cmd::layout) const HALO_KEYS: [&str; 3] = ["halo", "haloColor", "haloWidth"];
 
+/// What halo keys given for an element that takes none are told.
 pub(in crate::cmd::layout) const ONLY_HALO: &str = "only scale bars take a halo";
 
 /// An element's halo from [`HALO_KEYS`] in `p` over `current`, its colour and width read as
@@ -375,6 +375,7 @@ pub(in crate::cmd::layout) fn text_halo(p: &Value, current: TextHalo) -> Result<
     Ok(TextHalo { on, color, width })
 }
 
+/// What a `font` given for an element that draws no text of a chosen family is told.
 pub(in crate::cmd::layout) const ONLY_TEXT_FONT: &str = "only text elements, north arrows and scale bars take a font or a fallback";
 
 /// Whether `p` gives a `font` or a `fallback`, which only text elements, north arrows and

@@ -1269,10 +1269,10 @@ fn spread_halo(pm: &mut Canvas, bounds: [f32; 4], px: f32, r: f32, color: Rgba, 
 }
 
 /// The halo [`styled_at`] is drawn over, for a layout element's text (#3633): `color` reaching
-/// `width` points beyond the letters, `ppp` pixels a point; kept as text on a recording, as a
+/// `width` points beyond the letters, `ppp` pixels a logical point (a point is 1.33); kept as text on a recording, as a
 /// label's is.
 pub fn styled_halo_at(pm: &mut Canvas, text: &str, left: f32, cy: f32, px: f32, face: Face, (color, width): (Rgba, f64), ppp: f32) {
-    let r = (halo_reach(width as f32) * ppp).min(MAX_HALO_PX);
+    let r = (halo_reach(width as f32) * 1.33 * ppp).min(MAX_HALO_PX);
     if !(left.is_finite() && cy.is_finite() && px.is_finite() && r > 0.0) || px <= 0.0 {
         return;
     }

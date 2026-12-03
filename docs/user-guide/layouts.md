@@ -488,7 +488,7 @@ Layouts open as tabs next to the maps; while one is open, its groups lead the Pu
   both chosen as a text's are; its labels are measured in it, a wider family taking more room.
   Over a dark or busy map, tick **Halo** to draw one behind the numbers and unit (not the bar): its
   **Halo color** is automatic (white behind dark text, dark behind light) unless picked, and its
-  **Halo width** how far it reaches beyond the letters (0 to 10 points, 1 by default). From a
+  **Halo width** is how far it reaches beyond the letters (0 to 10 points, 1 by default). From a
   command, `"halo":true`, `"haloColor"` and `"haloWidth"`, as `labels.style` takes them; turned
   off, the colour and width are kept. PDF and SVG keep the halo as text
   (`"style":"line","units":"miles","divisions":2,"color":"#1F4E79","textSize":12,"font":"serif"`). A box too

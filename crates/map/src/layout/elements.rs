@@ -870,8 +870,8 @@ impl ElementKind {
     /// Whether `key` given as null changes an element of this kind, giving it back its default:
     /// an ink's `color`, a chart's `title` (the title it is given), `barColor`, `max` (its bars'
     /// own scale) and `barOutline` (none), a legend's, scale bar's or table's `textSize` (#2581), a
-    /// scale bar's `unitLabel` (its unit's abbreviation), `haloColor` (automatic) and `haloWidth`, a table's `sort` (none), and a profile's
-    /// `fill` (none), `min` and `max` (its samples' own).
+    /// scale bar's `unitLabel` (its unit's abbreviation), `haloColor` (automatic) and `haloWidth`,
+    /// a table's `sort` (none), and a profile's `fill` (none), `min` and `max` (its samples' own).
     pub fn null_resets(&self, key: &str) -> bool {
         (self.takes_ink() && key == "color")
             || (matches!(self, ElementKind::Chart { .. }) && matches!(key, "title" | "barColor" | "max" | "barOutline"))
