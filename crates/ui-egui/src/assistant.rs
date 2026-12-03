@@ -129,7 +129,7 @@ pub struct AssistantState {
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) agents_access: AssistantAccess,
     #[cfg(not(target_arch = "wasm32"))]
-    agents_auto_notice_shown: bool,
+    agents_access_upgrade_checked: bool,
     /// The saved ChatGPT registrations, read once (the file is locked across processes) and
     /// again after a sign-in, sign-out or selection.
     #[cfg(not(target_arch = "wasm32"))]
@@ -365,13 +365,12 @@ pub(crate) fn save_outside_access(app: &RustGisApp, key: &str, level: AssistantA
 /// Tells users about the retired automatic-approval switch when they reach agent windows.
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn notice_agent_access_upgrade(app: &mut RustGisApp) {
-    if app.assistant.agents_auto_notice_shown
+    if std::mem::replace(&mut app.assistant.agents_access_upgrade_checked, true)
         || pref(app, AGENT_WINDOWS_ACCESS).is_some()
         || pref(app, LEGACY_AGENTS_AUTO).as_deref() != Some("on")
     {
         return;
     }
-    app.assistant.agents_auto_notice_shown = true;
     app.session.notify(
         tl!("Agent windows now start at Ask. To use automatic approval, choose Full access under Agent window access in the Assistant settings."),
         false,
