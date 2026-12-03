@@ -9855,3 +9855,22 @@ fn a_colorbars_larger_labels_take_room_from_its_bar() {
     assert!(colorbar_bar_room(1.0, Orientation::Horizontal, 20.0) > colorbar_bar_room(1.0, Orientation::Horizontal, 8.0));
     assert!(colorbar_bar_room(1.0, Orientation::Vertical, 20.0) > colorbar_bar_room(1.0, Orientation::Vertical, 8.0));
 }
+
+/// A bar's halo (#3633) shows round its labels in its colour, under them and the bar: no pixel
+/// the plain bar inks solid is painted over.
+#[test]
+fn a_scale_bars_halo_is_drawn_under_its_labels_and_bar() {
+    let plain = BarOptions::default();
+    let mut haloed = ElementKind::scale_bar(0);
+    if let ElementKind::ScaleBar { halo, .. } = &mut haloed {
+        *halo = rustgis_map::layout::TextHalo { on: true, color: Some(Rgba::rgb(255, 0, 255)), width: 10.0 };
+    }
+    let (a, b) = (draw_bar(&plain, 300), draw_bar(&BarOptions::of(&haloed).unwrap(), 300));
+    let magenta = |p: &tiny_skia::PremultipliedColorU8| p.red() > 200 && p.green() < 60 && p.blue() > 200;
+    assert!(!a.pixels().iter().any(magenta));
+    assert!(b.pixels().iter().filter(|p| magenta(p)).count() > 100);
+    let ink = |p: &tiny_skia::PremultipliedColorU8| p.alpha() == 255 && p.red() == 0x22 && p.green() == 0x22 && p.blue() == 0x22;
+    for (before, after) in a.pixels().iter().zip(b.pixels()) {
+        assert!(!ink(before) || ink(after), "{before:?} became {after:?}");
+    }
+}
