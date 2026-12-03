@@ -10456,7 +10456,8 @@ pub(crate) const ATTRIBUTION_CHARS: usize = 500;
 /// The map's credits as [`draw_attribution`] writes them, their width in points (that of the widest
 /// of their lines, as `text::draw` lays them out: a credit typed with line breaks is not one long
 /// run), and how many credits are left out: whole credits are kept, in order, while their line
-/// holds [`ATTRIBUTION_CHARS`], so none is cut partway. None when there are none.
+/// holds [`ATTRIBUTION_CHARS`], so none is cut partway. None when there are none; empty text when
+/// every one is left out.
 pub(crate) fn attribution_text(attribution: &[String]) -> Option<(String, f32, usize)> {
     let mut text = String::new();
     let mut left_out = 0;
@@ -10474,6 +10475,11 @@ pub(crate) fn attribution_text(attribution: &[String]) -> Option<(String, f32, u
     let tw = text::lines(&text).map(|line| text::measure(line, ATTRIBUTION_SIZE, false)).fold(0.0, f32::max);
     Some((text, tw, left_out))
 }
+
+/// What a layout frame says of credits its credit line leaves out: without a count, as the frames
+/// of one export are said together and often leave out the same credits.
+pub(crate) const CREDITS_LEFT_OUT_OF_A_FRAME: &str =
+    "credits left out of a map frame's credit line, which holds 500 characters; fewer credited layers, or shorter credits, would show them";
 
 /// What an export says of `n` credits the credit line leaves out.
 pub(crate) fn credits_left_out_notice(n: usize) -> String {
@@ -10531,7 +10537,7 @@ fn draw_export_attribution(pm: &mut Canvas, attribution: &[String], ppp: f32) {
 /// from the bottom, in from the right), to keep clear of what sits along those edges.
 pub(crate) fn draw_attribution(pm: &mut Canvas, attribution: &[String], ppp: f32, (bottom, right): (f32, f32)) {
     let (w, h) = (pm.width() as f32 / ppp, pm.height() as f32 / ppp);
-    let Some((text, tw, _)) = attribution_text(attribution) else { return };
+    let Some((text, tw, _)) = attribution_text(attribution).filter(|(text, ..)| !text.is_empty()) else { return };
     let size = ATTRIBUTION_SIZE;
     let label = PlacedLabel {
         text,
