@@ -194,6 +194,8 @@ fn a_files_bad_level_value_is_unset_and_said() {
         json!({"layer": []}),
         json!({"label": {"bold": "yes"}}),
         json!({"label": {"color": 4}}),
+        json!({"label": {"colour": "#DD0000"}}),
+        json!({"lable": {"bold": true}}),
     ] {
         assert_eq!(read(bad.clone()), (Value::Null, 1, 0, 1), "{bad}");
     }
