@@ -5320,22 +5320,35 @@ pub fn url_file_name(url: &str, bytes: &[u8]) -> Result<String, String> {
     }
 }
 
-/// An option Add Data From URL offers under Advanced for an address: a true or false parameter of
-/// `layer.addUrl`, with its checkbox's label and hint.
+/// An option Add Data From URL offers under Advanced for an address: a parameter of
+/// `layer.addUrl` and the value ticking it sends, with its checkbox's label and hint.
 pub struct UrlOption {
     pub key: &'static str,
+    pub value: Value,
     pub label: &'static str,
     pub help: &'static str,
 }
 
 /// The options `url` has. A new one is an entry here: the dialog draws what this lists.
 pub fn url_options(url: &str) -> Vec<UrlOption> {
+    let url = url.trim();
     let mut options = Vec::new();
-    if rustgis_data::ogc::pageable(url.trim()) {
+    if rustgis_data::ogc::pageable(url) {
         options.push(UrlOption {
             key: "allPages",
+            value: Value::Bool(true),
             label: "Read every page (up to the limit)",
             help: "A service sends a limited number of features at once: read the rest page by page, drawn as the service draws them.",
+        });
+    }
+    // A JPEG is read as a geotagged photo unless asked as a scan; other pictures without
+    // coordinates open as scans anyway. A dated address can't be opened as one.
+    if rustgis_data::photo::is_photo_name(&url_last_segment(url)) && !rustgis_data::time::is_template(url) {
+        options.push(UrlOption {
+            key: "as",
+            value: Value::from("scan"),
+            label: "Open as a scan (a picture with no coordinates)",
+            help: "A JPEG is otherwise read as a geotagged photo: tick this for a map or plan to place with Georeference.",
         });
     }
     options
