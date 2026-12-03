@@ -2144,9 +2144,11 @@ fn add_data(s: &mut Session, p: &Value) -> CmdResult {
         if b(p, "qgisStyle") == Some(false) {
             return add_data_file(s, p);
         }
-        // A style read placed for another file (never expected) is read again for this one.
-        let ahead = super::reads::take_beside::<Option<super::qgis::StyleBeside>>(s)
-            .filter(|beside| beside.as_ref().is_none_or(|b| ps(p, "path").is_some_and(|path| b.is_beside(path))));
+        // The style read placed with the file's, for the file it was read beside: one placed for
+        // another file (never expected) is read again for this one.
+        let ahead = super::reads::take_beside::<(String, Option<super::qgis::StyleBeside>)>(s)
+            .filter(|(read_for, _)| ps(p, "path") == Some(read_for.as_str()))
+            .map(|(_, beside)| beside);
         let before: std::collections::HashSet<u32> = s.map().layers.iter().map(|l| l.id).collect();
         let mut result = add_data_file(s, p)?;
         let added: Vec<u32> = s.map().layers.iter().map(|l| l.id).filter(|id| !before.contains(id)).collect();
@@ -2169,7 +2171,10 @@ pub(crate) fn with_style_beside_ahead(p: &Value, work: Option<super::reads::Read
     let path = ps(p, "path").filter(|_| b(p, "qgisStyle") != Some(false)).map(str::to_string);
     let Some(path) = path.filter(|path| super::qgis::style_beside(path).is_some()) else { return work };
     let work = work.unwrap_or_else(|| super::reads::ahead("Add Data", format!("qgisStyle:{path}"), || ()));
-    Some(work.with_beside(move || super::qgis::read_style_beside(&path)))
+    Some(work.with_beside(move || {
+        let beside = super::qgis::read_style_beside(&path);
+        (path, beside)
+    }))
 }
 
 #[cfg(target_arch = "wasm32")]

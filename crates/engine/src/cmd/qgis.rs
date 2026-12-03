@@ -2768,19 +2768,9 @@ fn ahead_key(id: u32) -> String {
 /// (#882 piece 15). Its notes name the file's base name until they are given each layer's.
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) struct StyleBeside {
-    /// The data file it was found beside, as Add Data was given it.
-    source: String,
     file: String,
     stem: String,
     read: StyleRead,
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-impl StyleBeside {
-    /// Whether it was read beside `path`: a read placed for another file isn't applied.
-    pub(crate) fn is_beside(&self, path: &str) -> bool {
-        self.source == path
-    }
 }
 
 /// The `.qml` of `path`'s base name beside it (`landuse.tif` → `landuse.qml`), when there is one,
@@ -2805,7 +2795,7 @@ pub(crate) fn read_style_beside(path: &str) -> Option<StyleBeside> {
     let stem = std::path::Path::new(path).file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
     let file = qml.display().to_string();
     let read = read_style_file(&json!({"path": &file}), &stem);
-    Some(StyleBeside { source: path.to_string(), file, stem, read })
+    Some(StyleBeside { file, stem, read })
 }
 
 /// Applies a style read beside a file ([`read_style_beside`]) to each of `layers`, the layers Add
@@ -2814,7 +2804,7 @@ pub(crate) fn read_style_beside(path: &str) -> Option<StyleBeside> {
 /// answer: the style file and its notes, layer by layer.
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn apply_style_beside(s: &mut Session, beside: StyleBeside, layers: &[u32]) -> Value {
-    let StyleBeside { file, stem, read, .. } = beside;
+    let StyleBeside { file, stem, read } = beside;
     let (style, read_report) = match read {
         Ok(read) => read,
         Err(e) => {
@@ -2851,7 +2841,7 @@ pub(crate) fn apply_style_beside(s: &mut Session, beside: StyleBeside, layers: &
     if let Some((_, error)) = failed.first() {
         let names: Vec<&str> = failed.iter().map(|(name, _)| name.as_str()).collect();
         let text = crate::notice_text::NoticeText::format(
-            "The QGIS style beside the file ({file}) wasn't applied to {count} layers ({layers}): {error}",
+            "The QGIS style beside the file ({file}) wasn't applied to the layers it added ({count}: {layers}): {error}",
             [
                 ("file", file.clone().into()),
                 ("count", failed.len().to_string().into()),
