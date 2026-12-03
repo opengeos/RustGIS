@@ -6083,7 +6083,7 @@ fn render_frame(
             let mut drawn_here = true;
             if !gpu_done {
                 let dest = if direct { &mut pm } else { &mut target };
-                let aggregate = layer.aggregation.filter(|_| layer.geometry_type() == GeometryType::Point);
+                let aggregate = layer.aggregation.filter(|_| layer.bins_points());
                 let extrude = layer.extrusion.as_ref().filter(|_| layer.geometry_type() == GeometryType::Polygon && globe.is_none());
                 if let Some(a) = aggregate {
                     bins.add((w, h), ctx, &geoms, &rows, a);
@@ -6384,7 +6384,7 @@ fn render_frame(
             if labels.obstacle_weight > 0
                 && !unseen
                 && !display.paused
-                && layer.aggregation.is_none()
+                && !layer.bins_points()
                 && !layer.graphics
                 && !upright.contains(&lid)
             {
@@ -9858,10 +9858,10 @@ fn outline_obstacle_lane(sym: &Symbol, wireframe: bool, px_per_point: f32) -> Ve
 }
 
 /// An extruded polygon's roof edge as an obstacle, as [`outline_obstacle_lane`] has a flat one's:
-/// the oblique view strokes it with the symbol's outline, half a pixel wide at least
+/// the oblique view strokes it with the symbol's outline, half a point wide at least
 /// (`effects::extrude`); a tilted view edges every roof 0.6 points wide (`effects::extrude_tilted`).
 fn roof_obstacle_lane(sym: &Symbol, tilted: bool, px_per_point: f32) -> Option<(f32, f32)> {
-    let (shown, width) = if tilted { (true, 0.6) } else { (sym.stroke.a() > 0, sym.stroke_width.max(MIN_STROKE_PX)) };
+    let (shown, width) = if tilted { (true, 0.6) } else { (sym.stroke.a() > 0, sym.stroke_width.max(0.5)) };
     let reach = width.max(MIN_STROKE_PX / px_per_point) / 2.0;
     (shown && reach.is_finite()).then_some((0.0, reach))
 }

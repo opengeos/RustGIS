@@ -2072,3 +2072,16 @@ fn a_small_polygons_obstacle_reaches_its_corners() {
     let corner = [404.8, 304.8, 405.3, 305.3];
     assert!(obstacles.hits(&corner, 5, (9, 9), None));
 }
+
+/// Only a point layer is drawn as clusters: a polygon layer carrying one draws its polygons.
+#[test]
+fn a_polygon_layer_carrying_an_aggregation_still_keeps_off_its_outlines() {
+    let (mut m, _) = town();
+    let v = view();
+    let here = free(&m, &v);
+    let id = edge_through(&mut m, &v, here, 5);
+    let l = m.layer_mut(id).unwrap();
+    l.aggregation = Some(rustgis_map::effects::Aggregation { hexagons: true, size: 20.0 });
+    assert!(l.takes_obstacle_weight());
+    assert!(placed(&mut m, &v).is_none_or(|p| !near(p, here)));
+}
