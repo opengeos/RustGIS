@@ -700,7 +700,8 @@ Turn labels on per layer (Labeling › Labels › **Label**), then:
   class's **Weight** isn't above it isn't placed over one of those points or lines: it tries its other
   places where its class has them or its callout, else it is left out and shows in View Unplaced.
   A heavier label goes over them. A line counts as wide as its stroke, along its drawn length
-  and as far as 512 points from the view; a line with no visible stroke is none. A label never keeps off
+  and as far as 512 points from the view; a line with no visible stroke is none. A stroke shifted sideways counts as far as its shift on
+  both sides, a dashed one across its gaps, and marks only where they repeat at every interval. A label never keeps off
   its own feature's point or line, nor, for a
   point's label, one in the same place on the screen in any layer (an annotation goes over the
   point it came from); it keeps off the other points, of its layer too.

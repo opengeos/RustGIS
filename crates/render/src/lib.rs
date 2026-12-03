@@ -407,7 +407,7 @@ use rustgis_data::{Dataset, Geometry, GeometryType};
 use rustgis_geom::{Coord, Extent, extent_to_merc, lonlat_to_merc};
 use rustgis_map::globe::{V3, densify};
 use rustgis_map::layout::TextAlign;
-use rustgis_map::{Camera, Globe, LabelPlacement, LineMark, LineStroke, Map, Marker, Rgba, Symbol};
+use rustgis_map::{Camera, Globe, LabelPlacement, LineMark, LineStroke, Map, Marker, Placements, Rgba, Symbol};
 pub use text::{covers_quietly, halo_reach};
 /// The image type pages and maps are drawn into.
 pub use tiny_skia::Pixmap;
@@ -6405,7 +6405,10 @@ fn render_frame(
                             }
                         });
                     }
-                    if let Some(parts) = line {
+                    if line.is_some() {
+                        // The parts the drawing strokes: the view's thinned copy where it uses one, so a
+                        // line costs here what it costs there, and an obstacle follows what shows.
+                        let Some(Some(Geometry::Line(parts))) = drawn.get(row) else { continue };
                         // A line's stretches near the view, as far as its stroke reaches. Once the frame is
                         // full, a line is only checked for a stretch near the view, to count it.
                         let (sym, strokes) = styler.style(row);
@@ -6419,6 +6422,10 @@ fn render_frame(
                             !Extent::new(e.min_x - grown, e.min_y - grown, e.max_x + grown, e.max_y + grown).intersects(drawn_cull)
                         };
                         if globe.is_none() && extents.get(row).is_some_and(culled) {
+                            continue;
+                        }
+                        // On a globe, only lines it may show, as the drawing has it.
+                        if globe.is_some() && !visible(&g.extent()) {
                             continue;
                         }
                         let (owner, weight, r) = ((lid, label_id(row)), labels.obstacle_weight, reach * size_factor);
@@ -9651,6 +9658,8 @@ fn line_obstacle_reach(sym: &Symbol, strokes: &[LineStroke], px_per_point: f32) 
                 // A mark as far as its corners however it's turned (as `line_markers::reach`), and
                 // its outline half the stroke past them; one that shows nothing (as
                 // `line_markers::draw` has it) is none.
+                // (Marks only at places of it, its ends or its vertices, leave the rest bare.)
+                Some(m) if !m.at.has(Placements::INTERVAL) => None,
                 Some(m) => {
                     let width = s.width.unwrap_or(sym.stroke_width).max(0.0);
                     let color = s.color.unwrap_or(sym.stroke).a() > 0;
@@ -9688,25 +9697,11 @@ fn sample_line(
     rect: [f64; 4],
     emit: &mut impl FnMut(f32, f32) -> bool,
 ) -> bool {
-    let inside = |(x, y): (f64, f64)| x >= rect[0] && y >= rect[1] && x <= rect[2] && y <= rect[3];
     let mut walked = 0usize;
     for part in parts {
         // The last sample of this part: the next is taken half a step or more from it, so a line of
         // many vertices costs by its length on the screen.
         let mut last: Option<(f64, f64)> = None;
-        // A part of one vertex is a point where it shows.
-        if let [only] = part.as_slice() {
-            walked += 1;
-            if walked.is_multiple_of(cancel::EVERY) && cancel::requested() {
-                return false;
-            }
-            if let Some(b) = screen(*only).filter(|&b| b.0.is_finite() && b.1.is_finite() && inside(b))
-                && !emit(b.0 as f32, b.1 as f32)
-            {
-                return false;
-            }
-            continue;
-        }
         let mut before: Option<(f64, f64)> = None;
         // Whether the segment before sampled its end, the vertex the next one starts at.
         let mut sampled = false;

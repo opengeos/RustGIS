@@ -1309,9 +1309,9 @@ fn a_stretch_with_ends_far_off_is_sampled_no_more_than_the_view_holds() {
         count += 1;
         true
     });
-    // The diagonal of the rectangle (1,824 by 1,624 points), rounded up to 2,443 steps of a point:
-    // a sample more than steps, and no more than that.
-    assert!(count <= 2_445, "{count}");
+    // The diagonal of the rectangle (1,824 by 1,624 points) is 2,442.2: at most 2,443 steps of a
+    // point, and a sample more than steps.
+    assert!(count <= 2_444, "{count}");
 }
 
 /// Ends so far apart that the stretch between them overflows give no sample that isn't a place.
@@ -1426,4 +1426,32 @@ fn a_line_of_many_vertices_is_sampled_by_its_length_on_the_screen() {
     // And leaves no gap of more than a step and a half along it.
     assert!(xs.windows(2).all(|w| w[1] - w[0] <= 7.5), "{xs:?}");
     assert!(xs.first().is_some_and(|x| *x == 0.0) && xs.last().is_some_and(|x| *x >= 97.5), "{xs:?}");
+}
+
+/// Marks placed at a line's ends or middle alone leave the rest of it bare: only marks at every
+/// interval keep labels off along the line.
+#[test]
+fn marks_only_at_places_of_a_line_are_no_obstacle_along_it() {
+    let (mut m, _) = town();
+    let id = road(&mut m, Coord::new(0.0, 0.0), Coord::new(0.1, 0.0), 5);
+    let sym = rustgis_map::Symbol { stroke: Rgba::new(0, 0, 0, 255), ..m.layer(id).unwrap().symbol(0) };
+    let marked: rustgis_map::LineStroke = serde_json::from_value(serde_json::json!({"markers": {"size": 20.0}})).unwrap();
+    for (at, along) in
+        [(rustgis_map::Placements::LAST, false), (rustgis_map::Placements::INTERVAL.with(rustgis_map::Placements::LAST), true)]
+    {
+        let mut marked = marked;
+        marked.markers.as_mut().unwrap().at = at;
+        assert_eq!(line_obstacle_reach(&sym, &[marked], 1.0).is_some(), along, "{:?}", at.codes());
+    }
+}
+
+/// A part of one vertex isn't drawn as a line, so is no obstacle.
+#[test]
+fn a_part_of_one_vertex_is_no_obstacle() {
+    let mut count = 0usize;
+    sample_line(&[vec![Coord::new(10.0, 10.0)]], &|c| Some((c.x, c.y)), 1.0, [-512.0, -512.0, 1312.0, 1112.0], &mut |_, _| {
+        count += 1;
+        true
+    });
+    assert_eq!(count, 0);
 }

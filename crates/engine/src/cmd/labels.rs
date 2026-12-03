@@ -293,7 +293,7 @@ pub fn commands() -> Vec<C> {
                 return Err(if !points && !lines {
                     "obstacleWeight is for layers with points or lines: polygons aren't obstacles yet"
                 } else if layer.graphics {
-                    "obstacleWeight isn't for a graphics layer: its points are text and images, which draw no obstacle"
+                    "obstacleWeight isn't for a graphics layer: its elements are no obstacle"
                 } else {
                     "obstacleWeight isn't for a cluster or heat map layer: it draws no points or lines"
                 }

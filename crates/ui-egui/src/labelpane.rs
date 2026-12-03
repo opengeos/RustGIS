@@ -989,7 +989,7 @@ fn square_to(app: &mut RustGisApp, ui: &mut Ui, l: &Layer, c: &Class) {
 /// weight, the heavier winning where labels compete; its clearance, the room its labels keep free
 /// of others; whether it removes duplicates, one label of a text where its features lie closer than
 /// so far (#2847); callouts, which move a crowded label to a free spot nearby with a line back
-/// to its feature, no longer than so far; and, for a layer with points, the weight of its points as
+/// to its feature, no longer than so far; and, for a layer with points or lines, the weight of those as
 /// obstacles for labels: the layer's, whichever class is shown (#3526).
 fn crowding(app: &mut RustGisApp, ui: &mut Ui, l: &Layer, c: &Class) {
     use rustgis_engine::map::symbology::{
