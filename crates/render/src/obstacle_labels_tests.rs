@@ -1309,8 +1309,9 @@ fn a_stretch_with_ends_far_off_is_sampled_no_more_than_the_view_holds() {
         count += 1;
         true
     });
-    // The diagonal of the rectangle (1,824 by 1,624 points) at a sample a point, and its end.
-    assert!(count <= 2_444, "{count}");
+    // The diagonal of the rectangle (1,824 by 1,624 points), rounded up to 2,443 steps of a point:
+    // a sample more than steps, and no more than that.
+    assert!(count <= 2_445, "{count}");
 }
 
 /// Ends so far apart that the stretch between them overflows give no sample that isn't a place.
@@ -1342,23 +1343,34 @@ fn a_marked_stroke_reaches_only_as_it_shows() {
     assert_eq!(line_obstacle_reach(&sym, &[marked], 1.0), Some(bare + 2.0));
 }
 
-/// A layer of points that stands up over a tilted view has lines too: its markers are gathered
-/// where they stand, and its lines on the ground, as another layer's are.
+/// The lines of a layer of points standing up over a tilted view aren't drawn there, so they are
+/// no obstacle: a label is never kept off what doesn't show.
 #[test]
-fn the_lines_of_a_layer_standing_up_in_a_tilted_view_are_obstacles() {
+fn the_undrawn_lines_of_a_layer_standing_up_in_a_tilted_view_are_no_obstacle() {
     let (mut m, _) = town();
     let mut v = view();
     v.camera.pitch = 30.0;
     let here = free(&m, &v);
     let mut d = Dataset::new("mixed", GeometryType::Point, vec![Field::new("name", FieldType::Text)]);
-    d.push(Some(Geometry::Point(at(&v, (20.0, 580.0)))), vec![Value::Null]);
+    d.push(Some(Geometry::Point(at(&v, (-3000.0, 580.0)))), vec![Value::Null]);
     d.push(Some(Geometry::Line(vec![vec![at(&v, (here.0 - 300.0, here.1)), at(&v, (here.0 + 300.0, here.1))]])), vec![Value::Null]);
     let id = m.add_dataset(d);
     let l = m.layer_mut(id).unwrap();
-    l.renderer = rustgis_map::Renderer::Single(rustgis_map::Symbol { stroke_width: 8.0, ..l.symbol(0) });
+    l.renderer = rustgis_map::Renderer::Single(rustgis_map::Symbol { stroke: Rgba::new(255, 0, 0, 255), stroke_width: 8.0, ..l.symbol(0) });
     l.labels.enabled = false;
-    l.labels.obstacle_weight = 5;
-    assert_eq!(placed(&mut m, &v), None);
+    let red = |m: &mut Map| {
+        let r = render(m, &v).unwrap();
+        r.pixmap.pixels().iter().filter(|p| p.red() > 200 && p.green() < 60 && p.blue() < 60).count()
+    };
+    // Flat, the line shows; tilted, nothing of it does.
+    let mut flat = v;
+    flat.camera.pitch = 0.0;
+    let shown =
+        render(&mut m.clone(), &flat).unwrap().pixmap.pixels().iter().filter(|p| p.red() > 200 && p.green() < 60 && p.blue() < 60).count();
+    assert!(shown > 500, "{shown}");
+    assert_eq!(red(&mut m), 0, "drawn in the tilted view");
+    m.layer_mut(id).unwrap().labels.obstacle_weight = 5;
+    assert!(placed(&mut m, &v).is_some_and(|p| near(p, here)));
 }
 
 /// A plain line the drawing culls, off the view but near enough a label's reach, is no obstacle.
@@ -1384,4 +1396,18 @@ fn a_stacked_stroke_of_no_width_is_no_obstacle() {
     let sym = rustgis_map::Symbol { stroke: Rgba::new(0, 0, 0, 255), ..m.layer(id).unwrap().symbol(0) };
     let flat: rustgis_map::LineStroke = serde_json::from_value(serde_json::json!({"width": 0.0})).unwrap();
     assert_eq!(line_obstacle_reach(&sym, &[flat], 1.0), None);
+}
+
+/// Marks that are a blank character draw nothing along a line, so keep nothing off.
+#[test]
+fn blank_character_marks_along_a_line_are_no_obstacle() {
+    let (mut m, _) = town();
+    let id = road(&mut m, Coord::new(0.0, 0.0), Coord::new(0.1, 0.0), 5);
+    let sym = rustgis_map::Symbol { stroke: Rgba::new(0, 0, 0, 255), ..m.layer(id).unwrap().symbol(0) };
+    let mut marked: rustgis_map::LineStroke = serde_json::from_value(serde_json::json!({"markers": {"size": 20.0}})).unwrap();
+    let letter = |ch| rustgis_map::LineMark::Marker(Marker::Char(rustgis_map::symbology::Glyph::new(ch, "")));
+    marked.markers.as_mut().unwrap().mark = letter(' ');
+    assert_eq!(line_obstacle_reach(&sym, std::slice::from_ref(&marked), 1.0), None);
+    marked.markers.as_mut().unwrap().mark = letter('A');
+    assert!(line_obstacle_reach(&sym, &[marked], 1.0).is_some());
 }

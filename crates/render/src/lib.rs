@@ -6348,9 +6348,15 @@ fn render_frame(
             // A layer wholly transparent shows no points to keep off, and takes none of the room of those that do:
             // not gathered, nor kept, so that a kept frame gathers them when it shows again.
             let unseen = opacity <= 0.0;
-            if labels.obstacle_weight > 0 && !unseen && !display.paused && layer.aggregation.is_none() && !layer.graphics {
-                // (A layer standing up over a tilted view has its points from the markers drawn there.)
-                let stands = upright.contains(&lid);
+            // (A layer standing up over a tilted view has its points from the markers drawn there, and
+            // draws no lines in it, so none of those is an obstacle.)
+            if labels.obstacle_weight > 0
+                && !unseen
+                && !display.paused
+                && layer.aggregation.is_none()
+                && !layer.graphics
+                && !upright.contains(&lid)
+            {
                 // Only those near enough the frame to reach a label, so they cost what is in view.
                 let near = f64::from(LabelGrid::MARGIN);
                 let (right, bottom) = (ctx.view.width + near, ctx.view.height + near);
@@ -6379,8 +6385,8 @@ fn render_frame(
                     }
                     let Some(g) = g else { continue };
                     let (points, line) = match g {
-                        Geometry::Point(c) if !stands => (std::slice::from_ref(c), None),
-                        Geometry::MultiPoint(v) if !stands => (v.as_slice(), None),
+                        Geometry::Point(c) => (std::slice::from_ref(c), None),
+                        Geometry::MultiPoint(v) => (v.as_slice(), None),
                         Geometry::Line(parts) => (&[][..], Some(parts)),
                         _ => continue,
                     };
@@ -9603,6 +9609,11 @@ const SAME_PLACE: f32 = 1.0;
 /// The widest an image marker is drawn, in pixels (`picture_marker`): past it, the circle.
 const PICTURE_MARKER_MAX_PX: f32 = 1e5;
 
+/// Whether a marker has no shape to draw: a space no font here shapes (`marker_path`).
+fn blank_marker(marker: Marker) -> bool {
+    matches!(marker, Marker::Char(g) if g.ch.is_whitespace() && glyphs::shape(g).is_none())
+}
+
 /// How far a marker reaches from its point, in points at its own size, as it is drawn: to its
 /// outline for a plain marker (an image that draws has none, and one that doesn't falls back to
 /// the circle, which does), by its marks when it has some. None where it shows nothing, so is in
@@ -9611,8 +9622,7 @@ fn marker_obstacle_reach(sym: &Symbol, marks: &[LineStroke], px_per_point: f32) 
     if !marks.is_empty() {
         return Some(point_marks::reach(sym, marks));
     }
-    // A space has no shape: the drawing makes it nothing.
-    if matches!(sym.marker, Marker::Char(g) if g.ch.is_whitespace() && glyphs::shape(g).is_none()) {
+    if blank_marker(sym.marker) {
         return None;
     }
     // An image wider than `picture_marker` draws (100,000 pixels) is the circle, too.
@@ -9648,7 +9658,7 @@ fn line_obstacle_reach(sym: &Symbol, strokes: &[LineStroke], px_per_point: f32) 
                     let (shows, past) = match m.mark {
                         LineMark::Marker(shape) => {
                             let past = m.size.max(1.0) * marker_reach(shape).max(point_marks::turned_reach(shape));
-                            (color || outline, past + if outline { width / 2.0 } else { 0.0 })
+                            ((color || outline) && !blank_marker(shape), past + if outline { width / 2.0 } else { 0.0 })
                         }
                         LineMark::Hash => (color && width > 0.0, m.size.max(0.0) / 2.0 + width / 2.0),
                     };
