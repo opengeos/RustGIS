@@ -244,6 +244,7 @@ pub(crate) fn strip(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
                 assistant::stop(app);
             }
             let (rect, response) = ui.allocate_exact_size(Vec2::new(ui.available_width(), TARGET), Sense::click());
+            response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, tl!("Show the Assistant")));
             let (doing, ink) = match assistant::access(app) {
                 AssistantAccess::Full => (i18n::fmt("Full access · {step}", &[("step", &doing(app))]), t.red),
                 AssistantAccess::Ask => (doing(app), t.text),
