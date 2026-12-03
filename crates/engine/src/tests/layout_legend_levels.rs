@@ -124,6 +124,11 @@ fn a_styled_level_requires_its_capability_wherever_it_is_saved() {
     let again: Project = serde_json::from_str(&text).unwrap();
     assert_eq!(serde_json::to_string(&again).unwrap(), text);
     let styled = serde_json::to_string(&s.project.layouts[0]).unwrap();
+    // A layout whose only level value can't be read styles nothing.
+    let mut damaged: Value = serde_json::from_str(&plain).unwrap();
+    let elements = damaged["elements"].as_array_mut().unwrap();
+    elements.iter_mut().find(|e| e["id"] == json!(legend)).unwrap()["kind"]["Legend"]["styles"] = json!({"title": 3});
+    let damaged = damaged.to_string();
     let requires = |id: &str, params: Value| {
         let mut p = Project::default();
         p.tasks.push(
@@ -137,7 +142,9 @@ fn a_styled_level_requires_its_capability_wherever_it_is_saved() {
         ("layout.update", json!({"element": 3, "layerNameBold": null, "labelColor": null}), false),
         ("layout.import", json!({"text": styled}), true),
         ("layout.import", json!({"text": plain}), false),
+        ("layout.import", json!({"text": damaged}), false),
         ("report.existingTemplate", json!({"text": styled}), true),
+        ("report.existingTemplate", json!({"text": damaged}), false),
         ("script.run", json!({"script": format!("layout.update {}", json!({"element": 3, "labelBold": true}))}), true),
     ] {
         assert_eq!(requires(id, params.clone()), required, "{id} {params}");

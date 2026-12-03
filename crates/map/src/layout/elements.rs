@@ -1062,7 +1062,8 @@ impl ElementKind {
     /// Whether this is a legend with a level of its texts styled (#3676): an older reader would draw
     /// it as any other and save it again without.
     pub fn legend_uses_styles(&self) -> bool {
-        matches!(self, ElementKind::Legend { styles, .. } if *styles != LegendStyles::default())
+        // Not its damaged mark, which styles nothing: a saved import is read without [`Layout::clamp`].
+        matches!(self, ElementKind::Legend { styles, .. } if LegendStyles { damaged: false, ..*styles } != LegendStyles::default())
     }
 
     /// Whether a chart uses what a chart had none of before (grouping, its statistic, its order,

@@ -187,8 +187,8 @@ pub(super) fn losses(layout: &Layout, maps: &[Map], dpi: f64, info: &PageInfo, o
                 // Its title at the size it is drawn at, its legend's text size (#2581), in the
                 // lines it is wrapped to and draws in its box's height (#3129).
                 ElementKind::Legend { title, subtitle, frame, text_size, color, font, font_name, styles, .. } => {
-                    // A title drawn without ink says nothing, as a text without ink; nor does the
-                    // legend, unless its subtitle is drawn in the legend's own.
+                    // A title without ink loses no line, as a text without ink. The legend is then
+                    // looked at only for a subtitle that has ink, which is the legend's own.
                     let clear = |c: Option<Rgba>| c.is_some_and(|c| c.a() == 0);
                     let titled = !clear(styles.title.color.or(*color));
                     if !titled && (subtitle.is_empty() || clear(*color)) {
