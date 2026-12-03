@@ -289,9 +289,11 @@ pub const TABLE_BY_ADDRESS: &str = "a Parquet file with no geometry column (a ta
 /// file with a geometry column, which is a layer. Fails with [`remote::NEED`] until fetched.
 pub fn read_table_now(file: &Arc<Remote>, name: &str, fields: Option<&[String]>) -> Result<Option<(crate::Dataset, crate::ReadReport)>> {
     let reader = remote_reader(file)?;
+    // A declaration that names no column (or a version not read) says so, as for a layer.
     match declared::Column::find(reader.metadata()) {
         Err(e) if declared::no_geometry(&e) => {}
-        _ => return Ok(None),
+        Err(e) => return Err(e),
+        Ok(_) => return Ok(None),
     }
     let mut table = ParquetTable::by_address(reader, name, file.clone());
     if let Some(names) = fields {

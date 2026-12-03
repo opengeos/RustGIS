@@ -275,4 +275,28 @@ mod tests {
         assert_eq!(error, "t: column 'blob' is of a type RustGIS has no field for (binary)");
         assert!(abc().info().notes.is_empty(), "{:?}", abc().info().notes);
     }
+
+    /// By its web address, a file whose GeoParquet metadata names a geometry column it hasn't is
+    /// no table: its error is given, as when it is opened as a layer.
+    #[test]
+    fn a_broken_declaration_by_address_says_its_error() {
+        use parquet::data_type::Int64Type;
+        use parquet::file::metadata::KeyValue;
+        let schema = parquet::schema::parser::parse_message_type("message m { REQUIRED INT64 n; }").unwrap();
+        let mut w = parquet::file::writer::SerializedFileWriter::new(Vec::new(), Arc::new(schema), Arc::default()).unwrap();
+        let mut rg = w.next_row_group().unwrap();
+        let mut col = rg.next_column().unwrap().unwrap();
+        col.typed::<Int64Type>().write_batch(&[1], None, None).unwrap();
+        col.close().unwrap();
+        rg.close().unwrap();
+        let geo = r#"{"version": "1.1.0", "primary_column": "geom", "columns": {"geom": {"encoding": "WKB"}}}"#;
+        w.append_key_value_metadata(KeyValue::new("geo".to_string(), geo.to_string()));
+        let url = "https://test.example/broken-declaration.parquet";
+        remote::testing::serve(url, w.into_inner().unwrap());
+        let file = remote::file(url);
+        let f = file.clone();
+        let read = remote::drive_blocking(file, Arc::new(move || super::super::read_table_now(&f, "t", None).map(|r| r.is_some())));
+        let error = read.unwrap_err().to_string();
+        assert!(error.contains("no column 'geom'"), "{error}");
+    }
 }
