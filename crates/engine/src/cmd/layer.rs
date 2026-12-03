@@ -21,7 +21,7 @@ pub const MAX_LAYER_NAME: usize = 200;
 pub fn commands() -> Vec<C> {
     vec![
         C::new("layer.addData", "Add Data", "Home › Add", add_data).inputs(add_data_inputs).roles(&[]).effects(crate::policy::Effects::NONE.with(crate::policy::Effect::Files))
-            .params(r#"{"path": string, "name"?: "string; for a PDF opened as its layers, the group's (its layers keep the PDF's names)", "layer"?: "GeoPackage, GDAL, DuckDB or DXF layer, or a PDF's page number (the first when left out or blank)", "pdfLayers"?: "bool: a PDF page with layers (optional content groups) as a group of them, one raster each, true by default; false opens the page as one picture", "paperSpace"?: "bool: a DXF's layout entities too", "blocks"?: "bool: a DXF's block (图块) contents, true by default", "stream"?: "bool: true links the file instead of copying it (read in place, a view at a time; the project keeps its path, not its features), false copies it into the project; left out, decided by its size or feature count", "as"?: "scan" (a TIFF, PNG, JPEG or PDF page, even a photo, a GeoTIFF or a GeoPDF, as a picture with no coordinates), "crs"?: "EPSG:… (or WKT) for Shapefile coordinates (overrides .prj), a CSV, a DXF (which never says), a CityJSON or CityGML model (it replaces the system a model file names; in a zip, it is used for a model naming none RustGIS knows), or a GDAL or DuckDB file that doesn't say (GDAL takes an authority code such as EPSG:2263 or the exact names WGS84, WGS72, NAD27, NAD83, not WKT or a file)", "encoding"?: "dBASE text code page name or number (such as Shift_JIS or 932), overriding .cpg and the DBF language driver, for Shapefiles and .dbf tables, including in ZIP", "x"?: "CSV or workbook x/longitude column (in a zip, for each CSV and workbook member that has it)", "y"?: "CSV or workbook y/latitude column (as x)", "wkt"?: "CSV or workbook WKT geometry column (as x)", "delimiter"?: ","|";"|"\\t"|"|", "fields"?: "[column names]: of a Parquet file with no geometry column (a standalone table), read only these, in this order (the others are never decoded)"}"#),
+            .params(r#"{"path": string, "name"?: "string; for a PDF opened as its layers, the group's (its layers keep the PDF's names)", "layer"?: "GeoPackage, GDAL, DuckDB or DXF layer, or a PDF's page number (the first when left out or blank)", "pdfLayers"?: "bool: a PDF page with layers (optional content groups) as a group of them, one raster each, true by default; false opens the page as one picture", "paperSpace"?: "bool: a DXF's layout entities too", "blocks"?: "bool: a DXF's block (图块) contents, true by default", "stream"?: "bool: true links the file instead of copying it (read in place, a view at a time; the project keeps its path, not its features), false copies it into the project; left out, decided by its size or feature count", "as"?: "scan" (a TIFF, PNG, JPEG or PDF page, even a photo, a GeoTIFF or a GeoPDF, as a picture with no coordinates), "crs"?: "EPSG:… (or WKT) for Shapefile coordinates (overrides .prj), a CSV, a DXF (which never says), a CityJSON or CityGML model (it replaces the system a model file names; in a zip, it is used for a model naming none RustGIS knows), or a GDAL or DuckDB file that doesn't say (GDAL takes an authority code such as EPSG:2263 or the exact names WGS84, WGS72, NAD27, NAD83, not WKT or a file)", "encoding"?: "dBASE text code page name or number (such as Shift_JIS or 932), overriding .cpg and the DBF language driver, for Shapefiles and .dbf tables, including in ZIP", "x"?: "CSV or workbook x/longitude column (in a zip, for each CSV and workbook member that has it)", "y"?: "CSV or workbook y/latitude column (as x)", "wkt"?: "CSV or workbook WKT geometry column (as x)", "delimiter"?: ","|";"|"\\t"|"|", "fields"?: "[column names]: of a Parquet file with no geometry column (a standalone table), read only these, in this order (the others are never decoded)", "qgisStyle"?: "bool: a QGIS style (.qml) of the file's base name beside it (roads.qml beside roads.shp) is applied to the layers it adds, as QGIS applies it, true by default; false leaves it unapplied"}"#),
         C::new("layer.addPhotos", "Add Photos", "Home › Add", add_photos).roles(&[]).effects(crate::policy::Effects::NONE.with(crate::policy::Effect::Files)).params(
             r#"{"paths"?: [JPEG photo files], "folder"?: "a folder of photos (every JPEG in it)", "name"?: "the layer (default Photos; photos join it when it exists)"}"#,
         ),
@@ -2124,10 +2124,52 @@ pub(crate) fn takes_dbf_encoding(name: &str) -> bool {
     ["shp", "dbf", "zip"].iter().any(|format| ext.eq_ignore_ascii_case(format))
 }
 
+/// Adds a file ([`add_data_file`]) and applies the QGIS style beside it, a `.qml` of its base name
+/// (`roads.qml` beside `roads.shp`), to each layer it made, as QGIS applies it when it opens the
+/// file (#882 piece 15); `"qgisStyle": false` leaves it unapplied. Undo removes the layers and
+/// their style together. In the desktop app the style is read on the thread that reads the file.
+fn add_data(s: &mut Session, p: &Value) -> CmdResult {
+    let wanted = b(p, "qgisStyle") != Some(false);
+    #[cfg(not(target_arch = "wasm32"))]
+    let ahead = super::reads::take_beside::<Option<super::qgis::StyleBeside>>(s);
+    #[cfg(target_arch = "wasm32")]
+    let ahead: Option<Option<super::qgis::StyleBeside>> = None;
+    let before: std::collections::HashSet<u32> = s.map().layers.iter().map(|l| l.id).collect();
+    let mut result = add_data_file(s, p)?;
+    if !wanted {
+        return Ok(result);
+    }
+    let added: Vec<u32> = s.map().layers.iter().map(|l| l.id).filter(|id| !before.contains(id)).collect();
+    if added.is_empty() {
+        return Ok(result);
+    }
+    let Some(beside) = ahead.unwrap_or_else(|| ps(p, "path").and_then(super::qgis::read_style_beside)) else { return Ok(result) };
+    let style = super::qgis::apply_style_beside(s, beside, &added);
+    if let Some(answer) = result.as_object_mut() {
+        answer.insert("qgisStyle".into(), style);
+    }
+    Ok(result)
+}
+
+/// Add Data's read ahead (`work`, [`add_data_ahead`]) with the QGIS style beside the file read
+/// after it on the same thread, when there is one and it is wanted ([`add_data`]).
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn with_style_beside_ahead(p: &Value, work: Option<super::reads::ReadWork>) -> Option<super::reads::ReadWork> {
+    let path = ps(p, "path").filter(|_| b(p, "qgisStyle") != Some(false)).map(str::to_string);
+    let Some(path) = path.filter(|path| super::qgis::style_beside(path).is_some()) else { return work };
+    let work = work.unwrap_or_else(|| super::reads::ahead("Add Data", format!("qgisStyle:{path}"), || ()));
+    Some(work.with_beside(move || super::qgis::read_style_beside(&path)))
+}
+
+#[cfg(target_arch = "wasm32")]
+pub(crate) fn with_style_beside_ahead(_: &Value, work: Option<super::reads::ReadWork>) -> Option<super::reads::ReadWork> {
+    work
+}
+
 /// Opens a file through its format's reader. A Shapefile CRS override is applied before any
 /// conversion in both whole-file and streamed paths; the source file is never rewritten.
 /// DBF picks with geometry follow the full Shapefile import path.
-fn add_data(s: &mut Session, p: &Value) -> CmdResult {
+fn add_data_file(s: &mut Session, p: &Value) -> CmdResult {
     let path = s_req(p, "path")?;
     let encoding = dbf_encoding(p)?;
     if !takes_dbf_encoding(path) {
@@ -2150,7 +2192,7 @@ fn add_data(s: &mut Session, p: &Value) -> CmdResult {
         {
             let mut q = p.clone();
             q["path"] = json!(shp.display().to_string());
-            return add_data(s, &q);
+            return add_data_file(s, &q);
         }
     }
     let path = &*gdb_path(path);

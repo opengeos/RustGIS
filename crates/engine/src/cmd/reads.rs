@@ -69,6 +69,39 @@ impl ReadWork {
         self.key = key;
         self
     }
+
+    /// Makes a second read on the same thread after this one (Add Data's style beside its file),
+    /// for the command to take with [`take_beside`]; its own read is taken as before.
+    pub(crate) fn with_beside<B: Send + 'static>(self, beside: impl FnOnce() -> B + Send + 'static) -> Self {
+        let ReadWork { name, key, work } = self;
+        let work = Box::new(move || Box::new(Beside { inner: work(), beside: Box::new(beside()) }) as Box<dyn Any + Send>);
+        ReadWork { name, key, work }
+    }
+}
+
+/// A read made beside a command's own ([`ReadWork::with_beside`]).
+#[cfg(not(target_arch = "wasm32"))]
+struct Beside {
+    inner: Box<dyn Any + Send>,
+    beside: Box<dyn Any + Send>,
+}
+
+/// Takes the read made beside the command's own ([`ReadWork::with_beside`]), when it is a `B`,
+/// leaving the command's own read placed for it to take by its key.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn take_beside<B: 'static>(s: &mut Session) -> Option<B> {
+    let Ready { key, value } = s.read_ahead.take()?;
+    match value.downcast::<Beside>() {
+        Ok(both) => {
+            let Beside { inner, beside } = *both;
+            s.read_ahead = Some(Ready { key, value: inner });
+            beside.downcast::<B>().ok().map(|b| *b)
+        }
+        Err(value) => {
+            s.read_ahead = Some(Ready { key, value });
+            None
+        }
+    }
 }
 
 /// A read started for a command, to run on a thread of its own.
@@ -381,7 +414,7 @@ pub(crate) fn prepare(s: &mut Session, op: Authorized<CommandOp>, owner: Continu
             let work = None;
             (work, None)
         }
-        "layer.addData" => (super::layer::add_data_ahead(params), None),
+        "layer.addData" => (super::layer::with_style_beside_ahead(params, super::layer::add_data_ahead(params)), None),
         "layer.addDataBytes" => (super::raster::add_bytes_ahead(params), None),
         "layer.loadAll" => {
             let layer = s.map().layer(s.layer_id(params)?).ok_or("no such layer")?;
