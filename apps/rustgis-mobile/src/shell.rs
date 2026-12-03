@@ -882,7 +882,8 @@ pub fn front_end(root: Option<&Path>, secrets: Option<Arc<dyn SecretStore>>) -> 
     }
     // Installed plugins, before the first session lists commands and tools, as on the desktop:
     // without this a plugin installed in the Plugin Manager is gone at the next start (#3576).
-    let plugin_errors = rustgis_engine::cmd::plugins::load_installed();
+    // Not where plugins can't be installed (iOS, `INSTALLS`): no plugin code runs there.
+    let plugin_errors = if rustgis_engine::plugins::INSTALLS { rustgis_engine::cmd::plugins::load_installed() } else { Vec::new() };
     let mut app = RustGisApp::with_sample().with_services(services(root.is_some(), secrets));
     for e in plugin_errors {
         log::warn!("{e}");
@@ -1244,10 +1245,7 @@ mod tests {
     #[test]
     fn installed_plugins_load_at_start() {
         let dir = std::env::temp_dir().join(format!("rustgis-mobile-test-plugins-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        std::fs::write(dir.join("mob-restart.rgplugin"), rustgis_plugins::testing::package("mob-restart", &[])).unwrap();
-        std::fs::write(dir.join("mob-broken.rgplugin"), b"not a package").unwrap();
-        /// Puts the plugins folder and the loaded plugin back, also when an assert fails.
+        /// Puts the plugins folder and the loaded plugin back, also when a write or an assert fails.
         struct Restore(PathBuf);
         impl Drop for Restore {
             fn drop(&mut self) {
@@ -1257,12 +1255,18 @@ mod tests {
             }
         }
         let _restore = Restore(dir.clone());
-        rustgis_plugins::store::set_dir(Some(dir));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("mob-restart.rgplugin"), rustgis_plugins::testing::package("mob-restart", &[])).unwrap();
+        std::fs::write(dir.join("mob-broken.rgplugin"), b"not a package").unwrap();
+        rustgis_plugins::store::set_dir(Some(dir.clone()));
         rustgis_plugins::unload("mob-restart");
         let app = front_end(None, None);
         assert!(rustgis_plugins::get("mob-restart").is_some_and(|p| p.enabled), "the installed plugin is loaded");
-        let said: Vec<_> = app.session.notices_since(0).iter().map(|n| n.text.clone()).filter(|t| t.contains("mob-broken")).collect();
+        // A load error names its package's path: the broken package is the only one said.
+        let folder = dir.display().to_string();
+        let said: Vec<_> = app.session.notices_since(0).iter().map(|n| n.text.clone()).filter(|t| t.contains(&folder)).collect();
         assert_eq!(said.len(), 1, "{said:?}");
+        assert!(said[0].contains("mob-broken"), "{said:?}");
     }
 
     #[test]
