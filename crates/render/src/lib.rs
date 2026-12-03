@@ -2830,6 +2830,8 @@ struct Gathered {
     /// Where each layer's `obstacles` are in the view, as its bands add to them (a tilted view's
     /// bands overlap, and share what the frame may hold).
     merges: std::collections::HashMap<u32, ObstacleMerge>,
+    /// The samples a tilted view's bands walked of their lines so far (`MAX_LINE_SAMPLES`).
+    line_samples: usize,
 }
 
 impl From<Vec<Candidate>> for Gathered {
@@ -3744,7 +3746,7 @@ fn gpu_turned(
 /// text and where they land, to a few points. Extruded
 /// features' labels go up onto their roofs, and on terrain every label onto the ground's relief.
 fn place_tilted_labels(map: &Map, view: &View, gathered: impl Into<Gathered>, ground: Option<&terrain::Ground>) -> Placement {
-    let Gathered { mut candidates, mut obstacles, raised, merges: _ } = gathered.into();
+    let Gathered { mut candidates, mut obstacles, raised, merges: _, line_samples: _ } = gathered.into();
     let mut seen = std::collections::HashSet::new();
     let mut seen_tile = std::collections::HashSet::new();
     let mut seen_repeat = std::collections::HashSet::new();
@@ -5349,8 +5351,12 @@ fn render_frame(
     let mut label_obstacles: Vec<Obstacle> = Vec::new();
     // How many obstacles a frame may hold, asked of the system once a frame, when a layer needs it.
     let mut obstacle_room: Option<usize> = None;
-    // The samples this frame walked of its obstacle layers' lines (`max_line_samples`).
-    let mut line_samples = 0usize;
+    // The samples this frame walked of its obstacle layers' lines (`max_line_samples`), with the
+    // bands before it in a tilted view.
+    let mut line_samples = match &labels_to {
+        Labels::Tilted(_, out) => out.line_samples,
+        _ => 0,
+    };
     // What the bands before this one in a tilted view left in its list: this band's room is the rest.
     let obstacles_before = match &labels_to {
         Labels::Tilted(_, out) => out.obstacles.len(),
@@ -6439,6 +6445,11 @@ fn render_frame(
                         let px_per_point = ctx.view.pixels_per_point;
                         let (mut kept_all, mut shows) = (true, false);
                         let mut take = |x: f32, y: f32, r: f32| {
+                            // A line refused once takes no more: a later stroke's merging into what
+                            // is kept wouldn't make it whole.
+                            if !kept_all {
+                                return false;
+                            }
                             // Every sample walked counts, shown or not.
                             line_samples += 1;
                             if line_samples > max_line_samples() {
@@ -7801,6 +7812,7 @@ fn render_frame(
         label_obstacles.retain(|o| !unseen.contains(&o.owner.0));
     }
     if let Labels::Tilted(to, out) = &mut labels_to {
+        out.line_samples = line_samples;
         // At their places in the tilted view; those behind the camera, under the sky or too far
         // to read are left out.
         let (from, to) = (*view, **to);

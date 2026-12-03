@@ -1597,3 +1597,52 @@ fn marks_off_the_picture_leave_room_for_those_in_it() {
     let got = line_markers::mark_places(&runs, &marks.markers.unwrap(), 1.0, 0.0, 1.0, (800.0, 600.0));
     assert_eq!(got, [(100.0, 100.0)]);
 }
+
+/// A tilted view's bands share what a frame may walk of its lines, as they share its limit.
+#[test]
+fn a_tilted_views_bands_share_the_walk_of_their_lines() {
+    let (mut m, _) = town();
+    let v = view();
+    let id = road(&mut m, at(&v, (100.0, 100.0)), at(&v, (700.0, 100.0)), 5);
+    m.layer_mut(id).unwrap().labels.enabled = false;
+    // Enough for one band's samples of the road, not for two.
+    LINE_SAMPLES.with(|l| l.set(Some(300)));
+    approximations::take();
+    let shown = tilted();
+    let mut out = Gathered::default();
+    for _ in 0..2 {
+        render_frame(&mut m, &v, false, Backend::Cpu, Labels::Tilted(&shown, &mut out), false, &mut None, &Env::default()).unwrap();
+    }
+    let said = approximations::take();
+    LINE_SAMPLES.with(|l| l.set(None));
+    assert!(said.iter().any(|t| t.starts_with("roads: ")), "{said:?}");
+}
+
+/// A mark refused is left out for its whole line, though a later mark of it merges into one kept.
+#[test]
+fn a_refused_mark_stays_said_when_a_later_one_merges() {
+    let (mut m, _) = town();
+    let v = view();
+    let mark = |at: &str| {
+        serde_json::from_value::<rustgis_map::LineStroke>(
+            serde_json::json!({"color": [0, 0, 0, 255], "markers": {"size": 4.0, "at": [at]}}),
+        )
+        .unwrap()
+    };
+    let mut d = Dataset::new("roads", GeometryType::Polyline, vec![Field::new("name", FieldType::Text)]);
+    for (a, b) in [(100.0, 300.0), (100.0, 500.0)] {
+        d.push(Some(Geometry::Line(vec![vec![at(&v, (a, 100.0)), at(&v, (b, 100.0))]])), vec![Value::Null]);
+    }
+    let id = m.add_dataset(d);
+    let l = m.layer_mut(id).unwrap();
+    l.labels.enabled = false;
+    l.labels.obstacle_weight = 5;
+    // The last marks first: the second line's is new and refused, its first mark merges.
+    l.line_strokes = vec![mark("last"), mark("first")];
+    OBSTACLE_LIMIT.with(|l| l.set(Some(2)));
+    approximations::take();
+    render(&mut m, &v).unwrap();
+    let said = approximations::take();
+    OBSTACLE_LIMIT.with(|l| l.set(None));
+    assert!(said.iter().any(|t| t.starts_with("roads: 1 points or lines")), "{said:?}");
+}
