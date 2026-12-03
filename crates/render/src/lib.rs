@@ -6515,7 +6515,13 @@ fn render_frame(
                                     {
                                         // A small one is one obstacle over all of it: a dense layer of
                                         // them would otherwise be a sample in nearly every point.
-                                        take(x as f32, y as f32, size as f32 / 2.0 + reach * size_factor);
+                                        // Half the side of the screen's box round its own box, turned with the view.
+                                        let (sin, cos) = ctx.view.camera.bearing.to_radians().sin_cos();
+                                        let half = extents.get(row).map_or(0.0, |e| {
+                                            let (w, h) = (e.width() / ctx.view.camera.res, e.height() / ctx.view.camera.res);
+                                            (w * cos.abs() + h * sin.abs()).max(w * sin.abs() + h * cos.abs()) / 2.0
+                                        });
+                                        take(x as f32, y as f32, half as f32 + reach * size_factor);
                                     } else {
                                         // Along its rings as the drawing paths them: cut to the picture,
                                         // and on a globe to what faces the viewer. (One polygon's path

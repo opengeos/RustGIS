@@ -1992,3 +1992,17 @@ fn an_outline_keeps_off_at_two_pixels_a_point() {
     let r = render(&mut m, &v).unwrap();
     assert!(label_of(&r).is_none(), "{:?}", label_of(&r));
 }
+
+/// In a turned view a small polygon's one obstacle still reaches its corners as they show.
+#[test]
+fn a_small_polygons_obstacle_covers_it_turned() {
+    let north = view();
+    let mut m = Map::new("Map");
+    parcels(&mut m, &north, &[square((400.0, 300.0), 3.5)], 5);
+    let mut v = north;
+    v.camera.bearing = 45.0;
+    let g = gathered(&mut m, &v, v);
+    let kept = held(&g);
+    // A corner of the 7 point square, on the diagonal now upright, and half the 4 point outline.
+    assert!(kept.len() == 1 && kept[0].r >= 3.5 * std::f32::consts::SQRT_2 + 2.0 - 0.01, "{kept:?}");
+}
