@@ -88,6 +88,7 @@ pub const CAPABILITIES: &[&str] = &[
     "terrain-block-walls-top",
     "shaded-relief-effects",
     "normalized-legend-urls",
+    "tile-style-file",
     "field-origin",
     "slope-percent",
     "shaded-relief-light",
@@ -134,6 +135,7 @@ pub const CAPABILITIES: &[&str] = &[
     "layout-legend-counts",
     "layout-legend-subtitle",
     "layout-legend-patch-size",
+    "layout-legend-font",
     "layout-legend-nested-sizes",
     "layout-extent-indicators",
     "layout-extent-numbers",
@@ -1769,7 +1771,7 @@ impl Project {
             // The time slider's window and dated tile addresses, before the addresses are checked.
             m.apply_time();
             for t in &mut m.tiles {
-                if let Some(f) = t.archive_file().filter(|f| rustgis_map::paths::is_project_relative(f)) {
+                if let Some(f) = t.local_file().filter(|f| rustgis_map::paths::is_project_relative(f)) {
                     t.error = Some(rustgis_map::paths::unknown_folder(f));
                 }
             }

@@ -189,6 +189,8 @@ mod layout_legend_subtitle;
 #[path = "tests/layout_import_reads.rs"]
 mod layout_import_reads;
 
+#[path = "tests/layout_legend_font.rs"]
+mod layout_legend_font;
 #[path = "tests/layout_legend_patch.rs"]
 mod layout_legend_patch;
 
@@ -14462,6 +14464,7 @@ fn a_manual_legend_that_overflows_still_warns_and_a_fitted_one_does_not() {
         show_counts: false,
         sizes: Default::default(),
         patch: (16.0, 9.0),
+        font: Default::default(),
     };
     // A box as wide as its rows at 9 points, and half-way between their heights at 9 and at 4.
     let (big, small) = (legend_sizes(&mut s, frame, &at(9.0))[0], legend_sizes(&mut s, frame, &at(4.0))[0]);
@@ -14519,6 +14522,7 @@ fn a_fit_that_cannot_make_a_legend_fit_says_so() {
         show_counts: false,
         sizes: Default::default(),
         patch: (16.0, 9.0),
+        font: Default::default(),
     };
     let (big, small) = (legend_sizes(&mut s, frame, &at(9.0)), legend_sizes(&mut s, frame, &at(4.0)));
     // A box less than half as tall as its rows in six columns at 4 points: no fit makes them fit.
@@ -14603,6 +14607,7 @@ fn a_report_says_the_fitted_legends_on_its_layouts_that_no_longer_fit() {
         show_counts: false,
         sizes: Default::default(),
         patch: (16.0, 9.0),
+        font: Default::default(),
     };
     let point = r#"{"type":"FeatureCollection","features":[{"type":"Feature","properties":{},"geometry":{"type":"Point","coordinates":[2.35,48.85]}}]}"#;
     let added = json!({"fileName": "extra.geojson", "text": point, "name": "Extra"});
@@ -14673,6 +14678,7 @@ fn a_fitted_legend_that_no_longer_fits_says_so_at_export() {
         show_counts: false,
         sizes: Default::default(),
         patch: (16.0, 9.0),
+        font: Default::default(),
     };
     let point = r#"{"type":"FeatureCollection","features":[{"type":"Feature","properties":{},"geometry":{"type":"Point","coordinates":[2.35,48.85]}}]}"#;
     let added = json!({"fileName": "extra.geojson", "text": point, "name": "Extra"});
@@ -47536,6 +47542,114 @@ fn a_copied_group_pastes_with_its_subgroups() {
     assert_eq!(m.group_layers(target).len(), 4);
 }
 
+/// Pasting a group (or adding a group's layer file) keeps the drawing order when a subgroup sits
+/// between the parent's own layers (#3353): adding the parent first gathered its layers before the
+/// subgroup existed, dropping the subgroup's layers below the parent's later ones.
+#[test]
+fn a_pasted_group_keeps_its_layers_in_drawing_order_around_a_subgroup() {
+    let mut s = world();
+    // The sample has four layers: a fifth, a copy of one, for the deeper arrangement.
+    let mut extra = s.map().layers[0].clone();
+    extra.name = "Extra".into();
+    extra.dataset.name = "Extra".into();
+    s.map_mut().add_layer(extra);
+    let n: Vec<String> = s.map().layers.iter().map(|l| l.name.clone()).take(5).collect();
+    assert_eq!(n.len(), 5);
+    let names = |m: &rustgis_map::Map| m.layers.iter().map(|l| l.name.clone()).collect::<Vec<_>>();
+    let members = |m: &rustgis_map::Map, g: &str| -> Vec<String> {
+        let id = m.groups.iter().find(|x| x.name == g).map(|x| x.id).unwrap();
+        m.group_layers(id).iter().filter_map(|l| m.layer(*l)).map(|l| l.name.clone()).collect()
+    };
+    let nested = |s: &mut Session| {
+        s.run("group.add", &json!({"name": "P", "layers": [&n[0], &n[1], &n[2], &n[3], &n[4]]})).unwrap();
+        s.run("group.add", &json!({"name": "Q", "parent": "P", "layers": [&n[1], &n[2], &n[3]]})).unwrap();
+        s.run("group.add", &json!({"name": "R", "parent": "Q", "layers": [&n[2]]})).unwrap();
+    };
+    // The issue's arrangement: P holds A, Q (with B) and C.
+    s.run("group.add", &json!({"name": "P", "layers": [&n[0], &n[1], &n[2]]})).unwrap();
+    s.run("group.add", &json!({"name": "Q", "parent": "P", "layers": [&n[1]]})).unwrap();
+    s.run("layer.copy", &json!({"group": "P"})).unwrap();
+    s.run("map.new", &json!({"name": "Second"})).unwrap();
+    let r = s.run("layer.paste", &Value::Null).unwrap();
+    assert_eq!(names(s.map()), n[..3], "pasted in the copied order");
+    assert_eq!(r["layers"].as_array().map(Vec::len), Some(3));
+    let m = s.map();
+    assert_eq!((m.groups.len(), members(m, "P")), (2, n[..3].to_vec()));
+    assert_eq!(members(m, "Q"), [n[1].clone()]);
+    // One undo step takes the paste back.
+    s.run("edit.undo", &Value::Null).unwrap();
+    assert!(s.map().layers.is_empty());
+    // A deeper arrangement: a subgroup inside the subgroup, between two layers of each level.
+    let mut s = world();
+    let mut extra = s.map().layers[0].clone();
+    extra.name = "Extra".into();
+    extra.dataset.name = "Extra".into();
+    s.map_mut().add_layer(extra);
+    nested(&mut s);
+    assert_eq!(names(s.map())[..5], n[..]);
+    s.run("layer.copy", &json!({"group": "P"})).unwrap();
+    s.run("map.new", &json!({"name": "Second"})).unwrap();
+    s.run("layer.paste", &Value::Null).unwrap();
+    let m = s.map();
+    assert_eq!(names(m), n[..]);
+    assert_eq!(members(m, "P"), n[..]);
+    assert_eq!(members(m, "Q"), n[1..4]);
+    assert_eq!(members(m, "R"), [n[2].clone()]);
+    // A group file added back, which places the same way.
+    let path = std::env::temp_dir().join(format!("rustgis-3353-{}.rgislyr", std::process::id()));
+    let at = path.to_string_lossy().to_string();
+    s.run("map.activate", &json!({"name": s.project.maps[0].name.clone()})).unwrap();
+    s.run("layer.save", &json!({"group": "P", "path": at})).unwrap();
+    s.run("map.new", &json!({"name": "Third"})).unwrap();
+    s.run("layer.addLayerFile", &json!({"path": at})).unwrap();
+    let _ = std::fs::remove_file(&path);
+    let m = s.map();
+    assert_eq!(names(m), n[..]);
+    assert_eq!((members(m, "Q"), members(m, "R")), (n[1..4].to_vec(), vec![n[2].clone()]));
+}
+
+/// A layer pasted into a group that has layers of its own goes in at the group's top, above them;
+/// a clipboard that holds a group's layers apart (only a hand-built one can) is gathered (#3353).
+#[test]
+fn a_paste_gathers_a_group_a_foreign_layer_splits_and_goes_in_at_the_top_of_a_group() {
+    let mut s = world();
+    let m = s.map();
+    let (a, x, b) = (m.layers[0].name.clone(), m.layers[1].name.clone(), m.layers[2].name.clone());
+    let names =
+        |m: &rustgis_map::Map, ids: &[u32]| m.layers.iter().filter(|l| ids.contains(&l.id)).map(|l| l.name.clone()).collect::<Vec<_>>();
+    // Into a group with layers of its own: above them, in the order copied.
+    s.run("group.add", &json!({"name": "G", "layers": [&b]})).unwrap();
+    s.run("layer.copy", &json!({"layer": [&a, &x]})).unwrap();
+    s.run("layer.paste", &json!({"group": "G"})).unwrap();
+    let m = s.map();
+    let g = m.groups.iter().find(|g| g.name == "G").map(|g| g.id).unwrap();
+    let inside = names(m, &m.group_layers(g));
+    assert_eq!(inside, [format!("{a} copy"), format!("{x} copy"), b.clone()]);
+    // A clipboard with a group's layers apart: P holds the first and last, the middle one is its own.
+    let mut s = world();
+    s.run("group.add", &json!({"name": "P", "layers": [&a, &b]})).unwrap();
+    s.run("layer.copy", &json!({"group": "P", "layer": [&x]})).unwrap();
+    if let Some(clip) = s.layer_clipboard.as_mut() {
+        let at = |clip: &crate::cmd::layer_copy::LayerClip, n: &str| clip.layers.iter().position(|l| l.name == n).unwrap();
+        let (mid, last) = (at(clip, &x), at(clip, &b));
+        clip.layers.swap(mid, last);
+        let order: Vec<&str> = clip.layers.iter().map(|l| l.name.as_str()).collect();
+        assert_eq!(order, [a.as_str(), x.as_str(), b.as_str()]);
+    }
+    s.run("map.new", &json!({"name": "Second"})).unwrap();
+    s.run("layer.paste", &Value::Null).unwrap();
+    let m = s.map();
+    let p = m.groups.iter().find(|g| g.name == "P").map(|g| g.id).unwrap();
+    let spots: Vec<usize> = m.layers.iter().enumerate().filter(|(_, l)| m.group_layers(p).contains(&l.id)).map(|(i, _)| i).collect();
+    assert_eq!(spots.len(), 2);
+    assert_eq!(
+        spots.last().copied(),
+        spots.first().map(|i| i + 1),
+        "P's layers stay together: {:?}",
+        m.layers.iter().map(|l| &l.name).collect::<Vec<_>>()
+    );
+}
+
 /// Large elevation models come as tiles in a projected coordinate system (#155): mosaic them on
 /// their own grid, clip by a polygon layer, share one stretch, and say when a raster is an overview.
 #[test]
@@ -67602,6 +67716,22 @@ fn a_parquet_table_reads_only_the_fields_named() {
     let e = s.run("layer.addDownload", &json!({"id": 8, "url": "https://example.com/t.csv", "fields": ["a"]})).unwrap_err();
     assert!(e.contains("\"fields\" reads chosen columns of a Parquet file with no geometry column only"), "{e}");
     std::fs::remove_dir_all(&dir).ok();
+}
+
+/// A malformed `"fields"` is refused by `layer.addUrl` before the address is left to the app, so
+/// no request is claimed for a read that would be refused (#3539).
+#[test]
+#[cfg(not(target_arch = "wasm32"))]
+fn malformed_fields_are_refused_before_an_address_is_left_to_the_app() {
+    let mut s = Session::new(Project::default());
+    s.leave_downloads = true;
+    for bad in [json!("a"), json!(false), json!([1])] {
+        let e = s.run("layer.addUrl", &json!({"url": "https://example.com/t.parquet", "fields": bad})).unwrap_err();
+        assert_eq!(e, "https://example.com/t.parquet: \"fields\" is a list of column names", "{bad}");
+    }
+    assert!(s.take_url_requests().is_empty());
+    s.run("layer.addUrl", &json!({"url": "https://example.com/t.parquet", "fields": ["a"]})).unwrap();
+    assert_eq!(s.take_url_requests().len(), 1);
 }
 
 /// `"fields"` is refused by an address that isn't a Parquet file (a cloud-optimised GeoTIFF, read
