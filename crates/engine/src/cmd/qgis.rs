@@ -2763,6 +2763,7 @@ fn ahead_key(id: u32) -> String {
     format!("style.importQgis:{id}")
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 /// A QGIS style file found beside a data file and read (`roads.qml` beside `roads.shp`), which Add
 /// Data applies to the layers it adds from that file, as QGIS applies it when it opens the file
 /// (#882 piece 15). Its notes name the file's base name until they are given each layer's.
@@ -2772,6 +2773,7 @@ pub(crate) struct StyleBeside {
     read: StyleRead,
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 /// The `.qml` of `path`'s base name beside it (`landuse.tif` → `landuse.qml`), when there is one,
 /// as QGIS looks for it. Not for a folder (a File Geodatabase) or an archive of files (a ZIP or
 /// KMZ, whose members QGIS would look for inside it), nor for files that are styles or projects
@@ -2786,6 +2788,7 @@ pub(crate) fn style_beside(path: &str) -> Option<std::path::PathBuf> {
     (std::fs::metadata(path).is_ok_and(|m| m.is_file()) && std::fs::metadata(&qml).is_ok_and(|m| m.is_file())).then_some(qml)
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 /// Reads the style beside `path` ([`style_beside`]), when there is one.
 pub(crate) fn read_style_beside(path: &str) -> Option<StyleBeside> {
     let qml = style_beside(path)?;
@@ -2795,6 +2798,7 @@ pub(crate) fn read_style_beside(path: &str) -> Option<StyleBeside> {
     Some(StyleBeside { file, stem, read })
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 /// Applies a style read beside a file ([`read_style_beside`]) to each of `layers`, the layers Add
 /// Data made from that file, as Import QGIS Style applies it to one, and says so; one that can't
 /// be read is said instead, leaving the layers as they were added. Gives what goes in Add Data's

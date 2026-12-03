@@ -2127,28 +2127,31 @@ pub(crate) fn takes_dbf_encoding(name: &str) -> bool {
 /// Adds a file ([`add_data_file`]) and applies the QGIS style beside it, a `.qml` of its base name
 /// (`roads.qml` beside `roads.shp`), to each layer it made, as QGIS applies it when it opens the
 /// file (#882 piece 15); `"qgisStyle": false` leaves it unapplied. Undo removes the layers and
-/// their style together. In the desktop app the style is read on the thread that reads the file.
+/// their style together. In the desktop app the style is read on a read thread, after the file's
+/// own read where it has one ([`with_style_beside_ahead`]); in the browser a picked file has no
+/// folder to look in, so nothing is applied there.
 fn add_data(s: &mut Session, p: &Value) -> CmdResult {
-    let wanted = b(p, "qgisStyle") != Some(false);
-    #[cfg(not(target_arch = "wasm32"))]
-    let ahead = super::reads::take_beside::<Option<super::qgis::StyleBeside>>(s);
     #[cfg(target_arch = "wasm32")]
-    let ahead: Option<Option<super::qgis::StyleBeside>> = None;
-    if !wanted {
-        return add_data_file(s, p);
+    return add_data_file(s, p);
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        if b(p, "qgisStyle") == Some(false) {
+            return add_data_file(s, p);
+        }
+        let ahead = super::reads::take_beside::<Option<super::qgis::StyleBeside>>(s);
+        let before: std::collections::HashSet<u32> = s.map().layers.iter().map(|l| l.id).collect();
+        let mut result = add_data_file(s, p)?;
+        let added: Vec<u32> = s.map().layers.iter().map(|l| l.id).filter(|id| !before.contains(id)).collect();
+        if added.is_empty() {
+            return Ok(result);
+        }
+        let Some(beside) = ahead.unwrap_or_else(|| ps(p, "path").and_then(super::qgis::read_style_beside)) else { return Ok(result) };
+        let style = super::qgis::apply_style_beside(s, beside, &added);
+        if let Some(answer) = result.as_object_mut() {
+            answer.insert("qgisStyle".into(), style);
+        }
+        Ok(result)
     }
-    let before: std::collections::HashSet<u32> = s.map().layers.iter().map(|l| l.id).collect();
-    let mut result = add_data_file(s, p)?;
-    let added: Vec<u32> = s.map().layers.iter().map(|l| l.id).filter(|id| !before.contains(id)).collect();
-    if added.is_empty() {
-        return Ok(result);
-    }
-    let Some(beside) = ahead.unwrap_or_else(|| ps(p, "path").and_then(super::qgis::read_style_beside)) else { return Ok(result) };
-    let style = super::qgis::apply_style_beside(s, beside, &added);
-    if let Some(answer) = result.as_object_mut() {
-        answer.insert("qgisStyle".into(), style);
-    }
-    Ok(result)
 }
 
 /// Add Data's read ahead (`work`, [`add_data_ahead`]) with the QGIS style beside the file read
