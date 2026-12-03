@@ -3751,9 +3751,6 @@ impl Session {
         self.notice_redacted(text, if error { Severity::Error } else { Severity::Info });
     }
 
-    /// Counts a notice that remains true after rollback. Only static templates with `{n}` enter
-    /// this channel. Counts saturate and repeated templates with the same code aggregate once
-    /// per outer command. Unclassified advisories, such as withheld logins, have no code.
     /// Says, once, the legends a read of the project or of a layout file left levels of unset.
     pub(crate) fn say_styles_unread(&mut self, legends: usize) {
         let count = u32::try_from(legends).unwrap_or(u32::MAX);
@@ -3766,6 +3763,9 @@ impl Session {
         self.say_styles_unread(legends);
     }
 
+    /// Counts a notice that remains true after rollback. Only static templates with `{n}` enter
+    /// this channel. Counts saturate and repeated templates with the same code aggregate once
+    /// per outer command. Unclassified advisories, such as withheld logins, have no code.
     pub(crate) fn notify_counted(&mut self, code: Option<rustgis_data::loss::LossCode>, template: &'static str, count: u32) {
         if count == 0 {
             return;
