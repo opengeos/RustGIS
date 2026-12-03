@@ -9949,22 +9949,31 @@ fn complete_passes(map: &mut Map, view: &View, record: bool, failed_source: &mut
 pub fn render_drawing(map: &mut Map, view: &View) -> Result<vector::Drawing, String> {
     let revisions = archive_revisions([&*map]);
     let mut failed_source = None;
-    let result = render_drawing_inner(map, view, &mut failed_source);
-    revisions.finish(map, failed_source, result, "could not draw the map")
+    match render_drawing_inner(map, view, &mut failed_source) {
+        Ok(drawing) => revisions.finish(map, failed_source, Some(drawing), "could not draw the map"),
+        Err(why) => revisions.finish(map, failed_source, None, &why),
+    }
 }
 
 /// Completes the recording, retaining a fatal source's identity through the pixel fallback.
-fn render_drawing_inner(map: &mut Map, view: &View, failed_source: &mut Option<u64>) -> Option<vector::Drawing> {
-    let r = render_complete_recorded(map, view, failed_source)?;
-    rustgis_data::progress::check().ok()?;
+fn render_drawing_inner(map: &mut Map, view: &View, failed_source: &mut Option<u64>) -> Result<vector::Drawing, String> {
+    let r = render_complete_recorded(map, view, failed_source).ok_or_else(|| "could not draw the map".to_string())?;
+    rustgis_data::progress::check().map_err(|e| e.to_string())?;
     if cancel::requested() {
-        return None;
+        return Err(rustgis_data::DataError::Cancelled.to_string());
+    }
+    if let Some((_, why)) = r.partial.first() {
+        return Err(format!("{why}, so the drawing isn't written"));
+    }
+    if let Some(l) = r.pending_in_place.first().and_then(|id| map.layers.iter().find(|l| l.id == *id)) {
+        return Err(format!("{}: its tiles are still on their way: export again once the map has drawn it", l.name));
     }
     let mut pm = match r.recorded {
         Some(c) => c,
         None => {
             // Not recorded: its pixels, placed on a recording.
-            let mut c = Canvas::recording(r.pixmap.width(), r.pixmap.height())?;
+            let mut c =
+                Canvas::recording(r.pixmap.width(), r.pixmap.height()).ok_or_else(|| "could not allocate the drawing".to_string())?;
             c.draw_pixmap(0, 0, r.pixmap.as_ref(), &PixmapPaint::default(), Transform::identity(), None);
             c
         }
@@ -9972,7 +9981,7 @@ fn render_drawing_inner(map: &mut Map, view: &View, failed_source: &mut Option<u
     draw_labels(&mut pm, (&r.unplaced, &r.labels, &r.label_layers), view.pixels_per_point as f32);
     text::scale_bar(&mut pm, view, map.ground_res_at(&view.camera));
     draw_export_attribution(&mut pm, &r.attribution, view.pixels_per_point as f32);
-    pm.into_drawing()
+    pm.into_drawing().ok_or_else(|| "could not complete the drawing".to_string())
 }
 
 /// A map layer's name as a recording's layer is named (#1815): a layer with none is named after
@@ -10269,6 +10278,54 @@ mod tests {
         let _installed = rustgis_data::progress::install(Some(probe.clone()));
         assert!(render_drawing(&mut map, &view).is_err());
         assert_eq!(probe.0.load(Ordering::Relaxed), 128);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn output_bands_failed_raster_returns_no_vector_drawing() {
+        use rustgis_data::raster::cog::{self, Example};
+        use std::sync::{
+            Arc,
+            atomic::{AtomicU64, Ordering},
+        };
+        struct RemoveAfterBand {
+            path: std::path::PathBuf,
+            rows: AtomicU64,
+        }
+        impl rustgis_data::progress::Probe for RemoveAfterBand {
+            fn cancelled(&self) -> bool {
+                false
+            }
+            fn begin(&self, _: u64) {}
+            fn advance(&self, n: u64) {
+                if self.rows.fetch_add(n, Ordering::Relaxed) == 0 {
+                    std::fs::remove_file(&self.path).unwrap();
+                    rustgis_tiles::cog::forget_local_file(self.path.to_str().unwrap());
+                }
+            }
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("fails-after-band.tif");
+        std::fs::write(&path, cog::example_with(&Example { size: 4096, tile: 128, ..Example::default() })).unwrap();
+        let r = rustgis_tiles::cog::raster::overview_blocking(path.to_str().unwrap()).unwrap();
+        let mut layer = rustgis_map::RasterLayer::from_path(r, path.to_str().unwrap());
+        layer.in_place = true;
+        let mut map = Map::new("Map");
+        map.basemap = rustgis_map::Basemap::Blank;
+        map.add_raster("raster", layer);
+        let view = View {
+            width: 317.0,
+            height: 389.0,
+            pixels_per_point: 1.0,
+            camera: Camera::new(rustgis_geom::lonlat_to_merc(Coord::new(10.47, 45.4)), 60.0),
+            sky: false,
+        };
+        assert!(render_drawing(&mut map, &view).is_ok());
+        let probe = Arc::new(RemoveAfterBand { path, rows: AtomicU64::new(0) });
+        let _installed = rustgis_data::progress::install(Some(probe.clone()));
+        let why = render_drawing(&mut map, &view).err().expect("an incomplete raster must fail the drawing");
+        assert!(why.starts_with("raster: "), "{why}");
+        assert_eq!(probe.rows.load(Ordering::Relaxed), 128);
     }
 
     /// Labels of two map layers that overlap (a class that shows all, a pinned label) are

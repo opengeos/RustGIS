@@ -297,6 +297,10 @@ fn export_bands(
             samples.borrow_mut().histogram();
         }
     }
+    rustgis_data::progress::check().map_err(|e| e.to_string())?;
+    if crate::cancel::requested() {
+        return Err(rustgis_data::DataError::Cancelled.to_string());
+    }
     Ok(false)
 }
 
@@ -445,6 +449,7 @@ fn draw_in_place_region(
     // image's.
     let least = match style.renderer {
         RasterRenderer::ShadedRelief { flats: Some(f), .. } if f.amount > 0.0 => f.size.min(Flats::MAX_SIZE) + 1,
+        RasterRenderer::ShadedRelief { .. } if generalisation(&style.renderer).is_none() => 2,
         _ => 1,
     };
     let pad = |l: &rustgis_data::raster::cog::Level| {
@@ -2082,6 +2087,71 @@ mod tests {
         assert!(pending);
         assert!(probe.0.load(Ordering::Relaxed));
         assert!(image.pixels().iter().skip(256 * 300).any(|p| p.alpha() > 0));
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn output_bands_check_cancellation_after_the_final_band() {
+        use std::sync::{
+            Arc,
+            atomic::{AtomicBool, Ordering},
+        };
+        struct LastBand(AtomicBool);
+        impl rustgis_data::progress::Probe for LastBand {
+            fn cancelled(&self) -> bool {
+                self.0.load(Ordering::Relaxed)
+            }
+            fn begin(&self, _: u64) {}
+            fn advance(&self, _: u64) {
+                self.0.store(true, Ordering::Relaxed);
+            }
+        }
+        let probe = Arc::new(LastBand(AtomicBool::new(false)));
+        let _installed = rustgis_data::progress::install(Some(probe.clone()));
+        let mut pm = Pixmap::new(32, 128).unwrap();
+        let result = export_bands(
+            &mut pm,
+            &RasterStyle::default_for(&crate::testing::grid(Crs::WebMercator, (0.0, 1.0), 1.0, (1, 1), |_, _| 0.0).unwrap()),
+            None,
+            web_time::Duration::ZERO,
+            |_, _, _, band| {
+                assert_eq!(band.rows, (0, 128));
+                Ok(false)
+            },
+        );
+        assert_eq!(result, Err(rustgis_data::DataError::Cancelled.to_string()));
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn output_bands_keep_in_place_plain_relief() {
+        use rustgis_data::raster::cog::{self, Example};
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("plain-relief.tif");
+        std::fs::write(&path, cog::example_with(&Example { size: 4096, tile: 128, ..Example::default() })).unwrap();
+        let address = path.to_str().unwrap();
+        let r = rustgis_tiles::cog::raster::overview_blocking(address).unwrap();
+        let view = View {
+            width: 317.0,
+            height: 389.0,
+            pixels_per_point: 1.0,
+            camera: Camera::new(lonlat_to_merc(Coord::new(10.47, 45.4)), 10.3),
+            sky: false,
+        };
+        let place = Place::Flat(&Flat::Mercator, "EPSG:3857");
+        let style = RasterStyle {
+            renderer: grey_relief(315.0, 45.0, 100.0, 0.0, 0.0),
+            resampling: Resampling::Bilinear,
+            ..RasterStyle::default_for(&r)
+        };
+        let mut bands = Pixmap::new(317, 389).unwrap();
+        export_in_place(&mut bands, address, &r, &style, None, &view, 1.0, place, Lights::default()).unwrap();
+        let mut whole = Pixmap::new(317, 389).unwrap();
+        assert!(!draw_in_place(&mut whole, address, &r, &style, None, &view, 1.0, true, place, Lights::default()).unwrap());
+        let max = whole.data().iter().zip(bands.data()).map(|(a, b)| a.abs_diff(*b)).max().unwrap();
+        assert_eq!(max, 0);
+        assert!(bands.pixels().iter().any(|p| p.alpha() > 0));
+        rustgis_tiles::cog::forget_local_file(address);
     }
 
     /// A Shaded Relief without a ramp or rock, lit from `azimuth` and `altitude`.
