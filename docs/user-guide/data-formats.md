@@ -98,10 +98,12 @@ uploaded file. Native formats include GeoJSON, delimited text, GeoParquet, FlatG
 zipped Shapefiles, KML/KMZ, GPX, spreadsheets, GeoRSS, GML, DXF, TopoJSON, CityJSON, CityGML, LiDAR and rasters.
 
 A web service's features come a limited number at a time. For an ArcGIS layer's query (`f=json`,
-`geojson` or `pbf`, without its own `resultOffset` or `resultRecordCount`), a WFS 2.0 `GetFeature` request for GeoJSON or an OGC
-API Features `items` address, tick **Advanced › Read every page (up to the limit)** in the dialog
-(`"allPages": true` in `layer.addUrl`; `"service": true` is its older name) to read the rest page by
-page. Without it only the first answer is added, and a notice says when the service cut it.
+`geojson` or `pbf`, without its own `resultOffset` or `resultRecordCount`), a WFS 2.0 `GetFeature`
+request for GeoJSON (without its own `STARTINDEX` or `RESULTTYPE=hits`, and with no `COUNT` or
+`COUNT=50000`) or an OGC API Features `items` address (asking for JSON or no format), tick
+**Advanced › Read every page (up to the limit)** in the dialog (`"allPages": true` in
+`layer.addUrl`; `"service": true` is its older name) to read the rest page by page. Without it only
+the first answer is added, and a notice says when the service cut it.
 
 A Shapefile published as loose files, one address per part, is added by its `.shp` address: the
 `.dbf` beside it (same name and folder) is fetched too, and the `.shx`, `.prj` and `.cpg` when they

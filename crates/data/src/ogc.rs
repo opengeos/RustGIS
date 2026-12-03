@@ -3610,7 +3610,9 @@ fn cut_note(url: &str, bytes: &[u8]) -> Option<String> {
         return Some(RECORD_LIMIT.into());
     }
     let number = |v: &Option<serde_json::Value>| v.as_ref().and_then(serde_json::Value::as_u64);
-    if let (Some(matched), Some(returned)) = (number(&answer.matched), number(&answer.returned))
+    // OGC API Features may leave `numberReturned` out: its features say it.
+    let counted = || answer.features.as_ref().filter(|_| ends_with_items(base(url))).map(|count| count.0 as u64);
+    if let (Some(matched), Some(returned)) = (number(&answer.matched), number(&answer.returned).or_else(counted))
         && matched > returned
     {
         return Some(one_page_of(returned, matched));
@@ -7292,6 +7294,16 @@ mod tests {
         let answer = br#"{"type":"FeatureCollection","numberMatched":1,"features":[{"id":1}]}"#.to_vec();
         let Step::Done(_, note) = read_first(url, answer, 100, None) else { panic!("a WFS 1.x answer without a next link is done") };
         assert!(note.is_some_and(|n| n.contains("requested limit of 1 was reached")));
+    }
+
+    #[test]
+    fn an_items_answer_short_of_its_matched_count_says_so_without_number_returned() {
+        let items = "https://x.org/collections/a/items?f=json";
+        let said = unread_pages(items, br#"{"numberMatched":3,"features":[{"id":1},{"id":2}]}"#).unwrap();
+        assert!(said.contains("2 of its 3 features") && said.contains("allPages"), "{said}");
+        assert_eq!(unread_pages(items, br#"{"numberMatched":2,"features":[{"id":1},{"id":2}]}"#), None);
+        // With no features to count, nothing is claimed.
+        assert_eq!(unread_pages(items, br#"{"numberMatched":3}"#), None);
     }
 
     #[test]
