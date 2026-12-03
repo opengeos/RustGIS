@@ -3615,7 +3615,8 @@ fn cut_note(url: &str, bytes: &[u8]) -> Option<String> {
     {
         return Some(one_page_of(returned, matched));
     }
-    if answer.links.is_some_and(|links| next_page(url, &serde_json::json!({ "links": links })).is_some()) {
+    let next = |link: &serde_json::Value| link.get("rel").and_then(serde_json::Value::as_str) == Some("next");
+    if answer.links.as_ref().and_then(serde_json::Value::as_array).is_some_and(|links| links.iter().any(next)) {
         return Some(ONE_PAGE.into());
     }
     let total = number(&answer.total).or_else(|| number(&answer.matched));
@@ -4456,8 +4457,8 @@ fn read_first(url: &str, first: Vec<u8>, max: usize, paging: Option<ArcgisPaging
     } else if wfs {
         (wfs_page_url(url, None, 0, None), Phase::WfsHits)
     } else {
-        let total = || ["totalFeatures", "numberMatched"].iter().find_map(|k| doc.get(k).and_then(serde_json::Value::as_u64));
-        let note = if legacy_wfs { wfs_short_note(url, total(), features.len()) } else { None };
+        let total = doc.get("totalFeatures").and_then(serde_json::Value::as_u64);
+        let note = if legacy_wfs { wfs_short_note(url, total, features.len()) } else { None };
         return Step::Done(first, note);
     };
     let pages = Pages {
@@ -7276,6 +7277,21 @@ mod tests {
             let note = unread_pages(&url, br#"{"exceededTransferLimit":true,"features":[]}"#).unwrap();
             assert!(!note.contains("allPages"), "{note}");
         }
+    }
+
+    #[test]
+    fn any_next_link_says_a_cut_and_the_wfs_1_reader_counts_as_it_did() {
+        // A next link paging wouldn't follow (another format, no address) still says more is there.
+        for link in [r#"{"rel":"next","type":"text/html","href":"https://x.org/n"}"#, r#"{"rel":"next"}"#] {
+            let answer = format!(r#"{{"links":[{link}],"features":[]}}"#);
+            let said = unread_pages("https://x.org/collections/a/items", answer.as_bytes()).unwrap_or_else(|| panic!("{link}"));
+            assert!(said.contains("one page"), "{said}");
+        }
+        // The service path's WFS 1.x reader judges by `totalFeatures` and `MAXFEATURES` only.
+        let url = "https://x.org/wfs?SERVICE=WFS&REQUEST=GetFeature&VERSION=1.1.0&TYPENAME=a&MAXFEATURES=1";
+        let answer = br#"{"type":"FeatureCollection","numberMatched":1,"features":[{"id":1}]}"#.to_vec();
+        let Step::Done(_, note) = read_first(url, answer, 100, None) else { panic!("a WFS 1.x answer without a next link is done") };
+        assert!(note.is_some_and(|n| n.contains("requested limit of 1 was reached")));
     }
 
     #[test]
