@@ -309,8 +309,16 @@ pub(crate) fn page_geometry(layout: &Layout, dpi: f64) -> (u32, u32, f64) {
     (w as u32, h as u32, k.min(w / layout.width).min(h / layout.height))
 }
 
-/// One element on transparency, allocating only its on-page pixel bounds.
-/// Outer `None` means rendering failed; inner `None` means the element is off-page.
+/// How far beyond its box, in millimetres, an element is first drawn for a picture
+/// ([`render_element`]): past where labels and halos reach, so only an element drawing far outside
+/// its box takes a canvas the size of the page.
+const PICTURE_MARGIN_MM: f64 = 50.0;
+
+/// One element on transparency, cut to the on-page pixel bounds of its box and of whatever it
+/// draws past it (a turned north arrow, a halo, labels wider than their box) (#3673). It is drawn
+/// with [`PICTURE_MARGIN_MM`] round its box, and again on the whole page when it draws into the
+/// outer half of that margin, past which it could draw more.
+/// Outer `None` means rendering failed; inner `None` means the element's box is off the page.
 /// A fatal source error is retained for the composed SVG's revision check and error report.
 pub(crate) fn render_element(
     layout: &Layout,
@@ -320,9 +328,59 @@ pub(crate) fn render_element(
     page: (&PageInfo, &Env),
     source_error: &mut Option<String>,
 ) -> Option<Option<(Pixmap, [f64; 4])>> {
-    let Some((bounds, k, mm)) = element_bounds(layout, id, dpi)? else { return Some(None) };
-    let pm = draw_page(layout, maps, page, k, bounds, Some(id), None, (&mut PagePending::default(), true), source_error)?.into_pixmap();
-    Some(Some((pm, mm)))
+    let Some((own, k, _)) = element_bounds(layout, id, dpi)? else { return Some(None) };
+    let (w, h, _) = page_geometry(layout, dpi);
+    let (w, h) = (w as i32, h as i32);
+    let margin = (PICTURE_MARGIN_MM * k).ceil() as i32;
+    let grown = |by: i32| {
+        tiny_skia::IntRect::from_ltrb(
+            (own.left() - by).max(0),
+            (own.top() - by).max(0),
+            (own.right() + by).min(w),
+            (own.bottom() + by).min(h),
+        )
+    };
+    // The element on `area` of the page, and the pixels of the page its box and its ink take.
+    let mut draw = |area: tiny_skia::IntRect| {
+        let pm = draw_page(layout, maps, page, k, area, Some(id), None, (&mut PagePending::default(), true), source_error)?.into_pixmap();
+        let own = tiny_skia::IntRect::from_xywh(own.x() - area.x(), own.y() - area.y(), own.width(), own.height())?;
+        let ink = with_ink(&pm, own)?;
+        let on_page = tiny_skia::IntRect::from_xywh(ink.x() + area.x(), ink.y() + area.y(), ink.width(), ink.height())?;
+        Some((pm, ink, on_page))
+    };
+    let near = grown(margin)?;
+    let first = draw(near)?;
+    let reached = first.2;
+    // Ink in the outer half of a side of the margin the page goes on past.
+    let far = margin / 2;
+    let beyond = (near.left() > 0 && reached.left() < near.left() + far)
+        || (near.top() > 0 && reached.top() < near.top() + far)
+        || (near.right() < w && reached.right() > near.right() - far)
+        || (near.bottom() < h && reached.bottom() > near.bottom() - far);
+    let (pm, ink, bounds) = if beyond {
+        // The first canvas goes before the page's is made: one is held at a time.
+        drop(first);
+        draw(grown(w.max(h))?)?
+    } else {
+        first
+    };
+    let cut = pm.as_ref().clone_rect(ink)?;
+    let mm = [f64::from(bounds.x()) / k, f64::from(bounds.y()) / k, f64::from(bounds.width()) / k, f64::from(bounds.height()) / k];
+    Some(Some((cut, mm)))
+}
+
+/// `own` widened to every pixel of `pm` that isn't clear.
+fn with_ink(pm: &Pixmap, own: tiny_skia::IntRect) -> Option<tiny_skia::IntRect> {
+    let (mut left, mut top, mut right, mut bottom) = (own.left(), own.top(), own.right(), own.bottom());
+    let inked = |p: &tiny_skia::PremultipliedColorU8| p.alpha() > 0;
+    for (y, row) in (0..).zip(pm.pixels().chunks_exact(pm.width() as usize)) {
+        if let Some(first) = row.iter().position(inked) {
+            let last = row.iter().rposition(inked).unwrap_or(first);
+            (left, right) = (left.min(first as i32), right.max(last as i32 + 1));
+            (top, bottom) = (top.min(y), bottom.max(y + 1));
+        }
+    }
+    tiny_skia::IntRect::from_ltrb(left, top, right, bottom)
 }
 
 /// [`render_element`] kept as vectors (see [`render_drawing`]): the element alone, recorded in
