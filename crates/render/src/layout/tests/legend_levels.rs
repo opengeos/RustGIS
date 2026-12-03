@@ -46,9 +46,9 @@ fn each_level_is_drawn_in_its_own_colour_and_the_others_in_the_ink() {
     let red = level(None, Some(RED));
     let none = LegendLevel::default();
     for (i, styles) in [
-        LegendStyles { title: red, layer: none, label: none },
-        LegendStyles { title: none, layer: red, label: none },
-        LegendStyles { title: none, layer: none, label: red },
+        LegendStyles { title: red, layer: none, label: none, ..Default::default() },
+        LegendStyles { title: none, layer: red, label: none, ..Default::default() },
+        LegendStyles { title: none, layer: none, label: red, ..Default::default() },
     ]
     .into_iter()
     .enumerate()
@@ -66,7 +66,7 @@ fn each_level_is_drawn_in_its_own_colour_and_the_others_in_the_ink() {
 fn a_one_symbol_layers_name_takes_the_layer_levels_colour_and_the_subtitle_keeps_the_ink() {
     let map = shape_legend_map(GeometryType::Polygon, |_| {});
     let red = level(None, Some(RED));
-    let pm = drawn(&map, ("", "Subtitle"), LegendStyles { title: red, layer: red, label: red });
+    let pm = drawn(&map, ("", "Subtitle"), LegendStyles { title: red, layer: red, label: red, ..Default::default() });
     assert!(inked(&pm, BLUE, 0, 0.0..LEGEND_ROW) && !inked(&pm, RED, 0, 0.0..LEGEND_ROW), "the subtitle");
     assert!(inked(&pm, RED, 22, LEGEND_ROW..2.0 * LEGEND_ROW), "the layer's name");
 }
@@ -75,7 +75,12 @@ fn a_one_symbol_layers_name_takes_the_layer_levels_colour_and_the_subtitle_keeps
 fn a_levels_weight_is_drawn_and_unset_is_as_it_always_was() {
     let map = classes_map(3);
     let plain = drawn(&map, ("Legend", ""), LegendStyles::default());
-    let own = LegendStyles { title: level(Some(true), None), layer: level(Some(true), None), label: level(Some(false), None) };
+    let own = LegendStyles {
+        title: level(Some(true), None),
+        layer: level(Some(true), None),
+        label: level(Some(false), None),
+        ..Default::default()
+    };
     assert!(drawn(&map, ("Legend", ""), own).data() == plain.data(), "each level's own weight, asked for");
     for (i, styles) in [
         LegendStyles { title: level(Some(false), None), ..Default::default() },

@@ -54,36 +54,64 @@ pub(super) fn de_text_halo<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Tex
 }
 
 /// How one level of a legend's texts is drawn (#3676); unset, as that level always has been.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize)]
 pub struct LegendLevel {
     /// None keeps the level's own weight: bold for the title and the names over classes, regular
     /// for a one-symbol layer's name and for the class labels.
-    #[serde(default, deserialize_with = "crate::symbology::lenient", skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub bold: Option<bool>,
     /// None draws it in the legend's ink.
-    #[serde(default, deserialize_with = "crate::symbology::de_halo_color", skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub color: Option<Rgba>,
 }
 
 /// A legend's levels of text (#3676): its title, its layers' names and its classes' labels.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize)]
 pub struct LegendStyles {
-    #[serde(default, deserialize_with = "de_legend_level", skip_serializing_if = "is_default")]
+    #[serde(skip_serializing_if = "is_default")]
     pub title: LegendLevel,
-    #[serde(default, deserialize_with = "de_legend_level", skip_serializing_if = "is_default")]
+    #[serde(skip_serializing_if = "is_default")]
     pub layer: LegendLevel,
-    #[serde(default, deserialize_with = "de_legend_level", skip_serializing_if = "is_default")]
+    #[serde(skip_serializing_if = "is_default")]
     pub label: LegendLevel,
+    /// A value read from a file could not be read and was left unset: [`Layout::clamp`] clears
+    /// this and counts the legend among the repaired elements.
+    #[doc(hidden)]
+    #[serde(skip)]
+    pub damaged: bool,
 }
 
-/// A level that can't be read (a damaged file's) is unset, so the project opens.
-fn de_legend_level<'de, D: serde::Deserializer<'de>>(d: D) -> Result<LegendLevel, D::Error> {
-    Ok(crate::symbology::lenient::<D, LegendLevel>(d)?.unwrap_or_default())
-}
-
-/// A legend's levels, read as [`de_legend_level`] reads one.
+/// A legend's levels as a file holds them. What can't be read (a damaged file's) is unset, so the
+/// project opens, and marks them [`LegendStyles::damaged`].
 pub(super) fn de_legend_styles<'de, D: serde::Deserializer<'de>>(d: D) -> Result<LegendStyles, D::Error> {
-    Ok(crate::symbology::lenient::<D, LegendStyles>(d)?.unwrap_or_default())
+    use serde_json::Value;
+    let mut styles = LegendStyles::default();
+    let levels = match Value::deserialize(d)? {
+        Value::Null => return Ok(styles),
+        Value::Object(levels) => levels,
+        _ => return Ok(LegendStyles { damaged: true, ..styles }),
+    };
+    let LegendStyles { title, layer, label, damaged } = &mut styles;
+    for (key, level) in [("title", title), ("layer", layer), ("label", label)] {
+        let mut values = match levels.get(key) {
+            None | Some(Value::Null) => continue,
+            Some(Value::Object(values)) => values.clone(),
+            Some(_) => {
+                *damaged = true;
+                continue;
+            }
+        };
+        match values.remove("bold") {
+            None | Some(Value::Null) => {}
+            Some(Value::Bool(bold)) => level.bold = Some(bold),
+            Some(_) => *damaged = true,
+        }
+        if let Some(color) = values.remove("color").filter(|c| !c.is_null()) {
+            level.color = serde_json::from_value(color).ok();
+            *damaged |= level.color.is_none();
+        }
+    }
+    Ok(styles)
 }
 
 /// Where a text element's lines sit across it.

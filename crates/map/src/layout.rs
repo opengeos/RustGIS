@@ -687,8 +687,10 @@ impl Layout {
                     sizes,
                     patch_width,
                     patch_height,
+                    styles,
                     ..
                 } => {
+                    styles.damaged = false;
                     *patch_width = finite_or(*patch_width, LEGEND_PATCH_WIDTH_PT)
                         .clamp(*LEGEND_PATCH_WIDTH_RANGE.start(), *LEGEND_PATCH_WIDTH_RANGE.end());
                     *patch_height = finite_or(*patch_height, LEGEND_PATCH_HEIGHT_PT)

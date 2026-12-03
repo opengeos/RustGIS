@@ -426,7 +426,12 @@ pub(crate) fn legend_styles_param(p: &Value, current: LegendStyles) -> Result<Le
         Ok(LegendLevel { bold: weight, color: ink })
     };
     let [title, layer, label] = LEGEND_LEVEL_KEYS;
-    Ok(LegendStyles { title: level(title, current.title)?, layer: level(layer, current.layer)?, label: level(label, current.label)? })
+    Ok(LegendStyles {
+        title: level(title, current.title)?,
+        layer: level(layer, current.layer)?,
+        label: level(label, current.label)?,
+        ..current
+    })
 }
 
 /// The refusal for `sizes` on an element other than a legend.

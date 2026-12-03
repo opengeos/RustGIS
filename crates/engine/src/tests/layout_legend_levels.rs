@@ -144,21 +144,44 @@ fn a_styled_level_requires_its_capability_wherever_it_is_saved() {
     }
 }
 
-/// A damaged file's value is unset, so the project opens; the rest of the level stays.
+/// A damaged file's value is unset, so the project opens; the rest of the level stays, and the
+/// legend is counted among the repaired elements, which an import says.
 #[test]
-fn a_files_bad_level_value_is_unset() {
-    let (s, legend) = laid_out();
-    let read = |value: Value| {
+fn a_files_bad_level_value_is_unset_and_said() {
+    let (mut s, legend) = laid_out();
+    let mut read = |value: Value| {
         let mut layout = serde_json::to_value(&s.project.layouts[0]).unwrap();
         let e = layout["elements"].as_array_mut().unwrap().iter_mut().find(|e| e["id"] == json!(legend)).unwrap();
         e["kind"]["Legend"]["styles"] = value;
-        let layout: rustgis_map::layout::Layout = serde_json::from_value(layout).unwrap();
-        serde_json::to_value(&layout.element(legend as u32).unwrap().kind).unwrap()["Legend"]["styles"].clone()
+        let text = layout.to_string();
+        let mut layout: rustgis_map::layout::Layout = serde_json::from_value(layout).unwrap();
+        let adjusted = layout.clamp().elements_adjusted;
+        let kept = serde_json::to_value(&layout.element(legend as u32).unwrap().kind).unwrap()["Legend"]["styles"].clone();
+        let mark = s.notice_mark();
+        s.run("layout.import", &json!({"text": text})).unwrap();
+        let said: Vec<String> = s.notices_since(mark).iter().map(|n| n.text.clone()).collect();
+        (kept, adjusted, said)
     };
-    for bad in [json!(7), json!("x"), Value::Null, json!({"title": 3}), json!({"label": {"bold": "yes", "color": 4}})] {
-        assert_eq!(read(bad.clone()), Value::Null, "{bad}");
+    let (kept, adjusted, clean) = read(Value::Null);
+    assert_eq!((kept, adjusted), (Value::Null, 0));
+    for fine in [json!({}), json!({"title": null, "label": {"bold": null, "color": null}})] {
+        assert_eq!(read(fine.clone()), (Value::Null, 0, clean.clone()), "{fine}");
     }
-    assert_eq!(read(json!({"label": {"bold": true, "color": "nope"}, "title": []})), json!({"label": {"bold": true}}));
+    for bad in [
+        json!(7),
+        json!("x"),
+        json!([]),
+        json!({"title": 3}),
+        json!({"layer": []}),
+        json!({"label": {"bold": "yes"}}),
+        json!({"label": {"color": 4}}),
+    ] {
+        let (kept, adjusted, said) = read(bad.clone());
+        assert_eq!((kept, adjusted), (Value::Null, 1), "{bad}");
+        assert!(said.len() > clean.len(), "{bad}: {said:?}");
+    }
+    let (kept, adjusted, _) = read(json!({"label": {"bold": true, "color": "nope"}, "title": []}));
+    assert_eq!((kept, adjusted), (json!({"label": {"bold": true}}), 1));
 }
 
 #[test]
