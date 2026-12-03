@@ -5447,10 +5447,11 @@ fn idw_interpolation(inp: &dyn Inputs, p: &Json) -> Result<ToolResult, String> {
         losses: left_out
             .losses("IDW Interpolation", total, field, "a coordinate is not a finite number")
             .into_iter()
+            .chain(beyond_note.map(projection_point_loss))
             .chain(raster_losses(&r))
             .collect(),
         output: Output::Layers(vec![OutputLayer::Raster { file_name: format!("{name}.tif"), name, bytes }]),
-        messages: std::iter::once(msg).chain(beyond_note).chain(crs_note).collect(),
+        messages: std::iter::once(msg).chain(crs_note).collect(),
     })
 }
 
@@ -5607,14 +5608,20 @@ fn kriging_interpolation(inp: &dyn Inputs, p: &Json) -> Result<ToolResult, Strin
         losses: left_out
             .losses("Ordinary Kriging", total, field, "a coordinate (or, for a line or polygon, its centre) is not a finite number")
             .into_iter()
+            .chain(beyond_note.map(projection_point_loss))
             .chain(raster_losses(&r))
             .collect(),
         output: Output::Layers(vec![
             OutputLayer::Raster { file_name: format!("{name}.tif"), name, bytes: pred_bytes },
             OutputLayer::Raster { file_name: format!("{var_name}.tif"), name: var_name, bytes: var_bytes },
         ]),
-        messages: std::iter::once(msg).chain(beyond_note).chain(crs_note).collect(),
+        messages: std::iter::once(msg).chain(crs_note).collect(),
     })
+}
+
+/// A point can be one member of a multipoint feature that still contributes other points.
+fn projection_point_loss(text: String) -> rustgis_data::loss::LossMessage {
+    rustgis_data::loss::LossMessage { code: rustgis_data::loss::LossCode::DroppedGeometry, text }
 }
 
 /// How many points or rows Kriging's preparation goes through between two looks at Cancel.
@@ -13127,7 +13134,13 @@ mod tests {
         for tool in ["idwInterpolation", "kriging"] {
             let p = serde_json::json!({"input": "polar", "field": "v", "crs": "EPSG:3857"});
             let r = crate::run(tool, &m, &p).unwrap_or_else(|e| panic!("{tool}: {e}"));
-            assert!(r.messages.iter().any(|m| m.starts_with("1 point(s) beyond what")), "{tool}: {:?}", r.messages);
+            assert!(
+                r.losses
+                    .iter()
+                    .any(|n| n.code == rustgis_data::loss::LossCode::DroppedGeometry && n.text.starts_with("1 point(s) beyond what")),
+                "{tool}: {:?}",
+                r.losses
+            );
             assert!(!r.messages.iter().any(|m| m.contains("was read in")), "{tool}: {:?}", r.messages);
         }
     }
