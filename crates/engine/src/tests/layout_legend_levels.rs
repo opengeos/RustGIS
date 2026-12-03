@@ -151,28 +151,40 @@ fn a_styled_level_requires_its_capability_wherever_it_is_saved() {
     }
 }
 
+/// The notices among `notices` that say levels left unset, as losses a strict script sees.
+fn dropped<'a>(notices: impl IntoIterator<Item = &'a crate::Notice>) -> Vec<String> {
+    let code = Some(rustgis_data::loss::LossCode::DroppedValue);
+    notices.into_iter().filter(|n| n.loss() == code).map(|n| n.text.clone()).collect()
+}
+
 /// A damaged file's value is unset, so the project opens; the rest of the level stays, and the
-/// legend is counted among the repaired elements, which an import says.
+/// legend is said as a loss, by an import and by opening a project.
 #[test]
 fn a_files_bad_level_value_is_unset_and_said() {
     let (mut s, legend) = laid_out();
     let mut read = |value: Value| {
+        let set = |layout: &mut Value| {
+            let e = layout["elements"].as_array_mut().unwrap().iter_mut().find(|e| e["id"] == json!(legend)).unwrap();
+            e["kind"]["Legend"]["styles"] = value.clone();
+        };
         let mut layout = serde_json::to_value(&s.project.layouts[0]).unwrap();
-        let e = layout["elements"].as_array_mut().unwrap().iter_mut().find(|e| e["id"] == json!(legend)).unwrap();
-        e["kind"]["Legend"]["styles"] = value;
+        set(&mut layout);
         let text = layout.to_string();
+        let mut project = serde_json::to_value(&s.project).unwrap();
+        set(&mut project["layouts"][0]);
         let mut layout: rustgis_map::layout::Layout = serde_json::from_value(layout).unwrap();
-        let adjusted = layout.clamp().elements_adjusted;
+        let repairs = layout.clamp();
         let kept = serde_json::to_value(&layout.element(legend as u32).unwrap().kind).unwrap()["Legend"]["styles"].clone();
         let mark = s.notice_mark();
         s.run("layout.import", &json!({"text": text})).unwrap();
-        let said: Vec<String> = s.notices_since(mark).iter().map(|n| n.text.clone()).collect();
-        (kept, adjusted, said)
+        let imported = dropped(s.notices_since(mark));
+        let opened = Session::new(Project::from_json(&project.to_string()).unwrap());
+        let opened = dropped(&opened.notices);
+        assert_eq!(imported.len(), opened.len(), "{value}: {imported:?} {opened:?}");
+        (kept, repairs.styles_unread, repairs.elements_adjusted, imported.len())
     };
-    let (kept, adjusted, clean) = read(Value::Null);
-    assert_eq!((kept, adjusted), (Value::Null, 0));
-    for fine in [json!({}), json!({"title": null, "label": {"bold": null, "color": null}})] {
-        assert_eq!(read(fine.clone()), (Value::Null, 0, clean.clone()), "{fine}");
+    for fine in [Value::Null, json!({}), json!({"title": null, "label": {"bold": null, "color": null}})] {
+        assert_eq!(read(fine.clone()), (Value::Null, 0, 0, 0), "{fine}");
     }
     for bad in [
         json!(7),
@@ -183,12 +195,23 @@ fn a_files_bad_level_value_is_unset_and_said() {
         json!({"label": {"bold": "yes"}}),
         json!({"label": {"color": 4}}),
     ] {
-        let (kept, adjusted, said) = read(bad.clone());
-        assert_eq!((kept, adjusted), (Value::Null, 1), "{bad}");
-        assert!(said.len() > clean.len(), "{bad}: {said:?}");
+        assert_eq!(read(bad.clone()), (Value::Null, 1, 0, 1), "{bad}");
     }
-    let (kept, adjusted, _) = read(json!({"label": {"bold": true, "color": "nope"}, "title": []}));
-    assert_eq!((kept, adjusted), (json!({"label": {"bold": true}}), 1));
+    assert_eq!(read(json!({"label": {"bold": true, "color": "nope"}, "title": []})), (json!({"label": {"bold": true}}), 1, 0, 1));
+}
+
+/// A null level key means nothing to an element that isn't a legend, whose text fit it leaves be.
+#[test]
+fn a_null_level_key_says_nothing_of_another_element() {
+    let (mut s, _) = laid_out();
+    let text = s.run("layout.addElement", &json!({"kind": "text", "text": "one\ntwo\nthree\nfour", "w": 20, "h": 4})).unwrap()["element"]
+        .as_u64()
+        .unwrap();
+    for key in ["titleBold", "titleColor"] {
+        let mark = s.notice_mark();
+        update(&mut s, text, json!({key: null})).unwrap();
+        assert!(s.notices_since(mark).is_empty(), "{key}: {:?}", s.notices_since(mark).iter().map(|n| &n.text).collect::<Vec<_>>());
+    }
 }
 
 #[test]

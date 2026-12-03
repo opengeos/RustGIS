@@ -75,7 +75,7 @@ pub struct LegendStyles {
     #[serde(skip_serializing_if = "is_default")]
     pub label: LegendLevel,
     /// A value read from a file could not be read and was left unset: [`Layout::clamp`] clears
-    /// this and counts the legend among the repaired elements.
+    /// this and counts the legend in [`LayoutRepairs::styles_unread`].
     #[doc(hidden)]
     #[serde(skip)]
     pub damaged: bool,

@@ -433,8 +433,9 @@ own (`styles` on a legend element) require `layout-legend-level-style`, so an ol
 them instead of drawing the usual weights in the legend's ink and saving the legend again without
 them (#3676). Saved `layout.addElement` and `layout.update` commands whose `titleBold`,
 `titleColor`, `layerNameBold`, `layerNameColor`, `labelBold` or `labelColor` is set require it too;
-`null` needs nothing. A saved `layout.import` or `report.existingTemplate` carrying such a legend
-requires it as well, and a layout file (`.rgislayout`) with one lists it in its header.
+`null`, and `""` for a colour, need nothing. A saved `layout.import` or
+`report.existingTemplate` carrying such a legend requires it as well, and a layout file
+(`.rgislayout`) with one lists it in its header.
 
 Projects with a legend in a font of its own (`font` other than the sans, or `font_name`, on a
 legend element) require `layout-legend-font`, so an older reader refuses them instead of drawing

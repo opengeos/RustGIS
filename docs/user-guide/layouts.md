@@ -619,7 +619,7 @@ Layouts open as tabs next to the maps; while one is open, its groups lead the Pu
     a layer drawn in one symbol and the class labels regular, and all are in the legend's ink; a
     weight that is set applies to every name of its level. The subtitle, the patches and the lines
     to nested marker sizes keep the legend's ink. The columns, a **Fit** and the warnings measure
-    in the weight drawn. `null` gives a level its own again. A project with a level set can't be
+    in the weight drawn. `null`, or `""` for a colour, gives a level its own again. A project with a level set can't be
     opened by an older RustGIS.
   - **Font** (`"font"` and `"fallback"`, sans-serif by default; **Font** and **Fallback** in the
     Format pane): the family of all its texts, the title, subtitle, layer names, class labels and
