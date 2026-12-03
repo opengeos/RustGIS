@@ -3523,10 +3523,11 @@ fn is_true(text: &str, key: &str) -> bool {
 /// Whether an address is one whose features RustGIS can read page by page past one answer: an
 /// ArcGIS layer's query that doesn't ask for a window of its own (`resultOffset`,
 /// `resultRecordCount`), a WFS 2.0 `GetFeature` request for GeoJSON or an OGC API `items`
-/// address.
+/// address that doesn't ask for another format (`f`).
 pub fn pageable(url: &str) -> bool {
     let json = || query_value(url, "OUTPUTFORMAT").is_some_and(|f| f.to_ascii_lowercase().contains("json"));
-    (is_arcgis_query(url) && !asks_window(url)) || (is_wfs_query(url) && json()) || ends_with_items(base(url))
+    let items = || ends_with_items(base(url)) && query_value(url, "f").is_none_or(|f| f.to_ascii_lowercase().contains("json"));
+    (is_arcgis_query(url) && !asks_window(url)) || (is_wfs_query(url) && json()) || items()
 }
 
 /// Whether an ArcGIS query asks for a window of its own, which is read as asked.
@@ -3540,7 +3541,9 @@ fn asks_window(url: &str) -> bool {
 pub fn unread_pages(url: &str, bytes: &[u8]) -> Option<String> {
     const HOW: &str = "to read every page: Add Data From URL › Advanced › Read every page, or layer.addUrl with \"allPages\": true";
     let pages = pageable(url);
-    if !(pages || is_arcgis_query(url) || is_legacy_wfs_query(url)) {
+    // Any `GetFeature` request says its cut, also one paging leaves as asked (WFS 1.x, its own
+    // `COUNT` or `STARTINDEX`).
+    if !(pages || is_arcgis_query(url) || is_get_feature(url)) {
         return None;
     }
     if crate::esripbf::is_esripbf(bytes) {
@@ -3825,10 +3828,14 @@ fn is_wfs_query(url: &str) -> bool {
         && !is("RESULTTYPE", "hits")
 }
 
+/// Whether a request asks a WFS for features, in any version.
+fn is_get_feature(url: &str) -> bool {
+    [("SERVICE", "WFS"), ("REQUEST", "GetFeature")].iter().all(|(k, v)| query_value(url, k).is_some_and(|s| s.eq_ignore_ascii_case(v)))
+}
+
 /// Whether a feature request uses legacy WFS, whose reported totals can expose a short read.
 fn is_legacy_wfs_query(url: &str) -> bool {
-    [("SERVICE", "WFS"), ("REQUEST", "GetFeature")].iter().all(|(k, v)| query_value(url, k).is_some_and(|s| s.eq_ignore_ascii_case(v)))
-        && query_value(url, "VERSION").is_some_and(|v| v.starts_with("1."))
+    is_get_feature(url) && query_value(url, "VERSION").is_some_and(|v| v.starts_with("1."))
 }
 
 /// Replaces WFS presentation parameters, retaining the query, filters and authentication.
@@ -7084,7 +7091,8 @@ mod tests {
         let gml = "https://x.org/wfs?SERVICE=WFS&REQUEST=GetFeature&VERSION=2.0.0&TYPENAMES=a";
         let legacy = "https://x.org/wfs?SERVICE=WFS&REQUEST=GetFeature&VERSION=1.1.0&TYPENAME=a";
         let items = "https://x.org/collections/a/items?f=json";
-        for url in [arcgis, wfs, items] {
+        for url in [arcgis, wfs, items, "https://x.org/collections/a/items", "https://x.org/collections/a/items?f=application%2Fgeo%2Bjson"]
+        {
             assert!(pageable(url), "{url}");
         }
         // Neither a query asking for a window of its own, which is read as asked, nor WFS 1.x,
@@ -7096,6 +7104,8 @@ mod tests {
             "",
             "not an address",
             "https://x.org/query?f=geojson",
+            // Items asked for in another format aren't read in pages.
+            "https://x.org/collections/a/items?f=csv",
             &windowed,
             legacy,
             gml,
@@ -7111,7 +7121,10 @@ mod tests {
         assert_eq!(unread_pages("https://x.org/a.geojson", cut), None);
         // A query with a window of its own is read as asked: the cut is said, with no way to
         // read more that it wouldn't follow.
-        for url in [windowed.as_str(), legacy] {
+        let counted = format!("{wfs}&COUNT=2");
+        let startindex = format!("{wfs}&STARTINDEX=2");
+        for url in [windowed.as_str(), legacy, &counted, &startindex] {
+            assert!(!pageable(url), "{url}");
             let said = unread_pages(url, cut).unwrap();
             assert!(said.contains("record limit") && !said.contains("allPages"), "{url}: {said}");
         }
