@@ -5,7 +5,7 @@ use std::collections::HashSet;
 use std::ops::Range;
 
 use rustgis_engine::Session;
-use rustgis_engine::cmd::project::layer_description;
+use rustgis_engine::cmd::project::layer_description_with_fields;
 use serde_json::Value;
 
 pub(crate) const CONTEXT_OPEN: &str = "<mentioned_layers>\n";
@@ -36,7 +36,7 @@ fn tokens(text: &str) -> impl Iterator<Item = Token<'_>> {
             if let Some(quoted) = tail.strip_prefix('"') {
                 let mut escaped = false;
                 let boundary = quoted.char_indices().find(|&(_, ch)| {
-                    let found = ch == '\n' || (ch == '"' && !escaped);
+                    let found = matches!(ch, '\r' | '\n') || (ch == '"' && !escaped);
                     escaped = ch == '\\' && !escaped;
                     found
                 });
@@ -74,10 +74,7 @@ pub(crate) fn context(text: &str, session: &Session) -> Option<String> {
     let mut descriptions = Vec::new();
     for token in tokens(text) {
         let name = if token.quoted {
-            if !token.closed {
-                continue;
-            }
-            let Some(name) = text.get(token.range.start + 1..token.range.end).and_then(|quoted| serde_json::from_str(quoted).ok()) else {
+            let Some(name) = serde_json::from_str(&format!("\"{}\"", token.name)).ok() else {
                 continue;
             };
             Cow::Owned(name)
@@ -94,7 +91,15 @@ pub(crate) fn context(text: &str, session: &Session) -> Option<String> {
             None => layer.name == name,
         }) {
             if seen.insert(layer.id) {
-                descriptions.push(layer_description(layer, true));
+                const MAX_FIELDS: usize = 100;
+                let fields = &layer.dataset.fields;
+                let shown = fields.len().min(MAX_FIELDS);
+                let mut description = layer_description_with_fields(layer, Some(&fields[..shown]));
+                if !layer.is_raster() && fields.len() > shown {
+                    description["more_fields"] =
+                        Value::String(format!("{} more fields. Use layer.fields to list them.", fields.len() - shown));
+                }
+                descriptions.push(description);
             }
         }
     }

@@ -1202,6 +1202,11 @@ fn field_list(fields: &[rustgis_data::Field]) -> Value {
 
 /// The common layer metadata used by the inventory and Assistant mentions.
 pub fn layer_description(layer: &rustgis_map::Layer, include_fields: bool) -> Value {
+    layer_description_with_fields(layer, include_fields.then_some(&layer.dataset.fields))
+}
+
+/// Describe a layer with a caller-selected subset of its fields.
+pub fn layer_description_with_fields(layer: &rustgis_map::Layer, fields: Option<&[rustgis_data::Field]>) -> Value {
     let extent = bbox(layer.extent());
     if layer.is_raster() {
         json!({"id": layer.id, "name": layer.name, "type": "Raster", "extent": extent})
@@ -1210,8 +1215,8 @@ pub fn layer_description(layer: &rustgis_map::Layer, include_fields: bool) -> Va
             "id": layer.id, "name": layer.name, "type": layer.geometry_type().label(),
             "features": layer.feature_count(), "extent": extent,
         });
-        if include_fields {
-            description["fields"] = field_list(&layer.dataset.fields);
+        if let Some(fields) = fields {
+            description["fields"] = field_list(fields);
         }
         description
     }

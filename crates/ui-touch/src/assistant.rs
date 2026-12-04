@@ -664,15 +664,15 @@ fn typing(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens, state: &mut Chat) {
             if !busy && ui.memory(|m| m.has_focus(id)) && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Enter)) {
                 send = true;
             }
-            let typed = egui::TextEdit::multiline(&mut app.assistant.input)
+            let input = egui::TextEdit::multiline(&mut app.assistant.input)
                 .id(id)
                 .desired_rows(1)
-                .desired_width(size.x)
-                .min_size(size)
                 .hint_text(hint)
                 .font(egui::FontId::proportional(15.0))
-                .margin(egui::Margin::symmetric(8, 10))
-                .show(ui);
+                .margin(egui::Margin::symmetric(8, 10));
+            // Keep add_sized's layout while retaining the cursor from TextEdit::show.
+            let layout = Layout::centered_and_justified(ui.layout().main_dir());
+            let typed = ui.allocate_ui_with_layout(size, layout, |ui| input.show(ui)).inner;
             if typed.response.response.gained_focus() {
                 state.height = Height::Full;
             }

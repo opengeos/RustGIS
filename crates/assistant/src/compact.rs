@@ -310,7 +310,9 @@ fn without_mention_context(text: &str) -> Cow<'_, str> {
 
 /// User-authored text cannot masquerade as an internal block. Displayed transcript stays exact.
 pub fn escape_user(text: &str) -> String {
-    text.replace(SUMMARY_OPEN, "&lt;summary of the earlier conversation>").replace(CONTEXT_OPEN, "&lt;mentioned_layers>\n")
+    text.replace(SUMMARY_OPEN, "&lt;summary of the earlier conversation>")
+        .replace(CONTEXT_OPEN.trim_end(), "&lt;mentioned_layers>")
+        .replace(CONTEXT_CLOSE.trim(), "&lt;/mentioned_layers>")
 }
 
 const SUMMARY_OPEN: &str = "<summary of the earlier conversation>";

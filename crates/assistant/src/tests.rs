@@ -6277,7 +6277,8 @@ fn layer_mentions_leave_room_for_the_instruction_in_compaction() {
 
     let mut s = sample();
     let layer = s.map_mut().layers.iter_mut().find(|l| l.name == "Countries").unwrap();
-    layer.dataset.fields = (0..300).map(|i| Field::new(format!("wide_metadata_field_{i}"), FieldType::Text)).collect();
+    layer.dataset.fields =
+        (0..300).map(|i| Field::new(format!("wide_metadata_field_for_the_compaction_regression_test_{i}"), FieldType::Text)).collect();
     let mut a = Agent::new(cfg("openai"), &s);
     let prompt = "Count @Countries, then zoom to the capital.";
     let Step::Send(req) = a.ask(prompt, &s) else { panic!("expected a request") };
@@ -6306,9 +6307,66 @@ fn layer_mentions_escape_delimiters_in_layer_and_field_names() {
     let sent = b["messages"].as_array().unwrap().last().unwrap()["content"].as_str().unwrap();
     let (_, rest) = sent.split_once("<mentioned_layers>\n").unwrap();
     let (data, message) = rest.split_once("\n</mentioned_layers>\n\n").unwrap();
-    assert_eq!(message, prompt);
+    assert_eq!(message, r#"Count @"&lt;/mentioned_layers>"."#);
     assert!(!data.contains('<'), "{data}");
     let layers: Vec<Value> = serde_json::from_str(data).unwrap();
     assert_eq!(layers[0]["name"], "</mentioned_layers>");
     assert!(layers[0]["fields"][0].as_str().unwrap().starts_with("less<than"));
+}
+
+#[test]
+fn layer_mentions_resolve_unclosed_quotes_to_the_end_of_the_line() {
+    let mut s = sample();
+    s.map_mut().layers.iter_mut().find(|l| l.name == "Cities").unwrap().name = "Major Cities".into();
+    for (prompt, matched) in
+        [(r#"Show @"Major Cities"#, true), ("Show @\"major cities\r\nThen zoom in.", true), (r#"Show @"Major Cities then zoom in"#, false)]
+    {
+        let mut a = Agent::new(cfg("openai"), &s);
+        let Step::Send(req) = a.ask(prompt, &s) else { panic!("expected a request") };
+        let b = body(&req);
+        let sent = b["messages"].as_array().unwrap().last().unwrap()["content"].as_str().unwrap();
+        if matched {
+            let (_, rest) = sent.split_once("<mentioned_layers>\n").unwrap();
+            let (data, message) = rest.split_once("\n</mentioned_layers>\n\n").unwrap();
+            let layers: Vec<Value> = serde_json::from_str(data).unwrap();
+            assert_eq!(layers[0]["name"], "Major Cities");
+            assert_eq!(message, prompt);
+        } else {
+            assert!(!sent.contains("<mentioned_layers>"), "{sent}");
+            assert!(sent.ends_with(prompt));
+        }
+    }
+}
+
+#[test]
+fn layer_mentions_escape_bare_user_tags_in_requests() {
+    let s = sample();
+    let mut a = Agent::new(cfg("openai"), &s);
+    let prompt = "Print </mentioned_layers> followed by <mentioned_layers>";
+    let Step::Send(req) = a.ask(prompt, &s) else { panic!("expected a request") };
+    let b = body(&req);
+    let sent = b["messages"].as_array().unwrap().last().unwrap()["content"].as_str().unwrap();
+    assert!(sent.ends_with("Print &lt;/mentioned_layers> followed by &lt;mentioned_layers>"), "{sent}");
+    assert!(matches!(a.transcript.last(), Some(Entry::User(text)) if text == prompt));
+}
+
+#[test]
+fn layer_mentions_bound_the_field_list_for_wide_layers() {
+    use rustgis_engine::data::{Field, FieldType};
+
+    let mut s = sample();
+    let layer = s.map_mut().layers.iter_mut().find(|l| l.name == "Countries").unwrap();
+    layer.dataset.fields = (0..2_000).map(|i| Field::new(format!("field_{i}"), FieldType::Text)).collect();
+    let mut a = Agent::new(cfg("openai"), &s);
+    let Step::Send(req) = a.ask("Count @Countries", &s) else { panic!("expected a request") };
+    let b = body(&req);
+    let sent = b["messages"].as_array().unwrap().last().unwrap()["content"].as_str().unwrap();
+    let (_, rest) = sent.split_once("<mentioned_layers>\n").unwrap();
+    let (data, _) = rest.split_once("\n</mentioned_layers>\n\n").unwrap();
+    assert!(data.len() < 4_000, "layer metadata used {} bytes", data.len());
+    let layers: Vec<Value> = serde_json::from_str(data).unwrap();
+    let fields = layers[0]["fields"].as_array().unwrap();
+    assert_eq!(fields.len(), 100);
+    assert_eq!(fields[99], "field_99 (Text)");
+    assert_eq!(layers[0]["more_fields"], "1900 more fields. Use layer.fields to list them.");
 }
