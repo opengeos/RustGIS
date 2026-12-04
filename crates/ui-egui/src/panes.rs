@@ -5003,12 +5003,15 @@ fn symbology(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
             }
         }
         Renderer::Unique { field, classes, ramp, expression, .. } => {
-            // How many values become classes (#3586): the number chosen for this layer while it
-            // keeps its classes, else the smallest choice that does; a new field or expression
+            // How many values become classes (#3586): the number chosen for this layer, with the
+            // classes it made, while the layer still has them (Undo or a command can class it
+            // again), else the smallest choice that keeps the classes; a new field or expression
             // keeps it too once past the default.
             let chosen_key = egui::Id::unique(("max_classes", l.instance_id()));
-            let chosen: Option<usize> = ui.data(|d| d.get_temp(chosen_key));
-            let most = chosen.filter(|n| *n >= classes.len()).unwrap_or_else(|| max_classes_shown(classes.len()));
+            let chosen: Option<(usize, usize)> = ui.data(|d| d.get_temp(chosen_key));
+            let most = chosen
+                .filter(|(n, made)| *made == classes.len() && *n >= classes.len())
+                .map_or_else(|| max_classes_shown(classes.len()), |(n, _)| n);
             let keep = (most > MAX_UNIQUE).then_some(most);
             let cur = if expression.is_some() { tl!("(expression)") } else { field.as_str() };
             field_combo_with(app, ui, "Field", cur, &all, "unique", keep);
@@ -5019,7 +5022,11 @@ fn symbology(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
                 let _ = app.run("layer.symbology", json!({"type": "unique", "expression": e, "ramp": ramp.name(), "maxClasses": keep}));
             }
             if let Some(n) = max_classes_choice(app, ui, most, field, expression.as_deref(), ramp) {
-                ui.data_mut(|d| d.insert_temp(chosen_key, n));
+                let made = match app.session.map().layer(l.id).map(|now| &now.renderer) {
+                    Some(Renderer::Unique { classes, .. }) => classes.len(),
+                    _ => 0,
+                };
+                ui.data_mut(|d| d.insert_temp(chosen_key, (n, made)));
             }
             ramp_picker_with(app, ui, ramp, t, !l.graphics);
             ui.add_space(6.0);
@@ -5838,6 +5845,8 @@ fn legend_list(app: &mut RustGisApp, ui: &mut Ui, l: &Layer, t: &Tokens) {
             // By the live layer: layer ids and map names repeat across maps and projects.
             let ticks_key = egui::Id::unique(("group_classes", l.instance_id(), l.renderer.field().unwrap_or_default()));
             let ticks: Vec<String> = ui.data(|d| d.get_temp(ticks_key)).unwrap_or_default();
+            // Looked up once a row, of up to a thousand rows.
+            let ticked_set: std::collections::HashSet<&str> = ticks.iter().map(String::as_str).collect();
             // Those still listed, in the list's order.
             let mut ticked = Vec::new();
             // Past the list's former limit, a row out of sight only takes its place: a thousand
@@ -5867,13 +5876,15 @@ fn legend_list(app: &mut RustGisApp, ui: &mut Ui, l: &Layer, t: &Tokens) {
                 };
                 // The label field's id: the class it names, not the row, which another class
                 // can take meanwhile.
-                let id = egui::Id::unique(("class_label", l.id, l.renderer.field().unwrap_or_default(), class.to_string()));
+                let label_id = || egui::Id::unique(("class_label", l.id, l.renderer.field().unwrap_or_default(), class.to_string()));
                 if skip_hidden {
                     let place = Rect::from_min_size(ui.cursor().min, vec2(ui.available_width(), row_height));
-                    // (A row being typed in stays drawn, so what's typed isn't lost.)
-                    if !ui.is_rect_visible(place) && !ui.memory(|m| m.has_focus(id)) {
+                    // (A row being typed in stays drawn, so what's typed isn't lost; its id is
+                    // only made while a field has focus.)
+                    let typed_in = || ui.memory(|m| m.focused()).is_some_and(|f| f == label_id());
+                    if !ui.is_rect_visible(place) && !typed_in() {
                         if let ClassRef::Value(v) = class_ref
-                            && ticks.contains(v)
+                            && ticked_set.contains(v.as_str())
                         {
                             ticked.push(v.clone());
                         }
@@ -5889,9 +5900,10 @@ fn legend_list(app: &mut RustGisApp, ui: &mut Ui, l: &Layer, t: &Tokens) {
                     }
                     p
                 };
+                let id = label_id();
                 let drawn = ui.horizontal(|ui| {
                     if let ClassRef::Value(v) = class_ref {
-                        let mut on = ticks.contains(v);
+                        let mut on = ticked_set.contains(v.as_str());
                         let tick = ui.checkbox(&mut on, "");
                         // Named for screen readers by the class it ticks.
                         tick.widget_info(|| egui::WidgetInfo::selected(egui::Role::CheckBox, true, on, &e.label));
@@ -6008,7 +6020,7 @@ fn legend_list(app: &mut RustGisApp, ui: &mut Ui, l: &Layer, t: &Tokens) {
             }
             let label_key = ticks_key.with("label");
             // A label typed for other ticks doesn't name these; the same ones moved in the list do.
-            if ticked.len() != ticks.len() || ticked.iter().any(|v| !ticks.contains(v)) {
+            if ticked.len() != ticks.len() || ticked.iter().any(|v| !ticked_set.contains(v.as_str())) {
                 ui.data_mut(|d| d.remove::<String>(label_key));
             }
             if ticked.len() > 1 {
@@ -10504,6 +10516,21 @@ pub(crate) mod tests {
         h.run_steps(3);
         h.get_by_label("1000").click();
         h.run_steps(3);
+        assert_eq!(classes(h.state()), ("n".to_string(), 300));
+        assert_eq!(choice(&h).as_deref(), Some("1000"));
+        // Undone to 64 classes, the box follows the layer, and a new field takes the default.
+        // (Choosing 1000 kept the same classes: it may leave no step of its own.)
+        while classes(h.state()).1 != MAX_UNIQUE {
+            h.state_mut().run("edit.undo", json!({})).unwrap();
+        }
+        h.run_steps(3);
+        assert_eq!(classes(h.state()), ("n".to_string(), MAX_UNIQUE));
+        assert_eq!(choice(&h).as_deref(), Some("64"));
+        while classes(h.state()).1 != 300 {
+            h.state_mut().run("edit.redo", json!({})).unwrap();
+        }
+        h.run_steps(3);
+        // Redone, the layer has the classes the 1000 made again.
         assert_eq!(classes(h.state()), ("n".to_string(), 300));
         assert_eq!(choice(&h).as_deref(), Some("1000"));
         // Another field keeps as many as chosen.
