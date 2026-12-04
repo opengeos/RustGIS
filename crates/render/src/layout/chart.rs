@@ -273,7 +273,7 @@ fn treemap(
             }
         }
         let entries: Vec<(Rgba, KeyLine)> = laid.iter().filter_map(|b| Some((b.colour, b.keyed.clone()?))).collect();
-        let (needed, _) = treemap_key(None, r, 0.0, &entries, px, ppp, dark);
+        let needed = treemap_key_height(r, &entries, px, ppp);
         if !needed.is_finite() {
             return Err(NoBoxes::Key);
         }
@@ -290,7 +290,7 @@ fn treemap(
             keyed.fill(true);
             let all = lay_boxes(r, (top, room_h), data, look, (px, ppp), comma, &keyed);
             let entries: Vec<(Rgba, KeyLine)> = all.iter().filter_map(|b| Some((b.colour, b.keyed.clone()?))).collect();
-            let (needed, _) = treemap_key(None, r, 0.0, &entries, px, ppp, dark);
+            let needed = treemap_key_height(r, &entries, px, ppp);
             let boxes_h = room_h - if needed > 0.0 { needed + key_gap } else { 0.0 };
             if !needed.is_finite() || (needed > 0.0 && boxes_h < line) {
                 return Err(NoBoxes::Key);
@@ -391,21 +391,9 @@ pub(super) fn treemap_unfit(data: &rustgis_map::layout::ChartData, look: &ChartL
 /// takes (0 without lines, infinite in a chart narrower than a swatch and a gap) and how many lines it
 /// cuts. Without a canvas it only measures.
 fn treemap_key(mut pm: Option<&mut Canvas>, r: Rect, top: f32, entries: &[(Rgba, KeyLine)], px: f32, ppp: f32, dark: Rgba) -> (f32, usize) {
-    if entries.is_empty() {
-        return (0.0, 0);
-    }
-    let size = px * 0.9;
-    let line_h = px * 1.4;
-    let (sw, gap) = (size * 0.8, 2.0 * ppp);
-    let col_gap = 3.0 * gap;
-    if r.width() < sw + gap + 1.0 {
-        return (f32::INFINITY, 0);
-    }
-    let measure = |t: &str| text::measure(t, size / 1.33, false);
-    let widest = entries.iter().map(|(_, (t, _))| sw + gap + measure(t)).fold(0.0_f32, f32::max);
-    let col_w = widest.min(r.width());
-    let cols = (((r.width() + col_gap) / (col_w + col_gap)).floor() as usize).clamp(1, entries.len());
-    let rows = entries.len().div_ceil(cols);
+    let Some(KeyGrid { size, line_h, sw, gap, col_gap, col_w, rows }) = key_grid(r, entries, px, ppp) else {
+        return (if entries.is_empty() { 0.0 } else { f32::INFINITY }, 0);
+    };
     let room = col_w - sw - gap;
     let mut cut = 0;
     for (k, (colour, (t, capped))) in entries.iter().enumerate() {
@@ -421,6 +409,43 @@ fn treemap_key(mut pm: Option<&mut Canvas>, r: Rect, top: f32, entries: &[(Rgba,
         }
     }
     (rows as f32 * line_h, cut)
+}
+
+/// The height a treemap's key of `entries` takes in `r` ([`treemap_key`]), without cutting its
+/// lines: 0 without lines, infinite in a chart narrower than a swatch and a gap.
+fn treemap_key_height(r: Rect, entries: &[(Rgba, KeyLine)], px: f32, ppp: f32) -> f32 {
+    match key_grid(r, entries, px, ppp) {
+        Some(g) => g.rows as f32 * g.line_h,
+        None if entries.is_empty() => 0.0,
+        None => f32::INFINITY,
+    }
+}
+
+/// How a treemap's key lays out its lines ([`treemap_key`]): its text size and line, its swatch and
+/// gaps, its columns' width and how many rows they take. None without lines, or in a chart
+/// narrower than a swatch and a gap.
+struct KeyGrid {
+    size: f32,
+    line_h: f32,
+    sw: f32,
+    gap: f32,
+    col_gap: f32,
+    col_w: f32,
+    rows: usize,
+}
+
+fn key_grid(r: Rect, entries: &[(Rgba, KeyLine)], px: f32, ppp: f32) -> Option<KeyGrid> {
+    let size = px * 0.9;
+    let (sw, gap) = (size * 0.8, 2.0 * ppp);
+    let col_gap = 3.0 * gap;
+    if entries.is_empty() || r.width() < sw + gap + 1.0 {
+        return None;
+    }
+    let measure = |t: &str| text::measure(t, size / 1.33, false);
+    let widest = entries.iter().map(|(_, (t, _))| sw + gap + measure(t)).fold(0.0_f32, f32::max);
+    let col_w = widest.min(r.width());
+    let cols = (((r.width() + col_gap) / (col_w + col_gap)).floor() as usize).clamp(1, entries.len());
+    Some(KeyGrid { size, line_h: px * 1.4, sw, gap, col_gap, col_w, rows: entries.len().div_ceil(cols) })
 }
 
 /// What a treemap's boxes and key are too small for ([`treemap`]): how many of the key's lines are

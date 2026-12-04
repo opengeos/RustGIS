@@ -234,7 +234,7 @@ pub struct ChartLook {
     /// The form it is drawn in, as it is read ([`ElementKind::chart_form`]).
     pub form: ChartForm,
     /// Its values written as their share of the whole ([`ChartData::share`]), as it is read: only
-    /// by a form whose shapes are parts of a whole, and only with `values` on (#2860 part 2).
+    /// by a form whose shapes are parts of a whole; drawn only with `values` on (#2860 part 2).
     pub percent: bool,
     /// What the page shows under it, opaque: its paper, or its element's background over that.
     /// White unless the page that draws it says otherwise; a treemap's ink is chosen over it.
