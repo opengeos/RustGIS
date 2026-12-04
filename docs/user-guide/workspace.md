@@ -351,10 +351,10 @@ Each layer keeps its look:
   other renderers that wrap one are drawn by the one inside. The 2.5D renderer becomes an
   [extrusion](cartography.md#layer-effects): the roofs' colour as the fill, raised by its height
   (a number above 0, a field, or a field times a number above 0, in the layer's units and
-  converted to metres; features whose field holds no number above 0 lie flat, counted, or only said for a large
-  file read in place; another
-  expression, a layer in degrees or a missing field lies flat, and an extrusion the layer had is
-  taken off), walls shaded when its wall shading is on and a cast shadow when its shadow is. The
+  converted to metres; features whose field holds no number above 0 lie flat, counted, or for a
+  layer read in place said without a count; another expression, a layer in degrees or a missing
+  field lies flat, and an extrusion the layer had is taken off), walls shaded when its wall
+  shading is on and a cast shadow when its shadow is. The
   roofs rise straight up RustGIS's oblique view, not at QGIS's angle, and the walls take the
   roofs' colour shaded: both noted.
 - **Symbols**: simple fills, lines and markers with their colours, widths in any unit, offsets,
