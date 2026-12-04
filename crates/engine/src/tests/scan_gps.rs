@@ -2,6 +2,7 @@
 
 use super::layout_credits::Dir;
 use super::*;
+use base64::Engine as _;
 
 /// The GPS notices since `mark`.
 fn said(s: &Session, mark: u64) -> usize {
@@ -25,6 +26,13 @@ fn a_geotagged_jpeg_added_as_a_scan_says_so_also_when_the_project_is_reopened() 
     let mark = again.notice_mark();
     again.run("project.open", &json!({"path": project})).unwrap();
     assert_eq!(said(&again, mark), 1, "{:?}", again.notices_since(mark));
+
+    // Uploaded bytes say it too.
+    let data = base64::engine::general_purpose::STANDARD.encode(std::fs::read(&photo).unwrap());
+    let mut s = Session::new(Project::default());
+    let mark = s.notice_mark();
+    s.run("layer.addDataBytes", &json!({"fileName": "geotagged.jpg", "data": data, "as": "scan"})).unwrap();
+    assert_eq!(said(&s, mark), 1, "{:?}", s.notices_since(mark));
 
     // Added as a photo, its position is used: nothing to say.
     let mut s = Session::new(Project::default());

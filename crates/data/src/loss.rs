@@ -153,7 +153,7 @@ loss_codes! {
         "dropped.photo-position",
         Dropped,
         "A picture's EXIF held a GPS position that was not used: the picture was read as a raster without coordinates.",
-        "To see where it was taken, add it without \"as\": \"scan\", as a point in the photo layer; to place the picture itself, georeference it.",
+        "To see where it was taken, add it without \"as\": \"scan\" and with no world file placing it, as a point in the photo layer; to place the picture itself, georeference it.",
     ),
     DroppedOverLimit => (
         "dropped.over-limit",

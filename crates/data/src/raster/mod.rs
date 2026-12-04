@@ -1850,16 +1850,20 @@ fn read_path_with_placing(path: &Path, subdataset: Option<&str>, crs: Option<&st
     Ok(r)
 }
 
-/// The start of the file at `path`, as far as a JPEG's EXIF reaches: its segment is at most
-/// 64 KiB and comes first, before the picture. Empty when it can't be read again.
+/// The start of the JPEG at `path`, as far as its EXIF can be ([`crate::photo::EXIF_REACH`]);
+/// of another picture only its first two bytes are read. Empty when it can't be read again.
 fn jpeg_head(path: &Path) -> Vec<u8> {
     use std::io::Read;
-    const HEAD: u64 = 128 << 10;
-    let mut head = Vec::new();
-    match crate::provenance::open(path).and_then(|file| file.take(HEAD).read_to_end(&mut head)) {
-        Ok(_) => head,
-        Err(_) => Vec::new(),
-    }
+    let read = || -> std::io::Result<Vec<u8>> {
+        let mut file = crate::provenance::open(path)?;
+        let mut head = vec![0; 2];
+        file.read_exact(&mut head)?;
+        if head == [0xFF, 0xD8] {
+            file.take(crate::photo::EXIF_REACH).read_to_end(&mut head)?;
+        }
+        Ok(head)
+    };
+    read().unwrap_or_default()
 }
 
 /// What a picture read without coordinates says of the GPS position its EXIF holds (a JPEG's,
@@ -3302,8 +3306,25 @@ mod scan_tests {
             assert_eq!(gps_notes(&read_bytes(name, &clean).unwrap()), Vec::<String>::new(), "{name}");
         }
 
-        let dir = std::env::temp_dir().join(format!("rustgis-3689-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
+        struct Gone(std::path::PathBuf);
+        impl Drop for Gone {
+            fn drop(&mut self) {
+                std::fs::remove_dir_all(&self.0).ok();
+            }
+        }
+        let gone = Gone(std::env::temp_dir().join(format!("rustgis-3689-{}", std::process::id())));
+        let dir = &gone.0;
+        std::fs::create_dir_all(dir).unwrap();
+        // The same photo with 192 KiB of other segments before its EXIF, read both ways.
+        let mut late = tagged[..2].to_vec();
+        for _ in 0..3 {
+            late.extend([0xFF, 0xE2, 0xFF, 0xFF]);
+            late.resize(late.len() + 0xFFFF - 2, 0);
+        }
+        late.extend(&tagged[2..]);
+        std::fs::write(dir.join("late.jpg"), &late).unwrap();
+        assert_eq!(gps_notes(&read_bytes("late.jpg", &late).unwrap()).len(), 1);
+        assert_eq!(gps_notes(&read_path(&dir.join("late.jpg")).unwrap()).len(), 1);
         let path = dir.join("g.jpg");
         std::fs::write(&path, &tagged).unwrap();
         let alone = gps_notes(&read_path(&path).unwrap());
@@ -3311,7 +3332,6 @@ mod scan_tests {
         std::fs::write(dir.join("g.prj"), wkt::to_wkt(Crs::LonLat).unwrap()).unwrap();
         let placed = read_path(&path).unwrap();
         let scan = read_path_unplaced(&path, None, None).unwrap();
-        std::fs::remove_dir_all(&dir).ok();
         assert_eq!(alone.len(), 1, "{alone:?}");
         assert!(placed.georeferenced);
         assert_eq!(gps_notes(&placed), Vec::<String>::new());
