@@ -4,23 +4,33 @@ use std::future::Future;
 use std::io::Write;
 use std::pin::Pin;
 use std::rc::Rc;
+use std::sync::Arc;
 use std::task::{Context, Poll};
+use std::time::Duration;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 /// How many replies can wait for a client that has stopped reading before the server waits too.
 const REPLIES_HELD: usize = 16;
+/// And how many bytes of them (a map snapshot alone can run to megabytes); a larger reply waits
+/// until it is the only one queued.
+const BYTES_HELD: u32 = 32 << 20;
+/// How long, after the save, the replies still queued may take to reach the client.
+const DRAIN: Duration = Duration::from_secs(5);
 
 /// The server's input and output when it must save on the way out: `read` waits for framed stdin
-/// or a shutdown signal, and `write` hands each reply to a writer thread, so a client that stops
-/// reading can't hold the server in a write where it never sees the signal. A reply that can't be
-/// written ends the input as end of file does. After the save, `finish` lets the writer deliver
-/// the replies still queued, unless a stop came first or comes while it waits. Both threads may
-/// still be blocked when the main thread exits, so they are detached. Bounded channels limit read-ahead and the replies
-/// held for a client that stops reading; a full one waits for room or a stop, whichever is first.
+/// or a stop, and `write` hands each reply to a writer thread, so a client that stops reading
+/// can't hold the server in a write where it never sees the stop. A stop is a shutdown signal,
+/// or the writer ending because a reply couldn't be written (the client hung up); after one,
+/// `read` reports end of input and `write` fails, so the server saves and exits. The replies held
+/// for a client that stops reading are bounded in number and bytes; past either the server waits
+/// for room or a stop, whichever is first. After the save, `finish` lets the writer deliver the
+/// replies still queued, for up to `DRAIN`, unless a shutdown signal came first or comes
+/// meanwhile. Both threads may still be blocked when the main thread exits, so they are detached.
 #[expect(clippy::type_complexity, reason = "three closures that share one runtime and one set of signal streams")]
 pub(super) fn interruptible_io() -> Result<(impl FnMut() -> Result<Option<String>, Error>, impl FnMut(&str) -> bool, impl FnOnce()), String>
 {
     let setup_error = |error| format!("mcp --save: could not set up shutdown handling: {error}");
-    let runtime = tokio::runtime::Builder::new_current_thread().enable_io().build().map_err(setup_error)?;
+    let runtime = tokio::runtime::Builder::new_current_thread().enable_io().enable_time().build().map_err(setup_error)?;
     let signals = {
         let _enter = runtime.enter();
         #[cfg(unix)]
@@ -34,19 +44,18 @@ pub(super) fn interruptible_io() -> Result<(impl FnMut() -> Result<Option<String
         }
     };
     let (send, mut receive) = tokio::sync::mpsc::channel(1);
-    let hang_up = send.clone();
-    let (reply, mut replies) = tokio::sync::mpsc::channel::<String>(REPLIES_HELD);
+    let (reply, mut replies) = tokio::sync::mpsc::channel::<(String, OwnedSemaphorePermit)>(REPLIES_HELD);
+    let bytes = Arc::new(Semaphore::new(usize::try_from(BYTES_HELD).unwrap_or(usize::MAX)));
     // Closed when the writer thread ends: every queued reply written, or the client gone.
-    let (_writing, mut written) = tokio::sync::oneshot::channel::<()>();
+    let (writing, mut written) = tokio::sync::oneshot::channel::<()>();
     std::thread::Builder::new()
         .name("mcp-stdout".into())
         .spawn(move || {
-            let _writing = _writing;
+            let _writing = writing;
             let mut stdout = std::io::stdout().lock();
-            while let Some(reply) = replies.blocking_recv() {
+            // Each reply's share of the byte budget is given back once it is written.
+            while let Some((reply, _bytes)) = replies.blocking_recv() {
                 if writeln!(stdout, "{reply}").and_then(|()| stdout.flush()).is_err() {
-                    // The client hung up: end the input so the server saves and stops.
-                    let _ = hang_up.blocking_send(Ok(None));
                     break;
                 }
             }
@@ -68,38 +77,46 @@ pub(super) fn interruptible_io() -> Result<(impl FnMut() -> Result<Option<String
 
     let runtime = Rc::new(runtime);
     let signals = Rc::new(RefCell::new(signals));
-    let stopping = Rc::new(Cell::new(false));
-    // A stop signal has arrived (it takes priority over queued input and pending replies).
-    let stopped = {
-        let (signals, stopping) = (Rc::clone(&signals), Rc::clone(&stopping));
+    let signalled = Rc::new(Cell::new(false));
+    // A shutdown signal has arrived (it takes priority over queued input and pending replies).
+    let stop_signal = {
+        let (signals, signalled) = (Rc::clone(&signals), Rc::clone(&signalled));
         move |cx: &mut Context<'_>| {
             if signals.borrow_mut().iter_mut().any(|signal| signal.poll_recv(cx).is_ready()) {
-                stopping.set(true);
+                signalled.set(true);
             }
-            stopping.get()
+            signalled.get()
         }
+    };
+    // The writer thread has ended: remembered, since a finished receiver isn't polled again.
+    let writer_ended = Rc::new(Cell::new(false));
+    let written = Rc::new(RefCell::new(move |cx: &mut Context<'_>| Pin::new(&mut written).poll(cx).is_ready()));
+    let writer_gone = {
+        let writer_ended = Rc::clone(&writer_ended);
+        move |cx: &mut Context<'_>| {
+            if !writer_ended.get() && (written.borrow_mut())(cx) {
+                writer_ended.set(true);
+            }
+            writer_ended.get()
+        }
+    };
+    let stopped = {
+        let (stop_signal, writer_gone) = (stop_signal.clone(), writer_gone.clone());
+        move |cx: &mut Context<'_>| stop_signal(cx) || writer_gone(cx)
     };
     let reply = Rc::new(RefCell::new(Some(reply)));
     let write = {
         let (runtime, stopped, reply) = (Rc::clone(&runtime), stopped.clone(), Rc::clone(&reply));
         move |line: &str| {
             let Some(sender) = reply.borrow().clone() else { return false };
-            let mut line = Some(line.to_string());
+            let size = u32::try_from(line.len()).unwrap_or(u32::MAX).clamp(1, BYTES_HELD);
             runtime.block_on(async {
-                let mut room = std::pin::pin!(sender.reserve());
-                std::future::poll_fn(|cx| {
-                    if stopped(cx) {
-                        return Poll::Ready(false);
-                    }
-                    room.as_mut().poll(cx).map(|permit| match (permit, line.take()) {
-                        (Ok(permit), Some(line)) => {
-                            permit.send(line);
-                            true
-                        }
-                        _ => false,
-                    })
-                })
-                .await
+                let Some(Ok(share)) = until_stopped(&stopped, Arc::clone(&bytes).acquire_many_owned(size)).await else {
+                    return false;
+                };
+                let Some(Ok(room)) = until_stopped(&stopped, sender.reserve()).await else { return false };
+                room.send((line.to_string(), share));
+                true
             })
         }
     };
@@ -118,12 +135,19 @@ pub(super) fn interruptible_io() -> Result<(impl FnMut() -> Result<Option<String
     let finish = move || {
         // No more replies: the writer ends once it has written those queued.
         drop(reply.borrow_mut().take());
-        runtime.block_on(std::future::poll_fn(|cx| {
-            if stopped(cx) {
-                return Poll::Ready(());
-            }
-            Pin::new(&mut written).poll(cx).map(|_| ())
-        }));
+        if signalled.get() {
+            return;
+        }
+        let ended = std::future::poll_fn(|cx| if writer_gone(cx) { Poll::Ready(()) } else { Poll::Pending });
+        runtime.block_on(async {
+            let _ = tokio::time::timeout(DRAIN, until_stopped(&stop_signal, ended)).await;
+        });
     };
     Ok((read, write, finish))
+}
+
+/// `work`, unless a stop comes first (`None`).
+async fn until_stopped<T>(stopped: &impl Fn(&mut Context<'_>) -> bool, work: impl Future<Output = T>) -> Option<T> {
+    let mut work = std::pin::pin!(work);
+    std::future::poll_fn(|cx| if stopped(cx) { Poll::Ready(None) } else { work.as_mut().poll(cx).map(Some) }).await
 }

@@ -1080,19 +1080,20 @@ fn mcp(s: &mut Session, args: &[String]) -> Result<(), String> {
             writeln!(out, "{reply}").and_then(|()| out.flush()).is_ok()
         },
     );
-    if let Some(path) = save {
-        if has_inputs || s.history_position() != initial_history {
-            run(s, "project.saveAs", json!({"path": path}))?;
-        } else {
+    let saved = match save {
+        Some(path) if has_inputs || s.history_position() != initial_history => run(s, "project.saveAs", json!({"path": path})).map(|_| ()),
+        Some(_) => {
             eprintln!("rustgis-cli: nothing to save");
+            Ok(())
         }
-    }
-    // Replies still queued reach a client that is still reading (unless it stops the server).
+        None => Ok(()),
+    };
+    // Replies still queued reach a client that is still reading, whether or not the save worked.
     #[cfg(any(unix, windows))]
     if let Some(finish) = finish {
         finish();
     }
-    Ok(())
+    saved
 }
 
 /// Refuses a `--save` path before the session starts, rather than after the agent's work: one

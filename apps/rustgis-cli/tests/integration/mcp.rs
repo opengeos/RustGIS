@@ -93,6 +93,60 @@ fn mcp_saves_on_sigterm_while_the_client_stops_reading() {
 }
 
 #[test]
+fn mcp_save_keeps_a_change_made_in_an_empty_session() {
+    let dir = TempDir::new("mcp-save-empty-changed");
+    let mut child =
+        command(&dir, &["mcp", "--save", "new.rgis"]).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
+    let crs = json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{
+        "name":"run_command","arguments":{"command":"project.coordinateSystem","params":{"crs":"EPSG:3857"}}
+    }});
+    writeln!(child.stdin.as_mut().unwrap(), "{crs}").unwrap();
+    let out = child.wait_with_output().unwrap();
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{err}");
+    assert!(err.contains("Saved new.rgis"), "{err}");
+    let saved = std::fs::read_to_string(dir.0.join("new.rgis")).unwrap();
+    assert!(saved.contains(r#""coordinate_system":"WebMercator""#), "{saved}");
+}
+
+#[test]
+fn mcp_save_delivers_queued_replies_when_the_save_fails() {
+    let dir = TempDir::new("mcp-save-fails");
+    let folder = dir.0.join("gone");
+    std::fs::create_dir(&folder).unwrap();
+    let mut child = start_server_saving(&dir, "gone/out.rgis");
+    let mut stdin = child.stdin.take().unwrap();
+    for id in 1..21 {
+        writeln!(stdin, "{}", json!({"jsonrpc":"2.0","id":id,"method":"tools/list"})).unwrap();
+    }
+    // The save's folder disappears before the end of input, so the save fails.
+    std::fs::remove_dir(&folder).unwrap();
+    drop(stdin);
+    let out = child.wait_with_output().unwrap();
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(1), "{err}");
+    let ids: Vec<Value> =
+        String::from_utf8_lossy(&out.stdout).lines().map(|l| serde_json::from_str::<Value>(l).unwrap()["id"].clone()).collect();
+    assert_eq!(ids, (1..21).map(Value::from).collect::<Vec<_>>(), "{err}");
+}
+
+#[test]
+fn mcp_save_stops_waiting_for_a_client_that_never_reads() {
+    let dir = TempDir::new("mcp-save-drain-limit");
+    let mut child = start_server(&dir);
+    // stdout stays open and unread: more replies than the pipe holds, fewer than the queue holds,
+    // so the server reaches end of input, saves, then waits for the client only so long.
+    let _unread = child.stdout.take();
+    let mut stdin = child.stdin.take().unwrap();
+    writeln!(stdin, "{}", rename_request()).unwrap();
+    for id in 3..15 {
+        writeln!(stdin, "{}", json!({"jsonrpc":"2.0","id":id,"method":"tools/list"})).unwrap();
+    }
+    drop(stdin);
+    assert_saved_within(child, &dir, std::time::Duration::from_secs(30));
+}
+
+#[test]
 fn mcp_save_delivers_queued_replies_after_end_of_input() {
     let dir = TempDir::new("mcp-save-drain");
     let mut child = start_server(&dir);
@@ -113,12 +167,16 @@ fn mcp_save_delivers_queued_replies_after_end_of_input() {
 }
 
 fn start_server(dir: &TempDir) -> Child {
+    start_server_saving(dir, "out.rgis")
+}
+
+fn start_server_saving(dir: &TempDir, save: &str) -> Child {
     std::fs::write(
         dir.0.join("records.geojson"),
         r#"{"type":"FeatureCollection","features":[{"type":"Feature","properties":{},"geometry":{"type":"Point","coordinates":[0,0]}}]}"#,
     )
     .unwrap();
-    command(dir, &["mcp", "--data", "records.geojson", "--save", "out.rgis"])
+    command(dir, &["mcp", "--data", "records.geojson", "--save", save])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -154,9 +212,13 @@ fn saves_changed_project(name: &str, stop: impl FnOnce(&mut Child)) {
     assert!(replies.next().is_none());
 }
 
-fn assert_saved(mut child: Child, dir: &TempDir) {
+fn assert_saved(child: Child, dir: &TempDir) {
+    assert_saved_within(child, dir, std::time::Duration::from_secs(10));
+}
+
+fn assert_saved_within(mut child: Child, dir: &TempDir, wait: std::time::Duration) {
     // Wait without closing stdin so a signal or failed reply must stop the server on its own.
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    let deadline = std::time::Instant::now() + wait;
     while child.try_wait().unwrap().is_none() {
         if std::time::Instant::now() >= deadline {
             let _ = child.kill();

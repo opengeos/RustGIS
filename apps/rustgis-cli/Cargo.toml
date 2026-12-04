@@ -16,4 +16,4 @@ rustgis-assistant = { workspace = true }
 rustgis-keychain = { workspace = true }
 
 [target.'cfg(any(unix, windows))'.dependencies]
-tokio = { workspace = true, features = ["signal", "sync"] }
+tokio = { workspace = true, features = ["signal", "sync", "time"] }

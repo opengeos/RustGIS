@@ -22,7 +22,7 @@ or stops the server (SIGTERM or SIGINT on Unix, Ctrl+C on Windows). A session st
 `--sample`, `--project` or `--data` saves only after a project change. The server reports the saved
 path or that there is nothing to save on standard error, and exits with an error if saving fails.
 It refuses at the start a path that isn't a `.rgis` file, or an existing file other than the one
-`--project` opened.
+`--project` opened. After the save, replies the client hasn't read yet get up to five seconds to reach it.
 `--sample`, `--project` and repeated `--data` options initialize a private project.
 These options and `--save` cannot be combined with `--attach`, which uses the desktop app's existing project.
 Use absolute paths for data, projects and executables in client configurations: clients may
