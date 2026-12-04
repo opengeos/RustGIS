@@ -1023,7 +1023,7 @@ pub fn halo_reach(width: f32) -> f32 {
 
 /// The widest halo drawn on a picture (pixels; about 64 points at 300 dpi): with the mask held to
 /// the picture and this reach round it, a halo's memory and time stay near the picture's own.
-const MAX_HALO_PX: f32 = 256.0;
+pub(crate) const MAX_HALO_PX: f32 = 256.0;
 
 /// Whether pixel `(x, y)` of `cover` (`w` × `h`) is a seed [`spread`] measures halo distance from:
 /// every pixel the letters mostly cover (`>= 0.5`), and, on strokes thinner than a pixel, the
