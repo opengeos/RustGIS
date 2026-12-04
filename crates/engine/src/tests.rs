@@ -58982,6 +58982,29 @@ fn calculate_field_checks_the_fields_its_calculation_rules_write() {
     assert_eq!(values(&s)[0], (V::Int(2), V::Int(20)));
 }
 
+/// A row holding fewer cells than the layer has fields reads the missing ones as null. Calculate
+/// Field on another field leaves such a cell missing even when a calculation rule writes its field,
+/// so the cell isn't counted as changed, and an allowed combination it is part of isn't checked.
+#[test]
+fn calculate_field_leaves_a_missing_rule_written_cell_unchecked() {
+    let mut s = Session::new(Project::default());
+    let point =
+        json!({"type": "Feature", "properties": {"n": 1, "kind": "z", "tens": 0}, "geometry": {"type": "Point", "coordinates": [0, 0]}});
+    let points = json!({"type": "FeatureCollection", "features": [point]});
+    s.run("layer.addDataText", &json!({"fileName": "calc.geojson", "text": points.to_string()})).unwrap();
+    s.run("data.attributeRule", &json!({"layer": "calc", "name": "Tens", "kind": "calculation", "field": "tens", "expression": "n * 10"}))
+        .unwrap();
+    s.run("data.contingentValues", &json!({"layer": "calc", "name": "Tens by kind", "fields": ["tens", "kind"], "combos": [[0, "a"]]}))
+        .unwrap();
+    let id = s.map().layer_by_name("calc").unwrap().id;
+    let ds = &mut s.map_mut().layer_mut(id).unwrap().dataset;
+    let m = ds.field_index("tens").unwrap();
+    assert_eq!(m, ds.fields.len() - 1, "tens is the last field");
+    ds.features.get_mut(0).unwrap().attrs.truncate(m);
+    let done = s.run("edit.calculateField", &json!({"layer": "calc", "field": "n", "expression": "n + 1"})).unwrap();
+    assert_eq!(done["rows"], 1);
+}
+
 /// Calculate Field's preview refuses a row exactly when Calculate on that row alone is refused,
 /// with its error word for word (#2837): a domain, an allowed combination and a constraint rule,
 /// checked after the calculation rules (a rule writing a field the domain then refuses), and a rule

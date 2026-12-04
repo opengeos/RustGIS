@@ -549,7 +549,10 @@ pub(crate) fn refusal(
     let touched = |fi: usize| match before {
         None => true,
         Some((Was::Row(old), now)) => old.attrs.get(fi) != now.attrs.get(fi),
-        Some((Was::Cells(cells), now)) => cells.iter().any(|(f, old)| *f == fi && Some(old.as_ref()) != now.attrs.get(fi)),
+        // A cell the row doesn't hold reads as null, as the old value recorded for it did.
+        Some((Was::Cells(cells), now)) => {
+            cells.iter().any(|(f, old)| *f == fi && old.as_ref() != now.attrs.get(fi).unwrap_or(&Value::Null))
+        }
     };
     for d in &design.domains {
         if let Some(fi) = ds.field_index(&d.field).filter(|fi| touched(*fi)) {
