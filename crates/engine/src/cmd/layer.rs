@@ -6296,8 +6296,8 @@ fn rows_settled(s: &Session, p: &Value, url: &str, seen: Option<[f64; 4]>, publi
         // Across the antimeridian (west greater than east): rows hold every longitude, so the box
         // is cut on each side of it and laid out as one (`grib::cut`).
         Some(&[Some(w), Some(so), Some(e), Some(n)]) if w > e => {
-            let (lon, lat) = (|x: f64| (-180.0..=180.0).contains(&x), |y: f64| (-90.0..=90.0).contains(&y));
-            if !(lon(w) && lon(e) && lat(so) && lat(n) && so < n) {
+            // `[180, …, -180, …]` is no width at all.
+            if !in_degrees([w, so, e, n]) || e + 360.0 <= w {
                 return Err("bbox is [west, south, east, north] in degrees, or \"view\"".into());
             }
             [w, so, e, n]
@@ -7734,8 +7734,14 @@ fn window_box(s: &Session, p: &Value, seen: Option<[f64; 4]>) -> Result<[f64; 4]
         }
         _ => return Err(NEED.into()),
     };
+    if w < e && in_degrees([w, so, e, n]) { Ok([w, so, e, n]) } else { Err(NEED.into()) }
+}
+
+/// Whether a box's longitudes are within ±180° and its latitudes within ±90°, south below north.
+#[cfg(not(target_arch = "wasm32"))]
+fn in_degrees([w, so, e, n]: [f64; 4]) -> bool {
     let (lon, lat) = (|x: f64| (-180.0..=180.0).contains(&x), |y: f64| (-90.0..=90.0).contains(&y));
-    if w < e && so < n && lon(w) && lon(e) && lat(so) && lat(n) { Ok([w, so, e, n]) } else { Err(NEED.into()) }
+    so < n && lon(w) && lon(e) && lat(so) && lat(n)
 }
 
 /// A window's box as `layer.addUrl` settles it from `p`'s `"bbox"` (the view, or a box in degrees),

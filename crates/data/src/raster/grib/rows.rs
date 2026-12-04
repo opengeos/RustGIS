@@ -419,7 +419,7 @@ fn cut_rows(r: Raster, top: f64, (row0, of): (usize, usize), bbox: [f64; 4], cou
     }
     // A box that reaches more than a cell past the grid (a global grid's edges fall within one of
     // the world's): the layer is smaller than the box, and says so.
-    let (west, east) = frame(bbox[0], bbox[2]);
+    let (west, east) = as_one_run(bbox[0], bbox[2]);
     let (end, south) = (x0 + width as f64 * t.pixel_width, top - of as f64 * dy);
     if west < x0 - t.pixel_width || east > end + t.pixel_width || bbox[1] < south - dy || bbox[3] > top + dy {
         out.lost.push("the box reaches past the record's grid: the layer ends where the grid does".to_string());
@@ -427,26 +427,27 @@ fn cut_rows(r: Raster, top: f64, (row0, of): (usize, usize), bbox: [f64; 4], cou
     Ok(out)
 }
 
-/// A box's west and east as one run of longitudes: east 360° on when the box crosses the
-/// antimeridian (west greater than east).
-fn frame(west: f64, east: f64) -> (f64, f64) {
+/// A box's west and east as one run of longitudes, west to east: east as given, or 360° on when
+/// the box crosses the antimeridian (west greater than east).
+fn as_one_run(west: f64, east: f64) -> (f64, f64) {
     (west, if west > east { east + 360.0 } else { east })
 }
 
 /// The columns of a grid of `w` cells of `dx` from `x0` that a box's longitudes from `west` to
-/// `east` reach into (across the antimeridian when west is greater), west to east: each run's
-/// first and last column and the longitude of its west edge. Past the grid's ends the grid is
-/// looked at again 360° on, and a run there is kept with the one before only where they meet (a
-/// grid round the globe, read across its seam); else the run of more columns is kept, and the
-/// layer ends where the grid does.
-fn column_runs(x0: f64, dx: f64, w: usize, west: f64, east: f64) -> Vec<(usize, usize, f64)> {
-    let (west, east) = frame(west, east);
+/// `east` reach into, west to east: each run's first and last column and the longitude of its west
+/// edge. A box across the antimeridian (west greater than east) looks at the grid again 360° on
+/// past its ends, and a run there is kept with the one before only where they meet (a grid round
+/// the globe, read across its seam); else the run of more columns is kept, and the layer ends where
+/// the grid does. Any other box is one run of the grid as laid out, as before.
+pub(super) fn column_runs(x0: f64, dx: f64, w: usize, west: f64, east: f64) -> Vec<(usize, usize, f64)> {
+    let across = west > east;
+    let (west, east) = as_one_run(west, east);
     let end = x0 + w as f64 * dx;
     let mut runs: Vec<(usize, usize, f64)> = Vec::new();
     let cells = |runs: &[(usize, usize, f64)]| runs.iter().map(|(a, b, _)| b - a + 1).sum::<usize>();
     // The copy 360° west only when the box starts west of the grid, the one 360° east only when it
     // ends east of it: a box at the grid's own edge never reads a column from a copy.
-    let copies = [(west < x0 - dx * 1e-9, -360.0), (true, 0.0), (east > end + dx * 1e-9, 360.0)];
+    let copies = [(across && west < x0 - dx * 1e-9, -360.0), (true, 0.0), (across && east > end + dx * 1e-9, 360.0)];
     for (_, shift) in copies.into_iter().filter(|(look, _)| *look) {
         let x = x0 + shift;
         let Some((a, b)) = span(x, dx, w, west, east) else { continue };

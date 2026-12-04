@@ -57917,6 +57917,7 @@ fn the_rows_of_a_box_of_a_grib_record_are_asked_for_alone() {
         (json!("here"), json!(null), "bbox is [west, south, east, north]"),
         (json!([170, 0, -190, 10]), json!(null), "bbox is [west, south, east, north]"),
         (json!([170, 10, -170, 0]), json!(null), "bbox is [west, south, east, north]"),
+        (json!([180, 0, -180, 10]), json!(null), "bbox is [west, south, east, north]"),
         (json!([10.6, 56.7, 12.4, 59.3]), json!(1000), "doesn't go with \"cellSize\""),
     ] {
         let e = s.run("layer.addUrl", &json!({"url": url, "bytes": [88, 4971], "bbox": bbox, "cellSize": more})).unwrap_err();

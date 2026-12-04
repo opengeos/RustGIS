@@ -1929,6 +1929,12 @@ fn a_box_across_the_antimeridian_is_read_as_one() {
     let (r, _) = by_rows(&g.bytes(), [12.0, 56.7, -170.0, 59.3]);
     assert_eq!((r.width, r.height, r.transform.origin_x), (3, 3, 11.5));
     assert!(r.lost.says("the box reaches past the record's grid: the layer ends where the grid does"), "{:?}", r.lost);
+    // A box that doesn't cross the antimeridian is read as before, never from the grid 360° on:
+    // past the grid's edge, the layer ends where the grid does, and says so.
+    let (r, _) = by_rows(&g.bytes(), [12.0, 56.7, 179.0, 59.3]);
+    assert_eq!((r.width, r.transform.origin_x), (3, 11.5));
+    assert!(r.lost.says("the box reaches past the record's grid: the layer ends where the grid does"), "{:?}", r.lost);
+    assert_eq!(rows::column_runs(0.0, 1.0, 360, -10.0, 20.0), vec![(0, 19, 0.0)]);
     // Across the antimeridian and outside the grid: refused by name.
     let e = cut(read_bytes(&g.bytes(), "t").unwrap(), [100.0, 56.0, -170.0, 58.0]).err().unwrap().to_string();
     assert!(e.contains("is outside the record's grid"), "{e}");
