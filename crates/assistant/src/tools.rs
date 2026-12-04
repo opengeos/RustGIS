@@ -2132,6 +2132,24 @@ mod tests {
             }
         }
         assert!(mismatches.is_empty(), "wrong excerpt for marker length and stored length {mismatches:?}");
+
+        // A marker that crosses the 200-character cut: clipping first would leave its start behind.
+        let marker = "synthetic-marker-for-width-check";
+        let mut leaks = Vec::new();
+        for before in [185, 190, 195, 199] {
+            let stored = format!("{}{marker}{}", "é".repeat(before), "é".repeat(60));
+            let out = public_attribute_text(&stored);
+            let prefix: String = marker.chars().take(5).collect();
+            let mut chars = public_text(stored.clone()).chars().collect::<Vec<_>>().into_iter();
+            let mut expected: String = chars.by_ref().take(200).collect();
+            if chars.next().is_some() {
+                expected.push_str(&format!("… (cut: {} characters in all)", stored.chars().count()));
+            }
+            if out.contains(&prefix) || out != expected {
+                leaks.push(before);
+            }
+        }
+        assert!(leaks.is_empty(), "a marker crossing the cut must be redacted whole, starting at {leaks:?}");
     }
 
     #[test]
