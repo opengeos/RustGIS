@@ -2725,6 +2725,46 @@ fn permission_policy_assistant_full_access_protects_plugin_files() {
     std::fs::remove_dir_all(dir).unwrap();
 }
 
+/// A QGIS style that appears beside a file after the assistant's add is reviewed (#882 piece
+/// 15): at Full access and Project folder access an add that may read a style asks whether or
+/// not one is there yet, so no add is ever let through on a list of the data file's own files and
+/// then reads a style; the user's approval covers a style written after it. An add with
+/// `"qgisStyle": false` keeps its list, runs unasked, and leaves a style written later unread.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn permission_policy_assistant_add_data_asks_before_a_style_can_appear() {
+    let (mut s, root) = saved_in_a_folder("style-later");
+    let data = root.join("project/data.csv");
+    let (ask, _) = assistant(35691);
+    let full = ask.clone().with_access(AssistantAccess::Full);
+    let project = ask.with_access(AssistantAccess::ProjectFolder);
+    let styled = Call::command("layer.addData", json!({"path": data}));
+    let unstyled = Call::command("layer.addData", json!({"path": data, "qgisStyle": false}));
+    let transparency = |s: &Session, r: &Value| s.map().layer(r["layer"].as_u64().unwrap() as u32).map(|l| l.transparency);
+    // No style yet: the add that may read one asks at both levels, and doesn't run unasked.
+    for level in [&full, &project] {
+        pending(&s, level, &styled);
+        assert!(s.run_scoped(level.clone(), &styled).is_err());
+    }
+    // Approved while no style was there, then run after one was written: the approval, given for
+    // an add whose files can't be listed, covers the style it reads.
+    let permit = pending(&s, &full, &styled).allow();
+    assert!(matches!(s.review(&full, &unstyled), Outcome::Allowed));
+    std::fs::write(root.join("project/data.qml"), r#"<qgis version="3.40.0"><layerOpacity>0.4</layerOpacity></qgis>"#).unwrap();
+    let r = s.run_permitted(full.clone(), permit, &styled).unwrap();
+    assert!(r["qgisStyle"]["file"].as_str().is_some_and(|f| f.ends_with("data.qml")), "{r}");
+    assert_eq!(transparency(&s, &r), Some(60.0));
+    // Reviewed with no style read before the style was written: it runs unasked and doesn't read it.
+    let r = s.run_scoped(full.clone(), &unstyled).unwrap();
+    assert!(r.get("qgisStyle").is_none(), "{r}");
+    assert_eq!(transparency(&s, &r), Some(0.0), "an add with no style read leaves the style unread");
+    // With the style there, the add that would read it still asks at both levels.
+    for level in [&full, &project] {
+        pending(&s, level, &styled);
+    }
+    std::fs::remove_dir_all(root).unwrap();
+}
+
 /// A saved project in a folder of its own: files in it, beside it, hidden and, where links can be
 /// made, linked out of it.
 #[cfg(not(target_arch = "wasm32"))]

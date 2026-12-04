@@ -2068,9 +2068,9 @@ fn add_geodatabase(s: &mut Session, p: &Value, path: &str) -> CmdResult {
     Ok(out)
 }
 
+/// The files a local file's reader reads: List Layers in File's, and Add Data's before its style.
 /// Binds readers whose paths are fixed once the input file is known. Folder-based readers can
 /// discover additional files, even when the folder's name ends in a data file's extension.
-/// The files a local file's reader reads: List Layers in File's, and Add Data's before its style.
 fn file_inputs(_: &super::InputContext<'_>, p: &Value) -> Result<super::Inputs, String> {
     let mut inputs = super::Inputs::layers(std::iter::empty());
     let path = Path::new(s_req(p, "path")?);
@@ -2084,6 +2084,8 @@ fn file_inputs(_: &super::InputContext<'_>, p: &Value) -> Result<super::Inputs, 
     Ok(inputs)
 }
 
+/// Add Data's files: its reader's ([`file_inputs`]), unlisted when it may read a QGIS style beside
+/// the file ([`add_data`]).
 fn add_data_inputs(context: &super::InputContext<'_>, p: &Value) -> Result<super::Inputs, String> {
     let mut inputs = file_inputs(context, p)?;
     let path = Path::new(s_req(p, "path")?);
