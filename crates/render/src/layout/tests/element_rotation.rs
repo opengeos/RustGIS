@@ -298,7 +298,10 @@ fn a_region_says_a_turned_element_it_draws_lower() {
     let l = a4(black_box(), (15.0, 20.0, 180.0, 250.0), 90.0);
     let said = region_scale_notice(&l, 600.0, [20.0, 30.0, 30.0, 30.0], "PNG").unwrap();
     assert!(said.contains("turned"), "{said}");
-    assert_eq!(region_scale_notice(&l, 600.0, [0.0, 290.0, 5.0, 5.0], "PNG"), None);
+    // Past all its upright drawing can reach.
+    let mut wide = l.clone();
+    (wide.width, wide.height) = (900.0, 900.0);
+    assert_eq!(region_scale_notice(&wide, 600.0, [890.0, 890.0, 5.0, 5.0], "PNG"), None);
 }
 
 #[test]
@@ -313,4 +316,21 @@ fn a_turned_ellipse_with_a_wide_outline_is_measured_with_its_outline_all_round()
     moved.elements[0].x = 77.3 - 100.0;
     let off = element_off_page(&moved, &moved.elements[0]).expect("off the left edge");
     assert!((off.past[0] - 0.47).abs() < 0.1, "{:?}", off.past);
+}
+
+#[test]
+fn a_region_says_a_turned_element_it_draws_only_the_reach_of() {
+    let arrow: ElementKind = serde_json::from_str(r#"{"NorthArrow": {"frame": 9}}"#).unwrap();
+    let mut l = Layout::new("L", 300.0, 300.0);
+    let id = l.add("N", (149.0, 30.0, 2.0, 240.0), arrow);
+    l.element_mut(id).unwrap().set_rotation(90.0);
+    // Away from its turned box (y 149 to 151), within what its upright drawing can reach.
+    let said = region_scale_notice(&l, 600.0, [140.0, 220.0, 20.0, 30.0], "PNG").unwrap();
+    assert!(said.contains("\"N\""), "{said}");
+}
+
+#[test]
+fn a_vector_pdf_says_no_lowered_resolution_of_a_turned_shape() {
+    let l = a4(black_box(), (15.0, 20.0, 180.0, 250.0), 90.0);
+    assert_eq!(page_scale_notice(&l, 600.0, "PDF"), None);
 }

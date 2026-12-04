@@ -364,15 +364,24 @@ pub fn page_scale_notice(layout: &Layout, dpi: f64, format: &str) -> Option<Stri
     })
 }
 
+/// Whether drawing `area` of `layout`'s page, in millimetres, draws turned element `e`: it is on
+/// the page, and its upright drawing can reach the area. That reaches [`picture_margin`] past its
+/// box, which turned reaches at most √2 times as far past the turned one.
+fn draws_turned(layout: &Layout, e: &rustgis_map::layout::Element, area: [f64; 4]) -> bool {
+    let reach = f64::from(picture_margin(e, 1.0)) * std::f64::consts::SQRT_2;
+    meets(e, [0.0, 0.0, layout.width, layout.height], 0.0) && meets(e, area, reach)
+}
+
 /// What drawing `area` of a page, in millimetres, at `k` pixels a millimetre does to the turned
-/// elements in it whose upright picture would pass the page's budget ([`upright_scale`]): `None`
-/// when none does. An SVG writes a rectangle and an ellipse as shapes, which have no picture.
+/// elements it draws whose upright picture would pass the page's budget ([`upright_scale`]):
+/// `None` when none does. An SVG and a PDF write a rectangle and an ellipse as shapes, which have
+/// no picture.
 fn turned_scale_notice(layout: &Layout, k: f64, area: [f64; 4], format: &str) -> Option<String> {
     let shape = |e: &rustgis_map::layout::Element| matches!(e.kind, ElementKind::Rectangle { .. } | ElementKind::Ellipse { .. });
     let lowered: Vec<String> = layout
         .elements
         .iter()
-        .filter(|e| e.visible && turn_of(e).is_some() && meets(e, area, 0.0) && !(format == "SVG" && shape(e)))
+        .filter(|e| e.visible && turn_of(e).is_some() && draws_turned(layout, e, area) && !(format != "PNG" && shape(e)))
         .filter(|e| upright_scale(e, k) < 1.0 - 1e-6)
         .map(|e| format!("\"{}\" ({})", e.name, e.id))
         .collect();
@@ -774,10 +783,7 @@ fn draw_page(
             // waited for.
             // Nor is one drawn that what is being drawn, a region, doesn't come near.
             let drawn = [bounds.x() as f64, bounds.y() as f64, f64::from(bounds.width()), f64::from(bounds.height())].map(|v| v / k);
-            // Its upright drawing reaches this far past its box, which turned reaches at most
-            // √2 times as far past the turned one.
-            let reach = f64::from(picture_margin(e, 1.0)) * std::f64::consts::SQRT_2;
-            if meets(e, [0.0, 0.0, layout.width, layout.height], 0.0) && meets(e, drawn, reach) {
+            if draws_turned(layout, e, drawn) {
                 let page = (info, env);
                 let kept = (&mut *pending, wait_legends);
                 draw_turned(&mut pm, layout, e, degrees, maps, page, k, bounds, record.as_deref_mut(), (kept, reads), source_error)?;
