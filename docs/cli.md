@@ -226,10 +226,11 @@ claude mcp add rustgis -- rustgis-cli mcp --sample
 
 The private server starts at Ask. Use `--access project` to use the saved project's folder
 or `--access full` for Full access. It refuses actions that need interactive approval. It can
-start a new project or load the sample in its own session at any level.
+start a new project or load the sample in its own session at any level. Use `--save <path>` to
+save the project when the client closes standard input.
 
 To use the already-open desktop project instead, enable its MCP Relay and register
-`rustgis-cli mcp --attach`. Do not combine `--attach` with `--sample`, `--project` or `--data`.
+`rustgis-cli mcp --attach`. Do not combine `--attach` with `--sample`, `--project`, `--data` or `--save`.
 Attached commands follow the desktop app's **Connected agent access** setting. With
 `--attach`, `--yes` applies only to legacy relays.
 

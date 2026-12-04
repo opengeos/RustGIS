@@ -17,9 +17,11 @@ rustgis-cli mcp --attach                # the desktop app that is already open (
 
 The server talks over standard input and output, so you don't start it yourself: you tell your
 agent how to start it (below), and the agent runs it. Each agent gets its own project, held in
-memory until the agent saves it.
+memory. With `--save <path>`, the standalone server saves that project when the client closes
+standard input, even if the agent made no changes. The server reports the saved path on standard
+error and exits with an error if the save fails.
 `--sample`, `--project` and repeated `--data` options initialize a private project.
-They cannot be combined with `--attach`, which uses the desktop app's existing project.
+These options and `--save` cannot be combined with `--attach`, which uses the desktop app's existing project.
 Use absolute paths for data, projects and executables in client configurations: clients may
 start the server in a different working directory.
 
