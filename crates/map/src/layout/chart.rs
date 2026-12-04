@@ -387,15 +387,20 @@ pub struct ChartData {
     /// The value `whole_parts` are parts of: the largest bar's own value above zero, before its
     /// limit; 0 when not worked out (its bars' values are taken then).
     pub share_unit: f64,
+    /// Drawn as parts of a whole, the bars gathered in its Other bar with a value of zero or below,
+    /// which add nothing to its box: they have no area ([`Self::without_area`]).
+    pub gathered_without_area: usize,
 }
 
 impl ChartData {
     /// The bars whose value is zero or below, which a form drawing parts of a whole
-    /// ([`ChartForm::is_whole`]) draws no shape for: they have no area. A value that isn't finite
+    /// ([`ChartForm::is_whole`]) draws no shape for: they have no area; those gathered in its Other
+    /// bar too, which add nothing to its shape. A value that isn't finite
     /// is counted too, as [`treemap`] draws no box for it, though a chart's data holds none (its
     /// statistics past a number's range are left out and counted in `out_of_range`).
     pub fn without_area(&self) -> usize {
         self.bars.iter().filter(|(v, _)| !v.is_finite() || v.partial_cmp(&0.0) != Some(std::cmp::Ordering::Greater)).count()
+            + self.gathered_without_area
     }
 
     /// The share of the whole that `v`, one of its bars' values, is (#2860 part 2), 0 to 1: of every

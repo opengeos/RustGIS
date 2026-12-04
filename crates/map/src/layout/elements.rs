@@ -1338,6 +1338,8 @@ impl ElementKind {
         let share_unit = own().fold(0.0, f64::max);
         let whole_parts = if share_unit > 0.0 { own().map(|v| v / share_unit).sum() } else { 0.0 };
         let mut gathered = None;
+        // Drawn as parts of a whole, the bars an Other bar gathers with a value of zero or below.
+        let mut gathered_without_area = 0;
         // Stacked, the groups an Other bar gathers, whose stretches it adds up.
         let mut rest_groups: Vec<usize> = Vec::new();
         if drawn.len() > limit {
@@ -1354,8 +1356,22 @@ impl ElementKind {
                     }
                 }
                 gathered = t.value(stat);
-                // A gathered statistic past a number's range has no bar: its bars are said.
-                if gathered.is_none() {
+                // Drawn as parts of a whole (#2860 part 2), an Other box is its bars' own values above
+                // zero, as their own boxes would be: a value of zero or below has no area, and is said.
+                let mut none_above_zero = false;
+                if largest_first {
+                    let area = |v: &f64| v.is_finite() && *v > 0.0;
+                    gathered_without_area = rest.iter().filter(|(v, _)| !area(v)).count();
+                    let sum: f64 = rest.iter().map(|(v, _)| *v).filter(area).sum();
+                    none_above_zero = sum == 0.0;
+                    gathered = Some(sum).filter(|s| s.is_finite() && *s > 0.0);
+                }
+                if none_above_zero {
+                    // No Other box: every bar it would gather has no area, and is said so.
+                    gathered_without_area = rest.len();
+                } else if gathered.is_none() {
+                    // A gathered statistic past a number's range has no bar: its bars are said.
+                    gathered_without_area = 0;
                     out_of_range += rest.len();
                 } else if si.is_some() {
                     rest_groups = rest.iter().map(|(_, i)| *i).collect();
@@ -1433,6 +1449,7 @@ impl ElementKind {
             stack_gone,
             whole_parts,
             share_unit,
+            gathered_without_area,
         })
     }
 

@@ -2732,18 +2732,31 @@ fn a_charts_shares_take_in_the_bars_left_out() {
     assert_eq!(chart_share_text(f64::MIN_POSITIVE, None), "< 0.01%");
 }
 
-/// A value below zero gathered in an Other bar doesn't take from the whole (#2860 part 2): the
-/// shares are of every bar's own value above zero, those gathered included.
+/// Drawn as parts of a whole, an Other box is its bars' own values above zero (#2860 part 2), as
+/// their own boxes would be: a value below zero gathered in it neither takes from its box nor from
+/// the whole, and has no area, which is counted. Its share and the others' add up to the whole.
 #[test]
-fn a_share_is_of_the_values_above_zero_gathered_in_other_too() {
+fn an_other_box_is_its_bars_values_above_zero() {
     use rustgis_data::{Dataset, Field, FieldType, Value};
-    let mut ds = Dataset::new("t", rustgis_data::GeometryType::None, vec![Field::new("n", FieldType::Double)]);
-    for n in [10.0, 5.0, -5.0] {
-        ds.push(None, vec![Value::Float(n)]);
+    let of = |values: &[f64], form: &str| {
+        let mut ds = Dataset::new("t", rustgis_data::GeometryType::None, vec![Field::new("n", FieldType::Double)]);
+        for n in values {
+            ds.push(None, vec![Value::Float(*n)]);
+        }
+        chart(serde_json::json!({"field": "n", "form": form, "bars": 2, "other": true})).chart_data(&ds).unwrap()
+    };
+    let near = |a: Option<f64>, b: f64| a.is_some_and(|a| (a - b).abs() < 1e-12);
+    for rest in [-3.0, -5.0] {
+        let d = of(&[10.0, 5.0, rest], "treemap");
+        assert_eq!(bars(&d), vec![(10.0, ""), (5.0, CHART_OTHER)], "{rest}");
+        assert!(near(d.share(10.0), 10.0 / 15.0) && near(d.share(5.0), 5.0 / 15.0), "{rest}");
+        assert_eq!(d.without_area(), 1, "{rest}");
     }
-    let d = chart(serde_json::json!({"field": "n", "form": "treemap", "bars": 2, "other": true})).chart_data(&ds).unwrap();
-    assert_eq!(bars(&d), vec![(10.0, ""), (0.0, CHART_OTHER)]);
-    assert!(d.share(10.0).is_some_and(|s| (s - 10.0 / 15.0).abs() < 1e-12), "{:?}", d.share(10.0));
+    // Bars keep the net value.
+    assert_eq!(bars(&of(&[10.0, 5.0, -3.0], "bars")), vec![(10.0, ""), (2.0, CHART_OTHER)]);
+    // Nothing above zero to gather: no Other box, every bar it would gather counted.
+    let d = of(&[10.0, -1.0, -2.0], "treemap");
+    assert_eq!((bars(&d), d.without_area()), (vec![(10.0, "")], 2));
 }
 
 /// A share is written as a percentage with the chart's decimals (#2860 part 2), and one above

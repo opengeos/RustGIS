@@ -1161,7 +1161,8 @@ Layouts open as tabs next to the maps; while one is open, its groups lead the Pu
   **Color by class** every swatch has the bar colour, so the key reads best with it on. A key line
   wider than the chart is cut short with "…", and a key or a title that leaves the boxes no room
   shows the chart's placeholder: make the box larger. A bar of zero or below has no area and gets
-  no box, which the chart says, and a box drawn under a point across (the gaps between boxes
+  no box, which the chart says; an Other box is the values above zero of the bars it gathers,
+  those of zero or below counted among the bars with no box, and a box drawn under a point across (the gaps between boxes
   taken) isn't drawn to its share: one under a pixel is drawn a pixel across, as a bar is. These
   are losses: each chart says them in one notice, with the code
   [`dropped.chart-shape`](loss-codes.md#dropped.chart-shape), which `--strict` stops on. The boxes
