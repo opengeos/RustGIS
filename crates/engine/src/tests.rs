@@ -59032,6 +59032,29 @@ fn calculate_field_leaves_a_missing_rule_written_cell_unchecked() {
     assert!(left_out(&mut s, "n").is_empty());
 }
 
+/// Calculate Field on a standalone table says a result left out of a row without the field's cell,
+/// as it does on a layer.
+#[test]
+fn calculate_field_on_a_table_says_a_result_left_out() {
+    let mut s = world();
+    s.run("layer.addDataText", &json!({"fileName": "short.csv", "text": "id,visits\n1,3\n2,5\n"})).unwrap();
+    s.run("edit.enable", &json!({"on": true})).unwrap();
+    s.active_layer = None;
+    let i = s.project.tables.iter().position(|t| t.dataset.name == "short").unwrap();
+    let visits = s.project.tables[i].dataset.field_index("visits").unwrap();
+    s.project.tables[i].dataset.features.get_mut(1).unwrap().attrs.truncate(visits);
+    let mark = s.notice_mark();
+    s.run("edit.calculateField", &json!({"table": "short", "field": "visits", "expression": "visits * 2"})).unwrap();
+    let said: Vec<String> = s
+        .notices_since(mark)
+        .iter()
+        .filter(|n| n.loss() == Some(rustgis_data::loss::LossCode::DroppedCalculationResult))
+        .map(|n| n.text.clone())
+        .collect();
+    assert_eq!(said, ["Calculate Field: 1 row has no value for 'visits', so the result was left out there (row 2)"]);
+    assert_eq!(s.project.tables[i].dataset.value(0, visits), &rustgis_data::Value::Int(6));
+}
+
 /// Calculate Field's preview refuses a row exactly when Calculate on that row alone is refused,
 /// with its error word for word (#2837): a domain, an allowed combination and a constraint rule,
 /// checked after the calculation rules (a rule writing a field the domain then refuses), and a rule

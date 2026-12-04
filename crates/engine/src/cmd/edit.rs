@@ -2216,13 +2216,14 @@ fn calculate_table(input: &Dataset, fi: usize, p: &Json) -> Result<(Dataset, Wri
     let ty = input.fields.get(fi).map(|f| f.ty).ok_or("no field")?;
     let expr = ps(p, "expression").map(str::trim).filter(|e| !e.is_empty()).ok_or("expression is required")?;
     let calc = Calculation::parse(expr, input)?;
-    let (out, losses) = evaluate(&calc, input, (0..input.features.len()).collect(), ty)?;
+    let (out, mut losses) = evaluate(&calc, input, (0..input.features.len()).collect(), ty)?;
     let mut result = input.clone();
     rustgis_data::progress::begin(out.len());
     for (r, v) in out {
         rustgis_data::progress::step(1).map_err(|e| e.to_string())?;
-        if let Some(c) = result.features.get_mut(r).and_then(|f| f.attrs.get_mut(fi)) {
-            *c = v;
+        match result.features.get_mut(r).and_then(|f| f.attrs.get_mut(fi)) {
+            Some(c) => *c = v,
+            None => losses.unwritten(r),
         }
     }
     Ok((result, losses))
@@ -2272,10 +2273,8 @@ fn calculate_field(s: &mut Session, p: &Json) -> CmdResult {
         let before = match (whole, old) {
             (Some(row), _) => super::design::Before::Row(row),
             (None, Some(value)) => super::design::Before::Cell { field: fi, value },
-            (None, None) => match l.dataset.features.row(r) {
-                Some(row) => super::design::Before::Row(row.to_feature()),
-                None => continue,
-            },
+            // The missing cell reads as null before and after: no copy of the row.
+            (None, None) => super::design::Before::Cell { field: fi, value: Value::Null },
         };
         changes.push(super::design::Change { before: Some(before), row: Some(r) });
     }
