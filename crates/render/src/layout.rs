@@ -418,7 +418,8 @@ const PICTURE_MARGIN_MM: f64 = 50.0;
 /// it draws far into that margin ([`with_room`]). The first margin is [`PICTURE_MARGIN_MM`] plus
 /// half the box's longer side, which holds whatever is turned about the box's middle, joined to the
 /// rest or not (a compass's `N` over a tall box stands clear of its rose).
-/// Outer `None` means rendering failed; inner `None` means the element's box is off the page.
+/// Outer `None` means rendering failed; inner `None` means the element's box is off the page, or,
+/// turned, that it inks none of it ([`inks_page`]).
 /// A fatal source error is retained for the composed SVG's revision check and error report.
 pub(crate) fn render_element(
     layout: &Layout,
@@ -642,7 +643,7 @@ fn element_bounds(layout: &Layout, id: u32, dpi: f64) -> Option<Option<(tiny_ski
     let e = layout.element(id)?;
     let (w, h, k) = page_geometry(layout, dpi);
     if turn_of(e).is_some() {
-        // Its upright box, whole, when the turned one is on the page.
+        // Its upright box, whole, when turned it inks the page.
         if !inks_page(layout, e) {
             return Some(None);
         }
@@ -1006,8 +1007,10 @@ fn draw_page(
                     });
                     let scale = map.ground_res_at(&cam) / rustgis_geom::PIXEL_M;
                     // A legend wholly off the canvas (off the page, or outside the element asked
-                    // for) shows none of its pictures: nothing to wait for or to be missing.
-                    let on_canvas = element.is_some() || on_page(layout, e);
+                    // for) shows none of its pictures: nothing to wait for or to be missing. A turned
+                    // one drawn alone to be placed shows them only when its box is on the page,
+                    // whatever else of it reaches there.
+                    let on_canvas = (element.is_some() && turn_of(e).is_none()) || on_page(layout, e);
                     // The export's legend clock starts at the first picture actually on its way,
                     // not at the first legend drawn: a ready legend leaves the budget untouched.
                     if wait_legends && on_canvas && tile_legends_pending(map, scale, exclude) {

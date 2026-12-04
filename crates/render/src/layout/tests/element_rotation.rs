@@ -366,3 +366,22 @@ fn a_turned_element_off_the_page_takes_none_of_the_svg_pictures_budget() {
     l.element_mut(id).unwrap().set_rotation(45.0);
     assert_eq!(crate::svg::picture_dpi(&l, 600.0, |_| true), on);
 }
+
+/// A turned legend whose box is off the page, only its background reaching onto it, shows no row:
+/// none is waited for or said left out, as the redraw gate waits for none.
+#[test]
+fn a_turned_legend_off_the_page_says_no_row_left_out() {
+    let map = classes_map(30);
+    let frame: ElementKind =
+        serde_json::from_value(serde_json::json!({"MapFrame": {"map": map.name, "center": {"x": 0, "y": 0}, "scale": 1000000}})).unwrap();
+    let legend: ElementKind = serde_json::from_str(r#"{"Legend": {"frame": 1, "title": "Key", "fit": "AdjustColumns"}}"#).unwrap();
+    let mut l = Layout::new("L", 100.0, 100.0);
+    l.add("Frame", (5.0, 5.0, 40.0, 40.0), frame);
+    let id = l.add("Key", (101.0, 40.0, 20.0, 12.0), legend);
+    let e = l.element_mut(id).unwrap();
+    e.background = Some(rustgis_map::layout::Background { padding: 10.0, ..rustgis_map::layout::Background::filled(Rgba::rgb(255, 0, 0)) });
+    e.set_rotation(90.0);
+    let (pm, left_out) = legend::unfitted_legends(|| render(&l, &mut [map.clone()], 254.0, &PageInfo::default()).unwrap());
+    assert!(rgb(&pm, 960, 460).0 > 200 && rgb(&pm, 960, 460).1 < 60, "its background is drawn");
+    assert!(left_out.is_empty(), "{} said", left_out.len());
+}

@@ -653,9 +653,9 @@ pub fn tile_legends_pending(map: &Map, scale: f64, exclude: &[String]) -> bool {
     pending
 }
 
-/// Whether an element lies at least partly on `layout`'s page. The page's drawing and the redraw
-/// gate ([`legends_pending`]) share this one test, in millimetres, so no drawing resolution can make
-/// them disagree about a legend at the page's edge.
+/// Whether an element's box, as it is turned, lies at least partly on `layout`'s page. A legend's
+/// wait for its pictures and the redraw gate ([`legends_pending`]) share this one test, in
+/// millimetres, so no drawing resolution can make them disagree about a legend at the page's edge.
 pub(super) fn on_page(layout: &Layout, e: &rustgis_map::layout::Element) -> bool {
     meets(e, [0.0, 0.0, layout.width, layout.height], 0.0)
 }
