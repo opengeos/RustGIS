@@ -405,7 +405,8 @@ pub(crate) const LEGEND_LEVEL_KEYS: [(&str, &str, &str); 3] = [
     ("labelBold", "labelColor", "labelSizeFactor"),
 ];
 
-/// The refusal for the first of [`LEGEND_LEVEL_KEYS`] given to an element other than a legend.
+/// The refusal for the first of [`LEGEND_LEVEL_KEYS`], a weight, a colour or a size, given to an
+/// element other than a legend.
 pub(in crate::cmd::layout) fn only_legend_levels(p: &Value) -> Result<(), String> {
     let mut keys = LEGEND_LEVEL_KEYS.iter().flat_map(|&(bold, color, size)| [bold, color, size]);
     keys.find(|k| p.get(*k).is_some_and(|v| !v.is_null())).map_or(Ok(()), |k| Err(format!("only legends take {k}")))
@@ -431,7 +432,7 @@ pub(crate) fn legend_styles_param(p: &Value, current: LegendStyles) -> Result<Le
         let times = match p.get(size) {
             None => current.size,
             Some(Value::Null) => None,
-            Some(v) => Some(v.as_f64().filter(|v| LEGEND_LEVEL_SIZE.contains(v)).ok_or_else(|| {
+            Some(v) => LegendLevel::own_size(v.as_f64().filter(|v| LEGEND_LEVEL_SIZE.contains(v)).ok_or_else(|| {
                 format!("{size} is a number of times its usual size, {} to {}", LEGEND_LEVEL_SIZE.start(), LEGEND_LEVEL_SIZE.end())
             })?),
         };

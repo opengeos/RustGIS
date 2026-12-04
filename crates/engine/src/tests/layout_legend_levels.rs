@@ -422,3 +422,52 @@ fn a_larger_title_says_the_lines_it_loses() {
     let said: Vec<&str> = s.notices_since(mark).iter().map(|n| n.text.as_str()).collect();
     assert!(said.iter().any(|t| !t.starts_with("the legend")), "{said:?}");
 }
+
+/// A size of 1 is the usual one: it draws as none, so nothing is saved or required for it.
+#[test]
+fn a_size_of_one_is_stored_as_unset() {
+    let sized = |saved: Value| saved["requires"].as_array().is_some_and(|r| r.contains(&json!("layout-legend-level-size")));
+    let (mut s, legend) = laid_out();
+    for key in SIZE_KEYS {
+        update(&mut s, legend, json!({key: 2})).unwrap();
+        update(&mut s, legend, json!({key: 1})).unwrap();
+        assert_eq!(styles(&s, legend), Value::Null, "{key}");
+    }
+    let added = s.run("layout.addElement", &json!({"kind": "legend", "labelSizeFactor": 1.0})).unwrap()["element"].as_u64().unwrap();
+    assert_eq!(styles(&s, added), Value::Null);
+    assert!(!sized(serde_json::to_value(&s.project).unwrap()));
+    let mut p = Project::default();
+    p.tasks.push(
+        serde_json::from_value(
+            json!({"name": "t", "title": "t", "steps": [{"title": "s", "command": "layout.update", "params": {"element": 3, "labelSizeFactor": 1}}]}),
+        )
+        .unwrap(),
+    );
+    assert!(!sized(serde_json::to_value(&p).unwrap()));
+    // A file that says 1 says nothing either, and is no repair.
+    let mut layout = serde_json::to_value(&s.project.layouts[0]).unwrap();
+    let elements = layout["elements"].as_array_mut().unwrap();
+    elements.iter_mut().find(|e| e["id"] == json!(legend)).unwrap()["kind"]["Legend"]["styles"] = json!({"label": {"size": 1}});
+    let mut layout: rustgis_map::layout::Layout = serde_json::from_value(layout).unwrap();
+    let repairs = layout.clamp();
+    assert_eq!((repairs.styles_unread, repairs.elements_adjusted), (0, 0));
+    assert!(!layout.element(legend as u32).unwrap().kind.legend_uses_styles());
+}
+
+/// A box that holds the legend at its usual sizes says what it loses at a larger one.
+#[test]
+fn a_larger_size_is_what_makes_a_legend_not_fit() {
+    for key in SIZE_KEYS {
+        let (mut s, legend) = laid_out();
+        s.run("layer.symbology", &json!({"layer": "Countries", "type": "unique", "field": "continent"})).unwrap();
+        let said = |s: &mut Session, params: Value| {
+            s.notices.clear();
+            update(s, legend, params).unwrap();
+            s.notices.iter().any(|n| n.text.starts_with("the legend"))
+        };
+        // The shortest box that holds it, by a key that checks the fit and changes no size.
+        let h = (20..600).find(|h| !said(&mut s, json!({"w": 150, "h": h, "labelBold": null}))).expect("a box that holds it");
+        assert!(said(&mut s, json!({key: 2})), "{key} at {h} mm");
+        assert!(!said(&mut s, json!({key: null})), "{key} at {h} mm");
+    }
+}

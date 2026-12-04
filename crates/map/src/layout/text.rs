@@ -72,6 +72,11 @@ pub struct LegendLevel {
 pub const LEGEND_LEVEL_SIZE: std::ops::RangeInclusive<f64> = 0.5..=3.0;
 
 impl LegendLevel {
+    /// The size a level keeps for `size` times its usual one: none for 1, which is the usual.
+    pub fn own_size(size: f64) -> Option<f64> {
+        (size != 1.0).then_some(size)
+    }
+
     /// How many times its usual size the level's text is drawn at.
     pub fn factor(self) -> f32 {
         self.size.map_or(1.0, |s| s as f32)
@@ -139,8 +144,10 @@ pub(super) fn de_legend_styles<'de, D: serde::Deserializer<'de>>(d: D) -> Result
             Some(_) => *damaged = true,
         }
         if let Some(size) = values.remove("size").filter(|s| !s.is_null()) {
-            level.size = size.as_f64();
-            *damaged |= level.size.is_none();
+            match size.as_f64() {
+                Some(size) => level.size = LegendLevel::own_size(size),
+                None => *damaged = true,
+            }
         }
         if let Some(color) = values.remove("color").filter(|c| !c.is_null()) {
             level.color = serde_json::from_value(color).ok();

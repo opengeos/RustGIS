@@ -625,7 +625,7 @@ Layouts open as tabs next to the maps; while one is open, its groups lead the Pu
   - **Their sizes** (`"titleSizeFactor"`, `"layerNameSizeFactor"` and `"labelSizeFactor"`, 0.5 to 3,
     set from scripts): how many times its usual size each of the three is drawn at, on top of the
     legend's `"textSize"`, which a **Fit** still picks for all of them together. A larger level's
-    rows, and the room its title takes, grow with it; a smaller one's keep their height. `null`
+    rows, and the room its title takes, grow with it; a smaller one's keep their height. `null`, or 1,
     gives a level its usual size. A project with a size set can't be opened by an older RustGIS.
   - **Font** (`"font"` and `"fallback"`, sans-serif by default; **Font** and **Fallback** in the
     Format pane): the family of all its texts, the title, subtitle, layer names, class labels and
