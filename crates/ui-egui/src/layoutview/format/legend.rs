@@ -258,8 +258,8 @@ fn level_row(
     let LevelRow { level, caption, keys: [size_key, bold_key, color_key], names: [size_name, bold_name, ink_name, color_name], usual } =
         row;
     ui.label(caption);
-    // Two lines: the four controls don't fit the pane's width in one, and a wrapped row inside the
-    // grid is drawn over the next.
+    // A line each for the size and weight, the check and the colour button: more beside each other
+    // don't fit the pane's width, and a wrapped row inside the grid is drawn over the next.
     ui.vertical(|ui| {
         ui.horizontal(|ui| {
             let current = level.size.unwrap_or(1.0) * 100.0;
@@ -300,7 +300,8 @@ fn level_row(
                 // Unticked, it starts at the legend's ink, so the page only changes once one is picked.
                 update(app, json!({color_key: (!follows).then(|| ink.hex())}));
             }
-            let Some(color) = level.color else { return };
+        });
+        if let Some(color) = level.color {
             let mut c = crate::theme::c32(color);
             let r = crate::widgets::color_button(ui, &mut c);
             r.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), color_name));
@@ -308,7 +309,7 @@ fn level_row(
                 crate::widgets::one_step_per_press(app, &r);
                 update(app, json!({color_key: crate::theme::rgba(c).hex()}));
             }
-        });
+        }
     });
     ui.end_row();
 }

@@ -4963,7 +4963,8 @@ fn a_legends_level_colour_is_taken_at_the_legends_ink_and_given_back() {
             expected[i].color = Some(ink.map_or(rustgis_engine::map::layout::INK, |hex| Rgba::from_hex(hex).unwrap()));
             assert_eq!(levels(&h, li, legend), expected, "{check}");
             assert_eq!(h.state().session.undo_depth(), undo + 1, "{check}: one step");
-            assert!(h.query_by_label(button).is_some(), "{button}");
+            // On its own line: beside the check it is cut off once the words run longer (AGENTS.md "Reach").
+            assert!(h.get_by_label(button).rect().top() >= h.get_by_role_and_label(Role::CheckBox, check).rect().bottom(), "{button}");
             h.get_by_role_and_label(Role::CheckBox, check).click();
             h.run_steps(3);
             assert_eq!(levels(&h, li, legend), before, "{check}");
