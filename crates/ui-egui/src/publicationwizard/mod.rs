@@ -24,8 +24,8 @@ pub(crate) use review::land_left;
 use review::{Preview, drop_stale_preview, review_step};
 use rustgis_engine::Session;
 use rustgis_engine::cmd::layout::{
-    MAX_PUBLICATION_LINES, MAX_PUBLICATION_TEXT, PUBLICATION_HEADINGS, PUBLICATION_MAX_PANEL_LABEL, PUBLICATION_MAX_PANELS,
-    PUBLICATION_MOSAIC, PUBLICATION_PROFILES, publication_default_reference, publication_style_accent,
+    MAX_PUBLICATION_LINES, MAX_PUBLICATION_TEXT, PUBLICATION_MAX_PANEL_LABEL, PUBLICATION_MAX_PANELS, PUBLICATION_MOSAIC,
+    PUBLICATION_PROFILES, SheetLanguage, publication_style_accent,
 };
 use rustgis_engine::geom::Extent;
 use rustgis_engine::map::Map;
@@ -281,6 +281,11 @@ impl Draft {
         if !self.name.trim().is_empty() {
             p["name"] = json!(self.name.trim());
         }
+        // The sheet's own words in the interface's language, when a sheet is written in it (#3740).
+        let language = sheet_language();
+        if language != SheetLanguage::ENGLISH {
+            p["language"] = json!(language.code);
+        }
         let reference: Vec<&str> = lines(&self.reference).collect();
         if self.no_reference || !reference.is_empty() {
             p["reference"] = json!(if self.no_reference { Vec::new() } else { reference });
@@ -335,7 +340,7 @@ impl Draft {
         let given = |i: usize| self.left_out(Field::Heading(i)).is_none() && !self.headings[i].trim().is_empty();
         let Some(last) = (0..self.headings.len()).rev().find(|&i| given(i)) else { return Vec::new() };
         (0..=last)
-            .map(|i| if given(i) { self.headings[i].trim() } else { PUBLICATION_HEADINGS.get(i).copied().unwrap_or_default() })
+            .map(|i| if given(i) { self.headings[i].trim() } else { sheet_language().headings.get(i).copied().unwrap_or_default() })
             .collect()
     }
 
@@ -518,6 +523,12 @@ fn figure_note(ui: &mut egui::Ui) {
 /// A style's default accent as an egui colour, falling back to `fallback` if the style is unknown.
 fn style_accent(style: &str, fallback: egui::Color32) -> egui::Color32 {
     publication_style_accent(style).map_or(fallback, |c| egui::Color32::from_rgb(c.r(), c.g(), c.b()))
+}
+
+/// The language a sheet made here writes its own words in (#3740): the interface's when a sheet
+/// is written in it, else English. Its headings, reference and decimal mark are the defaults shown.
+pub(crate) fn sheet_language() -> SheetLanguage {
+    SheetLanguage::of(i18n::current().code()).unwrap_or(SheetLanguage::ENGLISH)
 }
 
 /// How the wizard names the credit line `layout.publication` writes when none is given: kept as a

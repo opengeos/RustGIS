@@ -82,7 +82,8 @@ impl Default for Elements {
             scale_bar: true,
             veil: true,
             frame_grid: true,
-            comma: false,
+            // The decimal mark the sheet's language writes (#3740).
+            comma: sheet_language().comma,
             north_style: ArrowStyle::default(),
             scale_units: ScaleUnits::default(),
             scale_style: ScaleBarStyle::default(),
@@ -285,7 +286,8 @@ impl Draft {
             ("scaleBar", scale_bar),
             ("grid", (!e.frame_grid).then(|| "none".into())),
             ("veil", (!e.veil && self.usable(Control::Veil, s)).then(|| false.into())),
-            ("decimal", e.comma.then(|| ",".into())),
+            // Given where it isn't the language's own (#3740).
+            ("decimal", (e.comma != sheet_language().comma).then(|| if e.comma { ",".into() } else { ".".into() })),
         ] {
             if let Some(value) = value {
                 p[key] = value;

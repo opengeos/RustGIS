@@ -206,6 +206,11 @@ pub(in crate::cmd::layout) fn publication_inputs(input: &crate::cmd::InputContex
             inputs.file_places = Some(vec![path.into()]);
         }
     }
+    // Another map's inset (#3739) is framed by that map's layers.
+    if let Some(other) = ps(p, "locatorMap").and_then(|n| s.project.maps.iter().find(|m| m.name.eq_ignore_ascii_case(n.trim()))) {
+        inputs.maps.push(other.instance_id());
+        inputs.layers.extend(other.layers.iter().filter(|l| other.shows(l)).map(|l| (other.instance_id(), l.id)));
+    }
     if locators.contains(&Locator::Globe) {
         if let Some(old) = locator_orphan(input).and_then(|i| s.project.maps.get(i)) {
             inputs.maps.push(old.instance_id());

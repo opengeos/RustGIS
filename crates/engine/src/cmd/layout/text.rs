@@ -158,6 +158,16 @@ pub(in crate::cmd::layout) fn say_text_fit(s: &mut Session, li: usize, id: u32, 
         Some(ElementKind::ScaleBar { .. }) => true,
         _ => return,
     };
+    // A scale bar of asked divisions longer than its box (#3741): drawn whole, past its edge.
+    if bar
+        && let Some(needed) = s.project.layouts.get(li).and_then(|l| {
+            let e = l.element(id)?;
+            rustgis_render::layout::scale_bar_needed_width_mm(l, &s.project.maps, e).map(|w| (w, e.w, e.name.clone()))
+        })
+    {
+        let (needed, w, name) = needed;
+        s.warn(format!("{name}: its divisions need a box {needed:.1} mm wide; drawn past its {w:.1} mm box's right edge"));
+    }
     let Some(loss) = text_fit_loss(s, li, id) else { return };
     // A scale bar's labels (#2581): its box too small for them, or one off the page.
     let notices = if bar {

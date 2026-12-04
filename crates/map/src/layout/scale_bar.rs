@@ -101,6 +101,9 @@ impl ScaleBarStyle {
 
 /// The most divisions a scale bar has.
 pub const MAX_SCALE_DIVISIONS: usize = 10;
+/// The longest division a scale bar is asked for, in its units (#3741): past any bar a page draws
+/// (a million kilometres in metres).
+pub const MAX_SCALE_DIVISION_VALUE: f64 = 1e9;
 
 pub(super) fn divisions() -> usize {
     4

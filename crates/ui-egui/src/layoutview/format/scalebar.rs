@@ -33,6 +33,7 @@ pub(super) fn scale_bar_rows(
         unit_label_position,
         decimals,
         fit,
+        division_value,
         font,
         font_name,
         halo,
@@ -157,6 +158,36 @@ pub(super) fn scale_bar_rows(
         })
         .response
         .labelled_by(input_label.id);
+    ui.end_row();
+    // A division of a length asked for (#3741): ticked, it starts from the one drawn, and the fit
+    // above isn't read.
+    let input_label = ui.label(tl!("Fixed division length"));
+    ui.horizontal(|ui| {
+        let mut on = division_value.is_some();
+        let hover = tl!("Each division this long, in the bar's units (metres with automatic units), whatever the box's width");
+        if ui.checkbox(&mut on, "").labelled_by(input_label.id).on_hover_text(hover).changed() {
+            let value = if on {
+                rustgis_engine::render::layout::scale_bar_division(layout, &app.session.project.maps, e).map_or(json!(100.0), |v| json!(v))
+            } else {
+                Value::Null
+            };
+            update(app, json!({"divisionValue": value}));
+        }
+        if let Some(current) = *division_value {
+            let mut v = current;
+            let drag = Dragged::lend(ui, drag_key("divisionValue"), &mut v);
+            let r = ui.add(
+                egui::DragValue::new(&mut v)
+                    .update_while_editing(false)
+                    .range(0.001..=rustgis_engine::map::layout::MAX_SCALE_DIVISION_VALUE)
+                    .speed(current.abs() * 0.01)
+                    .max_decimals(3),
+            );
+            if drag.settled(ui, &r, &mut v) && (v - current).abs() > 1e-9 {
+                update(app, json!({"divisionValue": v}));
+            }
+        }
+    });
     ui.end_row();
     // Unticked, the bar prints no unit; ticked again, the label typed before
     // it was hidden (kept for the session), else the unit's abbreviation.

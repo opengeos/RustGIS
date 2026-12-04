@@ -257,6 +257,10 @@ mod layout_north_font;
 #[path = "tests/layout_scale_font.rs"]
 mod layout_scale_font;
 
+#[path = "tests/layout_publication_sheet_options.rs"]
+mod layout_publication_sheet_options;
+#[path = "tests/layout_scale_division.rs"]
+mod layout_scale_division;
 /// A scale bar's halo (#3633).
 #[path = "tests/layout_scale_halo.rs"]
 mod layout_scale_halo;
@@ -22602,6 +22606,21 @@ fn a_layouts_page_takes_a_colour() {
     assert_eq!(paper(&s), None);
     let saved = serde_json::to_value(&s.project).unwrap();
     assert!(saved["layouts"].as_array().unwrap().last().unwrap().get("paper").is_none());
+}
+
+/// An unknown basemap is refused with the names there are, and "none" means blank (#3742).
+#[test]
+fn an_unknown_basemap_names_the_basemaps() {
+    let mut s = Session::new(Project::default());
+    let e = s.run("map.basemap", &json!({"name": "nope"})).unwrap_err();
+    assert!(e.contains("'nope'"), "{e}");
+    for b in rustgis_map::Basemap::ALL {
+        assert!(e.contains(b.code()), "{e} misses {}", b.code());
+    }
+    assert!(e.ends_with("atlas or blank"), "{e}");
+    s.run("map.basemap", &json!({"name": "paper"})).unwrap();
+    s.run("map.basemap", &json!({"name": "None"})).unwrap();
+    assert_eq!(s.map().basemap, rustgis_map::Basemap::Blank);
 }
 
 /// A blank basemap's paper colour (#2532): kept until null or another basemap, opaque #RRGGBB only,

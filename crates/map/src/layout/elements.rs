@@ -116,6 +116,12 @@ pub enum ElementKind {
         /// What gives way when the bar's length does not fit its box.
         #[serde(default, skip_serializing_if = "is_default")]
         fit: ScaleBarFit,
+        /// The length of each division in its units, metres with automatic units (#3741): the
+        /// bar has `divisions` of exactly this length whatever its box's width, and `fit` isn't
+        /// read. `None`, the fit decides it; left out then, so layouts saved before keep their
+        /// bytes. Above 0 and at most [`MAX_SCALE_DIVISION_VALUE`].
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        division_value: Option<f64>,
         /// The numbers' and unit's family, as a text's `font`; left out when sans.
         #[serde(default, skip_serializing_if = "is_sans")]
         font: FontFamily,
@@ -749,6 +755,7 @@ impl ElementKind {
             unit_label_position: UnitLabelPosition::default(),
             decimals: None,
             fit: ScaleBarFit::default(),
+            division_value: None,
             font: FontFamily::Sans,
             font_name: None,
             halo: TextHalo::default(),
@@ -1061,6 +1068,12 @@ impl ElementKind {
     /// without and save it again without.
     pub fn scale_bar_uses_halo(&self) -> bool {
         matches!(self, ElementKind::ScaleBar { halo, .. } if halo.on)
+    }
+
+    /// Whether this is a scale bar with a division's length asked for (#3741): an older reader
+    /// would fit another bar to its box and save it again without the length.
+    pub fn scale_bar_uses_division_value(&self) -> bool {
+        matches!(self, ElementKind::ScaleBar { division_value: Some(_), .. })
     }
 
     /// Whether this is a table with its fields chosen, its text sized or its header left off
