@@ -10482,6 +10482,9 @@ fn a_treemaps_crowded_boxes_are_counted() {
     assert_eq!(chart_crowded(&longest, &look, 2000.0, 2000.0), None);
     // A box narrower than a swatch has no room for a key.
     assert_eq!(chart_crowded(&long, &look, 0.5, 20.0), Some(Crowded::TreemapKey));
+    // Lower than a line of text, a treemap without title, names or values needs no key: it draws.
+    let bare = rustgis_map::layout::ChartData { bars: vec![(3.0, String::new()), (2.0, String::new())], ..Default::default() };
+    assert_eq!(chart_crowded(&bare, &look, 60.0, 3.0), None);
     // Unlabelled and without values, a box has nothing to write.
     let bare = rustgis_map::layout::ChartData { labelled: false, ..names(2) };
     assert_eq!(chart_crowded(&bare, &look, 30.0, 30.0), None);

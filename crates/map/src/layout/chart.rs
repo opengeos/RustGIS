@@ -380,11 +380,12 @@ pub struct ChartData {
     pub whole: usize,
     /// Its stack field isn't in the layer (deleted since, say): its bars are drawn whole.
     pub stack_gone: bool,
-    /// The values above zero of the bars past its limit, left out, added up as parts of
-    /// `share_unit` (#2860 part 2): the whole its shares are of takes them in ([`Self::share`]).
-    pub left_out_parts: f64,
-    /// The value `left_out_parts` are parts of: the largest above zero of the bars left out; 0
-    /// with none left out.
+    /// The whole its shares are of (#2860 part 2, [`Self::share`]): every bar's own value above
+    /// zero, before its limit, those left out or gathered in an Other bar included, added up as
+    /// parts of `share_unit`.
+    pub whole_parts: f64,
+    /// The value `whole_parts` are parts of: the largest bar's own value above zero, before its
+    /// limit; 0 when not worked out (its bars' values are taken then).
     pub share_unit: f64,
 }
 
@@ -398,22 +399,30 @@ impl ChartData {
     }
 
     /// The share of the whole that `v`, one of its bars' values, is (#2860 part 2), 0 to 1: of every
-    /// value above zero, those of the bars left out past its limit included, so leaving bars out
-    /// doesn't make the others' shares larger. None for a value of zero or below, which has no
-    /// shape in a form drawing parts of a whole, or one that isn't finite.
+    /// bar's own value above zero, those past its limit included, left out or gathered in an Other
+    /// bar ([`Self::whole_parts`]), so leaving bars out doesn't make the others' shares larger, nor
+    /// a value below zero gathered with them. Without a whole worked out, its bars' values above
+    /// zero. A share too small for a number is the smallest there is, never 0. None for a value of
+    /// zero or below, which has no shape in a form drawing parts of a whole, or one that isn't finite.
     pub fn share(&self, v: f64) -> Option<f64> {
         if !(v.is_finite() && v > 0.0) {
             return None;
         }
-        let positive = || self.bars.iter().map(|(b, _)| *b).filter(|b| b.is_finite() && *b > 0.0);
-        let unit = positive().fold(self.share_unit, f64::max);
-        if unit.is_nan() || unit <= 0.0 {
+        // As parts of the largest value, so values near the largest number add up without passing it.
+        let (unit, whole) = if self.share_unit > 0.0 {
+            (self.share_unit, self.whole_parts)
+        } else {
+            let positive = || self.bars.iter().map(|(b, _)| *b).filter(|b| b.is_finite() && *b > 0.0);
+            let unit = positive().fold(0.0, f64::max);
+            if unit.is_nan() || unit <= 0.0 {
+                return None;
+            }
+            (unit, positive().map(|b| b / unit).sum::<f64>())
+        };
+        if whole.is_nan() || whole <= 0.0 {
             return None;
         }
-        // As parts of the largest value, so values near the largest number add up without passing it.
-        let left_out = if self.share_unit > 0.0 { self.left_out_parts * (self.share_unit / unit) } else { 0.0 };
-        let whole: f64 = positive().map(|b| b / unit).sum::<f64>() + left_out;
-        (whole > 0.0).then(|| (v / unit / whole).clamp(0.0, 1.0))
+        Some((v / unit / whole).clamp(f64::MIN_POSITIVE, 1.0))
     }
 }
 

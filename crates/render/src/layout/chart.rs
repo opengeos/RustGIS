@@ -196,8 +196,9 @@ fn treemap(
     let mut key_h = 0.0_f32;
     let mut settled = None;
     for _ in 0..=data.bars.len() + 1 {
+        // A key needs the boxes a line of room at least; with none, they take what there is.
         let boxes_h = room_h - if key_h > 0.0 { key_h + key_gap } else { 0.0 };
-        if boxes_h < line {
+        if key_h > 0.0 && boxes_h < line {
             return Err(NoBoxes::Key);
         }
         let laid = lay_boxes(r, (top, boxes_h), data, look, (px, ppp), comma);

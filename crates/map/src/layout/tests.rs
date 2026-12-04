@@ -2714,10 +2714,9 @@ fn a_charts_shares_take_in_the_bars_left_out() {
     assert_eq!(cut.left_out, 3);
     let (first, _) = cut.bars[0];
     assert!(cut.share(first).is_some_and(|s| (s - first / whole).abs() < 1e-12), "{:?}", cut.share(first));
-    // Gathered, the shares add up to the whole.
+    // Gathered in an Other bar, the same whole: W's sum below zero doesn't take from it.
     let other = group(serde_json::json!({"bars": 3, "other": true}));
-    let sum: f64 = other.bars.iter().filter_map(|(v, _)| other.share(*v)).sum();
-    assert!((sum - 1.0).abs() < 1e-12, "{sum}");
+    assert!(other.share(first).is_some_and(|s| (s - first / whole).abs() < 1e-12), "{:?}", other.share(first));
     // None for a value without area; values at the largest number halve the whole between them.
     let near = ChartData { bars: vec![(f64::MAX, "a".into()), (f64::MAX, "b".into())], ..Default::default() };
     assert_eq!(near.share(f64::MAX), Some(0.5));
@@ -2725,8 +2724,26 @@ fn a_charts_shares_take_in_the_bars_left_out() {
         assert_eq!(near.share(v), None, "{v}");
     }
     // Left out past the limit at the largest number too: a third each.
-    let past = ChartData { left_out_parts: 1.0, share_unit: f64::MAX, ..near };
+    let past = ChartData { whole_parts: 3.0, share_unit: f64::MAX, ..near };
     assert!(past.share(f64::MAX).is_some_and(|s| (s - 1.0 / 3.0).abs() < 1e-12));
+    // A share too small for a number is the smallest there is, written as less than the least shown.
+    let tiny = ChartData { bars: vec![(1e308, "a".into()), (1e-200, "b".into())], ..Default::default() };
+    assert_eq!(tiny.share(1e-200), Some(f64::MIN_POSITIVE));
+    assert_eq!(chart_share_text(f64::MIN_POSITIVE, None), "< 0.01%");
+}
+
+/// A value below zero gathered in an Other bar doesn't take from the whole (#2860 part 2): the
+/// shares are of every bar's own value above zero, those gathered included.
+#[test]
+fn a_share_is_of_the_values_above_zero_gathered_in_other_too() {
+    use rustgis_data::{Dataset, Field, FieldType, Value};
+    let mut ds = Dataset::new("t", rustgis_data::GeometryType::None, vec![Field::new("n", FieldType::Double)]);
+    for n in [10.0, 5.0, -5.0] {
+        ds.push(None, vec![Value::Float(n)]);
+    }
+    let d = chart(serde_json::json!({"field": "n", "form": "treemap", "bars": 2, "other": true})).chart_data(&ds).unwrap();
+    assert_eq!(bars(&d), vec![(10.0, ""), (0.0, CHART_OTHER)]);
+    assert!(d.share(10.0).is_some_and(|s| (s - 10.0 / 15.0).abs() < 1e-12), "{:?}", d.share(10.0));
 }
 
 /// A share is written as a percentage with the chart's decimals (#2860 part 2), and one above

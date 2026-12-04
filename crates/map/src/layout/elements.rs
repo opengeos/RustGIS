@@ -1332,8 +1332,11 @@ impl ElementKind {
         }
         let limit = (*bars).clamp(1, MAX_CHART_BARS);
         let mut left_out = 0;
-        // The values above zero of the bars left out, as parts of the largest of them (#2860 part 2).
-        let (mut left_out_parts, mut share_unit) = (0.0, 0.0);
+        // The whole a share is of (#2860 part 2): every bar's own value above zero, before the limit
+        // leaves bars out or gathers them, as parts of the largest.
+        let own = || drawn.iter().map(|(v, _)| *v).filter(|v| v.is_finite() && *v > 0.0);
+        let share_unit = own().fold(0.0, f64::max);
+        let whole_parts = if share_unit > 0.0 { own().map(|v| v / share_unit).sum() } else { 0.0 };
         let mut gathered = None;
         // Stacked, the groups an Other bar gathers, whose stretches it adds up.
         let mut rest_groups: Vec<usize> = Vec::new();
@@ -1359,11 +1362,6 @@ impl ElementKind {
                 }
             } else {
                 left_out = drawn.len() - limit;
-                let past = || drawn.iter().skip(limit).map(|(v, _)| *v).filter(|v| v.is_finite() && *v > 0.0);
-                share_unit = past().fold(0.0, f64::max);
-                if share_unit > 0.0 {
-                    left_out_parts = past().map(|v| v / share_unit).sum();
-                }
                 drawn.truncate(limit);
             }
         }
@@ -1433,7 +1431,7 @@ impl ElementKind {
             key_gathered,
             whole,
             stack_gone,
-            left_out_parts,
+            whole_parts,
             share_unit,
         })
     }
