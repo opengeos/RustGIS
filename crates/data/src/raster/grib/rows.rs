@@ -360,8 +360,8 @@ pub fn cut(r: Raster, bbox: [f64; 4]) -> Result<Raster> {
 
 /// [`cut`] of `r`, rows `row0..` of a grid of `of` rows whose north edge is at `top`. `counted`:
 /// `None` where `r` is of simple packing without a bitmap ([`Rows::read`]'s), where a cell without
-/// a value is one past `f32`'s range, so those are counted over the cells kept; else where a
-/// count of values past it was made (`"in the whole record"`), said without the number.
+/// a value is one past `f32`'s range, so those are counted over the cells kept; else where the
+/// count of values past it was made (`"in the whole record"`, `"in the rows read"`), said with it.
 fn cut_rows(r: Raster, top: f64, (row0, of): (usize, usize), bbox: [f64; 4], counted: Option<&str>) -> Result<Raster> {
     let (t, w, h) = (r.transform, r.width as usize, r.height as usize);
     let dy = -t.pixel_height;
@@ -409,12 +409,16 @@ fn cut_rows(r: Raster, top: f64, (row0, of): (usize, usize), bbox: [f64; 4], cou
         out.rounded_some = r.rounded.iter().map(|n| *n > 0).collect();
     }
     out.lost = r.lost;
-    if out.lost.iter().any(|n| n.as_str().contains(PAST)) {
+    let said: Vec<String> = out.lost.texts().filter(|t| t.contains(PAST)).map(String::from).collect();
+    if !said.is_empty() {
         out.lost.retain(|n| !n.as_str().contains(PAST));
         let past = out.bands.iter().flat_map(|b| &b.data).filter(|v| v.is_nan()).count();
         if let Some(counted) = counted {
-            let said = format!("values {PAST} {counted} have no value: any among the box's cells are empty");
-            out.lost.push(crate::loss::Note::loss(crate::loss::LossCode::DroppedValue, said));
+            // The count made over more cells than the box keeps, said as theirs.
+            for text in said {
+                let text = format!("{}: any among the box's cells are empty", text.replacen(PAST, &format!("{PAST} {counted}"), 1));
+                out.lost.push(crate::loss::Note::loss(crate::loss::LossCode::DroppedValue, text));
+            }
         } else if past > 0 {
             out.lost.push(past_note(past as u64));
         }

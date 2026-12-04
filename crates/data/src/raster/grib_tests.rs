@@ -1728,7 +1728,7 @@ fn values_past_f32_are_counted_in_the_box() {
     // Read whole and cut, the count would be the record's: said as the record's, without one.
     let whole = cut(read_bytes(&g.bytes(), "t").unwrap(), BOX).unwrap();
     let said =
-        "values past the range of 32-bit floats (±3.4 × 10^38) in the whole record have no value: any among the box's cells are empty";
+        "1 value past the range of 32-bit floats (±3.4 × 10^38) in the whole record has no value: any among the box's cells are empty";
     assert_eq!(past(&whole), vec![said.to_string()]);
     // Row 1, column 1 too: one of the two is in the box.
     x[6] = 1;
@@ -1853,14 +1853,21 @@ fn the_rows_of_a_record_with_a_bitmap_are_the_whole_record_cut() {
     g.keep = Some((0..30).map(|k| !(10..20).contains(&k)).collect());
     let (r, _) = by_rows(&g.bytes(), [10.6, 57.6, 12.4, 58.4]);
     assert!(r.height == 1 && r.bands[0].data.iter().all(|v| v.is_nan()), "{:?}", r.bands[0].data);
-    // Values past `f32`'s range among the rows read: said as the rows', without a count, since
-    // masked cells have no value either.
+    // Values past `f32`'s range among the rows read: counted over them, not over the box's cells,
+    // since masked cells have no value either; none said for values in range.
+    let past = |r: &Raster| r.lost.texts().filter(|t| t.contains("32-bit floats")).map(String::from).collect::<Vec<_>>();
+    let rows_of = |file: &[u8]| {
+        let Plan::Rows(rows) = planned(file, BOX1).0 else { panic!("read whole") };
+        rows.read(&file[rows.run.0 as usize..=rows.run.1 as usize], "t").unwrap()
+    };
     let mut g = G1::new(5, 6, vec![1; n]);
-    (g.e, g.keep) = (130, Some(keep));
-    let Plan::Rows(rows) = planned(&g.bytes(), BOX1).0 else { panic!("read whole") };
-    let r = rows.read(&g.bytes()[rows.run.0 as usize..=rows.run.1 as usize], "t").unwrap();
-    let said = "values past the range of 32-bit floats (±3.4 × 10^38) in the rows read have no value: any among the box's cells are empty";
-    assert!(r.lost.says(said), "{:?}", r.lost);
+    (g.e, g.keep) = (130, Some(keep.clone()));
+    // Rows 1 to 3 (points 5 to 19), masked: every third point and points 10 to 14; 7 kept.
+    let said =
+        "7 values past the range of 32-bit floats (±3.4 × 10^38) in the rows read have no value: any among the box's cells are empty";
+    assert_eq!(past(&rows_of(&g.bytes())), vec![said.to_string()]);
+    g.e = 0;
+    assert!(past(&rows_of(&g.bytes())).is_empty());
 }
 
 /// Headers longer than the first read (here, a bitmap of 5,000 octets): read on where the
