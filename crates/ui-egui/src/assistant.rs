@@ -297,7 +297,9 @@ fn remembered_access(app: &RustGisApp, key: &str) -> AssistantAccess {
     let saved = app.services.load_pref.as_ref().and_then(|load| load(key));
     match saved.as_deref() {
         Some("project") if !cfg!(target_arch = "wasm32") => AssistantAccess::ProjectFolder,
-        None if !cfg!(any(target_arch = "wasm32", target_os = "android", target_os = "ios")) => AssistantAccess::ProjectFolder,
+        None if app.chrome.is_none() && !cfg!(any(target_arch = "wasm32", target_os = "android", target_os = "ios")) => {
+            AssistantAccess::ProjectFolder
+        }
         _ => AssistantAccess::Ask,
     }
 }
@@ -400,8 +402,8 @@ pub(crate) fn outside_access_picker(ui: &mut egui::Ui, label: &str, level: Assis
     .inner
 }
 
-/// Why the chosen level acts as Ask just now, if it does: Project folder without a folder.
-pub fn access_note(app: &mut RustGisApp) -> Option<&'static str> {
+/// The explanation and colour when Project folder access falls back to Ask.
+pub fn access_note(app: &mut RustGisApp, theme: &crate::theme::Tokens) -> Option<(&'static str, egui::Color32)> {
     if app.assistant.access != AssistantAccess::ProjectFolder {
         return None;
     }
@@ -411,9 +413,9 @@ pub fn access_note(app: &mut RustGisApp) -> Option<&'static str> {
     }
     match app.assistant.folder.as_ref()?.1 {
         Ok(()) => None,
-        Err(NoProjectFolder::Unsaved) => Some(tl!("This project isn't saved, so it has no folder: the assistant asks, as at Ask.")),
+        Err(NoProjectFolder::Unsaved) => Some((tl!("Asks before opening or writing files until the project is saved."), theme.text_dim)),
         Err(NoProjectFolder::TooBroad) => {
-            Some(tl!("The project is saved in your home folder or above it, so the assistant asks, as at Ask."))
+            Some((tl!("The project is saved in your home folder or above it, so the assistant asks, as at Ask."), theme.amber))
         }
     }
 }
