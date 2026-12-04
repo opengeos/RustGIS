@@ -186,7 +186,7 @@ fn a_saved_style_with_a_label_guide_requires_it() {
     for layer in [guided, classed] {
         let mut project = Project::default();
         project.styles = vec![style_of(&layer)];
-        assert!(project.required_capabilities().contains(&"label-guide"));
+        assert!(header(&project.saved_text(None).unwrap().0).contains(&"label-guide".to_string()));
     }
 }
 
