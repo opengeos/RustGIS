@@ -1205,7 +1205,7 @@ impl Agent {
             };
             completion.resume(s);
             let answer = read.and_then(|read| rustgis_engine::cmd::reads::read_land(s, read));
-            a.turn_has_late_edit |= answer.as_ref().is_ok_and(tools::pending_edit);
+            a.turn_has_late_edit |= answer.as_ref().is_ok_and(|result| tools::pending_call_edit(s, &call, result));
             let answer = completion.finish_with_budget(s, answer, a.config.tool_output_token_limit);
             let (content, error) = match answer {
                 Ok(text) => (text, false),
@@ -1381,6 +1381,7 @@ impl Agent {
         }
         if agent != "subagent" || thread.is_some() {
             let (result, error) = self.delegate_to_thread(agent, thread, task);
+            self.turn_has_late_edit |= !error;
             self.record_front(result.clone(), result, error);
             return self.drain(s);
         }

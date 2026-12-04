@@ -591,7 +591,7 @@ fn run_with_budget_inner(
             None => s.run_scoped(scope, &engine),
         }
         .map_err(|e| Failure::Clean(error_with_notices(e, s, &said, tokens)))?;
-        let pending = pending_edit(&result);
+        let pending = pending_call_edit(s, call, &result);
         return Ok((command_result(s, result, &before, &said, tokens), pending));
     }
     if permit.is_some() {
@@ -600,8 +600,14 @@ fn run_with_budget_inner(
     s.with_scope(scope, |s| run_read(s, call, tokens))?.map(|content| (content, false)).map_err(Failure::Plain)
 }
 
-pub(crate) fn pending_edit(result: &Value) -> bool {
+pub(crate) fn pending_call_edit(s: &Session, call: &ToolCall, result: &Value) -> bool {
+    let id = if call.name == "run_tool" { "gp.run" } else { call.args.get("command").and_then(Value::as_str).unwrap_or_default().trim() };
+    pending_edit(s, id, result)
+}
+
+fn pending_edit(s: &Session, id: &str, result: &Value) -> bool {
     result.get("pending").and_then(Value::as_bool) == Some(true)
+        && s.registry.get(id).map_or_else(|| id.starts_with(rustgis_engine::plugins::PREFIX), |spec| spec.changes_project())
 }
 
 fn run_read(s: &mut Session, call: &ToolCall, tokens: usize) -> Result<String, String> {
@@ -913,7 +919,10 @@ fn run_script(s: &mut Session, call: &ToolCall, tokens: usize, scope: Scope, per
     match r {
         Ok(v) => {
             let ran = v.get("ran").and_then(Value::as_array);
-            let pending = ran.into_iter().flatten().filter_map(|line| line.get("result")).any(pending_edit);
+            let pending = ran.into_iter().flatten().any(|line| {
+                let id = line.get("command").and_then(Value::as_str).unwrap_or_default();
+                line.get("result").is_some_and(|result| pending_edit(s, id, result))
+            });
             let last = ran.and_then(|r| r.last()).and_then(|l| l.get("result")).cloned().unwrap_or(Value::Null);
             let added = with_new_layers(json!({}), s, &before).get("layersAdded").cloned().unwrap_or_else(|| json!([]));
             let out = json!({"success": true, "result": last, "lines": ran.map_or(0, Vec::len), "layersAdded": added,
@@ -1538,6 +1547,19 @@ pub fn context(s: &Session) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn pending_token_requests_do_not_block_reply_undo() {
+        let mut s = Session::new(rustgis_engine::Project::default());
+        let pending = json!({"id": "test-connection", "pending": true});
+        for id in ["connection.generateToken", "connection.tokenStatus"] {
+            assert!(!pending_edit(&s, id, &pending), "{id} cannot edit the project");
+        }
+
+        let id = "layer.addUrl";
+        let pending = s.run_leaving_downloads(id, &json!({"url": "https://example.org/cities.geojson"})).unwrap();
+        assert!(pending_edit(&s, id, &pending));
+    }
+
     /// Returned tool and fetch errors are cleaned before active patterns can damage URLs;
     /// successful values and the original call remain outside the generated-error projection.
     #[cfg(not(target_arch = "wasm32"))]

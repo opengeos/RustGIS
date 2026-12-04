@@ -4346,6 +4346,25 @@ fn acp_agents_are_put_in_a_mode_that_works_and_asks_or_acts_alone() {
 }
 
 #[test]
+fn background_delegation_marks_the_reply_as_potentially_editing_later() {
+    let mut s = sample();
+    let mut a = Agent::new(cfg("openai"), &s);
+    a.set_harnesses(vec![crate::acp::AgentSpec::from_id("claude-code").unwrap()]);
+    a.set_agents_auto(true);
+    assert!(matches!(a.ask("Rename the cities and delegate the rest.", &s), Step::Send(_)));
+    let call = calls("delegate", json!({"task": "Update the map", "agent": "claude-code"}));
+    assert!(matches!(a.receive(a.generation(), ok(call), &mut s), Step::Send(_)));
+    assert_eq!(a.receive(a.generation(), ok(say("The agent is working on it.")), &mut s), Step::Done);
+    assert!(a.threads()[0].working);
+    assert!(a.turn_has_late_edit());
+
+    assert!(matches!(a.ask("Send a follow-up.", &s), Step::Send(_)));
+    let call = calls("delegate", json!({"task": "Update the map", "thread": "claude-code-1"}));
+    assert!(matches!(a.receive(a.generation(), ok(call), &mut s), Step::Send(_)));
+    assert!(!a.turn_has_late_edit(), "a refused follow-up did not start new work");
+}
+
+#[test]
 fn the_assistant_hands_tasks_to_agent_threads_in_the_background() {
     use crate::acp::AgentSpec;
     let claude = AgentSpec::from_id("claude-code").unwrap();
