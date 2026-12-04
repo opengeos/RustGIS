@@ -1664,9 +1664,9 @@ fn read_path_placing(path: &Path, world: bool) -> Result<Raster> {
     if world && matches!(ext.as_str(), "tif" | "tiff" | "png" | "jpg" | "jpeg") {
         r = apply_world_file(path, r);
     }
-    // Asked once the world file has had its say: a picture it places lost nothing.
-    if !r.georeferenced && matches!(ext.as_str(), "png" | "jpg" | "jpeg") {
-        r.lost.extend(unused_gps(&jpeg_head(path)));
+    // A picture its world file placed lost nothing by leaving its GPS position unused.
+    if r.georeferenced {
+        r.lost.retain(|n| n.loss != Some(crate::loss::LossCode::DroppedPhotoPosition));
     }
     r.source = Some(path.display().to_string());
     Ok(r)
@@ -1898,26 +1898,10 @@ fn read_path_with_placing(path: &Path, subdataset: Option<&str>, crs: Option<&st
     Ok(r)
 }
 
-/// The start of the JPEG at `path`, as far as its EXIF can be ([`crate::photo::EXIF_REACH`]);
-/// of another picture only its first two bytes are read. Empty when it can't be read again.
-fn jpeg_head(path: &Path) -> Vec<u8> {
-    use std::io::Read;
-    let read = || -> std::io::Result<Vec<u8>> {
-        let mut file = crate::provenance::open(path)?;
-        let mut head = vec![0; 2];
-        file.read_exact(&mut head)?;
-        if head == [0xFF, 0xD8] {
-            file.take(crate::photo::EXIF_REACH).read_to_end(&mut head)?;
-        }
-        Ok(head)
-    };
-    read().unwrap_or_default()
-}
-
-/// What a picture read without coordinates says of the GPS position its EXIF holds (a JPEG's,
-/// whatever its name says): it is placed over the view or by hand, not there.
-fn unused_gps(head: &[u8]) -> Option<crate::loss::Note> {
-    let (lon, lat) = crate::photo::read_exif(head)?.position?;
+/// What a picture read without coordinates says of the GPS position its EXIF block holds: it is
+/// placed over the view or by hand, not there.
+fn unused_gps(exif: &[u8]) -> Option<crate::loss::Note> {
+    let (lon, lat) = crate::photo::read_exif_block(exif)?.position?;
     Some(crate::loss::Note::loss(
         crate::loss::LossCode::DroppedPhotoPosition,
         format!(
@@ -2022,7 +2006,7 @@ pub fn read_scan<R: std::io::BufRead + std::io::Seek>(name: &str, source: R) -> 
 
 /// [`read_scan`], holding at most `max` samples (the tests' small limit exercises the reduction).
 fn read_scan_limited<R: std::io::BufRead + std::io::Seek>(name: &str, mut source: R, max: usize) -> Result<Raster> {
-    use image::DynamicImage as D;
+    use image::{DynamicImage as D, ImageDecoder as _};
     use std::io::SeekFrom;
     let fail = |e: &dyn std::fmt::Display| DataError::Format(format!("{name}: {e}"));
     let too_large = || fail(&"the picture is too large to open: save it as a TIFF, which is read at a reduced size");
@@ -2039,11 +2023,19 @@ fn read_scan_limited<R: std::io::BufRead + std::io::Seek>(name: &str, mut source
     let mut reader = image::ImageReader::new(source).with_guessed_format().map_err(|e| fail(&e))?;
     let mut limits = image::Limits::default();
     limits.max_alloc = Some(allowance);
-    reader.limits(limits);
-    let img = reader.decode().map_err(|e| match e {
+    reader.limits(limits.clone());
+    let refused = |e: image::ImageError| match e {
         image::ImageError::Limits(_) => too_large(),
         e => fail(&e),
-    })?;
+    };
+    let jpeg = reader.format() == Some(image::ImageFormat::Jpeg);
+    let mut decoder = reader.into_decoder().map_err(refused)?;
+    // The picture's own buffer is charged to the allowance, as `ImageReader::decode` does.
+    limits.reserve(decoder.total_bytes()).map_err(refused)?;
+    decoder.set_limits(limits).map_err(refused)?;
+    // The EXIF a JPEG's headers hold, whatever its name says.
+    let exif = if jpeg { decoder.exif_metadata().map_err(refused)? } else { None };
+    let img = D::from_decoder(decoder).map_err(refused)?;
     let img = if matches!(
         img,
         D::ImageLuma8(_)
@@ -2081,6 +2073,7 @@ fn read_scan_limited<R: std::io::BufRead + std::io::Seek>(name: &str, mut source
     r.georeferenced = false;
     r.overview = (k > 1).then_some((w, h));
     r.step = k;
+    r.lost.extend(exif.as_deref().and_then(unused_gps));
     Ok(r)
 }
 
@@ -2286,11 +2279,7 @@ pub fn read_bytes(file_name: &str, bytes: &[u8]) -> Result<Raster> {
             }
         }
         "tif" | "tiff" => geotiff::read(std::io::Cursor::new(bytes), &name),
-        "png" | "jpg" | "jpeg" => {
-            let mut r = read_scan(&name, std::io::Cursor::new(bytes))?;
-            r.lost.extend(unused_gps(bytes));
-            Ok(r)
-        }
+        "png" | "jpg" | "jpeg" => read_scan(&name, std::io::Cursor::new(bytes)),
         "asc" => {
             let text = std::str::from_utf8(bytes).map_err(|_| DataError::Format("not a text file".into()))?;
             ascii::read(text, &name, None)
@@ -3403,6 +3392,39 @@ mod scan_tests {
         assert!(placed.georeferenced);
         assert_eq!(gps_notes(&placed), Vec::<String>::new());
         assert_eq!(gps_notes(&scan).len(), 1);
+    }
+
+    /// A JPEG's GPS notice comes from the EXIF its decoder found, however far into the headers it
+    /// is, from a path or from bytes.
+    #[test]
+    fn a_jpeg_with_a_far_exif_still_says_its_gps_position_was_not_used() {
+        struct Gone(std::path::PathBuf);
+        impl Drop for Gone {
+            fn drop(&mut self) {
+                std::fs::remove_dir_all(&self.0).ok();
+            }
+        }
+        let gone = Gone(std::env::temp_dir().join(format!("rustgis-far-exif-{}", std::process::id())));
+        std::fs::create_dir_all(&gone.0).unwrap();
+        let tagged = crate::photo::example(true, (43.467_157, "N"), (11.885_126, "E"));
+        let after = |lead: Vec<u8>| [&tagged[..2], &lead, &tagged[2..]].concat();
+        let said: Vec<_> = [
+            // Fill bytes before the EXIF marker, past 16 MiB.
+            ("fill.jpg", after(vec![0xFF; 17 << 20])),
+            // More small segments before the EXIF than a header walk looks at.
+            ("segments.jpg", after([0xFF, 0xE2, 0x00, 0x04, 0, 0].repeat(300))),
+            // A JPEG whatever its name says.
+            ("named.png", tagged.clone()),
+        ]
+        .into_iter()
+        .map(|(name, bytes)| {
+            let path = gone.0.join(name);
+            std::fs::write(&path, &bytes).unwrap();
+            let from_bytes = gps_notes(&read_bytes(name, &bytes).unwrap()).len();
+            (name, from_bytes, gps_notes(&read_path(&path).unwrap()).len())
+        })
+        .collect();
+        assert_eq!(said, [("fill.jpg", 1, 1), ("segments.jpg", 1, 1), ("named.png", 1, 1)]);
     }
 
     #[test]
