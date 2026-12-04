@@ -68,10 +68,11 @@ fn a_division_too_long_for_its_box_says_the_width_it_needs() {
 #[test]
 fn a_division_value_is_a_length_above_zero_for_a_scale_bar() {
     let (mut s, id) = barred(50.0, json!({}));
-    for bad in [json!(0), json!(-5), json!("200"), json!(2e9)] {
+    for bad in [json!(0), json!(-5), json!("200"), json!(2e9), json!(1e-9)] {
         let e = s.run("layout.update", &json!({"element": id, "divisionValue": bad})).unwrap_err();
-        assert!(e.contains("divisionValue is a length above 0"), "{bad}: {e}");
+        assert!(e.contains("divisionValue is a length from 0.001 to 1e9"), "{bad}: {e}");
     }
+    s.run("layout.update", &json!({"element": id, "divisionValue": 0.001})).unwrap();
     let e = s.run("layout.addElement", &json!({"kind": "text", "divisionValue": 200})).unwrap_err();
     assert!(e.contains("divisionValue"), "{e}");
     let frame = s.project.layouts[0].first_frame().unwrap();
@@ -126,7 +127,12 @@ fn a_division_value_requires_its_capability() {
 /// layout's repairs, so opening the file says so.
 #[test]
 fn a_saved_division_out_of_range_is_repaired_and_counted() {
-    for (saved, read) in [(-5.0, None), (0.0, None), (5e12, Some(rustgis_map::layout::MAX_SCALE_DIVISION_VALUE))] {
+    for (saved, read) in [
+        (-5.0, None),
+        (0.0, None),
+        (5e12, Some(rustgis_map::layout::MAX_SCALE_DIVISION_VALUE)),
+        (1e-9, Some(rustgis_map::layout::MIN_SCALE_DIVISION_VALUE)),
+    ] {
         let (s, id) = barred(50.0, json!({}));
         let mut l = s.project.layouts[0].clone();
         let Some(ElementKind::ScaleBar { division_value, .. }) = l.elements.iter_mut().find(|e| e.id == id).map(|e| &mut e.kind) else {

@@ -533,7 +533,7 @@ Layouts open as tabs next to the maps; while one is open, its groups lead the Pu
   *Adjust width* keeps the divisions and draws the bar only as wide as they need
   (`"subdivisions":4,"divisionsBeforeZero":1,"labelPosition":"below","unitLabel":"Kilometres","unitLabelPosition":"afterBar","decimals":1,"fit":"adjustWidth"`).
   **Fixed division length** gives each division a length of your choosing in the bar's units
-  (metres with automatic units), such as two divisions of 200 m (`"divisions":2,"divisionValue":200`):
+  (metres with automatic units, from 0.001 to 10⁹), such as two divisions of 200 m (`"divisions":2,"divisionValue":200`):
   the bar is as long as they make it whatever its box's width, and the fit isn't read, so a series
   of sheets at one scale shares one bar. A bar longer than its box is drawn whole past the box's
   right edge, and a warning gives the width the box needs; `"divisionValue": null` gives the fit

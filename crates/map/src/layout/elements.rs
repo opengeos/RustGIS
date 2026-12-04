@@ -119,7 +119,7 @@ pub enum ElementKind {
         /// The length of each division in its units, metres with automatic units (#3741): the
         /// bar has `divisions` of exactly this length whatever its box's width, and `fit` isn't
         /// read. `None`, the fit decides it; left out then, so layouts saved before keep their
-        /// bytes. Above 0 and at most [`MAX_SCALE_DIVISION_VALUE`].
+        /// bytes. From [`MIN_SCALE_DIVISION_VALUE`] to [`MAX_SCALE_DIVISION_VALUE`].
         #[serde(default, skip_serializing_if = "Option::is_none")]
         division_value: Option<f64>,
         /// The numbers' and unit's family, as a text's `font`; left out when sans.

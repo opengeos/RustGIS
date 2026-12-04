@@ -818,7 +818,9 @@ impl Layout {
                     *divisions = (*divisions).clamp(1, MAX_SCALE_DIVISIONS);
                     // A division of no length (0 or below, only a hand-edited file has one) gives
                     // the fit back; a longer one than any bar draws is held to the most.
-                    *division_value = division_value.filter(|v| v.is_finite() && *v > 0.0).map(|v| v.min(MAX_SCALE_DIVISION_VALUE));
+                    *division_value = division_value
+                        .filter(|v| v.is_finite() && *v > 0.0)
+                        .map(|v| v.clamp(MIN_SCALE_DIVISION_VALUE, MAX_SCALE_DIVISION_VALUE));
                     *text_size = layout_text_in_range(*text_size, SCALE_BAR_TEXT_PT);
                     // One part is the whole division: saved as none, it asks for no details.
                     *subdivisions = if *subdivisions == 1 { 0 } else { (*subdivisions).min(MAX_SCALE_SUBDIVISIONS) };

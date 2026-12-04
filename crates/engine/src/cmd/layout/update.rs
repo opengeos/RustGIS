@@ -124,10 +124,10 @@ pub(in crate::cmd::layout) fn restyle(kind: &ElementKind, p: &Value) -> Result<O
                 None => *division_value,
                 Some(Value::Null) => None,
                 Some(v) => match v.as_f64() {
-                    Some(n) if n.is_finite() && n > 0.0 && n <= MAX_SCALE_DIVISION_VALUE => Some(n),
+                    Some(n) if (MIN_SCALE_DIVISION_VALUE..=MAX_SCALE_DIVISION_VALUE).contains(&n) => Some(n),
                     _ => {
                         return Err(format!(
-                            "divisionValue is a length above 0 and at most {MAX_SCALE_DIVISION_VALUE:e} in the bar's units (metres with auto units), or null for the fit"
+                            "divisionValue is a length from {MIN_SCALE_DIVISION_VALUE} to {MAX_SCALE_DIVISION_VALUE:e} in the bar's units (metres with auto units), or null for the fit"
                         ));
                     }
                 },

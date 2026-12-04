@@ -179,7 +179,7 @@ pub(super) fn scale_bar_rows(
             let r = ui.add(
                 egui::DragValue::new(&mut v)
                     .update_while_editing(false)
-                    .range(0.001..=rustgis_engine::map::layout::MAX_SCALE_DIVISION_VALUE)
+                    .range(rustgis_engine::map::layout::MIN_SCALE_DIVISION_VALUE..=rustgis_engine::map::layout::MAX_SCALE_DIVISION_VALUE)
                     .speed(current.abs() * 0.01)
                     .max_decimals(3),
             );

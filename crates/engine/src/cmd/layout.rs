@@ -13,9 +13,9 @@ use rustgis_map::layout::{
     LineDir, LineHead, MAX_CHART_BARS, MAX_CHART_DECIMALS, MAX_CHART_OUTLINE_WIDTH, MAX_COLORBAR_DECIMALS, MAX_COLORBAR_TICKS,
     MAX_GRID_WIDTH, MAX_GUIDES, MAX_LEGEND_COLUMNS, MAX_LEGEND_LABEL_CHARS, MAX_LEGEND_LABELS, MAX_LINE_SPACING, MAX_SCALE_BEFORE_ZERO,
     MAX_SCALE_DECIMALS, MAX_SCALE_DIVISION_VALUE, MAX_SCALE_DIVISIONS, MAX_SCALE_SUBDIVISIONS, MAX_SECTIONS, MAX_TICK_MM,
-    MAX_UNIT_LABEL_CHARS, MIN_ELEMENT_MM, MIN_LINE_SPACING, MapSeries, Orientation, PAGES, SCALE_BAR_TEXT_PT, ScaleBarFit, ScaleBarStyle,
-    ScaleLabelPosition, ScaleUnits, Section, SectionLine, TABLE_TEXT_PT, TEXT_HALO_PT, TextAlign, TextCase, TextHalo, TextVAlign, TickSide,
-    UnitLabelPosition, fit_scale, line_angle, line_at_angle, line_length,
+    MAX_UNIT_LABEL_CHARS, MIN_ELEMENT_MM, MIN_LINE_SPACING, MIN_SCALE_DIVISION_VALUE, MapSeries, Orientation, PAGES, SCALE_BAR_TEXT_PT,
+    ScaleBarFit, ScaleBarStyle, ScaleLabelPosition, ScaleUnits, Section, SectionLine, TABLE_TEXT_PT, TEXT_HALO_PT, TextAlign, TextCase,
+    TextHalo, TextVAlign, TickSide, UnitLabelPosition, fit_scale, line_angle, line_at_angle, line_length,
 };
 use rustgis_map::report::StatKind;
 use rustgis_map::symbology::{Dash, MAX_DASH_STEP, MAX_DASH_STEPS};
@@ -316,7 +316,7 @@ pub fn commands() -> Vec<C> {
                 r##""labelPosition"?: "above"|"below" (scaleBar: its division labels, default above), "##,
                 r##""unitLabel"?: text, one line, up to 100 characters (scaleBar: the unit's name as printed, default its abbreviation; "" prints none), "##,
                 r##""unitLabelPosition"?: "afterLabels"|"afterBar"|"above"|"below" (scaleBar: default afterLabels, after the last label), "##,
-                r##""divisionValue"?: number|null (scaleBar: each division's length in the bar's units, metres with auto units, above 0: the bar has its divisions of exactly that length whatever its box's width, fit not read, and a bar longer than its box is drawn whole past its right edge with a warning giving the width it needs; null, the default, lets fit decide; refused for other kinds), "##,
+                r##""divisionValue"?: number|null (scaleBar: each division's length in the bar's units, metres with auto units, from 0.001 to 1e9: the bar has its divisions of exactly that length whatever its box's width, fit not read, and a bar longer than its box is drawn whole past its right edge with a warning giving the width it needs; null, the default, lets fit decide; refused for other kinds), "##,
                 r##""fit"?: "adjustDivisionValue"|"adjustDivision"|"adjustWidth" (scaleBar: when round divisions don't fill the box: adjustDivisionValue, the default, divides the roundest length that fits, so a division may not be round; adjustDivision keeps a round division and adds or drops divisions, at most ten in all, the divisions before zero included, to fill the width; adjustWidth keeps the divisions and draws the bar only as wide as they need) or "manual"|"adjustSize"|"adjustColumns"|"adjustColumnsAndSize" (legend: manual, the default, keeps its size and columns and leaves out what its box doesn't hold; adjustSize shrinks its rows' text, down to 4 points, until they fit; adjustColumns adds columns, up to 6, until they fit, never more than fit across; adjustColumnsAndSize adds columns first, then shrinks the text; its title keeps its size; one that can't fit says so) (a value out of range or not one of the names is refused, and these are refused for other kinds, fit for any but a legend or a scale bar), "##,
                 r##""x"?, "##,
                 r##""y"?, "##,
