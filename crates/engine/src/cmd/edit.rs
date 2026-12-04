@@ -4,7 +4,6 @@
 use rustgis_data::loss::LossCode;
 use rustgis_data::{Dataset, Field, FieldType, Geometry, GeometryType, Value};
 use serde_json::{Value as Json, json};
-use std::borrow::Cow;
 
 use super::{need_layer_or_table, ps};
 use crate::notice_text::NoticeText;
@@ -2219,20 +2218,22 @@ fn calculate_field(s: &mut Session, p: &Json) -> CmdResult {
     let n = rows.len();
     let (out, losses) = evaluate(&calc, &l.dataset, rows, ty)?;
     let mut changes = Vec::with_capacity(out.len());
-    let original = l.dataset.features.clone();
     let archiving = l.design.archive.is_some();
     for (r, v) in out {
-        if let Some(old) = original.get(r)
-            && let Some(f) = l.dataset.features.get_mut(r)
-        {
-            // An archive records each edit's immediate preimage, including repeated rows.
-            // Other checks can read the original rows already held by the transaction.
-            let before = if archiving { Cow::Owned(f.clone()) } else { Cow::Borrowed(old) };
-            if let Some(c) = f.attrs.get_mut(fi) {
-                *c = v;
-            }
-            changes.push(super::design::Change { before: Some(before), row: Some(r) });
-        }
+        let Some(row) = l.dataset.features.row(r) else { continue };
+        // An archive records each edit's whole immediate preimage, including repeated rows; the
+        // other checks need only the cell the edit changed.
+        let whole = archiving.then(|| row.to_feature());
+        let before = match (whole, l.dataset.features.set_value(r, fi, v)) {
+            (Some(row), _) => super::design::Before::Row(row),
+            (None, Some(value)) => super::design::Before::Cell { field: fi, value },
+            // A row without the field's cell is left as it was, and still runs the layer's rules.
+            (None, None) => match l.dataset.features.row(r) {
+                Some(row) => super::design::Before::Row(row.to_feature()),
+                None => continue,
+            },
+        };
+        changes.push(super::design::Change { before: Some(before), row: Some(r) });
     }
     super::design::apply_with(s, id, changes, false)?;
     let field = s.map().layer(id).and_then(|l| l.dataset.fields.get(fi)).map(|f| f.name.clone()).unwrap_or_default();
@@ -2334,7 +2335,7 @@ pub fn preview_calculation(
         one.features.set_value(0, field, value.clone());
         let (cuts, _) = super::design::calculation_rules(d, &mut one, metadata, &[0], row);
         let written = cuts.iter().rfind(|(_, name, ..)| ds.field_index(name) == Some(field)).map(|(.., losses, _)| losses.previewed());
-        let refusal = super::design::refusal(d, &one, constraints, 0, Some(&before), row);
+        let refusal = super::design::refusal(d, &one, constraints, 0, Some(&super::design::Was::Row(&before)), row);
         Some((written.map(|lost| (one.value(0, field).clone(), lost)), refusal))
     };
     Ok(rows

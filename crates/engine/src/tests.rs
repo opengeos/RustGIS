@@ -58945,6 +58945,43 @@ fn calculate_field_bulk_edit_keeps_validation_archive_and_undo() {
     assert_eq!(values(&s), [V::Int(2), V::Int(2), V::Int(4)]);
 }
 
+/// Calculate Field records only the cell it changes (#2431), so the fields the layer's calculation
+/// rules write are checked against their domains as a whole-row comparison checked them: a rule
+/// writing a value its field's domain refuses refuses the edit, and a rule that leaves a field as
+/// it was doesn't check a value set before its domain.
+#[test]
+fn calculate_field_checks_the_fields_its_calculation_rules_write() {
+    use rustgis_data::Value as V;
+    let mut s = Session::new(Project::default());
+    let features: Vec<Value> = [1, 2, 3]
+        .map(|n| json!({"type": "Feature", "properties": {"n": n, "m": 0, "legacy": 9}, "geometry": {"type": "Point", "coordinates": [n, 0]}}))
+        .to_vec();
+    let points = json!({"type": "FeatureCollection", "features": features});
+    s.run("layer.addDataText", &json!({"fileName": "calc.geojson", "text": points.to_string()})).unwrap();
+    s.run("data.domain", &json!({"layer": "calc", "field": "m", "min": 0, "max": 25})).unwrap();
+    s.run("data.attributeRule", &json!({"layer": "calc", "name": "Tens", "kind": "calculation", "field": "m", "expression": "n * 10"}))
+        .unwrap();
+    s.run("data.domain", &json!({"layer": "calc", "field": "legacy", "min": 1, "max": 5, "force": true})).unwrap();
+    s.run(
+        "data.attributeRule",
+        &json!({"layer": "calc", "name": "Same", "kind": "calculation", "field": "legacy", "expression": "legacy"}),
+    )
+    .unwrap();
+    let values = |s: &Session| {
+        let ds = &s.map().layer_by_name("calc").unwrap().dataset;
+        let (n, m) = (ds.field_index("n").unwrap(), ds.field_index("m").unwrap());
+        [0, 1, 2].map(|r| (ds.value(r, n).clone(), ds.value(r, m).clone()))
+    };
+    let before = values(&s);
+    s.run("select.rows", &json!({"layer": "calc", "rows": [0, 1]})).unwrap();
+    let err = s.run("edit.calculateField", &json!({"layer": "calc", "field": "n", "expression": "n + 1"})).unwrap_err();
+    assert_eq!(err, "30 isn't allowed in m (its domain)");
+    assert_eq!(values(&s), before);
+    s.run("select.rows", &json!({"layer": "calc", "rows": [0]})).unwrap();
+    assert_eq!(s.run("edit.calculateField", &json!({"layer": "calc", "field": "n", "expression": "n + 1"})).unwrap()["rows"], 1);
+    assert_eq!(values(&s)[0], (V::Int(2), V::Int(20)));
+}
+
 /// Calculate Field's preview refuses a row exactly when Calculate on that row alone is refused,
 /// with its error word for word (#2837): a domain, an allowed combination and a constraint rule,
 /// checked after the calculation rules (a rule writing a field the domain then refuses), and a rule
