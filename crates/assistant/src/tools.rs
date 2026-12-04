@@ -532,20 +532,32 @@ impl From<&str> for Failure {
 
 /// Adapter-owned presentation state for one already-admitted archive command. Execution
 /// authority stays in the engine's ReadAhead/Read, never in this result formatter.
-#[cfg(not(target_arch = "wasm32"))]
 pub(crate) struct CommandCompletion {
     before: Vec<(String, Vec<u32>)>,
     said: Said,
 }
-#[cfg(not(target_arch = "wasm32"))]
 impl CommandCompletion {
     pub(crate) fn capture(s: &Session) -> Self {
         Self { before: layer_snap(s), said: Said::now(s) }
     }
+    /// Retains preparation notices before a wait; unrelated notices during the wait are excluded.
+    pub(crate) fn prepared(&mut self, s: &Session) {
+        self.said.earlier_notices = self.said.notices(s);
+        self.said.earlier_losses = losses_since(s, &self.said);
+    }
+    pub(crate) fn resume(&mut self, s: &Session) {
+        self.before = layer_snap(s);
+        self.said.mark = s.notice_mark();
+        self.said.given = s.losses_given().to_vec();
+    }
+    #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn finish(self, s: &mut Session, result: Result<Value, String>) -> Result<String, String> {
+        self.finish_with_budget(s, result, DEFAULT_OUTPUT_TOKENS)
+    }
+    pub(crate) fn finish_with_budget(self, s: &mut Session, result: Result<Value, String>, tokens: usize) -> Result<String, String> {
         result
-            .map(|value| command_result(s, value, &self.before, &self.said, DEFAULT_OUTPUT_TOKENS))
-            .map_err(|e| error_with_notices(e, s, &self.said, DEFAULT_OUTPUT_TOKENS))
+            .map(|value| command_result(s, value, &self.before, &self.said, tokens))
+            .map_err(|e| error_with_notices(e, s, &self.said, tokens))
     }
 }
 
@@ -672,7 +684,7 @@ fn public_metadata(value: Value, depth: usize, withheld: &mut Withheld) -> Value
 fn command_result(s: &mut Session, value: Value, before: &[(String, Vec<u32>)], said: &Said, tokens: usize) -> String {
     let mut withheld = Withheld::default();
     let value = public_addresses(value, 0, &mut withheld);
-    let value = with_notices(with_new_layers(value, s, before), s, said.mark);
+    let value = with_notice_text(with_new_layers(value, s, before), said.notices(s).into_iter().map(public_text).collect());
     // Added after cleaning: its keys and codes are fixed, and its text was cleaned on its own.
     let losses = losses_since(s, said);
     finish_with_losses(s, value, losses, tokens, withheld, false)
@@ -904,6 +916,10 @@ fn run_script(s: &mut Session, call: &ToolCall, tokens: usize, scope: Scope, per
 /// were added, a file's warnings), which the status bar shows in the app.
 fn with_notices(r: Value, s: &Session, mark: u64) -> Value {
     let said: Vec<String> = s.notices_since(mark).iter().map(|n| public_text(n.text.clone())).collect();
+    with_notice_text(r, said)
+}
+
+fn with_notice_text(r: Value, said: Vec<String>) -> Value {
     if said.is_empty() {
         return r;
     }
@@ -920,11 +936,18 @@ fn with_notices(r: Value, s: &Session, mark: u64) -> Value {
 struct Said {
     mark: u64,
     given: Vec<(rustgis_engine::data::loss::LossCode, u64)>,
+    earlier_notices: Vec<String>,
+    earlier_losses: Vec<Value>,
 }
 
 impl Said {
     fn now(s: &Session) -> Self {
-        Self { mark: s.notice_mark(), given: s.losses_given().to_vec() }
+        Self { mark: s.notice_mark(), given: s.losses_given().to_vec(), earlier_notices: Vec::new(), earlier_losses: Vec::new() }
+    }
+    fn notices(&self, s: &Session) -> Vec<String> {
+        let mut notices = self.earlier_notices.clone();
+        notices.extend(s.notices_since(self.mark).iter().map(|n| n.text.clone()));
+        notices
     }
 }
 
@@ -947,6 +970,7 @@ fn losses_since(s: &Session, said: &Said) -> Vec<Value> {
             e
         })
         .collect();
+    out.splice(0..0, said.earlier_losses.clone());
     out.extend(kept.into_iter().map(|(code, text)| entry(code, text)));
     out
 }
@@ -1103,7 +1127,7 @@ fn clip_bytes(text: &str, max: usize) -> String {
 /// list fits, a `lossesTrimmed: true` line says the codes were left out.
 fn error_with_notices(e: String, s: &Session, said: &Said, tokens: usize) -> String {
     let told = rustgis_engine::data::diagnostics::redact(&e);
-    let notices: Vec<&str> = s.notices_since(said.mark).iter().map(|n| n.text.as_str()).filter(|t| *t != e && *t != told).collect();
+    let notices: Vec<String> = said.notices(s).into_iter().filter(|t| *t != e && *t != told).collect();
     let Some(losses) = loss_summary(&losses_since(s, said)) else {
         // Preserve the original 8,000-character diagnostic assembly cap for MCP errors;
         // the agent additionally applies its serialized output budget.
@@ -1338,7 +1362,7 @@ fn read_features(s: &Session, a: &Value) -> Result<Value, String> {
         // A total order (a partial one can make `sort_by` panic): numbers and dates (by instant),
         // then text, then empty values.
         let key = |r: usize| -> (u8, f64, i64, String) {
-            match ds.features.get(r).and_then(|f| f.attrs.get(fi)) {
+            match ds.features.row(r).and_then(|f| f.values().nth(fi)) {
                 Some(rustgis_engine::data::Value::Null) | None => (2, 0.0, 0, String::new()),
                 Some(v) => match (v.as_f64(), v.temporal_key()) {
                     (Some(x), _) => (0, x, 0, String::new()),
@@ -1361,19 +1385,19 @@ fn read_features(s: &Session, a: &Value) -> Result<Value, String> {
         .iter()
         .take(limit)
         .filter_map(|&r| {
-            let f = ds.features.get(r)?;
+            let f = ds.features.row(r)?;
             let mut o = serde_json::Map::new();
             o.insert("_row".into(), json!(r));
             // Its id, which labels.move takes (#3391); a row moves with a sort or an edit.
             o.insert("_id".into(), json!(ds.features.row(r).map(|f| f.id())));
             // Where it is (its extent's centre, in longitude/latitude), for zooming or going to it.
             // Left out where it isn't a place (`point` gives only finite ones).
-            if let Some(c) = f.geometry.as_ref().and_then(|g| lonlat.point(g.extent().center())) {
+            if let Some(c) = f.geometry().and_then(|g| lonlat.point(g.extent().center())) {
                 o.insert("_lon".into(), json!((c.x * 1e5).round() / 1e5));
                 o.insert("_lat".into(), json!((c.y * 1e5).round() / 1e5));
             }
             for &fi in &fields {
-                let (Some(field), Some(v)) = (ds.fields.get(fi), f.attrs.get(fi)) else { continue };
+                let (Some(field), Some(v)) = (ds.fields.get(fi), f.values().nth(fi)) else { continue };
                 let v = match v {
                     rustgis_engine::data::Value::Null => Value::Null,
                     rustgis_engine::data::Value::Int(i) => json!(i),

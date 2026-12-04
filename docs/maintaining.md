@@ -212,9 +212,9 @@ Likewise a label class keeping other than 2 points free round its labels (`label
 step: an older reader would place the labels 2 points apart and save them again without the
 clearances, or run the step without it.
 
-A layer whose points or lines are obstacles for labels (`labels.placement` with an `obstacleWeight` other
+A layer whose features are obstacles for labels (`labels.placement` with an `obstacleWeight` other
 than 0) requires `label-obstacles`, in a layer, a saved style or a saved `labels.placement` step:
-an older reader would place the labels over the points or lines and save the layer again without the weight,
+an older reader would place the labels over the features and save the layer again without the weight,
 or run the step without it.
 
 A label class removing duplicates (`labels.placement` with a `removeDuplicates` distance) requires
@@ -359,6 +359,11 @@ Projects with a layout north arrow whose halo is on (`halo.on` on a north arrow)
 saving the arrow again without (#3645). Saved commands require it as for a scale bar's halo, and a
 saved `layout.update` doesn't, for the reason given for a north arrow's font.
 
+Projects with a layout text whose halo is on (`halo.on` on a text) require `layout-text-halo`, so
+an older reader refuses them instead of drawing the text bare and saving it again without
+(#3690). Saved commands require it as for a scale bar's halo, and a saved `layout.update` doesn't,
+for the reason given for a north arrow's font.
+
 Projects with a layout scale bar whose labels have a font of their own (`font` or `font_name` on a
 scale bar) require `layout-scale-bar-font`, so an older reader refuses them instead of drawing the
 sans-serif and saving the bar again without (#3468). Saved `layout.addElement` commands for a scale
@@ -428,6 +433,23 @@ default and saving the legend again without the size (#3559). Saved `layout.addE
 require it too; `null` and the defaults need nothing. A saved `layout.import` or
 `report.existingTemplate` carrying such a legend requires it as well, and a layout file
 (`.rgislayout`) with one lists it in its header.
+
+Projects with a legend whose title, layer names or class labels have a weight or a colour of their
+own (`styles` on a legend element) require `layout-legend-level-style`, so an older reader refuses
+them instead of drawing the usual weights in the legend's ink and saving the legend again without
+them (#3676). Saved `layout.addElement` and `layout.update` commands whose `titleBold`,
+`titleColor`, `layerNameBold`, `layerNameColor`, `labelBold` or `labelColor` is set require it too;
+`null`, and `""` for a colour, need nothing. A saved `layout.import` or
+`report.existingTemplate` carrying such a legend requires it as well, and a layout file
+(`.rgislayout`) with one lists it in its header.
+
+Projects with a legend whose title, layer names or class labels have a size of their own
+(`styles.<level>.size` on a legend element) require `layout-legend-level-size` too, so a reader that
+knows only their weight and colour refuses them instead of drawing the usual sizes and saving the
+legend again without them (#3676). Saved `layout.addElement` and `layout.update` commands whose
+`titleSizeFactor`, `layerNameSizeFactor` or `labelSizeFactor` is a number other than 1 require it;
+`null` and 1 need nothing. A saved `layout.import` or `report.existingTemplate` carrying such a legend requires it as
+well.
 
 Projects with a legend in a font of its own (`font` other than the sans, or `font_name`, on a
 legend element) require `layout-legend-font`, so an older reader refuses them instead of drawing

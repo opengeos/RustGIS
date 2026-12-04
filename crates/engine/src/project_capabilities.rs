@@ -469,6 +469,7 @@ const COMMAND_CAPABILITIES: &[(&str, CommandCheck)] = &[
     ("layout-scale-bar-font", command_uses_scale_bar_font),
     ("layout-scale-bar-halo", command_uses_scale_bar_halo),
     ("layout-north-arrow-halo", command_uses_north_arrow_halo),
+    ("layout-text-halo", command_uses_text_halo),
     ("blank-paper", command_uses_blank_paper),
     ("layout-frame-border", command_uses_frame_border),
     ("layout-section", command_uses_section),
@@ -480,6 +481,8 @@ const COMMAND_CAPABILITIES: &[(&str, CommandCheck)] = &[
     ("layout-legend-subtitle", command_uses_legend_subtitle),
     ("layout-legend-patch-size", command_uses_legend_patch_size),
     ("layout-legend-font", command_uses_legend_font),
+    ("layout-legend-level-style", command_uses_legend_level_style),
+    ("layout-legend-level-size", command_uses_legend_level_size),
     ("layout-legend-nested-sizes", command_uses_legend_nested_sizes),
     ("layout-extent-indicators", command_uses_extent_indicators),
     ("layout-extent-numbers", command_numbers_extents),
@@ -1594,6 +1597,39 @@ fn command_uses_legend_font(id: &str, params: &Value) -> bool {
     }
 }
 
+fn legends_with_styles(e: &rustgis_map::layout::Element) -> bool {
+    e.kind.legend_uses_styles()
+}
+
+fn legends_with_sized_levels(e: &rustgis_map::layout::Element) -> bool {
+    e.kind.legend_uses_level_size()
+}
+
+/// A layout command that gives a level of a legend's texts a size (#3676): a reader that knows
+/// only their weight and colour ignores it, and saves the legend again without.
+fn command_uses_legend_level_size(id: &str, params: &Value) -> bool {
+    match id {
+        "layout.addElement" | "layout.update" => crate::cmd::layout::legend_styles_param(params, Default::default())
+            .is_ok_and(|s| [s.title, s.layer, s.label].iter().any(|l| l.size.is_some())),
+        "layout.import" | "report.existingTemplate" => imported_layout_uses(id, params, &["\"styles\""], legends_with_sized_levels),
+        "script.run" => params.get("script").and_then(Value::as_str).is_some_and(|s| script_uses(s, command_uses_legend_level_size)),
+        _ => false,
+    }
+}
+
+/// A layout command that gives a level of a legend's texts a weight or a colour (#3676): an older
+/// reader ignores the keys, and saves the legend again without them. `null` asks for what it draws.
+fn command_uses_legend_level_style(id: &str, params: &Value) -> bool {
+    match id {
+        "layout.addElement" | "layout.update" => {
+            crate::cmd::layout::legend_styles_param(params, Default::default()).is_ok_and(|s| s != Default::default())
+        }
+        "layout.import" | "report.existingTemplate" => imported_layout_uses(id, params, &["\"styles\""], legends_with_styles),
+        "script.run" => params.get("script").and_then(Value::as_str).is_some_and(|s| script_uses(s, command_uses_legend_level_style)),
+        _ => false,
+    }
+}
+
 fn scale_bars_with_halo(e: &rustgis_map::layout::Element) -> bool {
     e.kind.scale_bar_uses_halo()
 }
@@ -1620,6 +1656,21 @@ fn command_uses_north_arrow_halo(id: &str, params: &Value) -> bool {
         "layout.addElement" => adds_with_halo(params, "northArrow"),
         "layout.import" | "report.existingTemplate" => imported_layout_uses(id, params, &["\"halo"], north_arrows_with_halo),
         "script.run" => params.get("script").and_then(Value::as_str).is_some_and(|s| script_uses(s, command_uses_north_arrow_halo)),
+        _ => false,
+    }
+}
+
+fn texts_with_halo(e: &rustgis_map::layout::Element) -> bool {
+    e.kind.text_uses_halo()
+}
+
+/// A layout command that turns a text's halo on (#3690), read as
+/// [`command_uses_north_arrow_font`] reads a north arrow's font.
+fn command_uses_text_halo(id: &str, params: &Value) -> bool {
+    match id {
+        "layout.addElement" => adds_with_halo(params, "text") || adds_with_halo(params, "dynamicText"),
+        "layout.import" | "report.existingTemplate" => imported_layout_uses(id, params, &["\"halo"], texts_with_halo),
+        "script.run" => params.get("script").and_then(Value::as_str).is_some_and(|s| script_uses(s, command_uses_text_halo)),
         _ => false,
     }
 }
@@ -1923,7 +1974,7 @@ fn label_guide(layer: &Layer) -> bool {
     layer.labels.in_order().any(|c| c.guide.is_some())
 }
 
-/// Whether a layer's points or lines are obstacles for labels (#3526, #3613): an older reader would drop the
+/// Whether a layer's features are obstacles for labels (#3526, #3613, #3675): an older reader would drop the
 /// weight, and place and save the labels as without it.
 fn label_obstacle(layer: &Layer) -> bool {
     layer.labels.obstacle_weight > 0
@@ -2140,6 +2191,7 @@ fn project_needs_wkt(project: &Project) -> bool {
     let Project {
         first_layer: _,
         read_notices: _,
+        styles_unread: _,
         format: _,
         name: _,
         origin_id: _,
@@ -2264,6 +2316,7 @@ fn layout_capabilities(layouts: &[rustgis_map::layout::Layout]) -> Vec<&'static 
         (elements().any(scale_bars_with_font), "layout-scale-bar-font"),
         (elements().any(scale_bars_with_halo), "layout-scale-bar-halo"),
         (elements().any(north_arrows_with_halo), "layout-north-arrow-halo"),
+        (elements().any(texts_with_halo), "layout-text-halo"),
         (elements().any(|e| e.kind.has_custom_border()), "layout-frame-border"),
         (elements().any(|e| e.kind.has_sections()), "layout-section"),
         (elements().any(|e| e.kind.is_profile()), "layout-profile"),
@@ -2274,6 +2327,8 @@ fn layout_capabilities(layouts: &[rustgis_map::layout::Layout]) -> Vec<&'static 
         (elements().any(legend_subtitle_features), "layout-legend-subtitle"),
         (elements().any(legend_patch_features), "layout-legend-patch-size"),
         (elements().any(legends_with_font), "layout-legend-font"),
+        (elements().any(legends_with_styles), "layout-legend-level-style"),
+        (elements().any(legends_with_sized_levels), "layout-legend-level-size"),
         (elements().any(legend_nested_sizes_features), "layout-legend-nested-sizes"),
         (elements().any(extent_indicators_features), "layout-extent-indicators"),
         (elements().any(extent_numbers_features), "layout-extent-numbers"),
@@ -2753,6 +2808,12 @@ mod tests {
             "layout-legend-font" if wanted => {
                 s.run("layout.addElement", &json!({"kind": "legend", "font": "serif"})).unwrap();
             }
+            "layout-legend-level-style" if wanted => {
+                s.run("layout.addElement", &json!({"kind": "legend", "labelBold": true})).unwrap();
+            }
+            "layout-legend-level-size" if wanted => {
+                s.run("layout.addElement", &json!({"kind": "legend", "labelSizeFactor": 2})).unwrap();
+            }
             "layout-north-arrow-font" if wanted => {
                 s.run("layout.addElement", &json!({"kind": "northArrow", "font": "serif"})).unwrap();
             }
@@ -2764,6 +2825,9 @@ mod tests {
             }
             "layout-north-arrow-halo" if wanted => {
                 s.run("layout.addElement", &json!({"kind": "northArrow", "halo": true})).unwrap();
+            }
+            "layout-text-halo" if wanted => {
+                s.run("layout.addElement", &json!({"kind": "text", "halo": true})).unwrap();
             }
             "label-obstacles" if wanted => {
                 let points = rustgis_data::Dataset::new("pts", rustgis_data::GeometryType::Point, Vec::new());
@@ -2784,11 +2848,14 @@ mod tests {
             "shaded-relief-generalize",
             "layout-legend-patch-size",
             "layout-legend-font",
+            "layout-legend-level-style",
+            "layout-legend-level-size",
             "layout-extent-numbers",
             "layout-north-arrow-font",
             "layout-scale-bar-font",
             "layout-scale-bar-halo",
             "layout-north-arrow-halo",
+            "layout-text-halo",
         ];
         let mut listeners = Vec::new();
         for capability in checks {
@@ -3258,6 +3325,8 @@ mod tests {
             (&["layout-legend-subtitle"], "layout.update", json!({"element": 1, "subtitle": "a"})),
             (&["layout-legend-patch-size"], "layout.update", json!({"element": 1, "patchWidth": 20})),
             (&["layout-legend-font"], "layout.addElement", json!({"kind": "legend", "font": "serif"})),
+            (&["layout-legend-level-style"], "layout.update", json!({"element": 1, "labelBold": true})),
+            (&["layout-legend-level-style", "layout-legend-level-size"], "layout.update", json!({"element": 1, "labelSizeFactor": 2})),
             (&["layout-legend-order"], "layout.update", json!({"element": 1, "layerOrder": ["a"]})),
             (&["layout-legend-column-breaks"], "layout.update", json!({"element": 1, "columnBreaks": ["a"]})),
             (&["layout-legend-one-row"], "layout.update", json!({"element": 1, "oneRow": true})),
@@ -3341,6 +3410,7 @@ mod tests {
             (&["layout-scale-bar-font"], "layout.addElement", json!({"kind": "scaleBar", "font": "serif"})),
             (&["layout-scale-bar-halo"], "layout.addElement", json!({"kind": "scaleBar", "halo": true})),
             (&["layout-north-arrow-halo"], "layout.addElement", json!({"kind": "northArrow", "halo": true})),
+            (&["layout-text-halo"], "layout.addElement", json!({"kind": "text", "halo": true})),
         ];
         let mut covered = std::collections::BTreeSet::new();
         for (capability, id, params) in samples {
@@ -3638,7 +3708,10 @@ mod tests {
             "layout-scale-bar-font",
             "layout-scale-bar-halo",
             "layout-legend-font",
+            "layout-legend-level-style",
+            "layout-legend-level-size",
             "layout-north-arrow-halo",
+            "layout-text-halo",
             "layout-frame-border",
             "layout-text-size",
             "layout-scale-bar-details",
@@ -4962,6 +5035,35 @@ mod tests {
             document["tasks"] = json!([{"name": "Task", "steps": [{"title": "Arrow", "command": id, "params": params}]}]);
             let kept = serde_json::to_value(Project::from_json(&document.to_string()).unwrap()).unwrap();
             let has = kept["requires"].as_array().is_some_and(|r| r.contains(&json!("layout-north-arrow-halo")));
+            assert_eq!(has, required, "{id} {params}");
+        }
+    }
+
+    /// A text's halo (#3690) requires `layout-text-halo` only while it is on.
+    #[test]
+    fn text_halo_capability_follows_saved_layouts() {
+        use rustgis_map::layout::ElementKind;
+        let fixture = Project::from_json(include_str!("../../../schema/fixtures/layout_text_halo.rgis")).unwrap();
+        let saved = serde_json::to_value(&fixture).unwrap();
+        assert_eq!(saved["requires"], json!(["layout-text-halo"]));
+        let mut off = fixture;
+        for e in &mut off.layouts[0].elements {
+            if let ElementKind::Text { halo, .. } = &mut e.kind {
+                halo.on = false;
+            }
+        }
+        assert!(serde_json::to_value(&off).unwrap().get("requires").is_none());
+        let mut headerless = saved;
+        headerless.as_object_mut().unwrap().remove("requires");
+        for (id, params, required) in [
+            ("project.openText", json!({"text": headerless.to_string()}), true),
+            ("project.openText", json!({"text": serde_json::to_value(&off).unwrap().to_string()}), false),
+            ("layout.import", json!({"text": headerless["layouts"][0].to_string()}), true),
+        ] {
+            let mut document = serde_json::to_value(&off).unwrap();
+            document["tasks"] = json!([{"name": "Task", "steps": [{"title": "Text", "command": id, "params": params}]}]);
+            let kept = serde_json::to_value(Project::from_json(&document.to_string()).unwrap()).unwrap();
+            let has = kept["requires"].as_array().is_some_and(|r| r.contains(&json!("layout-text-halo")));
             assert_eq!(has, required, "{id} {params}");
         }
     }

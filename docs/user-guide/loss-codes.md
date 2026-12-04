@@ -136,6 +136,14 @@ A layer's mask was cleared because the destination map has no compatible mask la
 
 **What to do:** Copy or add the mask layer with the layer it masks.
 
+### `dropped.photo-position` { #dropped.photo-position }
+
+A picture's EXIF held a GPS position that was not used: the picture was read as a raster without coordinates.
+
+**Where you see it:** adding a geotagged JPEG with `"as": "scan"`, and opening a project that holds it.
+
+**What to do:** To see where it was taken, add it without "as": "scan" and with no world file placing it, as a point in the photo layer; to place the picture itself, georeference it.
+
 ### `dropped.over-limit` { #dropped.over-limit }
 
 RustGIS included only part of the data because it is past a size limit.
@@ -241,6 +249,14 @@ Curves, circles, rotated boxes or edges that follow the Earth's curve were read,
 **Where you see it:** reading GML or File Geodatabase data, or a GeoParquet file with curved edges; the Buffer tool; exporting circles and rotated boxes drawn in the session.
 
 **What to do:** Keep the source file where exact curves matter: RustGIS draws curves as straight segments.
+
+### `approximated.overview` { #approximated.overview }
+
+An in-place raster's overview values were used instead of full-resolution samples.
+
+**Where you see it:** reading spectral points, spectral zones or surface elevations from an in-place raster.
+
+**What to do:** Load the whole raster before reading spectral zones or assigning surface elevations when full-resolution values matter.
 
 ### `approximated.resolution` { #approximated.resolution }
 

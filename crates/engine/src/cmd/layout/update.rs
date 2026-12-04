@@ -5,6 +5,9 @@ use super::*;
 /// A scale bar's keys beyond its details ([`SCALE_BAR_KEYS`]).
 pub(in crate::cmd::layout) const SCALE_BAR_LOOK_KEYS: [&str; 7] = ["style", "units", "divisions", "color", "fill", "textSize", "decimals"];
 
+/// Keys read by [`changed_indicators`] (`layout.update`'s `"extentIndicator"` object).
+const UPDATE_INDICATOR_KEYS: &[&str] = &["of", "color", "width", "remove"];
+
 /// A map frame's extent indicators with the one the object `v` names restyled, or removed with
 /// `"remove": true`. `of` is the frame it outlines; left out, the frame's only one (#3394).
 fn changed_indicators(kind: &ElementKind, v: &Value) -> Result<Vec<ExtentIndicator>, String> {
@@ -388,6 +391,12 @@ pub(in crate::cmd::layout) fn update(s: &mut Session, p: &Value) -> CmdResult {
         None => None,
     };
     let kind_now = s.project.layouts.get(li).and_then(|l| l.element(id)).map(|e| &e.kind);
+    if gives(p, "color") && matches!(kind_now, Some(ElementKind::NorthArrow { .. })) {
+        return Err(NORTH_ARROW_NO_COLOR.into());
+    }
+    if gives(p, "outline") && matches!(kind_now, Some(ElementKind::ScaleBar { .. })) {
+        return Err(SCALE_BAR_NO_OUTLINE.into());
+    }
     if gives(p, "color")
         && !kind_now.is_some_and(ElementKind::takes_ink)
         && !matches!(
@@ -441,9 +450,15 @@ pub(in crate::cmd::layout) fn update(s: &mut Session, p: &Value) -> CmdResult {
         _ if gives_text_block(p) => return Err(ONLY_TEXT_BLOCK.into()),
         _ => None,
     };
-    if !bar && !matches!(kind_now, Some(ElementKind::NorthArrow { .. })) && HALO_KEYS.iter().any(|k| gives(p, k)) {
+    let takes_halo = bar || matches!(kind_now, Some(ElementKind::Text { .. } | ElementKind::NorthArrow { .. }));
+    if !takes_halo && HALO_KEYS.iter().any(|k| gives(p, k)) {
         return Err(ONLY_HALO.into());
     }
+    // A text's halo, checked before anything changes.
+    let new_halo = match kind_now {
+        Some(ElementKind::Text { halo, .. }) => Some(text_halo(p, *halo)?),
+        _ => None,
+    };
     // "unitLabel": null too, since it means something on a scale bar.
     if !bar && (gives_scale_bar_details(p) || p.get("unitLabel").is_some()) {
         return Err(ONLY_SCALE_BAR_DETAILS.into());
@@ -582,6 +597,11 @@ pub(in crate::cmd::layout) fn update(s: &mut Session, p: &Value) -> CmdResult {
         return Err(ONLY_LEGEND_PATCH_HEIGHT.into());
     }
     let new_patch = (legend_patch_width_param(p)?, legend_patch_height_param(p)?);
+    if !is_legend {
+        only_legend_levels(p)?;
+    }
+    // Checked before anything changes; read again over the legend's own below.
+    legend_styles_param(p, Default::default())?;
     if p.get("textSize").is_some_and(|v| !v.is_null()) && !sized && !is_table && !is_colorbar {
         return Err(ONLY_LAYOUT_TEXT_SIZE.into());
     }
@@ -726,7 +746,11 @@ pub(in crate::cmd::layout) fn update(s: &mut Session, p: &Value) -> CmdResult {
             valign,
             line_spacing,
             case,
+            halo,
         } => {
+            if let Some(h) = new_halo {
+                *halo = h;
+            }
             if let Some(((i, a, l), (f, n))) = new_text_style {
                 (*italic, *align, *letter_spacing, *font, *font_name) = (i, a, l, f, n);
             }
@@ -774,8 +798,10 @@ pub(in crate::cmd::layout) fn update(s: &mut Session, p: &Value) -> CmdResult {
             patch_height,
             font,
             font_name,
+            styles,
             ..
         } => {
+            *styles = legend_styles_param(p, *styles)?;
             if let Some((family, name)) = &new_legend_font {
                 (*font, *font_name) = (*family, name.clone());
             }
@@ -976,6 +1002,18 @@ pub(in crate::cmd::layout) fn update(s: &mut Session, p: &Value) -> CmdResult {
     let fit = tells_legend_fit(&e.kind, p);
     // `null` included: it gives a text size or the header back.
     let tells_table_fit = TABLE_FIT_KEYS.iter().any(|k| p.get(*k).is_some());
+    for (key, name, known) in [
+        ("extentIndicator", "layout.update extentIndicator", UPDATE_INDICATOR_KEYS),
+        ("border", "layout.update border", OUTLINE_STYLE_KEYS),
+        ("grid", "layout.update grid", GRID_OPTION_KEYS),
+        ("barOutline", "layout.update barOutline", OUTLINE_STYLE_KEYS),
+    ] {
+        if let Some(v) = p.get(key)
+            && let Some(said) = nested_ignored_keys(name, v, known)
+        {
+            s.warn(said);
+        }
+    }
     if unremembered {
         s.notify(picture_unremembered(), false);
     }
@@ -1047,6 +1085,8 @@ pub(in crate::cmd::layout) fn update(s: &mut Session, p: &Value) -> CmdResult {
         || TEXT_FIT_KEYS.iter().any(|k| p.get(*k).is_some_and(|v| !v.is_null()))
         || BAR_FIT_KEYS.iter().any(|k| p.get(*k).is_some())
         || given(&["title", "subtitle"])
+        // `null` too, which gives the title its own weight or ink back (#3676).
+        || (is_legend && ["titleBold", "titleColor", "titleSizeFactor"].iter().any(|k| p.get(*k).is_some()))
     {
         say_text_fit(s, li, id, true);
     } else if given(&["x", "y", "rotation", "valign"]) {
