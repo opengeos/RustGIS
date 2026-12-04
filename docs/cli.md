@@ -229,6 +229,7 @@ or `--access full` for Full access. It refuses actions that need interactive app
 start a new project or load the sample in its own session at any level. Use `--save <path>` to
 save the project when the client disconnects or stops the server (SIGTERM or SIGINT on Unix,
 Ctrl+C on Windows). A session started empty without input options saves only after a project change.
+The path must be a new `.rgis` file, or the project `--project` opened.
 
 To use the already-open desktop project instead, enable its MCP Relay and register
 `rustgis-cli mcp --attach`. Do not combine `--attach` with `--sample`, `--project`, `--data` or `--save`.

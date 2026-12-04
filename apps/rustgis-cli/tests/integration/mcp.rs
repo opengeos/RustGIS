@@ -116,7 +116,7 @@ fn assert_saved(mut child: Child, dir: &TempDir) {
 }
 
 #[test]
-fn mcp_save_preserves_the_destination_after_a_read_only_empty_session() {
+fn mcp_save_refuses_an_existing_file_the_session_did_not_open() {
     let dir = TempDir::new("mcp-save-untouched");
     let out =
         command(&dir, &["run", "--cmd", r#"project.coordinateSystem={"crs":"EPSG:3857"}"#, "--save", "existing.rgis"]).output().unwrap();
@@ -124,12 +124,23 @@ fn mcp_save_preserves_the_destination_after_a_read_only_empty_session() {
     let path = dir.0.join("existing.rgis");
     let original = std::fs::read(&path).unwrap();
 
-    let mut child = command(&dir, &["mcp", "--save", "existing.rgis"])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .unwrap();
+    for args in [&["mcp", "--save", "existing.rgis"][..], &["mcp", "--sample", "--save", "existing.rgis"][..]] {
+        let out = command(&dir, args).output().unwrap();
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(1), "{args:?}: {err}");
+        assert!(err.contains("that file exists"), "{args:?}: {err}");
+        assert_eq!(std::fs::read(&path).unwrap(), original);
+    }
+    // The project the session opened may be saved over.
+    let out = command(&dir, &["mcp", "--project", "existing.rgis", "--save", "existing.rgis"]).output().unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+}
+
+#[test]
+fn mcp_save_leaves_no_file_after_a_read_only_empty_session() {
+    let dir = TempDir::new("mcp-save-nothing");
+    let mut child =
+        command(&dir, &["mcp", "--save", "new.rgis"]).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
     let info = json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{
         "name":"run_command","arguments":{"command":"info.project"}
     }});
@@ -140,7 +151,7 @@ fn mcp_save_preserves_the_destination_after_a_read_only_empty_session() {
     assert!(err.contains("nothing to save"), "{err}");
     let reply: Value = serde_json::from_slice(&out.stdout).unwrap();
     assert_eq!(reply["result"]["isError"], false, "{reply}");
-    assert_eq!(std::fs::read(path).unwrap(), original);
+    assert!(!dir.0.join("new.rgis").exists());
 }
 
 #[test]
@@ -158,7 +169,9 @@ fn mcp_save_without_requests_reports_success_or_failure() {
     let out = command(&dir, &["mcp", "--project", "source.rgis", "--save", "out.csv"]).output().unwrap();
     let err = String::from_utf8_lossy(&out.stderr);
     assert_eq!(out.status.code(), Some(1), "{err}");
-    assert!(err.contains("project.saveAs:") && err.contains("a project saves to a .rgis file"), "{err}");
+    // Refused before the session starts, not after the agent's work.
+    assert!(err.contains("mcp --save out.csv: a project saves to a .rgis file"), "{err}");
+    assert!(!err.contains("MCP server ready"), "{err}");
     assert!(out.stdout.is_empty());
 }
 
