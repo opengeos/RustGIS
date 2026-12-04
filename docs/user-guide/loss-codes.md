@@ -202,7 +202,7 @@ its boxes no room. A box too small for its text isn't a loss: the key under the 
 
 ### `changed.repaired` { #changed.repaired }
 
-A value a file held that RustGIS can't use, such as a size out of range or a repeated id, was changed to one it can.
+A value a file held that RustGIS can't use, such as a size out of range, a repeated id or a reference to something that isn't there, was changed or cleared.
 
 **Where you see it:** opening a project or importing a layout file whose elements, page or grid labels had to be changed.
 
@@ -234,11 +234,11 @@ A field name was changed to fit the format it was written to, or prefixed with a
 
 ### `changed.cut` { #changed.cut }
 
-Text was cut short to fit a format or a limit.
+Text, or a list a file gave, was cut short to fit a format or a limit.
 
 **Where you see it:** exporting to Shapefile (254 bytes per value); labels and annotations; reading raster band or class names; Paste Layers and Add Layer File; opening a project or importing a layout file with texts or lists in a layout past their limits.
 
-**What to do:** Shorten the text or name in the source; on export, to what the format holds (254 bytes for a Shapefile; nothing past a NUL character), or write to a format without the limit, such as GeoPackage.
+**What to do:** Shorten the text, name or list in the source; on export, to what the format holds (254 bytes for a Shapefile; nothing past a NUL character), or write to a format without the limit, such as GeoPackage.
 
 ### `changed.body` { #changed.body }
 

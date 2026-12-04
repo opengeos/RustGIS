@@ -3,7 +3,7 @@
 
 use super::*;
 use rustgis_data::loss::LossCode;
-use rustgis_map::layout::ElementKind;
+use rustgis_map::layout::{ElementKind, FrameShape};
 
 /// A session with a map layout, and that layout as JSON.
 fn with_layout() -> (Session, Value) {
@@ -193,4 +193,24 @@ fn the_repair_notices_are_translatable() {
     let notice = s.notices_since(mark).iter().find(|n| n.loss().is_some()).unwrap();
     let said = notice.translated(|key, _| format!("<{key}>")).unwrap();
     assert!(said.starts_with("<{name}: {n} layout element(s) with a value out of range"), "{said}");
+}
+
+#[test]
+fn a_list_cut_to_its_limit_is_a_cut() {
+    let (mut s, _) = with_layout();
+    for e in &mut s.project.layouts[0].elements {
+        if let ElementKind::MapFrame { shape, .. } = &mut e.kind {
+            *shape = FrameShape::Polygon((0..10_001).map(|i| (f64::from(i % 100) / 100.0, f64::from(i / 100 % 100) / 100.0)).collect());
+        }
+    }
+    let said = said_by_every_read(serde_json::to_value(&s.project.layouts[0]).unwrap());
+    assert!(codes(&said).contains(&"changed.cut"), "{said:?}");
+}
+
+#[test]
+fn a_reference_cleared_from_a_kept_element_is_a_repair() {
+    let (_, mut layout) = with_layout();
+    element_of(&mut layout, "MapFrame")["kind"]["MapFrame"]["extent_of"] = json!(9999);
+    let said = said_by_every_read(layout);
+    assert_eq!(codes(&said), ["changed.repaired"], "{said:?}");
 }

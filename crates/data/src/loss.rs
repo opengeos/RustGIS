@@ -188,7 +188,7 @@ loss_codes! {
     ChangedRepaired => (
         "changed.repaired",
         Changed,
-        "A value a file held that RustGIS can't use, such as a size out of range or a repeated id, was changed to one it can.",
+        "A value a file held that RustGIS can't use, such as a size out of range, a repeated id or a reference to something that isn't there, was changed or cleared.",
         "Check what the notice names, and correct it in the file or set it again.",
     ),
     ChangedCsvGuard => (
@@ -212,8 +212,8 @@ loss_codes! {
     ChangedCut => (
         "changed.cut",
         Changed,
-        "Text was cut short to fit a format or a limit.",
-        "Shorten the text or name in the source; on export, to what the format holds (254 bytes for a Shapefile; nothing past a NUL character), or write to a format without the limit, such as GeoPackage."
+        "Text, or a list a file gave, was cut short to fit a format or a limit.",
+        "Shorten the text, name or list in the source; on export, to what the format holds (254 bytes for a Shapefile; nothing past a NUL character), or write to a format without the limit, such as GeoPackage."
     ),
     ChangedBody => (
         "changed.body",
