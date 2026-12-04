@@ -377,7 +377,9 @@ pub(super) fn bar_layout(r: Rect, ground_per_pt: f64, bar: &BarOptions<'_>, ppp:
     // automatic units it is given in metres, and the bar's length picks the unit.
     let (unit_m, abbr, value) = match bar.division_value.filter(|v| v.is_finite() && *v > 0.0) {
         Some(v) if bar.units == ScaleUnits::Auto => {
-            let (unit_m, abbr) = bar.units.resolve(v * (before + after) as f64);
+            // Over the divisions the bar draws: ten in all, as `bar_fit` holds them.
+            let drawn = after.min(MAX_SCALE_DIVISIONS.saturating_sub(before).max(1));
+            let (unit_m, abbr) = bar.units.resolve(v * (before + drawn) as f64);
             (unit_m, abbr, Some(v / unit_m))
         }
         value => (unit_m, abbr, value),

@@ -163,8 +163,11 @@ fn a_scale_asked_for_on_the_globe_says_what_it_cuts() {
     let r = s.run("layout.publication", &json!({"profile": "a4-portrait", "scale": whole / 4.0})).unwrap();
     assert_eq!(r["scale"], json!(whole / 4.0));
     assert!(warned(&r, "the globe needs 1:") && warned(&r, "its edges left out"), "{r}");
-    let r = s.run("layout.publication", &json!({"profile": "a4-portrait", "scale": whole * 2.0})).unwrap();
-    assert!(!warned(&r, "needs"), "{r}");
+    // A little closer than its fit only takes the room round the globe: nothing is cut.
+    for scale in [whole * 2.0, whole * 0.99] {
+        let r = s.run("layout.publication", &json!({"profile": "a4-portrait", "scale": scale})).unwrap();
+        assert!(!warned(&r, "needs"), "{scale}: {r}");
+    }
 }
 
 /// An inset from a map with nothing to show is centred on the area as that map projects it, not
@@ -212,4 +215,17 @@ fn a_date_in_a_layouts_name_reads_day_first_too() {
     let dates: Vec<&str> = text.split(' ').filter(|w| w.contains('/')).collect();
     assert_eq!(dates.len(), 2, "{text}");
     assert!(!text.contains('-'), "no date year first: {text}");
+}
+
+/// Two maps named alike in another case can't be told apart by a frame: an inset asked for
+/// either is refused rather than drawn from the other (#3739).
+#[test]
+fn a_locator_map_named_alike_in_another_case_is_refused() {
+    let mut s = world();
+    let mut twin = s.map().clone();
+    twin.name = s.map().name.to_uppercase();
+    s.project.maps.push(twin);
+    let name = s.map().name.clone();
+    let e = publish(&mut s, json!({"locator": "inset", "locatorMap": name})).unwrap_err();
+    assert!(e.contains("differ only in case"), "{e}");
 }

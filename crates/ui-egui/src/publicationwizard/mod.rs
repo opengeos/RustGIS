@@ -535,7 +535,11 @@ pub(crate) fn sheet_language() -> SheetLanguage {
 /// literal here so catalog extraction sees it, and verified against the engine's
 /// `PUBLICATION_DEFAULT_CREDIT` in tests.
 fn default_credit() -> String {
-    i18n::fmt("Made with RustGIS · {date}", &[("date", tl_raw!("today's date"))])
+    // The sheet writes its own language's credit (#3740): shown as it will be drawn.
+    match sheet_language() {
+        l if l == SheetLanguage::ENGLISH => i18n::fmt("Made with RustGIS · {date}", &[("date", tl_raw!("today's date"))]),
+        l => l.credit.replace("{date}", tl_raw!("today's date")),
+    }
 }
 
 /// A field's width beside its label: 260 points, or what the row leaves once a longer label

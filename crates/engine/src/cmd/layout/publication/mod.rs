@@ -1116,8 +1116,10 @@ pub(in crate::cmd::layout) fn publication(s: &mut Session, p: &Value) -> CmdResu
     // said with the one that would show it whole (#3739): nothing is cut without a word.
     if let Some(asked) = fixed_scale {
         let needs = if whole_globe {
-            // The globe's own fit: the whole Earth, filling the frame.
-            (asked < fitted * (1.0 - 1e-9)).then_some(("the globe", fitted))
+            // The globe edge to edge, unrounded: the room `fit_frame` leaves round it isn't cut.
+            let view = s.map().center_lonlat();
+            let edge_to_edge = globe_scale(s.map(), Coord::new(view.x, 0.0), inner_w.min(inner_h));
+            (asked < edge_to_edge * (1.0 - 1e-9)).then(|| ("the globe", round_scale(edge_to_edge)))
         } else {
             let whole = match rectangle.as_ref() {
                 Some(plane) => rustgis_map::layout::fit_scale_plane(s.map(), plane, inner_w, inner_h),
@@ -2621,16 +2623,20 @@ pub(in crate::cmd::layout) fn publication_locator_map(s: &Session, p: &Value, lo
     if !locators.contains(&Locator::Inset) {
         return Err("locatorMap is for an inset locator: give \"locator\": \"inset\"".into());
     }
+    // A frame finds its map without case: two maps named alike in another case can't be told
+    // apart there, so the inset would draw the first whichever was asked.
+    let alike: Vec<String> = s.project.maps.iter().filter(|m| m.name.eq_ignore_ascii_case(name)).map(|m| format!("'{}'", m.name)).collect();
+    if alike.len() > 1 {
+        return Err(format!("the maps {} differ only in case, which a map frame doesn't tell apart: rename one", alike.join(" and ")));
+    }
     let found = locator_map_named(s, name).ok_or_else(|| format!("no map named '{name}': the project has {}", names()))?;
     Ok(Some(found.name.clone()))
 }
 
-/// The map `"locatorMap"` names: the one of that name, or else one named so in another case.
-/// The command and the inputs a series reads ahead both find it here, so they name the same map.
+/// The map `"locatorMap"` names, found as a map frame finds its map (without case): the
+/// command, the inputs a series reads ahead and the frame drawn all name the same map.
 pub(in crate::cmd::layout) fn locator_map_named<'a>(s: &'a Session, name: &str) -> Option<&'a rustgis_map::Map> {
-    let name = name.trim();
-    let maps = &s.project.maps;
-    maps.iter().find(|m| m.name == name).or_else(|| maps.iter().find(|m| m.name.eq_ignore_ascii_case(name)))
+    crate::render::layout::map_index(&s.project.maps, name.trim()).and_then(|i| s.project.maps.get(i))
 }
 
 /// Parses the publication's locator choice, a name or a list of "inset" and "globe", with its
