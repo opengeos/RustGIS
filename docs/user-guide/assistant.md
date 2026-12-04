@@ -127,9 +127,12 @@ and costs. Sending a message starts it. The chat shows the agent's steps and ask
 there. **Access** applies both here and in agent windows. The agent's own shell, files and web
 access follow its permissions. You can undo project edits made through RustGIS commands.
 
-**Stop** ends the agent session. The next message starts a fresh session. Closing the pane or
-opening another project also ends the session. Choose another AI, or another way under
-**Using**, to return to the built-in conversation.
+**Stop** ends the agent session. The next message starts a fresh session. Closing the pane,
+switching to another right-hand pane, opening the Project backstage or another project, or
+choosing another AI (including **Another AI…**) or route also ends the current agent session.
+This keeps an agent from waiting for approvals in a pane you cannot see. To return to the
+built-in conversation, choose a provider route under **Using**, such as **Your API key** or
+**Your ChatGPT account**. Choosing an agent under **AI** or **Using** starts that agent instead.
 
 ## Connect my agent
 

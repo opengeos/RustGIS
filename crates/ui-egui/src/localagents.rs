@@ -10,6 +10,7 @@
 use std::io::{BufReader, Read, Write};
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{SyncSender, sync_channel};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
@@ -148,7 +149,7 @@ impl Run {
         access: AssistantAccess,
         ctx: egui::Context,
     ) -> Result<Run, String> {
-        Self::prepare(spec, command, task, relay, cli, work, access, ctx, acp::Conversation::Delegated)?.begin(access)
+        Self::prepare(spec, command, task, relay, cli, work, access, ctx, acp::Conversation::Delegated, None)?.begin(access)
     }
 
     /// Starts the process off-frame. Only the caller that still owns the conversation may
@@ -163,7 +164,16 @@ impl Run {
         access: AssistantAccess,
         ctx: egui::Context,
         conversation: acp::Conversation,
+        cancelled: Option<&AtomicBool>,
     ) -> Result<PreparedRun, String> {
+        let check_cancelled = || {
+            if cancelled.is_some_and(|c| c.load(Ordering::Acquire)) {
+                Err(crate::tl!("Agent stopped. Send a message to start a new session.").to_owned())
+            } else {
+                Ok(())
+            }
+        };
+        check_cancelled()?;
         // Its own token: what it may do on the map is this run's, whatever other agents may.
         let grant = relay.grant_with_access(access)?;
         let auto = access == AssistantAccess::Full;
@@ -187,6 +197,8 @@ impl Run {
         // No console window on Windows: what the agent does shows in its window in RustGIS.
         #[cfg(windows)]
         std::os::windows::process::CommandExt::creation_flags(&mut cmd, CREATE_NO_WINDOW);
+        // Stop may arrive after path resolution or while preparing the grant and command.
+        check_cancelled()?;
         let mut child = cmd.spawn().map_err(|e| format!("{program}: {e}"))?;
         let (stdin, stdout, stderr) = (child.stdin.take(), child.stdout.take(), child.stderr.take());
         let pid = child.id();

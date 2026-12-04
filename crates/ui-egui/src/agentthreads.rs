@@ -531,8 +531,15 @@ struct Pane {
 }
 
 struct Starting {
+    cancelled: Arc<AtomicBool>,
     result: std::sync::mpsc::Receiver<Result<PreparedRun, String>>,
     message: String,
+}
+
+impl Drop for Starting {
+    fn drop(&mut self) {
+        self.cancelled.store(true, Ordering::Release);
+    }
 }
 
 impl Pane {
@@ -590,14 +597,14 @@ fn poll_pane(app: &mut RustGisApp, ctx: &egui::Context) {
             Err(TryRecvError::Disconnected) => Some(Err(tl!("The agent couldn't start. Try again.").into())),
         };
         if let Some(result) = landed
-            && let Some(starting) = pane.starting.take()
+            && let Some(mut starting) = pane.starting.take()
         {
             match result.and_then(|prepared| prepared.begin(access)) {
                 Ok(run) => {
                     if pane.input == starting.message {
                         pane.input.clear();
                     }
-                    pane.chat.task(starting.message);
+                    pane.chat.task(std::mem::take(&mut starting.message));
                     pane.run = Some(run);
                 }
                 Err(why) => pane.end(why),
@@ -661,13 +668,26 @@ fn send_to_pane(app: &mut RustGisApp, ctx: &egui::Context) {
     let wake = ctx.clone();
     let launch_claimed = Arc::new(AtomicBool::new(false));
     let claim = launch_claimed.clone();
+    let cancelled = Arc::new(AtomicBool::new(false));
+    let stop = cancelled.clone();
     let starting = std::thread::Builder::new().name("rustgis-agent-start".into()).spawn(move || {
         let result = launch_details(spec).and_then(|(command, cli, work)| {
-            if claim.swap(true, Ordering::AcqRel) {
+            if claim.swap(true, Ordering::AcqRel) || stop.load(Ordering::Acquire) {
                 return Err(tl!("Agent stopped. Send a message to start a new session.").into());
             }
             // The frame applies the current level when it accepts this startup.
-            Run::prepare(spec, &command, &task, &relay, &cli, work, AssistantAccess::Ask, wake.clone(), acp::Conversation::Direct)
+            Run::prepare(
+                spec,
+                &command,
+                &task,
+                &relay,
+                &cli,
+                work,
+                AssistantAccess::Ask,
+                wake.clone(),
+                acp::Conversation::Direct,
+                Some(&stop),
+            )
         });
         let _ = sender.try_send(result);
         wake.request_repaint();
@@ -675,7 +695,7 @@ fn send_to_pane(app: &mut RustGisApp, ctx: &egui::Context) {
     match starting {
         Ok(worker) => {
             pane.opened = app.session.opened;
-            pane.starting = Some(Starting { result: receiver, message: pane.input.clone() });
+            pane.starting = Some(Starting { cancelled, result: receiver, message: pane.input.clone() });
             let jobs = &mut app.assistant.threads.starting_jobs;
             jobs.retain(|j| !j.worker.is_finished());
             jobs.push(StartupJob { launch_claimed, worker });
@@ -1234,7 +1254,7 @@ mod tests {
         app.run("ui.pane.assistant", Value::Null).unwrap();
         let mut pane = Pane::new(spec, app.session.opened);
         let (_sender, receiver) = std::sync::mpsc::sync_channel(1);
-        pane.starting = Some(Starting { result: receiver, message: "Waiting".into() });
+        pane.starting = Some(Starting { cancelled: Arc::default(), result: receiver, message: "Waiting".into() });
         app.assistant.threads.pane = Some(pane);
         let ctx = egui::Context::default();
 
@@ -1254,6 +1274,38 @@ mod tests {
     }
 
     #[test]
+    fn stopping_or_leaving_a_pending_pane_cancels_its_launch() {
+        for stop in [true, false] {
+            let mut pane = Pane::new(AgentSpec::from_id("goose").unwrap(), 0);
+            let cancelled = Arc::new(AtomicBool::new(false));
+            let (_sender, receiver) = std::sync::mpsc::sync_channel(1);
+            pane.starting = Some(Starting { cancelled: cancelled.clone(), result: receiver, message: "Question".into() });
+            if stop {
+                pane.end("Stopped");
+            } else {
+                drop(pane);
+            }
+            assert!(cancelled.load(Ordering::Acquire), "the pending worker must see cancellation");
+            let relay = rustgis_assistant::relay::Relay::start(0).unwrap();
+            let work = tempfile::tempdir().unwrap();
+            let exe = std::env::current_exe().unwrap();
+            let result = Run::prepare(
+                AgentSpec::from_id("goose").unwrap(),
+                &crate::localagents::fixture_command(&exe),
+                "ASK",
+                &relay,
+                &exe,
+                work.path().to_path_buf(),
+                AssistantAccess::Ask,
+                egui::Context::default(),
+                acp::Conversation::Direct,
+                Some(&cancelled),
+            );
+            assert!(matches!(result, Err(why) if why == "Agent stopped. Send a message to start a new session."));
+        }
+    }
+
+    #[test]
     fn failed_or_stale_start_leaves_the_draft_available() {
         let mut app = RustGisApp::with_sample();
         app.relay = Some(rustgis_assistant::relay::Relay::start(0).unwrap());
@@ -1263,7 +1315,7 @@ mod tests {
         let ready_failure = || {
             let (sender, receiver) = std::sync::mpsc::sync_channel(1);
             assert!(sender.try_send(Err("Fixture launch failed".into())).is_ok());
-            Starting { result: receiver, message: "Original question".into() }
+            Starting { cancelled: Arc::default(), result: receiver, message: "Original question".into() }
         };
         pane.input = "Edit made during startup".into();
         pane.starting = Some(ready_failure());
@@ -1318,12 +1370,13 @@ mod tests {
             AssistantAccess::Full,
             ctx,
             acp::Conversation::Direct,
+            None,
         )
         .unwrap();
         let (sender, receiver) = std::sync::mpsc::sync_channel(1);
         assert!(sender.try_send(Ok(prepared)).is_ok());
         pane.input = "ASK".into();
-        pane.starting = Some(Starting { result: receiver, message: "ASK".into() });
+        pane.starting = Some(Starting { cancelled: Arc::default(), result: receiver, message: "ASK".into() });
 
         wait_for(&mut h, "An agent on this computer asks to:");
         h.get_by_label("Decline").click();
@@ -1351,6 +1404,7 @@ mod tests {
             AssistantAccess::Ask,
             ctx,
             acp::Conversation::Direct,
+            None,
         )
         .unwrap()
         .begin(AssistantAccess::Ask)
