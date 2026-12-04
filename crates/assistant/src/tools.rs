@@ -1517,10 +1517,31 @@ fn attr_json(value: &Attr) -> Value {
         Attr::Int(i) => json!(i),
         Attr::Float(x) => json!(x),
         Attr::Bool(b) => json!(b),
-        // Redact the full value before clipping can split a registered login value.
-        Attr::Text(t) => json!(clip(&public_text(t.clone()), 200)),
+        Attr::Text(t) => json!(public_attribute_text(t)),
         d @ (Attr::Date(_) | Attr::DateTime(_)) => json!(d.to_string()),
     }
+}
+
+/// Scrub only what can enter the excerpt. The byte lookahead keeps matches that start in it whole.
+fn public_attribute_text(text: &str) -> String {
+    use rustgis_engine::render::rustgis_tiles::logins;
+    const LIMIT: usize = 200;
+
+    let Some((stop, _)) = text.char_indices().nth(LIMIT) else {
+        return clip(&public_text(text.to_owned()), LIMIT);
+    };
+    let mut margin = logins::longest_redaction();
+    let scrubbed = loop {
+        let end = text.floor_char_boundary(stop.saturating_add(margin).min(text.len()));
+        let (scrubbed, longest) = logins::scrub_until(text.get(..end).unwrap_or_default(), stop);
+        // Another session may have registered a longer pattern since we sized the prefix.
+        if longest <= margin || end == text.len() {
+            break rustgis_engine::sources::scrub_s3_wrappers(&scrubbed);
+        }
+        margin = longest;
+    };
+    let excerpt: String = scrubbed.chars().take(LIMIT).collect();
+    format!("{excerpt}… (cut: {} characters in all)", text.chars().count())
 }
 
 /// The map as the model sees it at the start of a request: one line per layer.
@@ -2033,6 +2054,44 @@ mod tests {
         assert!(out["result"].is_string(), "ambiguous redacted objects are explicitly withheld");
         assert_eq!(s.notices_since(mark).len(), 1);
         assert!(s.notices_since(mark)[0].text.contains("field names"));
+    }
+
+    #[test]
+    fn read_features_redacts_before_clipping_text() {
+        let mut s = Session::new(rustgis_engine::Project::default());
+        let id = s
+            .run(
+                "connection.new",
+                &json!({"kind":"wms","address":"https://clip-redaction.example.invalid/wms","auth":"header","keyName":"X-Key"}),
+            )
+            .unwrap()["id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let marker = "fake003";
+        s.run("connection.login", &json!({"id":id,"apiKey":marker})).unwrap();
+        // The full marker fits in either order. Redaction changes how much ordinary text fits.
+        let source = json!({
+            "fileName":"words.csv",
+            "text":format!("id,label\n1,{marker}{}\n2,{}{marker}\n", "é".repeat(205), "x".repeat(100_000))
+        });
+        s.run("layer.addDataText", &source).unwrap();
+        let call = ToolCall {
+            id: "clip-redacted".into(),
+            name: "read_features".into(),
+            args: json!({
+                "table":"words",
+                "expressions":[{"name":"echoed","expression":"CASE WHEN id = 1 THEN label ELSE 'plain' END"}]
+            }),
+        };
+        let scope = Scope::assistant(9037, std::sync::Arc::new(Live::default()));
+        let text = run_with_budget(&mut s, &call, DEFAULT_OUTPUT_TOKENS, scope, None).unwrap();
+        assert!(!text.contains(marker));
+        let out: Value = serde_json::from_str(&text).unwrap();
+        let expected = format!("[redacted]{}… (cut: 212 characters in all)", "é".repeat(190));
+        let fields = [&out["rows"][0]["label"], &out["rows"][0]["_computed"]["echoed"]];
+        assert!(fields.iter().all(|value| value.as_str() == Some(expected.as_str())), "clipping must follow redaction");
+        assert_eq!(out["rows"][1]["label"], format!("{}… (cut: 100007 characters in all)", "x".repeat(200)));
     }
 
     #[test]
