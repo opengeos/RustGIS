@@ -241,7 +241,7 @@ fn a_frame_drawn_from_a_kept_one_keeps_off_too() {
 #[test]
 fn a_tile_label_keeps_off_the_obstacle() {
     let text = PlacedLabel { x: 100.0, y: 100.0, text: "Road".into(), ..tests::label("Road", 100.0, None, 0.0) };
-    let point = Obstacle { owner: (1, 1), x: 100.0, y: 100.0, r: 8.0, weight: 1 };
+    let point = Obstacle { owner: (1, 1), x: 100.0, y: 100.0, r: 8.0, weight: 1, point: true };
     let place = |obstacles: Vec<Obstacle>| {
         place_labels_with_previews([tile_candidate(text.clone(), 0.0, 0)], Vec::new(), obstacles, 400.0, 300.0, false, true).labels.len()
     };
@@ -262,7 +262,14 @@ fn many_obstacles_are_placed_quickly() {
         })
         .collect();
     let obstacles: Vec<Obstacle> = (0..200_000)
-        .map(|i| Obstacle { owner: (2, i), x: (i % 500) as f32 * 4.0, y: (i / 500) as f32 * 2.5, r: 2.0, weight: (i % 10) as u8 + 1 })
+        .map(|i| Obstacle {
+            owner: (2, i),
+            x: (i % 500) as f32 * 4.0,
+            y: (i / 500) as f32 * 2.5,
+            r: 2.0,
+            weight: (i % 10) as u8 + 1,
+            point: true,
+        })
         .collect();
     let start = web_time::Instant::now();
     place_labels_with_previews(cands, Vec::new(), obstacles, 2000.0, 1000.0, false, true);
@@ -468,7 +475,7 @@ fn a_ground_obstacles_reach_does_not_depend_on_one_point_showing() {
 #[test]
 fn no_obstacles_make_no_grid() {
     assert!(Obstacles::new(Vec::new(), 400.0, 300.0).grid.is_none());
-    let far = Obstacle { owner: (1, 1), x: 1e9, y: 0.0, r: 2.0, weight: 5 };
+    let far = Obstacle { owner: (1, 1), x: 1e9, y: 0.0, r: 2.0, weight: 5, point: true };
     assert!(Obstacles::new(vec![far], 400.0, 300.0).grid.is_none(), "none kept");
 }
 
@@ -550,7 +557,7 @@ fn big_markers_keep_the_obstacles_and_their_grid_small() {
     // 200,000 points over a 2000 × 1500 frame, each of a marker 2,000 points across.
     for i in 0..200_000u64 {
         let (x, y) = ((i * 7919 % 2000) as f32, (i * 104_729 % 1500) as f32);
-        cells.add(&mut merged, Obstacle { owner: (1, i), x, y, r: 1000.0, weight: 5 }, usize::MAX);
+        cells.add(&mut merged, Obstacle { owner: (1, i), x, y, r: 1000.0, weight: 5, point: true }, usize::MAX);
     }
     assert!(merged.iter().all(|o| o.r <= MAX_OBSTACLE_REACH + 1.0), "no marker counts beyond its limit, merged ones apart");
     let obstacles = Obstacles::new(merged, 2000.0, 1500.0);
@@ -594,7 +601,7 @@ fn a_merged_obstacle_still_covers_each_of_its_points() {
     let mut cells = ObstacleMerge::default();
     let points = [(100.0, 100.0), (100.4, 100.4)];
     for (i, (x, y)) in points.into_iter().enumerate() {
-        cells.add(&mut merged, Obstacle { owner: (1, i as u64), x, y, r: 6.0, weight: 5 }, usize::MAX);
+        cells.add(&mut merged, Obstacle { owner: (1, i as u64), x, y, r: 6.0, weight: 5, point: true }, usize::MAX);
     }
     assert_eq!(merged.len(), 1);
     let o = merged[0];
@@ -680,7 +687,7 @@ fn an_image_too_wide_to_draw_is_the_circle_it_falls_back_to() {
 fn obstacles_past_the_limit_are_left_out_and_said() {
     let mut merge = ObstacleMerge::default();
     let mut list = Vec::new();
-    let o = |x: f32| Obstacle { owner: (1, x as u64), x, y: 0.0, r: 3.0, weight: 5 };
+    let o = |x: f32| Obstacle { owner: (1, x as u64), x, y: 0.0, r: 3.0, weight: 5, point: true };
     assert!(merge.add(&mut list, o(10.0), 2));
     assert!(merge.add(&mut list, o(20.0), 2));
     assert!(!merge.add(&mut list, o(30.0), 2), "a third cell is past the limit");
@@ -918,7 +925,7 @@ fn merged_obstacles_reach_no_more_than_the_limit() {
     let mut list = Vec::new();
     let mut merge = ObstacleMerge::default();
     for i in 0..5 {
-        merge.add(&mut list, Obstacle { owner: (2, i), x: 10.2, y: 10.1, r: MAX_OBSTACLE_REACH, weight: 5 }, usize::MAX);
+        merge.add(&mut list, Obstacle { owner: (2, i), x: 10.2, y: 10.1, r: MAX_OBSTACLE_REACH, weight: 5, point: true }, usize::MAX);
     }
     assert_eq!(list.len(), 1);
     assert!(list[0].r <= MAX_OBSTACLE_REACH, "{}", list[0].r);
@@ -2112,4 +2119,15 @@ fn a_line_layer_carrying_an_aggregation_still_keeps_off_its_lines() {
     l.aggregation = Some(rustgis_map::effects::Aggregation { hexagons: true, size: 20.0 });
     assert!(l.takes_obstacle_weight());
     assert!(placed(&mut m, &v).is_none_or(|p| !near(p, here)));
+}
+
+/// A point's label goes over a point in its own place, but not over a small polygon whose one
+/// obstacle is centred there.
+#[test]
+fn a_label_at_a_small_polygons_middle_still_keeps_off_it() {
+    let (mut m, id) = town();
+    m.layer_mut(id).unwrap().labels.default.placement = LabelPlacement::Center;
+    let v = view();
+    parcels(&mut m, &v, &[square((400.0, 300.0), 3.0)], 5);
+    assert_eq!(placed(&mut m, &v), None);
 }

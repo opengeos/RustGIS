@@ -2838,6 +2838,9 @@ struct Obstacle {
     r: f32,
     /// Its layer's obstacle weight: labels of a class weighing no more keep off it.
     weight: u8,
+    /// Whether it is a point's marker, which the label of a point in the same place goes over: a
+    /// sample along a line or outline, or a small polygon's one box, is not.
+    point: bool,
 }
 
 /// What layers give a frame to place its labels by.
@@ -4265,7 +4268,7 @@ fn upright_obstacles(map: &Map, view: &View, markers: &[UprightMarker], held: us
         let Some((x, y, k, _)) = m.place(&view.camera, view.width, view.height) else { continue };
         // (A marker standing up has no marks: `stands_up` leaves out a layer with strokes.)
         let Some(reach) = marker_obstacle_reach(&m.symbol, &[], k as f32 * view.pixels_per_point as f32) else { continue };
-        let o = Obstacle { owner: m.owner, x: x as f32, y: y as f32, r: reach * k as f32, weight };
+        let o = Obstacle { owner: m.owner, x: x as f32, y: y as f32, r: reach * k as f32, weight, point: true };
         if !merges.entry(m.owner.0).or_default().add(&mut out, o, limit) {
             *left_out.entry(m.owner.0).or_insert(0) += 1;
         }
@@ -6512,7 +6515,7 @@ fn render_frame(
                             }
                             shows = true;
                             // A full frame's line is walked no further than its first stretch near the view.
-                            kept_all = !full && add(Obstacle { owner, x, y, r, weight });
+                            kept_all = !full && add(Obstacle { owner, x, y, r, weight, point: false });
                             kept_all
                         };
                         let parts = match shape {
@@ -6653,7 +6656,7 @@ fn render_frame(
                     let drawn_cull = if gpu_done { &mesh_cull } else { &ctx.cull };
                     let (owner, weight, r) = ((lid, label_id(row)), labels.obstacle_weight, reach * size_factor);
                     for (_, (x, y)) in here.filter(|(c, _)| !plain || drawn_cull.contains(*c)) {
-                        if !add(Obstacle { owner, x: x as f32, y: y as f32, r, weight }) {
+                        if !add(Obstacle { owner, x: x as f32, y: y as f32, r, weight, point: true }) {
                             left_out += 1;
                             full = true;
                         }
@@ -10089,6 +10092,7 @@ impl ObstacleMerge {
                     held.r = (if merged { held.r.max(o.r + half) } else { held.r.max(o.r) + half }).min(MAX_OBSTACLE_REACH);
                     cell.get_mut().1 = true;
                     (held.x, held.y) = (key.0 as f32, key.1 as f32);
+                    held.point &= o.point;
                     if held.owner != o.owner {
                         held.owner = (o.owner.0, NO_OWNER);
                     }
@@ -10105,7 +10109,7 @@ struct Obstacles {
     /// Made with the first point kept: a frame with none makes none.
     grid: Option<LabelGrid>,
     /// Each point's owner, weight and place, in the grid's order.
-    who: Vec<((u32, u64), u8, [f32; 2])>,
+    who: Vec<((u32, u64), u8, [f32; 2], bool)>,
     /// The heaviest: a label above it has nothing to look for.
     heaviest: u8,
 }
@@ -10121,7 +10125,7 @@ impl Obstacles {
                 continue;
             }
             out.grid.get_or_insert_with(|| LabelGrid::new(w, h)).insert(b);
-            out.who.push((o.owner, o.weight, [o.x, o.y]));
+            out.who.push((o.owner, o.weight, [o.x, o.y], o.point));
             out.heaviest = out.heaviest.max(o.weight);
         }
         out
@@ -10141,8 +10145,8 @@ impl Obstacles {
         weight <= self.heaviest
             && self.grid.as_ref().is_some_and(|grid| {
                 grid.hits_where(b, |i| {
-                    self.who.get(i).is_some_and(|&(o, w, [x, y])| {
-                        w >= weight && o != owner && marked.is_none_or(|[mx, my]| (x - mx).hypot(y - my) >= SAME_PLACE)
+                    self.who.get(i).is_some_and(|&(o, w, [x, y], point)| {
+                        w >= weight && o != owner && (!point || marked.is_none_or(|[mx, my]| (x - mx).hypot(y - my) >= SAME_PLACE))
                     })
                 })
             })
