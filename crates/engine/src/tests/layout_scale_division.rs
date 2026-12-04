@@ -155,3 +155,32 @@ fn clearing_a_division_is_a_change_a_locked_bar_refuses() {
     let e = s.run("layout.addElement", &json!({"kind": "profile", "divisionValue": null})).unwrap_err();
     assert!(e.contains("divisionValue"), "{e}");
 }
+
+/// A fit given with a division asked for by length isn't read, and said; a division alone, or a
+/// fit alone, says nothing of it.
+#[test]
+fn a_fit_beside_a_division_length_is_said_unread() {
+    let unread = |s: &Session| warned(s, "fit isn't read while divisionValue is given");
+    let (s, _) = barred(50.0, json!({"divisionValue": 200, "fit": "adjustWidth"}));
+    assert!(unread(&s));
+    let (s, id) = barred(50.0, json!({"divisionValue": 200}));
+    assert!(!unread(&s));
+    let mut s = s;
+    let mark = s.notice_mark();
+    s.run("layout.update", &json!({"element": id, "fit": "adjustDivision"})).unwrap();
+    assert!(s.notices_since(mark).iter().any(|n| n.text.contains("fit isn't read")));
+    let (s, _) = barred(50.0, json!({"fit": "adjustWidth"}));
+    assert!(!unread(&s));
+    let mut s = world();
+    let r = s.run("layout.publication", &json!({"scaleBar": {"divisionValue": 500, "fit": "adjustWidth"}})).unwrap();
+    assert!(r["warnings"].to_string().contains("the scale bar's fit isn't read"), "{r}");
+}
+
+/// A bar drawn past its box keeps its own unit label whole: the label goes with the bar, not
+/// shortened to the box it has left.
+#[test]
+fn a_bar_past_its_box_keeps_its_unit_label() {
+    let (s, _) = barred(30.0, json!({"divisions": 2, "divisionValue": 200, "unitLabel": "metres", "unitLabelPosition": "afterLabels"}));
+    let unit = s.notices_since(0).iter().filter(|n| n.text.contains("unit label")).count();
+    assert_eq!(unit, 0, "{:?}", s.notices_since(0).iter().map(|n| &n.text).collect::<Vec<_>>());
+}

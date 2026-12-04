@@ -913,6 +913,7 @@ pub(in crate::cmd::layout) fn add_element(s: &mut Session, p: &Value) -> CmdResu
     {
         say_text_fit(s, i, id, true);
     }
+    say_fit_unread(s, i, id, p);
     // An element placed past the page's edge, which an export cuts (#3389).
     say_off_page(s, i, id);
     say_text_statistics(s, i, id);

@@ -152,6 +152,19 @@ pub(in crate::cmd::layout) const ONLY_LAYOUT_TEXT_SIZE: &str = "only legends, sc
 /// `lines` of false (a move or a turn, which change no line) says only the edge. For a scale bar
 /// `id`, whether its box is too short for its labels or one runs off the page (#2581). A legend's
 /// title is said as a text's lines are, its wrapped lines that its box has no height for (#3129).
+/// What a scale bar's `fit` given alongside a division asked for by length says (#3741): the
+/// divisions take the length asked, so the fit isn't read.
+pub(in crate::cmd::layout) const FIT_UNREAD: &str = "fit isn't read while divisionValue is given: the divisions take the length asked";
+
+/// Says, once, that the `fit` `p` gives isn't read when scale bar `id` has a division asked for by
+/// length (#3741), rather than storing it without a word.
+pub(in crate::cmd::layout) fn say_fit_unread(s: &mut Session, li: usize, id: u32, p: &Value) {
+    let fixed = s.project.layouts.get(li).and_then(|l| l.element(id)).is_some_and(|e| e.kind.scale_bar_uses_division_value());
+    if fixed && p.get("fit").is_some_and(|v| !v.is_null()) {
+        s.notify(FIT_UNREAD.to_string(), false);
+    }
+}
+
 pub(in crate::cmd::layout) fn say_text_fit(s: &mut Session, li: usize, id: u32, lines: bool) {
     let bar = match s.project.layouts.get(li).and_then(|l| l.element(id)).map(|e| &e.kind) {
         Some(ElementKind::Text { .. } | ElementKind::Legend { .. }) => false,

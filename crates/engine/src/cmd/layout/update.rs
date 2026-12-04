@@ -1131,6 +1131,7 @@ pub(in crate::cmd::layout) fn update(s: &mut Session, p: &Value) -> CmdResult {
         // ink past the page's edge (#2703); a scale bar's labels move with it (#2581).
         say_text_fit(s, li, id, false);
     }
+    say_fit_unread(s, li, id, p);
     if p.get("text").is_some_and(Value::is_string) {
         say_text_statistics(s, li, id);
     }

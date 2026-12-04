@@ -234,6 +234,9 @@ pub(in crate::cmd::layout) fn publication(s: &mut Session, p: &Value) -> CmdResu
     let edges = GridEdges { top: sheet, bottom: true, left: true, right: sheet };
     let grid = publication_grid(p, Grid { step: grid_step(&extent), edges, label_size: grid_pt, ..Grid::default() })?;
     let mut scale_kind = publication_scale_bar(p, bar_pt)?;
+    // A fit given alongside a division asked for by length isn't read (#3741): said below.
+    let fit_unread = scale_kind.as_ref().is_some_and(ElementKind::scale_bar_uses_division_value)
+        && p.get("scaleBar").and_then(|b| b.get("fit")).is_some_and(|v| !v.is_null());
     // The step of the frame's graticule: none without a grid, or with a measured one.
     let step = grid.as_ref().filter(|g| g.kind == GridKind::Graticule).map(|g| g.step);
     // The edges that carry labels, and the strips they take inside the frame.
@@ -308,6 +311,9 @@ pub(in crate::cmd::layout) fn publication(s: &mut Session, p: &Value) -> CmdResu
     let soft = Rgba::rgb(0x5E, 0x55, 0x47);
     let clear = Rgba::new(0, 0, 0, 0);
     let mut warnings: Vec<String> = Vec::new();
+    if fit_unread {
+        warnings.push(format!("the scale bar's {}", super::text::FIT_UNREAD));
+    }
     // A sheet's default locator would show the globe again, smaller; one asked for still comes,
     // and "none" asked for is no news.
     if sheet && whole_globe && p.get("locator").is_none_or(Value::is_null) {
