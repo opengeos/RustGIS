@@ -65,6 +65,10 @@ fn stacking_a_class_that_shows_all_labels_is_said() {
     assert!(said(&mut s, json!({"layer": "Cities", "stack": true, "showAll": true})));
     assert!(!said(&mut s, json!({"layer": "Cities", "stack": true, "showAll": false})));
     assert!(!said(&mut s, json!({"layer": "Cities", "stack": false, "showAll": true})));
+    // Showing all asked of a class that stacks is said too.
+    s.run("labels.placement", &json!({"layer": "Cities", "stack": true, "showAll": false})).unwrap();
+    assert!(said(&mut s, json!({"layer": "Cities", "showAll": true})));
+    assert!(!said(&mut s, json!({"layer": "Cities", "weight": 7})));
 }
 
 #[test]
@@ -103,8 +107,11 @@ fn a_files_stacking_that_isnt_true_or_false_reads_as_off() {
     assert_eq!(serde_json::to_value(&fixture).unwrap()["requires"], json!(["label-stack"]));
     let mut damaged = serde_json::to_value(&world().project).unwrap();
     damaged["maps"][0]["layers"][0]["labels"]["stack"] = json!("yes");
+    damaged["maps"][0]["layers"][1]["labels"]["stack"] = json!(false);
     let read = Session::new(Project::from_json(&damaged.to_string()).unwrap());
     assert!(!read.map().layers[0].labels.default.stack);
+    let notes: Vec<_> = read.notices.iter().filter(|n| n.text.contains("stack")).map(|n| n.text.clone()).collect();
+    assert!(notes.len() == 1 && notes[0].contains("1 label stacking setting(s)"), "{notes:?}");
 }
 
 #[test]

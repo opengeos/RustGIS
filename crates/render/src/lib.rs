@@ -7820,7 +7820,11 @@ fn render_frame(
                             // A point's label may go round it when its own place is taken (#1011), and
                             // then to the same places on two lines (#3779); locked, it goes where it
                             // went then, and nowhere else.
-                            let stacks = two_box.filter(|_| !squared && glyphs.is_empty() && curves.is_none());
+                            // (A lock names them by number: they stay for it where the text it has
+                            // since can't be stacked, showing that.)
+                            let stacks = two_box
+                                .or_else(|| (may_stack && lock.is_some()).then_some((bw, bh)))
+                                .filter(|_| !squared && glyphs.is_empty() && curves.is_none());
                             let own_angle = angle;
                             let others = || {
                                 let mut others = if is_point {
@@ -7835,8 +7839,10 @@ fn render_frame(
                                     line_alternatives.clone()
                                 };
                                 if let Some(size) = stacks {
-                                    let there =
-                                        |p| LabelPlace { stacked: true, ..LabelPlace::from(place_as((x as f32, y as f32), p, size)) };
+                                    let there = |p| LabelPlace {
+                                        stacked: two.is_some(),
+                                        ..LabelPlace::from(place_as((x as f32, y as f32), p, size))
+                                    };
                                     others.push(LabelPlace { angle: own_angle, ..there(class.placement) });
                                     if class.other_positions {
                                         others.extend(class.placement.alternatives().map(there));
@@ -9493,7 +9499,7 @@ fn tilt_candidate(mut c: Candidate, at: &(impl Fn(f32, f32) -> Option<(f32, f32)
         preview.swap(&mut c.label);
         curves.project(at.clone());
     } else {
-        let mut first: Option<LabelPlace> = None;
+        let mut first = None;
         let mut alternatives = Vec::new();
         for mut p in std::iter::once(LabelPlace::take(&mut c.label)).chain(std::mem::take(&mut c.alternatives)) {
             if p.transform(&mut c.label, at) {
@@ -9504,15 +9510,9 @@ fn tilt_candidate(mut c: Candidate, at: &(impl Fn(f32, f32) -> Option<(f32, f32)
                 }
             }
         }
-        let mut first = first?;
-        // With only stacked places in sight, its text is the stacked one for all that are left.
-        if first.stacked
-            && let Some(two) = c.stacked.take()
-        {
-            c.label.text = two;
-            alternatives.iter_mut().for_each(|p| p.stacked = false);
-        }
-        first.swap(&mut c.label);
+        // (With no place on one line in sight, left out: its callout, its preview and its twins
+        // go by the text on one line.)
+        first.filter(|p: &LabelPlace| !p.stacked)?.swap(&mut c.label);
         c.alternatives = alternatives;
     }
     if let Some(i) = &mut c.label.icon {

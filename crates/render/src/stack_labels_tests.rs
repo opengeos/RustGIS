@@ -90,10 +90,17 @@ fn one_that_does_not_fit_goes_on_two_lines_aligned_as_its_class_says() {
     let (mut m, id) = town(NAME);
     class(&mut m, id).line_align = TextAlign::Center;
     let v = view();
+    let one = {
+        let mut free = m.clone();
+        placed(&mut free, &v, NAME).unwrap()
+    };
     block_the_end(&mut m, &v, NAME);
     let l = placed(&mut m, &v, NAME).unwrap();
     assert_eq!(l.text, TWO);
     assert_eq!(l.line_align, TextAlign::Center);
+    // Placed by the box it takes: an automatic point label's centre sits 0.6 of its height up.
+    let grown = text::block_height(TWO, l.size) - text::block_height(NAME, one.size);
+    assert!((one.y - l.y - 0.6 * grown).abs() < 0.5, "{l:?} {one:?}");
     // Not asked to stack, it is left out as before.
     class(&mut m, id).stack = false;
     assert_eq!(placed(&mut m, &v, NAME), None);
@@ -193,6 +200,44 @@ fn a_locked_stacked_label_comes_back_stacked_where_it_was() {
 }
 
 #[test]
+fn another_place_on_one_line_comes_before_its_own_on_two() {
+    let (mut m, id) = town(NAME);
+    class(&mut m, id).other_positions = true;
+    let v = view();
+    block_the_end(&mut m, &v, NAME);
+    m.label_display.locked = true;
+    assert_eq!(placed(&mut m, &v, NAME).unwrap().text, NAME);
+    let won = m.label_lock.as_ref().unwrap().iter().map(|(_, w)| w.place).collect::<Vec<_>>();
+    assert!(matches!(won[..], [1..=8]), "{won:?}");
+}
+
+/// A lock names a stacked place by its number, and keeps it when the text it has since can't be
+/// stacked.
+#[test]
+fn a_locked_stacked_place_is_kept_when_the_text_no_longer_stacks() {
+    for bearing in [0.0, 30.0] {
+        let flat = view();
+        let v = View { camera: Camera { bearing, ..flat.camera }, ..flat };
+        let (mut m, id) = town(NAME);
+        class(&mut m, id).other_positions = true;
+        let own = placed(&mut m, &v, NAME).unwrap();
+        m.label_display.locked = true;
+        placed(&mut m, &v, NAME);
+        // Its place 9 is its own on two lines; 11 the second place round the point on two.
+        for (_, w) in m.label_lock.as_mut().unwrap() {
+            w.place = 11;
+        }
+        let two = placed(&mut m, &v, NAME).unwrap();
+        assert_eq!(two.text, TWO);
+        assert!((two.x - own.x).abs() > 10.0, "round the point: {two:?} {own:?}");
+        let layer = m.layer_mut(id).unwrap();
+        layer.dataset.features.set_value(0, 0, Value::Text("Santiago".into()));
+        let one = placed(&mut m, &v, "Santiago").unwrap();
+        assert!((one.x - own.x).abs() > 10.0, "bearing {bearing}, still round the point: {one:?} {own:?}");
+    }
+}
+
+#[test]
 fn turned_and_tilted_views_stack_alike() {
     for (bearing, pitch) in [(30.0, 0.0), (0.0, 30.0)] {
         let flat = view();
@@ -257,13 +302,29 @@ fn a_stacked_twin_is_still_a_duplicate() {
     let p = place_labels(vec![first(), second], vec![blocker(beside)], 400.0, 200.0, false);
     let texts: Vec<_> = p.labels.iter().map(|l| l.text.as_str()).collect();
     assert_eq!(texts, ["Blocker", TWO], "the one on one line is its duplicate");
+    // And the other way round: placed after one on one line, the stacked one is the duplicate.
+    let first = Candidate {
+        priority: 2.0,
+        key: (1, 2, 0, 0),
+        remove_duplicates: Some(500.0),
+        stacked: None,
+        label: PlacedLabel { x: 300.0, y: 100.0, ..label(NAME, 300.0, None, 0.0) },
+        ..offer(&[])
+    };
+    let second = Candidate { priority: 1.0, key: (1, 1, 0, 0), remove_duplicates: Some(500.0), ..offer(&[(100.0, true)]) };
+    let p = place_labels(vec![first, second], vec![blocker(beside)], 400.0, 200.0, false);
+    assert_eq!(p.labels.iter().map(|l| l.text.as_str()).collect::<Vec<_>>(), ["Blocker", NAME]);
 }
 
+/// A tilted view's label whose places on one line are all out of sight is left out: its callout,
+/// its preview and its twins go by the one on one line.
 #[test]
-fn a_place_only_in_sight_stacked_shows_its_text_on_two_lines() {
-    let c = tilt_candidate(offer(&[(300.0, true), (350.0, true)]), &|x, y| (x > 200.0).then_some((x, y))).unwrap();
-    assert_eq!((c.label.text.as_str(), c.label.x), (TWO, 300.0));
-    assert!(c.alternatives.iter().all(|p| !p.stacked));
+fn with_no_place_on_one_line_in_sight_a_tilted_view_leaves_it_out() {
+    let in_sight = |x: f32, y: f32| (x > 200.0).then_some((x, y));
+    assert!(tilt_candidate(offer(&[(300.0, true), (350.0, true)]), &in_sight).is_none());
+    let c = tilt_candidate(offer(&[(250.0, false), (300.0, true)]), &in_sight).unwrap();
+    assert_eq!((c.label.text.as_str(), c.label.x), (NAME, 250.0));
+    assert_eq!(c.alternatives.iter().map(|p| p.stacked).collect::<Vec<_>>(), [true]);
 }
 
 #[test]

@@ -878,7 +878,7 @@ Turn labels on per layer (Labeling › Labels › **Label**), then:
   keeps the place each label took
   (`labels.placement={"layer": "Cities", "otherPositions": true}`).
 - **Stacked point labels**: a point's label that fits nowhere on one line tries the same places
-  with its text on two lines, broken at the space that leaves the longer line shortest ("Bosnia
+  with its text on two lines, broken at the space that leaves the longer line shortest, counted in characters ("Bosnia
   and" over "Herzegovina"): its own place, then, with **Try other places round the point**, the
   others. Its lines align as the class's **Line alignment** says. Only where those fail too does a
   callout move it, on one line, and View Unplaced shows it on one line. Text of one word, or
