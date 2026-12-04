@@ -314,16 +314,18 @@ pub(crate) fn start(app: &mut RustGisApp, params: Value, at: Option<rustgis_engi
     begin(app, params, at).inspect_err(|error| app.command_failed("raster.spectral", error, mark))
 }
 
-fn begin(app: &mut RustGisApp, params: Value, at: Option<rustgis_engine::geom::Coord>) -> Result<Value, String> {
+fn begin(app: &mut RustGisApp, mut params: Value, at: Option<rustgis_engine::geom::Coord>) -> Result<Value, String> {
     if app.workflow.spectral.pending.len() >= MAX_POINTS {
         return Err(crate::i18n::fmt(
             "Up to {n} spectral reads can wait: let one finish or press Cancel.",
             &[("n", &MAX_POINTS.to_string())],
         ));
     }
+    let layer_id = app.session.layer_id(&params)?;
+    let layer = app.session.map().layer(layer_id).ok_or("no spectral layer")?.name.clone();
+    // Admission and landing must follow the same raster even if its name is reused.
+    params.as_object_mut().ok_or("read parameters must be an object")?.insert("layer".into(), json!(layer_id));
     let ahead = rustgis_engine::cmd::reads::read_ahead(&mut app.session, "raster.spectral", &params)?;
-    let layer = app.session.map().layer(app.session.layer_id(&params)?).ok_or("no spectral layer")?.name.clone();
-    let layer_id = app.session.map().layer_by_name(&layer).ok_or("no spectral layer")?.id;
     if at.is_none() {
         app.run("ui.pane.workflows", json!({"section": SECTION}))?;
         app.workflow.layer = layer.clone();
@@ -799,6 +801,11 @@ mod tests {
         for case in ["rename", "other pane", "rebound name", "replaced pixels"] {
             let mut app = app_with_scene(true);
             app.run("layer.addDataBytes", json!({"fileName":"other.tif","data":rgb_tiff_b64(true)})).unwrap();
+            let other = app.session.map().layer_by_name("other").unwrap().id;
+            let raster = app.session.map_mut().layer_mut(other).unwrap().raster.as_mut().unwrap();
+            for band in &mut std::sync::Arc::make_mut(raster.data.as_mut().unwrap()).bands {
+                band.data.fill(99.);
+            }
             let file = tempfile::Builder::new().suffix(".tif").tempfile().unwrap();
             std::fs::write(file.path(), base64::engine::general_purpose::STANDARD.decode(rgb_tiff_b64(true)).unwrap()).unwrap();
             let id = app.session.map().layer_by_name("scene").unwrap().id;
@@ -807,23 +814,14 @@ mod tests {
             raster.in_place = true;
             app.workflow.layer = if case == "other pane" { "other" } else { "scene" }.into();
             let params = json!({"layer":"scene","lon":10.005,"lat":44.995});
-            let read = rustgis_engine::cmd::reads::read_ahead(&mut app.session, "raster.spectral", &params)
-                .unwrap()
-                .run(&rustgis_engine::analysis::control::Control::new())
-                .unwrap();
-            let slot = crate::Slot::default();
-            *slot.lock().unwrap() = Some(Ok(read));
-            app.workflow.spectral.pending.push_back(Pending {
-                slot,
-                control: rustgis_engine::analysis::control::Control::new(),
-                opened: app.session.opened,
-                map: app.session.map().instance_id(),
-                layer: "scene".into(),
-                layer_id: id,
-                at: Some(rustgis_engine::geom::Coord::new(10.005, 44.995)),
-                params,
-                ahead: None,
-            });
+            start(&mut app, params, Some(rustgis_engine::geom::Coord::new(10.005, 44.995))).unwrap();
+            assert_eq!(app.workflow.spectral.pending.front().unwrap().params["layer"], json!(id));
+            let slot = app.workflow.spectral.pending.front().unwrap().slot.clone();
+            let end = std::time::Instant::now() + std::time::Duration::from_secs(30);
+            while slot.lock().unwrap().is_none() {
+                assert!(std::time::Instant::now() < end, "spectral read never finished");
+                std::thread::yield_now();
+            }
             assert!(app.workflow.spectral.source.is_none(), "the first pick has not landed");
             if matches!(case, "rename" | "rebound name") {
                 app.session.run("layer.rename", &json!({"layer":id,"name":"Renamed"})).unwrap();
@@ -981,7 +979,11 @@ mod tests {
                 std::thread::yield_now();
             }
             h.state_mut().session.run("layer.rename", &json!({"layer":id,"name":"old scene"})).unwrap();
-            let raster = h.state().session.map().layer(id).unwrap().raster.clone().unwrap();
+            let mut raster = h.state().session.map().layer(id).unwrap().raster.clone().unwrap();
+            raster.in_place = false;
+            for band in &mut std::sync::Arc::make_mut(raster.data.as_mut().unwrap()).bands {
+                band.data.fill(99.);
+            }
             let other = h.state_mut().session.map_mut().add_raster("scene", raster);
             assert_ne!(other, id);
             h.run_steps(2);

@@ -1429,6 +1429,17 @@ pub(super) fn spectral_ahead(s: &mut Session, p: &Value) -> Result<Option<super:
     }
 }
 
+/// A landing must consume its prepared points, never start source I/O on the window thread.
+pub(crate) fn check_spectral_landing(s: &Session, p: &Value) -> Result<(), String> {
+    if spectral_points_in_place(s, p) || s.read_ahead.is_some() {
+        let key = spectral_point::key(s, p)?;
+        if !s.read_ahead.as_ref().is_some_and(|ready| ready.key == key && ready.value.is::<Result<spectral_point::Prepared, String>>()) {
+            return Err("the prepared spectral points are missing or changed; pick the point again".into());
+        }
+    }
+    Ok(())
+}
+
 /// Every band's value at a point, at several points (`points`, a profile each), or their mean
 /// in a polygon (`zone`), with the bands' names and wavelengths.
 ///

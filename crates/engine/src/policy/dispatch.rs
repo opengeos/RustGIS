@@ -272,6 +272,9 @@ impl Session {
                         }
                         s.check_read_command(&op)?;
                         s.read_ahead = ready;
+                        if command == "raster.spectral" {
+                            crate::cmd::imagery::check_spectral_landing(s, &params)?;
+                        }
                         // An edit without a worker copies here, when it lands.
                         let result = match room.as_ref().filter(|room| room.count > 0) {
                             Some(room) => rustgis_data::before_rows_copy(room.free_on_copy(), || s.invoke(op, Txn::Own)).0,

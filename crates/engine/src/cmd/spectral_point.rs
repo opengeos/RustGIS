@@ -303,6 +303,25 @@ mod tests {
     use super::*;
 
     #[test]
+    fn spectral_landing_requires_matching_prepared_points() {
+        for missing in ["answer", "key", "type"] {
+            let (mut s, id, _file) = crate::cmd::select::point_fixture().unwrap();
+            let params = json!({"layer":id,"lon":10.015,"lat":45.995});
+            let mut read = crate::cmd::reads::read_ahead(&mut s, "raster.spectral", &params)
+                .unwrap()
+                .run(&crate::analysis::control::Control::new())
+                .unwrap();
+            match missing {
+                "answer" => read.ready = None,
+                "key" => read.ready.as_mut().unwrap().key.push_str("changed"),
+                _ => read.ready.as_mut().unwrap().value = Box::new(()),
+            }
+            let error = crate::cmd::reads::read_land(&mut s, read).unwrap_err();
+            assert!(error.contains("prepared spectral points"), "{missing}: {error}");
+        }
+    }
+
+    #[test]
     fn spectral_points_keep_anonymous_layer_and_raster_requests_credential_free() {
         for (layer_anonymous, raster_anonymous) in [(true, false), (false, true), (false, false)] {
             let (mut s, id, _file) = crate::cmd::select::point_fixture().unwrap();
