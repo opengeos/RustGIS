@@ -808,11 +808,15 @@ mod tests {
     }
 
     #[test]
-    fn connected_access_defaults_to_ask_without_a_recognized_level() {
+    fn connected_access_defaults_to_project_folder_and_keeps_saved_choices() {
         let mut app = RustGisApp::with_sample();
+        assert_eq!(access(&app), AssistantAccess::ProjectFolder);
+        app.services.load_pref = Some(Box::new(|key: &str| (key == ACCESS_PREF).then(|| "ask".into())));
         assert_eq!(access(&app), AssistantAccess::Ask);
-        app.services.load_pref = Some(Box::new(|key: &str| (key == ACCESS_PREF).then(|| "future".into())));
-        assert_eq!(access(&app), AssistantAccess::Ask);
+        for value in ["", "future"] {
+            app.services.load_pref = Some(Box::new(move |key: &str| (key == ACCESS_PREF).then(|| value.into())));
+            assert_eq!(access(&app), AssistantAccess::Ask);
+        }
         app.services.load_pref = Some(Box::new(|key: &str| (key == ACCESS_PREF).then(|| "full".into())));
         assert_eq!(access(&app), AssistantAccess::Ask, "a launch never restores full access");
     }

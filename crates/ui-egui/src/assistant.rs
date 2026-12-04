@@ -291,11 +291,13 @@ pub fn access(app: &RustGisApp) -> AssistantAccess {
 /// The preference that remembers Ask or Project folder ("project"). Full access is not one.
 const ACCESS_PREF: &str = "assistant_access";
 
-/// The level a launch starts at: Project folder where that was the choice, else Ask. A value
-/// this version doesn't know asks, and is kept until another choice is made.
-fn remembered_access(app: &RustGisApp) -> AssistantAccess {
-    match pref(app, ACCESS_PREF).as_deref() {
+/// The level a launch starts at. A missing preference gets the platform default; an
+/// unrecognized value asks and is kept until another choice is made.
+fn remembered_access(app: &RustGisApp, key: &str) -> AssistantAccess {
+    let saved = app.services.load_pref.as_ref().and_then(|load| load(key));
+    match saved.as_deref() {
         Some("project") if !cfg!(target_arch = "wasm32") => AssistantAccess::ProjectFolder,
+        None if !cfg!(any(target_arch = "wasm32", target_os = "android", target_os = "ios")) => AssistantAccess::ProjectFolder,
         _ => AssistantAccess::Ask,
     }
 }
@@ -337,14 +339,10 @@ pub(crate) const AGENT_WINDOWS_ACCESS: &str = "assistant_agent_windows_access";
 #[cfg(not(target_arch = "wasm32"))]
 const LEGACY_AGENTS_AUTO: &str = "assistant_agents_auto";
 
-/// The remembered level: Ask or Project folder. Unknown or missing levels act as Ask, and Full
-/// access is never restored, as for the built-in assistant.
+/// Restores an outside agent's own preference using the same defaults as the built-in assistant.
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn outside_access(app: &RustGisApp, key: &str) -> AssistantAccess {
-    match pref(app, key).as_deref() {
-        Some("project") => AssistantAccess::ProjectFolder,
-        _ => AssistantAccess::Ask,
-    }
+    remembered_access(app, key)
 }
 
 /// Remembers Ask or Project folder. Full access lasts until RustGIS closes, so it leaves the
@@ -372,7 +370,7 @@ pub(crate) fn notice_agent_access_upgrade(app: &mut RustGisApp) {
         return;
     }
     app.session.notify(
-        tl!("Agent windows now start at Ask. To use automatic approval, choose Full access under Agent window access in the Assistant settings."),
+        tl!("The old automatic approval setting for agent windows has been retired. To use automatic approval, choose Full access under Agent window access in the Assistant settings."),
         false,
     );
     save_pref(app, LEGACY_AGENTS_AUTO, "off");
@@ -582,7 +580,7 @@ pub(crate) fn ensure_loaded(app: &mut RustGisApp, ctx: &egui::Context) {
     }
     // The skills switched on (the plugins' too), and the local agents the user allows (desktop).
     agent.set_skills(rustgis_assistant::skills::installed());
-    app.assistant.access = remembered_access(app);
+    app.assistant.access = remembered_access(app, ACCESS_PREF);
     agent.set_access(app.assistant.access);
     #[cfg(not(target_arch = "wasm32"))]
     agent.set_agents_auto(app.assistant.agents_access == AssistantAccess::Full);
@@ -1280,7 +1278,7 @@ pub(crate) fn turned_off(app: &mut RustGisApp) {
     // Full access ends with the assistant: turned on again, it is back at the remembered level.
     let had_full = app.assistant.access == AssistantAccess::Full;
     if had_full {
-        apply_access(app, remembered_access(app));
+        apply_access(app, remembered_access(app, ACCESS_PREF));
     }
     if let Some(agent) = app.assistant.agent.as_mut() {
         agent.suspend();

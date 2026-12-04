@@ -2254,11 +2254,17 @@ pub(crate) mod tests {
             write.lock().unwrap().insert(key.to_string(), value.to_string());
         }));
         let level = assistant::outside_access(&app, assistant::AGENT_WINDOWS_ACCESS);
-        assert_eq!(level, AssistantAccess::Ask);
+        assert_eq!(level, AssistantAccess::ProjectFolder);
         let mut h = local_agents_harness(app);
         h.state_mut().assistant.agents_access = level;
         h.run();
-        let said = |app: &RustGisApp| app.session.notices.iter().filter(|n| n.text.contains("Agent windows now start at Ask")).count();
+        let said = |app: &RustGisApp| {
+            app.session
+                .notices
+                .iter()
+                .filter(|n| n.text.contains("The old automatic approval setting for agent windows has been retired"))
+                .count()
+        };
         assert_eq!(said(h.state()), 1);
         assert_eq!(saved.lock().unwrap().get("assistant_agents_auto").map(String::as_str), Some("off"));
         h.run();
@@ -4093,6 +4099,12 @@ pub(crate) mod tests {
         app.services.save_pref = Some(Box::new(move |k, v| {
             write.lock().unwrap().insert(k.to_string(), v.to_string());
         }));
+        h.state_mut().assistant.loaded = false;
+        h.state_mut().assistant.agent = None;
+        h.run_steps(4);
+        assert_eq!(assistant::access(h.state()), AssistantAccess::ProjectFolder);
+        assert_eq!(h.state().assistant.agent.as_ref().unwrap().access(), AssistantAccess::ProjectFolder);
+        assert!(!saved.lock().unwrap().contains_key("assistant_access"));
         h.get_by_role_and_label(egui::accesskit::Role::ComboBox, "Access").click();
         h.run_steps(4);
         h.get_by_label("Project folder").click();
@@ -4134,6 +4146,10 @@ pub(crate) mod tests {
         h.get_all_by_label("Ask").last().unwrap().click();
         h.run_steps(4);
         assert_eq!(saved.lock().unwrap().get("assistant_access").map(String::as_str), Some("ask"));
+        h.state_mut().assistant.loaded = false;
+        h.state_mut().assistant.agent = None;
+        h.run_steps(4);
+        assert_eq!(h.state().assistant.agent.as_ref().unwrap().access(), AssistantAccess::Ask);
     }
 
     /// #307: a reply wider than the pane pushed its edge off the window, so the map covered the
