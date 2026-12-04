@@ -2780,12 +2780,19 @@ pub(crate) struct StyleBeside {
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn style_beside(path: &str) -> Option<std::path::PathBuf> {
     let path = std::path::Path::new(path);
-    let ext = path.extension()?.to_str()?.to_ascii_lowercase();
-    if ["zip", "kmz", "qml", "qgs", "qgz", "rgislyr"].contains(&ext.as_str()) {
+    if !takes_style_beside(path) {
         return None;
     }
     let qml = path.with_extension("qml");
     (std::fs::metadata(path).is_ok_and(|m| m.is_file()) && std::fs::metadata(&qml).is_ok_and(|m| m.is_file())).then_some(qml)
+}
+
+/// Whether a file of `path`'s kind takes a style beside it ([`style_beside`]): not an archive, a
+/// style or a project, whose layers keep their own.
+pub(crate) fn takes_style_beside(path: &std::path::Path) -> bool {
+    path.extension()
+        .and_then(|ext| ext.to_str())
+        .is_some_and(|ext| !["zip", "kmz", "qml", "qgs", "qgz", "rgislyr"].contains(&ext.to_ascii_lowercase().as_str()))
 }
 
 /// Reads the style beside `path` ([`style_beside`]), when there is one.

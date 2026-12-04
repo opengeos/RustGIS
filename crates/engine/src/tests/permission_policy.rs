@@ -2758,8 +2758,9 @@ fn saved_in_a_folder(name: &str) -> (Session, std::path::PathBuf) {
     (s, root)
 }
 
-/// Project folder access adds data from the saved project's folder and exports to new files there
-/// without asking; the default still asks for each, and so does an unsaved project.
+/// Project folder access adds data from the saved project's folder (with no QGIS style beside it
+/// read, whose pictures may be anywhere) and exports to new files there without asking; the
+/// default still asks for each, and so does an unsaved project.
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
 fn permission_policy_assistant_project_folder_reads_and_creates_inside() {
@@ -2772,7 +2773,7 @@ fn permission_policy_assistant_project_folder_reads_and_creates_inside() {
     let rows = s.map().layer_by_name("Cities").unwrap().dataset.clone();
     let table = s.project.add_table(rows);
     let calls = [
-        Call::command("layer.addData", json!({"path": at("data.csv")})),
+        Call::command("layer.addData", json!({"path": at("data.csv"), "qgisStyle": false})),
         Call::command("info.fileLayers", json!({"path": at("data.csv")})),
         Call::command("info.fileColumns", json!({"path": at("sub/inner.csv")})),
         Call::command("share.exportLayer", json!({"layer": "Cities", "path": at("sub/new.geojson")})),
@@ -2792,6 +2793,8 @@ fn permission_policy_assistant_project_folder_reads_and_creates_inside() {
     }
     // What was just made is there now: writing it again is overwriting.
     pending(&s, &folder, &calls[3]);
+    // A style beside the file would be read too, so an add that may read one asks, style or not.
+    pending(&s, &folder, &Call::command("layer.addData", json!({"path": at("data.csv")})));
     // The same session with no file of its own has no folder.
     let mut unsaved = world();
     assert_eq!(unsaved.assistant_project_folder(), Err(crate::policy::NoProjectFolder::Unsaved));

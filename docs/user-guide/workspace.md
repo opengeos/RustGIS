@@ -550,7 +550,9 @@ A file added with a QGIS style of its base name beside it (`landuse.qml` beside 
 `roads.qml` beside `roads.shp`) takes that style, as QGIS applies it when it opens the file: Add
 Data reads it as Import QGIS Style does, with the same notes, names each layer the file gave, and
 says that the style was applied (or why it wasn't, leaving the layer as it was added). One Undo
-removes the layer and its style. `"qgisStyle": false` in `layer.addData` leaves it unapplied. A
+removes the layer and its style. `"qgisStyle": false` in `layer.addData` leaves it unapplied.
+Since the style and the pictures it names can be anywhere, the Assistant asks before adding a
+local file at every access level, unless it passes `"qgisStyle": false`. A
 ZIP or KMZ, a folder (a File Geodatabase) and the layers of a QGIS or GeoLibre project take no
 style beside them: a project's layers keep the project's own style. Saved in a RustGIS project,
 a layer keeps the style it has there when the project is opened again.

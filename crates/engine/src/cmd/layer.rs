@@ -25,7 +25,7 @@ pub fn commands() -> Vec<C> {
         C::new("layer.addPhotos", "Add Photos", "Home › Add", add_photos).roles(&[]).effects(crate::policy::Effects::NONE.with(crate::policy::Effect::Files)).params(
             r#"{"paths"?: [JPEG photo files], "folder"?: "a folder of photos (every JPEG in it)", "name"?: "the layer (default Photos; photos join it when it exists)"}"#,
         ),
-        C::new("info.fileLayers", "List Layers in File", "Home › Add › Add Data", file_layers).inputs(add_data_inputs).roles(&[]).effects(crate::policy::Effects::NONE.with(crate::policy::Effect::Files))
+        C::new("info.fileLayers", "List Layers in File", "Home › Add › Add Data", file_layers).inputs(file_inputs).roles(&[]).effects(crate::policy::Effects::NONE.with(crate::policy::Effect::Files))
             .view()
             .params(r#"{"path": string, "crs"?: "EPSG:… for a CityJSON model (.city.json, a .json, or in a zip) or a CityGML model (.gml, .xml, or in a zip): it replaces the system a model file names; in a zip, it is used for a model naming none RustGIS knows (as layer.addData)", "link"?: "bool: for a file Add Data can link instead of copying (GeoPackage, GeoParquet, FlatGeobuf, Shapefile, .geojson; desktop), also say how it would take it, as link: linked (what it does without stream; for a .geojson, by its size alone, so Add Data sends the answer, as layer.addData unasked also looks at its count) and copy (whether it can be read whole); it opens the tables, up to the first read in place, so only when asked"}"#),
         C::new("info.fileColumns", "List Columns in File", "Home › Add › Add Data › Delimited Text", file_columns).inputs(file_columns_inputs).roles(&[]).effects(crate::policy::Effects::NONE.with(crate::policy::Effect::Files)).view().params(
@@ -2070,7 +2070,8 @@ fn add_geodatabase(s: &mut Session, p: &Value, path: &str) -> CmdResult {
 
 /// Binds readers whose paths are fixed once the input file is known. Folder-based readers can
 /// discover additional files, even when the folder's name ends in a data file's extension.
-fn add_data_inputs(_: &super::InputContext<'_>, p: &Value) -> Result<super::Inputs, String> {
+/// The files a local file's reader reads: List Layers in File's, and Add Data's before its style.
+fn file_inputs(_: &super::InputContext<'_>, p: &Value) -> Result<super::Inputs, String> {
     let mut inputs = super::Inputs::layers(std::iter::empty());
     let path = Path::new(s_req(p, "path")?);
     if !cfg!(target_arch = "wasm32") && path.is_file() {
@@ -2079,10 +2080,18 @@ fn add_data_inputs(_: &super::InputContext<'_>, p: &Value) -> Result<super::Inpu
         } else {
             super::whole::direct_file_places(path)
         };
+    }
+    Ok(inputs)
+}
+
+fn add_data_inputs(context: &super::InputContext<'_>, p: &Value) -> Result<super::Inputs, String> {
+    let mut inputs = file_inputs(context, p)?;
+    let path = Path::new(s_req(p, "path")?);
+    if !cfg!(target_arch = "wasm32") && path.is_file() {
         // A QGIS style beside the file is read too (`add_data`), and the pictures it names may be
-        // anywhere: the files read can't all be listed.
-        #[cfg(not(target_arch = "wasm32"))]
-        if b(p, "qgisStyle") != Some(false) && super::qgis::style_beside(&path.to_string_lossy()).is_some() {
+        // anywhere: the files read can't all be listed. Whether a style is there now isn't asked,
+        // since one written after this answer and before the read would be read unlisted.
+        if b(p, "qgisStyle") != Some(false) && super::qgis::takes_style_beside(path) {
             inputs.file_places = None;
         }
     }
@@ -9236,9 +9245,9 @@ mod tests {
     use crate::Session;
     use serde_json::json;
 
-    /// A file with a QGIS style beside it reads more than its own files (the style and the
-    /// pictures it names), so Add Data doesn't bind it to a list of them; one without, or with the
-    /// style turned off, keeps its list.
+    /// A style beside a file reads more than the file's own files (the style and the pictures it
+    /// names), and one may be written after the add is approved, so Add Data lists its files only
+    /// with the style turned off, whether or not a style is there.
     #[test]
     fn a_style_beside_a_file_leaves_add_datas_files_unlisted() {
         use crate::cmd::InputSource;
@@ -9250,9 +9259,12 @@ mod tests {
         let s = Session::new(crate::Project::default());
         let path = file.display().to_string();
         let places = |p: serde_json::Value| super::add_data_inputs(&s.input_context(), &p).unwrap().file_places;
-        assert_eq!(places(json!({"path": path})), Some(vec![file.clone()]));
+        // No style yet: still unlisted, as one may be written before the read.
+        assert_eq!(places(json!({"path": path})), None);
         std::fs::write(dir.join("sites.qml"), "<qgis/>").unwrap();
         assert_eq!(places(json!({"path": path})), None);
+        assert_eq!(places(json!({"path": path, "qgisStyle": false})), Some(vec![file.clone()]));
+        std::fs::remove_file(dir.join("sites.qml")).unwrap();
         assert_eq!(places(json!({"path": path, "qgisStyle": false})), Some(vec![file.clone()]));
         let _ = std::fs::remove_dir_all(&dir);
     }
