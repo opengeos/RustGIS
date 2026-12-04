@@ -34,6 +34,9 @@ mod unplaced_edits;
 mod unplaced_gp;
 #[path = "tests/unplaced_out.rs"]
 mod unplaced_out;
+#[cfg(not(target_arch = "wasm32"))]
+#[path = "tests/wfs_cut_answers.rs"]
+mod wfs_cut_answers;
 
 #[path = "tests/message_runs.rs"]
 mod message_runs;
@@ -1032,6 +1035,112 @@ fn a_standalone_table_is_edited_with_the_edit_commands() {
         assert!(s.run(id, &p).is_err(), "{id} {p}");
     }
     assert_eq!((serde_json::to_value(&s.project.tables).unwrap(), s.undo_depth()), before);
+}
+
+/// `edit.delete` with a table deletes the rows it names, once each, in one Undo step, leaving the
+/// map's selected features alone; without a table it still deletes the layers' selection. Rows
+/// the table doesn't have, rows without a table, editing turned off, and a table that isn't there
+/// are refused, deleting nothing.
+#[test]
+fn a_standalone_tables_rows_are_deleted_by_number() {
+    let mut s = world();
+    s.run(
+        "layer.addDataText",
+        &json!({"fileName": "sites.csv", "text": "id,street\n1,Champ de Mars\n2,Rue Cler\n3,Quai Branly\n4,Avenue Rapp\n"}),
+    )
+    .unwrap();
+    s.run("edit.enable", &json!({"on": true})).unwrap();
+    s.active_layer = None;
+    let cities = s.map().layers.iter().find(|l| l.name == "Cities").unwrap().id;
+    s.run("select.rows", &json!({"layer": cities, "rows": [0, 1]})).unwrap();
+    let layers = serde_json::to_value(&s.map().layers).unwrap();
+    let ids = |s: &Session| -> Vec<String> {
+        let t = &s.project.tables[0].dataset;
+        (0..t.features.len()).map(|r| t.value(r, 0).to_string()).collect()
+    };
+    let depth = s.undo_depth();
+    let mark = s.notice_mark();
+    let answer = s.run("edit.delete", &json!({"table": "sites", "rows": [2, 0, 2]})).unwrap();
+    assert_eq!(answer, json!({"deleted": 2}));
+    assert_eq!(ids(&s), ["2", "4"]);
+    assert!(s.notices_since(mark).iter().any(|n| n.text == "Deleted 2 rows"));
+    assert_eq!(s.undo_depth(), depth + 1);
+    assert_eq!(serde_json::to_value(&s.map().layers).unwrap(), layers, "the map's selection is left alone");
+    s.run("edit.undo", &Value::Null).unwrap();
+    assert_eq!(ids(&s), ["1", "2", "3", "4"]);
+    s.run("edit.delete", &json!({"table": "sites", "rows": [0]})).unwrap();
+    let queued = crate::cmd::reads::read_ahead(&mut s, "edit.delete", &json!({"table": "sites", "rows": [0]})).unwrap();
+    s.run("edit.undo", &Value::Null).unwrap();
+    assert!(queued.refresh_table_input(&mut s).err().unwrap().contains("the table changed"));
+    assert_eq!(ids(&s), ["1", "2", "3", "4"]);
+    // One row is said in the singular.
+    let mark = s.notice_mark();
+    s.run("edit.delete", &json!({"table": "sites", "rows": [1]})).unwrap();
+    assert!(s.notices_since(mark).iter().any(|n| n.text == "Deleted 1 row"));
+    s.run("edit.undo", &Value::Null).unwrap();
+    // No rows named deletes nothing, and says nothing.
+    let mark = s.notice_mark();
+    assert_eq!(s.run("edit.delete", &json!({"table": "sites", "rows": []})).unwrap(), json!({"deleted": 0}));
+    assert!(s.notices_since(mark).is_empty());
+    // A run of rows, [first, last], deletes both ends and those between; one overlapping a row
+    // named on its own deletes each once.
+    assert_eq!(s.run("edit.delete", &json!({"table": "sites", "rows": [[1, 2], 2]})).unwrap(), json!({"deleted": 2}));
+    assert_eq!(ids(&s), ["1", "4"]);
+    s.run("edit.undo", &Value::Null).unwrap();
+    assert_eq!(s.run("edit.delete", &json!({"table": "sites", "rows": [[0, 3]]})).unwrap(), json!({"deleted": 4}));
+    assert!(ids(&s).is_empty());
+    s.run("edit.undo", &Value::Null).unwrap();
+    // Runs that overlap, touch or repeat, in any order, delete each row once.
+    let many: Vec<Value> = std::iter::repeat_n(json!([0, 1]), 10_000).chain([json!([3, 3]), json!([1, 2]), json!(0)]).collect();
+    assert_eq!(s.run("edit.delete", &json!({"table": "sites", "rows": many})).unwrap(), json!({"deleted": 4}));
+    s.run("edit.undo", &Value::Null).unwrap();
+    assert_eq!(s.run("edit.delete", &json!({"table": "sites", "rows": [[2, 3], [0, 0]]})).unwrap(), json!({"deleted": 3}));
+    assert_eq!(ids(&s), ["2"]);
+    s.run("edit.undo", &Value::Null).unwrap();
+    assert_eq!(ids(&s), ["1", "2", "3", "4"]);
+
+    // Refused, and nothing changes.
+    let before = (serde_json::to_value(&s.project.tables).unwrap(), serde_json::to_value(&s.map().layers).unwrap());
+    for p in [
+        json!({"table": "sites", "rows": [1, 4]}),
+        json!({"table": "sites", "rows": [-1]}),
+        json!({"table": "sites", "rows": ["1"]}),
+        json!({"table": "sites", "rows": [4_294_967_296u64]}),
+        json!({"table": "sites"}),
+        json!({"table": "nope", "rows": [0]}),
+        json!({"table": "sites", "layer": "Cities", "rows": [0]}),
+        json!({"rows": [0]}),
+    ] {
+        assert!(s.run("edit.delete", &p).is_err(), "{p}");
+        assert_eq!((serde_json::to_value(&s.project.tables).unwrap(), serde_json::to_value(&s.map().layers).unwrap()), before, "{p}");
+    }
+    let err = s.run("edit.delete", &json!({"table": "sites", "rows": [7]})).unwrap_err();
+    assert!(err.contains("no row 7") && err.contains("nothing was deleted"), "{err}");
+    // A row that isn't a whole number, and rows that aren't a list, say so.
+    for (rows, said) in [
+        (json!([1.5]), "1.5 isn't a row number"),
+        (json!([2.0]), "2.0 isn't a row number"),
+        (json!(3), "rows is a list"),
+        (json!([[2, 1]]), "runs backwards"),
+        (json!([[0]]), "isn't a run of rows"),
+        (json!([[0, 1, 2]]), "isn't a run of rows"),
+        (json!([[0, 9]]), "no row 9"),
+        (json!([[0, 1], 9]), "no row 9"),
+    ] {
+        let err = s.run("edit.delete", &json!({"table": "sites", "rows": rows})).unwrap_err();
+        assert!(err.contains(said), "{rows}: {err}");
+    }
+    s.run("edit.enable", &json!({"on": false})).unwrap();
+    let err = s.run("edit.delete", &json!({"table": "sites", "rows": [0]})).unwrap_err();
+    assert!(err.contains("editing is turned off"), "{err}");
+    assert_eq!(ids(&s), ["1", "2", "3", "4"]);
+    s.run("edit.enable", &json!({"on": true})).unwrap();
+
+    // Without a table, the layers' selected features go, as before; the table stays.
+    let n = s.map().layer(cities).unwrap().dataset.features.len();
+    assert_eq!(s.run("edit.delete", &Value::Null).unwrap(), json!({"deleted": 2}));
+    assert_eq!(s.map().layer(cities).unwrap().dataset.features.len(), n - 2);
+    assert_eq!(ids(&s), ["1", "2", "3", "4"]);
 }
 
 #[test]
@@ -4439,7 +4548,7 @@ fn unique_values_on_a_field_say_what_is_past_their_classes() {
         s.run("layer.symbology", &json!({"layer": "Herds", "type": "unique", "field": field})).unwrap();
         assert_eq!(herd_classes(&s), first, "{field}");
         let said = format!(
-            "Herds: {past} features whose value is past the first {max} values of {field} (by number) are drawn as <all other values>"
+            "Herds: {past} features whose value is past the first {max} values of {field} (by number) are drawn as <all other values>; maxClasses up to 1000 keeps more"
         );
         assert!(s.notices_since(mark).iter().any(|n| n.text == said), "{said}\n{:?}", s.notices_since(mark));
     }
@@ -4462,6 +4571,74 @@ fn unique_values_on_a_field_say_what_is_past_their_classes() {
     s.run("layer.symbology", &json!({"layer": "Herds", "type": "unique", "field": "n"})).unwrap();
     assert_eq!(herd_classes(&s).len(), 43);
     assert!(!s.notices_since(mark).iter().any(|n| n.text.contains("past the first")), "{:?}", s.notices_since(mark));
+}
+
+/// #3586: `maxClasses` keeps more values than the first 64 as classes, by a field or an
+/// expression, and is refused out of its range or with another symbology.
+#[test]
+fn unique_values_keep_as_many_classes_as_asked() {
+    let max = rustgis_map::symbology::MAX_UNIQUE;
+    // 100 values, each on two features, in no order.
+    let values: Vec<i64> = (0..100).rev().chain(0..100).map(|i| i * 7).collect();
+    let mut s = numbered_points(&values);
+    let all: Vec<String> = (0..100i64).map(|i| (i * 7).to_string()).collect();
+    let past = |s: &Session, mark| {
+        s.notices_since(mark).iter().filter(|n| n.text.contains("past the first")).map(|n| n.text.clone()).collect::<Vec<_>>()
+    };
+    for (key, by) in [("field", "n"), ("field", "code"), ("expression", "n * 1")] {
+        // Every value a class: nothing to say.
+        let mark = s.notice_mark();
+        s.run("layer.symbology", &json!({"layer": "Herds", "type": "unique", key: by, "maxClasses": 100})).unwrap();
+        assert_eq!(herd_classes(&s), all, "{by}");
+        assert!(past(&s, mark).is_empty(), "{by}: {:?}", s.notices_since(mark));
+        // Fewer than the values: the first, and the rest said with the number asked for.
+        let mark = s.notice_mark();
+        s.run("layer.symbology", &json!({"layer": "Herds", "type": "unique", key: by, "maxClasses": 80})).unwrap();
+        assert_eq!(herd_classes(&s), all[..80], "{by}");
+        let values = if key == "field" { format!("of {by}") } else { "the expression gives".into() };
+        let said = format!(
+            "Herds: 40 features whose value is past the first 80 values {values} (by number) are drawn as <all other values>; maxClasses up to 1000 keeps more"
+        );
+        assert_eq!(past(&s, mark), [said], "{by}");
+        // The colours past the default ramp's ten differ from the first ten's.
+        let fills: Vec<rustgis_map::Rgba> = match &s.map().layer_by_name("Herds").unwrap().renderer {
+            rustgis_map::Renderer::Unique { classes, .. } => classes.iter().map(|c| c.1.fill).collect(),
+            r => panic!("{r:?}"),
+        };
+        assert_ne!(fills[10], fills[0], "{by}");
+        // Not given (or null): the first 64, as before.
+        let mark = s.notice_mark();
+        s.run("layer.symbology", &json!({"layer": "Herds", "type": "unique", key: by, "maxClasses": null})).unwrap();
+        assert_eq!(herd_classes(&s), all[..max], "{by}");
+        assert_eq!(past(&s, mark).len(), 1, "{by}");
+    }
+    // At the most, with more values than it: nothing more to keep, so no hint.
+    let many: Vec<i64> = (0..1001).collect();
+    let mut big = numbered_points(&many);
+    let mark = big.notice_mark();
+    big.run("layer.symbology", &json!({"layer": "Herds", "type": "unique", "field": "n", "maxClasses": 1000})).unwrap();
+    assert_eq!(herd_classes(&big).len(), 1000);
+    assert_eq!(
+        past(&big, mark),
+        ["Herds: 1 features whose value is past the first 1000 values of n (by number) are drawn as <all other values>"]
+    );
+    // Refused: out of range, not a whole number, or with another symbology; the layer stays.
+    let before = herd_classes(&s);
+    for bad in [json!(0), json!(1001), json!(-1), json!(64.5), json!("64.5"), json!("many"), json!(true), json!(1e20), json!([100])] {
+        let e = s.run("layer.symbology", &json!({"layer": "Herds", "type": "unique", "field": "n", "maxClasses": bad})).unwrap_err();
+        assert_eq!(e, "maxClasses is a whole number from 1 to 1000", "{bad}");
+    }
+    for kind in ["graduated", "single", "proportional"] {
+        let e = s.run("layer.symbology", &json!({"layer": "Herds", "type": kind, "field": "n", "maxClasses": 100})).unwrap_err();
+        assert_eq!(e, "maxClasses goes with Unique Values (type unique)", "{kind}");
+    }
+    assert_eq!(herd_classes(&s), before);
+    // A whole number written as other whole-number parameters take one: with a decimal point
+    // (forms send numbers as floats), or as text, spaces round it included.
+    for (given, kept) in [(json!(80.0), 80), (json!("90"), 90), (json!(" 70 "), 70)] {
+        s.run("layer.symbology", &json!({"layer": "Herds", "type": "unique", "field": "n", "maxClasses": given})).unwrap();
+        assert_eq!(herd_classes(&s).len(), kept, "{given}");
+    }
 }
 
 /// Subtypes draw the layer by Unique Values of the subtype field: past 64 values, the features
@@ -22824,7 +23001,7 @@ fn a_blank_basemap_takes_a_paper_colour() {
     let inside = pm.pixel(71, 71).unwrap();
     assert_eq!((inside.red(), inside.green(), inside.blue()), (0xF1, 0xEA, 0xDF));
     s.run("map.basemap", &json!({"name": "blank", "color": "#ffffff"})).unwrap();
-    assert_eq!(s.map().paper, None, "white is the blank basemap's own paper");
+    assert_eq!(s.map().paper, Some(rustgis_map::Rgba::rgb(255, 255, 255)), "explicit white is fixed paper");
     s.run("map.basemap", &json!({"name": "blank", "color": "#F1EADF"})).unwrap();
     s.run("map.basemap", &json!({"name": "blank", "color": null})).unwrap();
     assert_eq!(s.map().paper, None, "null: white again");
@@ -57826,11 +58003,12 @@ fn the_rows_of_a_box_of_a_grib_record_are_asked_for_alone() {
     // Without a range too: the file is downloaded whole, never read as a window of a GeoTIFF.
     s.run("layer.addUrl", &json!({"url": url, "bbox": false})).unwrap();
     assert_eq!(count(), 4096 + 360 + 4096 + 88 + 88 + 4972);
-    // Two messages in the range: downloaded whole after the first read, cut to the box, and said.
+    // Two messages in the range: the rest downloaded after the first read (never its octets
+    // again), cut to the box, and said.
     let mark = s.notice_mark();
     let r = s.run("layer.addUrl", &json!({"url": url, "bytes": [0, 4971], "bbox": [9.6, 59.6, 10.4, 60.4], "name": "Two"})).unwrap();
     assert_eq!(cells(&s, &r).4, vec![1.0]);
-    assert_eq!(count(), 4096 + 360 + 4096 + 88 + 88 + 4972 + 4096 + 4972);
+    assert_eq!(count(), 4096 + 360 + 4096 + 88 + 88 + 4972 + 4972);
     let said: Vec<String> = s.notices_since(mark).iter().map(|n| n.text.clone()).collect();
     let whole = "Two: a range that isn't one whole message of one field can't be read row by row: the whole record was downloaded (5 kB) and cut to the box";
     assert!(said.contains(&whole.to_string()), "{said:?}");
@@ -57917,6 +58095,112 @@ fn a_plugin_commands_grib_rows_are_read_off_the_frame() {
     assert!(s.take_url_requests().is_empty() && !s.plugin_retries_waiting());
     assert_eq!(sent.load(Relaxed), 4096 + 360, "nothing read again");
     rustgis_plugins::unload("eng-grib-rows-app");
+}
+
+/// A GRIB1 message of a 200 × 200 grid of 0.5° cells from 60° N, 10° E, north to south, with a
+/// bitmap that masks every seventh point (5,000 octets of bits, more than the 4,096 read first):
+/// the `k`th value kept is `k % 251`, 8 bits each.
+#[cfg(not(target_arch = "wasm32"))]
+fn grib1_masked_message() -> Vec<u8> {
+    let points = 200 * 200;
+    let kept = (0..points).filter(|k| k % 7 != 0).count();
+    let mut body = vec![0, 0, 28, 2, 7, 96, 255, 0xc0, 11, 105, 0, 2, 26, 11, 18, 6, 0, 1, 0, 0, 0, 0, 0, 0, 21, 0, 0, 0];
+    // Grid description: 200 × 200, 60° N 10° E to 39.5° S 109.5° E, 0.5°.
+    body.extend([0, 0, 32, 0, 255, 0, 0, 200, 0, 200, 0, 0xea, 0x60, 0, 0x27, 0x10, 0x80, 0x80, 0x9a, 0x4c, 0x01, 0xab, 0xbc]);
+    body.extend([0x01, 0xf4, 0x01, 0xf4, 0, 0, 0, 0, 0]);
+    // Bitmap: 6 octets, then the bits (5,000 octets, an even section).
+    body.extend([0, 0x13, 0x8e, 0, 0, 0]);
+    body.extend((0..points / 8).map(|o| (0..8).fold(0u8, |b, i| (b << 1) | u8::from((8 * o + i) % 7 != 0))));
+    // Binary data: 11 octets, then a value an octet (and one of padding when odd).
+    let size = 11 + kept + (11 + kept) % 2;
+    // Its flags (none) and unused bits: those of the padding octet, when there is one.
+    let unused = 8 * ((11 + kept) % 2) as u8;
+    body.extend([(size >> 16) as u8, (size >> 8) as u8, size as u8, unused, 0, 0, 0, 0, 0, 0, 8]);
+    body.extend((0..kept).map(|k| (k % 251) as u8));
+    body.resize(body.len() + (11 + kept) % 2, 0);
+    let len = 8 + body.len() + 4;
+    let mut m = b"GRIB".to_vec();
+    m.extend([(len >> 16) as u8, (len >> 8) as u8, len as u8, 1]);
+    m.extend(body);
+    m.extend(b"7777");
+    m
+}
+
+/// A record with a bitmap, its headers longer than the first read (#3055): the rest of its headers
+/// and the bitmap are read on, then the box's rows alone, the same cells as the whole record cut.
+/// Cancel between two reads asks for nothing more.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn the_rows_of_a_grib_record_with_a_bitmap_are_read_alone() {
+    use rustgis_data::raster::grib;
+    use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+    let file = grib1_masked_message();
+    let last = file.len() as u64 - 1;
+    let (base, sent) = serve_ranges(file.clone());
+    let mut s = Session::new(Project::default());
+    let url = format!("{base}/run/PREC.grb");
+    let bbox = [100.6, -30.2, 105.2, -25.6];
+    let mark = s.notice_mark();
+    let p = json!({"url": url, "bytes": [0, last], "bbox": bbox, "name": "Masked"});
+    let r = s.run("layer.addUrl", &p).unwrap();
+    let got = s.map().layer(r["layer"].as_u64().unwrap() as u32).unwrap().raster.as_ref().unwrap().data.clone().unwrap();
+    let want = grib::cut(grib::read_bytes(&file, "t").unwrap(), bbox).unwrap();
+    assert_eq!((got.width, got.height, got.transform), (want.width, want.height, want.transform));
+    assert_eq!((got.width, got.height), (10, 10));
+    let same = |a: &f32, b: &f32| a.to_bits() == b.to_bits();
+    assert!(got.bands[0].data.iter().zip(&want.bands[0].data).all(|(a, b)| same(a, b)), "{:?}", got.bands[0].data);
+    assert!(got.bands[0].data.iter().any(|v| v.is_nan()) && got.bands[0].data.iter().any(|v| !v.is_nan()));
+    // The first 4,096 octets; the rest of the bitmap and 4,096 past it; ten rows of 200 points, a
+    // seventh of them masked: 1,715 octets, or fewer where the read on holds some.
+    let read = sent.load(Relaxed);
+    assert!(read <= 8 + 28 + 32 + 5006 + 4096 + 1715 && read < file.len() / 3, "{read} of {}", file.len());
+    let said: Vec<String> = s.notices_since(mark).iter().map(|n| n.text.clone()).collect();
+    assert!(said.iter().any(|n| n.starts_with("Masked: read 10 of 200 rows (")), "{said:?}");
+    assert!(!said.iter().any(|n| n.contains("whole record")), "{said:?}");
+    // A record that can't be read by rows once its headers are read on (here, a constant field):
+    // only the octets those reads don't hold are downloaded, never the record twice.
+    let mut constant = file.clone();
+    constant[8 + 28 + 32 + 5006 + 10] = 0;
+    let (base, sent) = serve_ranges(constant.clone());
+    let mark = s.notice_mark();
+    let p = json!({"url": format!("{base}/PREC.grb"), "bytes": [0, last], "bbox": bbox, "name": "Constant"});
+    s.run("layer.addUrl", &p).unwrap();
+    assert_eq!(sent.load(Relaxed), constant.len());
+    let said: Vec<String> = s.notices_since(mark).iter().map(|n| n.text.clone()).collect();
+    let whole = "Constant: a constant field has no rows to read: the whole record was downloaded (40 kB) and cut to the box";
+    assert!(said.contains(&whole.to_string()), "{said:?}");
+    // Cancel while the first read is answered: the headers aren't read on.
+    let stop = std::sync::Arc::new(AtomicBool::new(false));
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let held = format!("http://{}/PREC.grb", listener.local_addr().unwrap());
+    let (answered, cancel, body) = (std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)), stop.clone(), file.clone());
+    let count = answered.clone();
+    std::thread::spawn(move || {
+        use std::io::{Read, Write};
+        for mut c in listener.incoming().flatten() {
+            let mut buf = [0u8; 4096];
+            let n = c.read(&mut buf).unwrap_or(0);
+            let req = String::from_utf8_lossy(&buf[..n]).to_ascii_lowercase();
+            let Some((a, b)) = req.lines().find_map(|l| l.strip_prefix("range: bytes=")).and_then(|r| r.trim().split_once('-')) else {
+                continue;
+            };
+            let (a, b): (usize, usize) = (a.parse().unwrap(), b.parse().unwrap());
+            // The app's Cancel, while this answer is on its way.
+            cancel.store(true, Relaxed);
+            count.fetch_add(b - a + 1, Relaxed);
+            let head = format!(
+                "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes {a}-{b}/{}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len(),
+                b - a + 1
+            );
+            let _ = c.write_all(head.as_bytes()).and_then(|()| c.write_all(&body[a..=b]));
+        }
+    });
+    let p = json!({"url": held, "bytes": [0, last], "bbox": bbox});
+    let window = crate::cmd::layer::window_asked_in(&s, &p, None).unwrap();
+    let e = crate::cmd::layer::read_cog_window_until(&window, &stop).err().unwrap();
+    assert!(e.contains(crate::render::rustgis_tiles::cog::STOPPED), "{e}");
+    assert_eq!(answered.load(Relaxed), 4096, "the first read alone");
 }
 
 /// Each page of a map series is georeferenced with its own view, not the first page's (#1191).
