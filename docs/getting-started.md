@@ -63,7 +63,8 @@ MySQL/MariaDB and SQL Server/Azure SQL. See [Data](user-guide/data.md) and
 your ChatGPT account, Gemini, OpenRouter, a local Ollama, or any OpenAI-compatible server) and ask, for example,
 "Which 5 countries have the largest GDP?" or "Label the cities and zoom to Tokyo".
 On desktop, the default **Project folder** access lets the assistant open supported data and
-create new exports in the saved project's folder. Network and plugin operations still ask.
+create new exports in the saved project's folder. A project saved in your home folder or above
+it still asks first, and network and plugin operations always ask.
 Undo restores project changes, not files already written. See [AI Assistant](user-guide/assistant.md).
 
 ## Next steps
