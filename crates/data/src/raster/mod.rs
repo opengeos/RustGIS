@@ -2000,6 +2000,7 @@ fn deinterleave<T: Copy + Into<f32>>(raw: &[T], w: u32, h: u32, ch: usize, k: u3
 /// they are (grey, grey and alpha, RGB, RGBA; 8 or 16 bits). A picture is decoded whole, so one
 /// whose decoded size passes four times [`max_samples`] bytes is refused (save it as a TIFF); one
 /// with more than [`max_samples`] samples is read at every second pixel, with its `overview` set.
+/// A JPEG whose EXIF holds a GPS position says that it wasn't used (`DroppedPhotoPosition`).
 pub fn read_scan<R: std::io::BufRead + std::io::Seek>(name: &str, source: R) -> Result<Raster> {
     read_scan_limited(name, source, max_samples())
 }
@@ -2033,7 +2034,8 @@ fn read_scan_limited<R: std::io::BufRead + std::io::Seek>(name: &str, mut source
     // The picture's own buffer is charged to the allowance, as `ImageReader::decode` does.
     limits.reserve(decoder.total_bytes()).map_err(refused)?;
     decoder.set_limits(limits).map_err(refused)?;
-    // The EXIF a JPEG's headers hold, whatever its name says.
+    // The EXIF a JPEG's headers hold, whatever its name says. This parses again the headers that
+    // building the decoder accepted, with the same options, so it refuses no picture of its own.
     let exif = if jpeg { decoder.exif_metadata().map_err(refused)? } else { None };
     let img = D::from_decoder(decoder).map_err(refused)?;
     let img = if matches!(
