@@ -179,6 +179,29 @@ pub fn target(call: &ToolCall) -> Option<(String, Value)> {
     }
 }
 
+/// An allowed call may leave files behind, even after its project edits are undone.
+pub(crate) fn may_touch_files(s: &Session, call: &ToolCall) -> bool {
+    use rustgis_engine::policy::{Effect, command_effects};
+
+    let touches_files = |id: &str, params: &Value| {
+        s.registry.get(id).map_or_else(
+            || id.starts_with(rustgis_engine::plugins::PREFIX),
+            |spec| {
+                let effects = command_effects(spec, params);
+                [Effect::Files, Effect::Plugin, Effect::Automation].into_iter().any(|effect| effects.contains(effect))
+            },
+        )
+    };
+    match call.name.as_str() {
+        "snapshot" => rustgis_engine::policy::snapshot_save_path(&call.args).is_some(),
+        "run" => call.args.get("script").and_then(Value::as_str).is_some_and(|script| {
+            rustgis_engine::cmd::workflows::script_commands(script)
+                .is_ok_and(|lines| lines.iter().any(|(_, id, params)| touches_files(id, params)))
+        }),
+        _ => target(call).is_some_and(|(id, params)| touches_files(&id, &params)),
+    }
+}
+
 /// Whether a successfully executed tool explicitly chose a layer, even if it was already active.
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn selects_layer(name: &str, args: &Value) -> bool {

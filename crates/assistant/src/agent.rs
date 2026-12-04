@@ -115,6 +115,8 @@ pub struct Agent {
     pub config: Config,
     turns: Vec<Turn>,
     pub transcript: Vec<Entry>,
+    turn_start: usize,
+    turn_touched_files: bool,
     state: State,
     steps: u32,
     /// The map context last given to the model (sent again only when it changes).
@@ -231,6 +233,8 @@ impl Agent {
             config,
             turns: Vec::new(),
             transcript: Vec::new(),
+            turn_start: 0,
+            turn_touched_files: false,
             state: State::Idle,
             steps: 0,
             last_context: String::new(),
@@ -360,6 +364,7 @@ impl Agent {
             return None;
         }
         Some(self.guard(|a| {
+            a.start_transcript_turn();
             let mut message = String::from(
                 "(Not from the user: agent threads working in the background have reported. Tell the user briefly what came of it.)",
             );
@@ -462,6 +467,23 @@ impl Agent {
             Some(child) => child.waiting(),
             None => matches!(self.state, State::Waiting | State::Compacting { .. }),
         }
+    }
+
+    /// The first transcript index in the current turn, whether prompted by the user or by
+    /// an agent thread's report.
+    pub fn turn_start(&self) -> usize {
+        self.turn_start
+    }
+
+    fn start_transcript_turn(&mut self) {
+        self.turn_start = self.transcript.len();
+        self.turn_touched_files = false;
+    }
+
+    /// Whether a tool in the current turn was allowed to access files. A file operation can
+    /// leave output even if it reports a failure.
+    pub fn turn_touched_files(&self) -> bool {
+        self.turn_touched_files
     }
 
     /// The call waiting for the user's approval: (summary, reason, whether it may be allowed for
@@ -580,6 +602,7 @@ impl Agent {
         self.summary_input_len = 0;
         self.turns.clear();
         self.transcript.clear();
+        self.start_transcript_turn();
         self.state = State::Idle;
         self.usage = provider::Usage::default();
         self.begin_run();
@@ -628,6 +651,7 @@ impl Agent {
         if !self.live.0.load(Ordering::SeqCst) {
             self.live = Arc::new(tools::Live::default());
         }
+        self.start_transcript_turn();
         self.transcript.push(Entry::User(text.to_string()));
         if pictures.len() > crate::attach::MAX_PER_MESSAGE {
             let left = pictures.split_off(crate::attach::MAX_PER_MESSAGE);
@@ -1128,6 +1152,7 @@ impl Agent {
         let permit = self.pending_policy.take().filter(|_| allow).map(Pending::allow);
         let was_on = s.extensions().is_on(rustgis_engine::extensions::ASSISTANT.id);
         let (content, error, images) = if allow {
+            self.turn_touched_files = self.turn_touched_files || tools::may_touch_files(s, &call);
             match self.run_tool(s, &call, tokens, permit) {
                 Ok((c, images)) => (c, false, images),
                 Err(e) => (tools::bounded_json(&serde_json::json!({"error": e}), tokens), true, Vec::new()),
@@ -1302,6 +1327,7 @@ impl Agent {
     /// Shows the subagent's work so far in this transcript: its calls (marked ↳), notes and errors.
     fn show_child(&mut self) {
         let Some(child) = &self.child else { return };
+        self.turn_touched_files |= child.turn_touched_files();
         for e in child.transcript.iter().skip(self.child_shown) {
             match e {
                 Entry::Tool { name, summary, result, error } => {

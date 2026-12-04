@@ -456,7 +456,7 @@ fn conversation(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens, state: &mut Chat)
 }
 
 /// The conversation's messages, oldest first; the reply arriving, as it streams in.
-fn messages(app: &RustGisApp, ui: &mut Ui, t: &Tokens) {
+fn messages(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
     if app.assistant.messages().is_empty() && !app.assistant.waiting() {
         let hint = tl!(
             "Ask about the map, or tell the Assistant what to do with it. It runs RustGIS's commands for you. Changes to the project can be undone; files it writes can't."
@@ -464,11 +464,26 @@ fn messages(app: &RustGisApp, ui: &mut Ui, t: &Tokens) {
         ui.label(RichText::new(hint).size(15.0).color(t.text_dim));
         return;
     }
+    let mut undo = None;
     for line in assistant::lines(app) {
-        match line {
-            assistant::Line::Entry(i, e) => entry(app, ui, t, i, e),
-            assistant::Line::Steps(steps) => shared_steps(app, ui, t, &steps),
+        let index = match line {
+            assistant::Line::Entry(i, e) => {
+                entry(app, ui, t, i, e);
+                Some(i)
+            }
+            assistant::Line::Steps(steps) => {
+                shared_steps(app, ui, t, &steps);
+                steps.calls.last().map(|(i, _)| *i)
+            }
+        };
+        if let Some(index) = index
+            && assistant::reply_undo_button(app, ui, index)
+        {
+            undo = Some(index);
         }
+    }
+    if let Some(index) = undo {
+        assistant::undo_reply(app, index, ui.ctx());
     }
     if !app.assistant.busy()
         && let Some(line) = app.assistant.usage_line()

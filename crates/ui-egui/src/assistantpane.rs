@@ -1141,11 +1141,26 @@ fn transcript(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens, ctx: &egui::Context
         }
         return;
     }
+    let mut undo = None;
     for line in assistant::lines(app) {
-        match line {
-            assistant::Line::Entry(i, e) => entry(app, ui, t, i, e),
-            assistant::Line::Steps(steps) => shared_steps(app, ui, t, &steps),
+        let index = match line {
+            assistant::Line::Entry(i, e) => {
+                entry(app, ui, t, i, e);
+                Some(i)
+            }
+            assistant::Line::Steps(steps) => {
+                shared_steps(app, ui, t, &steps);
+                steps.calls.last().map(|(i, _)| *i)
+            }
+        };
+        if let Some(index) = index
+            && assistant::reply_undo_button(app, ui, index)
+        {
+            undo = Some(index);
         }
+    }
+    if let Some(index) = undo {
+        assistant::undo_reply(app, index, ui.ctx());
     }
     if !app.assistant.busy()
         && let Some(line) = app.assistant.usage_line()
@@ -3134,6 +3149,80 @@ pub(crate) mod tests {
             h.run_steps(3);
             assert!(assistant::pending(h.state()).is_none(), "Decline can be clicked inside the pane");
         }
+    }
+
+    #[test]
+    fn undo_assistant_reply_restores_both_edits_and_can_redo() {
+        use egui_kittest::kittest::{NodeT, Queryable};
+        use serde_json::json;
+
+        let mut h = chat(Vec::new(), "test");
+        let app = h.state_mut();
+        let config = Config {
+            provider: "custom".into(),
+            base_url: "http://localhost:1/v1".into(),
+            model: "test".into(),
+            key: String::new(),
+            pause: provider::Pause::Never,
+            ..Config::from_env("custom")
+        };
+        app.assistant.agent.as_mut().unwrap().config = config;
+        let before = app.session.state();
+        let response = |message: serde_json::Value| HttpResponse {
+            status: 200,
+            body: json!({"choices": [{"message": message, "finish_reason": "stop"}]}).to_string().into_bytes(),
+            headers: vec![],
+        };
+        let call = |id: &str, command: &str, params: serde_json::Value| {
+            let arguments = json!({"command": command, "params": params}).to_string();
+            json!({"id": id, "type": "function", "function": {"name": "run_command", "arguments": arguments}})
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let exported = dir.path().join("cities.csv");
+        let first_call = call("a", "layer.rename", json!({"layer": "Cities", "name": "Test cities"}));
+        let calls = [
+            call("b", "layer.rename", json!({"layer": "Countries", "name": "Test countries"})),
+            call("c", "share.exportLayer", json!({"layer": "Test cities", "path": exported})),
+        ];
+        let responses = std::cell::RefCell::new(std::collections::VecDeque::from([
+            response(json!({"role": "assistant", "tool_calls": [first_call]})),
+            response(json!({"role": "assistant", "tool_calls": calls})),
+            response(json!({"role": "assistant", "content": "Renamed both layers and exported cities."})),
+        ]));
+        app.services.http = Some(Box::new(move |request, slot| {
+            if request.method == "POST" {
+                *slot.lock().unwrap() = responses.borrow_mut().pop_front().map(Ok);
+            }
+        }));
+        app.run("ui.pane.assistant", json!({"ask": "Rename two layers and export the cities."})).unwrap();
+        h.run_steps(6);
+        h.get_by_label("Allow").click();
+        h.run_steps(6);
+        assert!(exported.is_file());
+        h.get_by_label("Undo this reply");
+        let app = h.state_mut();
+        let after = app.session.state();
+        assert_ne!(before, after);
+        app.run("layer.rename", json!({"layer": "Test cities", "name": "User cities"})).unwrap();
+        h.run_steps(4);
+        h.get_by_label("Undo the later changes first.");
+        h.get_by_label("Any files written by this reply stay where they were saved.");
+        assert!(h.get_by_label("Undo this reply").accesskit_node().is_disabled());
+        h.state_mut().run("edit.undo", json!({})).unwrap();
+        h.run_steps(4);
+        h.get_by_label("Undo this reply").click();
+        h.run_steps(4);
+        assert_eq!(h.state().session.state(), before);
+        h.get_by_label("This reply is undone. Redo can restore its edits.");
+        assert!(exported.is_file());
+        let app = h.state_mut();
+        app.run("edit.redo", json!({})).unwrap();
+        app.run("edit.redo", json!({})).unwrap();
+        assert_eq!(app.session.state(), after);
+        app.session.clear_history();
+        h.run_steps(4);
+        h.get_by_label("Undo history no longer contains the whole reply.");
+        assert!(h.get_by_label("Undo this reply").accesskit_node().is_disabled());
     }
 
     /// The right pane's width with `entries` in the conversation and `model` as the model's name.

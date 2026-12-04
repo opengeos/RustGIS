@@ -3926,6 +3926,10 @@ impl Session {
     pub fn can_redo(&self) -> bool {
         !self.redo.is_empty()
     }
+    /// Whether the retained Redo history reaches the given state.
+    pub fn can_redo_to(&self, state: u64) -> bool {
+        self.redo.iter().any(|step| step.4 == state)
+    }
     /// Who made the step undo would take back: `Some(None)` for the user, `Some(Some(name))`
     /// for an agent ([`Session::actor`]), `None` when there is nothing to undo.
     pub fn undo_actor(&self) -> Option<Option<&str>> {
@@ -3959,14 +3963,19 @@ impl Session {
     /// for it; and the step Undo lands on must be `before`, so a run whose step was merged into an
     /// earlier one, or that made no step, isn't taken back past that earlier command.
     pub fn undo_steps_back_past(&self, before: u64, after: u64) -> Option<usize> {
-        let steps = if self.state == after {
-            1
-        } else {
-            // The step after the change keeps the state the change left.
-            self.undo.len() - self.undo.iter().rposition(|step| step.4 == after)? + 1
+        let (steps, later) = self.undo_span(before, after)?;
+        (steps == 1).then_some(steps + later)
+    }
+
+    /// Counts the retained steps from the starting state to the ending state, and from the
+    /// ending state to the current one. Both endpoints must belong to the current Undo history.
+    pub fn undo_span(&self, before: u64, after: u64) -> Option<(usize, usize)> {
+        let index = |state| {
+            if self.state == state { Some(self.undo.len()) } else { self.undo.iter().rposition(|step| step.4 == state) }
         };
-        let landing = self.undo.len().checked_sub(steps)?;
-        (self.undo.get(landing)?.4 == before).then_some(steps)
+        let end = index(after)?;
+        let start = index(before)?;
+        (start < end).then(|| (end - start, self.undo.len() - end))
     }
 
     /// Identifies the current position and the history it belongs to. Editing and then undoing

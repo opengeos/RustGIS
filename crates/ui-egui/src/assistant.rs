@@ -33,6 +33,7 @@ pub(crate) type Chunks = std::sync::Arc<std::sync::Mutex<Vec<u8>>>;
 #[derive(Default)]
 pub struct AssistantState {
     pub(crate) agent: Option<Agent>,
+    reply_undos: std::collections::BTreeMap<usize, ReplyUndo>,
     /// The message being written. While it waits to be sent ([`AssistantState::sending_when_ready`])
     /// it is the message that goes, as it is when the key and its pictures are read.
     pub input: String,
@@ -1024,7 +1025,9 @@ pub(crate) fn follow(app: &mut RustGisApp, step: Step, ctx: &egui::Context) {
 fn with_agent<T>(app: &mut RustGisApp, f: impl FnOnce(&mut Agent, &mut rustgis_engine::Session) -> T) -> Option<T> {
     let mut agent = app.assistant.agent.take()?;
     let before = app.session.notices.len();
+    let position = app.session.history_position();
     let step = f(&mut agent, &mut app.session);
+    remember_reply_edits(app, &agent, position);
     let mut i = 0;
     app.session.notices.retain(|n| {
         i += 1;
@@ -1032,6 +1035,131 @@ fn with_agent<T>(app: &mut RustGisApp, f: impl FnOnce(&mut Agent, &mut rustgis_e
     });
     app.assistant.agent = Some(agent);
     Some(step)
+}
+
+/// A turn's project edits, attached to its latest visible reply or tool result.
+struct ReplyUndo {
+    turn: usize,
+    before: u64,
+    after: (u64, u64),
+    interrupted: bool,
+    files: bool,
+    labels: Vec<&'static str>,
+    more: bool,
+}
+
+fn remember_reply_edits(app: &mut RustGisApp, agent: &Agent, before: (u64, u64)) {
+    let after = app.session.history_position();
+    let turn = agent.turn_start();
+    let Some(last) = agent.transcript.get(turn..) else { return };
+    let Some(offset) = last.iter().rposition(|e| matches!(e, Entry::Assistant(_) | Entry::Tool { .. })) else { return };
+    let index = turn + offset;
+    let replies = &mut app.assistant.reply_undos;
+    let previous = replies.last_entry().filter(|entry| entry.get().turn == turn).map(|entry| entry.remove());
+    let changed = before.0 != after.0;
+    if previous.is_none() && !changed {
+        return;
+    }
+    let mut edits = previous.unwrap_or(ReplyUndo {
+        turn,
+        before: before.0,
+        after: before,
+        interrupted: false,
+        files: false,
+        labels: Vec::new(),
+        more: false,
+    });
+    if changed {
+        edits.interrupted |= edits.after != before;
+        edits.after = after;
+        // A move back in history, or a dropped starting point, cannot be reversed by an
+        // Undo jump from the current state.
+        if let Some((steps, 0)) = app.session.undo_span(before.0, after.0) {
+            for label in app.session.undo_labels().skip(app.session.undo_depth() - steps) {
+                if !edits.labels.contains(&label) {
+                    if edits.labels.len() < 3 {
+                        edits.labels.push(label);
+                    } else {
+                        edits.more = true;
+                    }
+                }
+            }
+        } else {
+            edits.interrupted = true;
+        }
+    }
+    edits.files |= agent.turn_touched_files();
+    replies.insert(index, edits);
+}
+
+fn reply_undo_steps(app: &RustGisApp, edits: &ReplyUndo) -> Result<usize, &'static str> {
+    if app.assistant.busy() {
+        return Err(crate::tl!("Wait for the Assistant to finish."));
+    }
+    if can_continue(app) {
+        return Err(crate::tl!("Continue or stop the Assistant first."));
+    }
+    if app.ui.history_jump.is_some() {
+        return Err(crate::tl!("Wait for the current history jump to finish."));
+    }
+    if !edits.interrupted && app.session.state() == edits.before && app.session.can_redo_to(edits.after.0) {
+        return Err(crate::tl!("This reply is undone. Redo can restore its edits."));
+    }
+    let Some((steps, later)) = app.session.undo_span(edits.before, edits.after.0) else {
+        return Err(crate::tl!("Undo history no longer contains the whole reply."));
+    };
+    if later > 0 {
+        return Err(crate::tl!("Undo the later changes first."));
+    }
+    if edits.interrupted {
+        return Err(crate::tl!("Other changes or history moves interrupted this reply."));
+    }
+    Ok(steps)
+}
+
+/// Draws the status and Undo control under the reply at this transcript index.
+/// The caller starts the jump with [undo_reply] after releasing its transcript borrow.
+pub fn reply_undo_button(app: &RustGisApp, ui: &mut egui::Ui, index: usize) -> bool {
+    use crate::i18n;
+
+    let Some(edits) = app.assistant.reply_undos.get(&index) else { return false };
+    if app.assistant.config().is_none_or(|cfg| cfg.missing().is_some()) {
+        return false;
+    }
+    let steps = reply_undo_steps(app, edits);
+    if !edits.labels.is_empty() {
+        ui.horizontal_wrapped(|ui| {
+            ui.label(egui::RichText::new(tl!("Project changes")).small().strong());
+            for &label in &edits.labels {
+                ui.label(egui::RichText::new(i18n::t(label)).small());
+            }
+            if edits.more {
+                ui.label(egui::RichText::new(tl!("and more")).small());
+            }
+        });
+    }
+    if edits.files {
+        ui.label(egui::RichText::new(tl!("Any files written by this reply stay where they were saved.")).small());
+    }
+    let button = egui::Button::new(tl!("Undo this reply"));
+    let button = if app.chrome.is_some() { button.min_size(egui::vec2(0.0, crate::chrome::FINGER)) } else { button.small() };
+    let clicked = ui
+        .push_id(("assistant_reply_undo", index, edits.before, edits.after.0), |ui| ui.add_enabled(steps.is_ok(), button).clicked())
+        .inner;
+    if let Err(reason) = steps {
+        ui.label(egui::RichText::new(reason).small());
+    }
+    clicked
+}
+
+/// Queues the same Undo jump as the Messages pane, if this reply's entire edit range is current.
+pub fn undo_reply(app: &mut RustGisApp, index: usize, ctx: &egui::Context) {
+    if let Some(edits) = app.assistant.reply_undos.get(&index)
+        && let Ok(steps) = reply_undo_steps(app, edits)
+    {
+        app.ui.history_jump = Some(crate::chrome::HistoryJump::undo(app.session.history_position(), steps));
+        ctx.request_repaint();
+    }
 }
 
 /// The AI Assistant extension was turned off: everything it would still do on its own stops
@@ -1625,6 +1753,7 @@ pub fn new_conversation(app: &mut RustGisApp) {
     if let Some(a) = app.assistant.agent.as_mut() {
         a.clear();
     }
+    app.assistant.reply_undos.clear();
     app.assistant.always = false;
     app.assistant.hold();
     drop_request(&mut app.assistant);
