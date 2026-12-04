@@ -10997,7 +10997,7 @@ pub fn render_placed(map: &mut Map, view: &View) -> Result<Placed, String> {
     gaps.extend(approximated);
     if to_come {
         gaps.push(
-            "made without the cast shadows or sky visibility still being worked out, as the window doesn't wait for them: once the map shows them, draw or export it again"
+            "made without the cast shadows, sky visibility or texture still being worked out, as the window doesn't wait for them: once the map shows them, draw or export it again"
                 .into(),
         );
     }
