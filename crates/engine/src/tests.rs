@@ -3626,11 +3626,105 @@ fn sizing_by_a_field_with_one_value_asks_for_bounds() {
     assert!(err.contains("max (5) must be above min (5)"), "{err}");
 }
 
+/// Proportional Symbols take their marker sizes and the values they stand for from
+/// `layer.symbology`, keep the sizes when applied again on the same field, and `layer.sizeBy`
+/// changes them; what doesn't fit is refused without an undo step (#3387).
+#[test]
+fn proportional_symbols_take_the_sizes_they_are_given() {
+    let mut s = world();
+    let set = |s: &Session| match &s.map().layer_by_name("Cities").unwrap().renderer {
+        rustgis_map::Renderer::Proportional { min, max, min_size, max_size, .. } => (*min, *max, *min_size, *max_size),
+        r => panic!("not Proportional Symbols: {r:?}"),
+    };
+    let (lo, hi) = {
+        let l = s.map().layer_by_name("Cities").unwrap();
+        l.dataset.numeric_range(l.dataset.field_index("pop_max").unwrap(), &[]).unwrap()
+    };
+    let mark = s.notice_mark();
+    let p = json!({"layer": "Cities", "type": "proportional", "field": "pop_max", "minSize": 2, "maxSize": 40});
+    s.run("layer.symbology", &p).unwrap();
+    assert!(!s.notices_since(mark).iter().any(|n| n.text.contains("ignores")), "{:?}", s.notices_since(mark));
+    assert_eq!(set(&s), (lo, hi, 2.0, 40.0));
+    let legend = s.map().layer_by_name("Cities").unwrap().renderer.legend();
+    let sizes: Vec<f32> = legend.iter().map(|e| e.symbol.size).collect();
+    assert_eq!(sizes, [2.0, 2.0 + 38.0 * 0.707, 40.0]);
+    // Applied again on the same field, the sizes stay; values given are taken.
+    s.run("layer.symbology", &json!({"layer": "Cities", "type": "proportional", "min": 0, "max": 2e7})).unwrap();
+    assert_eq!(set(&s), (0.0, 2e7, 2.0, 40.0));
+    // So do the values.
+    s.run("layer.symbology", &json!({"layer": "Cities", "type": "proportional", "field": "pop_max"})).unwrap();
+    assert_eq!(set(&s), (0.0, 2e7, 2.0, 40.0));
+    // layer.sizeBy changes them, with or without the layer's own field, and keeps the rest.
+    let r = s.run("layer.sizeBy", &json!({"layer": "Cities", "maxSize": 30})).unwrap();
+    assert_eq!(r, json!({"field": "pop_max", "min": 0.0, "max": 2e7, "minSize": 2.0, "maxSize": 30.0, "scaling": "area"}));
+    s.run("layer.sizeBy", &json!({"layer": "Cities", "field": "pop_max", "min": 1000})).unwrap();
+    assert_eq!(set(&s), (1000.0, 2e7, 2.0, 30.0));
+    let depth = s.undo_depth();
+    for (command, bad, says) in [
+        ("layer.symbology", json!({"type": "proportional", "minSize": 10, "maxSize": 10}), "maxSize (10) must be above minSize (10)"),
+        ("layer.symbology", json!({"type": "proportional", "min": 5, "max": 1}), "max (1) must be above min (5)"),
+        ("layer.symbology", json!({"type": "proportional", "maxSize": 1e4}), "maxSize is from 0"),
+        ("layer.sizeBy", json!({"maxSize": 1}), "maxSize (1) must be above minSize (2)"),
+        ("layer.sizeBy", json!({"min": 3e7}), "must be above min"),
+        ("layer.sizeBy", json!({"field": null}), "always sized by their field"),
+        ("layer.sizeBy", json!({"field": "name"}), "sized by 'pop_max'"),
+        ("layer.sizeBy", json!({"scaling": "radius"}), "\"area\""),
+    ] {
+        let mut bad = bad;
+        bad["layer"] = json!("Cities");
+        let err = s.run(command, &bad).unwrap_err();
+        assert!(err.contains(says), "{command} {bad}: {err}");
+    }
+    assert_eq!(s.undo_depth(), depth);
+    assert_eq!(set(&s), (1000.0, 2e7, 2.0, 30.0));
+    s.run("edit.undo", &Value::Null).unwrap();
+    assert_eq!(set(&s), (0.0, 2e7, 2.0, 30.0));
+    // Sizes out of order, as a GeoLibre style file can give them, don't stop an edit of the values;
+    // a size given is still compared with the other.
+    let id = s.map().layer_by_name("Cities").unwrap().id;
+    if let Some(rustgis_map::Renderer::Proportional { min_size, max_size, .. }) = s.map_mut().layer_mut(id).map(|l| &mut l.renderer) {
+        (*min_size, *max_size) = (20.0, 10.0);
+    }
+    s.run("layer.sizeBy", &json!({"layer": "Cities", "min": 500})).unwrap();
+    assert_eq!(set(&s), (500.0, 2e7, 20.0, 10.0));
+    let err = s.run("layer.sizeBy", &json!({"layer": "Cities", "maxSize": 15})).unwrap_err();
+    assert!(err.contains("maxSize (15) must be above minSize (20)"), "{err}");
+    // Another symbology says it doesn't read them, once applied; a failed one says nothing of them.
+    let mark = s.notice_mark();
+    let p = json!({"layer": "Cities", "type": "graduated", "field": "name", "maxSize": 30});
+    assert!(s.run("layer.symbology", &p).is_err());
+    assert!(!s.notices_since(mark).iter().any(|n| n.text.contains("ignores")), "{:?}", s.notices_since(mark));
+    s.run("layer.symbology", &json!({"layer": "Cities", "type": "graduated", "field": "pop_max", "maxSize": 30})).unwrap();
+    assert!(s.notices_since(mark).iter().any(|n| n.text.contains("layer.symbology ignores 'maxSize'")), "{:?}", s.notices_since(mark));
+}
+
+/// Proportional Symbols on a layer read in place whose view holds no values yet take the values
+/// given, rather than refusing for want of a range (#3387).
+#[test]
+fn proportional_symbols_on_a_layer_read_in_place_take_the_values_given() {
+    let path = grid_fgb("proportional-unread", 4);
+    let mut s = Session::new(Project::default());
+    s.run("layer.addData", &json!({"path": path.display().to_string(), "stream": true})).unwrap();
+    let id = s.map().layers[0].id;
+    let err = s.run("layer.symbology", &json!({"layer": id, "type": "proportional", "field": "x"})).unwrap_err();
+    assert!(err.contains("has no numeric values"), "{err}");
+    s.run("layer.symbology", &json!({"layer": id, "type": "proportional", "field": "x", "min": -180, "max": 180})).unwrap();
+    let rustgis_map::Renderer::Proportional { min, max, .. } = &s.map().layers[0].renderer else { panic!("not Proportional Symbols") };
+    assert_eq!((*min, *max), (-180.0, 180.0));
+    // Applied again, it keeps them.
+    s.run("layer.symbology", &json!({"layer": id, "type": "proportional", "field": "x", "maxSize": 30})).unwrap();
+    let rustgis_map::Renderer::Proportional { min, max, max_size, .. } = &s.map().layers[0].renderer else {
+        panic!("not Proportional Symbols")
+    };
+    assert_eq!((*min, *max, *max_size), (-180.0, 180.0, 30.0));
+}
+
 /// `layer.sizeBy` sizes a classified point layer by a field, keeping what it isn't given, refusing
 /// what doesn't fit (without an undo step), and is undone and removed like any style.
 #[test]
 fn a_classified_point_layer_is_sized_by_a_field() {
     let mut s = world();
+    s.run("layer.symbology", &json!({"layer": "Cities", "type": "single"})).unwrap();
     let err = s.run("layer.sizeBy", &json!({"layer": "Cities", "field": "pop_max"})).unwrap_err();
     assert!(err.contains("Unique Values or Graduated Colors"), "{err}");
     s.run("layer.symbology", &json!({"layer": "Cities", "type": "unique", "field": "name"})).unwrap();
@@ -3703,6 +3797,35 @@ fn a_classified_point_layer_is_sized_by_a_field() {
     assert_eq!((by.field.as_str(), by.min, by.max, by.max_size), ("mag", 2.5, 7.5, 36.0));
     let invalid = include_str!("../../../schema/fixtures/size_by.rgis").replace("\"radius\"", "\"unknown-scaling\"");
     assert!(Project::from_json(&invalid).is_err(), "unreadable mapping must not be silently discarded");
+}
+
+/// A web style draws a plain line as wide as the map draws it (#3730): a thin or 0-wide line as
+/// the map's half-pixel hairline, not a point wide; wider ones at their width.
+#[test]
+fn a_web_style_draws_thin_lines_as_the_map_does() {
+    let s = world();
+    let mut l = s.map().layer_by_name("Rivers").unwrap().clone();
+    let width_in_style = |l: &rustgis_map::Layer| {
+        let style = crate::cmd::sharing::web_style(l);
+        style["layers"].as_array().unwrap().iter().find(|x| x["type"] == "line").unwrap()["paint"]["line-width"].clone()
+    };
+    for (width, drawn) in [(0.0, 0.5), (0.3, 0.5), (0.5, 0.5), (0.75, 0.75), (2.5, 2.5), (f32::NAN, 0.5)] {
+        let sym = rustgis_map::Symbol { stroke_width: width, ..l.renderer.base_symbol() };
+        l.renderer = rustgis_map::Renderer::Single(sym);
+        assert_eq!(width_in_style(&l), json!(drawn), "a line {width} points wide");
+    }
+    // Classes keep their own widths, each floored as the map draws it, not the first one's for all.
+    let mut s = s;
+    s.run("layer.symbology", &json!({"layer": "Rivers", "type": "unique", "field": "name"})).unwrap();
+    let mut l = s.map().layer_by_name("Rivers").unwrap().clone();
+    let rustgis_map::Renderer::Unique { classes, other, .. } = &mut l.renderer else { panic!("unique") };
+    assert!(classes.len() > 1, "rivers of several names");
+    classes[0].1.stroke_width = 1.0;
+    classes[1].1.stroke_width = 0.2;
+    other.stroke_width = 0.3;
+    let w = width_in_style(&l);
+    assert_eq!(w[0], json!("match"), "{w}");
+    assert_eq!((w[3].clone(), w[5].clone(), w.as_array().unwrap().last().cloned()), (json!(1.0), json!(0.5), Some(json!(0.5))), "{w}");
 }
 
 /// `layer.sizeBy` widens a line layer's lines by a field (#3684), as a stream network by its
@@ -3829,7 +3952,22 @@ fn a_line_layer_is_widened_by_a_field() {
     };
     assert_eq!(
         line["paint"]["line-width"],
-        json!(["let", "n", n, ["case", ["==", ["var", "n"], none], own, ["interpolate", ["linear"], ["var", "n"], 1.0, 0.5, 5.0, 6.0]]]),
+        json!([
+            "let",
+            "n",
+            n,
+            [
+                "case",
+                ["==", ["var", "n"], none],
+                own,
+                [
+                    "let",
+                    "w",
+                    ["interpolate", ["linear"], ["var", "n"], 1.0, 0.5, 5.0, 6.0],
+                    ["case", ["<=", ["var", "w"], 0.0], 0.0, ["max", 0.5, ["var", "w"]]]
+                ]
+            ]
+        ]),
         "the widths between the values (booleans and numeric text read as the map reads them), as on the map; \
          without a number, its class's width as on the map"
     );
@@ -3855,7 +3993,7 @@ fn a_line_layer_is_widened_by_a_field() {
     );
     let style: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
     let line = style["layers"].as_array().unwrap().iter().find(|l| l["type"] == "line").unwrap();
-    assert_eq!(line["paint"]["line-width"], json!(2.0), "no widths the map overrides: the first class's, as without a mapping");
+    assert_eq!(line["paint"]["line-width"], own, "no widths the map overrides: each class's, as without a mapping");
     s.run("layer.symbolBy", &json!({"layer": "Rivers", "strokeWidth": null})).unwrap();
     // A saved project requires a reader that keeps line widths, besides sizes.
     let (text, _) = s.project.saved_text(None).unwrap();

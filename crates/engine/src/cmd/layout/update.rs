@@ -1001,6 +1001,7 @@ pub(in crate::cmd::layout) fn update(s: &mut Session, p: &Value) -> CmdResult {
             hide_labels,
             bar_outline,
             form,
+            percent,
             ..
         } => {
             if let Some((l, f)) = &checked {
@@ -1014,7 +1015,8 @@ pub(in crate::cmd::layout) fn update(s: &mut Session, p: &Value) -> CmdResult {
                 (*orientation, *values, *decimals, *title, *bar_color, *label_align) =
                     (o.orientation, o.values, o.decimals, o.title, o.bar_color, o.label_align);
                 (*classes, *stack) = (o.classes, o.stack);
-                (*mirror, *max, *hide_labels, *bar_outline, *form) = (o.mirror, o.max, o.hide_labels, o.bar_outline, o.form);
+                (*mirror, *max, *hide_labels, *bar_outline, *form, *percent) =
+                    (o.mirror, o.max, o.hide_labels, o.bar_outline, o.form, o.percent);
             }
             if let Some(f) = chart_field {
                 *field = f;

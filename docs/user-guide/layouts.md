@@ -641,18 +641,22 @@ Layouts open as tabs next to the maps; while one is open, its groups lead the Pu
     legend of point layers only, which draws no patch: the width is the legend's, so it leaves that
     room before the labels. `null` leaves each as it is.
   - **Title, layer names and class labels** (`"titleBold"` and `"titleColor"`, `"layerNameBold"`
-    and `"layerNameColor"`, `"labelBold"` and `"labelColor"`, set from scripts): the weight and
-    colour of each of the three. Unset, the title and the names over classes are bold, the name of
-    a layer drawn in one symbol and the class labels regular, and all are in the legend's ink; a
-    weight that is set applies to every name of its level. The subtitle, the patches and the lines
-    to nested marker sizes keep the legend's ink. The columns, a **Fit** and the warnings measure
-    in the weight drawn. `null`, or `""` for a colour, gives a level its own again. A project with a level set can't be
+    and `"layerNameColor"`, `"labelBold"` and `"labelColor"`; **Title style**, **Layer name
+    style** and **Label style** in the Format pane, or set with a command): the weight and colour
+    of each of the three. Unset (**Usual** and **Legend ink** in the pane), the title and the names
+    over classes are bold, the name of a layer drawn in one symbol and the class labels regular,
+    and all are in the legend's ink; a weight that is set applies to every name of its level. The
+    subtitle, the patches and the lines to nested marker sizes keep the legend's ink. The columns,
+    a **Fit** and the warnings measure in the weight drawn. `null`, or `""` for a colour, gives a
+    level its own again. Unticking **Legend ink** gives a level a colour of its own, starting at the
+    legend's ink; a later change of that ink doesn't change it. A project with a level set can't be
     opened by an older RustGIS.
-  - **Their sizes** (`"titleSizeFactor"`, `"layerNameSizeFactor"` and `"labelSizeFactor"`, 0.5 to 3,
-    set from scripts): how many times its usual size each of the three is drawn at, on top of the
-    legend's `"textSize"`, which a **Fit** still picks for all of them together. A larger level's
-    rows, and the room its title takes, grow with it; a smaller one's keep their height. `null`, or 1,
-    gives a level its usual size. A project with a size set can't be opened by an older RustGIS.
+  - **Their sizes** (`"titleSizeFactor"`, `"layerNameSizeFactor"` and `"labelSizeFactor"`, 0.5 to 3;
+    the percent in those rows, 50 to 300, or set with a command): how many times its usual size
+    each of the three is drawn at, on top of the legend's `"textSize"`, which a **Fit** still picks
+    for all of them together. A larger level's rows, and the room its title takes, grow with it; a
+    smaller one's keep their height. `null`, or 1, gives a level its usual size. A project with a
+    size set can't be opened by an older RustGIS.
   - **Font** (`"font"` and `"fallback"`, sans-serif by default; **Font** and **Fallback** in the
     Format pane): the family of all its texts, the title, subtitle, layer names, class labels and
     counts, chosen as a text's is (`"font":"serif"`, or a family's name, kept and drawn in its
@@ -1073,6 +1077,9 @@ Layouts open as tabs next to the maps; while one is open, its groups lead the Pu
   to the table's box or to what it lists says so, as an export and a report do. When its box doesn't
   hold the rows and columns it is asked to show, adding or changing the table says how many it
   shows, and so does an export or a report.
+  A layer read in place lists only the rows its map frame has read for its view (a map series, the
+  rows of each page), which adding or changing the table, an export and a report say; **Load All
+  Features** lists every row.
 - **Chart frame**: a bar chart of a layer of the frame's map, of the features its definition query
   keeps on the page (display filters and the time window don't narrow it). Its properties pick the
   **Layer** and the numeric **Field**, and by default draw a bar per feature, the largest first,
@@ -1176,21 +1183,29 @@ Layouts open as tabs next to the maps; while one is open, its groups lead the Pu
   thin gap between them and the **Bar outline** inside each one. Each box has its name, wrapped at
   spaces and kept inside the outline, and its value with **Values** on, in black or white,
   whichever contrasts more with the box. A box is named from its group, or, on a chart of a bar per
-  feature, from its **Label** field: without one, its boxes have no names. A box too small for its
-  text keeps its colour without it, and the chart says how many do; a name over 100 characters
-  is never written, however large the box, so shorten it; a bar of zero or below has no area and
-  gets no box, which the chart says too, and a box drawn under a point across (the gaps between
-  boxes taken) isn't drawn to its share: one under a pixel is drawn a pixel across, as a bar is.
-  These are losses: each chart says them in one notice, with the code
+  feature, from its **Label** field: without one, its boxes have no names. **As percentages**
+  (with **Values** on) writes each value as its share of the whole instead, with the chart's
+  **Decimals** and the layout's decimal mark: the whole is every value above zero, those past the
+  limit included, so leaving bars out doesn't make the others' shares larger; a share above zero
+  that would be written as 0 is written as less than the least one shown (`< 0.1%` with one
+  decimal). Bars keep it for when the chart is a treemap. A box too small for its text keeps its
+  colour, and a key under the boxes gives its swatch, its name and its value, down as many
+  columns as fit across the chart; a name over 100 characters always goes to the key. Without
+  **Color by class** every swatch has the bar colour, so the key reads best with it on. A key line
+  wider than the chart is cut short with "…", and a key or a title that leaves the boxes no room
+  shows the chart's placeholder: make the box larger. A bar of zero or below has no area and gets
+  no box, which the chart says; an Other box is the values above zero of the bars it gathers,
+  those of zero or below counted among the bars with no box with how much they leave out of its
+  figure (bars draw the net sum), and a box drawn under a point across (the gaps between boxes
+  taken) isn't drawn to its share: one under a pixel is drawn a pixel across, as a bar is. These
+  are losses: each chart says them in one notice, with the code
   [`dropped.chart-shape`](loss-codes.md#dropped.chart-shape), which `--strict` stops on. The boxes
   add up to the whole, so a grouped treemap sums or counts: on a grouped chart **Form** offers
   Treemap only then (a chart of a bar per feature can always be one), and taking a mean, minimum
-  or maximum draws the chart as bars again, saying so. A treemap always
-  takes the largest first, so **Order**, the orientation, **Labels**, **Hide labels**,
-  **Mirror**, **Maximum** and **Stack by** are hidden while it is one, and kept for its bars. A
-  title that leaves the boxes no room shows the chart's placeholder: make the box taller. From a
-  command:
-  `layout.addElement={"kind":"chart","layer":"solos","field":"km2","group":"grupo","form":"treemap","classes":true,"values":true}`,
+  or maximum draws the chart as bars again, saying so. A treemap always takes the largest first,
+  so **Order**, the orientation, **Labels**, **Hide labels**, **Mirror**, **Maximum** and
+  **Stack by** are hidden while it is one, and kept for its bars. From a command:
+  `layout.addElement={"kind":"chart","layer":"solos","field":"km2","group":"grupo","form":"treemap","classes":true,"values":true,"percent":true}`,
   and `layout.update={"element":6,"form":"bars"}` for bars again.
 - **Rulers and guides**: rulers start on along the top and left and show millimetres from the page's corner.
   Drag out of a ruler to add a guide, drag a guide to move it, and drag it back onto a ruler to
