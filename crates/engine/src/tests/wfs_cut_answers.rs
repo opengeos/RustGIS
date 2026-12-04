@@ -104,3 +104,29 @@ fn a_service_group_says_its_cut_layers_in_one_notice() {
     assert!(notices[0].0.starts_with("Places: the server sent "), "{notices:?}");
     assert_eq!(notices[0].1, Some(LossCode::DroppedOverLimit));
 }
+
+/// The service path judges a GML answer by the request too: WFS 1.1 reaching its `MAXFEATURES`
+/// may be cut, and a count asked for isn't.
+#[test]
+fn a_gml_service_download_is_judged_with_its_request() {
+    let said = |query: &str, attributes: &str| -> Vec<(String, Option<LossCode>)> {
+        let body = gml(attributes);
+        let mut s = Session::new(Project::default());
+        let id = s.download_started();
+        assert!(s.download_landed(id, body.into_bytes()));
+        let url = format!("https://x.org/a.gml?SERVICE=WFS&REQUEST=GetFeature&TYPENAME=x:p&{query}");
+        let mark = s.notice_mark();
+        s.run("layer.addDownload", &json!({"id": id, "url": url, "name": "t", "service": true})).unwrap();
+        s.notices_since(mark)
+            .iter()
+            .filter(|n| n.text.contains("aren't read") || n.text.contains("may be incomplete"))
+            .map(|n| (n.text.clone(), n.loss()))
+            .collect()
+    };
+    let legacy = said("VERSION=1.1.0&MAXFEATURES=1", r#"numberOfFeatures="1""#);
+    assert_eq!(legacy.len(), 1, "{legacy:?}");
+    assert!(legacy[0].0.contains("requested limit of 1 was reached"), "{legacy:?}");
+    assert_eq!(legacy[0].1, Some(LossCode::DroppedOverLimit));
+    assert_eq!(said("VERSION=1.1.0&MAXFEATURES=5", r#"numberOfFeatures="1""#), []);
+    assert_eq!(said("VERSION=2.0.0&RESULTTYPE=hits", r#"numberMatched="25" numberReturned="0""#), []);
+}

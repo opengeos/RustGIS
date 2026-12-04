@@ -3558,21 +3558,48 @@ pub fn answer_cut(url: &str, bytes: &[u8]) -> Option<String> {
     cut_note(url, bytes, false).map(|(note, _)| note)
 }
 
-/// The members of a feature answer that can say it is cut.
-#[derive(Deserialize)]
+/// The members of a feature answer that can say it is cut, each by its last value when repeated,
+/// as the readers that add the features keep it.
+#[derive(Default)]
 struct CutMembers<'a> {
-    #[serde(rename = "exceededTransferLimit")]
     exceeded: Option<serde_json::Value>,
-    #[serde(borrow)]
     properties: Option<&'a RawValue>,
-    #[serde(rename = "numberMatched")]
     matched: Option<serde_json::Value>,
-    #[serde(rename = "numberReturned")]
     returned: Option<serde_json::Value>,
-    #[serde(rename = "totalFeatures")]
     total: Option<serde_json::Value>,
     links: Option<serde_json::Value>,
     features: Option<Count>,
+}
+
+impl<'de: 'a, 'a> Deserialize<'de> for CutMembers<'a> {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> std::result::Result<Self, D::Error> {
+        struct Members<'a>(std::marker::PhantomData<&'a ()>);
+        impl<'de: 'a, 'a> serde::de::Visitor<'de> for Members<'a> {
+            type Value = CutMembers<'a>;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("an object")
+            }
+            fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> std::result::Result<CutMembers<'a>, A::Error> {
+                let mut found = CutMembers::default();
+                while let Some(key) = map.next_key::<String>()? {
+                    match key.as_str() {
+                        "exceededTransferLimit" => found.exceeded = map.next_value()?,
+                        "properties" => found.properties = map.next_value()?,
+                        "numberMatched" => found.matched = map.next_value()?,
+                        "numberReturned" => found.returned = map.next_value()?,
+                        "totalFeatures" => found.total = map.next_value()?,
+                        "links" => found.links = map.next_value()?,
+                        "features" => found.features = map.next_value()?,
+                        _ => {
+                            map.next_value::<serde::de::IgnoredAny>()?;
+                        }
+                    }
+                }
+                Ok(found)
+            }
+        }
+        d.deserialize_map(Members(std::marker::PhantomData))
+    }
 }
 
 /// How many items an array holds, none of them kept.
@@ -7378,6 +7405,9 @@ mod tests {
             None
         );
         assert_eq!(said(b""), None);
+        // A repeated member counts by its last value, as the reader that adds the features keeps it.
+        let repeated = br#"{"numberMatched":1,"features":[],"numberMatched":25,"numberReturned":1,"features":[{"id":1}]}"#;
+        assert!(said(repeated).is_some_and(|n| n.contains("1 of its 25")), "{:?}", said(repeated));
         // Joined pages keep the first page's `totalFeatures`: their reader says a shortfall itself.
         let wfs = "https://x.org/wfs?SERVICE=WFS&REQUEST=GetFeature&VERSION=1.1.0&TYPENAME=a&MAXFEATURES=1";
         assert_eq!(answer_cut(wfs, br#"{"totalFeatures":3,"features":[{"id":1}]}"#), None);
