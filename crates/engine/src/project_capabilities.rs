@@ -1727,7 +1727,8 @@ fn command_uses_legend_halo(id: &str, params: &Value) -> bool {
 
 /// Whether a layout element other than a text is turned: an older reader would draw it upright.
 fn turned_elements(e: &rustgis_map::layout::Element) -> bool {
-    e.rotation != 0.0
+    use rustgis_map::layout::ElementKind;
+    e.rotation != 0.0 && !matches!(e.kind, ElementKind::Text { .. } | ElementKind::MapFrame { .. } | ElementKind::Line { .. })
 }
 
 /// A layout command that turns an element other than a text, read as

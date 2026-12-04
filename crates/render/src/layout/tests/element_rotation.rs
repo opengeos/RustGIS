@@ -67,7 +67,7 @@ fn the_recording_of_a_turned_box_draws_what_its_picture_shows() {
 }
 
 #[test]
-fn the_svg_turns_a_box_once_with_its_background() {
+fn the_svg_turns_the_background_and_the_content_once_each() {
     let mut l = page(30.0);
     l.elements[0].background = Some(rustgis_map::layout::Background::filled(Rgba::rgb(255, 0, 0)));
     let svg = crate::svg::layout_svg(&l, &mut [], 96.0, &PageInfo::default()).unwrap().0;

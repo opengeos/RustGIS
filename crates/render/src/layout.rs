@@ -372,7 +372,7 @@ pub(crate) fn render_element(
         let (w, h, _) = page_geometry(layout, dpi);
         (w as i32, h as i32)
     });
-    let (cut, ink) = element_picture(layout, e, maps, page, k, own, limits, (&mut PagePending::default(), true), source_error)?;
+    let (cut, ink) = element_picture(layout, e, maps, page, k, (own, 0), limits, (&mut PagePending::default(), true), source_error)?;
     let mm = [f64::from(ink.x()) / k, f64::from(ink.y()) / k, f64::from(ink.width()) / k, f64::from(ink.height()) / k];
     Some(Some((cut, mm)))
 }
@@ -393,7 +393,7 @@ fn element_picture(
     maps: &mut [Map],
     page: (&PageInfo, &Env),
     k: f64,
-    own: tiny_skia::IntRect,
+    (own, clear): (tiny_skia::IntRect, i32),
     limits: Option<(i32, i32)>,
     (pending, wait_legends): (&mut PagePending, bool),
     source_error: &mut Option<String>,
@@ -411,6 +411,9 @@ fn element_picture(
         let on_page = tiny_skia::IntRect::from_xywh(found.x() + area.x(), found.y() + area.y(), found.width(), found.height())?;
         Some((pm, on_page))
     })?;
+    // With `clear` pixels round it, which the margin drawn round the ink holds.
+    let ink =
+        tiny_skia::IntRect::from_xywh(ink.x() - clear, ink.y() - clear, ink.width() + 2 * clear as u32, ink.height() + 2 * clear as u32)?;
     let cut = pm.as_ref().clone_rect(tiny_skia::IntRect::from_xywh(ink.x() - area.x(), ink.y() - area.y(), ink.width(), ink.height())?)?;
     Some((cut, moved(ink, -far)?))
 }
@@ -465,18 +468,16 @@ fn draw_turned(
         pm.place(child, place(area.x(), area.y()), 1.0, rustgis_map::effects::Blend::Normal, None);
         return Some(());
     }
-    let (picture, ink) = element_picture(layout, e, maps, page, own_k, own, None, (pending, wait_legends), source_error)?;
     // A clear pixel round it, so the turned picture's own edges are smoothed as its content is.
-    let mut clear = Pixmap::new(picture.width() + 2, picture.height() + 2)?;
-    clear.draw_pixmap(1, 1, picture.as_ref(), &PixmapPaint::default(), tiny_skia::Transform::identity(), None);
-    let mut at = place(ink.x() - 1, ink.y() - 1);
+    let (picture, ink) = element_picture(layout, e, maps, page, own_k, (own, 1), None, (pending, wait_legends), source_error)?;
+    let mut at = place(ink.x(), ink.y());
     let quarter = lower == 1.0 && degrees.rem_euclid(90.0) == 0.0;
     if quarter {
         let [sx, ky, kx, sy, tx, ty] = [at.sx, at.ky, at.kx, at.sy, at.tx, at.ty].map(f32::round);
         at = tiny_skia::Transform::from_row(sx, ky, kx, sy, tx, ty);
     }
     let quality = if quarter { tiny_skia::FilterQuality::Nearest } else { tiny_skia::FilterQuality::Bilinear };
-    pm.draw_pixmap(0, 0, clear.as_ref(), &PixmapPaint { quality, ..PixmapPaint::default() }, at, None);
+    pm.draw_pixmap(0, 0, picture.as_ref(), &PixmapPaint { quality, ..PixmapPaint::default() }, at, None);
     Some(())
 }
 
