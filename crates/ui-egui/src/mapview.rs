@@ -851,6 +851,25 @@ impl MapView {
             self.drag = None;
         }
     }
+    /// Takes the last vertex off an unfinished line or polygon sketch (Backspace, or Undo while
+    /// drawing). `false` when there is none to take: no sketch, or a finished measurement.
+    pub fn remove_last_sketch_vertex(&mut self) -> bool {
+        if self.sketch_done || self.sketch.pop().is_none() {
+            return false;
+        }
+        // The sketch may take more points again; an emptied one has no annotation class.
+        self.sketch_full_said = false;
+        if self.sketch.is_empty() {
+            self.sketch_class = None;
+        }
+        true
+    }
+
+    /// Whether a line or polygon is being drawn: vertices placed and not yet finished.
+    pub fn sketching(&self) -> bool {
+        !self.sketch.is_empty() && !self.sketch_done
+    }
+
     pub fn sketch_len(&self) -> usize {
         self.sketch.len()
     }

@@ -1009,6 +1009,10 @@ pub fn shortcuts(app: &mut RustGisApp, ctx: &egui::Context) {
     // once the panes are drawn ([`late_keys`]).
     let mut run: Vec<(String, Value, Pane)> = Vec::new();
     let mut late: Vec<Late> = Vec::new();
+    // Backspace presses that take a vertex off the line or polygon being drawn.
+    let mut vertices_back = 0;
+    // A sketch on the map in view, not a layout or Model Designer.
+    let sketching = app.map.sketching() && app.session.active_layout.is_none() && !app.mb.shown();
     let keymap = &app.ui.keymap;
     ctx.input_mut(|i| {
         for b in keymap.match_order() {
@@ -1074,6 +1078,11 @@ pub fn shortcuts(app: &mut RustGisApp, ctx: &egui::Context) {
                     run.push((id, params, key_pane));
                 }
             }
+            // While a line or polygon is being drawn, Backspace takes its last vertex off, as Undo
+            // does; held, it keeps going.
+            if !takes && sketching && key_pane != Pane::Layers {
+                vertices_back += i.count_and_consume_key(Modifiers::NONE, Key::Backspace);
+            }
             // Arrow keys nudge the selected layout element, further with Shift; held, it keeps
             // going. Shift first: a plain arrow's pattern takes Shift-arrows too.
             if nudges {
@@ -1114,6 +1123,12 @@ pub fn shortcuts(app: &mut RustGisApp, ctx: &egui::Context) {
     // After the shortcuts, so a key the user bound to a command still runs it.
     if !typing {
         crate::table::take_keys(app, ctx);
+    }
+    for _ in 0..vertices_back {
+        app.map.remove_last_sketch_vertex();
+    }
+    if vertices_back > 0 {
+        ctx.request_repaint();
     }
     let dialogs = dialogs_up(app);
     crate::inuse::keep_late(app, late, dialogs);
@@ -1261,6 +1276,11 @@ fn run_keys(app: &mut RustGisApp, ctx: &egui::Context, run: &[(String, Value, Pa
             && crate::circleedit::drawing(app)
         {
             crate::circleedit::cancel(app);
+            continue;
+        }
+        // While a line or polygon is being drawn on the map, Undo takes its last vertex off
+        // rather than the project's last change; with no vertex left, it undoes as ever.
+        if id == "edit.undo" && app.session.active_layout.is_none() && app.map.remove_last_sketch_vertex() {
             continue;
         }
         // In the layer list, Delete removes the layers picked there, never the features selected
@@ -2063,7 +2083,15 @@ pub fn command_search(app: &mut RustGisApp, ctx: &egui::Context) {
                 let keys = if id.contains(':') && !id.starts_with("plugin:") {
                     String::new()
                 } else {
-                    crate::keymap::shortcut_text(ui.ctx(), app, id, &Value::Null)
+                    // A command Command Search runs through a `ui.*` command (Save Project, Export
+                    // Features) shows that command's key.
+                    let own = crate::keymap::shortcut_text(ui.ctx(), app, id, &Value::Null);
+                    match search_action(id) {
+                        Some(SearchAction::Command(ui_id)) if own.is_empty() => {
+                            crate::keymap::shortcut_text(ui.ctx(), app, ui_id, &Value::Null)
+                        }
+                        _ => own,
+                    }
                 };
                 let right = match (show_loc, keys.is_empty()) {
                     (true, false) => format!("{loc}   {keys}"),
@@ -2938,6 +2966,50 @@ mod tests {
             h.run();
             assert_ne!(h.state().ui.dark, before);
         }
+    }
+
+    /// While a line is being drawn (here a measurement), Backspace and Undo take its last vertex off, not the
+    /// project's last change; with no vertex left, Undo undoes as ever (#3738).
+    #[test]
+    fn backspace_and_undo_take_off_the_last_sketch_vertex() {
+        let mut app = RustGisApp::with_sample();
+        let (id, before) = app.session.map().layers.first().map(|l| (l.id, l.name.clone())).unwrap();
+        app.run("layer.rename", json!({"layer": id, "name": "Renamed"})).unwrap();
+        app.run("tool.set", json!({"tool": "measure"})).unwrap();
+        for x in 0..3 {
+            app.map.add_sketch_point_for_tests(rustgis_engine::geom::Coord::new(f64::from(x), 0.0));
+        }
+        let mut h = egui_kittest::Harness::builder().build_ui_state(|ui, app: &mut RustGisApp| shortcuts(app, ui.ctx()), app);
+        h.run();
+        h.key_press(Key::Backspace);
+        h.run();
+        assert_eq!(h.state().map.sketch_len(), 2);
+        h.key_press_modifiers(Modifiers::COMMAND, Key::Z);
+        h.run();
+        assert_eq!(h.state().map.sketch_len(), 1);
+        assert_eq!(h.state().session.map().layers[0].name, "Renamed", "Undo took a vertex, not the rename");
+        h.key_press(Key::Backspace);
+        h.run();
+        assert_eq!(h.state().map.sketch_len(), 0);
+        // Nothing drawn: Backspace does nothing, and Undo undoes the rename.
+        h.key_press(Key::Backspace);
+        h.run();
+        assert_eq!(h.state().session.map().layers[0].name, "Renamed");
+        h.key_press_modifiers(Modifiers::COMMAND, Key::Z);
+        h.run();
+        assert_eq!(h.state().session.map().layers[0].name, before);
+    }
+
+    /// Ctrl+E (⌘E) opens Export Features, and Command Search shows the key on the command (#3738).
+    #[test]
+    fn mod_e_opens_export_features() {
+        let app = RustGisApp::with_sample();
+        assert_eq!(crate::keymap::shortcut_text(&egui::Context::default(), &app, "ui.exportLayer", &Value::Null), "Ctrl+E");
+        let mut h = egui_kittest::Harness::builder().build_ui_state(|ui, app: &mut RustGisApp| shortcuts(app, ui.ctx()), app);
+        h.run();
+        h.key_press_modifiers(Modifiers::COMMAND, Key::E);
+        h.run();
+        assert_eq!(h.state().dialogs.open, Some("exportLayer"));
     }
 
     #[test]
