@@ -5246,6 +5246,34 @@ mod tests {
         }
     }
 
+    /// A turned element requires `layout-element-rotation` in a layout and in a saved step that
+    /// imports or scripts one; an upright one requires nothing.
+    #[test]
+    fn element_rotation_capability_follows_saved_layouts_and_steps() {
+        let fixture = Project::from_json(include_str!("../../../schema/fixtures/layout_element_rotation.rgis")).unwrap();
+        let saved = serde_json::to_value(&fixture).unwrap();
+        assert_eq!(saved["requires"], json!(["layout-element-rotation"]));
+        let mut off = fixture;
+        off.layouts[0].elements[0].rotation = 0.0;
+        assert!(serde_json::to_value(&off).unwrap().get("requires").is_none());
+        let mut headerless = saved;
+        headerless.as_object_mut().unwrap().remove("requires");
+        let script = |turn: i32| format!("layout.addElement {}", json!({"kind": "rectangle", "rotation": turn}));
+        for (id, params, required) in [
+            ("layout.import", json!({"text": headerless["layouts"][0].to_string()}), true),
+            ("layout.import", json!({"text": serde_json::to_value(&off.layouts[0]).unwrap().to_string()}), false),
+            ("script.run", json!({"script": script(30)}), true),
+            ("script.run", json!({"script": script(0)}), false),
+            ("layout.addElement", json!({"kind": "text", "rotation": 30}), false),
+        ] {
+            let mut document = serde_json::to_value(&off).unwrap();
+            document["tasks"] = json!([{"name": "Task", "steps": [{"title": "Turn", "command": id, "params": params}]}]);
+            let kept = serde_json::to_value(Project::from_json(&document.to_string()).unwrap()).unwrap();
+            let has = kept["requires"].as_array().is_some_and(|r| r.contains(&json!("layout-element-rotation")));
+            assert_eq!(has, required, "{id} {params}");
+        }
+    }
+
     /// A text's halo (#3690) requires `layout-text-halo` only while it is on.
     #[test]
     fn text_halo_capability_follows_saved_layouts() {

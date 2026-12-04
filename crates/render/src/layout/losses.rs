@@ -557,11 +557,17 @@ fn drawn_box(e: &Element) -> Option<(f64, f64, f64, f64)> {
         }
         _ => Some((x0, y0, x1, y1)),
     };
-    // Turned about the element's centre, its own box takes up the box of its turned corners.
+    // Turned about the element's centre, its own box takes up the box of its turned corners; an
+    // ellipse, the box of its turned curve.
     let own = own.map(|(x0, y0, x1, y1)| {
         let (sin, cos) = e.rotation().to_radians().sin_cos();
         if sin == 0.0 && cos > 0.0 {
             return (x0, y0, x1, y1);
+        }
+        if matches!(e.kind, ElementKind::Ellipse { .. }) {
+            let (a, b) = ((x1 - x0) / 2.0, (y1 - y0) / 2.0);
+            let (hw, hh) = ((a * cos).hypot(b * sin), (a * sin).hypot(b * cos));
+            return (cx - hw, cy - hh, cx + hw, cy + hh);
         }
         let turned = [(x0, y0), (x1, y0), (x1, y1), (x0, y1)].map(|(x, y)| {
             let (dx, dy) = (x - cx, y - cy);

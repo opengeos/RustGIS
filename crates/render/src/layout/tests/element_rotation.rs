@@ -118,7 +118,7 @@ fn a_turned_picture_over_its_budget_is_drawn_lower() {
     let e = &l.elements[0];
     let (k, budget) = (20.0, 1_000_000.0);
     let page = (&PageInfo::default(), &Env::default());
-    let kept = (&mut PagePending::default(), true);
+    let kept = ((&mut PagePending::default(), true), None);
     let own = pixel_box(e, k).unwrap();
     let (pm, _, drawn) = element_picture(&l, e, &mut [], page, (k, budget), (own, 1), None, kept, &mut None).unwrap();
     assert!(drawn < k && f64::from(pm.width()) * f64::from(pm.height()) < budget, "{drawn} {}x{}", pm.width(), pm.height());
@@ -133,4 +133,122 @@ fn a_huge_turned_elements_recording_box_is_within_the_budget() {
     let (b, k, [_, _, w, _]) = element_bounds(&l, l.elements[0].id, 1200.0).unwrap().unwrap();
     assert!(f64::from(b.width()) * f64::from(b.height()) <= MAX_PIXELS, "{}x{}", b.width(), b.height());
     assert!((w - 5000.0).abs() < 1.0 && k > 0.0, "{w} mm at {k}");
+}
+
+/// A 210 × 297 mm page with one element of `kind` in `at`, turned `turn`.
+fn a4(kind: ElementKind, at: (f64, f64, f64, f64), turn: f64) -> Layout {
+    let mut l = Layout::new("L", 210.0, 297.0);
+    let id = l.add("Turned", at, kind);
+    l.element_mut(id).unwrap().set_rotation(turn);
+    l
+}
+
+fn black_box() -> ElementKind {
+    let black = Rgba::rgb(0, 0, 0);
+    ElementKind::Rectangle { fill: black, outline: black, width: 0.0, radius: 0.0, dash: None }
+}
+
+#[test]
+fn a_picture_turned_onto_the_page_that_doesnt_draw_is_listed() {
+    let kind: ElementKind = serde_json::from_str(r#"{"Picture": {"image": ""}}"#).unwrap();
+    // Upright it lies left of the page; turned, it reaches onto it.
+    let at = (-40.0, 50.0, 20.0, 200.0);
+    assert_eq!(pictures_not_drawn(&a4(kind.clone(), at, 0.0)).len(), 0);
+    assert_eq!(pictures_not_drawn(&a4(kind, at, 90.0)).len(), 1);
+}
+
+#[test]
+fn a_turned_circle_inside_the_page_isnt_said_to_run_off_it() {
+    let black = Rgba::rgb(0, 0, 0);
+    let kind = ElementKind::Ellipse { fill: black, outline: black, width: 0.0, dash: None };
+    let l = a4(kind, (155.0, 100.0, 50.0, 50.0), 45.0);
+    assert!(element_off_page(&l, &l.elements[0]).is_none());
+}
+
+#[test]
+fn a_turned_element_drawn_below_the_pages_resolution_is_said() {
+    let upright = a4(black_box(), (15.0, 20.0, 180.0, 250.0), 0.0);
+    assert_eq!(page_scale_notice(&upright, 600.0, "PNG"), None);
+    let turned = a4(black_box(), (15.0, 20.0, 180.0, 250.0), 90.0);
+    let said = page_scale_notice(&turned, 600.0, "PNG").unwrap();
+    assert!(said.contains("turned") && said.contains("\"Turned\""), "{said}");
+    assert_eq!(page_scale_notice(&a4(black_box(), (15.0, 20.0, 30.0, 20.0), 90.0), 150.0, "PNG"), None);
+}
+
+#[test]
+fn a_region_without_a_turned_element_doesnt_draw_it() {
+    let dashed = ElementKind::Rectangle {
+        fill: Rgba::new(0, 0, 0, 0),
+        outline: Rgba::rgb(0, 0, 0),
+        width: 2.0,
+        radius: 0.0,
+        dash: rustgis_map::symbology::Dash::new(&[0.1, 0.1]),
+    };
+    let l = a4(dashed, (150.0, 230.0, 40.0, 40.0), 30.0);
+    let (_, said) = crate::shadows_said(|| render_region(&l, &mut [], 96.0, &PageInfo::default(), [0.0, 0.0, 30.0, 30.0]).unwrap());
+    assert!(!said.notices.iter().any(|n| n.contains("dashed line(s) drawn solid")), "{:?}", said.notices);
+}
+
+#[test]
+fn a_turned_element_is_one_layer_of_the_recording() {
+    use crate::vector::Item;
+    fn layers(items: &[Item]) -> usize {
+        items.iter().map(|i| if let Item::Group(g) = i { usize::from(g.layer.is_some()) + layers(&g.items) } else { 0 }).sum()
+    }
+    let l = page(30.0);
+    let (drawing, _) = render_drawing(&l, &mut [], 96.0, &PageInfo::default()).unwrap();
+    let (_, _, items) = drawing.finish();
+    assert_eq!(layers(&items), 1);
+}
+
+#[test]
+fn every_kind_that_turns_is_drawn_turned() {
+    let kinds = [
+        r#"{"Rectangle": {"fill": [0,0,0,255], "outline": [0,0,0,255], "width": 1}}"#,
+        r#"{"Ellipse": {"fill": [0,0,0,255], "outline": [0,0,0,255], "width": 1}}"#,
+        r#"{"NorthArrow": {"frame": 1}}"#,
+        r#"{"Legend": {"frame": 1, "title": "Legend title"}}"#,
+        r#"{"ScaleBar": {"frame": 1}}"#,
+        r#"{"Colorbar": {"frame": 1}}"#,
+        r#"{"Picture": {"image": ""}}"#,
+        r#"{"Table": {"frame": 1, "layer": "none"}}"#,
+        r#"{"Chart": {"frame": 1, "layer": "none", "field": "f"}}"#,
+    ];
+    for json in kinds {
+        let kind: ElementKind = serde_json::from_str(json).unwrap();
+        // A frame of an empty map in a corner, which the element follows.
+        let frame: ElementKind =
+            serde_json::from_str(r#"{"MapFrame": {"map": "m", "center": {"x": 0, "y": 0}, "scale": 1000000}}"#).unwrap();
+        let draw = |turn| {
+            let mut l = Layout::new("L", 210.0, 297.0);
+            l.add("Frame", (160.0, 250.0, 40.0, 40.0), frame.clone());
+            let id = l.add("Turned", (60.0, 130.0, 90.0, 30.0), kind.clone());
+            l.element_mut(id).unwrap().set_rotation(turn);
+            render(&l, &mut [Map::new("m")], 254.0, &PageInfo::default()).unwrap()
+        };
+        let (up, turned) = (draw(0.0), draw(90.0));
+        let moved = up.pixels().iter().zip(turned.pixels()).filter(|(a, b)| a != b).count();
+        assert!(moved > 100, "{json}: {moved} pixels moved");
+    }
+}
+
+/// A turned legend is drawn from the page's own read of its frame's map, which isn't synced and
+/// read again partway down the page.
+#[test]
+fn a_turned_legend_reads_its_map_once_a_page() {
+    let frame: ElementKind = serde_json::from_str(r#"{"MapFrame": {"map": "m", "center": {"x": 0, "y": 0}, "scale": 1000000}}"#).unwrap();
+    let legend: ElementKind = serde_json::from_str(r#"{"Legend": {"frame": 1, "title": "Key"}}"#).unwrap();
+    let mut l = Layout::new("L", 100.0, 100.0);
+    l.add("Frame", (5.0, 5.0, 40.0, 40.0), frame);
+    let id = l.add("Key", (50.0, 30.0, 40.0, 30.0), legend);
+    l.element_mut(id).unwrap().set_rotation(90.0);
+    for draw in [false, true] {
+        LEGEND_SYNCS.with(|n| n.set(0));
+        if draw {
+            render(&l, &mut [Map::new("m")], 96.0, &PageInfo::default()).unwrap();
+        } else {
+            render_drawing(&l, &mut [Map::new("m")], 96.0, &PageInfo::default()).unwrap();
+        }
+        assert_eq!(LEGEND_SYNCS.with(std::cell::Cell::get), 1, "pixels: {draw}");
+    }
 }
