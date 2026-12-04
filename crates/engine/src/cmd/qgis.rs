@@ -2846,13 +2846,13 @@ pub(crate) fn apply_style_beside(s: &mut Session, beside: StyleBeside, layers: &
     }
     // Said once for all the layers it failed on, with the first reason.
     if let Some((_, error)) = failed.first() {
-        let names: Vec<&str> = failed.iter().map(|(name, _)| name.as_str()).collect();
+        let names: Vec<String> = failed.iter().map(|(name, _)| name.clone()).collect();
         let text = crate::notice_text::NoticeText::format(
             "The QGIS style beside the file ({file}) wasn't applied to the layers it added ({count}: {layers}): {error}",
             [
                 ("file", file.clone().into()),
                 ("count", failed.len().to_string().into()),
-                ("layers", names.join(", ").into()),
+                ("layers", super::layer::first_names(&names).into()),
                 ("error", error.clone().into()),
             ],
         );
@@ -2861,7 +2861,7 @@ pub(crate) fn apply_style_beside(s: &mut Session, beside: StyleBeside, layers: &
     if !applied.is_empty() {
         let text = crate::notice_text::NoticeText::format(
             "Applied the QGIS style beside the file ({file}) to {layers}",
-            [("file", file.clone().into()), ("layers", applied.join(", ").into())],
+            [("file", file.clone().into()), ("layers", super::layer::first_names(&applied).into())],
         );
         s.notify_text(text, false);
     }
@@ -3279,6 +3279,18 @@ fn apply_style(s: &mut Session, id: u32, name: &str, style: &qgis::Style, report
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A style beside a file of many tables names the first few layers in its notice and counts
+    /// the rest.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_style_notice_names_a_few_layers_and_counts_the_rest() {
+        let names: Vec<String> = (1..=7).map(|i| format!("t{i}")).collect();
+        let first_names = crate::cmd::layer::first_names;
+        assert_eq!(first_names(&names[..2]), "t1, t2");
+        assert_eq!(first_names(&names[..5]), "t1, t2, t3, t4, t5");
+        assert_eq!(first_names(&names), "t1, t2, t3, t4, t5 and 2 more");
+    }
 
     /// A layout picture read is held by its element, not kept again for the import: each use
     /// reads and counts its own; a failure is kept, not read again.

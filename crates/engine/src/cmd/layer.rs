@@ -4484,7 +4484,7 @@ fn fallback(item: &rustgis_data::source::geodatabase::Item, table: &rustgis_data
 
 /// The first few of `names`, and how many more there are.
 #[cfg(not(target_arch = "wasm32"))]
-fn first_names(names: &[String]) -> String {
+pub(crate) fn first_names(names: &[String]) -> String {
     const NAMED: usize = 5;
     let shown = names.iter().take(NAMED).map(String::as_str).collect::<Vec<_>>().join(", ");
     match names.len().saturating_sub(NAMED) {

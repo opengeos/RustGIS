@@ -2762,6 +2762,10 @@ fn permission_policy_assistant_add_data_asks_before_a_style_can_appear() {
     for level in [&full, &project] {
         pending(&s, level, &styled);
     }
+    // The assistant's commands run in the command, never through Add Data's read ahead (where the
+    // style read is placed beside the file's): a scoped read refuses it.
+    let refused = s.start_scoped_archive_read(full.clone(), &styled, None).err().unwrap();
+    assert!(refused.starts_with("only standalone identify"), "{refused}");
     std::fs::remove_dir_all(root).unwrap();
 }
 
