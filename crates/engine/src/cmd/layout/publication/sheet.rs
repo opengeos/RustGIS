@@ -80,13 +80,6 @@ pub const PUBLICATION_HEADINGS: [&str; 2] = super::SheetLanguage::ENGLISH.headin
 /// has it): data, not translated.
 pub const PUBLICATION_NAME: &str = "Publication";
 
-/// The cartographic reference's lines when `"reference"` isn't given, with a graticule or without
-/// one (`{projection}`, `{datum}` and `{grid}` are filled with the sheet's).
-/// In English; another `"language"` writes its own.
-pub fn publication_default_reference(graticule: bool) -> [&'static str; 2] {
-    super::SheetLanguage::ENGLISH.reference(graticule)
-}
-
 /// The most texts a publication layout takes in one list, such as its sources.
 pub const MAX_PUBLICATION_LINES: usize = 50;
 

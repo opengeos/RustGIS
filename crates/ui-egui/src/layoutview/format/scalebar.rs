@@ -146,18 +146,22 @@ pub(super) fn scale_bar_rows(
         .response
         .labelled_by(input_label.id);
     ui.end_row();
+    // Off while a division length is asked for: the fit isn't read then.
     let input_label = ui.label(tl!("Fit"));
-    egui::ComboBox::from_id_salt(("scale_fit", id))
-        .selected_text(tl!(fit.label()))
-        .show_ui(ui, |ui| {
-            for v in ScaleBarFit::ALL {
-                if ui.selectable_label(*fit == v, tl!(v.label())).clicked() && *fit != v {
-                    update(app, json!({"fit": v.code()}));
+    ui.add_enabled_ui(division_value.is_none(), |ui| {
+        egui::ComboBox::from_id_salt(("scale_fit", id))
+            .selected_text(tl!(fit.label()))
+            .show_ui(ui, |ui| {
+                for v in ScaleBarFit::ALL {
+                    if ui.selectable_label(*fit == v, tl!(v.label())).clicked() && *fit != v {
+                        update(app, json!({"fit": v.code()}));
+                    }
                 }
-            }
-        })
-        .response
-        .labelled_by(input_label.id);
+            })
+            .response
+            .on_disabled_hover_text(tl!("The fixed division length sets the bar's length"))
+            .labelled_by(input_label.id);
+    });
     ui.end_row();
     // A division of a length asked for (#3741): ticked, it starts from the one drawn, and the fit
     // above isn't read.
