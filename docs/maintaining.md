@@ -139,7 +139,7 @@ Relief, where 0 and `null` are none, or held by a style, layer, map or project a
 inline),
 `shaded-relief-texture` (a Shaded Relief's texture shading, stored as `texture`, left out at 0, or
 set by a saved step's `"texture"` on a Shaded Relief, where 0 and `null` are none),
-`blank-paper` (a blank basemap's paper colour) and
+`blank-paper` (a blank basemap's paper colour), `blank-paper-white` (a saved command that fixes a Blank map's paper to white) and
 `normalized-legend-urls` for normalized legend addresses. Project
 requirements include offline map snapshots. `table-export-order` protects saved task commands,
 command notebook cells and replayable history using Export Table sort or limit options.
@@ -198,10 +198,11 @@ Projects, map files and layer files with a window of a Zarr variable that follow
 reader refuses them instead of reading the whole map at each step. A saved `layer.addZarr` command
 with both needs nothing: an older RustGIS refuses it when it runs.
 
-Projects, map files and layer files with a label class curved along a guide line layer
-(`labels.placement` with a `guide`) require `label-guide`, so an older reader refuses them instead
-of placing those labels as without it and saving them again without the guide. A saved
-`labels.placement` command with a guide needs nothing: an older RustGIS refuses the key when it runs.
+Projects, map files, layer files and saved styles with a label class curved along a guide line
+layer (`labels.placement` with a `guide`) require `label-guide`, so an older reader refuses them
+instead of placing those labels as without it and saving them again without the guide. So does a
+saved `style.add` step whose inline text or data holds such a style. A saved `labels.placement`
+command with a guide needs nothing: an older RustGIS refuses the key when it runs.
 
 Projects, map files and layer files with a label class weighing other than 5 (`labels.placement`
 with a `weight`) require `label-weight`, so an older reader refuses them instead of placing their

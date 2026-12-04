@@ -91,7 +91,7 @@ edit.convertField layer? table? field type format? pivotYear?
 edit.copy
 edit.cut
 edit.cutPolygon line
-edit.delete
+edit.delete table? rows?
 edit.deleteBox layer? row featureId?
 edit.deleteCircle layer? row featureId?
 edit.deleteField layer? table? field
@@ -280,7 +280,7 @@ layer.sizeBy layer? field? min? max? minSize? maxSize? scaling?
 layer.strokeLevels layer? on
 layer.swipe layer? position? off?
 layer.symbolBy layer? size? fill? stroke? strokeWidth? angle?
-layer.symbology layer? type field? expression? classes? method? breaks? ramp? min? max? minSize? maxSize?
+layer.symbology layer? type field? expression? classes? maxClasses? method? breaks? ramp? min? max? minSize? maxSize?
 layer.template template name?
 layer.transparency layer? value
 layer.visibility layer? visible?
