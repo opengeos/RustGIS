@@ -4364,8 +4364,6 @@ mod tests {
         assert_eq!((g.stroke_width, g.padding, g.radius, g.fill), (0.56, [2.44, 0.56], 1.42, want.fill));
     }
 
-    /// Going round the point is off for a label saved before it, and written only when on; a
-    /// crafted value is off and the rest of the labels still read (#1011).
     #[test]
     fn a_text_is_stacked_where_its_longer_line_is_shortest() {
         for (text, lines) in [
@@ -4388,6 +4386,8 @@ mod tests {
         }
     }
 
+    /// Going round the point is off for a label saved before it, and written only when on; a
+    /// crafted value is off and the rest of the labels still read (#1011).
     #[test]
     fn other_positions_are_kept_and_old_labels_save_as_before() {
         let base = serde_json::json!({"enabled": true, "field": "name", "size": 9.0, "color": [0, 0, 0, 255], "halo": true, "bold": false});

@@ -311,6 +311,8 @@ pub fn commands() -> Vec<C> {
             // A repeat or line offset given where it does nothing (not along a line), kept for
             // when the class is placed along one, and said (#2639).
             let mut unused: Vec<&str> = Vec::new();
+            // Stacking asked of a class that shows all its labels, each at its own place (#3779).
+            let mut shows_all = false;
             let done = with_labels(s, p, |labels| {
                 // The layer's, whatever class is named.
                 if let Some(w) = obstacle {
@@ -388,6 +390,7 @@ pub fn commands() -> Vec<C> {
                 if stack == Some(true) && !points {
                     return Err("stack is for points".into());
                 }
+                shows_all = stack == Some(true) && c.show_all;
                 if !(lines && c.placement.along_line()) {
                     if repeat.is_some_and(|r| r.is_some()) {
                         unused.push("repeat");
@@ -398,6 +401,16 @@ pub fn commands() -> Vec<C> {
                 }
                 Ok(())
             })?;
+            if shows_all {
+                let name = s.map().layer(id).map(|l| l.name.clone()).unwrap_or_default();
+                s.notify_text(
+                    NoticeText::format(
+                        "{name}: stack kept, but it does nothing while the class shows all labels",
+                        [("name", name.into())],
+                    ),
+                    false,
+                );
+            }
             if !unused.is_empty() {
                 let name = s.map().layer(id).map(|l| l.name.clone()).unwrap_or_default();
                 s.notify_text(

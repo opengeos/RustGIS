@@ -49,6 +49,24 @@ fn only_point_labels_stack() {
     }
 }
 
+/// Showing all labels puts each at its own place, so stacking asked for then is kept, and said.
+#[test]
+fn stacking_a_class_that_shows_all_labels_is_said() {
+    let mut s = world();
+    let said = |s: &mut Session, params: serde_json::Value| {
+        let mark = s.notice_mark();
+        s.run("labels.placement", &params).unwrap();
+        s.notices_since(mark).iter().any(|n| n.text.contains("stack kept, but it does nothing"))
+    };
+    assert!(!said(&mut s, json!({"layer": "Cities", "stack": true})));
+    s.run("labels.placement", &json!({"layer": "Cities", "showAll": true})).unwrap();
+    assert!(said(&mut s, json!({"layer": "Cities", "stack": true})));
+    assert!(stacks(&s, "Cities"));
+    assert!(said(&mut s, json!({"layer": "Cities", "stack": true, "showAll": true})));
+    assert!(!said(&mut s, json!({"layer": "Cities", "stack": true, "showAll": false})));
+    assert!(!said(&mut s, json!({"layer": "Cities", "stack": false, "showAll": true})));
+}
+
 #[test]
 fn annotations_made_from_stacked_labels_stay_on_one_line() {
     let mut s = world();
