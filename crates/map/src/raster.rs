@@ -964,8 +964,8 @@ impl RasterLayer {
 
     /// What a frame draws it from ([`crate::look`]): its settings and its pixels' allocation, which
     /// doesn't keep them. `None` when drawing reads more than it holds: read in place (the part in
-    /// view is read as the map draws), still being read, or lit by cast shadows or sky worked out
-    /// in the background.
+    /// view is read as the map draws), still being read, or lit by cast shadows, sky or texture
+    /// worked out in the background.
     pub fn look(&self) -> Option<RasterLook> {
         let RasterLayer {
             path,
@@ -1026,7 +1026,7 @@ impl RasterLayer {
         matches!(self.style.renderer, RasterRenderer::ShadedRelief { shadow, sky, texture, .. } if shadow > 0.0 || sky > 0.0 || texture > 0.0)
     }
 
-    /// How many wait for its cast shadows or sky now (exports), its copies' too: for tests of what
+    /// How many wait for its cast shadows, sky or texture now (exports), its copies' too: for tests of what
     /// an export waits for.
     #[doc(hidden)]
     pub fn cast_shadow_waiters(&self) -> usize {

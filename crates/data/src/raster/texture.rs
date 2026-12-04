@@ -60,6 +60,14 @@ fn padded_size(w: usize, h: usize, limit: usize) -> Option<(usize, usize)> {
     (pw <= limit && ph <= limit && pw.saturating_mul(ph) <= limit).then_some((pw, ph))
 }
 
+/// The padded cells [`texture`] holds for a `w` × `h` model (each side mirrored [`PAD`] cells out
+/// and grown to small factors), whatever the plan: `None` past `usize`. Two complex grids of these
+/// (16 bytes a padded cell) are its peak.
+pub fn padded_cells(w: usize, h: usize) -> Option<usize> {
+    let side = |n: usize| n.checked_add(2 * PAD).map(smooth);
+    side(w)?.checked_mul(side(h)?)
+}
+
 /// The fractional Laplacian of band `b` of `r` with exponent `alpha`: positive on ridges, negative
 /// in valleys, in the band's unit per metre^α, `nodata` where the band has none. Cells are
 /// measured in metres ([`Raster::cell_size_m`]: a geographic model at its middle's latitude, a
@@ -301,6 +309,8 @@ mod tests {
         assert_eq!(padded_size(100, 40, at), Some((pw, ph)));
         assert_eq!(padded_size(100, 40, at - 1), None);
         assert_eq!(padded_size(usize::MAX, 1, at), None, "a side past the limit isn't padded");
+        assert_eq!(padded_cells(100, 40), Some(at), "the same cells, whatever the plan");
+        assert_eq!(padded_cells(usize::MAX, 1), None, "past usize");
         assert_eq!(padded_cells_within(64 << 20), 32 << 20, "two grids of 8 bytes a cell, and room beside them, against a plan of 16");
     }
 

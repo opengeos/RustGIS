@@ -5890,7 +5890,7 @@ fn render_frame(
                 };
                 let stats = rl.masked_stats();
                 let stats = stats.as_ref().map(|s| s.as_slice());
-                // Its cast shadows and sky, never waited for here (an export waits before it draws,
+                // Its cast shadows, sky and texture, never waited for here (an export waits before it draws,
                 // see `complete`): drawn without them meanwhile, and again once they land. A map's
                 // frame says so as tiles to come; a page's, as shadows to come.
                 let owner = (map_instance, layer.instance_id());

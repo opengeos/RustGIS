@@ -7,8 +7,9 @@
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
 
+use rustgis_data::memory::Holding;
 use rustgis_data::raster::Raster;
-use rustgis_data::raster::texture::{Passes, spread, texture};
+use rustgis_data::raster::texture::{Passes, padded_cells, spread, texture};
 
 use crate::shadow::Unlit;
 
@@ -28,17 +29,18 @@ const STOPPED: &str = "stopped";
 /// A pass's thread failed (panicked).
 const FAILED: &str = "a thread failed";
 
-/// The map's [`Passes`]: the memory [`rustgis_data::memory::planned`] leaves now, and each pass on
-/// up to `threads` threads, looking at `stop` (and at the run's Cancel, on a thread that has one)
+/// The map's [`Passes`]: `plan` padded cells of 16 bytes (see [`grid`]), and each pass on up to
+/// `threads` threads, looking at `stop` (and at the run's Cancel, on a thread that has one)
 /// before each block. Blocks are written where they lie, so the texture is the same on any number.
 struct OnThreads<'a> {
+    plan: usize,
     threads: usize,
     stop: &'a AtomicBool,
 }
 
 impl Passes for OnThreads<'_> {
     fn planned_cells(&self) -> usize {
-        rustgis_data::memory::planned(PLANNED_FLOOR, usize::MAX, 16)
+        self.plan
     }
 
     fn each<T: Send, S>(
@@ -103,7 +105,11 @@ impl Passes for OnThreads<'_> {
 /// (4 bytes a cell each), and keeps the grid (1 byte a cell). It looks at `stop` before each block
 /// of about 65,536 cells of each of its three passes, not within a block's FFTs ([`Unlit::Stopped`]).
 pub fn grid(r: &Raster, band: usize, (alpha, low, high): (f64, f64, f64), threads: usize, stop: &AtomicBool) -> Result<Vec<u8>, Unlit> {
-    let passes = OnThreads { threads, stop };
+    let plan = rustgis_data::memory::planned(PLANNED_FLOOR, usize::MAX, 16);
+    // Held while it works, once planned: a smoothing or another grid planned meanwhile plans for
+    // what is left, rather than for the same memory.
+    let _held = holding_for(r, plan);
+    let passes = OnThreads { plan, threads, stop };
     let said = |e: String| match e.as_str() {
         STOPPED => Unlit::Stopped,
         FAILED => Unlit::Failed,
@@ -115,12 +121,23 @@ pub fn grid(r: &Raster, band: usize, (alpha, low, high): (f64, f64, f64), thread
         return Err(Unlit::Refused(format!("band {} of {} has no values", band + 1, r.name)));
     };
     if !spread.flat && spread.high <= spread.low {
-        return Err(Unlit::Refused(format!("its texture is the same at {low}% and {high}% of its cells, so it shows nothing")));
+        return Err(Unlit::Refused(format!("its texture is the same at {low}% and {high}% of its cells, so it has no spread to stretch")));
     }
     let mut out = Vec::new();
     out.try_reserve_exact(cells.len()).map_err(|_| Unlit::NoMemory)?;
     out.extend(cells.iter().map(|v| if is_value(*v) { (spread.stretched(*v) * 255.0).round() as u8 } else { 255 }));
     Ok(out)
+}
+
+/// What [`grid`] holds of the memory ([`rustgis_data::memory::held`]) while it works on `r` under a
+/// `plan` of padded cells of 16 bytes: its two padded complex grids at their peak, then the texture,
+/// the copy of its values and the grid (9 bytes a cell), and no more than the plan (past it, the
+/// texture is refused before it holds more).
+fn holding_for(r: &Raster, plan: usize) -> Holding {
+    let (w, h) = (r.width as usize, r.height as usize);
+    let padded = padded_cells(w, h).map_or(u64::MAX, |p| (p as u64).saturating_mul(16));
+    let need = padded.saturating_add((w as u64).saturating_mul(h as u64).saturating_mul(9));
+    Holding::of(need.min((plan as u64).saturating_mul(16)))
 }
 
 #[cfg(test)]
@@ -163,6 +180,18 @@ mod tests {
         let r = dem(400, 300, |c, rr| 700.0 + 80.0 * (c / 9.0).sin() * (rr / 6.0).cos() + c * 3.0);
         let stop = AtomicBool::new(false);
         assert_eq!(grid(&r, 0, LIGHT, 1, &stop).unwrap(), grid(&r, 0, LIGHT, 4, &stop).unwrap());
+    }
+
+    /// While it works it holds its padded grids, the texture, its copy and the grid, within its plan,
+    /// and counts them in what the process holds.
+    #[test]
+    fn it_holds_what_it_works_with_within_its_plan() {
+        let r = dem(100, 40, ridges);
+        let padded = padded_cells(100, 40).unwrap() as u64;
+        let held = holding_for(&r, usize::MAX);
+        assert_eq!(held.bytes(), padded * 16 + 100 * 40 * 9);
+        assert!(rustgis_data::memory::held() >= held.bytes(), "counted in what the process holds");
+        assert_eq!(holding_for(&r, 10).bytes(), 160, "no more than the plan");
     }
 
     /// Stopped before it starts, it holds nothing and says it was stopped; a model with no values

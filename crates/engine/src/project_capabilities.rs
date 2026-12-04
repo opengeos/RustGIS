@@ -2878,10 +2878,14 @@ mod tests {
     /// A session holding what `check` asks for, when `wanted`, beside a raster read in place
     /// from `scene`. Its name passes every check's text pre-filter, so each one loads it.
     fn inline_project_with(capability: &str, wanted: bool, scene: &str) -> Project {
-        let base = if wanted && capability == "shaded-relief-generalize" {
-            Project::from_json(include_str!("../../../schema/fixtures/shaded_relief_generalize.rgis")).unwrap()
-        } else {
-            Project::default()
+        let base = match capability {
+            "shaded-relief-generalize" if wanted => {
+                Project::from_json(include_str!("../../../schema/fixtures/shaded_relief_generalize.rgis")).unwrap()
+            }
+            "shaded-relief-texture" if wanted => {
+                Project::from_json(include_str!("../../../schema/fixtures/shaded_relief_texture.rgis")).unwrap()
+            }
+            _ => Project::default(),
         };
         let mut s = crate::Session::new(base);
         s.project.name = r"font generalize extent_numbers one_row obstacle_weight \u0041".to_string();
@@ -2942,6 +2946,7 @@ mod tests {
         let checks = [
             "label-obstacles",
             "shaded-relief-generalize",
+            "shaded-relief-texture",
             "layout-legend-patch-size",
             "layout-legend-font",
             "layout-legend-level-style",
