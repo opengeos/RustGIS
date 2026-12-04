@@ -2815,6 +2815,11 @@ impl Session {
         if self.depth == 0 {
             self.flush_loss_notices();
         }
+        if mutates {
+            // A savepoint can cache temporary parameters without advancing the state,
+            // then restore or replace them before returning.
+            self.undo_memory.invalidate_live_parameters();
+        }
         res
     }
 

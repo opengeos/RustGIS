@@ -119,6 +119,9 @@ fn shallow_buffer_bytes(project: &Project) -> usize {
     for record in &project.gp_history {
         add(vec_bytes(&record.messages));
         add(vec_bytes(&record.outputs));
+        for text in record.messages.iter().chain(&record.outputs) {
+            add(block(text.capacity()));
+        }
     }
     for task in &project.tasks {
         add(vec_bytes(&task.steps));
@@ -813,6 +816,57 @@ mod tests {
         session.undo_memory.limit = 1 << 20;
         session.run("layer.visibility", &json!({"layer": "rows", "visible": false})).unwrap();
         assert!(super::step_bytes(session.undo.last().unwrap()) >= 4096 * size_of::<f64>());
+    }
+
+    #[test]
+    fn retained_history_message_and_output_text_counts_in_each_snapshot() {
+        for output in [false, true] {
+            let mut session = session(1);
+            let text = "x".repeat(64 << 10);
+            let len = text.len();
+            session.project.gp_history.push(crate::GpRecord {
+                tool: "Test".into(),
+                id: String::new(),
+                params: json!({}),
+                command: None,
+                at: 0,
+                ok: true,
+                messages: if output { Vec::new() } else { vec![text.clone()] },
+                millis: 0,
+                outputs: if output { vec![text] } else { Vec::new() },
+            });
+            session.undo_memory.limit = 1 << 20;
+            session.run("layer.visibility", &json!({"layer": "rows", "visible": false})).unwrap();
+            assert!(super::step_bytes(session.undo.last().unwrap()) >= len, "output: {output}");
+        }
+    }
+
+    #[test]
+    fn rolling_back_a_savepoint_refreshes_live_parameter_memory() {
+        let mut session = session(1);
+        session.undo_memory.memory = Some(1 << 30);
+        let state = session.state();
+        let result = session.savepoint("Fail", |session| {
+            session.push_gp_record(crate::GpRecord {
+                tool: "Test".into(),
+                id: String::new(),
+                params: json!({"text": "x".repeat(64 << 10)}),
+                command: None,
+                at: 0,
+                ok: true,
+                messages: Vec::new(),
+                millis: 0,
+                outputs: Vec::new(),
+            });
+            session.undo_memory.publish(&session.project, &session.undo, &session.redo, session.state);
+            Err("failed".into())
+        });
+        assert!(result.is_err());
+        assert_eq!(session.state(), state);
+        assert!(session.project.gp_history.is_empty());
+        session.run("map.zoomIn", &json!({})).unwrap();
+        let actual = session.undo_memory.held(&session.project, &session.undo, &session.redo);
+        assert_eq!(session.undo_memory.holding.bytes(), actual);
     }
 
     #[test]
