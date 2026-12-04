@@ -122,7 +122,8 @@ fn scan(
         if cancel.load(Ordering::Relaxed) {
             return Err("cancelled".into());
         }
-        if let Some(value) = f.values().nth(field).filter(|v| !v.asks_null()) {
+        let value = f.value(field);
+        if !value.asks_null() {
             let text = value.to_string();
             candidates.retain_mut(|(reader, choice)| {
                 let (v, _) = reader.parse(&text, ty);
