@@ -1834,13 +1834,13 @@ too, so a file that opened earlier in the session can be refused later.
 | `densityCells`: cells of a Kernel Density raster | 16 million | 16 bytes a cell | 512 million |
 | `bufferBytes`: memory for Buffer's output and Select Layer By Location's buffered selectors | 512 MiB (128 MiB in the web app) | the bytes themselves | 8 GiB |
 | `threadScratchBytes`: working memory a tool's threads take together, beyond one thread's | 256 MiB | a sixteenth of memory, on top of the quarter | 4 GiB |
-| `undoBytes`: estimated Undo and Redo step records and the feature and raster data they alone retain | 256 MiB | the bytes themselves | 4 GiB |
+| `undoBytes`: estimated Undo and Redo step records, allocation keys and the feature and raster data the steps alone retain | 256 MiB | the bytes themselves | 4 GiB |
 | `projectBytes`: the largest project file saved or opened (see [Projects](workspace.md#projects)) | 512 MiB | 5 bytes for each byte of the file (about 800 MiB for every 16 GB) | 4 GiB |
 | `fileBytes`: the largest file read into memory whole (CityGML, CityJSON, zips, DXF, GeoJSON not read in place, and the like; KML, KMZ, LandXML, RSS, Atom and GeoRSS stay at 256 MiB, as does every file on a phone; see [Data formats](data-formats.md)) | 256 MiB | 8 bytes for each byte of the file (about 512 MiB for every 16 GiB) | 4 GiB |
 
-RustGIS keeps as many Undo and Redo steps as fit within `undoBytes`. When history exceeds
-the budget, RustGIS drops the oldest Undo steps first, then the farthest Redo steps. It keeps
-the newest Undo step even if that step alone exceeds the limit. A message appears the first
+RustGIS keeps up to 200 Undo and Redo steps combined, within the `undoBytes` memory budget.
+To stay within these limits, RustGIS drops the oldest Undo steps first, then the farthest Redo steps.
+It keeps the newest Undo step even if that step alone exceeds the memory budget. A message appears the first
 time steps are dropped to stay within the budget in each project. Edits can still create a
 temporary full copy of a layer.
 

@@ -15,6 +15,18 @@ type Key = Weak<Vec<Feature>>;
 // Every snapshot occupies a slot in a history stack, even if all its data is shared.
 const STEP_BYTES: usize = size_of::<Step>();
 
+/// Each snapshot copies project metadata whose heap storage the budget does not count.
+/// Bound those copies until steps share that data.
+const MAX_HISTORY_STEPS: usize = 200;
+
+fn step_bytes(step: &Step) -> usize {
+    STEP_BYTES.saturating_add(key_buffer_bytes(&step.8))
+}
+
+fn key_buffer_bytes(keys: &Allocations) -> usize {
+    block(keys.capacity().saturating_mul(size_of::<Key>()))
+}
+
 /// The allocation identities in a snapshot. The project keeps the corresponding rows alive.
 pub(crate) type Allocations = Vec<Key>;
 
@@ -111,7 +123,7 @@ impl Budget {
         let mut account = |step: &Step| {
             let rows = self.private_bytes(&step.8, &mut seen) as u64;
             used = used
-                .saturating_add(STEP_BYTES as u64)
+                .saturating_add(step_bytes(step) as u64)
                 .saturating_add(rows)
                 .saturating_add(raster_bytes(std::iter::once(&step.0), &mut rasters_seen));
             used <= self.limit as u64
@@ -122,9 +134,10 @@ impl Budget {
         if let Some(newest) = undo.last() {
             account(newest);
         }
-        let redo_keep = redo.iter().rev().take_while(|step| account(step)).count();
+        let remaining = MAX_HISTORY_STEPS - undo_protected;
+        let redo_keep = redo.iter().rev().take(remaining).take_while(|step| account(step)).count();
         let undo_keep = if redo_keep == redo.len() {
-            undo_protected + undo.iter().rev().skip(undo_protected).take_while(|step| account(step)).count()
+            undo_protected + undo.iter().rev().skip(undo_protected).take(remaining - redo_keep).take_while(|step| account(step)).count()
         } else {
             undo_protected
         };
@@ -134,22 +147,21 @@ impl Budget {
         undo.drain(..undo_drop);
         redo.drain(..redo_drop);
         self.estimates.retain(|id, (key, _)| seen.contains(id) && key.strong_count() > 0);
-        if undo_drop + redo_drop == 0 || std::mem::replace(&mut self.said, true) {
+        if undo_drop + redo_drop == 0 || used <= self.limit as u64 || std::mem::replace(&mut self.said, true) {
             return None;
         }
         let template = "Undo history is limited by memory: older steps are dropped as you edit, keeping Undo and Redo to about {limit}. The newest step is always kept.";
         Some(NoticeText::format(template, [("limit", size_said(self.limit as u64).into())]))
     }
 
-    /// What the session holds (#2431 fix 3): the rows of the open project and those only Undo and
-    /// Redo or queued readers keep, each allocation counted once however many snapshots share it,
-    /// and the pixels and embedded files of their rasters likewise. Rows are estimated as for the budget, from a
-    /// cache, so this visits allocations, not rows.
+    /// What the session holds (#2431 fix 3): history records and their allocation keys, plus
+    /// the rows and rasters of the open project and history, and the rows queued readers keep.
+    /// Count shared allocations once. Cached row estimates avoid walking the rows.
     pub(crate) fn held(&mut self, live: &Project, undo: &[Step], redo: &[Step]) -> u64 {
         let mut seen = HashSet::new();
         let mut bytes = self.private_bytes(&allocations(live), &mut seen);
         for step in undo.iter().chain(redo) {
-            bytes = bytes.saturating_add(self.private_bytes(&step.8, &mut seen));
+            bytes = bytes.saturating_add(step_bytes(step)).saturating_add(self.private_bytes(&step.8, &mut seen));
         }
         bytes = bytes.saturating_add(self.private_bytes(&self.readers.allocations(), &mut seen));
         let projects = std::iter::once(live).chain(undo.iter().chain(redo).map(|step| &step.0));
@@ -409,7 +421,7 @@ fn block(bytes: usize) -> usize {
 
 #[cfg(test)]
 mod tests {
-    use super::STEP_BYTES;
+    use super::{STEP_BYTES, allocations, key_buffer_bytes};
     use crate::Session;
     use rustgis_data::{Dataset, Field, FieldType, GeometryType, Value};
     use serde_json::json;
@@ -419,7 +431,7 @@ mod tests {
         let mut data = Dataset::new("rows", GeometryType::Point, vec![Field::new("text", FieldType::Text)]);
         data.push(Some(rustgis_data::Geometry::Point(rustgis_geom::Coord::new(0.0, 0.0))), vec![Value::Text("a".repeat(text_len))]);
         session.map_mut().add_layer(rustgis_map::Layer::new(0, data));
-        session.undo_memory.limit = (2 << 10) + 2 * STEP_BYTES;
+        session.undo_memory.limit = (2 << 10) + 2 * (STEP_BYTES + key_buffer_bytes(&allocations(&session.project)));
         // What the computer has free is left out unless a test sets it, so tests don't depend on
         // what else runs.
         session.undo_memory.free = || None;
@@ -447,12 +459,57 @@ mod tests {
         }
         assert_eq!(value(&session), &Value::Text("a".into()));
         assert!(!session.can_undo());
+        for _ in 0..45 {
+            session.run("edit.redo", &json!({})).unwrap();
+        }
+        assert_eq!(value(&session), &Value::Text("44".into()));
+        assert!(!session.can_redo());
+    }
+
+    #[test]
+    fn history_keeps_only_the_latest_two_hundred_small_edits() {
+        let mut session = session(1);
+        session.undo_memory.limit = 256 << 20;
+        for n in 0..200 {
+            edit(&mut session, &n.to_string());
+        }
+        assert_eq!(session.undo_depth(), 200);
+        let mark = session.notice_mark();
+        edit(&mut session, "200");
+        assert_eq!(session.undo_depth(), 200);
+        assert!(session.notices_since(mark).is_empty());
+        for _ in 0..200 {
+            session.run("edit.undo", &json!({})).unwrap();
+        }
+        assert_eq!(value(&session), &Value::Text("0".into()));
+        assert!(!session.can_undo());
+        assert_eq!(session.redo.len(), 200);
+    }
+
+    #[test]
+    fn held_and_trim_agree_on_the_cost_of_history_with_shared_rows() {
+        let mut session = session(1);
+        for visible in [false, true] {
+            session.run("layer.visibility", &json!({"layer": "rows", "visible": visible})).unwrap();
+        }
+        session.run("edit.undo", &json!({})).unwrap();
+        let open = session.undo_memory.held(&session.project, &[], &[]);
+        let total = session.undo_memory.held(&session.project, &session.undo, &session.redo);
+        let history = usize::try_from(total - open).unwrap();
+        assert!(history > 2 * STEP_BYTES, "both records and their key buffers are held");
+        session.undo_memory.limit = history;
+        session.trim_undo_memory();
+        assert_eq!((session.undo_depth(), session.can_redo()), (1, true));
+        session.undo_memory.limit -= 1;
+        session.trim_undo_memory();
+        assert_eq!((session.undo_depth(), session.can_redo()), (1, false));
+        assert!(session.notices.last().unwrap().text.contains("older steps are dropped"));
     }
 
     #[test]
     fn steps_with_shared_rows_still_count_against_the_budget() {
         let mut session = session(1);
-        session.undo_memory.limit = 2 * STEP_BYTES;
+        session.undo_memory.limit = 2 * (STEP_BYTES + key_buffer_bytes(&allocations(&session.project)));
         let mark = session.notice_mark();
         for visible in [false, true, false, true, false] {
             session.run("layer.visibility", &json!({"layer": "rows", "visible": visible})).unwrap();
@@ -466,12 +523,13 @@ mod tests {
     #[test]
     fn shared_snapshots_are_counted_once_and_dropping_is_said_once() {
         let mut session = session(1024);
-        session.undo_memory.limit = (2 << 10) + 3 * STEP_BYTES;
+        let overhead = STEP_BYTES + key_buffer_bytes(&allocations(&session.project));
+        session.undo_memory.limit = (2 << 10) + 3 * overhead;
         let mark = session.notice_mark();
         for visible in [false, true] {
             session.run("layer.visibility", &json!({"layer": "rows", "visible": visible})).unwrap();
         }
-        let b = "b".repeat(1024 + 2 * STEP_BYTES);
+        let b = "b".repeat(1024 + 2 * overhead);
         let c = "c".repeat(b.len());
         edit(&mut session, &b);
         assert_eq!(session.undo_depth(), 3);
@@ -848,12 +906,13 @@ mod tests {
         let tiny = session.project.tables.iter().find(|t| t.dataset.name == "tiny").unwrap().dataset.features.clone();
         let small = session.undo_memory.rows_bytes(&tiny);
         drop(tiny);
-        let rows = session.undo_memory.rows_bytes(&session.project.tables[0].dataset.features.clone());
+        // The first edit can keep the two newest steps. The second can fit if it sets
+        // those aside too, while the first edit's reservation still holds the older steps.
         let open = session.undo_memory.held(&session.project, &[], &[]);
-        // Room for the open rows, one step of `calc`'s rows (a step takes a little more than the
-        // rows) and two small copies: the first edit sets aside the oldest step with rows; the
-        // second, with the first's copy and steps still counted, would need the next one.
-        session.undo_memory.memory = Some(((open + rows + 2 * small + 1024) * 4).div_ceil(3) + 4);
+        let full = session.undo_memory.held(&session.project, &session.undo, &[]);
+        let recent = session.undo_memory.held(&session.project, &session.undo[2..], &[]);
+        let usable = recent.max(open + (full - recent)) + 2 * small;
+        session.undo_memory.memory = Some((usable * 4).div_ceil(3) + 4);
         let first = read_ahead(&mut session, "edit.setValue", &p).ok().unwrap().refresh_table_input(&mut session).ok().unwrap();
         let (depth, in_flight) = (session.undo_depth(), session.undo_memory.in_flight.load(std::sync::atomic::Ordering::Relaxed));
         assert_eq!(depth, 2, "calc's addition and first edit are aside");
