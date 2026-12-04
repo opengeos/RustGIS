@@ -201,7 +201,7 @@ pub fn plan(head: &[u8], len: u64, bbox: [f64; 4]) -> Result<Plan> {
 /// The bits set among a bitmap's first `points`.
 fn ones(m: &[u8], points: usize) -> usize {
     let whole: usize = m.get(..points / 8).unwrap_or(m).iter().map(|b| b.count_ones() as usize).sum();
-    let part = m.get(points / 8).filter(|_| points % 8 != 0).map_or(0, |b| (b >> (8 - points % 8)).count_ones() as usize);
+    let part = m.get(points / 8).filter(|_| !points.is_multiple_of(8)).map_or(0, |b| (b >> (8 - points % 8)).count_ones() as usize);
     whole + part
 }
 
@@ -209,7 +209,7 @@ fn ones(m: &[u8], points: usize) -> usize {
 fn bits_from(m: &[u8], from: usize, n: usize) -> Result<Vec<u8>> {
     let mut out = Vec::new();
     out.try_reserve_exact(n.div_ceil(8)).map_err(|_| bad("the box's rows are more than memory allows: give a smaller box"))?;
-    if from % 8 == 0 {
+    if from.is_multiple_of(8) {
         out.extend_from_slice(m.get(from / 8..).unwrap_or_default().get(..n.div_ceil(8)).unwrap_or_default());
     } else {
         let bit = |k: usize| m.get(k / 8).is_some_and(|b| b & (0x80 >> (k % 8)) != 0);
