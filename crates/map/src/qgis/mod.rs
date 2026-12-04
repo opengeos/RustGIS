@@ -596,11 +596,12 @@ impl Style {
     /// (feet times 0.3048); a layer in degrees, whose height QGIS reads as degrees, or one whose
     /// field is missing (QGIS's height is then empty), lies flat. Noted either way; the notes on
     /// how it is raised are the caller's to take back ([`Style::forget_extrusion_notes`]) where
-    /// the layer isn't raised in the end, once whatever left it flat.
+    /// the layer isn't raised in the end, once whatever left it flat. The heights are counted in
+    /// one pass over the rows, a comparison each, with no Cancel check.
     pub fn check_extrusion(&self, layer: &mut crate::Layer, name: &str, report: &mut Report) {
         let Some(Some(x)) = &self.extrusion else { return };
         // The system its rows are held in: a layer read in place holds its source's (the file's
-        // own, longitude/latitude for a database's), which its rows take only at its first view.
+        // own, or a database table's own), which its rows take only at its first view.
         let crs = match &layer.source {
             // Not open yet: its units unknown, said where it is raised.
             Some(src) if !src.is_open() => None,

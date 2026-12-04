@@ -36,6 +36,8 @@ fn read_depth(r: Node, layer: &str, style: &mut Style, report: &mut Report, dept
     if r.attribute("symbollevels") == Some("1") {
         style.stroke_levels = Some(true);
     }
+    // (A 2.5D renderer's order-by is QGIS's farthest-first: RustGIS paints its extrusions by
+    // their depth itself, in the oblique and the tilted view alike, so nothing is lost.)
     if r.attribute("enableorderby") == Some("1") && r.attribute("type") != Some("25dRenderer") {
         report.approximated(layer, "features drawn in the order QGIS's order-by sets, drawn in the data's order");
     }
@@ -272,9 +274,9 @@ fn split_outside_quotes(expr: &str, c: char) -> Option<(&str, &str)> {
     Some((&expr[..i], &expr[i + c.len_utf8()..]))
 }
 
-/// A layer's variables (QGIS's layer scope, as its renderer widget sets the 2.5D ones), by name,
-/// from the `<customproperties>` beside renderer `r`: QGIS 3.26 and later write them as
-/// `<Option>` string lists, earlier ones as `<property>` values.
+/// A layer's 2.5D variables (`qgis_25d_…`, in QGIS's layer scope, as its renderer widget sets
+/// them), by name, from the `<customproperties>` beside renderer `r`: QGIS 3.26 and later write
+/// them as `<Option>` string lists, earlier ones as `<property>` values.
 fn layer_variables(r: Node) -> Vec<(String, String)> {
     // The layer's own properties: beside the renderer, or beside the renderer it sits inside, up
     // to the layer (or the style's root), never another element's.
@@ -303,7 +305,8 @@ fn layer_variables(r: Node) -> Vec<(String, String)> {
         }
         Vec::new()
     };
-    list("variableNames").into_iter().zip(list("variableValues")).take(256).collect()
+    // Only the 2.5D renderer's own: none of them is left out, however many others the layer has.
+    list("variableNames").into_iter().zip(list("variableValues")).filter(|(n, _)| n.starts_with("qgis_25d_")).collect()
 }
 
 /// [`field_name`], an expression noted as skipped: Graduated Colors classes only by a field.

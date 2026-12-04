@@ -4144,6 +4144,21 @@ fn a_two_and_a_half_d_renderer_is_an_extrusion() {
     let s = read_style(&merged, "polygons", &mut report).unwrap();
     assert_eq!(s.extrusion.flatten().map(|x| x.height), Some(25.0), "{:?}", report.notes);
 
+    // Behind many other variables, the height is still read.
+    let qml = std::fs::read_to_string(dir.join("renderer-25dRenderer-height-number.qml")).unwrap();
+    let names: String = (0..300).map(|i| format!("<value>v{i}</value>")).collect();
+    let values: String = (0..300).map(|_| "<value>x</value>".to_string()).collect();
+    let start = qml.find("<customproperties>").unwrap();
+    let end = qml.find("</customproperties>").unwrap() + "</customproperties>".len();
+    let many = format!(
+        "{}<customproperties><property key=\"variableNames\">{names}<value>qgis_25d_height</value></property><property key=\"variableValues\">{values}<value>40</value></property></customproperties>{}",
+        &qml[..start],
+        &qml[end..]
+    );
+    let mut report = Report::default();
+    let s = read_style(&many, "polygons", &mut report).unwrap();
+    assert_eq!(s.extrusion.flatten().map(|x| x.height), Some(40.0), "{:?}", report.notes);
+
     // The height's forms.
     use super::renderer::extrusion_height as h;
     assert_eq!(h("12.5"), Some((None, 12.5, 1.0)));
