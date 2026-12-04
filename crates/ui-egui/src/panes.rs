@@ -5009,7 +5009,7 @@ fn symbology(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
             // expression keeps it too once past the default.
             let chosen_key = egui::Id::unique(("max_classes", l.instance_id()));
             let chosen: Option<(usize, u64)> = ui.data(|d| d.get_temp(chosen_key));
-            let now = classes_fingerprint(&l.renderer);
+            let now = classes_fingerprint_cached(ui, app.session.revision, &l);
             let most =
                 chosen.filter(|(n, made)| *made == now && *n >= classes.len()).map_or_else(|| max_classes_shown(classes.len()), |(n, _)| n);
             let keep = (most > MAX_UNIQUE).then_some(most);
@@ -5560,7 +5560,8 @@ const MAX_CLASSES_CHOICES: [usize; 5] = [MAX_UNIQUE, 128, 256, 512, MAX_UNIQUE_C
 
 /// What a Unique Values renderer classes by and the values of its classes, as one number: the
 /// classes a number of them was chosen for are these classes while it is the same. (Only within
-/// the run: the pane keeps it, never a file.)
+/// the run: the pane keeps it, never a file.) Bounded by its classes, at most a thousand short
+/// values.
 fn classes_fingerprint(r: &Renderer) -> u64 {
     use std::hash::{Hash, Hasher};
     let mut h = std::collections::hash_map::DefaultHasher::new();
@@ -5572,6 +5573,21 @@ fn classes_fingerprint(r: &Renderer) -> u64 {
         }
     }
     h.finish()
+}
+
+/// [`classes_fingerprint`] of `l`'s renderer, worked out again only when the session changed
+/// (`revision`, bumped by every command, Undo and Redo among them), not on every frame. Kept by
+/// the live layer, as the choice is.
+fn classes_fingerprint_cached(ui: &Ui, revision: u64, l: &Layer) -> u64 {
+    let key = egui::Id::unique(("classes_fingerprint", l.instance_id()));
+    match ui.data(|d| d.get_temp::<(u64, u64)>(key)) {
+        Some((at, fingerprint)) if at == revision => fingerprint,
+        _ => {
+            let fingerprint = classes_fingerprint(&l.renderer);
+            ui.data_mut(|d| d.insert_temp(key, (revision, fingerprint)));
+            fingerprint
+        }
+    }
 }
 
 /// The choice a Unique Values layer of `classes` classes shows: the smallest that keeps them all
@@ -10629,6 +10645,32 @@ pub(crate) mod tests {
         let said: Vec<String> = h.state().session.notices_since(mark).iter().map(|n| n.text.clone()).collect();
         assert!(said.iter().any(|t| t.contains("past the first 64 values of code")), "{said:?}");
         assert_eq!(choice(&h).as_deref(), Some("64"));
+    }
+
+    /// The classes' fingerprint is worked out again only when the session's revision moves on,
+    /// not on every frame (#3586 review).
+    #[test]
+    fn the_classes_fingerprint_is_worked_out_once_a_revision() {
+        let mut app = RustGisApp::with_sample();
+        app.run("layer.symbology", json!({"layer": "Countries", "type": "unique", "field": "name"})).unwrap();
+        let layer = app.session.map().layer_by_name("Countries").unwrap().clone();
+        let mut other = layer.clone();
+        if let Renderer::Unique { classes, .. } = &mut other.renderer {
+            classes.truncate(3);
+        }
+        assert_ne!(classes_fingerprint(&layer.renderer), classes_fingerprint(&other.renderer));
+        let mut seen = Vec::new();
+        egui::__run_test_ui(|ui| {
+            seen.push(classes_fingerprint_cached(ui, 7, &layer));
+            // Other classes at the same revision: the one worked out before.
+            seen.push(classes_fingerprint_cached(ui, 7, &other));
+            // A new revision: worked out again.
+            seen.push(classes_fingerprint_cached(ui, 8, &other));
+        });
+        assert_eq!(
+            seen,
+            [classes_fingerprint(&layer.renderer), classes_fingerprint(&layer.renderer), classes_fingerprint(&other.renderer)]
+        );
     }
 
     /// The choice shown is the smallest that keeps a layer's classes.
