@@ -139,3 +139,19 @@ fn a_saved_division_out_of_range_is_repaired_and_counted() {
         assert_eq!(*division_value, read, "{saved}");
     }
 }
+
+/// Clearing a division is a change: a locked bar refuses it until unlocked, and a profile is
+/// refused the key even null.
+#[test]
+fn clearing_a_division_is_a_change_a_locked_bar_refuses() {
+    let (mut s, id) = barred(50.0, json!({"divisionValue": 250}));
+    s.run("layout.update", &json!({"element": id, "locked": true})).unwrap();
+    assert!(s.run("layout.update", &json!({"element": id, "divisionValue": null})).is_err());
+    let ElementKind::ScaleBar { division_value, .. } = &bar(&s, id).kind else { panic!("a scale bar") };
+    assert_eq!(*division_value, Some(250.0), "kept while locked");
+    s.run("layout.update", &json!({"element": id, "divisionValue": null, "locked": false})).unwrap();
+    let ElementKind::ScaleBar { division_value, .. } = &bar(&s, id).kind else { panic!("a scale bar") };
+    assert_eq!(*division_value, None);
+    let e = s.run("layout.addElement", &json!({"kind": "profile", "divisionValue": null})).unwrap_err();
+    assert!(e.contains("divisionValue"), "{e}");
+}

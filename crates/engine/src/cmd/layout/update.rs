@@ -203,6 +203,10 @@ pub(in crate::cmd::layout) fn update(s: &mut Session, p: &Value) -> CmdResult {
     if let Ok(li) = index(s, p)
         && is_profile(s, li, id)
     {
+        // A scale bar's division (#3741), even null, is no profile's: refused, not ignored.
+        if p.get("divisionValue").is_some() {
+            return Err(ONLY_SCALE_BAR_DETAILS.into());
+        }
         return update_profile(s, p, li, id);
     }
     // The first frame's map as it is, to say what the texts lose only when it changes (#2853).

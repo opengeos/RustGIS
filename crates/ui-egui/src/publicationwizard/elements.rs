@@ -235,7 +235,8 @@ impl Draft {
             self.legend_look(s).1.is_some(),
             !self.legend_exclude(s).is_empty(),
             !e.veil && self.usable(Control::Veil, s),
-            e.comma,
+            // Against the sheet language's own (#3740), as what is sent is.
+            e.comma != super::sheet_language().comma,
         ]
         .into_iter()
         .filter(|&changed| changed)
