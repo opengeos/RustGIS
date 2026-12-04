@@ -859,7 +859,8 @@ impl MapView {
     }
 
     /// Takes the last vertex off an unfinished line or polygon sketch (Backspace, or Undo while
-    /// drawing). `false` when there is none to take: no sketch, or a finished measurement.
+    /// drawing). An edge followed with Trace comes off a point at a time. `false` when there is
+    /// none to take: no sketch, or a finished measurement.
     pub fn remove_last_sketch_vertex(&mut self) -> bool {
         if self.sketch_done || self.sketch.pop().is_none() {
             return false;
@@ -872,9 +873,10 @@ impl MapView {
         true
     }
 
-    /// Whether a line or polygon is being drawn: vertices placed and not yet finished.
+    /// Whether a line or polygon is being drawn: vertices placed and not yet finished. A shape
+    /// being dragged out (a rectangle, circle, freehand line) is not: its points follow the pointer.
     pub fn sketching(&self) -> bool {
-        !self.sketch.is_empty() && !self.sketch_done
+        !self.sketch.is_empty() && !self.sketch_done && !matches!(self.drag, Some((_, DragKind::Sketch)))
     }
 
     pub fn sketch_len(&self) -> usize {
