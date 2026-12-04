@@ -7822,7 +7822,7 @@ fn render_frame(
                             // went then, and nowhere else.
                             // (A lock names them by number: they stay for it where the text it has
                             // since can't be stacked, showing that.)
-                            let stacks = two_box
+                            let stacked_size = two_box
                                 .or_else(|| (may_stack && lock.is_some()).then_some((bw, bh)))
                                 .filter(|_| !squared && glyphs.is_empty() && curves.is_none());
                             let own_angle = angle;
@@ -7838,7 +7838,7 @@ fn render_frame(
                                 } else {
                                     line_alternatives.clone()
                                 };
-                                if let Some(size) = stacks {
+                                if let Some(size) = stacked_size {
                                     let there = |p| LabelPlace {
                                         stacked: two.is_some(),
                                         ..LabelPlace::from(place_as((x as f32, y as f32), p, size))
@@ -7868,8 +7868,9 @@ fn render_frame(
                             };
                             // (The text copied for each repeat but the last, which takes it.)
                             let text = if n == last { std::mem::take(&mut text) } else { text.clone() };
-                            // Locked on two lines, that is its text; else kept beside it, for the
-                            // places that show it.
+                            // Locked on two lines, that is its text (a lock leaves no duplicates
+                            // out, which would compare it); else kept beside it, for the places that
+                            // show it.
                             let (text, stacked) = match &two {
                                 Some(two) if won_stacked => (two.clone(), None),
                                 two => (text, two.clone().filter(|_| alternatives.iter().any(|a| a.stacked))),
