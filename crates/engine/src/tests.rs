@@ -69220,8 +69220,12 @@ fn a_qgis_two_and_a_half_d_style_raises_a_projected_layer() {
             r#"<maplayer type="vector" geometry="Polygon"><id>{id}</id><datasource>./{file}</datasource><layername>{id}</layername><provider>ogr</provider>{renderer}{custom}</maplayer>"#
         )
     };
+    // Tiles beside the raised layer take none either.
+    let tiles = format!(
+        r#"<maplayer type="vector"><id>tiles</id><datasource>type=xyz&amp;url=https://tiles.example/%7Bz%7D/%7Bx%7D/%7By%7D.pbf</datasource><layername>tiles</layername><provider>xyzvectortiles</provider>{renderer}{custom}</maplayer>"#
+    );
     let qgs = format!(
-        "<qgis version=\"4.4.0\"><projectlayers>{}{}</projectlayers></qgis>",
+        "<qgis version=\"4.4.0\"><projectlayers>{tiles}{}{}{tiles}</projectlayers></qgis>",
         layer("houses", "houses.geojson"),
         layer("dem", "dem.tif")
     );
@@ -69233,5 +69237,5 @@ fn a_qgis_two_and_a_half_d_style_raises_a_projected_layer() {
     let said = |layer: &str| {
         r["notes"].as_array().unwrap().iter().any(|n| n["layer"] == layer && n["text"].as_str().unwrap().contains("drawn as an extrusion"))
     };
-    assert!(said("houses") && !said("dem"), "{r}");
+    assert!(said("houses") && !said("dem") && !said("tiles"), "{r}");
 }

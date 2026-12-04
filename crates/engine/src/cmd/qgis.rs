@@ -503,10 +503,12 @@ fn add_layer(
     connections: &mut usize,
     report: &mut Report,
 ) -> Result<Option<String>, String> {
+    let before = s.active_layer;
     let added = add_styled_layer(s, layer, has_dir, view, tile, connections, report);
     // A 2.5D renderer's notes on how the layer is raised stand only for a layer that was raised
-    // (not a raster, tiles, a layer left out or one lying flat).
-    if !(matches!(added, Ok(Some(_))) && raised(s, s.active_layer)) {
+    // (not a raster, tiles, a layer left out or one lying flat). Tiles leave the active layer as
+    // it was, perhaps a layer raised before: only one this added counts.
+    if !(matches!(added, Ok(Some(_))) && s.active_layer != before && raised(s, s.active_layer)) {
         layer.style.forget_extrusion_notes(&layer.name, report);
     }
     added
