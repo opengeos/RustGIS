@@ -3708,6 +3708,18 @@ fn a_web_style_draws_thin_lines_as_the_map_does() {
         l.renderer = rustgis_map::Renderer::Single(sym);
         assert_eq!(width_in_style(&l), json!(drawn), "a line {width} points wide");
     }
+    // Classes keep their own widths, each floored as the map draws it, not the first one's for all.
+    let mut s = s;
+    s.run("layer.symbology", &json!({"layer": "Rivers", "type": "unique", "field": "name"})).unwrap();
+    let mut l = s.map().layer_by_name("Rivers").unwrap().clone();
+    let rustgis_map::Renderer::Unique { classes, other, .. } = &mut l.renderer else { panic!("unique") };
+    assert!(classes.len() > 1, "rivers of several names");
+    classes[0].1.stroke_width = 1.0;
+    classes[1].1.stroke_width = 0.2;
+    other.stroke_width = 0.3;
+    let w = width_in_style(&l);
+    assert_eq!(w[0], json!("match"), "{w}");
+    assert_eq!((w[3].clone(), w[5].clone(), w.as_array().unwrap().last().cloned()), (json!(1.0), json!(0.5), Some(json!(0.5))), "{w}");
 }
 
 #[test]
@@ -3830,7 +3842,22 @@ fn a_line_layer_is_widened_by_a_field() {
     };
     assert_eq!(
         line["paint"]["line-width"],
-        json!(["let", "n", n, ["case", ["==", ["var", "n"], none], own, ["interpolate", ["linear"], ["var", "n"], 1.0, 0.5, 5.0, 6.0]]]),
+        json!([
+            "let",
+            "n",
+            n,
+            [
+                "case",
+                ["==", ["var", "n"], none],
+                own,
+                [
+                    "let",
+                    "w",
+                    ["interpolate", ["linear"], ["var", "n"], 1.0, 0.5, 5.0, 6.0],
+                    ["case", ["<=", ["var", "w"], 0.0], 0.0, ["max", 0.5, ["var", "w"]]]
+                ]
+            ]
+        ]),
         "the widths between the values (booleans and numeric text read as the map reads them), as on the map; \
          without a number, its class's width as on the map"
     );
@@ -3856,7 +3883,7 @@ fn a_line_layer_is_widened_by_a_field() {
     );
     let style: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
     let line = style["layers"].as_array().unwrap().iter().find(|l| l["type"] == "line").unwrap();
-    assert_eq!(line["paint"]["line-width"], json!(2.0), "no widths the map overrides: the first class's, as without a mapping");
+    assert_eq!(line["paint"]["line-width"], own, "no widths the map overrides: each class's, as without a mapping");
     s.run("layer.symbolBy", &json!({"layer": "Rivers", "strokeWidth": null})).unwrap();
     // A saved project requires a reader that keeps line widths, besides sizes.
     let (text, _) = s.project.saved_text(None).unwrap();
