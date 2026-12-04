@@ -74,7 +74,7 @@ fn padded_size(w: usize, h: usize, limit: usize) -> Option<(usize, usize)> {
 /// each column is transformed, filtered and transformed back; then each row of the model is
 /// transformed back. Beyond the model and the output, it holds two padded grids of complex
 /// 32-bit numbers (8 bytes a padded cell each, 16 for both), the first only until the columns
-/// are taken from it; [`padded_cells_within`] plans for both.
+/// are taken from it; the limit (half of [`Passes::planned_cells`]) plans for both.
 pub fn texture(r: &Raster, b: usize, alpha: f64, nodata: f32, passes: &impl Passes) -> Result<Vec<f32>, String> {
     if !(alpha.is_finite() && alpha > 0.0) {
         return Err("alpha must be a number more than 0".into());
@@ -109,8 +109,8 @@ pub fn texture(r: &Raster, b: usize, alpha: f64, nodata: f32, passes: &impl Pass
     let (col_fwd, col_inv) = (planner.plan_fft_forward(ph), planner.plan_fft_inverse(ph));
     let scratch_len = [&row_fwd, &row_inv, &col_fwd, &col_inv].iter().map(|f| f.get_inplace_scratch_len()).max().unwrap_or(0);
     let scratch_bytes = (scratch_len + pw.max(ph)) * std::mem::size_of::<Complex<f32>>();
-    // A padded cell takes a few dozen operations in each pass, some units of the geoprocessing
-    // tools' MIN_ROW_WORK.
+    // A padded cell takes a few dozen operations in each pass: `work` is in the units a caller's
+    // `Passes::each` weighs (the geoprocessing tools' `MIN_ROW_WORK`, in rustgis-analysis).
     let work = pw.saturating_mul(ph).saturating_mul(4);
     let zero = Complex::new(0.0f32, 0.0);
     let scratch = || vec![zero; scratch_len];
@@ -222,7 +222,8 @@ mod tests {
     use super::*;
     use crate::raster::{ColorHint, Crs, GeoTransform};
 
-    /// The geoprocessing tool's no-data value.
+    /// The no-data value these tests pass: any value a caller gives. The tool passes its own,
+    /// `rustgis_analysis::rasterops::NODATA`, which this crate doesn't keep a copy of.
     const NODATA: f32 = -3.4e38;
 
     /// Each block in turn on this thread, under a plan of 64 million cells.
