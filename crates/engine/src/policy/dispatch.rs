@@ -180,7 +180,9 @@ impl Session {
         let mut params = params.as_object().cloned().ok_or("read parameters must be an object")?;
         // Scoped image reads and previews retain the raw invocation that was approved. Their admitted owner
         // pins the resolved target; landing rechecks that these selectors still name it.
-        if matches!(
+        let keeps_approved_selector =
+            matches!(command, "edit.previewShapeConversion" | "raster.imageGrid" | "raster.spectral") && !self.policy_user();
+        let pins_layer = matches!(
             command,
             "layer.loadAll"
                 | "layer.reloadData"
@@ -194,9 +196,9 @@ impl Session {
                 | "edit.previewShapeConversion"
                 | "layer.sizeBy"
                 | "style.importQgis"
-        ) && (!matches!(command, "edit.previewShapeConversion" | "raster.imageGrid" | "raster.spectral") || self.policy_user())
-            || (command == "edit.convertField" && params.get("table").is_none_or(Value::is_null))
-        {
+        ) && !keeps_approved_selector;
+        let converts_layer_field = command == "edit.convertField" && params.get("table").is_none_or(Value::is_null);
+        if pins_layer || converts_layer_field {
             let id = self.layer_id(&Value::Object(params.clone()))?;
             params.insert("layer".into(), json!(id));
         }

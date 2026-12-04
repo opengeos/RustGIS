@@ -63,6 +63,7 @@ struct Pending {
     map: u64,
     layer: String,
     layer_id: u32,
+    chart_last: u32,
     at: Option<rustgis_engine::geom::Coord>,
     params: Value,
     ahead: Option<rustgis_engine::cmd::reads::ReadAhead>,
@@ -330,6 +331,7 @@ fn begin(app: &mut RustGisApp, mut params: Value, at: Option<rustgis_engine::geo
         app.run("ui.pane.workflows", json!({"section": SECTION}))?;
         app.workflow.layer = layer.clone();
     }
+    let chart_last = app.workflow.spectral.last;
     app.workflow.spectral.pending.push_back(Pending {
         slot: crate::Slot::default(),
         control: rustgis_engine::analysis::control::Control::new(),
@@ -337,6 +339,7 @@ fn begin(app: &mut RustGisApp, mut params: Value, at: Option<rustgis_engine::geo
         map: app.session.map().instance_id(),
         layer,
         layer_id,
+        chart_last,
         at,
         params,
         ahead: Some(ahead),
@@ -361,9 +364,14 @@ fn launch(app: &mut RustGisApp) {
         });
     }
     #[cfg(target_arch = "wasm32")]
-    ahead.run_async(Box::new(move |answer| {
-        *out.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(answer);
-    }));
+    {
+        let control = pending.control.clone();
+        rustgis_engine::render::rustgis_tiles::cache::with_still(std::sync::Arc::new(move || !control.is_cancelled()), || {
+            ahead.run_async(Box::new(move |answer| {
+                *out.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(answer);
+            }));
+        });
+    }
 }
 
 /// Completion is consumed even when the pane is hidden; landing validates its admitted source.
@@ -382,11 +390,20 @@ pub(crate) fn follow(app: &mut RustGisApp, ctx: &egui::Context) {
     follow_rename(app);
     // The admitted layer owns this answer, independently of the pane's current selection.
     // read_land also checks its captured pixels and source before any values are charted.
+    let selected_source = source_of(app, &app.workflow.layer);
+    let profile = &app.workflow.spectral;
+    // An older answer must not erase a chart the user started on another selected raster.
+    let superseded = profile.last != pending.chart_last
+        && !profile.samples.is_empty()
+        && profile.source.is_some()
+        && profile.source == selected_source
+        && profile.source != Some((pending.map, pending.layer_id));
     let map = app.session.map();
     let layer = map
         .layer(pending.layer_id)
         .filter(|layer| {
-            pending.opened == app.session.opened
+            !superseded
+                && pending.opened == app.session.opened
                 && pending.map == map.instance_id()
                 && map.layer_by_name(&layer.name).is_some_and(|named| named.id == pending.layer_id)
         })
@@ -848,6 +865,52 @@ mod tests {
         }
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn an_old_spectral_answer_keeps_a_newer_rasters_chart() {
+        use base64::Engine;
+        for initial_selection in ["scene", "other"] {
+            let mut app = app_with_scene(true);
+            app.run("layer.addDataBytes", json!({"fileName":"other.tif","data":rgb_tiff_b64(true)})).unwrap();
+            let id = app.session.map().layer_by_name("scene").unwrap().id;
+            let other = app.session.map().layer_by_name("other").unwrap().id;
+            let file = tempfile::Builder::new().suffix(".tif").tempfile().unwrap();
+            std::fs::write(file.path(), base64::engine::general_purpose::STANDARD.decode(rgb_tiff_b64(true)).unwrap()).unwrap();
+            let raster = app.session.map_mut().layer_mut(id).unwrap().raster.as_mut().unwrap();
+            raster.path = Some(file.path().display().to_string());
+            raster.in_place = true;
+            let params = json!({"layer":id,"lon":10.005,"lat":44.995});
+            let control = rustgis_engine::analysis::control::Control::new();
+            let read = rustgis_engine::cmd::reads::read_ahead(&mut app.session, "raster.spectral", &params).unwrap().run(&control).unwrap();
+            let slot = crate::Slot::default();
+            *slot.lock().unwrap() = Some(Ok(read));
+            app.workflow.layer = initial_selection.into();
+            app.workflow.spectral.pending.push_back(Pending {
+                slot,
+                control,
+                opened: app.session.opened,
+                map: app.session.map().instance_id(),
+                layer: "scene".into(),
+                layer_id: id,
+                chart_last: app.workflow.spectral.last,
+                at: Some(rustgis_engine::geom::Coord::new(10.005, 44.995)),
+                params,
+                ahead: None,
+            });
+            app.workflow.layer = "other".into();
+            add_point(&mut app, "other", rustgis_engine::geom::Coord::new(10.015, 44.995));
+            let samples = app.workflow.spectral.samples.clone();
+            assert_eq!(samples.len(), 1);
+            let ctx = egui::Context::default();
+            follow(&mut app, &ctx);
+            let mut output = ctx.run_ui(egui::RawInput::default(), |ui| section(&mut app, ui, &Tokens::get(ui.ctx())));
+            output.textures_delta.clear();
+            assert_eq!(app.workflow.spectral.samples, samples);
+            assert_eq!(app.workflow.spectral.source, Some((app.session.map().instance_id(), other)));
+            assert!(app.workflow.spectral.message.as_ref().is_some_and(|(text, error)| *error && text.contains("discarded")));
+        }
+    }
+
     #[test]
     fn spectral_queue_requests_a_frame_after_landing_or_discarding_an_answer() {
         for discard in [false, true] {
@@ -871,6 +934,7 @@ mod tests {
                     map: app.session.map().instance_id(),
                     layer: "scene".into(),
                     layer_id: id,
+                    chart_last: 0,
                     at: None,
                     params: json!({"layer":id}),
                     ahead: None,
@@ -896,6 +960,7 @@ mod tests {
             map: app.session.map().instance_id(),
             layer: "scene".into(),
             layer_id: id,
+            chart_last: 0,
             at: None,
             params: json!({"layer":id}),
             ahead: None,

@@ -41,8 +41,8 @@ pub(crate) enum PointsAhead {
     Taking(std::collections::VecDeque<PointRead>),
 }
 
-/// Replay can only consume its recorded prefix; a synchronous UI script's suffix uses
-/// the held pixels instead of starting source I/O on the window thread.
+/// Replay consumes only its recorded prefix; a synchronous UI script's suffix uses held pixels.
+/// A direct window-thread call is allowed here but refused by `query` without a prepared answer.
 pub(super) fn synchronous_available(s: &Session) -> bool {
     #[cfg(not(target_arch = "wasm32"))]
     {
@@ -156,6 +156,7 @@ impl Plan {
         self.profiles.push(json!({"lon":at.x,"lat":at.y,"pixel":pixel,"values":values}));
         Ok(())
     }
+    /// Points run serially to keep only one point's tile-decoding scratch outstanding.
     /// Cancel is checked between points and by the shared reader while waiting;
     /// one OS read or tile decode cannot be interrupted until it returns.
     #[cfg(not(target_arch = "wasm32"))]
@@ -183,6 +184,7 @@ impl Plan {
             running: bool,
             waiting: bool,
             error: Option<String>,
+            still: Option<crate::render::rustgis_tiles::cache::Still>,
         }
         // Cached tiles may answer synchronously. Pump them iteratively so 1,000 points
         // cannot build 1,000 nested callback frames on the browser's small stack.
@@ -200,6 +202,9 @@ impl Plan {
                     if state.waiting {
                         state.running = false;
                         return;
+                    }
+                    if let Err(error) = crate::render::rustgis_tiles::cache::check_still(&state.still) {
+                        state.error = Some(error);
                     }
                     let next = state.plan.as_ref().and_then(|p| p.points.get(p.profiles.len()).map(|at| (p.path.clone(), *at)));
                     if state.error.is_some() || next.is_none() {
@@ -237,7 +242,14 @@ impl Plan {
                 );
             }
         }
-        pump(&Arc::new(Mutex::new(Pending { plan: Some(self), done: Some(done), running: false, waiting: false, error: None })));
+        pump(&Arc::new(Mutex::new(Pending {
+            plan: Some(self),
+            done: Some(done),
+            running: false,
+            waiting: false,
+            error: None,
+            still: crate::render::rustgis_tiles::cache::current_still(),
+        })));
     }
     fn finish(mut self) -> Result<Prepared, String> {
         let names: Vec<_> = self.raster.bands.iter().map(|b| &b.name).collect();
@@ -381,6 +393,35 @@ mod tests {
         let answer = crate::cmd::reads::read_land(&mut s, read).unwrap();
         assert_eq!(answer["values"], json!([10601., 10701., 10801.]));
         assert!(s.notices_since(mark).iter().all(|n| n.loss().is_none()));
+    }
+
+    #[test]
+    fn spectral_points_callback_batch_stops_when_cancelled() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let (mut s, id, _file) = crate::cmd::select::point_fixture().unwrap();
+        s.run("raster.spectral", &json!({"layer":id,"lon":10.025,"lat":45.995})).unwrap();
+        let plan = prepare(&s, &json!({"layer":id,"points":vec![json!([10.025,45.995]); MAX_SPECTRAL_POINTS]})).unwrap();
+        let checks = Arc::new(AtomicUsize::new(0));
+        let seen = checks.clone();
+        let control = crate::analysis::control::Control::new();
+        let cancel = control.clone();
+        let still = Arc::new(move || {
+            if seen.fetch_add(1, Ordering::SeqCst) >= 10 {
+                cancel.cancel();
+            }
+            !cancel.is_cancelled()
+        });
+        let (tx, rx) = std::sync::mpsc::channel();
+        crate::render::rustgis_tiles::cache::with_still(still, || {
+            plan.read_async(Box::new(move |answer| {
+                let _ = tx.send(answer.map(|_| ()));
+            }));
+        });
+        // test-wait: the callback signals cancellation; the deadline catches a lost completion.
+        let error = rx.recv_timeout(std::time::Duration::from_secs(30)).unwrap().unwrap_err();
+        assert!(error.contains("cancelled"), "{error}");
+        assert!(control.is_cancelled());
+        assert!(checks.load(Ordering::SeqCst) < MAX_SPECTRAL_POINTS, "the cancelled batch kept reading");
     }
 
     #[test]
