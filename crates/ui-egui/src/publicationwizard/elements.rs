@@ -498,8 +498,8 @@ fn advanced_rows(ui: &mut egui::Ui, s: &Session, d: &mut Draft) {
     ui.add_space(4.0);
     ui.label(tl!("Decimal mark"));
     ui.horizontal_wrapped(|ui| {
-        let point = ui.radio_value(&mut d.elements.comma, false, tl!("Point (1.5)")).changed();
-        let comma = ui.radio_value(&mut d.elements.comma, true, tl!("Comma (1,5)")).changed();
+        let point = ui.radio_value(&mut d.elements.comma, false, tl!("Point (1.5)")).clicked();
+        let comma = ui.radio_value(&mut d.elements.comma, true, tl!("Comma (1,5)")).clicked();
         d.elements.comma_chosen |= point || comma;
     });
 }
@@ -1387,6 +1387,16 @@ mod tests {
         assert_eq!(draft(&h).elements, want);
         click_box(&mut h, "Legend");
         assert!(!draft(&h).elements.legend);
+    }
+
+    /// Clicking the decimal mark already selected is a choice too: a later language keeps it.
+    #[test]
+    fn clicking_the_selected_decimal_mark_keeps_it() {
+        let mut h = step_of(raster);
+        assert!(!draft(&h).elements.comma_chosen);
+        pick(&mut h, "Point (1.5)", 0);
+        let e = &draft(&h).elements;
+        assert!(!e.comma && e.comma_chosen, "{e:?}");
     }
 
     /// What the sheet can't use is off, and says why.

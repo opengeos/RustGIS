@@ -1349,7 +1349,7 @@ fn unknown_basemap(n: &str) -> String {
         Some((last, _)) => (*last).to_string(),
         None => String::new(),
     };
-    format!("unknown basemap '{n}': {list}")
+    format!("unknown basemap '{n}': {list} (\"none\" is blank)")
 }
 
 fn add_bookmark(s: &mut Session, p: &Value) -> CmdResult {

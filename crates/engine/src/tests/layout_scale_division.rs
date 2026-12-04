@@ -184,3 +184,20 @@ fn a_bar_past_its_box_keeps_its_unit_label() {
     let unit = s.notices_since(0).iter().filter(|n| n.text.contains("unit label")).count();
     assert_eq!(unit, 0, "{:?}", s.notices_since(0).iter().map(|n| &n.text).collect::<Vec<_>>());
 }
+
+/// `layout.publication`'s `scaleBar` takes a division length too: its bar keeps it.
+#[test]
+fn a_publication_bar_keeps_the_division_asked_for() {
+    let mut s = world();
+    s.run("layout.publication", &json!({"scaleBar": {"divisionValue": 500}})).unwrap();
+    let l = s.project.layouts.last().unwrap();
+    let values: Vec<Option<f64>> = l
+        .elements
+        .iter()
+        .filter_map(|e| match &e.kind {
+            ElementKind::ScaleBar { division_value, .. } => Some(*division_value),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(values, vec![Some(500.0)]);
+}

@@ -22617,7 +22617,7 @@ fn an_unknown_basemap_names_the_basemaps() {
     for b in rustgis_map::Basemap::ALL {
         assert!(e.contains(b.code()), "{e} misses {}", b.code());
     }
-    assert!(e.ends_with("atlas or blank"), "{e}");
+    assert!(e.ends_with("atlas or blank (\"none\" is blank)"), "{e}");
     s.run("map.basemap", &json!({"name": "paper"})).unwrap();
     s.run("map.basemap", &json!({"name": "None"})).unwrap();
     assert_eq!(s.map().basemap, rustgis_map::Basemap::Blank);
