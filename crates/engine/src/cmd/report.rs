@@ -1584,14 +1584,20 @@ fn say_report_clipped(s: &mut Session, clipped: &ClippedTexts) {
     }
 }
 
-/// Says the elements past the page's edge of each layout the report's pages draw (#3389), as each
-/// layout's export says them, one notice a layout, which it names.
+/// Says the elements past the page's edge on the layouts the report's pages draw (#3389), as a
+/// layout's export says them: one `dropped.off-page` notice however many layouts have one, each
+/// element named with its layout.
 fn say_report_off_page(s: &mut Session, drawn: &std::collections::BTreeSet<usize>) {
+    let mut named = Vec::new();
     for li in drawn {
         let Some(layout) = s.project.layouts.get(*li) else { continue };
-        let off = rustgis_render::layout::elements_off_page(layout);
-        let lead = format!("The report, layout \"{}\": ", crate::project::short_name(&layout.name));
-        super::layout::say_off_page_elements(s, &off, &lead);
+        let name = crate::project::short_name(&layout.name);
+        for o in rustgis_render::layout::elements_off_page(layout) {
+            named.push(format!("\"{}\" ({}) on layout \"{name}\"", o.name, o.id));
+        }
+    }
+    if let Some(note) = rustgis_render::layout::named_off_page_notice(named) {
+        s.notify_loss(rustgis_data::loss::LossCode::DroppedOffPage, format!("The report: {note}").into());
     }
 }
 

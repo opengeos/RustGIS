@@ -62,14 +62,18 @@ fn a_box_given_to_a_profile_sets_its_gap_and_thickness() {
     assert!(notes.iter().any(|n| n.contains("x 5 not used")), "the frame's x kept, said: {notes:?}");
     let mark = s.notice_mark();
     s.run("layout.update", &json!({"element": id, "x": x, "h": 45})).unwrap();
-    // Its box past the A4 page's foot is said (#3389), but nothing of its x.
-    assert!(said(&s, mark).iter().all(|t| t.contains("past the page's")), "its own x is no change: {:?}", said(&s, mark));
+    // Its box, thinner, still past the A4 page's foot is said (#3389), but nothing of its x.
+    let notes = said(&s, mark);
+    assert!(
+        notes.len() == 1 && notes[0].contains(&format!("({id}) runs")) && notes[0].contains("past the page's bottom edge"),
+        "its own x is no change: {notes:?}"
+    );
     let err = s.run("layout.update", &json!({"element": id, "y": "far"})).unwrap_err();
     assert!(err.contains("y is a number of mm"), "{err}");
     let mark = s.notice_mark();
     s.run("layout.update", &json!({"element": frame, "x": 20})).unwrap();
-    // Still past the page's foot where it went along (#3389), and nothing else.
-    assert!(said(&s, mark).iter().all(|t| t.contains("past the page's")), "the frame takes its profile along: {:?}", said(&s, mark));
+    // Taken along, it runs past the page's foot as far as before (#3389), which isn't said again.
+    assert!(said(&s, mark).is_empty(), "the frame takes its profile along: {:?}", said(&s, mark));
     assert_eq!(box_of(&s).map(|b| b.0), Some(20.0));
 }
 
@@ -166,7 +170,9 @@ fn a_profile_is_added_follows_its_frame_and_is_undone() {
     s.run("layout.update", &json!({"element": frame, "pitch": 40})).unwrap();
     let mark = s.notice_mark();
     s.run("layout.addElement", &json!({"kind": "profile"})).unwrap();
-    let notes: Vec<String> = said(&s, mark).into_iter().filter(|t| !t.contains("past the page's")).collect();
+    let notes = said(&s, mark);
+    assert!(notes.iter().filter(|t| t.contains("past the page's")).count() == 1, "{notes:?}");
+    let notes: Vec<String> = notes.into_iter().filter(|t| !t.contains("past the page's")).collect();
     assert!(notes.len() == 1 && notes[0].contains("1 profile(s) not drawn") && notes[0].contains("tilted"), "{notes:?}");
 }
 

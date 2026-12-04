@@ -186,3 +186,64 @@ fn an_arrowheads_width_counts_across_its_line() {
     let o = off((10.0, 79.5, 2.0, 1.0), arrow(LineHead::Both)).unwrap();
     assert!((o.past[3] - 25.4 / 72.0).abs() < 1e-9, "{:?}", o.past);
 }
+
+/// A text turned by `deg` in box `at`, its background `b`.
+fn turned_text(at: (f64, f64, f64, f64), deg: f64, b: Background) -> Option<OffPage> {
+    let (mut l, id) = page(at, ElementKind::text("Title", 12.0, Rgba::rgb(0, 0, 0), false));
+    if let Some(e) = l.element_mut(id) {
+        if let ElementKind::Text { rotation, .. } = &mut e.kind {
+            *rotation = deg;
+        }
+        e.background = Some(b);
+    }
+    l.element(id).and_then(|e| element_off_page(&l, e))
+}
+
+#[test]
+fn a_turned_texts_background_is_measured_turned_and_one_that_draws_nothing_is_not() {
+    let white = Background::filled(Rgba::rgb(255, 255, 255));
+    // 20 wide and 40 tall, 5 mm in from the left edge: turned a quarter, it is 40 wide about its
+    // centre at 15, so it runs 5 mm past.
+    assert_eq!(turned_text((5.0, 20.0, 20.0, 40.0), 0.0, white), None);
+    let o = turned_text((5.0, 20.0, 20.0, 40.0), 90.0, white).unwrap();
+    assert!((o.past[0] - 5.0).abs() < 1e-9 && o.past[1] == 0.0 && o.past[3] == 0.0, "{:?}", o.past);
+    // 10 wide and 40 tall, 5 mm past the right edge; turned a quarter it lies across the page's
+    // edge 20 mm past it.
+    let o = turned_text((95.0, 10.0, 10.0, 40.0), -90.0, white).unwrap();
+    assert!((o.past[2] - 20.0).abs() < 1e-9, "{:?}", o.past);
+    // A round background turned an eighth reaches as far as unturned; a square one further.
+    let round = Background { radius: 10.0, ..white };
+    let o = turned_text((85.0, 10.0, 20.0, 20.0), 45.0, round).unwrap();
+    assert!((o.past[2] - 5.0).abs() < 1e-9, "{:?}", o.past);
+    let o = turned_text((85.0, 10.0, 20.0, 20.0), 45.0, white).unwrap();
+    assert!((o.past[2] - (95.0 + 200f64.sqrt() - 100.0)).abs() < 1e-9, "{:?}", o.past);
+    // Neither fill nor outline shows: nothing is drawn, nothing is said.
+    let clear = Background { fill: Rgba::TRANSPARENT, width: 2.0, outline: Rgba::TRANSPARENT, ..white };
+    assert_eq!(turned_text((95.0, 10.0, 10.0, 40.0), 0.0, clear), None);
+    // An outline alone shows.
+    let ring = Background { fill: Rgba::TRANSPARENT, width: 2.0, outline: Rgba::rgb(0, 0, 0), ..white };
+    assert!(turned_text((95.0, 10.0, 10.0, 40.0), 0.0, ring).is_some());
+}
+
+#[test]
+fn a_slanted_lines_stroke_reaches_past_its_ends_turned_with_it() {
+    // A 1 pt line at 45° from 0.15 mm in: its butt corners reach 0.18 × 0.71 = 0.125 mm left of
+    // its end, on the page.
+    assert_eq!(off((0.15, 10.0, 20.0, 20.0), line(1.0, LineDir::Falling)), None);
+    // A shallow 4 pt one 0.1 mm in reaches 1/50 of its half width sideways, but nearly all of it
+    // up and down.
+    assert_eq!(off((0.1, 10.0, 50.0, 1.0), line(4.0, LineDir::Rising)), None);
+    let half = 2.0 * 25.4 / 72.0;
+    let len = (50.0f64 * 50.0 + 1.0).sqrt();
+    let o = off((10.0, 0.1, 50.0, 1.0), line(4.0, LineDir::Rising)).unwrap();
+    assert!((o.past[1] - (half * 50.0 / len - 0.1)).abs() < 1e-9, "{:?}", o.past);
+}
+
+#[test]
+fn a_neatline_the_pages_own_box_is_not_said() {
+    // Its outline, centred on the page's edge, is cut there on purpose.
+    assert_eq!(off((0.0, 0.0, 100.0, 80.0), rectangle(Rgba::rgb(0, 0, 0), 2.0)), None);
+    // A shape the page's size elsewhere, or a smaller one on the edge, is said.
+    assert!(off((1.0, 0.0, 100.0, 80.0), rectangle(Rgba::rgb(0, 0, 0), 2.0)).is_some());
+    assert!(off((0.0, 0.0, 50.0, 80.0), rectangle(Rgba::rgb(0, 0, 0), 2.0)).is_some());
+}

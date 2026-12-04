@@ -495,9 +495,10 @@ pub struct OffPage {
 /// The box element `e` draws in, in millimetres from the page's top left (`x0, y0, x1, y1`): a
 /// line's stroke along its direction (its ends butt, as it is drawn) and its arrowheads, a shape's
 /// or a frame's box grown by half its outline, and its background's box (#2257), padding and half
-/// its outline included. A text's or a scale bar's own ink is measured where it is laid out
-/// ([`off_page_notice`]), so only its background counts here. `None` when it has no finite box, or
-/// for a text or scale bar without a background.
+/// its outline included, turned with a text's rotation as it is drawn; a background with neither
+/// fill nor outline to show draws nothing. A text's or a scale bar's own ink is measured where it
+/// is laid out ([`off_page_notice`]), so only its background counts here. `None` when it has no
+/// finite box, or for a text or scale bar without a background that shows.
 fn drawn_box(e: &Element) -> Option<(f64, f64, f64, f64)> {
     let half = |pt: f64| if pt.is_finite() { pt.max(0.0) * MM_PER_PT / 2.0 } else { 0.0 };
     let (x0, y0, x1, y1) = (e.x, e.y, e.x + e.w, e.y + e.h);
@@ -532,7 +533,14 @@ fn drawn_box(e: &Element) -> Option<(f64, f64, f64, f64)> {
                 // past.
                 LineDir::Horizontal => (x0, cy - s, x1, cy + s),
                 LineDir::Vertical => (cx - s, y0, cx + s, y1),
-                LineDir::Falling | LineDir::Rising => (x0 - s, y0 - s, x1 + s, y1 + s),
+                // Across a slanted line, the stroke's corners and the heads' wings reach past its
+                // ends by `s` turned with it: `s` times the slope's height over its length
+                // sideways, times its width over its length up and down.
+                LineDir::Falling | LineDir::Rising => {
+                    let len = (e.w * e.w + e.h * e.h).sqrt();
+                    let (sx, sy) = if len > 0.0 { (s * e.h.abs() / len, s * e.w.abs() / len) } else { (s, s) };
+                    (x0 - sx, y0 - sy, x1 + sx, y1 + sy)
+                }
             })
         }
         ElementKind::Rectangle { outline, width, .. } | ElementKind::Ellipse { outline, width, .. } => {
@@ -545,11 +553,20 @@ fn drawn_box(e: &Element) -> Option<(f64, f64, f64, f64)> {
         }
         _ => Some((x0, y0, x1, y1)),
     };
-    // A background fills the element's box and its padding, its outline centred on that edge.
-    let back = e.background.map(|b| {
+    // A background fills the element's box and its padding, its corners rounded, its outline
+    // centred on that edge, all turned about the element's centre by a text's rotation.
+    let back = e.background.filter(|b| b.fill.a() > 0 || (b.width > 0.0 && b.outline.a() > 0)).map(|b| {
         let pad = if b.padding.is_finite() { b.padding.max(0.0) } else { 0.0 };
-        let grow = pad + if b.width > 0.0 && b.outline.a() > 0 { half(b.width) } else { 0.0 };
-        (x0 - grow, y0 - grow, x1 + grow, y1 + grow)
+        let stroke = if b.width > 0.0 && b.outline.a() > 0 { half(b.width) } else { 0.0 };
+        let (bw, bh) = (e.w + 2.0 * pad, e.h + 2.0 * pad);
+        let rad = if b.radius.is_finite() { b.radius.clamp(0.0, bw.min(bh).max(0.0) / 2.0) } else { 0.0 };
+        // Turned, the box of its square part grows as a box does, and the rounded corners as
+        // circles: by their radius whichever way it turns.
+        let (sin, cos) = e.rotation().to_radians().sin_cos();
+        let (iw, ih) = (bw - 2.0 * rad, bh - 2.0 * rad);
+        let hw = (iw * cos.abs() + ih * sin.abs()) / 2.0 + rad + stroke;
+        let hh = (iw * sin.abs() + ih * cos.abs()) / 2.0 + rad + stroke;
+        (cx - hw, cy - hh, cx + hw, cy + hh)
     });
     let drawn = match (own, back) {
         (Some(o), Some(b)) => (o.0.min(b.0), o.1.min(b.1), o.2.max(b.2), o.3.max(b.3)),
@@ -561,14 +578,25 @@ fn drawn_box(e: &Element) -> Option<(f64, f64, f64, f64)> {
 }
 
 /// Whether element `e` of `layout` runs off the page, and how far ([`OffPage`]): `None` when it
-/// doesn't, or when it is hidden (an export doesn't draw it). A text or a scale bar is measured by
-/// its background only ([`drawn_box`]).
+/// doesn't, when it is hidden (an export doesn't draw it), or for a rectangle whose box is the
+/// page's own, a neatline, whose outline the page's edge cuts on purpose. A text or a scale bar is
+/// measured by its background only ([`drawn_box`]).
 pub fn element_off_page(layout: &Layout, e: &Element) -> Option<OffPage> {
     if !e.visible {
         return None;
     }
-    let (x0, y0, x1, y1) = drawn_box(e)?;
     let (pw, ph) = (layout.width, layout.height);
+    let near = |a: f64, b: f64| (a - b).abs() <= OFF_PAGE_SLACK_MM;
+    if matches!(e.kind, ElementKind::Rectangle { .. })
+        && e.background.is_none()
+        && near(e.x, 0.0)
+        && near(e.y, 0.0)
+        && near(e.x + e.w, pw)
+        && near(e.y + e.h, ph)
+    {
+        return None;
+    }
+    let (x0, y0, x1, y1) = drawn_box(e)?;
     let past = [-x0, -y0, x1 - pw, y1 - ph].map(|v| if v > OFF_PAGE_SLACK_MM { v } else { 0.0 });
     if past.iter().all(|v| *v == 0.0) {
         return None;
@@ -595,7 +623,10 @@ pub fn elements_off_page(layout: &Layout) -> Vec<OffPage> {
 /// not taken up.
 pub(super) fn mm(v: f64) -> String {
     let s = format!("{:.1}", ((v * 10.0 - 1e-6).ceil() / 10.0).max(0.1));
-    s.strip_suffix(".0").map_or(s.clone(), str::to_string)
+    match s.strip_suffix(".0") {
+        Some(whole) => whole.to_string(),
+        None => s,
+    }
 }
 
 /// What an element placed, moved or resized past the page's edge is told (#3389), from its
@@ -626,14 +657,20 @@ pub fn element_off_page_notice(o: &OffPage) -> String {
 /// leaves out of them, and what a change of the page's size takes off it. `None` when there are
 /// none.
 pub fn elements_off_page_notice(off: &[OffPage]) -> Option<String> {
-    if off.is_empty() {
+    named_off_page_notice(off.iter().map(|o| format!("\"{}\" ({})", o.name, o.id)).collect())
+}
+
+/// [`elements_off_page_notice`] for elements already named, as a report names each with its
+/// layout: one notice however many layouts they are on, counted, naming up to ten.
+pub fn named_off_page_notice(named: Vec<String>) -> Option<String> {
+    if named.is_empty() {
         return None;
     }
-    let mut names = off.iter().take(10).map(|o| format!("\"{}\" ({})", o.name, o.id)).collect::<Vec<_>>().join(", ");
-    if off.len() > 10 {
-        names.push_str(&format!(" and {} more", off.len() - 10));
+    let n = named.len();
+    let mut names = named.into_iter().take(10).collect::<Vec<_>>().join(", ");
+    if n > 10 {
+        names.push_str(&format!(" and {} more", n - 10));
     }
-    let n = off.len();
     let (counted, they) = if n == 1 { ("1 layout element runs".to_string(), "it") } else { (format!("{n} layout elements run"), "them") };
     Some(format!(
         "{counted} past the page's edge, so an export cuts {they} there or leaves {they} out: {names}; move {they} inside the page, make {they} smaller or make the page larger"

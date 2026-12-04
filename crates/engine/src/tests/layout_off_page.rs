@@ -124,6 +124,13 @@ fn an_element_shown_or_outlined_past_the_edge_is_told() {
     let mark = s.notice_mark();
     s.run("layout.update", &json!({"element": rect, "outline": "#00000000"})).unwrap();
     assert!(told_of(&s, mark, rect).is_empty(), "{:?}", s.notices);
+    // Already past the edge, a colour picked step by step isn't told again.
+    s.run("layout.update", &json!({"element": rect, "outline": "#000000"})).unwrap();
+    for color in ["#ff0000", "#00ff00", "#0000ff"] {
+        let mark = s.notice_mark();
+        s.run("layout.update", &json!({"element": rect, "outline": color, "fill": color})).unwrap();
+        assert!(told_of(&s, mark, rect).is_empty(), "{color}: {:?}", s.notices);
+    }
     // Hidden past the edge it isn't drawn; shown again, it is told.
     s.run("layout.update", &json!({"element": rect, "x": 110, "visible": false})).unwrap();
     let mark = s.notice_mark();
@@ -188,7 +195,8 @@ fn a_series_a_report_and_a_region_say_what_they_cut() {
         let said = coded(&s, mark);
         assert_eq!(said.len(), usize::from(!clean), "{said:?}");
         if !clean {
-            assert!(said[0].starts_with("The report, layout \"Sheet\": 1 layout element runs past"), "{}", said[0]);
+            assert!(said[0].starts_with("The report: 1 layout element runs past"), "{}", said[0]);
+            assert!(said[0].contains("on layout \"Sheet\""), "{}", said[0]);
         }
         // A region says only what it shows.
         let mark = s.notice_mark();
@@ -199,4 +207,36 @@ fn a_series_a_report_and_a_region_say_what_they_cut() {
         assert_eq!(coded(&s, mark).len(), usize::from(!clean), "{:?}", coded(&s, mark));
     }
     std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn a_colorbar_turned_or_a_text_rotated_past_the_edge_is_told() {
+    isolate_plugins();
+    let mut s = Session::new(sample::world_project());
+    s.run("layer.addDataBytes", &json!({"fileName": "dem.tif", "data": dem_b64()})).unwrap();
+    s.run("layout.new", &json!({"template": "blank", "width": 120, "height": 90})).unwrap();
+    s.run("layout.addFrame", &json!({"x": 10, "y": 10, "w": 60, "h": 50})).unwrap();
+    // Upright, 10 wide and 60 tall, 10 mm in from the right edge; turned flat it runs 40 mm past.
+    let bar = s
+        .run("layout.addElement", &json!({"kind": "colorbar", "x": 100, "y": 10, "w": 10, "h": 60, "orientation": "vertical"}))
+        .unwrap()["element"]
+        .as_u64()
+        .unwrap();
+    assert!(told_of(&s, 0, bar).is_empty(), "{:?}", s.notices);
+    let mark = s.notice_mark();
+    s.run("layout.update", &json!({"element": bar, "orientation": "horizontal"})).unwrap();
+    let told = told_of(&s, mark, bar);
+    assert!(told.len() == 1 && told[0].contains("runs 40 mm past the page's right edge"), "{told:?}");
+    // A text 10 wide and 40 tall on a background, 5 mm in from the right edge: turned a quarter
+    // it runs 10 mm past.
+    let text = s
+        .run("layout.addElement", &json!({"kind": "text", "text": "T", "x": 105, "y": 20, "w": 10, "h": 40, "background": {}}))
+        .unwrap()["element"]
+        .as_u64()
+        .unwrap();
+    let mark = s.notice_mark();
+    s.run("layout.update", &json!({"element": text, "rotation": 90})).unwrap();
+    let told = told_of(&s, mark, text);
+    // Its ink is said too, as it is laid out (`say_text_fit`).
+    assert_eq!(told.iter().filter(|t| t.contains("runs 10 mm past the page's right edge")).count(), 1, "{told:?}");
 }
