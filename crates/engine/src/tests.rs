@@ -69178,3 +69178,26 @@ fn a_qgis_style_beside_a_raster_it_doesnt_fit_is_noted_not_applied() {
     assert!(!said.iter().any(|t| t.contains("Applied the QGIS style beside the file")), "{said:?}");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// QGIS's 2.5D renderer comes in as an extrusion where the layer is in metres or feet, and lies
+/// flat, noted, where its coordinates are degrees.
+#[test]
+fn a_qgis_two_and_a_half_d_style_raises_a_projected_layer() {
+    let qml = std::fs::read_to_string(
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../map/testdata/qgis/generated/qml/renderer-25dRenderer-height-field-custom.qml"),
+    )
+    .unwrap();
+    let mut s = world();
+    let geojson = r#"{"type":"FeatureCollection","crs":{"type":"name","properties":{"name":"urn:ogc:def:crs:EPSG::2056"}},"features":[
+        {"type":"Feature","properties":{"value":12},"geometry":{"type":"Polygon","coordinates":[[[2600000,1200000],[2600010,1200000],[2600010,1200010],[2600000,1200000]]]}}]}"#;
+    s.run("layer.addDataText", &json!({"fileName": "houses.geojson", "text": geojson})).unwrap();
+    let r = s.run("style.importQgis", &json!({"layer": "houses", "text": qml})).unwrap();
+    let x = s.map().layer_by_name("houses").unwrap().extrusion.clone().expect("raised");
+    assert_eq!((x.field.as_deref(), x.factor), (Some("value"), 2.0), "{r}");
+    assert!(r["notes"].to_string().contains("not at QGIS's 45° from east"), "{r}");
+    let r = s.run("style.importQgis", &json!({"layer": "Countries", "text": qml})).unwrap();
+    assert!(s.map().layer_by_name("Countries").unwrap().extrusion.is_none());
+    assert!(r["notes"].to_string().contains("in degrees as the layer's coordinates are: drawn flat"), "{r}");
+    assert!(!r["notes"].to_string().contains("45°"), "a layer lying flat isn't said to be drawn at an angle: {r}");
+}

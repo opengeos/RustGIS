@@ -348,7 +348,12 @@ Each layer keeps its look:
   rule whose filter can't be read on the layer is left out, noted by its label; when none can be,
   or there are more than 200 rules, or they are too long for one expression, every feature is
   drawn with the first rule's symbol, noted. Point cluster, displacement and
-  other renderers that wrap one are drawn by the one inside.
+  other renderers that wrap one are drawn by the one inside. The 2.5D renderer becomes an
+  [extrusion](cartography.md#layer-effects): the roofs' colour as the fill, raised by its height (a number, a
+  field, or a field times a number, in the layer's units and converted to metres; another
+  expression, a layer in degrees or a missing field lies flat), walls shaded when its wall shading
+  is on and a cast shadow when its shadow is. The roofs rise straight up RustGIS's oblique view,
+  not at QGIS's angle, and the walls take the roofs' colour shaded: both noted.
 - **Symbols**: simple fills, lines and markers with their colours, widths in any unit, offsets,
   caps, joins, dashes and the symbol's opacity; a line's simple lines as stacked strokes, its
   rendering passes as their levels when the renderer draws in symbol levels; marker and hashed

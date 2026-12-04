@@ -1119,7 +1119,7 @@ fn every_corpus_file_reads() {
     };
     // Pin the corpus sizes so a regeneration cannot silently drop fixtures.
     let styles = files("generated/qml", &["qml"]);
-    assert_eq!(styles.len(), 126, "style corpus changed: {styles:?}");
+    assert_eq!(styles.len(), 129, "style corpus changed: {styles:?}");
     // Raster image markers' files are found from the style's folder and the project's.
     let mut read = |source: &str, _: Option<&SvgColours>| {
         use base64::Engine;
@@ -3987,4 +3987,123 @@ fn layers_past_the_limit_are_coded_only_when_one_holds_data() {
 fn a_quoted_expression_fails_closed_without_a_redactor() {
     assert_eq!(super::quoted_expression("  \"a\" = 1 "), "\"a\" = 1");
     assert_eq!(super::quoted_expression(&"x".repeat(81)), "…");
+}
+
+/// A polygon layer with the corpus's fields (`kind`, `value`), held in `crs`.
+fn polygons_in(crs: rustgis_data::raster::Crs) -> crate::Layer {
+    use rustgis_data::{Dataset, Field, FieldType, GeometryType};
+    let fields = vec![Field::new("kind", FieldType::Text), Field::new("value", FieldType::Integer)];
+    let mut ds = Dataset::new("polygons", GeometryType::Polygon, fields);
+    ds.held_in = crs;
+    crate::Layer::new(1, ds)
+}
+
+/// QGIS's 2.5D renderer is RustGIS's extrusion: the roofs' colour as the fill, its height
+/// variable as a number, a field or a field times a number (metres from the layer's units), wall
+/// shading as lighting and its shadow as a cast shadow; what differs is noted, and what can't be
+/// raised lies flat, noted.
+#[test]
+fn a_two_and_a_half_d_renderer_is_an_extrusion() {
+    use rustgis_data::raster::Crs;
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("testdata/qgis/generated/qml");
+    let read = |file: &str| {
+        let mut report = Report::default();
+        let s = read_style(&std::fs::read_to_string(dir.join(file)).unwrap(), "polygons", &mut report).unwrap();
+        (s, report)
+    };
+    let texts = |r: &Report| r.notes.iter().map(|n| n.text.clone()).collect::<Vec<_>>();
+
+    // A number, QGIS's default angle, shading and shadow on, its default colours.
+    let (s, report) = read("renderer-25dRenderer-height-number.qml");
+    let x = s.extrusion.clone().unwrap();
+    assert_eq!((x.field.as_deref(), x.height, x.factor, x.lighting, x.shadows), (None, 25.0, 1.0, true, true));
+    let Some(Renderer::Single(sym)) = &s.renderer else { panic!("{:?}", s.renderer) };
+    assert_eq!(sym.fill, Rgba::rgb(177, 169, 124), "the roofs' colour");
+    let t = texts(&report);
+    assert!(t.iter().any(|t| t.contains("not at QGIS's 70° from east")), "{t:?}");
+    assert!(t.iter().any(|t| t.contains("walls' colour (#777777)")), "{t:?}");
+    assert!(t.iter().any(|t| t.contains("2.5D shadow")), "{t:?}");
+    assert!(!t.iter().any(|t| t.contains("order-by") || t.contains("draw effects") || t.contains("inside it")), "{t:?}");
+    let mut l = polygons_in(Crs::Epsg(2056));
+    s.apply(&mut l);
+    let mut report = Report::default();
+    s.check_extrusion(&mut l, "polygons", &mut report);
+    assert_eq!(l.extrusion.as_ref().map(|x| x.height * x.factor), Some(25.0), "metres stay metres");
+    assert!(report.notes.is_empty(), "{:?}", report.notes);
+
+    // A field times a number, its own colours, no shading, no shadow.
+    let (s, report) = read("renderer-25dRenderer-height-field-custom.qml");
+    let x = s.extrusion.clone().unwrap();
+    assert_eq!((x.field.as_deref(), x.factor, x.lighting, x.shadows), (Some("value"), 2.0, false, false));
+    let Some(Renderer::Single(sym)) = &s.renderer else { panic!("{:?}", s.renderer) };
+    assert_eq!(sym.fill, Rgba::rgb(200, 80, 60));
+    let t = texts(&report);
+    assert!(t.iter().any(|t| t.contains("not at QGIS's 45° from east")), "{t:?}");
+    assert!(t.iter().any(|t| t.contains("walls' colour (#5A5A5A)")), "{t:?}");
+    assert!(!t.iter().any(|t| t.contains("2.5D shadow")), "{t:?}");
+    // In US survey feet, the height becomes metres; without the field, or in degrees, it lies flat.
+    let mut l = polygons_in(Crs::Epsg(2229));
+    s.apply(&mut l);
+    s.check_extrusion(&mut l, "polygons", &mut Report::default());
+    let f = l.extrusion.as_ref().unwrap().factor;
+    assert!((f - 2.0 * 0.304_800_609_601_219).abs() < 1e-9, "{f}");
+    for (mut l, says) in [
+        (polygons_in(Crs::LonLat), "in degrees"),
+        (
+            crate::Layer::new(1, rustgis_data::Dataset::new("p", rustgis_data::GeometryType::Polygon, Vec::new())),
+            "the field `value`, which the layer hasn't",
+        ),
+    ] {
+        l.dataset.held_in = if says == "in degrees" { Crs::LonLat } else { Crs::Epsg(2056) };
+        s.apply(&mut l);
+        let mut report = Report::default();
+        s.check_extrusion(&mut l, "polygons", &mut report);
+        assert!(l.extrusion.is_none());
+        assert!(texts(&report).iter().any(|t| t.contains(says) && t.contains("drawn flat")), "{:?}", report.notes);
+    }
+    // The notes on how it is raised are taken back where it lies flat.
+    let (s, mut report) = read("renderer-25dRenderer-height-field-custom.qml");
+    let mut l = polygons_in(Crs::LonLat);
+    s.apply(&mut l);
+    s.check_extrusion(&mut l, "polygons", &mut report);
+    assert_eq!(texts(&report), ["its 2.5D height, in degrees as the layer's coordinates are: drawn flat"]);
+    // A point layer takes no extrusion.
+    let mut l = rule_points(&[("a", 1, "x")]);
+    s.apply(&mut l);
+    assert!(l.extrusion.is_none());
+
+    // An expression RustGIS's extrusion can't take, and no height at all, lie flat.
+    let (s, report) = read("renderer-25dRenderer-height-expression-shadow.qml");
+    assert!(s.extrusion.is_none());
+    assert!(texts(&report).iter().any(|t| t.contains("its 2.5D height `CASE WHEN") && t.contains("drawn flat")), "{:?}", report.notes);
+    let Some(Renderer::Single(sym)) = &s.renderer else { panic!("{:?}", s.renderer) };
+    assert_eq!(sym.fill, Rgba::rgb(177, 169, 124), "still its roofs' colour");
+    let (s, report) = read("renderer-25dRenderer.qml");
+    assert!(s.extrusion.is_none());
+    assert!(texts(&report).iter().any(|t| t.contains("isn't set")), "{:?}", report.notes);
+
+    // QGIS before 3.26 wrote the variables as properties.
+    let old = std::fs::read_to_string(dir.join("renderer-25dRenderer-height-number.qml")).unwrap();
+    let start = old.find("<customproperties>").unwrap();
+    let end = old.find("</customproperties>").unwrap() + "</customproperties>".len();
+    let old = format!(
+        "{}<customproperties><property key=\"variableNames\"><value>qgis_25d_angle</value><value>qgis_25d_height</value></property><property key=\"variableValues\"><value>30</value><value>\"value\"</value></property></customproperties>{}",
+        &old[..start],
+        &old[end..]
+    );
+    let mut report = Report::default();
+    let s = read_style(&old, "polygons", &mut report).unwrap();
+    assert_eq!(s.extrusion.and_then(|x| x.field), Some("value".to_string()));
+    assert!(texts(&report).iter().any(|t| t.contains("QGIS's 30° from east")), "{:?}", report.notes);
+
+    // The height's forms.
+    use super::renderer::extrusion_height as h;
+    assert_eq!(h("12.5"), Some((None, 12.5, 1.0)));
+    assert_eq!(h("floors"), Some((Some("floors".into()), 0.0, 1.0)));
+    assert_eq!(h("3 * \"floors\""), Some((Some("floors".into()), 0.0, 3.0)));
+    assert_eq!(h("\"a\" * \"b\""), None);
+    assert_eq!(h("\"a\" + 3"), None);
+    assert_eq!(h("-5"), None);
+    assert_eq!(h("\"floors\" * -3"), None);
+    assert_eq!(h("0 * floors"), None);
 }

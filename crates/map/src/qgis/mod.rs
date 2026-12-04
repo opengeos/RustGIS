@@ -225,9 +225,12 @@ impl Report {
     }
 
     /// Withdraws a provisional plain note once checking against the destination fields disproves it.
+    /// Found among the notes themselves, not the index, so a note renamed for the layer it went on
+    /// (a style read beside a file under the file's name) is found too.
     fn forget(&mut self, layer: &str, kind: NoteKind, text: &str) {
-        let key: NoteKey = (layer.to_string(), kind, None, text.to_string());
-        let Some(&at) = self.index.get(&key) else { return };
+        let Some(at) = self.notes.iter().position(|n| n.layer == layer && n.kind == kind && n.loss.is_none() && n.text == text) else {
+            return;
+        };
         if let Some(note) = self.notes.get_mut(at)
             && note.count > 1
         {
@@ -266,6 +269,12 @@ pub struct Style {
     pub symbol_by: Option<crate::symbol_by::SymbolBy>,
     pub reference_scale: Option<f64>,
     pub labels: Option<Labeling>,
+    /// Its polygons raised (QGIS's 2.5D renderer), the height in the layer's units until
+    /// [`Style::check_extrusion`] makes it metres where the layer is added.
+    pub extrusion: Option<crate::effects::Extrusion>,
+    /// What the extrusion draws otherwise than QGIS (its angle, walls, shadow), noted where it was
+    /// read and taken back where the layer it goes on lies flat. Import metadata only.
+    pub extrusion_notes: Vec<String>,
     /// Its diagram: a pie or bar chart on each feature.
     pub diagram: Option<crate::DiagramSettings>,
     /// The scaled diagram's original classification, for checking once the destination fields
@@ -574,6 +583,42 @@ impl Style {
         if let Some(d) = self.diagram.as_ref().filter(|_| !layer.graphics) {
             layer.diagram = Some(d.clone());
         }
+        // Only a polygon layer stands up.
+        if let Some(x) = self.extrusion.as_ref().filter(|_| layer.geometry_type() == rustgis_data::GeometryType::Polygon) {
+            layer.extrusion = Some(x.clone());
+        }
+    }
+
+    /// Checks an applied 2.5D extrusion against the layer it went on: its height field must be
+    /// one of the layer's, and its height, in the layer's units as QGIS reads it, becomes metres
+    /// (feet times 0.3048); a layer in degrees, whose height QGIS reads as degrees, or one whose
+    /// field is missing (QGIS's height is then empty), lies flat. Noted either way.
+    pub fn check_extrusion(&self, layer: &mut crate::Layer, name: &str, report: &mut Report) {
+        let Some(x) = &self.extrusion else { return };
+        let crs = layer.dataset.coord_crs();
+        let flat = if layer.geometry_type() != rustgis_data::GeometryType::Polygon {
+            "its 2.5D renderer, which raises only polygons".to_string()
+        } else if crs.is_geographic() {
+            "its 2.5D height, in degrees as the layer's coordinates are: drawn flat".to_string()
+        } else if let Some(f) = x.field.as_deref().filter(|f| layer.dataset.field_index(f).is_none()) {
+            format!("its 2.5D height from the field `{f}`, which the layer hasn't: drawn flat")
+        } else {
+            let unit = crs.metres_per_unit();
+            if let Some(l) = layer.extrusion.as_mut()
+                && unit != 1.0
+            {
+                // (Its metres are its field or height times the factor.)
+                l.factor *= unit;
+            }
+            return;
+        };
+        if layer.geometry_type() == rustgis_data::GeometryType::Polygon {
+            layer.extrusion = None;
+        }
+        for t in &self.extrusion_notes {
+            report.forget(name, NoteKind::Approximated, t);
+        }
+        report.skipped(name, flat);
     }
 
     /// Why this style's raster colouring doesn't fit the raster `r` (it reads a band the file

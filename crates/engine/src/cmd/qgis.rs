@@ -851,6 +851,7 @@ fn add_layer(
     if layer.style.diagram.is_some() {
         layer.style.check_diagram_fields(l, name, report);
     }
+    layer.style.check_extrusion(l, name, report);
     bind_time(l, name, layer.style.time.as_deref(), report);
     Ok(Some(added_name))
 }
@@ -3319,6 +3320,7 @@ fn apply_style(s: &mut Session, id: u32, name: &str, style: &qgis::Style, report
         if style.diagram.is_some() {
             style.check_diagram_fields(l, name, report);
         }
+        style.check_extrusion(l, name, report);
         // Bound: the layer shows the slider's window at once (nothing changes while it is off).
         if bind_time(l, name, style.time.as_deref(), report) {
             s.map_mut().apply_time();
