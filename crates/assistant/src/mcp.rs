@@ -179,6 +179,11 @@ impl ArchiveBatch {
                 {
                     return None;
                 }
+                if args.get("command").and_then(Value::as_str).map(str::trim) == Some("raster.spectral")
+                    && !rustgis_engine::cmd::imagery::spectral_points_in_place(s, args.get("params").unwrap_or(&Value::Null))
+                {
+                    return None;
+                }
                 Some((id.clone(), ToolCall { id: request.clone(), name: name.into(), args }))
             })();
             if let Some((id, call)) = archive {

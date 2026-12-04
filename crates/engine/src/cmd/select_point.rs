@@ -37,7 +37,7 @@ pub(super) fn prepare(s: &mut Session, p: &Value) -> Result<Plan, String> {
         picks.push(Pick {
             id,
             path: crate::service_logins::fetch_url(
-                s.web_logins.is_anonymous(),
+                s.web_logins.is_anonymous() || layer.anonymous || raster.anonymous,
                 raster.path.as_deref().ok_or("the in-place raster has no source file")?,
             ),
             names: raster.data.as_ref().map(|r| r.bands.iter().map(|b| b.name.clone()).collect()).unwrap_or_default(),
@@ -198,6 +198,24 @@ pub(crate) mod tests {
         let id = s.map_mut().add_raster("image", layer);
         Ok((s, id, file))
     }
+    #[test]
+    fn identify_keeps_anonymous_layer_and_raster_requests_credential_free() {
+        for (layer_anonymous, raster_anonymous) in [(true, false), (false, true), (false, false)] {
+            let (mut s, id, _file) = fixture().unwrap();
+            let layer = s.map_mut().layer_mut(id).unwrap();
+            layer.anonymous = layer_anonymous;
+            let raster = layer.raster.as_mut().unwrap();
+            raster.anonymous = raster_anonymous;
+            raster.path = Some("https://example.test/scene.tif".into());
+            let plan = prepare(&mut s, &json!({"lon":10.025,"lat":45.995})).unwrap();
+            let request = crate::render::rustgis_tiles::s3::prepare(&plan.picks.first().unwrap().path).unwrap();
+            assert_eq!(request.anonymous, layer_anonymous || raster_anonymous);
+            assert!(!request.signed);
+            assert!(request.headers.is_empty());
+            assert_eq!(request.url, "https://example.test/scene.tif");
+        }
+    }
+
     #[test]
     fn identify_preserves_infinities_in_full_resolution_and_held_rasters() {
         let (mut s, id, file) = fixture().unwrap();

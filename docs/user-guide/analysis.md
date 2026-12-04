@@ -2158,6 +2158,10 @@ commands described here aren't on the tab or part of the extension, and run whet
   The pane shows **Reading full-resolution spectral point…** and **Cancel** until the answer
   arrives; a failed read adds no sample. Up to six point reads wait in pick order. A source
   change discards an outstanding answer. Spectral zones still read the held overview and say so.
+  Synchronous browser scripts, and desktop script lines beyond the prepared prefix, cannot await
+  source pixels: their point reads use the held overview
+  and report `approximated.overview` (so strict mode refuses the loss). Run the command directly
+  in the app, or through the Assistant or MCP, for an asynchronous full-resolution answer.
   After GeoLibre's spectral profile.
 - **Change Detection** (difference, ratio, percent), **Indices** (NDVI, NDWI, SAVI, NBR, NDBI,
   EVI) and the **Pixel Editor** (set the pixels inside a polygon).

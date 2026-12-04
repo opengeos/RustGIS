@@ -39,6 +39,22 @@ pub(crate) enum PointsAhead {
     Taking(std::collections::VecDeque<PointRead>),
 }
 
+/// Replay can only consume its recorded prefix; a synchronous UI script's suffix uses
+/// the held pixels instead of starting source I/O on the window thread.
+pub(super) fn synchronous_available(s: &Session) -> bool {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        if let Some(PointsAhead::Taking(reads)) = &s.points_ahead {
+            return !reads.is_empty();
+        }
+        if s.steps_running > 0 && s.statistics_window_thread == Some(std::thread::current().id()) {
+            return false;
+        }
+    }
+    let _ = s;
+    true
+}
+
 pub(super) fn query(s: &mut Session, p: &Value, ready: Option<Result<Prepared, String>>) -> Result<Prepared, String> {
     #[cfg(not(target_arch = "wasm32"))]
     let key = key(p);
@@ -108,7 +124,7 @@ pub(super) fn prepare(s: &Session, p: &Value) -> Result<Plan, String> {
         source: Source::capture(s, layer.id)?,
         layer: layer.name.clone(),
         path: crate::service_logins::fetch_url(
-            s.web_logins.is_anonymous(),
+            s.web_logins.is_anonymous() || layer.anonymous || raster.anonymous,
             raster.path.as_deref().ok_or("the in-place raster has no source file")?,
         ),
         raster: held,
@@ -283,6 +299,68 @@ impl Prepared {
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod tests {
     use super::*;
+
+    #[test]
+    fn spectral_points_keep_anonymous_layer_and_raster_requests_credential_free() {
+        for (layer_anonymous, raster_anonymous) in [(true, false), (false, true), (false, false)] {
+            let (mut s, id, _file) = crate::cmd::select::point_fixture().unwrap();
+            let layer = s.map_mut().layer_mut(id).unwrap();
+            layer.anonymous = layer_anonymous;
+            let raster = layer.raster.as_mut().unwrap();
+            raster.anonymous = raster_anonymous;
+            raster.path = Some("https://example.test/scene.tif".into());
+            let plan = prepare(&s, &json!({"layer":id,"lon":10.025,"lat":45.995})).unwrap();
+            let request = crate::render::rustgis_tiles::s3::prepare(&plan.path).unwrap();
+            assert_eq!(request.anonymous, layer_anonymous || raster_anonymous);
+            assert!(!request.signed);
+            assert!(request.headers.is_empty());
+            assert_eq!(request.url, "https://example.test/scene.tif");
+        }
+    }
+
+    #[test]
+    fn spectral_points_after_a_non_copyable_script_line_use_reported_overview() {
+        for prefix in [false, true] {
+            let (mut s, id, _file) = crate::cmd::select::point_fixture().unwrap();
+            let point = format!("raster.spectral {}", json!({"layer":id,"lon":10.015,"lat":45.995}));
+            let script = format!(
+                "{}project.rename {{\"name\":\"Middle\"}}\n{point}\nproject.rename {{\"name\":\"Finished\"}}",
+                if prefix { format!("{point}\n") } else { String::new() }
+            );
+            let params = json!({"script":script});
+            s.statistics_need_read_ahead(true);
+            let done = crate::cmd::reads::read_ahead(&mut s, "script.run", &params)
+                .unwrap()
+                .run(&crate::analysis::control::Control::new())
+                .unwrap();
+            let mark = s.notice_mark();
+            let answer = crate::cmd::reads::read_land(&mut s, done).unwrap();
+            assert_eq!(s.project.name, "Finished");
+            assert_eq!(answer["ran"][if prefix { 2 } else { 1 }]["result"]["values"], json!([7., 7., 7.]));
+            let losses: Vec<_> =
+                s.notices_since(mark).iter().filter(|n| n.loss() == Some(rustgis_data::loss::LossCode::ApproximatedOverview)).collect();
+            assert_eq!(losses.len(), 1);
+            assert_eq!(losses[0].text, "image: 1 spectral point read uses the overview's values, not full-resolution samples");
+        }
+    }
+
+    #[test]
+    fn synchronous_browser_spectral_reports_overview_but_prepared_reads_use_source() {
+        let (mut s, id, _file) = crate::cmd::select::point_fixture().unwrap();
+        let params = json!({"layer":id,"lon":10.015,"lat":45.995});
+        let mark = s.notice_mark();
+        let overview = super::super::spectral_with_source_reads(&mut s, &params, false).unwrap();
+        assert_eq!(overview["values"], json!([7., 7., 7.]));
+        let notices = s.notices_since(mark);
+        assert_eq!(notices.len(), 1);
+        assert_eq!(notices[0].loss(), Some(rustgis_data::loss::LossCode::ApproximatedOverview));
+        let control = crate::analysis::control::Control::new();
+        let read = crate::cmd::reads::read_ahead(&mut s, "raster.spectral", &params).unwrap().run(&control).unwrap();
+        let mark = s.notice_mark();
+        let answer = crate::cmd::reads::read_land(&mut s, read).unwrap();
+        assert_eq!(answer["values"], json!([10601., 10701., 10801.]));
+        assert!(s.notices_since(mark).iter().all(|n| n.loss().is_none()));
+    }
 
     #[test]
     fn spectral_points_callback_path_keeps_a_maximum_batch_in_order() {

@@ -1210,13 +1210,13 @@ impl Agent {
         let permit = self.pending_policy.take().filter(|_| allow).map(Pending::allow);
         // Source point reads retain this exact scope and permit. The adapter waits for
         // their real completion; neither the model nor the UI receives a pending pixel as data.
+        let command = call.args.get("command").and_then(serde_json::Value::as_str).map(str::trim);
+        let params = call.args.get("params").unwrap_or(&serde_json::Value::Null);
+        let identify = command == Some("identify") && params.get("defer").and_then(rustgis_engine::cmd::bool_value) != Some(true);
+        let spectral = command == Some("raster.spectral") && rustgis_engine::cmd::imagery::spectral_points_in_place(s, params);
         if allow
             && call.name == "run_command"
-            && (call.args.get("command").and_then(serde_json::Value::as_str).map(str::trim) == Some("identify")
-                || (call.args.get("command").and_then(serde_json::Value::as_str).map(str::trim) == Some("raster.spectral")
-                    && rustgis_engine::cmd::imagery::spectral_points_in_place(s, &call.args["params"])))
-            && (call.args.get("command").and_then(serde_json::Value::as_str).map(str::trim) != Some("identify")
-                || call.args.get("params").and_then(|p| p.get("defer")).and_then(rustgis_engine::cmd::bool_value) != Some(true))
+            && (identify || spectral)
             && s.map().layers.iter().any(|l| l.raster.as_ref().is_some_and(|r| r.reads_in_place()))
         {
             let mut completion = tools::CommandCompletion::capture(s);

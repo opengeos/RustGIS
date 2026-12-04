@@ -373,6 +373,10 @@ pub(crate) fn follow(app: &mut RustGisApp, ctx: &egui::Context) {
         return;
     };
     let Some(pending) = app.workflow.spectral.pending.pop_front() else { return };
+    // Landing or discarding this answer launches the next read; its callback only fills a slot.
+    if !app.workflow.spectral.pending.is_empty() {
+        ctx.request_repaint_after(web_time::Duration::from_millis(100));
+    }
     if pending.opened != app.session.opened || source_of(app, &app.workflow.layer) != Some((pending.map, pending.layer_id)) {
         app.workflow.spectral.message =
             Some((tl!("Spectral read discarded: the project, map or chosen raster changed.").to_string(), true));
@@ -772,6 +776,41 @@ mod tests {
         let mut app = RustGisApp::with_sample();
         app.run("layer.addDataBytes", json!({"fileName": "scene.tif", "data": rgb_tiff_b64(wavelengths)})).unwrap();
         app
+    }
+
+    #[test]
+    fn spectral_queue_requests_a_frame_after_landing_or_discarding_an_answer() {
+        for discard in [false, true] {
+            let mut app = app_with_scene(false);
+            app.workflow.layer = "scene".into();
+            let id = app.session.map().layer_by_name("scene").unwrap().id;
+            let ctx = egui::Context::default();
+            for _ in 0..10 {
+                let mut output = ctx.run_ui(egui::RawInput::default(), |_| {});
+                output.textures_delta.clear();
+            }
+            for ready in [true, false] {
+                let slot = crate::Slot::default();
+                if ready {
+                    *slot.lock().unwrap() = Some(Err("test read failed".into()));
+                }
+                app.workflow.spectral.pending.push_back(Pending {
+                    slot,
+                    control: rustgis_engine::analysis::control::Control::new(),
+                    opened: app.session.opened + u64::from(discard),
+                    map: app.session.map().instance_id(),
+                    layer: "scene".into(),
+                    layer_id: id,
+                    at: None,
+                    params: json!({"layer":id}),
+                    ahead: None,
+                });
+            }
+            let mut output = ctx.run_ui(egui::RawInput::default(), |ui| follow(&mut app, ui.ctx()));
+            output.textures_delta.clear();
+            assert_eq!(app.workflow.spectral.pending.len(), 1);
+            assert!(output.viewport_output[&egui::ViewportId::ROOT].repaint_delay <= std::time::Duration::from_millis(100));
+        }
     }
 
     #[test]

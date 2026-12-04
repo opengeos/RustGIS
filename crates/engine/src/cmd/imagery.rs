@@ -1443,6 +1443,10 @@ pub(super) fn spectral_ahead(s: &mut Session, p: &Value) -> Result<Option<super:
 /// Cancel between rows when it runs under a control. Giving those callers a background path is their
 /// work, for every command they call, not this command's.
 fn spectral(s: &mut Session, p: &Value) -> CmdResult {
+    spectral_with_source_reads(s, p, cfg!(not(target_arch = "wasm32")))
+}
+
+fn spectral_with_source_reads(s: &mut Session, p: &Value, synchronous_source_reads: bool) -> CmdResult {
     let r = raster(s, p)?;
     // A zone is read before points, and points before one point: what isn't read is said, once
     // what is read has been.
@@ -1456,7 +1460,10 @@ fn spectral(s: &mut Session, p: &Value) -> CmdResult {
         (false, false) => None,
     };
     let ready = super::reads::take::<Result<spectral_point::Prepared, String>>(s, &spectral_point::key(p));
-    let full_resolution = ready.is_some() || spectral_points_in_place(s, p);
+    // Synchronous browser calls and UI script suffixes cannot await source I/O. Keep their
+    // reported overview answer; app, Assistant and MCP reads arrive with a prepared result.
+    let full_resolution =
+        ready.is_some() || (synchronous_source_reads && spectral_point::synchronous_available(s) && spectral_points_in_place(s, p));
     let v = if full_resolution { spectral_point::query(s, p, ready)?.land(s)? } else { spectral_read(s, p, &r, zone)? };
     let count = v
         .get("profiles")
