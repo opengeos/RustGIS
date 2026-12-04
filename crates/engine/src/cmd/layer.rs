@@ -148,7 +148,7 @@ pub fn commands() -> Vec<C> {
         .when(need_layer),
         C::new("layer.symbology", "Symbology", "Style › Drawing", symbology).roles(&[]).effects(crate::policy::Effects::NONE)
             .when(need_feature_layer)
-            .params(r#"{"layer"?, "type": "single"|"unique"|"graduated"|"proportional", "field"?, "expression"?: expression|null (unique: class by this expression's values instead of a field; blank or null: by a field; with neither key, Unique Values keep the layer's expression), "classes"?: 1..12, "method"?: "naturalBreaks"|"equalInterval"|"quantile"|"geometricInterval"|"standardDeviation"|"arithmeticProgression"|"headTailBreaks"|"manual", "breaks"?: [numbers] (manual: the classes' upper bounds, closed by the field's largest value; on a layer read in place, closed by the whole file's smallest and largest values when it states them (GeoParquet column statistics; a definition query doesn't narrow them), else the first class takes every value up to its bound and one more class every value past the last; other methods and unique values on a layer read in place class the features of the view read so far, and say so), "ramp"?: string, "min"?: number (proportional: the value drawn smallest; default the layer's on the same field, else the field's smallest), "max"?: number (proportional: the value drawn largest, above min; default the layer's on the same field, else the field's largest), "minSize"?: points (proportional: the smallest marker; default the layer's on the same field, else 4), "maxSize"?: points (proportional: the largest marker, above minSize; default the layer's on the same field, else 28; at most 400)} (proportional: a marker's area grows with its value; values past min or max take the end's size; layer.sizeBy changes them later)"#),
+            .params(r#"{"layer"?, "type": "single"|"unique"|"graduated"|"proportional", "field"?, "expression"?: expression|null (unique: class by this expression's values instead of a field; blank or null: by a field; with neither key, Unique Values keep the layer's expression), "classes"?: 1..12, "maxClasses"?: 1..1000 (unique: how many values become classes, the rest drawn as <all other values>; default 64, or as many as the layer's expression classes when applied again by it), "method"?: "naturalBreaks"|"equalInterval"|"quantile"|"geometricInterval"|"standardDeviation"|"arithmeticProgression"|"headTailBreaks"|"manual", "breaks"?: [numbers] (manual: the classes' upper bounds, closed by the field's largest value; on a layer read in place, closed by the whole file's smallest and largest values when it states them (GeoParquet column statistics; a definition query doesn't narrow them), else the first class takes every value up to its bound and one more class every value past the last; other methods and unique values on a layer read in place class the features of the view read so far, and say so), "ramp"?: string, "min"?: number (proportional: the value drawn smallest; default the layer's on the same field, else the field's smallest), "max"?: number (proportional: the value drawn largest, above min; default the layer's on the same field, else the field's largest), "minSize"?: points (proportional: the smallest marker; default the layer's on the same field, else 4), "maxSize"?: points (proportional: the largest marker, above minSize; default the layer's on the same field, else 28; at most 400)} (proportional: a marker's area grows with its value; values past min or max take the end's size; layer.sizeBy changes them later)"#),
         C::new("layer.ramp", "Color Scheme", "Style › Drawing", |s, p| {
             let r = s.ramp(s_req(p, "ramp")?)?;
             let mut dropped = None;
@@ -8903,12 +8903,17 @@ fn symbology(s: &mut Session, p: &Value) -> CmdResult {
     if expression.is_some() && !matches!(kind.as_str(), "unique" | "uniquevalues") {
         return Err("only Unique Values class by an expression".into());
     }
-    // Applied again by the layer's own expression, as many classes as it has (an imported rule
-    // style's may pass the first MAX_UNIQUE values).
-    let mut keep = rustgis_map::symbology::MAX_UNIQUE;
+    let max_classes = max_classes(p)?;
+    if max_classes.is_some() && !matches!(kind.as_str(), "unique" | "uniquevalues") {
+        return Err("maxClasses goes with Unique Values; Graduated Colors take classes".into());
+    }
+    // As many classes as asked, else the first MAX_UNIQUE values; applied again by the layer's own
+    // expression, as many classes as it has (an imported rule style's may pass the first
+    // MAX_UNIQUE values).
+    let mut keep = max_classes.unwrap_or(rustgis_map::symbology::MAX_UNIQUE);
     let expression = match (p.get("expression"), p.get("field")) {
         (None, None) => {
-            if let Renderer::Unique { classes, expression: Some(_), .. } = &l.renderer {
+            if let (Renderer::Unique { classes, expression: Some(_), .. }, None) = (&l.renderer, max_classes) {
                 keep = keep.max(classes.len()).min(rustgis_map::symbology::MAX_EXPRESSION_CLASSES);
             }
             l.renderer.expression().map(str::to_string)
@@ -8937,7 +8942,7 @@ fn symbology(s: &mut Session, p: &Value) -> CmdResult {
                     r
                 }
                 None => {
-                    let (r, n) = Renderer::unique_counted(&l.dataset, &rows()?, &field(false)?, ramp.unwrap_or(Ramp::Harbour), base)?;
+                    let (r, n) = Renderer::unique_up_to(&l.dataset, &rows()?, &field(false)?, ramp.unwrap_or(Ramp::Harbour), base, keep)?;
                     rest = n;
                     r
                 }
@@ -9079,9 +9084,11 @@ fn symbology(s: &mut Session, p: &Value) -> CmdResult {
     }
     if rest.features > 0 {
         let rest = rest.features;
+        let most = rustgis_map::symbology::MAX_UNIQUE_CLASSES;
+        let more = if keep < most { format!("; maxClasses up to {most} keeps more") } else { String::new() };
         s.notify(
             format!(
-                "{name}: {rest} features whose value is past the first {keep} values {values} ({order}) are drawn as <all other values>"
+                "{name}: {rest} features whose value is past the first {keep} values {values} ({order}) are drawn as <all other values>{more}"
             ),
             false,
         );
@@ -9104,6 +9111,21 @@ fn symbology(s: &mut Session, p: &Value) -> CmdResult {
         );
     }
     Ok(out)
+}
+
+/// `layer.symbology`'s `maxClasses`: how many values Unique Values keep as classes, or `None`
+/// when it isn't given (or is null).
+fn max_classes(p: &Value) -> Result<Option<usize>, String> {
+    let most = rustgis_map::symbology::MAX_UNIQUE_CLASSES;
+    match p.get("maxClasses") {
+        None | Some(Value::Null) => Ok(None),
+        Some(v) => v
+            .as_u64()
+            .and_then(|n| usize::try_from(n).ok())
+            .filter(|n| (1..=most).contains(n))
+            .map(Some)
+            .ok_or_else(|| format!("maxClasses is a whole number from 1 to {most}")),
+    }
 }
 
 /// A Unique Values class's key, as a command's parameter names it.
