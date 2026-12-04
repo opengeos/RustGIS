@@ -16,12 +16,11 @@ pub(crate) fn import(s: &mut Session, text: &str) -> CmdResult {
     }
     let repairs = l.clamp();
     if !repairs.is_empty() {
-        for notice in crate::project::layout_notices(&l.name, "while importing the layout file", 0, &[(l.name.clone(), repairs)]) {
-            s.notify(notice, false);
+        for (code, notice) in crate::project::layout_notices(&l.name, "while importing the layout file", 0, &[(l.name.clone(), repairs)]) {
+            s.notify_loss(code, notice);
         }
     }
     s.say_styles_unread(repairs.styles_unread);
-    s.say_halos_unread(&[(l.name.clone(), repairs.halos_unread)]);
     let (name, cut) = unique_name(s, "Import Layout", "the layout file's name", &l.name);
     l.name = name;
     if let Some(cut) = cut {
