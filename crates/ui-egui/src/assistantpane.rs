@@ -1409,6 +1409,19 @@ fn share_widths(natural: &[f32], room: f32) -> Vec<f32> {
 
 /// The TeX between `$…$` with its symbol commands as characters (`\rightarrow 3` → `→ 3`), or
 /// None when there is no command or one this doesn't know, so `$5 and $10` stays as written.
+/// A `$…$` span of known TeX symbols at the start of `s`: its characters and the text after it.
+/// As in Pandoc: no space just inside either `$`, no digit just after the closing one, so
+/// `$5 \times 3 and $10` is money, not TeX.
+fn tex_span(s: &str) -> Option<(String, &str)> {
+    let end = s.strip_prefix('$')?.find('$')?;
+    let tex = s.get(1..1 + end)?;
+    let tail = s.get(end + 2..)?;
+    if tex.starts_with(char::is_whitespace) || tex.ends_with(char::is_whitespace) || tail.starts_with(|c: char| c.is_ascii_digit()) {
+        return None;
+    }
+    Some((tex_symbols(tex)?, tail))
+}
+
 fn tex_symbols(s: &str) -> Option<String> {
     let mut out = String::new();
     let mut any = false;
@@ -1581,17 +1594,10 @@ fn inline<'a>(ui: &Ui, text: &'a str, t: &Tokens, size: f32, heading: bool) -> (
             runs.push((rest.get(1..1 + end).unwrap_or("").to_string(), base(bold, italic, strike, true)));
             rest = rest.get(end + 2..).unwrap_or("");
         } else if c == '$'
-            && let Some(end) = rest.get(1..).and_then(|r| r.find('$'))
-            && let Some(tex) = rest.get(1..1 + end)
-            // As in Pandoc: no space just inside either `$`, no digit just after the closing one,
-            // so `$5 \times 3 and $10` is money, not TeX.
-            && !tex.starts_with(char::is_whitespace)
-            && !tex.ends_with(char::is_whitespace)
-            && !rest.get(end + 2..).is_some_and(|r| r.starts_with(|c: char| c.is_ascii_digit()))
-            && let Some(symbols) = tex_symbols(tex)
+            && let Some((symbols, tail)) = tex_span(rest)
         {
             buf.push_str(&symbols);
-            rest = rest.get(end + 2..).unwrap_or("");
+            rest = tail;
         } else if c == '*'
             && (rest.get(1..).is_some_and(|r| !r.starts_with(' '))
                 // An open italic closes at a `*` after text, whatever follows; `5 * 3` keeps its `*`.
@@ -1650,7 +1656,7 @@ fn markdown_escape(s: &str) -> Option<(&str, &str)> {
 fn has_strike_end(mut s: &str) -> bool {
     let length = s.len();
     // Skips what the line takes whole (escapes, code, links, tags), as `inline` does.
-    while let Some(i) = s.find(['~', '\\', '`', '[', '!', '<']) {
+    while let Some(i) = s.find(['~', '\\', '`', '[', '!', '<', '$']) {
         let Some(mark) = s.get(i..) else { break };
         if mark.starts_with("~~") {
             return mark.len() < length;
@@ -1660,6 +1666,8 @@ fn has_strike_end(mut s: &str) -> bool {
         } else if let Some((.., tail)) = markdown_address(mark) {
             tail
         } else if let Some((_, tail)) = inline_tag(mark) {
+            tail
+        } else if let Some((_, tail)) = tex_span(mark) {
             tail
         } else if let Some(code) = mark.strip_prefix('`')
             && let Some((_, tail)) = code.split_once('`')
@@ -4157,6 +4165,14 @@ pub(crate) mod tests {
         use egui_kittest::kittest::Queryable;
         let h = chat(vec![Entry::Assistant("~~Keep [ref](https://example.com/~~) this".into())], "m");
         assert!(h.query_by_label_contains("~~Keep ref").is_some(), "the opening marker stays as written");
+    }
+
+    /// A `~~` inside a TeX span neither opens nor closes a strike.
+    #[test]
+    fn reply_display_keeps_a_strike_out_of_a_tex_span() {
+        use egui_kittest::kittest::Queryable;
+        let h = chat(vec![Entry::Assistant("~~a $\\to~~$ b".into())], "m");
+        assert!(h.query_by_label_contains("~~a →~~ b").is_some(), "the opening marker stays as written");
     }
 
     /// A link with no address shows its text alone, with nothing to copy.
