@@ -1527,21 +1527,29 @@ fn public_attribute_text(text: &str) -> String {
     use rustgis_engine::render::rustgis_tiles::logins;
     const LIMIT: usize = 200;
 
-    let Some((stop, _)) = text.char_indices().nth(LIMIT) else {
-        return clip(&public_text(text.to_owned()), LIMIT);
-    };
+    let mut stop = text.char_indices().nth(LIMIT + 1).map_or(text.len(), |(i, _)| i);
     let mut margin = logins::longest_redaction();
-    let scrubbed = loop {
+    loop {
         let end = text.floor_char_boundary(stop.saturating_add(margin).min(text.len()));
         let (scrubbed, longest) = logins::scrub_until(text.get(..end).unwrap_or_default(), stop);
         // Another session may have registered a longer pattern since we sized the prefix.
-        if longest <= margin || end == text.len() {
-            break rustgis_engine::sources::scrub_s3_wrappers(&scrubbed);
+        if longest > margin && end < text.len() {
+            margin = longest;
+            continue;
         }
-        margin = longest;
-    };
-    let excerpt: String = scrubbed.chars().take(LIMIT).collect();
-    format!("{excerpt}… (cut: {} characters in all)", text.chars().count())
+
+        let scrubbed = rustgis_engine::sources::scrub_s3_wrappers(&scrubbed);
+        if let Some((cut, _)) = scrubbed.char_indices().nth(LIMIT) {
+            let excerpt = scrubbed.get(..cut).unwrap_or_default();
+            return format!("{excerpt}… (cut: {} characters in all)", text.chars().count());
+        }
+        if stop == text.len() {
+            return scrubbed;
+        }
+        // Replacement text can be shorter. Grow geometrically so rescans stay linear in
+        // the amount needed to fill the excerpt and determine whether it was cut.
+        stop = text.floor_char_boundary(stop.saturating_mul(2).min(text.len()));
+    }
 }
 
 /// The map as the model sees it at the start of a request: one line per layer.
@@ -2092,6 +2100,38 @@ mod tests {
         let fields = [&out["rows"][0]["label"], &out["rows"][0]["_computed"]["echoed"]];
         assert!(fields.iter().all(|value| value.as_str() == Some(expected.as_str())), "clipping must follow redaction");
         assert_eq!(out["rows"][1]["label"], format!("{}… (cut: 100007 characters in all)", "x".repeat(200)));
+    }
+
+    #[test]
+    fn read_features_bounded_redaction_matches_full_excerpt() {
+        let mut s = Session::new(rustgis_engine::Project::default());
+        let id = s
+            .run(
+                "connection.new",
+                &json!({"kind":"wms","address":"https://excerpt-width.example.invalid/wms","auth":"header","keyName":"X-Key"}),
+            )
+            .unwrap()["id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let mut mismatches = Vec::new();
+        for marker in ["fake004", "synthetic-marker-for-width-check"] {
+            s.run("connection.login", &json!({"id":id,"apiKey":marker})).unwrap();
+            for stored_len in [100, 198, 200, 201, 237, 1_000] {
+                // The marker always fits wholly within the original excerpt.
+                let stored = format!("{marker}{}", "é".repeat(stored_len - marker.len()));
+                let full = public_text(stored.clone());
+                let mut chars = full.chars();
+                let mut expected: String = chars.by_ref().take(200).collect();
+                if chars.next().is_some() {
+                    expected.push_str(&format!("… (cut: {stored_len} characters in all)"));
+                }
+                if public_attribute_text(&stored) != expected {
+                    mismatches.push((marker.len(), stored_len));
+                }
+            }
+        }
+        assert!(mismatches.is_empty(), "wrong excerpt for marker length and stored length {mismatches:?}");
     }
 
     #[test]
