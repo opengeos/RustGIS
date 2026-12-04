@@ -384,7 +384,7 @@ pub(crate) fn notice_agent_access_upgrade(app: &mut RustGisApp) {
         return;
     }
     app.session.notify(
-        tl!("Agent windows now start at Ask. To use automatic approval, choose Full access under Agent window access in the Assistant settings."),
+        tl!("Agent windows now start at Ask. To use automatic approval, choose Full access under Agent access in the Assistant settings."),
         false,
     );
     save_pref(app, LEGACY_AGENTS_AUTO, "off");
@@ -601,7 +601,8 @@ pub(crate) fn ensure_loaded(app: &mut RustGisApp, ctx: &egui::Context) {
     app.assistant.skills_rev = rustgis_engine::plugins::revision();
     #[cfg(not(target_arch = "wasm32"))]
     if app.assistant.local_agents {
-        agent.set_harnesses(rustgis_assistant::acp::installed().0.into_iter().map(|(spec, _)| spec).collect());
+        let (found, _) = app.assistant.agents_found.get_or_insert_with(rustgis_assistant::acp::installed);
+        agent.set_harnesses(found.iter().map(|(spec, _)| *spec).collect());
     }
     app.assistant.agent = Some(agent);
 }
@@ -620,7 +621,8 @@ pub(crate) fn toggle_settings(app: &mut RustGisApp) {
         app.assistant.settings_pending = None;
         // Asked for from the connect view: the settings show, whether or not they were open
         // under it.
-        if std::mem::take(&mut app.connect.view) {
+        if std::mem::take(&mut app.connect.view) || !app.assistant.settings {
+            app.assistant.agents_found = None;
             app.assistant.settings = true;
             return;
         }

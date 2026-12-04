@@ -76,9 +76,10 @@ message is all the assistant sees.\n\nTask: ";
 
 /// What a follow-up task is introduced with.
 const FOLLOW_UP: &str = "Follow-up task from RustGIS's assistant (the same map; end with a short report again):\n\n";
+const DIRECT_BRIEF: &str = "You are chatting with the user in RustGIS. Use the rustgis MCP server to work on the open map. The user sees your replies and can approve your requests in the chat pane.\n\n";
 
 /// Who is talking to the ACP agent.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Conversation {
     Delegated,
     Direct,
@@ -186,7 +187,8 @@ pub struct Session {
     label: String,
     task: String,
     conversation: Conversation,
-    started: web_time::Instant,
+    startup_timeout: Option<(web_time::Instant, String)>,
+    prompt_released: bool,
     cwd: String,
     mcp: Vec<String>,
     phase: Phase,
@@ -258,7 +260,8 @@ impl Session {
             label: label.into(),
             task: task.into(),
             conversation,
-            started: web_time::Instant::now(),
+            startup_timeout: None,
+            prompt_released: false,
             cwd: cwd.into(),
             mcp,
             phase: Phase::Initializing,
@@ -402,9 +405,7 @@ impl Session {
                 self.mode = result.pointer("/modes/currentModeId").and_then(Value::as_str).map(str::to_string);
                 let brief = match self.conversation {
                     Conversation::Delegated => BRIEF,
-                    Conversation::Direct => {
-                        "You are chatting with the user in RustGIS. Use the rustgis MCP server to work on the open map. The user sees your replies and can approve your requests in the chat pane.\n\n"
-                    }
+                    Conversation::Direct => DIRECT_BRIEF,
                 };
                 let prompt = rpc(
                     PROMPT,
@@ -493,7 +494,10 @@ impl Session {
             return Vec::new();
         }
         match self.ready(upgrade) {
-            Ready::Now => self.queued.take().into_iter().collect(),
+            Ready::Now => {
+                self.prompt_released = true;
+                self.queued.take().into_iter().collect()
+            }
             Ready::Switch(mode) => match self.switch_mode(mode) {
                 Some(line) => vec![line],
                 None => {
@@ -566,14 +570,18 @@ impl Session {
         (out, events)
     }
 
+    /// Bound startup for a direct chat that can start without downloading an adapter.
+    pub fn limit_startup(&mut self, report: String) {
+        self.startup_timeout = Some((web_time::Instant::now() + web_time::Duration::from_secs(120), report));
+    }
+
     /// Retire a session after an unanswered startup or mode negotiation. A timed-out request can still
     /// change the agent's mode later, so this session must never receive another task.
     pub fn poll(&mut self) -> Vec<Event> {
-        if matches!(self.phase, Phase::Initializing | Phase::Starting) && self.started.elapsed() >= web_time::Duration::from_secs(120) {
-            return self.finish_with(
-                format!("{} did not finish starting. Check that it can run in a terminal, then try again.", self.label),
-                true,
-            );
+        if matches!(self.phase, Phase::Initializing | Phase::Starting)
+            && let Some((_, report)) = self.startup_timeout.take_if(|(at, _)| web_time::Instant::now() >= *at)
+        {
+            return self.finish_with(report, true);
         }
         if !self.asked_mode.as_ref().is_some_and(|a| a.started.elapsed() >= web_time::Duration::from_secs(60)) {
             return Vec::new();
@@ -701,6 +709,7 @@ impl Session {
         self.last.clear();
         let message = match self.conversation {
             Conversation::Delegated => format!("{FOLLOW_UP}{task}"),
+            Conversation::Direct if !self.prompt_released => format!("{DIRECT_BRIEF}{task}"),
             Conversation::Direct => task.to_string(),
         };
         let prompt = rpc(self.prompt_id, "session/prompt", json!({"sessionId": sid, "prompt": [{"type": "text", "text": message}]}));
@@ -836,6 +845,23 @@ pub fn installed() -> Installed {
 #[cfg(test)]
 mod mode_tests {
     use super::*;
+
+    #[test]
+    fn a_refused_first_direct_prompt_keeps_its_introduction_for_the_retry() {
+        let (mut s, _) = Session::new_for("Agent", "First", "/w", vec![], false, Conversation::Direct);
+        s.line(r#"{"id":0,"result":{"protocolVersion":1}}"#);
+        let (out, events) = s.line(r#"{"id":1,"result":{"sessionId":"s","modes":{"currentModeId":"unknown","availableModes":[]}}}"#);
+        assert!(out.is_empty());
+        assert!(matches!(events.as_slice(), [Event::Done { error: true, .. }]));
+        s.set_auto(true);
+        let prompt_text =
+            |out: Vec<String>| serde_json::from_str::<Value>(&out[0]).unwrap()["params"]["prompt"][0]["text"].as_str().unwrap().to_owned();
+        let (out, _) = s.follow_up("Retry").unwrap();
+        assert_eq!(prompt_text(out), format!("{DIRECT_BRIEF}Retry"));
+        s.line(&format!(r#"{{"id":{},"result":{{"stopReason":"end_turn"}}}}"#, s.prompt_id));
+        let (out, _) = s.follow_up("Next").unwrap();
+        assert_eq!(prompt_text(out), "Next");
+    }
 
     #[test]
     fn a_timed_out_mode_request_retires_the_session_even_between_turns() {

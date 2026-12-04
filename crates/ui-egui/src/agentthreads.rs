@@ -7,6 +7,10 @@
 //! Threads end with a new conversation, when the user closes them, or after half an hour idle.
 
 use std::path::{Path, PathBuf};
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
+};
 use std::time::Duration;
 
 use egui::{Align, Layout, RichText, Ui, vec2};
@@ -123,9 +127,12 @@ pub struct Threads {
     runs: Vec<ThreadRun>,
     relay_ours: bool,
     pane: Option<Pane>,
-    /// A stopped startup has no receiver. Join its worker at shutdown so it can reap any
-    /// process that started after the receiver was dropped.
-    starting_jobs: Vec<std::thread::JoinHandle<()>>,
+    starting_jobs: Vec<StartupJob>,
+}
+
+struct StartupJob {
+    launch_claimed: Arc<AtomicBool>,
+    worker: std::thread::JoinHandle<()>,
 }
 
 impl Threads {
@@ -165,7 +172,11 @@ impl Drop for Threads {
         self.runs.clear();
         self.pane = None;
         for job in self.starting_jobs.drain(..) {
-            let _ = job.join();
+            // Claim the launch if the worker is still resolving paths or creating its work
+            // folder. It can finish on its own, but it can no longer spawn a child.
+            if job.launch_claimed.swap(true, Ordering::AcqRel) {
+                let _ = job.worker.join();
+            }
         }
         crate::localagents::finish_stops();
     }
@@ -206,7 +217,7 @@ pub fn poll(app: &mut RustGisApp, ctx: &egui::Context) {
         }
         let (done, asked) = t.chat.poll(&t.run, auto);
         if let Some((report, error)) = done {
-            t.window = !t.chat.requests.is_empty() || !t.run.map_approvals().is_empty();
+            t.window = !t.run.map_approvals().is_empty();
             reports.push((t.id.clone(), format!("{report}\n\n(Its files: {})", t.run.work.display()), error));
         } else if asked {
             t.window = true;
@@ -223,8 +234,9 @@ pub fn poll(app: &mut RustGisApp, ctx: &egui::Context) {
     for id in closed {
         close(app, &id);
     }
-    // Keep a report that could start a built-in turn until its chat is visible again.
-    if app.assistant.threads.pane.is_none() {
+    // Hold delegated reports only while the direct ACP session is active. The pane
+    // keeps its transcript after Stop, exit or closure, but that cannot block delivery.
+    if !app.assistant.threads.pane.as_ref().is_some_and(Pane::live) {
         deliver(app, ctx);
     }
 }
@@ -510,7 +522,12 @@ struct Pane {
     input: String,
     chat: Chat,
     run: Option<Run>,
-    starting: Option<std::sync::mpsc::Receiver<Result<PreparedRun, String>>>,
+    starting: Option<Starting>,
+}
+
+struct Starting {
+    result: std::sync::mpsc::Receiver<Result<PreparedRun, String>>,
+    message: String,
 }
 
 impl Pane {
@@ -554,34 +571,46 @@ pub(crate) fn stop_unavailable_pane(app: &mut RustGisApp) {
 fn poll_pane(app: &mut RustGisApp, ctx: &egui::Context) {
     use std::sync::mpsc::TryRecvError;
 
+    // Downloads can replace the project after the pre-relay check in the same frame.
+    stop_unavailable_pane(app);
     let Some(pane) = &mut app.assistant.threads.pane else { return };
     if !pane.live() {
         return;
     }
     let access = app.assistant.agents_access;
     if let Some(starting) = &pane.starting {
-        let landed = match starting.try_recv() {
+        let landed = match starting.result.try_recv() {
             Ok(result) => Some(result),
             Err(TryRecvError::Empty) => None,
             Err(TryRecvError::Disconnected) => Some(Err(tl!("The agent couldn't start. Try again.").into())),
         };
-        if let Some(result) = landed {
-            pane.starting = None;
+        if let Some(result) = landed
+            && let Some(starting) = pane.starting.take()
+        {
             match result.and_then(|prepared| prepared.begin(access)) {
-                Ok(run) => pane.run = Some(run),
+                Ok(run) => {
+                    if pane.input == starting.message {
+                        pane.input.clear();
+                    }
+                    pane.chat.task(starting.message);
+                    pane.run = Some(run);
+                }
                 Err(why) => pane.end(why),
             }
         }
     }
     if let Some(run) = &pane.run {
         let (done, _) = pane.chat.poll(run, access == AssistantAccess::Full);
-        if !pane.chat.working && run.finished() {
-            let message = done.map_or_else(|| tl!("The agent exited. Send a message to start a new session.").into(), |(report, _)| report);
-            pane.end(message);
-        } else if let Some((report, error)) = done
-            && (error || !matches!(pane.chat.feed.last(), Some(Feed::Said(text)) if *text == report))
-        {
-            pane.chat.feed(if error { Feed::Status(report) } else { Feed::Said(report) });
+        let finished = !pane.chat.working && run.finished();
+        if let Some((report, error)) = done {
+            if finished && error {
+                pane.end(report);
+            } else if error || !matches!(pane.chat.feed.last(), Some(Feed::Said(text)) if *text == report) {
+                pane.chat.feed(if error { Feed::Status(report) } else { Feed::Said(report) });
+            }
+        }
+        if finished && pane.live() {
+            pane.end(tl!("The agent exited. Send a message to start a new session."));
         } else if !pane.chat.working && pane.chat.since.elapsed() > IDLE_LIMIT {
             pane.end(tl!("The agent session closed after being idle. Send a message to start a new session."));
         }
@@ -598,7 +627,7 @@ fn send_to_pane(app: &mut RustGisApp, ctx: &egui::Context) {
     let access = app.assistant.agents_access;
     let Some(pane) = &mut app.assistant.threads.pane else { return };
     let task = pane.input.trim().to_owned();
-    if task.is_empty() || pane.chat.working {
+    if task.is_empty() || pane.chat.working || pane.starting.is_some() {
         return;
     }
     if let Some(run) = &pane.run {
@@ -625,8 +654,13 @@ fn send_to_pane(app: &mut RustGisApp, ctx: &egui::Context) {
     };
     let (sender, receiver) = std::sync::mpsc::sync_channel(1);
     let wake = ctx.clone();
+    let launch_claimed = Arc::new(AtomicBool::new(false));
+    let claim = launch_claimed.clone();
     let starting = std::thread::Builder::new().name("rustgis-agent-start".into()).spawn(move || {
         let result = launch_details(spec).and_then(|(command, cli, work)| {
+            if claim.swap(true, Ordering::AcqRel) {
+                return Err(tl!("Agent stopped. Send a message to start a new session.").into());
+            }
             // The frame applies the current level when it accepts this startup.
             Run::prepare(spec, &command, &task, &relay, &cli, work, AssistantAccess::Ask, wake.clone(), acp::Conversation::Direct)
         });
@@ -634,13 +668,12 @@ fn send_to_pane(app: &mut RustGisApp, ctx: &egui::Context) {
         wake.request_repaint();
     });
     match starting {
-        Ok(job) => {
+        Ok(worker) => {
             pane.opened = app.session.opened;
-            pane.chat.task(std::mem::take(&mut pane.input));
-            pane.starting = Some(receiver);
+            pane.starting = Some(Starting { result: receiver, message: pane.input.clone() });
             let jobs = &mut app.assistant.threads.starting_jobs;
-            jobs.retain(|j| !j.is_finished());
-            jobs.push(job);
+            jobs.retain(|j| !j.worker.is_finished());
+            jobs.push(StartupJob { launch_claimed, worker });
         }
         Err(why) => {
             pane.end(crate::thread_refused(&why));
@@ -649,58 +682,91 @@ fn send_to_pane(app: &mut RustGisApp, ctx: &egui::Context) {
     }
 }
 
-/// Chooses from the same catalog as the agent windows. Availability is checked when the user
-/// sends a message, so an installation or PATH change can be retried without resetting the chat.
-pub(crate) fn responder_picker(app: &mut RustGisApp, ui: &mut Ui) {
-    let enabled = !app.assistant.busy() && !app.assistant.waiting_to_send();
-    ui.add_enabled_ui(enabled, |ui| {
-        egui::ComboBox::from_id_salt("assistant_responder")
-            .selected_text(tl!("Built-in assistant"))
-            .height(260.0)
-            .show_ui(ui, |ui| {
-                if ui.selectable_label(true, tl!("Built-in assistant")).clicked() {
-                    ui.close();
-                }
-                for spec in acp::AGENTS {
-                    if ui.selectable_label(false, spec.label).clicked() {
-                        app.connect.view = false;
-                        app.assistant.threads.pane = Some(Pane::new(spec, app.session.opened));
-                        ui.close();
+/// Draws the model line as a menu when this computer has an agent to choose.
+pub(crate) fn responder_menu(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens, model: &str) -> bool {
+    let current = app.assistant.threads.pane.as_ref().map(|pane| pane.spec);
+    let can_switch = current.is_some() || (!app.assistant.busy() && !app.assistant.waiting_to_send());
+    let (found, _) = app.assistant.agents_found.get_or_insert_with(acp::installed);
+    if found.is_empty() && current.is_none() {
+        return false;
+    }
+
+    let shown = current.map_or_else(|| RichText::new(model).small().color(t.text_dim), |spec| RichText::new(spec.label).strong());
+    let mut choose_model = false;
+    let mut choose_agent = None;
+    egui::ComboBox::from_id_salt("assistant_responder")
+        .selected_text(shown)
+        .width(0.0)
+        .truncate()
+        .height(260.0)
+        .show_ui(ui, |ui| {
+            choose_model = ui.selectable_label(current.is_none(), model).clicked();
+            if !found.is_empty() {
+                ui.separator();
+                ui.label(RichText::new(tl!("Agents on this computer")).small().color(t.text_dim));
+                let font = egui::TextStyle::Button.resolve(ui.style());
+                for (spec, _) in found {
+                    let selected = current.is_some_and(|selected| selected.id == spec.id);
+                    let mut label = egui::text::LayoutJob::default();
+                    label.append(spec.label, 0.0, egui::TextFormat::simple(font.clone(), egui::Color32::PLACEHOLDER));
+                    label.append(tl!("— uses its own sign-in"), 6.0, egui::TextFormat::simple(font.clone(), t.text_dim));
+                    if ui.add_enabled(can_switch, egui::Button::selectable(selected, label)).accessible_name(spec.label).clicked()
+                        && !selected
+                    {
+                        choose_agent = Some(*spec);
                     }
                 }
-            })
-            .response
-            .accessible_name(tl!("Who answers"));
-    });
+            }
+        })
+        .response
+        .accessible_name(tl!("Who answers"));
+
+    if choose_model {
+        if current.is_some() {
+            use_builtin(app);
+            ui.ctx().request_repaint();
+        } else {
+            crate::assistant::toggle_settings(app);
+        }
+    } else if let Some(spec) = choose_agent {
+        use_builtin(app);
+        app.connect.view = false;
+        app.assistant.threads.pane = Some(Pane::new(spec, app.session.opened));
+        ui.ctx().request_repaint();
+    }
+    true
 }
 
 /// Draws the selected local agent's conversation in place of the built-in one.
 pub(crate) fn show_pane(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) -> bool {
     let Some(pane) = &app.assistant.threads.pane else { return false };
-    let (mut back, mut send, mut stop) = (false, false, false);
+    let (mut send, mut stop) = (false, false);
     let mut access = None;
-    let label = pane.spec.label;
-    let busy = pane.chat.working;
+    let spec = pane.spec;
+    let live = pane.live();
+    let busy = pane.chat.working || pane.starting.is_some();
     let frame = egui::Frame::NONE.inner_margin(egui::Margin::symmetric(10, 6));
     frame.show(ui, |ui| {
-        ui.horizontal_wrapped(|ui| {
-            ui.label(RichText::new(label).strong());
-            back = ui.small_button(tl!("Built-in assistant")).on_hover_text(tl!("Switch back to the built-in assistant")).clicked();
-            if busy {
-                stop = ui.button(tl!("Stop")).clicked();
-            }
+        ui.horizontal(|ui| {
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if live {
+                    stop = ui.button(tl!("Stop")).clicked();
+                }
+                ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                    let model = crate::assistantpane::model_label(app);
+                    responder_menu(app, ui, t, &model);
+                });
+            });
         });
         ui.label(RichText::new(tl!("Uses its own sign-in, limits and costs.")).small().color(t.text_dim));
-        access = crate::assistant::outside_access_picker(ui, tl!("Agent window access"), app.assistant.agents_access);
+        access = crate::assistant::outside_access_picker(ui, tl!("Agent access"), app.assistant.agents_access);
         if app.assistant.agents_access == AssistantAccess::Full {
             ui.label(
                 RichText::new(tl!("The agent's requests that offer a one-time approval are allowed automatically.")).small().color(t.red),
             );
         }
     });
-    if back {
-        use_builtin(app);
-        ui.ctx().request_repaint();
+    if app.assistant.threads.pane.as_ref().is_none_or(|pane| pane.spec.id != spec.id) {
         return true;
     }
     if let Some(access) = access {
@@ -753,6 +819,13 @@ pub(crate) fn show_pane(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) -> bool {
 }
 
 #[cfg(test)]
+pub(crate) fn installed_fixture() -> acp::Installed {
+    let goose = AgentSpec::from_id("goose").unwrap();
+    let claude = AgentSpec::from_id("claude-code").unwrap();
+    (vec![(goose, vec!["fixture".into()])], vec![claude])
+}
+
+#[cfg(all(test, target_os = "linux"))]
 pub(crate) fn pane_fixture(app: &mut RustGisApp) {
     if let Some(spec) = AgentSpec::from_id("goose") {
         let mut pane = Pane::new(spec, app.session.opened);
@@ -786,29 +859,137 @@ mod tests {
         }
     }
 
-    #[test]
-    fn agent_pane_asks_stops_and_returns_to_the_builtin_draft() {
-        let relay = rustgis_assistant::relay::Relay::start(0).unwrap();
-        let mut app = RustGisApp::with_sample();
+    fn assistant_harness(mut app: RustGisApp) -> Harness<'static, RustGisApp> {
         app.connect.detected = Some(Vec::new());
-        app.assistant.input = "Keep this draft".into();
-        app.relay = Some(relay.clone());
+        let config = rustgis_assistant::Config { model: "map-helper".into(), ..rustgis_assistant::Config::from_env("custom") };
+        app.assistant.agent = Some(rustgis_assistant::Agent::new(config, &app.session));
+        app.assistant.loaded = true;
         app.run("ui.pane.assistant", Value::Null).unwrap();
-        let mut h = Harness::builder().with_size(vec2(1400.0, 860.0)).build_ui_state(
+        Harness::builder().with_size(vec2(1400.0, 860.0)).build_ui_state(
             |ui, app: &mut RustGisApp| {
                 let ctx = ui.ctx().clone();
                 app.logic(&ctx);
                 app.ui(ui);
             },
             app,
-        );
+        )
+    }
+
+    #[test]
+    fn no_runnable_agent_keeps_the_model_line_as_the_settings_shortcut() {
+        let mut app = RustGisApp::with_sample();
+        let (_, need_node) = installed_fixture();
+        app.assistant.agents_found = Some((Vec::new(), need_node));
+        let mut h = assistant_harness(app);
         h.run_steps(3);
+        assert!(h.query_by_label("Who answers").is_none());
+        assert!(h.query_by_label("Agents on this computer").is_none());
+        h.get_by_label("OpenAI-compatible · map-helper").click();
+        h.run_steps(3);
+        assert!(h.state().assistant.settings);
+    }
+
+    #[test]
+    fn closing_the_pane_releases_queued_delegation_reports() {
+        use rustgis_assistant::{Agent, Config, Entry, HttpResponse, Step, provider::Pause};
+        use serde_json::json;
+
+        let mut app = RustGisApp::with_sample();
+        let mut agent = Agent::new(
+            Config { model: "fixture".into(), key: "fixture".into(), pause: Pause::Never, ..Config::from_env("openai") },
+            &app.session,
+        );
+        let spec = AgentSpec::from_id("goose").unwrap();
+        agent.set_harnesses(vec![spec]);
+        agent.set_agents_auto(true);
+        assert!(matches!(agent.ask("Delegate a task", &app.session), Step::Send(_)));
+        let response = |message: Value| {
+            Ok(HttpResponse { status: 200, body: json!({"choices": [{"message": message}]}).to_string().into_bytes(), headers: vec![] })
+        };
+        let call = json!({"role": "assistant", "content": null, "tool_calls": [{
+            "id": "d", "type": "function", "function": {
+                "name": "delegate", "arguments": json!({"agent": "goose", "task": "Look"}).to_string()
+            }
+        }]});
+        assert!(matches!(agent.receive(agent.generation(), response(call), &mut app.session), Step::Send(_)));
+        assert_eq!(
+            agent.receive(agent.generation(), response(json!({"role": "assistant", "content": "Delegated."})), &mut app.session),
+            Step::Done
+        );
+        let delegation = agent.take_delegations().pop().unwrap();
+        agent.thread_report(&delegation.thread, "Looked from the agent window.".into(), false);
+        app.assistant.agent = Some(agent);
+        app.services.http = Some(Box::new(|_, _| {}));
+        app.relay = Some(rustgis_assistant::relay::Relay::start(0).unwrap());
+        app.run("ui.pane.assistant", Value::Null).unwrap();
+        let mut pane = Pane::new(spec, app.session.opened);
+        let (_sender, receiver) = std::sync::mpsc::sync_channel(1);
+        pane.starting = Some(Starting { result: receiver, message: "Waiting".into() });
+        app.assistant.threads.pane = Some(pane);
+        let ctx = egui::Context::default();
+
+        let reported = |app: &RustGisApp| {
+            app.assistant
+                .messages()
+                .iter()
+                .any(|entry| matches!(entry, Entry::Note(note) if note.to_string().contains("Looked from the agent window.")))
+        };
+        poll(&mut app, &ctx);
+        assert!(!reported(&app), "the direct session is still active");
+        app.run("ui.pane.assistant", Value::Null).unwrap();
+        stop_unavailable_pane(&mut app);
+        assert!(in_pane(&app), "closing the pane keeps its transcript");
+        poll(&mut app, &ctx);
+        assert!(reported(&app), "the ended session no longer holds the report");
+    }
+
+    #[test]
+    fn failed_or_stale_start_leaves_the_draft_available() {
+        let mut app = RustGisApp::with_sample();
+        app.relay = Some(rustgis_assistant::relay::Relay::start(0).unwrap());
+        app.run("ui.pane.assistant", Value::Null).unwrap();
+        let ctx = egui::Context::default();
+        let mut pane = Pane::new(AgentSpec::from_id("goose").unwrap(), app.session.opened);
+        let ready_failure = || {
+            let (sender, receiver) = std::sync::mpsc::sync_channel(1);
+            assert!(sender.try_send(Err("Fixture launch failed".into())).is_ok());
+            Starting { result: receiver, message: "Original question".into() }
+        };
+        pane.input = "Edit made during startup".into();
+        pane.starting = Some(ready_failure());
+        app.assistant.threads.pane = Some(pane);
+        poll_pane(&mut app, &ctx);
+        let pane = app.assistant.threads.pane.as_mut().unwrap();
+        assert_eq!(pane.input, "Edit made during startup");
+        assert!(matches!(pane.chat.feed.last(), Some(Feed::Status(text)) if text == "Fixture launch failed"));
+
+        pane.starting = Some(ready_failure());
+        pane.opened = app.session.opened.wrapping_add(1);
+        poll_pane(&mut app, &ctx);
+        let pane = app.assistant.threads.pane.as_ref().unwrap();
+        assert!(!pane.live());
+        assert!(matches!(pane.chat.feed.last(), Some(Feed::Status(text)) if text.starts_with("Agent stopped.")));
+    }
+
+    #[test]
+    fn agent_pane_asks_stops_and_returns_to_the_builtin_draft() {
+        let relay = rustgis_assistant::relay::Relay::start(0).unwrap();
+        let mut app = RustGisApp::with_sample();
+        app.assistant.agents_found = Some(installed_fixture());
+        app.assistant.input = "Keep this draft".into();
+        app.relay = Some(relay.clone());
+        let mut h = assistant_harness(app);
+        h.run_steps(3);
+        assert!(!h.state().assistant.local_agents);
         h.get_by_label("Who answers").click();
         h.run_steps(3);
+        h.get_by_label("Agents on this computer");
+        assert!(h.query_by_label("Codex").is_none(), "missing agent");
+        assert!(h.query_by_label("Claude Code").is_none(), "adapter cannot run without Node.js");
         h.get_by_label("goose").click();
         h.run_steps(3);
         assert!(in_pane(h.state()));
-        h.get_by_label("Agent window access");
+        h.get_by_label("Agent access");
         assert!(h.query_by_label("Assistant settings").is_none());
 
         // Submit a prepared child in place of a user's installed executable. The pane must
@@ -831,21 +1012,65 @@ mod tests {
         .unwrap();
         let (sender, receiver) = std::sync::mpsc::sync_channel(1);
         assert!(sender.try_send(Ok(prepared)).is_ok());
-        pane.chat.task("ASK".into());
-        pane.starting = Some(receiver);
+        pane.input = "ASK".into();
+        pane.starting = Some(Starting { result: receiver, message: "ASK".into() });
 
         wait_for(&mut h, "An agent on this computer asks to:");
         h.get_by_label("Decline").click();
         wait_for(&mut h, "Declined.");
         h.state_mut().assistant.threads.pane.as_mut().unwrap().input = "HANG".into();
         h.step();
+        h.get_by_label("Stop");
         h.get_by_label("Send").click();
         wait_for(&mut h, "• Working forever");
         h.get_by_label("Stop").click();
         h.run_steps(3);
         assert!(!h.state().assistant.threads.pane.as_ref().unwrap().live());
         h.get_by_label("Agent stopped. Send a message to start a new session.");
-        h.get_by_label("Built-in assistant").click();
+
+        // Let the child finish and exit before the next frame sees either event.
+        let ctx = h.ctx.clone();
+        let pane = h.state_mut().assistant.threads.pane.as_mut().unwrap();
+        let run = Run::prepare(
+            pane.spec,
+            &crate::localagents::fixture_command(&exe),
+            "ANSWER_AND_EXIT",
+            &relay,
+            &exe,
+            work.path().to_path_buf(),
+            AssistantAccess::Ask,
+            ctx,
+            acp::Conversation::Direct,
+        )
+        .unwrap()
+        .begin(AssistantAccess::Ask)
+        .unwrap();
+        let until = std::time::Instant::now() + Duration::from_secs(10);
+        while !run.finished() {
+            assert!(std::time::Instant::now() < until, "fake agent did not exit");
+            std::thread::sleep(Duration::from_millis(10)); // test-wait: wait for process exit before polling the pane
+        }
+        pane.chat.task("Please finish".into());
+        pane.run = Some(run);
+        wait_for(&mut h, "The agent exited. Send a message to start a new session.");
+        assert_eq!(
+            h.state()
+                .assistant
+                .threads
+                .pane
+                .as_ref()
+                .unwrap()
+                .chat
+                .feed
+                .iter()
+                .filter(|line| { matches!(line, Feed::Said(text) | Feed::Status(text) if text == "Did the task.") })
+                .count(),
+            1,
+            "an answer is shown once, as a reply"
+        );
+        h.get_by_label("Who answers").click();
+        h.run_steps(3);
+        h.get_by_label("OpenAI-compatible · map-helper").click();
         h.run_steps(3);
         assert!(!in_pane(h.state()));
         assert_eq!(h.state().assistant.input, "Keep this draft");

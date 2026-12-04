@@ -45,11 +45,19 @@ pub(crate) struct PreparedRun {
     ready: SyncSender<()>,
     run: Run,
     init: String,
+    startup_limit: Option<&'static str>,
 }
 
 impl PreparedRun {
     pub(crate) fn begin(self, access: AssistantAccess) -> Result<Run, String> {
         self.run.set_access(access);
+        if let Some(agent) = self.startup_limit {
+            let report = crate::i18n::fmt(
+                "{agent} did not finish starting. Check that it can run in a terminal, then try again.",
+                &[("agent", agent)],
+            );
+            self.run.session.lock().map_err(|_| crate::tl!("The agent stopped before it could start."))?.limit_startup(report);
+        }
         send(&self.run.stdin, &self.init)?;
         self.ready.try_send(()).map_err(|_| crate::tl!("The agent stopped before it could start.").to_string())?;
         Ok(self.run)
@@ -167,8 +175,10 @@ impl Run {
             "--token-file".into(),
             grant.token_file().display().to_string(),
         ];
-        let (session, init) = acp::Session::new_for(spec.label, task, &work.display().to_string(), mcp, auto, conversation);
         let (program, args) = command.split_first().ok_or("no command")?;
+        let (session, init) = acp::Session::new_for(spec.label, task, &work.display().to_string(), mcp, auto, conversation);
+        let downloads_adapter = spec.adapter.is_some() && std::path::Path::new(program).file_stem().is_some_and(|s| s == "npx");
+        let startup_limit = (conversation == acp::Conversation::Direct && !downloads_adapter).then_some(spec.label);
         let mut cmd = Command::new(program);
         cmd.args(args).current_dir(&work).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
         // Its own process group, so stopping it stops what it started (Unix).
@@ -295,7 +305,7 @@ impl Run {
                 push(new);
             })
             .map_err(refused)?;
-        Ok(PreparedRun { ready, run, init })
+        Ok(PreparedRun { ready, run, init, startup_limit })
     }
 
     /// What it did and asked since last asked, including an unanswered mode-change timeout.
@@ -596,6 +606,9 @@ mod tests {
                         send(&mut out, say("the task."));
                     }
                     send(&mut out, json!({"jsonrpc": "2.0", "id": id, "result": {"stopReason": "end_turn"}}));
+                    if task.contains("ANSWER_AND_EXIT") {
+                        return;
+                    }
                 }
                 _ => {}
             }

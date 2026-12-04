@@ -98,18 +98,25 @@ assistant hands tasks to. Handing one a task still asks unless you turned that o
 
 ## Chat with an installed agent
 
-On a computer, open **Built-in assistant** at the top of the chat pane and choose an
-agent. Send a message to start it. Install the agent and sign in through its own app
-or terminal first. It uses its own account, limits and costs. Claude Code and Codex
-use the same ACP adapters as agent windows.
+On a computer, open the model name at the top of the chat pane and choose an agent under
+**Agents on this computer**. This section appears when RustGIS finds an agent that can run.
+If you install an agent or its adapter while RustGIS is open, open Assistant settings to
+refresh the list. Install `rustgis-cli` beside the desktop app, or use the standard macOS CLI
+installation in [Installation](../installation.md).
 
-The chat shows the agent's steps and asks for approvals there. **Agent window access**
+Sign in through the agent's own app or terminal first. The agent uses its own account,
+limits and costs. Sending a message starts the agent you chose. The **Let the assistant
+hand tasks to agents on this computer** setting controls delegation by the built-in
+assistant. Claude Code and Codex use the same ACP adapters as agent windows.
+
+The chat shows the agent's steps and asks for approvals there. **Agent access**
 applies both here and in agent windows. The agent's own shell, files and web access
 follow its permissions. You can undo project edits made through RustGIS commands.
 
 **Stop** ends the agent session. The next message starts a fresh session. Closing the
-pane or opening another project also ends the session. Click **Built-in assistant**
-to return to the built-in conversation. The browser and phone use the built-in assistant.
+pane or opening another project also ends the session. Open the agent's name in the header
+and choose your model to return to the built-in conversation. The browser and phone use the
+built-in assistant.
 
 ## Connect my agent
 
@@ -475,7 +482,7 @@ works on the map open here through RustGIS's tools, and with its own: calling a 
 doesn't have, running a script, writing files. It suits tasks RustGIS's own tools can't do.
 
 It is off until you turn it on: in the settings, tick **Let the assistant hand tasks to agents on
-this computer**. The settings list the agents found. Starting a task or sending a follow-up waits for your approval in the assistant, unless Agent window access is set to Full access. Then ask, for example: "Have Claude Code
+this computer**. The settings list the agents found. Starting a task or sending a follow-up waits for your approval in the assistant, unless **Agent access** is set to **Full access**. Then ask, for example: "Have Claude Code
 fetch the USGS stream gauges in Texas and add them to the map."
 
 - **It works in the background.** The assistant hands over the task and carries on talking with
@@ -489,7 +496,7 @@ fetch the USGS stream gauges in Texas and add them to the map."
 - **You approve what it does.** Each action the agent asks to take (a command, a web request, a
   file it writes) waits for **Allow**, **Always allow** (when the agent offers it) or
   **Decline** in its window. **Allow** never becomes a persistent approval: if no once-only
-  option exists, use the explicitly labelled **Always allow** or decline. **Agent window access**
+  option exists, use the explicitly labelled **Always allow** or decline. **Agent access**
   at **Full access** automatically accepts requests that offer one-time approval and selects
   the agent's full-access mode where available. Choose it only for an agent you trust.
   At **Ask** or **Project folder**, RustGIS confirms an asking or read-only mode before starting

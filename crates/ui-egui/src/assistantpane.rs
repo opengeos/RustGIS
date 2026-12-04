@@ -11,6 +11,14 @@ use crate::assistant::{self, Approval, FIELDS, key_loading, save_pref, send};
 use crate::theme::{Tokens, regular, semibold};
 use crate::{RustGisApp, icons};
 
+/// The configured model as it appears in the pane header and the responder menu.
+pub(crate) fn model_label(app: &RustGisApp) -> String {
+    app.assistant.config().map_or_else(
+        || tl!("Configure a model").into(),
+        |config| format!("{} · {}", tl!(provider::preset(&config.provider).map_or("", |p| p.label)), config.model),
+    )
+}
+
 /// Example requests offered in an empty conversation.
 const SUGGESTIONS: &[&str] = &[
     "Which 5 countries have the largest GDP?",
@@ -33,11 +41,6 @@ pub fn show(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
     // The model and settings, at the top.
     egui::Frame::NONE.inner_margin(egui::Margin::symmetric(10, 6)).show(ui, |ui| {
         ui.horizontal(|ui| {
-            let (label, model) = app
-                .assistant
-                .config()
-                .map(|c| (provider::preset(&c.provider).map_or("", |p| p.label), c.model.clone()))
-                .unwrap_or_default();
             let (r, _) = ui.allocate_exact_size(vec2(16.0, 16.0), egui::Sense::hover());
             icons::paint(ui.painter(), r, "assistant", t.text_dim, t.accent);
             // The buttons first: the model's name is cut to the room they leave.
@@ -59,7 +62,15 @@ pub fn show(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
                     assistant::compact(app, &ctx);
                 }
                 ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
-                    let label = RichText::new(format!("{} · {}", tl!(label), model)).small().color(t.text_dim);
+                    let model = model_label(app);
+                    #[cfg(not(target_arch = "wasm32"))]
+                    if app.touch.is_none()
+                        && !cfg!(any(target_os = "android", target_os = "ios"))
+                        && crate::agentthreads::responder_menu(app, ui, t, &model)
+                    {
+                        return;
+                    }
+                    let label = RichText::new(model).small().color(t.text_dim);
                     if ui
                         .add(egui::Label::new(label).truncate().sense(egui::Sense::click()))
                         .on_hover_text(tl!("The model answering; click to change it"))
@@ -71,17 +82,6 @@ pub fn show(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
                 });
             });
         });
-        // In a short pane, open settings or a pending approval need this room for the composer.
-        if !short || (!app.assistant.settings && assistant::pending(app).is_none()) {
-            #[cfg(not(target_arch = "wasm32"))]
-            if app.touch.is_none() && !cfg!(any(target_os = "android", target_os = "ios")) {
-                crate::agentthreads::responder_picker(app, ui);
-            } else {
-                ui.label(RichText::new(tl!("Built-in assistant")).small().color(t.text_dim));
-            }
-            #[cfg(target_arch = "wasm32")]
-            ui.label(RichText::new(tl!("Built-in assistant")).small().color(t.text_dim));
-        }
         // Connection setup starts from the conversation. Settings and a pending approval in a
         // short pane need that row for the composer.
         #[cfg(not(target_arch = "wasm32"))]
@@ -103,11 +103,6 @@ pub fn show(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
     }
     // The composer first, so tall settings scroll above it instead of running under it.
     composer_panel(app, ui, t, busy, &ctx);
-    // Closed settings look for the agents again when they next open.
-    #[cfg(not(target_arch = "wasm32"))]
-    if !app.assistant.settings {
-        app.assistant.agents_found = None;
-    }
     if app.assistant.settings {
         // The conversation keeps room for a few lines below, where it scrolls; in a short pane,
         // less, so the settings keep most of it. An action waiting for approval is already
@@ -628,8 +623,8 @@ fn local_agents_setting(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
                 .color(t.amber),
         );
     }
-    if app.assistant.local_agents {
-        if let Some(level) = assistant::outside_access_picker(ui, tl!("Agent window access"), app.assistant.agents_access) {
+    if app.assistant.local_agents || !found.is_empty() {
+        if let Some(level) = assistant::outside_access_picker(ui, tl!("Agent access"), app.assistant.agents_access) {
             assistant::set_agent_window_access(app, level);
         }
         ui.label(
@@ -637,9 +632,7 @@ fn local_agents_setting(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
         );
         if app.assistant.agents_access == AssistantAccess::Full {
             ui.label(
-                RichText::new(tl!("Agent windows also automatically allow requests from the agent that offer a one-time approval."))
-                    .small()
-                    .color(t.red),
+                RichText::new(tl!("The agent's requests that offer a one-time approval are allowed automatically.")).small().color(t.red),
             );
         }
     }
@@ -817,7 +810,7 @@ fn access_row(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
             ui,
             |ui| {
                 ui.horizontal_wrapped(|ui| {
-                    ui.label(RichText::new(tl!("Built-in assistant has full access")).small().color(t.red))
+                    ui.label(RichText::new(tl!("Assistant has full access")).small().color(t.red))
                         .on_hover_text(assistant::access_explanation(held));
                     if ui.small_button(tl!("Back to Ask")).clicked() {
                         chosen = AssistantAccess::Ask;
@@ -3050,7 +3043,7 @@ pub(crate) mod tests {
 
         let access_in_window = |h: &egui_kittest::Harness<'_, RustGisApp>, access| {
             if access == AssistantAccess::Full {
-                assert!(in_window(h, "Built-in assistant has full access"));
+                assert!(in_window(h, "Assistant has full access"));
                 assert!(in_window(h, "Back to Ask"));
             } else {
                 assert!(h.query_by_label("Back to Ask").is_none());
@@ -3200,7 +3193,7 @@ pub(crate) mod tests {
             (assistant::access(app), app.assistant.agent.as_ref().unwrap().access())
         };
         assert_eq!(level(&h), (AssistantAccess::Ask, AssistantAccess::Ask), "a launch never restores full access");
-        const SAID: &str = "Built-in assistant has full access";
+        const SAID: &str = "Assistant has full access";
         assert!(h.query_by_label(SAID).is_none() && h.query_by_label("Assistant: full access").is_none());
         let choose = |h: &mut egui_kittest::Harness<'_, RustGisApp>| {
             h.get_by_role_and_label(egui::accesskit::Role::ComboBox, "Access").click();
