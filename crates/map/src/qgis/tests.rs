@@ -4083,7 +4083,8 @@ fn a_two_and_a_half_d_renderer_is_an_extrusion() {
     let mut report = Report::default();
     s.check_extrusion(&mut l, "polygons", &mut report);
     assert!(report.notes.is_empty(), "{:?}", report.notes);
-    // A layer read in place holds only its view's rows: said, without a count.
+    // A layer read in place holds only its view's rows: said, without a count. Its source not
+    // open yet (none here), its units are taken as metres, said.
     l.dataset.features.clear();
     l.source = Some(Default::default());
     let mut report = Report::default();
@@ -4092,6 +4093,7 @@ fn a_two_and_a_half_d_renderer_is_an_extrusion() {
     assert_eq!(
         texts(&report),
         [
+            "its 2.5D height, taken as metres (the layer's source isn't open to say its units)",
             "the 2.5D height of features whose `value` is no number above 0, if there are any (not counted: the layer is read in place): drawn flat"
         ]
     );

@@ -599,10 +599,21 @@ impl Style {
     /// the layer isn't raised in the end, once whatever left it flat.
     pub fn check_extrusion(&self, layer: &mut crate::Layer, name: &str, report: &mut Report) {
         let Some(Some(x)) = &self.extrusion else { return };
-        let crs = layer.dataset.coord_crs();
+        // The system its rows are held in: a layer read in place holds its source's (the file's
+        // own, longitude/latitude for a database's), which its rows take only at its first view.
+        let crs = match &layer.source {
+            Some(src) if !src.is_open() => {
+                if layer.geometry_type() == rustgis_data::GeometryType::Polygon {
+                    report.approximated(name, "its 2.5D height, taken as metres (the layer's source isn't open to say its units)");
+                }
+                None
+            }
+            Some(src) => Some(src.coord_crs()),
+            None => Some(layer.dataset.coord_crs()),
+        };
         let flat = if layer.geometry_type() != rustgis_data::GeometryType::Polygon {
             "its 2.5D renderer, which raises only polygons".to_string()
-        } else if crs.is_geographic() {
+        } else if crs.is_some_and(|c| c.is_geographic()) {
             "its 2.5D height, in degrees as the layer's coordinates are: drawn flat".to_string()
         } else if let Some(f) = x.field.as_deref().filter(|f| layer.dataset.field_index(f).is_none()) {
             format!("its 2.5D height from the field `{f}`, which the layer hasn't: drawn flat")
@@ -625,7 +636,7 @@ impl Style {
                     );
                 }
             }
-            let unit = crs.metres_per_unit();
+            let unit = crs.map_or(1.0, |c| c.metres_per_unit());
             if let Some(l) = layer.extrusion.as_mut()
                 && unit != 1.0
             {
