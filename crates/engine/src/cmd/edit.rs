@@ -622,6 +622,9 @@ pub(crate) struct WriteLosses {
     unread: usize,
     /// Each kind of error met, in the order met: how many rows, and the first [`LISTED_ROWS`].
     errors: Vec<(rustgis_data::query::Fault, usize, Vec<usize>)>,
+    /// Rows without a cell for the field, whose result was left out: how many, and the first
+    /// [`LISTED_ROWS`].
+    unwritten: (usize, Vec<usize>),
     /// Each row and kind of loss counted, for an edit that may write a row more than once
     /// ([`once_per_row`]); none where each row is written once (Calculate Field), so nothing
     /// grows with the rows.
@@ -636,6 +639,8 @@ enum Loss {
     Cut(Cut),
     Unread,
     Error(rustgis_data::query::Fault),
+    /// The row has no cell for the field.
+    Unwritten,
 }
 
 impl Loss {
@@ -651,6 +656,7 @@ impl Loss {
             Loss::Cut(Cut::Rounded) => PreviewLoss::Rounded,
             Loss::Unread => PreviewLoss::Unheld,
             Loss::Error(fault) => PreviewLoss::Error(fault),
+            Loss::Unwritten => return None,
         })
     }
 }
@@ -728,9 +734,21 @@ impl WriteLosses {
                     }
                     None => self.errors.push((fault, 1, vec![row])),
                 },
+                Loss::Unwritten => {}
             }
         }
         value
+    }
+
+    /// Counts row `row`'s result as left out: the row has no cell for the field.
+    pub(crate) fn unwritten(&mut self, row: usize) {
+        if !self.first(row, Loss::Unwritten) {
+            return;
+        }
+        self.unwritten.0 += 1;
+        if self.unwritten.1.len() < LISTED_ROWS {
+            self.unwritten.1.push(row);
+        }
     }
 
     /// What a tally of one row's write says, as a preview names it, in the order [`held`] gives
@@ -765,6 +783,21 @@ impl WriteLosses {
             out.push((
                 LossCode::DroppedValue,
                 format!("{english}: '{field}' is null in {}, whose result isn't a {} value", rows(self.unread), ty.label()).into(),
+            ));
+        }
+        let (n, listed) = &self.unwritten;
+        if *n > 0 {
+            let numbers: Vec<String> = listed.iter().map(|r| r.saturating_add(1).to_string()).collect();
+            let more = if *n > listed.len() { "…" } else { "" };
+            let (rows_word, has) = if *n == 1 { ("row", "has") } else { ("rows", "have") };
+            out.push((
+                LossCode::DroppedCalculationResult,
+                format!(
+                    "{english}: {} {has} no value for '{field}', so the result was left out there ({rows_word} {}{more})",
+                    rows(*n),
+                    numbers.join(", ")
+                )
+                .into(),
             ));
         }
         for (fault, n, listed) in &self.errors {
@@ -2216,7 +2249,7 @@ fn calculate_field(s: &mut Session, p: &Json) -> CmdResult {
     let calc = Calculation::parse(&expr, &l.dataset)?;
     let rows: Vec<usize> = if l.selection.is_empty() { (0..l.dataset.features.len()).collect() } else { l.selection.clone() };
     let n = rows.len();
-    let (out, losses) = evaluate(&calc, &l.dataset, rows, ty)?;
+    let (out, mut losses) = evaluate(&calc, &l.dataset, rows, ty)?;
     let mut changes = Vec::with_capacity(out.len());
     let archiving = l.design.archive.is_some();
     for (r, v) in out {
@@ -2227,9 +2260,13 @@ fn calculate_field(s: &mut Session, p: &Json) -> CmdResult {
         let before = match (whole, l.dataset.features.set_value(r, fi, v)) {
             (Some(row), _) => super::design::Before::Row(row),
             (None, Some(value)) => super::design::Before::Cell { field: fi, value },
-            // A row without the field's cell is left as it was, and still runs the layer's rules.
+            // A row without the field's cell is left as it was, said once the edit is kept, and
+            // still runs the layer's rules.
             (None, None) => match l.dataset.features.row(r) {
-                Some(row) => super::design::Before::Row(row.to_feature()),
+                Some(row) => {
+                    losses.unwritten(r);
+                    super::design::Before::Row(row.to_feature())
+                }
                 None => continue,
             },
         };

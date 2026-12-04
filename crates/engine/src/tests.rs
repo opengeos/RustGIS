@@ -58985,6 +58985,8 @@ fn calculate_field_checks_the_fields_its_calculation_rules_write() {
 /// A row holding fewer cells than the layer has fields reads the missing ones as null. Calculate
 /// Field on another field leaves such a cell missing even when a calculation rule writes its field,
 /// so the cell isn't counted as changed, and an allowed combination it is part of isn't checked.
+/// The result neither the rule nor Calculate Field could write there is said, with its row; a row
+/// that holds the cell gives no such notice.
 #[test]
 fn calculate_field_leaves_a_missing_rule_written_cell_unchecked() {
     let mut s = Session::new(Project::default());
@@ -59001,8 +59003,30 @@ fn calculate_field_leaves_a_missing_rule_written_cell_unchecked() {
     let m = ds.field_index("tens").unwrap();
     assert_eq!(m, ds.fields.len() - 1, "tens is the last field");
     ds.features.get_mut(0).unwrap().attrs.truncate(m);
-    let done = s.run("edit.calculateField", &json!({"layer": "calc", "field": "n", "expression": "n + 1"})).unwrap();
-    assert_eq!(done["rows"], 1);
+    let left_out = |s: &mut Session, field: &str| {
+        let mark = s.notice_mark();
+        let done = s.run("edit.calculateField", &json!({"layer": "calc", "field": field, "expression": "n + 1"})).unwrap();
+        assert_eq!(done["rows"], 1);
+        s.notices_since(mark)
+            .iter()
+            .filter(|n| n.loss() == Some(rustgis_data::loss::LossCode::DroppedCalculationResult))
+            .map(|n| n.text.clone())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(left_out(&mut s, "n"), ["Attribute rule Tens: 1 row has no value for 'tens', so the result was left out there (row 1)"]);
+    assert_eq!(
+        left_out(&mut s, "tens"),
+        [
+            "Attribute rule Tens: 1 row has no value for 'tens', so the result was left out there (row 1)",
+            "Calculate Field: 1 row has no value for 'tens', so the result was left out there (row 1)"
+        ]
+    );
+    let ds = &s.map().layer_by_name("calc").unwrap().dataset;
+    assert_eq!(ds.features.row(0).unwrap().values().len(), m);
+    s.run("data.contingentValues", &json!({"layer": "calc", "name": "Tens by kind", "remove": true})).unwrap();
+    let id = s.map().layer_by_name("calc").unwrap().id;
+    s.map_mut().layer_mut(id).unwrap().dataset.features.get_mut(0).unwrap().attrs.push(rustgis_data::Value::Int(0));
+    assert!(left_out(&mut s, "n").is_empty());
 }
 
 /// Calculate Field's preview refuses a row exactly when Calculate on that row alone is refused,

@@ -502,8 +502,9 @@ pub(crate) fn calculation_rules(
         let mut losses = super::edit::WriteLosses::once_per_row();
         for r in rows {
             let v = losses.write(*r, calc.eval_or_fault_at(ds, *r, offset), ty);
-            if let Some(cell) = ds.features.get_mut(*r).and_then(|f| f.attrs.get_mut(fi)) {
-                *cell = v;
+            match ds.features.get_mut(*r).and_then(|f| f.attrs.get_mut(fi)) {
+                Some(cell) => *cell = v,
+                None => losses.unwritten(*r),
             }
         }
         let name = ds.fields.get(fi).map(|f| f.name.clone()).unwrap_or_default();
