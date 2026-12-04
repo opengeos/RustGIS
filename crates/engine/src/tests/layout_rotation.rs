@@ -75,14 +75,14 @@ fn a_map_frame_and_a_line_refuse_a_rotation() {
     s.run("layout.new", &json!({"template": "map"})).unwrap();
     let before = saved(&s);
     let err = s.run("layout.addElement", &json!({"kind": "line", "rotation": 30})).unwrap_err();
-    assert!(err.contains("map frames and lines"), "{err}");
+    assert!(err.contains("don't take a rotation"), "{err}");
     assert_eq!(saved(&s), before);
     let line = s.run("layout.addElement", &json!({"kind": "line"})).unwrap()["element"].as_u64().unwrap();
     let frame = u64::from(s.project.layouts[0].first_frame().unwrap());
     for id in [line, frame] {
         let before = saved(&s);
         let err = update(&mut s, id, json!({"rotation": 30})).unwrap_err();
-        assert!(err.contains("map frames and lines"), "{id}: {err}");
+        assert!(err.contains("don't take a rotation"), "{id}: {err}");
         assert_eq!(saved(&s), before);
     }
 }
@@ -104,7 +104,7 @@ fn a_files_turn_on_a_text_a_line_or_a_map_frame_is_dropped() {
         {"id":3,"name":"t","x":0,"y":0,"w":50,"h":5,"rotation":30,"kind":{"Text":{"text":"a","size":10,"color":[0,0,0,255],"bold":false}}},
         {"id":4,"name":"r","x":0,"y":0,"w":50,"h":5,"rotation":450,"kind":{"Rectangle":{"fill":[0,0,0,0],"outline":[0,0,0,255],"width":1}}}]}"#;
     let mut l: Layout = serde_json::from_str(text).unwrap();
-    l.clamp();
+    assert_eq!(l.clamp().elements_adjusted, 3, "each turn dropped or normalised is said");
     let turns: Vec<f64> = l.elements.iter().map(Element::rotation).collect();
     assert_eq!(turns, [0.0, 0.0, 0.0, 90.0]);
     let written = serde_json::to_value(&l).unwrap();

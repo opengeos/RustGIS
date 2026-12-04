@@ -873,6 +873,7 @@ impl Layout {
             changed.push((
                 kind_changed
                     || e.background != before.background
+                    || e.rotation != before.rotation
                     || (e.id, &e.name, e.x, e.y, e.w, e.h, e.visible, e.locked)
                         != (before.id, &before.name, before.x, before.y, before.w, before.h, before.visible, before.locked),
                 cut,

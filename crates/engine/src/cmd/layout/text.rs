@@ -331,7 +331,7 @@ pub(crate) fn text_style(p: &Value, italic: bool, align: TextAlign, spacing: f64
 }
 
 /// What a `rotation` given for an element that doesn't turn is told.
-pub(in crate::cmd::layout) const NO_ROTATION: &str = "map frames and lines don't take a rotation";
+pub(in crate::cmd::layout) const NO_ROTATION: &str = "map frames, what is drawn on them, and lines don't take a rotation";
 
 /// A `rotation` when given: degrees clockwise, kept within -180..=180 (450 is 90); refused
 /// when not a number, as the other numbers of a layout are.

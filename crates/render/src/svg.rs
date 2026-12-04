@@ -338,7 +338,11 @@ fn picture_dpi(layout: &Layout, dpi: f64, drawn: impl Fn(&rustgis_map::layout::E
         .elements
         .iter()
         .filter(|e| e.visible && drawn(e))
-        .map(|e| on_page(e.x, e.w, layout.width) * on_page(e.y, e.h, layout.height))
+        .map(|e| match crate::layout::turn_of(e) {
+            // A turned element is drawn whole, off the page or not (`render_element`).
+            Some(_) => e.w * e.h,
+            None => on_page(e.x, e.w, layout.width) * on_page(e.y, e.h, layout.height),
+        })
         .sum();
     let k = page_geometry(layout, dpi).2;
     let fit = (2.0 * MAX_PIXELS / (area * k * k)).sqrt();

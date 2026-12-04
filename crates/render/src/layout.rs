@@ -386,7 +386,7 @@ fn picture_margin(e: &rustgis_map::layout::Element, k: f64) -> i32 {
 /// Element `e` alone and upright, its box at `own` pixels (`k` a millimetre), cut to its box and
 /// whatever it draws past it, and where that lies in the page's pixels; within a page of
 /// `limits` pixels, when given.
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments, reason = "the page's drawing state, as `draw_page` takes it")]
 fn element_picture(
     layout: &Layout,
     e: &rustgis_map::layout::Element,
@@ -427,7 +427,7 @@ fn pixel_box(e: &rustgis_map::layout::Element, k: f64) -> Option<tiny_skia::IntR
 /// vectors on a recording canvas. One whose upright drawing passes the page's budget is drawn at
 /// a lower resolution and scaled up. A quarter turn at full resolution is placed on whole pixels
 /// and not filtered.
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments, reason = "the page's drawing state, as `draw_page` takes it")]
 fn draw_turned(
     pm: &mut Canvas,
     layout: &Layout,
