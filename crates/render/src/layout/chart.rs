@@ -152,21 +152,25 @@ pub const KEY_NAME_CHARS: usize = 200;
 /// `name` as one line, its runs of spaces and line breaks one space, kept to [`KEY_NAME_CHARS`]
 /// characters with "…" after them past it; and whether it was cut.
 fn key_name(name: &str) -> KeyLine {
+    // Read a character at a time, so a name of no spaces stops at the cap too.
     let mut out = String::new();
-    let mut count = 0;
-    for word in name.split_whitespace() {
-        if count > 0 {
+    let (mut count, mut space) = (0, false);
+    for c in name.chars() {
+        if c.is_whitespace() {
+            space = count > 0;
+            continue;
+        }
+        let needed = if space { 2 } else { 1 };
+        if count + needed > KEY_NAME_CHARS {
+            out.push('…');
+            return (out, true);
+        }
+        if space {
             out.push(' ');
-            count += 1;
+            space = false;
         }
-        for c in word.chars() {
-            if count >= KEY_NAME_CHARS {
-                out.push('…');
-                return (out, true);
-            }
-            out.push(c);
-            count += 1;
-        }
+        out.push(c);
+        count += needed;
     }
     (out, false)
 }
