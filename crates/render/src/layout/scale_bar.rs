@@ -773,8 +773,8 @@ pub fn drawn_background_box(layout: &Layout, maps: &[Map], e: &rustgis_map::layo
 }
 
 /// The length of a division the scale bar `e` draws, in its units (metres with automatic units),
-/// as the page draws it: what a division's length asked for (#3741) starts from. `None` when it
-/// draws no bar.
+/// as the page draws it. The Format pane starts a fixed division length (#3741) from it. `None`
+/// when it draws no bar.
 pub fn scale_bar_division(layout: &Layout, maps: &[Map], e: &rustgis_map::layout::Element) -> Option<f64> {
     let (bar, _) = placed_bar(layout, maps, e, 300.0 / 25.4)?;
     let division = bar.total / bar.divs.max(1) as f64;

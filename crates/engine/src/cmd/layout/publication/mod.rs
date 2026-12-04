@@ -311,9 +311,6 @@ pub(in crate::cmd::layout) fn publication(s: &mut Session, p: &Value) -> CmdResu
     let soft = Rgba::rgb(0x5E, 0x55, 0x47);
     let clear = Rgba::new(0, 0, 0, 0);
     let mut warnings: Vec<String> = Vec::new();
-    if fit_unread {
-        warnings.push(format!("the scale bar's {}", super::text::FIT_UNREAD));
-    }
     // A sheet's default locator would show the globe again, smaller; one asked for still comes,
     // and "none" asked for is no news.
     if sheet && whole_globe && p.get("locator").is_none_or(Value::is_null) {
@@ -2345,6 +2342,10 @@ pub(in crate::cmd::layout) fn publication(s: &mut Session, p: &Value) -> CmdResu
         for said in panel_ignored_keys(p) {
             s.warn(said);
         }
+    }
+    // An ignored parameter, said through the session as layout.update says it.
+    if fit_unread {
+        s.warn(format!("the scale bar's {}", super::text::FIT_UNREAD));
     }
     say_layout_text_statistics(s, i);
     // What a scale bar or a grid asked for in other than its default look loses or has to say.
