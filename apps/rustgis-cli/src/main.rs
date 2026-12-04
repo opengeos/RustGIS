@@ -1043,9 +1043,9 @@ fn mcp(s: &mut Session, args: &[String]) -> Result<(), String> {
         None => None,
     };
     #[cfg(any(unix, windows))]
-    let (mut interruptible, mut detached) = match save.map(|_| mcp_input::interruptible_io()).transpose()? {
-        Some((read, write)) => (Some(read), Some(write)),
-        None => (None, None),
+    let (mut interruptible, mut detached, finish) = match save.map(|_| mcp_input::interruptible_io()).transpose()? {
+        Some((read, write, finish)) => (Some(read), Some(write), Some(finish)),
+        None => (None, None, None),
     };
     eprintln!(
         "rustgis-cli: MCP server ready ({} layers; access: {})",
@@ -1086,6 +1086,11 @@ fn mcp(s: &mut Session, args: &[String]) -> Result<(), String> {
         } else {
             eprintln!("rustgis-cli: nothing to save");
         }
+    }
+    // Replies still queued reach a client that is still reading (unless it stops the server).
+    #[cfg(any(unix, windows))]
+    if let Some(finish) = finish {
+        finish();
     }
     Ok(())
 }

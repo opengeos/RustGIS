@@ -32,8 +32,7 @@ fn mcp_saves_the_project_when_a_reply_cannot_be_written() {
 fn mcp_saves_on_sigterm_while_the_client_stops_reading() {
     let dir = TempDir::new("mcp-save-full-pipe");
     let mut child = start_server(&dir);
-    // Keep stdout open but never read it: the replies fill the pipe and the reply queue.
-    let _unread = child.stdout.take();
+    let mut stdout = BufReader::new(child.stdout.take().unwrap());
     // Standard error on a thread: the signal goes once the server says it is ready (its stop
     // handling is set up by then), and the rest is read after it exits.
     let (lines, err) = std::sync::mpsc::channel();
@@ -50,10 +49,15 @@ fn mcp_saves_on_sigterm_while_the_client_stops_reading() {
         seen.push(err.recv_timeout(std::time::Duration::from_secs(30)).unwrap());
     }
     let mut stdin = child.stdin.take().unwrap();
+    // The rename is applied (its reply read) before the client stops reading.
+    writeln!(stdin, "{}", rename_request()).unwrap();
+    let mut renamed = String::new();
+    stdout.read_line(&mut renamed).unwrap();
+    assert_eq!(serde_json::from_str::<Value>(&renamed).unwrap()["id"], 2, "{renamed}");
+    // From here stdout stays open but unread: the replies fill the pipe and the reply queue.
     // From another thread: a server waiting on replies stops reading too, and these writes would block.
     let feed = std::thread::Builder::new()
         .spawn(move || {
-            let _ = writeln!(stdin, "{}", rename_request());
             let list = json!({"jsonrpc":"2.0","id":3,"method":"tools/list"});
             for _ in 0..400 {
                 if writeln!(stdin, "{list}").is_err() {
@@ -86,6 +90,26 @@ fn mcp_saves_on_sigterm_while_the_client_stops_reading() {
     assert!(seen.iter().any(|l| l.contains("Saved out.rgis")), "{seen:?}");
     let project = rustgis_engine::Project::load(&dir.0.join("out.rgis")).unwrap();
     assert_eq!(project.map().layers[0].name, "Renamed records");
+}
+
+#[test]
+fn mcp_save_delivers_queued_replies_after_end_of_input() {
+    let dir = TempDir::new("mcp-save-drain");
+    let mut child = start_server(&dir);
+    // Send everything and close stdin at once, then read: every reply must still arrive.
+    let mut stdin = child.stdin.take().unwrap();
+    writeln!(stdin, "{}", rename_request()).unwrap();
+    for id in 3..43 {
+        writeln!(stdin, "{}", json!({"jsonrpc":"2.0","id":id,"method":"tools/list"})).unwrap();
+    }
+    drop(stdin);
+    let out = child.wait_with_output().unwrap();
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{err}");
+    assert!(err.contains("Saved out.rgis"), "{err}");
+    let ids: Vec<Value> =
+        String::from_utf8_lossy(&out.stdout).lines().map(|l| serde_json::from_str::<Value>(l).unwrap()["id"].clone()).collect();
+    assert_eq!(ids, (2..43).map(Value::from).collect::<Vec<_>>());
 }
 
 fn start_server(dir: &TempDir) -> Child {
