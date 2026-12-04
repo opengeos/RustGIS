@@ -214,3 +214,20 @@ fn a_reference_cleared_from_a_kept_element_is_a_repair() {
     let said = said_by_every_read(layout);
     assert_eq!(codes(&said), ["changed.repaired"], "{said:?}");
 }
+
+#[test]
+fn a_frame_shown_another_map_for_a_missing_one_is_a_repair() {
+    let (mut s, mut layout) = with_layout();
+    element_of(&mut layout, "MapFrame")["kind"]["MapFrame"]["map"] = json!("Nowhere");
+    let said = imported(&mut s, &layout);
+    assert_eq!(codes(&said), ["changed.repaired"], "{said:?}");
+    assert!(said[0].1.contains("1 map frame(s) showing a map this project lacks"), "{said:?}");
+}
+
+#[test]
+fn an_imported_layout_name_cut_to_its_limit_is_a_cut() {
+    let (mut s, mut layout) = with_layout();
+    layout["name"] = json!("n".repeat(1_000));
+    let said = imported(&mut s, &layout);
+    assert_eq!(codes(&said), ["changed.cut"], "{said:?}");
+}
