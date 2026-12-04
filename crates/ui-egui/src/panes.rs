@@ -5558,19 +5558,20 @@ const ROWS_ALWAYS_DRAWN: usize = 200;
 /// doubling, up to the most a command may ask for.
 const MAX_CLASSES_CHOICES: [usize; 5] = [MAX_UNIQUE, 128, 256, 512, MAX_UNIQUE_CLASSES];
 
-/// What a Unique Values renderer classes by and the values of its classes, as one number: the
-/// classes a number of them was chosen for are these classes while it is the same. (Only within
-/// the run: the pane keeps it, never a file.) Bounded by its classes, at most a thousand short
-/// values.
+/// What a Unique Values renderer classes by and the values of its classes, in any order, as one
+/// number: the classes a number of them was chosen for are these classes while it is the same.
+/// (Only within the run: the pane keeps it, never a file.) Bounded by its classes, at most a
+/// thousand short values.
 fn classes_fingerprint(r: &Renderer) -> u64 {
     use std::hash::{Hash, Hasher};
     let mut h = std::collections::hash_map::DefaultHasher::new();
     if let Renderer::Unique { field, expression, classes, .. } = r {
         field.hash(&mut h);
         expression.hash(&mut h);
-        for (value, _) in classes {
-            value.hash(&mut h);
-        }
+        // Which classes there are, not their order: classes moved with ▲ and ▼ are the same.
+        let mut values: Vec<&String> = classes.iter().map(|(value, _)| value).collect();
+        values.sort_unstable();
+        values.hash(&mut h);
     }
     h.finish()
 }
@@ -10607,6 +10608,13 @@ pub(crate) mod tests {
         h.run_steps(3);
         assert_eq!(classes(h.state()), ("n".to_string(), 300));
         assert_eq!(choice(&h).as_deref(), Some("1000"));
+        // The same classes in another order (moved with ▲ and ▼) keep it.
+        h.state_mut().run("layer.orderClasses", json!({"values": ["299", "0"]})).unwrap();
+        h.run_steps(3);
+        assert_eq!(classes(h.state()), ("n".to_string(), 300));
+        assert_eq!(choice(&h).as_deref(), Some("1000"), "moved classes are the same classes");
+        h.state_mut().run("layer.orderClasses", json!({"by": "name"})).unwrap();
+        h.run_steps(3);
         // Undone to 64 classes, the box follows the layer, and a new field takes the default.
         // (Choosing 1000 kept the same classes: it may leave no step of its own.)
         while classes(h.state()).1 != MAX_UNIQUE {
