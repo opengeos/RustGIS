@@ -5017,8 +5017,9 @@ fn symbology(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
             // The number classed with, kept with the classes it made: by the choice itself, or by
             // a new field or expression classed with it.
             let mut classed_with = None;
+            // (The default too, so a number chosen before isn't taken for it.)
             if field_combo_with(app, ui, "Field", cur, &all, "unique", keep) {
-                classed_with = keep;
+                classed_with = Some(keep.unwrap_or(MAX_UNIQUE));
             }
             // Or by an expression's values: blank goes back to the field.
             let id = egui::Id::unique(("unique_expression", crate::labelpane::layer_key(app, &l)));
@@ -5026,7 +5027,7 @@ fn symbology(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
                 let e = if text.is_empty() { Value::Null } else { json!(text) };
                 let p = json!({"type": "unique", "expression": e, "ramp": ramp.name(), "maxClasses": keep});
                 if app.run("layer.symbology", p).is_ok() {
-                    classed_with = keep;
+                    classed_with = Some(keep.unwrap_or(MAX_UNIQUE));
                 }
             }
             if let Some(n) = max_classes_choice(app, ui, most, field, expression.as_deref(), ramp) {
@@ -10525,6 +10526,31 @@ pub(crate) mod tests {
         let choice =
             |h: &egui_kittest::Harness<'_, RustGisApp>| h.query_by_role_and_label(Role::ComboBox, "Classes").and_then(|n| n.value());
         assert_eq!(choice(&h).as_deref(), Some("64"));
+        // 1000 chosen on a field of 50 values, then undone back to 64 classes of n, then that
+        // field again by default: the box says the default it was classed with, not the 1000
+        // that made 50 classes before.
+        let pick_field = |h: &mut egui_kittest::Harness<'_, RustGisApp>, from: &str, to: &str| {
+            h.query_all_by_role(Role::ComboBox).find(|n| n.value().as_deref() == Some(from)).unwrap().click();
+            h.run_steps(3);
+            h.get_by_label(to).click();
+            h.run_steps(3);
+        };
+        pick_field(&mut h, "n", "few");
+        h.get_by_role_and_label(Role::ComboBox, "Classes").click();
+        h.run_steps(3);
+        h.get_by_label("1000").click();
+        h.run_steps(3);
+        assert_eq!((classes(h.state()), choice(&h)), (("few".to_string(), 50), Some("1000".to_string())));
+        while classes(h.state()) != ("n".to_string(), MAX_UNIQUE) {
+            h.state_mut().run("edit.undo", json!({})).unwrap();
+        }
+        h.run_steps(3);
+        assert_eq!(choice(&h).as_deref(), Some("64"));
+        pick_field(&mut h, "n", "few");
+        assert_eq!(classes(h.state()), ("few".to_string(), 50));
+        assert_eq!(choice(&h).as_deref(), Some("64"), "classed by default, not with the 1000 undone");
+        pick_field(&mut h, "few", "n");
+        assert_eq!(classes(h.state()), ("n".to_string(), MAX_UNIQUE));
         // 512 keeps all 300.
         h.get_by_role_and_label(Role::ComboBox, "Classes").click();
         h.run_steps(3);
