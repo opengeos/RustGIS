@@ -139,7 +139,7 @@ Relief, where 0 and `null` are none, or held by a style, layer, map or project a
 inline),
 `raster-tone-curve` (a raster layer's tone curve, stored when it changes a tone, or a saved
 `raster.curve` or `raster.saveCurve` step, which an older reader doesn't have),
-`blank-paper` (a blank basemap's paper colour) and
+`blank-paper` (a blank basemap's paper colour), `blank-paper-white` (a saved command that fixes a Blank map's paper to white) and
 `normalized-legend-urls` for normalized legend addresses. Project
 requirements include offline map snapshots. `table-export-order` protects saved task commands,
 command notebook cells and replayable history using Export Table sort or limit options.
