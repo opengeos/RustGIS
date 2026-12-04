@@ -178,7 +178,7 @@ impl Session {
             return Err(crate::cmd::reads::not_in_background(command));
         }
         let mut params = params.as_object().cloned().ok_or("read parameters must be an object")?;
-        // Scoped previews retain the raw invocation that was approved. Their admitted owner
+        // Scoped image reads and previews retain the raw invocation that was approved. Their admitted owner
         // pins the resolved target; landing rechecks that these selectors still name it.
         if matches!(
             command,
@@ -190,10 +190,11 @@ impl Session {
                 | "table.statistics"
                 | "data.similar"
                 | "raster.imageGrid"
+                | "raster.spectral"
                 | "edit.previewShapeConversion"
                 | "layer.sizeBy"
                 | "style.importQgis"
-        ) && (!matches!(command, "edit.previewShapeConversion" | "raster.imageGrid") || self.policy_user())
+        ) && (!matches!(command, "edit.previewShapeConversion" | "raster.imageGrid" | "raster.spectral") || self.policy_user())
             || (command == "edit.convertField" && params.get("table").is_none_or(Value::is_null))
         {
             let id = self.layer_id(&Value::Object(params.clone()))?;

@@ -394,18 +394,24 @@ pub(crate) mod tests {
 
     #[test]
     fn spectral_points_on_a_script_worker_are_consumed_without_ui_thread_io() {
-        for changed in [false, true] {
+        for changed in ["none", "file", "selector"] {
             let (mut s, id, _file) = fixture().unwrap();
-            let params = json!({"script":format!("raster.spectral {}\nraster.spectral {}",json!({"layer":id,"lon":10.025,"lat":45.995}),json!({"layer":id,"points":[[10.035,45.965]]}))});
+            let layer = if changed == "selector" { json!("image") } else { json!(id) };
+            let params = json!({"script":format!("raster.spectral {}\nraster.spectral {}",json!({"layer":layer.clone(),"lon":10.025,"lat":45.995}),json!({"layer":layer,"points":[[10.035,45.965]]}))});
             s.statistics_need_read_ahead(true);
             let ahead = crate::cmd::reads::read_ahead(&mut s, "script.run", &params).unwrap();
             let done = ahead.run(&rustgis_analysis::control::Control::new()).unwrap();
-            if changed {
+            if changed == "file" {
                 s.map_mut().layer_mut(id).unwrap().raster.as_mut().unwrap().path = Some("/missing-spectral-source.tif".into());
+            } else if changed == "selector" {
+                s.run("layer.rename", &json!({"layer":id,"name":"Moved"})).unwrap();
+                let mut other = s.map().layer(id).unwrap().raster.as_ref().unwrap().clone();
+                other.path = Some("/missing-rebound-spectral-source.tif".into());
+                s.map_mut().add_raster("image", other);
             }
             let answer = crate::cmd::reads::read_land(&mut s, done);
-            if changed {
-                assert!(answer.unwrap_err().contains("changed"));
+            if changed != "none" {
+                assert!(answer.unwrap_err().contains("changed"), "{changed}");
             } else {
                 let answer = answer.unwrap();
                 assert_eq!(answer["ran"][0]["result"]["values"], json!([10602., 10702., 10802.]));

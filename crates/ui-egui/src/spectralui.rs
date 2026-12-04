@@ -377,13 +377,27 @@ pub(crate) fn follow(app: &mut RustGisApp, ctx: &egui::Context) {
     if !app.workflow.spectral.pending.is_empty() {
         ctx.request_repaint_after(web_time::Duration::from_millis(100));
     }
-    if pending.opened != app.session.opened || source_of(app, &app.workflow.layer) != Some((pending.map, pending.layer_id)) {
+    follow_rename(app);
+    // The admitted layer owns this answer, independently of the pane's current selection.
+    // read_land also checks its captured pixels and source before any values are charted.
+    let map = app.session.map();
+    let layer = map
+        .layer(pending.layer_id)
+        .filter(|layer| {
+            pending.opened == app.session.opened
+                && pending.map == map.instance_id()
+                && map.layer_by_name(&layer.name).is_some_and(|named| named.id == pending.layer_id)
+        })
+        .map(|layer| layer.name.clone());
+    let Some(layer) = layer else {
         app.workflow.spectral.message =
             Some((tl!("Spectral read discarded: the project, map or chosen raster changed.").to_string(), true));
         launch(app);
         return;
+    };
+    if app.workflow.layer == pending.layer {
+        app.workflow.layer = layer.clone();
     }
-    let layer = app.session.map().layer(pending.layer_id).map(|l| l.name.clone()).unwrap_or_else(|| pending.layer.clone());
     let answer = if pending.control.is_cancelled() {
         Err(tl!("Spectral read cancelled.").to_string())
     } else {
@@ -778,6 +792,64 @@ mod tests {
         app
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn queued_spectral_read_follows_its_source_and_the_first_pick_survives_a_rename() {
+        use base64::Engine;
+        for case in ["rename", "other pane", "rebound name", "replaced pixels"] {
+            let mut app = app_with_scene(true);
+            app.run("layer.addDataBytes", json!({"fileName":"other.tif","data":rgb_tiff_b64(true)})).unwrap();
+            let file = tempfile::Builder::new().suffix(".tif").tempfile().unwrap();
+            std::fs::write(file.path(), base64::engine::general_purpose::STANDARD.decode(rgb_tiff_b64(true)).unwrap()).unwrap();
+            let id = app.session.map().layer_by_name("scene").unwrap().id;
+            let raster = app.session.map_mut().layer_mut(id).unwrap().raster.as_mut().unwrap();
+            raster.path = Some(file.path().display().to_string());
+            raster.in_place = true;
+            app.workflow.layer = if case == "other pane" { "other" } else { "scene" }.into();
+            let params = json!({"layer":"scene","lon":10.005,"lat":44.995});
+            let read = rustgis_engine::cmd::reads::read_ahead(&mut app.session, "raster.spectral", &params)
+                .unwrap()
+                .run(&rustgis_engine::analysis::control::Control::new())
+                .unwrap();
+            let slot = crate::Slot::default();
+            *slot.lock().unwrap() = Some(Ok(read));
+            app.workflow.spectral.pending.push_back(Pending {
+                slot,
+                control: rustgis_engine::analysis::control::Control::new(),
+                opened: app.session.opened,
+                map: app.session.map().instance_id(),
+                layer: "scene".into(),
+                layer_id: id,
+                at: Some(rustgis_engine::geom::Coord::new(10.005, 44.995)),
+                params,
+                ahead: None,
+            });
+            assert!(app.workflow.spectral.source.is_none(), "the first pick has not landed");
+            if matches!(case, "rename" | "rebound name") {
+                app.session.run("layer.rename", &json!({"layer":id,"name":"Renamed"})).unwrap();
+                if case == "rebound name" {
+                    let other = app.session.map().layer_by_name("other").unwrap().id;
+                    app.session.run("layer.rename", &json!({"layer":other,"name":"scene"})).unwrap();
+                }
+            } else if case == "replaced pixels" {
+                let raster = app.session.map_mut().layer_mut(id).unwrap().raster.as_mut().unwrap();
+                std::sync::Arc::make_mut(raster.data.as_mut().unwrap()).bands[0].data[0] = 99.;
+            }
+            follow(&mut app, &egui::Context::default());
+            assert!(app.workflow.spectral.pending.is_empty());
+            if case == "replaced pixels" {
+                assert!(app.workflow.spectral.samples.is_empty());
+                assert!(app.workflow.spectral.message.as_ref().is_some_and(|(m, error)| *error && m.contains("changed")));
+            } else {
+                assert_eq!(app.workflow.spectral.samples.len(), 1, "{case}: {:?}", app.workflow.spectral.message);
+                assert_eq!(app.workflow.spectral.source, Some((app.session.map().instance_id(), id)));
+                assert_eq!(app.workflow.spectral.samples[0].values, vec![Some(30.), Some(20.), Some(10.)]);
+                assert_eq!(app.workflow.spectral.layer, if matches!(case, "rename" | "rebound name") { "Renamed" } else { "scene" });
+                assert_eq!(app.workflow.layer, if matches!(case, "rename" | "rebound name") { "Renamed" } else { "other" });
+            }
+        }
+    }
+
     #[test]
     fn spectral_queue_requests_a_frame_after_landing_or_discarding_an_answer() {
         for discard in [false, true] {
@@ -914,8 +986,10 @@ mod tests {
             assert_ne!(other, id);
             h.run_steps(2);
             assert!(h.state().workflow.spectral.pending.is_empty());
-            assert_eq!(h.state().workflow.spectral.samples.len(), 2, "the original answer must not attach to the namesake raster");
+            assert_eq!(h.state().workflow.spectral.samples.len(), 3, "the valid answer stays on its original raster after a rename");
             assert_eq!(h.state().workflow.spectral.source, Some((h.state().session.map().instance_id(), id)));
+            assert_eq!(h.state().workflow.spectral.layer, "old scene");
+            assert_eq!(h.state().workflow.spectral.samples[2].values, vec![Some(30.), Some(20.), Some(10.)]);
         }
     }
 

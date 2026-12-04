@@ -3,8 +3,10 @@ use super::*;
 use crate::image_grid::Source;
 use crate::render::rustgis_tiles::cog;
 
-pub(super) fn key(p: &Value) -> String {
-    format!("spectral:{p}")
+pub(super) fn key(s: &Session, p: &Value) -> Result<String, String> {
+    let name = raster_name(s.map(), p)?;
+    let layer = s.map().layer_by_name(name).ok_or("no raster layer")?;
+    Ok(format!("spectral:{}:{p}", layer.id))
 }
 
 pub(super) struct Plan {
@@ -57,7 +59,7 @@ pub(super) fn synchronous_available(s: &Session) -> bool {
 
 pub(super) fn query(s: &mut Session, p: &Value, ready: Option<Result<Prepared, String>>) -> Result<Prepared, String> {
     #[cfg(not(target_arch = "wasm32"))]
-    let key = key(p);
+    let key = key(s, p)?;
     if let Some(done) = ready {
         return done;
     }
@@ -87,7 +89,7 @@ pub(super) fn prepare(s: &Session, p: &Value) -> Result<Plan, String> {
     let raster = layer.raster.as_ref().ok_or("no raster")?;
     let multiple = p.get("points").is_some_and(|v| !v.is_null());
     let points = if multiple {
-        let points = p["points"].as_array().ok_or("points is a list of [lon, lat]")?;
+        let points = p.get("points").and_then(Value::as_array).ok_or("points is a list of [lon, lat]")?;
         if points.is_empty() {
             return Err("points is empty: give at least one [lon, lat]".into());
         }

@@ -1418,7 +1418,7 @@ pub(super) fn spectral_ahead(s: &mut Session, p: &Value) -> Result<Option<super:
         return Ok(None);
     }
     let plan = spectral_point::prepare(s, p)?;
-    let key = spectral_point::key(p);
+    let key = spectral_point::key(s, p)?;
     #[cfg(not(target_arch = "wasm32"))]
     {
         Ok(Some(super::reads::ahead("Read Spectral Points", key, move || plan.read())))
@@ -1459,7 +1459,7 @@ fn spectral_with_source_reads(s: &mut Session, p: &Value, synchronous_source_rea
         (false, true) => Some("lon and lat"),
         (false, false) => None,
     };
-    let ready = super::reads::take::<Result<spectral_point::Prepared, String>>(s, &spectral_point::key(p));
+    let ready = super::reads::take::<Result<spectral_point::Prepared, String>>(s, &spectral_point::key(s, p)?);
     // Synchronous browser calls and UI script suffixes cannot await source I/O. Keep their
     // reported overview answer; app, Assistant and MCP reads arrive with a prepared result.
     let full_resolution =
