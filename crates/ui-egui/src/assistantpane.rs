@@ -1638,7 +1638,10 @@ fn inline<'a>(ui: &Ui, text: &'a str, t: &Tokens, size: f32, heading: bool) -> (
 /// One escaped punctuation mark and the text after it. TeX commands start with letters.
 fn markdown_escape(s: &str) -> Option<(&str, &str)> {
     let tail = s.strip_prefix('\\')?;
-    tail.as_bytes().first()?.is_ascii_punctuation().then(|| tail.split_at(1))
+    if !tail.as_bytes().first()?.is_ascii_punctuation() {
+        return None;
+    }
+    Some((tail.get(..1)?, tail.get(1..)?))
 }
 
 fn has_strike_end(mut s: &str) -> bool {
@@ -1705,6 +1708,18 @@ fn markdown_address(s: &str) -> Option<(bool, &str, &str, &str)> {
             ')' => depth -= 1,
             // A bracketed host is valid in a URL. A new '[' elsewhere starts another link.
             '[' if !address.get(..end)?.ends_with("://") => return None,
+            // An optional title after the address, in quotes: shown by neither line.
+            c if c.is_whitespace() && depth == 0 => {
+                let rest = address.get(end..)?.trim_start();
+                let rest = match rest.chars().next()? {
+                    quote @ ('"' | '\'') => {
+                        let title = rest.get(1..)?;
+                        title.get(title.find(quote)? + 1..)?.trim_start()
+                    }
+                    _ => rest,
+                };
+                return Some((image, label, address.get(..end)?, rest.strip_prefix(')')?));
+            }
             c if c.is_whitespace() => return None,
             _ => {}
         }
@@ -1725,7 +1740,7 @@ fn inline_tag(s: &str) -> Option<(&str, &str)> {
             Some(q) if q == c => quote = None,
             Some(_) => {}
             None if matches!(c, '\'' | '"') => quote = Some(c),
-            None if c == '>' => return Some(s.split_at(i + 2)),
+            None if c == '>' => return Some((s.get(..i + 2)?, s.get(i + 2..)?)),
             None if c == '<' => return None,
             None => {}
         }
@@ -4081,10 +4096,15 @@ pub(crate) mod tests {
         use egui_kittest::kittest::Queryable;
         const SITE: &str = "https://example.com/Atlas_(maps)";
         const IMAGE: &str = "https://example.com/atlas.png";
-        let reply = format!("See [the guide \\*]({SITE}).\n![Map preview]({IMAGE})");
+        let reply = format!("See [the guide \\*]({SITE}).\n![Map preview]({IMAGE})\nRead [the notes]({IMAGE} \"Notes\" ).");
         let mut h = chat(vec![Entry::Assistant(reply)], "m");
-        for (index, (label, value)) in
-            [(format!("See the guide * ({SITE})."), SITE), (format!("Image: Map preview ({IMAGE})"), IMAGE)].iter().enumerate()
+        for (index, (label, value)) in [
+            (format!("See the guide * ({SITE})."), SITE),
+            (format!("Image: Map preview ({IMAGE})"), IMAGE),
+            (format!("Read the notes ({IMAGE})."), IMAGE),
+        ]
+        .iter()
+        .enumerate()
         {
             h.get_by_label(label);
             let no_navigation = |h: &egui_kittest::Harness<'_, RustGisApp>| {
