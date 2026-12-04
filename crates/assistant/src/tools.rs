@@ -501,6 +501,17 @@ pub fn run(s: &mut Session, call: &ToolCall, scope: Scope, permit: Option<Permit
 
 /// Runs a call with a per-result token estimate, capped by the absolute ceiling.
 pub fn run_with_budget(s: &mut Session, call: &ToolCall, tokens: usize, scope: Scope, permit: Option<Permit>) -> Result<String, String> {
+    run_tracking_pending(s, call, tokens, scope, permit).map(|(content, _)| content)
+}
+
+/// Tracks deferred edits before the provider's output budget can omit the pending marker.
+pub(crate) fn run_tracking_pending(
+    s: &mut Session,
+    call: &ToolCall,
+    tokens: usize,
+    scope: Scope,
+    permit: Option<Permit>,
+) -> Result<(String, bool), String> {
     // Script failures are structured JSON: clean their error field before serialization.
     if call.name == "run" {
         return run_script(s, call, tokens, scope, permit);
@@ -562,7 +573,13 @@ impl CommandCompletion {
 }
 
 /// Retains the initiating scope and one-use permit while assembling ordinary tool results.
-fn run_with_budget_inner(s: &mut Session, call: &ToolCall, tokens: usize, scope: Scope, permit: Option<Permit>) -> Result<String, Failure> {
+fn run_with_budget_inner(
+    s: &mut Session,
+    call: &ToolCall,
+    tokens: usize,
+    scope: Scope,
+    permit: Option<Permit>,
+) -> Result<(String, bool), Failure> {
     if matches!(call.name.as_str(), "run_command" | "run_tool") {
         if call.name == "run_command" && str_arg(&call.args, "command").is_some_and(|id| id.starts_with("ui.")) {
             return Err("ui.* commands only open panes and dialogs; the assistant can't use them".into());
@@ -574,12 +591,17 @@ fn run_with_budget_inner(s: &mut Session, call: &ToolCall, tokens: usize, scope:
             None => s.run_scoped(scope, &engine),
         }
         .map_err(|e| Failure::Clean(error_with_notices(e, s, &said, tokens)))?;
-        return Ok(command_result(s, result, &before, &said, tokens));
+        let pending = pending_edit(&result);
+        return Ok((command_result(s, result, &before, &said, tokens), pending));
     }
     if permit.is_some() {
         return Err("this approval is for an executable call".into());
     }
-    s.with_scope(scope, |s| run_read(s, call, tokens))?.map_err(Failure::Plain)
+    s.with_scope(scope, |s| run_read(s, call, tokens))?.map(|content| (content, false)).map_err(Failure::Plain)
+}
+
+pub(crate) fn pending_edit(result: &Value) -> bool {
+    result.get("pending").and_then(Value::as_bool) == Some(true)
 }
 
 fn run_read(s: &mut Session, call: &ToolCall, tokens: usize) -> Result<String, String> {
@@ -869,7 +891,7 @@ fn with_new_layers(r: Value, s: &Session, before: &[(String, Vec<u32>)]) -> Valu
 /// to the project is kept (files it wrote stay). The answer is
 /// `{success, result, lines, layersAdded, notices, losses, error, duration_s}`, where `result` is the
 /// last command's; a failure is an `Err` holding the same JSON.
-fn run_script(s: &mut Session, call: &ToolCall, tokens: usize, scope: Scope, permit: Option<Permit>) -> Result<String, String> {
+fn run_script(s: &mut Session, call: &ToolCall, tokens: usize, scope: Scope, permit: Option<Permit>) -> Result<(String, bool), String> {
     let a = &call.args;
     // Untrimmed, so errors name the same lines the caller wrote.
     let script = a
@@ -891,12 +913,13 @@ fn run_script(s: &mut Session, call: &ToolCall, tokens: usize, scope: Scope, per
     match r {
         Ok(v) => {
             let ran = v.get("ran").and_then(Value::as_array);
+            let pending = ran.into_iter().flatten().filter_map(|line| line.get("result")).any(pending_edit);
             let last = ran.and_then(|r| r.last()).and_then(|l| l.get("result")).cloned().unwrap_or(Value::Null);
             let added = with_new_layers(json!({}), s, &before).get("layersAdded").cloned().unwrap_or_else(|| json!([]));
             let out = json!({"success": true, "result": last, "lines": ran.map_or(0, Vec::len), "layersAdded": added,
                 "notices": notices, "error": null, "duration_s": secs});
             let (out, withheld) = public_projection(out);
-            Ok(finish_with_losses(s, out, losses, tokens, withheld, true))
+            Ok((finish_with_losses(s, out, losses, tokens, withheld, true), pending))
         }
         Err(e) => {
             let e = public_error(&e);

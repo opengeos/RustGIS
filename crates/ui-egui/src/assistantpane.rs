@@ -3918,6 +3918,36 @@ pub(crate) mod tests {
         assert!(exported.is_file());
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn assistant_reply_undo_is_disabled_during_key_read_for_paused_run() {
+        use egui_kittest::kittest::{NodeT, Queryable};
+        use serde_json::json;
+
+        let mut h = chat(Vec::new(), "test");
+        let app = h.state_mut();
+        let rename = json!({"command": "layer.rename", "params": {"layer": "Cities", "name": "Test cities"}}).to_string();
+        undo_reply_provider(
+            app,
+            [json!({"role": "assistant", "tool_calls": [
+                {"id": "rename", "type": "function", "function": {"name": "run_command", "arguments": rename}}
+            ]})],
+        );
+        app.assistant.agent.as_mut().unwrap().config.pause = provider::Pause::After(1);
+        app.run("ui.pane.assistant", json!({"ask": "Rename Cities."})).unwrap();
+        h.run_steps(6);
+        let app = h.state_mut();
+        let agent = app.assistant.agent.as_mut().unwrap();
+        assert!(agent.can_continue());
+        agent.config.provider = "chatgpt".into();
+        app.assistant.sign_in_read = Some((None, Default::default()));
+        h.run_steps(2);
+        assert!(assistant::key_loading(h.state()));
+        assert!(!assistant::can_continue(h.state()));
+        assert!(h.get_by_label("Undo this reply").accesskit_node().is_disabled());
+        h.get_by_label("Continue or stop the Assistant first.");
+    }
+
     /// The right pane's width with `entries` in the conversation and `model` as the model's name.
     fn pane_width(entries: Vec<Entry>, model: &str) -> f32 {
         let h = chat(entries, model);

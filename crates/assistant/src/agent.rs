@@ -127,6 +127,7 @@ pub struct Agent {
     pub transcript: Vec<Entry>,
     turn_start: usize,
     turn_touched_files: bool,
+    turn_has_late_edit: bool,
     state: State,
     steps: u32,
     /// The map context last given to the model (sent again only when it changes).
@@ -246,6 +247,7 @@ impl Agent {
             transcript: Vec::new(),
             turn_start: 0,
             turn_touched_files: false,
+            turn_has_late_edit: false,
             state: State::Idle,
             steps: 0,
             last_context: String::new(),
@@ -490,12 +492,18 @@ impl Agent {
     fn start_transcript_turn(&mut self) {
         self.turn_start = self.transcript.len();
         self.turn_touched_files = false;
+        self.turn_has_late_edit = false;
     }
 
     /// Whether a tool in the current turn was allowed to access files. A file operation can
     /// leave output even if it reports a failure.
     pub fn turn_touched_files(&self) -> bool {
         self.turn_touched_files
+    }
+
+    /// Whether this turn started an action whose project edits can land outside the agent's run.
+    pub fn turn_has_late_edit(&self) -> bool {
+        self.turn_has_late_edit
     }
 
     /// The call waiting for the user's approval: (summary, reason, whether it may be allowed for
@@ -805,7 +813,7 @@ impl Agent {
 
     /// Runs a call: the agent's own tools, else the session's.
     fn run_tool(
-        &self,
+        &mut self,
         s: &mut Session,
         call: &ToolCall,
         tokens: usize,
@@ -824,7 +832,11 @@ impl Agent {
                 Err("this model doesn't read images: check the map with list_layers and read_features instead".into())
             }
             "view_map" => tools::view_map(s, call, self.scope(), permit).map(|(caption, image)| (caption, vec![image])),
-            _ => tools::run_with_budget(s, call, tokens, self.scope(), permit).map(|c| (c, Vec::new())),
+            _ => {
+                let (content, pending) = tools::run_tracking_pending(s, call, tokens, self.scope(), permit)?;
+                self.turn_has_late_edit |= pending;
+                Ok((content, Vec::new()))
+            }
         }
     }
 
@@ -1193,6 +1205,7 @@ impl Agent {
             };
             completion.resume(s);
             let answer = read.and_then(|read| rustgis_engine::cmd::reads::read_land(s, read));
+            a.turn_has_late_edit |= answer.as_ref().is_ok_and(tools::pending_edit);
             let answer = completion.finish_with_budget(s, answer, a.config.tool_output_token_limit);
             let (content, error) = match answer {
                 Ok(text) => (text, false),
@@ -1436,6 +1449,7 @@ impl Agent {
     fn show_child(&mut self) {
         let Some(child) = &self.child else { return };
         self.turn_touched_files |= child.turn_touched_files();
+        self.turn_has_late_edit |= child.turn_has_late_edit();
         for e in child.transcript.iter().skip(self.child_shown) {
             match e {
                 Entry::Tool { name, summary, result, error } => {

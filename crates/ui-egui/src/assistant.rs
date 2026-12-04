@@ -1060,7 +1060,7 @@ fn with_agent<T>(app: &mut RustGisApp, f: impl FnOnce(&mut Agent, &mut rustgis_e
     let before = app.session.notices.len();
     let position = app.session.history_position();
     let step = f(&mut agent, &mut app.session);
-    remember_reply_edits(app, &agent, position);
+    remember_reply_edits(app, &agent, position, agent.turn_has_late_edit());
     let mut i = 0;
     app.session.notices.retain(|n| {
         i += 1;
@@ -1076,6 +1076,7 @@ struct ReplyUndo {
     before: u64,
     after: (u64, u64),
     interrupted: bool,
+    late_edit: bool,
     files: bool,
     labels: Vec<&'static str>,
     more: bool,
@@ -1088,7 +1089,7 @@ fn sync_reply_history(app: &mut RustGisApp) {
     }
 }
 
-fn remember_reply_edits(app: &mut RustGisApp, agent: &Agent, before: (u64, u64)) {
+fn remember_reply_edits(app: &mut RustGisApp, agent: &Agent, before: (u64, u64), late_edit: bool) {
     sync_reply_history(app);
     let after = app.session.history_position();
     let turn = agent.turn_start();
@@ -1099,7 +1100,7 @@ fn remember_reply_edits(app: &mut RustGisApp, agent: &Agent, before: (u64, u64))
     let previous = replies.last_entry().filter(|entry| entry.get().turn == turn).map(|entry| entry.remove());
     let changed = before.0 != after.0;
     let files = agent.turn_touched_files();
-    if previous.is_none() && !changed && !files {
+    if previous.is_none() && !changed && !files && !late_edit {
         return;
     }
     let mut edits = previous.unwrap_or(ReplyUndo {
@@ -1107,6 +1108,7 @@ fn remember_reply_edits(app: &mut RustGisApp, agent: &Agent, before: (u64, u64))
         before: before.0,
         after: before,
         interrupted: false,
+        late_edit: false,
         files: false,
         labels: Vec::new(),
         more: false,
@@ -1136,6 +1138,7 @@ fn remember_reply_edits(app: &mut RustGisApp, agent: &Agent, before: (u64, u64))
         }
     }
     edits.files |= files;
+    edits.late_edit |= late_edit;
     replies.insert(index, edits);
 }
 
@@ -1143,8 +1146,11 @@ fn reply_undo_steps(app: &RustGisApp, edits: &ReplyUndo) -> Result<usize, &'stat
     if app.assistant.busy() {
         return Err(crate::tl!("Wait for the Assistant to finish."));
     }
-    if can_continue(app) {
+    if app.assistant.agent.as_ref().is_some_and(Agent::can_continue) {
         return Err(crate::tl!("Continue or stop the Assistant first."));
+    }
+    if edits.late_edit {
+        return Err(crate::tl!("A pending action from this reply can change the project later. Use Undo History."));
     }
     if app.ui.history_jump.is_some() {
         return Err(crate::tl!("Wait for the current history jump to finish."));
@@ -1188,7 +1194,7 @@ pub fn reply_undo_button(app: &RustGisApp, ui: &mut egui::Ui, index: usize) -> b
     if edits.files {
         ui.label(egui::RichText::new(tl!("Any files this reply touched stay where they are.")).small());
     }
-    if edits.before == edits.after.0 {
+    if edits.before == edits.after.0 && !edits.late_edit {
         return false;
     }
     let steps = reply_undo_steps(app, edits);
@@ -2094,6 +2100,21 @@ mod reply_undo_tests {
     use serde_json::json;
 
     #[test]
+    fn assistant_reply_undo_is_disabled_after_a_pending_add_url() {
+        let mut app = RustGisApp::with_sample();
+        let mut agent = Agent::new(Config::from_env("custom"), &app.session);
+        agent.transcript.push(Entry::Assistant("Renaming Cities and requesting a download.".into()));
+        let before = app.session.history_position();
+        app.run("layer.rename", json!({"layer": "Cities", "name": "Test cities"})).unwrap();
+        let result = app.session.run_leaving_downloads("layer.addUrl", &json!({"url": "https://example.org/cities.geojson"})).unwrap();
+        assert_eq!(result["pending"], true);
+        remember_reply_edits(&mut app, &agent, before, result["pending"] == true);
+
+        let reply = app.assistant.reply_undos.get(&0).unwrap();
+        assert_eq!(reply_undo_steps(&app, reply), Err("A pending action from this reply can change the project later. Use Undo History."));
+    }
+
+    #[test]
     fn assistant_reply_interruption_requires_a_change_that_stays() {
         for undo_user_edit in [true, false] {
             let mut app = RustGisApp::with_sample();
@@ -2101,7 +2122,7 @@ mod reply_undo_tests {
             agent.transcript.push(Entry::Assistant("Renaming layers.".into()));
             let before = app.session.history_position();
             app.run("layer.rename", json!({"layer": "Cities", "name": "Test cities"})).unwrap();
-            remember_reply_edits(&mut app, &agent, before);
+            remember_reply_edits(&mut app, &agent, before, false);
 
             app.run("layer.rename", json!({"layer": "Rivers", "name": "User rivers"})).unwrap();
             if undo_user_edit {
@@ -2109,7 +2130,7 @@ mod reply_undo_tests {
             }
             let before_second = app.session.history_position();
             app.run("layer.rename", json!({"layer": "Countries", "name": "Test countries"})).unwrap();
-            remember_reply_edits(&mut app, &agent, before_second);
+            remember_reply_edits(&mut app, &agent, before_second, false);
 
             let reply = app.assistant.reply_undos.get(&0).unwrap();
             if undo_user_edit {
