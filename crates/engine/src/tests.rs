@@ -69200,4 +69200,9 @@ fn a_qgis_two_and_a_half_d_style_raises_a_projected_layer() {
     assert!(s.map().layer_by_name("Countries").unwrap().extrusion.is_none());
     assert!(r["notes"].to_string().contains("in degrees as the layer's coordinates are: drawn flat"), "{r}");
     assert!(!r["notes"].to_string().contains("45°"), "a layer lying flat isn't said to be drawn at an angle: {r}");
+    // A raster takes none of it, and isn't said to be raised.
+    s.run("layer.addDataBytes", &json!({"fileName": "dem.tif", "data": dem_b64()})).unwrap();
+    let r = s.run("style.importQgis", &json!({"layer": "dem", "text": qml})).unwrap();
+    assert!(r["notes"].to_string().contains("which a raster hasn't"), "{r}");
+    assert!(!r["notes"].to_string().contains("extrusion"), "{r}");
 }

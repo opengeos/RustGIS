@@ -629,10 +629,15 @@ impl Style {
         if layer.geometry_type() == rustgis_data::GeometryType::Polygon {
             layer.extrusion = None;
         }
+        self.forget_extrusion_notes(name, report);
+        report.skipped(name, flat);
+    }
+
+    /// Takes back the notes on how a 2.5D layer is raised, for a layer that isn't.
+    pub fn forget_extrusion_notes(&self, name: &str, report: &mut Report) {
         for t in &self.extrusion_notes {
             report.forget(name, NoteKind::Approximated, t);
         }
-        report.skipped(name, flat);
     }
 
     /// Why this style's raster colouring doesn't fit the raster `r` (it reads a band the file

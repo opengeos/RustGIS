@@ -3305,6 +3305,8 @@ fn apply_style(s: &mut Session, id: u32, name: &str, style: &qgis::Style, report
                     name,
                     "a feature layer's symbols and labels, which a raster hasn't (only its opacity and scale range are taken)",
                 );
+                // A 2.5D renderer's notes on how it is raised don't hold for a raster.
+                style.forget_extrusion_notes(name, report);
             }
             style.apply(l);
         }

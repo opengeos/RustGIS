@@ -165,7 +165,8 @@ fn two_and_a_half_d<'a, 'i>(
     // Read as the renderer's other symbols are, so the roof's data-defined colours and outline
     // are the layer's (the extrusion draws by them).
     let c = read(roof, report);
-    style.line_strokes = Some(Vec::new());
+    // Its stacked outlines too, as a single symbol's.
+    style.line_strokes = Some(if c.stacked() { c.strokes.clone() } else { Vec::new() });
     style.fill_layers = Some(c.fills.clone());
     let roof_fill = c.symbol.fill;
     style.renderer = Some(Renderer::Single(c.symbol));
@@ -275,8 +276,18 @@ fn split_outside_quotes(expr: &str, c: char) -> Option<(&str, &str)> {
 /// from the `<customproperties>` beside renderer `r`: QGIS 3.26 and later write them as
 /// `<Option>` string lists, earlier ones as `<property>` values.
 fn layer_variables(r: Node) -> Vec<(String, String)> {
-    // The layer's own properties: beside the renderer, or beside the renderer it sits inside.
-    let Some(custom) = r.ancestors().skip(1).find_map(|p| child(p, "customproperties")) else { return Vec::new() };
+    // The layer's own properties: beside the renderer, or beside the renderer it sits inside, up
+    // to the layer (or the style's root), never another element's.
+    let mut scope = r.ancestors().skip(1);
+    let custom = loop {
+        let Some(p) = scope.next() else { return Vec::new() };
+        if let Some(c) = child(p, "customproperties") {
+            break c;
+        }
+        if p.has_tag_name("maplayer") || p.has_tag_name("qgis") {
+            return Vec::new();
+        }
+    };
     let list = |name: &str| -> Vec<String> {
         if let Some(o) = custom.descendants().find(|o| o.has_tag_name("Option") && o.attribute("name") == Some(name)) {
             return o
