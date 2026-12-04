@@ -270,7 +270,8 @@ fn level_row(
             r.widget_info(|| egui::WidgetInfo { label: Some(size_name.into()), ..egui::WidgetInfo::drag_value(ui.is_enabled(), percent) });
             let r = r.on_hover_text(tl!("How large the level is drawn, in percent of its usual size"));
             if drag.settled(ui, &r, &mut percent) && (percent - current).abs() > 1e-6 {
-                update(app, json!({size_key: percent / 100.0}));
+                // To the decimal the box shows: 53.3 / 100 would be saved as 0.5329999999999999.
+                update(app, json!({size_key: (percent * 10.0).round() / 1000.0}));
             }
             // Unset, a layer's name is bold over classes and regular for one symbol: neither check state.
             let weights = [(None, tl!("Usual")), (Some(true), tl!("Bold")), (Some(false), tl!("Regular"))];
@@ -296,6 +297,9 @@ fn level_row(
             let mut follows = level.color.is_none();
             let r = ui.checkbox(&mut follows, tl!("Legend ink"));
             r.widget_info(|| egui::WidgetInfo::selected(egui::Role::CheckBox, ui.is_enabled(), follows, ink_name));
+            let r = r.on_hover_text(tl!(
+                "Unticked, the level keeps a colour of its own, starting at the legend's ink: a later change of that ink doesn't change it"
+            ));
             if r.changed() {
                 // Unticked, it starts at the legend's ink, so the page only changes once one is picked.
                 update(app, json!({color_key: (!follows).then(|| ink.hex())}));

@@ -4892,6 +4892,11 @@ fn a_legends_level_size_is_typed_in_the_format_pane() {
         type_number(&mut h, label, "150");
         type_number(&mut h, label, "100");
         assert_eq!(levels(&h, li, legend), before, "{label}: 100 % is the usual size, not kept");
+        // Kept to the decimal the box shows, as the factor that reads so.
+        for (typed, kept) in [("53.3", 0.533), ("53.33", 0.533), ("99.96", 1.0)] {
+            type_number(&mut h, label, typed);
+            assert_eq!(levels(&h, li, legend)[i].size, rustgis_engine::map::layout::LegendLevel::own_size(kept), "{label}: {typed}");
+        }
         type_number(&mut h, label, "20");
         assert_eq!(levels(&h, li, legend)[i].size, Some(0.5), "{label}");
         type_number(&mut h, label, "900");
@@ -4934,6 +4939,21 @@ fn a_legends_level_weight_says_what_usual_is_for_its_level() {
         h.get_by_role_and_label(Role::ComboBox, list).hover();
         h.run_steps(8);
         assert!(h.query_by_label(hint).is_some(), "{list}");
+    }
+}
+
+/// Each level's ink check says that, unticked, the level's colour is its own (#3676).
+#[test]
+fn a_legends_level_ink_check_says_the_colour_is_the_levels_own() {
+    use egui::accesskit::Role;
+    use egui_kittest::kittest::Queryable;
+    for check in ["Title in the legend's ink", "Layer name in the legend's ink", "Label in the legend's ink"] {
+        let (mut h, _, _) = legend_format(vec2(1200.0, 1100.0));
+        h.get_by_role_and_label(Role::CheckBox, check).hover();
+        h.run_steps(8);
+        let hint =
+            "Unticked, the level keeps a colour of its own, starting at the legend's ink: a later change of that ink doesn't change it";
+        assert!(h.query_by_label(hint).is_some(), "{check}");
     }
 }
 

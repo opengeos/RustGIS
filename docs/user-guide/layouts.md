@@ -622,7 +622,9 @@ Layouts open as tabs next to the maps; while one is open, its groups lead the Pu
     and all are in the legend's ink; a weight that is set applies to every name of its level. The
     subtitle, the patches and the lines to nested marker sizes keep the legend's ink. The columns,
     a **Fit** and the warnings measure in the weight drawn. `null`, or `""` for a colour, gives a
-    level its own again. A project with a level set can't be opened by an older RustGIS.
+    level its own again. Unticking **Legend ink** gives a level a colour of its own, starting at the
+    legend's ink; a later change of that ink doesn't change it. A project with a level set can't be
+    opened by an older RustGIS.
   - **Their sizes** (`"titleSizeFactor"`, `"layerNameSizeFactor"` and `"labelSizeFactor"`, 0.5 to 3;
     the percent in those rows, 50 to 300, or set with a command): how many times its usual size
     each of the three is drawn at, on top of the legend's `"textSize"`, which a **Fit** still picks
