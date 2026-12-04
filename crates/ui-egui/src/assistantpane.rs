@@ -1703,6 +1703,8 @@ fn markdown_address(s: &str) -> Option<(bool, &str, &str, &str)> {
     let mut depth = 0;
     for (end, c) in address.char_indices() {
         match c {
+            // An escaped mark in the address: left as written, so no cut address is offered.
+            '\\' => return None,
             ')' if depth == 0 => return Some((image, label, address.get(..end)?, address.get(end + 1..)?)),
             '(' => depth += 1,
             ')' => depth -= 1,
@@ -4122,6 +4124,14 @@ pub(crate) mod tests {
             );
             no_navigation(&h);
         }
+    }
+
+    /// A link whose address holds an escape stays as written: no cut address is offered to copy.
+    #[test]
+    fn reply_display_offers_no_cut_address_for_an_escaped_destination() {
+        use egui_kittest::kittest::Queryable;
+        let h = chat(vec![Entry::Assistant("See [Guide](https://example.com/a\\)b).".into())], "m");
+        assert!(h.query_by_label("Copy link address").is_none());
     }
 
     #[test]
