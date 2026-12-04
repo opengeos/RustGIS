@@ -43,8 +43,22 @@ fn a_rectangle_turns_and_the_turn_undoes() {
 
 #[test]
 fn every_kind_but_a_map_frame_and_a_line_takes_a_rotation() {
-    for kind in ["rectangle", "ellipse", "legend", "northArrow", "scaleBar", "colorbar"] {
-        let (s, id) = added(kind, json!({"rotation": 90}));
+    // A 1 × 1 PNG.
+    const PIXEL: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==";
+    for (kind, mut params) in [
+        ("rectangle", json!({})),
+        ("ellipse", json!({})),
+        ("circle", json!({})),
+        ("legend", json!({})),
+        ("northArrow", json!({})),
+        ("scaleBar", json!({})),
+        ("colorbar", json!({})),
+        ("table", json!({"layer": "Countries"})),
+        ("chart", json!({"layer": "Countries", "field": "pop_est"})),
+        ("picture", json!({"image": PIXEL})),
+    ] {
+        params["rotation"] = json!(90);
+        let (s, id) = added(kind, params);
         assert_eq!(element(&s, id).rotation(), 90.0, "{kind}");
         assert!(requires_turn(&s), "{kind}");
     }
@@ -75,9 +89,11 @@ fn a_map_frame_and_a_line_refuse_a_rotation() {
     let mut s = world();
     s.run("layout.new", &json!({"template": "map"})).unwrap();
     let before = saved(&s);
-    let err = s.run("layout.addElement", &json!({"kind": "line", "rotation": 30})).unwrap_err();
-    assert!(err.contains("don't take a rotation"), "{err}");
-    assert_eq!(saved(&s), before);
+    for kind in ["line", "arrow", "grid", "extentIndicator", "section"] {
+        let err = s.run("layout.addElement", &json!({"kind": kind, "rotation": 30})).unwrap_err();
+        assert!(err.contains("don't take a rotation"), "{kind}: {err}");
+        assert_eq!(saved(&s), before, "{kind}");
+    }
     let line = s.run("layout.addElement", &json!({"kind": "line"})).unwrap()["element"].as_u64().unwrap();
     let frame = u64::from(s.project.layouts[0].first_frame().unwrap());
     for id in [line, frame] {
