@@ -3270,6 +3270,14 @@ mod scan_tests {
     use super::*;
     use std::io::Cursor;
 
+    /// A test's temporary folder, removed when it ends.
+    struct Gone(std::path::PathBuf);
+    impl Drop for Gone {
+        fn drop(&mut self) {
+            std::fs::remove_dir_all(&self.0).ok();
+        }
+    }
+
     #[test]
     fn a_turned_size_is_the_grid_north_up_makes() {
         let (w, h) = (40u32, 17u32);
@@ -3364,12 +3372,6 @@ mod scan_tests {
             assert_eq!(gps_notes(&read_bytes(name, &clean).unwrap()), Vec::<String>::new(), "{name}");
         }
 
-        struct Gone(std::path::PathBuf);
-        impl Drop for Gone {
-            fn drop(&mut self) {
-                std::fs::remove_dir_all(&self.0).ok();
-            }
-        }
         let gone = Gone(std::env::temp_dir().join(format!("rustgis-3689-{}", std::process::id())));
         let dir = &gone.0;
         std::fs::create_dir_all(dir).unwrap();
@@ -3400,12 +3402,6 @@ mod scan_tests {
     /// is, from a path or from bytes.
     #[test]
     fn a_jpeg_with_a_far_exif_still_says_its_gps_position_was_not_used() {
-        struct Gone(std::path::PathBuf);
-        impl Drop for Gone {
-            fn drop(&mut self) {
-                std::fs::remove_dir_all(&self.0).ok();
-            }
-        }
         let gone = Gone(std::env::temp_dir().join(format!("rustgis-far-exif-{}", std::process::id())));
         std::fs::create_dir_all(&gone.0).unwrap();
         let tagged = crate::photo::example(true, (43.467_157, "N"), (11.885_126, "E"));
@@ -3427,6 +3423,24 @@ mod scan_tests {
         })
         .collect();
         assert_eq!(said, [("fill.jpg", 1, 1), ("segments.jpg", 1, 1), ("named.png", 1, 1)]);
+    }
+
+    /// A JPEG whose EXIF block is damaged still opens, with no GPS notice: the decoder hands the
+    /// block over unread.
+    #[test]
+    fn a_jpeg_with_a_damaged_exif_still_opens() {
+        let clean = encode(picture(16, 9, false), image::ImageFormat::Jpeg);
+        let tagged = crate::photo::example(true, (43.467_157, "N"), (11.885_126, "E"));
+        let at = tagged.windows(6).position(|w| w == b"Exif\0\0").unwrap() + 6;
+        for (name, block) in
+            [("junk", &b"not a TIFF at all"[..]), ("far-directory", &b"II*\0\xFF\xFF\xFF\x7F"[..]), ("cut", &tagged[at..at + 12])]
+        {
+            let len = u16::try_from(block.len() + 8).unwrap().to_be_bytes();
+            let jpeg = [&clean[..2], &[0xFF, 0xE1], &len, b"Exif\0\0", block, &clean[2..]].concat();
+            let r = read_bytes("d.jpg", &jpeg).unwrap();
+            assert_eq!((r.width, r.height), (16, 9), "{name}");
+            assert_eq!(gps_notes(&r), Vec::<String>::new(), "{name}");
+        }
     }
 
     #[test]
