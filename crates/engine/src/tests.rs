@@ -3693,6 +3693,23 @@ fn a_classified_point_layer_is_sized_by_a_field() {
 /// order: under a single symbol too, 0.5 to 6 points in a straight line by default, at most 400
 /// wide as a marker's size and as the reader takes them; its legend rows show the widths; a web style draws them; and a saved project requires a
 /// reader that keeps them.
+/// A web style draws a plain line as wide as the map draws it (#3730): a thin or 0-wide line as
+/// the map's half-pixel hairline, not a point wide; wider ones at their width.
+#[test]
+fn a_web_style_draws_thin_lines_as_the_map_does() {
+    let s = world();
+    let mut l = s.map().layer_by_name("Rivers").unwrap().clone();
+    let width_in_style = |l: &rustgis_map::Layer| {
+        let style = crate::cmd::sharing::web_style(l);
+        style["layers"].as_array().unwrap().iter().find(|x| x["type"] == "line").unwrap()["paint"]["line-width"].clone()
+    };
+    for (width, drawn) in [(0.0, 0.5), (0.3, 0.5), (0.5, 0.5), (0.75, 0.75), (2.5, 2.5), (f32::NAN, 0.5)] {
+        let sym = rustgis_map::Symbol { stroke_width: width, ..l.renderer.base_symbol() };
+        l.renderer = rustgis_map::Renderer::Single(sym);
+        assert_eq!(width_in_style(&l), json!(drawn), "a line {width} points wide");
+    }
+}
+
 #[test]
 fn a_line_layer_is_widened_by_a_field() {
     use rustgis_data::Value as V;
