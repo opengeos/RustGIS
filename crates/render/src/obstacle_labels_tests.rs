@@ -1,6 +1,6 @@
-//! A layer's points, lines, polygon outlines or fills as obstacles for labels (#3526, #3613, #3675,
-//! step 5c of #995): a
-//! label whose class's weight isn't above the layer's obstacle weight isn't placed over one of them.
+//! A layer's points, lines, polygon outlines or fills as obstacles for labels (#3526, #3613,
+//! #3675, #3696): a label whose class's weight isn't above the layer's obstacle weight isn't
+//! placed over one of them.
 
 use super::*;
 use rustgis_data::{Dataset, Field, FieldType, Value};
@@ -2320,4 +2320,30 @@ fn fills_past_the_frames_samples_are_left_out_and_said() {
     let said = approximations::take();
     LINE_SAMPLES.with(|l| l.set(None));
     assert!(said.iter().any(|t| t.starts_with("parcels: 3 points, lines or polygons")), "{said:?}");
+}
+
+/// Cells a polygon's grid looks at and finds bare count against the frame's walk as painted ones
+/// do: polygons that paint no cell can't walk it without end.
+#[test]
+fn bare_cells_past_the_frames_samples_stop_the_walk_and_are_said() {
+    let (mut m, _) = town();
+    let v = view();
+    let mut d = Dataset::new("strips", GeometryType::Polygon, vec![Field::new("name", FieldType::Text)]);
+    for _ in 0..10 {
+        // Two points high, between the middles of two rows of cells: 100 cells, none painted.
+        let ring = [(0.0, 5.0), (800.0, 5.0), (800.0, 7.0), (0.0, 7.0), (0.0, 5.0)].map(|p| at(&v, p)).to_vec();
+        d.push(Some(Geometry::Polygon(vec![vec![ring]])), vec![Value::Null]);
+    }
+    let id = m.add_dataset(d);
+    let l = m.layer_mut(id).unwrap();
+    l.renderer = rustgis_map::Renderer::Single(rustgis_map::Symbol { stroke_width: 0.0, ..l.symbol(0) });
+    l.labels.enabled = false;
+    l.labels.obstacle_weight = 5;
+    // Two strips fit the budget; the third runs it out, and the rest aren't walked.
+    LINE_SAMPLES.with(|l| l.set(Some(250)));
+    approximations::take();
+    render(&mut m, &v).unwrap();
+    let said = approximations::take();
+    LINE_SAMPLES.with(|l| l.set(None));
+    assert!(said.iter().any(|t| t.starts_with("strips: 8 points, lines or polygons")), "{said:?}");
 }

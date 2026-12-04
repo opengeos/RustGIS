@@ -6530,6 +6530,7 @@ fn render_frame(
                         // Where a mask (or the swipe divider) hides the line, it keeps nothing off.
                         let px_per_point = ctx.view.pixels_per_point;
                         let (mut kept_all, mut shows) = (true, false);
+                        // (Shared by `take`, which holds it, and a fill's walk of its bare cells.)
                         let walked = std::cell::Cell::from_mut(&mut line_samples);
                         let mut take = |x: f32, y: f32, r: f32| {
                             // A line refused once takes no more: a later stroke's merging into what
@@ -6607,11 +6608,15 @@ fn render_frame(
                                                 sample_line(&rings, &|c| Some((c.x, c.y)), step, rect, &mut |x, y| take(x, y, r));
                                             }
                                             if painted {
-                                                let size = (ctx.view.width, ctx.view.height);
-                                                let bare = fill_cells(&path, size, ctx.view.pixels_per_point, &mut |x, y| {
+                                                let view_size = (ctx.view.width, ctx.view.height);
+                                                let spent = fill_cells(&path, view_size, ctx.view.pixels_per_point, walked, &mut |x, y| {
                                                     take(x, y, FILL_CELL / 2.0)
                                                 });
-                                                walked.set(walked.get().saturating_add(bare));
+                                                if spent {
+                                                    // As a line past the walk: said, whatever the
+                                                    // rest of it shows.
+                                                    (shows, kept_all) = (true, false);
+                                                }
                                             }
                                         }
                                     }
@@ -9947,9 +9952,16 @@ const FILL_CELL: f32 = 8.0;
 /// Calls `emit` with the middle, in points, of each cell of a [`FILL_CELL`] grid over a view of
 /// `size` points whose middle `path` (a polygon's, in device pixels) paints, even-odd, so holes
 /// are left bare. `emit` says whether to go on, and a stopped frame (see `cancel`) stops. (The
-/// path is filled into the grid in one step with no Cancel check, as the drawing fills it.)
-/// Answers how many cells it looked at that aren't painted, which cost the frame's walk too.
-fn fill_cells(path: &tiny_skia::Path, size: (f64, f64), px_per_point: f64, emit: &mut impl FnMut(f32, f32) -> bool) -> usize {
+/// path is filled into the grid in one step with no Cancel check, as the drawing fills it.) Each
+/// bare cell looked at counts in `walked`, the frame's walk ([`max_line_samples`]), as `emit`
+/// counts a painted one; answers whether the walk ran out before the grid was looked through.
+fn fill_cells(
+    path: &tiny_skia::Path,
+    size: (f64, f64),
+    px_per_point: f64,
+    walked: &std::cell::Cell<usize>,
+    emit: &mut impl FnMut(f32, f32) -> bool,
+) -> bool {
     let scale = 1.0 / (f64::from(FILL_CELL) * px_per_point);
     // The cells from `lo` to `hi` device pixels, within those over `points` of the view.
     let span = |lo: f32, hi: f32, points: f64| {
@@ -9959,19 +9971,26 @@ fn fill_cells(path: &tiny_skia::Path, size: (f64, f64), px_per_point: f64, emit:
     };
     let b = path.bounds();
     let ((left, right), (top, bottom)) = (span(b.left(), b.right(), size.0), span(b.top(), b.bottom(), size.1));
-    let across = right.saturating_sub(left);
+    let (across, down) = (right.saturating_sub(left), bottom.saturating_sub(top));
+    let most = max_line_samples();
+    // A spent walk looks at no more cells, so no grid is filled for it.
+    if across > 0 && down > 0 && walked.get() >= most {
+        return true;
+    }
     // (None for a path off the view.)
-    let Some(mut mask) = tiny_skia::Mask::new(across, bottom.saturating_sub(top)) else { return 0 };
+    let Some(mut mask) = tiny_skia::Mask::new(across, down) else { return false };
     let s = scale as f32;
     // Without antialiasing, a cell is painted where its middle is inside.
     mask.fill_path(path, FillRule::EvenOdd, false, Transform::from_row(s, 0.0, 0.0, s, -(left as f32), -(top as f32)));
-    let mut bare = 0;
     for (i, &v) in mask.data().iter().enumerate() {
         if i > 0 && i % cancel::EVERY == 0 && cancel::requested() {
             break;
         }
         if v == 0 {
-            bare += 1;
+            walked.set(walked.get().saturating_add(1));
+            if walked.get() > most {
+                return true;
+            }
             continue;
         }
         let middle = |cell: u32| (cell as f32 + 0.5) * FILL_CELL;
@@ -9979,7 +9998,7 @@ fn fill_cells(path: &tiny_skia::Path, size: (f64, f64), px_per_point: f64, emit:
             break;
         }
     }
-    bare
+    false
 }
 
 /// The rings of a polygon's path (`Ctx::polygon_path`, in device pixels), closed, in points.
