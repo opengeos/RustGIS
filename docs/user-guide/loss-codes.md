@@ -68,7 +68,7 @@ Copyright text could not be read or written in a raster's tag, or differs from t
 
 A value could not be kept and was read or written as empty (null). Examples are spreadsheet error cells, text in a date or yes/no column, and a result that is not a number.
 
-**Where you see it:** reading a spreadsheet, Parquet, PostGIS or table-based source; reading DTED or GRIB rasters; Calculate Field; opening a project or importing a layout file whose halos or legend level styles can't be read.
+**Where you see it:** reading a spreadsheet, Parquet, PostGIS or table-based source; reading DTED or GRIB rasters; Calculate Field; opening a project or importing a layout file whose halos or legend level styles can't be read; opening a project whose geoprocessing environment or measured graticules hold a value that can't be used.
 
 **What to do:** Correct the value in the source, or, on export, use a destination field that can hold it.
 
@@ -148,7 +148,7 @@ A picture's EXIF held a GPS position that was not used: the picture was read as 
 
 RustGIS included only part of the data because it is past a size limit.
 
-**Where you see it:** reading point-cloud (LAS and LAZ), DXF, GML, KML or photo data, a raster with a very long list of class names, or sharing a web map, web layer viewer, web scene or locator; opening a project or importing a layout file with more layouts, or layout elements, than are held.
+**Where you see it:** reading point-cloud (LAS and LAZ), DXF, GML, KML or photo data, a raster with a very long list of class names, or sharing a web map, web layer viewer, web scene or locator; opening a project with more layouts than are held; opening a project or importing a layout file with more layout elements than are held; importing the maps of a project that holds more than are taken.
 
 **What to do:** Use less data at once, such as by filtering or clipping the source first, or keep fewer fields (columns) in it.
 

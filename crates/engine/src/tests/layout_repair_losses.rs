@@ -231,3 +231,42 @@ fn an_imported_layout_name_cut_to_its_limit_is_a_cut() {
     let said = imported(&mut s, &layout);
     assert_eq!(codes(&said), ["changed.cut"], "{said:?}");
 }
+
+/// What opening the project of a map layout says as losses, `edit` made to its text.
+fn opened_with(edit: impl FnOnce(&mut Value)) -> Vec<(LossCode, String)> {
+    let (s, _) = with_layout();
+    let mut project = serde_json::to_value(&s.project).unwrap();
+    edit(&mut project);
+    losses(&Session::new(Project::from_json(&project.to_string()).unwrap()).notices)
+}
+
+#[test]
+fn an_unusable_environment_or_graticule_value_left_out_is_a_dropped_value() {
+    for (crs, cell, what) in [(json!("LonLat"), 250.0, "environment's coordinate system"), (json!({"Epsg": 32616}), -5.0, "cell size")] {
+        let said = opened_with(|p| p["gp_env"] = json!({"projected": {"crs": crs, "cell_size": cell}}));
+        assert_eq!(codes(&said), ["dropped.value"], "{said:?}");
+        assert!(said[0].1.contains(what), "{said:?}");
+    }
+    let said = opened_with(|p| p["maps"][0]["graticule_crs"] = json!("EPSG:4326"));
+    assert_eq!(codes(&said), ["dropped.value"], "{said:?}");
+    assert!(said[0].1.contains("measured graticule"), "{said:?}");
+}
+
+#[test]
+fn maps_past_the_import_limit_are_dropped_as_over_the_limit() {
+    let (mut s, _) = with_layout();
+    let mut project = s.project.clone();
+    project.layouts.clear();
+    project.maps = (0..101)
+        .map(|i| {
+            let mut m = s.project.maps[0].clone();
+            m.name = format!("Imported {i}");
+            m
+        })
+        .collect();
+    let mark = s.notice_mark();
+    s.run("map.import", &json!({"text": serde_json::to_string(&project).unwrap()})).unwrap();
+    let said = losses(s.notices_since(mark));
+    assert_eq!(codes(&said), ["dropped.over-limit"], "{said:?}");
+    assert!(said[0].1.contains("1 map(s) beyond the import limit"), "{said:?}");
+}

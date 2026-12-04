@@ -2178,11 +2178,13 @@ impl Project {
             p.gp_env.projected = None;
             p.read_notices.push((
                 ReadPart::Items,
-                NoticeText::format(
-                    "the environment's coordinate system {crs} isn't a projected one this version can use, so it was left out",
-                    [("crs", g.crs.label().into())],
-                )
-                .into(),
+                ReadNotice::loss(
+                    LossCode::DroppedValue,
+                    NoticeText::format(
+                        "the environment's coordinate system {crs} isn't a projected one this version can use, so it was left out",
+                        [("crs", g.crs.label().into())],
+                    ),
+                ),
             ));
         }
         // A measured graticule's system `map.graticule` would refuse (too long, unreadable here, or
@@ -2209,10 +2211,10 @@ impl Project {
             }
             p.read_notices.push((
                 ReadPart::Maps,
-                NoticeText::format(
+                ReadNotice::loss(LossCode::DroppedValue, NoticeText::format(
                     "{n} map(s): the measured graticule's coordinate system isn't a projected one this version can use, so it was left out (the map's own, else the UTM zone at the centre, is used): {which}",
                     [("n", n.to_string().into()), ("which", which.into())],
-                ).into(),
+                )),
             ));
         }
         if let Some(g) = p.gp_env.projected.as_mut()
@@ -2221,17 +2223,22 @@ impl Project {
             g.cell_size = None;
             p.read_notices.push((
                 ReadPart::Items,
-                NoticeText::format(
-                    "the environment's cell size {size} isn't above 0, so it was left out",
-                    [("size", c.to_string().into())],
-                )
-                .into(),
+                ReadNotice::loss(
+                    LossCode::DroppedValue,
+                    NoticeText::format(
+                        "the environment's cell size {size} isn't above 0, so it was left out",
+                        [("size", c.to_string().into())],
+                    ),
+                ),
             ));
         }
         if excluded_maps > 0 {
             p.read_notices.push((
                 ReadPart::Maps,
-                NoticeText::format("{n} map(s) beyond the import limit left out", [("n", excluded_maps.to_string().into())]).into(),
+                ReadNotice::loss(
+                    LossCode::DroppedOverLimit,
+                    NoticeText::format("{n} map(s) beyond the import limit left out", [("n", excluded_maps.to_string().into())]),
+                ),
             ));
         }
         p.read_notices.extend(unknown.notices(map_limit).into_iter().map(|(part, notice)| (part, notice.into())));
@@ -2600,6 +2607,10 @@ pub(crate) struct ReadNotice {
 }
 
 impl ReadNotice {
+    fn loss(code: LossCode, text: NoticeText) -> Self {
+        ReadNotice { text, loss: Some(code) }
+    }
+
     pub(crate) fn english(&self) -> String {
         self.text.english()
     }
