@@ -7153,7 +7153,7 @@ fn a_north_arrows_halo_is_drawn_round_its_n_and_under_the_arrow() {
     let draw = |on: bool, bearing: f64| {
         let mut pm = Pixmap::new(80, 120).unwrap();
         pm.fill(tiny_skia::Color::WHITE);
-        let halo = rustgis_map::layout::TextHalo { on, color: Some(Rgba::rgb(255, 0, 255)), width: 10.0 };
+        let halo = rustgis_map::layout::TextHalo { on, color: Some(Rgba::rgb(255, 0, 255)), width: 10.0, damaged: false };
         crate::canvas::with_canvas(&mut pm, |c| {
             north_arrow(
                 c,
@@ -10365,7 +10365,7 @@ fn a_scale_bars_halo_is_drawn_under_its_labels_and_bar() {
     let plain = BarOptions::default();
     let mut haloed = ElementKind::scale_bar(0);
     if let ElementKind::ScaleBar { halo, .. } = &mut haloed {
-        *halo = rustgis_map::layout::TextHalo { on: true, color: Some(Rgba::rgb(255, 0, 255)), width: 10.0 };
+        *halo = rustgis_map::layout::TextHalo { on: true, color: Some(Rgba::rgb(255, 0, 255)), width: 10.0, damaged: false };
     }
     let (a, b) = (draw_bar(&plain, 300), draw_bar(&BarOptions::of(&haloed).unwrap(), 300));
     let magenta = |p: &tiny_skia::PremultipliedColorU8| p.red() > 200 && p.green() < 60 && p.blue() > 200;
@@ -10387,7 +10387,7 @@ fn a_scale_bars_halo_reaches_its_width_in_points() {
     let leftmost = |width: f64| {
         let mut haloed = ElementKind::scale_bar(0);
         if let ElementKind::ScaleBar { halo, .. } = &mut haloed {
-            *halo = rustgis_map::layout::TextHalo { on: true, color: Some(Rgba::rgb(255, 0, 255)), width };
+            *halo = rustgis_map::layout::TextHalo { on: true, color: Some(Rgba::rgb(255, 0, 255)), width, damaged: false };
         }
         let mut pm = Pixmap::new(340, 60).unwrap();
         pm.fill(tiny_skia::Color::WHITE);

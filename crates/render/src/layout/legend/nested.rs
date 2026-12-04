@@ -151,12 +151,13 @@ pub(super) fn draw(
             point_swatch(c, cell, (&symbol, &strokes), 1.0, ppp * k);
         }
     };
-    if pass == super::Pass::Halos {
-        // Its markers and leaders take none.
-    } else if opacity >= 0.999 {
-        markers(pm, (0.0, 0.0));
-    } else {
-        composited(pm, (cx - widest / 2.0, y, widest, height * ppp), opacity, markers);
+    // Its markers and leaders take no halo.
+    if pass == super::Pass::Ink {
+        if opacity >= 0.999 {
+            markers(pm, (0.0, 0.0));
+        } else {
+            composited(pm, (cx - widest / 2.0, y, widest, height * ppp), opacity, markers);
+        }
     }
     let stroke = Stroke { width: EDGE * size * ppp, ..Stroke::default() };
     for ((en, ink_box), middle) in block.iter().zip(middles) {

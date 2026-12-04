@@ -476,6 +476,9 @@ pub struct Project {
     /// `read_notices` and never saved.
     #[serde(skip)]
     pub(crate) styles_unread: usize,
+    /// Elements a read left part of a halo unset ([`HALOS_UNREAD`]), consumed likewise.
+    #[serde(skip)]
+    pub(crate) halos_unread: usize,
     /// The format read from disk; serialization always declares the current writer's format.
     #[serde(default = "format", serialize_with = "write_format")]
     pub format: u32,
@@ -1380,6 +1383,7 @@ impl Project {
             first_layer: FirstLayerSeen::default(),
             read_notices: Vec::new(),
             styles_unread: 0,
+            halos_unread: 0,
             format: FORMAT,
             name: name.into(),
             origin_id: String::new(),
@@ -1648,6 +1652,7 @@ impl Project {
         for l in &mut self.layouts {
             let r = l.clamp();
             self.styles_unread = self.styles_unread.saturating_add(r.styles_unread);
+            self.halos_unread = self.halos_unread.saturating_add(r.halos_unread);
             if !r.is_empty() {
                 repairs.push((l.name.clone(), r));
             }
@@ -2879,6 +2884,10 @@ impl Repaired {
 pub(crate) const STYLES_UNREAD: &str =
     "{n} legend(s) whose title, layer-name or label weight, colour or size couldn't be read were left unset";
 
+/// The loss said for layout elements whose halo a read couldn't take in full (#3722), counted.
+pub(crate) const HALOS_UNREAD: &str =
+    "{n} layout element(s) had halo settings that couldn't be read as given, left at their defaults or brought into range";
+
 /// One notice per kind of change [`Project::repair`] made to the layouts of a project read from
 /// its file: layouts beyond the limit, elements brought into range or removed, page settings.
 pub(crate) fn layout_notices(
@@ -2975,6 +2984,7 @@ impl Durable for Project {
             first_layer: _,
             read_notices: _,
             styles_unread: _,
+            halos_unread: _,
             format: _,
             name: _,
             origin_id: _,

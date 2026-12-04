@@ -3761,10 +3761,18 @@ impl Session {
         self.notify_counted(Some(rustgis_data::loss::LossCode::DroppedValue), crate::project::STYLES_UNREAD, count);
     }
 
-    /// [`Session::say_styles_unread`] of the project just read.
+    /// Says, once, the layout elements a read couldn't take a halo of in full.
+    pub(crate) fn say_halos_unread(&mut self, elements: usize) {
+        let count = u32::try_from(elements).unwrap_or(u32::MAX);
+        self.notify_counted(Some(rustgis_data::loss::LossCode::DroppedValue), crate::project::HALOS_UNREAD, count);
+    }
+
+    /// [`Session::say_styles_unread`] and [`Session::say_halos_unread`] of the project just read.
     pub(crate) fn say_unread_styles(&mut self) {
         let legends = std::mem::take(&mut self.project.styles_unread);
         self.say_styles_unread(legends);
+        let elements = std::mem::take(&mut self.project.halos_unread);
+        self.say_halos_unread(elements);
     }
 
     /// Counts a notice that remains true after rollback. Only static templates with `{n}` enter

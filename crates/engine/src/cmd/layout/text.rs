@@ -378,7 +378,7 @@ pub(in crate::cmd::layout) fn text_halo(p: &Value, current: TextHalo) -> Result<
         Some(Value::Null) => TEXT_HALO_PT,
         Some(_) => f(p, "haloWidth").ok_or("haloWidth must be a number of points, or null")?.clamp(*range.start(), *range.end()),
     };
-    Ok(TextHalo { on, color, width })
+    Ok(TextHalo { on, color, width, damaged: false })
 }
 
 /// What a `font` given for an element that draws no text of a chosen family is told.

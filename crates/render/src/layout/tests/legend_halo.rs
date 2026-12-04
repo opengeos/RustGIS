@@ -7,7 +7,7 @@ const MAGENTA: Rgba = Rgba::rgb(255, 0, 255);
 const GREEN: Rgba = Rgba::rgb(0, 255, 0);
 
 fn magenta_halo(width: f64) -> TextHalo {
-    TextHalo { on: true, color: Some(MAGENTA), width }
+    TextHalo { on: true, color: Some(MAGENTA), width, damaged: false }
 }
 
 /// The legend of `map` titled `title` over `subtitle` in `ink` on a 300-point square of `paper`,
@@ -63,7 +63,7 @@ fn an_automatic_halo_stands_out_from_each_levels_colour() {
     let map = classes_map(3);
     let level = |c| LegendLevel { color: Some(c), ..Default::default() };
     let styles = LegendStyles { title: level(Rgba::rgb(0, 0, 0)), label: level(Rgba::rgb(255, 255, 255)), ..Default::default() };
-    let halo = TextHalo { on: true, color: None, width: 4.0 };
+    let halo = TextHalo { on: true, color: None, width: 4.0, damaged: false };
     let pm = drawn(&map, ("Key", ""), 1, (INK, Rgba::rgb(128, 128, 128)), LegendOptions { halo, styles, ..opts(true) });
     let title = LEGEND_ROW * LEGEND_TITLE_ROWS;
     let any = |ys: std::ops::Range<f32>, left: u32, of: &dyn Fn(u8) -> bool| {

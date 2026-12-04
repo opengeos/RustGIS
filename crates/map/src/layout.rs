@@ -564,6 +564,7 @@ impl Layout {
         let mut changed = Vec::with_capacity(self.elements.len());
         let mut mgrs_off = 0usize;
         let mut styles_unread = 0usize;
+        let mut halos_unread = 0usize;
         for e in &mut self.elements {
             // A picture's image (often large) is never changed here, so it isn't copied.
             let mut before = Element {
@@ -615,6 +616,13 @@ impl Layout {
             // Counted by `styles_unread` and said as a loss: not an adjusted element too.
             if let ElementKind::Legend { styles, .. } = &mut before.kind {
                 styles.damaged = false;
+            }
+            // As is a damaged halo, by `halos_unread`.
+            if let Some(halo) = before.kind.halo_mut() {
+                halo.damaged = false;
+            }
+            if let Some(halo) = e.kind.halo_mut() {
+                halos_unread = halos_unread.saturating_add(usize::from(std::mem::take(&mut halo.damaged)));
             }
             let mut cut = e.name.chars().nth(200).is_some();
             e.name = e.name.chars().take(200).collect();
@@ -904,6 +912,7 @@ impl Layout {
             series_removed: usize::from(series_removed),
             mgrs_off,
             styles_unread,
+            halos_unread,
         }
     }
 }
@@ -926,6 +935,8 @@ pub struct LayoutRepairs {
     pub series_removed: usize,
     /// Legends whose title, layer-name or label weight or colour couldn't be read, left unset.
     pub styles_unread: usize,
+    /// Elements whose halo couldn't be read in full, what couldn't left at its default.
+    pub halos_unread: usize,
     /// Map frames whose grid had MGRS labels on a graticule or over a system other than a WGS 84
     /// UTM zone, turned off.
     pub mgrs_off: usize,

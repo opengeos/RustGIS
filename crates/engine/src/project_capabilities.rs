@@ -2208,6 +2208,7 @@ fn project_needs_wkt(project: &Project) -> bool {
         first_layer: _,
         read_notices: _,
         styles_unread: _,
+        halos_unread: _,
         format: _,
         name: _,
         origin_id: _,

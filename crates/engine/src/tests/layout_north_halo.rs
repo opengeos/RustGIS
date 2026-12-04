@@ -148,7 +148,9 @@ fn a_damaged_halo_still_opens() {
     ] {
         let mut l = saved.clone();
         l["elements"][at]["kind"]["NorthArrow"]["halo"] = damaged.clone();
-        let l: rustgis_map::layout::Layout = serde_json::from_value(l).unwrap();
+        let mut l: rustgis_map::layout::Layout = serde_json::from_value(l).unwrap();
+        // As a load does, which also clears the damage it counts.
+        l.clamp();
         let k = serde_json::to_value(&l.elements[at].kind).unwrap();
         assert_eq!(k["NorthArrow"]["halo"], kept, "{damaged}");
     }

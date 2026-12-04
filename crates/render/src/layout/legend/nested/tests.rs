@@ -468,7 +468,7 @@ fn a_nested_blocks_labels_take_the_halo_and_its_markers_none() {
         pm
     };
     let magenta = Rgba::rgb(255, 0, 255);
-    let (plain, haloed) = (draw(Default::default()), draw(TextHalo { on: true, color: Some(magenta), width: 10.0 }));
+    let (plain, haloed) = (draw(Default::default()), draw(TextHalo { on: true, color: Some(magenta), width: 10.0, damaged: false }));
     let inked = |p: &tiny_skia::PremultipliedColorU8| {
         let is = |c: Rgba| p.red() == c.r() && p.green() == c.g() && p.blue() == c.b();
         is(RED) || is(INK)

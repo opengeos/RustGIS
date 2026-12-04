@@ -1015,6 +1015,17 @@ impl ElementKind {
         matches!(self, ElementKind::Text { halo, .. } if halo.on)
     }
 
+    /// Its halo to change, when it is of a kind that takes one.
+    pub(super) fn halo_mut(&mut self) -> Option<&mut TextHalo> {
+        match self {
+            ElementKind::Text { halo, .. }
+            | ElementKind::ScaleBar { halo, .. }
+            | ElementKind::NorthArrow { halo, .. }
+            | ElementKind::Legend { halo, .. } => Some(halo),
+            _ => None,
+        }
+    }
+
     /// Whether this is a legend with its halo on (#3722): an older reader would draw it
     /// without and save it again without.
     pub fn legend_uses_halo(&self) -> bool {

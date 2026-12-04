@@ -1636,6 +1636,9 @@ pub(super) fn legend_picture(pm: &mut Canvas, r: Rect, y: f32, pic: &Pixmap, ppp
     if rows < 1.0 {
         return None;
     }
+    if pass == Pass::Halos {
+        return Some((rows * k, (rows as u32) == pic.height()));
+    }
     let shown;
     let src = if (rows as u32) < pic.height() {
         shown = tiny_skia::IntRect::from_xywh(0, 0, pic.width(), rows as u32).and_then(|c| pic.clone_rect(c))?;
@@ -1643,9 +1646,6 @@ pub(super) fn legend_picture(pm: &mut Canvas, r: Rect, y: f32, pic: &Pixmap, ppp
     } else {
         pic
     };
-    if pass == Pass::Halos {
-        return Some((rows * k, (rows as u32) == pic.height()));
-    }
     pm.draw_pixmap(
         0,
         0,
