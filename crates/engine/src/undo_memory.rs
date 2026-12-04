@@ -15,8 +15,7 @@ type Key = Weak<Vec<Feature>>;
 // Every snapshot occupies a slot in a history stack, even if all its data is shared.
 const STEP_BYTES: usize = size_of::<Step>();
 
-/// Each snapshot copies project metadata whose heap storage the budget does not count.
-/// Bound those copies until steps share that data.
+/// Bound retained metadata copies and history traversal, alongside the estimated memory budget.
 const MAX_HISTORY_STEPS: usize = 200;
 
 fn step_bytes(step: &Step) -> usize {
@@ -58,6 +57,44 @@ fn tree_bytes<K, V>(values: &std::collections::BTreeMap<K, V>) -> usize {
     block(values.len().saturating_mul(size_of::<(K, V)>()))
 }
 
+fn custom_ramp_buffers(ramp: &rustgis_map::color::CustomRamp) -> usize {
+    // The public views expose lengths, which are what a cloned name and stop list allocate.
+    block(ramp.name().len()).saturating_add(block(std::mem::size_of_val(ramp.stops())))
+}
+
+fn labeling_buffers(labels: &rustgis_map::Labeling) -> usize {
+    let mut bytes = vec_bytes(&labels.classes);
+    let mut add = |cost| bytes = bytes.saturating_add(cost);
+    for class in std::iter::once(&labels.default).chain(&labels.classes) {
+        for text in [
+            Some(&class.name),
+            Some(&class.field),
+            class.where_.as_ref(),
+            class.font.as_ref(),
+            class.wrap_char.as_ref(),
+            class.by.text.as_ref(),
+            class.by.size.as_ref(),
+            class.by.color.as_ref(),
+            class.by.angle.as_ref(),
+            class.square_to.as_ref().map(|square| &square.layer),
+            class.guide.as_ref().map(|guide| &guide.layer),
+            class.guide.as_ref().and_then(|guide| guide.field.as_ref()),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            add(block(text.capacity()));
+        }
+        add(tree_bytes(&class.abbreviations));
+        for (word, abbreviation) in &class.abbreviations {
+            add(block(word.capacity()));
+            add(block(abbreviation.capacity()));
+        }
+        add(vec_bytes(&class.moved));
+    }
+    bytes
+}
+
 fn renderer_buffers(renderer: &rustgis_map::Renderer) -> usize {
     use rustgis_map::Renderer;
 
@@ -65,7 +102,7 @@ fn renderer_buffers(renderer: &rustgis_map::Renderer) -> usize {
         classes.values().fold(tree_bytes(classes), |bytes, class| bytes.saturating_add(vec_bytes(class)))
     }
 
-    match renderer {
+    let mut bytes = match renderer {
         Renderer::Unique { classes, class_labels, class_strokes, other_strokes, class_fills, other_fills, .. } => vec_bytes(classes)
             .saturating_add(tree_bytes(class_labels))
             .saturating_add(class_buffers(class_strokes))
@@ -78,7 +115,42 @@ fn renderer_buffers(renderer: &rustgis_map::Renderer) -> usize {
             .saturating_add(class_buffers(class_strokes))
             .saturating_add(class_buffers(class_fills)),
         _ => 0,
+    };
+    let mut add = |cost| bytes = bytes.saturating_add(cost);
+    let (field, ramp) = match renderer {
+        Renderer::Unique { field, ramp, .. } | Renderer::Graduated { field, ramp, .. } => (Some(field), Some(ramp)),
+        Renderer::Proportional { field, .. } => (Some(field), None),
+        Renderer::Single(_) => (None, None),
+    };
+    if let Some(field) = field {
+        add(block(field.capacity()));
     }
+    if let Some(rustgis_map::color::Ramp::Custom(ramp)) = ramp {
+        add(block(size_of::<rustgis_map::color::CustomRamp>()));
+        add(custom_ramp_buffers(ramp));
+    }
+    match renderer {
+        Renderer::Unique { classes, class_labels, class_strokes, class_fills, other_label, expression, .. } => {
+            for text in classes
+                .iter()
+                .map(|(value, _)| value)
+                .chain(class_labels.iter().flat_map(|(key, label)| [key, label]))
+                .chain(class_strokes.keys())
+                .chain(class_fills.keys())
+                .chain(other_label)
+                .chain(expression)
+            {
+                add(block(text.capacity()));
+            }
+        }
+        Renderer::Graduated { class_labels, .. } => {
+            for label in class_labels.values() {
+                add(block(label.capacity()));
+            }
+        }
+        _ => {}
+    }
+    bytes
 }
 
 fn shallow_buffer_bytes(project: &Project) -> usize {
@@ -107,14 +179,82 @@ fn shallow_buffer_bytes(project: &Project) -> usize {
     add(vec_bytes(&project.read_notices));
     add(vec_bytes(&project.first_layer.pending));
     add(block(project.first_layer.considered.capacity().saturating_mul(size_of::<u64>())));
+    for folder in &project.folders {
+        add(block(folder.capacity()));
+    }
+    for ramp in &project.ramps {
+        add(custom_ramp_buffers(ramp));
+    }
+    for workspace in &project.workspaces {
+        add(vec_bytes(&workspace.images));
+        for text in [&workspace.name, &workspace.kind, &workspace.method].into_iter().chain(&workspace.images) {
+            add(block(text.capacity()));
+        }
+    }
+    for job in &project.jobs {
+        for text in [&job.name, &job.description, &job.status, &job.assigned] {
+            add(block(text.capacity()));
+        }
+    }
+    for report in &project.reports {
+        for text in [&report.name, &report.title, &report.layer, &report.where_clause]
+            .into_iter()
+            .chain(&report.fields)
+            .chain(&report.groups)
+            .chain(&report.sort)
+            .chain(&report.picture_field)
+            .chain(&report.attachments_field)
+        {
+            add(block(text.capacity()));
+        }
+        add(vec_bytes(&report.fields));
+        add(vec_bytes(&report.groups));
+        add(vec_bytes(&report.stats));
+        add(vec_bytes(&report.sections));
+        for stat in &report.stats {
+            add(block(stat.field.capacity()));
+        }
+        if let Some(chart) = &report.chart {
+            add(block(chart.category.capacity()));
+            add(chart.value.as_ref().map_or(0, |value| block(value.capacity())));
+        }
+        for section in &report.sections {
+            use rustgis_map::report::Section;
+            match section {
+                Section::Page { title, text, .. } => {
+                    add(block(title.capacity()));
+                    add(block(text.capacity()));
+                }
+                Section::Layout { layout, .. } => add(block(layout.capacity())),
+                Section::Related { report } => add(block(report.capacity())),
+                Section::Subreport { relationship, fields } => {
+                    add(block(relationship.capacity()));
+                    add(vec_bytes(fields));
+                    for field in fields {
+                        add(block(field.capacity()));
+                    }
+                }
+            }
+        }
+    }
+    for item in &project.shared {
+        for text in [&item.kind, &item.name, &item.source, &item.path] {
+            add(block(text.capacity()));
+        }
+    }
+    for store in &project.data_stores {
+        add(block(store.name.capacity()));
+        add(block(store.path.capacity()));
+    }
     for area in &project.offline_areas {
         add(vec_bytes(&area.returned));
         add(vec_bytes(&area.conflicts));
         add(tree_bytes(&area.ids));
     }
     for style in &project.styles {
+        add(block(style.name.capacity()));
         add(renderer_buffers(&style.renderer));
-        add(vec_bytes(&style.labels.classes));
+        add(labeling_buffers(&style.labels));
     }
     for record in &project.gp_history {
         add(block(record.tool.capacity()));
@@ -127,13 +267,34 @@ fn shallow_buffer_bytes(project: &Project) -> usize {
         }
     }
     for task in &project.tasks {
+        add(block(task.name.capacity()));
+        add(block(task.description.capacity()));
         add(vec_bytes(&task.steps));
+        for step in &task.steps {
+            for text in [&step.title, &step.instructions, &step.command] {
+                add(block(text.capacity()));
+            }
+        }
     }
     for model in &project.models {
+        add(block(model.name.capacity()));
         add(vec_bytes(&model.steps));
+        for step in &model.steps {
+            add(block(step.tool.capacity()));
+        }
         if let Some(graph) = &model.graph {
             add(vec_bytes(&graph.nodes));
             add(vec_bytes(&graph.edges));
+            for node in &graph.nodes {
+                for text in std::iter::once(&node.id).chain(&node.layer).chain(&node.tool).chain(&node.name) {
+                    add(block(text.capacity()));
+                }
+            }
+            for edge in &graph.edges {
+                for text in [&edge.from, &edge.from_port, &edge.to, &edge.to_port] {
+                    add(block(text.capacity()));
+                }
+            }
         }
     }
     add(project.thumbnail.as_ref().map_or(0, |image| block(image.capacity())));
@@ -164,7 +325,7 @@ fn shallow_buffer_bytes(project: &Project) -> usize {
             add(vec_bytes(&layer.line_strokes));
             add(vec_bytes(&layer.fill_layers));
             add(renderer_buffers(&layer.renderer));
-            add(vec_bytes(&layer.labels.classes));
+            add(labeling_buffers(&layer.labels));
         }
     }
     for dataset in
@@ -819,6 +980,215 @@ mod tests {
         session.undo_memory.limit = 1 << 20;
         session.run("layer.visibility", &json!({"layer": "rows", "visible": false})).unwrap();
         assert!(super::step_bytes(session.undo.last().unwrap()) >= 4096 * size_of::<f64>());
+    }
+
+    #[test]
+    fn workspace_image_paths_count_in_held_and_can_trim_history() {
+        let mut session = session(1);
+        let images: Vec<_> = (0..128).map(|i| format!("/imagery/{i}/{}.tif", "x".repeat(4096))).collect();
+        let paths: usize = images.iter().map(String::len).sum();
+        session.project.workspaces.push(crate::cmd::imagery::Workspace {
+            name: "Ortho".into(),
+            kind: "ortho".into(),
+            images,
+            cell_size: None,
+            crs: None,
+            projected_cell_size: None,
+            method: "first".into(),
+        });
+        session.undo_memory.limit = paths + paths / 2;
+        let mark = session.notice_mark();
+        session.run("layer.visibility", &json!({"layer": "rows", "visible": false})).unwrap();
+        let open = session.undo_memory.held(&session.project, &[], &[]);
+        let held = session.undo_memory.held(&session.project, &session.undo, &[]);
+        assert!(held - open >= paths as u64);
+        assert!(session.notices_since(mark).is_empty());
+        session.run("layer.visibility", &json!({"layer": "rows", "visible": true})).unwrap();
+        assert_eq!(session.undo_depth(), 1);
+        let notices = session.notices_since(mark);
+        assert_eq!(notices.len(), 1, "{notices:?}");
+        assert!(notices[0].text.starts_with("Undo history is limited by memory"));
+    }
+
+    #[test]
+    fn named_project_collections_charge_their_owned_members() {
+        use crate::cmd::{
+            imagery::Workspace,
+            sharing::{DataStore, SharedItem},
+        };
+        use crate::project::{Job, Model, ModelEdge, ModelGraph, ModelNode, ModelStep, StyleItem, Task, TaskStep};
+        use rustgis_map::{
+            Labeling, Renderer, Rgba, Symbol,
+            color::{CustomRamp, Ramp},
+            report::{Report, ReportChart, Section, Stat},
+        };
+
+        let len = 64 << 10;
+        let text = || "x".repeat(len);
+        let ramp = || {
+            let mut ramp = CustomRamp::new("Ramp", Default::default(), vec![(None, Rgba([0, 0, 0, 255])); 256]).unwrap();
+            *ramp.name_mut() = text();
+            ramp
+        };
+        let mut missing = Vec::new();
+        for family in ["folders", "ramps", "workspaces", "jobs", "reports", "shared", "stores", "tasks", "models", "styles", "graduated"] {
+            let mut project = crate::Project::default();
+            let before = super::owned_buffer_bytes(&project);
+            let (copies, extra) = match family {
+                "folders" => {
+                    project.folders.push(text());
+                    (1, 0)
+                }
+                "ramps" => {
+                    project.ramps.push(ramp());
+                    (1, 256 * size_of::<(f64, Rgba)>())
+                }
+                "workspaces" => {
+                    project.workspaces.push(Workspace {
+                        name: text(),
+                        kind: text(),
+                        images: vec![text()],
+                        cell_size: None,
+                        crs: None,
+                        projected_cell_size: None,
+                        method: text(),
+                    });
+                    (4, 0)
+                }
+                "jobs" => {
+                    project.jobs.push(Job {
+                        id: 1,
+                        name: text(),
+                        description: text(),
+                        status: text(),
+                        assigned: text(),
+                        extent: None,
+                        created: 0.0,
+                        updated: 0.0,
+                    });
+                    (4, 0)
+                }
+                "reports" => {
+                    project.reports.push(Report {
+                        name: text(),
+                        title: text(),
+                        layer: text(),
+                        where_clause: text(),
+                        fields: vec![text()],
+                        groups: vec![text()],
+                        sort: Some(text()),
+                        stats: vec![Stat { field: text(), kind: Default::default() }],
+                        picture_field: Some(text()),
+                        attachments_field: Some(text()),
+                        chart: Some(ReportChart { category: text(), value: Some(text()) }),
+                        sections: vec![
+                            Section::Page { title: text(), text: text(), end: false },
+                            Section::Layout { layout: text(), end: false },
+                            Section::Related { report: text() },
+                            Section::Subreport { relationship: text(), fields: vec![text()] },
+                        ],
+                        ..Default::default()
+                    });
+                    (18, 0)
+                }
+                "shared" => {
+                    project.shared.push(SharedItem {
+                        id: 1,
+                        kind: text(),
+                        name: text(),
+                        source: text(),
+                        path: text(),
+                        created: 0.0,
+                        updated: 0.0,
+                        bytes: 0,
+                        this_session: false,
+                    });
+                    (4, 0)
+                }
+                "stores" => {
+                    project.data_stores.push(DataStore { name: text(), path: text(), this_session: false });
+                    (2, 0)
+                }
+                "tasks" => {
+                    project.tasks.push(Task {
+                        name: text(),
+                        description: text(),
+                        steps: vec![TaskStep { title: text(), instructions: text(), command: text(), params: json!({}) }],
+                    });
+                    (5, 0)
+                }
+                "models" => {
+                    project.models.push(Model {
+                        name: text(),
+                        steps: vec![ModelStep { tool: text(), params: json!({}) }],
+                        graph: Some(ModelGraph {
+                            nodes: vec![ModelNode {
+                                id: text(),
+                                layer: Some(text()),
+                                tool: Some(text()),
+                                name: Some(text()),
+                                ..Default::default()
+                            }],
+                            edges: vec![ModelEdge { from: text(), from_port: text(), to: text(), to_port: text() }],
+                        }),
+                    });
+                    (10, 0)
+                }
+                _ => {
+                    let data = Dataset::new("style", GeometryType::Point, Vec::new());
+                    let mut labels = Labeling::default_for(&data);
+                    let class = &mut labels.default;
+                    class.name = text();
+                    class.field = text();
+                    class.where_ = Some(text());
+                    class.font = Some(text());
+                    class.wrap_char = Some(text());
+                    class.by =
+                        rustgis_map::label_by::LabelBy { text: Some(text()), size: Some(text()), color: Some(text()), angle: Some(text()) };
+                    class.square_to = Some(rustgis_map::symbology::SquareTo { layer: text(), within: 1.0, side: Default::default() });
+                    class.guide = Some(rustgis_map::symbology::LabelGuide { layer: text(), field: Some(text()) });
+                    class.abbreviations.insert(text(), text());
+                    labels.classes.push(labels.default.clone());
+                    let symbol = Symbol::default_for(GeometryType::Point, 0);
+                    let renderer = if family == "graduated" {
+                        Renderer::Graduated {
+                            field: text(),
+                            breaks: vec![1.0],
+                            symbols: vec![symbol],
+                            ramp: Ramp::Custom(Box::new(ramp())),
+                            method: Default::default(),
+                            min: 0.0,
+                            classes: 1,
+                            class_labels: [(0, text())].into(),
+                            class_strokes: Default::default(),
+                            class_fills: Default::default(),
+                        }
+                    } else {
+                        Renderer::Unique {
+                            field: text(),
+                            classes: vec![(text(), symbol)],
+                            other: symbol,
+                            ramp: Ramp::Custom(Box::new(ramp())),
+                            class_labels: [(text(), text())].into(),
+                            other_label: Some(text()),
+                            class_strokes: [(text(), Vec::new())].into(),
+                            other_strokes: Vec::new(),
+                            class_fills: [(text(), Vec::new())].into(),
+                            other_fills: Vec::new(),
+                            expression: Some(text()),
+                            keep_order: false,
+                        }
+                    };
+                    project.styles.push(StyleItem { name: text(), geometry: GeometryType::Point, renderer, labels, transparency: 0.0 });
+                    (if family == "graduated" { 32 } else { 38 }, 256 * size_of::<(f64, Rgba)>())
+                }
+            };
+            let added = super::owned_buffer_bytes(&project) - before;
+            if added < copies * len + extra {
+                missing.push((family, added, copies * len + extra));
+            }
+        }
+        assert!(missing.is_empty(), "undercounted (family, charged, payload): {missing:?}");
     }
 
     #[test]
