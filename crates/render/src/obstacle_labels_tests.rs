@@ -2347,3 +2347,30 @@ fn bare_cells_past_the_frames_samples_stop_the_walk_and_are_said() {
     LINE_SAMPLES.with(|l| l.set(None));
     assert!(said.iter().any(|t| t.starts_with("strips: 8 points, lines or polygons")), "{said:?}");
 }
+
+/// A filled polygon under 8 points across keeps labels off wherever it falls on the grid, also
+/// where a mask applies and on the globe, which take no box from its extent.
+#[test]
+fn a_small_fill_between_cell_middles_is_an_obstacle_under_a_mask_and_on_the_globe() {
+    let v = view();
+    // A mask showing the place, then one showing another.
+    for (shown_at, blocked) in [(200.0, true), (600.0, false)] {
+        let mut m = Map::new("Map");
+        let mut d = Dataset::new("area", GeometryType::Polygon, vec![Field::new("name", FieldType::Text)]);
+        let ring = square((shown_at, 200.0), 50.0);
+        d.push(Some(Geometry::Polygon(vec![vec![ring.iter().chain(ring.first()).map(|&p| at(&v, p)).collect()]])), vec![Value::Null]);
+        let area = m.add_dataset(d);
+        m.layer_mut(area).unwrap().visible = false;
+        // Between the cells' middles at 196 and 204.
+        let id = lake(&mut m, &v, &[square((200.0, 200.0), 3.0)], 5);
+        m.layer_mut(id).unwrap().mask = Some("area".into());
+        let kept = held(&gathered(&mut m, &v, v));
+        assert_eq!(kept.len(), usize::from(blocked), "mask shown at {shown_at}: {kept:?}");
+    }
+    for step in 0..8u8 {
+        let mut m = Map::new("Map");
+        m.projection = rustgis_map::Projection::Globe;
+        lake(&mut m, &v, &[square((400.0 + f32::from(step), 300.0), 2.5)], 5);
+        assert!(!held(&gathered(&mut m, &v, v)).is_empty(), "globe, {step} points along");
+    }
+}

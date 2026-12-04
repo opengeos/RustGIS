@@ -6608,14 +6608,26 @@ fn render_frame(
                                                 sample_line(&rings, &|c| Some((c.x, c.y)), step, rect, &mut |x, y| take(x, y, r));
                                             }
                                             if painted {
-                                                let view_size = (ctx.view.width, ctx.view.height);
-                                                let spent = fill_cells(&path, view_size, ctx.view.pixels_per_point, walked, &mut |x, y| {
-                                                    take(x, y, FILL_CELL / 2.0)
-                                                });
-                                                if spent {
-                                                    // As a line past the walk: said, whatever the
-                                                    // rest of it shows.
-                                                    (shows, kept_all) = (true, false);
+                                                let (b, ppp) = (path.bounds(), ctx.view.pixels_per_point as f32);
+                                                let (w, h) = (b.width() / ppp, b.height() / ppp);
+                                                if w.max(h) < SMALL_OBSTACLE_POLYGON as f32 {
+                                                    // A small one the shortcut above left (under a
+                                                    // mask, on the globe) may hold no cell's middle:
+                                                    // one box over it as drawn, which the mask is
+                                                    // asked about.
+                                                    let (x, y) = ((b.left() + b.right()) / 2.0 / ppp, (b.top() + b.bottom()) / 2.0 / ppp);
+                                                    take(x, y, w.hypot(h) / 2.0);
+                                                } else {
+                                                    let view_size = (ctx.view.width, ctx.view.height);
+                                                    let spent =
+                                                        fill_cells(&path, view_size, ctx.view.pixels_per_point, walked, &mut |x, y| {
+                                                            take(x, y, FILL_CELL / 2.0)
+                                                        });
+                                                    if spent {
+                                                        // As a line past the walk: said, whatever
+                                                        // the rest of it shows.
+                                                        (shows, kept_all) = (true, false);
+                                                    }
                                                 }
                                             }
                                         }
