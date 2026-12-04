@@ -3677,7 +3677,7 @@ fn root_cut(url: &str, root: &quick_xml::events::BytesStart) -> Option<String> {
         return None;
     }
     let attribute = |name: &str| root.attributes().flatten().find(|a| a.key.local_name().into_inner() == name);
-    let number = |name: &str| attribute(name).and_then(|a| a.value.trim().parse::<u64>().ok());
+    let number = |name: &str| attribute(name)?.normalized_value(quick_xml::XmlVersion::Implicit1_0).ok()?.trim().parse::<u64>().ok();
     if let (Some(matched), Some(returned)) = (number("numberMatched"), number("numberReturned"))
         && matched > returned
     {
@@ -7392,6 +7392,9 @@ mod tests {
         let cases = [
             (wfs, r#"numberMatched="25" numberReturned="2""#.to_string(), Some("2 of its 25 features")),
             (wfs, format!(r#"numberMatched="25" numberReturned="2" {next}"#), Some("2 of its 25 features")),
+            // A count written with character references is the same count.
+            (wfs, r#"numberMatched="&#50;5" numberReturned="2""#.to_string(), Some("2 of its 25 features")),
+            (legacy, r#"numberOfFeatures="&#x31;0""#.to_string(), Some("requested limit of 10 was reached")),
             (wfs, r#"numberMatched="2" numberReturned="2""#.to_string(), None),
             (wfs, r#"numberMatched="0" numberReturned="0""#.to_string(), None),
             (wfs, format!(r#"numberMatched="unknown" numberReturned="2" {next}"#), Some("one page")),
