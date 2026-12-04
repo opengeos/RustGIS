@@ -114,8 +114,8 @@ struct PageWait {
     /// [`landings`] when it was drawn: anything landing since changes it.
     landed: (u64, u64),
     /// Whether a frame's tiles or reads were among what was missing: the page is drawn again as
-    /// they land, at most every [`FRAMES_REDRAW_S`]. Legend pictures alone draw it again only once
-    /// they all have, not on every fetch (the map's own tiles land too).
+    /// they land, once its `pause` is over. Legend pictures alone draw it again only once they
+    /// all have, not on every fetch (the map's own tiles land too).
     frames: bool,
     /// When it was drawn (egui's time at the start of that frame, seconds).
     drawn: f64,
