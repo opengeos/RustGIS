@@ -2802,14 +2802,16 @@ const NOT_EMBEDDED: &str = "whose image is a file (a style given with a file's c
 /// the layer called `layer`: only images embedded in it (`base64:`) are read, within
 /// [`MARKER_READ_BYTES`]; one it names by its file is noted, not read.
 fn read_style_text(text: &str, layer: &str) -> StyleRead {
-    let text = qgis_text(&json!({"text": text}))?;
+    if text.len() > MAX_XML {
+        return Err("text is too large for a QGIS project or style".into());
+    }
     rustgis_data::progress::check().map_err(|e| e.to_string())?;
     let mut images = marker_images();
     let mut embedded_only = |source: &str, colours: Option<&qgis::SvgColours>| {
         if source.starts_with("base64:") { images(source, colours) } else { Err((NOT_EMBEDDED, false)) }
     };
     let mut report = Report::default();
-    let style = qgis::read_style(&text, layer, "", &mut embedded_only, &mut report)?;
+    let style = qgis::read_style(text, layer, "", &mut embedded_only, &mut report)?;
     rustgis_data::progress::check().map_err(|e| e.to_string())?;
     Ok((style, report))
 }

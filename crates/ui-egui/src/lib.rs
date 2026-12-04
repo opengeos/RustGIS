@@ -218,7 +218,7 @@ fn pair_picked_styles(arrived: &mut Vec<(String, Vec<u8>)>) -> std::collections:
     let is_style = |name: &str| !name.starts_with('\u{1}') && name.to_ascii_lowercase().ends_with(".qml");
     let data: std::collections::HashSet<String> = arrived
         .iter()
-        .filter(|(name, _)| !name.starts_with('\u{1}') && !is_style(name) && !replaces_project(name) && !is_sidecar(name))
+        .filter(|(name, _)| !name.starts_with('\u{1}') && !is_style(name) && adds_layers(name))
         .filter_map(|(name, _)| stem(name))
         .collect();
     let mut styles = std::collections::HashMap::new();
@@ -240,6 +240,21 @@ fn pair_picked_styles(arrived: &mut Vec<(String, Vec<u8>)>) -> std::collections:
 fn is_sidecar(name: &str) -> bool {
     let ext = std::path::Path::new(name).extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default();
     ["prj", "cpg", "cst", "shx", "sbn", "sbx", "qmd"].contains(&ext.as_str())
+}
+
+/// Whether a file picked or dropped as `name` is opened by Add Data, so can take a QGIS style
+/// picked with it ([`pair_picked_styles`]): not a project of any kind (RustGIS, QGIS, GeoLibre),
+/// a RustGIS item (a layer file, styles, a task, …) or a data file's companion.
+fn adds_layers(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    rustgis_engine::project::open_command(name) == "layer.addData"
+        && !replaces_project(name)
+        && !is_qgis_project_file(&lower)
+        // RustGIS's own items, notebooks, models and colour ramps, which open as they are (a plain
+        // `.json` is GeoJSON, so it does take one).
+        && !lower.rsplit_once('.').is_some_and(|(_, ext)| ext.starts_with("rgis") || ["ipynb", "cpt"].contains(&ext))
+        && !lower.ends_with(".model.json")
+        && !is_sidecar(name)
 }
 
 /// Files read asynchronously (browser uploads, drops) waiting to be opened: (file name, bytes).
@@ -8121,7 +8136,9 @@ impl RustGisApp {
         // A project first, so the data that arrived with it goes into that project, not the one
         // it replaces, as for desktop drops.
         arrived.sort_by_key(|(name, _)| !replaces_project(name));
-        let styles = pair_picked_styles(&mut arrived);
+        // A picker waiting for its file (Import QGIS Style, a colour ramp, …) takes the batch's
+        // files as they come, a `.qml` included: nothing is paired then.
+        let styles = if self.ui.pending_open.is_some() { Default::default() } else { pair_picked_styles(&mut arrived) };
         // The base names whose style went with their file, or was held with it.
         let mut styled = std::collections::HashSet::new();
         let mut held = 0usize;
@@ -8129,7 +8146,7 @@ impl RustGisApp {
             let base = std::path::Path::new(&name)
                 .file_stem()
                 .map(|s| s.to_string_lossy().to_lowercase())
-                .filter(|_| !name.starts_with('\u{1}') && !is_sidecar(&name));
+                .filter(|_| !name.starts_with('\u{1}') && adds_layers(&name));
             let style = base.as_ref().and_then(|base| styles.get(base));
             // A picker closed without a choice opens nothing, and still ends its request.
             let cancelled = name.starts_with('\u{1}') && name.ends_with(':');
@@ -8171,14 +8188,14 @@ impl RustGisApp {
             }
         }
         // A style that went with none of its files is said, not dropped.
-        for (base, (file, _)) in &styles {
-            if !styled.contains(base) {
-                let text = crate::i18n::fmt(
-                    "The QGIS style {file} picked with its file wasn't applied: once its file's layer is added, apply it with Import QGIS Style",
-                    &[("file", file)],
-                );
-                self.session.notify(text, false);
-            }
+        let mut unapplied: Vec<&String> = styles.iter().filter(|(base, _)| !styled.contains(*base)).map(|(_, (file, _))| file).collect();
+        unapplied.sort();
+        for file in unapplied {
+            let text = crate::i18n::fmt(
+                "The QGIS style {file} picked with its file wasn't applied: once its file's layer is added, apply it with Import QGIS Style",
+                &[("file", file)],
+            );
+            self.session.notify(text, false);
         }
         if held == 1 {
             self.session.notify(tl!("Another file wasn't opened: open it again once you've answered about the unsaved changes."), false);
@@ -12110,15 +12127,36 @@ mod peer_output_tests {
             file("rivers.geojson", points),
             file("lakes.qml", qml),
             file("lakes.prj", "GEOGCS[]"),
+            file("town.qml", qml),
+            file("town.qgz", "PK"),
+            file("parcels.qml", qml),
+            file("parcels.json", points),
+            file("work.qml", qml),
+            file("work.rgislyr", "{}"),
         ];
         let styles = pair_picked_styles(&mut arrived);
-        assert_eq!(styles.keys().collect::<Vec<_>>(), ["roads"]);
+        let mut paired: Vec<_> = styles.keys().collect();
+        paired.sort();
+        assert_eq!(paired, ["parcels", "roads"], "a plain .json is data; a RustGIS layer file isn't");
         assert_eq!(styles["roads"], ("Roads.QML".to_string(), qml.to_string()));
         let left: Vec<&str> = arrived.iter().map(|(name, _)| name.as_str()).collect();
         assert_eq!(
             left,
-            ["roads.geojson", "lone.qml", "other.geojson", &format!("{SCRIPT_PICK}rivers.qml"), "rivers.geojson", "lakes.qml", "lakes.prj"],
-            "a companion (.prj) takes no style"
+            [
+                "roads.geojson",
+                "lone.qml",
+                "other.geojson",
+                &format!("{SCRIPT_PICK}rivers.qml"),
+                "rivers.geojson",
+                "lakes.qml",
+                "lakes.prj",
+                "town.qml",
+                "town.qgz",
+                "parcels.json",
+                "work.qml",
+                "work.rgislyr"
+            ],
+            "a companion (.prj), a project (.qgz) and a RustGIS item take no style"
         );
 
         let mut app = RustGisApp::with_sample();
@@ -12154,6 +12192,13 @@ mod peer_output_tests {
         h.step();
         let said: Vec<_> = h.state().session.notices_since(mark).iter().map(|n| n.text.clone()).collect();
         assert!(said.iter().any(|t| t.contains("broken.qml picked with its file wasn't applied")), "{said:?}");
+
+        // Import QGIS Style waiting for its file takes the dropped `.qml`, paired with nothing.
+        h.state_mut().ui.pending_open = Some("style.importQgis");
+        inbox.lock().unwrap().extend([file("parks.qml", qml), file("parks.geojson", points)]);
+        h.step();
+        assert!(h.state().ui.pending_open.is_none(), "the waiting request took a file");
+        assert!(h.state().session.map().layers.iter().any(|l| l.name == "parks"), "the data file is still added");
 
         // A style opened alone as data says how a style is applied.
         let error = h.state_mut().open_bytes("lone.qml", qml.as_bytes()).unwrap_err();
