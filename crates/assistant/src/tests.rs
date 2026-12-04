@@ -6225,3 +6225,27 @@ fn project_folder_access_says_the_folder_and_runs_new_files_in_it() {
     assert_eq!(a.receive(a.generation(), ok(export(dir.path().join("c.png"))), &mut s), Step::Confirm);
     assert!(!dir.path().join("c.png").exists());
 }
+
+#[test]
+fn layer_mentions_attach_context_to_the_request_and_keep_the_transcript() {
+    let mut s = sample();
+    s.map_mut().layers.iter_mut().find(|l| l.name == "Cities").unwrap().name = "Major Cities".into();
+    let mut a = Agent::new(cfg("openai"), &s);
+    assert!(matches!(a.ask("Hello", &s), Step::Send(_)));
+    a.receive(a.generation(), ok(say("Hello")), &mut s);
+    let prompt = r#"Compare @"Major Cities", @Countries and @Unknown. Revisit @Countries."#;
+    let Step::Send(req) = a.ask(prompt, &s) else { panic!("expected a request") };
+    let b = body(&req);
+    let last = b["messages"].as_array().unwrap().last().unwrap()["content"].as_str().unwrap();
+    let (data, message) = last.strip_prefix("<mentioned_layers>\n").unwrap().split_once("\n</mentioned_layers>\n\n").unwrap();
+    assert_eq!(message, prompt);
+    let layers: Vec<Value> = serde_json::from_str(data).unwrap();
+    assert_eq!(layers.len(), 2);
+    assert_eq!(layers[0]["name"], "Major Cities");
+    assert_eq!(layers[1]["name"], "Countries");
+    for layer in layers {
+        assert!(layer["type"].is_string() && layer["features"].is_number());
+        assert!(layer["fields"].is_array() && layer["extent"].is_array());
+    }
+    assert!(matches!(a.transcript.last(), Some(Entry::User(text)) if text == prompt));
+}
