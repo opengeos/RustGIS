@@ -2257,16 +2257,17 @@ fn calculate_field(s: &mut Session, p: &Json) -> CmdResult {
         // An archive records each edit's whole immediate preimage, including repeated rows; the
         // other checks need only the cell the edit changed.
         let whole = archiving.then(|| row.to_feature());
-        let before = match (whole, l.dataset.features.set_value(r, fi, v)) {
+        let old = l.dataset.features.set_value(r, fi, v);
+        // A row without the field's cell is left as it was, said once the edit is kept, and still
+        // runs the layer's rules.
+        if old.is_none() {
+            losses.unwritten(r);
+        }
+        let before = match (whole, old) {
             (Some(row), _) => super::design::Before::Row(row),
             (None, Some(value)) => super::design::Before::Cell { field: fi, value },
-            // A row without the field's cell is left as it was, said once the edit is kept, and
-            // still runs the layer's rules.
             (None, None) => match l.dataset.features.row(r) {
-                Some(row) => {
-                    losses.unwritten(r);
-                    super::design::Before::Row(row.to_feature())
-                }
+                Some(row) => super::design::Before::Row(row.to_feature()),
                 None => continue,
             },
         };

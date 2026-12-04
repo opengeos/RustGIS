@@ -59021,6 +59021,9 @@ fn calculate_field_leaves_a_missing_rule_written_cell_unchecked() {
             "Calculate Field: 1 row has no value for 'tens', so the result was left out there (row 1)"
         ]
     );
+    // The same on a layer that keeps an archive, which records whole rows.
+    s.run("data.archive", &json!({"layer": "calc"})).unwrap();
+    assert_eq!(left_out(&mut s, "tens").len(), 2);
     let ds = &s.map().layer_by_name("calc").unwrap().dataset;
     assert_eq!(ds.features.row(0).unwrap().values().len(), m);
     s.run("data.contingentValues", &json!({"layer": "calc", "name": "Tens by kind", "remove": true})).unwrap();
