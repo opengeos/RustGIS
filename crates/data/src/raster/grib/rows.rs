@@ -365,7 +365,7 @@ pub fn cut(r: Raster, bbox: [f64; 4]) -> Result<Raster> {
 fn cut_rows(r: Raster, top: f64, (row0, of): (usize, usize), bbox: [f64; 4], counted: Option<&str>) -> Result<Raster> {
     let (t, w, h) = (r.transform, r.width as usize, r.height as usize);
     let dy = -t.pixel_height;
-    let runs = column_runs(t.origin_x, t.pixel_width, w, bbox[0], bbox[2]);
+    let (runs, left_out) = column_runs(t.origin_x, t.pixel_width, w, bbox[0], bbox[2]);
     let rows = span(-top, dy, of, -bbox[3], -bbox[1]).filter(|(a, b)| *a >= row0 && *b < row0 + h);
     let (Some(&(_, _, x0)), Some((r0, r1))) = (runs.first(), rows) else {
         return Err(bad(format!(
@@ -424,6 +424,17 @@ fn cut_rows(r: Raster, top: f64, (row0, of): (usize, usize), bbox: [f64; 4], cou
     if west < x0 - t.pixel_width || east > end + t.pixel_width || bbox[1] < south - dy || bbox[3] > top + dy {
         out.lost.push("the box reaches past the record's grid: the layer ends where the grid does".to_string());
     }
+    // Columns of the grid inside the box that don't meet the others across the antimeridian.
+    if let Some((n, from, to)) = left_out {
+        let lon = |x: f64| super::round6((x + 180.0).rem_euclid(360.0) - 180.0);
+        let what = if n == 1 { "1 column".to_string() } else { format!("{n} columns") };
+        let said = format!(
+            "{what} of the record's grid inside the box ({}° to {}°) left out: they don't meet the box's other columns across the antimeridian in one grid; ask for a box on each side of it",
+            lon(from),
+            lon(to)
+        );
+        out.lost.push(crate::loss::Note::loss(crate::loss::LossCode::DroppedCells, said));
+    }
     Ok(out)
 }
 
@@ -436,14 +447,18 @@ fn as_one_run(west: f64, east: f64) -> (f64, f64) {
 /// The columns of a grid of `w` cells of `dx` from `x0` that a box's longitudes from `west` to
 /// `east` reach into, west to east: each run's first and last column and the longitude of its west
 /// edge. A box across the antimeridian (west greater than east) looks at the grid again 360° on
-/// past its ends, and a run there is kept with the one before only where they meet (a grid round
-/// the globe, read across its seam); else the run of more columns is kept, and the layer ends where
-/// the grid does. Any other box is one run of the grid as laid out, as before.
-pub(super) fn column_runs(x0: f64, dx: f64, w: usize, west: f64, east: f64) -> Vec<(usize, usize, f64)> {
+/// past its ends, and a run there is kept with the one before only where they meet, within the
+/// rounding a grid round the globe is allowed ([`super::turn_tolerance`]): read across its seam.
+/// Else the run of more columns is kept, and the columns left out are given too (how many, and the
+/// longitudes of their west and east edges), for the caller to say. Any other box is one run of
+/// the grid as laid out, as before.
+pub(super) fn column_runs(x0: f64, dx: f64, w: usize, west: f64, east: f64) -> (Vec<(usize, usize, f64)>, Option<(usize, f64, f64)>) {
     let across = west > east;
     let (west, east) = as_one_run(west, east);
     let end = x0 + w as f64 * dx;
     let mut runs: Vec<(usize, usize, f64)> = Vec::new();
+    let mut left_out: Option<(usize, f64, f64)> = None;
+    let seam = super::turn_tolerance(w, dx);
     let cells = |runs: &[(usize, usize, f64)]| runs.iter().map(|(a, b, _)| b - a + 1).sum::<usize>();
     // The copy 360° west only when the box starts west of the grid, the one 360° east only when it
     // ends east of it: a box at the grid's own edge never reads a column from a copy.
@@ -452,14 +467,24 @@ pub(super) fn column_runs(x0: f64, dx: f64, w: usize, west: f64, east: f64) -> V
         let x = x0 + shift;
         let Some((a, b)) = span(x, dx, w, west, east) else { continue };
         let start = x + a as f64 * dx;
-        let meets = runs.last().is_some_and(|&(c0, c1, s)| (s + (c1 - c0 + 1) as f64 * dx - start).abs() <= dx / 2.0);
-        if meets {
+        let meets = runs.last().is_some_and(|&(c0, c1, s)| (s + (c1 - c0 + 1) as f64 * dx - start).abs() <= seam);
+        if meets || runs.is_empty() {
             runs.push((a, b, start));
-        } else if b - a + 1 > cells(&runs) {
-            runs = vec![(a, b, start)];
+            continue;
         }
+        // The shorter of the two is left out.
+        let (n, kept) = (b - a + 1, cells(&runs));
+        let (gone, from) = if n > kept {
+            let from = runs.first().map_or(start, |r| r.2);
+            runs = vec![(a, b, start)];
+            (kept, from)
+        } else {
+            (n, start)
+        };
+        let (count, lo, hi) = left_out.map_or((0, from, from), |(c, lo, hi)| (c, lo.min(from), hi));
+        left_out = Some((count + gone, lo, hi.max(from + gone as f64 * dx)));
     }
-    runs
+    (runs, left_out)
 }
 
 /// The cells `a..=b`, of `n` cells of `step` from `origin`, that the interval from `lo` to `hi`

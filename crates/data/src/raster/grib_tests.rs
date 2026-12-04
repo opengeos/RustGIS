@@ -1934,8 +1934,33 @@ fn a_box_across_the_antimeridian_is_read_as_one() {
     let (r, _) = by_rows(&g.bytes(), [12.0, 56.7, 179.0, 59.3]);
     assert_eq!((r.width, r.transform.origin_x), (3, 11.5));
     assert!(r.lost.says("the box reaches past the record's grid: the layer ends where the grid does"), "{:?}", r.lost);
-    assert_eq!(rows::column_runs(0.0, 1.0, 360, -10.0, 20.0), vec![(0, 19, 0.0)]);
+    assert_eq!(rows::column_runs(0.0, 1.0, 360, -10.0, 20.0), (vec![(0, 19, 0.0)], None));
+    // Runs join across the seam only within the rounding a grid round the globe is allowed: 512
+    // cells of 0.703° (359.936°) do; 6 cells of 59° (354°), 6° short, don't, and the shorter run
+    // is given as left out rather than shifted 6° west.
+    assert_eq!(rows::column_runs(-180.0, 0.703, 512, 170.0, -170.0).0.len(), 2);
+    assert_eq!(rows::column_runs(-180.0, 59.0, 6, 170.0, -170.0), (vec![(5, 5, 115.0)], Some((1, 180.0, 239.0))));
     // Across the antimeridian and outside the grid: refused by name.
     let e = cut(read_bytes(&g.bytes(), "t").unwrap(), [100.0, 56.0, -170.0, 58.0]).err().unwrap().to_string();
     assert!(e.contains("is outside the record's grid"), "{e}");
+}
+
+/// A box across the antimeridian on a grid that ends short of the globe, whose two sides don't
+/// meet in one grid: the side of fewer columns is left out, and said, with its code.
+#[test]
+fn columns_that_dont_meet_across_the_antimeridian_are_said() {
+    // 35 cells of 10° from 0°, laid out from −5° to 345°. A box from 100° W across the
+    // antimeridian to 110° W reaches the grid on both sides of its gap (345° to 355°): the 9 cells
+    // from 105° W to 15° W (west of the gap, 360° back) and the 26 from 5° W to 255° E don't meet.
+    let mut g = G1::new(35, 3, (0..105).collect());
+    (g.lat1, g.lat2, g.lon1, g.lon2, g.di, g.dj) = (10_000, -10_000, 0, 340_000, 10_000, 10_000);
+    let (r, _) = by_rows(&g.bytes(), [-100.0, -10.0, -110.0, 10.0]);
+    let notes: Vec<_> =
+        r.lost.iter().filter(|n| n.loss == Some(crate::loss::LossCode::DroppedCells)).map(|n| n.as_str().to_string()).collect();
+    let said = "9 columns of the record's grid inside the box (-105° to -15°) left out: they don't meet the box's other columns across the antimeridian in one grid; ask for a box on each side of it";
+    assert_eq!(notes, vec![said.to_string()], "{:?}", r.lost);
+    assert_eq!((r.width, r.transform.origin_x), (26, -5.0));
+    // A box on one side gives no such notice.
+    let (r, _) = by_rows(&g.bytes(), [170.0, -10.0, -170.0, 10.0]);
+    assert!(!r.lost.iter().any(|n| n.loss == Some(crate::loss::LossCode::DroppedCells)), "{:?}", r.lost);
 }

@@ -57942,6 +57942,16 @@ fn the_rows_of_a_box_of_a_grib_record_are_asked_for_alone() {
     let said: Vec<String> = s.notices_since(mark).iter().map(|n| n.text.clone()).collect();
     assert!(said.iter().any(|n| n.contains("the box reaches past the record's grid")), "{said:?}");
     assert!(said.contains(&"Across: read 3 of 40 rows (5 kB of 5 kB)".to_string()), "{said:?}");
+    // A box whose two sides both reach the grid but don't meet in one grid (the grid ends at
+    // 69.5° E, then begins again at 9.5° E 360° on): the side of fewer columns is left out, and the
+    // notice carries its code for `--strict`, Python and MCP.
+    let mark = s.notice_mark();
+    let r = s.run("layer.addUrl", &json!({"url": url, "bytes": [88, 4971], "bbox": [60.6, 22.7, 12.4, 25.3], "name": "Both"})).unwrap();
+    assert_eq!(cells(&s, &r).0, 9);
+    let left: Vec<(String, Option<rustgis_data::loss::LossCode>)> =
+        s.notices_since(mark).iter().filter(|n| n.text.contains("left out")).map(|n| (n.text.clone(), n.loss())).collect();
+    let said = "Both: 3 columns of the record's grid inside the box (9.5° to 12.5°) left out: they don't meet the box's other columns across the antimeridian in one grid; ask for a box on each side of it";
+    assert_eq!(left, vec![(said.to_string(), Some(rustgis_data::loss::LossCode::DroppedCells))]);
     // The app's check of a range takes the box: its rows are read off the frame.
     let asked = json!({"url": url, "bytes": [88, 4971], "bbox": [10.6, 56.7, 12.4, 59.3]});
     assert_eq!(crate::cmd::layer::byte_range(&asked, &url), Ok(Some((88, 4971))));
