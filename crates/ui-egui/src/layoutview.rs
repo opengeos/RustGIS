@@ -117,16 +117,25 @@ struct PageWait {
     /// they land, at most every [`FRAMES_REDRAW_S`]. Legend pictures alone draw it again only once
     /// they all have, not on every fetch (the map's own tiles land too).
     frames: bool,
-    /// When it was drawn (egui's time, seconds).
+    /// When it was drawn (egui's time at the start of that frame, seconds).
     drawn: f64,
+    /// Seconds from `drawn` before what lands for a frame draws it again ([`redraw_pause`]).
+    pause: f64,
+}
+
+/// How long after a drawing started that took `cost` the next one for what lands may start: at
+/// least [`FRAMES_REDRAW_S`], and, as it is drawn on the interface's thread (#3253), far enough
+/// that the window is free four times as long as the drawing held it.
+fn redraw_pause(cost: std::time::Duration) -> f64 {
+    FRAMES_REDRAW_S.max(5.0 * cost.as_secs_f64())
 }
 
 /// Whether a page drawn while `w` was missing is due to be drawn again: something has landed since
 /// (it is now at `landed`), and either a frame was drawn short and the last drawing is at least
-/// [`FRAMES_REDRAW_S`] old at `now`, or only legend pictures were missing and none is still on its
+/// its pause old at `now`, or only legend pictures were missing and none is still on its
 /// way (`legends_pending`, asked only then).
 fn redraw_due(w: PageWait, landed: (u64, u64), now: f64, legends_pending: impl FnOnce() -> bool) -> bool {
-    w.landed != landed && if w.frames { now - w.drawn >= FRAMES_REDRAW_S } else { !legends_pending() }
+    w.landed != landed && if w.frames { now - w.drawn >= w.pause } else { !legends_pending() }
 }
 
 #[derive(Default)]
@@ -433,9 +442,12 @@ pub fn show(app: &mut RustGisApp, ui: &mut Ui) {
     // Read before drawing: something landing while it draws is a reason to draw again.
     let landed = landings();
     let now = ui.input(|i| i.time);
-    let due = app.layout.page_wait.is_some_and(|w| {
-        redraw_due(w, landed, now, || rustgis_engine::render::layout::legends_pending(&layout, &app.session.project.maps))
-    });
+    // Not under a drag or a frame's zoom still to be applied, which it would only make stutter.
+    let busy = app.layout.drag.is_some() || app.layout.frame_zoom.is_some();
+    let due = !busy
+        && app.layout.page_wait.is_some_and(|w| {
+            redraw_due(w, landed, now, || rustgis_engine::render::layout::legends_pending(&layout, &app.session.project.maps))
+        });
     let blocked = layout.series_index(&app.session.project.maps).err().map(|error| match error.source_error {
         Some(cause) => crate::i18n::fmt("Map series index layer '{layer}': {error}", &[("layer", error.layer), ("error", &cause)]),
         None => crate::i18n::fmt(rustgis_engine::map::layout::INCOMPLETE_SERIES_INDEX, &[("layer", error.layer)]),
@@ -448,6 +460,7 @@ pub fn show(app: &mut RustGisApp, ui: &mut Ui) {
         app.layout.text_losses = None;
     } else if (app.layout.key != Some(key) || due) && size[0] > 2 && size[1] > 2 {
         let info = page_info(app, li);
+        let started = web_time::Instant::now();
         let (drawn, said) = rustgis_engine::render::shadows_said(|| {
             rustgis_engine::render::layout::render_preview(&layout, &mut app.session.project.maps, dpi, &info)
         });
@@ -508,7 +521,8 @@ pub fn show(app: &mut RustGisApp, ui: &mut Ui) {
             // Waiting for the frames draws it again anyway: the legends are asked about once
             // they are whole.
             let legends = !frames && pending.legends;
-            app.layout.page_wait = (legends || frames).then_some(PageWait { landed, frames, drawn: now });
+            let pause = redraw_pause(started.elapsed());
+            app.layout.page_wait = (legends || frames).then_some(PageWait { landed, frames, drawn: now, pause });
         }
     }
     if app.layout.page_wait.is_some() {

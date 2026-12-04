@@ -1,6 +1,6 @@
 use super::{
-    FRAMES_REDRAW_S, PageWait, RULER, first_ink, handle_at, landing, page_rect, redraw_due, resized, rotate_handle, snap_to, to_screen,
-    turned,
+    FRAMES_REDRAW_S, PageWait, RULER, first_ink, handle_at, landing, page_rect, redraw_due, redraw_pause, resized, rotate_handle, snap_to,
+    to_screen, turned,
 };
 use crate::RustGisApp;
 use egui::{Event, Key, Modifiers, PointerButton, Pos2, Rect, vec2};
@@ -223,7 +223,7 @@ fn ink_reads_no_map_or_picture() {
 /// they land, at most every `FRAMES_REDRAW_S`, without asking about legends.
 #[test]
 fn a_page_missing_tiles_is_drawn_again_as_they_land() {
-    let w = PageWait { landed: (7, 3), frames: true, drawn: 10.0 };
+    let w = PageWait { landed: (7, 3), frames: true, drawn: 10.0, pause: FRAMES_REDRAW_S };
     let legends = || panic!("the frames' wait doesn't ask about legends");
     assert!(redraw_due(w, (8, 3), 10.0 + FRAMES_REDRAW_S, legends), "a tile landed, long enough since the last drawing");
     assert!(!redraw_due(w, (8, 3), 10.0 + FRAMES_REDRAW_S / 2.0, legends), "a tile landed, but too soon after the last drawing");
@@ -234,7 +234,7 @@ fn a_page_missing_tiles_is_drawn_again_as_they_land() {
 /// a frame drawn short of it is drawn again too (#1534).
 #[test]
 fn a_page_missing_a_streamed_read_is_drawn_again_as_it_lands() {
-    let w = PageWait { landed: (7, 3), frames: true, drawn: 10.0 };
+    let w = PageWait { landed: (7, 3), frames: true, drawn: 10.0, pause: FRAMES_REDRAW_S };
     assert!(redraw_due(w, (7, 4), 10.0 + FRAMES_REDRAW_S, || false), "a read landed");
     assert!(!redraw_due(w, (7, 4), 10.0 + FRAMES_REDRAW_S / 2.0, || false), "a read landed, but too soon");
 }
@@ -243,7 +243,7 @@ fn a_page_missing_a_streamed_read_is_drawn_again_as_it_lands() {
 /// every fetch: the map's own tiles land too (#1177).
 #[test]
 fn a_page_missing_legend_pictures_is_drawn_again_once_they_land() {
-    let w = PageWait { landed: (7, 3), frames: false, drawn: 10.0 };
+    let w = PageWait { landed: (7, 3), frames: false, drawn: 10.0, pause: FRAMES_REDRAW_S };
     assert!(redraw_due(w, (8, 3), 10.0, || false), "the pictures landed");
     assert!(!redraw_due(w, (8, 3), 60.0, || true), "a fetch landed, but a picture is still on its way");
     assert!(!redraw_due(w, (7, 3), 60.0, || false), "nothing landed");
@@ -327,6 +327,42 @@ fn a_page_whose_tiles_fail_settles_and_says_so_once() {
     h.run_steps(3);
     let said: Vec<_> = h.state().session.notices.iter().filter(|n| n.text.contains("Walls")).map(|n| n.text.clone()).collect();
     assert_eq!(said.len(), 1, "{said:?}");
+}
+
+/// A page that takes long to draw waits longer before what lands draws it again, so the window
+/// stays free most of the time while tiles stream in (#3253).
+#[test]
+fn a_slow_page_waits_longer_before_it_is_drawn_again() {
+    let ms = std::time::Duration::from_millis;
+    assert_eq!(redraw_pause(ms(10)), FRAMES_REDRAW_S, "a quick page keeps the shortest pause");
+    assert_eq!(redraw_pause(ms(1000)), 5.0);
+    let w = PageWait { landed: (7, 3), frames: true, drawn: 10.0, pause: 5.0 };
+    assert!(!redraw_due(w, (8, 3), 14.0, || false), "a tile landed, but too soon after a slow drawing");
+    assert!(redraw_due(w, (8, 3), 15.0, || false), "its pause is over");
+}
+
+/// What lands while the pointer drags on the page doesn't redraw it under the drag; it is drawn
+/// once the drag is over (#3253).
+#[test]
+fn tiles_landing_during_a_drag_redraw_the_page_after_it() {
+    let _turn = crate::fetching::turn();
+    let (mut h, rx) = showing_tiles("layout-tiles-drag.test");
+    let at = Pos2::new(400.0, 400.0);
+    h.drag_at(at);
+    h.step();
+    h.hover_at(at + vec2(40.0, 0.0));
+    h.step();
+    assert!(h.state().layout.drag.is_some(), "a drag is under way");
+    let drawn = h.state().layout.page_wait.expect("tiles are still on their way").drawn;
+    let png = a_tile();
+    for (_, done) in rx.try_iter() {
+        done(Ok(png.clone()));
+    }
+    h.run_steps(8);
+    assert_eq!(h.state().layout.page_wait.map(|w| w.drawn), Some(drawn), "not redrawn under the drag");
+    h.drop_at(at + vec2(40.0, 0.0));
+    h.step();
+    answer_until_settled(&mut h, &rx, || Ok(png.clone()));
 }
 
 #[test]

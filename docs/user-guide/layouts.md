@@ -1182,7 +1182,8 @@ Layouts open as tabs next to the maps; while one is open, its groups lead the Pu
   `layout.addElement={"kind":"chart","layer":"solos","field":"km2","group":"grupo","form":"treemap","classes":true,"values":true,"percent":true}`,
   and `layout.update={"element":6,"form":"bars"}` for bars again.
 - **Pages still loading**: the Layout view does not wait for web tiles or cast shadows. It draws
-  the page with what has arrived, then draws it again as the rest lands. Exports wait for them.
+  the page with what has arrived, then draws it again as the rest lands, less often the longer the
+  page takes to draw, and not during a drag. Exports wait for them.
 - **Rulers and guides**: rulers start on along the top and left and show millimetres from the page's corner.
   Drag out of a ruler to add a guide, drag a guide to move it, and drag it back onto a ruler to
   remove it. Guides are saved with the layout but never printed or exported. **Clear Guides**
