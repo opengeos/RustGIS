@@ -78,7 +78,7 @@ Cells of a raster inside the area asked for were left out, because they could no
 
 **Where you see it:** adding the rows of a box of a GRIB record (`layer.addUrl` with `"bytes"` and `"bbox"`).
 
-**What to do:** Ask for one area on each side of the antimeridian, or read the whole raster.
+**What to do:** Where the notice says a box on each side reaches them, ask for one area on each side of the antimeridian; else read the whole raster.
 
 ### `dropped.calculation-result` { #dropped.calculation-result }
 

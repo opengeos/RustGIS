@@ -425,13 +425,20 @@ fn cut_rows(r: Raster, top: f64, (row0, of): (usize, usize), bbox: [f64; 4], cou
         out.lost.push("the box reaches past the record's grid: the layer ends where the grid does".to_string());
     }
     // Columns of the grid inside the box that don't meet the others across the antimeridian.
-    if let Some((n, from, to)) = left_out {
-        let lon = |x: f64| super::round6((x + 180.0).rem_euclid(360.0) - 180.0);
+    if let Some(gone) = left_out {
+        // Longitudes from −180° (not included) to 180°, so an edge at the antimeridian reads 180°.
+        let lon = |x: f64| super::round6(x - 360.0 * ((x - 180.0) / 360.0).ceil());
+        let n = gone.cells;
         let what = if n == 1 { "1 column".to_string() } else { format!("{n} columns") };
+        let how = if gone.on_a_side {
+            "ask for a box on each side of it"
+        } else {
+            "a box on their side doesn't reach them where the grid lies, so read the whole record (without a box) to have them"
+        };
         let said = format!(
-            "{what} of the record's grid inside the box ({}° to {}°) left out: they don't meet the box's other columns across the antimeridian in one grid; ask for a box on each side of it",
-            lon(from),
-            lon(to)
+            "{what} of the record's grid inside the box ({}° to {}°) left out: they don't meet the box's other columns across the antimeridian in one grid; {how}",
+            lon(gone.from),
+            lon(gone.to)
         );
         out.lost.push(crate::loss::Note::loss(crate::loss::LossCode::DroppedCells, said));
     }
@@ -449,15 +456,14 @@ fn as_one_run(west: f64, east: f64) -> (f64, f64) {
 /// edge. A box across the antimeridian (west greater than east) looks at the grid again 360° on
 /// past its ends, and a run there is kept with the one before only where they meet, within the
 /// rounding a grid round the globe is allowed ([`super::turn_tolerance`]): read across its seam.
-/// Else the run of more columns is kept, and the columns left out are given too (how many, and the
-/// longitudes of their west and east edges), for the caller to say. Any other box is one run of
-/// the grid as laid out, as before.
-pub(super) fn column_runs(x0: f64, dx: f64, w: usize, west: f64, east: f64) -> (Vec<(usize, usize, f64)>, Option<(usize, f64, f64)>) {
+/// Else the run of more columns is kept, and the columns left out are given too ([`LeftOut`]), for
+/// the caller to say. Any other box is one run of the grid as laid out, as before.
+pub(super) fn column_runs(x0: f64, dx: f64, w: usize, west: f64, east: f64) -> (Vec<(usize, usize, f64)>, Option<LeftOut>) {
     let across = west > east;
     let (west, east) = as_one_run(west, east);
     let end = x0 + w as f64 * dx;
     let mut runs: Vec<(usize, usize, f64)> = Vec::new();
-    let mut left_out: Option<(usize, f64, f64)> = None;
+    let mut left_out: Option<LeftOut> = None;
     let seam = super::turn_tolerance(w, dx);
     let cells = |runs: &[(usize, usize, f64)]| runs.iter().map(|(a, b, _)| b - a + 1).sum::<usize>();
     // The copy 360° west only when the box starts west of the grid, the one 360° east only when it
@@ -472,19 +478,39 @@ pub(super) fn column_runs(x0: f64, dx: f64, w: usize, west: f64, east: f64) -> (
             runs.push((a, b, start));
             continue;
         }
-        // The shorter of the two is left out.
+        // The shorter of the two is left out. A box of the usual kind (west less than east, within
+        // ±180°) reads the grid only as laid out: it can have the columns left out only where
+        // they lie within ±180° there.
         let (n, kept) = (b - a + 1, cells(&runs));
-        let (gone, from) = if n > kept {
+        let as_laid = |(a, b): (usize, usize)| x0 + a as f64 * dx >= -180.0 - seam && x0 + (b + 1) as f64 * dx <= 180.0 + seam;
+        let (gone, from, on_a_side) = if n > kept {
             let from = runs.first().map_or(start, |r| r.2);
+            let on_a_side = runs.iter().all(|&(c0, c1, _)| as_laid((c0, c1)));
             runs = vec![(a, b, start)];
-            (kept, from)
+            (kept, from, on_a_side)
         } else {
-            (n, start)
+            (n, start, as_laid((a, b)))
         };
-        let (count, lo, hi) = left_out.map_or((0, from, from), |(c, lo, hi)| (c, lo.min(from), hi));
-        left_out = Some((count + gone, lo, hi.max(from + gone as f64 * dx)));
+        let was = left_out.unwrap_or(LeftOut { cells: 0, from, to: from, on_a_side: true });
+        left_out = Some(LeftOut {
+            cells: was.cells + gone,
+            from: was.from.min(from),
+            to: was.to.max(from + gone as f64 * dx),
+            on_a_side: was.on_a_side && on_a_side,
+        });
     }
     (runs, left_out)
+}
+
+/// The columns of a grid inside a box that [`column_runs`] leaves out: how many, the longitudes of
+/// their west and east edges, and whether a box on their side of the antimeridian (of the usual
+/// kind, west less than east) has them, or only the whole record does.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(super) struct LeftOut {
+    pub cells: usize,
+    pub from: f64,
+    pub to: f64,
+    pub on_a_side: bool,
 }
 
 /// The cells `a..=b`, of `n` cells of `step` from `origin`, that the interval from `lo` to `hi`
