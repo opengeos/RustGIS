@@ -2353,9 +2353,9 @@ fn bare_cells_past_the_frames_samples_stop_the_walk_and_are_said() {
 #[test]
 fn a_small_fill_between_cell_middles_is_an_obstacle_under_a_mask_and_on_the_globe() {
     let v = view();
-    // A mask showing the place, one showing only from a point past the fill, and one showing
-    // another place.
-    for (shown_at, blocked) in [(200.0, true), (254.0, false), (600.0, false)] {
+    // A mask showing the place, one showing a point of the fill, one showing only from a point
+    // past it, and one showing another place.
+    for (shown_at, blocked) in [(200.0, true), (252.0, true), (254.0, false), (600.0, false)] {
         let mut m = Map::new("Map");
         let mut d = Dataset::new("area", GeometryType::Polygon, vec![Field::new("name", FieldType::Text)]);
         let ring = square((shown_at, 200.0), 50.0);
@@ -2367,6 +2367,8 @@ fn a_small_fill_between_cell_middles_is_an_obstacle_under_a_mask_and_on_the_glob
         m.layer_mut(id).unwrap().mask = Some("area".into());
         let kept = held(&gathered(&mut m, &v, v));
         assert_eq!(kept.len(), usize::from(blocked), "mask shown at {shown_at}: {kept:?}");
+        // Shown in part, the box is kept whole: half the diagonal of the square 6 across.
+        assert!(kept.iter().all(|o| o.r > 4.2), "{kept:?}");
     }
     // A triangle, under a mask showing only the corner of its box the triangle leaves bare.
     let mut m = Map::new("Map");

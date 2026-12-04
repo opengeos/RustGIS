@@ -6618,8 +6618,8 @@ fn render_frame(
                                                 {
                                                     // A small one the shortcut above left (under a
                                                     // mask, on the globe) may hold no cell's middle:
-                                                    // one box over it as drawn, unless a mask hides
-                                                    // all of its fill (the box reaches past it).
+                                                    // one box over it as drawn, kept whole while a mask
+                                                    // shows any of its fill (the box reaches past it).
                                                     if mask.is_none_or(|m| mask_shows_fill(m, &path)) {
                                                         let (x, y) =
                                                             ((b.left() + b.right()) / 2.0 / ppp, (b.top() + b.bottom()) / 2.0 / ppp);
