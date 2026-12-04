@@ -829,6 +829,12 @@ impl MapView {
         self.sketch.push(point);
     }
 
+    /// Marks the sketch finished, as a double-click ends a measurement.
+    #[cfg(test)]
+    pub(crate) fn finish_sketch_for_tests(&mut self) {
+        self.sketch_done = true;
+    }
+
     #[cfg(test)]
     pub(crate) fn label_dragging_for_tests(&self) -> bool {
         self.moving_label.is_some()
