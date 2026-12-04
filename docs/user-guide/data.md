@@ -1762,8 +1762,35 @@ With a raster layer selected in Layers, the **Style** and **Data** tabs show its
 | --- | --- |
 | Style › Visibility Range, Effects | Scale range, transparency |
 | Style › Rendering | **Symbology**: Stretch, RGB, Classify, Unique Values, Colormap, Shaded Relief; **Stretch Type**: None, Minimum Maximum, Custom Min/Max (your own bounds, one pair per colour channel on an RGB layer), Percent Clip, Standard Deviation, Histogram Equalize; **DRA** (stretch the pixels in view); **Resampling** (nearest or bilinear); **Band Combination** (natural colour, colour infrared, or any bands) |
-| Style › Enhancement | Brightness, contrast, gamma |
+| Style › Enhancement | Brightness, contrast, gamma; a tone **Curve** (in the Symbology pane) |
 | Data | Raster information (size, bands, statistics, coordinate system) and Export Raster (GeoTIFF) |
+
+**Curve** (`raster.curve`) gives a raster layer a tone curve: points that map the tones it draws
+(0 to 255) to new ones, so you can lift the darkest shadows without greying the lit slopes, or
+steepen only the mid-tones. It acts on the layer's final colours, after its symbology (Shaded
+Relief included) and brightness, contrast and gamma. The Symbology pane's **Curve** section shows
+it over a histogram of the tones the layer draws before it (a Shaded Relief's histogram is worked
+out from its sun alone, so it is close to the drawn one, not equal): drag a point to move it,
+double-click to add one, right-click a point to remove it. **Channel** picks the composite (**All**,
+every colour channel) or **Red**, **Green** or **Blue** alone; each channel's own curve applies
+first, then the composite. **Reset** puts the channel back to a straight line, **Reset All** every
+channel.
+
+The points are joined by a monotone cubic (Fritsch and Carlson, 1980), so between two points the
+curve never overshoots or turns a tone back; before the first point and past the last it keeps
+their tones. A curve has 2 to 32 points, each input once.
+
+```json
+{"layer": "relief", "points": [[0, 30], [64, 70], [192, 200], [255, 255]], "channel": "all"}
+```
+
+**Open…** (`"path": "*.acv"`, or the file's contents as base64 `"data"` in the browser) reads a
+Photoshop curves file: its composite, red, green and blue curves replace the layer's. A file of
+more curves (CMYK or Lab) says how many that change tones it left out (`dropped.curve`).
+**Save…** (`raster.saveCurve`, `"path": "*.acv"`) writes the layer's curves as one, a channel
+without a curve as the straight line, so the curve moves between RustGIS and an image editor.
+Photoshop joins the points with its own spline, so between points the two can differ by a few
+tones. A project that holds a curve needs a RustGIS that draws one: an older one refuses it.
 
 **See-through cells** of an image with an alpha band (RGBA, or grey and alpha) are left out of
 its colour bands' statistics. These are the cells the map draws fully see-through: an alpha of no

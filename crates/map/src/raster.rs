@@ -13,6 +13,7 @@ use serde::{Deserialize, Serialize};
 use web_time::Instant;
 
 use crate::color::{Ramp, Rgba};
+use crate::curve::ToneCurve;
 use crate::symbology::{ClassMethod, class_breaks, fmt_num};
 
 /// A raster layer's data source and style.
@@ -2288,6 +2289,10 @@ pub struct RasterStyle {
     /// Pixel values drawn as no data, on top of the file's own.
     #[serde(default, skip_serializing_if = "RasterMask::is_empty")]
     pub mask: RasterMask,
+    /// A tone curve over the drawn colours (#3148), after the symbology and brightness, contrast
+    /// and gamma. Stored only when it changes a tone.
+    #[serde(default, skip_serializing_if = "ToneCurve::is_identity")]
+    pub curve: ToneCurve,
 }
 
 /// Pixel values hidden from view without changing the data: values to treat as no data (a
@@ -2495,6 +2500,7 @@ impl RasterStyle {
             gamma: 1.0,
             rotation: 0.0,
             mask: RasterMask::default(),
+            curve: ToneCurve::default(),
         }
     }
 
@@ -2551,6 +2557,7 @@ impl RasterStyle {
             gamma: 1.0,
             rotation: 0.0,
             mask: RasterMask::default(),
+            curve: ToneCurve::default(),
         }
     }
 
@@ -2750,7 +2757,9 @@ pub struct Colorizer<'a> {
     norms: Vec<Normalizer>,
     /// Each band's byte for the whole values 0–255 (8-bit images), looked up instead of computed.
     bytes: Vec<[u8; 256]>,
-    lut: [u8; 256],
+    /// Each output channel's (red, green, blue) brightness, contrast and gamma, then its tone
+    /// curve (#3148).
+    lut: [[u8; 256]; 3],
     plain: bool,
     ramp_lut: Vec<[u8; 4]>,
     palette: &'a [[u8; 4]],
@@ -2784,9 +2793,11 @@ impl<'a> Colorizer<'a> {
             ColorHint::Palette(p) => p,
             _ => &[],
         };
-        let plain = style.brightness == 0.0 && style.contrast == 0.0 && (style.gamma - 1.0).abs() < 1e-9;
+        let plain = style.brightness == 0.0 && style.contrast == 0.0 && (style.gamma - 1.0).abs() < 1e-9 && style.curve.is_identity();
         let bytes = norms.iter().map(|n| std::array::from_fn(|i| Self::normalize(n, i as f32))).collect();
-        Colorizer { style, norms, bytes, lut: enhancement_lut(style.brightness, style.contrast, style.gamma), plain, ramp_lut, palette }
+        let enhanced = enhancement_lut(style.brightness, style.contrast, style.gamma);
+        let lut = style.curve.luts().map(|curve| enhanced.map(|x| curve.get(x as usize).copied().unwrap_or(x)));
+        Colorizer { style, norms, bytes, lut, plain, ramp_lut, palette }
     }
 
     fn normalize(n: &Normalizer, v: f32) -> u8 {
@@ -2807,8 +2818,8 @@ impl<'a> Colorizer<'a> {
         if self.plain {
             return c;
         }
-        let l = |x: u8| self.lut[x as usize];
-        [l(c[0]), l(c[1]), l(c[2]), c[3]]
+        let l = |k: usize, x: u8| self.lut.get(k).and_then(|t| t.get(x as usize)).copied().unwrap_or(x);
+        [l(0, c[0]), l(1, c[1]), l(2, c[2]), c[3]]
     }
 
     /// The colour of a pixel from its renderer band values (`NaN` = no data), or `None` for
@@ -2930,6 +2941,64 @@ impl<'a> Colorizer<'a> {
             }
         };
         (c[3] > 0).then(|| self.enhance(c))
+    }
+}
+
+/// Most cells [`RasterStyle::tone_histogram`] reads.
+const TONE_HISTOGRAM_CELLS: u64 = 1 << 14;
+
+impl RasterStyle {
+    /// The tones the layer draws before its tone curve (#3148), counted over at most about 16,000
+    /// cells spread evenly over `r`: for [`Channel::All`] each colour's luma (Rec. 601), otherwise
+    /// the channel's own value. A Shaded Relief is lit here by its sun alone, without cast shadows,
+    /// sky, fill light or its other effects, so its histogram is close to the drawn one, not equal.
+    pub fn tone_histogram(&self, r: &Raster, channel: crate::curve::Channel) -> [u32; 256] {
+        let mut counts = [0u32; 256];
+        let style = RasterStyle { curve: ToneCurve::default(), ..self.clone() };
+        let colorizer = Colorizer::new(&style, r, None);
+        let (w, h) = (u64::from(r.width), u64::from(r.height));
+        if w == 0 || h == 0 {
+            return counts;
+        }
+        let step = ((w * h) as f64 / TONE_HISTOGRAM_CELLS as f64).sqrt().ceil().max(1.0) as i64;
+        let bands = style.renderer.bands();
+        let (cx, cy) = r.cell_size_m();
+        let relief = match &style.renderer {
+            RasterRenderer::ShadedRelief { band, azimuth, altitude, z_factor, .. } => Some((*band, *azimuth, *altitude, *z_factor)),
+            _ => None,
+        };
+        let mut row = 0i64;
+        while row < h as i64 {
+            let mut col = 0i64;
+            while col < w as i64 {
+                let vals: Vec<f32> = bands.iter().map(|&b| r.value(b, col, row).unwrap_or(f32::NAN)).collect();
+                let shade = relief.and_then(|(b, az, alt, zf)| {
+                    let mut z = [0.0f64; 9];
+                    let centre = r.value(b, col, row)?;
+                    for (k, v) in z.iter_mut().enumerate() {
+                        let (dc, dr) = (k as i64 % 3 - 1, k as i64 / 3 - 1);
+                        *v = f64::from(r.value(b, col + dc, row + dr).unwrap_or(centre));
+                    }
+                    Some(hillshade(&z, cx, cy, az, alt, zf))
+                });
+                if let Some(c) = colorizer.color(&vals, shade).filter(|c| c[3] > 0) {
+                    let tone = match channel {
+                        crate::curve::Channel::All => {
+                            ((u32::from(c[0]) * 299 + u32::from(c[1]) * 587 + u32::from(c[2]) * 114 + 500) / 1000).min(255) as usize
+                        }
+                        crate::curve::Channel::Red => usize::from(c[0]),
+                        crate::curve::Channel::Green => usize::from(c[1]),
+                        crate::curve::Channel::Blue => usize::from(c[2]),
+                    };
+                    if let Some(n) = counts.get_mut(tone) {
+                        *n = n.saturating_add(1);
+                    }
+                }
+                col += step;
+            }
+            row += step;
+        }
+        counts
     }
 }
 

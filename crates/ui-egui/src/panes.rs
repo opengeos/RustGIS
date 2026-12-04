@@ -8210,6 +8210,7 @@ fn raster_symbology(app: &mut RustGisApp, ui: &mut Ui, l: &Layer, t: &Tokens) {
         raster_default_buttons(app, ui, &style);
     }
     raster_masking(app, ui, l, &d, &style, t);
+    raster_curve(app, ui, l, &d, &style, t);
     ui.add_space(6.0);
     egui::Frame::NONE.stroke(Stroke::new(1.0, t.border)).corner_radius(CornerRadius::same(6)).inner_margin(egui::Margin::same(6)).show(
         ui,
@@ -8266,6 +8267,189 @@ fn rock_on_slopes(app: &mut RustGisApp, ui: &mut Ui, layer: u32, rock: Option<Ro
         }
         ui.end_row();
     });
+}
+
+/// The Curve section of a raster's symbology (#3148): the layer's tone curve for the channel picked,
+/// over the histogram of the tones the layer draws before it. Drag a point to move it (the map
+/// follows; letting go runs `raster.curve` once, one Undo step), double-click to add one,
+/// right-click a point to remove it.
+fn raster_curve(app: &mut RustGisApp, ui: &mut Ui, l: &Layer, d: &rustgis_engine::data::raster::Raster, style: &RasterStyle, t: &Tokens) {
+    use rustgis_engine::map::curve::{self, Channel, ToneCurve};
+    let set = !style.curve.is_identity();
+    let title = if set { format!("{} ●", tl!("Curve")) } else { tl!("Curve").to_string() };
+    egui::CollapsingHeader::new(egui::RichText::new(title).font(semibold(12.5))).id_salt(("raster_curve", l.id)).default_open(set).show(
+        ui,
+        |ui| {
+            let channel_key = egui::Id::unique(("curve_channel", l.id));
+            let mut picked = ui.data(|m| m.get_temp::<usize>(channel_key)).unwrap_or(0);
+            ui.horizontal(|ui| {
+                let input_label = ui.label(tl!("Channel"));
+                egui::ComboBox::from_id_salt(("curve_channel_combo", l.id))
+                    .selected_text(tl!(Channel::ALL.get(picked).copied().unwrap_or(Channel::All).label()))
+                    .width(110.0)
+                    .show_ui(ui, |ui| {
+                        for (i, c) in Channel::ALL.into_iter().enumerate() {
+                            let marked = if style.curve.points(c).is_empty() {
+                                tl!(c.label()).to_string()
+                            } else {
+                                format!("{} ●", tl!(c.label()))
+                            };
+                            if ui.selectable_label(picked == i, marked).clicked() {
+                                picked = i;
+                            }
+                        }
+                    })
+                    .response
+                    .labelled_by(input_label.id);
+            });
+            ui.data_mut(|m| m.insert_temp(channel_key, picked));
+            let channel = Channel::ALL.get(picked).copied().unwrap_or(Channel::All);
+            let ink = match channel {
+                Channel::All => t.accent,
+                Channel::Red => egui::Color32::from_rgb(214, 48, 49),
+                Channel::Green => egui::Color32::from_rgb(39, 160, 72),
+                Channel::Blue => egui::Color32::from_rgb(45, 108, 223),
+            };
+            let side = ui.available_width().clamp(120.0, 260.0);
+            let (rect, resp) = ui.allocate_exact_size(vec2(side, side), Sense::click_and_drag());
+            resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Image, true, tl!("Tone curve")));
+            let resp = resp.on_hover_text(tl!("Drag a point to move it, double-click to add one, right-click a point to remove it"));
+            let to_screen = |p: [u8; 2]| {
+                pos2(rect.left() + f32::from(p[0]) / 255.0 * rect.width(), rect.bottom() - f32::from(p[1]) / 255.0 * rect.height())
+            };
+            let from_screen = |q: egui::Pos2| -> [u8; 2] {
+                let x = ((q.x - rect.left()) / rect.width().max(1.0) * 255.0).round().clamp(0.0, 255.0);
+                let y = ((rect.bottom() - q.y) / rect.height().max(1.0) * 255.0).round().clamp(0.0, 255.0);
+                [x as u8, y as u8]
+            };
+            let points = style.curve.shown(channel);
+            let painter = ui.painter_at(rect.expand(1.0));
+            painter.rect_filled(rect, CornerRadius::same(2), t.pane);
+            // The tones drawn before the curve, as a square root so the few stay visible.
+            let hist = style.tone_histogram(d, channel);
+            let most = hist.iter().copied().max().unwrap_or(0).max(1) as f32;
+            let bar = rect.width() / 256.0;
+            for (i, n) in hist.iter().enumerate().filter(|(_, n)| **n > 0) {
+                let h = (*n as f32 / most).sqrt() * rect.height();
+                let x = rect.left() + i as f32 * bar;
+                painter.rect_filled(
+                    Rect::from_min_max(pos2(x, rect.bottom() - h), pos2(x + bar.max(1.0), rect.bottom())),
+                    0.0,
+                    t.text_dim.gamma_multiply(0.3),
+                );
+            }
+            for k in 1..4 {
+                let f = k as f32 / 4.0;
+                let grid = Stroke::new(1.0, t.border.gamma_multiply(0.6));
+                painter.line_segment(
+                    [pos2(rect.left() + f * rect.width(), rect.top()), pos2(rect.left() + f * rect.width(), rect.bottom())],
+                    grid,
+                );
+                painter.line_segment(
+                    [pos2(rect.left(), rect.top() + f * rect.height()), pos2(rect.right(), rect.top() + f * rect.height())],
+                    grid,
+                );
+            }
+            painter.line_segment([rect.left_bottom(), rect.right_top()], Stroke::new(1.0, t.border));
+            painter.rect_stroke(rect, CornerRadius::same(2), Stroke::new(1.0, t.border), egui::StrokeKind::Inside);
+            let lut = curve::lut(&points);
+            let line: Vec<egui::Pos2> = lut.iter().enumerate().map(|(i, y)| to_screen([i as u8, *y])).collect();
+            painter.add(egui::Shape::line(line, Stroke::new(1.8, ink)));
+            for p in &points {
+                painter.circle(to_screen(*p), 4.0, t.pane, Stroke::new(1.6, ink));
+            }
+            let near = |q: egui::Pos2| {
+                points
+                    .iter()
+                    .enumerate()
+                    .map(|(i, p)| (i, to_screen(*p).distance(q)))
+                    .filter(|(_, dist)| *dist <= 9.0)
+                    .min_by(|a, b| a.1.total_cmp(&b.1))
+                    .map(|(i, _)| i)
+            };
+            let run = |app: &mut RustGisApp, points: &[[u8; 2]]| {
+                let _ = app.run("raster.curve", json!({"layer": l.id, "channel": channel.code(), "points": points}));
+            };
+            // While a point is dragged the layer is drawn with the curve as it is, and the curve it
+            // had is kept to put back before the command runs, so Undo goes back to it.
+            let drag_key = egui::Id::unique(("curve_drag", l.id));
+            if resp.drag_started()
+                && let Some(i) = resp.interact_pointer_pos().and_then(near)
+            {
+                ui.data_mut(|m| m.insert_temp(drag_key, (style.curve.clone(), i)));
+            }
+            if let Some((original, i)) = ui.data(|m| m.get_temp::<(ToneCurve, usize)>(drag_key)) {
+                let live = |app: &mut RustGisApp, curve: ToneCurve| {
+                    if let Some(rl) = app.session.map_mut().layer_mut(l.id).and_then(|x| x.raster.as_mut()) {
+                        rl.style.curve = curve;
+                    }
+                    app.session.revision = app.session.revision.wrapping_add(1);
+                };
+                let mut moved = points.clone();
+                if let Some(q) = resp.interact_pointer_pos() {
+                    let [x, y] = from_screen(q);
+                    // Kept between its neighbours' inputs, so no two share one.
+                    let lo = i.checked_sub(1).and_then(|j| moved.get(j)).map_or(0, |p| p[0].saturating_add(1));
+                    let hi = moved.get(i + 1).map_or(255, |p| p[0].saturating_sub(1));
+                    if let Some(p) = moved.get_mut(i) {
+                        *p = [x.clamp(lo, hi.max(lo)), y];
+                    }
+                }
+                if resp.drag_stopped() {
+                    ui.data_mut(|m| m.remove::<(ToneCurve, usize)>(drag_key));
+                    live(app, original.clone());
+                    if moved != original.shown(channel) {
+                        run(app, &moved);
+                    }
+                } else if resp.dragged() && moved != points {
+                    let mut curve = style.curve.clone();
+                    curve.set(channel, moved);
+                    live(app, curve);
+                }
+            } else if resp.double_clicked()
+                && let Some(q) = resp.interact_pointer_pos()
+                && near(q).is_none()
+                && points.len() < ToneCurve::MAX_POINTS
+            {
+                let p = from_screen(q);
+                if points.iter().all(|o| o[0] != p[0]) {
+                    let mut added = points.clone();
+                    added.push(p);
+                    added.sort_by_key(|o| o[0]);
+                    run(app, &added);
+                }
+            } else if resp.secondary_clicked()
+                && points.len() > 2
+                && let Some(i) = resp.interact_pointer_pos().and_then(near)
+            {
+                let mut fewer = points.clone();
+                fewer.remove(i);
+                run(app, &fewer);
+            }
+            ui.horizontal_wrapped(|ui| {
+                if ui
+                    .add_enabled(!style.curve.points(channel).is_empty(), egui::Button::new(tl!("Reset")))
+                    .on_hover_text(tl!("This channel back to a straight line"))
+                    .clicked()
+                {
+                    let _ = app.run("raster.curve", json!({"layer": l.id, "channel": channel.code(), "reset": true}));
+                }
+                if ui
+                    .add_enabled(set, egui::Button::new(tl!("Reset All")))
+                    .on_hover_text(tl!("Every channel back to a straight line"))
+                    .clicked()
+                {
+                    let _ = app.run("raster.curve", json!({"layer": l.id, "reset": true}));
+                }
+                if ui.button(tl!("Open…")).on_hover_text(tl!("Read a Photoshop curves file (.acv)")).clicked() {
+                    let _ = app.run("ui.openItem", json!({"kind": "toneCurve"}));
+                }
+                if ui.button(tl!("Save…")).on_hover_text(tl!("Save the curves as a Photoshop curves file (.acv)")).clicked() {
+                    let _ = app.run("ui.saveItem", json!({"kind": "toneCurve"}));
+                }
+            });
+        },
+    );
 }
 
 /// The Masking section of a raster's symbology (#348): values drawn as no data, and a range of

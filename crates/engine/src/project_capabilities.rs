@@ -514,8 +514,19 @@ const COMMAND_CAPABILITIES: &[(&str, CommandCheck)] = &[
     ("shaded-relief-terrain-type", command_sets_terrain_type),
     ("shaded-relief-generalize", command_sets_generalize),
     ("shaded-relief-flats", command_sets_flats),
+    ("raster-tone-curve", command_sets_tone_curve),
     ("layout-publication-crs", command_gives_publication_crs),
 ];
+
+/// A saved `raster.curve` or `raster.saveCurve` step (#3148), whatever it sets: an older reader has
+/// no such command, so the step would fail where it runs.
+fn command_sets_tone_curve(id: &str, params: &Value) -> bool {
+    match id {
+        "raster.curve" | "raster.saveCurve" => true,
+        "script.run" => params.get("script").and_then(Value::as_str).is_some_and(|s| script_uses(s, command_sets_tone_curve)),
+        _ => false,
+    }
+}
 
 /// A saved `raster.symbology` that sets a Shaded Relief's detail on flat ground (#3143): an older
 /// reader runs it without the key, saying nothing, so flat ground would be drawn even. Read as the
@@ -2017,6 +2028,12 @@ fn sets_flats(layer: &Layer) -> bool {
     layer.raster.as_ref().is_some_and(|r| matches!(&r.style.renderer, RasterRenderer::ShadedRelief { flats: Some(_), .. }))
 }
 
+/// Whether a raster layer has a tone curve (#3148): an older reader would draw it without and save
+/// the layer again without the curve.
+fn sets_tone_curve(layer: &Layer) -> bool {
+    layer.raster.as_ref().is_some_and(|r| !r.style.curve.is_identity())
+}
+
 /// Whether a layer generalises its Shaded Relief (#3145): an older reader would light every
 /// landform and save the layer again without the setting.
 fn sets_generalize(layer: &Layer) -> bool {
@@ -2105,6 +2122,7 @@ fn layer_capabilities(layer: &Layer) -> Vec<&'static str> {
         (sets_terrain_type(layer), "shaded-relief-terrain-type"),
         (sets_flats(layer), "shaded-relief-flats"),
         (sets_generalize(layer), "shaded-relief-generalize"),
+        (sets_tone_curve(layer), "raster-tone-curve"),
         (layer.size_by.is_some(), super::SIZE_BY_CAPABILITY),
         (sizes_lines(layer), super::LINE_WIDTH_BY_CAPABILITY),
         (layer.has_picture_markers(), "picture-markers"),
@@ -2155,6 +2173,7 @@ fn map_capabilities<'a>(maps: impl IntoIterator<Item = &'a Map>) -> Vec<&'static
         (false, false, false, false, false, false, false, false);
     let mut style_file = false;
     let mut widths = false;
+    let mut tone_curve = false;
     for map in maps {
         style_file |= map.tiles.iter().any(|t| t.kind == rustgis_map::tiles::TileKind::Style && t.local_file().is_some());
         offline_area_id |= map.offline_area_id.is_some();
@@ -2199,6 +2218,7 @@ fn map_capabilities<'a>(maps: impl IntoIterator<Item = &'a Map>) -> Vec<&'static
         terrain_type |= map.layers.iter().any(sets_terrain_type);
         flats |= map.layers.iter().any(sets_flats);
         generalize |= map.layers.iter().any(sets_generalize);
+        tone_curve |= map.layers.iter().any(sets_tone_curve);
         sized |= map.layers.iter().any(|layer| layer.size_by.is_some());
         widths |= map.layers.iter().any(sizes_lines);
         pictures |= map.layers.iter().any(Layer::has_picture_markers);
@@ -2230,6 +2250,7 @@ fn map_capabilities<'a>(maps: impl IntoIterator<Item = &'a Map>) -> Vec<&'static
         (terrain_type, "shaded-relief-terrain-type"),
         (flats, "shaded-relief-flats"),
         (generalize, "shaded-relief-generalize"),
+        (tone_curve, "raster-tone-curve"),
         (legends, "normalized-legend-urls"),
         (sized, super::SIZE_BY_CAPABILITY),
         (widths, super::LINE_WIDTH_BY_CAPABILITY),
@@ -3451,6 +3472,9 @@ mod tests {
             // the default's; false, null and an amount of 0 are the none an older reader draws, and
             // a refused one is never saved.
             (&["shaded-relief-flats"], "raster.symbology", json!({"type": "shadedRelief", "flats": {"amount": 0.5, "size": 4}})),
+            // A command an older reader doesn't have, whatever it is given.
+            (&["raster-tone-curve"], "raster.curve", json!({"reset": true})),
+            (&["raster-tone-curve"], "raster.saveCurve", json!({"path": "c.acv"})),
             (&["shaded-relief-flats"], "raster.symbology", json!({"type": "shadedRelief", "flats": {}})),
             (&["shaded-relief-flats"], "raster.symbology", json!({"type": "hillshade", "flats": {"amount": "0.5"}})),
             (&[], "raster.symbology", json!({"type": "shadedRelief", "flats": {"amount": 0}})),

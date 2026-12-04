@@ -177,6 +177,16 @@ before any export, without a code.
 
 **What to do:** Move or resize the element so it lies inside the page, or make the page larger.
 
+### `dropped.curve` { #dropped.curve }
+
+A curves file held more curves than the composite, red, green and blue that a raster layer's tone curve has, and those that change tones were not read: a CMYK or Lab file's curves past its fourth.
+
+**Where you see it:** reading a Photoshop curves file (`.acv`) into a raster layer's tone curve
+(`raster.curve`). A curve past the fourth that leaves every tone as it is isn't a loss and isn't
+counted.
+
+**What to do:** Make the curve in RustGIS, or save it from an RGB image in the image editor, so the file holds the composite, red, green and blue curves.
+
 ## Changed
 
 Changed means data is still there but was altered, such as cut short or rounded.
