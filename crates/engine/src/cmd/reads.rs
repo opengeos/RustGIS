@@ -579,10 +579,16 @@ pub(crate) fn peek<'a, T: 'static>(s: &'a Session, key: &str) -> Option<&'a T> {
     s.read_ahead.as_ref().filter(|r| r.key == key)?.value.downcast_ref()
 }
 
-/// What `read` prepared, when it is a `T`, for a test to look at before it lands.
+/// What `read` prepared, when it is a `T`, for a test to look at before it lands: its own read,
+/// under any read made beside it ([`ReadWork::with_beside`]).
 #[cfg(test)]
 pub(crate) fn prepared<T: 'static>(read: &Read) -> Option<&T> {
-    read.ready.as_ref()?.value.downcast_ref::<T>()
+    let value = &read.ready.as_ref()?.value;
+    #[cfg(not(target_arch = "wasm32"))]
+    if let Some(both) = value.downcast_ref::<Beside>() {
+        return both.inner.downcast_ref::<T>();
+    }
+    value.downcast_ref::<T>()
 }
 
 /// Whether a read is placed for `key`, without taking it.

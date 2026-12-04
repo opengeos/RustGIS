@@ -2182,13 +2182,21 @@ fn add_data(s: &mut Session, p: &Value) -> CmdResult {
     }
 }
 
-/// Add Data's read ahead (`work`, [`add_data_ahead`]) with the QGIS style beside the file read
-/// after it on the same thread, when there is one and it is wanted ([`add_data`]).
+/// Add Data's read ahead (`work`, [`add_data_ahead`]) with the QGIS style beside the file looked
+/// for and read after it on the same thread, when it is wanted ([`add_data`]). A file read ahead
+/// looks for its style there whether or not one is beside it now, so one written during the read
+/// isn't read on the window thread when the layer lands (one written after it looked is left
+/// unapplied, as one written after the add); a file read in the command gets a read of its own
+/// only when a style is beside it.
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn with_style_beside_ahead(p: &Value, work: Option<super::reads::ReadWork>) -> Option<super::reads::ReadWork> {
     let path = ps(p, "path").filter(|_| b(p, "qgisStyle") != Some(false)).map(str::to_string);
-    let Some(path) = path.filter(|path| super::qgis::style_beside(path).is_some()) else { return work };
-    let work = work.unwrap_or_else(|| super::reads::ahead("Add Data", format!("qgisStyle:{path}"), || ()));
+    let Some(path) = path.filter(|path| super::qgis::takes_style_beside(Path::new(path)) && Path::new(path).is_file()) else { return work };
+    let work = match work {
+        Some(work) => work,
+        None if super::qgis::style_beside(&path).is_some() => super::reads::ahead("Add Data", format!("qgisStyle:{path}"), || ()),
+        None => return None,
+    };
     Some(work.with_beside(move || {
         let beside = super::qgis::read_style_beside(&path);
         (path, beside)
