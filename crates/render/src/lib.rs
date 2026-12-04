@@ -3748,7 +3748,10 @@ fn gpu_turned(
     let origin = [view.camera.center.x, view.camera.center.y];
     // Extruded features stand up over the ground, their shadows under them; more than the GPU
     // budget takes, and the view is drawn on the CPU.
-    for cmd in extrusion_cmds(&extruded_shapes_with(map, view, env), origin)? {
+    // A masked layer's mask that can't be read sends the frame to the CPU, whose frame reports it
+    // (`extrusions_tilted`), rather than its features dropping out unsaid.
+    let standing = standing(map, view, TILT_DRAPE_MARGIN, None, failed_source)?;
+    for cmd in extrusion_cmds(&extruded_shapes_with(map, view, Some(standing), env), origin)? {
         cmds.push(cmd);
         clips.push(CmdClip::ALL);
     }
@@ -3980,14 +3983,27 @@ pub struct ExtrudedShape {
 /// The extruded features of a tilted `view` of `map`, tessellated for [`ExtrudedShape`]s, from
 /// geometry thinned for the view's scale, bottom layer first.
 pub fn extruded_shapes(map: &mut Map, view: &View) -> Vec<ExtrudedShape> {
-    extruded_shapes_with(map, view, &Env::default())
+    let standing = standing(map, view, TILT_DRAPE_MARGIN, None, &mut None);
+    extruded_shapes_with(map, view, standing, &Env::default())
 }
 
-/// The tilted view's extrusions with their page-dependent styling and filters.
-fn extruded_shapes_with(map: &mut Map, view: &View, env: &Env) -> Vec<ExtrudedShape> {
-    // A masked or swiped layer's features stand up where its ground shows them; none of them
-    // where its mask couldn't be read, as its ground then isn't drawn.
-    let standing = standing(map, view, TILT_DRAPE_MARGIN, &mut None);
+/// [`extruded_shapes`] to stand on a moving view's drape drawn at most `max_side` pixels a side
+/// ([`render_tilt_drape`]): a masked or swiped layer's features stand up where that drape draws
+/// their ground, its bands coarser past the size limit ([`drape_band`]).
+pub fn extruded_shapes_on_drape(map: &mut Map, view: &View, max_side: u32) -> Vec<ExtrudedShape> {
+    let standing = standing(map, view, TILT_DRAPE_MARGIN, Some(max_side), &mut None);
+    extruded_shapes_with(map, view, standing, &Env::default())
+}
+
+/// The tilted view's extrusions with their page-dependent styling and filters. A masked or
+/// swiped layer's features stand up where `standing` ([`standing`]) says its ground shows them;
+/// none of them without it (its mask couldn't be read), as its ground then isn't drawn.
+fn extruded_shapes_with(
+    map: &mut Map,
+    view: &View,
+    standing: Option<std::collections::HashMap<u32, Vec<bool>>>,
+    env: &Env,
+) -> Vec<ExtrudedShape> {
     let masked: std::collections::HashSet<u32> = map.layers.iter().filter(|l| masked_extrusion(map, l)).map(|l| l.id).collect();
     let scale = map.ground_res_at(&view.camera) / rustgis_geom::PIXEL_M;
     // Layers a hidden or out-of-scale group holds aren't drawn, as in `render_frame`.
@@ -4559,7 +4575,9 @@ fn footprint_middle(g: &Geometry) -> Option<Coord> {
 /// swipe divider); a middle past the band's picture reads its edge. A feature across the mask's
 /// edge so stands up whole or not at all. Each band is grown by `margin` (a fraction of its size
 /// on every side), as a moving view's drape grows its bands ([`render_tilt_drape`]), so a feature
-/// the drape shows past the view's edge reads its own ground. Only the layers the view draws are
+/// the drape shows past the view's edge reads its own ground; with `drape` (its `max_side`), each
+/// band is read as that drape draws it ([`drape_band`]), coarser when it's past the size limit, so
+/// a layer drawn only at some scales is judged at the scale its ground is. Only the layers the view draws are
 /// read (shown, in their scale range and their groups', not wholly transparent); layers neither
 /// masked nor swiped aren't listed: all of theirs stand. `None` when a mask can't be allocated or
 /// its read failed (a streamed mask layer's into `failed_source`), as the band's frame then fails,
@@ -4568,7 +4586,13 @@ fn footprint_middle(g: &Geometry) -> Option<Coord> {
 /// Holds two bytes for each of those layers' rows while it works (the band it reads in, and the
 /// answer), and one band's masks, at most [`STANDING_MASK_PX`] a side, at a time. Each band reads
 /// its mask layer's shapes again, as the band's frame did.
-fn standing(map: &mut Map, view: &View, margin: f64, failed_source: &mut Option<u64>) -> Option<std::collections::HashMap<u32, Vec<bool>>> {
+fn standing(
+    map: &mut Map,
+    view: &View,
+    margin: f64,
+    drape: Option<u32>,
+    failed_source: &mut Option<u64>,
+) -> Option<std::collections::HashMap<u32, Vec<bool>>> {
     let mut out = std::collections::HashMap::new();
     // A globe draws no tilted extrusions (`extruded_shapes`).
     if map.projection.is_globe() {
@@ -4635,10 +4659,13 @@ fn standing(map: &mut Map, view: &View, margin: f64, failed_source: &mut Option<
         if !reads.iter().any(|(_, at, _)| at.contains(&bi)) {
             continue;
         }
-        let (bw, bh) = (b.width * (1.0 + 2.0 * margin), b.height * (1.0 + 2.0 * margin));
+        let (camera, bw, bh) = match drape {
+            Some(max_side) => drape_band(b, margin, drape_ppp(view), max_side),
+            None => (b.camera, b.width * (1.0 + 2.0 * margin), b.height * (1.0 + 2.0 * margin)),
+        };
         let ppp = (STANDING_MASK_PX / bw.max(bh).max(1.0)).min(view.pixels_per_point);
         let ppp = if ppp.is_finite() && ppp > 0.0 { ppp } else { 1.0 };
-        let v = View { width: bw, height: bh, camera: b.camera, pixels_per_point: ppp, sky: false };
+        let v = View { width: bw, height: bh, camera, pixels_per_point: ppp, sky: false };
         let (w, h) = v.pixel_size();
         let band_scale = map.ground_res_at(&v.camera) / rustgis_geom::PIXEL_M;
         let ctx = Ctx {
@@ -4685,7 +4712,7 @@ fn standing(map: &mut Map, view: &View, margin: f64, failed_source: &mut Option<
 /// mask can't be allocated, or a mask's read failed, as the flat map's offscreen layers and masks
 /// fail the render.
 fn extrusions_tilted(map: &mut Map, view: &View, pm: &mut Pixmap, env: &Env, failed_source: &mut Option<u64>) -> Option<()> {
-    let standing = standing(map, view, 0.0, failed_source)?;
+    let standing = standing(map, view, 0.0, None, failed_source)?;
     let scale = map.ground_res_at(&view.camera) / rustgis_geom::PIXEL_M;
     // Layers a hidden or out-of-scale group holds aren't drawn, as in `render_frame`.
     let held = map.held_by_group(scale);
@@ -8875,8 +8902,7 @@ pub fn render_tilt_drape(map: &mut Map, view: &View, margin: f64, max_side: u32)
 /// [`render_tilt_drape`], the held layers it reads beside drawing them not yet counted.
 fn render_tilt_drape_drawn(map: &mut Map, view: &View, margin: f64, max_side: u32) -> Vec<TiltPatch> {
     let revisions = archive_revisions([&*map]);
-    let ppp = if view.pixels_per_point.is_finite() { view.pixels_per_point.clamp(0.25, 4.0) } else { 1.0 };
-    let max_side = f64::from(max_side.clamp(64, 8192));
+    let ppp = drape_ppp(view);
     let cam = view.camera;
     let turned = turned_band(view);
     // A flat turned view moves on its band only as it turns: no room for panning, whose picture
@@ -8897,14 +8923,7 @@ fn render_tilt_drape_drawn(map: &mut Map, view: &View, margin: f64, max_side: u3
     let _water = BandWater::set(ground.as_ref().and_then(|g| g.water().cloned()));
     let _glint = TiltGlint::set(ground.as_ref().and_then(|g| terrain::Glint::of(map, view, g)));
     for b in bands {
-        let (mut w, mut h) = (b.width * (1.0 + 2.0 * margin), b.height * (1.0 + 2.0 * margin));
-        let mut camera = b.camera;
-        // Coarser to fit the size limit, its pixels whole: as coarse again as the rounding takes,
-        // so it still reaches as far (a turned band has a point to spare).
-        let k = (w.max(h) * ppp / max_side).max(1.0);
-        let (fw, fh) = ((w / k).floor().max(1.0), (h / k).floor().max(1.0));
-        camera.res *= (w / fw).max(h / fh);
-        (w, h) = (fw, fh);
+        let (camera, w, h) = drape_band(&b, margin, ppp, max_side);
         let v = View { width: w, height: h, pixels_per_point: ppp, camera, sky: false };
         // The bands share the read above.
         if let Some(RenderOutput::Cpu(r)) = render_frame(map, &v, false, Backend::Cpu, Labels::Shared, false, &mut None, &Env::default()) {
@@ -8925,6 +8944,27 @@ fn render_tilt_drape_drawn(map: &mut Map, view: &View, margin: f64, max_side: u3
     map.label_lock = lock;
     map.label_lock_line_anchors = anchors;
     if revisions.current([&*map]) { out } else { Vec::new() }
+}
+
+/// The pixels per point a moving view's drape draws `view`'s bands at ([`render_tilt_drape`]).
+fn drape_ppp(view: &View) -> f64 {
+    if view.pixels_per_point.is_finite() { view.pixels_per_point.clamp(0.25, 4.0) } else { 1.0 }
+}
+
+/// A tilted view's band `b` as a moving view's drape draws it ([`render_tilt_drape`]): its camera
+/// and size in points, grown by `margin` (a fraction of its size) on every side and at most
+/// `max_side` pixels a side at `ppp`, coarser beyond that, its pixels whole: as coarse again as
+/// the rounding takes, so it still reaches as far (a turned band has a point to spare). What
+/// [`standing`] reads a drape's masks at, so a layer drawn only at some scales stands up where
+/// the drape draws its ground.
+fn drape_band(b: &rustgis_map::camera::Band, margin: f64, ppp: f64, max_side: u32) -> (Camera, f64, f64) {
+    let max_side = f64::from(max_side.clamp(64, 8192));
+    let (w, h) = (b.width * (1.0 + 2.0 * margin), b.height * (1.0 + 2.0 * margin));
+    let mut camera = b.camera;
+    let k = (w.max(h) * ppp / max_side).max(1.0);
+    let (fw, fh) = ((w / k).floor().max(1.0), (h / k).floor().max(1.0));
+    camera.res *= (w / fw).max(h / fh);
+    (camera, fw, fh)
 }
 
 /// A line's longest stretch in view, in points (`None` when none has two points in sight): the
@@ -16365,7 +16405,7 @@ mod tests {
         if let Some(l) = m.layer_mut(id) {
             l.extrusion = Some(rustgis_map::effects::Extrusion { height: 1_000.0, factor: 1.0, ..Default::default() });
         }
-        let shown = standing(&mut m, &view, 0.0, &mut None).unwrap().remove(&id).unwrap();
+        let shown = standing(&mut m, &view, 0.0, None, &mut None).unwrap().remove(&id).unwrap();
         // The middles on the map's projection, as `standing` reads them.
         let middles: Vec<Coord> = m.layer(id).unwrap().projected_cache().iter().map(|g| g.and_then(footprint_middle).unwrap()).collect();
         assert_eq!(middles.len(), 900);
@@ -16427,6 +16467,45 @@ mod tests {
             assert!(sx > 400.0, "past the view's edge: {sx}");
             assert_eq!(extruded_shapes(&mut m, &view).len(), stands, "inside its mask: {inside}");
         }
+    }
+
+    /// A drape past its size limit draws its bands coarser ([`drape_band`]): a masked layer drawn
+    /// only when zoomed in further than that has no ground on it, so its features don't stand on
+    /// it, though they do on the frame's finer bands (#3333).
+    #[test]
+    fn a_masked_layer_out_of_a_coarse_drapes_scale_doesnt_stand_on_it() {
+        let c = Coord::new;
+        let square =
+            |x0: f64, x1: f64, y0: f64, y1: f64| Geometry::Polygon(vec![vec![vec![c(x0, y0), c(x1, y0), c(x1, y1), c(x0, y1), c(x0, y0)]]]);
+        let mut m = Map::new("Map");
+        m.basemap = rustgis_map::Basemap::Blank;
+        let mut district = Dataset::new("district", GeometryType::Polygon, vec![]);
+        district.push(Some(square(-2.0, 2.0, -2.0, 2.0)), vec![]);
+        let district = m.add_dataset(district);
+        if let Some(l) = m.layer_mut(district) {
+            l.visible = false;
+        }
+        let mut d = Dataset::new("blocks", GeometryType::Polygon, vec![]);
+        d.push(Some(square(-0.2, 0.2, -0.2, 0.2)), vec![]);
+        let id = m.add_dataset(d);
+        let camera = Camera { center: c(0.0, 0.0), res: 2_000.0, bearing: 0.0, pitch: 20.0 };
+        let view = View { width: 400.0, height: 300.0, pixels_per_point: 1.0, camera, sky: false };
+        let max_side = 64;
+        // Its scale range between the frame's bands and the coarse drape's.
+        let scale = |cam: &Camera| m.ground_res_at(cam) / rustgis_geom::PIXEL_M;
+        let bands = view.camera.tilt_bands(view.width, view.height);
+        let fine = bands.iter().map(|b| scale(&b.camera)).fold(scale(&view.camera), f64::max);
+        let coarse = bands.iter().map(|b| scale(&drape_band(b, TILT_DRAPE_MARGIN, drape_ppp(&view), max_side).0)).fold(f64::MAX, f64::min);
+        assert!(fine * 2.0 < coarse, "the drape is coarser: {fine} and {coarse}");
+        if let Some(l) = m.layer_mut(id) {
+            l.extrusion = Some(rustgis_map::effects::Extrusion { height: 20_000.0, factor: 1.0, ..Default::default() });
+            l.mask = Some("district".into());
+            l.min_scale = Some((fine * coarse).sqrt());
+        }
+        assert_eq!(extruded_shapes(&mut m, &view).len(), 1, "on the frame's bands");
+        assert_eq!(extruded_shapes_on_drape(&mut m, &view, max_side).len(), 0, "on the coarse drape");
+        // Within the drape's size limit, it stands on it too.
+        assert_eq!(extruded_shapes_on_drape(&mut m, &view, 8192).len(), 1, "on a drape at full size");
     }
 
     /// Each footprint's middle is the mean of its parts' outer rings' finite vertices; a shape

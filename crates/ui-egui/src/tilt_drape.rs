@@ -604,7 +604,7 @@ fn draw(map: &mut Map, view: &View, max_side: u32, key: DrapeKey, tiles: u64, ti
         Some(b) => View { width: b.width, height: b.height, camera: b.camera, ..*view },
         None => *view,
     };
-    let shapes = render::extruded_shapes(map, &reach);
+    let shapes = render::extruded_shapes_on_drape(map, &reach, max_side);
     let markers = render::upright_markers(map, &reach, MARGIN);
     // The ground's height under each vertex, read once.
     let relief = render::terrain::Ground::of(map, &cam).map(|g| {
