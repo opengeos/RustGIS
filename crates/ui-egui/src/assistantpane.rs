@@ -1646,12 +1646,17 @@ fn markdown_escape(s: &str) -> Option<(&str, &str)> {
 
 fn has_strike_end(mut s: &str) -> bool {
     let length = s.len();
-    while let Some(i) = s.find(['~', '\\', '`']) {
+    // Skips what the line takes whole (escapes, code, links, tags), as `inline` does.
+    while let Some(i) = s.find(['~', '\\', '`', '[', '!', '<']) {
         let Some(mark) = s.get(i..) else { break };
         if mark.starts_with("~~") {
             return mark.len() < length;
         }
         s = if let Some((_, tail)) = markdown_escape(mark) {
+            tail
+        } else if let Some((.., tail)) = markdown_address(mark) {
+            tail
+        } else if let Some((_, tail)) = inline_tag(mark) {
             tail
         } else if let Some(code) = mark.strip_prefix('`')
             && let Some((_, tail)) = code.split_once('`')
@@ -1700,6 +1705,12 @@ fn markdown_address(s: &str) -> Option<(bool, &str, &str, &str)> {
         }
     };
     let label = s.get(..s.len() - tail.len())?;
+    // `<address>`: the brackets are not part of it.
+    if let Some(inner) = address.strip_prefix('<') {
+        let close = inner.find(['<', '>', '\\', '\n'])?;
+        let after = inner.get(close..)?.strip_prefix('>')?;
+        return Some((image, label, inner.get(..close)?, title_then_close(after)?));
+    }
     let mut depth = 0;
     for (end, c) in address.char_indices() {
         match c {
@@ -1712,21 +1723,26 @@ fn markdown_address(s: &str) -> Option<(bool, &str, &str, &str)> {
             '[' if !address.get(..end)?.ends_with("://") => return None,
             // An optional title after the address, in quotes: shown by neither line.
             c if c.is_whitespace() && depth == 0 => {
-                let rest = address.get(end..)?.trim_start();
-                let rest = match rest.chars().next()? {
-                    quote @ ('"' | '\'') => {
-                        let title = rest.get(1..)?;
-                        title.get(title.find(quote)? + 1..)?.trim_start()
-                    }
-                    _ => rest,
-                };
-                return Some((image, label, address.get(..end)?, rest.strip_prefix(')')?));
+                return Some((image, label, address.get(..end)?, title_then_close(address.get(end..)?)?));
             }
             c if c.is_whitespace() => return None,
             _ => {}
         }
     }
     None
+}
+
+/// After a link's address: an optional quoted title, then `)`; the text after it.
+fn title_then_close(rest: &str) -> Option<&str> {
+    let rest = rest.trim_start();
+    let rest = match rest.chars().next()? {
+        quote @ ('"' | '\'') => {
+            let title = rest.get(1..)?;
+            title.get(title.find(quote)? + 1..)?.trim_start()
+        }
+        _ => rest,
+    };
+    rest.strip_prefix(')')
 }
 
 /// Take a tag-shaped span literally, including punctuation inside quoted attributes.
@@ -4098,12 +4114,15 @@ pub(crate) mod tests {
         use egui_kittest::kittest::Queryable;
         const SITE: &str = "https://example.com/Atlas_(maps)";
         const IMAGE: &str = "https://example.com/atlas.png";
-        let reply = format!("See [the guide \\*]({SITE}).\n![Map preview]({IMAGE})\nRead [the notes]({IMAGE} \"Notes\" ).");
+        let reply = format!(
+            "See [the guide \\*]({SITE}).\n![Map preview]({IMAGE})\nRead [the notes]({IMAGE} \"Notes\" ).\nOpen [the map](<{SITE}>)."
+        );
         let mut h = chat(vec![Entry::Assistant(reply)], "m");
         for (index, (label, value)) in [
             (format!("See the guide * ({SITE})."), SITE),
             (format!("Image: Map preview ({IMAGE})"), IMAGE),
             (format!("Read the notes ({IMAGE})."), IMAGE),
+            (format!("Open the map ({SITE})."), SITE),
         ]
         .iter()
         .enumerate()
@@ -4124,6 +4143,14 @@ pub(crate) mod tests {
             );
             no_navigation(&h);
         }
+    }
+
+    /// A `~~` inside a link's address neither opens nor closes a strike.
+    #[test]
+    fn reply_display_keeps_a_strike_out_of_a_link_address() {
+        use egui_kittest::kittest::Queryable;
+        let h = chat(vec![Entry::Assistant("~~Keep [ref](https://example.com/~~) this".into())], "m");
+        assert!(h.query_by_label_contains("~~Keep ref").is_some(), "the opening marker stays as written");
     }
 
     /// A link whose address holds an escape stays as written: no cut address is offered to copy.
