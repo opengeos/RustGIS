@@ -161,7 +161,7 @@ pub(super) fn losses(layout: &Layout, maps: &[Map], dpi: f64, info: &PageInfo, o
             // How tall a legend's first title row is, in pixels.
             let mut title_row = 0.0;
             // `fits`: how many of its lines the element draws, when it decides that itself.
-            let (s, size, face, align, spacing, rotation, title, broken, fits, block) = match &e.kind {
+            let (s, size, face, align, spacing, title, broken, fits, block) = match &e.kind {
                 ElementKind::Text {
                     text: t,
                     size,
@@ -172,7 +172,6 @@ pub(super) fn losses(layout: &Layout, maps: &[Map], dpi: f64, info: &PageInfo, o
                     letter_spacing,
                     font,
                     font_name,
-                    rotation,
                     wrap,
                     valign,
                     line_spacing,
@@ -183,18 +182,7 @@ pub(super) fn losses(layout: &Layout, maps: &[Map], dpi: f64, info: &PageInfo, o
                         text_style(*bold, *italic, *font, font_name.as_deref(), *align, *letter_spacing).with_block(*valign, *line_spacing);
                     // Its lines as they are drawn: in its case, a wrapped text's broken to its box.
                     let s = drawn_text(expand(t, layout, info, first), *case, *wrap, e.w, *size, style);
-                    (
-                        s,
-                        *size as f32,
-                        style.face,
-                        *align,
-                        *letter_spacing as f32,
-                        *rotation as f32,
-                        false,
-                        *wrap,
-                        None,
-                        (style.valign, style.line_spacing),
-                    )
+                    (s, *size as f32, style.face, *align, *letter_spacing as f32, false, *wrap, None, (style.valign, style.line_spacing))
                 }
                 // Its title at the size it is drawn at, its legend's text size (#2581), in the
                 // lines it is wrapped to and draws in its box's height (#3129).
@@ -216,7 +204,7 @@ pub(super) fn losses(layout: &Layout, maps: &[Map], dpi: f64, info: &PageInfo, o
                     title_row = LEGEND_ROW * legend_size(*text_size) * rows * ppp;
                     // A title smaller than usual keeps its lines as far apart.
                     let block = (TextVAlign::Top, USUAL_LINE_SPACING * (rows / factor));
-                    (lines.join("\n"), size, face, TextAlign::Left, 0.0, 0.0, true, true, Some(fits), block)
+                    (lines.join("\n"), size, face, TextAlign::Left, 0.0, true, true, Some(fits), block)
                 }
                 // A colorbar's title in the lines it is drawn in (#2493), when it draws one: its
                 // frame's map has a raster with a colour scale (else it draws a placeholder).
@@ -253,7 +241,6 @@ pub(super) fn losses(layout: &Layout, maps: &[Map], dpi: f64, info: &PageInfo, o
                         colorbar_title_style().face,
                         TextAlign::Left,
                         0.0,
-                        0.0,
                         false,
                         true,
                         Some(fits),
@@ -271,7 +258,7 @@ pub(super) fn losses(layout: &Layout, maps: &[Map], dpi: f64, info: &PageInfo, o
                 let shift = text_shift(block.0, f64::from(r.height()), f64::from(px), &s, f64::from(block.1)) as f32;
                 r.y() + shift + px * 0.6
             };
-            let turn = Transform::from_rotate_at(rotation, r.x() + r.width() / 2.0, r.y() + r.height() / 2.0);
+            let turn = Transform::from_rotate_at(e.rotation() as f32, r.x() + r.width() / 2.0, r.y() + r.height() / 2.0);
             let lines = s.lines();
             let (mut cut, mut left_out, mut below_box, mut past_limit, mut off_page) = (false, 0, false, false, false);
             for (i, line) in lines.enumerate() {

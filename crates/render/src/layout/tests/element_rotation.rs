@@ -110,3 +110,16 @@ fn a_large_turned_boxs_picture_stays_within_the_pages_budget() {
     assert!(f64::from(pm.width()) < 300.0 * full * 0.8, "{} pixels wide", pm.width());
     assert!((w - 300.0).abs() < 1.0, "{w} mm wide");
 }
+
+/// Each try of a turned element's picture keeps within its budget, drawn lower until it does.
+#[test]
+fn a_turned_picture_over_its_budget_is_drawn_lower() {
+    let l = page(30.0);
+    let e = &l.elements[0];
+    let (k, budget) = (20.0, 1_000_000.0);
+    let page = (&PageInfo::default(), &Env::default());
+    let kept = (&mut PagePending::default(), true);
+    let own = pixel_box(e, k).unwrap();
+    let (pm, _, drawn) = element_picture(&l, e, &mut [], page, (k, budget), (own, 1), None, kept, &mut None).unwrap();
+    assert!(drawn < k && f64::from(pm.width()) * f64::from(pm.height()) < budget, "{drawn} {}x{}", pm.width(), pm.height());
+}

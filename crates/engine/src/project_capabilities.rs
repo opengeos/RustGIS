@@ -2276,6 +2276,7 @@ fn project_needs_wkt(project: &Project) -> bool {
         read_notices: _,
         styles_unread: _,
         halos_unread: _,
+        turns_dropped: _,
         format: _,
         name: _,
         origin_id: _,

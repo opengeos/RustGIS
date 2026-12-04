@@ -1,6 +1,7 @@
 //! Turning a layout element about its centre.
 
 use super::*;
+use rustgis_data::loss::LossCode;
 use rustgis_map::layout::{Element, ElementKind, Layout};
 
 /// A map layout with an element of `kind` added with `params`; its id.
@@ -104,7 +105,8 @@ fn a_files_turn_on_a_text_a_line_or_a_map_frame_is_dropped() {
         {"id":3,"name":"t","x":0,"y":0,"w":50,"h":5,"rotation":30,"kind":{"Text":{"text":"a","size":10,"color":[0,0,0,255],"bold":false}}},
         {"id":4,"name":"r","x":0,"y":0,"w":50,"h":5,"rotation":450,"kind":{"Rectangle":{"fill":[0,0,0,0],"outline":[0,0,0,255],"width":1}}}]}"#;
     let mut l: Layout = serde_json::from_str(text).unwrap();
-    assert_eq!(l.clamp().elements_adjusted, 4, "each turn dropped or normalised is said");
+    let repairs = l.clamp();
+    assert_eq!((repairs.turns_dropped, repairs.elements_adjusted), (3, 1), "each turn dropped or normalised is said");
     let turns: Vec<f64> = l.elements.iter().map(Element::rotation).collect();
     assert_eq!(turns, [0.0, 0.0, 0.0, 90.0]);
     let written = serde_json::to_value(&l).unwrap();
@@ -120,8 +122,8 @@ fn a_copy_keeps_the_turn() {
     assert_eq!(element(&s, copy).rotation(), 30.0);
 }
 
-/// Whether the labels of the scale bar `id` are said to run off the page.
-fn bar_off_page(s: &Session, id: u64) -> bool {
+/// Whether the ink of element `id` is said to run off the page.
+fn ink_off_page(s: &Session, id: u64) -> bool {
     let l = &s.project.layouts[0];
     rustgis_render::layout::text_losses(l, &s.project.maps, 96.0, &Default::default()).iter().any(|t| u64::from(t.id) == id && t.off_page)
 }
@@ -129,21 +131,30 @@ fn bar_off_page(s: &Session, id: u64) -> bool {
 #[test]
 fn a_scale_bar_turned_past_the_pages_edge_is_said() {
     let (mut s, id) = added("scaleBar", json!({"x": 100, "y": 3, "w": 100, "h": 14}));
-    assert!(!bar_off_page(&s, id));
+    assert!(!ink_off_page(&s, id));
     update(&mut s, id, json!({"rotation": 90})).unwrap();
-    assert!(bar_off_page(&s, id));
+    assert!(ink_off_page(&s, id));
 }
 
 #[test]
-fn opening_a_project_says_a_turn_on_an_element_that_takes_none() {
-    for (kind, said) in [("line", true), ("rectangle", false)] {
-        let (s, id) = added(kind, json!({}));
-        let mut file = saved(&s);
-        let e = file["layouts"][0]["elements"].as_array_mut().unwrap().iter_mut().find(|e| e["id"] == json!(id)).unwrap();
-        e["rotation"] = json!(30);
-        let opened = Session::new(Project::from_json(&file.to_string()).unwrap());
-        let told = opened.notices.iter().any(|n| n.text.contains("a turn on an element that takes none"));
-        assert_eq!(told, said, "{kind}: {:?}", opened.notices.iter().map(|n| &n.text).collect::<Vec<_>>());
+fn a_turn_dropped_on_read_is_said_as_a_loss_when_opened_and_imported() {
+    for (kind, lost) in [("line", true), ("text", true), ("rectangle", false)] {
+        let (mut s, id) = added(kind, json!({}));
+        let turn = |layout: &mut Value| {
+            layout["elements"].as_array_mut().unwrap().iter_mut().find(|e| e["id"] == json!(id)).unwrap()["rotation"] = json!(30);
+        };
+        let mut project = saved(&s);
+        turn(&mut project["layouts"][0]);
+        let mut layout = serde_json::to_value(&s.project.layouts[0]).unwrap();
+        turn(&mut layout);
+        let said = |notices: &mut dyn Iterator<Item = &crate::Notice>| {
+            notices.filter(|n| n.loss() == Some(LossCode::DroppedValue) && n.text.contains("turn")).count()
+        };
+        let opened = Session::new(Project::from_json(&project.to_string()).unwrap());
+        assert_eq!(said(&mut opened.notices.iter()), usize::from(lost), "{kind} opened");
+        let mark = s.notice_mark();
+        s.run("layout.import", &json!({"text": layout.to_string()})).unwrap();
+        assert_eq!(said(&mut s.notices_since(mark).iter()), usize::from(lost), "{kind} imported");
     }
 }
 
@@ -153,4 +164,13 @@ fn a_turned_legend_is_turned_in_the_svg() {
     let svg = rustgis_render::svg::layout_svg(&s.project.layouts[0], &mut s.project.maps, 72.0, &Default::default()).unwrap().0;
     let group = svg.split(&format!(r#"<g id="element-{id}""#)).nth(1).unwrap();
     assert!(group.split("</g>").next().unwrap().contains(r#"<g transform="rotate(90 "#), "{id}");
+}
+
+#[test]
+fn a_turned_legends_title_is_checked_against_the_page_as_it_is_turned() {
+    let (mut s, id) = added("legend", json!({"title": "A long legend title", "textSize": 20, "x": 20, "y": 2, "w": 70, "h": 12}));
+    assert!(!ink_off_page(&s, id));
+    // Turned a quarter about its middle, the title's start runs up past the page's top.
+    update(&mut s, id, json!({"rotation": 90})).unwrap();
+    assert!(ink_off_page(&s, id));
 }

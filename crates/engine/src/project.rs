@@ -486,6 +486,11 @@ pub struct Project {
     /// ([`halos_unread_notice`]), consumed likewise.
     #[serde(skip)]
     pub(crate) halos_unread: Vec<(String, usize)>,
+    /// The turns dropped as the project's layouts were read, by layout ([`turns_dropped_notice`]),
+    /// consumed likewise.
+    #[serde(skip)]
+    #[cfg_attr(feature = "schema", schemars(skip))]
+    pub(crate) turns_dropped: Vec<(String, usize)>,
     /// The format read from disk; serialization always declares the current writer's format.
     #[serde(default = "format", serialize_with = "write_format")]
     pub format: u32,
@@ -1391,6 +1396,7 @@ impl Project {
             read_notices: Vec::new(),
             styles_unread: 0,
             halos_unread: Vec::new(),
+            turns_dropped: Vec::new(),
             format: FORMAT,
             name: name.into(),
             origin_id: String::new(),
@@ -1661,6 +1667,9 @@ impl Project {
             self.styles_unread = self.styles_unread.saturating_add(r.styles_unread);
             if r.halos_unread > 0 {
                 self.halos_unread.push((l.name.clone(), r.halos_unread));
+            }
+            if r.turns_dropped > 0 {
+                self.turns_dropped.push((l.name.clone(), r.turns_dropped));
             }
             if !r.is_empty() {
                 repairs.push((l.name.clone(), r));
@@ -2908,6 +2917,20 @@ pub(crate) fn halos_unread_notice(layouts: &[(String, usize)]) -> Option<NoticeT
     })
 }
 
+/// What a read says of the turns its layouts' elements gave and their kinds don't keep, by layout.
+pub(crate) fn turns_dropped_notice(layouts: &[(String, usize)]) -> Option<NoticeText> {
+    let mut turns = Tally::default();
+    for (name, n) in layouts {
+        turns.add(*n, name);
+    }
+    (turns.count > 0).then(|| {
+        NoticeText::format(
+            "{n} layout element(s) had a turn their kind doesn't keep, dropped (in {places})",
+            [("n", turns.count.to_string().into()), ("places", turns.places())],
+        )
+    })
+}
+
 /// One notice per kind of change [`Project::repair`] made to the layouts of a project read from
 /// its file: layouts beyond the limit, elements brought into range or removed, page settings.
 pub(crate) fn layout_notices(
@@ -2926,7 +2949,7 @@ pub(crate) fn layout_notices(
     let adjusted = total(|r| r.elements_adjusted);
     if adjusted > 0 {
         notices.push(format!(
-            "{name}: {adjusted} layout element(s) with a value out of range, a repeated id, an over-long name, a missing map frame reference, a repeated extent indicator, a background on a map frame, a turn on an element that takes none or columns beside a legend's one row repaired {when} (in {})",
+            "{name}: {adjusted} layout element(s) with a value out of range, a repeated id, an over-long name, a missing map frame reference, a repeated extent indicator, a background on a map frame or columns beside a legend's one row repaired {when} (in {})",
             layout_names(repairs, |r| r.elements_adjusted)
         ));
     }
@@ -3005,6 +3028,7 @@ impl Durable for Project {
             read_notices: _,
             styles_unread: _,
             halos_unread: _,
+            turns_dropped: _,
             format: _,
             name: _,
             origin_id: _,

@@ -593,6 +593,7 @@ impl Layout {
         let mut mgrs_off = 0usize;
         let mut styles_unread = 0usize;
         let mut halos_unread = 0usize;
+        let mut turns_dropped = 0usize;
         for e in &mut self.elements {
             // A picture's image (often large) is never changed here, so it isn't copied.
             let mut before = Element {
@@ -605,7 +606,11 @@ impl Layout {
             };
             // A text keeps its turn in its kind, and a map frame and a line don't turn.
             e.rotation = match e.kind {
-                ElementKind::Text { .. } | ElementKind::MapFrame { .. } | ElementKind::Line { .. } => 0.0,
+                ElementKind::Text { .. } | ElementKind::MapFrame { .. } | ElementKind::Line { .. } => {
+                    // Counted by `turns_dropped` and said as a loss: not an adjusted element too.
+                    turns_dropped += usize::from(std::mem::take(&mut before.rotation) != 0.0);
+                    0.0
+                }
                 _ => rotation(e.rotation),
             };
             // A bearing past half a turn names the same direction once normalized, and a pitch
@@ -944,6 +949,7 @@ impl Layout {
             mgrs_off,
             styles_unread,
             halos_unread,
+            turns_dropped,
         }
     }
 }
@@ -969,6 +975,8 @@ pub struct LayoutRepairs {
     /// Elements whose halo couldn't be read in full: what couldn't be read was left at its default,
     /// and a width past its range brought into it.
     pub halos_unread: usize,
+    /// Texts, lines and map frames that gave the element a turn their kind doesn't keep, dropped.
+    pub turns_dropped: usize,
     /// Map frames whose grid had MGRS labels on a graticule or over a system other than a WGS 84
     /// UTM zone, turned off.
     pub mgrs_off: usize,
