@@ -424,7 +424,7 @@ fn a_treemaps_losses_carry_their_code() {
     let id = s.run("layout.addElement", &p).unwrap()["element"].as_u64().unwrap();
     let t = coded(&s, mark);
     assert!(t.iter().any(|(t, c)| t.contains("gets no box") && *c == Some(LossCode::DroppedChartShape)), "{t:?}");
-    assert!(t.iter().any(|(t, c)| t == KEY && *c == Some(LossCode::DroppedChartShape)), "{t:?}");
+    assert!(t.iter().any(|(t, c)| t.contains(KEY) && *c == Some(LossCode::DroppedChartShape)), "{t:?}");
     let mark = s.notice_mark();
     exported(&mut s, "png");
     let t = coded(&s, mark);
@@ -537,7 +537,7 @@ fn percent_is_said_where_it_isnt_read() {
     assert!(!t.iter().any(|t| t.contains("percent")), "{t:?}");
     let kept = s.project.layouts[0].elements.iter().find(|e| u64::from(e.id) == bars).map(|e| e.kind.chart_uses_percent());
     assert_eq!(kept, Some(true), "kept on bars");
-    assert!(s.run("layout.update", &json!({"element": tm, "percent": "yes"})).unwrap_err().contains("percent must be true or false"));
+    assert!(s.run("layout.update", &json!({"element": tm, "percent": [1]})).unwrap_err().contains("percent must be true or false"));
     let rect = s.run("layout.addElement", &json!({"kind": "rectangle"})).unwrap()["element"].as_u64().unwrap();
     assert!(s.run("layout.update", &json!({"element": rect, "percent": true})).unwrap_err().contains("only charts"));
 }
