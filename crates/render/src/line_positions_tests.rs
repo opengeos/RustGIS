@@ -17,6 +17,7 @@ fn curved(line: &[(f32, f32)]) -> Candidate {
         marks_point: false,
         key: (1, 0, 0, 0),
         alternatives: Vec::new(),
+        stacked: None,
         line: Some(LinePlaces::default()),
         curves: Some(label_places::Curves::new(
             Arc::new(label_places::CurveSpec {
