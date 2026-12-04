@@ -1970,7 +1970,7 @@ mod tests {
         assert_eq!(
             ignores(&s, mark),
             [
-                "layout.update grid ignores 'stpe' (it reads type, crs, step, short, mgrs, color, width, labels, labelSize, style, tickLength, format, hemisphere, edges, labelOrientation)"
+                "layout.update grid ignores 'stpe' (it reads type, crs, step, short, mgrs, color, width, labels, labelSize, style, tickLength, format, hemisphere, edges, labelOrientation, halo, haloColor, haloWidth)"
             ]
         );
 

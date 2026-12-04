@@ -81,17 +81,24 @@ fn a_grids_wide_halo_covers_no_label() {
 fn a_vertical_labels_halo_is_not_cut() {
     let edges = GridEdges { top: false, bottom: false, left: true, right: false };
     let side = |h| Grid { edges, label_orientation: Orientation::Vertical, tick_length: 5.0, ..clear_lines(h) };
+    let (plain, boxes) = drawn(&side(halo(false, None, 1.0)));
+    let (haloed, _) = drawn(&side(halo(true, Some(MAGENTA), 6.0)));
+    // The bounds of the pixels `of` picks round the lowest label, whose box is in points.
+    let [x0, y0, x1, y1] = boxes.iter().map(|(_, b)| *b).max_by(|a, b| a[1].total_cmp(&b[1])).unwrap();
     let bounds = |pm: &Pixmap, of: &dyn Fn(&tiny_skia::PremultipliedColorU8) -> bool| {
-        let at = pm.pixels().iter().enumerate().filter(|(_, p)| of(p)).map(|(i, _)| (i as u32 % pm.width(), i as u32 / pm.width()));
-        // One label's: the lowest one's.
-        let all: Vec<(u32, u32)> = at.collect();
-        let low = all.iter().map(|p| p.1).max().unwrap();
-        let one: Vec<(u32, u32)> = all.into_iter().filter(|p| p.1 + 60 > low).collect();
-        let (xs, ys): (Vec<u32>, Vec<u32>) = one.into_iter().unzip();
+        let (xs, ys): (Vec<u32>, Vec<u32>) = pm
+            .pixels()
+            .iter()
+            .enumerate()
+            .filter(|(_, p)| of(p))
+            .map(|(i, _)| (i as u32 % pm.width(), i as u32 / pm.width()))
+            .filter(|&(x, y)| {
+                let (x, y) = (x as f32 / 2.0, y as f32 / 2.0);
+                (x0 - 15.0..x1 + 15.0).contains(&x) && (y0 - 15.0..y1 + 15.0).contains(&y)
+            })
+            .unzip();
         [*xs.iter().min().unwrap(), *ys.iter().min().unwrap(), *xs.iter().max().unwrap(), *ys.iter().max().unwrap()]
     };
-    let (plain, _) = drawn(&side(halo(false, None, 1.0)));
-    let (haloed, _) = drawn(&side(halo(true, Some(MAGENTA), 6.0)));
     let (ink, around) = (bounds(&plain, &is_ink), bounds(&haloed, &is_magenta));
     // 6 points at two pixels a point and 1.33 pixels a point: about 16 pixels all round.
     let reach = [ink[0] - around[0], around[2] - ink[2], around[3] - ink[3]];

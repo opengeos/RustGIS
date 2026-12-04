@@ -588,7 +588,7 @@ pub(super) fn rotated_text(pm: &mut Canvas, s: &str, cx: f32, cy: f32, px: f32, 
     let th = (px * 1.6).ceil().max(1.0);
     // Room round the text for a halo of the grid's own, which reaches past it.
     let pad = match pass {
-        LabelPass::Halo((_, width), ppp) => (text::halo_reach(width as f32) * 1.33 * ppp).min(text::MAX_HALO_PX).ceil() + 1.0,
+        LabelPass::Halo((_, width), ppp) => text::halo_reach_px(width as f32, ppp).ceil() + 1.0,
         LabelPass::Usual | LabelPass::Letters => 0.0,
     };
     let (x, y) = ((cx - th / 2.0).round() - pad, (cy + tw / 2.0).round() + pad);
