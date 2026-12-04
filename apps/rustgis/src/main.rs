@@ -977,7 +977,9 @@ mod tests {
                 .env(CASE, case)
                 .output()
                 .unwrap();
-            assert!(result.status.success(), "{case}: {}", String::from_utf8_lossy(&result.stdout));
+            let out = String::from_utf8_lossy(&result.stdout);
+            // A name that stops matching would run nothing and still exit cleanly.
+            assert!(result.status.success() && out.contains("1 passed"), "{case}: {out}");
         }
     }
 

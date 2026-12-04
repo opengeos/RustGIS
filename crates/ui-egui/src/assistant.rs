@@ -2200,3 +2200,15 @@ mod point_read_tests {
         assert!(delay >= std::time::Duration::from_millis(50) && delay <= std::time::Duration::from_millis(100), "{delay:?}");
     }
 }
+
+#[cfg(test)]
+mod access_key_tests {
+    /// Recovery from malformed preferences starts these at Ask, so it must know every one.
+    #[test]
+    fn recovered_preferences_name_every_access_level() {
+        let keys = rustgis_engine::prefs::ACCESS_KEYS;
+        for key in [super::ACCESS_PREF, crate::connectui::ACCESS_PREF, super::AGENT_WINDOWS_ACCESS] {
+            assert!(keys.contains(&key), "{key}");
+        }
+    }
+}

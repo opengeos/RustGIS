@@ -20,7 +20,7 @@ use crate::{RustGisApp, Slot};
 
 /// The preference that remembers the choice.
 pub const PREF: &str = "agents_control";
-const ACCESS_PREF: &str = "connected_agent_access";
+pub(crate) const ACCESS_PREF: &str = "connected_agent_access";
 
 /// The preference that remembers that the offer to connect an agent was answered.
 const OFFER_PREF: &str = "agents_offer";
