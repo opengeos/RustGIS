@@ -196,8 +196,8 @@ pub struct PagePending {
 }
 
 /// [`render`], and whether a frame or legend was drawn while content was still on its way.
-/// It never waits for legend pictures or cast shadows still being worked out: its caller redraws
-/// once the missing content lands, on desktop as well as in the browser.
+/// It never waits for legend pictures or cast shadows still being worked out, but natively its
+/// frames wait for their tiles ([`render_preview`] doesn't).
 /// It refuses no cancelled drawing: a table or chart stops reading at a Cancel, so it is not for
 /// a run that installs one.
 pub fn render_pending(layout: &Layout, maps: &mut [Map], dpi: f64, info: &PageInfo) -> Result<(Pixmap, PagePending), String> {

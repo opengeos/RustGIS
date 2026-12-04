@@ -108,7 +108,7 @@ fn landings() -> (u64, u64) {
 }
 
 /// A page drawn while something it shows was still on its way: a map frame's tiles or streamed
-/// reads (in the browser), cast shadows, or a legend's pictures (on every platform).
+/// reads, cast shadows, or a legend's pictures.
 #[derive(Clone, Copy)]
 struct PageWait {
     /// [`landings`] when it was drawn: anything landing since changes it.
