@@ -3551,8 +3551,9 @@ pub fn unread_pages(url: &str, bytes: &[u8]) -> Option<String> {
 }
 
 /// What to say beside a service's features as its reader left them, when they are only part of
-/// what it holds. A JSON answer's totals aren't judged here: joined pages keep the first page's,
-/// and their reader says a shortfall itself.
+/// what it holds. A JSON answer short only by its total isn't judged here: joined pages keep the
+/// first page's `totalFeatures`, and the paged and WFS 1.x readers say their own shortfall, so
+/// it would be said twice or wrongly. A single answer short only by its total goes unsaid.
 pub fn answer_cut(url: &str, bytes: &[u8]) -> Option<String> {
     cut_note(url, bytes, false).map(|(note, _)| note)
 }
@@ -3641,19 +3642,37 @@ fn cut_note(url: &str, bytes: &[u8], totals: bool) -> Option<(String, bool)> {
 
 /// A note when a GML feature collection says it is only part of what the service holds, by its
 /// root's attributes: WFS 2.0's `numberMatched` above `numberReturned` or a `next` address, or
-/// WFS 1.1's `numberOfFeatures` reaching the `MAXFEATURES` asked for. Only the answer's head is
-/// read, up to the root's start tag.
+/// WFS 1.1's `numberOfFeatures` reaching the `MAXFEATURES` asked for. Reading stops at the root's
+/// start tag: the answer's head is read, then twice as much while the tag isn't whole in it.
 fn gml_cut(url: &str, bytes: &[u8]) -> Option<String> {
+    let mut end = EDGE;
+    loop {
+        let head = String::from_utf8_lossy(bytes.get(..end).unwrap_or(bytes));
+        if let Some(root) = root_tag(&head) {
+            return root_cut(url, &root);
+        }
+        if end >= bytes.len() {
+            return None;
+        }
+        end = end.saturating_mul(2);
+    }
+}
+
+/// The first element's start tag in `text`, when it is whole there.
+fn root_tag(text: &str) -> Option<quick_xml::events::BytesStart<'_>> {
     use quick_xml::events::Event;
-    let head = String::from_utf8_lossy(bytes.get(..EDGE).unwrap_or(bytes));
-    let mut reader = quick_xml::Reader::from_str(&head);
-    let root = loop {
+    let mut reader = quick_xml::Reader::from_str(text);
+    loop {
         match reader.read_event() {
-            Ok(Event::Start(e) | Event::Empty(e)) => break e,
+            Ok(Event::Start(e) | Event::Empty(e)) => return Some(e),
             Ok(Event::Eof) | Err(_) => return None,
             Ok(_) => {}
         }
-    };
+    }
+}
+
+/// [`gml_cut`] of a root element's start tag.
+fn root_cut(url: &str, root: &quick_xml::events::BytesStart) -> Option<String> {
     if root.local_name().into_inner() != "FeatureCollection" {
         return None;
     }
@@ -7397,6 +7416,10 @@ mod tests {
                 }
             }
         }
+        // A root past the answer's first 64 KiB is read all the same.
+        let late = format!("<?xml version=\"1.0\"?><!--{}-->{}", "x".repeat(200 * 1024), root(r#"numberMatched="25" numberReturned="2""#));
+        assert!(unread_pages(wfs, late.as_bytes()).is_some_and(|n| n.contains("2 of its 25 features")));
+        assert!(answer_cut(wfs, late.as_bytes()).is_some());
         // Another root, broken XML and an address that asks no service say nothing.
         for answer in [r#"<other numberMatched="25" numberReturned="2"/>"#, "<wfs:FeatureCollection numberMatched=", "<", "<!--"] {
             assert_eq!(unread_pages(wfs, answer.as_bytes()), None, "{answer}");

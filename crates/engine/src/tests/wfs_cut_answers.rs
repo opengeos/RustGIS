@@ -64,3 +64,43 @@ fn a_cut_wfs_answer_says_so_with_its_code_on_every_path() {
         assert_eq!(cuts(command, "a.gml", &whole, params.clone()), [], "{command} {params}");
     }
 }
+
+/// A service group that reads several cut answers says the kind once, with how many layers and
+/// what each holds; one cut layer, or a single collection added, is said by its name.
+#[test]
+fn a_service_group_says_its_cut_layers_in_one_notice() {
+    use super::ogc_server::{ITEMS, LINE_ITEMS, fixture_features, fixture_lines};
+    let cut = |body: &str| body.replacen('{', r#"{"numberMatched":25,"#, 1);
+    let said = |s: &Session, mark: u64| -> Vec<(String, Option<LossCode>)> {
+        s.notices_since(mark).iter().filter(|n| n.text.contains("aren't read")).map(|n| (n.text.clone(), n.loss())).collect()
+    };
+    let server = Server::group_fixture();
+    server.set(ITEMS, &cut(fixture_features()));
+    server.set(LINE_ITEMS, &cut(fixture_lines()));
+    let mut s = Session::new(Project::default());
+    let mark = s.notice_mark();
+    let group = s.run("service.import", &json!({"url": server.root()})).unwrap()["group"].clone();
+    let notices = said(&s, mark);
+    assert_eq!(notices.len(), 1, "{notices:?}");
+    let (text, code) = &notices[0];
+    assert_eq!(*code, Some(LossCode::DroppedOverLimit));
+    assert!(text.starts_with("2 service layers are only partly read: "), "{text}");
+    for l in &s.map().layers {
+        assert!(text.contains(&format!("{}: the server sent", l.name)), "{text}");
+    }
+    // A refresh says it the same way, and one cut layer by its name.
+    server.set(LINE_ITEMS, fixture_lines());
+    let mark = s.notice_mark();
+    s.run("service.refresh", &json!({"group": group})).unwrap();
+    let notices = said(&s, mark);
+    assert_eq!(notices.len(), 1, "{notices:?}");
+    assert!(notices[0].0.contains(": the server sent ") && !notices[0].0.contains("service layers"), "{notices:?}");
+    // A single collection added from the service.
+    let mut s = Session::new(Project::default());
+    let mark = s.notice_mark();
+    s.run("service.add", &json!({"url": server.root(), "layer": "places"})).unwrap();
+    let notices = said(&s, mark);
+    assert_eq!(notices.len(), 1, "{notices:?}");
+    assert!(notices[0].0.starts_with("Places: the server sent "), "{notices:?}");
+    assert_eq!(notices[0].1, Some(LossCode::DroppedOverLimit));
+}
