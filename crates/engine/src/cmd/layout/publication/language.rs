@@ -100,7 +100,7 @@ pub(in crate::cmd::layout) fn language_codes() -> String {
     let codes: Vec<&str> = PUBLICATION_LANGUAGES.iter().map(|l| l.code).collect();
     match codes.split_last() {
         Some((last, rest)) if !rest.is_empty() => format!("{} or {last}", rest.join(", ")),
-        _ => codes.join(""),
+        _ => codes.join(", "),
     }
 }
 

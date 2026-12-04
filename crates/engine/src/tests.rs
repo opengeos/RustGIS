@@ -261,6 +261,7 @@ mod layout_scale_font;
 mod layout_publication_sheet_options;
 #[path = "tests/layout_scale_division.rs"]
 mod layout_scale_division;
+
 /// A scale bar's halo (#3633).
 #[path = "tests/layout_scale_halo.rs"]
 mod layout_scale_halo;
