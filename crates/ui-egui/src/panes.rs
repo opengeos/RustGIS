@@ -5014,14 +5014,25 @@ fn symbology(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
                 .map_or_else(|| max_classes_shown(classes.len()), |(n, _)| n);
             let keep = (most > MAX_UNIQUE).then_some(most);
             let cur = if expression.is_some() { tl!("(expression)") } else { field.as_str() };
-            field_combo_with(app, ui, "Field", cur, &all, "unique", keep);
+            // The number classed with, kept with the classes it made: by the choice itself, or by
+            // a new field or expression classed with it.
+            let mut classed_with = None;
+            if field_combo_with(app, ui, "Field", cur, &all, "unique", keep) {
+                classed_with = keep;
+            }
             // Or by an expression's values: blank goes back to the field.
             let id = egui::Id::unique(("unique_expression", crate::labelpane::layer_key(app, &l)));
             if let Some(text) = expression_box(ui, id, tl!("Expression"), expression.as_deref(), &l.dataset, t) {
                 let e = if text.is_empty() { Value::Null } else { json!(text) };
-                let _ = app.run("layer.symbology", json!({"type": "unique", "expression": e, "ramp": ramp.name(), "maxClasses": keep}));
+                let p = json!({"type": "unique", "expression": e, "ramp": ramp.name(), "maxClasses": keep});
+                if app.run("layer.symbology", p).is_ok() {
+                    classed_with = keep;
+                }
             }
             if let Some(n) = max_classes_choice(app, ui, most, field, expression.as_deref(), ramp) {
+                classed_with = Some(n);
+            }
+            if let Some(n) = classed_with {
                 let made = match app.session.map().layer(l.id).map(|now| &now.renderer) {
                     Some(Renderer::Unique { classes, .. }) => classes.len(),
                     _ => 0,
@@ -5508,8 +5519,17 @@ fn field_combo(app: &mut RustGisApp, ui: &mut Ui, label: &str, cur: &str, fields
 }
 
 /// [`field_combo`], classing by a new field into as many Unique Values classes as `max_classes`
-/// (none: the command's default).
-fn field_combo_with(app: &mut RustGisApp, ui: &mut Ui, label: &str, cur: &str, fields: &[String], kind: &str, max_classes: Option<usize>) {
+/// (none: the command's default). Whether a new field was applied.
+fn field_combo_with(
+    app: &mut RustGisApp,
+    ui: &mut Ui,
+    label: &str,
+    cur: &str,
+    fields: &[String],
+    kind: &str,
+    max_classes: Option<usize>,
+) -> bool {
+    let mut applied = false;
     ui.horizontal(|ui| {
         let input_label = ui.label(tl!(label));
         egui::ComboBox::from_id_salt(("sym_field", kind))
@@ -5522,13 +5542,14 @@ fn field_combo_with(app: &mut RustGisApp, ui: &mut Ui, label: &str, cur: &str, f
                         if let (Some(n), Some(o)) = (max_classes, p.as_object_mut()) {
                             o.insert("maxClasses".into(), json!(n));
                         }
-                        let _ = app.run("layer.symbology", p);
+                        applied = app.run("layer.symbology", p).is_ok();
                     }
                 }
             })
             .response
             .labelled_by(input_label.id);
     });
+    applied
 }
 
 /// The most rows of a class list drawn whether they're in sight or not: the list's limit before
@@ -10473,7 +10494,7 @@ pub(crate) mod tests {
         // 300 values in two fields, each on its own point.
         let features: Vec<Value> = (0..300)
             .map(|i| {
-                json!({"type": "Feature", "properties": {"n": i, "code": format!("c{i:03}")},
+                json!({"type": "Feature", "properties": {"n": i, "code": format!("c{i:03}"), "few": i % 50},
                     "geometry": {"type": "Point", "coordinates": [f64::from(i) * 0.01, 0.0]}})
             })
             .collect();
@@ -10533,12 +10554,19 @@ pub(crate) mod tests {
         // Redone, the layer has the classes the 1000 made again.
         assert_eq!(classes(h.state()), ("n".to_string(), 300));
         assert_eq!(choice(&h).as_deref(), Some("1000"));
-        // Another field keeps as many as chosen.
+        // Another field keeps as many as chosen, one with fewer values too, and the next after it.
         h.query_all_by_role(Role::ComboBox).find(|n| n.value().as_deref() == Some("n")).unwrap().click();
+        h.run_steps(3);
+        h.get_by_label("few").click();
+        h.run_steps(3);
+        assert_eq!(classes(h.state()), ("few".to_string(), 50));
+        assert_eq!(choice(&h).as_deref(), Some("1000"));
+        h.query_all_by_role(Role::ComboBox).find(|n| n.value().as_deref() == Some("few")).unwrap().click();
         h.run_steps(3);
         h.get_by_label("code").click();
         h.run_steps(3);
         assert_eq!(classes(h.state()), ("code".to_string(), 300));
+        assert_eq!(choice(&h).as_deref(), Some("1000"));
         // Back to the default: the first 64, and the rest said.
         let mark = h.state().session.notice_mark();
         h.get_by_role_and_label(Role::ComboBox, "Classes").click();
