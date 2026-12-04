@@ -721,7 +721,7 @@ type Step = (
     Option<ProjectFiles>,
     (policy::Trust, policy::Trust, policy::Trust),
     construction::Cache,
-    undo_memory::Allocations,
+    undo_memory::SnapshotMemory,
 );
 
 /// What a project holds in the session beside itself: what [`Session::clear_history`] forgets
@@ -2303,7 +2303,7 @@ impl Session {
         }
         for step in self.undo.iter_mut().chain(self.redo.iter_mut()) {
             step.0.discard_import_reservation(token);
-            step.8 = undo_memory::allocations(&step.0);
+            step.8.rows = undo_memory::allocations(&step.0);
         }
     }
 
@@ -2678,7 +2678,7 @@ impl Session {
                 let key = merge;
                 let files = files.filter(|files| *files != self.project_files());
                 if key.is_none() || key != self.merged || self.undo.is_empty() {
-                    let allocations = undo_memory::allocations(&snap);
+                    let allocations = undo_memory::SnapshotMemory::of(&snap);
                     self.undo.push((
                         snap,
                         open_layout,
@@ -4072,7 +4072,7 @@ impl Session {
         self.keep_headers_said(&cur);
         self.keep_read_notes(&cur);
         self.keep_synced(&cur);
-        let allocations = undo_memory::allocations(&cur);
+        let allocations = undo_memory::SnapshotMemory::of(&cur);
         self.redo.push((
             cur,
             was,
@@ -4114,7 +4114,7 @@ impl Session {
         self.keep_headers_said(&cur);
         self.keep_read_notes(&cur);
         self.keep_synced(&cur);
-        let allocations = undo_memory::allocations(&cur);
+        let allocations = undo_memory::SnapshotMemory::of(&cur);
         self.undo.push((
             cur,
             was,

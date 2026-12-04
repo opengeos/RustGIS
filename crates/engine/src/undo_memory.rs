@@ -20,7 +20,7 @@ const STEP_BYTES: usize = size_of::<Step>();
 const MAX_HISTORY_STEPS: usize = 200;
 
 fn step_bytes(step: &Step) -> usize {
-    STEP_BYTES.saturating_add(key_buffer_bytes(&step.8))
+    STEP_BYTES.saturating_add(key_buffer_bytes(&step.8.rows)).saturating_add(step.8.owned_bytes)
 }
 
 fn key_buffer_bytes(keys: &Allocations) -> usize {
@@ -29,6 +29,89 @@ fn key_buffer_bytes(keys: &Allocations) -> usize {
 
 /// The allocation identities in a snapshot. The project keeps the corresponding rows alive.
 pub(crate) type Allocations = Vec<Key>;
+
+/// Row identities and the cost of large owned buffers in a snapshot. Cache the latter so
+/// trimming and publishing do not revisit the contents of saved commands and models.
+pub(crate) struct SnapshotMemory {
+    pub(crate) rows: Allocations,
+    owned_bytes: usize,
+}
+
+impl SnapshotMemory {
+    pub(crate) fn of(project: &Project) -> Self {
+        Self { rows: allocations(project), owned_bytes: owned_buffer_bytes(project) }
+    }
+}
+
+/// Charge separately allocated payloads copied with the project. Marker images are interned,
+/// raster bytes and Jupyter attachments are shared, and layouts store font family names.
+fn owned_buffer_bytes(project: &Project) -> usize {
+    use rustgis_map::{layout::ElementKind, presentation::PageKind};
+
+    let mut bytes = 0usize;
+    let mut add = |cost| bytes = bytes.saturating_add(cost);
+    for image in project
+        .thumbnail
+        .iter()
+        .chain(project.maps.iter().chain(project.offline_areas.iter().map(|area| &area.data)).filter_map(|map| map.thumbnail.as_ref()))
+    {
+        add(block(image.capacity()));
+    }
+    for element in project.layouts.iter().flat_map(|layout| &layout.elements) {
+        if let ElementKind::Picture { image: text, .. } | ElementKind::Text { text, .. } = &element.kind {
+            add(block(text.capacity()));
+        }
+    }
+    for page in project.presentations.iter().flat_map(|presentation| &presentation.pages) {
+        add(block(page.notes.capacity()));
+        match &page.kind {
+            PageKind::Image { image, .. } | PageKind::Blank { text: image, .. } => add(block(image.capacity())),
+            PageKind::Video { poster: Some(image), .. } => add(block(image.capacity())),
+            _ => {}
+        }
+    }
+    for cell in project.notebooks.iter().flat_map(|notebook| &notebook.cells) {
+        add(block(cell.source.capacity()));
+        add(cell.output.as_ref().map_or(0, |text| block(text.capacity())));
+    }
+    for model in &project.dl_models {
+        let model = &model.model;
+        add(block(model.bands.capacity().saturating_mul(size_of::<usize>())));
+        let weights = [&model.mean, &model.std].into_iter().chain(model.layers.iter().flat_map(|layer| [&layer.w, &layer.b]));
+        for buffer in weights {
+            add(block(buffer.capacity().saturating_mul(size_of::<f32>())));
+        }
+    }
+    let model_params = project.models.iter().flat_map(|model| {
+        model.steps.iter().map(|step| &step.params).chain(model.graph.iter().flat_map(|graph| graph.nodes.iter().map(|node| &node.params)))
+    });
+    let task_params = project.tasks.iter().flat_map(|task| task.steps.iter().map(|step| &step.params));
+    let gp_params =
+        project.gp_history.iter().flat_map(|record| std::iter::once(&record.params).chain(record.command.iter().map(|(_, params)| params)));
+    for params in model_params.chain(task_params).chain(gp_params) {
+        add(json_heap_bytes(params, 128));
+    }
+    bytes
+}
+
+/// Estimates owned JSON allocations without serializing them. A too-deep value is too large
+/// for the history budget, so estimating it never requires unbounded recursion.
+fn json_heap_bytes(value: &serde_json::Value, depth: u8) -> usize {
+    use serde_json::Value;
+    let Some(depth) = depth.checked_sub(1) else { return usize::MAX };
+    match value {
+        Value::String(text) => block(text.capacity()),
+        Value::Array(values) => values.iter().fold(block(values.capacity().saturating_mul(size_of::<Value>())), |total, value| {
+            total.saturating_add(json_heap_bytes(value, depth))
+        }),
+        Value::Object(values) => {
+            values.iter().fold(block(values.len().saturating_mul(size_of::<(String, Value)>())), |total, (key, value)| {
+                total.saturating_add(block(key.capacity())).saturating_add(json_heap_bytes(value, depth))
+            })
+        }
+        _ => 0,
+    }
+}
 
 /// Weak registrations let the budget count a queued reader without keeping its rows alive.
 #[derive(Clone, Default)]
@@ -64,6 +147,8 @@ pub(crate) struct Budget {
     // Dropping steps is said once a project: past the budget every further edit drops one, and
     // a message each time would only repeat the first. Another project says it again.
     said: bool,
+    // Reaching the step ceiling is a separate reason to say history was dropped.
+    ceiling_said: bool,
     /// The computer's memory the check before an edit plans with ([`rustgis_data::memory::physical`];
     /// tests pass fixed amounts). `None`: not known, as in the browser, and nothing is checked.
     pub(crate) memory: Option<u64>,
@@ -88,6 +173,7 @@ impl Default for Budget {
             limit: rustgis_data::memory::undo_history(),
             deferred: false,
             said: false,
+            ceiling_said: false,
             memory: rustgis_data::memory::physical(),
             room_said: false,
             in_flight: Arc::default(),
@@ -106,6 +192,7 @@ impl Budget {
         // Clearing history must not discard the cached measurement of reader-only old rows.
         self.estimates.retain(|id, (key, _)| retained.contains(id) && key.strong_count() > 0);
         self.said = false;
+        self.ceiling_said = false;
         self.room_said = false;
     }
 
@@ -121,7 +208,7 @@ impl Budget {
         let mut used = 0u64;
         let undo_protected = usize::from(!undo.is_empty());
         let mut account = |step: &Step| {
-            let rows = self.private_bytes(&step.8, &mut seen) as u64;
+            let rows = self.private_bytes(&step.8.rows, &mut seen) as u64;
             used = used
                 .saturating_add(step_bytes(step) as u64)
                 .saturating_add(rows)
@@ -147,11 +234,21 @@ impl Budget {
         undo.drain(..undo_drop);
         redo.drain(..redo_drop);
         self.estimates.retain(|id, (key, _)| seen.contains(id) && key.strong_count() > 0);
-        if undo_drop + redo_drop == 0 || used <= self.limit as u64 || std::mem::replace(&mut self.said, true) {
+        if undo_drop + redo_drop == 0 {
             return None;
         }
-        let template = "Undo history is limited by memory: older steps are dropped as you edit, keeping Undo and Redo to about {limit}. The newest step is always kept.";
-        Some(NoticeText::format(template, [("limit", size_said(self.limit as u64).into())]))
+        if used > self.limit as u64 {
+            let template = "Undo history is limited by memory: older steps are dropped as you edit, keeping Undo and Redo to about {limit}. The newest step is always kept.";
+            (!std::mem::replace(&mut self.said, true))
+                .then(|| NoticeText::format(template, [("limit", size_said(self.limit as u64).into())]))
+        } else {
+            (!std::mem::replace(&mut self.ceiling_said, true)).then(|| {
+                NoticeText::format(
+                    "Undo and Redo keep up to {limit} steps. Older steps were dropped.",
+                    [("limit", MAX_HISTORY_STEPS.to_string().into())],
+                )
+            })
+        }
     }
 
     /// What the session holds (#2431 fix 3): history records and their allocation keys, plus
@@ -161,7 +258,7 @@ impl Budget {
         let mut seen = HashSet::new();
         let mut bytes = self.private_bytes(&allocations(live), &mut seen);
         for step in undo.iter().chain(redo) {
-            bytes = bytes.saturating_add(step_bytes(step)).saturating_add(self.private_bytes(&step.8, &mut seen));
+            bytes = bytes.saturating_add(step_bytes(step)).saturating_add(self.private_bytes(&step.8.rows, &mut seen));
         }
         bytes = bytes.saturating_add(self.private_bytes(&self.readers.allocations(), &mut seen));
         let projects = std::iter::once(live).chain(undo.iter().chain(redo).map(|step| &step.0));
@@ -470,20 +567,63 @@ mod tests {
     fn history_keeps_only_the_latest_two_hundred_small_edits() {
         let mut session = session(1);
         session.undo_memory.limit = 256 << 20;
+        let mark = session.notice_mark();
         for n in 0..200 {
             edit(&mut session, &n.to_string());
         }
         assert_eq!(session.undo_depth(), 200);
-        let mark = session.notice_mark();
+        assert!(session.notices_since(mark).is_empty());
         edit(&mut session, "200");
         assert_eq!(session.undo_depth(), 200);
+        let notices = session.notices_since(mark);
+        assert_eq!(notices.len(), 1, "{notices:?}");
+        assert_eq!(notices[0].text, "Undo and Redo keep up to 200 steps. Older steps were dropped.");
+        assert_eq!(notices[0].loss(), None);
+        let mark = session.notice_mark();
+        edit(&mut session, "201");
         assert!(session.notices_since(mark).is_empty());
         for _ in 0..200 {
             session.run("edit.undo", &json!({})).unwrap();
         }
-        assert_eq!(value(&session), &Value::Text("0".into()));
+        assert_eq!(value(&session), &Value::Text("1".into()));
         assert!(!session.can_undo());
         assert_eq!(session.redo.len(), 200);
+    }
+
+    #[test]
+    fn an_embedded_layout_picture_counts_in_held_and_can_trim_history() {
+        use base64::Engine;
+        use rustgis_map::layout::{ElementKind, Layout};
+
+        let mut png = Vec::new();
+        let mut noise = 1_u32;
+        rustgis_data::png::write_rgba(&mut png, 128, 128, |line| {
+            for pixel in line.as_chunks_mut::<4>().0 {
+                noise = noise.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                *pixel = noise.to_le_bytes();
+            }
+        })
+        .unwrap();
+        let image = base64::engine::general_purpose::STANDARD.encode(png);
+        let picture_bytes = image.len();
+        assert!(picture_bytes > 32 << 10);
+        let mut session = session(1);
+        let mut layout = Layout::new("Picture", 100.0, 100.0);
+        layout.add("Embedded", (0.0, 0.0, 50.0, 50.0), ElementKind::Picture { image, source: None });
+        session.project.layouts.push(layout);
+        session.undo_memory.limit = picture_bytes + picture_bytes / 2;
+
+        let mark = session.notice_mark();
+        session.run("layer.visibility", &json!({"layer": "rows", "visible": false})).unwrap();
+        assert!(session.notices_since(mark).is_empty());
+        let open = session.undo_memory.held(&session.project, &[], &[]);
+        let held = session.undo_memory.held(&session.project, &session.undo, &[]);
+        assert!(held - open >= picture_bytes as u64);
+        session.run("layer.visibility", &json!({"layer": "rows", "visible": true})).unwrap();
+        assert_eq!(session.undo_depth(), 1);
+        let notices = session.notices_since(mark);
+        assert_eq!(notices.len(), 1, "{notices:?}");
+        assert!(notices[0].text.starts_with("Undo history is limited by memory"));
     }
 
     #[test]
