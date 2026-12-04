@@ -3911,7 +3911,7 @@ impl RustGisApp {
         // Names and values made from interface text are data from here on.
         i18n::unmark_params(&mut params);
         #[cfg(target_arch = "wasm32")]
-        if id == "raster.spectral" && rustgis_engine::cmd::imagery::spectral_points_in_place(&self.session, &params) {
+        if id == "raster.spectral" && rustgis_engine::cmd::imagery::spectral_reads_in_place(&self.session, &params) {
             return spectralui::start(self, params, None);
         }
         #[cfg(target_arch = "wasm32")]
@@ -3926,7 +3926,7 @@ impl RustGisApp {
         }
         #[cfg(not(target_arch = "wasm32"))]
         if self.reads_off_frame {
-            if id == "raster.spectral" && rustgis_engine::cmd::imagery::spectral_points_in_place(&self.session, &params) {
+            if id == "raster.spectral" && rustgis_engine::cmd::imagery::spectral_reads_in_place(&self.session, &params) {
                 return spectralui::start(self, params, None);
             }
             if id == "service.layers" {

@@ -1492,6 +1492,128 @@ pub fn zonal_means_in(r: &Raster, from: Crs, bands: &[usize], parts: &[Vec<Vec<C
     })?)
 }
 
+/// Unnormalised zonal totals for reducing independent source windows without rounding
+/// each window's mean before it is combined. Missing bands exclude the whole pixel.
+/// Precision flags count only contributing samples; a flagged missing sample is an error
+/// unless another band genuinely excludes that pixel.
+/// Cell centres stay anchored to the original grid, including at window edges. Fixed row
+/// pieces reduce in the same order on one thread and several, within the shared scratch budget.
+/// Cancel is checked between rows; one polygon containment test must finish first.
+pub fn zonal_sums_in(
+    r: &Raster,
+    from: Crs,
+    bands: &[usize],
+    parts: &[Vec<Vec<Coord>>],
+    grid: &GeoTransform,
+    origin: (u32, u32),
+    rounded: &(impl Fn(usize, usize) -> bool + Sync),
+) -> Result<(Vec<f64>, usize, u64), String> {
+    let rows: Vec<_> = (0..r.height).step_by(32).map(|start| start..start.saturating_add(32).min(r.height)).collect();
+    let vertices = parts.iter().flatten().fold(0usize, |n, ring| n.saturating_add(ring.len())).max(1);
+    let work = (r.width as usize).saturating_mul(r.height as usize).saturating_mul(vertices);
+    let scratch = bands.len().saturating_mul(16).saturating_add(parts.len().saturating_mul(128)).saturating_add(4096);
+    let threads = crate::parallel::threads_for_rows(rows.len(), work, scratch);
+    zonal_sums_on(r, from, bands, parts, Some((grid, origin)), (&rows, threads), rounded)
+}
+
+fn zonal_sums_on(
+    r: &Raster,
+    from: Crs,
+    bands: &[usize],
+    parts: &[Vec<Vec<Coord>>],
+    grid: Option<(&GeoTransform, (u32, u32))>,
+    work: (&[Range<u32>], usize),
+    rounded: &(impl Fn(usize, usize) -> bool + Sync),
+) -> Result<(Vec<f64>, usize, u64), String> {
+    let (rows, threads) = work;
+    let parts: Vec<&[Vec<Coord>]> = parts.iter().map(Vec::as_slice).collect();
+    // Fixed row pieces are reduced in the same order with one thread and several. Only a
+    // tile's small totals are retained; the caller's progress continues to count tiles.
+    let made = crate::control::uncounted(|| {
+        crate::parallel::try_map_each_on(
+            rows,
+            threads,
+            || ZoneIn::new(r, from),
+            |zone, _, rows| {
+                let zone = zone.as_ref().map_err(Clone::clone)?;
+                sums_under_rows(
+                    r,
+                    zone,
+                    bands,
+                    &parts,
+                    (rows.clone(), grid),
+                    |col, row| {
+                        let index = row as usize * r.width as usize + col as usize;
+                        let mut values = Vec::with_capacity(bands.len());
+                        let mut changed = 0u64;
+                        let mut masked = false;
+                        for &band in bands {
+                            let flag = rounded(band, index);
+                            match r.value(band, i64::from(col), i64::from(row)) {
+                                Some(value) => values.push(f64::from(value)),
+                                None if !flag => return Ok(None),
+                                None => masked = true,
+                            }
+                            changed += u64::from(flag);
+                        }
+                        if masked {
+                            return Err(
+                                "the zone has a sample outside f32 range or masked by rounding onto no-data; its mean cannot be read"
+                                    .to_string(),
+                            );
+                        }
+                        Ok(Some((values, changed)))
+                    },
+                    |_| {
+                        crate::control::check().map_err(String::from)?;
+                        rustgis_data::progress::check().map_err(|e| e.to_string())?;
+                        Ok(())
+                    },
+                )
+            },
+        )
+    })?;
+    let mut sums = vec![0.; bands.len()];
+    let mut count = 0usize;
+    let mut rounded = 0u64;
+    for (part, n, changed) in made {
+        for (sum, value) in sums.iter_mut().zip(part) {
+            *sum += value;
+        }
+        count = count.checked_add(n).ok_or("too many zone pixels")?;
+        rounded = rounded.checked_add(changed).ok_or("too many rounded zone values")?;
+    }
+    Ok((sums, count, rounded))
+}
+
+/// The bounded full-resolution window a spectral zone can touch. Uses the same pole,
+/// projection and curved-edge handling as held-raster zonal statistics.
+pub fn zonal_window_on(
+    r: &Raster,
+    from: Crs,
+    parts: &[Vec<Vec<Coord>>],
+    gt: &GeoTransform,
+    size: (u32, u32),
+) -> Result<(Range<u32>, Range<u32>), String> {
+    let zone = ZoneIn::new(r, from)?;
+    let mut cols = size.0..0;
+    let mut rows = size.1..0;
+    for part in parts {
+        let extent = part.iter().flatten().fold(Extent::EMPTY, |mut e, c| {
+            e.expand(*c);
+            e
+        });
+        let (x, y) = zone.window_on(r, gt, size, &extent);
+        if !x.is_empty() && !y.is_empty() {
+            cols.start = cols.start.min(x.start);
+            cols.end = cols.end.max(x.end);
+            rows.start = rows.start.min(y.start);
+            rows.end = rows.end.max(y.end);
+        }
+    }
+    Ok((cols, rows))
+}
+
 /// The system a zone's rings are in, and how a raster's cells and the zone meet there: in
 /// longitude/latitude through the raster's transformer, or in a layer's own system
 /// ([`crate::tools::ToGrid`] both ways). A cell's centre goes into the zone's system as a point
@@ -1586,8 +1708,44 @@ fn means_under(
     zone: &ZoneIn,
     bands: &[usize],
     parts: &[&[Vec<Coord>]],
-    mut each_rows: impl FnMut(usize) -> Result<(), crate::control::Cancelled>,
+    each_rows: impl FnMut(usize) -> Result<(), crate::control::Cancelled>,
 ) -> Result<Option<(Vec<f64>, usize)>, crate::control::Cancelled> {
+    let (sums, n) = sums_under(r, zone, bands, parts, each_rows)?;
+    Ok((n > 0).then(|| (sums.into_iter().map(|s| s / n as f64).collect(), n)))
+}
+
+fn sums_under(
+    r: &Raster,
+    zone: &ZoneIn,
+    bands: &[usize],
+    parts: &[&[Vec<Coord>]],
+    each_rows: impl FnMut(usize) -> Result<(), crate::control::Cancelled>,
+) -> Result<(Vec<f64>, usize), crate::control::Cancelled> {
+    let (sums, count, _) = sums_under_rows(
+        r,
+        zone,
+        bands,
+        parts,
+        (0..r.height, None),
+        |col, row| {
+            let values: Option<Vec<f64>> = bands.iter().map(|b| r.value(*b, i64::from(col), i64::from(row)).map(f64::from)).collect();
+            Ok(values.map(|v| (v, 0)))
+        },
+        each_rows,
+    )?;
+    Ok((sums, count))
+}
+
+fn sums_under_rows<E: From<crate::control::Cancelled>>(
+    r: &Raster,
+    zone: &ZoneIn,
+    bands: &[usize],
+    parts: &[&[Vec<Coord>]],
+    slice: (Range<u32>, Option<(&GeoTransform, (u32, u32))>),
+    mut sample: impl FnMut(u32, u32) -> Result<Option<(Vec<f64>, u64)>, E>,
+    mut each_rows: impl FnMut(usize) -> Result<(), E>,
+) -> Result<(Vec<f64>, usize, u64), E> {
+    let (slice, grid) = slice;
     let boxes: Vec<Extent> = parts
         .iter()
         .map(|rings| {
@@ -1603,14 +1761,18 @@ fn means_under(
     let index = (parts.len() > 1).then(|| crate::tools::ExtentIndex::new(boxes.iter().copied()));
     let mut sums = vec![0.0; bands.len()];
     let mut n = 0usize;
+    let mut rounded = 0u64;
     for (k, e) in boxes.iter().enumerate() {
         let earlier = index.as_ref().filter(|ix| ix.any_candidate(e, |j| j < k && boxes[j].intersects(e)));
         let (cols, rows) = zone.window(r, e);
+        let start = rows.start.max(slice.start);
+        let rows = start..rows.end.min(slice.end).max(start);
         each_rows((r.height - (rows.end - rows.start)) as usize)?;
         for row in rows {
             each_rows(1)?;
             for col in cols.clone() {
-                let w = r.transform.to_world(f64::from(col) + 0.5, f64::from(row) + 0.5);
+                let (transform, (x, y)) = grid.unwrap_or((&r.transform, (0, 0)));
+                let w = transform.to_world(f64::from(x) + f64::from(col) + 0.5, f64::from(y) + f64::from(row) + 0.5);
                 let Some(ll) = zone.zone(r, w) else { continue };
                 // Counted for the first part that holds it, so parts that overlap count it once.
                 if !in_part(k, ll)
@@ -1618,15 +1780,15 @@ fn means_under(
                 {
                     continue;
                 }
-                let vals: Option<Vec<f64>> = bands.iter().map(|b| r.value(*b, i64::from(col), i64::from(row)).map(f64::from)).collect();
-                if let Some(v) = vals {
+                if let Some((v, changed)) = sample(col, row)? {
+                    rounded += changed;
                     sums.iter_mut().zip(&v).for_each(|(s, x)| *s += x);
                     n += 1;
                 }
             }
         }
     }
-    Ok((n > 0).then(|| (sums.into_iter().map(|s| s / n as f64).collect(), n)))
+    Ok((sums, n, rounded))
 }
 
 /// The columns and rows of `r` whose cell centres can fall in the extent `e`, in the zone's system
@@ -2825,6 +2987,47 @@ mod tests {
     /// every cell gives, to the bit: on a longitude/latitude raster and a projected one, with a
     /// hole cut out (and one reaching past its outer ring, which counts nowhere), slanted edges,
     /// and edges through cell centres.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn streamed_zone_totals_are_bitwise_identical_with_one_or_several_threads() {
+        let size = 128u32;
+        let bands = (0..2)
+            .map(|band| {
+                (0..size * size)
+                    .map(|i| if i == 17 { f32::NAN } else { ((i as f32 / 7. + band as f32).sin() * 1000.) + i as f32 / 11. })
+                    .collect()
+            })
+            .collect();
+        let r = Raster::new(
+            "zone",
+            size,
+            size,
+            bands,
+            GeoTransform { origin_x: 10., origin_y: 45., pixel_width: 0.001, pixel_height: -0.001 },
+            Crs::LonLat,
+            None,
+            ColorHint::Gray,
+            "Float32",
+        )
+        .unwrap();
+        let parts = vec![vec![vec![
+            Coord::new(10., 45.),
+            Coord::new(10.128, 45.),
+            Coord::new(10.128, 44.872),
+            Coord::new(10., 44.872),
+            Coord::new(10., 45.),
+        ]]];
+        let rows = (0..size).step_by(32).map(|start| start..(start + 32).min(size)).collect::<Vec<_>>();
+        let (one, n, rounded_one) =
+            zonal_sums_on(&r, Crs::LonLat, &[0, 1], &parts, Some((&r.transform, (0, 0))), (&rows, 1), &|_, _| false).unwrap();
+        let (many, m, rounded_many) =
+            zonal_sums_on(&r, Crs::LonLat, &[0, 1], &parts, Some((&r.transform, (0, 0))), (&rows, 2), &|_, _| false).unwrap();
+        assert_eq!(n, 16383);
+        assert_eq!(m, n);
+        assert_eq!((rounded_one, rounded_many), (0, 0));
+        assert_eq!(one.iter().map(|v| v.to_bits()).collect::<Vec<_>>(), many.iter().map(|v| v.to_bits()).collect::<Vec<_>>());
+    }
+
     #[test]
     fn zonal_means_are_those_of_testing_every_cell() {
         // Every cell tested, its centre in longitude/latitude, as zonal means did.
