@@ -233,6 +233,9 @@ pub struct ChartLook {
     pub bar_outline: Option<ChartOutline>,
     /// The form it is drawn in, as it is read ([`ElementKind::chart_form`]).
     pub form: ChartForm,
+    /// Its values written as their share of the whole ([`ChartData::share`]), as it is read: only
+    /// by a form whose shapes are parts of a whole, and only with `values` on (#2860 part 2).
+    pub percent: bool,
     /// What the page shows under it, opaque: its paper, or its element's background over that.
     /// White unless the page that draws it says otherwise; a treemap's ink is chosen over it.
     pub paper: Rgba,
@@ -279,6 +282,7 @@ impl Default for ChartLook {
             hide_labels: false,
             bar_outline: None,
             form: ChartForm::Bars,
+            percent: false,
             paper: Rgba::rgb(0xFF, 0xFF, 0xFF),
         }
     }
@@ -310,6 +314,21 @@ pub fn chart_value_text(v: f64, decimals: Option<u8>) -> String {
         out.push_str(f);
     }
     out
+}
+
+/// A share of a chart's whole ([`ChartData::share`], 0 to 1) as a percentage, as written on its
+/// shape (#2860 part 2): with `decimals` decimals, or none given, up to two with the zeros they end
+/// in dropped, as [`chart_value_text`] writes a value, then `%`. A share above zero that would be
+/// written as 0 is written as less than the least one shown (`< 0.1%` with one decimal).
+pub fn chart_share_text(share: f64, decimals: Option<u8>) -> String {
+    let pct = share * 100.0;
+    let text = chart_value_text(pct, decimals);
+    if pct > 0.0 && !text.bytes().any(|b| (b'1'..=b'9').contains(&b)) {
+        let d = decimals.unwrap_or(2).min(MAX_CHART_DECIMALS);
+        let least = 10f64.powi(-i32::from(d));
+        return format!("< {}%", chart_value_text(least, Some(d)));
+    }
+    format!("{text}%")
 }
 
 /// What a bar with no value of a chart's `group` field is labelled, as a report's chart does.
@@ -361,6 +380,12 @@ pub struct ChartData {
     pub whole: usize,
     /// Its stack field isn't in the layer (deleted since, say): its bars are drawn whole.
     pub stack_gone: bool,
+    /// The values above zero of the bars past its limit, left out, added up as parts of
+    /// `share_unit` (#2860 part 2): the whole its shares are of takes them in ([`Self::share`]).
+    pub left_out_parts: f64,
+    /// The value `left_out_parts` are parts of: the largest above zero of the bars left out; 0
+    /// with none left out.
+    pub share_unit: f64,
 }
 
 impl ChartData {
@@ -370,6 +395,25 @@ impl ChartData {
     /// statistics past a number's range are left out and counted in `out_of_range`).
     pub fn without_area(&self) -> usize {
         self.bars.iter().filter(|(v, _)| !v.is_finite() || v.partial_cmp(&0.0) != Some(std::cmp::Ordering::Greater)).count()
+    }
+
+    /// The share of the whole that `v`, one of its bars' values, is (#2860 part 2), 0 to 1: of every
+    /// value above zero, those of the bars left out past its limit included, so leaving bars out
+    /// doesn't make the others' shares larger. None for a value of zero or below, which has no
+    /// shape in a form drawing parts of a whole, or one that isn't finite.
+    pub fn share(&self, v: f64) -> Option<f64> {
+        if !(v.is_finite() && v > 0.0) {
+            return None;
+        }
+        let positive = || self.bars.iter().map(|(b, _)| *b).filter(|b| b.is_finite() && *b > 0.0);
+        let unit = positive().fold(self.share_unit, f64::max);
+        if unit.is_nan() || unit <= 0.0 {
+            return None;
+        }
+        // As parts of the largest value, so values near the largest number add up without passing it.
+        let left_out = if self.share_unit > 0.0 { self.left_out_parts * (self.share_unit / unit) } else { 0.0 };
+        let whole: f64 = positive().map(|b| b / unit).sum::<f64>() + left_out;
+        (whole > 0.0).then(|| (v / unit / whole).clamp(0.0, 1.0))
     }
 }
 

@@ -10421,9 +10421,10 @@ fn a_treemap_draws_a_box_per_bar_in_proportion() {
     assert!(c.pixmap().pixel(100, 100).is_some_and(|p| p.blue() > 120 && p.red() < 60), "the box in its own colour");
 }
 
-/// What a treemap's box is too small for (#2860): a box without room for its name is counted, the
-/// boxes keeping their colour; a title leaving the boxes no room draws the placeholder; one with
-/// no value above 0 has nothing to say of its box.
+/// What a treemap's box is too small for (#2860): a box without room for its name is named in the
+/// key under the boxes (part 2), which loses nothing; a key line wider than the chart is cut and
+/// counted, and a key or title leaving the boxes no room draws the placeholder; one with no value
+/// above 0 has nothing to say of its box.
 #[test]
 fn a_treemaps_crowded_boxes_are_counted() {
     let names = |n: usize| rustgis_map::layout::ChartData {
@@ -10434,24 +10435,27 @@ fn a_treemaps_crowded_boxes_are_counted() {
     let look = ChartLook { form: ChartForm::Treemap, ..ChartLook::default() };
     // Roomy: every name fits.
     assert_eq!(chart_crowded(&names(2), &look, 80.0, 60.0), None);
-    // Fifteen in a small box: the small ones have no room.
-    let Some(Crowded::Boxes { unnamed: n, .. }) = chart_crowded(&names(15), &look, 40.0, 25.0) else { panic!("some unnamed") };
-    assert!((1..15).contains(&n), "{n}");
-    // Values, too, need room; a name with no spaces wider than its box has none.
+    // Fifteen in a box with room for a key: the small ones are named in it, which loses nothing.
+    assert_eq!(chart_crowded(&names(15), &look, 60.0, 60.0), None);
+    // Fifteen in a tiny box: the key leaves the boxes no room, nor with values.
+    assert_eq!(chart_crowded(&names(15), &look, 20.0, 8.0), Some(Crowded::TreemapKey));
     let valued = ChartLook { values: true, ..look };
-    assert!(matches!(chart_crowded(&names(15), &valued, 40.0, 25.0), Some(Crowded::Boxes { unnamed: v, .. }) if v >= n));
+    assert_eq!(chart_crowded(&names(15), &valued, 20.0, 8.0), Some(Crowded::TreemapKey));
+    // A name with no spaces wider than its box goes to the key, cut there to the chart's width.
     let long = rustgis_map::layout::ChartData { bars: vec![(1.0, "Supercalifragilistic".repeat(3))], labelled: true, ..Default::default() };
-    assert_eq!(chart_crowded(&long, &look, 20.0, 20.0), Some(Crowded::Boxes { unnamed: 1, thin: 0 }));
-    // A name past the characters a box writes isn't written, however large the box.
+    assert_eq!(chart_crowded(&long, &look, 20.0, 20.0), Some(Crowded::Boxes { cut: 1, thin: 0 }));
+    // A name past the characters a box writes goes to the key whole, however large the box.
     let longest =
         rustgis_map::layout::ChartData { bars: vec![(1.0, "a ".repeat(TREEMAP_NAME_CHARS))], labelled: true, ..Default::default() };
-    assert_eq!(chart_crowded(&longest, &look, 2000.0, 2000.0), Some(Crowded::Boxes { unnamed: 1, thin: 0 }));
+    assert_eq!(chart_crowded(&longest, &look, 2000.0, 2000.0), None);
+    // A box narrower than a swatch has no room for a key.
+    assert_eq!(chart_crowded(&long, &look, 0.5, 20.0), Some(Crowded::TreemapKey));
     // Unlabelled and without values, a box has nothing to write.
     let bare = rustgis_map::layout::ChartData { labelled: false, ..names(2) };
     assert_eq!(chart_crowded(&bare, &look, 30.0, 30.0), None);
     // A box under a point across is counted, labelled or not (#2860), as a bar under a point is.
     let thin = rustgis_map::layout::ChartData { bars: vec![(1000.0, String::new()), (1.0, String::new())], ..Default::default() };
-    assert_eq!(chart_crowded(&thin, &look, 60.0, 40.0), Some(Crowded::Boxes { unnamed: 0, thin: 1 }));
+    assert_eq!(chart_crowded(&thin, &look, 60.0, 40.0), Some(Crowded::Boxes { cut: 0, thin: 1 }));
     // A title in a box too short for it and a line of boxes.
     let titled = rustgis_map::layout::ChartData { title: "Area by class".into(), ..names(2) };
     assert_eq!(chart_crowded(&titled, &look, 60.0, 3.0), Some(Crowded::TreemapHead));
@@ -10469,7 +10473,7 @@ fn a_treemaps_crowded_boxes_are_counted() {
 }
 
 /// A treemap's text keeps clear of the bar outline drawn inside its box (#2860): it starts inside the
-/// band, not under it, and a box with room for its name only without the band counts it as unnamed.
+/// band, not under it, and a box with room for its name only without the band gives it in the key.
 #[test]
 fn a_treemaps_text_keeps_clear_of_its_outline() {
     let outline = |width: f64| rustgis_map::layout::ChartOutline { color: Rgba::rgb(0xD0, 0x10, 0x10), width };
@@ -10481,12 +10485,43 @@ fn a_treemaps_text_keeps_clear_of_its_outline() {
     assert!(chart_inked(&c, 7..50, 7..20), "the name inside it");
     // The narrowest box its name fits without an outline has no room for it inside a 5 pt one.
     let bare = ChartLook { bar_outline: None, ..look };
-    let Some(w) = (1..400).map(|i| f64::from(i) * 0.25).find(|w| chart_crowded(&one, &bare, *w, 40.0).is_none()) else {
-        panic!("the name fits somewhere")
-    };
-    assert_eq!(chart_crowded(&one, &look, w, 40.0), Some(Crowded::Boxes { unnamed: 1, thin: 0 }));
+    let unfit = |look: &ChartLook, w: f64| super::chart::treemap_unfit(&one, look, w, 40.0);
+    let Some(w) = (1..400).map(|i| f64::from(i) * 0.25).find(|w| unfit(&bare, *w) == 0) else { panic!("the name fits somewhere") };
+    assert_eq!(unfit(&look, w), 1);
     // An outline of no width leaves it room for its name.
-    assert_eq!(chart_crowded(&one, &ChartLook { bar_outline: Some(outline(0.0)), ..look }, w, 40.0), None);
+    assert_eq!(unfit(&ChartLook { bar_outline: Some(outline(0.0)), ..look }, w), 0);
+}
+
+/// A treemap's boxes too small for their text keep their colour, and its key under them gives each
+/// one's swatch in its colour and its name (#2860 part 2): the boxes leave the key its room, and
+/// a chart whose boxes all have room for their text has none.
+#[test]
+fn a_treemaps_key_names_the_boxes_too_small_for_their_text() {
+    let red = Rgba::rgb(0xD0, 0x10, 0x10);
+    let blue = Rgba::rgb(0x1F, 0x3A, 0x93);
+    let data = rustgis_map::layout::ChartData {
+        bars: vec![(1000.0, "Large".into()), (2.0, "Tiny one".into())],
+        labelled: true,
+        colors: vec![Some(blue), Some(red)],
+        ..Default::default()
+    };
+    let look = ChartLook { form: ChartForm::Treemap, ..ChartLook::default() };
+    let mut c = Canvas::new(200, 120).unwrap();
+    chart(&mut c, Rect::from_xywh(0.0, 0.0, 200.0, 120.0).unwrap(), &data, &look, INK, 1.0, false);
+    // The key's line at the bottom: the red swatch at its left and the paper beside its text.
+    let is = |x: u32, y: u32, f: &dyn Fn(tiny_skia::ColorU8) -> bool| c.pixmap().pixel(x, y).map(|p| p.demultiply()).is_some_and(f);
+    let red_swatch = (0..12).any(|x| (104..120).any(|y| is(x, y, &|p| p.alpha() > 200 && p.red() > 150 && p.green() < 60)));
+    assert!(red_swatch, "the tiny box's swatch in the key");
+    assert!(chart_inked(&c, 10..60, 104..120), "its name beside it");
+    assert!((60..200).any(|x| is(x, 118, &|p| p.alpha() == 0)), "paper beside the key's line");
+    // Over the key, the boxes fill their room: the large one at the top left.
+    assert!(is(100, 50, &|p| p.blue() > 120 && p.red() < 60), "the large box");
+    // A roomy chart whose boxes all have room has no key: its boxes reach the bottom.
+    let roomy = rustgis_map::layout::ChartData { bars: vec![(3.0, "A".into()), (2.0, "B".into())], labelled: true, ..Default::default() };
+    let mut c = Canvas::new(200, 120).unwrap();
+    chart(&mut c, Rect::from_xywh(0.0, 0.0, 200.0, 120.0).unwrap(), &roomy, &look, INK, 1.0, false);
+    let bare = (0..200).filter(|x| c.pixmap().pixel(*x, 119).is_some_and(|p| p.alpha() == 0)).count();
+    assert!(bare <= 2, "boxes to the bottom, a gap between them: {bare}");
 }
 
 /// A treemap's box too thin for its gaps stays inside the chart and keeps its colour; its ink is
@@ -10531,7 +10566,7 @@ fn a_treemaps_thin_box_stays_inside_and_its_ink_reads_over_the_paper() {
 fn a_treemaps_box_rounded_to_nothing_is_counted_as_thin() {
     let data = rustgis_map::layout::ChartData { bars: vec![(1e308, String::new()), (1e-200, String::new())], ..Default::default() };
     let look = ChartLook { form: ChartForm::Treemap, ..ChartLook::default() };
-    assert_eq!(chart_crowded(&data, &look, 60.0, 40.0), Some(Crowded::Boxes { unnamed: 0, thin: 1 }));
+    assert_eq!(chart_crowded(&data, &look, 60.0, 40.0), Some(Crowded::Boxes { cut: 0, thin: 1 }));
     let mut c = Canvas::new(240, 120).unwrap();
     chart(&mut c, Rect::from_xywh(20.0, 0.0, 200.0, 120.0).unwrap(), &data, &look, INK, 1.0, false);
     let painted = |x: u32| (0..120).any(|y| c.pixmap().pixel(x, y).is_some_and(|p| p.alpha() > 0));

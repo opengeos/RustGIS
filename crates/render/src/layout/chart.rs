@@ -60,7 +60,7 @@ pub(super) fn chart(pm: &mut Canvas, r: Rect, data: &rustgis_map::layout::ChartD
     let vals = &data.bars;
     if look.form == ChartForm::Treemap {
         let px = 7.5 * 1.33 * ppp;
-        if treemap(Some(pm), r, data, look, (px, ppp), comma).is_err() {
+        if treemap(Some(pm), r, data, look, (px, ppp), comma, dark).is_err() {
             placeholder(pm, r, "Chart", ppp as f64);
         } else if !data.title.is_empty() {
             text::text_at(pm, &data.title, r.x(), r.y() + px * 0.8, px * 1.15, dark, true, text::Align::Left, false);
@@ -127,19 +127,49 @@ enum NoBoxes {
     Empty,
     /// Its title leaves its boxes no room.
     Head,
+    /// Its key, under its boxes, leaves them no room, or the box is too narrow for it.
+    Key,
+}
+
+/// A treemap's box as laid out ([`treemap`]): where it is drawn, its colour, the band of its
+/// outline inside it, and the lines written in it; `keyed`, it has text with no room in it, which
+/// the key under the boxes gives instead.
+struct LaidBox {
+    at: (f32, f32, f32, f32),
+    colour: Rgba,
+    band: f32,
+    lines: Vec<String>,
+    keyed: Option<String>,
+}
+
+/// What a treemap's box writes of the value `v` with values on (#2860): the value, or with
+/// `percent` its share of the whole ([`rustgis_map::layout::ChartData::share`]), with a decimal
+/// comma when `comma`; none with values off.
+fn box_value(data: &rustgis_map::layout::ChartData, look: &ChartLook, v: f64, comma: bool) -> Option<String> {
+    if !look.values {
+        return None;
+    }
+    let text = if look.percent {
+        rustgis_map::layout::chart_share_text(data.share(v)?, look.decimals)
+    } else {
+        rustgis_map::layout::chart_value_text(v, look.decimals)
+    };
+    Some(decimal(text, comma))
 }
 
 /// A treemap of `data`'s bars in `r` (#2860), its text `px` high at `ppp` pixels per point, its values
 /// with a decimal comma when `comma`: a box per bar with a value above 0, its area in proportion to
 /// it ([`rustgis_map::layout::treemap`]), under its title (which the caller writes), a gap between
 /// boxes, in the bar's colour (the look's without one), with the look's bar outline inside it. Each
-/// box has its name, wrapped at spaces, and its value when the look has values, in the ink that
-/// contrasts more with it ([`rustgis_map::layout::chart_ink_on`]), from its top left inside the
-/// outline; a box too small
-/// for all of it, a name past [`TREEMAP_NAME_CHARS`] characters among them, keeps its colour and has
-/// none. A box under a pixel across is drawn a pixel across ([`inset`]). Returns how many boxes have
-/// no room for their text and how many are drawn under a point across, or why it draws none.
-/// Without a canvas it only measures, as [`chart_crowded`] does.
+/// box has its name, wrapped at spaces, and its value (or its share, [`box_value`]) when the look has
+/// values, in the ink that contrasts more with it ([`rustgis_map::layout::chart_ink_on`]), from its
+/// top left inside the outline. A box too small for all of it, a name past [`TREEMAP_NAME_CHARS`]
+/// characters among them, keeps its colour, and the key under the boxes gives its swatch, name and
+/// value instead ([`treemap_key`]); the boxes are laid out again in the room the key leaves them,
+/// until the boxes it lists are those with no room. A box under a pixel across is drawn a pixel
+/// across ([`inset`]). Returns how many of the key's lines are cut short and how many boxes are
+/// drawn under a point across, or why it draws none. Without a canvas it only
+/// measures, as [`chart_crowded`] does.
 fn treemap(
     mut pm: Option<&mut Canvas>,
     r: Rect,
@@ -147,6 +177,7 @@ fn treemap(
     look: &ChartLook,
     (px, ppp): (f32, f32),
     comma: bool,
+    dark: Rgba,
 ) -> Result<Boxes, NoBoxes> {
     if !data.bars.iter().any(|(v, _)| *v > 0.0) {
         return Err(NoBoxes::Empty);
@@ -157,65 +188,156 @@ fn treemap(
     if title_h > 0.0 && room_h < line {
         return Err(NoBoxes::Head);
     }
-    // Laid out in the room under the title, each box a half gap in from each edge it shares with
-    // another, so two boxes have a whole gap between them and the outer ones reach the room's edges.
-    let gap = ppp;
-    let values: Vec<f64> = data.bars.iter().map(|(v, _)| *v).collect();
-    let (top, bottom) = (r.y() + title_h, r.bottom());
-    let room = (f64::from(r.x()), f64::from(top), f64::from(r.width()), f64::from(room_h));
-    let boxes = rustgis_map::layout::treemap(&values, room);
-    let (pad, line_h) = (2.0 * ppp, px * 1.2);
-    let (mut unnamed, mut thin) = (0, 0);
-    for (i, ((v, name), b)) in data.bars.iter().zip(&boxes).enumerate() {
-        let Some((x, y, w, h)) = *b else { continue };
-        let (x, w) = inset(x as f32, w as f32, (r.x(), r.right()), gap);
-        let (y, h) = inset(y as f32, h as f32, (top, bottom), gap);
-        // Under a point across as drawn, its gaps taken, as a bar under a point is: not its share.
-        if w.min(h) < POINT * ppp {
-            thin += 1;
+    let top = r.y() + title_h;
+    // The key's height and the boxes laid out over it: each layout lists the boxes without room,
+    // whose key takes room from the boxes, until the key it lists fits the room it was given. A
+    // smaller room leaves more boxes without room, so it settles; one that doesn't is let go.
+    let key_gap = 2.0 * ppp;
+    let mut key_h = 0.0_f32;
+    let mut settled = None;
+    for _ in 0..=data.bars.len() + 1 {
+        let boxes_h = room_h - if key_h > 0.0 { key_h + key_gap } else { 0.0 };
+        if boxes_h < line {
+            return Err(NoBoxes::Key);
         }
-        let colour = data.colors.get(i).copied().flatten().unwrap_or(look.bar_color);
-        // The outline's band as drawn inside the box, which its text keeps clear of.
-        let band = look.bar_outline.map_or(0.0, |o| (o.width as f32 * ppp).min(w / 3.0).min(h / 3.0).max(0.0));
-        if let Some(pm) = pm.as_deref_mut() {
-            fill(pm, colour, x, y, w, h);
+        let laid = lay_boxes(r, (top, boxes_h), data, look, (px, ppp), comma);
+        let entries: Vec<(Rgba, String)> = laid.iter().filter_map(|b| Some((b.colour, b.keyed.clone()?))).collect();
+        let (needed, _) = treemap_key(None, r, 0.0, &entries, px, ppp, dark);
+        if !needed.is_finite() {
+            return Err(NoBoxes::Key);
+        }
+        if (needed - key_h).abs() <= 1e-3 {
+            settled = Some((boxes_h, laid, entries));
+            break;
+        }
+        key_h = needed;
+    }
+    let Some((boxes_h, laid, entries)) = settled else { return Err(NoBoxes::Key) };
+    let thin = laid.iter().filter(|b| b.at.2.min(b.at.3) < POINT * ppp).count();
+    let line_h = px * 1.2;
+    if let Some(pm) = pm.as_deref_mut() {
+        for b in &laid {
+            let (x, y, w, h) = b.at;
+            fill(pm, b.colour, x, y, w, h);
             if let Some(o) = look.bar_outline {
-                box_outline(pm, (x, y, w, h), band, o.color);
+                box_outline(pm, b.at, b.band, o.color);
             }
-        }
-        // Its name when the chart has names, and its value when it has values.
-        let mut text: Vec<String> = Vec::new();
-        let named = data.labelled && !name.trim().is_empty();
-        let value = look.values.then(|| decimal(rustgis_map::layout::chart_value_text(*v, look.decimals), comma));
-        if !named && value.is_none() {
-            continue;
-        }
-        let width = |t: &str| text::measure(t, px / 1.33, false);
-        let pad = pad + band;
-        let room_w = w - 2.0 * pad;
-        let lines = if named { wrap_at_spaces(name, room_w, &width) } else { Some(Vec::new()) };
-        let fits = lines.is_some() && value.as_ref().is_none_or(|t| width(t) <= room_w);
-        text.extend(lines.unwrap_or_default());
-        text.extend(value);
-        if !fits || text.len() as f32 * line_h > h - 2.0 * pad {
-            unnamed += 1;
-            continue;
-        }
-        if let Some(pm) = pm.as_deref_mut() {
-            let ink = rustgis_map::layout::chart_ink_on(colour, look.paper);
-            for (n, t) in text.iter().enumerate() {
+            let ink = rustgis_map::layout::chart_ink_on(b.colour, look.paper);
+            let pad = 2.0 * ppp + b.band;
+            for (n, t) in b.lines.iter().enumerate() {
                 text::text_at(pm, t, x + pad, y + pad + line_h * (n as f32 + 0.5), px, ink, false, text::Align::Left, false);
             }
         }
     }
-    Ok(Boxes { unnamed, thin })
+    let (_, cut) = treemap_key(pm, r, top + boxes_h + key_gap, &entries, px, ppp, dark);
+    Ok(Boxes { cut, thin })
 }
 
-/// What a treemap's boxes are too small for ([`treemap`]): how many have no room for their text,
-/// and how many are under a point across.
+/// A treemap's boxes laid out in the room `boxes_h` high from `top` in `r` ([`treemap`]): each one's
+/// place, a half gap in from each edge it shares with another, colour and outline, and the lines
+/// written in it, or the key's line for it when they have no room there.
+fn lay_boxes(
+    r: Rect,
+    (top, boxes_h): (f32, f32),
+    data: &rustgis_map::layout::ChartData,
+    look: &ChartLook,
+    (px, ppp): (f32, f32),
+    comma: bool,
+) -> Vec<LaidBox> {
+    let gap = ppp;
+    let values: Vec<f64> = data.bars.iter().map(|(v, _)| *v).collect();
+    let bottom = top + boxes_h;
+    let room = (f64::from(r.x()), f64::from(top), f64::from(r.width()), f64::from(boxes_h));
+    let boxes = rustgis_map::layout::treemap(&values, room);
+    let line_h = px * 1.2;
+    let width = |t: &str| text::measure(t, px / 1.33, false);
+    let mut laid = Vec::with_capacity(boxes.len());
+    for (i, ((v, name), b)) in data.bars.iter().zip(&boxes).enumerate() {
+        let Some((x, y, w, h)) = *b else { continue };
+        let (x, w) = inset(x as f32, w as f32, (r.x(), r.right()), gap);
+        let (y, h) = inset(y as f32, h as f32, (top, bottom), gap);
+        let colour = data.colors.get(i).copied().flatten().unwrap_or(look.bar_color);
+        // The outline's band as drawn inside the box, which its text keeps clear of.
+        let band = look.bar_outline.map_or(0.0, |o| (o.width as f32 * ppp).min(w / 3.0).min(h / 3.0).max(0.0));
+        // Its name when the chart has names, and its value when it has values.
+        let named = data.labelled && !name.trim().is_empty();
+        let value = box_value(data, look, *v, comma);
+        let mut lines = Vec::new();
+        let mut keyed = None;
+        if named || value.is_some() {
+            let pad = 2.0 * ppp + band;
+            let room_w = w - 2.0 * pad;
+            let wrapped = if named { wrap_at_spaces(name, room_w, &width) } else { Some(Vec::new()) };
+            let fits = wrapped.is_some() && value.as_ref().is_none_or(|t| width(t) <= room_w);
+            lines.extend(wrapped.unwrap_or_default());
+            lines.extend(value.clone());
+            if !fits || lines.len() as f32 * line_h > h - 2.0 * pad {
+                lines.clear();
+                let name = named.then(|| name.trim().to_string());
+                keyed = Some(match (name, value) {
+                    (Some(n), Some(v)) => format!("{n}: {v}"),
+                    (Some(n), None) => n,
+                    (None, Some(v)) => v,
+                    (None, None) => String::new(),
+                });
+            }
+        }
+        laid.push(LaidBox { at: (x, y, w, h), colour, band, lines, keyed });
+    }
+    laid
+}
+
+/// How many of a treemap's boxes, `w` × `h` mm with no title or key, have no room for their text:
+/// those its key would name.
+#[cfg(test)]
+pub(super) fn treemap_unfit(data: &rustgis_map::layout::ChartData, look: &ChartLook, w: f64, h: f64) -> usize {
+    let Some(r) = Rect::from_xywh(0.0, 0.0, (w * PT_PER_MM) as f32, (h * PT_PER_MM) as f32) else { return 0 };
+    lay_boxes(r, (0.0, r.height()), data, look, (7.5 * 1.33, 1.0), false).iter().filter(|b| b.keyed.is_some()).count()
+}
+
+/// A treemap's key from `top` (#2860 part 2): for each box with no room for its text, its swatch and
+/// its line (name and value), in the boxes' order, down columns as wide as the widest line, as many
+/// as fit across the box. A line wider than the box is cut to it with "…". Returns the height it
+/// takes (0 without lines, infinite in a box narrower than a swatch and a gap) and how many lines it
+/// cuts. Without a canvas it only measures.
+fn treemap_key(mut pm: Option<&mut Canvas>, r: Rect, top: f32, entries: &[(Rgba, String)], px: f32, ppp: f32, dark: Rgba) -> (f32, usize) {
+    if entries.is_empty() {
+        return (0.0, 0);
+    }
+    let size = px * 0.9;
+    let line_h = px * 1.4;
+    let (sw, gap) = (size * 0.8, 2.0 * ppp);
+    let col_gap = 3.0 * gap;
+    if r.width() < sw + gap + 1.0 {
+        return (f32::INFINITY, 0);
+    }
+    let measure = |t: &str| text::measure(t, size / 1.33, false);
+    let widest = entries.iter().map(|(_, t)| sw + gap + measure(t)).fold(0.0_f32, f32::max);
+    let col_w = widest.min(r.width());
+    let cols = (((r.width() + col_gap) / (col_w + col_gap)).floor() as usize).clamp(1, entries.len());
+    let rows = entries.len().div_ceil(cols);
+    let room = col_w - sw - gap;
+    let mut cut = 0;
+    for (k, (colour, t)) in entries.iter().enumerate() {
+        let fitted = super::picture::fitted_name(t, room, size / 1.33);
+        if fitted != *t {
+            cut += 1;
+        }
+        if let Some(pm) = pm.as_deref_mut() {
+            let (col, row) = (k / rows, k % rows);
+            let (x, y) = (r.x() + col as f32 * (col_w + col_gap), top + row as f32 * line_h);
+            fill(pm, *colour, x, y + (line_h - sw) / 2.0, sw, sw);
+            text::text_at(pm, &fitted, x + sw + gap, y + line_h / 2.0, size, dark, false, text::Align::Left, false);
+        }
+    }
+    (rows as f32 * line_h, cut)
+}
+
+/// What a treemap's boxes and key are too small for ([`treemap`]): how many of the key's lines are
+/// cut short, and how many boxes are under a point across.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct Boxes {
-    unnamed: usize,
+    cut: usize,
     thin: usize,
 }
 
@@ -236,8 +358,8 @@ fn inset(at: f32, len: f32, (lo, hi): (f32, f32), gap: f32) -> (f32, f32) {
     (at.min(hi - 1.0).max(lo), 1.0)
 }
 
-/// The most characters of a name a treemap's box writes: a longer name is left out, its box counted
-/// among those without room for their text.
+/// The most characters of a name a treemap's box writes: a box with a longer name is given in the
+/// key, its line cut to the box's width there.
 pub const TREEMAP_NAME_CHARS: usize = 100;
 
 /// `name` in lines at most `room` wide by `width`, broken at its spaces, filling each line; none when
@@ -300,9 +422,12 @@ fn written_values(vals: &[(f64, String)], look: &ChartLook, comma: bool) -> Vec<
 pub enum Crowded {
     /// A treemap whose title leaves its boxes no room: it draws its placeholder.
     TreemapHead,
-    /// A treemap with boxes too small for their name (and value), which keep their colour without
-    /// it, and boxes under a point across, drawn a pixel across at least.
-    Boxes { unnamed: usize, thin: usize },
+    /// A treemap whose key leaves its boxes no room, or a box too narrow for its key: it draws
+    /// its placeholder.
+    TreemapKey,
+    /// A treemap with lines of its key cut short to its width, and boxes under a point across,
+    /// drawn a pixel across at least.
+    Boxes { cut: usize, thin: usize },
     /// Stacked, its title and key leave its bars no room: it draws its placeholder.
     Head,
     /// As columns, their labels and values leave them no height: it draws its placeholder.
@@ -318,9 +443,10 @@ pub fn chart_crowded(data: &rustgis_map::layout::ChartData, look: &ChartLook, w:
     let r = Rect::from_xywh(0.0, 0.0, (w * PT_PER_MM).max(1.0) as f32, (h * PT_PER_MM).max(1.0) as f32)?;
     let px = 7.5 * 1.33;
     if look.form == ChartForm::Treemap {
-        return match treemap(None, r, data, look, (px, 1.0), false) {
+        return match treemap(None, r, data, look, (px, 1.0), false, INK) {
             Err(NoBoxes::Head) => Some(Crowded::TreemapHead),
-            Ok(Boxes { unnamed, thin }) if unnamed > 0 || thin > 0 => Some(Crowded::Boxes { unnamed, thin }),
+            Err(NoBoxes::Key) => Some(Crowded::TreemapKey),
+            Ok(Boxes { cut, thin }) if cut > 0 || thin > 0 => Some(Crowded::Boxes { cut, thin }),
             _ => None,
         };
     }
