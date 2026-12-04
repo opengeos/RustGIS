@@ -386,9 +386,9 @@ pub(super) fn treemap_unfit(data: &rustgis_map::layout::ChartData, look: &ChartL
 
 /// A treemap's key from `top` (#2860 part 2): for each box with no room for its text, its swatch and
 /// its line (name and value), in the boxes' order, down columns as wide as the widest line, as many
-/// as fit across the box. A line wider than the box is cut to it with "…", as is a name past
+/// as fit across the chart. A line wider than the chart is cut to it with "…", as is a name past
 /// [`KEY_NAME_CHARS`] characters ([`key_name`]). Returns the height it
-/// takes (0 without lines, infinite in a box narrower than a swatch and a gap) and how many lines it
+/// takes (0 without lines, infinite in a chart narrower than a swatch and a gap) and how many lines it
 /// cuts. Without a canvas it only measures.
 fn treemap_key(mut pm: Option<&mut Canvas>, r: Rect, top: f32, entries: &[(Rgba, KeyLine)], px: f32, ppp: f32, dark: Rgba) -> (f32, usize) {
     if entries.is_empty() {

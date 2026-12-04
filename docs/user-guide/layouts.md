@@ -1162,7 +1162,8 @@ Layouts open as tabs next to the maps; while one is open, its groups lead the Pu
   wider than the chart is cut short with "…", and a key or a title that leaves the boxes no room
   shows the chart's placeholder: make the box larger. A bar of zero or below has no area and gets
   no box, which the chart says; an Other box is the values above zero of the bars it gathers,
-  those of zero or below counted among the bars with no box, and a box drawn under a point across (the gaps between boxes
+  those of zero or below counted among the bars with no box with how much they leave out of its
+  figure (bars draw the net sum), and a box drawn under a point across (the gaps between boxes
   taken) isn't drawn to its share: one under a pixel is drawn a pixel across, as a bar is. These
   are losses: each chart says them in one notice, with the code
   [`dropped.chart-shape`](loss-codes.md#dropped.chart-shape), which `--strict` stops on. The boxes

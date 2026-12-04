@@ -593,13 +593,22 @@ pub(in crate::cmd::layout) fn chart_notices(
     let no_area = if form.is_whole() { data.without_area() } else { 0 };
     if no_area > 0 && !crowded_only {
         let (plural, its, gets, is) = if no_area == 1 { ("", "its", "gets", "is") } else { ("s", "their", "get", "are") };
-        said.push((
-            format!(
-                "{no_area} bar{plural} of the chart {gets} no {}: {its} value{plural} {is} zero or below, with no area",
-                form_shape(form)
-            ),
-            Some(LossCode::DroppedChartShape),
-        ));
+        let mut text = format!(
+            "{no_area} bar{plural} of the chart {gets} no {}: {its} value{plural} {is} zero or below, with no area",
+            form_shape(form)
+        );
+        // Gathered in Other, they leave their values below zero out of its figure (#2860 part 2).
+        let below = data.gathered_below_zero;
+        if below < 0.0 && data.gathered_without_area > 0 {
+            let n = data.gathered_without_area;
+            text.push_str(&format!(
+                "; {n} of them, gathered in its Other {}, leave{} {} out of it, which adds only the values above zero",
+                form_shape(form),
+                if n == 1 { "s" } else { "" },
+                rustgis_map::layout::chart_value_text(below, None)
+            ));
+        }
+        said.push((text, Some(LossCode::DroppedChartShape)));
     }
     if let Some(why) = rustgis_render::layout::chart_crowded(data, &e.kind.chart_look().unwrap_or_default(), e.w, e.h) {
         let text = match why {

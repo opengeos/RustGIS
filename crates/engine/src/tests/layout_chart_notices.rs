@@ -522,6 +522,26 @@ fn a_treemaps_key_names_its_small_boxes_and_says_the_lines_it_cuts() {
     assert!(t.iter().any(|t| t.contains("of the chart's key") && t.contains("cut short")), "{t:?}");
 }
 
+/// A treemap's Other box adds only the values above zero of the bars it gathers (#2860 part 2): the
+/// chart says how many gathered bars have no area and how much they leave out of its figure.
+#[test]
+fn a_treemaps_other_box_says_what_it_leaves_out() {
+    let mut s = shops();
+    let mut ds = Dataset::new("Gathered", GeometryType::Point, vec![Field::new("n", FieldType::Double)]);
+    for n in [10.0, 5.0, -3.0] {
+        ds.push(Some(Geometry::Point(rustgis_data::Coord::new(0.0, 0.0))), vec![Data::Float(n)]);
+    }
+    s.map_mut().add_dataset(ds);
+    let p = json!({"kind": "chart", "layer": "Gathered", "field": "n", "form": "treemap", "bars": 2, "other": true, "w": 80, "h": 60});
+    let t = said(&mut s, "layout.addElement", p);
+    let note = "1 bar of the chart gets no box: its value is zero or below, with no area; 1 of them, gathered in its Other box, leaves -3 out of it, which adds only the values above zero";
+    assert!(t.iter().any(|t| t == note), "{t:?}");
+    // As bars, Other is the net sum and nothing is left out.
+    let id = s.project.layouts[0].elements.last().unwrap().id as u64;
+    let t = said(&mut s, "layout.update", json!({"element": id, "form": "bars"}));
+    assert!(!t.iter().any(|t| t.contains("leaves")), "{t:?}");
+}
+
 /// `percent` writes a treemap's values as shares (#2860 part 2): a chart that doesn't read it
 /// keeps it and says so (bars, or values off); one that does says nothing of it.
 #[test]

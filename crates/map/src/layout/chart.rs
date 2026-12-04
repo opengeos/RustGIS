@@ -390,6 +390,10 @@ pub struct ChartData {
     /// Drawn as parts of a whole, the bars gathered in its Other bar with a value of zero or below,
     /// which add nothing to its box: they have no area ([`Self::without_area`]).
     pub gathered_without_area: usize,
+    /// Drawn as parts of a whole, the values below zero its Other box leaves out, added up: its box
+    /// is its bars' values above zero, so its figure is this much above their net sum, which bars
+    /// draw. 0 without an Other box, or with none below zero.
+    pub gathered_below_zero: f64,
 }
 
 impl ChartData {
