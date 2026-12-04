@@ -275,7 +275,8 @@ fn split_outside_quotes(expr: &str, c: char) -> Option<(&str, &str)> {
 /// from the `<customproperties>` beside renderer `r`: QGIS 3.26 and later write them as
 /// `<Option>` string lists, earlier ones as `<property>` values.
 fn layer_variables(r: Node) -> Vec<(String, String)> {
-    let Some(custom) = r.parent().and_then(|p| child(p, "customproperties")) else { return Vec::new() };
+    // The layer's own properties: beside the renderer, or beside the renderer it sits inside.
+    let Some(custom) = r.ancestors().skip(1).find_map(|p| child(p, "customproperties")) else { return Vec::new() };
     let list = |name: &str| -> Vec<String> {
         if let Some(o) = custom.descendants().find(|o| o.has_tag_name("Option") && o.attribute("name") == Some(name)) {
             return o

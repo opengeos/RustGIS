@@ -4114,6 +4114,20 @@ fn a_two_and_a_half_d_renderer_is_an_extrusion() {
     assert_eq!(s.extrusion.flatten().and_then(|x| x.field), Some("value".to_string()));
     assert!(texts(&report).iter().any(|t| t.contains("QGIS's 30° from east")), "{:?}", report.notes);
 
+    // Inside a merged feature renderer, the height is still the layer's.
+    let qml = std::fs::read_to_string(dir.join("renderer-25dRenderer-height-number.qml")).unwrap();
+    let start = qml.find("<renderer-v2").unwrap();
+    let end = qml.find("</renderer-v2>").unwrap() + "</renderer-v2>".len();
+    let merged = format!(
+        "{}<renderer-v2 type=\"mergedFeatureRenderer\" enableorderby=\"0\">{}</renderer-v2>{}",
+        &qml[..start],
+        &qml[start..end],
+        &qml[end..]
+    );
+    let mut report = Report::default();
+    let s = read_style(&merged, "polygons", &mut report).unwrap();
+    assert_eq!(s.extrusion.flatten().map(|x| x.height), Some(25.0), "{:?}", report.notes);
+
     // The height's forms.
     use super::renderer::extrusion_height as h;
     assert_eq!(h("12.5"), Some((None, 12.5, 1.0)));
