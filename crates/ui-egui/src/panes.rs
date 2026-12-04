@@ -6747,12 +6747,14 @@ fn proportional_size_rows(app: &mut RustGisApp, ui: &mut Ui, id: u32, values: [f
             let _ = app.run("layer.sizeBy", params);
         }
     };
+    // A drag across the pane's width moves a value by about the range.
+    let speed = ((hi - lo).abs() / 200.0).max(0.1);
     ui.horizontal(|ui| {
         let input_label = ui.label(tl!("Values"));
-        let resp = ui.add(egui::DragValue::new(&mut lo).update_while_editing(false).speed(0.1)).labelled_by(input_label.id);
+        let resp = ui.add(egui::DragValue::new(&mut lo).update_while_editing(false).speed(speed)).labelled_by(input_label.id);
         set(app, &resp, lo < hi, json!({"min": lo}));
         ui.label(tl!("to"));
-        let resp = ui.add(egui::DragValue::new(&mut hi).update_while_editing(false).speed(0.1)).labelled_by(input_label.id);
+        let resp = ui.add(egui::DragValue::new(&mut hi).update_while_editing(false).speed(speed)).labelled_by(input_label.id);
         set(app, &resp, lo < hi, json!({"max": hi}));
     })
     .response

@@ -3647,6 +3647,9 @@ fn proportional_symbols_take_the_sizes_they_are_given() {
     // Applied again on the same field, the sizes stay; values given are taken.
     s.run("layer.symbology", &json!({"layer": "Cities", "type": "proportional", "min": 0, "max": 2e7})).unwrap();
     assert_eq!(set(&s), (0.0, 2e7, 2.0, 40.0));
+    // So do the values.
+    s.run("layer.symbology", &json!({"layer": "Cities", "type": "proportional", "field": "pop_max"})).unwrap();
+    assert_eq!(set(&s), (0.0, 2e7, 2.0, 40.0));
     // layer.sizeBy changes them, with or without the layer's own field, and keeps the rest.
     let r = s.run("layer.sizeBy", &json!({"layer": "Cities", "maxSize": 30})).unwrap();
     assert_eq!(r, json!({"field": "pop_max", "min": 0.0, "max": 2e7, "minSize": 2.0, "maxSize": 30.0, "scaling": "area"}));
@@ -3672,10 +3675,44 @@ fn proportional_symbols_take_the_sizes_they_are_given() {
     assert_eq!(set(&s), (1000.0, 2e7, 2.0, 30.0));
     s.run("edit.undo", &Value::Null).unwrap();
     assert_eq!(set(&s), (0.0, 2e7, 2.0, 30.0));
-    // Another symbology says it doesn't read them.
+    // Sizes out of order, as a GeoLibre style file can give them, don't stop an edit of the values;
+    // a size given is still compared with the other.
+    let id = s.map().layer_by_name("Cities").unwrap().id;
+    if let Some(rustgis_map::Renderer::Proportional { min_size, max_size, .. }) = s.map_mut().layer_mut(id).map(|l| &mut l.renderer) {
+        (*min_size, *max_size) = (20.0, 10.0);
+    }
+    s.run("layer.sizeBy", &json!({"layer": "Cities", "min": 500})).unwrap();
+    assert_eq!(set(&s), (500.0, 2e7, 20.0, 10.0));
+    let err = s.run("layer.sizeBy", &json!({"layer": "Cities", "maxSize": 15})).unwrap_err();
+    assert!(err.contains("maxSize (15) must be above minSize (20)"), "{err}");
+    // Another symbology says it doesn't read them, once applied; a failed one says nothing of them.
     let mark = s.notice_mark();
+    let p = json!({"layer": "Cities", "type": "graduated", "field": "name", "maxSize": 30});
+    assert!(s.run("layer.symbology", &p).is_err());
+    assert!(!s.notices_since(mark).iter().any(|n| n.text.contains("ignores")), "{:?}", s.notices_since(mark));
     s.run("layer.symbology", &json!({"layer": "Cities", "type": "graduated", "field": "pop_max", "maxSize": 30})).unwrap();
     assert!(s.notices_since(mark).iter().any(|n| n.text.contains("layer.symbology ignores 'maxSize'")), "{:?}", s.notices_since(mark));
+}
+
+/// Proportional Symbols on a layer read in place whose view holds no values yet take the values
+/// given, rather than refusing for want of a range (#3387).
+#[test]
+fn proportional_symbols_on_a_layer_read_in_place_take_the_values_given() {
+    let path = grid_fgb("proportional-unread", 4);
+    let mut s = Session::new(Project::default());
+    s.run("layer.addData", &json!({"path": path.display().to_string(), "stream": true})).unwrap();
+    let id = s.map().layers[0].id;
+    let err = s.run("layer.symbology", &json!({"layer": id, "type": "proportional", "field": "x"})).unwrap_err();
+    assert!(err.contains("has no numeric values"), "{err}");
+    s.run("layer.symbology", &json!({"layer": id, "type": "proportional", "field": "x", "min": -180, "max": 180})).unwrap();
+    let rustgis_map::Renderer::Proportional { min, max, .. } = &s.map().layers[0].renderer else { panic!("not Proportional Symbols") };
+    assert_eq!((*min, *max), (-180.0, 180.0));
+    // Applied again, it keeps them.
+    s.run("layer.symbology", &json!({"layer": id, "type": "proportional", "field": "x", "maxSize": 30})).unwrap();
+    let rustgis_map::Renderer::Proportional { min, max, max_size, .. } = &s.map().layers[0].renderer else {
+        panic!("not Proportional Symbols")
+    };
+    assert_eq!((*min, *max, *max_size), (-180.0, 180.0, 30.0));
 }
 
 /// `layer.sizeBy` sizes a classified point layer by a field, keeping what it isn't given, refusing

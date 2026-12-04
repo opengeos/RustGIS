@@ -148,7 +148,7 @@ pub fn commands() -> Vec<C> {
         .when(need_layer),
         C::new("layer.symbology", "Symbology", "Style › Drawing", symbology).roles(&[]).effects(crate::policy::Effects::NONE)
             .when(need_feature_layer)
-            .params(r#"{"layer"?, "type": "single"|"unique"|"graduated"|"proportional", "field"?, "expression"?: expression|null (unique: class by this expression's values instead of a field; blank or null: by a field; with neither key, Unique Values keep the layer's expression), "classes"?: 1..12, "method"?: "naturalBreaks"|"equalInterval"|"quantile"|"geometricInterval"|"standardDeviation"|"arithmeticProgression"|"headTailBreaks"|"manual", "breaks"?: [numbers] (manual: the classes' upper bounds, closed by the field's largest value; on a layer read in place, closed by the whole file's smallest and largest values when it states them (GeoParquet column statistics; a definition query doesn't narrow them), else the first class takes every value up to its bound and one more class every value past the last; other methods and unique values on a layer read in place class the features of the view read so far, and say so), "ramp"?: string, "min"?: number (proportional: the value drawn smallest; default the field's smallest), "max"?: number (proportional: the value drawn largest, above min; default the field's largest), "minSize"?: points (proportional: the smallest marker; default the layer's on the same field, else 4), "maxSize"?: points (proportional: the largest marker, above minSize; default the layer's on the same field, else 28; at most 400)} (proportional: a marker's area grows with its value; values past min or max take the end's size; layer.sizeBy changes them later)"#),
+            .params(r#"{"layer"?, "type": "single"|"unique"|"graduated"|"proportional", "field"?, "expression"?: expression|null (unique: class by this expression's values instead of a field; blank or null: by a field; with neither key, Unique Values keep the layer's expression), "classes"?: 1..12, "method"?: "naturalBreaks"|"equalInterval"|"quantile"|"geometricInterval"|"standardDeviation"|"arithmeticProgression"|"headTailBreaks"|"manual", "breaks"?: [numbers] (manual: the classes' upper bounds, closed by the field's largest value; on a layer read in place, closed by the whole file's smallest and largest values when it states them (GeoParquet column statistics; a definition query doesn't narrow them), else the first class takes every value up to its bound and one more class every value past the last; other methods and unique values on a layer read in place class the features of the view read so far, and say so), "ramp"?: string, "min"?: number (proportional: the value drawn smallest; default the layer's on the same field, else the field's smallest), "max"?: number (proportional: the value drawn largest, above min; default the layer's on the same field, else the field's largest), "minSize"?: points (proportional: the smallest marker; default the layer's on the same field, else 4), "maxSize"?: points (proportional: the largest marker, above minSize; default the layer's on the same field, else 28; at most 400)} (proportional: a marker's area grows with its value; values past min or max take the end's size; layer.sizeBy changes them later)"#),
         C::new("layer.ramp", "Color Scheme", "Style › Drawing", |s, p| {
             let r = s.ramp(s_req(p, "ramp")?)?;
             let mut dropped = None;
@@ -989,8 +989,9 @@ impl ProportionalSizes {
 
 /// Sets the sizes and values of the Proportional Symbols `r` from `given`, as `layer.sizeBy` reads
 /// them: a size left out is `kept`'s, else `r`'s own; a value left out is `r`'s own (the field's
-/// range when `r` was just built). Refuses sizes outside 0 to [`MAX_SIZE`] points, a largest size
-/// not above the smallest and a largest value not above the smallest, leaving `r` as it was.
+/// range when `r` was just built). Refuses sizes outside 0 to [`MAX_SIZE`] points and, when a size
+/// (a value) is given, a largest size (value) not above the smallest, leaving `r` as it was: a pair
+/// out of order that a style file gave (the GeoLibre reader keeps it) doesn't stop other edits.
 /// Anything but Proportional Symbols is left as it is.
 ///
 /// [`MAX_SIZE`]: rustgis_map::symbol_by::MAX_SIZE
@@ -1006,7 +1007,7 @@ fn set_proportional(r: &mut Renderer, given: &ProportionalSizes, kept: Option<(f
     };
     let small = size(given.min_size, kept.map_or(*min_size, |k| k.0), "minSize")?;
     let large = size(given.max_size, kept.map_or(*max_size, |k| k.1), "maxSize")?;
-    if large <= small {
+    if (given.min_size.is_some() || given.max_size.is_some()) && large <= small {
         return Err(format!("maxSize ({large}) must be above minSize ({small})"));
     }
     let (lo, hi) = (given.min.unwrap_or(*min), given.max.unwrap_or(*max));
@@ -8837,15 +8838,11 @@ fn symbology(s: &mut Session, p: &Value) -> CmdResult {
     let classes = f(p, "classes").map(|c| c.clamp(1.0, 12.0) as usize).unwrap_or(5);
     // The sizes and the values they stand for, which only Proportional Symbols read.
     let sizes = ProportionalSizes::read(p)?;
-    if !matches!(kind.as_str(), "proportional" | "proportionalsymbols") {
-        let given: Vec<&str> = SIZE_KEYS.into_iter().filter(|k| p.get(*k).is_some_and(|v| !v.is_null())).collect();
-        if !given.is_empty() {
-            s.warn(format!(
-                "layer.symbology ignores {}: they set Proportional Symbols' sizes (layer.sizeBy sizes other symbologies' markers)",
-                rustgis_analysis::quoted_keys(given)
-            ));
-        }
-    }
+    // Said once the symbology is applied.
+    let unread: Vec<&str> = SIZE_KEYS
+        .into_iter()
+        .filter(|k| !matches!(kind.as_str(), "proportional" | "proportionalsymbols") && p.get(*k).is_some_and(|v| !v.is_null()))
+        .collect();
     let l = s.map().layer(id).ok_or("no such layer")?;
     let g = l.geometry_type();
     // A new symbology after No Fill draws fills again (#1301).
@@ -9014,16 +9011,26 @@ fn symbology(s: &mut Session, p: &Value) -> CmdResult {
             if g != GeometryType::Point {
                 return Err("Proportional Symbols needs a point layer".into());
             }
-            from_view = Some("the symbol sizes are scaled to their values");
-            let mut r = Renderer::proportional(&l.dataset, &rows()?, &field(true)?, base)?;
-            // Applied again on the same field, the marker sizes stay as they were set (#3387).
-            let kept = match (&l.renderer, &r) {
-                (Renderer::Proportional { field: was, min_size, max_size, .. }, Renderer::Proportional { field, .. }) if was == field => {
-                    Some((*min_size, *max_size))
+            let (field, rows) = (field(true)?, rows()?);
+            // Applied again on the same field, the values and marker sizes stay as they were set,
+            // as Manual classes keep their bounds (#3387).
+            let kept = match &l.renderer {
+                Renderer::Proportional { field: was, min, max, min_size, max_size, .. }
+                    if l.dataset.field_index(was).is_some() && l.dataset.field_index(was) == l.dataset.field_index(&field) =>
+                {
+                    Some((*min, *max, *min_size, *max_size))
                 }
                 _ => None,
             };
-            set_proportional(&mut r, &sizes, kept)?;
+            // With both values known, the rows needn't hold one: those of a layer read in place may not.
+            let mut r = match (sizes.min.or(kept.map(|k| k.0)), sizes.max.or(kept.map(|k| k.1))) {
+                (Some(lo), Some(hi)) => Renderer::proportional_over(&l.dataset, &field, base, (lo, hi))?,
+                _ => {
+                    from_view = Some("the symbol sizes are scaled to their values");
+                    Renderer::proportional(&l.dataset, &rows, &field, base)?
+                }
+            };
+            set_proportional(&mut r, &sizes, kept.map(|k| (k.2, k.3)))?;
             r
         }
         other => return Err(format!("unknown symbology '{other}'")),
@@ -9064,6 +9071,12 @@ fn symbology(s: &mut Session, p: &Value) -> CmdResult {
         take_no_fill(l);
     })?;
     notify_dropped(s, dropped);
+    if !unread.is_empty() {
+        s.warn(format!(
+            "layer.symbology ignores {}: they set Proportional Symbols' sizes (layer.sizeBy sizes other symbologies' markers)",
+            rustgis_analysis::quoted_keys(unread)
+        ));
+    }
     if rest.features > 0 {
         let rest = rest.features;
         s.notify(
