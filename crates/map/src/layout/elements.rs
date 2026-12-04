@@ -1341,6 +1341,7 @@ impl ElementKind {
         // Drawn as parts of a whole, the bars an Other bar gathers with a value of zero or below.
         let mut gathered_without_area = 0;
         let mut gathered_below_zero = 0.0;
+        let mut gathered_negative = 0;
         // Stacked, the groups an Other bar gathers, whose stretches it adds up.
         let mut rest_groups: Vec<usize> = Vec::new();
         if drawn.len() > limit {
@@ -1367,7 +1368,8 @@ impl ElementKind {
                     none_above_zero = sum == 0.0;
                     gathered = Some(sum).filter(|s| s.is_finite() && *s > 0.0);
                     if gathered.is_some() {
-                        gathered_below_zero = rest.iter().map(|(v, _)| *v).filter(|v| v.is_finite() && *v < 0.0).sum();
+                        let below = || rest.iter().map(|(v, _)| *v).filter(|v| v.is_finite() && *v < 0.0);
+                        (gathered_below_zero, gathered_negative) = (below().sum(), below().count());
                     }
                 }
                 if none_above_zero {
@@ -1455,6 +1457,7 @@ impl ElementKind {
             share_unit,
             gathered_without_area,
             gathered_below_zero,
+            gathered_negative,
         })
     }
 

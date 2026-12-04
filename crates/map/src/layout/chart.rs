@@ -394,6 +394,9 @@ pub struct ChartData {
     /// is its bars' values above zero, so its figure is this much above their net sum, which bars
     /// draw. 0 without an Other box, or with none below zero.
     pub gathered_below_zero: f64,
+    /// How many of the bars gathered in its Other box add up to `gathered_below_zero`: those with a
+    /// value below zero (not zero, nor one that isn't finite).
+    pub gathered_negative: usize,
 }
 
 impl ChartData {

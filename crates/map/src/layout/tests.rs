@@ -2750,7 +2750,7 @@ fn an_other_box_is_its_bars_values_above_zero() {
         let d = of(&[10.0, 5.0, rest], "treemap");
         assert_eq!(bars(&d), vec![(10.0, ""), (5.0, CHART_OTHER)], "{rest}");
         assert!(near(d.share(10.0), 10.0 / 15.0) && near(d.share(5.0), 5.0 / 15.0), "{rest}");
-        assert_eq!((d.without_area(), d.gathered_below_zero), (1, rest), "{rest}");
+        assert_eq!((d.without_area(), d.gathered_below_zero, d.gathered_negative), (1, rest, 1), "{rest}");
     }
     // Bars keep the net value.
     assert_eq!(bars(&of(&[10.0, 5.0, -3.0], "bars")), vec![(10.0, ""), (2.0, CHART_OTHER)]);

@@ -534,7 +534,18 @@ fn a_treemaps_other_box_says_what_it_leaves_out() {
     s.map_mut().add_dataset(ds);
     let p = json!({"kind": "chart", "layer": "Gathered", "field": "n", "form": "treemap", "bars": 2, "other": true, "w": 80, "h": 60});
     let t = said(&mut s, "layout.addElement", p);
-    let note = "1 bar of the chart gets no box: its value is zero or below, with no area; 1 of them, gathered in its Other box, leaves -3 out of it, which adds only the values above zero";
+    let note = "1 bar of the chart gets no box: its value is zero or below, with no area; 1 of them, gathered in its Other box below zero, leaves -3 out of it, which adds only the values above zero";
+    assert!(t.iter().any(|t| t == note), "{t:?}");
+    // A zero gathered with them has no area too, but leaves nothing out; a value below zero that
+    // rounds to 0 is written with an exponent.
+    let mut ds = Dataset::new("Zeros", GeometryType::Point, vec![Field::new("n", FieldType::Double)]);
+    for n in [10.0, 5.0, 0.0, -0.001] {
+        ds.push(Some(Geometry::Point(rustgis_data::Coord::new(0.0, 0.0))), vec![Data::Float(n)]);
+    }
+    s.map_mut().add_dataset(ds);
+    let p = json!({"kind": "chart", "layer": "Zeros", "field": "n", "form": "treemap", "bars": 2, "other": true, "w": 80, "h": 60});
+    let t = said(&mut s, "layout.addElement", p);
+    let note = "2 bars of the chart get no box: their values are zero or below, with no area; 1 of them, gathered in its Other box below zero, leaves -1.000e-3 out of it, which adds only the values above zero";
     assert!(t.iter().any(|t| t == note), "{t:?}");
     // As bars, Other is the net sum and nothing is left out.
     let id = s.project.layouts[0].elements.last().unwrap().id as u64;

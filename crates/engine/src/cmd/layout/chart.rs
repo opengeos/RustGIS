@@ -599,13 +599,15 @@ pub(in crate::cmd::layout) fn chart_notices(
         );
         // Gathered in Other, they leave their values below zero out of its figure (#2860 part 2).
         let below = data.gathered_below_zero;
-        if below < 0.0 && data.gathered_without_area > 0 {
-            let n = data.gathered_without_area;
+        if below < 0.0 && data.gathered_negative > 0 {
+            let n = data.gathered_negative;
+            // Written as a value is, or with an exponent when that would round it to 0.
+            let amount = rustgis_map::layout::chart_value_text(below, None);
+            let amount = if amount.bytes().any(|b| (b'1'..=b'9').contains(&b)) { amount } else { format!("{below:.3e}") };
             text.push_str(&format!(
-                "; {n} of them, gathered in its Other {}, leave{} {} out of it, which adds only the values above zero",
+                "; {n} of them, gathered in its Other {} below zero, leave{} {amount} out of it, which adds only the values above zero",
                 form_shape(form),
                 if n == 1 { "s" } else { "" },
-                rustgis_map::layout::chart_value_text(below, None)
             ));
         }
         said.push((text, Some(LossCode::DroppedChartShape)));
