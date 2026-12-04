@@ -7,21 +7,25 @@ pub const TEXT_HALO_PT: f64 = 1.0;
 
 /// The halo behind a layout element's text (#3633), as a map label's. Off, it keeps its colour
 /// and width.
-#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Serialize)]
 pub struct TextHalo {
-    #[serde(default, deserialize_with = "de_halo_on")]
     pub on: bool,
     /// None picks one that stands out from the text ([`crate::symbology::auto_halo`]).
-    #[serde(default, deserialize_with = "crate::symbology::de_halo_color", skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub color: Option<Rgba>,
     /// Points beyond the letters, within [`crate::symbology::HALO_WIDTH`].
-    #[serde(default = "text_halo_pt", deserialize_with = "de_text_halo_width")]
     pub width: f64,
+    /// A value read from a file could not be read and was left at its default, or was a width
+    /// brought into range: [`Layout::clamp`] clears this and counts the element in
+    /// [`LayoutRepairs::halos_unread`].
+    #[doc(hidden)]
+    #[serde(skip)]
+    pub damaged: bool,
 }
 
 impl Default for TextHalo {
     fn default() -> Self {
-        TextHalo { on: false, color: None, width: TEXT_HALO_PT }
+        TextHalo { on: false, color: None, width: TEXT_HALO_PT, damaged: false }
     }
 }
 
@@ -34,23 +38,145 @@ impl TextHalo {
     }
 }
 
-fn text_halo_pt() -> f64 {
-    TEXT_HALO_PT
-}
-
-fn de_halo_on<'de, D: serde::Deserializer<'de>>(d: D) -> Result<bool, D::Error> {
-    Ok(crate::symbology::lenient::<D, bool>(d)?.unwrap_or(false))
-}
-
-fn de_text_halo_width<'de, D: serde::Deserializer<'de>>(d: D) -> Result<f64, D::Error> {
-    let range = crate::symbology::HALO_WIDTH;
-    let width = crate::symbology::lenient::<D, f64>(d)?.filter(|w| w.is_finite());
-    Ok(width.map_or(TEXT_HALO_PT, |w| w.clamp(*range.start(), *range.end())))
-}
-
-/// An element's halo; one that can't be read (a damaged file's) is none, so the project opens.
+/// An element's halo as a file holds it. What can't be read (a damaged file's) is left at its
+/// default and a width past its range brought into it, so the project opens, and marks it
+/// [`TextHalo::damaged`].
 pub(super) fn de_text_halo<'de, D: serde::Deserializer<'de>>(d: D) -> Result<TextHalo, D::Error> {
-    Ok(crate::symbology::lenient::<D, TextHalo>(d)?.unwrap_or_default())
+    use serde_json::Value;
+    let mut halo = TextHalo::default();
+    let mut values = match Value::deserialize(d)? {
+        Value::Null => return Ok(halo),
+        Value::Object(values) => values,
+        _ => return Ok(TextHalo { damaged: true, ..halo }),
+    };
+    match values.remove("on") {
+        None | Some(Value::Null) => {}
+        Some(Value::Bool(on)) => halo.on = on,
+        Some(_) => halo.damaged = true,
+    }
+    // "" is the automatic colour, as the commands take it.
+    if let Some(color) = values.remove("color").filter(|c| !c.is_null() && c.as_str().is_none_or(|c| !c.trim().is_empty())) {
+        halo.color = serde_json::from_value(color).ok();
+        halo.damaged |= halo.color.is_none();
+    }
+    if let Some(width) = values.remove("width").filter(|w| !w.is_null()) {
+        let range = crate::symbology::HALO_WIDTH;
+        match width.as_f64() {
+            Some(width) => {
+                halo.width = width.clamp(*range.start(), *range.end());
+                halo.damaged |= halo.width != width;
+            }
+            None => halo.damaged = true,
+        }
+    }
+    // An unknown key is left out of what is saved again, so it counts as damage too.
+    halo.damaged |= !values.is_empty();
+    Ok(halo)
+}
+
+/// How one level of a legend's texts is drawn (#3676); unset, as that level always has been.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize)]
+pub struct LegendLevel {
+    /// None keeps the level's own weight: bold for the title and the names over classes, regular
+    /// for a one-symbol layer's name and for the class labels.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub bold: Option<bool>,
+    /// None draws it in the legend's ink.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub color: Option<Rgba>,
+    /// How many times its usual size it is drawn at, within [`LEGEND_LEVEL_SIZE`]; None once.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub size: Option<f64>,
+}
+
+/// The sizes a legend's level may be drawn at, in times its usual one (#3676).
+pub const LEGEND_LEVEL_SIZE: std::ops::RangeInclusive<f64> = 0.5..=3.0;
+
+impl LegendLevel {
+    /// The size a level keeps for `size` times its usual one: none for 1, which is the usual.
+    pub fn own_size(size: f64) -> Option<f64> {
+        (size != 1.0).then_some(size)
+    }
+
+    /// How many times its usual size the level's text is drawn at.
+    pub fn factor(self) -> f32 {
+        self.size.map_or(1.0, |s| s as f32)
+    }
+
+    /// How many times its usual height the level's rows take: a larger text's grow with it, a
+    /// smaller one's keep theirs.
+    pub fn row_factor(self) -> f32 {
+        self.factor().max(1.0)
+    }
+}
+
+/// A legend's levels of text (#3676): its title, its layers' names and its classes' labels.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize)]
+pub struct LegendStyles {
+    #[serde(skip_serializing_if = "is_default")]
+    pub title: LegendLevel,
+    #[serde(skip_serializing_if = "is_default")]
+    pub layer: LegendLevel,
+    #[serde(skip_serializing_if = "is_default")]
+    pub label: LegendLevel,
+    /// A value read from a file could not be read and was left unset: [`Layout::clamp`] clears
+    /// this and counts the legend in [`LayoutRepairs::styles_unread`].
+    #[doc(hidden)]
+    #[serde(skip)]
+    pub damaged: bool,
+}
+
+impl LegendStyles {
+    /// Brings each level's size into [`LEGEND_LEVEL_SIZE`].
+    pub(super) fn clamp_sizes(&mut self) {
+        for level in [&mut self.title, &mut self.layer, &mut self.label] {
+            level.size = level.size.map(|s| s.clamp(*LEGEND_LEVEL_SIZE.start(), *LEGEND_LEVEL_SIZE.end()));
+        }
+    }
+}
+
+/// A legend's levels as a file holds them. What can't be read (a damaged file's) is unset, so the
+/// project opens, and marks them [`LegendStyles::damaged`].
+pub(super) fn de_legend_styles<'de, D: serde::Deserializer<'de>>(d: D) -> Result<LegendStyles, D::Error> {
+    use serde_json::Value;
+    let mut styles = LegendStyles::default();
+    let levels = match Value::deserialize(d)? {
+        Value::Null => return Ok(styles),
+        Value::Object(levels) => levels,
+        _ => return Ok(LegendStyles { damaged: true, ..styles }),
+    };
+    let LegendStyles { title, layer, label, damaged } = &mut styles;
+    let named = [("title", title), ("layer", layer), ("label", label)];
+    // A key not read here, at either depth, is a value left out too: the file's own count of
+    // unknown keys doesn't look under a value read as this one is.
+    *damaged |= levels.keys().any(|k| named.iter().all(|(key, _)| key != k));
+    for (key, level) in named {
+        let mut values = match levels.get(key) {
+            None | Some(Value::Null) => continue,
+            Some(Value::Object(values)) => values.clone(),
+            Some(_) => {
+                *damaged = true;
+                continue;
+            }
+        };
+        match values.remove("bold") {
+            None | Some(Value::Null) => {}
+            Some(Value::Bool(bold)) => level.bold = Some(bold),
+            Some(_) => *damaged = true,
+        }
+        if let Some(size) = values.remove("size").filter(|s| !s.is_null()) {
+            match size.as_f64() {
+                Some(size) => level.size = LegendLevel::own_size(size),
+                None => *damaged = true,
+            }
+        }
+        if let Some(color) = values.remove("color").filter(|c| !c.is_null()) {
+            level.color = serde_json::from_value(color).ok();
+            *damaged |= level.color.is_none();
+        }
+        *damaged |= !values.is_empty();
+    }
+    Ok(styles)
 }
 
 /// Where a text element's lines sit across it.

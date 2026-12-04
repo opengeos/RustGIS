@@ -1288,6 +1288,7 @@
           "layout-chart-stack",
           "layout-chart-facing",
           "layout-chart-outline",
+          "layout-chart-treemap",
           "layout-table-look",
           "layout-table-rows",
           "layout-colorbar-labels",
@@ -1295,6 +1296,8 @@
           "layout-scale-bar-font",
           "layout-scale-bar-halo",
           "layout-north-arrow-halo",
+          "layout-text-halo",
+          "layout-legend-halo",
           "field-generation",
           "field-package",
           "field-conflicts",
@@ -1313,6 +1316,8 @@
           "layout-legend-subtitle",
           "layout-legend-patch-size",
           "layout-legend-font",
+          "layout-legend-level-style",
+          "layout-legend-level-size",
           "layout-legend-nested-sizes",
           "layout-extent-indicators",
           "layout-extent-numbers",
@@ -1344,7 +1349,8 @@
           "layout-publication-crs",
           "shaded-relief-generalize",
           "project-open-layout",
-          "label-obstacles"
+          "label-obstacles",
+          "line-width-by-field"
         ],
         "type": "string"
       },
@@ -1444,6 +1450,7 @@
     "layout-chart-stack",
     "layout-chart-facing",
     "layout-chart-outline",
+    "layout-chart-treemap",
     "layout-table-look",
     "layout-table-rows",
     "layout-colorbar-labels",
@@ -1451,6 +1458,8 @@
     "layout-scale-bar-font",
     "layout-scale-bar-halo",
     "layout-north-arrow-halo",
+    "layout-text-halo",
+    "layout-legend-halo",
     "field-generation",
     "field-package",
     "field-conflicts",
@@ -1469,6 +1478,8 @@
     "layout-legend-subtitle",
     "layout-legend-patch-size",
     "layout-legend-font",
+    "layout-legend-level-style",
+    "layout-legend-level-size",
     "layout-legend-nested-sizes",
     "layout-extent-indicators",
     "layout-extent-numbers",
@@ -1500,7 +1511,8 @@
     "layout-publication-crs",
     "shaded-relief-generalize",
     "project-open-layout",
-    "label-obstacles"
+    "label-obstacles",
+    "line-width-by-field"
   ],
   "x-rustgis-reads-format": 2,
   "x-rustgis-writes-format": 2

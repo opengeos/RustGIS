@@ -1,7 +1,8 @@
 //! Reads the desktop app makes on a thread of its own before a command adds what they read
 //! (#1291 step 3): Add Data's whole-file reads (a raster, a raster GDAL converts, a GeoJSON,
 //! delimited text or spreadsheet read whole, a ZIP or CityJSON/CityGML model's layers, the opening
-//! of a large Shapefile or GeoJSON file read in place, #2446), Repair/Reload Data, Load All
+//! of a large Shapefile or GeoJSON file read in place, #2446), a Parquet file's contents given to
+//! Add Data from file contents (#3539), Repair/Reload Data, Load All
 //! Features, Convert To Annotation's read of a layer read in place, native models or scripts, the
 //! Error Inspector's topology check (#1291), Source File State's hashing of a layer's file, Column Statistics' count of a column, Import QGIS Style's file and images, and Import QGIS Project's import on a copy of the session. [`read_ahead`]
 //! takes what the read needs of the session, [`ReadAhead::run`] reads on the thread, and [`read_land`]
@@ -67,6 +68,42 @@ impl ReadWork {
     pub(crate) fn with_key(mut self, key: String) -> Self {
         self.key = key;
         self
+    }
+
+    /// Makes a second read on the same thread after this one (Add Data's style beside its file),
+    /// for the command to take with [`take_beside`]; its own read is taken as before. A Cancel
+    /// reaches `beside` as it reaches the first read, through the read's progress checks (Add
+    /// Data's style read checks before and after its pictures), and fails the whole read: neither
+    /// lands.
+    pub(crate) fn with_beside<B: Send + 'static>(self, beside: impl FnOnce() -> B + Send + 'static) -> Self {
+        let ReadWork { name, key, work: Work::Blocking(work) } = self;
+        let work = Box::new(move || Box::new(Beside { inner: work(), beside: Box::new(beside()) }) as Answer);
+        ReadWork { name, key, work: Work::Blocking(work) }
+    }
+}
+
+/// A read made beside a command's own ([`ReadWork::with_beside`]).
+#[cfg(not(target_arch = "wasm32"))]
+struct Beside {
+    inner: Box<dyn Any + Send>,
+    beside: Box<dyn Any + Send>,
+}
+
+/// Takes the read made beside the command's own ([`ReadWork::with_beside`]), when it is a `B`,
+/// leaving the command's own read placed for it to take by its key.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn take_beside<B: 'static>(s: &mut Session) -> Option<B> {
+    let Ready { key, value } = s.read_ahead.take()?;
+    match value.downcast::<Beside>() {
+        Ok(both) => {
+            let Beside { inner, beside } = *both;
+            s.read_ahead = Some(Ready { key, value: inner });
+            beside.downcast::<B>().ok().map(|b| *b)
+        }
+        Err(value) => {
+            s.read_ahead = Some(Ready { key, value });
+            None
+        }
     }
 }
 
@@ -317,6 +354,7 @@ pub(crate) const IN_BACKGROUND: &[(&str, &str)] = &[
     ("service.layers", "List Service Layers"),
     ("service.add", "Add Service Layer"),
     ("layer.addData", "Add Data"),
+    ("layer.addDataBytes", "Add Data"),
     ("layer.loadAll", "Load All Features"),
     ("labels.convert", "Convert To Annotation"),
     ("layer.repairSource", "Repair Data Source"),
@@ -381,7 +419,8 @@ pub(crate) fn prepare(s: &mut Session, op: Authorized<CommandOp>, owner: Continu
             let work = None;
             (work, None)
         }
-        "layer.addData" => (super::layer::add_data_ahead(params), None),
+        "layer.addData" => (super::layer::with_style_beside_ahead(params, super::layer::add_data_ahead(params)), None),
+        "layer.addDataBytes" => (super::raster::add_bytes_ahead(params), None),
         "layer.loadAll" => {
             let layer = s.map().layer(s.layer_id(params)?).ok_or("no such layer")?;
             (super::layer::load_all_ahead(s, params), layer.source.clone())
@@ -542,10 +581,16 @@ pub(crate) fn peek<'a, T: 'static>(s: &'a Session, key: &str) -> Option<&'a T> {
     s.read_ahead.as_ref().filter(|r| r.key == key)?.value.downcast_ref()
 }
 
-/// What `read` prepared, when it is a `T`, for a test to look at before it lands.
+/// What `read` prepared, when it is a `T`, for a test to look at before it lands: its own read,
+/// under any read made beside it ([`ReadWork::with_beside`]).
 #[cfg(test)]
 pub(crate) fn prepared<T: 'static>(read: &Read) -> Option<&T> {
-    read.ready.as_ref()?.value.downcast_ref::<T>()
+    let value = &read.ready.as_ref()?.value;
+    #[cfg(not(target_arch = "wasm32"))]
+    if let Some(both) = value.downcast_ref::<Beside>() {
+        return both.inner.downcast_ref::<T>();
+    }
+    value.downcast_ref::<T>()
 }
 
 /// Whether a read is placed for `key`, without taking it.

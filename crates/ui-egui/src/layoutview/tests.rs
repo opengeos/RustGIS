@@ -1933,6 +1933,80 @@ fn a_north_arrow_takes_a_halo_in_the_format_pane() {
     assert_eq!(halo(&h), TextHalo::default());
 }
 
+/// A legend's halo (#3722) is set in the Format pane through layout.update.
+#[test]
+fn a_legend_takes_a_halo_in_the_format_pane() {
+    use egui_kittest::kittest::Queryable;
+    use rustgis_engine::map::layout::{ElementKind, TextHalo};
+    let mut app = RustGisApp::with_sample();
+    app.run("layout.new", json!({"name": "Key", "template": "map"})).unwrap();
+    let li = app.session.active_layout.unwrap();
+    let legend = app.session.project.layouts[li].elements.iter().find(|e| matches!(e.kind, ElementKind::Legend { .. })).unwrap().id;
+    app.layout.selected = Some(legend);
+    let mut fonts = false;
+    let mut h = egui_kittest::Harness::builder().with_size(vec2(1200.0, 1600.0)).build_ui_state(
+        move |ui, app: &mut RustGisApp| {
+            if !fonts {
+                crate::theme::install_fonts(ui.ctx(), &[], None);
+                fonts = true;
+                return;
+            }
+            with_format(app, ui);
+        },
+        app,
+    );
+    h.run_steps(3);
+    let halo = |h: &egui_kittest::Harness<'_, RustGisApp>| match &h.state().session.project.layouts[li].element(legend).unwrap().kind {
+        ElementKind::Legend { halo, .. } => *halo,
+        _ => panic!("a legend"),
+    };
+    assert!(h.query_by_label("Halo width").is_none());
+    h.get_by_label("Halo").click();
+    h.run_steps(3);
+    assert_eq!(halo(&h), TextHalo { on: true, ..TextHalo::default() });
+    assert!(h.query_by_label("Halo width").is_some());
+    h.get_by_label("Automatic");
+    h.state_mut().run("edit.undo", json!({})).unwrap();
+    assert_eq!(halo(&h), TextHalo::default());
+}
+
+/// A text's halo (#3690) is set in the Format pane, its colour and width shown once on.
+#[test]
+fn a_text_takes_a_halo_in_the_format_pane() {
+    use egui_kittest::kittest::Queryable;
+    use rustgis_engine::map::layout::{ElementKind, TextHalo};
+    let mut app = RustGisApp::with_sample();
+    app.run("layout.new", json!({"name": "Text", "template": "map"})).unwrap();
+    let li = app.session.active_layout.unwrap();
+    let text = app.session.project.layouts[li].elements.iter().find(|e| matches!(e.kind, ElementKind::Text { .. })).unwrap().id;
+    app.layout.selected = Some(text);
+    let mut fonts = false;
+    let mut h = egui_kittest::Harness::builder().with_size(vec2(1200.0, 900.0)).build_ui_state(
+        move |ui, app: &mut RustGisApp| {
+            if !fonts {
+                crate::theme::install_fonts(ui.ctx(), &[], None);
+                fonts = true;
+                return;
+            }
+            with_format(app, ui);
+        },
+        app,
+    );
+    h.run_steps(3);
+    let halo = |h: &egui_kittest::Harness<'_, RustGisApp>| match &h.state().session.project.layouts[li].element(text).unwrap().kind {
+        ElementKind::Text { halo, .. } => *halo,
+        _ => panic!("a text"),
+    };
+    assert!(h.query_by_label("Halo width").is_none());
+    h.get_by_label("Halo").click();
+    h.run_steps(3);
+    assert_eq!(halo(&h), TextHalo { on: true, ..TextHalo::default() });
+    assert!(h.query_by_label("Halo width").is_some());
+    h.get_by_label("Automatic");
+    h.state_mut().run("edit.undo", json!({})).unwrap();
+    assert_eq!(halo(&h), TextHalo::default());
+}
+
 /// A scale bar's details are set in the Format pane through layout.update, each one undo step.
 #[test]
 fn a_scale_bar_takes_its_details_in_the_format_pane() {
@@ -3869,6 +3943,100 @@ fn a_capture_keeps_the_text_being_typed() {
         _ => String::new(),
     };
     assert_eq!(text, "Typed");
+}
+
+/// A map frame with a measured grid and two section lines, A and B, in a new layout.
+fn frame_with_grid_and_sections() -> (RustGisApp, usize, u32) {
+    let mut app = RustGisApp::with_sample();
+    app.run("layout.new", json!({"name": "Typing"})).unwrap();
+    let li = app.session.active_layout.unwrap();
+    let frame = app.session.project.layouts[li].elements.iter().find(|e| matches!(e.kind, super::ElementKind::MapFrame { .. })).unwrap().id;
+    app.run("layout.update", json!({"layout": li, "element": frame, "grid": {"type": "measured"}})).unwrap();
+    for _ in 0..2 {
+        app.run("layout.addElement", json!({"layout": li, "kind": "section", "frame": frame})).unwrap();
+    }
+    (app, li, frame)
+}
+
+/// A frame's section names and its grid's CRS.
+fn names_and_crs(app: &RustGisApp, li: usize, frame: u32) -> (Vec<String>, Option<String>) {
+    match &app.session.project.layouts[li].element(frame).unwrap().kind {
+        super::ElementKind::MapFrame { sections, grid, .. } => {
+            (sections.iter().map(|s| s.name.clone()).collect(), grid.as_ref().and_then(|g| g.crs.clone()))
+        }
+        k => panic!("{k:?}"),
+    }
+}
+
+/// A section line's name and a grid's CRS being typed are saved when their element stops being
+/// shown, as the other Format boxes' text is, or refused with the command's reason (#3406).
+#[test]
+fn a_section_lines_typed_name_and_a_grids_crs_are_saved_when_their_element_goes() {
+    let (mut app, li, frame) = frame_with_grid_and_sections();
+    super::follow_project(&mut app);
+    let (names, _) = names_and_crs(&app, li, frame);
+    assert_eq!(names.len(), 2, "{names:?}");
+    let (depth, accepted) = (app.session.undo_depth(), app.session.notice_mark());
+    app.layout.typing.insert((li, frame, "section A".into()), " North ".into());
+    app.layout.typing.insert((li, frame, "crs".into()), " EPSG:25832 ".into());
+    app.layout.drawn = None;
+    super::save_drafts(&mut app);
+    let (saved, crs) = names_and_crs(&app, li, frame);
+    assert_eq!(saved, vec!["North".to_string(), names[1].clone()]);
+    assert_eq!(crs.as_deref(), Some("EPSG:25832"));
+    assert!(app.layout.typing.is_empty());
+    assert_eq!(app.session.undo_depth(), depth + 2, "one step each");
+    assert!(app.session.notices_since(accepted).iter().all(|n| !n.error), "an accepted save raises no error");
+
+    // Unchanged text sends nothing.
+    app.layout.typing.insert((li, frame, "section A".into()), "North".into());
+    app.layout.typing.insert((li, frame, "crs".into()), "EPSG:25832".into());
+    super::save_drafts(&mut app);
+    assert_eq!(app.session.undo_depth(), depth + 2, "unchanged");
+
+    // A refused name (another section line's, in any case) leaves the name and says why.
+    let mark = app.session.notice_mark();
+    let other = saved[1].to_lowercase();
+    app.layout.typing.insert((li, frame, "section A".into()), other);
+    super::save_drafts(&mut app);
+    assert_eq!(names_and_crs(&app, li, frame).0, saved);
+    assert_eq!(app.session.notices_since(mark).iter().filter(|n| n.error).count(), 1);
+    assert!(app.layout.typing.is_empty());
+
+    // A CRS the command refuses stays unchanged and says why, once.
+    let mark = app.session.notice_mark();
+    app.layout.typing.insert((li, frame, "crs".into()), "not a coordinate system".into());
+    super::save_drafts(&mut app);
+    assert_eq!(names_and_crs(&app, li, frame).1.as_deref(), Some("EPSG:25832"));
+    assert_eq!(app.session.notices_since(mark).iter().filter(|n| n.error).count(), 1);
+    assert!(app.layout.typing.is_empty());
+
+    // Emptied, the CRS goes back to the default; the frame being shown keeps its box's text.
+    app.layout.typing.insert((li, frame, "crs".into()), "".into());
+    app.layout.drawn = Some((li, frame));
+    super::save_drafts(&mut app);
+    assert_eq!(names_and_crs(&app, li, frame).1.as_deref(), Some("EPSG:25832"), "still being typed");
+    super::commit_drafts(&mut app);
+    assert_eq!(names_and_crs(&app, li, frame).1, None, "a command that draws the page saves it");
+}
+
+/// A section line removed or a grid turned off between typing and saving: the text has no box to
+/// go to, so it is dropped with the element, nothing is changed and nothing panics (#3406).
+#[test]
+fn a_typed_section_name_or_crs_with_no_box_left_is_dropped() {
+    let (mut app, li, frame) = frame_with_grid_and_sections();
+    super::follow_project(&mut app);
+    let (names, _) = names_and_crs(&app, li, frame);
+    app.session.run("layout.update", &json!({"layout": li, "element": frame, "section": {"name": names[1], "remove": true}})).unwrap();
+    app.session.run("layout.update", &json!({"layout": li, "element": frame, "grid": false})).unwrap();
+    let before = (names_and_crs(&app, li, frame), app.session.undo_depth());
+    app.layout.typing.insert((li, frame, "section B".into()), "Gone".into());
+    app.layout.typing.insert((li, frame, "section Z".into()), "Nowhere".into());
+    app.layout.typing.insert((li, frame, "crs".into()), "EPSG:25832".into());
+    app.layout.drawn = None;
+    super::save_drafts(&mut app);
+    assert_eq!((names_and_crs(&app, li, frame), app.session.undo_depth()), before);
+    assert!(app.layout.typing.is_empty());
 }
 
 /// Text being typed for a layout's element stays that layout's when the layouts change places

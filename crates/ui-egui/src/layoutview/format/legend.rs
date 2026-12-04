@@ -35,6 +35,8 @@ pub(super) fn legend_property_rows(app: &mut RustGisApp, ui: &mut Ui, li: usize,
         patch_height,
         font,
         font_name,
+        color,
+        halo,
         ..
     } = &e.kind
     else {
@@ -200,6 +202,7 @@ pub(super) fn legend_property_rows(app: &mut RustGisApp, ui: &mut Ui, li: usize,
         };
         update(app, change);
     }
+    crate::textform::halo_rows(app, ui, egui::Id::unique(("legend_halo", id)), halo, color.unwrap_or(INK), update);
 }
 
 /// The share of a label box's row its caption takes.
@@ -352,7 +355,7 @@ pub(super) fn legend_layers(
                             ui.add(egui::Label::new(class.unwrap_or(tl!("Label"))).truncate());
                         });
                         if let Some(text) = label_box(app, ui, &key, &current, hint, &name) {
-                            texts.push(field_change(&key.2, text));
+                            texts.push(field_change(&key.2, &current, text));
                         }
                     });
                 };

@@ -16,6 +16,7 @@ mod arcgisui;
 pub mod assistant;
 #[cfg(not(target_arch = "wasm32"))]
 mod assistantkeys;
+pub mod assistantmentions;
 mod assistantpane;
 mod assistantpictures;
 mod autosave;
@@ -203,6 +204,58 @@ pub type Chrome = fn(&mut RustGisApp, &mut egui::Ui);
 /// so a batch opens it before the data that came with it.
 fn replaces_project(name: &str) -> bool {
     rustgis_engine::project::open_command(name) == "project.open" || name.to_ascii_lowercase().ends_with(".rgistemplate")
+}
+
+/// Takes out of `arrived` each QGIS style (`.qml`) picked or dropped together with a file of its
+/// base name (`roads.qml` with `roads.shp`, which arrives as `roads.zip`, or `roads.geojson`), as
+/// QGIS applies a style beside a file when it opens it (#882 piece 15): a picked file has no
+/// folder to look in, so picking both together is how the browser does it. Gives each such file's
+/// base name (lower case) with the style's file name and text. A style with no such file, or one
+/// that isn't text, stays to be opened as it is (and says how a style is applied); so do files a
+/// picker marked for something else. A data file's companions (`.prj`, `.shx` and the like) take
+/// none.
+fn pair_picked_styles(arrived: &mut Vec<(String, Vec<u8>)>) -> std::collections::HashMap<String, (String, String)> {
+    let stem = |name: &str| std::path::Path::new(name).file_stem().map(|s| s.to_string_lossy().to_lowercase());
+    let is_style = |name: &str| !name.starts_with('\u{1}') && name.to_ascii_lowercase().ends_with(".qml");
+    let data: std::collections::HashSet<String> = arrived
+        .iter()
+        .filter(|(name, _)| !name.starts_with('\u{1}') && !is_style(name) && adds_layers(name))
+        .filter_map(|(name, _)| stem(name))
+        .collect();
+    let mut styles = std::collections::HashMap::new();
+    arrived.retain(|(name, bytes)| {
+        let paired = is_style(name).then(|| stem(name)).flatten().filter(|base| data.contains(base) && !styles.contains_key(base));
+        match (paired, std::str::from_utf8(bytes)) {
+            (Some(base), Ok(text)) => {
+                styles.insert(base, (name.clone(), text.to_string()));
+                false
+            }
+            _ => true,
+        }
+    });
+    styles
+}
+
+/// Whether `name` is a data file's companion (`.prj`, `.shx` and the like), which adds no layer of
+/// its own and so takes no QGIS style picked with it ([`pair_picked_styles`]).
+fn is_sidecar(name: &str) -> bool {
+    let ext = std::path::Path::new(name).extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default();
+    ["prj", "cpg", "cst", "shx", "sbn", "sbx", "qmd"].contains(&ext.as_str())
+}
+
+/// Whether a file picked or dropped as `name` is opened by Add Data, so can take a QGIS style
+/// picked with it ([`pair_picked_styles`]): not a project of any kind (RustGIS, QGIS, GeoLibre),
+/// a RustGIS item (a layer file, styles, a task, …) or a data file's companion.
+fn adds_layers(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    rustgis_engine::project::open_command(name) == "layer.addData"
+        && !replaces_project(name)
+        && !is_qgis_project_file(&lower)
+        // RustGIS's own items, notebooks, models and colour ramps, which open as they are (a plain
+        // `.json` is GeoJSON, so it does take one).
+        && !lower.rsplit_once('.').is_some_and(|(_, ext)| ext.starts_with("rgis") || ["ipynb", "cpt"].contains(&ext))
+        && !lower.ends_with(".model.json")
+        && !is_sidecar(name)
 }
 
 /// Files read asynchronously (browser uploads, drops) waiting to be opened: (file name, bytes).
@@ -481,7 +534,8 @@ fn window_turn(left: &std::sync::atomic::AtomicBool) -> Option<std::sync::MutexG
     }
 }
 
-/// Reads a downloaded PDF's page or GRIB file ([`read_download_shared_page`]) on the calling thread, with
+/// Reads a downloaded PDF's page or GRIB file ([`read_download_shared_page`]), or a Parquet file's
+/// rows as `layer.addDownload` with `p` reads them ([`read_download_rows`]), on the calling thread, with
 /// `left` as its Cancel: the reader's progress checks look at it there, between messages and
 /// before each band is laid out, so a GRIB file's read stops once the message or band under way
 /// is done (one message's decode, of at most `max_samples` values, isn't stopped) and gives up
@@ -489,16 +543,22 @@ fn window_turn(left: &std::sync::atomic::AtomicBool) -> Option<std::sync::MutexG
 /// thread (no command's catch reaches it).
 ///
 /// [`read_download_shared_page`]: rustgis_engine::cmd::raster::read_download_shared_page
+/// [`read_download_rows`]: rustgis_engine::cmd::raster::read_download_rows
 #[cfg(not(target_arch = "wasm32"))]
 fn read_download(
     name: &str,
     bytes: &std::sync::Arc<Vec<u8>>,
     (page, place, layers): (Option<&str>, bool, bool),
+    p: &Value,
     left: &std::sync::Arc<std::sync::atomic::AtomicBool>,
 ) -> Result<rustgis_engine::cmd::raster::DownloadRead, String> {
+    use rustgis_engine::cmd::raster;
     let _probe = rustgis_engine::data::progress::install(Some(std::sync::Arc::new(syncmark::Stop(left.clone()))));
     std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        rustgis_engine::cmd::raster::read_download_shared_page(name, bytes.clone(), page, place, layers)
+        if raster::reads_rows(name) {
+            return raster::read_download_rows(name, bytes.clone(), p);
+        }
+        raster::read_download_shared_page(name, bytes.clone(), page, place, layers)
     }))
     .unwrap_or_else(|payload| Err(crate::bug(tl!("Reading the download"), payload.as_ref())))
 }
@@ -1174,6 +1234,9 @@ pub struct UiState {
     pub layers_view: LayersView,
     /// The command an item picked in the browser opens with (web).
     pub pending_open: Option<&'static str>,
+    /// A QGIS style picked or dropped together with the file being opened (web): its file name and
+    /// text, given to that file's Add Data ([`pair_picked_styles`]); taken as it is opened.
+    pub style_with_next: Option<(String, String)>,
     /// The file the project was last saved or opened as (web), which Save downloads again.
     pub web_file: Option<String>,
     /// A project file the user opened is being opened (web): a `project.openText` that succeeds
@@ -1229,6 +1292,10 @@ pub struct UiState {
     /// closed). They take their turns with the windows' reads, and count against their limit.
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) page_reads: Vec<(serviceui::Landed, PageRead, std::sync::Arc<std::sync::atomic::AtomicBool>)>,
+    /// Windows and pages cancelled while their threads were still reading or drawing: each takes a
+    /// place under [`MAX_WINDOW_READS`] until its thread ends (and lets its slot go).
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) windows_ending: Vec<std::sync::Weak<dyn std::any::Any + Send + Sync>>,
     /// PDF downloads waiting for a place among [`UiState::page_reads`] (past
     /// [`MAX_WINDOW_READS`] reads under way), oldest first: the download, its bytes, and its page
     /// to draw ([`rustgis_engine::cmd::raster::download_page`]).
@@ -1435,6 +1502,7 @@ impl Default for UiState {
             pending_marker_image: None,
             pending_layout_picture: false,
             pending_open: None,
+            style_with_next: None,
             web_file: None,
             opening_file: false,
             pending_csv: None,
@@ -1455,6 +1523,8 @@ impl Default for UiState {
             window_reads: Vec::new(),
             #[cfg(not(target_arch = "wasm32"))]
             page_reads: Vec::new(),
+            #[cfg(not(target_arch = "wasm32"))]
+            windows_ending: Vec::new(),
             #[cfg(not(target_arch = "wasm32"))]
             page_queue: Vec::new(),
             service_pages: Vec::new(),
@@ -1618,6 +1688,8 @@ pub struct RustGisApp {
     pub ui: UiState,
     pub map: mapview::MapView,
     pub dialogs: dialogs::Dialogs,
+    /// The Query tab's preview and the last UI pass that requested it.
+    definition_query_count: Option<(u64, matchcount::Count)>,
     pub gp: panes::GpForm,
     /// While a command runs whose file is offered as a download ([`Self::run_offering`]): what is
     /// said once the host takes it.
@@ -2022,6 +2094,7 @@ impl RustGisApp {
             ui,
             map: mapview::MapView::default(),
             dialogs: dialogs::Dialogs::default(),
+            definition_query_count: None,
             gp: panes::GpForm::default(),
             offering: None,
             #[cfg(test)]
@@ -2928,6 +3001,14 @@ impl RustGisApp {
         }
     }
 
+    /// Gives Add Data from contents (`p`) the QGIS style picked with its file ([`pair_picked_styles`]).
+    fn style_with(&mut self, p: &mut Value) {
+        if let Some((file, text)) = self.ui.style_with_next.take() {
+            p["qgisStyleText"] = json!(text);
+            p["qgisStyleFile"] = json!(file);
+        }
+    }
+
     /// Imports a DXF drawing with its own options, leaving unrelated picker commands intact.
     fn import_dxf_bytes(&mut self, name: &str, bytes: &[u8], mut options: Value) -> Result<Value, String> {
         use base64::Engine;
@@ -2996,6 +3077,15 @@ impl RustGisApp {
         .iter()
         .find(|(e, _)| lower.ends_with(e))
         .map(|(_, c)| *c);
+        // A QGIS style opened as data, with no file of its name picked with it: said how it's applied.
+        if self.ui.pending_open.is_none() && item.is_none() && lower.ends_with(".qml") {
+            let e = crate::i18n::fmt(
+                "{name} is a QGIS style: pick it together with its data file, or apply it to a layer with Import QGIS Style",
+                &[("name", name)],
+            );
+            self.session.notify(e.clone(), true);
+            return Err(e);
+        }
         if let Some(cmd) = self.ui.pending_open.filter(|c| c.ends_with(".thumbnail")) {
             use base64::Engine;
             self.ui.pending_open = None;
@@ -3075,6 +3165,7 @@ impl RustGisApp {
                     p[k] = v;
                 }
             }
+            self.style_with(&mut p);
             return self.run("layer.addDataBytes", p);
         }
         let Ok(text) = std::str::from_utf8(bytes) else {
@@ -3095,6 +3186,7 @@ impl RustGisApp {
                     p[k] = v;
                 }
             }
+            self.style_with(&mut p);
             self.run("layer.addDataText", p)
         }
     }
@@ -3845,6 +3937,10 @@ impl RustGisApp {
             }
             if id == "layer.repairSource" {
                 return readjob::run(self, "layer.repairSource", params);
+            }
+            // A Parquet file's contents are decoded, opened and read on a thread of its own (#3539).
+            if id == "layer.addDataBytes" && rustgis_engine::cmd::raster::reads_bytes_ahead(&params) {
+                return readjob::run(self, "layer.addDataBytes", params);
             }
             let archive = match id {
                 "map.reloadTiles" => Some("map.reloadTiles"),
@@ -6985,7 +7081,7 @@ impl RustGisApp {
                 self.landed_failed(landed.id, &landed.url, &landed.params, why.to_string());
             }
             // Those waiting take the places freed, oldest first.
-            while !self.ui.page_queue.is_empty() && self.ui.page_reads.len() + self.ui.window_reads.len() < MAX_WINDOW_READS {
+            while !self.ui.page_queue.is_empty() && self.windows_held() < MAX_WINDOW_READS {
                 let (landed, bytes, page) = self.ui.page_queue.remove(0);
                 // Not started (no thread to be had): it waits at the front for a later frame.
                 if !self.draw_page(landed, bytes, page) {
@@ -7061,8 +7157,9 @@ impl RustGisApp {
         #[cfg(not(target_arch = "wasm32"))]
         let cancelled = cancelled.or_else(|| {
             let i = self.ui.window_reads.iter().position(|d| d.0 == id)?;
-            let (_, url, p, _, left, _) = self.ui.window_reads.remove(i);
+            let (_, url, p, slot, left, _) = self.ui.window_reads.remove(i);
             left.store(true, std::sync::atomic::Ordering::Relaxed);
+            self.ui.windows_ending.push(std::sync::Arc::downgrade(&slot) as std::sync::Weak<dyn std::any::Any + Send + Sync>);
             Some((url, p))
         });
         // A PDF page or GRIB file waiting for its turn gives it up; a GRIB file being read stops
@@ -7071,8 +7168,9 @@ impl RustGisApp {
         #[cfg(not(target_arch = "wasm32"))]
         let cancelled = cancelled.or_else(|| {
             let i = self.ui.page_reads.iter().position(|(l, ..)| l.id == id)?;
-            let (landed, _, left) = self.ui.page_reads.remove(i);
+            let (landed, slot, left) = self.ui.page_reads.remove(i);
             left.store(true, std::sync::atomic::Ordering::Relaxed);
+            self.ui.windows_ending.push(std::sync::Arc::downgrade(&slot) as std::sync::Weak<dyn std::any::Any + Send + Sync>);
             Some((landed.url, landed.params))
         });
         #[cfg(not(target_arch = "wasm32"))]
@@ -7172,6 +7270,14 @@ impl RustGisApp {
         }
     }
 
+    /// The places taken under [`MAX_WINDOW_READS`]: windows being read, pages being drawn, and
+    /// those cancelled whose threads haven't ended yet (those that have give their places back).
+    #[cfg(not(target_arch = "wasm32"))]
+    fn windows_held(&mut self) -> usize {
+        self.ui.windows_ending.retain(|read| read.strong_count() > 0);
+        self.ui.window_reads.len() + self.ui.page_reads.len() + self.ui.windows_ending.len()
+    }
+
     /// Says why a download or a window's read failed, and answers the command waiting for it.
     fn landed_failed(&mut self, id: u64, url: &str, p: &Value, e: String) {
         self.session.request_failed(p, &e);
@@ -7195,9 +7301,10 @@ impl RustGisApp {
         claim: Option<u64>,
         seen: Option<[f64; 4]>,
     ) -> Result<Value, String> {
+        let held = self.windows_held();
         let asked = rustgis_engine::cmd::layer::window_asked_in(&self.session, p, seen).and_then(|asked| {
-            // PDF pages being drawn take places too.
-            if self.ui.window_reads.len() + self.ui.page_reads.len() >= MAX_WINDOW_READS {
+            // PDF pages being drawn take places too, as do cancelled ones whose threads go on.
+            if held >= MAX_WINDOW_READS {
                 return Err(i18n::fmt(
                     "{url}: {count} windows are being read already: ask again once one has been added",
                     &[("url", &rustgis_engine::sources::address_in_message(&url)), ("count", &MAX_WINDOW_READS.to_string())],
@@ -7311,7 +7418,7 @@ impl RustGisApp {
         bytes: Vec<u8>,
         (name, page, place, layers): (String, Option<String>, bool, bool),
     ) -> bool {
-        if self.ui.page_reads.len() + self.ui.window_reads.len() >= MAX_WINDOW_READS {
+        if self.windows_held() >= MAX_WINDOW_READS {
             self.ui.page_queue.push((landed, bytes, (name, page, place, layers)));
             return false;
         }
@@ -7320,6 +7427,8 @@ impl RustGisApp {
         let land = slot.clone();
         let left = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let leaving = left.clone();
+        // A Parquet file's rows are read as its add asks ("fields", "stream").
+        let params = landed.params.clone();
         // Kept here too, so a thread the OS refuses doesn't take the download with it.
         let bytes = std::sync::Arc::new(bytes);
         let mine = bytes.clone();
@@ -7327,7 +7436,7 @@ impl RustGisApp {
             let turn = window_turn(&leaving);
             let read = match turn {
                 // On a thread no command's catch reaches: a bug must not leave it running forever.
-                Some(_) => read_download(&name, &bytes, (page.as_deref(), place, layers), &leaving),
+                Some(_) => read_download(&name, &bytes, (page.as_deref(), place, layers), &params, &leaving),
                 None => Err(tl!("given up before it was read: it was cancelled, or its project was closed").to_string()),
             };
             let bytes = std::sync::Arc::try_unwrap(bytes).unwrap_or_else(|shared| (*shared).clone());
@@ -8039,8 +8148,18 @@ impl RustGisApp {
         // A project first, so the data that arrived with it goes into that project, not the one
         // it replaces, as for desktop drops.
         arrived.sort_by_key(|(name, _)| !replaces_project(name));
+        // A picker waiting for its file (Import QGIS Style, a colour ramp, …) takes the batch's
+        // files as they come, a `.qml` included: nothing is paired then.
+        let styles = if self.ui.pending_open.is_some() { Default::default() } else { pair_picked_styles(&mut arrived) };
+        // The base names whose style went with their file, or was held with it.
+        let mut styled = std::collections::HashSet::new();
         let mut held = 0usize;
         for (name, bytes) in arrived {
+            let base = std::path::Path::new(&name)
+                .file_stem()
+                .map(|s| s.to_string_lossy().to_lowercase())
+                .filter(|_| !name.starts_with('\u{1}') && adds_layers(&name));
+            let style = base.as_ref().and_then(|base| styles.get(base));
             // A picker closed without a choice opens nothing, and still ends its request.
             let cancelled = name.starts_with('\u{1}') && name.ends_with(':');
             if saveprompt::waiting(self) && !cancelled {
@@ -8060,9 +8179,35 @@ impl RustGisApp {
                     self.ui.pending_open = None;
                 }
                 held += 1;
+                // The style picked with it waits with it, counted as a file of its own.
+                if let (Some(base), Some(_)) = (&base, style)
+                    && styled.insert(base.clone())
+                {
+                    held += 1;
+                }
                 continue;
             }
-            let _ = self.open_picked(&name, &bytes);
+            self.ui.style_with_next = style.cloned();
+            let opened = self.open_picked(&name, &bytes);
+            // Taken by the file's Add Data, which added it; left when the file opened a dialog
+            // first (a drawing, Add Delimited Text) or failed to open.
+            if self.ui.style_with_next.take().is_none()
+                && opened.is_ok()
+                && let Some(base) = &base
+                && style.is_some()
+            {
+                styled.insert(base.clone());
+            }
+        }
+        // A style that went with none of its files is said, not dropped.
+        let mut unapplied: Vec<&String> = styles.iter().filter(|(base, _)| !styled.contains(*base)).map(|(_, (file, _))| file).collect();
+        unapplied.sort();
+        for file in unapplied {
+            let text = crate::i18n::fmt(
+                "The QGIS style {file} picked with its file wasn't applied: once its file's layer is added, apply it with Import QGIS Style",
+                &[("file", file)],
+            );
+            self.session.notify(text, false);
         }
         if held == 1 {
             self.session.notify(tl!("Another file wasn't opened: open it again once you've answered about the unsaved changes."), false);
@@ -8242,6 +8387,9 @@ impl RustGisApp {
             egui::CentralPanel::default().frame(egui::Frame::NONE.fill(t.canvas)).show(ui, |ui| {
                 mapview::show(self, ui);
             });
+        }
+        if self.definition_query_count.as_ref().is_some_and(|(pass, _)| *pass != ctx.cumulative_pass_nr()) {
+            self.definition_query_count = None;
         }
         // Text typed into a layout element's field, or a text graphic's, the Format pane no
         // longer shows.
@@ -9742,6 +9890,37 @@ mod record_tests {
         assert_eq!(app.ui.window_reads.len(), crate::MAX_WINDOW_READS);
     }
 
+    /// A window or page cancelled while its thread goes on keeps its place until the thread ends
+    /// (#3539): Cancel doesn't let more threads run than the limit.
+    #[test]
+    #[cfg(not(target_arch = "wasm32"))]
+    fn a_cancelled_window_holds_its_place_until_its_thread_ends() {
+        let mut app = RustGisApp::with_sample();
+        for _ in 0..crate::MAX_WINDOW_READS - 2 {
+            app.ui.window_reads.push((0, String::new(), serde_json::Value::Null, Default::default(), Default::default(), None));
+        }
+        // Each thread holds its slot until it ends.
+        let (window, page) = (app.session.download_started(), app.session.download_started());
+        let window_slot: crate::Slot<Result<rustgis_engine::cmd::layer::CogWindow, String>> = Default::default();
+        let window_thread = window_slot.clone();
+        app.ui.window_reads.push((window, "https://x.org/b.tif".into(), serde_json::Value::Null, window_slot, Default::default(), None));
+        let page_slot: crate::PageRead = Default::default();
+        let page_thread = page_slot.clone();
+        let landed =
+            crate::serviceui::Landed { id: page, url: "https://x.org/c.pdf".into(), params: serde_json::Value::Null, origin: None };
+        app.ui.page_reads.push((landed, page_slot, Default::default()));
+        app.cancel_download(window);
+        app.cancel_download(page);
+        assert_eq!((app.ui.window_reads.len(), app.ui.page_reads.len()), (crate::MAX_WINDOW_READS - 2, 0));
+        let e = app.run("ui.addUrl", json!({"url": "https://x.org/a.tif", "bbox": [1, 2, 3, 4]})).unwrap_err();
+        assert!(e.contains("16 windows"), "{e}");
+        // Their threads end: their places are given back.
+        drop(window_thread);
+        assert_eq!(app.windows_held(), crate::MAX_WINDOW_READS - 1);
+        drop(page_thread);
+        assert_eq!(app.windows_held(), crate::MAX_WINDOW_READS - 2);
+    }
+
     /// A window still waiting for its turn when its project closes gives up its place at once, and
     /// isn't read (#1330).
     #[test]
@@ -9895,11 +10074,50 @@ mod record_tests {
         bytes.resize(64, 0);
         let bytes = std::sync::Arc::new(bytes);
         let left = std::sync::Arc::new(AtomicBool::new(false));
-        let read = crate::read_download("t.grb", &bytes, (None, true, false), &left).err().unwrap();
+        let read = crate::read_download("t.grb", &bytes, (None, true, false), &serde_json::Value::Null, &left).err().unwrap();
         assert!(!read.contains("cancel"), "{read}");
         left.store(true, Ordering::Relaxed);
-        let cancelled = crate::read_download("t.grb", &bytes, (None, true, false), &left).err().unwrap();
+        let cancelled = crate::read_download("t.grb", &bytes, (None, true, false), &serde_json::Value::Null, &left).err().unwrap();
         assert!(cancelled.to_lowercase().contains("cancel"), "{cancelled}");
+    }
+
+    /// A downloaded Parquet file is read on a thread before it is added, as a PDF's page is drawn
+    /// (#3539): its table lands with the columns its add asked for.
+    #[test]
+    #[cfg(not(target_arch = "wasm32"))]
+    fn a_downloaded_parquet_table_is_read_off_the_frame() {
+        use rustgis_engine::data::{Dataset, Feature, Field, FieldType, GeometryType, Value as V};
+        let mut ds = Dataset::new("t", GeometryType::None, vec![Field::new("a", FieldType::Integer), Field::new("b", FieldType::Text)]);
+        for i in 0..3u64 {
+            ds.features.push(Feature { id: i + 1, geometry: None, attrs: vec![V::Int(i as i64), V::Text("x".into())] });
+        }
+        let bytes = rustgis_engine::data::source::parquet::write(&ds).unwrap();
+        let mut app = RustGisApp::with_sample();
+        let (id, url) = (app.session.download_started(), "https://x.org/t.parquet");
+        app.ui.downloads.push(crate::Download {
+            id,
+            url: url.into(),
+            params: json!({"url": url, "fields": ["a"]}),
+            slot: std::sync::Arc::new(std::sync::Mutex::new(Some(Ok(bytes)))),
+            progress: Default::default(),
+            reach: Default::default(),
+        });
+        // The read waits for its turn while this test holds it, so it can't land before it is looked at.
+        let reading = crate::WINDOW_TURN.lock().unwrap_or_else(|e| e.into_inner());
+        app.poll_data_downloads();
+        assert_eq!(app.ui.page_reads.len(), 1, "read off the frame");
+        let tables = |app: &RustGisApp| app.session.project.tables.iter().filter(|t| t.dataset.name == "t").count();
+        assert_eq!(tables(&app), 0);
+        drop(reading);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while !app.ui.page_reads.is_empty() {
+            assert!(std::time::Instant::now() < deadline, "the table wasn't read");
+            app.poll_data_downloads();
+            std::thread::sleep(std::time::Duration::from_millis(20)); // test-wait: the read's thread result, which has no signal of its own
+        }
+        let table = app.session.project.tables.iter().find(|t| t.dataset.name == "t").expect("the table is added");
+        let fields: Vec<&str> = table.dataset.fields.iter().map(|f| f.name.as_str()).collect();
+        assert_eq!((fields, table.dataset.features.len()), (vec!["a"], 3));
     }
 
     /// A PDF download's page waiting for its turn to be drawn is cancelled like a download: taken
@@ -10337,6 +10555,13 @@ mod record_tests {
         cache::wait(std::time::Duration::from_secs(5));
         app.poll_data_downloads();
         reply.join().unwrap();
+        // Read on a thread first, as a PDF's page is drawn (#3539).
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while !app.ui.page_reads.is_empty() {
+            assert!(std::time::Instant::now() < deadline, "the table wasn't read");
+            app.poll_data_downloads();
+            std::thread::sleep(std::time::Duration::from_millis(20)); // test-wait: the read's thread result, which has no signal of its own
+        }
         let table = app.session.project.tables.iter().find(|t| t.name == "kept").expect("the table");
         let names: Vec<&str> = table.fields.iter().map(|f| f.name.as_str()).collect();
         assert_eq!(names, ["b"]);
@@ -10741,6 +10966,34 @@ mod record_tests {
         assert_eq!(origin, Some(&json!("Open Data")));
         assert!(app.ui.table_reads.is_empty());
         assert_eq!(held.lock().unwrap().len(), 1, "its download asked for the file");
+    }
+
+    /// A table read by range that fails, or whose whole download can't start, says so, and the
+    /// connection it came from goes no further: the next file added isn't named under it (#3539).
+    #[test]
+    fn a_failed_table_read_leaves_its_connection_behind() {
+        let mut app = RustGisApp::with_sample();
+        let url = "https://example.com/t.parquet".to_string();
+        let failed = app.session.download_started();
+        let params = json!({"url": url, "fields": ["a"], "_origin": "Open Data"});
+        let read = |id, probe: serde_json::Value, error: &str| crate::TableRead {
+            id,
+            url: url.clone(),
+            probe,
+            params: params.clone(),
+            slot: std::sync::Arc::new(std::sync::Mutex::new(Some(Err(error.to_string())))),
+        };
+        app.ui.table_reads.push(read(failed, params.clone(), "t: the file is broken"));
+        // Past the read's budget, its whole download is asked for with an address that is refused.
+        let refused = app.session.download_started();
+        let over = format!("t: the columns read are 300 MB of the file, {}", rustgis_engine::data::source::parquet::OVER_BUDGET);
+        app.ui.table_reads.push(read(refused, json!({"url": "ftp://example.com/t.parquet"}), &over));
+        app.poll_data_downloads();
+        let errors: Vec<&str> = app.session.notices.iter().filter(|n| n.error).map(|n| n.text.as_str()).collect();
+        assert!(errors.iter().any(|e| e.contains("t: the file is broken")), "{errors:?}");
+        assert_eq!(errors.len(), 2, "{errors:?}");
+        assert!(app.ui.table_reads.is_empty() && app.ui.downloads.is_empty());
+        assert_eq!(crate::connectiontree::take_origin(&mut app), None);
     }
 
     /// A table read by range is shown in the status bar with its Cancel, as a download is (#3539).
@@ -11870,6 +12123,101 @@ mod peer_output_tests {
             assert_ne!(h.state().session.map().name, "Unsaved Map", "{file}: project should be replaced after Don't Save");
             assert_eq!(h.state().ui.web_file.as_deref(), expected_web_file, "{file}: web_file after deferred replacement");
         }
+    }
+
+    /// A QGIS style picked or dropped together with a file of its base name (web, #882 piece 15) is
+    /// applied to that file's layer, not opened as a file of its own; one picked alone, one of
+    /// another name and files a picker marked for something else are left as they were.
+    #[test]
+    fn a_style_picked_with_its_file_is_applied_to_it() {
+        let points = r#"{"type":"FeatureCollection","features":[{"type":"Feature","geometry":{"type":"Point","coordinates":[1,2]},"properties":{}}]}"#;
+        let qml = r#"<qgis version="3.40.0"><layerOpacity>0.4</layerOpacity></qgis>"#;
+        let file = |name: &str, text: &str| (name.to_string(), text.as_bytes().to_vec());
+        let mut arrived = vec![
+            file("Roads.QML", qml),
+            file("roads.geojson", points),
+            file("lone.qml", qml),
+            file("other.geojson", points),
+            file(&format!("{SCRIPT_PICK}rivers.qml"), qml),
+            file("rivers.geojson", points),
+            file("lakes.qml", qml),
+            file("lakes.prj", "GEOGCS[]"),
+            file("town.qml", qml),
+            file("town.qgz", "PK"),
+            file("parcels.qml", qml),
+            file("parcels.json", points),
+            file("work.qml", qml),
+            file("work.rgislyr", "{}"),
+        ];
+        let styles = pair_picked_styles(&mut arrived);
+        let mut paired: Vec<_> = styles.keys().collect();
+        paired.sort();
+        assert_eq!(paired, ["parcels", "roads"], "a plain .json is data; a RustGIS layer file isn't");
+        assert_eq!(styles["roads"], ("Roads.QML".to_string(), qml.to_string()));
+        let left: Vec<&str> = arrived.iter().map(|(name, _)| name.as_str()).collect();
+        assert_eq!(
+            left,
+            [
+                "roads.geojson",
+                "lone.qml",
+                "other.geojson",
+                &format!("{SCRIPT_PICK}rivers.qml"),
+                "rivers.geojson",
+                "lakes.qml",
+                "lakes.prj",
+                "town.qml",
+                "town.qgz",
+                "parcels.json",
+                "work.qml",
+                "work.rgislyr"
+            ],
+            "a companion (.prj), a project (.qgz) and a RustGIS item take no style"
+        );
+
+        let mut app = RustGisApp::with_sample();
+        let inbox = Inbox::default();
+        app.services.inbox = Some(inbox.clone());
+        let mut h = egui_kittest::Harness::builder().with_size(egui::vec2(1400.0, 860.0)).with_max_steps(64).build_ui_state(
+            |ui, app: &mut RustGisApp| {
+                let ctx = ui.ctx().clone();
+                app.logic(&ctx);
+                app.ui(ui);
+            },
+            app,
+        );
+        let layers = h.state().session.map().layers.len();
+        inbox.lock().unwrap().extend([file("sites.qml", qml), file("sites.geojson", points)]);
+        h.step();
+        let map = h.state().session.map();
+        assert_eq!(map.layers.len(), layers + 1, "the style isn't opened as a file of its own");
+        assert_eq!(map.layers.iter().find(|l| l.name == "sites").map(|l| l.transparency), Some(60.0));
+        assert!(h.state().ui.style_with_next.is_none());
+
+        // A drawing opens Import DXF first: its style isn't applied, and that is said.
+        let mark = h.state().session.notice_mark();
+        inbox.lock().unwrap().extend([file("plan.qml", qml), file("plan.dxf", "0\nEOF\n")]);
+        h.step();
+        let said: Vec<_> = h.state().session.notices_since(mark).iter().map(|n| n.text.clone()).collect();
+        assert!(said.iter().any(|t| t.contains("plan.qml picked with its file wasn't applied")), "{said:?}");
+        assert!(h.state().ui.style_with_next.is_none());
+
+        // A file that doesn't open: its style isn't applied either, and that is said.
+        let mark = h.state().session.notice_mark();
+        inbox.lock().unwrap().extend([file("broken.qml", qml), file("broken.geojson", "{not json")]);
+        h.step();
+        let said: Vec<_> = h.state().session.notices_since(mark).iter().map(|n| n.text.clone()).collect();
+        assert!(said.iter().any(|t| t.contains("broken.qml picked with its file wasn't applied")), "{said:?}");
+
+        // Import QGIS Style waiting for its file takes the dropped `.qml`, paired with nothing.
+        h.state_mut().ui.pending_open = Some("style.importQgis");
+        inbox.lock().unwrap().extend([file("parks.qml", qml), file("parks.geojson", points)]);
+        h.step();
+        assert!(h.state().ui.pending_open.is_none(), "the waiting request took a file");
+        assert!(h.state().session.map().layers.iter().any(|l| l.name == "parks"), "the data file is still added");
+
+        // A style opened alone as data says how a style is applied.
+        let error = h.state_mut().open_bytes("lone.qml", qml.as_bytes()).unwrap_err();
+        assert!(error.contains("pick it together with its data file"), "{error}");
     }
 
     /// While the save prompt asks about replacing the project, a second project file opened is

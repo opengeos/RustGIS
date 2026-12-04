@@ -1691,6 +1691,7 @@ impl Session {
         for text in label_notices {
             session.notify_text(text, false);
         }
+        session.say_unread_styles();
         // A project opened: its layers keep new ids above those field packages hold.
         session.keep_field_floors();
         session
@@ -3757,6 +3758,28 @@ impl Session {
     pub fn notify_redacted(&mut self, text: rustgis_data::diagnostics::Redacted, error: bool) {
         use rustgis_data::diagnostics::Severity;
         self.notice_redacted(text, if error { Severity::Error } else { Severity::Info });
+    }
+
+    /// Says, once, the legends a read of the project or of a layout file left levels of unset.
+    pub(crate) fn say_styles_unread(&mut self, legends: usize) {
+        let count = u32::try_from(legends).unwrap_or(u32::MAX);
+        self.notify_counted(Some(rustgis_data::loss::LossCode::DroppedValue), crate::project::STYLES_UNREAD, count);
+    }
+
+    /// Says, once, the layout elements a read couldn't take a halo of in full, naming their
+    /// layouts.
+    pub(crate) fn say_halos_unread(&mut self, layouts: &[(String, usize)]) {
+        if let Some(text) = crate::project::halos_unread_notice(layouts) {
+            self.notify_loss(rustgis_data::loss::LossCode::DroppedValue, text);
+        }
+    }
+
+    /// [`Session::say_styles_unread`] and [`Session::say_halos_unread`] of the project just read.
+    pub(crate) fn say_unread_styles(&mut self) {
+        let legends = std::mem::take(&mut self.project.styles_unread);
+        self.say_styles_unread(legends);
+        let layouts = std::mem::take(&mut self.project.halos_unread);
+        self.say_halos_unread(&layouts);
     }
 
     /// Counts a notice that remains true after rollback. Only static templates with `{n}` enter

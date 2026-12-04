@@ -112,6 +112,7 @@ pub const CAPABILITIES: &[&str] = &[
     "layout-chart-stack",
     "layout-chart-facing",
     "layout-chart-outline",
+    "layout-chart-treemap",
     "layout-table-look",
     "layout-table-rows",
     "layout-colorbar-labels",
@@ -119,6 +120,8 @@ pub const CAPABILITIES: &[&str] = &[
     "layout-scale-bar-font",
     "layout-scale-bar-halo",
     "layout-north-arrow-halo",
+    "layout-text-halo",
+    "layout-legend-halo",
     "field-generation",
     "field-package",
     FIELD_CONFLICTS,
@@ -137,6 +140,8 @@ pub const CAPABILITIES: &[&str] = &[
     "layout-legend-subtitle",
     "layout-legend-patch-size",
     "layout-legend-font",
+    "layout-legend-level-style",
+    "layout-legend-level-size",
     "layout-legend-nested-sizes",
     "layout-extent-indicators",
     "layout-extent-numbers",
@@ -169,6 +174,7 @@ pub const CAPABILITIES: &[&str] = &[
     "shaded-relief-generalize",
     PROJECT_OPEN_LAYOUT,
     "label-obstacles",
+    LINE_WIDTH_BY_CAPABILITY,
 ];
 /// An offline area keeping the versions that lost a sync or a Bring Back
 /// (`OfflineArea::conflicts`, #2468): an older reader would save it again without them.
@@ -187,6 +193,9 @@ pub(crate) const PROJECT_OPEN_LAYOUT: &str = "project-open-layout";
 pub(crate) const DBF_ENCODING: &str = "dbf-encoding";
 /// Independent marker sizes alongside classified point colours (`Layer::size_by`).
 pub(crate) const SIZE_BY_CAPABILITY: &str = "classified-point-size";
+/// Line widths from a numeric field (`Layer::size_by` on a line layer, #3684): an older reader
+/// would keep the mapping unused and draw every line at its symbol's width.
+pub(crate) const LINE_WIDTH_BY_CAPABILITY: &str = "line-width-by-field";
 /// The most entries a document's `requires` may list: past it the document is refused without
 /// the rest being read.
 pub(crate) const MAX_REQUIRES: usize = 256;
@@ -468,6 +477,14 @@ pub struct Project {
     /// Read-time adjustments (labels, diagrams, layouts), consumed by the session and never saved.
     #[serde(skip)]
     pub(crate) read_notices: Vec<(ReadPart, NoticeText)>,
+    /// Legends a read left levels of unset ([`STYLES_UNREAD`]), consumed by the session with
+    /// `read_notices` and never saved.
+    #[serde(skip)]
+    pub(crate) styles_unread: usize,
+    /// The layouts a read couldn't take halos in as given, each with how many of its elements
+    /// ([`halos_unread_notice`]), consumed likewise.
+    #[serde(skip)]
+    pub(crate) halos_unread: Vec<(String, usize)>,
     /// The format read from disk; serialization always declares the current writer's format.
     #[serde(default = "format", serialize_with = "write_format")]
     pub format: u32,
@@ -1371,6 +1388,8 @@ impl Project {
         Project {
             first_layer: FirstLayerSeen::default(),
             read_notices: Vec::new(),
+            styles_unread: 0,
+            halos_unread: Vec::new(),
             format: FORMAT,
             name: name.into(),
             origin_id: String::new(),
@@ -1638,6 +1657,10 @@ impl Project {
         let mut repairs = Vec::new();
         for l in &mut self.layouts {
             let r = l.clamp();
+            self.styles_unread = self.styles_unread.saturating_add(r.styles_unread);
+            if r.halos_unread > 0 {
+                self.halos_unread.push((l.name.clone(), r.halos_unread));
+            }
             if !r.is_empty() {
                 repairs.push((l.name.clone(), r));
             }
@@ -2865,6 +2888,25 @@ impl Repaired {
     }
 }
 
+/// The loss said for legends whose levels a read left unset (#3676), counted.
+pub(crate) const STYLES_UNREAD: &str =
+    "{n} legend(s) whose title, layer-name or label weight, colour or size couldn't be read were left unset";
+
+/// The loss said for layout elements whose halo a read couldn't take in full (#3722): how many,
+/// and in which of `layouts`, each given with its count. `None` when there are none.
+pub(crate) fn halos_unread_notice(layouts: &[(String, usize)]) -> Option<NoticeText> {
+    let mut halos = Tally::default();
+    for (name, n) in layouts {
+        halos.add(*n, name);
+    }
+    (halos.count > 0).then(|| {
+        NoticeText::format(
+            "{n} layout element(s) had halo settings that couldn't be read as given, left at their defaults or brought into range (in {places})",
+            [("n", halos.count.to_string().into()), ("places", halos.places())],
+        )
+    })
+}
+
 /// One notice per kind of change [`Project::repair`] made to the layouts of a project read from
 /// its file: layouts beyond the limit, elements brought into range or removed, page settings.
 pub(crate) fn layout_notices(
@@ -2960,6 +3002,8 @@ impl Durable for Project {
         let Self {
             first_layer: _,
             read_notices: _,
+            styles_unread: _,
+            halos_unread: _,
             format: _,
             name: _,
             origin_id: _,

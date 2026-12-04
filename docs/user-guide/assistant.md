@@ -44,6 +44,12 @@ message box is empty or showing a recalled message. Drag the grip above it to re
 **Stop** ends the current assistant run; background local-agent threads have their own Stop
 controls.
 
+Type `@` in the message box and pick a layer by name. For example, `@Countries` refers to
+Countries and `@"Major Roads"` refers to Major Roads. The mention stays in your message as text.
+When you send it, the Assistant gives the provider the named layer's type, feature count, fields
+and extent where available. You can type the same syntax with `rustgis-cli ask`. An unknown layer
+name stays in the message as typed.
+
 From the command line, `rustgis-cli ask` sends one request (see
 [Command Line](../cli.md#asking-the-ai-assistant)).
 
@@ -54,7 +60,7 @@ From the command line, `rustgis-cli ask` sends one request (see
 | Level | Runs without asking | Still asks |
 | --- | --- | --- |
 | **Ask** | Project edits | Files, the internet, SQL, scripts, tasks, notebooks, models, plugins, app settings and replacing the project |
-| **Project folder** | Also Add Data (and listing a file's layers or columns) for files in the saved project's folder, and Export Map, Export Features and Export Table to new files there | Everything else Ask asks about: overwriting a file, files elsewhere, hidden or linked ones, every other file command, the internet, SQL, scripts and plugins |
+| **Project folder** | Also Add Data with `"qgisStyle": false` (and listing a file's layers or columns) for files in the saved project's folder, and Export Map, Export Features and Export Table to new files there | Everything else Ask asks about: overwriting a file, files elsewhere, hidden or linked ones, every other file command, the internet, SQL, scripts and plugins |
 | **Full access, for this session** | Also file operations with known, ordinary inputs and destinations, the internet, scripts, tasks, notebooks, models and installed plugins | Protected file paths, operations whose file inputs or destinations RustGIS cannot fully identify in advance, SQL queries, and changes to plugins, the GeoLibre tools, connections, sign-ins, saved credentials or app settings. The session log, S3 bucket listings that use a connection, and replacing the project also require approval. |
 
 **Project folder** needs a saved project: it works in the folder holding the `.rgis` file, and the
@@ -121,10 +127,11 @@ In the [touch interface](field-work.md#the-touch-interface) nothing of the assis
 a provider is set up: **Set Up the Assistant**, in the More sheet, chooses the provider, its model
 and its key. Then the bar has an **Assistant** button, which opens the conversation in a sheet.
 Tap the message box to type in the phone's own text field (with its paste, suggestions and
-dictation), then **Send**. The sheet stands half up, to see the map with the conversation, or full
-for reading and typing: the arrow beside its **×** switches, and a swipe up or down on its heading
-moves it a step. Lowered while the assistant works, a strip over the bar says what it is doing and
-has **Stop**; tap its words to raise the sheet again. Approvals are a card with **Allow** and
+dictation). Tap **Done** to pick a layer if the draft ends in an `@` mention, then tap **Send**.
+The sheet stands half up, to see the map with the conversation, or full for reading and typing.
+The arrow beside its **×** switches, and a swipe up or down on its heading moves it a step.
+Lowered while the assistant works, a strip over the bar says what it is doing and has **Stop**.
+Tap its words to raise the sheet again. Approvals are a card with **Allow** and
 **Decline**. The [Access](#access) buttons are above the message box. With Full access, the
 sheet shows a warning and **Back to Ask**. The gear in the heading opens settings. Set up ChatGPT
 sign-in in the desktop interface.
