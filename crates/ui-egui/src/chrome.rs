@@ -1040,7 +1040,7 @@ pub fn shortcuts(app: &mut RustGisApp, ctx: &egui::Context) {
                 if back && *key == Key::Backspace && modifiers.is_none() {
                     run.push((SKETCH_BACK.into(), Value::Null, pane));
                 } else if undo(*modifiers, *key) {
-                    run.push(("edit.undo".into(), Value::Null, pane));
+                    run.push((SKETCH_UNDO.into(), Value::Null, pane));
                 } else {
                     return true;
                 }
@@ -1254,11 +1254,21 @@ pub fn late_keys(app: &mut RustGisApp, ctx: &egui::Context) {
 /// vertex off. Not a command id.
 const SKETCH_BACK: &str = "sketch vertex back";
 
+/// What [`run_keys`] runs for Undo while a line or polygon is being drawn: it takes the last
+/// vertex off, or undoes the project's last change once none is left. Not a command id.
+const SKETCH_UNDO: &str = "sketch vertex undo";
+
 /// Runs the commands of the keys pressed, each with the pane that was in use as its key went
 /// down: what a key does depends on the tool, the view and the pane.
 fn run_keys(app: &mut RustGisApp, ctx: &egui::Context, run: &[(String, Value, Pane)]) {
     for (id, p, pane) in run {
         let (id, p, pane) = (id.as_str(), p.clone(), *pane);
+        // Undo taken while drawing: the last vertex, else the project's last change, as ever.
+        let id = match id {
+            SKETCH_UNDO if app.map.remove_last_sketch_vertex() => continue,
+            SKETCH_UNDO => "edit.undo",
+            id => id,
+        };
         if id == "tool.set" {
             app.map.cancel_sketch();
             app.layout.cancel_tool();
@@ -1309,9 +1319,7 @@ fn run_keys(app: &mut RustGisApp, ctx: &egui::Context, run: &[(String, Value, Pa
             app.map.remove_last_sketch_vertex();
             continue;
         }
-        if id == "edit.undo" && app.session.active_layout.is_none() && !app.mb.shown() && app.map.remove_last_sketch_vertex() {
-            continue;
-        }
+
         // In the layer list, Delete removes the layers picked there, never the features selected
         // on the map, a layout's element or a vertex (#2945).
         if id == "edit.delete" && pane == Pane::Layers {
@@ -3001,15 +3009,7 @@ mod tests {
     /// project's last change; with no vertex left, Undo undoes as ever (#3738).
     #[test]
     fn backspace_and_undo_take_off_the_last_sketch_vertex() {
-        let mut app = RustGisApp::with_sample();
-        let (id, before) = app.session.map().layers.first().map(|l| (l.id, l.name.clone())).unwrap();
-        app.run("layer.rename", json!({"layer": id, "name": "Renamed"})).unwrap();
-        app.run("tool.set", json!({"tool": "measure"})).unwrap();
-        for x in 0..3 {
-            app.map.add_sketch_point_for_tests(rustgis_engine::geom::Coord::new(f64::from(x), 0.0));
-        }
-        let mut h = egui_kittest::Harness::builder().build_ui_state(|ui, app: &mut RustGisApp| shortcuts(app, ui.ctx()), app);
-        h.run();
+        let (mut h, before) = sketch_harness(3);
         h.key_press(Key::Backspace);
         h.run();
         assert_eq!(h.state().map.sketch_len(), 2);

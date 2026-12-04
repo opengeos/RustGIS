@@ -857,6 +857,7 @@ impl MapView {
             self.drag = None;
         }
     }
+
     /// Takes the last vertex off an unfinished line or polygon sketch (Backspace, or Undo while
     /// drawing). `false` when there is none to take: no sketch, or a finished measurement.
     pub fn remove_last_sketch_vertex(&mut self) -> bool {
