@@ -295,10 +295,10 @@ fn pump(shared: &Arc<Mutex<Pending>>) {
                 match result {
                     Err(error) => state.error = Some(error),
                     Ok(true) => {
-                        if let (Some(scan), Some(work)) = (&mut state.scan, state.reducing.take()) {
-                            if let Err(error) = scan.accept(work.sums, work.count, work.rounded) {
-                                state.error = Some(error);
-                            }
+                        if let (Some(scan), Some(work)) = (&mut state.scan, state.reducing.take())
+                            && let Err(error) = scan.accept(work.sums, work.count, work.rounded)
+                        {
+                            state.error = Some(error);
                         }
                     }
                     Ok(false) => {}
