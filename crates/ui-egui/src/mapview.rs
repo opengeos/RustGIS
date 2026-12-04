@@ -6371,6 +6371,7 @@ mod tests {
             z_factor: 1.0,
             shadow,
             sky: 0.0,
+            texture: 0.0,
             fill: 0.0,
             rock: None,
             ambient: None,

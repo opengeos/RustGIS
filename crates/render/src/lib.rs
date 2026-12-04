@@ -5921,9 +5921,11 @@ fn render_frame(
                     rustgis_map::raster::CastShadows::None => None,
                 };
                 let (shadow, sky) = (lit(rl.cast_shadows(false, owner, shadows_landed)), lit(rl.sky_view(false, owner, shadows_landed)));
+                let texture = lit(rl.texture_light(false, owner, shadows_landed));
                 let light = raster::Lights {
                     shadow: shadow.as_deref().map(Vec::as_slice),
                     sky: sky.as_deref().map(Vec::as_slice),
+                    texture: texture.as_deref().map(Vec::as_slice),
                     water: lake_light.as_deref(),
                 };
                 // Read in place: the part in view, at the level the view needs.
@@ -10726,7 +10728,7 @@ pub(crate) fn frame_with_shadows_to_come<T>(f: impl FnOnce() -> T) -> (T, bool) 
     (out, to_come)
 }
 
-/// Waits for the cast shadows and sky of the map's Shaded Relief layers drawn in `view` (visible, in
+/// Waits for the cast shadows, sky and texture of the map's Shaded Relief layers drawn in `view` (visible, in
 /// their and their groups' scale range at the view's centre or, tilted, at one of its bands, as
 /// `render_pass` draws them), as an export does (it runs off the interface's thread); the wait
 /// gives up when the run is cancelled.
@@ -10740,6 +10742,7 @@ fn wait_for_cast_shadows(map: &Map, view: &View) {
             let owner = (map.instance_id(), layer.instance_id());
             rl.cast_shadows(true, owner, shadows_landed);
             rl.sky_view(true, owner, shadows_landed);
+            rl.texture_light(true, owner, shadows_landed);
         }
     }
 }
@@ -14662,6 +14665,7 @@ mod tests {
                 z_factor: 1.0,
                 shadow,
                 sky: 0.0,
+                texture: 0.0,
                 fill: 0.0,
                 rock: None,
                 ambient: None,
@@ -14704,6 +14708,7 @@ mod tests {
             z_factor: 1.0,
             shadow: 1.0,
             sky: 0.0,
+            texture: 0.0,
             fill: 0.0,
             rock: None,
             ambient: None,
@@ -14757,6 +14762,7 @@ mod tests {
                 z_factor: 1.0,
                 shadow: 1.0,
                 sky: 0.0,
+                texture: 0.0,
                 fill: 0.0,
                 rock: None,
                 ambient: None,
