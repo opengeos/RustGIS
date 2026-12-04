@@ -153,7 +153,7 @@ pub fn thread_scratch() -> usize {
     scaled(physical().map(|m| m / 4), SCRATCH_FLOOR, SCRATCH_CEILING, 1)
 }
 
-/// Feature storage kept only by undo and redo snapshots. On the desktop the history can use
+/// Estimated memory of Undo and Redo snapshots and data they alone retain. On desktop this is
 /// a quarter of physical memory, from 256 MiB up to 4 GiB. The browser and unknown hosts use
 /// the floor. A phone ([`on_phone`]) plans it from what is free too ([`planned`]), when a
 /// session starts.

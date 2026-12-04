@@ -658,8 +658,6 @@ struct LossNotice {
 /// Further losses are counted in one overflow notice rather than silently discarded.
 const MAX_LOSS_NOTICE_KINDS: usize = 32;
 
-const UNDO_LIMIT: usize = 40;
-
 /// The file a project belongs to, which undo restores with it.
 #[derive(PartialEq, Eq)]
 struct ProjectFiles {
@@ -2468,10 +2466,11 @@ impl Session {
                 self.undo.splice(0..0, aside.undo);
                 if redo {
                     self.redo.splice(0..0, aside.redo);
+                } else if self.depth == 0 && !self.undo_memory.deferred {
+                    // A background edit can add a step and trim before it gives the old steps back.
+                    self.trim_undo_memory();
+                    self.undo_memory.publish(&self.project, &self.undo, &self.redo);
                 }
-                // The edit's own step went in while they were out.
-                let over = self.undo.len().saturating_sub(UNDO_LIMIT);
-                self.undo.drain(..over);
             }
             // Not taken by a copy, but the history changed while a background edit ran (another
             // edit, Undo, trimming): the steps can't follow on from it. Rare, and not about making
@@ -2691,9 +2690,6 @@ impl Session {
                         construction_snapshot,
                         allocations,
                     ));
-                    if self.undo.len() > UNDO_LIMIT {
-                        self.undo.remove(0);
-                    }
                 } else if files.is_some()
                     && let Some(step) = self.undo.last_mut()
                     && step.5.is_none()

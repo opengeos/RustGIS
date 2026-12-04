@@ -1,4 +1,4 @@
-//! Budget for feature allocations retained by live data, Undo/Redo and queued readers.
+//! Budget for Undo/Redo snapshots and data retained by them, the live project and queued readers.
 use crate::{Project, Step, notice_text::NoticeText};
 use rustgis_data::{Coord, Feature, Features, Geometry, Value};
 use std::{
@@ -11,6 +11,9 @@ use std::{
 };
 
 type Key = Weak<Vec<Feature>>;
+
+// Every snapshot occupies a slot in a history stack, even if all its data is shared.
+const STEP_BYTES: usize = size_of::<Step>();
 
 /// The allocation identities in a snapshot. The project keeps the corresponding rows alive.
 pub(crate) type Allocations = Vec<Key>;
@@ -94,10 +97,9 @@ impl Budget {
         self.room_said = false;
     }
 
-    /// Keep a contiguous history around the current state. Count each step's rows and rasters
-    /// (pixels and embedded files); a shared allocation is counted only at its highest-priority
-    /// owner, and what the open project holds costs nothing, so the estimate falls only once its
-    /// last snapshot is evicted.
+    /// Keep a contiguous history around the current state. Count each step's record and its
+    /// rows and rasters (pixels and embedded files). Count each shared data allocation only at its
+    /// highest-priority owner, with no charge for data the open project or a queued reader holds.
     pub(crate) fn trim(&mut self, live: &Project, undo: &mut Vec<Step>, redo: &mut Vec<Step>) -> Option<NoticeText> {
         let mut seen: HashSet<_> = rows(live).map(|features| features.allocation_key().as_ptr() as usize).collect();
         seen.extend(self.readers.allocations().iter().map(|key| key.as_ptr() as usize));
@@ -108,7 +110,10 @@ impl Budget {
         let undo_protected = usize::from(!undo.is_empty());
         let mut account = |step: &Step| {
             let rows = self.private_bytes(&step.8, &mut seen) as u64;
-            used = used.saturating_add(rows).saturating_add(raster_bytes(std::iter::once(&step.0), &mut rasters_seen));
+            used = used
+                .saturating_add(STEP_BYTES as u64)
+                .saturating_add(rows)
+                .saturating_add(raster_bytes(std::iter::once(&step.0), &mut rasters_seen));
             used <= self.limit as u64
         };
 
@@ -404,6 +409,7 @@ fn block(bytes: usize) -> usize {
 
 #[cfg(test)]
 mod tests {
+    use super::STEP_BYTES;
     use crate::Session;
     use rustgis_data::{Dataset, Field, FieldType, GeometryType, Value};
     use serde_json::json;
@@ -413,7 +419,7 @@ mod tests {
         let mut data = Dataset::new("rows", GeometryType::Point, vec![Field::new("text", FieldType::Text)]);
         data.push(Some(rustgis_data::Geometry::Point(rustgis_geom::Coord::new(0.0, 0.0))), vec![Value::Text("a".repeat(text_len))]);
         session.map_mut().add_layer(rustgis_map::Layer::new(0, data));
-        session.undo_memory.limit = 2 << 10;
+        session.undo_memory.limit = (2 << 10) + 2 * STEP_BYTES;
         // What the computer has free is left out unless a test sets it, so tests don't depend on
         // what else runs.
         session.undo_memory.free = || None;
@@ -429,14 +435,44 @@ mod tests {
     }
 
     #[test]
+    fn small_edits_can_be_undone_past_forty_steps() {
+        let mut session = session(1);
+        session.undo_memory.limit = 256 << 20;
+        for n in 0..45 {
+            edit(&mut session, &n.to_string());
+        }
+        assert_eq!(session.undo_depth(), 45);
+        for _ in 0..45 {
+            session.run("edit.undo", &json!({})).unwrap();
+        }
+        assert_eq!(value(&session), &Value::Text("a".into()));
+        assert!(!session.can_undo());
+    }
+
+    #[test]
+    fn steps_with_shared_rows_still_count_against_the_budget() {
+        let mut session = session(1);
+        session.undo_memory.limit = 2 * STEP_BYTES;
+        let mark = session.notice_mark();
+        for visible in [false, true, false, true, false] {
+            session.run("layer.visibility", &json!({"layer": "rows", "visible": visible})).unwrap();
+        }
+        assert_eq!(session.undo_depth(), 2);
+        let notices = session.notices_since(mark);
+        assert_eq!(notices.len(), 1, "{notices:?}");
+        assert!(notices[0].text.contains("older steps are dropped"), "{notices:?}");
+    }
+
+    #[test]
     fn shared_snapshots_are_counted_once_and_dropping_is_said_once() {
         let mut session = session(1024);
+        session.undo_memory.limit = (2 << 10) + 3 * STEP_BYTES;
         let mark = session.notice_mark();
         for visible in [false, true] {
             session.run("layer.visibility", &json!({"layer": "rows", "visible": visible})).unwrap();
         }
-        let b = "b".repeat(1024);
-        let c = "c".repeat(1024);
+        let b = "b".repeat(1024 + 2 * STEP_BYTES);
+        let c = "c".repeat(b.len());
         edit(&mut session, &b);
         assert_eq!(session.undo_depth(), 3);
         assert!(session.notices_since(mark).is_empty());
