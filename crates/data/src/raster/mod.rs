@@ -1616,6 +1616,10 @@ fn read_path_placing(path: &Path, world: bool) -> Result<Raster> {
     if world && matches!(ext.as_str(), "tif" | "tiff" | "png" | "jpg" | "jpeg") {
         r = apply_world_file(path, r);
     }
+    // Asked once the world file has had its say: a picture it places lost nothing.
+    if !r.georeferenced && matches!(ext.as_str(), "png" | "jpg" | "jpeg") {
+        r.lost.extend(unused_gps(&jpeg_head(path)));
+    }
     r.source = Some(path.display().to_string());
     Ok(r)
 }
@@ -1844,6 +1848,30 @@ fn read_path_with_placing(path: &Path, subdataset: Option<&str>, crs: Option<&st
     let mut r = read_path_placing(path, world)?;
     r.lost.extend(ignored);
     Ok(r)
+}
+
+/// The start of the file at `path`, as far as a JPEG's EXIF reaches: its segment is at most
+/// 64 KiB and comes first, before the picture. Empty when it can't be read again.
+fn jpeg_head(path: &Path) -> Vec<u8> {
+    use std::io::Read;
+    const HEAD: u64 = 128 << 10;
+    let mut head = Vec::new();
+    match crate::provenance::open(path).and_then(|file| file.take(HEAD).read_to_end(&mut head)) {
+        Ok(_) => head,
+        Err(_) => Vec::new(),
+    }
+}
+
+/// What a picture read without coordinates says of the GPS position its EXIF holds (a JPEG's,
+/// whatever its name says): it is placed over the view or by hand, not there.
+fn unused_gps(head: &[u8]) -> Option<crate::loss::Note> {
+    let (lon, lat) = crate::photo::read_exif(head)?.position?;
+    Some(crate::loss::Note::loss(
+        crate::loss::LossCode::DroppedPhotoPosition,
+        format!(
+            "its GPS position ({lon:.6}, {lat:.6}) wasn't used to place it: a picture read without coordinates takes none from its EXIF"
+        ),
+    ))
 }
 
 /// What reading an SRTM tile or DTED file (`name`) with a subdataset (`"layer"`) or a coordinate
@@ -2206,7 +2234,11 @@ pub fn read_bytes(file_name: &str, bytes: &[u8]) -> Result<Raster> {
             }
         }
         "tif" | "tiff" => geotiff::read(std::io::Cursor::new(bytes), &name),
-        "png" | "jpg" | "jpeg" => read_scan(&name, std::io::Cursor::new(bytes)),
+        "png" | "jpg" | "jpeg" => {
+            let mut r = read_scan(&name, std::io::Cursor::new(bytes))?;
+            r.lost.extend(unused_gps(bytes));
+            Ok(r)
+        }
         "asc" => {
             let text = std::str::from_utf8(bytes).map_err(|_| DataError::Format("not a text file".into()))?;
             ascii::read(text, &name, None)
@@ -3246,6 +3278,44 @@ mod scan_tests {
         let grey = read_bytes("c.png", &grey).unwrap();
         assert_scan(&grey, (3, 2), 1, ColorHint::Gray);
         assert_eq!((grey.data_type.as_str(), grey.bands[0].data.first().copied()), ("UInt16", Some(40_000.0)));
+    }
+
+    /// What `r` says of a GPS position it didn't use.
+    fn gps_notes(r: &Raster) -> Vec<String> {
+        r.lost.iter().filter(|n| n.loss.is_some_and(|l| l.spec().id == "dropped.photo-position")).map(|n| n.text.clone()).collect()
+    }
+
+    /// #3689: a geotagged JPEG read without coordinates says its GPS position wasn't used, from
+    /// a path or from bytes; one a world file places, or with no position, says nothing.
+    #[test]
+    fn a_geotagged_jpeg_read_without_coordinates_says_its_gps_position_was_not_used() {
+        let tagged = crate::photo::example(true, (43.467_157, "N"), (11.885_126, "E"));
+        let said = gps_notes(&read_bytes("g.jpg", &tagged).unwrap());
+        assert_eq!(said.len(), 1, "{said:?}");
+        assert!(said[0].contains("(11.885126, 43.467157)"), "{said:?}");
+        assert_eq!(gps_notes(&read_bytes_page("G.JPEG", &tagged, None, false).unwrap()).len(), 1);
+        for (name, clean) in [
+            ("none.jpg", encode(picture(16, 9, false), image::ImageFormat::Jpeg)),
+            ("nofix.jpg", crate::photo::example(true, (0.0, "N"), (0.0, "E"))),
+            ("none.png", encode(picture(7, 4, false), image::ImageFormat::Png)),
+        ] {
+            assert_eq!(gps_notes(&read_bytes(name, &clean).unwrap()), Vec::<String>::new(), "{name}");
+        }
+
+        let dir = std::env::temp_dir().join(format!("rustgis-3689-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("g.jpg");
+        std::fs::write(&path, &tagged).unwrap();
+        let alone = gps_notes(&read_path(&path).unwrap());
+        std::fs::write(dir.join("g.jgw"), "0.001\n0\n0\n-0.001\n11.8\n43.5\n").unwrap();
+        std::fs::write(dir.join("g.prj"), wkt::to_wkt(Crs::LonLat).unwrap()).unwrap();
+        let placed = read_path(&path).unwrap();
+        let scan = read_path_unplaced(&path, None, None).unwrap();
+        std::fs::remove_dir_all(&dir).ok();
+        assert_eq!(alone.len(), 1, "{alone:?}");
+        assert!(placed.georeferenced);
+        assert_eq!(gps_notes(&placed), Vec::<String>::new());
+        assert_eq!(gps_notes(&scan).len(), 1);
     }
 
     #[test]
