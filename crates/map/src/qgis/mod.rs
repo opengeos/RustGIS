@@ -270,8 +270,10 @@ pub struct Style {
     pub reference_scale: Option<f64>,
     pub labels: Option<Labeling>,
     /// Its polygons raised (QGIS's 2.5D renderer), the height in the layer's units until
-    /// [`Style::check_extrusion`] makes it metres where the layer is added.
-    pub extrusion: Option<crate::effects::Extrusion>,
+    /// [`Style::check_extrusion`] makes it metres where the layer is added; `Some(None)`: a 2.5D
+    /// renderer whose height can't be read, so the polygons lie flat (one the layer had is taken
+    /// off).
+    pub extrusion: Option<Option<crate::effects::Extrusion>>,
     /// What the extrusion draws otherwise than QGIS (its angle, walls, shadow), noted where it was
     /// read and taken back where the layer it goes on lies flat. Import metadata only.
     pub extrusion_notes: Vec<String>,
@@ -585,7 +587,7 @@ impl Style {
         }
         // Only a polygon layer stands up.
         if let Some(x) = self.extrusion.as_ref().filter(|_| layer.geometry_type() == rustgis_data::GeometryType::Polygon) {
-            layer.extrusion = Some(x.clone());
+            layer.extrusion.clone_from(x);
         }
     }
 
@@ -594,7 +596,7 @@ impl Style {
     /// (feet times 0.3048); a layer in degrees, whose height QGIS reads as degrees, or one whose
     /// field is missing (QGIS's height is then empty), lies flat. Noted either way.
     pub fn check_extrusion(&self, layer: &mut crate::Layer, name: &str, report: &mut Report) {
-        let Some(x) = &self.extrusion else { return };
+        let Some(Some(x)) = &self.extrusion else { return };
         let crs = layer.dataset.coord_crs();
         let flat = if layer.geometry_type() != rustgis_data::GeometryType::Polygon {
             "its 2.5D renderer, which raises only polygons".to_string()
@@ -603,6 +605,18 @@ impl Style {
         } else if let Some(f) = x.field.as_deref().filter(|f| layer.dataset.field_index(f).is_none()) {
             format!("its 2.5D height from the field `{f}`, which the layer hasn't: drawn flat")
         } else {
+            // Features whose height is no number, or 0 or less, lie flat (QGIS draws no number
+            // flat, and RustGIS's extrusion rises no lower than the ground): counted, said.
+            if let Some((f, i)) = x.field.as_deref().and_then(|f| Some((f, layer.dataset.field_index(f)?))) {
+                let rows = layer.dataset.features.len();
+                let level = (0..rows).filter(|&r| layer.dataset.value(r, i).as_f64().is_none_or(|v| !(v.is_finite() && v > 0.0))).count();
+                if level > 0 {
+                    report.skipped(
+                        name,
+                        format!("the 2.5D height of {level} of {rows} features, whose `{f}` is no number above 0: drawn flat"),
+                    );
+                }
+            }
             let unit = crs.metres_per_unit();
             if let Some(l) = layer.extrusion.as_mut()
                 && unit != 1.0

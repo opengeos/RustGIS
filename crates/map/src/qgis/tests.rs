@@ -4015,7 +4015,7 @@ fn a_two_and_a_half_d_renderer_is_an_extrusion() {
 
     // A number, QGIS's default angle, shading and shadow on, its default colours.
     let (s, report) = read("renderer-25dRenderer-height-number.qml");
-    let x = s.extrusion.clone().unwrap();
+    let x = s.extrusion.clone().flatten().unwrap();
     assert_eq!((x.field.as_deref(), x.height, x.factor, x.lighting, x.shadows), (None, 25.0, 1.0, true, true));
     let Some(Renderer::Single(sym)) = &s.renderer else { panic!("{:?}", s.renderer) };
     assert_eq!(sym.fill, Rgba::rgb(177, 169, 124), "the roofs' colour");
@@ -4033,7 +4033,7 @@ fn a_two_and_a_half_d_renderer_is_an_extrusion() {
 
     // A field times a number, its own colours, no shading, no shadow.
     let (s, report) = read("renderer-25dRenderer-height-field-custom.qml");
-    let x = s.extrusion.clone().unwrap();
+    let x = s.extrusion.clone().flatten().unwrap();
     assert_eq!((x.field.as_deref(), x.factor, x.lighting, x.shadows), (Some("value"), 2.0, false, false));
     let Some(Renderer::Single(sym)) = &s.renderer else { panic!("{:?}", s.renderer) };
     assert_eq!(sym.fill, Rgba::rgb(200, 80, 60));
@@ -4067,6 +4067,20 @@ fn a_two_and_a_half_d_renderer_is_an_extrusion() {
     s.apply(&mut l);
     s.check_extrusion(&mut l, "polygons", &mut report);
     assert_eq!(texts(&report), ["its 2.5D height, in degrees as the layer's coordinates are: drawn flat"]);
+    // Features whose height is no number lie flat, counted; numbers alone say nothing.
+    let mut l = polygons_in(Crs::Epsg(2056));
+    for v in [rustgis_data::Value::Int(4), rustgis_data::Value::Null, rustgis_data::Value::Text("tall".into())] {
+        l.dataset.push(None, vec![rustgis_data::Value::Text("a".into()), v]);
+    }
+    s.apply(&mut l);
+    let mut report = Report::default();
+    s.check_extrusion(&mut l, "polygons", &mut report);
+    assert!(l.extrusion.is_some());
+    assert_eq!(texts(&report), ["the 2.5D height of 2 of 3 features, whose `value` is no number above 0: drawn flat"]);
+    l.dataset.features.truncate(1);
+    let mut report = Report::default();
+    s.check_extrusion(&mut l, "polygons", &mut report);
+    assert!(report.notes.is_empty(), "{:?}", report.notes);
     // A point layer takes no extrusion.
     let mut l = rule_points(&[("a", 1, "x")]);
     s.apply(&mut l);
@@ -4074,12 +4088,16 @@ fn a_two_and_a_half_d_renderer_is_an_extrusion() {
 
     // An expression RustGIS's extrusion can't take, and no height at all, lie flat.
     let (s, report) = read("renderer-25dRenderer-height-expression-shadow.qml");
-    assert!(s.extrusion.is_none());
+    assert_eq!(s.extrusion, Some(None), "flat, taking off an extrusion the layer had");
+    let mut raised = polygons_in(Crs::Epsg(2056));
+    raised.extrusion = Some(crate::effects::Extrusion { height: 8.0, ..Default::default() });
+    s.apply(&mut raised);
+    assert!(raised.extrusion.is_none());
     assert!(texts(&report).iter().any(|t| t.contains("its 2.5D height `CASE WHEN") && t.contains("drawn flat")), "{:?}", report.notes);
     let Some(Renderer::Single(sym)) = &s.renderer else { panic!("{:?}", s.renderer) };
     assert_eq!(sym.fill, Rgba::rgb(177, 169, 124), "still its roofs' colour");
     let (s, report) = read("renderer-25dRenderer.qml");
-    assert!(s.extrusion.is_none());
+    assert_eq!(s.extrusion, Some(None));
     assert!(texts(&report).iter().any(|t| t.contains("isn't set")), "{:?}", report.notes);
 
     // QGIS before 3.26 wrote the variables as properties.
@@ -4093,7 +4111,7 @@ fn a_two_and_a_half_d_renderer_is_an_extrusion() {
     );
     let mut report = Report::default();
     let s = read_style(&old, "polygons", &mut report).unwrap();
-    assert_eq!(s.extrusion.and_then(|x| x.field), Some("value".to_string()));
+    assert_eq!(s.extrusion.flatten().and_then(|x| x.field), Some("value".to_string()));
     assert!(texts(&report).iter().any(|t| t.contains("QGIS's 30° from east")), "{:?}", report.notes);
 
     // The height's forms.
@@ -4106,4 +4124,28 @@ fn a_two_and_a_half_d_renderer_is_an_extrusion() {
     assert_eq!(h("-5"), None);
     assert_eq!(h("\"floors\" * -3"), None);
     assert_eq!(h("0 * floors"), None);
+    assert_eq!(h("\"height*storey\" * 3"), Some((Some("height*storey".into()), 0.0, 3.0)));
+    assert_eq!(h("2 * \"a*b\""), Some((Some("a*b".into()), 0.0, 2.0)));
+    assert_eq!(h("2 * 3 * floors"), None);
+    assert_eq!(h("2020 * 2"), None, "no field named 2020");
+
+    // A roof coloured by an expression keeps it: the extrusion draws by the layer's.
+    let qml = std::fs::read_to_string(dir.join("renderer-25dRenderer-height-number.qml")).unwrap();
+    let roof = qml.rfind("<layer class=\"SimpleFill\"").unwrap();
+    let props = qml[roof..].find("<data_defined_properties>").unwrap() + roof;
+    let by_kind = format!(
+        "{}<data_defined_properties><Option type=\"Map\"><Option name=\"name\" type=\"QString\" value=\"\"/><Option name=\"properties\" type=\"Map\"><Option name=\"fillColor\" type=\"Map\"><Option name=\"active\" type=\"bool\" value=\"true\"/><Option name=\"expression\" type=\"QString\" value=\"CASE WHEN &quot;kind&quot; = 'a' THEN '#ff0000' ELSE '#00ff00' END\"/><Option name=\"type\" type=\"int\" value=\"3\"/></Option></Option><Option name=\"type\" type=\"QString\" value=\"collection\"/></Option></data_defined_properties><!--{}",
+        &qml[..props],
+        &qml[props + "<data_defined_properties>".len()..]
+    );
+    let by_kind = by_kind.replacen("<!--", "<!--x", 1);
+    let by_kind = {
+        // The original block is left in a comment up to its end.
+        let at = by_kind.find("<!--x").unwrap();
+        let end = by_kind[at..].find("</data_defined_properties>").unwrap() + at + "</data_defined_properties>".len();
+        format!("{}{}", &by_kind[..at], &by_kind[end..])
+    };
+    let mut report = Report::default();
+    let s = read_style(&by_kind, "polygons", &mut report).unwrap();
+    assert!(s.symbol_by.as_ref().and_then(|b| b.fill.as_deref()).is_some_and(|f| f.contains("kind")), "{:?}", s.symbol_by);
 }

@@ -90,7 +90,7 @@ fn read_depth(r: Node, layer: &str, style: &mut Style, report: &mut Report, dept
         "categorizedSymbol" => categorized(r, layer, style, report, &sym),
         "graduatedSymbol" => graduated(r, layer, style, report, &sym),
         "RuleRenderer" => rules(r, layer, style, report, &sym),
-        "25dRenderer" => two_and_a_half_d(r, layer, style, report, reference),
+        "25dRenderer" => two_and_a_half_d(r, layer, style, report, read),
         "pointCluster" | "pointDisplacement" | "invertedPolygonRenderer" | "mergedFeatureRenderer" => {
             report.approximated(layer, format!("its {} renderer, drawn by the renderer inside it", wrapper_name(kind)));
             if let Some(inner) = child(r, "renderer-v2").filter(|_| depth < 8) {
@@ -139,9 +139,18 @@ pub(super) fn field_name(attr: &str) -> Option<String> {
 /// roofs of its roof colour, walls shaded when its wall shading is on, and a cast shadow when its
 /// shadow is. QGIS draws the roof shifted by the height at its angle (`qgis_25d_angle`, 70° from
 /// east by default) on the map; RustGIS's oblique view raises it straight up the screen.
-fn two_and_a_half_d(r: Node, layer: &str, style: &mut Style, report: &mut Report, reference: Option<f64>) {
+fn two_and_a_half_d<'a, 'i>(
+    r: Node<'a, 'i>,
+    layer: &str,
+    style: &mut Style,
+    report: &mut Report,
+    read: impl Fn(Node<'a, 'i>, &mut Report) -> Converted,
+) {
     // Its symbol's layers: the shadow (a glow under the footprint), the walls, the roof.
-    let unread = "its 2.5D renderer, whose symbol isn't the roof, walls and shadow QGIS writes";
+    let unread = "its 2.5D renderer, whose symbol isn't the roof, walls and shadow QGIS writes: drawn flat";
+    // A 2.5D renderer whose height or symbol can't be read lies flat: an extrusion the layer had
+    // is taken off.
+    style.extrusion = Some(None);
     let Some(symbol) = child(r, "symbol") else {
         report.skipped(layer, unread);
         return;
@@ -153,7 +162,9 @@ fn two_and_a_half_d(r: Node, layer: &str, style: &mut Style, report: &mut Report
         report.skipped(layer, unread);
         return;
     };
-    let c = symbol::read(roof, reference, false, layer, report);
+    // Read as the renderer's other symbols are, so the roof's data-defined colours and outline
+    // are the layer's (the extrusion draws by them).
+    let c = read(roof, report);
     style.line_strokes = Some(Vec::new());
     style.fill_layers = Some(c.fills.clone());
     let roof_fill = c.symbol.fill;
@@ -182,7 +193,7 @@ fn two_and_a_half_d(r: Node, layer: &str, style: &mut Style, report: &mut Report
         );
         return;
     };
-    style.extrusion = Some(crate::effects::Extrusion {
+    style.extrusion = Some(Some(crate::effects::Extrusion {
         field,
         height,
         factor,
@@ -191,7 +202,7 @@ fn two_and_a_half_d(r: Node, layer: &str, style: &mut Style, report: &mut Report
         shadows: shadow,
         base_field: None,
         base: 0.0,
-    });
+    }));
     // QGIS's default angle when none is set; one that is no number is noted without a figure.
     let angle = match var("qgis_25d_angle").filter(|a| !a.is_empty()) {
         None => Some(70.0),
@@ -231,11 +242,33 @@ pub(super) fn extrusion_height(expr: &str) -> Option<(Option<String>, f64, f64)>
     if let Some(f) = field_name(expr) {
         return Some((Some(f), 0.0, 1.0));
     }
-    let (a, b) = expr.split_once('*')?;
+    let (a, b) = split_outside_quotes(expr, '*')?;
     match (field_name(a), number(b), number(a), field_name(b)) {
-        (Some(f), Some(k), _, _) | (_, _, Some(k), Some(f)) if k > 0.0 => Some((Some(f), 0.0, k)),
+        // (A bare number is never a field here: `2020 * 2` is no field named 2020.)
+        (Some(f), Some(k), None, _) | (_, None, Some(k), Some(f)) if k > 0.0 => Some((Some(f), 0.0, k)),
         _ => None,
     }
+}
+
+/// `expr` split at its one `c` outside double-quoted names (`"height*storey" * 3`); none when
+/// there is none or more than one.
+fn split_outside_quotes(expr: &str, c: char) -> Option<(&str, &str)> {
+    let mut quoted = false;
+    let mut at = None;
+    for (i, ch) in expr.char_indices() {
+        match ch {
+            '"' => quoted = !quoted,
+            _ if ch == c && !quoted => {
+                if at.is_some() {
+                    return None;
+                }
+                at = Some(i);
+            }
+            _ => {}
+        }
+    }
+    let i = at?;
+    Some((&expr[..i], &expr[i + c.len_utf8()..]))
 }
 
 /// A layer's variables (QGIS's layer scope, as its renderer widget sets the 2.5D ones), by name,
@@ -772,11 +805,12 @@ fn is_else(f: &str) -> bool {
     f.trim().eq_ignore_ascii_case("ELSE")
 }
 
-fn wrapper_name(kind: &str) -> &'static str {
+fn wrapper_name(kind: &str) -> &str {
     match kind {
         "pointCluster" => "point cluster",
         "pointDisplacement" => "point displacement",
         "invertedPolygonRenderer" => "inverted polygon",
-        _ => "merged feature",
+        "mergedFeatureRenderer" => "merged feature",
+        other => other,
     }
 }
