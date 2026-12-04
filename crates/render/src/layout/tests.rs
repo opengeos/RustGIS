@@ -10468,6 +10468,27 @@ fn a_treemaps_crowded_boxes_are_counted() {
     assert!(bar_blue(&c, 1, 1) && bar_blue(&c, 198, 118), "the whole chart");
 }
 
+/// A treemap's text keeps clear of the bar outline drawn inside its box (#2860): it starts inside the
+/// band, not under it, and a box with room for its name only without the band counts it as unnamed.
+#[test]
+fn a_treemaps_text_keeps_clear_of_its_outline() {
+    let outline = |width: f64| rustgis_map::layout::ChartOutline { color: Rgba::rgb(0xD0, 0x10, 0x10), width };
+    let look = ChartLook { form: ChartForm::Treemap, bar_outline: Some(outline(5.0)), ..ChartLook::default() };
+    let one = rustgis_map::layout::ChartData { bars: vec![(5.0, "Alpha".into())], labelled: true, ..Default::default() };
+    let mut c = Canvas::new(200, 120).unwrap();
+    chart(&mut c, Rect::from_xywh(0.0, 0.0, 200.0, 120.0).unwrap(), &one, &look, INK, 1.0, false);
+    assert!(!chart_inked(&c, 0..6, 0..30), "no ink on the band");
+    assert!(chart_inked(&c, 7..50, 7..20), "the name inside it");
+    // The narrowest box its name fits without an outline has no room for it inside a 5 pt one.
+    let bare = ChartLook { bar_outline: None, ..look };
+    let Some(w) = (1..400).map(|i| f64::from(i) * 0.25).find(|w| chart_crowded(&one, &bare, *w, 40.0).is_none()) else {
+        panic!("the name fits somewhere")
+    };
+    assert_eq!(chart_crowded(&one, &look, w, 40.0), Some(Crowded::Boxes { unnamed: 1, thin: 0 }));
+    // An outline of no width leaves it room for its name.
+    assert_eq!(chart_crowded(&one, &ChartLook { bar_outline: Some(outline(0.0)), ..look }, w, 40.0), None);
+}
+
 /// A treemap's box too thin for its gaps stays inside the chart and keeps its colour; its ink is
 /// chosen over what the page shows under the chart (#2860).
 #[test]

@@ -134,7 +134,8 @@ enum NoBoxes {
 /// it ([`rustgis_map::layout::treemap`]), under its title (which the caller writes), a gap between
 /// boxes, in the bar's colour (the look's without one), with the look's bar outline inside it. Each
 /// box has its name, wrapped at spaces, and its value when the look has values, in the ink that
-/// contrasts more with it ([`rustgis_map::layout::chart_ink_on`]), from its top left; a box too small
+/// contrasts more with it ([`rustgis_map::layout::chart_ink_on`]), from its top left inside the
+/// outline; a box too small
 /// for all of it, a name past [`TREEMAP_NAME_CHARS`] characters among them, keeps its colour and has
 /// none. A box under a pixel across is drawn a pixel across ([`inset`]). Returns how many boxes have
 /// no room for their text and how many are drawn under a point across, or why it draws none.
@@ -174,10 +175,12 @@ fn treemap(
             thin += 1;
         }
         let colour = data.colors.get(i).copied().flatten().unwrap_or(look.bar_color);
+        // The outline's band as drawn inside the box, which its text keeps clear of.
+        let band = look.bar_outline.map_or(0.0, |o| (o.width as f32 * ppp).min(w / 3.0).min(h / 3.0).max(0.0));
         if let Some(pm) = pm.as_deref_mut() {
             fill(pm, colour, x, y, w, h);
             if let Some(o) = look.bar_outline {
-                box_outline(pm, (x, y, w, h), (o.width as f32 * ppp).min(w / 3.0).min(h / 3.0), o.color);
+                box_outline(pm, (x, y, w, h), band, o.color);
             }
         }
         // Its name when the chart has names, and its value when it has values.
@@ -188,6 +191,7 @@ fn treemap(
             continue;
         }
         let width = |t: &str| text::measure(t, px / 1.33, false);
+        let pad = pad + band;
         let room_w = w - 2.0 * pad;
         let lines = if named { wrap_at_spaces(name, room_w, &width) } else { Some(Vec::new()) };
         let fits = lines.is_some() && value.as_ref().is_none_or(|t| width(t) <= room_w);

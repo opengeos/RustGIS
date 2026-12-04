@@ -1127,14 +1127,18 @@ Layouts open as tabs next to the maps; while one is open, its groups lead the Pu
   (Bruls, Huizing and van Wijk, 2000), the largest first from the top left and an Other box last
   whatever its size, with a
   thin gap between them and the **Bar outline** inside each one. Each box has its name, wrapped at
-  spaces, and its value with **Values** on, in black or white, whichever contrasts more with the
-  box. A box too small for its text keeps its colour without it, and the chart says how many do;
-  a bar of zero or below has no area and gets no box, which the chart says too, and a box drawn
-  under a point across (the gaps between boxes taken) isn't drawn to its share: one under a pixel
-  is drawn a pixel across, as a bar is. These are losses: each chart says them in one notice, with the code
-  [`dropped.chart-shape`](loss-codes.md#dropped.chart-shape), which `--strict` stops on. The boxes add up
-  to the whole, so a grouped treemap sums or counts: **Form** offers Treemap only then, and
-  taking a mean, minimum or maximum draws the chart as bars again, saying so. A treemap always
+  spaces and kept inside the outline, and its value with **Values** on, in black or white,
+  whichever contrasts more with the box. A box is named from its group, or, on a chart of a bar per
+  feature, from its **Label** field: without one, its boxes have no names. A box too small for its
+  text keeps its colour without it, and the chart says how many do; a name over 100 characters
+  is never written, however large the box, so shorten it; a bar of zero or below has no area and
+  gets no box, which the chart says too, and a box drawn under a point across (the gaps between
+  boxes taken) isn't drawn to its share: one under a pixel is drawn a pixel across, as a bar is.
+  These are losses: each chart says them in one notice, with the code
+  [`dropped.chart-shape`](loss-codes.md#dropped.chart-shape), which `--strict` stops on. The boxes
+  add up to the whole, so a grouped treemap sums or counts: on a grouped chart **Form** offers
+  Treemap only then (a chart of a bar per feature can always be one), and taking a mean, minimum
+  or maximum draws the chart as bars again, saying so. A treemap always
   takes the largest first, so **Order**, the orientation, **Labels**, **Hide labels**,
   **Mirror**, **Maximum** and **Stack by** are hidden while it is one, and kept for its bars. A
   title that leaves the boxes no room shows the chart's placeholder: make the box taller. From a
