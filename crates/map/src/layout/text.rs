@@ -67,7 +67,7 @@ pub(super) fn de_text_halo<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Tex
             None => halo.damaged = true,
         }
     }
-    // A key not read here is a value left out too.
+    // An unknown key is left out of what is saved again, so it counts as damage too.
     halo.damaged |= !values.is_empty();
     Ok(halo)
 }

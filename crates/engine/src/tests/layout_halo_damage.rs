@@ -13,9 +13,12 @@ fn haloed(kind: &str) -> (Session, u64) {
     (s, id)
 }
 
-/// How many dropped-value notices name a halo.
+/// How many dropped-value notices name a halo and the layout it is in.
 fn said<'a>(notices: impl IntoIterator<Item = &'a crate::Notice>) -> usize {
-    notices.into_iter().filter(|n| n.loss() == Some(LossCode::DroppedValue) && n.text.contains("halo")).count()
+    notices
+        .into_iter()
+        .filter(|n| n.loss() == Some(LossCode::DroppedValue) && n.text.contains("halo") && n.text.ends_with("(in \"Layout\")"))
+        .count()
 }
 
 /// The saved halo `value` in place of element `id`'s, read as a layout, imported and opened with
