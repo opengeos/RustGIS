@@ -3128,7 +3128,7 @@ fn render_tilted(
         None => warp.finish(pm.pixels()),
     }
     drop(kept);
-    extrusions_tilted(map, view, pm.pixels(), env, failed_source)?;
+    extrusions_tilted(map, view, pm.pixels(), full_res_rasters, env, failed_source)?;
     let markers = upright_markers_with(map, view, 0.0, env);
     markers_tilted(map, &markers, view, &mut pm);
     gathered.raised = upright_obstacles(map, view, &markers, gathered.obstacles.len());
@@ -3750,7 +3750,7 @@ fn gpu_turned(
     // budget takes, and the view is drawn on the CPU.
     // A masked layer's mask that can't be read sends the frame to the CPU, whose frame reports it
     // (`extrusions_tilted`), rather than its features dropping out unsaid.
-    let standing = standing(map, view, TILT_DRAPE_MARGIN, None, failed_source)?;
+    let standing = standing(map, view, 0.0, None, full_res_rasters, failed_source)?;
     for cmd in extrusion_cmds(&extruded_shapes_with(map, view, Some(standing), env), origin)? {
         cmds.push(cmd);
         clips.push(CmdClip::ALL);
@@ -3983,17 +3983,18 @@ pub struct ExtrudedShape {
 /// The extruded features of a tilted `view` of `map`, tessellated for [`ExtrudedShape`]s, from
 /// geometry thinned for the view's scale, bottom layer first.
 pub fn extruded_shapes(map: &mut Map, view: &View) -> Vec<ExtrudedShape> {
-    let standing = standing(map, view, TILT_DRAPE_MARGIN, None, &mut None);
+    let standing = standing(map, view, TILT_DRAPE_MARGIN, None, false, &mut None);
     extruded_shapes_with(map, view, standing, &Env::default())
 }
 
 /// [`extruded_shapes`] to stand on a moving view's drape drawn at most `max_side` pixels a side
 /// ([`render_tilt_drape`]): a masked or swiped layer's features stand up where that drape draws
-/// their ground, its bands coarser past the size limit ([`drape_band`]). `None` when a mask
+/// their ground, its bands grown by `margin` as the drape's are (none on a turned flat view's
+/// band) and coarser past the size limit ([`drape_band`]). `None` when a mask
 /// couldn't be allocated or read, or the drape was stopped (see `cancel`): a drape without those
 /// features isn't to be shown, the view's own frame drawing them and saying why.
-pub fn extruded_shapes_on_drape(map: &mut Map, view: &View, max_side: u32) -> Option<Vec<ExtrudedShape>> {
-    let standing = standing(map, view, TILT_DRAPE_MARGIN, Some(max_side), &mut None)?;
+pub fn extruded_shapes_on_drape(map: &mut Map, view: &View, margin: f64, max_side: u32) -> Option<Vec<ExtrudedShape>> {
+    let standing = standing(map, view, margin, Some(max_side), false, &mut None)?;
     Some(extruded_shapes_with(map, view, Some(standing), &Env::default()))
 }
 
@@ -4610,7 +4611,10 @@ fn footprint_middle(g: &Geometry) -> Option<Coord> {
 /// read (shown, in their scale range and their groups', not wholly transparent); layers neither
 /// masked nor swiped aren't listed: all of theirs stand. `None` when a mask can't be allocated or
 /// its read failed (a streamed mask layer's into `failed_source`), as the band's frame then fails,
-/// or when the frame is stopped (see `cancel`).
+/// or when the frame is stopped (see `cancel`). `full_res` reads raster masks as the frame's
+/// ground draws them (an export's full resolution). A frame reads with no `margin`, so the swipe
+/// divider falls where its bands draw it; a moving view's drape with its own, as it draws its
+/// grown bands.
 ///
 /// Holds two bytes for each of those layers' rows while it works (the band it reads in, and the
 /// answer), and one band's masks, at most [`STANDING_MASK_PX`] a side, at a time. Each band reads
@@ -4620,6 +4624,7 @@ fn standing(
     view: &View,
     margin: f64,
     drape: Option<u32>,
+    full_res: bool,
     failed_source: &mut Option<u64>,
 ) -> Option<std::collections::HashMap<u32, Vec<bool>>> {
     let mut out = std::collections::HashMap::new();
@@ -4706,7 +4711,7 @@ fn standing(
             sprites: Default::default(),
             bursts: Default::default(),
         };
-        let masks = layer_masks(map, &ctx, w, h, &flat, &key, band_scale, false, failed_source, Some(&ids))?;
+        let masks = layer_masks(map, &ctx, w, h, &flat, &key, band_scale, full_res, failed_source, Some(&ids))?;
         for (id, mask) in &masks {
             let (Some(l), Some((_, at, shown))) = (map.layer(*id), reads.iter_mut().find(|(m, ..)| m == id)) else { continue };
             let data = mask.data();
@@ -4743,10 +4748,17 @@ fn standing(
 /// where its ground shows it ([`standing`]). `None` when a see-through layer's own pixmap or a
 /// mask can't be allocated, or a mask's read failed, as the flat map's offscreen layers and masks
 /// fail the render.
-fn extrusions_tilted(map: &mut Map, view: &View, pm: &mut Pixmap, env: &Env, failed_source: &mut Option<u64>) -> Option<()> {
-    // Read over the bands grown as the GPU frame's and the moving view's are, so the three stand
-    // the same features up past the view's edge.
-    let standing = standing(map, view, TILT_DRAPE_MARGIN, None, failed_source)?;
+fn extrusions_tilted(
+    map: &mut Map,
+    view: &View,
+    pm: &mut Pixmap,
+    full_res: bool,
+    env: &Env,
+    failed_source: &mut Option<u64>,
+) -> Option<()> {
+    // Read on the frame's own bands, as the GPU frame's are, so the swipe divider falls where they
+    // draw it; a middle past them stands up.
+    let standing = standing(map, view, 0.0, None, full_res, failed_source)?;
     let scale = map.ground_res_at(&view.camera) / rustgis_geom::PIXEL_M;
     // Layers a hidden or out-of-scale group holds aren't drawn, as in `render_frame`.
     let held = map.held_by_group(scale);
@@ -16439,7 +16451,7 @@ mod tests {
         if let Some(l) = m.layer_mut(id) {
             l.extrusion = Some(rustgis_map::effects::Extrusion { height: 1_000.0, factor: 1.0, ..Default::default() });
         }
-        let shown = standing(&mut m, &view, 0.0, None, &mut None).unwrap().remove(&id).unwrap();
+        let shown = standing(&mut m, &view, 0.0, None, false, &mut None).unwrap().remove(&id).unwrap();
         // The middles on the map's projection, as `standing` reads them.
         let middles: Vec<Coord> = m.layer(id).unwrap().projected_cache().iter().map(|g| g.and_then(footprint_middle).unwrap()).collect();
         assert_eq!(middles.len(), 900);
@@ -16530,7 +16542,7 @@ mod tests {
         }
         let camera = Camera { center: c(0.0, 0.0), res: 2_000.0, bearing: 0.0, pitch: 40.0 };
         let view = View { width: 400.0, height: 300.0, pixels_per_point: 1.0, camera, sky: false };
-        let shown = standing(&mut m, &view, TILT_DRAPE_MARGIN, None, &mut None).unwrap().remove(&id).unwrap();
+        let shown = standing(&mut m, &view, TILT_DRAPE_MARGIN, None, false, &mut None).unwrap().remove(&id).unwrap();
         assert_eq!(shown, vec![false, true], "the block in view reads its ground; the one far past it stands");
     }
 
@@ -16568,9 +16580,9 @@ mod tests {
             l.min_scale = Some((fine * coarse).sqrt());
         }
         assert_eq!(extruded_shapes(&mut m, &view).len(), 1, "on the frame's bands");
-        assert_eq!(extruded_shapes_on_drape(&mut m, &view, max_side).map(|s| s.len()), Some(0), "on the coarse drape");
+        assert_eq!(extruded_shapes_on_drape(&mut m, &view, TILT_DRAPE_MARGIN, max_side).map(|s| s.len()), Some(0), "on the coarse drape");
         // Within the drape's size limit, it stands on it too.
-        assert_eq!(extruded_shapes_on_drape(&mut m, &view, 8192).map(|s| s.len()), Some(1), "on a drape at full size");
+        assert_eq!(extruded_shapes_on_drape(&mut m, &view, TILT_DRAPE_MARGIN, 8192).map(|s| s.len()), Some(1), "on a drape at full size");
     }
 
     /// Each footprint's middle is the mean of its parts' outer rings' finite vertices; a shape

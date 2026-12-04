@@ -600,13 +600,13 @@ fn draw(map: &mut Map, view: &View, max_side: u32, key: DrapeKey, tiles: u64, ti
     }
     // A turned flat map's band is a square over the circle round the view: what stands on it is
     // taken over all of it, as the view turns there.
-    let reach = match render::turned_band(view) {
-        Some(b) => View { width: b.width, height: b.height, camera: b.camera, ..*view },
-        None => *view,
+    let (reach, margin) = match render::turned_band(view) {
+        Some(b) => (View { width: b.width, height: b.height, camera: b.camera, ..*view }, 0.0),
+        None => (*view, MARGIN),
     };
     // A masked layer's mask that couldn't be read: no drape, rather than one without that layer's
     // features, so the view's own frame draws it and says why.
-    let Some(shapes) = render::extruded_shapes_on_drape(map, &reach, max_side) else {
+    let Some(shapes) = render::extruded_shapes_on_drape(map, &reach, margin, max_side) else {
         return Drawn {
             key,
             ppp,

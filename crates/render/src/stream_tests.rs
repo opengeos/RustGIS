@@ -2484,8 +2484,8 @@ fn a_drapes_failed_mask_read_gives_no_shapes() {
     }
     let camera = Camera { center: c(0.0, 0.0), res: 2_000.0, bearing: 0.0, pitch: 40.0 };
     let view = View { width: 400.0, height: 300.0, pixels_per_point: 1.0, camera, sky: false };
-    assert_eq!(extruded_shapes_on_drape(&mut base.clone(), &view, 4096).map(|s| s.len()), Some(1));
+    assert_eq!(extruded_shapes_on_drape(&mut base.clone(), &view, TILT_DRAPE_MARGIN, 4096).map(|s| s.len()), Some(1));
     let mut failed = base.clone();
     *failed.layer_mut(mask).unwrap() = streamed(base.layer(mask).unwrap(), 0);
-    assert!(extruded_shapes_on_drape(&mut failed, &view, 4096).is_none());
+    assert!(extruded_shapes_on_drape(&mut failed, &view, TILT_DRAPE_MARGIN, 4096).is_none());
 }
