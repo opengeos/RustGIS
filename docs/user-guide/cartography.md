@@ -22,9 +22,9 @@ Select a layer in Layers and open **Style › Symbology** (or the Symbology pane
   scheme gives the next classes its colours again, lighter or darker (by 12 % and then 24 % in
   OKLab lightness) and then with the hue turned, so a class and the one a round of colours later
   never share a colour. A field with hundreds of values, such as a soil map's units, often reads
-  better grouped by an expression, such as the unit code without its trailing numbers
-  (`replace(replace(UnidMapFin, '1', ''), '2', '')` and so on for each digit), with each group named
-  with `layer.classStyle={"value": "…", "label": "…"}`. The
+  better grouped by an expression, such as the unit code with every digit removed (`PVAe38` and `PVAe1`
+  both give `PVAe`: `replace(replace(UnidMapFin, '1', ''), '2', '')` and so on for each digit),
+  with each group named with `layer.classStyle={"value": "…", "label": "…"}`. The
   legend lists the classes by number when every class is a number, a class renamed by hand in its
   value's place, and otherwise by label without regard to case. Classes that share their label,
   symbol, stacked strokes and stacked fills are one legend entry, in the place of the first of them

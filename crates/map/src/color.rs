@@ -647,11 +647,22 @@ const ROUND_STEPS: [f64; 5] = [0.0, -0.12, 0.12, -0.24, 0.24];
 /// The lightness, in OKLab L, a shifted colour stays within.
 const ROUND_LIGHTNESS: (f64, f64) = (0.15, 0.92);
 
-/// `stop` as round `round` past a qualitative ramp's `stops` stops hands it out: round 0 as it
-/// is; rounds 1 to 4 lighter or darker by 12 % and 24 % in OKLab lightness (−12, +12, −24, +24),
-/// within 15–92 % (a step past an end comes back in from the other, so the five rounds keep
-/// their lightness at least 12 % apart); then the same five again with the hue turned by
-/// 180° / `stops` more each time. Its alpha stays.
+/// How far below the top of [`ROUND_LIGHTNESS`] a stop's own lightness is taken from, so a dark
+/// stop and a light one (black and white) don't step from the same place once the steps wrap.
+const LIGHT_GAP: f64 = 0.07;
+
+/// The lightness each set of five rounds past the first adds, for [`SETS`] sets, so a grey stop
+/// (which a hue turn leaves as it is) changes too.
+const SET_STEP: f64 = 0.023;
+const SETS: usize = 3;
+
+/// `stop` as round `round` past a qualitative ramp's `stops` stops hands it out. Round 0 is the
+/// stop as it is. Rounds 1 to 4 make it lighter or darker by 12 % and 24 % in OKLab lightness
+/// (−12, +12, −24, +24), within 15–92 %: a step past an end comes back in from the other, so the
+/// five rounds keep their lightness at least 12 % apart. The same five come again with the hue
+/// turned by 180° / `stops` more each time, and 2.3 % lighter for each of three sets, so a grey
+/// stop too gives fifteen colours before one comes back. Class `k` and class `k + stops` always
+/// differ. Its alpha stays.
 ///
 /// OKLab: Björn Ottosson, "A perceptual color space for image processing" (2020).
 fn past_the_stops(stop: Rgba, round: usize, stops: usize) -> Rgba {
@@ -659,11 +670,13 @@ fn past_the_stops(stop: Rgba, round: usize, stops: usize) -> Rgba {
         return stop;
     }
     let step = ROUND_STEPS.get(round % ROUND_STEPS.len()).copied().unwrap_or(0.0);
+    let set = round / ROUND_STEPS.len();
     // (Turns past a whole one repeat, so only those within one are counted.)
-    let turns = (round / ROUND_STEPS.len()) % (2 * stops.max(1));
+    let turns = set % (2 * stops.max(1));
+    let lighter = (set % SETS) as f64 * SET_STEP;
     let [l, a, b] = oklab(stop);
     let (lo, hi) = ROUND_LIGHTNESS;
-    let l = (l.clamp(lo, hi) - lo + step).rem_euclid(hi - lo) + lo;
+    let l = (l.clamp(lo, hi - LIGHT_GAP) - lo + step + lighter).rem_euclid(hi - lo) + lo;
     let angle = turns as f64 * std::f64::consts::PI / stops.max(1) as f64;
     let (sin, cos) = angle.sin_cos();
     let c = from_oklab([l, a * cos - b * sin, a * sin + b * cos]);
@@ -687,19 +700,42 @@ fn oklab(c: Rgba) -> [f64; 3] {
     ]
 }
 
-/// The sRGB colour of OKLab coordinates (L, a, b), each channel clipped to 0–255.
-fn from_oklab([l, a, b]: [f64; 3]) -> Rgba {
+/// Linear sRGB (red, green, blue, each 0 to 1 when in gamut) of OKLab coordinates (L, a, b).
+fn linear_of_oklab([l, a, b]: [f64; 3]) -> [f64; 3] {
     let l_ = (l + 0.396_337_777_4 * a + 0.215_803_757_3 * b).powi(3);
     let m_ = (l - 0.105_561_345_8 * a - 0.063_854_172_8 * b).powi(3);
     let s_ = (l - 0.089_484_177_5 * a - 1.291_485_548_0 * b).powi(3);
-    let r = 4.076_741_662_1 * l_ - 3.307_711_591_3 * m_ + 0.230_969_929_2 * s_;
-    let g = -1.268_438_004_6 * l_ + 2.609_757_401_1 * m_ - 0.341_319_396_5 * s_;
-    let b = -0.004_196_086_3 * l_ - 0.703_418_614_7 * m_ + 1.707_614_701_0 * s_;
+    [
+        4.076_741_662_1 * l_ - 3.307_711_591_3 * m_ + 0.230_969_929_2 * s_,
+        -1.268_438_004_6 * l_ + 2.609_757_401_1 * m_ - 0.341_319_396_5 * s_,
+        -0.004_196_086_3 * l_ - 0.703_418_614_7 * m_ + 1.707_614_701_0 * s_,
+    ]
+}
+
+/// The sRGB colour of OKLab coordinates (L, a, b). One sRGB can't show is brought in by lowering
+/// its chroma, keeping its lightness and hue, rather than by clipping each channel, so two
+/// lightnesses stay two colours.
+fn from_oklab([l, a, b]: [f64; 3]) -> Rgba {
+    let shown = |rgb: [f64; 3]| rgb.iter().all(|v| (-1e-9..=1.0 + 1e-9).contains(v));
+    let mut rgb = linear_of_oklab([l, a, b]);
+    if !shown(rgb) {
+        // The most chroma that shows, by halving (a grey of lightness 0 to 1 always does).
+        let (mut most, mut least) = (0.0, 1.0);
+        for _ in 0..30 {
+            let t = (most + least) / 2.0;
+            if shown(linear_of_oklab([l, a * t, b * t])) {
+                most = t;
+            } else {
+                least = t;
+            }
+        }
+        rgb = linear_of_oklab([l, a * most, b * most]);
+    }
     let srgb = |v: f64| {
         let v = if v <= 0.003_130_8 { 12.92 * v } else { 1.055 * v.max(0.0).powf(1.0 / 2.4) - 0.055 };
         (v * 255.0).round().clamp(0.0, 255.0) as u8
     };
-    Rgba::rgb(srgb(r), srgb(g), srgb(b))
+    Rgba::rgb(srgb(rgb[0]), srgb(rgb[1]), srgb(rgb[2]))
 }
 
 #[cfg(test)]
@@ -809,7 +845,9 @@ mod tests {
         assert_ne!(Ramp::Harbour.pick(10, 64), Ramp::Harbour.pick(0, 64));
         // Every qualitative ramp, built in or matplotlib's, and custom ones at the ends of lightness.
         let mut ramps: Vec<Ramp> = Ramp::builtin().filter(Ramp::is_qualitative).collect();
-        for stops in [r##"["#000000", "#ffffff"]"##, r##"["#ffff00"]"##, r##"["#ff000080", "#0000ff"]"##] {
+        let saturated =
+            r##"["#fe00fe", "#ff0000", "#00ff00", "#0000ff", "#ffff00", "#00ffff", "#fe01fe", "#ff00ff", "#000080", "#ffffff"]"##;
+        for stops in [r##"["#000000", "#ffffff"]"##, r##"["#ffff00"]"##, r##"["#ff000080", "#0000ff"]"##, saturated] {
             let json = format!(r#"{{"name": "q", "kind": "qualitative", "stops": {stops}}}"#);
             ramps.push(Ramp::Custom(Box::new(custom(&json).unwrap())));
         }
@@ -838,10 +876,31 @@ mod tests {
                 assert_eq!(c.a(), colours[k % stops].a(), "{}: class {k}", r.name());
             }
         }
+        // Grey stops, which a hue turn leaves grey, give fifteen colours each before one comes
+        // back, black's and white's apart.
+        let bw = Ramp::Custom(Box::new(custom(r##"{"name": "bw", "kind": "qualitative", "stops": ["#000000", "#ffffff"]}"##).unwrap()));
+        let greys: Vec<Rgba> = (0..30).map(|k| bw.pick(k, 30)).collect();
+        for (i, a) in greys.iter().enumerate() {
+            assert!(greys.iter().skip(i + 1).all(|b| b != a), "class {i}: {greys:?}");
+        }
+        // Harbour's 200 first classes are all different colours.
+        let harbour: Vec<Rgba> = (0..200).map(|k| Ramp::Harbour.pick(k, 200)).collect();
+        for (i, a) in harbour.iter().enumerate() {
+            assert!(harbour.iter().skip(i + 1).all(|b| b != a), "class {i}");
+        }
         // A stepped custom ramp with as many stops as classes keeps them.
         let stepped = custom(r##"{"name": "s", "stops": ["#102030", "#405060", "#708090"]}"##).unwrap();
         let stepped = Ramp::Custom(Box::new(stepped));
         assert_eq!(stepped.pick(2, 3), Rgba::rgb(0x70, 0x80, 0x90));
+        // A saturated stop past what sRGB shows at another lightness keeps that lightness, so a
+        // round and the next differ though both lose chroma (#FE00FE at rounds 20 and 21).
+        let ten = custom(&format!(r#"{{"name": "s", "kind": "qualitative", "stops": {saturated}}}"#)).unwrap();
+        let ten = Ramp::Custom(Box::new(ten));
+        assert_ne!(ten.pick(200, 1000), ten.pick(210, 1000));
+        for k in 0..990 {
+            let (a, b) = (oklab(ten.pick(k, 1000))[0], oklab(ten.pick(k + 10, 1000))[0]);
+            assert!((a - b).abs() > 0.1, "classes {k} and {}: lightness {a} and {b}", k + 10);
+        }
         // Hostile class numbers draw a colour.
         let _ = Ramp::Harbour.pick(usize::MAX, usize::MAX);
     }

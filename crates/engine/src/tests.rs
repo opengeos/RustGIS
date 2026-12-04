@@ -4521,7 +4521,7 @@ fn unique_values_keep_as_many_classes_as_asked() {
     }
     for kind in ["graduated", "single", "proportional"] {
         let e = s.run("layer.symbology", &json!({"layer": "Herds", "type": kind, "field": "n", "maxClasses": 100})).unwrap_err();
-        assert_eq!(e, "maxClasses goes with Unique Values; Graduated Colors take classes", "{kind}");
+        assert_eq!(e, "maxClasses goes with Unique Values (type unique)", "{kind}");
     }
     assert_eq!(herd_classes(&s), before);
 }
