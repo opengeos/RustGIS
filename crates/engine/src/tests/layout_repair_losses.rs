@@ -270,3 +270,21 @@ fn maps_past_the_import_limit_are_dropped_as_over_the_limit() {
     assert_eq!(codes(&said), ["dropped.over-limit"], "{said:?}");
     assert!(said[0].1.contains("1 map(s) beyond the import limit"), "{said:?}");
 }
+
+#[test]
+fn the_count_of_layouts_past_the_ones_named_is_translatable() {
+    let (s, mut layout) = with_layout();
+    element_of(&mut layout, "Legend")["w"] = json!(99999);
+    let layouts = (0..4)
+        .map(|i| {
+            let mut l = layout.clone();
+            l["name"] = json!(format!("Layout {i}"));
+            l
+        })
+        .collect();
+    let opened = Session::new(Project::from_json(&project_with(&s, layouts)).unwrap());
+    let notice = opened.notices.iter().find(|n| n.loss().is_some()).unwrap();
+    assert!(notice.text.contains("(in \"Layout 0\", \"Layout 1\", \"Layout 2\" and 1 more)"), "{}", notice.text);
+    let said = notice.translated(|key, args| format!("<{key}>{}", args.iter().map(|(_, v)| *v).collect::<String>())).unwrap();
+    assert!(said.contains("<{names} and {n} more>"), "{said}");
+}

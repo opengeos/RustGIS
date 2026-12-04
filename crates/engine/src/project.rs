@@ -2651,22 +2651,16 @@ pub(crate) fn short_name(name: &str) -> String {
     }
 }
 
-/// The layouts named in a notice, the first few of them.
+/// The layouts `of` counts any repair in, as a notice names them ([`Tally::places`]).
 fn layout_names(
     repairs: &[(String, rustgis_map::layout::LayoutRepairs)],
     of: impl Fn(&rustgis_map::layout::LayoutRepairs) -> usize,
-) -> String {
-    let names: Vec<&str> = repairs.iter().filter(|(_, r)| of(r) > 0).map(|(n, _)| n.as_str()).collect();
-    quoted_names(names.len(), names.iter().take(3).copied())
-}
-
-/// The first three of `total` names, quoted and shortened, then how many more there are.
-fn quoted_names<'a>(total: usize, first: impl Iterator<Item = &'a str>) -> String {
-    let mut text = first.take(3).map(|n| format!("\"{}\"", short_name(n))).collect::<Vec<_>>().join(", ");
-    if total > 3 {
-        text.push_str(&format!(" and {} more", total - 3));
+) -> NoticeText {
+    let mut layouts = Tally::default();
+    for (name, r) in repairs {
+        layouts.add(of(r), name);
     }
-    text
+    layouts.places()
 }
 
 /// A count of one kind of repair and where it was made: the first few names (of maps, layers or
@@ -2962,7 +2956,7 @@ pub(crate) fn layout_notices(
 ) -> Vec<(LossCode, NoticeText)> {
     type Count = fn(&rustgis_map::layout::LayoutRepairs) -> usize;
     let name = short_name(name);
-    let when = || NoticeText::format(when, []);
+    let when = || NoticeText::term(when);
     let mut notices = Vec::new();
     if dropped > 0 {
         let said = NoticeText::format(
@@ -2975,12 +2969,8 @@ pub(crate) fn layout_notices(
     let mut say = |code: LossCode, key: &'static str, of: Count| {
         let n = repairs.iter().map(|(_, r)| of(r)).fold(0usize, usize::saturating_add);
         if n > 0 {
-            let args = [
-                ("name", name.clone().into()),
-                ("n", n.to_string().into()),
-                ("when", when()),
-                ("places", layout_names(repairs, of).into()),
-            ];
+            let args =
+                [("name", name.clone().into()), ("n", n.to_string().into()), ("when", when()), ("places", layout_names(repairs, of))];
             notices.push((code, NoticeText::format(key, args)));
         }
     };
