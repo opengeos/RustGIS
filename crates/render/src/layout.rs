@@ -578,6 +578,8 @@ fn element_bounds(layout: &Layout, id: u32, dpi: f64) -> Option<Option<(tiny_ski
         if !meets(e, [0.0, 0.0, layout.width, layout.height], 0.0) {
             return Some(None);
         }
+        // Whole, so held to the page's budget, at a lower resolution when it would pass it.
+        let k = k * upright_scale(e, k);
         let b = pixel_box(e, k)?;
         let mm = [f64::from(b.x()) / k, f64::from(b.y()) / k, f64::from(b.width()) / k, f64::from(b.height()) / k];
         return Some(Some((b, k, mm)));
@@ -1168,7 +1170,7 @@ fn dashed(stroke: Stroke, dash: Option<&rustgis_map::symbology::Dash>, ppp: f64,
 
 /// An element's background (#2257): its box grown by the padding, at `k` pixels a millimetre from
 /// `origin` (pixels), filled, outlined when the outline has a width, its corners rounded, turned
-/// about the element's centre with a turned text.
+/// about the element's centre as the element is.
 fn draw_background(pm: &mut Canvas, e: &rustgis_map::layout::Element, k: f64, origin: (f64, f64)) {
     let Some(b) = e.background else { return };
     let (bx, by, bw, bh) = e.background_box();

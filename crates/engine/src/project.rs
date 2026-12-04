@@ -489,7 +489,6 @@ pub struct Project {
     /// The turns dropped as the project's layouts were read, by layout ([`turns_dropped_notice`]),
     /// consumed likewise.
     #[serde(skip)]
-    #[cfg_attr(feature = "schema", schemars(skip))]
     pub(crate) turns_dropped: Vec<(String, usize)>,
     /// The format read from disk; serialization always declares the current writer's format.
     #[serde(default = "format", serialize_with = "write_format")]

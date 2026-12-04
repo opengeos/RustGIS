@@ -123,3 +123,14 @@ fn a_turned_picture_over_its_budget_is_drawn_lower() {
     let (pm, _, drawn) = element_picture(&l, e, &mut [], page, (k, budget), (own, 1), None, kept, &mut None).unwrap();
     assert!(drawn < k && f64::from(pm.width()) * f64::from(pm.height()) < budget, "{drawn} {}x{}", pm.width(), pm.height());
 }
+
+/// The box a turned element's vectors are recorded in is held to the page's budget, however far
+/// past the page the element reaches.
+#[test]
+fn a_huge_turned_elements_recording_box_is_within_the_budget() {
+    let mut l = page(30.0);
+    (l.elements[0].x, l.elements[0].y, l.elements[0].w, l.elements[0].h) = (-2000.0, -2000.0, 5000.0, 5000.0);
+    let (b, k, [_, _, w, _]) = element_bounds(&l, l.elements[0].id, 1200.0).unwrap().unwrap();
+    assert!(f64::from(b.width()) * f64::from(b.height()) <= MAX_PIXELS, "{}x{}", b.width(), b.height());
+    assert!((w - 5000.0).abs() < 1.0 && k > 0.0, "{w} mm at {k}");
+}

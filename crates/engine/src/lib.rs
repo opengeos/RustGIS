@@ -3769,6 +3769,7 @@ impl Session {
         }
     }
 
+    /// Says, once, the layout elements a read dropped a turn from, naming their layouts.
     pub(crate) fn say_turns_dropped(&mut self, layouts: &[(String, usize)]) {
         if let Some(text) = crate::project::turns_dropped_notice(layouts) {
             self.notify_loss(rustgis_data::loss::LossCode::DroppedValue, text);
