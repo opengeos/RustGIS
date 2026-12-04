@@ -630,7 +630,7 @@ fn query(app: &mut RustGisApp, ui: &mut Ui, l: &Layer, t: &Tokens) {
         None
     } else if offering || windowed {
         app.definition_query_count = None;
-        rustgis_engine::data::query::parse_fields(clause, &l.dataset).err().map(Shown::Invalid)
+        rustgis_engine::data::query::parse(clause, &l.dataset).err().map(Shown::Invalid)
     } else {
         let pass = ui.ctx().cumulative_pass_nr();
         let (last_pass, count) = app.definition_query_count.get_or_insert_with(|| (pass, Default::default()));
@@ -687,7 +687,7 @@ fn query(app: &mut RustGisApp, ui: &mut Ui, l: &Layer, t: &Tokens) {
 #[cfg(test)]
 mod tests {
     use egui::accesskit::Role;
-    use egui_kittest::kittest::Queryable;
+    use egui_kittest::kittest::{NodeT, Queryable};
     use serde_json::json;
 
     use crate::{RightPane, RustGisApp};
@@ -1076,10 +1076,9 @@ mod tests {
 
     #[test]
     fn the_query_tab_counts_matches_before_applying() {
-        let app = RustGisApp::with_sample();
+        let mut app = RustGisApp::with_sample();
         let id = layer_id(&app, "Countries");
         let total = app.session.map().layer(id).unwrap().dataset.features.len();
-        let mut app = app;
         app.run("ui.pane.layerProperties", json!({"layer": id, "tab": "query"})).unwrap();
         let mut h = harness(app);
         h.run();
@@ -1094,6 +1093,30 @@ mod tests {
         }
         assert!(h.query_by_label(&finished).is_some(), "the preview shows the matches and total");
         assert!(h.state().session.map().layer(id).unwrap().definition_query.is_none(), "typing leaves the layer alone");
+    }
+
+    #[test]
+    fn the_query_tab_rejects_ambiguous_areas_for_a_windowed_layer() {
+        use rustgis_engine::data::{Dataset, Geometry, GeometryType};
+        use rustgis_engine::geom::Coord;
+
+        let c = Coord::new;
+        let ring = vec![c(-180.0, 90.0), c(180.0, 90.0), c(-90.0, -90.0), c(90.0, -80.0)];
+        let mut dataset = Dataset::new("Polar", GeometryType::Polygon, vec![]);
+        dataset.push(Some(Geometry::Polygon(vec![vec![ring]])), vec![]);
+        dataset.windowed = true;
+
+        let mut app = RustGisApp::with_sample();
+        let id = layer_id(&app, "Countries");
+        app.session.map_mut().layer_mut(id).unwrap().dataset = dataset;
+        app.run("ui.pane.layerProperties", json!({"layer": id, "tab": "query"})).unwrap();
+        let mut h = harness(app);
+        h.run();
+        type_query(&mut h, "$area > 5");
+
+        assert!(h.query_by_label_contains("Invalid:").is_some(), "the clause is invalid");
+        assert!(h.query_by_label_contains("area is ambiguous").is_some(), "the area ambiguity is explained");
+        assert!(h.get_by_role_and_label(Role::Button, "Apply").accesskit_node().is_disabled());
     }
 
     /// Apply sets the clause typed, Clear removes it, each a step of its own; a clause the layer
