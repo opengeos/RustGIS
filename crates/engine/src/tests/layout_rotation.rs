@@ -146,3 +146,11 @@ fn opening_a_project_says_a_turn_its_element_doesnt_keep() {
         assert_eq!(told, said, "{kind}: {:?}", opened.notices.iter().map(|n| &n.text).collect::<Vec<_>>());
     }
 }
+
+#[test]
+fn a_turned_legend_is_turned_in_the_svg() {
+    let (mut s, id) = added("legend", json!({"rotation": 90}));
+    let svg = rustgis_render::svg::layout_svg(&s.project.layouts[0], &mut s.project.maps, 72.0, &Default::default()).unwrap().0;
+    let group = svg.split(&format!(r#"<g id="element-{id}""#)).nth(1).unwrap();
+    assert!(group.split("</g>").next().unwrap().contains(r#"<g transform="rotate(90 "#), "{id}");
+}

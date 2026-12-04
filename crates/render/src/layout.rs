@@ -366,8 +366,8 @@ pub(crate) fn render_element(
 ) -> Option<Option<(Pixmap, [f64; 4])>> {
     let Some((own, k, _)) = element_bounds(layout, id, dpi)? else { return Some(None) };
     let e = layout.element(id)?;
-    // A turned element is drawn upright here and placed turned: whole, even where its upright box
-    // is off the page.
+    // A turned element is drawn upright here (the SVG group that places it turns it): whole, even
+    // where its upright box is off the page.
     let limits = turn_of(e).is_none().then(|| {
         let (w, h, _) = page_geometry(layout, dpi);
         (w as i32, h as i32)
@@ -672,9 +672,13 @@ fn draw_page(
         if element.is_none()
             && let Some(degrees) = turn_of(e)
         {
-            let page = (info, env);
-            let kept = (&mut *pending, wait_legends);
-            draw_turned(&mut pm, layout, e, degrees, maps, page, k, bounds, record.as_deref_mut(), kept, source_error)?;
+            // Wholly off the page as it is turned, it draws nothing, and no legend picture is
+            // waited for.
+            if meets(e, [0.0, 0.0, layout.width, layout.height], 0.0) {
+                let page = (info, env);
+                let kept = (&mut *pending, wait_legends);
+                draw_turned(&mut pm, layout, e, degrees, maps, page, k, bounds, record.as_deref_mut(), kept, source_error)?;
+            }
             continue;
         }
         match &e.kind {

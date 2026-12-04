@@ -86,3 +86,12 @@ fn a_turned_box_off_the_page_edge_is_said_by_its_turned_box() {
     l.elements[0].set_rotation(90.0);
     assert!(element_off_page(&l, &l.elements[0]).is_some());
 }
+
+#[test]
+fn a_turned_box_the_size_of_the_page_is_said_to_run_off_it() {
+    let mut l = page(0.0);
+    (l.elements[0].x, l.elements[0].y, l.elements[0].w, l.elements[0].h) = (0.0, 0.0, 100.0, 100.0);
+    assert!(element_off_page(&l, &l.elements[0]).is_none(), "a neatline");
+    l.elements[0].set_rotation(30.0);
+    assert!(element_off_page(&l, &l.elements[0]).is_some());
+}

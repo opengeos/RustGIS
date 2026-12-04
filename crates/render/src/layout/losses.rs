@@ -620,6 +620,7 @@ pub fn element_off_page(layout: &Layout, e: &Element) -> Option<OffPage> {
     let near = |a: f64, b: f64| (a - b).abs() <= OFF_PAGE_SLACK_MM;
     if matches!(e.kind, ElementKind::Rectangle { .. })
         && e.background.is_none()
+        && e.rotation() == 0.0
         && near(e.x, 0.0)
         && near(e.y, 0.0)
         && near(e.x + e.w, pw)
