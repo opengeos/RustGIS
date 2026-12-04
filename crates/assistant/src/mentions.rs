@@ -8,6 +8,9 @@ use rustgis_engine::Session;
 use rustgis_engine::cmd::project::layer_description;
 use serde_json::Value;
 
+pub(crate) const CONTEXT_OPEN: &str = "<mentioned_layers>\n";
+pub(crate) const CONTEXT_CLOSE: &str = "\n</mentioned_layers>\n\n";
+
 struct Token<'a> {
     range: Range<usize>,
     name: &'a str,
@@ -56,7 +59,9 @@ pub fn at_cursor(text: &str, cursor: usize) -> Option<(Range<usize>, Cow<'_, str
     let start = token.range.start + 1 + usize::from(token.quoted);
     let prefix = text.get(start..cursor)?;
     let name = if token.quoted { serde_json::from_str(&format!("\"{prefix}\"")).ok().map(Cow::Owned)? } else { Cow::Borrowed(prefix) };
-    Some((token.range, name))
+    // Text following the cursor could be the rest of the instruction until a quote closes the name.
+    let end = if token.quoted && !token.closed { cursor } else { token.range.end };
+    Some((token.range.start..end, name))
 }
 
 /// The text the picker inserts for a layer's exact name.
@@ -81,7 +86,13 @@ pub(crate) fn context(text: &str, session: &Session) -> Option<String> {
         } else {
             Cow::Borrowed(token.name)
         };
-        for layer in session.map().layers.iter().filter(|layer| layer.name == name) {
+        let layers = &session.map().layers;
+        let exact = layers.iter().any(|layer| layer.name == name);
+        let folded = (!exact).then(|| name.to_lowercase());
+        for layer in layers.iter().filter(|layer| match &folded {
+            Some(name) => layer.name.to_lowercase() == *name,
+            None => layer.name == name,
+        }) {
             if seen.insert(layer.id) {
                 descriptions.push(layer_description(layer, true));
             }
@@ -97,6 +108,20 @@ pub(crate) fn context(text: &str, session: &Session) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn quoted_layer_mentions_preserve_text_after_the_cursor_when_unclosed() {
+        let before = r#"Show @"Ma"#;
+        let suffix = " then label Countries";
+        for (extended, expected) in
+            [(format!("{before}{suffix}"), before), (format!(r#"{before}jor Cities"{suffix}"#), r#"Show @"Major Cities""#)]
+        {
+            let (range, prefix) = at_cursor(&extended, before.len()).unwrap();
+            assert_eq!(prefix, "Ma");
+            assert_eq!(&extended[..range.end], expected);
+            assert_eq!(&extended[range.end..], suffix);
+        }
+    }
 
     #[test]
     fn layer_mentions_respect_name_boundaries_and_the_cursor() {

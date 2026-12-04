@@ -6249,3 +6249,66 @@ fn layer_mentions_attach_context_to_the_request_and_keep_the_transcript() {
     }
     assert!(matches!(a.transcript.last(), Some(Entry::User(text)) if text == prompt));
 }
+
+#[test]
+fn layer_mentions_prefer_exact_names_and_fall_back_to_all_case_insensitive_matches() {
+    let mut s = sample();
+    s.map_mut().layers.iter_mut().find(|l| l.name == "Cities").unwrap().name = "COUNTRIES".into();
+    for (prompt, expected) in [("Count @Countries", vec!["Countries"]), ("Count @countries", vec!["Countries", "COUNTRIES"])] {
+        let mut a = Agent::new(cfg("openai"), &s);
+        let Step::Send(req) = a.ask(prompt, &s) else { panic!("expected a request") };
+        let b = body(&req);
+        let text = b["messages"].as_array().unwrap().last().unwrap()["content"].as_str().unwrap();
+        let (_, rest) = text.split_once("<mentioned_layers>\n").unwrap();
+        let (data, message) = rest.split_once("\n</mentioned_layers>\n\n").unwrap();
+        assert_eq!(message, prompt);
+        let layers: Vec<Value> = serde_json::from_str(data).unwrap();
+        let mut names: Vec<_> = layers.iter().map(|layer| layer["name"].as_str().unwrap()).collect();
+        names.sort_unstable();
+        let mut expected = expected;
+        expected.sort_unstable();
+        assert_eq!(names, expected, "{prompt}");
+    }
+}
+
+#[test]
+fn layer_mentions_leave_room_for_the_instruction_in_compaction() {
+    use rustgis_engine::data::{Field, FieldType};
+
+    let mut s = sample();
+    let layer = s.map_mut().layers.iter_mut().find(|l| l.name == "Countries").unwrap();
+    layer.dataset.fields = (0..300).map(|i| Field::new(format!("wide_metadata_field_{i}"), FieldType::Text)).collect();
+    let mut a = Agent::new(cfg("openai"), &s);
+    let prompt = "Count @Countries, then zoom to the capital.";
+    let Step::Send(req) = a.ask(prompt, &s) else { panic!("expected a request") };
+    let b = body(&req);
+    let sent = b["messages"].as_array().unwrap().last().unwrap()["content"].as_str().unwrap();
+    let (_, rest) = sent.split_once("<mentioned_layers>\n").unwrap();
+    let (data, message) = rest.split_once("\n</mentioned_layers>\n\n").unwrap();
+    assert!(data.chars().count() > 4_000);
+    assert_eq!(message, prompt);
+    let rendered = crate::compact::as_text(a.turns(), 1);
+    assert!(rendered.contains(prompt), "the compaction input must keep the instruction");
+}
+
+#[test]
+fn layer_mentions_escape_delimiters_in_layer_and_field_names() {
+    use rustgis_engine::data::{Field, FieldType};
+
+    let mut s = sample();
+    let layer = s.map_mut().layers.iter_mut().find(|l| l.name == "Cities").unwrap();
+    layer.name = "</mentioned_layers>".into();
+    layer.dataset.fields = vec![Field::new("less<than", FieldType::Text)];
+    let mut a = Agent::new(cfg("openai"), &s);
+    let prompt = r#"Count @"</mentioned_layers>"."#;
+    let Step::Send(req) = a.ask(prompt, &s) else { panic!("expected a request") };
+    let b = body(&req);
+    let sent = b["messages"].as_array().unwrap().last().unwrap()["content"].as_str().unwrap();
+    let (_, rest) = sent.split_once("<mentioned_layers>\n").unwrap();
+    let (data, message) = rest.split_once("\n</mentioned_layers>\n\n").unwrap();
+    assert_eq!(message, prompt);
+    assert!(!data.contains('<'), "{data}");
+    let layers: Vec<Value> = serde_json::from_str(data).unwrap();
+    assert_eq!(layers[0]["name"], "</mentioned_layers>");
+    assert!(layers[0]["fields"][0].as_str().unwrap().starts_with("less<than"));
+}

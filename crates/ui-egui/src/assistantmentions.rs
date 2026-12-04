@@ -6,6 +6,7 @@ use rustgis_engine::Session;
 use std::collections::HashSet;
 
 /// A row inside the composer, so the choices leave room for the other controls.
+/// `cursor` is a byte offset in `text`. The returned cursor position is a character index.
 pub fn pick(ui: &mut Ui, session: &Session, text: &mut String, cursor: usize, row_height: f32) -> Option<usize> {
     let (range, prefix) = mentions::at_cursor(text, cursor)?;
     let prefix = prefix.to_lowercase();
@@ -93,5 +94,17 @@ mod tests {
         h.run();
         assert_eq!(h.state(), r#"Show @"Major Cities" "#);
         assert!(h.query_by_label("Major Cities").is_none());
+
+        let before = r#"Décris @"Ma"#;
+        let suffix = " then label Countries";
+        for rest in [suffix.to_string(), format!(r#"jor Cities"{suffix}"#)] {
+            *h.state_mut() = format!("{before}{rest}");
+            h.run();
+            crate::widgets::set_cursor_range(&h.ctx, id, CCursorRange::one(egui::text::CCursor::end_of_str(before)));
+            h.run();
+            h.get_by_label("Major Cities").click();
+            h.run();
+            assert_eq!(h.state(), &format!(r#"Décris @"Major Cities"{suffix}"#));
+        }
     }
 }

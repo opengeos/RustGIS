@@ -654,7 +654,7 @@ impl Agent {
         let mentioned = crate::mentions::context(text, s);
         let text = compact::escape_user(text);
         let text = match mentioned {
-            Some(layers) => format!("<mentioned_layers>\n{layers}\n</mentioned_layers>\n\n{text}"),
+            Some(layers) => format!("{}{layers}{}{text}", crate::mentions::CONTEXT_OPEN, crate::mentions::CONTEXT_CLOSE),
             None => text,
         };
         let ctx = self.map_context(s);
