@@ -1268,9 +1268,6 @@ const ADD_SCALE_BAR_KEYS: &[&str] = &[
 
 /// Keys read by `layout.addElement` for a legend (#3074).
 const ADD_LEGEND_KEYS: &[&str] = &[
-    "halo",
-    "haloColor",
-    "haloWidth",
     "layout",
     "kind",
     "frame",
@@ -1309,6 +1306,9 @@ const ADD_LEGEND_KEYS: &[&str] = &[
     "labelSizeFactor",
     "font",
     "fallback",
+    "halo",
+    "haloColor",
+    "haloWidth",
     "color",
 ];
 
