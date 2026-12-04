@@ -315,6 +315,10 @@ pub enum ElementKind {
         /// out when as typed, so layouts saved before keep their bytes.
         #[serde(default, skip_serializing_if = "is_no_case")]
         case: TextCase,
+        /// The halo behind its letters (#3690); left out until one is set, so layouts saved
+        /// before keep their bytes.
+        #[serde(default, deserialize_with = "de_text_halo", skip_serializing_if = "is_default")]
+        halo: TextHalo,
     },
     Picture {
         /// Base64 PNG or JPEG.
@@ -437,6 +441,11 @@ pub enum ElementKind {
         /// A line round each bar, or each stretch of a stacked one; none by default.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         bar_outline: Option<ChartOutline>,
+        /// The shape it draws its bars' values as (#2860): bars, the default, or a treemap. Read
+        /// only when it can take it ([`ElementKind::chart_form`]); left out at its default, so
+        /// layouts saved before keep their bytes.
+        #[serde(default, skip_serializing_if = "is_default")]
+        form: ChartForm,
     },
     /// A rectangle drawn on the page (a neatline or a backdrop). `width` is the outline's, in
     /// points (0: none).
@@ -702,6 +711,7 @@ impl ElementKind {
             valign: TextVAlign::Top,
             line_spacing: LINE_SPACING,
             case: TextCase::None,
+            halo: TextHalo::default(),
         }
     }
 
@@ -886,7 +896,7 @@ impl ElementKind {
     /// Whether `key` given as null changes an element of this kind, giving it back its default:
     /// an ink's `color`, a chart's `title` (the title it is given), `barColor`, `max` (its bars'
     /// own scale) and `barOutline` (none), a legend's, scale bar's or table's `textSize` (#2581), a
-    /// scale bar's `unitLabel` (its unit's abbreviation), a north arrow's or scale bar's
+    /// scale bar's `unitLabel` (its unit's abbreviation), a text's, north arrow's or scale bar's
     /// `haloColor` (automatic) and `haloWidth`, a table's `sort` (none), and a profile's `fill`
     /// (none), `min` and `max` (its samples' own).
     pub fn null_resets(&self, key: &str) -> bool {
@@ -897,7 +907,8 @@ impl ElementKind {
                 ElementKind::Legend { .. } | ElementKind::ScaleBar { .. } | ElementKind::Table { .. } | ElementKind::Colorbar { .. }
             ) && key == "textSize")
             || (matches!(self, ElementKind::ScaleBar { .. }) && key == "unitLabel")
-            || (matches!(self, ElementKind::NorthArrow { .. } | ElementKind::ScaleBar { .. }) && matches!(key, "haloColor" | "haloWidth"))
+            || (matches!(self, ElementKind::Text { .. } | ElementKind::NorthArrow { .. } | ElementKind::ScaleBar { .. })
+                && matches!(key, "haloColor" | "haloWidth"))
             || (matches!(self, ElementKind::Table { .. }) && key == "sort")
             || (self.is_profile() && matches!(key, "fill" | "min" | "max"))
     }
@@ -997,6 +1008,12 @@ impl ElementKind {
         }
     }
 
+    /// Whether this is a text with its halo on (#3690): an older reader would draw it without
+    /// and save it again without.
+    pub fn text_uses_halo(&self) -> bool {
+        matches!(self, ElementKind::Text { halo, .. } if halo.on)
+    }
+
     /// Whether this is a north arrow with its halo on (#3645): an older reader would draw it
     /// without and save it again without.
     pub fn north_arrow_uses_halo(&self) -> bool {
@@ -1064,6 +1081,12 @@ impl ElementKind {
     pub fn legend_uses_styles(&self) -> bool {
         // Not its damaged mark, which styles nothing: a saved import is read without [`Layout::clamp`].
         matches!(self, ElementKind::Legend { styles, .. } if LegendStyles { damaged: false, ..*styles } != LegendStyles::default())
+    }
+
+    /// Whether this is a legend with a level of its texts sized (#3676): a reader that knows only
+    /// their weight and colour would leave the size out and save it again without.
+    pub fn legend_uses_level_size(&self) -> bool {
+        matches!(self, ElementKind::Legend { styles, .. } if [styles.title, styles.layer, styles.label].iter().any(|l| l.size.is_some()))
     }
 
     /// Whether a chart uses what a chart had none of before (grouping, its statistic, its order,
@@ -1256,8 +1279,10 @@ impl ElementKind {
             Some(_) => names.get(i).and_then(|n| n.as_deref()).unwrap_or(CHART_BLANK).to_string(),
             None => li.map(|l| ds.value(i, l).to_string()).unwrap_or_default(),
         };
-        // Stable sorts: equal values keep the layer's order.
-        match order {
+        // Stable sorts: equal values keep the layer's order. A form drawing parts of a whole always
+        // takes the largest first (#2860), so its limit keeps the largest.
+        let largest_first = self.chart_form().is_some_and(ChartForm::is_whole);
+        match if largest_first { &ChartOrder::Descending } else { order } {
             ChartOrder::Descending => drawn.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal)),
             ChartOrder::Ascending => drawn.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal)),
             ChartOrder::Category => drawn.sort_by_cached_key(|(_, i)| name(*i).to_lowercase()),
@@ -1388,7 +1413,8 @@ impl ElementKind {
     /// is given, and save it again without them.
     pub fn chart_uses_look_options(&self) -> bool {
         // Only part 2's options: facing another chart is its own capability ([`Self::chart_uses_facing`]).
-        let part_two = |l: ChartLook| ChartLook { mirror: false, max: None, hide_labels: false, bar_outline: None, ..l };
+        let part_two =
+            |l: ChartLook| ChartLook { mirror: false, max: None, hide_labels: false, bar_outline: None, form: ChartForm::Bars, ..l };
         matches!(self, ElementKind::Chart { title: Some(_), .. }) || self.chart_look().is_some_and(|l| part_two(l) != ChartLook::default())
     }
 
@@ -1402,10 +1428,11 @@ impl ElementKind {
     /// The field a chart stacks its bars by: only when it groups by another field and sums or
     /// counts, so that a bar's stretches add up to it. Stored otherwise, it is drawn unstacked
     /// (commands refuse it or let it go, saying so).
+    /// A chart drawn in another form than bars stacks nothing: its form has no stretches.
     pub fn chart_stack(&self) -> Option<&str> {
         match self {
             ElementKind::Chart { stack: Some(st), group, statistic, .. }
-                if chart_stack_refusal(group.as_deref(), *statistic, st).is_none() =>
+                if chart_stack_refusal(group.as_deref(), *statistic, st).is_none() && self.chart_form() == Some(ChartForm::Bars) =>
             {
                 Some(st)
             }
@@ -1419,8 +1446,23 @@ impl ElementKind {
         matches!(self, ElementKind::Chart { stack: Some(s), .. } if !s.trim().is_empty())
     }
 
+    /// The form a chart is drawn in (#2860): its own when it can take it
+    /// ([`chart_form_refusal`]), else bars; `None` for another kind.
+    pub fn chart_form(&self) -> Option<ChartForm> {
+        let ElementKind::Chart { form, group, statistic, .. } = self else { return None };
+        Some(if chart_form_refusal(*form, group.as_deref(), *statistic).is_none() { *form } else { ChartForm::Bars })
+    }
+
+    /// Whether a chart is stored in `form`, which a chart had no way to be drawn in before #2860:
+    /// an older reader would draw its bars, and save it again without. A form it can't take is
+    /// drawn as bars, but kept, so it still requires its capability.
+    pub fn chart_uses_form(&self, form: ChartForm) -> bool {
+        matches!(self, ElementKind::Chart { form: f, .. } if *f == form && form != ChartForm::Bars)
+    }
+
     /// How a chart draws its bars; `None` for another kind.
     pub fn chart_look(&self) -> Option<ChartLook> {
+        let form = self.chart_form()?;
         let ElementKind::Chart { orientation, values, decimals, bar_color, label_align, mirror, max, hide_labels, bar_outline, .. } = self
         else {
             return None;
@@ -1435,6 +1477,9 @@ impl ElementKind {
             max: chart_max(*max),
             hide_labels: *hide_labels,
             bar_outline: chart_outline(*bar_outline),
+            form,
+            // The page that draws it says what is under it.
+            paper: ChartLook::default().paper,
         })
     }
 

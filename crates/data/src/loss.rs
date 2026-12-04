@@ -149,6 +149,12 @@ loss_codes! {
         "A layer's mask was cleared because the destination map has no compatible mask layer by that name.",
         "Copy or add the mask layer with the layer it masks."
     ),
+    DroppedPhotoPosition => (
+        "dropped.photo-position",
+        Dropped,
+        "A picture's EXIF held a GPS position that was not used: the picture was read as a raster without coordinates.",
+        "To see where it was taken, add it without \"as\": \"scan\" and with no world file placing it, as a point in the photo layer; to place the picture itself, georeference it.",
+    ),
     DroppedOverLimit => (
         "dropped.over-limit",
         Dropped,
@@ -166,6 +172,12 @@ loss_codes! {
         Dropped,
         "Part of a layout element lies past the page's edge, so the export cut it there, or the whole element is off the page and the export left it out.",
         "Move or resize the element so it lies inside the page, or make the page larger.",
+    ),
+    DroppedChartShape => (
+        "dropped.chart-shape",
+        Dropped,
+        "A layout chart did not draw some of its values in full: a treemap draws no box for a value of zero or below, a box too small for its name without it, a box drawn under a point across not to its share, and nothing but its placeholder when its title leaves its boxes no room.",
+        "Give the chart a larger box, a shorter title, shorter names or fewer bars (a lower \"bars\" count, with an Other bar). A chart of a bar per feature can leave its values of zero and below out with a definition query; a grouped chart can't, as the query changes each group's sum."
     ),
     ChangedCsvGuard => (
         "changed.csv-guard",

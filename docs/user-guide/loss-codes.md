@@ -136,6 +136,14 @@ A layer's mask was cleared because the destination map has no compatible mask la
 
 **What to do:** Copy or add the mask layer with the layer it masks.
 
+### `dropped.photo-position` { #dropped.photo-position }
+
+A picture's EXIF held a GPS position that was not used: the picture was read as a raster without coordinates.
+
+**Where you see it:** adding a geotagged JPEG with `"as": "scan"`, and opening a project that holds it.
+
+**What to do:** To see where it was taken, add it without "as": "scan" and with no world file placing it, as a point in the photo layer; to place the picture itself, georeference it.
+
 ### `dropped.over-limit` { #dropped.over-limit }
 
 RustGIS included only part of the data because it is past a size limit.
@@ -172,6 +180,16 @@ before any export, without a code.
 ## Changed
 
 Changed means data is still there but was altered, such as cut short or rounded.
+
+### `dropped.chart-shape` { #dropped.chart-shape }
+
+A layout chart did not draw some of its values in full: a treemap draws no box for a value of zero or below, a box too small for its name without it, a box drawn under a point across not to its share, and nothing but its placeholder when its title leaves its boxes no room.
+
+**Where you see it:** adding or changing a layout chart drawn as a treemap, and exporting a layout
+or a report that shows one. The notice says how many bars got no box, how many boxes have no
+name, how many are drawn under a point across, or that its title leaves its boxes no room.
+
+**What to do:** Give the chart a larger box, a shorter title, shorter names or fewer bars (a lower "bars" count, with an Other bar). A chart of a bar per feature can leave its values of zero and below out with a definition query; a grouped chart can't, as the query changes each group's sum.
 
 ### `changed.csv-guard` { #changed.csv-guard }
 

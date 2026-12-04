@@ -5,6 +5,9 @@ use super::*;
 /// A scale bar's keys beyond its details ([`SCALE_BAR_KEYS`]).
 pub(in crate::cmd::layout) const SCALE_BAR_LOOK_KEYS: [&str; 7] = ["style", "units", "divisions", "color", "fill", "textSize", "decimals"];
 
+/// Keys read by [`changed_indicators`] (`layout.update`'s `"extentIndicator"` object).
+const UPDATE_INDICATOR_KEYS: &[&str] = &["of", "color", "width", "remove"];
+
 /// A map frame's extent indicators with the one the object `v` names restyled, or removed with
 /// `"remove": true`. `of` is the frame it outlines; left out, the frame's only one (#3394).
 fn changed_indicators(kind: &ElementKind, v: &Value) -> Result<Vec<ExtentIndicator>, String> {
@@ -260,6 +263,8 @@ pub(in crate::cmd::layout) fn update(s: &mut Session, p: &Value) -> CmdResult {
         Some((o, f, said)) => (Some(o), f, said),
         None => (None, None, Vec::new()),
     };
+    // What its form doesn't read of what it is given (#2860), kept for its bars.
+    let chart_unread = new_chart.as_ref().and_then(|o| unread_by_form(p, o));
     // A colorbar's new layer must be a raster in its frame's map; empty follows the top visible
     // raster with a colour scale, not drawn by classes.
     let colorbar = {
@@ -393,6 +398,12 @@ pub(in crate::cmd::layout) fn update(s: &mut Session, p: &Value) -> CmdResult {
         None => None,
     };
     let kind_now = s.project.layouts.get(li).and_then(|l| l.element(id)).map(|e| &e.kind);
+    if gives(p, "color") && matches!(kind_now, Some(ElementKind::NorthArrow { .. })) {
+        return Err(NORTH_ARROW_NO_COLOR.into());
+    }
+    if gives(p, "outline") && matches!(kind_now, Some(ElementKind::ScaleBar { .. })) {
+        return Err(SCALE_BAR_NO_OUTLINE.into());
+    }
     if gives(p, "color")
         && !kind_now.is_some_and(ElementKind::takes_ink)
         && !matches!(
@@ -446,9 +457,15 @@ pub(in crate::cmd::layout) fn update(s: &mut Session, p: &Value) -> CmdResult {
         _ if gives_text_block(p) => return Err(ONLY_TEXT_BLOCK.into()),
         _ => None,
     };
-    if !bar && !matches!(kind_now, Some(ElementKind::NorthArrow { .. })) && HALO_KEYS.iter().any(|k| gives(p, k)) {
+    let takes_halo = bar || matches!(kind_now, Some(ElementKind::Text { .. } | ElementKind::NorthArrow { .. }));
+    if !takes_halo && HALO_KEYS.iter().any(|k| gives(p, k)) {
         return Err(ONLY_HALO.into());
     }
+    // A text's halo, checked before anything changes.
+    let new_halo = match kind_now {
+        Some(ElementKind::Text { halo, .. }) => Some(text_halo(p, *halo)?),
+        _ => None,
+    };
     // "unitLabel": null too, since it means something on a scale bar.
     if !bar && (gives_scale_bar_details(p) || p.get("unitLabel").is_some()) {
         return Err(ONLY_SCALE_BAR_DETAILS.into());
@@ -736,7 +753,11 @@ pub(in crate::cmd::layout) fn update(s: &mut Session, p: &Value) -> CmdResult {
             valign,
             line_spacing,
             case,
+            halo,
         } => {
+            if let Some(h) = new_halo {
+                *halo = h;
+            }
             if let Some(((i, a, l), (f, n))) = new_text_style {
                 (*italic, *align, *letter_spacing, *font, *font_name) = (i, a, l, f, n);
             }
@@ -955,6 +976,7 @@ pub(in crate::cmd::layout) fn update(s: &mut Session, p: &Value) -> CmdResult {
             max,
             hide_labels,
             bar_outline,
+            form,
             ..
         } => {
             if let Some((l, f)) = &checked {
@@ -968,7 +990,7 @@ pub(in crate::cmd::layout) fn update(s: &mut Session, p: &Value) -> CmdResult {
                 (*orientation, *values, *decimals, *title, *bar_color, *label_align) =
                     (o.orientation, o.values, o.decimals, o.title, o.bar_color, o.label_align);
                 (*classes, *stack) = (o.classes, o.stack);
-                (*mirror, *max, *hide_labels, *bar_outline) = (o.mirror, o.max, o.hide_labels, o.bar_outline);
+                (*mirror, *max, *hide_labels, *bar_outline, *form) = (o.mirror, o.max, o.hide_labels, o.bar_outline, o.form);
             }
             if let Some(f) = chart_field {
                 *field = f;
@@ -988,6 +1010,18 @@ pub(in crate::cmd::layout) fn update(s: &mut Session, p: &Value) -> CmdResult {
     let fit = tells_legend_fit(&e.kind, p);
     // `null` included: it gives a text size or the header back.
     let tells_table_fit = TABLE_FIT_KEYS.iter().any(|k| p.get(*k).is_some());
+    for (key, name, known) in [
+        ("extentIndicator", "layout.update extentIndicator", UPDATE_INDICATOR_KEYS),
+        ("border", "layout.update border", OUTLINE_STYLE_KEYS),
+        ("grid", "layout.update grid", GRID_OPTION_KEYS),
+        ("barOutline", "layout.update barOutline", OUTLINE_STYLE_KEYS),
+    ] {
+        if let Some(v) = p.get(key)
+            && let Some(said) = nested_ignored_keys(name, v, known)
+        {
+            s.warn(said);
+        }
+    }
     if unremembered {
         s.notify(picture_unremembered(), false);
     }
@@ -1008,8 +1042,13 @@ pub(in crate::cmd::layout) fn update(s: &mut Session, p: &Value) -> CmdResult {
     }
     // A chart told what to draw, or coloured by classes, says what it leaves out of it.
     // Given a maximum, it says the bars past it.
+    if let Some(said) = chart_unread {
+        s.notify(said, false);
+    }
+    // Drawn in another form, it says what that form leaves out (#2860).
     if !chart_said.is_empty()
-        || ((checked.is_some() || gives_chart_data(p) || b(p, "classes") == Some(true) || gives(p, "max")) && is_chart(s, li, id))
+        || ((checked.is_some() || gives_chart_data(p) || b(p, "classes") == Some(true) || gives(p, "max") || gives(p, "form"))
+            && is_chart(s, li, id))
     {
         for said in chart_said {
             s.warn(said);
@@ -1060,7 +1099,7 @@ pub(in crate::cmd::layout) fn update(s: &mut Session, p: &Value) -> CmdResult {
         || BAR_FIT_KEYS.iter().any(|k| p.get(*k).is_some())
         || given(&["title", "subtitle"])
         // `null` too, which gives the title its own weight or ink back (#3676).
-        || (is_legend && (p.get("titleBold").is_some() || p.get("titleColor").is_some()))
+        || (is_legend && ["titleBold", "titleColor", "titleSizeFactor"].iter().any(|k| p.get(*k).is_some()))
     {
         say_text_fit(s, li, id, true);
     } else if given(&["x", "y", "rotation", "valign"]) {
