@@ -372,7 +372,7 @@ pub(crate) fn notice_agent_access_upgrade(app: &mut RustGisApp) {
         return;
     }
     app.session.notify(
-        tl!("The old automatic approval setting for agent windows has been retired. To use automatic approval, choose Full access under Agent window access in the Assistant settings."),
+        tl!("The old automatic approval setting for agent windows has been retired, and agent windows now start at Project folder. To use automatic approval, choose Full access under Agent window access in the Assistant settings."),
         false,
     );
     save_pref(app, LEGACY_AGENTS_AUTO, "off");
