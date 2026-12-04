@@ -604,7 +604,22 @@ fn draw(map: &mut Map, view: &View, max_side: u32, key: DrapeKey, tiles: u64, ti
         Some(b) => View { width: b.width, height: b.height, camera: b.camera, ..*view },
         None => *view,
     };
-    let shapes = render::extruded_shapes_on_drape(map, &reach, max_side);
+    // A masked layer's mask that couldn't be read: no drape, rather than one without that layer's
+    // features, so the view's own frame draws it and says why.
+    let Some(shapes) = render::extruded_shapes_on_drape(map, &reach, max_side) else {
+        return Drawn {
+            key,
+            ppp,
+            camera: cam,
+            tiles,
+            built: time,
+            patches: Vec::new(),
+            relief: None,
+            shapes: Vec::new(),
+            markers: Vec::new(),
+            archives,
+        };
+    };
     let markers = render::upright_markers(map, &reach, MARGIN);
     // The ground's height under each vertex, read once.
     let relief = render::terrain::Ground::of(map, &cam).map(|g| {

@@ -2461,3 +2461,31 @@ fn row_number_export_refusal(pitch: f64, mixed: bool) {
     map.layer_mut(id).unwrap().definition_query = None;
     assert!(render_png(&mut map, &view).is_ok(), "clearing the query must recover the export");
 }
+
+/// A moving view's drape whose masked layer's mask can't be read has no extruded shapes to show
+/// (#3333): none rather than the rest without that layer's, so the view's own frame draws it and
+/// says why.
+#[test]
+fn a_drapes_failed_mask_read_gives_no_shapes() {
+    let c = Coord::new;
+    let square =
+        |x0: f64, x1: f64, y0: f64, y1: f64| Geometry::Polygon(vec![vec![vec![c(x0, y0), c(x1, y0), c(x1, y1), c(x0, y1), c(x0, y0)]]]);
+    let mut base = Map::new("drape mask");
+    base.basemap = rustgis_map::Basemap::Blank;
+    let mut district = Dataset::new("district", GeometryType::Polygon, vec![]);
+    district.push(Some(square(-1.0, 1.0, -1.0, 1.0)), vec![]);
+    let mask = base.add_dataset(district);
+    let mut blocks = Dataset::new("blocks", GeometryType::Polygon, vec![]);
+    blocks.push(Some(square(-0.2, 0.2, -0.2, 0.2)), vec![]);
+    let id = base.add_dataset(blocks);
+    if let Some(l) = base.layer_mut(id) {
+        l.extrusion = Some(rustgis_map::effects::Extrusion { height: 1_000.0, factor: 1.0, ..Default::default() });
+        l.mask = Some("district".into());
+    }
+    let camera = Camera { center: c(0.0, 0.0), res: 2_000.0, bearing: 0.0, pitch: 40.0 };
+    let view = View { width: 400.0, height: 300.0, pixels_per_point: 1.0, camera, sky: false };
+    assert_eq!(extruded_shapes_on_drape(&mut base.clone(), &view, 4096).map(|s| s.len()), Some(1));
+    let mut failed = base.clone();
+    *failed.layer_mut(mask).unwrap() = streamed(base.layer(mask).unwrap(), 0);
+    assert!(extruded_shapes_on_drape(&mut failed, &view, 4096).is_none());
+}

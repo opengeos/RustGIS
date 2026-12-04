@@ -3989,10 +3989,12 @@ pub fn extruded_shapes(map: &mut Map, view: &View) -> Vec<ExtrudedShape> {
 
 /// [`extruded_shapes`] to stand on a moving view's drape drawn at most `max_side` pixels a side
 /// ([`render_tilt_drape`]): a masked or swiped layer's features stand up where that drape draws
-/// their ground, its bands coarser past the size limit ([`drape_band`]).
-pub fn extruded_shapes_on_drape(map: &mut Map, view: &View, max_side: u32) -> Vec<ExtrudedShape> {
-    let standing = standing(map, view, TILT_DRAPE_MARGIN, Some(max_side), &mut None);
-    extruded_shapes_with(map, view, standing, &Env::default())
+/// their ground, its bands coarser past the size limit ([`drape_band`]). `None` when a mask
+/// couldn't be allocated or read, or the drape was stopped (see `cancel`): a drape without those
+/// features isn't to be shown, the view's own frame drawing them and saying why.
+pub fn extruded_shapes_on_drape(map: &mut Map, view: &View, max_side: u32) -> Option<Vec<ExtrudedShape>> {
+    let standing = standing(map, view, TILT_DRAPE_MARGIN, Some(max_side), &mut None)?;
+    Some(extruded_shapes_with(map, view, Some(standing), &Env::default()))
 }
 
 /// The tilted view's extrusions with their page-dependent styling and filters. A masked or
@@ -4554,13 +4556,39 @@ fn masked_extrusion(map: &Map, l: &rustgis_map::Layer) -> bool {
         && (l.mask.is_some() || l.raster_mask.is_some() || map.swipe.is_some_and(|(id, _)| id == l.id))
 }
 
-/// The middle of a footprint: the mean of its parts' outer rings' finite vertices, the point
-/// [`effects::extrude_tilted`] orders it by.
+/// The middle of a footprint: the centroid of its parts' outer rings, each weighted by its area,
+/// so neither where a ring starts nor how many vertices run along its edges moves it. A
+/// footprint with no area (its rings flat) takes the mean of its rings' distinct vertices. Only
+/// finite vertices count, and a ring's closing vertex, the same as its first, counts once.
 fn footprint_middle(g: &Geometry) -> Option<Coord> {
     let Geometry::Polygon(polys) = g else { return None };
+    let (mut area, mut cx, mut cy) = (0.0, 0.0, 0.0);
     let (mut x, mut y, mut n) = (0.0, 0.0, 0.0);
-    for c in polys.iter().filter_map(|p| p.first()).flatten().filter(|c| c.is_finite()) {
-        (x, y, n) = (x + c.x, y + c.y, n + 1.0);
+    for ring in polys.iter().filter_map(|p| p.first()) {
+        let mut pts: Vec<Coord> = ring.iter().copied().filter(|c| c.is_finite()).collect();
+        if pts.len() > 1 && pts.first() == pts.last() {
+            pts.pop();
+        }
+        for c in &pts {
+            (x, y, n) = (x + c.x, y + c.y, n + 1.0);
+        }
+        let Some(&o) = pts.first() else { continue };
+        // The shoelace about the ring's first vertex, which keeps its sums small far from 0.
+        let (mut a2, mut mx, mut my) = (0.0, 0.0, 0.0);
+        for (i, p) in pts.iter().enumerate() {
+            let q = pts[(i + 1) % pts.len()];
+            let (px, py, qx, qy) = (p.x - o.x, p.y - o.y, q.x - o.x, q.y - o.y);
+            let cross = px * qy - qx * py;
+            (a2, mx, my) = (a2 + cross, mx + (px + qx) * cross, my + (py + qy) * cross);
+        }
+        if a2 != 0.0 && a2.is_finite() {
+            let w = a2.abs();
+            (area, cx, cy) = (area + w, cx + w * (o.x + mx / (3.0 * a2)), cy + w * (o.y + my / (3.0 * a2)));
+        }
+    }
+    let m = Coord::new(cx / area, cy / area);
+    if area > 0.0 && m.is_finite() {
+        return Some(m);
     }
     let m = Coord::new(x / n, y / n);
     (n > 0.0 && m.is_finite()).then_some(m)
@@ -4572,7 +4600,8 @@ fn footprint_middle(g: &Geometry) -> Option<Coord> {
 /// rows (`Warp::band`, nearest band first): a middle below the view in the nearest band, one past
 /// the horizon in the farthest. There it reads the mask the band draws the layer's ground with
 /// (inside its mask layer's polygons, where its mask raster's values show it, left of the band's
-/// swipe divider); a middle past the band's picture reads its edge. A feature across the mask's
+/// swipe divider); a middle past the band's picture isn't read and stands up, as every feature
+/// did before its ground was read, rather than reading the picture's edge. A feature across the mask's
 /// edge so stands up whole or not at all. Each band is grown by `margin` (a fraction of its size
 /// on every side), as a moving view's drape grows its bands ([`render_tilt_drape`]), so a feature
 /// the drape shows past the view's edge reads its own ground; with `drape` (its `max_side`), each
@@ -4694,8 +4723,11 @@ fn standing(
                 if !(px.is_finite() && py.is_finite()) {
                     continue;
                 }
-                let x = px.floor().clamp(0.0, f64::from(w) - 1.0) as usize;
-                let y = py.floor().clamp(0.0, f64::from(h) - 1.0) as usize;
+                if !(0.0..f64::from(w)).contains(&px) || !(0.0..f64::from(h)).contains(&py) {
+                    *s = true;
+                    continue;
+                }
+                let (x, y) = (px.floor() as usize, py.floor() as usize);
                 *s = data.get(y * w as usize + x).is_some_and(|a| *a >= 128);
             }
         }
@@ -4712,7 +4744,9 @@ fn standing(
 /// mask can't be allocated, or a mask's read failed, as the flat map's offscreen layers and masks
 /// fail the render.
 fn extrusions_tilted(map: &mut Map, view: &View, pm: &mut Pixmap, env: &Env, failed_source: &mut Option<u64>) -> Option<()> {
-    let standing = standing(map, view, 0.0, None, failed_source)?;
+    // Read over the bands grown as the GPU frame's and the moving view's are, so the three stand
+    // the same features up past the view's edge.
+    let standing = standing(map, view, TILT_DRAPE_MARGIN, None, failed_source)?;
     let scale = map.ground_res_at(&view.camera) / rustgis_geom::PIXEL_M;
     // Layers a hidden or out-of-scale group holds aren't drawn, as in `render_frame`.
     let held = map.held_by_group(scale);
@@ -16469,6 +16503,37 @@ mod tests {
         }
     }
 
+    /// A middle past a band's picture, even grown by the moving view's margin, isn't read against
+    /// the picture's edge (#3333): its feature stands up, as it did before masks were read, and
+    /// one in the picture still reads its ground.
+    #[test]
+    fn a_middle_past_the_bands_picture_stands_up() {
+        let c = Coord::new;
+        let square =
+            |x0: f64, x1: f64, y0: f64, y1: f64| Geometry::Polygon(vec![vec![vec![c(x0, y0), c(x1, y0), c(x1, y1), c(x0, y1), c(x0, y0)]]]);
+        let mut m = Map::new("Map");
+        m.basemap = rustgis_map::Basemap::Blank;
+        // The mask covers neither block, nor the pictures' edges.
+        let mut district = Dataset::new("district", GeometryType::Polygon, vec![]);
+        district.push(Some(square(-0.5, 0.5, 2.0, 2.5)), vec![]);
+        let district = m.add_dataset(district);
+        if let Some(l) = m.layer_mut(district) {
+            l.visible = false;
+        }
+        let mut d = Dataset::new("blocks", GeometryType::Polygon, vec![]);
+        d.push(Some(square(-0.2, 0.2, -0.2, 0.2)), vec![]);
+        d.push(Some(square(39.8, 40.2, -0.2, 0.2)), vec![]);
+        let id = m.add_dataset(d);
+        if let Some(l) = m.layer_mut(id) {
+            l.extrusion = Some(rustgis_map::effects::Extrusion { height: 1_000.0, factor: 1.0, ..Default::default() });
+            l.mask = Some("district".into());
+        }
+        let camera = Camera { center: c(0.0, 0.0), res: 2_000.0, bearing: 0.0, pitch: 40.0 };
+        let view = View { width: 400.0, height: 300.0, pixels_per_point: 1.0, camera, sky: false };
+        let shown = standing(&mut m, &view, TILT_DRAPE_MARGIN, None, &mut None).unwrap().remove(&id).unwrap();
+        assert_eq!(shown, vec![false, true], "the block in view reads its ground; the one far past it stands");
+    }
+
     /// A drape past its size limit draws its bands coarser ([`drape_band`]): a masked layer drawn
     /// only when zoomed in further than that has no ground on it, so its features don't stand on
     /// it, though they do on the frame's finer bands (#3333).
@@ -16503,20 +16568,43 @@ mod tests {
             l.min_scale = Some((fine * coarse).sqrt());
         }
         assert_eq!(extruded_shapes(&mut m, &view).len(), 1, "on the frame's bands");
-        assert_eq!(extruded_shapes_on_drape(&mut m, &view, max_side).len(), 0, "on the coarse drape");
+        assert_eq!(extruded_shapes_on_drape(&mut m, &view, max_side).map(|s| s.len()), Some(0), "on the coarse drape");
         // Within the drape's size limit, it stands on it too.
-        assert_eq!(extruded_shapes_on_drape(&mut m, &view, 8192).len(), 1, "on a drape at full size");
+        assert_eq!(extruded_shapes_on_drape(&mut m, &view, 8192).map(|s| s.len()), Some(1), "on a drape at full size");
     }
 
     /// Each footprint's middle is the mean of its parts' outer rings' finite vertices; a shape
     /// with none, or no polygon, has none.
     #[test]
-    fn a_footprints_middle_is_the_mean_of_its_outer_rings() {
+    fn a_footprints_middle_is_the_centroid_of_its_outer_rings() {
         let c = Coord::new;
         let ring = |x: f64| vec![c(x, 0.0), c(x + 2.0, 0.0), c(x + 2.0, 2.0), c(x, 2.0)];
         let hole = vec![c(100.0, 100.0), c(101.0, 100.0), c(100.0, 101.0)];
         let g = Geometry::Polygon(vec![vec![ring(0.0), hole], vec![ring(10.0)]]);
         assert_eq!(footprint_middle(&g), Some(c(6.0, 1.0)));
+        // Weighted by area: a part four times as large pulls the middle four times as far.
+        let big = vec![c(10.0, 0.0), c(14.0, 0.0), c(14.0, 4.0), c(10.0, 4.0)];
+        let g = Geometry::Polygon(vec![vec![ring(0.0)], vec![big]]);
+        let m = footprint_middle(&g).unwrap();
+        assert!((m.x - (1.0 + 4.0 * 12.0) / 5.0).abs() < 1e-9 && (m.y - (1.0 + 4.0 * 2.0) / 5.0).abs() < 1e-9, "{m:?}");
+        // The same square closed at a left corner or a right one, or with a vertex along an edge,
+        // has the same middle (#3333).
+        let closed = |pts: &[(f64, f64)]| {
+            let mut r: Vec<Coord> = pts.iter().map(|(x, y)| c(*x, *y)).collect();
+            r.push(r[0]);
+            Geometry::Polygon(vec![vec![r]])
+        };
+        let middle = |g: &Geometry| footprint_middle(g).map(|m| (m.x.abs() < 1e-9 && m.y.abs() < 1e-9, m));
+        for pts in [
+            vec![(-10.0, -10.0), (10.0, -10.0), (10.0, 10.0), (-10.0, 10.0)],
+            vec![(10.0, -10.0), (10.0, 10.0), (-10.0, 10.0), (-10.0, -10.0)],
+            vec![(-10.0, -10.0), (0.0, -10.0), (5.0, -10.0), (10.0, -10.0), (10.0, 10.0), (-10.0, 10.0)],
+        ] {
+            assert!(middle(&closed(&pts)).is_some_and(|(at_0, _)| at_0), "{pts:?}: {:?}", middle(&closed(&pts)));
+        }
+        // A flat ring has no area: the mean of its distinct vertices.
+        let flat = Geometry::Polygon(vec![vec![vec![c(0.0, 0.0), c(4.0, 0.0), c(0.0, 0.0)]]]);
+        assert_eq!(footprint_middle(&flat), Some(c(2.0, 0.0)));
         let nan = Geometry::Polygon(vec![vec![vec![c(f64::NAN, 0.0), c(f64::INFINITY, 1.0)]]]);
         assert_eq!(footprint_middle(&nan), None);
         assert_eq!(footprint_middle(&Geometry::Point(c(0.0, 0.0))), None);
