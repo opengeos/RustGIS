@@ -10568,6 +10568,49 @@ fn a_treemaps_key_names_the_boxes_too_small_for_their_text() {
     assert!(bare <= 2, "boxes to the bottom, a gap between them: {bare}");
 }
 
+/// A treemap's key settles in a few layouts (#2860 part 2): over charts of 1 to 100 named bars of
+/// falling values, with and without values, in boxes from 20 to 200 mm, none takes [`KEY_PASSES`],
+/// past which every box with text is given in the key; a roomy chart is never a placeholder.
+#[test]
+fn a_treemaps_key_settles_in_a_few_passes() {
+    let mut most = 0;
+    for n in [1, 2, 5, 10, 15, 22, 40, 70, 100] {
+        let data = rustgis_map::layout::ChartData {
+            bars: (0..n).map(|i| (1000.0 / f64::from(i + 1).powf(1.3), format!("Class number {i}"))).collect(),
+            labelled: true,
+            ..Default::default()
+        };
+        for values in [false, true] {
+            let look = ChartLook { form: ChartForm::Treemap, values, percent: values, ..ChartLook::default() };
+            for (w, h) in [(20.0, 20.0), (40.0, 30.0), (60.0, 90.0), (75.0, 110.0), (120.0, 60.0), (200.0, 200.0)] {
+                // A chart this roomy always has room for its boxes and key.
+                let crowded = chart_crowded(&data, &look, w, h);
+                assert!(w < 200.0 || crowded.is_none(), "{n} bars, {w} × {h}: {crowded:?}");
+                most = most.max(super::chart::KEY_PASSES_TAKEN.get());
+            }
+        }
+    }
+    assert!(most < KEY_PASSES, "{most} passes");
+    // Past the passes it takes, every box with text is given in the key: the chart still draws, its
+    // key naming them all, nothing cut.
+    let data = rustgis_map::layout::ChartData {
+        bars: (0..22).map(|i| (1000.0 / f64::from(i + 1).powf(1.3), format!("Class number {i}"))).collect(),
+        labelled: true,
+        ..Default::default()
+    };
+    let look = ChartLook { form: ChartForm::Treemap, values: true, ..ChartLook::default() };
+    super::chart::KEY_PASSES_HELD.set(Some(1));
+    let held = chart_crowded(&data, &look, 120.0, 200.0);
+    super::chart::KEY_PASSES_HELD.set(None);
+    assert_eq!((held, super::chart::KEY_PASSES_TAKEN.get()), (None, 1));
+    let mut c = Canvas::new(454, 756).unwrap();
+    super::chart::KEY_PASSES_HELD.set(Some(1));
+    chart(&mut c, Rect::from_xywh(0.0, 0.0, 454.0, 756.0).unwrap(), &data, &look, INK, 1.0, false);
+    super::chart::KEY_PASSES_HELD.set(None);
+    // The largest box, at the top left, has no text of its own: its name is in the key.
+    assert!(!chart_inked(&c, 2..80, 2..14), "no text in the largest box");
+}
+
 /// A treemap's box too thin for its gaps stays inside the chart and keeps its colour; its ink is
 /// chosen over what the page shows under the chart (#2860).
 #[test]

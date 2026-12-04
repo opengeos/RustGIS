@@ -135,6 +135,7 @@ enum NoBoxes {
 /// outline inside it, and the lines written in it; `keyed`, it has text with no room in it, which
 /// the key under the boxes gives instead.
 struct LaidBox {
+    bar: usize,
     at: (f32, f32, f32, f32),
     colour: Rgba,
     band: f32,
@@ -173,6 +174,29 @@ fn key_name(name: &str) -> KeyLine {
         count += needed;
     }
     (out, false)
+}
+
+/// The most times a treemap lays its boxes out under its key ([`treemap`]) before it gives every box
+/// with text in the key, which settles at once. A box once in the key stays there, so the key only
+/// grows; a chart settles in a few passes (`KEY_PASSES_TAKEN` in the tests counts them), so this
+/// only bounds the cost of one that takes longer.
+pub const KEY_PASSES: usize = 8;
+
+#[cfg(test)]
+thread_local! {
+    /// How many passes the last treemap laid out on this thread took.
+    pub(super) static KEY_PASSES_TAKEN: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// A lower [`KEY_PASSES`] for the tests on this thread, to reach what follows it.
+    pub(super) static KEY_PASSES_HELD: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+}
+
+/// [`KEY_PASSES`], or in the tests the number held on this thread.
+fn key_passes() -> usize {
+    #[cfg(test)]
+    if let Some(n) = KEY_PASSES_HELD.get() {
+        return n;
+    }
+    KEY_PASSES
 }
 
 /// What a treemap's box writes of the value `v` with values on (#2860): the value, or with
@@ -224,29 +248,57 @@ fn treemap(
     let top = r.y() + title_h;
     // The key's height and the boxes laid out over it: each layout lists the boxes without room,
     // whose key takes room from the boxes, until the key it lists fits the room it was given. A
-    // smaller room leaves more boxes without room, so it settles; one that doesn't is let go.
+    // smaller room leaves more boxes without room, so it settles in a few passes; one that hasn't
+    // in KEY_PASSES gives every box with text in the key.
     let key_gap = 2.0 * ppp;
     let mut key_h = 0.0_f32;
     let mut settled = None;
-    for _ in 0..=data.bars.len() + 1 {
+    // A box once given in the key stays there, so the key only grows and settles: a box that
+    // would have room again in a smaller key is named in the key all the same.
+    let mut keyed = vec![false; data.bars.len()];
+    // The pass is counted only in the tests.
+    for _pass in 1..=key_passes() {
+        #[cfg(test)]
+        KEY_PASSES_TAKEN.set(_pass);
         // A key needs the boxes a line of room at least; with none, they take what there is.
         let boxes_h = room_h - if key_h > 0.0 { key_h + key_gap } else { 0.0 };
         if key_h > 0.0 && boxes_h < line {
             return Err(NoBoxes::Key);
         }
-        let laid = lay_boxes(r, (top, boxes_h), data, look, (px, ppp), comma);
+        let laid = lay_boxes(r, (top, boxes_h), data, look, (px, ppp), comma, &keyed);
+        let mut grew = false;
+        for b in laid.iter().filter(|b| b.keyed.is_some()) {
+            if let Some(k) = keyed.get_mut(b.bar).filter(|k| !**k) {
+                (*k, grew) = (true, true);
+            }
+        }
         let entries: Vec<(Rgba, KeyLine)> = laid.iter().filter_map(|b| Some((b.colour, b.keyed.clone()?))).collect();
         let (needed, _) = treemap_key(None, r, 0.0, &entries, px, ppp, dark);
         if !needed.is_finite() {
             return Err(NoBoxes::Key);
         }
-        if (needed - key_h).abs() <= 1e-3 {
+        if !grew {
             settled = Some((boxes_h, laid, entries));
             break;
         }
         key_h = needed;
     }
-    let Some((boxes_h, laid, entries)) = settled else { return Err(NoBoxes::Key) };
+    // Not settled in KEY_PASSES: every box with text is given in the key, which then settles at once.
+    let settled = match settled {
+        Some(settled) => settled,
+        None => {
+            keyed.fill(true);
+            let all = lay_boxes(r, (top, room_h), data, look, (px, ppp), comma, &keyed);
+            let entries: Vec<(Rgba, KeyLine)> = all.iter().filter_map(|b| Some((b.colour, b.keyed.clone()?))).collect();
+            let (needed, _) = treemap_key(None, r, 0.0, &entries, px, ppp, dark);
+            let boxes_h = room_h - if needed > 0.0 { needed + key_gap } else { 0.0 };
+            if !needed.is_finite() || (needed > 0.0 && boxes_h < line) {
+                return Err(NoBoxes::Key);
+            }
+            (boxes_h, lay_boxes(r, (top, boxes_h), data, look, (px, ppp), comma, &keyed), entries)
+        }
+    };
+    let (boxes_h, laid, entries) = settled;
     let thin = laid.iter().filter(|b| b.at.2.min(b.at.3) < POINT * ppp).count();
     let line_h = px * 1.2;
     if let Some(pm) = pm.as_deref_mut() {
@@ -277,6 +329,7 @@ fn lay_boxes(
     look: &ChartLook,
     (px, ppp): (f32, f32),
     comma: bool,
+    keyed: &[bool],
 ) -> Vec<LaidBox> {
     let gap = ppp;
     let values: Vec<f64> = data.bars.iter().map(|(v, _)| *v).collect();
@@ -297,7 +350,7 @@ fn lay_boxes(
         let named = data.labelled && !name.trim().is_empty();
         let value = box_value(data, look, *v, comma);
         let mut lines = Vec::new();
-        let mut keyed = None;
+        let mut key_line = None;
         if named || value.is_some() {
             let pad = 2.0 * ppp + band;
             let room_w = w - 2.0 * pad;
@@ -305,7 +358,8 @@ fn lay_boxes(
             let fits = wrapped.is_some() && value.as_ref().is_none_or(|t| width(t) <= room_w);
             lines.extend(wrapped.unwrap_or_default());
             lines.extend(value.clone());
-            if !fits || lines.len() as f32 * line_h > h - 2.0 * pad {
+            let given = keyed.get(i).copied().unwrap_or(false);
+            if given || !fits || lines.len() as f32 * line_h > h - 2.0 * pad {
                 lines.clear();
                 let (name, capped) = if named { key_name(name) } else { (String::new(), false) };
                 let line = match (named, value) {
@@ -314,10 +368,10 @@ fn lay_boxes(
                     (false, Some(v)) => v,
                     (false, None) => String::new(),
                 };
-                keyed = Some((line, capped));
+                key_line = Some((line, capped));
             }
         }
-        laid.push(LaidBox { at: (x, y, w, h), colour, band, lines, keyed });
+        laid.push(LaidBox { bar: i, at: (x, y, w, h), colour, band, lines, keyed: key_line });
     }
     laid
 }
@@ -327,7 +381,7 @@ fn lay_boxes(
 #[cfg(test)]
 pub(super) fn treemap_unfit(data: &rustgis_map::layout::ChartData, look: &ChartLook, w: f64, h: f64) -> usize {
     let Some(r) = Rect::from_xywh(0.0, 0.0, (w * PT_PER_MM) as f32, (h * PT_PER_MM) as f32) else { return 0 };
-    lay_boxes(r, (0.0, r.height()), data, look, (7.5 * 1.33, 1.0), false).iter().filter(|b| b.keyed.is_some()).count()
+    lay_boxes(r, (0.0, r.height()), data, look, (7.5 * 1.33, 1.0), false, &[]).iter().filter(|b| b.keyed.is_some()).count()
 }
 
 /// A treemap's key from `top` (#2860 part 2): for each box with no room for its text, its swatch and
