@@ -257,8 +257,7 @@ fn render_pending_inner(
         // In whole pixels, cut to the page, as an element's own bounds are, at the region's own
         // scale within the budget a page has.
         Some([x, y, rw, rh]) => {
-            let k = PT_PER_MM * (if dpi.is_finite() { dpi } else { 96.0 } / 96.0).clamp(0.25, 8.0);
-            let k = k.min((MAX_PIXELS / (rw * rh).max(1e-6)).sqrt()).min(MAX_SIDE / rw.max(rh).max(1e-6));
+            let k = region_scale(dpi, rw, rh);
             let (pw, ph) = (layout.width * k, layout.height * k);
             let (x0, y0) = ((x * k).floor().clamp(0.0, pw), (y * k).floor().clamp(0.0, ph));
             let (x1, y1) = (((x + rw) * k).ceil().clamp(0.0, pw), ((y + rh) * k).ceil().clamp(0.0, ph));
@@ -326,6 +325,12 @@ pub(crate) fn page_geometry(layout: &Layout, dpi: f64) -> (u32, u32, f64) {
     (w as u32, h as u32, k.min(w / layout.width).min(h / layout.height))
 }
 
+/// The pixels a millimetre a region of `w` × `h` millimetres is drawn at: those `dpi` asks for,
+/// lowered when the region's picture would pass the page budget.
+fn region_scale(dpi: f64, w: f64, h: f64) -> f64 {
+    asked_scale(dpi).min((MAX_PIXELS / (w * h).max(1e-6)).sqrt()).min(MAX_SIDE / w.max(h).max(1e-6))
+}
+
 /// The pixels a millimetre `dpi` asks for, as a page is drawn at it before its budget cuts it.
 fn asked_scale(dpi: f64) -> f64 {
     PT_PER_MM * (if dpi.is_finite() { dpi } else { 96.0 } / 96.0).clamp(0.25, 8.0)
@@ -339,28 +344,36 @@ pub fn page_scale_notice(layout: &Layout, dpi: f64, format: &str) -> Option<Stri
     let asked = asked_scale(dpi);
     let (w, h, k) = page_geometry(layout, dpi);
     // Not `k < asked`: the side limits give `k` back an ulp short on every ordinary page.
+    let turned = turned_scale_notice(layout, k, [0.0, 0.0, layout.width, layout.height], format);
     if !(k.is_finite() && k > 0.0 && k < asked * (1.0 - 1e-6)) {
-        return turned_scale_notice(layout, k, format);
+        return turned;
     }
     let dpi_of = |k: f64| k * 96.0 / PT_PER_MM;
     // The dpi drawn at is floored, as Capture To Clipboard says it; the one asked is rounded.
     let (drawn, wanted) = (dpi_of(k).floor(), dpi_of(asked).round());
     let limits = format!("a page holds at most {MAX_SIDE:.0} pixels a side and {:.0} million pixels in all", MAX_PIXELS / 1e6);
-    Some(if format == "PNG" {
+    let page = if format == "PNG" {
         format!("The PNG is drawn at {drawn} dpi, not the {wanted} dpi asked: {limits}, so it is {w} × {h} pixels")
     } else {
         format!("The {format}'s pictures and the detail of its vectors are drawn at {drawn} dpi, not the {wanted} dpi asked: {limits}")
+    };
+    // A turned element can be drawn lower still.
+    Some(match turned {
+        Some(turned) => format!("{page}. {turned}"),
+        None => page,
     })
 }
 
-/// What a page drawn at its own resolution, `k` pixels a millimetre, does to turned elements
-/// whose upright picture would pass the page's budget ([`upright_scale`]): `None` when none does.
-fn turned_scale_notice(layout: &Layout, k: f64, format: &str) -> Option<String> {
-    let page = [0.0, 0.0, layout.width, layout.height];
+/// What drawing `area` of a page, in millimetres, at `k` pixels a millimetre does to the turned
+/// elements in it whose upright picture would pass the page's budget ([`upright_scale`]): `None`
+/// when none does. An SVG writes a rectangle and an ellipse as shapes, which have no picture.
+fn turned_scale_notice(layout: &Layout, k: f64, area: [f64; 4], format: &str) -> Option<String> {
+    let shape = |e: &rustgis_map::layout::Element| matches!(e.kind, ElementKind::Rectangle { .. } | ElementKind::Ellipse { .. });
     let lowered: Vec<String> = layout
         .elements
         .iter()
-        .filter(|e| e.visible && turn_of(e).is_some() && meets(e, page, 0.0) && upright_scale(e, k) < 1.0 - 1e-6)
+        .filter(|e| e.visible && turn_of(e).is_some() && meets(e, area, 0.0) && !(format == "SVG" && shape(e)))
+        .filter(|e| upright_scale(e, k) < 1.0 - 1e-6)
         .map(|e| format!("\"{}\" ({})", e.name, e.id))
         .collect();
     (!lowered.is_empty()).then(|| {
@@ -370,6 +383,12 @@ fn turned_scale_notice(layout: &Layout, k: f64, format: &str) -> Option<String> 
             lowered.join(", ")
         )
     })
+}
+
+/// [`page_scale_notice`] for the `region` of a page drawn at `dpi` ([`render_region`]), which has a
+/// budget of its own: only the turned elements in it that are drawn below its resolution.
+pub fn region_scale_notice(layout: &Layout, dpi: f64, region: [f64; 4], format: &str) -> Option<String> {
+    turned_scale_notice(layout, region_scale(dpi, region[2], region[3]), region, format)
 }
 
 /// How far beyond its box, in millimetres, an element is first drawn for a picture
@@ -755,7 +774,10 @@ fn draw_page(
             // waited for.
             // Nor is one drawn that what is being drawn, a region, doesn't come near.
             let drawn = [bounds.x() as f64, bounds.y() as f64, f64::from(bounds.width()), f64::from(bounds.height())].map(|v| v / k);
-            if meets(e, [0.0, 0.0, layout.width, layout.height], 0.0) && meets(e, drawn, PICTURE_MARGIN_MM) {
+            // Its upright drawing reaches this far past its box, which turned reaches at most
+            // √2 times as far past the turned one.
+            let reach = f64::from(picture_margin(e, 1.0)) * std::f64::consts::SQRT_2;
+            if meets(e, [0.0, 0.0, layout.width, layout.height], 0.0) && meets(e, drawn, reach) {
                 let page = (info, env);
                 let kept = (&mut *pending, wait_legends);
                 draw_turned(&mut pm, layout, e, degrees, maps, page, k, bounds, record.as_deref_mut(), (kept, reads), source_error)?;

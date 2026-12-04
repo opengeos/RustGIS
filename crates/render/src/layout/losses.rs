@@ -565,8 +565,10 @@ fn drawn_box(e: &Element) -> Option<(f64, f64, f64, f64)> {
             return (x0, y0, x1, y1);
         }
         if matches!(e.kind, ElementKind::Ellipse { .. }) {
-            let (a, b) = ((x1 - x0) / 2.0, (y1 - y0) / 2.0);
-            let (hw, hh) = ((a * cos).hypot(b * sin), (a * sin).hypot(b * cos));
+            // The curve turned, and its outline's half width (`x1 - x0` past the box) all round.
+            let (a, b) = (e.w / 2.0, e.h / 2.0);
+            let s = ((x1 - x0) - e.w) / 2.0;
+            let (hw, hh) = ((a * cos).hypot(b * sin) + s, (a * sin).hypot(b * cos) + s);
             return (cx - hw, cy - hh, cx + hw, cy + hh);
         }
         let turned = [(x0, y0), (x1, y0), (x1, y1), (x0, y1)].map(|(x, y)| {

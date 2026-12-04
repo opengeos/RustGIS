@@ -252,3 +252,65 @@ fn a_turned_legend_reads_its_map_once_a_page() {
         assert_eq!(LEGEND_SYNCS.with(std::cell::Cell::get), 1, "pixels: {draw}");
     }
 }
+
+#[test]
+fn a_region_far_from_a_turned_arrows_box_still_draws_the_part_of_it_that_reaches_there() {
+    let frame: ElementKind =
+        serde_json::from_str(r#"{"MapFrame": {"map": "m", "center": {"x": 0, "y": 0}, "scale": 1000000, "bearing": 90}}"#).unwrap();
+    let mut l = Layout::new("L", 300.0, 300.0);
+    let id = l.add("Frame", (0.0, 0.0, 20.0, 20.0), frame);
+    l.elements[0].visible = false;
+    let arrow: ElementKind = serde_json::from_str(r#"{"NorthArrow": {"frame": 1, "style": "Classic"}}"#).unwrap();
+    assert_eq!(id, 1);
+    let id = l.add("N", (149.0, 30.0, 2.0, 240.0), arrow);
+    // The map turned a quarter, the arrow lies across the page; turned a quarter itself, it
+    // stands up again, from y 40 to 260 at x 150, far past what its turned box covers.
+    l.element_mut(id).unwrap().set_rotation(90.0);
+    let draw = |region: Option<[f64; 4]>| {
+        let mut maps = [Map::new("m")];
+        match region {
+            Some(at) => render_region(&l, &mut maps, 36.0, &PageInfo::default(), at).unwrap(),
+            None => render(&l, &mut maps, 36.0, &PageInfo::default()).unwrap(),
+        }
+    };
+    let inked = |pm: &Pixmap| (0..pm.height()).any(|y| (0..pm.width()).any(|x| rgb(pm, x, y).0 < 200));
+    assert!(inked(&draw(None)));
+    assert!(inked(&draw(Some([140.0, 220.0, 20.0, 30.0]))));
+}
+
+#[test]
+fn a_lowered_page_still_says_a_turned_element_drawn_lower_still() {
+    let mut l = Layout::new("A0", 841.0, 1189.0);
+    let id = l.add("Turned", (100.0, 100.0, 600.0, 900.0), black_box());
+    l.element_mut(id).unwrap().set_rotation(90.0);
+    let said = page_scale_notice(&l, 300.0, "PNG").unwrap();
+    assert!(said.contains("million pixels") && said.contains("turned"), "{said}");
+}
+
+#[test]
+fn an_svg_says_no_lowered_resolution_of_a_box_it_writes_as_a_shape() {
+    let l = a4(black_box(), (15.0, 20.0, 180.0, 250.0), 90.0);
+    assert_eq!(page_scale_notice(&l, 600.0, "SVG"), None);
+}
+
+#[test]
+fn a_region_says_a_turned_element_it_draws_lower() {
+    let l = a4(black_box(), (15.0, 20.0, 180.0, 250.0), 90.0);
+    let said = region_scale_notice(&l, 600.0, [20.0, 30.0, 30.0, 30.0], "PNG").unwrap();
+    assert!(said.contains("turned"), "{said}");
+    assert_eq!(region_scale_notice(&l, 600.0, [0.0, 290.0, 5.0, 5.0], "PNG"), None);
+}
+
+#[test]
+fn a_turned_ellipse_with_a_wide_outline_is_measured_with_its_outline_all_round() {
+    let black = Rgba::rgb(0, 0, 0);
+    let kind = ElementKind::Ellipse { fill: black, outline: black, width: 40.0, dash: None };
+    // 200 × 0.5 mm at 45°: its curve reaches 70.7 mm each way from the middle, and the outline
+    // half its width, 7.06 mm, further.
+    let l = a4(kind, (7.5, 100.0, 200.0, 0.5), 45.0);
+    // Its middle 77.3 mm from the left edge: its outline runs half a millimetre off.
+    let mut moved = l.clone();
+    moved.elements[0].x = 77.3 - 100.0;
+    let off = element_off_page(&moved, &moved.elements[0]).expect("off the left edge");
+    assert!((off.past[0] - 0.47).abs() < 0.1, "{:?}", off.past);
+}
