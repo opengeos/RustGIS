@@ -263,12 +263,13 @@ fn a_size_by_expression_stacks_at_that_size() {
     assert!((l.size - 20.0).abs() < 0.1, "{}", l.size);
 }
 
-/// A label of weight 5 with places at `places` (x, stacked), its text on one line and on two.
-fn offer(places: &[(f32, bool)]) -> Candidate {
+/// A stacking point label of weight 5 above its point, with other one-line places at `places`
+/// (x and which way each lies).
+fn offer(places: &[(f32, LabelPlacement)]) -> Candidate {
     let mut l = label(NAME, 100.0, None, 0.0);
     l.y = 100.0;
-    let alternatives = places.iter().map(|&(x, stacked)| LabelPlace { stacked, ..LabelPlace::from((x, 100.0)) }).collect();
-    Candidate { alternatives, stacked: Some(TWO.into()), ..(l, 1.0, (1, 0, 0, 0)).into() }
+    let alternatives = places.iter().map(|&(x, way)| LabelPlace { way: Some(way), ..LabelPlace::from((x, 100.0)) }).collect();
+    Candidate { alternatives, stack: Some(LabelPlacement::Center), ..(l, 1.0, (1, 0, 0, 0)).into() }
 }
 
 fn blocker(x: f32) -> PlacedLabel {
@@ -277,7 +278,7 @@ fn blocker(x: f32) -> PlacedLabel {
 
 #[test]
 fn every_place_on_one_line_comes_before_any_on_two() {
-    let places = [(300.0, false), (100.0, true), (300.0, true)];
+    let places = [(300.0, LabelPlacement::Center)];
     let run = |taken: &[f32]| {
         let p = place_labels(vec![offer(&places)], taken.iter().map(|&x| blocker(x)).collect(), 400.0, 200.0, false);
         let l = p.labels.get(taken.len()).map(|l| (l.text.clone(), l.x));
@@ -285,55 +286,55 @@ fn every_place_on_one_line_comes_before_any_on_two() {
     };
     assert_eq!(run(&[]), (Some((NAME.into(), 100.0)), Some(0)));
     assert_eq!(run(&[100.0]), (Some((NAME.into(), 300.0)), Some(1)), "another place on one line first");
-    // (Blockers narrower than the one-line name's reach but clear of the stacked one's.)
+    // (Blockers clear of the stacked name's reach but not of the one-line one's.)
     let w = text::measure(NAME, 10.0, false);
     let beside = |x: f32| x + w / 2.0 + text::measure("Blocker", 10.0, false) / 2.0 - 4.0;
     assert_eq!(run(&[beside(100.0), beside(300.0)]), (Some((TWO.into(), 100.0)), Some(2)));
     assert_eq!(run(&[100.0, beside(300.0)]), (Some((TWO.into(), 300.0)), Some(3)));
 }
 
+/// A label that fits on one line pays nothing for stacking; one that doesn't is measured once,
+/// however many places it then tries.
+#[test]
+fn the_stacked_text_is_made_only_where_no_place_on_one_line_fits() {
+    let places = [(300.0, LabelPlacement::Center)];
+    let made = |taken: &[f32]| {
+        STACKS.with(|n| n.set(0));
+        place_labels(vec![offer(&places)], taken.iter().map(|&x| blocker(x)).collect(), 400.0, 200.0, false);
+        STACKS.with(std::cell::Cell::get)
+    };
+    assert_eq!(made(&[]), 0);
+    assert_eq!(made(&[100.0]), 0);
+    assert_eq!(made(&[100.0, 300.0]), 1);
+}
+
 #[test]
 fn a_stacked_twin_is_still_a_duplicate() {
-    let first = || Candidate { priority: 2.0, key: (1, 1, 0, 0), remove_duplicates: Some(500.0), ..offer(&[(100.0, true)]) };
-    let second = Candidate {
-        remove_duplicates: Some(500.0),
-        stacked: None,
-        label: PlacedLabel { x: 300.0, y: 100.0, ..label(NAME, 300.0, None, 0.0) },
-        ..offer(&[])
-    };
     let w = text::measure(NAME, 10.0, false);
     let beside = 100.0 + w / 2.0 + text::measure("Blocker", 10.0, false) / 2.0 - 4.0;
-    let p = place_labels(vec![first(), second], vec![blocker(beside)], 400.0, 200.0, false);
-    let texts: Vec<_> = p.labels.iter().map(|l| l.text.as_str()).collect();
-    assert_eq!(texts, ["Blocker", TWO], "the one on one line is its duplicate");
-    // And the other way round: placed after one on one line, the stacked one is the duplicate.
-    let first = Candidate {
-        priority: 2.0,
-        key: (1, 2, 0, 0),
+    let one = |key, priority| Candidate {
+        priority,
+        key,
         remove_duplicates: Some(500.0),
-        stacked: None,
+        stack: None,
         label: PlacedLabel { x: 300.0, y: 100.0, ..label(NAME, 300.0, None, 0.0) },
         ..offer(&[])
     };
-    let second = Candidate { priority: 1.0, key: (1, 1, 0, 0), remove_duplicates: Some(500.0), ..offer(&[(100.0, true)]) };
-    let p = place_labels(vec![first, second], vec![blocker(beside)], 400.0, 200.0, false);
-    assert_eq!(p.labels.iter().map(|l| l.text.as_str()).collect::<Vec<_>>(), ["Blocker", NAME]);
+    let stacking = |key, priority| Candidate { priority, key, remove_duplicates: Some(500.0), ..offer(&[]) };
+    for (first, second, shown) in
+        [(stacking((1, 1, 0, 0), 2.0), one((1, 2, 0, 0), 1.0), TWO), (one((1, 2, 0, 0), 2.0), stacking((1, 1, 0, 0), 1.0), NAME)]
+    {
+        let p = place_labels(vec![first, second], vec![blocker(beside)], 400.0, 200.0, false);
+        assert_eq!(p.labels.iter().map(|l| l.text.as_str()).collect::<Vec<_>>(), ["Blocker", shown]);
+    }
 }
 
-/// A tilted view's label whose places on one line are all out of sight is left out: its callout,
-/// its preview and its twins go by the one on one line.
+/// A tilted view that drops places out of sight keeps which way each of the others lies, which is
+/// how far its text moves on two lines.
 #[test]
-fn with_no_place_on_one_line_in_sight_a_tilted_view_leaves_it_out() {
-    let in_sight = |x: f32, y: f32| (x > 200.0).then_some((x, y));
-    assert!(tilt_candidate(offer(&[(300.0, true), (350.0, true)]), &in_sight).is_none());
-    let c = tilt_candidate(offer(&[(250.0, false), (300.0, true)]), &in_sight).unwrap();
-    assert_eq!((c.label.text.as_str(), c.label.x), (NAME, 250.0));
-    assert_eq!(c.alternatives.iter().map(|p| p.stacked).collect::<Vec<_>>(), [true]);
-}
-
-#[test]
-fn the_stacked_text_counts_against_the_label_budget() {
-    let c = offer(&[]);
-    let without = Candidate { stacked: None, ..c.clone() };
-    assert_eq!(Candidate::bytes(&[c]) - Candidate::bytes(&[without]), TWO.len());
+fn a_tilted_view_stacks_by_the_place_that_is_left() {
+    let c = offer(&[(250.0, LabelPlacement::Right), (300.0, LabelPlacement::Left)]);
+    let c = tilt_candidate(c, &|x, y| (x > 200.0).then_some((x, y))).unwrap();
+    assert_eq!((c.label.x, c.stack), (250.0, Some(LabelPlacement::Right)));
+    assert_eq!(c.alternatives.iter().map(|p| p.way).collect::<Vec<_>>(), [Some(LabelPlacement::Left)]);
 }

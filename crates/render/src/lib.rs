@@ -2793,8 +2793,11 @@ struct Candidate {
     // Ready slots and deferred curve positions are mutually exclusive. Slot 0 is the
     // own place; alternatives keep slots 1.. even when invalid (locks name these slots).
     alternatives: Vec<LabelPlace>,
-    /// Its text on two lines, what the places marked [`LabelPlace::stacked`] show (#3779).
-    stacked: Option<String>,
+    /// A point's label that may go on two lines where no place on one fits (#3779): which way its
+    /// own place lies from the point. Its places on two lines are made when it is placed.
+    stack: Option<LabelPlacement>,
+    /// Replaying a lock that took a place on two lines: its own place is that one.
+    lock_stacked: bool,
     curves: Option<label_places::Curves>,
     line: Option<LinePlaces>,
     /// Offered row hint (a streamed chunk's row), verified against the feature id before use;
@@ -2819,7 +2822,6 @@ impl Candidate {
                 let line = c.line.as_ref().map_or(0, |l| l.anchors.len() * size_of::<Option<Coord>>() + Candidate::bytes(&l.fallbacks));
                 size_of::<Candidate>()
                     + c.label.text.len()
-                    + c.stacked.as_ref().map_or(0, String::len)
                     + glyphs(&c.label.glyphs)
                     + c.alternatives.iter().map(|a| size_of::<LabelPlace>() + glyphs(&a.glyphs)).sum::<usize>()
                     + c.curves.as_ref().map_or(0, label_places::Curves::bytes)
@@ -2888,26 +2890,27 @@ struct LabelPlace {
     y: f32,
     angle: Option<f32>,
     glyphs: Vec<LabelGlyph>,
-    /// Shows the candidate's stacked text instead of its text on one line (#3779).
-    stacked: bool,
+    /// Which way a point's place lies from it, for a label that may stack there
+    /// ([`Candidate::stack`]).
+    way: Option<LabelPlacement>,
 }
 
 /// Point places only: these labels stay upright and never carry an angle or curved glyphs.
 impl From<(f32, f32)> for LabelPlace {
     fn from((x, y): (f32, f32)) -> Self {
-        Self { x, y, angle: None, glyphs: Vec::new(), stacked: false }
+        Self { x, y, angle: None, glyphs: Vec::new(), way: None }
     }
 }
 
 impl LabelPlace {
     #[cfg(test)]
     fn of(l: &PlacedLabel) -> Self {
-        Self { x: l.x, y: l.y, angle: l.angle, glyphs: l.glyphs.clone(), stacked: false }
+        Self { x: l.x, y: l.y, angle: l.angle, glyphs: l.glyphs.clone(), way: None }
     }
 
     /// Move glyph ownership out; the label has no glyphs until a place is swapped back in.
     fn take(l: &mut PlacedLabel) -> Self {
-        Self { x: l.x, y: l.y, angle: l.angle, glyphs: std::mem::take(&mut l.glyphs), stacked: false }
+        Self { x: l.x, y: l.y, angle: l.angle, glyphs: std::mem::take(&mut l.glyphs), way: None }
     }
 
     fn swap(&mut self, l: &mut PlacedLabel) {
@@ -2952,7 +2955,8 @@ impl From<(PlacedLabel, f64, rustgis_map::LabelKey)> for Candidate {
             priority,
             key,
             alternatives: Vec::new(),
-            stacked: None,
+            stack: None,
+            lock_stacked: false,
             curves: None,
             line: None,
             row: usize::MAX,
@@ -7253,30 +7257,22 @@ fn render_frame(
                         };
                         // A place in the view shown, where a placement puts it, moved as its class
                         // says (points, as the text's size), unless along a line.
-                        let nudged_as = |(x, y): (f32, f32), p: LabelPlacement, (bw, bh): (f32, f32)| {
+                        let nudged = |(x, y): (f32, f32), p: LabelPlacement| {
                             let (dx, dy) = p.offset(bw, bh, marker, is_point);
                             let (dx, dy) = ((dx + class.offset[0] * 1.33) * label_factor, (dy + class.offset[1] * 1.33) * label_factor);
                             (x + dx, y + dy)
                         };
-                        let nudged = |at: (f32, f32), p: LabelPlacement| nudged_as(at, p, (bw, bh));
                         // The same from a place in the frame's points: moved in the view shown, so
                         // right and down are the screen's on a turned or tilted map too (#3508).
                         // Where the place, or the moved one, has no counterpart (behind a tilted
                         // view's camera or in its sky), moved in the frame.
-                        let place_as = |at: (f32, f32), p: LabelPlacement, size: (f32, f32)| match shown {
-                            Some(_) => to_shown(at)
-                                .and_then(|there| from_shown(nudged_as(there, p, size)))
-                                .unwrap_or_else(|| nudged_as(at, p, size)),
-                            None => nudged_as(at, p, size),
+                        let place_at = |at: (f32, f32), p: LabelPlacement| match shown {
+                            Some(_) => to_shown(at).and_then(|there| from_shown(nudged(there, p))).unwrap_or_else(|| nudged(at, p)),
+                            None => nudged(at, p),
                         };
-                        let place_at = |at: (f32, f32), p: LabelPlacement| place_as(at, p, (bw, bh));
                         let place = |p: LabelPlacement| place_at((x as f32, y as f32), p);
-                        // A point's text on two lines, for where it fits nowhere on one (#3779), and
-                        // the box it takes then.
+                        // A point's label may go on two lines where it fits nowhere on one (#3779).
                         let may_stack = class.stack && is_point && moved.is_none() && !class.show_all;
-                        let two = if may_stack { rustgis_map::symbology::stacked(&text) } else { None };
-                        let two_box =
-                            two.as_deref().map(|t| (text::spaced_block_width(t, csize, face, class.spacing), text::block_height(t, csize)));
                         // Where it goes, each with its repeat's index: by its feature (0), or along
                         // a line at its middle and, repeated, every so far either side.
                         let mut places: Vec<(usize, f32, f32, Option<f32>, Vec<LabelGlyph>)> = Vec::new();
@@ -7526,13 +7522,7 @@ fn render_frame(
                                         line_labels::parallel_off(p, if try_others { line_labels::side_off(off, i) } else { off })
                                     }) {
                                         if try_others && i > 0 {
-                                            line_alternatives.push(LabelPlace {
-                                                x,
-                                                y,
-                                                angle: Some(angle),
-                                                glyphs: Vec::new(),
-                                                stacked: false,
-                                            });
+                                            line_alternatives.push(LabelPlace { x, y, angle: Some(angle), glyphs: Vec::new(), way: None });
                                         } else {
                                             places.push((i, x, y, Some(angle), Vec::new()));
                                         }
@@ -7543,7 +7533,7 @@ fn render_frame(
                                             y: f32::NAN,
                                             angle: None,
                                             glyphs: Vec::new(),
-                                            stacked: false,
+                                            way: None,
                                         });
                                     }
                                 }
@@ -7796,7 +7786,7 @@ fn render_frame(
                             // there finds it; without it, its slot stays before the later ones.
                             if tries && (own || !later.is_empty()) {
                                 let (x, y) = if own { (lx, ly) } else { (f32::NAN, f32::NAN) };
-                                line_alternatives.push(LabelPlace { x, y, angle: turned, glyphs: Vec::new(), stacked: false });
+                                line_alternatives.push(LabelPlace { x, y, angle: turned, glyphs: Vec::new(), way: None });
                                 line_alternatives.append(&mut later);
                             }
                             let (px, py) = first.map_or((lx, ly), |first| place_at(first, class.placement));
@@ -7817,50 +7807,48 @@ fn render_frame(
                             if lock.as_ref().is_some_and(|k| !k.contains_key(&key)) {
                                 continue;
                             }
-                            // A point's label may go round it when its own place is taken (#1011), and
-                            // then to the same places on two lines (#3779); locked, it goes where it
-                            // went then, and nowhere else.
-                            // (A lock names them by number: they stay for it where the text it has
-                            // since can't be stacked, showing that.)
-                            let stacked_size = two_box
-                                .or_else(|| (may_stack && lock.is_some()).then_some((bw, bh)))
-                                .filter(|_| !squared && glyphs.is_empty() && curves.is_none());
-                            let own_angle = angle;
+                            // A point's label may go round it when its own place is taken (#1011);
+                            // locked, it goes where it went then, and nowhere else.
+                            let stacks = may_stack && !squared && glyphs.is_empty() && curves.is_none();
                             let others = || {
-                                let mut others = if is_point {
+                                if is_point {
                                     class
                                         .placement
                                         .alternatives()
                                         .filter(|_| class.other_positions && moved.is_none() && !squared)
-                                        .map(place)
-                                        .map(LabelPlace::from)
+                                        .map(|p| LabelPlace { way: stacks.then_some(p), ..LabelPlace::from(place(p)) })
                                         .collect::<Vec<_>>()
                                 } else {
                                     line_alternatives.clone()
-                                };
-                                if let Some(size) = stacked_size {
-                                    let there = |p| LabelPlace {
-                                        stacked: two.is_some(),
-                                        ..LabelPlace::from(place_as((x as f32, y as f32), p, size))
-                                    };
-                                    others.push(LabelPlace { angle: own_angle, ..there(class.placement) });
-                                    if class.other_positions {
-                                        others.extend(class.placement.alternatives().map(there));
-                                    }
                                 }
-                                others
                             };
-                            let mut won_stacked = false;
+                            let mut stack = stacks.then_some(class.placement);
+                            let mut lock_stacked = false;
                             let alternatives = match lock.as_ref().and_then(|k| k.get(&key)) {
                                 Some(&won) => {
-                                    if let Some(at) = usize::from(won.place).checked_sub(1).and_then(|i| others().into_iter().nth(i)) {
-                                        (lx, ly, angle, glyphs, won_stacked) = (at.x, at.y, at.angle, at.glyphs, at.stacked);
-                                    } else if won.place > 0 && !is_point && curves.is_none() {
-                                        // Do not slide a locked line to its middle when its saved place
-                                        // cannot be represented. Without a valid saved place there is also
-                                        // no truthful View Unplaced preview; never invent one at the middle.
-                                        // Point alternatives have a fixed shape.
-                                        continue;
+                                    let mut slots = others();
+                                    let mut won_place = usize::from(won.place);
+                                    // A place past those on one line is one of them again, in the
+                                    // same order, on two.
+                                    if stacks && won_place > slots.len() {
+                                        won_place -= slots.len() + 1;
+                                        lock_stacked = true;
+                                    }
+                                    if let Some(i) = won_place.checked_sub(1) {
+                                        if i < slots.len() {
+                                            let at = slots.swap_remove(i);
+                                            stack = at.way;
+                                            (lx, ly, angle, glyphs) = (at.x, at.y, at.angle, at.glyphs);
+                                        } else if !is_point && curves.is_none() {
+                                            // Do not slide a locked line to its middle when its saved
+                                            // place cannot be represented. Without a valid saved place
+                                            // there is also no truthful View Unplaced preview; never
+                                            // invent one at the middle. Point alternatives have a fixed
+                                            // shape.
+                                            continue;
+                                        } else {
+                                            lock_stacked = false;
+                                        }
                                     }
                                     Vec::new()
                                 }
@@ -7868,13 +7856,6 @@ fn render_frame(
                             };
                             // (The text copied for each repeat but the last, which takes it.)
                             let text = if n == last { std::mem::take(&mut text) } else { text.clone() };
-                            // Locked on two lines, that is its text (a lock leaves no duplicates
-                            // out, which would compare it); else kept beside it, for the places that
-                            // show it.
-                            let (text, stacked) = match &two {
-                                Some(two) if won_stacked => (two.clone(), None),
-                                two => (text, two.clone().filter(|_| alternatives.iter().any(|a| a.stacked))),
-                            };
                             label_candidates.push(Candidate {
                                 label: PlacedLabel {
                                     text,
@@ -7924,7 +7905,8 @@ fn render_frame(
                                 priority: pri - i as f64,
                                 key,
                                 alternatives,
-                                stacked,
+                                stack,
+                                lock_stacked,
                                 curves: curves.take(),
                                 line: line_places.take(),
                                 row,
@@ -9502,7 +9484,8 @@ fn tilt_candidate(mut c: Candidate, at: &(impl Fn(f32, f32) -> Option<(f32, f32)
     } else {
         let mut first = None;
         let mut alternatives = Vec::new();
-        for mut p in std::iter::once(LabelPlace::take(&mut c.label)).chain(std::mem::take(&mut c.alternatives)) {
+        let own = LabelPlace { way: c.stack, ..LabelPlace::take(&mut c.label) };
+        for mut p in std::iter::once(own).chain(std::mem::take(&mut c.alternatives)) {
             if p.transform(&mut c.label, at) {
                 if first.is_none() {
                     first = Some(p);
@@ -9511,9 +9494,9 @@ fn tilt_candidate(mut c: Candidate, at: &(impl Fn(f32, f32) -> Option<(f32, f32)
                 }
             }
         }
-        // (With no place on one line in sight, left out: its callout, its preview and its twins
-        // go by the text on one line.)
-        first.filter(|p: &LabelPlace| !p.stacked)?.swap(&mut c.label);
+        let mut first: LabelPlace = first?;
+        c.stack = first.way;
+        first.swap(&mut c.label);
         c.alternatives = alternatives;
     }
     if let Some(i) = &mut c.label.icon {
@@ -9755,6 +9738,41 @@ fn callout_spot(
     None
 }
 
+/// A point label's text on two lines (#3779) and the boxes it takes on one and on two.
+struct Stacked {
+    text: String,
+    one: (f32, f32),
+    two: (f32, f32),
+}
+
+impl Stacked {
+    /// None for text that doesn't stack.
+    fn of(l: &mut PlacedLabel) -> Option<Stacked> {
+        let mut text = rustgis_map::symbology::stacked(&l.text)?;
+        #[cfg(test)]
+        STACKS.with(|n| n.set(n.get() + 1));
+        let size = |l: &PlacedLabel| (text::label_width(l), text::block_height(&l.text, l.size));
+        let one = size(l);
+        std::mem::swap(&mut l.text, &mut text);
+        let two = size(l);
+        std::mem::swap(&mut l.text, &mut text);
+        Some(Stacked { text, one, two })
+    }
+
+    /// How far the centre of a label at the place `way` moves for the box it takes on two lines:
+    /// the marker's gap and the class's offset, in both, cancel.
+    fn moved(&self, way: LabelPlacement) -> (f32, f32) {
+        let at = |(w, h): (f32, f32)| way.offset(w, h, 0.0, true);
+        let (two, one) = (at(self.two), at(self.one));
+        (two.0 - one.0, two.1 - one.1)
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    static STACKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// Greedy collision-free placement, highest priority first. Locked labels are all placed (they
 /// were placed without collisions when the lock was taken).
 ///
@@ -9804,8 +9822,9 @@ fn place_labels_with_previews(
         let fallbacks = head.line.as_mut().map(|line| std::mem::take(&mut line.fallbacks)).unwrap_or_default();
         // Siblings are contiguous: hold just one temporary preview until the group finishes.
         let mut pending = None;
-        for Candidate { label: mut l, key, weight, alternatives, mut stacked, curves, line, remove_duplicates, marks_point, .. } in
-            std::iter::once(head).chain(fallbacks)
+        for Candidate {
+            label: mut l, key, weight, alternatives, stack, lock_stacked, curves, line, remove_duplicates, marks_point, ..
+        } in std::iter::once(head).chain(fallbacks)
         {
             let c = l.collide;
             let feature = c.callout_anchor.map(|[ax, ay]| [l.x + ax, l.y + ay]);
@@ -9823,17 +9842,22 @@ fn place_labels_with_previews(
             // an icon stays).
             let mut at = None;
             let count = curves.as_ref().map_or(1 + alternatives.len(), |curves| curves.positions.len());
-            // Whether `l` holds the stacked text, and `stacked` the one on one line.
-            let mut two_lines = false;
-            let mut show = |l: &mut PlacedLabel, stacked: &mut Option<String>, two: bool| {
-                if two != two_lines
-                    && let Some(other) = stacked
-                {
-                    std::mem::swap(&mut l.text, other);
-                    two_lines = two;
-                }
-                two_lines
-            };
+            // The text on one line, once `l` holds it on two.
+            let mut one_line = None;
+            if lock_stacked
+                && let Some(way) = stack
+                && let Some(two) = Stacked::of(&mut l)
+            {
+                let (dx, dy) = two.moved(way);
+                (l.x, l.y) = (l.x + dx, l.y + dy);
+                one_line = Some(std::mem::replace(&mut l.text, two.text));
+            }
+            // A label that may stack tries each of its places again on two lines after them all on
+            // one: where each of those is, and which way it lies.
+            let bases: Option<Vec<_>> = stack.filter(|_| !lock_stacked).map(|way| {
+                std::iter::once((l.x, l.y, l.angle, Some(way))).chain(alternatives.iter().map(|p| (p.x, p.y, p.angle, p.way))).collect()
+            });
+            let mut stacked = None;
             let original = LabelPlace::take(&mut l);
             // A failed curve at the middle still appears there once in View Unplaced.
             if curves.is_some() {
@@ -9843,7 +9867,15 @@ fn place_labels_with_previews(
                 }
             }
             let mut ready = std::iter::once(original).chain(alternatives);
-            for i in 0..count {
+            let total = count + bases.as_ref().map_or(0, Vec::len);
+            for i in 0..total {
+                if i == count {
+                    // None fits on one line: on two, if its text stacks. (Its box is measured
+                    // only now, once.)
+                    let Some(two) = Stacked::of(&mut l) else { break };
+                    one_line = Some(std::mem::replace(&mut l.text, two.text.clone()));
+                    stacked = Some(two);
+                }
                 let place = match &curves {
                     Some(curves) => {
                         if curves.locked.is_some_and(|won| won != i) {
@@ -9857,7 +9889,13 @@ fn place_labels_with_previews(
                         layouts_left = layouts_left.saturating_sub(1);
                         curves.place(i, &mut l)
                     }
-                    None => ready.next(),
+                    None if i < count => ready.next(),
+                    None => bases.as_ref().and_then(|bases| bases.get(i - count)).zip(stacked.as_ref()).and_then(
+                        |(&(x, y, angle, way), two)| {
+                            let (dx, dy) = two.moved(way?);
+                            Some(LabelPlace { angle, ..LabelPlace::from((x + dx, y + dy)) })
+                        },
+                    ),
                 };
                 let Some(mut place) = place else { continue };
                 if !place.x.is_finite() || !place.y.is_finite() {
@@ -9869,7 +9907,6 @@ fn place_labels_with_previews(
                     continue;
                 }
                 place.swap(&mut l);
-                let two = show(&mut l, &mut stacked, place.stacked);
                 if locked
                     && !l.collide.pinned
                     && let Some([dx, dy]) = l.collide.callout_offset
@@ -9884,7 +9921,7 @@ fn place_labels_with_previews(
                 let (show_text, show_icon) = shows(&l, &text, &icon, taken, locked);
                 let whole = show_text == has_text && show_icon == has_icon;
                 if i == 0 || whole {
-                    at = Some((i, LabelPlace { stacked: two, ..LabelPlace::take(&mut l) }, text, icon, show_text, show_icon));
+                    at = Some((i, LabelPlace::take(&mut l), text, icon, show_text, show_icon));
                 }
                 if whole {
                     break;
@@ -9892,8 +9929,14 @@ fn place_labels_with_previews(
             }
             let Some((i, mut place, mut text, icon, mut show_text, show_icon)) = at else { continue };
             place.swap(&mut l);
-            // Duplicates are told by the text on one line, however each is shown.
-            let one_line = if show(&mut l, &mut stacked, place.stacked) { stacked.clone() } else { None };
+            // A place on one line shows the text on one line.
+            if i < count
+                && stacked.is_some()
+                && let Some(text) = one_line.take()
+            {
+                l.text = text;
+            }
+            // (Duplicates are told by the text on one line, however each is shown.)
             l.collide.callout = None;
             let relative = |l: &PlacedLabel, line: [f32; 4]| [line[0] - l.x, line[1] - l.y, line[2] - l.x, line[3] - l.y];
             let mut moved_by = None;
@@ -11758,7 +11801,8 @@ mod tests {
             priority: 1.0,
             key: (1, 0, 0, 0),
             alternatives: alternatives.into_iter().map(LabelPlace::from).collect(),
-            stacked: None,
+            stack: None,
+            lock_stacked: false,
             curves: None,
             line: None,
             row: 0,
@@ -11797,14 +11841,15 @@ mod tests {
                 LabelGlyph { text: "a".into(), dx: -5.0, dy: 1.0, angle: 0.2 },
                 LabelGlyph { text: "b".into(), dx: 5.0, dy: -1.0, angle: 0.4 },
             ],
-            stacked: false,
+            way: None,
         };
         let candidate = Candidate {
             label: base.clone(),
             weight: 5,
             priority: 1.0,
             key: (1, 0, 0, 0),
-            stacked: None,
+            stack: None,
+            lock_stacked: false,
             curves: None,
             line: None,
             row: 0,
@@ -11839,14 +11884,15 @@ mod tests {
                 LabelGlyph { text: "a".into(), dx: -5.0, dy: 1.0, angle: 0.2 },
                 LabelGlyph { text: "b".into(), dx: 5.0, dy: -1.0, angle: 0.4 },
             ],
-            stacked: false,
+            way: None,
         };
         let c = Candidate {
             label: base,
             weight: 5,
             priority: 1.0,
             key: (1, 0, 0, 0),
-            stacked: None,
+            stack: None,
+            lock_stacked: false,
             curves: None,
             line: None,
             row: 0,
@@ -11876,7 +11922,8 @@ mod tests {
             priority: 1.0,
             key: (1, 0, 0, 0),
             alternatives: alternatives.into_iter().map(LabelPlace::from).collect(),
-            stacked: None,
+            stack: None,
+            lock_stacked: false,
             curves: None,
             line: None,
             row: 0,
@@ -11935,7 +11982,8 @@ mod tests {
                         priority: -f64::from(i),
                         key: (u32::MAX, i as u64, 0, 0),
                         alternatives,
-                        stacked: None,
+                        stack: None,
+                        lock_stacked: false,
                         curves: None,
                         line: None,
                         row: usize::MAX,
