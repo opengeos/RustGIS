@@ -179,7 +179,7 @@ fn a_fit_beside_a_division_length_is_said_unread() {
     assert!(!unread(&s));
     let mut s = world();
     s.run("layout.publication", &json!({"scaleBar": {"divisionValue": 500, "fit": "adjustWidth"}})).unwrap();
-    assert!(warned(&s, "the scale bar's fit isn't read"));
+    assert!(unread(&s));
 }
 
 /// A bar drawn past its box keeps its own unit label whole: the label goes with the bar, not

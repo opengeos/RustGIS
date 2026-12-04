@@ -2343,9 +2343,10 @@ pub(in crate::cmd::layout) fn publication(s: &mut Session, p: &Value) -> CmdResu
             s.warn(said);
         }
     }
-    // An ignored parameter, said through the session as layout.update says it.
+    // An ignored parameter, said through the session in the words and at the level
+    // layout.update says it.
     if fit_unread {
-        s.warn(format!("the scale bar's {}", super::text::FIT_UNREAD));
+        s.notify(super::text::FIT_UNREAD.to_string(), false);
     }
     say_layout_text_statistics(s, i);
     // What a scale bar or a grid asked for in other than its default look loses or has to say.

@@ -146,12 +146,6 @@ pub(crate) fn align_footer(
 
 pub(in crate::cmd::layout) const ONLY_LAYOUT_TEXT_SIZE: &str = "only legends, scale bars, tables and colorbars take textSize";
 
-/// Says how many lines of the text `id` of the layout `li` don't fit its box (#2346), as the
-/// layout view and an export count them: on the series' current page, measured at 300 dpi as a
-/// wrapped text is broken, and, a notice of its own, that its ink runs off the page (#2703). A
-/// `lines` of false (a move or a turn, which change no line) says only the edge. For a scale bar
-/// `id`, whether its box is too short for its labels or one runs off the page (#2581). A legend's
-/// title is said as a text's lines are, its wrapped lines that its box has no height for (#3129).
 /// What a scale bar's `fit` given alongside a division asked for by length says (#3741): the
 /// divisions take the length asked, so the fit isn't read.
 pub(in crate::cmd::layout) const FIT_UNREAD: &str = "fit isn't read while divisionValue is given: the divisions take the length asked";
@@ -165,6 +159,12 @@ pub(in crate::cmd::layout) fn say_fit_unread(s: &mut Session, li: usize, id: u32
     }
 }
 
+/// Says how many lines of the text `id` of the layout `li` don't fit its box (#2346), as the
+/// layout view and an export count them: on the series' current page, measured at 300 dpi as a
+/// wrapped text is broken, and, a notice of its own, that its ink runs off the page (#2703). A
+/// `lines` of false (a move or a turn, which change no line) says only the edge. For a scale bar
+/// `id`, whether its box is too short for its labels or one runs off the page (#2581). A legend's
+/// title is said as a text's lines are, its wrapped lines that its box has no height for (#3129).
 pub(in crate::cmd::layout) fn say_text_fit(s: &mut Session, li: usize, id: u32, lines: bool) {
     let bar = match s.project.layouts.get(li).and_then(|l| l.element(id)).map(|e| &e.kind) {
         Some(ElementKind::Text { .. } | ElementKind::Legend { .. }) => false,
