@@ -153,7 +153,11 @@ mod prefs {
         Services {
             load_pref: Some(Box::new(|key: &str| read().get(key).and_then(Value::as_str).map(str::to_string))),
             save_pref: Some(Box::new(|key: &str, value: &str| saved(rustgis_engine::prefs::write(key, value)))),
-            prefs_unavailable: Some(Box::new(|| PREFS_UNAVAILABLE.load(Ordering::Relaxed))),
+            load_access_pref: Some(Box::new(|key: &str| match read().get(key) {
+                Some(value) => Some(value.as_str().unwrap_or_default().to_owned()),
+                None if PREFS_UNAVAILABLE.load(Ordering::Relaxed) => Some("ask".into()),
+                None => None,
+            })),
             secrets: Some(secrets),
             ..Services::default()
         }
@@ -946,6 +950,10 @@ mod tests {
             assert_eq!(access(), AssistantAccess::ProjectFolder, "a missing file gets the desktop default");
             std::fs::write(&file, r#"{"assistant_access":"ask"}"#).unwrap();
             assert_eq!(access(), AssistantAccess::Ask);
+            std::fs::write(&file, r#"{"assistant_access":false}"#).unwrap();
+            assert_eq!(access(), AssistantAccess::Ask, "an invalid access value cannot widen access");
+            let services = prefs::services();
+            assert_eq!(services.load_pref.as_ref().unwrap()("assistant_access"), None);
             std::fs::write(&file, r#"{"assistant_access":"ask""#).unwrap();
             if case == "read-first" {
                 assert_eq!(access(), AssistantAccess::Ask, "a malformed file cannot widen access");

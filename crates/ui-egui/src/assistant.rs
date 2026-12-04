@@ -294,13 +294,10 @@ const ACCESS_PREF: &str = "assistant_access";
 /// The level a launch starts at. A missing preference gets the platform default; an
 /// unrecognized value asks and is kept until another choice is made.
 fn remembered_access(app: &RustGisApp, key: &str) -> AssistantAccess {
-    let saved = app.services.load_pref.as_ref().and_then(|load| load(key));
+    let saved = app.services.load_access_pref.as_ref().or(app.services.load_pref.as_ref()).and_then(|load| load(key));
     match saved.as_deref() {
         Some("project") if !cfg!(target_arch = "wasm32") => AssistantAccess::ProjectFolder,
-        None if app.chrome.is_none()
-            && !cfg!(any(target_arch = "wasm32", target_os = "android", target_os = "ios"))
-            && !app.services.prefs_unavailable.as_ref().is_some_and(|unavailable| unavailable()) =>
-        {
+        None if app.chrome.is_none() && !cfg!(any(target_arch = "wasm32", target_os = "android", target_os = "ios")) => {
             AssistantAccess::ProjectFolder
         }
         _ => AssistantAccess::Ask,
