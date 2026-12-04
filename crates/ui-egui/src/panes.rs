@@ -5080,6 +5080,7 @@ fn symbology(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
     if g == GeometryType::Polyline && rustgis_engine::map::symbol_by::SizeBy::applies_to(&l) {
         ui.add_space(8.0);
         size_by_rows(app, ui, &l);
+        width_samples(ui, &l, t);
     }
     if l.has_geometry(GeometryType::Polygon) && !l.graphics {
         ui.add_space(8.0);
@@ -6706,6 +6707,26 @@ fn marker_rotation_row(app: &mut RustGisApp, ui: &mut Ui, l: &rustgis_engine::ma
 /// The field a classified point layer's markers are sized by (`layer.sizeBy`), beside its classes'
 /// colours, or a line layer's lines are widened by: none, or one of its number fields, with the
 /// values and sizes (widths) at the two ends and how the size grows between them.
+/// A line layer's width rows (#3684) under its Width by controls: the legend's smallest, middle
+/// and largest value at their widths, as the Layers pane and a layout's legend draw them, so the
+/// widths set show where they are set. Nothing while no mapping draws (none set, its field gone,
+/// or a Width expression over it).
+fn width_samples(ui: &mut Ui, l: &rustgis_engine::map::Layer, t: &Tokens) {
+    let rows = l.with_size_legend(Vec::new());
+    if rows.is_empty() {
+        return;
+    }
+    let k = size_rows_scale(l, &rows);
+    ui.label(egui::RichText::new(tl!("In the legend")).size(11.0).color(t.text_dim));
+    for e in &rows {
+        let (r, response) = ui.allocate_exact_size(vec2(ui.available_width(), 20.0), Sense::hover());
+        response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, true, &e.label));
+        let pr = Rect::from_center_size(pos2(r.min.x + 12.0, r.center().y), vec2(18.0, 14.0));
+        patch_sized(ui.painter(), pr, &e.symbol, l.geometry_type(), Some(k), Stack::of(l, &e.strokes, &e.fills));
+        ui.painter().text(pos2(r.min.x + 28.0, r.center().y), Align2::LEFT_CENTER, &e.label, regular(11.5), t.text);
+    }
+}
+
 fn size_by_rows(app: &mut RustGisApp, ui: &mut Ui, l: &rustgis_engine::map::Layer) {
     use rustgis_engine::map::symbol_by::{MAX_SIZE, SizeBy, SizeScaling};
     let lines = SizeBy::sets_widths(l);
@@ -10131,6 +10152,39 @@ pub(crate) mod tests {
         assert!(l.fill_layers.is_empty());
         assert!(l.symbol(2).fill.a() > 0);
         assert!(h.query_by_label("No Fill").is_some());
+    }
+
+    /// The Symbology pane shows a line layer's width rows (#3684) under its Width by controls,
+    /// and none without a mapping.
+    #[test]
+    fn the_symbology_pane_shows_the_width_rows() {
+        use egui_kittest::kittest::Queryable;
+        use rustgis_engine::map::symbol_by::{SizeBy, SizeScaling};
+        for mapped in [true, false] {
+            let mut app = RustGisApp::with_sample();
+            let id = layer(&app, "Rivers");
+            if mapped {
+                let by =
+                    SizeBy { field: "scalerank".into(), min: 1.0, max: 5.0, min_size: 0.5, max_size: 6.0, scaling: SizeScaling::Radius };
+                app.session.map_mut().layer_mut(id).unwrap().size_by = Some(by);
+            }
+            let mut h = egui_kittest::Harness::builder().with_size(vec2(400.0, 300.0)).with_max_steps(8).build_ui_state(
+                move |ui, app: &mut RustGisApp| {
+                    let l = app.session.map().layer(id).unwrap().clone();
+                    width_samples(ui, &l, &Tokens::get(ui.ctx()));
+                },
+                app,
+            );
+            h.run_steps(2);
+            let shown: Vec<_> =
+                ["scalerank 1", "scalerank 3", "scalerank 5"].into_iter().filter(|r| h.query_by_label(r).is_some()).collect();
+            if mapped {
+                assert_eq!(shown, ["scalerank 1", "scalerank 3", "scalerank 5"], "the widths where they are set");
+                assert!(h.query_by_label("In the legend").is_some());
+            } else {
+                assert!(shown.is_empty() && h.query_by_label("In the legend").is_none(), "nothing without a mapping");
+            }
+        }
     }
 
     /// A line layer's width rows (#3684) are drawn at their widths, at one scale that fits the
