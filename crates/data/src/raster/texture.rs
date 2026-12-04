@@ -177,7 +177,8 @@ pub fn texture(r: &Raster, b: usize, alpha: f64, nodata: f32, passes: &impl Pass
         },
     )?;
     // |k|^α past Float32 (a large alpha on fine cells), or values near its limit, turn cells to NaN.
-    if out.iter().any(|v| !v.is_finite()) {
+    // Only cells with a value are looked at: a hole keeps `nodata`, whatever it is (NaN too).
+    if out.iter().zip(data).any(|(v, d)| valid(*d) && !v.is_finite()) {
         return Err(format!(
             "the texture of {} overflows Float32: alpha {alpha} is too large for its cells, or the band holds values near Float32's limit (a no-data value it doesn't declare?)",
             r.name
@@ -359,5 +360,8 @@ mod tests {
         assert_eq!(texture(&empty, 0, 0.5), Err("band 1 of dem has no values".into()));
         assert_eq!(texture(&r, 0, 0.0), Err("alpha must be a number more than 0".into()));
         assert_eq!(texture(&r, 1, 0.5), Err("dem has no band 2".into()));
+        // A caller's no-data value is kept in the holes, NaN too, and isn't taken for an overflow.
+        let nan = super::texture(&r, 0, 0.5, f32::NAN, &OneThread).unwrap();
+        assert!(nan[10 * 30 + 10].is_nan() && nan.iter().enumerate().all(|(i, v)| i == 310 || v.to_bits() == got[i].to_bits()));
     }
 }
