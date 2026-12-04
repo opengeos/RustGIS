@@ -6,6 +6,7 @@
 //! beyond the project (files, the network, the user's own automation) need the user's approval
 //! first ([`gate`]).
 
+use rustgis_engine::data::{Value as Attr, progress, query, value::cmp_number};
 use rustgis_engine::policy::{Call, Outcome, Permit, Scope};
 use rustgis_engine::{Session, analysis, project};
 use serde_json::{Value, json};
@@ -23,6 +24,8 @@ pub const MAX_RESULT: usize = DEFAULT_OUTPUT_TOKENS * 4;
 pub fn output_bytes(tokens: usize) -> usize {
     tokens.clamp(1, MAX_OUTPUT_TOKENS) * 4
 }
+
+const MAX_READ_EXPRESSIONS: usize = 16;
 
 /// Shared tool definitions for the in-app assistant and MCP clients.
 pub fn defs() -> Vec<ToolDef> {
@@ -122,7 +125,7 @@ pub fn defs() -> Vec<ToolDef> {
         },
         ToolDef {
             name: "read_features",
-            description: "Read a vector layer's or a standalone table's attribute rows, optionally only those matching a where clause (SQL-like: pop_max > 1000000 AND continent = 'Asia'). Give layer or table. Returns the number matching and up to `limit` rows, each with its row number (_row: what select.rows and the edit commands take), its feature id (_id: what labels.move takes) and a layer's location (_lon, _lat); a field named like one of these is given as field:<name> (field:field:<name> where that is a field's name too).",
+            description: "Read a vector layer's or a standalone table's attribute rows, optionally only those matching a where clause (SQL-like: pop_max > 1000000 AND continent = 'Asia'). Give layer or table. Compute values without changing the project, for example expressions [{\"name\": \"size\", \"expression\": \"area('km2')\"}] with order_by \"size DESC\" and limit 1. Returns the number matching and up to `limit` rows, each with its row number (_row: what select.rows and the edit commands take), its feature id (_id: what labels.move takes) and a layer's location (_lon, _lat); a field named like one of these is given as field:<name> (field:field:<name> where that is a field's name too).",
             schema: json!({
                 "type": "object",
                 "properties": {
@@ -130,7 +133,16 @@ pub fn defs() -> Vec<ToolDef> {
                     "table": {"type": "string", "description": "A standalone table's name or id (an id as text, \"7\"), such as a tool's output table (read instead of layer)"},
                     "where": {"type": "string", "description": "A where clause; empty for all rows"},
                     "fields": {"type": "array", "items": {"type": "string"}, "description": "Only these fields (default all)"},
-                    "order_by": {"type": "string", "description": "Sort by this field"},
+                    "expressions": {
+                        "type": "array", "maxItems": MAX_READ_EXPRESSIONS,
+                        "items": {
+                            "type": "object",
+                            "properties": {"name": {"type": "string"}, "expression": {"type": "string"}},
+                            "required": ["name", "expression"]
+                        },
+                        "description": "Named expressions in the same language as where. Values appear under _computed in each returned row. An undefined result is an error. Use coalesce to supply a value for missing data."
+                    },
+                    "order_by": {"type": "string", "description": "Sort by a field or an exact name from expressions (which takes precedence). Optionally append ASC or DESC."},
                     "descending": {"type": "boolean"},
                     "selected": {"type": "boolean", "description": "Only the selected rows"},
                     "limit": {"type": "integer", "description": "At most this many rows (default 20, at most 200)"}
@@ -591,7 +603,7 @@ fn run_read(s: &mut Session, call: &ToolCall, tokens: usize) -> Result<String, S
         other => return Err(format!("unknown tool '{other}'")),
     };
     if call.name == "read_features" {
-        Ok(public_envelope(s, v, tokens))
+        Ok(public_envelope(v, tokens))
     } else {
         let mut withheld = Withheld::default();
         let v = public_metadata(v, 0, &mut withheld);
@@ -624,9 +636,9 @@ fn public_result(s: &mut Session, value: Value, tokens: usize) -> String {
 }
 
 /// These fields belong to the adapter's response schema; only their values contain data.
-fn public_envelope(s: &mut Session, value: Value, tokens: usize) -> String {
+fn public_envelope(value: Value, tokens: usize) -> String {
     let (value, withheld) = public_projection(value);
-    finish_result(s, value, tokens, withheld)
+    bounded_json(&with_notice_text(value, withheld.notices().collect()), tokens)
 }
 
 /// [`public_envelope`]'s cleaning, without serializing, so fixed-schema fields can be added after.
@@ -676,11 +688,8 @@ fn finish_result(s: &mut Session, value: Value, tokens: usize, withheld: Withhel
 fn with_withheld(s: &mut Session, mut value: Value, withheld: Withheld) -> Value {
     if withheld.depth > 0 || withheld.keys > 0 {
         let mark = s.notice_mark();
-        if withheld.depth > 0 {
-            s.notify(format!("Tool result: {} subtrees at nesting depth {MAX_DEPTH} were withheld.", withheld.depth), false);
-        }
-        if withheld.keys > 0 {
-            s.notify(format!("Tool result: {} object(s) were withheld because redacted field names coincide.", withheld.keys), false);
+        for text in withheld.notices() {
+            s.notify(text, false);
         }
         if let Some(notices) = value.get_mut("notices").and_then(Value::as_array_mut) {
             notices.extend(s.notices_since(mark).iter().map(|n| json!(n.text)));
@@ -696,6 +705,17 @@ fn with_withheld(s: &mut Session, mut value: Value, withheld: Withheld) -> Value
 struct Withheld {
     depth: usize,
     keys: usize,
+}
+
+impl Withheld {
+    fn notices(&self) -> impl Iterator<Item = String> {
+        [
+            (self.depth > 0).then(|| format!("Tool result: {} subtrees at nesting depth {MAX_DEPTH} were withheld.", self.depth)),
+            (self.keys > 0).then(|| format!("Tool result: {} object(s) were withheld because redacted field names coincide.", self.keys)),
+        ]
+        .into_iter()
+        .flatten()
+    }
 }
 
 /// `v` with string values and field names made public ([`public_text`]), to a depth of
@@ -1297,20 +1317,33 @@ fn row_source<'a>(s: &'a Session, a: &Value) -> Result<RowSource<'a>, String> {
 
 /// `read_features`: the rows of a layer or standalone table ([`row_source`]) that match `where` and
 /// `selected`, ordered by `order_by`, as `{layer | table, total, matched, rows}`. Only the first
-/// `limit` rows are returned, each with its `_row` and `_id`, the chosen `fields` and a layer feature's
-/// `_lon`/`_lat`.
+/// `limit` rows are returned, with their `_row`, `_id`, chosen `fields`, a layer feature's
+/// `_lon`/`_lat`, and any requested values in `_computed`.
 fn read_features(s: &Session, a: &Value) -> Result<Value, String> {
     let src = row_source(s, a)?;
     let (name, ds) = (src.name, src.ds);
-    let mut rows: Vec<usize> = if a.get("selected").and_then(Value::as_bool) == Some(true) {
+    let candidates: Box<dyn Iterator<Item = usize>> = if a.get("selected").and_then(Value::as_bool) == Some(true) {
         let sel = src.selection.ok_or_else(|| format!("{name} is a standalone table; it has no selection"))?;
-        sel.iter().copied().filter(|&r| r < ds.features.len()).collect()
+        Box::new(sel.iter().copied().filter(|&r| r < ds.features.len()))
     } else {
-        (0..ds.features.len()).collect()
+        Box::new(0..ds.features.len())
     };
-    if let Some(w) = str_arg(a, "where").filter(|w| !w.is_empty()) {
-        let hits: std::collections::HashSet<usize> = rustgis_engine::data::query::select(&w, ds)?.into_iter().collect();
-        rows.retain(|r| hits.contains(r));
+    let filter = str_arg(a, "where").filter(|w| !w.is_empty()).map(|w| query::parse(&w, ds)).transpose()?;
+    let mut expressions = Vec::new();
+    if let Some(v) = a.get("expressions").filter(|v| !v.is_null()) {
+        let items = v.as_array().ok_or("expressions must be an array of named expressions")?;
+        if items.len() > MAX_READ_EXPRESSIONS {
+            return Err(format!("expressions accepts at most {MAX_READ_EXPRESSIONS} entries"));
+        }
+        for item in items {
+            let alias = item["name"].as_str().map(str::trim).filter(|n| !n.is_empty()).ok_or("expression name is required")?;
+            if expressions.iter().any(|(name, _)| *name == alias) {
+                return Err(format!("duplicate expression name '{alias}'"));
+            }
+            let text = item["expression"].as_str().ok_or_else(|| format!("expression '{alias}' must be a string"))?;
+            let expr = query::parse(text, ds).map_err(|error| format!("cannot parse expression '{alias}' ({error})"))?;
+            expressions.push((alias, expr));
+        }
     }
     let fields: Vec<usize> = match a.get("fields").and_then(Value::as_array) {
         Some(names) if !names.is_empty() => {
@@ -1325,7 +1358,7 @@ fn read_features(s: &Session, a: &Value) -> Result<Value, String> {
         }
         _ => (0..ds.fields.len()).collect(),
     };
-    if let Some(by) = str_arg(a, "order_by").filter(|f| !f.is_empty()) {
+    let ordering = if let Some(by) = str_arg(a, "order_by").filter(|f| !f.is_empty()) {
         // SQL habits: `pop_max DESC`.
         let lower = by.to_ascii_lowercase();
         let (by, desc) = if let Some(f) = lower.strip_suffix(" desc") {
@@ -1335,58 +1368,71 @@ fn read_features(s: &Session, a: &Value) -> Result<Value, String> {
         } else {
             (by, a.get("descending").and_then(Value::as_bool) == Some(true))
         };
-        let fi = ds.fields.iter().position(|f| f.name.eq_ignore_ascii_case(&by)).ok_or_else(|| format!("{name} has no field '{by}'"))?;
-        // A total order (a partial one can make `sort_by` panic): numbers and dates (by instant),
-        // then text, then empty values.
-        let key = |r: usize| -> (u8, f64, i64, String) {
-            match ds.features.get(r).and_then(|f| f.attrs.get(fi)) {
-                Some(rustgis_engine::data::Value::Null) | None => (2, 0.0, 0, String::new()),
-                Some(v) => match (v.as_f64(), v.temporal_key()) {
-                    (Some(x), _) => (0, x, 0, String::new()),
-                    (None, Some(k)) => (0, 0.0, k, String::new()),
-                    (None, None) => (1, 0.0, 0, v.to_string().to_lowercase()),
-                },
-            }
+        let key = if let Some((alias, expr)) = expressions.iter().find(|(alias, _)| *alias == by) {
+            ReadOrder::Expression(alias, expr)
+        } else {
+            let fi =
+                ds.fields.iter().position(|f| f.name.eq_ignore_ascii_case(&by)).ok_or_else(|| format!("{name} has no field '{by}'"))?;
+            ReadOrder::Field(fi)
         };
-        let mut keyed: Vec<(usize, (u8, f64, i64, String))> = rows.iter().map(|&r| (r, key(r))).collect();
-        // Descending reverses within numbers and within text; empty values stay last.
-        keyed.sort_by(|(_, a), (_, b)| {
-            let within = a.1.total_cmp(&b.1).then(a.2.cmp(&b.2)).then_with(|| a.3.cmp(&b.3));
-            a.0.cmp(&b.0).then(if desc { within.reverse() } else { within })
-        });
-        rows = keyed.into_iter().map(|(r, _)| r).collect();
-    }
+        Some((key, desc))
+    } else {
+        None
+    };
     let limit = limit_arg(a, 20, 200);
+    let mut matched = 0_usize;
+    let mut rows = Vec::with_capacity(limit);
+    let mut ranked = Vec::with_capacity(2 * limit);
+    let env = query::Env::default();
+    for r in candidates {
+        progress::check().map_err(|e| e.to_string())?;
+        if filter.as_ref().is_some_and(|expr| !query::matches(expr, ds, r, &env)) {
+            continue;
+        }
+        matched += 1;
+        if let Some((ref order, descending)) = ordering {
+            let key = match order {
+                ReadOrder::Field(fi) => sort_key(ds.features.value(r, *fi)),
+                ReadOrder::Expression(alias, expr) => sort_key(&computed_value(alias, expr, ds, r, &env)?),
+            };
+            ranked.push((r, key));
+            if ranked.len() == 2 * limit {
+                trim_ranked(&mut ranked, descending, limit);
+            }
+        } else if rows.len() < limit {
+            rows.push(r);
+        }
+    }
+    if let Some((_, descending)) = ordering {
+        trim_ranked(&mut ranked, descending, limit);
+        rows.extend(ranked.into_iter().map(|(r, _)| r));
+    }
     let lonlat = ds.lonlat_conversion()?;
-    let out: Vec<Value> = rows
-        .iter()
-        .take(limit)
-        .filter_map(|&r| {
-            let f = ds.features.get(r)?;
+    let out = rows
+        .into_iter()
+        .map(|r| {
+            progress::check().map_err(|e| e.to_string())?;
+            let f = ds.features.row(r).ok_or("row no longer exists")?;
             let mut o = serde_json::Map::new();
             o.insert("_row".into(), json!(r));
             // Its id, which labels.move takes (#3391); a row moves with a sort or an edit.
-            o.insert("_id".into(), json!(ds.features.row(r).map(|f| f.id())));
+            o.insert("_id".into(), json!(f.id()));
             // Where it is (its extent's centre, in longitude/latitude), for zooming or going to it.
             // Left out where it isn't a place (`point` gives only finite ones).
-            if let Some(c) = f.geometry.as_ref().and_then(|g| lonlat.point(g.extent().center())) {
+            if let Some(c) = f.geometry().and_then(|g| lonlat.point(g.extent().center())) {
                 o.insert("_lon".into(), json!((c.x * 1e5).round() / 1e5));
                 o.insert("_lat".into(), json!((c.y * 1e5).round() / 1e5));
             }
             for &fi in &fields {
-                let (Some(field), Some(v)) = (ds.fields.get(fi), f.attrs.get(fi)) else { continue };
-                let v = match v {
-                    rustgis_engine::data::Value::Null => Value::Null,
-                    rustgis_engine::data::Value::Int(i) => json!(i),
-                    rustgis_engine::data::Value::Float(x) => json!(x),
-                    rustgis_engine::data::Value::Bool(b) => json!(b),
-                    rustgis_engine::data::Value::Text(t) => json!(clip(t, 200)),
-                    d @ (rustgis_engine::data::Value::Date(_) | rustgis_engine::data::Value::DateTime(_)) => json!(d.to_string()),
-                };
+                let Some(field) = ds.fields.get(fi) else { continue };
+                if fi >= f.values().len() {
+                    continue;
+                }
+                let v = attr_json(f.value(fi), true);
                 // A field named like one of the keys above doesn't replace it (#3391), nor takes the
                 // key of a field literally named field:<name>.
                 let mut key = field.name.clone();
-                if ["_row", "_id", "_lon", "_lat"].contains(&key.as_str()) {
+                if ["_row", "_id", "_lon", "_lat"].contains(&key.as_str()) || (key == "_computed" && !expressions.is_empty()) {
                     key = format!("field:{key}");
                     while ds.fields.iter().any(|f| f.name == key) {
                         key = format!("field:{key}");
@@ -1394,15 +1440,84 @@ fn read_features(s: &Session, a: &Value) -> Result<Value, String> {
                 }
                 o.insert(key, v);
             }
-            Some(Value::Object(o))
+            if !expressions.is_empty() {
+                let computed = expressions
+                    .iter()
+                    .map(|(alias, expr)| Ok(((*alias).to_string(), attr_json(&computed_value(alias, expr, ds, r, &env)?, false))))
+                    .collect::<Result<serde_json::Map<_, _>, String>>()?;
+                o.insert("_computed".into(), Value::Object(computed));
+            }
+            Ok(Value::Object(o))
         })
-        .collect();
+        .collect::<Result<Vec<_>, String>>()?;
     let mut reply = serde_json::Map::new();
     reply.insert(src.kind.into(), json!(name));
     reply.insert("total".into(), json!(ds.features.len()));
-    reply.insert("matched".into(), json!(rows.len()));
+    reply.insert("matched".into(), json!(matched));
     reply.insert("rows".into(), Value::Array(out));
     Ok(Value::Object(reply))
+}
+
+enum ReadOrder<'a> {
+    Field(usize),
+    Expression(&'a str, &'a query::Expr),
+}
+
+fn computed_value(
+    alias: &str,
+    expr: &query::Expr,
+    ds: &rustgis_engine::data::Dataset,
+    row: usize,
+    env: &query::Env,
+) -> Result<Attr, String> {
+    let (value, fault) = query::value_or_fault(expr, ds, row, env);
+    let error = fault.map(query::Fault::describe).or(match &value {
+        Attr::Null => Some("an undefined result"),
+        Attr::Float(x) if !x.is_finite() => Some("a non-finite result"),
+        Attr::Text(t) if t.len() > query::MAX_TEXT => Some("a text result longer than the expression language limit"),
+        _ => None,
+    });
+    match error {
+        Some(error) => Err(format!("expression '{alias}' failed on row {row} because of {error}")),
+        None => Ok(value),
+    }
+}
+
+type ReadSortKey = (u8, Attr, i64, String);
+
+fn sort_key(value: &Attr) -> ReadSortKey {
+    match value {
+        Attr::Null => (2, Attr::Int(0), 0, String::new()),
+        Attr::Int(i) => (0, Attr::Int(*i), 0, String::new()),
+        v => match (v.as_f64(), v.temporal_key()) {
+            (Some(x), _) => (0, Attr::Float(x), 0, String::new()),
+            (None, Some(k)) => (0, Attr::Int(0), k, String::new()),
+            (None, None) => (1, Attr::Int(0), 0, v.to_string().to_lowercase()),
+        },
+    }
+}
+
+/// Keep a page and at most a page of new candidates. Stable sorting keeps earlier rows first
+/// on a tie, even when the tied rows are in different batches.
+fn trim_ranked(rows: &mut Vec<(usize, ReadSortKey)>, descending: bool, limit: usize) {
+    rows.sort_by(|(_, a), (_, b)| {
+        // Numbers and dates (by instant), then text, then empty values in either direction.
+        let within = cmp_number(&a.1, &b.1).then(a.2.cmp(&b.2)).then_with(|| a.3.cmp(&b.3));
+        a.0.cmp(&b.0).then(if descending { within.reverse() } else { within })
+    });
+    rows.truncate(limit);
+}
+
+fn attr_json(value: &Attr, clip_text: bool) -> Value {
+    match value {
+        Attr::Null => Value::Null,
+        Attr::Int(i) => json!(i),
+        Attr::Float(x) => json!(x),
+        Attr::Bool(b) => json!(b),
+        Attr::Text(t) if clip_text => json!(clip(t, 200)),
+        Attr::Text(t) => json!(t),
+        d @ (Attr::Date(_) | Attr::DateTime(_)) => json!(d.to_string()),
+    }
 }
 
 /// The map as the model sees it at the start of a request: one line per layer.
