@@ -5834,7 +5834,7 @@ impl RustGisApp {
                         self.assistant.ask(text)?;
                         #[cfg(not(target_arch = "wasm32"))]
                         {
-                            agentthreads::use_builtin(self);
+                            agentthreads::use_builtin_from_command(self);
                             self.connect.view = false;
                         }
                         self.ui.open_right(RightPane::Assistant);
@@ -5845,7 +5845,7 @@ impl RustGisApp {
                         return Err(tl!("Connecting your own agent needs the desktop app: a web page can't be reached by it.").to_string());
                         #[cfg(not(target_arch = "wasm32"))]
                         {
-                            agentthreads::use_builtin(self);
+                            agentthreads::use_builtin_from_command(self);
                             connectui::open_view(self);
                             self.ui.open_right(RightPane::Assistant);
                         }

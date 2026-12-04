@@ -344,7 +344,6 @@ fn stop_relay_if_unused(app: &mut RustGisApp) {
     if app.assistant.threads.count() == 0 && std::mem::take(&mut app.assistant.threads.relay_ours) && !crate::connectui::enabled(app) {
         // Started for the agents, not asked for: it stops without a notice, as `ui.mcpRelay`
         // with `stop` does otherwise.
-        crate::connectui::stopped(app);
         if let Some(relay) = app.relay.take() {
             relay.stop();
         }
@@ -563,6 +562,14 @@ impl Pane {
 pub(crate) fn use_builtin(app: &mut RustGisApp) {
     app.assistant.threads.pane = None;
     stop_relay_if_unused(app);
+}
+
+/// An explicit command can switch the conversation without a click in the pane.
+pub(crate) fn use_builtin_from_command(app: &mut RustGisApp) {
+    if app.assistant.threads.pane.as_ref().is_some_and(Pane::live) {
+        app.session.notify(tl!("Agent stopped because a command switched the Assistant conversation."), false);
+    }
+    use_builtin(app);
 }
 
 /// Revoke the pane's grant before the relay can run another call on a replacement project
@@ -1271,6 +1278,39 @@ mod tests {
         assert!(in_pane(&app), "closing the pane keeps its transcript");
         poll(&mut app, &ctx);
         assert!(reported(&app), "the ended session no longer holds the report");
+    }
+
+    #[test]
+    fn agent_session_command_switch_reports_the_stopped_agent() {
+        for params in [serde_json::json!({"ask": "Zoom to Tokyo"}), serde_json::json!({"connect": true})] {
+            let mut app = RustGisApp::with_sample();
+            let mut pane = Pane::new(AgentSpec::from_id("goose").unwrap(), app.session.opened);
+            let (_sender, receiver) = std::sync::mpsc::sync_channel(1);
+            pane.starting = Some(Starting { cancelled: Arc::default(), result: receiver, message: "Waiting".into() });
+            app.assistant.threads.pane = Some(pane);
+            let mark = app.session.notice_mark();
+            app.run("ui.pane.assistant", params).unwrap();
+            assert!(app.assistant.threads.pane.is_none());
+            assert!(
+                app.session
+                    .notices_since(mark)
+                    .iter()
+                    .any(|n| n.text == "Agent stopped because a command switched the Assistant conversation.")
+            );
+        }
+    }
+
+    #[test]
+    fn agent_session_private_relay_cleanup_preserves_saved_consent() {
+        let mut app = RustGisApp::with_sample();
+        let saved = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let writes = saved.clone();
+        app.services.save_pref = Some(Box::new(move |key, value| writes.lock().unwrap().push((key.to_owned(), value.to_owned()))));
+        app.relay = Some(rustgis_assistant::relay::Relay::start(0).unwrap());
+        app.assistant.threads.relay_ours = true;
+        stop_relay_if_unused(&mut app);
+        assert!(app.relay.is_none());
+        assert!(saved.lock().unwrap().is_empty(), "automatic cleanup is not a saved consent choice");
     }
 
     #[test]
