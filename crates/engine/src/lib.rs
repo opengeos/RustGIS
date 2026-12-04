@@ -2143,7 +2143,7 @@ impl Session {
                 self.trim_undo_memory();
             }
             // What the session holds now, for the limits that plan for what is left (#2431).
-            self.undo_memory.publish(&self.project, &self.undo, &self.redo);
+            self.undo_memory.publish(&self.project, &self.undo, &self.redo, self.state);
             // And the coordinate systems that needed a missing datum grid, after every command.
             self.say_grid_notes();
             self.say_unplaced();
@@ -2414,7 +2414,7 @@ impl Session {
         let Some((name, features)) = target else { return Ok(None) };
         let copy = self.undo_memory.rows_bytes(&features);
         drop(features);
-        match self.undo_memory.make_room(&self.project, &mut self.undo, &mut self.redo, copy) {
+        match self.undo_memory.make_room(&self.project, &mut self.undo, &mut self.redo, copy, self.state) {
             Ok(aside) => Ok(Some(RoomMade {
                 count: aside.as_ref().map_or(0, undo_memory::Aside::len),
                 slot: std::sync::Arc::new(std::sync::Mutex::new(aside)),
@@ -2469,7 +2469,7 @@ impl Session {
                 } else if self.depth == 0 && !self.undo_memory.deferred {
                     // A background edit can add a step and trim before it gives the old steps back.
                     self.trim_undo_memory();
-                    self.undo_memory.publish(&self.project, &self.undo, &self.redo);
+                    self.undo_memory.publish(&self.project, &self.undo, &self.redo, self.state);
                 }
             }
             // Not taken by a copy, but the history changed while a background edit ran (another
@@ -2527,10 +2527,15 @@ impl Session {
         let (ended, running): (Vec<_>, Vec<_>) =
             std::mem::take(&mut self.rooms).into_iter().partition(|(slot, ..)| std::sync::Arc::strong_count(slot) == 1);
         self.rooms = running;
+        let mut restored = false;
         for (slot, stamp, count, name) in ended.into_iter().rev() {
             let aside = slot.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take();
             let in_place = stamp == self.history_stamp();
+            restored |= in_place && aside.is_some();
             self.return_steps(aside, in_place, in_place, count, &name);
+        }
+        if restored {
+            self.undo_memory.publish(&self.project, &self.undo, &self.redo, self.state);
         }
     }
 
@@ -4028,6 +4033,7 @@ impl Session {
     /// The project has changes that aren't saved, whatever undo does (work recovered after a
     /// crash: no state of it is in a file).
     pub fn mark_unsaved(&mut self) {
+        self.undo_memory.invalidate_live_parameters();
         self.saved = None;
         self.unsaved_marks = self.unsaved_marks.wrapping_add(1);
     }
@@ -4629,6 +4635,7 @@ impl Session {
             *message = durable::generated_text(message);
         }
         self.project.gp_history.push(record);
+        self.undo_memory.invalidate_live_parameters();
     }
 }
 

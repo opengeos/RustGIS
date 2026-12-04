@@ -46,33 +46,143 @@ impl SnapshotMemory {
 /// Charge separately allocated payloads copied with the project. Marker images are interned,
 /// raster bytes and Jupyter attachments are shared, and layouts store font family names.
 fn owned_buffer_bytes(project: &Project) -> usize {
+    shallow_buffer_bytes(project).saturating_add(owned_parameter_bytes(project))
+}
+
+fn vec_bytes<T>(values: &Vec<T>) -> usize {
+    block(values.capacity().saturating_mul(size_of::<T>()))
+}
+
+// Tree maps expose entry counts, so the entry buffer is an estimate of their node storage.
+fn tree_bytes<K, V>(values: &std::collections::BTreeMap<K, V>) -> usize {
+    block(values.len().saturating_mul(size_of::<(K, V)>()))
+}
+
+fn renderer_buffers(renderer: &rustgis_map::Renderer) -> usize {
+    use rustgis_map::Renderer;
+
+    fn class_buffers<K, V>(classes: &std::collections::BTreeMap<K, Vec<V>>) -> usize {
+        classes.values().fold(tree_bytes(classes), |bytes, class| bytes.saturating_add(vec_bytes(class)))
+    }
+
+    match renderer {
+        Renderer::Unique { classes, class_labels, class_strokes, other_strokes, class_fills, other_fills, .. } => vec_bytes(classes)
+            .saturating_add(tree_bytes(class_labels))
+            .saturating_add(class_buffers(class_strokes))
+            .saturating_add(vec_bytes(other_strokes))
+            .saturating_add(class_buffers(class_fills))
+            .saturating_add(vec_bytes(other_fills)),
+        Renderer::Graduated { breaks, symbols, class_labels, class_strokes, class_fills, .. } => vec_bytes(breaks)
+            .saturating_add(vec_bytes(symbols))
+            .saturating_add(tree_bytes(class_labels))
+            .saturating_add(class_buffers(class_strokes))
+            .saturating_add(class_buffers(class_fills)),
+        _ => 0,
+    }
+}
+
+fn shallow_buffer_bytes(project: &Project) -> usize {
     use rustgis_map::{layout::ElementKind, presentation::PageKind};
 
     let mut bytes = 0usize;
     let mut add = |cost| bytes = bytes.saturating_add(cost);
+    add(vec_bytes(&project.maps));
+    add(vec_bytes(&project.tables));
+    add(vec_bytes(&project.gp_history));
+    add(vec_bytes(&project.layouts));
+    add(vec_bytes(&project.folders));
+    add(vec_bytes(&project.styles));
+    add(vec_bytes(&project.ramps));
+    add(vec_bytes(&project.tasks));
+    add(vec_bytes(&project.models));
+    add(vec_bytes(&project.workspaces));
+    add(vec_bytes(&project.jobs));
+    add(vec_bytes(&project.offline_areas));
+    add(vec_bytes(&project.reports));
+    add(vec_bytes(&project.presentations));
+    add(vec_bytes(&project.notebooks));
+    add(vec_bytes(&project.dl_models));
+    add(vec_bytes(&project.shared));
+    add(vec_bytes(&project.data_stores));
+    add(vec_bytes(&project.read_notices));
+    add(vec_bytes(&project.first_layer.pending));
+    add(block(project.first_layer.considered.capacity().saturating_mul(size_of::<u64>())));
+    for area in &project.offline_areas {
+        add(vec_bytes(&area.returned));
+        add(vec_bytes(&area.conflicts));
+        add(tree_bytes(&area.ids));
+    }
+    for style in &project.styles {
+        add(renderer_buffers(&style.renderer));
+        add(vec_bytes(&style.labels.classes));
+    }
+    for record in &project.gp_history {
+        add(vec_bytes(&record.messages));
+        add(vec_bytes(&record.outputs));
+    }
+    for task in &project.tasks {
+        add(vec_bytes(&task.steps));
+    }
+    for model in &project.models {
+        add(vec_bytes(&model.steps));
+        if let Some(graph) = &model.graph {
+            add(vec_bytes(&graph.nodes));
+            add(vec_bytes(&graph.edges));
+        }
+    }
     add(project.thumbnail.as_ref().map_or(0, |image| block(image.capacity())));
     let maps = || project.maps.iter().chain(project.offline_areas.iter().map(|area| &area.data));
     for map in maps() {
+        add(vec_bytes(&map.layers));
+        add(vec_bytes(&map.service_groups));
+        add(vec_bytes(&map.groups));
+        add(vec_bytes(&map.tiles));
+        add(vec_bytes(&map.bookmarks));
+        add(vec_bytes(&map.animation));
+        add(vec_bytes(&map.editing.relationships));
+        add(vec_bytes(&map.editing.topology));
+        add(map.label_lock.as_ref().map_or(0, vec_bytes));
+        add(block(map.label_lock_line_anchors.capacity().saturating_mul(size_of::<(rustgis_map::LabelKey, rustgis_geom::Coord)>())));
+        for group in &map.groups {
+            add(vec_bytes(&group.children));
+        }
+        for group in &map.service_groups {
+            add(vec_bytes(&group.children));
+        }
         add(block(map.name.capacity()));
         add(map.thumbnail.as_ref().map_or(0, |image| block(image.capacity())));
         for layer in &map.layers {
             add(block(layer.name.capacity()));
-            add(block(layer.selection.capacity().saturating_mul(size_of::<usize>())));
+            add(vec_bytes(&layer.selection));
+            add(vec_bytes(&layer.display_filters));
+            add(vec_bytes(&layer.line_strokes));
+            add(vec_bytes(&layer.fill_layers));
+            add(renderer_buffers(&layer.renderer));
+            add(vec_bytes(&layer.labels.classes));
         }
     }
     for dataset in
         maps().flat_map(|map| map.layers.iter().map(|layer| &layer.dataset)).chain(project.tables.iter().map(|table| &table.dataset))
     {
         add(block(dataset.name.capacity()));
+        add(vec_bytes(&dataset.fields));
         for field in &dataset.fields {
             add(block(field.name.capacity()));
             add(field.alias.as_ref().map_or(0, |alias| block(alias.capacity())));
         }
     }
+    for layout in &project.layouts {
+        add(vec_bytes(&layout.elements));
+        add(vec_bytes(&layout.guides.x));
+        add(vec_bytes(&layout.guides.y));
+    }
     for element in project.layouts.iter().flat_map(|layout| &layout.elements) {
         if let ElementKind::Picture { image: text, .. } | ElementKind::Text { text, .. } = &element.kind {
             add(block(text.capacity()));
         }
+    }
+    for presentation in &project.presentations {
+        add(vec_bytes(&presentation.pages));
     }
     for page in project.presentations.iter().flat_map(|presentation| &presentation.pages) {
         add(block(page.notes.capacity()));
@@ -82,46 +192,78 @@ fn owned_buffer_bytes(project: &Project) -> usize {
             _ => {}
         }
     }
+    for notebook in &project.notebooks {
+        add(vec_bytes(&notebook.cells));
+    }
     for cell in project.notebooks.iter().flat_map(|notebook| &notebook.cells) {
         add(block(cell.source.capacity()));
         add(cell.output.as_ref().map_or(0, |text| block(text.capacity())));
     }
     for model in &project.dl_models {
         let model = &model.model;
-        add(block(model.bands.capacity().saturating_mul(size_of::<usize>())));
+        add(vec_bytes(&model.bands));
+        add(vec_bytes(&model.layers));
         let weights = [&model.mean, &model.std].into_iter().chain(model.layers.iter().flat_map(|layer| [&layer.w, &layer.b]));
         for buffer in weights {
-            add(block(buffer.capacity().saturating_mul(size_of::<f32>())));
+            add(vec_bytes(buffer));
         }
     }
+    bytes
+}
+
+#[cfg(test)]
+thread_local! {
+    static PARAMETER_WALKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+fn owned_parameter_bytes(project: &Project) -> usize {
+    #[cfg(test)]
+    PARAMETER_WALKS.with(|walks| walks.set(walks.get() + 1));
     let model_params = project.models.iter().flat_map(|model| {
         model.steps.iter().map(|step| &step.params).chain(model.graph.iter().flat_map(|graph| graph.nodes.iter().map(|node| &node.params)))
     });
     let task_params = project.tasks.iter().flat_map(|task| task.steps.iter().map(|step| &step.params));
     let gp_params =
         project.gp_history.iter().flat_map(|record| std::iter::once(&record.params).chain(record.command.iter().map(|(_, params)| params)));
-    for params in model_params.chain(task_params).chain(gp_params) {
-        add(json_heap_bytes(params, 128));
-    }
-    bytes
+    model_params.chain(task_params).chain(gp_params).fold(0usize, |total, params| total.saturating_add(json_heap_bytes(params)))
 }
 
-/// Estimates owned JSON allocations without serializing them. At the depth limit, charge a
-/// fixed Value-sized estimate per child subtree, without descending into it.
-fn json_heap_bytes(value: &serde_json::Value, depth: u8) -> usize {
+/// Estimate each owned JSON allocation. The iterator stack grows with nesting depth.
+fn json_heap_bytes(value: &serde_json::Value) -> usize {
     use serde_json::Value;
-    let child_bytes = |child| depth.checked_sub(1).map_or(size_of::<Value>(), |depth| json_heap_bytes(child, depth));
-    match value {
-        Value::String(text) => block(text.capacity()),
-        Value::Array(values) => values
-            .iter()
-            .fold(block(values.capacity().saturating_mul(size_of::<Value>())), |total, value| total.saturating_add(child_bytes(value))),
-        Value::Object(values) => {
-            values.iter().fold(block(values.len().saturating_mul(size_of::<(String, Value)>())), |total, (key, value)| {
-                total.saturating_add(block(key.capacity())).saturating_add(child_bytes(value))
-            })
+
+    enum Children<'a> {
+        Array(std::slice::Iter<'a, Value>),
+        Object(serde_json::map::Iter<'a>),
+    }
+
+    let mut pending = Vec::new();
+    let mut next = Some(value);
+    let mut bytes = 0usize;
+    loop {
+        match next.take() {
+            Some(Value::String(text)) => bytes = bytes.saturating_add(block(text.capacity())),
+            Some(Value::Array(values)) => {
+                bytes = bytes.saturating_add(vec_bytes(values));
+                pending.push(Children::Array(values.iter()));
+            }
+            Some(Value::Object(values)) => {
+                bytes = bytes.saturating_add(block(values.len().saturating_mul(size_of::<(String, Value)>())));
+                pending.push(Children::Object(values.iter()));
+            }
+            _ => {}
         }
-        _ => 0,
+        let Some(children) = pending.last_mut() else { return bytes };
+        next = match children {
+            Children::Array(values) => values.next(),
+            Children::Object(values) => values.next().map(|(key, value)| {
+                bytes = bytes.saturating_add(block(key.capacity()));
+                value
+            }),
+        };
+        if next.is_none() {
+            pending.pop();
+        }
     }
 }
 
@@ -177,6 +319,7 @@ pub(crate) struct Budget {
     // the rows themselves alive. Copy-on-write gives changed rows a different key.
     estimates: HashMap<usize, (Key, usize)>,
     readers: Readers,
+    live_parameters: Option<(u64, usize)>,
 }
 
 impl Default for Budget {
@@ -194,6 +337,7 @@ impl Default for Budget {
             free: if cfg!(test) { || None } else { rustgis_data::memory::available },
             estimates: HashMap::new(),
             readers: Readers::default(),
+            live_parameters: None,
         }
     }
 }
@@ -206,6 +350,11 @@ impl Budget {
         self.said = false;
         self.ceiling_said = false;
         self.room_said = false;
+        self.invalidate_live_parameters();
+    }
+
+    pub(crate) fn invalidate_live_parameters(&mut self) {
+        self.live_parameters = None;
     }
 
     /// Keep a contiguous history around the current state. Count each step's record and its
@@ -266,6 +415,7 @@ impl Budget {
     /// What the session holds (#2431 fix 3): history records and their allocation keys, owned
     /// buffers, rows and rasters of the open project and history, and rows queued readers keep.
     /// Count shared allocations once. Cached row estimates avoid walking the rows.
+    #[cfg(test)]
     pub(crate) fn held(&mut self, live: &Project, undo: &[Step], redo: &[Step]) -> u64 {
         self.held_with_live_buffers(live, undo, redo, owned_buffer_bytes(live))
     }
@@ -281,14 +431,28 @@ impl Budget {
         (bytes as u64).saturating_add(raster_bytes(projects, &mut HashSet::new()))
     }
 
-    /// Says what the session holds ([`Self::held`]) to the process-wide figure the memory limits
+    fn live_buffer_bytes(&mut self, live: &Project, state: u64) -> usize {
+        let parameters = match self.live_parameters {
+            Some((cached_state, bytes)) if cached_state == state => bytes,
+            _ => {
+                let bytes = owned_parameter_bytes(live);
+                self.live_parameters = Some((state, bytes));
+                bytes
+            }
+        };
+        // Selection and thumbnail buffers can change without advancing the undo state.
+        shallow_buffer_bytes(live).saturating_add(parameters)
+    }
+
+    /// Says what the session holds to the process-wide figure the memory limits
     /// plan with ([`rustgis_data::memory::planned`], #2431 fix 3), after each command. Copies still
     /// being made count through their [`Reservation`]s. Nothing is measured where the memory isn't
     /// known (the browser), as no limit follows it there.
-    pub(crate) fn publish(&mut self, live: &Project, undo: &[Step], redo: &[Step]) {
+    pub(crate) fn publish(&mut self, live: &Project, undo: &[Step], redo: &[Step], state: u64) {
         if let Some(memory) = self.memory {
             // An estimate beyond physical memory already leaves no room in the planner.
-            let held = self.held(live, undo, redo).min(memory);
+            let live_buffers = self.live_buffer_bytes(live, state);
+            let held = self.held_with_live_buffers(live, undo, redo, live_buffers).min(memory);
             self.holding.set(held);
             // Estimates of rows nothing holds any more go, as `trim` does, which runs only when the
             // history moves: a command that replaces rows without a step would otherwise leave them.
@@ -314,6 +478,7 @@ impl Budget {
         undo: &mut Vec<Step>,
         redo: &mut Vec<Step>,
         copy: u64,
+        state: u64,
     ) -> Result<Option<Aside>, NoRoom> {
         let Some(memory) = self.memory else { return Ok(None) };
         let Some(usable) = rustgis_data::memory::usable(Some(memory)) else { return Ok(None) };
@@ -321,7 +486,7 @@ impl Budget {
         let free = (self.free)();
         let margin = rustgis_data::memory::margin(memory);
         // The open project does not change while steps are set aside.
-        let live_buffers = owned_buffer_bytes(live);
+        let live_buffers = self.live_buffer_bytes(live, state);
         let before = self.held_with_live_buffers(live, undo, redo, live_buffers);
         let planned = |held: u64| held.saturating_add(running).saturating_add(copy) <= usable;
         // What is set aside is added to what is free before the margin is taken off, so it
@@ -608,6 +773,7 @@ mod tests {
         for _ in 0..200 {
             session.run("edit.undo", &json!({})).unwrap();
         }
+        // The first two snapshots contain "a" and "0"; the ceiling dropped both.
         assert_eq!(value(&session), &Value::Text("1".into()));
         assert!(!session.can_undo());
         assert_eq!(session.redo.len(), 200);
@@ -636,6 +802,66 @@ mod tests {
         let notices = session.notices_since(mark);
         assert_eq!(notices.len(), 1, "{notices:?}");
         assert!(notices[0].text.starts_with("Undo history is limited by memory"));
+    }
+
+    #[test]
+    fn project_collection_buffers_count_in_each_snapshot() {
+        let mut session = session(1);
+        let mut layout = rustgis_map::layout::Layout::new("Guides", 100.0, 100.0);
+        layout.guides.x = vec![1.0; 4096];
+        session.project.layouts.push(layout);
+        session.undo_memory.limit = 1 << 20;
+        session.run("layer.visibility", &json!({"layer": "rows", "visible": false})).unwrap();
+        assert!(super::step_bytes(session.undo.last().unwrap()) >= 4096 * size_of::<f64>());
+    }
+
+    #[test]
+    fn a_deep_model_parameter_string_counts_in_snapshot_bytes() {
+        let mut session = session(1);
+        let text = "x".repeat(64 << 10);
+        let len = text.len();
+        let params = (0..129).fold(json!(text), |value, _| serde_json::Value::Array(vec![value]));
+        session.project.models.push(crate::project::Model {
+            name: "Model".into(),
+            steps: vec![crate::project::ModelStep { tool: "buffer".into(), params }],
+            graph: None,
+        });
+        session.undo_memory.limit = 1 << 20;
+        session.run("layer.visibility", &json!({"layer": "rows", "visible": false})).unwrap();
+        assert!(super::step_bytes(session.undo.last().unwrap()) >= len);
+    }
+
+    #[test]
+    fn live_parameter_accounting_reuses_the_walk_until_the_project_changes() {
+        let mut session = session(1);
+        session.undo_memory.memory = Some(1 << 30);
+        session.undo_memory.limit = 1 << 20;
+        session.project.gp_history.push(crate::GpRecord {
+            tool: "Test".into(),
+            id: String::new(),
+            params: json!({"text": "x".repeat(32 << 10)}),
+            command: None,
+            at: 0,
+            ok: true,
+            messages: Vec::new(),
+            millis: 0,
+            outputs: Vec::new(),
+        });
+        session.run("map.zoomIn", &json!({})).unwrap();
+        let walks = super::PARAMETER_WALKS.with(std::cell::Cell::get);
+        let held = session.undo_memory.holding.bytes();
+        let state = session.state();
+        session.run("map.zoomOut", &json!({})).unwrap();
+        assert_eq!(session.state(), state);
+        assert_eq!(super::PARAMETER_WALKS.with(std::cell::Cell::get), walks);
+
+        session.run("gp.clearHistory", &json!({})).unwrap();
+        // One walk for the snapshot that still holds the parameters and one for the
+        // changed live project. The former live payload is now held by just the snapshot.
+        assert_eq!(super::PARAMETER_WALKS.with(std::cell::Cell::get), walks + 2);
+        session.clear_history();
+        session.run("map.zoomIn", &json!({})).unwrap();
+        assert!(session.undo_memory.holding.bytes() < held);
     }
 
     #[test]
@@ -859,10 +1085,12 @@ mod tests {
 
     #[test]
     fn raster_edits_count_their_pixels_against_the_undo_budget() {
-        // Each step keeps a 16 KiB copy of the pixels: 40 KiB holds two of them, not five (#2908).
-        let mut session = raster_session(40 << 10);
+        // Each step keeps 16 KiB of pixels. Leave room for two copies above the step overhead (#2908).
+        let mut session = raster_session(1 << 30);
         let mark = session.notice_mark();
-        for value in 2..7 {
+        paint(&mut session, 2.0);
+        session.undo_memory.limit = (40 << 10) + 2 * super::step_bytes(session.undo.last().unwrap());
+        for value in 3..7 {
             paint(&mut session, f64::from(value));
         }
         assert_eq!(session.undo_depth(), 2);
@@ -1122,6 +1350,29 @@ mod tests {
         );
         drop(ahead);
         assert_eq!(session.undo_memory.in_flight.load(std::sync::atomic::Ordering::Relaxed), 0, "the reservation ends with the edit");
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn cancelling_a_background_edit_republishes_restored_history() {
+        use crate::cmd::reads::read_ahead;
+        let mut session = table_session();
+        session.run("edit.undo", &json!({})).unwrap();
+        session.undo_memory.memory = Some(room_for_one_table_copy(&mut session));
+        let p = json!({"table": "calc", "row": 0, "field": "n", "value": 3});
+        let ahead = read_ahead(&mut session, "edit.setValue", &p).ok().unwrap().refresh_table_input(&mut session).ok().unwrap();
+        assert_eq!((session.undo_depth(), session.can_redo()), (0, false));
+
+        // Publish the reduced history during an unrelated command while the edit is pending.
+        session.undo_memory.memory = Some(1 << 30);
+        session.run("map.zoomIn", &json!({})).unwrap();
+        let reduced = session.undo_memory.holding.bytes();
+        drop(ahead);
+        session.reclaim_rooms();
+        assert_eq!((session.undo_depth(), session.can_redo()), (2, true));
+        let restored = session.undo_memory.held(&session.project, &session.undo, &session.redo);
+        assert!(restored > reduced);
+        assert_eq!(session.undo_memory.holding.bytes(), restored);
     }
 
     #[cfg(not(target_arch = "wasm32"))]
