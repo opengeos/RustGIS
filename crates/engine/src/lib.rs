@@ -2535,6 +2535,9 @@ impl Session {
             self.return_steps(aside, in_place, in_place, count, &name);
         }
         if restored {
+            if !self.undo_memory.deferred {
+                self.trim_undo_memory();
+            }
             self.undo_memory.publish(&self.project, &self.undo, &self.redo, self.state);
         }
     }

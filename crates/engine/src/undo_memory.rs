@@ -117,6 +117,9 @@ fn shallow_buffer_bytes(project: &Project) -> usize {
         add(vec_bytes(&style.labels.classes));
     }
     for record in &project.gp_history {
+        add(block(record.tool.capacity()));
+        add(block(record.id.capacity()));
+        add(record.command.as_ref().map_or(0, |(id, _)| block(id.capacity())));
         add(vec_bytes(&record.messages));
         add(vec_bytes(&record.outputs));
         for text in record.messages.iter().chain(&record.outputs) {
@@ -819,25 +822,33 @@ mod tests {
     }
 
     #[test]
-    fn retained_history_message_and_output_text_counts_in_each_snapshot() {
-        for output in [false, true] {
+    fn retained_history_text_counts_in_each_snapshot() {
+        for field in ["tool", "id", "command", "message", "output"] {
             let mut session = session(1);
             let text = "x".repeat(64 << 10);
             let len = text.len();
-            session.project.gp_history.push(crate::GpRecord {
+            let mut record = crate::GpRecord {
                 tool: "Test".into(),
                 id: String::new(),
                 params: json!({}),
                 command: None,
                 at: 0,
                 ok: true,
-                messages: if output { Vec::new() } else { vec![text.clone()] },
+                messages: Vec::new(),
                 millis: 0,
-                outputs: if output { vec![text] } else { Vec::new() },
-            });
+                outputs: Vec::new(),
+            };
+            match field {
+                "tool" => record.tool = text,
+                "id" => record.id = text,
+                "command" => record.command = Some((text, json!({}))),
+                "message" => record.messages.push(text),
+                _ => record.outputs.push(text),
+            }
+            session.project.gp_history.push(record);
             session.undo_memory.limit = 1 << 20;
             session.run("layer.visibility", &json!({"layer": "rows", "visible": false})).unwrap();
-            assert!(super::step_bytes(session.undo.last().unwrap()) >= len, "output: {output}");
+            assert!(super::step_bytes(session.undo.last().unwrap()) >= len, "field: {field}");
         }
     }
 
@@ -1427,6 +1438,48 @@ mod tests {
         let restored = session.undo_memory.held(&session.project, &session.undo, &session.redo);
         assert!(restored > reduced);
         assert_eq!(session.undo_memory.holding.bytes(), restored);
+    }
+
+    #[test]
+    fn cancelling_after_undo_trims_the_restored_history() {
+        let mut session = session(5 << 10);
+        session.undo_memory.memory = None;
+        session.undo_memory.limit = 1 << 20;
+        for (letter, len) in [("b", 5 << 10), ("c", 2 << 10), ("d", 7 << 10)] {
+            edit(&mut session, &letter.repeat(len));
+        }
+        let full = session.undo_memory.held(&session.project, &session.undo, &[]);
+        let open = session.undo_memory.held(&session.project, &[], &[]);
+        session.undo_memory.limit = (full - open) as usize;
+        let recent = session.undo_memory.held(&session.project, &session.undo[1..], &[]);
+        let features = session.map().layers[0].dataset.features.clone();
+        let copy = session.undo_memory.rows_bytes(&features);
+        drop(features);
+        // The copy needs the oldest of three steps set aside. Undo then replaces the
+        // small newest snapshot with the larger outgoing project without changing the stamp.
+        let usable = full + copy - (full - recent) / 2;
+        session.undo_memory.memory = Some((usable * 4).div_ceil(3) + 4);
+        let layer = session.map().layers[0].id;
+        let room = session.room_for_edit("edit.setValue", true, "Edit", Some(layer), None).unwrap().unwrap();
+        assert_eq!(room.count, 1);
+        session.remember_room(&room);
+        session.run("edit.undo", &json!({})).unwrap();
+        assert_eq!(session.history_stamp(), room.stamp);
+        assert_eq!((session.undo_depth(), session.redo.len()), (1, 1));
+
+        drop(room);
+        let mark = session.notice_mark();
+        session.reclaim_rooms();
+        assert_eq!((session.undo_depth(), session.redo.len()), (1, 1));
+        let held = session.undo_memory.held(&session.project, &session.undo, &session.redo);
+        let open = session.undo_memory.held(&session.project, &[], &[]);
+        assert!(held - open <= session.undo_memory.limit as u64);
+        assert_eq!(session.undo_memory.holding.bytes(), held);
+        let notices = session.notices_since(mark);
+        assert_eq!(notices.len(), 1, "{notices:?}");
+        assert!(notices[0].text.starts_with("Undo history is limited by memory"));
+        session.run("edit.redo", &json!({})).unwrap();
+        assert_eq!(value(&session), &Value::Text("d".repeat(7 << 10)));
     }
 
     #[cfg(not(target_arch = "wasm32"))]
