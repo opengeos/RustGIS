@@ -3771,7 +3771,7 @@ pub(crate) mod tests {
         app.run("layer.rename", json!({"layer": "Test cities", "name": "User cities"})).unwrap();
         h.run_steps(4);
         h.get_by_label("Undo the later changes first.");
-        h.get_by_label("Any files written by this reply stay where they were saved.");
+        h.get_by_label("Any files this reply touched stay where they are.");
         assert!(h.get_by_label("Undo this reply").accesskit_node().is_disabled());
         h.state_mut().run("edit.undo", json!({})).unwrap();
         h.run_steps(4);
@@ -3855,12 +3855,67 @@ pub(crate) mod tests {
         assert!(exported.is_file());
         assert_eq!(h.state().session.state(), before);
         assert!(h.query_by_label("Undo this reply").is_none());
-        h.get_by_label("Any files written by this reply stay where they were saved.");
+        h.get_by_label("Any files this reply touched stay where they are.");
         h.state_mut().run("ui.pane.assistant", json!({"ask": "What format is that?"})).unwrap();
         h.run_steps(6);
         h.get_by_label("The export is a CSV.");
-        assert_eq!(h.query_all_by_label("Any files written by this reply stay where they were saved.").count(), 1);
+        assert_eq!(h.query_all_by_label("Any files this reply touched stay where they are.").count(), 1);
         assert!(h.query_by_label("Undo this reply").is_none());
+    }
+
+    #[test]
+    fn assistant_reply_undo_preserves_user_edits_made_after_an_export() {
+        use egui_kittest::kittest::{NodeT, Queryable};
+        use serde_json::json;
+
+        let mut h = chat(Vec::new(), "test");
+        let dir = tempfile::tempdir().unwrap();
+        let exported = dir.path().join("cities.csv");
+        let export = json!({"command": "share.exportLayer", "params": {"layer": "Cities", "path": exported}}).to_string();
+        let app = h.state_mut();
+        undo_reply_provider(
+            app,
+            [
+                json!({"role": "assistant", "tool_calls": [
+                    {"id": "export", "type": "function", "function": {"name": "run_command", "arguments": export}}
+                ]}),
+                json!({"role": "assistant", "content": "Exported and renamed."}),
+            ],
+        );
+        let held = std::rc::Rc::new(std::cell::RefCell::new(None));
+        let waiting = held.clone();
+        let requests = std::cell::Cell::new(0);
+        let provider = app.services.http.take().unwrap();
+        app.services.http = Some(Box::new(move |request, slot| {
+            if request.method == "POST" && requests.replace(requests.get() + 1) == 1 {
+                *waiting.borrow_mut() = Some(slot);
+            } else {
+                provider(request, slot);
+            }
+        }));
+        app.run("ui.pane.assistant", json!({"ask": "Export, then rename Cities."})).unwrap();
+        h.run_steps(6);
+        h.get_by_label("Allow").click();
+        h.run_steps(6);
+        assert!(exported.is_file());
+        let app = h.state_mut();
+        app.run("layer.rename", json!({"layer": "Rivers", "name": "User rivers"})).unwrap();
+        let user_state = app.session.state();
+        let rename = json!({"command": "layer.rename", "params": {"layer": "Cities", "name": "Test cities"}}).to_string();
+        let message = json!({"role": "assistant", "tool_calls": [
+            {"id": "rename", "type": "function", "function": {"name": "run_command", "arguments": rename}}
+        ]});
+        let body = json!({"choices": [{"message": message, "finish_reason": "stop"}]}).to_string().into_bytes();
+        *held.borrow_mut().take().unwrap().lock().unwrap() = Some(Ok(HttpResponse { status: 200, body, headers: vec![] }));
+        h.run_steps(6);
+        let undo = h.get_by_label("Undo this reply");
+        assert!(!undo.accesskit_node().is_disabled());
+        undo.click();
+        h.run_steps(4);
+        assert_eq!(h.state().session.state(), user_state);
+        assert!(h.state().session.map().layer_by_name("User rivers").is_some());
+        assert!(h.state().session.map().layer_by_name("Cities").is_some());
+        assert!(exported.is_file());
     }
 
     /// The right pane's width with `entries` in the conversation and `model` as the model's name.

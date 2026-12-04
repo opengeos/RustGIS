@@ -1112,7 +1112,12 @@ fn remember_reply_edits(app: &mut RustGisApp, agent: &Agent, before: (u64, u64))
         more: false,
     });
     if changed {
-        edits.interrupted |= edits.after.0 != before.0;
+        if edits.before == edits.after.0 {
+            // A file-only action does not claim any project edits before the first change.
+            edits.before = before.0;
+        } else {
+            edits.interrupted |= edits.after.0 != before.0;
+        }
         edits.after = after;
         // A move back in history, or a dropped starting point, cannot be reversed by an
         // Undo jump from the current state.
@@ -1181,7 +1186,7 @@ pub fn reply_undo_button(app: &RustGisApp, ui: &mut egui::Ui, index: usize) -> b
         });
     }
     if edits.files {
-        ui.label(egui::RichText::new(tl!("Any files written by this reply stay where they were saved.")).small());
+        ui.label(egui::RichText::new(tl!("Any files this reply touched stay where they are.")).small());
     }
     if edits.before == edits.after.0 {
         return false;

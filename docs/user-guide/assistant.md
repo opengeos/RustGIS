@@ -20,7 +20,8 @@ the usual undo history, so Ctrl+Z takes them back; undo does not remove exported
 actions outside the project. Check the tool results and map rather than relying only on the
 model's reply. **Undo this reply** lists the kinds of edits a reply made and takes them back
 together. Use Undo on any later changes first. The button is unavailable if Undo History no
-longer reaches the whole reply. Redo brings the edits back through the usual history.
+longer reaches the whole reply. Redo brings the edits back through the usual history. A reply
+that uses files shows the note “Any files this reply touched stay where they are.”
 
 At the default [**Ask** access level](#access), choose **Allow** or **Decline**
 when a command would read or write files, connect to an address on the internet, run a plugin,

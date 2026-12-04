@@ -415,6 +415,7 @@ fn undeclared_external_tools_refuse_by_id_and_display_name() {
             ("run", json!({"script": format!("gp.run {}", json!({"tool": tool, "params": {}}))})),
         ] {
             let c = ToolCall { id: "envelope".into(), name: name.into(), args: args.clone() };
+            assert!(tools::may_touch_files(&s, &c), "{name} must be conservative about unreviewed tools");
             if name == "run_command" {
                 assert_eq!(tools::target(&c), Some(("gp.run".into(), json!({"tool": tool, "params": {}}))));
             }
@@ -439,6 +440,7 @@ fn undeclared_external_tools_refuse_by_id_and_display_name() {
         args: json!({"tool": "Buffer", "params": {"input": "Cities", "distance": 10}}),
     };
     assert!(tools::gate(&s, &built_in).is_none(), "the built-in name wins");
+    assert!(!tools::may_touch_files(&s, &built_in));
     assert!(tools::policy_call(&built_in).is_ok());
 }
 

@@ -188,7 +188,7 @@ pub(crate) fn may_touch_files(s: &Session, call: &ToolCall) -> bool {
             || id.starts_with(rustgis_engine::plugins::PREFIX),
             |spec| {
                 let effects = command_effects(spec, params);
-                [Effect::Files, Effect::Plugin, Effect::Automation].into_iter().any(|effect| effects.contains(effect))
+                [Effect::Files, Effect::Plugin, Effect::Automation, Effect::Unreviewed].into_iter().any(|effect| effects.contains(effect))
             },
         )
     };
