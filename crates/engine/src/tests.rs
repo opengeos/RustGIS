@@ -3689,10 +3689,6 @@ fn a_classified_point_layer_is_sized_by_a_field() {
     assert!(Project::from_json(&invalid).is_err(), "unreadable mapping must not be silently discarded");
 }
 
-/// `layer.sizeBy` widens a line layer's lines by a field (#3684), as a stream network by its
-/// order: under a single symbol too, 0.5 to 6 points in a straight line by default, at most 400
-/// wide as a marker's size and as the reader takes them; its legend rows show the widths; a web style draws them; and a saved project requires a
-/// reader that keeps them.
 /// A web style draws a plain line as wide as the map draws it (#3730): a thin or 0-wide line as
 /// the map's half-pixel hairline, not a point wide; wider ones at their width.
 #[test]
@@ -3722,6 +3718,10 @@ fn a_web_style_draws_thin_lines_as_the_map_does() {
     assert_eq!((w[3].clone(), w[5].clone(), w.as_array().unwrap().last().cloned()), (json!(1.0), json!(0.5), Some(json!(0.5))), "{w}");
 }
 
+/// `layer.sizeBy` widens a line layer's lines by a field (#3684), as a stream network by its
+/// order: under a single symbol too, 0.5 to 6 points in a straight line by default, at most 400
+/// wide as a marker's size and as the reader takes them; its legend rows show the widths; a web style draws them; and a saved project requires a
+/// reader that keeps them.
 #[test]
 fn a_line_layer_is_widened_by_a_field() {
     use rustgis_data::Value as V;
