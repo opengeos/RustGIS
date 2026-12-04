@@ -284,7 +284,7 @@ fn grib2_head(b: &[u8], len: u64) -> std::result::Result<Found, Stop> {
             };
             // Section 6's indicator: 255 no bitmap, 0 its bits follow, 254 a previous field's
             // (none in a message of one field), else a predefined one.
-            let mask = match bitmap {
+            let mask: Option<(usize, usize)> = match bitmap {
                 (255, _, _) => None,
                 (0, from, n) => Some((from, n)),
                 (254, _, _) => return Err("a bitmap that refers to none before it can't be read row by row".into()),
@@ -296,7 +296,13 @@ fn grib2_head(b: &[u8], len: u64) -> std::result::Result<Found, Stop> {
             if at as u64 + size as u64 + 4 != len || size < 5 {
                 return Err(NOT_ONE.into());
             }
-            if grid.ni.checked_mul(grid.nj) != Some(count) {
+            // Section 5 counts the values: one a point, or one for each a bitmap keeps.
+            let points = grid.ni.checked_mul(grid.nj);
+            let values = match mask {
+                None => points,
+                Some((from, n)) => points.zip(b.get(from..from.saturating_add(n))).map(|(p, m)| ones(m, p)),
+            };
+            if values != Some(count) {
                 return Err(DAMAGED.into());
             }
             let name = format!("{reference}:discipline={}:{product}", b.get(6).copied().unwrap_or(255));

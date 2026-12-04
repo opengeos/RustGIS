@@ -1623,7 +1623,11 @@ fn planned(file: &[u8], bbox: [f64; 4]) -> (Plan, usize) {
 /// headers and one run of the others, checked against the whole record read and [`cut`]:
 /// the raster, and the octets of the run.
 fn by_rows(file: &[u8], bbox: [f64; 4]) -> (Raster, usize) {
-    let Plan::Rows(rows) = planned(file, bbox).0 else { panic!("read whole") };
+    let rows = match planned(file, bbox).0 {
+        Plan::Rows(rows) => rows,
+        Plan::Whole(why) => panic!("read whole: {why}"),
+        Plan::More(_) => panic!("more"),
+    };
     let run = &file[rows.run.0 as usize..=rows.run.1 as usize];
     let got = rows.read(run, "t").unwrap();
     let want = cut(read_bytes(file, "t").unwrap(), bbox).unwrap();
@@ -1869,7 +1873,7 @@ fn headers_longer_than_the_first_read_are_read_on() {
     assert!(matches!(plan(&file[..HEAD as usize], file.len() as u64, bbox).unwrap(), Plan::More(m) if m as usize > 8 + 28 + 32 + 5006));
     assert_eq!(planned(&file, bbox).1, 2);
     let (r, run) = by_rows(&file, bbox);
-    assert_eq!((r.width, r.height), (20, 10));
+    assert_eq!((r.width, r.height), (10, 10));
     // Ten rows of 200 points, a seventh of them masked: about 1,700 octets of the 34,000.
     assert!(run < 1800, "{run}");
     let mut f = F2::new(200, 200, (0..n as u32).map(|k| k % 251).collect());
