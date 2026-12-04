@@ -2081,7 +2081,7 @@ mod tests {
         // The full marker fits in either order. Redaction changes how much ordinary text fits.
         let source = json!({
             "fileName":"words.csv",
-            "text":format!("id,label\n1,{marker}{}\n2,{}{marker}\n", "é".repeat(205), "x".repeat(100_000))
+            "text":format!("id,label\n1,{marker}{}\n2,{}{marker}\n3,{}{marker}{}\n", "é".repeat(205), "x".repeat(100_000), "é".repeat(197), "é".repeat(50))
         });
         s.run("layer.addDataText", &source).unwrap();
         let call = ToolCall {
@@ -2089,13 +2089,20 @@ mod tests {
             name: "read_features".into(),
             args: json!({
                 "table":"words",
-                "expressions":[{"name":"echoed","expression":"CASE WHEN id = 1 THEN label ELSE 'plain' END"}]
+                "expressions":[{"name":"echoed","expression":"CASE WHEN id = 2 THEN 'plain' ELSE label END"}]
             }),
         };
         let scope = Scope::assistant(9037, std::sync::Arc::new(Live::default()));
         let text = run_with_budget(&mut s, &call, DEFAULT_OUTPUT_TOKENS, scope, None).unwrap();
         assert!(!text.contains(marker));
         let out: Value = serde_json::from_str(&text).unwrap();
+        // A key across the cut (characters 198 to 204), in the reply itself: clipping first would leave "fak".
+        for value in [&out["rows"][2]["label"], &out["rows"][2]["_computed"]["echoed"]] {
+            let value = value.as_str().unwrap_or_default();
+            assert!(!value.contains("fak"), "a key crossing the cut leaked: {value}");
+            // Redaction comes first, so the excerpt ends partway into `[redacted]`.
+            assert!(value.starts_with(&format!("{}[re…", "é".repeat(197))), "{value}");
+        }
         let expected = format!("[redacted]{}… (cut: 212 characters in all)", "é".repeat(190));
         let fields = [&out["rows"][0]["label"], &out["rows"][0]["_computed"]["echoed"]];
         assert!(fields.iter().all(|value| value.as_str() == Some(expected.as_str())), "clipping must follow redaction");
