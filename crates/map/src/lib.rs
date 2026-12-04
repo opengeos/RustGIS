@@ -2043,7 +2043,8 @@ impl Layer {
         // show sizes the map doesn't draw.
         let sized = self.size_by.as_ref().filter(|s| {
             symbol_by::SizeBy::applies_to(self)
-                && self.aggregation.is_none()
+                // Only points are binned: lines keep their widths under an aggregation setting.
+                && !(self.aggregation.is_some() && self.geometry_type() == GeometryType::Point)
                 && self.dataset.field_index(&s.field).is_some()
                 // Only one that draws: an expression that doesn't parse is ignored on the map.
                 && if widths { !self.symbol_by.draws_stroke_width(&self.dataset) } else { !self.symbol_by.draws_size(&self.dataset) }

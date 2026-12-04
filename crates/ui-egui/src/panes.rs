@@ -6711,8 +6711,16 @@ fn marker_rotation_row(app: &mut RustGisApp, ui: &mut Ui, l: &rustgis_engine::ma
 /// and largest value at their widths, as the Layers pane and a layout's legend draw them, so the
 /// widths set show where they are set. Nothing while no mapping draws (none set, its field gone,
 /// or a Width expression over it).
+/// A line layer's width rows as its legend has them: drawn as its first class is, with that
+/// class's own stroke stack where it has one, without the colour classes (edited above them).
+fn width_sample_rows(l: &rustgis_engine::map::Layer) -> Vec<rustgis_engine::map::symbology::LegendEntry> {
+    let mut rows = l.with_size_legend(l.renderer.legend());
+    rows.retain(|e| e.sized);
+    rows
+}
+
 fn width_samples(ui: &mut Ui, l: &rustgis_engine::map::Layer, t: &Tokens) {
-    let rows = l.with_size_legend(Vec::new());
+    let rows = width_sample_rows(l);
     if rows.is_empty() {
         return;
     }
@@ -10185,6 +10193,30 @@ pub(crate) mod tests {
                 assert!(shown.is_empty() && h.query_by_label("In the legend").is_none(), "nothing without a mapping");
             }
         }
+    }
+
+    /// The Symbology pane's width rows (#3684) are the legend's: drawn as the first class is, with
+    /// its own stroke stack, as the Layers pane draws them; no colour class rows among them.
+    #[test]
+    fn width_samples_take_the_first_class_strokes() {
+        use rustgis_engine::map::symbol_by::{SizeBy, SizeScaling};
+        use rustgis_engine::map::symbology::LineStroke;
+        let mut app = RustGisApp::with_sample();
+        let id = layer(&app, "Rivers");
+        app.session.run("layer.symbology", &serde_json::json!({"layer": "Rivers", "type": "graduated", "field": "scalerank"})).unwrap();
+        let l = app.session.map_mut().layer_mut(id).unwrap();
+        let stack = vec![LineStroke { width: Some(2.0), offset: 1.5, ..Default::default() }, LineStroke::default()];
+        let rustgis_engine::map::Renderer::Graduated { class_strokes, .. } = &mut l.renderer else { panic!("graduated") };
+        class_strokes.insert(0, stack.clone());
+        l.size_by =
+            Some(SizeBy { field: "scalerank".into(), min: 1.0, max: 5.0, min_size: 0.5, max_size: 6.0, scaling: SizeScaling::Radius });
+        let l = l.clone();
+        let rows = width_sample_rows(&l);
+        assert_eq!(rows.len(), 3, "the width rows alone");
+        assert!(rows.iter().all(|e| e.sized && e.strokes == stack), "the first class's own stack");
+        let mut unmapped = l;
+        unmapped.size_by = None;
+        assert!(width_sample_rows(&unmapped).is_empty(), "none without a mapping");
     }
 
     /// A line layer's width rows (#3684) are drawn at their widths, at one scale that fits the

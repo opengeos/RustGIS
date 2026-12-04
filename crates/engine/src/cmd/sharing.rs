@@ -979,6 +979,25 @@ pub fn web_style(l: &Layer) -> Value {
     let src = safe(&l.name);
     let gt = l.geometry_type();
     let prop = |field: &str| json!(["get", field]);
+    // A field's value as the map reads it as a number (`Value::as_f64`): booleans and text too,
+    // finite ones only. NO_NUMBER where there is none (null, empty or other text, Infinity, NaN;
+    // text of spaces alone reads as 0 in MapLibre), which no conversion error stops the style at.
+    // NaN and infinities aren't below f64::MAX in size.
+    let number = |field: &str| -> Value {
+        let field = prop(field);
+        let num = json!(["to-number", field, NO_NUMBER]);
+        json!([
+            "case",
+            [
+                "all",
+                ["in", ["typeof", field], ["literal", ["number", "boolean", "string"]]],
+                ["!=", field, ""],
+                ["<", ["abs", num], f64::MAX]
+            ],
+            num,
+            NO_NUMBER
+        ])
+    };
     // A value of the class symbols (a colour, a width) for the layer's renderer, as a constant or
     // an expression; `none` for Graduated Colors without symbols.
     let by_class = |pick: &dyn Fn(&rustgis_map::Symbol) -> Value, none: Value| -> Value {
@@ -1003,7 +1022,9 @@ pub fn web_style(l: &Layer) -> Value {
             }
             Renderer::Graduated { field, breaks, symbols, .. } => {
                 let first = symbols.first().map_or(none, pick);
-                let mut e = vec![json!("step"), json!(["to-number", prop(field)]), first.clone()];
+                // A feature without a number draws as the first class, as on the map: NO_NUMBER is
+                // below every break.
+                let mut e = vec![json!("step"), number(field), first.clone()];
                 // Stops must ascend strictly.
                 let mut last = f64::NEG_INFINITY;
                 for (b, sym) in breaks.iter().zip(symbols.iter().skip(1)) {
@@ -1045,23 +1066,7 @@ pub fn web_style(l: &Layer) -> Value {
                 .filter(|_| !width_expression(l));
             let line_width = match by {
                 Some(b) => {
-                    // The map reads booleans and text as numbers too, finite ones only
-                    // (`Value::as_f64`): `n` is the value as a number, NO_NUMBER where there is
-                    // none (null, empty or other text, Infinity, NaN; text of spaces alone reads
-                    // as 0 in MapLibre). NaN and infinities aren't below f64::MAX in size.
-                    let field = prop(&b.field);
-                    let num = json!(["to-number", field, NO_NUMBER]);
-                    let n = json!([
-                        "case",
-                        [
-                            "all",
-                            ["in", ["typeof", field], ["literal", ["number", "boolean", "string"]]],
-                            ["!=", field, ""],
-                            ["<", ["abs", num], f64::MAX]
-                        ],
-                        num,
-                        NO_NUMBER
-                    ]);
+                    let n = number(&b.field);
                     // As the map draws them: between the ends as set; a feature without a number
                     // at its class's width.
                     let grows =

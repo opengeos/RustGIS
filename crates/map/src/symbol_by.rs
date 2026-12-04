@@ -984,6 +984,12 @@ mod tests {
         assert!(l.symbol_by.draws_stroke_width(&l.dataset));
         assert!(!l.with_size_legend(Vec::new()).iter().any(|e| e.sized), "the expression's widths win");
         l.symbol_by.stroke_width = None;
+        // Only points are binned: lines kept under an aggregation setting (a source replaced) draw
+        // their widths, and the legend lists them.
+        l.aggregation = Some(crate::effects::Aggregation { hexagons: true, size: 24.0 });
+        assert_eq!(l.styler(None).symbol(2).stroke_width, mapped);
+        assert!(l.with_size_legend(Vec::new()).iter().any(|e| e.sized), "the widths the map draws");
+        l.aggregation = None;
         // A polygon layer's mapping draws nothing.
         let mut p = Layer::new(2, Dataset::new("p", GeometryType::Polygon, vec![Field::new("order", FieldType::Integer)]));
         p.size_by = Some(by);

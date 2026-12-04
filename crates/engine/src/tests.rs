@@ -3749,25 +3749,22 @@ fn a_line_layer_is_widened_by_a_field() {
             }
         }
     }
-    let dir = std::env::temp_dir().join(format!("rustgis-line-width-style-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
-    let path = dir.join("rivers.json").display().to_string();
+    // Removed however the test ends, and its own each run (the process id alone can repeat).
+    struct Dir(std::path::PathBuf);
+    impl Drop for Dir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos());
+    let dir = Dir(std::env::temp_dir().join(format!("rustgis-line-width-style-{}-{nanos}", std::process::id())));
+    std::fs::create_dir_all(&dir.0).unwrap();
+    let path = dir.0.join("rivers.json").display().to_string();
     let mark = s.notice_mark();
     s.run("share.webStyle", &json!({"layer": "Rivers", "path": path})).unwrap();
     assert!(!s.notices_since(mark).iter().any(|n| n.text.contains("widths by order")), "drawn as on the map: nothing to say");
     let style: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
     let line = style["layers"].as_array().unwrap().iter().find(|l| l["type"] == "line").unwrap();
-    // Without a number, a line keeps its class's width: the classes' widths by the same steps.
-    let own = {
-        let l = s.map().layer(id).unwrap();
-        let rustgis_map::Renderer::Graduated { breaks, symbols, .. } = &l.renderer else { panic!("graduated") };
-        let mut e = vec![json!("step"), json!(["to-number", ["get", "order"]]), json!(f64::from(symbols[0].stroke_width))];
-        for (b, sym) in breaks.iter().zip(symbols.iter().skip(1)) {
-            e.push(json!(b));
-            e.push(json!(f64::from(sym.stroke_width)));
-        }
-        Value::Array(e)
-    };
     let none = f64::MIN;
     let n = json!([
         "case",
@@ -3780,6 +3777,19 @@ fn a_line_layer_is_widened_by_a_field() {
         ["to-number", ["get", "order"], none],
         none
     ]);
+    // Without a number, a line keeps its class's width: the classes' widths by the same steps,
+    // over the value as a number, or below every step (the first class's, as on the map) where it
+    // has none, so text such as "unknown" stops no expression.
+    let own = {
+        let l = s.map().layer(id).unwrap();
+        let rustgis_map::Renderer::Graduated { breaks, symbols, .. } = &l.renderer else { panic!("graduated") };
+        let mut e = vec![json!("step"), n.clone(), json!(f64::from(symbols[0].stroke_width))];
+        for (b, sym) in breaks.iter().zip(symbols.iter().skip(1)) {
+            e.push(json!(b));
+            e.push(json!(f64::from(sym.stroke_width)));
+        }
+        Value::Array(e)
+    };
     assert_eq!(
         line["paint"]["line-width"],
         json!(["let", "n", n, ["case", ["==", ["var", "n"], none], own, ["interpolate", ["linear"], ["var", "n"], 1.0, 0.5, 5.0, 6.0]]]),
@@ -3810,7 +3820,6 @@ fn a_line_layer_is_widened_by_a_field() {
     let line = style["layers"].as_array().unwrap().iter().find(|l| l["type"] == "line").unwrap();
     assert_eq!(line["paint"]["line-width"], json!(2.0), "no widths the map overrides: the first class's, as without a mapping");
     s.run("layer.symbolBy", &json!({"layer": "Rivers", "strokeWidth": null})).unwrap();
-    std::fs::remove_dir_all(&dir).ok();
     // A saved project requires a reader that keeps line widths, besides sizes.
     let (text, _) = s.project.saved_text(None).unwrap();
     let saved: Value = serde_json::from_str(&text).unwrap();
