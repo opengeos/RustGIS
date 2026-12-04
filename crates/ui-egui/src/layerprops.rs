@@ -625,21 +625,14 @@ fn query(app: &mut RustGisApp, ui: &mut Ui, l: &Layer, t: &Tokens) {
     let windowed = l.dataset.windowed;
     // In-place reads may already have applied the previous query and may use source row numbers.
     // Counting that window would give the wrong total for a replacement query.
-    // Apply needs the full validation result before the background count can finish.
     let shown = if clause.is_empty() {
-        app.definition_query_count = None;
-        None
-    } else if let Err(error) = rustgis_engine::data::query::parse(clause, &l.dataset) {
-        app.definition_query_count = None;
-        Some(Shown::Invalid(error))
-    } else if offering || windowed {
         app.definition_query_count = None;
         None
     } else {
         let pass = ui.ctx().cumulative_pass_nr();
         let (last_pass, count) = app.definition_query_count.get_or_insert_with(|| (pass, Default::default()));
         *last_pass = pass;
-        Some(count.of(ui.ctx(), clause, &l.name, &l.dataset, !cfg!(target_arch = "wasm32")))
+        count.definition_query(ui.ctx(), clause, &l.name, &l.dataset, !offering && !windowed)
     };
     if !offering {
         match &shown {
@@ -1105,11 +1098,18 @@ mod tests {
     }
 
     #[test]
-    fn the_query_tab_rejects_ambiguous_areas_before_starting_a_count() {
-        assert_ambiguous_area_disables_apply(false);
+    fn the_query_tab_validates_once_per_clause_before_counting() {
+        let mut h = assert_ambiguous_area_disables_apply(false);
+        let validations = |h: &egui_kittest::Harness<'static, RustGisApp>| h.state().definition_query_count.as_ref().unwrap().1.validations;
+        assert_eq!(validations(&h), 1);
+        h.run_steps(4);
+        assert_eq!(validations(&h), 1, "redraws reuse the validation result");
+        type_query(&mut h, "0");
+        assert_eq!(query_box(&h), "$area > 50");
+        assert_eq!(validations(&h), 2, "the new clause is validated");
     }
 
-    fn assert_ambiguous_area_disables_apply(windowed: bool) {
+    fn assert_ambiguous_area_disables_apply(windowed: bool) -> egui_kittest::Harness<'static, RustGisApp> {
         use rustgis_engine::data::{Dataset, Geometry, GeometryType};
         use rustgis_engine::geom::Coord;
 
@@ -1127,10 +1127,11 @@ mod tests {
         h.run();
         type_query(&mut h, "$area > 5");
 
-        assert!(h.state().definition_query_count.is_none(), "the invalid clause never starts a count");
+        assert_eq!(h.state().definition_query_count.as_ref().unwrap().1.starts, 0, "the invalid clause never starts a count");
         assert!(h.query_by_label_contains("Invalid:").is_some(), "the clause is invalid");
         assert!(h.query_by_label_contains("area is ambiguous").is_some(), "the area ambiguity is explained");
         assert!(h.get_by_role_and_label(Role::Button, "Apply").accesskit_node().is_disabled());
+        h
     }
 
     /// Apply sets the clause typed, Clear removes it, each a step of its own; a clause the layer
