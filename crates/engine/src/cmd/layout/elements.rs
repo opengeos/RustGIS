@@ -18,6 +18,7 @@ pub(in crate::cmd::layout) fn duplicate_element(s: &mut Session, p: &Value) -> C
     if let Some(c) = l.element_mut(copy) {
         c.visible = e.visible;
         c.background = e.background;
+        c.rotation = e.rotation;
     }
     // A profile's copy keeps beside the same frame: its box is the frame's side.
     l.fit_profiles();

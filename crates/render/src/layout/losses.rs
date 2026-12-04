@@ -62,6 +62,15 @@ pub fn text_loss(layout: &Layout, maps: &[Map], dpi: f64, info: &PageInfo, id: u
     losses(layout, maps, dpi, info, Some(id)).pop()
 }
 
+/// Whether ink bounded by `[left, top, right, bottom]` pixels, in element `e` drawn upright in `r`
+/// and turned with it about the box's centre, crosses the edge of a page of `w` × `h` pixels.
+fn ink_off_page(e: &Element, r: Rect, [left, top, right, bottom]: [f32; 4], (w, h): (f32, f32)) -> bool {
+    let turn = Transform::from_rotate_at(e.rotation() as f32, r.x() + r.width() / 2.0, r.y() + r.height() / 2.0);
+    let mut corners = [(left, top), (right, top), (left, bottom), (right, bottom)].map(|(x, y)| tiny_skia::Point::from_xy(x, y));
+    turn.map_points(&mut corners);
+    corners.iter().any(|p| p.x < 0.0 || p.y < 0.0 || p.x > w || p.y > h)
+}
+
 /// Whether a scale bar `e` drawn in `r` puts a label's ink past the page's `size` in pixels, and
 /// whether its box is too small for its labels and bar ([`BarLayout::cramped`]), its labels placed
 /// by [`bar_layout`] as the drawing places them: their line's middle at `label_y`, each centred on
@@ -90,7 +99,7 @@ pub(super) fn bar_labels_cut(
     let off_page = drawn.into_iter().any(|(x, y, s, centred)| {
         let pen = if centred { x - text::measure_in(s, bar.px / 1.33, face) / 2.0 } else { x };
         text::styled_bounds(s, bar.px, face, 0.0)
-            .is_some_and(|ink| pen + ink.left() < 0.0 || y + ink.top() < 0.0 || pen + ink.right() > w || y + ink.bottom() > h)
+            .is_some_and(|ink| ink_off_page(e, r, [pen + ink.left(), y + ink.top(), pen + ink.right(), y + ink.bottom()], (w, h)))
     });
     Some((off_page, bar.cramped, bar.unit_cut))
 }
@@ -321,7 +330,8 @@ pub(super) fn losses(layout: &Layout, maps: &[Map], dpi: f64, info: &PageInfo, o
                 let face = legend_face(*font, font_name.as_deref());
                 let ink = text::styled_bounds(subtitle, LEGEND_LABEL_PT * size * 1.33 * ppp, face, 0.0);
                 off_page |= ink.is_some_and(|ink| {
-                    r.x() + ink.left() < 0.0 || r.x() + ink.right() > w as f32 || cy + ink.top() < 0.0 || cy + ink.bottom() > h as f32
+                    let at = [r.x() + ink.left(), cy + ink.top(), r.x() + ink.right(), cy + ink.bottom()];
+                    ink_off_page(e, r, at, (w as f32, h as f32))
                 });
             }
             // A wrapped text ends at the line past the 200 drawn ([`wrapped`]): it may go on.

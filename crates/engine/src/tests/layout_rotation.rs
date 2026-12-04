@@ -112,3 +112,24 @@ fn a_files_turn_on_a_text_a_line_or_a_map_frame_is_dropped() {
         assert!(written["elements"][i].get("rotation").is_none(), "{i}");
     }
 }
+
+#[test]
+fn a_copy_keeps_the_turn() {
+    let (mut s, id) = added("rectangle", json!({"rotation": 30}));
+    let copy = s.run("layout.duplicateElement", &json!({"element": id})).unwrap()["element"].as_u64().unwrap();
+    assert_eq!(element(&s, copy).rotation(), 30.0);
+}
+
+/// Whether the labels of the scale bar `id` are said to run off the page.
+fn bar_off_page(s: &Session, id: u64) -> bool {
+    let l = &s.project.layouts[0];
+    rustgis_render::layout::text_losses(l, &s.project.maps, 96.0, &Default::default()).iter().any(|t| u64::from(t.id) == id && t.off_page)
+}
+
+#[test]
+fn a_scale_bar_turned_past_the_pages_edge_is_said() {
+    let (mut s, id) = added("scaleBar", json!({"x": 100, "y": 3, "w": 100, "h": 14}));
+    assert!(!bar_off_page(&s, id));
+    update(&mut s, id, json!({"rotation": 90})).unwrap();
+    assert!(bar_off_page(&s, id));
+}
