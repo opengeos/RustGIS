@@ -140,9 +140,9 @@ pub fn defs() -> Vec<ToolDef> {
                             "properties": {"name": {"type": "string"}, "expression": {"type": "string"}},
                             "required": ["name", "expression"]
                         },
-                        "description": "Named expressions in the same language as where. Values appear under _computed in each returned row. An undefined result is an error. Use coalesce to supply a value for missing data."
+                        "description": "Named expressions in the same language as where. Values appear under _computed in each returned row. Missing values are null and sort last in either direction. Evaluation errors stop the call."
                     },
-                    "order_by": {"type": "string", "description": "Sort by a field or an exact name from expressions (which takes precedence). Optionally append ASC or DESC."},
+                    "order_by": {"type": "string", "description": "Sort by a field or expression name. An exact expression name takes precedence over an ASC or DESC suffix."},
                     "descending": {"type": "boolean"},
                     "selected": {"type": "boolean", "description": "Only the selected rows"},
                     "limit": {"type": "integer", "description": "At most this many rows (default 20, at most 200)"}
@@ -603,7 +603,7 @@ fn run_read(s: &mut Session, call: &ToolCall, tokens: usize) -> Result<String, S
         other => return Err(format!("unknown tool '{other}'")),
     };
     if call.name == "read_features" {
-        Ok(public_envelope(v, tokens))
+        Ok(public_envelope(s, v, tokens))
     } else {
         let mut withheld = Withheld::default();
         let v = public_metadata(v, 0, &mut withheld);
@@ -636,9 +636,9 @@ fn public_result(s: &mut Session, value: Value, tokens: usize) -> String {
 }
 
 /// These fields belong to the adapter's response schema; only their values contain data.
-fn public_envelope(value: Value, tokens: usize) -> String {
+fn public_envelope(s: &mut Session, value: Value, tokens: usize) -> String {
     let (value, withheld) = public_projection(value);
-    bounded_json(&with_notice_text(value, withheld.notices().collect()), tokens)
+    finish_result(s, value, tokens, withheld)
 }
 
 /// [`public_envelope`]'s cleaning, without serializing, so fixed-schema fields can be added after.
@@ -1359,16 +1359,20 @@ fn read_features(s: &Session, a: &Value) -> Result<Value, String> {
         _ => (0..ds.fields.len()).collect(),
     };
     let ordering = if let Some(by) = str_arg(a, "order_by").filter(|f| !f.is_empty()) {
-        // SQL habits: `pop_max DESC`.
+        let descending = a.get("descending").and_then(Value::as_bool) == Some(true);
+        // An alias may itself end in ASC or DESC.
+        let exact = expressions.iter().find(|(alias, _)| *alias == by);
         let lower = by.to_ascii_lowercase();
-        let (by, desc) = if let Some(f) = lower.strip_suffix(" desc") {
+        let (by, desc) = if exact.is_some() {
+            (by, descending)
+        } else if let Some(f) = lower.strip_suffix(" desc") {
             (by.get(..f.len()).unwrap_or("").trim().to_string(), true)
         } else if let Some(f) = lower.strip_suffix(" asc") {
             (by.get(..f.len()).unwrap_or("").trim().to_string(), false)
         } else {
-            (by, a.get("descending").and_then(Value::as_bool) == Some(true))
+            (by, descending)
         };
-        let key = if let Some((alias, expr)) = expressions.iter().find(|(alias, _)| *alias == by) {
+        let key = if let Some((alias, expr)) = exact.or_else(|| expressions.iter().find(|(alias, _)| *alias == by)) {
             ReadOrder::Expression(alias, expr)
         } else {
             let fi =
@@ -1428,7 +1432,7 @@ fn read_features(s: &Session, a: &Value) -> Result<Value, String> {
                 if fi >= f.values().len() {
                     continue;
                 }
-                let v = attr_json(f.value(fi), true);
+                let v = attr_json(f.value(fi));
                 // A field named like one of the keys above doesn't replace it (#3391), nor takes the
                 // key of a field literally named field:<name>.
                 let mut key = field.name.clone();
@@ -1443,7 +1447,7 @@ fn read_features(s: &Session, a: &Value) -> Result<Value, String> {
             if !expressions.is_empty() {
                 let computed = expressions
                     .iter()
-                    .map(|(alias, expr)| Ok(((*alias).to_string(), attr_json(&computed_value(alias, expr, ds, r, &env)?, false))))
+                    .map(|(alias, expr)| Ok(((*alias).to_string(), attr_json(&computed_value(alias, expr, ds, r, &env)?))))
                     .collect::<Result<serde_json::Map<_, _>, String>>()?;
                 o.insert("_computed".into(), Value::Object(computed));
             }
@@ -1472,7 +1476,6 @@ fn computed_value(
 ) -> Result<Attr, String> {
     let (value, fault) = query::value_or_fault(expr, ds, row, env);
     let error = fault.map(query::Fault::describe).or(match &value {
-        Attr::Null => Some("an undefined result"),
         Attr::Float(x) if !x.is_finite() => Some("a non-finite result"),
         Attr::Text(t) if t.len() > query::MAX_TEXT => Some("a text result longer than the expression language limit"),
         _ => None,
@@ -1508,14 +1511,13 @@ fn trim_ranked(rows: &mut Vec<(usize, ReadSortKey)>, descending: bool, limit: us
     rows.truncate(limit);
 }
 
-fn attr_json(value: &Attr, clip_text: bool) -> Value {
+fn attr_json(value: &Attr) -> Value {
     match value {
         Attr::Null => Value::Null,
         Attr::Int(i) => json!(i),
         Attr::Float(x) => json!(x),
         Attr::Bool(b) => json!(b),
-        Attr::Text(t) if clip_text => json!(clip(t, 200)),
-        Attr::Text(t) => json!(t),
+        Attr::Text(t) => json!(clip(t, 200)),
         d @ (Attr::Date(_) | Attr::DateTime(_)) => json!(d.to_string()),
     }
 }
@@ -2024,6 +2026,36 @@ mod tests {
         assert!(out["result"].is_string(), "ambiguous redacted objects are explicitly withheld");
         assert_eq!(s.notices_since(mark).len(), 1);
         assert!(s.notices_since(mark)[0].text.contains("field names"));
+    }
+
+    #[test]
+    fn read_features_records_withheld_row_in_session() {
+        let mut s = Session::new(rustgis_engine::Project::default());
+        let id = s
+            .run(
+                "connection.new",
+                &json!({"kind":"wms","address":"https://read-redaction.example.invalid/wms","auth":"header","keyName":"X-Key"}),
+            )
+            .unwrap()["id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        s.run("connection.login", &json!({"id":id,"apiKey":"fake002"})).unwrap();
+        let source = json!({"type":"FeatureCollection","features":[{
+            "type":"Feature",
+            "geometry":{"type":"Point","coordinates":[1,2]},
+            "properties":{"fake002":"first value","[redacted]":"second value"}
+        }]});
+        s.run("layer.addDataText", &json!({"fileName":"collision.geojson","text":source.to_string()})).unwrap();
+        let call = ToolCall { id: "collision".into(), name: "read_features".into(), args: json!({"layer":"collision"}) };
+        let scope = Scope::assistant(9036, std::sync::Arc::new(Live::default()));
+        let mark = s.notice_mark();
+        let text = run_with_budget(&mut s, &call, DEFAULT_OUTPUT_TOKENS, scope, None).unwrap();
+        let read: Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(read["rows"][0], "[redacted field names coincide]");
+        let expected = "Tool result: 1 object(s) were withheld because redacted field names coincide.";
+        assert_eq!(read["notices"], json!([expected]));
+        assert_eq!(s.notices_since(mark).iter().map(|n| n.text.as_str()).collect::<Vec<_>>(), [expected]);
     }
 
     #[test]

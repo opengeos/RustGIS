@@ -649,7 +649,7 @@ fn read_features_computed_areas_are_sorted_without_editing() {
         ("area(", "cannot parse expression 'bad'"),
         ("missing_field", "missing_field"),
         ("1 / (2 - @row_number)", "row 1 because of a division by zero"),
-        ("NULL", "undefined result"),
+        ("'not numeric' - 1", "text that isn't a number"),
     ] {
         let error = run_tool_call(
             &mut s,
@@ -661,6 +661,64 @@ fn read_features_computed_areas_are_sorted_without_editing() {
     let layer = s.map().layer(id).unwrap();
     assert_eq!((layer.dataset.fields.clone(), layer.selection.clone(), s.undo_depth()), before);
     assert!(s.notices_since(notice_mark).is_empty());
+}
+
+#[test]
+fn read_features_computed_sort_puts_nulls_last() {
+    let mut s = sample();
+    for (descending, expected) in [(false, [1, 2]), (true, [2, 1])] {
+        for limit in [2, 3] {
+            let call = ToolCall {
+                id: "null-sort".into(),
+                name: "read_features".into(),
+                args: json!({
+                    "layer": "Cities", "where": "@row_number <= 3", "fields": ["name"],
+                    "expressions": [{"name": "size", "expression": "CASE WHEN @row_number = 1 THEN NULL ELSE @row_number END"}],
+                    "order_by": "size", "descending": descending, "limit": limit
+                }),
+            };
+            let read: Value = serde_json::from_str(&run_tool_call(&mut s, &call).unwrap()).unwrap();
+            let rows = read["rows"].as_array().unwrap();
+            assert_eq!(rows.len(), limit);
+            assert_eq!([&rows[0]["_row"], &rows[1]["_row"]], [&json!(expected[0]), &json!(expected[1])]);
+            if let Some(last) = rows.get(2) {
+                assert_eq!(last["_row"], 0);
+                assert_eq!(last["_computed"].get("size"), Some(&Value::Null));
+            }
+        }
+    }
+}
+
+#[test]
+fn read_features_orders_by_exact_expression_name_with_sort_suffix() {
+    let mut s = sample();
+    let call = ToolCall {
+        id: "exact-sort".into(),
+        name: "read_features".into(),
+        args: json!({
+            "layer": "Cities", "where": "@row_number <= 3", "limit": 1,
+            "expressions": [{"name": "size DESC", "expression": "-@row_number"}],
+            "order_by": "size DESC"
+        }),
+    };
+    let read: Value = serde_json::from_str(&run_tool_call(&mut s, &call).unwrap()).unwrap();
+    assert_eq!(read["rows"][0]["_computed"]["size DESC"], -3);
+    assert_eq!(read["rows"][0]["_row"], 2);
+}
+
+#[test]
+fn read_features_clips_computed_text() {
+    let mut s = sample();
+    let call = ToolCall {
+        id: "clip-computed".into(),
+        name: "read_features".into(),
+        args: json!({
+            "layer": "Cities", "limit": 1,
+            "expressions": [{"name": "text", "expression": format!("'{}'", "é".repeat(201))}]
+        }),
+    };
+    let read: Value = serde_json::from_str(&run_tool_call(&mut s, &call).unwrap()).unwrap();
+    assert_eq!(read["rows"][0]["_computed"]["text"], format!("{}… (cut: 201 characters in all)", "é".repeat(200)));
 }
 
 /// A pivot table answers "population by continent and income group" in two calls: `run_tool` names
