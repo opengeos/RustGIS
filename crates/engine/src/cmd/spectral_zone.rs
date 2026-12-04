@@ -20,6 +20,21 @@ pub(super) struct Identity {
     row: usize,
 }
 impl Identity {
+    pub(super) fn capture(s: &Session, name: &str) -> Result<Self, String> {
+        let polygon = s.map().layer_by_name(name).ok_or("no zone")?;
+        Ok(Self {
+            map: s.map().instance_id(),
+            id: polygon.id,
+            instance: polygon.instance_id(),
+            replacement: polygon.replacement_revision(),
+            data: polygon.dataset.features.allocation_key(),
+            crs: polygon.dataset.coord_crs(),
+            row: polygon.selection.first().copied().unwrap_or(0),
+        })
+    }
+    pub(super) fn name<'a>(&self, s: &'a Session) -> Option<&'a str> {
+        self.current(s).then(|| s.map().layer(self.id)).flatten().map(|layer| layer.name.as_str())
+    }
     pub(super) fn current(&self, s: &Session) -> bool {
         s.map().instance_id() == self.map
             && s.map().layer(self.id).is_some_and(|l| {
@@ -43,20 +58,11 @@ pub(super) struct Plan {
 pub(super) fn prepare(s: &Session, p: &Value) -> Result<Plan, String> {
     let name = spectral_zone(p).ok_or("no spectral zone")?;
     let (crs, rings) = zone_rings(s, name)?;
-    let polygon = s.map().layer_by_name(name).ok_or("no zone")?;
     let layer = s.map().layer_by_name(raster_name(s.map(), p)?).ok_or("no raster layer")?;
     let raster = layer.raster.as_ref().ok_or("no raster")?;
     Ok(Plan {
         source: Source::capture(s, layer.id)?,
-        identity: Identity {
-            map: s.map().instance_id(),
-            id: polygon.id,
-            instance: polygon.instance_id(),
-            replacement: polygon.replacement_revision(),
-            data: polygon.dataset.features.allocation_key(),
-            crs,
-            row: polygon.selection.first().copied().unwrap_or(0),
-        },
+        identity: Identity::capture(s, name)?,
         path: crate::service_logins::fetch_url(
             s.web_logins.is_anonymous() || layer.anonymous || raster.anonymous,
             raster.path.as_deref().ok_or("the in-place raster has no source file")?,
@@ -116,6 +122,7 @@ impl Scan {
             .map(Some)
             .ok_or("the zone's tile index is too large".into())
     }
+    #[cfg(not(target_arch = "wasm32"))]
     fn answer(&mut self, tile: cog::area::Tile) -> Result<(), String> {
         let all = (0..self.sums.len()).collect::<Vec<_>>();
         let (sums, n, rounded) = rasterops::zonal_sums_in(
@@ -127,6 +134,9 @@ impl Scan {
             tile.origin,
             &|b, i| tile.rounded_at(b, i),
         )?;
+        self.accept(sums, n, rounded)
+    }
+    fn accept(&mut self, sums: Vec<f64>, n: usize, rounded: u64) -> Result<(), String> {
         for (sum, part) in self.sums.iter_mut().zip(sums) {
             *sum += part;
         }
@@ -168,12 +178,20 @@ impl Plan {
     }
     #[cfg(any(target_arch = "wasm32", test))]
     pub(super) fn read_async(self, done: Box<dyn FnOnce(Result<spectral_point::Prepared, String>) + Send>) {
+        let scheduler = crate::cooperative::current();
+        #[cfg(target_arch = "wasm32")]
+        if scheduler.is_none() {
+            done(Err("the browser has no scheduler for a spectral zone read".into()));
+            return;
+        }
         let path = self.path.clone();
         cog::area::info(
             &path,
             Box::new(move |answer| match answer.and_then(|info| Scan::new(self, info)) {
                 Ok(scan) => pump(&Arc::new(Mutex::new(Pending {
                     scan: Some(scan),
+                    scheduler,
+                    reducing: None,
                     done: Some(done),
                     running: false,
                     waiting: false,
@@ -188,13 +206,67 @@ impl Plan {
 #[cfg(any(target_arch = "wasm32", test))]
 struct Pending {
     scan: Option<Scan>,
+    scheduler: Option<crate::cooperative::Scheduler>,
+    reducing: Option<Reducing>,
     done: Option<Box<dyn FnOnce(Result<spectral_point::Prepared, String>) + Send>>,
     running: bool,
     waiting: bool,
     error: Option<String>,
     still: Option<cache::Still>,
 }
-// A cache hit can call back synchronously: iterate instead of recursing through all tiles.
+#[cfg(any(target_arch = "wasm32", test))]
+struct Reducing {
+    tile: cog::area::Tile,
+    piece: Option<rasterops::ZonalPiece>,
+    row: u32,
+    sums: Vec<f64>,
+    count: usize,
+    rounded: u64,
+}
+#[cfg(any(target_arch = "wasm32", test))]
+impl Reducing {
+    fn new(tile: cog::area::Tile) -> Self {
+        Self { sums: vec![0.; tile.raster.band_count()], tile, piece: None, row: 0, count: 0, rounded: 0 }
+    }
+    fn step(&mut self, scan: &Scan) -> Result<bool, String> {
+        if self.row >= self.tile.raster.height {
+            return Ok(true);
+        }
+        let started = web_time::Instant::now();
+        let rows = self.row..self.row.saturating_add(32).min(self.tile.raster.height);
+        if self.piece.is_none() {
+            self.piece = Some(rasterops::ZonalPiece::new(&self.tile.raster, scan.plan.crs, &scan.plan.rings, rows.clone())?);
+        }
+        if started.elapsed() >= web_time::Duration::from_millis(4) {
+            return Ok(false);
+        }
+        // Work up to one fixed piece or a short host turn, whichever ends first. The
+        // analysis step scales its cells by polygon complexity; one containment/window
+        // calculation cannot be interrupted. Aggregation never depends on this deadline.
+        loop {
+            let piece = self.piece.as_mut().ok_or("no zone reduction")?;
+            if piece.step(&self.tile.raster, &scan.plan.rings, (&scan.info.layout.transform, self.tile.origin), &|b, i| {
+                self.tile.rounded_at(b, i)
+            })? {
+                break;
+            }
+            if started.elapsed() >= web_time::Duration::from_millis(4) {
+                return Ok(false);
+            }
+        }
+        let (sums, n, changed) = self.piece.take().ok_or("no zone reduction")?.finish()?;
+        for (sum, value) in self.sums.iter_mut().zip(sums) {
+            *sum += value;
+        }
+        self.count = self.count.checked_add(n).ok_or("too many zone pixels")?;
+        self.rounded = self.rounded.checked_add(changed).ok_or("too many rounded zone values")?;
+        self.row = rows.end;
+        Ok(false)
+    }
+}
+
+// A cache hit may call back synchronously. Native tests iterate; browser reductions always
+// hand off a bounded part to the next host turn, carrying the original request context.
 #[cfg(any(target_arch = "wasm32", test))]
 fn pump(shared: &Arc<Mutex<Pending>>) {
     {
@@ -206,27 +278,67 @@ fn pump(shared: &Arc<Mutex<Pending>>) {
     }
     loop {
         let request = {
-            let mut state = shared.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            let mut guard = shared.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            let state = &mut *guard;
             if state.waiting {
                 state.running = false;
                 return;
             }
-            let next = cache::check_still(&state.still).and_then(|()| state.scan.as_ref().ok_or("no zone read")?.next());
-            let next = match next {
-                Ok(next) => next,
-                Err(error) => {
-                    state.error = Some(error);
-                    None
+            if let Err(error) = cache::check_still(&state.still) {
+                state.error = Some(error);
+            }
+            if state.error.is_none() && state.reducing.is_some() {
+                let result = match (&state.scan, &mut state.reducing) {
+                    (Some(scan), Some(work)) => work.step(scan),
+                    _ => Err("no zone read".into()),
+                };
+                match result {
+                    Err(error) => state.error = Some(error),
+                    Ok(true) => {
+                        if let (Some(scan), Some(work)) = (&mut state.scan, state.reducing.take()) {
+                            if let Err(error) = scan.accept(work.sums, work.count, work.rounded) {
+                                state.error = Some(error);
+                            }
+                        }
+                    }
+                    Ok(false) => {}
+                }
+                if state.error.is_none() {
+                    if let Some(scheduler) = state.scheduler.clone() {
+                        state.running = false;
+                        drop(guard);
+                        let pending = shared.clone();
+                        scheduler.resume(Box::new(move |result| {
+                            if let Err(error) = result {
+                                pending.lock().unwrap_or_else(std::sync::PoisonError::into_inner).error = Some(error);
+                            }
+                            pump(&pending);
+                        }));
+                        return;
+                    }
+                    continue;
+                }
+            }
+            let next = if state.error.is_some() {
+                None
+            } else {
+                match state.scan.as_ref().ok_or_else(|| "no zone read".to_string()).and_then(Scan::next) {
+                    Ok(next) => next,
+                    Err(error) => {
+                        state.error = Some(error);
+                        None
+                    }
                 }
             };
             if state.error.is_some() || next.is_none() {
                 let result = match state.error.take() {
-                    Some(e) => Err(e),
+                    Some(error) => Err(error),
                     None => state.scan.take().ok_or("no zone read".into()).and_then(Scan::finish),
                 };
                 let done = state.done.take();
+                state.reducing = None;
                 state.running = false;
-                drop(state);
+                drop(guard);
                 if let Some(done) = done {
                     done(result);
                 }
@@ -236,22 +348,44 @@ fn pump(shared: &Arc<Mutex<Pending>>) {
             state.waiting = true;
             request
         };
-        let Some((reader, Some(index))) = request else { return };
+        let Some((reader, Some(index))) = request else {
+            let mut state = shared.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            state.error = Some("the zone read has no next tile".into());
+            state.waiting = false;
+            continue;
+        };
         let pending = shared.clone();
         reader.tile(
             index,
             Box::new(move |answer| {
-                {
+                let scheduler = {
                     let mut state = pending.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-                    let result = cache::check_still(&state.still)
-                        .and(answer)
-                        .and_then(|tile| state.scan.as_mut().ok_or("no zone read")?.answer(tile));
-                    state.error = result.err();
+                    match cache::check_still(&state.still).and(answer) {
+                        Ok(tile) => state.reducing = Some(Reducing::new(tile)),
+                        Err(error) => state.error = Some(error),
+                    }
                     state.waiting = false;
+                    state.scheduler.clone()
+                };
+                if let Some(scheduler) = scheduler {
+                    let next = pending.clone();
+                    scheduler.resume(Box::new(move |result| {
+                        if let Err(error) = result {
+                            next.lock().unwrap_or_else(std::sync::PoisonError::into_inner).error = Some(error);
+                        }
+                        pump(&next);
+                    }));
+                } else {
+                    pump(&pending);
                 }
-                pump(&pending);
             }),
         );
+        // A scheduled cache-hit callback must return before any reduction runs.
+        let mut state = shared.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if state.scheduler.is_some() {
+            state.running = false;
+            return;
+        }
     }
 }
 
@@ -268,6 +402,72 @@ mod tests {
         // Overlapping parts count once; a hole excludes one otherwise valid source pixel.
         data.push(Some(Geometry::Polygon(vec![vec![outer.clone(), hole.clone()], vec![outer, hole]])), vec![]);
         s.map_mut().add_dataset(data)
+    }
+    #[test]
+    fn cached_zone_reduction_yields_inside_a_tile_and_cancels_before_landing() {
+        use std::collections::VecDeque;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let (mut s, id, _file) = crate::cmd::select::point_fixture().unwrap();
+        let path = s.map().layer(id).unwrap().raster.as_ref().unwrap().path.clone().unwrap();
+        let full = Raster::new(
+            "source",
+            32,
+            32,
+            vec![vec![1.; 1024]; 3],
+            GeoTransform { origin_x: 10., origin_y: 46., pixel_width: 0.01, pixel_height: -0.01 },
+            Crs::LonLat,
+            None,
+            ColorHint::Rgb { alpha: false },
+            "Float32",
+        )
+        .unwrap();
+        std::fs::write(path, rustgis_data::raster::cogwrite::write(&full, 0).unwrap()).unwrap();
+        let mut data = Dataset::new("turns", GeometryType::Polygon, vec![]);
+        data.push(
+            Some(Geometry::Polygon(vec![vec![vec![
+                Coord::new(10., 45.68),
+                Coord::new(10.32, 45.68),
+                Coord::new(10.32, 46.),
+                Coord::new(10., 46.),
+                Coord::new(10., 45.68),
+            ]]])),
+            vec![],
+        );
+        s.map_mut().add_dataset(data);
+        let p = json!({"layer":id,"zone":"turns"});
+        let expected = prepare(&s, &p).unwrap().read().unwrap().land(&mut s).unwrap();
+        assert_eq!(expected["pixels"], 1024);
+        let queue = Arc::new(Mutex::new(VecDeque::<crate::cooperative::Resume>::new()));
+        let scheduled = queue.clone();
+        let _scheduler = crate::cooperative::scoped(move |resume| scheduled.lock().unwrap().push_back(resume));
+        let live = Arc::new(AtomicBool::new(true));
+        let held = live.clone();
+        let (tx, rx) = std::sync::mpsc::channel();
+        cache::with_still(Arc::new(move || held.load(Ordering::SeqCst)), || {
+            prepare(&s, &p).unwrap().read_async(Box::new(move |r| tx.send(r).unwrap()));
+        });
+        assert!(rx.try_recv().is_err(), "a cached tile must return to the host before reduction");
+        let turn = queue.lock().unwrap().pop_front().unwrap();
+        turn(Ok(()));
+        assert!(rx.try_recv().is_err(), "a cached read must yield again before its totals can land");
+        live.store(false, Ordering::SeqCst);
+        let turn = queue.lock().unwrap().pop_front().unwrap();
+        turn(Ok(()));
+        assert!(rx.recv().unwrap().is_err(), "cancelled private totals must never land");
+        let depth = s.undo_depth();
+        let (tx, rx) = std::sync::mpsc::channel();
+        prepare(&s, &p).unwrap().read_async(Box::new(move |r| tx.send(r).unwrap()));
+        let mut turns = 0;
+        loop {
+            let next = queue.lock().unwrap().pop_front();
+            let Some(next) = next else { break };
+            turns += 1;
+            assert!(turns < 256);
+            next(Ok(()));
+        }
+        assert!(turns > 2);
+        assert_eq!(rx.recv().unwrap().unwrap().land(&mut s).unwrap(), expected);
+        assert_eq!(s.undo_depth(), depth);
     }
     #[test]
     fn spectral_zones_report_rounding_only_for_contributing_samples() {

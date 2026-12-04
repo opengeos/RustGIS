@@ -311,7 +311,12 @@ impl Prepared {
     }
     pub(super) fn land(self, s: &mut Session) -> CmdResult {
         if !self.source.current(s) || self.zone.as_ref().is_some_and(|z| !z.current(s)) {
-            return Err("the spectral raster changed while reading; pick the point again".into());
+            return Err(if self.zone.is_some() {
+                "the spectral raster or polygon changed while reading; run the zone query again"
+            } else {
+                "the spectral raster changed while reading; pick the point again"
+            }
+            .into());
         }
         if self.outside == self.count {
             return Err(if self.outside == 1 { "the point is outside the raster" } else { "every point is outside the raster" }.into());

@@ -1542,28 +1542,7 @@ fn zonal_sums_on(
                     bands,
                     &parts,
                     (rows.clone(), grid),
-                    |col, row| {
-                        let index = row as usize * r.width as usize + col as usize;
-                        let mut values = Vec::with_capacity(bands.len());
-                        let mut changed = 0u64;
-                        let mut masked = false;
-                        for &band in bands {
-                            let flag = rounded(band, index);
-                            match r.value(band, i64::from(col), i64::from(row)) {
-                                Some(value) => values.push(f64::from(value)),
-                                None if !flag => return Ok(None),
-                                None => masked = true,
-                            }
-                            changed += u64::from(flag);
-                        }
-                        if masked {
-                            return Err(
-                                "the zone has a sample outside f32 range or masked by rounding onto no-data; its mean cannot be read"
-                                    .to_string(),
-                            );
-                        }
-                        Ok(Some((values, changed)))
-                    },
+                    |col, row| zone_sample(r, bands, rounded, col, row),
                     |_| {
                         crate::control::check().map_err(String::from)?;
                         rustgis_data::progress::check().map_err(|e| e.to_string())?;
@@ -1584,6 +1563,149 @@ fn zonal_sums_on(
         rounded = rounded.checked_add(changed).ok_or("too many rounded zone values")?;
     }
     Ok((sums, count, rounded))
+}
+
+/// A resumable 32-row piece, in the same part/row/cell order as native zonal totals.
+/// Each step prepares one part's window or visits a vertex-weighted, bounded number of cells.
+/// A single window calculation, containment test, or bounded index build cannot be interrupted.
+pub struct ZonalPiece {
+    zone: ZoneIn,
+    boxes: Vec<Extent>,
+    index: Option<crate::tools::ExtentIndex>,
+    slice: Range<u32>,
+    part: usize,
+    window: Option<(Range<u32>, Range<u32>)>,
+    at: (u32, u32),
+    bands: Vec<usize>,
+    sums: Vec<f64>,
+    count: usize,
+    rounded: u64,
+    cells: usize,
+}
+impl ZonalPiece {
+    /// The raster and rings must remain the same through every step of this piece.
+    pub fn new(r: &Raster, from: Crs, parts: &[Vec<Vec<Coord>>], slice: Range<u32>) -> Result<Self, String> {
+        let boxes: Vec<_> = parts
+            .iter()
+            .map(|rings| {
+                rings.iter().flatten().fold(Extent::EMPTY, |mut extent, point| {
+                    extent.expand(*point);
+                    extent
+                })
+            })
+            .collect();
+        let vertices = parts.iter().flatten().fold(0usize, |n, ring| n.saturating_add(ring.len())).max(1);
+        let index = (parts.len() > 1).then(|| crate::tools::ExtentIndex::new(boxes.iter().copied()));
+        let bands: Vec<_> = (0..r.band_count()).collect();
+        Ok(Self {
+            zone: ZoneIn::new(r, from)?,
+            boxes,
+            index,
+            slice,
+            part: 0,
+            window: None,
+            at: (0, 0),
+            sums: vec![0.; bands.len()],
+            bands,
+            count: 0,
+            rounded: 0,
+            cells: (32_768 / vertices).clamp(1, 128),
+        })
+    }
+
+    /// Returns true only after the whole piece is reduced. Partial totals stay in this object.
+    pub fn step(
+        &mut self,
+        r: &Raster,
+        parts: &[Vec<Vec<Coord>>],
+        grid: (&GeoTransform, (u32, u32)),
+        rounded: &(impl Fn(usize, usize) -> bool + Sync),
+    ) -> Result<bool, String> {
+        crate::control::check().map_err(String::from)?;
+        rustgis_data::progress::check().map_err(|e| e.to_string())?;
+        let Some(extent) = self.boxes.get(self.part) else { return Ok(true) };
+        if self.window.is_none() {
+            let (cols, rows) = self.zone.window(r, extent);
+            let start = rows.start.max(self.slice.start);
+            let rows = start..rows.end.min(self.slice.end).max(start);
+            self.at = (cols.start, rows.start);
+            self.window = Some((cols, rows));
+            return Ok(false);
+        }
+        let Some((cols, rows)) = &self.window else { return Ok(false) };
+        let part = self.part;
+        let in_part = |index: usize, point: Coord| {
+            self.boxes.get(index).is_some_and(|b| b.contains(point))
+                && parts.get(index).is_some_and(|rings| rustgis_data::geometry::polygon_contains(rings, point))
+        };
+        let earlier = self
+            .index
+            .as_ref()
+            .filter(|ix| ix.any_candidate(extent, |j| j < part && self.boxes.get(j).is_some_and(|b| b.intersects(extent))));
+        for _ in 0..self.cells {
+            if cols.is_empty() || self.at.1 >= rows.end {
+                self.part += 1;
+                self.window = None;
+                return Ok(false);
+            }
+            let (col, row) = self.at;
+            self.at.0 += 1;
+            if self.at.0 >= cols.end {
+                self.at = (cols.start, self.at.1 + 1);
+            }
+            let (transform, (x, y)) = grid;
+            let world = transform.to_world(f64::from(x) + f64::from(col) + 0.5, f64::from(y) + f64::from(row) + 0.5);
+            let Some(point) = self.zone.zone(r, world) else { continue };
+            if !in_part(part, point)
+                || earlier
+                    .is_some_and(|ix| ix.any_candidate(&Extent::new(point.x, point.y, point.x, point.y), |j| j < part && in_part(j, point)))
+            {
+                continue;
+            }
+            if let Some((values, changed)) = zone_sample(r, &self.bands, rounded, col, row)? {
+                for (sum, value) in self.sums.iter_mut().zip(values) {
+                    *sum += value;
+                }
+                self.count += 1;
+                self.rounded += changed;
+            }
+        }
+        Ok(false)
+    }
+
+    /// Takes completed totals; an interrupted piece cannot be mistaken for an answer.
+    pub fn finish(self) -> Result<(Vec<f64>, usize, u64), String> {
+        if self.part < self.boxes.len() {
+            return Err("the zone piece has not finished".into());
+        }
+        Ok((self.sums, self.count, self.rounded))
+    }
+}
+
+fn zone_sample(
+    r: &Raster,
+    bands: &[usize],
+    rounded: &(impl Fn(usize, usize) -> bool + Sync),
+    col: u32,
+    row: u32,
+) -> Result<Option<(Vec<f64>, u64)>, String> {
+    let index = row as usize * r.width as usize + col as usize;
+    let mut values = Vec::with_capacity(bands.len());
+    let mut changed = 0u64;
+    let mut masked = false;
+    for &band in bands {
+        let flag = rounded(band, index);
+        match r.value(band, i64::from(col), i64::from(row)) {
+            Some(value) => values.push(f64::from(value)),
+            None if !flag => return Ok(None),
+            None => masked = true,
+        }
+        changed += u64::from(flag);
+    }
+    if masked {
+        return Err("the zone has a sample outside f32 range or masked by rounding onto no-data; its mean cannot be read".into());
+    }
+    Ok(Some((values, changed)))
 }
 
 /// The bounded full-resolution window a spectral zone can touch. Uses the same pole,

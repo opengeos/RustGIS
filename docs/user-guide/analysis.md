@@ -2184,7 +2184,8 @@ commands described here aren't on the tab or part of the extension, and run whet
   every band has a finite, valid value; holes are excluded and overlapping polygon parts count
   each pixel once. A changed raster or polygon discards the outstanding answer. A tile too large
   for the memory budget is refused: clip the source or use a file with smaller tiles. A zone
-  polygon too large to snapshot is also refused; simplify or split that polygon first.
+  polygon too large to snapshot is also refused; this snapshot limit applies to held-raster
+  queries too. Simplify or split that polygon first.
   Synchronous browser scripts, and desktop script lines beyond the prepared prefix, cannot await
   source pixels: their point and zone reads use the held overview
   and report `approximated.overview` (so strict mode refuses the loss). Run the command directly

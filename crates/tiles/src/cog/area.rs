@@ -135,7 +135,8 @@ fn decoded(grid: &Info, index: u32, picked: Vec<Picked>) -> Result<Tile, String>
                         flags.resize(samples.div_ceil(64), 0u64);
                     }
                     let clipped = out.len();
-                    flags[clipped / 64] |= 1 << (clipped % 64);
+                    let word = flags.get_mut(clipped / 64).ok_or("the area precision flag was not allocated")?;
+                    *word |= 1 << (clipped % 64);
                 }
                 out.push(v);
             }

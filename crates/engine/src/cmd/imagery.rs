@@ -1404,6 +1404,24 @@ mod spectral_zone;
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) use spectral_point::{PointRead, PointsAhead};
 
+/// The polygon identity of a spectral zone answer, without retaining its row storage.
+#[derive(Clone)]
+pub struct SpectralZoneSource(spectral_zone::Identity);
+impl SpectralZoneSource {
+    /// Captures the selected polygon's source after a successful query.
+    pub fn capture(s: &Session, name: &str) -> Result<Self, String> {
+        spectral_zone::Identity::capture(s, name).map(Self)
+    }
+    /// Whether the map, polygon data, CRS and selected row still match.
+    pub fn current(&self, s: &Session) -> bool {
+        self.0.current(s)
+    }
+    /// Its current name, including a rename, only while the result remains current.
+    pub fn name<'a>(&self, s: &'a Session) -> Option<&'a str> {
+        self.0.name(s)
+    }
+}
+
 /// Whether spectral sampling needs the original source rather than held pixels.
 /// The UI and Assistant use this pure selector for both points and zones.
 pub fn spectral_reads_in_place(s: &Session, p: &Value) -> bool {
@@ -1432,7 +1450,12 @@ pub(crate) fn check_spectral_landing(s: &Session, p: &Value) -> Result<(), Strin
     if spectral_reads_in_place(s, p) || s.read_ahead.is_some() {
         let key = spectral_point::key(s, p)?;
         if !s.read_ahead.as_ref().is_some_and(|ready| ready.key == key && ready.value.is::<Result<spectral_point::Prepared, String>>()) {
-            return Err("the prepared spectral points are missing or changed; pick the point again".into());
+            return Err(if spectral_zone(p).is_some() {
+                "the prepared spectral zone is missing or changed; run the zone query again"
+            } else {
+                "the prepared spectral points are missing or changed; pick the point again"
+            }
+            .into());
         }
     }
     Ok(())

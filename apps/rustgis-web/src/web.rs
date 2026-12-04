@@ -1272,6 +1272,12 @@ fn clipboard() -> Option<web_sys::Clipboard> {
 /// kept (the page that embeds the app holds the work) and plugin settings last for the visit; in a
 /// preview, both last for the visit.
 fn services(inbox: Inbox, font_inbox: Inbox, notes: Notes, ctx: egui::Context, embedded: bool, preview: bool) -> Services {
+    rustgis_ui_egui::rustgis_engine::cooperative::install(|resume| {
+        wasm_bindgen_futures::spawn_local(async move {
+            let result = crate::arcgis::sleep(0).await.map_err(|_| "the browser could not schedule the next part of the read".to_string());
+            resume(result);
+        });
+    });
     // Map tiles come through the browser's fetch (the app repaints when they arrive).
     rustgis_ui_egui::rustgis_engine::render::rustgis_tiles::cache::set_fetcher_with_origin(|url, ceiling, done, omit| {
         wasm_bindgen_futures::spawn_local(crate::request::handoff(
