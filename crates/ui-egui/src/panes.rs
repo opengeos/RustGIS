@@ -6704,13 +6704,6 @@ fn marker_rotation_row(app: &mut RustGisApp, ui: &mut Ui, l: &rustgis_engine::ma
     });
 }
 
-/// The field a classified point layer's markers are sized by (`layer.sizeBy`), beside its classes'
-/// colours, or a line layer's lines are widened by: none, or one of its number fields, with the
-/// values and sizes (widths) at the two ends and how the size grows between them.
-/// A line layer's width rows (#3684) under its Width by controls: the legend's smallest, middle
-/// and largest value at their widths, as the Layers pane and a layout's legend draw them, so the
-/// widths set show where they are set. Nothing while no mapping draws (none set, its field gone,
-/// or a Width expression over it).
 /// A line layer's width rows as its legend has them: drawn as its first class is, with that
 /// class's own stroke stack where it has one, without the colour classes (edited above them).
 fn width_sample_rows(l: &rustgis_engine::map::Layer) -> Vec<rustgis_engine::map::symbology::LegendEntry> {
@@ -6719,6 +6712,10 @@ fn width_sample_rows(l: &rustgis_engine::map::Layer) -> Vec<rustgis_engine::map:
     rows
 }
 
+/// A line layer's width rows (#3684) under its Width by controls: the legend's smallest, middle
+/// and largest value at their widths, as the Layers pane and a layout's legend draw them, so the
+/// widths set show where they are set. Nothing while no mapping draws (none set, its field gone,
+/// or a Width expression over it).
 fn width_samples(ui: &mut Ui, l: &rustgis_engine::map::Layer, t: &Tokens) {
     let rows = width_sample_rows(l);
     if rows.is_empty() {
@@ -6735,6 +6732,9 @@ fn width_samples(ui: &mut Ui, l: &rustgis_engine::map::Layer, t: &Tokens) {
     }
 }
 
+/// The field a classified point layer's markers are sized by (`layer.sizeBy`), beside its classes'
+/// colours, or a line layer's lines are widened by: none, or one of its number fields, with the
+/// values and sizes (widths) at the two ends and how the size grows between them.
 fn size_by_rows(app: &mut RustGisApp, ui: &mut Ui, l: &rustgis_engine::map::Layer) {
     use rustgis_engine::map::symbol_by::{MAX_SIZE, SizeBy, SizeScaling};
     let lines = SizeBy::sets_widths(l);
