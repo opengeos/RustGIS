@@ -5004,14 +5004,14 @@ fn symbology(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
         }
         Renderer::Unique { field, classes, ramp, expression, .. } => {
             // How many values become classes (#3586): the number chosen for this layer, with the
-            // classes it made, while the layer still has them (Undo or a command can class it
-            // again), else the smallest choice that keeps the classes; a new field or expression
-            // keeps it too once past the default.
+            // classes it made, while the layer still has those same classes (Undo or a command
+            // can class it again), else the smallest choice that keeps the classes; a new field or
+            // expression keeps it too once past the default.
             let chosen_key = egui::Id::unique(("max_classes", l.instance_id()));
-            let chosen: Option<(usize, usize)> = ui.data(|d| d.get_temp(chosen_key));
-            let most = chosen
-                .filter(|(n, made)| *made == classes.len() && *n >= classes.len())
-                .map_or_else(|| max_classes_shown(classes.len()), |(n, _)| n);
+            let chosen: Option<(usize, u64)> = ui.data(|d| d.get_temp(chosen_key));
+            let now = classes_fingerprint(&l.renderer);
+            let most =
+                chosen.filter(|(n, made)| *made == now && *n >= classes.len()).map_or_else(|| max_classes_shown(classes.len()), |(n, _)| n);
             let keep = (most > MAX_UNIQUE).then_some(most);
             let cur = if expression.is_some() { tl!("(expression)") } else { field.as_str() };
             // The number classed with, kept with the classes it made: by the choice itself, or by
@@ -5034,10 +5034,7 @@ fn symbology(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
                 classed_with = Some(n);
             }
             if let Some(n) = classed_with {
-                let made = match app.session.map().layer(l.id).map(|now| &now.renderer) {
-                    Some(Renderer::Unique { classes, .. }) => classes.len(),
-                    _ => 0,
-                };
+                let made = app.session.map().layer(l.id).map_or(0, |now| classes_fingerprint(&now.renderer));
                 ui.data_mut(|d| d.insert_temp(chosen_key, (n, made)));
             }
             ramp_picker_with(app, ui, ramp, t, !l.graphics);
@@ -5560,6 +5557,22 @@ const ROWS_ALWAYS_DRAWN: usize = 200;
 /// The numbers of Unique Values classes the Symbology pane offers (#3586): the default, then
 /// doubling, up to the most a command may ask for.
 const MAX_CLASSES_CHOICES: [usize; 5] = [MAX_UNIQUE, 128, 256, 512, MAX_UNIQUE_CLASSES];
+
+/// What a Unique Values renderer classes by and the values of its classes, as one number: the
+/// classes a number of them was chosen for are these classes while it is the same. (Only within
+/// the run: the pane keeps it, never a file.)
+fn classes_fingerprint(r: &Renderer) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    if let Renderer::Unique { field, expression, classes, .. } = r {
+        field.hash(&mut h);
+        expression.hash(&mut h);
+        for (value, _) in classes {
+            value.hash(&mut h);
+        }
+    }
+    h.finish()
+}
 
 /// The choice a Unique Values layer of `classes` classes shows: the smallest that keeps them all
 /// (the most, past it, as an imported style can have).
@@ -10495,7 +10508,7 @@ pub(crate) mod tests {
         // 300 values in two fields, each on its own point.
         let features: Vec<Value> = (0..300)
             .map(|i| {
-                json!({"type": "Feature", "properties": {"n": i, "code": format!("c{i:03}"), "few": i % 50},
+                json!({"type": "Feature", "properties": {"n": i, "code": format!("c{i:03}"), "few": i % 50, "s64": i % 64},
                     "geometry": {"type": "Point", "coordinates": [f64::from(i) * 0.01, 0.0]}})
             })
             .collect();
@@ -10551,6 +10564,19 @@ pub(crate) mod tests {
         assert_eq!(choice(&h).as_deref(), Some("64"), "classed by default, not with the 1000 undone");
         pick_field(&mut h, "few", "n");
         assert_eq!(classes(h.state()), ("n".to_string(), MAX_UNIQUE));
+        // 1000 chosen on n, then a field of 64 values classed with it, both undone: n has its 64
+        // default classes, as many as that field's but not the same ones, and the box says 64.
+        h.get_by_role_and_label(Role::ComboBox, "Classes").click();
+        h.run_steps(3);
+        h.get_by_label("1000").click();
+        h.run_steps(3);
+        pick_field(&mut h, "n", "s64");
+        assert_eq!((classes(h.state()), choice(&h)), (("s64".to_string(), 64), Some("1000".to_string())));
+        while classes(h.state()) != ("n".to_string(), MAX_UNIQUE) {
+            h.state_mut().run("edit.undo", json!({})).unwrap();
+        }
+        h.run_steps(3);
+        assert_eq!(choice(&h).as_deref(), Some("64"), "n's own classes, not s64's");
         // 512 keeps all 300.
         h.get_by_role_and_label(Role::ComboBox, "Classes").click();
         h.run_steps(3);
