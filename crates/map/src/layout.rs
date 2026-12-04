@@ -617,13 +617,6 @@ impl Layout {
             if let ElementKind::Legend { styles, .. } = &mut before.kind {
                 styles.damaged = false;
             }
-            // As is a damaged halo, by `halos_unread`.
-            if let Some(halo) = before.kind.halo_mut() {
-                halo.damaged = false;
-            }
-            if let Some(halo) = e.kind.halo_mut() {
-                halos_unread = halos_unread.saturating_add(usize::from(std::mem::take(&mut halo.damaged)));
-            }
             let mut cut = e.name.chars().nth(200).is_some();
             e.name = e.name.chars().take(200).collect();
             match &mut e.kind {
@@ -865,6 +858,10 @@ impl Layout {
         for (mut e, (mut changed, mut cut)) in elements.into_iter().zip(changed) {
             if e.kind.frame().is_some_and(|f| !frames.contains(&f)) {
                 continue;
+            }
+            // Counted of the elements kept, and said as a loss: not an adjusted element too.
+            if let Some(halo) = e.kind.halo_mut() {
+                halos_unread = halos_unread.saturating_add(usize::from(std::mem::take(&mut halo.damaged)));
             }
             // An indicator outlines another map frame, once; a file's further ones past the limit
             // are cut.

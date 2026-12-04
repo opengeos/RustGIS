@@ -71,3 +71,28 @@ fn a_damaged_halo_is_said_on_every_element_that_takes_one() {
         }
     }
 }
+
+/// The commands take `""` as the automatic colour, so a file that says it has lost nothing.
+#[test]
+fn an_empty_halo_colour_is_the_automatic_one() {
+    for kind in KINDS {
+        for empty in ["", "  "] {
+            let given = json!({"on": true, "color": empty});
+            assert_eq!(read(kind, given), (json!({"on": true, "width": 1.0}), 0, 0, 0, 0), "{kind:?} {empty:?}");
+        }
+    }
+}
+
+/// An element removed for want of its map frame is said as removed, not as a damaged halo too.
+#[test]
+fn a_removed_elements_damaged_halo_is_not_counted() {
+    let (s, id) = haloed("scaleBar");
+    let mut layout = serde_json::to_value(&s.project.layouts[0]).unwrap();
+    let elements = layout["elements"].as_array_mut().unwrap();
+    let bar = elements.iter_mut().find(|e| e["id"] == json!(id)).unwrap();
+    bar["kind"]["ScaleBar"]["halo"] = json!(5);
+    bar["kind"]["ScaleBar"]["frame"] = json!(999);
+    let mut layout: rustgis_map::layout::Layout = serde_json::from_value(layout).unwrap();
+    let repairs = layout.clamp();
+    assert_eq!((repairs.elements_removed, repairs.halos_unread), (1, 0));
+}

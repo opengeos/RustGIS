@@ -53,7 +53,8 @@ pub(super) fn de_text_halo<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Tex
         Some(Value::Bool(on)) => halo.on = on,
         Some(_) => halo.damaged = true,
     }
-    if let Some(color) = values.remove("color").filter(|c| !c.is_null()) {
+    // "" is the automatic colour, as the commands take it.
+    if let Some(color) = values.remove("color").filter(|c| !c.is_null() && c.as_str().is_none_or(|c| !c.trim().is_empty())) {
         halo.color = serde_json::from_value(color).ok();
         halo.damaged |= halo.color.is_none();
     }
