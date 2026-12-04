@@ -2937,74 +2937,63 @@ pub(crate) fn halos_unread_notice(layouts: &[(String, usize)]) -> Option<NoticeT
 /// into range or removed, page settings, halos that couldn't be read.
 pub(crate) fn layout_notices(
     name: &str,
-    when: &str,
+    when: &'static str,
     dropped: usize,
     repairs: &[(String, rustgis_map::layout::LayoutRepairs)],
 ) -> Vec<(LossCode, NoticeText)> {
+    type Count = fn(&rustgis_map::layout::LayoutRepairs) -> usize;
     let name = short_name(name);
+    let when = || NoticeText::format(when, []);
     let mut notices = Vec::new();
     if dropped > 0 {
-        let said = format!("{name}: {dropped} layout(s) beyond the {MAX_LAYOUTS} a project holds removed {when}");
-        notices.push((LossCode::DroppedOverLimit, said.into()));
-    }
-    let total =
-        |of: fn(&rustgis_map::layout::LayoutRepairs) -> usize| repairs.iter().map(|(_, r)| of(r)).fold(0usize, usize::saturating_add);
-    let adjusted = total(|r| r.elements_adjusted);
-    if adjusted > 0 {
-        let said = format!(
-            "{name}: {adjusted} layout element(s) with a value out of range, a repeated id, an over-long name, a missing map frame reference, a repeated extent indicator, a background on a map frame or columns beside a legend's one row repaired {when} (in {})",
-            layout_names(repairs, |r| r.elements_adjusted)
+        let said = NoticeText::format(
+            "{name}: {n} layout(s) beyond the {max} a project holds removed {when}",
+            [("name", name.clone().into()), ("n", dropped.to_string().into()), ("max", MAX_LAYOUTS.to_string().into()), ("when", when())],
         );
-        notices.push((LossCode::ChangedRepaired, said.into()));
+        notices.push((LossCode::DroppedOverLimit, said));
     }
-    let cut = total(|r| r.elements_cut);
-    if cut > 0 {
-        let said = format!(
-            "{name}: {cut} layout element(s) with a name, text, polygon points, section lines, extent indicators, legend exclusions, scale bar unit labels or legend labels cut to their limits {when} (in {})",
-            layout_names(repairs, |r| r.elements_cut)
-        );
-        notices.push((LossCode::ChangedCut, said.into()));
-    }
-    let over = total(|r| r.elements_over_limit);
-    if over > 0 {
-        let said = format!(
-            "{name}: {over} layout element(s) beyond the 500 a layout holds removed {when} (in {})",
-            layout_names(repairs, |r| r.elements_over_limit)
-        );
-        notices.push((LossCode::DroppedOverLimit, said.into()));
-    }
-    let orphaned = total(|r| r.elements_removed.saturating_sub(r.elements_over_limit));
-    if orphaned > 0 {
-        let said = format!(
-            "{name}: {orphaned} layout element(s) tied to a missing map frame removed {when} (in {})",
-            layout_names(repairs, |r| r.elements_removed.saturating_sub(r.elements_over_limit))
-        );
-        notices.push((LossCode::DroppedReference, said.into()));
-    }
-    let pages = total(|r| r.page_adjusted);
-    if pages > 0 {
-        let said = format!(
-            "{name}: the page size, guides, page colour or map series margin of {pages} layout(s) adjusted {when} (in {})",
-            layout_names(repairs, |r| r.page_adjusted)
-        );
-        notices.push((LossCode::ChangedRepaired, said.into()));
-    }
-    let mgrs = total(|r| r.mgrs_off);
-    if mgrs > 0 {
-        let said = format!(
-            "{name}: MGRS labels turned off on {mgrs} map frame grid(s) that weren't measured grids in a WGS 84 UTM zone (named by its EPSG code) {when} (in {})",
-            layout_names(repairs, |r| r.mgrs_off)
-        );
-        notices.push((LossCode::ChangedRepaired, said.into()));
-    }
-    let series = total(|r| r.series_removed);
-    if series > 0 {
-        let said = format!(
-            "{name}: the map series of {series} layout(s) removed, its map frame missing, {when} (in {})",
-            layout_names(repairs, |r| r.series_removed)
-        );
-        notices.push((LossCode::DroppedReference, said.into()));
-    }
+    // One notice for what `of` counts, over every layout, naming those it counts any of.
+    let mut say = |code: LossCode, key: &'static str, of: Count| {
+        let n = repairs.iter().map(|(_, r)| of(r)).fold(0usize, usize::saturating_add);
+        if n > 0 {
+            let args = [
+                ("name", name.clone().into()),
+                ("n", n.to_string().into()),
+                ("when", when()),
+                ("places", layout_names(repairs, of).into()),
+            ];
+            notices.push((code, NoticeText::format(key, args)));
+        }
+    };
+    say(
+        LossCode::ChangedRepaired,
+        "{name}: {n} layout element(s) with a value out of range, a repeated id, an over-long name, a missing map frame reference, a repeated extent indicator, a background on a map frame or columns beside a legend's one row repaired {when} (in {places})",
+        |r| r.elements_adjusted,
+    );
+    say(
+        LossCode::ChangedCut,
+        "{name}: {n} layout element(s) with a name, text, polygon points, section lines, extent indicators, legend exclusions, scale bar unit labels or legend labels cut to their limits {when} (in {places})",
+        |r| r.elements_cut,
+    );
+    say(LossCode::DroppedOverLimit, "{name}: {n} layout element(s) beyond the 500 a layout holds removed {when} (in {places})", |r| {
+        r.elements_over_limit
+    });
+    say(LossCode::DroppedReference, "{name}: {n} layout element(s) tied to a missing map frame removed {when} (in {places})", |r| {
+        r.elements_removed.saturating_sub(r.elements_over_limit)
+    });
+    say(
+        LossCode::ChangedRepaired,
+        "{name}: the page size, guides, page colour or map series margin of {n} layout(s) adjusted {when} (in {places})",
+        |r| r.page_adjusted,
+    );
+    say(
+        LossCode::ChangedRepaired,
+        "{name}: MGRS labels turned off on {n} map frame grid(s) that weren't measured grids in a WGS 84 UTM zone (named by its EPSG code) {when} (in {places})",
+        |r| r.mgrs_off,
+    );
+    say(LossCode::DroppedReference, "{name}: the map series of {n} layout(s) removed, its map frame missing, {when} (in {places})", |r| {
+        r.series_removed
+    });
     let halos: Vec<(String, usize)> =
         repairs.iter().filter(|(_, r)| r.halos_unread > 0).map(|(n, r)| (n.clone(), r.halos_unread)).collect();
     notices.extend(halos_unread_notice(&halos).map(|said| (LossCode::DroppedValue, said)));

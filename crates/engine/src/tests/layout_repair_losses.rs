@@ -183,3 +183,14 @@ fn an_import_inside_a_script_keeps_the_code() {
     s.run("script.run", &json!({"script": format!("layout.import {}", json!({"text": layout.to_string()}))})).unwrap();
     assert_eq!(codes(&losses(s.notices_since(mark))), ["changed.repaired"]);
 }
+
+#[test]
+fn the_repair_notices_are_translatable() {
+    let (mut s, mut layout) = with_layout();
+    element_of(&mut layout, "Legend")["w"] = json!(99999);
+    let mark = s.notice_mark();
+    s.run("layout.import", &json!({"text": layout.to_string()})).unwrap();
+    let notice = s.notices_since(mark).iter().find(|n| n.loss().is_some()).unwrap();
+    let said = notice.translated(|key, _| format!("<{key}>")).unwrap();
+    assert!(said.starts_with("<{name}: {n} layout element(s) with a value out of range"), "{said}");
+}
