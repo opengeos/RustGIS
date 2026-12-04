@@ -1,7 +1,7 @@
 //! The legend: its rows, columns, sizes and the wait for service legend pictures.
 
 use super::*;
-use rustgis_map::layout::{ClassLabels, LegendSizes};
+use rustgis_map::layout::{ClassLabels, LegendLevel, LegendSizes, LegendStyles};
 
 /// Each visible layer's legend for what it draws at a scale denominator (#207), by layer id; a
 /// layer that draws nothing there isn't listed. The scale is the one the renderer draws the frame
@@ -225,24 +225,33 @@ pub(super) struct LegendOptions<'a> {
     /// The face its texts are drawn and measured in (#3639), upright and not bold: its title and
     /// the names over its classes are that face's bold.
     pub(super) face: text::Face,
+    /// The weight and colour of each level of its texts (#3676).
+    pub(super) styles: LegendStyles,
 }
 
-/// How a legend's rows are measured: how big their patches are and the face of their texts.
+/// How a legend's rows are measured: how big their patches are, the face of their texts and the
+/// weight and size of each level.
 #[derive(Clone, Copy, Default)]
 pub(super) struct Look {
     pub(super) patch: Patch,
     pub(super) face: text::Face,
+    pub(super) styles: LegendStyles,
 }
 
 impl From<Patch> for Look {
     fn from(patch: Patch) -> Self {
-        Look { patch, face: text::Face::default() }
+        Look { patch, face: text::Face::default(), styles: LegendStyles::default() }
     }
 }
 
 /// The face of a legend in `font` or the installed family named (#3639), as a text's.
 pub(super) fn legend_face(font: rustgis_map::layout::FontFamily, font_name: Option<&str>) -> text::Face {
     super::textbox::text_style(false, false, font, font_name, TextAlign::Left, 0.0).face
+}
+
+/// The face of a level's texts (#3676) in `face`: bold as the level asks, else `usual`.
+pub(super) fn level_face(level: LegendLevel, face: text::Face, usual: bool) -> text::Face {
+    text::Face { bold: level.bold.unwrap_or(usual), ..face }
 }
 
 /// One line of a legend's text from `x`, its middle at `y`, `px` pixels tall, in `face`; in the
@@ -264,7 +273,7 @@ pub(super) fn legend_size(text_size: f64) -> f32 {
 
 impl<'a> LegendOptions<'a> {
     pub(super) fn look(&self) -> Look {
-        Look { patch: self.patch, face: self.face }
+        Look { patch: self.patch, face: self.face, styles: self.styles }
     }
 
     /// What the legend shows for the layer named `name`: its label (by name, any case), or the
@@ -325,40 +334,49 @@ impl LegendRow<'_> {
     #[cfg(test)]
     pub(super) fn height(&self, scale: f64, size: f32) -> f32 {
         match self {
-            LegendRow::Picture(_) => self.height_beside(0.0, size, Patch::default()),
-            _ => self.height_beside(self.symbol_side(scale), size, Patch::default()),
+            LegendRow::Picture(_) => self.height_beside(0.0, size, Look::default()),
+            _ => self.height_beside(self.symbol_side(scale), size, Look::default()),
         }
     }
 
-    /// [`LegendRow::height`], its point symbol `side` points across ([`LegendRow::symbol_side`]); a
-    /// line or polygon row holds its `patch` (#3559).
-    fn height_beside(&self, side: f32, size: f32, patch: Patch) -> f32 {
+    /// [`LegendRow::height`] drawn as `look`, its point symbol `side` points across
+    /// ([`LegendRow::symbol_side`]); a line or polygon row holds its patch (#3559). A level drawn
+    /// larger than usual makes its rows' text taller with it (#3676).
+    fn height_beside(&self, side: f32, size: f32, look: Look) -> f32 {
+        let level = match self {
+            LegendRow::Class(..) | LegendRow::Sizes(..) => look.styles.label,
+            _ => look.styles.layer,
+        };
+        let text = LEGEND_ROW * size * level.row_factor();
         match self {
             LegendRow::Picture(p) => picture_size(p).1 * size,
             LegendRow::Break | LegendRow::OneRow => 0.0,
-            LegendRow::Sizes(_, block) => nested::places(&nested::heights(block), nested::LINE * size).2,
-            LegendRow::Plain(l, _) | LegendRow::Class(l, _) if l.geometry_type() != GeometryType::Point => patch.row(size),
-            _ => (LEGEND_ROW * size).max(side),
+            LegendRow::Sizes(_, block) => nested::places(&nested::heights(block), nested::LINE * size * level.row_factor()).2,
+            LegendRow::Plain(l, _) | LegendRow::Class(l, _) if l.geometry_type() != GeometryType::Point => look.patch.row(size).max(text),
+            _ => text.max(side),
         }
     }
 
-    /// How wide its name or label is in a legend `size` times the default whose texts are in
-    /// `face`, in points; 0 for a picture, which has none.
-    pub(super) fn text_width(&self, size: f32, face: text::Face) -> f32 {
-        let (shown, pt, bold) = match self {
-            LegendRow::Plain(_, name) => (name.as_ref(), LEGEND_NAME_PT * size, false),
-            LegendRow::Head(name) => (name.as_ref(), LEGEND_NAME_PT * size, true),
-            LegendRow::Class(_, en) => (en.label.as_str(), LEGEND_LABEL_PT * size, false),
+    /// How wide its name or label is in a legend `size` times the default drawn as `look`, in
+    /// points; 0 for a picture, which has none.
+    pub(super) fn text_width(&self, size: f32, look: Look) -> f32 {
+        let Look { face, styles, .. } = look;
+        let (name_pt, label_pt) = (LEGEND_NAME_PT * size * styles.layer.factor(), LEGEND_LABEL_PT * size * styles.label.factor());
+        let (shown, pt, face) = match self {
+            LegendRow::Plain(_, name) => (name.as_ref(), name_pt, level_face(styles.layer, face, false)),
+            LegendRow::Head(name) => (name.as_ref(), name_pt, level_face(styles.layer, face, true)),
+            LegendRow::Class(_, en) => (en.label.as_str(), label_pt, level_face(styles.label, face, false)),
             LegendRow::Sizes(_, block) => {
                 #[cfg(test)]
                 tests::TEXT_MEASURES.with(|n| n.set(n.get() + 1));
-                return block.iter().map(|(en, _)| text::measure_in(&en.label, LEGEND_LABEL_PT * size, face)).fold(0.0, f32::max);
+                let face = level_face(styles.label, face, false);
+                return block.iter().map(|(en, _)| text::measure_in(&en.label, label_pt, face)).fold(0.0, f32::max);
             }
             LegendRow::Picture(_) | LegendRow::Break | LegendRow::OneRow | LegendRow::Under => return 0.0,
         };
         #[cfg(test)]
         tests::TEXT_MEASURES.with(|n| n.set(n.get() + 1));
-        text::measure_in(shown, pt, text::Face { bold, ..face })
+        text::measure_in(shown, pt, face)
     }
 
     /// Its width beside a column of swatches `column` points wide ([`swatch_column`]) in a legend
@@ -400,8 +418,9 @@ impl RowSizes {
     /// `rows` beside their point symbols' `sides` ([`symbol_sides`]), measured at `size` times the
     /// default.
     pub(super) fn of(rows: &[LegendRow], sides: &[f32], size: f32, look: impl Into<Look>) -> Self {
-        let Look { patch, face } = look.into();
-        let mut heights: Vec<f32> = rows.iter().zip(sides).map(|(row, &side)| row.height_beside(side, size, patch)).collect();
+        let look: Look = look.into();
+        let patch = look.patch;
+        let mut heights: Vec<f32> = rows.iter().zip(sides).map(|(row, &side)| row.height_beside(side, size, look)).collect();
         // In one row, every entry is as tall as the tallest, so their labels share one line; a
         // block of nested sizes keeps its own height.
         if matches!(rows.first(), Some(LegendRow::OneRow)) {
@@ -415,7 +434,7 @@ impl RowSizes {
             .iter()
             .map(|row| match row {
                 LegendRow::Picture(p) => (LEGEND_INDENT + picture_size(p).0) * size,
-                _ => row.text_width(size, face),
+                _ => row.text_width(size, look),
             })
             .collect();
         RowSizes { size, patch, heights, texts }
@@ -1383,16 +1402,20 @@ pub(super) fn legend_missing(
     let mut y = r.y();
     if !title.is_empty() {
         // Wrapped to the box (#3129), as a colorbar's is: the rows start under its last line.
-        let lines = legend_title_lines_in(title, f64::from(r.width()) / (f64::from(ppp) * PT_PER_MM), opts.text_size, opts.face);
-        let drawn = legend_title_drawn(lines.len(), r.height(), opts.size, ppp);
-        let line = LEGEND_ROW * opts.size * ppp;
-        let pitch = title_pitch(opts.size, ppp);
-        let bold = text::Face { bold: true, ..opts.face };
+        let face = level_face(opts.styles.title, opts.face, true);
+        let factor = opts.styles.title.factor();
+        let lines = legend_title_lines_in(title, f64::from(r.width()) / (f64::from(ppp) * PT_PER_MM), opts.text_size, (face, factor));
+        // The size its rows are laid at, larger with a larger title.
+        let size = opts.size * opts.styles.title.row_factor();
+        let drawn = legend_title_drawn(lines.len(), r.height(), size, ppp);
+        let line = LEGEND_ROW * size * ppp;
+        let pitch = title_pitch(size, ppp);
+        let ink = opts.styles.title.color.unwrap_or(ink);
         for (i, text) in lines.iter().take(drawn).enumerate() {
             let at = (r.x(), y + line / 2.0 + pitch * i as f32);
-            legend_line(pm, text, at, LEGEND_TITLE_PT * opts.size * 1.33 * ppp, ink, bold);
+            legend_line(pm, text, at, LEGEND_TITLE_PT * opts.size * factor * 1.33 * ppp, ink, face);
         }
-        y += title_block(drawn, opts.size, ppp);
+        y += title_block(drawn, size, ppp);
     }
     if !subtitle.is_empty() {
         // At the legend's own size, as the title is: a fit shrinks the rows alone.
@@ -1472,6 +1495,9 @@ pub(super) fn legend_column(
     let size = opts.size;
     let line = LEGEND_ROW * size * ppp;
     let sw = swatch_column(m.sides.iter().copied(), (opts.patch, size)) * ppp;
+    let (layer, label) = (opts.styles.layer, opts.styles.label);
+    let name_px = LEGEND_NAME_PT * size * layer.factor() * 1.33 * ppp;
+    let (layer_ink, label_ink) = (layer.color.unwrap_or(dark), label.color.unwrap_or(dark));
     // A line's or polygon's swatch, across the column of swatches.
     let across = opts.patch.across(size, ppp);
     let mut rows = m.rows.iter().zip(m.heights).zip(m.sides).peekable();
@@ -1496,7 +1522,7 @@ pub(super) fn legend_column(
         // A WMS or WMTS layer's name only with room for some of its picture under it.
         if let (LegendRow::Head(_), Some(((LegendRow::Picture(p), _), _))) = (&row, rows.peek())
             && let rustgis_tiles::cache::Payload::Image(pic) = &**p
-            && y + line + picture_scale(r, pic, ppp * size) > r.bottom() + line * 1e-3
+            && y + height + picture_scale(r, pic, ppp * size) > r.bottom() + line * 1e-3
         {
             break;
         }
@@ -1508,7 +1534,7 @@ pub(super) fn legend_column(
         }
         // An entry given more than it takes, as in one row, is drawn at its own height in the
         // middle of it.
-        let own = (row.height_beside(side, size, opts.patch) * ppp).min(height);
+        let own = (row.height_beside(side, size, opts.look()) * ppp).min(height);
         let top = y + (height - own) / 2.0;
         match row {
             LegendRow::Plain(l, name) => {
@@ -1517,12 +1543,12 @@ pub(super) fn legend_column(
                 // Its room: left of the column, and the gap before its name.
                 let room = (lead, LEGEND_INDENT * size * ppp);
                 swatch(pm, (r.x(), top, sw, own), l, sym, map.layer_opacity(l), opts.scale, (ppp, across, room));
-                let (x, pt) = (r.x() + sw + LEGEND_INDENT * size * ppp, LEGEND_NAME_PT * size * 1.33 * ppp);
-                legend_line(pm, name, (x, top + own / 2.0), pt, dark, opts.face);
+                let x = r.x() + sw + LEGEND_INDENT * size * ppp;
+                legend_line(pm, name, (x, top + own / 2.0), name_px, layer_ink, level_face(layer, opts.face, false));
             }
             LegendRow::Head(name) => {
-                let bold = text::Face { bold: true, ..opts.face };
-                legend_line(pm, name, (r.x(), y + line / 2.0), LEGEND_NAME_PT * size * 1.33 * ppp, dark, bold);
+                let face = level_face(layer, opts.face, true);
+                legend_line(pm, name, (r.x(), top + own / 2.0), name_px, layer_ink, face);
             }
             LegendRow::Class(l, en) => {
                 swatch(
@@ -1536,7 +1562,8 @@ pub(super) fn legend_column(
                     (ppp, across, (lead + LEGEND_INDENT * size * ppp, (LEGEND_LABEL_INDENT - LEGEND_INDENT) * size * ppp)),
                 );
                 let at = (r.x() + sw + LEGEND_LABEL_INDENT * size * ppp, top + own / 2.0);
-                legend_line(pm, &en.label, at, LEGEND_LABEL_PT * size * 1.33 * ppp, dark, opts.face);
+                let pt = LEGEND_LABEL_PT * size * label.factor() * 1.33 * ppp;
+                legend_line(pm, &en.label, at, pt, label_ink, level_face(label, opts.face, false));
             }
             LegendRow::Sizes(l, block) => nested::draw(
                 pm,
@@ -1544,7 +1571,7 @@ pub(super) fn legend_column(
                 (l, block.as_slice()),
                 (map.layer_opacity(l), opts.scale),
                 (size, ppp),
-                (r.x() + sw + LEGEND_LABEL_INDENT * size * ppp, dark, opts.face),
+                (r.x() + sw + LEGEND_LABEL_INDENT * size * ppp, dark, label_ink, level_face(label, opts.face, false), label),
             ),
             LegendRow::Picture(_) | LegendRow::Break | LegendRow::OneRow | LegendRow::Under => {}
         }
@@ -1653,6 +1680,7 @@ pub fn legend_sizes_in_columns_mm<const N: usize>(
         sizes: Default::default(),
         patch: (rustgis_map::layout::LEGEND_PATCH_WIDTH_PT, rustgis_map::layout::LEGEND_PATCH_HEIGHT_PT),
         font: Default::default(),
+        styles: Default::default(),
     };
     sizes_asked_mm(map, scale, &asked)
 }
@@ -1681,11 +1709,13 @@ pub struct LegendAsked<'a> {
     pub patch: (f64, f64),
     /// The family of its texts, and the installed one it names (#3639).
     pub font: (rustgis_map::layout::FontFamily, Option<&'a str>),
+    /// The weight and colour of each level of its texts (#3676).
+    pub styles: LegendStyles,
 }
 
 impl LegendAsked<'_> {
     fn look(&self) -> Look {
-        Look { patch: Patch::new(self.patch.0, self.patch.1), face: legend_face(self.font.0, self.font.1) }
+        Look { patch: Patch::new(self.patch.0, self.patch.1), face: legend_face(self.font.0, self.font.1), styles: self.styles }
     }
 }
 
@@ -1718,6 +1748,7 @@ fn asked_rows<T>(map: &mut Map, scale: f64, asked: &LegendAsked, with: impl FnOn
         sizes,
         patch,
         font,
+        styles,
     } = *asked;
     let env = Env::default();
     let drawn = if all_classes { None } else { Some(complete_shown_legends(map, scale, show_no_data, exclude, &mut None, &env)?) };
@@ -1742,6 +1773,7 @@ fn asked_rows<T>(map: &mut Map, scale: f64, asked: &LegendAsked, with: impl FnOn
         sizes,
         patch: Patch::new(patch.0, patch.1),
         face: legend_face(font.0, font.1),
+        styles,
     };
     Some(with(&legend_rows(map, drawn.as_deref(), &opts)))
 }
@@ -1830,17 +1862,16 @@ pub(super) fn title_block(lines: usize, size: f32, ppp: f32) -> f32 {
 /// resolution whatever it is drawn at, in a legend whose text is `text_size` points. A title with
 /// no text is one empty line, which takes the room it always took; none for no title.
 pub fn legend_title_lines(title: &str, width_mm: f64, text_size: f64) -> Vec<String> {
-    legend_title_lines_in(title, width_mm, text_size, text::Face::default())
+    legend_title_lines_in(title, width_mm, text_size, (text::Face { bold: true, ..Default::default() }, 1.0))
 }
 
-/// [`legend_title_lines`] of a legend whose texts are in `face` (its title is that face's bold,
-/// as it is drawn), so a wider family wraps where the sans doesn't.
-pub(super) fn legend_title_lines_in(title: &str, width_mm: f64, text_size: f64, face: text::Face) -> Vec<String> {
+/// [`legend_title_lines`] of a legend whose title is drawn in `face` ([`level_face`] of its
+/// title), so a wider family wraps where the sans doesn't, and `factor` times its usual size.
+pub(super) fn legend_title_lines_in(title: &str, width_mm: f64, text_size: f64, (face, factor): (text::Face, f32)) -> Vec<String> {
     if title.is_empty() {
         return Vec::new();
     }
-    let bold = text::Face { bold: true, ..face };
-    let lines = title_lines(title, width_mm, f64::from(LEGEND_TITLE_PT * legend_size(text_size)), bold);
+    let lines = title_lines(title, width_mm, f64::from(LEGEND_TITLE_PT * legend_size(text_size) * factor), face);
     if lines.is_empty() { vec![String::new()] } else { lines }
 }
 
@@ -1863,23 +1894,26 @@ pub(super) fn legend_title_drawn(lines: usize, height: f32, size: f32, ppp: f32)
 /// whose text is `text_size` points: [`legend_title_mm`] for one line, a line's pitch more for each
 /// line it wraps to that the box has the height to draw (#3129). 0 for no title.
 pub fn legend_title_block_mm(title: &str, (w, h): (f64, f64), text_size: f64) -> f64 {
-    legend_title_block_in_mm(title, (w, h), text_size, (Default::default(), None))
+    legend_title_block_in_mm(title, (w, h), text_size, ((Default::default(), None), Default::default()))
 }
 
-/// [`legend_title_block_mm`] of a legend in `font` (a family, and the installed one it names).
+/// [`legend_title_block_mm`] of a legend in `font` (a family, and the installed one it names),
+/// its title styled as `level` (#3676).
 pub fn legend_title_block_in_mm(
     title: &str,
     (w, h): (f64, f64),
     text_size: f64,
-    font: (rustgis_map::layout::FontFamily, Option<&str>),
+    (font, level): ((rustgis_map::layout::FontFamily, Option<&str>), LegendLevel),
 ) -> f64 {
-    let lines = legend_title_lines_in(title, w, text_size, legend_face(font.0, font.1)).len();
+    let face = level_face(level, legend_face(font.0, font.1), true);
+    let lines = legend_title_lines_in(title, w, text_size, (face, level.factor())).len();
     if lines == 0 {
         return 0.0;
     }
-    let size = legend_size(text_size);
+    let size = legend_size(text_size) * level.row_factor();
     let drawn = legend_title_drawn(lines, (h * PT_PER_MM) as f32, size, 1.0);
-    legend_title_mm(text_size) + drawn.saturating_sub(1) as f64 * line_pitch_mm(f64::from(LEGEND_TITLE_PT * size))
+    legend_title_mm(text_size) * f64::from(level.row_factor())
+        + drawn.saturating_sub(1) as f64 * line_pitch_mm(f64::from(LEGEND_TITLE_PT * size))
 }
 
 /// The height in mm [`legend`] gives what is above its rows, in a legend whose text is

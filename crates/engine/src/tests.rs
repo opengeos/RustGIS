@@ -64,6 +64,9 @@ mod plugin_summaries;
 #[path = "tests/label_obstacles.rs"]
 mod label_obstacles;
 
+#[path = "tests/scan_gps.rs"]
+mod scan_gps;
+
 #[path = "tests/permission_policy.rs"]
 mod permission_policy;
 
@@ -195,6 +198,10 @@ mod layout_import_reads;
 
 #[path = "tests/layout_legend_font.rs"]
 mod layout_legend_font;
+
+#[path = "tests/layout_legend_levels.rs"]
+mod layout_legend_levels;
+
 #[path = "tests/layout_legend_patch.rs"]
 mod layout_legend_patch;
 
@@ -257,6 +264,10 @@ mod layout_scale_halo;
 /// A north arrow's halo (#3645).
 #[path = "tests/layout_north_halo.rs"]
 mod layout_north_halo;
+
+/// A text's halo (#3690).
+#[path = "tests/layout_text_halo.rs"]
+mod layout_text_halo;
 
 /// A mosaic publication sheet (#3513).
 #[path = "tests/layout_mosaic.rs"]
@@ -14473,6 +14484,7 @@ fn a_legend_titled_past_its_box_says_the_rows_the_wrapped_title_takes() {
         patch: (16.0, 9.0),
         sizes: Default::default(),
         font: Default::default(),
+        styles: Default::default(),
     };
     let rows = legend_sizes(&mut s, frame, &asked)[0];
     let title = crate::render::layout::legend_title_mm(9.0);
@@ -14544,6 +14556,7 @@ fn a_manual_legend_that_overflows_still_warns_and_a_fitted_one_does_not() {
         sizes: Default::default(),
         patch: (16.0, 9.0),
         font: Default::default(),
+        styles: Default::default(),
     };
     // A box as wide as its rows at 9 points, and half-way between their heights at 9 and at 4.
     let (big, small) = (legend_sizes(&mut s, frame, &at(9.0))[0], legend_sizes(&mut s, frame, &at(4.0))[0]);
@@ -14602,6 +14615,7 @@ fn a_fit_that_cannot_make_a_legend_fit_says_so() {
         sizes: Default::default(),
         patch: (16.0, 9.0),
         font: Default::default(),
+        styles: Default::default(),
     };
     let (big, small) = (legend_sizes(&mut s, frame, &at(9.0)), legend_sizes(&mut s, frame, &at(4.0)));
     // A box less than half as tall as its rows in six columns at 4 points: no fit makes them fit.
@@ -14687,6 +14701,7 @@ fn a_report_says_the_fitted_legends_on_its_layouts_that_no_longer_fit() {
         sizes: Default::default(),
         patch: (16.0, 9.0),
         font: Default::default(),
+        styles: Default::default(),
     };
     let point = r#"{"type":"FeatureCollection","features":[{"type":"Feature","properties":{},"geometry":{"type":"Point","coordinates":[2.35,48.85]}}]}"#;
     let added = json!({"fileName": "extra.geojson", "text": point, "name": "Extra"});
@@ -14758,6 +14773,7 @@ fn a_fitted_legend_that_no_longer_fits_says_so_at_export() {
         sizes: Default::default(),
         patch: (16.0, 9.0),
         font: Default::default(),
+        styles: Default::default(),
     };
     let point = r#"{"type":"FeatureCollection","features":[{"type":"Feature","properties":{},"geometry":{"type":"Point","coordinates":[2.35,48.85]}}]}"#;
     let added = json!({"fileName": "extra.geojson", "text": point, "name": "Extra"});
@@ -15267,6 +15283,35 @@ fn a_publication_scale_box_follows_its_scale_text_into_its_case() {
     assert!((boxed(&s) - typed).abs() < 0.01, "as typed again: {} vs {typed}", boxed(&s));
 }
 
+/// A refusal names the keys the kind does take (#3393): a north arrow draws `fill` and
+/// `outline`, a scale bar `color` and `fill`. Added and edited, the layouts unchanged after it.
+#[test]
+fn layout_refusals_name_the_keys_that_work() {
+    let mut s = world();
+    s.run("layout.new", &json!({"page": "a4", "orientation": "landscape", "template": "map"})).unwrap();
+    let layouts = |s: &Session| serde_json::to_string(&s.project.layouts).unwrap();
+    let find = |s: &Session, code: &str| s.project.layouts[0].elements.iter().find(|e| e.kind.code() == code).unwrap().id;
+    let arrow_said = "a north arrow takes fill and outline, not color";
+    let bar_said = "a scale bar takes color and fill, not outline";
+    for (kind, key, said) in [("northArrow", "color", arrow_said), ("scaleBar", "outline", bar_said)] {
+        let before = layouts(&s);
+        let e = s.run("layout.addElement", &json!({"kind": kind, key: "#B91C1C"})).unwrap_err();
+        assert_eq!(e, said);
+        assert_eq!(layouts(&s), before);
+        // null is not given.
+        let mut p = json!({"kind": kind});
+        p[key] = Value::Null;
+        s.run("layout.addElement", &p).unwrap();
+    }
+    let (arrow, bar) = (find(&s, "northArrow"), find(&s, "scaleBar"));
+    for (el, key, said) in [(arrow, "color", arrow_said), (bar, "outline", bar_said)] {
+        let before = layouts(&s);
+        let e = s.run("layout.update", &json!({"element": el, key: "#B91C1C", "name": "Renamed"})).unwrap_err();
+        assert_eq!(e, said);
+        assert_eq!(layouts(&s), before);
+    }
+}
+
 /// A layout element refuses a colour, fill or outline its kind doesn't draw, before anything
 /// changes: added and edited through commands, with the layouts unchanged after a refusal.
 #[test]
@@ -15281,14 +15326,14 @@ fn layout_colours_are_refused_for_elements_without_them() {
     let red = "#B91C1C";
     // Added: a kind without the colour is refused, nothing added; with it, it is applied.
     let refused = [
-        ("northArrow", "color", "only text, lines"),
+        ("northArrow", "color", "takes fill and outline, not color"),
         ("legend", "fill", "take a fill"),
         ("table", "fill", "take a fill"),
         ("text", "fill", "take a fill"),
         ("line", "fill", "take a fill"),
         ("grid", "fill", "take a fill"),
         ("legend", "outline", "take an outline"),
-        ("scaleBar", "outline", "take an outline"),
+        ("scaleBar", "outline", "takes color and fill, not outline"),
         ("text", "outline", "take an outline"),
         ("line", "outline", "take an outline"),
         ("extentIndicator", "outline", "take an outline"),
@@ -15362,7 +15407,7 @@ fn layout_colours_are_refused_for_elements_without_them() {
     }
     let arrow = find(&s, "northArrow");
     let e = s.run("layout.update", &json!({"element": arrow, "color": red})).unwrap_err();
-    assert!(e.contains("take a color"), "{e}");
+    assert!(e.contains("takes fill and outline, not color"), "{e}");
     let scale = u64::from(scale);
     for (el, key) in [
         (u64::from(arrow), "fill"),
@@ -30440,6 +30485,29 @@ fn an_address_that_can_be_paged_offers_reading_every_page() {
     let mut s = Session::new(Project::default());
     s.run_leaving_downloads("layer.addUrl", &json!({"url": "https://x.org/collections/a/items", "allPages": true})).unwrap();
     assert_eq!(s.take_url_requests()[0].params()["service"], json!(true));
+}
+
+/// Add Data From URL offers opening a JPEG's address as a scan under Advanced, by the
+/// address's file name (#3682): other pictures without coordinates open as scans anyway.
+#[test]
+fn a_jpeg_address_offers_opening_it_as_a_scan() {
+    use crate::cmd::layer::url_options;
+    let offered = |url: &str| url_options(url).into_iter().map(|o| (o.key, o.value)).collect::<Vec<_>>();
+    for url in ["https://x.org/a.jpg", " https://x.org/maps/A.JPEG ", "https://x.org/a.jpg?width=1920#top"] {
+        assert_eq!(offered(url), [("as", json!("scan"))], "{url}");
+    }
+    for url in [
+        "https://x.org/a.png",
+        "https://x.org/a.tif",
+        "https://x.org/a.geojson",
+        "https://x.org/photo",
+        "https://x.org/{date:YYYY}.jpg",
+        "https://a.jpg",
+        "",
+    ] {
+        assert_eq!(offered(url), [], "{url}");
+    }
+    assert_eq!(offered("https://x.org/collections/a/items"), [("allPages", json!(true))]);
 }
 
 /// A where clause is encoded as one query value, combined with the area and kept by every
@@ -63722,6 +63790,7 @@ fn the_footer_lines_up_with_a_legend_at_the_right() {
         valign: Default::default(),
         line_spacing: rustgis_map::layout::LINE_SPACING,
         case: Default::default(),
+        halo: Default::default(),
     };
     let card = || ElementKind::Rectangle {
         fill: rustgis_map::Rgba::new(0, 0, 0, 0),
@@ -66690,6 +66759,46 @@ fn a_city_models_volumes_come_in_extruded() {
     assert!(s.map().layers.iter().all(|l| l.extrusion.is_none()), "only a reader that knows the type extrudes");
 }
 
+/// A GPX time or a workbook date-time cell with digits past the microsecond is said to be
+/// rounded once when the file is read, and an export of the layer doesn't say it again (#1894).
+#[test]
+fn a_rounded_time_is_said_once() {
+    use base64::Engine;
+    let gpx = r#"<gpx><wpt lat="1" lon="1"><time>2019-07-04T12:30:15.1234567Z</time></wpt></gpx>"#;
+    let book = rustgis_data::sheets::xlsx(&[(
+        "Times",
+        &[&["moment", "longitude", "latitude"], &[r#"<c t="d"><v>2019-07-04T12:30:15.1234567Z</v></c>"#, "10", "20"]],
+    )]);
+    // Removed when the test ends, passing or not (the engine's tests have no tempfile).
+    struct Dir(std::path::PathBuf);
+    impl Drop for Dir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos());
+    let dir = Dir(std::env::temp_dir().join(format!("rustgis-rounded-{}-{nanos}", std::process::id())));
+    std::fs::create_dir_all(&dir.0).unwrap();
+    for (what, command, params) in [
+        ("gpx", "layer.addDataText", json!({"fileName": "trip.gpx", "text": gpx})),
+        (
+            "xlsx",
+            "layer.addDataBytes",
+            json!({"fileName": "times.xlsx", "data": base64::engine::general_purpose::STANDARD.encode(&book), "x": "longitude", "y": "latitude"}),
+        ),
+    ] {
+        let mut s = Session::new(Project::default());
+        let rounded = |s: &Session, mark| s.notices_since(mark).iter().filter(|n| n.text.contains("rounded to the microsecond")).count();
+        let mark = s.notice_mark();
+        s.run(command, &params).unwrap();
+        assert_eq!(rounded(&s, mark), 1, "{what}: {:?}", s.notices_since(mark));
+        let id = s.map().layers.first().unwrap().id;
+        let mark = s.notice_mark();
+        s.run("share.exportLayer", &json!({"layer": id, "path": dir.0.join(format!("{what}.csv"))})).unwrap();
+        assert_eq!(rounded(&s, mark), 0, "{what}: {:?}", s.notices_since(mark));
+    }
+}
+
 /// Files read as they are added, on the UI thread in the desktop app (a GeoJSON document that
 /// isn't a FeatureCollection, a KML), stay within 256 MiB whatever the memory (#2408), saying so.
 /// The KML is a sparse file. The GeoJSON is padded with 256 MiB of spaces, which it may end in: a
@@ -68451,4 +68560,124 @@ fn dbf_encoding_rejects_values_of_the_wrong_type() {
         let error = s.run("layer.addDataBytes", &json!({"fileName": "places.dbf", "data": "", "encoding": encoding})).unwrap_err();
         assert!(error.contains("\"encoding\" must be a string or number"), "{encoding}: {error}");
     }
+}
+
+/// A QGIS style (`.qml`) of a file's base name beside it is applied when the file is added, as
+/// QGIS applies it (#882 piece 15): by the command and by the desktop app's read ahead, with a
+/// notice, its notes naming the layer, and one Undo for the layer and its style;
+/// `"qgisStyle": false` leaves it unapplied, and a style that doesn't read is said.
+#[test]
+fn a_qgis_style_beside_a_file_is_applied_when_it_is_added() {
+    let dir = std::env::temp_dir().join(format!("rustgis-style-beside-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let points = r#"{"type":"FeatureCollection","features":[{"type":"Feature","properties":{"n":1},"geometry":{"type":"Point","coordinates":[8.5,47.4]}}]}"#;
+    let file = dir.join("sites.geojson");
+    std::fs::write(&file, points).unwrap();
+    // Opacity 0.4 (transparency 60), and a blending mode RustGIS draws as Normal, which is noted.
+    std::fs::write(dir.join("sites.qml"), r#"<qgis version="3.40.0"><layerOpacity>0.4</layerOpacity><blendMode>99</blendMode></qgis>"#)
+        .unwrap();
+    let path = file.display().to_string();
+    let added = |s: &Session| s.map().layers.iter().find(|l| l.name == "sites").map(|l| l.transparency);
+
+    let mut s = Session::new(crate::Project::default());
+    let mark = s.notice_mark();
+    let r = s.run("layer.addData", &json!({"path": path})).unwrap();
+    assert_eq!(added(&s), Some(60.0));
+    assert!(r["qgisStyle"]["file"].as_str().is_some_and(|f| f.ends_with("sites.qml")), "{r}");
+    let notes = r["qgisStyle"]["notes"].as_array().unwrap();
+    assert!(notes.iter().any(|n| n["layer"] == "sites" && n["text"].as_str().is_some_and(|t| t.contains("blending"))), "{notes:?}");
+    let said: Vec<_> = s.notices_since(mark).iter().map(|n| n.text.clone()).collect();
+    assert!(said.iter().any(|t| t.contains("Applied the QGIS style beside the file") && t.contains("sites")), "{said:?}");
+    s.run("edit.undo", &Value::Null).unwrap();
+    assert_eq!(added(&s), None, "one Undo removes the layer and its style");
+
+    // Read ahead, as the desktop app adds it.
+    let mut s = Session::new(crate::Project::default());
+    let ahead = crate::cmd::reads::read_ahead(&mut s, "layer.addData", &json!({"path": path})).unwrap();
+    assert!(ahead.reads());
+    let read = ahead.run(&rustgis_analysis::control::Control::new()).unwrap();
+    let r = crate::cmd::reads::read_land(&mut s, read).unwrap();
+    assert_eq!(added(&s), Some(60.0));
+    assert!(r["qgisStyle"]["file"].is_string(), "{r}");
+    // The read ahead looks for the style whether or not one is there yet: one written after it
+    // looked isn't read on the window thread when the layer lands.
+    let plain = dir.join("plain.geojson");
+    std::fs::write(&plain, points).unwrap();
+    let mut s = Session::new(crate::Project::default());
+    let ahead = crate::cmd::reads::read_ahead(&mut s, "layer.addData", &json!({"path": plain.display().to_string()})).unwrap();
+    let read = ahead.run(&rustgis_analysis::control::Control::new()).unwrap();
+    std::fs::write(dir.join("plain.qml"), r#"<qgis version="3.40.0"><layerOpacity>0.4</layerOpacity></qgis>"#).unwrap();
+    let r = crate::cmd::reads::read_land(&mut s, read).unwrap();
+    assert!(r.get("qgisStyle").is_none(), "{r}");
+    assert_eq!(s.map().layers.iter().find(|l| l.name == "plain").map(|l| l.transparency), Some(0.0));
+
+    // Left unapplied when asked.
+    let mut s = Session::new(crate::Project::default());
+    let r = s.run("layer.addData", &json!({"path": path, "qgisStyle": false})).unwrap();
+    assert_eq!(added(&s), Some(0.0));
+    assert!(r.get("qgisStyle").is_none(), "{r}");
+
+    // One that doesn't read: the layer is added as it is, and that is said.
+    std::fs::write(dir.join("sites.qml"), "<not-qgis/>").unwrap();
+    let mut s = Session::new(crate::Project::default());
+    let mark = s.notice_mark();
+    let r = s.run("layer.addData", &json!({"path": path})).unwrap();
+    assert_eq!(added(&s), Some(0.0));
+    assert!(r["qgisStyle"]["error"].as_str().is_some_and(|e| e.contains("<qgis>")), "{r}");
+    assert!(s.notices_since(mark).iter().any(|n| n.text.contains("wasn't applied")));
+
+    // A RustGIS project keeps the style its layer has there: reopened, linked or copied, the
+    // layer isn't styled again from the file beside it, which has changed since.
+    for stream in [false, true] {
+        std::fs::write(dir.join("sites.qml"), r#"<qgis version="3.40.0"><layerOpacity>0.4</layerOpacity></qgis>"#).unwrap();
+        let mut s = Session::new(crate::Project::default());
+        s.run("layer.addData", &json!({"path": path, "stream": stream})).unwrap();
+        assert_eq!(added(&s), Some(60.0), "stream {stream}");
+        let project = dir.join(format!("sites-{stream}.rgis"));
+        s.run("project.save", &json!({"path": project.display().to_string()})).unwrap();
+        std::fs::write(dir.join("sites.qml"), r#"<qgis version="3.40.0"><layerOpacity>1</layerOpacity></qgis>"#).unwrap();
+        let mut s = Session::new(crate::Project::default());
+        s.run("project.open", &json!({"path": project.display().to_string()})).unwrap();
+        assert_eq!(added(&s), Some(60.0), "stream {stream}: the project's style, not the file's");
+    }
+
+    // An archive of files takes no style beside it, nor does a folder.
+    let zip = dir.join("sites.zip");
+    std::fs::write(&zip, b"PK").unwrap();
+    assert!(crate::cmd::qgis::style_beside(&zip.display().to_string()).is_none());
+    assert!(crate::cmd::qgis::style_beside(&dir.display().to_string()).is_none());
+    assert!(crate::cmd::qgis::style_beside(&path).is_some());
+
+    // No style beside it: nothing said about one.
+    std::fs::remove_file(dir.join("sites.qml")).unwrap();
+    let mut s = Session::new(crate::Project::default());
+    let r = s.run("layer.addData", &json!({"path": path})).unwrap();
+    assert!(r.get("qgisStyle").is_none(), "{r}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A raster style beside a raster that it doesn't fit (a band the raster hasn't) leaves the raster
+/// as it was: noted, and the notice doesn't name it as styled.
+#[test]
+fn a_qgis_style_beside_a_raster_it_doesnt_fit_is_noted_not_applied() {
+    let dir = std::env::temp_dir().join(format!("rustgis-style-beside-misfit-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let file = dir.join("grid.asc");
+    std::fs::write(&file, "ncols 2\nnrows 2\nxllcorner 0\nyllcorner 0\ncellsize 1\nNODATA_value -9999\n1 2\n3 4\n").unwrap();
+    std::fs::write(
+        dir.join("grid.qml"),
+        r#"<qgis version="4.2.3" layerType="Raster"><pipe><rasterrenderer type="singlebandgray" grayBand="5"/></pipe><layerOpacity>0.2</layerOpacity></qgis>"#,
+    )
+    .unwrap();
+    let mut s = Session::new(crate::Project::default());
+    let mark = s.notice_mark();
+    let r = s.run("layer.addData", &json!({"path": file.display().to_string()})).unwrap();
+    let l = s.map().layers.iter().find(|l| l.raster.is_some()).unwrap();
+    assert_eq!(l.transparency, 0.0, "the raster is left as it was, its opacity too");
+    assert!(serde_json::to_string(&r["qgisStyle"]["notes"]).unwrap().contains("band 5 of a raster with 1"), "{r}");
+    let said: Vec<_> = s.notices_since(mark).iter().map(|n| n.text.clone()).collect();
+    assert!(!said.iter().any(|t| t.contains("Applied the QGIS style beside the file")), "{said:?}");
+    let _ = std::fs::remove_dir_all(&dir);
 }

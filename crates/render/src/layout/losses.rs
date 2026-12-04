@@ -148,6 +148,8 @@ pub(super) fn losses(layout: &Layout, maps: &[Map], dpi: f64, info: &PageInfo, o
             }
             // A colorbar's labels left out for want of height, said with its title (#2638).
             let mut labels_cut = false;
+            // How tall a legend's first title row is, in pixels.
+            let mut title_row = 0.0;
             // `fits`: how many of its lines the element draws, when it decides that itself.
             let (s, size, face, align, spacing, rotation, title, broken, fits, block) = match &e.kind {
                 ElementKind::Text {
@@ -186,28 +188,25 @@ pub(super) fn losses(layout: &Layout, maps: &[Map], dpi: f64, info: &PageInfo, o
                 }
                 // Its title at the size it is drawn at, its legend's text size (#2581), in the
                 // lines it is wrapped to and draws in its box's height (#3129).
-                ElementKind::Legend { title, frame, text_size, color, font, font_name, .. } => {
-                    // A legend drawn without ink draws no title, as a text without ink.
-                    if color.is_some_and(|c| c.a() == 0) {
+                ElementKind::Legend { title, subtitle, frame, text_size, color, font, font_name, styles, .. } => {
+                    // A title without ink loses no line, as a text without ink. The legend is then
+                    // looked at only for a subtitle that has ink, which is the legend's own.
+                    let clear = |c: Option<Rgba>| c.is_some_and(|c| c.a() == 0);
+                    let titled = !clear(styles.title.color.or(*color));
+                    if !titled && (subtitle.is_empty() || clear(*color)) {
                         return None;
                     }
                     let ElementKind::MapFrame { map, .. } = &layout.element(*frame)?.kind else { return None };
                     map_index(maps, map)?;
-                    let size = LEGEND_TITLE_PT * legend_size(*text_size);
-                    let lines = legend_title_lines_in(title, e.w, *text_size, legend_face(*font, font_name.as_deref()));
-                    let fits = legend_title_drawn(lines.len(), r.height(), legend_size(*text_size), ppp);
-                    (
-                        lines.join("\n"),
-                        size,
-                        text::Face { bold: true, ..legend_face(*font, font_name.as_deref()) },
-                        TextAlign::Left,
-                        0.0,
-                        0.0,
-                        true,
-                        true,
-                        Some(fits),
-                        (TextVAlign::Top, USUAL_LINE_SPACING),
-                    )
+                    let (factor, rows) = (styles.title.factor(), styles.title.row_factor());
+                    let size = LEGEND_TITLE_PT * legend_size(*text_size) * factor;
+                    let face = level_face(styles.title, legend_face(*font, font_name.as_deref()), true);
+                    let lines = if titled { legend_title_lines_in(title, e.w, *text_size, (face, factor)) } else { Vec::new() };
+                    let fits = legend_title_drawn(lines.len(), r.height(), legend_size(*text_size) * rows, ppp);
+                    title_row = LEGEND_ROW * legend_size(*text_size) * rows * ppp;
+                    // A title smaller than usual keeps its lines as far apart.
+                    let block = (TextVAlign::Top, USUAL_LINE_SPACING * (rows / factor));
+                    (lines.join("\n"), size, face, TextAlign::Left, 0.0, 0.0, true, true, Some(fits), block)
                 }
                 // A colorbar's title in the lines it is drawn in (#2493), when it draws one: its
                 // frame's map has a raster with a colour scale (else it draws a placeholder).
@@ -257,7 +256,7 @@ pub(super) fn losses(layout: &Layout, maps: &[Map], dpi: f64, info: &PageInfo, o
             // A legend's title sits in the middle of its first row, which grows with its size.
             // A text's first line, where its block alignment puts it ([`block_shift`]).
             let mut cy = if title {
-                r.y() + LEGEND_ROW * (size / LEGEND_TITLE_PT) * ppp / 2.0
+                r.y() + title_row / 2.0
             } else {
                 let shift = text_shift(block.0, f64::from(r.height()), f64::from(px), &s, f64::from(block.1)) as f32;
                 r.y() + shift + px * 0.6
@@ -302,8 +301,9 @@ pub(super) fn losses(layout: &Layout, maps: &[Map], dpi: f64, info: &PageInfo, o
                 cy += px * 1.25 * block.1;
             }
             // A legend's subtitle, one line under its title, can run off the page too (#3324).
-            if let ElementKind::Legend { title, subtitle, text_size, font, font_name, .. } = &e.kind
+            if let ElementKind::Legend { title, subtitle, text_size, color, font, font_name, styles, .. } = &e.kind
                 && !subtitle.is_empty()
+                && color.is_none_or(|c| c.a() != 0)
             {
                 let size = legend_size(*text_size);
                 let row = LEGEND_ROW * size * ppp;
@@ -311,7 +311,9 @@ pub(super) fn losses(layout: &Layout, maps: &[Map], dpi: f64, info: &PageInfo, o
                 let head = if title.is_empty() {
                     0.0
                 } else {
-                    let lines = legend_title_lines_in(title, e.w, *text_size, legend_face(*font, font_name.as_deref()));
+                    let face = level_face(styles.title, legend_face(*font, font_name.as_deref()), true);
+                    let lines = legend_title_lines_in(title, e.w, *text_size, (face, styles.title.factor()));
+                    let size = size * styles.title.row_factor();
                     title_block(legend_title_drawn(lines.len(), r.height(), size, ppp), size, ppp)
                 };
                 let cy = r.y() + head + row / 2.0;
