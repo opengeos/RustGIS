@@ -483,6 +483,10 @@ pub struct Project {
     /// `read_notices` and never saved.
     #[serde(skip)]
     pub(crate) styles_unread: usize,
+    /// The layouts a read couldn't take halos in as given, each with how many of its elements
+    /// ([`halos_unread_notice`]), consumed likewise.
+    #[serde(skip)]
+    pub(crate) halos_unread: Vec<(String, usize)>,
     /// The format read from disk; serialization always declares the current writer's format.
     #[serde(default = "format", serialize_with = "write_format")]
     pub format: u32,
@@ -1387,6 +1391,7 @@ impl Project {
             first_layer: FirstLayerSeen::default(),
             read_notices: Vec::new(),
             styles_unread: 0,
+            halos_unread: Vec::new(),
             format: FORMAT,
             name: name.into(),
             origin_id: String::new(),
@@ -1657,6 +1662,9 @@ impl Project {
         for l in &mut self.layouts {
             let r = l.clamp();
             self.styles_unread = self.styles_unread.saturating_add(r.styles_unread);
+            if r.halos_unread > 0 {
+                self.halos_unread.push((l.name.clone(), r.halos_unread));
+            }
             if !r.is_empty() {
                 repairs.push((l.name.clone(), r));
             }
@@ -2934,7 +2942,7 @@ pub(crate) fn halos_unread_notice(layouts: &[(String, usize)]) -> Option<NoticeT
 
 /// One notice per kind of change [`Project::repair`] made to the layouts of a project read from
 /// its file, each with the loss code that names it: layouts beyond the limit, elements brought
-/// into range or removed, page settings, halos that couldn't be read.
+/// into range or removed, page settings.
 pub(crate) fn layout_notices(
     name: &str,
     when: &'static str,
@@ -2994,9 +3002,6 @@ pub(crate) fn layout_notices(
     say(LossCode::DroppedReference, "{name}: the map series of {n} layout(s) removed, its map frame missing, {when} (in {places})", |r| {
         r.series_removed
     });
-    let halos: Vec<(String, usize)> =
-        repairs.iter().filter(|(_, r)| r.halos_unread > 0).map(|(n, r)| (n.clone(), r.halos_unread)).collect();
-    notices.extend(halos_unread_notice(&halos).map(|said| (LossCode::DroppedValue, said)));
     notices
 }
 
@@ -3036,6 +3041,7 @@ impl Durable for Project {
             first_layer: _,
             read_notices: _,
             styles_unread: _,
+            halos_unread: _,
             format: _,
             name: _,
             origin_id: _,
