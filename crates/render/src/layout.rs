@@ -364,12 +364,19 @@ pub fn page_scale_notice(layout: &Layout, dpi: f64, format: &str) -> Option<Stri
     })
 }
 
-/// Whether drawing `area` of `layout`'s page, in millimetres, draws turned element `e`: it is on
-/// the page, and its upright drawing can reach the area. That reaches [`picture_margin`] past its
+/// Whether turned element `e` inks any of `layout`'s page: its turned box meets it, or what it
+/// draws past that box does (an outline, a background).
+pub(crate) fn inks_page(layout: &Layout, e: &rustgis_map::layout::Element) -> bool {
+    let (w, h) = (layout.width, layout.height);
+    meets(e, [0.0, 0.0, w, h], 0.0) || losses::drawn_box(e).is_some_and(|(x0, y0, x1, y1)| x0 < w && x1 > 0.0 && y0 < h && y1 > 0.0)
+}
+
+/// Whether turned element `e` may ink `area` of `layout`'s page, in millimetres: it inks the page,
+/// and the first drawing of its picture reaches the area. That reaches [`picture_margin`] past its
 /// box, which turned reaches at most √2 times as far past the turned one.
-fn draws_turned(layout: &Layout, e: &rustgis_map::layout::Element, area: [f64; 4]) -> bool {
+fn near_area(layout: &Layout, e: &rustgis_map::layout::Element, area: [f64; 4]) -> bool {
     let reach = f64::from(picture_margin(e, 1.0)) * std::f64::consts::SQRT_2;
-    meets(e, [0.0, 0.0, layout.width, layout.height], 0.0) && meets(e, area, reach)
+    inks_page(layout, e) && meets(e, area, reach)
 }
 
 /// What drawing `area` of a page, in millimetres, at `k` pixels a millimetre does to the turned
@@ -381,7 +388,7 @@ fn turned_scale_notice(layout: &Layout, k: f64, area: [f64; 4], format: &str) ->
     let lowered: Vec<String> = layout
         .elements
         .iter()
-        .filter(|e| e.visible && turn_of(e).is_some() && draws_turned(layout, e, area) && !(format != "PNG" && shape(e)))
+        .filter(|e| e.visible && turn_of(e).is_some() && near_area(layout, e, area) && !(format != "PNG" && shape(e)))
         .filter(|e| upright_scale(e, k) < 1.0 - 1e-6)
         .map(|e| format!("\"{}\" ({})", e.name, e.id))
         .collect();
@@ -502,8 +509,10 @@ fn pixel_box(e: &rustgis_map::layout::Element, k: f64) -> Option<tiny_skia::IntR
 /// How much lower than `k` pixels a millimetre element `e` is drawn upright and alone, so that its
 /// box with the margin round it keeps within a page's budget: 1 for one that fits.
 fn upright_scale(e: &rustgis_map::layout::Element, k: f64) -> f64 {
-    let side = |mm: f64| mm * k + 2.0 * f64::from(picture_margin(e, k));
-    (MAX_PIXELS / (side(e.w) * side(e.h))).sqrt().min(1.0)
+    // Its box in whole pixels, as the drawing is checked against the budget.
+    let margin = 2.0 * f64::from(picture_margin(e, k));
+    let side = |at: f64, mm: f64| (((at + mm) * k).ceil() - (at * k).floor()).max(1.0) + margin;
+    (MAX_PIXELS / (side(e.x, e.w) * side(e.y, e.h))).sqrt().min(1.0)
 }
 
 /// Draws element `e` turned `degrees` clockwise about the centre of its box on the page `pm`
@@ -634,7 +643,7 @@ fn element_bounds(layout: &Layout, id: u32, dpi: f64) -> Option<Option<(tiny_ski
     let (w, h, k) = page_geometry(layout, dpi);
     if turn_of(e).is_some() {
         // Its upright box, whole, when the turned one is on the page.
-        if !meets(e, [0.0, 0.0, layout.width, layout.height], 0.0) {
+        if !inks_page(layout, e) {
             return Some(None);
         }
         // Whole, so held to the page's budget, at a lower resolution when it would pass it.
@@ -780,10 +789,9 @@ fn draw_page(
             && let Some(degrees) = turn_of(e)
         {
             // Wholly off the page as it is turned, it draws nothing, and no legend picture is
-            // waited for.
-            // Nor is one drawn that what is being drawn, a region, doesn't come near.
-            let drawn = [bounds.x() as f64, bounds.y() as f64, f64::from(bounds.width()), f64::from(bounds.height())].map(|v| v / k);
-            if draws_turned(layout, e, drawn) {
+            // waited for. In a region it is drawn wherever it is on the page, as an upright one:
+            // how far its labels reach is only known by drawing it.
+            if inks_page(layout, e) {
                 let page = (info, env);
                 let kept = (&mut *pending, wait_legends);
                 draw_turned(&mut pm, layout, e, degrees, maps, page, k, bounds, record.as_deref_mut(), (kept, reads), source_error)?;

@@ -503,7 +503,7 @@ pub struct OffPage {
 /// fill nor outline to show draws nothing. A text's or a scale bar's own ink is measured where it
 /// is laid out ([`off_page_notice`]), so only its background counts here. `None` when it has no
 /// finite box, or for a text or scale bar without a background that shows.
-fn drawn_box(e: &Element) -> Option<(f64, f64, f64, f64)> {
+pub(super) fn drawn_box(e: &Element) -> Option<(f64, f64, f64, f64)> {
     let half = |pt: f64| if pt.is_finite() { pt.max(0.0) * MM_PER_PT / 2.0 } else { 0.0 };
     let (x0, y0, x1, y1) = (e.x, e.y, e.x + e.w, e.y + e.h);
     let (cx, cy) = ((x0 + x1) / 2.0, (y0 + y1) / 2.0);
@@ -569,6 +569,17 @@ fn drawn_box(e: &Element) -> Option<(f64, f64, f64, f64)> {
             let (a, b) = (e.w / 2.0, e.h / 2.0);
             let s = ((x1 - x0) - e.w) / 2.0;
             let (hw, hh) = ((a * cos).hypot(b * sin) + s, (a * sin).hypot(b * cos) + s);
+            return (cx - hw, cy - hh, cx + hw, cy + hh);
+        }
+        // A rounded box turns as its square part does, its corners as circles of their radius.
+        if let ElementKind::Rectangle { radius, .. } = e.kind
+            && radius > 0.0
+        {
+            let r = radius.min(e.w.min(e.h) / 2.0).max(0.0);
+            let s = ((x1 - x0) - e.w) / 2.0;
+            let (iw, ih) = (e.w - 2.0 * r, e.h - 2.0 * r);
+            let hw = (iw * cos.abs() + ih * sin.abs()) / 2.0 + r + s;
+            let hh = (iw * sin.abs() + ih * cos.abs()) / 2.0 + r + s;
             return (cx - hw, cy - hh, cx + hw, cy + hh);
         }
         let turned = [(x0, y0), (x1, y0), (x1, y1), (x0, y1)].map(|(x, y)| {

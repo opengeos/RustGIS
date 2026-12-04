@@ -176,20 +176,6 @@ fn a_turned_element_drawn_below_the_pages_resolution_is_said() {
 }
 
 #[test]
-fn a_region_without_a_turned_element_doesnt_draw_it() {
-    let dashed = ElementKind::Rectangle {
-        fill: Rgba::new(0, 0, 0, 0),
-        outline: Rgba::rgb(0, 0, 0),
-        width: 2.0,
-        radius: 0.0,
-        dash: rustgis_map::symbology::Dash::new(&[0.1, 0.1]),
-    };
-    let l = a4(dashed, (150.0, 230.0, 40.0, 40.0), 30.0);
-    let (_, said) = crate::shadows_said(|| render_region(&l, &mut [], 96.0, &PageInfo::default(), [0.0, 0.0, 30.0, 30.0]).unwrap());
-    assert!(!said.notices.iter().any(|n| n.contains("dashed line(s) drawn solid")), "{:?}", said.notices);
-}
-
-#[test]
 fn a_turned_element_is_one_layer_of_the_recording() {
     use crate::vector::Item;
     fn layers(items: &[Item]) -> usize {
@@ -333,4 +319,50 @@ fn a_region_says_a_turned_element_it_draws_only_the_reach_of() {
 fn a_vector_pdf_says_no_lowered_resolution_of_a_turned_shape() {
     let l = a4(black_box(), (15.0, 20.0, 180.0, 250.0), 90.0);
     assert_eq!(page_scale_notice(&l, 600.0, "PDF"), None);
+}
+
+#[test]
+fn a_turned_box_off_the_page_whose_outline_reaches_onto_it_is_drawn() {
+    let black = Rgba::rgb(0, 0, 0);
+    let kind = ElementKind::Rectangle { fill: black, outline: black, width: 40.0, radius: 0.0, dash: None };
+    // On a 100 mm page, its box starts 1 mm past the right edge; its 14 mm outline reaches back.
+    let mut l = Layout::new("L", 100.0, 100.0);
+    let id = l.add("Box", (101.0, 40.0, 20.0, 20.0), kind);
+    l.element_mut(id).unwrap().set_rotation(90.0);
+    let pm = png(&l);
+    assert!(rgb(&pm, 970, 500).0 < 10);
+    let svg = crate::svg::layout_svg(&l, &mut [], 96.0, &PageInfo::default()).unwrap().0;
+    assert!(svg.contains("<rect") && svg.contains(r#"transform="rotate(90 111 50)""#), "{svg}");
+}
+
+#[test]
+fn a_turned_pictures_budget_is_estimated_as_it_is_checked() {
+    let mut l = Layout::new("L", 1000.0, 1000.0);
+    let id = l.add("Turned", (10.05, 10.05, 349.99, 300.0), black_box());
+    l.element_mut(id).unwrap().set_rotation(90.0);
+    let (e, k) = (&l.elements[0], 10.0);
+    let lower = upright_scale(e, k);
+    let own = pixel_box(e, k).unwrap();
+    let margin = 2.0 * f64::from(picture_margin(e, k));
+    let checked = (f64::from(own.width()) + margin) * (f64::from(own.height()) + margin);
+    assert_eq!(checked > MAX_PIXELS, lower < 1.0, "{checked} {lower}");
+}
+
+#[test]
+fn a_turned_rounded_box_inside_the_page_isnt_said_to_run_off_it() {
+    let black = Rgba::rgb(0, 0, 0);
+    let kind = ElementKind::Rectangle { fill: black, outline: black, width: 0.0, radius: 25.0, dash: None };
+    // A circle of 25 mm radius, 5 mm inside the edge of A4.
+    let l = a4(kind, (155.0, 100.0, 50.0, 50.0), 45.0);
+    assert!(element_off_page(&l, &l.elements[0]).is_none());
+}
+
+#[test]
+fn a_turned_element_off_the_page_takes_none_of_the_svg_pictures_budget() {
+    let mut l = page(0.0);
+    let (w, h) = (l.width, l.height);
+    let on = crate::svg::picture_dpi(&l, 600.0, |_| true);
+    let id = l.add("Away", (w + 3000.0, h + 3000.0, 2000.0, 2000.0), black_box());
+    l.element_mut(id).unwrap().set_rotation(45.0);
+    assert_eq!(crate::svg::picture_dpi(&l, 600.0, |_| true), on);
 }
