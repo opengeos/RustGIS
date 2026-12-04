@@ -1022,7 +1022,7 @@ impl RasterLayer {
     /// Whether it is drawn with cast shadows or sky visibility (Shaded Relief with a shadow or a
     /// sky above 0): its frames are drawn again as they land (see [`RasterLayer::cast_shadows`]).
     pub fn casts_shadows(&self) -> bool {
-        matches!(self.style.renderer, RasterRenderer::ShadedRelief { shadow, sky, .. } if shadow > 0.0 || sky > 0.0)
+        matches!(self.style.renderer, RasterRenderer::ShadedRelief { shadow, sky, adapt, .. } if shadow > 0.0 || sky > 0.0 || adapt > 0.0)
     }
 
     /// How many wait for its cast shadows or sky now (exports), its copies' too: for tests of what
@@ -1071,7 +1071,20 @@ impl RasterLayer {
         self.light_grid(Grid::Sky, sky > 0.0, wait, owner, landed)
     }
 
-    /// The `grid` of [`RasterLayer::cast_shadows`] or [`RasterLayer::sky_view`], when `on`.
+    /// How the light turns on each cell toward the major landforms (see [`crate::adapt::turns`] and
+    /// [`crate::adapt::byte_turn`]), when it is drawn as Shaded Relief adapting its light (#3149):
+    /// worked out once per pixels, band, mask, sun azimuth and `adapt`, then kept, waited for and
+    /// said as [`RasterLayer::cast_shadows`] has its light.
+    pub fn light_turns(&self, wait: bool, owner: (u64, u64), landed: impl FnOnce() + Send + 'static) -> CastShadows {
+        let RasterRenderer::ShadedRelief { azimuth, adapt, .. } = self.style.renderer else {
+            return CastShadows::None;
+        };
+        let adapt = adapt.min(crate::adapt::ADAPT_MAX);
+        self.light_grid(Grid::Turns { azimuth, adapt }, adapt > 0.0 && azimuth.is_finite(), wait, owner, landed)
+    }
+
+    /// The `grid` of [`RasterLayer::cast_shadows`], [`RasterLayer::sky_view`] or
+    /// [`RasterLayer::light_turns`], when `on`.
     fn light_grid(&self, grid: Grid, on: bool, wait: bool, owner: (u64, u64), landed: impl FnOnce() + Send + 'static) -> CastShadows {
         let RasterRenderer::ShadedRelief { band, z_factor, .. } = self.style.renderer else {
             return CastShadows::None;
@@ -1094,6 +1107,9 @@ impl RasterLayer {
             RasterRenderer::ShadedRelief { generalize, .. } if generalize > 0.0 => generalize.min(GENERALIZE_MAX),
             _ => 0.0,
         };
+        // The light's turns read the landforms from heights generalised their own way, without the
+        // Z factor: grids of other settings share them.
+        let (z_factor, generalize) = if matches!(grid, Grid::Turns { .. }) { (1.0, 0.0) } else { (z_factor, generalize) };
         let key = LightKey { band, grid, z_factor, mask: self.style.mask.clone(), generalize };
         // A generalised relief's shadows and sky, both asked for, each trace its smoothed heights,
         // at once: their memory is planned for both.
@@ -1209,11 +1225,13 @@ struct LightKey {
     generalize: f64,
 }
 
-/// Which grid: the light cast shadows leave for a sun, or the sky seen.
+/// Which grid: the light cast shadows leave for a sun, the sky seen, or the light's turns toward
+/// the landforms (#3149).
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Grid {
     Shadows { azimuth: f64, altitude: f64, soft_edge: f64 },
     Sky,
+    Turns { azimuth: f64, adapt: f64 },
 }
 
 impl Grid {
@@ -1222,6 +1240,7 @@ impl Grid {
         match self {
             Grid::Shadows { .. } => "its cast shadows aren't drawn",
             Grid::Sky => "its sky visibility isn't drawn",
+            Grid::Turns { .. } => "its light isn't adapted to the landforms",
         }
     }
 
@@ -1230,6 +1249,7 @@ impl Grid {
         match self {
             Grid::Shadows { .. } => "its cast shadows were stopped",
             Grid::Sky => "its sky visibility was stopped",
+            Grid::Turns { .. } => "its light's adapting to the landforms was stopped",
         }
     }
 }
@@ -1283,6 +1303,11 @@ fn unlit_said(not_drawn: &str, e: crate::shadow::Unlit) -> String {
         Unlit::Failed => format!("{not_drawn}: working it out failed"),
         Unlit::TooLarge { bytes, limit } => format!(
             "{not_drawn}: smoothing its heights for its generalisation needs {} MiB, more than the {} MiB planned for it: {clip}",
+            bytes >> 20,
+            limit >> 20
+        ),
+        Unlit::TurnsTooLarge { bytes, limit } => format!(
+            "{not_drawn}: reading its landforms needs {} MiB, more than the {} MiB planned for it: {clip}",
             bytes >> 20,
             limit >> 20
         ),
@@ -1558,6 +1583,7 @@ fn start_light(r: Arc<Raster>, key: LightKey, work: Arc<LightWork>, together: us
                     crate::shadow::light(heights, band, mask, azimuth, altitude, soft_edge, key.z_factor, threads, &work.stop)
                 }
                 Grid::Sky => crate::shadow::sky(heights, band, mask, key.z_factor, threads, &work.stop),
+                Grid::Turns { azimuth, adapt } => crate::adapt::turns(heights, band, mask, azimuth, adapt, threads, &work.stop),
             }
         }));
         // Let go before it is done: a grid refused beside it is tried again once nothing reads them.
@@ -2166,6 +2192,10 @@ pub enum RasterRenderer {
         flats: Option<Flats>,
         #[serde(default, skip_serializing_if = "is_no_light")]
         generalize: f64,
+        /// How far, at most, the light turns toward the major landforms' faces, in degrees (#3149,
+        /// see [`crate::adapt`]); 0, the default, lights everything from `azimuth`.
+        #[serde(default, skip_serializing_if = "is_no_light")]
+        adapt: f64,
     },
 }
 
@@ -3307,6 +3337,7 @@ mod tests {
             terrain_type: 0.0,
             flats: None,
             generalize: 0.0,
+            adapt: 0.0,
         }
     }
 
@@ -4139,6 +4170,7 @@ mod tests {
             terrain_type: 0.0,
             flats: None,
             generalize: 0.0,
+            adapt: 0.0,
         };
         let (mut rocky, mut plain) = (RasterStyle::default_for(&r), RasterStyle::default_for(&r));
         (rocky.renderer, plain.renderer) = (relief(Some(rock)), relief(None));
@@ -4199,6 +4231,7 @@ mod tests {
             terrain_type: 0.0,
             flats: None,
             generalize: 0.0,
+            adapt: 0.0,
         };
         let relief = |altitude, ambient, balanced| tinted_relief(None, altitude, ambient, balanced);
         // Grey relief: white shaded, so a channel is 255 times the light.
@@ -4290,6 +4323,7 @@ mod tests {
             terrain_type: 0.0,
             flats: None,
             generalize: 0.0,
+            adapt: 0.0,
         }
     }
 

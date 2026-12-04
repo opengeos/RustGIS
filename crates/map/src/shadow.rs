@@ -61,6 +61,9 @@ pub enum Unlit {
     /// and the `traces` reading it (each one's copy of the heights and its grid) would hold `bytes`,
     /// past the `limit` planned (see [`crate::generalize::traces_fit`]).
     TraceTooLarge { traces: usize, bytes: usize, limit: usize },
+    /// Reading the landforms the light turns toward would hold `bytes`, past the `limit` planned
+    /// for it (#3149, see [`crate::adapt::turns`]).
+    TurnsTooLarge { bytes: usize, limit: usize },
 }
 
 /// The light left by cast shadows on each cell of `band` (`0` in shadow to `255` lit), row by row

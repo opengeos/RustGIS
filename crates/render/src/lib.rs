@@ -5921,10 +5921,12 @@ fn render_frame(
                     rustgis_map::raster::CastShadows::None => None,
                 };
                 let (shadow, sky) = (lit(rl.cast_shadows(false, owner, shadows_landed)), lit(rl.sky_view(false, owner, shadows_landed)));
+                let turns = lit(rl.light_turns(false, owner, shadows_landed));
                 let light = raster::Lights {
                     shadow: shadow.as_deref().map(Vec::as_slice),
                     sky: sky.as_deref().map(Vec::as_slice),
                     water: lake_light.as_deref(),
+                    turns: turns.as_deref().map(Vec::as_slice),
                 };
                 // Read in place: the part in view, at the level the view needs.
                 let address = rl.path.as_deref().filter(|_| rl.reads_in_place()).map(|a| {
@@ -10740,6 +10742,7 @@ fn wait_for_cast_shadows(map: &Map, view: &View) {
             let owner = (map.instance_id(), layer.instance_id());
             rl.cast_shadows(true, owner, shadows_landed);
             rl.sky_view(true, owner, shadows_landed);
+            rl.light_turns(true, owner, shadows_landed);
         }
     }
 }
@@ -14671,6 +14674,7 @@ mod tests {
                 terrain_type: 0.0,
                 flats: None,
                 generalize: 0.0,
+                adapt: 0.0,
             };
         };
         let camera = Camera { center: lonlat_to_merc(Coord::new(0.0, 0.0)), res: 1200.0, bearing: 0.0, pitch: 0.0 };
@@ -14713,6 +14717,7 @@ mod tests {
             terrain_type: 0.0,
             flats: None,
             generalize: 0.0,
+            adapt: 0.0,
         };
         // Drawn only zoomed out past a scale between the centre's and the far band's.
         l.max_scale = Some((centre + farthest) / 2.0);
@@ -14766,6 +14771,7 @@ mod tests {
                 terrain_type: 0.0,
                 flats: None,
                 generalize: 0.0,
+                adapt: 0.0,
             };
             // Drawn only zoomed in past 1:1: or in a group drawn only there.
             if grouped {

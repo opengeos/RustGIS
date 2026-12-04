@@ -514,8 +514,25 @@ const COMMAND_CAPABILITIES: &[(&str, CommandCheck)] = &[
     ("shaded-relief-terrain-type", command_sets_terrain_type),
     ("shaded-relief-generalize", command_sets_generalize),
     ("shaded-relief-flats", command_sets_flats),
+    ("shaded-relief-adapt", command_sets_adapt),
     ("layout-publication-crs", command_gives_publication_crs),
 ];
+
+/// A saved `raster.symbology` that adapts a Shaded Relief's light to the landforms (#3149): an older
+/// reader runs it without the key, saying nothing, so ridges along the light would vanish. Read as
+/// the command reads it (its type, and a numeric string is its number): `null` and 0 ask for one
+/// light, which an older reader draws, a turn it refuses is never saved, and another renderer reads
+/// none.
+fn command_sets_adapt(id: &str, params: &Value) -> bool {
+    match id {
+        "raster.symbology" => {
+            crate::cmd::raster::symbology_is_relief(params)
+                && crate::cmd::f(params, "adapt").is_some_and(|v| crate::cmd::raster::relief_adapt(Some(v)).is_ok_and(|a| a > 0.0))
+        }
+        "script.run" => params.get("script").and_then(Value::as_str).is_some_and(|s| script_uses(s, command_sets_adapt)),
+        _ => false,
+    }
+}
 
 /// A saved `raster.symbology` that sets a Shaded Relief's detail on flat ground (#3143): an older
 /// reader runs it without the key, saying nothing, so flat ground would be drawn even. Read as the
@@ -2017,6 +2034,12 @@ fn sets_flats(layer: &Layer) -> bool {
     layer.raster.as_ref().is_some_and(|r| matches!(&r.style.renderer, RasterRenderer::ShadedRelief { flats: Some(_), .. }))
 }
 
+/// Whether a layer adapts its Shaded Relief's light to the landforms (#3149): an older reader would
+/// light it from one azimuth and save the layer again without the setting.
+fn sets_adapt(layer: &Layer) -> bool {
+    layer.raster.as_ref().is_some_and(|r| matches!(&r.style.renderer, RasterRenderer::ShadedRelief { adapt, .. } if *adapt != 0.0))
+}
+
 /// Whether a layer generalises its Shaded Relief (#3145): an older reader would light every
 /// landform and save the layer again without the setting.
 fn sets_generalize(layer: &Layer) -> bool {
@@ -2105,6 +2128,7 @@ fn layer_capabilities(layer: &Layer) -> Vec<&'static str> {
         (sets_terrain_type(layer), "shaded-relief-terrain-type"),
         (sets_flats(layer), "shaded-relief-flats"),
         (sets_generalize(layer), "shaded-relief-generalize"),
+        (sets_adapt(layer), "shaded-relief-adapt"),
         (layer.size_by.is_some(), super::SIZE_BY_CAPABILITY),
         (sizes_lines(layer), super::LINE_WIDTH_BY_CAPABILITY),
         (layer.has_picture_markers(), "picture-markers"),
@@ -2155,6 +2179,7 @@ fn map_capabilities<'a>(maps: impl IntoIterator<Item = &'a Map>) -> Vec<&'static
         (false, false, false, false, false, false, false, false);
     let mut style_file = false;
     let mut widths = false;
+    let mut adapt = false;
     for map in maps {
         style_file |= map.tiles.iter().any(|t| t.kind == rustgis_map::tiles::TileKind::Style && t.local_file().is_some());
         offline_area_id |= map.offline_area_id.is_some();
@@ -2199,6 +2224,7 @@ fn map_capabilities<'a>(maps: impl IntoIterator<Item = &'a Map>) -> Vec<&'static
         terrain_type |= map.layers.iter().any(sets_terrain_type);
         flats |= map.layers.iter().any(sets_flats);
         generalize |= map.layers.iter().any(sets_generalize);
+        adapt |= map.layers.iter().any(sets_adapt);
         sized |= map.layers.iter().any(|layer| layer.size_by.is_some());
         widths |= map.layers.iter().any(sizes_lines);
         pictures |= map.layers.iter().any(Layer::has_picture_markers);
@@ -2230,6 +2256,7 @@ fn map_capabilities<'a>(maps: impl IntoIterator<Item = &'a Map>) -> Vec<&'static
         (terrain_type, "shaded-relief-terrain-type"),
         (flats, "shaded-relief-flats"),
         (generalize, "shaded-relief-generalize"),
+        (adapt, "shaded-relief-adapt"),
         (legends, "normalized-legend-urls"),
         (sized, super::SIZE_BY_CAPABILITY),
         (widths, super::LINE_WIDTH_BY_CAPABILITY),
@@ -3451,6 +3478,12 @@ mod tests {
             // the default's; false, null and an amount of 0 are the none an older reader draws, and
             // a refused one is never saved.
             (&["shaded-relief-flats"], "raster.symbology", json!({"type": "shadedRelief", "flats": {"amount": 0.5, "size": 4}})),
+            (&["shaded-relief-adapt"], "raster.symbology", json!({"type": "shadedRelief", "adapt": 30})),
+            // null, 0, a turn refused and another renderer light from one azimuth, as an older reader does.
+            (&[], "raster.symbology", json!({"type": "shadedRelief", "adapt": null})),
+            (&[], "raster.symbology", json!({"type": "shadedRelief", "adapt": "0"})),
+            (&[], "raster.symbology", json!({"type": "shadedRelief", "adapt": 60})),
+            (&[], "raster.symbology", json!({"type": "stretch", "adapt": 30})),
             (&["shaded-relief-flats"], "raster.symbology", json!({"type": "shadedRelief", "flats": {}})),
             (&["shaded-relief-flats"], "raster.symbology", json!({"type": "hillshade", "flats": {"amount": "0.5"}})),
             (&[], "raster.symbology", json!({"type": "shadedRelief", "flats": {"amount": 0}})),
@@ -6011,9 +6044,20 @@ mod tests {
         }))
         .unwrap();
         let clean = Layer::new_raster(1, "DEM", raster);
-        for field in
-            ["shadow", "sky", "fill", "rock", "ambient", "balanced", "shadow_softness", "aerial", "terrain_type", "flats", "generalize"]
-        {
+        for field in [
+            "shadow",
+            "sky",
+            "fill",
+            "rock",
+            "ambient",
+            "balanced",
+            "shadow_softness",
+            "aerial",
+            "terrain_type",
+            "flats",
+            "generalize",
+            "adapt",
+        ] {
             let mut value = serde_json::to_value(&clean).unwrap();
             value["raster"]["style"]["renderer"]["ShadedRelief"][field] = match field {
                 "rock" => serde_json::to_value(rustgis_map::raster::Rock::DEFAULT).unwrap(),
@@ -6036,6 +6080,7 @@ mod tests {
                     "terrain_type" => "shaded-relief-terrain-type",
                     "flats" => "shaded-relief-flats",
                     "generalize" => "shaded-relief-generalize",
+                    "adapt" => "shaded-relief-adapt",
                     _ => "shaded-relief-effects",
                 };
                 assert_eq!(document["requires"], json!([needs]), "{field}: {document}");

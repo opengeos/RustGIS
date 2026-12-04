@@ -7954,6 +7954,7 @@ fn raster_symbology(app: &mut RustGisApp, ui: &mut Ui, l: &Layer, t: &Tokens) {
             terrain_type,
             flats,
             generalize,
+            adapt,
         } => {
             use rustgis_engine::map::shadow::{SOFT_EDGE_MAX, SOFT_EDGE_MIN, soft_edge};
             let (az, alt, zf, sh, sk, fl) = (*azimuth, *altitude, *z_factor, *shadow, *sky, *fill);
@@ -7993,6 +7994,7 @@ fn raster_symbology(app: &mut RustGisApp, ui: &mut Ui, l: &Layer, t: &Tokens) {
                     rows.push(("Flat-area size", f64::from(f.size), 1.0..=f64::from(Flats::MAX_SIZE), 1.0, 11));
                 }
                 rows.push(("Generalise", *generalize, 0.0..=GENERALIZE_MAX, 1.0, 12));
+                rows.push(("Adapt light to landforms", *adapt, 0.0..=rustgis_engine::map::adapt::ADAPT_MAX, 0.5, 13));
                 for (label, v, range, speed, which) in rows {
                     let input_label = ui.label(tl!(label));
                     let mut x = v;
@@ -8026,6 +8028,9 @@ fn raster_symbology(app: &mut RustGisApp, ui: &mut Ui, l: &Layer, t: &Tokens) {
                         12 => r.on_hover_text(tl!(
                             "Lights the relief from its heights smoothed over this many metres, so gullies fade and valleys and ranges stay; the colours keep each cell's height. 0 (none) to 10 000"
                         )),
+                        13 => r.on_hover_text(tl!(
+                            "Turns the light, at most this many degrees, toward the faces of the major landforms, so a ridge along the light is lit across rather than lost; 0 (one light) to 45"
+                        )),
                         _ => r,
                     };
                     let settled = drag.settled(ui, &r, &mut x);
@@ -8051,6 +8056,7 @@ fn raster_symbology(app: &mut RustGisApp, ui: &mut Ui, l: &Layer, t: &Tokens) {
                             10 => p["flats"] = if x > 0.0 { json!({"amount": x}) } else { json!(false) },
                             11 => p["flats"] = json!({"size": x.round()}),
                             12 => p["generalize"] = json!(x),
+                            13 => p["adapt"] = json!(x),
                             _ => {}
                         }
                         let _ = app.run("raster.symbology", p);

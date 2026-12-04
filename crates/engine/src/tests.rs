@@ -8661,6 +8661,67 @@ fn shaded_relief_keeps_its_shadow_softness() {
     assert_eq!(serde_json::to_value(&fixture).unwrap()["requires"], json!(["shaded-relief-effects", "shaded-relief-shadow-softness"]));
 }
 
+/// Shaded Relief's light adapted to the landforms (#3149) is set, kept when left out, refused by
+/// name outside 0 to 45 (never brought into it), saved only when set, and back when the project is
+/// opened again; null or 0 is one light again, which saves nothing new. The relief is then drawn
+/// with its light's turns, worked out off the frame like its cast shadows.
+#[test]
+fn shaded_relief_keeps_its_adapted_light() {
+    let mut s = with_raster();
+    let adapt = |s: &Session| match s.map().layers.iter().find_map(|l| l.raster.as_ref()).map(|r| &r.style.renderer) {
+        Some(rustgis_map::RasterRenderer::ShadedRelief { adapt, .. }) => *adapt,
+        other => panic!("{other:?}"),
+    };
+    let saved = |s: &mut Session| s.project.saved_text(None).unwrap().0;
+    s.run("raster.symbology", &json!({"type": "shadedRelief", "shadow": 0.5})).unwrap();
+    assert_eq!(adapt(&s), 0.0);
+    assert!(!saved(&mut s).contains("\"adapt\":"), "none saves nothing new");
+    s.run("raster.symbology", &json!({"type": "shadedRelief", "adapt": 30})).unwrap();
+    s.run("raster.symbology", &json!({"type": "shadedRelief", "azimuth": 200})).unwrap();
+    assert_eq!(adapt(&s), 30.0, "left out, kept");
+    for refused in [json!(-1), json!(46), json!("ridges"), json!(true)] {
+        let e = s.run("raster.symbology", &json!({"type": "shadedRelief", "adapt": refused})).unwrap_err();
+        assert!(e.contains("\"adapt\"") && e.contains("0 to 45"), "{refused}: {e}");
+        assert_eq!(adapt(&s), 30.0, "{refused}: refused, nothing changed");
+    }
+    // Its turns are worked out and drawn: waited for, as an export does.
+    let rl = s.map().layers.iter().find_map(|l| l.raster.as_ref()).unwrap().clone();
+    assert!(rl.casts_shadows(), "drawn again as its grids land");
+    match rl.light_turns(true, (0, 1), || {}) {
+        rustgis_map::raster::CastShadows::Ready(grid) => {
+            assert_eq!(grid.len(), rl.data.as_ref().map_or(0, |d| d.width as usize * d.height as usize));
+        }
+        other => panic!("{other:?}"),
+    }
+    s.run("raster.symbology", &json!({"type": "shadedRelief", "adapt": 45})).unwrap();
+    let text = saved(&mut s);
+    assert!(text.contains("\"adapt\":45.0") && text.contains("shaded-relief-adapt"), "saved, and required by name");
+    let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos());
+    let dir = std::env::temp_dir().join(format!("rustgis-adapt-{}-{nanos}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("adapt.rgis");
+    s.run("project.saveAs", &json!({"path": path.display().to_string()})).unwrap();
+    let mut t = Session::new(Project::default());
+    t.run("project.open", &json!({"path": path.display().to_string()})).unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+    assert_eq!(adapt(&t), 45.0, "back when opened");
+    for none in [json!(null), json!(0)] {
+        s.run("raster.symbology", &json!({"type": "shadedRelief", "adapt": 20})).unwrap();
+        s.run("raster.symbology", &json!({"type": "shadedRelief", "adapt": none})).unwrap();
+        assert_eq!(adapt(&s), 0.0, "{none}: none");
+    }
+    let rl = s.map().layers.iter().find_map(|l| l.raster.as_ref()).unwrap().clone();
+    assert_eq!(rl.light_turns(true, (0, 1), || {}), rustgis_map::raster::CastShadows::None, "one light: no turns");
+    s.run("raster.symbology", &json!({"type": "shadedRelief", "adapt": 20})).unwrap();
+    s.run("edit.undo", &json!({})).unwrap();
+    assert_eq!(adapt(&s), 0.0, "undone");
+    assert!(!saved(&mut s).contains("\"adapt\":"), "none saves nothing new");
+    // The fixture reads back as saved, requiring what it sets by name.
+    let fixture = Project::from_json(include_str!("../../../schema/fixtures/shaded_relief_adapt.rgis")).unwrap();
+    assert_eq!(adapt(&Session::new(fixture.clone())), 30.0);
+    assert_eq!(serde_json::to_value(&fixture).unwrap()["requires"], json!(["shaded-relief-adapt"]));
+}
+
 /// Shaded Relief's aerial perspective (#3141) is set, kept when left out, refused by name outside 0
 /// to 1 (never brought into it), saved only when set, and back when the project is opened again;
 /// null or 0 is none again, which saves nothing new.
