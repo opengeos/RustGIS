@@ -4066,6 +4066,8 @@ fn a_two_and_a_half_d_renderer_is_an_extrusion() {
     let mut l = polygons_in(Crs::LonLat);
     s.apply(&mut l);
     s.check_extrusion(&mut l, "polygons", &mut report);
+    assert!(l.extrusion.is_none());
+    s.forget_extrusion_notes("polygons", &mut report);
     assert_eq!(texts(&report), ["its 2.5D height, in degrees as the layer's coordinates are: drawn flat"]);
     // Features whose height is no number lie flat, counted; numbers alone say nothing.
     let mut l = polygons_in(Crs::Epsg(2056));

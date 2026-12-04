@@ -503,6 +503,30 @@ fn add_layer(
     connections: &mut usize,
     report: &mut Report,
 ) -> Result<Option<String>, String> {
+    let added = add_styled_layer(s, layer, has_dir, view, tile, connections, report);
+    // A 2.5D renderer's notes on how the layer is raised stand only for a layer that was raised
+    // (not a raster, tiles, a layer left out or one lying flat).
+    if !(matches!(added, Ok(Some(_))) && raised(s, s.active_layer)) {
+        layer.style.forget_extrusion_notes(&layer.name, report);
+    }
+    added
+}
+
+/// Whether the layer `id` is drawn raised (an extrusion).
+fn raised(s: &Session, id: Option<u32>) -> bool {
+    id.and_then(|id| s.map().layer(id)).is_some_and(|l| l.raster.is_none() && l.extrusion.is_some())
+}
+
+/// [`add_layer`], before the 2.5D notes are settled.
+fn add_styled_layer(
+    s: &mut Session,
+    layer: &qgis::ProjectLayer,
+    has_dir: bool,
+    view: Option<Extent>,
+    tile: &mut Option<(String, rustgis_map::tiles::TileKind)>,
+    connections: &mut usize,
+    report: &mut Report,
+) -> Result<Option<String>, String> {
     let name = layer.name.as_str();
     if let Source::File { path, .. } | Source::Csv { path, .. } | Source::Archive { path, .. } = &layer.source {
         if !has_dir && qgis::is_relative(path) {
@@ -3285,6 +3309,16 @@ fn import_style(s: &mut Session, p: &Value) -> CmdResult {
 /// couldn't carry over to that layer: a raster's colouring onto a raster, symbols, labels and
 /// the rest onto a feature layer, each layer's opacity and scale range onto either.
 fn apply_style(s: &mut Session, id: u32, name: &str, style: &qgis::Style, report: &mut Report) -> Result<bool, String> {
+    let applied = apply_style_to(s, id, name, style, report);
+    // A 2.5D renderer's notes on how the layer is raised stand only for a layer that was raised.
+    if !raised(s, Some(id)) {
+        style.forget_extrusion_notes(name, report);
+    }
+    applied
+}
+
+/// [`apply_style`], before the 2.5D notes are settled.
+fn apply_style_to(s: &mut Session, id: u32, name: &str, style: &qgis::Style, report: &mut Report) -> Result<bool, String> {
     let l = s.map_mut().layer_mut(id).ok_or("no such layer")?;
     if l.raster.is_some() {
         // A style that doesn't fit leaves the raster as it was, its opacity and scale range too.
@@ -3305,8 +3339,6 @@ fn apply_style(s: &mut Session, id: u32, name: &str, style: &qgis::Style, report
                     name,
                     "a feature layer's symbols and labels, which a raster hasn't (only its opacity and scale range are taken)",
                 );
-                // A 2.5D renderer's notes on how it is raised don't hold for a raster.
-                style.forget_extrusion_notes(name, report);
             }
             style.apply(l);
         }

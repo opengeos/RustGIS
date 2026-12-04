@@ -69205,4 +69205,33 @@ fn a_qgis_two_and_a_half_d_style_raises_a_projected_layer() {
     let r = s.run("style.importQgis", &json!({"layer": "dem", "text": qml})).unwrap();
     assert!(r["notes"].to_string().contains("which a raster hasn't"), "{r}");
     assert!(!r["notes"].to_string().contains("extrusion"), "{r}");
+
+    // In a project, the notes stand for the layer that is raised alone: a raster RustGIS opens
+    // for a layer QGIS styled as features takes none.
+    let dir = std::env::temp_dir().join(format!("rustgis-qgis-25d-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("houses.geojson"), geojson).unwrap();
+    use base64::Engine;
+    std::fs::write(dir.join("dem.tif"), base64::engine::general_purpose::STANDARD.decode(dem_b64()).unwrap()).unwrap();
+    let renderer = &qml[qml.find("<renderer-v2").unwrap()..qml.find("</renderer-v2>").unwrap() + "</renderer-v2>".len()];
+    let custom = &qml[qml.find("<customproperties>").unwrap()..qml.find("</customproperties>").unwrap() + "</customproperties>".len()];
+    let layer = |id: &str, file: &str| {
+        format!(
+            r#"<maplayer type="vector" geometry="Polygon"><id>{id}</id><datasource>./{file}</datasource><layername>{id}</layername><provider>ogr</provider>{renderer}{custom}</maplayer>"#
+        )
+    };
+    let qgs = format!(
+        "<qgis version=\"4.4.0\"><projectlayers>{}{}</projectlayers></qgis>",
+        layer("houses", "houses.geojson"),
+        layer("dem", "dem.tif")
+    );
+    let mut s = world();
+    let r = s.run("project.importQgis", &json!({"text": qgs, "dir": dir.display().to_string()})).unwrap();
+    std::fs::remove_dir_all(&dir).ok();
+    assert!(s.map().layer_by_name("houses").unwrap().extrusion.is_some(), "{r}");
+    assert!(s.map().layer_by_name("dem").unwrap().raster.is_some(), "{r}");
+    let said = |layer: &str| {
+        r["notes"].as_array().unwrap().iter().any(|n| n["layer"] == layer && n["text"].as_str().unwrap().contains("drawn as an extrusion"))
+    };
+    assert!(said("houses") && !said("dem"), "{r}");
 }

@@ -594,7 +594,9 @@ impl Style {
     /// Checks an applied 2.5D extrusion against the layer it went on: its height field must be
     /// one of the layer's, and its height, in the layer's units as QGIS reads it, becomes metres
     /// (feet times 0.3048); a layer in degrees, whose height QGIS reads as degrees, or one whose
-    /// field is missing (QGIS's height is then empty), lies flat. Noted either way.
+    /// field is missing (QGIS's height is then empty), lies flat. Noted either way; the notes on
+    /// how it is raised are the caller's to take back ([`Style::forget_extrusion_notes`]) where
+    /// the layer isn't raised in the end, once whatever left it flat.
     pub fn check_extrusion(&self, layer: &mut crate::Layer, name: &str, report: &mut Report) {
         let Some(Some(x)) = &self.extrusion else { return };
         let crs = layer.dataset.coord_crs();
@@ -629,11 +631,11 @@ impl Style {
         if layer.geometry_type() == rustgis_data::GeometryType::Polygon {
             layer.extrusion = None;
         }
-        self.forget_extrusion_notes(name, report);
         report.skipped(name, flat);
     }
 
-    /// Takes back the notes on how a 2.5D layer is raised, for a layer that isn't.
+    /// Takes back the notes on how a 2.5D layer is raised, for a layer that isn't (once per
+    /// layer: a note said for two layers of one name counts twice).
     pub fn forget_extrusion_notes(&self, name: &str, report: &mut Report) {
         for t in &self.extrusion_notes {
             report.forget(name, NoteKind::Approximated, t);
