@@ -300,6 +300,9 @@ fn grib2_head(b: &[u8], len: u64) -> std::result::Result<Found, Stop> {
             let points = grid.ni.checked_mul(grid.nj);
             let values = match mask {
                 None => points,
+                Some((_, n)) if points.is_some_and(|p| (n as u64) * 8 < p as u64) => {
+                    return Err("a bitmap shorter than its grid can't be read row by row".into());
+                }
                 Some((from, n)) => points.zip(b.get(from..from.saturating_add(n))).map(|(p, m)| ones(m, p)),
             };
             if values != Some(count) {

@@ -57728,11 +57728,12 @@ fn the_rows_of_a_box_of_a_grib_record_are_asked_for_alone() {
     // Without a range too: the file is downloaded whole, never read as a window of a GeoTIFF.
     s.run("layer.addUrl", &json!({"url": url, "bbox": false})).unwrap();
     assert_eq!(count(), 4096 + 360 + 4096 + 88 + 88 + 4972);
-    // Two messages in the range: downloaded whole after the first read, cut to the box, and said.
+    // Two messages in the range: the rest downloaded after the first read (never its octets
+    // again), cut to the box, and said.
     let mark = s.notice_mark();
     let r = s.run("layer.addUrl", &json!({"url": url, "bytes": [0, 4971], "bbox": [9.6, 59.6, 10.4, 60.4], "name": "Two"})).unwrap();
     assert_eq!(cells(&s, &r).4, vec![1.0]);
-    assert_eq!(count(), 4096 + 360 + 4096 + 88 + 88 + 4972 + 4096 + 4972);
+    assert_eq!(count(), 4096 + 360 + 4096 + 88 + 88 + 4972 + 4972);
     let said: Vec<String> = s.notices_since(mark).iter().map(|n| n.text.clone()).collect();
     let whole = "Two: a range that isn't one whole message of one field can't be read row by row: the whole record was downloaded (5 kB) and cut to the box";
     assert!(said.contains(&whole.to_string()), "{said:?}");
@@ -57837,7 +57838,9 @@ fn grib1_masked_message() -> Vec<u8> {
     body.extend((0..points / 8).map(|o| (0..8).fold(0u8, |b, i| (b << 1) | u8::from((8 * o + i) % 7 != 0))));
     // Binary data: 11 octets, then a value an octet (and one of padding when odd).
     let size = 11 + kept + (11 + kept) % 2;
-    body.extend([(size >> 16) as u8, (size >> 8) as u8, size as u8, 8, 0, 0, 0, 0, 0, 0, 8]);
+    // Its flags (none) and unused bits: those of the padding octet, when there is one.
+    let unused = 8 * ((11 + kept) % 2) as u8;
+    body.extend([(size >> 16) as u8, (size >> 8) as u8, size as u8, unused, 0, 0, 0, 0, 0, 0, 8]);
     body.extend((0..kept).map(|k| (k % 251) as u8));
     body.resize(body.len() + (11 + kept) % 2, 0);
     let len = 8 + body.len() + 4;
@@ -57879,6 +57882,18 @@ fn the_rows_of_a_grib_record_with_a_bitmap_are_read_alone() {
     let said: Vec<String> = s.notices_since(mark).iter().map(|n| n.text.clone()).collect();
     assert!(said.iter().any(|n| n.starts_with("Masked: read 10 of 200 rows (")), "{said:?}");
     assert!(!said.iter().any(|n| n.contains("whole record")), "{said:?}");
+    // A record that can't be read by rows once its headers are read on (here, a constant field):
+    // only the octets those reads don't hold are downloaded, never the record twice.
+    let mut constant = file.clone();
+    constant[8 + 28 + 32 + 5006 + 10] = 0;
+    let (base, sent) = serve_ranges(constant.clone());
+    let mark = s.notice_mark();
+    let p = json!({"url": format!("{base}/PREC.grb"), "bytes": [0, last], "bbox": bbox, "name": "Constant"});
+    s.run("layer.addUrl", &p).unwrap();
+    assert_eq!(sent.load(Relaxed), constant.len());
+    let said: Vec<String> = s.notices_since(mark).iter().map(|n| n.text.clone()).collect();
+    let whole = "Constant: a constant field has no rows to read: the whole record was downloaded (40 kB) and cut to the box";
+    assert!(said.contains(&whole.to_string()), "{said:?}");
     // Cancel while the first read is answered: the headers aren't read on.
     let stop = std::sync::Arc::new(AtomicBool::new(false));
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();

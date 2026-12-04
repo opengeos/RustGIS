@@ -1760,6 +1760,9 @@ fn records_that_cant_be_read_by_rows_say_why() {
     short.lon2 = 10_000 + 49 * 1000;
     short.keep = Some((0..30).map(|k| k != 7).collect());
     assert_eq!(read_whole(&short.bytes()), "a bitmap shorter than its grid can't be read row by row");
+    let mut short = F2::new(50, 6, x[..29].to_vec());
+    short.keep = Some((0..30).map(|k| k != 7).collect());
+    assert_eq!(read_whole(&grib2_message(&[short])), "a bitmap shorter than its grid can't be read row by row");
     let complex = Cx::differenced(&[(0, 3, &[7, 0, 5, 7, 3]), (511, 0, &[0]), (0, 3, &[1])], &[100, 90], -4).message();
     assert_eq!(read_whole(&complex), "complex packing (template 5.3) can't be read row by row");
     let mut columns = G1::new(5, 6, x.clone());

@@ -6307,9 +6307,9 @@ fn rows_settled(s: &Session, p: &Value, url: &str, seen: Option<[f64; 4]>, publi
 /// Reads the rows of a box of a GRIB record ([`rows_settled`]): the record's first octets
 /// ([`grib::HEAD`]), then the rest of its headers and its bitmap where they go on past those
 /// ([`grib::Plan::More`], at most [`grib::HEAD_READS`] reads in all), then one range for the rows
-/// of the box, cut to its columns. A record that
-/// can't be read by rows ([`grib::Plan::Whole`]) is downloaded whole and cut to the same box, and a
-/// note says why. The layer keeps the box's cells as a GeoTIFF, as a window of a cloud-optimised
+/// of the box, cut to its columns. A record that can't be read by rows ([`grib::Plan::Whole`]) is
+/// downloaded whole (the octets the headers' reads don't hold) and cut to the same box, and a note
+/// says why. The layer keeps the box's cells as a GeoTIFF, as a window of a cloud-optimised
 /// one does. Each request waits at most [`cache::BLOCKING_TIMEOUT`]. `stop` (the app's Cancel, or
 /// its project closed) is looked at before each request; the app also stops a transfer under way
 /// at its next bytes (the request's `Still`). Needs no [`Session`].
@@ -6388,7 +6388,13 @@ fn read_grib_rows_until(asked: &WindowAsked, rows: &RowsAsked, stop: &std::sync:
             (r, format!("read {} of {} rows ({} of {})", rows.rows.0, rows.rows.1, octets(read as u64), octets(len)))
         }
         Err(why) => {
-            let whole = if head.len() as u64 == len { head } else { fetch(range.0, range.1)? };
+            // The octets not read yet, after those the headers' reads hold: never read twice.
+            if (head.len() as u64) < len {
+                let rest = fetch(range.0 + head.len() as u64, range.1)?;
+                head.try_reserve_exact(rest.len()).map_err(|_| named("the record is more than memory allows".into()))?;
+                head.extend_from_slice(&rest);
+            }
+            let whole = head;
             let r = grib::read_bytes(&whole, stem).and_then(|r| grib::cut(r, bbox)).map_err(data)?;
             (r, format!("{why}: the whole record was downloaded ({}) and cut to the box", octets(len)))
         }
