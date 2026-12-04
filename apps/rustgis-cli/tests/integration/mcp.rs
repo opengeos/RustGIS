@@ -32,25 +32,60 @@ fn mcp_saves_the_project_when_a_reply_cannot_be_written() {
 fn mcp_saves_on_sigterm_while_the_client_stops_reading() {
     let dir = TempDir::new("mcp-save-full-pipe");
     let mut child = start_server(&dir);
-    // Keep stdout open but never read it: the replies fill the pipe.
+    // Keep stdout open but never read it: the replies fill the pipe and the reply queue.
     let _unread = child.stdout.take();
+    // Standard error on a thread: the signal goes once the server says it is ready (its stop
+    // handling is set up by then), and the rest is read after it exits.
+    let (lines, err) = std::sync::mpsc::channel();
+    let stderr = child.stderr.take().unwrap();
+    let _err = std::thread::Builder::new()
+        .spawn(move || {
+            for line in BufReader::new(stderr).lines().map_while(Result::ok) {
+                let _ = lines.send(line);
+            }
+        })
+        .unwrap();
+    let mut seen = Vec::new();
+    while !seen.iter().any(|l: &String| l.contains("MCP server ready")) {
+        seen.push(err.recv_timeout(std::time::Duration::from_secs(30)).unwrap());
+    }
     let mut stdin = child.stdin.take().unwrap();
-    // From another thread: a server stuck on a reply stops reading too, and these writes would block.
-    let _feed = std::thread::Builder::new()
+    // From another thread: a server waiting on replies stops reading too, and these writes would block.
+    let feed = std::thread::Builder::new()
         .spawn(move || {
             let _ = writeln!(stdin, "{}", rename_request());
             let list = json!({"jsonrpc":"2.0","id":3,"method":"tools/list"});
             for _ in 0..400 {
-                let _ = writeln!(stdin, "{list}");
+                if writeln!(stdin, "{list}").is_err() {
+                    break;
+                }
             }
             let _ = stdin.flush();
-            // Keep stdin open: the signal, not end of input, must stop the server.
-            std::thread::sleep(std::time::Duration::from_secs(30)); // test-wait: hold stdin open past the signal.
+            stdin // kept open: the signal, not end of input, must stop the server
         })
         .unwrap();
-    std::thread::sleep(std::time::Duration::from_millis(500)); // test-wait: let the replies fill the pipe before the signal.
+    // The server is blocked on replies nobody reads once the feed itself blocks; it must still stop and save.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while !feed.is_finished() && std::time::Instant::now() < deadline {
+        std::thread::sleep(std::time::Duration::from_millis(50)); // test-wait: the feed blocks once the server waits on replies.
+    }
+    std::thread::sleep(std::time::Duration::from_secs(1)); // test-wait: let the server reach the reply it can't hand over.
     assert!(std::process::Command::new("kill").args(["-TERM", &child.id().to_string()]).status().unwrap().success());
-    assert_saved(child, &dir);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while child.try_wait().unwrap().is_none() {
+        if std::time::Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!("server did not stop: {seen:?}");
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10)); // test-wait: bound the wait for a child that failed to stop.
+    }
+    let status = child.wait().unwrap();
+    seen.extend(err.iter());
+    assert!(status.success(), "{seen:?}");
+    assert!(seen.iter().any(|l| l.contains("Saved out.rgis")), "{seen:?}");
+    let project = rustgis_engine::Project::load(&dir.0.join("out.rgis")).unwrap();
+    assert_eq!(project.map().layers[0].name, "Renamed records");
 }
 
 fn start_server(dir: &TempDir) -> Child {
