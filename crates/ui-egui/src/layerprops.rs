@@ -625,12 +625,16 @@ fn query(app: &mut RustGisApp, ui: &mut Ui, l: &Layer, t: &Tokens) {
     let windowed = l.dataset.windowed;
     // In-place reads may already have applied the previous query and may use source row numbers.
     // Counting that window would give the wrong total for a replacement query.
+    // Apply needs the full validation result before the background count can finish.
     let shown = if clause.is_empty() {
         app.definition_query_count = None;
         None
+    } else if let Err(error) = rustgis_engine::data::query::parse(clause, &l.dataset) {
+        app.definition_query_count = None;
+        Some(Shown::Invalid(error))
     } else if offering || windowed {
         app.definition_query_count = None;
-        rustgis_engine::data::query::parse(clause, &l.dataset).err().map(Shown::Invalid)
+        None
     } else {
         let pass = ui.ctx().cumulative_pass_nr();
         let (last_pass, count) = app.definition_query_count.get_or_insert_with(|| (pass, Default::default()));
@@ -1097,6 +1101,15 @@ mod tests {
 
     #[test]
     fn the_query_tab_rejects_ambiguous_areas_for_a_windowed_layer() {
+        assert_ambiguous_area_disables_apply(true);
+    }
+
+    #[test]
+    fn the_query_tab_rejects_ambiguous_areas_before_starting_a_count() {
+        assert_ambiguous_area_disables_apply(false);
+    }
+
+    fn assert_ambiguous_area_disables_apply(windowed: bool) {
         use rustgis_engine::data::{Dataset, Geometry, GeometryType};
         use rustgis_engine::geom::Coord;
 
@@ -1104,7 +1117,7 @@ mod tests {
         let ring = vec![c(-180.0, 90.0), c(180.0, 90.0), c(-90.0, -90.0), c(90.0, -80.0)];
         let mut dataset = Dataset::new("Polar", GeometryType::Polygon, vec![]);
         dataset.push(Some(Geometry::Polygon(vec![vec![ring]])), vec![]);
-        dataset.windowed = true;
+        dataset.windowed = windowed;
 
         let mut app = RustGisApp::with_sample();
         let id = layer_id(&app, "Countries");
@@ -1114,6 +1127,7 @@ mod tests {
         h.run();
         type_query(&mut h, "$area > 5");
 
+        assert!(h.state().definition_query_count.is_none(), "the invalid clause never starts a count");
         assert!(h.query_by_label_contains("Invalid:").is_some(), "the clause is invalid");
         assert!(h.query_by_label_contains("area is ambiguous").is_some(), "the area ambiguity is explained");
         assert!(h.get_by_role_and_label(Role::Button, "Apply").accesskit_node().is_disabled());
