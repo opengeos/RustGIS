@@ -2303,7 +2303,7 @@ impl Session {
         }
         for step in self.undo.iter_mut().chain(self.redo.iter_mut()) {
             step.0.discard_import_reservation(token);
-            step.8.rows = undo_memory::allocations(&step.0);
+            step.8 = undo_memory::SnapshotMemory::of(&step.0);
         }
     }
 

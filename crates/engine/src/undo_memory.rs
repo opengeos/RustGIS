@@ -33,7 +33,7 @@ pub(crate) type Allocations = Vec<Key>;
 /// Row identities and the cost of large owned buffers in a snapshot. Cache the latter so
 /// trimming and publishing do not revisit the contents of saved commands and models.
 pub(crate) struct SnapshotMemory {
-    pub(crate) rows: Allocations,
+    rows: Allocations,
     owned_bytes: usize,
 }
 
@@ -50,12 +50,24 @@ fn owned_buffer_bytes(project: &Project) -> usize {
 
     let mut bytes = 0usize;
     let mut add = |cost| bytes = bytes.saturating_add(cost);
-    for image in project
-        .thumbnail
-        .iter()
-        .chain(project.maps.iter().chain(project.offline_areas.iter().map(|area| &area.data)).filter_map(|map| map.thumbnail.as_ref()))
+    add(project.thumbnail.as_ref().map_or(0, |image| block(image.capacity())));
+    let maps = || project.maps.iter().chain(project.offline_areas.iter().map(|area| &area.data));
+    for map in maps() {
+        add(block(map.name.capacity()));
+        add(map.thumbnail.as_ref().map_or(0, |image| block(image.capacity())));
+        for layer in &map.layers {
+            add(block(layer.name.capacity()));
+            add(block(layer.selection.capacity().saturating_mul(size_of::<usize>())));
+        }
+    }
+    for dataset in
+        maps().flat_map(|map| map.layers.iter().map(|layer| &layer.dataset)).chain(project.tables.iter().map(|table| &table.dataset))
     {
-        add(block(image.capacity()));
+        add(block(dataset.name.capacity()));
+        for field in &dataset.fields {
+            add(block(field.name.capacity()));
+            add(field.alias.as_ref().map_or(0, |alias| block(alias.capacity())));
+        }
     }
     for element in project.layouts.iter().flat_map(|layout| &layout.elements) {
         if let ElementKind::Picture { image: text, .. } | ElementKind::Text { text, .. } = &element.kind {
@@ -94,19 +106,19 @@ fn owned_buffer_bytes(project: &Project) -> usize {
     bytes
 }
 
-/// Estimates owned JSON allocations without serializing them. A too-deep value is too large
-/// for the history budget, so estimating it never requires unbounded recursion.
+/// Estimates owned JSON allocations without serializing them. At the depth limit, charge a
+/// fixed Value-sized estimate per child subtree, without descending into it.
 fn json_heap_bytes(value: &serde_json::Value, depth: u8) -> usize {
     use serde_json::Value;
-    let Some(depth) = depth.checked_sub(1) else { return usize::MAX };
+    let child_bytes = |child| depth.checked_sub(1).map_or(size_of::<Value>(), |depth| json_heap_bytes(child, depth));
     match value {
         Value::String(text) => block(text.capacity()),
-        Value::Array(values) => values.iter().fold(block(values.capacity().saturating_mul(size_of::<Value>())), |total, value| {
-            total.saturating_add(json_heap_bytes(value, depth))
-        }),
+        Value::Array(values) => values
+            .iter()
+            .fold(block(values.capacity().saturating_mul(size_of::<Value>())), |total, value| total.saturating_add(child_bytes(value))),
         Value::Object(values) => {
             values.iter().fold(block(values.len().saturating_mul(size_of::<(String, Value)>())), |total, (key, value)| {
-                total.saturating_add(block(key.capacity())).saturating_add(json_heap_bytes(value, depth))
+                total.saturating_add(block(key.capacity())).saturating_add(child_bytes(value))
             })
         }
         _ => 0,
@@ -251,12 +263,16 @@ impl Budget {
         }
     }
 
-    /// What the session holds (#2431 fix 3): history records and their allocation keys, plus
-    /// the rows and rasters of the open project and history, and the rows queued readers keep.
+    /// What the session holds (#2431 fix 3): history records and their allocation keys, owned
+    /// buffers, rows and rasters of the open project and history, and rows queued readers keep.
     /// Count shared allocations once. Cached row estimates avoid walking the rows.
     pub(crate) fn held(&mut self, live: &Project, undo: &[Step], redo: &[Step]) -> u64 {
+        self.held_with_live_buffers(live, undo, redo, owned_buffer_bytes(live))
+    }
+
+    fn held_with_live_buffers(&mut self, live: &Project, undo: &[Step], redo: &[Step], live_buffers: usize) -> u64 {
         let mut seen = HashSet::new();
-        let mut bytes = self.private_bytes(&allocations(live), &mut seen);
+        let mut bytes = live_buffers.saturating_add(self.private_bytes(&allocations(live), &mut seen));
         for step in undo.iter().chain(redo) {
             bytes = bytes.saturating_add(step_bytes(step)).saturating_add(self.private_bytes(&step.8.rows, &mut seen));
         }
@@ -270,8 +286,9 @@ impl Budget {
     /// being made count through their [`Reservation`]s. Nothing is measured where the memory isn't
     /// known (the browser), as no limit follows it there.
     pub(crate) fn publish(&mut self, live: &Project, undo: &[Step], redo: &[Step]) {
-        if self.memory.is_some() {
-            let held = self.held(live, undo, redo);
+        if let Some(memory) = self.memory {
+            // An estimate beyond physical memory already leaves no room in the planner.
+            let held = self.held(live, undo, redo).min(memory);
             self.holding.set(held);
             // Estimates of rows nothing holds any more go, as `trim` does, which runs only when the
             // history moves: a command that replaces rows without a step would otherwise leave them.
@@ -303,7 +320,9 @@ impl Budget {
         let running = self.in_flight.load(Ordering::Relaxed);
         let free = (self.free)();
         let margin = rustgis_data::memory::margin(memory);
-        let before = self.held(live, undo, redo);
+        // The open project does not change while steps are set aside.
+        let live_buffers = owned_buffer_bytes(live);
+        let before = self.held_with_live_buffers(live, undo, redo, live_buffers);
         let planned = |held: u64| held.saturating_add(running).saturating_add(copy) <= usable;
         // What is set aside is added to what is free before the margin is taken off, so it
         // doesn't make up for less free than the margin.
@@ -313,14 +332,14 @@ impl Budget {
         if fits(before) {
             return Ok(None);
         }
-        let open = self.held(live, &[], &[]);
+        let open = self.held_with_live_buffers(live, &[], &[], live_buffers);
         if !fits(open) {
             // Said by what refuses it: the memory RustGIS plans to use, or what is free now.
             let free = if planned(open) { free } else { None };
             return Err(NoRoom { held: open.saturating_add(running), usable, free });
         }
         let mut aside = Aside::default();
-        while !fits(self.held(live, undo, redo)) {
+        while !fits(self.held_with_live_buffers(live, undo, redo, live_buffers)) {
             if !redo.is_empty() {
                 aside.redo.push(redo.remove(0));
             } else if undo.is_empty() {
@@ -329,7 +348,7 @@ impl Budget {
                 aside.undo.push(undo.remove(0));
             }
         }
-        let after = self.held(live, undo, redo);
+        let after = self.held_with_live_buffers(live, undo, redo, live_buffers);
         aside.held = Some(self.reserve(before.saturating_sub(after)));
         Ok(Some(aside).filter(|aside| aside.len() > 0))
     }
@@ -518,17 +537,21 @@ fn block(bytes: usize) -> usize {
 
 #[cfg(test)]
 mod tests {
-    use super::{STEP_BYTES, allocations, key_buffer_bytes};
+    use super::{STEP_BYTES, allocations, key_buffer_bytes, owned_buffer_bytes};
     use crate::Session;
     use rustgis_data::{Dataset, Field, FieldType, GeometryType, Value};
     use serde_json::json;
+
+    fn snapshot_overhead(session: &Session) -> usize {
+        STEP_BYTES + key_buffer_bytes(&allocations(&session.project)) + owned_buffer_bytes(&session.project)
+    }
 
     fn session(text_len: usize) -> Session {
         let mut session = Session::new(crate::Project::default());
         let mut data = Dataset::new("rows", GeometryType::Point, vec![Field::new("text", FieldType::Text)]);
         data.push(Some(rustgis_data::Geometry::Point(rustgis_geom::Coord::new(0.0, 0.0))), vec![Value::Text("a".repeat(text_len))]);
         session.map_mut().add_layer(rustgis_map::Layer::new(0, data));
-        session.undo_memory.limit = (2 << 10) + 2 * (STEP_BYTES + key_buffer_bytes(&allocations(&session.project)));
+        session.undo_memory.limit = (2 << 10) + 2 * snapshot_overhead(&session);
         // What the computer has free is left out unless a test sets it, so tests don't depend on
         // what else runs.
         session.undo_memory.free = || None;
@@ -591,7 +614,60 @@ mod tests {
     }
 
     #[test]
-    fn an_embedded_layout_picture_counts_in_held_and_can_trim_history() {
+    fn a_large_selection_counts_in_held_and_can_trim_history() {
+        let mut session = session(1);
+        let layer = session.map_mut().layers.first_mut().unwrap();
+        for _ in 1..4096 {
+            layer.dataset.push(None, vec![Value::Null]);
+        }
+        layer.selection = (0..4096).collect();
+        let selection_bytes = layer.selection.len() * std::mem::size_of::<usize>();
+        session.undo_memory.limit = selection_bytes + selection_bytes / 2;
+
+        let mark = session.notice_mark();
+        session.run("layer.visibility", &json!({"layer": "rows", "visible": false})).unwrap();
+        assert!(session.notices_since(mark).is_empty());
+        let open = session.undo_memory.held(&session.project, &[], &[]);
+        let held = session.undo_memory.held(&session.project, &session.undo, &[]);
+        assert!(held - open >= selection_bytes as u64);
+
+        session.run("layer.visibility", &json!({"layer": "rows", "visible": true})).unwrap();
+        assert_eq!(session.undo_depth(), 1);
+        let notices = session.notices_since(mark);
+        assert_eq!(notices.len(), 1, "{notices:?}");
+        assert!(notices[0].text.starts_with("Undo history is limited by memory"));
+    }
+
+    #[test]
+    fn deep_history_params_leave_published_memory_and_undo_sane() {
+        let mut session = session(1);
+        let params = (0..128).fold(json!(0), |value, _| serde_json::Value::Array(vec![value]));
+        session.project.gp_history.push(crate::GpRecord {
+            tool: "Test".into(),
+            id: String::new(),
+            params,
+            command: None,
+            at: 0,
+            ok: true,
+            messages: Vec::new(),
+            millis: 0,
+            outputs: Vec::new(),
+        });
+        session.undo_memory.memory = Some(1 << 30);
+        session.undo_memory.limit = 64 << 10;
+        let mark = session.notice_mark();
+        for visible in [false, true, false] {
+            session.run("layer.visibility", &json!({"layer": "rows", "visible": visible})).unwrap();
+        }
+        let reported = session.undo_memory.holding.bytes();
+        assert!(reported < 1 << 20, "three small snapshots report {reported} bytes");
+        let process = rustgis_data::memory::held();
+        assert!((reported..=u64::MAX / 2).contains(&process), "process reports {process} bytes");
+        assert_eq!(session.undo_depth(), 3);
+        assert!(session.notices_since(mark).is_empty());
+    }
+
+    fn embedded_picture_layout() -> (rustgis_map::layout::Layout, usize) {
         use base64::Engine;
         use rustgis_map::layout::{ElementKind, Layout};
 
@@ -607,9 +683,15 @@ mod tests {
         let image = base64::engine::general_purpose::STANDARD.encode(png);
         let picture_bytes = image.len();
         assert!(picture_bytes > 32 << 10);
-        let mut session = session(1);
         let mut layout = Layout::new("Picture", 100.0, 100.0);
         layout.add("Embedded", (0.0, 0.0, 50.0, 50.0), ElementKind::Picture { image, source: None });
+        (layout, picture_bytes)
+    }
+
+    #[test]
+    fn an_embedded_layout_picture_counts_in_held_and_can_trim_history() {
+        let mut session = session(1);
+        let (layout, picture_bytes) = embedded_picture_layout();
         session.project.layouts.push(layout);
         session.undo_memory.limit = picture_bytes + picture_bytes / 2;
 
@@ -624,6 +706,26 @@ mod tests {
         let notices = session.notices_since(mark);
         assert_eq!(notices.len(), 1, "{notices:?}");
         assert!(notices[0].text.starts_with("Undo history is limited by memory"));
+    }
+
+    #[test]
+    fn undo_restores_a_layout_picture_to_published_live_memory() {
+        let mut session = session(1);
+        let (layout, picture_bytes) = embedded_picture_layout();
+        session.project.layouts.push(layout);
+        session.undo_memory.limit = 1 << 20;
+        session.undo_memory.memory = Some(1 << 30);
+
+        session.run("layout.remove", &json!({"name": "Picture"})).unwrap();
+        assert!(session.project.layouts.is_empty());
+        let without_picture = session.undo_memory.holding.bytes();
+        session.run("edit.undo", &json!({})).unwrap();
+
+        assert_eq!(session.project.layouts.len(), 1);
+        let live = session.undo_memory.held(&session.project, &[], &[]);
+        let published = session.undo_memory.holding.bytes();
+        assert!(published >= without_picture, "live still holds the same bytes as the prior snapshot");
+        assert!(live >= picture_bytes as u64, "the live project holds the restored picture");
     }
 
     #[test]
@@ -649,7 +751,7 @@ mod tests {
     #[test]
     fn steps_with_shared_rows_still_count_against_the_budget() {
         let mut session = session(1);
-        session.undo_memory.limit = 2 * (STEP_BYTES + key_buffer_bytes(&allocations(&session.project)));
+        session.undo_memory.limit = 2 * snapshot_overhead(&session);
         let mark = session.notice_mark();
         for visible in [false, true, false, true, false] {
             session.run("layer.visibility", &json!({"layer": "rows", "visible": visible})).unwrap();
@@ -663,7 +765,7 @@ mod tests {
     #[test]
     fn shared_snapshots_are_counted_once_and_dropping_is_said_once() {
         let mut session = session(1024);
-        let overhead = STEP_BYTES + key_buffer_bytes(&allocations(&session.project));
+        let overhead = snapshot_overhead(&session);
         session.undo_memory.limit = (2 << 10) + 3 * overhead;
         let mark = session.notice_mark();
         for visible in [false, true] {
@@ -897,11 +999,15 @@ mod tests {
         let readers = session.undo_memory.readers();
         let one = readers.retain(vec![key.clone()]);
         let two = readers.retain(vec![key.clone(), key.clone()]);
-        assert_eq!(session.undo_memory.held(&session.project, &[], &[]), size, "live and duplicate readers share rows");
+        assert_eq!(
+            session.undo_memory.held(&session.project, &[], &[]),
+            size + owned_buffer_bytes(&session.project) as u64,
+            "live and duplicate readers share rows"
+        );
         edit(&mut session, &"b".repeat(4096));
         session.clear_history();
         let live = session.map().layer_by_name("rows").unwrap().dataset.features.clone();
-        let live_size = session.undo_memory.rows_bytes(&live);
+        let live_size = session.undo_memory.rows_bytes(&live) + owned_buffer_bytes(&session.project) as u64;
         assert!(session.undo_memory.estimates.contains_key(&(key.as_ptr() as usize)), "reader-only size stays cached");
         assert_eq!(session.undo_memory.held(&session.project, &[], &[]), size + live_size);
         drop((one, first));
@@ -921,7 +1027,8 @@ mod tests {
         let live = session.map().layer_by_name("rows").unwrap().dataset.features.clone();
         let size = session.undo_memory.rows_bytes(&live);
         // Room for current rows and their copy, but not the old rows the reader still needs.
-        session.undo_memory.memory = Some(((2 * size + 64) * 4).div_ceil(3) + 4);
+        let open = super::Budget::default().held(&session.project, &[], &[]);
+        session.undo_memory.memory = Some(((open + size + 64) * 4).div_ceil(3) + 4);
         let p = json!({"layer":"rows", "row":0, "field":"text", "value":"c"});
         let error = session.run("edit.setValue", &p).unwrap_err();
         assert!(error.contains("not enough memory to edit rows"), "{error}");
