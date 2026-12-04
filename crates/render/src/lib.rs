@@ -4601,8 +4601,9 @@ fn footprint_middle(g: &Geometry) -> Option<Coord> {
 /// rows (`Warp::band`, nearest band first): a middle below the view in the nearest band, one past
 /// the horizon in the farthest. There it reads the mask the band draws the layer's ground with
 /// (inside its mask layer's polygons, where its mask raster's values show it, left of the band's
-/// swipe divider); a middle past the band's picture isn't read and stands up, as every feature
-/// did before its ground was read, rather than reading the picture's edge. A feature across the mask's
+/// swipe divider). A middle past the band's picture, on a row the next band also fills (the
+/// warp's slack), is read in that band; one past every band's picture isn't read and stands up,
+/// as every feature did before its ground was read, rather than reading a picture's edge. A feature across the mask's
 /// edge so stands up whole or not at all. Each band is grown by `margin` (a fraction of its size
 /// on every side), as a moving view's drape grows its bands ([`render_tilt_drape`]), so a feature
 /// the drape shows past the view's edge reads its own ground; with `drape` (its `max_side`), each
@@ -4715,7 +4716,7 @@ fn standing(
         for (id, mask) in &masks {
             let (Some(l), Some((_, at, shown))) = (map.layer(*id), reads.iter_mut().find(|(m, ..)| m == id)) else { continue };
             let data = mask.data();
-            for (i, ((g, a), s)) in l.projected_cache().iter().zip(at.iter()).zip(shown.iter_mut()).enumerate() {
+            for (i, ((g, a), s)) in l.projected_cache().iter().zip(at.iter_mut()).zip(shown.iter_mut()).enumerate() {
                 if i % cancel::EVERY == 0 && cancel::requested() {
                     return None;
                 }
@@ -4729,7 +4730,14 @@ fn standing(
                     continue;
                 }
                 if !(0.0..f64::from(w)).contains(&px) || !(0.0..f64::from(h)).contains(&py) {
-                    *s = true;
+                    // The warp's slack gives a middle on the far edge's row to the nearer band, whose
+                    // picture may stop short of it: the next band, whose rows hold it, reads it.
+                    let (_, row) = view.camera.to_screen(p, view.width, view.height);
+                    let next = usize::from(bi) + 1;
+                    match u8::try_from(next) {
+                        Ok(n) if rows.get(next).is_some_and(|(top, bottom)| row >= *top && row < *bottom) => *a = n,
+                        _ => *s = true,
+                    }
                     continue;
                 }
                 let (x, y) = (px.floor() as usize, py.floor() as usize);
@@ -16544,6 +16552,46 @@ mod tests {
         let view = View { width: 400.0, height: 300.0, pixels_per_point: 1.0, camera, sky: false };
         let shown = standing(&mut m, &view, TILT_DRAPE_MARGIN, None, false, &mut None).unwrap().remove(&id).unwrap();
         assert_eq!(shown, vec![false, true], "the block in view reads its ground; the one far past it stands");
+    }
+
+    /// Every middle in the view is read on some band's picture (#3333): one the warp's slack gives
+    /// to a band whose picture stops short of it is read in the next band, so with all its ground
+    /// hidden none of a column of blocks across the bands stands up.
+    #[test]
+    fn a_middle_in_the_warps_slack_is_read_in_the_next_band() {
+        let c = Coord::new;
+        let tiny =
+            |x: f64, y: f64| Geometry::Polygon(vec![vec![vec![c(x, y), c(x + 1e-4, y), c(x + 1e-4, y + 1e-4), c(x, y + 1e-4), c(x, y)]]]);
+        let mut m = Map::new("Map");
+        m.basemap = rustgis_map::Basemap::Blank;
+        // The mask is far away: the layer's ground shows nowhere in the view.
+        let mut district = Dataset::new("district", GeometryType::Polygon, vec![]);
+        district.push(Some(Geometry::Polygon(vec![vec![vec![c(80.0, 80.0), c(81.0, 80.0), c(81.0, 81.0), c(80.0, 80.0)]]])), vec![]);
+        let district = m.add_dataset(district);
+        if let Some(l) = m.layer_mut(district) {
+            l.visible = false;
+        }
+        let camera = Camera { center: c(0.0, 0.0), res: 2_000.0, bearing: 0.0, pitch: 65.0 };
+        let view = View { width: 400.0, height: 300.0, pixels_per_point: 1.0, camera, sky: false };
+        // A block on every tenth of a row of the screen, up the middle of the view.
+        let mut d = Dataset::new("blocks", GeometryType::Polygon, vec![]);
+        let mut on_screen = Vec::new();
+        for k in 0..3000 {
+            let sy = 300.0 - f64::from(k) * 0.1;
+            let at = view.camera.to_map(200.0, sy, 400.0, 300.0);
+            let Some(ll) = at.is_finite().then(|| m.flat().inverse(at)).flatten() else { continue };
+            d.push(Some(tiny(ll.x, ll.y)), vec![]);
+            on_screen.push(sy);
+        }
+        let id = m.add_dataset(d);
+        if let Some(l) = m.layer_mut(id) {
+            l.extrusion = Some(rustgis_map::effects::Extrusion { height: 10.0, factor: 1.0, ..Default::default() });
+            l.mask = Some("district".into());
+        }
+        let shown = standing(&mut m, &view, 0.0, None, false, &mut None).unwrap().remove(&id).unwrap();
+        let standing_up: Vec<f64> = shown.iter().zip(&on_screen).filter(|(s, _)| **s).map(|(_, sy)| *sy).collect();
+        assert!(on_screen.len() > 1000, "{} blocks", on_screen.len());
+        assert!(standing_up.is_empty(), "{} stand on hidden ground, at rows {standing_up:?}", standing_up.len());
     }
 
     /// A drape past its size limit draws its bands coarser ([`drape_band`]): a masked layer drawn
