@@ -484,7 +484,7 @@ fn a_locked_legend_keeps_its_levels_through_a_null() {
     update(&mut s, legend, styled).unwrap();
     update(&mut s, legend, json!({"locked": true})).unwrap();
     let before = styles(&s, legend);
-    for key in KEYS.into_iter().chain(SIZE_KEYS) {
+    for key in crate::cmd::layout::LEGEND_LEVEL_KEYS.iter().flat_map(|&(bold, color, size)| [bold, color, size]) {
         let err = update(&mut s, legend, json!({key: null})).expect_err(key);
         assert!(err.contains("locked"), "{key}: {err}");
         assert_eq!(styles(&s, legend), before, "{key}");
