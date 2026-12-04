@@ -2353,8 +2353,9 @@ fn bare_cells_past_the_frames_samples_stop_the_walk_and_are_said() {
 #[test]
 fn a_small_fill_between_cell_middles_is_an_obstacle_under_a_mask_and_on_the_globe() {
     let v = view();
-    // A mask showing the place, then one showing another.
-    for (shown_at, blocked) in [(200.0, true), (600.0, false)] {
+    // A mask showing the place, one showing only from a point past the fill, and one showing
+    // another place.
+    for (shown_at, blocked) in [(200.0, true), (254.0, false), (600.0, false)] {
         let mut m = Map::new("Map");
         let mut d = Dataset::new("area", GeometryType::Polygon, vec![Field::new("name", FieldType::Text)]);
         let ring = square((shown_at, 200.0), 50.0);
@@ -2367,6 +2368,17 @@ fn a_small_fill_between_cell_middles_is_an_obstacle_under_a_mask_and_on_the_glob
         let kept = held(&gathered(&mut m, &v, v));
         assert_eq!(kept.len(), usize::from(blocked), "mask shown at {shown_at}: {kept:?}");
     }
+    // A triangle, under a mask showing only the corner of its box the triangle leaves bare.
+    let mut m = Map::new("Map");
+    let mut d = Dataset::new("area", GeometryType::Polygon, vec![Field::new("name", FieldType::Text)]);
+    let ring = square((202.0, 198.0), 0.8);
+    d.push(Some(Geometry::Polygon(vec![vec![ring.iter().chain(ring.first()).map(|&p| at(&v, p)).collect()]])), vec![Value::Null]);
+    let area = m.add_dataset(d);
+    m.layer_mut(area).unwrap().visible = false;
+    let id = lake(&mut m, &v, &[vec![(197.0, 197.0), (203.0, 203.0), (197.0, 203.0)]], 5);
+    m.layer_mut(id).unwrap().mask = Some("area".into());
+    let kept = held(&gathered(&mut m, &v, v));
+    assert!(kept.is_empty(), "mask over the bare corner: {kept:?}");
     for step in 0..8u8 {
         let mut m = Map::new("Map");
         m.projection = rustgis_map::Projection::Globe;

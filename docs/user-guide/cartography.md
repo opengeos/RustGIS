@@ -711,8 +711,9 @@ Turn labels on per layer (Labeling › Labels › **Label**), then:
   neither a fill nor an outline is no obstacle (a wireframe view outlines them all and fills none).
   The inside is measured on a grid of 8 points, so a label may be kept up to that far from a fill's
   edge, and a part of a fill narrower than that, without an outline, may not be found. A polygon
-  under 8 points across counts as one obstacle over all of it where it is filled, and, unfilled,
-  off the globe and where no layer mask or swipe applies to its layer. An extruded polygon counts
+  under 8 points across (on the globe, as drawn) counts as one obstacle over all of it where it
+  is filled, and, unfilled, off the globe and where no layer mask or swipe applies to its layer.
+  An extruded polygon counts
   by its roof only while the roof isn't raised further than its edge reaches (no height, or a scale
   at which it hardly shows): raised past it, it is no obstacle. The globe, and a tilted view while
   it moves, draw polygons flat. A label never keeps off its own feature's point, line, outline or
