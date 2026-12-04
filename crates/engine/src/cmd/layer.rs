@@ -2186,8 +2186,9 @@ fn add_data(s: &mut Session, p: &Value) -> CmdResult {
 /// for and read after it on the same thread, when it is wanted ([`add_data`]). A file read ahead
 /// looks for its style there whether or not one is beside it now, so one written during the read
 /// isn't read on the window thread when the layer lands (one written after it looked is left
-/// unapplied, as one written after the add); a file read in the command gets a read of its own
-/// only when a style is beside it.
+/// unapplied, as one written after the add). A file opened in the command itself gets a read of
+/// its own only when a style is beside it now: one written between this and the command is read
+/// in the command, beside the file's own opening there, rather than making every such add a read.
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn with_style_beside_ahead(p: &Value, work: Option<super::reads::ReadWork>) -> Option<super::reads::ReadWork> {
     let path = ps(p, "path").filter(|_| b(p, "qgisStyle") != Some(false)).map(str::to_string);

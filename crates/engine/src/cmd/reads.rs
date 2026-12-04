@@ -76,9 +76,9 @@ impl ReadWork {
     /// Data's style read checks before and after its pictures), and fails the whole read: neither
     /// lands.
     pub(crate) fn with_beside<B: Send + 'static>(self, beside: impl FnOnce() -> B + Send + 'static) -> Self {
-        let ReadWork { name, key, work } = self;
-        let work = Box::new(move || Box::new(Beside { inner: work(), beside: Box::new(beside()) }) as Box<dyn Any + Send>);
-        ReadWork { name, key, work }
+        let ReadWork { name, key, work: Work::Blocking(work) } = self;
+        let work = Box::new(move || Box::new(Beside { inner: work(), beside: Box::new(beside()) }) as Answer);
+        ReadWork { name, key, work: Work::Blocking(work) }
     }
 }
 
