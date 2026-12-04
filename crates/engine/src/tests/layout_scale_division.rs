@@ -183,9 +183,10 @@ fn a_fit_beside_a_division_length_is_said_unread() {
 }
 
 /// A bar drawn past its box keeps its own unit label whole: the label goes with the bar, not
-/// shortened to the box it has left.
+/// shortened to the box it has left. The renderer says every unit label it shortens or leaves out
+/// (`unit_cut`, a cut text), so no such notice is no cut.
 #[test]
-fn a_bar_past_its_box_keeps_its_unit_label() {
+fn a_bar_past_its_box_says_no_unit_label_cut() {
     let (s, _) = barred(30.0, json!({"divisions": 2, "divisionValue": 200, "unitLabel": "metres", "unitLabelPosition": "afterLabels"}));
     let unit = s.notices_since(0).iter().filter(|n| n.text.contains("unit label")).count();
     assert_eq!(unit, 0, "{:?}", s.notices_since(0).iter().map(|n| &n.text).collect::<Vec<_>>());
