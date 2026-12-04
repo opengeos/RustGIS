@@ -96,27 +96,40 @@ The choice covers only the assistant built into RustGIS. [Connected agents](#con
 keep their own settings, as do the [agents on this computer](#agents-on-this-computer) that the
 assistant hands tasks to. Handing one a task still asks unless you turned that off for them.
 
-## Chat with an installed agent
+## Choose who answers
 
-On a computer, open the model name at the top of the chat pane and choose an agent under
-**Agents on this computer**. This section appears when RustGIS finds an agent that can run.
-If you install an agent or its adapter while RustGIS is open, open Assistant settings to
-refresh the list. Install `rustgis-cli` beside the desktop app, or use the standard macOS CLI
-installation in [Installation](../installation.md).
+On a computer, the top of the chat pane says who answers. **AI** names it, such as **ChatGPT**,
+**Gemini** or **Ollama**: a service that carries many makers' models, such as OpenRouter or
+Opper, goes by its own name. **Another AI…** opens the settings to set up a different one.
+**Using** says how it is reached and with which model, such as **Your API key** or **Your
+ChatGPT account**. When there is more than one way, it is a menu: choosing one that isn't set up
+yet opens the settings for its key or sign-in. The browser and phone choose in the settings.
 
-Sign in through the agent's own app or terminal first. The agent uses its own account,
-limits and costs. Sending a message starts the agent you chose. The **Let the assistant
-hand tasks to agents on this computer** setting controls delegation by the built-in
-assistant. Claude Code and Codex use the same ACP adapters as agent windows.
+Some accounts only work in their own agent, such as a Google account in Google Antigravity CLI,
+a GitHub Copilot plan in GitHub Copilot CLI and a Cursor plan in Cursor. When RustGIS finds that
+agent on this computer, it is offered here: **Gemini** with **Your Google account**, **GitHub
+Copilot** and **Cursor**. goose and OpenCode, which run the AI you set up in them, appear under
+their own names. Codex, Gemini CLI and Claude Code are not offered here: RustGIS reaches the same
+ChatGPT account and Gemini key itself, and Anthropic's terms don't cover a Claude plan used this
+way. You can still [connect them](#connect-my-agent) or have the assistant
+[hand them tasks](#agents-on-this-computer).
 
-The chat shows the agent's steps and asks for approvals there. **Agent access**
-applies both here and in agent windows. The agent's own shell, files and web access
-follow its permissions. You can undo project edits made through RustGIS commands.
+If you install an agent while RustGIS is open, open Assistant settings to refresh the list.
+Install `rustgis-cli` beside the desktop app, or use the standard macOS CLI installation in
+[Installation](../installation.md).
 
-**Stop** ends the agent session. The next message starts a fresh session. Closing the
-pane or opening another project also ends the session. Open the agent's name in the header
-and choose your model to return to the built-in conversation. The browser and phone use the
-built-in assistant.
+OpenCode's default Build mode cannot confirm Ask or Project folder permissions. Before sending,
+configure OpenCode to start in a mode that asks for approval. An already active Plan mode is
+accepted for read-only work. RustGIS refuses an unrecognized mode instead of assuming it is safe.
+
+Sign in through the agent's own app or terminal first. The agent uses its own account, limits
+and costs. Sending a message starts it. The chat shows the agent's steps and asks for approvals
+there. **Access** applies both here and in agent windows. The agent's own shell, files and web
+access follow its permissions. You can undo project edits made through RustGIS commands.
+
+**Stop** ends the agent session. The next message starts a fresh session. Closing the pane or
+opening another project also ends the session. Choose another AI, or another way under
+**Using**, to return to the built-in conversation.
 
 ## Connect my agent
 

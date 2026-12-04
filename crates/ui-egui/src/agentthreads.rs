@@ -342,7 +342,12 @@ fn stop(app: &mut RustGisApp, id: &str) {
 
 fn stop_relay_if_unused(app: &mut RustGisApp) {
     if app.assistant.threads.count() == 0 && std::mem::take(&mut app.assistant.threads.relay_ours) && !crate::connectui::enabled(app) {
-        let _ = app.run("ui.mcpRelay", serde_json::json!({"stop": true}));
+        // Started for the agents, not asked for: it stops without a notice, as `ui.mcpRelay`
+        // with `stop` does otherwise.
+        crate::connectui::stopped(app);
+        if let Some(relay) = app.relay.take() {
+            relay.stop();
+        }
     }
 }
 
@@ -682,59 +687,318 @@ fn send_to_pane(app: &mut RustGisApp, ctx: &egui::Context) {
     }
 }
 
-/// Draws the model line as a menu when this computer has an agent to choose.
-pub(crate) fn responder_menu(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens, model: &str) -> bool {
-    let current = app.assistant.threads.pane.as_ref().map(|pane| pane.spec);
-    let can_switch = current.is_some() || (!app.assistant.busy() && !app.assistant.waiting_to_send());
-    let (found, _) = app.assistant.agents_found.get_or_insert_with(acp::installed);
-    if found.is_empty() && current.is_none() {
-        return false;
+/// The AI a provider set up in RustGIS runs, as people know it: a maker's AI, or a service that
+/// carries many makers' models, by its own name.
+fn builtin_brand(provider: &str) -> &'static str {
+    match provider {
+        "anthropic" => "Claude",
+        "openai" | "chatgpt" => "ChatGPT",
+        "gemini" => "Gemini",
+        "mistral" => "Mistral",
+        "ollama" | "ollama-cloud" => "Ollama",
+        other => rustgis_assistant::provider::preset(other).map_or("", |p| p.label),
+    }
+}
+
+/// How a provider set up in RustGIS is reached, as the Using line says it: whose account or key
+/// pays, or where the model runs.
+fn builtin_route(provider: &str, base_url: &str) -> &'static str {
+    let here = ["://localhost", "://127.", "://[::1]"].iter().any(|h| base_url.contains(h));
+    match provider {
+        "chatgpt" => "Your ChatGPT account",
+        "ollama-cloud" => "Your Ollama account",
+        "ollama" | "custom" if here => "This computer",
+        "ollama" | "custom" => "Your server",
+        _ => "Your API key",
+    }
+}
+
+/// Who can answer here: the provider set up in RustGIS, and the agents on this computer the
+/// Assistant pane offers ([`AgentSpec::chat`]).
+struct Responders {
+    /// The provider's id, model and address.
+    builtin: Option<(String, String, String)>,
+    agents: Vec<&'static AgentSpec>,
+    current: Option<&'static AgentSpec>,
+}
+
+impl Responders {
+    fn of(app: &mut RustGisApp) -> Self {
+        let current = app.assistant.threads.pane.as_ref().map(|pane| pane.spec);
+        let builtin = app.assistant.config().map(|c| (c.provider.clone(), c.model.clone(), c.base_url.clone()));
+        let (found, _) = app.assistant.agents_found.get_or_insert_with(acp::installed);
+        let agents = found.iter().map(|(spec, _)| *spec).filter(|spec| spec.chat).collect();
+        Responders { builtin, agents, current }
     }
 
-    let shown = current.map_or_else(|| RichText::new(model).small().color(t.text_dim), |spec| RichText::new(spec.label).strong());
-    let mut choose_model = false;
-    let mut choose_agent = None;
+    fn builtin_brand(&self) -> Option<&'static str> {
+        self.builtin.as_ref().map(|(provider, _, _)| builtin_brand(provider))
+    }
+
+    /// Each AI once: the one set up here first, then the agents' in their order.
+    fn brands(&self) -> Vec<&'static str> {
+        let mut brands: Vec<&'static str> = self.builtin_brand().into_iter().collect();
+        for spec in &self.agents {
+            if !brands.contains(&spec.brand) {
+                brands.push(spec.brand);
+            }
+        }
+        brands
+    }
+
+    /// The AI answering now.
+    fn brand(&self) -> Option<&'static str> {
+        self.current.map(|spec| spec.brand).or(self.builtin_brand())
+    }
+}
+
+/// Whether the Assistant pane offers an agent on this computer to chat with.
+pub(crate) fn offers_agents(app: &mut RustGisApp) -> bool {
+    !Responders::of(app).agents.is_empty()
+}
+
+/// A choice in the menus: a provider set up in RustGIS, an agent, or the settings, to set up
+/// another AI.
+enum Pick {
+    Provider(&'static str),
+    Agent(&'static AgentSpec),
+    Settings,
+}
+
+fn pick(app: &mut RustGisApp, ui: &Ui, pick: Option<Pick>) {
+    let Some(pick) = pick else { return };
+    use_builtin(app);
+    match pick {
+        Pick::Provider(id) => {
+            let Some(before) = app.assistant.config().cloned() else { return };
+            if before.provider != id {
+                let mut cfg = before.clone();
+                let remembered = app.assistant.remember_key;
+                crate::assistant::choose_provider(app, &mut cfg, id, ui.ctx());
+                // Not set up yet: its key or sign-in is asked for.
+                let missing = cfg.missing().is_some();
+                crate::assistant::apply_settings(app, cfg, (before, remembered), ui.ctx());
+                if missing && !app.assistant.settings {
+                    crate::assistant::toggle_settings(app);
+                }
+            }
+        }
+        Pick::Agent(spec) => {
+            app.connect.view = false;
+            app.assistant.threads.pane = Some(Pane::new(spec, app.session.opened));
+        }
+        Pick::Settings if !app.assistant.settings => crate::assistant::toggle_settings(app),
+        Pick::Settings => {}
+    }
+    ui.ctx().request_repaint();
+}
+
+/// A header line's name (AI, Using, Access), as wide as the widest, so their menus line up.
+fn header_label(ui: &mut Ui, t: &Tokens, text: &str) -> egui::Response {
+    let font = egui::TextStyle::Small.resolve(ui.style());
+    let widest = [tl!("AI"), tl!("Using"), tl!("Access")]
+        .into_iter()
+        .map(|name| ui.fonts_mut(|f| f.layout_no_wrap(name.to_owned(), font.clone(), t.text_dim).size().x))
+        .fold(0.0, f32::max);
+    let response = ui.label(RichText::new(text).small().color(t.text_dim));
+    ui.add_space((widest - response.rect.width()).max(0.0));
+    response
+}
+
+fn agent_hint(spec: &AgentSpec) -> String {
+    crate::i18n::fmt(
+        "Runs {agent} on this computer. Its own sign-in, limits and costs apply. Its shell, files and web access follow its permissions.",
+        &[("agent", spec.label)],
+    )
+}
+
+fn can_switch(app: &RustGisApp) -> bool {
+    app.assistant.threads.pane.is_some() || (!app.assistant.busy() && !app.assistant.waiting_to_send())
+}
+
+/// Draws which AI answers as a menu, with [`route_line`] under it; false when there is nothing
+/// to choose from, and the model line stays as it was.
+pub(crate) fn responder_menu(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens, model: &str) -> bool {
+    let who = Responders::of(app);
+    let Some(shown) = who.brand() else {
+        if who.agents.is_empty() {
+            return false;
+        }
+        // Nothing set up in RustGIS: the agents, and the way to set it up.
+        return brand_menu(app, ui, t, &who, model);
+    };
+    brand_menu(app, ui, t, &who, tl!(shown))
+}
+
+fn brand_menu(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens, who: &Responders, shown: &str) -> bool {
+    let can_switch = can_switch(app);
+    let current = who.brand();
+    let mut chosen = None;
+    header_label(ui, t, tl!("AI"));
     egui::ComboBox::from_id_salt("assistant_responder")
-        .selected_text(shown)
+        .selected_text(RichText::new(shown).strong())
         .width(0.0)
         .truncate()
-        .height(260.0)
+        .height(300.0)
         .show_ui(ui, |ui| {
-            choose_model = ui.selectable_label(current.is_none(), model).clicked();
-            if !found.is_empty() {
-                ui.separator();
-                ui.label(RichText::new(tl!("Agents on this computer")).small().color(t.text_dim));
-                let font = egui::TextStyle::Button.resolve(ui.style());
-                for (spec, _) in found {
-                    let selected = current.is_some_and(|selected| selected.id == spec.id);
-                    let mut label = egui::text::LayoutJob::default();
-                    label.append(spec.label, 0.0, egui::TextFormat::simple(font.clone(), egui::Color32::PLACEHOLDER));
-                    label.append(tl!("— uses its own sign-in"), 6.0, egui::TextFormat::simple(font.clone(), t.text_dim));
-                    if ui.add_enabled(can_switch, egui::Button::selectable(selected, label)).accessible_name(spec.label).clicked()
-                        && !selected
-                    {
-                        choose_agent = Some(*spec);
-                    }
+            for brand in who.brands() {
+                let selected = current == Some(brand);
+                let response = ui.add_enabled(can_switch, egui::Button::selectable(selected, tl!(brand)));
+                let response = match who.agents.iter().find(|s| s.brand == brand && s.account.is_empty()) {
+                    Some(spec) => response.on_hover_text(agent_hint(spec)),
+                    None => response,
+                };
+                if response.clicked() && !selected {
+                    chosen = match &who.builtin {
+                        Some((provider, _, _)) if builtin_brand(provider) == brand => {
+                            rustgis_assistant::provider::preset(provider).map(|p| Pick::Provider(p.id))
+                        }
+                        _ => who.agents.iter().find(|s| s.brand == brand).copied().map(Pick::Agent),
+                    };
                 }
+            }
+            ui.separator();
+            if ui.add_enabled(can_switch, egui::Button::selectable(false, tl!("Another AI…"))).clicked() {
+                chosen = Some(Pick::Settings);
             }
         })
         .response
-        .accessible_name(tl!("Who answers"));
-
-    if choose_model {
-        if current.is_some() {
-            use_builtin(app);
-            ui.ctx().request_repaint();
-        } else {
-            crate::assistant::toggle_settings(app);
-        }
-    } else if let Some(spec) = choose_agent {
-        use_builtin(app);
-        app.connect.view = false;
-        app.assistant.threads.pane = Some(Pane::new(spec, app.session.opened));
-        ui.ctx().request_repaint();
-    }
+        .accessible_name(tl!("Who answers"))
+        .on_hover_text(who.current.map_or_else(|| tl!("Choose the AI that answers.").to_owned(), agent_hint));
+    pick(app, ui, chosen);
     true
+}
+
+/// Draws how the AI answering is reached, under [`responder_menu`]: whose account or key, and the
+/// model when it is set up in RustGIS. A menu when there is more than one way; nothing for an agent
+/// that runs the AI it is set up with, and with `menu_only` (a short pane), nothing unless it is a menu.
+/// `indent` lines it up with the AI line when something comes before that.
+pub(crate) fn route_line(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens, menu_only: bool, indent: f32) {
+    let who = Responders::of(app);
+    let Some(brand) = who.brand() else { return };
+    let can_switch = can_switch(app);
+    let font = egui::TextStyle::Button.resolve(ui.style());
+    let job = |route: &str, model: &str| {
+        let mut job = egui::text::LayoutJob::default();
+        job.append(route, 0.0, egui::TextFormat::simple(font.clone(), egui::Color32::PLACEHOLDER));
+        if !model.is_empty() {
+            job.append(&format!(" · {model}"), 0.0, egui::TextFormat::simple(font.clone(), t.text_dim));
+        }
+        job
+    };
+    // The providers that run this AI, as RustGIS reaches them; the one set up shows its model.
+    let (set_up, model, base) = who.builtin.clone().unwrap_or_default();
+    let providers: Vec<_> = rustgis_assistant::PRESETS
+        .iter()
+        .filter(|p| builtin_brand(p.id) == brand && rustgis_assistant::provider::usable_choice(p.id, false))
+        .map(|p| {
+            let (route, model) =
+                if p.id == set_up { (builtin_route(p.id, &base), model.as_str()) } else { (builtin_route(p.id, p.base_url), "") };
+            (p.id, tl!(route), model)
+        })
+        .collect();
+    let agents: Vec<_> = who.agents.iter().filter(|s| s.brand == brand).copied().collect();
+    let current = match who.current {
+        Some(spec) => job(tl!(spec.account), ""),
+        None => providers.iter().find(|(id, _, _)| *id == set_up).map_or_else(|| job("", ""), |(_, route, model)| job(route, model)),
+    };
+    let menu = providers.len() + agents.len() >= 2;
+    if current.text.is_empty() || (menu_only && !menu) {
+        return;
+    }
+    let mut chosen = None;
+    ui.horizontal(|ui| {
+        ui.add_space(indent);
+        header_label(ui, t, tl!("Using"));
+        if !menu {
+            let response = ui.add(egui::Label::new(current).truncate());
+            if let Some(spec) = who.current {
+                response.on_hover_text(agent_hint(spec));
+            }
+            return;
+        }
+        egui::ComboBox::from_id_salt("assistant_route")
+            .selected_text(current)
+            .width(0.0)
+            .truncate()
+            .show_ui(ui, |ui| {
+                for (id, route, model) in &providers {
+                    let selected = who.current.is_none() && *id == set_up;
+                    if ui.add_enabled(can_switch, egui::Button::selectable(selected, job(route, model))).accessible_name(*route).clicked()
+                        && !selected
+                    {
+                        chosen = Some(Pick::Provider(id));
+                    }
+                }
+                for spec in agents {
+                    let selected = who.current.is_some_and(|c| c.id == spec.id);
+                    let name = tl!(spec.account);
+                    if ui
+                        .add_enabled(can_switch, egui::Button::selectable(selected, job(name, "")))
+                        .accessible_name(name)
+                        .on_hover_text(agent_hint(spec))
+                        .clicked()
+                        && !selected
+                    {
+                        chosen = Some(Pick::Agent(spec));
+                    }
+                }
+            })
+            .response
+            .accessible_name(tl!("How it answers"))
+            .on_hover_text(who.current.map_or_else(|| tl!("Choose the account or key to use.").to_owned(), agent_hint));
+    });
+    pick(app, ui, chosen);
+}
+
+/// The agent's access, as the built-in assistant's: a menu, with what each level allows on hover.
+/// The level picked, if one was.
+fn agent_access_row(ui: &mut Ui, t: &Tokens, level: AssistantAccess) -> Option<AssistantAccess> {
+    let mut picked = None;
+    let choices = [
+        (AssistantAccess::Ask, tl!("Ask"), tl!("Project edits run. Files, the internet, SQL, scripts and plugins ask.")),
+        (
+            AssistantAccess::ProjectFolder,
+            tl!("Project folder"),
+            tl!("Also opens supported files and creates new exports in the saved project's folder."),
+        ),
+        (
+            AssistantAccess::Full,
+            tl!("Full access"),
+            tl!(
+                "Also uses files, the internet, scripts and installed plugins until RustGIS closes. Protected files, SQL and changes to app settings still ask."
+            ),
+        ),
+    ];
+    ui.horizontal(|ui| {
+        let label = header_label(ui, t, tl!("Access"));
+        let (_, name, hint) = choices.iter().find(|(l, _, _)| *l == level).copied().unwrap_or(choices[0]);
+        egui::ComboBox::from_id_salt("agent_access")
+            .selected_text(name)
+            .width(0.0)
+            .show_ui(ui, |ui| {
+                for (value, name, hint) in choices {
+                    if ui
+                        .selectable_label(level == value, name)
+                        .on_hover_text(crate::i18n::fmt(
+                            "RustGIS actions: {access} The agent's own shell, files and web access follow its permissions.",
+                            &[("access", hint)],
+                        ))
+                        .clicked()
+                        && level != value
+                    {
+                        picked = Some(value);
+                    }
+                }
+            })
+            .response
+            .labelled_by(label.id)
+            .on_hover_text(crate::i18n::fmt(
+                "RustGIS actions: {access} The agent's own shell, files and web access follow its permissions.",
+                &[("access", hint)],
+            ));
+    });
+    picked
 }
 
 /// Draws the selected local agent's conversation in place of the built-in one.
@@ -758,8 +1022,8 @@ pub(crate) fn show_pane(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) -> bool {
                 });
             });
         });
-        ui.label(RichText::new(tl!("Uses its own sign-in, limits and costs.")).small().color(t.text_dim));
-        access = crate::assistant::outside_access_picker(ui, tl!("Agent access"), app.assistant.agents_access);
+        route_line(app, ui, t, false, 0.0);
+        access = agent_access_row(ui, t, app.assistant.agents_access);
         if app.assistant.agents_access == AssistantAccess::Full {
             ui.label(
                 RichText::new(tl!("The agent's requests that offer a one-time approval are allowed automatically.")).small().color(t.red),
@@ -802,6 +1066,9 @@ pub(crate) fn show_pane(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) -> bool {
         |ui| {
             frame.show(ui, |ui| {
                 ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Wrap);
+                if spec.id == "opencode" && pane.chat.feed.is_empty() {
+                    ui.label(tl!("Before sending, set an approval mode in OpenCode. Its default Build mode cannot confirm Ask or Project folder permissions."));
+                }
                 pane.chat.transcript(ui, t);
                 if let Some(run) = &pane.run {
                     pane.chat.approvals(ui, t, &app.session.registry, run);
@@ -859,9 +1126,13 @@ mod tests {
         }
     }
 
-    fn assistant_harness(mut app: RustGisApp) -> Harness<'static, RustGisApp> {
+    fn assistant_harness(app: RustGisApp) -> Harness<'static, RustGisApp> {
+        harness_with(app, "custom")
+    }
+
+    fn harness_with(mut app: RustGisApp, provider: &str) -> Harness<'static, RustGisApp> {
         app.connect.detected = Some(Vec::new());
-        let config = rustgis_assistant::Config { model: "map-helper".into(), ..rustgis_assistant::Config::from_env("custom") };
+        let config = rustgis_assistant::Config { model: "map-helper".into(), ..rustgis_assistant::Config::from_env(provider) };
         app.assistant.agent = Some(rustgis_assistant::Agent::new(config, &app.session));
         app.assistant.loaded = true;
         app.run("ui.pane.assistant", Value::Null).unwrap();
@@ -876,17 +1147,56 @@ mod tests {
     }
 
     #[test]
-    fn no_runnable_agent_keeps_the_model_line_as_the_settings_shortcut() {
+    fn another_ai_is_set_up_in_the_settings() {
         let mut app = RustGisApp::with_sample();
         let (_, need_node) = installed_fixture();
         app.assistant.agents_found = Some((Vec::new(), need_node));
         let mut h = assistant_harness(app);
         h.run_steps(3);
-        assert!(h.query_by_label("Who answers").is_none());
-        assert!(h.query_by_label("Agents on this computer").is_none());
-        h.get_by_label("OpenAI-compatible · map-helper").click();
+        assert!(h.query_by_label("How it answers").is_none(), "one way to reach it");
+        h.get_by_label("Who answers").click();
+        h.run_steps(3);
+        h.get_by_label("Another AI…").click();
         h.run_steps(3);
         assert!(h.state().assistant.settings);
+    }
+
+    #[test]
+    fn each_ai_is_listed_once_and_reached_through_the_using_menu() {
+        let mut app = RustGisApp::with_sample();
+        let ids = ["claude-code", "codex", "gemini", "antigravity", "goose"];
+        let found = ids.map(|id| (AgentSpec::from_id(id).unwrap(), vec!["fixture".to_owned()]));
+        app.assistant.agents_found = Some((found.to_vec(), Vec::new()));
+        let mut h = harness_with(app, "openai");
+        h.run_steps(3);
+        h.get_by_label("Who answers").click();
+        h.run_steps(3);
+        h.get_by_label("goose");
+        assert!(h.query_by_label("Claude").is_none(), "Claude Code isn't offered here");
+        h.get_by_label("Who answers").click();
+        h.run_steps(3);
+        assert!(h.query_by_label("goose").is_none(), "the menu closed");
+        // ChatGPT through RustGIS: a key or the ChatGPT sign-in, not Codex.
+        h.get_by_label("How it answers").click();
+        h.run_steps(3);
+        h.get_by_label("Your API key");
+        h.get_by_label("Your ChatGPT account").click();
+        h.run_steps(3);
+        assert_eq!(h.state().assistant.config().map(|c| c.provider.as_str()), Some("chatgpt"));
+        assert!(h.state().assistant.settings, "not signed in: the sign-in is asked for");
+        assert!(h.state().assistant.threads.pane.is_none());
+        // Opening the settings looks for agents again; the fixture stands in for them.
+        h.state_mut().assistant.agents_found = Some((found.to_vec(), Vec::new()));
+        // Gemini: Antigravity with the Google account, or a Gemini key in RustGIS; not Gemini CLI.
+        h.get_by_label("Who answers").click();
+        h.run_steps(3);
+        h.get_by_label("Gemini").click();
+        h.run_steps(3);
+        assert_eq!(h.state().assistant.threads.pane.as_ref().map(|p| p.spec.id), Some("antigravity"));
+        h.get_by_label("How it answers").click();
+        h.run_steps(3);
+        h.get_by_label("Your API key");
+        assert!(h.query_by_label("Your Gemini API key").is_none(), "Gemini CLI isn't offered here");
     }
 
     #[test]
@@ -983,13 +1293,13 @@ mod tests {
         assert!(!h.state().assistant.local_agents);
         h.get_by_label("Who answers").click();
         h.run_steps(3);
-        h.get_by_label("Agents on this computer");
-        assert!(h.query_by_label("Codex").is_none(), "missing agent");
-        assert!(h.query_by_label("Claude Code").is_none(), "adapter cannot run without Node.js");
+        h.get_by_label("OpenAI-compatible");
+        assert!(h.query_by_label("ChatGPT").is_none(), "missing agent");
         h.get_by_label("goose").click();
         h.run_steps(3);
         assert!(in_pane(h.state()));
-        h.get_by_label("Agent access");
+        assert!(h.query_by_label("How it answers").is_none(), "goose runs the AI set up in it");
+        h.get_by_role_and_label(egui::accesskit::Role::ComboBox, "Access");
         assert!(h.query_by_label("Assistant settings").is_none());
 
         // Submit a prepared child in place of a user's installed executable. The pane must
@@ -1070,7 +1380,7 @@ mod tests {
         );
         h.get_by_label("Who answers").click();
         h.run_steps(3);
-        h.get_by_label("OpenAI-compatible · map-helper").click();
+        h.get_by_label("OpenAI-compatible").click();
         h.run_steps(3);
         assert!(!in_pane(h.state()));
         assert_eq!(h.state().assistant.input, "Keep this draft");

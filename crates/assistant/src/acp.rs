@@ -21,6 +21,17 @@ pub struct AgentSpec {
     /// The id the model names it by.
     pub id: &'static str,
     pub label: &'static str,
+    /// The AI it runs, as people know it: the name the Assistant pane lists it under, beside the
+    /// same AI set up in RustGIS. An agent that runs whatever AI it is set up with goes by its own.
+    pub brand: &'static str,
+    /// Whose account it answers with, as the Assistant pane says it: "Your Google account". Empty
+    /// for an agent that runs whatever AI it is set up with.
+    pub account: &'static str,
+    /// Whether the Assistant pane offers to chat with it. It does when the agent is the only way
+    /// to use its account, or is the AI the user chose (goose, OpenCode); not when RustGIS reaches
+    /// the same account itself (Codex: the ChatGPT sign-in; Gemini CLI: a Gemini key), nor for
+    /// Claude Code, whose Agent SDK terms need Anthropic's approval for a Claude plan used this way.
+    pub chat: bool,
     /// The agent's own program on the PATH: present when the user has the agent.
     pub program: &'static str,
     /// Arguments that start it in ACP mode (a native ACP agent).
@@ -41,6 +52,9 @@ pub const AGENTS: &[AgentSpec] = &[
     AgentSpec {
         id: "claude-code",
         label: "Claude Code",
+        brand: "Claude",
+        account: "Your Claude account",
+        chat: false,
         program: "claude",
         acp_args: &[],
         adapter: Some(Adapter { program: "claude-agent-acp", package: "@agentclientprotocol/claude-agent-acp@0.92.0" }),
@@ -48,15 +62,64 @@ pub const AGENTS: &[AgentSpec] = &[
     AgentSpec {
         id: "codex",
         label: "Codex",
+        brand: "ChatGPT",
+        account: "Your ChatGPT account",
+        chat: false,
         program: "codex",
         acp_args: &[],
         adapter: Some(Adapter { program: "codex-acp", package: "@agentclientprotocol/codex-acp@2.2.2" }),
     },
-    AgentSpec { id: "gemini", label: "Gemini CLI", program: "gemini", acp_args: &["--acp"], adapter: None },
-    AgentSpec { id: "copilot", label: "GitHub Copilot CLI", program: "copilot", acp_args: &["--acp"], adapter: None },
-    AgentSpec { id: "cursor", label: "Cursor", program: "cursor-agent", acp_args: &["acp"], adapter: None },
-    AgentSpec { id: "opencode", label: "OpenCode", program: "opencode", acp_args: &["acp"], adapter: None },
-    AgentSpec { id: "goose", label: "goose", program: "goose", acp_args: &["acp"], adapter: None },
+    AgentSpec {
+        id: "gemini",
+        label: "Gemini CLI",
+        brand: "Gemini",
+        account: "Your Gemini API key",
+        chat: false,
+        program: "gemini",
+        acp_args: &["--acp"],
+        adapter: None,
+    },
+    AgentSpec {
+        id: "antigravity",
+        label: "Google Antigravity CLI",
+        brand: "Gemini",
+        account: "Your Google account",
+        chat: true,
+        program: "agy",
+        acp_args: &["acp"],
+        adapter: None,
+    },
+    AgentSpec {
+        id: "copilot",
+        label: "GitHub Copilot CLI",
+        brand: "GitHub Copilot",
+        account: "Your GitHub account",
+        chat: true,
+        program: "copilot",
+        acp_args: &["--acp"],
+        adapter: None,
+    },
+    AgentSpec {
+        id: "cursor",
+        label: "Cursor",
+        brand: "Cursor",
+        account: "Your Cursor account",
+        chat: true,
+        program: "cursor-agent",
+        acp_args: &["acp"],
+        adapter: None,
+    },
+    AgentSpec {
+        id: "opencode",
+        label: "OpenCode",
+        brand: "OpenCode",
+        account: "",
+        chat: true,
+        program: "opencode",
+        acp_args: &["acp"],
+        adapter: None,
+    },
+    AgentSpec { id: "goose", label: "goose", brand: "goose", account: "", chat: true, program: "goose", acp_args: &["acp"], adapter: None },
 ];
 
 impl AgentSpec {

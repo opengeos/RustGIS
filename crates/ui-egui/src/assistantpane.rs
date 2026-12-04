@@ -37,8 +37,11 @@ pub fn show(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
     assistant::open(app, ui.ctx());
     let ctx = ui.ctx().clone();
     let busy = app.assistant.busy();
+    #[cfg(not(target_arch = "wasm32"))]
     let short = ui.available_height() < SHORT_PANE;
     // The model and settings, at the top.
+    #[cfg(not(target_arch = "wasm32"))]
+    let mut choosing = false;
     egui::Frame::NONE.inner_margin(egui::Margin::symmetric(10, 6)).show(ui, |ui| {
         ui.horizontal(|ui| {
             let (r, _) = ui.allocate_exact_size(vec2(16.0, 16.0), egui::Sense::hover());
@@ -68,6 +71,7 @@ pub fn show(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
                         && !cfg!(any(target_os = "android", target_os = "ios"))
                         && crate::agentthreads::responder_menu(app, ui, t, &model)
                     {
+                        choosing = true;
                         return;
                     }
                     let label = RichText::new(model).small().color(t.text_dim);
@@ -82,6 +86,12 @@ pub fn show(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
                 });
             });
         });
+        // How the AI is reached, under it; a short pane keeps the row for the composer unless
+        // there is a way to choose.
+        #[cfg(not(target_arch = "wasm32"))]
+        if choosing {
+            crate::agentthreads::route_line(app, ui, t, short, 16.0 + ui.spacing().item_spacing.x);
+        }
         // Connection setup starts from the conversation. Settings and a pending approval in a
         // short pane need that row for the composer.
         #[cfg(not(target_arch = "wasm32"))]
@@ -133,6 +143,7 @@ pub fn show(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
 }
 
 /// A pane under this height is short.
+#[cfg(not(target_arch = "wasm32"))]
 const SHORT_PANE: f32 = 400.0;
 
 /// Below this height, show the compact approval note while another view is open above it.
@@ -3280,7 +3291,10 @@ pub(crate) mod tests {
         h.run_steps(2);
         h.get_by_role_and_label(egui::accesskit::Role::ComboBox, "Access").click();
         h.run_steps(4);
-        h.get_all_by_label("Ask").last().unwrap().click();
+        // The open settings show agents' Ask too: the one in the list is next to the menu.
+        let menu = h.get_by_role_and_label(egui::accesskit::Role::ComboBox, "Access").rect();
+        let near = |n: &egui_kittest::Node<'_>| (n.rect().center().y - menu.center().y).abs();
+        h.get_all_by_label("Ask").min_by(|a, b| near(a).total_cmp(&near(b))).unwrap().click();
         h.run_steps(4);
         assert_eq!(saved.lock().unwrap().get("assistant_access").map(String::as_str), Some("ask"));
     }
