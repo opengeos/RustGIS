@@ -59,6 +59,10 @@ pub struct Elements {
     pub frame_grid: bool,
     /// A decimal comma rather than a point.
     pub comma: bool,
+    /// Whether the decimal mark was picked here, rather than left at the sheet language's.
+    pub comma_chosen: bool,
+    /// The sheet language `comma` was left at (its code), so a change of language moves it along.
+    pub comma_language: &'static str,
     pub north_style: ArrowStyle,
     pub scale_units: ScaleUnits,
     pub scale_style: ScaleBarStyle,
@@ -84,6 +88,8 @@ impl Default for Elements {
             frame_grid: true,
             // The decimal mark the sheet's language writes (#3740).
             comma: sheet_language().comma,
+            comma_chosen: false,
+            comma_language: sheet_language().code,
             north_style: ArrowStyle::default(),
             scale_units: ScaleUnits::default(),
             scale_style: ScaleBarStyle::default(),
@@ -492,9 +498,21 @@ fn advanced_rows(ui: &mut egui::Ui, s: &Session, d: &mut Draft) {
     ui.add_space(4.0);
     ui.label(tl!("Decimal mark"));
     ui.horizontal_wrapped(|ui| {
-        ui.radio_value(&mut d.elements.comma, false, tl!("Point (1.5)"));
-        ui.radio_value(&mut d.elements.comma, true, tl!("Comma (1,5)"));
+        let point = ui.radio_value(&mut d.elements.comma, false, tl!("Point (1.5)")).changed();
+        let comma = ui.radio_value(&mut d.elements.comma, true, tl!("Comma (1,5)")).changed();
+        d.elements.comma_chosen |= point || comma;
     });
+}
+
+impl Elements {
+    /// A decimal mark left at the sheet language's follows it when the interface language
+    /// changes while the wizard is open (#3740); one picked here is kept.
+    pub(crate) fn follow_language(&mut self) {
+        let language = sheet_language();
+        if !self.comma_chosen && self.comma_language != language.code {
+            (self.comma, self.comma_language) = (language.comma, language.code);
+        }
+    }
 }
 
 /// A caption and the list of `all` that picks `value`, off with its reason.
@@ -601,6 +619,25 @@ fn legend_exclude_rows(ui: &mut egui::Ui, s: &Session, d: &mut Draft) {
 mod tests {
     use super::super::harness::*;
     use super::*;
+
+    /// A decimal mark left at the sheet language's follows a change of interface language; one
+    /// picked in the wizard stays (#3740).
+    #[test]
+    fn an_untouched_decimal_mark_follows_the_language() {
+        let previous = crate::i18n::current();
+        let mut left = Elements::default();
+        let mut picked = Elements { comma: true, comma_chosen: true, ..Elements::default() };
+        crate::i18n::set_current(crate::i18n::lang_from_tag("pt").unwrap());
+        left.follow_language();
+        picked.follow_language();
+        let (left_after, left_lang) = (left.comma, left.comma_language);
+        crate::i18n::set_current(previous);
+        assert!(left_after && left_lang == "pt", "left at English's point, it follows Portuguese's comma");
+        assert!(picked.comma, "picked, it stays");
+        picked.comma = false;
+        picked.follow_language();
+        assert!(!picked.comma);
+    }
     use egui::accesskit::Role;
     use egui_kittest::kittest::{NodeT, Queryable};
     use rustgis_engine::data::ogc::Legend;
@@ -1344,6 +1381,7 @@ mod tests {
             scale_bar: false,
             veil: false,
             comma: true,
+            comma_chosen: true,
             ..Elements::default()
         };
         assert_eq!(draft(&h).elements, want);

@@ -207,7 +207,9 @@ pub(in crate::cmd::layout) fn publication_inputs(input: &crate::cmd::InputContex
         }
     }
     // Another map's inset (#3739) is framed by that map's layers.
-    if let Some(other) = ps(p, "locatorMap").and_then(|n| super::publication::locator_map_named(s, n)) {
+    if let Some(other) =
+        ps(p, "locatorMap").filter(|_| locators.contains(&Locator::Inset)).and_then(|n| super::publication::locator_map_named(s, n))
+    {
         inputs.maps.push(other.instance_id());
         inputs.layers.extend(other.layers.iter().filter(|l| other.shows(l)).map(|l| (other.instance_id(), l.id)));
     }
