@@ -3151,13 +3151,8 @@ pub(crate) mod tests {
         }
     }
 
-    #[test]
-    fn undo_assistant_reply_restores_both_edits_and_can_redo() {
-        use egui_kittest::kittest::{NodeT, Queryable};
+    fn undo_reply_provider(app: &mut RustGisApp, messages: impl IntoIterator<Item = serde_json::Value>) {
         use serde_json::json;
-
-        let mut h = chat(Vec::new(), "test");
-        let app = h.state_mut();
         let config = Config {
             provider: "custom".into(),
             base_url: "http://localhost:1/v1".into(),
@@ -3167,12 +3162,28 @@ pub(crate) mod tests {
             ..Config::from_env("custom")
         };
         app.assistant.agent.as_mut().unwrap().config = config;
-        let before = app.session.state();
         let response = |message: serde_json::Value| HttpResponse {
             status: 200,
             body: json!({"choices": [{"message": message, "finish_reason": "stop"}]}).to_string().into_bytes(),
             headers: vec![],
         };
+        let responses: std::cell::RefCell<std::collections::VecDeque<_>> =
+            std::cell::RefCell::new(messages.into_iter().map(response).collect());
+        app.services.http = Some(Box::new(move |request, slot| {
+            if request.method == "POST" {
+                *slot.lock().unwrap() = responses.borrow_mut().pop_front().map(Ok);
+            }
+        }));
+    }
+
+    #[test]
+    fn undo_assistant_reply_restores_both_edits_and_can_redo() {
+        use egui_kittest::kittest::{NodeT, Queryable};
+        use serde_json::json;
+
+        let mut h = chat(Vec::new(), "test");
+        let app = h.state_mut();
+        let before = app.session.state();
         let call = |id: &str, command: &str, params: serde_json::Value| {
             let arguments = json!({"command": command, "params": params}).to_string();
             json!({"id": id, "type": "function", "function": {"name": "run_command", "arguments": arguments}})
@@ -3184,16 +3195,14 @@ pub(crate) mod tests {
             call("b", "layer.rename", json!({"layer": "Countries", "name": "Test countries"})),
             call("c", "share.exportLayer", json!({"layer": "Test cities", "path": exported})),
         ];
-        let responses = std::cell::RefCell::new(std::collections::VecDeque::from([
-            response(json!({"role": "assistant", "tool_calls": [first_call]})),
-            response(json!({"role": "assistant", "tool_calls": calls})),
-            response(json!({"role": "assistant", "content": "Renamed both layers and exported cities."})),
-        ]));
-        app.services.http = Some(Box::new(move |request, slot| {
-            if request.method == "POST" {
-                *slot.lock().unwrap() = responses.borrow_mut().pop_front().map(Ok);
-            }
-        }));
+        undo_reply_provider(
+            app,
+            [
+                json!({"role": "assistant", "tool_calls": [first_call]}),
+                json!({"role": "assistant", "tool_calls": calls}),
+                json!({"role": "assistant", "content": "Renamed both layers and exported cities."}),
+            ],
+        );
         app.run("ui.pane.assistant", json!({"ask": "Rename two layers and export the cities."})).unwrap();
         h.run_steps(6);
         h.get_by_label("Allow").click();
@@ -3215,14 +3224,87 @@ pub(crate) mod tests {
         assert_eq!(h.state().session.state(), before);
         h.get_by_label("This reply is undone. Redo can restore its edits.");
         assert!(exported.is_file());
-        let app = h.state_mut();
-        app.run("edit.redo", json!({})).unwrap();
-        app.run("edit.redo", json!({})).unwrap();
-        assert_eq!(app.session.state(), after);
-        app.session.clear_history();
+        h.state_mut().run("edit.redo", json!({})).unwrap();
         h.run_steps(4);
-        h.get_by_label("Undo history no longer contains the whole reply.");
+        h.get_by_label("Redo the rest of this reply first.");
         assert!(h.get_by_label("Undo this reply").accesskit_node().is_disabled());
+        h.state_mut().run("edit.redo", json!({})).unwrap();
+        assert_eq!(h.state().session.state(), after);
+        h.state_mut().assistant.agent.as_mut().unwrap().config.model.clear();
+        h.run_steps(4);
+        let undo = h.get_by_label("Undo this reply");
+        assert!(!undo.accesskit_node().is_disabled());
+        undo.click();
+        h.run_steps(4);
+        assert_eq!(h.state().session.state(), before);
+        h.state_mut().assistant.agent.as_mut().unwrap().config.model = "test".into();
+        h.state_mut().session.clear_history();
+        h.run_steps(4);
+        assert!(h.query_by_label("Undo this reply").is_none());
+        assert!(h.query_by_label("Undo history no longer contains the whole reply.").is_none());
+    }
+
+    #[test]
+    fn assistant_reply_undo_disappears_on_project_replacement() {
+        use egui_kittest::kittest::Queryable;
+        use serde_json::json;
+
+        let mut h = chat(Vec::new(), "test");
+        let app = h.state_mut();
+        let arguments = json!({"command": "layer.rename", "params": {"layer": "Cities", "name": "Test cities"}}).to_string();
+        undo_reply_provider(
+            app,
+            [
+                json!({"role": "assistant", "tool_calls": [
+                    {"id": "rename", "type": "function", "function": {"name": "run_command", "arguments": arguments}}
+                ]}),
+                json!({"role": "assistant", "content": "Renamed cities."}),
+            ],
+        );
+        app.run("ui.pane.assistant", json!({"ask": "Rename the cities."})).unwrap();
+        h.run_steps(6);
+        h.get_by_label("Undo this reply");
+        h.state_mut().run("project.new", json!({})).unwrap();
+        h.run_steps(4);
+        h.get_by_label("Renamed cities.");
+        assert!(h.query_by_label("Undo this reply").is_none());
+        assert!(h.query_by_label("Undo history no longer contains the whole reply.").is_none());
+    }
+
+    #[test]
+    fn assistant_export_only_reply_says_the_file_stays_without_offering_undo() {
+        use egui_kittest::kittest::Queryable;
+        use serde_json::json;
+
+        let mut h = chat(Vec::new(), "test");
+        let dir = tempfile::tempdir().unwrap();
+        let exported = dir.path().join("cities.csv");
+        let arguments = json!({"command": "share.exportLayer", "params": {"layer": "Cities", "path": exported}}).to_string();
+        let app = h.state_mut();
+        let before = app.session.state();
+        undo_reply_provider(
+            app,
+            [
+                json!({"role": "assistant", "content": "Exporting.", "tool_calls": [
+                    {"id": "export", "type": "function", "function": {"name": "run_command", "arguments": arguments}}
+                ]}),
+                json!({"role": "assistant", "content": "Exported cities."}),
+                json!({"role": "assistant", "content": "The export is a CSV."}),
+            ],
+        );
+        app.run("ui.pane.assistant", json!({"ask": "Export the cities."})).unwrap();
+        h.run_steps(6);
+        h.get_by_label("Allow").click();
+        h.run_steps(6);
+        assert!(exported.is_file());
+        assert_eq!(h.state().session.state(), before);
+        assert!(h.query_by_label("Undo this reply").is_none());
+        h.get_by_label("Any files written by this reply stay where they were saved.");
+        h.state_mut().run("ui.pane.assistant", json!({"ask": "What format is that?"})).unwrap();
+        h.run_steps(6);
+        h.get_by_label("The export is a CSV.");
+        assert_eq!(h.query_all_by_label("Any files written by this reply stay where they were saved.").count(), 1);
+        assert!(h.query_by_label("Undo this reply").is_none());
     }
 
     /// The right pane's width with `entries` in the conversation and `model` as the model's name.

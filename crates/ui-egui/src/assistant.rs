@@ -34,6 +34,7 @@ pub(crate) type Chunks = std::sync::Arc<std::sync::Mutex<Vec<u8>>>;
 pub struct AssistantState {
     pub(crate) agent: Option<Agent>,
     reply_undos: std::collections::BTreeMap<usize, ReplyUndo>,
+    reply_project_starts: u64,
     /// The message being written. While it waits to be sent ([`AssistantState::sending_when_ready`])
     /// it is the message that goes, as it is when the key and its pictures are read.
     pub input: String,
@@ -1048,7 +1049,15 @@ struct ReplyUndo {
     more: bool,
 }
 
+fn sync_reply_history(app: &mut RustGisApp) {
+    if app.assistant.reply_project_starts != app.session.project_starts {
+        app.assistant.reply_undos.clear();
+        app.assistant.reply_project_starts = app.session.project_starts;
+    }
+}
+
 fn remember_reply_edits(app: &mut RustGisApp, agent: &Agent, before: (u64, u64)) {
+    sync_reply_history(app);
     let after = app.session.history_position();
     let turn = agent.turn_start();
     let Some(last) = agent.transcript.get(turn..) else { return };
@@ -1057,7 +1066,8 @@ fn remember_reply_edits(app: &mut RustGisApp, agent: &Agent, before: (u64, u64))
     let replies = &mut app.assistant.reply_undos;
     let previous = replies.last_entry().filter(|entry| entry.get().turn == turn).map(|entry| entry.remove());
     let changed = before.0 != after.0;
-    if previous.is_none() && !changed {
+    let files = agent.turn_touched_files();
+    if previous.is_none() && !changed && !files {
         return;
     }
     let mut edits = previous.unwrap_or(ReplyUndo {
@@ -1070,7 +1080,7 @@ fn remember_reply_edits(app: &mut RustGisApp, agent: &Agent, before: (u64, u64))
         more: false,
     });
     if changed {
-        edits.interrupted |= edits.after != before;
+        edits.interrupted |= edits.after.0 != before.0;
         edits.after = after;
         // A move back in history, or a dropped starting point, cannot be reversed by an
         // Undo jump from the current state.
@@ -1088,7 +1098,7 @@ fn remember_reply_edits(app: &mut RustGisApp, agent: &Agent, before: (u64, u64))
             edits.interrupted = true;
         }
     }
-    edits.files |= agent.turn_touched_files();
+    edits.files |= files;
     replies.insert(index, edits);
 }
 
@@ -1102,8 +1112,12 @@ fn reply_undo_steps(app: &RustGisApp, edits: &ReplyUndo) -> Result<usize, &'stat
     if app.ui.history_jump.is_some() {
         return Err(crate::tl!("Wait for the current history jump to finish."));
     }
-    if !edits.interrupted && app.session.state() == edits.before && app.session.can_redo_to(edits.after.0) {
-        return Err(crate::tl!("This reply is undone. Redo can restore its edits."));
+    if !edits.interrupted && app.session.can_redo_to(edits.after.0) {
+        return Err(if app.session.state() == edits.before {
+            crate::tl!("This reply is undone. Redo can restore its edits.")
+        } else {
+            crate::tl!("Redo the rest of this reply first.")
+        });
     }
     let Some((steps, later)) = app.session.undo_span(edits.before, edits.after.0) else {
         return Err(crate::tl!("Undo history no longer contains the whole reply."));
@@ -1123,10 +1137,6 @@ pub fn reply_undo_button(app: &RustGisApp, ui: &mut egui::Ui, index: usize) -> b
     use crate::i18n;
 
     let Some(edits) = app.assistant.reply_undos.get(&index) else { return false };
-    if app.assistant.config().is_none_or(|cfg| cfg.missing().is_some()) {
-        return false;
-    }
-    let steps = reply_undo_steps(app, edits);
     if !edits.labels.is_empty() {
         ui.horizontal_wrapped(|ui| {
             ui.label(egui::RichText::new(tl!("Project changes")).small().strong());
@@ -1141,6 +1151,10 @@ pub fn reply_undo_button(app: &RustGisApp, ui: &mut egui::Ui, index: usize) -> b
     if edits.files {
         ui.label(egui::RichText::new(tl!("Any files written by this reply stay where they were saved.")).small());
     }
+    if edits.before == edits.after.0 {
+        return false;
+    }
+    let steps = reply_undo_steps(app, edits);
     let button = egui::Button::new(tl!("Undo this reply"));
     let button = if app.chrome.is_some() { button.min_size(egui::vec2(0.0, crate::chrome::FINGER)) } else { button.small() };
     let clicked = ui
@@ -1226,6 +1240,7 @@ pub(crate) fn turned_off(app: &mut RustGisApp) {
 /// Per-frame: responses that arrived, a message waiting or asked for by a command, and settings to
 /// save.
 pub(crate) fn poll(app: &mut RustGisApp, ctx: &egui::Context) {
+    sync_reply_history(app);
     // While the extension is off nothing is sent or run: what is already on its way (a model
     // list, a picture being read) waits for it to be on again. Keys and settings are still kept.
     let on = app.session.extensions().is_on(rustgis_engine::extensions::ASSISTANT.id);
@@ -2000,6 +2015,7 @@ pub(crate) fn start_login(app: &mut RustGisApp, cfg: &mut Config, another: bool)
 
 /// A peer's project cannot inherit a pending approval, provider reply or queued user action.
 pub(crate) fn peer_replaced(app: &mut RustGisApp) {
+    sync_reply_history(app);
     if let Some(agent) = &mut app.assistant.agent {
         agent.project_replaced();
     }
@@ -2008,4 +2024,37 @@ pub(crate) fn peer_replaced(app: &mut RustGisApp) {
     // Not sent into the peer's project: it stays in the box.
     app.assistant.hold();
     app.assistant.always = false;
+}
+
+#[cfg(test)]
+mod reply_undo_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn assistant_reply_interruption_requires_a_change_that_stays() {
+        for undo_user_edit in [true, false] {
+            let mut app = RustGisApp::with_sample();
+            let mut agent = Agent::new(Config::from_env("custom"), &app.session);
+            agent.transcript.push(Entry::Assistant("Renaming layers.".into()));
+            let before = app.session.history_position();
+            app.run("layer.rename", json!({"layer": "Cities", "name": "Test cities"})).unwrap();
+            remember_reply_edits(&mut app, &agent, before);
+
+            app.run("layer.rename", json!({"layer": "Rivers", "name": "User rivers"})).unwrap();
+            if undo_user_edit {
+                app.run("edit.undo", json!({})).unwrap();
+            }
+            let before_second = app.session.history_position();
+            app.run("layer.rename", json!({"layer": "Countries", "name": "Test countries"})).unwrap();
+            remember_reply_edits(&mut app, &agent, before_second);
+
+            let reply = app.assistant.reply_undos.get(&0).unwrap();
+            if undo_user_edit {
+                assert_eq!(reply_undo_steps(&app, reply), Ok(2));
+            } else {
+                assert_eq!(reply_undo_steps(&app, reply), Err("Other changes or history moves interrupted this reply."));
+            }
+        }
+    }
 }
