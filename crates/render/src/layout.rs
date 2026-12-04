@@ -178,9 +178,17 @@ pub fn render_region(layout: &Layout, maps: &mut [Map], dpi: f64, info: &PageInf
     render_page(&part, maps, dpi, info, true, Some(region)).map(|(pm, _)| pm)
 }
 
-/// Whether element `e`'s box, grown by `margin` millimetres, meets `region` (`[x, y, w, h]` mm).
+/// Whether element `e`'s box, as it is turned, grown by `margin` millimetres, meets `region`
+/// (`[x, y, w, h]` mm).
 pub fn meets(e: &rustgis_map::layout::Element, [x, y, w, h]: [f64; 4], margin: f64) -> bool {
-    e.x - margin < x + w && x < e.x + e.w + margin && e.y - margin < y + h && y < e.y + e.h + margin
+    let (ex, ey, ew, eh) = e.bounds();
+    ex - margin < x + w && x < ex + ew + margin && ey - margin < y + h && y < ey + eh + margin
+}
+
+/// How far element `e` is turned when it is drawn upright and placed turned: `None` for one that
+/// isn't turned, and for a text, whose own drawing turns it.
+pub(crate) fn turn_of(e: &rustgis_map::layout::Element) -> Option<f64> {
+    Some(e.rotation()).filter(|d| *d != 0.0 && !matches!(e.kind, ElementKind::Text { .. }))
 }
 
 /// What a page actually drew without, kept separately so legend-only waits redraw only on completion.
@@ -357,19 +365,119 @@ pub(crate) fn render_element(
     source_error: &mut Option<String>,
 ) -> Option<Option<(Pixmap, [f64; 4])>> {
     let Some((own, k, _)) = element_bounds(layout, id, dpi)? else { return Some(None) };
-    let (w, h, _) = page_geometry(layout, dpi);
-    let longer = layout.element(id).map_or(0.0, |e| e.w.max(e.h));
-    let margin = ((PICTURE_MARGIN_MM + longer / 2.0) * k).ceil() as i32;
-    let (pm, area, ink) = with_room(own, (w as i32, h as i32), margin, |area| {
-        let pm = draw_page(layout, maps, page, k, area, Some(id), None, (&mut PagePending::default(), true), source_error)?.into_pixmap();
-        let box_on_area = tiny_skia::IntRect::from_xywh(own.x() - area.x(), own.y() - area.y(), own.width(), own.height())?;
+    let e = layout.element(id)?;
+    // A turned element is drawn upright here and placed turned: whole, even where its upright box
+    // is off the page.
+    let limits = turn_of(e).is_none().then(|| {
+        let (w, h, _) = page_geometry(layout, dpi);
+        (w as i32, h as i32)
+    });
+    let (cut, ink) = element_picture(layout, e, maps, page, k, own, limits, (&mut PagePending::default(), true), source_error)?;
+    let mm = [f64::from(ink.x()) / k, f64::from(ink.y()) / k, f64::from(ink.width()) / k, f64::from(ink.height()) / k];
+    Some(Some((cut, mm)))
+}
+
+/// The margin, in pixels at `k` a millimetre, element `e` is first drawn with round its box
+/// ([`PICTURE_MARGIN_MM`] plus half its longer side).
+fn picture_margin(e: &rustgis_map::layout::Element, k: f64) -> i32 {
+    ((PICTURE_MARGIN_MM + e.w.max(e.h) / 2.0) * k).ceil() as i32
+}
+
+/// Element `e` alone and upright, its box at `own` pixels (`k` a millimetre), cut to its box and
+/// whatever it draws past it, and where that lies in the page's pixels; within a page of
+/// `limits` pixels, when given.
+#[allow(clippy::too_many_arguments)]
+fn element_picture(
+    layout: &Layout,
+    e: &rustgis_map::layout::Element,
+    maps: &mut [Map],
+    page: (&PageInfo, &Env),
+    k: f64,
+    own: tiny_skia::IntRect,
+    limits: Option<(i32, i32)>,
+    (pending, wait_legends): (&mut PagePending, bool),
+    source_error: &mut Option<String>,
+) -> Option<(Pixmap, tiny_skia::IntRect)> {
+    // Without a page to stay in, the page's pixels are counted from far up and left of it, so
+    // none is cut off.
+    const FAR: i32 = 1 << 24;
+    let (far, size) = limits.map_or((FAR, (2 * FAR, 2 * FAR)), |size| (0, size));
+    let moved = |r: tiny_skia::IntRect, by: i32| tiny_skia::IntRect::from_xywh(r.x() + by, r.y() + by, r.width(), r.height());
+    let (pm, area, ink) = with_room(moved(own, far)?, size, picture_margin(e, k), |area| {
+        let at = moved(area, -far)?;
+        let pm = draw_page(layout, maps, page, k, at, Some(e.id), None, (&mut *pending, wait_legends), source_error)?.into_pixmap();
+        let box_on_area = tiny_skia::IntRect::from_xywh(own.x() - at.x(), own.y() - at.y(), own.width(), own.height())?;
         let found = with_ink(&pm, box_on_area)?;
         let on_page = tiny_skia::IntRect::from_xywh(found.x() + area.x(), found.y() + area.y(), found.width(), found.height())?;
         Some((pm, on_page))
     })?;
     let cut = pm.as_ref().clone_rect(tiny_skia::IntRect::from_xywh(ink.x() - area.x(), ink.y() - area.y(), ink.width(), ink.height())?)?;
-    let mm = [f64::from(ink.x()) / k, f64::from(ink.y()) / k, f64::from(ink.width()) / k, f64::from(ink.height()) / k];
-    Some(Some((cut, mm)))
+    Some((cut, moved(ink, -far)?))
+}
+
+/// Element `e`'s box in whole pixels at `k` a millimetre, wherever it lies.
+fn pixel_box(e: &rustgis_map::layout::Element, k: f64) -> Option<tiny_skia::IntRect> {
+    let (x0, y0) = ((e.x * k).floor(), (e.y * k).floor());
+    let (x1, y1) = (((e.x + e.w) * k).ceil(), ((e.y + e.h) * k).ceil());
+    tiny_skia::IntRect::from_xywh(x0 as i32, y0 as i32, (x1 - x0).max(1.0) as u32, (y1 - y0).max(1.0) as u32)
+}
+
+/// Draws element `e` turned `degrees` clockwise about the centre of its box on the page `pm`
+/// (its pixels from `bounds`, `k` a millimetre): drawn upright and alone, then placed turned, as
+/// vectors on a recording canvas. One whose upright drawing passes the page's budget is drawn at
+/// a lower resolution and scaled up. A quarter turn at full resolution is placed on whole pixels
+/// and not filtered.
+#[allow(clippy::too_many_arguments)]
+fn draw_turned(
+    pm: &mut Canvas,
+    layout: &Layout,
+    e: &rustgis_map::layout::Element,
+    degrees: f64,
+    maps: &mut [Map],
+    page: (&PageInfo, &Env),
+    k: f64,
+    bounds: tiny_skia::IntRect,
+    record: Option<&mut Vec<(u32, String)>>,
+    (pending, wait_legends): (&mut PagePending, bool),
+    source_error: &mut Option<String>,
+) -> Option<()> {
+    let side = |mm: f64| mm * k + 2.0 * f64::from(picture_margin(e, k));
+    let lower = (MAX_PIXELS / (side(e.w) * side(e.h))).sqrt().min(1.0);
+    let own_k = k * lower;
+    let own = pixel_box(e, own_k)?;
+    let (cx, cy) = (((e.x + e.w / 2.0) * k) as f32 - bounds.x() as f32, ((e.y + e.h / 2.0) * k) as f32 - bounds.y() as f32);
+    // From the upright drawing's pixels, whose first is at `(x, y)` of the page's own at `own_k`.
+    let place = |x: i32, y: i32| {
+        let up = (1.0 / lower) as f32;
+        tiny_skia::Transform::from_scale(up, up)
+            .post_translate(x as f32 * up - bounds.x() as f32, y as f32 * up - bounds.y() as f32)
+            .post_rotate_at(degrees as f32, cx, cy)
+    };
+    if pm.is_recording() {
+        let margin = picture_margin(e, own_k);
+        let area = tiny_skia::IntRect::from_xywh(
+            own.x() - margin,
+            own.y() - margin,
+            own.width() + 2 * margin as u32,
+            own.height() + 2 * margin as u32,
+        )?;
+        let child = draw_page(layout, maps, page, own_k, area, Some(e.id), record, (pending, wait_legends), source_error)?;
+        pm.place(child, place(area.x(), area.y()), 1.0, rustgis_map::effects::Blend::Normal, None);
+        return Some(());
+    }
+    let (picture, ink) = element_picture(layout, e, maps, page, own_k, own, None, (pending, wait_legends), source_error)?;
+    // A clear pixel round it, so the turned picture's own edges are smoothed as its content is.
+    let mut clear = Pixmap::new(picture.width() + 2, picture.height() + 2)?;
+    clear.draw_pixmap(1, 1, picture.as_ref(), &PixmapPaint::default(), tiny_skia::Transform::identity(), None);
+    let mut at = place(ink.x() - 1, ink.y() - 1);
+    let quarter = lower == 1.0 && degrees.rem_euclid(90.0) == 0.0;
+    if quarter {
+        let [sx, ky, kx, sy, tx, ty] = [at.sx, at.ky, at.kx, at.sy, at.tx, at.ty].map(f32::round);
+        at = tiny_skia::Transform::from_row(sx, ky, kx, sy, tx, ty);
+    }
+    let quality = if quarter { tiny_skia::FilterQuality::Nearest } else { tiny_skia::FilterQuality::Bilinear };
+    pm.draw_pixmap(0, 0, clear.as_ref(), &PixmapPaint { quality, ..PixmapPaint::default() }, at, None);
+    Some(())
 }
 
 /// Draws the box `own` of a `w` × `h` page with `margin` pixels round it, as far as the page goes:
@@ -440,6 +548,15 @@ pub(crate) fn record_element(
 fn element_bounds(layout: &Layout, id: u32, dpi: f64) -> Option<Option<(tiny_skia::IntRect, f64, [f64; 4])>> {
     let e = layout.element(id)?;
     let (w, h, k) = page_geometry(layout, dpi);
+    if turn_of(e).is_some() {
+        // Its upright box, whole, when the turned one is on the page.
+        if !meets(e, [0.0, 0.0, layout.width, layout.height], 0.0) {
+            return Some(None);
+        }
+        let b = pixel_box(e, k)?;
+        let mm = [f64::from(b.x()) / k, f64::from(b.y()) / k, f64::from(b.width()) / k, f64::from(b.height()) / k];
+        return Some(Some((b, k, mm)));
+    }
     let x0 = (e.x * k).floor().clamp(0.0, f64::from(w));
     let y0 = (e.y * k).floor().clamp(0.0, f64::from(h));
     let x1 = ((e.x + e.w) * k).ceil().clamp(0.0, f64::from(w));
@@ -550,6 +667,15 @@ fn draw_page(
         let (x, y, ew, eh) =
             ((e.x * k - f64::from(bounds.x())) as f32, (e.y * k - f64::from(bounds.y())) as f32, (e.w * k) as f32, (e.h * k) as f32);
         let Some(r) = Rect::from_xywh(x, y, ew.max(1.0), eh.max(1.0)) else { continue };
+        // Alone, it is drawn upright: whoever asked for it turns it.
+        if element.is_none()
+            && let Some(degrees) = turn_of(e)
+        {
+            let page = (info, env);
+            let kept = (&mut *pending, wait_legends);
+            draw_turned(&mut pm, layout, e, degrees, maps, page, k, bounds, record.as_deref_mut(), kept, source_error)?;
+            continue;
+        }
         match &e.kind {
             ElementKind::MapFrame { shape, grid, sections, border_color, border_width, .. } => {
                 let Some(&(_, mi, cam, fw, fh)) = frame(e.id) else {

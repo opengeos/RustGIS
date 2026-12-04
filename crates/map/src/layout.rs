@@ -164,6 +164,11 @@ pub struct Element {
     /// layout saved before it draws as it did.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub background: Option<Background>,
+    /// Turned about the centre of its box, in degrees clockwise, as a text's `rotation` turns it
+    /// (a text keeps its own, in its kind; a map frame and a line don't turn). Left out when 0, so
+    /// layouts saved before keep their bytes.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub rotation: f64,
     pub kind: ElementKind,
 }
 
@@ -229,11 +234,21 @@ impl Element {
         (self.x - pad, self.y - pad, self.w + 2.0 * pad, self.h + 2.0 * pad)
     }
 
-    /// How far it is turned about its centre, in degrees clockwise: a text's `rotation`, else 0.
+    /// How far it is turned about its centre, in degrees clockwise: a text's `rotation`, else
+    /// the element's own.
     pub fn rotation(&self) -> f64 {
         match self.kind {
             ElementKind::Text { rotation, .. } => rotation,
-            _ => 0.0,
+            _ => self.rotation,
+        }
+    }
+
+    /// Turns it to `degrees`, kept where its kind keeps it; a map frame and a line don't turn.
+    pub fn set_rotation(&mut self, degrees: f64) {
+        match &mut self.kind {
+            ElementKind::Text { rotation: own, .. } => *own = rotation(degrees),
+            ElementKind::MapFrame { .. } | ElementKind::Line { .. } => {}
+            _ => self.rotation = rotation(degrees),
         }
     }
 
@@ -448,7 +463,19 @@ impl Layout {
         self.next_id = id.saturating_add(1);
         // Templates on tiny pages can compute sizes near zero.
         let (w, h) = (finite_or(w, 1.0).clamp(MIN_ELEMENT_MM, 5000.0), finite_or(h, 1.0).clamp(MIN_ELEMENT_MM, 5000.0));
-        self.elements.push(Element { id, name: name.into(), x, y, w, h, visible: true, locked: false, background: None, kind });
+        self.elements.push(Element {
+            id,
+            name: name.into(),
+            x,
+            y,
+            w,
+            h,
+            visible: true,
+            locked: false,
+            background: None,
+            rotation: 0.0,
+            kind,
+        });
         id
     }
 
@@ -574,6 +601,11 @@ impl Layout {
                     kind => kind.clone(),
                 },
                 ..*e
+            };
+            // A text keeps its turn in its kind, and a map frame and a line don't turn.
+            e.rotation = match e.kind {
+                ElementKind::Text { .. } | ElementKind::MapFrame { .. } | ElementKind::Line { .. } => 0.0,
+                _ => rotation(e.rotation),
             };
             // A bearing past half a turn names the same direction once normalized, and a pitch
             // too small to tilt is drawn flat: neither is a change.

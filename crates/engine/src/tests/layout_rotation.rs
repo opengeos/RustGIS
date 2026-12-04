@@ -1,0 +1,114 @@
+//! Turning a layout element about its centre.
+
+use super::*;
+use rustgis_map::layout::{Element, ElementKind, Layout};
+
+/// A map layout with an element of `kind` added with `params`; its id.
+fn added(kind: &str, mut params: Value) -> (Session, u64) {
+    let mut s = world();
+    s.run("layout.new", &json!({"template": "map"})).unwrap();
+    params["kind"] = json!(kind);
+    let id = s.run("layout.addElement", &params).unwrap()["element"].as_u64().unwrap();
+    (s, id)
+}
+
+fn element(s: &Session, id: u64) -> &Element {
+    s.project.layouts[0].elements.iter().find(|e| u64::from(e.id) == id).unwrap()
+}
+
+fn update(s: &mut Session, id: u64, mut params: Value) -> Result<Value, String> {
+    params["element"] = json!(id);
+    s.run("layout.update", &params)
+}
+
+fn saved(s: &Session) -> Value {
+    serde_json::to_value(&s.project).unwrap()
+}
+
+fn requires_turn(s: &Session) -> bool {
+    saved(s)["requires"].as_array().is_some_and(|r| r.contains(&json!("layout-element-rotation")))
+}
+
+#[test]
+fn a_rectangle_turns_and_the_turn_undoes() {
+    let (mut s, id) = added("rectangle", json!({}));
+    update(&mut s, id, json!({"rotation": 30})).unwrap();
+    assert_eq!(element(&s, id).rotation(), 30.0);
+    assert!(requires_turn(&s));
+    s.run("edit.undo", &json!({})).unwrap();
+    assert_eq!(element(&s, id).rotation(), 0.0);
+    assert!(!requires_turn(&s));
+}
+
+#[test]
+fn every_kind_but_a_map_frame_and_a_line_takes_a_rotation() {
+    for kind in ["rectangle", "ellipse", "legend", "northArrow", "scaleBar", "colorbar"] {
+        let (s, id) = added(kind, json!({"rotation": 90}));
+        assert_eq!(element(&s, id).rotation(), 90.0, "{kind}");
+        assert!(requires_turn(&s), "{kind}");
+    }
+}
+
+#[test]
+fn a_turn_is_kept_within_half_a_turn_each_way() {
+    for (given, kept) in [(450.0, 90.0), (-270.0, 90.0), (-90.0, -90.0)] {
+        let (mut s, id) = added("rectangle", json!({}));
+        update(&mut s, id, json!({"rotation": given})).unwrap();
+        assert_eq!(element(&s, id).rotation(), kept, "{given}");
+    }
+    let (mut s, id) = added("rectangle", json!({}));
+    assert!(update(&mut s, id, json!({"rotation": "x"})).is_err());
+}
+
+#[test]
+fn an_upright_element_saves_no_turn() {
+    let (mut s, id) = added("rectangle", json!({}));
+    let before = serde_json::to_string(&s.project.layouts[0]).unwrap();
+    assert!(!before.contains("rotation"));
+    update(&mut s, id, json!({"rotation": 0})).unwrap();
+    assert_eq!(serde_json::to_string(&s.project.layouts[0]).unwrap(), before);
+}
+
+#[test]
+fn a_map_frame_and_a_line_refuse_a_rotation() {
+    let mut s = world();
+    s.run("layout.new", &json!({"template": "map"})).unwrap();
+    let before = saved(&s);
+    let err = s.run("layout.addElement", &json!({"kind": "line", "rotation": 30})).unwrap_err();
+    assert!(err.contains("map frames and lines"), "{err}");
+    assert_eq!(saved(&s), before);
+    let line = s.run("layout.addElement", &json!({"kind": "line"})).unwrap()["element"].as_u64().unwrap();
+    let frame = u64::from(s.project.layouts[0].first_frame().unwrap());
+    for id in [line, frame] {
+        let before = saved(&s);
+        let err = update(&mut s, id, json!({"rotation": 30})).unwrap_err();
+        assert!(err.contains("map frames and lines"), "{id}: {err}");
+        assert_eq!(saved(&s), before);
+    }
+}
+
+#[test]
+fn a_turned_text_keeps_its_own_turn_and_requires_nothing_new() {
+    let (s, id) = added("text", json!({"text": "A", "rotation": 45}));
+    let ElementKind::Text { rotation, .. } = element(&s, id).kind else { panic!() };
+    assert_eq!(rotation, 45.0);
+    assert_eq!(element(&s, id).rotation(), 45.0);
+    assert!(!requires_turn(&s));
+}
+
+#[test]
+fn a_files_turn_on_a_text_a_line_or_a_map_frame_is_dropped() {
+    let text = r#"{"name":"x","width":200,"height":100,"elements":[
+        {"id":1,"name":"f","x":0,"y":0,"w":50,"h":50,"rotation":30,"kind":{"MapFrame":{"map":"M","center":{"x":0,"y":0},"scale":1e6}}},
+        {"id":2,"name":"l","x":0,"y":0,"w":50,"h":5,"rotation":30,"kind":{"Line":{"color":[0,0,0,255],"width":1}}},
+        {"id":3,"name":"t","x":0,"y":0,"w":50,"h":5,"rotation":30,"kind":{"Text":{"text":"a","size":10,"color":[0,0,0,255],"bold":false}}},
+        {"id":4,"name":"r","x":0,"y":0,"w":50,"h":5,"rotation":450,"kind":{"Rectangle":{"fill":[0,0,0,0],"outline":[0,0,0,255],"width":1}}}]}"#;
+    let mut l: Layout = serde_json::from_str(text).unwrap();
+    l.clamp();
+    let turns: Vec<f64> = l.elements.iter().map(Element::rotation).collect();
+    assert_eq!(turns, [0.0, 0.0, 0.0, 90.0]);
+    let written = serde_json::to_value(&l).unwrap();
+    for i in 0..3 {
+        assert!(written["elements"][i].get("rotation").is_none(), "{i}");
+    }
+}

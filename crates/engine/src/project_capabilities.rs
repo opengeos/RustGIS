@@ -472,6 +472,7 @@ const COMMAND_CAPABILITIES: &[(&str, CommandCheck)] = &[
     ("layout-north-arrow-halo", command_uses_north_arrow_halo),
     ("layout-text-halo", command_uses_text_halo),
     ("layout-legend-halo", command_uses_legend_halo),
+    ("layout-element-rotation", command_uses_element_rotation),
     ("blank-paper", command_uses_blank_paper),
     ("layout-frame-border", command_uses_frame_border),
     ("layout-section", command_uses_section),
@@ -1724,6 +1725,28 @@ fn command_uses_legend_halo(id: &str, params: &Value) -> bool {
     }
 }
 
+/// Whether a layout element other than a text is turned: an older reader would draw it upright.
+fn turned_elements(e: &rustgis_map::layout::Element) -> bool {
+    e.rotation != 0.0
+}
+
+/// A layout command that turns an element other than a text, read as
+/// [`command_uses_north_arrow_font`] reads a north arrow's font.
+fn command_uses_element_rotation(id: &str, params: &Value) -> bool {
+    match id {
+        "layout.addElement" => {
+            let text = params
+                .get("kind")
+                .and_then(Value::as_str)
+                .is_some_and(|k| ["text", "dynamicText"].iter().any(|t| k.trim().eq_ignore_ascii_case(t)));
+            !text && crate::cmd::f(params, "rotation").is_some_and(|v| rustgis_map::layout::rotation(v) != 0.0)
+        }
+        "layout.import" | "report.existingTemplate" => imported_layout_uses(id, params, &["\"rotation\""], turned_elements),
+        "script.run" => params.get("script").and_then(Value::as_str).is_some_and(|s| script_uses(s, command_uses_element_rotation)),
+        _ => false,
+    }
+}
+
 /// Whether a `layout.addElement` of a `kind` element turns its halo on.
 fn adds_with_halo(params: &Value, kind: &str) -> bool {
     params.get("kind").and_then(Value::as_str).is_some_and(|k| k.trim().eq_ignore_ascii_case(kind))
@@ -2379,6 +2402,7 @@ fn layout_capabilities(layouts: &[rustgis_map::layout::Layout]) -> Vec<&'static 
         (elements().any(north_arrows_with_halo), "layout-north-arrow-halo"),
         (elements().any(texts_with_halo), "layout-text-halo"),
         (elements().any(legends_with_halo), "layout-legend-halo"),
+        (elements().any(turned_elements), "layout-element-rotation"),
         (elements().any(|e| e.kind.has_custom_border()), "layout-frame-border"),
         (elements().any(|e| e.kind.has_sections()), "layout-section"),
         (elements().any(|e| e.kind.is_profile()), "layout-profile"),
@@ -2894,6 +2918,9 @@ mod tests {
             "layout-legend-halo" if wanted => {
                 s.run("layout.addElement", &json!({"kind": "legend", "halo": true})).unwrap();
             }
+            "layout-element-rotation" if wanted => {
+                s.run("layout.addElement", &json!({"kind": "rectangle", "rotation": 30})).unwrap();
+            }
             "label-obstacles" if wanted => {
                 let points = rustgis_data::Dataset::new("pts", rustgis_data::GeometryType::Point, Vec::new());
                 let id = s.map_mut().add_dataset(points);
@@ -2922,6 +2949,7 @@ mod tests {
             "layout-north-arrow-halo",
             "layout-text-halo",
             "layout-legend-halo",
+            "layout-element-rotation",
         ];
         let mut listeners = Vec::new();
         for capability in checks {
@@ -3479,6 +3507,7 @@ mod tests {
             (&["layout-north-arrow-halo"], "layout.addElement", json!({"kind": "northArrow", "halo": true})),
             (&["layout-text-halo"], "layout.addElement", json!({"kind": "text", "halo": true})),
             (&["layout-legend-halo"], "layout.addElement", json!({"kind": "legend", "halo": true})),
+            (&["layout-element-rotation"], "layout.addElement", json!({"kind": "rectangle", "rotation": 30})),
         ];
         let mut covered = std::collections::BTreeSet::new();
         for (capability, id, params) in samples {
@@ -3781,6 +3810,7 @@ mod tests {
             "layout-legend-level-size",
             "layout-north-arrow-halo",
             "layout-text-halo",
+            "layout-element-rotation",
             "layout-legend-halo",
             "layout-frame-border",
             "layout-text-size",

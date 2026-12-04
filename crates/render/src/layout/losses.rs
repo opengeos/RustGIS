@@ -502,7 +502,7 @@ pub struct OffPage {
 /// The box element `e` draws in, in millimetres from the page's top left (`x0, y0, x1, y1`): a
 /// line's stroke along its direction (its ends butt, as it is drawn) and its arrowheads, a shape's
 /// or a frame's box grown by half its outline, and its background's box (#2257), padding and half
-/// its outline included, turned with a text's rotation as it is drawn; a background with neither
+/// its outline included, all turned as the element is drawn; a background with neither
 /// fill nor outline to show draws nothing. A text's or a scale bar's own ink is measured where it
 /// is laid out ([`off_page_notice`]), so only its background counts here. `None` when it has no
 /// finite box, or for a text or scale bar without a background that shows.
@@ -560,8 +560,22 @@ fn drawn_box(e: &Element) -> Option<(f64, f64, f64, f64)> {
         }
         _ => Some((x0, y0, x1, y1)),
     };
+    // Turned about the element's centre, its own box takes up the box of its turned corners.
+    let own = own.map(|(x0, y0, x1, y1)| {
+        let (sin, cos) = e.rotation().to_radians().sin_cos();
+        if sin == 0.0 && cos > 0.0 {
+            return (x0, y0, x1, y1);
+        }
+        let turned = [(x0, y0), (x1, y0), (x1, y1), (x0, y1)].map(|(x, y)| {
+            let (dx, dy) = (x - cx, y - cy);
+            (cx + dx * cos - dy * sin, cy + dx * sin + dy * cos)
+        });
+        turned.iter().fold((f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY), |b, p| {
+            (b.0.min(p.0), b.1.min(p.1), b.2.max(p.0), b.3.max(p.1))
+        })
+    });
     // A background fills the element's box and its padding, its corners rounded, its outline
-    // centred on that edge, all turned about the element's centre by a text's rotation.
+    // centred on that edge, all turned about the element's centre.
     let back = e.background.filter(|b| b.fill.a() > 0 || (b.width > 0.0 && b.outline.a() > 0)).map(|b| {
         let pad = if b.padding.is_finite() { b.padding.max(0.0) } else { 0.0 };
         let stroke = if b.width > 0.0 && b.outline.a() > 0 { half(b.width) } else { 0.0 };

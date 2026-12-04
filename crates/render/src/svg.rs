@@ -117,6 +117,12 @@ fn elements(
         // below leaves it out (`draw_page` draws backgrounds only on the whole page).
         background(&mut s, e);
         let (x, y, w, h) = (e.x, e.y, e.w, e.h);
+        // Turned about its box's centre: what is written below, or its picture, is upright. A
+        // text writes its own turn.
+        let turned = crate::layout::turn_of(e);
+        if let Some(degrees) = turned {
+            let _ = writeln!(s, r#"<g transform="rotate({} {} {})">"#, num(degrees), num(x + w / 2.0), num(y + h / 2.0));
+        }
         match &e.kind {
             ElementKind::Text {
                 text: t,
@@ -264,6 +270,9 @@ fn elements(
                         let (_, _, items) = drawing.finish();
                         vectors::items(&mut s, defs, &items)?;
                         s.push_str("</g>\n");
+                        if turned.is_some() {
+                            s.push_str("</g>\n");
+                        }
                         s.push_str("</g>\n");
                         continue;
                     }
@@ -274,6 +283,9 @@ fn elements(
                 s.push_str(&place);
                 as_pictures.push(e.id);
             }
+        }
+        if turned.is_some() {
+            s.push_str("</g>\n");
         }
         s.push_str("</g>\n");
     }

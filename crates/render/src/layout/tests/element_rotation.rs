@@ -1,0 +1,88 @@
+//! Drawing a turned layout element.
+
+use super::*;
+
+/// A 100 × 100 mm page with a black rectangle in (10, 40, 80, 20) mm turned `turn` degrees.
+fn page(turn: f64) -> Layout {
+    let mut l = Layout::new("L", 100.0, 100.0);
+    let black = Rgba::rgb(0, 0, 0);
+    let kind = ElementKind::Rectangle { fill: black, outline: black, width: 0.0, radius: 0.0, dash: None };
+    let id = l.add("Box", (10.0, 40.0, 80.0, 20.0), kind);
+    l.element_mut(id).unwrap().set_rotation(turn);
+    l
+}
+
+/// 254 dpi: ten pixels a millimetre.
+fn png(l: &Layout) -> Pixmap {
+    render(l, &mut [], 254.0, &PageInfo::default()).unwrap()
+}
+
+#[test]
+fn a_quarter_turn_stands_the_box_up_with_no_filtered_pixel() {
+    let pm = png(&page(90.0));
+    assert_eq!(ink_bounds(&pm), (400, 100, 599, 899));
+    assert!(pm.pixels().iter().all(|p| p.red() == 0 || p.red() == 255), "a pixel was filtered");
+}
+
+#[test]
+fn another_turn_inks_the_turned_box() {
+    let pm = png(&page(30.0));
+    assert!(rgb(&pm, 500, 500).0 < 10);
+    // Past the upright box's top, under the turned one; and inside the upright box, off it.
+    assert!(rgb(&pm, 760, 660).0 < 128 && rgb(&pm, 880, 420).0 > 128);
+}
+
+#[test]
+fn the_edges_of_a_turned_box_are_smoothed() {
+    let pm = png(&page(30.0));
+    let smoothed = pm.pixels().iter().filter(|p| (40..216).contains(&p.red())).count();
+    assert!(smoothed > 500, "{smoothed} pixels between black and white");
+}
+
+#[test]
+fn a_box_turned_onto_the_page_from_off_it_is_drawn() {
+    let mut l = page(90.0);
+    // Upright it lies wholly above the page; turned, it reaches down into it.
+    l.elements[0].y = -25.0;
+    let pm = png(&l);
+    assert!(rgb(&pm, 500, 50).0 < 10);
+    assert!(meets(&l.elements[0], [0.0, 0.0, 100.0, 100.0], 0.0));
+    let svg = crate::svg::layout_svg(&l, &mut [], 96.0, &PageInfo::default()).unwrap().0;
+    assert!(svg.contains(r#"transform="rotate(90 50 -15)""#), "{svg}");
+}
+
+#[test]
+fn the_recording_of_a_turned_box_draws_what_its_picture_shows() {
+    let l = page(30.0);
+    let shown = png(&l);
+    let (drawing, _) = render_drawing(&l, &mut [], 254.0, &PageInfo::default()).unwrap();
+    let (_, _, items) = drawing.finish();
+    let items = crate::vector::without_layers(items);
+    assert!(!items.iter().any(|i| matches!(i, crate::vector::Item::Image { .. })), "kept as vectors");
+    let mut replayed = Pixmap::new(shown.width(), shown.height()).unwrap();
+    replayed.fill(tiny_skia::Color::WHITE);
+    crate::vector::replay(&items, &mut replayed, Transform::identity());
+    let differ = shown.pixels().iter().zip(replayed.pixels()).filter(|(a, b)| a.red().abs_diff(b.red()) > 128).count();
+    assert!(differ < 500, "{differ} pixels differ");
+}
+
+#[test]
+fn the_svg_turns_a_box_once_with_its_background() {
+    let mut l = page(30.0);
+    l.elements[0].background = Some(rustgis_map::layout::Background::filled(Rgba::rgb(255, 0, 0)));
+    let svg = crate::svg::layout_svg(&l, &mut [], 96.0, &PageInfo::default()).unwrap().0;
+    // The background's own turn, and one group round the content.
+    assert_eq!(svg.matches(r#"transform="rotate(30 50 50)""#).count(), 2, "{svg}");
+    assert!(svg.contains(r#"<g transform="rotate(30 50 50)">"#), "{svg}");
+}
+
+#[test]
+fn a_turned_box_off_the_page_edge_is_said_by_its_turned_box() {
+    let mut l = page(0.0);
+    l.elements[0].x = 0.0;
+    l.elements[0].w = 100.0;
+    l.elements[0].y = 5.0;
+    assert!(element_off_page(&l, &l.elements[0]).is_none());
+    l.elements[0].set_rotation(90.0);
+    assert!(element_off_page(&l, &l.elements[0]).is_some());
+}
