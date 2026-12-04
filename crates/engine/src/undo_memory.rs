@@ -183,8 +183,8 @@ fn shallow_buffer_bytes(project: &Project) -> usize {
         add(vec_bytes(&layout.guides.y));
     }
     for element in project.layouts.iter().flat_map(|layout| &layout.elements) {
-        if let ElementKind::Picture { image: text, .. } | ElementKind::Text { text, .. } = &element.kind {
-            add(block(text.capacity()));
+        if let ElementKind::Picture { image: payload, .. } | ElementKind::Text { text: payload, .. } = &element.kind {
+            add(block(payload.capacity()));
         }
     }
     for presentation in &project.presentations {
@@ -193,7 +193,7 @@ fn shallow_buffer_bytes(project: &Project) -> usize {
     for page in project.presentations.iter().flat_map(|presentation| &presentation.pages) {
         add(block(page.notes.capacity()));
         match &page.kind {
-            PageKind::Image { image, .. } | PageKind::Blank { text: image, .. } => add(block(image.capacity())),
+            PageKind::Image { image: payload, .. } | PageKind::Blank { text: payload, .. } => add(block(payload.capacity())),
             PageKind::Video { poster: Some(image), .. } => add(block(image.capacity())),
             _ => {}
         }
@@ -1419,29 +1419,53 @@ mod tests {
 
     #[cfg(not(target_arch = "wasm32"))]
     #[test]
-    fn cancelling_a_background_edit_republishes_restored_history() {
+    fn cancelled_or_failed_background_edits_republish_restored_history() {
         use crate::cmd::reads::read_ahead;
-        let mut session = table_session();
-        session.run("edit.undo", &json!({})).unwrap();
-        session.undo_memory.memory = Some(room_for_one_table_copy(&mut session));
-        let p = json!({"table": "calc", "row": 0, "field": "n", "value": 3});
-        let ahead = read_ahead(&mut session, "edit.setValue", &p).ok().unwrap().refresh_table_input(&mut session).ok().unwrap();
-        assert_eq!((session.undo_depth(), session.can_redo()), (0, false));
+        for failed in [false, true] {
+            let mut session = table_session();
+            session.run("edit.undo", &json!({})).unwrap();
+            session.undo_memory.memory = Some(room_for_one_table_copy(&mut session));
+            let field = if failed { "missing" } else { "n" };
+            let p = json!({"table": "calc", "row": 0, "field": field, "value": 3});
+            let ahead = read_ahead(&mut session, "edit.setValue", &p).ok().unwrap().refresh_table_input(&mut session).ok().unwrap();
+            assert_eq!((session.undo_depth(), session.can_redo()), (0, false));
 
-        // Publish the reduced history during an unrelated command while the edit is pending.
-        session.undo_memory.memory = Some(1 << 30);
-        session.run("map.zoomIn", &json!({})).unwrap();
-        let reduced = session.undo_memory.holding.bytes();
-        drop(ahead);
-        session.reclaim_rooms();
-        assert_eq!((session.undo_depth(), session.can_redo()), (2, true));
-        let restored = session.undo_memory.held(&session.project, &session.undo, &session.redo);
-        assert!(restored > reduced);
-        assert_eq!(session.undo_memory.holding.bytes(), restored);
+            // Publish the reduced history during an unrelated command while the edit is pending.
+            session.undo_memory.memory = Some(1 << 30);
+            session.run("map.zoomIn", &json!({})).unwrap();
+            let reduced = session.undo_memory.holding.bytes();
+            if failed {
+                // The worker fails before copying, so landing must return its set-aside history.
+                let read = ahead.run(&rustgis_analysis::control::Control::stoppable()).unwrap();
+                let error = session.finish_read(read).unwrap_err();
+                assert!(error.contains("no field named 'missing'"), "{error}");
+            } else {
+                drop(ahead);
+                session.reclaim_rooms();
+            }
+            assert_eq!((session.undo_depth(), session.can_redo()), (2, true));
+            let restored = session.undo_memory.held(&session.project, &session.undo, &session.redo);
+            assert!(restored > reduced);
+            assert_eq!(session.undo_memory.holding.bytes(), restored, "failed: {failed}");
+        }
     }
 
     #[test]
     fn cancelling_after_undo_trims_the_restored_history() {
+        cancellation_after_undo("direct");
+    }
+
+    #[test]
+    fn cancelling_after_undo_trims_when_a_view_reclaims_history() {
+        cancellation_after_undo("view");
+    }
+
+    #[test]
+    fn cancelling_after_undo_trims_when_a_refused_command_reclaims_history() {
+        cancellation_after_undo("refused");
+    }
+
+    fn cancellation_after_undo(after: &str) {
         let mut session = session(5 << 10);
         session.undo_memory.memory = None;
         session.undo_memory.limit = 1 << 20;
@@ -1469,13 +1493,22 @@ mod tests {
 
         drop(room);
         let mark = session.notice_mark();
-        session.reclaim_rooms();
+        match after {
+            "view" => {
+                session.run("map.zoomIn", &json!({})).unwrap();
+            }
+            "refused" => {
+                assert!(session.run("layer.visibility", &json!({"layer": "missing", "visible": false})).is_err());
+            }
+            _ => session.reclaim_rooms(),
+        }
+        assert!(!session.room_pending());
         assert_eq!((session.undo_depth(), session.redo.len()), (1, 1));
         let held = session.undo_memory.held(&session.project, &session.undo, &session.redo);
         let open = session.undo_memory.held(&session.project, &[], &[]);
         assert!(held - open <= session.undo_memory.limit as u64);
         assert_eq!(session.undo_memory.holding.bytes(), held);
-        let notices = session.notices_since(mark);
+        let notices: Vec<_> = session.notices_since(mark).iter().filter(|notice| !notice.error).collect();
         assert_eq!(notices.len(), 1, "{notices:?}");
         assert!(notices[0].text.starts_with("Undo history is limited by memory"));
         session.run("edit.redo", &json!({})).unwrap();

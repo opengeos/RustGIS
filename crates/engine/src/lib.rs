@@ -2122,6 +2122,7 @@ impl Session {
             #[cfg(not(target_arch = "wasm32"))]
             let files_before: Vec<String> = self.mbtiles_files().map(str::to_string).collect();
             let history_before = self.history_position();
+            let kept_before = self.undo.len() + self.redo.len();
             let res = self.with_unread_bools(source, run);
             self.beyond_said = None;
             // Whichever command took its last layer away (removed, undone, the project closed):
@@ -2139,7 +2140,10 @@ impl Session {
                 cmd::terrain_blocks::after_command(self, id);
             }
             self.notice_landed_pixels();
-            if res.is_ok() && !history_deferred && self.history_position() != history_before {
+            // Restored steps move neither state number, even when a view or a refused
+            // command reclaims them. Their larger stack still needs to fit the budget.
+            let history_grew = self.undo.len() + self.redo.len() > kept_before;
+            if !history_deferred && (history_grew || (res.is_ok() && self.history_position() != history_before)) {
                 self.trim_undo_memory();
             }
             // What the session holds now, for the limits that plan for what is left (#2431).
@@ -2447,9 +2451,14 @@ impl Session {
             return;
         }
         let aside = room.slot.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take();
+        let restored = in_place && aside.is_some();
         // Redo goes back unless the edit made a step of its own, which cleared it.
         let redo = in_place && (failed || room.stamp == self.history_stamp());
         self.return_steps(aside, in_place, redo, room.count, &room.name);
+        if restored && self.depth == 0 && !self.undo_memory.deferred {
+            self.trim_undo_memory();
+            self.undo_memory.publish(&self.project, &self.undo, &self.redo, self.state);
+        }
     }
 
     /// What tells whether the history moved on since steps were set aside: the count of states
@@ -2459,6 +2468,7 @@ impl Session {
         (self.states, self.undo.len() + self.redo.len())
     }
 
+    // Callers trim and publish after restoration; reclaim_rooms restores its whole batch first.
     fn return_steps(&mut self, aside: Option<undo_memory::Aside>, undo: bool, redo: bool, count: usize, name: &str) {
         match aside {
             // Redo not put back was cleared by the edit's own step, as it would have been anyway.
@@ -2466,10 +2476,6 @@ impl Session {
                 self.undo.splice(0..0, aside.undo);
                 if redo {
                     self.redo.splice(0..0, aside.redo);
-                } else if self.depth == 0 && !self.undo_memory.deferred {
-                    // A background edit can add a step and trim before it gives the old steps back.
-                    self.trim_undo_memory();
-                    self.undo_memory.publish(&self.project, &self.undo, &self.redo, self.state);
                 }
             }
             // Not taken by a copy, but the history changed while a background edit ran (another
