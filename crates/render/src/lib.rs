@@ -7850,6 +7850,10 @@ fn render_frame(
                                             lock_stacked = false;
                                         }
                                     }
+                                    // Replayed, it is the place it took and no other: not that one on two lines.
+                                    if !lock_stacked {
+                                        stack = None;
+                                    }
                                     Vec::new()
                                 }
                                 None => others(),

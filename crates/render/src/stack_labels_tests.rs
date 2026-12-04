@@ -338,3 +338,21 @@ fn a_tilted_view_stacks_by_the_place_that_is_left() {
     assert_eq!((c.label.x, c.stack), (250.0, Some(LabelPlacement::Right)));
     assert_eq!(c.alternatives.iter().map(|p| p.way).collect::<Vec<_>>(), [Some(LabelPlacement::Left)]);
 }
+
+/// A lock that took a place on one line replays that place and no other: out of view, nothing, not
+/// the same place on two lines reaching back in.
+#[test]
+fn a_locked_place_on_one_line_never_comes_back_on_two() {
+    let (mut m, _) = town(NAME);
+    let v = view();
+    m.label_display.locked = true;
+    assert_eq!(placed(&mut m, &v, NAME).unwrap().text, NAME);
+    // Panned until the point is just under the view: the label's box on one line is wholly out,
+    // a taller one would reach back in.
+    for below in 20..40 {
+        let center = v.camera.to_map(400.0, 300.0 - f64::from(below) - 300.0, v.width, v.height);
+        let panned = View { camera: Camera { center, ..v.camera }, ..v };
+        let shown = placed(&mut m.clone(), &panned, NAME);
+        assert!(shown.as_ref().is_none_or(|l| l.text == NAME), "{below}: {shown:?}");
+    }
+}
