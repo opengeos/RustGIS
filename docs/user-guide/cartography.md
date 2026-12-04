@@ -65,7 +65,13 @@ Select a layer in Layers and open **Style › Symbology** (or the Symbology pane
   first. Closing the pane or selecting another layer drops the retry.
 - **Proportional Symbols**: point size grows with a numeric field, chosen as for Graduated Colors.
   On a point layer with **Marks**, each feature's marks scale with its size, as under a **Size**
-  expression, and the legend's size rows draw them at each size.
+  expression, and the legend's size rows draw them at each size. **Values** sets the values drawn
+  smallest and largest (at first the field's range; give two maps the same ones to share a scale),
+  and **Sizes** the marker sizes they take, in points (at first 4 to 28). A marker's area grows
+  with its value, and values past either end take that end's size. Applying Proportional Symbols
+  again on the same field keeps the sizes. By command:
+  `layer.symbology {"type": "proportional", "field": "pop_max", "minSize": 2, "maxSize": 40}`, or
+  later `layer.sizeBy {"maxSize": 30}`, which also takes `min` and `max`.
 
 A point layer of Unique Values or Graduated Colors can also be sized by a number field, its classes
 keeping their colours: **Size by**, under **Rotation**, picks the field. Choose **Use field range**

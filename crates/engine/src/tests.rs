@@ -3622,11 +3622,68 @@ fn sizing_by_a_field_with_one_value_asks_for_bounds() {
     assert!(err.contains("max (5) must be above min (5)"), "{err}");
 }
 
+/// Proportional Symbols take their marker sizes and the values they stand for from
+/// `layer.symbology`, keep the sizes when applied again on the same field, and `layer.sizeBy`
+/// changes them; what doesn't fit is refused without an undo step (#3387).
+#[test]
+fn proportional_symbols_take_the_sizes_they_are_given() {
+    let mut s = world();
+    let set = |s: &Session| match &s.map().layer_by_name("Cities").unwrap().renderer {
+        rustgis_map::Renderer::Proportional { min, max, min_size, max_size, .. } => (*min, *max, *min_size, *max_size),
+        r => panic!("not Proportional Symbols: {r:?}"),
+    };
+    let (lo, hi) = {
+        let l = s.map().layer_by_name("Cities").unwrap();
+        l.dataset.numeric_range(l.dataset.field_index("pop_max").unwrap(), &[]).unwrap()
+    };
+    let mark = s.notice_mark();
+    let p = json!({"layer": "Cities", "type": "proportional", "field": "pop_max", "minSize": 2, "maxSize": 40});
+    s.run("layer.symbology", &p).unwrap();
+    assert!(!s.notices_since(mark).iter().any(|n| n.text.contains("ignores")), "{:?}", s.notices_since(mark));
+    assert_eq!(set(&s), (lo, hi, 2.0, 40.0));
+    let legend = s.map().layer_by_name("Cities").unwrap().renderer.legend();
+    let sizes: Vec<f32> = legend.iter().map(|e| e.symbol.size).collect();
+    assert_eq!(sizes, [2.0, 2.0 + 38.0 * 0.707, 40.0]);
+    // Applied again on the same field, the sizes stay; values given are taken.
+    s.run("layer.symbology", &json!({"layer": "Cities", "type": "proportional", "min": 0, "max": 2e7})).unwrap();
+    assert_eq!(set(&s), (0.0, 2e7, 2.0, 40.0));
+    // layer.sizeBy changes them, with or without the layer's own field, and keeps the rest.
+    let r = s.run("layer.sizeBy", &json!({"layer": "Cities", "maxSize": 30})).unwrap();
+    assert_eq!(r, json!({"field": "pop_max", "min": 0.0, "max": 2e7, "minSize": 2.0, "maxSize": 30.0, "scaling": "area"}));
+    s.run("layer.sizeBy", &json!({"layer": "Cities", "field": "pop_max", "min": 1000})).unwrap();
+    assert_eq!(set(&s), (1000.0, 2e7, 2.0, 30.0));
+    let depth = s.undo_depth();
+    for (command, bad, says) in [
+        ("layer.symbology", json!({"type": "proportional", "minSize": 10, "maxSize": 10}), "maxSize (10) must be above minSize (10)"),
+        ("layer.symbology", json!({"type": "proportional", "min": 5, "max": 1}), "max (1) must be above min (5)"),
+        ("layer.symbology", json!({"type": "proportional", "maxSize": 1e4}), "maxSize is from 0"),
+        ("layer.sizeBy", json!({"maxSize": 1}), "maxSize (1) must be above minSize (2)"),
+        ("layer.sizeBy", json!({"min": 3e7}), "must be above min"),
+        ("layer.sizeBy", json!({"field": null}), "always sized by their field"),
+        ("layer.sizeBy", json!({"field": "name"}), "sized by 'pop_max'"),
+        ("layer.sizeBy", json!({"scaling": "radius"}), "\"area\""),
+    ] {
+        let mut bad = bad;
+        bad["layer"] = json!("Cities");
+        let err = s.run(command, &bad).unwrap_err();
+        assert!(err.contains(says), "{command} {bad}: {err}");
+    }
+    assert_eq!(s.undo_depth(), depth);
+    assert_eq!(set(&s), (1000.0, 2e7, 2.0, 30.0));
+    s.run("edit.undo", &Value::Null).unwrap();
+    assert_eq!(set(&s), (0.0, 2e7, 2.0, 30.0));
+    // Another symbology says it doesn't read them.
+    let mark = s.notice_mark();
+    s.run("layer.symbology", &json!({"layer": "Cities", "type": "graduated", "field": "pop_max", "maxSize": 30})).unwrap();
+    assert!(s.notices_since(mark).iter().any(|n| n.text.contains("layer.symbology ignores 'maxSize'")), "{:?}", s.notices_since(mark));
+}
+
 /// `layer.sizeBy` sizes a classified point layer by a field, keeping what it isn't given, refusing
 /// what doesn't fit (without an undo step), and is undone and removed like any style.
 #[test]
 fn a_classified_point_layer_is_sized_by_a_field() {
     let mut s = world();
+    s.run("layer.symbology", &json!({"layer": "Cities", "type": "single"})).unwrap();
     let err = s.run("layer.sizeBy", &json!({"layer": "Cities", "field": "pop_max"})).unwrap_err();
     assert!(err.contains("Unique Values or Graduated Colors"), "{err}");
     s.run("layer.symbology", &json!({"layer": "Cities", "type": "unique", "field": "name"})).unwrap();
