@@ -4083,6 +4083,16 @@ fn a_two_and_a_half_d_renderer_is_an_extrusion() {
     let mut report = Report::default();
     s.check_extrusion(&mut l, "polygons", &mut report);
     assert!(report.notes.is_empty(), "{:?}", report.notes);
+    // A layer read in place has no rows to count: said without a count.
+    l.dataset.features.clear();
+    l.source = Some(Default::default());
+    let mut report = Report::default();
+    s.check_extrusion(&mut l, "polygons", &mut report);
+    assert!(l.extrusion.is_some());
+    assert_eq!(
+        texts(&report),
+        ["the 2.5D height of any features whose `value` is no number above 0 (not counted: the layer is read in place): drawn flat"]
+    );
     // A point layer takes no extrusion.
     let mut l = rule_points(&[("a", 1, "x")]);
     s.apply(&mut l);

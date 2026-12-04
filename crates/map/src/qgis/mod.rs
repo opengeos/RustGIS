@@ -609,7 +609,13 @@ impl Style {
         } else {
             // Features whose height is no number, or 0 or less, lie flat (QGIS draws no number
             // flat, and RustGIS's extrusion rises no lower than the ground): counted, said.
-            if let Some((f, i)) = x.field.as_deref().and_then(|f| Some((f, layer.dataset.field_index(f)?))) {
+            if let Some(f) = x.field.as_deref().filter(|_| layer.is_streamed()) {
+                // A layer read in place holds no rows to count: said without a count.
+                report.skipped(
+                    name,
+                    format!("the 2.5D height of any features whose `{f}` is no number above 0 (not counted: the layer is read in place): drawn flat"),
+                );
+            } else if let Some((f, i)) = x.field.as_deref().and_then(|f| Some((f, layer.dataset.field_index(f)?))) {
                 let rows = layer.dataset.features.len();
                 let level = (0..rows).filter(|&r| layer.dataset.value(r, i).as_f64().is_none_or(|v| !(v.is_finite() && v > 0.0))).count();
                 if level > 0 {
