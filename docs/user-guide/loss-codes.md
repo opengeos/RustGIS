@@ -244,9 +244,9 @@ Curves, circles, rotated boxes or edges that follow the Earth's curve were read,
 
 ### `approximated.overview` { #approximated.overview }
 
-An in-place raster's overview values were used instead of full-resolution samples.
+A raster's overview values were used instead of full-resolution samples.
 
-**Where you see it:** reading spectral points, spectral zones or surface elevations from an in-place raster.
+**Where you see it:** reading spectral zones or surface elevations from a reduced raster, or spectral points from a held overview. In-place spectral points read full-resolution values.
 
 **What to do:** Load the whole raster before reading spectral zones or assigning surface elevations when full-resolution values matter.
 
