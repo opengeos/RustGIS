@@ -121,15 +121,16 @@ pub(super) fn places(sides: &[f32], line: f32) -> (f32, Vec<f32>, f32) {
 /// layer is see-through (`opacity`); then each one's leader, from its top to its label at
 /// `text_x`, in `label_ink` and `face`. A marker with no edge of its own gets one in the legend's
 /// `ink`, so that nested markers of one fill can be told apart. `size` times the default, `ppp`
-/// pixels a point.
+/// pixels a point; in the legend's halo pass, its labels' halos alone.
 pub(super) fn draw(
     pm: &mut Canvas,
     (x, y, column): (f32, f32, f32),
     (l, block): (&rustgis_map::Layer, &[(LegendEntry, Ink)]),
     (opacity, scale): (f32, f64),
-    (size, ppp): (f32, f32),
+    (size, text): (f32, (super::Pass, rustgis_map::layout::TextHalo, f32)),
     (text_x, ink, label_ink, face, label): (f32, Rgba, Rgba, crate::text::Face, rustgis_map::layout::LegendLevel),
 ) {
+    let (pass, _, ppp) = text;
     let (base, middles, height) = places(&heights(block), LINE * size * label.row_factor());
     let (cx, base) = (x + column / 2.0, y + base * ppp);
     let k = l.size_factor(scale);
@@ -150,7 +151,9 @@ pub(super) fn draw(
             point_swatch(c, cell, (&symbol, &strokes), 1.0, ppp * k);
         }
     };
-    if opacity >= 0.999 {
+    if pass == super::Pass::Halos {
+        // Its markers and leaders take none.
+    } else if opacity >= 0.999 {
         markers(pm, (0.0, 0.0));
     } else {
         composited(pm, (cx - widest / 2.0, y, widest, height * ppp), opacity, markers);
@@ -165,10 +168,10 @@ pub(super) fn draw(
             leader.line_to(x + column, top);
         }
         leader.line_to(text_x - 2.0 * size * ppp, middle);
-        if let Some(path) = leader.finish() {
+        if let Some(path) = leader.finish().filter(|_| pass == super::Pass::Ink) {
             pm.stroke_path(&path, &paint(ink, 1.0), &stroke, Transform::identity(), None);
         }
-        super::legend_line(pm, &en.label, (text_x, middle), LEGEND_LABEL_PT * size * label.factor() * 1.33 * ppp, label_ink, face);
+        super::legend_line(pm, &en.label, (text_x, middle), LEGEND_LABEL_PT * size * label.factor() * 1.33 * ppp, label_ink, face, text);
     }
 }
 

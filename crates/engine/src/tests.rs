@@ -269,6 +269,10 @@ mod layout_north_halo;
 #[path = "tests/layout_text_halo.rs"]
 mod layout_text_halo;
 
+/// A legend's halo (#3722).
+#[path = "tests/layout_legend_halo.rs"]
+mod layout_legend_halo;
+
 /// A mosaic publication sheet (#3513).
 #[path = "tests/layout_mosaic.rs"]
 mod layout_mosaic;

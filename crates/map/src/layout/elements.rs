@@ -229,6 +229,10 @@ pub enum ElementKind {
         /// layouts saved before keep their bytes.
         #[serde(default, deserialize_with = "de_legend_styles", skip_serializing_if = "is_default")]
         styles: LegendStyles,
+        /// The halo behind all its texts (#3722); left out until one is set, so layouts saved
+        /// before keep their bytes.
+        #[serde(default, deserialize_with = "de_text_halo", skip_serializing_if = "is_default")]
+        halo: TextHalo,
     },
     /// The colour scale of a raster layer in a frame's map: a gradient bar for a stretch, steps
     /// for classes, a block per value for unique values and colour tables (#326).
@@ -891,9 +895,9 @@ impl ElementKind {
     /// Whether `key` given as null changes an element of this kind, giving it back its default:
     /// an ink's `color`, a chart's `title` (the title it is given), `barColor`, `max` (its bars'
     /// own scale) and `barOutline` (none), a legend's, scale bar's or table's `textSize` (#2581), a
-    /// scale bar's `unitLabel` (its unit's abbreviation), a text's, north arrow's or scale bar's
-    /// `haloColor` (automatic) and `haloWidth`, a table's `sort` (none), and a profile's `fill`
-    /// (none), `min` and `max` (its samples' own).
+    /// scale bar's `unitLabel` (its unit's abbreviation), a text's, north arrow's, scale bar's or
+    /// legend's `haloColor` (automatic) and `haloWidth`, a table's `sort` (none), and a profile's
+    /// `fill` (none), `min` and `max` (its samples' own).
     pub fn null_resets(&self, key: &str) -> bool {
         (self.takes_ink() && key == "color")
             || (matches!(self, ElementKind::Chart { .. }) && matches!(key, "title" | "barColor" | "max" | "barOutline"))
@@ -902,8 +906,10 @@ impl ElementKind {
                 ElementKind::Legend { .. } | ElementKind::ScaleBar { .. } | ElementKind::Table { .. } | ElementKind::Colorbar { .. }
             ) && key == "textSize")
             || (matches!(self, ElementKind::ScaleBar { .. }) && key == "unitLabel")
-            || (matches!(self, ElementKind::Text { .. } | ElementKind::NorthArrow { .. } | ElementKind::ScaleBar { .. })
-                && matches!(key, "haloColor" | "haloWidth"))
+            || (matches!(
+                self,
+                ElementKind::Text { .. } | ElementKind::NorthArrow { .. } | ElementKind::ScaleBar { .. } | ElementKind::Legend { .. }
+            ) && matches!(key, "haloColor" | "haloWidth"))
             || (matches!(self, ElementKind::Table { .. }) && key == "sort")
             || (self.is_profile() && matches!(key, "fill" | "min" | "max"))
     }
@@ -1007,6 +1013,12 @@ impl ElementKind {
     /// and save it again without.
     pub fn text_uses_halo(&self) -> bool {
         matches!(self, ElementKind::Text { halo, .. } if halo.on)
+    }
+
+    /// Whether this is a legend with its halo on (#3722): an older reader would draw it
+    /// without and save it again without.
+    pub fn legend_uses_halo(&self) -> bool {
+        matches!(self, ElementKind::Legend { halo, .. } if halo.on)
     }
 
     /// Whether this is a north arrow with its halo on (#3645): an older reader would draw it
