@@ -179,9 +179,13 @@ fn a_label_square_to_a_line_is_not_stacked() {
     c.square_to = Some(rustgis_map::symbology::SquareTo { layer: "river".into(), within: 20.0, side: Default::default() });
     let square = placed(&mut m, &v, NAME).unwrap();
     assert!(square.angle.is_some(), "square to the line: {square:?}");
-    obstacle(&mut m, at(&v, (square.center_x(), square.y)), 4.0);
+    // A marker at the end of its text away from its point, which a shorter one would clear.
+    let a = square.angle.unwrap();
+    let reach = text::label_width(&square) / 2.0 - 3.0;
+    let far = if a.sin() > 0.0 { reach } else { -reach };
+    obstacle(&mut m, at(&v, (square.center_x() + a.cos() * far, square.y + a.sin() * far)), 4.0);
     let r = render(&mut m, &v).unwrap();
-    assert!(r.labels.iter().all(|l| !l.text.contains('\n')), "{:?}", r.labels);
+    assert_eq!(label_of(&r.labels, NAME), None, "neither square nor stacked: {:?}", r.labels);
 }
 
 #[test]
