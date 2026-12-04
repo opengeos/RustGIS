@@ -131,10 +131,11 @@ access follow its permissions. You can undo project edits made through RustGIS c
 switching to another right-hand pane, opening the Project backstage or another project, or
 choosing another AI (including **Another AI…**) or route also ends the current agent session.
 This keeps an agent from waiting for approvals in a pane you cannot see. To return to the
-built-in conversation, first choose the provider you set up (such as **ChatGPT**) under **AI**.
-Then, if **Using** offers a choice, select its provider route, such as **Your API key** or
-**Your ChatGPT account**. goose and OpenCode have no **Using** row: switch **AI** first.
-Choosing an agent under **AI** or **Using** starts that agent instead.
+built-in conversation, choose the provider you set up (such as **ChatGPT**) under **AI** if it
+isn't already selected. Then choose its provider route under **Using**, where offered, such as
+**Your API key** or **Your ChatGPT account**. For example, when **AI** already says **Gemini**,
+choose **Your API key** under **Using** to return from Antigravity. goose and OpenCode have no
+**Using** row: choose your provider under **AI**. Choosing an agent starts that agent instead.
 
 ## Connect my agent
 

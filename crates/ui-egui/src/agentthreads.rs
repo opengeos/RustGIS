@@ -677,7 +677,9 @@ fn send_to_pane(app: &mut RustGisApp, ctx: &egui::Context) {
     let claim = launch_claimed.clone();
     let cancelled = Arc::new(AtomicBool::new(false));
     let stop = cancelled.clone();
+    let language = crate::i18n::current();
     let starting = std::thread::Builder::new().name("rustgis-agent-start".into()).spawn(move || {
+        crate::i18n::set_current(language);
         let result = launch_details(spec).and_then(|(command, cli, work)| {
             if claim.swap(true, Ordering::AcqRel) || stop.load(Ordering::Acquire) {
                 return Err(tl!("Agent stopped. Send a message to start a new session.").into());
