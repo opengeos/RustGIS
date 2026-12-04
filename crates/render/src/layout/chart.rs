@@ -139,7 +139,36 @@ struct LaidBox {
     colour: Rgba,
     band: f32,
     lines: Vec<String>,
-    keyed: Option<String>,
+    keyed: Option<KeyLine>,
+}
+
+/// A line of a treemap's key: its text, and whether its name was cut at [`KEY_NAME_CHARS`].
+type KeyLine = (String, bool);
+
+/// The most characters of a box's name its key line keeps: past it, the name is cut with "…" and
+/// counted among the lines cut short, so a long attribute value costs little to lay out.
+pub const KEY_NAME_CHARS: usize = 200;
+
+/// `name` as one line, its runs of spaces and line breaks one space, kept to [`KEY_NAME_CHARS`]
+/// characters with "…" after them past it; and whether it was cut.
+fn key_name(name: &str) -> KeyLine {
+    let mut out = String::new();
+    let mut count = 0;
+    for word in name.split_whitespace() {
+        if count > 0 {
+            out.push(' ');
+            count += 1;
+        }
+        for c in word.chars() {
+            if count >= KEY_NAME_CHARS {
+                out.push('…');
+                return (out, true);
+            }
+            out.push(c);
+            count += 1;
+        }
+    }
+    (out, false)
 }
 
 /// What a treemap's box writes of the value `v` with values on (#2860): the value, or with
@@ -202,7 +231,7 @@ fn treemap(
             return Err(NoBoxes::Key);
         }
         let laid = lay_boxes(r, (top, boxes_h), data, look, (px, ppp), comma);
-        let entries: Vec<(Rgba, String)> = laid.iter().filter_map(|b| Some((b.colour, b.keyed.clone()?))).collect();
+        let entries: Vec<(Rgba, KeyLine)> = laid.iter().filter_map(|b| Some((b.colour, b.keyed.clone()?))).collect();
         let (needed, _) = treemap_key(None, r, 0.0, &entries, px, ppp, dark);
         if !needed.is_finite() {
             return Err(NoBoxes::Key);
@@ -274,13 +303,14 @@ fn lay_boxes(
             lines.extend(value.clone());
             if !fits || lines.len() as f32 * line_h > h - 2.0 * pad {
                 lines.clear();
-                let name = named.then(|| name.trim().to_string());
-                keyed = Some(match (name, value) {
-                    (Some(n), Some(v)) => format!("{n}: {v}"),
-                    (Some(n), None) => n,
-                    (None, Some(v)) => v,
-                    (None, None) => String::new(),
-                });
+                let (name, capped) = if named { key_name(name) } else { (String::new(), false) };
+                let line = match (named, value) {
+                    (true, Some(v)) => format!("{name}: {v}"),
+                    (true, None) => name,
+                    (false, Some(v)) => v,
+                    (false, None) => String::new(),
+                };
+                keyed = Some((line, capped));
             }
         }
         laid.push(LaidBox { at: (x, y, w, h), colour, band, lines, keyed });
@@ -298,10 +328,11 @@ pub(super) fn treemap_unfit(data: &rustgis_map::layout::ChartData, look: &ChartL
 
 /// A treemap's key from `top` (#2860 part 2): for each box with no room for its text, its swatch and
 /// its line (name and value), in the boxes' order, down columns as wide as the widest line, as many
-/// as fit across the box. A line wider than the box is cut to it with "…". Returns the height it
+/// as fit across the box. A line wider than the box is cut to it with "…", as is a name past
+/// [`KEY_NAME_CHARS`] characters ([`key_name`]). Returns the height it
 /// takes (0 without lines, infinite in a box narrower than a swatch and a gap) and how many lines it
 /// cuts. Without a canvas it only measures.
-fn treemap_key(mut pm: Option<&mut Canvas>, r: Rect, top: f32, entries: &[(Rgba, String)], px: f32, ppp: f32, dark: Rgba) -> (f32, usize) {
+fn treemap_key(mut pm: Option<&mut Canvas>, r: Rect, top: f32, entries: &[(Rgba, KeyLine)], px: f32, ppp: f32, dark: Rgba) -> (f32, usize) {
     if entries.is_empty() {
         return (0.0, 0);
     }
@@ -313,15 +344,15 @@ fn treemap_key(mut pm: Option<&mut Canvas>, r: Rect, top: f32, entries: &[(Rgba,
         return (f32::INFINITY, 0);
     }
     let measure = |t: &str| text::measure(t, size / 1.33, false);
-    let widest = entries.iter().map(|(_, t)| sw + gap + measure(t)).fold(0.0_f32, f32::max);
+    let widest = entries.iter().map(|(_, (t, _))| sw + gap + measure(t)).fold(0.0_f32, f32::max);
     let col_w = widest.min(r.width());
     let cols = (((r.width() + col_gap) / (col_w + col_gap)).floor() as usize).clamp(1, entries.len());
     let rows = entries.len().div_ceil(cols);
     let room = col_w - sw - gap;
     let mut cut = 0;
-    for (k, (colour, t)) in entries.iter().enumerate() {
+    for (k, (colour, (t, capped))) in entries.iter().enumerate() {
         let fitted = super::picture::fitted_name(t, room, size / 1.33);
-        if fitted != *t {
+        if *capped || fitted != *t {
             cut += 1;
         }
         if let Some(pm) = pm.as_deref_mut() {
