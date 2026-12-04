@@ -172,6 +172,7 @@ pub const CAPABILITIES: &[&str] = &[
     "shaded-relief-generalize",
     PROJECT_OPEN_LAYOUT,
     "label-obstacles",
+    "raster-class-style",
 ];
 /// An offline area keeping the versions that lost a sync or a Bring Back
 /// (`OfflineArea::conflicts`, #2468): an older reader would save it again without them.

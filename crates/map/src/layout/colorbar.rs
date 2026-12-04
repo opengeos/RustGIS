@@ -113,7 +113,7 @@ pub fn color_scale(rl: &RasterLayer) -> Option<ColorScale> {
                         [_, b] => at(*b),
                         _ => None,
                     }
-                    .unwrap_or_else(|| ramp.pick(i, breaks.len()))
+                    .unwrap_or_else(|| style.classify_color(i, ramp, breaks.len()))
                 })
                 .collect();
             Some(ColorScale::Steps { edges, colors })

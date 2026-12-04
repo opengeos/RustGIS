@@ -1347,7 +1347,8 @@
           "layout-publication-crs",
           "shaded-relief-generalize",
           "project-open-layout",
-          "label-obstacles"
+          "label-obstacles",
+          "raster-class-style"
         ],
         "type": "string"
       },
@@ -1506,7 +1507,8 @@
     "layout-publication-crs",
     "shaded-relief-generalize",
     "project-open-layout",
-    "label-obstacles"
+    "label-obstacles",
+    "raster-class-style"
   ],
   "x-rustgis-reads-format": 2,
   "x-rustgis-writes-format": 2

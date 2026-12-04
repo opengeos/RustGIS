@@ -5,13 +5,15 @@
 //! enhancement as the stretch, its brightness, contrast and gamma, its resampling, and the values
 //! its transparency and user no-data hide as the mask.
 
+use std::collections::BTreeMap;
+
 use roxmltree::Node;
 
 use super::{Report, child, color};
 use crate::Rgba;
 use crate::color::{CustomRamp, Ramp, RampKind};
 use crate::raster::{MAX_UNIQUE_VALUES, RasterMask, RasterRenderer, RasterStyle, Resampling, Stretch};
-use crate::symbology::ClassMethod;
+use crate::symbology::{ClassMethod, fmt_num, normalize_label};
 
 /// The most bands a QGIS renderer is read naming (RustGIS's bands are checked against the file
 /// when the style is applied).
@@ -42,6 +44,7 @@ fn renderer_style(node: Node, pipe: Node, r: Node, kind: &str, layer: &str, repo
         (1..=MAX_BAND).contains(&b).then(|| b - 1)
     };
     let mut mask = RasterMask::default();
+    let mut class_labels = BTreeMap::new();
     let (renderer, stretch) = match kind {
         "singlebandgray" => {
             let b = band("grayBand")?;
@@ -49,7 +52,7 @@ fn renderer_style(node: Node, pipe: Node, r: Node, kind: &str, layer: &str, repo
             let ramp = grey(black_to_white)?;
             (RasterRenderer::Stretch { band: b, ramp, invert: false }, stretch_of(r, child(r, "contrastEnhancement"), &mut mask))
         }
-        "singlebandpseudocolor" => pseudocolor(r, band("band")?, &mut mask, layer, report)?,
+        "singlebandpseudocolor" => pseudocolor(r, band("band")?, &mut mask, &mut class_labels, layer, report)?,
         "paletted" => {
             let entries = child(r, "colorPalette")
                 .map(|p| {
@@ -60,12 +63,13 @@ fn renderer_style(node: Node, pipe: Node, r: Node, kind: &str, layer: &str, repo
                             let v = e.attribute("value")?.trim().parse::<f64>().ok().filter(|v| v.is_finite())?;
                             let c = color(e.attribute("color")?)?;
                             let a = e.attribute("alpha").and_then(|a| a.trim().parse::<u8>().ok()).unwrap_or(c.a());
-                            Some((v, c.with_alpha(a)))
+                            let label = e.attribute("label").map(normalize_label).filter(|t| !t.is_empty());
+                            Some((v, c.with_alpha(a), label))
                         })
                         .collect::<Vec<_>>()
                 })
                 .unwrap_or_default();
-            (unique(band("band")?, entries, layer, report)?, Stretch::None)
+            (unique(band("band")?, entries, &mut class_labels, layer, report)?, Stretch::None)
         }
         "multibandcolor" => {
             let (Some(red), Some(green), Some(blue)) = (band("redBand"), band("greenBand"), band("blueBand")) else {
@@ -128,6 +132,8 @@ fn renderer_style(node: Node, pipe: Node, r: Node, kind: &str, layer: &str, repo
         gamma: 1.0,
         rotation: 0.0,
         mask,
+        class_labels,
+        class_colors: BTreeMap::new(),
     };
     if let Some(bc) = child(pipe, "brightnesscontrast") {
         let num = |k: &str| bc.attribute(k).and_then(|v| v.trim().parse::<f64>().ok()).filter(|v| v.is_finite());
@@ -157,9 +163,16 @@ fn grey(black_to_white: bool) -> Option<Ramp> {
 
 /// A singleband pseudocolour renderer's colour map: interpolated as a stretch along it, discrete
 /// as classes (a value takes the first entry at or above it, as in QGIS), exact as unique values.
-fn pseudocolor(r: Node, band: usize, mask: &mut RasterMask, layer: &str, report: &mut Report) -> Option<(RasterRenderer, Stretch)> {
+fn pseudocolor(
+    r: Node,
+    band: usize,
+    mask: &mut RasterMask,
+    class_labels: &mut BTreeMap<String, String>,
+    layer: &str,
+    report: &mut Report,
+) -> Option<(RasterRenderer, Stretch)> {
     let shader = child(r, "rastershader").and_then(|s| child(s, "colorrampshader"))?;
-    let mut items: Vec<(f64, Rgba)> = shader
+    let mut items: Vec<(f64, Rgba, Option<String>)> = shader
         .children()
         .filter(|n| n.has_tag_name("item"))
         .take(MAX_ITEMS)
@@ -167,7 +180,8 @@ fn pseudocolor(r: Node, band: usize, mask: &mut RasterMask, layer: &str, report:
             let v = n.attribute("value")?.trim().parse::<f64>().ok().filter(|v| !v.is_nan())?;
             let c = color(n.attribute("color")?)?;
             let a = n.attribute("alpha").and_then(|a| a.trim().parse::<u8>().ok()).unwrap_or(c.a());
-            Some((v, c.with_alpha(a)))
+            let label = n.attribute("label").map(normalize_label).filter(|t| !t.is_empty());
+            Some((v, c.with_alpha(a), label))
         })
         .collect();
     items.sort_by(|a, b| a.0.total_cmp(&b.0));
@@ -182,11 +196,16 @@ fn pseudocolor(r: Node, band: usize, mask: &mut RasterMask, layer: &str, report:
         mask.max = num("maximumValue").or(items.last().map(|i| i.0).filter(|v| v.is_finite()));
     }
     match shader.attribute("colorRampType").unwrap_or("INTERPOLATED") {
-        "EXACT" => Some((unique(band, items, layer, report)?, Stretch::None)),
+        "EXACT" => Some((unique(band, items, class_labels, layer, report)?, Stretch::None)),
         "DISCRETE" => {
             // The last entry is often "inf": every value above the one before.
             let breaks: Vec<f64> = items.iter().map(|i| i.0.clamp(f64::from(f32::MIN), f64::from(f32::MAX))).collect();
             let colors = items.iter().map(|i| (None, i.1)).collect();
+            for (i, (_, _, label)) in items.iter().enumerate() {
+                if let Some(t) = label {
+                    class_labels.insert(i.to_string(), t.clone());
+                }
+            }
             let ramp = CustomRamp::new("QGIS classes", RampKind::Qualitative, colors).ok()?;
             let classes = breaks.len();
             Some((
@@ -195,7 +214,7 @@ fn pseudocolor(r: Node, band: usize, mask: &mut RasterMask, layer: &str, report:
             ))
         }
         _ => {
-            let finite: Vec<(f64, Rgba)> = items.into_iter().filter(|i| i.0.is_finite()).collect();
+            let finite: Vec<(f64, Rgba)> = items.into_iter().filter(|i| i.0.is_finite()).map(|(v, c, _)| (v, c)).collect();
             let (lo, hi) = (finite.first()?.0, finite.last()?.0);
             let stops: Vec<(Option<f64>, Rgba)> = if hi > lo {
                 finite.iter().map(|(v, c)| (Some(((v - lo) / (hi - lo)).clamp(0.0, 1.0)), *c)).collect()
@@ -212,19 +231,34 @@ fn pseudocolor(r: Node, band: usize, mask: &mut RasterMask, layer: &str, report:
 
 /// A colour per value, at most [`MAX_UNIQUE_VALUES`] (noted past them), sorted as RustGIS looks
 /// them up; the values as the pixels hold them (in f32).
-fn unique(band: usize, mut values: Vec<(f64, Rgba)>, layer: &str, report: &mut Report) -> Option<RasterRenderer> {
-    values.retain(|v| v.0.is_finite());
-    for v in &mut values {
+fn unique(
+    band: usize,
+    mut entries: Vec<(f64, Rgba, Option<String>)>,
+    class_labels: &mut BTreeMap<String, String>,
+    layer: &str,
+    report: &mut Report,
+) -> Option<RasterRenderer> {
+    entries.retain(|v| v.0.is_finite());
+    for v in &mut entries {
         v.0 = f64::from(v.0 as f32);
     }
-    values.sort_by(|a, b| a.0.total_cmp(&b.0));
-    values.dedup_by(|a, b| a.0 == b.0);
-    if values.is_empty() {
+    entries.sort_by(|a, b| a.0.total_cmp(&b.0));
+    entries.dedup_by(|a, b| a.0 == b.0);
+    if entries.is_empty() {
         return None;
     }
-    if values.len() > MAX_UNIQUE_VALUES {
+    if entries.len() > MAX_UNIQUE_VALUES {
         report.skipped(layer, format!("raster values past the first {MAX_UNIQUE_VALUES} with a colour of their own"));
-        values.truncate(MAX_UNIQUE_VALUES);
+        entries.truncate(MAX_UNIQUE_VALUES);
+    }
+    let mut values = Vec::with_capacity(entries.len());
+    for (v, c, label) in entries {
+        if let Some(t) = label
+            && t != fmt_num(v)
+        {
+            class_labels.insert(RasterStyle::value_key(v), t);
+        }
+        values.push((v, c));
     }
     Some(RasterRenderer::UniqueValues { band, ramp: Ramp::Harbour, values })
 }
