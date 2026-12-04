@@ -411,8 +411,9 @@ mod tests {
     fn the_spread_takes_the_values_at_its_percentiles() {
         let cells: Vec<f32> = (0..101).map(|i| if i == 7 { NODATA } else { i as f32 }).collect();
         let s = spread(&cells, |v| v != NODATA, 0.5, 99.5).unwrap().unwrap();
-        assert_eq!((s.low, s.high, s.flat, s.values), (1.0, 100.0, false, 100));
-        assert_eq!([s.stretched(1.0), s.stretched(50.5), s.stretched(-3.0), s.stretched(200.0)], [0.0, 0.5, 0.0, 1.0]);
+        // 100 values (7 is a hole): 0.5% is rank round(0.495) = 0, 99.5% rank round(98.505) = 99.
+        assert_eq!((s.low, s.high, s.flat, s.values), (0.0, 100.0, false, 100));
+        assert_eq!([s.stretched(0.0), s.stretched(50.0), s.stretched(-3.0), s.stretched(200.0)], [0.0, 0.5, 0.0, 1.0]);
         let flat = spread(&[3.0, 3.0, NODATA], |v| v != NODATA, 0.5, 99.5).unwrap().unwrap();
         assert!(flat.flat && flat.stretched(-9.0) == 0.5 && flat.values == 2);
         assert_eq!(spread(&[NODATA], |v| v != NODATA, 0.5, 99.5), Ok(None));
