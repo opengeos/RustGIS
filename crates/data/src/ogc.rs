@@ -3539,8 +3539,7 @@ pub fn unread_pages(url: &str, bytes: &[u8]) -> Option<String> {
     let pages = pageable(url);
     // Any `GetFeature` request says its cut, also one paging leaves as asked (WFS 1.x, its own
     // `COUNT` or `STARTINDEX`).
-    let hits = || is_get_feature(url) && query_value(url, "RESULTTYPE").is_some_and(|v| v.eq_ignore_ascii_case("hits"));
-    if !(pages || is_arcgis_query(url) || is_get_feature(url)) || hits() {
+    if !(pages || is_arcgis_query(url) || is_get_feature(url)) {
         return None;
     }
     if crate::esripbf::is_esripbf(bytes) {
@@ -3604,6 +3603,10 @@ impl<'de> Deserialize<'de> for Count {
 /// API one only by a `next` link it follows, a GML one never. `totals` also judges a JSON WFS
 /// answer by its total ([`wfs_short_note`]). None for an answer that is neither.
 fn cut_note(url: &str, bytes: &[u8], totals: bool) -> Option<(String, bool)> {
+    // A count asked for holds no features by design.
+    if is_get_feature(url) && query_value(url, "RESULTTYPE").is_some_and(|v| v.eq_ignore_ascii_case("hits")) {
+        return None;
+    }
     let bytes = bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(bytes);
     if bytes.trim_ascii_start().starts_with(b"<") {
         return gml_cut(url, bytes).map(|note| (note, false));
@@ -3642,7 +3645,7 @@ fn cut_note(url: &str, bytes: &[u8], totals: bool) -> Option<(String, bool)> {
 /// read, up to the root's start tag.
 fn gml_cut(url: &str, bytes: &[u8]) -> Option<String> {
     use quick_xml::events::Event;
-    let head = String::from_utf8_lossy(bytes.get(..bytes.len().min(EDGE)).unwrap_or(bytes));
+    let head = String::from_utf8_lossy(bytes.get(..EDGE).unwrap_or(bytes));
     let mut reader = quick_xml::Reader::from_str(&head);
     let root = loop {
         match reader.read_event() {
@@ -7401,6 +7404,7 @@ mod tests {
         let cut = root(r#"numberMatched="25" numberReturned="2""#);
         assert_eq!(unread_pages("https://x.org/a.gml", cut.as_bytes()), None);
         assert_eq!(unread_pages(&format!("{wfs}&RESULTTYPE=hits"), cut.as_bytes()), None);
+        assert_eq!(answer_cut(&format!("{wfs}&RESULTTYPE=hits"), cut.as_bytes()), None);
     }
 
     /// A WFS server can cap a page without linking to the next one (#1262).
