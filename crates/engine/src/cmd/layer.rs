@@ -9114,13 +9114,13 @@ fn symbology(s: &mut Session, p: &Value) -> CmdResult {
 }
 
 /// `layer.symbology`'s `maxClasses`: how many values Unique Values keep as classes, or `None`
-/// when it isn't given (or is null).
+/// when it isn't given (or is null). A whole number as the other whole-number parameters read
+/// one ([`uint`]: `128`, `128.0` or `"128"`).
 fn max_classes(p: &Value) -> Result<Option<usize>, String> {
     let most = rustgis_map::symbology::MAX_UNIQUE_CLASSES;
     match p.get("maxClasses") {
         None | Some(Value::Null) => Ok(None),
-        Some(v) => v
-            .as_u64()
+        Some(_) => uint(p, "maxClasses")
             .and_then(|n| usize::try_from(n).ok())
             .filter(|n| (1..=most).contains(n))
             .map(Some)

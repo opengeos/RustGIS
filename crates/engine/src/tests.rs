@@ -4515,7 +4515,7 @@ fn unique_values_keep_as_many_classes_as_asked() {
     );
     // Refused: out of range, not a whole number, or with another symbology; the layer stays.
     let before = herd_classes(&s);
-    for bad in [json!(0), json!(1001), json!(-1), json!(64.5), json!("100"), json!(true), json!(1e20)] {
+    for bad in [json!(0), json!(1001), json!(-1), json!(64.5), json!("64.5"), json!("many"), json!(true), json!(1e20), json!([100])] {
         let e = s.run("layer.symbology", &json!({"layer": "Herds", "type": "unique", "field": "n", "maxClasses": bad})).unwrap_err();
         assert_eq!(e, "maxClasses is a whole number from 1 to 1000", "{bad}");
     }
@@ -4524,6 +4524,12 @@ fn unique_values_keep_as_many_classes_as_asked() {
         assert_eq!(e, "maxClasses goes with Unique Values (type unique)", "{kind}");
     }
     assert_eq!(herd_classes(&s), before);
+    // A whole number written as other whole-number parameters take one: with a decimal point
+    // (forms send numbers as floats), or as text, spaces round it included.
+    for (given, kept) in [(json!(80.0), 80), (json!("90"), 90), (json!(" 70 "), 70)] {
+        s.run("layer.symbology", &json!({"layer": "Herds", "type": "unique", "field": "n", "maxClasses": given})).unwrap();
+        assert_eq!(herd_classes(&s).len(), kept, "{given}");
+    }
 }
 
 /// Subtypes draw the layer by Unique Values of the subtype field: past 64 values, the features
