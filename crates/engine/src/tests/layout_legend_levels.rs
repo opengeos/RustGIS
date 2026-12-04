@@ -391,7 +391,7 @@ fn a_files_bad_size_is_unset_and_one_out_of_range_brought_into_it() {
 fn a_levels_size_is_checked_for_the_legends_fit() {
     let (mut s, legend) = laid_out();
     update(&mut s, legend, json!({"w": 90, "h": 8})).unwrap();
-    for key in SIZE_KEYS.into_iter().skip(1) {
+    for key in SIZE_KEYS {
         for value in [json!(2), json!(null)] {
             s.notices.clear();
             update(&mut s, legend, json!({key: value.clone()})).unwrap();
@@ -415,4 +415,10 @@ fn a_larger_title_says_the_lines_it_loses() {
     update(&mut s, legend, json!({"titleSizeFactor": 2})).unwrap();
     assert!(cut(&s));
     assert!(s.notices_since(mark).iter().any(|n| !n.text.starts_with("the legend")));
+    // A legend added with one says it too.
+    let mark = s.notice_mark();
+    let params = json!({"kind": "legend", "title": LONG, "titleSizeFactor": 2, "x": 5, "y": 5, "w": 200, "h": 9});
+    s.run("layout.addElement", &params).unwrap();
+    let said: Vec<&str> = s.notices_since(mark).iter().map(|n| n.text.as_str()).collect();
+    assert!(said.iter().any(|t| !t.starts_with("the legend")), "{said:?}");
 }
