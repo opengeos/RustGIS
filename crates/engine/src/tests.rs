@@ -3704,6 +3704,14 @@ fn a_line_layer_is_widened_by_a_field() {
         l.styler(None).symbol(row).stroke_width
     };
     assert_eq!((width_of(&s, 1), width_of(&s, 3), width_of(&s, 5)), (0.5, 3.25, 6.0));
+    // Only points are binned: lines kept under an aggregation setting (a point layer's source
+    // replaced by lines) draw their widths, and nothing says they're hidden.
+    s.map_mut().layer_mut(id).unwrap().aggregation = Some(rustgis_map::effects::Aggregation { hexagons: true, size: 24.0 });
+    let mark = s.notice_mark();
+    s.run("layer.sizeBy", &json!({"layer": "Rivers", "field": "order"})).unwrap();
+    assert!(!s.notices_since(mark).iter().any(|n| n.text.contains("aggregated")), "no bins to hide the widths");
+    assert_eq!(width_of(&s, 5), 6.0);
+    s.map_mut().layer_mut(id).unwrap().aggregation = None;
     let l = s.map().layer(id).unwrap();
     assert_eq!(l.styler(None).symbol(0).stroke_width, l.renderer.base_symbol().stroke_width, "no order: the symbol's width");
     // The legend shows the widths in place of the single symbol's row, in its colour.

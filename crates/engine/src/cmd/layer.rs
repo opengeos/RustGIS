@@ -914,14 +914,21 @@ fn size_by(s: &mut Session, p: &Value) -> CmdResult {
 /// which are drawn instead of them. Called by `layer.sizeBy` and `layer.aggregation`, whichever
 /// comes second, as for a diagram ([`super::diagram::hidden_notice`]).
 pub(crate) fn size_hidden_notice(s: &mut Session, id: u32) {
-    let text = s.map().layer(id).filter(|l| l.aggregation.is_some() && rustgis_map::symbol_by::SizeBy::applies_to(l)).and_then(|l| {
-        let by = l.size_by.as_ref()?;
-        Some(format!(
-            "Layer '{}': its sizes by {} don't show while its points are aggregated into bins; turn Aggregation off to see them",
-            crate::project::short_name(&l.name),
-            by.field
-        ))
-    });
+    let text = s
+        .map()
+        .layer(id)
+        .filter(|l| {
+            // Only points are binned: a line layer kept under an aggregation setting draws its widths.
+            l.aggregation.is_some() && l.geometry_type() == GeometryType::Point && rustgis_map::symbol_by::SizeBy::applies_to(l)
+        })
+        .and_then(|l| {
+            let by = l.size_by.as_ref()?;
+            Some(format!(
+                "Layer '{}': its sizes by {} don't show while its points are aggregated into bins; turn Aggregation off to see them",
+                crate::project::short_name(&l.name),
+                by.field
+            ))
+        });
     if let Some(text) = text {
         s.notify(text, false);
     }
