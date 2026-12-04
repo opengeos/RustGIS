@@ -1517,7 +1517,8 @@ fn attr_json(value: &Attr) -> Value {
         Attr::Int(i) => json!(i),
         Attr::Float(x) => json!(x),
         Attr::Bool(b) => json!(b),
-        Attr::Text(t) => json!(clip(t, 200)),
+        // Redact the full value before clipping can split a registered login value.
+        Attr::Text(t) => json!(clip(&public_text(t.clone()), 200)),
         d @ (Attr::Date(_) | Attr::DateTime(_)) => json!(d.to_string()),
     }
 }
@@ -2002,11 +2003,15 @@ mod tests {
         // but never send a field repeating an active key to the model in plain text.
         let source = json!({"type":"FeatureCollection","features":[{
             "type":"Feature","geometry":{"type":"Point","coordinates":[1,2]},
-            "properties":{"fake001":"retained value","clean":"ordinary café text"}
+            "properties":{"fake001":"retained value","clean":"ordinary café text","echo":"server said fake001"}
         }]});
         s.run("layer.addDataText", &json!({"fileName":"echo-fields.geojson","text":source.to_string()})).unwrap();
         let name = s.map().layers.last().unwrap().name.clone();
-        let call = ToolCall { id: "echo-fields".into(), name: "read_features".into(), args: json!({"layer":name,"limit":1}) };
+        let call = ToolCall {
+            id: "echo-fields".into(),
+            name: "read_features".into(),
+            args: json!({"layer": name, "limit": 1, "expressions": [{"name": "echoed", "expression": "echo"}]}),
+        };
         let scope = Scope::assistant(9035, std::sync::Arc::new(Live::default()));
         let mark = s.notice_mark();
         let text = run_with_budget(&mut s, &call, DEFAULT_OUTPUT_TOKENS, scope, None).unwrap();
@@ -2014,6 +2019,8 @@ mod tests {
         let out: Value = serde_json::from_str(&text).unwrap();
         assert_eq!(out["rows"][0]["[redacted]"], "retained value");
         assert_eq!(out["rows"][0]["clean"], "ordinary café text");
+        assert_eq!(out["rows"][0]["echo"], "server said [redacted]");
+        assert_eq!(out["rows"][0]["_computed"]["echoed"], "server said [redacted]");
         assert!(s.map().layers.last().unwrap().dataset.fields.iter().any(|f| f.name == "fake001"), "stored data stays unchanged");
         assert!(s.notices_since(mark).is_empty());
         // Two keys that become equal must not silently overwrite one value with the other.

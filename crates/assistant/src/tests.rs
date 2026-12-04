@@ -707,18 +707,22 @@ fn read_features_orders_by_exact_expression_name_with_sort_suffix() {
 }
 
 #[test]
-fn read_features_clips_computed_text() {
-    let mut s = sample();
+fn read_features_clips_stored_and_computed_text() {
+    let mut s = Session::new(Project::default());
+    let source = json!({"fileName": "words.csv", "text": format!("id,label\n1,{}\n", "é".repeat(201))});
+    s.run("layer.addDataText", &source).unwrap();
     let call = ToolCall {
-        id: "clip-computed".into(),
+        id: "clip-text".into(),
         name: "read_features".into(),
         args: json!({
-            "layer": "Cities", "limit": 1,
-            "expressions": [{"name": "text", "expression": format!("'{}'", "é".repeat(201))}]
+            "table": "words", "limit": 1,
+            "expressions": [{"name": "text", "expression": "label"}]
         }),
     };
     let read: Value = serde_json::from_str(&run_tool_call(&mut s, &call).unwrap()).unwrap();
-    assert_eq!(read["rows"][0]["_computed"]["text"], format!("{}… (cut: 201 characters in all)", "é".repeat(200)));
+    let expected = format!("{}… (cut: 201 characters in all)", "é".repeat(200));
+    assert_eq!(read["rows"][0]["label"], expected);
+    assert_eq!(read["rows"][0]["_computed"]["text"], expected);
 }
 
 /// A pivot table answers "population by continent and income group" in two calls: `run_tool` names
