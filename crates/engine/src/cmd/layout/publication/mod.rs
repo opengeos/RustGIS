@@ -1109,24 +1109,29 @@ pub(in crate::cmd::layout) fn publication(s: &mut Session, p: &Value) -> CmdResu
         warnings.push("the frame is too small to keep its grid's labels off the map's edges: they may cover them".into());
     }
     let (inner_w, inner_h) = inner_frame((fw, fh), (room_side, room_end));
-    let (center, scale) = fit_frame(s.map(), &extent, rectangle.as_ref(), whole_globe, (inner_w, inner_h))
-        .map(|(center, fitted)| (center, fixed_scale.unwrap_or(fitted)))
+    let (center, fitted) = fit_frame(s.map(), &extent, rectangle.as_ref(), whole_globe, (inner_w, inner_h))
         .ok_or("the extent can't be drawn on the map's projection")?;
-    // A scale asked for that shows less than the extent is kept, and said with the one that
-    // would show it whole (#3739): nothing is cut without a word.
-    if let Some(asked) = fixed_scale.filter(|_| !whole_globe) {
-        let whole = match rectangle.as_ref() {
-            Some(plane) => rustgis_map::layout::fit_scale_plane(s.map(), plane, inner_w, inner_h),
-            None => fit_scale(s.map(), &extent, inner_w, inner_h),
+    let scale = fixed_scale.unwrap_or(fitted);
+    // A scale asked for that shows less than the extent (or the globe seen whole) is kept, and
+    // said with the one that would show it whole (#3739): nothing is cut without a word.
+    if let Some(asked) = fixed_scale {
+        let needs = if whole_globe {
+            // The globe's own fit: the whole Earth, filling the frame.
+            (asked < fitted * (1.0 - 1e-9)).then_some(("the globe", fitted))
+        } else {
+            let whole = match rectangle.as_ref() {
+                Some(plane) => rustgis_map::layout::fit_scale_plane(s.map(), plane, inner_w, inner_h),
+                None => fit_scale(s.map(), &extent, inner_w, inner_h),
+            };
+            // `fit_scale` keeps a tenth of spare: a scale that shows the extent edge to edge holds it.
+            whole
+                .map(|(_, fitted)| fitted / rustgis_map::layout::FIT_MARGIN)
+                .filter(|edge_to_edge| asked < edge_to_edge * (1.0 - 1e-9))
+                .map(|edge_to_edge| ("the extent", round_scale(edge_to_edge)))
         };
-        // `fit_scale` keeps a tenth of spare: a scale that shows the extent edge to edge holds it.
-        if let Some((_, fitted)) = whole.filter(|(_, fitted)| asked < fitted / rustgis_map::layout::FIT_MARGIN * (1.0 - 1e-9)) {
+        if let Some((what, needed)) = needs {
             let ratio = |v: f64| crate::render::layout::scale_ratio_text(v, comma);
-            warnings.push(format!(
-                "the extent needs {} to fit; drawn at {}, its edges left out",
-                ratio(round_scale(fitted / rustgis_map::layout::FIT_MARGIN)),
-                ratio(asked)
-            ));
+            warnings.push(format!("{what} needs {} to fit; drawn at {}, its edges left out", ratio(needed), ratio(asked)));
         }
     }
     let mut panel_views = Vec::with_capacity(panels.len());
@@ -1227,8 +1232,9 @@ pub(in crate::cmd::layout) fn publication(s: &mut Session, p: &Value) -> CmdResu
             let base = format!("{} Locator", src.name);
             // A locator an earlier sheet made that no layout shows any more (its layout deleted)
             // is replaced, so sheets made again and again don't leave a trail of them; one still
-            // shown is kept, and the new one numbered beside it.
-            let orphan = locator_orphan(s);
+            // shown is kept, and the new one numbered beside it. One the inset is asked to draw
+            // (#3739) is that sheet's, never replaced.
+            let orphan = locator_orphan(s).filter(|i| s.project.maps.get(*i).map(|m| m.name.as_str()) != locator_map.as_deref());
             let name = match orphan.and_then(|i| s.project.maps.get(i)) {
                 Some(x) => x.name.clone(),
                 None => {
@@ -2083,7 +2089,10 @@ pub(in crate::cmd::layout) fn publication(s: &mut Session, p: &Value) -> CmdResu
                                     "the locator map '{}' has no layers to show whole: its inset is centred on the area",
                                     m.name
                                 ));
-                                (center, inset_scale(m, center, scale, (fw, fh), side))
+                                // The area's centre on that map's own projection: the main
+                                // frame's `center` is in the main map's.
+                                let there = fit_scale(m, &extent, side, r.3).map_or(center, |(c, _)| c);
+                                (there, inset_scale(m, there, scale, (fw, fh), side))
                             }
                         }
                     }
@@ -2612,14 +2621,16 @@ pub(in crate::cmd::layout) fn publication_locator_map(s: &Session, p: &Value, lo
     if !locators.contains(&Locator::Inset) {
         return Err("locatorMap is for an inset locator: give \"locator\": \"inset\"".into());
     }
-    let found = s
-        .project
-        .maps
-        .iter()
-        .find(|m| m.name == name)
-        .or_else(|| s.project.maps.iter().find(|m| m.name.eq_ignore_ascii_case(name)))
-        .ok_or_else(|| format!("no map named '{name}': the project has {}", names()))?;
+    let found = locator_map_named(s, name).ok_or_else(|| format!("no map named '{name}': the project has {}", names()))?;
     Ok(Some(found.name.clone()))
+}
+
+/// The map `"locatorMap"` names: the one of that name, or else one named so in another case.
+/// The command and the inputs a series reads ahead both find it here, so they name the same map.
+pub(in crate::cmd::layout) fn locator_map_named<'a>(s: &'a Session, name: &str) -> Option<&'a rustgis_map::Map> {
+    let name = name.trim();
+    let maps = &s.project.maps;
+    maps.iter().find(|m| m.name == name).or_else(|| maps.iter().find(|m| m.name.eq_ignore_ascii_case(name)))
 }
 
 /// Parses the publication's locator choice, a name or a list of "inset" and "globe", with its

@@ -335,7 +335,6 @@ pub fn commas(digits: &str) -> String {
     out
 }
 
-/// (YYYY-MM-DD, HH:MM) in UTC, of `secs` since 1970.
 /// The date of `secs` since 1970 day first, `04/12/2026`, as a layout with
 /// [`day_first_date`](crate::layout::Layout::day_first_date) prints `{date}` (#3740).
 pub fn day_first_date(secs: u64) -> String {
@@ -343,6 +342,7 @@ pub fn day_first_date(secs: u64) -> String {
     format!("{d:02}/{m:02}/{y:04}")
 }
 
+/// (YYYY-MM-DD, HH:MM) in UTC, of `secs` since 1970.
 pub fn civil(secs: u64) -> (String, String) {
     let days = (secs / 86_400) as i64;
     let rem = secs % 86_400;

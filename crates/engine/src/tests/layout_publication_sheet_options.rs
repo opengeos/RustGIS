@@ -152,3 +152,64 @@ fn an_inset_locator_draws_another_map() {
     let e = publish(&mut s, json!({"locatorMap": "Context"})).unwrap_err();
     assert!(e.contains("\"locator\": \"inset\""), "{e}");
 }
+
+/// A scale asked for on the globe seen whole is drawn as asked, and said when it cuts the globe
+/// (#3739).
+#[test]
+fn a_scale_asked_for_on_the_globe_says_what_it_cuts() {
+    let mut s = world();
+    s.run("map.projection", &json!({"type": "globe"})).unwrap();
+    let whole = s.run("layout.publication", &json!({"profile": "a4-portrait"})).unwrap()["scale"].as_f64().unwrap();
+    let r = s.run("layout.publication", &json!({"profile": "a4-portrait", "scale": whole / 4.0})).unwrap();
+    assert_eq!(r["scale"], json!(whole / 4.0));
+    assert!(warned(&r, "the globe needs 1:") && warned(&r, "its edges left out"), "{r}");
+    let r = s.run("layout.publication", &json!({"profile": "a4-portrait", "scale": whole * 2.0})).unwrap();
+    assert!(!warned(&r, "needs"), "{r}");
+}
+
+/// An inset from a map with nothing to show is centred on the area as that map projects it, not
+/// on the main map's coordinates (#3739).
+#[test]
+fn an_empty_locator_map_is_centred_on_its_own_projection_of_the_area() {
+    let mut s = utm24s();
+    let main = s.map().name.clone();
+    s.run("map.new", &json!({"name": "Context"})).unwrap();
+    s.run("map.projection", &json!({"type": "EPSG:3857"})).unwrap();
+    s.run("map.activate", &json!({"name": main})).unwrap();
+    let (r, l) = publish(&mut s, json!({"locator": "inset", "locatorMap": "Context"})).unwrap();
+    assert!(warned(&r, "has no layers to show whole"), "{r}");
+    let ElementKind::MapFrame { center, .. } = &named(&l, "Locator").kind else { panic!("a map frame") };
+    let context = s.project.maps.iter().find(|m| m.name == "Context").unwrap();
+    let [w, so, e, n] = FORTALEZA;
+    let (there, _) = rustgis_map::layout::fit_scale(context, &rustgis_geom::Extent::new(w, so, e, n), 40.0, 40.0).unwrap();
+    assert!((center.x - there.x).abs() < 1.0 && (center.y - there.y).abs() < 1.0, "{center:?} against {there:?}");
+}
+
+/// A globe locator left by a deleted sheet is replaced by the next globe, but not when the inset
+/// is asked to draw it: then it is kept, and the new globe is a map of its own (#3739).
+#[test]
+fn an_inset_keeps_the_old_globe_it_is_asked_to_draw() {
+    let mut s = world();
+    let (_, first) = publish(&mut s, json!({"locator": "globe"})).unwrap();
+    let old = frame(&first, "Locator").0;
+    s.run("layout.remove", &json!({"name": first.name})).unwrap();
+    let maps = s.project.maps.len();
+    let (r, l) = publish(&mut s, json!({"locator": ["inset", "globe"], "locatorMap": old})).unwrap();
+    assert_eq!(frame(&l, "Locator Inset").0, old, "{r}");
+    assert_ne!(frame(&l, "Locator Globe").0, old, "{r}");
+    assert_eq!(s.project.maps.len(), maps + 1, "the old one kept: {r}");
+    assert!(!warned(&r, "is replaced by this sheet's globe"), "{r}");
+}
+
+/// A `{date}` in a layout's name, put in by `{layout}`, reads day first as the text's own does.
+#[test]
+fn a_date_in_a_layouts_name_reads_day_first_too() {
+    let mut s = world();
+    s.run("layout.new", &json!({"name": "Survey {date}"})).unwrap();
+    s.run("layout.page", &json!({"date": "dd/mm/yyyy"})).unwrap();
+    let info = crate::render::layout::PageInfo { page: 1, pages: 1, page_name: String::new() };
+    let text = crate::render::layout::expand("{date} {layout}", &s.project.layouts[0], &info, None);
+    let dates: Vec<&str> = text.split(' ').filter(|w| w.contains('/')).collect();
+    assert_eq!(dates.len(), 2, "{text}");
+    assert!(!text.contains('-'), "no date year first: {text}");
+}

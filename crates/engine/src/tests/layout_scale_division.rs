@@ -121,3 +121,21 @@ fn a_division_value_requires_its_capability() {
     assert_eq!(saved["requires"], json!(["layout-scale-bar-division-value"]));
     assert_eq!(saved["layouts"][0]["elements"][1]["kind"]["ScaleBar"]["division_value"], json!(200.0));
 }
+
+/// A hand-edited division of no length, or past the most, is brought back and counted with the
+/// layout's repairs, so opening the file says so.
+#[test]
+fn a_saved_division_out_of_range_is_repaired_and_counted() {
+    for (saved, read) in [(-5.0, None), (0.0, None), (5e12, Some(rustgis_map::layout::MAX_SCALE_DIVISION_VALUE))] {
+        let (s, id) = barred(50.0, json!({}));
+        let mut l = s.project.layouts[0].clone();
+        let Some(ElementKind::ScaleBar { division_value, .. }) = l.elements.iter_mut().find(|e| e.id == id).map(|e| &mut e.kind) else {
+            panic!("a scale bar")
+        };
+        *division_value = Some(saved);
+        let repairs = l.clamp();
+        assert_eq!(repairs.elements_adjusted, 1, "{saved}");
+        let Some(ElementKind::ScaleBar { division_value, .. }) = l.element(id).map(|e| &e.kind) else { panic!("a scale bar") };
+        assert_eq!(*division_value, read, "{saved}");
+    }
+}
