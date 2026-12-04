@@ -788,16 +788,22 @@ impl WriteLosses {
         let (n, listed) = &self.unwritten;
         if *n > 0 {
             let numbers: Vec<String> = listed.iter().map(|r| r.saturating_add(1).to_string()).collect();
-            let more = if *n > listed.len() { "…" } else { "" };
-            let (rows_word, has) = if *n == 1 { ("row", "has") } else { ("rows", "have") };
+            let key = match (*n, *n > listed.len()) {
+                (1, _) => "{by}: 1 row has no value for '{field}', so the result was left out there (row {rows})",
+                (_, false) => "{by}: {count} rows have no value for '{field}', so the result was left out there (rows {rows})",
+                (_, true) => "{by}: {count} rows have no value for '{field}', so the result was left out there (rows {rows}…)",
+            };
             out.push((
                 LossCode::DroppedCalculationResult,
-                format!(
-                    "{english}: {} {has} no value for '{field}', so the result was left out there ({rows_word} {}{more})",
-                    rows(*n),
-                    numbers.join(", ")
-                )
-                .into(),
+                NoticeText::format(
+                    key,
+                    [
+                        ("by", by.clone()),
+                        ("field", field.to_string().into()),
+                        ("count", n.to_string().into()),
+                        ("rows", numbers.join(", ").into()),
+                    ],
+                ),
             ));
         }
         for (fault, n, listed) in &self.errors {
