@@ -1608,11 +1608,14 @@ fn inline<'a>(ui: &Ui, text: &'a str, t: &Tokens, size: f32, heading: bool) -> (
             } else {
                 buf.push_str(&label);
             }
-            flush(&mut runs, &mut buf, bold, italic, strike);
-            append_with_swatches(&mut job, std::mem::take(&mut runs));
-            let dim = TextFormat { color: t.text_dim, ..base(bold, italic, strike, false) };
-            job.append(&format!(" ({address})"), 0.0, dim);
-            addresses.push(address);
+            // An empty address (`[Guide]()`) shows its text alone, with nothing to copy.
+            if !address.is_empty() {
+                flush(&mut runs, &mut buf, bold, italic, strike);
+                append_with_swatches(&mut job, std::mem::take(&mut runs));
+                let dim = TextFormat { color: t.text_dim, ..base(bold, italic, strike, false) };
+                job.append(&format!(" ({address})"), 0.0, dim);
+                addresses.push(address);
+            }
             rest = tail;
         } else if c == '<'
             && let Some((tag, tail)) = inline_tag(rest)
@@ -1710,6 +1713,9 @@ fn markdown_address(s: &str) -> Option<(bool, &str, &str, &str)> {
         let close = inner.find(['<', '>', '\\', '\n'])?;
         let after = inner.get(close..)?.strip_prefix('>')?;
         return Some((image, label, inner.get(..close)?, title_then_close(after)?));
+    }
+    if let Some(after) = address.strip_prefix(')') {
+        return Some((image, label, "", after));
     }
     let mut depth = 0;
     for (end, c) in address.char_indices() {
@@ -4151,6 +4157,15 @@ pub(crate) mod tests {
         use egui_kittest::kittest::Queryable;
         let h = chat(vec![Entry::Assistant("~~Keep [ref](https://example.com/~~) this".into())], "m");
         assert!(h.query_by_label_contains("~~Keep ref").is_some(), "the opening marker stays as written");
+    }
+
+    /// A link with no address shows its text alone, with nothing to copy.
+    #[test]
+    fn reply_display_shows_an_empty_link_as_its_text() {
+        use egui_kittest::kittest::Queryable;
+        let h = chat(vec![Entry::Assistant("See [Guide]() here.".into())], "m");
+        assert!(h.query_by_label("See Guide here.").is_some());
+        assert!(h.query_by_label("Copy link address").is_none());
     }
 
     /// A link whose address holds an escape stays as written: no cut address is offered to copy.
