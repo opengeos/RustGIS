@@ -365,10 +365,12 @@ pub fn page_scale_notice(layout: &Layout, dpi: f64, format: &str) -> Option<Stri
 }
 
 /// Whether turned element `e` inks any of `layout`'s page: its turned box meets it, or what it
-/// draws past that box does (an outline, a background).
+/// draws past that box does (an outline, a background). A scale bar's labels reach past its box by
+/// what only drawing it tells, so one within its picture's first margin of the page counts.
 pub(crate) fn inks_page(layout: &Layout, e: &rustgis_map::layout::Element) -> bool {
     let (w, h) = (layout.width, layout.height);
-    meets(e, [0.0, 0.0, w, h], 0.0) || losses::drawn_box(e).is_some_and(|(x0, y0, x1, y1)| x0 < w && x1 > 0.0 && y0 < h && y1 > 0.0)
+    let reach = if matches!(e.kind, ElementKind::ScaleBar { .. }) { f64::from(picture_margin(e, 1.0)) } else { 0.0 };
+    meets(e, [0.0, 0.0, w, h], reach) || losses::drawn_box(e).is_some_and(|(x0, y0, x1, y1)| x0 < w && x1 > 0.0 && y0 < h && y1 > 0.0)
 }
 
 /// Whether turned element `e` may ink `area` of `layout`'s page, in millimetres: it inks the page,

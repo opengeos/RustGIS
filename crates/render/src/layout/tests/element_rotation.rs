@@ -385,3 +385,14 @@ fn a_turned_legend_off_the_page_says_no_row_left_out() {
     assert!(rgb(&pm, 960, 460).0 > 200 && rgb(&pm, 960, 460).1 < 60, "its background is drawn");
     assert!(left_out.is_empty(), "{} said", left_out.len());
 }
+
+#[test]
+fn a_turned_scale_bar_near_the_page_is_drawn_for_the_labels_that_may_reach_it() {
+    let bar: ElementKind = serde_json::from_str(r#"{"ScaleBar": {"frame": 9}}"#).unwrap();
+    let mut l = Layout::new("L", 100.0, 100.0);
+    let id = l.add("Bar", (101.0, 40.0, 4.0, 4.0), bar);
+    l.element_mut(id).unwrap().set_rotation(90.0);
+    assert!(inks_page(&l, &l.elements[0]), "its labels, past its box, can reach the page");
+    l.elements[0].x = 3000.0;
+    assert!(!inks_page(&l, &l.elements[0]));
+}
