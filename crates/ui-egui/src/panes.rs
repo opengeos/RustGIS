@@ -8270,9 +8270,9 @@ fn rock_on_slopes(app: &mut RustGisApp, ui: &mut Ui, layer: u32, rock: Option<Ro
 }
 
 /// The Curve section of a raster's symbology (#3148): the layer's tone curve for the channel picked,
-/// over the histogram of the tones the layer draws before it. Drag a point to move it (the map
-/// follows; letting go runs `raster.curve` once, one Undo step), double-click to add one,
-/// right-click a point to remove it.
+/// over the histogram of the tones the layer draws before it. Drag a point to move it (the curve
+/// follows in the section; letting go runs `raster.curve` once, one Undo step, and a drag that ends
+/// any other way changes nothing), double-click to add one, right-click a point to remove it.
 fn raster_curve(app: &mut RustGisApp, ui: &mut Ui, l: &Layer, d: &rustgis_engine::data::raster::Raster, style: &RasterStyle, t: &Tokens) {
     use rustgis_engine::map::curve::{self, Channel, ToneCurve};
     let set = !style.curve.is_identity();
@@ -8322,11 +8322,38 @@ fn raster_curve(app: &mut RustGisApp, ui: &mut Ui, l: &Layer, d: &rustgis_engine
                 let y = ((rect.bottom() - q.y) / rect.height().max(1.0) * 255.0).round().clamp(0.0, 255.0);
                 [x as u8, y as u8]
             };
-            let points = style.curve.shown(channel);
+            // A point being dragged: its channel, which point, and the points as dragged so far. The
+            // layer isn't changed until the drag ends with a release here; one that ends any other way
+            // (the section no longer drawn, the pointer let go elsewhere) is dropped.
+            let drag_key = egui::Id::unique(("curve_drag", l.id));
+            let mut dragging = ui.data(|m| m.get_temp::<(usize, usize, Vec<[u8; 2]>)>(drag_key)).filter(|(ch, ..)| *ch == picked);
+            if dragging.is_some() && !resp.dragged() && !resp.drag_stopped() {
+                ui.data_mut(|m| m.remove::<(usize, usize, Vec<[u8; 2]>)>(drag_key));
+                dragging = None;
+            }
+            let shown = style.curve.shown(channel);
+            let points = dragging.as_ref().map_or_else(|| shown.clone(), |(_, _, p)| p.clone());
             let painter = ui.painter_at(rect.expand(1.0));
             painter.rect_filled(rect, CornerRadius::same(2), t.pane);
             // The tones drawn before the curve, as a square root so the few stay visible.
-            let hist = style.tone_histogram(d, channel);
+            // Worked out again only when the layer's pixels, its style (but the curve) or the channel
+            // change.
+            let hist_key = egui::Id::unique(("curve_histogram", l.id));
+            let identity = {
+                use std::hash::{Hash, Hasher};
+                let mut h = std::collections::hash_map::DefaultHasher::new();
+                (std::ptr::from_ref(d) as usize, picked).hash(&mut h);
+                format!("{:?}", rustgis_engine::map::raster::RasterStyle { curve: ToneCurve::default(), ..style.clone() }).hash(&mut h);
+                h.finish()
+            };
+            let hist = match ui.data(|m| m.get_temp::<(u64, [u32; 256])>(hist_key)).filter(|(k, _)| *k == identity) {
+                Some((_, hist)) => hist,
+                None => {
+                    let hist = style.tone_histogram(d, channel);
+                    ui.data_mut(|m| m.insert_temp(hist_key, (identity, hist)));
+                    hist
+                }
+            };
             let most = hist.iter().copied().max().unwrap_or(0).max(1) as f32;
             let bar = rect.width() / 256.0;
             for (i, n) in hist.iter().enumerate().filter(|(_, n)| **n > 0) {
@@ -8370,22 +8397,13 @@ fn raster_curve(app: &mut RustGisApp, ui: &mut Ui, l: &Layer, d: &rustgis_engine
             let run = |app: &mut RustGisApp, points: &[[u8; 2]]| {
                 let _ = app.run("raster.curve", json!({"layer": l.id, "channel": channel.code(), "points": points}));
             };
-            // While a point is dragged the layer is drawn with the curve as it is, and the curve it
-            // had is kept to put back before the command runs, so Undo goes back to it.
-            let drag_key = egui::Id::unique(("curve_drag", l.id));
             if resp.drag_started()
+                && dragging.is_none()
                 && let Some(i) = resp.interact_pointer_pos().and_then(near)
             {
-                ui.data_mut(|m| m.insert_temp(drag_key, (style.curve.clone(), i)));
+                dragging = Some((picked, i, shown.clone()));
             }
-            if let Some((original, i)) = ui.data(|m| m.get_temp::<(ToneCurve, usize)>(drag_key)) {
-                let live = |app: &mut RustGisApp, curve: ToneCurve| {
-                    if let Some(rl) = app.session.map_mut().layer_mut(l.id).and_then(|x| x.raster.as_mut()) {
-                        rl.style.curve = curve;
-                    }
-                    app.session.revision = app.session.revision.wrapping_add(1);
-                };
-                let mut moved = points.clone();
+            if let Some((_, i, mut moved)) = dragging {
                 if let Some(q) = resp.interact_pointer_pos() {
                     let [x, y] = from_screen(q);
                     // Kept between its neighbours' inputs, so no two share one.
@@ -8396,15 +8414,12 @@ fn raster_curve(app: &mut RustGisApp, ui: &mut Ui, l: &Layer, d: &rustgis_engine
                     }
                 }
                 if resp.drag_stopped() {
-                    ui.data_mut(|m| m.remove::<(ToneCurve, usize)>(drag_key));
-                    live(app, original.clone());
-                    if moved != original.shown(channel) {
+                    ui.data_mut(|m| m.remove::<(usize, usize, Vec<[u8; 2]>)>(drag_key));
+                    if moved != shown {
                         run(app, &moved);
                     }
-                } else if resp.dragged() && moved != points {
-                    let mut curve = style.curve.clone();
-                    curve.set(channel, moved);
-                    live(app, curve);
+                } else {
+                    ui.data_mut(|m| m.insert_temp(drag_key, (picked, i, moved)));
                 }
             } else if resp.double_clicked()
                 && let Some(q) = resp.interact_pointer_pos()

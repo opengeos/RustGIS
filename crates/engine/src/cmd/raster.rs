@@ -110,9 +110,10 @@ pub fn commands() -> Vec<C> {
 /// into every channel, or resets. It runs on the UI thread: a curve is at most
 /// [`ToneCurve::MAX_POINTS`] points and a curves file at most [`curve::ACV_MAX_BYTES`].
 fn curve(s: &mut Session, p: &Value) -> CmdResult {
-    let channel = match ps(p, "channel") {
+    // Anything but a channel's name is refused by name, never read as the composite.
+    let channel = match p.get("channel").filter(|v| !v.is_null()) {
         None => None,
-        Some(c) => Some(Channel::from_code(c).ok_or_else(|| format!("unknown channel '{c}': all, red, green or blue"))?),
+        Some(c) => Some(c.as_str().and_then(Channel::from_code).ok_or_else(|| format!("unknown channel {c}: all, red, green or blue"))?),
     };
     let file = match (ps(p, "data"), ps(p, "path")) {
         (Some(d), _) => {

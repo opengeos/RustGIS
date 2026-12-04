@@ -8689,6 +8689,8 @@ fn raster_tone_curve_is_set_saved_and_read_back() {
         (json!({"points": [[0, 0], [300, 9]]}), "outside 0 to 255"),
         (json!({"points": "steep"}), "[[input, output]"),
         (json!({"channel": "alpha", "points": points}), "unknown channel"),
+        (json!({"channel": 5, "points": points}), "unknown channel"),
+        (json!({"channel": true, "reset": true}), "unknown channel"),
         (json!({"points": points, "reset": true}), "one of"),
         (json!({"data": "%%%"}), "base64"),
         (json!({"data": "AAIAAQ=="}), "Photoshop curves file"),

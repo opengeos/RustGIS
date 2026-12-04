@@ -71,14 +71,19 @@ pub struct ToneCurve {
     pub blue: Vec<Point>,
 }
 
-/// A curve's points as a project holds them, made usable: sorted by input, a repeated input kept
-/// once, at most [`ToneCurve::MAX_POINTS`], and none at all when fewer than two remain or they
-/// leave every tone as it is.
+/// A curve's points as a project holds them, sorted by input; none when fewer than two (a curve
+/// of one point changes nothing) or when they leave every tone as it is, which draws the same. A
+/// curve of more than [`ToneCurve::MAX_POINTS`] points, or two with one input, is refused rather
+/// than cut down: this version never saves one, and keeping part of it would lose points silently.
 fn points_read<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<Point>, D::Error> {
     let mut v: Vec<Point> = Vec::deserialize(d)?;
+    if v.len() > ToneCurve::MAX_POINTS {
+        return Err(serde::de::Error::custom(format!("a tone curve holds at most {} points", ToneCurve::MAX_POINTS)));
+    }
     v.sort_by_key(|p| p[0]);
-    v.dedup_by_key(|p| p[0]);
-    v.truncate(ToneCurve::MAX_POINTS);
+    if v.windows(2).any(|w| w.first().map(|p| p[0]) == w.get(1).map(|p| p[0])) {
+        return Err(serde::de::Error::custom("a tone curve's points each need their own input"));
+    }
     Ok(if v.len() < 2 || is_identity(&v) { Vec::new() } else { v })
 }
 
@@ -281,22 +286,45 @@ const ACV_MAX_CURVES: usize = 64;
 /// blue; the rest, when they change tones, are counted as dropped.
 pub fn read_acv(bytes: &[u8]) -> Result<AcvRead, String> {
     let not = || "not a Photoshop curves file (.acv)".to_string();
-    let mut at = 0usize;
+    let word = |at: usize| -> Result<u16, String> {
+        let b = bytes.get(at..at + 2).ok_or_else(not)?;
+        Ok(u16::from_be_bytes([b.first().copied().unwrap_or(0), b.get(1).copied().unwrap_or(0)]))
+    };
+    let version = word(0)?;
+    if version != 1 && version != 4 {
+        return Err(format!("{}: version {version}, where 1 or 4 is read", not()));
+    }
+    let second = word(2)?;
+    // The word after the version is the count of curves. Version 1's has also been read as a bitmap
+    // of the channels whose curves follow (composite first): a header that doesn't read as a count
+    // is read so, the curves then going to the channels its bits name.
+    let by_count = if second > 0 && usize::from(second) <= ACV_MAX_CURVES {
+        curves_from(bytes, (0..usize::from(second)).collect())
+    } else {
+        Err(format!("{}: it says it holds {second} curves", not()))
+    };
+    match by_count {
+        Err(e) if version == 1 && second != 0 => {
+            let slots: Vec<usize> = (0..16).filter(|b| second & (1 << b) != 0).collect();
+            curves_from(bytes, slots).map_err(|_| e)
+        }
+        read => read,
+    }
+}
+
+/// The curves of a curves file from its fifth byte, the `i`-th going to the channel of slot
+/// `slots[i]` (composite, red, green, blue; a slot past them is counted as dropped when it changes
+/// tones). Bytes after the curves are left: a version 4 file goes on with the same curves again.
+fn curves_from(bytes: &[u8], slots: Vec<usize>) -> Result<AcvRead, String> {
+    let not = || "not a Photoshop curves file (.acv)".to_string();
+    let mut at = 4usize;
     let mut word = || -> Result<u16, String> {
         let b = bytes.get(at..at + 2).ok_or_else(not)?;
         at += 2;
         Ok(u16::from_be_bytes([b.first().copied().unwrap_or(0), b.get(1).copied().unwrap_or(0)]))
     };
-    let version = word()?;
-    if version != 1 && version != 4 {
-        return Err(format!("{}: version {version}, where 1 or 4 is read", not()));
-    }
-    let count = usize::from(word()?);
-    if count == 0 || count > ACV_MAX_CURVES {
-        return Err(format!("{}: it says it holds {count} curves", not()));
-    }
     let mut read = AcvRead::default();
-    for i in 0..count {
+    for (i, slot) in slots.into_iter().enumerate() {
         let n = usize::from(word()?);
         if !(2..=ToneCurve::MAX_POINTS).contains(&n) {
             return Err(format!("{}: curve {} has {n} points, where 2 to {} are read", not(), i + 1, ToneCurve::MAX_POINTS));
@@ -307,22 +335,22 @@ pub fn read_acv(bytes: &[u8]) -> Result<AcvRead, String> {
             raw.push([f64::from(input), f64::from(output)]);
         }
         let points = checked_points(&raw).map_err(|e| format!("{}: curve {}: {e}", not(), i + 1))?;
-        match Channel::ALL.get(i) {
+        match Channel::ALL.get(slot) {
             Some(&c) => read.curve.set(c, points),
             None if !is_identity(&points) => read.dropped += 1,
             None => {}
         }
     }
-    // A version 4 file goes on with the same curves again, by channel: what was read is enough.
     Ok(read)
 }
 
-/// Writes a Photoshop curves file (version 1) of the composite, red, green and blue; a channel left
-/// as it is is the straight line.
+/// Writes a Photoshop curves file of the composite, red, green and blue; a channel left as it is is
+/// the straight line. Version 4, whose second word is the count of curves however version 1's is
+/// read (see [`read_acv`]); the per-channel block a version 4 file may add after them is left out.
 pub fn write_acv(curve: &ToneCurve) -> Vec<u8> {
     let mut out = Vec::new();
     let mut word = |v: u16| out.extend_from_slice(&v.to_be_bytes());
-    word(1);
+    word(4);
     word(4);
     for c in Channel::ALL {
         let points = curve.shown(c);
@@ -414,7 +442,7 @@ mod tests {
         c.set(Channel::All, vec![[0, 30], [64, 70], [192, 200], [255, 255]]);
         c.set(Channel::Blue, vec![[0, 10], [255, 240]]);
         let bytes = write_acv(&c);
-        assert_eq!(&bytes[..4], &[0, 1, 0, 4]);
+        assert_eq!(&bytes[..4], &[0, 4, 0, 4]);
         let back = read_acv(&bytes).unwrap();
         assert_eq!((back.curve, back.dropped), (c.clone(), 0));
         // A fifth curve that changes tones is dropped and counted; one that doesn't isn't.
@@ -426,6 +454,13 @@ mod tests {
         changed[3] = 5;
         changed.extend_from_slice(&[0, 2, 0, 9, 0, 0, 0, 255, 0, 255]);
         assert_eq!(read_acv(&changed).unwrap().dropped, 1);
+        // A version 1 header read as a bitmap of channels: 0b1010 is red and blue.
+        let mut bitmap = vec![0, 1, 0, 0b1010];
+        bitmap.extend_from_slice(&[0, 2, 0, 20, 0, 0, 0, 255, 0, 255]);
+        bitmap.extend_from_slice(&[0, 2, 0, 0, 0, 0, 0, 200, 0, 255]);
+        let read = read_acv(&bitmap).unwrap();
+        assert_eq!((read.curve.red.clone(), read.curve.blue.clone()), (vec![[0, 20], [255, 255]], vec![[0, 0], [255, 200]]));
+        assert!(read.curve.all.is_empty() && read.curve.green.is_empty());
         for junk in
             [&b""[..], &[0, 1], &[0, 2, 0, 1], &[0, 1, 0, 1, 0, 2, 0, 0], &[0, 1, 0, 1, 0, 2, 1, 0, 0, 0, 0, 0, 0, 0], &[0, 1, 255, 255]]
         {
@@ -436,8 +471,12 @@ mod tests {
     #[test]
     fn a_project_reads_a_curve_it_can_draw() {
         let c: ToneCurve =
-            serde_json::from_str(r#"{"all": [[255, 200], [0, 10], [0, 20]], "red": [[0, 0], [255, 255]], "green": [[3, 4]]}"#).unwrap();
-        assert_eq!(c.all, vec![[0, 10], [255, 200]], "sorted, an input once");
+            serde_json::from_str(r#"{"all": [[255, 200], [0, 10]], "red": [[0, 0], [255, 255]], "green": [[3, 4]]}"#).unwrap();
+        assert_eq!(c.all, vec![[0, 10], [255, 200]], "sorted");
+        // Points that can't all be kept are refused, not cut down.
+        assert!(serde_json::from_str::<ToneCurve>(r#"{"all": [[0, 10], [0, 20], [255, 255]]}"#).is_err());
+        let many: Vec<[u8; 2]> = (0..33u8).map(|i| [i * 7, i]).collect();
+        assert!(serde_json::from_str::<ToneCurve>(&serde_json::json!({ "all": many }).to_string()).is_err());
         assert!(c.red.is_empty() && c.green.is_empty(), "a straight line or one point is none");
         assert_eq!(serde_json::to_string(&ToneCurve::default()).unwrap(), "{}");
     }

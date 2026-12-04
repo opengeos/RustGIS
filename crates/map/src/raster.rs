@@ -2951,7 +2951,7 @@ impl RasterStyle {
     /// The tones the layer draws before its tone curve (#3148), counted over at most about 16,000
     /// cells spread evenly over `r`: for [`Channel::All`] each colour's luma (Rec. 601), otherwise
     /// the channel's own value. A Shaded Relief is lit here by its sun alone, without cast shadows,
-    /// sky, fill light or its other effects, so its histogram is close to the drawn one, not equal.
+    /// sky, fill light or its other effects, so its histogram is close to the drawn one, not equal. Cells drawn see-through are left out.
     pub fn tone_histogram(&self, r: &Raster, channel: crate::curve::Channel) -> [u32; 256] {
         let mut counts = [0u32; 256];
         let style = RasterStyle { curve: ToneCurve::default(), ..self.clone() };
@@ -2962,6 +2962,9 @@ impl RasterStyle {
         }
         let step = ((w * h) as f64 / TONE_HISTOGRAM_CELLS as f64).sqrt().ceil().max(1.0) as i64;
         let bands = style.renderer.bands();
+        // Cells the map draws see-through (an alpha band's), left out as its statistics leave them.
+        let hidden = bands.first().and_then(|&b| r.see_through_cells(b));
+        let mut vals = vec![f32::NAN; bands.len()];
         let (cx, cy) = r.cell_size_m();
         let relief = match &style.renderer {
             RasterRenderer::ShadedRelief { band, azimuth, altitude, z_factor, .. } => Some((*band, *azimuth, *altitude, *z_factor)),
@@ -2971,7 +2974,13 @@ impl RasterStyle {
         while row < h as i64 {
             let mut col = 0i64;
             while col < w as i64 {
-                let vals: Vec<f32> = bands.iter().map(|&b| r.value(b, col, row).unwrap_or(f32::NAN)).collect();
+                if hidden.as_ref().is_some_and(|see_through| see_through(row as usize * w as usize + col as usize)) {
+                    col += step;
+                    continue;
+                }
+                for (v, &b) in vals.iter_mut().zip(&bands) {
+                    *v = r.value(b, col, row).unwrap_or(f32::NAN);
+                }
                 let shade = relief.and_then(|(b, az, alt, zf)| {
                     let mut z = [0.0f64; 9];
                     let centre = r.value(b, col, row)?;
