@@ -249,6 +249,86 @@ fn a_page_missing_legend_pictures_is_drawn_again_once_they_land() {
     assert!(!redraw_due(w, (7, 3), 60.0, || false), "nothing landed");
 }
 
+/// A web tile layer's fetch, as the test's fetcher gets it: the address and where its answer goes.
+type Asked = (String, rustgis_engine::render::rustgis_tiles::cache::Done);
+
+/// The layout view on a new layout whose frame draws the web tile layer "Walls" from `host`, with
+/// the fetches it makes held until the test answers them.
+fn showing_tiles(host: &str) -> (egui_kittest::Harness<'static, RustGisApp>, std::sync::mpsc::Receiver<Asked>) {
+    use rustgis_engine::map::{TileKind, TileLayer};
+    let (tx, rx) = std::sync::mpsc::channel();
+    rustgis_engine::render::rustgis_tiles::cache::set_fetcher(move |url, done| {
+        let _ = tx.send((url, done));
+    });
+    let mut app = RustGisApp::with_sample();
+    app.session.map_mut().tiles.push(TileLayer::new("Walls", TileKind::Raster, format!("https://{host}/{{z}}/{{x}}/{{y}}.png")));
+    app.run("layout.new", json!({"name": "Tiles"})).unwrap();
+    let mut fonts = false;
+    let mut h = egui_kittest::Harness::builder().with_size(vec2(1000.0, 760.0)).build_ui_state(
+        move |ui, app: &mut RustGisApp| {
+            if !fonts {
+                crate::theme::install_fonts(ui.ctx(), &[], None);
+                fonts = true;
+                return;
+            }
+            super::show(app, ui);
+        },
+        app,
+    );
+    h.run_steps(3);
+    (h, rx)
+}
+
+/// Answers each fetch with `answer` until the page is drawn with nothing left on its way.
+fn answer_until_settled(
+    h: &mut egui_kittest::Harness<'static, RustGisApp>,
+    rx: &std::sync::mpsc::Receiver<Asked>,
+    answer: impl Fn() -> Result<Vec<u8>, String>,
+) {
+    for _ in 0..200 {
+        for (_, done) in rx.try_iter() {
+            done(answer());
+        }
+        h.run_steps(3);
+        if h.state().layout.page_wait.is_none() {
+            return;
+        }
+    }
+    panic!("the page never settled");
+}
+
+fn a_tile() -> Vec<u8> {
+    let mut png = std::io::Cursor::new(Vec::new());
+    image::RgbaImage::from_pixel(256, 256, image::Rgba([220, 20, 20, 255])).write_to(&mut png, image::ImageFormat::Png).unwrap();
+    png.into_inner()
+}
+
+/// The desktop's page doesn't hold the window for tiles still on their way: it is drawn with what
+/// has come, and again as the others land (#3253).
+#[test]
+fn the_desktop_page_is_drawn_before_its_tiles_and_again_as_they_land() {
+    let _turn = crate::fetching::turn();
+    let (mut h, rx) = showing_tiles("layout-tiles.test");
+    let wait = h.state().layout.page_wait.expect("drawn without waiting for the tiles");
+    assert!(wait.frames, "a frame was drawn short");
+    assert!(h.state().layout.texture.is_some(), "what there is of the page is shown");
+    let png = a_tile();
+    answer_until_settled(&mut h, &rx, || Ok(png.clone()));
+}
+
+/// A page whose tiles fail settles, and says so once however often it was drawn (#3253).
+#[test]
+fn a_page_whose_tiles_fail_settles_and_says_so_once() {
+    let _turn = crate::fetching::turn();
+    let (mut h, rx) = showing_tiles("layout-tiles-fail.test");
+    assert!(h.state().layout.page_wait.is_some_and(|w| w.frames));
+    answer_until_settled(&mut h, &rx, || Err("refused".to_string()));
+    h.state_mut().layout.redraw();
+    h.run_steps(3);
+    let said: Vec<_> = h.state().session.notices.iter().filter(|n| n.text.contains("Walls")).map(|n| n.text.clone()).collect();
+    assert_eq!(said.len(), 1, "{said:?}");
+}
+
 #[test]
 fn the_desktop_page_waits_for_its_legend_not_unrelated_fetches() {
     use rustgis_engine::map::{TileKind, TileLayer, layout::ElementKind};

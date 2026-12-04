@@ -449,7 +449,7 @@ pub fn show(app: &mut RustGisApp, ui: &mut Ui) {
     } else if (app.layout.key != Some(key) || due) && size[0] > 2 && size[1] > 2 {
         let info = page_info(app, li);
         let (drawn, said) = rustgis_engine::render::shadows_said(|| {
-            rustgis_engine::render::layout::render_pending(&layout, &mut app.session.project.maps, dpi, &info)
+            rustgis_engine::render::layout::render_preview(&layout, &mut app.session.project.maps, dpi, &info)
         });
         if let Ok((pm, pending)) = drawn {
             let img = egui::ColorImage::from_rgba_premultiplied([pm.width() as usize, pm.height() as usize], pm.data());
@@ -458,12 +458,10 @@ pub fn show(app: &mut RustGisApp, ui: &mut Ui) {
                 None => app.layout.texture = Some(ui.ctx().load_texture("layout", img, egui::TextureOptions::LINEAR)),
             }
             app.layout.key = Some(key);
-            // Natively a frame's tiles were waited for, so drawing it again would wait again; only
-            // cast shadows still being worked out (`said.to_come`) come back as they land. Legend
-            // pictures are never waited for here, on any platform: `pending.legends` draws the page
-            // again once they have all landed (below).
-            let web = cfg!(target_arch = "wasm32");
-            let frames = (web && pending.frames) || said.to_come;
+            // Nothing is waited for, so the window isn't held (#3253): a frame drawn short of
+            // tiles, reads or cast shadows (`said.to_come`) is drawn again as they land, and one
+            // short of legend pictures (`pending.legends`) once they all have (below).
+            let frames = pending.frames || said.to_come;
             say_frame_shadows(app, &said);
             let losses = rustgis_engine::render::layout::text_losses(&layout, &app.session.project.maps, dpi, &info);
             let clipped = losses.iter().map(|l| (l.id, l.name.clone())).collect::<Vec<_>>();
