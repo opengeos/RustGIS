@@ -602,12 +602,8 @@ impl Style {
         // The system its rows are held in: a layer read in place holds its source's (the file's
         // own, longitude/latitude for a database's), which its rows take only at its first view.
         let crs = match &layer.source {
-            Some(src) if !src.is_open() => {
-                if layer.geometry_type() == rustgis_data::GeometryType::Polygon {
-                    report.approximated(name, "its 2.5D height, taken as metres (the layer's source isn't open to say its units)");
-                }
-                None
-            }
+            // Not open yet: its units unknown, said where it is raised.
+            Some(src) if !src.is_open() => None,
             Some(src) => Some(src.coord_crs()),
             None => Some(layer.dataset.coord_crs()),
         };
@@ -635,6 +631,9 @@ impl Style {
                         format!("the 2.5D height of {level} of {rows} features, whose `{f}` is no number above 0: drawn flat"),
                     );
                 }
+            }
+            if crs.is_none() {
+                report.approximated(name, "its 2.5D height, taken as metres (the layer's source isn't open to say its units)");
             }
             let unit = crs.map_or(1.0, |c| c.metres_per_unit());
             if let Some(l) = layer.extrusion.as_mut()

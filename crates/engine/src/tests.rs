@@ -69239,7 +69239,9 @@ fn a_qgis_two_and_a_half_d_style_raises_a_projected_layer() {
     let styled = streamed.run("style.importQgis", &json!({"layer": id, "text": qml})).unwrap();
     let x = streamed.map().layer(id).unwrap().extrusion.clone().expect("raised");
     assert_eq!((x.field.as_deref(), x.factor), (Some("value"), 2.0), "{styled}");
+    assert!(streamed.map().layer(id).unwrap().source.as_ref().is_some_and(|s| s.is_open()), "{added}");
     assert!(!styled["notes"].to_string().contains("in degrees"), "{styled}");
+    assert!(!styled["notes"].to_string().contains("taken as metres"), "its own system's units: {styled}");
     std::fs::remove_dir_all(&dir).ok();
     assert!(s.map().layer_by_name("houses").unwrap().extrusion.is_some(), "{r}");
     assert!(s.map().layer_by_name("dem").unwrap().raster.is_some(), "{r}");

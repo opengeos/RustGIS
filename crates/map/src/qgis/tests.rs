@@ -4093,8 +4093,8 @@ fn a_two_and_a_half_d_renderer_is_an_extrusion() {
     assert_eq!(
         texts(&report),
         [
-            "its 2.5D height, taken as metres (the layer's source isn't open to say its units)",
-            "the 2.5D height of features whose `value` is no number above 0, if there are any (not counted: the layer is read in place): drawn flat"
+            "the 2.5D height of features whose `value` is no number above 0, if there are any (not counted: the layer is read in place): drawn flat",
+            "its 2.5D height, taken as metres (the layer's source isn't open to say its units)"
         ]
     );
     // A point layer takes no extrusion.
