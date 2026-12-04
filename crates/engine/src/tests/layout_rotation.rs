@@ -135,14 +135,14 @@ fn a_scale_bar_turned_past_the_pages_edge_is_said() {
 }
 
 #[test]
-fn opening_a_project_says_a_turn_its_element_doesnt_keep() {
+fn opening_a_project_says_a_turn_on_an_element_that_takes_none() {
     for (kind, said) in [("line", true), ("rectangle", false)] {
         let (s, id) = added(kind, json!({}));
         let mut file = saved(&s);
         let e = file["layouts"][0]["elements"].as_array_mut().unwrap().iter_mut().find(|e| e["id"] == json!(id)).unwrap();
         e["rotation"] = json!(30);
         let opened = Session::new(Project::from_json(&file.to_string()).unwrap());
-        let told = opened.notices.iter().any(|n| n.text.contains("a turn its element doesn't keep"));
+        let told = opened.notices.iter().any(|n| n.text.contains("a turn on an element that takes none"));
         assert_eq!(told, said, "{kind}: {:?}", opened.notices.iter().map(|n| &n.text).collect::<Vec<_>>());
     }
 }

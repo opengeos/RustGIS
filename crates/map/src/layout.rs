@@ -234,11 +234,12 @@ impl Element {
         (self.x - pad, self.y - pad, self.w + 2.0 * pad, self.h + 2.0 * pad)
     }
 
-    /// How far it is turned about its centre, in degrees clockwise: a text's `rotation`, else
-    /// the element's own.
+    /// How far it is turned about its centre, in degrees clockwise: a text's `rotation`, 0 for a
+    /// map frame or a line, which don't turn, else the element's own.
     pub fn rotation(&self) -> f64 {
         match self.kind {
             ElementKind::Text { rotation, .. } => rotation,
+            ElementKind::MapFrame { .. } | ElementKind::Line { .. } => 0.0,
             _ => self.rotation,
         }
     }

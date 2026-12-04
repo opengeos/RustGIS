@@ -95,3 +95,18 @@ fn a_turned_box_the_size_of_the_page_is_said_to_run_off_it() {
     l.elements[0].set_rotation(30.0);
     assert!(element_off_page(&l, &l.elements[0]).is_some());
 }
+
+#[test]
+fn a_large_turned_boxs_picture_stays_within_the_pages_budget() {
+    let mut l = Layout::new("L", 420.0, 297.0);
+    let black = Rgba::rgb(0, 0, 0);
+    let kind = ElementKind::Rectangle { fill: black, outline: black, width: 0.0, radius: 0.0, dash: None };
+    let id = l.add("Slab", (60.0, 48.0, 300.0, 200.0), kind);
+    l.element_mut(id).unwrap().set_rotation(90.0);
+    let full = page_geometry(&l, 600.0).2;
+    // With the margin round it, its upright box at the page's own resolution is a picture of
+    // some 200 million pixels.
+    let (pm, [_, _, w, _]) = render_element(&l, id, &mut [], 600.0, (&PageInfo::default(), &Env::default()), &mut None).unwrap().unwrap();
+    assert!(f64::from(pm.width()) < 300.0 * full * 0.8, "{} pixels wide", pm.width());
+    assert!((w - 300.0).abs() < 1.0, "{w} mm wide");
+}

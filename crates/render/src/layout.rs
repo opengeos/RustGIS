@@ -364,8 +364,13 @@ pub(crate) fn render_element(
     page: (&PageInfo, &Env),
     source_error: &mut Option<String>,
 ) -> Option<Option<(Pixmap, [f64; 4])>> {
-    let Some((own, k, _)) = element_bounds(layout, id, dpi)? else { return Some(None) };
+    let Some((mut own, mut k, _)) = element_bounds(layout, id, dpi)? else { return Some(None) };
     let e = layout.element(id)?;
+    // A turned element's drawing isn't cut to the page, so it is held to the page's budget.
+    if turn_of(e).is_some() {
+        k *= upright_scale(e, k);
+        own = pixel_box(e, k)?;
+    }
     // A turned element is drawn upright here (the SVG group that places it turns it): whole, even
     // where its upright box is off the page.
     let limits = turn_of(e).is_none().then(|| {
@@ -418,6 +423,13 @@ fn element_picture(
     Some((cut, moved(ink, -far)?))
 }
 
+/// How much lower than `k` pixels a millimetre element `e` is drawn upright and alone, so that its
+/// box with the margin round it keeps within a page's budget: 1 for one that fits.
+fn upright_scale(e: &rustgis_map::layout::Element, k: f64) -> f64 {
+    let side = |mm: f64| mm * k + 2.0 * f64::from(picture_margin(e, k));
+    (MAX_PIXELS / (side(e.w) * side(e.h))).sqrt().min(1.0)
+}
+
 /// Element `e`'s box in whole pixels at `k` a millimetre, wherever it lies.
 fn pixel_box(e: &rustgis_map::layout::Element, k: f64) -> Option<tiny_skia::IntRect> {
     let (x0, y0) = ((e.x * k).floor(), (e.y * k).floor());
@@ -444,8 +456,7 @@ fn draw_turned(
     (pending, wait_legends): (&mut PagePending, bool),
     source_error: &mut Option<String>,
 ) -> Option<()> {
-    let side = |mm: f64| mm * k + 2.0 * f64::from(picture_margin(e, k));
-    let lower = (MAX_PIXELS / (side(e.w) * side(e.h))).sqrt().min(1.0);
+    let lower = upright_scale(e, k);
     let own_k = k * lower;
     let own = pixel_box(e, own_k)?;
     let (cx, cy) = (((e.x + e.w / 2.0) * k) as f32 - bounds.x() as f32, ((e.y + e.h / 2.0) * k) as f32 - bounds.y() as f32);
