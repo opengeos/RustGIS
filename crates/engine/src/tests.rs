@@ -8537,34 +8537,123 @@ fn shaded_relief_keeps_its_aerial_perspective() {
     assert_eq!(serde_json::to_value(&fixture).unwrap()["requires"], json!(["shaded-relief-aerial"]));
 }
 
-/// Shaded Relief's texture (#3146), read from a project, is kept when the relief is restyled (no
-/// parameter sets it yet), saved and required by name, and its fixture reads back as saved; a
-/// project without one saves nothing new.
+/// Shaded Relief's texture (#3146) is set, kept when left out, refused by name outside 0 to 1
+/// (never brought into it), saved only when set and required by name, back when the project is
+/// opened again, none again with null or 0, and undone; the fixture reads back as saved.
 #[test]
-fn shaded_relief_keeps_a_texture_it_was_saved_with() {
+fn shaded_relief_keeps_its_texture() {
+    let mut s = with_raster();
     let texture = |s: &Session| match s.map().layers.iter().find_map(|l| l.raster.as_ref()).map(|r| &r.style.renderer) {
         Some(rustgis_map::RasterRenderer::ShadedRelief { texture, .. }) => *texture,
         other => panic!("{other:?}"),
     };
+    let saved = |s: &mut Session| s.project.saved_text(None).unwrap().0;
+    s.run("raster.symbology", &json!({"type": "shadedRelief", "shadow": 0.8})).unwrap();
+    assert_eq!(texture(&s), 0.0);
+    assert!(!saved(&mut s).contains("\"texture\":"), "none saves nothing new");
+    s.run("raster.symbology", &json!({"type": "shadedRelief", "texture": 0.65})).unwrap();
+    s.run("raster.symbology", &json!({"type": "shadedRelief", "azimuth": 200})).unwrap();
+    assert_eq!(texture(&s), 0.65, "left out, kept");
+    for refused in [json!(-0.1), json!(1.5), json!("ridges"), json!(true)] {
+        let e = s.run("raster.symbology", &json!({"type": "shadedRelief", "texture": refused})).unwrap_err();
+        assert!(e.ends_with("\"texture\" must be a number from 0 to 1, or null for none"), "{refused}: {e}");
+        assert_eq!(texture(&s), 0.65, "{refused}: refused, nothing changed");
+    }
+    s.run("raster.symbology", &json!({"type": "shadedRelief", "texture": "1"})).unwrap();
+    assert_eq!(texture(&s), 1.0, "a numeric string is its number");
+    let text = saved(&mut s);
+    assert!(text.contains("\"texture\":1.0") && text.contains("shaded-relief-texture"), "saved, and required by name");
+    let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos());
+    let dir = std::env::temp_dir().join(format!("rustgis-texture-{}-{nanos}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("texture.rgis");
+    s.run("project.saveAs", &json!({"path": path.display().to_string()})).unwrap();
+    let mut t = Session::new(Project::default());
+    t.run("project.open", &json!({"path": path.display().to_string()})).unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+    assert_eq!(texture(&t), 1.0, "back when opened");
+    for none in [json!(null), json!(0)] {
+        s.run("raster.symbology", &json!({"type": "shadedRelief", "texture": 0.3})).unwrap();
+        s.run("raster.symbology", &json!({"type": "shadedRelief", "texture": none})).unwrap();
+        assert_eq!(texture(&s), 0.0, "{none}: none");
+    }
+    s.run("raster.symbology", &json!({"type": "shadedRelief", "texture": 0.3})).unwrap();
+    s.run("edit.undo", &json!({})).unwrap();
+    assert_eq!(texture(&s), 0.0, "undone");
+    assert!(!saved(&mut s).contains("\"texture\":"), "none saves nothing new");
     let fixture = Project::from_json(include_str!("../../../schema/fixtures/shaded_relief_texture.rgis")).unwrap();
     assert_eq!(serde_json::to_value(&fixture).unwrap()["requires"], json!(["shaded-relief-texture"]));
     assert_eq!(texture(&Session::new(fixture)), 0.65);
-    let mut s = with_raster();
-    s.run("raster.symbology", &json!({"type": "shadedRelief"})).unwrap();
-    for layer in s.project.maps.iter_mut().flat_map(|m| m.layers.iter_mut()) {
-        if let Some(rustgis_map::RasterRenderer::ShadedRelief { texture, .. }) = layer.raster.as_mut().map(|r| &mut r.style.renderer) {
-            *texture = 0.65;
+}
+
+/// A 6 × 5 elevation model in UTM 23S, its cells listed in `holes` with no value (-9999), as a
+/// GeoTIFF in base64.
+fn dem_tiff_b64(holes: &[usize]) -> String {
+    use base64::Engine;
+    use rustgis_data::raster::{ColorHint, Crs, GeoTransform, Raster, geotiff};
+    let gt = GeoTransform { origin_x: 600_000.0, origin_y: 7_750_000.0, pixel_width: 30.0, pixel_height: -30.0 };
+    let z = (0..30).map(|i| if holes.contains(&i) { -9999.0 } else { 800.0 + (i % 6) as f32 * 12.0 }).collect();
+    let r = Raster::new("dem", 6, 5, vec![z], gt, Crs::from_epsg(32723).unwrap(), Some(-9999.0), ColorHint::Gray, "Float32").unwrap();
+    base64::engine::general_purpose::STANDARD.encode(geotiff::write(&r, 0).unwrap())
+}
+
+/// Turning a texture on says how many cells of the band have no value and what the texture makes
+/// of them, once (not at each change of its strength); a model without holes says nothing.
+#[test]
+fn a_texture_says_the_cells_it_takes_as_level_ground() {
+    let said = |holes: &[usize], steps: &[Value]| {
+        let mut s = Session::new(Project::default());
+        s.run("layer.addDataBytes", &json!({"fileName": "dem.tif", "data": dem_tiff_b64(holes)})).unwrap();
+        s.notices.clear();
+        for p in steps {
+            s.run("raster.symbology", p).unwrap();
         }
-    }
-    s.run("raster.symbology", &json!({"type": "shadedRelief", "azimuth": 200, "shadow": 0.5})).unwrap();
-    assert_eq!(texture(&s), 0.65, "kept when restyled");
-    let text = s.project.saved_text(None).unwrap().0;
-    assert!(text.contains("\"texture\":0.65") && text.contains("shaded-relief-texture"), "saved, and required by name");
-    let mut plain = with_raster();
-    plain.run("raster.symbology", &json!({"type": "shadedRelief", "shadow": 0.8})).unwrap();
-    assert_eq!(texture(&plain), 0.0);
-    let text = plain.project.saved_text(None).unwrap().0;
-    assert!(!text.contains("\"texture\":") && !text.contains("shaded-relief-texture"), "none saves nothing new");
+        s.notices.iter().map(|n| n.text.clone()).filter(|t| t.contains("texture")).collect::<Vec<_>>()
+    };
+    let on =
+        [json!({"type": "shadedRelief"}), json!({"type": "shadedRelief", "texture": 0.6}), json!({"type": "shadedRelief", "texture": 0.8})];
+    assert_eq!(
+        said(&[3, 4, 17], &on),
+        [
+            "'dem' has 3 cell(s) with no value: its texture takes them at the model's mean height, as level ground, so the texture beside them is of that ground, and they get none"
+        ]
+    );
+    assert!(said(&[], &on).is_empty(), "no holes, nothing said");
+    assert!(said(&[3], &on[..1]).is_empty(), "no texture, nothing said");
+}
+
+/// A texture outside 0 to 1 in a project file (written by hand) is set to the nearest the command
+/// takes and said, naming the layer and its map; one within needs nothing said.
+#[test]
+fn a_texture_outside_its_range_in_a_file_is_set_and_said() {
+    let mut fixture: Value = serde_json::from_str(include_str!("../../../schema/fixtures/shaded_relief_texture.rgis")).unwrap();
+    let opened = |fixture: &Value| {
+        let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos());
+        let path = std::env::temp_dir().join(format!("rustgis-relief-range-{}-{nanos}.rgis", std::process::id()));
+        std::fs::write(&path, fixture.to_string()).unwrap();
+        let mut s = Session::new(Project::default());
+        let _ = s.run("project.open", &json!({"path": path.display().to_string()}));
+        let _ = std::fs::remove_file(&path);
+        let texture = match s.map().layers.iter().find_map(|l| l.raster.as_ref()).map(|r| &r.style.renderer) {
+            Some(rustgis_map::RasterRenderer::ShadedRelief { texture, .. }) => *texture,
+            _ => f64::NAN,
+        };
+        (texture, s.notices.iter().map(|n| n.text.clone()).filter(|t| t.contains("texture")).collect::<Vec<_>>())
+    };
+    assert_eq!(opened(&fixture), (0.65, Vec::<String>::new()));
+    fixture["maps"][0]["layers"][0]["raster"]["style"]["renderer"]["ShadedRelief"]["texture"] = json!(2.5);
+    assert_eq!(
+        opened(&fixture),
+        (
+            1.0,
+            vec![
+                "dem in Map (2.5, now 1): its Shaded Relief's texture was outside 0 to 1, so it is set to the nearest it can be"
+                    .to_string()
+            ]
+        )
+    );
+    fixture["maps"][0]["layers"][0]["raster"]["style"]["renderer"]["ShadedRelief"]["texture"] = json!(-0.5);
+    assert_eq!(opened(&fixture).0, 0.0, "below 0, none");
 }
 
 /// Shaded Relief's terrain type (#3142) is set, kept when left out, refused by name outside −1 to 1
