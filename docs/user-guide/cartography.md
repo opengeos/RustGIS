@@ -241,8 +241,9 @@ draws; a large file read in place is not read at all outside them); points can b
 triangles, diamonds or stars. **Data › Definition Query** (the Query tab of the
 [Layer Properties pane](#layer-properties)) draws only the features matching a SQL
 clause; Unique Values, Graduated Colors and Proportional Symbols take their values, classes and
-sizes from those features when you apply them (apply the symbology again after changing the query),
-and **Full Extent** zooms to them. A layer with [subtypes](editing.md#data-design) can be symbolized
+sizes from those features when you apply them (apply the symbology again after changing the query;
+Proportional Symbols applied again on the same field keep their **Values**, so set those to the new
+range), and **Full Extent** zooms to them. A layer with [subtypes](editing.md#data-design) can be symbolized
 by them. **Style › Styles** saves symbology as styles to reuse on other layers and in other
 projects.
 
