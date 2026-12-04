@@ -476,7 +476,7 @@ pub struct Project {
     /// `read_notices` and never saved.
     #[serde(skip)]
     pub(crate) styles_unread: usize,
-    /// The layouts a read left parts of halos unset in, each with how many of its elements
+    /// The layouts a read couldn't take halos in as given, each with how many of its elements
     /// ([`halos_unread_notice`]), consumed likewise.
     #[serde(skip)]
     pub(crate) halos_unread: Vec<(String, usize)>,
@@ -2889,13 +2889,15 @@ pub(crate) const STYLES_UNREAD: &str =
 
 /// The loss said for layout elements whose halo a read couldn't take in full (#3722): how many,
 /// and in which of `layouts`, each given with its count. `None` when there are none.
-pub(crate) fn halos_unread_notice(layouts: &[(String, usize)]) -> Option<String> {
-    let total = layouts.iter().fold(0usize, |t, (_, n)| t.saturating_add(*n));
-    let names = layouts.iter().filter(|(_, n)| *n > 0).map(|(name, _)| name.as_str());
-    (total > 0).then(|| {
-        format!(
-            "{total} layout element(s) had halo settings that couldn't be read as given, left at their defaults or brought into range (in {})",
-            quoted_names(names.clone().count(), names)
+pub(crate) fn halos_unread_notice(layouts: &[(String, usize)]) -> Option<NoticeText> {
+    let mut halos = Tally::default();
+    for (name, n) in layouts {
+        halos.add(*n, name);
+    }
+    (halos.count > 0).then(|| {
+        NoticeText::format(
+            "{n} layout element(s) had halo settings that couldn't be read as given, left at their defaults or brought into range (in {places})",
+            [("n", halos.count.to_string().into()), ("places", halos.places())],
         )
     })
 }

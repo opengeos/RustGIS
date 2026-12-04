@@ -162,15 +162,17 @@ pub(super) fn draw(
     let stroke = Stroke { width: EDGE * size * ppp, ..Stroke::default() };
     for ((en, ink_box), middle) in block.iter().zip(middles) {
         let (top, middle) = (base - ink_box.height() * ppp, y + middle * ppp);
-        let mut leader = PathBuilder::new();
-        leader.move_to(cx, top);
-        // Level to the column's edge, then to a label pushed down.
-        if middle - top > 0.01 {
-            leader.line_to(x + column, top);
-        }
-        leader.line_to(text_x - 2.0 * size * ppp, middle);
-        if let Some(path) = leader.finish().filter(|_| pass == super::Pass::Ink) {
-            pm.stroke_path(&path, &paint(ink, 1.0), &stroke, Transform::identity(), None);
+        if pass == super::Pass::Ink {
+            let mut leader = PathBuilder::new();
+            leader.move_to(cx, top);
+            // Level to the column's edge, then to a label pushed down.
+            if middle - top > 0.01 {
+                leader.line_to(x + column, top);
+            }
+            leader.line_to(text_x - 2.0 * size * ppp, middle);
+            if let Some(path) = leader.finish() {
+                pm.stroke_path(&path, &paint(ink, 1.0), &stroke, Transform::identity(), None);
+            }
         }
         super::legend_line(pm, &en.label, (text_x, middle), LEGEND_LABEL_PT * size * label.factor() * 1.33 * ppp, label_ink, face, text);
     }

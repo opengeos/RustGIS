@@ -3765,7 +3765,7 @@ impl Session {
     /// layouts.
     pub(crate) fn say_halos_unread(&mut self, layouts: &[(String, usize)]) {
         if let Some(text) = crate::project::halos_unread_notice(layouts) {
-            self.notify_loss(rustgis_data::loss::LossCode::DroppedValue, text.into());
+            self.notify_loss(rustgis_data::loss::LossCode::DroppedValue, text);
         }
     }
 

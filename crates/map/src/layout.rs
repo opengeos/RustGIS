@@ -932,7 +932,8 @@ pub struct LayoutRepairs {
     pub series_removed: usize,
     /// Legends whose title, layer-name or label weight or colour couldn't be read, left unset.
     pub styles_unread: usize,
-    /// Elements whose halo couldn't be read in full, what couldn't left at its default.
+    /// Elements whose halo couldn't be read in full: what couldn't be read was left at its default,
+    /// and a width past its range brought into it.
     pub halos_unread: usize,
     /// Map frames whose grid had MGRS labels on a graticule or over a system other than a WGS 84
     /// UTM zone, turned off.

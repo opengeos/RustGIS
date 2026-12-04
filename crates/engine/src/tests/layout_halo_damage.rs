@@ -13,11 +13,20 @@ fn haloed(kind: &str) -> (Session, u64) {
     (s, id)
 }
 
+/// The translation key of the notice, from its start.
+const KEY: &str = "{n} layout element(s) had halo settings";
+
+fn is_translatable(n: &crate::Notice) -> bool {
+    n.translated(|key, _| key.to_string()).is_some_and(|key| key.starts_with(KEY))
+}
+
 /// How many dropped-value notices name a halo and the layout it is in.
 fn said<'a>(notices: impl IntoIterator<Item = &'a crate::Notice>) -> usize {
     notices
         .into_iter()
-        .filter(|n| n.loss() == Some(LossCode::DroppedValue) && n.text.contains("halo") && n.text.ends_with("(in \"Layout\")"))
+        .filter(|n| {
+            n.loss() == Some(LossCode::DroppedValue) && n.text.contains("halo") && n.text.ends_with("(in \"Layout\")") && is_translatable(n)
+        })
         .count()
 }
 
@@ -95,4 +104,25 @@ fn a_removed_elements_damaged_halo_is_not_counted() {
     let mut layout: rustgis_map::layout::Layout = serde_json::from_value(layout).unwrap();
     let repairs = layout.clamp();
     assert_eq!((repairs.elements_removed, repairs.halos_unread), (1, 0));
+}
+
+/// Several layouts are named up to three, with how many more.
+#[test]
+fn a_projects_damaged_halos_are_counted_across_its_layouts() {
+    let mut s = world();
+    for name in ["A", "B", "C", "D"] {
+        s.run("layout.new", &json!({"name": name, "template": "map"})).unwrap();
+        s.run("layout.addElement", &json!({"kind": "legend", "halo": true})).unwrap();
+    }
+    let mut project = serde_json::to_value(&s.project).unwrap();
+    for layout in project["layouts"].as_array_mut().unwrap() {
+        let elements = layout["elements"].as_array_mut().unwrap();
+        let legend = elements.iter_mut().rfind(|e| e["kind"].get("Legend").is_some()).unwrap();
+        legend["kind"]["Legend"]["halo"] = json!(5);
+    }
+    let opened = Session::new(Project::from_json(&project.to_string()).unwrap());
+    let said: Vec<&crate::Notice> = opened.notices.iter().filter(|n| is_translatable(n)).collect();
+    assert_eq!(said.len(), 1, "{:?}", opened.notices.iter().map(|n| &n.text).collect::<Vec<_>>());
+    assert!(said[0].text.starts_with("4 layout element(s)"), "{}", said[0].text);
+    assert!(said[0].text.ends_with(r#"(in "A", "B", "C" and 1 more)"#), "{}", said[0].text);
 }

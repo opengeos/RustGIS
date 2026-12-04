@@ -15,8 +15,9 @@ pub struct TextHalo {
     pub color: Option<Rgba>,
     /// Points beyond the letters, within [`crate::symbology::HALO_WIDTH`].
     pub width: f64,
-    /// A value read from a file could not be read and was left at its default: [`Layout::clamp`]
-    /// clears this and counts the element in [`LayoutRepairs::halos_unread`].
+    /// A value read from a file could not be read and was left at its default, or was a width
+    /// brought into range: [`Layout::clamp`] clears this and counts the element in
+    /// [`LayoutRepairs::halos_unread`].
     #[doc(hidden)]
     #[serde(skip)]
     pub damaged: bool,
