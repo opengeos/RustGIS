@@ -219,7 +219,7 @@ fn ink_reads_no_map_or_picture() {
     assert_eq!(inked(PAGE, None, over_map, nothing), PAGE, "a box over a map counts");
 }
 
-/// In the browser, a page drawn while its frames' tiles were on their way is drawn again as
+/// A page drawn while its frames' tiles were on their way is drawn again as
 /// they land, at most every `FRAMES_REDRAW_S`, without asking about legends.
 #[test]
 fn a_page_missing_tiles_is_drawn_again_as_they_land() {

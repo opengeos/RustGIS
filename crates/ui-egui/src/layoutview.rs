@@ -458,9 +458,10 @@ pub fn show(app: &mut RustGisApp, ui: &mut Ui) {
                 None => app.layout.texture = Some(ui.ctx().load_texture("layout", img, egui::TextureOptions::LINEAR)),
             }
             app.layout.key = Some(key);
-            // Nothing is waited for, so the window isn't held (#3253): a frame drawn short of
-            // tiles, reads or cast shadows (`said.to_come`) is drawn again as they land, and one
-            // short of legend pictures (`pending.legends`) once they all have (below).
+            // Tiles aren't waited for, so they don't hold the window (#3253): a frame drawn short
+            // of them or of cast shadows (`said.to_come`) is drawn again as they land, and one
+            // short of legend pictures (`pending.legends`) once they all have (below). Natively
+            // the streamed layers' reads are still waited for.
             let frames = pending.frames || said.to_come;
             say_frame_shadows(app, &said);
             let losses = rustgis_engine::render::layout::text_losses(&layout, &app.session.project.maps, dpi, &info);
