@@ -6610,7 +6610,12 @@ fn render_frame(
                                             if painted {
                                                 let (b, ppp) = (path.bounds(), ctx.view.pixels_per_point as f32);
                                                 let (w, h) = (b.width() / ppp, b.height() / ppp);
-                                                if w.max(h) < SMALL_OBSTACLE_POLYGON as f32 {
+                                                // On a flat map a polygon's own size says whether
+                                                // it is small: the cut may leave little of a large
+                                                // one. The globe knows only the size drawn.
+                                                if (globe.is_some() || size < SMALL_OBSTACLE_POLYGON)
+                                                    && w.max(h) < SMALL_OBSTACLE_POLYGON as f32
+                                                {
                                                     // A small one the shortcut above left (under a
                                                     // mask, on the globe) may hold no cell's middle:
                                                     // one box over it as drawn, which the mask is

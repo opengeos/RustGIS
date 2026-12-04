@@ -2371,6 +2371,30 @@ fn a_small_fill_between_cell_middles_is_an_obstacle_under_a_mask_and_on_the_glob
         let mut m = Map::new("Map");
         m.projection = rustgis_map::Projection::Globe;
         lake(&mut m, &v, &[square((400.0 + f32::from(step), 300.0), 2.5)], 5);
-        assert!(!held(&gathered(&mut m, &v, v)).is_empty(), "globe, {step} points along");
+        let kept = held(&gathered(&mut m, &v, v));
+        assert_eq!(kept.len(), 1, "globe, {step} points along: {kept:?}");
     }
+}
+
+/// Which polygons are small: on a flat map the large ones aren't, however little of one the
+/// drawing's cut leaves; on the globe it is the size drawn that counts.
+#[test]
+fn a_small_fill_is_judged_by_its_own_size_on_a_flat_map_and_as_drawn_on_the_globe() {
+    // Two parts far apart: the end of one reaches into the margin the paths are cut to, off the
+    // view, and the other is past it.
+    let v = view();
+    let mut m = Map::new("Map");
+    let strip = vec![(-1000.0, 300.0), (-460.0, 300.0), (-460.0, 304.0), (-1000.0, 304.0)];
+    lake(&mut m, &v, &[strip, square((2000.0, 2000.0), 100.0)], 5);
+    let kept = held(&gathered(&mut m, &v, v));
+    assert!(kept.is_empty(), "{kept:?}");
+    // A degree across at 60° north on a whole globe: over 8 points tall on Mercator, drawn
+    // about 3 across.
+    let mut v = view();
+    v.camera.res = 20_000.0;
+    let mut m = Map::new("Map");
+    m.projection = rustgis_map::Projection::Globe;
+    lake(&mut m, &v, &[vec![(397.2, -125.6), (402.8, -125.6), (402.8, -114.4), (397.2, -114.4)]], 5);
+    let kept = held(&gathered(&mut m, &v, v));
+    assert!(matches!(kept.as_slice(), [o] if o.r < FILL_CELL / 2.0), "one box as drawn: {kept:?}");
 }
