@@ -6492,9 +6492,9 @@ fn render_frame(
                         // (Stacked strokes are a line's: a polygon is outlined with its symbol's.)
                         // `painted`: whether it is a polygon whose inside shows.
                         let (strokes, lanes, painted) = match (shape, raised) {
-                            // An extruded polygon's roof, always painted, and its edge count only
-                            // while the roof isn't raised further than that edge reaches: raised past
-                            // it, nothing shows on the polygon.
+                            // An extruded polygon's roof, painted whatever its fill, counts, inside
+                            // and edge, only while it isn't raised further than that edge reaches:
+                            // raised past it, it is no longer where the polygon is.
                             (Geometry::Polygon(_), Some(&(x, columns, px_per_m))) => {
                                 let (base, height) = effects::raise(x, ds_ptr, row, columns, px_per_m);
                                 let up = (base + height) / ctx.view.pixels_per_point as f32;
@@ -6607,8 +6607,8 @@ fn render_frame(
                                                 sample_line(&rings, &|c| Some((c.x, c.y)), step, rect, &mut |x, y| take(x, y, r));
                                             }
                                             if painted {
-                                                let view = (ctx.view.width, ctx.view.height);
-                                                let bare = fill_cells(&path, view, ctx.view.pixels_per_point, &mut |x, y| {
+                                                let size = (ctx.view.width, ctx.view.height);
+                                                let bare = fill_cells(&path, size, ctx.view.pixels_per_point, &mut |x, y| {
                                                     take(x, y, FILL_CELL / 2.0)
                                                 });
                                                 walked.set(walked.get().saturating_add(bare));
@@ -9946,8 +9946,9 @@ const FILL_CELL: f32 = 8.0;
 
 /// Calls `emit` with the middle, in points, of each cell of a [`FILL_CELL`] grid over a view of
 /// `size` points whose middle `path` (a polygon's, in device pixels) paints, even-odd, so holes
-/// are left bare. `emit` says whether to go on, and a stopped frame (see `cancel`) stops. Answers
-/// how many cells it looked at that aren't painted, which cost the frame's walk too.
+/// are left bare. `emit` says whether to go on, and a stopped frame (see `cancel`) stops. (The
+/// path is filled into the grid in one step with no Cancel check, as the drawing fills it.)
+/// Answers how many cells it looked at that aren't painted, which cost the frame's walk too.
 fn fill_cells(path: &tiny_skia::Path, size: (f64, f64), px_per_point: f64, emit: &mut impl FnMut(f32, f32) -> bool) -> usize {
     let scale = 1.0 / (f64::from(FILL_CELL) * px_per_point);
     // The cells from `lo` to `hi` device pixels, within those over `points` of the view.

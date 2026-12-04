@@ -2222,16 +2222,24 @@ fn a_fill_far_bigger_than_the_view_is_an_obstacle_a_cell_of_it() {
     assert!(kept.iter().all(|o| o.r == 4.0 && o.x > 0.0 && o.x < 800.0 && o.y > 0.0 && o.y < 600.0));
 }
 
-/// Fills over one another take no more room than one.
+/// A layer's fills over one another take no more room than one; another layer's are its own.
 #[test]
-fn fills_over_one_another_merge() {
+fn a_layers_fills_over_one_another_merge() {
     let v = view();
     let mut m = Map::new("Map");
+    let mut d = Dataset::new("parcels", GeometryType::Polygon, vec![Field::new("name", FieldType::Text)]);
+    for _ in 0..2 {
+        let ring = square((400.0, 300.0), 40.0);
+        d.push(Some(Geometry::Polygon(vec![vec![ring.iter().chain(ring.first()).map(|&p| at(&v, p)).collect()]])), vec![Value::Null]);
+    }
+    let id = m.add_dataset(d);
+    let l = m.layer_mut(id).unwrap();
+    l.renderer = rustgis_map::Renderer::Single(rustgis_map::Symbol { stroke_width: 0.0, ..l.symbol(0) });
+    l.labels.enabled = false;
+    l.labels.obstacle_weight = 5;
+    assert_eq!(held(&gathered(&mut m, &v, v)).len(), 100);
     lake(&mut m, &v, &[square((400.0, 300.0), 40.0)], 5);
-    lake(&mut m, &v, &[square((400.0, 300.0), 40.0)], 5);
-    let kept = held(&gathered(&mut m, &v, v));
-    // (A layer merges its own; two layers, one each.)
-    assert_eq!(kept.len(), 2 * 100, "{kept:?}");
+    assert_eq!(held(&gathered(&mut m, &v, v)).len(), 200, "two layers");
 }
 
 #[test]
