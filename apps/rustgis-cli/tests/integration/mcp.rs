@@ -1,41 +1,88 @@
 use super::{TempDir, command};
 use serde_json::{Value, json};
-use std::io::Write;
-use std::process::Stdio;
+use std::io::{BufRead, BufReader, Write};
+use std::process::{Child, Stdio};
 
 #[test]
 fn mcp_saves_the_project_on_eof() {
-    let dir = TempDir::new("mcp-save");
+    saves_changed_project("mcp-save", |child| drop(child.stdin.take()));
+}
+
+#[cfg(unix)]
+#[test]
+fn mcp_saves_the_project_on_sigterm() {
+    saves_changed_project("mcp-save-sigterm", |child| {
+        // Leave stdin open when sending SIGTERM.
+        assert!(std::process::Command::new("kill").args(["-TERM", &child.id().to_string()]).status().unwrap().success());
+    });
+}
+
+#[test]
+fn mcp_saves_the_project_when_a_reply_cannot_be_written() {
+    let dir = TempDir::new("mcp-save-broken-pipe");
+    let mut child = start_server(&dir);
+    // Make the rename's reply fail while stdin is still open.
+    drop(child.stdout.take());
+    writeln!(child.stdin.as_mut().unwrap(), "{}", rename_request()).unwrap();
+    assert_saved(child, &dir);
+}
+
+fn start_server(dir: &TempDir) -> Child {
     std::fs::write(
         dir.0.join("records.geojson"),
         r#"{"type":"FeatureCollection","features":[{"type":"Feature","properties":{},"geometry":{"type":"Point","coordinates":[0,0]}}]}"#,
     )
     .unwrap();
-    let mut child = command(&dir, &["mcp", "--data", "records.geojson", "--save", "out.rgis"])
+    command(dir, &["mcp", "--data", "records.geojson", "--save", "out.rgis"])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
-        .unwrap();
-    let mut stdin = child.stdin.take().unwrap();
+        .unwrap()
+}
+
+fn rename_request() -> Value {
+    json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{
+        "name":"run_command","arguments":{"command":"layer.rename","params":{"layer":"records","name":"Renamed records"}}
+    }})
+}
+
+fn saves_changed_project(name: &str, stop: impl FnOnce(&mut Child)) {
+    let dir = TempDir::new(name);
+    let mut child = start_server(&dir);
+    let stdin = child.stdin.as_mut().unwrap();
     for message in [
         json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26","capabilities":{},"clientInfo":{"name":"test","version":"1"}}}),
         json!({"jsonrpc":"2.0","method":"notifications/initialized"}),
-        json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{
-            "name":"run_command","arguments":{"command":"layer.rename","params":{"layer":"records","name":"Renamed records"}}
-        }}),
+        rename_request(),
     ] {
         writeln!(stdin, "{message}").unwrap();
     }
-    drop(stdin);
+    let mut replies = BufReader::new(child.stdout.take().unwrap()).lines();
+    let initialized: Value = serde_json::from_str(&replies.next().unwrap().unwrap()).unwrap();
+    assert!(initialized["result"]["protocolVersion"].is_string(), "{initialized}");
+    let renamed: Value = serde_json::from_str(&replies.next().unwrap().unwrap()).unwrap();
+    assert_eq!(renamed["id"], 2, "{renamed}");
+    assert_eq!(renamed["result"]["isError"], false, "{renamed}");
+    stop(&mut child);
+    assert_saved(child, &dir);
+    assert!(replies.next().is_none());
+}
+
+fn assert_saved(mut child: Child, dir: &TempDir) {
+    // Wait without closing stdin so a signal or failed reply must stop the server on its own.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while child.try_wait().unwrap().is_none() {
+        if std::time::Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!("server did not stop");
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10)); // test-wait: bound the wait for a child that failed to stop.
+    }
     let out = child.wait_with_output().unwrap();
     let err = String::from_utf8_lossy(&out.stderr);
     assert!(out.status.success(), "{err}");
-    let replies: Vec<Value> = std::str::from_utf8(&out.stdout).unwrap().lines().map(|line| serde_json::from_str(line).unwrap()).collect();
-    assert_eq!(replies.len(), 2, "{replies:?}");
-    assert!(replies[0]["result"]["protocolVersion"].is_string(), "{replies:?}");
-    assert_eq!(replies[1]["id"], 2, "{replies:?}");
-    assert_eq!(replies[1]["result"]["isError"], false, "{replies:?}");
     assert!(err.contains("Saved out.rgis"), "{err}");
 
     let project = rustgis_engine::Project::load(&dir.0.join("out.rgis")).unwrap();
@@ -43,16 +90,46 @@ fn mcp_saves_the_project_on_eof() {
 }
 
 #[test]
+fn mcp_save_preserves_the_destination_after_a_read_only_empty_session() {
+    let dir = TempDir::new("mcp-save-untouched");
+    let out =
+        command(&dir, &["run", "--cmd", r#"project.coordinateSystem={"crs":"EPSG:3857"}"#, "--save", "existing.rgis"]).output().unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let path = dir.0.join("existing.rgis");
+    let original = std::fs::read(&path).unwrap();
+
+    let mut child = command(&dir, &["mcp", "--save", "existing.rgis"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let info = json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{
+        "name":"run_command","arguments":{"command":"info.project"}
+    }});
+    writeln!(child.stdin.as_mut().unwrap(), "{info}").unwrap();
+    let out = child.wait_with_output().unwrap();
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{err}");
+    assert!(err.contains("nothing to save"), "{err}");
+    let reply: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(reply["result"]["isError"], false, "{reply}");
+    assert_eq!(std::fs::read(path).unwrap(), original);
+}
+
+#[test]
 fn mcp_save_without_requests_reports_success_or_failure() {
     let dir = TempDir::new("mcp-save-idle");
-    let out = command(&dir, &["mcp", "--save", "idle.rgis"]).output().unwrap();
+    let out = command(&dir, &["run", "--save", "source.rgis"]).output().unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let out = command(&dir, &["mcp", "--project", "source.rgis", "--save", "idle.rgis"]).output().unwrap();
     let err = String::from_utf8_lossy(&out.stderr);
     assert!(out.status.success(), "{err}");
     assert!(err.contains("Saved idle.rgis"), "{err}");
     assert!(out.stdout.is_empty());
     assert!(dir.0.join("idle.rgis").is_file());
 
-    let out = command(&dir, &["mcp", "--save", "out.csv"]).output().unwrap();
+    let out = command(&dir, &["mcp", "--project", "source.rgis", "--save", "out.csv"]).output().unwrap();
     let err = String::from_utf8_lossy(&out.stderr);
     assert_eq!(out.status.code(), Some(1), "{err}");
     assert!(err.contains("project.saveAs:") && err.contains("a project saves to a .rgis file"), "{err}");
