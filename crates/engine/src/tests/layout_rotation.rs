@@ -104,7 +104,7 @@ fn a_files_turn_on_a_text_a_line_or_a_map_frame_is_dropped() {
         {"id":3,"name":"t","x":0,"y":0,"w":50,"h":5,"rotation":30,"kind":{"Text":{"text":"a","size":10,"color":[0,0,0,255],"bold":false}}},
         {"id":4,"name":"r","x":0,"y":0,"w":50,"h":5,"rotation":450,"kind":{"Rectangle":{"fill":[0,0,0,0],"outline":[0,0,0,255],"width":1}}}]}"#;
     let mut l: Layout = serde_json::from_str(text).unwrap();
-    assert_eq!(l.clamp().elements_adjusted, 3, "each turn dropped or normalised is said");
+    assert_eq!(l.clamp().elements_adjusted, 4, "each turn dropped or normalised is said");
     let turns: Vec<f64> = l.elements.iter().map(Element::rotation).collect();
     assert_eq!(turns, [0.0, 0.0, 0.0, 90.0]);
     let written = serde_json::to_value(&l).unwrap();
