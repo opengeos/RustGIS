@@ -602,7 +602,14 @@ fn run_with_budget_inner(
 
 pub(crate) fn pending_call_edit(s: &Session, call: &ToolCall, result: &Value) -> bool {
     let id = if call.name == "run_tool" { "gp.run" } else { call.args.get("command").and_then(Value::as_str).unwrap_or_default().trim() };
-    pending_edit(s, id, result)
+    if id == "script.run" { pending_script_edit(s, result) } else { pending_edit(s, id, result) }
+}
+
+fn pending_script_edit(s: &Session, result: &Value) -> bool {
+    result.get("ran").and_then(Value::as_array).into_iter().flatten().any(|line| {
+        let id = line.get("command").and_then(Value::as_str).unwrap_or_default();
+        line.get("result").is_some_and(|result| pending_edit(s, id, result))
+    })
 }
 
 fn pending_edit(s: &Session, id: &str, result: &Value) -> bool {
@@ -919,10 +926,7 @@ fn run_script(s: &mut Session, call: &ToolCall, tokens: usize, scope: Scope, per
     match r {
         Ok(v) => {
             let ran = v.get("ran").and_then(Value::as_array);
-            let pending = ran.into_iter().flatten().any(|line| {
-                let id = line.get("command").and_then(Value::as_str).unwrap_or_default();
-                line.get("result").is_some_and(|result| pending_edit(s, id, result))
-            });
+            let pending = pending_script_edit(s, &v);
             let last = ran.and_then(|r| r.last()).and_then(|l| l.get("result")).cloned().unwrap_or(Value::Null);
             let added = with_new_layers(json!({}), s, &before).get("layersAdded").cloned().unwrap_or_else(|| json!([]));
             let out = json!({"success": true, "result": last, "lines": ran.map_or(0, Vec::len), "layersAdded": added,
@@ -1547,6 +1551,16 @@ pub fn context(s: &Session) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn pending_add_url_in_script_run_command_blocks_reply_undo() {
+        let mut s = Session::new(rustgis_engine::Project::default());
+        let params = json!({"script": r#"layer.addUrl {"url":"https://example.org/cities.geojson"}"#});
+        let result = s.run_leaving_downloads("script.run", &params).unwrap();
+        assert_eq!(result["ran"][0]["result"]["pending"], true);
+        let call = ToolCall { id: "script".into(), name: "run_command".into(), args: json!({"command": "script.run", "params": params}) };
+        assert!(pending_call_edit(&s, &call, &result));
+    }
+
     #[test]
     fn pending_token_requests_do_not_block_reply_undo() {
         let mut s = Session::new(rustgis_engine::Project::default());

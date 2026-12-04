@@ -343,6 +343,11 @@ impl HistoryJump {
     pub(crate) fn undo(position: (u64, u64), total: usize) -> Self {
         Self { command: "edit.undo", position, total, done: 0, cancel_pressed: false }
     }
+
+    /// Restores a reply with the same progress and cancellation as an Undo jump.
+    pub(crate) fn redo(position: (u64, u64), total: usize) -> Self {
+        Self { command: "edit.redo", position, total, done: 0, cancel_pressed: false }
+    }
 }
 
 /// Advances a jump within the frame budget. Each step uses the UI's normal undo/redo cleanup.

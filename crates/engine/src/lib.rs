@@ -3941,7 +3941,12 @@ impl Session {
     }
     /// Whether the retained Redo history reaches the given state.
     pub fn can_redo_to(&self, state: u64) -> bool {
-        self.redo.iter().any(|step| step.4 == state)
+        self.redo_steps_to(state).is_some()
+    }
+
+    /// How many Redo steps reach this state, starting at the current position.
+    pub fn redo_steps_to(&self, state: u64) -> Option<usize> {
+        self.redo.iter().rev().position(|step| step.4 == state).map(|index| index + 1)
     }
     /// Who made the step undo would take back: `Some(None)` for the user, `Some(Some(name))`
     /// for an agent ([`Session::actor`]), `None` when there is nothing to undo.

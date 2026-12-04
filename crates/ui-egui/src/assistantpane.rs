@@ -1051,13 +1051,20 @@ pub fn approval_details(ui: &mut Ui, app: &RustGisApp, approval: &Approval) {
     }
 }
 
-/// A reply of the assistant's, its Markdown laid out and its source available to copy; `i`
-/// is its place in the conversation (for one on its way, the place it will take).
-pub fn reply(ui: &mut Ui, text: &str, t: &Tokens, i: usize, complete: bool) {
+/// The Markdown of a reply, identified by its place in the conversation.
+pub fn reply(ui: &mut Ui, text: &str, t: &Tokens, i: usize) {
     markdown(ui, text, t, ui.scope_id().with(("assistant_md", i)));
-    if complete {
+}
+
+/// A complete reply and its action row. Returns whether its history icon was clicked.
+pub fn complete_reply(app: &RustGisApp, ui: &mut Ui, text: &str, t: &Tokens, i: usize, touch: bool) -> bool {
+    reply(ui, text, t, i);
+    ui.horizontal_wrapped(|ui| {
+        let history = assistant::reply_history_icon(app, ui, i, touch);
         copy_button(ui, tl!("Copy reply"), text);
-    }
+        history
+    })
+    .inner
 }
 
 /// Expanded details of a tool call, shared by the desktop pane and phone sheet.
@@ -1095,10 +1102,7 @@ fn entry(app: &RustGisApp, ui: &mut Ui, t: &Tokens, i: usize, e: &Entry) {
             });
             ui.add_space(4.0);
         }
-        Entry::Assistant(text) => {
-            reply(ui, text, t, i, true);
-            ui.add_space(4.0);
-        }
+        Entry::Assistant(_) => {}
         Entry::Tool { name, summary, result, error } => {
             let (mark, col) = if *error { ("✗", t.red) } else { ("✓", t.green) };
             let call = assistant::plain_call(app, name, summary);
@@ -1163,6 +1167,14 @@ fn transcript(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens, ctx: &egui::Context
     let mut undo = None;
     for line in assistant::lines(app) {
         let index = match line {
+            assistant::Line::Entry(i, Entry::Assistant(text)) => {
+                let clicked = complete_reply(app, ui, text, t, i, false);
+                ui.add_space(4.0);
+                if clicked {
+                    undo = Some(i);
+                }
+                None
+            }
             assistant::Line::Entry(i, e) => {
                 entry(app, ui, t, i, e);
                 Some(i)
@@ -1173,13 +1185,13 @@ fn transcript(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens, ctx: &egui::Context
             }
         };
         if let Some(index) = index
-            && assistant::reply_undo_button(app, ui, index)
+            && assistant::reply_history_icon(app, ui, index, false)
         {
             undo = Some(index);
         }
     }
     if let Some(index) = undo {
-        assistant::undo_reply(app, index, ui.ctx());
+        assistant::apply_reply_history(app, index, ui.ctx());
     }
     if !app.assistant.busy()
         && let Some(line) = app.assistant.usage_line()
@@ -1190,7 +1202,7 @@ fn transcript(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens, ctx: &egui::Context
     if app.assistant.waiting() {
         // The reply so far, as it streams in.
         if let Some(text) = app.assistant.preview() {
-            reply(ui, text, t, app.assistant.messages().len(), false);
+            reply(ui, text, t, app.assistant.messages().len());
             ui.spinner();
             return;
         }
@@ -3770,25 +3782,36 @@ pub(crate) mod tests {
         assert_ne!(before, after);
         app.run("layer.rename", json!({"layer": "Test cities", "name": "User cities"})).unwrap();
         h.run_steps(4);
+        let icon = h.get_by_role_and_label(egui::Role::Button, "Undo this reply");
+        assert!(icon.accesskit_node().is_disabled());
+        icon.hover();
+        h.run_steps(6);
         h.get_by_label("Undo the later changes first.");
         h.get_by_label("Any files this reply touched stay where they are.");
-        assert!(h.get_by_label("Undo this reply").accesskit_node().is_disabled());
         h.state_mut().run("edit.undo", json!({})).unwrap();
         h.run_steps(4);
-        h.get_by_label("Undo this reply").click();
+        h.get_by_role_and_label(egui::Role::Button, "Undo this reply").click();
         h.run_steps(4);
         assert_eq!(h.state().session.state(), before);
-        h.get_by_label("This reply is undone. Redo can restore its edits.");
+        h.get_by_role_and_label(egui::Role::Button, "Redo this reply").click();
+        h.run_steps(4);
+        assert_eq!(h.state().session.state(), after);
+        h.get_by_role_and_label(egui::Role::Button, "Undo this reply").click();
+        h.run_steps(4);
+        assert_eq!(h.state().session.state(), before);
         assert!(exported.is_file());
         h.state_mut().run("edit.redo", json!({})).unwrap();
         h.run_steps(4);
+        let icon = h.get_by_role_and_label(egui::Role::Button, "Undo this reply");
+        assert!(icon.accesskit_node().is_disabled());
+        icon.hover();
+        h.run_steps(6);
         h.get_by_label("Redo the rest of this reply first.");
-        assert!(h.get_by_label("Undo this reply").accesskit_node().is_disabled());
         h.state_mut().run("edit.redo", json!({})).unwrap();
         assert_eq!(h.state().session.state(), after);
         h.state_mut().assistant.agent.as_mut().unwrap().config.model.clear();
         h.run_steps(4);
-        let undo = h.get_by_label("Undo this reply");
+        let undo = h.get_by_role_and_label(egui::Role::Button, "Undo this reply");
         assert!(!undo.accesskit_node().is_disabled());
         undo.click();
         h.run_steps(4);
@@ -3829,7 +3852,7 @@ pub(crate) mod tests {
 
     #[test]
     fn assistant_export_only_reply_says_the_file_stays_without_offering_undo() {
-        use egui_kittest::kittest::Queryable;
+        use egui_kittest::kittest::{NodeT, Queryable};
         use serde_json::json;
 
         let mut h = chat(Vec::new(), "test");
@@ -3854,13 +3877,15 @@ pub(crate) mod tests {
         h.run_steps(6);
         assert!(exported.is_file());
         assert_eq!(h.state().session.state(), before);
-        assert!(h.query_by_label("Undo this reply").is_none());
+        let icon = h.get_by_role_and_label(egui::Role::Button, "Undo this reply");
+        assert!(icon.accesskit_node().is_disabled());
+        icon.hover();
+        h.run_steps(6);
         h.get_by_label("Any files this reply touched stay where they are.");
         h.state_mut().run("ui.pane.assistant", json!({"ask": "What format is that?"})).unwrap();
         h.run_steps(6);
         h.get_by_label("The export is a CSV.");
-        assert_eq!(h.query_all_by_label("Any files this reply touched stay where they are.").count(), 1);
-        assert!(h.query_by_label("Undo this reply").is_none());
+        assert!(h.get_by_role_and_label(egui::Role::Button, "Undo this reply").accesskit_node().is_disabled());
     }
 
     #[test]
@@ -3908,7 +3933,7 @@ pub(crate) mod tests {
         let body = json!({"choices": [{"message": message, "finish_reason": "stop"}]}).to_string().into_bytes();
         *held.borrow_mut().take().unwrap().lock().unwrap() = Some(Ok(HttpResponse { status: 200, body, headers: vec![] }));
         h.run_steps(6);
-        let undo = h.get_by_label("Undo this reply");
+        let undo = h.get_by_role_and_label(egui::Role::Button, "Undo this reply");
         assert!(!undo.accesskit_node().is_disabled());
         undo.click();
         h.run_steps(4);
@@ -3944,7 +3969,10 @@ pub(crate) mod tests {
         h.run_steps(2);
         assert!(assistant::key_loading(h.state()));
         assert!(!assistant::can_continue(h.state()));
-        assert!(h.get_by_label("Undo this reply").accesskit_node().is_disabled());
+        let icon = h.get_by_role_and_label(egui::Role::Button, "Undo this reply");
+        assert!(icon.accesskit_node().is_disabled());
+        icon.hover();
+        h.run_steps(6);
         h.get_by_label("Continue or stop the Assistant first.");
     }
 

@@ -22,7 +22,7 @@ use rustgis_engine::policy::NoProjectFolder;
 use crate::{RustGisApp, Slot};
 
 /// The desktop pane's pieces another interface draws the conversation with.
-pub use crate::assistantpane::{approval_details, error, reply, tool_details};
+pub use crate::assistantpane::{approval_details, complete_reply, error, reply, tool_details};
 
 type PointRead = (u64, Slot<Result<rustgis_engine::cmd::reads::Read, String>>, std::sync::Arc<rustgis_engine::analysis::control::Control>);
 
@@ -1155,12 +1155,19 @@ fn reply_undo_steps(app: &RustGisApp, edits: &ReplyUndo) -> Result<usize, &'stat
     if app.ui.history_jump.is_some() {
         return Err(crate::tl!("Wait for the current history jump to finish."));
     }
-    if !edits.interrupted && app.session.can_redo_to(edits.after.0) {
-        return Err(if app.session.state() == edits.before {
-            crate::tl!("This reply is undone. Redo can restore its edits.")
+    if edits.before == edits.after.0 {
+        return Err(crate::tl!("This reply made no project changes."));
+    }
+    if !edits.interrupted
+        && let Some(steps) = app.session.redo_steps_to(edits.after.0)
+    {
+        return if app.session.state() == edits.before {
+            Ok(steps)
+        } else if app.session.undo_span(edits.before, app.session.state()).is_some() {
+            Err(crate::tl!("Redo the rest of this reply first."))
         } else {
-            crate::tl!("Redo the rest of this reply first.")
-        });
+            Err(crate::tl!("Redo the earlier changes first."))
+        };
     }
     let Some((steps, later)) = app.session.undo_span(edits.before, edits.after.0) else {
         return Err(crate::tl!("Undo history no longer contains the whole reply."));
@@ -1174,47 +1181,80 @@ fn reply_undo_steps(app: &RustGisApp, edits: &ReplyUndo) -> Result<usize, &'stat
     Ok(steps)
 }
 
-/// Draws the status and Undo control under the reply at this transcript index.
-/// The caller starts the jump with [undo_reply] after releasing its transcript borrow.
-pub fn reply_undo_button(app: &RustGisApp, ui: &mut egui::Ui, index: usize) -> bool {
-    use crate::i18n;
-
-    let Some(edits) = app.assistant.reply_undos.get(&index) else { return false };
-    if !edits.labels.is_empty() {
-        ui.horizontal_wrapped(|ui| {
-            ui.label(egui::RichText::new(tl!("Project changes")).small().strong());
-            for &label in &edits.labels {
-                ui.label(egui::RichText::new(i18n::t(label)).small());
-            }
-            if edits.more {
-                ui.label(egui::RichText::new(tl!("and more")).small());
-            }
-        });
-    }
-    if edits.files {
-        ui.label(egui::RichText::new(tl!("Any files this reply touched stay where they are.")).small());
-    }
-    if edits.before == edits.after.0 && !edits.late_edit {
-        return false;
-    }
-    let steps = reply_undo_steps(app, edits);
-    let button = egui::Button::new(tl!("Undo this reply"));
-    let button = if app.chrome.is_some() { button.min_size(egui::vec2(0.0, crate::chrome::FINGER)) } else { button.small() };
-    let clicked = ui
-        .push_id(("assistant_reply_undo", index, edits.before, edits.after.0), |ui| ui.add_enabled(steps.is_ok(), button).clicked())
-        .inner;
-    if let Err(reason) = steps {
-        ui.label(egui::RichText::new(reason).small());
-    }
-    clicked
+/// The details shown on hover on desktop and in the confirmation sheet on the phone.
+pub struct ReplyHistoryDetails {
+    pub label: &'static str,
+    pub changes: String,
+    pub files_note: Option<&'static str>,
+    pub unavailable: Option<&'static str>,
+    pub redo: bool,
 }
 
-/// Queues the same Undo jump as the Messages pane, if this reply's entire edit range is current.
-pub fn undo_reply(app: &mut RustGisApp, index: usize, ctx: &egui::Context) {
+fn reply_is_undone(app: &RustGisApp, edits: &ReplyUndo) -> bool {
+    !edits.interrupted && edits.before != edits.after.0 && app.session.state() == edits.before && app.session.can_redo_to(edits.after.0)
+}
+
+pub fn reply_history_details(app: &RustGisApp, index: usize) -> Option<ReplyHistoryDetails> {
+    let edits = app.assistant.reply_undos.get(&index)?;
+    let redo = reply_is_undone(app, edits);
+    let mut labels: Vec<&str> = edits.labels.iter().map(|label| crate::i18n::t(label)).collect();
+    if edits.more {
+        labels.push(tl!("and more"));
+    }
+    Some(ReplyHistoryDetails {
+        label: if redo { tl!("Redo this reply") } else { tl!("Undo this reply") },
+        changes: labels.join(" · "),
+        files_note: edits.files.then(|| tl!("Any files this reply touched stay where they are.")),
+        unavailable: reply_undo_steps(app, edits).err(),
+        redo,
+    })
+}
+
+/// Draws an inline, labelled icon. On a phone even an unavailable action opens its details.
+pub fn reply_history_icon(app: &RustGisApp, ui: &mut egui::Ui, index: usize, touch: bool) -> bool {
+    let Some(details) = reply_history_details(app, index) else { return false };
+    let available = details.unavailable.is_none();
+    let enabled = touch || available;
+    let size = if touch { crate::chrome::FINGER } else { 22.0 };
+    let (rect, response) = ui.add_enabled_ui(enabled, |ui| ui.allocate_exact_size(egui::Vec2::splat(size), egui::Sense::click())).inner;
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, enabled, details.label));
+    let theme = crate::theme::Tokens::get(ui.ctx());
+    if response.hovered() || response.has_focus() {
+        ui.painter().rect_filled(rect, 4.0, theme.hover);
+    }
+    let ink = if available { theme.text_dim } else { theme.text_dim.gamma_multiply(0.55) };
+    let glyph = if details.redo { "redo" } else { "undo" };
+    let glyph_size = if touch { 22.0 } else { 16.0 };
+    crate::icons::paint(ui.painter(), egui::Rect::from_center_size(rect.center(), egui::Vec2::splat(glyph_size)), glyph, ink, ink);
+    if !touch {
+        let tooltip = |ui: &mut egui::Ui| {
+            ui.strong(details.label);
+            if !details.changes.is_empty() {
+                ui.label(&details.changes);
+            }
+            if let Some(note) = details.files_note {
+                ui.label(note);
+            }
+            if let Some(reason) = details.unavailable {
+                ui.label(reason);
+            }
+        };
+        return response.on_hover_ui(tooltip).on_disabled_hover_ui(tooltip).clicked();
+    }
+    response.clicked()
+}
+
+/// Queues the same history jump as the Messages pane, if the full reply can be undone or redone.
+pub fn apply_reply_history(app: &mut RustGisApp, index: usize, ctx: &egui::Context) {
     if let Some(edits) = app.assistant.reply_undos.get(&index)
         && let Ok(steps) = reply_undo_steps(app, edits)
     {
-        app.ui.history_jump = Some(crate::chrome::HistoryJump::undo(app.session.history_position(), steps));
+        let position = app.session.history_position();
+        app.ui.history_jump = Some(if reply_is_undone(app, edits) {
+            crate::chrome::HistoryJump::redo(position, steps)
+        } else {
+            crate::chrome::HistoryJump::undo(position, steps)
+        });
         ctx.request_repaint();
     }
 }
