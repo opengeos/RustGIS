@@ -2138,7 +2138,16 @@ pub(crate) fn takes_dbf_encoding(name: &str) -> bool {
 /// folder to look in, so nothing is applied there.
 fn add_data(s: &mut Session, p: &Value) -> CmdResult {
     #[cfg(target_arch = "wasm32")]
-    return add_data_file(s, p);
+    {
+        // A picked file has no folder, so there is no style beside it to read: said when asked.
+        if b(p, "qgisStyle") == Some(true) {
+            s.notify(
+                "A QGIS style beside the file isn't read in the browser (a picked file has no folder to look in); add the .qml with Import QGIS Style",
+                false,
+            );
+        }
+        return add_data_file(s, p);
+    }
     #[cfg(not(target_arch = "wasm32"))]
     {
         if b(p, "qgisStyle") == Some(false) {
