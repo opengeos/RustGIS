@@ -162,6 +162,21 @@ may be left out, or a fallback shape may be used for a character marker.
 **What to do:** Make a font that covers those characters available to RustGIS and draw or export again.
 For Japanese, Chinese or Korean, try Noto Sans CJK.
 
+### `dropped.off-page` { #dropped.off-page }
+
+Part of a layout element lies past the page's edge, so the export cut it there, or the whole element
+is off the page and the export left it out.
+
+**Where you see it:** exporting a layout to PNG, PDF or SVG (or a region of its page to PNG), a
+map series, or a report whose pages draw a layout, with a line or arrow, shape, picture, legend,
+north arrow, profile, table, chart or other element that runs past the page. A map frame is said
+only when more than half of it is off the page, as a frame may bleed past the edge on purpose. The
+ink of texts and scale bars that run off the page is said by their own notices; their background is
+said here. Placing, moving or resizing an element, or changing the page's size, says the same
+before any export, without a code.
+
+**What to do:** Move or resize the element so it lies inside the page, or make the page larger.
+
 ## Changed
 
 Changed means data is still there but was altered, such as cut short or rounded.
@@ -276,6 +291,14 @@ A page was drawn at a lower resolution than asked, because a page holds at most 
 **Where you see it:** exporting a layout (`layout.export`, Export Layout, Print) or viewing one for the Assistant, when its page at the dpi asked would pass those limits (an A2 page at 300 dpi in the browser). A PNG is drawn at the lower dpi; in a PDF or SVG, its pictures and the detail of its vectors are.
 
 **What to do:** Export a smaller page to keep the resolution asked. When the notice gives 36 dpi or more, you can also ask for that dpi; a lower request is raised to 36 dpi, so the notice comes back.
+
+### `approximated.style` { #approximated.style }
+
+A web style draws part of a layer's symbology differently from the map, such as line widths by a field that grow by area on the map and in a straight line in the style.
+
+**Where you see it:** sharing a layer's MapLibre style (`share.webStyle`, a web layer) whose line widths by a field grow **By area**: the style's `line-width` grows in a straight line between the two values.
+
+**What to do:** Set the layer's symbology to what the style can draw (for widths by a field, Scaling In a straight line, and no Width expression over them), then share or export the style again.
 
 ## Assumed
 

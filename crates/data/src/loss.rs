@@ -167,6 +167,12 @@ loss_codes! {
         "Text characters were left out of a drawing because the fonts available to RustGIS do not have glyphs for them.",
         "Make a font that covers those characters available to RustGIS and draw or export again. For Japanese, Chinese or Korean, try Noto Sans CJK.",
     ),
+    DroppedOffPage => (
+        "dropped.off-page",
+        Dropped,
+        "Part of a layout element lies past the page's edge, so the export cut it there, or the whole element is off the page and the export left it out.",
+        "Move or resize the element so it lies inside the page, or make the page larger.",
+    ),
     DroppedChartShape => (
         "dropped.chart-shape",
         Dropped,
@@ -244,6 +250,12 @@ loss_codes! {
         Approximated,
         "A page was drawn at a lower resolution than asked, because a page holds at most 12,000 pixels a side and 60 million pixels in all (25 million in the browser).",
         "Export a smaller page to keep the resolution asked. When the notice gives 36 dpi or more, you can also ask for that dpi; a lower request is raised to 36 dpi, so the notice comes back."
+    ),
+    ApproximatedStyle => (
+        "approximated.style",
+        Approximated,
+        "A web style draws part of a layer's symbology differently from the map, such as line widths by a field that grow by area on the map and in a straight line in the style.",
+        "Set the layer's symbology to what the style can draw (for widths by a field, Scaling In a straight line, and no Width expression over them), then share or export the style again."
     ),
     AssumedNullMarker => (
         "assumed.null-marker",

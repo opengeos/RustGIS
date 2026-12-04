@@ -1298,6 +1298,7 @@
           "layout-scale-bar-halo",
           "layout-north-arrow-halo",
           "layout-text-halo",
+          "layout-legend-halo",
           "field-generation",
           "field-package",
           "field-conflicts",
@@ -1349,7 +1350,8 @@
           "layout-publication-crs",
           "shaded-relief-generalize",
           "project-open-layout",
-          "label-obstacles"
+          "label-obstacles",
+          "line-width-by-field"
         ],
         "type": "string"
       },
@@ -1459,6 +1461,7 @@
     "layout-scale-bar-halo",
     "layout-north-arrow-halo",
     "layout-text-halo",
+    "layout-legend-halo",
     "field-generation",
     "field-package",
     "field-conflicts",
@@ -1510,7 +1513,8 @@
     "layout-publication-crs",
     "shaded-relief-generalize",
     "project-open-layout",
-    "label-obstacles"
+    "label-obstacles",
+    "line-width-by-field"
   ],
   "x-rustgis-reads-format": 2,
   "x-rustgis-writes-format": 2

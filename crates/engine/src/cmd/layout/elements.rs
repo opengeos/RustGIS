@@ -29,6 +29,8 @@ pub(in crate::cmd::layout) fn duplicate_element(s: &mut Session, p: &Value) -> C
     // Its offset can take a text's ink past the page's edge, as a move does (#2703); the lines it
     // loses are the original's, said when it was set.
     say_text_fit(s, li, copy, false);
+    // And any other element's box past the page's edge (#3389).
+    say_off_page(s, li, copy);
     Ok(json!({"element": copy, "name": name}))
 }
 
@@ -555,6 +557,7 @@ pub(in crate::cmd::layout) fn add_element(s: &mut Session, p: &Value) -> CmdResu
             columns_set_elsewhere(one_row, (&column_breaks, true), (columns, true), (fit, true))?;
             let (font, font_name) = text_font(p, (rustgis_map::layout::FontFamily::Sans, None))?;
             let styles = legend_styles_param(p, Default::default())?;
+            let halo = text_halo(p, TextHalo::default())?;
             (
                 "Legend",
                 place(p, l, (pw - 70.0, 45.0, 60.0, 80.0))?,
@@ -583,6 +586,7 @@ pub(in crate::cmd::layout) fn add_element(s: &mut Session, p: &Value) -> CmdResu
                     font,
                     font_name,
                     styles,
+                    halo,
                 },
             )
         }
@@ -906,6 +910,8 @@ pub(in crate::cmd::layout) fn add_element(s: &mut Session, p: &Value) -> CmdResu
     {
         say_text_fit(s, i, id, true);
     }
+    // An element placed past the page's edge, which an export cuts (#3389).
+    say_off_page(s, i, id);
     say_text_statistics(s, i, id);
     if let Some(said) = empty_colorbar {
         s.warn(said);
@@ -1316,6 +1322,9 @@ const ADD_LEGEND_KEYS: &[&str] = &[
     "labelSizeFactor",
     "font",
     "fallback",
+    "halo",
+    "haloColor",
+    "haloWidth",
     "color",
 ];
 
