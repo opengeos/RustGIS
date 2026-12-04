@@ -27,6 +27,32 @@ fn mcp_saves_the_project_when_a_reply_cannot_be_written() {
     assert_saved(child, &dir);
 }
 
+#[cfg(unix)]
+#[test]
+fn mcp_saves_on_sigterm_while_the_client_stops_reading() {
+    let dir = TempDir::new("mcp-save-full-pipe");
+    let mut child = start_server(&dir);
+    // Keep stdout open but never read it: the replies fill the pipe.
+    let _unread = child.stdout.take();
+    let mut stdin = child.stdin.take().unwrap();
+    // From another thread: a server stuck on a reply stops reading too, and these writes would block.
+    let _feed = std::thread::Builder::new()
+        .spawn(move || {
+            let _ = writeln!(stdin, "{}", rename_request());
+            let list = json!({"jsonrpc":"2.0","id":3,"method":"tools/list"});
+            for _ in 0..400 {
+                let _ = writeln!(stdin, "{list}");
+            }
+            let _ = stdin.flush();
+            // Keep stdin open: the signal, not end of input, must stop the server.
+            std::thread::sleep(std::time::Duration::from_secs(30)); // test-wait: hold stdin open past the signal.
+        })
+        .unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(500)); // test-wait: let the replies fill the pipe before the signal.
+    assert!(std::process::Command::new("kill").args(["-TERM", &child.id().to_string()]).status().unwrap().success());
+    assert_saved(child, &dir);
+}
+
 fn start_server(dir: &TempDir) -> Child {
     std::fs::write(
         dir.0.join("records.geojson"),

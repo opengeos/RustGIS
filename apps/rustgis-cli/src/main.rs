@@ -1040,7 +1040,10 @@ fn mcp(s: &mut Session, args: &[String]) -> Result<(), String> {
         None => None,
     };
     #[cfg(any(unix, windows))]
-    let mut interruptible = save.map(|_| mcp_input::interruptible_stdin()).transpose()?;
+    let (mut interruptible, mut detached) = match save.map(|_| mcp_input::interruptible_io()).transpose()? {
+        Some((read, write)) => (Some(read), Some(write)),
+        None => (None, None),
+    };
     eprintln!(
         "rustgis-cli: MCP server ready ({} layers; access: {})",
         s.map().layers.len(),
@@ -1051,16 +1054,29 @@ fn mcp(s: &mut Session, args: &[String]) -> Result<(), String> {
     }
     let initial_history = s.history_position();
     let mut stdin = None;
-    mcp_stdio(s, &server, || {
-        #[cfg(any(unix, windows))]
-        if let Some(read) = &mut interruptible {
-            return read();
-        }
-        rustgis_assistant::framing::read_message(
-            stdin.get_or_insert_with(|| std::io::stdin().lock()),
-            rustgis_assistant::framing::Oversize::Skip,
-        )
-    });
+    let mut stdout = None;
+    mcp_stdio(
+        s,
+        &server,
+        || {
+            #[cfg(any(unix, windows))]
+            if let Some(read) = &mut interruptible {
+                return read();
+            }
+            rustgis_assistant::framing::read_message(
+                stdin.get_or_insert_with(|| std::io::stdin().lock()),
+                rustgis_assistant::framing::Oversize::Skip,
+            )
+        },
+        |reply| {
+            #[cfg(any(unix, windows))]
+            if let Some(write) = &mut detached {
+                return write(reply);
+            }
+            let out = stdout.get_or_insert_with(|| std::io::stdout().lock());
+            writeln!(out, "{reply}").and_then(|()| out.flush()).is_ok()
+        },
+    );
     if let Some(path) = save {
         if has_inputs || s.history_position() != initial_history {
             run(s, "project.saveAs", json!({"path": path}))?;
@@ -1075,18 +1091,18 @@ fn mcp_stdio(
     s: &mut Session,
     server: &rustgis_assistant::mcp::Server,
     mut read: impl FnMut() -> Result<Option<String>, rustgis_assistant::framing::Error>,
+    mut write: impl FnMut(&str) -> bool,
 ) {
-    let mut stdout = std::io::stdout().lock();
     loop {
-        let refuse = |stdout: &mut std::io::StdoutLock, why: &str| {
+        let mut refuse = |why: &str| {
             let e = json!({"jsonrpc": "2.0", "id": Value::Null, "error": {"code": -32700, "message": why}});
-            writeln!(stdout, "{e}").and_then(|()| stdout.flush()).is_ok()
+            write(&e.to_string())
         };
         let line = match read() {
             Ok(Some(line)) => line,
             Ok(None) => break,
             Err(why) => {
-                if !refuse(&mut stdout, &read_error(why, "reading standard input")) {
+                if !refuse(&read_error(why, "reading standard input")) {
                     break;
                 }
                 continue;
@@ -1108,7 +1124,7 @@ fn mcp_stdio(
         });
         if let Some(reply) = reply {
             // The client hung up.
-            if writeln!(stdout, "{reply}").and_then(|()| stdout.flush()).is_err() {
+            if !write(&reply) {
                 break;
             }
         }
