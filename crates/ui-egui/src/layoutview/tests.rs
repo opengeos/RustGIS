@@ -4855,6 +4855,12 @@ fn legend_levels(h: &egui_kittest::Harness<'_, RustGisApp>, li: usize, legend: u
     }
 }
 
+/// A legend's title, layer name and label levels, in the order of their rows.
+fn levels(h: &egui_kittest::Harness<'_, RustGisApp>, li: usize, legend: u32) -> [rustgis_engine::map::layout::LegendLevel; 3] {
+    let styles = legend_levels(h, li, legend);
+    [styles.title, styles.layer, styles.label]
+}
+
 /// Types `text` in the number box called `label` and presses Enter.
 fn type_number(h: &mut egui_kittest::Harness<'_, RustGisApp>, label: &str, text: &str) {
     use egui_kittest::kittest::Queryable;
@@ -4867,28 +4873,30 @@ fn type_number(h: &mut egui_kittest::Harness<'_, RustGisApp>, label: &str, text:
 }
 
 /// Each level's size in the Format pane (#3676), in percent of its usual one: one undo step, none
-/// kept at 100 %, held to 50 to 300 %, and the other levels left alone.
+/// kept at 100 %, held to 50 to 300 %, and the other levels and keys left alone.
 #[test]
 fn a_legends_level_size_is_typed_in_the_format_pane() {
     let (mut h, li, legend) = legend_format(vec2(1200.0, 1100.0));
-    let plain = legend_levels(&h, li, legend);
-    assert_eq!((plain.title.size, plain.layer.size, plain.label.size), (None, None, None));
-    let undo = h.state().session.undo_depth();
-    type_number(&mut h, "Title size", "150");
-    let set = legend_levels(&h, li, legend);
-    assert_eq!((set.title.size, set.layer, set.label), (Some(1.5), plain.layer, plain.label));
-    assert_eq!((set.title.bold, set.title.color), (None, None), "the level's other keys");
-    assert_eq!(h.state().session.undo_depth(), undo + 1, "one step");
-    h.state_mut().run("edit.undo", json!({})).unwrap();
-    h.run_steps(3);
-    assert_eq!(legend_levels(&h, li, legend).title.size, None);
-    type_number(&mut h, "Layer name size", "150");
-    type_number(&mut h, "Layer name size", "100");
-    assert_eq!(legend_levels(&h, li, legend).layer.size, None, "100 % is the usual size, not kept");
-    type_number(&mut h, "Label size", "20");
-    assert_eq!(legend_levels(&h, li, legend).label.size, Some(0.5));
-    type_number(&mut h, "Label size", "900");
-    assert_eq!(legend_levels(&h, li, legend).label.size, Some(3.0));
+    for (i, label) in ["Title size", "Layer name size", "Label size"].into_iter().enumerate() {
+        let before = levels(&h, li, legend);
+        assert_eq!(before[i].size, None, "{label}");
+        let undo = h.state().session.undo_depth();
+        type_number(&mut h, label, "150");
+        let mut expected = before;
+        expected[i].size = Some(1.5);
+        assert_eq!(levels(&h, li, legend), expected, "{label}");
+        assert_eq!(h.state().session.undo_depth(), undo + 1, "{label}: one step");
+        h.state_mut().run("edit.undo", json!({})).unwrap();
+        h.run_steps(3);
+        assert_eq!(levels(&h, li, legend), before, "{label}");
+        type_number(&mut h, label, "150");
+        type_number(&mut h, label, "100");
+        assert_eq!(levels(&h, li, legend), before, "{label}: 100 % is the usual size, not kept");
+        type_number(&mut h, label, "20");
+        assert_eq!(levels(&h, li, legend)[i].size, Some(0.5), "{label}");
+        type_number(&mut h, label, "900");
+        assert_eq!(levels(&h, li, legend)[i].size, Some(3.0), "{label}");
+    }
 }
 
 /// Each level's weight in the Format pane (#3676): its usual one, bold or regular.
@@ -4897,41 +4905,69 @@ fn a_legends_level_weight_is_picked_in_the_format_pane() {
     use egui::accesskit::Role;
     use egui_kittest::kittest::Queryable;
     let (mut h, li, legend) = legend_format(vec2(1200.0, 1100.0));
-    for (choice, bold) in [("Bold", Some(true)), ("Regular", Some(false)), ("Usual", None)] {
-        let undo = h.state().session.undo_depth();
-        h.get_by_role_and_label(Role::ComboBox, "Layer name weight").click();
-        h.run_steps(2);
-        h.get_by_role_and_label(Role::Button, choice).click();
-        h.run_steps(3);
-        let set = legend_levels(&h, li, legend);
-        assert_eq!((set.layer.bold, set.title.bold, set.label.bold), (bold, None, None), "{choice}");
-        assert_eq!(h.state().session.undo_depth(), undo + 1, "{choice}: one step");
+    for (i, list) in ["Title weight", "Layer name weight", "Label weight"].into_iter().enumerate() {
+        for (choice, bold) in [("Bold", Some(true)), ("Regular", Some(false)), ("Usual", None)] {
+            let mut expected = levels(&h, li, legend);
+            expected[i].bold = bold;
+            let undo = h.state().session.undo_depth();
+            h.get_by_role_and_label(Role::ComboBox, list).click();
+            h.run_steps(2);
+            h.get_by_role_and_label(Role::Button, choice).click();
+            h.run_steps(3);
+            assert_eq!(levels(&h, li, legend), expected, "{list}: {choice}");
+            assert_eq!(h.state().session.undo_depth(), undo + 1, "{list}: {choice}: one step");
+        }
+    }
+}
+
+/// Each level's weight list says what its own usual weight is (#3676).
+#[test]
+fn a_legends_level_weight_says_what_usual_is_for_its_level() {
+    use egui::accesskit::Role;
+    use egui_kittest::kittest::Queryable;
+    for (list, hint) in [
+        ("Title weight", "Usual: bold"),
+        ("Layer name weight", "Usual: bold over classes, regular for a layer drawn in one symbol"),
+        ("Label weight", "Usual: regular"),
+    ] {
+        let (mut h, _, _) = legend_format(vec2(1200.0, 1100.0));
+        h.get_by_role_and_label(Role::ComboBox, list).hover();
+        h.run_steps(8);
+        assert!(h.query_by_label(hint).is_some(), "{list}");
     }
 }
 
 /// Each level's colour in the Format pane (#3676): the legend's ink while ticked; unticked, it
 /// starts at that ink, so nothing changes on the page until another is picked.
 #[test]
-fn a_legends_level_leaves_the_legends_ink_in_the_format_pane() {
+fn a_legends_level_colour_is_taken_at_the_legends_ink_and_given_back() {
     use egui::accesskit::Role;
     use egui_kittest::kittest::Queryable;
     use rustgis_engine::map::Rgba;
     let (mut h, li, legend) = legend_format(vec2(1200.0, 1100.0));
+    let rows = [
+        ("Title in the legend's ink", "Title color"),
+        ("Layer name in the legend's ink", "Layer name color"),
+        ("Label in the legend's ink", "Label color"),
+    ];
     for ink in [None, Some("#336699")] {
         h.state_mut().run("layout.update", json!({"layout": li, "element": legend, "color": ink})).unwrap();
         h.run_steps(3);
-        assert!(h.query_by_label("Label color").is_none(), "no button while it follows the legend's ink");
-        let undo = h.state().session.undo_depth();
-        h.get_by_role_and_label(Role::CheckBox, "Label in the legend's ink").click();
-        h.run_steps(3);
-        let shown = ink.map_or(rustgis_engine::map::layout::INK, |hex| Rgba::from_hex(hex).unwrap());
-        let set = legend_levels(&h, li, legend);
-        assert_eq!((set.label.color, set.title.color, set.layer.color), (Some(shown), None, None));
-        assert_eq!(h.state().session.undo_depth(), undo + 1, "one step");
-        assert!(h.query_by_label("Label color").is_some());
-        h.get_by_role_and_label(Role::CheckBox, "Label in the legend's ink").click();
-        h.run_steps(3);
-        assert_eq!(legend_levels(&h, li, legend).label.color, None);
+        for (i, (check, button)) in rows.into_iter().enumerate() {
+            assert!(h.query_by_label(button).is_none(), "{button}: none while it follows the legend's ink");
+            let before = levels(&h, li, legend);
+            let undo = h.state().session.undo_depth();
+            h.get_by_role_and_label(Role::CheckBox, check).click();
+            h.run_steps(3);
+            let mut expected = before;
+            expected[i].color = Some(ink.map_or(rustgis_engine::map::layout::INK, |hex| Rgba::from_hex(hex).unwrap()));
+            assert_eq!(levels(&h, li, legend), expected, "{check}");
+            assert_eq!(h.state().session.undo_depth(), undo + 1, "{check}: one step");
+            assert!(h.query_by_label(button).is_some(), "{button}");
+            h.get_by_role_and_label(Role::CheckBox, check).click();
+            h.run_steps(3);
+            assert_eq!(levels(&h, li, legend), before, "{check}");
+        }
     }
 }
 

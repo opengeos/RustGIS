@@ -200,18 +200,21 @@ pub(super) fn legend_property_rows(app: &mut RustGisApp, ui: &mut Ui, li: usize,
             caption: tl!("Title style"),
             keys: ["titleSizeFactor", "titleBold", "titleColor"],
             names: [tl!("Title size"), tl!("Title weight"), tl!("Title in the legend's ink"), tl!("Title color")],
+            usual: tl!("Usual: bold"),
         },
         LevelRow {
             level: styles.layer,
             caption: tl!("Layer name style"),
             keys: ["layerNameSizeFactor", "layerNameBold", "layerNameColor"],
             names: [tl!("Layer name size"), tl!("Layer name weight"), tl!("Layer name in the legend's ink"), tl!("Layer name color")],
+            usual: tl!("Usual: bold over classes, regular for a layer drawn in one symbol"),
         },
         LevelRow {
             level: styles.label,
             caption: tl!("Label style"),
             keys: ["labelSizeFactor", "labelBold", "labelColor"],
             names: [tl!("Label size"), tl!("Label weight"), tl!("Label in the legend's ink"), tl!("Label color")],
+            usual: tl!("Usual: regular"),
         },
     ];
     for row in levels {
@@ -237,6 +240,8 @@ struct LevelRow {
     keys: [&'static str; 3],
     /// What its size, weight, ink check and colour button are called.
     names: [&'static str; 4],
+    /// What its weight is while left usual.
+    usual: &'static str,
 }
 
 /// A level's row: its size in percent of its usual one, its weight, and the legend's ink (`ink`)
@@ -250,7 +255,8 @@ fn level_row(
     row: LevelRow,
     update: &dyn Fn(&mut RustGisApp, Value),
 ) {
-    let LevelRow { level, caption, keys: [size_key, bold_key, color_key], names: [size_name, bold_name, ink_name, color_name] } = row;
+    let LevelRow { level, caption, keys: [size_key, bold_key, color_key], names: [size_name, bold_name, ink_name, color_name], usual } =
+        row;
     ui.label(caption);
     // Two lines: the four controls don't fit the pane's width in one, and a wrapped row inside the
     // grid is drawn over the next.
@@ -284,7 +290,7 @@ fn level_row(
                 current_text_value: Some(shown.into()),
                 ..egui::WidgetInfo::labeled(egui::Role::ComboBox, ui.is_enabled(), bold_name)
             });
-            r.on_hover_text(tl!("Usual: the title and the names over classes bold, the rest regular"));
+            r.on_hover_text(usual);
         });
         ui.horizontal(|ui| {
             let mut follows = level.color.is_none();
