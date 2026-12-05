@@ -8430,15 +8430,20 @@ fn relief_presets(app: &mut RustGisApp, ui: &mut Ui, layer: u32) {
                         "coastalEscarpment" => tl!("Coastal plain and escarpment"),
                         _ => tl_raw!(*label),
                     };
-                    if ui.selectable_label(false, label).clicked() {
-                        let _ = app.run("raster.reliefPreset", json!({"layer": layer, "preset": id}));
+                    if ui.selectable_label(false, label).clicked()
+                        && let Err(e) = app.run("raster.reliefPreset", json!({"layer": layer, "preset": id}))
+                    {
+                        app.session.notify(e, true);
                     }
                 }
                 if !saved.is_empty() {
                     ui.separator();
                     for name in &saved {
-                        if ui.selectable_label(false, name).clicked() {
-                            let _ = app.run("raster.reliefPreset", json!({"layer": layer, "preset": name}));
+                        // Refused (a preset this version can't use, say): said, not passed over.
+                        if ui.selectable_label(false, name).clicked()
+                            && let Err(e) = app.run("raster.reliefPreset", json!({"layer": layer, "preset": name}))
+                        {
+                            app.session.notify(e, true);
                         }
                     }
                 }
@@ -8456,15 +8461,22 @@ fn relief_presets(app: &mut RustGisApp, ui: &mut Ui, layer: u32) {
         let save = ui
             .add_enabled(!name.trim().is_empty(), egui::Button::new(tl!("Save Preset")))
             .on_hover_text(tl!("Saves this relief's light under the name, for any map"));
-        if save.clicked() && app.run("raster.saveReliefPreset", json!({"layer": layer, "save": name.trim()})).is_ok() {
-            name.clear();
+        if save.clicked() {
+            // A refusal (a built-in name, one held by a preset this version can't use, the limit)
+            // is said, and the name stays in the box to change.
+            match app.run("raster.saveReliefPreset", json!({"layer": layer, "save": name.trim()})) {
+                Ok(_) => name.clear(),
+                Err(e) => app.session.notify(e, true),
+            }
         }
         ui.data_mut(|m| m.insert_temp(key, name));
         if !saved.is_empty() {
             ui.menu_button(tl!("Remove Preset"), |ui| {
                 for gone in &saved {
                     if ui.button(gone).clicked() {
-                        let _ = app.run("raster.saveReliefPreset", json!({"remove": gone}));
+                        if let Err(e) = app.run("raster.saveReliefPreset", json!({"remove": gone})) {
+                            app.session.notify(e, true);
+                        }
                         ui.close();
                     }
                 }
