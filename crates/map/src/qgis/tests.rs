@@ -845,16 +845,18 @@ fn raster_renderers_read_as_rustgis_raster_styles() {
     assert_eq!((ramp.pick(0, 3), ramp.pick(2, 3)), (Rgba::rgb(255, 0, 0), Rgba::rgb(0, 0, 255)));
     assert_eq!((r.mask.min, r.mask.max), (Some(400.0), Some(600.0)));
 
-    // Exact and paletted: a colour per value, sorted.
+    // Exact and paletted: a colour per value, sorted; class labels are kept (#889).
     for renderer in [
         r##"<rasterrenderer type="singlebandpseudocolor" band="1"><rastershader><colorrampshader colorRampType="EXACT">
-            <item value="7" color="#00ff00"/><item value="3" color="#ff0000"/></colorrampshader></rastershader></rasterrenderer>"##,
-        r##"<rasterrenderer type="paletted" band="1"><colorPalette><paletteEntry value="7" color="#00ff00" alpha="255"/><paletteEntry value="3" color="#ff0000" alpha="255"/></colorPalette></rasterrenderer>"##,
+            <item value="7" color="#00ff00" label="Forest"/><item value="3" color="#ff0000" label="Water"/></colorrampshader></rastershader></rasterrenderer>"##,
+        r##"<rasterrenderer type="paletted" band="1"><colorPalette><paletteEntry value="7" color="#00ff00" alpha="255" label="Forest"/><paletteEntry value="3" color="#ff0000" alpha="255" label="Water"/></colorPalette></rasterrenderer>"##,
     ] {
         let (s, _) = read(renderer, "");
         let r = s.raster.unwrap();
         let RasterRenderer::UniqueValues { band: 0, values, .. } = &r.renderer else { panic!("{:?}", r.renderer) };
         assert_eq!(values, &[(3.0, Rgba::rgb(255, 0, 0)), (7.0, Rgba::rgb(0, 255, 0))]);
+        assert_eq!(r.class_label_for_value(3.0), Some("Water"));
+        assert_eq!(r.class_label_for_value(7.0), Some("Forest"));
     }
 
     // Grey: black to white, stretched to its enhancement's bounds; a value made transparent and

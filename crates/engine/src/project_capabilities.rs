@@ -2237,6 +2237,12 @@ fn sets_generalize(layer: &Layer) -> bool {
         .is_some_and(|r| matches!(&r.style.renderer, RasterRenderer::ShadedRelief { generalize, .. } if *generalize != 0.0))
 }
 
+/// Whether a raster layer holds hand-edited class labels or colour overrides (#889): an older
+/// reader would drop them on load and save the layer again without them.
+fn sets_raster_class_style(layer: &Layer) -> bool {
+    layer.raster.as_ref().is_some_and(|r| r.style.has_class_overrides())
+}
+
 /// Whether a layer is a window of a Zarr variable following the time slider (#1720): an older
 /// reader would drop the window and read the whole map at each step.
 fn zarr_window(layer: &Layer) -> bool {
@@ -2334,6 +2340,7 @@ fn layer_capabilities(layer: &Layer) -> Vec<&'static str> {
         (sets_terrain_type(layer), "shaded-relief-terrain-type"),
         (sets_flats(layer), "shaded-relief-flats"),
         (sets_generalize(layer), "shaded-relief-generalize"),
+        (sets_raster_class_style(layer), "raster-class-style"),
         (sets_texture(layer), "shaded-relief-texture"),
         (layer.size_by.is_some(), super::SIZE_BY_CAPABILITY),
         (sizes_lines(layer), super::LINE_WIDTH_BY_CAPABILITY),
@@ -2385,8 +2392,8 @@ fn map_capabilities<'a>(maps: impl IntoIterator<Item = &'a Map>) -> Vec<&'static
         (false, false, false, false, false, false, false, false);
     let mut obstructing = false;
     let mut dbf_encoding = false;
-    let (mut crisp, mut bed, mut walls_top, mut soft, mut aerial, mut terrain_type, mut flats, mut generalize) =
-        (false, false, false, false, false, false, false, false);
+    let (mut crisp, mut bed, mut walls_top, mut soft, mut aerial, mut terrain_type, mut flats, mut generalize, mut raster_class_style) =
+        (false, false, false, false, false, false, false, false, false);
     let mut style_file = false;
     let mut widths = false;
     let mut heat = false;
@@ -2436,6 +2443,7 @@ fn map_capabilities<'a>(maps: impl IntoIterator<Item = &'a Map>) -> Vec<&'static
         terrain_type |= map.layers.iter().any(sets_terrain_type);
         flats |= map.layers.iter().any(sets_flats);
         generalize |= map.layers.iter().any(sets_generalize);
+        raster_class_style |= map.layers.iter().any(sets_raster_class_style);
         texture |= map.layers.iter().any(sets_texture);
         sized |= map.layers.iter().any(|layer| layer.size_by.is_some());
         widths |= map.layers.iter().any(sizes_lines);
@@ -2470,6 +2478,7 @@ fn map_capabilities<'a>(maps: impl IntoIterator<Item = &'a Map>) -> Vec<&'static
         (terrain_type, "shaded-relief-terrain-type"),
         (flats, "shaded-relief-flats"),
         (generalize, "shaded-relief-generalize"),
+        (raster_class_style, "raster-class-style"),
         (texture, "shaded-relief-texture"),
         (legends, "normalized-legend-urls"),
         (sized, super::SIZE_BY_CAPABILITY),

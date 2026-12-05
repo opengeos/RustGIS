@@ -1363,6 +1363,7 @@
           "shaded-relief-texture",
           "project-open-layout",
           "label-obstacles",
+          "raster-class-style",
           "line-width-by-field",
           "heat-map",
           "raster-relief-preset"
@@ -1540,6 +1541,7 @@
     "shaded-relief-texture",
     "project-open-layout",
     "label-obstacles",
+    "raster-class-style",
     "line-width-by-field",
     "heat-map",
     "raster-relief-preset"

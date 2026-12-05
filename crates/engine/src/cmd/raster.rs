@@ -1321,6 +1321,7 @@ pub(crate) fn symbology(s: &mut Session, p: &Value) -> CmdResult {
         let cur_band = rl.style.renderer.bands().first().copied().unwrap_or(0);
         let bi = bnd.unwrap_or(cur_band).min(r.band_count().saturating_sub(1));
         let cur_ramp = rl.style.renderer.ramp();
+        let old = rl.style.renderer.clone();
         rl.style.renderer = match kind.as_str() {
             "stretch" => {
                 let ramp = ramp.or(cur_ramp.filter(|r| !r.is_qualitative())).unwrap_or_else(Ramp::gray);
@@ -1431,6 +1432,21 @@ pub(crate) fn symbology(s: &mut Session, p: &Value) -> CmdResult {
             }
             other => return Err(format!("unknown raster symbology '{other}'")),
         };
+        match (&old, &rl.style.renderer) {
+            (RasterRenderer::UniqueValues { band: ob, .. }, RasterRenderer::UniqueValues { band: nb, .. }) if ob == nb => {
+                rl.style.class_colors.clear();
+            }
+            (RasterRenderer::Colormap, RasterRenderer::Colormap) => {}
+            (
+                RasterRenderer::Classify { band: ob, breaks: obr, ramp: or, .. },
+                RasterRenderer::Classify { band: nb, breaks: nbr, ramp: nr, .. },
+            ) if ob == nb && obr == nbr => {
+                if or != nr {
+                    rl.style.class_colors.clear();
+                }
+            }
+            _ => rl.style.clear_class_overrides(),
+        }
         if matches!(rl.style.renderer, RasterRenderer::Colormap | RasterRenderer::UniqueValues { .. } | RasterRenderer::Classify { .. }) {
             rl.style.stretch = Stretch::None;
         } else if rl.style.stretch == Stretch::None && r.data_type != "UInt8" {
@@ -1832,7 +1848,12 @@ fn mask(s: &mut Session, p: &Value) -> CmdResult {
             let n = if *classes > 0 { *classes } else { breaks.len().max(1) };
             let auto = classify_masked(r, *band, n, *method, ramp.clone(), &rl.style.mask);
             if matches!(&auto, RasterRenderer::Classify { breaks: b, .. } if b == breaks) {
-                rl.style.renderer = classify_masked(r, *band, n, *method, ramp.clone(), &m);
+                let next = classify_masked(r, *band, n, *method, ramp.clone(), &m);
+                let changed = !matches!(&next, RasterRenderer::Classify { breaks: b, .. } if b == breaks);
+                rl.style.renderer = next;
+                if changed {
+                    rl.style.clear_class_overrides();
+                }
             }
         }
         rl.style.mask = m;

@@ -5762,15 +5762,22 @@ fn raster_default_buttons(app: &mut RustGisApp, ui: &mut Ui, style: &RasterStyle
 /// Where a class colour being dragged in the Symbology pane's picker waits (#314).
 const CLASS_COLOR_DRAG: &str = "class_color_drag";
 
+/// The pre-drag state restored before committing one `layer.classStyle` undo step.
+#[derive(Clone)]
+enum ClassColorBefore {
+    Vector(Renderer),
+    Raster(RasterStyle),
+}
+
 /// A class colour being dragged: it previews in the project, and when the pointer is let go
 /// `finish_class_color_drag` puts `before` back and runs `params` (a layer.classStyle) once, so a
-/// colour pick is one undo step holding the pre-drag renderer (as `live_drag` does for the
-/// ribbon's sliders).
+/// colour pick is one undo step holding the pre-drag renderer or raster style (as `live_drag` does
+/// for the ribbon's sliders).
 #[derive(Clone)]
 struct ClassColorDrag {
     layer: u32,
     params: Value,
-    before: Renderer,
+    before: ClassColorBefore,
 }
 
 fn finish_class_color_drag(app: &mut RustGisApp, ui: &Ui) {
@@ -5790,11 +5797,18 @@ fn finish_class_color_drag(app: &mut RustGisApp, ui: &Ui) {
     apply_class_color_drag(app, drag);
 }
 
-/// Puts the pre-drag renderer back and runs the drag's layer.classStyle: one undo step.
+/// Puts the pre-drag renderer or raster style back and runs the drag's layer.classStyle: one undo step.
 fn apply_class_color_drag(app: &mut RustGisApp, drag: ClassColorDrag) {
     // A layer removed mid-drag took its preview with it: there is nothing to restore or style.
     let Some(layer) = app.session.map_mut().layer_mut(drag.layer) else { return };
-    layer.renderer = drag.before;
+    match drag.before {
+        ClassColorBefore::Vector(r) => layer.renderer = r,
+        ClassColorBefore::Raster(style) => {
+            if let Some(rl) = &mut layer.raster {
+                rl.style = style;
+            }
+        }
+    }
     run_class_style(app, drag.params);
 }
 
@@ -6004,7 +6018,7 @@ fn legend_list(app: &mut RustGisApp, ui: &mut Ui, l: &Layer, t: &Tokens) {
                         if ui.input(|i| i.pointer.primary_down()) || dragging.is_some() {
                             // A drag in the picker: preview it, and let finish_class_color_drag run
                             // the command once the pointer is let go.
-                            let before = dragging.map_or_else(|| l.renderer.clone(), |d| d.before);
+                            let before = dragging.map_or_else(|| ClassColorBefore::Vector(l.renderer.clone()), |d| d.before);
                             if let Some(layer) = app.session.map_mut().layer_mut(l.id) {
                                 let g = layer.geometry_type();
                                 let _ =
@@ -8399,17 +8413,106 @@ fn raster_symbology(app: &mut RustGisApp, ui: &mut Ui, l: &Layer, t: &Tokens) {
     }
     raster_masking(app, ui, l, &d, &style, t);
     ui.add_space(6.0);
-    egui::Frame::NONE.stroke(Stroke::new(1.0, t.border)).corner_radius(CornerRadius::same(6)).inner_margin(egui::Margin::same(6)).show(
-        ui,
-        |ui| {
-            ui.set_width(ui.available_width());
-            raster_legend_rows(ui, &rl.legend(), 2.0, t);
-        },
-    );
+    if style.renderer.draws_classes() {
+        raster_class_list(app, ui, l, &rl, t);
+    } else {
+        egui::Frame::NONE.stroke(Stroke::new(1.0, t.border)).corner_radius(CornerRadius::same(6)).inner_margin(egui::Margin::same(6)).show(
+            ui,
+            |ui| {
+                ui.set_width(ui.available_width());
+                raster_legend_rows(ui, &rl.legend(), 2.0, t);
+            },
+        );
+    }
     ui.add_space(10.0);
     ui.separator();
     ui.label(egui::RichText::new(tl!("Layer")).size(11.5).color(t.text_dim));
     transparency_row(app, ui, l);
+}
+
+/// Editable class rows for a raster's Unique Values, Colormap or Classify renderer (#889): each
+/// row carries an RGBA colour picker button (with drag preview and one undo step on release) and
+/// an editable legend label field.
+fn raster_class_list(app: &mut RustGisApp, ui: &mut Ui, l: &Layer, rl: &rustgis_engine::map::RasterLayer, t: &Tokens) {
+    let rows = rl.class_rows();
+    let shown = rows.len().min(rustgis_engine::map::raster::MAX_UNIQUE_VALUES);
+    let unlisted = rows.len().saturating_sub(shown);
+    let kind_code = rl.style.renderer.code();
+    egui::Frame::NONE.stroke(Stroke::new(1.0, t.border)).corner_radius(CornerRadius::same(6)).inner_margin(egui::Margin::same(6)).show(
+        ui,
+        |ui| {
+            ui.set_width(ui.available_width());
+            for row in rows.iter().take(shown) {
+                let class_param = match &row.class {
+                    ClassRef::Value(v) => json!({"value": v}),
+                    ClassRef::Index(i) => json!({"index": i}),
+                    ClassRef::Other => json!({"other": true}),
+                };
+                let with = |key: &str, v: Value| {
+                    let mut p = class_param.clone();
+                    if let Some(o) = p.as_object_mut() {
+                        o.insert("layer".into(), json!(l.id));
+                        o.insert(key.into(), v);
+                    }
+                    p
+                };
+                ui.horizontal(|ui| {
+                    let (response, picked) = crate::widgets::rgba_button(ui, row.color);
+                    response.on_hover_text(tl!("Class color"));
+                    if let Some(color) = picked {
+                        let params = with("color", json!(color.hex8()));
+                        let key = egui::Id::unique(CLASS_COLOR_DRAG);
+                        let mut dragging = ui.data(|d| d.get_temp::<ClassColorDrag>(key));
+                        if let Some(other) = dragging.take_if(|d| d.layer != l.id) {
+                            ui.data_mut(|d| d.remove::<ClassColorDrag>(key));
+                            apply_class_color_drag(app, other);
+                        }
+                        if ui.input(|i| i.pointer.primary_down()) || dragging.is_some() {
+                            let before = dragging.map_or_else(|| ClassColorBefore::Raster(rl.style.clone()), |d| d.before);
+                            if let Some(layer) = app.session.map_mut().layer_mut(l.id)
+                                && let Some(raster) = &mut layer.raster
+                            {
+                                let _ = raster.set_class_style(&row.class, Some(color), None);
+                            }
+                            app.session.revision = app.session.revision.wrapping_add(1);
+                            ui.data_mut(|d| d.insert_temp(key, ClassColorDrag { layer: l.id, params, before }));
+                        } else {
+                            run_class_style(app, params);
+                        }
+                    }
+                    let id = egui::Id::unique(("raster_class_label", l.id, kind_code, class_param.to_string()));
+                    let typing = id.with("typing");
+                    let mut buf = ui.data(|d| d.get_temp::<String>(typing)).unwrap_or_else(|| row.label.clone());
+                    let r = ui
+                        .add(egui::TextEdit::singleline(&mut buf).id(id).char_limit(MAX_LABEL).desired_width(ui.available_width()))
+                        .on_hover_text(tl!("Legend label. Clear it to show the value again."));
+                    if r.lost_focus() {
+                        ui.data_mut(|d| d.remove::<String>(typing));
+                        let text = normalize_label(&buf);
+                        let changed = text != normalize_label(&row.label) && (row.custom_label || !text.is_empty());
+                        if changed && !ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+                            run_class_style(app, with("label", json!(buf)));
+                        }
+                    } else if r.has_focus() {
+                        ui.data_mut(|d| d.insert_temp(typing, buf));
+                    } else {
+                        ui.data_mut(|d| d.remove::<String>(typing));
+                    }
+                });
+            }
+            if unlisted > 0 {
+                let note = if unlisted == 1 {
+                    tl!("1 more class isn't listed: the list's limit doesn't change how it's drawn").to_string()
+                } else {
+                    crate::i18n::fmt(
+                        "{n} more classes aren't listed: the list's limit doesn't change how they're drawn",
+                        &[("n", &unlisted.to_string())],
+                    )
+                };
+                ui.label(egui::RichText::new(note).size(11.5).color(t.text_dim));
+            }
+        },
+    );
 }
 
 /// Shaded Relief presets (#3150): apply one, built in or saved, to the layer's light; save its light
@@ -12063,5 +12166,67 @@ mod install_completion_tests {
             h.step();
             assert_eq!(h.state().session.notices_since(mark).len(), 1);
         }
+    }
+
+    /// Raster Unique Values classes in the Symbology pane expose editable colour buttons and
+    /// legend label fields backed by `layer.classStyle` (#889).
+    #[test]
+    fn raster_unique_values_pane_edits_label_and_drag_commits_one_undo() {
+        use egui::accesskit::Role;
+        use egui_kittest::kittest::{NodeT, Queryable};
+        use rustgis_engine::data::raster::{ColorHint, Crs, GeoTransform, Raster};
+        use rustgis_engine::map::raster::{RasterLayer, unique_values};
+        use rustgis_engine::map::{Ramp, Rgba};
+
+        let gt = GeoTransform { origin_x: 0.0, origin_y: 10.0, pixel_width: 1.0, pixel_height: -1.0 };
+        let r = Raster::new("Hazard", 3, 1, vec![vec![0.0, 2.0, 5.0]], gt, Crs::LonLat, None, ColorHint::Gray, "UInt8").unwrap();
+        let mut rl = RasterLayer::from_path(r, "hazard.tif");
+        rl.style.renderer = unique_values(rl.data.as_ref().unwrap(), 0, Ramp::Harbour);
+        let mut app = RustGisApp::new(Session::new(rustgis_engine::Project::default()));
+        let id = app.session.map_mut().add_raster("Hazard", rl);
+
+        let mut h = egui_kittest::Harness::builder().with_size(vec2(360.0, 900.0)).with_max_steps(8).build_ui_state(
+            move |ui, app: &mut RustGisApp| {
+                let layer = app.session.map().layer(id).unwrap().clone();
+                let rl = layer.raster.as_ref().unwrap().clone();
+                raster_class_list(app, ui, &layer, &rl, &Tokens::light());
+                finish_class_color_drag(app, ui);
+            },
+            app,
+        );
+        h.run_steps(2);
+        let inputs: Vec<String> = h.query_all_by_role(Role::TextInput).map(|n| n.accesskit_node().value().unwrap_or_default()).collect();
+        assert_eq!(inputs, vec!["0", "2", "5"]);
+
+        // Edit the second class's label via the TextEdit and blur it to commit.
+        h.query_all_by_role(Role::TextInput).nth(1).unwrap().focus();
+        h.run_steps(2);
+        h.query_all_by_role(Role::TextInput).nth(1).unwrap().type_text(" Low");
+        h.run_steps(2);
+        h.query_all_by_role(Role::TextInput).next().unwrap().focus();
+        h.run_steps(2);
+        let rl = h.state().session.map().layer(id).unwrap().raster.as_ref().unwrap();
+        assert_eq!(rl.style.class_label_for_value(2.0), Some("2 Low"));
+
+        // Dragging a raster class colour previews and commits as a single undo step on release.
+        let before = rl.style.clone();
+        let depth = h.state().session.undo_depth();
+        h.ctx.data_mut(|d| {
+            d.insert_temp(
+                egui::Id::unique(CLASS_COLOR_DRAG),
+                ClassColorDrag {
+                    layer: id,
+                    params: json!({"layer": id, "value": "5", "color": "#FF0000FF"}),
+                    before: ClassColorBefore::Raster(before.clone()),
+                },
+            );
+        });
+        h.step();
+        let rl = h.state().session.map().layer(id).unwrap().raster.as_ref().unwrap();
+        let RasterRenderer::UniqueValues { values, .. } = &rl.style.renderer else { panic!("unique expected") };
+        assert_eq!(values[2].1, Rgba::rgb(255, 0, 0));
+        assert_eq!(h.state().session.undo_depth(), depth + 1);
+        h.state_mut().run("edit.undo", json!({})).unwrap();
+        assert_eq!(h.state().session.map().layer(id).unwrap().raster.as_ref().unwrap().style, before);
     }
 }

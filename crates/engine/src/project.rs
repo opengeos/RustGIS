@@ -188,6 +188,7 @@ pub const CAPABILITIES: &[&str] = &[
     "shaded-relief-texture",
     PROJECT_OPEN_LAYOUT,
     "label-obstacles",
+    "raster-class-style",
     LINE_WIDTH_BY_CAPABILITY,
     HEAT_MAP,
     "raster-relief-preset",

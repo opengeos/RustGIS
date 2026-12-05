@@ -14480,6 +14480,81 @@ fn layer_class_style_edits_one_class() {
     assert!(s.run("layer.classStyle", &json!({"layer": "Countries", "index": 3, "label": "x"})).is_err());
 }
 
+/// `layer.classStyle` on raster Unique Values, Colormap and Classify layers (#889): sets colours
+/// (including alpha) and legend labels, undoes in one step, refuses feature-only parameters, and
+/// marks projects requiring `raster-class-style` only when overrides are saved.
+#[test]
+fn layer_class_style_edits_raster_classes_and_capabilities() {
+    use rustgis_data::raster::{ColorHint, Crs, GeoTransform, Raster};
+    use rustgis_map::raster::{RasterLayer, RasterLegend, RasterRenderer, unique_values};
+    use rustgis_map::{Ramp, Rgba};
+
+    let gt = GeoTransform { origin_x: 0.0, origin_y: 10.0, pixel_width: 1.0, pixel_height: -1.0 };
+    let r = Raster::new("Hazard", 5, 1, vec![vec![0.0, 2.0, 3.0, 4.0, 5.0]], gt, Crs::LonLat, None, ColorHint::Gray, "UInt8").unwrap();
+    let mut rl = RasterLayer::from_path(r, "hazard.tif");
+    rl.style.renderer = unique_values(rl.data.as_ref().unwrap(), 0, Ramp::Harbour);
+    let mut s = Session::new(Project::default());
+    s.map_mut().add_raster("Hazard", rl);
+
+    // Unique Values: edit colour only -> stored in `values`, no new capability required.
+    let res = s.run("layer.classStyle", &json!({"layer": "Hazard", "value": 0, "color": "#00000000"})).unwrap();
+    assert_eq!(res, json!({"color": "#00000000", "label": "0"}));
+    assert!(
+        !s.project.required_capabilities().contains(&"raster-class-style"),
+        "UniqueValues colour-only edits serialize in values without needing a new capability"
+    );
+    // Edit colour + label on value 3, verify legend and one-step undo/redo.
+    let res = s.run("layer.classStyle", &json!({"layer": "Hazard", "value": "3", "color": "#E31A1C", "label": "High"})).unwrap();
+    assert_eq!(res, json!({"color": "#E31A1C", "label": "High"}));
+    assert!(s.project.required_capabilities().contains(&"raster-class-style"));
+    let legend = |s: &Session| s.map().layer_by_name("Hazard").unwrap().raster.as_ref().unwrap().legend();
+    assert_eq!(legend(&s)[2], RasterLegend::Class { color: Rgba::rgb(0xE3, 0x1A, 0x1C), label: "High".into() });
+    s.run("edit.undo", &Value::Null).unwrap();
+    assert_eq!(legend(&s)[2], RasterLegend::Class { color: Ramp::Harbour.pick(2, 5), label: "3".into() });
+    s.run("edit.redo", &Value::Null).unwrap();
+    assert_eq!(legend(&s)[2], RasterLegend::Class { color: Rgba::rgb(0xE3, 0x1A, 0x1C), label: "High".into() });
+
+    // Changing colour scheme recolours Unique Values while keeping custom labels.
+    s.run("layer.ramp", &json!({"layer": "Hazard", "ramp": "Ember"})).unwrap();
+    assert_eq!(legend(&s)[2], RasterLegend::Class { color: Ramp::Ember.pick(2, 5), label: "High".into() });
+
+    // Refused: feature-only parameters, missing value, wrong selector.
+    for bad in [
+        json!({"layer": "Hazard", "value": 3, "outline": "#000000"}),
+        json!({"layer": "Hazard", "value": 3, "create": true, "field": "x"}),
+        json!({"layer": "Hazard", "value": 99, "color": "#112233"}),
+        json!({"layer": "Hazard", "index": 0, "color": "#112233"}),
+        json!({"layer": "Hazard", "other": true, "label": "Rest"}),
+        json!({"layer": "Hazard", "value": 3}),
+    ] {
+        assert!(s.run("layer.classStyle", &bad).is_err(), "{bad}");
+    }
+
+    // Switching to Classify clears Unique Values overrides and accepts index-based styling.
+    s.run("raster.symbology", &json!({"layer": "Hazard", "type": "classify", "classes": 3, "method": "equalInterval"})).unwrap();
+    assert!(!s.project.required_capabilities().contains(&"raster-class-style"));
+    let res = s.run("layer.classStyle", &json!({"layer": "Hazard", "index": 2, "color": "#800026", "label": "Extreme"})).unwrap();
+    assert_eq!(res, json!({"color": "#800026", "label": "Extreme"}));
+    assert!(s.project.required_capabilities().contains(&"raster-class-style"));
+    assert_eq!(legend(&s)[2], RasterLegend::Class { color: Rgba::rgb(0x80, 0x00, 0x26), label: "Extreme".into() });
+    assert!(s.run("layer.classStyle", &json!({"layer": "Hazard", "value": 2, "label": "x"})).is_err());
+
+    // Colormap raster: override palette entry colour & label and round-trip project JSON.
+    let pal = vec![[0, 0, 0, 0], [50, 150, 50, 255], [200, 100, 50, 255]];
+    let r_pal = Raster::new("LC", 3, 1, vec![vec![0.0, 1.0, 2.0]], gt, Crs::LonLat, None, ColorHint::Palette(pal), "UInt8").unwrap();
+    let mut rl_pal = RasterLayer::from_path(r_pal, "lc.tif");
+    rl_pal.style.renderer = RasterRenderer::Colormap;
+    s.map_mut().add_raster("LC", rl_pal);
+    let res = s.run("layer.classStyle", &json!({"layer": "LC", "value": 1, "color": "#228B22", "label": "Forest"})).unwrap();
+    assert_eq!(res, json!({"color": "#228B22", "label": "Forest"}));
+    let saved = serde_json::to_string(&s.project).unwrap();
+    assert!(saved.contains("raster-class-style"));
+    let back: Project = serde_json::from_str(&saved).unwrap();
+    let lc = back.maps[0].layer_by_name("LC").unwrap().raster.as_ref().unwrap();
+    assert_eq!(lc.style.class_label_for_value(1.0), Some("Forest"));
+    assert_eq!(lc.style.colormap_color(1.0, Rgba::rgb(0, 0, 0)), Rgba::rgb(0x22, 0x8B, 0x22));
+}
+
 /// `layer.groupClasses`: several Unique Values classes become one legend entry (#3308).
 #[test]
 fn layer_group_classes_makes_one_legend_entry() {
