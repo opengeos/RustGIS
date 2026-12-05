@@ -52,10 +52,11 @@ pub const FULL_SLOPE: f64 = 10.0;
 pub const NO_TURN: u8 = 128;
 
 /// A turn in degrees as a grid's byte: [`NO_TURN`] for none, 1 and 255 for [`ADAPT_MAX`] either
-/// way (a step of about a third of a degree).
+/// way (a step of about a third of a degree). Truncated toward none, so the turn a byte gives back
+/// is never larger than the one put in, and never past the layer's `adapt`.
 pub fn turn_byte(degrees: f64) -> u8 {
     let t = if degrees.is_finite() { (degrees / ADAPT_MAX).clamp(-1.0, 1.0) } else { 0.0 };
-    (f64::from(NO_TURN) + t * 127.0).round().clamp(1.0, 255.0) as u8
+    (f64::from(NO_TURN) + (t * 127.0).trunc()).clamp(1.0, 255.0) as u8
 }
 
 /// A grid's byte as a turn in degrees, clockwise.
@@ -392,8 +393,10 @@ mod tests {
         assert_eq!(turn(315.0, 45.0, 0.0, 30.0), 0.0);
         assert_eq!(turn(315.0, 45.0, 20.0, 0.0), 0.0);
         assert_eq!(turn(f64::NAN, 45.0, 20.0, 30.0), 0.0);
-        for t in [-45.0, -30.0, -0.2, 0.0, 12.5, 45.0] {
-            assert!((byte_turn(turn_byte(t)) - t).abs() <= ADAPT_MAX / 254.0, "{t}");
+        // Within a step, and never larger than the turn put in (so never past adapt).
+        for t in [-45.0, -30.0, -0.2, 0.0, 12.5, 30.0, 45.0] {
+            let back = byte_turn(turn_byte(t));
+            assert!((back - t).abs() < ADAPT_MAX / 127.0 && back.abs() <= t.abs() + 1e-12, "{t} → {back}");
         }
         assert_eq!((turn_byte(0.0), turn_byte(99.0), turn_byte(-99.0), turn_byte(f64::NAN)), (NO_TURN, 255, 1, NO_TURN));
     }
@@ -415,7 +418,7 @@ mod tests {
             ta > 8.0 && tb > 8.0 && (ta - tb).abs() < 3.0,
             "both flanks turn the light clockwise, toward lighting them across: {ta} {tb}"
         );
-        assert!(grid.iter().all(|b| byte_turn(*b).abs() <= 30.0 + 0.2), "never past adapt");
+        assert!(grid.iter().all(|b| byte_turn(*b).abs() <= 30.0), "never past adapt");
         // The flanks' light differs more than under the sun's own azimuth.
         let z = |c: usize, r: usize| -> [f64; 9] { std::array::from_fn(|k| f64::from(r_value(&dem, c + k % 3 - 1, r + k / 3 - 1))) };
         let shade = |c: usize, rr: usize, az: f64| f64::from(crate::raster::hillshade(&z(c, rr), 30.0, 30.0, az, 45.0, 1.0));
