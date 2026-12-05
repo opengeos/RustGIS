@@ -563,14 +563,33 @@ fn compatible(
     // must stay numeric (#882 piece 8b).
     let weight = l.aggregation.as_ref().and_then(|a| a.heat.as_ref()).and_then(|h| h.weight.as_deref());
     if let Some(w) = weight
-        && let Ok(query::Expr::Field(i)) = query::parse_fields(w, &l.dataset)
-        && let Some(f) = l.dataset.fields.get(i).filter(|f| f.ty.is_numeric())
-        && candidate.field_index(&f.name).and_then(|j| candidate.fields.get(j)).is_some_and(|g| !g.ty.is_numeric())
+        && let Ok(e) = query::parse_fields(w, &l.dataset)
     {
-        return Err(format!(
-            "{path}: field {} must remain numeric for {}'s heat map weight; choose a source with numeric declarations",
-            f.name, l.name
-        ));
+        // Every field it reads stays (a field named like a literal, `null`, would otherwise read
+        // as the literal), and one that holds numbers keeps holding them.
+        let reads: Vec<&rustgis_data::Field> =
+            l.dataset.fields.iter().enumerate().filter(|(i, _)| query::reads_field(&e, *i)).map(|(_, f)| f).collect();
+        let now = |name: &str| candidate.field_index(name).and_then(|j| candidate.fields.get(j));
+        let gone: Vec<&str> = reads.iter().filter(|f| now(&f.name).is_none()).map(|f| f.name.as_str()).collect();
+        if !gone.is_empty() {
+            return Err(format!(
+                "{path} has no field {}, which {}'s heat map weight reads: choose a file that has them",
+                gone.join(", "),
+                l.name
+            ));
+        }
+        let text: Vec<&str> = reads
+            .iter()
+            .filter(|f| f.ty.is_numeric() && now(&f.name).is_some_and(|g| !g.ty.is_numeric()))
+            .map(|f| f.name.as_str())
+            .collect();
+        if !text.is_empty() {
+            return Err(format!(
+                "{path}: field {} must remain numeric for {}'s heat map weight; choose a source with numeric declarations",
+                text.join(", "),
+                l.name
+            ));
+        }
     }
     for e in [
         weight,

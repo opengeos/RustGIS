@@ -36,62 +36,79 @@ pub(crate) const WEIGHT_ROWS_READ: usize = 1_000_000;
 /// costs more a row than reading a field.
 pub(crate) const WEIGHT_EXPRESSION_ROWS: usize = 100_000;
 
-/// What a heat map's weight `text` (parsed as `e`) is, quoted for a message, when it gives no
-/// number for any row: every point would weigh nothing and the map stay blank.
+/// What [`weighs_nothing`] finds of a heat map's weight; a weight is named quoted, for a message.
+#[derive(Debug, PartialEq)]
+pub(crate) enum Weighing {
+    /// A row gives a number, or the weight isn't judged (a numeric field, an empty or new layer,
+    /// a layer read in place, a value only drawing gives).
+    Weighs,
+    /// No row gives a number: every point would weigh nothing and the map stay blank.
+    Nothing(String),
+    /// None of the rows read gives a number, but the layer has more than are read
+    /// ([`WEIGHT_ROWS_READ`] for a field, [`WEIGHT_EXPRESSION_ROWS`] for an expression): a later
+    /// row might, so it is said rather than refused.
+    /// The weight, quoted, and the rows read.
+    Unchecked(String, usize),
+}
+
+/// What a heat map's weight `text` (parsed as `e`) gives on the layer `ds`.
 ///
-/// - A bare field that isn't numeric is read: a text field of names or a date field is named; a
-///   text field holding numbers ("12") weighs; one whose values are all empty (a new field) isn't
-///   judged.
-/// - An expression is worked out row by row and named when no row gives a number, null on every
-///   row included (`upper(label)` of a field of names) unless every field it reads is empty (new
-///   fields). One reading a value only drawing gives
-///   (`$scale`, `@row_number`, a series page's) isn't judged.
+/// - A bare field that isn't numeric is read: a text field of names or a date field weighs
+///   nothing; a text field holding numbers ("12") weighs; one whose values are all empty (a new
+///   field) isn't judged.
+/// - An expression is worked out row by row and weighs nothing when no row gives a number, null
+///   on every row included (`upper(label)` of a field of names), unless every field it reads is
+///   empty (new fields). One reading a value only drawing gives (`$scale`, `@row_number`, a
+///   series page's) isn't judged.
 ///
-/// Only a whole layer is judged, not one read in place (the rows in view): one with more rows than [`WEIGHT_ROWS_READ`] (a field) or
-/// [`WEIGHT_EXPRESSION_ROWS`] (an expression) isn't, since a later row might give a number. The
-/// scan stops at the first number.
-pub(crate) fn weighs_nothing(text: &str, e: &rustgis_data::query::Expr, ds: &rustgis_data::Dataset) -> Option<String> {
+/// A layer read in place (the rows in view) isn't judged. The scan stops at the first number; on
+/// a layer with more rows than it reads, finding none is [`Weighing::Unchecked`].
+pub(crate) fn weighs_nothing(text: &str, e: &rustgis_data::query::Expr, ds: &rustgis_data::Dataset) -> Weighing {
     judge_weight(text, e, ds, false)
 }
 
-/// As [`weighs_nothing`], for a service refresh: there a field whose values have all gone empty
-/// weighs nothing too, where a field not filled in yet is left alone when a weight is set.
-pub(crate) fn weighs_nothing_after_refresh(text: &str, e: &rustgis_data::query::Expr, ds: &rustgis_data::Dataset) -> Option<String> {
+/// As [`weighs_nothing`], for a service refresh: there a field whose values have all gone empty,
+/// or a layer left with no rows, weighs nothing too, where a field not filled in yet is left alone
+/// when a weight is set.
+pub(crate) fn weighs_nothing_after_refresh(text: &str, e: &rustgis_data::query::Expr, ds: &rustgis_data::Dataset) -> Weighing {
     judge_weight(text, e, ds, true)
 }
 
-fn judge_weight(text: &str, e: &rustgis_data::query::Expr, ds: &rustgis_data::Dataset, empty_weighs_nothing: bool) -> Option<String> {
+/// What is said of a weight [`Weighing::Unchecked`] names.
+pub(crate) fn unchecked_weight_note(layer: &str, named: &str, read: usize) -> String {
+    format!(
+        "{layer}: heat map weight {named} gives no number for the first {read} points (the rest of the layer isn't read for this), so the map may draw nothing; weigh by a numeric field or an expression of one"
+    )
+}
+
+fn judge_weight(text: &str, e: &rustgis_data::query::Expr, ds: &rustgis_data::Dataset, empty_weighs_nothing: bool) -> Weighing {
     use rustgis_data::query::Expr;
     let rows = ds.features.len();
-    // A layer read in place holds only the rows in view: a row out of it might give a number.
+    let quoted = |name: &str| format!("'{}'", name.trim());
+    let nothing = |named: String, limit: usize| if rows > limit { Weighing::Unchecked(named, limit) } else { Weighing::Nothing(named) };
     if ds.windowed {
-        return None;
+        return Weighing::Weighs;
     }
-    // A refreshed layer with no rows weighs nothing by a field it still has; when a layer is
-    // given no rows, nothing is judged yet.
     if rows == 0 {
-        return empty_weighs_nothing.then(|| format!("'{}'", text.trim()));
+        return if empty_weighs_nothing { Weighing::Nothing(quoted(text)) } else { Weighing::Weighs };
     }
     if let Expr::Field(i) = *e {
-        let f = ds.fields.get(i).filter(|f| empty_weighs_nothing || !f.ty.is_numeric())?;
-        if rows > WEIGHT_ROWS_READ {
-            return None;
+        let Some(f) = ds.fields.get(i).filter(|f| empty_weighs_nothing || !f.ty.is_numeric()) else { return Weighing::Weighs };
+        let mut values = ds.features.rows().take(WEIGHT_ROWS_READ).map(|r| r.value(i)).filter(|v| !v.is_null()).peekable();
+        if values.peek().is_none() && !empty_weighs_nothing {
+            return Weighing::Weighs;
         }
-        let mut values = ds.features.rows().map(|r| r.value(i)).filter(|v| !v.is_null()).peekable();
-        if values.peek().is_none() {
-            return empty_weighs_nothing.then(|| format!("'{}'", f.name));
-        }
-        return (!values.any(|v| v.as_f64().is_some())).then(|| format!("'{}'", f.name));
+        return if values.any(|v| v.as_f64().is_some()) { Weighing::Weighs } else { nothing(quoted(&f.name), WEIGHT_ROWS_READ) };
     }
-    if rows > WEIGHT_EXPRESSION_ROWS || rustgis_data::query::reads_drawing_context(text) {
-        return None;
+    if rustgis_data::query::reads_drawing_context(text) {
+        return Weighing::Weighs;
     }
     let env = rustgis_data::query::Env::default();
     let mut any = false;
-    for row in 0..rows {
+    for row in 0..rows.min(WEIGHT_EXPRESSION_ROWS) {
         let v = rustgis_data::query::value(e, ds, row, &env);
         if v.as_f64().is_some() {
-            return None;
+            return Weighing::Weighs;
         }
         any |= !v.is_null();
     }
@@ -99,12 +116,14 @@ fn judge_weight(text: &str, e: &rustgis_data::query::Expr, ds: &rustgis_data::Da
     // empty fields isn't, as an empty field isn't.
     let read: Vec<usize> = (0..ds.fields.len()).filter(|&i| rustgis_data::query::reads_field(e, i)).collect();
     let filled = || empty_weighs_nothing || read.is_empty() || ds.features.rows().any(|r| read.iter().any(|&i| !r.value(i).is_null()));
-    (any || filled()).then(|| format!("'{}'", text.trim()))
+    if any || filled() { nothing(quoted(text), WEIGHT_EXPRESSION_ROWS) } else { Weighing::Weighs }
 }
 
 /// The heat map `layer.aggregation` sets on layer `id`: `heat` (the layer's current one, else
-/// the default) with the keys `p` gives.
-fn heat_map(s: &Session, p: &Value, id: u32, mut heat: HeatMap) -> Result<HeatMap, String> {
+/// the default) with the keys `p` gives; and the weight, quoted, when it couldn't be checked
+/// against the whole layer ([`Weighing::Unchecked`]).
+fn heat_map(s: &Session, p: &Value, id: u32, mut heat: HeatMap) -> Result<(HeatMap, Option<(String, usize)>), String> {
+    let mut unchecked = None;
     // A heat map opened out of range (edited by hand) starts from what it draws with, so changing
     // only its colours works and keeps those values.
     (heat.radius, heat.max) = (heat.drawn_radius(), heat.drawn_max());
@@ -130,11 +149,15 @@ fn heat_map(s: &Session, p: &Value, id: u32, mut heat: HeatMap) -> Result<HeatMa
         Some(Value::String(t)) => {
             let ds = &s.map().layer(id).ok_or("no such layer")?.dataset;
             let e = rustgis_data::query::parse_fields(t, ds).map_err(|e| format!("weight doesn't read: {e}"))?;
-            if let Some(named) = weighs_nothing(t, &e, ds) {
-                return Err(format!(
-                    "weight: {named} gives no number for any of the layer's {} points, so every point would weigh nothing; weigh by a numeric field or an expression of one",
-                    ds.features.len()
-                ));
+            match weighs_nothing(t, &e, ds) {
+                Weighing::Weighs => {}
+                Weighing::Unchecked(named, read) => unchecked = Some((named, read)),
+                Weighing::Nothing(named) => {
+                    return Err(format!(
+                        "weight: {named} gives no number for any of the layer's {} points, so every point would weigh nothing; weigh by a numeric field or an expression of one",
+                        ds.features.len()
+                    ));
+                }
             }
             heat.weight = Some(t.trim().to_string());
         }
@@ -151,7 +174,7 @@ fn heat_map(s: &Session, p: &Value, id: u32, mut heat: HeatMap) -> Result<HeatMa
         Some(_) => return Err("ramp is a colour ramp's name".into()),
     }
     heat.check()?;
-    Ok(heat)
+    Ok((heat, unchecked))
 }
 
 pub fn commands() -> Vec<C> {
@@ -236,17 +259,23 @@ pub fn commands() -> Vec<C> {
                 let (is, it) = if wrong.len() == 1 { ("is", "it") } else { ("are", "them") };
                 return Err(format!("{} {is} for another shape: {shape} take {it}", wrong.join(", ")));
             }
+            let mut unchecked = None;
             let agg = match ps(p, "shape") {
                 None | Some("none") => None,
                 Some(sh @ ("hexagon" | "square")) => Some(Aggregation::bins(sh == "hexagon", f(p, "size").unwrap_or(24.0).clamp(4.0, 400.0))),
                 Some("heatmap") => {
-                    let heat = heat_map(s, p, id, current.as_ref().and_then(|a| a.heat.clone()).unwrap_or_default())?;
+                    let heat;
+                    (heat, unchecked) = heat_map(s, p, id, current.as_ref().and_then(|a| a.heat.clone()).unwrap_or_default())?;
                     let (hexagons, size) = current.as_ref().map_or((true, 24.0), |a| (a.hexagons, a.size));
                     Some(Aggregation { hexagons, size, heat: Some(heat) })
                 }
                 Some(o) => return Err(format!("unknown aggregation shape '{o}'")),
             };
             let r = with(s, p, |l| l.aggregation = agg)?;
+            if let Some((named, read)) = unchecked {
+                let layer = s.map().layer(id).map(|l| l.name.clone()).unwrap_or_default();
+                s.notify(unchecked_weight_note(&layer, &named, read), false);
+            }
             super::diagram::hidden_notice(s, id);
             super::layer::size_hidden_notice(s, id);
             Ok(r)
@@ -255,7 +284,7 @@ pub fn commands() -> Vec<C> {
         .effects(crate::policy::Effects::NONE)
         .when(need_feature_layer)
         .params(
-            r#"{"layer"?, "shape": "hexagon"|"square"|"heatmap"|"none", "size"?: points (bins: 4 to 400, default 24), "radius"?: (heatmap: the kernel's radius; 1 to 200 points, or 0.01 to 1000000 metres; default 20 points), "radiusUnit"?: "points"|"metres" (heatmap: points stay the same size on the screen at every zoom, metres cover the same ground), "weight"?: expression|null (heatmap: each point's weight, in the language of queries: a numeric field's name, quoted when it holds a space ("\"Pop total\""), or an expression of fields; a field none of whose values reads as a number is refused; a point whose weight is no number, or below 0, adds nothing; null: 1 each), "max"?: number|null (heatmap: the density drawn at the ramp's end, a lone point of weight 1 giving 1 at its centre; null: the densest place in the view), "ramp"?: colour ramp name (heatmap: default Inferno)} (heatmap: a key left out keeps the layer's current heat map setting, except that "radiusUnit" given without "radius" takes that unit's default radius (20 points or 1000 metres), and a stored radius or maximum out of range (a file edited by hand) is saved as drawn: the radius held to its range, a maximum not above 0 as null; "shape" left out removes the aggregation; a key of another shape (bins' "size", a heat map's keys, which "none" or no "shape" doesn't take either), given other than null, is refused)"#,
+            r#"{"layer"?, "shape": "hexagon"|"square"|"heatmap"|"none", "size"?: points (bins: 4 to 400, default 24), "radius"?: (heatmap: the kernel's radius; 1 to 200 points, or 0.01 to 1000000 metres; default 20 points), "radiusUnit"?: "points"|"metres" (heatmap: points stay the same size on the screen at every zoom, metres cover the same ground), "weight"?: expression|null (heatmap: each point's weight, in the language of queries: a numeric field's name, quoted when it holds a space ("\"Pop total\""), or an expression of fields; a weight that gives no number for any point is refused (said instead on a layer too large to read whole); a point whose weight is no number, or below 0, adds nothing; null: 1 each), "max"?: number|null (heatmap: the density drawn at the ramp's end, a lone point of weight 1 giving 1 at its centre; null: the densest place in the view), "ramp"?: colour ramp name (heatmap: default Inferno)} (heatmap: a key left out keeps the layer's current heat map setting, except that "radiusUnit" given without "radius" takes that unit's default radius (20 points or 1000 metres), and a stored radius or maximum out of range (a file edited by hand) is saved as drawn: the radius held to its range, a maximum not above 0 as null; "shape" left out removes the aggregation; a key of another shape (bins' "size", a heat map's keys, which "none" or no "shape" doesn't take either), given other than null, is refused)"#,
         ),
         C::new("layer.extrusion", "Layer Extrusion", "Style › Extrusion", extrusion)
             .roles(&[])

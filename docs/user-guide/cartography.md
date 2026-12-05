@@ -1094,8 +1094,10 @@ follows the zoom, in the window, exports and layouts alike. The **Heat Map** men
 
 - **Radius**, in **Points** (the same size on the screen at every zoom; 20 by default, 1 to 200)
   or **Metres** (the same ground at every zoom, 0.01 to 1,000,000);
-- **Weight**, a numeric field; with none, each point counts 1. A point whose weight is no number,
-  or below 0, adds nothing;
+- **Weight**, a numeric field (the `layer.aggregation` command also takes an expression of
+  fields); with none, each point counts 1. A point whose weight is no number, or below 0, adds
+  nothing. On a layer too large to read whole for this, a weight that gives no number for the
+  points read is said rather than refused;
 - **Fixed maximum**: off, the densest place in the view takes the ramp's end; on, the density you
   set does, so maps of several places compare. A lone point of weight 1 gives 1 at its centre;
 - **Colours**, any colour ramp, the project's own among them (Inferno by default).

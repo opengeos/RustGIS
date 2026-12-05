@@ -413,7 +413,7 @@ pub(crate) fn hidden<'a>(layers: impl Iterator<Item = &'a rustgis_map::Layer>) -
     // fixed maximum that isn't above 0 gives way to the densest place; each is said on its own,
     // and kept as saved until the heat map is next changed. A weight that doesn't read weighs
     // nothing (#882 piece 8b).
-    let (mut radius_held, mut max_dropped, mut unweighed) = (Vec::new(), Vec::new(), Vec::new());
+    let (mut radius_held, mut max_dropped, mut unweighed, mut unchecked) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
     for l in &all {
         let Some(h) = l.aggregation.as_ref().and_then(|a| a.heat.as_ref()) else { continue };
         if h.drawn_radius().to_bits() != h.radius.to_bits() {
@@ -422,12 +422,15 @@ pub(crate) fn hidden<'a>(layers: impl Iterator<Item = &'a rustgis_map::Layer>) -
         if h.max.is_some() && h.drawn_max().is_none() {
             max_dropped.push(&l.name);
         }
-        let unread = h.weight.as_deref().is_some_and(|w| match rustgis_data::query::parse_fields(w, &l.dataset) {
-            Err(_) => true,
-            Ok(e) => crate::cmd::effects::weighs_nothing(w, &e, &l.dataset).is_some(),
+        use crate::cmd::effects::Weighing;
+        let weighing = h.weight.as_deref().map_or(Weighing::Weighs, |w| match rustgis_data::query::parse_fields(w, &l.dataset) {
+            Err(_) => Weighing::Nothing(String::new()),
+            Ok(e) => crate::cmd::effects::weighs_nothing(w, &e, &l.dataset),
         });
-        if unread {
-            unweighed.push(&l.name);
+        match weighing {
+            Weighing::Weighs => {}
+            Weighing::Nothing(_) => unweighed.push(&l.name),
+            Weighing::Unchecked(..) => unchecked.push(&l.name),
         }
     }
     let mut heat_notes = Vec::new();
@@ -450,6 +453,13 @@ pub(crate) fn hidden<'a>(layers: impl Iterator<Item = &'a rustgis_map::Layer>) -
             "{} layer(s) ({}): the heat map's weight doesn't read against the layer's fields, or reads a field that holds no numbers, so nothing is drawn; set the weight again under Style › Aggregation › Heat Map",
             unweighed.len(),
             names(&unweighed)
+        ));
+    }
+    if !unchecked.is_empty() {
+        heat_notes.push(format!(
+            "{} layer(s) ({}): the heat map's weight gives no number for the points read to check it (a layer this large isn't read whole for this), so the map may draw nothing; check the weight under Style › Aggregation › Heat Map",
+            unchecked.len(),
+            names(&unchecked)
         ));
     }
     if !extruded.is_empty() {

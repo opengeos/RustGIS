@@ -278,3 +278,25 @@ fn keys_without_a_shape_are_refused() {
     s.run("layer.aggregation", &json!({"layer": "Cities", "shape": "none", "size": 24})).unwrap();
     assert!(s.map().layer_by_name("Cities").unwrap().aggregation.is_none());
 }
+
+/// On a layer too large to read whole for the check, a weight that gives no number for the points
+/// read is set and said, not refused (#882 piece 8b).
+#[test]
+fn an_unchecked_weight_is_said() {
+    use rustgis_data::{Coord, Dataset, Field, FieldType, Geometry, GeometryType, Value};
+    let mut data = Dataset::new("Many", GeometryType::Point, vec![Field::new("label", FieldType::Text)]);
+    let rows = crate::cmd::effects::WEIGHT_EXPRESSION_ROWS + 1;
+    for _ in 0..rows {
+        data.push(Some(Geometry::Point(Coord::new(8.5, 47.4))), vec![Value::Text("north".into())]);
+    }
+    let mut s = Session::new(crate::Project::default());
+    let id = s.map_mut().add_dataset(data);
+    let mark = s.notice_mark();
+    s.run("layer.aggregation", &json!({"layer": id, "shape": "heatmap", "weight": "upper(label)"})).unwrap();
+    assert_eq!(heat(&s, "Many").unwrap().weight.as_deref(), Some("upper(label)"));
+    let said: Vec<String> = s.notices_since(mark).iter().map(|n| n.text.clone()).collect();
+    assert!(
+        said.iter().any(|t| t.contains("Many: heat map weight 'upper(label)' gives no number for the first 100000 points")),
+        "{said:?}"
+    );
+}

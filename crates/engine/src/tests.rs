@@ -33160,7 +33160,7 @@ fn repair_source_checks_the_heat_map_weight() {
     let mut text = Dataset::new("Visits", GeometryType::Point, vec![Field::new("visits", FieldType::Text)]);
     text.push(point(), vec![Value::Text("many".into())]);
     for (name, replacement, expected) in [
-        ("without", without, "configured expression `visits`"),
+        ("without", without, "has no field visits, which Visits's heat map weight reads"),
         ("text", text, "field visits must remain numeric for Visits's heat map weight"),
     ] {
         let new = dir.join(format!("{name}.fgb"));
@@ -33168,6 +33168,10 @@ fn repair_source_checks_the_heat_map_weight() {
         let error = session.run("layer.repairSource", &json!({"layer":id,"path":new})).unwrap_err();
         assert!(error.contains(expected), "{name}: {error}");
     }
+    // An expression of the field is held to the same.
+    session.run("layer.aggregation", &json!({"layer":id, "shape":"heatmap", "weight":"visits * 2"})).unwrap();
+    let error = session.run("layer.repairSource", &json!({"layer":id,"path":dir.join("text.fgb")})).unwrap_err();
+    assert!(error.contains("field visits must remain numeric"), "{error}");
     std::fs::remove_dir_all(dir).ok();
 }
 

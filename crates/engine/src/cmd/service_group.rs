@@ -378,6 +378,7 @@ fn refresh(s: &mut Session, p: &Value) -> CmdResult {
     let mut singled = Vec::new();
     let mut size_cleared = Vec::new();
     let mut heat_cleared = Vec::new();
+    let mut heat_unchecked = Vec::new();
     let mut area_notes = Vec::new();
     let mut moved = 0;
     for ((mut child, mut dataset, anonymous, partial), existing) in reads.into_iter().zip(matches) {
@@ -420,14 +421,22 @@ fn refresh(s: &mut Session, p: &Value) -> CmdResult {
             // does (#882 piece 8b). An answer the service cut short is judged only by whether the
             // weight still reads: the points it left out might weigh.
             if let Some(h) = layer.aggregation.as_mut().and_then(|a| a.heat.as_mut())
-                && h.weight.as_deref().is_some_and(|w| match rustgis_data::query::parse_fields(w, &layer.dataset) {
-                    Err(_) => true,
-                    Ok(_) if partial => false,
-                    Ok(e) => crate::cmd::effects::weighs_nothing_after_refresh(w, &e, &layer.dataset).is_some(),
-                })
+                && let Some(w) = h.weight.as_deref()
             {
-                h.weight = None;
-                heat_cleared.push(layer.name.clone());
+                use crate::cmd::effects::Weighing;
+                let weighing = match rustgis_data::query::parse_fields(w, &layer.dataset) {
+                    Err(_) => Weighing::Nothing(String::new()),
+                    Ok(_) if partial => Weighing::Weighs,
+                    Ok(e) => crate::cmd::effects::weighs_nothing_after_refresh(w, &e, &layer.dataset),
+                };
+                match weighing {
+                    Weighing::Weighs => {}
+                    Weighing::Nothing(_) => {
+                        h.weight = None;
+                        heat_cleared.push(layer.name.clone());
+                    }
+                    Weighing::Unchecked(named, read) => heat_unchecked.push((layer.name.clone(), named, read)),
+                }
             }
             // (Labels by a text expression that still reads need no field.)
             let reads = |t: &Option<String>, ds: &rustgis_data::Dataset| {
@@ -524,6 +533,9 @@ fn refresh(s: &mut Session, p: &Value) -> CmdResult {
             ),
             false,
         );
+    }
+    for (layer, named, read) in &heat_unchecked {
+        s.notify(crate::cmd::effects::unchecked_weight_note(layer, named, *read), false);
     }
     if !size_cleared.is_empty() {
         s.notify(

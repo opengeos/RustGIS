@@ -4900,13 +4900,11 @@ fn heat_map_controls(app: &mut RustGisApp, ui: &mut Ui, id: u32, heat: &rustgis_
         let drag = Dragged::lend(ui, egui::Id::unique(("heat_radius", id)), &mut r);
         let (lo, hi) = if heat.metres { HEAT_RADIUS_METRES } else { HEAT_RADIUS_POINTS };
         let resp = ui
-            .add(
-                egui::DragValue::new(&mut r)
-                    .update_while_editing(false)
-                    .range(lo..=hi)
-                    .speed(heat.radius.max(lo) * 0.02)
-                    .suffix(if heat.metres { " m" } else { " pt" }),
-            )
+            .add(egui::DragValue::new(&mut r).update_while_editing(false).range(lo..=hi).speed(shown * 0.02).suffix(if heat.metres {
+                " m"
+            } else {
+                " pt"
+            }))
             .labelled_by(input_label.id);
         if drag.settled(ui, &resp, &mut r) && r != shown {
             set(app, json!({"radius": r}));
