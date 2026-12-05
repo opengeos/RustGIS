@@ -279,7 +279,6 @@ pub(crate) fn follow_project(app: &mut RustGisApp) {
         app.layout.text_warning = None;
         app.layout.section_warning = None;
         app.layout.picture_warning = None;
-        app.layout.page_error = None;
         app.layout.pictures_checked = None;
         app.layout.profile_warning.clear();
         app.layout.text_losses = None;
@@ -363,7 +362,6 @@ impl LayoutView {
         self.text_warning = None;
         self.section_warning = None;
         self.picture_warning = None;
-        self.page_error = None;
         self.pictures_checked = None;
         self.profile_warning.clear();
         self.text_losses = None;
@@ -562,11 +560,12 @@ pub fn show(app: &mut RustGisApp, ui: &mut Ui) {
     let Some(layout) = shown_layout(app, li) else { return };
     let (page, s) = page_rect(&app.layout, area, &layout);
     // The picture stays when a page can't be drawn, so it goes with its layout, whatever its name:
-    // never another's, nor another project's.
+    // never another's, nor another project's. So does why it couldn't be, as last said.
     if app.layout.pictured != layout.instance_id() {
         app.layout.pictured = layout.instance_id();
         app.layout.texture = None;
         app.layout.key = None;
+        app.layout.page_error = None;
     }
 
     // Render the page at screen resolution when it changes.

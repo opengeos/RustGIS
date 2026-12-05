@@ -153,3 +153,24 @@ fn the_picture_kept_goes_with_its_layout_not_its_name() {
     h.run_steps(3);
     assert!(h.state().layout.texture.is_none(), "not the picture of the layout that had its name");
 }
+
+/// What was said of a layout that couldn't be drawn goes with it too: another that takes its name
+/// and fails alike is said, and a renamed one isn't said again.
+#[test]
+fn a_failure_said_goes_with_its_layout_not_its_name() {
+    let (_dir, shp, mut app) = framing_a_streamed_layer();
+    app.run("layout.new", json!({"name": "Second", "template": "blank"})).unwrap();
+    app.run("layout.addFrame", json!({})).unwrap();
+    app.run("layout.addElement", json!({"kind": "legend", "showCounts": true})).unwrap();
+    app.run("layout.activate", json!({"name": "Fails"})).unwrap();
+    let mut h = view(app);
+    break_the_page(&mut h, &shp);
+    assert_eq!(failures(&h).len(), 1, "{:?}", failures(&h));
+    h.state_mut().run("layout.rename", json!({"name": "Fails", "newName": "Gone"})).unwrap();
+    h.run_steps(5);
+    assert_eq!(failures(&h).len(), 1, "a renamed layout isn't said again: {:?}", failures(&h));
+    h.state_mut().run("layout.rename", json!({"name": "Second", "newName": "Fails"})).unwrap();
+    h.state_mut().run("layout.activate", json!({"name": "Fails"})).unwrap();
+    h.run_steps(5);
+    assert_eq!(failures(&h).len(), 2, "the layout that took its name is: {:?}", failures(&h));
+}
