@@ -395,11 +395,12 @@ impl LegendRow<'_> {
     /// The lines its name or label is broken into at the legend's wrap width (#3854), at spaces
     /// and inside a longer word, and the distance between two of them in points. They are broken
     /// by the measure the legend lays its columns out in ([`text::measure_in`]), in points, so no
-    /// line is wider than the width but for the slack a title has, and every resolution breaks the
-    /// same ones. No line for a legend without a width, for a row without a name or label of its
-    /// own (a block of nested sizes places its values by their markers, and isn't broken), for a
-    /// name that fits on one, or for one that would take more lines than a text draws: those are
-    /// drawn as without a width.
+    /// line is wider than the width but for the slack a title has, or for one character wider than
+    /// it on its own (a character is never split), and every resolution breaks the same ones. No
+    /// line for a legend without a width, for a row without a name or label of its own (a block of
+    /// nested sizes places its values by their markers, and isn't broken), for a name that fits on
+    /// one, or for one that would take more lines than a text draws: those are drawn as without a
+    /// width.
     fn broken_lines(&self, size: f32, look: Look) -> (Vec<String>, f32) {
         let (Some(width), Some((shown, pt, face))) = (look.wrap, self.label(size, look)) else { return Default::default() };
         // The slack a title has, so a name exactly as wide as the width stays on one line.

@@ -311,3 +311,11 @@ fn in_one_row_a_wrapped_name_spans_its_columns() {
     let one_row = |mm: Option<f64>| LegendOptions { one_row: true, wrap: mm, hide_other: true, ..opts(true) };
     assert!(across_of(one_row(Some(WRAP))) < across_of(one_row(None)) - 40.0);
 }
+
+#[test]
+fn a_character_wider_than_the_width_has_a_line_of_its_own() {
+    // At six times the usual size, a capital W alone is past 5 mm.
+    let (lines, _) = rows_of(&one("WWW"), LegendOptions { size: 6.0, text_size: 54.0, ..wrapping(5.0) }).remove(0);
+    assert_eq!(lines, ["W", "W", "W"]);
+    assert!(f64::from(text::measure("W", LEGEND_NAME_PT * 6.0, false)) > 5.0 * PT_PER_MM);
+}
