@@ -108,6 +108,13 @@ pub struct Workflow {
     pub job: Option<Job>,
 }
 
+impl Workflow {
+    /// The project the Script pane's script is for.
+    pub(crate) fn script_project(&self) -> Option<u64> {
+        self.script_project
+    }
+}
+
 #[cfg(not(target_arch = "wasm32"))]
 struct SimilarRequest {
     id: u64,

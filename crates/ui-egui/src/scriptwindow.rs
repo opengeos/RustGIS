@@ -107,17 +107,21 @@ fn window(app: &mut RustGisApp, ctx: &egui::Context) {
             app.workflow.script_window.asked = Some(false);
         }
         let seen = std::mem::take(&mut app.workflow.script_window.seen);
-        // Disabled, the box drops the keys: they are given back once the main window is answered,
-        // as is a call for them that came meanwhile.
         if waits {
-            let had = ctx.memory(|m| m.has_focus(egui::Id::unique("script_text")));
-            app.workflow.script_window.refocus |= had | std::mem::take(&mut app.workflow.script_focus_requested);
-            ctx.input_mut(|i| i.events.retain(|e| !types(e)));
+            hold(app, &ctx);
         } else if std::mem::take(&mut app.workflow.script_window.refocus) {
             app.workflow.script_focus_requested = true;
         }
         crate::fieldmenu::play(app, &ctx);
         crate::chrome::window_shortcuts(app, &ctx);
+        // What a shortcut just did counts for the keys that came with it: another project, or
+        // something the main window now asks.
+        let opened = app.workflow.script_project();
+        crate::analysispane::start_over_in_another_project(app);
+        let waits = waits || opened != app.workflow.script_project() || crate::chrome::behind_a_dialog(app, &ctx);
+        if waits {
+            hold(app, &ctx);
+        }
         egui::CentralPanel::default().show(ui, |ui| {
             if waits {
                 // What greys the editor out, where the main window can't come forward to show it.
@@ -183,6 +187,15 @@ fn inside_the_app(app: &mut RustGisApp, ctx: &egui::Context, size: egui::Vec2, f
 
 /// The dialog up in the main window, and what else it may have up to be answered or used.
 type Asked = (Option<&'static str>, [bool; 6]);
+
+/// Holds what the window's keys type or run while the editor waits. Disabled, the box drops the
+/// keys: they are given back once the main window is answered, as is a call for them that came
+/// meanwhile.
+fn hold(app: &mut RustGisApp, ctx: &egui::Context) {
+    let had = ctx.memory(|m| m.has_focus(egui::Id::unique("script_text")));
+    app.workflow.script_window.refocus |= had | std::mem::take(&mut app.workflow.script_focus_requested);
+    ctx.input_mut(|i| i.events.retain(|e| !types(e)));
+}
 
 /// What the main window shows to be answered or used: it comes forward when this changes.
 fn asked_of_the_main_window(app: &RustGisApp) -> Asked {

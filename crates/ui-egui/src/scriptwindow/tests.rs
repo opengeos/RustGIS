@@ -476,3 +476,53 @@ fn leaving_the_window_closes_its_right_click_menu() {
     steps(&mut h);
     assert!(!shown().iter().any(|t| t == "Paste"), "{:?}", shown());
 }
+
+#[test]
+fn a_right_click_in_the_window_keeps_the_selection_while_another_windows_menu_is_open() {
+    let mut h = harness("map.zoomIn {}", true);
+    detach(&mut h);
+    h.state_mut().workflow.script_focus_requested = true;
+    steps(&mut h);
+    press(&mut h, Modifiers::COMMAND, Key::A);
+    crate::fieldmenu::open_elsewhere_for_tests(h.state_mut());
+    let at = Pos2::new(300.0, 120.0);
+    let button = |pressed| Event::PointerButton { pos: at, button: PointerButton::Secondary, pressed, modifiers: Modifiers::NONE };
+    for events in [vec![Event::PointerMoved(at)], vec![button(true)], vec![button(false)]] {
+        WINDOW.with_borrow_mut(|w| w.events = events);
+        step(&mut h);
+    }
+    steps(&mut h);
+    assert!(shown().iter().any(|t| t == "Copy"), "{:?}", shown());
+    assert_eq!(crate::fieldmenu::selected_for_tests(h.state()), Some(true));
+}
+
+/// Two shortcuts of one input batch: `first`, then Ctrl+Enter, with the box focused.
+fn then_run(h: &mut Harness<'static, RustGisApp>, first: Key) {
+    h.state_mut().workflow.script_focus_requested = true;
+    steps(h);
+    let key = |key, modifiers| Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers };
+    WINDOW.with_borrow_mut(|w| w.events = vec![key(first, Modifiers::COMMAND | Modifiers::SHIFT), key(Key::Enter, Modifiers::COMMAND)]);
+    steps(h);
+}
+
+#[test]
+fn a_run_asked_with_the_key_that_opens_the_command_search_waits() {
+    let mut h = harness("map.rename {\"name\": \"Ran\"}", true);
+    h.state_mut().ui.keymap.assign(crate::keymap::Chord::parse("Mod+Shift+U").unwrap(), "ui.commandSearch", Value::Null);
+    detach(&mut h);
+    then_run(&mut h, Key::U);
+    assert!(h.state().ui.command_search.is_some());
+    assert_ne!(h.state().session.map().name, "Ran");
+}
+
+#[test]
+fn a_run_asked_with_the_key_that_replaces_the_project_runs_nothing_of_the_old_one() {
+    let mut h = harness("map.rename {\"name\": \"Old\"}", true);
+    h.state_mut().ui.keymap.assign(crate::keymap::Chord::parse("Mod+Shift+U").unwrap(), "project.new", Value::Null);
+    detach(&mut h);
+    let opened = h.state().session.opened;
+    then_run(&mut h, Key::U);
+    assert_ne!(h.state().session.opened, opened);
+    assert_ne!(h.state().session.map().name, "Old");
+    assert_eq!(h.state().workflow.script, "");
+}
