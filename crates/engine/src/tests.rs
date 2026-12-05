@@ -8821,6 +8821,22 @@ fn a_texture_says_the_cells_it_takes_as_level_ground() {
             "'dem' has 3 cell(s) with no value: its texture takes them at the model's mean height, as level ground, so the texture beside them is of that ground, and they get none"
         ]
     );
+    // Its holes see-through too, as a warp that adds an alpha band leaves them: holes all the same,
+    // as the texture takes them at the mean height whatever the alpha band says.
+    let grey = (0..30).map(|i| if (10..13).contains(&i) { -9999.0 } else { 100.0 + (i % 6) as f32 * 12.0 }).collect();
+    let alpha = (0..30).map(|i| if (10..13).contains(&i) { 0.0 } else { 255.0 }).collect();
+    let r = Raster::new("dem", 6, 5, vec![grey, alpha], gt, Crs::from_epsg(32723).unwrap(), Some(-9999.0), ColorHint::GrayAlpha, "Float32")
+        .unwrap();
+    let mut s = Session::new(Project::default());
+    s.map_mut().add_raster("dem".to_string(), rustgis_map::raster::RasterLayer::from_path(r, "dem.tif"));
+    s.notices.clear();
+    for p in &on {
+        let mut p = p.clone();
+        p["layer"] = json!("dem");
+        s.run("raster.symbology", &p).unwrap();
+    }
+    let holes: Vec<_> = s.notices.iter().map(|n| n.text.clone()).filter(|t| t.contains("cell(s) with no value")).collect();
+    assert_eq!(holes, said, "the same three, see-through or not");
 }
 
 /// A texture outside 0 to 1 in a project file (written by hand) is set to the nearest the command

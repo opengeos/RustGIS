@@ -318,8 +318,9 @@ pub struct BandStats {
     pub histogram: Vec<u64>,
     /// The distinct values, when the band holds whole numbers and has at most 256 of them.
     pub categories: Option<Vec<f64>>,
-    /// The cells that hold no value (no data, or not a finite number), see-through ones left out:
-    /// what an elevation model's holes are (#3146). Worked out with the rest, not saved.
+    /// The cells that hold no value (no data, or not a finite number), see-through or not: what an
+    /// elevation model's holes are to its texture (#3146), which takes no notice of an alpha band.
+    /// A see-through cell that holds a value isn't one. Worked out with the rest, not saved.
     pub no_value: usize,
 }
 
@@ -343,8 +344,10 @@ impl BandStats {
     ) -> BandStats {
         match alpha {
             Some(alpha) => {
-                let hidden = |i: usize| alpha.get(i).is_none_or(|&a| see_through(a, valid(a), opaque));
-                BandStats::compute_with(data, |i, v| valid(v) && !hidden(i), hidden, None)
+                let see = |i: usize| alpha.get(i).is_none_or(|&a| see_through(a, valid(a), opaque));
+                // A see-through cell is left out of the rest; it is a hole only when it holds no value.
+                let hidden = |i: usize| see(i) && data.get(i).is_some_and(|v| valid(*v));
+                BandStats::compute_with(data, |i, v| valid(v) && !see(i), hidden, None)
             }
             None => BandStats::compute_with(data, |_, v| valid(v), |_| false, stored),
         }
@@ -2637,10 +2640,11 @@ pub(crate) mod tests {
             let got = BandStats::compute_on(&data, |_, v| valid(v), |_| false, None, threads);
             assert_eq!((got.count, got.no_value), (180_000, 120_000), "{threads}");
         }
-        // The first two of every five cells see-through: the holes among the rest only.
-        let alpha: Vec<f32> = (0..data.len()).map(|i| if i % 5 < 1 { 0.0 } else { 255.0 }).collect();
+        // A NaN and a 3 of every five cells see-through: the 3 is left out of the rest and isn't a
+        // hole; the NaN is a hole all the same, as the texture takes it at the mean.
+        let alpha: Vec<f32> = (0..data.len()).map(|i| if i % 5 == 0 || i % 5 == 2 { 0.0 } else { 255.0 }).collect();
         let got = BandStats::of_band(&data, valid, Some(&alpha), 255.0, None);
-        assert_eq!((got.count, got.no_value), (180_000, 60_000));
+        assert_eq!((got.count, got.no_value), (120_000, 120_000));
         assert_eq!(BandStats::of_band(&data, valid, None, 255.0, None).no_value, 120_000);
     }
 
