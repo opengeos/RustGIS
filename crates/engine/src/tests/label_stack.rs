@@ -1,4 +1,4 @@
-//! A point's label on two lines where it doesn't fit on one (#3779): `labels.placement`'s `stack`,
+//! A point's or a polygon's label on two lines where it doesn't fit on one (#3779): `labels.placement`'s `stack`,
 //! how it is saved, what requires `label-stack` and when it locks the labels again.
 
 use super::*;
@@ -38,14 +38,30 @@ fn a_point_layer_stacks_its_labels() {
 }
 
 #[test]
-fn only_point_labels_stack() {
+fn point_and_polygon_labels_stack() {
     let mut s = world();
-    for name in ["Rivers", "Countries"] {
-        let err = s.run("labels.placement", &json!({"layer": name, "stack": true})).unwrap_err();
-        assert!(err.to_string().contains("stack is for points"), "{name}: {err}");
-        assert!(!stacks(&s, name));
-        // Off is taken anywhere.
-        s.run("labels.placement", &json!({"layer": name, "stack": false})).unwrap();
+    let err = s.run("labels.placement", &json!({"layer": "Rivers", "stack": true})).unwrap_err();
+    assert!(err.to_string().contains("stack is for points and polygons"), "{err}");
+    assert!(!stacks(&s, "Rivers"));
+    // Off is taken anywhere.
+    s.run("labels.placement", &json!({"layer": "Rivers", "stack": false})).unwrap();
+    s.run("labels.placement", &json!({"layer": "Countries", "stack": true})).unwrap();
+    assert!(stacks(&s, "Countries"));
+    let saved = serde_json::to_value(&s.project).unwrap();
+    assert_eq!(saved["requires"], json!(["label-stack"]));
+    assert!(stacks(&Session::new(Project::from_json(&saved.to_string()).unwrap()), "Countries"));
+    s.run("edit.undo", &json!({})).unwrap();
+    assert!(!stacks(&s, "Countries"), "undoes");
+}
+
+#[test]
+fn stacking_a_polygon_layer_locks_the_labels_again() {
+    let mut s = world();
+    let id = s.map().layer_by_name("Countries").unwrap().id;
+    for on in [true, false] {
+        s.map_mut().label_lock = Some(vec![((id, 0, 0, 0), rustgis_map::LockedPlace { place: 0, callout: None })]);
+        s.run("labels.placement", &json!({"layer": "Countries", "stack": on})).unwrap();
+        assert!(s.map().label_lock.is_none(), "{on}: its places are numbered anew");
     }
 }
 

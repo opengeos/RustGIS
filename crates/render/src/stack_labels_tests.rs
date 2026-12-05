@@ -392,3 +392,5 @@ fn a_locked_place_on_one_line_never_comes_back_on_two() {
         assert!(shown.as_ref().is_none_or(|l| l.text == NAME), "{below}: {shown:?}");
     }
 }
+
+mod polygons;
