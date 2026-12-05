@@ -463,8 +463,8 @@ impl Session {
         if let Some(asked) = self.asked_model.take_if(|asked| Some(asked.id) == id) {
             if let Some(result) = msg.get("result").filter(|r| r.is_object() && msg.get("error").is_none()) {
                 if asked.uses_config {
-                    // The reply should list the options again; one that doesn't still accepted the
-                    // change, so the known list stays with the new choice.
+                    // ACP requires the reply to list the options again. One that doesn't confirms
+                    // nothing, so the last confirmed model and the list stay.
                     match Models::parse(result) {
                         Some(models) => {
                             if models.current != asked.model {
@@ -472,11 +472,7 @@ impl Session {
                             }
                             self.models = Some(models);
                         }
-                        None => {
-                            if let Some(models) = &mut self.models {
-                                models.current = asked.model;
-                            }
-                        }
+                        None => events.push(Event::ModelChangeFailed),
                     }
                 } else if let Some(models) = &mut self.models
                     && models.config_id.is_none()
@@ -1123,30 +1119,30 @@ mod mode_tests {
         );
         assert_eq!(s.models().unwrap().current, "a");
 
-        // A reply without the options still accepts the change, and the list stays.
+        // A reply without the options confirms nothing: the last confirmed model and the list stay.
         s.set_model("b").unwrap();
-        assert!(s.line(r#"{"id":5,"result":{}}"#).1.is_empty());
+        assert_eq!(s.line(r#"{"id":5,"result":{}}"#).1, [Event::ModelChangeFailed]);
         let models = s.models().unwrap();
-        assert_eq!((models.current.as_str(), models.choices.len()), ("b", 2));
+        assert_eq!((models.current.as_str(), models.choices.len()), ("a", 2));
 
-        // An update without a usable model option keeps the list too.
+        // An update without a usable model option keeps them too.
         s.line(
             &json!({"method":"session/update","params":{"sessionId":"s","update":{
                 "sessionUpdate":"config_option_update","configOptions":[]
             }}})
             .to_string(),
         );
-        assert_eq!(s.models().unwrap().current, "b");
+        assert_eq!(s.models().unwrap().current, "a");
 
         // A change that is never answered keeps the confirmed model and the menu.
-        s.set_model("a").unwrap();
+        s.set_model("b").unwrap();
         if let Some(asked) = &mut s.asked_model {
             asked.started = web_time::Instant::now() - web_time::Duration::from_secs(61);
         }
         assert_eq!(s.poll(), [Event::ModelChangeFailed]);
         assert!(!s.changing_model());
         let models = s.models().unwrap();
-        assert_eq!((models.current.as_str(), models.choices.len()), ("b", 2));
+        assert_eq!((models.current.as_str(), models.choices.len()), ("a", 2));
     }
 
     #[test]
