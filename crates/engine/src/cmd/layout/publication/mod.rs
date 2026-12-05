@@ -1285,7 +1285,8 @@ pub(in crate::cmd::layout) fn publication(s: &mut Session, p: &Value) -> CmdResu
                     // drawn, which the map says of the layer it draws ([`Layer::unplaced`]).
                     let (lonlat, _) = l.dataset.in_lonlat_leaving_out()?;
                     layer.dataset.held_in = rustgis_data::raster::Crs::LonLat;
-                    let mut features = rustgis_data::Features::default();
+                    // Sized once: the layer keeps these rows, so no spare capacity is left behind.
+                    let mut features = rustgis_data::Features::from(Vec::with_capacity(lonlat.features.len()));
                     for f in lonlat.features.rows() {
                         features.push_parts(f.id(), f.geometry().map(sketch), f.values().cloned().collect());
                     }
