@@ -6489,6 +6489,7 @@ mod tests {
             generalize: 0.0,
             sun_color: None,
             shadow_color: None,
+            adapt: 0.0,
         };
         let set = |map: &mut Map, shadow: f64, visible: bool| {
             let l = map.layer_mut(id).unwrap();

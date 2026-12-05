@@ -190,6 +190,7 @@ pub const CAPABILITIES: &[&str] = &[
     "label-obstacles",
     LINE_WIDTH_BY_CAPABILITY,
     "shaded-relief-light-color",
+    "shaded-relief-adapt",
     HEAT_MAP,
     "raster-relief-preset",
 ];

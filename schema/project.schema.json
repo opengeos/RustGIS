@@ -1365,6 +1365,7 @@
           "label-obstacles",
           "line-width-by-field",
           "shaded-relief-light-color",
+          "shaded-relief-adapt",
           "heat-map",
           "raster-relief-preset"
         ],
@@ -1543,6 +1544,7 @@
     "label-obstacles",
     "line-width-by-field",
     "shaded-relief-light-color",
+    "shaded-relief-adapt",
     "heat-map",
     "raster-relief-preset"
   ],
