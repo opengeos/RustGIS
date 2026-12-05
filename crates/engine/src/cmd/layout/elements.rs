@@ -365,6 +365,10 @@ pub(in crate::cmd::layout) fn add_element(s: &mut Session, p: &Value) -> CmdResu
     let mut chart_said: Vec<String> = Vec::new();
     // A profile reads its own keys (#2863 part 2), several of them other kinds' too.
     if kind == "profile" {
+        // A scale bar's division (#3741), even null, is no profile's: refused, not ignored.
+        if p.get("divisionValue").is_some() {
+            return Err(ONLY_SCALE_BAR_DETAILS.into());
+        }
         return add_profile(s, p);
     }
     if !matches!(kind, "legend" | "scaleBar" | "table" | "colorbar") && p.get("textSize").is_some_and(|v| !v.is_null()) {
@@ -465,7 +469,11 @@ pub(in crate::cmd::layout) fn add_element(s: &mut Session, p: &Value) -> CmdResu
     // "unitLabel": null too, as layout.update refuses it, since it means something on a scale bar.
     // A grid's "labelPosition" is its own (#3847): inside or outside its frame.
     let grids_own = |k: &str| kind == "grid" && k == "labelPosition";
-    if kind != "scaleBar" && (SCALE_BAR_KEYS.iter().any(|k| *k != "fit" && !grids_own(k) && gives(p, k)) || p.get("unitLabel").is_some()) {
+    if kind != "scaleBar"
+        && (SCALE_BAR_KEYS.iter().any(|k| *k != "fit" && !grids_own(k) && gives(p, k))
+            || p.get("unitLabel").is_some()
+            || p.get("divisionValue").is_some())
+    {
         return Err(ONLY_SCALE_BAR_DETAILS.into());
     }
     if kind == "northArrow" && gives(p, "color") {
@@ -923,6 +931,7 @@ pub(in crate::cmd::layout) fn add_element(s: &mut Session, p: &Value) -> CmdResu
     {
         say_text_fit(s, i, id, true);
     }
+    say_fit_unread(s, i, id, p);
     // An element placed past the page's edge, which an export cuts (#3389).
     say_off_page(s, i, id);
     say_text_statistics(s, i, id);
@@ -1294,6 +1303,7 @@ const ADD_SCALE_BAR_KEYS: &[&str] = &[
     "unitLabel",
     "unitLabelPosition",
     "fit",
+    "divisionValue",
     "decimals",
     "textSize",
     "color",
