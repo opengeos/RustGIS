@@ -390,3 +390,34 @@ fn a_saved_project_with_damaged_font_names_opens_saying_so() {
     assert_eq!(codes(&said), ["dropped.value"], "{said:?}");
     assert!(said[0].1.contains("4 layout element(s) with a font name") && said[0].1.contains("\"Fonts\""), "{said:?}");
 }
+
+#[test]
+fn an_element_removed_with_a_damaged_font_name_is_only_said_as_removed() {
+    let (_, mut layout) = with_layout();
+    let legend = element_of(&mut layout, "Legend");
+    legend["kind"]["Legend"]["frame"] = json!(9999);
+    legend["kind"]["Legend"]["font_name"] = json!(5);
+    assert_eq!(codes(&said_by_every_read(layout)), ["dropped.reference"]);
+
+    let (_, layout) = with_layout();
+    let mut layout = filled(layout, 501);
+    layout["elements"].as_array_mut().unwrap().last_mut().unwrap()["kind"]["Legend"]["font_name"] = json!(5);
+    assert_eq!(codes(&said_by_every_read(layout)), ["dropped.over-limit"]);
+}
+
+#[test]
+fn only_the_layout_with_a_damaged_font_name_is_named_and_only_once() {
+    let (mut s, sound) = with_layout();
+    let mut damaged = fonted(sound.clone(), &["Legend"], &json!(5));
+    damaged["name"] = json!("Damaged");
+    let project = project_with(&s, vec![damaged, sound]);
+    let mark = s.notice_mark();
+    s.run("project.openText", &json!({"text": project})).unwrap();
+    let said = losses(s.notices_since(mark));
+    assert_eq!(codes(&said), ["dropped.value"], "{said:?}");
+    assert!(said[0].1.contains("1 layout element(s) with a font name") && said[0].1.contains("(in \"Damaged\")"), "{said:?}");
+    // Importing maps runs the layouts' repair again.
+    let mark = s.notice_mark();
+    s.run("map.import", &json!({"text": project})).unwrap();
+    assert_eq!(losses(s.notices_since(mark)), []);
+}

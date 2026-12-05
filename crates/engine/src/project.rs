@@ -3031,7 +3031,7 @@ pub(crate) fn layout_notices(
     });
     say(
         LossCode::DroppedValue,
-        "{name}: {n} layout element(s) with a font name that couldn't be read left without one {when} (in {places})",
+        "{name}: {n} layout element(s) with a font name that couldn't be kept left without one {when} (in {places})",
         |r| r.fonts_unread,
     );
     notices
