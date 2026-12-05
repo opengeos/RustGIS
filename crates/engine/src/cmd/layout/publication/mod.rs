@@ -2060,12 +2060,13 @@ pub(in crate::cmd::layout) fn publication(s: &mut Session, p: &Value) -> CmdResu
         None => spot_of(Surround::Locator).inspect(|&r| placed.push(("locator", r))),
     };
     let surround_box = |fill: Rgba| if style.cards() { pub_card(fill, clear, 0.0, 2.0 * k) } else { pub_box(fill, clear, 0.0) };
+    let card_paper = if dark_paper.is_some() { paper } else { Rgba::rgb(0xFF, 0xFF, 0xFF) };
     if let Some(r) = locator_rect.filter(|_| !locator_maps.is_empty()) {
         if let (true, Some(c)) = (card, column) {
             l.add(
                 "Locator Card",
                 (c.x - card_pad, r.1 - card_pad, c.w + 2.0 * card_pad, r.3 + 2.0 * card_pad),
-                pub_card(Rgba::rgb(0xFF, 0xFF, 0xFF), Rgba::new(0x2B, 0x26, 0x20, 60), 0.4, card_r),
+                pub_card(card_paper, Rgba::new(0x2B, 0x26, 0x20, 60), 0.4, card_r),
             );
         }
         // Inset first from the left. A pair over the map's right half is mirrored, so the inset
@@ -2141,11 +2142,16 @@ pub(in crate::cmd::layout) fn publication(s: &mut Session, p: &Value) -> CmdResu
                 }
             }
         }
-        if dark_paper.is_some() {
-            // The arrow can land over light water or data, including imagery still loading.
-            l.add("North Arrow Box", r, surround_box(paper));
+        let id = l.add("North Arrow", r, arrow_kind);
+        if dark_paper.is_some()
+            && let Some(arrow) = l.element_mut(id)
+        {
+            // The arrow can land over light water or imagery. The backing moves with the arrow.
+            arrow.background = Some(rustgis_map::layout::Background {
+                radius: if style.cards() { 2.0 * k } else { 0.0 },
+                ..rustgis_map::layout::Background::filled(paper)
+            });
         }
-        l.add("North Arrow", r, arrow_kind);
     }
     // In a panel, the legend under the locator, as tall as it needs within what is left.
     let legend_rect = match column {
@@ -2186,8 +2192,7 @@ pub(in crate::cmd::layout) fn publication(s: &mut Session, p: &Value) -> CmdResu
             "Legend Box",
             r,
             if card {
-                let fill = if dark_paper.is_some() { paper } else { Rgba::rgb(0xFF, 0xFF, 0xFF) };
-                pub_card(fill, Rgba::new(0x2B, 0x26, 0x20, 60), 0.4, card_r)
+                pub_card(card_paper, Rgba::new(0x2B, 0x26, 0x20, 60), 0.4, card_r)
             } else {
                 surround_box(if legend_bare { clear } else { paper })
             },

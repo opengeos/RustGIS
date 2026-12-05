@@ -291,10 +291,9 @@ fn dark_publication_surrounds_use_the_paper_and_light_ink() {
     use rustgis_map::Rgba;
     let background = Rgba::rgb(0x14, 0x16, 0x1C);
     let light = Rgba::rgb(0xF2, 0xEE, 0xE6);
-    let (s, _) = sheet(json!({
-        "style": "edge", "paper": "#14161C", "northArrow": "always", "legendBox": "always",
-    }));
-    for name in ["Legend Box", "Scale Box", "North Arrow Box"] {
+    let (s, result) = sheet(json!({"style": "edge", "paper": "#14161C", "northArrow": "always"}));
+    assert_eq!(result["legendBox"], json!(true));
+    for name in ["Legend Box", "Scale Box"] {
         let ElementKind::Rectangle { fill, .. } = &find(&s, name).unwrap().kind else { panic!("{name} is not a box") };
         assert_eq!(*fill, Rgba::new(background.r(), background.g(), background.b(), 225), "{name}");
     }
@@ -302,9 +301,10 @@ fn dark_publication_surrounds_use_the_paper_and_light_ink() {
     assert!(
         matches!(&find(&s, "Scale Bar").unwrap().kind, ElementKind::ScaleBar { color, fill, .. } if *color == light && *fill == background)
     );
-    assert!(
-        matches!(&find(&s, "North Arrow").unwrap().kind, ElementKind::NorthArrow { fill, outline, .. } if *fill == light && *outline == light)
-    );
+    let arrow = find(&s, "North Arrow").unwrap();
+    assert!(matches!(&arrow.kind, ElementKind::NorthArrow { fill, outline, .. } if *fill == light && *outline == light));
+    assert_eq!(arrow.background.unwrap().fill, Rgba::new(background.r(), background.g(), background.b(), 225));
+    assert!(find(&s, "North Arrow Box").is_none());
 
     let (s, _) = sheet(json!({
         "style": "edge", "paper": "#14161C",
@@ -325,7 +325,7 @@ fn a_bare_publication_legend_on_light_water_keeps_dark_ink() {
     assert_eq!(result["legendBox"], json!(false));
     assert!(matches!(&find(&s, "Legend").unwrap().kind, ElementKind::Legend { color: None, .. }));
     let (s, _) = sheet(json!({"style":"edge", "paper":"#FCF9F4", "northArrow":"always"}));
-    assert!(find(&s, "North Arrow Box").is_none());
+    assert!(find(&s, "North Arrow").unwrap().background.is_none());
 }
 
 #[test]
