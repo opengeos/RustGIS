@@ -284,7 +284,8 @@ pub const ACV_MAX_BYTES: u64 = 64 * 1024;
 const ACV_MAX_CURVES: usize = 64;
 
 /// Reads a Photoshop curves file (`.acv`): its first four curves as the composite, red, green and
-/// blue; the rest, when they change tones, are counted as dropped.
+/// blue (a version 1 file whose header is a bitmap of channels sends each curve to the channel its
+/// bit names); the rest, when they change tones, are counted as dropped.
 pub fn read_acv(bytes: &[u8]) -> Result<AcvRead, String> {
     let not = || "not a Photoshop curves file (.acv)".to_string();
     let word = |at: usize| -> Result<u16, String> {
@@ -310,7 +311,8 @@ pub fn read_acv(bytes: &[u8]) -> Result<AcvRead, String> {
             // curve isn't re-read with its curves going to the wrong channels.
             let slots: Vec<usize> = (0..16).filter(|b| second & (1 << b) != 0).collect();
             match curves_from(bytes, slots) {
-                Ok((read, end)) if end == bytes.len() => Ok(read),
+                // The whole file, or its curves then Adobe's `Crv ` extension block after them.
+                Ok((read, end)) if end == bytes.len() || bytes.get(end..).is_some_and(|rest| rest.starts_with(b"Crv ")) => Ok(read),
                 _ => Err(e),
             }
         }
@@ -478,6 +480,10 @@ mod tests {
         let read = read_acv(&bitmap).unwrap();
         assert_eq!((read.curve.red.clone(), read.curve.blue.clone()), (vec![[0, 20], [255, 255]], vec![[0, 0], [255, 200]]));
         assert!(read.curve.all.is_empty() && read.curve.green.is_empty());
+        // Adobe's `Crv ` extension after the curves of a version 1 bitmap file is accepted.
+        let mut extended = bitmap.clone();
+        extended.extend_from_slice(b"Crv \0\0\0\x01");
+        assert_eq!(read_acv(&extended).map(|r| r.curve), read_acv(&bitmap).map(|r| r.curve));
         for junk in
             [&b""[..], &[0, 1], &[0, 2, 0, 1], &[0, 1, 0, 1, 0, 2, 0, 0], &[0, 1, 0, 1, 0, 2, 1, 0, 0, 0, 0, 0, 0, 0], &[0, 1, 255, 255]]
         {
