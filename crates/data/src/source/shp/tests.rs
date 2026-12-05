@@ -34,6 +34,14 @@ fn duplicate_companions_are_reported_as_a_read_loss() {
     let mut ds = Dataset::new("places", GeometryType::Point, vec![]);
     ds.push(Some(Geometry::Point(Coord::new(10.0, 20.0))), vec![]);
     write_shapefile(&ds, &path);
+    #[cfg(unix)]
+    {
+        let alias = path.with_extension("DBF");
+        std::fs::hard_link(path.with_extension("dbf"), &alias).unwrap();
+        let (_, report) = crate::io::read_path(&path).unwrap();
+        assert!(!report.messages.iter().any(|note| note.loss == Some(LossCode::DroppedShapefileCompanion)));
+        std::fs::remove_file(alias).unwrap();
+    }
     for duplicate in [false, true] {
         if duplicate {
             std::fs::copy(path.with_extension("dbf"), path.with_extension("DBF")).unwrap();

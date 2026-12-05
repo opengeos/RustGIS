@@ -4690,6 +4690,7 @@ pub fn gather_shapefiles(files: Vec<(String, Vec<u8>)>) -> (Vec<(String, Vec<u8>
         (name, bytes)
     };
     let mut zips: Vec<Option<Vec<(String, Vec<u8>)>>> = files.iter().map(|_| None).collect();
+    let mut shapefile_zips = std::collections::BTreeMap::new();
     for i in 0..files.len() {
         let Some(base) = files.get(i).and_then(Option::as_ref).filter(|(n, _)| ext_of(n) == "shp").map(|(n, _)| stem(n)) else {
             continue;
@@ -4705,6 +4706,18 @@ pub fn gather_shapefiles(files: Vec<(String, Vec<u8>)>) -> (Vec<(String, Vec<u8>
         }
         if let Some(slot) = zips.get_mut(i) {
             *slot = Some(parts);
+            shapefile_zips.entry(base).or_insert(i);
+        }
+    }
+    // Carry extra spellings to the ZIP reader after every .shp has had a chance at a companion.
+    for file in &mut files {
+        let Some((name, _)) = file.as_ref() else { continue };
+        if !SHAPEFILE_SIDECARS.contains(&ext_of(name).as_str()) {
+            continue;
+        }
+        let Some(&i) = shapefile_zips.get(&stem(name)) else { continue };
+        if let Some(parts) = zips.get_mut(i).and_then(Option::as_mut) {
+            parts.extend(file.take());
         }
     }
     // A standalone DBF's .cpg travels through the browser's Services inbox in the same zip.
@@ -4994,7 +5007,7 @@ fn read_zip_layers_budget(
     }
     let mut shps: Vec<String> = entries.iter().flatten().filter(|(n, _)| ext_of(n) == "shp").map(|(n, _)| n.clone()).collect();
     shps.sort();
-    let shp_stems: Vec<_> = shps.iter().map(|n| stem(n)).collect();
+    let shp_stems: std::collections::BTreeSet<_> = shps.iter().map(|n| stem(n)).collect();
     let take = |entries: &mut Vec<Option<(String, Vec<u8>)>>, base: &str, ext: &str| -> Option<(String, Vec<u8>)> {
         entries.iter_mut().find(|e| e.as_ref().is_some_and(|(n, _)| ext_of(n) == ext && stem(n) == base))?.take()
     };
@@ -5062,6 +5075,17 @@ fn read_zip_layers_budget(
             Err(e) => skipped.push(format!("{n} ({e})")),
         }
     }
+    // Collect competing spellings after all Shapefiles have used their parts. A DBF without a
+    // matching Shapefile still opens as a standalone table below.
+    let mut extra_companions = Vec::new();
+    for entry in &mut entries {
+        let Some((name, _)) = entry.as_ref() else { continue };
+        let ext = ext_of(name);
+        if SHAPEFILE_SIDECARS.contains(&ext.as_str()) && (ext != "prj" || crs.is_none()) && shp_stems.contains(&stem(name)) {
+            extra_companions.push(format!("{name} (an extra .{ext} sidecar of a Shapefile)"));
+            *entry = None;
+        }
+    }
     let mut others: Vec<(String, Vec<u8>)> = entries
         .iter_mut()
         .filter(|e| e.as_ref().is_some_and(|(n, _)| !matches!(ext_of(n).as_str(), "shp" | "shx" | "prj" | "cpg")))
@@ -5071,10 +5095,6 @@ fn read_zip_layers_budget(
     for (n, b) in others {
         if ext_of(&n) == "mid" {
             skipped.push(format!("{n} (no .mif beside it)"));
-            continue;
-        }
-        if ext_of(&n) == "dbf" && shp_stems.contains(&stem(&n)) {
-            skipped.push(format!("{n} (an extra .dbf sidecar of a Shapefile)"));
             continue;
         }
         // Prose readmes aren't tables; optional empty GTFS tables still have headers.
@@ -5204,6 +5224,9 @@ fn read_zip_layers_budget(
             list
         }
     };
+    if out.is_empty() {
+        skipped.append(&mut extra_companions);
+    }
     let mut skipped = cap(skipped);
     if geodatabase.get() {
         skipped.push("File Geodatabase contents (unzip the archive and add the .gdb folder on the desktop)".into());
@@ -5232,6 +5255,16 @@ fn read_zip_layers_budget(
         && let Some(overlays) = overlays
     {
         first.report.messages.push(format!("{file_name}: {overlays}"));
+    }
+    if let Some(first) = out.first_mut()
+        && !extra_companions.is_empty()
+    {
+        let count = extra_companions.len();
+        let file = if count == 1 { "file" } else { "files" };
+        first.report.messages.push(crate::loss::Note::loss(
+            crate::loss::LossCode::DroppedShapefileCompanion,
+            format!("{file_name}: {count} extra Shapefile companion {file} left unread: {}", cap(extra_companions).join("; ")),
+        ));
     }
     // One notice for every table that lacked a column named, with how many took the columns given.
     if let Some(first) = out.first_mut()
@@ -11427,6 +11460,32 @@ mod tests {
         assert!(layers[0].1.messages.iter().any(|m| m.contains(".gdb folder")));
     }
 
+    #[test]
+    fn gathered_shapefile_reports_the_companions_it_does_not_use() {
+        let mut ds = Dataset::new("places", GeometryType::Point, vec![]);
+        ds.push_next(Some(Geometry::Point(Coord::new(1.0, 2.0))), vec![]);
+        let (parts, _) = shapefile_parts(&ds).unwrap();
+        let files: Vec<_> = parts.into_iter().map(|(e, b)| (format!("places.{e}"), b)).collect();
+        for duplicate in [false, true] {
+            let mut files = files.clone();
+            if duplicate {
+                let index = files.iter().find(|(name, _)| name == "places.shx").unwrap().1.clone();
+                files.push(("places.SHX".into(), index));
+            }
+            let (gathered, problems) = gather_shapefiles(files);
+            assert!(problems.is_empty());
+            assert_eq!(gathered.len(), 1);
+            let (name, bytes) = &gathered[0];
+            let layers = read_zip(name, bytes).unwrap();
+            let notes: Vec<_> =
+                layers[0].1.messages.iter().filter(|n| n.loss == Some(crate::loss::LossCode::DroppedShapefileCompanion)).collect();
+            assert_eq!(notes.len(), usize::from(duplicate), "{notes:?}");
+            if let Some(note) = notes.first() {
+                assert!(note.contains("places.SHX"), "{note:?}");
+            }
+        }
+    }
+
     /// A DBF in another folder is a table, even with the Shapefile's base name. Both read;
     /// paired sidecars and resource forks never become extra tables.
     #[test]
@@ -11461,7 +11520,10 @@ mod tests {
         entries.push(("shapes/PLACES.dbf".into(), dbf.clone()));
         let twice = read_zip("county.zip", &crate::zip::write(&entries).unwrap()).unwrap();
         assert!(
-            twice[0].1.messages.iter().any(|m| m.contains("shapes/PLACES.dbf (an extra .dbf sidecar of a Shapefile)")),
+            twice[0].1.messages.iter().any(|m| {
+                m.loss == Some(crate::loss::LossCode::DroppedShapefileCompanion)
+                    && m.contains("shapes/PLACES.dbf (an extra .dbf sidecar of a Shapefile)")
+            }),
             "{:?}",
             twice[0].1.messages
         );

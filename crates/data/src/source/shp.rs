@@ -169,7 +169,7 @@ impl ShpSource {
         notes.extend(files.duplicates_read_note(|ext| match ext {
             "cpg" => override_name.is_none(),
             "prj" => crs.is_none(),
-            "shx" => false,
+            "shx" => false, // The in-place reader builds its index from the .shp.
             _ => true,
         }));
         let encoding = match override_name {
