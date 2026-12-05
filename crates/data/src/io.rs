@@ -4690,6 +4690,7 @@ pub fn gather_shapefiles(files: Vec<(String, Vec<u8>)>) -> (Vec<(String, Vec<u8>
         (name, bytes)
     };
     let mut zips: Vec<Option<Vec<(String, Vec<u8>)>>> = files.iter().map(|_| None).collect();
+    let archive_stem = |name: &str| name.rsplit_once('.').map_or(name, |(base, _)| base).to_ascii_lowercase();
     let mut shapefile_zips = std::collections::BTreeMap::new();
     for i in 0..files.len() {
         let Some(base) = files.get(i).and_then(Option::as_ref).filter(|(n, _)| ext_of(n) == "shp").map(|(n, _)| stem(n)) else {
@@ -4705,8 +4706,10 @@ pub fn gather_shapefiles(files: Vec<(String, Vec<u8>)>) -> (Vec<(String, Vec<u8>
             }
         }
         if let Some(slot) = zips.get_mut(i) {
+            if let Some((name, _)) = parts.first() {
+                shapefile_zips.entry(archive_stem(name)).or_insert(i);
+            }
             *slot = Some(parts);
-            shapefile_zips.entry(base).or_insert(i);
         }
     }
     // Carry extra spellings to the ZIP reader after every .shp has had a chance at a companion.
@@ -4715,7 +4718,7 @@ pub fn gather_shapefiles(files: Vec<(String, Vec<u8>)>) -> (Vec<(String, Vec<u8>
         if !SHAPEFILE_SIDECARS.contains(&ext_of(name).as_str()) {
             continue;
         }
-        let Some(&i) = shapefile_zips.get(&stem(name)) else { continue };
+        let Some(&i) = shapefile_zips.get(&archive_stem(name)) else { continue };
         if let Some(parts) = zips.get_mut(i).and_then(Option::as_mut) {
             parts.extend(file.take());
         }
@@ -5027,14 +5030,14 @@ fn read_zip_layers_budget(
         }
         let base = stem(&n);
         let name = Path::new(&n).file_stem().and_then(|s| s.to_str()).unwrap_or("layer").to_string();
-        let shp = take(&mut entries, &base, "shp").map(|(_, b)| b).unwrap_or_default();
-        let shx = take(&mut entries, &base, "shx").map(|(_, b)| b);
-        let prj = take(&mut entries, &base, "prj").map(|(_, b)| String::from_utf8_lossy(&b).into_owned());
-        let cpg = take(&mut entries, &base, "cpg").map(|(_, b)| b);
         let Some((_, dbf)) = take(&mut entries, &base, "dbf") else {
             skipped.push(format!("{n} (no .dbf beside it)"));
             continue;
         };
+        let shp = take(&mut entries, &base, "shp").map(|(_, b)| b).unwrap_or_default();
+        let shx = take(&mut entries, &base, "shx").map(|(_, b)| b);
+        let prj = take(&mut entries, &base, "prj").map(|(_, b)| String::from_utf8_lossy(&b).into_owned());
+        let cpg = take(&mut entries, &base, "cpg").map(|(_, b)| b);
         let mut advisory = crate::loss::Notes::new();
         if encoding.is_none() {
             crate::dbf::unused_cst(
@@ -11489,6 +11492,19 @@ mod tests {
                 assert!(note.contains("places.SHX"), "{note:?}");
             }
         }
+    }
+
+    #[test]
+    fn a_gathered_dbf_in_another_directory_stays_separate() {
+        let files = vec![
+            ("places.shp".to_string(), Vec::new()),
+            ("places.dbf".to_string(), Vec::new()),
+            ("tables/places.dbf".to_string(), vec![1]),
+        ];
+        let (gathered, problems) = gather_shapefiles(files);
+        assert!(problems.is_empty());
+        assert_eq!(gathered.len(), 2);
+        assert_eq!(gathered[1], ("tables/places.dbf".to_string(), vec![1]));
     }
 
     /// A DBF in another folder is a table, even with the Shapefile's base name. Both read;
