@@ -1938,7 +1938,8 @@ saved, so the project needs a RustGIS that draws coloured light. The other setti
 perspective) keep setting how bright the relief is. A saturated colour's factor for its own channel
 is well above 1 (blue's for `#0000FF` is about 14): where a channel would be lit past white, the
 colour is brought back toward the grey of its own luminance, not clipped alone, so it keeps its
-brightness. On a coloured ramp each channel is lit by its own factor, so a light colour far from
+brightness. Where the light is brightest, a strongly coloured sun washes out to white for the same
+reason: brightness is kept before hue. On a coloured ramp each channel is lit by its own factor, so a light colour far from
 the ramp's (a blue sun on a red ramp) does change its brightness. Each channel is the ramp's colour
 times *ambient × shadow + direct × sun + fill × shadow*. The
 **Coloured light** check box in the Symbology pane turns it on with a sun of `#FFFBF3` and a shadow

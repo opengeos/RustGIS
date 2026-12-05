@@ -8767,6 +8767,13 @@ fn shaded_relief_keeps_its_coloured_light() {
             && said[0].0.contains("shadow colour #95A7BB80, now opaque"),
         "{said:?}"
     );
+    // Given to another renderer, the light colours are passed over, and that is said.
+    let mark = s.notices.len();
+    s.run("raster.symbology", &json!({"type": "stretch", "sunColor": "#FFEDCC"})).unwrap();
+    assert!(s.notices[mark..].iter().any(|n| n.text.contains("sunColor only colour a Shaded Relief")), "{:?}", &s.notices[mark..]);
+    let mark = s.notices.len();
+    s.run("raster.symbology", &json!({"type": "stretch"})).unwrap();
+    assert!(s.notices[mark..].iter().all(|n| !n.text.contains("only colour a Shaded Relief")));
 }
 
 /// Shaded Relief's aerial perspective (#3141) is set, kept when left out, refused by name outside 0

@@ -1301,6 +1301,12 @@ pub(crate) fn add_named_bytes_read(
 fn symbology(s: &mut Session, p: &Value) -> CmdResult {
     let (id, r) = get(s, p)?;
     let kind = symbology_kind(p);
+    // The light colours (#3772) light only a Shaded Relief: given to another renderer, they are
+    // passed over, and that is said.
+    let unused: Vec<&str> = ["sunColor", "shadowColor"].into_iter().filter(|k| p.get(*k).is_some()).collect();
+    if !unused.is_empty() && !symbology_is_relief(p) {
+        s.notify(format!("{} only colour a Shaded Relief's light, so they were passed over", unused.join(" and ")), false);
+    }
     // A custom ramp deleted from the project is still found on the raster that uses it.
     let ramp = ps(p, "ramp")
         .map(|n| {

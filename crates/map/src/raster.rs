@@ -3051,7 +3051,9 @@ impl<'a> Colorizer<'a> {
 /// A colour lit past white on some channel (a saturated light's factor is well above 1: blue's for
 /// `#0000FF` is about 14) brought within 0 to 255 by pulling it toward the grey of its own Rec. 709
 /// luminance, as far as needed and no further, so it keeps its brightness where clipping each
-/// channel would lose it (#3772). A colour brighter than white is white, as white light clips it.
+/// channel would lose it (#3772). A colour brighter than white is white, as white light clips it:
+/// where the light is brightest, a strongly coloured sun washes out to white, since brightness is
+/// kept before hue (`#0000FF` in full sun on a white relief is white, at hillshade 200 a pale blue).
 fn within_white(v: [f64; 3]) -> [f64; 3] {
     let most = v[0].max(v[1]).max(v[2]);
     if most <= 255.0 {
