@@ -1093,7 +1093,8 @@ impl RasterLayer {
         let RasterRenderer::ShadedRelief { azimuth, adapt, .. } = self.style.renderer else {
             return CastShadows::None;
         };
-        let adapt = adapt.min(crate::adapt::ADAPT_MAX);
+        // Not a number is none, as everywhere else.
+        let adapt = if adapt.is_finite() { adapt.clamp(0.0, crate::adapt::ADAPT_MAX) } else { 0.0 };
         self.light_grid(Grid::Turns { azimuth, adapt }, adapt > 0.0 && azimuth.is_finite(), wait, owner, landed)
     }
 

@@ -8805,6 +8805,11 @@ fn an_adapted_light_out_of_range_in_a_file_is_set_within_it_and_said() {
             && notes[0].contains("dem2 in Map (-3°, now 0°)"),
         "{notes:?}"
     );
+    // A loss, with its code, so `--strict`, Python and MCP see it; the clean file has none.
+    let codes =
+        |s: &Session| s.notices.iter().filter(|n| n.text.contains("adapted to the landforms")).map(|n| n.loss()).collect::<Vec<_>>();
+    assert_eq!(codes(&s), [Some(rustgis_data::loss::LossCode::ChangedRepaired)]);
+    assert!(codes(&quiet).is_empty());
 }
 
 /// Shaded Relief's aerial perspective (#3141) is set, kept when left out, refused by name outside 0

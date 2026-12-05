@@ -283,7 +283,7 @@ fn pass_lines(
     let lines = grid.len() / len;
     let per = lines.div_ceil(threads.clamp(1, lines.max(1))).max(1);
     crate::shadow::each_part(grid.chunks_mut(per * len).collect(), |part: &mut [f32]| {
-        let (mut line, mut buf, mut tmp) = (Vec::new(), Vec::new(), Vec::new());
+        let (mut line, mut buf, mut tmp) = line_buffers(len, radii);
         for cells in part.chunks_mut(len) {
             check()?;
             line.clear();
@@ -295,6 +295,14 @@ fn pass_lines(
         }
         Ok(())
     })
+}
+
+/// A thread's buffers for [`pass_lines`]: a line of `len` cells, and the two padded ones
+/// [`box_passes`] works in, each held at the size it needs once, so none grows past
+/// what [`turns_bytes`] plans (a growing vector may double).
+fn line_buffers(len: usize, radii: [usize; 3]) -> (Vec<f64>, Vec<f64>, Vec<f64>) {
+    let padded = len + 2 * radii.iter().sum::<usize>();
+    (Vec::with_capacity(len), Vec::with_capacity(padded), Vec::with_capacity(padded))
 }
 
 /// `grid` of `lines` lines of `len` cells, turned: `len` lines of `lines` cells. Each thread writes
@@ -422,6 +430,17 @@ mod tests {
         let row =
             Raster::new("adapt-row", n as u32, 1, vec![vec![1.0; n]], gt, Crs::WebMercator, None, ColorHint::Gray, "Float32").unwrap();
         assert!(turns_bytes(&row, 1) > 13 * n + 8 * n + 24 * n, "{}", turns_bytes(&row, 1));
+        // A thread's buffers for that row's line are held once at their size, a smoothing leaves
+        // them there (no growth to double them), and they fit in the 24 bytes a padded cell planned.
+        let radii = box_radii(MAJOR_SIGMA);
+        let padded = n + 2 * radii.iter().sum::<usize>();
+        let (mut line, mut buf, mut tmp) = line_buffers(n, radii);
+        let held = (line.capacity(), buf.capacity(), tmp.capacity());
+        line.extend((0..n).map(|i| (i % 97) as f64));
+        box_passes(&mut line, radii, &mut buf, &mut tmp);
+        assert_eq!((line.capacity(), buf.capacity(), tmp.capacity()), held);
+        assert_eq!(held, (n, padded, padded));
+        assert!(8 * (held.0 + held.1 + held.2) <= 24 * padded);
     }
 
     fn r_value(r: &Raster, c: usize, row: usize) -> f32 {

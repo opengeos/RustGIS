@@ -10757,17 +10757,21 @@ pub struct ShadowsSaid {
     /// (`approximated\0{kind}`, as the map view keys them), whose text carries a count that
     /// changes from one frame to the next.
     pub keys: Vec<String>,
-    /// Some were drawn without them still being worked out (on the interface's thread, which
-    /// doesn't wait): drawn again once they land, they show them. Any of the light grids: cast
-    /// shadows, sky, texture or the light's turns.
-    pub to_come: bool,
-    /// Of those, cast shadows, sky visibility or texture.
+    /// Some were drawn without cast shadows, sky visibility or texture still to come.
     pub shadows_to_come: bool,
-    /// Of those, the light's turns toward the landforms (#3149): drawn with one light meanwhile.
+    /// Some were drawn without the light's turns toward the landforms (#3149) still to come:
+    /// drawn with one light meanwhile.
     pub turns_to_come: bool,
 }
 
 impl ShadowsSaid {
+    /// Some were drawn without a light grid still being worked out (on the interface's thread,
+    /// which doesn't wait): drawn again once they land, they show them. Any of the light grids:
+    /// cast shadows, sky, texture or the light's turns.
+    pub fn to_come(&self) -> bool {
+        self.shadows_to_come || self.turns_to_come
+    }
+
     /// What was drawn without grids still to come, naming which, or none when none was.
     pub fn to_come_text(&self) -> Option<String> {
         let what = match (self.shadows_to_come, self.turns_to_come) {
@@ -10805,7 +10809,7 @@ fn take_said() -> ShadowsSaid {
         }
     }
     let (shadows_to_come, turns_to_come) = (SHADOWS_TO_COME.with(|c| c.replace(false)), TURNS_TO_COME.with(|c| c.replace(false)));
-    ShadowsSaid { notices, keys, to_come: shadows_to_come || turns_to_come, shadows_to_come, turns_to_come }
+    ShadowsSaid { notices, keys, shadows_to_come, turns_to_come }
 }
 
 /// Starts the kind of what an export or page says of a layer drawn from less than it needs; what

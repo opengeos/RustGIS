@@ -3440,7 +3440,7 @@ fn a_page_says_why_a_frame_drew_no_cast_shadows() {
     for shadow in [0.0, 1.0] {
         let map = ramp_map(relief(shadow), rustgis_map::raster::Stretch::MinMax);
         let (_, said) = crate::shadows_said(|| colorbar_page(&map, Orientation::Horizontal, false, ""));
-        assert!(said.notices.is_empty() && !said.to_come, "shadow {shadow}: {said:?}");
+        assert!(said.notices.is_empty() && !said.to_come(), "shadow {shadow}: {said:?}");
     }
     // Read in place with only its overview held: no whole grid to trace.
     let mut map = ramp_map(relief(1.0), rustgis_map::raster::Stretch::MinMax);
@@ -3597,7 +3597,7 @@ fn page_settles_with_suns(suns: &[f64]) {
         let (drawn, said) = crate::shadows_said(|| render_pending(&l, &mut maps, 48.0, &PageInfo::default()));
         drawn.unwrap();
         assert!(said.notices.is_empty(), "{said:?}");
-        if !said.to_come {
+        if !said.to_come() {
             break;
         }
         assert!(start.elapsed() < std::time::Duration::from_secs(60), "the page never got its shadows");
@@ -3672,7 +3672,7 @@ fn a_reliefs_shadow_softness_changes_its_page_only_off_the_default() {
         };
         l.add("m", (5.0, 5.0, 90.0, 90.0), frame);
         let (drawn, said) = crate::shadows_said(|| render(&l, &mut [m], 48.0, &PageInfo::default()));
-        assert!(said.notices.is_empty() && !said.to_come, "{softness:?}: {said:?}");
+        assert!(said.notices.is_empty() && !said.to_come(), "{softness:?}: {said:?}");
         drawn.unwrap().data().to_vec()
     };
     let today = page(None);

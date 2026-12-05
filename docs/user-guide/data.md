@@ -1931,8 +1931,10 @@ the Swiss school do. A ridge or scarp running along the light is lit equally on 
 vanishes; with this setting the light turns toward its face, or its back, whichever is nearer the
 sun's azimuth, by at most that many degrees, so one flank comes out lit and the other shaded. The
 landforms are read from the heights generalised with a Gaussian of 8 cells, so gullies don't turn
-the light; the turn is full on generalised slopes of 10° or more and less on gentler ground (flat
-ground keeps the sun's azimuth), and it is smoothed over 4 cells, so the light changes gradually. On
+the light. Before smoothing, the turn is full on generalised slopes of 10° or more and less on
+gentler ground (flat ground keeps the sun's azimuth); it is then smoothed over 4 cells, so the light
+changes gradually, and near a slope flat ground can take a little of its turn while a steep cell
+beside gentler ground can turn a little less. On
 a ridge exactly along the light either turn serves, and the light may turn either way. The method
 follows Marston and Jenny (2015, *Improving the representation of major landforms in analytical
 relief shading*). The fill light turns with the sun; cast shadows keep the sun's own azimuth. Up to
@@ -1940,10 +1942,11 @@ about 30° is safe: a large turn brings the light round toward the south in plac
 tend to see relief inverted. 0, the default, lights everything from one azimuth. The turns are
 worked out once for the layer's band, mask, azimuth and setting, off the map's frame on the desktop
 (like cast shadows: drawn without them for the moment that takes, then with them, and an export
-waits); they hold about 6 times the band's memory while worked out (more for a raster a row or a column wide) and a byte a cell after, and a
-DEM past the memory planned for them is drawn with one light, which is said. In the browser they
-are worked out for rasters of at most 500,000 cells. A value outside 0 to 45 in a file written by hand is set to the nearest and
-said as it opens. In a script, `"adapt": 30` sets it, and `null` or 0 removes it.
+waits); they hold about 6 times the band's memory while worked out (more for a raster a row or a
+column wide) and a byte a cell after, and a DEM past the memory planned for them is drawn with one
+light, which is said. In the browser they are worked out for rasters of at most 500,000 cells. A
+value outside 0 to 45 in a file written by hand is set to the nearest and said as it opens
+(`changed.repaired`). In a script, `"adapt": 30` sets it, and `null` or 0 removes it.
 
 With **Resampling** set to bilinear, a Shaded Relief layer's light (its hillshade, cast shadows,
 sky visibility and fill light) and its rock tint are blended between the cells' centres, as its

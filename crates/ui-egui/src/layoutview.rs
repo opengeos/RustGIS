@@ -86,7 +86,7 @@ pub(crate) fn say_pictures_not_drawn(app: &mut RustGisApp, layout: &Layout) {
 /// the interface's thread, which doesn't wait for them), so it is drawn again as they land, even
 /// while it was drawn (see [`preview_current`]).
 pub(crate) fn preview_key(base: &str, said: &rustgis_engine::render::ShadowsSaid, drawn_at: u64) -> String {
-    if said.to_come { format!("{base}#shadows@{drawn_at}") } else { base.to_string() }
+    if said.to_come() { format!("{base}#shadows@{drawn_at}") } else { base.to_string() }
 }
 
 /// Whether a preview kept under `kept` (see [`preview_key`]) is still the one `base` asks for:
@@ -459,11 +459,11 @@ pub fn show(app: &mut RustGisApp, ui: &mut Ui) {
             }
             app.layout.key = Some(key);
             // Natively a frame's tiles were waited for, so drawing it again would wait again; only
-            // cast shadows still being worked out (`said.to_come`) come back as they land. Legend
+            // cast shadows still being worked out (`said.to_come()`) come back as they land. Legend
             // pictures are never waited for here, on any platform: `pending.legends` draws the page
             // again once they have all landed (below).
             let web = cfg!(target_arch = "wasm32");
-            let frames = (web && pending.frames) || said.to_come;
+            let frames = (web && pending.frames) || said.to_come();
             say_frame_shadows(app, &said);
             let losses = rustgis_engine::render::layout::text_losses(&layout, &app.session.project.maps, dpi, &info);
             let clipped = losses.iter().map(|l| (l.id, l.name.clone())).collect::<Vec<_>>();

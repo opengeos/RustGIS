@@ -1569,17 +1569,19 @@ pub(crate) fn say_relief_out_of_range(s: &mut Session, range: std::ops::Range<us
     }
     match set.as_slice() {
         [] => {}
-        [one] => s.notify(
-            format!("{one}: its Shaded Relief's light adapted to the landforms was outside 0 to {max}°, so it is set to the nearest it can be"),
-            false,
+        // The file's value is replaced: a loss, with its code, so `--strict`, Python and MCP see it.
+        [one] => s.notify_loss(
+            rustgis_data::loss::LossCode::ChangedRepaired,
+            format!("{one}: its Shaded Relief's light adapted to the landforms was outside 0 to {max}°, so it is set to the nearest it can be").into(),
         ),
-        _ => s.notify(
+        _ => s.notify_loss(
+            rustgis_data::loss::LossCode::ChangedRepaired,
             format!(
                 "{} Shaded Reliefs had their light adapted to the landforms outside 0 to {max}°, so each is set to the nearest it can be: {}",
                 set.len(),
                 set.join(", ")
-            ),
-            false,
+            )
+            .into(),
         ),
     }
 }
