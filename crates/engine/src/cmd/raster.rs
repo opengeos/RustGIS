@@ -118,7 +118,12 @@ fn curve(s: &mut Session, p: &Value) -> CmdResult {
     // One of points, a curves file and reset, checked before any file is read.
     let points = p.get("points");
     let reset = b(p, "reset") == Some(true);
-    let (data, path) = (ps(p, "data"), ps(p, "path"));
+    // A curves file's path or contents that aren't text are refused by name, never passed over.
+    let text = |k: &str| match p.get(k).filter(|v| !v.is_null()) {
+        None => Ok(None),
+        Some(v) => v.as_str().map(Some).ok_or_else(|| format!("{k} must be text: a curves file's path, or its contents as base64")),
+    };
+    let (data, path) = (text("data")?, text("path")?);
     if data.is_some() && path.is_some() {
         return Err("give the curves file as path or as data, not both".into());
     }

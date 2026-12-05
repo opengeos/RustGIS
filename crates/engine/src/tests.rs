@@ -8697,6 +8697,8 @@ fn raster_tone_curve_is_set_saved_and_read_back() {
         (json!({"points": points, "reset": true}), "one of"),
         (json!({"data": "%%%"}), "base64"),
         (json!({"data": "AAQABA==", "path": "c.acv"}), "not both"),
+        (json!({"path": 5, "points": points}), "path must be text"),
+        (json!({"data": 5, "path": "c.acv"}), "data must be text"),
         (json!({"data": "AAIAAQ=="}), "Photoshop curves file"),
     ] {
         let e = s.run("raster.curve", &refused).unwrap_err();
