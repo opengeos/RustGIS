@@ -1552,8 +1552,10 @@ pub(crate) fn say_relief_out_of_range(s: &mut Session, range: std::ops::Range<us
         ),
     }
     // Its light adapted to the landforms (#3149): past 45°, 45°; below 0 or not a number, none.
+    // Said as translatable phrases, each layer's details as data.
+    use crate::notice_text::NoticeText;
     let max = rustgis_map::adapt::ADAPT_MAX;
-    let mut set = Vec::new();
+    let mut set: Vec<NoticeText> = Vec::new();
     for m in s.project.maps.get_mut(range).unwrap_or_default() {
         let map = m.name.clone();
         for l in m.layers.iter_mut().filter(|l| which(l)) {
@@ -1562,29 +1564,32 @@ pub(crate) fn say_relief_out_of_range(s: &mut Session, range: std::ops::Range<us
                 && !(0.0..=max).contains(adapt)
             {
                 let to = if *adapt > max { max } else { 0.0 };
-                let was = if adapt.is_finite() { format!("{adapt}°") } else { "not a number".to_string() };
-                set.push(format!("{name} in {map} ({was}, now {to}°)"));
+                let was = if adapt.is_finite() {
+                    NoticeText::format("{degrees}°", [("degrees", adapt.to_string().into())])
+                } else {
+                    NoticeText::term("not a number")
+                };
+                set.push(NoticeText::format(
+                    "{layer} in {map} ({was}, now {to}°)",
+                    [("layer", name.into()), ("map", map.clone().into()), ("was", was), ("to", to.to_string().into())],
+                ));
                 *adapt = to;
             }
         }
     }
-    match set.as_slice() {
-        [] => {}
-        // The file's value is replaced: a loss, with its code, so `--strict`, Python and MCP see it.
-        [one] => s.notify_loss(
-            rustgis_data::loss::LossCode::ChangedRepaired,
-            format!("{one}: its Shaded Relief's light adapted to the landforms was outside 0 to {max}°, so it is set to the nearest it can be").into(),
+    // The file's value is replaced: a loss, with its code, so `--strict`, Python and MCP see it.
+    let text = match set.len() {
+        0 => return,
+        1 => NoticeText::format(
+            "{layer}: its Shaded Relief's light adapted to the landforms was outside 0 to {max}°, so it is set to the nearest it can be",
+            [("layer", NoticeText::list(set)), ("max", max.to_string().into())],
         ),
-        _ => s.notify_loss(
-            rustgis_data::loss::LossCode::ChangedRepaired,
-            format!(
-                "{} Shaded Reliefs had their light adapted to the landforms outside 0 to {max}°, so each is set to the nearest it can be: {}",
-                set.len(),
-                set.join(", ")
-            )
-            .into(),
+        n => NoticeText::format(
+            "{count} Shaded Reliefs had their light adapted to the landforms outside 0 to {max}°, so each is set to the nearest it can be: {layers}",
+            [("count", n.to_string().into()), ("max", max.to_string().into()), ("layers", NoticeText::list(set))],
         ),
-    }
+    };
+    s.notify_loss(rustgis_data::loss::LossCode::ChangedRepaired, text);
 }
 
 /// A Shaded Relief's `"adapt"` (#3149, see `raster.symbology`), `v` being the number of degrees

@@ -2981,6 +2981,9 @@ mod tests {
             "shaded-relief-texture" if wanted => {
                 Project::from_json(include_str!("../../../schema/fixtures/shaded_relief_texture.rgis")).unwrap()
             }
+            "shaded-relief-adapt" if wanted => {
+                Project::from_json(include_str!("../../../schema/fixtures/shaded_relief_adapt.rgis")).unwrap()
+            }
             _ => Project::default(),
         };
         let mut s = crate::Session::new(base);
@@ -3046,6 +3049,7 @@ mod tests {
             "label-obstacles",
             "shaded-relief-generalize",
             "shaded-relief-texture",
+            "shaded-relief-adapt",
             "layout-legend-patch-size",
             "layout-legend-font",
             "layout-legend-level-style",
