@@ -671,6 +671,20 @@ fn what_doesnt_turn_comes_in_upright() {
     assert!(notes.contains(&"pictures whose image is turned inside their box, drawn upright"), "{notes:?}");
 }
 
+/// A bar of several divisions before zero, which QGIS draws as one division split into them and
+/// RustGIS as that many whole divisions, is said; one of none or one division before zero is not.
+#[test]
+fn several_divisions_before_zero_are_said() {
+    for (left, split) in [("0", false), ("1", false), ("2", true)] {
+        let attrs = format!(
+            r#"style="Single Box" segmentSizeMode="0" numUnitsPerSegment="100" unitType="meters" numSegments="2" numSegmentsLeft="{left}""#
+        );
+        let mut report = Report::default();
+        read(&layout(PAGE, &(map("{m}", 10.0, 0, "") + &bar("{m}", &attrs, BAR_COLOURS))), &mut report);
+        assert_eq!(said(&report, "divisions before zero, drawn each a whole division"), split, "{left}");
+    }
+}
+
 /// A scale bar of QGIS's fixed division length (`segmentSizeMode` 0, or none, its default) keeps
 /// it (#3741), in its units or in metres where RustGIS chooses the units, and says nothing of its
 /// division values; a fitted one, or one in degrees, is said as before.

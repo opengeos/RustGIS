@@ -309,6 +309,9 @@ pub(super) struct Tally {
     bar_divisions: usize,
     bar_subdivisions: usize,
     bar_values: usize,
+    /// Scale bars of several divisions before zero, which QGIS draws as one division split into
+    /// that many and RustGIS as that many whole divisions.
+    bar_left_split: usize,
     bar_layout: usize,
     bar_text_sizes: usize,
 }
@@ -1663,6 +1666,10 @@ impl Tally {
                 ),
             ),
             (self.bar_values, "scale bars' division values, chosen anew to fit their box"),
+            (
+                self.bar_left_split,
+                "scale bars' divisions before zero, drawn each a whole division where QGIS splits one division into them",
+            ),
             (
                 self.bar_layout,
                 "scale bars' heights, line widths, spacing, alignment in their box or labels over their divisions' middles, as RustGIS draws them",

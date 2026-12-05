@@ -72,6 +72,7 @@ counts!(
     bar_divisions,
     bar_subdivisions,
     bar_values,
+    bar_left_split,
     bar_layout,
     bar_text_sizes,
     bar_text_styles,
@@ -420,6 +421,9 @@ pub(super) fn scale_bar_item(
     let (divisions, more) = count("numSegments", MAX_SCALE_DIVISIONS, 1);
     let (before, more_before) = count("numSegmentsLeft", MAX_SCALE_BEFORE_ZERO, 0);
     counts.bar_divisions += usize::from(more || more_before);
+    // QGIS splits one division into those before zero; RustGIS draws each whole, so the bar
+    // reaches further left than QGIS's, said.
+    counts.bar_left_split += usize::from(before > 1);
     // Subdivisions of its divisions: QGIS draws them on its line styles only (a box bar's are
     // drawn as none, as QGIS 4.4 does); left out, said.
     counts.bar_subdivisions += usize::from(line && num(item, "numSubdivisions").is_some_and(|n| n > 1.0));

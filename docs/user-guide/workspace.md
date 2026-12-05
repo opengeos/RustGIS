@@ -450,8 +450,9 @@ their fill, outline and rounded corners; and lines and polygons as straight line
 edges, with arrowheads. Scale bars, north arrows and map overviews show the frame of the map item
 they follow, on their page: a scale bar in RustGIS's nearest style (a single box, ticks or a
 stepped line), with its label placement and, within what RustGIS takes, its units (metres,
-kilometres, feet or miles; others RustGIS's choice, with its own abbreviation), divisions, text
-size and unit label, each change noted; its fixed division length kept in a length unit RustGIS
+kilometres, feet or miles; others RustGIS's choice, with its own abbreviation), divisions (several
+before zero, which QGIS splits one division into, drawn each whole), text size and unit label, each
+change noted; its fixed division length kept in a length unit RustGIS
 reads (in metres where RustGIS chooses the units; a bar this makes longer than its box drawn past
 its right edge, noted), and other division values (a bar QGIS fits to
 its width, one in degrees, map units, inches or another unit RustGIS doesn't convert, or a length
