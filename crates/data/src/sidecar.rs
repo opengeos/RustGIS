@@ -287,12 +287,22 @@ impl Sidecars {
         ))
     }
 
+    /// Reports the additional companions that were left out when reading.
+    pub(crate) fn duplicates_read_note(&self, used: impl Fn(&str) -> bool) -> Option<crate::loss::Note> {
+        self.duplicates_note_for(used).map(|text| crate::loss::Note::loss(crate::loss::LossCode::DroppedShapefileCompanion, text))
+    }
+
     /// A note naming each part there under more than one spelling (`roads.dbf` and
     /// `roads.DBF`): which one is read and written, and that the others are left as they are.
     pub(crate) fn duplicates_note(&self) -> Option<String> {
+        self.duplicates_note_for(|_| true)
+    }
+
+    fn duplicates_note_for(&self, used: impl Fn(&str) -> bool) -> Option<String> {
         let name = |p: &Path| p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
         let twice: Vec<String> = SHAPEFILE_COMPANIONS
-            .iter()
+            .into_iter()
+            .filter(|ext| used(ext))
             .filter_map(|ext| {
                 let others = self.others(ext);
                 let taken = self.existing(ext).filter(|_| !others.is_empty())?;

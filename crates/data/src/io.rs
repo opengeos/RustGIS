@@ -4657,7 +4657,11 @@ pub fn read_shapefile_with_encoding(path: &Path, name: &str, crs: Option<Crs>, e
     let (ds, mut report) = read_shapefile_parts_with_encoding(parts, name, crs, encoding)?;
     report.messages.extend(notes.prefixed(name));
     report.messages.extend(files.other_shp_note());
-    report.messages.extend(files.duplicates_note());
+    report.messages.extend(files.duplicates_read_note(|ext| match ext {
+        "cpg" => encoding.is_none(),
+        "prj" => crs.is_none(),
+        _ => true,
+    }));
     Ok((ds, report))
 }
 
