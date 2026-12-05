@@ -385,9 +385,9 @@ Layouts open as tabs next to the maps; while one is open, its groups lead the Pu
   their room from the frame's edge and a measured grid's MGRS square names follow in proportion,
   labels that would then touch, or that reach further in than the frame is across, are left out,
   and `null` gives the default back). A map label that would fall under a grid label, or under a
-  halo of the grid's own round it, is left out
-  too, except text graphics and a label whose icon needs its text (section names aren't covered, nor
-  MGRS square names with their usual border). From a command:
+  halo of the grid's own round it, is left out too, except text graphics and a label whose icon
+  needs its text (section names aren't covered, nor MGRS square names with their usual border).
+  From a command:
   `layout.addElement={"kind":"grid","step":0.5,"style":"ticks","format":"dms","edges":["top","bottom","left","right"],"labelOrientation":"vertical"}`
   (given again, it changes only the options it names), or `layout.update` with
   `"grid": {…}` (`false` removes the grid). On a map on the globe the lines are drawn on the

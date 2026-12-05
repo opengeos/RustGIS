@@ -107,8 +107,10 @@ fn a_grids_halo_with_no_width_or_a_clear_colour_draws_as_none() {
 
 #[test]
 fn a_grid_without_labels_keeps_its_halo() {
-    let (s, id) = gridded(json!({"labels": false, "halo": false}));
+    let (mut s, id) = gridded(json!({"labels": false, "halo": false}));
     assert_eq!(grid(&s, id)["halo"]["on"], json!(false));
+    update(&mut s, id, json!({"labels": true})).unwrap();
+    assert_eq!(grid(&s, id)["halo"]["on"], json!(false), "labels back on, the halo as it was");
 }
 
 #[test]
@@ -213,4 +215,40 @@ fn a_vertical_labels_halo_is_a_vector_in_svg() {
     update(&mut s, id, json!({"halo": true, "haloColor": "#ff00ff", "haloWidth": 3})).unwrap();
     let out = svg(&mut s);
     assert!(stroked(&out, "#ff00ff") && !out.contains("<image"), "the halo is drawn as strokes, nothing rasterized");
+}
+
+/// In PDF too a grid's own halo is drawn as vectors: the page holds no picture with it, and isn't
+/// the one without it.
+#[test]
+fn a_grids_halo_is_a_vector_in_pdf() {
+    let (mut s, id) = gridded(json!({"halo": false}));
+    let dir = std::env::temp_dir().join(format!("rustgis-3747-pdf-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let pdf = |s: &mut Session, name: &str| {
+        let path = dir.join(name);
+        s.run("layout.export", &json!({"path": path, "dpi": 72})).unwrap();
+        std::fs::read(path).unwrap()
+    };
+    let bare = pdf(&mut s, "bare.pdf");
+    update(&mut s, id, json!({"halo": true, "haloColor": "#ff00ff", "haloWidth": 3})).unwrap();
+    let haloed = pdf(&mut s, "haloed.pdf");
+    std::fs::remove_dir_all(&dir).unwrap();
+    let pictures = |bytes: &[u8]| bytes.windows(15).filter(|w| *w == b"/Subtype /Image").count();
+    assert_eq!((pictures(&bare), pictures(&haloed)), (0, 0));
+    // Its colour is set to stroke in the page's drawing, and only with it.
+    assert!(!pdf_streams(&bare).contains("1 0 1 RG") && pdf_streams(&haloed).contains("1 0 1 RG"));
+}
+
+/// The text of every stream of `pdf`, inflated where it is deflated.
+fn pdf_streams(pdf: &[u8]) -> String {
+    let find = |from: usize, needle: &[u8]| pdf[from..].windows(needle.len()).position(|w| w == needle).map(|p| p + from);
+    let (mut out, mut at) = (String::new(), 0);
+    while let Some(start) = find(at, b"\nstream\n") {
+        let Some(end) = find(start + 8, b"\nendstream") else { break };
+        let data = &pdf[start + 8..end];
+        let data = miniz_oxide::inflate::decompress_to_vec_zlib(data).unwrap_or_else(|_| data.to_vec());
+        out.push_str(&String::from_utf8_lossy(&data));
+        at = end;
+    }
+    out
 }

@@ -123,6 +123,15 @@ fn a_grids_mgrs_names_take_its_halo() {
     assert_eq!(count(&plain, is_white), 0);
     let (haloed, _) = drawn_at(&g(halo(true, Some(MAGENTA), 3.0)), at, 250_000.0);
     assert!(count(&haloed, is_magenta) > 100);
+    // Round the name: every pixel of the halo within its reach (about 8 pixels) of the letters.
+    let spread = |pm: &Pixmap, of: &dyn Fn(&tiny_skia::PremultipliedColorU8) -> bool| {
+        let (xs, ys): (Vec<u32>, Vec<u32>) =
+            pm.pixels().iter().enumerate().filter(|(_, p)| of(p)).map(|(i, _)| (i as u32 % pm.width(), i as u32 / pm.width())).unzip();
+        [*xs.iter().min().unwrap(), *ys.iter().min().unwrap(), *xs.iter().max().unwrap(), *ys.iter().max().unwrap()]
+    };
+    let (ink, around) = (spread(&plain, &is_ink), spread(&haloed, &is_magenta));
+    let past = [ink[0] - around[0], ink[1] - around[1], around[2] - ink[2], around[3] - ink[3]];
+    assert!(past.iter().all(|d| (4..=14).contains(d)), "{past:?}");
 }
 
 #[test]
