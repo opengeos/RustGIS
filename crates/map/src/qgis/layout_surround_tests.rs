@@ -700,6 +700,7 @@ fn a_fixed_division_length_is_kept() {
     let fitted = [
         r#"style="Single Box" segmentSizeMode="1" numUnitsPerSegment="500" unitType="meters""#,
         r#"style="Single Box" segmentSizeMode="0" numUnitsPerSegment="0.5" unitType="degrees""#,
+        r#"style="Single Box" segmentSizeMode="0" numUnitsPerSegment="12" unitType="inches""#,
         r#"style="Single Box" segmentSizeMode="0" numUnitsPerSegment="0" unitType="meters""#,
         r#"style="Single Box" segmentSizeMode="0" numUnitsPerSegment="5e9" unitType="meters""#,
         r#"style="Single Box" segmentSizeMode="0" unitType="meters""#,

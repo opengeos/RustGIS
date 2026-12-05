@@ -496,8 +496,9 @@ pub(super) fn scale_bar_item(
 
 /// A QGIS scale bar's fixed division length (`segmentSizeMode` 0 or none, a positive
 /// `numUnitsPerSegment` in its `unitType`) as RustGIS keeps it: in `units`, or in metres where
-/// RustGIS chooses the units (`Auto`) and the unit is a length. `None` for a fitted bar, a length
-/// in degrees or map units, or one outside the lengths a bar takes.
+/// RustGIS chooses the units (`Auto`) and the unit is a length it converts. `None` for a fitted
+/// bar, a length in degrees, map units or any other unit not converted below (such as inches), or
+/// one outside the lengths a bar takes.
 fn fixed_division(item: Node, units: ScaleUnits, unit_type: &str) -> Option<f64> {
     if num(item, "segmentSizeMode").is_some_and(|m| m != 0.0) {
         return None;
