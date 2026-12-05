@@ -707,8 +707,13 @@ impl Style {
             h.radius = drawn;
         }
         if let Some(w) = h.weight.take() {
-            match rustgis_data::query::parse_fields(&w, &layer.dataset) {
-                Ok(_) => h.weight = Some(qgis_weight(&w, &layer.dataset)),
+            // A field's name on its own QGIS looks up before reading an expression.
+            let read = match layer.dataset.field_index(w.trim()) {
+                Some(_) => Ok(()),
+                None => rustgis_data::query::parse_fields(&w, &layer.dataset).map(|_| ()),
+            };
+            match read {
+                Ok(()) => h.weight = Some(qgis_weight(&w, &layer.dataset)),
                 Err(e) => report.skipped(
                     name,
                     format!(
@@ -1744,18 +1749,26 @@ fn parse<'a>(text: &'a str, what: &str) -> Result<Document<'a>, String> {
 
 /// A QGIS heat map weight as RustGIS's heat map reads it, counting each point as QGIS does (which
 /// takes a weight's number as `toDouble` reads it, and 1 where that fails). A field named on its
-/// own QGIS reads straight from the row: empty counts 0 (as in RustGIS, kept as it is for a field
-/// of numbers), text that isn't a number 1. Any other expression counts 1 where it gives no
-/// number, empty included.
+/// own (bare, not quoted) QGIS reads straight from the row: empty counts 0, as in RustGIS, of
+/// whatever type; text that isn't a number counts 1; a field of numbers is kept as it is (bare
+/// where its name reads as one, quoted otherwise). Any other expression, a quoted field among
+/// them, counts 1 where it gives no number, empty included.
 fn qgis_weight(w: &str, ds: &rustgis_data::Dataset) -> String {
     use rustgis_data::FieldType;
-    match ds.field_index(w.trim()).and_then(|i| ds.fields.get(i)) {
-        Some(f) if matches!(f.ty, FieldType::Integer | FieldType::Double | FieldType::Boolean) => f.name.clone(),
-        Some(f) if !f.name.contains('"') => {
-            let n = &f.name;
-            format!("if(\"{n}\" IS NULL, NULL, coalesce(to_real(\"{n}\"), 1))")
-        }
-        _ => format!("coalesce(to_real({w}), 1)"),
+    let Some(f) = ds.field_index(w.trim()).and_then(|i| ds.fields.get(i)).filter(|f| !f.name.contains('"')) else {
+        return format!("coalesce(to_real({w}), 1)");
+    };
+    let n = &f.name;
+    if !matches!(f.ty, FieldType::Integer | FieldType::Double | FieldType::Boolean) {
+        return format!("if(\"{n}\" IS NULL, NULL, coalesce(to_real(\"{n}\"), 1))");
+    }
+    // Bare as the ribbon's Weight list names it, where it reads as that field.
+    let plain =
+        n.chars().next().is_some_and(|c| c.is_ascii_alphabetic() || c == '_') && n.chars().all(|c| c.is_ascii_alphanumeric() || c == '_');
+    if plain && matches!(rustgis_data::query::parse_fields(n, ds), Ok(rustgis_data::query::Expr::Field(_))) {
+        n.clone()
+    } else {
+        format!("\"{n}\"")
     }
 }
 

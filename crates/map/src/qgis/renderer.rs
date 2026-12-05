@@ -274,7 +274,7 @@ fn heatmap(r: Node, layer: &str, style: &mut Style, report: &mut Report) {
         .attribute("radius_map_unit_scale")
         .is_some_and(|v| v.trim_start_matches("3x:").split(',').any(|n| n.trim().parse::<f64>().is_ok_and(|n| n != 0.0)));
     if heat.metres && limited {
-        note(NoteKind::Approximated, "its heat map radius's limits in map units, left out".into());
+        note(NoteKind::Approximated, "its heat map radius's size limits, left out".into());
     }
     heat.weight = r.attribute("weight_expression").map(str::trim).filter(|w| !w.is_empty()).and_then(|w| {
         if expr::reads_measure(w) {

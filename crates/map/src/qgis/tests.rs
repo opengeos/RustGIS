@@ -4274,6 +4274,19 @@ fn a_heat_map_renderer_is_a_heat_map() {
         (0..3).map(|r| rustgis_data::query::value(&e, &ds, r, &rustgis_data::query::Env::default()).as_f64()).collect::<Vec<_>>()
     };
     assert_eq!(fields(&weighed("kind")), [Some(1.0), Some(0.5), None]);
+    // A field of numbers whose name doesn't read bare is quoted, so it reads as that field.
+    for name in ["Pop total", "2020", "dist-km", "end"] {
+        let mut l = points_in(Crs::Epsg(2056));
+        l.dataset.fields.push(rustgis_data::Field::new(name, rustgis_data::FieldType::Double));
+        let mut s = s.clone();
+        s.heat.as_mut().unwrap().weight = Some(name.into());
+        s.apply(&mut l);
+        let mut report = Report::default();
+        s.check_heat(&mut l, "points", &mut report);
+        let w = heat(&l).weight.unwrap();
+        assert!(name == "end" || w == format!("\"{name}\""), "{w}");
+        assert!(matches!(rustgis_data::query::parse_fields(&w, &l.dataset), Ok(rustgis_data::query::Expr::Field(2))), "{name}");
+    }
     assert_eq!(fields(&weighed("\"value\" * 2")), [Some(1.0), Some(1.0), Some(1.0)]);
     // Another renderer takes the heat map's place, as in QGIS: points drawn with its symbols, not
     // binned. A layer binned without a heat map stays binned.
