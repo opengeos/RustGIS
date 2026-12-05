@@ -182,6 +182,8 @@ fn style_capabilities(styles: &[super::StyleItem]) -> Vec<&'static str> {
         (labels().any(|c| c.weight != rustgis_map::symbology::DEFAULT_LABEL_WEIGHT), "label-weight"),
         (labels().any(|c| c.clearance != rustgis_map::symbology::DEFAULT_LABEL_CLEARANCE), "label-clearance"),
         (labels().any(|c| c.remove_duplicates.is_some()), "label-duplicates"),
+        // And stacking (#3779).
+        (labels().any(|c| c.stack), "label-stack"),
     ]
     .into_iter()
     .filter_map(|(used, name)| used.then_some(name))
@@ -475,6 +477,7 @@ const COMMAND_CAPABILITIES: &[(&str, CommandCheck)] = &[
     ("layout-north-arrow-halo", command_uses_north_arrow_halo),
     ("layout-text-halo", command_uses_text_halo),
     ("layout-legend-halo", command_uses_legend_halo),
+    ("layout-element-rotation", command_uses_element_rotation),
     ("blank-paper", command_uses_blank_paper),
     ("blank-paper-white", command_uses_white_blank_paper),
     ("layout-frame-border", command_uses_frame_border),
@@ -503,6 +506,7 @@ const COMMAND_CAPABILITIES: &[(&str, CommandCheck)] = &[
     ("label-obstacles", command_sets_obstacles),
     ("label-clearance", command_clears_labels),
     ("label-duplicates", command_removes_duplicate_labels),
+    ("label-stack", command_stacks_labels),
     ("layer-raster-mask", command_masks_by_raster),
     ("tile-resampling", command_resamples_tiles),
     ("tile-style-file", command_adds_style_file),
@@ -684,6 +688,16 @@ fn command_removes_duplicate_labels(id: &str, params: &Value) -> bool {
     match id {
         "labels.placement" => params.get("removeDuplicates").and_then(crate::cmd::labels::number).is_some(),
         "script.run" => params.get("script").and_then(Value::as_str).is_some_and(|s| script_uses(s, command_removes_duplicate_labels)),
+        _ => false,
+    }
+}
+
+/// A saved `labels.placement` that has a class stack its labels (#3779): an older reader runs it
+/// without the key, saying nothing, so every label would stay on one line.
+fn command_stacks_labels(id: &str, params: &Value) -> bool {
+    match id {
+        "labels.placement" => params.get("stack").and_then(Value::as_bool) == Some(true),
+        "script.run" => params.get("script").and_then(Value::as_str).is_some_and(|s| script_uses(s, command_stacks_labels)),
         _ => false,
     }
 }
@@ -1772,6 +1786,29 @@ fn command_uses_legend_halo(id: &str, params: &Value) -> bool {
     }
 }
 
+/// Whether a layout element other than a text is turned: an older reader would draw it upright.
+fn turned_elements(e: &rustgis_map::layout::Element) -> bool {
+    use rustgis_map::layout::ElementKind;
+    e.rotation != 0.0 && !matches!(e.kind, ElementKind::Text { .. } | ElementKind::MapFrame { .. } | ElementKind::Line { .. })
+}
+
+/// A layout command that turns an element other than a text, read as
+/// [`command_uses_north_arrow_font`] reads a north arrow's font.
+fn command_uses_element_rotation(id: &str, params: &Value) -> bool {
+    match id {
+        "layout.addElement" => {
+            let text = params
+                .get("kind")
+                .and_then(Value::as_str)
+                .is_some_and(|k| ["text", "dynamicText"].iter().any(|t| k.trim().eq_ignore_ascii_case(t)));
+            !text && crate::cmd::f(params, "rotation").is_some_and(|v| rustgis_map::layout::rotation(v) != 0.0)
+        }
+        "layout.import" | "report.existingTemplate" => imported_layout_uses(id, params, &["\"rotation\""], turned_elements),
+        "script.run" => params.get("script").and_then(Value::as_str).is_some_and(|s| script_uses(s, command_uses_element_rotation)),
+        _ => false,
+    }
+}
+
 /// Whether a `layout.addElement` of a `kind` element turns its halo on.
 fn adds_with_halo(params: &Value, kind: &str) -> bool {
     params.get("kind").and_then(Value::as_str).is_some_and(|k| k.trim().eq_ignore_ascii_case(kind))
@@ -2027,6 +2064,12 @@ fn sets_aerial(layer: &Layer) -> bool {
     layer.raster.as_ref().is_some_and(|r| matches!(&r.style.renderer, RasterRenderer::ShadedRelief { aerial, .. } if *aerial != 0.0))
 }
 
+/// Whether a layer sets its Shaded Relief's texture (#3146): an older reader would draw it without
+/// and save it away.
+fn sets_texture(layer: &Layer) -> bool {
+    layer.raster.as_ref().is_some_and(|r| matches!(&r.style.renderer, RasterRenderer::ShadedRelief { texture, .. } if *texture != 0.0))
+}
+
 /// Whether a layer sets its Shaded Relief's terrain type (#3142): an older reader would light it
 /// from its unshaped slopes and save the layer again without the setting.
 fn sets_terrain_type(layer: &Layer) -> bool {
@@ -2101,6 +2144,12 @@ fn removes_duplicate_labels(layer: &Layer) -> bool {
     layer.labels.in_order().any(|c| c.remove_duplicates.is_some())
 }
 
+/// Whether a layer's label classes stack (#3779): an older reader would drop the setting, and place
+/// and save the labels on one line.
+fn stacks_labels(layer: &Layer) -> bool {
+    layer.labels.in_order().any(|c| c.stack)
+}
+
 /// A Unique Values class order kept as listed (#3319).
 const UNIQUE_KEEP_ORDER: &str = "unique-keep-order";
 
@@ -2138,6 +2187,7 @@ fn layer_capabilities(layer: &Layer) -> Vec<&'static str> {
         (sets_flats(layer), "shaded-relief-flats"),
         (sets_generalize(layer), "shaded-relief-generalize"),
         (sets_adapt(layer), "shaded-relief-adapt"),
+        (sets_texture(layer), "shaded-relief-texture"),
         (layer.size_by.is_some(), super::SIZE_BY_CAPABILITY),
         (sizes_lines(layer), super::LINE_WIDTH_BY_CAPABILITY),
         (layer.has_picture_markers(), "picture-markers"),
@@ -2153,6 +2203,7 @@ fn layer_capabilities(layer: &Layer) -> Vec<&'static str> {
         (label_obstacle(layer), "label-obstacles"),
         (label_clearance(layer), "label-clearance"),
         (removes_duplicate_labels(layer), "label-duplicates"),
+        (stacks_labels(layer), "label-stack"),
         (held_natively(&layer.dataset), super::NATIVE_COORDINATES),
         (has_dbf_encoding(layer), super::DBF_ENCODING),
     ]
@@ -2180,8 +2231,8 @@ fn map_capabilities<'a>(maps: impl IntoIterator<Item = &'a Map>) -> Vec<&'static
         mut grid_color,
     ) = (false, false, false, false, false, false, false, false, false, false, false, false, false, false, false);
     let (mut polygon, mut svg, mut raster_mask, mut class_order, mut shared, mut credit) = (false, false, false, false, false, false);
-    let (mut offline_area_id, mut paper, mut native, mut guided, mut weighed, mut cleared, mut deduped) =
-        (false, false, false, false, false, false, false);
+    let (mut offline_area_id, mut paper, mut native, mut guided, mut weighed, mut cleared, mut deduped, mut stacked) =
+        (false, false, false, false, false, false, false, false);
     let mut obstructing = false;
     let mut dbf_encoding = false;
     let (mut crisp, mut bed, mut walls_top, mut soft, mut aerial, mut terrain_type, mut flats, mut generalize) =
@@ -2189,6 +2240,7 @@ fn map_capabilities<'a>(maps: impl IntoIterator<Item = &'a Map>) -> Vec<&'static
     let mut style_file = false;
     let mut widths = false;
     let mut adapt = false;
+    let mut texture = false;
     for map in maps {
         style_file |= map.tiles.iter().any(|t| t.kind == rustgis_map::tiles::TileKind::Style && t.local_file().is_some());
         offline_area_id |= map.offline_area_id.is_some();
@@ -2199,6 +2251,7 @@ fn map_capabilities<'a>(maps: impl IntoIterator<Item = &'a Map>) -> Vec<&'static
         obstructing |= map.layers.iter().any(label_obstacle);
         cleared |= map.layers.iter().any(label_clearance);
         deduped |= map.layers.iter().any(removes_duplicate_labels);
+        stacked |= map.layers.iter().any(stacks_labels);
         dbf_encoding |= map.layers.iter().any(has_dbf_encoding);
         // A tile layer drawn nearest (#2804), which an older reader would draw and save blended.
         crisp |= map.tiles.iter().any(|t| t.resampling != rustgis_map::raster::Resampling::Bilinear);
@@ -2234,6 +2287,7 @@ fn map_capabilities<'a>(maps: impl IntoIterator<Item = &'a Map>) -> Vec<&'static
         flats |= map.layers.iter().any(sets_flats);
         generalize |= map.layers.iter().any(sets_generalize);
         adapt |= map.layers.iter().any(sets_adapt);
+        texture |= map.layers.iter().any(sets_texture);
         sized |= map.layers.iter().any(|layer| layer.size_by.is_some());
         widths |= map.layers.iter().any(sizes_lines);
         pictures |= map.layers.iter().any(Layer::has_picture_markers);
@@ -2266,6 +2320,7 @@ fn map_capabilities<'a>(maps: impl IntoIterator<Item = &'a Map>) -> Vec<&'static
         (flats, "shaded-relief-flats"),
         (generalize, "shaded-relief-generalize"),
         (adapt, "shaded-relief-adapt"),
+        (texture, "shaded-relief-texture"),
         (legends, "normalized-legend-urls"),
         (sized, super::SIZE_BY_CAPABILITY),
         (widths, super::LINE_WIDTH_BY_CAPABILITY),
@@ -2280,6 +2335,7 @@ fn map_capabilities<'a>(maps: impl IntoIterator<Item = &'a Map>) -> Vec<&'static
         (obstructing, "label-obstacles"),
         (cleared, "label-clearance"),
         (deduped, "label-duplicates"),
+        (stacked, "label-stack"),
         (crisp, "tile-resampling"),
         (style_file, "tile-style-file"),
         (offline_area_id, "offline-map-area-id"),
@@ -2310,6 +2366,7 @@ fn project_needs_wkt(project: &Project) -> bool {
         read_notices: _,
         styles_unread: _,
         halos_unread: _,
+        turns_dropped: _,
         format: _,
         name: _,
         origin_id: _,
@@ -2438,6 +2495,7 @@ fn layout_capabilities(layouts: &[rustgis_map::layout::Layout]) -> Vec<&'static 
         (elements().any(north_arrows_with_halo), "layout-north-arrow-halo"),
         (elements().any(texts_with_halo), "layout-text-halo"),
         (elements().any(legends_with_halo), "layout-legend-halo"),
+        (elements().any(turned_elements), "layout-element-rotation"),
         (elements().any(|e| e.kind.has_custom_border()), "layout-frame-border"),
         (elements().any(|e| e.kind.has_sections()), "layout-section"),
         (elements().any(|e| e.kind.is_profile()), "layout-profile"),
@@ -2906,10 +2964,14 @@ mod tests {
     /// A session holding what `check` asks for, when `wanted`, beside a raster read in place
     /// from `scene`. Its name passes every check's text pre-filter, so each one loads it.
     fn inline_project_with(capability: &str, wanted: bool, scene: &str) -> Project {
-        let base = if wanted && capability == "shaded-relief-generalize" {
-            Project::from_json(include_str!("../../../schema/fixtures/shaded_relief_generalize.rgis")).unwrap()
-        } else {
-            Project::default()
+        let base = match capability {
+            "shaded-relief-generalize" if wanted => {
+                Project::from_json(include_str!("../../../schema/fixtures/shaded_relief_generalize.rgis")).unwrap()
+            }
+            "shaded-relief-texture" if wanted => {
+                Project::from_json(include_str!("../../../schema/fixtures/shaded_relief_texture.rgis")).unwrap()
+            }
+            _ => Project::default(),
         };
         let mut s = crate::Session::new(base);
         s.project.name = r"font generalize extent_numbers one_row obstacle_weight \u0041".to_string();
@@ -2953,6 +3015,9 @@ mod tests {
             "layout-legend-halo" if wanted => {
                 s.run("layout.addElement", &json!({"kind": "legend", "halo": true})).unwrap();
             }
+            "layout-element-rotation" if wanted => {
+                s.run("layout.addElement", &json!({"kind": "rectangle", "rotation": 30})).unwrap();
+            }
             "label-obstacles" if wanted => {
                 let points = rustgis_data::Dataset::new("pts", rustgis_data::GeometryType::Point, Vec::new());
                 let id = s.map_mut().add_dataset(points);
@@ -2970,6 +3035,7 @@ mod tests {
         let checks = [
             "label-obstacles",
             "shaded-relief-generalize",
+            "shaded-relief-texture",
             "layout-legend-patch-size",
             "layout-legend-font",
             "layout-legend-level-style",
@@ -2981,6 +3047,7 @@ mod tests {
             "layout-north-arrow-halo",
             "layout-text-halo",
             "layout-legend-halo",
+            "layout-element-rotation",
         ];
         let mut listeners = Vec::new();
         for capability in checks {
@@ -3467,6 +3534,7 @@ mod tests {
             (&["unique-keep-order"], "style.add", json!({"text": kept_order_style()})),
             (&["label-clearance"], "labels.placement", json!({"clearance": 9})),
             (&["label-duplicates"], "labels.placement", json!({"removeDuplicates": 20})),
+            (&["label-stack"], "labels.placement", json!({"stack": true})),
             (&["tile-resampling"], "map.addTiles", json!({"resampling": "nearest"})),
             (&["tile-style-file"], "map.addTiles", json!({"url": "/data/maps/style.json"})),
             (&["layout-page-color"], "layout.page", json!({"color": "#0B1B2B"})),
@@ -3546,6 +3614,7 @@ mod tests {
             (&["layout-north-arrow-halo"], "layout.addElement", json!({"kind": "northArrow", "halo": true})),
             (&["layout-text-halo"], "layout.addElement", json!({"kind": "text", "halo": true})),
             (&["layout-legend-halo"], "layout.addElement", json!({"kind": "legend", "halo": true})),
+            (&["layout-element-rotation"], "layout.addElement", json!({"kind": "rectangle", "rotation": 30})),
         ];
         let mut covered = std::collections::BTreeSet::new();
         for (capability, id, params) in samples {
@@ -3849,6 +3918,7 @@ mod tests {
             "layout-legend-level-size",
             "layout-north-arrow-halo",
             "layout-text-halo",
+            "layout-element-rotation",
             "layout-legend-halo",
             "layout-frame-border",
             "layout-text-size",
@@ -5330,6 +5400,34 @@ mod tests {
         }
     }
 
+    /// A turned element requires `layout-element-rotation` in a layout and in a saved step that
+    /// imports or scripts one; an upright one requires nothing.
+    #[test]
+    fn element_rotation_capability_follows_saved_layouts_and_steps() {
+        let fixture = Project::from_json(include_str!("../../../schema/fixtures/layout_element_rotation.rgis")).unwrap();
+        let saved = serde_json::to_value(&fixture).unwrap();
+        assert_eq!(saved["requires"], json!(["layout-element-rotation"]));
+        let mut off = fixture;
+        off.layouts[0].elements[0].rotation = 0.0;
+        assert!(serde_json::to_value(&off).unwrap().get("requires").is_none());
+        let mut headerless = saved;
+        headerless.as_object_mut().unwrap().remove("requires");
+        let script = |turn: i32| format!("layout.addElement {}", json!({"kind": "rectangle", "rotation": turn}));
+        for (id, params, required) in [
+            ("layout.import", json!({"text": headerless["layouts"][0].to_string()}), true),
+            ("layout.import", json!({"text": serde_json::to_value(&off.layouts[0]).unwrap().to_string()}), false),
+            ("script.run", json!({"script": script(30)}), true),
+            ("script.run", json!({"script": script(0)}), false),
+            ("layout.addElement", json!({"kind": "text", "rotation": 30}), false),
+        ] {
+            let mut document = serde_json::to_value(&off).unwrap();
+            document["tasks"] = json!([{"name": "Task", "steps": [{"title": "Turn", "command": id, "params": params}]}]);
+            let kept = serde_json::to_value(Project::from_json(&document.to_string()).unwrap()).unwrap();
+            let has = kept["requires"].as_array().is_some_and(|r| r.contains(&json!("layout-element-rotation")));
+            assert_eq!(has, required, "{id} {params}");
+        }
+    }
+
     /// A text's halo (#3690) requires `layout-text-halo` only while it is on.
     #[test]
     fn text_halo_capability_follows_saved_layouts() {
@@ -6068,6 +6166,7 @@ mod tests {
             "flats",
             "generalize",
             "adapt",
+            "texture",
         ] {
             let mut value = serde_json::to_value(&clean).unwrap();
             value["raster"]["style"]["renderer"]["ShadedRelief"][field] = match field {
@@ -6092,6 +6191,7 @@ mod tests {
                     "flats" => "shaded-relief-flats",
                     "generalize" => "shaded-relief-generalize",
                     "adapt" => "shaded-relief-adapt",
+                    "texture" => "shaded-relief-texture",
                     _ => "shaded-relief-effects",
                 };
                 assert_eq!(document["requires"], json!([needs]), "{field}: {document}");

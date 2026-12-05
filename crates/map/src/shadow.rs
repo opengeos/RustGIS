@@ -61,6 +61,9 @@ pub enum Unlit {
     /// and the `traces` reading it (each one's copy of the heights and its grid) would hold `bytes`,
     /// past the `limit` planned (see [`crate::generalize::traces_fit`]).
     TraceTooLarge { traces: usize, bytes: usize, limit: usize },
+    /// A texture refused, and why (#3146, see [`crate::texture_light::grid`]): too large for the
+    /// memory planned (with a way out), or a model with nothing to shade.
+    Refused(String),
     /// Reading the landforms the light turns toward would hold `bytes`, past the `limit` planned
     /// for it (#3149, see [`crate::adapt::turns`]).
     TurnsTooLarge { bytes: usize, limit: usize },

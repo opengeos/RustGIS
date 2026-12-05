@@ -1370,9 +1370,12 @@ fn symbology(s: &mut Session, p: &Value) -> CmdResult {
                     }
                     _ => (0.0, 0.0, 0.0, None, None, false, None, 0.0),
                 };
-                // And its terrain type, flat ground's detail, generalisation and adapted light, likewise.
-                let (cur_terrain, cur_flats, cur_generalize, cur_adapt) = match rl.style.renderer {
-                    RasterRenderer::ShadedRelief { terrain_type, flats, generalize, adapt, .. } => (terrain_type, flats, generalize, adapt),
+                // And its terrain type, flat ground's detail, generalisation, texture and adapted
+                // light, likewise.
+                let (cur_terrain, cur_flats, cur_generalize, cur_texture, cur_adapt) = match rl.style.renderer {
+                    RasterRenderer::ShadedRelief { terrain_type, flats, generalize, texture, adapt, .. } => {
+                        (terrain_type, flats, generalize, texture, adapt)
+                    }
                     _ => (0.0, None, 0.0, 0.0),
                 };
                 RasterRenderer::ShadedRelief {
@@ -1383,6 +1386,7 @@ fn symbology(s: &mut Session, p: &Value) -> CmdResult {
                     z_factor: f(p, "zFactor").unwrap_or(1.0).clamp(0.001, 1000.0),
                     shadow: f(p, "shadow").unwrap_or(cur_shadow).clamp(0.0, 1.0),
                     sky: f(p, "sky").unwrap_or(cur_sky).clamp(0.0, 1.0),
+                    texture: cur_texture,
                     fill: f(p, "fill").unwrap_or(cur_fill).clamp(0.0, 1.0),
                     rock: match p.get("rock") {
                         None => cur_rock,

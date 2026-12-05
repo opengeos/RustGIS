@@ -1691,8 +1691,8 @@ impl Session {
             zones_taken: 0,
             stoppable: false,
         };
-        for text in label_notices {
-            session.notify_text(text, false);
+        for notice in label_notices {
+            session.say_read(notice);
         }
         session.say_unread_styles();
         // A project opened: its layers keep new ids above those field packages hold.
@@ -3728,6 +3728,14 @@ impl Session {
         self.publish_text(text, rustgis_data::diagnostics::Severity::Warning, Some(code));
     }
 
+    /// Says a notice of what a read changed, as a loss when it has a code.
+    pub(crate) fn say_read(&mut self, notice: project::ReadNotice) {
+        match notice.loss {
+            Some(code) => self.notify_loss(code, notice.text),
+            None => self.notify_text(notice.text, false),
+        }
+    }
+
     /// Redacts deferred translations as well as the English notice before retaining them.
     fn publish_text(
         &mut self,
@@ -3801,12 +3809,22 @@ impl Session {
         }
     }
 
-    /// [`Session::say_styles_unread`] and [`Session::say_halos_unread`] of the project just read.
+    /// Says, once, the layout elements a read dropped a turn from, naming their layouts.
+    pub(crate) fn say_turns_dropped(&mut self, layouts: &[(String, usize)]) {
+        if let Some(text) = crate::project::turns_dropped_notice(layouts) {
+            self.notify_loss(rustgis_data::loss::LossCode::DroppedValue, text);
+        }
+    }
+
+    /// [`Session::say_styles_unread`], [`Session::say_halos_unread`] and
+    /// [`Session::say_turns_dropped`] of the project just read.
     pub(crate) fn say_unread_styles(&mut self) {
         let legends = std::mem::take(&mut self.project.styles_unread);
         self.say_styles_unread(legends);
         let layouts = std::mem::take(&mut self.project.halos_unread);
         self.say_halos_unread(&layouts);
+        let layouts = std::mem::take(&mut self.project.turns_dropped);
+        self.say_turns_dropped(&layouts);
     }
 
     /// Counts a notice that remains true after rollback. Only static templates with `{n}` enter

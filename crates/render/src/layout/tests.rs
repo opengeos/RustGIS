@@ -1,6 +1,7 @@
 use super::*;
 
 mod colorbar_labels;
+mod element_rotation;
 mod legend_breaks;
 mod legend_font;
 mod legend_halo;
@@ -3424,6 +3425,7 @@ fn a_page_says_why_a_frame_drew_no_cast_shadows() {
         z_factor: 1.0,
         shadow,
         sky: 0.0,
+        texture: 0.0,
         fill: 0.0,
         rock: None,
         ambient: None,
@@ -3556,6 +3558,7 @@ fn page_settles_with_suns(suns: &[f64]) {
             z_factor: 1.0,
             shadow: 1.0,
             sky: 0.0,
+            texture: 0.0,
             fill: 0.0,
             rock: None,
             ambient: None,
@@ -3635,6 +3638,7 @@ fn a_reliefs_shadow_softness_changes_its_page_only_off_the_default() {
             z_factor: 12.0,
             shadow: 1.0,
             sky: 0.0,
+            texture: 0.0,
             fill: 0.0,
             rock: None,
             ambient: None,
@@ -3696,6 +3700,7 @@ fn a_reliefs_aerial_perspective_lightens_its_page() {
             z_factor: 1.0,
             shadow: 0.0,
             sky: 0.0,
+            texture: 0.0,
             fill: 0.0,
             rock: None,
             ambient: None,
@@ -3736,6 +3741,7 @@ fn a_reliefs_terrain_type_changes_its_frames_contrast_not_its_colour_bar() {
             z_factor: 1.0,
             shadow: 0.0,
             sky: 0.0,
+            texture: 0.0,
             fill: 0.0,
             rock: None,
             ambient: None,

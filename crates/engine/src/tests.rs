@@ -66,6 +66,7 @@ mod plugin_summaries;
 
 #[path = "tests/label_obstacles.rs"]
 mod label_obstacles;
+mod label_stack;
 
 #[path = "tests/scan_gps.rs"]
 mod scan_gps;
@@ -137,11 +138,17 @@ mod layout_profiles;
 #[path = "tests/layout_sections.rs"]
 mod layout_sections;
 
+#[path = "tests/layout_rotation.rs"]
+mod layout_rotation;
+
 #[path = "tests/layout_title.rs"]
 mod layout_title;
 
 #[path = "tests/layout_removed_layer.rs"]
 mod layout_removed_layer;
+
+#[path = "tests/layout_repair_losses.rs"]
+mod layout_repair_losses;
 
 #[path = "tests/layout_removed_map.rs"]
 mod layout_removed_map;
@@ -4259,6 +4266,27 @@ fn unique_values_by_expression_keep_their_classes_and_say_scales() {
     let mark = s.notice_mark();
     s.run("layer.symbology", &json!({"layer": many, "type": "unique", "ramp": "Ember"})).unwrap();
     assert_eq!(classes(&s), n as usize, "every rule keeps its class, up to the limit");
+    // Classes asked for past the rule styles' 200 are kept too when applied again (#3586).
+    let mut many_ds = rustgis_data::Dataset::new(
+        "more",
+        rustgis_data::GeometryType::Point,
+        vec![rustgis_data::Field::new("v", rustgis_data::FieldType::Integer)],
+    );
+    for i in 0..300 {
+        many_ds.push(
+            Some(rustgis_data::Geometry::Point(rustgis_geom::Coord::new(f64::from(i) / 10.0, 2.0))),
+            vec![rustgis_data::Value::Int(i64::from(i))],
+        );
+    }
+    let more = s.map_mut().add_dataset(many_ds);
+    s.run("layer.symbology", &json!({"layer": more, "type": "unique", "expression": "v * 2", "maxClasses": 1000})).unwrap();
+    let count = |s: &Session| match &s.map().layer(more).unwrap().renderer {
+        rustgis_map::Renderer::Unique { classes, expression: Some(_), .. } => classes.len(),
+        r => panic!("{r:?}"),
+    };
+    assert_eq!(count(&s), 300);
+    s.run("layer.symbology", &json!({"layer": more, "type": "unique", "ramp": "Ember"})).unwrap();
+    assert_eq!(count(&s), 300, "applied again by its expression, it keeps its 300 classes");
     let said = |s: &Session, what: &str| s.notices_since(mark).iter().any(|n| n.text.contains(what));
     assert!(!said(&s, "past the first"), "{:?}", s.notices_since(mark));
     assert!(!said(&s, "without a map scale"));
@@ -8773,6 +8801,36 @@ fn shaded_relief_keeps_its_aerial_perspective() {
     let fixture = Project::from_json(include_str!("../../../schema/fixtures/shaded_relief_aerial.rgis")).unwrap();
     assert_eq!(aerial(&Session::new(fixture.clone())), 0.6);
     assert_eq!(serde_json::to_value(&fixture).unwrap()["requires"], json!(["shaded-relief-aerial"]));
+}
+
+/// Shaded Relief's texture (#3146), read from a project, is kept when the relief is restyled (no
+/// parameter sets it yet), saved and required by name, and its fixture reads back as saved; a
+/// project without one saves nothing new.
+#[test]
+fn shaded_relief_keeps_a_texture_it_was_saved_with() {
+    let texture = |s: &Session| match s.map().layers.iter().find_map(|l| l.raster.as_ref()).map(|r| &r.style.renderer) {
+        Some(rustgis_map::RasterRenderer::ShadedRelief { texture, .. }) => *texture,
+        other => panic!("{other:?}"),
+    };
+    let fixture = Project::from_json(include_str!("../../../schema/fixtures/shaded_relief_texture.rgis")).unwrap();
+    assert_eq!(serde_json::to_value(&fixture).unwrap()["requires"], json!(["shaded-relief-texture"]));
+    assert_eq!(texture(&Session::new(fixture)), 0.65);
+    let mut s = with_raster();
+    s.run("raster.symbology", &json!({"type": "shadedRelief"})).unwrap();
+    for layer in s.project.maps.iter_mut().flat_map(|m| m.layers.iter_mut()) {
+        if let Some(rustgis_map::RasterRenderer::ShadedRelief { texture, .. }) = layer.raster.as_mut().map(|r| &mut r.style.renderer) {
+            *texture = 0.65;
+        }
+    }
+    s.run("raster.symbology", &json!({"type": "shadedRelief", "azimuth": 200, "shadow": 0.5})).unwrap();
+    assert_eq!(texture(&s), 0.65, "kept when restyled");
+    let text = s.project.saved_text(None).unwrap().0;
+    assert!(text.contains("\"texture\":0.65") && text.contains("shaded-relief-texture"), "saved, and required by name");
+    let mut plain = with_raster();
+    plain.run("raster.symbology", &json!({"type": "shadedRelief", "shadow": 0.8})).unwrap();
+    assert_eq!(texture(&plain), 0.0);
+    let text = plain.project.saved_text(None).unwrap().0;
+    assert!(!text.contains("\"texture\":") && !text.contains("shaded-relief-texture"), "none saves nothing new");
 }
 
 /// Shaded Relief's terrain type (#3142) is set, kept when left out, refused by name outside −1 to 1
@@ -49594,8 +49652,8 @@ fn lines_and_outlines_take_a_dash() {
 }
 
 /// Text elements turn by `rotation` (#1763): in degrees clockwise, kept within -180 to 180, not
-/// written when 0; a value that isn't a number is refused and changes nothing, as is a turn for an
-/// element that isn't a text.
+/// written when 0; a value that isn't a number is refused and changes nothing, as is a turn for a
+/// line.
 #[test]
 fn text_elements_take_a_rotation() {
     use rustgis_map::layout::Element;
@@ -49624,10 +49682,10 @@ fn text_elements_take_a_rotation() {
         matches!(&s.project.layouts[0].element(plain).unwrap().kind, rustgis_map::layout::ElementKind::Text { text, .. } if text == "Brasil")
     );
     assert!(s.run("layout.addElement", &json!({"kind": "text", "rotation": [90]})).unwrap_err().contains("rotation"));
-    // Only a text turns.
-    let rect = add(&mut s, json!({"kind": "rectangle", "x": 10, "y": 10, "w": 20, "h": 20}));
-    assert!(s.run("layout.update", &json!({"element": rect, "rotation": 45})).unwrap_err().contains("rotation"));
-    assert!(s.run("layout.addElement", &json!({"kind": "rectangle", "rotation": 45})).unwrap_err().contains("rotation"));
+    // A line doesn't turn.
+    let line = add(&mut s, json!({"kind": "line", "x": 10, "y": 10, "w": 20, "h": 20}));
+    assert!(s.run("layout.update", &json!({"element": line, "rotation": 45})).unwrap_err().contains("rotation"));
+    assert!(s.run("layout.addElement", &json!({"kind": "line", "rotation": 45})).unwrap_err().contains("rotation"));
     // null leaves it as it is.
     s.run("layout.update", &json!({"element": plain, "rotation": null})).unwrap();
     assert_eq!(turn(&s, plain), 90.0);
@@ -58046,9 +58104,10 @@ fn the_rows_of_a_box_of_a_grib_record_are_asked_for_alone() {
     // Refused before anything is fetched.
     let before = count();
     for (bbox, more, said) in [
-        (json!([170, 0, -170, 10]), json!(null), "a box across the antimeridian"),
-        (json!([10, 20, 5, 30]), json!(null), "a box across the antimeridian"),
         (json!("here"), json!(null), "bbox is [west, south, east, north]"),
+        (json!([170, 0, -190, 10]), json!(null), "bbox is [west, south, east, north]"),
+        (json!([170, 10, -170, 0]), json!(null), "bbox is [west, south, east, north]"),
+        (json!([180, 0, -180, 10]), json!(null), "bbox is [west, south, east, north]"),
         (json!([10.6, 56.7, 12.4, 59.3]), json!(1000), "doesn't go with \"cellSize\""),
     ] {
         let e = s.run("layer.addUrl", &json!({"url": url, "bytes": [88, 4971], "bbox": bbox, "cellSize": more})).unwrap_err();
@@ -58063,6 +58122,30 @@ fn the_rows_of_a_box_of_a_grib_record_are_asked_for_alone() {
     let e = s.run("layer.addUrl", &json!({"url": url, "bytes": [88, 4971], "bbox": [10, 70, 12, 80]})).unwrap_err();
     assert!(e.contains("the box's latitudes (70° to 80°) are outside the record's grid (20.5° to 60.5°)"), "{e}");
     assert_eq!(count(), before + 4096);
+    // A box across the antimeridian (west greater than east): read by rows, the grid's cells east
+    // of its west edge (the grid ends at 69.5° E, short of the antimeridian), and said.
+    let mark = s.notice_mark();
+    let r = s.run("layer.addUrl", &json!({"url": url, "bytes": [88, 4971], "bbox": [60.6, 22.7, -170, 25.3], "name": "Across"})).unwrap();
+    let (w, h, x0, _, data) = cells(&s, &r);
+    assert_eq!((w, h, x0), (9, 3, 60.5));
+    assert_eq!(&data[..2], &[2151.0, 2152.0]);
+    let said: Vec<String> = s.notices_since(mark).iter().map(|n| n.text.clone()).collect();
+    assert!(said.iter().any(|n| n.contains("the box reaches past the record's grid")), "{said:?}");
+    assert!(said.contains(&"Across: read 3 of 40 rows (5 kB of 5 kB)".to_string()), "{said:?}");
+    // A box whose two sides both reach the grid but don't meet in one grid (the grid ends at
+    // 69.5° E, then begins again at 9.5° E 360° on): the side of fewer columns is left out, and the
+    // notice carries its code for `--strict`, Python and MCP.
+    let mark = s.notice_mark();
+    let r = s.run("layer.addUrl", &json!({"url": url, "bytes": [88, 4971], "bbox": [60.6, 22.7, 12.4, 25.3], "name": "Both"})).unwrap();
+    assert_eq!(cells(&s, &r).0, 9);
+    let left: Vec<(String, Option<rustgis_data::loss::LossCode>)> =
+        s.notices_since(mark).iter().filter(|n| n.text.contains("left out")).map(|n| (n.text.clone(), n.loss())).collect();
+    let said = "Both: 3 columns of the record's grid inside the box (9.5° to 12.5°) left out: they don't meet the box's other columns across the antimeridian in one grid; ask for a box on each side of it";
+    assert_eq!(left, vec![(said.to_string(), Some(rustgis_data::loss::LossCode::DroppedCells))]);
+    // As the notice says, a box on their side of the antimeridian has them.
+    let r = s.run("layer.addUrl", &json!({"url": url, "bytes": [88, 4971], "bbox": [-180, 22.7, 12.4, 25.3], "name": "West"})).unwrap();
+    let (w, _, x0, _, _) = cells(&s, &r);
+    assert_eq!((w, x0), (3, 9.5));
     // The app's check of a range takes the box: its rows are read off the frame.
     let asked = json!({"url": url, "bytes": [88, 4971], "bbox": [10.6, 56.7, 12.4, 59.3]});
     assert_eq!(crate::cmd::layer::byte_range(&asked, &url), Ok(Some((88, 4971))));

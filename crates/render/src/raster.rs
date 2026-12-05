@@ -114,6 +114,8 @@ fn place_is_flat(p: &Place) -> bool {
 pub(crate) struct Lights<'a> {
     pub shadow: Option<&'a [u8]>,
     pub sky: Option<&'a [u8]>,
+    /// Its texture shading, as a light grid ([`rustgis_map::raster::RasterLayer::texture_light`]).
+    pub texture: Option<&'a [u8]>,
     pub water: Option<&'a Water>,
     /// How the light turns on each cell toward the major landforms (#3149, see
     /// [`rustgis_map::adapt::byte_turn`]).
@@ -949,6 +951,11 @@ fn draw_region(
         RasterRenderer::ShadedRelief { shadow, sky, .. } => (lit_by(light.shadow, shadow, cells), lit_by(light.sky, sky, cells)),
         _ => (None, None),
     };
+    // The texture darkens the direct light by its strength, as the cast shadows do (#3146).
+    let texture = match style.renderer {
+        RasterRenderer::ShadedRelief { texture, .. } => lit_by(light.texture, texture, cells),
+        _ => None,
+    };
     // The fill light's strength (0 to 1); 0 has none.
     let fill = match style.renderer {
         RasterRenderer::ShadedRelief { fill, .. } if fill > 0.0 => fill.min(1.0),
@@ -997,6 +1004,7 @@ fn draw_region(
         shadow,
         sky,
         turns: light.turns.filter(|g| relief.is_some() && g.len() == cells),
+        texture,
         fill,
         rock,
         terrain_type,
@@ -1574,6 +1582,8 @@ struct Pass1<'a> {
     shadow: Option<(&'a [u8], f64)>,
     /// The share of the sky each cell sees, and how much it scales the ambient light (0 to 1).
     sky: Option<(&'a [u8], f64)>,
+    /// The texture's light on each cell (#3146), and how much it darkens the direct light (0 to 1).
+    texture: Option<(&'a [u8], f64)>,
     /// How the light turns on each cell toward the major landforms (#3149): its sun and fill light
     /// come from the azimuth turned.
     turns: Option<&'a [u8]>,
@@ -1836,6 +1846,10 @@ impl Pass1<'_> {
             }
         }
         if let Some(left) = left(self.shadow) {
+            direct *= left;
+        }
+        // The texture (#3146) darkens the valleys and leaves the ridges, as a shadow would.
+        if let Some(left) = left(self.texture) {
             direct *= left;
         }
         // The fill light lights only what turns to it more than flat ground does, so it opens the
@@ -2448,6 +2462,7 @@ mod tests {
             z_factor,
             shadow,
             sky,
+            texture: 0.0,
             fill: 0.0,
             rock: None,
             ambient: None,
@@ -2550,6 +2565,7 @@ mod tests {
                 z_factor: 1.0,
                 shadow: 0.0,
                 sky: 0.0,
+                texture: 0.0,
                 fill: 0.0,
                 rock: None,
                 ambient: None,
@@ -2672,7 +2688,7 @@ mod tests {
                 1.0,
                 false,
                 Place::Flat(&Flat::Mercator, "mercator"),
-                Lights { shadow: light, sky: None, water: None, turns: None },
+                Lights { shadow: light, sky: None, texture: None, water: None, turns: None },
             );
             let p = pm.pixel(0, 0).unwrap();
             let want = |shade: u8| Colorizer::new(&style, &r, None).color(&[0.0], Some(shade)).unwrap();
@@ -2690,6 +2706,61 @@ mod tests {
         // A grid of another size isn't read.
         let (pixel, lit, _, _) = drawn(1.0, Some(&dark[..10]));
         assert_eq!(pixel, lit);
+    }
+
+    /// The texture (#3146) darkens the direct light by its strength, as cast shadows do: a texture
+    /// of 0 draws today's pixels, with a grid or without; at 0.65 a valley cell (0) keeps 0.35 of the
+    /// light, the prototype's `0.35 + 0.65 × texture`; a ridge (255) keeps it all; and it multiplies
+    /// with the cast shadows.
+    #[test]
+    fn the_texture_darkens_the_direct_light_by_its_strength() {
+        let gt = GeoTransform { origin_x: 0.0, origin_y: 90.0, pixel_width: 10.0, pixel_height: -10.0 };
+        let data = [0.0, 1_000_000.0, 2_000_000.0, 3_000_000.0].repeat(18);
+        let r = Raster::new("relief", 4, 18, vec![data], gt, Crs::LonLat, None, ColorHint::Gray, "Float32").unwrap();
+        let view = View {
+            width: 1.0,
+            height: 1.0,
+            pixels_per_point: 1.0,
+            camera: Camera { center: lonlat_to_merc(Coord::new(5.0, 0.0)), res: 1000.0, bearing: 0.0, pitch: 0.0 },
+            sky: false,
+        };
+        let z = [0.0, 0.0, 1_000_000.0, 0.0, 0.0, 1_000_000.0, 0.0, 0.0, 1_000_000.0];
+        let (cell_x, cell_y) = r.cell_size_m();
+        let lit = f64::from(hillshade(&z, cell_x, cell_y, 270.0, 45.0, 1.0));
+        let (valley, ridge, half) = (vec![0u8; 4 * 18], vec![255u8; 4 * 18], vec![128u8; 4 * 18]);
+        // The pixel drawn, and the colour of the direct light times `kept`.
+        let drawn = |strength: f64, shadow: Option<&[u8]>, texture: Option<&[u8]>, kept: f64| {
+            let mut style = RasterStyle::default_for(&r);
+            style.renderer = grey_relief(270.0, 45.0, 1.0, if shadow.is_some() { 1.0 } else { 0.0 }, 0.0);
+            if let RasterRenderer::ShadedRelief { texture: t, .. } = &mut style.renderer {
+                *t = strength;
+            }
+            style.resampling = Resampling::Nearest;
+            let mut pm = Pixmap::new(1, 1).unwrap();
+            let light = Lights { shadow, sky: None, texture, water: None, turns: None };
+            draw(&mut pm, &r, &style, None, &view, 1.0, false, Place::Flat(&Flat::Mercator, "mercator"), light);
+            let p = pm.pixel(0, 0).unwrap();
+            let want = Colorizer::new(&style, &r, None).color(&[0.0], Some((lit * kept).round() as u8)).unwrap();
+            ([p.red(), p.green(), p.blue(), p.alpha()], want)
+        };
+        for (strength, grid, kept) in [
+            (0.0, None, 1.0),
+            (0.0, Some(valley.as_slice()), 1.0),
+            (0.65, None, 1.0),
+            (0.65, Some(valley.as_slice()), 0.35),
+            (0.65, Some(ridge.as_slice()), 1.0),
+            (1.0, Some(half.as_slice()), 128.0 / 255.0),
+        ] {
+            let (pixel, want) = drawn(strength, None, grid, kept);
+            assert_eq!(pixel, want, "texture {strength}, grid {:?}", grid.map(|g| g[0]));
+        }
+        // With half the light its shadows leave, a texture of 1 on half-lit ground keeps a quarter.
+        let shade = vec![128u8; 4 * 18];
+        let (pixel, want) = drawn(1.0, Some(&shade), Some(&half), (128.0 / 255.0) * (128.0 / 255.0));
+        assert_eq!(pixel, want);
+        // A grid of another size isn't read.
+        let (pixel, want) = drawn(1.0, None, Some(&valley[..10]), 1.0);
+        assert_eq!(pixel, want);
     }
 
     /// The sky a cell sees scales its ambient light by the sky's strength, the direct light left
@@ -2720,7 +2791,7 @@ mod tests {
             [p.red(), p.green(), p.blue(), p.alpha()]
         };
         let today = drawn(0.0, 0.0, Lights::default());
-        let hidden = Lights { shadow: None, sky: Some(&none), water: None, turns: None };
+        let hidden = Lights { shadow: None, sky: Some(&none), texture: None, water: None, turns: None };
         assert_eq!(drawn(0.0, 0.0, hidden), today, "a sky of 0");
         assert_eq!(drawn(0.0, 1.0, Lights::default()), today, "no grid");
         // No sky at all: the direct light alone.
@@ -2733,7 +2804,7 @@ mod tests {
         // sky by its strength.
         let half_seen = vec![128u8; 4 * 18];
         for (sky, grid, want) in [(1.0, &dark, 0), (0.5, &dark, 32), (1.0, &half_seen, 32), (0.0, &dark, 64)] {
-            let light = Lights { shadow: Some(&dark), sky: Some(grid.as_slice()), water: None, turns: None };
+            let light = Lights { shadow: Some(&dark), sky: Some(grid.as_slice()), texture: None, water: None, turns: None };
             assert_eq!(drawn(1.0, sky, light), [want, want, want, 255], "sky {sky}, seen {}", grid[0]);
         }
     }
@@ -2759,6 +2830,7 @@ mod tests {
                 z_factor: 1.0,
                 shadow: 0.0,
                 sky: 0.0,
+                texture: 0.0,
                 fill,
                 rock: None,
                 ambient: None,
@@ -2821,6 +2893,7 @@ mod tests {
                 z_factor: 2.0,
                 shadow: 0.0,
                 sky: 0.0,
+                texture: 0.0,
                 fill: 0.5,
                 rock: Some(rock),
                 ambient: None,
@@ -3192,6 +3265,7 @@ mod tests {
             z_factor,
             shadow: 0.0,
             sky: 0.0,
+            texture: 0.0,
             fill,
             rock,
             ambient: None,
@@ -3908,9 +3982,9 @@ mod tests {
         // Cell 2 in full shadow in every row, the others lit.
         let light: Vec<u8> = [255, 255, 0, 255, 255, 255].repeat(3);
         let nearest =
-            relief_row(Resampling::Nearest, None, &[], Lights { shadow: Some(&light), sky: None, water: None, turns: None }, false);
+            relief_row(Resampling::Nearest, None, &[], Lights { shadow: Some(&light), sky: None, texture: None, water: None, turns: None }, false);
         let bilinear =
-            relief_row(Resampling::Bilinear, None, &[], Lights { shadow: Some(&light), sky: None, water: None, turns: None }, false);
+            relief_row(Resampling::Bilinear, None, &[], Lights { shadow: Some(&light), sky: None, texture: None, water: None, turns: None }, false);
         let (lit, dark) = (nearest[149].unwrap(), nearest[249].unwrap());
         assert!(dark < lit && nearest[198] == Some(lit) && nearest[199] == Some(dark), "{lit} {dark}");
         assert_eq!((bilinear[149], bilinear[249]), (Some(lit), Some(dark)));
@@ -3924,7 +3998,7 @@ mod tests {
     fn bilinear_relief_blends_the_sky_too() {
         // Cell 2 sees no sky in every row, the others all of it.
         let sky: Vec<u8> = [255, 255, 0, 255, 255, 255].repeat(3);
-        let light = Lights { shadow: None, sky: Some(&sky), water: None, turns: None };
+        let light = Lights { shadow: None, sky: Some(&sky), texture: None, water: None, turns: None };
         let nearest = relief_row(Resampling::Nearest, None, &[], light, false);
         let bilinear = relief_row(Resampling::Bilinear, None, &[], light, false);
         let (open, hidden) = (nearest[149].unwrap(), nearest[249].unwrap());
@@ -3996,7 +4070,7 @@ mod tests {
                 1.0,
                 false,
                 Place::Flat(&Flat::Mercator, "mercator"),
-                Lights { shadow: Some(&light), sky: None, water: None, turns: None },
+                Lights { shadow: Some(&light), sky: None, texture: None, water: None, turns: None },
             );
             (0..80).map(|x| pm.pixel(x, 0).unwrap().red()).collect::<Vec<_>>()
         };
