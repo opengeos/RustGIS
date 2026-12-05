@@ -4448,13 +4448,12 @@ impl RustGisApp {
                 o.insert("settings".into(), Value::Object(settings));
             }
             // The pane names the layer by its id, which another map's layer can have: the step
-            // names it as a replay finds it.
-            let named = params
-                .get("layer")
-                .and_then(Value::as_u64)
-                .and_then(|id| u32::try_from(id).ok())
-                .and_then(|id| self.session.map().layer(id));
-            if let (Some(o), Some(l)) = (again.as_object_mut(), named) {
+            // names it as a replay finds it, unless another layer of the map shares that name
+            // (case aside), when a name would replay on the first of them and the id is kept.
+            let map = self.session.map();
+            let named = params.get("layer").and_then(Value::as_u64).and_then(|id| u32::try_from(id).ok()).and_then(|id| map.layer(id));
+            let unique = named.filter(|l| map.layers.iter().filter(|o| o.name.to_lowercase() == l.name.to_lowercase()).count() == 1);
+            if let (Some(o), Some(l)) = (again.as_object_mut(), unique) {
                 o.insert("layer".into(), json!(l.name));
             }
             finished = again;
@@ -9826,6 +9825,16 @@ mod record_tests {
         app.record_step("raster.reliefPreset", &json!({"layer": id, "preset": "alpine"}), None);
         let steps = app.ws.recording.as_deref().unwrap_or_default();
         assert_eq!(steps.first().map(|s| s.params["layer"].clone()), Some(json!(name)));
+        // The second of two layers sharing a name (case aside) keeps its id: a name would replay
+        // on the first.
+        let second = app.session.map().layers.get(1).map(|l| l.id).unwrap_or_default();
+        if let Some(l) = app.session.map_mut().layers.get_mut(1) {
+            l.name = name.to_uppercase();
+        }
+        app.ws.recording = Some(Vec::new());
+        app.record_step("raster.reliefPreset", &json!({"layer": second, "preset": "alpine"}), None);
+        let steps = app.ws.recording.as_deref().unwrap_or_default();
+        assert_eq!(steps.first().map(|s| s.params["layer"].clone()), Some(json!(second)));
     }
 
     /// A background run's `gp.finish` is recorded as the `gp.run` it finished.
