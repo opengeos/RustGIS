@@ -208,3 +208,15 @@ fn a_publication_bar_keeps_the_division_asked_for() {
         .collect();
     assert_eq!(values, vec![Some(500.0)]);
 }
+
+/// A publication's bar whose asked divisions outrun the box the sheet gives it says so, as
+/// `layout.addElement` and `layout.update` do.
+#[test]
+fn a_publication_bar_past_its_box_says_so() {
+    let mut s = world();
+    s.run("layout.publication", &json!({"scaleBar": {"divisionValue": 2e7}})).unwrap();
+    assert!(warned(&s, "its divisions need a box"), "{:?}", s.notices_since(0).iter().map(|n| &n.text).collect::<Vec<_>>());
+    let mut s = world();
+    s.run("layout.publication", &json!({"scaleBar": {"divisionValue": 1}})).unwrap();
+    assert!(!warned(&s, "its divisions need a box"));
+}
