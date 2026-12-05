@@ -8808,8 +8808,9 @@ fn relief_presets_keep_the_layer_and_say_what_they_leave_out() {
     // A Unique Values layer's qualitative ramp can't colour heights: a grey relief.
     s.run("raster.symbology", &json!({"type": "unique"})).unwrap();
     assert!(renderer(&s).ramp().is_some_and(|r| r.is_qualitative()), "{:?}", renderer(&s));
-    s.run("raster.reliefPreset", &json!({"preset": "classic"})).unwrap();
+    let out = s.run("raster.reliefPreset", &json!({"preset": "classic"})).unwrap();
     assert!(matches!(renderer(&s), RasterRenderer::ShadedRelief { ramp: None, .. }), "{:?}", renderer(&s));
+    assert!(out["warnings"][0].as_str().is_some_and(|w| w.contains("qualitative")), "said in the answer: {out}");
     // A custom ramp is kept as the layer holds it, not looked up again by name.
     let custom = rustgis_map::color::CustomRamp::new(
         "DEM",

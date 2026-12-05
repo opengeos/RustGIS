@@ -235,7 +235,12 @@ fn apply(s: &mut Session, p: &Value) -> CmdResult {
     // find another or none if the catalogue changed). A qualitative ramp (a Unique Values layer's)
     // or none (RGB, a colour table) gives a grey relief.
     let was_relief = matches!(renderer, Some(RasterRenderer::ShadedRelief { .. }));
-    let ramp = renderer.as_ref().and_then(RasterRenderer::ramp).filter(|r| !r.is_qualitative());
+    let own = renderer.as_ref().and_then(RasterRenderer::ramp);
+    let ramp = own.clone().filter(|r| !r.is_qualitative());
+    // A qualitative ramp left for grey is said, and named in the answer.
+    let greyed = own
+        .filter(|r| r.is_qualitative())
+        .map(|r| format!("the qualitative colour ramp \"{}\" can't colour heights, so the relief is grey", r.name()));
     if let Some(b) = renderer.as_ref().and_then(|r| r.bands().first().copied()) {
         params.insert("band".into(), json!(b + 1));
     }
@@ -298,7 +303,10 @@ fn apply(s: &mut Session, p: &Value) -> CmdResult {
             .into(),
         );
     }
-    Ok(json!({"preset": label}))
+    if let Some(said) = &greyed {
+        s.notify(said.clone(), false);
+    }
+    Ok(json!({"preset": label, "warnings": greyed.into_iter().collect::<Vec<_>>()}))
 }
 
 /// The keys a preset holds ([`LIGHT_DEFAULTS`]).
