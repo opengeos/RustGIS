@@ -198,8 +198,8 @@ pub(super) struct GridPlan {
     label_px: f32,
     vertical: bool,
     labels: Vec<PlannedLabel>,
-    /// The grid's own halo behind its labels and square names, colour and width in points
-    /// (`None` draws none); the whole of it `None` for the usual border.
+    /// `None` for the usual border. For a halo of the grid's own, what it draws behind its labels
+    /// and square names: a colour and a width in points, or `None` when it is off.
     own_halo: Option<Option<(Rgba, f64)>>,
 }
 
