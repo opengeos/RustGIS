@@ -378,14 +378,14 @@ fn a_tilted_view_stacks_by_the_place_that_is_left() {
 /// With no place for one line in sight, a tilted view sets the label at one only two lines fit.
 #[test]
 fn a_tilted_view_keeps_a_label_with_only_a_two_line_place_in_sight() {
-    let mut c = offer(&[(250.0, LabelPlacement::Center), (300.0, LabelPlacement::Center)]);
+    let mut c = offer(&[(250.0, LabelPlacement::Center), (350.0, LabelPlacement::Center)]);
     c.alternatives.iter_mut().for_each(|p| p.two_only = true);
     let c = tilt_candidate(c, &|x, y| (x > 200.0).then_some((x, y))).expect("not dropped");
     let p = place_labels(vec![c.clone()], Vec::new(), 400.0, 200.0, false);
     assert_eq!(p.labels.iter().map(|l| (l.text.as_str(), l.x)).collect::<Vec<_>>(), [(TWO, 250.0)]);
-    // The first taken, the next: every one in sight is tried.
+    // The first taken, the next: every one in sight is tried. (Far enough apart for any font.)
     let p = place_labels(vec![c], vec![blocker(250.0)], 400.0, 200.0, false);
-    assert_eq!(p.labels.get(1).map(|l| (l.text.as_str(), l.x)), Some((TWO, 300.0)));
+    assert_eq!(p.labels.get(1).map(|l| (l.text.as_str(), l.x)), Some((TWO, 350.0)));
 }
 
 /// A lock that took a place on one line replays that place and no other: out of view, nothing, not
