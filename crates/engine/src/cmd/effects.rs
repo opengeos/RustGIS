@@ -156,6 +156,13 @@ fn heat_map(s: &Session, p: &Value, id: u32, mut heat: HeatMap) -> Result<(HeatM
         Some(Value::String(t)) => {
             let ds = &s.map().layer(id).ok_or("no such layer")?.dataset;
             let e = rustgis_data::query::parse_fields(t, ds).map_err(|e| format!("weight doesn't read: {e}"))?;
+            // A field it reads whose name another field shares ignoring case is refused, as other
+            // settings kept by a field's name are (#1955).
+            for (i, f) in ds.fields.iter().enumerate() {
+                if rustgis_data::query::reads_field(&e, i) {
+                    super::edit::kept_field(ds, &f.name, "a heat map's weight")?;
+                }
+            }
             match weighs_nothing(t, &e, ds) {
                 Weighing::Weighs => {}
                 Weighing::Unchecked(named, read) => unchecked = Some((named, read)),

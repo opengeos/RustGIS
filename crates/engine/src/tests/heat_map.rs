@@ -306,3 +306,20 @@ fn an_unchecked_weight_is_said() {
     let said: Vec<String> = s.notices_since(mark).iter().map(|n| n.text.clone()).collect();
     assert!(said.iter().any(|t| t.contains("weight 'fresh * 2' gives no number for the first 100000 points")), "{said:?}");
 }
+
+/// A weight reading a field another shares ignoring case is refused, as other settings kept by a
+/// field's name are (#1955, #882 piece 8b).
+#[test]
+fn a_weight_on_a_case_twin_field_is_refused() {
+    use rustgis_data::{Coord, Dataset, Field, FieldType, Geometry, GeometryType, Value};
+    let mut data =
+        Dataset::new("Twins", GeometryType::Point, vec![Field::new("Visits", FieldType::Double), Field::new("visits", FieldType::Double)]);
+    data.push(Some(Geometry::Point(Coord::new(8.5, 47.4))), vec![Value::Float(1.0), Value::Float(2.0)]);
+    let mut s = Session::new(crate::Project::default());
+    let id = s.map_mut().add_dataset(data);
+    for weight in ["visits", "Visits * 2"] {
+        let err = s.run("layer.aggregation", &json!({"layer": id, "shape": "heatmap", "weight": weight})).unwrap_err().to_string();
+        assert!(err.contains("ignoring case"), "{weight}: {err}");
+    }
+    assert!(heat(&s, "Twins").is_none(), "unchanged");
+}
