@@ -8455,6 +8455,10 @@ fn rock_on_slopes(app: &mut RustGisApp, ui: &mut Ui, layer: u32, rock: Option<Ro
 /// over the histogram of the tones the layer draws before it. Drag a point to move it (the curve
 /// follows in the section; letting go runs `raster.curve` once, one Undo step, and a drag that ends
 /// any other way changes nothing), double-click to add one, right-click a point to remove it.
+/// A curve point being dragged: the channel, the point, the points as dragged, the points it
+/// started from.
+type CurveDrag = (usize, usize, Vec<[u8; 2]>, Vec<[u8; 2]>);
+
 fn raster_curve(
     app: &mut RustGisApp,
     ui: &mut Ui,
@@ -8516,22 +8520,25 @@ fn raster_curve(
                 let y = ((rect.bottom() - q.y) / rect.height().max(1.0) * 255.0).round().clamp(0.0, 255.0);
                 [x as u8, y as u8]
             };
-            // A point being dragged: its channel, which point, and the points as dragged so far. The
-            // layer isn't changed until the drag ends with a release here; one that ends any other way
-            // (the section no longer drawn, the pointer let go elsewhere) is dropped.
-            let drag_key = egui::Id::unique(("curve_drag", map_id, l.id));
-            let mut dragging = ui.data(|m| m.get_temp::<(usize, usize, Vec<[u8; 2]>)>(drag_key)).filter(|(ch, ..)| *ch == picked);
-            if dragging.is_some() && !resp.dragged() && !resp.drag_stopped() {
-                ui.data_mut(|m| m.remove::<(usize, usize, Vec<[u8; 2]>)>(drag_key));
-                dragging = None;
-            }
             // Points added on the straight line change no tone, so the layer holds none: the section
             // keeps them, until the channel has a curve, for the next drag to move.
             let neutral_key = egui::Id::unique(("curve_neutral", map_id, l.id, picked));
             let neutral = ui.data(|m| m.get_temp::<Vec<[u8; 2]>>(neutral_key)).filter(|_| style.curve.points(channel).is_empty());
             let neutral_held = neutral.is_some();
             let shown = neutral.unwrap_or_else(|| style.curve.shown(channel));
-            let points = dragging.as_ref().map_or_else(|| shown.clone(), |(_, _, p)| p.clone());
+            // A point being dragged: its channel, which point, the points as dragged so far, and the
+            // points it started from. The layer isn't changed until the drag ends with a release
+            // here; one that ends any other way (the section no longer drawn, the pointer let go
+            // elsewhere), or whose channel changed meanwhile (a script, Undo), is dropped, so a
+            // release never writes stale points over that change.
+            let drag_key = egui::Id::unique(("curve_drag", map_id, l.id));
+            let mut dragging = ui.data(|m| m.get_temp::<CurveDrag>(drag_key)).filter(|(ch, ..)| *ch == picked);
+            if dragging.as_ref().is_some_and(|(.., base)| *base != shown) || (dragging.is_some() && !resp.dragged() && !resp.drag_stopped())
+            {
+                ui.data_mut(|m| m.remove::<CurveDrag>(drag_key));
+                dragging = None;
+            }
+            let points = dragging.as_ref().map_or_else(|| shown.clone(), |(_, _, p, _)| p.clone());
             let painter = ui.painter_at(rect.expand(1.0));
             painter.rect_filled(rect, CornerRadius::same(2), t.pane);
             // The tones drawn before the curve, as a square root so the few stay visible.
@@ -8628,9 +8635,9 @@ fn raster_curve(
                 && dragging.is_none()
                 && let Some(i) = ui.input(|input| input.pointer.press_origin()).and_then(near)
             {
-                dragging = Some((picked, i, shown.clone()));
+                dragging = Some((picked, i, shown.clone(), shown.clone()));
             }
-            if let Some((_, i, mut moved)) = dragging {
+            if let Some((_, i, mut moved, base)) = dragging {
                 if let Some(q) = resp.interact_pointer_pos() {
                     let [x, y] = from_screen(q);
                     // Kept between its neighbours' inputs, so no two share one.
@@ -8642,13 +8649,13 @@ fn raster_curve(
                 }
                 if resp.drag_stopped() {
                     // Let go over the curve, it is set; anywhere else the drag is dropped.
-                    ui.data_mut(|m| m.remove::<(usize, usize, Vec<[u8; 2]>)>(drag_key));
+                    ui.data_mut(|m| m.remove::<CurveDrag>(drag_key));
                     let inside = resp.interact_pointer_pos().is_some_and(|q| rect.contains(q));
                     if inside && moved != shown {
                         run(app, &moved);
                     }
                 } else {
-                    ui.data_mut(|m| m.insert_temp(drag_key, (picked, i, moved)));
+                    ui.data_mut(|m| m.insert_temp(drag_key, (picked, i, moved, base)));
                 }
             } else if resp.double_clicked()
                 && let Some(q) = resp.interact_pointer_pos()
