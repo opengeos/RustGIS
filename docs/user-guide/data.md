@@ -1797,7 +1797,8 @@ without a curve as the straight line, so the curve moves between RustGIS and an 
 Photoshop joins the points with its own spline, so between points the two can differ by a few
 tones. A project that holds a curve needs a RustGIS that draws one: an older one refuses it.
 A legend's class swatches (Classify, Unique Values, a colour table) show the colours the map draws,
-after brightness, contrast, gamma and the curve; a continuous ramp's bar shows the ramp itself.
+after brightness, contrast, gamma and the curve; the Layers pane's ramp bar shows the ramp itself,
+while a layout's colour bar shows the colours the map draws.
 
 **See-through cells** of an image with an alpha band (RGBA, or grey and alpha) are left out of
 its colour bands' statistics. These are the cells the map draws fully see-through: an alpha of no
