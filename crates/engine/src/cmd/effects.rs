@@ -29,13 +29,14 @@ fn need_polygons(s: &Session) -> Option<&'static str> {
 
 /// The field a heat map's weight is, when it is a bare field none of whose values reads as a
 /// number (a text field of names, a date field): every point would weigh nothing and the map stay
-/// blank. A text field holding numbers ("12") weighs, so it isn't named. The first 10,000 values
-/// that aren't empty decide.
+/// blank. A text field holding numbers ("12") weighs, so it isn't named, nor a field with no
+/// values yet (a new layer). The scan stops at the first number, so only a field of no numbers is
+/// read to its end: a column of text that fails at its first letter, a few milliseconds a million
+/// rows.
 pub(crate) fn weighs_nothing<'a>(e: &rustgis_data::query::Expr, ds: &'a rustgis_data::Dataset) -> Option<&'a str> {
     let rustgis_data::query::Expr::Field(i) = *e else { return None };
     let f = ds.fields.get(i).filter(|f| !f.ty.is_numeric())?;
-    let mut values = ds.features.iter().filter_map(|r| r.attrs.get(i)).filter(|v| !v.is_null()).take(10_000).peekable();
-    // A field with no values yet (a new layer) isn't judged.
+    let mut values = ds.features.rows().map(|r| r.value(i)).filter(|v| !v.is_null()).peekable();
     values.peek()?;
     (!values.any(|v| v.as_f64().is_some())).then_some(f.name.as_str())
 }
@@ -43,6 +44,9 @@ pub(crate) fn weighs_nothing<'a>(e: &rustgis_data::query::Expr, ds: &'a rustgis_
 /// The heat map `layer.aggregation` sets on layer `id`: `heat` (the layer's current one, else
 /// the default) with the keys `p` gives.
 fn heat_map(s: &Session, p: &Value, id: u32, mut heat: HeatMap) -> Result<HeatMap, String> {
+    // A heat map opened out of range (edited by hand) starts from what it draws with, so changing
+    // only its colours works and keeps those values.
+    (heat.radius, heat.max) = (heat.drawn_radius(), heat.drawn_max());
     match p.get("radiusUnit") {
         None | Some(Value::Null) => {}
         Some(Value::String(u)) => match u.as_str() {
@@ -172,7 +176,7 @@ pub fn commands() -> Vec<C> {
         .effects(crate::policy::Effects::NONE)
         .when(need_feature_layer)
         .params(
-            r#"{"layer"?, "shape": "hexagon"|"square"|"heatmap"|"none", "size"?: points (bins: 4 to 400, default 24), "radius"?: (heatmap: the kernel's radius; 1 to 200 points, or 0.01 to 1000000 metres; default 20 points), "radiusUnit"?: "points"|"metres" (heatmap: points stay the same size on the screen at every zoom, metres cover the same ground), "weight"?: a numeric field or an expression|null (heatmap: each point's weight; a point whose weight is no number, or below 0, adds nothing; null: 1 each), "max"?: number|null (heatmap: the density drawn at the ramp's end, a lone point of weight 1 giving 1 at its centre; null: the densest place in the view), "ramp"?: colour ramp name (heatmap: default Inferno)} (heatmap: a key left out keeps the layer's current heat map setting)"#,
+            r#"{"layer"?, "shape": "hexagon"|"square"|"heatmap"|"none", "size"?: points (bins: 4 to 400, default 24), "radius"?: (heatmap: the kernel's radius; 1 to 200 points, or 0.01 to 1000000 metres; default 20 points), "radiusUnit"?: "points"|"metres" (heatmap: points stay the same size on the screen at every zoom, metres cover the same ground), "weight"?: expression|null (heatmap: each point's weight, in the language of queries: a numeric field's name, quoted when it holds a space ("\"Pop total\""), or an expression of fields; a field none of whose values reads as a number is refused; a point whose weight is no number, or below 0, adds nothing; null: 1 each), "max"?: number|null (heatmap: the density drawn at the ramp's end, a lone point of weight 1 giving 1 at its centre; null: the densest place in the view), "ramp"?: colour ramp name (heatmap: default Inferno)} (heatmap: a key left out keeps the layer's current heat map setting)"#,
         ),
         C::new("layer.extrusion", "Layer Extrusion", "Style › Extrusion", extrusion)
             .roles(&[])

@@ -242,19 +242,20 @@ impl HeatGrid {
     /// fifth fading in from transparent; a cell with no heat stays clear.
     pub fn draw(&self, pm: &mut Canvas, heat: &HeatMap) {
         let sums = self.densities();
-        let top = heat.drawn_max().map_or_else(|| sums.iter().copied().fold(0.0, f32::max), |m| m as f32);
+        // In f64: a fixed maximum below f32's range (1e-50) still reads as above 0.
+        let top = heat.drawn_max().unwrap_or_else(|| sums.iter().copied().fold(0.0, f32::max) as f64);
         if !(top.is_finite() && top > 0.0) {
             return;
         }
         let Some(mut cells) = Pixmap::new(self.cols as u32, self.rows as u32) else { return };
         let mut any = false;
         for (px, &v) in cells.pixels_mut().iter_mut().zip(&sums) {
-            let t = (v / top).min(1.0);
+            let t = (v as f64 / top).min(1.0);
             if t <= 0.0 {
                 continue;
             }
-            let c = heat.ramp.at(t as f64);
-            let a = (c.0[3] as f32 * (t / 0.2).min(1.0)).round() as u8;
+            let c = heat.ramp.at(t);
+            let a = (c.0[3] as f64 * (t / 0.2).min(1.0)).round() as u8;
             let pre = |v: u8| ((v as u16 * a as u16 + 127) / 255) as u8;
             if let Some(p) = tiny_skia::PremultipliedColorU8::from_rgba(pre(c.0[0]), pre(c.0[1]), pre(c.0[2]), a) {
                 *px = p;

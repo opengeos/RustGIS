@@ -43418,6 +43418,7 @@ fn expression_keys_are_marked_by_their_type() {
         "labels.by text",
         "labels.class.add where",
         "labels.class.update where",
+        "layer.aggregation weight",
         "layer.definitionQuery where",
         "layer.symbolBy angle",
         "layer.symbolBy fill",
@@ -46859,6 +46860,12 @@ fn ogc_refresh_clears_a_heat_map_weight_whose_field_goes() {
     assert_eq!(said(&s), 1);
     s.run("edit.undo", &Value::Null).unwrap();
     assert_eq!(weight(&s).as_deref(), Some("value * 2"), "undo brings it back");
+    // A field the service now gives as text with no numbers weighs nothing either: cleared, said.
+    s.run("layer.aggregation", &json!({"layer":layer, "shape":"heatmap", "weight":"value"})).unwrap();
+    server.set(ITEMS, &features(json!({"name":"Place", "value":"twelve"})));
+    s.run("service.refresh", &json!({"group":group})).unwrap();
+    assert_eq!(weight(&s), None);
+    assert_eq!(said(&s), 2);
 }
 
 #[test]

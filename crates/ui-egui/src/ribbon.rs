@@ -4894,7 +4894,9 @@ fn heat_map_controls(app: &mut RustGisApp, ui: &mut Ui, id: u32, heat: &rustgis_
     };
     ui.horizontal(|ui| {
         let input_label = ui.label(tl!("Radius"));
-        let mut r = heat.radius;
+        // The radius drawn: a stored one out of range (edited by hand) shows as held.
+        let shown = heat.drawn_radius();
+        let mut r = shown;
         let drag = Dragged::lend(ui, egui::Id::unique(("heat_radius", id)), &mut r);
         let (lo, hi) = if heat.metres { HEAT_RADIUS_METRES } else { HEAT_RADIUS_POINTS };
         let resp = ui
@@ -4906,7 +4908,7 @@ fn heat_map_controls(app: &mut RustGisApp, ui: &mut Ui, id: u32, heat: &rustgis_
                     .suffix(if heat.metres { " m" } else { " pt" }),
             )
             .labelled_by(input_label.id);
-        if drag.settled(ui, &resp, &mut r) && r != heat.radius {
+        if drag.settled(ui, &resp, &mut r) && r != shown {
             set(app, json!({"radius": r}));
         }
     });
@@ -4937,7 +4939,9 @@ fn heat_map_controls(app: &mut RustGisApp, ui: &mut Ui, id: u32, heat: &rustgis_
             }
         }
     });
-    let mut fixed = heat.max.is_some();
+    // The maximum drawn: a stored one that isn't above 0 shows as the densest place.
+    let drawn_max = heat.drawn_max();
+    let mut fixed = drawn_max.is_some();
     if ui
         .checkbox(&mut fixed, tl!("Fixed maximum"))
         .on_hover_text(tl!(
@@ -4947,13 +4951,20 @@ fn heat_map_controls(app: &mut RustGisApp, ui: &mut Ui, id: u32, heat: &rustgis_
     {
         set(app, json!({"max": if fixed { json!(1.0) } else { json!(null) }}));
     }
-    if let Some(m) = heat.max {
+    if let Some(m) = drawn_max {
         ui.horizontal(|ui| {
             let input_label = ui.label(tl!("Maximum"));
             let mut v = m;
             let drag = Dragged::lend(ui, egui::Id::unique(("heat_max", id)), &mut v);
             let resp = ui
-                .add(egui::DragValue::new(&mut v).update_while_editing(false).range(1e-9..=1e12).speed(m * 0.02))
+                .add(
+                    egui::DragValue::new(&mut v)
+                        .update_while_editing(false)
+                        .range(1e-9..=1e12)
+                        // A stored maximum past the drag's range (set by command) shows as it is.
+                        .clamp_existing_to_range(false)
+                        .speed(m * 0.02),
+                )
                 .labelled_by(input_label.id)
                 .on_hover_text(tl!("A lone point of weight 1 gives 1 at its centre."));
             if drag.settled(ui, &resp, &mut v) && v != m {

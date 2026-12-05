@@ -998,12 +998,14 @@ fn add_heat(
     geoms: &[Option<&Geometry>],
     rows: &[bool],
     weight: Option<&str>,
+    env: &Env,
 ) {
     match weight.map(|text| rustgis_data::query::parse_fields(text, ds)) {
         None => grid.add(ctx, geoms, rows, |_| Some(1.0)),
         Some(Ok(e)) => {
-            let env = rustgis_data::query::Env::default();
-            grid.add(ctx, geoms, rows, |row| rustgis_data::query::value(&e, ds, row, &env).as_f64().map(|v| v as f32));
+            // The chunk's own environment: `@row_number` counts from the layer's first row however
+            // it is read, and `@map_scale` is the drawing's.
+            grid.add(ctx, geoms, rows, |row| rustgis_data::query::value(&e, ds, row, env).as_f64().map(|v| v as f32));
         }
         Some(Err(_)) => {}
     }
@@ -6232,6 +6234,8 @@ fn render_frame(
             // Everything below only reads the layer: borrow rather than copy its data each frame.
             let layer: &rustgis_map::Layer = layer;
             // Its symbol by expression, compiled once for the drawing (none: the layer's own).
+            // A heat map's weight reads the chunk's environment too (`@row_number`, `@map_scale`).
+            let heat_env = layer.aggregation.as_ref().and_then(|a| a.heat.as_ref()).map(|_| chunk_style_env.clone());
             let styler = layer.styler_with(chunk_style_env);
             // A label is named by its feature's id, not its row: a lock holds through edits that
             // move rows (#1046).
@@ -6450,8 +6454,9 @@ fn render_frame(
                         if heat_grid.is_none() {
                             heat_grid = effects::HeatGrid::new((w, h), radius_px as f32);
                         }
-                        if let Some(grid) = &mut heat_grid {
-                            add_heat(grid, ctx, ds_ptr, &geoms, &rows, heat.weight.as_deref());
+                        // (`heat_env` is there whenever the layer has a heat map.)
+                        if let (Some(grid), Some(env)) = (&mut heat_grid, &heat_env) {
+                            add_heat(grid, ctx, ds_ptr, &geoms, &rows, heat.weight.as_deref(), env);
                         }
                     } else {
                         bins.add((w, h), ctx, &geoms, &rows, a);

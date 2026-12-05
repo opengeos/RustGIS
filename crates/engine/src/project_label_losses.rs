@@ -409,13 +409,18 @@ pub(crate) fn hidden<'a>(layers: impl Iterator<Item = &'a rustgis_map::Layer>) -
             names(&binned)
         ));
     }
-    // A heat map edited by hand out of range is drawn with its radius held to the range and the
-    // densest place as its maximum; a weight that doesn't read weighs nothing (#882 piece 8b).
-    let (mut adjusted, mut unweighed) = (Vec::new(), Vec::new());
+    // A heat map edited by hand out of range is drawn with its radius held to the range, and a
+    // fixed maximum that isn't above 0 gives way to the densest place; each is said on its own,
+    // and kept as saved until the heat map is next changed. A weight that doesn't read weighs
+    // nothing (#882 piece 8b).
+    let (mut radius_held, mut max_dropped, mut unweighed) = (Vec::new(), Vec::new(), Vec::new());
     for l in &all {
         let Some(h) = l.aggregation.as_ref().and_then(|a| a.heat.as_ref()) else { continue };
-        if h.check().is_err() {
-            adjusted.push(&l.name);
+        if h.drawn_radius().to_bits() != h.radius.to_bits() {
+            radius_held.push(&l.name);
+        }
+        if h.max.is_some() && h.drawn_max().is_none() {
+            max_dropped.push(&l.name);
         }
         let reads = h.weight.as_deref().map(|w| rustgis_data::query::parse_fields(w, &l.dataset));
         if reads.as_ref().is_some_and(|r| r.as_ref().map_or(true, |e| crate::cmd::effects::weighs_nothing(e, &l.dataset).is_some())) {
@@ -423,11 +428,18 @@ pub(crate) fn hidden<'a>(layers: impl Iterator<Item = &'a rustgis_map::Layer>) -
         }
     }
     let mut heat_notes = Vec::new();
-    if !adjusted.is_empty() {
+    if !radius_held.is_empty() {
         heat_notes.push(format!(
-            "{} layer(s) ({}): the heat map's radius or maximum is out of range, so it is drawn with the radius held to its range and the densest place as its maximum",
-            adjusted.len(),
-            names(&adjusted)
+            "{} layer(s) ({}): the heat map's radius is out of range, so it is drawn with the radius held to its range (the next change to the heat map keeps that radius)",
+            radius_held.len(),
+            names(&radius_held)
+        ));
+    }
+    if !max_dropped.is_empty() {
+        heat_notes.push(format!(
+            "{} layer(s) ({}): the heat map's fixed maximum isn't a number above 0, so the densest place in the view is its maximum (the next change to the heat map saves that)",
+            max_dropped.len(),
+            names(&max_dropped)
         ));
     }
     if !unweighed.is_empty() {

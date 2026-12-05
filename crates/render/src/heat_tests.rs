@@ -75,6 +75,15 @@ fn a_fixed_maximum_dims_a_lighter_point() {
 }
 
 #[test]
+fn a_fixed_maximum_below_f32s_range_still_draws() {
+    // 1e-50 is above 0 as the command takes it: the point reaches the ramp's end.
+    let mut m = one_point(HeatMap { max: Some(1e-50), ..HeatMap::default() }, 1.0);
+    let c = render(&mut m, &view(10.0)).unwrap().pixmap.pixels()[100 * 200 + 100];
+    let end = rustgis_map::Ramp::Inferno.at(1.0);
+    assert!(c.alpha() == 255 && c.green().abs_diff(end.0[1]) < 8, "{c:?}");
+}
+
+#[test]
 fn a_radius_in_points_keeps_its_size_and_one_in_metres_its_ground() {
     let points = HeatMap { radius: 20.0, ..HeatMap::default() };
     let metres = HeatMap { radius: 200.0, metres: true, ..HeatMap::default() };

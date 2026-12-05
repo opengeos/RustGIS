@@ -217,7 +217,8 @@ fn complete_chunks_accumulate_a_heat_map_across_boundaries() {
     let mut m = Map::new("test");
     m.add_dataset(ds);
     m.camera = Camera::new(Coord::new(0.0, 0.0), 30.0);
-    let heat = rustgis_map::effects::HeatMap { radius: 12.0, ..Default::default() };
+    // Weighed by `@row_number`, which keeps its place in the layer in every chunk.
+    let heat = rustgis_map::effects::HeatMap { radius: 12.0, weight: Some("@row_number".into()), ..Default::default() };
     m.layers[0].aggregation =
         Some(rustgis_map::effects::Aggregation { heat: Some(heat), ..rustgis_map::effects::Aggregation::bins(true, 24.0) });
     let view = View { width: 320.0, height: 240.0, pixels_per_point: 1.0, camera: m.camera, sky: false };

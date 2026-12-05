@@ -208,8 +208,29 @@ fn a_hand_edited_heat_map_is_said_on_open() {
     heat["weight"] = json!("nope * 2");
     let mut p = Project::from_json(&text.to_string()).unwrap();
     let said: Vec<String> = p.take_read_notices(&crate::project::ALL_PARTS).into_iter().map(|n| n.text.english()).collect();
-    assert!(said.iter().any(|t| t.contains("radius or maximum is out of range")), "{said:?}");
+    assert!(said.iter().any(|t| t.contains("radius is out of range")), "{said:?}");
+    assert!(said.iter().any(|t| t.contains("fixed maximum isn't a number above 0")), "{said:?}");
     assert!(said.iter().any(|t| t.contains("weight doesn't read") && t.contains("nothing is drawn")), "{said:?}");
     let h = p.maps[0].layers[0].aggregation.as_ref().and_then(|a| a.heat.clone()).unwrap();
     assert_eq!((h.drawn_radius(), h.drawn_max()), (rustgis_map::effects::HEAT_RADIUS_POINTS.0, None));
+    // Kept as saved until the heat map is next changed; changing only its colours then works and
+    // stores what it draws with.
+    assert_eq!((h.radius, h.max), (0.0, Some(-3.0)));
+    let mut s = Session::new(p);
+    let layer = s.map().layers[0].name.clone();
+    s.run("layer.aggregation", &json!({"layer": layer, "shape": "heatmap", "ramp": "Viridis", "weight": null})).unwrap();
+    let h = s.map().layers[0].aggregation.as_ref().and_then(|a| a.heat.clone()).unwrap();
+    assert_eq!((h.radius, h.max), (rustgis_map::effects::HEAT_RADIUS_POINTS.0, None));
+}
+
+/// A radius out of range alone leaves a valid fixed maximum unsaid (#882 piece 8b).
+#[test]
+fn only_the_value_out_of_range_is_said() {
+    let mut text: serde_json::Value = serde_json::from_str(include_str!("../../../../schema/fixtures/heat_map.rgis")).unwrap();
+    text["maps"][0]["layers"][0]["aggregation"]["heat"]["radius"] = json!(-1.0);
+    let mut p = Project::from_json(&text.to_string()).unwrap();
+    let said: Vec<String> = p.take_read_notices(&crate::project::ALL_PARTS).into_iter().map(|n| n.text.english()).collect();
+    assert!(said.iter().any(|t| t.contains("radius is out of range")), "{said:?}");
+    assert!(!said.iter().any(|t| t.contains("maximum")), "{said:?}");
+    assert_eq!(p.maps[0].layers[0].aggregation.as_ref().and_then(|a| a.heat.as_ref()?.drawn_max()), Some(4.0));
 }
