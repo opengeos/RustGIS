@@ -269,7 +269,8 @@ fn level_row(
     // A line each for the size and weight, the check and the colour button: more beside each other
     // don't fit the pane's width, and a wrapped row inside the grid is drawn over the next.
     ui.vertical(|ui| {
-        ui.horizontal(|ui| {
+        // The weight goes under the size where the two don't fit side by side (#3757).
+        ui.horizontal_wrapped(|ui| {
             let current = level.size.unwrap_or(1.0) * 100.0;
             let mut percent = current;
             let drag = Dragged::lend(ui, drag_key, &mut percent);
@@ -287,6 +288,8 @@ fn level_row(
             let r = egui::ComboBox::from_id_salt(("legend_weight", id, bold_key))
                 .selected_text(shown)
                 .width(64.0)
+                // Whole on the line it lands on, not broken inside the box.
+                .wrap_mode(egui::TextWrapMode::Extend)
                 .show_ui(ui, |ui| {
                     for (bold, name) in weights {
                         if ui.selectable_label(level.bold == bold, name).clicked() && level.bold != bold {
