@@ -148,6 +148,10 @@ fn check_name(name: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// The keys of [`LIGHT_DEFAULTS`] that are numbers.
+const NUMBERS: &[&str] =
+    &["azimuth", "altitude", "zFactor", "shadow", "shadowSoftness", "sky", "fill", "ambient", "aerial", "terrain", "generalize", "texture"];
+
 /// The keys an object setting of a preset holds: `flats` and `rock`, with their defaults.
 fn object_defaults(key: &str) -> Option<Vec<(&'static str, Value)>> {
     match key {
@@ -207,6 +211,12 @@ fn apply(s: &mut Session, p: &Value) -> CmdResult {
     let mut unknown: Vec<String> = Vec::new();
     for (key, default) in LIGHT_DEFAULTS {
         let value = settings.get(*key).filter(|v| !v.is_null()).cloned().unwrap_or_else(default);
+        // A light `raster.symbology` reads as a number that isn't one would leave the layer's own
+        // value, so the same preset would light layers differently: refused by name.
+        let number = |v: &Value| v.is_number() || v.as_str().is_some_and(|t| t.trim().parse::<f64>().is_ok());
+        if NUMBERS.contains(key) && !value.is_null() && !number(&value) {
+            return Err(format!("relief preset \"{label}\": \"{key}\" must be a number, or null for its default"));
+        }
         // An object's keys left out or null go to their defaults too, not to the layer's.
         let value = match (value, object_defaults(key)) {
             (Value::Object(mut given), Some(defaults)) => {
@@ -344,7 +354,11 @@ fn save(s: &mut Session, p: &Value) -> CmdResult {
             .ok_or_else(|| format!("{} isn't drawn as a Shaded Relief: a preset is a relief's light", l.name))?;
         // An entry this version passes over keeps its name: replacing it would lose what a newer
         // RustGIS saved there.
-        if let Some(held) = unread.keys().find(|k| same(k, &name)) {
+        // Only where no kept preset holds the name: saving over one's own preset replaces it, and
+        // the entry passed over stays as it was either way.
+        if !saved.keys().any(|k| same(k, &name))
+            && let Some(held) = unread.keys().find(|k| same(k, &name))
+        {
             return Err(format!(
                 "\"{held}\" is the name of a saved relief preset this version can't use (a newer RustGIS may have saved it): it is kept as it is, so pick another name"
             ));
@@ -352,7 +366,10 @@ fn save(s: &mut Session, p: &Value) -> CmdResult {
         match saved.keys().find(|k| same(k, &name)).cloned() {
             Some(old) => {
                 saved.remove(&old);
-                warnings.push(format!("the relief preset saved as \"{old}\" is replaced"));
+                let said = format!("the relief preset saved as \"{old}\" is replaced");
+                // Said where it happens too: the Save button keeps no answer.
+                s.notify(said.clone(), false);
+                warnings.push(said);
             }
             // Presets passed over at the limit count too: the preferences never hold more usable
             // ones than are read back, and none is dropped to make room.

@@ -4450,11 +4450,26 @@ impl RustGisApp {
             // The pane names the layer by its id, which another map's layer can have: the step
             // names it as a replay finds it, unless another layer of the map shares that name
             // (case aside), when a name would replay on the first of them and the id is kept.
+            // A name another layer shares would replay on the first of them; an id may name another
+            // layer on another map: the id is kept, and that is said, once a recording for each name.
             let map = self.session.map();
             let named = params.get("layer").and_then(Value::as_u64).and_then(|id| u32::try_from(id).ok()).and_then(|id| map.layer(id));
-            let unique = named.filter(|l| map.layers.iter().filter(|o| o.name.to_lowercase() == l.name.to_lowercase()).count() == 1);
-            if let (Some(o), Some(l)) = (again.as_object_mut(), unique) {
-                o.insert("layer".into(), json!(l.name));
+            let shared = named.filter(|l| map.layers.iter().filter(|o| o.name.to_lowercase() == l.name.to_lowercase()).count() > 1);
+            match (named.map(|l| l.name.clone()), shared.is_some()) {
+                (Some(name), false) => {
+                    if let Some(o) = again.as_object_mut() {
+                        o.insert("layer".into(), json!(name));
+                    }
+                }
+                (Some(name), true) if !self.ws.recording_shared_said.contains(&name) => {
+                    let text = crate::i18n::fmt(
+                        "Two layers are named {name}: the step names this one by its number, which may be another layer's when it replays on another map. Rename one to tell them apart.",
+                        &[("name", &name)],
+                    );
+                    self.session.notify(text, false);
+                    self.ws.recording_shared_said.push(name);
+                }
+                _ => {}
             }
             finished = again;
             (id, &finished)
@@ -9800,7 +9815,7 @@ mod record_tests {
         app.save_relief_presets();
         let again = start(&prefs);
         let held: Vec<String> = again.session.relief_presets.keys().chain(again.session.relief_presets_unread.keys()).cloned().collect();
-        assert_eq!(held.len(), 51, "49 kept, the one past the limit and the unusable one: none dropped");
+        assert_eq!(held.len(), 51, "50 kept (the one past the limit read in the room freed) and the unusable one: none dropped");
         assert!(again.session.relief_presets.contains_key("zOver"), "room now: the one past the limit is read");
         assert_eq!(again.session.relief_presets_unread.get("Bad"), Some(&json!(3)), "kept as it was");
     }
@@ -9835,6 +9850,7 @@ mod record_tests {
         app.record_step("raster.reliefPreset", &json!({"layer": second, "preset": "alpine"}), None);
         let steps = app.ws.recording.as_deref().unwrap_or_default();
         assert_eq!(steps.first().map(|s| s.params["layer"].clone()), Some(json!(second)));
+        assert!(app.session.notices.iter().any(|n| n.text.contains("by its number")), "the id kept is said");
     }
 
     /// A background run's `gp.finish` is recorded as the `gp.run` it finished.

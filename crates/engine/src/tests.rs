@@ -8900,6 +8900,40 @@ fn relief_presets_never_overwrite_what_this_version_passed_over() {
     assert!(text.contains("Newer One") && text.contains("glow"), "{text}");
     // Names are the same, case aside, beyond ASCII too.
     assert!(crate::cmd::relief_presets::same("Ação", "AÇÃO"));
+    // Saving over one's own kept preset works though an entry passed over has its name too; that
+    // entry stays as it was, and the replacement is said, not only answered.
+    s.relief_presets.insert("Mine".into(), json!({"altitude": 1}));
+    s.relief_presets_unread.insert("mine".into(), json!({"glow": 2}));
+    s.relief_presets.remove("p5");
+    let mark = s.notices.len();
+    s.run("raster.saveReliefPreset", &json!({"save": "Mine"})).unwrap();
+    assert_eq!(s.relief_presets_unread.get("mine"), Some(&json!({"glow": 2})));
+    assert!(s.relief_presets.get("Mine").is_some_and(|v| v.get("altitude") != Some(&json!(1))), "replaced with the layer's light");
+    assert!(s.notices[mark..].iter().any(|n| n.text.contains("is replaced")), "{:?}", &s.notices[mark..]);
+}
+
+/// A light that isn't a number in a preset is refused by name, not left to the layer's value; a
+/// script run on a copy of the session applies a preset saved here (#3150).
+#[test]
+fn relief_presets_refuse_lights_that_arent_numbers_and_reach_scripts() {
+    use crate::cmd::reads::{read_ahead, read_land};
+    use rustgis_analysis::control::Control;
+    let mut s = with_raster();
+    s.run("raster.symbology", &json!({"type": "shadedRelief", "shadow": 0.7})).unwrap();
+    for key in ["shadow", "sky", "fill", "azimuth"] {
+        let e = s.run("raster.reliefPreset", &json!({"preset": "x", "settings": { key: "dark" }})).unwrap_err();
+        assert!(e.contains(&format!("\"{key}\"")) && e.contains("must be a number"), "{key}: {e}");
+    }
+    s.run("raster.reliefPreset", &json!({"preset": "x", "settings": {"shadow": "0.4"}})).unwrap();
+    s.relief_presets.insert("Mine".into(), json!({"altitude": 12}));
+    let p = json!({"script": "raster.reliefPreset {\"preset\": \"Mine\"}"});
+    let read = read_ahead(&mut s, "script.run", &p).unwrap().run(&Control::stoppable()).unwrap();
+    read_land(&mut s, read).unwrap();
+    let altitude = s.map().layers.iter().find_map(|l| l.raster.as_ref()).map(|r| match r.style.renderer {
+        rustgis_map::RasterRenderer::ShadedRelief { altitude, .. } => altitude,
+        _ => 0.0,
+    });
+    assert_eq!(altitude, Some(12.0), "the saved preset reached the copy");
 }
 
 /// Shaded Relief's aerial perspective (#3141) is set, kept when left out, refused by name outside 0
