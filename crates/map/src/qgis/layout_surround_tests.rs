@@ -670,3 +670,42 @@ fn what_doesnt_turn_comes_in_upright() {
     let notes = &p.layouts[0].pictures[0].notes;
     assert!(notes.contains(&"pictures whose image is turned inside their box, drawn upright"), "{notes:?}");
 }
+
+/// A scale bar of QGIS's fixed division length (`segmentSizeMode` 0, or none, its default) keeps
+/// it (#3741), in its units or in metres where RustGIS chooses the units, and says nothing of its
+/// division values; a fitted one, or one in degrees, is said as before.
+#[test]
+fn a_fixed_division_length_is_kept() {
+    let one = |attrs: &str| {
+        let mut report = Report::default();
+        let p = read(&layout(PAGE, &(map("{m}", 10.0, 0, "") + &bar("{m}", attrs, BAR_COLOURS))), &mut report);
+        let kind = bars(&p.layouts[0].layout)[0].kind.clone();
+        let value = match kind {
+            ElementKind::ScaleBar { division_value, .. } => division_value,
+            _ => None,
+        };
+        (value, said(&report, "division values"))
+    };
+    let kept = [
+        (r#"style="Single Box" segmentSizeMode="0" numUnitsPerSegment="2.5" unitType="km" numSegments="2""#, 2.5),
+        (r#"style="Single Box" numUnitsPerSegment="500" unitType="meters""#, 500.0),
+        (r#"style="Single Box" segmentSizeMode="0" numUnitsPerSegment="1" unitType="nautical miles""#, 1852.0),
+    ];
+    for (attrs, value) in kept {
+        let (got, values_said) = one(attrs);
+        assert_eq!(got, Some(value), "{attrs}");
+        assert!(!values_said, "{attrs}");
+    }
+    let fitted = [
+        r#"style="Single Box" segmentSizeMode="1" numUnitsPerSegment="500" unitType="meters""#,
+        r#"style="Single Box" segmentSizeMode="0" numUnitsPerSegment="0.5" unitType="degrees""#,
+        r#"style="Single Box" segmentSizeMode="0" numUnitsPerSegment="0" unitType="meters""#,
+        r#"style="Single Box" segmentSizeMode="0" numUnitsPerSegment="5e9" unitType="meters""#,
+        r#"style="Single Box" segmentSizeMode="0" unitType="meters""#,
+    ];
+    for attrs in fitted {
+        let (got, values_said) = one(attrs);
+        assert_eq!(got, None, "{attrs}");
+        assert!(values_said, "{attrs}");
+    }
+}

@@ -301,7 +301,8 @@ pub(super) struct Tally {
     numeric_sizes: usize,
     overviews_off: usize,
     /// Scale bars as RustGIS's nearest: their style, colours, units, divisions (past RustGIS's),
-    /// subdivisions, fixed division values, placement, and text sizes (past a layout's).
+    /// subdivisions, division values chosen anew (a fitted bar's, or a fixed one RustGIS can't
+    /// keep), placement, and text sizes (past a layout's).
     bar_styles: usize,
     bar_colors: usize,
     bar_units: usize,
