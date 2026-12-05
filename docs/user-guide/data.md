@@ -1931,10 +1931,10 @@ the Swiss school do. A ridge or scarp running along the light is lit equally on 
 vanishes; with this setting the light turns toward its face, or its back, whichever is nearer the
 sun's azimuth, by at most that many degrees, so one flank comes out lit and the other shaded. The
 landforms are read from the heights generalised with a Gaussian of 8 cells, so gullies don't turn
-the light. Before smoothing, the turn is full on generalised slopes of 10° or more and less on
-gentler ground (flat ground keeps the sun's azimuth); it is then smoothed over 4 cells, so the light
-changes gradually, and near a slope flat ground can take a little of its turn while a steep cell
-beside gentler ground can turn a little less. On
+the light. Each cell's landform axis is weighted by its generalised slope (fully from 10°, not at
+all on flat ground) and the axes are smoothed with that weight, so gentle ground follows the slopes
+around it; the turn is worked out from them, at most the setting where a landform runs along the
+light, and smoothed over 4 cells, so the light changes gradually. On
 a ridge exactly along the light either turn serves, and the light may turn either way. The method
 follows Marston and Jenny (2015, *Improving the representation of major landforms in analytical
 relief shading*). The fill light turns with the sun; cast shadows keep the sun's own azimuth. Up to

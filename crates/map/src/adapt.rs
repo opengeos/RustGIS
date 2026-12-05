@@ -93,6 +93,19 @@ fn turn_weighted(azimuth: f64, aspect: f64, weight: f64, adapt: f64) -> f64 {
 /// Cells below which the work stays on one thread: starting threads costs more.
 const ONE_THREAD_BELOW: usize = 64 * 1024;
 
+/// The threads [`turns`] works on for `r` when `threads` are asked for: one below
+/// [`ONE_THREAD_BELOW`] cells, and no more than the line buffers of the longest lines (three padded
+/// `f64` lines a thread) fit in [`rustgis_data::memory::thread_scratch`] beyond the first's.
+fn workers(r: &Raster, threads: usize) -> usize {
+    let (w, h) = (r.width as usize, r.height as usize);
+    if w.saturating_mul(h) < ONE_THREAD_BELOW {
+        return 1;
+    }
+    let reach: usize = box_radii(MAJOR_SIGMA).iter().sum();
+    let per_thread = w.max(h).saturating_add(2 * reach).saturating_mul(24).max(1);
+    threads.clamp(1, 1 + rustgis_data::memory::thread_scratch() / per_thread)
+}
+
 /// What the work plans for when the memory isn't known: 768 MiB.
 const FLOOR: usize = 768 << 20;
 
@@ -106,7 +119,7 @@ const FLOOR: usize = 768 << 20;
 pub fn turns_bytes(r: &Raster, threads: usize) -> usize {
     let (w, h) = (r.width as usize, r.height as usize);
     let cells = w.saturating_mul(h);
-    let threads = if cells < ONE_THREAD_BELOW { 1 } else { threads.max(1) };
+    let threads = workers(r, threads);
     let reach: usize = box_radii(MAJOR_SIGMA).iter().sum();
     let lines = [(w, h), (h, w)]
         .into_iter()
@@ -122,7 +135,8 @@ pub fn turns_bytes(r: &Raster, threads: usize) -> usize {
 /// that are no data or masked, and every cell when `adapt` is 0, have none. It holds what
 /// [`turns_bytes`] counts (about 6 times a `Float32` band for most grids) and refuses past what
 /// [`rustgis_data::memory::planned`] gives ([`Unlit::TurnsTooLarge`]). Lines are split over up to
-/// `threads` threads, each the same as on one, and it looks at `stop` and the run's Cancel
+/// `threads` threads, as many as their line buffers fit in the threads' scratch memory, each the
+/// same as on one, and it looks at `stop` and the run's Cancel
 /// ([`rustgis_data::progress`]) between lines.
 pub fn turns(
     r: &Raster,
@@ -159,7 +173,7 @@ fn turns_within(
     let Some(data) = r.bands.get(band).and_then(|b| b.data.get(..cells)).filter(|_| adapt > 0.0 && w > 0) else {
         return Ok(out);
     };
-    let threads = if cells < ONE_THREAD_BELOW { 1 } else { threads.max(1) };
+    let threads = workers(r, threads);
     let check = || if stop.load(Ordering::Relaxed) || rustgis_data::progress::check().is_err() { Err(Unlit::Stopped) } else { Ok(()) };
     check()?;
     // The heights, NaN where no data or masked.
@@ -441,6 +455,13 @@ mod tests {
         assert_eq!((line.capacity(), buf.capacity(), tmp.capacity()), held);
         assert_eq!(held, (n, padded, padded));
         assert!(8 * (held.0 + held.1 + held.2) <= 24 * padded);
+        // However many threads are asked for, no more than their line buffers fit in the threads'
+        // scratch memory beyond the first's; a small grid stays on one.
+        let budget = 1 + rustgis_data::memory::thread_scratch() / (24 * padded);
+        assert_eq!(workers(&row, 1_000_000), budget.min(1_000_000));
+        assert_eq!(workers(&row, 2), 2.min(budget));
+        assert_eq!(workers(&square, 8), 8);
+        assert_eq!(workers(&ridge("adapt-small", 40), 8), 1);
     }
 
     fn r_value(r: &Raster, c: usize, row: usize) -> f32 {
