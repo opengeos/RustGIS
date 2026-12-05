@@ -895,8 +895,9 @@ Turn labels on per layer (Labeling › Labels › **Label**), then:
   those fail too does a callout move it, on one line, and View Unplaced shows it on one line. Text
   of one word, or already on several lines (wrapping, or a line break in the value), isn't
   stacked, nor a label moved by hand, square to a line or along a guide, or of a class showing all
-  labels. Off by default: a label that now fits can take the place a less important one had. Lock
-  keeps it stacked where it was; removing duplicates compares the text on one line
+  labels (Labeling pane › Position › **Stack the text on two lines when it doesn't fit**, for
+  point layers). Off by default: a label that now fits can take the place a less important one
+  had. Lock keeps it stacked where it was; removing duplicates compares the text on one line
   (`labels.placement={"layer": "Cities", "stack": true}`).
 - **Other places inside polygons**: a polygon's label goes where its shape fits best inside the
   polygon, as seen on the screen (the point with the most room round it for something as wide and

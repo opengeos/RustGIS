@@ -883,6 +883,13 @@ fn position(app: &mut RustGisApp, ui: &mut Ui, l: &Layer, c: &Class) {
         if ui.checkbox(&mut on, tl!("Try other places round the point")).on_hover_text(help).changed() {
             run(app, "labels.placement", c.params(json!({"otherPositions": on})));
         }
+        let mut on = c.it.stack;
+        let help = tl!(
+            "When the label fits nowhere on one line, it tries the same places with its text on two, broken at a space. Not for one word, text already on lines, or a label moved by hand, square to a line, along a guide or with every label shown."
+        );
+        if ui.checkbox(&mut on, tl!("Stack the text on two lines when it doesn't fit")).on_hover_text(help).changed() {
+            run(app, "labels.placement", c.params(json!({"stack": on})));
+        }
         square_to(app, ui, l, c);
     }
     // Polygons: where the text fits best inside, tried before the label's own place (#3268), then
@@ -1656,6 +1663,43 @@ mod tests {
         h.state_mut().session.run("layer.select", &json!({"layer": countries})).unwrap();
         h.run();
         assert!(h.query_by_role_and_label(Role::CheckBox, BOX).is_none(), "not for polygons");
+    }
+
+    /// A point layer's labels can go on two lines where they don't fit on one (#3779): one undo
+    /// step, kept while the class shows all labels, and no such box for lines or polygons.
+    #[test]
+    fn stack_is_set_in_the_pane_for_points() {
+        use egui::accesskit::Role;
+        const BOX: &str = "Stack the text on two lines when it doesn't fit";
+        let mut h = harness(with_cities());
+        h.run();
+        open_tab(&mut h, "Position");
+        let on = |h: &egui_kittest::Harness<'_, RustGisApp>| h.state().session.map().layer_by_name("Cities").unwrap().labels.default.stack;
+        assert!(!on(&h));
+        h.get_by_role_and_label(Role::CheckBox, BOX).click();
+        h.run();
+        assert!(on(&h));
+        h.state_mut().session.run("edit.undo", &json!({})).unwrap();
+        h.run();
+        assert!(!on(&h));
+        h.get_by_role_and_label(Role::CheckBox, BOX).click();
+        h.run();
+        h.get_by_role_and_label(Role::CheckBox, BOX).click();
+        h.run();
+        assert!(!on(&h));
+        // Showing all labels, it does nothing, and is kept for when they aren't.
+        let cities = layer_id(h.state(), "Cities");
+        h.state_mut().session.run("labels.placement", &json!({"layer": cities, "showAll": true})).unwrap();
+        h.run();
+        h.get_by_role_and_label(Role::CheckBox, BOX).click();
+        h.run();
+        assert!(on(&h));
+        for name in ["Rivers", "Countries"] {
+            let id = layer_id(h.state(), name);
+            h.state_mut().session.run("layer.select", &json!({"layer": id})).unwrap();
+            h.run();
+            assert!(h.query_by_role_and_label(Role::CheckBox, BOX).is_none(), "{name}");
+        }
     }
 
     /// A polygon layer's labels can try other places inside their polygons (#3268): the box is
