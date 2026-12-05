@@ -766,6 +766,7 @@ fn a_balanced_reliefs_colour_bar_is_its_flat_ground() {
             z_factor: 1.0,
             shadow: 0.0,
             sky: 0.0,
+            texture: 0.0,
             fill: 0.0,
             rock: None,
             ambient: None,
@@ -1087,7 +1088,8 @@ fn hostile_layouts_are_repaired() {
             series_removed: 1,
             mgrs_off: 0,
             styles_unread: 0,
-            halos_unread: 0
+            halos_unread: 0,
+            turns_dropped: 0
         },
         "what changed is counted"
     );
