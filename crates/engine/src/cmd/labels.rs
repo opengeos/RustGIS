@@ -923,7 +923,11 @@ fn same_places(l: &Layer, b: &Labeling) -> bool {
         let stacks = |c: &LabelClass| (held.0 || held.2) && c.stack;
         // A repeat counts only along a line, where it places labels.
         let repeats = |c: &LabelClass| lines && c.placement.along_line() && c.repeat.is_some();
-        labels.classes.iter().chain([&labels.default]).map(|c| (c.placement, tries(c), stacks(c), repeats(c), side(c))).collect::<Vec<_>>()
+        // A polygon's places inside count on their own: on a layer with points or lines too, a guide
+        // can leave a class trying other places and end those.
+        let inside = |c: &LabelClass| held.2 && c.other_positions && c.places_inside_polygons();
+        let places = |c: &LabelClass| (c.placement, tries(c), stacks(c), repeats(c), side(c), inside(c));
+        labels.classes.iter().chain([&labels.default]).map(places).collect::<Vec<_>>()
     };
     classes(&l.labels).into_iter().zip(classes(b)).all(|(x, y)| x == y || !(x.1 || x.2 || y.1 || y.2))
 }

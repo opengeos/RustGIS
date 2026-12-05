@@ -313,22 +313,23 @@ fn further_inside_a_label_stacks_only_where_both_lines_stay_inside() {
     assert!(stacked.iter().all(|&(x, _)| (x - 400.0).abs() <= 40.0), "{stacked:?}");
 }
 
-/// The two-line containment test costs a copy of the rings: it is built only for a label with a
-/// place further inside to stack at.
+/// The two-line containment test costs a copy of the rings: it is built once, and only for a label
+/// whose text breaks and has a place further inside in view on two lines.
 #[test]
 fn the_two_line_containment_test_is_built_only_where_a_place_can_stack() {
     let v = view();
-    // A square its name fits, with no room for it a text box away.
-    let built = |half: f64, stack: bool| {
-        let (mut m, id) = area(NAME, half);
+    // A square its name fits, with the places a text box away outside it.
+    let built = |name: &str, half: f64, stack: bool| {
+        let (mut m, id) = area(name, half);
         class(&mut m, id).other_positions = true;
         class(&mut m, id).stack = stack;
         area_labels::HELD.with(|n| n.set(0));
-        placed(&mut m, &v, NAME).unwrap();
+        placed(&mut m, &v, name).unwrap();
         area_labels::HELD.with(std::cell::Cell::get)
     };
-    assert_eq!((built(0.036, false), built(0.036, true)), (1, 1));
-    assert_eq!(built(WIDE_AREA, true), 2, "and once where there is one");
+    assert_eq!((built(NAME, 0.036, false), built(NAME, 0.036, true)), (1, 2));
+    assert_eq!(built("Santiago", 0.036, true), 1, "a word doesn't break");
+    assert_eq!(built(NAME, WIDE_AREA, true), 2, "once, however many places");
 }
 
 /// A lock's numbers on two lines count on these.
@@ -351,5 +352,45 @@ fn a_polygon_with_a_lock_it_has_no_place_for_is_left_out() {
             w.place = place;
         }
         assert_eq!(placed(&mut m, &v, NAME).is_some(), shown, "stack {stack}, place {place}");
+    }
+}
+
+/// A place further inside where the name on one line would cross the view's edge, but on two
+/// lines is whole in view and inside: tried on two only, and locked there.
+#[test]
+fn further_inside_a_place_only_two_lines_fit_is_tried_on_two() {
+    let v = view();
+    let (mut m, id) = area(NAME, WIDE_AREA);
+    class(&mut m, id).other_positions = true;
+    let one = {
+        let mut free = m.clone();
+        placed(&mut free, &v, NAME).unwrap()
+    };
+    let mut broken = one.clone();
+    broken.text = TWO.into();
+    let (w1, w2) = (text::label_width(&one), text::label_width(&broken));
+    // The column a text box left of the first place: its centre between half of each width.
+    let column = (w1 + w2) / 4.0;
+    let first = column + w1 + 2.0 * class(&mut m, id).clearance;
+    let middle = at(&v, (first, 300.0)).x;
+    let ring = [(-0.2, -0.2), (0.2, -0.2), (0.2, 0.2), (-0.2, 0.2), (-0.2, -0.2)].map(|(x, y)| Coord::new(x + middle, y)).to_vec();
+    m.layer_mut(id).unwrap().dataset.features.set_geometry(0, Some(Geometry::Polygon(vec![vec![ring]])));
+    let mut there = None;
+    for _ in 0..60 {
+        let Some(l) = placed(&mut m, &v, NAME) else { break };
+        if (l.center_x() - column).abs() < 1.0 {
+            assert_eq!(l.text, TWO, "one line would cross the edge there");
+            there = Some(l);
+            break;
+        }
+        obstacle(&mut m, at(&v, (l.center_x(), l.y)), 4.0);
+    }
+    let there = there.expect("tried there on two lines");
+    m.label_display.locked = true;
+    let locked = placed(&mut m, &v, NAME).unwrap();
+    m.layers.retain(|l| l.name != "hospitals");
+    let again = placed(&mut m, &v, NAME).unwrap();
+    for l in [locked, again] {
+        assert_eq!((l.text.as_str(), l.x, l.y), (TWO, there.x, there.y));
     }
 }

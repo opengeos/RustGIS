@@ -152,3 +152,20 @@ fn saved_stacking_is_required_by_name() {
     s.run("labels.placement", &json!({"layer": "Cities", "stack": false})).unwrap();
     assert_eq!(serde_json::to_value(&s.project).unwrap()["requires"], json!(["label-stack"]));
 }
+
+/// On a layer with points too, a guide leaves the class trying other places but ends those inside
+/// its polygons, whose numbers a lock names.
+#[test]
+fn a_guide_on_a_layer_with_points_and_polygons_locks_the_labels_again() {
+    use rustgis_data::{Dataset, Field, FieldType, Geometry, GeometryType, Value};
+    let mut s = world();
+    let mut d = Dataset::new("mixed", GeometryType::Polygon, vec![Field::new("name", FieldType::Text)]);
+    let ring = [(0.0, 0.0), (1.0, 0.0), (1.0, 1.0), (0.0, 0.0)].map(|(x, y)| rustgis_geom::Coord::new(x, y)).to_vec();
+    d.push(Some(Geometry::Polygon(vec![vec![ring]])), vec![Value::Text("Area".into())]);
+    d.push(Some(Geometry::Point(rustgis_geom::Coord::new(2.0, 2.0))), vec![Value::Text("Spot".into())]);
+    let id = s.map_mut().add_dataset(d);
+    s.run("labels.placement", &json!({"layer": id, "otherPositions": true, "stack": true})).unwrap();
+    s.map_mut().label_lock = Some(vec![((id, 0, 0, 0), rustgis_map::LockedPlace { place: 26, callout: None })]);
+    s.run("labels.placement", &json!({"layer": id, "guide": {"layer": "Rivers"}})).unwrap();
+    assert!(s.map().label_lock.is_none(), "its places are numbered anew");
+}
