@@ -1128,13 +1128,14 @@ impl SourceLayer {
         true
     }
     /// [`SourceLayer::take_display_window`] for the map's own layer: not the window a copy of it
-    /// read first and gave as news ([`SourceLayer::take_noted`]), looked at already.
+    /// read first and gave as news ([`SourceLayer::take_noted`]), looked at already. The first
+    /// window the layer looks at takes that mark: one come back to later is looked at again.
     pub fn take_display_news(&mut self) -> bool {
         if !self.take_display_window() {
             return false;
         }
-        match (&self.noted_window, &self.window) {
-            (Some((noted, query)), Some(window)) => *noted != WindowKey::from(window) || *query != self.query,
+        match (self.noted_window.take(), &self.window) {
+            (Some((noted, query)), Some(window)) => noted != WindowKey::from(window) || query != self.query,
             _ => true,
         }
     }
@@ -2754,10 +2755,19 @@ mod tests {
         assert!(!live.take_noted(&mut copy, true));
         (live.window, live.reads) = (Some(window), 1);
         assert!(!live.take_display_news());
-        // Read by another query, the same window is looked at.
+        // Gone elsewhere and come back, the layer says it as the map view alone would.
+        assert!(looks(&mut live, a_window(5.0), 2));
+        assert!(looks(&mut live, window, 3));
+        // Read by another query, a window a copy gave is looked at.
+        let mut live = super::SourceLayer::default();
+        assert!(
+            live.take_noted(
+                &mut super::SourceLayer { window: Some(window), reads: 1, area_counts: ambiguous(), ..Default::default() },
+                true
+            )
+        );
         live.set_query(Some("1 = 1"), &[], &Default::default());
-        (live.window, live.reads) = (Some(window), 2);
-        assert!(live.take_display_news());
+        assert!(looks(&mut live, window, 1));
     }
 
     /// What a read that found a ring whose area is ambiguous counted.
