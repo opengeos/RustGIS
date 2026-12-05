@@ -70489,8 +70489,9 @@ fn a_qgis_style_beside_a_raster_it_doesnt_fit_is_noted_not_applied() {
 }
 
 /// A QGIS heat map style draws a point layer as a heat map, its radius in map units made metres
-/// and an empty weight counting 1 as in QGIS; a layer that isn't of points takes none, and its
-/// notes on how a heat map is drawn are taken back (#882 piece 8b).
+/// and its weight counted as QGIS counts it; a layer that isn't of points, or a raster, takes
+/// none, said, and its notes on how a heat map is drawn are taken back; a diagram it hides is said
+/// (#882 piece 8b).
 #[test]
 fn a_qgis_heat_map_style_draws_points_as_a_heat_map() {
     let style = |file: &str| {
@@ -70510,7 +70511,14 @@ fn a_qgis_heat_map_style_draws_points_as_a_heat_map() {
     assert!(r["notes"].to_string().contains("lowest density"), "{r}");
     let r =
         s.run("style.importQgis", &json!({"layer": "shops", "text": style("renderer-heatmapRenderer-weight-field-faded.qml")})).unwrap();
-    assert_eq!(heat(&s).unwrap().weight.as_deref(), Some("coalesce(value, 1)"), "{r}");
+    // A field of numbers as it is: an empty one counts nothing, as in QGIS.
+    assert_eq!(heat(&s).unwrap().weight.as_deref(), Some("value"), "{r}");
+    assert!(!r["notes"].to_string().contains("diagrams"), "{r}");
+    // A diagram doesn't show over the heat map, where QGIS draws it: said.
+    s.run("layer.diagram", &json!({"layer": "shops", "kind": "pie", "fields": ["value"]})).unwrap();
+    let r =
+        s.run("style.importQgis", &json!({"layer": "shops", "text": style("renderer-heatmapRenderer-weight-field-faded.qml")})).unwrap();
+    assert!(r["notes"].to_string().contains("its diagrams, which RustGIS doesn't draw over a heat map"), "{r}");
     // Saved, it needs the heat map capability.
     let saved = serde_json::to_value(&s.project).unwrap();
     assert!(saved["requires"].as_array().is_some_and(|r| r.iter().any(|c| c == "heat-map")), "{}", saved["requires"]);
@@ -70520,6 +70528,11 @@ fn a_qgis_heat_map_style_draws_points_as_a_heat_map() {
         .unwrap();
     assert!(s.map().layer_by_name("Countries").unwrap().aggregation.is_none());
     assert!(r["notes"].to_string().contains("draws only points"), "{r}");
+    assert!(!r["notes"].to_string().contains("colour bar"), "{r}");
+    // A raster takes none, said, without the notes on how a heat map is drawn.
+    s.run("layer.addDataBytes", &json!({"fileName": "dem.tif", "data": dem_b64()})).unwrap();
+    let r = s.run("style.importQgis", &json!({"layer": "dem", "text": style("renderer-heatmapRenderer-weight-field-faded.qml")})).unwrap();
+    assert!(r["notes"].to_string().contains("which a raster hasn't"), "{r}");
     assert!(!r["notes"].to_string().contains("colour bar"), "{r}");
 }
 

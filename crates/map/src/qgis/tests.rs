@@ -124,6 +124,8 @@ fn a_project_reads_into_layers_in_tree_order_with_their_styles() {
     assert_eq!(names, ["Towns", "Roads", "Land"], "top first");
     let visible: Vec<bool> = p.layers.iter().map(|l| l.visible).collect();
     assert_eq!(visible, [true, false, true], "Roads is in an unchecked group");
+    // A heat map radius in map units is in the project's units, as QGIS draws it.
+    assert!(p.layers.iter().all(|l| l.style.heat_units.as_deref() == Some("EPSG:2056")));
 
     // Land: a GeoPackage table, filtered; graduated; opacity, blending, scales, reference scale.
     let land = &p.layers[2];
@@ -4213,8 +4215,9 @@ fn points_in(crs: rustgis_data::raster::Crs) -> crate::Layer {
 }
 
 /// QGIS's heat map renderer is RustGIS's heat map (#882 piece 8b): its radius in its unit (map
-/// units as the layer's, made metres), its weight, maximum and colour ramp; what differs is
-/// noted, and a weight that doesn't read on the layer counts each point 1, noted.
+/// units as the project's, or the layer's for a style on its own, made metres), its weight counted
+/// as QGIS counts it, maximum and colour ramp (checked against QGIS 4.4.0); what differs is noted,
+/// and a weight that doesn't read on the layer counts each point 1, noted.
 #[test]
 fn a_heat_map_renderer_is_a_heat_map() {
     use crate::effects::HeatMap;
@@ -4245,10 +4248,37 @@ fn a_heat_map_renderer_is_a_heat_map() {
     s.apply(&mut l);
     let mut report = Report::default();
     s.check_heat(&mut l, "points", &mut report);
-    assert_eq!(heat(&l).weight.as_deref(), Some("coalesce(value, 1)"), "an empty weight counts 1, as in QGIS");
+    // A field of numbers as it is: QGIS counts an empty one 0, as RustGIS does.
+    assert_eq!(heat(&l).weight.as_deref(), Some("value"));
     assert!(report.notes.is_empty(), "{:?}", report.notes);
     let a = l.aggregation.as_ref().unwrap();
     assert_eq!((a.hexagons, a.size), (true, 24.0), "bins for the way back");
+    // A text field counts 1 where it isn't a number, 0 where empty; an expression 1 where it
+    // gives no number, empty included (QGIS 4.4.0, a point weighted each way).
+    let weighed = |w: &str| {
+        let mut s = s.clone();
+        s.heat.as_mut().unwrap().weight = Some(w.into());
+        let mut l = points_in(Crs::Epsg(2056));
+        s.apply(&mut l);
+        s.check_heat(&mut l, "points", &mut Report::default());
+        heat(&l).weight.unwrap()
+    };
+    assert_eq!(weighed("KIND"), "if(\"kind\" IS NULL, NULL, coalesce(to_real(\"kind\"), 1))");
+    assert_eq!(weighed("\"value\" * 2"), "coalesce(to_real(\"value\" * 2), 1)");
+    let fields = |text: &str| {
+        let mut ds = rustgis_data::Dataset::new("p", rustgis_data::GeometryType::Point, points_in(Crs::LonLat).dataset.fields.clone());
+        for v in [rustgis_data::Value::Text("n/a".into()), rustgis_data::Value::Text("0.5".into()), rustgis_data::Value::Null] {
+            ds.push(None, vec![v, rustgis_data::Value::Null]);
+        }
+        let e = rustgis_data::query::parse_fields(text, &ds).unwrap();
+        (0..3).map(|r| rustgis_data::query::value(&e, &ds, r, &rustgis_data::query::Env::default()).as_f64()).collect::<Vec<_>>()
+    };
+    assert_eq!(fields(&weighed("kind")), [Some(1.0), Some(0.5), None]);
+    assert_eq!(fields(&weighed("\"value\" * 2")), [Some(1.0), Some(1.0), Some(1.0)]);
+    // Another renderer takes the heat map's place, as in QGIS; the bins stay for the way back.
+    let (other, _) = read("renderer-categorizedSymbol.qml");
+    other.apply(&mut l);
+    assert!(l.aggregation.as_ref().is_some_and(|a| a.heat.is_none()), "{:?}", l.aggregation);
 
     // 200 map units with a fixed maximum and QGIS's default ramp (opaque white to black).
     let (s, report) = read("renderer-heatmapRenderer-map-units-fixed-max.qml");
@@ -4257,7 +4287,9 @@ fn a_heat_map_renderer_is_a_heat_map() {
     assert!(s.heat_in_map_units);
     let t = texts(&report);
     assert!(t.iter().any(|t| t.contains("lowest density") && t.contains("#FFFFFF")), "{t:?}");
-    // Metres stay metres; US survey feet become metres; degrees are taken along a meridian.
+    assert!(t.iter().any(|t| t.contains("render quality")), "quality 1, not QGIS's default 3: {t:?}");
+    // On its own, the radius is in the layer's units, noted: metres stay metres, US survey feet
+    // become metres, degrees are taken at the equator.
     for (crs, radius, says) in [
         (Crs::Epsg(2056), 200.0, None),
         (Crs::Epsg(2229), 200.0 * 0.304_800_609_601_219, None),
@@ -4269,18 +4301,34 @@ fn a_heat_map_renderer_is_a_heat_map() {
         s.check_heat(&mut l, "points", &mut report);
         assert!((heat(&l).radius - radius).abs() < 1e-6, "{crs:?}: {}", heat(&l).radius);
         let t = texts(&report);
-        match says {
-            None => assert!(t.is_empty(), "{t:?}"),
-            Some(says) => {
-                assert!(t.iter().any(|t| t.contains(says)), "{t:?}");
-                // 200 degrees is 22,264 km: held to RustGIS's most.
-                assert!(t.iter().any(|t| t.contains("radius of 22264000 m, held to RustGIS's 0.01 to 1000000 m")), "{t:?}");
-            }
+        assert!(t.iter().any(|t| t.contains("taken in the layer's units (QGIS takes them in its project's)")), "{t:?}");
+        if let Some(says) = says {
+            assert!(t.iter().any(|t| t.contains(says)), "{t:?}");
+            // 200 degrees is 22,264 km: held to RustGIS's most.
+            assert!(t.iter().any(|t| t.contains("radius of 22264000 m, held to RustGIS's 0.01 to 1000000 m")), "{t:?}");
         }
     }
+    // In a project, the radius is in the project's units, as QGIS draws it: 200 m on a layer in
+    // degrees, without a note; Web Mercator's metres made ground metres where the points are.
+    let mut in_project = s.clone();
+    in_project.heat_units = Some("EPSG:2056".into());
+    let mut l = points_in(Crs::LonLat);
+    in_project.apply(&mut l);
+    let mut report = Report::default();
+    in_project.check_heat(&mut l, "points", &mut report);
+    assert_eq!(heat(&l).radius, 200.0);
+    assert!(report.notes.is_empty(), "{:?}", report.notes);
+    in_project.heat_units = Some("EPSG:3857".into());
+    let mut l = points_in(Crs::LonLat);
+    l.dataset.push(Some(rustgis_data::Geometry::Point(rustgis_geom::Coord::new(10.0, 60.0))), vec![rustgis_data::Value::Null; 2]);
+    in_project.apply(&mut l);
+    let mut report = Report::default();
+    in_project.check_heat(&mut l, "points", &mut report);
+    assert!((heat(&l).radius - 100.0).abs() < 1e-9, "{}", heat(&l).radius);
+    assert!(texts(&report).iter().any(|t| t.contains("Web Mercator metres, as ground metres at 60° latitude")), "{:?}", report.notes);
 
-    // 20 points, an expression weight, a preset ramp of three colours, each density taking the
-    // nearest, as QGIS steps between them.
+    // 20 points, an expression weight, a preset ramp of three colours, each over a third of the
+    // densities, as QGIS 4.4.0 steps them.
     let (s, report) = read("renderer-heatmapRenderer-points-expression-preset.qml");
     let h = s.heat.clone().unwrap();
     assert!((h.radius - 20.0 * 96.0 / 72.0).abs() < 1e-9, "{h:?}");
@@ -4290,8 +4338,8 @@ fn a_heat_map_renderer_is_a_heat_map() {
         (Rgba::new(0, 0, 255, 0), Rgba::rgb(0, 200, 0), Rgba::rgb(255, 255, 0))
     );
     assert_eq!(
-        (ramp_at(&h, 0.2), ramp_at(&h, 0.3), ramp_at(&h, 0.8)),
-        (Rgba::new(0, 0, 255, 0), Rgba::rgb(0, 200, 0), Rgba::rgb(255, 255, 0))
+        [0.2, 0.3, 0.34, 0.6, 0.7].map(|t| ramp_at(&h, t)),
+        [Rgba::new(0, 0, 255, 0), Rgba::new(0, 0, 255, 0), Rgba::rgb(0, 200, 0), Rgba::rgb(0, 200, 0), Rgba::rgb(255, 255, 0)]
     );
     assert!(!texts(&report).iter().any(|t| t.contains("preset")), "{:?}", report.notes);
     // A layer without the field counts each point 1, noted.
@@ -4314,11 +4362,13 @@ fn a_heat_map_renderer_is_a_heat_map() {
     assert!(texts(&report).iter().any(|t| t.contains("draws only points")), "{:?}", report.notes);
 
     // QGIS's own default (the corpus's first heat map style): 10 mm, automatic, white to black.
-    let (s, _) = read("renderer-heatmapRenderer.qml");
+    let (s, report) = read("renderer-heatmapRenderer.qml");
     let h = s.heat.unwrap();
     assert!((h.radius - 10.0 * 96.0 / 25.4).abs() < 1e-9 && h.max.is_none() && h.weight.is_none(), "{h:?}");
+    assert!(!texts(&report).iter().any(|t| t.contains("render quality")), "{:?}", report.notes);
 
-    // Units by name, too small a radius held, a weight that measures, an unread ramp.
+    // A unit by name (QGIS reads it as millimetres), too small a radius held, a weight that
+    // measures, an unread ramp.
     let qml = |attrs: &str, ramp: &str| {
         format!(r#"<qgis version="3.10.0"><renderer-v2 type="heatmapRenderer" {attrs}>{ramp}</renderer-v2></qgis>"#)
     };
@@ -4330,8 +4380,9 @@ fn a_heat_map_renderer_is_a_heat_map() {
     )
     .unwrap();
     let h = s.heat.clone().unwrap();
-    assert_eq!((h.radius, h.weight.as_deref(), h.ramp.clone()), (0.1, None, HeatMap::default().ramp));
+    assert_eq!((h.radius, h.weight.as_deref(), h.ramp.clone()), (0.1 * 96.0 / 25.4, None, HeatMap::default().ramp));
     let t = texts(&report);
+    assert!(t.iter().any(|t| t.contains("radius in unit `Pixel`, taken as millimetres")), "{t:?}");
     assert!(t.iter().any(|t| t.contains("measures geometry")), "{t:?}");
     assert!(t.iter().any(|t| t.contains("cpt-city colour ramp, drawn with Inferno")), "{t:?}");
     let mut l = points_in(Crs::Epsg(2056));
@@ -4339,5 +4390,22 @@ fn a_heat_map_renderer_is_a_heat_map() {
     let mut report = Report::default();
     s.check_heat(&mut l, "p", &mut report);
     assert_eq!(heat(&l).radius, 1.0);
-    assert!(texts(&report).iter().any(|t| t.contains("radius of 0.1 points, held to RustGIS's 1 to 200 points")), "{:?}", report.notes);
+    assert!(texts(&report).iter().any(|t| t.contains("radius of 0.38 points, held to RustGIS's 1 to 200 points")), "{:?}", report.notes);
+
+    // No radius: QGIS's 50 mm. Percent, stops outside the ramp and preset colours that don't
+    // read are noted.
+    let mut report = Report::default();
+    let gradient = r#"<colorramp type="gradient" name="[source]"><Option type="Map"><Option name="color1" value="0,0,0,255" type="QString"/><Option name="color2" value="255,255,255,255" type="QString"/><Option name="stops" value="1.5;255,0,0,255:0.5;0,255,0,255" type="QString"/></Option></colorramp>"#;
+    let s = read_style(&qml(r#"radius_unit="3""#, gradient), "p", &mut report).unwrap();
+    let h = s.heat.unwrap();
+    assert!((h.radius - 50.0 * 96.0 / 25.4).abs() < 1e-9, "{h:?}");
+    assert_eq!(h.ramp.at(0.5), Rgba::rgb(0, 255, 0));
+    let t = texts(&report);
+    assert!(t.iter().any(|t| t.contains("radius in percent, taken as millimetres")), "{t:?}");
+    assert!(t.iter().any(|t| t.contains("1 of its heat map colour ramp's stops, placed outside the ramp")), "{t:?}");
+    let mut report = Report::default();
+    let preset = r#"<colorramp type="preset" name="[source]"><Option type="Map"><Option name="preset_color_0" value="0,0,0,255" type="QString"/><Option name="preset_color_1" value="not a colour" type="QString"/><Option name="preset_color_name_0" value="x" type="QString"/></Option></colorramp>"#;
+    let s = read_style(&qml(r#"radius="5""#, preset), "p", &mut report).unwrap();
+    assert_eq!(s.heat.unwrap().ramp.at(0.9), Rgba::rgb(0, 0, 0));
+    assert!(texts(&report).iter().any(|t| t.contains("1 of its heat map's preset colours, which don't read")), "{:?}", report.notes);
 }

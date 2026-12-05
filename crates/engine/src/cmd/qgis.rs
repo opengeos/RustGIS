@@ -516,6 +516,8 @@ fn add_layer(
     // A heat map's notes likewise stand only for a layer drawn as one.
     if !(this && heated(s, s.active_layer)) {
         layer.style.not_heated(&layer.name, report);
+    } else {
+        heat_hides_diagram(s, s.active_layer, &layer.name, report);
     }
     added
 }
@@ -3336,8 +3338,18 @@ fn apply_style(s: &mut Session, id: u32, name: &str, style: &qgis::Style, report
     }
     if !heated(s, Some(id)) {
         style.not_heated(name, report);
+    } else {
+        heat_hides_diagram(s, Some(id), name, report);
     }
     applied
+}
+
+/// A layer drawn as a heat map shows no diagram, where QGIS draws its diagrams over the heat map:
+/// noted.
+fn heat_hides_diagram(s: &Session, id: Option<u32>, name: &str, report: &mut Report) {
+    if id.and_then(|id| s.map().layer(id)).is_some_and(|l| super::diagram::hidden_text(l).is_some()) {
+        report.approximated(name, "its diagrams, which RustGIS doesn't draw over a heat map");
+    }
 }
 
 /// [`apply_style`], before the 2.5D notes are settled.
@@ -3357,7 +3369,7 @@ fn apply_style_to(s: &mut Session, id: u32, name: &str, style: &qgis::Style, rep
                     "its raster colouring, applied before the raster's bands could be checked (a band the file hasn't is drawn from its last)",
                 );
             }
-            if style.raster.is_none() && style.renderer.is_some() {
+            if style.raster.is_none() && (style.renderer.is_some() || style.heat.is_some()) {
                 report.skipped(
                     name,
                     "a feature layer's symbols and labels, which a raster hasn't (only its opacity and scale range are taken)",

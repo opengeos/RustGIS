@@ -288,9 +288,13 @@ pub struct Style {
     pub extrusion_flat_notes: Vec<String>,
     /// Its points drawn as a heat map (QGIS's heat map renderer), applied to a point layer.
     pub heat: Option<crate::effects::HeatMap>,
-    /// The heat map's radius is in the layer's units, made metres by [`Style::check_heat`] where
+    /// The heat map's radius is in the map's units, made metres by [`Style::check_heat`] where
     /// the layer is added. Import metadata only.
     pub heat_in_map_units: bool,
+    /// The QGIS project's coordinate system, whose units a heat map radius in map units is in
+    /// (`None` for a style on its own, whose radius is then taken in the layer's units). Import
+    /// metadata only.
+    pub heat_units: Option<String>,
     /// What the heat map draws otherwise than QGIS, noted where it was read and taken back where
     /// the layer it goes on draws none ([`Style::not_heated`]). Import metadata only.
     pub heat_notes: Vec<(NoteKind, String)>,
@@ -606,20 +610,26 @@ impl Style {
         if let Some(x) = self.extrusion.as_ref().filter(|_| layer.geometry_type() == rustgis_data::GeometryType::Polygon) {
             layer.extrusion.clone_from(x);
         }
-        // Only a point layer draws a heat map; bins it had are kept for the way back.
+        // Only a point layer draws a heat map; bins it had are kept for the way back. Another
+        // renderer takes a heat map's place, as in QGIS.
         if let Some(h) = self.heat.as_ref().filter(|_| layer.geometry_type() == rustgis_data::GeometryType::Point) {
             let mut a = layer.aggregation.take().unwrap_or_else(|| crate::effects::Aggregation::bins(true, 24.0));
             a.heat = Some(h.clone());
             layer.aggregation = Some(a);
+        } else if self.renderer.is_some()
+            && let Some(a) = layer.aggregation.as_mut()
+        {
+            a.heat = None;
         }
     }
 
     /// Checks an applied heat map against the layer it went on: a layer other than points draws
-    /// none; a radius in map units becomes metres by the layer's units (a degree taken as
-    /// 111,320 m, a meridian's); a radius out of RustGIS's range is held to it; and a weight that
-    /// doesn't read on the layer's fields is left out (each point then counts 1, as QGIS counts a
-    /// point whose weight fails), one that reads is kept with a point whose weight is empty
-    /// counting 1, as in QGIS. Each change noted.
+    /// none; a radius in map units becomes metres by the QGIS project's units (the layer's for a
+    /// style on its own, noted; a degree taken as 111,320 m, the equator's; Web Mercator's metres
+    /// as ground metres at the layer's middle latitude); a radius out of RustGIS's range is held to
+    /// it; and a weight that doesn't read on the layer's fields is left out (each point then
+    /// counts 1, as QGIS counts a point whose weight fails), one that reads is kept, counted as
+    /// QGIS counts it ([`qgis_weight`]). Each change noted.
     pub fn check_heat(&self, layer: &mut crate::Layer, name: &str, report: &mut Report) {
         if self.heat.is_none() {
             return;
@@ -634,8 +644,29 @@ impl Style {
             Some(src) => Some(src.coord_crs()),
             None => Some(layer.dataset.coord_crs()),
         };
+        let middle = layer.extent();
         let Some(h) = layer.aggregation.as_mut().and_then(|a| a.heat.as_mut()) else { return };
         if self.heat_in_map_units {
+            use rustgis_data::raster::crs::Crs;
+            let crs = match self.heat_units.as_deref() {
+                Some(text) => match Crs::parse(text) {
+                    Ok(c) => Some(c),
+                    Err(_) => {
+                        report.approximated(
+                            name,
+                            "its heat map radius in map units, taken in the layer's units (the project's coordinate system doesn't read)",
+                        );
+                        crs
+                    }
+                },
+                None => {
+                    report.approximated(
+                        name,
+                        "its heat map radius in map units, taken in the layer's units (QGIS takes them in its project's)",
+                    );
+                    crs
+                }
+            };
             match crs {
                 None => report.approximated(
                     name,
@@ -643,7 +674,19 @@ impl Style {
                 ),
                 Some(c) if c.is_geographic() => {
                     h.radius *= 111_320.0;
-                    report.approximated(name, "its heat map radius in degrees, taken as 111,320 m a degree (a meridian's)");
+                    report.approximated(name, "its heat map radius in degrees, taken as 111,320 m a degree (the equator's)");
+                }
+                // Web Mercator stretches the ground by 1 / cos(latitude): ground metres where the
+                // layer's points are.
+                Some(Crs::WebMercator) => {
+                    let lat = (middle.min_y + middle.max_y) / 2.0;
+                    if lat.is_finite() && lat.abs() < 85.06 {
+                        h.radius *= lat.to_radians().cos();
+                        report.approximated(
+                            name,
+                            format!("its heat map radius in Web Mercator metres, as ground metres at {}° latitude", two_places(lat)),
+                        );
+                    }
                 }
                 Some(c) => h.radius *= c.metres_per_unit(),
             }
@@ -660,9 +703,7 @@ impl Style {
         }
         if let Some(w) = h.weight.take() {
             match rustgis_data::query::parse_fields(&w, &layer.dataset) {
-                // QGIS counts a point whose weight is no number 1; RustGIS's heat map counts it
-                // nothing, so an empty one is made 1 here.
-                Ok(_) => h.weight = Some(format!("coalesce({w}, 1)")),
+                Ok(_) => h.weight = Some(qgis_weight(&w, &layer.dataset)),
                 Err(e) => report.skipped(
                     name,
                     format!(
@@ -1010,6 +1051,10 @@ pub fn read_project(text: &str, dir: &str, images: &mut ReadImage, report: &mut 
         );
     }
     project.groups = tree.groups.into_iter().map(|g| g.group).collect();
+    // QGIS measures a heat map radius in map units in the project's system, the map's.
+    for l in &mut project.layers {
+        l.style.heat_units.clone_from(&project.crs);
+    }
     Ok(project)
 }
 
@@ -1692,8 +1737,25 @@ fn parse<'a>(text: &'a str, what: &str) -> Result<Document<'a>, String> {
     rustgis_data::xml::parse(rest, opts).map_err(|e| format!("not {what}: {e}"))
 }
 
+/// A QGIS heat map weight as RustGIS's heat map reads it, counting each point as QGIS does (which
+/// takes a weight's number as `toDouble` reads it, and 1 where that fails). A field named on its
+/// own QGIS reads straight from the row: empty counts 0 (as in RustGIS, kept as it is for a field
+/// of numbers), text that isn't a number 1. Any other expression counts 1 where it gives no
+/// number, empty included.
+fn qgis_weight(w: &str, ds: &rustgis_data::Dataset) -> String {
+    use rustgis_data::FieldType;
+    match ds.field_index(w.trim()).and_then(|i| ds.fields.get(i)) {
+        Some(f) if matches!(f.ty, FieldType::Integer | FieldType::Double | FieldType::Boolean) => f.name.clone(),
+        Some(f) if !f.name.contains('"') => {
+            let n = &f.name;
+            format!("if(\"{n}\" IS NULL, NULL, coalesce(to_real(\"{n}\"), 1))")
+        }
+        _ => format!("coalesce(to_real({w}), 1)"),
+    }
+}
+
 /// `v` to two decimals, without trailing zeros: `12.5`, `70`.
-fn two_places(v: f64) -> String {
+pub(super) fn two_places(v: f64) -> String {
     let r = (v * 100.0).round() / 100.0;
     if r.fract() == 0.0 { format!("{r:.0}") } else { format!("{r}") }
 }

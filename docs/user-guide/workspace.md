@@ -357,15 +357,20 @@ Each layer keeps its look:
   shading is on and a cast shadow when its shadow is. The roofs rise straight up RustGIS's
   oblique view, not at QGIS's angle, and the walls take the roofs' colour shaded: both noted. The
   heat map renderer becomes a [heat map](cartography.md#layer-effects) on a point layer: its
-  radius in millimetres, points, pixels or inches as points, in map units converted to metres (a
-  degree taken as 111,320 m, noted) and held to the heat map's range (noted); its weight
-  expression, a point whose weight is empty counting 1 as in QGIS (a weight that doesn't read on
-  the layer, or measures geometry, is left out, each point counting 1, noted); its fixed maximum,
-  or none for the densest place in the view; and its colour ramp, a gradient with its stops or a
-  preset ramp's colours (each density taking the nearest, as in QGIS). RustGIS fades the lowest
-  densities to transparent where QGIS paints its ramp's first colour over the whole view, and the
-  legend shows the layer's point symbol, not a colour bar: both noted. A layer that isn't of
-  points takes no heat map, noted.
+  radius in millimetres, points, pixels or inches as points, in map units converted to metres by
+  the QGIS project's coordinate system as QGIS draws it (a style imported on its own by the
+  layer's, noted; a source not yet open taken as metres, a degree as 111,320 m and Web Mercator
+  metres as ground metres where the points are, each noted) and held to the heat map's range
+  (noted); its weight expression, each point counted as QGIS counts it (a field of numbers as it
+  is, text that isn't a number and an expression that gives no number counting 1; a weight that
+  doesn't read on the layer, or measures geometry, is left out, each point counting 1, noted);
+  its fixed maximum, or none for the densest place in the view; and its colour ramp, a gradient
+  with its stops or a preset ramp's colours, each over an equal share of the densities as in
+  QGIS. RustGIS fades the lowest densities to transparent where QGIS paints its ramp's first
+  colour over the whole view, picks its own render quality, draws no diagram over a heat map and
+  shows the layer's point symbol in the legend, not a colour bar: each noted. A negative weight
+  adds nothing in RustGIS, where QGIS takes it off. A layer that isn't of points, or a raster,
+  takes no heat map, noted, and a style with another renderer takes a heat map's place.
 - **Symbols**: simple fills, lines and markers with their colours, widths in any unit, offsets,
   caps, joins, dashes and the symbol's opacity; a line's simple lines as stacked strokes, its
   rendering passes as their levels when the renderer draws in symbol levels; marker and hashed

@@ -218,7 +218,7 @@ fn two_and_a_half_d<'a, 'i>(
         None => Some(70.0),
         Some(a) => a.parse::<f64>().ok().filter(|a| a.is_finite()),
     };
-    let at = angle.map_or("QGIS's angle".to_string(), |a| format!("QGIS's {}° from east", fmt_degrees(a)));
+    let at = angle.map_or("QGIS's angle".to_string(), |a| format!("QGIS's {}° from east", super::two_places(a)));
     let mut notes =
         vec![format!("its 2.5D renderer, drawn as an extrusion: roofs raised straight up the map (RustGIS's oblique view), not at {at}")];
     if let Some(w) = wall.and_then(fill_of)
@@ -237,30 +237,36 @@ fn two_and_a_half_d<'a, 'i>(
 
 /// QGIS's heat map renderer as RustGIS's heat map ([`crate::effects::HeatMap`]): its radius in
 /// millimetres, points, pixels or inches as RustGIS points, in metres as metres, and in map units
-/// as the layer's units (made metres where the layer is added, [`super::Style::check_heat`]); its
+/// as the map's units (made metres where the layer is added, [`super::Style::check_heat`]); its
 /// weight expression; its fixed maximum (0: the densest place in the view, as RustGIS's); and its
-/// colour ramp. Its render quality sets how coarse QGIS's cells are: RustGIS picks its own.
+/// colour ramp. Its render quality sets how coarse QGIS's cells are: RustGIS picks its own, noted.
 fn heatmap(r: Node, layer: &str, style: &mut Style, report: &mut Report) {
     // Noted once read, and kept so they can be taken back where no heat map is drawn.
     let mut notes: Vec<(NoteKind, String)> = Vec::new();
     let mut note = |kind: NoteKind, text: String| notes.push((kind, text));
     let num = |k: &str| r.attribute(k).and_then(|v| v.trim().parse::<f64>().ok()).filter(|v| v.is_finite());
     let mut heat = crate::effects::HeatMap::default();
-    // QGIS's default radius: 10 millimetres. Its units by number (QGIS 3 and 4) or by name.
-    let radius = num("radius").unwrap_or(10.0);
+    // QGIS's default radius: 50 millimetres. Its unit by number (`Qgis::RenderUnit`); QGIS reads
+    // anything else (a unit's name) as millimetres, as here, noted.
+    let radius = num("radius").unwrap_or(50.0);
     let mm = radius * 96.0 / 25.4;
     (heat.radius, heat.metres) = match r.attribute("radius_unit").map(str::trim).unwrap_or("0") {
-        "0" | "MM" => (mm, false),
-        "4" | "Point" => (radius * 96.0 / 72.0, false),
-        "2" | "Pixel" => (radius, false),
-        "5" | "Inch" => (radius * 96.0, false),
-        "7" | "RenderMetersInMapUnits" => (radius, true),
-        "1" | "MapUnit" => {
+        "0" => (mm, false),
+        "4" => (radius * 96.0 / 72.0, false),
+        "2" => (radius, false),
+        "5" => (radius * 96.0, false),
+        "7" => (radius, true),
+        "1" => {
             style.heat_in_map_units = true;
             (radius, true)
         }
         other => {
-            note(NoteKind::Approximated, format!("its heat map radius in unit {other}, taken as millimetres"));
+            let unit = match other {
+                "3" => "percent".to_string(),
+                "6" => "an unknown unit".to_string(),
+                o => format!("unit `{}`", o.chars().take(40).collect::<String>()),
+            };
+            note(NoteKind::Approximated, format!("its heat map radius in {unit}, taken as millimetres"));
             (mm, false)
         }
     };
@@ -298,6 +304,9 @@ fn heatmap(r: Node, layer: &str, style: &mut Style, report: &mut Report) {
         }
         None => note(NoteKind::Approximated, "its heat map colour ramp, which isn't read: drawn with Inferno".into()),
     }
+    if r.attribute("quality").is_some_and(|q| q.trim() != "3") {
+        note(NoteKind::Approximated, "its heat map render quality, which RustGIS picks for itself".into());
+    }
     note(NoteKind::Approximated, "its heat map legend's colour bar, shown as the layer's point symbol".into());
     for (kind, text) in &notes {
         report.note(layer, *kind, text.clone());
@@ -307,8 +316,8 @@ fn heatmap(r: Node, layer: &str, style: &mut Style, report: &mut Report) {
 }
 
 /// A heat map's QGIS colour ramp (`<colorramp>`) as a RustGIS ramp, and its first colour: a
-/// gradient with its stops, or a preset ramp's colours, each density taking the nearest as in
-/// QGIS. Another kind isn't read.
+/// gradient with its stops, or a preset ramp's n colours as QGIS steps them, each in an equal
+/// n-th of the densities. Another kind isn't read.
 fn heat_ramp(c: Node, note: &mut impl FnMut(NoteKind, String)) -> Option<(Ramp, crate::Rgba)> {
     use crate::color::{CustomRamp, MAX_RAMP_STOPS, RampKind};
     let p = super::props(c);
@@ -327,35 +336,46 @@ fn heat_ramp(c: Node, note: &mut impl FnMut(NoteKind, String)) -> Option<(Ramp, 
             if get("spec").is_some_and(|s| s != "rgb") {
                 note(NoteKind::Approximated, "its heat map colour ramp, blended in RGB rather than its colour model".into());
             }
-            let mut inner: Vec<_> = inner.into_iter().take(MAX_RAMP_STOPS - 2).filter(|s| (0.0..=1.0).contains(&s.at)).collect();
+            let mut inner: Vec<_> = inner.into_iter().take(MAX_RAMP_STOPS - 2).collect();
+            let count = inner.len();
+            inner.retain(|s| (0.0..=1.0).contains(&s.at));
+            if inner.len() < count {
+                note(NoteKind::Skipped, format!("{} of its heat map colour ramp's stops, placed outside the ramp", count - inner.len()));
+            }
             inner.sort_by(|a, b| a.at.total_cmp(&b.at));
             std::iter::once((Some(0.0), first))
                 .chain(inner.into_iter().map(|s| (Some(f64::from(s.at)), s.color)))
                 .chain(std::iter::once((Some(1.0), last)))
                 .collect()
         }
-        // QGIS gives each density the nearest of a preset ramp's colours, as a qualitative ramp
-        // picks its nearest swatch.
-        "preset" => (0..MAX_RAMP_STOPS)
-            .map_while(|i| get(&format!("preset_color_{i}")).map(|v| super::color(v)))
-            .flatten()
-            .map(|c| (None, c))
-            .collect(),
+        // QGIS gives colour k of n to the densities from k/n to (k+1)/n (its last also to 1): a
+        // hard step at each k/n, each colour held across its share.
+        "preset" => {
+            // In index order, up to the first index missing (as QGIS reads them).
+            let mut indexed: Vec<(usize, &str)> =
+                p.iter().filter_map(|(k, v)| Some((k.strip_prefix("preset_color_")?.parse::<usize>().ok()?, v.as_str()))).collect();
+            indexed.sort_by_key(|(i, _)| *i);
+            let given: Vec<&str> = indexed.iter().enumerate().take_while(|(k, (i, _))| k == i).map(|(_, (_, v))| *v).collect();
+            let colors: Vec<crate::Rgba> = given.iter().filter_map(|v| super::color(v)).collect();
+            if colors.len() < given.len() {
+                note(NoteKind::Skipped, format!("{} of its heat map's preset colours, which don't read", given.len() - colors.len()));
+            }
+            let most = MAX_RAMP_STOPS / 2;
+            if colors.len() > most {
+                note(NoteKind::Approximated, format!("its heat map's preset colours past the first {most}, left out"));
+            }
+            let colors = &colors[..colors.len().min(most)];
+            let n = colors.len() as f64;
+            colors.iter().enumerate().flat_map(|(k, c)| [(Some(k as f64 / n), *c), (Some((k + 1) as f64 / n), *c)]).collect()
+        }
         other => {
             note(NoteKind::Approximated, format!("its heat map's {other} colour ramp, drawn with Inferno"));
             return None;
         }
     };
     let first = stops.first()?.1;
-    let kind = if kind == "preset" { RampKind::Qualitative } else { RampKind::Sequential };
-    let ramp = CustomRamp::new("QGIS heat map", kind, stops).ok()?;
+    let ramp = CustomRamp::new("QGIS heat map", RampKind::Sequential, stops).ok()?;
     Some((Ramp::Custom(Box::new(ramp)), first))
-}
-
-/// `12.5` as `12.5`, `70` as `70`.
-fn fmt_degrees(a: f64) -> String {
-    let r = (a * 100.0).round() / 100.0;
-    if r.fract() == 0.0 { format!("{r:.0}") } else { format!("{r}") }
 }
 
 /// A 2.5D height expression as an extrusion's field, height and factor: a number (`25`), a
