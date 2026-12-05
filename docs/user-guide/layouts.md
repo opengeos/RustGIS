@@ -894,8 +894,9 @@ Layouts open as tabs next to the maps; while one is open, its groups lead the Pu
 - **Elements past the page's edge** (#3389): a line, shape, picture, legend, chart, table or other
   element whose drawn box (its outline or arrowheads, and its background with the padding,
   included) crosses the page's edge is cut there by every export, and one wholly off the page is
-  left out; a text's or scale bar's background that shows counts too, turned with the text. A
-  page-sized rectangle without a background serves as a neatline, so the notice leaves it out.
+  left out; a text's or scale bar's background that shows counts too, turned with the text. An
+  unrotated rectangle without a background that sits on the page edges serves as a neatline,
+  so the notice leaves it out.
   `layout.addElement`, `layout.addFrame`,
   `layout.duplicateElement`, and `layout.update` when it moves, resizes, turns, widens, outlines
   or shows one (a frame's profiles moving with it), say how far past which edge it runs
