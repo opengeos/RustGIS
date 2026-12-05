@@ -917,3 +917,4 @@ Shapefiles. The source files and their `.prj` sidecars are never rewritten by ei
 | Project package | `.rgispkg` | Everything, rasters included. |
 | Plugin | `.rgplugin` | See [Plugins](../plugins.md). |
 | Color ramps from other tools | QGIS style `.xml` and layer style `.qml`, GDAL color-relief `.txt`, GMT `.cpt` | Read as custom color ramps; see [Custom color ramps](cartography.md#color-ramps-from-other-tools). |
+| Tone curves | Photoshop curves `.acv` (versions 1 and 4) | Read and written as a raster layer's tone curve; curves listed in order are composite, red, green and blue (a version 1 file's bitmap header sends each to the channel its bit names). A `Crv ` extension after curves listed in order names each curve's channel, and its curves are read where they differ; after a bitmap header's curves it is checked but not read. Other bytes after the curves refuse the file. See [Tone curve](data.md). |

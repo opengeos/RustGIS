@@ -185,6 +185,16 @@ before any export, without a code.
 
 **What to do:** Move or resize the element so it lies inside the page, or make the page larger.
 
+### `dropped.curve` { #dropped.curve }
+
+A curves file held curves a raster layer's tone curve has no channel for (past the fourth in a file that lists them in order, often a CMYK or Lab file's, or in a slot past blue in a version 1 file whose header is a bitmap of channels), and those that change tones were not read. A curves file doesn't record its colour mode: curves listed in order are read as composite, red, green and blue, and a bitmap header's go to the channels its bits name.
+
+**Where you see it:** reading a Photoshop curves file (`.acv`) into a raster layer's tone curve
+(`raster.curve`). A curve past the fourth that leaves every tone as it is isn't a loss and isn't
+counted.
+
+**What to do:** Make the curve in RustGIS, or save it from an RGB image in the image editor, so the file holds the composite, red, green and blue curves.
+
 ### `dropped.reference` { #dropped.reference }
 
 Something that refers to an item that isn't there, such as a layout element or map series tied to a map frame its layout lacks, was left out.
