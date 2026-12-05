@@ -174,7 +174,10 @@ impl HeatGrid {
     }
 
     /// The densities on the grid over the picture: each cell's weight spread with the quartic
-    /// kernel over the cells within the radius.
+    /// kernel over the cells within the radius, worked out again for every frame as the bins are.
+    /// The worst case is a layer covering the whole view: up to 441 multiply-adds per cell (a
+    /// 21 × 21 stamp), about 175 M for a 1600 × 1000 view at a 20 pt radius, split over the
+    /// threads.
     pub fn densities(&self) -> Vec<f32> {
         let (cols, rows, reach) = (self.cols, self.rows, self.reach as i64);
         let across = cols + 2 * self.reach;

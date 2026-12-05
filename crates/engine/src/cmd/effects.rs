@@ -27,16 +27,21 @@ fn need_polygons(s: &Session) -> Option<&'static str> {
     }
 }
 
+/// The most rows [`weighs_nothing`] reads: a field of no numbers is read that far, about 20 ms
+/// on the window's thread (measured: 17 ms for a million failed number parses), where it runs
+/// with `layer.aggregation`, a project's opening and a service refresh.
+pub(crate) const WEIGHT_ROWS_READ: usize = 1_000_000;
+
 /// The field a heat map's weight is, when it is a bare field none of whose values reads as a
 /// number (a text field of names, a date field): every point would weigh nothing and the map stay
 /// blank. A text field holding numbers ("12") weighs, so it isn't named, nor a field with no
-/// values yet (a new layer). The scan stops at the first number, so only a field of no numbers is
-/// read to its end: a column of text that fails at its first letter, a few milliseconds a million
-/// rows.
+/// values yet (a new layer). The scan stops at the first number; on a larger layer, the first
+/// [`WEIGHT_ROWS_READ`] rows decide (a field of names a million rows long with a number after
+/// them is refused, and `to_real()` of it still weighs).
 pub(crate) fn weighs_nothing<'a>(e: &rustgis_data::query::Expr, ds: &'a rustgis_data::Dataset) -> Option<&'a str> {
     let rustgis_data::query::Expr::Field(i) = *e else { return None };
     let f = ds.fields.get(i).filter(|f| !f.ty.is_numeric())?;
-    let mut values = ds.features.rows().map(|r| r.value(i)).filter(|v| !v.is_null()).peekable();
+    let mut values = ds.features.rows().take(WEIGHT_ROWS_READ).map(|r| r.value(i)).filter(|v| !v.is_null()).peekable();
     values.peek()?;
     (!values.any(|v| v.as_f64().is_some())).then_some(f.name.as_str())
 }
@@ -70,7 +75,10 @@ fn heat_map(s: &Session, p: &Value, id: u32, mut heat: HeatMap) -> Result<HeatMa
             let ds = &s.map().layer(id).ok_or("no such layer")?.dataset;
             let e = rustgis_data::query::parse_fields(t, ds).map_err(|e| format!("weight doesn't read: {e}"))?;
             if let Some(name) = weighs_nothing(&e, ds) {
-                return Err(format!("weight: '{name}' holds no numbers, so every point would weigh nothing; weigh by a numeric field"));
+                return Err(format!(
+                    "weight: '{name}' holds no numbers (in its first {} rows at most), so every point would weigh nothing; weigh by a numeric field, or by to_real() of it if numbers come later",
+                    WEIGHT_ROWS_READ
+                ));
             }
             heat.weight = Some(t.trim().to_string());
         }
@@ -176,7 +184,7 @@ pub fn commands() -> Vec<C> {
         .effects(crate::policy::Effects::NONE)
         .when(need_feature_layer)
         .params(
-            r#"{"layer"?, "shape": "hexagon"|"square"|"heatmap"|"none", "size"?: points (bins: 4 to 400, default 24), "radius"?: (heatmap: the kernel's radius; 1 to 200 points, or 0.01 to 1000000 metres; default 20 points), "radiusUnit"?: "points"|"metres" (heatmap: points stay the same size on the screen at every zoom, metres cover the same ground), "weight"?: expression|null (heatmap: each point's weight, in the language of queries: a numeric field's name, quoted when it holds a space ("\"Pop total\""), or an expression of fields; a field none of whose values reads as a number is refused; a point whose weight is no number, or below 0, adds nothing; null: 1 each), "max"?: number|null (heatmap: the density drawn at the ramp's end, a lone point of weight 1 giving 1 at its centre; null: the densest place in the view), "ramp"?: colour ramp name (heatmap: default Inferno)} (heatmap: a key left out keeps the layer's current heat map setting)"#,
+            r#"{"layer"?, "shape": "hexagon"|"square"|"heatmap"|"none", "size"?: points (bins: 4 to 400, default 24), "radius"?: (heatmap: the kernel's radius; 1 to 200 points, or 0.01 to 1000000 metres; default 20 points), "radiusUnit"?: "points"|"metres" (heatmap: points stay the same size on the screen at every zoom, metres cover the same ground), "weight"?: expression|null (heatmap: each point's weight, in the language of queries: a numeric field's name, quoted when it holds a space ("\"Pop total\""), or an expression of fields; a field none of whose values reads as a number is refused; a point whose weight is no number, or below 0, adds nothing; null: 1 each), "max"?: number|null (heatmap: the density drawn at the ramp's end, a lone point of weight 1 giving 1 at its centre; null: the densest place in the view), "ramp"?: colour ramp name (heatmap: default Inferno)} (heatmap: a key left out keeps the layer's current heat map setting, except that "radiusUnit" given without "radius" takes that unit's default radius (20 points or 1000 metres), and a stored radius or maximum out of range (a file edited by hand) is saved as drawn: the radius held to its range, a maximum not above 0 as null; "shape" left out removes the aggregation)"#,
         ),
         C::new("layer.extrusion", "Layer Extrusion", "Style › Extrusion", extrusion)
             .roles(&[])

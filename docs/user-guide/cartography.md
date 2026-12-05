@@ -1106,7 +1106,9 @@ layer.aggregation={"layer":"Museums","shape":"heatmap","radiusUnit":"metres","ra
 layer.aggregation={"layer":"Museums","shape":"heatmap","weight":"visitors / 1000","ramp":"Viridis"}
 ```
 
-The command's `weight` can also be an expression; a key left out keeps the layer's setting. A
+The command's `weight` can also be an expression; a key left out keeps the layer's setting, with
+two exceptions: `radiusUnit` given without `radius` takes that unit's default radius (20 points or
+1000 metres), and `shape` left out turns aggregation off. A
 project, map or layer file with a heat map lists the `heat-map` capability, so a RustGIS from
 before it refuses the file instead of drawing bins.
 
