@@ -1818,7 +1818,8 @@ red, green and blue. A version 1 file whose header is a bitmap of channels sends
 channel its bit names. A `Crv ` extension after the curves names each curve's channel: each channel
 it names takes its curve, and one it doesn't name keeps the curve before it. A file with other
 bytes after its curves is refused. Curves with no channel here (past the fourth, or a slot past
-blue) that change tones are counted and said (`dropped.curve`). Save curves from an RGB image to
+blue) that change tones, and a curve the extension replaces with another for its channel, are
+counted and said (`dropped.curve`). Save curves from an RGB image to
 bring them here. On the desktop, a curves file dropped on the window, added with Add Data or given
 on the command line opens the same way, as the selected raster layer's tone curve.
 **Save…** (`raster.saveCurve`, `"path": "*.acv"`) writes the layer's curves as one, a channel

@@ -342,19 +342,26 @@ pub fn read_acv(bytes: &[u8]) -> Result<AcvRead, String> {
 }
 
 /// Reads a `Crv ` extension over the curves before it: each curve it names for the composite, red,
-/// green or blue takes that channel, and a channel it doesn't name keeps the curve it had. Curves
-/// for a slot past blue that change tones are counted as dropped: the larger of its count and the
-/// curves' own, so a fifth curve the extension repeats isn't counted twice.
+/// green or blue takes that channel, and a channel it doesn't name keeps the curve it had. A curve
+/// the channel held that it replaces with another (a straight line too, which clears it) is counted
+/// as dropped. Curves for a slot past blue that change tones are counted as dropped too: the larger
+/// of its count and the curves' own, so a fifth curve the extension repeats isn't counted twice.
 fn with_extension(read: &mut AcvRead, ext: Vec<(usize, Vec<Point>)>) {
-    let mut dropped = 0;
+    let (mut past_blue, mut replaced) = (0, 0);
     for (slot, points) in ext {
         match Channel::ALL.get(slot) {
-            Some(&c) => read.curve.set(c, points),
-            None if !is_identity(&points) => dropped += 1,
+            Some(&c) => {
+                let before = read.curve.points(c).to_vec();
+                read.curve.set(c, points);
+                if !before.is_empty() && read.curve.points(c) != before.as_slice() {
+                    replaced += 1;
+                }
+            }
+            None if !is_identity(&points) => past_blue += 1,
             None => {}
         }
     }
-    read.dropped = read.dropped.max(dropped);
+    read.dropped = read.dropped.max(past_blue) + replaced;
 }
 
 /// A `Crv ` extension block at `at` running exactly to the end of `bytes`: the signature, a version
@@ -578,14 +585,14 @@ mod tests {
         extended.extend(ext(&[(1, &[[0, 20], [255, 255]]), (3, &[[0, 0], [255, 200]])]));
         assert_eq!(read_acv(&extended).map(|r| r.curve), read_acv(&bitmap).map(|r| r.curve));
         // After a bitmap header's curves, an extension is read as after curves listed in order: a
-        // red it names other points for is the one read, blue is kept, and a curve past blue that
-        // changes tones is counted.
+        // red it names other points for is the one read (the red it replaces counted), blue is
+        // kept, and a curve past blue that changes tones is counted.
         let mut other_red = bitmap.clone();
         other_red.extend(ext(&[(1, &[[0, 60], [255, 255]]), (5, &[[0, 9], [255, 255]])]));
         let read = read_acv(&other_red).unwrap();
         assert_eq!(
             (read.curve.red.clone(), read.curve.blue.clone(), read.dropped),
-            (vec![[0, 60], [255, 255]], vec![[0, 0], [255, 200]], 1)
+            (vec![[0, 60], [255, 255]], vec![[0, 0], [255, 200]], 2)
         );
         let mut short = vec![0, 1, 0, 4, 0, 2, 0, 0, 0, 0, 0, 255, 0, 255];
         short.extend_from_slice(b"Crv ");
@@ -598,6 +605,18 @@ mod tests {
         v4.extend(ext(&[(2, &[[0, 30], [255, 220]])]));
         let read4 = read_acv(&v4).unwrap();
         assert!(read4.curve.red == vec![[0, 10], [255, 240]] && read4.curve.green == vec![[0, 30], [255, 220]], "{:?}", read4.curve);
+        // A channel both blocks name: the extension's curve is read, and the one it replaces is
+        // counted, a straight line too (it clears the channel); the same curve again is no loss.
+        for (named, read_back, dropped) in [
+            (&[[0, 60], [255, 255]][..], vec![[0, 60], [255, 255]], 1),
+            (&[[0, 0], [255, 255]][..], vec![], 1),
+            (&[[0, 10], [255, 240]][..], vec![[0, 10], [255, 240]], 0),
+        ] {
+            let mut both = write_acv(&c4);
+            both.extend(ext(&[(1, named)]));
+            let read = read_acv(&both).unwrap();
+            assert_eq!((read.curve.red.clone(), read.dropped), (read_back, dropped), "{named:?}");
+        }
         // An extension naming only green over a composite curve keeps the composite.
         let mut composite = ToneCurve::default();
         composite.set(Channel::All, vec![[0, 40], [255, 255]]);

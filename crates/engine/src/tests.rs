@@ -8783,6 +8783,29 @@ fn raster_tone_curve_is_set_saved_and_read_back() {
         "{:?}",
         &s.notices[mark..]
     );
+    // A `Crv ` extension naming red again: another red replaces the file's own, which is said as
+    // lost with its code; the same red again says nothing.
+    let extended = |red: [u16; 2]| {
+        let mut bytes = curve::write_acv(&ToneCurve { red: vec![[0, 20], [255, 255]], ..ToneCurve::default() });
+        bytes.extend_from_slice(b"Crv ");
+        // Version 4, one curve, for red (slot 1), of two points, each stored output then input.
+        for word in [4u16, 1, 1, 2, red[1], red[0], 255, 255] {
+            bytes.extend_from_slice(&word.to_be_bytes());
+        }
+        base64::engine::general_purpose::STANDARD.encode(bytes)
+    };
+    let mark = s.notices.len();
+    s.run("raster.curve", &json!({"data": extended([0, 20])})).unwrap();
+    assert!(s.notices[mark..].iter().all(|n| n.loss().is_none()), "the same red again says no loss: {:?}", &s.notices[mark..]);
+    let mark = s.notices.len();
+    s.run("raster.curve", &json!({"data": extended([0, 60])})).unwrap();
+    assert_eq!(tone(&s).red, vec![[0, 60], [255, 255]], "the extension's red is read");
+    assert!(
+        s.notices[mark..].iter().any(|n| n.text.starts_with("1 curve(s)") && n.loss() == Some(rustgis_data::loss::LossCode::DroppedCurve)),
+        "{:?}",
+        &s.notices[mark..]
+    );
+    s.run("raster.curve", &json!({"data": base64::engine::general_purpose::STANDARD.encode(&five)})).unwrap();
     let path = dir.join("curve.rgis");
     s.run("project.saveAs", &json!({"path": path.display().to_string()})).unwrap();
     let mut t = Session::new(Project::default());

@@ -182,7 +182,7 @@ fn curve(s: &mut Session, p: &Value) -> CmdResult {
     let answer = json!({"curve": rl.style.curve});
     s.notify_counted(
         Some(rustgis_data::loss::LossCode::DroppedCurve),
-        "{n} curve(s) of the curves file past its composite, red, green and blue not read (the file doesn't record its colour mode, so often a CMYK or Lab file's)",
+        "{n} curve(s) of the curves file not read: past its composite, red, green and blue (the file doesn't record its colour mode, so often a CMYK or Lab file's), or replaced by its extension's curve for the same channel",
         u32::try_from(dropped).unwrap_or(u32::MAX),
     );
     s.notify_counted(
