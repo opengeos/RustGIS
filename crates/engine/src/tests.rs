@@ -8842,6 +8842,8 @@ fn relief_presets_keep_the_layer_and_say_what_they_leave_out() {
     s.run("raster.reliefPreset", &json!({"preset": "newer"})).unwrap();
     let said: Vec<_> = s.notices[mark..].iter().map(|n| n.text.clone()).collect();
     assert!(said.len() == 1 && ["glow", "flats.mode", "rock.hue"].iter().all(|k| said[0].contains(k)), "{said:?}");
+    let codes: Vec<_> = s.notices[mark..].iter().map(|n| n.loss()).collect();
+    assert_eq!(codes, [Some(rustgis_data::loss::LossCode::DroppedPresetSetting)], "a loss, with its code");
     assert_eq!(s.relief_presets["Newer"]["flats"]["mode"], json!("x"), "the preset keeps them");
     // An existing relief keeps a stretch of none on more than bytes.
     {

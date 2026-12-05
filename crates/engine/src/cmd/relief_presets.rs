@@ -253,13 +253,15 @@ fn apply(s: &mut Session, p: &Value) -> CmdResult {
             rl.style.stretch = stretch;
         }
     }
+    // The light applied lacks them: a loss, with its code, though the preset keeps them.
     if !unknown.is_empty() {
-        s.notify(
+        s.notify_loss(
+            rustgis_data::loss::LossCode::DroppedPresetSetting,
             format!(
                 "relief preset \"{label}\": settings this version doesn't apply from a preset were left out: {} (the preset keeps them)",
                 unknown.join(", ")
-            ),
-            false,
+            )
+            .into(),
         );
     }
     Ok(json!({"preset": label}))

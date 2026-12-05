@@ -193,6 +193,14 @@ Something that refers to an item that isn't there, such as a layout element or m
 
 **What to do:** Correct the file so it holds the item referred to, or add what was left out again.
 
+### `dropped.preset-setting` { #dropped.preset-setting }
+
+A relief preset held settings this version doesn't apply from a preset (a newer RustGIS saved them, or a key a preset doesn't take), and the light was applied without them. The preset itself keeps them.
+
+**Where you see it:** applying a Shaded Relief preset (`raster.reliefPreset`).
+
+**What to do:** Apply the preset in the RustGIS that saved it, or set those settings on the layer by hand where this version has them.
+
 ## Changed
 
 Changed means data is still there but was altered, such as cut short or rounded.

@@ -4455,7 +4455,7 @@ impl RustGisApp {
             // once a recording for each name (on another map the id may be another layer's).
             let map = self.session.map();
             let named = params.get("layer").and_then(Value::as_u64).and_then(|id| u32::try_from(id).ok()).and_then(|id| map.layer(id));
-            let shared = named.filter(|l| map.layers.iter().filter(|o| o.name.to_lowercase() == l.name.to_lowercase()).count() > 1);
+            let shared = named.filter(|l| map.layers.iter().filter(|o| o.name.eq_ignore_ascii_case(&l.name)).count() > 1);
             match (named.map(|l| l.name.clone()), shared.is_some()) {
                 (Some(name), false) => {
                     if let Some(o) = again.as_object_mut() {
@@ -4685,7 +4685,7 @@ impl RustGisApp {
             self.ui.relief_presets_saved = self.session.relief_presets.clone();
             self.session.notify(
                 tl!("The saved relief presets couldn't be read when the app started, so this change isn't kept with the preferences: it lasts until the app closes.").to_string(),
-                true,
+                false,
             );
             return;
         }
