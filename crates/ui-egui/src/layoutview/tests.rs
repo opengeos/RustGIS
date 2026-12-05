@@ -18,7 +18,7 @@ fn frame_approximations_are_said_once_a_kind() {
     let said = |n: u32| rustgis_engine::render::ShadowsSaid {
         notices: vec![format!("Roads: {n} dashed line(s) drawn solid").into()],
         keys: vec!["approximated\0Roads\0dashes".to_string()],
-        to_come: false,
+        ..Default::default()
     };
     super::say_frame_shadows(&mut app, &said(5));
     super::say_frame_shadows(&mut app, &said(7));
@@ -662,7 +662,7 @@ fn a_panned_frame_shows_map_beyond_its_edges() {
     // Mid-pan: the frame's map with its overscan is drawn, three frames wide and high.
     let (pid, map) = h.state().layout.pan_preview.clone().expect("a preview while panning");
     assert_eq!(pid, id);
-    let size = map.expect("the frame's map was drawn").size();
+    let size = map.expect("the frame's map was drawn").resolution();
     let frame_px = (e.w as f32 * s * h.ctx.pixels_per_point(), e.h as f32 * s * h.ctx.pixels_per_point());
     assert!(
         (size[0] as f32 - 3.0 * frame_px.0).abs() < 3.0 && (size[1] as f32 - 3.0 * frame_px.1).abs() < 3.0,

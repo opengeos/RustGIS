@@ -64,6 +64,8 @@ mod cube_strips;
 #[path = "tests/plugin_summaries.rs"]
 mod plugin_summaries;
 
+#[path = "tests/heat_map.rs"]
+mod heat_map;
 #[path = "tests/label_obstacles.rs"]
 mod label_obstacles;
 mod label_stack;
@@ -268,6 +270,11 @@ mod layout_north_font;
 /// A scale bar's font (#3468).
 #[path = "tests/layout_scale_font.rs"]
 mod layout_scale_font;
+
+#[path = "tests/layout_publication_sheet_options.rs"]
+mod layout_publication_sheet_options;
+#[path = "tests/layout_scale_division.rs"]
+mod layout_scale_division;
 
 /// A scale bar's halo (#3633).
 #[path = "tests/layout_scale_halo.rs"]
@@ -3976,7 +3983,7 @@ fn a_line_layer_is_widened_by_a_field() {
     assert_eq!((width_of(&s, 1), width_of(&s, 3), width_of(&s, 5)), (0.5, 3.25, 6.0));
     // Only points are binned: lines kept under an aggregation setting (a point layer's source
     // replaced by lines) draw their widths, and nothing says they're hidden.
-    s.map_mut().layer_mut(id).unwrap().aggregation = Some(rustgis_map::effects::Aggregation { hexagons: true, size: 24.0 });
+    s.map_mut().layer_mut(id).unwrap().aggregation = Some(rustgis_map::effects::Aggregation::bins(true, 24.0));
     let mark = s.notice_mark();
     s.run("layer.sizeBy", &json!({"layer": "Rivers", "field": "order"})).unwrap();
     assert!(!s.notices_since(mark).iter().any(|n| n.text.contains("aggregated")), "no bins to hide the widths");
@@ -8696,6 +8703,143 @@ fn shaded_relief_keeps_its_shadow_softness() {
     let fixture = Project::from_json(include_str!("../../../schema/fixtures/shaded_relief_shadow_softness.rgis")).unwrap();
     assert_eq!(softness(&Session::new(fixture.clone())), Some(1.5));
     assert_eq!(serde_json::to_value(&fixture).unwrap()["requires"], json!(["shaded-relief-effects", "shaded-relief-shadow-softness"]));
+}
+
+/// Shaded Relief's light adapted to the landforms (#3149) is set, kept when left out, refused by
+/// name outside 0 to 45 (never brought into it), saved only when set, and back when the project is
+/// opened again; null or 0 is one light again, which saves nothing new. The relief is then drawn
+/// with its light's turns, worked out off the frame like its cast shadows.
+#[test]
+fn shaded_relief_keeps_its_adapted_light() {
+    let mut s = with_raster();
+    let adapt = |s: &Session| match s.map().layers.iter().find_map(|l| l.raster.as_ref()).map(|r| &r.style.renderer) {
+        Some(rustgis_map::RasterRenderer::ShadedRelief { adapt, .. }) => *adapt,
+        other => panic!("{other:?}"),
+    };
+    let saved = |s: &mut Session| s.project.saved_text(None).unwrap().0;
+    s.run("raster.symbology", &json!({"type": "shadedRelief", "shadow": 0.5})).unwrap();
+    assert_eq!(adapt(&s), 0.0);
+    assert!(!saved(&mut s).contains("\"adapt\":"), "none saves nothing new");
+    s.run("raster.symbology", &json!({"type": "shadedRelief", "adapt": 30})).unwrap();
+    s.run("raster.symbology", &json!({"type": "shadedRelief", "azimuth": 200})).unwrap();
+    assert_eq!(adapt(&s), 30.0, "left out, kept");
+    for refused in [json!(-1), json!(46), json!("ridges"), json!(true)] {
+        let e = s.run("raster.symbology", &json!({"type": "shadedRelief", "adapt": refused})).unwrap_err();
+        assert!(e.contains("\"adapt\"") && e.contains("0 to 45"), "{refused}: {e}");
+        assert_eq!(adapt(&s), 30.0, "{refused}: refused, nothing changed");
+    }
+    // Its turns are worked out and drawn: waited for, as an export does.
+    let rl = s.map().layers.iter().find_map(|l| l.raster.as_ref()).unwrap().clone();
+    assert!(rl.casts_shadows(), "drawn again as its grids land");
+    match rl.light_turns(true, (0, 1), || {}) {
+        rustgis_map::raster::CastShadows::Ready(grid) => {
+            assert_eq!(grid.len(), rl.data.as_ref().map_or(0, |d| d.width as usize * d.height as usize));
+        }
+        other => panic!("{other:?}"),
+    }
+    // With texture shading (#3146) too: both grids land, and an export waits for and draws both.
+    // (No command sets the texture yet: set on the layer as a project holds it.)
+    for rl in s.map_mut().layers.iter_mut().filter_map(|l| l.raster.as_mut()) {
+        if let rustgis_map::RasterRenderer::ShadedRelief { texture, .. } = &mut rl.style.renderer {
+            *texture = 0.5;
+        }
+    }
+    let rl = s.map().layers.iter().find_map(|l| l.raster.as_ref()).unwrap().clone();
+    let texture = rl.texture_light(true, (0, 1), || {});
+    assert!(matches!(texture, rustgis_map::raster::CastShadows::Ready(_)), "{texture:?}");
+    assert!(matches!(rl.light_turns(true, (0, 1), || {}), rustgis_map::raster::CastShadows::Ready(_)), "adapt kept beside texture");
+    let png = std::env::temp_dir().join(format!("rustgis-adapt-texture-{}.png", std::process::id()));
+    let out = s.run("share.exportMap", &json!({"path": png.display().to_string(), "width": 200, "height": 150}));
+    let _ = std::fs::remove_file(&png);
+    out.unwrap();
+    s.run("raster.symbology", &json!({"type": "shadedRelief", "adapt": 45})).unwrap();
+    let text = saved(&mut s);
+    assert!(text.contains("\"adapt\":45.0") && text.contains("shaded-relief-adapt"), "saved, and required by name");
+    let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos());
+    let dir = std::env::temp_dir().join(format!("rustgis-adapt-{}-{nanos}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("adapt.rgis");
+    s.run("project.saveAs", &json!({"path": path.display().to_string()})).unwrap();
+    let mut t = Session::new(Project::default());
+    t.run("project.open", &json!({"path": path.display().to_string()})).unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+    assert_eq!(adapt(&t), 45.0, "back when opened");
+    for none in [json!(null), json!(0)] {
+        s.run("raster.symbology", &json!({"type": "shadedRelief", "adapt": 20})).unwrap();
+        s.run("raster.symbology", &json!({"type": "shadedRelief", "adapt": none})).unwrap();
+        assert_eq!(adapt(&s), 0.0, "{none}: none");
+    }
+    let rl = s.map().layers.iter().find_map(|l| l.raster.as_ref()).unwrap().clone();
+    assert_eq!(rl.light_turns(true, (0, 1), || {}), rustgis_map::raster::CastShadows::None, "one light: no turns");
+    s.run("raster.symbology", &json!({"type": "shadedRelief", "adapt": 20})).unwrap();
+    s.run("edit.undo", &json!({})).unwrap();
+    assert_eq!(adapt(&s), 0.0, "undone");
+    assert!(!saved(&mut s).contains("\"adapt\":"), "none saves nothing new");
+    // The fixture reads back as saved, requiring what it sets by name.
+    let fixture = Project::from_json(include_str!("../../../schema/fixtures/shaded_relief_adapt.rgis")).unwrap();
+    assert_eq!(adapt(&Session::new(fixture.clone())), 30.0);
+    assert_eq!(serde_json::to_value(&fixture).unwrap()["requires"], json!(["shaded-relief-adapt"]));
+}
+
+/// A Shaded Relief's light adapted to the landforms outside 0 to 45° in a file (written by hand)
+/// is set to the nearest, past 45° to 45° and below 0 to none, as the project opens, and said with
+/// how many (#3149 review); the fixture, inside the range, says nothing.
+#[test]
+fn an_adapted_light_out_of_range_in_a_file_is_set_within_it_and_said() {
+    use rustgis_map::RasterRenderer;
+    let adapt = |l: &rustgis_map::Layer| match l.raster.as_ref().map(|r| &r.style.renderer) {
+        Some(RasterRenderer::ShadedRelief { adapt, .. }) => *adapt,
+        other => panic!("{other:?}"),
+    };
+    let said =
+        |s: &Session| s.notices.iter().map(|n| n.text.clone()).filter(|t| t.contains("adapted to the landforms")).collect::<Vec<_>>();
+    let clean = Project::from_json(include_str!("../../../schema/fixtures/shaded_relief_adapt.rgis")).unwrap();
+    let mut quiet = Session::new(Project::default());
+    crate::cmd::project::reset_to(&mut quiet, clean.clone());
+    assert!(said(&quiet).is_empty(), "{:?}", said(&quiet));
+    let mut text = serde_json::to_value(&clean).unwrap();
+    let layer = text["maps"][0]["layers"][0].clone();
+    text["maps"][0]["layers"][0]["raster"]["style"]["renderer"]["ShadedRelief"]["adapt"] = json!(90.0);
+    let mut second = layer;
+    second["id"] = json!(2);
+    second["name"] = json!("dem2");
+    second["raster"]["style"]["renderer"]["ShadedRelief"]["adapt"] = json!(-3.0);
+    text["maps"][0]["layers"].as_array_mut().unwrap().push(second);
+    let lossy = Project::from_json(&text.to_string()).unwrap();
+    let mut s = Session::new(Project::default());
+    crate::cmd::project::reset_to(&mut s, lossy);
+    let layers = &s.project.maps[0].layers;
+    assert_eq!((adapt(&layers[0]), adapt(&layers[1])), (45.0, 0.0));
+    let notes = said(&s);
+    assert!(
+        notes.len() == 1
+            && notes[0].starts_with("2 Shaded Reliefs")
+            && notes[0].contains("dem in Map (90°, now 45°)")
+            && notes[0].contains("dem2 in Map (-3°, now 0°)"),
+        "{notes:?}"
+    );
+    // A loss, with its code, so `--strict`, Python and MCP see it; the clean file has none.
+    let codes =
+        |s: &Session| s.notices.iter().filter(|n| n.text.contains("adapted to the landforms")).map(|n| n.loss()).collect::<Vec<_>>();
+    assert_eq!(codes(&s), [Some(rustgis_data::loss::LossCode::ChangedRepaired)]);
+    assert!(codes(&quiet).is_empty());
+    // Many layers: five named, the rest counted, so the notice stays a few phrases deep.
+    let mut many = serde_json::to_value(&clean).unwrap();
+    let first = many["maps"][0]["layers"][0].clone();
+    let layers: Vec<Value> = (0..8)
+        .map(|i| {
+            let mut l = first.clone();
+            l["id"] = json!(i + 1);
+            l["name"] = json!(format!("dem{i}"));
+            l["raster"]["style"]["renderer"]["ShadedRelief"]["adapt"] = json!(90.0);
+            l
+        })
+        .collect();
+    many["maps"][0]["layers"] = json!(layers);
+    let mut t = Session::new(Project::default());
+    crate::cmd::project::reset_to(&mut t, Project::from_json(&many.to_string()).unwrap());
+    let notes = said(&t);
+    assert!(notes.len() == 1 && notes[0].starts_with("8 Shaded Reliefs") && notes[0].ends_with("; 3 more"), "{notes:?}");
 }
 
 /// Shaded Relief presets (#3150): a built-in one lights the layer with its settings and the
@@ -23775,13 +23919,15 @@ fn a_layouts_page_takes_a_colour() {
     assert!(saved["layouts"].as_array().unwrap().last().unwrap().get("paper").is_none());
 }
 
+/// An unknown basemap's refusal names the basemaps there are and changes neither the map nor
+/// Undo (#3754); "none" means blank (#3742).
 #[test]
 fn an_unknown_basemap_names_the_available_basemaps_without_changing_the_map() {
     let mut s = Session::new(Project::default());
     s.run("map.basemap", &json!({"name": "blank", "color": "#F1EADF"})).unwrap();
     let before = serde_json::to_value(&s.project).unwrap();
     let depth = s.undo_depth();
-    for name in ["nope", "none"] {
+    for name in ["nope", "nothing"] {
         let error = s.run("map.basemap", &json!({"name": name})).unwrap_err();
         assert!(error.contains(&format!("unknown basemap '{name}'")), "{error}");
         for code in ["paper", "midnight", "ocean", "atlas", "blank"] {
@@ -23789,7 +23935,11 @@ fn an_unknown_basemap_names_the_available_basemaps_without_changing_the_map() {
         }
         assert_eq!(serde_json::to_value(&s.project).unwrap(), before);
         assert_eq!(s.undo_depth(), depth);
+        assert!(error.ends_with("atlas or blank (\"none\" is blank)"), "{error}");
     }
+    s.run("map.basemap", &json!({"name": "paper"})).unwrap();
+    s.run("map.basemap", &json!({"name": "None"})).unwrap();
+    assert_eq!(s.map().basemap, rustgis_map::Basemap::Blank);
 }
 
 /// A blank basemap's paper colour (#2532): kept until null or another basemap, opaque #RRGGBB only,
@@ -33659,6 +33809,47 @@ fn repair_source_checks_the_extrusion_base_field() {
         let error = session.run("layer.repairSource", &json!({"layer":id,"path":new})).unwrap_err();
         assert!(error.contains(expected), "{name}: {error}");
     }
+    std::fs::remove_dir_all(dir).ok();
+}
+
+/// A replacement source must keep the field a heat map weighs by, as a number (#882 piece 8b).
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn repair_source_checks_the_heat_map_weight() {
+    use rustgis_data::{Coord, Dataset, Field, FieldType, Geometry, GeometryType, Value};
+    let point = || Some(Geometry::Point(Coord::new(8.5, 47.4)));
+    let mut data = Dataset::new("Visits", GeometryType::Point, vec![Field::new("visits", FieldType::Double)]);
+    data.push(point(), vec![Value::Float(3.0)]);
+    let mut session = Session::new(Project::default());
+    let id = session.map_mut().add_dataset(data);
+    session.run("layer.aggregation", &json!({"layer":id, "shape":"heatmap", "weight":"visits"})).unwrap();
+    let layer = session.map_mut().layer_mut(id).unwrap();
+    layer.labels.default.field.clear();
+    let dir = std::env::temp_dir().join(format!("rustgis-heat-repair-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let old = dir.join("old.fgb");
+    std::fs::write(&old, rustgis_data::source::fgb::write(&layer.dataset).unwrap()).unwrap();
+    let handle = rustgis_data::source::open_path(&old, None).unwrap();
+    layer.source = Some(rustgis_map::source::SourceLayer::from_path(old.display().to_string(), None, handle));
+    let mut without = Dataset::new("Visits", GeometryType::Point, vec![]);
+    without.push(point(), vec![]);
+    let mut text = Dataset::new("Visits", GeometryType::Point, vec![Field::new("visits", FieldType::Text)]);
+    text.push(point(), vec![Value::Text("many".into())]);
+    for (name, replacement, expected) in [
+        ("without", without, "has no field visits, which Visits's heat map weight reads"),
+        ("text", text, "field visits must remain numeric for Visits's heat map weight"),
+    ] {
+        let new = dir.join(format!("{name}.fgb"));
+        std::fs::write(&new, rustgis_data::source::fgb::write(&replacement).unwrap()).unwrap();
+        let error = session.run("layer.repairSource", &json!({"layer":id,"path":new})).unwrap_err();
+        assert!(error.contains(expected), "{name}: {error}");
+    }
+    // An expression of the field is held to the same.
+    session.run("layer.aggregation", &json!({"layer":id, "shape":"heatmap", "weight":"visits * 2"})).unwrap();
+    let error = session.run("layer.repairSource", &json!({"layer":id,"path":dir.join("text.fgb")})).unwrap_err();
+    assert!(error.contains("field visits must remain numeric"), "{error}");
+    let error = session.run("layer.repairSource", &json!({"layer":id,"path":dir.join("without.fgb")})).unwrap_err();
+    assert!(error.contains("has no field visits, which Visits's heat map weight reads"), "{error}");
     std::fs::remove_dir_all(dir).ok();
 }
 
@@ -43999,6 +44190,7 @@ fn expression_keys_are_marked_by_their_type() {
         "labels.by text",
         "labels.class.add where",
         "labels.class.update where",
+        "layer.aggregation weight",
         "layer.definitionQuery where",
         "layer.symbolBy angle",
         "layer.symbolBy fill",
@@ -47410,6 +47602,69 @@ fn ogc_refresh_clears_a_size_mapping_whose_field_goes() {
     assert_eq!(said(&s), 1);
     s.run("edit.undo", &Value::Null).unwrap();
     assert!(s.map().layer(layer).unwrap().size_by.is_some(), "undo brings it back");
+}
+
+/// A refresh that drops the field a heat map is weighed by counts each point 1 and says so; one
+/// that keeps it keeps the weight without a word (#882 piece 8b).
+#[test]
+fn ogc_refresh_clears_a_heat_map_weight_whose_field_goes() {
+    use ogc_server::{ITEMS, Server, fixture_features};
+    let server = Server::group_fixture();
+    let features = |properties: Value| {
+        let mut doc: Value = serde_json::from_str(fixture_features()).unwrap();
+        doc["features"][0]["properties"] = properties;
+        doc.to_string()
+    };
+    server.set(ITEMS, &features(json!({"name":"Place", "value":12})));
+    let mut s = Session::new(Project::default());
+    let group = s.run("service.import", &json!({"url":server.root()})).unwrap()["group"].clone();
+    let layer = s.map().layer_by_name("Places").unwrap().id;
+    s.run("layer.aggregation", &json!({"layer":layer, "shape":"heatmap", "weight":"value * 2"})).unwrap();
+    let weight = |s: &Session| s.map().layer(layer).unwrap().aggregation.as_ref().and_then(|a| a.heat.as_ref()?.weight.clone());
+    let said = |s: &Session| s.notices.iter().filter(|n| n.text.contains("count each point 1 (1: Places)")).count();
+    s.run("service.refresh", &json!({"group":group})).unwrap();
+    assert_eq!(weight(&s).as_deref(), Some("value * 2"));
+    assert_eq!(said(&s), 0);
+    server.set(ITEMS, &features(json!({"name":"Place"})));
+    s.run("service.refresh", &json!({"group":group})).unwrap();
+    assert_eq!(weight(&s), None);
+    assert!(s.map().layer(layer).unwrap().aggregation.as_ref().is_some_and(|a| a.heat.is_some()), "still a heat map");
+    assert_eq!(said(&s), 1);
+    s.run("edit.undo", &Value::Null).unwrap();
+    assert_eq!(weight(&s).as_deref(), Some("value * 2"), "undo brings it back");
+    // A field the service now gives as text with no numbers weighs nothing either: cleared, said.
+    s.run("layer.aggregation", &json!({"layer":layer, "shape":"heatmap", "weight":"value"})).unwrap();
+    server.set(ITEMS, &features(json!({"name":"Place", "value":"twelve"})));
+    s.run("service.refresh", &json!({"group":group})).unwrap();
+    assert_eq!(weight(&s), None);
+    assert_eq!(said(&s), 2);
+    // Nor one whose values have all gone empty.
+    server.set(ITEMS, &features(json!({"name":"Place", "value":12})));
+    s.run("service.refresh", &json!({"group":group})).unwrap();
+    s.run("layer.aggregation", &json!({"layer":layer, "shape":"heatmap", "weight":"value"})).unwrap();
+    server.set(ITEMS, &features(json!({"name":"Place", "value":null})));
+    s.run("service.refresh", &json!({"group":group})).unwrap();
+    assert_eq!(weight(&s), None);
+    assert_eq!(said(&s), 3);
+    // Nor one the service now gives no rows.
+    server.set(ITEMS, &features(json!({"name":"Place", "value":12})));
+    s.run("service.refresh", &json!({"group":group})).unwrap();
+    s.run("layer.aggregation", &json!({"layer":layer, "shape":"heatmap", "weight":"value"})).unwrap();
+    server.set(ITEMS, &json!({"type":"FeatureCollection","features":[]}).to_string());
+    s.run("service.refresh", &json!({"group":group})).unwrap();
+    assert_eq!(weight(&s), None);
+    assert_eq!(said(&s), 4);
+    // An answer the service cut short keeps the weight, even when the points it gave lack its
+    // field: those it left out might hold it.
+    server.set(ITEMS, &features(json!({"name":"Place", "value":12})));
+    s.run("service.refresh", &json!({"group":group})).unwrap();
+    s.run("layer.aggregation", &json!({"layer":layer, "shape":"heatmap", "weight":"value"})).unwrap();
+    let mut cut: Value = serde_json::from_str(&features(json!({"name":"Place"}))).unwrap();
+    cut["exceededTransferLimit"] = json!(true);
+    server.set(ITEMS, &cut.to_string());
+    s.run("service.refresh", &json!({"group":group})).unwrap();
+    assert_eq!(weight(&s).as_deref(), Some("value"));
+    assert_eq!(said(&s), 4);
 }
 
 #[test]

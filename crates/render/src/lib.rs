@@ -988,6 +988,45 @@ pub(crate) fn dash_steps(d: &rustgis_map::symbology::Dash, ppp: f32, path: &tiny
     Some(steps)
 }
 
+/// Adds a layer's points to a heat map's grid, each by its `weight` (a numeric field or an
+/// expression, compiled against `ds`; none: 1 each). A weight that doesn't read against the
+/// layer's fields adds nothing: the layer then draws no heat, as `layer.aggregation` refuses it.
+fn add_heat(
+    grid: &mut effects::HeatGrid,
+    ctx: &Ctx,
+    ds: &rustgis_data::Dataset,
+    geoms: &[Option<&Geometry>],
+    rows: &[bool],
+    weight: Option<&str>,
+    env: &Env,
+) {
+    match weight.map(|text| rustgis_data::query::parse_fields(text, ds)) {
+        None => grid.add(ctx, geoms, rows, |_| Some(1.0)),
+        Some(Ok(e)) => {
+            // The chunk's own environment: `@row_number` counts from the layer's first row however
+            // it is read, and `@map_scale` is the drawing's.
+            grid.add(ctx, geoms, rows, |row| rustgis_data::query::value(&e, ds, row, env).as_f64().map(|v| v.min(f32::MAX as f64) as f32));
+        }
+        Some(Err(_)) => {}
+    }
+}
+
+/// Draws a point layer's aggregation once all its points are in: its heat map, else its bins.
+fn draw_aggregate(
+    pm: &mut Canvas,
+    ctx: &Ctx,
+    a: &rustgis_map::effects::Aggregation,
+    base: &Symbol,
+    bins: &effects::AggregationBins,
+    heat: Option<&effects::HeatGrid>,
+) {
+    match (&a.heat, heat) {
+        (Some(h), Some(grid)) => grid.draw(pm, h),
+        (Some(_), None) => {}
+        (None, _) => bins.draw(pm, ctx, a, base),
+    }
+}
+
 struct Ctx<'a> {
     view: &'a View,
     ppp: f32,
@@ -5942,11 +5981,20 @@ fn render_frame(
                 };
                 let (shadow, sky) = (lit(rl.cast_shadows(false, owner, shadows_landed)), lit(rl.sky_view(false, owner, shadows_landed)));
                 let texture = lit(rl.texture_light(false, owner, shadows_landed));
+                // The light's turns still to come are said as such, not as shadows (#3149).
+                let turns = match rl.light_turns(false, owner, shadows_landed) {
+                    rustgis_map::raster::CastShadows::Pending if full_res_rasters => {
+                        TURNS_TO_COME.with(|c| c.set(true));
+                        None
+                    }
+                    got => lit(got),
+                };
                 let light = raster::Lights {
                     shadow: shadow.as_deref().map(Vec::as_slice),
                     sky: sky.as_deref().map(Vec::as_slice),
                     texture: texture.as_deref().map(Vec::as_slice),
                     water: lake_light.as_deref(),
+                    turns: turns.as_deref().map(Vec::as_slice),
                 };
                 // Read in place: the part in view, at the level the view needs.
                 let address = rl.path.as_deref().filter(|_| rl.reads_in_place()).map(|a| {
@@ -6084,6 +6132,8 @@ fn render_frame(
         };
         let direct = !offscreen;
         let mut bins = effects::AggregationBins::default();
+        // A heat map's densities, made at the first batch that has points to add.
+        let mut heat_grid: Option<effects::HeatGrid> = None;
         let mut aggregate_symbol = None;
         // Only selected geometry is retained; paint directly after the whole layer to avoid
         // a second full-size canvas and transparent-intermediate rounding differences.
@@ -6198,6 +6248,8 @@ fn render_frame(
             // Everything below only reads the layer: borrow rather than copy its data each frame.
             let layer: &rustgis_map::Layer = layer;
             // Its symbol by expression, compiled once for the drawing (none: the layer's own).
+            // A heat map's weight reads the chunk's environment too (`@row_number`, `@map_scale`).
+            let heat_env = layer.aggregation.as_ref().and_then(|a| a.heat.as_ref()).map(|_| chunk_style_env.clone());
             let styler = layer.styler_with(chunk_style_env);
             // A label is named by its feature's id, not its row: a lock holds through edits that
             // move rows (#1046).
@@ -6401,21 +6453,38 @@ fn render_frame(
                 }
             };
             // False for a layer drawn elsewhere: nothing goes into the picture for it.
+            let upright_layer = upright.contains(&lid);
             let mut drawn_here = true;
             if !gpu_done {
                 let dest = if direct { &mut pm } else { &mut target };
-                let aggregate = layer.aggregation.filter(|_| layer.bins_points());
+                let aggregate = layer.aggregation.as_ref().filter(|_| layer.bins_points());
                 let extrude = layer.extrusion.as_ref().filter(|_| layer.geometry_type() == GeometryType::Polygon && globe.is_none());
                 if let Some(a) = aggregate {
-                    bins.add((w, h), ctx, &geoms, &rows, a);
+                    if let Some(heat) = &a.heat {
+                        let radius_px = if heat.metres {
+                            heat.drawn_radius() * view.pixels_per_point / (map_ground_res(view, &flat) * body)
+                        } else {
+                            heat.drawn_radius() * ctx.ppp as f64
+                        };
+                        if heat_grid.is_none() {
+                            heat_grid = effects::HeatGrid::new((w, h), radius_px as f32);
+                        }
+                        // (`heat_env` is there whenever the layer has a heat map.)
+                        if let (Some(grid), Some(env)) = (&mut heat_grid, &heat_env) {
+                            add_heat(grid, ctx, ds_ptr, &geoms, &rows, heat.weight.as_deref(), env);
+                        }
+                    } else {
+                        bins.add((w, h), ctx, &geoms, &rows, a);
+                    }
                     aggregate_symbol.get_or_insert_with(|| layer.symbol(0));
                 } else if extrude.is_some() && matches!(labels_to, Labels::Tilted(..)) {
                     // Stood up in perspective over the tilted view (`render_tilted`); its labels still
                     // come from here.
                     drawn_here = false;
-                } else if upright.contains(&layer.id) {
+                } else if upright_layer && drawn.iter().all(|g| matches!(g, None | Some(Geometry::Point(_) | Geometry::MultiPoint(_)))) {
                     // Stood up facing the viewer over the tilted view (`upright_markers`); its labels
-                    // still come from here.
+                    // still come from here. Non-point features in a mixed Point layer fall through so
+                    // they still draw on the ground.
                     drawn_here = false;
                 } else if let Some(x) = extrude.filter(|_| !matches!(labels_to, Labels::Shared)) {
                     let px_per_m = view.pixels_per_point / (map_ground_res(view, &flat) * body);
@@ -6442,6 +6511,7 @@ fn render_frame(
                 } else {
                     // Drawn in bands on several threads on a large frame (#1067), from here to the
                     // layer's diagrams.
+                    let mut drew_any = false;
                     dest.begin_bands();
                     let mut stroke_paths = stroke_paths::Paths::default();
                     // Symbol levels: lines with stacked strokes wait, and go down a level at a time
@@ -6464,6 +6534,9 @@ fn render_frame(
                         #[cfg(test)]
                         cancel::DRAWN.set(cancel::DRAWN.get() + 1);
                         let Some(g) = g else { continue };
+                        if upright_layer && matches!(g, Geometry::Point(_) | Geometry::MultiPoint(_)) {
+                            continue;
+                        }
                         since_look += rustgis_map::lod::vertices(g);
                         let e = extents.get(row).copied().unwrap_or_else(|| g.extent());
                         // A point's marks, shifted from it, or a tall image may show while the point is
@@ -6496,6 +6569,7 @@ fn render_frame(
                         if rows.get(row) != Some(&true) || !(visible(&e) || marked_in()) {
                             continue;
                         }
+                        drew_any = true;
                         // A picture draws in its row's turn, so graphics keep their order. (On the globe
                         // the geometry and `px` are both longitude/latitude, so the corners land right.)
                         if layer.graphics && rustgis_map::graphics::kind(ds_ptr, row) == "picture" {
@@ -6574,13 +6648,16 @@ fn render_frame(
                         draw_diagrams(dest);
                     }
                     dest.end_bands();
+                    if upright_layer && !drew_any {
+                        drawn_here = false;
+                    }
                 }
                 cpu_dirty |= drawn_here;
                 layer_drew |= drawn_here;
             }
             if !complete_source {
-                if let (Some(a), Some(base)) = (layer.aggregation, aggregate_symbol) {
-                    bins.draw(if direct { &mut pm } else { &mut target }, ctx, a, &base);
+                if let (Some(a), Some(base)) = (&layer.aggregation, aggregate_symbol) {
+                    draw_aggregate(if direct { &mut pm } else { &mut target }, ctx, a, &base, &bins, heat_grid.as_ref());
                 }
                 // The water layer's shore band, over its fill and with its opacity, mask and blend.
                 if let Some((water, darkness)) = &shore {
@@ -6618,11 +6695,15 @@ fn render_frame(
                     }
                 }
             }
-            // An upright marker shows its own selection.
-            for row in selection.iter().filter(|_| !upright.contains(&layer.id)) {
+            // An upright marker shows its own selection; non-point features in a mixed Point layer
+            // still show their ground selection highlight.
+            for row in selection.iter() {
                 if let Some(Some(g)) = geoms.get(*row)
                     && rows.get(*row) == Some(&true)
                 {
+                    if upright.contains(&layer.id) && matches!(g, Geometry::Point(_) | Geometry::MultiPoint(_)) {
+                        continue;
+                    }
                     // A text graphic's point is invisible: its label carries the frame (`framed`),
                     // drawn with the text wherever that lands (turned, tilted or on the globe).
                     if layer.graphics && rustgis_map::graphics::label(ds_ptr, *row).is_some() {
@@ -6701,15 +6782,9 @@ fn render_frame(
             // A layer wholly transparent shows no points to keep off, and takes none of the room of those that do:
             // not gathered, nor kept, so that a kept frame gathers them when it shows again.
             let unseen = opacity <= 0.0;
-            // (A layer standing up over a tilted view has its points from the markers drawn there, and
-            // draws no lines in it, so none of those is an obstacle.)
-            if labels.obstacle_weight > 0
-                && !unseen
-                && !display.paused
-                && !layer.bins_points()
-                && !layer.graphics
-                && !upright.contains(&lid)
-            {
+            // (A layer standing up over a tilted view has its points from the markers drawn there;
+            // any lines or polygons it has still draw on the ground, so those remain obstacles.)
+            if labels.obstacle_weight > 0 && !unseen && !display.paused && !layer.bins_points() && !layer.graphics {
                 // Only those near enough the frame to reach a label, so they cost what is in view.
                 let near = f64::from(LabelGrid::MARGIN);
                 let (right, bottom) = (ctx.view.width + near, ctx.view.height + near);
@@ -6747,6 +6822,9 @@ fn render_frame(
                         break;
                     }
                     let Some(g) = g else { continue };
+                    if upright_layer && matches!(g, Geometry::Point(_) | Geometry::MultiPoint(_)) {
+                        continue;
+                    }
                     let (points, outlined) = match g {
                         Geometry::Point(c) => (std::slice::from_ref(c), false),
                         Geometry::MultiPoint(v) => (v.as_slice(), false),
@@ -8248,8 +8326,8 @@ fn render_frame(
             dest.place(sheet, Transform::identity(), 1.0, rustgis_map::effects::Blend::Normal, None);
         }
         if complete_source {
-            if let (Some(a), Some(base)) = (layer.aggregation, aggregate_symbol) {
-                bins.draw(if direct { &mut pm } else { &mut target }, ctx, a, &base);
+            if let (Some(a), Some(base)) = (&layer.aggregation, aggregate_symbol) {
+                draw_aggregate(if direct { &mut pm } else { &mut target }, ctx, a, &base, &bins, heat_grid.as_ref());
             }
             // The water layer's shore band, over its fill and with its opacity, mask and blend.
             if let Some((water, darkness)) = &shore {
@@ -10738,6 +10816,9 @@ thread_local! {
     static NO_TILE_WAIT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// A frame drawn at full resolution had cast shadows still to come (see [`shadows_said`]).
     static SHADOWS_TO_COME: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// A frame drawn at full resolution had its light's turns toward the landforms still to come
+    /// (#3149, see [`shadows_said`]).
+    static TURNS_TO_COME: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// Why layers drawn on this thread were drawn without their cast shadows, each said once (see
     /// [`shadows_said`]).
     static SHADOW_NOTICES: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
@@ -10755,9 +10836,33 @@ pub struct ShadowsSaid {
     /// (`approximated\0{kind}`, as the map view keys them), whose text carries a count that
     /// changes from one frame to the next.
     pub keys: Vec<String>,
-    /// Some were drawn without them still being worked out (on the interface's thread, which
-    /// doesn't wait): drawn again once they land, they show them.
-    pub to_come: bool,
+    /// Some were drawn without cast shadows, sky visibility or texture still to come.
+    pub shadows_to_come: bool,
+    /// Some were drawn without the light's turns toward the landforms (#3149) still to come:
+    /// drawn with one light meanwhile.
+    pub turns_to_come: bool,
+}
+
+impl ShadowsSaid {
+    /// Some were drawn without a light grid still being worked out (on the interface's thread,
+    /// which doesn't wait): drawn again once they land, they show them. Any of the light grids:
+    /// cast shadows, sky, texture or the light's turns.
+    pub fn to_come(&self) -> bool {
+        self.shadows_to_come || self.turns_to_come
+    }
+
+    /// What was drawn without grids still to come, naming which, or none when none was.
+    pub fn to_come_text(&self) -> Option<String> {
+        let what = match (self.shadows_to_come, self.turns_to_come) {
+            (true, true) => "the cast shadows, sky visibility, texture or light adapted to the landforms",
+            (true, false) => "the cast shadows, sky visibility or texture",
+            (false, true) => "the light adapted to the landforms (drawn with one light)",
+            (false, false) => return None,
+        };
+        Some(format!(
+            "made without {what} still being worked out, as the window doesn't wait for them: once the map shows them, draw or export it again"
+        ))
+    }
 }
 
 /// Runs `f`, which draws maps or pages on this thread, and gives what its frames said of their
@@ -10782,7 +10887,8 @@ fn take_said() -> ShadowsSaid {
             notices.push(e);
         }
     }
-    ShadowsSaid { notices, keys, to_come: SHADOWS_TO_COME.with(|c| c.replace(false)) }
+    let (shadows_to_come, turns_to_come) = (SHADOWS_TO_COME.with(|c| c.replace(false)), TURNS_TO_COME.with(|c| c.replace(false)));
+    ShadowsSaid { notices, keys, shadows_to_come, turns_to_come }
 }
 
 /// Starts the kind of what an export or page says of a layer drawn from less than it needs; what
@@ -10847,13 +10953,16 @@ pub(crate) fn without_tile_wait<T>(f: impl FnOnce() -> T) -> T {
 /// Runs `f`, which draws one frame, and whether that frame had cast shadows still to come; what
 /// frames before it said is kept for [`shadows_said`].
 pub(crate) fn frame_with_shadows_to_come<T>(f: impl FnOnce() -> T) -> (T, bool) {
-    let before = SHADOWS_TO_COME.with(|c| c.replace(false));
+    let before = (SHADOWS_TO_COME.with(|c| c.replace(false)), TURNS_TO_COME.with(|c| c.replace(false)));
     let out = f();
-    let to_come = SHADOWS_TO_COME.with(|c| c.replace(before));
-    if to_come {
+    let now = (SHADOWS_TO_COME.with(|c| c.replace(before.0)), TURNS_TO_COME.with(|c| c.replace(before.1)));
+    if now.0 {
         SHADOWS_TO_COME.with(|c| c.set(true));
     }
-    (out, to_come)
+    if now.1 {
+        TURNS_TO_COME.with(|c| c.set(true));
+    }
+    (out, now.0 || now.1)
 }
 
 /// Waits for the cast shadows, sky and texture of the map's Shaded Relief layers drawn in `view` (visible, in
@@ -10871,6 +10980,7 @@ fn wait_for_cast_shadows(map: &Map, view: &View) {
             rl.cast_shadows(true, owner, shadows_landed);
             rl.sky_view(true, owner, shadows_landed);
             rl.texture_light(true, owner, shadows_landed);
+            rl.light_turns(true, owner, shadows_landed);
         }
     }
 }
@@ -10905,9 +11015,10 @@ fn complete(map: &mut Map, view: &View, record: bool, failed_source: &mut Option
     // What it says of cast shadows (still to come, layers drawn without them) is the last pass's
     // to say: an earlier one's may have been drawn again with them. What frames before it said
     // is kept (see `shadows_said`).
-    let before = (SHADOWS_TO_COME.with(|c| c.replace(false)), take_shadow_notices());
+    let before = (SHADOWS_TO_COME.with(|c| c.replace(false)), take_shadow_notices(), TURNS_TO_COME.with(|c| c.replace(false)));
     let r = complete_passes(map, view, record, failed_source, env);
     SHADOWS_TO_COME.with(|c| c.set(before.0 || c.get()));
+    TURNS_TO_COME.with(|c| c.set(before.2 || c.get()));
     let drawn = take_shadow_notices();
     // A layer drawn from less than it needs (a tile layer whose tiles failed, a raster read in
     // place drawn from a coarser level) leaves its part empty or coarse, which in a finished
@@ -10958,6 +11069,7 @@ fn complete_passes(map: &mut Map, view: &View, record: bool, failed_source: &mut
         }
         drawn_at = now;
         SHADOWS_TO_COME.with(|c| c.set(false));
+        TURNS_TO_COME.with(|c| c.set(false));
         take_shadow_notices();
         r = render_cpu(map, view, true, record, failed_source, env)?;
     }
@@ -11150,7 +11262,8 @@ pub fn render_placed(map: &mut Map, view: &View) -> Result<Placed, String> {
     let revisions = archive_revisions([&*map]);
     // Layers drawn without their cast shadows are said as gaps, not as tile layers that failed;
     // what frames before it said is kept for `shadows_said`.
-    let (before, before_come) = (take_shadow_notices(), SHADOWS_TO_COME.with(|c| c.replace(false)));
+    let (before, before_come) =
+        (take_shadow_notices(), (SHADOWS_TO_COME.with(|c| c.replace(false)), TURNS_TO_COME.with(|c| c.replace(false))));
     // So is what it approximated: its own, said with it.
     let approximated_before = approximations::keep();
     let r = render_exported(map, view).map(|mut r| {
@@ -11160,7 +11273,14 @@ pub fn render_placed(map: &mut Map, view: &View) -> Result<Placed, String> {
         r.pixmap = pm.into_pixmap();
         r
     });
-    let (shadows, to_come) = (take_shadow_notices(), SHADOWS_TO_COME.with(|c| c.replace(before_come)));
+    let (shadows, to_come) = (
+        take_shadow_notices(),
+        ShadowsSaid {
+            shadows_to_come: SHADOWS_TO_COME.with(|c| c.replace(before_come.0)),
+            turns_to_come: TURNS_TO_COME.with(|c| c.replace(before_come.1)),
+            ..ShadowsSaid::default()
+        },
+    );
     SHADOW_NOTICES.with(|n| *n.borrow_mut() = before);
     let approximated = approximations::take();
     approximations::restore(approximated_before);
@@ -11168,11 +11288,8 @@ pub fn render_placed(map: &mut Map, view: &View) -> Result<Placed, String> {
     // Tile layers that couldn't be drawn are among what it approximated (see `complete`).
     let mut gaps: Vec<_> = shadows.into_iter().map(rustgis_data::loss::Note::from).collect();
     gaps.extend(approximated);
-    if to_come {
-        gaps.push(
-            "made without the cast shadows, sky visibility or texture still being worked out, as the window doesn't wait for them: once the map shows them, draw or export it again"
-                .into(),
-        );
+    if let Some(text) = to_come.to_come_text() {
+        gaps.push(text.into());
     }
     if r.tiles_pending {
         gaps.push("some tiles were still on their way when the export stopped waiting, so parts of tile layers are empty: export again once the map has drawn them".into());
@@ -14890,6 +15007,7 @@ mod tests {
                 terrain_type: 0.0,
                 flats: None,
                 generalize: 0.0,
+                adapt: 0.0,
             };
         };
         let camera = Camera { center: lonlat_to_merc(Coord::new(0.0, 0.0)), res: 1200.0, bearing: 0.0, pitch: 0.0 };
@@ -14933,6 +15051,7 @@ mod tests {
             terrain_type: 0.0,
             flats: None,
             generalize: 0.0,
+            adapt: 0.0,
         };
         // Drawn only zoomed out past a scale between the centre's and the far band's.
         l.max_scale = Some((centre + farthest) / 2.0);
@@ -14987,6 +15106,7 @@ mod tests {
                 terrain_type: 0.0,
                 flats: None,
                 generalize: 0.0,
+                adapt: 0.0,
             };
             // Drawn only zoomed in past 1:1: or in a group drawn only there.
             if grouped {
@@ -16153,9 +16273,50 @@ mod tests {
         m.layer_mut(id).unwrap().reference_scale = None;
         // A point layer seen flat draws as before, and an aggregation stays on the ground.
         if let Some(l) = m.layer_mut(id) {
-            l.aggregation = Some(rustgis_map::effects::Aggregation { hexagons: true, size: 20.0 });
+            l.aggregation = Some(rustgis_map::effects::Aggregation::bins(true, 20.0));
         }
         assert!(upright_markers(&mut m, &view, 0.3).is_empty());
+    }
+
+    #[test]
+    fn mixed_point_layer_draws_lines_on_ground_while_points_stand_upright() {
+        let mut m = Map::new("Map");
+        m.basemap = rustgis_map::Basemap::Blank;
+        let mut d = Dataset::new("mixed", GeometryType::Point, vec![]);
+        let dx = 120.0 * 1000.0 / 111_319.49;
+        let dy = 60.0 * 1000.0 / 111_319.49;
+        // Point at the centre stands upright; line below it stays on the ground.
+        d.push(Some(Geometry::Point(Coord::new(0.0, 0.0))), vec![]);
+        d.push(Some(Geometry::Line(vec![vec![Coord::new(-dx, -dy), Coord::new(dx, -dy)]])), vec![]);
+        let id = m.add_dataset(d);
+        let red = Rgba::rgb(255, 0, 0);
+        let blue = Rgba::rgb(0, 0, 255);
+        if let Some(l) = m.layer_mut(id) {
+            l.renderer =
+                rustgis_map::Renderer::Single(Symbol { fill: red, stroke: blue, stroke_width: 4.0, size: 16.0, marker: Marker::Circle });
+        }
+        let camera = Camera { center: Coord::new(0.0, 0.0), res: 1000.0, bearing: 0.0, pitch: 60.0 };
+        let view = View { width: 400.0, height: 300.0, pixels_per_point: 1.0, camera, sky: false };
+        // First render unselected so the ground draw loop is tested independently of selection highlight.
+        let r = render(&mut m, &view).unwrap();
+        let has_red = r.pixmap.pixels().iter().any(|p| p.red() > 200 && p.green() < 60 && p.blue() < 60);
+        assert!(has_red, "point marker should stand upright");
+        assert_eq!(upright_markers(&mut m, &view, 0.3).len(), 1);
+        let has_ground_blue = r.pixmap.pixels().iter().enumerate().any(|(k, p)| {
+            let y = k as u32 / 400;
+            y > 180 && p.blue() > 200 && p.red() < 60 && p.green() < 60
+        });
+        assert!(has_ground_blue, "line feature in a mixed Point layer should draw on the ground in tilted view");
+        // Now select the line and render again to verify its ground selection highlight (cyan).
+        if let Some(l) = m.layer_mut(id) {
+            l.selection = vec![1];
+        }
+        let r_sel = render(&mut m, &view).unwrap();
+        let has_cyan = r_sel.pixmap.pixels().iter().enumerate().any(|(k, p)| {
+            let y = k as u32 / 400;
+            y > 180 && p.red() < 40 && p.green() > 200 && p.blue() > 230
+        });
+        assert!(has_cyan, "selected line feature in a mixed Point layer should show ground selection highlight");
     }
 
     /// A diagram shows on an extruded polygon in a flat view, over the extrusion, and on a point
@@ -16220,7 +16381,7 @@ mod tests {
         assert!(magentas(&r) > 30, "the tilted point's chart: {} px", magentas(&r));
         // Aggregated, the points draw their bins and no chart (the notice says so).
         if let Some(l) = m.layer_mut(id) {
-            l.aggregation = Some(rustgis_map::effects::Aggregation { hexagons: true, size: 24.0 });
+            l.aggregation = Some(rustgis_map::effects::Aggregation::bins(true, 24.0));
         }
         let r = render(&mut m, &flat).unwrap();
         assert_eq!(magentas(&r), 0, "no chart on aggregated points");
@@ -19773,6 +19934,9 @@ mod tests {
 mod stream_tests;
 
 #[cfg(test)]
+mod heat_tests;
+
+#[cfg(test)]
 mod budget_tests;
 
 #[cfg(test)]
@@ -19867,3 +20031,21 @@ mod obstacle_labels_tests;
 
 #[cfg(test)]
 mod stack_labels_tests;
+
+#[cfg(test)]
+mod to_come_tests {
+    use super::ShadowsSaid;
+
+    /// What was drawn without grids still to come names which (#3149): cast shadows and the like,
+    /// the light's turns toward the landforms, both, or nothing.
+    #[test]
+    fn the_notice_names_the_grids_still_to_come() {
+        let said = |shadows_to_come, turns_to_come| ShadowsSaid { shadows_to_come, turns_to_come, ..ShadowsSaid::default() };
+        assert_eq!(said(false, false).to_come_text(), None);
+        let shadows = said(true, false).to_come_text().unwrap_or_default();
+        assert!(shadows.contains("cast shadows, sky visibility or texture") && !shadows.contains("landforms"), "{shadows}");
+        let turns = said(false, true).to_come_text().unwrap_or_default();
+        assert!(turns.contains("light adapted to the landforms") && !turns.contains("cast shadows"), "{turns}");
+        assert!(said(true, true).to_come_text().unwrap_or_default().contains("texture or light adapted to the landforms"));
+    }
+}
