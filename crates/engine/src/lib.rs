@@ -975,7 +975,9 @@ pub struct Session {
     grid_generation: u64,
     /// The Shaded Reliefs with a texture whose pixels were still being downloaded when they
     /// opened, by their map's instance and their id, whose holes are said as they land
-    /// (`cmd::raster::say_landed_texture_holes`).
+    /// (`cmd::raster::say_landed_texture_holes`). Kept when the project is replaced: the new
+    /// project's maps have other instances, so none is said for it, and a project given back by a
+    /// command that failed still says its own.
     pub(crate) textures_landing: std::collections::HashSet<(u64, u32)>,
     /// The datum grids whose download was said ([`Self::want_grids_in_use`]).
     grid_downloads_said: std::collections::HashSet<String>,

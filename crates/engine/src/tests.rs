@@ -8888,7 +8888,8 @@ fn a_project_opened_with_a_texture_says_its_holes() {
 /// A project whose textured model is downloaded whole after it opens (an S3 or login-wrapped
 /// address, not read in place) says its holes when the pixels land, once, in one notice; a layer
 /// read as the project opens is said then and not again; a layer removed, or a project replaced,
-/// before its pixels land says nothing.
+/// before its pixels land says nothing, and one given back by a command that fails still says them.
+#[cfg(not(target_arch = "wasm32"))]
 #[test]
 fn a_texture_downloaded_after_the_project_opens_says_its_holes_when_it_lands() {
     if isolate_process_test("tests::a_texture_downloaded_after_the_project_opens_says_its_holes_when_it_lands") {
@@ -8966,6 +8967,16 @@ fn a_texture_downloaded_after_the_project_opens_says_its_holes_when_it_lands() {
     assert_eq!(holes(&mut t).len(), 1, "the project replacing it says its own layers' holes as it opens");
     land(&mut t);
     assert!(holes(&mut t).is_empty(), "a project replaced before its layer lands says nothing of it");
+
+    // A script that opens another project and then fails gives this one back, still downloading.
+    let mut t = open(&downloaded);
+    holes(&mut t);
+    let script =
+        format!("project.open {}\nlayer.remove {}", json!({"path": local.display().to_string()}), json!({"layer": "No such layer"}));
+    assert!(t.run("script.run", &json!({"script": script})).is_err());
+    holes(&mut t);
+    land(&mut t);
+    assert_eq!(holes(&mut t), [said_of("dem2", 5)], "a project given back says its layer's holes as it lands");
     let _ = std::fs::remove_dir_all(&dir);
 }
 
