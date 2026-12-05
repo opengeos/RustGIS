@@ -2899,6 +2899,8 @@ const INSIDE_PLACES: usize = 2 * ROUND_PLACES;
 /// The places on one line of a polygon's label that may stack and tries others: its first, its
 /// label point and those. A lock numbers each on two lines from here.
 const STACKING_PLACES: u8 = (2 + INSIDE_PLACES + ROUND_PLACES) as u8;
+/// (A lock's number, a `u8`, counts them on one line and again on two.)
+const _: () = assert!(2 * (2 + INSIDE_PLACES + ROUND_PLACES) <= u8::MAX as usize);
 
 /// Geometry of a possible text placement; style and the stationary icon belong to the candidate.
 #[derive(Clone, Debug, PartialEq)]
@@ -7659,12 +7661,11 @@ fn render_frame(
                             // each it may try, so a lock's number on two lines names the same one at
                             // any view: its first place, its label point, those further inside, then
                             // those round its box.
-                            let fixed = may_stack && tries;
-                            fixed_places = fixed;
+                            fixed_places = may_stack && tries;
                             // Locked on two lines, the place it holds is that one on one line.
                             let locked_at =
                                 lock.as_ref().and_then(|k| k.get(&key)).map(|won| match won.place.checked_sub(STACKING_PLACES) {
-                                    Some(on_two) if fixed => on_two,
+                                    Some(on_two) if fixed_places => on_two,
                                     _ => won.place,
                                 });
                             // Whether a place in the frame's points is in the view shown.
@@ -7751,7 +7752,7 @@ fn render_frame(
                                 let slot = usize::from(place) - 2;
                                 later.resize(slot, LabelPlace::from((f32::NAN, f32::NAN)));
                                 // (Which way its place lies, for it to stack: round the box, that side's.)
-                                let round = slot.checked_sub(INSIDE_PLACES).filter(|_| fixed);
+                                let round = slot.checked_sub(INSIDE_PLACES).filter(|_| fixed_places);
                                 let way = round.and_then(|i| LabelPlacement::Center.alternatives().nth(i)).unwrap_or(class.placement);
                                 later.push(LabelPlace { way: Some(way), ..LabelPlace::from((x as f32, y as f32)) });
                             } else if tries
@@ -7784,7 +7785,7 @@ fn render_frame(
                                 let (w, h) = (bw * label_factor, bh * label_factor);
                                 if w > right - left || h > bottom - top {
                                     let along = |way: f32, lo: f32, hi: f32| (lo + hi) / 2.0 + way * (hi - lo) / 2.0;
-                                    if fixed {
+                                    if fixed_places {
                                         later.resize(INSIDE_PLACES, LabelPlace::from((f32::NAN, f32::NAN)));
                                     }
                                     later.extend(ways.iter().map(|&(p, x, y)| {
@@ -7833,7 +7834,7 @@ fn render_frame(
                                     }
                                 }
                             }
-                            if fixed {
+                            if fixed_places {
                                 later.resize(INSIDE_PLACES + ROUND_PLACES, LabelPlace::from((f32::NAN, f32::NAN)));
                             }
                             // Each place on the map, while the lock is taken (never from a tilted
@@ -7847,7 +7848,7 @@ fn render_frame(
                                 anchors.extend(later.iter().map(|p: &LabelPlace| on_map((p.x, p.y))));
                                 // On two lines, each is locked by its place on one: with every slot
                                 // kept, there are `STACKING_PLACES` of them.
-                                if fixed {
+                                if fixed_places {
                                     anchors.extend_from_within(..);
                                 }
                                 line_places = Some(LinePlaces { anchors, ..Default::default() });
