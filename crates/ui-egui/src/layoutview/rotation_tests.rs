@@ -234,7 +234,7 @@ fn the_rotation_row_fits_the_pane() {
         let next = h.get_by_role_and_label(role, below).rect();
         let field = h.get_by_role_and_label(Role::SpinButton, "Rotation").rect();
         assert!(field.max.x <= 260.0, "{kind}: field {field:?}");
-        assert!(h.get_by_label("-90°").rect().min.y > field.max.y, "{kind}: one line, {field:?}");
+        assert!(h.get_by_label("-90°").rect().min.y > field.max.y, "{kind}: the quick buttons share the field's line, {field:?}");
         for quick in ["0°", "90°", "-90°"] {
             let r = h.get_by_label(quick).rect();
             assert!(r.max.x <= 260.0 && r.min.x >= 0.0, "{kind}: {quick} {r:?}");
