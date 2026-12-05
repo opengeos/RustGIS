@@ -7847,8 +7847,10 @@ fn render_frame(
                                 }
                                 anchors.extend(later.iter().map(|p: &LabelPlace| on_map((p.x, p.y))));
                                 // On two lines, each is locked by its place on one: with every slot
-                                // kept, there are `STACKING_PLACES` of them.
+                                // kept, there are `STACKING_PLACES` of them, and a lock's number
+                                // `STACKING_PLACES + i` on two lines reads anchor `i` again.
                                 if fixed_places {
+                                    debug_assert_eq!(anchors.len(), usize::from(STACKING_PLACES));
                                     anchors.extend_from_within(..);
                                 }
                                 line_places = Some(LinePlaces { anchors, ..Default::default() });
@@ -7859,6 +7861,8 @@ fn render_frame(
                                 let (x, y) = if own { (lx, ly) } else { (f32::NAN, f32::NAN) };
                                 line_alternatives.push(LabelPlace { x, y, angle: turned, glyphs: Vec::new(), way: Some(class.placement) });
                                 line_alternatives.append(&mut later);
+                                // Its first place and these: what a lock's two-line numbers count from.
+                                debug_assert!(!fixed_places || line_alternatives.len() + 1 == usize::from(STACKING_PLACES));
                             }
                             let (px, py) = first.map_or((lx, ly), |first| place_at(first, class.placement));
                             places.push((0, px, py, turned, Vec::new()));
