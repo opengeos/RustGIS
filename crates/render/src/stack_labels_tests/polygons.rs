@@ -394,3 +394,39 @@ fn further_inside_a_place_only_two_lines_fit_is_tried_on_two() {
         assert_eq!((l.text.as_str(), l.x, l.y), (TWO, there.x, there.y));
     }
 }
+
+/// Round a small polygon by the view's edge, a place whose centre on one line is past the edge but
+/// on two lines is in view is tried on two.
+#[test]
+fn round_a_polygon_a_place_in_view_only_on_two_lines_is_tried_on_two() {
+    let v = view();
+    let (mut m, id) = area(NAME, SMALL_AREA);
+    class(&mut m, id).other_positions = true;
+    let one = {
+        let mut free = m.clone();
+        placed(&mut free, &v, NAME).unwrap()
+    };
+    let mut broken = one.clone();
+    broken.text = TWO.into();
+    let (w1, w2) = (text::label_width(&one), text::label_width(&broken));
+    let (left, _, right, _) = box_of(&v, SMALL_AREA);
+    let half = (right - left) / 2.0;
+    // Left of the box, its centre lies half its width and the gap (2 points) past the edge.
+    let edge = 2.0 + (w1 + w2) / 4.0;
+    let middle = at(&v, (edge + half, 300.0)).x;
+    let s = SMALL_AREA;
+    let ring = [(-s, -s), (s, -s), (s, s), (-s, s), (-s, -s)].map(|(x, y)| Coord::new(x + middle, y)).to_vec();
+    m.layer_mut(id).unwrap().dataset.features.set_geometry(0, Some(Geometry::Polygon(vec![vec![ring]])));
+    let column = edge - 2.0 - w2 / 2.0;
+    let mut there = false;
+    for _ in 0..40 {
+        let Some(l) = placed(&mut m, &v, NAME) else { break };
+        if (l.center_x() - column).abs() < 1.0 {
+            assert_eq!(l.text, TWO, "one line's centre is past the edge there");
+            there = true;
+            break;
+        }
+        obstacle(&mut m, at(&v, (l.center_x(), l.y)), 4.0);
+    }
+    assert!(there, "tried left of the box on two lines");
+}

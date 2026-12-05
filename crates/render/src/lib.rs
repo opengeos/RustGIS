@@ -7793,6 +7793,19 @@ fn render_frame(
                                     })
                                     .collect();
                                 let (w, h) = (bw * label_factor, bh * label_factor);
+                                // Its text's box on two lines, where it may stack and breaks, and how
+                                // far the centre of a label set `p` moves for it.
+                                let broken = may_stack
+                                    .then(|| rustgis_map::symbology::stacked(&text))
+                                    .flatten()
+                                    .map(|t| (text::spaced_block_width(&t, csize, face, class.spacing), text::block_height(&t, csize)));
+                                let on_two_lines = |p: LabelPlacement| {
+                                    broken.map(|(tw, th)| {
+                                        let at = |w, h| p.offset(w, h, marker, is_point);
+                                        let ((x2, y2), (x1, y1)) = (at(tw, th), at(bw, bh));
+                                        ((tw * label_factor, th * label_factor), ((x2 - x1) * label_factor, (y2 - y1) * label_factor))
+                                    })
+                                };
                                 if w > right - left || h > bottom - top {
                                     let along = |way: f32, lo: f32, hi: f32| (lo + hi) / 2.0 + way * (hi - lo) / 2.0;
                                     if fixed_places {
@@ -7800,10 +7813,12 @@ fn render_frame(
                                     }
                                     later.extend(ways.iter().map(|&(p, x, y)| {
                                         let there = nudged((along(x, left, right), along(y, top, bottom)), p);
-                                        LabelPlace {
-                                            way: Some(p),
-                                            ..slot(Some(there).filter(|&(x, y)| on_shown((f64::from(x), f64::from(y)))))
-                                        }
+                                        // On one line and on two, each where its centre is in view.
+                                        let seen = |(x, y): (f32, f32)| on_shown((f64::from(x), f64::from(y)));
+                                        let on_one = seen(there);
+                                        let on_two = on_two_lines(p).is_some_and(|(_, (dx, dy))| seen((there.0 + dx, there.1 + dy)));
+                                        let place = slot((on_one || on_two).then_some(there));
+                                        LabelPlace { way: on_two.then_some(p), two_only: on_two && !on_one, ..place }
                                     }));
                                 } else if let Some(((x0, y0), clip)) = search_origin
                                     && let Some(rings) = ringed(clip)
@@ -7821,14 +7836,7 @@ fn render_frame(
                                     // for it there. Each place is asked of both, as two lines may fit
                                     // where one doesn't; whether two are inside only of a place in
                                     // view on two (the test copies the rings).
-                                    let two = may_stack.then(|| rustgis_map::symbology::stacked(&text)).flatten().map(|t| {
-                                        let (tw, th) =
-                                            (text::spaced_block_width(&t, csize, face, class.spacing), text::block_height(&t, csize));
-                                        let at = |w, h| class.placement.offset(w, h, marker, is_point);
-                                        let ((x2, y2), (x1, y1)) = (at(tw, th), at(bw, bh));
-                                        let size = (tw * label_factor, th * label_factor);
-                                        (size, ((x2 - x1) * label_factor, (y2 - y1) * label_factor))
-                                    });
+                                    let two = on_two_lines(class.placement);
                                     let holds_two = std::cell::OnceCell::new();
                                     for boxes in [1.0, 2.0] {
                                         later.extend(ways.iter().map(|&(_, x, y)| {
