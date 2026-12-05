@@ -417,7 +417,8 @@ pub(crate) fn hidden<'a>(layers: impl Iterator<Item = &'a rustgis_map::Layer>) -
         if h.check().is_err() {
             adjusted.push(&l.name);
         }
-        if h.weight.as_deref().is_some_and(|w| rustgis_data::query::parse_fields(w, &l.dataset).is_err()) {
+        let reads = h.weight.as_deref().map(|w| rustgis_data::query::parse_fields(w, &l.dataset));
+        if reads.as_ref().is_some_and(|r| r.as_ref().map_or(true, |e| crate::cmd::effects::weighs_nothing(e, &l.dataset).is_some())) {
             unweighed.push(&l.name);
         }
     }
@@ -431,7 +432,7 @@ pub(crate) fn hidden<'a>(layers: impl Iterator<Item = &'a rustgis_map::Layer>) -
     }
     if !unweighed.is_empty() {
         heat_notes.push(format!(
-            "{} layer(s) ({}): the heat map's weight doesn't read against the layer's fields, so nothing is drawn; set the weight again under Style › Aggregation › Heat Map",
+            "{} layer(s) ({}): the heat map's weight doesn't read against the layer's fields, or reads a field that holds no numbers, so nothing is drawn; set the weight again under Style › Aggregation › Heat Map",
             unweighed.len(),
             names(&unweighed)
         ));
@@ -443,7 +444,11 @@ pub(crate) fn hidden<'a>(layers: impl Iterator<Item = &'a rustgis_map::Layer>) -
             names(&extruded)
         ));
     }
-    notices.into_iter().map(|m| (ReadPart::HiddenDiagrams, m)).chain(heat_notes.into_iter().map(|m| (ReadPart::Maps, m))).collect()
+    notices
+        .into_iter()
+        .map(|m| (ReadPart::HiddenDiagrams, m))
+        .chain(heat_notes.into_iter().map(|m| (ReadPart::HiddenDiagrams, m)))
+        .collect()
 }
 
 /// The layers a notice names; the rest are counted.

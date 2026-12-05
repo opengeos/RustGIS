@@ -27,6 +27,19 @@ fn need_polygons(s: &Session) -> Option<&'static str> {
     }
 }
 
+/// The field a heat map's weight is, when it is a bare field none of whose values reads as a
+/// number (a text field of names, a date field): every point would weigh nothing and the map stay
+/// blank. A text field holding numbers ("12") weighs, so it isn't named. The first 10,000 values
+/// that aren't empty decide.
+pub(crate) fn weighs_nothing<'a>(e: &rustgis_data::query::Expr, ds: &'a rustgis_data::Dataset) -> Option<&'a str> {
+    let rustgis_data::query::Expr::Field(i) = *e else { return None };
+    let f = ds.fields.get(i).filter(|f| !f.ty.is_numeric())?;
+    let mut values = ds.features.iter().filter_map(|r| r.attrs.get(i)).filter(|v| !v.is_null()).take(10_000).peekable();
+    // A field with no values yet (a new layer) isn't judged.
+    values.peek()?;
+    (!values.any(|v| v.as_f64().is_some())).then_some(f.name.as_str())
+}
+
 /// The heat map `layer.aggregation` sets on layer `id`: `heat` (the layer's current one, else
 /// the default) with the keys `p` gives.
 fn heat_map(s: &Session, p: &Value, id: u32, mut heat: HeatMap) -> Result<HeatMap, String> {
@@ -52,14 +65,8 @@ fn heat_map(s: &Session, p: &Value, id: u32, mut heat: HeatMap) -> Result<HeatMa
         Some(Value::String(t)) => {
             let ds = &s.map().layer(id).ok_or("no such layer")?.dataset;
             let e = rustgis_data::query::parse_fields(t, ds).map_err(|e| format!("weight doesn't read: {e}"))?;
-            // A text or date field weighs nothing: every point would add 0 and the map stay blank.
-            if let rustgis_data::query::Expr::Field(i) = e
-                && let Some(f) = ds.fields.get(i).filter(|f| !f.ty.is_numeric())
-            {
-                return Err(format!(
-                    "weight: '{0}' isn't a numeric field; weigh by a numeric one, or by to_real(\"{0}\") if it holds numbers as text",
-                    f.name
-                ));
+            if let Some(name) = weighs_nothing(&e, ds) {
+                return Err(format!("weight: '{name}' holds no numbers, so every point would weigh nothing; weigh by a numeric field"));
             }
             heat.weight = Some(t.trim().to_string());
         }

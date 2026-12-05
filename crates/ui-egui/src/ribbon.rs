@@ -4916,7 +4916,12 @@ fn heat_map_controls(app: &mut RustGisApp, ui: &mut Ui, id: u32, heat: &rustgis_
         }
     });
     let none = tl!("None (1 each)").to_string();
-    egui::ComboBox::from_label(tl!("Weight")).selected_text(heat.weight.clone().unwrap_or_else(|| none.clone())).show_ui(ui, |ui| {
+    // A quoted field name shows as the name the menu lists.
+    let shown = heat.weight.as_deref().map(|w| match w.strip_prefix('"').and_then(|w| w.strip_suffix('"')) {
+        Some(name) if !name.contains('"') || name.contains("\"\"") => name.replace("\"\"", "\""),
+        _ => w.to_string(),
+    });
+    egui::ComboBox::from_label(tl!("Weight")).selected_text(shown.unwrap_or_else(|| none.clone())).show_ui(ui, |ui| {
         if ui.selectable_label(heat.weight.is_none(), &none).clicked() {
             set(app, json!({"weight": null}));
         }

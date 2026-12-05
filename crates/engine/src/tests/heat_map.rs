@@ -158,25 +158,42 @@ fn heat_map_keys_of_the_wrong_type_are_refused() {
     }
 }
 
-/// A weight on a text field is refused (every point would weigh nothing), naming the way out; a
-/// numeric field whose name has a space in it reads when quoted, as the Weight menu sends it.
+/// A weight on a text field that holds no numbers is refused (every point would weigh nothing);
+/// one holding numbers as text weighs; a numeric field whose name has a space in it reads when
+/// quoted, as the Weight menu sends it.
 #[test]
 fn a_heat_maps_weight_reads_numbers() {
     let mut s = world();
     s.run("edit.addField", &json!({"layer": "Cities", "name": "label", "type": "text"})).unwrap();
+    s.run("edit.addField", &json!({"layer": "Cities", "name": "digits", "type": "text"})).unwrap();
     // A name a file can bring (a GeoPackage or CSV column), which addField doesn't make.
     s.run("edit.addField", &json!({"layer": "Cities", "name": "pop_total", "type": "double"})).unwrap();
     let id = s.map().layer_by_name("Cities").unwrap().id;
     let ds = &mut s.map_mut().layer_mut(id).unwrap().dataset;
-    let i = ds.field_index("pop_total").unwrap();
-    ds.fields[i].name = "Pop total".into();
-    s.run("layer.aggregation", &json!({"layer": "Cities", "shape": "heatmap"})).unwrap();
-    let err = s.run("layer.aggregation", &json!({"layer": "Cities", "shape": "heatmap", "weight": "label"})).unwrap_err().to_string();
-    assert!(err.contains("'label' isn't a numeric field") && err.contains("to_real(\"label\")"), "{err}");
+    let (l, d, p) = (ds.field_index("label").unwrap(), ds.field_index("digits").unwrap(), ds.field_index("pop_total").unwrap());
+    ds.fields[p].name = "Pop total".into();
+    for (k, f) in ds.features.iter_mut().enumerate() {
+        f.attrs[l] = rustgis_data::Value::Text(format!("city {k}"));
+        f.attrs[d] = rustgis_data::Value::Text(format!("{k}"));
+    }
+    let set = |s: &mut Session, w: &str| s.run("layer.aggregation", &json!({"layer": "Cities", "shape": "heatmap", "weight": w}));
+    set(&mut s, "").unwrap();
+    let err = set(&mut s, "label").unwrap_err().to_string();
+    assert!(err.contains("'label' holds no numbers"), "{err}");
     assert_eq!(heat(&s, "Cities").unwrap().weight, None, "unchanged");
-    s.run("layer.aggregation", &json!({"layer": "Cities", "shape": "heatmap", "weight": "to_real(label)"})).unwrap();
-    s.run("layer.aggregation", &json!({"layer": "Cities", "shape": "heatmap", "weight": "\"Pop total\""})).unwrap();
+    set(&mut s, "digits").unwrap();
+    set(&mut s, "\"Pop total\"").unwrap();
     assert_eq!(heat(&s, "Cities").unwrap().weight.as_deref(), Some("\"Pop total\""));
+    // Saved on a field of names (edited by hand), it is said on open.
+    let mut text = serde_json::to_value(&s.project).unwrap();
+    text["maps"][0]["layers"].as_array_mut().unwrap().iter_mut().for_each(|l| {
+        if l["name"] == "Cities" {
+            l["aggregation"]["heat"]["weight"] = json!("label");
+        }
+    });
+    let mut p = Project::from_json(&text.to_string()).unwrap();
+    let said: Vec<String> = p.take_read_notices(&crate::project::ALL_PARTS).into_iter().map(|n| n.text.english()).collect();
+    assert!(said.iter().any(|t| t.contains("holds no numbers, so nothing is drawn")), "{said:?}");
 }
 
 /// A heat map edited by hand out of range opens drawing (the radius held to its range, the
