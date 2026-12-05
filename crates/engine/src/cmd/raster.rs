@@ -164,7 +164,9 @@ fn curve(s: &mut Session, p: &Value) -> CmdResult {
         }
     };
     let (id, _) = get(s, p)?;
-    let rl = s.map_mut().layer_mut(id).and_then(|l| l.raster.as_mut()).ok_or("no such layer")?;
+    let l = s.map_mut().layer_mut(id).ok_or("no such layer")?;
+    let name = l.name.clone();
+    let rl = l.raster.as_mut().ok_or_else(|| format!("{name} isn't a raster layer"))?;
     let mut dropped = 0;
     match (read, points) {
         (Some(read), _) => {

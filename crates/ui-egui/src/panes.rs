@@ -8523,6 +8523,11 @@ fn raster_curve(
             // Points added on the straight line change no tone, so the layer holds none: the section
             // keeps them, until the channel has a curve, for the next drag to move.
             let neutral_key = egui::Id::unique(("curve_neutral", map_id, l.id, picked));
+            // Once the channel has a curve, those points are let go, so a later reset (a script,
+            // Undo) doesn't bring back points placed before it.
+            if !style.curve.points(channel).is_empty() {
+                ui.data_mut(|m| m.remove::<Vec<[u8; 2]>>(neutral_key));
+            }
             let neutral = ui.data(|m| m.get_temp::<Vec<[u8; 2]>>(neutral_key)).filter(|_| style.curve.points(channel).is_empty());
             let neutral_held = neutral.is_some();
             let shown = neutral.unwrap_or_else(|| style.curve.shown(channel));
@@ -8647,7 +8652,9 @@ fn raster_curve(
                     let lo = i.checked_sub(1).and_then(|j| moved.get(j)).map_or(0, |p| p[0].saturating_add(1));
                     let hi = moved.get(i + 1).map_or(255, |p| p[0].saturating_sub(1));
                     if let Some(p) = moved.get_mut(i) {
-                        *p = [x.clamp(lo, hi.max(lo)), y];
+                        // No whole tone free between the neighbours: the input stays, the output moves.
+                        let kept = if lo <= hi { x.clamp(lo, hi) } else { p[0] };
+                        *p = [kept, y];
                     }
                 }
                 if resp.drag_stopped() {
