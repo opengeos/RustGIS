@@ -10,13 +10,16 @@
 //! ([`chart_ahead`]), with progress and **Cancel**, and the command takes that result as it lands;
 //! a layer changed meanwhile is told to ask again rather than counted again here, which would hold
 //! the window. A view that moved meanwhile is not: the answer is of the view it was asked in, which
-//! its `extent` gives, so the pane that asked can tell and ask again. Synchronous Session adapters (scripts, the command line, the embedded
-//! assistant) count on their caller's thread. A registered window owner refuses an unprepared
-//! inline count instead of holding the window. The browser has one thread.
+//! its `extent` gives, so the pane that asked can tell and ask again. Synchronous Session adapters
+//! (scripts, the command line, the embedded assistant) count on their caller's thread. A registered
+//! window owner refuses an unprepared inline count instead of holding the window. The browser has
+//! one thread.
 //!
 //! It holds a byte per feature while it reads (which rows it counts), when the layer has a
 //! definition query or the scope is the view, besides what a layout's grouped chart holds: a tally
-//! per value of the group field. The rows themselves are shared with the layer, not copied.
+//! per value of the group field. The rows are shared with the layer, not copied, unless the layer
+//! is edited while a read ahead runs: the edit then copies them and the read keeps the rows it
+//! began with until it ends, as `table.statistics`' read does.
 
 use rustgis_data::Dataset;
 use rustgis_data::loss::{LossCode, Note};
@@ -100,6 +103,9 @@ struct Done {
     answer: Value,
     /// What the chart left out, each with its code: every one is a real loss.
     notices: Vec<Note>,
+    /// Why the layer's definition query doesn't read, when it doesn't: the chart is of every
+    /// feature then, as the map draws them, and says so.
+    query_error: Option<String>,
 }
 
 /// Reads the bars `t` asks for from `ds`, looking at Cancel as it goes: every 1024 rows while it
@@ -108,7 +114,10 @@ struct Done {
 fn gather(ds: &Dataset, t: &Target) -> Result<Done, String> {
     let rows = ds.features.len();
     // A query that doesn't read keeps every feature, as the map draws them all then.
-    let query = rustgis_data::rows::Query::compile(t.query.as_deref(), ds).ok().filter(rustgis_data::rows::Query::is_filtered);
+    let (query, query_error) = match rustgis_data::rows::Query::compile(t.query.as_deref(), ds) {
+        Ok(query) => (Some(query).filter(rustgis_data::rows::Query::is_filtered), None),
+        Err(e) => (None, Some(e)),
+    };
     let kept: Option<Vec<bool>> = if query.is_none() && t.view.is_none() {
         None
     } else {
@@ -156,7 +165,7 @@ fn gather(ds: &Dataset, t: &Target) -> Result<Done, String> {
         "extent": t.view.as_ref().map(|(_, e)| [e.min_x, e.min_y, e.max_x, e.max_y]), "features": features, "bars": bars,
         "noNumber": data.no_number, "outOfRange": data.out_of_range,
     });
-    Ok(Done { answer, notices })
+    Ok(Done { answer, notices, query_error })
 }
 
 /// The key a chart read ahead is taken by (see [`super::reads`]).
@@ -216,6 +225,13 @@ pub(super) fn run(s: &mut Session, p: &Value) -> CmdResult {
     };
     for n in done.notices {
         s.say(n);
+    }
+    if let Some(error) = done.query_error {
+        use crate::notice_text::NoticeText;
+        let detail = NoticeText::format("{layer}: {error}", [("layer", target.layer.into()), ("error", error.into())]);
+        if let Some(notice) = NoticeText::unreadable_queries(1, vec![detail]) {
+            s.notify_text(notice, false);
+        }
     }
     Ok(done.answer)
 }

@@ -6,7 +6,8 @@
 //!
 //! Each chart is read by `info.chart`, on a thread of its own on the desktop, with the status
 //! bar's progress and Cancel, one chart at a time. A chart of the whole layer is read again when
-//! the data change; one of the view, when the view changes too, once the pointer lets go of the map.
+//! the data change; one of the view, when the view changes too, once the pointer lets go of the
+//! map.
 
 use egui::{Color32, Sense, Ui, vec2};
 use serde_json::{Value, json};
@@ -14,8 +15,20 @@ use serde_json::{Value, json};
 use crate::RustGisApp;
 use crate::theme::{Tokens, semibold};
 
-/// The statistics a chart's value can be, by `info.chart`'s code, with their names.
-const STATISTICS: [(&str, &str); 5] = [("count", "Count"), ("sum", "Sum"), ("mean", "Mean"), ("min", "Minimum"), ("max", "Maximum")];
+/// The statistics a chart's value can be, by `info.chart`'s code.
+const STATISTICS: [&str; 5] = ["count", "sum", "mean", "min", "max"];
+
+/// A statistic's name in the current language, in logical order, by its code.
+fn statistic_name(code: &str) -> &'static str {
+    match code {
+        "count" => tl_raw!("Count"),
+        "sum" => tl_raw!("Sum"),
+        "mean" => tl_raw!("Mean"),
+        "min" => tl_raw!("Minimum"),
+        "max" => tl_raw!("Maximum"),
+        _ => "",
+    }
+}
 
 /// How long the view stands still, in seconds, before a chart of the view is read again.
 const STILL: f64 = 0.3;
@@ -49,13 +62,12 @@ impl Asked {
 
     /// Its title, of the layer as it is named now (`name`).
     fn title(&self, name: &str) -> String {
-        let statistic = STATISTICS.iter().find(|(code, _)| *code == self.statistic).map_or("", |(_, name)| *name);
         if self.statistic == "count" {
             crate::i18n::fmt("{layer}: count by {group}", &[("layer", name), ("group", &self.group)])
         } else {
             crate::i18n::fmt(
                 "{layer}: {statistic} of {field} by {group}",
-                &[("layer", name), ("statistic", tl_raw!(statistic)), ("field", &self.field), ("group", &self.group)],
+                &[("layer", name), ("statistic", statistic_name(self.statistic)), ("field", &self.field), ("group", &self.group)],
             )
         }
     }
@@ -106,7 +118,8 @@ fn view(app: &RustGisApp) -> [f64; 5] {
 }
 
 /// Whether the pane is asking `info.chart` now, so that what the command answers is a chart's
-/// ([`landed`]); run by anyone else, it is theirs alone.
+/// ([`landed`]); run by anyone else, it is theirs alone. The browser reads in place and asks no one.
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 pub(crate) fn asking(app: &RustGisApp) -> bool {
     app.ws.charts.asking
 }
@@ -209,13 +222,14 @@ fn refresh(app: &mut RustGisApp, ui: &Ui) {
     let due = app.ws.charts.charts.iter().enumerate().find_map(|(at, c)| {
         let l = live(app, &c.asked)?;
         let settled = c.key.as_ref().is_some_and(|k| k.holds(app, l, &c.asked));
-        (!settled).then(|| (at, c.asked.in_view, Key::of(app, l, &c.asked), c.asked.params()))
+        // A chart of the view waits for the view to stand still; those after it don't wait for it.
+        (!settled && (still || !c.asked.in_view)).then(|| (at, Key::of(app, l, &c.asked), c.asked.params()))
     });
-    // A chart of the view waits for the view to stand still; it is looked at again then.
+    // A chart of the view is looked at again once the view stands still.
     if !still && app.ws.charts.charts.iter().any(|c| c.asked.in_view && live(app, &c.asked).is_some()) {
         ui.ctx().request_repaint_after(web_time::Duration::from_secs_f64(STILL));
     }
-    let Some((at, _, key, params)) = due.filter(|(_, in_view, ..)| still || !in_view) else { return };
+    let Some((at, key, params)) = due else { return };
     if let Some(chart) = app.ws.charts.charts.get_mut(at) {
         chart.key = Some(key);
         app.ws.charts.reading = Some((chart.id, chart.asked.clone()));
@@ -405,12 +419,12 @@ fn form(app: &mut RustGisApp, ui: &mut Ui) {
     });
     ui.horizontal_wrapped(|ui| {
         ui.label(tl!("Value"));
-        let shown = STATISTICS.iter().find(|(code, _)| *code == asked.statistic).map_or("", |(_, name)| *name);
-        egui::ComboBox::from_id_salt("info_chart_statistic").selected_text(tl!(shown)).show_ui(ui, |ui| {
-            for (code, label) in STATISTICS {
+        let shown = crate::i18n::display(statistic_name(asked.statistic));
+        egui::ComboBox::from_id_salt("info_chart_statistic").selected_text(shown).show_ui(ui, |ui| {
+            for code in STATISTICS {
                 // Only a count reads no number.
                 ui.add_enabled_ui(code == "count" || !numbers.is_empty(), |ui| {
-                    ui.selectable_value(&mut asked.statistic, code, tl!(label))
+                    ui.selectable_value(&mut asked.statistic, code, crate::i18n::display(statistic_name(code)))
                         .on_disabled_hover_text(tl!("This layer has no numeric field"));
                 });
             }
@@ -742,6 +756,31 @@ mod tests {
             h.run_steps(2);
             assert_eq!(features(&h, 0), Some(world), "not read while the view moves");
         }
+        h.run_steps(10);
+        assert!(features(&h, 0).expect("read once still") < world);
+    }
+
+    /// A chart of the view that waits doesn't hold back the charts after it.
+    #[test]
+    fn a_chart_of_the_whole_layer_is_read_while_a_chart_of_the_view_waits() {
+        let mut h = window_stepping(0.05);
+        click(&mut h, "Chart this layer…");
+        click(&mut h, "In view");
+        click(&mut h, "Add chart");
+        // A second chart, of the whole layer, after it.
+        let charts = &mut h.state_mut().ws.charts;
+        let mut second = charts.charts[0].clone();
+        (second.id, second.asked.in_view, second.key, second.shown) = (second.id + 1, false, None, None);
+        charts.next = second.id;
+        charts.charts.push(second);
+        h.run_steps(10);
+        let (world, whole) = (features(&h, 0).expect("read"), features(&h, 1).expect("read"));
+        // The view moves and the whole-layer chart is out of date at once: only it is read.
+        h.state_mut().session.run("map.zoomToExtent", &json!({"extent": [-10.0, 35.0, 30.0, 60.0]})).unwrap();
+        h.state_mut().ws.charts.charts[1].key = None;
+        h.state_mut().ws.charts.charts[1].shown = None;
+        h.run_steps(2);
+        assert_eq!((features(&h, 0), features(&h, 1)), (Some(world), Some(whole)), "the second is read while the first waits");
         h.run_steps(10);
         assert!(features(&h, 0).expect("read once still") < world);
     }

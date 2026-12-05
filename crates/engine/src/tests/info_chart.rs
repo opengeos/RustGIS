@@ -90,6 +90,20 @@ fn a_chart_reads_the_features_the_definition_query_keeps() {
 }
 
 #[test]
+fn a_chart_says_a_definition_query_that_does_not_read_and_charts_every_feature() {
+    let mut s = shops();
+    let id = s.map().layers.iter().find(|l| l.name == "Shops").unwrap().id;
+    s.map_mut().layer_mut(id).unwrap().definition_query = Some("missing = 1".into());
+    let mark = s.notice_mark();
+    let answer = s.run("info.chart", &json!({"layer": "Shops", "group": "region"})).unwrap();
+    assert_eq!(answer["features"], 6);
+    let notices = s.notices_since(mark);
+    assert_eq!(notices.len(), 1, "{:?}", notices.iter().map(|n| &n.text).collect::<Vec<_>>());
+    assert!(notices[0].text.starts_with("1 layer with an unreadable definition query"), "{}", notices[0].text);
+    assert!(notices[0].text.contains("Shops"), "{}", notices[0].text);
+}
+
+#[test]
 fn a_chart_gathers_the_bars_past_its_limit_in_an_other_bar() {
     let mut s = shops();
     let answer = s.run("info.chart", &json!({"layer": "Shops", "group": "region", "bars": 2})).unwrap();
