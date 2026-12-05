@@ -25,8 +25,9 @@ fn bar(s: &Session, id: u32) -> &Element {
     s.project.layouts[0].element(id).unwrap()
 }
 
-fn svg(s: &mut Session) -> String {
-    rustgis_render::svg::layout_svg(&s.project.layouts[0], &mut s.project.maps, 72.0, &Default::default()).unwrap().0
+/// Draws the page, failing the test if it can't: the bar's length is checked by measure, not here.
+fn draws(s: &mut Session) {
+    rustgis_render::svg::layout_svg(&s.project.layouts[0], &mut s.project.maps, 72.0, &Default::default()).unwrap();
 }
 
 fn warned(s: &Session, part: &str) -> bool {
@@ -41,7 +42,7 @@ fn a_division_asked_for_is_drawn_at_its_length() {
         let (mut s, id) = barred(w, json!({"divisions": 2, "divisionValue": 200}));
         let ElementKind::ScaleBar { division_value, .. } = &bar(&s, id).kind else { panic!("a scale bar") };
         assert_eq!(*division_value, Some(200.0));
-        assert!(!svg(&mut s).is_empty(), "{w} mm: drawn");
+        draws(&mut s);
         let l = &s.project.layouts[0];
         assert_eq!(rustgis_render::layout::scale_bar_needed_width_mm(l, &s.project.maps, bar(&s, id)), None, "{w} mm holds it");
         let division = rustgis_render::layout::scale_bar_division(l, &s.project.maps, bar(&s, id)).unwrap();
@@ -57,7 +58,7 @@ fn a_division_too_long_for_its_box_says_the_width_it_needs() {
     // 400 m at 1:9,000 is 44.4 mm, with the room its labels take at its ends.
     assert!(needed > 44.4 && needed < 56.0, "{needed}");
     assert!(warned(&s, "its divisions need a box") && warned(&s, "drawn past its 30.0 mm box's right edge"));
-    assert!(!svg(&mut s).is_empty(), "drawn whole");
+    draws(&mut s);
     // Given back to the fit, it fits its box again, and the field is left out.
     s.run("layout.update", &json!({"element": id, "divisionValue": null})).unwrap();
     let saved = serde_json::to_value(&bar(&s, id).kind).unwrap();
