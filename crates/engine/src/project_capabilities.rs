@@ -530,13 +530,17 @@ const COMMAND_CAPABILITIES: &[(&str, CommandCheck)] = &[
 /// A saved `raster.symbology` that colours a Shaded Relief's light (#3772): an older reader runs it
 /// without the keys, saying nothing, so the light would be white. Read as the command reads it:
 /// `null` asks for white, which an older reader draws, a colour it refuses is never saved, and
-/// another renderer reads none.
+/// another renderer reads none. A recorded `raster.reliefPreset` step's settings are read the same way.
 fn command_colours_light(id: &str, params: &Value) -> bool {
     match id {
         "raster.symbology" => {
             crate::cmd::raster::symbology_is_relief(params)
                 && ["sunColor", "shadowColor"].iter().any(|k| crate::cmd::raster::relief_light_color(params, k).is_ok_and(|c| c.is_some()))
         }
+        // A recorded preset step holds the preset's settings, which carry the light colours too.
+        "raster.reliefPreset" => params.get("settings").is_some_and(|settings| {
+            ["sunColor", "shadowColor"].iter().any(|k| crate::cmd::raster::relief_light_color(settings, k).is_ok_and(|c| c.is_some()))
+        }),
         "script.run" => params.get("script").and_then(Value::as_str).is_some_and(|s| script_uses(s, command_colours_light)),
         _ => false,
     }
@@ -3663,6 +3667,19 @@ mod tests {
             // Commands an older reader doesn't have, whatever they are given.
             (&["raster-relief-preset"], "raster.reliefPreset", json!({"preset": "classic"})),
             (&["raster-relief-preset"], "raster.saveReliefPreset", json!({"remove": "Mine"})),
+            // A recorded preset step whose settings colour the light needs that too; white (null)
+            // and a colour refused don't.
+            (
+                &["shaded-relief-light-color", "raster-relief-preset"],
+                "raster.reliefPreset",
+                json!({"preset": "Mine", "settings": {"sunColor": "#FFFBF3"}}),
+            ),
+            (
+                &["raster-relief-preset"],
+                "raster.reliefPreset",
+                json!({"preset": "Mine", "settings": {"sunColor": null, "shadowColor": null}}),
+            ),
+            (&["raster-relief-preset"], "raster.reliefPreset", json!({"preset": "Mine", "settings": {"shadowColor": "#000000"}})),
             (&["shaded-relief-flats"], "raster.symbology", json!({"type": "shadedRelief", "flats": {}})),
             (&["shaded-relief-flats"], "raster.symbology", json!({"type": "hillshade", "flats": {"amount": "0.5"}})),
             (&[], "raster.symbology", json!({"type": "shadedRelief", "flats": {"amount": 0}})),

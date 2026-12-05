@@ -8580,20 +8580,26 @@ fn coloured_light(
             let resp = crate::widgets::opaque_color_button(ui, &mut c)
                 .labelled_by(input_label.id)
                 .on_hover_text(tl!("Only the hue counts on a grey relief: its brightness is kept. A grey or black colour is white light."));
-            if resp.changed() {
+            if let Some(picked) = resp.changed().then(|| light_pick(c, now)).flatten() {
                 // A pick dragged across the picker is one Undo step.
                 crate::widgets::one_step_per_press(app, &resp);
-                // Only black, which has no hue to scale, is refused: it is sent as the darkest grey.
-                let picked = if (c.r(), c.g(), c.b()) == (0, 0, 0) {
-                    rustgis_engine::map::Rgba::rgb(1, 1, 1)
-                } else {
-                    rustgis_engine::map::Rgba::rgb(c.r(), c.g(), c.b())
-                };
                 if which == 0 { send(app, json!(picked.hex()), hex(shadow)) } else { send(app, hex(sun), json!(picked.hex())) }
             }
             ui.end_row();
         }
     });
+}
+
+/// The light colour to send for colour `picked` in a light picker showing `now`, if it is another:
+/// only black, which has no hue to scale, is refused, so it is sent as the darkest grey. A change
+/// the colour doesn't show (a hue moved on a grey, black picked over that darkest grey) sends
+/// nothing, so it leaves no empty Undo step.
+fn light_pick(picked: egui::Color32, now: rustgis_engine::map::Rgba) -> Option<rustgis_engine::map::Rgba> {
+    let rgb = match (picked.r(), picked.g(), picked.b()) {
+        (0, 0, 0) => (1, 1, 1),
+        rgb => rgb,
+    };
+    (rgb != (now.r(), now.g(), now.b())).then(|| rustgis_engine::map::Rgba::rgb(rgb.0, rgb.1, rgb.2))
 }
 
 /// The Masking section of a raster's symbology (#348): values drawn as no data, and a range of
@@ -8783,6 +8789,19 @@ pub(crate) fn layout_menu(app: &mut RustGisApp, ui: &mut Ui, n: &str) {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+
+    /// A light picker sends a colour only when the colour shown changes: a hue moved on a grey (the
+    /// RGB unchanged) or black picked over the darkest grey it is sent as sends nothing, so leaves
+    /// no empty Undo step; black over another colour is sent as that darkest grey.
+    #[test]
+    fn a_light_pick_that_changes_nothing_sends_nothing() {
+        use rustgis_engine::map::Rgba;
+        let grey = Rgba::rgb(128, 128, 128);
+        assert_eq!(light_pick(egui::Color32::from_rgb(128, 128, 128), grey), None, "a hue moved on a grey");
+        assert_eq!(light_pick(egui::Color32::BLACK, Rgba::rgb(1, 1, 1)), None, "black over the darkest grey");
+        assert_eq!(light_pick(egui::Color32::BLACK, grey), Some(Rgba::rgb(1, 1, 1)));
+        assert_eq!(light_pick(egui::Color32::from_rgb(149, 167, 187), grey), Some(Rgba::rgb(149, 167, 187)));
+    }
 
     /// A toolbox's parts skip the empty ones and stop at the deepest level drawn, so a hostile
     /// manifest's `toolbox` neither adds blank groups nor nests a thousand deep (#3022).
