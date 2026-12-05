@@ -8723,7 +8723,7 @@ fn raster_curve(
             };
             // A point is grabbed where the button went down, not where the drag was first seen (a
             // fast move can be far from it by then).
-            if resp.drag_started()
+            if resp.drag_started_by(egui::PointerButton::Primary)
                 && dragging.is_none()
                 && let Some(i) = ui.input(|input| input.pointer.press_origin()).and_then(near)
             {
@@ -8742,10 +8742,13 @@ fn raster_curve(
                     }
                 }
                 if resp.drag_stopped() {
-                    // Let go over the curve, it is set; anywhere else the drag is dropped.
+                    // Let go over the curve, it is set; anywhere else the drag is dropped. The part
+                    // a scroll area clips away isn't over the curve, and Escape or another end
+                    // without a primary release isn't a release either.
                     ui.data_mut(|m| m.remove::<CurveDrag>(drag_key));
-                    let inside = resp.interact_pointer_pos().is_some_and(|q| rect.contains(q));
-                    if inside && moved != shown {
+                    let shown_rect = rect.intersect(ui.clip_rect());
+                    let inside = resp.interact_pointer_pos().is_some_and(|q| shown_rect.contains(q));
+                    if inside && resp.drag_stopped_by(egui::PointerButton::Primary) && moved != shown {
                         run(app, &moved);
                     }
                 } else {
