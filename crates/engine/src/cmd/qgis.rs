@@ -1300,6 +1300,17 @@ fn add_annotations(
     Ok((l.name.clone(), drawn))
 }
 
+/// How many scale bars of `layout` keep a division length (#3741) that needs a wider box than
+/// theirs, on this session's maps: drawn whole, past their box's right edge.
+fn bars_past_box(s: &Session, layout: &rustgis_map::layout::Layout) -> usize {
+    layout.elements.iter().filter(|e| rustgis_render::layout::scale_bar_needed_width_mm(layout, &s.project.maps, e).is_some()).count()
+}
+
+/// The note on `n` imported scale bars drawn past their boxes ([`bars_past_box`]).
+fn bars_past_box_note(n: usize) -> String {
+    format!("its print layouts' scale bars whose kept divisions need a wider box, drawn past their boxes' right edges ({n})")
+}
+
 /// Adds the project's print layouts ([`qgis::ProjectLayout`]), each named as QGIS names it (a
 /// name a layout has is numbered): its map frames showing the map the import made (`s`'s
 /// active one), each placed where its QGIS map item's extent is, in the item's coordinate system
@@ -1313,17 +1324,6 @@ fn add_annotations(
 /// [`MAX_BOOKMARK_CRS`]), and their pictures within [`MAX_PICTURE_BYTES`], each use of a file
 /// read and counted. Cancel is looked at before each layout and each picture. The layouts are
 /// taken out of `project`; each is named as the QGIS page, `number`ed when a layout has the name.
-/// How many scale bars of `layout` keep a division length (#3741) that needs a wider box than
-/// theirs, on this session's maps: drawn whole, past their box's right edge.
-fn bars_past_box(s: &Session, layout: &rustgis_map::layout::Layout) -> usize {
-    layout.elements.iter().filter(|e| rustgis_render::layout::scale_bar_needed_width_mm(layout, &s.project.maps, e).is_some()).count()
-}
-
-/// The note on `n` imported scale bars drawn past their boxes ([`bars_past_box`]).
-fn bars_past_box_note(n: usize) -> String {
-    format!("its print layouts' scale bars whose kept divisions need a wider box, drawn past their boxes' right edges ({n})")
-}
-
 fn add_layouts(
     s: &mut Session,
     project: &mut qgis::Project,
