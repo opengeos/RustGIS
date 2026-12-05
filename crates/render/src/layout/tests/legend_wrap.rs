@@ -248,3 +248,63 @@ fn a_halo_is_drawn_behind_every_line() {
         assert!((TEXT_FROM..pm.width()).any(|x| (middle - 7..middle + 7).any(|y| pm.pixel(x, y).is_some_and(magenta))), "line {i}");
     }
 }
+
+/// Every width a legend may be given, a tenth of a mm apart over those that break this name: no
+/// line is wider than it, measured as the legend lays its columns out, in any face.
+#[test]
+fn no_broken_line_is_wider_than_the_width_in_any_face() {
+    let map = one(LONG);
+    let serif = text::Face { serif: true, ..Default::default() };
+    let bold = LegendStyles { layer: LegendLevel { bold: Some(true), ..Default::default() }, ..Default::default() };
+    for (face, styles) in [(text::Face::default(), LegendStyles::default()), (serif, LegendStyles::default()), (serif, bold)] {
+        for tenth in 150..600 {
+            let mm = f64::from(tenth) / 10.0;
+            let (lines, _) = rows_of(&map, LegendOptions { face, styles, ..wrapping(mm) }).remove(0);
+            for line in lines {
+                let w = text::measure_in(&line, LEGEND_NAME_PT, level_face(styles.layer, face, false));
+                assert!(f64::from(w) <= mm * PT_PER_MM + 0.05, "{mm} mm, {face:?}: {line}: {w}");
+            }
+        }
+    }
+}
+
+#[test]
+fn a_name_that_would_take_more_than_200_lines_stays_on_one() {
+    let name = "word ".repeat(400);
+    let map = one(&name);
+    let (lines, height) = rows_of(&map, wrapping(5.0)).remove(0);
+    assert_eq!(lines, Vec::<String>::new());
+    assert!(close(height, rows_of(&map, plain())[0].1), "{height}");
+    assert!(close(width_of(&map, wrapping(5.0)), width_of(&map, plain())));
+}
+
+#[test]
+fn a_point_symbol_taller_than_its_name_stays_beside_the_first_line() {
+    let map = shape_legend_map(GeometryType::Polygon, |l| l.name = LONG.into());
+    let mut map = map;
+    let mut points = rustgis_data::Dataset::new(LONG, GeometryType::Point, vec![]);
+    points.push(Some(rustgis_data::Geometry::Point(Coord::new(0.0, 0.0))), vec![]);
+    map.layers.clear();
+    map.add_dataset(points);
+    map.layers[0].renderer =
+        rustgis_map::Renderer::Single(rustgis_map::Symbol { size: 30.0, ..rustgis_map::Symbol::default_for(GeometryType::Point, 0) });
+    let before = rows_of(&map, plain()).remove(0).1;
+    let (lines, height) = rows_of(&map, wrapping(WRAP)).remove(0);
+    assert!(before > LEGEND_ROW && lines.len() >= 2, "{before} {lines:?}");
+    assert!(close(height, before + (lines.len() - 1) as f32 * pitch(LEGEND_NAME_PT)), "{height}");
+}
+
+#[test]
+fn in_one_row_a_wrapped_name_spans_its_columns() {
+    let mut map = classes(LONG, &["a", "b"]);
+    map.layers.extend(one("Parks").layers);
+    let across_of = |o: LegendOptions| {
+        let rows = legend_rows(&map, None, &o);
+        let sides = symbol_sides(&rows, o.scale);
+        let sizes = RowSizes::of(&rows, &sides, o.size, o.look());
+        let m = Measured::new(&rows, &sides, &sizes);
+        across(m, &balanced(m, 1).0)
+    };
+    let one_row = |mm: Option<f64>| LegendOptions { one_row: true, wrap: mm, hide_other: true, ..opts(true) };
+    assert!(across_of(one_row(Some(WRAP))) < across_of(one_row(None)) - 40.0);
+}

@@ -392,13 +392,28 @@ impl LegendRow<'_> {
         })
     }
 
-    /// The lines its name or label is broken into at the legend's wrap width (#3854), as a
-    /// wrapped title is ([`title_lines`]), and the distance between two of them in points; no
-    /// line for a legend without a width, or a row without a name or label of its own (a block of
-    /// nested sizes places its values by their markers, and isn't broken).
+    /// The lines its name or label is broken into at the legend's wrap width (#3854), at spaces
+    /// and inside a longer word, and the distance between two of them in points. They are broken
+    /// by the measure the legend lays its columns out in ([`text::measure_in`]), in points, so no
+    /// line is wider than the width and every resolution breaks the same ones. No line for a
+    /// legend without a width, for a row without a name or label of its own (a block of nested
+    /// sizes places its values by their markers, and isn't broken), or for a name that would take
+    /// more lines than a text draws, which stays on one for the legend's check to say it doesn't
+    /// fit.
     fn broken_lines(&self, size: f32, look: Look) -> (Vec<String>, f32) {
         let (Some(width), Some((shown, pt, face))) = (look.wrap, self.label(size, look)) else { return Default::default() };
-        (title_lines(shown, width, f64::from(pt), face), self.broken_lines_pitch(size, look))
+        // The slack a title has, so a name exactly as wide as the width stays on one line.
+        let width = (width + COLORBAR_TITLE_SLACK_MM) * PT_PER_MM;
+        let measure = |t: &str| f64::from(text::measure_in(t, pt, face));
+        let lines = if !shown.contains('\n') && measure(shown) <= width {
+            vec![shown.to_string()]
+        } else {
+            crate::report::wrap_lines(shown, width, measure, MAX_TEXT_LINES)
+        };
+        if lines.len() > MAX_TEXT_LINES {
+            return Default::default();
+        }
+        (lines, self.broken_lines_pitch(size, look))
     }
 
     /// The distance between two lines of its broken name or label, in points; 0 without one.
