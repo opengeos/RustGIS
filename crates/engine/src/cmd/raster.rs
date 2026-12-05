@@ -1298,7 +1298,7 @@ pub(crate) fn add_named_bytes_read(
     super::layer::add_data_text_after(s, &q, zoom)
 }
 
-fn symbology(s: &mut Session, p: &Value) -> CmdResult {
+pub(crate) fn symbology(s: &mut Session, p: &Value) -> CmdResult {
     // A light colour is checked whatever the renderer, so one that isn't a colour is refused by
     // name on any of them, as on a Shaded Relief.
     for k in ["sunColor", "shadowColor"] {
