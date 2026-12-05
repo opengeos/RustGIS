@@ -1216,7 +1216,7 @@ fn main_view(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
     }
     let saved_paper = app.session.map().paper;
     app.session.map_mut().paper = paper.or(saved_paper);
-    paint_map(app, ui, rect, ppp, time);
+    rustgis_engine::render::rustgis_tiles::template::with_display_scale(ppp, || paint_map(app, ui, rect, ppp, time));
     app.session.map_mut().paper = saved_paper;
 
     if !app.map.hide_overlays {
@@ -6077,6 +6077,83 @@ fn clear_selection_quietly(app: &mut RustGisApp) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// #3750: a cheaper pan preview must not swap the basemap's source imagery.
+    #[test]
+    fn dragging_keeps_the_display_tile_detail() {
+        use rustgis_engine::render::rustgis_tiles::cache;
+        let _turn = crate::fetching::turn();
+        let tile = |color| {
+            let mut bytes = std::io::Cursor::new(Vec::new());
+            image::RgbaImage::from_pixel(256, 256, image::Rgba(color)).write_to(&mut bytes, image::ImageFormat::Png).unwrap();
+            bytes.into_inner()
+        };
+        let coarse = tile([220, 40, 40, 255]);
+        let sharp = tile([40, 40, 220, 255]);
+        cache::set_fetcher(move |url, done| {
+            let z = url.strip_prefix("https://detail.test/").unwrap().split('/').next().unwrap();
+            done(Ok(if z == "19" { sharp.clone() } else { coarse.clone() }));
+        });
+        for projection in ["mercator", "EPSG:32638"] {
+            let mut app = RustGisApp::new(rustgis_engine::Session::new(rustgis_engine::Project::default()));
+            app.map.inline_frames = true;
+            app.map.hide_overlays = true;
+            app.run("ui.sharpTiles", json!({"on": true})).unwrap();
+            app.run("map.addTiles", json!({"url": "https://detail.test/{z}/{x}/{y}.png", "minZoom": 18, "maxZoom": 19})).unwrap();
+            app.run("map.projection", json!({"type": projection})).unwrap();
+            app.run("map.camera", json!({"lon": 45.449, "lat": 35.532, "scale": 1199})).unwrap();
+            let ctx = egui::Context::default();
+            let mut time = 0.0;
+            let mut pixel = Color32::TRANSPARENT;
+            let mut frame = |app: &mut RustGisApp| {
+                time += 1.0;
+                let mut input = egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(500.0, 300.0))),
+                    time: Some(time),
+                    ..Default::default()
+                };
+                input.viewports.get_mut(&egui::ViewportId::ROOT).unwrap().native_pixels_per_point = Some(2.0);
+                let mut out = ctx.run_ui(input, |ui| main_view(app, ui, &Tokens::light()));
+                #[cfg(not(target_arch = "wasm32"))]
+                if app.map.tilt_settle.busy() {
+                    app.map.tilt_settle.wait_for_result().unwrap();
+                }
+                if let Some(texture) = &app.map.texture
+                    && let Some(deltas) = out.textures_delta.set.get(&texture.id())
+                {
+                    let egui::ImageData::Color(image) = &deltas.last().unwrap().image;
+                    pixel = image[(image.resolution()[0] / 2, image.resolution()[1] / 2)];
+                }
+                out.textures_delta.clear();
+                pixel
+            };
+            for _ in 0..3 {
+                frame(&mut app);
+            }
+            assert_eq!(frame(&mut app), Color32::from_rgb(40, 40, 220), "{projection}: sharp resting tiles");
+            // Uncover the old frame so the actual map view draws a half-resolution gap frame.
+            app.map.drag = Some((Pos2::ZERO, DragKind::Pan));
+            app.map.motion_cost = 64.0;
+            let cam = &mut app.session.map_mut().camera;
+            cam.center.x += cam.res * 200.0;
+            for _ in 0..3 {
+                frame(&mut app);
+            }
+            assert!(app.map.key.unwrap().draft, "{projection}: the pan drew a preview");
+            assert!(
+                (app.map.texture.as_ref().unwrap().resolution_vec2().x as f64) < app.map.tex_size.0 * 2.0,
+                "{projection}: the preview is cheaper than the display"
+            );
+            assert_eq!(frame(&mut app), Color32::from_rgb(40, 40, 220), "{projection}: dragging must keep zoom 19");
+            app.map.drag = None;
+            app.map.last_interaction = -10.0;
+            for _ in 0..3 {
+                frame(&mut app);
+            }
+            assert!(!app.map.key.unwrap().draft);
+            assert_eq!(frame(&mut app), Color32::from_rgb(40, 40, 220), "{projection}: release keeps the same imagery");
+        }
+    }
 
     #[test]
     fn blank_paper_follows_the_theme_around_a_raster() {

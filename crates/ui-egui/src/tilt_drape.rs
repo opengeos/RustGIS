@@ -180,6 +180,8 @@ impl TiltDrape {
     fn start_with(&mut self, ctx: &egui::Context, key: DrapeKey, work: impl FnOnce() -> (Drawn, Map) + Send + 'static) -> bool {
         let (tx, rx) = std::sync::mpsc::channel();
         let ctx = ctx.clone();
+        let display_scale = ctx.pixels_per_point();
+        let work = move || render::rustgis_tiles::template::with_display_scale(display_scale, work);
         let work = std::panic::AssertUnwindSafe(work);
         let diagnostics = rustgis_engine::data::diagnostics::Capture::current();
         let spawned = std::thread::Builder::new().name("rustgis-tilt-drape".into()).spawn(move || {

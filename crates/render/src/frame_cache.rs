@@ -86,6 +86,8 @@ pub(crate) struct Frame {
     pub alone: bool,
     pub map: MapLook,
     pub view: View,
+    /// Source tile detail can differ at the same preview resolution.
+    pub tile_detail: f32,
     pub style_env: Env,
     pub label_env: Env,
     /// [`rustgis_tiles::cache::generation`]: a tile arrived, on a map with tile layers or terrain
@@ -119,6 +121,7 @@ impl Frame {
             && a.width.to_bits() == b.width.to_bits()
             && a.height.to_bits() == b.height.to_bits()
             && a.pixels_per_point.to_bits() == b.pixels_per_point.to_bits()
+            && self.tile_detail.to_bits() == other.tile_detail.to_bits()
             && a.camera == b.camera
             && a.sky == b.sky
             && self.style_env == other.style_env

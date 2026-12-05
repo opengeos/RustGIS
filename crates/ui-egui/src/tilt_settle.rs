@@ -172,6 +172,8 @@ impl<K: Copy + PartialEq> TiltSettle<K> {
         if self.busy() || self.failed == Some(key) {
             return;
         }
+        let display_scale = ctx.pixels_per_point();
+        let work = move || render::rustgis_tiles::template::with_display_scale(display_scale, work);
         let work = std::panic::AssertUnwindSafe(work);
         #[cfg(not(target_arch = "wasm32"))]
         {
