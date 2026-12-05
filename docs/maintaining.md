@@ -137,6 +137,8 @@ saved step, where `false`, `null` and an amount of 0 are none),
 over `generalize` metres, left out at 0, or set by a saved step's `"generalize"` on a Shaded
 Relief, where 0 and `null` are none, or held by a style, layer, map or project a saved step gives
 inline),
+`shaded-relief-light-color` (a Shaded Relief's coloured light, a sun or shadow colour stored or set by a
+saved step; `null` is white),
 `raster-relief-preset` (a saved `raster.reliefPreset` or `raster.saveReliefPreset` step, which an
 older reader doesn't have; presets themselves are preferences, and a project holds only the values
 applied),

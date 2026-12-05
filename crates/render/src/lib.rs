@@ -14890,6 +14890,8 @@ mod tests {
                 terrain_type: 0.0,
                 flats: None,
                 generalize: 0.0,
+                sun_color: None,
+                shadow_color: None,
             };
         };
         let camera = Camera { center: lonlat_to_merc(Coord::new(0.0, 0.0)), res: 1200.0, bearing: 0.0, pitch: 0.0 };
@@ -14933,6 +14935,8 @@ mod tests {
             terrain_type: 0.0,
             flats: None,
             generalize: 0.0,
+            sun_color: None,
+            shadow_color: None,
         };
         // Drawn only zoomed out past a scale between the centre's and the far band's.
         l.max_scale = Some((centre + farthest) / 2.0);
@@ -14987,6 +14991,8 @@ mod tests {
                 terrain_type: 0.0,
                 flats: None,
                 generalize: 0.0,
+                sun_color: None,
+                shadow_color: None,
             };
             // Drawn only zoomed in past 1:1: or in a group drawn only there.
             if grouped {

@@ -2465,6 +2465,8 @@ mod tests {
             terrain_type: 0.0,
             flats: None,
             generalize: 0.0,
+            sun_color: None,
+            shadow_color: None,
         }
     }
 
@@ -2567,6 +2569,8 @@ mod tests {
                 terrain_type: 0.0,
                 flats: None,
                 generalize: 0.0,
+                sun_color: None,
+                shadow_color: None,
             };
             style.resampling = Resampling::Nearest;
             let mut pm = Pixmap::new(1, 1).unwrap();
@@ -2831,6 +2835,8 @@ mod tests {
                 terrain_type: 0.0,
                 flats: None,
                 generalize: 0.0,
+                sun_color: None,
+                shadow_color: None,
             };
             style.resampling = Resampling::Nearest;
             let view = View {
@@ -2893,6 +2899,8 @@ mod tests {
                 terrain_type,
                 flats: None,
                 generalize: 0.0,
+                sun_color: None,
+                shadow_color: None,
             };
             style.resampling = Resampling::Nearest;
             let view = View {
@@ -3264,6 +3272,8 @@ mod tests {
             terrain_type: 0.0,
             flats: None,
             generalize: 0.0,
+            sun_color: None,
+            shadow_color: None,
         };
         style.resampling = resampling;
         let view = View {
