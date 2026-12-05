@@ -43,6 +43,27 @@ impl Reads {
         };
         self.job.as_ref().is_some_and(|job| matches(&job.asked)) || self.waiting.iter().any(matches)
     }
+    /// Whether a write to standalone table `id` (named `name`) of the project opened as `opened`
+    /// is under way or waiting. Until it lands, row numbers picked in the rows on screen would be
+    /// applied to the rows it leaves: a second Delete would remove other records. Only the
+    /// desktop's: the browser queues no table edits (see [`crate::table::rows_moving`]).
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn writing_table(&self, opened: u64, id: u32, name: &str) -> bool {
+        // As the engine finds a table (`project::find_table`): its name, in any ASCII case, or its
+        // id, spaces around it trimmed. Over-matching (two names alike but for case) only waits.
+        let names = |t: &Value| match t {
+            Value::Number(n) => n.as_u64() == Some(u64::from(id)),
+            Value::String(s) => s.eq_ignore_ascii_case(name) || s.trim().parse::<u32>().ok() == Some(id),
+            _ => false,
+        };
+        let matches = |a: &Asked| {
+            a.opened == opened
+                && rustgis_engine::cmd::edit::table_edit_in_background(a.command).is_some()
+                && a.params.get("table").is_some_and(names)
+        };
+        self.job.as_ref().is_some_and(|job| job.gone.is_none() && matches(&job.asked)) || self.waiting.iter().any(matches)
+    }
+
     /// Closing a conversion preview cancels only its read, leaving unrelated queued work alone.
     pub(crate) fn cancel_shape_conversion(&mut self, request: u64) {
         let belongs = |a: &Asked| {
@@ -225,6 +246,7 @@ fn run_presented(
             | "table.statistics"
             | "data.similar"
             | "raster.imageGrid"
+            | "raster.spectral"
             | "edit.previewShapeConversion"
             | "layer.sizeBy"
             | "style.importQgis"
@@ -567,6 +589,7 @@ fn start(app: &mut RustGisApp, mut asked: Asked, p: Value) -> Result<Value, Stri
         if matches!(
             asked.command,
             "identify"
+                | "raster.spectral"
                 | "map.reloadTiles"
                 | "map.repairTiles"
                 | "project.importQgis"
@@ -704,7 +727,7 @@ fn complete_here(app: &mut RustGisApp, asked: Asked, p: Value, done: Result<read
     if let Some(relay) = &asked.relay {
         relay.begin_archive_landing(&app.session);
     }
-    let before = app.session.sources.generation;
+    let before = app.session.sources.changes();
     let r = app.run_read(asked.command, p, read);
     service_result(app, &asked, r.as_ref().map(|_| ()).map_err(Clone::clone));
     if r.is_ok() {
@@ -2214,6 +2237,7 @@ mod tests {
             ("edit.deleteField", json!({"table": "records", "field": "day"})),
             ("edit.convertField", json!({"table": "records", "field": "day", "type": "date"})),
             ("edit.calculateField", json!({"table": "records", "field": "n", "expression": "n + 1"})),
+            ("edit.delete", json!({"table": "records", "rows": [0]})),
         ] {
             let mut app = RustGisApp::new(rustgis_engine::Session::new(rustgis_engine::Project::default()));
             app.run("layer.addDataText", json!({"fileName": "records.csv", "text": "n,day\n1,2026-01-01\n2,2026-01-02\n"})).unwrap();
@@ -2290,6 +2314,46 @@ mod tests {
         }
     }
 
+    /// While a write to a standalone table is under way or waiting, its rows can't be deleted by
+    /// the numbers picked on screen: once the write lands, they would name other records. A
+    /// second Delete is refused with the reason until then, whether the write names the table by
+    /// id or by name, in any of the forms the engine finds it by (another case, an id with spaces);
+    /// another table's rows can still be deleted.
+    #[test]
+    fn a_tables_rows_are_not_deleted_again_while_its_last_write_lands() {
+        let mut app = RustGisApp::new(rustgis_engine::Session::new(rustgis_engine::Project::default()));
+        let added = app.run("layer.addDataText", json!({"fileName": "records.csv", "text": "n\n1\n2\n3\n4\n5\n"})).unwrap();
+        let other = app.run("layer.addDataText", json!({"fileName": "others.csv", "text": "n\n7\n"})).unwrap();
+        let (table, other) = (added["id"].as_u64().unwrap() as u32, other["id"].as_u64().unwrap() as u32);
+        app.run("edit.enable", json!({"on": true})).unwrap();
+        app.reads_off_frame = true;
+        let column = |app: &RustGisApp| -> Vec<String> {
+            let t = &app.session.project.table(table).unwrap().dataset;
+            (0..t.features.len()).map(|r| t.value(r, 0).to_string()).collect()
+        };
+        let spaced = format!(" {table} ");
+        for named in [json!(table), json!("records"), json!("RECORDS"), json!(spaced)] {
+            assert!(crate::table::rows_moving(&app, table).is_none());
+            assert!(app.run_by_user("edit.delete", json!({"table": named, "rows": [0]})).unwrap().get("started").is_some());
+            assert!(crate::table::rows_moving(&app, table).is_some(), "the first delete hasn't landed: {named}");
+            assert!(crate::table::rows_moving(&app, other).is_none(), "another table isn't waiting for it");
+            // A key bound to delete given rows waits too, whether it names the table by id or name.
+            for bound in [
+                json!({"table": table, "rows": [0]}),
+                json!({"table": "records", "rows": [0]}),
+                json!({"table": "RECORDS", "rows": [0]}),
+                json!({"table": spaced, "rows": [0]}),
+            ] {
+                assert!(crate::table::targeted_delete_refusal(&mut app, &bound).is_some(), "{bound} while {named} lands");
+            }
+            assert!(crate::table::targeted_delete_refusal(&mut app, &json!({"table": other, "rows": [0]})).is_none());
+            landed(&mut app, 60);
+            assert!(crate::table::rows_moving(&app, table).is_none(), "landed: {named}");
+            assert!(crate::table::targeted_delete_refusal(&mut app, &json!({"table": table, "rows": [0]})).is_none());
+        }
+        assert_eq!(column(&app), ["5"]);
+    }
+
     /// Landing rechecks the current editing setting before installing any queued row edit.
     #[test]
     fn table_row_writes_are_refused_if_editing_is_turned_off_before_landing() {
@@ -2297,6 +2361,7 @@ mod tests {
             ("edit.setValue", json!({"table": "records", "row": 0, "field": "n", "value": 9})),
             ("edit.addFeature", json!({"table": "records", "attributes": {"n": 3}})),
             ("edit.calculateField", json!({"table": "records", "field": "n", "expression": "n + 1"})),
+            ("edit.delete", json!({"table": "records", "rows": [1]})),
         ] {
             let mut app = RustGisApp::new(rustgis_engine::Session::new(rustgis_engine::Project::default()));
             app.run("layer.addDataText", json!({"fileName": "records.csv", "text": "n\n1\n2\n"})).unwrap();
@@ -2335,6 +2400,7 @@ mod tests {
             ("edit.deleteField", json!({"table": "records", "field": "day"}), false),
             ("edit.convertField", json!({"table": "records", "field": "day", "type": "date"}), false),
             ("edit.calculateField", json!({"table": "records", "field": "n", "expression": "n / 2"}), true),
+            ("edit.delete", json!({"table": "records", "rows": [1, 0]}), true),
         ] {
             let (mut app, mut expected) = (fixture(), fixture());
             for app in [&mut app, &mut expected] {

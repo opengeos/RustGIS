@@ -1,4 +1,4 @@
-//! A layer's points, lines or polygon outlines as obstacles for labels (#3526, #3613, #3675): `labels.placement`'s `obstacleWeight`,
+//! A layer's points, lines or polygons as obstacles for labels (#3526, #3613, #3675): `labels.placement`'s `obstacleWeight`,
 //! how it is saved, and what requires `label-obstacles`.
 
 use super::*;
@@ -57,7 +57,8 @@ fn a_point_layer_takes_an_obstacle_weight() {
 #[test]
 fn only_a_layer_that_draws_its_features_is_an_obstacle() {
     let mut s = world();
-    // A line layer takes it (#3613), and a polygon layer, for its outlines (#3675), undoably.
+    // A line layer takes it (#3613), and a polygon layer, for its outlines and fills (#3675),
+    // undoably.
     for name in ["Rivers", "Countries"] {
         let id = s.map().layer_by_name(name).unwrap().id;
         s.run("labels.placement", &json!({"layer": name, "obstacleWeight": 5})).unwrap();
@@ -74,7 +75,7 @@ fn only_a_layer_that_draws_its_features_is_an_obstacle() {
     let err = s.run("labels.placement", &json!({"layer": "Cities", "obstacleWeight": 5})).unwrap_err();
     assert!(err.to_string().contains("graphics"), "{err}");
     s.map_mut().layer_mut(cities).unwrap().graphics = false;
-    s.map_mut().layer_mut(cities).unwrap().aggregation = Some(rustgis_map::effects::Aggregation { hexagons: true, size: 20.0 });
+    s.map_mut().layer_mut(cities).unwrap().aggregation = Some(rustgis_map::effects::Aggregation::bins(true, 20.0));
     let err = s.run("labels.placement", &json!({"layer": "Cities", "obstacleWeight": 5})).unwrap_err();
     assert!(err.to_string().contains("cluster"), "{err}");
     assert_eq!(weight(&s, cities), 0);

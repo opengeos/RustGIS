@@ -16,6 +16,7 @@ mod arcgisui;
 pub mod assistant;
 #[cfg(not(target_arch = "wasm32"))]
 mod assistantkeys;
+pub mod assistantmentions;
 mod assistantpane;
 mod assistantpictures;
 mod autosave;
@@ -124,6 +125,7 @@ mod saveprompt;
 mod scriptcolor;
 mod scriptcomplete;
 mod scriptfind;
+mod scriptwindow;
 pub use scriptfind::FindChords;
 mod searchbox;
 mod serviceui;
@@ -203,6 +205,58 @@ pub type Chrome = fn(&mut RustGisApp, &mut egui::Ui);
 /// so a batch opens it before the data that came with it.
 fn replaces_project(name: &str) -> bool {
     rustgis_engine::project::open_command(name) == "project.open" || name.to_ascii_lowercase().ends_with(".rgistemplate")
+}
+
+/// Takes out of `arrived` each QGIS style (`.qml`) picked or dropped together with a file of its
+/// base name (`roads.qml` with `roads.shp`, which arrives as `roads.zip`, or `roads.geojson`), as
+/// QGIS applies a style beside a file when it opens it (#882 piece 15): a picked file has no
+/// folder to look in, so picking both together is how the browser does it. Gives each such file's
+/// base name (lower case) with the style's file name and text. A style with no such file, or one
+/// that isn't text, stays to be opened as it is (and says how a style is applied); so do files a
+/// picker marked for something else. A data file's companions (`.prj`, `.shx` and the like) take
+/// none.
+fn pair_picked_styles(arrived: &mut Vec<(String, Vec<u8>)>) -> std::collections::HashMap<String, (String, String)> {
+    let stem = |name: &str| std::path::Path::new(name).file_stem().map(|s| s.to_string_lossy().to_lowercase());
+    let is_style = |name: &str| !name.starts_with('\u{1}') && name.to_ascii_lowercase().ends_with(".qml");
+    let data: std::collections::HashSet<String> = arrived
+        .iter()
+        .filter(|(name, _)| !name.starts_with('\u{1}') && !is_style(name) && adds_layers(name))
+        .filter_map(|(name, _)| stem(name))
+        .collect();
+    let mut styles = std::collections::HashMap::new();
+    arrived.retain(|(name, bytes)| {
+        let paired = is_style(name).then(|| stem(name)).flatten().filter(|base| data.contains(base) && !styles.contains_key(base));
+        match (paired, std::str::from_utf8(bytes)) {
+            (Some(base), Ok(text)) => {
+                styles.insert(base, (name.clone(), text.to_string()));
+                false
+            }
+            _ => true,
+        }
+    });
+    styles
+}
+
+/// Whether `name` is a data file's companion (`.prj`, `.shx` and the like), which adds no layer of
+/// its own and so takes no QGIS style picked with it ([`pair_picked_styles`]).
+fn is_sidecar(name: &str) -> bool {
+    let ext = std::path::Path::new(name).extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default();
+    ["prj", "cpg", "cst", "shx", "sbn", "sbx", "qmd"].contains(&ext.as_str())
+}
+
+/// Whether a file picked or dropped as `name` is opened by Add Data, so can take a QGIS style
+/// picked with it ([`pair_picked_styles`]): not a project of any kind (RustGIS, QGIS, GeoLibre),
+/// a RustGIS item (a layer file, styles, a task, …) or a data file's companion.
+fn adds_layers(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    rustgis_engine::project::open_command(name) == "layer.addData"
+        && !replaces_project(name)
+        && !is_qgis_project_file(&lower)
+        // RustGIS's own items, notebooks, models and colour ramps, which open as they are (a plain
+        // `.json` is GeoJSON, so it does take one).
+        && !lower.rsplit_once('.').is_some_and(|(_, ext)| ext.starts_with("rgis") || ["ipynb", "cpt"].contains(&ext))
+        && !lower.ends_with(".model.json")
+        && !is_sidecar(name)
 }
 
 /// Files read asynchronously (browser uploads, drops) waiting to be opened: (file name, bytes).
@@ -332,6 +386,8 @@ const RASTER_DEFAULTS_PREF: &str = "raster_default_style";
 const LAYOUT_FAVOURITE_PREF: &str = "layout_favourite_arrangement";
 /// The preference holding the arrangements of publication layouts saved by name.
 const LAYOUT_ARRANGEMENTS_PREF: &str = "layout_saved_arrangements";
+/// The Shaded Relief presets saved by name (`raster.saveReliefPreset`, #3150).
+const RELIEF_PRESETS_PREF: &str = "relief_saved_presets";
 
 /// A result an asynchronous service fills in when it's done (the app polls it each frame).
 pub type Slot<T> = std::sync::Arc<std::sync::Mutex<Option<T>>>;
@@ -603,6 +659,30 @@ pub fn parse_extent(text: &str) -> Option<[f64; 4]> {
     Some([e.min_x, e.min_y, e.max_x, e.max_y])
 }
 
+/// Why settings are still left to save after [`Services::retry_prefs`].
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum PrefsLeft {
+    /// Another copy of the app kept its preferences busy.
+    Busy,
+    /// Writing them failed (the hook said why).
+    Failed,
+}
+
+/// What a [`Services::update_pref`] came to.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum PrefUpdate {
+    Saved,
+    /// The function gave back none: nothing was written.
+    Unchanged,
+    /// Another copy of the app is saving its preferences: try again later.
+    Busy,
+    /// Saving failed (the hook said why).
+    Failed,
+    /// What is stored is a newer version's, in a form this one can't read: never written over,
+    /// and not tried again until something else changes.
+    Refused,
+}
+
 /// Platform hooks. The desktop app leaves them empty and uses native file dialogs; the web app
 /// supplies an asynchronous file picker (results arrive in `inbox`) and browser downloads.
 #[derive(Default)]
@@ -632,6 +712,24 @@ pub struct Services {
     pub load_pref: Option<Box<dyn Fn(&str) -> Option<String>>>,
     /// Saves a preference.
     pub save_pref: Option<Box<dyn Fn(&str, &str)>>,
+    /// Saves a preference made from the value stored now, which another copy of the app may have
+    /// changed since it was read (the desktop's, locked against the others meanwhile): the
+    /// function is given that value and returns the one to save, or none to leave it. It never
+    /// waits for another copy: [`PrefUpdate::Busy`] instead. `None` where one copy of the app
+    /// keeps its preferences (the browser): `save_pref` is used.
+    pub update_pref: Option<Box<dyn Fn(&str, &mut dyn FnMut(Option<&str>) -> Option<String>) -> PrefUpdate>>,
+    /// Saves again what `save_pref` left to save while another copy of the app saved its own
+    /// preferences (the desktop's), waiting up to the given time for it (none during the run,
+    /// a little as the app closes); whether any is still left. `None` where nothing is ever
+    /// left (the browser).
+    pub retry_prefs: Option<Box<dyn Fn(std::time::Duration) -> Option<PrefsLeft>>>,
+    /// The keys whose change `retry_prefs` dropped since the last call, as another copy of the
+    /// app saved them meanwhile: what the window keeps of them is read again
+    /// ([`RustGisApp::reload_prefs`]). `None` where none is ever dropped (the browser).
+    pub overtaken_prefs: Option<Box<dyn Fn() -> Vec<String>>>,
+    /// Reads an assistant access preference. Returns `None` only for a known absent key.
+    /// If omitted, assistant access uses `load_pref`.
+    pub load_access_pref: Option<Box<dyn Fn(&str) -> Option<String>>>,
     /// The system's secret store (see `docs/architecture.md` › Secrets): the desktop's keychain.
     /// `None` in the browser and on the command line, where secrets last for the session only.
     pub secrets: Option<std::sync::Arc<dyn rustgis_engine::data::secrets::SecretStore>>,
@@ -1109,6 +1207,9 @@ pub struct UiState {
     pub choosing: Vec<layerchooser::Chooser>,
     /// The project last opened or saved on this computer, for Start With › Last Project.
     pub last_project: Option<String>,
+    /// The projects last opened or saved on this computer, newest first, for the Project › Start
+    /// page's Recent Projects (the desktop app).
+    pub recent_projects: Vec<String>,
     /// Start-up preference: the projection the first map starts in (a [`Projection`] code);
     /// empty for Web Mercator.
     ///
@@ -1181,6 +1282,9 @@ pub struct UiState {
     pub layers_view: LayersView,
     /// The command an item picked in the browser opens with (web).
     pub pending_open: Option<&'static str>,
+    /// A QGIS style picked or dropped together with the file being opened (web): its file name and
+    /// text, given to that file's Add Data ([`pair_picked_styles`]); taken as it is opened.
+    pub style_with_next: Option<(String, String)>,
     /// The file the project was last saved or opened as (web), which Save downloads again.
     pub web_file: Option<String>,
     /// A project file the user opened is being opened (web): a `project.openText` that succeeds
@@ -1330,6 +1434,10 @@ pub struct UiState {
     pub layout_arrangements_unread: serde_json::Map<String, Value>,
     /// That preference couldn't be read at all: it is left as it is, never saved over.
     pub layout_arrangements_unreadable: bool,
+    /// The relief presets as last kept with the preferences (#3150).
+    pub relief_presets_saved: serde_json::Map<String, Value>,
+    /// The saved relief presets couldn't be read: never saved over this session.
+    pub relief_presets_unreadable: bool,
     /// Home › Add › Add Data › Zarr…: its store, choices and fetches.
     pub zarr: zarrui::State,
     /// Independent Zarr reads for imported GeoLibre layers; does not share the picker state.
@@ -1418,6 +1526,7 @@ impl Default for UiState {
             forwarded_shortcuts: Vec::new(),
             choosing: Vec::new(),
             last_project: None,
+            recent_projects: Vec::new(),
             start_projection: String::new(),
             start_projection_input: String::new(),
             graticule_crs_input: String::new(),
@@ -1446,6 +1555,7 @@ impl Default for UiState {
             pending_marker_image: None,
             pending_layout_picture: false,
             pending_open: None,
+            style_with_next: None,
             web_file: None,
             opening_file: false,
             pending_csv: None,
@@ -1511,6 +1621,8 @@ impl Default for UiState {
             layout_arrangements_saved: Default::default(),
             layout_arrangements_unread: Default::default(),
             layout_arrangements_unreadable: false,
+            relief_presets_saved: Default::default(),
+            relief_presets_unreadable: false,
             zarr: Default::default(),
             geolibre_zarr: Vec::new(),
             hidden_tabs: Vec::new(),
@@ -1631,6 +1743,8 @@ pub struct RustGisApp {
     pub ui: UiState,
     pub map: mapview::MapView,
     pub dialogs: dialogs::Dialogs,
+    /// The Query tab's preview and the last UI pass that requested it.
+    definition_query_count: Option<(u64, matchcount::Count)>,
     pub gp: panes::GpForm,
     /// While a command runs whose file is offered as a download ([`Self::run_offering`]): what is
     /// said once the host takes it.
@@ -1719,6 +1833,8 @@ pub struct RustGisApp {
     /// When this frame's `logic` began, for the double-click delay `ui` sets when it ends.
     frame_start: Option<web_time::Instant>,
     applied_theme: Option<(String, bool)>,
+    /// A fresh startup project created before the window reported the system theme.
+    startup_theme_project: Option<(u64, u64)>,
     /// The themes the app can offer: built in, then the ones in the user's themes folder.
     pub themes: Vec<theme::Theme>,
     /// The theme files that did not load, with the reason.
@@ -2022,6 +2138,7 @@ impl RustGisApp {
             keymap: keymap::Keymap::new(&s.registry),
             layout_favourite_saved: s.layout_favourite.clone(),
             layout_arrangements_saved: s.layout_arrangements.clone(),
+            relief_presets_saved: s.relief_presets.clone(),
             // The project open now: reads registered before the first frame are for it.
             reads_opened: s.opened,
             ..UiState::default()
@@ -2035,6 +2152,7 @@ impl RustGisApp {
             ui,
             map: mapview::MapView::default(),
             dialogs: dialogs::Dialogs::default(),
+            definition_query_count: None,
             gp: panes::GpForm::default(),
             offering: None,
             #[cfg(test)]
@@ -2078,6 +2196,7 @@ impl RustGisApp {
             fonts_frames: 0,
             frame_start: None,
             applied_theme: None,
+            startup_theme_project: None,
             themes: theme::Theme::builtin(),
             theme_errors: Vec::new(),
             theme_notes: Vec::new(),
@@ -2186,6 +2305,13 @@ impl RustGisApp {
             self.ui.start_with = StartWith::Sample;
         }
         self.ui.last_project = self.services.load_pref.as_ref().and_then(|load| load("last_project")).filter(|p| !p.trim().is_empty());
+        self.ui.recent_projects = self
+            .services
+            .load_pref
+            .as_ref()
+            .and_then(|load| load(backstage::RECENT_PREF))
+            .map(|v| backstage::projects_from_pref(&v))
+            .unwrap_or_default();
         self.ui.ask_layers = self.services.load_pref.as_ref().and_then(|load| load("ask_file_layers")).is_none_or(|v| v != "off");
         self.ui.download_grids = self.services.load_pref.as_ref().and_then(|load| load("download_datum_grids")).is_some_and(|v| v == "on");
         rustgis_engine::grids::set_enabled(self.ui.download_grids);
@@ -2239,6 +2365,32 @@ impl RustGisApp {
             }
         }
         self.ui.layout_arrangements_saved = self.session.layout_arrangements.clone();
+        // The relief presets saved by name (#3150): those this version can't use are said, and kept
+        // as they are with the preference; text that isn't a list of them is never saved over.
+        if let Some(text) = self.services.load_pref.as_ref().and_then(|load| load(RELIEF_PRESETS_PREF)) {
+            match rustgis_engine::cmd::relief_presets::read_saved(&text) {
+                Some((kept, unread)) => {
+                    if !unread.is_empty() {
+                        self.session.notify(
+                            crate::i18n::fmt(
+                                "Saved relief presets left out: {count} (not usable by this version, a second name for one kept, or past the limit of 50). They are kept with the preferences.",
+                                &[("count", &unread.len().to_string())],
+                            ),
+                            false,
+                        );
+                    }
+                    (self.session.relief_presets, self.session.relief_presets_unread) = (kept, unread);
+                }
+                None => {
+                    self.ui.relief_presets_unreadable = true;
+                    self.session.notify(
+                        tl!("The saved relief presets can't be read: they are left as they are, and presets saved now last only until the app closes.").to_string(),
+                        false,
+                    );
+                }
+            }
+        }
+        self.ui.relief_presets_saved = self.session.relief_presets.clone();
         // The favourite arrangement of publication layouts; one no longer valid is passed over,
         // said, and classic used.
         if let Some(text) = self.services.load_pref.as_ref().and_then(|load| load(LAYOUT_FAVOURITE_PREF)) {
@@ -2455,7 +2607,7 @@ impl RustGisApp {
         }
         let found = [CjkRegion::SimplifiedChinese, CjkRegion::Japanese, CjkRegion::Korean].into_iter().find_map(cjk_font);
         if let Some((bytes, index)) = found {
-            let face = theme::installed_face(bytes, *index, true);
+            let face = theme::installed_face(bytes, *index);
             self.extra_fonts.push(("cjk-fallback".into(), std::sync::Arc::new(face), None));
             return true;
         }
@@ -2525,7 +2677,7 @@ impl RustGisApp {
             return;
         }
         if let Some((bytes, index)) = rustgis_engine::render::fonts::symbol_font() {
-            let face = theme::installed_face(bytes, *index, false);
+            let face = theme::installed_face(bytes, *index);
             self.extra_fonts.push(("symbol-fallback".into(), std::sync::Arc::new(face), None));
         }
     }
@@ -2567,7 +2719,7 @@ impl RustGisApp {
         }
         if let Some((bytes, index)) = script_font(region) {
             self.fonts_requested.push(name.clone());
-            let face = theme::installed_face(bytes, *index, matches!(region, ScriptFont::Cjk(_)));
+            let face = theme::installed_face(bytes, *index);
             self.extra_fonts.push((name, std::sync::Arc::new(face), Some(region)));
             self.fonts_dirty = true;
             return;
@@ -2643,7 +2795,7 @@ impl RustGisApp {
             }
             self.fonts_requested.push(name.clone());
             if let Some((bytes, index)) = script_font(script) {
-                self.extra_fonts.push((name, std::sync::Arc::new(theme::installed_face(bytes, *index, false)), Some(script)));
+                self.extra_fonts.push((name, std::sync::Arc::new(theme::installed_face(bytes, *index)), Some(script)));
                 self.fonts_dirty = true;
             } else if let (Some(fetch), Some(url)) = (&self.services.fetch_font, script_font_url(script)) {
                 fetch(url);
@@ -2941,6 +3093,14 @@ impl RustGisApp {
         }
     }
 
+    /// Gives Add Data from contents (`p`) the QGIS style picked with its file ([`pair_picked_styles`]).
+    fn style_with(&mut self, p: &mut Value) {
+        if let Some((file, text)) = self.ui.style_with_next.take() {
+            p["qgisStyleText"] = json!(text);
+            p["qgisStyleFile"] = json!(file);
+        }
+    }
+
     /// Imports a DXF drawing with its own options, leaving unrelated picker commands intact.
     fn import_dxf_bytes(&mut self, name: &str, bytes: &[u8], mut options: Value) -> Result<Value, String> {
         use base64::Engine;
@@ -3009,6 +3169,15 @@ impl RustGisApp {
         .iter()
         .find(|(e, _)| lower.ends_with(e))
         .map(|(_, c)| *c);
+        // A QGIS style opened as data, with no file of its name picked with it: said how it's applied.
+        if self.ui.pending_open.is_none() && item.is_none() && lower.ends_with(".qml") {
+            let e = crate::i18n::fmt(
+                "{name} is a QGIS style: pick it together with its data file, or apply it to a layer with Import QGIS Style",
+                &[("name", name)],
+            );
+            self.session.notify(e.clone(), true);
+            return Err(e);
+        }
         if let Some(cmd) = self.ui.pending_open.filter(|c| c.ends_with(".thumbnail")) {
             use base64::Engine;
             self.ui.pending_open = None;
@@ -3088,6 +3257,7 @@ impl RustGisApp {
                     p[k] = v;
                 }
             }
+            self.style_with(&mut p);
             return self.run("layer.addDataBytes", p);
         }
         let Ok(text) = std::str::from_utf8(bytes) else {
@@ -3108,6 +3278,7 @@ impl RustGisApp {
                     p[k] = v;
                 }
             }
+            self.style_with(&mut p);
             self.run("layer.addDataText", p)
         }
     }
@@ -3414,8 +3585,92 @@ impl RustGisApp {
         })
     }
 
+    /// Reads again the settings `keys` the window keeps in memory from the preferences, after a
+    /// change made here was dropped because another copy of the app saved them meanwhile
+    /// (`Services::overtaken_prefs`), so what the window shows and saves next is that copy's:
+    /// the single values the engine drops (`rustgis_engine::prefs::DROPPED_WHEN_OVERTAKEN`), with
+    /// what changing each does (the language's fonts, sharp tiles redrawn, grids got) but no save.
+    pub(crate) fn reload_prefs(&mut self, keys: &[String]) {
+        let load = |app: &Self, key: &str| app.services.load_pref.as_ref().and_then(|load| load(key));
+        let mut look = false;
+        for key in keys {
+            match key.as_str() {
+                // Once for both, and without saying again an interface scale held at start.
+                "theme" | "dark" | "dark_fallback" | "ui_scale" => look = true,
+                "language" => {
+                    let lang = load(self, key).unwrap_or_else(|| i18n::AUTO.into());
+                    if lang != self.ui.language {
+                        self.ui.language = lang;
+                        self.language_changed();
+                    }
+                }
+                "start_project" => {
+                    self.ui.start_with = load(self, key).map_or(StartWith::Sample, |v| StartWith::from_pref(&v));
+                    // A shell without file paths (the web app) can't open a file at start.
+                    if self.ui.start_with.opens_a_file() && !self.opens_files() {
+                        self.ui.start_with = StartWith::Sample;
+                    }
+                }
+                "last_project" => self.ui.last_project = load(self, key).filter(|p| !p.trim().is_empty()),
+                "ask_file_layers" => self.ui.ask_layers = load(self, key).is_none_or(|v| v != "off"),
+                "download_datum_grids" => {
+                    self.ui.download_grids = load(self, key).is_some_and(|v| v == "on");
+                    self.datum_grids_changed();
+                }
+                "sharp_tiles" => {
+                    self.ui.sharp_tiles = load(self, key).is_none_or(|v| v != "off");
+                    self.sharp_tiles_changed();
+                }
+                "start_projection" => {
+                    self.ui.start_projection = load(self, key)
+                        .and_then(|code| rustgis_engine::map::Projection::from_code(&code).ok())
+                        .map_or_else(String::new, |projection| projection.code());
+                }
+                "start_extent" => self.ui.start_extent = load(self, key).and_then(|v| parse_extent(&v)),
+                _ => {}
+            }
+        }
+        if look {
+            self.take_saved_look_with(false);
+        }
+    }
+
+    /// What a new interface language needs: the fonts for its scripts asked again (those that
+    /// failed too) and the map drawn in it.
+    fn language_changed(&mut self) {
+        let failed_fonts = std::mem::take(&mut self.fonts_failed);
+        self.language_coverage = None;
+        self.other_scripts_handled.clear();
+        self.fonts_requested
+            .retain(|n| n.strip_prefix("download-").is_none_or(|script| !failed_fonts.contains(&format!("script-{script}"))));
+        self.retry_data_fonts(&failed_fonts);
+        self.map.invalidate();
+    }
+
+    /// Datum grid downloads switched as `ui.download_grids` says; turned on, the grids the
+    /// systems in use already lack are got now, not only those a note says later.
+    fn datum_grids_changed(&mut self) {
+        rustgis_engine::grids::set_enabled(self.ui.download_grids);
+        if self.ui.download_grids {
+            self.session.want_grids_in_use();
+        }
+    }
+
+    /// Raster tiles as sharp as `ui.sharp_tiles` says: the map and an open layout page are drawn
+    /// again with tiles at the new detail.
+    fn sharp_tiles_changed(&mut self) {
+        rustgis_engine::render::rustgis_tiles::template::set_sharp(self.ui.sharp_tiles);
+        self.map.invalidate();
+        self.layout.redraw();
+    }
+
     /// A saved theme name wins; one that no longer loads follows the system.
     fn take_saved_look(&mut self) {
+        self.take_saved_look_with(true);
+    }
+
+    /// [`Self::take_saved_look`]; `say_held_scale` says an interface scale held to its range.
+    fn take_saved_look_with(&mut self, say_held_scale: bool) {
         let pref = |app: &Self, key: &str| -> Option<String> {
             app.services.load_pref.as_ref().and_then(|load| load(key)).filter(|v| !v.is_empty())
         };
@@ -3436,12 +3691,15 @@ impl RustGisApp {
                 } else {
                     dark == "true"
                 };
+            } else if !say_held_scale {
+                self.ui.dark_follows_system = true;
+                self.ui.dark = false;
             }
         }
         let saved = pref(self, "ui_scale");
         let scale = saved.as_deref().and_then(|v| v.parse::<f32>().ok());
         self.ui.interface_scale = scale.map_or(1.0, theme::clamp_scale);
-        if saved.is_some() && scale.is_none_or(|factor| factor != self.ui.interface_scale) {
+        if say_held_scale && saved.is_some() && scale.is_none_or(|factor| factor != self.ui.interface_scale) {
             i18n::set_current(self.chosen_lang());
             self.session.notify(
                 i18n::fmt("Interface scale held to {percent}%", &[("percent", &format!("{:.0}", self.ui.interface_scale * 100.0))]),
@@ -3490,6 +3748,11 @@ impl RustGisApp {
         Ok(())
     }
 
+    fn theme_basemap(&self) -> rustgis_engine::map::Basemap {
+        use rustgis_engine::map::Basemap;
+        if self.ui.dark { Basemap::Midnight } else { Basemap::Paper }
+    }
+
     /// Sets up the project the app opens with, from the Settings › Start-up preferences; a shell
     /// passes its own overrides (the web app's `?blank`, `?projection=` and `?extent=`). Call it
     /// once, after [`Self::with_services`] and before opening files. The start is not an edit to
@@ -3502,6 +3765,9 @@ impl RustGisApp {
         let opened = match (overrides.blank, self.ui.start_with.clone()) {
             (Some(true), _) | (None, StartWith::Blank) => {
                 self.run("project.new", Value::Null)?;
+                if self.ui.dark_follows_system && self.applied_theme.is_none() {
+                    self.startup_theme_project = Some((self.session.opened, self.session.basemap_choices()));
+                }
                 false
             }
             (Some(false), _) | (None, StartWith::Sample) => false,
@@ -3572,6 +3838,14 @@ impl RustGisApp {
                 false
             }
         }
+    }
+
+    /// As the app closes (the desktop app's `on_exit`): the data sources and other settings left
+    /// to save are tried once more, all within `wait` (a second and a half on the desktop) while
+    /// another copy of the app keeps the preferences busy. What still isn't saved is logged with
+    /// why and said in this session's messages; with the window closing, only the log keeps it.
+    pub fn save_prefs_at_exit(&mut self, wait: std::time::Duration) {
+        sourcespane::save_prefs_at_exit(self, wait);
     }
 
     /// Enables foreground recovery for a phone. The store must be in the app's private storage
@@ -3653,12 +3927,14 @@ impl RustGisApp {
 
     /// Settings › Start-up › Last Project: once the open project's file changes, whoever opened
     /// or saved it (the user, the assistant, an attached MCP client), it's the last project, by
-    /// its full path (a relative one would depend on where the next start runs from).
+    /// its full path (a relative one would depend on where the next start runs from), and first
+    /// in the Start page's Recent Projects.
     fn note_last_project(&mut self) {
         if self.session.path == self.seen_project {
             return;
         }
         self.seen_project = self.session.path.clone();
+        self.note_recent_project();
         let Some(p) = self.session.path.as_ref().filter(|_| self.opens_files()) else { return };
         let path = std::path::absolute(p).unwrap_or_else(|_| p.clone()).display().to_string();
         if !rustgis_engine::project::is_project_file(&path) || self.ui.last_project.as_deref() == Some(path.as_str()) {
@@ -3668,6 +3944,18 @@ impl RustGisApp {
             save("last_project", &path);
         }
         self.ui.last_project = Some(path);
+    }
+
+    /// Puts the open project first in the Start page's Recent Projects, by its full path. A project
+    /// opened or saved by a command run here counts at once, even at the path already open (a
+    /// project taken off the list returns); one a script or an agent opened or saved on the session
+    /// directly counts once its path is seen, by [`Self::note_last_project`].
+    fn note_recent_project(&mut self) {
+        let Some(p) = self.session.path.as_ref().filter(|_| self.opens_files()) else { return };
+        let path = std::path::absolute(p).unwrap_or_else(|_| p.clone()).display().to_string();
+        if backstage::remember_project(&mut self.ui.recent_projects, &path) {
+            self.save_recent_projects();
+        }
     }
 
     /// Runs a command the user asked for in the interface (a button, a menu, a shortcut, Command
@@ -3762,6 +4050,7 @@ impl RustGisApp {
         pluginpanel::cancel_pick(self);
         // Nor are a spectral profile's points read on a namesake raster of the new one.
         self.workflow.spectral.clear();
+        self.workflow.spectral.clear_zone();
         crate::analysispane::forget_similar(&mut self.workflow);
         (self.workflow.result, self.workflow.error) = (None, None);
         self.ws.task_edit = None;
@@ -3832,6 +4121,10 @@ impl RustGisApp {
         // Names and values made from interface text are data from here on.
         i18n::unmark_params(&mut params);
         #[cfg(target_arch = "wasm32")]
+        if id == "raster.spectral" && rustgis_engine::cmd::imagery::spectral_reads_in_place(&self.session, &params) {
+            return spectralui::start(self, params, None);
+        }
+        #[cfg(target_arch = "wasm32")]
         if let Some(answer) = self.browser_identify(id, &params) {
             return answer;
         }
@@ -3843,6 +4136,9 @@ impl RustGisApp {
         }
         #[cfg(not(target_arch = "wasm32"))]
         if self.reads_off_frame {
+            if id == "raster.spectral" && rustgis_engine::cmd::imagery::spectral_reads_in_place(&self.session, &params) {
+                return spectralui::start(self, params, None);
+            }
             if id == "service.layers" {
                 return readjob::run(self, "service.layers", params);
             }
@@ -4039,6 +4335,7 @@ impl RustGisApp {
         if id == "gpkg.discardEdits" {
             diskwatch::reading(self, id, &params);
         }
+        self.session.new_map_basemap = Some(self.theme_basemap());
         let mut r = match dispatch {
             AppDispatch::Prepared(prepared) => self.session.run_prepared(*prepared),
             AppDispatch::InPlace(id) => self.session.add_in_place_for(id, &params),
@@ -4048,7 +4345,12 @@ impl RustGisApp {
             AppDispatch::ResolvedTiles { template, crossed_origin } => {
                 rustgis_engine::cmd::service::add_resolved_tiles(&mut self.session, &params, &template, crossed_origin)
             }
-            AppDispatch::Direct if id.starts_with("ui.") => self.run_ui(id, &params),
+            AppDispatch::Direct if id.starts_with("ui.") => {
+                let result = self.run_ui(id, &params);
+                // A relay can create a map directly in the session before the next frame.
+                self.session.new_map_basemap = Some(self.theme_basemap());
+                result
+            }
             AppDispatch::Direct if id.starts_with(rustgis_engine::plugins::PREFIX) => self.session.run_leaving_downloads(id, &params),
             AppDispatch::Direct => self.session.run(id, &params),
         };
@@ -4166,12 +4468,16 @@ impl RustGisApp {
                 self.record_step(id, &params, active);
             }
         }
+        if r.is_ok() && matches!(id, "project.open" | "project.save" | "project.saveAs") {
+            self.note_recent_project();
+        }
         self.note_last_project();
         // Sources added, saved or made favourites are kept with the preferences.
         sourcespane::save(self);
         sourcespane::save_connections(self);
         self.save_raster_defaults();
         self.save_layout_favourite();
+        self.save_relief_presets();
         r
     }
 
@@ -4291,6 +4597,43 @@ impl RustGisApp {
             let mut again = params.clone();
             if let Some(o) = again.as_object_mut() {
                 o.remove("ran");
+            }
+            finished = again;
+            (id, &finished)
+        } else if id == "raster.reliefPreset" {
+            // A preset is named: a saved one lives in this app's preferences, and a built-in one
+            // may change between versions. The step holds the settings it applied (those given
+            // with it, as they are), so a replay elsewhere lights the layer the same.
+            let mut again = params.clone();
+            if params.get("settings").is_none_or(Value::is_null) {
+                let name = params.get("preset").and_then(Value::as_str).unwrap_or_default();
+                let settings = rustgis_engine::cmd::relief_presets::settings_of(&self.session, name);
+                if let (Some(o), Some(settings)) = (again.as_object_mut(), settings) {
+                    o.insert("settings".into(), Value::Object(settings));
+                }
+            }
+            // The pane names the layer by its id, which another map's layer can have: the step
+            // names it by its name, unless another layer of the map shares that name (case aside).
+            // Then a name would replay on the first of them, so the id is kept and that is said,
+            // once a recording for each name (on another map the id may be another layer's).
+            let map = self.session.map();
+            let named = params.get("layer").and_then(Value::as_u64).and_then(|id| u32::try_from(id).ok()).and_then(|id| map.layer(id));
+            let shared = named.filter(|l| map.layers.iter().filter(|o| o.name.eq_ignore_ascii_case(&l.name)).count() > 1);
+            match (named.map(|l| l.name.clone()), shared.is_some()) {
+                (Some(name), false) => {
+                    if let Some(o) = again.as_object_mut() {
+                        o.insert("layer".into(), json!(name));
+                    }
+                }
+                (Some(name), true) if !self.ws.recording_shared_said.contains(&name) => {
+                    let text = crate::i18n::fmt(
+                        "Two layers are named {name}: the step names this one by its number, which may be another layer's when it replays on another map. Rename one to tell them apart.",
+                        &[("name", &name)],
+                    );
+                    self.session.notify(text, false);
+                    self.ws.recording_shared_said.push(name);
+                }
+                _ => {}
             }
             finished = again;
             (id, &finished)
@@ -4492,6 +4835,30 @@ impl RustGisApp {
         }
     }
 
+    /// Keeps the relief presets saved by name with the preferences when `raster.saveReliefPreset`
+    /// changed them (#3150), with the entries this version passed over as they were. Not for an
+    /// embedded session, which leaves the host's preferences alone.
+    fn save_relief_presets(&mut self) {
+        if self.session.relief_presets == self.ui.relief_presets_saved {
+            return;
+        }
+        // The preference couldn't be read, so it is never written over: a preset saved or removed
+        // now lasts until the app closes, and that is said as it happens, not only at launch.
+        if self.ui.relief_presets_unreadable {
+            self.ui.relief_presets_saved = self.session.relief_presets.clone();
+            self.session.notify(
+                tl!("The saved relief presets couldn't be read when the app started, so this change isn't kept with the preferences: it lasts until the app closes.").to_string(),
+                false,
+            );
+            return;
+        }
+        // Entries passed over are written back as they were: `raster.saveReliefPreset` refuses a
+        // name one holds and a save past the limit, so none is replaced or dropped here.
+        self.ui.relief_presets_saved = self.session.relief_presets.clone();
+        let text = rustgis_engine::cmd::relief_presets::to_saved(&self.session);
+        self.save_pref(RELIEF_PRESETS_PREF, &text);
+    }
+
     /// Keeps the default raster style with the preferences when it changed.
     fn save_raster_defaults(&mut self) {
         if self.session.raster_defaults == self.ui.raster_defaults_saved {
@@ -4568,7 +4935,11 @@ impl RustGisApp {
             "ui.annotationClassColours" => annotation_classes::colours(self)?,
             "ui.pane.editing" => toggle_right(&mut self.ui, RightPane::Editing),
             "ui.pane.design" => toggle_right(&mut self.ui, RightPane::Design),
-            "ui.pane.script" => toggle_right(&mut self.ui, RightPane::Script),
+            "ui.pane.script" => {
+                toggle_right(&mut self.ui, RightPane::Script);
+                self.workflow.script_window.forward = self.ui.right == Some(RightPane::Script);
+            }
+            "ui.script.window" => scriptwindow::command(self, p)?,
             // The Directions pane; with "from"/"to" (and "via", "mode"), opened on that route.
             "ui.pane.directions" if p.get("from").is_some() || p.get("to").is_some() => navui::open_with(self, p),
             "ui.pane.directions" => toggle_right(&mut self.ui, RightPane::Directions),
@@ -4653,6 +5024,7 @@ impl RustGisApp {
                 }
                 None => toggle_right(&mut self.ui, RightPane::Sql),
             },
+            "ui.spectral.clearZone" => self.workflow.spectral.clear_zone(),
             // Opens the Workflows pane at a section (staying open when switching sections).
             "ui.pane.workflows" => {
                 let section = p.get("section").and_then(Value::as_str);
@@ -4697,14 +5069,8 @@ impl RustGisApp {
                     return Err(format!("unknown language '{code}'"));
                 }
                 self.ui.language = code.to_ascii_lowercase();
-                let failed_fonts = std::mem::take(&mut self.fonts_failed);
-                self.language_coverage = None;
-                self.other_scripts_handled.clear();
-                self.fonts_requested
-                    .retain(|n| n.strip_prefix("download-").is_none_or(|script| !failed_fonts.contains(&format!("script-{script}"))));
-                self.retry_data_fonts(&failed_fonts);
+                self.language_changed();
                 self.save_pref("language", &self.ui.language);
-                self.map.invalidate();
             }
             "ui.worldview" => {
                 // `detail` alone (a missing or null worldview) keeps the worldview; no parameters at
@@ -4770,12 +5136,7 @@ impl RustGisApp {
                     None | Some(Value::Null) => !self.ui.download_grids,
                     Some(v) => v.as_bool().ok_or("on must be true or false")?,
                 };
-                rustgis_engine::grids::set_enabled(self.ui.download_grids);
-                // Turned on: the grids the systems in use already lack are got now, not only those
-                // a note says later.
-                if self.ui.download_grids {
-                    self.session.want_grids_in_use();
-                }
+                self.datum_grids_changed();
                 if let Some(save) = &self.services.save_pref {
                     save("download_datum_grids", if self.ui.download_grids { "on" } else { "off" });
                 }
@@ -4788,13 +5149,10 @@ impl RustGisApp {
                     None | Some(Value::Null) => !self.ui.sharp_tiles,
                     Some(v) => v.as_bool().ok_or("on must be true or false")?,
                 };
-                rustgis_engine::render::rustgis_tiles::template::set_sharp(self.ui.sharp_tiles);
                 if let Some(save) = &self.services.save_pref {
                     save("sharp_tiles", if self.ui.sharp_tiles { "on" } else { "off" });
                 }
-                // The map and an open layout page are drawn again with tiles at the new detail.
-                self.map.invalidate();
-                self.layout.redraw();
+                self.sharp_tiles_changed();
                 return Ok(json!({"on": self.ui.sharp_tiles}));
             }
             "ui.recover" => return autosave::recover(self, p),
@@ -5880,6 +6238,7 @@ impl RustGisApp {
                         self.assistant.ask(text)?;
                         #[cfg(not(target_arch = "wasm32"))]
                         {
+                            agentthreads::use_builtin_from_command(self);
                             self.connect.view = false;
                         }
                         self.ui.open_right(RightPane::Assistant);
@@ -5890,6 +6249,7 @@ impl RustGisApp {
                         return Err(tl!("Connecting your own agent needs the desktop app: a web page can't be reached by it.").to_string());
                         #[cfg(not(target_arch = "wasm32"))]
                         {
+                            agentthreads::use_builtin_from_command(self);
                             connectui::open_view(self);
                             self.ui.open_right(RightPane::Assistant);
                         }
@@ -6620,7 +6980,7 @@ impl RustGisApp {
             // command reads it.
             let window = cfg!(not(target_arch = "wasm32")) && p.get("bbox").is_some_and(|v| !v.is_null() && v.as_bool() != Some(false));
             if !window && url.to_ascii_lowercase().split(['?', '#']).next().is_some_and(|u| u.ends_with(".pmtiles")) {
-                let before = self.session.sources.generation;
+                let before = self.session.sources.changes();
                 let result = if let Some(id) = claim {
                     self.run_with_prepared("layer.addUrl", p.clone(), AppDispatch::InPlace(id))
                 } else {
@@ -6872,7 +7232,7 @@ impl RustGisApp {
                     if !rustgis_engine::data::source::is_remote_name(&url) {
                         p["cog"] = json!(true);
                     }
-                    let before = self.session.sources.generation;
+                    let before = self.session.sources.changes();
                     let pending = p.clone();
                     let added = if let Some(id) = claim {
                         self.run_with_prepared("layer.addUrl", p, AppDispatch::InPlace(id))
@@ -7412,7 +7772,7 @@ impl RustGisApp {
         if zoom && self.ui.link_zoomed {
             p["zoom"] = json!(false);
         }
-        let before = self.session.sources.generation;
+        let before = self.session.sources.changes();
         let pending = p.clone();
         match self.run_with_prepared("layer.addDownload", p, AppDispatch::Download(id)) {
             Ok(r) => {
@@ -7580,7 +7940,7 @@ impl RustGisApp {
                     let mut p = resolve.params;
                     p["tiles"] = json!(template);
                     let title = p["name"].as_str().unwrap_or("").to_string();
-                    let before = self.session.sources.generation;
+                    let before = self.session.sources.changes();
                     let r = self.run_with_prepared(
                         "service.add",
                         p,
@@ -7704,6 +8064,7 @@ impl RustGisApp {
     /// Per-frame work that doesn't draw (theme, fonts, files that arrived).
     pub fn logic(&mut self, ctx: &egui::Context) {
         mapview::follow_pixels(self, ctx);
+        spectralui::follow(self, ctx);
         if ctx.plugin_opt::<i18n::LogicalOutput>().is_none() {
             ctx.add_plugin(i18n::LogicalOutput);
         }
@@ -7733,6 +8094,25 @@ impl RustGisApp {
         // An extension turned off while the last frame was drawn stops its work first: the AI
         // Assistant's agent threads lose their relay access before the relay runs anything.
         extensionsui::persist(self);
+        // Apply the frame's theme before relay and bridge commands can create maps.
+        self.refresh_themes(ctx);
+        let system_theme = ctx.system_theme();
+        if self.ui.dark_follows_system
+            && let Some(system) = system_theme
+        {
+            self.ui.dark = system == egui::Theme::Dark;
+        }
+        let basemap = self.theme_basemap();
+        self.session.new_map_basemap = Some(basemap);
+        if (!self.ui.dark_follows_system || system_theme.is_some())
+            && self.startup_theme_project.take() == Some((self.session.opened, self.session.basemap_choices()))
+            && let Some(map) = self.session.project.maps.first_mut()
+            && matches!(map.basemap, rustgis_engine::map::Basemap::Paper | rustgis_engine::map::Basemap::Midnight)
+            && map.basemap != basemap
+        {
+            map.basemap = basemap;
+            self.session.revision = self.session.revision.wrapping_add(1);
+        }
         // The MCP relay: what attached agents sent runs here, on this session, before the frame
         // draws (Session lives on this thread; the listener only queues messages).
         #[cfg(not(target_arch = "wasm32"))]
@@ -7745,6 +8125,7 @@ impl RustGisApp {
             // frame; after the first call it returns at once.
             earthaccessui::restore(self, ctx);
             let opened = self.session.opened;
+            agentthreads::stop_unavailable_pane(self);
             if let Some(relay) = self.relay.clone() {
                 // A relay started before the first frame has no wake yet; now there is a context
                 // to ask for repaints with.
@@ -7877,9 +8258,17 @@ impl RustGisApp {
         // Sources the AI Assistant or a background add brought in (not through `run`) are kept
         // too: a generation compared each frame. So is a default raster style it set.
         sourcespane::save(self);
+        if let Some(retry) = sourcespane::retry_in(self) {
+            ctx.request_repaint_after(retry);
+        }
         sourcespane::save_connections(self);
         self.save_raster_defaults();
         self.save_layout_favourite();
+        self.save_relief_presets();
+        // After the frame's other saves, so one that found another copy saving is tried again.
+        if let Some(retry) = sourcespane::retry_prefs(self) {
+            ctx.request_repaint_after(retry);
+        }
         cswui::poll(self);
         stacui::poll(self, ctx);
         s3ui::poll(self, ctx);
@@ -8061,8 +8450,18 @@ impl RustGisApp {
         // A project first, so the data that arrived with it goes into that project, not the one
         // it replaces, as for desktop drops.
         arrived.sort_by_key(|(name, _)| !replaces_project(name));
+        // A picker waiting for its file (Import QGIS Style, a colour ramp, …) takes the batch's
+        // files as they come, a `.qml` included: nothing is paired then.
+        let styles = if self.ui.pending_open.is_some() { Default::default() } else { pair_picked_styles(&mut arrived) };
+        // The base names whose style went with their file, or was held with it.
+        let mut styled = std::collections::HashSet::new();
         let mut held = 0usize;
         for (name, bytes) in arrived {
+            let base = std::path::Path::new(&name)
+                .file_stem()
+                .map(|s| s.to_string_lossy().to_lowercase())
+                .filter(|_| !name.starts_with('\u{1}') && adds_layers(&name));
+            let style = base.as_ref().and_then(|base| styles.get(base));
             // A picker closed without a choice opens nothing, and still ends its request.
             let cancelled = name.starts_with('\u{1}') && name.ends_with(':');
             if saveprompt::waiting(self) && !cancelled {
@@ -8082,9 +8481,35 @@ impl RustGisApp {
                     self.ui.pending_open = None;
                 }
                 held += 1;
+                // The style picked with it waits with it, counted as a file of its own.
+                if let (Some(base), Some(_)) = (&base, style)
+                    && styled.insert(base.clone())
+                {
+                    held += 1;
+                }
                 continue;
             }
-            let _ = self.open_picked(&name, &bytes);
+            self.ui.style_with_next = style.cloned();
+            let opened = self.open_picked(&name, &bytes);
+            // Taken by the file's Add Data, which added it; left when the file opened a dialog
+            // first (a drawing, Add Delimited Text) or failed to open.
+            if self.ui.style_with_next.take().is_none()
+                && opened.is_ok()
+                && let Some(base) = &base
+                && style.is_some()
+            {
+                styled.insert(base.clone());
+            }
+        }
+        // A style that went with none of its files is said, not dropped.
+        let mut unapplied: Vec<&String> = styles.iter().filter(|(base, _)| !styled.contains(*base)).map(|(_, (file, _))| file).collect();
+        unapplied.sort();
+        for file in unapplied {
+            let text = crate::i18n::fmt(
+                "The QGIS style {file} picked with its file wasn't applied: once its file's layer is added, apply it with Import QGIS Style",
+                &[("file", file)],
+            );
+            self.session.notify(text, false);
         }
         if held == 1 {
             self.session.notify(tl!("Another file wasn't opened: open it again once you've answered about the unsaved changes."), false);
@@ -8169,12 +8594,6 @@ impl RustGisApp {
             }
         }
         self.flush_cjk_scan_notice();
-        self.refresh_themes(ctx);
-        if self.ui.dark_follows_system
-            && let Some(system) = ctx.system_theme()
-        {
-            self.ui.dark = system == egui::Theme::Dark;
-        }
         widgets::let_go_on_panel_press(ctx);
         widgets::note_escape(ctx);
         if self.applied_theme.as_ref() != Some(&(self.ui.theme_name.clone(), self.ui.dark)) {
@@ -8265,13 +8684,19 @@ impl RustGisApp {
                 mapview::show(self, ui);
             });
         }
+        if self.definition_query_count.as_ref().is_some_and(|(pass, _)| *pass != ctx.cumulative_pass_nr()) {
+            self.definition_query_count = None;
+        }
         // Text typed into a layout element's field, or a text graphic's, the Format pane no
         // longer shows.
         layoutview::save_drafts(self);
         graphicformat::save_draft(self);
         dialogs::show(self, &ctx);
         layerchooser::show(self, &ctx);
-        analysispane::script_details(self, &ctx);
+        if !scriptwindow::owns_details(self, &ctx) {
+            analysispane::script_details(self, &ctx);
+        }
+        scriptwindow::show(self, &ctx);
         mapview::confirm_delete(self, &ctx);
         autosave::offer(self, &ctx);
         saveprompt::show(self, &ctx);
@@ -8338,6 +8763,9 @@ impl RustGisApp {
         {
             ctx.request_repaint();
         }
+        // What a save during `ui` left to save (the data sources, other settings) is tried again
+        // on a later frame, which an idle window wouldn't otherwise draw.
+        sourcespane::wake_after_ui(self, &ctx);
         // egui times clicks by the frame they arrive in: at a slow frame rate the two clicks of a
         // double-click land too far apart for its default delay (#1321). It reads the delay when
         // the next frame begins, before that frame's `logic`, so it's set here, from this frame's
@@ -9531,6 +9959,122 @@ mod record_tests {
         }
     }
 
+    /// Saved relief presets this version passes over (past the limit of 50, not an object) are
+    /// written back as they were after a preset is removed, and read again after a restart (#3150).
+    #[test]
+    fn relief_presets_passed_over_survive_a_removal_and_a_restart() {
+        use std::sync::{Arc, Mutex};
+        let mut saved: serde_json::Map<String, serde_json::Value> =
+            (0..50).map(|i| (format!("p{i:02}"), json!({"altitude": 30 + i}))).collect();
+        saved.insert("zOver".into(), json!({"altitude": 20, "glow": 1}));
+        saved.insert("Bad".into(), json!(3));
+        let prefs = Arc::new(Mutex::new(std::collections::BTreeMap::from([(
+            crate::RELIEF_PRESETS_PREF.to_string(),
+            serde_json::Value::Object(saved).to_string(),
+        )])));
+        let start = |prefs: &Arc<Mutex<std::collections::BTreeMap<String, String>>>| {
+            let (read, write) = (prefs.clone(), prefs.clone());
+            let services = crate::Services {
+                load_pref: Some(Box::new(move |key| read.lock().ok().and_then(|p| p.get(key).cloned()))),
+                save_pref: Some(Box::new(move |key, value| {
+                    if let Ok(mut p) = write.lock() {
+                        p.insert(key.into(), value.into());
+                    }
+                })),
+                ..crate::Services::default()
+            };
+            RustGisApp::with_sample().with_services(services)
+        };
+        let mut app = start(&prefs);
+        assert_eq!(app.session.relief_presets.len(), 50);
+        assert_eq!(app.session.relief_presets_unread.keys().cloned().collect::<Vec<_>>(), ["Bad", "zOver"]);
+        app.run("raster.saveReliefPreset", json!({"remove": "p00"})).unwrap();
+        app.save_relief_presets();
+        let again = start(&prefs);
+        let held: Vec<String> = again.session.relief_presets.keys().chain(again.session.relief_presets_unread.keys()).cloned().collect();
+        assert_eq!(held.len(), 51, "50 kept (the one past the limit read in the room freed) and the unusable one: none dropped");
+        assert!(again.session.relief_presets.contains_key("zOver"), "room now: the one past the limit is read");
+        assert_eq!(again.session.relief_presets_unread.get("Bad"), Some(&json!(3)), "kept as it was");
+        // Preferences that can't be read are never written over, and a change is said as it is made.
+        if let Ok(mut p) = prefs.lock() {
+            p.insert(crate::RELIEF_PRESETS_PREF.to_string(), "[1]".to_string());
+        }
+        let mut broken = start(&prefs);
+        broken.session.relief_presets.insert("New".into(), json!({}));
+        let mark = broken.session.notices.len();
+        broken.save_relief_presets();
+        assert!(broken.session.notices[mark..].iter().any(|n| n.text.contains("lasts until the app closes")));
+        assert_eq!(prefs.lock().ok().and_then(|p| p.get(crate::RELIEF_PRESETS_PREF).cloned()), Some("[1]".to_string()), "left as it was");
+    }
+
+    /// A relief preset is recorded with the settings it applied (#3150), so a replay doesn't
+    /// depend on the presets saved where it runs; a step that holds them already is kept.
+    #[test]
+    fn a_relief_preset_is_recorded_with_its_settings() {
+        let mut app = RustGisApp::with_sample();
+        app.session.relief_presets.insert("Mine".into(), json!({"altitude": 30}));
+        app.ws.recording = Some(Vec::new());
+        app.record_step("raster.reliefPreset", &json!({"preset": "mine"}), None);
+        app.record_step("raster.reliefPreset", &json!({"preset": "x", "settings": {"zFactor": 2}}), None);
+        let steps = app.ws.recording.as_deref().unwrap_or_default();
+        assert_eq!(
+            steps.iter().map(|s| s.params.clone()).collect::<Vec<_>>(),
+            [json!({"preset": "mine", "settings": {"altitude": 30}}), json!({"preset": "x", "settings": {"zFactor": 2}})]
+        );
+        // Settings given with the step are kept as they are, and its layer is named all the same.
+        let (first_id, first_name) = app.session.map().layers.first().map(|l| (l.id, l.name.clone())).unwrap_or_default();
+        app.ws.recording = Some(Vec::new());
+        app.record_step("raster.reliefPreset", &json!({"layer": first_id, "preset": "x", "settings": {"zFactor": 3}}), None);
+        let steps = app.ws.recording.as_deref().unwrap_or_default();
+        assert_eq!(steps.first().map(|s| s.params.clone()), Some(json!({"layer": first_name, "preset": "x", "settings": {"zFactor": 3}})));
+        // A layer named by its id, which another map's layer can have, is recorded by its name.
+        let (id, name) = app.session.map().layers.first().map(|l| (l.id, l.name.clone())).unwrap_or_default();
+        app.ws.recording = Some(Vec::new());
+        app.record_step("raster.reliefPreset", &json!({"layer": id, "preset": "alpine"}), None);
+        let steps = app.ws.recording.as_deref().unwrap_or_default();
+        assert_eq!(steps.first().map(|s| s.params["layer"].clone()), Some(json!(name)));
+        // The second of two layers sharing a name (case aside) keeps its id: a name would replay
+        // on the first.
+        let second = app.session.map().layers.get(1).map(|l| l.id).unwrap_or_default();
+        if let Some(l) = app.session.map_mut().layers.get_mut(1) {
+            l.name = name.to_uppercase();
+        }
+        app.ws.recording = Some(Vec::new());
+        app.record_step("raster.reliefPreset", &json!({"layer": second, "preset": "alpine"}), None);
+        let steps = app.ws.recording.as_deref().unwrap_or_default();
+        assert_eq!(steps.first().map(|s| s.params["layer"].clone()), Some(json!(second)));
+        assert!(app.session.notices.iter().any(|n| n.text.contains("by its number")), "the id kept is said");
+        // Replayed on another map, the id names whatever layer holds it there: none on a new map,
+        // so the step is refused rather than applied elsewhere or passed over silently.
+        let recorded = steps.first().map(|s| s.params.clone()).unwrap_or_default();
+        app.session.run("map.new", &json!({"name": "Other"})).unwrap();
+        assert!(app.session.map().layer(second).is_none());
+        let e = app.session.run("raster.reliefPreset", &recorded).unwrap_err();
+        assert_eq!(e, "Relief Preset: select a raster layer in the Layers pane first", "refused, not applied elsewhere");
+        // Where another raster holds that id on the other map, the step applies to it: what the
+        // notice at recording warns of.
+        use rustgis_engine::data::raster::{ColorHint, Crs, GeoTransform, Raster};
+        let gt = GeoTransform { origin_x: 0.0, origin_y: 1.0, pixel_width: 0.5, pixel_height: -0.5 };
+        let r = Raster::new("other", 2, 2, vec![vec![0.0, 1.0, 2.0, 3.0]], gt, Crs::LonLat, None, ColorHint::Gray, "Float32").unwrap();
+        let first = app.session.map_mut().add_raster("other", rustgis_engine::map::RasterLayer::from_path(r.clone(), "other.tif"));
+        app.session.active_layer = Some(first);
+        if first != second {
+            // A raster there, but none with that id: refused by the id.
+            let e = app.session.run("raster.reliefPreset", &recorded).unwrap_err();
+            assert_eq!(e, format!("no layer with id {second}"));
+        }
+        let mut held = first;
+        while held != second {
+            held = app.session.map_mut().add_raster("other", rustgis_engine::map::RasterLayer::from_path(r.clone(), "other.tif"));
+            assert!(held <= second, "ids run past {second}");
+        }
+        app.session.run("raster.reliefPreset", &recorded).unwrap();
+        assert!(matches!(
+            app.session.map().layer(second).and_then(|l| l.raster.as_ref()).map(|r| &r.style.renderer),
+            Some(rustgis_engine::map::RasterRenderer::ShadedRelief { altitude: 30.0, .. })
+        ));
+    }
+
     /// A background run's `gp.finish` is recorded as the `gp.run` it finished.
     #[test]
     fn a_tool_finished_in_the_background_is_recorded_as_its_run() {
@@ -10532,6 +11076,9 @@ mod record_tests {
         use std::sync::atomic::{AtomicBool, Ordering};
         let mut app = RustGisApp::with_sample();
         app.ui.backstage = true;
+        // The search for the system's CJK fonts runs on a thread of its own and asks for a frame
+        // every 50 ms until it ends, which can be after the frames below: held as over (#3755).
+        app.test_cjk_roots_state = Some((false, false));
         let ctx = egui::Context::default();
         let asked = std::sync::Arc::new(AtomicBool::new(false));
         let soon = asked.clone();
@@ -11999,6 +12546,101 @@ mod peer_output_tests {
         }
     }
 
+    /// A QGIS style picked or dropped together with a file of its base name (web, #882 piece 15) is
+    /// applied to that file's layer, not opened as a file of its own; one picked alone, one of
+    /// another name and files a picker marked for something else are left as they were.
+    #[test]
+    fn a_style_picked_with_its_file_is_applied_to_it() {
+        let points = r#"{"type":"FeatureCollection","features":[{"type":"Feature","geometry":{"type":"Point","coordinates":[1,2]},"properties":{}}]}"#;
+        let qml = r#"<qgis version="3.40.0"><layerOpacity>0.4</layerOpacity></qgis>"#;
+        let file = |name: &str, text: &str| (name.to_string(), text.as_bytes().to_vec());
+        let mut arrived = vec![
+            file("Roads.QML", qml),
+            file("roads.geojson", points),
+            file("lone.qml", qml),
+            file("other.geojson", points),
+            file(&format!("{SCRIPT_PICK}rivers.qml"), qml),
+            file("rivers.geojson", points),
+            file("lakes.qml", qml),
+            file("lakes.prj", "GEOGCS[]"),
+            file("town.qml", qml),
+            file("town.qgz", "PK"),
+            file("parcels.qml", qml),
+            file("parcels.json", points),
+            file("work.qml", qml),
+            file("work.rgislyr", "{}"),
+        ];
+        let styles = pair_picked_styles(&mut arrived);
+        let mut paired: Vec<_> = styles.keys().collect();
+        paired.sort();
+        assert_eq!(paired, ["parcels", "roads"], "a plain .json is data; a RustGIS layer file isn't");
+        assert_eq!(styles["roads"], ("Roads.QML".to_string(), qml.to_string()));
+        let left: Vec<&str> = arrived.iter().map(|(name, _)| name.as_str()).collect();
+        assert_eq!(
+            left,
+            [
+                "roads.geojson",
+                "lone.qml",
+                "other.geojson",
+                &format!("{SCRIPT_PICK}rivers.qml"),
+                "rivers.geojson",
+                "lakes.qml",
+                "lakes.prj",
+                "town.qml",
+                "town.qgz",
+                "parcels.json",
+                "work.qml",
+                "work.rgislyr"
+            ],
+            "a companion (.prj), a project (.qgz) and a RustGIS item take no style"
+        );
+
+        let mut app = RustGisApp::with_sample();
+        let inbox = Inbox::default();
+        app.services.inbox = Some(inbox.clone());
+        let mut h = egui_kittest::Harness::builder().with_size(egui::vec2(1400.0, 860.0)).with_max_steps(64).build_ui_state(
+            |ui, app: &mut RustGisApp| {
+                let ctx = ui.ctx().clone();
+                app.logic(&ctx);
+                app.ui(ui);
+            },
+            app,
+        );
+        let layers = h.state().session.map().layers.len();
+        inbox.lock().unwrap().extend([file("sites.qml", qml), file("sites.geojson", points)]);
+        h.step();
+        let map = h.state().session.map();
+        assert_eq!(map.layers.len(), layers + 1, "the style isn't opened as a file of its own");
+        assert_eq!(map.layers.iter().find(|l| l.name == "sites").map(|l| l.transparency), Some(60.0));
+        assert!(h.state().ui.style_with_next.is_none());
+
+        // A drawing opens Import DXF first: its style isn't applied, and that is said.
+        let mark = h.state().session.notice_mark();
+        inbox.lock().unwrap().extend([file("plan.qml", qml), file("plan.dxf", "0\nEOF\n")]);
+        h.step();
+        let said: Vec<_> = h.state().session.notices_since(mark).iter().map(|n| n.text.clone()).collect();
+        assert!(said.iter().any(|t| t.contains("plan.qml picked with its file wasn't applied")), "{said:?}");
+        assert!(h.state().ui.style_with_next.is_none());
+
+        // A file that doesn't open: its style isn't applied either, and that is said.
+        let mark = h.state().session.notice_mark();
+        inbox.lock().unwrap().extend([file("broken.qml", qml), file("broken.geojson", "{not json")]);
+        h.step();
+        let said: Vec<_> = h.state().session.notices_since(mark).iter().map(|n| n.text.clone()).collect();
+        assert!(said.iter().any(|t| t.contains("broken.qml picked with its file wasn't applied")), "{said:?}");
+
+        // Import QGIS Style waiting for its file takes the dropped `.qml`, paired with nothing.
+        h.state_mut().ui.pending_open = Some("style.importQgis");
+        inbox.lock().unwrap().extend([file("parks.qml", qml), file("parks.geojson", points)]);
+        h.step();
+        assert!(h.state().ui.pending_open.is_none(), "the waiting request took a file");
+        assert!(h.state().session.map().layers.iter().any(|l| l.name == "parks"), "the data file is still added");
+
+        // A style opened alone as data says how a style is applied.
+        let error = h.state_mut().open_bytes("lone.qml", qml.as_bytes()).unwrap_err();
+        assert!(error.contains("pick it together with its data file"), "{error}");
+    }
+
     /// While the save prompt asks about replacing the project, a second project file opened is
     /// refused with a notice, and files arriving in the inbox aren't opened into the project
     /// about to be replaced: they're counted in a notice.
@@ -12431,6 +13073,82 @@ mod look_tests {
     }
 
     #[test]
+    fn theme_basemap_for_new_projects_and_maps() {
+        use rustgis_engine::map::Basemap;
+        let mut app = app_with(&[]);
+        for (dark, expected) in [(true, Basemap::Midnight), (false, Basemap::Paper)] {
+            app.run("ui.theme", serde_json::json!({"dark": dark})).unwrap();
+            app.session.run("map.new", &serde_json::Value::Null).unwrap();
+            assert_eq!(app.session.map().basemap, expected, "direct session commands see the theme immediately");
+            app.run("project.new", serde_json::Value::Null).unwrap();
+            assert_eq!(app.session.map().basemap, expected);
+            app.run("map.basemap", serde_json::json!({"name": "blank", "color": "#ffffff"})).unwrap();
+            app.run("map.new", serde_json::Value::Null).unwrap();
+            assert_eq!(app.session.map().basemap, expected);
+            assert!(app.session.map().paper.is_none());
+            assert_eq!(app.session.project.maps[0].basemap, Basemap::Blank);
+            let saved = serde_json::to_string(&app.session.project).unwrap();
+            app.run("ui.theme", serde_json::json!({"dark": !dark})).unwrap();
+            app.run("project.openText", serde_json::json!({"text": saved})).unwrap();
+            assert_eq!(app.session.map().basemap, expected);
+        }
+    }
+
+    #[test]
+    fn theme_basemap_at_start_uses_the_first_system_theme() {
+        use rustgis_engine::map::Basemap;
+        let ctx = egui::Context::default();
+        let mut app = app_with(&[]);
+        app.start(&super::Start { blank: Some(true), ..Default::default() }).unwrap();
+        for (system_theme, expected) in
+            [(None, Basemap::Paper), (Some(egui::Theme::Dark), Basemap::Midnight), (Some(egui::Theme::Light), Basemap::Midnight)]
+        {
+            let input = egui::RawInput { system_theme, ..Default::default() };
+            let basemap_changed = app.session.map().basemap != expected;
+            let revision = app.session.revision;
+            let mut output = ctx.run_ui(input, |ui| app.logic(ui.ctx()));
+            output.textures_delta.clear();
+            assert_eq!(app.session.map().basemap, expected);
+            assert_eq!(app.session.revision, revision.wrapping_add(u64::from(basemap_changed)));
+        }
+    }
+
+    #[test]
+    fn first_system_theme_preserves_an_explicit_basemap() {
+        let ctx = egui::Context::default();
+        let mut app = app_with(&[]);
+        app.start(&super::Start { blank: Some(true), ..Default::default() }).unwrap();
+        app.session.run("map.basemap", &serde_json::json!({"name": "paper"})).unwrap();
+        let input = egui::RawInput { system_theme: Some(egui::Theme::Dark), ..Default::default() };
+        ctx.run_ui(input, |ui| app.logic(ui.ctx())).textures_delta.clear();
+        assert_eq!(app.session.map().basemap, rustgis_engine::map::Basemap::Paper);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn theme_basemap_for_a_bridge_map_uses_this_frames_system_theme() {
+        use rustgis_engine::map::Basemap;
+        let mut app = app_with(&[]);
+        app.start(&super::Start { blank: Some(true), ..Default::default() }).unwrap();
+        let folder = tempfile::tempdir().unwrap();
+        let bridge = rustgis_assistant::filebridge::FileBridge::start_in(folder.path().into()).unwrap();
+        bridge.set_access(rustgis_assistant::AssistantAccess::Full);
+        let (wake, changed) = std::sync::mpsc::channel();
+        bridge.set_wake(Box::new(move || {
+            let _ = wake.send(());
+        }));
+        std::fs::write(bridge.command_path(), "map.new {}").unwrap();
+        changed.recv_timeout(std::time::Duration::from_secs(5)).expect("the bridge queued map.new");
+        app.file_bridge = Some(bridge);
+        let ctx = egui::Context::default();
+        let input = egui::RawInput { system_theme: Some(egui::Theme::Dark), ..Default::default() };
+        let mut output = ctx.run_ui(input, |ui| app.logic(ui.ctx()));
+        output.textures_delta.clear();
+        assert_eq!(app.session.project.maps.len(), 2);
+        assert_eq!(app.session.map().basemap, Basemap::Midnight);
+    }
+
+    #[test]
     fn the_saved_theme_is_taken_at_start() {
         let mut app = app_with(&[("theme", "Mine"), ("ui_scale", "9")]);
         app.take_saved_look();
@@ -12797,7 +13515,11 @@ mod look_tests {
             let clean = cache::split_download_limit(&url).0.split("#rustgis-range=").next().unwrap_or(&url).to_string();
             log.lock().unwrap().push((clean.clone(), ceiling));
             let origin = address::Origin::named(&clean);
-            done(Ok(cache::Fetched { bytes: br#"{"type":"FeatureCollection","features":[]}"#.to_vec(), origin }));
+            done(Ok(cache::Fetched {
+                validators: Default::default(),
+                bytes: br#"{"type":"FeatureCollection","features":[]}"#.to_vec(),
+                origin,
+            }));
         });
         cache::set_header(|_url, _ceiling, done| done(Ok(cache::Head::default())));
 

@@ -34,6 +34,7 @@ pub mod shadow;
 pub mod shapes;
 pub mod slots;
 pub mod source;
+pub mod texture_light;
 pub use slots::{LayerRole, Slot, SlotPos, TileRole};
 pub mod symbol_by;
 pub mod symbology;
@@ -46,7 +47,7 @@ pub use camera::Camera;
 pub use color::{Ramp, RampGroup, Rgba};
 pub use diagram::{DiagramCategory, DiagramKind, DiagramLabel, DiagramSettings, DiagramSize};
 pub use globe::{Globe, Projection};
-pub use raster::{RasterClassRow, RasterDefaults, RasterLayer, RasterRenderer, RasterStyle, Resampling, Stretch};
+pub use raster::{RasterClassRow, RasterDefaults, RasterLayer, RasterRenderer, RasterStyle, Resampling, RowsOf, Stretch};
 pub use shapes::Shapes;
 pub use symbology::{
     ClassMethod, Classer, FontName, Glyph, LabelBackground, LabelClass, LabelGuide, LabelKey, LabelMatcher, LabelPlacement, Labeling,
@@ -692,11 +693,18 @@ impl Layer {
         Ok(())
     }
 
-    /// The dataset, streamed, raster and time-following Zarr addresses used to read this layer
-    /// again, in that order. Local paths are included; database origins stay password-free.
+    /// The dataset, streamed, raster, time-following Zarr and GRIB rows addresses used to read
+    /// this layer again, in that order. Local paths are included; database origins stay
+    /// password-free.
     pub fn addresses_mut(&mut self) -> impl Iterator<Item = &mut String> {
         self.dataset.source.iter_mut().chain(self.source.iter_mut().filter_map(|source| source.path.as_mut())).chain(
-            self.raster.iter_mut().flat_map(|raster| raster.path.iter_mut().chain(raster.time_zarr.iter_mut().map(|zarr| &mut zarr.store))),
+            self.raster.iter_mut().flat_map(|raster| {
+                raster
+                    .path
+                    .iter_mut()
+                    .chain(raster.time_zarr.iter_mut().map(|zarr| &mut zarr.store))
+                    .chain(raster.rows.iter_mut().map(|rows| &mut rows.url))
+            }),
         )
     }
 
@@ -977,7 +985,7 @@ impl Layer {
     /// those parked for its next read (a project just opened, its view not yet read).
     pub fn selected_ids(&self) -> std::collections::HashSet<u64> {
         let mut ids: std::collections::HashSet<u64> =
-            self.selection.iter().filter_map(|r| self.dataset.features.get(*r)).map(|f| f.id).collect();
+            self.selection.iter().filter_map(|r| self.dataset.features.row(*r)).map(|f| f.id()).collect();
         ids.extend(self.source.iter().flat_map(|src| src.saved_selection.iter().copied()));
         ids
     }
@@ -986,20 +994,14 @@ impl Layer {
     fn install(&mut self, features: Vec<rustgis_data::Feature>) {
         let areas = self.source.as_ref().and_then(|source| source.ready_cache.as_ref()).map(|cache| cache.areas).unwrap_or_default();
         let mut ids: std::collections::HashSet<u64> =
-            self.selection.iter().filter_map(|r| self.dataset.features.get(*r)).map(|f| f.id).collect();
+            self.selection.iter().filter_map(|r| self.dataset.features.row(*r)).map(|f| f.id()).collect();
         if let Some(src) = &mut self.source {
             ids.extend(std::mem::take(&mut src.saved_selection));
         }
         let fields = self.dataset.fields.len();
         self.clear_cache();
         self.dataset.features = features.into();
-        let mut padded = false;
-        for f in &mut self.dataset.features {
-            if f.attrs.len() != fields {
-                f.attrs.resize(fields, rustgis_data::Value::Null);
-                padded = true;
-            }
-        }
+        let padded = self.dataset.features.fit_values(fields) > 0;
         self.dataset.windowed = true;
         // Held as the source gives them, in its own system.
         if let Some(src) = &self.source {
@@ -1011,7 +1013,7 @@ impl Layer {
         self.selection = if ids.is_empty() {
             Vec::new()
         } else {
-            self.dataset.features.iter().enumerate().filter(|(_, f)| ids.contains(&f.id)).map(|(i, _)| i).collect()
+            self.dataset.features.rows().enumerate().filter(|(_, f)| ids.contains(&f.id())).map(|(i, _)| i).collect()
         };
         self.touch_geometry();
         if let Some(cache) = self.source.as_mut().and_then(|s| s.ready_cache.take()) {
@@ -1442,8 +1444,8 @@ impl Layer {
         self.aggregation.is_some() && self.geometry_type() == GeometryType::Point
     }
 
-    /// Whether the layer's points, lines or polygon outlines can be obstacles for labels (#3526,
-    /// #3613, #3675): it has some and draws them (not a graphics layer, nor a point layer drawn as
+    /// Whether the layer's points, lines or polygons can be obstacles for labels (#3526, #3613,
+    /// #3675): it has some and draws them (not a graphics layer, nor a point layer drawn as
     /// clusters or a heat map, [`Self::bins_points`]), so an obstacle weight above 0 means something.
     /// The one rule for `labels.placement`'s `obstacleWeight` and the Labeling pane's row.
     pub fn takes_obstacle_weight(&self) -> bool {
@@ -2062,18 +2064,32 @@ impl Layer {
     /// A legend's colour classes with the sizes of [`Layer::size_by`] after them, where it applies:
     /// the smallest, middle and largest value, drawn as the first class is. No size rows for a field
     /// the layer doesn't have, which the map can't size by either, under a Size expression, or while
-    /// its points are aggregated into bins, which are drawn instead of them. Proportional Symbols'
-    /// own rows carry the layer's marks at each size.
+    /// its points are aggregated (bins or a heat map), drawn instead of them. Proportional Symbols'
+    /// own rows carry the layer's marks at each size. A line layer's rows show its widths (none
+    /// under a Width expression): after its classes, or in place of its single symbol's row.
     pub fn with_size_legend(&self, mut entries: Vec<symbology::LegendEntry>) -> Vec<symbology::LegendEntry> {
+        let widths = symbol_by::SizeBy::sets_widths(self);
         // Not under a Size expression either: where it gives a value it wins, so the rows would
         // show sizes the map doesn't draw.
         let sized = self.size_by.as_ref().filter(|s| {
             symbol_by::SizeBy::applies_to(self)
-                && self.aggregation.is_none()
+                // Only points are binned: lines keep their widths under an aggregation setting.
+                && !(self.aggregation.is_some() && self.geometry_type() == GeometryType::Point)
                 && self.dataset.field_index(&s.field).is_some()
-                && self.symbol_by.size.is_none()
+                // Only one that draws: an expression that doesn't parse is ignored on the map.
+                && if widths { !self.symbol_by.draws_stroke_width(&self.dataset) } else { !self.symbol_by.draws_size(&self.dataset) }
         });
-        if let Some(s) = sized {
+        if let Some(s) = sized
+            && widths
+        {
+            let like = entries.first().map_or_else(|| self.renderer.base_symbol(), |e| e.symbol);
+            let strokes = entries.first().map(|e| e.strokes.clone()).filter(|s| !s.is_empty()).unwrap_or_else(|| self.line_strokes.clone());
+            let single = matches!(self.renderer, Renderer::Single(_));
+            if single {
+                entries.clear();
+            }
+            entries.extend(s.width_legend(like, &strokes, !single));
+        } else if let Some(s) = sized {
             let like = entries.first().map_or_else(|| self.renderer.base_symbol(), |e| e.symbol);
             let strokes = entries.first().map(|e| e.strokes.as_slice()).filter(|s| !s.is_empty()).unwrap_or(&self.line_strokes);
             entries.extend(s.legend(like, strokes));
@@ -2169,7 +2185,7 @@ impl Layer {
     /// without geometry left out): the box around them in the dataset's own coordinates, converted
     /// ([`Dataset::extent_to_lonlat`]).
     pub fn rows_extent(&self, rows: impl IntoIterator<Item = usize>) -> Extent {
-        self.dataset.lonlat_extent_of(rows.into_iter().filter_map(|r| self.dataset.features.get(r)).filter_map(|f| f.geometry.as_ref()))
+        self.dataset.lonlat_extent_of(rows.into_iter().filter_map(|r| self.dataset.features.geometry(r)))
     }
 
     /// Whether a map in `flat` holds its features' coordinates as its own map coordinates: a
@@ -3699,7 +3715,7 @@ impl Map {
                     // Preserve ids while discarding a window that no longer fits. The next
                     // installed window resolves the selection against its authoritative ids.
                     let mut selected: Vec<_> =
-                        layer.selection.iter().filter_map(|r| layer.dataset.features.get(*r)).map(|f| f.id).collect();
+                        layer.selection.iter().filter_map(|r| layer.dataset.features.row(*r)).map(|f| f.id()).collect();
                     if let Some(src) = &mut layer.source {
                         selected.append(&mut src.saved_selection);
                         src.reset_window();
@@ -4340,7 +4356,7 @@ impl Layer {
             | LayerRole::PostgisDatabase
             | LayerRole::MysqlDatabase
             | LayerRole::SqlServerDatabase => self.source.as_mut()?.output_slot_mut(role),
-            LayerRole::Raster | LayerRole::ZarrStore => self.raster.as_mut()?.output_slot_mut(role),
+            LayerRole::Raster | LayerRole::ZarrStore | LayerRole::RowsAddress => self.raster.as_mut()?.output_slot_mut(role),
             LayerRole::GpkgPath => Some(&mut self.gpkg.as_mut()?.path),
             LayerRole::PostgisEditDatabase => Some(&mut self.postgis.as_mut()?.origin.database),
         }

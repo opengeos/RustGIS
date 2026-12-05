@@ -232,6 +232,11 @@ pub(super) fn long_commands(boundaries: bool) {
         .collect();
     std::fs::write(out("many.geojson"), json!({"type": "FeatureCollection", "features": many}).to_string()).unwrap();
     read(&s, "layer.addData", &json!({"path": out("many.geojson"), "stream": true}));
+    // A QGIS style beside a file is read after it on the same read, its checks part of the read's
+    // (#882 piece 15): a Cancel at any of them lands neither the layer nor its style.
+    s.run("share.exportLayer", &json!({"layer": "Cities", "path": out("styled.geojson")})).unwrap();
+    std::fs::write(out("styled.qml"), r#"<qgis version="3.40.0"><layerOpacity>0.4</layerOpacity></qgis>"#).unwrap();
+    read(&s, "layer.addData", &json!({"path": out("styled.geojson")}));
     // Creating a class column also visits every feature, on the same field-edit worker.
     {
         let mut classes = Session::new(Project::default());
@@ -256,6 +261,8 @@ pub(super) fn long_commands(boundaries: bool) {
         let r = raster.data.as_ref().unwrap();
         let at = r.crs.transformer().unwrap().to_lonlat(r.transform.to_world(0.5, 0.5)).unwrap();
         read(&point, "identify", &json!({"lon": at.x, "lat": at.y, "mode": "visible"}));
+        read(&point, "raster.spectral", &json!({"layer":id,"points":[[at.x,at.y],[at.x,at.y]]}));
+        read(&point, "raster.spectral", &json!({"layer":id,"zone":"Squares"}));
     }
     // A PDF's page is read on the same queue: the file, then its drawing, Cancel looked at between
     // (#2336).
@@ -359,6 +366,7 @@ pub(super) fn long_commands(boundaries: bool) {
         ("edit.deleteField", json!({"table": "calc", "field": "day"})),
         ("edit.convertField", json!({"table": "calc", "field": "day", "type": "date", "format": "%m/%d/%Y"})),
         ("edit.calculateField", json!({"table": "calc", "field": "n", "expression": "n * 2"})),
+        ("edit.delete", json!({"table": "calc", "rows": [0]})),
     ];
     assert_eq!(listed(&edits), crate::cmd::edit::TABLE_EDITS.iter().map(|(id, ..)| *id).collect(), "add a new table worker here");
     for (command, p) in edits {

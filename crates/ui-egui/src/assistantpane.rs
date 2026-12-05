@@ -11,6 +11,14 @@ use crate::assistant::{self, Approval, FIELDS, key_loading, save_pref, send};
 use crate::theme::{Tokens, regular, semibold};
 use crate::{RustGisApp, icons};
 
+/// The configured model as it appears in the pane header and the responder menu.
+pub(crate) fn model_label(app: &RustGisApp) -> String {
+    app.assistant.config().map_or_else(
+        || tl!("Configure a model").into(),
+        |config| format!("{} · {}", tl!(provider::preset(&config.provider).map_or("", |p| p.label)), config.model),
+    )
+}
+
 /// Example requests offered in an empty conversation.
 const SUGGESTIONS: &[&str] = &[
     "Which 5 countries have the largest GDP?",
@@ -22,19 +30,20 @@ const SUGGESTIONS: &[&str] = &[
 
 /// Draws the Assistant pane, loading its provider on first use.
 pub fn show(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
+    #[cfg(not(target_arch = "wasm32"))]
+    if crate::agentthreads::show_pane(app, ui, t) {
+        return;
+    }
     assistant::open(app, ui.ctx());
     let ctx = ui.ctx().clone();
     let busy = app.assistant.busy();
     #[cfg(not(target_arch = "wasm32"))]
     let short = ui.available_height() < SHORT_PANE;
     // The model and settings, at the top.
+    #[cfg(not(target_arch = "wasm32"))]
+    let mut choosing = false;
     egui::Frame::NONE.inner_margin(egui::Margin::symmetric(10, 6)).show(ui, |ui| {
         ui.horizontal(|ui| {
-            let (label, model) = app
-                .assistant
-                .config()
-                .map(|c| (provider::preset(&c.provider).map_or("", |p| p.label), c.model.clone()))
-                .unwrap_or_default();
             let (r, _) = ui.allocate_exact_size(vec2(16.0, 16.0), egui::Sense::hover());
             icons::paint(ui.painter(), r, "assistant", t.text_dim, t.accent);
             // The buttons first: the model's name is cut to the room they leave.
@@ -56,7 +65,16 @@ pub fn show(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
                     assistant::compact(app, &ctx);
                 }
                 ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
-                    let label = RichText::new(format!("{} · {}", tl!(label), model)).small().color(t.text_dim);
+                    let model = model_label(app);
+                    #[cfg(not(target_arch = "wasm32"))]
+                    if app.touch.is_none()
+                        && !cfg!(any(target_os = "android", target_os = "ios"))
+                        && crate::agentthreads::responder_menu(app, ui, t, &model)
+                    {
+                        choosing = true;
+                        return;
+                    }
+                    let label = RichText::new(model).small().color(t.text_dim);
                     if ui
                         .add(egui::Label::new(label).truncate().sense(egui::Sense::click()))
                         .on_hover_text(tl!("The model answering; click to change it"))
@@ -68,6 +86,12 @@ pub fn show(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
                 });
             });
         });
+        // How the AI is reached, under it; a short pane keeps the row for the composer unless
+        // there is a way to choose.
+        #[cfg(not(target_arch = "wasm32"))]
+        if choosing {
+            crate::agentthreads::route_line(app, ui, t, short, 16.0 + ui.spacing().item_spacing.x);
+        }
         // Connection setup starts from the conversation. Settings and a pending approval in a
         // short pane need that row for the composer.
         #[cfg(not(target_arch = "wasm32"))]
@@ -89,11 +113,6 @@ pub fn show(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
     }
     // The composer first, so tall settings scroll above it instead of running under it.
     composer_panel(app, ui, t, busy, &ctx);
-    // Closed settings look for the agents again when they next open.
-    #[cfg(not(target_arch = "wasm32"))]
-    if !app.assistant.settings {
-        app.assistant.agents_found = None;
-    }
     if app.assistant.settings {
         // The conversation keeps room for a few lines below, where it scrolls; in a short pane,
         // less, so the settings keep most of it. An action waiting for approval is already
@@ -615,23 +634,16 @@ fn local_agents_setting(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
                 .color(t.amber),
         );
     }
-    if app.assistant.local_agents {
-        if let Some(level) = assistant::outside_access_picker(ui, tl!("Agent window access"), app.assistant.agents_access) {
-            app.assistant.agents_access = level;
-            app.assistant.threads.set_access(level);
-            assistant::save_outside_access(app, assistant::AGENT_WINDOWS_ACCESS, level);
-            if let Some(a) = app.assistant.agent.as_mut() {
-                a.set_agents_auto(level == AssistantAccess::Full);
-            }
+    if app.assistant.local_agents || !found.is_empty() {
+        if let Some(level) = assistant::outside_access_picker(ui, tl!("Agent access"), app.assistant.agents_access) {
+            assistant::set_agent_window_access(app, level);
         }
         ui.label(
             RichText::new(tl!("An agent's own shell, files and web access follow that agent's permissions.")).small().color(t.text_dim),
         );
         if app.assistant.agents_access == AssistantAccess::Full {
             ui.label(
-                RichText::new(tl!("Agent windows also automatically allow requests from the agent that offer a one-time approval."))
-                    .small()
-                    .color(t.red),
+                RichText::new(tl!("The agent's requests that offer a one-time approval are allowed automatically.")).small().color(t.red),
             );
         }
     }
@@ -801,15 +813,15 @@ fn access_row(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
             .labelled_by(label.id)
             .on_hover_text(explain(held));
     });
-    if let Some(note) = assistant::access_note(app) {
-        ui.add(egui::Label::new(RichText::new(note).small().color(t.amber)).wrap());
+    if let Some((note, color)) = assistant::access_note(app, t) {
+        ui.add(egui::Label::new(RichText::new(note).small().color(color)).wrap());
     }
     if held == AssistantAccess::Full {
         egui::Frame::NONE.fill(t.red.gamma_multiply(0.12)).corner_radius(6).inner_margin(6).stroke(egui::Stroke::new(1.0, t.red)).show(
             ui,
             |ui| {
                 ui.horizontal_wrapped(|ui| {
-                    ui.label(RichText::new(tl!("Built-in assistant has full access")).small().color(t.red))
+                    ui.label(RichText::new(tl!("Assistant has full access")).small().color(t.red))
                         .on_hover_text(assistant::access_explanation(held));
                     if ui.small_button(tl!("Back to Ask")).clicked() {
                         chosen = AssistantAccess::Ask;
@@ -996,17 +1008,29 @@ fn composer(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens, busy: bool, ctx: &egu
         limit = limit.min((ui.available_height() - FOOTER_ROOM).max(INPUT_HEIGHT));
     }
     // The box grows with what is typed, past the height set, then scrolls.
-    egui::ScrollArea::vertical().id_salt("assistant_input_scroll").min_scrolled_height(INPUT_HEIGHT).max_height(limit).show(ui, |ui| {
-        ui.add(
+    let edit = egui::ScrollArea::vertical()
+        .id_salt("assistant_input_scroll")
+        .min_scrolled_height(INPUT_HEIGHT)
+        .max_height(limit)
+        .show(ui, |ui| {
             egui::TextEdit::multiline(&mut app.assistant.input)
                 .id(id)
                 .desired_rows(2)
                 .desired_width(f32::INFINITY)
                 .min_size(vec2(0.0, height.min(limit)))
                 .font(regular(13.0))
-                .hint_text(tl!("Ask about the map, or tell it what to do…")),
-        );
-    });
+                .hint_text(tl!("Ask about the map, or tell it what to do…"))
+                .show(ui)
+        })
+        .inner;
+    if !submit
+        && !busy
+        && !approving
+        && (focused || edit.response.response.has_focus())
+        && app.assistant.config().is_some_and(|config| config.missing().is_none())
+    {
+        crate::assistantmentions::for_edit(ui, &app.session, &mut app.assistant.input, &edit, 24.0);
+    }
     ui.horizontal(|ui| {
         // Room for the button; the hint gives way in long languages.
         let w = (ui.available_width() - 116.0).max(0.0);
@@ -1051,13 +1075,20 @@ pub fn approval_details(ui: &mut Ui, app: &RustGisApp, approval: &Approval) {
     }
 }
 
-/// A reply of the assistant's, its Markdown laid out and its source available to copy; `i`
-/// is its place in the conversation (for one on its way, the place it will take).
-pub fn reply(ui: &mut Ui, text: &str, t: &Tokens, i: usize, complete: bool) {
-    markdown(ui, text, t, ui.scope_id().with(("assistant_md", i)));
-    if complete {
-        copy_button(ui, tl!("Copy reply"), text);
-    }
+/// The Markdown of a reply, identified by its place in the conversation.
+pub fn reply(ui: &mut Ui, text: &str, t: &Tokens, i: usize, touch: bool) {
+    markdown(ui, text, t, ui.scope_id().with(("assistant_md", i)), touch);
+}
+
+/// A complete reply and its action row. Returns whether its history icon was clicked.
+pub fn complete_reply(app: &RustGisApp, ui: &mut Ui, text: &str, t: &Tokens, i: usize, touch: bool) -> bool {
+    reply(ui, text, t, i, touch);
+    ui.horizontal_wrapped(|ui| {
+        let history = assistant::reply_history_icon(app, ui, i, touch);
+        copy_icon(ui, tl!("Copy reply"), text, t, touch);
+        history
+    })
+    .inner
 }
 
 /// Expanded details of a tool call, shared by the desktop pane and phone sheet.
@@ -1095,10 +1126,7 @@ fn entry(app: &RustGisApp, ui: &mut Ui, t: &Tokens, i: usize, e: &Entry) {
             });
             ui.add_space(4.0);
         }
-        Entry::Assistant(text) => {
-            reply(ui, text, t, i, true);
-            ui.add_space(4.0);
-        }
+        Entry::Assistant(_) => {}
         Entry::Tool { name, summary, result, error } => {
             let (mark, col) = if *error { ("✗", t.red) } else { ("✓", t.green) };
             let call = assistant::plain_call(app, name, summary);
@@ -1160,11 +1188,34 @@ fn transcript(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens, ctx: &egui::Context
         }
         return;
     }
+    let mut undo = None;
     for line in assistant::lines(app) {
-        match line {
-            assistant::Line::Entry(i, e) => entry(app, ui, t, i, e),
-            assistant::Line::Steps(steps) => shared_steps(app, ui, t, &steps),
+        let index = match line {
+            assistant::Line::Entry(i, Entry::Assistant(text)) => {
+                let clicked = complete_reply(app, ui, text, t, i, false);
+                ui.add_space(4.0);
+                if clicked {
+                    undo = Some(i);
+                }
+                None
+            }
+            assistant::Line::Entry(i, e) => {
+                entry(app, ui, t, i, e);
+                Some(i)
+            }
+            assistant::Line::Steps(steps) => {
+                shared_steps(app, ui, t, &steps);
+                steps.calls.last().map(|(i, _)| *i)
+            }
+        };
+        if let Some(index) = index
+            && assistant::reply_history_icon(app, ui, index, false)
+        {
+            undo = Some(index);
         }
+    }
+    if let Some(index) = undo {
+        assistant::apply_reply_history(app, index, ui.ctx());
     }
     if !app.assistant.busy()
         && let Some(line) = app.assistant.usage_line()
@@ -1192,7 +1243,7 @@ fn transcript(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens, ctx: &egui::Context
 // Model output is text, never markup to run.
 
 /// `id` stays the same while a reply streams in, so its scroll areas keep their positions.
-fn markdown(ui: &mut Ui, text: &str, t: &Tokens, id: egui::Id) {
+fn markdown(ui: &mut Ui, text: &str, t: &Tokens, id: egui::Id, touch: bool) {
     // A fence's length, language tag and the byte offset of its first line.
     let mut code = None;
     let mut blocks = 0;
@@ -1227,7 +1278,7 @@ fn markdown(ui: &mut Ui, text: &str, t: &Tokens, id: egui::Id) {
             if fence >= length && trimmed.get(fence..).is_some_and(|tail| tail.trim().is_empty()) {
                 let body = text.get(body..start).unwrap_or("");
                 let body = body.strip_suffix("\r\n").or_else(|| body.strip_suffix('\n')).unwrap_or(body);
-                code_block(ui, body, language, t, id.with(("code", blocks)));
+                code_block(ui, body, language, t, id.with(("code", blocks)), touch);
                 code = None;
                 blocks += 1;
             }
@@ -1276,7 +1327,7 @@ fn markdown(ui: &mut Ui, text: &str, t: &Tokens, id: egui::Id) {
     if let Some((_, language, body)) = code {
         let body = text.get(body..).unwrap_or("");
         let body = body.strip_suffix("\r\n").or_else(|| body.strip_suffix('\n')).unwrap_or(body);
-        code_block(ui, body, language, t, id.with(("code", blocks)));
+        code_block(ui, body, language, t, id.with(("code", blocks)), touch);
     }
 }
 
@@ -1489,23 +1540,36 @@ fn bullet(ui: &mut Ui, indent: f32, mark: &str, item: &str, t: &Tokens) {
     });
 }
 
-fn copy_button(ui: &mut Ui, label: &str, text: &str) -> egui::Response {
-    let response = ui.add(egui::Button::new(RichText::new(label).small()).small().wrap());
-    if response.clicked() {
-        ui.ctx().copy_text(text.to_string());
-    }
-    response
+fn copy_icon_size(touch: bool) -> f32 {
+    if touch { crate::chrome::FINGER } else { crate::widgets::FLAT_BUTTON }
 }
 
-fn code_block(ui: &mut Ui, code: &str, language: &str, t: &Tokens, id: egui::Id) {
+fn copy_icon(ui: &mut Ui, label: &str, text: &str, t: &Tokens, touch: bool) {
+    let size = copy_icon_size(touch);
+    let (rect, response) = ui.allocate_exact_size(vec2(size, size), egui::Sense::click());
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, response.enabled(), label));
+    if let Some(fill) = crate::widgets::row_fill(response.enabled(), &response, t).or_else(|| response.has_focus().then_some(t.hover)) {
+        ui.painter().rect_filled(rect, 4.0, fill);
+    }
+    let glyph_size = if touch { 22.0 } else { 16.0 };
+    icons::paint(ui.painter(), egui::Rect::from_center_size(rect.center(), vec2(glyph_size, glyph_size)), "copy", t.text_dim, t.accent);
+    if response.on_hover_text(label).clicked() {
+        ui.ctx().copy_text(text.to_string());
+    }
+}
+
+fn code_block(ui: &mut Ui, code: &str, language: &str, t: &Tokens, id: egui::Id, touch: bool) {
     egui::Frame::NONE.fill(t.input).stroke(egui::Stroke::new(1.0, t.border)).corner_radius(4).inner_margin(6).show(ui, |ui| {
         ui.set_width(ui.available_width());
-        ui.horizontal_wrapped(|ui| {
-            copy_button(ui, tl!("Copy code"), code);
-            if !language.is_empty() {
-                ui.label(RichText::new(language).small().color(t.text_dim));
-            }
-        });
+        egui::Sides::new().height(copy_icon_size(touch)).shrink_left().wrap().show(
+            ui,
+            |ui| {
+                if !language.is_empty() {
+                    ui.label(RichText::new(language).small().color(t.text_dim));
+                }
+            },
+            |ui| copy_icon(ui, tl!("Copy code"), code, t, touch),
+        );
         egui::ScrollArea::horizontal().id_salt(id).auto_shrink([false, true]).show(ui, |ui| {
             ui.add(egui::Label::new(RichText::new(code).monospace().small()).extend());
         });
@@ -1518,23 +1582,22 @@ fn inline_label(ui: &mut Ui, text: &str, t: &Tokens, size: f32, heading: bool) {
         ui.label(job);
         return;
     }
-    // In a list or quote the text and its action share a column beside the marker.
-    ui.vertical(|ui| {
-        ui.label(job);
-        let copy = tl!("Copy link address");
-        if let [address] = addresses.as_slice() {
-            copy_button(ui, copy, address).on_hover_text(*address);
-        } else {
-            let button = egui::Button::new(RichText::new(copy).small()).small().wrap();
-            egui::Popup::menu(&ui.add(button)).show(|ui| {
-                for address in addresses {
-                    if copy_button(ui, address, address).clicked() {
-                        ui.close();
-                    }
-                }
-            });
+    let line = job.text.clone();
+    let response = ui.add(egui::Label::new(job).sense(egui::Sense::click()));
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, response.enabled(), &line));
+    let copy = tl!("Copy link address");
+    let keyboard_or_accessibility = response.clicked() && !response.clicked_by(egui::PointerButton::Primary);
+    let open = (response.secondary_clicked() || keyboard_or_accessibility).then_some(egui::SetOpenCommand::Bool(true));
+    egui::Popup::menu(&response).open_memory(open).show(|ui| {
+        for address in &addresses {
+            let label = if addresses.len() == 1 { copy } else { address };
+            if crate::widgets::menu_row(ui, "copy", label, "", true).on_hover_text(*address).clicked() {
+                ui.ctx().copy_text((*address).to_string());
+                ui.close();
+            }
         }
     });
+    response.on_hover_text(tl!("Right-click to copy a link address"));
 }
 
 /// A line's layout and the addresses it offers to copy. All model text is displayed literally or
@@ -2215,11 +2278,17 @@ pub(crate) mod tests {
             write.lock().unwrap().insert(key.to_string(), value.to_string());
         }));
         let level = assistant::outside_access(&app, assistant::AGENT_WINDOWS_ACCESS);
-        assert_eq!(level, AssistantAccess::Ask);
+        assert_eq!(level, AssistantAccess::ProjectFolder);
         let mut h = local_agents_harness(app);
         h.state_mut().assistant.agents_access = level;
         h.run();
-        let said = |app: &RustGisApp| app.session.notices.iter().filter(|n| n.text.contains("Agent windows now start at Ask")).count();
+        let said = |app: &RustGisApp| {
+            app.session
+                .notices
+                .iter()
+                .filter(|n| n.text.contains("The old automatic approval setting for agent windows has been retired"))
+                .count()
+        };
         assert_eq!(said(h.state()), 1);
         assert_eq!(saved.lock().unwrap().get("assistant_agents_auto").map(String::as_str), Some("off"));
         h.run();
@@ -3598,7 +3667,7 @@ pub(crate) mod tests {
 
         let access_in_window = |h: &egui_kittest::Harness<'_, RustGisApp>, access| {
             if access == AssistantAccess::Full {
-                assert!(in_window(h, "Built-in assistant has full access"));
+                assert!(in_window(h, "Assistant has full access"));
                 assert!(in_window(h, "Back to Ask"));
             } else {
                 assert!(h.query_by_label("Back to Ask").is_none());
@@ -3692,6 +3761,263 @@ pub(crate) mod tests {
         }
     }
 
+    fn undo_reply_provider(app: &mut RustGisApp, messages: impl IntoIterator<Item = serde_json::Value>) {
+        use serde_json::json;
+        let config = Config {
+            provider: "custom".into(),
+            base_url: "http://localhost:1/v1".into(),
+            model: "test".into(),
+            key: String::new(),
+            pause: provider::Pause::Never,
+            ..Config::from_env("custom")
+        };
+        app.assistant.agent.as_mut().unwrap().config = config;
+        let response = |message: serde_json::Value| HttpResponse {
+            status: 200,
+            body: json!({"choices": [{"message": message, "finish_reason": "stop"}]}).to_string().into_bytes(),
+            headers: vec![],
+        };
+        let responses: std::cell::RefCell<std::collections::VecDeque<_>> =
+            std::cell::RefCell::new(messages.into_iter().map(response).collect());
+        app.services.http = Some(Box::new(move |request, slot| {
+            if request.method == "POST" {
+                *slot.lock().unwrap() = responses.borrow_mut().pop_front().map(Ok);
+            }
+        }));
+    }
+
+    #[test]
+    fn undo_assistant_reply_restores_both_edits_and_can_redo() {
+        use egui_kittest::kittest::{NodeT, Queryable};
+        use serde_json::json;
+
+        let mut h = chat(Vec::new(), "test");
+        let app = h.state_mut();
+        let before = app.session.state();
+        let call = |id: &str, command: &str, params: serde_json::Value| {
+            let arguments = json!({"command": command, "params": params}).to_string();
+            json!({"id": id, "type": "function", "function": {"name": "run_command", "arguments": arguments}})
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let exported = dir.path().join("cities.csv");
+        let first_call = call("a", "layer.rename", json!({"layer": "Cities", "name": "Test cities"}));
+        let calls = [
+            call("b", "layer.rename", json!({"layer": "Countries", "name": "Test countries"})),
+            call("c", "share.exportLayer", json!({"layer": "Test cities", "path": exported})),
+        ];
+        undo_reply_provider(
+            app,
+            [
+                json!({"role": "assistant", "tool_calls": [first_call]}),
+                json!({"role": "assistant", "tool_calls": calls}),
+                json!({"role": "assistant", "content": "Renamed both layers and exported cities."}),
+            ],
+        );
+        app.run("ui.pane.assistant", json!({"ask": "Rename two layers and export the cities."})).unwrap();
+        h.run_steps(6);
+        h.get_by_label("Allow").click();
+        h.run_steps(6);
+        assert!(exported.is_file());
+        h.get_by_label("Undo this reply");
+        let app = h.state_mut();
+        let after = app.session.state();
+        assert_ne!(before, after);
+        app.run("layer.rename", json!({"layer": "Test cities", "name": "User cities"})).unwrap();
+        h.run_steps(4);
+        let icon = h.get_by_role_and_label(egui::Role::Button, "Undo this reply");
+        assert!(icon.accesskit_node().is_disabled());
+        icon.hover();
+        h.run_steps(6);
+        h.get_by_label("Undo the later changes first.");
+        h.get_by_label("Any files this reply touched stay where they are.");
+        h.state_mut().run("edit.undo", json!({})).unwrap();
+        h.run_steps(4);
+        h.get_by_role_and_label(egui::Role::Button, "Undo this reply").click();
+        h.run_steps(4);
+        assert_eq!(h.state().session.state(), before);
+        h.get_by_role_and_label(egui::Role::Button, "Redo this reply").click();
+        h.run_steps(4);
+        assert_eq!(h.state().session.state(), after);
+        h.get_by_role_and_label(egui::Role::Button, "Undo this reply").click();
+        h.run_steps(4);
+        assert_eq!(h.state().session.state(), before);
+        assert!(exported.is_file());
+        h.state_mut().run("edit.redo", json!({})).unwrap();
+        h.run_steps(4);
+        let icon = h.get_by_role_and_label(egui::Role::Button, "Undo this reply");
+        assert!(icon.accesskit_node().is_disabled());
+        icon.hover();
+        h.run_steps(6);
+        h.get_by_label("Redo the rest of this reply first.");
+        h.state_mut().run("edit.redo", json!({})).unwrap();
+        assert_eq!(h.state().session.state(), after);
+        h.state_mut().assistant.agent.as_mut().unwrap().config.model.clear();
+        h.run_steps(4);
+        let undo = h.get_by_role_and_label(egui::Role::Button, "Undo this reply");
+        assert!(!undo.accesskit_node().is_disabled());
+        undo.click();
+        h.run_steps(4);
+        assert_eq!(h.state().session.state(), before);
+        h.state_mut().assistant.agent.as_mut().unwrap().config.model = "test".into();
+        h.state_mut().session.clear_history();
+        h.run_steps(4);
+        assert!(h.query_by_label("Undo this reply").is_none());
+        assert!(h.query_by_label("Undo history no longer contains the whole reply.").is_none());
+    }
+
+    #[test]
+    fn assistant_reply_undo_disappears_on_project_replacement() {
+        use egui_kittest::kittest::Queryable;
+        use serde_json::json;
+
+        let mut h = chat(Vec::new(), "test");
+        let app = h.state_mut();
+        let arguments = json!({"command": "layer.rename", "params": {"layer": "Cities", "name": "Test cities"}}).to_string();
+        undo_reply_provider(
+            app,
+            [
+                json!({"role": "assistant", "tool_calls": [
+                    {"id": "rename", "type": "function", "function": {"name": "run_command", "arguments": arguments}}
+                ]}),
+                json!({"role": "assistant", "content": "Renamed cities."}),
+            ],
+        );
+        app.run("ui.pane.assistant", json!({"ask": "Rename the cities."})).unwrap();
+        h.run_steps(6);
+        h.get_by_label("Undo this reply");
+        h.state_mut().run("project.new", json!({})).unwrap();
+        h.run_steps(4);
+        h.get_by_label("Renamed cities.");
+        assert!(h.query_by_label("Undo this reply").is_none());
+        assert!(h.query_by_label("Undo history no longer contains the whole reply.").is_none());
+    }
+
+    #[test]
+    fn assistant_export_only_reply_says_the_file_stays_without_offering_undo() {
+        use egui_kittest::kittest::{NodeT, Queryable};
+        use serde_json::json;
+
+        let mut h = chat(Vec::new(), "test");
+        let dir = tempfile::tempdir().unwrap();
+        let exported = dir.path().join("cities.csv");
+        let arguments = json!({"command": "share.exportLayer", "params": {"layer": "Cities", "path": exported}}).to_string();
+        let app = h.state_mut();
+        let before = app.session.state();
+        undo_reply_provider(
+            app,
+            [
+                json!({"role": "assistant", "content": "Exporting.", "tool_calls": [
+                    {"id": "export", "type": "function", "function": {"name": "run_command", "arguments": arguments}}
+                ]}),
+                json!({"role": "assistant", "content": "Exported cities."}),
+                json!({"role": "assistant", "content": "The export is a CSV."}),
+            ],
+        );
+        app.run("ui.pane.assistant", json!({"ask": "Export the cities."})).unwrap();
+        h.run_steps(6);
+        h.get_by_label("Allow").click();
+        h.run_steps(6);
+        assert!(exported.is_file());
+        assert_eq!(h.state().session.state(), before);
+        let icon = h.get_by_role_and_label(egui::Role::Button, "Undo this reply");
+        assert!(icon.accesskit_node().is_disabled());
+        icon.hover();
+        h.run_steps(6);
+        h.get_by_label("Any files this reply touched stay where they are.");
+        h.state_mut().run("ui.pane.assistant", json!({"ask": "What format is that?"})).unwrap();
+        h.run_steps(6);
+        h.get_by_label("The export is a CSV.");
+        assert!(h.get_by_role_and_label(egui::Role::Button, "Undo this reply").accesskit_node().is_disabled());
+    }
+
+    #[test]
+    fn assistant_reply_undo_preserves_user_edits_made_after_an_export() {
+        use egui_kittest::kittest::{NodeT, Queryable};
+        use serde_json::json;
+
+        let mut h = chat(Vec::new(), "test");
+        let dir = tempfile::tempdir().unwrap();
+        let exported = dir.path().join("cities.csv");
+        let export = json!({"command": "share.exportLayer", "params": {"layer": "Cities", "path": exported}}).to_string();
+        let app = h.state_mut();
+        undo_reply_provider(
+            app,
+            [
+                json!({"role": "assistant", "tool_calls": [
+                    {"id": "export", "type": "function", "function": {"name": "run_command", "arguments": export}}
+                ]}),
+                json!({"role": "assistant", "content": "Exported and renamed."}),
+            ],
+        );
+        let held = std::rc::Rc::new(std::cell::RefCell::new(None));
+        let waiting = held.clone();
+        let requests = std::cell::Cell::new(0);
+        let provider = app.services.http.take().unwrap();
+        app.services.http = Some(Box::new(move |request, slot| {
+            if request.method == "POST" && requests.replace(requests.get() + 1) == 1 {
+                *waiting.borrow_mut() = Some(slot);
+            } else {
+                provider(request, slot);
+            }
+        }));
+        app.run("ui.pane.assistant", json!({"ask": "Export, then rename Cities."})).unwrap();
+        h.run_steps(6);
+        h.get_by_label("Allow").click();
+        h.run_steps(6);
+        assert!(exported.is_file());
+        let app = h.state_mut();
+        app.run("layer.rename", json!({"layer": "Rivers", "name": "User rivers"})).unwrap();
+        let user_state = app.session.state();
+        let rename = json!({"command": "layer.rename", "params": {"layer": "Cities", "name": "Test cities"}}).to_string();
+        let message = json!({"role": "assistant", "tool_calls": [
+            {"id": "rename", "type": "function", "function": {"name": "run_command", "arguments": rename}}
+        ]});
+        let body = json!({"choices": [{"message": message, "finish_reason": "stop"}]}).to_string().into_bytes();
+        *held.borrow_mut().take().unwrap().lock().unwrap() = Some(Ok(HttpResponse { status: 200, body, headers: vec![] }));
+        h.run_steps(6);
+        let undo = h.get_by_role_and_label(egui::Role::Button, "Undo this reply");
+        assert!(!undo.accesskit_node().is_disabled());
+        undo.click();
+        h.run_steps(4);
+        assert_eq!(h.state().session.state(), user_state);
+        assert!(h.state().session.map().layer_by_name("User rivers").is_some());
+        assert!(h.state().session.map().layer_by_name("Cities").is_some());
+        assert!(exported.is_file());
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn assistant_reply_undo_is_disabled_during_key_read_for_paused_run() {
+        use egui_kittest::kittest::{NodeT, Queryable};
+        use serde_json::json;
+
+        let mut h = chat(Vec::new(), "test");
+        let app = h.state_mut();
+        let rename = json!({"command": "layer.rename", "params": {"layer": "Cities", "name": "Test cities"}}).to_string();
+        undo_reply_provider(
+            app,
+            [json!({"role": "assistant", "tool_calls": [
+                {"id": "rename", "type": "function", "function": {"name": "run_command", "arguments": rename}}
+            ]})],
+        );
+        app.assistant.agent.as_mut().unwrap().config.pause = provider::Pause::After(1);
+        app.run("ui.pane.assistant", json!({"ask": "Rename Cities."})).unwrap();
+        h.run_steps(6);
+        let app = h.state_mut();
+        let agent = app.assistant.agent.as_mut().unwrap();
+        assert!(agent.can_continue());
+        agent.config.provider = "chatgpt".into();
+        app.assistant.sign_in_read = Some((None, Default::default()));
+        h.run_steps(2);
+        assert!(assistant::key_loading(h.state()));
+        assert!(!assistant::can_continue(h.state()));
+        let icon = h.get_by_role_and_label(egui::Role::Button, "Undo this reply");
+        assert!(icon.accesskit_node().is_disabled());
+        icon.hover();
+        h.run_steps(6);
+        h.get_by_label("Continue or stop the Assistant first.");
+    }
+
     /// The right pane's width with `entries` in the conversation and `model` as the model's name.
     fn pane_width(entries: Vec<Entry>, model: &str) -> f32 {
         let h = chat(entries, model);
@@ -3748,7 +4074,7 @@ pub(crate) mod tests {
             (assistant::access(app), app.assistant.agent.as_ref().unwrap().access())
         };
         assert_eq!(level(&h), (AssistantAccess::Ask, AssistantAccess::Ask), "a launch never restores full access");
-        const SAID: &str = "Built-in assistant has full access";
+        const SAID: &str = "Assistant has full access";
         assert!(h.query_by_label(SAID).is_none() && h.query_by_label("Assistant: full access").is_none());
         let choose = |h: &mut egui_kittest::Harness<'_, RustGisApp>| {
             h.get_by_role_and_label(egui::accesskit::Role::ComboBox, "Access").click();
@@ -3790,6 +4116,11 @@ pub(crate) mod tests {
         use rustgis_assistant::AssistantAccess;
         use std::sync::{Arc, Mutex};
         let mut h = chat(Vec::new(), "m");
+        // Keep the competing agent access choices present even on machines without agents.
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            h.state_mut().assistant.agents_found = Some((vec![(&rustgis_assistant::acp::AGENTS[0], vec!["claude".into()])], Vec::new()));
+        }
         let saved = Arc::new(Mutex::new(std::collections::HashMap::<String, String>::new()));
         let (read, write) = (saved.clone(), saved.clone());
         let app = h.state_mut();
@@ -3797,13 +4128,25 @@ pub(crate) mod tests {
         app.services.save_pref = Some(Box::new(move |k, v| {
             write.lock().unwrap().insert(k.to_string(), v.to_string());
         }));
+        h.state_mut().assistant.loaded = false;
+        h.state_mut().assistant.agent = None;
+        h.run_steps(4);
+        assert_eq!(assistant::access(h.state()), AssistantAccess::ProjectFolder);
+        assert_eq!(h.state().assistant.agent.as_ref().unwrap().access(), AssistantAccess::ProjectFolder);
+        assert!(!saved.lock().unwrap().contains_key("assistant_access"));
         h.get_by_role_and_label(egui::accesskit::Role::ComboBox, "Access").click();
         h.run_steps(4);
-        h.get_by_label("Project folder").click();
+        let choose_access = |h: &egui_kittest::Harness<'_, RustGisApp>, label: &str| {
+            // The open settings show agents' choices too: the pane's choice is next to its menu.
+            let menu = h.get_by_role_and_label(egui::accesskit::Role::ComboBox, "Access").rect();
+            let near = |n: &egui_kittest::Node<'_>| (n.rect().center().y - menu.center().y).abs();
+            h.get_all_by_label(label).min_by(|a, b| near(a).total_cmp(&near(b))).unwrap().click();
+        };
+        choose_access(&h, "Project folder");
         h.run_steps(4);
         assert_eq!(assistant::access(h.state()), AssistantAccess::ProjectFolder);
         assert_eq!(saved.lock().unwrap().get("assistant_access").map(String::as_str), Some("project"));
-        const UNSAVED: &str = "This project isn't saved, so it has no folder: the assistant asks, as at Ask.";
+        const UNSAVED: &str = "Asks before opening or writing files until the project is saved.";
         h.get_by_label(UNSAVED);
         let dir = tempfile::tempdir().unwrap();
         h.state_mut().session.run("project.saveAs", &serde_json::json!({"path": dir.path().join("atlas.rgis")})).unwrap();
@@ -3835,9 +4178,13 @@ pub(crate) mod tests {
         h.run_steps(2);
         h.get_by_role_and_label(egui::accesskit::Role::ComboBox, "Access").click();
         h.run_steps(4);
-        h.get_all_by_label("Ask").last().unwrap().click();
+        choose_access(&h, "Ask");
         h.run_steps(4);
         assert_eq!(saved.lock().unwrap().get("assistant_access").map(String::as_str), Some("ask"));
+        h.state_mut().assistant.loaded = false;
+        h.state_mut().assistant.agent = None;
+        h.run_steps(4);
+        assert_eq!(h.state().assistant.agent.as_ref().unwrap().access(), AssistantAccess::Ask);
     }
 
     /// #307: a reply wider than the pane pushed its edge off the window, so the map covered the
@@ -4132,21 +4479,19 @@ pub(crate) mod tests {
             "See [the guide \\*]({SITE}).\n![Map preview]({IMAGE})\nRead [the notes]({IMAGE} \"Notes\" ).\nOpen [the map](<{SITE}>)."
         );
         let mut h = chat(vec![Entry::Assistant(reply)], "m");
-        for (index, (label, value)) in [
+        for (label, value) in [
             (format!("See the guide * ({SITE})."), SITE),
             (format!("Image: Map preview ({IMAGE})"), IMAGE),
             (format!("Read the notes ({IMAGE})."), IMAGE),
             (format!("Open the map ({SITE})."), SITE),
-        ]
-        .iter()
-        .enumerate()
-        {
-            h.get_by_label(label);
+        ] {
             let no_navigation = |h: &egui_kittest::Harness<'_, RustGisApp>| {
                 assert!(!h.output().platform_output.commands.iter().any(|command| matches!(command, egui::OutputCommand::OpenUrl(_))));
             };
             no_navigation(&h);
-            h.query_all_by_label("Copy link address").nth(index).unwrap().click();
+            h.get_by_label(&label).click_secondary();
+            h.run_steps(4);
+            h.get_by_role_and_label(egui::accesskit::Role::Button, "Copy link address").click();
             h.step();
             assert!(
                 h.output()
@@ -4157,6 +4502,19 @@ pub(crate) mod tests {
             );
             no_navigation(&h);
         }
+        let mut h = chat(vec![Entry::Assistant(format!("Compare [the guide]({SITE}) and [the image]({IMAGE})."))], "m");
+        h.get_by_label(&format!("Compare the guide ({SITE}) and the image ({IMAGE}).")).click_secondary();
+        h.run_steps(4);
+        h.get_by_role_and_label(egui::accesskit::Role::Button, SITE);
+        h.get_by_role_and_label(egui::accesskit::Role::Button, IMAGE).click();
+        h.step();
+        assert!(
+            h.output()
+                .platform_output
+                .commands
+                .iter()
+                .any(|command| { matches!(command, egui::OutputCommand::CopyText(text) if text == IMAGE) })
+        );
     }
 
     /// A `~~` inside a link's address neither opens nor closes a strike.
@@ -4179,8 +4537,9 @@ pub(crate) mod tests {
     #[test]
     fn reply_display_shows_an_empty_link_as_its_text() {
         use egui_kittest::kittest::Queryable;
-        let h = chat(vec![Entry::Assistant("See [Guide]() here.".into())], "m");
-        assert!(h.query_by_label("See Guide here.").is_some());
+        let mut h = chat(vec![Entry::Assistant("See [Guide]() here.".into())], "m");
+        h.get_by_label("See Guide here.").click_secondary();
+        h.run_steps(4);
         assert!(h.query_by_label("Copy link address").is_none());
     }
 
@@ -4188,7 +4547,9 @@ pub(crate) mod tests {
     #[test]
     fn reply_display_offers_no_cut_address_for_an_escaped_destination() {
         use egui_kittest::kittest::Queryable;
-        let h = chat(vec![Entry::Assistant("See [Guide](https://example.com/a\\)b).".into())], "m");
+        let mut h = chat(vec![Entry::Assistant("See [Guide](https://example.com/a\\)b).".into())], "m");
+        h.get_by_label_contains("See [Guide]").click_secondary();
+        h.run_steps(4);
         assert!(h.query_by_label("Copy link address").is_none());
     }
 
@@ -4198,9 +4559,12 @@ pub(crate) mod tests {
         let code = format!("  SELECT {} FROM Cities;\n\n  -- Keep indentation", "population, ".repeat(40));
         let reply = format!("```sql\n{code}\n```\nOrdinary text.");
         let mut h = chat(vec![Entry::Assistant(reply.clone())], "m");
-        h.get_by_label("sql");
+        let language = h.get_by_label("sql").rect();
         let pane = right_pane(&h);
+        let copy = h.get_by_label("Copy code").rect();
         let block = h.get_by_label(&code).rect();
+        assert!(copy.left() > language.right() && pane.right() - copy.right() < 32.0, "copy icon at the header's right edge");
+        assert!(block.top() - copy.bottom() < 12.0, "compact code header: {copy:?} above {block:?}");
         assert!(block.height() < 60.0, "three unwrapped lines: {block:?}");
         assert!(h.get_by_label("Ordinary text.").rect().right() < pane.right());
         for (button, value) in [("Copy code", code), ("Copy reply", reply)] {
@@ -4262,9 +4626,10 @@ pub(crate) mod tests {
         assert_eq!(right_pane(&h), pane);
         assert!((h.get_by_label("Copy code").rect().top() - code_top).abs() < 0.5);
         push(&mut h, "atlas)");
-        h.get_by_label("Guide (https://example.com/atlas)");
-        h.get_by_label("Copy link address");
         assert_eq!(right_pane(&h), pane);
         assert!((h.get_by_label("Copy code").rect().top() - code_top).abs() < 0.5);
+        h.get_by_label("Guide (https://example.com/atlas)").click_secondary();
+        h.run_steps(4);
+        h.get_by_label("Copy link address");
     }
 }

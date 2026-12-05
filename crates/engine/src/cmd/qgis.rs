@@ -503,6 +503,39 @@ fn add_layer(
     connections: &mut usize,
     report: &mut Report,
 ) -> Result<Option<String>, String> {
+    let before = s.active_layer;
+    let added = add_styled_layer(s, layer, has_dir, view, tile, connections, report);
+    // A 2.5D renderer's notes on how the layer is raised stand only for a layer that was raised
+    // (not a raster, tiles, a layer left out or one lying flat). Tiles leave the active layer as
+    // it was, perhaps a layer raised before: only one this added counts.
+    let this = matches!(added, Ok(Some(_))) && s.active_layer != before;
+    if !(this && raised(s, s.active_layer)) {
+        let features = this && feature_layer(s, s.active_layer);
+        layer.style.left_flat(&layer.name, features, report);
+    }
+    added
+}
+
+/// Whether `id` is a feature layer (not a raster).
+fn feature_layer(s: &Session, id: Option<u32>) -> bool {
+    id.and_then(|id| s.map().layer(id)).is_some_and(|l| l.raster.is_none())
+}
+
+/// Whether the layer `id` is drawn raised (an extrusion).
+fn raised(s: &Session, id: Option<u32>) -> bool {
+    id.and_then(|id| s.map().layer(id)).is_some_and(|l| l.raster.is_none() && l.extrusion.is_some())
+}
+
+/// [`add_layer`], before the 2.5D notes are settled.
+fn add_styled_layer(
+    s: &mut Session,
+    layer: &qgis::ProjectLayer,
+    has_dir: bool,
+    view: Option<Extent>,
+    tile: &mut Option<(String, rustgis_map::tiles::TileKind)>,
+    connections: &mut usize,
+    report: &mut Report,
+) -> Result<Option<String>, String> {
     let name = layer.name.as_str();
     if let Source::File { path, .. } | Source::Csv { path, .. } | Source::Archive { path, .. } = &layer.source {
         if !has_dir && qgis::is_relative(path) {
@@ -535,14 +568,15 @@ fn add_layer(
                 let why = if table.is_some() { "not read" } else { "not read: a file with several layers adds them all" };
                 report.approximated(name, format!("its source options {} ({why})", ignored.join(", ")));
             }
-            let mut q = json!({"path": path, "name": name});
+            // The project's own style is applied to it, not a style beside its file.
+            let mut q = json!({"path": path, "name": name, "qgisStyle": false});
             if let Some(t) = table {
                 q["layer"] = json!(t);
             }
             s.run_part("layer.addData", &q)?;
         }
         Source::Csv { path, x, y, wkt, crs } => {
-            let mut q = json!({"path": path, "name": name});
+            let mut q = json!({"path": path, "name": name, "qgisStyle": false});
             for (k, v) in [("x", x), ("y", y), ("wkt", wkt), ("crs", crs)] {
                 if let Some(v) = v {
                     q[k] = json!(v);
@@ -850,6 +884,7 @@ fn add_layer(
     if layer.style.diagram.is_some() {
         layer.style.check_diagram_fields(l, name, report);
     }
+    layer.style.check_extrusion(l, name, report);
     bind_time(l, name, layer.style.time.as_deref(), report);
     Ok(Some(added_name))
 }
@@ -1527,14 +1562,14 @@ fn land_tables(
 ) -> Result<(), String> {
     use rustgis_map::layout::ElementKind;
     let ids: Vec<u32> = layout.elements.iter().filter(|e| matches!(e.kind, ElementKind::Table { .. })).map(|e| e.id).collect();
-    let page = layout.width;
+    let page = (layout.width, layout.height);
     for id in ids {
         // The feature layer its QGIS layer came in as: of those added for it, the one of its name,
         // else the topmost (a file of several layers adds them all). None when it didn't come in,
         // even with another layer of its name on the map.
         let from = read.iter().find(|t| t.element == id).and_then(|t| came_in.iter().find(|c| c.index == t.layer));
         let Some(e) = layout.element_mut(id) else { continue };
-        let (x, w) = (e.x, e.w);
+        let (w, h, across) = (e.w, e.h, e.width_within(page));
         let ElementKind::Table { layer, fields, sort, descending, text_size, .. } = &mut e.kind else { continue };
         let added = || from.into_iter().flat_map(|c| c.ids.iter()).filter_map(|i| map.layer(*i)).filter(|l| !l.is_raster());
         let came = added().find(|l| l.name == *layer).or_else(|| added().next());
@@ -1591,14 +1626,15 @@ fn land_tables(
         let count = kept.len();
         *fields = kept;
         if w + 1e-6 < need {
-            // Up to the page's right edge (no narrower than it is): the columns past it are listed
-            // but not drawn (the renderer draws those that fit, at least one).
-            let room = (page - x).max(w);
+            // Up to its page's edge along its top (its right one, upright), no narrower than it is:
+            // the columns past it are listed but not drawn (the renderer draws those that fit, at
+            // least one).
+            let room = across.max(w);
             tables.widened += usize::from(room > w + 1e-6);
             // As the renderer fits them: by a column's own width (the hair over is for `need`).
             let fit = ((room + 1e-6) / rustgis_map::layout::table_column_mm(*text_size)).floor().max(1.0) as usize;
             tables.unfitted += count.saturating_sub(fit);
-            e.w = need.min(room);
+            e.resize_from_corner(need.min(room), h);
         }
     }
     Ok(())
@@ -2133,7 +2169,7 @@ fn note_overlapping_rules(l: &rustgis_map::Layer, name: &str, rules: &[qgis::Rul
     // (Only the features its definition query keeps are drawn.)
     let shown = l.visible_rows();
     let n = (0..ds.features.len())
-        .filter(|row| shown.get(*row).copied().unwrap_or(false) && ds.features.get(*row).is_some_and(|f| f.geometry.is_some()))
+        .filter(|row| shown.get(*row).copied().unwrap_or(false) && ds.features.geometry(*row).is_some())
         .filter(|row| together(compiled.iter().filter(|(_, e)| rustgis_data::query::matches(e, ds, *row, &env)).map(|c| c.0)))
         .count();
     if n > 0 {
@@ -2762,6 +2798,167 @@ fn ahead_key(id: u32) -> String {
     format!("style.importQgis:{id}")
 }
 
+/// A QGIS style file found beside a data file and read (`roads.qml` beside `roads.shp`), which Add
+/// Data applies to the layers it adds from that file, as QGIS applies it when it opens the file
+/// (#882 piece 15). Its notes name the file's base name until they are given each layer's.
+pub(crate) struct StyleBeside {
+    file: String,
+    stem: String,
+    read: StyleRead,
+}
+
+/// The `.qml` of `path`'s base name beside it (`landuse.tif` → `landuse.qml`), when there is one,
+/// as QGIS looks for it. Not for a folder (a File Geodatabase) or an archive of files (a ZIP or
+/// KMZ, whose members QGIS would look for inside it), nor for files that are styles or projects
+/// themselves.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn style_beside(path: &str) -> Option<std::path::PathBuf> {
+    let path = std::path::Path::new(path);
+    if !takes_style_beside(path) {
+        return None;
+    }
+    let qml = path.with_extension("qml");
+    (std::fs::metadata(path).is_ok_and(|m| m.is_file()) && std::fs::metadata(&qml).is_ok_and(|m| m.is_file())).then_some(qml)
+}
+
+/// Whether a file of `path`'s kind takes a style beside it ([`style_beside`]): not an archive, a
+/// style or a project, whose layers keep their own.
+pub(crate) fn takes_style_beside(path: &std::path::Path) -> bool {
+    path.extension()
+        .and_then(|ext| ext.to_str())
+        .is_some_and(|ext| !["zip", "kmz", "qml", "qgs", "qgz", "rgislyr"].contains(&ext.to_ascii_lowercase().as_str()))
+}
+
+/// Why a picture a style given with a file's contents names by its file isn't read: that style
+/// has no folder, and Add Data from contents reads no files.
+const NOT_EMBEDDED: &str = "whose image is a file (a style given with a file's contents reads only images embedded in it)";
+
+/// Reads a style given as text with a file's contents (`"qgisStyleText"`, [`with_style_text`]) for
+/// the layer called `layer`: only images embedded in it (`base64:`) are read, within
+/// [`MARKER_READ_BYTES`]; one it names by its file is noted, not read.
+fn read_style_text(text: &str, layer: &str) -> StyleRead {
+    if text.len() > MAX_XML {
+        return Err("text is too large for a QGIS project or style".into());
+    }
+    rustgis_data::progress::check().map_err(|e| e.to_string())?;
+    let mut images = marker_images();
+    let mut embedded_only = |source: &str, colours: Option<&qgis::SvgColours>| {
+        if source.starts_with("base64:") { images(source, colours) } else { Err((NOT_EMBEDDED, false)) }
+    };
+    let mut report = Report::default();
+    let style = qgis::read_style(text, layer, "", &mut embedded_only, &mut report)?;
+    rustgis_data::progress::check().map_err(|e| e.to_string())?;
+    Ok((style, report))
+}
+
+/// Runs Add Data from a file's contents (`add`: `layer.addDataBytes`, `layer.addDataText`), then
+/// applies the QGIS style given with it as text (`"qgisStyleText"`, named `"qgisStyleFile"`, else
+/// the file's base name with `.qml`) to the layers it added, as Add Data applies a style beside a
+/// file (#882 piece 15): the browser gives a `.qml` picked or dropped together with a file of its
+/// base name this way, since a picked file has no folder to look in. Within the one command, so
+/// one Undo removes both. The style's notes, the notice and the answer's `qgisStyle` are as Add
+/// Data's ([`apply_style_beside`]). Read where the command runs: the text is already in memory,
+/// bounded as Import QGIS Style's text is, and reads no files, only images embedded in it.
+pub(crate) fn with_style_text(s: &mut Session, p: &Value, add: impl FnOnce(&mut Session, &Value) -> CmdResult) -> CmdResult {
+    let Some(text) = ps(p, "qgisStyleText") else { return add(s, p) };
+    let stem = ps(p, "fileName")
+        .and_then(|name| std::path::Path::new(name.trim()).file_stem())
+        .map(|stem| stem.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let file = ps(p, "qgisStyleFile").map(str::trim).filter(|f| !f.is_empty()).map_or_else(|| format!("{stem}.qml"), str::to_string);
+    let before: std::collections::HashSet<u32> = s.map().layers.iter().map(|l| l.id).collect();
+    let mut result = add(s, p)?;
+    let added: Vec<u32> = s.map().layers.iter().map(|l| l.id).filter(|id| !before.contains(id)).collect();
+    // A file that added no layer (a table) has nothing to style: said.
+    if added.is_empty() {
+        let text = crate::notice_text::NoticeText::format(
+            "The QGIS style given with the file ({file}) wasn't applied: the file added no layer",
+            [("file", file.into())],
+        );
+        s.notify_text(text, false);
+        return Ok(result);
+    }
+    let read = read_style_text(text, &stem);
+    let style = apply_style_beside(s, StyleBeside { file, stem, read }, &added);
+    if let Some(answer) = result.as_object_mut() {
+        answer.insert("qgisStyle".into(), style);
+    }
+    Ok(result)
+}
+
+/// Reads the style beside `path` ([`style_beside`]), when there is one.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn read_style_beside(path: &str) -> Option<StyleBeside> {
+    let qml = style_beside(path)?;
+    let stem = std::path::Path::new(path).file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
+    let file = qml.display().to_string();
+    let read = read_style_file(&json!({"path": &file}), &stem);
+    Some(StyleBeside { file, stem, read })
+}
+
+/// Applies a style read beside a file ([`read_style_beside`]) to each of `layers`, the layers Add
+/// Data made from that file, as Import QGIS Style applies it to one, and says so; one that can't
+/// be read is said instead, leaving the layers as they were added. Gives what goes in Add Data's
+/// answer: the style file and its notes, layer by layer.
+pub(crate) fn apply_style_beside(s: &mut Session, beside: StyleBeside, layers: &[u32]) -> Value {
+    let StyleBeside { file, stem, read } = beside;
+    let (style, read_report) = match read {
+        Ok(read) => read,
+        Err(e) => {
+            let text = crate::notice_text::NoticeText::format(
+                "The QGIS style beside the file ({file}) wasn't applied: {error}",
+                [("file", file.clone().into()), ("error", e.clone().into())],
+            );
+            s.notify_text(text, true);
+            return json!({"file": file, "error": e});
+        }
+    };
+    let mut report = Report::default();
+    let mut applied = Vec::new();
+    let mut failed: Vec<(String, String)> = Vec::new();
+    for &id in layers {
+        let Some(name) = s.map().layer(id).map(|l| l.name.clone()) else { continue };
+        // The notes made as it was read name the file's base name: each layer's own name here.
+        let mut own = read_report.clone();
+        for note in &mut own.notes {
+            if note.layer == stem {
+                note.layer.clone_from(&name);
+            }
+        }
+        // A raster the style doesn't fit is left as it was: its note says so, the notice doesn't
+        // name it as styled.
+        match apply_style(s, id, &name, &style, &mut own) {
+            Ok(true) => applied.push(name),
+            Ok(false) => {}
+            Err(e) => failed.push((name, e)),
+        }
+        report.notes.append(&mut own.notes);
+    }
+    // Said once for all the layers it failed on, with the first reason.
+    if let Some((_, error)) = failed.first() {
+        let names: Vec<String> = failed.iter().map(|(name, _)| name.clone()).collect();
+        let text = crate::notice_text::NoticeText::format(
+            "The QGIS style beside the file ({file}) wasn't applied to the layers it added ({count}: {layers}): {error}",
+            [
+                ("file", file.clone().into()),
+                ("count", failed.len().to_string().into()),
+                ("layers", super::layer::first_names(&names).into()),
+                ("error", error.clone().into()),
+            ],
+        );
+        s.notify_text(text, true);
+    }
+    if !applied.is_empty() {
+        let text = crate::notice_text::NoticeText::format(
+            "Applied the QGIS style beside the file ({file}) to {layers}",
+            [("file", file.clone().into()), ("layers", super::layer::first_names(&applied).into())],
+        );
+        s.notify_text(text, false);
+    }
+    notify_report(s, &report);
+    json!({"file": file, "notes": report.notes.iter().map(note_json).collect::<Vec<_>>()})
+}
+
 /// What an import read ahead is taken by.
 #[cfg(not(target_arch = "wasm32"))]
 const IMPORT_AHEAD: &str = "project.importQgis";
@@ -3113,23 +3310,43 @@ fn import_style(s: &mut Session, p: &Value) -> CmdResult {
         Some(_) => return Err("the layer was renamed while its style was read: import it again".into()),
         None => read_style_file(p, &name)?,
     };
+    apply_style(s, id, &name, &style, &mut report)?;
+    notify_report(s, &report);
+    Ok(json!({"notes": report.notes.iter().map(note_json).collect::<Vec<_>>()}))
+}
+
+/// Applies a QGIS style read for the layer `id` (called `name`), noting in `report` what it
+/// couldn't carry over to that layer: a raster's colouring onto a raster, symbols, labels and
+/// the rest onto a feature layer, each layer's opacity and scale range onto either.
+fn apply_style(s: &mut Session, id: u32, name: &str, style: &qgis::Style, report: &mut Report) -> Result<bool, String> {
+    let applied = apply_style_to(s, id, name, style, report);
+    // A 2.5D renderer's notes on how the layer is raised stand only for a layer that was raised.
+    if !raised(s, Some(id)) {
+        style.left_flat(name, feature_layer(s, Some(id)), report);
+    }
+    applied
+}
+
+/// [`apply_style`], before the 2.5D notes are settled.
+fn apply_style_to(s: &mut Session, id: u32, name: &str, style: &qgis::Style, report: &mut Report) -> Result<bool, String> {
     let l = s.map_mut().layer_mut(id).ok_or("no such layer")?;
     if l.raster.is_some() {
         // A style that doesn't fit leaves the raster as it was, its opacity and scale range too.
         if let Some(why) = l.raster.as_ref().and_then(|r| style.raster_misfit(r)) {
-            report.skipped(&name, why);
+            report.skipped(name, why);
+            return Ok(false);
         } else {
             // Pixels still on their way (a remote raster) can't be checked: the style is applied,
             // and a band it reads that the file hasn't is drawn from the file's last band.
             if style.raster.is_some() && l.raster.as_ref().is_some_and(|r| r.data.is_none()) {
                 report.approximated(
-                    &name,
+                    name,
                     "its raster colouring, applied before the raster's bands could be checked (a band the file hasn't is drawn from its last)",
                 );
             }
             if style.raster.is_none() && style.renderer.is_some() {
                 report.skipped(
-                    &name,
+                    name,
                     "a feature layer's symbols and labels, which a raster hasn't (only its opacity and scale range are taken)",
                 );
             }
@@ -3137,18 +3354,19 @@ fn import_style(s: &mut Session, p: &Value) -> CmdResult {
         }
     } else {
         if style.raster.is_some() && style.renderer.is_none() {
-            report.skipped(&name, "a raster's colouring, which a feature layer hasn't (only its opacity and scale range are taken)");
+            report.skipped(name, "a raster's colouring, which a feature layer hasn't (only its opacity and scale range are taken)");
         }
         // Its symbols' own fills are drawn, as with Apply Style; a style without symbols leaves
         // No Fill on.
         let no_fill_dropped = style.renderer.as_ref().and_then(|_| super::layer::end_no_fill_for_new_renderer(l));
         style.apply(l);
-        check_fields(l, &name, &style.rules, style.categories_by.as_ref(), &style.bool_classes, &mut report);
+        check_fields(l, name, &style.rules, style.categories_by.as_ref(), &style.bool_classes, report);
         if style.diagram.is_some() {
-            style.check_diagram_fields(l, &name, &mut report);
+            style.check_diagram_fields(l, name, report);
         }
+        style.check_extrusion(l, name, report);
         // Bound: the layer shows the slider's window at once (nothing changes while it is off).
-        if bind_time(l, &name, style.time.as_deref(), &mut report) {
+        if bind_time(l, name, style.time.as_deref(), report) {
             s.map_mut().apply_time();
         }
         // Last: `l` borrows `s`, so the notice waits until the layer's last use.
@@ -3156,13 +3374,24 @@ fn import_style(s: &mut Session, p: &Value) -> CmdResult {
             s.notify(notice, false);
         }
     }
-    notify_report(s, &report);
-    Ok(json!({"notes": report.notes.iter().map(note_json).collect::<Vec<_>>()}))
+    Ok(true)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A style beside a file of many tables names the first few layers in its notice and counts
+    /// the rest.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_style_notice_names_a_few_layers_and_counts_the_rest() {
+        let names: Vec<String> = (1..=7).map(|i| format!("t{i}")).collect();
+        let first_names = crate::cmd::layer::first_names;
+        assert_eq!(first_names(&names[..2]), "t1, t2");
+        assert_eq!(first_names(&names[..5]), "t1, t2, t3, t4, t5");
+        assert_eq!(first_names(&names), "t1, t2, t3, t4, t5 and 2 more");
+    }
 
     /// A layout picture read is held by its element, not kept again for the import: each use
     /// reads and counts its own; a failure is kept, not read again.
@@ -3246,7 +3475,7 @@ mod tests {
     #[test]
     fn a_pictures_notes_are_said_only_when_it_comes_in() {
         let png = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../map/testdata/qgis/generated/data/picture.png");
-        let turned = "turned pictures, drawn upright";
+        let turned = "pictures whose image is turned inside their box, drawn upright";
         for (source, comes_in) in [(png.display().to_string(), true), ("/home/someone/no/such/x.png".to_string(), false)] {
             let mut layout = rustgis_map::layout::Layout::new("P".to_string(), 210.0, 297.0);
             let element = layout.add(

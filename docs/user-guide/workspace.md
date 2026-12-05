@@ -348,7 +348,14 @@ Each layer keeps its look:
   rule whose filter can't be read on the layer is left out, noted by its label; when none can be,
   or there are more than 200 rules, or they are too long for one expression, every feature is
   drawn with the first rule's symbol, noted. Point cluster, displacement and
-  other renderers that wrap one are drawn by the one inside.
+  other renderers that wrap one are drawn by the one inside. The 2.5D renderer becomes an
+  [extrusion](cartography.md#layer-effects): the roofs' colour as the fill, raised by its height
+  (a number above 0, a field, or a field times a number above 0, in the layer's units and
+  converted to metres; features whose field holds no number above 0 lie flat, counted, or for a
+  layer read in place said without a count; another expression, a layer in degrees or a missing
+  field lies flat, and an extrusion the layer had is taken off), walls shaded when its wall
+  shading is on and a cast shadow when its shadow is. The roofs rise straight up RustGIS's
+  oblique view, not at QGIS's angle, and the walls take the roofs' colour shaded: both noted.
 - **Symbols**: simple fills, lines and markers with their colours, widths in any unit, offsets,
   caps, joins, dashes and the symbol's opacity; a line's simple lines as stacked strokes, its
   rendering passes as their levels when the renderer draws in symbol levels; marker and hashed
@@ -476,7 +483,7 @@ layer's order), its most rows (1 to 500), its header and its cells' text size an
 widened to hold its columns as RustGIS draws them (QGIS fits a table's columns to their text),
 within its page, noted. Headings of its own (headed by the fields' names), its frames past the
 first, several sort columns, its filters (all the layer's features listed, as its definition query
-keeps them), a turn (drawn upright), a text format that doesn't read (10 pt black), its grid lines
+keeps them), a text format that doesn't read (10 pt black), its grid lines
 (drawn as banded rows), background, cell styles, column widths, alignment, wrapping and text styles
 of its own are noted. One on a page without a map, of the atlas's feature or a relation's children,
 of a layer that didn't come in, with no column of a field, or past the 100,000 columns an import's
@@ -495,11 +502,12 @@ other than upside down (each feature fitted as if upright), clipping to the feat
 following it on a page (kept at their extent) and its page printed on a page without its map (kept
 as written) are noted. One of a layer that isn't the project's or didn't come in as a feature layer,
 that has no features or is read in place, or with no map following it, is left out, noted. Labels'
-and pictures' backgrounds and frames, a map's frame, hidden items and locked ones carry over. What a
-layout can't hold is noted: HTML and other items, SVG pictures, scale bars' subdivisions and other
-styles, groups (their items kept on their own), turned maps, shapes, pictures and tables (drawn
-upright), stretched or clipped pictures, a polygon's fill, a map's background colour, label styling
-RustGIS's text lacks (underlines, buffers, shadows), blending, and settings set by expressions.
+and pictures' backgrounds and frames, a map's frame, hidden items, locked ones and every turn but a
+map's carry over. What a layout can't hold is noted: HTML and other items, SVG pictures, scale bars'
+subdivisions and other styles, groups (their items kept on their own), turned maps (drawn upright),
+a picture's image turned inside its box, stretched or clipped pictures, a polygon's fill, a map's
+background colour, label styling RustGIS's text lacks (underlines, buffers, shadows), blending, and
+settings set by expressions.
 
 QGIS filter expressions (a layer's filter, label and renderer rules) carry over: those that are
 SQL (fields compared with values, `LIKE`, `IN`, `IS NULL`, joined by `AND`, `OR` and `NOT`) as
@@ -545,6 +553,25 @@ raster as it was. On a raster still loading (a remote file), the bands can't be 
 style is applied, noted as unchecked, and a band the file hasn't is drawn from its last band.
 In the desktop app the style file and its raster image and SVG markers' files are read in the
 background, with Cancel: the layer is styled once they are read, and a cancelled import leaves it as it was.
+
+A file added with a QGIS style of its base name beside it (`landuse.qml` beside `landuse.tif`,
+`roads.qml` beside `roads.shp`) takes that style, as QGIS applies it when it opens the file: Add
+Data reads it as Import QGIS Style does, with the same notes, names each layer the file gave, and
+says that the style was applied (or why it wasn't, leaving the layer as it was added). One Undo
+removes the layer and its style. `"qgisStyle": false` in `layer.addData` leaves it unapplied.
+Since the style and the pictures it names can be anywhere, the Assistant asks before adding a
+local file that can take one at every access level, unless it passes `"qgisStyle": false`. A
+ZIP or KMZ, a folder (a File Geodatabase) and the layers of a QGIS or GeoLibre project take no
+style beside them: a project's layers keep the project's own style. Saved in a RustGIS project,
+a layer keeps the style it has there when the project is opened again.
+
+In the browser a picked file has no folder to look in, so pick or drop the `.qml` together with
+the file (`roads.qml` with `roads.shp`, `roads.shx` and `roads.dbf`): it is applied to that file's
+layers in the same way, a ZIP's included, and isn't opened as a file of its own. Only pictures
+embedded in such a style are read; one it names by its file is noted. A file that opens a dialog
+first (a DXF drawing, a text opened with Add Delimited Text) or doesn't open doesn't take it,
+and that is said: once its layer is added, apply the style with Import QGIS Style. The same style can be given
+to `layer.addDataBytes` and `layer.addDataText` as `"qgisStyleText"`.
 
 RustGIS works out a map's scale with the OGC's 0.28 mm screen pixel, QGIS at 96 pixels to the
 inch, so the same view is a larger scale in QGIS; scales from QGIS (reference scales, visibility
@@ -794,3 +821,5 @@ duplication and nudging have their own [layout shortcuts](layouts.md#layouts).
   starting `rustgis --sample` also skips the start-up project. The choices are remembered on this
   computer, or in this browser for the web app. Opening files from the command line starts a blank
   map.
+  The Project › Start page's **Recent Projects** list (the desktop app, [see Projects](index.md#projects)) is
+  kept the same way and doesn't change what RustGIS opens with.

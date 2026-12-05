@@ -69,6 +69,42 @@ impl ReadWork {
         self.key = key;
         self
     }
+
+    /// Makes a second read on the same thread after this one (Add Data's style beside its file),
+    /// for the command to take with [`take_beside`]; its own read is taken as before. A Cancel
+    /// reaches `beside` as it reaches the first read, through the read's progress checks (Add
+    /// Data's style read checks before and after its pictures), and fails the whole read: neither
+    /// lands.
+    pub(crate) fn with_beside<B: Send + 'static>(self, beside: impl FnOnce() -> B + Send + 'static) -> Self {
+        let ReadWork { name, key, work: Work::Blocking(work) } = self;
+        let work = Box::new(move || Box::new(Beside { inner: work(), beside: Box::new(beside()) }) as Answer);
+        ReadWork { name, key, work: Work::Blocking(work) }
+    }
+}
+
+/// A read made beside a command's own ([`ReadWork::with_beside`]).
+#[cfg(not(target_arch = "wasm32"))]
+struct Beside {
+    inner: Box<dyn Any + Send>,
+    beside: Box<dyn Any + Send>,
+}
+
+/// Takes the read made beside the command's own ([`ReadWork::with_beside`]), when it is a `B`,
+/// leaving the command's own read placed for it to take by its key.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn take_beside<B: 'static>(s: &mut Session) -> Option<B> {
+    let Ready { key, value } = s.read_ahead.take()?;
+    match value.downcast::<Beside>() {
+        Ok(both) => {
+            let Beside { inner, beside } = *both;
+            s.read_ahead = Some(Ready { key, value: inner });
+            beside.downcast::<B>().ok().map(|b| *b)
+        }
+        Err(value) => {
+            s.read_ahead = Some(Ready { key, value });
+            None
+        }
+    }
 }
 
 /// A read started for a command, to run on a thread of its own.
@@ -89,7 +125,7 @@ pub struct ReadAhead {
     /// Set when the edit starts ([`Self::refresh_table_input`]), carried to its landing.
     room: Option<crate::RoomMade>,
     reservation: Option<crate::undo_memory::Reservation>,
-    /// The rows a layer edit's worker copies, as they were when it was prepared.
+    /// The rows a layer edit copies or a standalone-table delete addresses, as prepared.
     rows: Option<std::sync::Weak<Vec<rustgis_data::Feature>>>,
 }
 
@@ -165,9 +201,14 @@ impl ReadAhead {
             }
         }
         if let Some(rows) = &self.rows {
-            let now = s.layer_id(params).ok().and_then(|id| s.map().layer(id)).map(|l| l.dataset.features.allocation_key());
+            let now = match self.table {
+                Some((_, id, _)) => s.project.table(id).map(|t| &t.dataset.features),
+                None => s.layer_id(params).ok().and_then(|id| s.map().layer(id)).map(|l| &l.dataset.features),
+            };
+            let now = now.map(rustgis_data::Features::allocation_key);
             if !now.is_some_and(|now| now.ptr_eq(rows)) {
-                return Err("the layer changed while the edit was waiting: run the edit again".into());
+                let target = if self.table.is_some() { "table" } else { "layer" };
+                return Err(format!("the {target} changed while the edit was waiting: run the edit again"));
             }
         }
         let Some((opened, table, instance)) = self.table else { return Ok(self) };
@@ -314,6 +355,7 @@ pub fn read_ahead_scanned(s: &mut Session, p: &Value, scan: super::qgis::ImportS
 /// why not.
 pub(crate) const IN_BACKGROUND: &[(&str, &str)] = &[
     ("identify", "Read Full-resolution Pixels"),
+    ("raster.spectral", "Read Spectral Points"),
     ("service.layers", "List Service Layers"),
     ("service.add", "Add Service Layer"),
     ("layer.addData", "Add Data"),
@@ -367,6 +409,7 @@ pub(crate) fn prepare(s: &mut Session, op: Authorized<CommandOp>, owner: Continu
             ready = plan.ready;
             (plan.work, None)
         }
+        "raster.spectral" => (super::imagery::spectral_ahead(s, params)?, None),
         "service.layers" => {
             #[cfg(not(target_arch = "wasm32"))]
             let work = super::service::listing_ahead(s, params)?;
@@ -381,7 +424,7 @@ pub(crate) fn prepare(s: &mut Session, op: Authorized<CommandOp>, owner: Continu
             let work = None;
             (work, None)
         }
-        "layer.addData" => (super::layer::add_data_ahead(params), None),
+        "layer.addData" => (super::layer::with_style_beside_ahead(params, super::layer::add_data_ahead(params)), None),
         "layer.addDataBytes" => (super::raster::add_bytes_ahead(params), None),
         "layer.loadAll" => {
             let layer = s.map().layer(s.layer_id(params)?).ok_or("no such layer")?;
@@ -456,9 +499,13 @@ pub(crate) fn prepare(s: &mut Session, op: Authorized<CommandOp>, owner: Continu
         .and_then(|id| s.project.table(id).map(|t| (s.opened, id, t.instance_id())));
     // A layer edit's worker copies the rows taken here: they must still be the layer's when it
     // starts, so the memory checked then is what it copies (#2431).
-    let rows = (work.is_some() && table.is_none() && spec.mutates && crate::edits_features(spec.id))
-        .then(|| s.layer_id(params).ok().and_then(|id| s.map().layer(id)).map(|l| l.dataset.features.allocation_key()))
-        .flatten();
+    let rows = match table {
+        Some((_, id, _)) if spec.id == "edit.delete" => s.project.table(id).map(|t| t.dataset.features.allocation_key()),
+        None if work.is_some() && spec.mutates && crate::edits_features(spec.id) => {
+            s.layer_id(params).ok().and_then(|id| s.map().layer(id)).map(|l| l.dataset.features.allocation_key())
+        }
+        _ => None,
+    };
     Ok(ReadAhead {
         name,
         op,
@@ -543,10 +590,16 @@ pub(crate) fn peek<'a, T: 'static>(s: &'a Session, key: &str) -> Option<&'a T> {
     s.read_ahead.as_ref().filter(|r| r.key == key)?.value.downcast_ref()
 }
 
-/// What `read` prepared, when it is a `T`, for a test to look at before it lands.
+/// What `read` prepared, when it is a `T`, for a test to look at before it lands: its own read,
+/// under any read made beside it ([`ReadWork::with_beside`]).
 #[cfg(test)]
 pub(crate) fn prepared<T: 'static>(read: &Read) -> Option<&T> {
-    read.ready.as_ref()?.value.downcast_ref::<T>()
+    let value = &read.ready.as_ref()?.value;
+    #[cfg(not(target_arch = "wasm32"))]
+    if let Some(both) = value.downcast_ref::<Beside>() {
+        return both.inner.downcast_ref::<T>();
+    }
+    value.downcast_ref::<T>()
 }
 
 /// Whether a read is placed for `key`, without taking it.

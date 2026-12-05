@@ -21,6 +21,17 @@ pub struct AgentSpec {
     /// The id the model names it by.
     pub id: &'static str,
     pub label: &'static str,
+    /// The AI it runs, as people know it: the name the Assistant pane lists it under, beside the
+    /// same AI set up in RustGIS. An agent that runs whatever AI it is set up with goes by its own.
+    pub brand: &'static str,
+    /// Whose account it answers with, as the Assistant pane says it: "Your Google account". Empty
+    /// for an agent that runs whatever AI it is set up with.
+    pub account: &'static str,
+    /// Whether the Assistant pane offers to chat with it. It does when the agent is the only way
+    /// to use its account, or is the AI the user chose (goose, OpenCode); not when RustGIS reaches
+    /// the same account itself (Codex: the ChatGPT sign-in; Gemini CLI: a Gemini key), nor for
+    /// Claude Code, whose Agent SDK terms need Anthropic's approval for a Claude plan used this way.
+    pub chat: bool,
     /// The agent's own program on the PATH: present when the user has the agent.
     pub program: &'static str,
     /// Arguments that start it in ACP mode (a native ACP agent).
@@ -41,6 +52,9 @@ pub const AGENTS: &[AgentSpec] = &[
     AgentSpec {
         id: "claude-code",
         label: "Claude Code",
+        brand: "Claude",
+        account: "Your Claude account",
+        chat: false,
         program: "claude",
         acp_args: &[],
         adapter: Some(Adapter { program: "claude-agent-acp", package: "@agentclientprotocol/claude-agent-acp@0.92.0" }),
@@ -48,15 +62,64 @@ pub const AGENTS: &[AgentSpec] = &[
     AgentSpec {
         id: "codex",
         label: "Codex",
+        brand: "ChatGPT",
+        account: "Your ChatGPT account",
+        chat: false,
         program: "codex",
         acp_args: &[],
         adapter: Some(Adapter { program: "codex-acp", package: "@agentclientprotocol/codex-acp@2.2.2" }),
     },
-    AgentSpec { id: "gemini", label: "Gemini CLI", program: "gemini", acp_args: &["--acp"], adapter: None },
-    AgentSpec { id: "copilot", label: "GitHub Copilot CLI", program: "copilot", acp_args: &["--acp"], adapter: None },
-    AgentSpec { id: "cursor", label: "Cursor", program: "cursor-agent", acp_args: &["acp"], adapter: None },
-    AgentSpec { id: "opencode", label: "OpenCode", program: "opencode", acp_args: &["acp"], adapter: None },
-    AgentSpec { id: "goose", label: "goose", program: "goose", acp_args: &["acp"], adapter: None },
+    AgentSpec {
+        id: "gemini",
+        label: "Gemini CLI",
+        brand: "Gemini",
+        account: "Your Gemini API key",
+        chat: false,
+        program: "gemini",
+        acp_args: &["--acp"],
+        adapter: None,
+    },
+    AgentSpec {
+        id: "antigravity",
+        label: "Google Antigravity CLI",
+        brand: "Gemini",
+        account: "Your Google account",
+        chat: true,
+        program: "agy",
+        acp_args: &["acp"],
+        adapter: None,
+    },
+    AgentSpec {
+        id: "copilot",
+        label: "GitHub Copilot CLI",
+        brand: "GitHub Copilot",
+        account: "Your GitHub account",
+        chat: true,
+        program: "copilot",
+        acp_args: &["--acp"],
+        adapter: None,
+    },
+    AgentSpec {
+        id: "cursor",
+        label: "Cursor",
+        brand: "Cursor",
+        account: "Your Cursor account",
+        chat: true,
+        program: "cursor-agent",
+        acp_args: &["acp"],
+        adapter: None,
+    },
+    AgentSpec {
+        id: "opencode",
+        label: "OpenCode",
+        brand: "OpenCode",
+        account: "",
+        chat: true,
+        program: "opencode",
+        acp_args: &["acp"],
+        adapter: None,
+    },
+    AgentSpec { id: "goose", label: "goose", brand: "goose", account: "", chat: true, program: "goose", acp_args: &["acp"], adapter: None },
 ];
 
 impl AgentSpec {
@@ -76,6 +139,14 @@ message is all the assistant sees.\n\nTask: ";
 
 /// What a follow-up task is introduced with.
 const FOLLOW_UP: &str = "Follow-up task from RustGIS's assistant (the same map; end with a short report again):\n\n";
+const DIRECT_BRIEF: &str = "You are chatting with the user in RustGIS. Use the rustgis MCP server to work on the open map. The user sees your replies and can approve your requests in the chat pane.\n\n";
+
+/// Who is talking to the ACP agent.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Conversation {
+    Delegated,
+    Direct,
+}
 
 /// Something the agent did or asked, for the app to show or answer.
 #[derive(Clone, Debug, PartialEq)]
@@ -91,6 +162,8 @@ pub enum Event {
     /// It finished a task: its report, and whether it failed. The thread then waits for a
     /// follow-up, unless the agent can't go on ([`Session::finished`]).
     Done { report: String, error: bool },
+    /// A live model change failed or went unconfirmed.
+    ModelChangeFailed,
     /// Its process ended while it waited for a follow-up.
     Closed,
 }
@@ -173,11 +246,76 @@ struct Negotiation {
     started: web_time::Instant,
 }
 
+/// The active model and the choices advertised for this live session.
+#[derive(Clone, Debug)]
+pub struct Models {
+    pub current: String,
+    pub choices: Vec<(String, String)>,
+    config_id: Option<String>,
+}
+
+impl Models {
+    fn parse(result: &Value) -> Option<Self> {
+        // ACP v1 session config takes precedence over the older unstable models extension.
+        if let Some(option) = result
+            .get("configOptions")
+            .and_then(Value::as_array)
+            .and_then(|options| options.iter().take(MAX_MODELS).find(|o| o["category"] == "model" && o["type"] == "select"))
+        {
+            return Self::from_options(
+                option.get("currentValue")?,
+                option.get("options")?,
+                "value",
+                Some(model_id(option.get("id")?)?.to_owned()),
+            );
+        }
+        Self::from_options(result.pointer("/models/currentModelId")?, result.pointer("/models/availableModels")?, "modelId", None)
+    }
+
+    fn from_options(current: &Value, options: &Value, key: &str, config_id: Option<String>) -> Option<Self> {
+        let current = model_id(current)?;
+        let mut choices = Vec::new();
+        for option in options
+            .as_array()?
+            .iter()
+            .take(MAX_MODELS)
+            .flat_map(|option| option.get("options").and_then(Value::as_array).map_or(std::slice::from_ref(option), Vec::as_slice))
+            .take(MAX_MODELS)
+        {
+            let Some(id) = option.get(key).and_then(model_id) else { continue };
+            if choices.iter().any(|(existing, _)| existing == id) {
+                continue;
+            }
+            let name = option.get("name").and_then(Value::as_str).filter(|name| !name.trim().is_empty()).unwrap_or(id);
+            choices.push((id.to_owned(), label(name, MAX_MODEL_NAME).replace(char::is_control, " ")));
+        }
+        choices.iter().any(|(id, _)| id == current).then(|| Self { current: current.to_owned(), choices, config_id })
+    }
+}
+
+const MAX_MODELS: usize = 128;
+const MAX_MODEL_NAME: usize = 64;
+
+fn model_id(value: &Value) -> Option<&str> {
+    value.as_str().filter(|id| !id.is_empty() && id.len() <= MAX_TOOL_ID)
+}
+
+#[derive(Debug)]
+struct ModelChange {
+    id: u64,
+    model: String,
+    uses_config: bool,
+    started: web_time::Instant,
+}
+
 /// One task's ACP session with an agent.
 #[derive(Debug)]
 pub struct Session {
     label: String,
     task: String,
+    conversation: Conversation,
+    startup_timeout: Option<(web_time::Instant, String)>,
+    prompt_released: bool,
     cwd: String,
     mcp: Vec<String>,
     phase: Phase,
@@ -200,6 +338,8 @@ pub struct Session {
     /// The task held until its current mode negotiation succeeds.
     queued: Option<String>,
     asked_mode: Option<Negotiation>,
+    models: Option<Models>,
+    asked_model: Option<ModelChange>,
 }
 
 /// The longest message kept from an agent (bytes): the rest is cut.
@@ -240,9 +380,17 @@ impl Session {
     /// (program and arguments), and the first line to send (`initialize`).
     /// `auto`: the user lets agents act without asking (their full-access mode).
     pub fn new(label: &str, task: &str, cwd: &str, mcp: Vec<String>, auto: bool) -> (Session, String) {
+        Self::new_for(label, task, cwd, mcp, auto, Conversation::Delegated)
+    }
+
+    /// Like [Self::new], with instructions that match who is sending the messages.
+    pub fn new_for(label: &str, task: &str, cwd: &str, mcp: Vec<String>, auto: bool, conversation: Conversation) -> (Session, String) {
         let s = Session {
             label: label.into(),
             task: task.into(),
+            conversation,
+            startup_timeout: None,
+            prompt_released: false,
             cwd: cwd.into(),
             mcp,
             phase: Phase::Initializing,
@@ -258,6 +406,8 @@ impl Session {
             mode: None,
             queued: None,
             asked_mode: None,
+            models: None,
+            asked_model: None,
         };
         let init = rpc(
             INIT,
@@ -288,7 +438,33 @@ impl Session {
                     out.push(json!({"jsonrpc": "2.0", "id": id, "error": {"code": -32601, "message": format!("RustGIS doesn't provide {method}")}}).to_string());
                 }
             }
-            (Some("session/update"), None) => events.extend(self.update(msg.pointer("/params/update").unwrap_or(&Value::Null), &mut out)),
+            (Some("session/update"), None) => {
+                let update = msg.pointer("/params/update").unwrap_or(&Value::Null);
+                if update.get("sessionUpdate").and_then(Value::as_str) == Some("config_option_update") {
+                    if self.session_id.as_deref().is_some_and(|sid| msg.pointer("/params/sessionId").and_then(Value::as_str) == Some(sid)) {
+                        // A snapshot lists every option, so one without a model option removes it. One
+                        // whose model option RustGIS can't read keeps the known list, as a reply does.
+                        // `category` is optional, so the known option is also recognized by its id.
+                        let known = self.models.as_ref().and_then(|models| models.config_id.clone());
+                        let removed = known.as_deref().is_some_and(|known| {
+                            update.get("configOptions").and_then(Value::as_array).is_some_and(|options| {
+                                !options.iter().any(|o| o["category"] == "model" || o.get("id").and_then(Value::as_str) == Some(known))
+                            })
+                        });
+                        match Models::parse(update) {
+                            Some(models) => self.models = Some(models),
+                            None if removed => {
+                                // A change to an option that no longer exists can't be confirmed.
+                                self.models = None;
+                                self.asked_model = None;
+                            }
+                            None => {}
+                        }
+                    }
+                } else {
+                    events.extend(self.update(update, &mut out));
+                }
+            }
             // A response to one of RustGIS's requests.
             (None, Some(id)) => self.response(id.as_u64(), &msg, &mut out, &mut events),
             _ => {}
@@ -298,6 +474,30 @@ impl Session {
 
     /// Accept only the current negotiation or turn reply; a failed downgrade never releases work.
     fn response(&mut self, id: Option<u64>, msg: &Value, out: &mut Vec<String>, events: &mut Vec<Event>) {
+        if let Some(asked) = self.asked_model.take_if(|asked| Some(asked.id) == id) {
+            if let Some(result) = msg.get("result").filter(|r| r.is_object() && msg.get("error").is_none()) {
+                if asked.uses_config {
+                    // ACP requires the reply to list the options again. One that doesn't confirms
+                    // nothing, so the last confirmed model and the list stay.
+                    match Models::parse(result) {
+                        Some(models) => {
+                            if models.current != asked.model {
+                                events.push(Event::ModelChangeFailed);
+                            }
+                            self.models = Some(models);
+                        }
+                        None => events.push(Event::ModelChangeFailed),
+                    }
+                } else if let Some(models) = &mut self.models
+                    && models.config_id.is_none()
+                {
+                    models.current = asked.model;
+                }
+            } else {
+                events.push(Event::ModelChangeFailed);
+            }
+            return;
+        }
         // A stale response cannot change the confirmed mode or release a held prompt.
         if self.asked_mode.as_ref().is_some_and(|asked| Some(asked.id) == id) {
             let Some(asked) = self.asked_mode.take() else { return };
@@ -377,6 +577,7 @@ impl Session {
                     return;
                 };
                 self.session_id = Some(sid.to_string());
+                self.models = Models::parse(result);
                 self.phase = Phase::Working;
                 self.modes = result
                     .pointer("/modes/availableModes")
@@ -384,10 +585,14 @@ impl Session {
                     .and_then(|modes| modes.iter().map(|m| m.get("id")?.as_str().map(str::to_string)).collect::<Option<Vec<_>>>())
                     .unwrap_or_default();
                 self.mode = result.pointer("/modes/currentModeId").and_then(Value::as_str).map(str::to_string);
+                let brief = match self.conversation {
+                    Conversation::Delegated => BRIEF,
+                    Conversation::Direct => DIRECT_BRIEF,
+                };
                 let prompt = rpc(
                     PROMPT,
                     "session/prompt",
-                    json!({"sessionId": sid, "prompt": [{"type": "text", "text": format!("{BRIEF}{}", self.task)}]}),
+                    json!({"sessionId": sid, "prompt": [{"type": "text", "text": format!("{brief}{}", self.task)}]}),
                 );
                 self.queued = Some(prompt);
                 out.extend(self.release_prompt(true, events));
@@ -452,6 +657,42 @@ impl Session {
         Some(id)
     }
 
+    /// Model information is available once the agent creates the session.
+    pub fn models(&self) -> Option<&Models> {
+        self.models.as_ref()
+    }
+
+    /// Whether a model change is still awaiting a reply.
+    pub fn changing_model(&self) -> bool {
+        self.asked_model.is_some()
+    }
+
+    /// Change the model between turns. Only the matching reply confirms the selection.
+    pub fn set_model(&mut self, model: &str) -> Option<String> {
+        let models = self.models.as_ref()?;
+        if self.phase != Phase::Idle
+            || self.changing_model()
+            || models.current == model
+            || !models.choices.iter().any(|(id, _)| id == model)
+        {
+            return None;
+        }
+        let sid = self.session_id.as_ref()?;
+        let (method, params) = match &models.config_id {
+            Some(config) => ("session/set_config_option", json!({"sessionId": sid, "configId": config, "value": model})),
+            None => ("session/set_model", json!({"sessionId": sid, "modelId": model})),
+        };
+        let uses_config = models.config_id.is_some();
+        let id = self.request_id()?;
+        self.asked_model = Some(ModelChange { id, model: model.to_owned(), uses_config, started: web_time::Instant::now() });
+        Some(rpc(id, method, params))
+    }
+
+    /// The transport couldn't queue the request, so there will be no reply.
+    pub fn model_send_failed(&mut self) {
+        self.asked_model = None;
+    }
+
     /// Ask for a mode under a new identity, with at most one change in flight. A sent
     /// change can still be applied by the agent even if its response is ignored locally.
     fn switch_mode(&mut self, mode: String) -> Option<String> {
@@ -471,7 +712,10 @@ impl Session {
             return Vec::new();
         }
         match self.ready(upgrade) {
-            Ready::Now => self.queued.take().into_iter().collect(),
+            Ready::Now => {
+                self.prompt_released = true;
+                self.queued.take().into_iter().collect()
+            }
             Ready::Switch(mode) => match self.switch_mode(mode) {
                 Some(line) => vec![line],
                 None => {
@@ -544,10 +788,24 @@ impl Session {
         (out, events)
     }
 
-    /// Retire a session after an unanswered negotiation. A timed-out request can still
+    /// Bound startup for a direct chat that can start without downloading an adapter.
+    pub fn limit_startup(&mut self, report: String) {
+        self.startup_timeout = Some((web_time::Instant::now() + web_time::Duration::from_secs(120), report));
+    }
+
+    /// Retire a session after an unanswered startup or mode negotiation. A timed-out request can still
     /// change the agent's mode later, so this session must never receive another task.
     pub fn poll(&mut self) -> Vec<Event> {
+        if matches!(self.phase, Phase::Initializing | Phase::Starting)
+            && let Some((_, report)) = self.startup_timeout.take_if(|(at, _)| web_time::Instant::now() >= *at)
+        {
+            return self.finish_with(report, true);
+        }
         if !self.asked_mode.as_ref().is_some_and(|a| a.started.elapsed() >= web_time::Duration::from_secs(60)) {
+            // An unanswered change keeps the last confirmed model, so the menu stays to try again.
+            if self.asked_model.take_if(|a| a.started.elapsed() >= web_time::Duration::from_secs(60)).is_some() {
+                return vec![Event::ModelChangeFailed];
+            }
             return Vec::new();
         }
         self.mode = None;
@@ -666,16 +924,17 @@ impl Session {
     /// A follow-up task for the thread after its last prompt finishes. It uses the same
     /// readiness gate as the first prompt; a refusal is returned as an event with no prompt.
     pub fn follow_up(&mut self, task: &str) -> Option<(Vec<String>, Vec<Event>)> {
-        let sid = self.session_id.clone().filter(|_| self.phase == Phase::Idle)?;
+        let sid = self.session_id.clone().filter(|_| self.phase == Phase::Idle && !self.changing_model())?;
         let id = self.request_id()?;
         self.phase = Phase::Working;
         self.prompt_id = id;
         self.last.clear();
-        let prompt = rpc(
-            self.prompt_id,
-            "session/prompt",
-            json!({"sessionId": sid, "prompt": [{"type": "text", "text": format!("{FOLLOW_UP}{task}")}]}),
-        );
+        let message = match self.conversation {
+            Conversation::Delegated => format!("{FOLLOW_UP}{task}"),
+            Conversation::Direct if !self.prompt_released => format!("{DIRECT_BRIEF}{task}"),
+            Conversation::Direct => task.to_string(),
+        };
+        let prompt = rpc(self.prompt_id, "session/prompt", json!({"sessionId": sid, "prompt": [{"type": "text", "text": message}]}));
         self.queued = Some(prompt);
         let mut events = Vec::new();
         let out = self.release_prompt(true, &mut events);
@@ -688,6 +947,8 @@ impl Session {
             Phase::Finished => return Vec::new(),
             Phase::Idle => {
                 self.phase = Phase::Finished;
+                // A model change waiting for this process's reply will never get one.
+                self.asked_model = None;
                 return vec![Event::Closed];
             }
             _ => {}
@@ -727,6 +988,7 @@ impl Session {
         self.phase = Phase::Finished;
         self.queued = None;
         self.asked_mode = None;
+        self.asked_model = None;
         self.stop_reason = None;
         let report = if report.trim().is_empty() { format!("{} finished without a report.", self.label) } else { report };
         vec![Event::Done { report, error }]
@@ -808,6 +1070,137 @@ pub fn installed() -> Installed {
 #[cfg(test)]
 mod mode_tests {
     use super::*;
+
+    #[test]
+    fn legacy_model_selection_waits_for_the_live_session_reply() {
+        let (mut s, _) = Session::new_for("Agent", "First", "/w", vec![], false, Conversation::Direct);
+        s.line(r#"{"id":0,"result":{"protocolVersion":1}}"#);
+        s.line(
+            r#"{"id":1,"result":{"sessionId":"s","models":{"currentModelId":"a","availableModels":[
+            {"modelId":"a","name":"First"},
+            {"modelId":"b","name":"Second"},
+            {"modelId":"b","name":"Duplicate"},
+            {"modelId":null,"name":"Invalid"}
+        ]}}}"#,
+        );
+        let models = s.models().unwrap();
+        assert_eq!(models.current, "a");
+        assert_eq!(models.choices, [("a".into(), "First".into()), ("b".into(), "Second".into())]);
+        assert!(s.set_model("unadvertised").is_none());
+        let request = serde_json::from_str::<Value>(&s.set_model("b").unwrap()).unwrap();
+        assert_eq!(request, json!({"jsonrpc":"2.0","id":3,"method":"session/set_model","params":{"sessionId":"s","modelId":"b"}}));
+        assert!(s.follow_up("Next").is_none());
+        s.line(r#"{"id":4,"result":{}}"#);
+        assert_eq!(s.models().unwrap().current, "a");
+        s.line(r#"{"id":3,"result":{}}"#);
+        assert_eq!(s.models().unwrap().current, "b");
+        assert!(s.follow_up("Next").is_some());
+    }
+
+    #[test]
+    fn config_model_uses_grouped_options_and_the_agent_reported_value() {
+        let (mut s, _) = Session::new_for("Agent", "First", "/w", vec![], false, Conversation::Direct);
+        let options = |current: &str| {
+            json!([{
+                "category": "model", "type": "select", "id": "agent-model", "currentValue": current,
+                "options": [{"group":"models","name":"Models","options":[
+                    {"value":"a","name":"First"},
+                    {"value":"b","name":"λ".repeat(MAX_MODEL_NAME + 1)},
+                    {"value":"z".repeat(MAX_TOOL_ID + 1),"name":"Oversize"}
+                ]}]
+            }])
+        };
+        s.line(r#"{"id":0,"result":{"protocolVersion":1}}"#);
+        s.line(&json!({"id":1,"result":{"sessionId":"s","configOptions":options("a")}}).to_string());
+        let models = s.models().unwrap();
+        assert_eq!(models.choices.len(), 2);
+        assert_eq!(models.choices[1].1, format!("{}…", "λ".repeat(MAX_MODEL_NAME)));
+        let request = serde_json::from_str::<Value>(&s.set_model("b").unwrap()).unwrap();
+        assert_eq!(
+            request,
+            json!({"jsonrpc":"2.0","id":3,"method":"session/set_config_option","params":{
+                "sessionId":"s","configId":"agent-model","value":"b"
+            }})
+        );
+        assert_eq!(s.line(r#"{"id":3,"error":{"code":-32601}}"#).1, [Event::ModelChangeFailed]);
+        assert_eq!(s.models().unwrap().current, "a");
+        s.set_model("b").unwrap();
+        s.line(&json!({"id":4,"result":{"configOptions":options("b")}}).to_string());
+        assert_eq!(s.models().unwrap().current, "b");
+        s.line(
+            &json!({"method":"session/update","params":{"sessionId":"s","update":{
+                "sessionUpdate":"config_option_update","configOptions":options("a")
+            }}})
+            .to_string(),
+        );
+        assert_eq!(s.models().unwrap().current, "a");
+
+        // A reply without the options confirms nothing: the last confirmed model and the list stay.
+        s.set_model("b").unwrap();
+        assert_eq!(s.line(r#"{"id":5,"result":{}}"#).1, [Event::ModelChangeFailed]);
+        let models = s.models().unwrap();
+        assert_eq!((models.current.as_str(), models.choices.len()), ("a", 2));
+
+        // An update whose model option can't be read keeps them too.
+        let update = |options: Value| {
+            json!({"method":"session/update","params":{"sessionId":"s","update":{
+                "sessionUpdate":"config_option_update","configOptions":options
+            }}})
+            .to_string()
+        };
+        s.line(&update(json!([{"category":"model","type":"select","id":"agent-model","currentValue":"a"}])));
+        assert_eq!(s.models().unwrap().current, "a");
+
+        // A change that is never answered keeps the confirmed model and the menu.
+        s.set_model("b").unwrap();
+        if let Some(asked) = &mut s.asked_model {
+            asked.started = web_time::Instant::now() - web_time::Duration::from_secs(61);
+        }
+        assert_eq!(s.poll(), [Event::ModelChangeFailed]);
+        assert!(!s.changing_model());
+        let models = s.models().unwrap();
+        assert_eq!((models.current.as_str(), models.choices.len()), ("a", 2));
+
+        // The model option without its optional category is still the same option.
+        s.line(&update(json!([{"type":"select","id":"agent-model","currentValue":"a","options":[]}])));
+        assert_eq!(s.models().unwrap().current, "a");
+
+        // A snapshot without a model option means the agent no longer offers one, and a change
+        // still waiting for its reply ends with it.
+        s.set_model("b").unwrap();
+        s.line(&update(json!([])));
+        assert!(s.models().is_none());
+        assert!(!s.changing_model());
+    }
+
+    #[test]
+    fn an_exit_ends_a_pending_model_change() {
+        let (mut s, _) = Session::new_for("Agent", "First", "/w", vec![], false, Conversation::Direct);
+        s.line(r#"{"id":0,"result":{"protocolVersion":1}}"#);
+        s.line(r#"{"id":1,"result":{"sessionId":"s","models":{"currentModelId":"a","availableModels":[{"modelId":"a","name":"A"},{"modelId":"b","name":"B"}]}}}"#);
+        assert!(s.idle(), "an agent without modes refuses the first prompt and waits");
+        s.set_model("b").unwrap();
+        assert!(s.changing_model());
+        assert_eq!(s.exited(true, ""), [Event::Closed]);
+        assert!(!s.changing_model());
+    }
+
+    #[test]
+    fn a_refused_first_direct_prompt_keeps_its_introduction_for_the_retry() {
+        let (mut s, _) = Session::new_for("Agent", "First", "/w", vec![], false, Conversation::Direct);
+        s.line(r#"{"id":0,"result":{"protocolVersion":1}}"#);
+        let (out, events) = s.line(r#"{"id":1,"result":{"sessionId":"s","modes":{"currentModeId":"unknown","availableModes":[]}}}"#);
+        assert!(out.is_empty());
+        assert!(matches!(events.as_slice(), [Event::Done { error: true, .. }]));
+        s.set_auto(true);
+        let prompt_text =
+            |out: Vec<String>| serde_json::from_str::<Value>(&out[0]).unwrap()["params"]["prompt"][0]["text"].as_str().unwrap().to_owned();
+        let (out, _) = s.follow_up("Retry").unwrap();
+        assert_eq!(prompt_text(out), format!("{DIRECT_BRIEF}Retry"));
+        s.line(&format!(r#"{{"id":{},"result":{{"stopReason":"end_turn"}}}}"#, s.prompt_id));
+        let (out, _) = s.follow_up("Next").unwrap();
+        assert_eq!(prompt_text(out), "Next");
+    }
 
     #[test]
     fn a_timed_out_mode_request_retires_the_session_even_between_turns() {

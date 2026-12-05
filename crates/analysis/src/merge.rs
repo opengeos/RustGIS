@@ -55,15 +55,15 @@ pub(crate) fn run(inputs: &dyn Inputs, params: &Json) -> Result<ToolResult, Stri
     let no_memory = |e: TryReserveError| format!("Merge: not enough memory for {n} features: {e}");
     crate::control::begin(n);
     crate::control::check()?;
-    out.features.try_reserve_exact(n).map_err(no_memory)?;
+    out.features.try_reserve_rows(n).map_err(no_memory)?;
     for (i, ds) in layers.iter().enumerate() {
         let mapping = mappings.get(i).ok_or("Merge field mapping is missing")?;
         let selection = selected(i);
         let all = 0..if selection.is_empty() { ds.features.len() } else { 0 };
         for row in selection.iter().copied().chain(all) {
-            let Some(feature) = ds.features.get(row) else { continue };
+            let Some(feature) = ds.features.row(row) else { continue };
             crate::control::check()?;
-            if feature.geometry.as_ref().is_some_and(|g| g.kind() != first.geometry_type) {
+            if feature.geometry().is_some_and(|g| g.kind() != first.geometry_type) {
                 return Err(format!("{}: a feature does not match the layer geometry type", ds.name));
             }
             let mut attrs = Vec::new();
@@ -74,7 +74,7 @@ pub(crate) fn run(inputs: &dyn Inputs, params: &Json) -> Result<ToolResult, Stri
                     *value = crate::tools::try_clone_value(ds.value(row, source)).map_err(no_memory)?;
                 }
             }
-            let geometry = match feature.geometry.as_ref().map(|g| clone_geometry_paced(g, &mut pace)).transpose() {
+            let geometry = match feature.geometry().map(|g| clone_geometry_paced(g, &mut pace)).transpose() {
                 Ok(geometry) => geometry,
                 Err(CloneGeometryError::Cancelled) => return Err(crate::control::Cancelled.into()),
                 Err(CloneGeometryError::Reserve(e)) => return Err(no_memory(e)),

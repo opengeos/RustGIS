@@ -883,6 +883,13 @@ fn position(app: &mut RustGisApp, ui: &mut Ui, l: &Layer, c: &Class) {
         if ui.checkbox(&mut on, tl!("Try other places round the point")).on_hover_text(help).changed() {
             run(app, "labels.placement", c.params(json!({"otherPositions": on})));
         }
+        let mut on = c.it.stack;
+        let help = tl!(
+            "When the label fits nowhere on one line, it tries the same places with its text on two, broken at a space. Not for one word, text already on lines, a label moved by hand, or a class showing all labels; nor for a label square to a line or along a guide where it finds one."
+        );
+        if ui.checkbox(&mut on, tl!("Stack the text on two lines when it doesn't fit")).on_hover_text(help).changed() {
+            run(app, "labels.placement", c.params(json!({"stack": on})));
+        }
         square_to(app, ui, l, c);
     }
     // Polygons: where the text fits best inside, tried before the label's own place (#3268), then
@@ -1036,7 +1043,7 @@ fn crowding(app: &mut RustGisApp, ui: &mut Ui, l: &Layer, c: &Class) {
                     .add(egui::DragValue::new(&mut v).update_while_editing(false).range(LABEL_WEIGHT).speed(0.05).max_decimals(0))
                     .labelled_by(input_label.id)
                     .on_hover_text(tl!(
-                        "A label whose class's weight isn't above this isn't placed over one of this layer's points, lines or polygon outlines (an extruded roof's edge counts until the roof is raised further than the edge reaches), except its own feature's. 0: they are no obstacle."
+                        "A label whose class's weight isn't above this isn't placed over one of this layer's points, lines or polygons, their outlines and drawn fills (an extruded roof counts until it is raised further than its edge reaches), except its own feature's. 0: they are no obstacle."
                     ));
                 if drag.settled(ui, &r, &mut v) && label_weight(v) != l.labels.obstacle_weight {
                     run(app, "labels.placement", c.params(json!({"obstacleWeight": label_weight(v)})));
@@ -1658,6 +1665,75 @@ mod tests {
         assert!(h.query_by_role_and_label(Role::CheckBox, BOX).is_none(), "not for polygons");
     }
 
+    /// A point layer's labels can go on two lines where they don't fit on one (#3779): one undo
+    /// step, for the class chosen, kept and said while it shows all labels, and no such box for
+    /// lines or polygons.
+    #[test]
+    fn stack_is_set_in_the_pane_for_points() {
+        use egui::accesskit::{Role, Toggled};
+        const BOX: &str = "Stack the text on two lines when it doesn't fit";
+        let mut app = with_cities();
+        app.run("labels.class.add", json!({"name": "Named"})).unwrap();
+        let mut h = harness(app);
+        h.run();
+        open_tab(&mut h, "Position");
+        let on = |h: &egui_kittest::Harness<'_, RustGisApp>| h.state().session.map().layer_by_name("Cities").unwrap().labels.default.stack;
+        let ticked = |h: &egui_kittest::Harness<'_, RustGisApp>| {
+            h.get_by_role_and_label(Role::CheckBox, BOX).accesskit_node().toggled() == Some(Toggled::True)
+        };
+        assert!(!on(&h) && !ticked(&h));
+        h.get_by_role_and_label(Role::CheckBox, BOX).click();
+        h.run();
+        assert!(on(&h) && ticked(&h));
+        h.state_mut().session.run("edit.undo", &json!({})).unwrap();
+        h.run();
+        assert!(!on(&h) && !ticked(&h));
+        h.get_by_role_and_label(Role::CheckBox, BOX).click();
+        h.run();
+        h.get_by_role_and_label(Role::CheckBox, BOX).click();
+        h.run();
+        assert!(!on(&h));
+        let cities = layer_id(h.state(), "Cities");
+        // Square to a line or along a guide, a label that finds none still stacks: the box stays.
+        for change in
+            [json!({"position": "perpendicular", "to": {"layer": "Rivers"}}), json!({"position": "auto", "guide": {"layer": "Rivers"}})]
+        {
+            let mut p = change.clone();
+            p["layer"] = json!(cities);
+            h.state_mut().session.run("labels.placement", &p).unwrap();
+            h.run();
+            h.get_by_role_and_label(Role::CheckBox, BOX).click();
+            h.run();
+            assert!(on(&h), "{change}");
+            h.get_by_role_and_label(Role::CheckBox, BOX).click();
+            h.run();
+            assert!(!on(&h), "{change}");
+        }
+        h.state_mut().session.run("labels.placement", &json!({"layer": cities, "guide": null})).unwrap();
+        // Showing all labels, it does nothing, and is kept for when they aren't.
+        h.state_mut().session.run("labels.placement", &json!({"layer": cities, "showAll": true})).unwrap();
+        h.run();
+        h.get_by_role_and_label(Role::CheckBox, BOX).click();
+        h.run();
+        assert!(on(&h));
+        assert!(h.state().session.notices.iter().any(|n| n.text.contains("stack kept, but it does nothing")));
+        // The class chosen, not the Default.
+        pick_class(&mut h, "Default", "Named");
+        h.get_by_role_and_label(Role::CheckBox, BOX).click();
+        h.run();
+        assert!(labels(h.state()).class("Named").unwrap().stack);
+        h.get_by_role_and_label(Role::CheckBox, BOX).click();
+        h.run();
+        assert!(!labels(h.state()).class("Named").unwrap().stack);
+        assert!(on(&h), "the Default's is its own");
+        for name in ["Rivers", "Countries"] {
+            let id = layer_id(h.state(), name);
+            h.state_mut().session.run("layer.select", &json!({"layer": id})).unwrap();
+            h.run();
+            assert!(h.query_by_role_and_label(Role::CheckBox, BOX).is_none(), "{name}");
+        }
+    }
+
     /// A polygon layer's labels can try other places inside their polygons (#3268): the box is
     /// there but for a curved label or one along a guide, it undoes, and hiding it keeps what it was
     /// set to.
@@ -1888,7 +1964,7 @@ mod tests {
         // neither.
         h.state_mut().session.run("layer.select", &json!({"layer": cities})).unwrap();
         h.state_mut().session.map_mut().layer_mut(cities).unwrap().aggregation =
-            Some(rustgis_engine::map::effects::Aggregation { hexagons: true, size: 20.0 });
+            Some(rustgis_engine::map::effects::Aggregation::bins(true, 20.0));
         h.run();
         assert!(h.query_by_role_and_label(Role::SpinButton, LABEL).is_none(), "no row for a cluster layer");
         h.state_mut().session.map_mut().layer_mut(cities).unwrap().aggregation = None;

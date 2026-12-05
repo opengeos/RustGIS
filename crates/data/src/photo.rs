@@ -179,7 +179,12 @@ fn type_size(ty: u16) -> Option<usize> {
 
 /// What a JPEG's EXIF says; `None` when it has no EXIF.
 pub fn read_exif(bytes: &[u8]) -> Option<Exif> {
-    let t = Tiff::new(exif_block(bytes)?)?;
+    read_exif_block(exif_block(bytes)?)
+}
+
+/// What an EXIF block (a TIFF structure, after its `Exif` mark) says.
+pub(crate) fn read_exif_block(block: &[u8]) -> Option<Exif> {
+    let t = Tiff::new(block)?;
     let ifd0 = t.entries(usize::try_from(t.u32(4)?).ok()?);
     let mut x = Exif { orientation: 1, ..Exif::default() };
     x.make = find(&ifd0, 0x010F).and_then(|e| t.ascii(e));

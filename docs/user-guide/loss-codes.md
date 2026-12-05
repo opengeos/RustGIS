@@ -68,9 +68,17 @@ Copyright text could not be read or written in a raster's tag, or differs from t
 
 A value could not be kept and was read or written as empty (null). Examples are spreadsheet error cells, text in a date or yes/no column, and a result that is not a number.
 
-**Where you see it:** reading a spreadsheet, Parquet, PostGIS or table-based source; reading DTED or GRIB rasters; Calculate Field.
+**Where you see it:** reading a spreadsheet, Parquet, PostGIS or table-based source; reading DTED or GRIB rasters; Calculate Field; opening a project or importing a layout file whose halos or legend level styles can't be read; opening a project whose geoprocessing environment or measured graticules hold a value that can't be used.
 
 **What to do:** Correct the value in the source, or, on export, use a destination field that can hold it.
+
+### `dropped.cells` { #dropped.cells }
+
+Cells of a raster inside the area asked for were left out, because they could not be laid out in one grid with the rest of the area. An area across the antimeridian on a grid that does not go round the globe is one example.
+
+**Where you see it:** adding the rows of a box of a GRIB record (`layer.addUrl` with `"bytes"` and `"bbox"`).
+
+**What to do:** Where the notice says a box on each side reaches them, ask for one area on each side of the antimeridian; else read the whole raster.
 
 ### `dropped.calculation-result` { #dropped.calculation-result }
 
@@ -136,11 +144,19 @@ A layer's mask was cleared because the destination map has no compatible mask la
 
 **What to do:** Copy or add the mask layer with the layer it masks.
 
+### `dropped.photo-position` { #dropped.photo-position }
+
+A picture's EXIF held a GPS position that was not used: the picture was read as a raster without coordinates.
+
+**Where you see it:** adding a geotagged JPEG with `"as": "scan"`, and opening a project that holds it.
+
+**What to do:** To see where it was taken, add it without "as": "scan" and with no world file placing it, as a point in the photo layer; to place the picture itself, georeference it.
+
 ### `dropped.over-limit` { #dropped.over-limit }
 
 RustGIS included only part of the data because it is past a size limit.
 
-**Where you see it:** reading point-cloud (LAS and LAZ), DXF, GML, KML or photo data, a raster with a very long list of class names, or sharing a web map, web layer viewer, web scene or locator.
+**Where you see it:** reading point-cloud (LAS and LAZ), DXF, GML, KML or photo data, a raster with a very long list of class names, or sharing a web map, web layer viewer, web scene or locator; opening a project with more layouts than are held; opening a project or importing a layout file with more layout elements than are held; importing the maps of a project that holds more than are taken.
 
 **What to do:** Use less data at once, such as by filtering or clipping the source first, or keep fewer fields (columns) in it.
 
@@ -154,9 +170,65 @@ may be left out, or a fallback shape may be used for a character marker.
 **What to do:** Make a font that covers those characters available to RustGIS and draw or export again.
 For Japanese, Chinese or Korean, try Noto Sans CJK.
 
+### `dropped.off-page` { #dropped.off-page }
+
+Part of a layout element lies past the page's edge, so the export cut it there, or the whole element
+is off the page and the export left it out.
+
+**Where you see it:** exporting a layout to PNG, PDF or SVG (or a region of its page to PNG), a
+map series, or a report whose pages draw a layout, with a line or arrow, shape, picture, legend,
+north arrow, profile, table, chart or other element that runs past the page. A map frame is said
+only when more than half of it is off the page, as a frame may bleed past the edge on purpose. The
+ink of texts and scale bars that run off the page is said by their own notices; their background is
+said here. Placing, moving or resizing an element, or changing the page's size, says the same
+before any export, without a code.
+
+**What to do:** Move or resize the element so it lies inside the page, or make the page larger.
+
+### `dropped.source-details` { #dropped.source-details }
+
+Unsupported details of a saved data source were left out when this session replaced its configuration.
+
+**What to do:** Review the saved data source and re-enter its details in a version of RustGIS that supports them.
+
+### `dropped.reference` { #dropped.reference }
+
+Something that refers to an item that isn't there, such as a layout element or map series tied to a map frame its layout lacks, was left out.
+
+**Where you see it:** opening a project or importing a layout file.
+
+**What to do:** Correct the file so it holds the item referred to, or add what was left out again.
+
+### `dropped.preset-setting` { #dropped.preset-setting }
+
+A relief preset held settings this version doesn't apply from a preset (a newer RustGIS saved them, or a key a preset doesn't take): the light was applied without them, the preset itself keeping them, or the preset was removed with them.
+
+**Where you see it:** applying a Shaded Relief preset (`raster.reliefPreset`), or removing one (`raster.saveReliefPreset` `"remove"`).
+
+**What to do:** Apply the preset in the RustGIS that saved it, or set those settings on the layer by hand where this version has them.
+
 ## Changed
 
 Changed means data is still there but was altered, such as cut short or rounded.
+
+### `dropped.chart-shape` { #dropped.chart-shape }
+
+A layout chart did not draw some of its values in full: a treemap draws no box for a value of zero or below, a box drawn under a point across not to its share, a line of its key wider than the chart cut short with an ellipsis, and nothing but its placeholder when its title or its key leaves its boxes no room.
+
+**Where you see it:** adding or changing a layout chart drawn as a treemap, and exporting a layout
+or a report that shows one. The notice says how many bars got no box, how many boxes are drawn
+under a point across, how many lines of its key are cut short, or that its title or its key leaves
+its boxes no room. A box too small for its text isn't a loss: the key under the boxes names it.
+
+**What to do:** Give the chart a larger box, a shorter title, shorter names or fewer bars (a lower "bars" count, with an Other bar). A chart of a bar per feature can leave its values of zero and below out with a definition query; a grouped chart can't, as the query changes each group's sum.
+
+### `changed.repaired` { #changed.repaired }
+
+A value a file held that RustGIS can't use, such as a size out of range, a repeated id or a reference to something that isn't there, was changed or cleared.
+
+**Where you see it:** opening a project or importing a layout file whose elements, page or grid labels had to be changed.
+
+**What to do:** Check what the notice names, and correct it in the file or set it again.
 
 ### `changed.csv-guard` { #changed.csv-guard }
 
@@ -184,11 +256,11 @@ A field name was changed to fit the format it was written to, or prefixed with a
 
 ### `changed.cut` { #changed.cut }
 
-Text was cut short to fit a format or a limit.
+Text, or a list a file gave, was cut short to fit a format or a limit.
 
-**Where you see it:** exporting to Shapefile (254 bytes per value); labels and annotations; reading raster band or class names; Paste Layers and Add Layer File.
+**Where you see it:** exporting to Shapefile (254 bytes per value); labels and annotations; reading raster band or class names; Paste Layers and Add Layer File; opening a project or importing a layout file with texts or lists in a layout past their limits.
 
-**What to do:** Shorten the text or name in the source; on export, to what the format holds (254 bytes for a Shapefile; nothing past a NUL character), or write to a format without the limit, such as GeoPackage.
+**What to do:** Shorten the text, name or list in the source; on export, to what the format holds (254 bytes for a Shapefile; nothing past a NUL character), or write to a format without the limit, such as GeoPackage.
 
 ### `changed.body` { #changed.body }
 
@@ -222,6 +294,12 @@ Positions were moved to fit the coordinate system they were written in, for exam
 
 **What to do:** Export in a coordinate system that holds the positions, such as WGS 84.
 
+### `changed.stale-sidecar` { #changed.stale-sidecar }
+
+A companion file was left behind and may no longer match the data written.
+
+**What to do:** Remove the named companion file before using the data in another program.
+
 ## Approximated
 
 Approximated means data was kept as a close stand-in for the original.
@@ -244,11 +322,11 @@ Curves, circles, rotated boxes or edges that follow the Earth's curve were read,
 
 ### `approximated.overview` { #approximated.overview }
 
-An in-place raster's overview values were used instead of full-resolution samples.
+A raster's overview values were used instead of full-resolution samples.
 
-**Where you see it:** reading spectral points, spectral zones or surface elevations from an in-place raster.
+**Where you see it:** reading spectral zones or surface elevations from a reduced raster, or spectral points from a held overview. Standalone in-place spectral point and zone reads use full-resolution values. Synchronous browser scripts and desktop script lines beyond the prepared prefix can still sample a held overview and report this loss.
 
-**What to do:** Load the whole raster before reading spectral zones or assigning surface elevations when full-resolution values matter.
+**What to do:** Run Spectral Analysis directly in the app, through the Assistant or MCP, for full-resolution in-place points or zones. Load the whole raster before assigning surface elevations when full-resolution values matter.
 
 ### `approximated.resolution` { #approximated.resolution }
 
@@ -257,6 +335,14 @@ A page was drawn at a lower resolution than asked, because a page holds at most 
 **Where you see it:** exporting a layout (`layout.export`, Export Layout, Print) or viewing one for the Assistant, when its page at the dpi asked would pass those limits (an A2 page at 300 dpi in the browser). A PNG is drawn at the lower dpi; in a PDF or SVG, its pictures and the detail of its vectors are.
 
 **What to do:** Export a smaller page to keep the resolution asked. When the notice gives 36 dpi or more, you can also ask for that dpi; a lower request is raised to 36 dpi, so the notice comes back.
+
+### `approximated.style` { #approximated.style }
+
+A web style draws part of a layer's symbology differently from the map, such as line widths by a field that grow by area on the map and in a straight line in the style.
+
+**Where you see it:** sharing a layer's MapLibre style (`share.webStyle`, a web layer) whose line widths by a field grow **By area**: the style's `line-width` grows in a straight line between the two values.
+
+**What to do:** Set the layer's symbology to what the style can draw (for widths by a field, Scaling In a straight line, and no Width expression over them), then share or export the style again.
 
 ## Assumed
 

@@ -146,6 +146,50 @@ pub(crate) fn align_footer(
 
 pub(in crate::cmd::layout) const ONLY_LAYOUT_TEXT_SIZE: &str = "only legends, scale bars, tables and colorbars take textSize";
 
+/// What a scale bar's `fit` given alongside a division asked for by length says (#3741): the
+/// divisions take the length asked, so the fit isn't read.
+pub(in crate::cmd::layout) const FIT_UNREAD: &str = "fit isn't read while divisionValue is given: the divisions take the length asked";
+
+/// Says, once, that the `fit` `p` gives isn't read when scale bar `id` has a division asked for by
+/// length (#3741), rather than storing it without a word.
+pub(in crate::cmd::layout) fn say_fit_unread(s: &mut Session, li: usize, id: u32, p: &Value) {
+    let fixed = s.project.layouts.get(li).and_then(|l| l.element(id)).is_some_and(|e| e.kind.scale_bar_uses_division_value());
+    if fixed && p.get("fit").is_some_and(|v| !v.is_null()) {
+        s.notify(FIT_UNREAD.to_string(), false);
+    }
+}
+
+/// What the scale bar `id` of the layout `li`, of asked divisions (#3741), needs past its box:
+/// its name, the width its divisions need and its box's width, in millimetres. It is drawn whole,
+/// past the box's right edge. Asked wherever the bar or its frame's view changes, since either
+/// changes the length the divisions need.
+fn bar_needed_width(s: &Session, li: usize, id: u32) -> Option<(String, f64, f64)> {
+    let l = s.project.layouts.get(li)?;
+    let e = l.element(id)?;
+    rustgis_render::layout::scale_bar_needed_width_mm(l, &s.project.maps, e).map(|w| (e.name.clone(), w, e.w))
+}
+
+/// Says, in one notice, which of the scale bars `ids` of the layout `li` are drawn past their
+/// boxes and the width each needs: one bar by itself, several with their count.
+pub(in crate::cmd::layout) fn say_bars_needed_width(s: &mut Session, li: usize, ids: &[u32]) {
+    let past: Vec<_> = ids.iter().filter_map(|&id| bar_needed_width(s, li, id)).collect();
+    match past.as_slice() {
+        [] => {}
+        [(name, needed, w)] => {
+            s.warn(format!("{name}: its divisions need a box {needed:.1} mm wide; drawn past its {w:.1} mm box's right edge"));
+        }
+        many => {
+            let each: Vec<String> =
+                many.iter().map(|(name, needed, w)| format!("{name} needs {needed:.1} mm (its box {w:.1} mm)")).collect();
+            s.warn(format!(
+                "{} scale bars' divisions need wider boxes; drawn past their boxes' right edges: {}",
+                many.len(),
+                each.join(", ")
+            ));
+        }
+    }
+}
+
 /// Says how many lines of the text `id` of the layout `li` don't fit its box (#2346), as the
 /// layout view and an export count them: on the series' current page, measured at 300 dpi as a
 /// wrapped text is broken, and, a notice of its own, that its ink runs off the page (#2703). A
@@ -158,6 +202,9 @@ pub(in crate::cmd::layout) fn say_text_fit(s: &mut Session, li: usize, id: u32, 
         Some(ElementKind::ScaleBar { .. }) => true,
         _ => return,
     };
+    if bar {
+        say_bars_needed_width(s, li, &[id]);
+    }
     let Some(loss) = text_fit_loss(s, li, id) else { return };
     // A scale bar's labels (#2581): its box too small for them, or one off the page.
     let notices = if bar {
@@ -168,6 +215,37 @@ pub(in crate::cmd::layout) fn say_text_fit(s: &mut Session, li: usize, id: u32, 
     };
     for notice in notices {
         s.warn(notice);
+    }
+}
+
+/// Says that the element `id` of the layout `li` runs past the page's edge, or lies wholly off
+/// it (#3389), by its drawn box ([`rustgis_render::layout::element_off_page`]). A plain notice:
+/// nothing is lost until the layout is exported, which says it with `dropped.off-page`
+/// ([`super::export::say_off_page_elements`]). Texts and scale bars are said by [`say_text_fit`],
+/// from their ink.
+pub(in crate::cmd::layout) fn say_off_page(s: &mut Session, li: usize, id: u32) {
+    if let Some(off) = off_page(s, li, id) {
+        s.warn(rustgis_render::layout::element_off_page_notice(&off));
+    }
+}
+
+/// How the element `id` of the layout `li` runs off the page (#3389), as
+/// [`rustgis_render::layout::element_off_page`] finds it: `None` when it doesn't, or isn't there.
+pub(in crate::cmd::layout) fn off_page(s: &Session, li: usize, id: u32) -> Option<rustgis_render::layout::OffPage> {
+    let l = s.project.layouts.get(li)?;
+    l.element(id).and_then(|e| rustgis_render::layout::element_off_page(l, e))
+}
+
+/// [`say_off_page`] when the way the element `id` runs off the page differs from `before`, as a
+/// change found it before it changed anything: a colour picked step by step, or a rename, says
+/// nothing again of an element that stays where it was (its name aside).
+pub(in crate::cmd::layout) fn say_off_page_changed(s: &mut Session, li: usize, id: u32, before: Option<&rustgis_render::layout::OffPage>) {
+    let same =
+        |o: &rustgis_render::layout::OffPage, b: &rustgis_render::layout::OffPage| (o.past, o.whole, o.frame) == (b.past, b.whole, b.frame);
+    if let Some(off) = off_page(s, li, id)
+        && !before.is_some_and(|b| same(&off, b))
+    {
+        s.warn(rustgis_render::layout::element_off_page_notice(&off));
     }
 }
 
@@ -299,12 +377,12 @@ pub(crate) fn text_style(p: &Value, italic: bool, align: TextAlign, spacing: f64
     Ok((italic, align, spacing))
 }
 
-/// What a `rotation` given for an element that isn't a text is told.
-pub(in crate::cmd::layout) const ONLY_TEXT_ROTATION: &str = "only text elements take a rotation";
+/// What a `rotation` given for an element that doesn't turn is told.
+pub(in crate::cmd::layout) const NO_ROTATION: &str = "map frames, what is drawn on them, and lines don't take a rotation";
 
-/// A text's `rotation` when given: degrees clockwise, kept within -180..=180 (450 is 90); refused
+/// A `rotation` when given: degrees clockwise, kept within -180..=180 (450 is 90); refused
 /// when not a number, as the other numbers of a layout are.
-pub(in crate::cmd::layout) fn text_rotation(p: &Value) -> Result<Option<f64>, String> {
+pub(in crate::cmd::layout) fn given_rotation(p: &Value) -> Result<Option<f64>, String> {
     Ok(given_num(p, "rotation", "a number of degrees, clockwise")?.map(rustgis_map::layout::rotation))
 }
 
@@ -350,11 +428,13 @@ pub(crate) fn text_block_settings(p: &Value, current: (TextVAlign, f64, TextCase
     Ok((valign, spacing, case))
 }
 
-/// The keys a text's (#3690), scale bar's (#3633) or north arrow's (#3645) halo is given by.
-pub(in crate::cmd::layout) const HALO_KEYS: [&str; 3] = ["halo", "haloColor", "haloWidth"];
+/// The keys a text's (#3690), scale bar's (#3633), north arrow's (#3645) or legend's (#3722) halo
+/// is given by.
+pub(crate) const HALO_KEYS: [&str; 3] = ["halo", "haloColor", "haloWidth"];
 
 /// What halo keys given for an element that takes none are told.
-pub(in crate::cmd::layout) const ONLY_HALO: &str = "only texts, scale bars and north arrows take a halo";
+pub(in crate::cmd::layout) const ONLY_HALO: &str =
+    "only texts, scale bars, north arrows, legends and grids take a halo (a map frame's in its \"grid\" options)";
 
 /// An element's halo from [`HALO_KEYS`] in `p` over `current`, its colour and width read as
 /// `labels.style` reads a label's: ""/null the automatic colour, a width held to its range and
@@ -377,7 +457,7 @@ pub(in crate::cmd::layout) fn text_halo(p: &Value, current: TextHalo) -> Result<
         Some(Value::Null) => TEXT_HALO_PT,
         Some(_) => f(p, "haloWidth").ok_or("haloWidth must be a number of points, or null")?.clamp(*range.start(), *range.end()),
     };
-    Ok(TextHalo { on, color, width })
+    Ok(TextHalo { on, color, width, damaged: false })
 }
 
 /// What a `font` given for an element that draws no text of a chosen family is told.

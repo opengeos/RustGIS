@@ -81,9 +81,21 @@ pub(super) fn legend_text(kind: &ElementKind, layer: &str, class: Option<&str>) 
     text.cloned().unwrap_or_default()
 }
 
-/// The `layout.update` parameters giving `field` the text `text`.
-pub(super) fn field_change(field: &Field, text: String) -> Value {
+/// A section line's place among its frame's, for the name box `field` is.
+pub(super) fn section_place(field: &Field) -> Option<usize> {
     match field {
+        Field::Own(f) => SECTION_NAMES.iter().position(|n| n == f),
+        Field::Label { .. } => None,
+    }
+}
+
+/// The `layout.update` parameters giving `field`, whose value is `current`, the text `text`.
+pub(super) fn field_change(field: &Field, current: &str, text: String) -> Value {
+    match field {
+        // A section line is told by its name; a grid's coordinate system is as the box sends it.
+        Field::Own(_) if section_place(field).is_some() => json!({"section": {"name": current, "newName": text}}),
+        // Trimmed again: the command reads the text as given, and `save_fields` already trimmed it.
+        Field::Own("crs") => json!({"grid": {"crs": text.trim()}}),
         // An emptied unit label gives the unit's abbreviation back.
         Field::Own("unitLabel") if text.is_empty() => json!({"unitLabel": Value::Null}),
         Field::Own(key) => json!({*key: text}),
@@ -285,6 +297,32 @@ pub(super) fn number_key(li: usize, element: u32, field: &str) -> egui::Id {
     egui::Id::unique(("layout_drag", li, element, field))
 }
 
+/// The turn of an element that turns, clockwise about its centre as a frame's bearing: 90 reads
+/// top to bottom, -90 bottom to top.
+fn rotation_row(app: &mut RustGisApp, ui: &mut Ui, li: usize, e: &Element, update: &dyn Fn(&mut RustGisApp, Value)) {
+    let rotation = e.rotation();
+    let input_label = ui.label(tl!("Rotation"));
+    // The block around the wrapped row gives its grid row the height of every line (#3757).
+    ui.vertical(|ui| {
+        ui.horizontal_wrapped(|ui| {
+            let mut a = rotation;
+            let drag = Dragged::lend(ui, number_key(li, e.id, "rotation"), &mut a);
+            let r = ui
+                .add(egui::DragValue::new(&mut a).update_while_editing(false).range(-180.0..=180.0).speed(1.0).max_decimals(1).suffix("°"))
+                .labelled_by(input_label.id);
+            if drag.settled(ui, &r, &mut a) && (a - rotation).abs() > 1e-6 {
+                update(app, json!({"rotation": a}));
+            }
+            for quick in [0.0, 90.0, -90.0] {
+                if ui.selectable_label(rotation == quick, format!("{quick:.0}°")).clicked() && rotation != quick {
+                    update(app, json!({"rotation": quick}));
+                }
+            }
+        });
+    });
+    ui.end_row();
+}
+
 /// The selected element's properties.
 pub(super) fn properties(app: &mut RustGisApp, ui: &mut Ui, layout: &Layout, li: usize) {
     let Some(e) = app.layout.selected.and_then(|id| layout.element(id)).cloned() else { return };
@@ -324,8 +362,11 @@ pub(super) fn properties(app: &mut RustGisApp, ui: &mut Ui, layout: &Layout, li:
                     update(app, json!({"visible": vis}));
                 }
                 ui.end_row();
+                if e.kind.takes_rotation() {
+                    rotation_row(app, ui, li, &e, &update);
+                }
                 match &e.kind {
-                    ElementKind::Text { .. } => text_rows(app, ui, li, &e, &update),
+                    ElementKind::Text { .. } => text_rows(app, ui, &e, &update),
                     ElementKind::Legend { .. } => legend_property_rows(app, ui, li, &e, &update),
                     ElementKind::Colorbar { .. } => colorbar_rows(app, ui, layout, li, &e, &update),
                     ElementKind::MapFrame { .. } => frame_rows(app, ui, li, &e, &update),

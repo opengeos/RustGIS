@@ -490,18 +490,17 @@ fn polygons(layer: &rustgis_map::Layer, level: Option<&str>, drawn: Option<&[boo
     // Its conversion to longitude/latitude, made once for its polygons (none: a system that can't
     // be converted, of which the map draws nothing either).
     let to = layer.dataset.shown_conversion().ok();
-    for (row, ft) in layer.dataset.features.iter().enumerate() {
+    for (row, ft) in layer.dataset.features.rows().enumerate() {
         if drawn.is_some_and(|d| !d.get(row).copied().unwrap_or(false)) {
             continue;
         }
         // In longitude/latitude, whatever system the layer holds its coordinates in; a polygon
         // that can't be given there holds no water, as the map draws none of it.
-        let Some(lonlat) = ft.geometry.as_ref().zip(to.as_ref()).and_then(|(g, to)| rustgis_data::Dataset::converted_to_lonlat(to, g))
-        else {
+        let Some(lonlat) = ft.geometry().zip(to.as_ref()).and_then(|(g, to)| rustgis_data::Dataset::converted_to_lonlat(to, g)) else {
             continue;
         };
         let Geometry::Polygon(parts) = &*lonlat else { continue };
-        let given = field.and_then(|i| ft.attrs.get(i)).and_then(rustgis_data::Value::as_f64).filter(|v| v.is_finite());
+        let given = field.and_then(|i| ft.value(i).as_f64()).filter(|v| v.is_finite());
         for rings in parts {
             let rings: Vec<Vec<Coord>> = rings.iter().map(|r| r.iter().map(|c| lonlat_to_merc(*c)).collect()).collect();
             polygons.push((rings, given));
@@ -1388,6 +1387,7 @@ mod tests {
                 z_factor: 1.0,
                 shadow: 0.0,
                 sky: 0.0,
+                texture: 0.0,
                 fill: 0.0,
                 rock: None,
                 ambient: None,
@@ -1448,6 +1448,7 @@ mod tests {
             z_factor: 1.0,
             shadow: 0.0,
             sky: 0.0,
+            texture: 0.0,
             fill: 0.0,
             rock: None,
             ambient: None,
@@ -1504,6 +1505,7 @@ mod tests {
             z_factor: 1.0,
             shadow: 0.0,
             sky: 0.0,
+            texture: 0.0,
             fill: 0.0,
             rock: None,
             ambient: None,
@@ -1543,6 +1545,7 @@ mod tests {
             z_factor: 1.0,
             shadow: 0.0,
             sky: 0.0,
+            texture: 0.0,
             fill: 0.0,
             rock: None,
             ambient: None,
@@ -1593,6 +1596,7 @@ mod tests {
             z_factor: 1.0,
             shadow: 0.0,
             sky: 0.0,
+            texture: 0.0,
             fill: 0.0,
             rock: None,
             ambient: None,

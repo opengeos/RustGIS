@@ -84,8 +84,8 @@ fn run_with_room(
     for (i, row) in rows.iter().enumerate() {
         crate::control::check()?;
         crate::control::reached(i);
-        let Some(f) = ds.features.get(*row) else { continue };
-        let checked = check(f.geometry.as_ref());
+        let Some(f) = ds.features.row(*row) else { continue };
+        let checked = check(f.geometry());
         tally.unrelated += usize::from(checked.unrelated);
         let codes = checked.codes();
         if codes.is_empty() {
@@ -101,7 +101,7 @@ fn run_with_room(
         tally.work_limit += usize::from(limit(Limit::Work));
         tally.memory += usize::from(limit(Limit::Memory));
         tally.relate_failed += usize::from(limit(Limit::Relate));
-        tally.extra += usize::from(f.attrs.len() > width);
+        tally.extra += usize::from(f.values().len() > width);
         let no_memory =
             |e: TryReserveError| format!("{TOOL}: not enough memory for the {} with problems found so far: {e}", features(tally.found));
         let names: Vec<&str> = codes.iter().map(|c| c.as_str()).collect();
@@ -119,9 +119,9 @@ fn run_with_room(
         let need = found
             .iter()
             .filter_map(|item| {
-                let f = ds.features.get(item.row)?;
-                let geometry = f.geometry.as_ref().filter(|_| !item.non_finite);
-                Some(row_bytes(&f.attrs, width, out.fields.len(), &[&item.problem, &item.detail], geometry))
+                let f = ds.features.row(item.row)?;
+                let geometry = f.geometry().filter(|_| !item.non_finite);
+                Some(row_bytes(f.values(), width, out.fields.len(), &[&item.problem, &item.detail], geometry))
             })
             .fold(0u64, u64::saturating_add);
         if !has_room(need) {
@@ -138,19 +138,19 @@ fn run_with_room(
     for item in found {
         // The copies can take a while for many large features: a cancel still stops them.
         crate::control::check()?;
-        let Some(f) = ds.features.get(item.row) else { continue };
+        let Some(f) = ds.features.row(item.row) else { continue };
         let mut attrs = Vec::new();
         attrs.try_reserve_exact(width.saturating_add(2)).map_err(no_memory)?;
-        for v in f.attrs.iter().take(width) {
+        for v in f.values().take(width) {
             attrs.push(try_clone_value(v).map_err(no_memory)?);
         }
         attrs.resize(width, Value::Null);
         attrs.push(Value::Text(item.problem));
         attrs.push(Value::Text(item.detail));
         let geometry =
-            if item.non_finite { None } else { f.geometry.as_ref().map(crate::merge::clone_geometry).transpose().map_err(no_memory)? };
+            if item.non_finite { None } else { f.geometry().map(crate::merge::clone_geometry).transpose().map_err(no_memory)? };
         // The input's id, so a row leads back to its feature.
-        list.push(Feature { id: f.id, geometry, attrs });
+        list.push(Feature::new(f.id(), geometry, attrs));
     }
     out.features = list.into();
 
@@ -163,9 +163,15 @@ fn run_with_room(
 /// output) takes, with the text fields `texts` added and `geometry`: what [`point_bytes`] counts for
 /// a row, the texts, and the geometry, held twice (the layer's copy and the map's projected one for
 /// drawing), each allocation with its overhead.
-pub(super) fn row_bytes(attrs: &[Value], width: usize, out_width: usize, texts: &[&str], geometry: Option<&Geometry>) -> u64 {
+pub(super) fn row_bytes<'a>(
+    attrs: impl IntoIterator<Item = &'a Value>,
+    width: usize,
+    out_width: usize,
+    texts: &[&str],
+    geometry: Option<&Geometry>,
+) -> u64 {
     let u = |x: usize| u64::try_from(x).unwrap_or(u64::MAX);
-    let own = attrs.get(..width).unwrap_or(attrs);
+    let own = attrs.into_iter().take(width);
     let text = texts.iter().fold(0u64, |n, t| n.saturating_add(u(t.len())).saturating_add(ALLOCATION_OVERHEAD));
     let geometry = match geometry {
         None => 0,

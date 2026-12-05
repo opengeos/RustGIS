@@ -115,8 +115,14 @@ fn elements(
         let _ = writeln!(s, r#"<g id="element-{}" inkscape:label="{}" inkscape:groupmode="layer">"#, e.id, esc(&e.name));
         // Its background first, as a shape of its own (#2257): the content drawn as a picture
         // below leaves it out (`draw_page` draws backgrounds only on the whole page).
-        background(&mut s, e);
+        background(&mut s, (layout, &*maps), e, ppp * PT_PER_MM);
         let (x, y, w, h) = (e.x, e.y, e.w, e.h);
+        // Turned about its box's centre: what is written below, or its picture, is upright. A
+        // text writes its own turn.
+        let turned = crate::layout::turn_of(e);
+        if let Some(degrees) = turned {
+            let _ = writeln!(s, r#"<g transform="rotate({} {} {})">"#, num(degrees), num(x + w / 2.0), num(y + h / 2.0));
+        }
         match &e.kind {
             ElementKind::Text {
                 text: t,
@@ -264,6 +270,9 @@ fn elements(
                         let (_, _, items) = drawing.finish();
                         vectors::items(&mut s, defs, &items)?;
                         s.push_str("</g>\n");
+                        if turned.is_some() {
+                            s.push_str("</g>\n");
+                        }
                         s.push_str("</g>\n");
                         continue;
                     }
@@ -274,6 +283,9 @@ fn elements(
                 s.push_str(&place);
                 as_pictures.push(e.id);
             }
+        }
+        if turned.is_some() {
+            s.push_str("</g>\n");
         }
         s.push_str("</g>\n");
     }
@@ -320,13 +332,18 @@ fn written_as_svg(e: &rustgis_map::layout::Element) -> bool {
 /// together they would take more than twice the pixels of the page (surrounds usually sit on a map
 /// frame), in which case all of them are drawn at the resolution that fits, so many large frames
 /// don't grow the SVG without bound.
-fn picture_dpi(layout: &Layout, dpi: f64, drawn: impl Fn(&rustgis_map::layout::Element) -> bool) -> f64 {
+pub(crate) fn picture_dpi(layout: &Layout, dpi: f64, drawn: impl Fn(&rustgis_map::layout::Element) -> bool) -> f64 {
     let on_page = |start: f64, len: f64, page: f64| ((start + len).min(page) - start.max(0.0)).max(0.0);
     let area: f64 = layout
         .elements
         .iter()
         .filter(|e| e.visible && drawn(e))
-        .map(|e| on_page(e.x, e.w, layout.width) * on_page(e.y, e.h, layout.height))
+        .map(|e| match crate::layout::turn_of(e) {
+            // A turned element on the page is drawn whole (`render_element`); one off it, not at all.
+            Some(_) if crate::layout::inks_page(layout, e) => e.w * e.h,
+            Some(_) => 0.0,
+            None => on_page(e.x, e.w, layout.width) * on_page(e.y, e.h, layout.height),
+        })
         .sum();
     let k = page_geometry(layout, dpi).2;
     let fit = (2.0 * MAX_PIXELS / (area * k * k)).sqrt();
@@ -389,9 +406,11 @@ fn stroke(color: rustgis_map::Rgba, width: f64, dash: Option<&rustgis_map::symbo
 
 /// An element's background (#2257) as a `<rect>`: its box grown by the padding, its corners
 /// rounded as the page rounds them (at most half the shorter side), turned with a turned text.
-fn background(s: &mut String, e: &rustgis_map::layout::Element) {
+/// A scale bar's follows what it draws, measured at `k` pixels a millimetre as the page draws it
+/// ([`crate::layout::drawn_background_box`]).
+fn background(s: &mut String, (layout, maps): (&Layout, &[Map]), e: &rustgis_map::layout::Element, k: f64) {
     let Some(b) = e.background else { return };
-    let (x, y, w, h) = e.background_box();
+    let (x, y, w, h) = crate::layout::drawn_background_box(layout, maps, e, k);
     let _ = write!(
         s,
         r#"<rect x="{}" y="{}" width="{}" height="{}" rx="{}"{}{}"#,
@@ -550,9 +569,11 @@ mod tests {
                 sizes: Default::default(),
                 patch_width: rustgis_map::layout::LEGEND_PATCH_WIDTH_PT,
                 patch_height: rustgis_map::layout::LEGEND_PATCH_HEIGHT_PT,
+                patch_shape: Default::default(),
                 font: Default::default(),
                 font_name: None,
                 styles: Default::default(),
+                halo: Default::default(),
             },
         );
         assert_eq!(picture_dpi(&layout, 600.0, |e| !written_as_svg(e)), 600.0);
@@ -606,9 +627,11 @@ mod tests {
                 sizes: Default::default(),
                 patch_width: rustgis_map::layout::LEGEND_PATCH_WIDTH_PT,
                 patch_height: rustgis_map::layout::LEGEND_PATCH_HEIGHT_PT,
+                patch_shape: Default::default(),
                 font: Default::default(),
                 font_name: None,
                 styles: Default::default(),
+                halo: Default::default(),
             },
         );
         let info = PageInfo::default();

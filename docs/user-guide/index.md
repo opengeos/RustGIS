@@ -257,12 +257,16 @@ it does not follow symbolic links. Avoid `..` after a symlinked directory; choos
 data location instead.
 
 On the backstage's **Start** or **New** page, choose a blank **Map**, the **World Atlas** sample or
-**Open…**. **Save** and **Save As** write the project, named after its file; a project opened
+**Open…**. In the desktop app, **Recent Projects** below them lists the last 10 projects opened or
+saved, newest first, with each one's name and folder: click one to open it (RustGIS asks first
+about unsaved changes), or **Remove** to take it off the list. A project that has gone says so and
+leaves the list. **Save** and **Save As** write the project, named after its file; a project opened
 from a file is named after that file too. See [Project items](data.md#project-items) for the
 other files RustGIS reads and writes.
 
 Changes to the project are commands, and each can be undone (++ctrl+z++) and redone
-(++ctrl+y++). Undo keeps the last 40 changes; starting or opening another project clears it.
+(++ctrl+y++). Undo and Redo keep up to 200 changes combined, within the [memory budget](analysis.md#analysis-workflows).
+Starting or opening another project clears the history.
 A number dragged or a colour picked in a picker is one change, however far it moves. A number
 typed into a control that changes the map or a layout right away is one change too: it is set
 when you press ++enter++ or click elsewhere, and ++esc++ brings back the value from before. A value
@@ -563,13 +567,15 @@ with `{"layer":"parcels"}`.
 | ++ctrl+k++ | Command search |
 | ++ctrl+n++ / ++ctrl+o++ / ++ctrl+s++ | New / Open / Save project |
 | ++ctrl+shift+s++ | Save project as |
-| ++ctrl+z++ | Undo |
+| ++ctrl+z++ | Undo; while drawing a line, polygon or measurement, remove its last vertex |
 | ++ctrl+y++ / ++ctrl+shift+z++ | Redo |
 | ++ctrl+t++ | Attribute table |
+| ++ctrl+e++ | Export Features (the active layer) |
 | ++ctrl+f1++ | Collapse or expand the ribbon |
 | ++ctrl+equal++ / ++ctrl+minus++ | Zoom in / out |
 | ++home++ | Full extent |
 | ++esc++ | Back to Explore; cancel a sketch |
+| ++backspace++ | While drawing a line, polygon or measurement on the map, remove its last vertex (in the layer list it still removes the selected layers) |
 | ++delete++ | Delete selected features; with Edit Vertices, the chosen vertex; in a layout, the selected element; in the layer list, remove the selected layers (++backspace++ too) |
 | ++ctrl+d++ | Duplicate the selected layout element |
 | Arrow keys / ++shift++ + arrow keys | Nudge the selected layout element / nudge it further |

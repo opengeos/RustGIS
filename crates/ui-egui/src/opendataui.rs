@@ -751,7 +751,7 @@ fn card(
             ui.set_width(inner);
             ui.horizontal_top(|ui| {
                 if let Some(tex) = &thumb {
-                    let size = tex.size_vec2();
+                    let size = tex.resolution_vec2();
                     let h = 64.0;
                     let w = (size.x / size.y.max(1.0) * h).clamp(48.0, 96.0);
                     ui.add(egui::Image::new(tex).fit_to_exact_size(vec2(w, h)).corner_radius(4));
@@ -939,7 +939,7 @@ mod tests {
                 let origin = Origin::with_observed_reach(&clean, observed.min(ceiling)).unwrap();
                 let body =
                     if clean.ends_with(".geojson") { r#"{"type":"FeatureCollection","features":[]}"#.to_string() } else { answer.clone() };
-                done(Ok(cache::Fetched { bytes: body.into_bytes(), origin }));
+                done(Ok(cache::Fetched { validators: Default::default(), bytes: body.into_bytes(), origin }));
             });
             let mut h = egui_kittest::Harness::builder().with_size(egui::vec2(1400.0, 900.0)).with_max_steps(16).build_ui_state(
                 |ui, app: &mut RustGisApp| {

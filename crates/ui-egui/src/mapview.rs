@@ -363,6 +363,7 @@ struct SelectionGesture {
 pub struct MapView {
     /// The project whose frames and reported tile errors are kept here.
     project: Option<u64>,
+    theme_paper: Option<rustgis_engine::map::Rgba>,
     texture: Option<egui::TextureHandle>,
     key: Option<Key>,
     /// A preview is attempted once for each frame key, including when drawing fails.
@@ -478,7 +479,7 @@ pub struct MapView {
     snap: Option<([f64; 5], Option<Coord>)>,
     /// The side-by-side map's last render (texture and labels) and what it was drawn for, so it
     /// redraws only when that map, the project or the view changes.
-    split: Option<([f64; 10], egui::TextureHandle, Vec<PlacedLabel>)>,
+    split: Option<([f64; 11], egui::TextureHandle, Vec<PlacedLabel>)>,
     /// The picture an identified feature carries (a photo's thumbnail, a `data:image/…` value):
     /// a hash of the value, and its texture (or why it couldn't be read).
     picture: Option<(u64, Result<egui::TextureHandle, String>)>,
@@ -528,7 +529,7 @@ pub struct MapView {
     pub(crate) gpu_target: std::sync::Arc<std::sync::Mutex<Option<crate::mapgpu::SceneTarget>>>,
     /// The last side-by-side map's GPU scene (its key, buffers and labels), when the second
     /// map rendered on the GPU.
-    pub(crate) split_gpu: Option<([f64; 10], std::sync::Arc<crate::mapgpu::SceneBuffers>, Vec<PlacedLabel>)>,
+    pub(crate) split_gpu: Option<([f64; 11], std::sync::Arc<crate::mapgpu::SceneBuffers>, Vec<PlacedLabel>)>,
     /// The split map's offscreen MSAA target (its own slot — main and split differ in size).
     pub(crate) gpu_target_split: std::sync::Arc<std::sync::Mutex<Option<crate::mapgpu::SceneTarget>>>,
     pub(crate) render_state: Option<egui_wgpu::RenderState>,
@@ -548,6 +549,7 @@ impl Default for MapView {
     /// Starts with no chosen node, preview or retained gesture owner, alongside empty map caches.
     fn default() -> Self {
         MapView {
+            theme_paper: None,
             texture: None,
             key: None,
             preview_attempt: None,
@@ -829,6 +831,12 @@ impl MapView {
         self.sketch.push(point);
     }
 
+    /// Marks the sketch finished, as a double-click ends a measurement.
+    #[cfg(test)]
+    pub(crate) fn finish_sketch_for_tests(&mut self) {
+        self.sketch_done = true;
+    }
+
     #[cfg(test)]
     pub(crate) fn label_dragging_for_tests(&self) -> bool {
         self.moving_label.is_some()
@@ -851,6 +859,28 @@ impl MapView {
             self.drag = None;
         }
     }
+
+    /// Takes the last vertex off an unfinished line or polygon sketch (Backspace, or Undo while
+    /// drawing). An edge followed with Trace comes off a point at a time. `false` when there is
+    /// none to take: no sketch, or a finished measurement.
+    pub fn remove_last_sketch_vertex(&mut self) -> bool {
+        if self.sketch_done || self.sketch.pop().is_none() {
+            return false;
+        }
+        // The sketch may take more points again; an emptied one has no annotation class.
+        self.sketch_full_said = false;
+        if self.sketch.is_empty() {
+            self.sketch_class = None;
+        }
+        true
+    }
+
+    /// Whether a line or polygon is being drawn: vertices placed and not yet finished. A shape
+    /// being dragged out (a rectangle, circle, freehand line) is not: its points follow the pointer.
+    pub fn sketching(&self) -> bool {
+        !self.sketch.is_empty() && !self.sketch_done && !matches!(self.drag, Some((_, DragKind::Sketch)))
+    }
+
     pub fn sketch_len(&self) -> usize {
         self.sketch.len()
     }
@@ -1042,11 +1072,15 @@ fn split_view(app: &mut RustGisApp, ui: &mut Ui, other: usize, rect: Rect, t: &T
     let ppp = ui.ctx().pixels_per_point();
     let revision = app.session.revision;
     let Some(m) = app.session.project.maps.get_mut(other) else { return };
+    let saved_paper = m.paper;
+    m.paper = theme_paper(m, t).or(saved_paper);
     let view = View { width: w, height: h, pixels_per_point: ppp as f64, camera: m.camera, sky: true };
     let painter = ui.painter_at(rect);
     painter.rect_filled(rect, 0.0, c32(m.palette().0));
     let key = [
         other as f64,
+        // Pack the RGBA backdrop into the cache key so a theme switch redraws the split map.
+        f64::from(u32::from_be_bytes(m.palette().0.0)),
         revision as f64,
         m.camera.center.x,
         m.camera.center.y,
@@ -1098,6 +1132,7 @@ fn split_view(app: &mut RustGisApp, ui: &mut Ui, other: usize, rect: Rect, t: &T
             }
         }
     }
+    m.paper = saved_paper;
     if let (Some((_, bufs, labels)), Some(gr)) = (&app.map.split_gpu, &app.map.gpu_renderer) {
         painter.add(egui_wgpu::Callback::new_paint_callback(
             rect,
@@ -1138,6 +1173,12 @@ fn split_view(app: &mut RustGisApp, ui: &mut Ui, other: usize, rect: Rect, t: &T
     }
 }
 
+/// The paper substituted only while drawing the interactive view. Explicit paper colours belong to the map.
+fn theme_paper(map: &rustgis_engine::map::Map, t: &Tokens) -> Option<rustgis_engine::map::Rgba> {
+    (map.basemap == rustgis_engine::map::Basemap::Blank && map.paper.is_none() && map.tiles.iter().all(|tile| tile.overlay))
+        .then(|| crate::theme::rgba(t.canvas))
+}
+
 /// Draws the interactive map and its active tool controls before dispatching pointer gestures.
 fn main_view(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
     let t = *t;
@@ -1164,6 +1205,29 @@ fn main_view(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
         }
     }
     interact(app, ui, &resp, rect);
+
+    let paper = theme_paper(app.session.map(), &t);
+    if app.map.theme_paper != paper {
+        app.map.theme_paper = paper;
+        app.map.texture = None;
+        app.map.invalidate();
+        app.map.drape.clear();
+        app.map.tilt_drape.clear();
+    }
+    let saved_paper = app.session.map().paper;
+    app.session.map_mut().paper = paper.or(saved_paper);
+    paint_map(app, ui, rect, ppp, time);
+    app.session.map_mut().paper = saved_paper;
+
+    if !app.map.hide_overlays {
+        overlays(app, ui, &ui.painter_at(rect), rect, &t);
+        popup(app, ui, rect);
+    }
+}
+
+/// Draws the map and its labels while the view's paper colour is in effect.
+fn paint_map(app: &mut RustGisApp, ui: &mut Ui, rect: Rect, ppp: f32, time: f64) {
+    let (w, h) = (rect.width() as f64, rect.height() as f64);
 
     // Render when the map changed and we're not in the middle of a pan/zoom: meanwhile the flat
     // map's last frame is shifted and scaled. The globe can't be faked that way (turning and
@@ -1908,11 +1972,6 @@ fn main_view(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
             draw_label(&painter, &callout_from(l, at, feature), at);
         }
     }
-    if app.map.hide_overlays {
-        return;
-    }
-    overlays(app, ui, &painter, rect, &t);
-    popup(app, ui, rect);
 }
 
 /// What a drape of the map shows besides the view (see `DrapeKey`), and the tiles come so far (0
@@ -2588,7 +2647,7 @@ pub(crate) fn text_graphic_at(app: &RustGisApp, ctx: &egui::Context, rect: Rect,
         // layer's coordinates can't be converted, as none of it is drawn then.
         let to_lonlat = l.dataset.lonlat_conversion().ok()?;
         (0..l.dataset.features.len()).rev().filter(|r| drawn.get(*r) == Some(&true)).find_map(|row| {
-            let g = l.dataset.features.get(row)?.geometry.as_ref()?;
+            let g = l.dataset.features.geometry(row)?;
             #[expect(
                 clippy::disallowed_methods,
                 reason = "View Clipping's draw distance: picks only what the renderer draws, by its test (`within_view_distance`)"
@@ -2625,7 +2684,7 @@ fn text_shown(
     let ds = &l.dataset;
     let text = graphics::expand(graphics::label(ds, row)?, tokens);
     // Its place in longitude/latitude, from the layer's own coordinates, as the map shows them.
-    let place = ds.features.get(row)?.geometry.as_ref()?.label_point()?;
+    let place = ds.features.geometry(row)?.label_point()?;
     let to_lonlat = ds.shown_conversion().ok()?;
     let place = if to_lonlat.is_identity() { place } else { to_lonlat.point(place)? };
     let at = lonlat_to_screen(app, rect, place)?;
@@ -4019,7 +4078,7 @@ fn overlays(app: &mut RustGisApp, ui: &mut Ui, p: &egui::Painter, rect: Rect, t:
         for l in app.session.map().layers.iter().filter(|l| !l.selection.is_empty() && !l.is_raster() && !l.graphics) {
             for r in &l.selection {
                 // In longitude/latitude, from the layer's own coordinates, as they are drawn.
-                if let Some(g) = l.dataset.features.get(*r).and_then(|f| f.geometry.as_ref())
+                if let Some(g) = l.dataset.features.geometry(*r)
                     && let Ok(g) = l.dataset.geometry_to_lonlat(g)
                 {
                     g.for_each_coord(|c| {
@@ -4481,8 +4540,9 @@ fn follow_popup(app: &mut RustGisApp) {
     }
     let mut found = std::collections::HashSet::new();
     for (id, fids) in &sought {
-        let features = map.layer(*id).map_or(&[][..], |l| l.dataset.features.as_slice());
-        found.extend(features.iter().filter(|f| fids.contains(&f.id)).map(|f| (*id, f.id)));
+        if let Some(layer) = map.layer(*id) {
+            found.extend(layer.dataset.features.rows().filter(|f| fids.contains(&f.id())).map(|f| (*id, f.id())));
+        }
     }
     let here: Vec<bool> = results
         .iter()
@@ -4822,7 +4882,7 @@ fn popup(app: &mut RustGisApp, ui: &mut Ui, rect: Rect) {
                                     // As wide as the pop-up, up to half again its own size, and no taller
                                     // than a thumbnail shown that way; one from the web leaves room for
                                     // a few rows under it.
-                                    let size = tex.size_vec2();
+                                    let size = tex.resolution_vec2();
                                     // Within the limit too, past the header and the rows' minimum.
                                     let room = (limit.y - header.response.rect.height() - 40.0).max(40.0);
                                     let base: f32 = if picture_is_data { 240.0 } else { 180.0 };
@@ -4954,7 +5014,7 @@ fn popup(app: &mut RustGisApp, ui: &mut Ui, rect: Rect) {
     // the undo history are left as they are.
     if let (true, Some((id, fid))) = (zoom, shown) {
         let extent =
-            app.session.map().layer(id).and_then(|l| l.dataset.features.iter().position(|f| f.id == fid).map(|row| l.rows_extent([row])));
+            app.session.map().layer(id).and_then(|l| l.dataset.features.rows().position(|f| f.id() == fid).map(|row| l.rows_extent([row])));
         if let Some(e) = extent.filter(|e| !e.is_empty()) {
             app.session.zoom_to(&e);
         }
@@ -4990,7 +5050,7 @@ fn select_shown(app: &mut RustGisApp) {
     let Some(pp) = &app.map.popup else { return };
     let shown = pp.info["results"].get(pp.index).and_then(|r| Some((u32::try_from(r["layerId"].as_u64()?).ok()?, r["fid"].as_u64()?)));
     let found = shown.and_then(|(id, fid)| {
-        let row = app.session.map().layer(id)?.dataset.features.iter().position(|f| f.id == fid)?;
+        let row = app.session.map().layer(id)?.dataset.features.rows().position(|f| f.id() == fid)?;
         Some((id, row))
     });
     if let Some((id, row)) = found {
@@ -6018,6 +6078,53 @@ fn clear_selection_quietly(app: &mut RustGisApp) {
 mod tests {
     use super::*;
 
+    #[test]
+    fn blank_paper_follows_the_theme_around_a_raster() {
+        use rustgis_engine::data::raster::{ColorHint, Crs, GeoTransform, Raster};
+        use rustgis_engine::map::{Basemap, RasterLayer};
+
+        let mut app = RustGisApp::new(rustgis_engine::Session::new(rustgis_engine::Project::default()));
+        let map = app.session.map_mut();
+        let gt = GeoTransform { origin_x: -20.0, origin_y: 20.0, pixel_width: 10.0, pixel_height: -10.0 };
+        let image = Raster::new("image", 4, 4, vec![vec![100.0; 16]], gt, Crs::WebMercator, None, ColorHint::Gray, "Byte").unwrap();
+        map.add_raster("image", RasterLayer::from_path(image, "image.tif"));
+        map.camera = Camera::new(Coord::new(0.0, 0.0), 1.0);
+        map.basemap = Basemap::Blank;
+        map.graticule = false;
+        app.map.hide_overlays = true;
+        let ctx = egui::Context::default();
+        let frame = |app: &mut RustGisApp, theme: Tokens| {
+            let input = egui::RawInput { time: Some(10.0), ..Default::default() };
+            let mut output = ctx.run_ui(input, |ui| {
+                ui.set_max_size(vec2(128.0, 128.0));
+                main_view(app, ui, &theme);
+            });
+            let id = app.map.texture.as_ref().unwrap().id();
+            let pixels = output.textures_delta.set.get(&id).map(|deltas| {
+                let egui::ImageData::Color(image) = &deltas.last().unwrap().image;
+                (image[(0, 0)], image[(image.resolution()[0] / 2, image.resolution()[1] / 2)])
+            });
+            output.textures_delta.clear();
+            pixels
+        };
+        let (paper, raster) = frame(&mut app, Tokens::dark()).unwrap();
+        assert_eq!(paper, Tokens::dark().canvas);
+        assert_ne!(raster, paper);
+        for theme in [Tokens::light(), Tokens::dark(), Tokens::light()] {
+            assert_eq!(frame(&mut app, theme), Some((theme.canvas, raster)));
+            assert!(app.session.map().paper.is_none(), "the map keeps its own paper for saving and export");
+        }
+        app.run("map.basemap", json!({"name": "blank", "color": "#663344"})).unwrap();
+        assert_eq!(frame(&mut app, Tokens::light()), Some((Color32::from_rgb(0x66, 0x33, 0x44), raster)));
+        assert_eq!(frame(&mut app, Tokens::dark()), None, "fixed paper needs no new frame");
+        app.run("map.basemap", json!({"name": "blank", "color": "#FFFFFF"})).unwrap();
+        assert_eq!(frame(&mut app, Tokens::dark()), Some((Color32::WHITE, raster)));
+        let saved = serde_json::to_string(&app.session.project).unwrap();
+        assert_eq!(rustgis_engine::Project::from_json(&saved).unwrap().map().paper, app.session.map().paper);
+        app.run("map.basemap", json!({"name": "blank", "color": null})).unwrap();
+        assert_eq!(frame(&mut app, Tokens::dark()), Some((Tokens::dark().canvas, raster)));
+    }
+
     fn pixel_app() -> RustGisApp {
         use rustgis_engine::data::raster::{ColorHint, Crs, GeoTransform, Raster};
         let mut app = RustGisApp::new(rustgis_engine::Session::new(rustgis_engine::Project::default()));
@@ -6370,6 +6477,7 @@ mod tests {
             z_factor: 1.0,
             shadow,
             sky: 0.0,
+            texture: 0.0,
             fill: 0.0,
             rock: None,
             ambient: None,
@@ -6459,7 +6567,11 @@ mod tests {
                 let clean = cache::split_download_limit(&url).0.to_string();
                 log.lock().unwrap().push((clean.clone(), ceiling));
                 let origin = Origin::with_observed_reach(&clean, observed.min(ceiling)).unwrap();
-                done(Ok(cache::Fetched { bytes: b"<WMS_Capabilities version=\"1.3.0\"/>".to_vec(), origin }));
+                done(Ok(cache::Fetched {
+                    validators: Default::default(),
+                    bytes: b"<WMS_Capabilities version=\"1.3.0\"/>".to_vec(),
+                    origin,
+                }));
             });
             let mut s = rustgis_engine::Session::new(rustgis_engine::Project::default());
             let template = format!(
@@ -6499,7 +6611,7 @@ mod tests {
 <Layer queryable="1"><Title>Root</Title><CRS>EPSG:3857</CRS><Layer><Name>over</Name><Title>Over</Title></Layer></Layer></Capability></WMS_Capabilities>"#;
         cache::set_fetcher_with_origin(move |url, ceiling, done, _| {
             let origin = Origin::with_observed_reach(cache::split_download_limit(&url).0, ceiling).unwrap();
-            done(Ok(cache::Fetched { bytes: CAPS.as_bytes().to_vec(), origin }));
+            done(Ok(cache::Fetched { validators: Default::default(), bytes: CAPS.as_bytes().to_vec(), origin }));
         });
         let mut s = pixel_app().session;
         let template = "https://identify-refused.example/wms?SERVICE=WMS&VERSION=1.3.0&REQUEST=GetMap&LAYERS=over&STYLES=&CRS=EPSG:3857&BBOX={bbox-epsg-3857}&WIDTH=256&HEIGHT=256&FORMAT=image%2Fpng";
@@ -6535,7 +6647,7 @@ mod tests {
         cache::set_fetcher_with_origin(move |url, ceiling, done, _| {
             log.lock().unwrap().push(ceiling);
             let origin = Origin::with_observed_reach(cache::split_download_limit(&url).0, ceiling).unwrap();
-            done(Ok(cache::Fetched { bytes: b"<WMS_Capabilities version=\"1.3.0\"/>".to_vec(), origin }));
+            done(Ok(cache::Fetched { validators: Default::default(), bytes: b"<WMS_Capabilities version=\"1.3.0\"/>".to_vec(), origin }));
         });
         let caps = "https://shared-caps.example/wms?SERVICE=WMS&REQUEST=GetCapabilities&VERSION=1.3.0";
         let info = json!({"featureInfo": [
@@ -6556,7 +6668,7 @@ mod tests {
         let _turn = crate::fetching::turn();
         cache::set_fetcher_with_origin(move |url, ceiling, done, _| {
             let origin = Origin::with_observed_reach(cache::split_download_limit(&url).0, ceiling).unwrap();
-            done(Ok(cache::Fetched { bytes: b"{}".to_vec(), origin }));
+            done(Ok(cache::Fetched { validators: Default::default(), bytes: b"{}".to_vec(), origin }));
         });
         let host = "others-asked.example";
         let caps = format!(
@@ -6602,7 +6714,7 @@ mod tests {
         let _turn = crate::fetching::turn();
         cache::set_fetcher_with_origin(move |url, ceiling, done, _| {
             let origin = Origin::with_observed_reach(cache::split_download_limit(&url).0, ceiling.min(Reach::Public)).unwrap();
-            done(Ok(cache::Fetched { bytes: b"<WMS_Capabilities version=\"1.3.0\"/>".to_vec(), origin }));
+            done(Ok(cache::Fetched { validators: Default::default(), bytes: b"<WMS_Capabilities version=\"1.3.0\"/>".to_vec(), origin }));
         });
         let template = |host: &str| {
             format!(
