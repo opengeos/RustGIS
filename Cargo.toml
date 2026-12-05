@@ -139,7 +139,7 @@ brotli-decompressor = { version = "~6.0.1", default-features = false, features =
 egui = "0.37"
 egui-wgpu = "0.37"
 egui_extras = { version = "0.37", default-features = false }
-eframe = { version = "0.37", default-features = false }
+eframe = { version = "0.38", default-features = false }
 egui_kittest = "0.37"
 rfd = "0.18"
 pollster = "1.0"
