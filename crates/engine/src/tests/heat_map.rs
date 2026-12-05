@@ -234,26 +234,6 @@ fn a_hand_edited_heat_map_is_said_on_open() {
     assert_eq!((h.radius, h.max), (rustgis_map::effects::HEAT_RADIUS_POINTS.0, None));
 }
 
-/// Importing only the styles of a file with a hand-edited heat map says so too: a style takes
-/// the heat map's settings (#882 piece 8b).
-#[test]
-fn a_style_import_says_a_hand_edited_heat_map() {
-    let mut text: serde_json::Value = serde_json::from_str(include_str!("../../../../schema/fixtures/heat_map.rgis")).unwrap();
-    text["maps"][0]["layers"][0]["aggregation"]["heat"]["radius"] = json!(0.0);
-    let mut map = text["maps"][0].clone();
-    map["format"] = text["format"].clone();
-    if let Some(r) = text.get("requires") {
-        map["requires"] = r.clone();
-    }
-    for (what, file) in [("project", text), ("map", map)] {
-        let mut s = Session::new(Project::default());
-        let mark = s.notice_mark();
-        s.run("style.import", &json!({"text": file.to_string()})).unwrap();
-        let said: Vec<String> = s.notices_since(mark).iter().map(|n| n.text.clone()).collect();
-        assert!(said.iter().any(|t| t.contains("radius is out of range")), "{what}: {said:?}");
-    }
-}
-
 /// A radius out of range alone leaves a valid fixed maximum unsaid (#882 piece 8b).
 #[test]
 fn only_the_value_out_of_range_is_said() {

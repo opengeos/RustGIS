@@ -394,8 +394,7 @@ fn count<'a>(
 
 /// One notice per kind (aggregated points, extruded polygons) with a count and the first few layer
 /// names, for the layers read whose diagram won't show (#1596), as `layer.diagram` says when it
-/// is set; and the heat maps read otherwise than saved, under [`ReadPart::HeatMaps`], which a
-/// style-only import says too.
+/// is set.
 pub(crate) fn hidden<'a>(layers: impl Iterator<Item = &'a rustgis_map::Layer>) -> Vec<(ReadPart, String)> {
     let all: Vec<&rustgis_map::Layer> = layers.collect();
     let (mut binned, mut extruded) = (Vec::new(), Vec::new());
@@ -470,7 +469,11 @@ pub(crate) fn hidden<'a>(layers: impl Iterator<Item = &'a rustgis_map::Layer>) -
             names(&extruded)
         ));
     }
-    notices.into_iter().map(|m| (ReadPart::HiddenDiagrams, m)).chain(heat_notes.into_iter().map(|m| (ReadPart::HeatMaps, m))).collect()
+    notices
+        .into_iter()
+        .map(|m| (ReadPart::HiddenDiagrams, m))
+        .chain(heat_notes.into_iter().map(|m| (ReadPart::HiddenDiagrams, m)))
+        .collect()
 }
 
 /// The layers a notice names; the rest are counted.

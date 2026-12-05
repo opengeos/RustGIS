@@ -788,9 +788,8 @@ fn import_styles(s: &mut Session, p: &Value) -> CmdResult {
         super::connections::restore_active(s);
         let (mut project, named) = project.map_err(|e| not_a(e, "layer file, map file or project"))?;
         named.say(s, "the style file");
-        // Styles take the layers' renderers, labels and heat maps, not their diagrams or the
-        // layouts.
-        for notice in project.take_read_notices(&[crate::project::ReadPart::Labels, crate::project::ReadPart::HeatMaps]) {
+        // Styles take the layers' renderers and labels, not their diagrams or the layouts.
+        for notice in project.take_read_notices(&[crate::project::ReadPart::Labels]) {
             s.say_read(notice);
         }
         for notice in crate::project::picture_notices(project.maps.iter().flat_map(|m| &m.layers), []) {
