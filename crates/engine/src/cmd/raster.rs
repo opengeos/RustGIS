@@ -1562,7 +1562,8 @@ pub(crate) fn say_relief_out_of_range(s: &mut Session, range: std::ops::Range<us
                 && !(0.0..=max).contains(adapt)
             {
                 let to = if *adapt > max { max } else { 0.0 };
-                set.push(format!("{name} in {map} ({adapt}°, now {to}°)"));
+                let was = if adapt.is_finite() { format!("{adapt}°") } else { "not a number".to_string() };
+                set.push(format!("{name} in {map} ({was}, now {to}°)"));
                 *adapt = to;
             }
         }

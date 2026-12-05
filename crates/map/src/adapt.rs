@@ -168,6 +168,9 @@ fn turns_within(
     if bytes > limit {
         return Err(Unlit::TurnsTooLarge { bytes, limit });
     }
+    // Held while it works, so a texture grid, a smoothing or another layer's turns planned at the
+    // same time count it and don't plan for the same free memory (as `texture_light` holds its own).
+    let _held = rustgis_data::memory::Holding::of(u64::try_from(bytes).unwrap_or(u64::MAX));
     let mut out = filled(cells, NO_TURN)?;
     let adapt = if adapt.is_finite() { adapt.clamp(0.0, ADAPT_MAX) } else { 0.0 };
     let Some(data) = r.bands.get(band).and_then(|b| b.data.get(..cells)).filter(|_| adapt > 0.0 && w > 0) else {

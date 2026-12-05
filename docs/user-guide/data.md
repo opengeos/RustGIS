@@ -1938,11 +1938,13 @@ light, and smoothed over 4 cells, so the light changes gradually. On
 a ridge exactly along the light either turn serves, and the light may turn either way. The method
 follows Marston and Jenny (2015, *Improving the representation of major landforms in analytical
 relief shading*). The fill light turns with the sun; cast shadows keep the sun's own azimuth. Up to
-about 30° is safe: a large turn brings the light round toward the south in places, where readers
-tend to see relief inverted. 0, the default, lights everything from one azimuth. The turns are
+about 30° is a sensible limit (a rule of thumb, not measured): a large turn brings the light round
+toward the south in places, where readers tend to see relief inverted. 0, the default, lights everything from one azimuth. The turns are
 worked out once for the layer's band, mask, azimuth and setting, off the map's frame on the desktop
-(like cast shadows: drawn without them for the moment that takes, then with them, and an export
-waits); they hold about 6 times the band's memory while worked out (more for a raster a row or a
+(like cast shadows: drawn without them for the moment that takes, then with them; an export run
+in the background waits, while one drawn on the interface's thread, such as a script's, is written
+with one light and a warning that the turns were still to come: export it again once they have
+landed); they hold about 6 times the band's memory while worked out (more for a raster a row or a
 column wide) and a byte a cell after, and a DEM past the memory planned for them is drawn with one
 light, which is said. In the browser they are worked out for rasters of at most 500,000 cells. A
 value outside 0 to 45 in a file written by hand is set to the nearest and said as it opens
