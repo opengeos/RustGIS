@@ -53,6 +53,8 @@ impl Seed {
         }
         let input = match ps(p, "text").map(str::trim).filter(|t| !t.is_empty()) {
             Some(text) => {
+                // One text parse cannot yield or check Cancel. Use a smaller cap than ordinary
+                // Paste, especially for the browser, leaving room for parsed rows and heights.
                 let cap = preparation_budget() / 8;
                 if text.len() > cap {
                     return Err(format!("the pasted text is too large for this read ({cap} bytes); paste fewer features at a time"));

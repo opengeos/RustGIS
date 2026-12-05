@@ -214,7 +214,10 @@ you edit the value or choose units; click **Apply elevation** to apply the new i
   point leaves `z` null with a `dropped.calculation-result` notice. A reduced raster that is not
   read in place still uses its held cells and reports `approximated.overview`.
   Large pastes are limited to the height batch that fits the memory budget; paste fewer features
-  at a time if refused. CLI and Python scripts read full-resolution heights. A surface-height line inside
+  at a time if refused. Text pastes prepared for an in-place surface use one eighth of the
+  preparation budget (at most 8 MiB), compared with ordinary Paste's 64 MiB text cap: parsing one
+  text cannot yield or check Cancel, and the read also needs space for parsed rows and heights.
+  CLI and Python scripts read full-resolution heights. A surface-height line inside
   a desktop or browser script uses held cells when it cannot prepare a source read, reporting
   `approximated.overview` with a count when those cells are coarser. Run the creation command
   separately in the app for full-resolution values.
