@@ -8115,6 +8115,8 @@ fn raster_symbology(app: &mut RustGisApp, ui: &mut Ui, l: &Layer, t: &Tokens) {
             terrain_type,
             flats,
             generalize,
+            sun_color,
+            shadow_color,
         } => {
             use rustgis_engine::map::shadow::{SOFT_EDGE_MAX, SOFT_EDGE_MIN, soft_edge};
             let (az, alt, zf, sh, sk, fl) = (*azimuth, *altitude, *z_factor, *shadow, *sky, *fill);
@@ -8230,6 +8232,7 @@ fn raster_symbology(app: &mut RustGisApp, ui: &mut Ui, l: &Layer, t: &Tokens) {
                 let _ = app.run("raster.symbology", p);
             }
             rock_on_slopes(app, ui, l.id, *rock, relief(*band, az, alt, zf, sh));
+            coloured_light(app, ui, l.id, (*sun_color, *shadow_color), relief(*band, az, alt, zf, sh));
             let mut tint = ramp.is_some();
             if ui.checkbox(&mut tint, tl!("Tint by elevation")).changed() {
                 let mut p = relief(*band, az, alt, zf, sh);
@@ -8426,6 +8429,51 @@ fn rock_on_slopes(app: &mut RustGisApp, ui: &mut Ui, layer: u32, rock: Option<Ro
             send(app, json!({"color": rustgis_engine::map::Rgba::rgb(c.r(), c.g(), c.b()).hex()}));
         }
         ui.end_row();
+    });
+}
+
+/// Shaded Relief's coloured light (#3772): a check box, on with a warm sun and a cool shadow (the
+/// tones of a hand-finished relief map), and when on a colour for each. The colours change the
+/// light's hue, not its brightness. `relief` is the layer's Shaded Relief as `raster.symbology`
+/// takes it.
+fn coloured_light(
+    app: &mut RustGisApp,
+    ui: &mut Ui,
+    layer: u32,
+    (sun, shadow): (Option<rustgis_engine::map::Rgba>, Option<rustgis_engine::map::Rgba>),
+    relief: Value,
+) {
+    let send = |app: &mut RustGisApp, sun: Value, shadow: Value| {
+        let mut p = relief.clone();
+        p["sunColor"] = sun;
+        p["shadowColor"] = shadow;
+        let _ = app.run("raster.symbology", p);
+    };
+    let mut on = sun.is_some() || shadow.is_some();
+    if ui
+        .checkbox(&mut on, tl!("Coloured light"))
+        .on_hover_text(tl!("A warm sun and a cool light in the shadows, which come from the sky: the hue changes, not the brightness"))
+        .changed()
+    {
+        if on { send(app, json!("#FFFBF3"), json!("#95A7BB")) } else { send(app, Value::Null, Value::Null) }
+    }
+    if !on {
+        return;
+    }
+    let white = rustgis_engine::map::Rgba::rgb(255, 255, 255);
+    let hex = |c: Option<rustgis_engine::map::Rgba>| c.map_or(Value::Null, |c| json!(c.hex()));
+    egui::Grid::new(("relief_light_colour", layer)).num_columns(2).spacing(vec2(10.0, 4.0)).show(ui, |ui| {
+        for (label, which) in [("Sun colour", 0), ("Shadow colour", 1)] {
+            let input_label = ui.label(tl!(label));
+            let now = if which == 0 { sun } else { shadow }.unwrap_or(white);
+            let mut c = egui::Color32::from_rgb(now.r(), now.g(), now.b());
+            if crate::widgets::color_button(ui, &mut c).labelled_by(input_label.id).changed() {
+                // Black has no hue to keep: the command refuses it, so the darkest sent is a grey.
+                let picked = rustgis_engine::map::Rgba::rgb(c.r().max(1), c.g().max(1), c.b().max(1));
+                if which == 0 { send(app, json!(picked.hex()), hex(shadow)) } else { send(app, hex(sun), json!(picked.hex())) }
+            }
+            ui.end_row();
+        }
     });
 }
 

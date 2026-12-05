@@ -8692,6 +8692,57 @@ fn shaded_relief_keeps_its_shadow_softness() {
     assert_eq!(serde_json::to_value(&fixture).unwrap()["requires"], json!(["shaded-relief-effects", "shaded-relief-shadow-softness"]));
 }
 
+/// Shaded Relief's coloured light (#3772): a sun and a shadow colour, set, kept when left out,
+/// refused by name (black, not a colour, see-through), saved only when set and required by name,
+/// back when opened; null is white again, which saves nothing new; Undo takes a change back.
+#[test]
+fn shaded_relief_keeps_its_coloured_light() {
+    let mut s = with_raster();
+    let colours = |s: &Session| match s.map().layers.iter().find_map(|l| l.raster.as_ref()).map(|r| &r.style.renderer) {
+        Some(rustgis_map::RasterRenderer::ShadedRelief { sun_color, shadow_color, .. }) => {
+            (sun_color.map(|c| c.hex()), shadow_color.map(|c| c.hex()))
+        }
+        other => panic!("{other:?}"),
+    };
+    let saved = |s: &mut Session| s.project.saved_text(None).unwrap().0;
+    s.run("raster.symbology", &json!({"type": "shadedRelief"})).unwrap();
+    assert_eq!(colours(&s), (None, None));
+    assert!(!saved(&mut s).contains("sun_color"), "white saves nothing new");
+    s.run("raster.symbology", &json!({"type": "shadedRelief", "sunColor": "#FFFBF3", "shadowColor": "#95A7BB"})).unwrap();
+    s.run("raster.symbology", &json!({"type": "shadedRelief", "azimuth": 200})).unwrap();
+    let (sun, shade) = colours(&s);
+    assert!(
+        sun.is_some_and(|c| c.eq_ignore_ascii_case("#fffbf3")) && shade.is_some_and(|c| c.eq_ignore_ascii_case("#95a7bb")),
+        "left out, kept"
+    );
+    for refused in [json!("#000000"), json!("blue"), json!(5), json!("#FFFFFF80")] {
+        let e = s.run("raster.symbology", &json!({"type": "shadedRelief", "sunColor": refused})).unwrap_err();
+        assert!(e.contains("\"sunColor\""), "{refused}: {e}");
+    }
+    assert!(colours(&s).0.is_some(), "refused, nothing changed");
+    let text = saved(&mut s);
+    assert!(text.contains("sun_color") && text.contains("shaded-relief-light-color"), "saved, and required by name");
+    let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos());
+    let dir = std::env::temp_dir().join(format!("rustgis-light-colour-{}-{nanos}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("colour.rgis");
+    s.run("project.saveAs", &json!({"path": path.display().to_string()})).unwrap();
+    let mut t = Session::new(Project::default());
+    let opened = t.run("project.open", &json!({"path": path.display().to_string()}));
+    let _ = std::fs::remove_dir_all(&dir);
+    opened.unwrap();
+    assert_eq!(colours(&t), colours(&s), "back when opened");
+    s.run("raster.symbology", &json!({"type": "shadedRelief", "sunColor": null})).unwrap();
+    assert!(colours(&s).0.is_none() && colours(&s).1.is_some(), "null is white, the other kept");
+    s.run("edit.undo", &json!({})).unwrap();
+    assert!(colours(&s).0.is_some(), "undone");
+    s.run("raster.symbology", &json!({"type": "shadedRelief", "sunColor": null, "shadowColor": null})).unwrap();
+    assert!(!saved(&mut s).contains("sun_color"), "white saves nothing new");
+    let fixture = Project::from_json(include_str!("../../../schema/fixtures/shaded_relief_light_color.rgis")).unwrap();
+    assert!(colours(&Session::new(fixture.clone())).1.is_some());
+    assert_eq!(serde_json::to_value(&fixture).unwrap()["requires"], json!(["shaded-relief-light-color"]));
+}
+
 /// Shaded Relief's aerial perspective (#3141) is set, kept when left out, refused by name outside 0
 /// to 1 (never brought into it), saved only when set, and back when the project is opened again;
 /// null or 0 is none again, which saves nothing new.

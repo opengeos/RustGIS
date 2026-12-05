@@ -1355,7 +1355,8 @@
           "shaded-relief-texture",
           "project-open-layout",
           "label-obstacles",
-          "line-width-by-field"
+          "line-width-by-field",
+          "shaded-relief-light-color"
         ],
         "type": "string"
       },
@@ -1522,7 +1523,8 @@
     "shaded-relief-texture",
     "project-open-layout",
     "label-obstacles",
-    "line-width-by-field"
+    "line-width-by-field",
+    "shaded-relief-light-color"
   ],
   "x-rustgis-reads-format": 2,
   "x-rustgis-writes-format": 2

@@ -1925,6 +1925,19 @@ said, and an export refuses it: a smaller size or view draws it whole. A value o
 in a file written by hand is set to the nearest and said as it opens. In a script,
 `"generalize": 90` sets it, and `null` or 0 removes it.
 
+**Coloured light**, on a Shaded Relief layer (`raster.symbology` `"sunColor"` and `"shadowColor"`,
+colours `#RRGGBB`), tints the light as the sun and the sky do: the sun's direct light by the sun
+colour, and the ambient and fill light, which come from the sky, by the shadow colour. Swiss relief
+artists paint lit slopes yellowish and shaded ones bluish-grey; the difference of temperature makes
+the volume read more strongly than brightness alone. Each colour is scaled to unit luminance
+(Rec. 709 weights) before it is used, so it changes the light's hue, not its brightness: the
+other settings (ambient, balanced light, aerial perspective) keep setting how bright the relief is.
+Each channel is the ramp's colour times *ambient × shadow + direct × sun + fill × shadow*. The
+**Coloured light** check box in the Symbology pane turns it on with a sun of `#FFFBF3` and a shadow
+of `#95A7BB`, the tones of a hand-finished relief map, and shows a colour for each. The aerial haze
+and the rock colour are unchanged. Left out or `null`, a colour is white: today's pixels. Black,
+which has no hue to scale, is refused. A project that sets one needs a RustGIS that draws it.
+
 With **Resampling** set to bilinear, a Shaded Relief layer's light (its hillshade, cast shadows,
 sky visibility and fill light) and its rock tint are blended between the cells' centres, as its
 values are, so a cell drawn over many pixels shades smoothly instead of in squares; nearest keeps

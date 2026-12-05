@@ -2203,7 +2203,25 @@ pub enum RasterRenderer {
         flats: Option<Flats>,
         #[serde(default, skip_serializing_if = "is_no_light")]
         generalize: f64,
+        /// The sun's colour (#3772): the direct light's hue, scaled to unit luminance so it changes
+        /// the hue, not the brightness (see [`light_tint`]); none, white.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        sun_color: Option<Rgba>,
+        /// The shadow's colour (#3772): the hue of the light from the sky, the ambient light and the
+        /// fill light, scaled likewise; none, white.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        shadow_color: Option<Rgba>,
     },
+}
+
+/// A light's colour as the factor of each channel (red, green, blue), scaled to unit luminance
+/// with Rec. 709's weights, so it tints a light without changing its brightness (#3772): white,
+/// none or a colour without luminance (black) gives 1 for each.
+pub fn light_tint(color: Option<Rgba>) -> [f64; 3] {
+    let Some(c) = color else { return [1.0; 3] };
+    let k = [c.r(), c.g(), c.b()].map(|v| f64::from(v) / 255.0);
+    let luminance = 0.2126 * k[0] + 0.7152 * k[1] + 0.0722 * k[2];
+    if luminance > 0.0 { k.map(|v| v / luminance) } else { [1.0; 3] }
 }
 
 impl RasterRenderer {
@@ -2791,6 +2809,9 @@ pub struct Colorizer<'a> {
     plain: bool,
     ramp_lut: Vec<[u8; 4]>,
     palette: &'a [[u8; 4]],
+    /// A Shaded Relief's coloured light (#3772): the sun's tint and the sky's ([`light_tint`]), when
+    /// either is set. None draws as white light, today's pixels.
+    tint: Option<([f64; 3], [f64; 3])>,
 }
 
 impl<'a> Colorizer<'a> {
@@ -2823,7 +2844,22 @@ impl<'a> Colorizer<'a> {
         };
         let plain = style.brightness == 0.0 && style.contrast == 0.0 && (style.gamma - 1.0).abs() < 1e-9;
         let bytes = norms.iter().map(|n| std::array::from_fn(|i| Self::normalize(n, i as f32))).collect();
-        Colorizer { style, norms, bytes, lut: enhancement_lut(style.brightness, style.contrast, style.gamma), plain, ramp_lut, palette }
+        let tint = match &style.renderer {
+            RasterRenderer::ShadedRelief { sun_color, shadow_color, .. } if sun_color.is_some() || shadow_color.is_some() => {
+                Some((light_tint(*sun_color), light_tint(*shadow_color)))
+            }
+            _ => None,
+        };
+        Colorizer {
+            style,
+            norms,
+            bytes,
+            lut: enhancement_lut(style.brightness, style.contrast, style.gamma),
+            plain,
+            ramp_lut,
+            palette,
+            tint,
+        }
     }
 
     fn normalize(n: &Normalizer, v: f32) -> u8 {
@@ -2952,6 +2988,20 @@ impl<'a> Colorizer<'a> {
                 // Aerial perspective (#3141): low ground's light is pulled toward flat ground's,
                 // which lowers its contrast, and its colour mixed toward a light haze.
                 let k = aerial_share(*aerial, f64::from(self.byte(0, v0)) / 255.0);
+                // Coloured light (#3772): the direct light (all of the light above the ambient,
+                // after the balanced light's cap and the aerial pull) tinted by the sun, the ambient
+                // and fill light by the sky. White light takes the plain arithmetic below.
+                if let Some((sun, sky)) = self.tint {
+                    let lit = if k > 0.0 && pull { lit + (light(flat / 255.0) - lit) * AERIAL_LIGHT * k } else { lit };
+                    let (ambient, direct) = (a, lit - a);
+                    let haze = if k > 0.0 { AERIAL_MIX * k } else { 0.0 };
+                    let m = |c: u8, i: usize| {
+                        let (to_sun, to_sky) = (sun.get(i).copied().unwrap_or(1.0), sky.get(i).copied().unwrap_or(1.0));
+                        let v = (c as f64 * (ambient * to_sky + direct * to_sun + f * to_sky)).clamp(0.0, 255.0);
+                        (v + (AERIAL_HAZE - v) * haze).round().clamp(0.0, 255.0) as u8
+                    };
+                    return Some(self.enhance([m(base[0], 0), m(base[1], 1), m(base[2], 2), 255]));
+                }
                 if k > 0.0 {
                     let lit = if pull { lit + (light(flat / 255.0) - lit) * AERIAL_LIGHT * k } else { lit };
                     let haze = AERIAL_MIX * k;
@@ -3345,6 +3395,8 @@ mod tests {
             terrain_type: 0.0,
             flats: None,
             generalize: 0.0,
+            sun_color: None,
+            shadow_color: None,
         }
     }
 
@@ -4178,6 +4230,8 @@ mod tests {
             terrain_type: 0.0,
             flats: None,
             generalize: 0.0,
+            sun_color: None,
+            shadow_color: None,
         };
         let (mut rocky, mut plain) = (RasterStyle::default_for(&r), RasterStyle::default_for(&r));
         (rocky.renderer, plain.renderer) = (relief(Some(rock)), relief(None));
@@ -4239,6 +4293,8 @@ mod tests {
             terrain_type: 0.0,
             flats: None,
             generalize: 0.0,
+            sun_color: None,
+            shadow_color: None,
         };
         let relief = |altitude, ambient, balanced| tinted_relief(None, altitude, ambient, balanced);
         // Grey relief: white shaded, so a channel is 255 times the light.
@@ -4331,7 +4387,46 @@ mod tests {
             terrain_type: 0.0,
             flats: None,
             generalize: 0.0,
+            sun_color: None,
+            shadow_color: None,
         }
+    }
+
+    /// Coloured light (#3772): each colour is scaled to unit luminance; with none (or both null)
+    /// the relief is painted exactly as before; with a warm sun and a cool shadow, a grey relief's
+    /// light keeps about its brightness, its shaded slopes turn bluer and its lit slopes warmer.
+    #[test]
+    fn coloured_light_tints_without_changing_brightness() {
+        let luma = |t: [f64; 3]| 0.2126 * t[0] + 0.7152 * t[1] + 0.0722 * t[2];
+        for c in [Rgba::rgb(0xFF, 0xFB, 0xF3), Rgba::rgb(0x95, 0xA7, 0xBB), Rgba::rgb(10, 200, 30)] {
+            assert!((luma(light_tint(Some(c))) - 1.0).abs() < 1e-12, "{c:?}");
+        }
+        assert_eq!(light_tint(None), [1.0; 3]);
+        assert_eq!(light_tint(Some(Rgba::rgb(0, 0, 0))), [1.0; 3], "no hue to scale: white");
+        let (r, mut style) = heights_relief(lit_relief(None, 40.0, Some(0.45), true, None, 0.0));
+        let plain = Colorizer::new(&style, &r, None);
+        let paint = |c: &Colorizer, h: u8| c.color_lit(&[50.0], Some(h), Some(200), Some(30), None).unwrap();
+        let white: Vec<_> = (0..=255).map(|h| paint(&plain, h)).collect();
+        if let RasterRenderer::ShadedRelief { sun_color, shadow_color, .. } = &mut style.renderer {
+            (*sun_color, *shadow_color) = (Some(Rgba::rgb(0xFF, 0xFB, 0xF3)), Some(Rgba::rgb(0x95, 0xA7, 0xBB)));
+        }
+        let tinted = Colorizer::new(&style, &r, None);
+        let grey = |c: [u8; 4]| 0.2126 * f64::from(c[0]) + 0.7152 * f64::from(c[1]) + 0.0722 * f64::from(c[2]);
+        for h in [0u8, 40, 120, 200, 255] {
+            let (w, t) = (white[h as usize], paint(&tinted, h));
+            assert!((grey(w) - grey(t)).abs() <= 2.0, "{h}: {w:?} {t:?}: the brightness kept");
+        }
+        // In shadow (only the sky's light), blue over red; in the sun, less so.
+        let shade = paint(&tinted, 0);
+        let sun = paint(&tinted, 255);
+        assert!(i32::from(shade[2]) - i32::from(shade[0]) > 20, "{shade:?}");
+        assert!(i32::from(sun[2]) - i32::from(sun[0]) < i32::from(shade[2]) - i32::from(shade[0]), "{sun:?} {shade:?}");
+        // Null colours draw today's pixels.
+        if let RasterRenderer::ShadedRelief { sun_color, shadow_color, .. } = &mut style.renderer {
+            (*sun_color, *shadow_color) = (None, None);
+        }
+        let again = Colorizer::new(&style, &r, None);
+        assert!((0..=255).all(|h| paint(&again, h) == white[h as usize]));
     }
 
     /// Without aerial perspective (#3141), its default, a Shaded Relief is painted exactly as before
