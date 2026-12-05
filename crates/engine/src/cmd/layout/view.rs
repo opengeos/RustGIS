@@ -17,6 +17,7 @@ pub struct ViewPage {
     pub shadows: ShadowsSaid,
     /// The texts cut off on it, with their lines left out of their box.
     pub text_losses: Vec<TextLoss>,
+    /// What is said of those texts; none when no text is cut off.
     pub text_note: Option<String>,
     /// The section lines its frames don't draw.
     pub section_note: Option<String>,

@@ -439,9 +439,9 @@ fn say_texts(
     }
 }
 
-/// What the page of the layout named `name` not being drawn for `key` leaves: the picture drawn
-/// before. Said once, and not drawn again on every frame: only once the page changes or something
-/// lands, which may be what it was missing. A page refused only because a tile archive was
+/// Handles the page of the layout named `name` not being drawn for `key`: the picture drawn
+/// before stays, Messages says why once, and the page is drawn again only once it changes or
+/// something lands, which may be what it was missing. One refused only because a tile archive was
 /// reloaded under it says nothing and is drawn again at the next frame. `landed` is [`landings`]
 /// when its drawing started, which took `cost`.
 fn page_failed(

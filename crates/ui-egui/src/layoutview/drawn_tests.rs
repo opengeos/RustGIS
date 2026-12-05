@@ -120,7 +120,9 @@ fn a_page_drawn_under_an_archive_reload_says_nothing_and_is_tried_again() {
         text_losses: Vec::new(),
         text_note: None,
     };
+    let before = (0, 0, [1, 1], 0, 0, 0);
+    app.layout.key = Some(before);
     super::page_failed(&mut app, &ctx, "Fails", key, (0, 0), std::time::Duration::ZERO, failed);
     assert!(app.session.notices.iter().all(|n| !n.text.contains("couldn't be drawn")));
-    assert!(app.layout.key.is_none(), "drawn again at the next frame");
+    assert_eq!(app.layout.key, Some(before), "not recorded as drawn, so drawn again at the next frame");
 }
