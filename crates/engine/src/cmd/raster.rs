@@ -1305,7 +1305,7 @@ fn symbology(s: &mut Session, p: &Value) -> CmdResult {
     // passed over, and that is said.
     let unused: Vec<&str> = ["sunColor", "shadowColor"].into_iter().filter(|k| p.get(*k).is_some()).collect();
     if !unused.is_empty() && !symbology_is_relief(p) {
-        s.notify(format!("{} only colour a Shaded Relief's light, so they were passed over", unused.join(" and ")), false);
+        s.notify(format!("{} ignored: they colour only a Shaded Relief's light", unused.join(" and ")), false);
     }
     // A custom ramp deleted from the project is still found on the raster that uses it.
     let ramp = ps(p, "ramp")
