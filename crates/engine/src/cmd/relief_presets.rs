@@ -123,6 +123,21 @@ pub fn read_saved(text: &str) -> Option<(Map<String, Value>, Map<String, Value>)
     Some((kept, passed))
 }
 
+/// The settings of a saved preset this version doesn't apply (a newer RustGIS saved them), top
+/// level or within `flats` and `rock` (`"flats.mode"`).
+fn foreign_keys(settings: Option<&Value>) -> Vec<String> {
+    let Some(m) = settings.and_then(Value::as_object) else { return Vec::new() };
+    m.iter()
+        .flat_map(|(k, v)| match (object_defaults(k), v) {
+            (Some(d), Value::Object(inner)) => {
+                inner.keys().filter(|ik| !d.iter().any(|(dk, _)| dk == ik)).map(|ik| format!("{k}.{ik}")).collect()
+            }
+            _ if !LIGHT_DEFAULTS.iter().any(|(d, _)| d == k) => vec![k.clone()],
+            _ => Vec::new(),
+        })
+        .collect()
+}
+
 /// The entries passed over that this version could use: past [`MAX_SAVED`], or a second name.
 fn usable_unread(unread: &Map<String, Value>) -> usize {
     unread.iter().filter(|(name, settings)| usable_saved(name, settings)).count()
@@ -339,6 +354,8 @@ fn save(s: &mut Session, p: &Value) -> CmdResult {
     // Both changed here and set together at the end, so a refusal leaves them as they were.
     let (mut saved, mut unread) = (s.relief_presets.clone(), s.relief_presets_unread.clone());
     let mut warnings = Vec::new();
+    // Said once the call has done all it was asked: a save refused after it removes nothing.
+    let mut removed_with: Option<String> = None;
     if let Some(gone) = &remove {
         if built_in(gone).is_some() {
             return Err(format!("\"{gone}\" is a built-in relief preset, which can't be removed"));
@@ -349,6 +366,16 @@ fn save(s: &mut Session, p: &Value) -> CmdResult {
             ),
             None => format!("no relief preset is saved as \"{gone}\""),
         })?;
+        // Removed as asked; settings this version doesn't apply go with it, which is said.
+        let foreign = foreign_keys(saved.get(&key));
+        if !foreign.is_empty() {
+            let said = format!(
+                "the relief preset \"{key}\" is removed with settings this version doesn't apply: {} (a newer RustGIS saved them)",
+                foreign.join(", ")
+            );
+            removed_with = Some(said.clone());
+            warnings.push(said);
+        }
         saved.remove(&key);
         // What a restart would read now, read now: a second entry under the name, or one passed
         // over at the limit, takes the room, so it can be applied and removed in turn.
@@ -388,21 +415,7 @@ fn save(s: &mut Session, p: &Value) -> CmdResult {
             Some(old) => {
                 // A preset holding settings this version doesn't apply (a newer RustGIS saved
                 // them) isn't saved over: they would be lost from the preferences.
-                let foreign: Vec<String> = saved
-                    .get(&old)
-                    .and_then(Value::as_object)
-                    .map(|m| {
-                        m.iter()
-                            .flat_map(|(k, v)| match (object_defaults(k), v) {
-                                (Some(d), Value::Object(inner)) => {
-                                    inner.keys().filter(|ik| !d.iter().any(|(dk, _)| dk == ik)).map(|ik| format!("{k}.{ik}")).collect()
-                                }
-                                _ if !LIGHT_DEFAULTS.iter().any(|(d, _)| d == k) => vec![k.clone()],
-                                _ => Vec::new(),
-                            })
-                            .collect()
-                    })
-                    .unwrap_or_default();
+                let foreign = foreign_keys(saved.get(&old));
                 if !foreign.is_empty() {
                     return Err(format!(
                         "the relief preset \"{old}\" holds settings this version can't keep ({}; a newer RustGIS saved them): it is kept as it is, so save under another name",
@@ -432,5 +445,8 @@ fn save(s: &mut Session, p: &Value) -> CmdResult {
         saved.insert(name, Value::Object(light));
     }
     (s.relief_presets, s.relief_presets_unread) = (saved, unread);
+    if let Some(said) = removed_with {
+        s.notify_loss(rustgis_data::loss::LossCode::DroppedPresetSetting, said.into());
+    }
     Ok(json!({"presets": names(s), "warnings": warnings}))
 }

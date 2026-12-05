@@ -35,7 +35,6 @@ fn copy_of(s: &Session) -> impl FnOnce() -> (ReadRows, Session) + Send + 'static
     let (in_place_wait, raster_defaults, grids, auto_cache) =
         (s.in_place_wait, s.raster_defaults.clone(), s.offers_grid_downloads, s.auto_cache);
     let (favourite, arrangements) = (s.layout_favourite.clone(), s.layout_arrangements.clone());
-    let presets = (s.relief_presets.clone(), s.relief_presets_unread.clone());
     let readers = s.undo_memory.readers();
     // Rows the copy shares stay counted while it holds them, should this session let them go.
     let retained = readers.retain(crate::undo_memory::allocations(&project));
@@ -52,7 +51,6 @@ fn copy_of(s: &Session) -> impl FnOnce() -> (ReadRows, Session) + Send + 'static
         (copy.in_place_wait, copy.raster_defaults, copy.offers_grid_downloads, copy.auto_cache) =
             (in_place_wait, raster_defaults, grids, auto_cache);
         (copy.layout_favourite, copy.layout_arrangements) = (favourite, arrangements);
-        (copy.relief_presets, copy.relief_presets_unread) = presets;
         // The copy shares this session's rows, which this session already counts (#2431).
         copy.undo_memory.memory = None;
         copy.undo_memory.use_readers(readers);

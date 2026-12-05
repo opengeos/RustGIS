@@ -194,7 +194,7 @@ loss_codes! {
     DroppedPresetSetting => (
         "dropped.preset-setting",
         Dropped,
-        "A relief preset held settings this version doesn't apply from a preset (a newer RustGIS saved them, or a key a preset doesn't take), and the light was applied without them. The preset itself keeps them.",
+        "A relief preset held settings this version doesn't apply from a preset (a newer RustGIS saved them, or a key a preset doesn't take): the light was applied without them, the preset itself keeping them, or the preset was removed with them.",
         "Apply the preset in the RustGIS that saved it, or set those settings on the layer by hand where this version has them.",
     ),
     ChangedRepaired => (

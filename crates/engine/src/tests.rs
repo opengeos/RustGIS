@@ -8891,6 +8891,16 @@ fn relief_presets_never_overwrite_what_this_version_passed_over() {
     let before = (s.relief_presets.clone(), s.relief_presets_unread.clone());
     assert!(s.run("raster.saveReliefPreset", &json!({"remove": "p0", "save": "Alpine"})).is_err(), "a built-in name");
     assert_eq!((s.relief_presets.clone(), s.relief_presets_unread.clone()), before);
+    // A kept preset removed with settings a newer RustGIS saved: removed as asked, and what went
+    // with it is said, with its code.
+    s.relief_presets.insert("Newest".into(), json!({"altitude": 30, "glow": 1}));
+    let mark = s.notices.len();
+    s.run("raster.saveReliefPreset", &json!({"remove": "newest"})).unwrap();
+    let said: Vec<_> = s.notices[mark..].iter().map(|n| (n.text.clone(), n.loss())).collect();
+    assert!(
+        said.len() == 1 && said[0].0.contains("glow") && said[0].1 == Some(rustgis_data::loss::LossCode::DroppedPresetSetting),
+        "{said:?}"
+    );
     // A removal makes room: the entry passed over is read now, as a restart would, not dropped.
     s.run("raster.saveReliefPreset", &json!({"remove": "p0"})).unwrap();
     assert!(s.relief_presets_unread.is_empty() && s.relief_presets.contains_key("Newer One"), "{:?}", s.relief_presets_unread);
@@ -8968,9 +8978,8 @@ fn relief_presets_refuse_lights_that_arent_numbers_and_reach_scripts() {
         rustgis_map::RasterRenderer::ShadedRelief { altitude, .. } => altitude,
         _ => 0.0,
     });
-    // raster.reliefPreset isn't run on a copy (it isn't in ON_A_COPY), so the line runs on this
-    // session as the script lands; the copies carry the presets all the same, as they carry the
-    // layout arrangements, so a copy holds the session's preferences.
+    // raster.reliefPreset isn't run on a copy (it isn't in ON_A_COPY): a copy stops before it, and
+    // the line runs on this session, which holds the presets, as the script lands.
     assert_eq!(altitude, Some(12.0), "the saved preset is applied when the script's line runs");
 }
 

@@ -1209,8 +1209,6 @@ const SCRIPT_AHEAD: &str = "script.run";
 pub(crate) fn ahead_on_copy(s: &Session, command: &'static str, p: &Value) -> super::reads::ReadWork {
     let name = if command == SCRIPT_AHEAD { "Run Script" } else { "Run Model" };
     let (project, trusted) = (s.project.clone(), s.trusted_models.clone());
-    // A script applies the presets saved here by name (#3150).
-    let presets = (s.relief_presets.clone(), s.relief_presets_unread.clone());
     let readers = s.undo_memory.readers();
     let retained = readers.retain(crate::undo_memory::allocations(&project));
     // The copy follows the extensions turned on or off here (#1752).
@@ -1228,7 +1226,6 @@ pub(crate) fn ahead_on_copy(s: &Session, command: &'static str, p: &Value) -> su
         let mut copy = Session::new(project);
         copy.requests_into = Some(requests);
         copy.trusted_models = trusted;
-        (copy.relief_presets, copy.relief_presets_unread) = presets;
         copy.set_extensions(extensions);
         copy.view_size = view_size;
         copy.active_layer = active_layer;
