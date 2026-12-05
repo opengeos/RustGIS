@@ -14,6 +14,7 @@ use crate::theme::Tokens;
 struct Window {
     events: Vec<Event>,
     close: bool,
+    blurred: bool,
     passes: usize,
     texts: Vec<String>,
     size: Option<egui::Vec2>,
@@ -37,15 +38,15 @@ fn system_windows() {
     egui::Context::set_immediate_viewport_renderer(|ctx, mut window| {
         let id = window.ids.this;
         WINDOW.with_borrow_mut(|w| w.size = window.builder.inner_size);
-        let (events, close) = WINDOW.with_borrow_mut(|w| (std::mem::take(&mut w.events), std::mem::take(&mut w.close)));
+        let (events, close, blurred) = WINDOW.with_borrow_mut(|w| (std::mem::take(&mut w.events), std::mem::take(&mut w.close), w.blurred));
         let mut input = egui::RawInput {
             viewport_id: id,
             screen_rect: Some(egui::Rect::from_min_size(Pos2::ZERO, egui::vec2(760.0, 680.0))),
-            focused: true,
+            focused: !blurred,
             events,
             ..Default::default()
         };
-        let mut info = egui::ViewportInfo { focused: Some(true), ..Default::default() };
+        let mut info = egui::ViewportInfo { focused: Some(!blurred), ..Default::default() };
         if close {
             info.events.push(ViewportEvent::Close);
         }
@@ -443,4 +444,35 @@ fn what_is_still_up_when_the_editor_goes_out_again_is_told_again() {
     WINDOW.with_borrow_mut(|w| w.asked.clear());
     detach(&mut h);
     assert!(asked_attention(ViewportId::ROOT));
+}
+
+#[test]
+fn select_all_in_the_window_never_takes_the_pane_last_used_in_the_main_one() {
+    let selected = |app: &RustGisApp| app.session.map().layers.iter().map(|l| l.selection.len()).collect::<Vec<_>>();
+    let mut expected = RustGisApp::with_sample();
+    assert!(expected.run("select.all", Value::Null).is_ok());
+    let mut h = harness("", true);
+    run(&mut h, "table.open", json!({"layer": "Rivers"}));
+    detach(&mut h);
+    // The table in use, where Select All takes its layer's rows alone.
+    crate::inuse::use_for_tests(h.state_mut(), crate::inuse::Pane::Table);
+    press(&mut h, Modifiers::COMMAND, Key::A);
+    assert_eq!(selected(h.state()), selected(&expected));
+}
+
+#[test]
+fn leaving_the_window_closes_its_right_click_menu() {
+    let mut h = harness("map.zoomIn {}", true);
+    detach(&mut h);
+    let at = Pos2::new(300.0, 120.0);
+    let button = |pressed| Event::PointerButton { pos: at, button: PointerButton::Secondary, pressed, modifiers: Modifiers::NONE };
+    for events in [vec![Event::PointerMoved(at)], vec![button(true)], vec![button(false)]] {
+        WINDOW.with_borrow_mut(|w| w.events = events);
+        step(&mut h);
+    }
+    steps(&mut h);
+    assert!(shown().iter().any(|t| t == "Paste"), "{:?}", shown());
+    WINDOW.with_borrow_mut(|w| w.blurred = true);
+    steps(&mut h);
+    assert!(!shown().iter().any(|t| t == "Paste"), "{:?}", shown());
 }

@@ -1168,7 +1168,9 @@ pub(crate) fn window_shortcuts(app: &mut RustGisApp, ctx: &egui::Context) {
         return;
     }
     let (typing, text_field) = (typing(app, ctx), ctx.text_edit_focused());
-    let pane = crate::inuse::pane(app);
+    // The window is a pane of its own, as the Script pane is: not the one last used in the main
+    // window, whose rows or layers a key here would take.
+    let pane = Pane::Other;
     let element = app.session.active_layout.is_some() && app.layout.selected.is_some();
     let sketching = sketch_takes_keys(app, typing || text_field);
     let mut run: Vec<(String, Value, Pane)> = Vec::new();
