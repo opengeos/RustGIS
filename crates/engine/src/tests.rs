@@ -8759,6 +8759,11 @@ fn shaded_relief_keeps_its_coloured_light() {
     let mut t = Session::new(Project::default());
     crate::cmd::project::reset_to(&mut t, Project::from_json(&text).unwrap());
     assert_eq!(colours(&t), (None, Some("#95A7BB".into())));
+    // Opened as peer text (a paste, an embedder) it is repaired and said the same way.
+    let mut peer = Session::new(Project::default());
+    peer.open_peer_text(crate::Peer::Embedder, &text).unwrap();
+    assert_eq!(colours(&peer), (None, Some("#95A7BB".into())));
+    assert_eq!(repaired(&peer).len(), 1, "{:?}", repaired(&peer));
     let said = repaired(&t);
     assert!(
         said.len() == 1

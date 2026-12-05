@@ -8495,7 +8495,7 @@ fn coloured_light(
             let mut c = egui::Color32::from_rgb(now.r(), now.g(), now.b());
             let resp = crate::widgets::color_button(ui, &mut c)
                 .labelled_by(input_label.id)
-                .on_hover_text(tl!("Only the hue counts: the brightness is kept. A grey or black colour is white light."));
+                .on_hover_text(tl!("Only the hue counts on a grey relief: its brightness is kept. A grey or black colour is white light."));
             if resp.changed() {
                 // A pick dragged across the picker is one Undo step.
                 crate::widgets::one_step_per_press(app, &resp);

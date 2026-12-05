@@ -522,6 +522,8 @@ impl Session {
         drop(incoming);
         report.executable_changes = durable::changed_executables(&mut self.project, &mut p)?;
         crate::cmd::project::reset_to(self, p);
+        // What a file holds that a Shaded Relief can't draw is set and said as when one opens.
+        crate::cmd::raster::say_relief_out_of_range(self, 0..self.project.maps.len(), |_| true);
         self.path = None;
         crate::cmd::connections::resolve_project(self);
         if peer != Peer::Bridge {
