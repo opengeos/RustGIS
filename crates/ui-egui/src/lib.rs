@@ -4661,6 +4661,29 @@ impl RustGisApp {
                 false,
             );
         }
+        // Entries passed over at the limit go before one saved here: the preference never holds
+        // more usable presets than are read back, so none saved now is lost at the next start.
+        let room = rustgis_engine::cmd::relief_presets::MAX_SAVED.saturating_sub(self.session.relief_presets.len());
+        let usable: Vec<String> = self
+            .ui
+            .relief_presets_unread
+            .iter()
+            .filter(|(name, settings)| rustgis_engine::cmd::relief_presets::usable_saved(name, settings))
+            .map(|(name, _)| name.clone())
+            .collect();
+        let over: Vec<String> = usable.into_iter().skip(room).collect();
+        for name in &over {
+            self.ui.relief_presets_unread.remove(name);
+        }
+        if !over.is_empty() {
+            self.session.notify(
+                crate::i18n::fmt(
+                    "Saved relief presets past the limit of 50 are dropped to keep those saved now: {names}.",
+                    &[("names", &over.join(", "))],
+                ),
+                false,
+            );
+        }
         self.ui.relief_presets_saved = self.session.relief_presets.clone();
         let mut all = self.ui.relief_presets_unread.clone();
         all.extend(self.session.relief_presets.clone());

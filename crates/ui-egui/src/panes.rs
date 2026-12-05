@@ -8417,7 +8417,8 @@ fn relief_presets(app: &mut RustGisApp, ui: &mut Ui, layer: u32) {
     });
     ui.horizontal_wrapped(|ui| {
         // The name typed is kept here until it is saved.
-        let key = egui::Id::unique(("relief_preset_name", layer));
+        // Layer ids repeat from map to map: the draft is the map's own.
+        let key = egui::Id::unique(("relief_preset_name", app.session.map().instance_id(), layer));
         let mut name = ui.data(|m| m.get_temp::<String>(key)).unwrap_or_default();
         ui.add(egui::TextEdit::singleline(&mut name).hint_text(tl!("Preset name")).desired_width(120.0));
         let save = ui

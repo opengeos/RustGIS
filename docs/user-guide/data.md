@@ -1930,7 +1930,8 @@ in one click with a saved set of its light: the sun's azimuth and altitude, Z fa
 and their softness, sky visibility, fill light, ambient, balanced light, aerial perspective,
 terrain type, flat-area detail, generalisation and rock. A setting a preset leaves out goes to its
 default. The colour ramp, band, stretch and resampling stay: they belong to the data and the map,
-the light to the terrain. **Apply…** offers the built-in presets and those you saved:
+the light to the terrain. A layer drawn otherwise becomes a Shaded Relief with its colour ramp, or
+grey when it has none (an RGB image, a colour table). **Apply…** offers the built-in presets and those you saved:
 
 | Preset | For |
 | --- | --- |
@@ -1941,8 +1942,9 @@ the light to the terrain. **Apply…** offers the built-in presets and those you
 | Rolling hills (humid tropics) (`rollingHills`) | Seas of convex hills between narrow valleys, as in south-eastern Brazil: a low sun (309° / 22°) with balanced light, Z factor 2, generalised over 60 m, sky, aerial perspective, flat-area detail |
 | Coastal plain and escarpment (`coastalEscarpment`) | A flat coastal plain under a steep range, as the Serra do Mar: the same low sun, Z factor 1.3, a strong flat-area detail for the plain, fill light for the faces turned to the sea, rock on the walls |
 
-The built-in values are first choices from tests on 30 m terrain models; your own may suit your
-DEMs better. Type a name and click **Save Preset** to keep the layer's light under it
+The Rolling hills and Coastal plain and escarpment values come from tests on 30 m terrain models
+of south-eastern Brazil, discussed on the proposal (#3150); the others are first choices, not yet
+tuned on real DEMs. Your own may suit your DEMs better. Type a name and click **Save Preset** to keep the layer's light under it
 (`raster.saveReliefPreset` `{"save": "My relief"}`); **Remove Preset** removes one (`{"remove": …}`).
 Saved presets are kept with the app's preferences, not the project, so they serve every map; a
 project keeps only the values applied. A preset saved by a newer RustGIS, with a setting this one

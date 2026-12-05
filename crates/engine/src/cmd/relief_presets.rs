@@ -127,7 +127,8 @@ fn check_name(name: &str) -> Result<(), String> {
 }
 
 /// `raster.reliefPreset`: draws the layer as a Shaded Relief lit by a preset, its band and colour
-/// ramp kept. A saved preset's setting this version doesn't know is left out, and said.
+/// ramp kept (and a relief's stretch). A saved preset's setting this version doesn't know is left
+/// out, and said.
 fn apply(s: &mut Session, p: &Value) -> CmdResult {
     let name = ps(p, "preset").ok_or("preset is required: a built-in preset's name, or one saved")?;
     let (label, settings) = match built_in(name) {
@@ -147,27 +148,42 @@ fn apply(s: &mut Session, p: &Value) -> CmdResult {
     let mut params = Map::new();
     params.insert("layer".into(), json!(id));
     params.insert("type".into(), json!("shadedRelief"));
-    // The band and colour ramp stay: a preset is the light alone.
-    match &renderer {
-        Some(RasterRenderer::ShadedRelief { band, ramp, .. }) => {
-            params.insert("band".into(), json!(band + 1));
-            match ramp {
-                Some(r) => params.insert("ramp".into(), json!(r.name())),
-                None => params.insert("grey".into(), json!(true)),
-            };
+    // The band and colour ramp stay, whatever the layer is drawn as: a preset is the light alone.
+    // A renderer without a ramp (RGB, a colour table) gives a grey relief. A relief's stretch stays
+    // too (`symbology` sets the default one in place of none on more than bytes).
+    let was_relief = matches!(renderer, Some(RasterRenderer::ShadedRelief { .. }));
+    if let Some(r) = &renderer {
+        if let Some(b) = r.bands().first() {
+            params.insert("band".into(), json!(b + 1));
         }
-        Some(r) => {
-            if let Some(b) = r.bands().first() {
-                params.insert("band".into(), json!(b + 1));
-            }
-        }
-        None => {}
+        match r.ramp() {
+            Some(ramp) => params.insert("ramp".into(), json!(ramp.name())),
+            None => params.insert("grey".into(), json!(true)),
+        };
     }
+    let stretch = s.map().layer(id).and_then(|l| l.raster.as_ref()).map(|r| r.style.stretch);
     for (key, default) in LIGHT_DEFAULTS {
         params.insert((*key).to_string(), settings.get(*key).cloned().unwrap_or_else(default));
     }
+    // An object's keys left out go to their defaults too, not to the layer's.
+    if let Some(Value::Object(rock)) = params.get_mut("rock") {
+        let d = rustgis_map::raster::Rock::DEFAULT;
+        rock.entry("from").or_insert(json!(d.from));
+        rock.entry("to").or_insert(json!(d.to));
+        rock.entry("color").or_insert(json!(d.color.hex()));
+    }
+    if let Some(Value::Object(flats)) = params.get_mut("flats") {
+        let d = rustgis_map::raster::Flats::DEFAULT;
+        flats.entry("amount").or_insert(json!(d.amount));
+        flats.entry("size").or_insert(json!(d.size));
+    }
     let unknown: Vec<&str> = settings.keys().map(String::as_str).filter(|k| !LIGHT_DEFAULTS.iter().any(|(d, _)| d == k)).collect();
     super::raster::symbology(s, &Value::Object(params))?;
+    if let Some(stretch) = stretch.filter(|_| was_relief)
+        && let Some(rl) = s.map_mut().layer_mut(id).and_then(|l| l.raster.as_mut())
+    {
+        rl.style.stretch = stretch;
+    }
     if !unknown.is_empty() {
         s.notify(
             format!(

@@ -8700,16 +8700,19 @@ fn shaded_relief_keeps_its_shadow_softness() {
 fn relief_presets_apply_save_and_remove() {
     let mut s = with_raster();
     let renderer = |s: &Session| s.map().layers.iter().find_map(|l| l.raster.as_ref()).map(|r| r.style.renderer.clone()).unwrap();
-    s.run("raster.symbology", &json!({"type": "shadedRelief", "ramp": "Terrain", "fill": 0.9, "azimuth": 100})).unwrap();
+    s.run("raster.symbology", &json!({"type": "shadedRelief", "ramp": "Viridis", "fill": 0.9, "azimuth": 100})).unwrap();
+    s.run("raster.stretch", &json!({"type": "minMax"})).unwrap();
     s.run("raster.reliefPreset", &json!({"preset": "Alpine"})).unwrap();
     match renderer(&s) {
         rustgis_map::RasterRenderer::ShadedRelief { azimuth, altitude, shadow, fill, rock, ramp, .. } => {
             assert_eq!((azimuth, altitude, shadow, fill), (315.0, 30.0, 0.8, 0.15), "the preset's, and the defaults for the rest");
             assert!(rock.is_some());
-            assert_eq!(ramp.map(|r| r.name().to_string()), Some("Terrain".into()), "the ramp is kept");
+            assert_eq!(ramp.map(|r| r.name().to_string()), Some("Viridis".into()), "the ramp is kept");
         }
         other => panic!("{other:?}"),
     }
+    let stretch = |s: &Session| s.map().layers.iter().find_map(|l| l.raster.as_ref()).map(|r| r.style.stretch).unwrap();
+    assert_eq!(stretch(&s), rustgis_map::raster::Stretch::MinMax, "a relief's stretch is kept");
     s.run("edit.undo", &json!({})).unwrap();
     assert!(matches!(renderer(&s), rustgis_map::RasterRenderer::ShadedRelief { azimuth: 100.0, .. }), "one Undo step");
     // Every built-in preset applies, by id or by label.
@@ -8750,11 +8753,20 @@ fn relief_presets_apply_save_and_remove() {
     s.run("raster.reliefPreset", &json!({"preset": "Newer"})).unwrap();
     assert!(matches!(renderer(&s), rustgis_map::RasterRenderer::ShadedRelief { altitude: 25.0, .. }));
     assert!(s.notices[mark..].iter().any(|n| n.text.contains("glow")), "{:?}", &s.notices[mark..]);
-    // A layer not drawn as a Shaded Relief has no light to save; applying makes it one.
-    s.run("raster.symbology", &json!({"type": "stretch"})).unwrap();
+    // An object's missing keys go to their defaults, not the layer's.
+    s.run("raster.symbology", &json!({"type": "shadedRelief", "flats": {"amount": 0.2, "size": 20}})).unwrap();
+    s.relief_presets.insert("Part".into(), json!({"flats": {"amount": 0.4}}));
+    s.run("raster.reliefPreset", &json!({"preset": "Part"})).unwrap();
+    assert!(matches!(
+        renderer(&s),
+        rustgis_map::RasterRenderer::ShadedRelief { flats: Some(rustgis_map::raster::Flats { size: 6, .. }), .. }
+    ));
+    // A layer not drawn as a Shaded Relief has no light to save; applying makes it one, its ramp kept.
+    s.run("raster.symbology", &json!({"type": "stretch", "ramp": "Batlow"})).unwrap();
     assert!(s.run("raster.saveReliefPreset", &json!({"save": "Flat"})).unwrap_err().contains("Shaded Relief"));
     s.run("raster.reliefPreset", &json!({"preset": "plain"})).unwrap();
     assert!(matches!(renderer(&s), rustgis_map::RasterRenderer::ShadedRelief { z_factor: 4.0, balanced: true, .. }));
+    assert_eq!(renderer(&s).ramp().map(|r| r.name().to_string()), Some("Batlow".into()), "a stretch's ramp kept");
     // Preferences that are a list of presets read back; others are passed over, as they were.
     let (kept, passed) =
         crate::cmd::relief_presets::read_saved(r#"{"Mine": {"altitude": 30}, "MINE": {}, "Alpine": {}, "Bad": 3}"#).unwrap();
