@@ -116,6 +116,9 @@ pub(super) fn legend_property_rows(app: &mut RustGisApp, ui: &mut Ui, li: usize,
     let current = fit.kept();
     egui::ComboBox::from_id_salt(("legend_fit", id))
         .selected_text(tl!(current.label()))
+        // Cut short at the pane's edge: the value chosen can be longer than the column (#3757).
+        .width(crate::widgets::fit(ui, ui.spacing().combo_width))
+        .truncate()
         .show_ui(ui, |ui| {
             for v in LegendFit::ALL {
                 let adds = matches!(v, LegendFit::AdjustColumns | LegendFit::AdjustColumnsAndSize);
@@ -157,6 +160,8 @@ pub(super) fn legend_property_rows(app: &mut RustGisApp, ui: &mut Ui, li: usize,
     let current = sizes.kept();
     egui::ComboBox::from_id_salt(("legend_sizes", id))
         .selected_text(tl!(current.label()))
+        .width(crate::widgets::fit(ui, ui.spacing().combo_width))
+        .truncate()
         .show_ui(ui, |ui| {
             for v in LegendSizes::ALL {
                 if ui.selectable_label(current == v, tl!(v.label())).clicked() && current != v {
