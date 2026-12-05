@@ -185,6 +185,8 @@ const VALID_FOR: Duration = Duration::from_secs(5);
 #[derive(Default)]
 struct Validation {
     checked: Option<Instant>,
+    next_probe: Option<Instant>,
+    refusal: Option<String>,
     waiting: Option<Vec<ValidatedThen>>,
 }
 #[derive(Clone)]
@@ -200,6 +202,18 @@ fn revision_changed(error: &str) -> bool {
 
 fn refused(error: &str) -> bool {
     matches!(crate::cache::http_status(error), Some(401 | 403))
+}
+
+impl Validation {
+    fn fresh(&self) -> bool {
+        self.checked.is_some_and(|at| at.elapsed() < VALID_FOR) || self.next_probe.is_some_and(|at| at > Instant::now())
+    }
+}
+
+fn refused_load(url: &str, error: &str) -> bool {
+    let prefix = message_with_address(url, "");
+    let prefix = if rustgis_data::login_address::is_wrapper(url) { crate::logins::scrub_error(&prefix) } else { prefix };
+    refused(error) || error.strip_prefix(&prefix).is_some_and(refused)
 }
 
 impl RemoteRevision {
@@ -502,7 +516,7 @@ pub fn info(url: &str) -> Result<Option<Arc<Info>>, String> {
                 info.remote.check()?;
                 if info.remote.available() && !is_local_file(url) {
                     let validation = info.remote.validation.lock().unwrap_or_else(|e| e.into_inner());
-                    let fresh = validation.checked.is_some_and(|at| at.elapsed() < VALID_FOR);
+                    let fresh = validation.fresh();
                     let waiting = validation.waiting.is_some();
                     drop(validation);
                     if !fresh && !waiting {
@@ -512,6 +526,9 @@ pub fn info(url: &str) -> Result<Option<Arc<Info>>, String> {
                 // The current snapshot stays drawable while its shared probe is pending. A
                 // synchronous mismatch must still fail before handing its cached tiles back.
                 info.remote.check()?;
+                if let Some(error) = &info.remote.validation.lock().unwrap_or_else(|e| e.into_inner()).refusal {
+                    return Err(error.clone());
+                }
                 return drawn(info, look.cube).map(Some);
             }
             Some(State::Loading(..)) => return Ok(None),
@@ -703,7 +720,7 @@ fn with_info_at(url: &str, ceiling: crate::address::Reach, then: Box<dyn FnOnce(
                         }
                         !same
                     }
-                    (Some(previous), Err(error)) if revision_changed(error) || refused(error) => {
+                    (Some(previous), Err(error)) if revision_changed(error) || refused_load(&key, error) => {
                         previous.remote.retire(error);
                         true
                     }
@@ -750,7 +767,8 @@ fn with_info_at(url: &str, ceiling: crate::address::Reach, then: Box<dyn FnOnce(
 
 /// Revalidation is shared per header, bounded by a short freshness window. A failed probe
 /// cannot invalidate an otherwise usable cached snapshot; actual range reads still fail on
-/// transport errors or version mismatch. Login, reach and cancellation failures never fall back.
+/// transport errors or version mismatch. Login, address-policy, reach and cancellation failures
+/// never fall back.
 fn revalidate(url: &str, ceiling: crate::address::Reach, info: Arc<Info>, then: InfoThen) {
     if let Err(error) = info.remote.check() {
         then(Err(error));
@@ -761,9 +779,10 @@ fn revalidate(url: &str, ceiling: crate::address::Reach, info: Arc<Info>, then: 
         return;
     }
     let mut validation = info.remote.validation.lock().unwrap_or_else(|e| e.into_inner());
-    if validation.checked.is_some_and(|at| at.elapsed() < VALID_FOR) {
+    if validation.fresh() {
+        let result = validation.refusal.clone().map_or(Ok(()), Err);
         drop(validation);
-        then(Ok(info));
+        then(result.map(|()| info));
         return;
     }
     let key = url.to_string();
@@ -786,7 +805,8 @@ fn revalidate(url: &str, ceiling: crate::address::Reach, info: Arc<Info>, then: 
         1,
         ceiling,
         info.remote.clone(),
-        Box::new(move |_result| {
+        Box::new(move |result| {
+            let mut retry_at = None;
             let answer = if crate::cache::check_still(&crate::cache::current_still()).is_err() {
                 Validated::Retry
             } else if let Err(error) = crate::logins::check(&key) {
@@ -796,11 +816,28 @@ fn revalidate(url: &str, ceiling: crate::address::Reach, info: Arc<Info>, then: 
             } else if info.remote.check().is_err() {
                 Validated::Done(info.remote.check())
             } else {
-                // Only the probe failed: retain the existing snapshot and bound retries. No data
-                // bytes from a failed request are used. Each later data response is still checked.
-                info.remote.validation.lock().unwrap_or_else(|e| e.into_inner()).checked = Some(Instant::now());
-                Validated::Done(Ok(()))
+                let mut validation = info.remote.validation.lock().unwrap_or_else(|e| e.into_inner());
+                match result {
+                    Ok(_) => {
+                        validation.next_probe = None;
+                        validation.refusal = None;
+                    }
+                    Err(error) => {
+                        // Retry-After bounds probes without pretending the failed request
+                        // checked the snapshot. A policy refusal requires a successful retry.
+                        let next = Instant::now() + crate::cache::retry_wait(&error, VALID_FOR);
+                        validation.next_probe = Some(next);
+                        retry_at = Some(next);
+                        if crate::address::is_refusal(&error) {
+                            validation.refusal = Some(error);
+                        }
+                    }
+                }
+                Validated::Done(validation.refusal.clone().map_or(Ok(()), Err))
             };
+            if let Some(at) = retry_at {
+                crate::cache::notify_at(at);
+            }
             let waiting = info.remote.validation.lock().unwrap_or_else(|e| e.into_inner()).waiting.take().unwrap_or_default();
             for waiter in waiting {
                 waiter(Ok(answer.clone()));
@@ -2504,6 +2541,7 @@ fn read_strips(
     wait: Duration,
     stop: &std::sync::atomic::AtomicBool,
 ) -> Result<(), String> {
+    info.remote.check()?;
     let l = info.layout.levels.get(level).ok_or("no such overview")?;
     let th = l.tile_height.max(1);
     // Each chunk the window takes, with the bands it holds: (place in `outs`, place in the chunk).
@@ -2550,6 +2588,7 @@ fn read_strips(
     };
     let (mut next, mut again, mut in_flight, mut dropped) = (0, Vec::new(), 0, 0);
     loop {
+        info.remote.check()?;
         while in_flight < STRIP_RUNS_AT_ONCE {
             let k = match again.pop() {
                 Some(k) => k,
@@ -2621,6 +2660,79 @@ fn read_strips(
 
 #[cfg(test)]
 mod tests {
+    fn tagged_fixture(url: &str) -> Arc<Info> {
+        let file = cog::example(32, 16);
+        crate::cache::set_fetcher_with_origin(move |address, ceiling, done, _| {
+            let (a, b) = crate::cache::split_range(&address).1.unwrap();
+            done(Ok(crate::cache::Fetched {
+                bytes: file[a as usize..((b + 1) as usize).min(file.len())].to_vec(),
+                validators: crate::cache::Validators::from_headers(Some("\"one\""), None),
+                origin: crate::address::Origin::named(&address).narrow_reach(ceiling),
+            }));
+        });
+        info_blocking(url).unwrap()
+    }
+
+    #[test]
+    fn wrapped_replacement_refusal_retires_the_predecessor() {
+        let _turn = crate::cache::turn();
+        for status in [403, 503] {
+            let url = "https://wrapped-refusal.example/image.tif";
+            let old = tagged_fixture(url);
+            let calls = Arc::new(AtomicU64::new(0));
+            let requests = calls.clone();
+            crate::cache::set_fetcher_with_origin(move |_, _, done, _| {
+                requests.fetch_add(1, Ordering::Relaxed);
+                done(Err(format!("HTTP {status}")));
+            });
+            let error = crate::cache::held_to_public(true, || info_blocking(url)).err().unwrap();
+            assert!(error.ends_with(&format!("HTTP {status}")));
+            assert_eq!(old.remote.check().is_err(), status == 403, "only refusal retires the old cached version");
+            assert!(crate::cache::held_to_public(true, || info_blocking(url)).is_err());
+            assert_eq!(calls.load(Ordering::Relaxed), 1, "ordinary header backoff is retained");
+            forget_file(url);
+        }
+    }
+
+    #[test]
+    fn probe_policy_refusal_is_not_snapshot_fallback() {
+        let _turn = crate::cache::turn();
+        let url = "https://policy-probe.example/image.tif";
+        let old = crate::cache::held_to_public(true, || tagged_fixture(url));
+        let expired = Instant::now() - VALID_FOR;
+        old.remote.validation.lock().unwrap().checked = Some(expired);
+        crate::cache::set_fetcher_with_origin(|_, _, done, _| done(Err("host resolves to this computer or the local network".into())));
+        assert!(crate::cache::held_to_public(true, || info_blocking(url)).is_err_and(|e| crate::address::is_refusal(&e)));
+        assert_eq!(old.remote.validation.lock().unwrap().checked, Some(expired), "a refusal is not a successful check");
+        assert!(
+            crate::cache::held_to_public(true, || info(url)).is_err_and(|e| crate::address::is_refusal(&e)),
+            "draws also retain the refusal"
+        );
+        forget_file(url);
+    }
+
+    #[test]
+    fn probe_retry_after_outlasts_the_freshness_window() {
+        let _turn = crate::cache::turn();
+        let url = "https://probe-wait.example/image.tif";
+        let old = tagged_fixture(url);
+        old.remote.validation.lock().unwrap().checked = Some(Instant::now() - VALID_FOR);
+        let calls = Arc::new(AtomicU64::new(0));
+        let requests = calls.clone();
+        crate::cache::set_fetcher_with_origin(move |_, _, done, _| {
+            requests.fetch_add(1, Ordering::Relaxed);
+            done(Err("HTTP 503 (retry after 60 s)".into()));
+        });
+        assert!(info_blocking(url).is_ok(), "an ordinary failure retains the cached snapshot");
+        // Expire the five-second successful-check window, without waiting for the server's 60 s.
+        old.remote.validation.lock().unwrap().checked = Some(Instant::now() - VALID_FOR);
+        for _ in 0..20 {
+            assert!(info_blocking(url).is_ok());
+        }
+        assert_eq!(calls.load(Ordering::Relaxed), 1, "Retry-After prevents an early second probe");
+        forget_file(url);
+    }
+
     #[test]
     fn detected_replacement_retires_a_cached_old_header() {
         let _turn = crate::cache::turn();
@@ -2937,7 +3049,11 @@ mod tests {
         assert!(Arc::ptr_eq(&rx.recv().unwrap().unwrap(), &info), "a failed probe preserves a usable cached snapshot");
         assert!(info_blocking(url).is_ok());
         assert!(held.lock().unwrap().is_empty());
-        info.remote.validation.lock().unwrap().checked = Some(Instant::now() - VALID_FOR);
+        {
+            let mut validation = info.remote.validation.lock().unwrap();
+            validation.checked = Some(Instant::now() - VALID_FOR);
+            validation.next_probe = None;
+        }
         let (tx, rx) = std::sync::mpsc::channel();
         with_info(url, Box::new(move |r| tx.send(r).unwrap()));
         let done = held.lock().unwrap().pop().unwrap();
@@ -3196,6 +3312,15 @@ mod tests {
             assert_eq!(*v, want, "cell ({x}, {y})");
         }
         assert_eq!(asked.load(Ordering::SeqCst) - before, 2, "the strips before it and after it, not it");
+        let before_sparse = asked.load(Ordering::SeqCst);
+        assert_eq!(super::read_values_blocking(&info, url, 0, 0, (40, 42), (60, 62)).unwrap(), vec![0.; 4]);
+        assert_eq!(asked.load(Ordering::SeqCst), before_sparse, "an active sparse window makes no request");
+        info.remote.retire(REMOTE_CHANGED);
+        assert!(
+            super::read_values_blocking(&info, url, 0, 0, (40, 42), (60, 62)).is_err_and(|e| revision_changed(&e)),
+            "retired sparse windows must fail too"
+        );
+        assert_eq!(asked.load(Ordering::SeqCst), before_sparse);
         crate::cache::clear_fetcher();
         super::forget_file(url);
     }
