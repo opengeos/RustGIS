@@ -611,7 +611,7 @@ Layouts open as tabs next to the maps; while one is open, its groups lead the Pu
     keep the size the map draws them at, and the block is never split between columns. Class rows
     stay as rows.
   - **Area patch shape** (`"patchShape"`: `"rectangle"`, `"rounded"` or `"circle"`; a rectangle
-    unless set): the shape of the patch of a polygon row, a classified raster's class or a layer
+    unless set; **Area patch** in the Format pane): the shape of the patch of a polygon row, a classified raster's class or a layer
     without geometry. `"rounded"` rounds its corners by a quarter of its shorter side; `"circle"`
     is a circle as wide as that side, in the patch's middle. Fills, hatches and outlines follow
     the shape, and rows and columns keep the patch's size. Line patches and point symbols don't
