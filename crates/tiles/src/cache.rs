@@ -4154,40 +4154,43 @@ mod tests {
     #[test]
     fn review_replacement_blocks_old_rendered_completion() {
         let _turn = turn();
-        let url = "https://rendered-replacement.example/image.tif";
-        let file = rustgis_data::raster::cog::example(64, 16);
-        let tag = Arc::new(Mutex::new("\"one\""));
-        let version = tag.clone();
-        set_fetcher_with_origin(move |address, ceiling, done, _| {
-            let (a, b) = split_range(&address).1.unwrap();
-            done(Ok(Fetched {
-                bytes: file[a as usize..((b + 1) as usize).min(file.len())].to_vec(),
-                validators: Validators::from_headers(Some(*version.lock().unwrap()), None),
-                origin: crate::address::Origin::named(resource_of(&address)).narrow_reach(ceiling),
-            }));
-        });
-        let old = crate::cog::info_blocking(url).unwrap();
-        let key = format!("cog:0/0/0@{url}");
-        IN_FLIGHT.fetch_add(1, Ordering::Relaxed);
-        // The same finalizer a browser decoder holds after its bytes have arrived.
-        let late = Answer {
-            key: key.clone(),
-            host: "rendered-replacement.example".into(),
-            epoch: archive_epoch(url),
-            asked_at: crate::mbtiles::epoch(),
-            entry: Some(Entry::Ready(Arc::new(Payload::Json(serde_json::json!("old"))), 64, None)),
-            ceiling: crate::address::Reach::Local,
-        };
-        *tag.lock().unwrap() = "\"two\"";
-        let new = held_to_public(true, || crate::cog::info_blocking(url)).unwrap();
-        assert!(!Arc::ptr_eq(&old, &new));
-        let at = old.layout.transform.to_world(1.5, 0.5);
-        assert!(crate::cog::read_point_blocking(old, url.into(), at).is_err_and(|e| e.contains("changed")));
-        let fresh = Arc::new(Payload::Json(serde_json::json!("fresh")));
-        store(&key, Entry::Ready(fresh.clone(), 64, None));
-        drop(late);
-        assert!(Arc::ptr_eq(&peek(&key).unwrap(), &fresh), "old rendered completion replaced the new header's pixels");
-        forget(url);
+        for same_version_reload in [false, true] {
+            let url = "https://rendered-replacement.example/image.tif";
+            let file = rustgis_data::raster::cog::example(64, 16);
+            let tag = Arc::new(Mutex::new("\"one\""));
+            let version = tag.clone();
+            set_fetcher_with_origin(move |address, ceiling, done, _| {
+                let (a, b) = split_range(&address).1.unwrap();
+                done(Ok(Fetched {
+                    bytes: file[a as usize..((b + 1) as usize).min(file.len())].to_vec(),
+                    validators: Validators::from_headers(Some(*version.lock().unwrap()), None),
+                    origin: crate::address::Origin::named(resource_of(&address)).narrow_reach(ceiling),
+                }));
+            });
+            let old = crate::cog::info_blocking(url).unwrap();
+            let key = format!("cog:0/0/0@{url}");
+            IN_FLIGHT.fetch_add(1, Ordering::Relaxed);
+            // The same finalizer a browser decoder holds after its bytes have arrived.
+            let late = Answer {
+                key: key.clone(),
+                host: "rendered-replacement.example".into(),
+                epoch: archive_epoch(url),
+                asked_at: crate::mbtiles::epoch(),
+                entry: Some(Entry::Ready(Arc::new(Payload::Json(serde_json::json!("old"))), 64, None)),
+                ceiling: crate::address::Reach::Local,
+            };
+            *tag.lock().unwrap() = if same_version_reload { "\"one\"" } else { "\"two\"" };
+            let new = held_to_public(true, || crate::cog::info_blocking(url)).unwrap();
+            assert!(!Arc::ptr_eq(&old, &new));
+            *tag.lock().unwrap() = "\"two\"";
+            let at = old.layout.transform.to_world(1.5, 0.5);
+            assert!(crate::cog::read_point_blocking(old, url.into(), at).is_err_and(|e| e.contains("changed")));
+            let fresh = Arc::new(Payload::Json(serde_json::json!("fresh")));
+            store(&key, Entry::Ready(fresh.clone(), 64, None));
+            drop(late);
+            assert!(Arc::ptr_eq(&peek(&key).unwrap(), &fresh), "old rendered completion replaced the new header's pixels");
+            forget(url);
+        }
     }
 
     #[test]

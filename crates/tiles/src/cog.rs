@@ -174,10 +174,11 @@ pub(super) const REACH_CHANGED: &str = "the file's network reach changed while i
 #[derive(Default)]
 struct RemoteRevision {
     first: OnceLock<crate::cache::Validators>,
-    changed: std::sync::atomic::AtomicBool,
+    // Same-version headers share retirement, but retain their own reach and probe state.
+    version: OnceLock<Arc<OnceLock<String>>>,
     validation: Mutex<Validation>,
 }
-const REMOTE_CHANGED: &str = "the remote GeoTIFF changed while it was read; add the source again from its web address or saved S3 connection and run the query again";
+const REMOTE_CHANGED: &str = "the remote GeoTIFF changed or was reopened while it was read; add the source again from its web address or saved S3 connection and run the query again";
 /// A draw burst, Identify and export bands share a recent check. Every actual data response
 /// still compares its validator, even inside this window.
 const VALID_FOR: Duration = Duration::from_secs(5);
@@ -197,9 +198,28 @@ fn revision_changed(error: &str) -> bool {
     error.ends_with(REMOTE_CHANGED)
 }
 
+fn refused(error: &str) -> bool {
+    matches!(crate::cache::http_status(error), Some(401 | 403))
+}
+
 impl RemoteRevision {
     fn check(&self) -> Result<(), String> {
-        if self.changed.load(Ordering::Acquire) { Err(REMOTE_CHANGED.into()) } else { Ok(()) }
+        match self.version.get().and_then(|v| v.get()) {
+            Some(error) => Err(error.clone()),
+            None => Ok(()),
+        }
+    }
+    fn retire(&self, error: &str) {
+        let _ = self.version().set(error.to_string());
+    }
+    fn version(&self) -> &Arc<OnceLock<String>> {
+        self.version.get_or_init(|| Arc::new(OnceLock::new()))
+    }
+    fn link_version(&self, previous: Option<&Self>) {
+        self.version.get_or_init(|| previous.map_or_else(|| Arc::new(OnceLock::new()), |p| p.version().clone()));
+    }
+    fn shares_version(&self, other: &Self) -> bool {
+        std::ptr::eq(self, other) || matches!((self.version.get(), other.version.get()), (Some(a), Some(b)) if Arc::ptr_eq(a, b))
     }
     fn observe(&self, got: crate::cache::Validators) -> Result<(), String> {
         let first = self.first.get_or_init(|| got.clone());
@@ -211,7 +231,7 @@ impl RemoteRevision {
             true
         };
         if !same {
-            self.changed.store(true, Ordering::Release);
+            self.retire(REMOTE_CHANGED);
         }
         self.check()?;
         self.validation.lock().unwrap_or_else(|e| e.into_inner()).checked = Some(Instant::now());
@@ -319,7 +339,9 @@ impl Info {
 enum State {
     Ready(Arc<Info>, crate::address::Reach),
     Loading(Vec<InfoThen>, crate::address::Reach, Option<Arc<Info>>),
-    Failed(String, Instant, crate::address::Reach),
+    Failed(String, Instant, crate::address::Reach, Option<Arc<Info>>),
+    /// A cancelled or retired load retries immediately without losing the preceding version.
+    Retry(Arc<Info>),
 }
 
 fn infos() -> &'static Mutex<HashMap<String, State>> {
@@ -483,10 +505,8 @@ pub fn info(url: &str) -> Result<Option<Arc<Info>>, String> {
                     let fresh = validation.checked.is_some_and(|at| at.elapsed() < VALID_FOR);
                     let waiting = validation.waiting.is_some();
                     drop(validation);
-                    if !fresh {
-                        if !waiting {
-                            with_drawn_info(url, look.cube, Box::new(|_| crate::cache::notify()));
-                        }
+                    if !fresh && !waiting {
+                        with_drawn_info(url, look.cube, Box::new(|_| crate::cache::notify()));
                     }
                 }
                 // The current snapshot stays drawable while its shared probe is pending. A
@@ -495,7 +515,7 @@ pub fn info(url: &str) -> Result<Option<Arc<Info>>, String> {
                 return drawn(info, look.cube).map(Some);
             }
             Some(State::Loading(..)) => return Ok(None),
-            Some(State::Failed(e, at, reach)) if *reach == crate::cache::ceiling_for(url) => {
+            Some(State::Failed(e, at, reach, _)) if *reach == crate::cache::ceiling_for(url) => {
                 // Not read again until its wait is over: the map draws again then.
                 let wait = crate::cache::retry_wait(e, RETRY);
                 if at.elapsed() < wait {
@@ -518,7 +538,9 @@ pub fn info_landed(url: &str) -> Option<Arc<Info>> {
     crate::logins::check(url).ok()?;
     let (url, look) = split(url);
     match infos().lock().unwrap_or_else(|e| e.into_inner()).get(url) {
-        Some(State::Ready(info, reach)) if *reach <= crate::cache::ceiling_for(url) => drawn(info.clone(), look.cube).ok(),
+        Some(State::Ready(info, reach)) if *reach <= crate::cache::ceiling_for(url) => {
+            info.remote.check().ok().and_then(|()| drawn(info.clone(), look.cube).ok())
+        }
         _ => None,
     }
 }
@@ -615,12 +637,14 @@ fn with_info_at(url: &str, ceiling: crate::address::Reach, then: Box<dyn FnOnce(
                 }
                 return (Next::Waiting, false);
             }
-            Some(State::Failed(e, at, reach)) if *reach == started_reach && at.elapsed() < crate::cache::retry_wait(e, RETRY) => {
+            Some(State::Failed(e, at, reach, _)) if *reach == started_reach && at.elapsed() < crate::cache::retry_wait(e, RETRY) => {
                 Next::Failed(e.clone(), *at + crate::cache::retry_wait(e, RETRY), then)
             }
             _ => {
                 let previous = match i.remove(url) {
                     Some(State::Ready(info, _)) => Some(info),
+                    Some(State::Failed(_, _, _, previous)) => previous,
+                    Some(State::Retry(previous)) => Some(previous),
                     _ => None,
                 };
                 i.insert(url.to_string(), State::Loading(vec![then], started_reach, previous));
@@ -663,17 +687,29 @@ fn with_info_at(url: &str, ceiling: crate::address::Reach, then: Box<dyn FnOnce(
                 }
                 // Delay retirement until the replacement's validator is known. A reach-only
                 // load with the same version keeps rendered entries and pending completions.
-                let changed = match i.get(&key) {
-                    Some(State::Loading(_, _, Some(previous))) => match &mut r {
-                        Ok(info) => {
-                            let same = previous.remote.same_version(&info.remote);
-                            if same {
-                                info.id = previous.id;
-                            }
-                            !same
+                let previous = match i.get(&key) {
+                    Some(State::Loading(_, _, previous)) => previous.clone(),
+                    _ => None,
+                };
+                let changed = match (previous.as_ref(), &mut r) {
+                    (Some(previous), Ok(info)) => {
+                        let same = previous.remote.same_version(&info.remote);
+                        info.remote.link_version(same.then_some(previous.remote.as_ref()));
+                        if same {
+                            info.id = previous.id;
+                        } else {
+                            previous.remote.retire(REMOTE_CHANGED);
                         }
-                        Err(error) => revision_changed(error),
-                    },
+                        !same
+                    }
+                    (Some(previous), Err(error)) if revision_changed(error) || refused(error) => {
+                        previous.remote.retire(error);
+                        true
+                    }
+                    (None, Ok(info)) => {
+                        info.remote.link_version(None);
+                        false
+                    }
                     _ => false,
                 };
                 let r = r.map(Arc::new);
@@ -682,11 +718,14 @@ fn with_info_at(url: &str, ceiling: crate::address::Reach, then: Box<dyn FnOnce(
                         LANDED.fetch_add(1, Ordering::Relaxed);
                         i.insert(key.clone(), State::Ready(info.clone(), started_reach))
                     }
-                    Err(_) if transient => i.remove(&key),
+                    Err(_) if transient => match previous {
+                        Some(previous) => i.insert(key.clone(), State::Retry(previous)),
+                        None => i.remove(&key),
+                    },
                     Err(e) => {
                         // Read again once its wait is over: the map draws again then (a 429
                         // or 503 says when).
-                        i.insert(key.clone(), State::Failed(e.clone(), Instant::now(), started_reach))
+                        i.insert(key.clone(), State::Failed(e.clone(), Instant::now(), started_reach, previous))
                     }
                 };
                 let waiting = match old {
@@ -805,17 +844,22 @@ fn read(url: &str, at: u64, len: u64, ceiling: crate::address::Reach, remote: Ar
         ceiling,
         Box::new(move |r| {
             let r = r.and_then(|f| remote.observe(f.validators).map(|()| f.bytes));
-            if remote.changed.load(Ordering::Acquire) {
-                // Retire only this header. A late response from it cannot evict a new header.
+            if let Err(error) = &r
+                && refused(error)
+            {
+                remote.retire(error);
+            }
+            if remote.check().is_err() {
+                // Retire every header linked to this version, never a newer version.
                 crate::cache::retire_cog(&file, || {
                     let mut all = infos().lock().unwrap_or_else(|e| e.into_inner());
-                    if matches!(all.get(&file), Some(State::Ready(i, _)) if Arc::ptr_eq(&i.remote, &remote)) {
+                    if matches!(all.get(&file), Some(State::Ready(i, _)) if i.remote.shares_version(&remote)) {
                         all.remove(&file);
                         true
                     } else {
                         // A replacement header may still be loading. Keep that load, but exclude
                         // this old version's rendered completions as soon as its change is known.
-                        matches!(all.get(&file), Some(State::Loading(_, _, Some(i))) if Arc::ptr_eq(&i.remote, &remote))
+                        matches!(all.get(&file), Some(State::Loading(_, _, Some(i)) | State::Failed(_, _, _, Some(i)) | State::Retry(i)) if i.remote.shares_version(&remote))
                     }
                 });
             }
@@ -1749,7 +1793,7 @@ fn get_tile_at(
                 // again while it was read) is handed on, not kept: the next draw reads it with the
                 // new one. Looked at under the tiles' lock: a header is forgotten before its tiles
                 // are, under this lock, so a tile kept here goes with them.
-                let superseded = info.remote.changed.load(Ordering::Acquire)
+                let superseded = info.remote.check().is_err()
                     || is_local_file(&key.0)
                         && !matches!(infos().lock().unwrap_or_else(|e| e.into_inner()).get(&key.0), Some(State::Ready(i, _)) if Arc::ptr_eq(i, &info));
                 if started_reach > crate::cache::ceiling_for(&key.0) {
@@ -2090,8 +2134,10 @@ fn read_whole(e: &str) -> bool {
 /// ([`info`]) keep their wait, as after every other failure.
 fn ask_again_if_dropped(url: &str) {
     let mut i = infos().lock().unwrap_or_else(|e| e.into_inner());
-    if matches!(i.get(url), Some(State::Failed(e, ..)) if crate::cache::connection_dropped(e)) {
-        i.remove(url);
+    if matches!(i.get(url), Some(State::Failed(e, ..)) if crate::cache::connection_dropped(e))
+        && let Some(State::Failed(_, _, _, Some(previous))) = i.remove(url)
+    {
+        i.insert(url.to_string(), State::Retry(previous));
     }
 }
 
@@ -2575,6 +2621,105 @@ fn read_strips(
 #[cfg(test)]
 mod tests {
     #[test]
+    fn detected_replacement_retires_a_cached_old_header() {
+        let _turn = crate::cache::turn();
+        let file = cog::example(32, 16);
+        let tag = Arc::new(Mutex::new("\"one\""));
+        let version = tag.clone();
+        crate::cache::set_fetcher_with_origin(move |address, ceiling, done, _| {
+            let (a, b) = crate::cache::split_range(&address).1.unwrap();
+            done(Ok(crate::cache::Fetched {
+                bytes: file[a as usize..((b + 1) as usize).min(file.len())].to_vec(),
+                validators: crate::cache::Validators::from_headers(Some(*version.lock().unwrap()), None),
+                origin: crate::address::Origin::named(&address).narrow_reach(ceiling),
+            }));
+        });
+        let url = "https://retired-holder.example/image.tif";
+        let old = info_blocking(url).unwrap();
+        let tile = |info| {
+            let (tx, rx) = std::sync::mpsc::channel();
+            get_tile(info, url.into(), 0, 0, Box::new(move |r| tx.send(r).unwrap()));
+            rx.recv().unwrap()
+        };
+        assert!(tile(old.clone()).is_ok());
+        *tag.lock().unwrap() = "\"two\"";
+        let _ = crate::cache::held_to_public(true, || info_blocking(url)).unwrap();
+        assert!(tile(old).is_err_and(|e| revision_changed(&e)), "known replacement retires old cached tiles without another range");
+        forget_file(url);
+    }
+
+    #[test]
+    fn failed_replacement_preserves_the_previous_version_for_retry() {
+        let _turn = crate::cache::turn();
+        for same in [false, true] {
+            let file = cog::example(32, 16);
+            let tag = Arc::new(Mutex::new("\"one\""));
+            let version = tag.clone();
+            let fail = Arc::new(std::sync::atomic::AtomicBool::new(true));
+            let failure = fail.clone();
+            crate::cache::set_fetcher_with_origin(move |address, ceiling, done, _| {
+                if ceiling == crate::address::Reach::Public && failure.swap(false, Ordering::Relaxed) {
+                    done(Err("HTTP 503".into()));
+                    return;
+                }
+                let (a, b) = crate::cache::split_range(&address).1.unwrap();
+                done(Ok(crate::cache::Fetched {
+                    bytes: file[a as usize..((b + 1) as usize).min(file.len())].to_vec(),
+                    validators: crate::cache::Validators::from_headers(Some(*version.lock().unwrap()), None),
+                    origin: crate::address::Origin::named(&address).narrow_reach(ceiling),
+                }));
+            });
+            let url = "https://replacement-retry.example/image.tif";
+            let old = info_blocking(url).unwrap();
+            let epoch = crate::cache::archive_epoch(url);
+            assert!(crate::cache::held_to_public(true, || info_blocking(url)).is_err());
+            if !same {
+                *tag.lock().unwrap() = "\"two\"";
+            }
+            if let Some(State::Failed(_, at, ..)) = infos().lock().unwrap().get_mut(url) {
+                *at = Instant::now() - RETRY;
+            }
+            let _ = crate::cache::held_to_public(true, || info_blocking(url)).unwrap();
+            if same {
+                assert_eq!(crate::cache::archive_epoch(url), epoch, "a transient failure must not evict an unchanged version");
+            } else {
+                assert!(crate::cache::archive_epoch(url) > epoch, "a failure must not hide the old rendered version from retirement");
+                assert!(old.remote.check().is_err());
+            }
+            forget_file(url);
+        }
+    }
+
+    #[test]
+    fn refused_probe_fails_without_refreshing_the_snapshot() {
+        let _turn = crate::cache::turn();
+        for status in [401, 403] {
+            let file = cog::example(32, 16);
+            crate::cache::set_fetcher_with_origin(move |address, ceiling, done, _| {
+                let (a, b) = crate::cache::split_range(&address).1.unwrap();
+                done(Ok(crate::cache::Fetched {
+                    bytes: file[a as usize..((b + 1) as usize).min(file.len())].to_vec(),
+                    validators: crate::cache::Validators::from_headers(Some("\"one\""), None),
+                    origin: crate::address::Origin::named(&address).narrow_reach(ceiling),
+                }));
+            });
+            let url = "https://probe-refused.example/image.tif";
+            let old = info_blocking(url).unwrap();
+            let expired = Instant::now() - VALID_FOR;
+            old.remote.validation.lock().unwrap().checked = Some(expired);
+            crate::cache::set_fetcher_with_origin(move |_, _, done, _| done(Err(format!("HTTP {status}"))));
+            assert!(
+                info_blocking(url).is_err_and(|e| crate::cache::http_status(&e) == Some(status)),
+                "server refusal is not a usable cached snapshot"
+            );
+            assert_eq!(old.remote.validation.lock().unwrap().checked, Some(expired));
+            assert!(old.remote.check().is_err());
+            assert!(info_landed(url).is_none());
+            forget_file(url);
+        }
+    }
+
+    #[test]
     fn cached_draw_revalidates_once_after_expiry() {
         let _turn = crate::cache::turn();
         let file = cog::example(32, 16);
@@ -2916,7 +3061,7 @@ mod tests {
         let dropped = crate::failure::with_drops("io: Peer disconnected", 5);
         for (why, retries) in [("http status: 503 (retry after 20 s)", false), (dropped.as_str(), true)] {
             forget_file(file);
-            infos().lock().unwrap().insert(file.into(), State::Failed(why.into(), Instant::now(), crate::cache::ceiling_for(file)));
+            infos().lock().unwrap().insert(file.into(), State::Failed(why.into(), Instant::now(), crate::cache::ceiling_for(file), None));
             let answer = point_from_file_blocking(file.into(), Coord::new(0., 0.));
             assert_eq!(answer.is_ok(), retries, "{answer:?}");
             assert_eq!(asked.load(Ordering::SeqCst) > 0, retries);
@@ -3948,7 +4093,8 @@ mod tests {
         let _turn = crate::cache::turn();
         let _alarm = crate::cache::alarm_turn();
         let file = "test://cog/busy.tif";
-        let refused = || super::State::Failed("http status: 503 (retry after 2 s)".into(), Instant::now(), crate::cache::ceiling_for(file));
+        let refused =
+            || super::State::Failed("http status: 503 (retry after 2 s)".into(), Instant::now(), crate::cache::ceiling_for(file), None);
         super::infos().lock().unwrap().insert(file.to_string(), refused());
         crate::cache::clear_alarms();
         let within = || crate::cache::next_alarm().is_some_and(|d| d <= Duration::from_secs(2));
@@ -3980,7 +4126,7 @@ mod tests {
         });
         let file = "https://dropped-cog.invalid/a.tif";
         let fail = |why: &str| {
-            let state = super::State::Failed(format!("{file}: {why}"), Instant::now(), crate::cache::ceiling_for(file));
+            let state = super::State::Failed(format!("{file}: {why}"), Instant::now(), crate::cache::ceiling_for(file), None);
             super::infos().lock().unwrap().insert(file.to_string(), state);
         };
         let count = || asked.load(std::sync::atomic::Ordering::SeqCst);

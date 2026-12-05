@@ -1736,9 +1736,10 @@ response that reads the TIFF header, or Last-Modified when there is no strong ET
 it with later range responses.
 If that validator changes or disappears, the read fails. Add the raster's web address again
 with **Add Data**, then run the query again. If it was added through a saved S3 connection,
-browse that same connection and add the object again. Cached headers share one revalidation at most every
-five seconds, so repeated draws do not each make a request. Failed revalidation probes leave the
-cached snapshot available; any data ranges still check their own responses.
+browse that same connection and add the object again. Cached headers share one revalidation at
+most every five seconds, so repeated draws do not each make a request. Ordinary network failures
+during a probe leave the cached snapshot available; a refused login does not. Data ranges still
+check their own responses.
 Decoded tiles belong to the header that read them, so a new header cannot reuse an old version's
 tiles. Last-Modified can detect changes only at the server's timestamp resolution.
 When neither validator is supplied, reading continues without a version consistency check.
