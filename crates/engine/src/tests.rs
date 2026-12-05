@@ -8886,6 +8886,12 @@ fn relief_presets_never_overwrite_what_this_version_passed_over() {
     }
     let e = s.run("raster.saveReliefPreset", &json!({"save": "Fiftieth"})).unwrap_err();
     assert!(e.contains("at most 50"), "49 saved and one passed over: {e}");
+    // A second spelling of a kept preset passed over takes no slot, so it doesn't count.
+    let held = std::mem::replace(&mut s.relief_presets_unread, json!({"P1": {"altitude": 9}}).as_object().cloned().unwrap_or_default());
+    s.run("raster.saveReliefPreset", &json!({"save": "Fiftieth"})).unwrap();
+    assert_eq!(s.relief_presets.len(), 50);
+    s.run("raster.saveReliefPreset", &json!({"remove": "Fiftieth"})).unwrap();
+    s.relief_presets_unread = held;
     s.run("raster.saveReliefPreset", &json!({"save": "p3"})).unwrap();
     // A refused save after a removal in the same call changes neither.
     let before = (s.relief_presets.clone(), s.relief_presets_unread.clone());

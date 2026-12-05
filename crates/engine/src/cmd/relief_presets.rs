@@ -138,9 +138,10 @@ fn foreign_keys(settings: Option<&Value>) -> Vec<String> {
         .collect()
 }
 
-/// The entries passed over that this version could use: past [`MAX_SAVED`], or a second name.
-fn usable_unread(unread: &Map<String, Value>) -> usize {
-    unread.iter().filter(|(name, settings)| usable_saved(name, settings)).count()
+/// The entries passed over that this version could use and a restart would read into a slot: past
+/// [`MAX_SAVED`], not a second spelling of a preset kept (that one never takes a slot of its own).
+fn usable_unread(unread: &Map<String, Value>, kept: &Map<String, Value>) -> usize {
+    unread.iter().filter(|(name, settings)| usable_saved(name, settings) && !kept.keys().any(|k| same(k, name))).count()
 }
 
 /// What the preferences keep of the presets: those passed over as they were, then those saved,
@@ -435,7 +436,7 @@ fn save(s: &mut Session, p: &Value) -> CmdResult {
             }
             // Presets passed over at the limit count too: the preferences never hold more usable
             // ones than are read back, and none is dropped to make room.
-            None if saved.len() + usable_unread(&unread) >= MAX_SAVED => {
+            None if saved.len() + usable_unread(&unread, &saved) >= MAX_SAVED => {
                 return Err(format!(
                     "at most {MAX_SAVED} relief presets are saved (with those this version passed over): remove one first"
                 ));
