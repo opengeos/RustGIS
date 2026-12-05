@@ -647,7 +647,8 @@ fn send_to_pane(app: &mut RustGisApp, ctx: &egui::Context) {
     let access = app.assistant.agents_access;
     let Some(pane) = &mut app.assistant.threads.pane else { return };
     let task = pane.input.trim().to_owned();
-    if task.is_empty() || pane.chat.working || pane.starting.is_some() {
+    // A message waits while a model change is unconfirmed, rather than ending the session.
+    if task.is_empty() || pane.chat.working || pane.starting.is_some() || pane.run.as_ref().is_some_and(|run| run.models().1) {
         return;
     }
     if let Some(run) = &pane.run {

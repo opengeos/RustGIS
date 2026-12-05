@@ -444,14 +444,16 @@ impl Session {
                     if self.session_id.as_deref().is_some_and(|sid| msg.pointer("/params/sessionId").and_then(Value::as_str) == Some(sid)) {
                         // A snapshot lists every option, so one without a model option removes it. One
                         // whose model option RustGIS can't read keeps the known list, as a reply does.
-                        let options = update.get("configOptions").and_then(Value::as_array);
+                        // `category` is optional, so the known option is also recognized by its id.
+                        let known = self.models.as_ref().and_then(|models| models.config_id.clone());
+                        let removed = known.as_deref().is_some_and(|known| {
+                            update.get("configOptions").and_then(Value::as_array).is_some_and(|options| {
+                                !options.iter().any(|o| o["category"] == "model" || o.get("id").and_then(Value::as_str) == Some(known))
+                            })
+                        });
                         match Models::parse(update) {
                             Some(models) => self.models = Some(models),
-                            None if options.is_some_and(|o| !o.iter().any(|o| o["category"] == "model"))
-                                && self.models.as_ref().is_some_and(|models| models.config_id.is_some()) =>
-                            {
-                                self.models = None;
-                            }
+                            None if removed => self.models = None,
                             None => {}
                         }
                     }
@@ -941,6 +943,8 @@ impl Session {
             Phase::Finished => return Vec::new(),
             Phase::Idle => {
                 self.phase = Phase::Finished;
+                // A model change waiting for this process's reply will never get one.
+                self.asked_model = None;
                 return vec![Event::Closed];
             }
             _ => {}
@@ -1153,9 +1157,25 @@ mod mode_tests {
         let models = s.models().unwrap();
         assert_eq!((models.current.as_str(), models.choices.len()), ("a", 2));
 
+        // The model option without its optional category is still the same option.
+        s.line(&update(json!([{"type":"select","id":"agent-model","currentValue":"a","options":[]}])));
+        assert_eq!(s.models().unwrap().current, "a");
+
         // A snapshot without a model option means the agent no longer offers one.
         s.line(&update(json!([])));
         assert!(s.models().is_none());
+    }
+
+    #[test]
+    fn an_exit_ends_a_pending_model_change() {
+        let (mut s, _) = Session::new_for("Agent", "First", "/w", vec![], false, Conversation::Direct);
+        s.line(r#"{"id":0,"result":{"protocolVersion":1}}"#);
+        s.line(r#"{"id":1,"result":{"sessionId":"s","models":{"currentModelId":"a","availableModels":[{"modelId":"a","name":"A"},{"modelId":"b","name":"B"}]}}}"#);
+        assert!(s.idle(), "an agent without modes refuses the first prompt and waits");
+        s.set_model("b").unwrap();
+        assert!(s.changing_model());
+        assert_eq!(s.exited(true, ""), [Event::Closed]);
+        assert!(!s.changing_model());
     }
 
     #[test]
