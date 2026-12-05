@@ -155,7 +155,8 @@ pub struct HeatMap {
     pub metres: bool,
     /// Each point's weight: a numeric field's name or an expression in the language of
     /// [`rustgis_data::query`]; a point whose weight is no number, or below 0, adds nothing.
-    /// None: 1 for every point.
+    /// None: 1 for every point. An expression is worked out again on every frame, as the heat is,
+    /// for each point within a radius of the view.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub weight: Option<String>,
     /// The density drawn at the ramp's end; None: the densest pixel of the frame.

@@ -141,7 +141,8 @@ impl HeatGrid {
     }
 
     /// Adds the points of the rows `rows` keeps, each by its weight (`weight(row)`; None, no
-    /// number or below 0 adds nothing), to the cell it falls in.
+    /// number or below 0 adds nothing), to the cell it falls in. `weight` is asked only for rows
+    /// with a point on the grid (the view and a radius around it), once each.
     pub fn add(&mut self, ctx: &Ctx, geoms: &[Option<&Geometry>], rows: &[bool], mut weight: impl FnMut(usize) -> Option<f32>) {
         let (step, m) = (self.step, self.reach as f32);
         let (across, down) = (self.cols + 2 * self.reach, self.rows + 2 * self.reach);
@@ -159,13 +160,16 @@ impl HeatGrid {
                 Geometry::MultiPoint(v) => v,
                 _ => continue,
             };
-            let Some(wt) = weight(row).filter(|w| w.is_finite() && *w > 0.0) else { continue };
+            // Worked out only once one of the row's points lands on the grid: an expression weight
+            // runs for the points in and near the view, not the whole layer, on every frame.
+            let mut wt: Option<Option<f32>> = None;
             for &c in pts {
                 let (x, y) = ctx.px(c);
                 let (i, j) = ((x / step + m).round(), (y / step + m).round());
                 if !(i.is_finite() && j.is_finite()) || i < 0.0 || j < 0.0 || i >= across as f32 || j >= down as f32 {
                     continue;
                 }
+                let Some(wt) = *wt.get_or_insert_with(|| weight(row).filter(|w| w.is_finite() && *w > 0.0)) else { break };
                 // Held below infinity, so a sum of huge weights still draws (at the ramp's end).
                 let cell = &mut self.weights[j as usize * across + i as usize];
                 *cell = (*cell + wt).min(f32::MAX);
@@ -970,6 +974,14 @@ mod spool_tests {
         let mut far = HeatGrid::new((200, 200), 10.0).unwrap();
         far.add(&ctx, &[Some(&east(215.0))], &[true], |_| Some(1.0));
         assert_eq!(densest(&far), 0.0, "15 px off, nothing");
+        // The weight is asked only of rows with a point on the grid, once each.
+        let (mut asked, twice) = (Vec::new(), Geometry::MultiPoint(vec![rustgis_geom::Coord::new(0.0, 0.0); 2]));
+        far.add(&ctx, &[Some(&east(215.0)), Some(&twice), Some(&east(5000.0))], &[true, true, true], |row| {
+            asked.push(row);
+            Some(1.0)
+        });
+        assert_eq!(asked, [1]);
+        assert_eq!(densest(&far), 2.0, "both of the row's points");
         // A large radius works on coarser cells, the radius in cells capped.
         let coarse = HeatGrid::new((200, 200), 100.0).unwrap();
         assert_eq!((coarse.step, coarse.radius), (10.0, 10.0));
