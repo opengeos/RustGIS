@@ -374,11 +374,13 @@ These behavioral tests in `crates/assistant/src/relay.rs` check the requirements
 MCP exposes these twelve tools: the eleven shared with the [AI Assistant](user-guide/assistant.md),
 plus `snapshot`. The assistant-only `delegate` and `load_skill` tools are
 not exposed through MCP. Instead, enabled [skills](user-guide/assistant.md#skills) are offered
-as MCP prompts (`prompts/list` and `prompts/get`), and also as resources (`rustgis://skills/<name>`) that a client
-can read for its model, since most clients show prompts only to the user. Every built-in documentation page is also a
+as MCP prompts (`prompts/list` and `prompts/get`). The standalone server also offers these
+skills as resources (`rustgis://skills/<name>`). Every built-in documentation page is a
 resource (`rustgis://docs/cli.md`, `rustgis://docs/user-guide/maps.md`…) that a client can attach
-to a conversation. The server's instructions tell the model to read a command's parameters in `search_commands`
-before its first use, to read an "ignores" notice as a command that already ran without those keys (so it isn't repeated), to give file paths in full, and name the skills. Successful JSON tool results use the default
+to a conversation. The server's instructions tell the model to check parameters in
+`search_commands`, give full file paths and discover enabled skills with `prompts/list`.
+For an “ignores” notice, they tell the model which keys to use next time and to check
+the project state before retrying a failed change. Successful JSON tool results use the default
 [tool-output budget](user-guide/assistant.md#tool-output-limits): an estimated 10,000 tokens
 per result. Read large documentation results in sections or continue with `next_offset`.
 
