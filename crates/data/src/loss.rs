@@ -101,6 +101,12 @@ loss_codes! {
         "A value could not be kept and was read or written as empty (null). Examples are spreadsheet error cells, text in a date or yes/no column, and a result that is not a number.",
         "Correct the value in the source, or, on export, use a destination field that can hold it.",
     ),
+    DroppedCells => (
+        "dropped.cells",
+        Dropped,
+        "Cells of a raster inside the area asked for were left out, because they could not be laid out in one grid with the rest of the area. An area across the antimeridian on a grid that does not go round the globe is one example.",
+        "Where the notice says a box on each side reaches them, ask for one area on each side of the antimeridian; else read the whole raster."
+    ),
     DroppedCalculationResult => (
         "dropped.calculation-result",
         Dropped,
@@ -185,6 +191,18 @@ loss_codes! {
         "A curves file held more curves than the composite, red, green and blue that a raster layer's tone curve has, and those that change tones were not read: a CMYK or Lab file's curves past its fourth.",
         "Make the curve in RustGIS, or save it from an RGB image in the image editor, so the file holds the composite, red, green and blue curves.",
     ),
+    DroppedReference => (
+        "dropped.reference",
+        Dropped,
+        "Something that refers to an item that isn't there, such as a layout element or map series tied to a map frame its layout lacks, was left out.",
+        "Correct the file so it holds the item referred to, or add what was left out again.",
+    ),
+    ChangedRepaired => (
+        "changed.repaired",
+        Changed,
+        "A value a file held that RustGIS can't use, such as a size out of range, a repeated id or a reference to something that isn't there, was changed or cleared.",
+        "Check what the notice names, and correct it in the file or set it again.",
+    ),
     ChangedCsvGuard => (
         "changed.csv-guard",
         Changed,
@@ -206,8 +224,8 @@ loss_codes! {
     ChangedCut => (
         "changed.cut",
         Changed,
-        "Text was cut short to fit a format or a limit.",
-        "Shorten the text or name in the source; on export, to what the format holds (254 bytes for a Shapefile; nothing past a NUL character), or write to a format without the limit, such as GeoPackage."
+        "Text, or a list a file gave, was cut short to fit a format or a limit.",
+        "Shorten the text, name or list in the source; on export, to what the format holds (254 bytes for a Shapefile; nothing past a NUL character), or write to a format without the limit, such as GeoPackage."
     ),
     ChangedBody => (
         "changed.body",

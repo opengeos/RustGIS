@@ -68,9 +68,17 @@ Copyright text could not be read or written in a raster's tag, or differs from t
 
 A value could not be kept and was read or written as empty (null). Examples are spreadsheet error cells, text in a date or yes/no column, and a result that is not a number.
 
-**Where you see it:** reading a spreadsheet, Parquet, PostGIS or table-based source; reading DTED or GRIB rasters; Calculate Field.
+**Where you see it:** reading a spreadsheet, Parquet, PostGIS or table-based source; reading DTED or GRIB rasters; Calculate Field; opening a project or importing a layout file whose halos or legend level styles can't be read; opening a project whose geoprocessing environment or measured graticules hold a value that can't be used.
 
 **What to do:** Correct the value in the source, or, on export, use a destination field that can hold it.
+
+### `dropped.cells` { #dropped.cells }
+
+Cells of a raster inside the area asked for were left out, because they could not be laid out in one grid with the rest of the area. An area across the antimeridian on a grid that does not go round the globe is one example.
+
+**Where you see it:** adding the rows of a box of a GRIB record (`layer.addUrl` with `"bytes"` and `"bbox"`).
+
+**What to do:** Where the notice says a box on each side reaches them, ask for one area on each side of the antimeridian; else read the whole raster.
 
 ### `dropped.calculation-result` { #dropped.calculation-result }
 
@@ -148,7 +156,7 @@ A picture's EXIF held a GPS position that was not used: the picture was read as 
 
 RustGIS included only part of the data because it is past a size limit.
 
-**Where you see it:** reading point-cloud (LAS and LAZ), DXF, GML, KML or photo data, a raster with a very long list of class names, or sharing a web map, web layer viewer, web scene or locator.
+**Where you see it:** reading point-cloud (LAS and LAZ), DXF, GML, KML or photo data, a raster with a very long list of class names, or sharing a web map, web layer viewer, web scene or locator; opening a project with more layouts than are held; opening a project or importing a layout file with more layout elements than are held; importing the maps of a project that holds more than are taken.
 
 **What to do:** Use less data at once, such as by filtering or clipping the source first, or keep fewer fields (columns) in it.
 
@@ -186,6 +194,13 @@ A curves file held more curves than the composite, red, green and blue that a ra
 counted.
 
 **What to do:** Make the curve in RustGIS, or save it from an RGB image in the image editor, so the file holds the composite, red, green and blue curves.
+### `dropped.reference` { #dropped.reference }
+
+Something that refers to an item that isn't there, such as a layout element or map series tied to a map frame its layout lacks, was left out.
+
+**Where you see it:** opening a project or importing a layout file.
+
+**What to do:** Correct the file so it holds the item referred to, or add what was left out again.
 
 ## Changed
 
@@ -201,6 +216,14 @@ under a point across, how many lines of its key are cut short, or that its title
 its boxes no room. A box too small for its text isn't a loss: the key under the boxes names it.
 
 **What to do:** Give the chart a larger box, a shorter title, shorter names or fewer bars (a lower "bars" count, with an Other bar). A chart of a bar per feature can leave its values of zero and below out with a definition query; a grouped chart can't, as the query changes each group's sum.
+
+### `changed.repaired` { #changed.repaired }
+
+A value a file held that RustGIS can't use, such as a size out of range, a repeated id or a reference to something that isn't there, was changed or cleared.
+
+**Where you see it:** opening a project or importing a layout file whose elements, page or grid labels had to be changed.
+
+**What to do:** Check what the notice names, and correct it in the file or set it again.
 
 ### `changed.csv-guard` { #changed.csv-guard }
 
@@ -228,11 +251,11 @@ A field name was changed to fit the format it was written to, or prefixed with a
 
 ### `changed.cut` { #changed.cut }
 
-Text was cut short to fit a format or a limit.
+Text, or a list a file gave, was cut short to fit a format or a limit.
 
-**Where you see it:** exporting to Shapefile (254 bytes per value); labels and annotations; reading raster band or class names; Paste Layers and Add Layer File.
+**Where you see it:** exporting to Shapefile (254 bytes per value); labels and annotations; reading raster band or class names; Paste Layers and Add Layer File; opening a project or importing a layout file with texts or lists in a layout past their limits.
 
-**What to do:** Shorten the text or name in the source; on export, to what the format holds (254 bytes for a Shapefile; nothing past a NUL character), or write to a format without the limit, such as GeoPackage.
+**What to do:** Shorten the text, name or list in the source; on export, to what the format holds (254 bytes for a Shapefile; nothing past a NUL character), or write to a format without the limit, such as GeoPackage.
 
 ### `changed.body` { #changed.body }
 
