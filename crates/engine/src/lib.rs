@@ -631,6 +631,9 @@ pub struct Notice {
     /// Describes a committed external write, which restoring a project cannot undo.
     written: bool,
     loss: Option<rustgis_data::loss::LossCode>,
+    /// The Shaded Reliefs whose landing it says (`Session::reliefs_landing` entries): a command
+    /// that withdraws it records them again, to be said at the next look (#3837).
+    reliefs: Vec<(u64, u32)>,
 }
 
 impl Notice {
@@ -987,14 +990,10 @@ pub struct Session {
     /// they land (`cmd::raster::say_landed_reliefs`). Kept when the project is replaced, and while
     /// their map isn't in the project: the new project's maps have other instances, so none is said
     /// for it, and a project given back by a command that failed still says its own, even after a
-    /// look in between (a time export's, #3837): entries that look let go are given back, but for
-    /// those whose notice it kept (one its written file stands by). An entry whose map never comes
-    /// back stays, one `(u64, u32)` each.
+    /// look in between (a time export's, #3837): the entries whose notices it withdraws come back
+    /// with them (`Notice::reliefs`). An entry whose map never comes back stays, one
+    /// `(u64, u32)` each.
     pub(crate) reliefs_landing: std::collections::HashSet<(u64, u32)>,
-    /// The [`Self::reliefs_landing`] entries said during the command running now, with the index
-    /// ([`Self::notices_given`] before it) of the notice that said them, so a command that fails
-    /// gives back only those whose notice it withdraws. Emptied when the outermost command ends.
-    pub(crate) reliefs_said: Vec<(u64, (u64, u32))>,
     /// The datum grids whose download was said ([`Self::want_grids_in_use`]).
     grid_downloads_said: std::collections::HashSet<String>,
     /// [`crate::grids::turns`] when [`Self::grid_downloads_said`] was last cleared.
@@ -1584,7 +1583,6 @@ impl Session {
             unplaced_checked: Default::default(),
             grid_generation: rustgis_data::raster::crs::grid_generation(),
             reliefs_landing: Default::default(),
-            reliefs_said: Vec::new(),
             grid_downloads_said: Default::default(),
             grid_turns: 0,
             grid_news_seen: crate::grids::news_told(),
@@ -2678,9 +2676,6 @@ impl Session {
         let retry_state = (self.plugin_retries.clone(), self.url_waits.clone());
         let file_outputs: Vec<_> = self.file_outputs.iter().map(|file| file.id).collect();
         let said = self.notices_given;
-        // The reliefs waiting to land: those it lets go come back with it, but for those whose
-        // notice it keeps (#3837).
-        let (landing, said_from) = (mutates.then(|| self.reliefs_landing.clone()), self.reliefs_said.len());
         let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(self))).unwrap_or_else(|payload| {
             // A bug in RustGIS: said as one, with a reference to its details in Messages.
             let incident = rustgis_data::incident::caught(payload.as_ref());
@@ -2688,12 +2683,6 @@ impl Session {
         });
         self.shared_steps = outer_steps;
         self.depth = self.depth.saturating_sub(1);
-        // The reliefs said as they landed during it, for its rollback; once the outermost
-        // command ends, no rollback can need them.
-        let reliefs_said = self.reliefs_said.split_off(said_from.min(self.reliefs_said.len()));
-        if self.depth > 0 {
-            self.reliefs_said.extend_from_slice(&reliefs_said);
-        }
         self.restorable = self.restorable.saturating_sub(u32::from(mutates));
         // A command that changed a streamed layer's features or fields (not by reading its
         // source) would lose the change at the next read: undone, with a way to edit it instead.
@@ -2808,9 +2797,6 @@ impl Session {
                 if withdrawn.iter().any(|n| !n.error && !n.written && n.text == BEYOND_PROJECTION) && self.beyond_said == Some(true) {
                     self.beyond_said = Some(false);
                 }
-                let first = self.notices_given - new as u64;
-                let kept_at: std::collections::HashSet<u64> =
-                    withdrawn.iter().zip(first..).filter(|(n, _)| n.error || n.written).map(|(_, at)| at).collect();
                 let (kept, gone): (Vec<Notice>, Vec<Notice>) = withdrawn.into_iter().partition(|n| n.error || n.written);
                 for code in gone.iter().filter_map(Notice::loss) {
                     if let Some(given) = self.losses_given.iter_mut().find(|(c, _)| *c == code) {
@@ -2818,14 +2804,12 @@ impl Session {
                     }
                 }
                 self.notices_given -= (new - kept.len()) as u64;
+                // The reliefs a look during it said as they landed (a time export's, #3837) wait to
+                // land again with the notices it withdraws, to be said at the next look; those a
+                // notice it keeps still says (its file was written) stay said.
+                let stays: std::collections::HashSet<_> = kept.iter().flat_map(|n| n.reliefs.iter().copied()).collect();
+                self.reliefs_landing.extend(gone.iter().flat_map(|n| n.reliefs.iter().copied()).filter(|e| !stays.contains(e)));
                 self.notices.extend(kept);
-                // The reliefs a look during it let go (a time export's, #3837) wait to land again,
-                // to be said at the next look, unless their notice stays (its file was written).
-                if let Some(landing) = landing {
-                    let stays: std::collections::HashSet<(u64, u32)> =
-                        reliefs_said.iter().filter(|(at, _)| kept_at.contains(at)).map(|(_, entry)| *entry).collect();
-                    self.reliefs_landing.extend(landing.into_iter().filter(|e| !stays.contains(e)));
-                }
                 let mut recorded_failure = false;
                 for record in failed_history.into_iter().skip(history_from).filter(|record| {
                     !record.ok && rustgis_analysis::resolve_published(&record.id).is_some_and(|r| cmd::gp::writes_files(r.spec()))
@@ -3966,7 +3950,7 @@ impl Session {
         let error = severity == rustgis_data::diagnostics::Severity::Error;
         if let Some(held) = &mut self.held_notices {
             // Every one: the queue cuts what it keeps when they are relayed, after it has counted them.
-            held.push(Notice { text: text.into_string(), error, localized, severity, written, loss });
+            held.push(Notice { text: text.into_string(), error, localized, severity, written, loss, reliefs: Vec::new() });
             return;
         }
         let record = self.diagnostics.push_redacted(severity, source.unwrap_or("Application"), &text, loss, self.run.clone());
@@ -3975,7 +3959,7 @@ impl Session {
         if error && let Some(incident) = rustgis_data::incident::named(text.as_str()) {
             self.diagnostics.detail(record, Self::redacted(&incident.details()).as_str());
         }
-        self.notices.push(Notice { text: text.into_string(), error, localized, severity, written, loss });
+        self.notices.push(Notice { text: text.into_string(), error, localized, severity, written, loss, reliefs: Vec::new() });
         self.notices_given += 1;
         if let Some(code) = loss {
             match self.losses_given.iter_mut().find(|(c, _)| *c == code) {
@@ -3985,6 +3969,18 @@ impl Session {
         }
         if self.notices.len() > 200 {
             self.notices.remove(0);
+        }
+    }
+
+    /// Says `text` (information) as the notice of the Shaded Reliefs `reliefs` that landed: a
+    /// command that withdraws it records them again (`Notice::reliefs`).
+    pub(crate) fn notify_landed(&mut self, text: notice_text::NoticeText, reliefs: Vec<(u64, u32)>) {
+        let given = self.notices_given;
+        self.notify_text(text, false);
+        if self.notices_given != given
+            && let Some(notice) = self.notices.last_mut()
+        {
+            notice.reliefs = reliefs;
         }
     }
 

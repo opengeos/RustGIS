@@ -1617,10 +1617,17 @@ fn out_of_range_said_of_many(odd: &[(String, NoticeText)]) -> NoticeText {
 /// layer's name and values): one layer's in its own words, as `raster.symbology` says it, several
 /// layers' with how many and the first few with their values.
 fn say_out_of_range(s: &mut Session, odd: &[(String, NoticeText)]) {
+    if let Some(text) = out_of_range_notice(odd) {
+        s.notify_text(text, false);
+    }
+}
+
+/// The notice [`say_out_of_range`] gives, if any.
+fn out_of_range_notice(odd: &[(String, NoticeText)]) -> Option<NoticeText> {
     match odd {
-        [] => {}
-        [(layer, values)] => s.notify_text(out_of_range_said(layer, values.clone()), false),
-        _ => s.notify_text(out_of_range_said_of_many(odd), false),
+        [] => None,
+        [(layer, values)] => Some(out_of_range_said(layer, values.clone())),
+        _ => Some(out_of_range_said_of_many(odd)),
     }
 }
 
@@ -1737,12 +1744,17 @@ pub(crate) fn say_relief_out_of_range(s: &mut Session, range: std::ops::Range<us
 /// recorded, and so does one whose map isn't in the project: a script that replaced the project
 /// and failed gives it back (#3837), and map instances are never reused, so it can't be said of
 /// another project. One whose map is there but which was removed, or whose read failed, is let go.
+/// Each notice carries the reliefs it says (`Notice::reliefs`): a command that fails and withdraws
+/// it records them again, to be said at the next look, and one it keeps (a written export's) keeps
+/// them said.
 /// Looked at as reads land (`Session::notice_landed_rasters`).
 pub(crate) fn say_landed_reliefs(s: &mut Session) {
     if s.reliefs_landing.is_empty() {
         return;
     }
-    let (mut still, mut holes, mut odd, mut said) = (std::collections::HashSet::new(), Vec::new(), Vec::new(), Vec::new());
+    let (mut still, mut holes, mut odd) = (std::collections::HashSet::new(), Vec::new(), Vec::new());
+    // The reliefs each notice says, given back if a command withdraws it (`Notice::reliefs`).
+    let (mut holed, mut odd_ones) = (Vec::new(), Vec::new());
     for (instance, id) in std::mem::take(&mut s.reliefs_landing) {
         let Some(map) = s.project.maps.iter().find(|m| m.instance_id() == instance) else {
             still.insert((instance, id));
@@ -1753,35 +1765,39 @@ pub(crate) fn say_landed_reliefs(s: &mut Session) {
             still.insert((instance, id));
             continue;
         }
-        let (n, values) = (texture_holes(l), relief_outside_land(l));
-        if n > 0 || values.is_some() {
-            said.push((instance, id));
-        }
+        let n = texture_holes(l);
         if n > 0 {
             holes.push((l.name.clone(), n));
+            holed.push((instance, id));
         }
-        if let Some(values) = values {
+        if let Some(values) = relief_outside_land(l) {
             odd.push((l.name.clone(), values));
+            odd_ones.push((instance, id));
         }
     }
     s.reliefs_landing = still;
-    // Said in a command, by the index of its first notice: the command, failing, gives back those
-    // whose notice it withdraws (see `Session::reliefs_said`).
-    if s.depth > 0 && (!holes.is_empty() || !odd.is_empty()) {
-        let at = s.notices_given;
-        s.reliefs_said.extend(said.into_iter().map(|entry| (at, entry)));
+    if let Some(text) = holes_notice(&holes) {
+        s.notify_landed(text, holed);
     }
-    say_holes(s, &holes);
-    say_out_of_range(s, &odd);
+    if let Some(text) = out_of_range_notice(&odd) {
+        s.notify_landed(text, odd_ones);
+    }
 }
 
 /// One notice for the holes of the textures in `holes` (each layer's name and count): one layer's
 /// in its own words, several layers' with how many and the first few with their counts.
 fn say_holes(s: &mut Session, holes: &[(String, usize)]) {
+    if let Some(text) = holes_notice(holes) {
+        s.notify_text(text, false);
+    }
+}
+
+/// The notice [`say_holes`] gives, if any.
+fn holes_notice(holes: &[(String, usize)]) -> Option<NoticeText> {
     match holes {
-        [] => {}
-        [(layer, n)] => s.notify_text(holes_said(layer, *n), false),
-        _ => s.notify_text(holes_said_of_many(holes), false),
+        [] => None,
+        [(layer, n)] => Some(holes_said(layer, *n)),
+        _ => Some(holes_said_of_many(holes)),
     }
 }
 
