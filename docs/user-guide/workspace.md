@@ -436,8 +436,7 @@ function or variable it lacks, or a field the layer hasn't, is noted and left ou
 The project's print layouts come in as [layouts](layouts.md) of the project, each page a layout of
 its own (a second page as `Plan (page 2)`), named as QGIS names them (numbered when the project has
 a layout of that name). Their items are placed where QGIS draws them, from any of QGIS's units, in
-QGIS's drawing order, each turned as QGIS turns it (a map frame doesn't turn): map items as map
-frames showing the map the import makes, at the extent and
+QGIS's drawing order: map items as map frames showing the map the import makes, at the extent and
 turn each shows; labels as text, with their font, size, colour, alignment, margins and turn, and
 `[% … %]` expressions as the tokens that print the same (`@layout_page` as `{page}`, the layout's
 name as written, the project's title as `{map}`, the map's name, or as written on a page without a
@@ -503,11 +502,12 @@ other than upside down (each feature fitted as if upright), clipping to the feat
 following it on a page (kept at their extent) and its page printed on a page without its map (kept
 as written) are noted. One of a layer that isn't the project's or didn't come in as a feature layer,
 that has no features or is read in place, or with no map following it, is left out, noted. Labels'
-and pictures' backgrounds and frames, a map's frame, hidden items and locked ones carry over. What a
-layout can't hold is noted: HTML and other items, SVG pictures, scale bars' subdivisions and other
-styles, groups (their items kept on their own), turned maps (drawn upright), a picture's image turned
-inside its box, stretched or clipped pictures, a polygon's fill, a map's background colour, label styling
-RustGIS's text lacks (underlines, buffers, shadows), blending, and settings set by expressions.
+and pictures' backgrounds and frames, a map's frame, hidden items, locked ones and every turn but a
+map's carry over. What a layout can't hold is noted: HTML and other items, SVG pictures, scale bars'
+subdivisions and other styles, groups (their items kept on their own), turned maps (drawn upright),
+a picture's image turned inside its box, stretched or clipped pictures, a polygon's fill, a map's
+background colour, label styling RustGIS's text lacks (underlines, buffers, shadows), blending, and
+settings set by expressions.
 
 QGIS filter expressions (a layer's filter, label and renderer rules) carry over: those that are
 SQL (fields compared with values, `LIKE`, `IN`, `IS NULL`, joined by `AND`, `OR` and `NOT`) as

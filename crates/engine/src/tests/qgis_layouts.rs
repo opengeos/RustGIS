@@ -398,6 +398,16 @@ fn a_turned_table_widens_from_its_corner() {
     // Its width runs down the page.
     let need = rustgis_map::layout::table_column_mm(*text_size) * 1.001 * fields.len() as f64;
     assert!((e.w - need.min(l.height - 10.0)).abs() < 1e-6, "{} {need} {}", e.w, l.height);
+    // Turned -90, its width runs up the page, and its top left corner is its bounds' bottom left.
+    let tag = turned.split("<LayoutItem ").find(|t| t.contains(r#"itemRotation="90" multiFrame="{bb9486a0"#)).unwrap();
+    let up = tag.replace(r#"itemRotation="90""#, r#"itemRotation="-90""#).replace("140,10,mm", "140,100,mm");
+    let mut s = Session::new(Project::default());
+    s.run("project.importQgis", &json!({"text": turned.replace(tag, &up), "dir": dir})).unwrap();
+    let l = s.project.layouts.iter().find(|l| l.name == "Tables").unwrap();
+    let e = l.elements.iter().find(|e| e.rotation() != 0.0).unwrap();
+    let (bx, by, _, bh) = e.bounds();
+    assert!((bx - 140.0).abs() < 1e-6 && (by + bh - 100.0).abs() < 1e-6, "{bx} {}", by + bh);
+    assert!(need > 100.0 && (e.w - 100.0).abs() < 1e-6, "{} {need}", e.w);
 }
 
 /// A table whose columns are all fields of its layer, as RustGIS reads them, says nothing of its
