@@ -285,6 +285,17 @@ fn a_kept_scale_division_past_its_box_is_said() {
         let notes = answer["notes"].as_array().cloned().unwrap_or_default();
         assert_eq!(said(&notes), past, "{per_segment}, from a copy: {notes:?}");
     }
+    // A copy's layout left out at landing (the project full by then) says nothing of its bars.
+    let mut s = Session::new(Project::default());
+    let read = crate::cmd::reads::read_ahead(&mut s, "project.importQgis", &json!({"text": qgs("1")})).unwrap();
+    let done = read.run(&Control::new()).unwrap();
+    for i in 0..crate::project::MAX_LAYOUTS {
+        s.project.layouts.push(rustgis_map::layout::Layout::new(format!("L{i}"), 210.0, 297.0));
+    }
+    let answer = crate::cmd::reads::read_land(&mut s, done).unwrap();
+    let notes = answer["notes"].as_array().cloned().unwrap_or_default();
+    assert!(!said(&notes), "left out: {notes:?}");
+    assert!(notes.iter().any(|n| n["text"].as_str().is_some_and(|t| t.contains("print layouts past the"))), "{notes:?}");
 }
 
 /// The corpus's legends come in naming the imported map's layers, showing its frame, and the
