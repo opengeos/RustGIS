@@ -376,6 +376,7 @@ impl Guides {
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(remote = "Self")]
 pub struct Layout {
     pub name: String,
     pub width: f64,
@@ -400,6 +401,68 @@ pub struct Layout {
     /// Process-local identity, kept by undo snapshots but never stored in a project.
     #[serde(skip)]
     instance: Instance,
+    /// What the read of this layout left out, until [`Layout::clamp`] takes it.
+    #[serde(skip)]
+    fonts_unread: FontsUnread,
+}
+
+impl Serialize for Layout {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        Layout::serialize(self, serializer)
+    }
+}
+
+impl<'de> Deserialize<'de> for Layout {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        // Zeroed first: a read that failed may have left its count behind.
+        FONTS_UNREAD.set(0);
+        let mut layout = Layout::deserialize(deserializer)?;
+        layout.fonts_unread = FontsUnread(FONTS_UNREAD.take());
+        Ok(layout)
+    }
+}
+
+thread_local! {
+    /// The element font names the layout being read has left unset ([`de_element_font`]). A field's
+    /// reader can't mark the layout it belongs to, and `font_name` stays a plain name.
+    static FONTS_UNREAD: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// An element's `font_name` as a file has it: none when missing or blank, the trimmed name when
+/// [`font_name`](crate::symbology::font_name) keeps it whole, and otherwise (not text, too long,
+/// control characters) none, counted for [`LayoutRepairs::fonts_unread`].
+fn de_element_font<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<String>, D::Error> {
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Font {
+        Name(String),
+        Other(serde::de::IgnoredAny),
+    }
+    let unread = match Option::<Font>::deserialize(d)? {
+        None => return Ok(None),
+        Some(Font::Name(name)) => {
+            let given = name.trim();
+            let kept = crate::symbology::font_name(given);
+            if given.is_empty() || kept.as_deref() == Some(given) {
+                return Ok(kept);
+            }
+            None
+        }
+        Some(Font::Other(_)) => None,
+    };
+    FONTS_UNREAD.set(FONTS_UNREAD.get().saturating_add(1));
+    Ok(unread)
+}
+
+/// How many element font names a read left unset. Not part of the layout's value, as
+/// [`Instance`] isn't: the layout read is the one without them.
+#[derive(Clone, Copy, Debug, Default)]
+struct FontsUnread(usize);
+
+impl PartialEq for FontsUnread {
+    fn eq(&self, _: &Self) -> bool {
+        true
+    }
 }
 
 /// Identifies a live layout, whatever its name or place among the project's layouts (#2802). Not
@@ -455,6 +518,7 @@ impl Layout {
             paper: None,
             next_id: 1,
             instance: Instance::default(),
+            fonts_unread: FontsUnread::default(),
         }
     }
 
@@ -952,6 +1016,7 @@ impl Layout {
             styles_unread,
             halos_unread,
             turns_dropped,
+            fonts_unread: std::mem::take(&mut self.fonts_unread.0),
         }
     }
 }
@@ -984,6 +1049,8 @@ pub struct LayoutRepairs {
     /// Map frames whose grid had MGRS labels on a graticule or over a system other than a WGS 84
     /// UTM zone, turned off.
     pub mgrs_off: usize,
+    /// Elements whose font name couldn't be kept as the file had it, left without one.
+    pub fonts_unread: usize,
 }
 
 impl LayoutRepairs {

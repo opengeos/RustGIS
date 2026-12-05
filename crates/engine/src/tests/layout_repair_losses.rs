@@ -288,3 +288,97 @@ fn the_count_of_layouts_past_the_ones_named_is_translatable() {
     let said = notice.translated(|key, args| format!("<{key}>{}", args.iter().map(|(_, v)| *v).collect::<String>())).unwrap();
     assert!(said.contains("<{names} and {n} more>"), "{said}");
 }
+
+/// The kinds of element that take a font name; the map template holds one of each.
+const FONTED: [&str; 4] = ["Text", "NorthArrow", "ScaleBar", "Legend"];
+
+/// `layout` with `name` as the font name of one element of each of `kinds`.
+fn fonted(mut layout: Value, kinds: &[&str], name: &Value) -> Value {
+    for kind in kinds {
+        element_of(&mut layout, kind)["kind"][*kind]["font_name"] = name.clone();
+    }
+    layout
+}
+
+/// The font name each fonted element of the layout last imported into `s` was read with.
+fn font_names(s: &Session) -> Vec<Option<&str>> {
+    let layout = s.project.layouts.last().unwrap();
+    layout
+        .elements
+        .iter()
+        .filter_map(|e| match &e.kind {
+            ElementKind::Text { font_name, .. }
+            | ElementKind::NorthArrow { font_name, .. }
+            | ElementKind::ScaleBar { font_name, .. }
+            | ElementKind::Legend { font_name, .. } => Some(font_name.as_deref()),
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn a_font_name_that_is_not_text_is_a_dropped_value() {
+    for damaged in [json!(5), json!([1]), json!({})] {
+        let (mut s, layout) = with_layout();
+        let layout = fonted(layout, &FONTED, &damaged);
+        let said = said_by_every_read(layout.clone());
+        assert_eq!(codes(&said), ["dropped.value"], "{damaged}: {said:?}");
+        assert!(said[0].1.contains("4 layout element(s) with a font name") && said[0].1.contains("Layout"), "{said:?}");
+        imported(&mut s, &layout);
+        assert!(font_names(&s).iter().all(Option::is_none), "{damaged}");
+    }
+}
+
+#[test]
+fn a_missing_or_blank_font_name_says_nothing() {
+    let (_, sound) = with_layout();
+    assert_eq!(said_by_every_read(sound.clone()), []);
+    for blank in [Value::Null, json!(""), json!("  ")] {
+        let (mut s, _) = with_layout();
+        let layout = fonted(sound.clone(), &FONTED, &blank);
+        assert_eq!(said_by_every_read(layout.clone()), [], "{blank}");
+        imported(&mut s, &layout);
+        assert!(font_names(&s).iter().all(Option::is_none), "{blank}");
+    }
+}
+
+#[test]
+fn a_font_name_is_kept_trimmed_without_a_word() {
+    for (given, kept) in [(" Arial ".to_string(), "Arial".to_string()), ("é".repeat(128), "é".repeat(128))] {
+        let (mut s, layout) = with_layout();
+        let layout = fonted(layout, &["Legend"], &json!(given));
+        assert_eq!(said_by_every_read(layout.clone()), [], "{given}");
+        imported(&mut s, &layout);
+        assert!(font_names(&s).contains(&Some(kept.as_str())), "{:?}", font_names(&s));
+    }
+}
+
+#[test]
+fn a_font_name_too_long_or_with_control_characters_is_a_dropped_value() {
+    for damaged in ["n".repeat(129), "Ar\u{1}ial".to_string()] {
+        let (mut s, layout) = with_layout();
+        let layout = fonted(layout, &["Legend"], &json!(damaged));
+        let said = said_by_every_read(layout.clone());
+        assert_eq!(codes(&said), ["dropped.value"], "{said:?}");
+        assert!(said[0].1.contains("1 layout element(s) with a font name"), "{said:?}");
+        imported(&mut s, &layout);
+        assert!(font_names(&s).iter().all(Option::is_none), "{:?}", font_names(&s));
+    }
+}
+
+#[test]
+fn a_project_saved_after_a_damaged_font_name_opens_without_a_word() {
+    let (mut s, layout) = with_layout();
+    imported(&mut s, &fonted(layout, &FONTED, &json!(5)));
+    let saved = serde_json::to_string(&s.project).unwrap();
+    assert_eq!(losses(&Session::new(Project::from_json(&saved).unwrap()).notices), []);
+}
+
+#[test]
+fn a_read_that_fails_leaves_no_font_name_counted_for_the_next() {
+    let (mut s, sound) = with_layout();
+    let mut broken = fonted(sound.clone(), &["Text"], &json!(5));
+    element_of(&mut broken, "Legend")["w"] = json!("wide");
+    assert!(s.run("layout.import", &json!({"text": broken.to_string()})).is_err());
+    assert_eq!(imported(&mut s, &sound), []);
+}
