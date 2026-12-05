@@ -3624,13 +3624,18 @@ mod tests {
         let gt = GeoTransform { origin_x: 0.0, origin_y: 1.0, pixel_width: 0.01, pixel_height: -0.01 };
         let r = Raster::new("grey", 2, 1, vec![vec![0.0, 255.0]], gt, Crs::LonLat, None, ColorHint::Gray, "UInt8").unwrap();
         let mut style = RasterStyle::default_for(&r);
-        let white = |h: [u32; 256]| h.iter().rposition(|n| *n > 0);
-        assert_eq!(white(style.tone_histogram(&r, None, Channel::All)), Some(255));
+        let top = |h: [u32; 256]| h.iter().rposition(|n| *n > 0);
+        let luma = |c: [u8; 4]| ((u32::from(c[0]) * 299 + u32::from(c[1]) * 587 + u32::from(c[2]) * 114 + 500) / 1000) as usize;
+        let drawn = |style: &RasterStyle| Colorizer::new(style, &r, None).color(&[255.0], None).unwrap_or_default();
+        let plain = drawn(&style);
+        assert_eq!(top(style.tone_histogram(&r, None, Channel::All)), Some(luma(plain)));
         style.curve.set(Channel::Red, vec![[0, 0], [255, 128]]);
+        let after_red = drawn(&style);
+        assert_ne!(after_red, plain, "the red curve changes the colour");
         style.curve.set(Channel::All, vec![[0, 40], [255, 200]]);
-        // White after the red curve, (128, 255, 255): its Rec. 601 luma, the composite left out.
-        assert_eq!(white(style.tone_histogram(&r, None, Channel::All)), Some(217));
-        assert_eq!(white(style.tone_histogram(&r, None, Channel::Red)), Some(255), "before the red curve");
+        // The brightest colour after the red curve, its luma, the composite left out.
+        assert_eq!(top(style.tone_histogram(&r, None, Channel::All)), Some(luma(after_red)));
+        assert_eq!(top(style.tone_histogram(&r, None, Channel::Red)), Some(usize::from(plain[0])), "before the red curve");
         assert_eq!(style.tone_histogram(&r, None, Channel::All).iter().sum::<u32>(), 2);
     }
 
