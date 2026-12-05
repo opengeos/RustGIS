@@ -1060,7 +1060,7 @@ impl ElementKind {
     /// Whether this is a frame whose grid's halo isn't [`GRID_HALO`]: an older reader would
     /// draw its usual white border and save it again without.
     pub fn grid_uses_halo(&self) -> bool {
-        matches!(self, ElementKind::MapFrame { grid: Some(g), .. } if g.halo != GRID_HALO)
+        matches!(self, ElementKind::MapFrame { grid: Some(g), .. } if g.has_own_halo())
     }
 
     /// Whether this is a legend with its halo on (#3722): an older reader would draw it

@@ -73,7 +73,8 @@ fn grid_halo() -> TextHalo {
 }
 
 fn is_grid_halo(halo: &TextHalo) -> bool {
-    *halo == GRID_HALO
+    // A damaged one that reads as the usual one is the usual one.
+    TextHalo { damaged: false, ..*halo } == GRID_HALO
 }
 
 fn de_grid_halo<'de, D: serde::Deserializer<'de>>(d: D) -> Result<TextHalo, D::Error> {
@@ -191,6 +192,11 @@ pub(super) fn grid_width() -> f64 {
 }
 
 impl Grid {
+    /// Whether its halo is one of its own rather than [`GRID_HALO`], its labels' usual border.
+    pub fn has_own_halo(&self) -> bool {
+        !is_grid_halo(&self.halo)
+    }
+
     /// A graticule label: `v` degrees of longitude (`lon`) or latitude, on lines `step` apart.
     ///
     /// The Equator and prime meridian are `0°` (neither hemisphere), and so is the antimeridian

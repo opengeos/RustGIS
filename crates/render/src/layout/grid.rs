@@ -198,8 +198,9 @@ pub(super) struct GridPlan {
     label_px: f32,
     vertical: bool,
     labels: Vec<PlannedLabel>,
-    /// The grid's halo behind its labels and square names.
-    halo: TextHalo,
+    /// The grid's own halo behind its labels and square names, colour and width in points
+    /// (`None` draws none); the whole of it `None` for the usual border.
+    own_halo: Option<Option<(Rgba, f64)>>,
 }
 
 /// One edge label kept: its edge, text, centre (pixels) and half its size across and down.
@@ -221,6 +222,13 @@ impl GridPlan {
         boxes.collect()
     }
 
+    /// The area in points the labels kept and their halo cover, for what is drawn under them: their
+    /// [`GridPlan::boxes`], which already hold the usual border, grown by a halo of the grid's own.
+    pub(super) fn covered(&self) -> Vec<[f32; 4]> {
+        let reach = self.own_halo.flatten().map_or(0.0, |(_, width)| text::halo_reach_px(width as f32, self.ppp) / self.ppp);
+        self.boxes().into_iter().map(|(_, [l, t, r, b])| [l - reach, t - reach, r + reach, b + reach]).collect()
+    }
+
     /// Draws the lines, the MGRS square names and the labels on `pm`, in that order.
     pub(super) fn paint(&self, pm: &mut Canvas) {
         if let Some(p) = &self.path {
@@ -229,10 +237,9 @@ impl GridPlan {
         }
         // The usual border is drawn with its letters; a halo of the grid's own goes all round
         // them, every one before any letters, so a wide one covers no neighbour's.
-        let passes = if self.halo == GRID_HALO {
-            vec![LabelPass::Usual]
-        } else {
-            self.halo.drawn(GRID_LABEL_INK).map(|h| LabelPass::Halo(h, self.ppp)).into_iter().chain([LabelPass::Letters]).collect()
+        let passes = match self.own_halo {
+            None => vec![LabelPass::Usual],
+            Some(own) => own.map(|h| LabelPass::Halo(h, self.ppp)).into_iter().chain([LabelPass::Letters]).collect(),
         };
         for pass in passes {
             for (s, x, y) in &self.squares {
@@ -253,7 +260,7 @@ impl GridPlan {
 /// What one pass over a grid's labels and MGRS squares' names draws of each.
 #[derive(Clone, Copy)]
 pub(super) enum LabelPass {
-    /// The letters with their usual white border ([`GRID_HALO`]).
+    /// The letters with their usual white border (the map crate's `GRID_HALO`).
     Usual,
     /// A halo of the grid's own alone: its colour and width in points, at pixels per point.
     Halo((Rgba, f64), f32),
@@ -453,7 +460,7 @@ pub(super) fn plan_grid(size: (f32, f32), map: &Map, view: &View, g: &Grid, comm
         label_px,
         vertical,
         labels: planned,
-        halo: g.halo,
+        own_halo: g.has_own_halo().then(|| g.halo.drawn(GRID_LABEL_INK)),
     })
 }
 

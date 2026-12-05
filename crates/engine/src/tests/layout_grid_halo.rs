@@ -183,3 +183,34 @@ fn a_saved_command_that_gives_a_grid_halo_requires_it() {
         assert_eq!(requires(&saved), required, "{command} {params}");
     }
 }
+
+/// A halo a file gives that can't be read draws as the usual one, so a saved import of it
+/// requires nothing; one only brought into range is a halo of its own.
+#[test]
+fn a_saved_import_of_a_damaged_grid_halo_requires_it_only_when_it_isnt_the_usual_one() {
+    let (s, id) = gridded(json!({"haloColor": "#00ff00"}));
+    let layout = serde_json::to_value(&s.project.layouts[0]).unwrap();
+    let at = s.project.layouts[0].elements.iter().position(|e| u64::from(e.id) == id).unwrap();
+    for (given, required) in
+        [(json!(5), false), (json!({"on": "yes"}), false), (json!({"on": true, "x": 1}), false), (json!({"on": true, "width": 900}), true)]
+    {
+        let mut l = layout.clone();
+        l["elements"][at]["kind"]["MapFrame"]["grid"]["halo"] = given.clone();
+        let mut document = serde_json::to_value(Project::default()).unwrap();
+        let params = json!({"text": l.to_string()});
+        document["tasks"] = json!([{"name": "Task", "steps": [{"title": "Grid", "command": "layout.import", "params": params}]}]);
+        let saved = serde_json::to_value(Project::from_json(&document.to_string()).unwrap()).unwrap();
+        assert_eq!(requires(&saved), required, "{given}");
+    }
+}
+
+/// Side labels run along their edge keep a halo of their own as vectors in SVG.
+#[test]
+fn a_vertical_labels_halo_is_a_vector_in_svg() {
+    let edges = json!(["left", "right"]);
+    let (mut s, id) = gridded(json!({"edges": edges, "labelOrientation": "vertical", "halo": false}));
+    assert!(!stroked(&svg(&mut s), "#ff00ff"));
+    update(&mut s, id, json!({"halo": true, "haloColor": "#ff00ff", "haloWidth": 3})).unwrap();
+    let out = svg(&mut s);
+    assert!(stroked(&out, "#ff00ff") && !out.contains("<image"), "the halo is drawn as strokes, nothing rasterized");
+}

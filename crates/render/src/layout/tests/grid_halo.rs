@@ -129,3 +129,69 @@ fn a_grids_halo_moves_no_label() {
         assert_eq!(drawn(&clear_lines(h)).1, plain);
     }
 }
+
+/// A map label a grid's own halo would paint over is left out, as one under its letters is
+/// (#3359); the usual border reaches no further than it did.
+#[test]
+fn a_map_label_under_a_grids_own_halo_is_left_out() {
+    let (fw, fh, ppp) = (80.0 * PT_PER_MM, 80.0 * PT_PER_MM, 2.0);
+    let map = Map::new("m");
+    let view =
+        View { width: fw, height: fh, pixels_per_point: ppp, camera: frame_camera(&map, Coord::new(0.0, 0.0), 2e8, 0.0, 0.0), sky: false };
+    let finished = |labels: Vec<crate::PlacedLabel>, g: &Grid| {
+        let mut pixmap = Pixmap::new((fw * ppp) as u32, (fh * ppp) as u32).unwrap();
+        pixmap.fill(tiny_skia::Color::WHITE);
+        let img = crate::Rendered {
+            pixmap,
+            labels,
+            unplaced: Vec::new(),
+            attribution: Vec::new(),
+            tiles_pending: false,
+            data_pending: false,
+            tile_errors: Vec::new(),
+            absent: Vec::new(),
+            partial: Vec::new(),
+            pending_in_place: Vec::new(),
+            recorded: None,
+            label_layers: Default::default(),
+        };
+        finish_frame(img, &map, ppp, Some((&map, &view, g, false)), &[], None).0.into_pixmap()
+    };
+    let wide = clear_lines(halo(true, Some(MAGENTA), 10.0));
+    let (_, boxes) = drawn(&wide);
+    let (_, [x0, y0, x1, y1]) = *boxes.iter().find(|(e, _)| *e == Edge::Bottom).unwrap();
+    let mut label = crate::PlacedLabel {
+        text: "i".into(),
+        x: 0.0,
+        y: (y0 + y1) / 2.0,
+        size: 10.0,
+        color: Rgba::rgb(0, 0, 0),
+        halo: None,
+        halo_width: None,
+        bold: false,
+        icon: None,
+        align: 0.0,
+        framed: false,
+        italic: false,
+        spacing: 0.0,
+        font: None,
+        line_align: rustgis_map::layout::TextAlign::Left,
+        angle: None,
+        collide: Default::default(),
+        glyphs: Vec::new(),
+        background: None,
+    };
+    label.collide.text_padding = 0.0;
+    let half = crate::text::label_width(&label) / 2.0;
+    // Past the label's end, and above it: 5 points clear of its box, within 10 points of halo.
+    let beside = crate::PlacedLabel { x: x1 + 5.0 + half, ..label.clone() };
+    let above = crate::PlacedLabel { x: (x0 + x1) / 2.0, y: y0 - 12.0, ..label };
+    for at in [beside, above] {
+        for (g, left_out) in
+            [(wide.clone(), true), (clear_lines(Grid::default().halo), false), (clear_lines(halo(false, None, 10.0)), false)]
+        {
+            let kept = finished(vec![at.clone()], &g).data() != finished(Vec::new(), &g).data();
+            assert_eq!(kept, !left_out, "{:?} at {} {}", g.halo, at.x, at.y);
+        }
+    }
+}
