@@ -382,3 +382,11 @@ fn a_read_that_fails_leaves_no_font_name_counted_for_the_next() {
     assert!(s.run("layout.import", &json!({"text": broken.to_string()})).is_err());
     assert_eq!(imported(&mut s, &sound), []);
 }
+
+#[test]
+fn a_saved_project_with_damaged_font_names_opens_saying_so() {
+    let project = Project::from_json(include_str!("../../../../schema/fixtures/layout_damaged_font.rgis")).unwrap();
+    let said = losses(&Session::new(project).notices);
+    assert_eq!(codes(&said), ["dropped.value"], "{said:?}");
+    assert!(said[0].1.contains("4 layout element(s) with a font name") && said[0].1.contains("\"Fonts\""), "{said:?}");
+}

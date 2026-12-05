@@ -376,6 +376,7 @@ impl Guides {
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+// The derive writes inherent functions, which the impls below wrap to count what a read leaves out.
 #[serde(remote = "Self")]
 pub struct Layout {
     pub name: String,
