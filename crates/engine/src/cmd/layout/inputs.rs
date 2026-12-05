@@ -206,9 +206,11 @@ pub(in crate::cmd::layout) fn publication_inputs(input: &crate::cmd::InputContex
             inputs.file_places = Some(vec![path.into()]);
         }
     }
-    // Another map's inset (#3739) is framed by that map's layers.
-    if let Some(other) =
-        ps(p, "locatorMap").filter(|_| locators.contains(&Locator::Inset)).and_then(|n| super::publication::locator_map_named(s, n))
+    // Another map's inset (#3739) is framed by that map's layers; the active map's are listed above.
+    if let Some(other) = ps(p, "locatorMap")
+        .filter(|_| locators.contains(&Locator::Inset))
+        .and_then(|n| super::publication::locator_map_named(s, n))
+        .filter(|other| other.instance_id() != map.instance_id())
     {
         inputs.maps.push(other.instance_id());
         inputs.layers.extend(other.layers.iter().filter(|l| other.shows(l)).map(|l| (other.instance_id(), l.id)));
