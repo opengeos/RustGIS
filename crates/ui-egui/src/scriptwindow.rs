@@ -75,6 +75,7 @@ pub(crate) fn show(app: &mut RustGisApp, ctx: &egui::Context) {
     } else {
         app.ui.field_menu.forget(viewport());
         app.workflow.script_window.seen = Asked::default();
+        app.workflow.script_window.refocus = false;
         app.ui.open_right(RightPane::Script);
         if let (Some(was), Some(now)) =
             (app.workflow.script_window.tab.take(), app.ui.right_open.iter().position(|p| *p == RightPane::Script))
@@ -224,13 +225,18 @@ pub(crate) fn numbers_width(ui: &Ui, script: &str) -> i8 {
     (digit * digits as f32 + 8.0).min(f32::from(i8::MAX)) as i8
 }
 
-/// Each line of the text, with the top and bottom of its first row, in the galley's own
-/// coordinates: a line that wraps is one, as a run's error names them.
-fn numbered(galley: &egui::Galley) -> Vec<(usize, egui::Rangef)> {
+/// Each line of the text whose first row is in `view`, with that row's top and bottom, both in the
+/// galley's own coordinates: a line that wraps is one, as a run's error names them. The rows past
+/// the view aren't walked.
+fn numbered(galley: &egui::Galley, view: egui::Rangef) -> Vec<(usize, egui::Rangef)> {
     let (mut line, mut first, mut out) = (1, true, Vec::new());
     for row in &galley.rows {
-        if first {
-            out.push((line, row.rect().y_range()));
+        let y = row.rect().y_range();
+        if y.min > view.max {
+            break;
+        }
+        if first && y.max >= view.min {
+            out.push((line, y));
         }
         first = row.ends_with_newline;
         line += usize::from(row.ends_with_newline);
@@ -244,11 +250,9 @@ pub(crate) fn paint_numbers(ui: &Ui, out: &TextEditOutput, room: f32) {
     let font = egui::TextStyle::Monospace.resolve(ui.style());
     let color = ui.visuals().weak_text_color();
     let right = out.response.rect.left() + room - 4.0;
-    for (line, rows) in numbered(&out.galley) {
-        let top = rows.min + origin.y;
-        if ui.clip_rect().y_range().intersects(egui::Rangef::new(top, rows.max + origin.y)) {
-            ui.painter().text(egui::pos2(right, top), egui::Align2::RIGHT_TOP, line, font.clone(), color);
-        }
+    let clip = ui.clip_rect().y_range();
+    for (line, rows) in numbered(&out.galley, egui::Rangef::new(clip.min - origin.y, clip.max - origin.y)) {
+        ui.painter().text(egui::pos2(right, rows.min + origin.y), egui::Align2::RIGHT_TOP, line, font.clone(), color);
     }
 }
 

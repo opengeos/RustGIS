@@ -306,7 +306,7 @@ fn each_line_has_one_number_however_it_wraps() {
         let long = "x".repeat(200);
         for script in ["", "a", &format!("{long}\r\nb\r\n\r\nc"), "a\n"] {
             let galley = ui.fonts_mut(|f| f.layout(script.into(), egui::FontId::monospace(12.0), egui::Color32::BLACK, 100.0));
-            let lines = numbered(&galley);
+            let lines = numbered(&galley, egui::Rangef::EVERYTHING);
             assert!(lines.windows(2).all(|w| w[0].1.max <= w[1].1.min + 0.5), "{lines:?}");
             seen.push(lines.iter().map(|l| l.0).collect::<Vec<_>>());
         }
@@ -547,4 +547,35 @@ fn a_window_that_reports_no_focus_keeps_its_right_click_menu_and_what_is_picked(
     }
     steps(&mut h);
     assert!(shown().iter().any(|t| t == "Select All"), "{:?}", shown());
+}
+
+#[test]
+fn only_the_lines_in_view_are_numbered() {
+    let ctx = egui::Context::default();
+    let mut seen = Vec::new();
+    let mut out = ctx.run_ui(Default::default(), |ui| {
+        let galley = ui.fonts_mut(|f| f.layout("a\n".repeat(100), egui::FontId::monospace(12.0), egui::Color32::BLACK, 500.0));
+        let row = galley.rows.first().map_or(0.0, |r| r.rect().height());
+        seen = numbered(&galley, egui::Rangef::new(row * 10.5, row * 12.5)).iter().map(|l| l.0).collect();
+    });
+    out.textures_delta.clear();
+    assert_eq!(seen, [11, 12, 13]);
+}
+
+#[test]
+fn an_editor_attached_while_waiting_takes_no_keys_when_it_goes_out_again() {
+    let mut h = harness("map.rename {\"name\": \"Ran\"}", true);
+    detach(&mut h);
+    h.state_mut().workflow.script_focus_requested = true;
+    steps(&mut h);
+    h.state_mut().ui.command_search = Some(String::new());
+    steps(&mut h);
+    run(&mut h, "ui.script.window", json!({"detached": false}));
+    h.state_mut().ui.command_search = None;
+    // The pane's box left.
+    h.ctx.memory_mut(|m| m.surrender_focus(egui::Id::unique("script_text")));
+    steps(&mut h);
+    detach(&mut h);
+    press(&mut h, Modifiers::COMMAND, Key::Enter);
+    assert_ne!(h.state().session.map().name, "Ran");
 }
