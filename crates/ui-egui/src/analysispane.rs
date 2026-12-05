@@ -2247,9 +2247,14 @@ pub(crate) fn open_script(app: &mut RustGisApp, ctx: &egui::Context, script: Str
     start_over_in_another_project(app);
     clear_script(app);
     app.workflow.script = script;
-    app.ui.open_right(crate::RightPane::Script);
     app.workflow.script_window.forward = true;
-    ctx.memory_mut(|m| m.request_focus(box_id));
+    if app.workflow.script_window.out {
+        // The box is the other window's, whose own pass gives it the keys.
+        app.workflow.script_focus_requested = true;
+    } else {
+        app.ui.open_right(crate::RightPane::Script);
+        ctx.memory_mut(|m| m.request_focus(box_id));
+    }
 }
 
 /// Load…: a script file read into the Script pane in place of its script ([`open_script`]). In

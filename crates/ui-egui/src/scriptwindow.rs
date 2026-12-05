@@ -23,9 +23,11 @@ pub(crate) struct Detached {
     asked: Option<bool>,
     /// The window is to come forward: the Script was opened while it holds the editor.
     pub(crate) forward: bool,
-    /// The right-click menu of the system window's fields: the main window's closes a menu whose
-    /// field it doesn't draw.
-    menu: crate::fieldmenu::FieldMenu,
+    /// Where the Script's tab was among the right pane's, to put it back there.
+    tab: Option<usize>,
+    /// The box had the keys when the editor began to wait for the main window, which gives them
+    /// back.
+    refocus: bool,
 }
 
 /// `ui.script.window {"detached": …}`; without it, the other of the two.
@@ -65,10 +67,17 @@ pub(crate) fn show(app: &mut RustGisApp, ctx: &egui::Context) {
     let Some(out) = app.workflow.script_window.asked.take() else { return };
     app.workflow.script_window.out = out;
     if out {
-        // The map takes the pane's room.
+        app.workflow.script_window.tab = app.ui.right_open.iter().position(|p| *p == RightPane::Script);
         app.ui.close_right(RightPane::Script);
     } else {
+        app.ui.field_menu.forget(viewport());
         app.ui.open_right(RightPane::Script);
+        if let (Some(was), Some(now)) =
+            (app.workflow.script_window.tab.take(), app.ui.right_open.iter().position(|p| *p == RightPane::Script))
+        {
+            let tab = app.ui.right_open.remove(now);
+            app.ui.right_open.insert(was.min(app.ui.right_open.len()), tab);
+        }
     }
     ctx.request_repaint();
 }
@@ -78,11 +87,12 @@ fn window(app: &mut RustGisApp, ctx: &egui::Context) {
     // A dialog or a question up in the main window: the editor waits for its answer.
     let waits = crate::chrome::behind_a_dialog(app, ctx);
     let forward = app.workflow.script_window.forward || app.workflow.script_focus_requested;
-    // As large as the editor likes, within an app window that holds it (the browser's).
-    let screen = ctx.content_rect();
-    let size = egui::vec2(760.0, 680.0).min(screen.size() - egui::vec2(48.0, 96.0));
+    // As large as the editor likes. A system window is asked for it once: a size that followed
+    // the main window's would resize the script's with it.
+    let size = egui::vec2(760.0, 680.0);
     if ctx.embed_viewports() {
-        inside_the_app(app, ctx, size, forward);
+        // Within the app window that holds it.
+        inside_the_app(app, ctx, size.min(ctx.content_rect().size() - egui::vec2(48.0, 96.0)).max(egui::Vec2::ZERO), forward);
         return;
     }
     let builder = ViewportBuilder::default().with_title(tl!("Script")).with_inner_size(size).with_min_inner_size([360.0, 320.0]);
@@ -93,10 +103,15 @@ fn window(app: &mut RustGisApp, ctx: &egui::Context) {
             app.workflow.script_window.asked = Some(false);
         }
         let asked = asked_of_the_main_window(app);
+        // Disabled, the box drops the keys: they are given back once the main window is answered,
+        // as is a call for them that came meanwhile.
         if waits {
+            let had = ctx.memory(|m| m.has_focus(egui::Id::unique("script_text")));
+            app.workflow.script_window.refocus |= had | std::mem::take(&mut app.workflow.script_focus_requested);
             ctx.input_mut(|i| i.events.retain(|e| !types(e)));
+        } else if std::mem::take(&mut app.workflow.script_window.refocus) {
+            app.workflow.script_focus_requested = true;
         }
-        std::mem::swap(&mut app.ui.field_menu, &mut app.workflow.script_window.menu);
         crate::fieldmenu::play(app, &ctx);
         crate::chrome::window_shortcuts(app, &ctx);
         egui::CentralPanel::default().show(ui, |ui| {
@@ -107,7 +122,6 @@ fn window(app: &mut RustGisApp, ctx: &egui::Context) {
         });
         crate::analysispane::script_details(app, &ctx);
         crate::fieldmenu::show(app, &ctx);
-        std::mem::swap(&mut app.ui.field_menu, &mut app.workflow.script_window.menu);
         if asked_of_the_main_window(app) != asked {
             ctx.send_viewport_cmd_to(ViewportId::ROOT, ViewportCommand::Focus);
         } else if forward {
@@ -141,8 +155,10 @@ fn inside_the_app(app: &mut RustGisApp, ctx: &egui::Context, size: egui::Vec2, f
 }
 
 /// What the main window shows to be answered or used: it comes forward when this changes.
-fn asked_of_the_main_window(app: &RustGisApp) -> (Option<&'static str>, bool, bool, bool) {
-    (app.dialogs.open, app.ui.command_search.is_some(), app.ui.backstage, crate::saveprompt::waiting(app))
+fn asked_of_the_main_window(app: &RustGisApp) -> (Option<&'static str>, [bool; 5]) {
+    let up =
+        [app.ui.command_search.is_some(), app.ui.backstage, crate::saveprompt::waiting(app), app.map.deleting.is_some(), app.mb.asking()];
+    (app.dialogs.open, up)
 }
 
 /// Whether an event types or runs something.

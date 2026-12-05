@@ -31,6 +31,8 @@ type Field = (Id, Option<CCursorRange>);
 /// the field a paste is on its way to, with the clipboard's text when the browser has read it.
 #[derive(Default)]
 pub struct FieldMenu {
+    /// The window the menu's field is in: each window's pass leaves another's menu alone.
+    viewport: egui::ViewportId,
     field: Option<Field>,
     picked: Option<(Field, Edit)>,
     kept: Option<(Id, CCursorRange)>,
@@ -38,11 +40,29 @@ pub struct FieldMenu {
     pasting: Option<(Field, Slot<Result<String, String>>)>,
 }
 
+impl FieldMenu {
+    /// Whether a menu, or what was picked in it, is another window's than `ctx`'s.
+    fn elsewhere(&self, ctx: &Context) -> bool {
+        (self.field.is_some() || self.picked.is_some() || self.pasting.is_some()) && self.viewport != ctx.viewport_id()
+    }
+
+    /// Drops what the menu holds for window `viewport`, which is going away: no pass of it is left
+    /// to close the menu, and the next one gives the fields their focus rule back.
+    pub(crate) fn forget(&mut self, viewport: egui::ViewportId) {
+        if self.viewport == viewport {
+            (self.field, self.picked, self.pasting) = (None, None, None);
+        }
+    }
+}
+
 /// At the start of a frame, before the shortcuts and the fields read the keys: Escape closes an
 /// open menu and is the field's no more (the search box would clear on it); a field pressed with
 /// the right button has its selection noted; the row picked in a field's menu is played to the
 /// field.
 pub fn play(app: &mut RustGisApp, ctx: &Context) {
+    if app.ui.field_menu.elsewhere(ctx) {
+        return;
+    }
     // The clipboard's text the browser read for Paste, pasted into its field; or why not.
     let landed =
         app.ui.field_menu.pasting.as_ref().and_then(|(field, slot)| Some((*field, slot.lock().unwrap_or_else(|e| e.into_inner()).take()?)));
@@ -161,6 +181,14 @@ fn refocus(ctx: &Context, (id, range): Field) {
 /// that one, and one in a popup (a ribbon button's form) has none: egui keeps one popup open, and
 /// the menu would close the form.
 pub fn show(app: &mut RustGisApp, ctx: &Context) {
+    if app.ui.field_menu.elsewhere(ctx) {
+        // A right click here takes the menu over.
+        if !ctx.input(|i| i.pointer.secondary_clicked()) {
+            return;
+        }
+        let other = app.ui.field_menu.viewport;
+        app.ui.field_menu.forget(other);
+    }
     keep_selection(app, ctx);
     let (clicked, touched) = ctx.interaction_snapshot(|s| (s.clicked, s.long_touched));
     let right = clicked.filter(|_| ctx.input(|i| i.pointer.secondary_clicked())).or(touched);
@@ -172,6 +200,7 @@ pub fn show(app: &mut RustGisApp, ctx: &Context) {
         && (ours || !Popup::is_any_open(ctx))
     {
         app.ui.field_menu.field = Some((id, state.cursor.char_range()));
+        app.ui.field_menu.viewport = ctx.viewport_id();
     }
     let Some(field @ (id, range)) = app.ui.field_menu.field else { return };
     let Some(resp) = ctx.read_response(id) else {

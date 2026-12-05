@@ -16,6 +16,7 @@ struct Window {
     close: bool,
     passes: usize,
     texts: Vec<String>,
+    size: Option<egui::Vec2>,
     asked: Vec<(ViewportId, ViewportCommand)>,
 }
 
@@ -35,6 +36,7 @@ fn texts(shape: &egui::Shape, out: &mut Vec<String>) {
 fn system_windows() {
     egui::Context::set_immediate_viewport_renderer(|ctx, mut window| {
         let id = window.ids.this;
+        WINDOW.with_borrow_mut(|w| w.size = window.builder.inner_size);
         let (events, close) = WINDOW.with_borrow_mut(|w| (std::mem::take(&mut w.events), std::mem::take(&mut w.close)));
         let mut input = egui::RawInput {
             viewport_id: id,
@@ -180,13 +182,16 @@ fn opening_the_script_while_detached_says_where_it_is_and_brings_the_window_forw
 #[test]
 fn a_script_opened_from_the_log_goes_to_the_window() {
     let mut h = harness("old", true);
+    h.state_mut().ui.open_right(RightPane::Bookmarks);
     detach(&mut h);
     WINDOW.with_borrow_mut(|w| w.asked.clear());
     let ctx = h.ctx.clone();
-    crate::analysispane::open_script(h.state_mut(), &ctx, "map.zoomOut {}".into());
+    crate::analysispane::open_script(h.state_mut(), &ctx, "map.rename {\"name\": \"Log\"}".into());
     steps(&mut h);
     assert!(asked_focus(viewport()));
-    assert!(shown().iter().any(|t| t == "map.zoomOut {}"));
+    assert_eq!(h.state().ui.right, Some(RightPane::Bookmarks));
+    press(&mut h, Modifiers::COMMAND, Key::Enter);
+    assert_eq!(h.state().session.map().name, "Log");
 }
 
 #[test]
@@ -218,7 +223,6 @@ fn ctrl_enter_runs_in_the_window_unless_the_app_asks_something() {
     press(&mut h, Modifiers::COMMAND, Key::Enter);
     assert_ne!(h.state().session.map().name, "Ran");
     h.state_mut().ui.command_search = None;
-    h.state_mut().workflow.script_focus_requested = true;
     steps(&mut h);
     press(&mut h, Modifiers::COMMAND, Key::Enter);
     assert_eq!(h.state().session.map().name, "Ran");
@@ -262,7 +266,9 @@ fn another_project_leaves_the_window_blank() {
     let mut h = harness("map.zoomIn {}", true);
     detach(&mut h);
     assert!(shown().iter().any(|t| t == "map.zoomIn {}"));
-    run(&mut h, "project.new", Value::Null);
+    let done = h.state_mut().run("project.new", Value::Null);
+    assert!(done.is_ok(), "{done:?}");
+    step(&mut h);
     assert_eq!(h.state().workflow.script, "");
     assert!(!shown().iter().any(|t| t == "map.zoomIn {}"));
 }
@@ -302,4 +308,74 @@ fn each_line_has_one_number_however_it_wraps() {
     out.textures_delta.clear();
     assert_eq!(seen, [vec![1], vec![1], vec![1, 2, 3, 4], vec![1, 2]]);
     assert!(widths[0] > 4 && widths[1] > widths[0] && widths[2] > widths[1], "{widths:?}");
+}
+
+#[test]
+fn attaching_with_the_right_click_menu_open_gives_the_fields_their_focus_rule_back() {
+    let mut h = harness("map.zoomIn {}", true);
+    let before = h.ctx.options(|o| format!("{:?}", o.input_options.surrender_focus_on));
+    detach(&mut h);
+    let at = Pos2::new(300.0, 120.0);
+    let button = |pressed| Event::PointerButton { pos: at, button: PointerButton::Secondary, pressed, modifiers: Modifiers::NONE };
+    for events in [vec![Event::PointerMoved(at)], vec![button(true)], vec![button(false)]] {
+        WINDOW.with_borrow_mut(|w| w.events = events);
+        step(&mut h);
+    }
+    steps(&mut h);
+    assert!(shown().iter().any(|t| t == "Paste"), "{:?}", shown());
+    run(&mut h, "ui.script.window", json!({"detached": false}));
+    assert_eq!(h.ctx.options(|o| format!("{:?}", o.input_options.surrender_focus_on)), before);
+}
+
+#[test]
+fn resizing_the_main_window_leaves_the_scripts_size() {
+    let mut h = harness("", true);
+    detach(&mut h);
+    let size = WINDOW.with_borrow(|w| w.size);
+    h.set_size(egui::vec2(500.0, 400.0));
+    steps(&mut h);
+    assert!(size.is_some());
+    assert_eq!(WINDOW.with_borrow(|w| w.size), size);
+}
+
+#[test]
+fn ctrl_d_typed_in_the_window_leaves_the_layouts_element() {
+    let mut h = harness("", true);
+    run(&mut h, "layout.new", json!({"page": "a4", "template": "map"}));
+    let elements = |h: &Harness<'static, RustGisApp>| h.state().session.project.layouts.first().map(|l| l.elements.len());
+    let first = h.state().session.project.layouts.first().and_then(|l| l.elements.first()).map(|e| e.id);
+    h.state_mut().layout.selected = first;
+    detach(&mut h);
+    h.state_mut().workflow.script_focus_requested = true;
+    steps(&mut h);
+    let before = elements(&h);
+    press(&mut h, Modifiers::COMMAND, Key::D);
+    assert_eq!(elements(&h), before);
+}
+
+#[test]
+fn undo_in_the_window_takes_the_sketchs_last_vertex_first() {
+    let mut h = harness("", true);
+    run(&mut h, "map.rename", json!({"name": "Renamed"}));
+    run(&mut h, "tool.set", json!({"tool": "measure"}));
+    for x in 0..3 {
+        h.state_mut().map.add_sketch_point_for_tests(rustgis_engine::geom::Coord::new(f64::from(x), 0.0));
+    }
+    detach(&mut h);
+    press(&mut h, Modifiers::COMMAND, Key::Z);
+    assert_eq!(h.state().map.sketch_len(), 2);
+    assert_eq!(h.state().session.map().name, "Renamed");
+}
+
+#[test]
+fn attaching_puts_the_script_tab_back_where_it_was() {
+    let mut h = harness("", true);
+    h.state_mut().ui.open_right(RightPane::Bookmarks);
+    h.state_mut().ui.open_right(RightPane::Script);
+    h.state_mut().ui.open_right(RightPane::Directions);
+    let tabs = h.state().ui.right_open.clone();
+    detach(&mut h);
+    run(&mut h, "ui.script.window", json!({"detached": false}));
+    assert_eq!(h.state().ui.right_open, tabs);
+    assert_eq!(h.state().ui.right, Some(RightPane::Script));
 }
