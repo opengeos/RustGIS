@@ -687,6 +687,7 @@ fn with_info_at(url: &str, ceiling: crate::address::Reach, then: Box<dyn FnOnce(
                 }
                 // Delay retirement until the replacement's validator is known. A reach-only
                 // load with the same version keeps rendered entries and pending completions.
+                // Without a validator, existing readers remain unchecked rather than retired.
                 let previous = match i.get(&key) {
                     Some(State::Loading(_, _, previous)) => previous.clone(),
                     _ => None,
@@ -697,7 +698,7 @@ fn with_info_at(url: &str, ceiling: crate::address::Reach, then: Box<dyn FnOnce(
                         info.remote.link_version(same.then_some(previous.remote.as_ref()));
                         if same {
                             info.id = previous.id;
-                        } else {
+                        } else if previous.remote.available() {
                             previous.remote.retire(REMOTE_CHANGED);
                         }
                         !same
