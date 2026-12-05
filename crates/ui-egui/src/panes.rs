@@ -8508,6 +8508,7 @@ fn raster_curve(
             // keeps them, until the channel has a curve, for the next drag to move.
             let neutral_key = egui::Id::unique(("curve_neutral", map_id, l.id, picked));
             let neutral = ui.data(|m| m.get_temp::<Vec<[u8; 2]>>(neutral_key)).filter(|_| style.curve.points(channel).is_empty());
+            let neutral_held = neutral.is_some();
             let shown = neutral.unwrap_or_else(|| style.curve.shown(channel));
             let points = dragging.as_ref().map_or_else(|| shown.clone(), |(_, _, p)| p.clone());
             let painter = ui.painter_at(rect.expand(1.0));
@@ -8649,20 +8650,31 @@ fn raster_curve(
                 run(app, &fewer);
             }
             ui.horizontal_wrapped(|ui| {
+                // Points kept on the straight line are dropped too; the command runs only for a curve
+                // the layer holds, so a channel without one leaves no Undo step.
+                let held = !style.curve.points(channel).is_empty();
                 if ui
-                    .add_enabled(!style.curve.points(channel).is_empty(), egui::Button::new(tl!("Reset")))
+                    .add_enabled(held || neutral_held, egui::Button::new(tl!("Reset")))
                     .on_hover_text(tl!("This channel back to a straight line"))
                     .clicked()
                 {
                     ui.data_mut(|m| m.remove::<Vec<[u8; 2]>>(neutral_key));
-                    let _ = app.run("raster.curve", json!({"layer": l.id, "channel": channel.code(), "reset": true}));
+                    if held {
+                        let _ = app.run("raster.curve", json!({"layer": l.id, "channel": channel.code(), "reset": true}));
+                    }
                 }
+                let neutral_keys: Vec<egui::Id> =
+                    (0..Channel::ALL.len()).map(|i| egui::Id::unique(("curve_neutral", map_id, l.id, i))).collect();
+                let any_neutral = neutral_keys.iter().any(|k| ui.data(|m| m.get_temp::<Vec<[u8; 2]>>(*k)).is_some());
                 if ui
-                    .add_enabled(set, egui::Button::new(tl!("Reset All")))
+                    .add_enabled(set || any_neutral, egui::Button::new(tl!("Reset All")))
                     .on_hover_text(tl!("Every channel back to a straight line"))
                     .clicked()
                 {
-                    let _ = app.run("raster.curve", json!({"layer": l.id, "reset": true}));
+                    ui.data_mut(|m| neutral_keys.iter().for_each(|k| m.remove::<Vec<[u8; 2]>>(*k)));
+                    if set {
+                        let _ = app.run("raster.curve", json!({"layer": l.id, "reset": true}));
+                    }
                 }
                 if ui
                     .button(tl!("Open…"))
