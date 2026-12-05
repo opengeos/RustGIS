@@ -5008,6 +5008,7 @@ fn read_zip_layers_budget(
     let mut shps: Vec<String> = entries.iter().flatten().filter(|(n, _)| ext_of(n) == "shp").map(|(n, _)| n.clone()).collect();
     shps.sort();
     let shp_stems: std::collections::BTreeSet<_> = shps.iter().map(|n| stem(n)).collect();
+    let mut read_shp_stems = std::collections::BTreeSet::new();
     let take = |entries: &mut Vec<Option<(String, Vec<u8>)>>, base: &str, ext: &str| -> Option<(String, Vec<u8>)> {
         entries.iter_mut().find(|e| e.as_ref().is_some_and(|(n, _)| ext_of(n) == ext && stem(n) == base))?.take()
     };
@@ -5047,6 +5048,7 @@ fn read_zip_layers_budget(
             Ok((mut dataset, mut report)) => {
                 report.messages.extend(advisory.prefixed(&name));
                 dataset.source = Some(format!("{file_name}/{n}"));
+                read_shp_stems.insert(base);
                 out.push(LayerRead { dataset, report, styles: Vec::new() });
             }
             Err(DataError::Cancelled) => return Err(DataError::Cancelled),
@@ -5081,8 +5083,11 @@ fn read_zip_layers_budget(
     for entry in &mut entries {
         let Some((name, _)) = entry.as_ref() else { continue };
         let ext = ext_of(name);
-        if SHAPEFILE_SIDECARS.contains(&ext.as_str()) && (ext != "prj" || crs.is_none()) && shp_stems.contains(&stem(name)) {
+        if SHAPEFILE_SIDECARS.contains(&ext.as_str()) && (ext != "prj" || crs.is_none()) && read_shp_stems.contains(&stem(name)) {
             extra_companions.push(format!("{name} (an extra .{ext} sidecar of a Shapefile)"));
+            *entry = None;
+        } else if ext == "dbf" && shp_stems.contains(&stem(name)) {
+            skipped.push(format!("{name} (an extra .dbf sidecar of a Shapefile)"));
             *entry = None;
         }
     }
