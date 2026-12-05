@@ -37,7 +37,7 @@ pub struct ViewFailed {
 /// Draws `layout`'s current page at `dpi` without waiting for tiles
 /// ([`rustgis_render::layout::render_preview`]), and works out what to say of it. With `pictures`,
 /// the pictures it draws as a grey box too, which can decode them.
-pub fn draw_view_page(layout: &Layout, maps: &mut [Map], dpi: f64, info: &PageInfo, pictures: bool) -> Result<ViewPage, Box<ViewFailed>> {
+pub fn draw_view_page(layout: &Layout, maps: &mut [Map], dpi: f64, info: &PageInfo, pictures: bool) -> Result<ViewPage, ViewFailed> {
     let (drawn, shadows) = rustgis_render::shadows_said(|| rustgis_render::layout::render_preview(layout, maps, dpi, info));
     // After drawing, which reads what a text's figures count in layers read in place.
     let text_losses = rustgis_render::layout::text_losses(layout, maps, dpi, info);
@@ -45,7 +45,7 @@ pub fn draw_view_page(layout: &Layout, maps: &mut [Map], dpi: f64, info: &PageIn
     let text_note = rustgis_render::layout::clipped_text_notice(layout, &clipped);
     let (pixmap, pending) = match drawn {
         Ok(drawn) => drawn,
-        Err(error) => return Err(Box::new(ViewFailed { error, text_losses, text_note })),
+        Err(error) => return Err(ViewFailed { error, text_losses, text_note }),
     };
     let gaps = rustgis_render::layout::sections_not_drawn(layout, maps);
     let section_note = rustgis_render::layout::sections_notice(&gaps.into_iter().map(|g| (g, 1)).collect(), 1);

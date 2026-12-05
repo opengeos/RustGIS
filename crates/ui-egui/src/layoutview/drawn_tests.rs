@@ -76,7 +76,8 @@ fn a_page_that_cannot_be_drawn_says_so_once_and_keeps_the_picture_before() {
     assert_eq!(super::tests::busy_marks(&h), 0, "a page that failed isn't still loading");
     h.run_steps(30);
     let delay = h.output().viewport_output[&egui::ViewportId::ROOT].repaint_delay;
-    // Nothing may wake the interface when something lands: it looks again by itself.
+    // The page waits on a timer: nothing else may wake the interface when something lands, and
+    // without one a failed page could wait for a repaint that never comes.
     assert!(delay <= std::time::Duration::from_millis(250), "a timer while it waits: {delay:?}");
 
     h.state_mut().layout.redraw();

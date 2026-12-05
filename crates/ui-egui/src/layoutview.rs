@@ -455,7 +455,9 @@ fn page_failed(
     app.layout.key = Some(key);
     let wait = PageWait { landed, frames: true, drawn: None, pause: redraw_pause(cost) };
     if failed.error == rustgis_engine::render::ARCHIVE_CHANGED {
-        // A reload lands nothing the view watches: landings that match none have it drawn again.
+        // A reload may land nothing the view watches. `redraw_due` takes any landings other than
+        // the page's as news, and neither generation in [`landings`], counted up from 0, reaches
+        // `u64::MAX`: so the page is drawn again once its pause is over.
         app.layout.page_wait = Some(PageWait { landed: (u64::MAX, u64::MAX), ..wait });
         return;
     }
@@ -604,7 +606,7 @@ pub fn show(app: &mut RustGisApp, ui: &mut Ui) {
         let started = web_time::Instant::now();
         match rustgis_engine::cmd::layout::draw_view_page(&layout, &mut app.session.project.maps, dpi, &info, pictures) {
             Ok(drawn) => show_page(app, ui.ctx(), li, key, landed, started, drawn),
-            Err(failed) => page_failed(app, ui.ctx(), &layout.name, key, landed, started.elapsed(), *failed),
+            Err(failed) => page_failed(app, ui.ctx(), &layout.name, key, landed, started.elapsed(), failed),
         }
     }
     // A page that failed waits too: nothing else may wake the interface when something lands.
