@@ -1299,6 +1299,11 @@ pub(crate) fn add_named_bytes_read(
 }
 
 fn symbology(s: &mut Session, p: &Value) -> CmdResult {
+    // A light colour is checked whatever the renderer, so one that isn't a colour is refused by
+    // name on any of them, as on a Shaded Relief.
+    for k in ["sunColor", "shadowColor"] {
+        relief_light_color(p, k)?;
+    }
     let done = symbology_applied(s, p)?;
     say_unused_light_colours(s, p);
     Ok(done)
