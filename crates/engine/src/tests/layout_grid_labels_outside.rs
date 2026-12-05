@@ -35,6 +35,15 @@ fn svg(s: &mut Session) -> String {
     rustgis_render::svg::layout_svg(&s.project.layouts[0], &mut s.project.maps, 72.0, &Default::default()).unwrap().0
 }
 
+/// Removes the directory when dropped, a failing test's too.
+struct Removed(std::path::PathBuf);
+
+impl Drop for Removed {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
 fn refused(s: &mut Session, command: &str, params: Value, said: &str) {
     let before = serde_json::to_value(&s.project).unwrap();
     let undo = s.undo_label();
@@ -131,6 +140,7 @@ fn labels_that_leave_the_page_are_said_by_an_export() {
     let (mut s, id) = gridded(json!({"labelPosition": "outside"}));
     let dir = std::env::temp_dir().join(format!("rustgis-3847-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
+    let _removed = Removed(dir.clone());
     // What an export says of grid labels, per format.
     let said = |s: &mut Session, ext: &str| {
         let mark = s.notice_mark();
@@ -149,7 +159,6 @@ fn labels_that_leave_the_page_are_said_by_an_export() {
         assert!(found[0].0.contains("2 map frame(s)"), "{ext}: {found:?}");
         assert_eq!(found[0].1, Some(rustgis_data::loss::LossCode::DroppedOffPage), "{ext}");
     }
-    std::fs::remove_dir_all(&dir).unwrap();
 }
 
 #[test]

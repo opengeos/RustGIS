@@ -405,11 +405,11 @@ Layouts open as tabs next to the maps; while one is open, its groups lead the Pu
   so a profile on a labelled side may need a wider gap; an export says when labels run off the
   page, and a publication keeps them inside), and their **Label size** (`"labelSize"`, 4 to 100
   points, 8 by default; their room from the frame's edge and a measured grid's MGRS square names
-  follow in proportion,
-  labels that would then touch, or that reach further in than the frame is across, are left out,
-  and `null` gives the default back). A map label that would fall under a grid label, or under a
-  halo of the grid's own round it, is left out too, except text graphics and a label whose icon
-  needs its text (section names aren't covered, nor MGRS square names with their usual border).
+  follow in proportion, labels that would then touch, or that reach further in than the frame is
+  across, are left out, and `null` gives the default back). A map label that would fall under a
+  grid label, or under a halo of the grid's own round it, is left out too, except text graphics and
+  a label whose icon needs its text (section names aren't covered, nor MGRS square names with their
+  usual border).
   From a command:
   `layout.addElement={"kind":"grid","step":0.5,"style":"ticks","format":"dms","edges":["top","bottom","left","right"],"labelOrientation":"vertical"}`
   (given again, it changes only the options it names), or `layout.update` with
