@@ -463,7 +463,9 @@ pub(in crate::cmd::layout) fn add_element(s: &mut Session, p: &Value) -> CmdResu
         return Err(ONLY_SECTION.into());
     }
     // "unitLabel": null too, as layout.update refuses it, since it means something on a scale bar.
-    if kind != "scaleBar" && (gives_scale_bar_details(p) || p.get("unitLabel").is_some()) {
+    // A grid's "labelPosition" is its own (#3847): inside or outside its frame.
+    let grids_own = |k: &str| kind == "grid" && k == "labelPosition";
+    if kind != "scaleBar" && (SCALE_BAR_KEYS.iter().any(|k| *k != "fit" && !grids_own(k) && gives(p, k)) || p.get("unitLabel").is_some()) {
         return Err(ONLY_SCALE_BAR_DETAILS.into());
     }
     if kind == "northArrow" && gives(p, "color") {
@@ -1195,6 +1197,7 @@ pub(in crate::cmd::layout) const GRID_OPTION_KEYS: &[&str] = &[
     "hemisphere",
     "edges",
     "labelOrientation",
+    "labelPosition",
     "halo",
     "haloColor",
     "haloWidth",
@@ -1228,6 +1231,7 @@ pub(in crate::cmd::layout) const ADD_GRID_KEYS: &[&str] = &[
     "hemisphere",
     "edges",
     "labelOrientation",
+    "labelPosition",
     "off",
     "halo",
     "haloColor",
@@ -1976,7 +1980,7 @@ mod tests {
         assert_eq!(
             ignores(&s, mark),
             [
-                "layout.update grid ignores 'stpe' (it reads type, crs, step, short, mgrs, color, width, labels, labelSize, style, tickLength, format, hemisphere, edges, labelOrientation, halo, haloColor, haloWidth)"
+                "layout.update grid ignores 'stpe' (it reads type, crs, step, short, mgrs, color, width, labels, labelSize, style, tickLength, format, hemisphere, edges, labelOrientation, labelPosition, halo, haloColor, haloWidth)"
             ]
         );
 

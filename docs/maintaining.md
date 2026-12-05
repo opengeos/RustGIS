@@ -413,6 +413,12 @@ white border and saving the grid again without. A saved `layout.addElement` for 
 saved `layout.update` or `layout.publication` with a `"grid"` object, require it when they give
 `halo`, `haloColor` or `haloWidth`.
 
+Projects with a map frame whose grid writes its labels outside the frame (`label_position`,
+written only then) require `layout-grid-labels-outside`, so an older reader refuses them instead
+of drawing the labels inside and saving the grid again without. A saved `layout.addElement` for a
+grid, and a saved `layout.update` with a `"grid"` object, require it when they give
+`"labelPosition": "outside"`.
+
 Projects with a layout scale bar whose labels have a font of their own (`font` or `font_name` on a
 scale bar) require `layout-scale-bar-font`, so an older reader refuses them instead of drawing the
 sans-serif and saving the bar again without (#3468). Saved `layout.addElement` commands for a scale

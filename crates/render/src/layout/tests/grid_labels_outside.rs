@@ -1,0 +1,109 @@
+//! A layout grid's labels outside its map frame (#3847).
+
+use super::*;
+use rustgis_map::layout::{Grid, GridEdges, GridKind, LabelPosition};
+
+const ALL: GridEdges = GridEdges { top: true, bottom: true, left: true, right: true };
+
+/// Labels outside every edge, with clear lines so only text is drawn.
+fn outside() -> Grid {
+    Grid { step: 10.0, color: Rgba::new(0, 0, 0, 0), edges: ALL, label_position: LabelPosition::Outside, ..Grid::default() }
+}
+
+/// A 100 × 100 mm page with a borderless 50 mm frame in its middle drawing `g`.
+fn page(g: Grid, shape: FrameShape) -> (Layout, Vec<Map>) {
+    page_at(g, shape, Coord::new(0.0, 0.0), 1e8)
+}
+
+fn page_at(g: Grid, shape: FrameShape, center: Coord, scale: f64) -> (Layout, Vec<Map>) {
+    let mut l = Layout::new("L", 100.0, 100.0);
+    let kind = serde_json::json!({"MapFrame": {"map": "m", "center": center, "scale": scale, "border_color": [255, 255, 255, 255], "border_width": 0}});
+    let mut kind: ElementKind = serde_json::from_value(kind).unwrap();
+    if let ElementKind::MapFrame { shape: s, grid, .. } = &mut kind {
+        (*s, *grid) = (shape, Some(g));
+    }
+    l.add("Frame", (25.0, 25.0, 50.0, 50.0), kind);
+    (l, vec![Map::new("m")])
+}
+
+/// 254 dpi: ten pixels a millimetre.
+fn png((l, mut maps): (Layout, Vec<Map>)) -> Pixmap {
+    render(&l, &mut maps, 254.0, &PageInfo::default()).unwrap()
+}
+
+/// The dark pixels of `pm`, those inside the frame's box or those off it.
+fn ink(pm: &Pixmap, inside: bool) -> Vec<(u32, u32)> {
+    (0..pm.height())
+        .flat_map(|y| (0..pm.width()).map(move |x| (x, y)))
+        .filter(|&(x, y)| ((250..750).contains(&x) && (250..750).contains(&y)) == inside)
+        .filter(|&(x, y)| rgb(pm, x, y).0 < 90)
+        .collect()
+}
+
+#[test]
+fn labels_outside_are_written_round_the_frame_and_none_inside() {
+    let pm = png(page(outside(), FrameShape::Rectangle));
+    let off = ink(&pm, false);
+    assert!(off.iter().any(|p| p.1 < 250) && off.iter().any(|p| p.1 >= 750), "top and bottom");
+    assert!(off.iter().any(|p| p.0 < 250) && off.iter().any(|p| p.0 >= 750), "left and right");
+    let bare = png(page(Grid { labels: false, ..outside() }, FrameShape::Rectangle));
+    assert!(ink(&bare, false).is_empty());
+    for y in 250..750 {
+        for x in 250..750 {
+            assert_eq!(rgb(&pm, x, y), rgb(&bare, x, y), "({x}, {y}) inside the frame");
+        }
+    }
+}
+
+#[test]
+fn only_the_edges_named_are_labelled_outside() {
+    let left = GridEdges { top: false, bottom: false, left: true, right: false };
+    for label_orientation in [Orientation::Horizontal, Orientation::Vertical] {
+        let off = ink(&png(page(Grid { edges: left, label_orientation, ..outside() }, FrameShape::Rectangle)), false);
+        assert!(!off.is_empty() && off.iter().all(|p| p.0 < 250), "{label_orientation:?}");
+    }
+}
+
+#[test]
+fn labels_outside_keep_off_a_wide_border_at_any_size() {
+    for label_size in [4.0, 8.0, 30.0] {
+        let (mut l, maps) = page(Grid { label_size, step: 30.0, ..outside() }, FrameShape::Rectangle);
+        let ElementKind::MapFrame { border_width, .. } = &mut l.elements[0].kind else { panic!() };
+        *border_width = 10.0;
+        // Half the 10 pt border reaches 17 pixels past the box.
+        let off = ink(&png((l, maps)), false);
+        assert!(!off.is_empty(), "{label_size}");
+        let under: Vec<_> = off.iter().filter(|&&(x, y)| (233..767).contains(&x) && (233..767).contains(&y)).take(8).collect();
+        assert!(under.is_empty(), "{label_size}: {under:?}");
+    }
+}
+
+#[test]
+fn a_shaped_frames_labels_go_round_its_box() {
+    let off = ink(&png(page(outside(), FrameShape::Ellipse)), false);
+    assert!(off.iter().any(|p| p.0 < 250) && off.iter().any(|p| p.1 >= 750));
+}
+
+#[test]
+fn a_region_beside_the_frame_shows_its_labels() {
+    let (l, mut maps) = page(outside(), FrameShape::Rectangle);
+    // 12 mm left of the frame and 10 mm clear of its box.
+    let pm = render_region(&l, &mut maps, 254.0, &PageInfo::default(), [0.0, 25.0, 24.0, 50.0]).unwrap();
+    assert!(pm.pixels().iter().any(|p| p.red() < 90));
+}
+
+#[test]
+fn a_hidden_frame_writes_no_label() {
+    let (mut l, maps) = page(outside(), FrameShape::Rectangle);
+    l.elements[0].visible = false;
+    assert!(ink(&png((l, maps)), false).is_empty());
+}
+
+#[test]
+fn mgrs_square_names_stay_inside_with_the_lines_labels_outside() {
+    let g = Grid { kind: GridKind::Measured, mgrs: true, step: 10_000.0, ..outside() };
+    let at = Coord::new(9.5, 45.4);
+    let pm = png(page_at(g, FrameShape::Rectangle, at, 1e6));
+    assert!(!ink(&pm, true).is_empty(), "square names");
+    assert!(!ink(&pm, false).is_empty(), "line labels");
+}

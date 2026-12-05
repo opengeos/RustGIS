@@ -5,8 +5,8 @@ use crate::RustGisApp;
 use crate::widgets::Dragged;
 use egui::{Ui, vec2};
 use rustgis_engine::map::layout::{
-    CoordFormat, Element, ElementKind, GRID_LABEL_INK, Grid, GridKind, GridStyle, Layout, MAX_FRAME_SCALE, MAX_GRID_WIDTH, MAX_SECTIONS,
-    MAX_TICK_MM, MIN_FRAME_SCALE, Orientation, Section, SectionLine,
+    CoordFormat, Element, ElementKind, GRID_LABEL_INK, Grid, GridKind, GridStyle, LabelPosition, Layout, MAX_FRAME_SCALE, MAX_GRID_WIDTH,
+    MAX_SECTIONS, MAX_TICK_MM, MIN_FRAME_SCALE, Orientation, Section, SectionLine,
 };
 use serde_json::{Value, json};
 
@@ -340,6 +340,16 @@ fn grid_properties(app: &mut RustGisApp, ui: &mut Ui, grid: Option<&Grid>, li: u
             });
             ui.end_row();
         }
+        ui.label(tl!("Labels at"));
+        ui.horizontal(|ui| {
+            let outside = g.label_position == LabelPosition::Outside;
+            for (label, v) in [("Inside", false), ("Outside", true)] {
+                if ui.selectable_label(outside == v, tl!(label)).clicked() && outside != v {
+                    set(app, json!({"labelPosition": if v { "outside" } else { "inside" }}));
+                }
+            }
+        });
+        ui.end_row();
         ui.label(tl!("Side labels"));
         ui.horizontal(|ui| {
             let vertical = g.label_orientation == Orientation::Vertical;

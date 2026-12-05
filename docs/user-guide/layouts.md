@@ -381,7 +381,10 @@ Layouts open as tabs next to the maps; while one is open, its groups lead the Pu
   interval needs) or degrees, minutes and seconds (`112°30′W`), with a hemisphere letter or a
   sign (`-112.5°`), on any of the four edges (longitudes along the top and bottom, latitudes along
   the left and right; the bottom and left to start with), the side labels horizontal or
-  running along the edge, and their **Label size** (`"labelSize"`, 4 to 100 points, 8 by default;
+  running along the edge, written inside the frame over the map or, with **Labels at** set to
+  Outside (`"labelPosition": "outside"`), on the page around it, where map labels and credits no
+  longer keep clear of them (MGRS square names stay inside; the frame doesn't move to make room,
+  an export says when labels run off the page, and a publication keeps them inside), and their **Label size** (`"labelSize"`, 4 to 100 points, 8 by default;
   their room from the frame's edge and a measured grid's MGRS square names follow in proportion,
   labels that would then touch, or that reach further in than the frame is across, are left out,
   and `null` gives the default back). A map label that would fall under a grid label, or under a

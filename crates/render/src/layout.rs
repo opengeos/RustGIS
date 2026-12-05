@@ -171,11 +171,33 @@ pub fn render_region(layout: &Layout, maps: &mut [Map], dpi: f64, info: &PageInf
     let mut part = layout.clone();
     for e in &mut part.elements {
         // With room for its border and grid labels.
-        if matches!(e.kind, ElementKind::MapFrame { .. }) && !read.contains(&e.id) && !meets(e, region, 10.0) {
+        if matches!(e.kind, ElementKind::MapFrame { .. }) && !read.contains(&e.id) && !meets(e, region, frame_reach(e)) {
             e.visible = false;
         }
     }
     render_page(&part, maps, dpi, info, true, Some(region)).map(|(pm, _)| pm)
+}
+
+/// How far past a map frame's box, in millimetres, its border and grid labels may reach.
+fn frame_reach(e: &rustgis_map::layout::Element) -> f64 {
+    match &e.kind {
+        // Outside, as far as a label of 16 characters, longer than any a grid writes (#3847).
+        ElementKind::MapFrame { grid: Some(g), border_width, .. } if g.labels_outside() => {
+            10.0 + (g.label_size * 16.0 + border_width.max(0.0)) / PT_PER_MM
+        }
+        _ => 10.0,
+    }
+}
+
+/// Says that a map frame's grid labels outside it run off the page (#3847).
+fn grid_labels_cut(id: u32, name: &str, layout: &str) {
+    crate::approximations::note(
+        format!("\0grid labels cut {id} {layout}"),
+        format!(
+            "grid labels of the map frame \"{}\" run off the page, so they are cut off; moving the frame in from the page's edge would show them",
+            notice_cut(name)
+        ),
+    );
 }
 
 /// Whether element `e`'s box, as it is turned, grown by `margin` millimetres, meets `region`
@@ -954,6 +976,22 @@ fn draw_page(
                         Transform::identity(),
                         None,
                     );
+                }
+                // Grid labels outside the frame go on the page, past its border (#3847).
+                if let Some((g, comma)) = grid.filter(|(g, _)| g.labels_outside())
+                    && let Some(map) = maps.get(mi)
+                    && let size = ((fw * ppp) as f32, (fh * ppp) as f32)
+                    && let Some(plan) = plan_grid(size, map, &View { pixels_per_point: ppp, ..view }, g, comma)
+                {
+                    let push = if border_color.0[3] > 0 { (border_width.max(0.0) * ppp / 2.0) as f32 } else { 0.0 };
+                    // On the page's pixels, whatever part of it this canvas holds.
+                    let at = (x0 + bounds.x() as f32, y0 + bounds.y() as f32);
+                    let page = ((layout.width * k) as f32, (layout.height * k) as f32);
+                    if plan.outside_reach(at, push).is_some_and(|[l, t, r, b]| l < -0.5 || t < -0.5 || r > page.0 + 0.5 || b > page.1 + 0.5)
+                    {
+                        grid_labels_cut(e.id, &e.name, &layout.name);
+                    }
+                    plan.paint_outside(&mut pm, (x0, y0), push);
                 }
             }
             ElementKind::NorthArrow { frame: f, style, fill, outline, font, font_name, halo } => {
