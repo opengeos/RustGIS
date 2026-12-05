@@ -3,11 +3,12 @@
 //! its labels text, its pictures pictures (read by the engine, from the file each names), its
 //! rectangles and ellipses those shapes, and its lines and polygons straight lines along their
 //! edges. Items are drawn in QGIS's order (its `zValue`), placed where QGIS draws them on their
-//! page in millimetres, each but a map frame turned about its centre as QGIS turns it. Its scale
-//! bars, north arrows, map overviews ([`surround`]) and legends ([`legend`]) show their map's
-//! frame, and a map item's first grid becomes its frame's ([`grid`]) (piece 12b). An attribute
-//! table's first frame becomes a table of its layer ([`table`], piece 12c), and its atlas a map
-//! series of the first map following it on each page ([`atlas`]).
+//! page in millimetres, each but a map frame and a line turned about its centre as QGIS turns it (a
+//! line comes in between its turned ends). Its scale bars, north arrows, map overviews
+//! ([`surround`]) and legends ([`legend`]) show their map's frame, and a map item's first grid
+//! becomes its frame's ([`grid`]) (piece 12b). An attribute table's first frame becomes a table of
+//! its layer ([`table`], piece 12c), and its atlas a map series of the first map following it on
+//! each page ([`atlas`]).
 //!
 //! What a RustGIS layout has no place for is noted, counted over all the layouts: HTML and the
 //! other item kinds, groups, blending, and settings set by expressions. A QGIS 2
