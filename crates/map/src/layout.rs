@@ -239,17 +239,18 @@ impl Element {
     pub fn rotation(&self) -> f64 {
         match self.kind {
             ElementKind::Text { rotation, .. } => rotation,
-            ElementKind::MapFrame { .. } | ElementKind::Line { .. } => 0.0,
+            _ if !self.kind.takes_rotation() => 0.0,
             _ => self.rotation,
         }
     }
 
     /// Turns it to `degrees`, kept where its kind keeps it; a map frame and a line don't turn.
     pub fn set_rotation(&mut self, degrees: f64) {
+        let turns = self.kind.takes_rotation();
         match &mut self.kind {
             ElementKind::Text { rotation: own, .. } => *own = rotation(degrees),
-            ElementKind::MapFrame { .. } | ElementKind::Line { .. } => {}
-            _ => self.rotation = rotation(degrees),
+            _ if turns => self.rotation = rotation(degrees),
+            _ => {}
         }
     }
 

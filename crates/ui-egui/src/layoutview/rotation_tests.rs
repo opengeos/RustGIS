@@ -1,0 +1,143 @@
+//! Tests of the Rotation field in the Format pane, for every element that turns.
+
+use crate::RustGisApp;
+use egui::accesskit::{Action, ActionData, ActionRequest, Role};
+use egui::vec2;
+use egui_kittest::kittest::{NodeT, Queryable};
+use rustgis_engine::map::layout::ElementKind;
+use serde_json::{Value, json};
+
+type Harness = egui_kittest::Harness<'static, RustGisApp>;
+
+/// The Format pane of a new element added with `params` to a new layout: the harness, the
+/// layout's place and the element's id. `after` is set on it first.
+fn pane(params: Value, after: Value) -> (Harness, usize, u32) {
+    let mut app = RustGisApp::with_sample();
+    app.run("layout.new", json!({"name": "Turned"})).unwrap();
+    let li = app.session.active_layout.unwrap();
+    let frame = app.session.project.layouts[li].elements.iter().find(|e| matches!(e.kind, ElementKind::MapFrame { .. })).unwrap().id;
+    let id = if params.is_null() {
+        frame
+    } else {
+        let mut p = params;
+        p["layout"] = json!(li);
+        app.run("layout.addElement", p).unwrap()["element"].as_u64().unwrap() as u32
+    };
+    if !after.is_null() {
+        let mut p = after;
+        p["layout"] = json!(li);
+        p["element"] = json!(id);
+        app.run("layout.update", p).unwrap();
+    }
+    app.layout.selected = Some(id);
+    let mut fonts = false;
+    let mut h = egui_kittest::Harness::builder().with_size(vec2(420.0, 2400.0)).build_ui_state(
+        move |ui, app: &mut RustGisApp| {
+            if !fonts {
+                crate::theme::install_fonts(ui.ctx(), &[], None);
+                fonts = true;
+                return;
+            }
+            let layout = app.session.project.layouts[li].clone();
+            let locked = layout.element(id).unwrap().locked;
+            egui::ScrollArea::vertical().show(ui, |ui| ui.add_enabled_ui(!locked, |ui| super::format::properties(app, ui, &layout, li)));
+        },
+        app,
+    );
+    h.run_steps(3);
+    (h, li, id)
+}
+
+fn turn(h: &Harness, li: usize, id: u32) -> f64 {
+    h.state().session.project.layouts[li].element(id).unwrap().rotation()
+}
+
+fn set(h: &mut Harness, value: f64) {
+    let (node, tree) = h.get_by_role_and_label(Role::SpinButton, "Rotation").accesskit_node().locate();
+    h.event(egui::Event::AccessKitActionRequest(ActionRequest {
+        action: Action::SetValue,
+        target_tree: tree,
+        target_node: node,
+        data: Some(ActionData::NumericValue(value)),
+    }));
+    h.run_steps(3);
+}
+
+/// Every kind that turns, as `layout.addElement` takes it.
+fn turning() -> Vec<Value> {
+    vec![
+        json!({"kind": "text", "text": "A"}),
+        json!({"kind": "northArrow"}),
+        json!({"kind": "scaleBar"}),
+        json!({"kind": "legend"}),
+        json!({"kind": "colorbar"}),
+        json!({"kind": "table", "layer": "Countries"}),
+        json!({"kind": "chart", "layer": "Countries", "field": "pop_est"}),
+        json!({"kind": "rectangle", "x": 10, "y": 10, "w": 30, "h": 20}),
+        json!({"kind": "ellipse", "x": 10, "y": 10, "w": 30, "h": 20}),
+    ]
+}
+
+#[test]
+fn every_element_that_turns_has_a_rotation_field() {
+    for params in turning() {
+        let kind = params["kind"].as_str().unwrap().to_string();
+        let (mut h, li, id) = pane(params, Value::Null);
+        let undo = h.state().session.undo_depth();
+        set(&mut h, 30.0);
+        assert_eq!(turn(&h, li, id), 30.0, "{kind}");
+        assert_eq!(h.state().session.undo_depth(), undo + 1, "{kind}: one step");
+        h.state_mut().run("edit.undo", json!({})).unwrap();
+        assert_eq!(turn(&h, li, id), 0.0, "{kind}: undone");
+    }
+}
+
+#[test]
+fn a_quick_turn_is_one_step_and_the_current_one_is_none() {
+    let (mut h, li, id) = pane(json!({"kind": "legend"}), Value::Null);
+    let undo = h.state().session.undo_depth();
+    h.get_by_label("0°").click();
+    h.run_steps(3);
+    assert_eq!(h.state().session.undo_depth(), undo, "already level");
+    h.get_by_label("90°").click();
+    h.run_steps(3);
+    assert_eq!(turn(&h, li, id), 90.0);
+    assert_eq!(h.state().session.undo_depth(), undo + 1);
+}
+
+#[test]
+fn a_text_keeps_one_rotation_field_in_its_own_kind() {
+    let (mut h, li, id) = pane(json!({"kind": "text", "text": "A"}), Value::Null);
+    assert_eq!(h.query_all_by_role_and_label(Role::SpinButton, "Rotation").count(), 1);
+    h.get_by_label("90°").click();
+    h.run_steps(3);
+    match &h.state().session.project.layouts[li].element(id).unwrap().kind {
+        ElementKind::Text { rotation, .. } => assert_eq!(*rotation, 90.0),
+        other => panic!("{other:?}"),
+    }
+}
+
+#[test]
+fn map_frames_and_lines_have_no_rotation_field() {
+    for (params, own) in [
+        (Value::Null, "Bearing"),
+        (json!({"kind": "line", "x": 10, "y": 10, "w": 30, "h": 20}), "Angle"),
+        (json!({"kind": "arrow", "angle": 0, "length": 40}), "Angle"),
+    ] {
+        let (h, _, _) = pane(params, Value::Null);
+        assert!(h.query_by_role_and_label(Role::SpinButton, "Rotation").is_none(), "{own}");
+        assert!(h.query_by_role_and_label(Role::SpinButton, own).is_some(), "{own}");
+    }
+}
+
+#[test]
+fn a_locked_element_takes_no_turn() {
+    let (h, _, _) = pane(json!({"kind": "legend"}), json!({"locked": true}));
+    assert!(h.get_by_role_and_label(Role::SpinButton, "Rotation").accesskit_node().is_disabled());
+}
+
+#[test]
+fn a_turn_set_past_a_full_circle_shows_within_it() {
+    let (h, _, _) = pane(json!({"kind": "rectangle", "x": 10, "y": 10, "w": 30, "h": 20, "rotation": 450}), Value::Null);
+    assert_eq!(h.get_by_role_and_label(Role::SpinButton, "Rotation").accesskit_node().numeric_value(), Some(90.0));
+}
