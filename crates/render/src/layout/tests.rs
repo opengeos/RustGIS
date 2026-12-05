@@ -921,14 +921,14 @@ fn a_table_of_a_layer_read_in_place_is_counted_as_partial() {
     assert_eq!(table_cut(&layout, held, &maps, 96.0), None);
     assert_eq!(found.first().and_then(|t| t.in_place.as_deref()), Some("Streamed"));
     assert_eq!(
-        table_notices(&found).collect::<Vec<_>>(),
+        table_notices(&found).map(|note| note.text).collect::<Vec<_>>(),
         [format!(
             "Table \"Streamed table\" ({one}): its layer \"Streamed\" is read in place, so it lists only the rows its map frame has read for its view; use Load All Features (layer.loadAll) to list every row"
         )]
     );
     let two = layout.add("Other table", (60.0, 60.0, 50.0, 30.0), table("Other"));
     let found = tables_cut(&layout, &maps, 96.0);
-    let said = table_notices(&found).collect::<Vec<_>>();
+    let said = table_notices(&found).map(|note| note.text).collect::<Vec<_>>();
     assert_eq!(
         said,
         [format!(
@@ -3442,11 +3442,12 @@ fn a_page_says_why_a_frame_drew_no_cast_shadows() {
         terrain_type: 0.0,
         flats: None,
         generalize: 0.0,
+        adapt: 0.0,
     };
     for shadow in [0.0, 1.0] {
         let map = ramp_map(relief(shadow), rustgis_map::raster::Stretch::MinMax);
         let (_, said) = crate::shadows_said(|| colorbar_page(&map, Orientation::Horizontal, false, ""));
-        assert!(said.notices.is_empty() && !said.to_come, "shadow {shadow}: {said:?}");
+        assert!(said.notices.is_empty() && !said.to_come(), "shadow {shadow}: {said:?}");
     }
     // Read in place with only its overview held: no whole grid to trace.
     let mut map = ramp_map(relief(1.0), rustgis_map::raster::Stretch::MinMax);
@@ -3574,6 +3575,7 @@ fn page_settles_with_suns(suns: &[f64]) {
             terrain_type: 0.0,
             flats: None,
             generalize: 0.0,
+            adapt: 0.0,
         };
         let mut m = Map::new(name.clone());
         assert_eq!(m.add_raster("dem", copy), 1);
@@ -3602,7 +3604,7 @@ fn page_settles_with_suns(suns: &[f64]) {
         let (drawn, said) = crate::shadows_said(|| render_pending(&l, &mut maps, 48.0, &PageInfo::default()));
         drawn.unwrap();
         assert!(said.notices.is_empty(), "{said:?}");
-        if !said.to_come {
+        if !said.to_come() {
             break;
         }
         assert!(start.elapsed() < std::time::Duration::from_secs(60), "the page never got its shadows");
@@ -3653,6 +3655,7 @@ fn a_reliefs_shadow_softness_changes_its_page_only_off_the_default() {
             terrain_type: 0.0,
             flats: None,
             generalize: 0.0,
+            adapt: 0.0,
         };
         let mut m = Map::new("m");
         assert_eq!(m.add_raster("dem", rl), 1);
@@ -3676,7 +3679,7 @@ fn a_reliefs_shadow_softness_changes_its_page_only_off_the_default() {
         };
         l.add("m", (5.0, 5.0, 90.0, 90.0), frame);
         let (drawn, said) = crate::shadows_said(|| render(&l, &mut [m], 48.0, &PageInfo::default()));
-        assert!(said.notices.is_empty() && !said.to_come, "{softness:?}: {said:?}");
+        assert!(said.notices.is_empty() && !said.to_come(), "{softness:?}: {said:?}");
         drawn.unwrap().data().to_vec()
     };
     let today = page(None);
@@ -3714,6 +3717,7 @@ fn a_reliefs_aerial_perspective_lightens_its_page() {
             terrain_type: 0.0,
             flats: None,
             generalize: 0.0,
+            adapt: 0.0,
         };
         let map = ramp_map(relief, rustgis_map::raster::Stretch::MinMax);
         colorbar_page(&map, Orientation::Horizontal, false, "").data().iter().map(|c| u64::from(*c)).sum::<u64>()
@@ -3754,6 +3758,7 @@ fn a_reliefs_terrain_type_changes_its_frames_contrast_not_its_colour_bar() {
             terrain_type,
             flats: None,
             generalize: 0.0,
+            adapt: 0.0,
         };
         let mut m = Map::new("m");
         assert_eq!(m.add_raster("dem", rl), 1);
