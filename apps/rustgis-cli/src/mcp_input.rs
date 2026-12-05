@@ -29,7 +29,9 @@ const STALL: Duration = Duration::from_secs(30);
 /// for a client that stops reading are bounded in number and bytes; past either the server waits
 /// for room or a stop, for up to `STALL`. After the save, `finish` lets the writer deliver the
 /// replies still queued, for up to `DRAIN`, unless a shutdown signal came first or comes
-/// meanwhile, and says on stderr how many replies were never delivered. Both threads may still be
+/// meanwhile, and says on stderr how many replies were never delivered. A stop that comes while a
+/// request runs takes effect when it returns (the project isn't saved half changed); its reply is
+/// then refused and counted. Both threads may still be
 /// blocked when the main thread exits, so they are detached.
 #[expect(clippy::type_complexity, reason = "three closures that share one runtime and one set of signal streams")]
 pub(super) fn interruptible_io() -> Result<(impl FnMut() -> Result<Option<String>, Error>, impl FnMut(&str) -> bool, impl FnOnce()), String>
@@ -113,9 +115,10 @@ pub(super) fn interruptible_io() -> Result<(impl FnMut() -> Result<Option<String
         move |cx: &mut Context<'_>| stop_signal(cx) || writer_gone(cx)
     };
     let reply = Rc::new(RefCell::new(Some(reply)));
-    let sent = Rc::new(Cell::new(0_usize));
+    let (sent, refused) = (Rc::new(Cell::new(0_usize)), Rc::new(Cell::new(0_usize)));
     let write = {
-        let (runtime, stopped, reply, sent) = (Rc::clone(&runtime), stopped.clone(), Rc::clone(&reply), Rc::clone(&sent));
+        let (runtime, stopped, reply, sent, refused) =
+            (Rc::clone(&runtime), stopped.clone(), Rc::clone(&reply), Rc::clone(&sent), Rc::clone(&refused));
         move |line: &str| {
             let Some(sender) = reply.borrow().clone() else { return false };
             let size = u32::try_from(line.len()).unwrap_or(u32::MAX).clamp(1, BYTES_HELD);
@@ -136,8 +139,13 @@ pub(super) fn interruptible_io() -> Result<(impl FnMut() -> Result<Option<String
                     sent.set(sent.get() + 1);
                     true
                 }
-                Ok(false) => false,
+                Ok(false) => {
+                    // Refused because of a stop: counted with the replies never delivered.
+                    refused.set(refused.get() + 1);
+                    false
+                }
                 Err(_) => {
+                    refused.set(refused.get() + 1);
                     eprintln!("rustgis-cli: the client hasn't read a reply in {} s; stopping", STALL.as_secs());
                     false
                 }
@@ -165,7 +173,7 @@ pub(super) fn interruptible_io() -> Result<(impl FnMut() -> Result<Option<String
                 let _ = tokio::time::timeout(DRAIN, until_stopped(&stop_signal, ended)).await;
             });
         }
-        let lost = sent.get().saturating_sub(delivered.load(Ordering::Relaxed));
+        let lost = sent.get().saturating_sub(delivered.load(Ordering::Relaxed)) + refused.get();
         if lost > 0 {
             eprintln!("rustgis-cli: {lost} replies were not delivered: the client stopped reading");
         }
