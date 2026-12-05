@@ -194,6 +194,7 @@ A curves file held more curves than the composite, red, green and blue that a ra
 counted.
 
 **What to do:** Make the curve in RustGIS, or save it from an RGB image in the image editor, so the file holds the composite, red, green and blue curves.
+
 ### `dropped.reference` { #dropped.reference }
 
 Something that refers to an item that isn't there, such as a layout element or map series tied to a map frame its layout lacks, was left out.
