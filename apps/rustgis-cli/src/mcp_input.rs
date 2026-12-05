@@ -61,9 +61,10 @@ pub(super) fn interruptible_io() -> Result<(impl FnMut() -> Result<Option<String
         .name("mcp-stdout".into())
         .spawn(move || {
             let _writing = writing;
-            let mut stdout = std::io::stdout().lock();
-            // Each reply's share of the byte budget is given back once it is written.
+            // Each reply's share of the byte budget is given back once it is written. stdout is
+            // locked per reply, so a stray write elsewhere waits a reply, not the writer's life.
             while let Some((reply, _bytes)) = replies.blocking_recv() {
+                let mut stdout = std::io::stdout().lock();
                 if writeln!(stdout, "{reply}").and_then(|()| stdout.flush()).is_err() {
                     break;
                 }
@@ -175,7 +176,7 @@ pub(super) fn interruptible_io() -> Result<(impl FnMut() -> Result<Option<String
         }
         let lost = sent.get().saturating_sub(delivered.load(Ordering::Relaxed)) + refused.get();
         if lost > 0 {
-            eprintln!("rustgis-cli: {lost} replies were not delivered: the client stopped reading");
+            eprintln!("rustgis-cli: {lost} replies were not delivered");
         }
     };
     Ok((read, write, finish))
