@@ -8939,7 +8939,7 @@ fn relief_presets_never_overwrite_what_this_version_passed_over() {
 }
 
 /// A light that isn't a number in a preset is refused by name, not left to the layer's value; a
-/// script run on a copy of the session applies a preset saved here (#3150).
+/// script read ahead applies a preset saved here (#3150).
 #[test]
 fn relief_presets_refuse_lights_that_arent_numbers_and_reach_scripts() {
     use crate::cmd::reads::{read_ahead, read_land};
@@ -8965,7 +8965,10 @@ fn relief_presets_refuse_lights_that_arent_numbers_and_reach_scripts() {
         rustgis_map::RasterRenderer::ShadedRelief { altitude, .. } => altitude,
         _ => 0.0,
     });
-    assert_eq!(altitude, Some(12.0), "the saved preset reached the copy");
+    // raster.reliefPreset isn't run on a copy (it isn't in ON_A_COPY), so the line runs on this
+    // session as the script lands; the copies carry the presets all the same, as they carry the
+    // layout arrangements, so a copy holds the session's preferences.
+    assert_eq!(altitude, Some(12.0), "the saved preset is applied when the script's line runs");
 }
 
 /// Shaded Relief's aerial perspective (#3141) is set, kept when left out, refused by name outside 0
