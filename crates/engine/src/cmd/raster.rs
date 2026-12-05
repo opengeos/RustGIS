@@ -1481,11 +1481,25 @@ fn texture_holes_notice(s: &mut Session, id: u32, r: &Raster) {
     if holes == 0 || stats.count == 0 {
         return;
     }
-    let text = format!(
-        "'{}' has {holes} cell(s) with no value: its texture takes them at the model's mean height, as level ground, so the texture beside them is of that ground, and they get none",
-        l.name
-    );
+    let text = holes_said(&l.name, holes);
     s.notify(text, false);
+}
+
+/// What a texture's holes notice says of `layer`'s `holes` cells with no value.
+fn holes_said(layer: &str, holes: usize) -> String {
+    format!(
+        "'{layer}' has {holes} cell(s) with no value: its texture takes them at the model's mean height, as level ground, so the texture beside them is of that ground, and they get none"
+    )
+}
+
+/// The cells with no value a layer's Shaded Relief texture takes as level ground, from its band's
+/// statistics (`BandStats::no_value`, no pass over the cells): none when it has no texture, its
+/// pixels aren't held, it is read in place, or its band has no values (its texture isn't drawn).
+fn texture_holes(l: &rustgis_map::Layer) -> usize {
+    let Some(rl) = l.raster.as_ref().filter(|rl| !rl.reads_in_place()) else { return 0 };
+    let RasterRenderer::ShadedRelief { band, texture, .. } = rl.style.renderer else { return 0 };
+    let Some(stats) = rl.data.as_ref().and_then(|r| r.bands.get(band)).map(|b| &b.stats) else { return 0 };
+    if texture > 0.0 && stats.count > 0 { stats.no_value } else { 0 }
 }
 
 /// Says when a Shaded Relief is drawn from a band holding values outside
@@ -1563,9 +1577,11 @@ fn relief_aerial(v: Option<f64>) -> Result<f64, String> {
 /// (#3146), in the layers `which` picks of the maps `range` (a file written by hand, #3434 review),
 /// set to the nearest `raster.symbology` takes, as it is drawn: past the most, the most; below 0 or
 /// not a number, none. Said, with the layers, their maps and how many, as a project opens, maps are
-/// imported, layer files are added and an offline area's map opens.
+/// imported, layer files are added and an offline area's map opens. On those routes it also says,
+/// once for each layer, the holes of a texture the layer arrives with (see [`texture_holes`]), as
+/// `raster.symbology` says them when a texture is turned on.
 pub(crate) fn say_relief_out_of_range(s: &mut Session, range: std::ops::Range<usize>, which: impl Fn(&rustgis_map::Layer) -> bool) {
-    let (mut generalized, mut textured) = (Vec::new(), Vec::new());
+    let (mut generalized, mut textured, mut holes) = (Vec::new(), Vec::new(), Vec::new());
     for m in s.project.maps.get_mut(range).unwrap_or_default() {
         let map = m.name.clone();
         for l in m.layers.iter_mut().filter(|l| which(l)) {
@@ -1581,6 +1597,10 @@ pub(crate) fn say_relief_out_of_range(s: &mut Session, range: std::ops::Range<us
                     textured.push(format!("{name} in {map} ({texture}, now {to})"));
                     *texture = to;
                 }
+            }
+            let n = texture_holes(l);
+            if n > 0 {
+                holes.push(holes_said(&name, n));
             }
         }
     }
@@ -1601,6 +1621,9 @@ pub(crate) fn say_relief_out_of_range(s: &mut Session, range: std::ops::Range<us
         "its Shaded Relief's texture was outside 0 to 1, so it is set to the nearest it can be",
         "Shaded Reliefs had a texture outside 0 to 1, so each is set to the nearest it can be",
     );
+    for text in holes {
+        s.notify(text, false);
+    }
 }
 
 /// A Shaded Relief's `"generalize"` (see `raster.symbology`), `v` being the number of metres given,
