@@ -106,7 +106,7 @@ pub(crate) fn preview_waits(kept: &str) -> bool {
 fn busy_mark(ui: &mut Ui, at: Pos2) {
     let rect = Rect::from_center_size(at, vec2(18.0, 18.0));
     let response = ui.allocate_rect(rect, Sense::hover());
-    response.widget_info(|| egui::WidgetInfo::new(egui::accesskit::Role::ProgressIndicator));
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::accesskit::Role::ProgressIndicator, true, tl!("Page still loading")));
     let turn = (ui.input(|i| i.time) / FRAMES_REDRAW_S).floor() as f32 * std::f32::consts::FRAC_PI_4;
     let points = (0..=24).map(|i| at + 7.0 * egui::Vec2::angled(turn + i as f32 * (4.2 / 24.0))).collect();
     ui.painter().add(egui::Shape::line(points, Stroke::new(3.0, ui.visuals().strong_text_color())));

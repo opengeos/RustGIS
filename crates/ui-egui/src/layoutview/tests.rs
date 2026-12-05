@@ -297,10 +297,10 @@ fn answer_until_settled(
     panic!("the page never settled");
 }
 
-/// The busy indicators shown.
-fn spinners(h: &egui_kittest::Harness<'static, RustGisApp>) -> usize {
+/// The busy marks shown, by their role and name.
+fn busy_marks(h: &egui_kittest::Harness<'static, RustGisApp>) -> usize {
     use egui_kittest::kittest::Queryable;
-    h.query_all_by_role(egui::accesskit::Role::ProgressIndicator).count()
+    h.query_all_by_role_and_label(egui::accesskit::Role::ProgressIndicator, "Page still loading").count()
 }
 
 fn a_tile() -> Vec<u8> {
@@ -318,13 +318,13 @@ fn the_desktop_page_is_drawn_before_its_tiles_and_again_as_they_land() {
     let wait = h.state().layout.page_wait.expect("drawn without waiting for the tiles");
     assert!(wait.frames, "a frame was drawn short");
     assert!(h.state().layout.texture.is_some(), "what there is of the page is shown");
-    assert_eq!(spinners(&h), 1, "the page says something is still on its way");
+    assert_eq!(busy_marks(&h), 1, "the page says something is still on its way");
     h.run_steps(3);
     let delay = h.output().viewport_output[&egui::ViewportId::ROOT].repaint_delay;
     assert!(delay >= std::time::Duration::from_millis(200), "the busy mark waits for the page's timer, not each frame: {delay:?}");
     let png = a_tile();
     answer_until_settled(&mut h, &rx, || Ok(png.clone()));
-    assert_eq!(spinners(&h), 0, "a whole page says nothing");
+    assert_eq!(busy_marks(&h), 0, "a whole page says nothing");
 }
 
 /// A page whose tiles fail settles, and says so once however often it was drawn (#3253).
