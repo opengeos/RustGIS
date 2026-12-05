@@ -8839,14 +8839,18 @@ fn a_texture_says_the_cells_it_takes_as_level_ground() {
     assert_eq!(holes, said, "the same three, see-through or not");
 }
 
-/// A project opened with a texture already on says its holes, once for the layer, as turning the
-/// texture on did; one whose model has no holes says nothing.
+/// A project opened with a texture already on says its holes, as turning the texture on did: one
+/// layer's in its own words, several layers' in one notice naming the first five with their counts; a model
+/// without holes says nothing.
 #[test]
 fn a_project_opened_with_a_texture_says_its_holes() {
-    let reopened = |holes: &[usize]| {
+    let reopened = |models: &[&[usize]]| {
         let mut s = Session::new(Project::default());
-        s.run("layer.addDataBytes", &json!({"fileName": "dem.tif", "data": dem_tiff_b64(holes)})).unwrap();
-        s.run("raster.symbology", &json!({"type": "shadedRelief", "texture": 0.6})).unwrap();
+        for (i, holes) in models.iter().enumerate() {
+            let name = format!("dem{}.tif", if i == 0 { String::new() } else { (i + 1).to_string() });
+            s.run("layer.addDataBytes", &json!({"fileName": name, "data": dem_tiff_b64(holes)})).unwrap();
+            s.run("raster.symbology", &json!({"type": "shadedRelief", "texture": 0.6})).unwrap();
+        }
         let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos());
         let dir = std::env::temp_dir().join(format!("rustgis-relief-holes-{}-{nanos}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
@@ -8855,15 +8859,30 @@ fn a_project_opened_with_a_texture_says_its_holes() {
         let mut t = Session::new(Project::default());
         t.run("project.open", &json!({"path": path.display().to_string()})).unwrap();
         let _ = std::fs::remove_dir_all(&dir);
-        t.notices.iter().map(|n| n.text.clone()).filter(|t| t.contains("cell(s) with no value")).collect::<Vec<_>>()
+        t.notices.iter().map(|n| n.text.clone()).filter(|t| t.contains("with no value")).collect::<Vec<_>>()
     };
     assert_eq!(
-        reopened(&[3, 4, 17]),
+        reopened(&[&[3, 4, 17]]),
         [
             "'dem' has 3 cell(s) with no value: its texture takes them at the model's mean height, as level ground, so the texture beside them is of that ground, and they get none"
         ]
     );
-    assert!(reopened(&[]).is_empty(), "no holes, nothing said");
+    assert_eq!(
+        reopened(&[&[3, 4, 17], &[0, 1, 2, 3, 4]]),
+        [
+            "2 Shaded Reliefs' textures take their cells with no value at the model's mean height, as level ground: 'dem2' (5 cells), 'dem' (3 cells)"
+        ],
+        "one notice for both, in the layers' order, top first"
+    );
+    let seven: Vec<Vec<usize>> = (1..=7).map(|n| (0..n).collect()).collect();
+    assert_eq!(
+        reopened(&seven.iter().map(Vec::as_slice).collect::<Vec<_>>()),
+        [
+            "7 Shaded Reliefs' textures take their cells with no value at the model's mean height, as level ground: 'dem7' (7 cells), 'dem6' (6 cells), 'dem5' (5 cells), 'dem4' (4 cells), 'dem3' (3 cells) and 2 more"
+        ],
+        "the first five named, the rest counted"
+    );
+    assert!(reopened(&[&[]]).is_empty(), "no holes, nothing said");
 }
 
 /// A texture outside 0 to 1 in a project file (written by hand) is set to the nearest the command

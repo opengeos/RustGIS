@@ -1492,6 +1492,30 @@ fn holes_said(layer: &str, holes: usize) -> String {
     )
 }
 
+/// The layers to name in a notice of several textures' holes; the rest are counted.
+const HOLES_NAMED: usize = 5;
+
+/// One notice for the holes of several layers' textures (`holes`, each layer's name and count):
+/// how many layers, then the first [`HOLES_NAMED`] with their counts, and how many more. Layer names
+/// stay literal; the phrases translate.
+fn holes_said_of_many(holes: &[(String, usize)]) -> crate::notice_text::NoticeText {
+    use crate::notice_text::NoticeText;
+    let named = NoticeText::list(
+        holes
+            .iter()
+            .take(HOLES_NAMED)
+            .map(|(layer, n)| NoticeText::format("'{layer}' ({n} cells)", [("layer", layer.clone().into()), ("n", n.to_string().into())])),
+    );
+    let named = match holes.len().saturating_sub(HOLES_NAMED) {
+        0 => named,
+        more => NoticeText::format("{names} and {n} more", [("names", named), ("n", more.to_string().into())]),
+    };
+    NoticeText::format(
+        "{count} Shaded Reliefs' textures take their cells with no value at the model's mean height, as level ground: {layers}",
+        [("count", holes.len().to_string().into()), ("layers", named)],
+    )
+}
+
 /// The cells with no value a layer's Shaded Relief texture takes as level ground, from its band's
 /// statistics (`BandStats::no_value`, no pass over the cells): none when it has no texture, its
 /// pixels aren't held, it is read in place, or its band has no values (its texture isn't drawn).
@@ -1577,9 +1601,10 @@ fn relief_aerial(v: Option<f64>) -> Result<f64, String> {
 /// (#3146), in the layers `which` picks of the maps `range` (a file written by hand, #3434 review),
 /// set to the nearest `raster.symbology` takes, as it is drawn: past the most, the most; below 0 or
 /// not a number, none. Said, with the layers, their maps and how many, as a project opens, maps are
-/// imported, layer files are added and an offline area's map opens. On those routes it also says,
-/// once for each layer, the holes of a texture the layer arrives with (see [`texture_holes`]), as
-/// `raster.symbology` says them when a texture is turned on.
+/// imported, layer files are added and an offline area's map opens. On those routes it also says
+/// the holes of the textures the layers arrive with (see [`texture_holes`]), in one notice naming
+/// the layers (the first few, with their counts) and how many, as `raster.symbology` says them when
+/// a texture is turned on.
 pub(crate) fn say_relief_out_of_range(s: &mut Session, range: std::ops::Range<usize>, which: impl Fn(&rustgis_map::Layer) -> bool) {
     let (mut generalized, mut textured, mut holes) = (Vec::new(), Vec::new(), Vec::new());
     for m in s.project.maps.get_mut(range).unwrap_or_default() {
@@ -1600,7 +1625,7 @@ pub(crate) fn say_relief_out_of_range(s: &mut Session, range: std::ops::Range<us
             }
             let n = texture_holes(l);
             if n > 0 {
-                holes.push(holes_said(&name, n));
+                holes.push((name.clone(), n));
             }
         }
     }
@@ -1621,8 +1646,11 @@ pub(crate) fn say_relief_out_of_range(s: &mut Session, range: std::ops::Range<us
         "its Shaded Relief's texture was outside 0 to 1, so it is set to the nearest it can be",
         "Shaded Reliefs had a texture outside 0 to 1, so each is set to the nearest it can be",
     );
-    for text in holes {
-        s.notify(text, false);
+    // One notice for them all: how many, and the first few layers with their counts.
+    match holes.as_slice() {
+        [] => {}
+        [(layer, n)] => s.notify(holes_said(layer, *n), false),
+        _ => s.notify_text(holes_said_of_many(&holes), false),
     }
 }
 
