@@ -59113,6 +59113,116 @@ fn calculate_field_bulk_edit_keeps_validation_archive_and_undo() {
     assert_eq!(values(&s), [V::Int(2), V::Int(2), V::Int(4)]);
 }
 
+/// Calculate Field records only the cell it changes (#2431), so the fields the layer's calculation
+/// rules write are checked against their domains as a whole-row comparison checked them: a rule
+/// writing a value its field's domain refuses refuses the edit, and a rule that leaves a field as
+/// it was doesn't check a value set before its domain.
+#[test]
+fn calculate_field_checks_the_fields_its_calculation_rules_write() {
+    use rustgis_data::Value as V;
+    let mut s = Session::new(Project::default());
+    let features: Vec<Value> = [1, 2, 3]
+        .map(|n| json!({"type": "Feature", "properties": {"n": n, "m": 0, "legacy": 9}, "geometry": {"type": "Point", "coordinates": [n, 0]}}))
+        .to_vec();
+    let points = json!({"type": "FeatureCollection", "features": features});
+    s.run("layer.addDataText", &json!({"fileName": "calc.geojson", "text": points.to_string()})).unwrap();
+    s.run("data.domain", &json!({"layer": "calc", "field": "m", "min": 0, "max": 25})).unwrap();
+    s.run("data.attributeRule", &json!({"layer": "calc", "name": "Tens", "kind": "calculation", "field": "m", "expression": "n * 10"}))
+        .unwrap();
+    s.run("data.domain", &json!({"layer": "calc", "field": "legacy", "min": 1, "max": 5, "force": true})).unwrap();
+    s.run(
+        "data.attributeRule",
+        &json!({"layer": "calc", "name": "Same", "kind": "calculation", "field": "legacy", "expression": "legacy"}),
+    )
+    .unwrap();
+    let values = |s: &Session| {
+        let ds = &s.map().layer_by_name("calc").unwrap().dataset;
+        let (n, m) = (ds.field_index("n").unwrap(), ds.field_index("m").unwrap());
+        [0, 1, 2].map(|r| (ds.value(r, n).clone(), ds.value(r, m).clone()))
+    };
+    let before = values(&s);
+    s.run("select.rows", &json!({"layer": "calc", "rows": [0, 1]})).unwrap();
+    let err = s.run("edit.calculateField", &json!({"layer": "calc", "field": "n", "expression": "n + 1"})).unwrap_err();
+    assert_eq!(err, "30 isn't allowed in m (its domain)");
+    assert_eq!(values(&s), before);
+    s.run("select.rows", &json!({"layer": "calc", "rows": [0]})).unwrap();
+    assert_eq!(s.run("edit.calculateField", &json!({"layer": "calc", "field": "n", "expression": "n + 1"})).unwrap()["rows"], 1);
+    assert_eq!(values(&s)[0], (V::Int(2), V::Int(20)));
+}
+
+/// A row holding fewer cells than the layer has fields reads the missing ones as null. Calculate
+/// Field on another field leaves such a cell missing even when a calculation rule writes its field,
+/// so the cell isn't counted as changed, and an allowed combination it is part of isn't checked.
+/// The result neither the rule nor Calculate Field could write there is said, with its row; a row
+/// that holds the cell gives no such notice.
+#[test]
+fn calculate_field_leaves_a_missing_rule_written_cell_unchecked() {
+    let mut s = Session::new(Project::default());
+    let point =
+        json!({"type": "Feature", "properties": {"n": 1, "kind": "z", "tens": 0}, "geometry": {"type": "Point", "coordinates": [0, 0]}});
+    let points = json!({"type": "FeatureCollection", "features": [point]});
+    s.run("layer.addDataText", &json!({"fileName": "calc.geojson", "text": points.to_string()})).unwrap();
+    s.run("data.attributeRule", &json!({"layer": "calc", "name": "Tens", "kind": "calculation", "field": "tens", "expression": "n * 10"}))
+        .unwrap();
+    s.run("data.contingentValues", &json!({"layer": "calc", "name": "Tens by kind", "fields": ["tens", "kind"], "combos": [[0, "a"]]}))
+        .unwrap();
+    let id = s.map().layer_by_name("calc").unwrap().id;
+    let ds = &mut s.map_mut().layer_mut(id).unwrap().dataset;
+    let m = ds.field_index("tens").unwrap();
+    assert_eq!(m, ds.fields.len() - 1, "tens is the last field");
+    ds.features.get_mut(0).unwrap().attrs.truncate(m);
+    let left_out = |s: &mut Session, field: &str| {
+        let mark = s.notice_mark();
+        let done = s.run("edit.calculateField", &json!({"layer": "calc", "field": field, "expression": "n + 1"})).unwrap();
+        assert_eq!(done["rows"], 1);
+        s.notices_since(mark)
+            .iter()
+            .filter(|n| n.loss() == Some(rustgis_data::loss::LossCode::DroppedCalculationResult))
+            .map(|n| n.text.clone())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(left_out(&mut s, "n"), ["Attribute rule Tens: 1 row has no value for 'tens', so the result was left out there (row 1)"]);
+    assert_eq!(
+        left_out(&mut s, "tens"),
+        [
+            "Attribute rule Tens: 1 row has no value for 'tens', so the result was left out there (row 1)",
+            "Calculate Field: 1 row has no value for 'tens', so the result was left out there (row 1)"
+        ]
+    );
+    // The same on a layer that keeps an archive, which records whole rows.
+    s.run("data.archive", &json!({"layer": "calc"})).unwrap();
+    assert_eq!(left_out(&mut s, "tens").len(), 2);
+    let ds = &s.map().layer_by_name("calc").unwrap().dataset;
+    assert_eq!(ds.features.row(0).unwrap().values().len(), m);
+    s.run("data.contingentValues", &json!({"layer": "calc", "name": "Tens by kind", "remove": true})).unwrap();
+    let id = s.map().layer_by_name("calc").unwrap().id;
+    s.map_mut().layer_mut(id).unwrap().dataset.features.get_mut(0).unwrap().attrs.push(rustgis_data::Value::Int(0));
+    assert!(left_out(&mut s, "n").is_empty());
+}
+
+/// Calculate Field on a standalone table says a result left out of a row without the field's cell,
+/// as it does on a layer.
+#[test]
+fn calculate_field_on_a_table_says_a_result_left_out() {
+    let mut s = world();
+    s.run("layer.addDataText", &json!({"fileName": "short.csv", "text": "id,visits\n1,3\n2,5\n"})).unwrap();
+    s.run("edit.enable", &json!({"on": true})).unwrap();
+    s.active_layer = None;
+    let i = s.project.tables.iter().position(|t| t.dataset.name == "short").unwrap();
+    let visits = s.project.tables[i].dataset.field_index("visits").unwrap();
+    s.project.tables[i].dataset.features.get_mut(1).unwrap().attrs.truncate(visits);
+    let mark = s.notice_mark();
+    s.run("edit.calculateField", &json!({"table": "short", "field": "visits", "expression": "visits * 2"})).unwrap();
+    let said: Vec<String> = s
+        .notices_since(mark)
+        .iter()
+        .filter(|n| n.loss() == Some(rustgis_data::loss::LossCode::DroppedCalculationResult))
+        .map(|n| n.text.clone())
+        .collect();
+    assert_eq!(said, ["Calculate Field: 1 row has no value for 'visits', so the result was left out there (row 2)"]);
+    assert_eq!(s.project.tables[i].dataset.value(0, visits), &rustgis_data::Value::Int(6));
+}
+
 /// Calculate Field's preview refuses a row exactly when Calculate on that row alone is refused,
 /// with its error word for word (#2837): a domain, an allowed combination and a constraint rule,
 /// checked after the calculation rules (a rule writing a field the domain then refuses), and a rule
@@ -69659,4 +69769,82 @@ fn a_qgis_style_beside_a_raster_it_doesnt_fit_is_noted_not_applied() {
     let said: Vec<_> = s.notices_since(mark).iter().map(|n| n.text.clone()).collect();
     assert!(!said.iter().any(|t| t.contains("Applied the QGIS style beside the file")), "{said:?}");
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// QGIS's 2.5D renderer comes in as an extrusion where the layer is in metres or feet, and lies
+/// flat, noted, where its coordinates are degrees.
+#[test]
+fn a_qgis_two_and_a_half_d_style_raises_a_projected_layer() {
+    let qml = std::fs::read_to_string(
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../map/testdata/qgis/generated/qml/renderer-25dRenderer-height-field-custom.qml"),
+    )
+    .unwrap();
+    let mut s = world();
+    let geojson = r#"{"type":"FeatureCollection","crs":{"type":"name","properties":{"name":"urn:ogc:def:crs:EPSG::2056"}},"features":[
+        {"type":"Feature","properties":{"value":12},"geometry":{"type":"Polygon","coordinates":[[[2600000,1200000],[2600010,1200000],[2600010,1200010],[2600000,1200000]]]}}]}"#;
+    s.run("layer.addDataText", &json!({"fileName": "houses.geojson", "text": geojson})).unwrap();
+    let r = s.run("style.importQgis", &json!({"layer": "houses", "text": qml})).unwrap();
+    let x = s.map().layer_by_name("houses").unwrap().extrusion.clone().expect("raised");
+    assert_eq!((x.field.as_deref(), x.factor), (Some("value"), 2.0), "{r}");
+    assert!(r["notes"].to_string().contains("not at QGIS's 45° from east"), "{r}");
+    let r = s.run("style.importQgis", &json!({"layer": "Countries", "text": qml})).unwrap();
+    assert!(s.map().layer_by_name("Countries").unwrap().extrusion.is_none());
+    assert!(r["notes"].to_string().contains("in degrees as the layer's coordinates are: drawn flat"), "{r}");
+    assert!(!r["notes"].to_string().contains("45°"), "a layer lying flat isn't said to be drawn at an angle: {r}");
+    assert!(r["notes"].to_string().contains("QGIS's order-by"), "lying flat, its order is said: {r}");
+    // A raster takes none of it, and isn't said to be raised.
+    s.run("layer.addDataBytes", &json!({"fileName": "dem.tif", "data": dem_b64()})).unwrap();
+    let r = s.run("style.importQgis", &json!({"layer": "dem", "text": qml})).unwrap();
+    assert!(r["notes"].to_string().contains("which a raster hasn't"), "{r}");
+    assert!(!r["notes"].to_string().contains("extrusion"), "{r}");
+    assert!(!r["notes"].to_string().contains("order-by"), "a raster has no features to order: {r}");
+
+    // In a project, the notes stand for the layer that is raised alone: a raster RustGIS opens
+    // for a layer QGIS styled as features takes none.
+    let dir = std::env::temp_dir().join(format!("rustgis-qgis-25d-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("houses.geojson"), geojson).unwrap();
+    use base64::Engine;
+    std::fs::write(dir.join("dem.tif"), base64::engine::general_purpose::STANDARD.decode(dem_b64()).unwrap()).unwrap();
+    let renderer = &qml[qml.find("<renderer-v2").unwrap()..qml.find("</renderer-v2>").unwrap() + "</renderer-v2>".len()];
+    let custom = &qml[qml.find("<customproperties>").unwrap()..qml.find("</customproperties>").unwrap() + "</customproperties>".len()];
+    let layer = |id: &str, file: &str| {
+        format!(
+            r#"<maplayer type="vector" geometry="Polygon"><id>{id}</id><datasource>./{file}</datasource><layername>{id}</layername><provider>ogr</provider>{renderer}{custom}</maplayer>"#
+        )
+    };
+    // Tiles beside the raised layer take none either.
+    let tiles = format!(
+        r#"<maplayer type="vector"><id>tiles</id><datasource>type=xyz&amp;url=https://tiles.example/%7Bz%7D/%7Bx%7D/%7By%7D.pbf</datasource><layername>tiles</layername><provider>xyzvectortiles</provider>{renderer}{custom}</maplayer>"#
+    );
+    let qgs = format!(
+        "<qgis version=\"4.4.0\"><projectlayers>{tiles}{}{}{tiles}</projectlayers></qgis>",
+        layer("houses", "houses.geojson"),
+        layer("dem", "dem.tif")
+    );
+    let mut s = world();
+    let r = s.run("project.importQgis", &json!({"text": qgs, "dir": dir.display().to_string()})).unwrap();
+    // Read in place, before its first view, it is raised in its file's system.
+    let mut streamed = world();
+    let added = streamed.run("layer.addData", &json!({"path": dir.join("houses.geojson").display().to_string(), "stream": true})).unwrap();
+    let id = added["layer"].as_u64().unwrap() as u32;
+    assert!(streamed.map().layer(id).unwrap().is_streamed(), "{added}");
+    let styled = streamed.run("style.importQgis", &json!({"layer": id, "text": qml})).unwrap();
+    let x = streamed.map().layer(id).unwrap().extrusion.clone().expect("raised");
+    assert_eq!((x.field.as_deref(), x.factor), (Some("value"), 2.0), "{styled}");
+    assert!(streamed.map().layer(id).unwrap().source.as_ref().is_some_and(|s| s.is_open()), "{added}");
+    assert!(!styled["notes"].to_string().contains("in degrees"), "{styled}");
+    assert!(!styled["notes"].to_string().contains("taken as metres"), "its own system's units: {styled}");
+    std::fs::remove_dir_all(&dir).ok();
+    assert!(s.map().layer_by_name("houses").unwrap().extrusion.is_some(), "{r}");
+    assert!(s.map().layer_by_name("dem").unwrap().raster.is_some(), "{r}");
+    let said = |layer: &str| {
+        r["notes"].as_array().unwrap().iter().any(|n| n["layer"] == layer && n["text"].as_str().unwrap().contains("drawn as an extrusion"))
+    };
+    assert!(said("houses") && !said("dem") && !said("tiles"), "{r}");
+    let ordered = |layer: &str| {
+        r["notes"].as_array().unwrap().iter().any(|n| n["layer"] == layer && n["text"].as_str().unwrap().contains("order-by"))
+    };
+    assert!(!ordered("houses") && !ordered("dem") && !ordered("tiles"), "raised, RustGIS paints by depth: {r}");
 }
