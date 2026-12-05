@@ -1692,10 +1692,12 @@ fn mcp_instructions_teach_the_help_and_discover_skills() {
     for rule in [
         "read its params in search_commands",
         "ignores",
+        "A successful call ran without those keys",
+        "Treat the change as complete",
         "After a failed call, check the project state",
         "~ is not expanded",
-        "prompts/list or resources/list",
-        "prompts/get or resources/read",
+        "Use prompts/list",
+        "with prompts/get",
     ] {
         assert!(text.contains(rule), "{rule}: {text}");
     }
