@@ -1,8 +1,8 @@
 # Data loss codes
 
 RustGIS never drops or changes data silently. A notice says what happened, how much and where.
-A loss notice should carry a code that identifies what changed. Each linked entry here explains
-the code and what to do about it.
+Each loss code identifies what changed. A coded notice links to its entry on this page, where
+you can check what the code means and what to do about it.
 
 A code is never translated, renamed or reused, so a script can match on it.
 [`rustgis-cli run --strict`](../cli.md#strict-runs) stops at a code that no `--allow` accepts,
