@@ -4712,7 +4712,8 @@ pub fn gather_shapefiles(files: Vec<(String, Vec<u8>)>) -> (Vec<(String, Vec<u8>
             *slot = Some(parts);
         }
     }
-    // Carry extra spellings to the ZIP reader after every .shp has had a chance at a companion.
+    // Carry the names of extra spellings after every .shp has had a chance at a companion.
+    // Their bytes would count against the ZIP size limit even though the reader ignores them.
     for file in &mut files {
         let Some((name, _)) = file.as_ref() else { continue };
         if !SHAPEFILE_SIDECARS.contains(&ext_of(name).as_str()) {
@@ -4720,7 +4721,7 @@ pub fn gather_shapefiles(files: Vec<(String, Vec<u8>)>) -> (Vec<(String, Vec<u8>
         }
         let Some(&i) = shapefile_zips.get(&archive_stem(name)) else { continue };
         if let Some(parts) = zips.get_mut(i).and_then(Option::as_mut) {
-            parts.extend(file.take());
+            parts.extend(file.take().map(|(name, _)| (name, Vec::new())));
         }
     }
     // A standalone DBF's .cpg travels through the browser's Services inbox in the same zip.
@@ -5086,11 +5087,16 @@ fn read_zip_layers_budget(
     for entry in &mut entries {
         let Some((name, _)) = entry.as_ref() else { continue };
         let ext = ext_of(name);
-        if SHAPEFILE_SIDECARS.contains(&ext.as_str()) && (ext != "prj" || crs.is_none()) && read_shp_stems.contains(&stem(name)) {
+        let base = stem(name);
+        let extra = match ext.as_str() {
+            "dbf" => shp_stems.contains(&base),
+            "prj" => crs.is_none() && read_shp_stems.contains(&base),
+            "cpg" => encoding.is_none() && read_shp_stems.contains(&base),
+            "shx" => read_shp_stems.contains(&base),
+            _ => false,
+        };
+        if extra {
             extra_companions.push(format!("{name} (an extra .{ext} sidecar of a Shapefile)"));
-            *entry = None;
-        } else if ext == "dbf" && shp_stems.contains(&stem(name)) {
-            skipped.push(format!("{name} (an extra .dbf sidecar of a Shapefile)"));
             *entry = None;
         }
     }
@@ -11484,6 +11490,10 @@ mod tests {
             assert!(problems.is_empty());
             assert_eq!(gathered.len(), 1);
             let (name, bytes) = &gathered[0];
+            if duplicate {
+                let entries = crate::zip::read_matching(bytes, |n| n == "places.SHX").unwrap();
+                assert_eq!(entries, [("places.SHX".into(), Vec::new())]);
+            }
             let layers = read_zip(name, bytes).unwrap();
             let notes: Vec<_> =
                 layers[0].1.messages.iter().filter(|n| n.loss == Some(crate::loss::LossCode::DroppedShapefileCompanion)).collect();
@@ -11492,6 +11502,26 @@ mod tests {
                 assert!(note.contains("places.SHX"), "{note:?}");
             }
         }
+    }
+
+    #[test]
+    fn zipped_shapefile_ignores_extra_encoding_and_projection_with_overrides() {
+        let mut ds = Dataset::new("places", GeometryType::Point, vec![]);
+        ds.push_next(Some(Geometry::Point(Coord::new(1.0, 2.0))), vec![]);
+        let (parts, _) = shapefile_parts(&ds).unwrap();
+        let mut entries: Vec<_> = parts.into_iter().map(|(ext, bytes)| (format!("places.{ext}"), bytes)).collect();
+        entries.push(("places.CPG".into(), b"UTF-8".to_vec()));
+        entries.push(("places.PRJ".into(), Vec::new()));
+        let zip = crate::zip::write(&entries).unwrap();
+        let layers = read_zip("places.zip", &zip).unwrap();
+        let extras = |messages: &crate::loss::Notes| {
+            messages.iter().find(|note| note.loss == Some(crate::loss::LossCode::DroppedShapefileCompanion)).cloned()
+        };
+        let extra = extras(&layers[0].1.messages).unwrap();
+        assert!(extra.contains("places.CPG") && extra.contains("places.PRJ"), "{extra:?}");
+        let options = CsvOptions { crs: Some(Crs::from_epsg(4326).unwrap()), ..Default::default() };
+        let layers = read_zip_layers_with_encoding("places.zip", &zip, &options, Some("UTF-8")).unwrap();
+        assert!(extras(&layers[0].report.messages).is_none());
     }
 
     #[test]
