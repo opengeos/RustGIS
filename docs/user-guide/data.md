@@ -1940,9 +1940,10 @@ the ramp's (a blue sun on a red ramp) does change its brightness. Each channel i
 times *ambient × shadow + direct × sun + fill × shadow*. The
 **Coloured light** check box in the Symbology pane turns it on with a sun of `#FFFBF3` and a shadow
 of `#95A7BB`, the tones of a hand-finished relief map, and shows a colour for each. The aerial haze
-and the rock colour are unchanged. A colour left out of a `raster.symbology` call keeps its current
-value; `null` clears it to white, which is also what a relief that never set one draws: today's
-pixels. Black, which has no hue to scale, is refused (a colour with only some channels at 0, such
+and the rock setting are unchanged, but rock is blended into the colour before the light, so the
+rock drawn is lit, and tinted, like the ground around it. A colour left out of a `raster.symbology`
+call keeps its current value; `null` clears it to white, which is also what a relief that never set
+one draws: today's pixels. `#FFFFFF` draws exactly as `null` does. Black, which has no hue to scale, is refused (a colour with only some channels at 0, such
 as `#000001`, is taken as given). A black or see-through colour a project file holds is drawn and
 kept as white or opaque, said as it opens (`changed.repaired`). A project that sets one needs a
 RustGIS that draws it.

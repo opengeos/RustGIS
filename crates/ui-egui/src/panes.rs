@@ -8465,8 +8465,9 @@ fn coloured_light(
     let white = rustgis_engine::map::Rgba::rgb(255, 255, 255);
     let hex = |c: Option<rustgis_engine::map::Rgba>| c.map_or(Value::Null, |c| json!(c.hex()));
     egui::Grid::new(("relief_light_colour", layer)).num_columns(2).spacing(vec2(10.0, 4.0)).show(ui, |ui| {
-        for (label, which) in [("Sun colour", 0), ("Shadow colour", 1)] {
-            let input_label = ui.label(tl!(label));
+        for which in [0, 1] {
+            // Literals, so the catalogues find them.
+            let input_label = ui.label(if which == 0 { tl!("Sun colour") } else { tl!("Shadow colour") });
             let now = if which == 0 { sun } else { shadow }.unwrap_or(white);
             let mut c = egui::Color32::from_rgb(now.r(), now.g(), now.b());
             if crate::widgets::color_button(ui, &mut c).labelled_by(input_label.id).changed() {

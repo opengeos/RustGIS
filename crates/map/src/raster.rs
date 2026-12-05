@@ -2846,8 +2846,9 @@ impl<'a> Colorizer<'a> {
         let plain = style.brightness == 0.0 && style.contrast == 0.0 && (style.gamma - 1.0).abs() < 1e-9;
         let bytes = norms.iter().map(|n| std::array::from_fn(|i| Self::normalize(n, i as f32))).collect();
         let tint = match &style.renderer {
-            RasterRenderer::ShadedRelief { sun_color, shadow_color, .. } if sun_color.is_some() || shadow_color.is_some() => {
-                Some((light_tint(*sun_color), light_tint(*shadow_color)))
+            // White light, set or not, takes the plain arithmetic: `#FFFFFF` draws as `null` does.
+            RasterRenderer::ShadedRelief { sun_color, shadow_color, .. } => {
+                Some((light_tint(*sun_color), light_tint(*shadow_color))).filter(|(sun, sky)| *sun != [1.0; 3] || *sky != [1.0; 3])
             }
             _ => None,
         };
@@ -2992,12 +2993,12 @@ impl<'a> Colorizer<'a> {
                 // Coloured light (#3772): the direct light (all of the light above the ambient,
                 // after the balanced light's cap and the aerial pull) tinted by the sun, the ambient
                 // and fill light by the sky. White light takes the plain arithmetic below.
-                if let Some((sun, sky)) = self.tint {
+                if let Some((sun_tint, sky_tint)) = self.tint {
                     let lit = if k > 0.0 && pull { lit + (light(flat / 255.0) - lit) * AERIAL_LIGHT * k } else { lit };
                     let (ambient, direct) = (a, lit - a);
                     let haze = if k > 0.0 { AERIAL_MIX * k } else { 0.0 };
                     let lit = |i: usize| {
-                        let (to_sun, to_sky) = (sun.get(i).copied().unwrap_or(1.0), sky.get(i).copied().unwrap_or(1.0));
+                        let (to_sun, to_sky) = (sun_tint.get(i).copied().unwrap_or(1.0), sky_tint.get(i).copied().unwrap_or(1.0));
                         let c = f64::from(base.get(i).copied().unwrap_or(255));
                         (c * (ambient * to_sky + direct * to_sun + f * to_sky)).max(0.0)
                     };
@@ -4465,6 +4466,15 @@ mod tests {
         }
         let again = Colorizer::new(&style, &r, None);
         assert!((0..=255).all(|h| paint(&again, h) == white[h as usize]));
+        // Explicit white draws exactly as none does, on a coloured ramp too.
+        let (ramped, mut set) = heights_relief(lit_relief(Some(Ramp::Terrain), 40.0, Some(0.45), true, None, 0.0));
+        let none = Colorizer::new(&set, &ramped, None);
+        let before: Vec<_> = (0..=255).map(|h| paint(&none, h)).collect();
+        if let RasterRenderer::ShadedRelief { sun_color, shadow_color, .. } = &mut set.renderer {
+            (*sun_color, *shadow_color) = (Some(Rgba::rgb(255, 255, 255)), Some(Rgba::rgb(255, 255, 255)));
+        }
+        let explicit = Colorizer::new(&set, &ramped, None);
+        assert!((0..=255).all(|h| paint(&explicit, h) == before[h as usize]));
     }
 
     /// Without aerial perspective (#3141), its default, a Shaded Relief is painted exactly as before
