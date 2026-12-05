@@ -1156,9 +1156,37 @@ pub fn shortcuts(app: &mut RustGisApp, ctx: &egui::Context) {
     run_keys(app, ctx, &run);
 }
 
+/// The shortcuts of a window that holds only a part of the app, the Script editor's: those with
+/// Ctrl (⌘), as [`shortcuts`] takes them. A key without it, and the clipboard's, are the
+/// window's own, never the map's or the layers'.
+pub(crate) fn window_shortcuts(app: &mut RustGisApp, ctx: &egui::Context) {
+    if behind_a_dialog(app, ctx) {
+        return;
+    }
+    let (typing, text_field) = (typing(app, ctx), ctx.text_edit_focused());
+    let pane = crate::inuse::pane(app);
+    let mut run: Vec<(String, Value, Pane)> = Vec::new();
+    let keymap = &app.ui.keymap;
+    ctx.input_mut(|i| {
+        for b in keymap.match_order() {
+            if !b.chord.command
+                || crate::keymap::is_clipboard(b.chord)
+                || text_takes(Some(b.chord), typing, text_field)
+                || (b.command == "select.all" && select_all_left_alone(app, pane, typing || text_field))
+            {
+                continue;
+            }
+            if i.consume_shortcut(&KeyboardShortcut::new(b.chord.modifiers(), b.chord.key)) {
+                run.push((b.command.clone(), b.params.clone(), pane));
+            }
+        }
+    });
+    run_keys(app, ctx, &run);
+}
+
 /// Whether the keys are a dialog's (Save changes?, Recover unsaved work?, Command Search…):
 /// Escape answers it rather than switching tools, and Ctrl+N can't start what it asks about.
-fn behind_a_dialog(app: &RustGisApp, ctx: &egui::Context) -> bool {
+pub(crate) fn behind_a_dialog(app: &RustGisApp, ctx: &egui::Context) -> bool {
     app.ui.command_search.is_some()
         || crate::saveprompt::waiting(app)
         || ctx.memory(|m| m.top_modal_layer()).is_some()

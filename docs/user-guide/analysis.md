@@ -1890,6 +1890,17 @@ on a grid of any coordinate system, cell size and extent, and Polygons to Raster
 (`raster.rasterize`) burns polygons onto the same grids; Raster Functions › Resample matches a
 target raster's grid.
 
+The **Script** pane's **Detach** moves its editor to a window of its own, with the script's lines
+numbered: a system window on the desktop, a window inside the app in the browser. The map takes the
+pane's room. **Attach**, or closing the window, puts the editor back in the pane with the same
+script and results, and `ui.script.window` does either (`{"detached": true}` or `false`; the other
+of the two without it). While it is out, opening the Script pane says where the editor is and brings
+its window forward. In the desktop window the shortcuts with Ctrl (⌘) work as in the app, keys
+without it stay in the window, **Details…** and the right-click menu open there, and a dialog or the
+command search comes up in the main window, which comes forward; the editor waits while one asks.
+The help of a command's parameters shows by the cursor, short, with **More**. The window isn't
+remembered the next time the app starts.
+
 The **Script** pane runs commands from text, one per line (`id {json}`, or `id={json}` as on the command line); its box grows with the script down to the bottom of the pane,
 short of the buttons, and then scrolls, so **Run** stays in view; Ctrl+Enter (⌘+Enter on macOS)
 in the box runs the script too. Above a run's results, a line tells its number, how long it took
