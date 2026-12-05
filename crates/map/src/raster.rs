@@ -2240,6 +2240,10 @@ pub enum RasterRenderer {
 /// none or a colour without luminance (black) gives 1 for each.
 pub fn light_tint(color: Option<Rgba>) -> [f64; 3] {
     let Some(c) = color else { return [1.0; 3] };
+    // A grey has no hue: exactly white light, not 1 plus a rounding error, so it draws as none.
+    if c.r() == c.g() && c.g() == c.b() {
+        return [1.0; 3];
+    }
     let k = [c.r(), c.g(), c.b()].map(|v| f64::from(v) / 255.0);
     let luminance = 0.2126 * k[0] + 0.7152 * k[1] + 0.0722 * k[2];
     if luminance > 0.0 { k.map(|v| v / luminance) } else { [1.0; 3] }
@@ -4501,6 +4505,13 @@ mod tests {
         }
         let explicit = Colorizer::new(&set, &ramped, None);
         assert!((0..=255).all(|h| paint(&explicit, h) == before[h as usize]));
+        // Any grey too: #050505 is no hue, exactly white light, not 1 plus a rounding error.
+        assert_eq!(light_tint(Some(Rgba::rgb(5, 5, 5))), [1.0; 3]);
+        if let RasterRenderer::ShadedRelief { sun_color, shadow_color, .. } = &mut set.renderer {
+            (*sun_color, *shadow_color) = (Some(Rgba::rgb(5, 5, 5)), Some(Rgba::rgb(128, 128, 128)));
+        }
+        let greys = Colorizer::new(&set, &ramped, None);
+        assert!((0..=255).all(|h| paint(&greys, h) == before[h as usize]));
     }
 
     /// Without aerial perspective (#3141), its default, a Shaded Relief is painted exactly as before

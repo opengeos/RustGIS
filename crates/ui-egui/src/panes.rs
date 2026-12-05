@@ -8454,8 +8454,8 @@ fn rock_on_slopes(app: &mut RustGisApp, ui: &mut Ui, layer: u32, rock: Option<Ro
 }
 
 /// Shaded Relief's coloured light (#3772): a check box, on with a warm sun and a cool shadow (the
-/// tones of a hand-finished relief map), and when on a colour for each. The colours change the
-/// light's hue, not its brightness. `relief` is the layer's Shaded Relief as `raster.symbology`
+/// tones of a hand-finished relief map), and when on a colour for each. On a grey relief the
+/// colours change the light's hue, not its brightness. `relief` is the layer's Shaded Relief as `raster.symbology`
 /// takes it.
 fn coloured_light(
     app: &mut RustGisApp,

@@ -1718,8 +1718,8 @@ fn repair_relief_light_colours(s: &mut Session, range: std::ops::Range<usize>, w
         s.notify_loss(
             rustgis_data::loss::LossCode::ChangedRepaired,
             NoticeText::format(
-                "Shaded Relief light colours a file held that can't light a relief were changed ({count}): {colours}",
-                [("count", count), ("colours", NoticeText::list(fixed))],
+                "{count} Shaded Relief light colours from a file can't light a relief and were changed: {colours}",
+                [("count", count), ("colours", NoticeText::list_capped(fixed))],
             ),
         );
     }

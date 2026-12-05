@@ -1930,8 +1930,11 @@ colours `#RRGGBB`), tints the light as the sun and the sky do: the sun's direct 
 colour, and the ambient and fill light, which come from the sky, by the shadow colour. Swiss relief
 artists paint lit slopes yellowish and shaded ones bluish-grey; the difference of temperature makes
 the volume read more strongly than brightness alone. Each colour is scaled to unit luminance
-(Rec. 709 weights) before it is used, so on a grey relief (no ramp, or a grey ramp colour) it
-changes the light's hue, not its brightness: the other settings (ambient, balanced light, aerial
+(Rec. 709 weights) before it is used, so on a grey relief (no ramp or a grey ramp colour, and no
+rock or a grey rock colour; the default rock, `#B2ACA4`, isn't grey) it changes the light's hue,
+not its brightness, before brightness, contrast, gamma and a tone curve adjust the colour after the
+light. A grey light colour, `#FFFFFF` or any other, is white light and draws as none does, but is
+saved, so the project needs a RustGIS that draws coloured light. The other settings (ambient, balanced light, aerial
 perspective) keep setting how bright the relief is. A saturated colour's factor for its own channel
 is well above 1 (blue's for `#0000FF` is about 14): where a channel would be lit past white, the
 colour is brought back toward the grey of its own luminance, not clipped alone, so it keeps its
