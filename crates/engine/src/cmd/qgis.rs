@@ -508,10 +508,17 @@ fn add_layer(
     // A 2.5D renderer's notes on how the layer is raised stand only for a layer that was raised
     // (not a raster, tiles, a layer left out or one lying flat). Tiles leave the active layer as
     // it was, perhaps a layer raised before: only one this added counts.
-    if !(matches!(added, Ok(Some(_))) && s.active_layer != before && raised(s, s.active_layer)) {
-        layer.style.forget_extrusion_notes(&layer.name, report);
+    let this = matches!(added, Ok(Some(_))) && s.active_layer != before;
+    if !(this && raised(s, s.active_layer)) {
+        let features = this && feature_layer(s, s.active_layer);
+        layer.style.left_flat(&layer.name, features, report);
     }
     added
+}
+
+/// Whether `id` is a feature layer (not a raster).
+fn feature_layer(s: &Session, id: Option<u32>) -> bool {
+    id.and_then(|id| s.map().layer(id)).is_some_and(|l| l.raster.is_none())
 }
 
 /// Whether the layer `id` is drawn raised (an extrusion).
@@ -3314,7 +3321,7 @@ fn apply_style(s: &mut Session, id: u32, name: &str, style: &qgis::Style, report
     let applied = apply_style_to(s, id, name, style, report);
     // A 2.5D renderer's notes on how the layer is raised stand only for a layer that was raised.
     if !raised(s, Some(id)) {
-        style.forget_extrusion_notes(name, report);
+        style.left_flat(name, feature_layer(s, Some(id)), report);
     }
     applied
 }

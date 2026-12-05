@@ -4067,8 +4067,15 @@ fn a_two_and_a_half_d_renderer_is_an_extrusion() {
     s.apply(&mut l);
     s.check_extrusion(&mut l, "polygons", &mut report);
     assert!(l.extrusion.is_none());
-    s.forget_extrusion_notes("polygons", &mut report);
-    assert_eq!(texts(&report), ["its 2.5D height, in degrees as the layer's coordinates are: drawn flat"]);
+    s.left_flat("polygons", true, &mut report);
+    // Lying flat, QGIS's farthest-first order is said (raised, RustGIS paints by depth itself).
+    assert_eq!(
+        texts(&report),
+        [
+            "its 2.5D height, in degrees as the layer's coordinates are: drawn flat",
+            "features drawn in the order QGIS's order-by sets, drawn in the data's order"
+        ]
+    );
     // Features whose height is no number lie flat, counted; numbers alone say nothing.
     let mut l = polygons_in(Crs::Epsg(2056));
     for v in [rustgis_data::Value::Int(4), rustgis_data::Value::Null, rustgis_data::Value::Text("tall".into())] {

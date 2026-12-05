@@ -36,10 +36,16 @@ fn read_depth(r: Node, layer: &str, style: &mut Style, report: &mut Report, dept
     if r.attribute("symbollevels") == Some("1") {
         style.stroke_levels = Some(true);
     }
-    // (A 2.5D renderer's order-by is QGIS's farthest-first: RustGIS paints its extrusions by
-    // their depth itself, in the oblique and the tilted view alike, so nothing is lost.)
-    if r.attribute("enableorderby") == Some("1") && r.attribute("type") != Some("25dRenderer") {
-        report.approximated(layer, "features drawn in the order QGIS's order-by sets, drawn in the data's order");
+    let order_by = "features drawn in the order QGIS's order-by sets, drawn in the data's order";
+    if r.attribute("enableorderby") == Some("1") {
+        if r.attribute("type") == Some("25dRenderer") {
+            // A 2.5D renderer's order-by is QGIS's farthest-first: RustGIS paints its extrusions
+            // by their depth itself, in the oblique and the tilted view alike, so it is said only
+            // for a layer left flat.
+            style.extrusion_flat_notes.push(order_by.to_string());
+        } else {
+            report.approximated(layer, order_by);
+        }
     }
     if has_effect(r) {
         report.skipped(layer, "draw effects (shadows, glows, blurs and the like)");

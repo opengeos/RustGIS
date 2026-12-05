@@ -237,8 +237,14 @@ impl Report {
             note.count -= 1;
             return;
         }
-        self.notes.retain(|n| n.layer != layer || n.kind != kind || n.loss.is_some() || n.text != text);
-        self.index = self.notes.iter().enumerate().map(|(i, n)| ((n.layer.clone(), n.kind, n.loss, n.text.clone()), i)).collect();
+        self.notes.remove(at);
+        // The index follows: its entry goes, the ones after it move up (no rebuild).
+        self.index.retain(|_, i| *i != at);
+        for i in self.index.values_mut() {
+            if *i > at {
+                *i -= 1;
+            }
+        }
         // The closing notes moved up with the rest.
         self.closing.clear();
         for (&(kind, loss), &more) in &self.more {
@@ -277,6 +283,9 @@ pub struct Style {
     /// What the extrusion draws otherwise than QGIS (its angle, walls, shadow), noted where it was
     /// read and taken back where the layer it goes on lies flat. Import metadata only.
     pub extrusion_notes: Vec<String>,
+    /// What a 2.5D layer left flat draws otherwise than QGIS (its farthest-first order), said
+    /// only where it lies flat ([`Style::left_flat`]). Import metadata only.
+    pub extrusion_flat_notes: Vec<String>,
     /// Its diagram: a pie or bar chart on each feature.
     pub diagram: Option<crate::DiagramSettings>,
     /// The scaled diagram's original classification, for checking once the destination fields
@@ -595,7 +604,7 @@ impl Style {
     /// one of the layer's, and its height, in the layer's units as QGIS reads it, becomes metres
     /// (feet times 0.3048); a layer in degrees, whose height QGIS reads as degrees, or one whose
     /// field is missing (QGIS's height is then empty), lies flat. Noted either way; the notes on
-    /// how it is raised are the caller's to take back ([`Style::forget_extrusion_notes`]) where
+    /// how it is raised are the caller's to take back ([`Style::left_flat`]) where
     /// the layer isn't raised in the end, once whatever left it flat. The heights are counted in
     /// one pass over the rows, a comparison each, with no Cancel check.
     pub fn check_extrusion(&self, layer: &mut crate::Layer, name: &str, report: &mut Report) {
@@ -651,11 +660,17 @@ impl Style {
         report.skipped(name, flat);
     }
 
-    /// Takes back the notes on how a 2.5D layer is raised, for a layer that isn't (once per
-    /// layer: a note said for two layers of one name counts twice).
-    pub fn forget_extrusion_notes(&self, name: &str, report: &mut Report) {
+    /// For a layer a 2.5D style didn't raise: takes back the notes on how it is raised (once per
+    /// layer: a note said for two layers of one name counts twice) and, for a feature layer
+    /// (`features`), says what it draws otherwise lying flat.
+    pub fn left_flat(&self, name: &str, features: bool, report: &mut Report) {
         for t in &self.extrusion_notes {
             report.forget(name, NoteKind::Approximated, t);
+        }
+        if features {
+            for t in &self.extrusion_flat_notes {
+                report.approximated(name, t.clone());
+            }
         }
     }
 
