@@ -8446,7 +8446,9 @@ fn rock_on_slopes(app: &mut RustGisApp, ui: &mut Ui, layer: u32, rock: Option<Ro
         }
         let input_label = ui.label(tl!("Color"));
         let mut c = egui::Color32::from_rgb(rock.color.r(), rock.color.g(), rock.color.b());
-        if crate::widgets::color_button(ui, &mut c).labelled_by(input_label.id).changed() {
+        let resp = crate::widgets::color_button(ui, &mut c).labelled_by(input_label.id);
+        if resp.changed() {
+            crate::widgets::one_step_per_press(app, &resp);
             send(app, json!({"color": rustgis_engine::map::Rgba::rgb(c.r(), c.g(), c.b()).hex()}));
         }
         ui.end_row();
@@ -8491,7 +8493,10 @@ fn coloured_light(
             let input_label = ui.label(if which == 0 { tl!("Sun colour") } else { tl!("Shadow colour") });
             let now = if which == 0 { sun } else { shadow }.unwrap_or(white);
             let mut c = egui::Color32::from_rgb(now.r(), now.g(), now.b());
-            if crate::widgets::color_button(ui, &mut c).labelled_by(input_label.id).changed() {
+            let resp = crate::widgets::color_button(ui, &mut c).labelled_by(input_label.id);
+            if resp.changed() {
+                // A pick dragged across the picker is one Undo step.
+                crate::widgets::one_step_per_press(app, &resp);
                 // Only black, which has no hue to scale, is refused: it is sent as the darkest grey.
                 let picked = if (c.r(), c.g(), c.b()) == (0, 0, 0) {
                     rustgis_engine::map::Rgba::rgb(1, 1, 1)
