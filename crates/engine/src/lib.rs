@@ -982,12 +982,13 @@ pub struct Session {
     /// The datum grids the map's layers were last projected with
     /// ([`rustgis_data::raster::crs::grid_generation`]).
     grid_generation: u64,
-    /// The Shaded Reliefs with a texture whose pixels were still being downloaded when they
-    /// opened, by their map's instance and their id, whose holes are said as they land
-    /// (`cmd::raster::say_landed_texture_holes`). Kept when the project is replaced: the new
-    /// project's maps have other instances, so none is said for it, and a project given back by a
-    /// command that failed still says its own.
-    pub(crate) textures_landing: std::collections::HashSet<(u64, u32)>,
+    /// The Shaded Reliefs whose pixels were still being read when they arrived, by their map's
+    /// instance and their id, whose textures' holes and values outside a land elevation are said as
+    /// they land (`cmd::raster::say_landed_reliefs`). Kept when the project is replaced, and while
+    /// their map isn't in the project: the new project's maps have other instances, so none is said
+    /// for it, and a project given back by a command that failed still says its own, even after a
+    /// look in between (a time export's, #3837).
+    pub(crate) reliefs_landing: std::collections::HashSet<(u64, u32)>,
     /// The datum grids whose download was said ([`Self::want_grids_in_use`]).
     grid_downloads_said: std::collections::HashSet<String>,
     /// [`crate::grids::turns`] when [`Self::grid_downloads_said`] was last cleared.
@@ -1576,7 +1577,7 @@ impl Session {
             grid_notes_checked: None,
             unplaced_checked: Default::default(),
             grid_generation: rustgis_data::raster::crs::grid_generation(),
-            textures_landing: Default::default(),
+            reliefs_landing: Default::default(),
             grid_downloads_said: Default::default(),
             grid_turns: 0,
             grid_news_seen: crate::grids::news_told(),
@@ -3083,7 +3084,7 @@ impl Session {
         }
         cmd::terrain_blocks::landed(self);
         self.notice_landed_pixels();
-        cmd::raster::say_landed_texture_holes(self);
+        cmd::raster::say_landed_reliefs(self);
         // From frames too: a system a frame first drew needs no command after it to be said.
         self.say_grid_notes_now_and_then();
     }
