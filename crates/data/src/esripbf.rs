@@ -29,7 +29,6 @@
 //! text values (field names and the WKT included) that would take more than 512 MB. Answers are
 //! hostile input: every length is checked, and nothing is read past the end.
 
-use crate::filegdb::{crs_of_code, esri_wkt_over_code};
 use crate::{DataError, Dataset, Field, FieldType, Geometry, GeometryType, ReadReport, Result, Value};
 use rustgis_geom::Coord;
 
@@ -373,21 +372,20 @@ pub fn read_page_within(bytes: &[u8], name: &str, limit: usize) -> Result<Page> 
         Some(bytes) => spatial_reference(bytes, &mut tally)?,
         None => (None, None, true),
     };
-    // Only when the WKT may name the system: a code RustGIS knows goes first, unless the WKT is
-    // read in its place. If the replaced bytes break the WKT, it can't be told whether the WKT
-    // would have won, so that's said too. The WKT is looked at only when it isn't UTF-8, as this
-    // runs for every page.
+    // Whenever there is WKT: where a code RustGIS knows places the layer, the WKT is still read
+    // for the shifts and grids it gives that the code doesn't apply, which the replaced bytes
+    // could hide, and that is said with it. If the replaced bytes break the WKT, it can't be told
+    // whether the WKT would have won. The WKT is looked at only when it isn't UTF-8, as this runs
+    // for every page.
     // What reading the system says (its WKT's text, and what it assumes) holds only for a
     // geometry read in it.
     let said_before = report.messages.len();
-    if !wkt_utf8
-        && (code.and_then(crs_of_code).is_none()
-            || esri_wkt_over_code(code, wkt.as_deref()).is_some()
-            || !wkt.as_deref().is_some_and(crate::raster::wkt::parses))
-    {
+    if !wkt_utf8 && wkt.is_some() {
+        // Decided as `esri_crs` places it, so the two readers agree.
+        let placed = crate::filegdb::placed_beside(code, wkt.as_deref());
         report.messages.push(crate::loss::Note::loss(
             crate::loss::LossCode::ChangedEncoding,
-            "the coordinate system's WKT isn't valid UTF-8; the bytes that can't be read are replaced with U+FFFD",
+            format!("the coordinate system's WKT isn't valid UTF-8; the bytes that can't be read are replaced with U+FFFD{placed}"),
         ));
     }
     let (crs, to_lonlat) = crate::filegdb::esri_crs(code, wkt.as_deref(), &mut report)?;

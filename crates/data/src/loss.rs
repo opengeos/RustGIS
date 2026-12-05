@@ -275,6 +275,18 @@ loss_codes! {
         "A page was drawn at a lower resolution than asked, because a page holds at most 12,000 pixels a side and 60 million pixels in all (25 million in the browser).",
         "Export a smaller page to keep the resolution asked. When the notice gives 36 dpi or more, you can also ask for that dpi; a lower request is raised to 36 dpi, so the notice comes back."
     ),
+    DroppedPdfAppearance => (
+        "dropped.pdf-appearance",
+        Dropped,
+        "The PDF renderer could not draw some content or a mask.",
+        "Check the affected page against the original PDF."
+    ),
+    ApproximatedPdfFont => (
+        "approximated.pdf-font",
+        Approximated,
+        "PDF text is drawn with a substitute font.",
+        "Embed the original fonts in the PDF before importing it."
+    ),
     ApproximatedStyle => (
         "approximated.style",
         Approximated,

@@ -185,6 +185,12 @@ before any export, without a code.
 
 **What to do:** Move or resize the element so it lies inside the page, or make the page larger.
 
+### `dropped.pdf-appearance` { #dropped.pdf-appearance }
+
+The PDF renderer could not draw some content or a mask.
+
+**What to do:** Check the affected page against the original PDF.
+
 ### `dropped.reference` { #dropped.reference }
 
 Something that refers to an item that isn't there, such as a layout element or map series tied to a map frame its layout lacks, was left out.
@@ -331,6 +337,12 @@ A web style draws part of a layer's symbology differently from the map, such as 
 **Where you see it:** sharing a layer's MapLibre style (`share.webStyle`, a web layer) whose line widths by a field grow **By area**: the style's `line-width` grows in a straight line between the two values.
 
 **What to do:** Set the layer's symbology to what the style can draw (for widths by a field, Scaling In a straight line, and no Width expression over them), then share or export the style again.
+
+### `approximated.pdf-font` { #approximated.pdf-font }
+
+PDF text is drawn with a substitute font.
+
+**What to do:** Embed the original fonts in the PDF before importing it.
 
 ## Assumed
 
