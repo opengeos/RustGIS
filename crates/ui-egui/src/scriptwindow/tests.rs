@@ -15,6 +15,8 @@ struct Window {
     events: Vec<Event>,
     close: bool,
     blurred: bool,
+    /// The window was reported as losing the focus, once.
+    left: bool,
     passes: usize,
     texts: Vec<String>,
     size: Option<egui::Vec2>,
@@ -38,7 +40,11 @@ fn system_windows() {
     egui::Context::set_immediate_viewport_renderer(|ctx, mut window| {
         let id = window.ids.this;
         WINDOW.with_borrow_mut(|w| w.size = window.builder.inner_size);
-        let (events, close, blurred) = WINDOW.with_borrow_mut(|w| (std::mem::take(&mut w.events), std::mem::take(&mut w.close), w.blurred));
+        let (mut events, close, blurred, left) = WINDOW
+            .with_borrow_mut(|w| (std::mem::take(&mut w.events), std::mem::take(&mut w.close), w.blurred, std::mem::take(&mut w.left)));
+        if left {
+            events.push(Event::WindowFocused(false));
+        }
         let mut input = egui::RawInput {
             viewport_id: id,
             screen_rect: Some(egui::Rect::from_min_size(Pos2::ZERO, egui::vec2(760.0, 680.0))),
@@ -472,7 +478,7 @@ fn leaving_the_window_closes_its_right_click_menu() {
     }
     steps(&mut h);
     assert!(shown().iter().any(|t| t == "Paste"), "{:?}", shown());
-    WINDOW.with_borrow_mut(|w| w.blurred = true);
+    WINDOW.with_borrow_mut(|w| (w.blurred, w.left) = (true, true));
     steps(&mut h);
     assert!(!shown().iter().any(|t| t == "Paste"), "{:?}", shown());
 }
@@ -525,4 +531,20 @@ fn a_run_asked_with_the_key_that_replaces_the_project_runs_nothing_of_the_old_on
     assert_ne!(h.state().session.opened, opened);
     assert_ne!(h.state().session.map().name, "Old");
     assert_eq!(h.state().workflow.script, "");
+}
+
+#[test]
+fn a_window_that_reports_no_focus_keeps_its_right_click_menu_and_what_is_picked() {
+    let mut h = harness("map.zoomIn {}", true);
+    detach(&mut h);
+    // Never lost: some systems report the focus late.
+    WINDOW.with_borrow_mut(|w| w.blurred = true);
+    let at = Pos2::new(300.0, 120.0);
+    let button = |pressed| Event::PointerButton { pos: at, button: PointerButton::Secondary, pressed, modifiers: Modifiers::NONE };
+    for events in [vec![Event::PointerMoved(at)], vec![button(true)], vec![button(false)]] {
+        WINDOW.with_borrow_mut(|w| w.events = events);
+        step(&mut h);
+    }
+    steps(&mut h);
+    assert!(shown().iter().any(|t| t == "Select All"), "{:?}", shown());
 }

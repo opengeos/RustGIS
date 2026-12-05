@@ -139,9 +139,10 @@ fn window(app: &mut RustGisApp, ctx: &egui::Context) {
         });
         crate::analysispane::script_details(app, &ctx);
         crate::fieldmenu::show(app, &ctx);
-        // Gone to another window, its menu is closed: only this pass can close it.
-        if !ctx.input(|i| i.focused) {
-            app.ui.field_menu.forget(viewport());
+        // Gone to another window, its menu is closed: only this pass can close it. As the focus is
+        // lost, not whenever it isn't reported: a system may report it late.
+        if ctx.input(|i| i.events.contains(&egui::Event::WindowFocused(false))) {
+            app.ui.field_menu.leave(viewport());
         }
         let asked = asked_of_the_main_window(app);
         app.workflow.script_window.seen = asked;

@@ -46,6 +46,14 @@ impl FieldMenu {
         (self.field.is_some() || self.picked.is_some() || self.pasting.is_some()) && self.viewport != ctx.viewport_id()
     }
 
+    /// Closes the menu of window `viewport`, which the user left. A row already picked is still
+    /// played.
+    pub(crate) fn leave(&mut self, viewport: egui::ViewportId) {
+        if self.viewport == viewport {
+            self.field = None;
+        }
+    }
+
     /// Drops what the menu holds for window `viewport`, which is going away: no pass of it is left
     /// to close the menu, and the next one gives the fields their focus rule back.
     pub(crate) fn forget(&mut self, viewport: egui::ViewportId) {
