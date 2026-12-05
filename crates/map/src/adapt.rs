@@ -137,8 +137,9 @@ pub fn turns_bytes(r: &Raster, threads: usize) -> usize {
 /// [`turns_bytes`] counts (about 6 times a `Float32` band for most grids) and refuses past what
 /// [`rustgis_data::memory::planned`] gives ([`Unlit::TurnsTooLarge`]). Lines are split over up to
 /// `threads` threads, as many as their line buffers fit in the threads' scratch memory, each the
-/// same as on one, and it looks at `stop` and the run's Cancel
-/// ([`rustgis_data::progress`]) between lines.
+/// same as on one. It looks at `stop` between lines on every thread, and at the run's Cancel
+/// ([`rustgis_data::progress`]) between lines on the calling thread only: the worker threads don't
+/// hold its probe, as with the cast-shadow and texture grids, so Cancel reaches them through `stop`.
 pub fn turns(
     r: &Raster,
     band: usize,
