@@ -2536,6 +2536,8 @@ pub(crate) enum ReadPart {
     Diagrams,
     /// Diagrams that won't show for their layer's aggregation or extrusion (#1596).
     HiddenDiagrams,
+    /// A heat map's own settings read otherwise than saved: what it draws, which a style takes too.
+    HeatMaps,
     Layouts,
     /// The maps' groups, projections, tile layers and attribute values.
     Maps,
@@ -2646,11 +2648,12 @@ impl From<String> for ReadNotice {
 }
 
 /// Every part: a whole project opened.
-pub(crate) const ALL_PARTS: [ReadPart; 7] = [
+pub(crate) const ALL_PARTS: [ReadPart; 8] = [
     ReadPart::AreaExpressions,
     ReadPart::Labels,
     ReadPart::Diagrams,
     ReadPart::HiddenDiagrams,
+    ReadPart::HeatMaps,
     ReadPart::Layouts,
     ReadPart::Maps,
     ReadPart::Items,
