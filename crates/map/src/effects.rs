@@ -125,8 +125,9 @@ pub struct Aggregation {
     pub hexagons: bool,
     /// Bin size in points.
     pub size: f64,
-    /// Drawn as a heat map in place of bins (#882 piece 8b, #2522); `hexagons` and `size` are kept
-    /// for when it is turned back to bins. A project saving one requires `heat-map`.
+    /// Drawn as a heat map in place of bins (#882 piece 8b, #2522). `hexagons` and `size` are kept
+    /// so the Aggregation menu's bins return to them; `layer.aggregation` with a bin shape and no
+    /// `size` takes 24 points. A project saving one requires `heat-map`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub heat: Option<HeatMap>,
 }
