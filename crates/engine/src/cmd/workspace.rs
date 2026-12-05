@@ -253,6 +253,9 @@ pub fn commands() -> Vec<C> {
         C::new("info.infographic", "Infographics", "Home › Inspect", infographic).roles(&[]).effects(crate::policy::Effects::NONE)
             .view()
             .params(r#"{"layer"?: name|id (every visible feature layer when omitted)}"#),
+        C::new("info.chart", "Chart a Layer", "Home › Inspect", super::info_chart::run).roles(&[]).effects(crate::policy::Effects::NONE)
+            .view()
+            .params(r#"{"layer"?: name|id (default: the active layer), "group": the field with a bar per value, "statistic"?: "count"|"sum"|"mean"|"min"|"max" (default: count), "field"?: the numeric field the statistic is of (needed unless it counts; of fields of one name, the first, as "group"), "scope"?: "layer" (the whole layer, the default) | "view" (only the features in view), "bars"?: the most bars, 1 to 100 (default 20)} → {layer, layerId, group, field (null for a count), statistic, scope, extent ([minLon, minLat, maxLon, maxLat] of the view read, null for the whole layer), features (those read: the ones the layer's definition query keeps, in the scope), bars: [{label, value}] (the largest first; those past "bars" gathered in a last "Other" bar; "(blank)" for no value), noNumber (features with no number in the field, left out and said in a notice), outOfRange (bars whose statistic is past a number's range, left out and said in a notice)}"#),
         C::new("info.diagnostics", "Diagnostic Monitor", "Help › Performance", |s, _| Ok(diagnostics(s))).roles(&[]).effects(crate::policy::Effects::NONE).view(),
         // Offline areas.
         C::new("offline.download", "Download Map", "Data › Offline", offline_download).roles(&[]).effects(crate::policy::Effects::NONE)
@@ -778,7 +781,7 @@ pub fn infographic_of(s: &Session, only: Option<&str>) -> Value {
                 v.into_iter().take(5).map(|(k, n)| json!({"value": k, "count": n})).collect()
             })
             .unwrap_or_default();
-        cards.push(json!({"layer": l.name, "count": rows.len(), "numbers": numbers, "category": category.map(|(_, f)| f.name.clone()), "top": top}));
+        cards.push(json!({"layer": l.name, "layerId": l.id, "count": rows.len(), "numbers": numbers, "category": category.map(|(_, f)| f.name.clone()), "top": top}));
     }
     json!({"extent": [e.min_x, e.min_y, e.max_x, e.max_y], "layers": cards})
 }
