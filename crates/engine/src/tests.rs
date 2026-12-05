@@ -58036,6 +58036,14 @@ fn the_rows_of_a_box_keep_their_address_range_and_box() {
     f.run("project.openText", &json!({"text": include_str!("../../../schema/fixtures/grib_rows_source.rgis")})).unwrap();
     let fixture = rustgis_map::RowsOf { url: "https://data.example.org/run/PREC.grb".into(), bytes: [88, 4971], bbox };
     assert_eq!((rows(&f), cells(&f)), (Some(fixture), cells(&s)));
+    // A login binding written into the file's address is no authority here: opened, it is cleared,
+    // as it is from any other address the layer is read from.
+    let fixture_text = include_str!("../../../schema/fixtures/grib_rows_source.rgis");
+    let public = "https://data.example.org/run/PREC.grb";
+    let bound = rustgis_data::login_address::bind("0123456789abcdef", "https://data.example.org", public).unwrap();
+    let mut b = Session::new(Project::default());
+    b.run("project.openText", &json!({"text": fixture_text.replace(public, &bound)})).unwrap();
+    assert_eq!(rows(&b).map(|g| g.url), Some(public.to_string()));
     // A range read whole keeps no box, and needs nothing more of a reader.
     let mut u = Session::new(Project::default());
     u.run("layer.addUrl", &json!({"url": url, "bytes": [0, 87]})).unwrap();

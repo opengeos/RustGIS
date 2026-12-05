@@ -693,11 +693,18 @@ impl Layer {
         Ok(())
     }
 
-    /// The dataset, streamed, raster and time-following Zarr addresses used to read this layer
-    /// again, in that order. Local paths are included; database origins stay password-free.
+    /// The dataset, streamed, raster, time-following Zarr and GRIB rows addresses used to read
+    /// this layer again, in that order. Local paths are included; database origins stay
+    /// password-free.
     pub fn addresses_mut(&mut self) -> impl Iterator<Item = &mut String> {
         self.dataset.source.iter_mut().chain(self.source.iter_mut().filter_map(|source| source.path.as_mut())).chain(
-            self.raster.iter_mut().flat_map(|raster| raster.path.iter_mut().chain(raster.time_zarr.iter_mut().map(|zarr| &mut zarr.store))),
+            self.raster.iter_mut().flat_map(|raster| {
+                raster
+                    .path
+                    .iter_mut()
+                    .chain(raster.time_zarr.iter_mut().map(|zarr| &mut zarr.store))
+                    .chain(raster.rows.iter_mut().map(|rows| &mut rows.url))
+            }),
         )
     }
 
