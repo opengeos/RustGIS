@@ -4243,6 +4243,40 @@ fn a_typed_section_name_or_crs_with_no_box_left_is_dropped() {
     assert!(app.layout.typing.is_empty());
 }
 
+#[test]
+fn moving_the_open_layout_does_not_reopen_format() {
+    let mut app = RustGisApp::with_sample();
+    for name in ["First", "Second"] {
+        app.run("layout.new", json!({"name": name})).unwrap();
+    }
+    let layout = &app.session.project.layouts[app.session.active_layout.unwrap()];
+    app.layout.selected = layout.elements.first().map(|element| element.id);
+    let mut h = format_harness(app);
+    h.run_steps(3);
+    assert_eq!(h.state().ui.right, Some(crate::RightPane::Format));
+    h.state_mut().ui.right = None;
+    h.state_mut().run("layout.move", json!({"name": "Second", "to": 0})).unwrap();
+    h.run_steps(3);
+    assert!(h.state().layout.selected.is_some());
+    assert_eq!(h.state().ui.right, None);
+}
+
+#[test]
+fn nudge_undo_keys_follow_the_layout_when_it_moves() {
+    let mut app = RustGisApp::with_sample();
+    for name in ["First", "Second"] {
+        app.run("layout.new", json!({"name": name})).unwrap();
+    }
+    let active = |app: &RustGisApp| app.session.project.layouts[app.session.active_layout.unwrap()].instance_id();
+    let key = app.layout.nudge_key(active(&app), 1, 0.0);
+    app.run("layout.move", json!({"name": "Second", "to": 0})).unwrap();
+    let same = app.layout.nudge_key(active(&app), 1, 0.2);
+    assert_eq!(same, key);
+    app.run("layout.activate", json!({"name": "First"})).unwrap();
+    let other = app.layout.nudge_key(active(&app), 1, 0.3);
+    assert_ne!(other, key);
+}
+
 /// Text being typed for a layout's element stays that layout's when the layouts change places
 /// (a move, a removal, a copy, an undo), however that came (the app, an agent through the
 /// session itself, a script): it never reaches the element of the same id in the layout now
