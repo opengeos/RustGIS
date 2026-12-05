@@ -343,7 +343,7 @@ pub mod sample_data {
         if built_in.is_empty() || names(&ds) != *built_in {
             return Err("its fields aren't the built-in countries'".into());
         }
-        if !ds.features.iter().all(|f| matches!(f.geometry, Some(Geometry::Polygon(_)))) {
+        if !ds.features.rows().all(|f| matches!(f.geometry(), Some(Geometry::Polygon(_)))) {
             return Err("not every country is a polygon".into());
         }
         Ok(ds)
@@ -606,17 +606,21 @@ pub(crate) struct LabelLayers {
     /// `u32::MAX` marks graphics text and graticule labels, which have no label layer.
     placed: Vec<u32>,
     unplaced: Vec<u32>,
+    /// How many of the first placed labels are graphics text, which is always drawn (kept even
+    /// when the layers are not).
+    fixed: usize,
 }
 
 impl LabelLayers {
     fn of(placement: &Placement, keep: bool) -> Self {
-        if !keep {
-            return Self::default();
-        }
         let fixed = placement.labels.len().saturating_sub(placement.keys.len());
+        if !keep {
+            return Self { fixed, ..Self::default() };
+        }
         Self {
             placed: std::iter::repeat_n(u32::MAX, fixed).chain(placement.keys.iter().map(|(key, _)| key.0)).collect(),
             unplaced: placement.unplaced_layers.clone(),
+            fixed,
         }
     }
 }
@@ -755,7 +759,7 @@ fn world_of(wv: sample_data::View) -> &'static Vec<Geometry> {
         log::warn!("the world outline of a worldview not at hand was asked for");
         return &NONE;
     };
-    cell.get_or_init(|| ds.features.iter().filter_map(|f| f.geometry.as_ref()).map(|g| g.map_coords(&lonlat_to_merc)).collect())
+    cell.get_or_init(|| ds.features.rows().filter_map(|f| f.geometry()).map(|g| g.map_coords(&lonlat_to_merc)).collect())
 }
 
 /// Reads a view's countries and builds its world outline for the flat map and the globe ahead of
@@ -2517,7 +2521,7 @@ fn render_pass(
             }
             let Some(source) = layer.source.as_ref().and_then(|s| s.chunk_source()) else { continue };
             let ids: std::collections::HashSet<u64> =
-                layer.selection.iter().filter_map(|r| layer.dataset.features.get(*r).map(|f| f.id)).collect();
+                layer.selection.iter().filter_map(|r| layer.dataset.features.row(*r).map(|f| f.id())).collect();
             let mut features = Vec::new();
             let result = visit_complete(source.as_ref(), &mut |chunk| snapshot_budget.append(&mut features, chunk));
             if let Err(e) = result {
@@ -2530,9 +2534,9 @@ fn render_pass(
             if let Some(source) = map.layer_mut(layer.id).and_then(|l| l.source.as_mut()) {
                 source.clear_whole_draw_error();
             }
-            layer.selection = features.iter().enumerate().filter_map(|(r, f)| ids.contains(&f.id).then_some(r)).collect();
-            layer.source = None;
             layer.dataset.features = features.into();
+            layer.selection = layer.dataset.features.rows().enumerate().filter_map(|(r, f)| ids.contains(&f.id()).then_some(r)).collect();
+            layer.source = None;
             // Held as the source gives them, in its own system.
             layer.dataset.held_in = source.coord_crs();
             layer.clear_cache();
@@ -2970,9 +2974,12 @@ impl From<(PlacedLabel, f64, rustgis_map::LabelKey)> for Candidate {
 /// others keep off it.
 const PLACED_FIRST: u8 = u8::MAX;
 
+/// The key of a graphic's text among a tilted view's candidates.
+const GRAPHIC_TEXT_KEY: rustgis_map::LabelKey = (u32::MAX, u64::MAX, 0, 0);
+
 /// A fixed label (a graphic's text) as a tilted view places it: before every other.
 fn fixed_candidate(label: PlacedLabel) -> Candidate {
-    Candidate { weight: PLACED_FIRST, ..(label, f64::MAX, (u32::MAX, u64::MAX, 0, 0)).into() }
+    Candidate { weight: PLACED_FIRST, ..(label, f64::MAX, GRAPHIC_TEXT_KEY).into() }
 }
 
 /// A tile style's label, placed after every layer's own: the lightest weight, and a priority
@@ -3839,7 +3846,11 @@ fn place_tilted_labels(map: &Map, view: &View, gathered: impl Into<Gathered>, gr
         groups.push(candidate);
     }
     let (w, h) = (view.width as f32, view.height as f32);
-    place_labels_with_previews(groups, Vec::new(), obstacles, w, h, false, map.label_display.show_unplaced)
+    // Graphics text is always drawn: fixed, as in a flat frame, so it stays first among the placed
+    // labels (`LabelLayers::fixed`) for what filters them after (#3359).
+    let (fixed, groups): (Vec<_>, Vec<_>) = groups.into_iter().partition(|c| c.key == GRAPHIC_TEXT_KEY);
+    let fixed = fixed.into_iter().map(|c| c.label).collect();
+    place_labels_with_previews(groups, fixed, obstacles, w, h, false, map.label_display.show_unplaced)
 }
 
 /// Whether a turned or tilted `view` of `map` may be drawn on the GPU ([`gpu_turned`]): only
@@ -3919,9 +3930,9 @@ fn raise_labels(map: &Map, view: &View, candidates: &mut [Candidate]) {
         // The row it was offered from while its feature is there, else looked up by id; one not
         // among them, as a streamed layer's, rises by the height no field gives.
         let row = Some(offered)
-            .filter(|&r| features.get(r).is_some_and(|f| f.id == fid))
+            .filter(|&r| features.row(r).is_some_and(|f| f.id() == fid))
             .or_else(|| {
-                let by_id = rows.entry(id).or_insert_with(|| features.iter().enumerate().map(|(r, f)| (f.id, r)).collect());
+                let by_id = rows.entry(id).or_insert_with(|| features.rows().enumerate().map(|(r, f)| (f.id(), r)).collect());
                 by_id.get(&fid).copied()
             })
             .unwrap_or(usize::MAX);
@@ -4401,7 +4412,7 @@ fn upright_markers_with(map: &mut Map, view: &View, margin: f64, env: &Env) -> V
                 _ => continue,
             };
             let lonlat = clip.and_then(|_| {
-                let own = layer.dataset.features.get(row).and_then(|f| f.geometry.as_ref())?.extent();
+                let own = layer.dataset.features.geometry(row)?.extent();
                 Some(to_lonlat.as_ref().map_or(rustgis_geom::Extent::EMPTY, |t| t.feature_extent(&own)))
             });
             #[expect(
@@ -5163,12 +5174,7 @@ pub(crate) fn within_view_distance(rows: &mut [bool], dataset: &rustgis_data::Da
     let to = dataset.lonlat_conversion().ok();
     for (r, keep) in rows.iter_mut().enumerate() {
         if *keep {
-            let e = dataset
-                .features
-                .get(r)
-                .and_then(|f| f.geometry.as_ref())
-                .and_then(|g| to.as_ref().map(|t| t.feature_extent(&g.extent())))
-                .filter(|e| !e.is_empty());
+            let e = dataset.features.geometry(r).and_then(|g| to.as_ref().map(|t| t.feature_extent(&g.extent()))).filter(|e| !e.is_empty());
             *keep = e.is_some_and(|e| {
                 let near = Coord::new(centre.x.clamp(e.min_x, e.max_x), centre.y.clamp(e.min_y, e.max_y));
                 rustgis_geom::haversine_m(centre, near) <= d
@@ -6086,7 +6092,7 @@ fn render_frame(
         // Only selected geometry is retained; paint directly after the whole layer to avoid
         // a second full-size canvas and transparent-intermediate rounding differences.
         let selected_order: std::collections::HashMap<u64, usize> = if complete_source {
-            layer.selection.iter().enumerate().filter_map(|(rank, row)| layer.dataset.features.get(*row).map(|f| (f.id, rank))).collect()
+            layer.selection.iter().enumerate().filter_map(|(rank, row)| layer.dataset.features.row(*row).map(|f| (f.id(), rank))).collect()
         } else {
             Default::default()
         };
@@ -6199,14 +6205,14 @@ fn render_frame(
             let styler = layer.styler_with(chunk_style_env);
             // A label is named by its feature's id, not its row: a lock holds through edits that
             // move rows (#1046).
-            let label_id = |row: usize| layer.dataset.features.get(row).map_or(row as u64, |f| f.id);
+            let label_id = |row: usize| layer.dataset.features.row(row).map_or(row as u64, |f| f.id());
             let (labels, selection, ds_ptr) = (&layer.labels, &layer.selection, &layer.dataset);
             // The globe draws the lon/lat geometry itself (a layer held in another system, its
             // copy in longitude/latitude); the flat map its Web Mercator copy.
             let geoms: Vec<Option<&Geometry>> = if globe.is_some() && ds_ptr.coord_crs() != rustgis_data::raster::Crs::LonLat {
                 layer.lonlat_cache().iter().map(Option::as_ref).collect()
             } else if globe.is_some() {
-                ds_ptr.features.iter().map(|f| f.geometry.as_ref()).collect()
+                ds_ptr.features.rows().map(|f| f.geometry()).collect()
             } else if display_only {
                 layer.display_cache().map_or(&[][..], |(g, _)| g).iter().map(Option::as_ref).collect()
             } else {
@@ -6220,11 +6226,7 @@ fn render_frame(
                 // Projected and thinned at once from longitude/latitude rows; from any other
                 // system, the projected geometry is thinned.
                 if matches!(flat, rustgis_map::projection::Flat::Mercator) && ds_ptr.coord_crs() == rustgis_data::raster::Crs::LonLat {
-                    ds_ptr
-                        .features
-                        .iter()
-                        .map(|f| f.geometry.as_ref().map(|g| rustgis_map::lod::project_thinned(g, &flat, tolerance)))
-                        .collect()
+                    ds_ptr.features.rows().map(|f| f.geometry().map(|g| rustgis_map::lod::project_thinned(g, &flat, tolerance))).collect()
                 } else {
                     geoms.iter().map(|g| g.map(|g| rustgis_map::lod::thin(g, tolerance))).collect()
                 }
@@ -6634,7 +6636,7 @@ fn render_frame(
                     // highlight must too — tessellated here, the layer's later-flushed Image would
                     // draw over it (the CPU path draws highlights over the layer).
                     if complete_source {
-                        let rank = ds_ptr.features.get(*row).and_then(|f| selected_order.get(&f.id)).copied().unwrap_or(usize::MAX);
+                        let rank = ds_ptr.features.row(*row).and_then(|f| selected_order.get(&f.id())).copied().unwrap_or(usize::MAX);
                         let (symbol, strokes) = styler.style(*row);
                         highlights.push((rank, (**g).clone(), symbol, styler.marks(*row, strokes).to_vec(), styler.marker_turn(*row)));
                     } else if gpu_done && mesh::collect_highlight(&mut cmds, g, &styler.symbol(*row), ctx.ppp, map_per_px).is_ok() {
@@ -7163,7 +7165,7 @@ fn render_frame(
                             None => ctx.cull.intersects(&e),
                         }
                     };
-                    let fid = layer.dataset.features.get(row).map(|f| f.id);
+                    let fid = layer.dataset.features.row(row).map(|f| f.id());
                     // (Its class's clause read only for a feature with a label moved.)
                     let moved_here = || {
                         any_moved
@@ -8683,7 +8685,7 @@ fn layer_masks(
                         if ctx.globe.is_some() {
                             // In longitude/latitude: its copy there when it is held in another system.
                             if ml.lonlat_in().is_empty() {
-                                ml.dataset.features.iter().filter_map(|f| f.geometry.as_ref()).for_each(&mut add);
+                                ml.dataset.features.rows().filter_map(|f| f.geometry()).for_each(&mut add);
                             } else {
                                 ml.lonlat_cache().iter().flatten().for_each(&mut add);
                             }
@@ -9403,7 +9405,7 @@ fn square_lines(
         // Else read in longitude/latitude; a feature that can't be given there squares nothing
         // (nor any, in a system that can't be converted), as the map draws none of it.
         let Ok(to) = layer.dataset.shown_conversion() else { continue };
-        for g in layer.dataset.features.iter().filter_map(|f| rustgis_data::Dataset::converted_to_lonlat(&to, f.geometry.as_ref()?)) {
+        for g in layer.dataset.features.rows().filter_map(|f| rustgis_data::Dataset::converted_to_lonlat(&to, f.geometry()?)) {
             let (parts, rings): (Vec<&Vec<Coord>>, bool) = match &*g {
                 Geometry::Line(parts) => (parts.iter().collect(), false),
                 Geometry::Polygon(polys) => (polys.iter().flatten().collect(), true),
@@ -11038,6 +11040,51 @@ fn render_drawing_inner(map: &mut Map, view: &View, failed_source: &mut Option<u
     pm.into_drawing().ok_or_else(|| "could not complete the drawing".to_string())
 }
 
+/// Leaves out the placed `labels`, and the red `unplaced` previews, whose text would fall under any
+/// of the `over` boxes (points: left, top, right, bottom), such as a layout frame's grid labels
+/// (#3359), `layers` kept in step. A label left out for want of room is thinning, as on any map,
+/// not a loss. Only the label's text is tested, with its padding and halo ([`label_boxes`]). Two
+/// kinds of placed label stay: graphics text, which is always drawn (the first `layers.fixed`), and
+/// a label whose icon, already drawn into the map, shows only with its text; a label whose text is
+/// optional loses just the text. The labels the filter leaves out free no room for others: the
+/// placement is done.
+pub(crate) fn leave_out_labels_over(
+    labels: &mut Vec<PlacedLabel>,
+    unplaced: &mut Vec<PlacedLabel>,
+    layers: &mut LabelLayers,
+    over: &[[f32; 4]],
+) {
+    leave_out_over(labels, &mut layers.placed, over, layers.fixed, true);
+    leave_out_over(unplaced, &mut layers.unplaced, over, 0, false);
+}
+
+/// [`leave_out_labels_over`] for one list of labels and its layer ids, which run alongside the
+/// labels when they are kept at all: the first `fixed` labels stay, and so do those with an icon
+/// that needs their text when `icons_drawn`.
+fn leave_out_over(labels: &mut Vec<PlacedLabel>, ids: &mut Vec<u32>, over: &[[f32; 4]], fixed: usize, icons_drawn: bool) {
+    if over.is_empty() {
+        return;
+    }
+    let keep: Vec<bool> = labels
+        .iter()
+        .enumerate()
+        .map(|(at, l)| {
+            let under = |b: &[f32; 4]| over.iter().any(|o| b[0] < o[2] && o[0] < b[2] && b[1] < o[3] && o[1] < b[3]);
+            let whole = at < fixed || (icons_drawn && l.icon.is_some() && !l.collide.text_optional);
+            whole || !label_boxes(l).0.iter().any(under)
+        })
+        .collect();
+    if keep.iter().all(|k| *k) {
+        return;
+    }
+    if ids.len() == labels.len() {
+        let mut at = keep.iter();
+        ids.retain(|_| at.next().copied().unwrap_or(true));
+    }
+    let mut at = keep.iter();
+    labels.retain(|_| at.next().copied().unwrap_or(true));
+}
+
 /// A map layer's name as a recording's layer is named (#1815): a layer with none is named after
 /// its id, as a layout element with none is after its kind.
 fn layer_name(layer: &rustgis_map::Layer) -> String {
@@ -11346,6 +11393,36 @@ mod tests {
             glyphs: Vec::new(),
             background: None,
         }
+    }
+
+    /// Labels under a layout grid's labels are left out (#3359), each layer id kept with its label;
+    /// a label at no place, or none to leave out, changes nothing.
+    #[test]
+    fn labels_under_boxes_are_left_out_with_their_layers() {
+        let over = [[0.0, 0.0, 30.0, 30.0]];
+        let mut labels = vec![label("Under", 10.0, None, 0.0), label("Clear", 200.0, None, 0.0)];
+        let mut unplaced = vec![label("Under", 10.0, None, 0.0), label("Clear", 200.0, None, 0.0)];
+        let mut layers = LabelLayers { placed: vec![1, 2], unplaced: vec![3, 4], ..Default::default() };
+        leave_out_labels_over(&mut labels, &mut unplaced, &mut layers, &over);
+        assert_eq!(labels.iter().map(|l| l.text.as_str()).collect::<Vec<_>>(), ["Clear"]);
+        assert_eq!(unplaced.iter().map(|l| l.text.as_str()).collect::<Vec<_>>(), ["Clear"]);
+        assert_eq!((layers.placed, layers.unplaced), (vec![2], vec![4]));
+        // Graphics text (the first `fixed`) stays, whatever is over it.
+        let mut labels = vec![label("Under", 10.0, None, 0.0), label("Under", 12.0, None, 0.0)];
+        let mut layers = LabelLayers { placed: vec![u32::MAX, 2], fixed: 1, ..Default::default() };
+        leave_out_labels_over(&mut labels, &mut Vec::new(), &mut layers, &over);
+        assert_eq!((labels.len(), layers.placed), (1, vec![u32::MAX]));
+        // Layers not kept (an empty list) stay empty; no boxes leave every label.
+        let mut labels = vec![label("Under", 10.0, None, 0.0), label("Clear", 200.0, None, 0.0)];
+        let mut layers = LabelLayers::default();
+        leave_out_labels_over(&mut labels, &mut Vec::new(), &mut layers, &[]);
+        assert_eq!(labels.len(), 2);
+        leave_out_labels_over(&mut labels, &mut Vec::new(), &mut layers, &over);
+        assert!(layers.placed.is_empty() && labels.len() == 1);
+        // Hostile places and boxes: kept, no panic.
+        let mut labels = vec![label("Lost", f32::NAN, None, 0.0), label("Far", f32::INFINITY, None, f32::NAN)];
+        leave_out_labels_over(&mut labels, &mut Vec::new(), &mut LabelLayers::default(), &[[f32::NAN, 0.0, f32::INFINITY, 1e30]]);
+        assert_eq!(labels.len(), 2);
     }
 
     #[cfg(not(target_arch = "wasm32"))]
