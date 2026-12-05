@@ -59,6 +59,7 @@ impl Session {
         if let Some(message) = crate::cmd::design::display_area_messages(shown.into_iter()) {
             self.notify(message, false);
         }
+        // Then what the copy's reads noted, now the layers hold it.
         self.notice_landed_pixels();
     }
 }

@@ -2131,8 +2131,9 @@ impl SourceLayer {
     /// give, their other notes and a failure. One this layer hadn't opened yet, or whose open the
     /// copy took first, takes what that open gave the copy; nothing is taken from a copy of another
     /// opening, or made before this one's read notes were forgotten. A read that worked on the copy
-    /// clears a failure kept here. Whether the copy holds a window that neither this layer nor an
-    /// earlier copy of it showed, whose features are still to be looked at.
+    /// clears a failure kept here. Whether the copy holds a window whose features are still to be
+    /// looked at: neither the one this layer holds nor the last one a copy gave. As with the map
+    /// view's own reads, a window come back to after another is looked at again.
     pub fn take_noted(&mut self, copy: &mut SourceLayer) -> bool {
         if self.forgotten != copy.forgotten {
             return false;
