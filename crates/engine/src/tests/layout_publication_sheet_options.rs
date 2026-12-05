@@ -197,6 +197,13 @@ fn an_inset_keeps_the_old_globe_it_is_asked_to_draw() {
     let old = frame(&first, "Locator").0;
     s.run("layout.remove", &json!({"name": first.name})).unwrap();
     let maps = s.project.maps.len();
+    // What the command says it reads ahead: the old globe once, as the inset's map, and a new globe.
+    let p = json!({"locator": ["inset", "globe"], "locatorMap": old});
+    let spec = crate::cmd::all().into_iter().find(|c| c.id == "layout.publication").unwrap();
+    let inputs = spec.inputs.unwrap()(&crate::cmd::InputSource::input_context(&s), &p).unwrap();
+    let old_id = s.project.maps.iter().find(|m| m.name == old).unwrap().instance_id();
+    assert_eq!(inputs.maps.iter().filter(|m| **m == old_id).count(), 1, "{:?}", inputs.maps);
+    assert_eq!(inputs.state, json!({"locator": "new map"}));
     let (r, l) = publish(&mut s, json!({"locator": ["inset", "globe"], "locatorMap": old})).unwrap();
     assert_eq!(frame(&l, "Locator Inset").0, old, "{r}");
     assert_ne!(frame(&l, "Locator Globe").0, old, "{r}");
