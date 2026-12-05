@@ -168,6 +168,16 @@ fn check_name(name: &str) -> Result<(), String> {
 const NUMBERS: &[&str] =
     &["azimuth", "altitude", "zFactor", "shadow", "shadowSoftness", "sky", "fill", "ambient", "aerial", "terrain", "generalize", "texture"];
 
+/// The lights `raster.symbology` clamps into a range, with it: a preset outside it is refused.
+const CLAMPED: &[(&str, f64, f64)] = &[
+    ("altitude", 0.0, 90.0),
+    ("zFactor", 0.001, 1000.0),
+    ("shadow", 0.0, 1.0),
+    ("sky", 0.0, 1.0),
+    ("fill", 0.0, 1.0),
+    ("ambient", 0.0, 1.0),
+];
+
 /// The keys an object setting of a preset holds: `flats` and `rock`, with their defaults.
 fn object_defaults(key: &str) -> Option<Vec<(&'static str, Value)>> {
     match key {
@@ -239,6 +249,14 @@ fn apply(s: &mut Session, p: &Value) -> CmdResult {
         let number = |v: &Value| v.is_number() || v.as_str().is_some_and(|t| t.trim().parse::<f64>().is_ok_and(f64::is_finite));
         if NUMBERS.contains(key) && !value.is_null() && !number(&value) {
             return Err(format!("relief preset \"{label}\": \"{key}\" must be a number, or null for its default"));
+        }
+        // Lights `raster.symbology` would clamp without a word are refused by name outside their
+        // range, as the others (aerial, texture, …) are, so the light applied is the one named.
+        if let Some((lo, hi)) = CLAMPED.iter().find(|(k, ..)| k == key).map(|(_, lo, hi)| (*lo, *hi)) {
+            let v = value.as_f64().or_else(|| value.as_str().and_then(|t| t.trim().parse::<f64>().ok()));
+            if v.is_some_and(|v| !(lo..=hi).contains(&v)) {
+                return Err(format!("relief preset \"{label}\": \"{key}\" must be from {lo} to {hi}, or null for its default"));
+            }
         }
         if *key == "balanced" && !value.is_null() && !value.is_boolean() {
             return Err(format!("relief preset \"{label}\": \"balanced\" must be true or false, or null for its default"));

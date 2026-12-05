@@ -8971,6 +8971,12 @@ fn relief_presets_refuse_lights_that_arent_numbers_and_reach_scripts() {
             assert!(e.contains(&format!("\"{key}\"")) && e.contains("must be a number"), "{key} {junk}: {e}");
         }
     }
+    for (key, out) in
+        [("altitude", json!(120)), ("shadow", json!(1.5)), ("sky", json!(-0.1)), ("zFactor", json!(0)), ("ambient", json!("2"))]
+    {
+        let e = s.run("raster.reliefPreset", &json!({"preset": "x", "settings": { key: out }})).unwrap_err();
+        assert!(e.contains(&format!("\"{key}\" must be from")), "{key}: {e}");
+    }
     for junk in [json!(2), json!([true]), json!({"on": true}), json!("yes")] {
         let e = s.run("raster.reliefPreset", &json!({"preset": "x", "settings": {"balanced": junk}})).unwrap_err();
         assert!(e.contains("\"balanced\"") && e.contains("true or false"), "{junk}: {e}");
