@@ -1651,13 +1651,15 @@ MIIE
         assert_eq!(saved["favourites"][1]["address"], "/b.gpkg");
         assert_eq!(saved["favourites"][2], future);
         assert_eq!(saved["recent"][1]["opened"], 3);
-        // A source that is no longer recent, or that is forgotten, takes its fields along.
+        // An evicted recent source keeps newer fields in overflow. Forgetting removes its fields.
         for i in 0..MAX_RECENT {
             s.note(Source { kind: "file".into(), address: format!("/{i}.csv"), ..Source::default() });
         }
         s.forget("favourites", "file", "/a.gpkg").unwrap();
-        assert!(!s.to_json().contains("opened") && !s.to_json().contains("pinned"));
-        assert!(s.to_json().contains("gs://b/a.tif"));
+        let saved: Value = serde_json::from_str(&s.to_json()).unwrap();
+        assert_eq!(saved["recent"][MAX_RECENT]["address"], "/r.csv");
+        assert_eq!(saved["recent"][MAX_RECENT]["opened"], 3);
+        assert!(!s.to_json().contains("pinned") && s.to_json().contains("gs://b/a.tif"));
 
         for whole in ["[1]", r#"{"favourites": {"a": 1}}"#] {
             let mut s = Sources::default();
@@ -1777,7 +1779,8 @@ MIIE
         s.note(Source { kind: "file".into(), address: format!("/{MAX_RECENT}.csv"), ..Source::default() });
         let saved: Value = serde_json::from_str(&Sources::from_json(&s.to_json()).to_json()).unwrap();
         assert_eq!(saved["recent"][0]["future"], json!(MAX_RECENT), "{saved}");
-        assert_eq!(saved["recent"].as_array().map(Vec::len), Some(MAX_RECENT));
+        assert_eq!(saved["recent"].as_array().map(Vec::len), Some(MAX_RECENT + 1));
+        assert_eq!(saved["recent"][MAX_RECENT]["future"], json!(MAX_RECENT - 1));
         // The same by merge: the session lists a source the stored preference kept past the limit.
         let mut s = Sources::default();
         s.note(Source { kind: "file".into(), address: format!("/{MAX_RECENT}.csv"), ..Source::default() });
