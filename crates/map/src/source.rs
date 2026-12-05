@@ -2129,15 +2129,6 @@ impl SourceLayer {
         self.display_read_said = self.reads;
     }
 
-    /// Takes only the source `copy` opened, for a layer still to open it or to take that open:
-    /// all that a copy made before the project changed gives back, as what its reads noted may no
-    /// longer hold and a new copy reads again.
-    pub fn take_opened(&mut self, copy: &mut SourceLayer) {
-        if copy.handle.is_some() {
-            self.take_open(copy);
-        }
-    }
-
     /// Takes what the open of `copy` gave it, when this layer hadn't opened its source, or waits
     /// for an open the copy took first.
     fn take_open(&mut self, copy: &mut SourceLayer) {
@@ -2213,8 +2204,9 @@ impl SourceLayer {
             _ => {}
         }
         let Some(read) = copy.window.as_ref().map(WindowKey::from) else { return false };
-        // A failed read shows no features; a refused row numbering keeps them.
-        if !areas || (copy.error.is_some() && !copy.row_order_refused) {
+        // A failed read shows no features; one whose row numbering alone was refused keeps them.
+        // The refusal is the failure then: it stays marked through later reads that fail.
+        if !areas || copy.error.as_deref().is_some_and(|e| e != window::ROW_ORDER_REFUSAL) {
             return false;
         }
         let noted = Some((read, copy.query.clone()));
@@ -2782,14 +2774,23 @@ mod tests {
     /// looked at.
     #[test]
     fn only_a_window_read_for_areas_is_marked_as_looked_at() {
-        for (areas, error) in [(true, Some("gone".to_string())), (false, None)] {
+        // A numbering refusal stays through a later read that fails, which showed nothing.
+        for (areas, error, refused) in
+            [(true, Some("gone".to_string()), false), (false, None, false), (true, Some("gone".to_string()), true)]
+        {
             let mut live = super::SourceLayer::default();
             let mut copy = live.clone();
-            (copy.window, copy.reads, copy.error) = (Some(a_window(0.0)), 1, error.clone());
+            (copy.window, copy.reads, copy.error, copy.row_order_refused) = (Some(a_window(0.0)), 1, error.clone(), refused);
             assert!(!live.take_noted(&mut copy, areas), "areas: {areas}, error: {error:?}");
             live.clear_error();
             assert!(looks(&mut live, a_window(0.0), 1), "areas: {areas}, error: {error:?}");
         }
+        // The refusal itself keeps the rows the read gave.
+        let mut live = super::SourceLayer::default();
+        let mut copy = live.clone();
+        (copy.window, copy.reads, copy.row_order_refused) = (Some(a_window(0.0)), 1, true);
+        copy.error = Some(super::window::ROW_ORDER_REFUSAL.into());
+        assert!(live.take_noted(&mut copy, true));
     }
 
     /// A window the layer holds as a failed read, or by another query, showed it nothing of the

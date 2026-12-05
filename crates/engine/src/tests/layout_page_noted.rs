@@ -254,7 +254,7 @@ fn nothing_noted_is_taken_from_a_copy_made_before_a_write_that_was_undone() {
 }
 
 #[test]
-fn a_copy_made_before_a_command_gives_back_only_the_source_it_opened() {
+fn a_copy_made_before_a_command_gives_back_nothing() {
     let dir = Dir::new("stale-open");
     let saved = streamed(&shapefile(&dir, true));
     let project: Project = serde_json::from_value(serde_json::to_value(&saved.project).unwrap()).unwrap();
@@ -264,7 +264,7 @@ fn a_copy_made_before_a_command_gives_back_only_the_source_it_opened() {
     command(&mut s, |_| {});
     let mark = s.notice_mark();
     s.land_noted(&mut copy);
-    assert!(s.project.maps[0].layers[0].source.as_ref().unwrap().is_open());
+    assert!(!s.project.maps[0].layers[0].source.as_ref().unwrap().is_open());
     assert_eq!(said(&s, mark, "aren't dates"), 0);
     page(&mut s);
     assert_eq!(said(&s, mark, "aren't dates"), 1);
