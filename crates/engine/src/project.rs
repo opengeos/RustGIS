@@ -184,6 +184,7 @@ pub const CAPABILITIES: &[&str] = &[
     PROJECT_OPEN_LAYOUT,
     "label-obstacles",
     LINE_WIDTH_BY_CAPABILITY,
+    HEAT_MAP,
     "raster-relief-preset",
 ];
 /// An offline area keeping the versions that lost a sync or a Bring Back
@@ -199,6 +200,9 @@ pub(crate) const PROJECT_CRS: &str = "project-crs";
 /// A project saved with a layout open (`Project::open_layout`, #3446): an older reader would
 /// save it again without it.
 pub(crate) const PROJECT_OPEN_LAYOUT: &str = "project-open-layout";
+/// A point layer drawn as a heat map (`Aggregation::heat`, #882 piece 8b): an older reader would
+/// draw it as bins and save it so.
+pub(crate) const HEAT_MAP: &str = "heat-map";
 /// A layer or table keeping the explicit encoding used to read its dBASE text.
 pub(crate) const DBF_ENCODING: &str = "dbf-encoding";
 /// Independent marker sizes alongside classified point colours (`Layer::size_by`).
@@ -2533,6 +2537,8 @@ pub(crate) enum ReadPart {
     Diagrams,
     /// Diagrams that won't show for their layer's aggregation or extrusion (#1596).
     HiddenDiagrams,
+    /// A heat map's own settings read otherwise than saved: what it draws, which a style takes too.
+    HeatMaps,
     Layouts,
     /// The maps' groups, projections, tile layers and attribute values.
     Maps,
@@ -2643,11 +2649,12 @@ impl From<String> for ReadNotice {
 }
 
 /// Every part: a whole project opened.
-pub(crate) const ALL_PARTS: [ReadPart; 7] = [
+pub(crate) const ALL_PARTS: [ReadPart; 8] = [
     ReadPart::AreaExpressions,
     ReadPart::Labels,
     ReadPart::Diagrams,
     ReadPart::HiddenDiagrams,
+    ReadPart::HeatMaps,
     ReadPart::Layouts,
     ReadPart::Maps,
     ReadPart::Items,
