@@ -251,8 +251,6 @@ pub fn commands() -> Vec<C> {
             };
             proj.name = name;
             super::project::reset_to(s, proj);
-            // What it holds that a Shaded Relief can't draw is set and said as when a project opens.
-            super::raster::say_relief_out_of_range(s, 0..s.project.maps.len(), |_| true);
             named.say(s, "the template");
             s.path = None;
             super::connections::resolve_project(s);

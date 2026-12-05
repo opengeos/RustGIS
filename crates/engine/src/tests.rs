@@ -8759,12 +8759,12 @@ fn shaded_relief_keeps_its_coloured_light() {
     let mut t = Session::new(Project::default());
     crate::cmd::project::reset_to(&mut t, Project::from_json(&text).unwrap());
     assert_eq!(colours(&t), (None, Some("#95A7BB".into())));
-    // Opened as a custom template, the same.
+    // Opened as a custom template, the same, once: `reset_to` runs the repairs on every route.
     let mut templated = Session::new(Project::default());
     templated.run("project.fromTemplate", &json!({"text": text})).unwrap();
     assert_eq!(colours(&templated), (None, Some("#95A7BB".into())));
     assert_eq!(repaired(&templated).len(), 1, "{:?}", repaired(&templated));
-    // Opened as peer text (a paste, an embedder) it is repaired and said the same way.
+    // Opened as peer text (a paste, an embedder) it is repaired and said the same way, once.
     let mut peer = Session::new(Project::default());
     peer.open_peer_text(crate::Peer::Embedder, &text).unwrap();
     assert_eq!(colours(&peer), (None, Some("#95A7BB".into())));
