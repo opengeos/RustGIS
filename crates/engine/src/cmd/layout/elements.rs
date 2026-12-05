@@ -468,11 +468,9 @@ pub(in crate::cmd::layout) fn add_element(s: &mut Session, p: &Value) -> CmdResu
     }
     // "unitLabel": null too, as layout.update refuses it, since it means something on a scale bar.
     // But a grid's "labelPosition" is its own (#3847): inside or outside its frame.
-    let bars = |k: &&str| *k != "fit" && !(kind == "grid" && *k == "labelPosition");
+    let bar_detail = |k: &str| k != "fit" && !(kind == "grid" && k == "labelPosition");
     if kind != "scaleBar"
-        && (SCALE_BAR_KEYS.iter().filter(|k| bars(k)).any(|k| gives(p, k))
-            || p.get("unitLabel").is_some()
-            || p.get("divisionValue").is_some())
+        && (SCALE_BAR_KEYS.iter().any(|k| bar_detail(k) && gives(p, k)) || p.get("unitLabel").is_some() || p.get("divisionValue").is_some())
     {
         return Err(ONLY_SCALE_BAR_DETAILS.into());
     }
