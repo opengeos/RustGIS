@@ -4791,6 +4791,7 @@ mod tests {
     #[test]
     fn cog_overviews_require_matching_sample_counts() {
         use super::super::cog::{self, Parse, Sparse};
+        use crate::loss::LossCode;
         for full in [3, 4] {
             for overview in [3, 4] {
                 let bytes = rgb_tiled_samples(&[(40, 16, full), (20, 16, overview)], 8, 1, |b, x, y| (b * 10 + x + y) as u16);
@@ -4800,16 +4801,18 @@ mod tests {
                     assert_eq!(layout.levels.len(), 2);
                     assert_eq!(layout.bands, usize::from(full));
                     assert!(!layout.discarded_overviews);
-                    assert!(layout.lost.iter().all(|n| !n.contains("overview(s)")), "{:?}", layout.lost);
+                    assert!(layout.lost.is_empty(), "{:?}", layout.lost);
                 } else {
                     // The overview is left out, and said; the full image is still read.
                     let Parse::Done(layout) = cog::layout(&whole).unwrap() else { panic!("not a COG") };
                     assert_eq!((layout.levels.len(), layout.bands), (1, usize::from(full)));
                     assert!(layout.discarded_overviews);
                     assert!(
-                        layout.lost.iter().any(|n| n.contains(&format!(
-                            "1 overview(s) with samples per pixel or an alpha sample other than the full image's ({full})"
-                        )) && n.contains(&format!("image 1 ({overview})"))),
+                        layout.lost.iter().any(|n| n.loss == Some(LossCode::DroppedFeature)
+                            && n.contains(&format!(
+                                "1 overview(s) with samples per pixel or an alpha sample other than the full image's ({full})"
+                            ))
+                            && n.contains(&format!("image 1 ({overview})"))),
                         "{:?}",
                         layout.lost
                     );
@@ -4838,7 +4841,9 @@ mod tests {
         let Parse::Done(layout) = cog::layout(&whole).unwrap() else { panic!("not a COG") };
         assert_eq!(layout.levels.iter().map(|l| l.width).collect::<Vec<_>>(), [40, 20]);
         assert!(
-            layout.lost.iter().any(|n| n.contains("1 image(s) not smaller than the full image") && n.contains("image 1 (40 × 40)")),
+            layout.lost.iter().any(|n| n.loss == Some(LossCode::DroppedFeature)
+                && n.contains("1 image(s) not smaller than the full image")
+                && n.contains("image 1 (40 × 40)")),
             "{:?}",
             layout.lost
         );
@@ -4849,7 +4854,9 @@ mod tests {
         let Parse::Done(layout) = cog::layout(&whole).unwrap() else { panic!("not a COG") };
         assert_eq!(layout.levels.iter().map(|l| l.width).collect::<Vec<_>>(), [40, 20]);
         assert!(
-            layout.lost.iter().any(|n| n.contains("1 overview(s) as wide as one already kept") && n.contains("image 2 (20 × 20)")),
+            layout.lost.iter().any(|n| n.loss == Some(LossCode::DroppedFeature)
+                && n.contains("1 overview(s) as wide as one already kept")
+                && n.contains("image 2 (20 × 20)")),
             "{:?}",
             layout.lost
         );
@@ -5041,7 +5048,9 @@ mod tests {
             layout
         };
         let l = layout(masked_rgb(1));
-        assert_eq!(l.lost, ["1 transparency mask(s) aren't applied when tiles are read in place: masked pixels draw as stored"]);
+        assert_eq!(l.lost.len(), 1, "{:?}", l.lost);
+        assert!(l.lost[0].contains("1 transparency mask(s) aren't applied"), "{:?}", l.lost);
+        assert_eq!(l.lost[0].loss, Some(crate::loss::LossCode::DroppedTransparencyMask));
         let plain = layout(rgb_tiled_samples(&[(32, 16, 3)], 8, 1, |b, _, _| b as u16));
         assert!(plain.lost.is_empty(), "{:?}", plain.lost);
     }

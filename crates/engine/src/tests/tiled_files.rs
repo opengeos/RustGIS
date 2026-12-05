@@ -172,6 +172,33 @@ fn adding_the_same_tiff_preserves_only_the_current_shared_header() {
     assert!(raster(&s, "checks (4)").tiled);
 }
 
+#[test]
+fn read_ahead_does_not_land_a_retired_tiff_header() {
+    use crate::cmd::reads::{read_ahead, read_land};
+    use crate::render::rustgis_tiles::cog;
+    use rustgis_data::raster::cog::example;
+
+    let d = dir("retired-header");
+    let path = d.join("grid.tif");
+    let path = path.to_str().unwrap();
+    std::fs::write(path, example(64, 16)).unwrap();
+    let params = json!({"path": path});
+    let mut s = Session::new(Project::default());
+    let _held = HeldWhole::at(1);
+    let read = |s: &mut Session| read_ahead(s, "layer.addData", &params).unwrap().run(&rustgis_analysis::control::Control::new()).unwrap();
+
+    let finished = read(&mut s);
+    assert!(cog::info_landed(path).is_some());
+    cog::forget_local_file(path);
+    let error = read_land(&mut s, finished).unwrap_err();
+    assert!(error.contains("the verified TIFF header is no longer current"), "{error}");
+    assert!(s.map().layers.is_empty());
+
+    let finished = read(&mut s);
+    read_land(&mut s, finished).unwrap();
+    assert!(raster(&s, "grid").tiled);
+}
+
 /// A project keeps the file as a file (nothing says it is read in place), and reads it in place
 /// again as it opens, as long as it is still too large to hold whole.
 #[test]

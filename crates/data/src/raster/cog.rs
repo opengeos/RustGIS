@@ -266,6 +266,11 @@ pub struct Layout {
 }
 
 impl Layout {
+    /// The header notice explaining an incomplete directory scan.
+    pub fn scan_stop_reason(&self) -> Option<&str> {
+        self.lost.texts().find(|text| text.starts_with("the scan for overviews stopped"))
+    }
+
     /// A level's georeferencing: the full image's, with pixels as much larger as the level is
     /// smaller.
     pub fn transform_of(&self, level: &Level) -> GeoTransform {
@@ -541,9 +546,11 @@ fn read_layout(r: Sparse) -> Result<Parse> {
             if levels.is_empty() {
                 strips = tiled.is_none();
             }
+            // Heights define the decoder's grid. Use the whole-image default for an absent
+            // RowsPerStrip, and propagate a malformed height rather than guessing a grid.
             let (tw, th) = match tiled {
-                Some(tw) if !strips => (tw, dec.find_tag_unsigned::<u32>(Tag::TileLength).ok().flatten().unwrap_or(tw)),
-                None if strips => (w, dec.find_tag_unsigned::<u32>(Tag::RowsPerStrip).ok().flatten().unwrap_or(h).min(h)),
+                Some(tw) if !strips => (tw, dec.get_tag_unsigned::<u32>(Tag::TileLength).map_err(err)?),
+                None if strips => (w, dec.find_tag_unsigned::<u32>(Tag::RowsPerStrip).map_err(err)?.unwrap_or(h).min(h)),
                 _ => {
                     lost.push(crate::loss::Note::loss(
                         crate::loss::LossCode::DroppedValue,
@@ -671,28 +678,40 @@ fn read_layout(r: Sparse) -> Result<Parse> {
     }
     if other_count > 0 {
         let more = if other_count > other.len() { ", …" } else { "" };
-        lost.push(format!(
-            "{other_count} image(s) not smaller than the full image in both width and height are left out: {}{more}",
-            other.join(", ")
+        lost.push(crate::loss::Note::loss(
+            crate::loss::LossCode::DroppedFeature,
+            format!(
+                "{other_count} image(s) not smaller than the full image in both width and height are left out: {}{more}",
+                other.join(", ")
+            ),
         ));
     }
     if mismatched_count > 0 {
         let more = if mismatched_count > mismatched.len() { ", …" } else { "" };
-        lost.push(format!(
-            "{mismatched_count} overview(s) with samples per pixel or an alpha sample other than the full image's ({full_samples}{}) are left out: {}{more}",
-            if full_alpha { ", with alpha" } else { "" },
-            mismatched.join(", ")
+        lost.push(crate::loss::Note::loss(
+            crate::loss::LossCode::DroppedFeature,
+            format!(
+                "{mismatched_count} overview(s) with samples per pixel or an alpha sample other than the full image's ({full_samples}{}) are left out: {}{more}",
+                if full_alpha { ", with alpha" } else { "" },
+                mismatched.join(", ")
+            ),
         ));
     }
     if same_count > 0 {
         let more = if same_count > same.len() { ", …" } else { "" };
-        lost.push(format!(
-            "{same_count} overview(s) as wide as one already kept are left out, so each size is one level: {}{more}",
-            same.join(", ")
+        lost.push(crate::loss::Note::loss(
+            crate::loss::LossCode::DroppedFeature,
+            format!(
+                "{same_count} overview(s) as wide as one already kept are left out, so each size is one level: {}{more}",
+                same.join(", ")
+            ),
         ));
     }
     if masks > 0 {
-        lost.push(format!("{masks} transparency mask(s) aren't applied when tiles are read in place: masked pixels draw as stored"));
+        lost.push(crate::loss::Note::loss(
+            crate::loss::LossCode::DroppedTransparencyMask,
+            format!("{masks} transparency mask(s) aren't applied when tiles are read in place: masked pixels draw as stored"),
+        ));
     }
     for (tag, count) in [("NewSubfileType", unread_subfile), ("TileWidth", unread_width)] {
         if count != 0 {
@@ -1232,10 +1251,7 @@ pub(crate) mod tests {
 
         for (strips, tag, name) in [(false, 254u16, "NewSubfileType"), (true, 284, "TileWidth")] {
             let mut bytes = example_with(&Example { size: 16, tile: 16, no_overviews: true, strips, ..Example::default() });
-            let ifd = u32::from_le_bytes(bytes[4..8].try_into().unwrap()) as usize;
-            let count = usize::from(u16::from_le_bytes(bytes[ifd..ifd + 2].try_into().unwrap()));
-            let (entries, _) = bytes[ifd + 2..ifd + 2 + 12 * count].as_chunks_mut::<12>();
-            let entry = entries.iter_mut().find(|e| e[..2] == tag.to_le_bytes()).unwrap();
+            let entry = first_classic_ifd_entry(&mut bytes, tag);
             if strips {
                 // Replace PlanarConfiguration with a stray TileWidth on the stripped image.
                 entry[..2].copy_from_slice(&322u16.to_le_bytes());
@@ -1248,6 +1264,30 @@ pub(crate) mod tests {
             assert!(layout.scan_complete);
             assert_eq!(layout.levels.len(), 1);
             assert!(layout.lost.iter().any(|n| n.loss == Some(LossCode::DroppedValue) && n.contains(name)), "{:?}", layout.lost);
+        }
+    }
+
+    fn first_classic_ifd_entry(bytes: &mut [u8], tag: u16) -> &mut [u8; 12] {
+        let ifd = u32::from_le_bytes(bytes[4..8].try_into().unwrap()) as usize;
+        let count = usize::from(u16::from_le_bytes(bytes[ifd..ifd + 2].try_into().unwrap()));
+        let (entries, _) = bytes[ifd + 2..ifd + 2 + 12 * count].as_chunks_mut::<12>();
+        entries.iter_mut().find(|e| e[..2] == tag.to_le_bytes()).unwrap()
+    }
+
+    #[test]
+    fn cog_scan_refuses_malformed_chunk_heights_before_using_the_index() {
+        for (strips, tag, chunks) in [(false, 323, 4), (true, 278, 2)] {
+            let mut bytes = example_with(&Example { size: 32, tile: 16, no_overviews: true, strips, ..Example::default() });
+            let Parse::Done(good) = layout(&Sparse::default().with(0, bytes.clone())).unwrap() else { panic!("valid grid refused") };
+            assert_eq!(good.levels[0].tile_height, 16);
+            assert_eq!(good.levels[0].offsets.len(), chunks);
+            assert!(good.lost.is_empty(), "{:?}", good.lost);
+
+            // Leave the chunk index intact. A signed height is invalid even if guessing
+            // a different height would give an index with enough offsets.
+            first_classic_ifd_entry(&mut bytes, tag)[2..4].copy_from_slice(&9u16.to_le_bytes());
+            let Err(error) = layout(&Sparse::default().with(0, bytes)) else { panic!("malformed chunk height used") };
+            assert!(error.to_string().contains("invalid type"), "{error}");
         }
     }
 

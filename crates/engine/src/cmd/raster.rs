@@ -645,13 +645,7 @@ fn add_path_read(
     ignored: Option<String>,
     read: RasterRead,
 ) -> CmdResult {
-    let ReadRaster { raster: mut r, tiled, reason } = read?;
-    // An in-place layer will read again from this path, so don't attach an overview from
-    // a different TIFF that was replaced after the off-frame read returned.
-    #[cfg(not(target_arch = "wasm32"))]
-    if tiled {
-        r.check_original_file(Path::new(path)).map_err(|e| format!("{path}: {e}"))?;
-    }
+    let ReadRaster { raster: mut r, admission } = read?;
     r.lost.extend(ignored);
     if scan {
         r = r.into_scan().map_err(|e| format!("{path}: {e}"))?;
@@ -661,7 +655,25 @@ fn add_path_read(
     // gives plain paths on Windows rather than `\\?\` ones).
     let full = std::path::absolute(path).map(|p| p.display().to_string()).unwrap_or_else(|_| path.to_string());
     // A scan is laid over the view as it is added, and that placement makes it reopen as one.
-    let mut rl = if tiled { RasterLayer::tiled_file(r, full) } else { RasterLayer::from_path(r, full) };
+    let (mut rl, reason) = match admission {
+        RasterAdmission::Held(reason) => (RasterLayer::from_path(r, full), reason),
+        #[cfg(not(target_arch = "wasm32"))]
+        RasterAdmission::Tiled(header) => {
+            use crate::render::rustgis_tiles::cog;
+            // The worker already verified the decoded overview against the file revision.
+            // Landing must only consult the cache, in case a later read retired that header.
+            if !cog::info_landed(&full).is_some_and(|current| Arc::ptr_eq(&current, &header)) {
+                let message = crate::notice_text::NoticeText::format(
+                    "{path}: the verified TIFF header is no longer current. Add the file again",
+                    [("path", path.to_string().into())],
+                );
+                let error = message.english();
+                s.notify_text(message, true);
+                return Err(error);
+            }
+            (RasterLayer::tiled_file(r, full), None)
+        }
+    };
     // A PDF's page, kept so the project opens the same page again.
     rl.subdataset = page.map(str::to_string);
     add_raster_with_reason(s, &name, rl, None, reason)
@@ -691,7 +703,8 @@ pub(crate) fn read_pdf(path: &str, page: Option<&str>) -> PdfRead {
     let cancelled = matches!(layers, Err(rustgis_data::DataError::Cancelled));
     let mut layers = layers.map_err(|e| e.to_string());
     // A page without layers comes as one picture from the same read of the file.
-    let picture = layers.as_mut().ok().and_then(|l| l.picture.take()).map(|raster| Ok(ReadRaster { raster, tiled: false, reason: None }));
+    let picture =
+        layers.as_mut().ok().and_then(|l| l.picture.take()).map(|raster| Ok(ReadRaster { raster, admission: RasterAdmission::Held(None) }));
     let drawn = cancelled || layers.as_ref().is_ok_and(|l| !l.layers.is_empty());
     let picture = picture.or_else(|| (!drawn).then(|| read_raster_as(path, page, false)));
     (layers, picture)
@@ -909,10 +922,10 @@ pub(crate) fn read_raster_as(path: &str, page: Option<&str>, scan: bool) -> Rast
         use crate::render::rustgis_tiles::cog;
         let full = std::path::absolute(path).map(|p| p.display().to_string()).unwrap_or_else(|_| path.to_string());
         match tiled_admission(&full) {
-            Ok(info) => match cog::raster::local_overview_blocking(&full, info) {
+            Ok(info) => match cog::raster::local_overview_blocking(&full, info.clone()) {
                 Ok(mut raster) => {
                     raster.name = Path::new(path).file_stem().and_then(|s| s.to_str()).unwrap_or("raster").to_string();
-                    return Ok(ReadRaster { raster, tiled: true, reason: None });
+                    return Ok(ReadRaster { raster, admission: RasterAdmission::Tiled(info) });
                 }
                 Err(error) => Some(AdmissionRefusal::OverviewRead(error).message()),
             },
@@ -930,14 +943,9 @@ pub(crate) fn read_raster_as(path: &str, page: Option<&str>, scan: bool) -> Rast
     match read {
         Ok(raster) => {
             let reason = reason.filter(|_| raster.overview.is_some());
-            Ok(ReadRaster { raster, tiled: false, reason })
+            Ok(ReadRaster { raster, admission: RasterAdmission::Held(reason) })
         }
-        Err(error) => match reason {
-            Some(reason) if !matches!(error, rustgis_data::DataError::Cancelled) => {
-                Err(format!("{path}: {error}. Cannot read in place because {}", reason.english()))
-            }
-            _ => Err(format!("{path}: {error}")),
-        },
+        Err(error) => Err(format!("{path}: {error}")),
     }
 }
 
@@ -963,8 +971,14 @@ pub(crate) type RasterRead = Result<ReadRaster, String>;
 /// An Add Data read and its admission decision, carried together through read-ahead.
 pub(crate) struct ReadRaster {
     raster: Raster,
-    tiled: bool,
-    reason: Option<crate::notice_text::NoticeText>,
+    admission: RasterAdmission,
+}
+
+enum RasterAdmission {
+    Held(Option<crate::notice_text::NoticeText>),
+    /// The same header the worker used to decode and verify the local overview.
+    #[cfg(not(target_arch = "wasm32"))]
+    Tiled(Arc<crate::render::rustgis_tiles::cog::Info>),
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -1007,6 +1021,9 @@ impl AdmissionRefusal {
                 NoticeText::format("the in-place reader reports a problem with the TIFF header ({detail})", [("detail", detail.into())])
             }
             Self::OverviewLimit(OverviewRefusal::NoImage) => NoticeText::term("the TIFF header contains no usable image"),
+            Self::OverviewLimit(OverviewRefusal::IncompleteScan) => {
+                NoticeText::term("the TIFF image directory scan ended before a usable overview was found")
+            }
             Self::OverviewLimit(OverviewRefusal::NoOverviews) => NoticeText::term(
                 "the GeoTIFF has no overviews and its full image exceeds the in-place overview limit. Add smaller internal overviews",
             ),
@@ -1070,7 +1087,7 @@ fn local_layout_admission(info: &crate::render::rustgis_tiles::cog::Info) -> Res
     if !layout.scan_complete {
         // The parser reports why it stopped before appending any notices about skipped
         // images. Use that detail without publishing a loss from a reader we did not use.
-        let detail = layout.lost.texts().find(|text| text.starts_with("the scan for overviews stopped")).unwrap_or_default();
+        let detail = layout.scan_stop_reason().unwrap_or_default();
         return Err(AdmissionRefusal::IncompleteScan(detail.to_string()));
     }
     if let Some(detail) = layout.lost.texts().chain(layout.described.iter().flat_map(|d| d.lost.texts())).next() {
@@ -2382,7 +2399,7 @@ mod tests {
             let mut session = Session::new(crate::Project::default());
             let mark = session.notice_mark();
             let has_reason = reason.is_some();
-            let read = ReadRaster { raster: raster.clone(), tiled: false, reason };
+            let read = ReadRaster { raster: raster.clone(), admission: RasterAdmission::Held(reason) };
             let result = add_path_read(&mut session, "height.tif", None, None, false, None, Ok(read)).unwrap();
             let notices = session.notices_since(mark);
             assert_eq!(notices.len(), 1, "{notices:?}");
