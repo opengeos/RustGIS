@@ -285,9 +285,9 @@ const ACV_MAX_CURVES: usize = 64;
 
 /// Reads a Photoshop curves file (`.acv`): its first four curves as the composite, red, green and
 /// blue (a version 1 file whose header is a bitmap of channels sends each curve to the channel its
-/// bit names); the rest, when they change tones, are counted as dropped. After curves listed in
-/// order, a `Crv ` extension is read where its curves differ; after a bitmap header's it is only
-/// checked. Other bytes after the curves refuse the file.
+/// bit names); the rest, when they change tones, are counted as dropped. A `Crv ` extension after
+/// the curves sets each channel it names ([`with_extension`]). Other bytes after the curves refuse
+/// the file.
 pub fn read_acv(bytes: &[u8]) -> Result<AcvRead, String> {
     let not = || "not a Photoshop curves file (.acv)".to_string();
     let word = |at: usize| -> Result<u16, String> {
@@ -311,20 +311,7 @@ pub fn read_acv(bytes: &[u8]) -> Result<AcvRead, String> {
                 let Some(ext) = extension(bytes, end) else {
                     return Err(format!("{}: {} bytes after its curves aren't a curves extension", not(), bytes.len() - end));
                 };
-                let mut named = AcvRead::default();
-                for (slot, points) in ext {
-                    match Channel::ALL.get(slot) {
-                        Some(&c) => named.curve.set(c, points),
-                        None if !is_identity(&points) => named.dropped += 1,
-                        None => {}
-                    }
-                }
-                if named.curve != read.curve {
-                    // Curves the ordered block holds with no channel here stay counted: the
-                    // larger count, so a fifth curve the extension repeats isn't counted twice.
-                    named.dropped = named.dropped.max(read.dropped);
-                    read = named;
-                }
+                with_extension(&mut read, ext);
             }
             Ok(read)
         })
@@ -337,13 +324,37 @@ pub fn read_acv(bytes: &[u8]) -> Result<AcvRead, String> {
             // curve isn't re-read with its curves going to the wrong channels.
             let slots: Vec<usize> = (0..16).filter(|b| second & (1 << b) != 0).collect();
             match curves_from(bytes, slots) {
-                // The whole file, or its curves then a whole, valid `Crv ` extension after them.
-                Ok((read, end)) if end == bytes.len() || extension(bytes, end).is_some() => Ok(read),
-                _ => Err(e),
+                // The whole file, or its curves then a whole, valid `Crv ` extension after them,
+                // read as after curves listed in order.
+                Ok((read, end)) if end == bytes.len() => Ok(read),
+                Ok((mut read, end)) => match extension(bytes, end) {
+                    Some(ext) => {
+                        with_extension(&mut read, ext);
+                        Ok(read)
+                    }
+                    None => Err(e),
+                },
+                Err(_) => Err(e),
             }
         }
         read => read,
     }
+}
+
+/// Reads a `Crv ` extension over the curves before it: each curve it names for the composite, red,
+/// green or blue takes that channel, and a channel it doesn't name keeps the curve it had. Curves
+/// for a slot past blue that change tones are counted as dropped: the larger of its count and the
+/// curves' own, so a fifth curve the extension repeats isn't counted twice.
+fn with_extension(read: &mut AcvRead, ext: Vec<(usize, Vec<Point>)>) {
+    let mut dropped = 0;
+    for (slot, points) in ext {
+        match Channel::ALL.get(slot) {
+            Some(&c) => read.curve.set(c, points),
+            None if !is_identity(&points) => dropped += 1,
+            None => {}
+        }
+    }
+    read.dropped = read.dropped.max(dropped);
 }
 
 /// A `Crv ` extension block at `at` running exactly to the end of `bytes`: the signature, a version
@@ -566,16 +577,40 @@ mod tests {
         let mut extended = bitmap.clone();
         extended.extend(ext(&[(1, &[[0, 20], [255, 255]]), (3, &[[0, 0], [255, 200]])]));
         assert_eq!(read_acv(&extended).map(|r| r.curve), read_acv(&bitmap).map(|r| r.curve));
+        // After a bitmap header's curves, an extension is read as after curves listed in order: a
+        // red it names other points for is the one read, blue is kept, and a curve past blue that
+        // changes tones is counted.
+        let mut other_red = bitmap.clone();
+        other_red.extend(ext(&[(1, &[[0, 60], [255, 255]]), (5, &[[0, 9], [255, 255]])]));
+        let read = read_acv(&other_red).unwrap();
+        assert_eq!(
+            (read.curve.red.clone(), read.curve.blue.clone(), read.dropped),
+            (vec![[0, 60], [255, 255]], vec![[0, 0], [255, 200]], 1)
+        );
         let mut short = vec![0, 1, 0, 4, 0, 2, 0, 0, 0, 0, 0, 255, 0, 255];
         short.extend_from_slice(b"Crv ");
         assert!(read_acv(&short).is_err(), "a tail that only starts like an extension");
-        // A version 4 file whose extension names other curves for its channels: those are read.
+        // A version 4 file whose extension names another curve for a channel: that one is read,
+        // and a channel it doesn't name keeps the curve before it.
         let mut c4 = ToneCurve::default();
         c4.set(Channel::Red, vec![[0, 10], [255, 240]]);
         let mut v4 = write_acv(&c4);
         v4.extend(ext(&[(2, &[[0, 30], [255, 220]])]));
         let read4 = read_acv(&v4).unwrap();
-        assert!(read4.curve.red.is_empty() && read4.curve.green == vec![[0, 30], [255, 220]], "{:?}", read4.curve);
+        assert!(read4.curve.red == vec![[0, 10], [255, 240]] && read4.curve.green == vec![[0, 30], [255, 220]], "{:?}", read4.curve);
+        // An extension naming only green over a composite curve keeps the composite.
+        let mut composite = ToneCurve::default();
+        composite.set(Channel::All, vec![[0, 40], [255, 255]]);
+        let mut only_green = write_acv(&composite);
+        only_green.extend(ext(&[(2, &[[0, 30], [255, 220]])]));
+        let read = read_acv(&only_green).unwrap();
+        assert_eq!((read.curve.all.clone(), read.curve.green.clone()), (vec![[0, 40], [255, 255]], vec![[0, 30], [255, 220]]));
+        // An extension repeating the four curves with a fifth that changes tones, in a slot past
+        // blue: the fifth is counted, though the four curves match.
+        let mut matching = write_acv(&composite);
+        matching.extend(ext(&[(0, &[[0, 40], [255, 255]]), (4, &[[0, 9], [255, 255]])]));
+        let read = read_acv(&matching).unwrap();
+        assert_eq!((read.curve.all.clone(), read.dropped), (vec![[0, 40], [255, 255]], 1));
         // On the count path too, bytes after the curves are a whole extension or the file is
         // refused: stray bytes, or an extension cut short.
         for tail in [&b"Crv "[..], &b"Crv \x00\x04"[..], &[0, 0, 0][..]] {

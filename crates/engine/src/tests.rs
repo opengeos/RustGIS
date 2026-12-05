@@ -7461,6 +7461,8 @@ fn project_extension_is_rgis_and_legacy_rgisx_opens() {
         assert_eq!(crate::project::opens_as_project(name), opens, "{name}");
     }
     assert_eq!(crate::project::open_command("dir/a.geojson"), "layer.addData");
+    // A curves file dropped or opened on the desktop is the raster's tone curve, as the browser reads it.
+    assert_eq!(crate::project::open_command("dir/Warm.ACV"), "raster.curve");
     std::fs::remove_dir_all(&dir).ok();
 }
 

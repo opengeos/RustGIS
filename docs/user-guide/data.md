@@ -1807,11 +1807,12 @@ Photoshop curves file: its composite, red, green and blue curves replace the lay
 doesn't record the image's colour mode, so curves listed in order are read as composite, red, green
 and blue whatever they were made for: a CMYK file's cyan, magenta and yellow curves are applied to
 red, green and blue. A version 1 file whose header is a bitmap of channels sends each curve to the
-channel its bit names. A `Crv ` extension after curves listed in order, which names each curve's
-channel, is read where it holds other curves; after a bitmap header's curves it is checked but not
-read. A file with other bytes after its curves is refused. Curves with no channel here (past the fourth, or a slot past
+channel its bit names. A `Crv ` extension after the curves names each curve's channel: each channel
+it names takes its curve, and one it doesn't name keeps the curve before it. A file with other
+bytes after its curves is refused. Curves with no channel here (past the fourth, or a slot past
 blue) that change tones are counted and said (`dropped.curve`). Save curves from an RGB image to
-bring them here.
+bring them here. On the desktop, a curves file dropped on the window, added with Add Data or given
+on the command line opens the same way, as the selected raster layer's tone curve.
 **Save…** (`raster.saveCurve`, `"path": "*.acv"`) writes the layer's curves as one, a channel
 without a curve as the straight line, so the curve moves between RustGIS and an image editor.
 Photoshop joins the points with its own spline, so between points the two can differ by a few
